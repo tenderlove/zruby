@@ -171,5 +171,6 @@ fn compileFile(io: std.Io, alloc: std.mem.Allocator, path: []const u8, globals: 
 
 test {
     _ = @import("interpreter.zig");
+    _ = @import("value.zig");
     @import("std").testing.refAllDecls(@This());
 }
