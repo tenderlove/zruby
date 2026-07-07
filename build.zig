@@ -41,6 +41,21 @@ pub fn addPrismSource(b: *std.Build,
 // declaratively construct a build graph that will be executed by an external
 // runner.
 pub fn build(b: *std.Build) void {
+    // Prism generates several C sources (node.c, serialize.c, diagnostic.c,
+    // token_type.c, prettyprint.c) and headers via `rake templates`. These must
+    // exist before addPrismSource() scans prism/src below, since that scan runs
+    // at configure time. If they are missing, they are silently skipped and the
+    // link fails with undefined pm_* symbols. Generate them synchronously here,
+    // before the scan, so a clean checkout builds on the first invocation.
+    switch (b.runFallible(&.{ "rake", "templates" }, .{
+        .cwd = .{ .path = b.pathResolve(&.{"prism"}) },
+    })) {
+        .success => {},
+        .spawn_failed => |err| std.debug.panic("failed to spawn `rake templates`: {t}", .{err}),
+        .bad_exit_code => |code| std.debug.panic("`rake templates` exited with code {d}", .{code}),
+        .crashed => @panic("`rake templates` crashed"),
+    }
+
     const rake = b.addSystemCommand(&.{"rake"});
     rake.setCwd(b.path("prism"));
     rake.addArg("templates");
