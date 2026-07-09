@@ -1,3 +1,6 @@
 [submodule "prism"]
 	path = prism
 	url = https://github.com/ruby/prism.git
+[submodule "mmtk-core"]
+	path = mmtk-core
+	url = https://github.com/mmtk/mmtk-core.git

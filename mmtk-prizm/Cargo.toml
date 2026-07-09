@@ -1,0 +1,19 @@
+[package]
+name = "mmtk_prizm"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.84"
+resolver = "3"
+
+[lib]
+name = "mmtk_prizm"
+# staticlib: cargo emits a self-contained `.a` (bundling the Rust std it needs)
+# that the Zig build links straight into the `prizm` executable, the same way
+# prism's C sources are compiled in.
+crate-type = ["staticlib"]
+
+[dependencies]
+# Path dependency on the in-repo mmtk-core submodule (../mmtk-core).
+mmtk = { path = "../mmtk-core" }
+libc = "0.2"
+atomic = "0.6"

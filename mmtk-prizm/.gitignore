@@ -1,0 +1,7 @@
+# Rust build artifacts. `cargo` regenerates these; the Zig build drives cargo
+# and links the resulting staticlib, so nothing here belongs in the repo.
+/target
+
+# Cargo.lock is intentionally NOT ignored: mmtk-prizm is the final linked
+# artifact (nothing depends on it as a crate), so pinning its dependency
+# versions keeps MMTk builds reproducible.

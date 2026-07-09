@@ -60,6 +60,20 @@ pub fn build(b: *std.Build) void {
     rake.setCwd(b.path("prism"));
     rake.addArg("templates");
 
+    // GC backend selection. The default is the in-Zig mark-sweep collector, so
+    // the ordinary `zig build test` loop needs no Rust/cargo toolchain and the
+    // Zig collector stays available as a differential oracle. `-Dgc=mmtk` swaps
+    // in MMTk (via the mmtk-prizm staticlib) for the NoGC bring-up.
+    const GcBackend = enum { zig, mmtk };
+    const gc_backend = b.option(GcBackend, "gc", "Garbage collector backend: zig (default) or mmtk") orelse .zig;
+
+    // Expose the choice to Zig source as `@import("build_options")`. Each of the
+    // three source modules below imports this so `object.zig`/`interpreter.zig`/
+    // `main.zig` can branch on it at comptime.
+    const build_opts = b.addOptions();
+    build_opts.addOption(GcBackend, "gc_backend", gc_backend);
+    const build_options_mod = build_opts.createModule();
+
     // Standard target options allows the person running `zig build` to choose
     // what target to build for. Here we do not override the defaults, which
     // means any target is allowed, and the default is native. Other options
@@ -75,6 +89,9 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{
+            .{ .name = "build_options", .module = build_options_mod },
+        },
     });
 
     const translate_prism = b.addTranslateC(.{
@@ -94,6 +111,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "zigtest", .module = mod },
             .{ .name = "prism_c", .module = prism_c },
+            .{ .name = "build_options", .module = build_options_mod },
         },
     });
     exe_mod.addIncludePath(b.path("prism/include"));
@@ -143,6 +161,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "zigtest", .module = mod },
             .{ .name = "prism_c", .module = prism_c },
+            .{ .name = "build_options", .module = build_options_mod },
         },
     });
     exe_test_mod.addIncludePath(b.path("prism/include"));
@@ -166,4 +185,30 @@ pub fn build(b: *std.Build) void {
     const clap = b.dependency("clap", .{});
     exe.root_module.addImport("clap", clap.module("clap"));
     exe_test_mod.addImport("clap", clap.module("clap"));
+
+    // Under `-Dgc=mmtk`, build the Rust binding staticlib and link it (plus the
+    // macOS system libs MMTk pulls in) into both the executable and the test
+    // binary. cargo runs synchronously here, before the link step is scheduled,
+    // mirroring the `rake templates` pattern above — so the `.a` exists by the
+    // time the linker needs it.
+    if (gc_backend == .mmtk) {
+        switch (b.runFallible(&.{ "cargo", "build", "--release" }, .{
+            .cwd = .{ .path = b.pathResolve(&.{"mmtk-prizm"}) },
+        })) {
+            .success => {},
+            .spawn_failed => |err| std.debug.panic("failed to spawn `cargo build`: {t}", .{err}),
+            .bad_exit_code => |code| std.debug.panic("`cargo build` exited with code {d}", .{code}),
+            .crashed => @panic("`cargo build` crashed"),
+        }
+
+        // Link inputs resolved empirically from `rustc --print native-static-libs`
+        // (the toolchain spike). `-lSystem`/`-lc`/`-lm` come from `link_libc`.
+        for ([_]*std.Build.Module{ exe_mod, exe_test_mod }) |m| {
+            m.addObjectFile(b.path("mmtk-prizm/target/release/libmmtk_prizm.a"));
+            m.linkSystemLibrary("objc", .{});
+            m.linkSystemLibrary("iconv", .{});
+            m.linkFramework("IOKit", .{});
+            m.linkFramework("CoreFoundation", .{});
+        }
+    }
 }

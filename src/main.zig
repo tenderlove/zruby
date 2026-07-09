@@ -11,6 +11,7 @@ const Allocator = std.mem.Allocator;
 const clap = @import("clap");
 const interpreter = @import("interpreter.zig");
 const Interpreter = interpreter.Interpreter;
+const build_options = @import("build_options");
 
 const SubCommands = enum {
     run,
@@ -30,6 +31,12 @@ const main_params = clap.parseParamsComptime(
 const MainArgs = clap.ResultEx(clap.Help, &main_params, main_parsers);
 
 pub fn main(init: std.process.Init) !void {
+    // Under MMTk, stand the collector up once at process start so the first
+    // allocation is already served from its heap. (Allocation also self-inits
+    // lazily, but doing it here keeps startup cost off the hot path.) Pruned at
+    // comptime under the default Zig backend.
+    if (build_options.gc_backend == .mmtk) @import("mmtk.zig").ensureInit();
+
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
 
@@ -172,5 +179,13 @@ fn compileFile(io: std.Io, alloc: std.mem.Allocator, path: []const u8, globals: 
 test {
     _ = @import("interpreter.zig");
     _ = @import("value.zig");
+    _ = @import("object.zig");
+    // The Zig collector's own tests assert reclamation against that specific
+    // collector, so they only make sense for the Zig backend. (`gc.zig` still
+    // compiles under either backend; interpreter.zig references its `Gc` type.)
+    if (build_options.gc_backend == .zig) _ = @import("gc.zig");
+    // MMTk-specific tests (real MarkSweep reclamation) exist only under -Dgc=mmtk;
+    // the import stays out of the default binary so it needs no Rust toolchain.
+    if (build_options.gc_backend == .mmtk) _ = @import("mmtk_test.zig");
     @import("std").testing.refAllDecls(@This());
 }
