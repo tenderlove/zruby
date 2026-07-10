@@ -6,6 +6,8 @@ const Compiler = @import("compiler.zig").Compiler;
 const Scope = @import("scope.zig").Scope;
 const Globals = @import("globals.zig").Globals;
 const BasicBlock = @import("basic_block.zig").BasicBlock;
+const BitMap = std.DynamicBitSetUnmanaged;
+
 pub const CFG = struct {
     mem: std.mem.Allocator,
     arena: std.heap.ArenaAllocator, // Owns insns
@@ -69,6 +71,84 @@ pub const CFG = struct {
             }
         }
         return try live_blocks.toOwnedSlice(alloc);
+    }
+
+    pub fn analyzeLiveness(self: *CFG) !void {
+        const insn_count = try self.numberInsns();
+
+        const rpo = try self.reversePostOrder();
+        defer self.mem.free(rpo);
+
+        // Compute initial liveness
+        for (rpo) |block| {
+            try block.kill_set.resize(self.mem, insn_count, false);
+            try block.gen_set.resize(self.mem, insn_count, false);
+            try block.live_in.resize(self.mem, insn_count, false);
+            var iter = block.instructionIter(.{});
+            while (iter.next()) |insn| {
+                if (insn.outId()) |id| {
+                    block.kill_set.set(id);
+                }
+                if (!insn.data.isPhi()) { // Don't add phi params to the gen set
+                    var opiter = insn.data.inputIter();
+                    while (opiter.next()) |op| {
+                        block.gen_set.set(op.id);
+                    }
+                }
+            }
+        }
+
+        var changed: bool = true;
+
+        var block_live = try BitMap.initEmpty(self.mem, insn_count);
+        defer block_live.deinit(self.mem);
+
+        while (changed) {
+            changed = false;
+            for (rpo) |block| {
+                block_live.unsetAll();
+
+                for (block.successors()) |maybe| {
+                    const succ = maybe orelse continue;
+                    block_live.setUnion(succ.live_in);
+
+                    const idx = succ.predIndexOf(block);
+                    var it = succ.instructionIter(.{});
+                    while (it.next()) |insn| {
+                        if (!insn.data.isPhi()) break;
+                        block_live.set(insn.data.phi.params.items[idx].id);
+                    }
+                }
+                block_live.setUnion(block.gen_set);
+
+                var not_kill = try block.kill_set.clone(self.mem);
+                defer not_kill.deinit(self.mem);
+                not_kill.toggleAll();
+
+                block_live.setIntersection(not_kill);
+                if (!block.live_in.eql(block_live)) {
+                    changed = true;
+                    // Replace block live_in with block_live
+                    block.live_in.unsetAll();
+                    block.live_in.setUnion(block_live);
+                }
+            }
+        }
+    }
+
+    fn numberInsns(self: *CFG) !u64 {
+        const rpo = try self.reversePostOrder();
+        defer self.mem.free(rpo);
+
+        var insn_id: u64 = 0;
+        for (rpo) |block| {
+            var iter = block.instructionIter(.{});
+            while (iter.next()) |insn| {
+                insn.id = insn_id;
+                insn_id += 1;
+            }
+        }
+        return insn_id;
     }
 
     // Caller owns the returned slice: free it with `self.mem`.
@@ -190,6 +270,19 @@ test "CFG from compiler" {
 
     const finish_type: ir.InstructionName = bb.finishInsn().?.data;
     try std.testing.expectEqual(ir.InstructionName.leave, finish_type);
+}
+
+test "live in" {
+    const mem = std.testing.allocator;
+    const f = try buildFunc(mem);
+    defer f.cfg.deinit();
+    try f.cfg.analyzeLiveness();
+    // Mirrors regalloc/test.rb test_live_in, asserting values by name:
+    //   b1 [], b2 [r10], b3 [r10, r12, r13], b4 [r10, r12]
+    try expectLiveIn(f.cfg.blocks[0], &.{}); // entry
+    try expectLiveIn(f.cfg.blocks[1], &.{f.a}); // header
+    try expectLiveIn(f.cfg.blocks[2], &.{ f.a, f.acc, f.n }); // body
+    try expectLiveIn(f.cfg.blocks[3], &.{ f.a, f.acc }); // exit
 }
 
 test "complex loop with if" {
@@ -945,4 +1038,126 @@ fn compileScope(allocator: std.mem.Allocator, globals: *Globals, code: []const u
     const cc = try Compiler.init(allocator, globals, parser);
     defer cc.deinit(allocator);
     return try cc.compile(&scope_node);
+}
+
+// Build a call-arg list the way compiler.zig does: the ArrayList is handed to
+// the instruction, which owns it and frees it (with the same allocator) later.
+fn argList(mem: std.mem.Allocator, items: []const *Insn) !std.ArrayList(*Insn) {
+    var list: std.ArrayList(*Insn) = .empty;
+    try list.appendSlice(mem, items);
+    return list;
+}
+
+/// The CFG plus handles to the SSA defs the liveness test asserts against.
+/// Captured during construction (the only time the scope is live) so the test
+/// can check *which* values are live-in by name rather than just counting.
+const BuiltFunc = struct {
+    cfg: *CFG,
+    a: *Insn, // r10: defined once in entry, only used at exit — live across the loop
+    acc: *Insn, // r12: header phi, loop-carried
+    n: *Insn, // r13: header phi, loop-carried
+};
+
+///   def f(a, b)
+///     acc = 1
+///     n = b
+///     while n >= 1
+///       acc = acc * n
+///       n = n - 1
+///     end
+///     a + acc
+///   end
+///
+fn buildFunc(mem: std.mem.Allocator) !BuiltFunc {
+    const scope = try Scope.init(mem, 0, "f", null);
+
+    const entry = scope.currentBlock(); // b1
+    const header = try scope.newBlock(); // b2 (phis land here)
+    const body = try scope.newBlock(); // b3 (back edge)
+    const exit = try scope.newBlock(); // b4 (return)
+
+    // b1: params + loop seed, jump into header (header's 1st predecessor).
+    const a = try scope.pushGetParam(0); // r10
+    const b = try scope.pushGetParam(1); // r11
+    try scope.writeVariable("a", entry, a);
+    try scope.writeVariable("acc", entry, try scope.pushLoadi(1));
+    try scope.writeVariable("n", entry, b);
+    try scope.pushJump(header);
+    try scope.sealBlock(entry); // no predecessors — safe to seal immediately
+
+    // b2: header is UNSEALED (back edge not added yet) — these reads create the
+    // incomplete phis for acc/n.
+    scope.setCurrentBlock(header);
+    // Read acc/n here to force their header phis and capture the handles for
+    // the liveness test (acc mirrors build_func's b2(r12), n its r13). acc
+    // isn't otherwise used until the body; n is used by the condition below.
+    const acc_h = try scope.readVariable("acc", header);
+    const n_h = try scope.readVariable("n", header);
+    const lt = try scope.pushCall(n_h, "<", try argList(mem, &.{try scope.pushLoadi(1)}));
+    const pred = try scope.pushTest(lt);
+    try scope.pushCond(pred, exit, body); // n<1 → exit, else → body
+
+    // b3: body's only predecessor is the header, so seal it before filling.
+    try scope.sealBlock(body);
+    scope.setCurrentBlock(body);
+    const acc_b = try scope.readVariable("acc", body);
+    const n_b = try scope.readVariable("n", body);
+    try scope.writeVariable("acc", body, try scope.pushCall(acc_b, "*", try argList(mem, &.{n_b})));
+    try scope.writeVariable("n", body, try scope.pushCall(n_b, "-", try argList(mem, &.{try scope.pushLoadi(1)})));
+    try scope.pushJump(header); // back edge: header's 2nd predecessor
+
+    // Header's predecessors are now complete [entry, body] → seal fills the phis.
+    try scope.sealBlock(header);
+    try scope.sealBlock(exit);
+
+    // b4: return a + acc.
+    scope.setCurrentBlock(exit);
+    const acc_x = try scope.readVariable("acc", exit);
+    const a_x = try scope.readVariable("a", exit);
+    _ = try scope.pushLeave(try scope.pushCall(a_x, "+", try argList(mem, &.{acc_x})));
+
+    return .{ .cfg = try scope.cfg(mem), .a = a, .acc = acc_h, .n = n_h };
+}
+
+/// Assert that exactly `expected` values are live-in to `block`. Resolves phi
+/// aliases so callers can pass the pre-simplification handles from BuiltFunc.
+fn expectLiveIn(block: *BasicBlock, expected: []const *Insn) !void {
+    try std.testing.expectEqual(expected.len, block.live_in.count());
+    for (expected) |insn| {
+        try std.testing.expect(block.live_in.isSet(insn.resolve().id));
+    }
+}
+
+test "buildFunc: loop CFG shape matches build_func" {
+    const allocator = std.testing.allocator;
+
+    const cfg = (try buildFunc(allocator)).cfg;
+    defer cfg.deinit();
+
+    // entry → header → body → exit, all reachable (RPO drops nothing).
+    const rpo = try cfg.reversePostOrder();
+    defer cfg.mem.free(rpo);
+    try std.testing.expectEqual(4, rpo.len);
+    try std.testing.expectEqual(cfg.head, rpo[0]);
+
+    // The loop header is the block with two predecessors [entry, body].
+    var index_of: std.AutoHashMapUnmanaged(*BasicBlock, usize) = .empty;
+    defer index_of.deinit(allocator);
+    for (rpo, 0..) |bb, i| try index_of.put(allocator, bb, i);
+
+    const header = rpo[1];
+    try std.testing.expectEqual(2, header.predecessors.items.len);
+
+    // Header starts with (live) phis for the loop-carried acc/n.
+    try std.testing.expectEqual(ir.InstructionName.phi, @as(ir.InstructionName, header.startInsn().?.data));
+
+    // Exactly one back edge (a successor at an equal-or-earlier RPO index).
+    var back_edges: usize = 0;
+    for (rpo) |bb| {
+        for (bb.successors()) |maybe| {
+            const succ = maybe orelse continue;
+            if (index_of.get(succ).? <= index_of.get(bb).?) back_edges += 1;
+        }
+    }
+    try std.testing.expectEqual(1, back_edges);
 }

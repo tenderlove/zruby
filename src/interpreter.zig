@@ -158,10 +158,7 @@ pub const Interpreter = struct {
     }
 
     fn predIndex(block: *BasicBlock, prev: *BasicBlock) usize {
-        for (block.predecessors.items, 0..) |p, i| {
-            if (p == prev) return i;
-        }
-        unreachable;
+        return block.predIndexOf(prev);
     }
 
     fn callBuiltin(frame: *Frame, recv: *Insn, name: []const u8, params: []const *Insn) Error!Value {

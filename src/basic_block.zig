@@ -3,6 +3,7 @@ const Scope = @import("scope.zig").Scope;
 const ir = @import("ir.zig");
 const Insn = ir.InstructionListNode;
 const CFG = @import("cfg.zig").CFG;
+const BitMap = std.DynamicBitSetUnmanaged;
 
 pub const BasicBlock = struct {
     name: u64,
@@ -12,6 +13,9 @@ pub const BasicBlock = struct {
     predecessors: std.ArrayList(*BasicBlock),
     sealed: bool = false,
     filled: bool = false,
+    kill_set: BitMap,
+    gen_set: BitMap,
+    live_in: BitMap,
 
     pub const DepthFirstIterator = struct {
         seen: std.AutoHashMap(u64, *BasicBlock),
@@ -46,9 +50,19 @@ pub const BasicBlock = struct {
             .entry = entry,
             .insns = ir.InstructionList{},
             .predecessors = .empty,
+            .kill_set = .{},
+            .gen_set = .{},
+            .live_in = .{},
         };
 
         return block;
+    }
+
+    pub fn predIndexOf(self: *BasicBlock, prev: *BasicBlock) usize {
+        for (self.predecessors.items, 0..) |p, i| {
+            if (p == prev) return i;
+        }
+        unreachable;
     }
 
     pub fn depthFirstIterator(self: *BasicBlock, alloc: std.mem.Allocator) !DepthFirstIterator {
@@ -164,6 +178,9 @@ pub const BasicBlock = struct {
             @as(*ir.InstructionListNode, @fieldParentPtr("node", insn)).data.deinit(alloc);
         }
         self.predecessors.deinit(alloc);
+        self.kill_set.deinit(alloc);
+        self.gen_set.deinit(alloc);
+        self.live_in.deinit(alloc);
         alloc.destroy(self);
     }
 };

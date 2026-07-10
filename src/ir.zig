@@ -185,6 +185,14 @@ pub const InstructionListNode = struct {
         }
         return cur;
     }
+
+    pub fn outId(self: InstructionListNode) ?u64 {
+        return if (self.data.isJump() or self.data.isReturn())
+            null
+        else
+            self.id;
+    }
+
 };
 
 fn dummyNode(id: usize) InstructionListNode {
