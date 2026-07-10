@@ -70,6 +70,46 @@ pub const CFG = struct {
         return try live_blocks.toOwnedSlice(alloc);
     }
 
+    // Caller owns the returned slice: free it with `self.mem`.
+    pub fn postOrder(self: *CFG) ![]const *BasicBlock {
+        const Action = enum { visitEdges, visitSelf };
+        const Frame = struct { block: *BasicBlock, action: Action };
+
+        var list: std.ArrayList(*BasicBlock) = .empty;
+        errdefer list.deinit(self.mem);
+        var seen: std.AutoHashMapUnmanaged(*BasicBlock, void) = .empty;
+        defer seen.deinit(self.mem);
+        var stack: std.ArrayList(Frame) = .empty;
+        defer stack.deinit(self.mem);
+
+        try stack.append(self.mem, .{ .block = self.head, .action = .visitEdges });
+
+        while (stack.pop()) |frame| {
+            if (frame.action == .visitSelf) {
+                try list.append(self.mem, frame.block);
+                continue;
+            }
+            const gop = try seen.getOrPut(self.mem, frame.block);
+            if (gop.found_existing) continue;
+
+            // Emit marker goes on first (deepest), so it pops after every
+            // successor subtree has been emitted.
+            try stack.append(self.mem, .{ .block = frame.block, .action = .visitSelf });
+            for (frame.block.successors()) |maybe| {
+                const succ = maybe orelse continue;
+                try stack.append(self.mem, .{ .block = succ, .action = .visitEdges });
+            }
+        }
+
+        return list.toOwnedSlice(self.mem);
+    }
+
+    pub fn reversePostOrder(self: *CFG) ![]const *BasicBlock {
+        const po = try self.postOrder();
+        std.mem.reverse(*BasicBlock, @constCast(po));
+        return po;
+    }
+
     pub fn blockList(self: *CFG) []const *BasicBlock {
         return self.blocks;
     }
@@ -697,6 +737,126 @@ test "trivial phi from same-value branches is aliased away" {
         @as(ir.InstructionName, leave_insn.data.leave.in.data),
     );
     try std.testing.expectEqual(1, leave_insn.data.leave.in.data.getparam.index);
+}
+
+test "reversePostOrder on the if-diamond: entry first, merge last" {
+    const allocator = std.testing.allocator;
+
+    const globals = try Globals.init(allocator);
+    defer globals.deinit(allocator);
+
+    const outer_cfg = try compileScope(allocator, globals,
+        \\ def foo y
+        \\   if y < 3
+        \\     y + 1
+        \\   else
+        \\     y + 4
+        \\   end
+        \\ end
+    );
+    defer outer_cfg.deinit();
+    const insn = (try findInsn(outer_cfg, ir.InstructionName.define_method)).?;
+    const cfg = insn.data.define_method.func;
+
+    // Creation order: entry(0), then(1), else(2), if_exit(3).
+    const blocks = cfg.blockList();
+    try std.testing.expectEqual(4, blocks.len);
+
+    const rpo = try cfg.reversePostOrder();
+    defer cfg.mem.free(rpo);
+
+    try std.testing.expectEqual(4, rpo.len);
+    // Entry sorts first; the merge (2 predecessors) sorts last.
+    try std.testing.expectEqual(cfg.head, rpo[0]);
+    try std.testing.expectEqual(blocks[3], rpo[3]);
+
+    // Core RPO invariant on this acyclic graph: every block precedes each of
+    // its successors.
+    var index_of: std.AutoHashMapUnmanaged(*BasicBlock, usize) = .empty;
+    defer index_of.deinit(allocator);
+    for (rpo, 0..) |bb, i| try index_of.put(allocator, bb, i);
+    for (rpo) |bb| {
+        for (bb.successors()) |maybe| {
+            const succ = maybe orelse continue;
+            try std.testing.expect(index_of.get(bb).? < index_of.get(succ).?);
+        }
+    }
+}
+
+test "reversePostOrder on a loop: single back-edge, no duplicates" {
+    const allocator = std.testing.allocator;
+
+    const globals = try Globals.init(allocator);
+    defer globals.deinit(allocator);
+
+    const cfg = try compileScope(allocator, globals,
+        \\ i = 0
+        \\ while i < 10
+        \\   i += 1
+        \\ end
+    );
+    defer cfg.deinit();
+
+    const rpo = try cfg.reversePostOrder();
+    defer cfg.mem.free(rpo);
+
+    try std.testing.expectEqual(cfg.head, rpo[0]);
+
+    var index_of: std.AutoHashMapUnmanaged(*BasicBlock, usize) = .empty;
+    defer index_of.deinit(allocator);
+    for (rpo, 0..) |bb, i| {
+        // No block emitted twice.
+        try std.testing.expect(!index_of.contains(bb));
+        try index_of.put(allocator, bb, i);
+    }
+
+    // Exactly one edge points to an equal-or-earlier index — the loop back-edge.
+    var back_edges: usize = 0;
+    for (rpo) |bb| {
+        for (bb.successors()) |maybe| {
+            const succ = maybe orelse continue;
+            if (index_of.get(succ).? <= index_of.get(bb).?) back_edges += 1;
+        }
+    }
+    try std.testing.expectEqual(1, back_edges);
+}
+
+test "reversePostOrder excludes unreachable blocks" {
+    const allocator = std.testing.allocator;
+
+    const globals = try Globals.init(allocator);
+    defer globals.deinit(allocator);
+
+    // Both inner arms return, orphaning the inner merge block (0 preds) — it
+    // still lives in cfg.blocks (see the "dead pred" test above) but is
+    // unreachable from head, so RPO must drop it.
+    const outer_cfg = try compileScope(allocator, globals,
+        \\ def foo x, y
+        \\   if x
+        \\     if y
+        \\       return 1
+        \\     else
+        \\       return 2
+        \\     end
+        \\   else
+        \\     3
+        \\   end
+        \\ end
+    );
+    defer outer_cfg.deinit();
+    const insn = (try findInsn(outer_cfg, ir.InstructionName.define_method)).?;
+    const cfg = insn.data.define_method.func;
+
+    const blocks = cfg.blockList();
+    try std.testing.expectEqual(7, blocks.len);
+    const inner_if_exit = blocks[6];
+    try std.testing.expectEqual(0, inner_if_exit.predecessors.items.len);
+
+    const rpo = try cfg.reversePostOrder();
+    defer cfg.mem.free(rpo);
+
+    try std.testing.expect(rpo.len < blocks.len);
+    for (rpo) |bb| try std.testing.expect(bb != inner_if_exit);
 }
 
 fn findBBWithInsn(cfg: *CFG, name: ir.InstructionName) !?*BasicBlock {
