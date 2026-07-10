@@ -16,6 +16,8 @@ pub const BasicBlock = struct {
     kill_set: BitMap,
     gen_set: BitMap,
     live_in: BitMap,
+    from: usize = 0,
+    to: usize = 0,
 
     pub const DepthFirstIterator = struct {
         seen: std.AutoHashMap(u64, *BasicBlock),

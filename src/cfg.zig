@@ -143,10 +143,13 @@ pub const CFG = struct {
         var insn_id: u64 = 0;
         for (rpo) |block| {
             var iter = block.instructionIter(.{});
+            block.from = insn_id;
+            insn_id += 2;
             while (iter.next()) |insn| {
                 insn.id = insn_id;
-                insn_id += 1;
+                insn_id += 2;
             }
+            block.to = insn_id;
         }
         return insn_id;
     }
@@ -272,6 +275,18 @@ test "CFG from compiler" {
     try std.testing.expectEqual(ir.InstructionName.leave, finish_type);
 }
 
+test "blocks get range set" {
+    const mem = std.testing.allocator;
+    const f = try buildFunc(mem);
+    defer f.cfg.deinit();
+    try f.cfg.analyzeLiveness();
+
+    for (0..4) |id| {
+        try std.testing.expectEqual(f.cfg.blocks[id].startInsn().?.id - 2, f.cfg.blocks[id].from);
+        try std.testing.expectEqual(f.cfg.blocks[id].finishInsn().?.id + 2, f.cfg.blocks[id].to);
+    }
+}
+
 test "live in" {
     const mem = std.testing.allocator;
     const f = try buildFunc(mem);
@@ -283,6 +298,9 @@ test "live in" {
     try expectLiveIn(f.cfg.blocks[1], &.{f.a}); // header
     try expectLiveIn(f.cfg.blocks[2], &.{ f.a, f.acc, f.n }); // body
     try expectLiveIn(f.cfg.blocks[3], &.{ f.a, f.acc }); // exit
+}
+
+test "build intervals" {
 }
 
 test "complex loop with if" {
