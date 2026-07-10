@@ -1,5 +1,6 @@
 const std = @import("std");
 const ir = @import("ir.zig");
+const Insn = ir.InstructionListNode;
 const prism = @import("prism.zig");
 const Compiler = @import("compiler.zig").Compiler;
 const Scope = @import("scope.zig").Scope;
@@ -108,6 +109,20 @@ pub const CFG = struct {
         const po = try self.postOrder();
         std.mem.reverse(*BasicBlock, @constCast(po));
         return po;
+    }
+
+    pub fn linearize(self: *CFG, mem: std.mem.Allocator) ![]const *Insn {
+        const blocks = try self.reversePostOrder();
+        defer self.mem.free(blocks);
+
+        var list: std.ArrayList(*Insn) = .empty;
+        for (blocks) |block| {
+            var iter = block.instructionIter(.{});
+            while (iter.next()) |insn| {
+                try list.append(mem, insn);
+            }
+        }
+        return list.toOwnedSlice(mem);
     }
 
     pub fn blockList(self: *CFG) []const *BasicBlock {
@@ -844,8 +859,7 @@ test "reversePostOrder excludes unreachable blocks" {
         \\ end
     );
     defer outer_cfg.deinit();
-    const insn = (try findInsn(outer_cfg, ir.InstructionName.define_method)).?;
-    const cfg = insn.data.define_method.func;
+    const cfg = outer_cfg.children[0];
 
     const blocks = cfg.blockList();
     try std.testing.expectEqual(7, blocks.len);
@@ -857,6 +871,32 @@ test "reversePostOrder excludes unreachable blocks" {
 
     try std.testing.expect(rpo.len < blocks.len);
     for (rpo) |bb| try std.testing.expect(bb != inner_if_exit);
+}
+
+test "linearize" {
+    const allocator = std.testing.allocator;
+
+    const globals = try Globals.init(allocator);
+    defer globals.deinit(allocator);
+
+    const outer_cfg = try compileScope(allocator, globals,
+        \\ def foo x, y
+        \\   if x
+        \\     if y < 3
+        \\       y + x
+        \\     else
+        \\       x - y
+        \\     end
+        \\   else
+        \\     3
+        \\   end
+        \\ end
+    );
+    defer outer_cfg.deinit();
+    const inner = outer_cfg.children[0];
+    const insns = try inner.linearize(allocator);
+    defer allocator.free(insns);
+    try std.testing.expectEqual(19, insns.len);
 }
 
 fn findBBWithInsn(cfg: *CFG, name: ir.InstructionName) !?*BasicBlock {
