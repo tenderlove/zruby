@@ -21,6 +21,28 @@ pub const InstructionName = enum {
     tst,
 };
 
+/// Forward iterator over an instruction's value inputs. A single leading
+/// operand (`head` — a call's receiver, a cond's condition, a leave/tst input)
+/// is yielded first, then any variadic operands (`rest` — call args or phi
+/// params). Instructions with no value inputs yield nothing.
+pub const InputIter = struct {
+    head: ?*Insn = null,
+    rest: []const *Insn = &[_]*Insn{},
+    idx: usize = 0,
+
+    pub fn next(self: *InputIter) ?*Insn {
+        if (self.head) |h| {
+            self.head = null;
+            return h;
+        }
+        if (self.idx < self.rest.len) {
+            defer self.idx += 1;
+            return self.rest[self.idx];
+        }
+        return null;
+    }
+};
+
 pub const Instruction = union(InstructionName) {
     call: struct {
         const Self = @This();
@@ -90,6 +112,25 @@ pub const Instruction = union(InstructionName) {
         in: *Insn,
     },
 
+    pub fn inputIter(self: Instruction) InputIter {
+        return switch (self) {
+            .call => |x| .{ .head = x.recv, .rest = x.params.items },
+            .cond => |x| .{ .head = x.condition },
+            .leave => |x| .{ .head = x.in },
+            .tst => |x| .{ .head = x.in },
+            .phi => |x| .{ .rest = x.params.items },
+            .define_method,
+            .getparam,
+            .jump,
+            .loadi,
+            .loadstr,
+            .loadnil,
+            .loadtrue,
+            .loadfalse,
+            => .{},
+        };
+    }
+
     pub fn isJump(self: Instruction) bool {
         return switch (self) {
             .jump, .cond => true,
@@ -145,3 +186,95 @@ pub const InstructionListNode = struct {
         return cur;
     }
 };
+
+fn dummyNode(id: usize) InstructionListNode {
+    return .{ .node = .{}, .id = id, .data = .{ .loadnil = .{} } };
+}
+
+test "inputIter: call yields recv then params in order" {
+    const alloc = std.testing.allocator;
+
+    var recv = dummyNode(0);
+    var arg0 = dummyNode(1);
+    var arg1 = dummyNode(2);
+
+    var params: std.ArrayList(*Insn) = .empty;
+    defer params.deinit(alloc);
+    try params.append(alloc, &arg0);
+    try params.append(alloc, &arg1);
+
+    const insn: Instruction = .{ .call = .{ .recv = &recv, .name = "+", .params = params } };
+
+    var it = insn.inputIter();
+    try std.testing.expectEqual(&recv, it.next().?);
+    try std.testing.expectEqual(&arg0, it.next().?);
+    try std.testing.expectEqual(&arg1, it.next().?);
+    try std.testing.expectEqual(@as(?*Insn, null), it.next());
+}
+
+test "inputIter: single-operand instructions yield exactly that operand" {
+    var op = dummyNode(0);
+
+    const insns = [_]Instruction{
+        .{ .cond = .{ .condition = &op, .truthy = undefined, .falsy = undefined } },
+        .{ .leave = .{ .in = &op } },
+        .{ .tst = .{ .in = &op } },
+    };
+
+    for (insns) |insn| {
+        var it = insn.inputIter();
+        try std.testing.expectEqual(&op, it.next().?);
+        try std.testing.expectEqual(@as(?*Insn, null), it.next());
+    }
+}
+
+test "inputIter: phi yields every param" {
+    const alloc = std.testing.allocator;
+
+    var a = dummyNode(0);
+    var b = dummyNode(1);
+
+    var params: std.ArrayList(*Insn) = .empty;
+    defer params.deinit(alloc);
+    try params.append(alloc, &a);
+    try params.append(alloc, &b);
+
+    const insn: Instruction = .{ .phi = .{ .params = params } };
+
+    var it = insn.inputIter();
+    try std.testing.expectEqual(&a, it.next().?);
+    try std.testing.expectEqual(&b, it.next().?);
+    try std.testing.expectEqual(@as(?*Insn, null), it.next());
+}
+
+test "inputIter: empty phi and empty call params yield only the head" {
+    // A phi with no params (operandless — mid-construction shape) yields nothing.
+    const phi: Instruction = .{ .phi = .{ .params = .empty } };
+    var pit = phi.inputIter();
+    try std.testing.expectEqual(@as(?*Insn, null), pit.next());
+
+    // A call with no args still yields its receiver.
+    var recv = dummyNode(0);
+    const call: Instruction = .{ .call = .{ .recv = &recv, .name = "foo", .params = .empty } };
+    var cit = call.inputIter();
+    try std.testing.expectEqual(&recv, cit.next().?);
+    try std.testing.expectEqual(@as(?*Insn, null), cit.next());
+}
+
+test "inputIter: operandless instructions yield nothing" {
+    const insns = [_]Instruction{
+        .{ .jump = .{ .target = undefined } },
+        .{ .getparam = .{ .index = 0 } },
+        .{ .loadi = .{ .val = 7 } },
+        .{ .loadstr = .{ .val = "x" } },
+        .{ .loadnil = .{} },
+        .{ .loadtrue = .{} },
+        .{ .loadfalse = .{} },
+        .{ .define_method = .{ .name = "m", .func = undefined } },
+    };
+
+    for (insns) |insn| {
+        var it = insn.inputIter();
+        try std.testing.expectEqual(@as(?*Insn, null), it.next());
+    }
+}

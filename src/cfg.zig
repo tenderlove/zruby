@@ -116,9 +116,12 @@ pub const CFG = struct {
         defer self.mem.free(blocks);
 
         var list: std.ArrayList(*Insn) = .empty;
+        errdefer list.deinit(mem);
+
         for (blocks) |block| {
             var iter = block.instructionIter(.{});
             while (iter.next()) |insn| {
+                if (insn.alias != null) continue; // dead phi
                 try list.append(mem, insn);
             }
         }
