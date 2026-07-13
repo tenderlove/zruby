@@ -141,6 +141,28 @@ pub const BasicBlock = struct {
         };
     }
 
+    pub const PhiIterator = struct {
+        current: ?*std.DoublyLinkedList.Node,
+
+        pub fn next(self: *PhiIterator) ?*ir.InstructionListNode {
+            while (self.current) |node| {
+                const insn: *ir.InstructionListNode = @fieldParentPtr("node", node);
+                if (!insn.data.isPhi()) {
+                    self.current = null;
+                    return null;
+                }
+                self.current = node.next;
+                if (insn.alias != null) continue; // dead trivial phi
+                return insn;
+            }
+            return null;
+        }
+    };
+
+    pub fn phiIter(self: *BasicBlock) PhiIterator {
+        return .{ .current = self.insns.first };
+    }
+
     pub fn removeInstruction(self: *BasicBlock, mem: std.mem.Allocator, insn: *ir.InstructionListNode) void {
         self.insns.remove(&insn.node);
         // Free anything the instruction payload owns (e.g. .phi/.call params ArrayList).

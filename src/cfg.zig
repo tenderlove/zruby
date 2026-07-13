@@ -8,6 +8,30 @@ const Globals = @import("globals.zig").Globals;
 const BasicBlock = @import("basic_block.zig").BasicBlock;
 const BitMap = std.DynamicBitSetUnmanaged;
 
+pub const Interval = struct {
+    from: u64,
+    to: u64,
+
+    pub fn addRange(self: *Interval, from: u64, to: u64) !void{
+        if (to <= from) {
+            return error.RangeError;
+        }
+        if (from < self.from) {
+            self.from = from;
+        }
+        if (to > self.to) {
+            self.to = to;
+        }
+    }
+
+    pub fn setFrom(self: *Interval, from: u64) void {
+        self.from = from;
+        if (self.to == 0) self.to = from;
+    }
+
+    pub const empty: Interval = .{ .from = std.math.maxInt(u64), .to = 0 };
+};
+
 pub const CFG = struct {
     mem: std.mem.Allocator,
     arena: std.heap.ArenaAllocator, // Owns insns
@@ -15,6 +39,7 @@ pub const CFG = struct {
     head: *BasicBlock,
     blocks: []const *BasicBlock,
     children: []const *CFG,
+    insn_count: u64 = 0,
 
     pub fn build(mem: std.mem.Allocator, scope: *Scope) !*CFG {
         return try scope.cfg(mem);
@@ -73,6 +98,82 @@ pub const CFG = struct {
         return try live_blocks.toOwnedSlice(alloc);
     }
 
+    pub fn buildIntervals(self: *CFG, mem: std.mem.Allocator) ![]Interval {
+        const intervals = try mem.alloc(Interval, self.insn_count);
+        for (intervals) |*iv| iv.* = Interval.empty;
+
+        var live = try BitMap.initEmpty(self.mem, self.insn_count);
+        defer live.deinit(self.mem);
+
+        const rpo = try self.reversePostOrder();
+        defer self.mem.free(rpo);
+
+        // for each block b in reverse order
+        for (rpo) |b| {
+            live.unsetAll();
+            // Union all successors
+            for (b.successors()) |maybe| {
+                const succ = maybe orelse continue;
+
+                // live = union of successor.liveIn for each successor of b
+                live.setUnion(succ.live_in);
+
+                // for each phi function phi of successors of b
+                var phis = succ.phiIter();
+                const idx = succ.predIndexOf(b);
+                while (phis.next()) |phi| {
+                    std.debug.assert(phi.alias == null);
+
+                    // live.add(phi.inputOf(b))
+                    live.set(phi.data.phi.params.items[idx].id);
+                }
+            }
+
+            // for each opnd in live do
+            //   intervals[opnd].addRange(b.from, b.to)
+            {
+                var iter = live.iterator(.{});
+                while (iter.next()) |set| {
+                    try intervals[set].addRange(b.from, b.to);
+                }
+            }
+
+            {
+                // for each operation op of b in reverse order do
+                var iter = b.instructionIter(.{ .direction = .reverse });
+                while (iter.next()) |op| {
+                    if (op.data.isPhi()) break;
+
+                    // for each output operand opnd of op do
+                    if (op.outId()) |id| {
+                        //   invervals[opnd].setFrom(op.id)
+                        intervals[id].setFrom(id);
+                        //   live.remove(opnd)
+                        live.unset(id);
+                    }
+
+                    // for each input operand opd of op do
+                    //   invervals[opd].addRange(b.from, op.id)
+                    var it = op.data.inputIter();
+                    while (it.next()) |opd| {
+                        try intervals[opd.id].addRange(b.from, op.id);
+                        live.set(opd.id);
+                    }
+                }
+            }
+
+            // for each phi function phi of b
+            {
+                var iter = b.phiIter();
+                while (iter.next()) |phi| {
+                    live.unset(phi.id);
+                }
+            }
+        }
+
+        return intervals;
+    }
+
     pub fn analyzeLiveness(self: *CFG) !void {
         const insn_count = try self.numberInsns();
 
@@ -113,9 +214,9 @@ pub const CFG = struct {
                     block_live.setUnion(succ.live_in);
 
                     const idx = succ.predIndexOf(block);
-                    var it = succ.instructionIter(.{});
+                    var it = succ.phiIter();
                     while (it.next()) |insn| {
-                        if (!insn.data.isPhi()) break;
+                        std.debug.assert(insn.alias == null);
                         block_live.set(insn.data.phi.params.items[idx].id);
                     }
                 }
@@ -140,7 +241,7 @@ pub const CFG = struct {
         const rpo = try self.reversePostOrder();
         defer self.mem.free(rpo);
 
-        var insn_id: u64 = 0;
+        var insn_id: u64 = 16;
         for (rpo) |block| {
             var iter = block.instructionIter(.{});
             block.from = insn_id;
@@ -151,6 +252,7 @@ pub const CFG = struct {
             }
             block.to = insn_id;
         }
+        self.insn_count = insn_id;
         return insn_id;
     }
 
@@ -179,7 +281,15 @@ pub const CFG = struct {
             // Emit marker goes on first (deepest), so it pops after every
             // successor subtree has been emitted.
             try stack.append(self.mem, .{ .block = frame.block, .action = .visitSelf });
-            for (frame.block.successors()) |maybe| {
+            // Push successors in reverse so they're *visited* in array order
+            // (a stack pops last-pushed first). This matches a recursive
+            // `successors.each` DFS, so the two-way branch tiebreak lines up
+            // with the Ruby reference: the first successor finishes earliest in
+            // postorder and thus lands latest in RPO (e.g. loop body before
+            // exit).
+            var succs = frame.block.successors();
+            std.mem.reverse(?*BasicBlock, &succs);
+            for (succs) |maybe| {
                 const succ = maybe orelse continue;
                 try stack.append(self.mem, .{ .block = succ, .action = .visitEdges });
             }
@@ -301,6 +411,27 @@ test "live in" {
 }
 
 test "build intervals" {
+    const mem = std.testing.allocator;
+    const f = try buildFunc(mem);
+    defer f.cfg.deinit();
+    try f.cfg.analyzeLiveness();
+    const intervals = try f.cfg.buildIntervals(mem);
+    defer mem.free(intervals);
+
+    const expectRange = struct {
+        fn r(ivs: []const Interval, insn: *Insn, from: u64, to: u64) !void {
+            const iv = ivs[insn.resolve().id];
+            try std.testing.expectEqual(from, iv.from);
+            try std.testing.expectEqual(to, iv.to);
+        }
+    }.r;
+
+    try expectRange(intervals, f.a, 18, 54); // r10: def → last use in exit (a + acc)
+    try expectRange(intervals, f.b, 20, 26); // r11: def → dies on entry→header edge
+    try expectRange(intervals, f.acc, 26, 54); // r12: header phi → last use in exit
+    try expectRange(intervals, f.n, 26, 48); // r13: header phi → last body use (n - 1)
+    try expectRange(intervals, f.acc_next, 44, 52); // r14: body def → back edge (body.to)
+    try expectRange(intervals, f.n_next, 48, 52); // r15: body def → back edge (body.to)
 }
 
 test "complex loop with if" {
@@ -1072,8 +1203,11 @@ fn argList(mem: std.mem.Allocator, items: []const *Insn) !std.ArrayList(*Insn) {
 const BuiltFunc = struct {
     cfg: *CFG,
     a: *Insn, // r10: defined once in entry, only used at exit — live across the loop
+    b: *Insn, // r11: param 1, seeds n; dies on the entry→header edge
     acc: *Insn, // r12: header phi, loop-carried
     n: *Insn, // r13: header phi, loop-carried
+    acc_next: *Insn, // r14: acc * n, defined in body
+    n_next: *Insn, // r15: n - 1, defined in body
 };
 
 ///   def f(a, b)
@@ -1120,8 +1254,10 @@ fn buildFunc(mem: std.mem.Allocator) !BuiltFunc {
     scope.setCurrentBlock(body);
     const acc_b = try scope.readVariable("acc", body);
     const n_b = try scope.readVariable("n", body);
-    try scope.writeVariable("acc", body, try scope.pushCall(acc_b, "*", try argList(mem, &.{n_b})));
-    try scope.writeVariable("n", body, try scope.pushCall(n_b, "-", try argList(mem, &.{try scope.pushLoadi(1)})));
+    const acc_next = try scope.pushCall(acc_b, "*", try argList(mem, &.{n_b})); // r14
+    try scope.writeVariable("acc", body, acc_next);
+    const n_next = try scope.pushCall(n_b, "-", try argList(mem, &.{try scope.pushLoadi(1)})); // r15
+    try scope.writeVariable("n", body, n_next);
     try scope.pushJump(header); // back edge: header's 2nd predecessor
 
     // Header's predecessors are now complete [entry, body] → seal fills the phis.
@@ -1134,7 +1270,15 @@ fn buildFunc(mem: std.mem.Allocator) !BuiltFunc {
     const a_x = try scope.readVariable("a", exit);
     _ = try scope.pushLeave(try scope.pushCall(a_x, "+", try argList(mem, &.{acc_x})));
 
-    return .{ .cfg = try scope.cfg(mem), .a = a, .acc = acc_h, .n = n_h };
+    return .{
+        .cfg = try scope.cfg(mem),
+        .a = a,
+        .b = b,
+        .acc = acc_h,
+        .n = n_h,
+        .acc_next = acc_next,
+        .n_next = n_next,
+    };
 }
 
 /// Assert that exactly `expected` values are live-in to `block`. Resolves phi
