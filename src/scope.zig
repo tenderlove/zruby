@@ -50,7 +50,7 @@ pub const Scope = struct {
         try gop.value_ptr.put(self.allocator, block, value);
     }
 
-    fn tryRemoveTrivialPhi(_: *Scope, phi: *Insn) !*Insn {
+    fn tryRemoveTrivialPhi(phi: *Insn) !*Insn {
         var same: ?*Insn = null;
         for (phi.data.phi.params.items) |raw_op| {
             // Resolve through prior aliases so a phi whose operand-of-record
@@ -74,7 +74,7 @@ pub const Scope = struct {
             const operand = try self.readVariable(name, pred);
             try phi.data.phi.params.append(self.allocator, operand);
         }
-        return try self.tryRemoveTrivialPhi(phi);
+        return try tryRemoveTrivialPhi(phi);
     }
 
     fn readVariableRecursive(self: *Scope, name: []const u8, block: *BasicBlock) error{OutOfMemory}!*Insn {
@@ -138,16 +138,16 @@ pub const Scope = struct {
     /// use-lists; we don't have those, so we re-scan every phi until no new
     /// alias is created. Each phi can be aliased at most once, so this
     /// terminates in O(phis * passes) with passes bounded by phi count.
-    fn simplifyPhis(self: *Scope) !void {
+    fn simplifyPhis(blocks: []const *BasicBlock) !void {
         var changed = true;
         while (changed) {
             changed = false;
-            for (self.blocks.items) |block| {
+            for (blocks) |block| {
                 var it = block.instructionIter(.{});
                 while (it.next()) |insn| {
                     if (insn.data != .phi) continue;
                     if (insn.alias != null) continue;
-                    _ = try self.tryRemoveTrivialPhi(insn);
+                    _ = try tryRemoveTrivialPhi(insn);
                     if (insn.alias != null) changed = true;
                 }
             }
@@ -158,8 +158,8 @@ pub const Scope = struct {
     /// mid-end / interpreter / printer see a clean pointer graph with no
     /// forwarding to chase. Aliased phis are left in the insn list as dead
     /// code (nothing references them anymore) for a future sweep.
-    fn resolveAllOperands(self: *Scope) void {
-        for (self.blocks.items) |block| {
+    fn resolveAllOperands(blocks: []const *BasicBlock) void {
+        for (blocks) |block| {
             var it = block.instructionIter(.{});
             while (it.next()) |insn| {
                 switch (insn.data) {
@@ -185,32 +185,39 @@ pub const Scope = struct {
     /// into the new CFG, then calls the regular `deinit` on the now-empty
     /// scope. No special teardown logic here — `deinit` handles everything.
     pub fn cfg(self: *Scope, mem: std.mem.Allocator) !*CFG {
-        try self.simplifyPhis();
-        self.resolveAllOperands();
-
-        // Well-formedness invariant at the frontend/CFG boundary: every block
-        // handed off must be sealed (no more predecessors coming) and filled
-        // (no more instructions coming). Fill is automatic on terminator
-        // push (pushJump/pushCond/pushLeave); this catches "forgot to seal"
-        // and "block never got a terminator" bugs at the earliest point.
         for (self.blocks.items) |block| {
             assert(block.sealed);
             assert(block.filled);
         }
+
+        // Drop blocks unreachable from the entry and renumber the survivors
+        // densely, so the CFG only ever points at live blocks (block.name ==
+        // its index in `blocks`). The sweep also detaches each dead block from
+        // its live successors, dropping the matching phi operands. Takes
+        // ownership of `self.blocks`, so clear the field to avoid a double-free
+        // in `deinit`.
+        const blocks = try CFG.sweepUnreachableBlocks(self.allocator, self.entry_block, self.blocks);
+        self.blocks = .empty;
+
+        // Clean phis *after* the sweep: dropping a dead predecessor's operand
+        // can leave a phi with a single real input, which simplifyPhis then
+        // folds away. Resolve operands last so nothing points at a folded phi.
+        try simplifyPhis(blocks);
+        resolveAllOperands(blocks);
 
         // Move the arena out. Replace with a fresh empty one so the
         // subsequent `deinit()` finds nothing to free.
         const arena_out = self.arena;
         self.arena = std.heap.ArenaAllocator.init(self.allocator);
 
-        // toOwnedSlice on blocks/children leaves them as empty ArrayLists,
-        // so deinit's loops walk zero elements.
+        // toOwnedSlice on children leaves it an empty ArrayList, so deinit's
+        // loop walks zero elements.
         const cfg_ptr = try CFG.init(
             mem,
             self.name,
             arena_out,
             self.entry_block,
-            try self.blocks.toOwnedSlice(mem),
+            blocks,
             try self.children.toOwnedSlice(self.allocator),
         );
 

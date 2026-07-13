@@ -39,7 +39,6 @@ pub const CFG = struct {
     head: *BasicBlock,
     blocks: []const *BasicBlock,
     children: []const *CFG,
-    insn_count: u64 = 0,
 
     pub fn build(mem: std.mem.Allocator, scope: *Scope) !*CFG {
         return try scope.cfg(mem);
@@ -76,33 +75,61 @@ pub const CFG = struct {
     }
 
     pub fn sweepUnreachableBlocks(alloc: std.mem.Allocator, head: *BasicBlock, blocks: std.ArrayList(*BasicBlock)) ![]const *BasicBlock {
-        for (blocks.items) |block| {
-            block.reachable = false;
-        }
+        var live = blocks;
+
+        var reachable = try BitMap.initEmpty(alloc, live.items.len);
+        defer reachable.deinit(alloc);
 
         var iter = try head.depthFirstIterator(alloc);
-        defer iter.dealloc(alloc);
-
+        defer iter.deinit(alloc);
         while (try iter.next(alloc)) |bb| {
-            bb.reachable = true;
+            reachable.set(bb.name);
         }
 
-        var live_blocks: std.ArrayList(*BasicBlock) = .empty;
-        defer live_blocks.deinit(alloc);
-
-        for (blocks.items) |block| {
-            if (block.reachable) {
-                try live_blocks.append(alloc, block);
+        // Detach each dead block from any *live* successor before freeing it: a
+        // dead block can still hold a jump/cond into a reachable block (e.g. an
+        // inner merge that both arms return past, whose fallthrough targets an
+        // outer merge). Drop the dead predecessor from the successor and remove
+        // the phi operand that rode that edge (phi params are predecessor-
+        // ordered), so the successor is never left with a dangling pred or a
+        // stale operand. The now-shorter phi may become trivial; the caller
+        // runs simplifyPhis afterwards to fold it.
+        for (live.items) |block| {
+            if (reachable.isSet(block.name)) continue;
+            for (block.successors()) |maybe| {
+                const succ = maybe orelse continue;
+                if (!reachable.isSet(succ.name)) continue; // dead→dead: succ is freed anyway
+                const idx = succ.predIndexOf(block);
+                var phis = succ.phiIter();
+                while (phis.next()) |phi| {
+                    _ = phi.data.phi.params.orderedRemove(idx);
+                }
+                _ = succ.predecessors.orderedRemove(idx);
             }
         }
-        return try live_blocks.toOwnedSlice(alloc);
+
+        // Compact reachable blocks to the front (preserving order), renumber
+        // them, and free the rest. We read each block's original name before
+        // overwriting it, so querying `reachable` by name stays correct.
+        var w: usize = 0;
+        for (live.items) |block| {
+            if (reachable.isSet(block.name)) {
+                block.name = w;
+                live.items[w] = block;
+                w += 1;
+            } else {
+                block.deinit(alloc);
+            }
+        }
+        live.shrinkRetainingCapacity(w);
+        return try live.toOwnedSlice(alloc);
     }
 
-    pub fn buildIntervals(self: *CFG, mem: std.mem.Allocator) ![]Interval {
-        const intervals = try mem.alloc(Interval, self.insn_count);
+    pub fn buildIntervals(self: *CFG, mem: std.mem.Allocator, info: *const CFGInfo) ![]Interval {
+        const intervals = try mem.alloc(Interval, info.insn_count);
         for (intervals) |*iv| iv.* = Interval.empty;
 
-        var live = try BitMap.initEmpty(self.mem, self.insn_count);
+        var live = try BitMap.initEmpty(self.mem, info.insn_count);
         defer live.deinit(self.mem);
 
         const rpo = try self.reversePostOrder();
@@ -116,7 +143,7 @@ pub const CFG = struct {
                 const succ = maybe orelse continue;
 
                 // live = union of successor.liveIn for each successor of b
-                live.setUnion(succ.live_in);
+                live.setUnion(info.liveIn(succ).*);
 
                 // for each phi function phi of successors of b
                 var phis = succ.phiIter();
@@ -174,26 +201,73 @@ pub const CFG = struct {
         return intervals;
     }
 
-    pub fn analyzeLiveness(self: *CFG) !void {
+    pub const BlockInfo = struct {
+        kill_set: BitMap,
+        gen_set: BitMap,
+        live_in: BitMap,
+
+        fn initEmpty(mem: std.mem.Allocator, n: usize) !BlockInfo {
+            return .{
+                .kill_set = try BitMap.initEmpty(mem, n),
+                .gen_set = try BitMap.initEmpty(mem, n),
+                .live_in = try BitMap.initEmpty(mem, n),
+            };
+        }
+
+        fn deinit(self: *BlockInfo, mem: std.mem.Allocator) void {
+            self.kill_set.deinit(mem);
+            self.gen_set.deinit(mem);
+            self.live_in.deinit(mem);
+        }
+    };
+
+    pub const CFGInfo = struct {
+        mem: std.mem.Allocator,
+        insn_count: u64,
+        block_infos: []BlockInfo,
+
+        /// The block's info, keyed by its name.
+        pub fn get(self: *const CFGInfo, block: *BasicBlock) *BlockInfo {
+            return &self.block_infos[block.name];
+        }
+
+        /// Convenience: the block's live-in set.
+        pub fn liveIn(self: *const CFGInfo, block: *BasicBlock) *const BitMap {
+            return &self.get(block).live_in;
+        }
+
+        pub fn deinit(self: *CFGInfo) void {
+            for (self.block_infos) |*bi| bi.deinit(self.mem);
+            self.mem.free(self.block_infos);
+        }
+    };
+
+    pub fn analyzeLiveness(self: *CFG, mem: std.mem.Allocator) !CFGInfo {
         const insn_count = try self.numberInsns();
+
+        const block_infos = try mem.alloc(BlockInfo, self.blocks.len);
+        errdefer mem.free(block_infos);
+        for (block_infos, 0..) |*bi, i| {
+            errdefer for (block_infos[0..i]) |*p| p.deinit(mem);
+            bi.* = try BlockInfo.initEmpty(mem, insn_count);
+        }
 
         const rpo = try self.reversePostOrder();
         defer self.mem.free(rpo);
 
-        // Compute initial liveness
+        // gen/kill: a def kills; a use gens. Phi params are uses on the
+        // predecessor edge, not here, so they're excluded from gen.
         for (rpo) |block| {
-            try block.kill_set.resize(self.mem, insn_count, false);
-            try block.gen_set.resize(self.mem, insn_count, false);
-            try block.live_in.resize(self.mem, insn_count, false);
+            const bi = &block_infos[block.name];
             var iter = block.instructionIter(.{});
             while (iter.next()) |insn| {
                 if (insn.outId()) |id| {
-                    block.kill_set.set(id);
+                    bi.kill_set.set(id);
                 }
                 if (!insn.data.isPhi()) { // Don't add phi params to the gen set
                     var opiter = insn.data.inputIter();
                     while (opiter.next()) |op| {
-                        block.gen_set.set(op.id);
+                        bi.gen_set.set(op.id);
                     }
                 }
             }
@@ -207,11 +281,12 @@ pub const CFG = struct {
         while (changed) {
             changed = false;
             for (rpo) |block| {
+                const bi = &block_infos[block.name];
                 block_live.unsetAll();
 
                 for (block.successors()) |maybe| {
                     const succ = maybe orelse continue;
-                    block_live.setUnion(succ.live_in);
+                    block_live.setUnion(block_infos[succ.name].live_in);
 
                     const idx = succ.predIndexOf(block);
                     var it = succ.phiIter();
@@ -220,21 +295,23 @@ pub const CFG = struct {
                         block_live.set(insn.data.phi.params.items[idx].id);
                     }
                 }
-                block_live.setUnion(block.gen_set);
+                block_live.setUnion(bi.gen_set);
 
-                var not_kill = try block.kill_set.clone(self.mem);
+                var not_kill = try bi.kill_set.clone(self.mem);
                 defer not_kill.deinit(self.mem);
                 not_kill.toggleAll();
 
                 block_live.setIntersection(not_kill);
-                if (!block.live_in.eql(block_live)) {
+                if (!bi.live_in.eql(block_live)) {
                     changed = true;
                     // Replace block live_in with block_live
-                    block.live_in.unsetAll();
-                    block.live_in.setUnion(block_live);
+                    bi.live_in.unsetAll();
+                    bi.live_in.setUnion(block_live);
                 }
             }
         }
+
+        return .{ .mem = mem, .insn_count = insn_count, .block_infos = block_infos };
     }
 
     fn numberInsns(self: *CFG) !u64 {
@@ -252,7 +329,6 @@ pub const CFG = struct {
             }
             block.to = insn_id;
         }
-        self.insn_count = insn_id;
         return insn_id;
     }
 
@@ -389,7 +465,8 @@ test "blocks get range set" {
     const mem = std.testing.allocator;
     const f = try buildFunc(mem);
     defer f.cfg.deinit();
-    try f.cfg.analyzeLiveness();
+    var info = try f.cfg.analyzeLiveness(mem);
+    defer info.deinit();
 
     for (0..4) |id| {
         try std.testing.expectEqual(f.cfg.blocks[id].startInsn().?.id - 2, f.cfg.blocks[id].from);
@@ -401,21 +478,23 @@ test "live in" {
     const mem = std.testing.allocator;
     const f = try buildFunc(mem);
     defer f.cfg.deinit();
-    try f.cfg.analyzeLiveness();
+    var info = try f.cfg.analyzeLiveness(mem);
+    defer info.deinit();
     // Mirrors regalloc/test.rb test_live_in, asserting values by name:
     //   b1 [], b2 [r10], b3 [r10, r12, r13], b4 [r10, r12]
-    try expectLiveIn(f.cfg.blocks[0], &.{}); // entry
-    try expectLiveIn(f.cfg.blocks[1], &.{f.a}); // header
-    try expectLiveIn(f.cfg.blocks[2], &.{ f.a, f.acc, f.n }); // body
-    try expectLiveIn(f.cfg.blocks[3], &.{ f.a, f.acc }); // exit
+    try expectLiveIn(&info, f.cfg.blocks[0], &.{}); // entry
+    try expectLiveIn(&info, f.cfg.blocks[1], &.{f.a}); // header
+    try expectLiveIn(&info, f.cfg.blocks[2], &.{ f.a, f.acc, f.n }); // body
+    try expectLiveIn(&info, f.cfg.blocks[3], &.{ f.a, f.acc }); // exit
 }
 
 test "build intervals" {
     const mem = std.testing.allocator;
     const f = try buildFunc(mem);
     defer f.cfg.deinit();
-    try f.cfg.analyzeLiveness();
-    const intervals = try f.cfg.buildIntervals(mem);
+    var info = try f.cfg.analyzeLiveness(mem);
+    defer info.deinit();
+    const intervals = try f.cfg.buildIntervals(mem, &info);
     defer mem.free(intervals);
 
     const expectRange = struct {
@@ -636,7 +715,9 @@ test "if with return in both branches doesn't double-terminate else" {
     const method_cfg = insn.data.define_method.func;
 
     const blocks = method_cfg.blockList();
-    try std.testing.expectEqual(4, blocks.len);
+    // entry, then, else. The if_exit merge is unreachable (both arms return)
+    // and swept away when the Scope hands off the CFG.
+    try std.testing.expectEqual(3, blocks.len);
 
     const then_block = blocks[1];
     const else_block = blocks[2];
@@ -672,11 +753,12 @@ test "if with return in both branches doesn't double-terminate else" {
 }
 
 // Code after an `if` whose branches both `return` must not land in the
-// already-terminated else block. compileIfNode should park current_block on
-// `if_exit` even in the both-terminated case so downstream compilation
-// emits into an unreachable-but-well-formed merge block rather than
-// scribbling past a terminator.
-test "code after both-branch-return if lands in if_exit" {
+// already-terminated else block. compileIfNode parks current_block on a fresh
+// `if_exit` even in the both-terminated case, so the trailing `99` emits into
+// that well-formed merge rather than scribbling past the else's terminator.
+// if_exit is unreachable (nothing jumps to it), so the finished CFG sweeps it
+// away — the observable guarantee is that the else arm stays clean.
+test "dead code after both-branch-return if is swept" {
     const allocator = std.testing.allocator;
 
     const globals = try Globals.init(allocator);
@@ -697,40 +779,36 @@ test "code after both-branch-return if lands in if_exit" {
     const method_cfg = insn.data.define_method.func;
 
     const blocks = method_cfg.blockList();
-    try std.testing.expectEqual(4, blocks.len);
+    // entry, then, else. The if_exit that caught the trailing `99` is
+    // unreachable and gets swept, so only three blocks survive.
+    try std.testing.expectEqual(3, blocks.len);
 
     const else_block = blocks[2];
-    const if_exit = blocks[3];
 
-    // Else arm is exactly `loadi 2; leave`. The `99` must NOT land here.
+    // Else arm is exactly `loadi 2; leave`. The `99` must NOT land here — it
+    // was emitted into the (now swept) if_exit, not appended past the return.
     try std.testing.expectEqual(2, else_block.insnCount());
-
-    // The trailing `99` (loadi 99) and scope-final `leave` must land in
-    // if_exit. If compileIfNode failed to move current_block there, this
-    // block would be empty.
-    try std.testing.expect(if_exit.insnCount() >= 2);
     try std.testing.expectEqual(
         ir.InstructionName.leave,
-        @as(ir.InstructionName, if_exit.finishInsn().?.data),
+        @as(ir.InstructionName, else_block.finishInsn().?.data),
     );
 }
 
 // When an inner `if` has `return` in both arms, the outer `if`'s then-arm
-// never falls through. In an ideal IR, the outer merge (outer_if_exit)
-// would end up with a single reachable predecessor (the outer else side)
-// and no phi, since only one arm actually reached it.
+// never falls through. During construction compileIfNode still parks on a
+// fresh `inner_if_exit` (with a loadnil), which the outer sees as
+// non-terminated — so it pushes `jump outer_if_exit`, giving outer_if_exit a
+// second predecessor and a phi whose then-operand lives in the dead
+// inner_if_exit.
 //
-// Because compileIfNode's both-terminated case parks current_block on a
-// fresh `inner_if_exit` with a `loadnil` in it, the outer sees
-// `isTerminated() == false` on that block, pushes a `jump outer_if_exit`,
-// and outer_if_exit ends up with a phi whose then-arm operand traces back
-// to a value in an unreachable block (inner_if_exit has 0 preds).
-//
-// Semantically this is fine — inner_if_exit is dead, so its jump/phi
-// contribution is dead too, and an unreachable-block sweep would prune it.
-// But the emitted CFG is uglier than it needs to be. Test documents the
-// current behavior so a future propagation fix is a visible diff.
-test "nested if with both-branch returns leaves outer merge with dead pred" {
+// The Scope's finishing sweep cleans this up: inner_if_exit is unreachable
+// (both inner arms returned, so it has 0 preds), so it is pruned. As it goes,
+// its `jump outer_if_exit` edge is detached — outer_if_exit drops back to a
+// single predecessor (the outer else side) and the matching phi operand is
+// removed, leaving a single-input phi that simplifyPhis folds away. So the
+// finished CFG has the ideal shape: outer_if_exit with one pred and no live
+// phi.
+test "nested if with both-branch returns: dead inner merge and its edge are swept" {
     const allocator = std.testing.allocator;
 
     const globals = try Globals.init(allocator);
@@ -754,22 +832,19 @@ test "nested if with both-branch returns leaves outer merge with dead pred" {
     const method_cfg = insn.data.define_method.func;
 
     const blocks = method_cfg.blockList();
-    // entry, outer_then, outer_else, outer_if_exit, inner_then, inner_else,
-    // inner_if_exit — 7 total. Inner blocks are created inside outer_then's
-    // compileNode call, so ordering is:
+    // The dead inner_if_exit (originally block 6) is swept, so six blocks
+    // survive, renumbered densely in creation order:
     //   0 entry
     //   1 outer_then
     //   2 outer_else
     //   3 outer_if_exit
     //   4 inner_then
     //   5 inner_else
-    //   6 inner_if_exit
-    try std.testing.expectEqual(7, blocks.len);
+    try std.testing.expectEqual(6, blocks.len);
 
     const outer_if_exit = blocks[3];
     const inner_then = blocks[4];
     const inner_else = blocks[5];
-    const inner_if_exit = blocks[6];
 
     // Both inner arms end in `.leave` — the returns.
     try std.testing.expectEqual(
@@ -781,26 +856,13 @@ test "nested if with both-branch returns leaves outer merge with dead pred" {
         @as(ir.InstructionName, inner_else.finishInsn().?.data),
     );
 
-    // inner_if_exit is orphan: 0 predecessors (both inner arms terminated).
-    try std.testing.expectEqual(0, inner_if_exit.predecessors.items.len);
+    // The dead inner_if_exit's `jump outer_if_exit` edge was detached: the
+    // outer merge is back to a single predecessor (the outer else side)...
+    try std.testing.expectEqual(1, outer_if_exit.predecessors.items.len);
 
-    // But outer sees inner_if_exit as non-terminated (its terminator is a
-    // jump to outer_if_exit, added by outer's compileIfNode) — so
-    // outer_if_exit gets 2 predecessors and a phi.
-    try std.testing.expectEqual(
-        ir.InstructionName.jump,
-        @as(ir.InstructionName, inner_if_exit.finishInsn().?.data),
-    );
-    try std.testing.expectEqual(2, outer_if_exit.predecessors.items.len);
-
-    // outer_if_exit's first insn is a phi — documenting the dead-operand
-    // situation. A future fix would either propagate termination up (so
-    // outer_if_exit has 1 pred and no phi) or run a sweep that prunes
-    // unreachable blocks and simplifies trivial phis.
-    try std.testing.expectEqual(
-        ir.InstructionName.phi,
-        @as(ir.InstructionName, outer_if_exit.startInsn().?.data),
-    );
+    // ...and the now single-input phi was folded away, so no live phi remains.
+    var phis = outer_if_exit.phiIter();
+    try std.testing.expectEqual(@as(?*Insn, null), phis.next());
 }
 
 // Regular `while`: `next` jumps to the loop header (the block that
@@ -1081,15 +1143,15 @@ test "reversePostOrder on a loop: single back-edge, no duplicates" {
     try std.testing.expectEqual(1, back_edges);
 }
 
-test "reversePostOrder excludes unreachable blocks" {
+test "finished CFG has no unreachable blocks" {
     const allocator = std.testing.allocator;
 
     const globals = try Globals.init(allocator);
     defer globals.deinit(allocator);
 
-    // Both inner arms return, orphaning the inner merge block (0 preds) — it
-    // still lives in cfg.blocks (see the "dead pred" test above) but is
-    // unreachable from head, so RPO must drop it.
+    // Both inner arms return, orphaning the inner merge block. The Scope's
+    // finishing sweep drops it from cfg.blocks, so every surviving block is
+    // reachable from head and RPO visits all of them.
     const outer_cfg = try compileScope(allocator, globals,
         \\ def foo x, y
         \\   if x
@@ -1107,15 +1169,13 @@ test "reversePostOrder excludes unreachable blocks" {
     const cfg = outer_cfg.children[0];
 
     const blocks = cfg.blockList();
-    try std.testing.expectEqual(7, blocks.len);
-    const inner_if_exit = blocks[6];
-    try std.testing.expectEqual(0, inner_if_exit.predecessors.items.len);
+    try std.testing.expectEqual(6, blocks.len);
 
     const rpo = try cfg.reversePostOrder();
     defer cfg.mem.free(rpo);
 
-    try std.testing.expect(rpo.len < blocks.len);
-    for (rpo) |bb| try std.testing.expect(bb != inner_if_exit);
+    // No unreachable blocks remain, so RPO covers the whole block list.
+    try std.testing.expectEqual(blocks.len, rpo.len);
 }
 
 test "linearize" {
@@ -1283,10 +1343,11 @@ fn buildFunc(mem: std.mem.Allocator) !BuiltFunc {
 
 /// Assert that exactly `expected` values are live-in to `block`. Resolves phi
 /// aliases so callers can pass the pre-simplification handles from BuiltFunc.
-fn expectLiveIn(block: *BasicBlock, expected: []const *Insn) !void {
-    try std.testing.expectEqual(expected.len, block.live_in.count());
+fn expectLiveIn(info: *const CFG.CFGInfo, block: *BasicBlock, expected: []const *Insn) !void {
+    const live_in = info.liveIn(block);
+    try std.testing.expectEqual(expected.len, live_in.count());
     for (expected) |insn| {
-        try std.testing.expect(block.live_in.isSet(insn.resolve().id));
+        try std.testing.expect(live_in.isSet(insn.resolve().id));
     }
 }
 

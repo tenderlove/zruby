@@ -8,14 +8,10 @@ const BitMap = std.DynamicBitSetUnmanaged;
 pub const BasicBlock = struct {
     name: u64,
     entry: bool,
-    reachable: bool = false,
     insns: ir.InstructionList,
     predecessors: std.ArrayList(*BasicBlock),
     sealed: bool = false,
     filled: bool = false,
-    kill_set: BitMap,
-    gen_set: BitMap,
-    live_in: BitMap,
     from: usize = 0,
     to: usize = 0,
 
@@ -52,9 +48,6 @@ pub const BasicBlock = struct {
             .entry = entry,
             .insns = ir.InstructionList{},
             .predecessors = .empty,
-            .kill_set = .{},
-            .gen_set = .{},
-            .live_in = .{},
         };
 
         return block;
@@ -202,9 +195,6 @@ pub const BasicBlock = struct {
             @as(*ir.InstructionListNode, @fieldParentPtr("node", insn)).data.deinit(alloc);
         }
         self.predecessors.deinit(alloc);
-        self.kill_set.deinit(alloc);
-        self.gen_set.deinit(alloc);
-        self.live_in.deinit(alloc);
         alloc.destroy(self);
     }
 };
