@@ -60,6 +60,29 @@ pub const BasicBlock = struct {
         unreachable;
     }
 
+    /// A block is a loop header iff it has a retreating-edge predecessor
+    /// (pred.from >= self.from in RPO numbering). Requires numberInsns to have
+    /// run so `from`/`to` are current.
+    pub fn isLoopHeader(self: *BasicBlock) bool {
+        for (self.predecessors.items) |p| {
+            if (p.from >= self.from) return true;
+        }
+        return false;
+    }
+
+    /// Loop-end position of a header: max `.to` over its predecessors. For a
+    /// header the max is always a latch (the pre-loop entry pred precedes the
+    /// header in RPO, so its .to is smaller) — no back-edge filter needed.
+    /// Reducible loops only.
+    pub fn loopEnd(self: *BasicBlock) usize {
+        std.debug.assert(self.isLoopHeader());
+        var end: usize = self.to;
+        for (self.predecessors.items) |p| {
+            if (p.to > end) end = p.to;
+        }
+        return end;
+    }
+
     pub fn depthFirstIterator(self: *BasicBlock, alloc: std.mem.Allocator) !DepthFirstIterator {
         var worklist: std.ArrayList(*BasicBlock) = .empty;
         try worklist.append(alloc, self);

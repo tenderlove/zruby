@@ -143,7 +143,7 @@ pub const CFG = struct {
                 const succ = maybe orelse continue;
 
                 // live = union of successor.liveIn for each successor of b
-                live.setUnion(info.liveIn(succ).*);
+                live.setUnion(info.liveIn(succ));
 
                 // for each phi function phi of successors of b
                 var phis = succ.phiIter();
@@ -196,6 +196,19 @@ pub const CFG = struct {
                     live.unset(phi.id);
                 }
             }
+
+            // Wimmer loop-header extension: values live at a loop header are
+            // live across the whole loop body, so extend them to the loop end.
+            // Subsumed by the global liveness fixpoint for single-range
+            // Intervals today; needed once Intervals carry holes (see
+            // docs/lifetime-holes.md).
+            if (b.isLoopHeader()) {
+                const loop_end = b.loopEnd();
+                var it = live.iterator(.{});
+                while (it.next()) |id| {
+                    try intervals[id].addRange(b.from, loop_end);
+                }
+            }
         }
 
         return intervals;
@@ -227,13 +240,13 @@ pub const CFG = struct {
         block_infos: []BlockInfo,
 
         /// The block's info, keyed by its name.
-        pub fn get(self: *const CFGInfo, block: *BasicBlock) *BlockInfo {
+        pub fn get(self: *const CFGInfo, block: *BasicBlock) *const BlockInfo {
             return &self.block_infos[block.name];
         }
 
         /// Convenience: the block's live-in set.
-        pub fn liveIn(self: *const CFGInfo, block: *BasicBlock) *const BitMap {
-            return &self.get(block).live_in;
+        pub fn liveIn(self: *const CFGInfo, block: *BasicBlock) BitMap {
+            return self.get(block).live_in;
         }
 
         pub fn deinit(self: *CFGInfo) void {
@@ -242,9 +255,13 @@ pub const CFG = struct {
         }
     };
 
-    pub fn analyzeLiveness(self: *CFG, mem: std.mem.Allocator) !CFGInfo {
+    pub fn analyze(self: *CFG, mem: std.mem.Allocator) !CFGInfo {
         const insn_count = try self.numberInsns();
+        const block_infos = try self.analyzeLiveness(mem, insn_count);
+        return .{ .mem = mem, .insn_count = insn_count, .block_infos = block_infos };
+    }
 
+    fn analyzeLiveness(self: *CFG, mem: std.mem.Allocator, insn_count: u64) ![]BlockInfo {
         const block_infos = try mem.alloc(BlockInfo, self.blocks.len);
         errdefer mem.free(block_infos);
         for (block_infos, 0..) |*bi, i| {
@@ -311,7 +328,7 @@ pub const CFG = struct {
             }
         }
 
-        return .{ .mem = mem, .insn_count = insn_count, .block_infos = block_infos };
+        return block_infos;
     }
 
     fn numberInsns(self: *CFG) !u64 {
@@ -465,7 +482,7 @@ test "blocks get range set" {
     const mem = std.testing.allocator;
     const f = try buildFunc(mem);
     defer f.cfg.deinit();
-    var info = try f.cfg.analyzeLiveness(mem);
+    var info = try f.cfg.analyze(mem);
     defer info.deinit();
 
     for (0..4) |id| {
@@ -478,7 +495,7 @@ test "live in" {
     const mem = std.testing.allocator;
     const f = try buildFunc(mem);
     defer f.cfg.deinit();
-    var info = try f.cfg.analyzeLiveness(mem);
+    var info = try f.cfg.analyze(mem);
     defer info.deinit();
     // Mirrors regalloc/test.rb test_live_in, asserting values by name:
     //   b1 [], b2 [r10], b3 [r10, r12, r13], b4 [r10, r12]
@@ -492,7 +509,7 @@ test "build intervals" {
     const mem = std.testing.allocator;
     const f = try buildFunc(mem);
     defer f.cfg.deinit();
-    var info = try f.cfg.analyzeLiveness(mem);
+    var info = try f.cfg.analyze(mem);
     defer info.deinit();
     const intervals = try f.cfg.buildIntervals(mem, &info);
     defer mem.free(intervals);
@@ -511,6 +528,97 @@ test "build intervals" {
     try expectRange(intervals, f.n, 26, 48); // r13: header phi → last body use (n - 1)
     try expectRange(intervals, f.acc_next, 44, 52); // r14: body def → back edge (body.to)
     try expectRange(intervals, f.n_next, 48, 52); // r15: body def → back edge (body.to)
+}
+
+test "loop header detection and loopEnd (Wimmer CFG)" {
+    const mem = std.testing.allocator;
+    const f = try buildFunc(mem);
+    defer f.cfg.deinit();
+    var info = try f.cfg.analyze(mem);
+    defer info.deinit();
+
+    // Block 1 is the loop header (the body, block 2, has the back edge into
+    // it); no other block is.
+    try std.testing.expect(f.cfg.blocks[1].isLoopHeader());
+    try std.testing.expect(!f.cfg.blocks[0].isLoopHeader());
+    try std.testing.expect(!f.cfg.blocks[2].isLoopHeader());
+    try std.testing.expect(!f.cfg.blocks[3].isLoopHeader());
+
+    // loopEnd == the latch's (body block's) `.to`.
+    try std.testing.expectEqual(f.cfg.blocks[2].to, f.cfg.blocks[1].loopEnd());
+}
+
+test "loop header detection with next" {
+    const allocator = std.testing.allocator;
+
+    const globals = try Globals.init(allocator);
+    defer globals.deinit(allocator);
+
+    const cfg = try compileScope(allocator, globals,
+        \\ i = 10
+        \\ while i > 0
+        \\   i -= 1
+        \\   next if i == 5
+        \\   puts i
+        \\ end
+    );
+    defer cfg.deinit();
+
+    var info = try cfg.analyze(allocator);
+    defer info.deinit();
+
+    const blocks = cfg.blockList();
+    try std.testing.expectEqual(7, blocks.len);
+
+    // Only the header (block 1) is a loop header; the `next`-if diamond
+    // (blocks 4..6) and everything else are not.
+    for (blocks, 0..) |bb, idx| {
+        try std.testing.expectEqual(idx == 1, bb.isLoopHeader());
+    }
+
+    // loopEnd == max `.to` over the *latches* (back-edge preds). Cross-checks
+    // the max-over-all-preds implementation: the pre-loop entry pred is present
+    // but must be excluded because it precedes the header in RPO.
+    const header = blocks[1];
+    var latch_max: usize = 0;
+    var saw_entry = false;
+    for (header.predecessors.items) |p| {
+        if (p.from >= header.from) {
+            if (p.to > latch_max) latch_max = p.to;
+        } else {
+            saw_entry = true;
+        }
+    }
+    try std.testing.expect(saw_entry);
+    try std.testing.expectEqual(latch_max, header.loopEnd());
+}
+
+test "no loop headers in an acyclic CFG" {
+    const allocator = std.testing.allocator;
+
+    const globals = try Globals.init(allocator);
+    defer globals.deinit(allocator);
+
+    const cfg = try compileScope(allocator, globals,
+        \\ def foo y
+        \\   if y < 3
+        \\     y + 1
+        \\   else
+        \\     y + 4
+        \\   end
+        \\ end
+    );
+    defer cfg.deinit();
+
+    const insn = (try findInsn(cfg, ir.InstructionName.define_method)).?;
+    const methodcfg = insn.data.define_method.func;
+
+    var info = try methodcfg.analyze(allocator);
+    defer info.deinit();
+
+    for (methodcfg.blockList()) |bb| {
+        try std.testing.expect(!bb.isLoopHeader());
+    }
 }
 
 test "complex loop with if" {
