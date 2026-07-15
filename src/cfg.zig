@@ -9,27 +9,41 @@ const BasicBlock = @import("basic_block.zig").BasicBlock;
 const BitMap = std.DynamicBitSetUnmanaged;
 
 pub const Interval = struct {
-    from: u64,
-    to: u64,
+    pub const Range = struct {
+        from: u64,
+        to: u64,
+    };
 
-    pub fn addRange(self: *Interval, from: u64, to: u64) !void{
-        if (to <= from) {
-            return error.RangeError;
+    ranges: std.ArrayList(Range),
+
+    pub fn addRange(self: *Interval, mem: std.mem.Allocator, from: u64, to: u64) !void {
+        std.debug.assert(from < to);
+
+        if (self.ranges.items.len > 0) {
+            const last = &self.ranges.items[self.ranges.items.len - 1];
+            if (last.from <= to) {
+                last.from = @min(last.from, from);
+                last.to = @max(last.to, to);
+                return;
+            }
         }
-        if (from < self.from) {
-            self.from = from;
-        }
-        if (to > self.to) {
-            self.to = to;
+        // A hole separates the new range from `last` → push a fresh range.
+        try self.ranges.append(mem, .{ .from = from, .to = to });
+    }
+
+    pub fn setFrom(self: *Interval, mem: std.mem.Allocator, from: u64) !void {
+        if (self.ranges.items.len > 0) {
+            self.ranges.items[self.ranges.items.len - 1].from = from;
+        } else {
+            try self.ranges.append(mem, .{ .from = from, .to = from + 1 });
         }
     }
 
-    pub fn setFrom(self: *Interval, from: u64) void {
-        self.from = from;
-        if (self.to == 0) self.to = from;
+    pub fn deinit(self: *Interval, mem: std.mem.Allocator) void {
+        self.ranges.deinit(mem);
     }
 
-    pub const empty: Interval = .{ .from = std.math.maxInt(u64), .to = 0 };
+    pub const empty: Interval = .{ .ranges = .empty };
 };
 
 pub const CFG = struct {
@@ -39,6 +53,7 @@ pub const CFG = struct {
     head: *BasicBlock,
     blocks: []const *BasicBlock,
     children: []const *CFG,
+    insn_count: u64,
 
     pub fn build(mem: std.mem.Allocator, scope: *Scope) !*CFG {
         return try scope.cfg(mem);
@@ -49,17 +64,19 @@ pub const CFG = struct {
         name: []const u8,
         arena: std.heap.ArenaAllocator,
         head: *BasicBlock,
-        blocks: []const *BasicBlock,
         children: []const *CFG,
     ) !*CFG {
         const cfg = try mem.create(CFG);
+
+        const rpo = try reversePostOrder(mem, head);
 
         cfg.* = CFG{
             .mem = mem,
             .name = name,
             .arena = arena,
             .head = head,
-            .blocks = blocks,
+            .blocks = rpo,
+            .insn_count = try numberInsns(rpo),
             .children = children,
         };
 
@@ -132,11 +149,13 @@ pub const CFG = struct {
         var live = try BitMap.initEmpty(self.mem, info.insn_count);
         defer live.deinit(self.mem);
 
-        const rpo = try self.reversePostOrder();
-        defer self.mem.free(rpo);
+        const rpo = self.blocks;
 
         // for each block b in reverse order
-        for (rpo) |b| {
+        var bi = rpo.len;
+        while (bi > 0) {
+            bi -= 1;
+            const b = rpo[bi];
             live.unsetAll();
             // Union all successors
             for (b.successors()) |maybe| {
@@ -161,7 +180,7 @@ pub const CFG = struct {
             {
                 var iter = live.iterator(.{});
                 while (iter.next()) |set| {
-                    try intervals[set].addRange(b.from, b.to);
+                    try intervals[set].addRange(mem, b.from, b.to);
                 }
             }
 
@@ -173,8 +192,12 @@ pub const CFG = struct {
 
                     // for each output operand opnd of op do
                     if (op.outId()) |id| {
+                        // Once we hit the definition, we need to shorten the
+                        // live range as it could have been set to the
+                        // beginning of the block pessimistically.
+                        //
                         //   invervals[opnd].setFrom(op.id)
-                        intervals[id].setFrom(id);
+                        try intervals[id].setFrom(mem, id);
                         //   live.remove(opnd)
                         live.unset(id);
                     }
@@ -183,7 +206,9 @@ pub const CFG = struct {
                     //   invervals[opd].addRange(b.from, op.id)
                     var it = op.data.inputIter();
                     while (it.next()) |opd| {
-                        try intervals[opd.id].addRange(b.from, op.id);
+                        // Pessimistically add the range starting from
+                        // the beginning of the block to the current location
+                        try intervals[opd.id].addRange(mem, b.from, op.id);
                         live.set(opd.id);
                     }
                 }
@@ -206,10 +231,14 @@ pub const CFG = struct {
                 const loop_end = b.loopEnd();
                 var it = live.iterator(.{});
                 while (it.next()) |id| {
-                    try intervals[id].addRange(b.from, loop_end);
+                    try intervals[id].addRange(mem, b.from, loop_end);
                 }
             }
         }
+
+        // Ranges were discovered in descending order (reverse block walk); flip
+        // each interval so consumers see ascending, disjoint ranges.
+        for (intervals) |*iv| std.mem.reverse(Interval.Range, iv.ranges.items);
 
         return intervals;
     }
@@ -256,9 +285,8 @@ pub const CFG = struct {
     };
 
     pub fn analyze(self: *CFG, mem: std.mem.Allocator) !CFGInfo {
-        const insn_count = try self.numberInsns();
-        const block_infos = try self.analyzeLiveness(mem, insn_count);
-        return .{ .mem = mem, .insn_count = insn_count, .block_infos = block_infos };
+        const block_infos = try self.analyzeLiveness(mem, self.insn_count);
+        return .{ .mem = mem, .insn_count = self.insn_count, .block_infos = block_infos };
     }
 
     fn analyzeLiveness(self: *CFG, mem: std.mem.Allocator, insn_count: u64) ![]BlockInfo {
@@ -269,8 +297,7 @@ pub const CFG = struct {
             bi.* = try BlockInfo.initEmpty(mem, insn_count);
         }
 
-        const rpo = try self.reversePostOrder();
-        defer self.mem.free(rpo);
+        const rpo = self.blocks;
 
         // gen/kill: a def kills; a use gens. Phi params are uses on the
         // predecessor edge, not here, so they're excluded from gen.
@@ -331,12 +358,9 @@ pub const CFG = struct {
         return block_infos;
     }
 
-    fn numberInsns(self: *CFG) !u64 {
-        const rpo = try self.reversePostOrder();
-        defer self.mem.free(rpo);
-
+    fn numberInsns(blocks: []const *BasicBlock) !u64 {
         var insn_id: u64 = 16;
-        for (rpo) |block| {
+        for (blocks) |block| {
             var iter = block.instructionIter(.{});
             block.from = insn_id;
             insn_id += 2;
@@ -350,30 +374,30 @@ pub const CFG = struct {
     }
 
     // Caller owns the returned slice: free it with `self.mem`.
-    pub fn postOrder(self: *CFG) ![]const *BasicBlock {
+    pub fn postOrder(mem: std.mem.Allocator, head: *BasicBlock) ![]const *BasicBlock {
         const Action = enum { visitEdges, visitSelf };
         const Frame = struct { block: *BasicBlock, action: Action };
 
         var list: std.ArrayList(*BasicBlock) = .empty;
-        errdefer list.deinit(self.mem);
+        errdefer list.deinit(mem);
         var seen: std.AutoHashMapUnmanaged(*BasicBlock, void) = .empty;
-        defer seen.deinit(self.mem);
+        defer seen.deinit(mem);
         var stack: std.ArrayList(Frame) = .empty;
-        defer stack.deinit(self.mem);
+        defer stack.deinit(mem);
 
-        try stack.append(self.mem, .{ .block = self.head, .action = .visitEdges });
+        try stack.append(mem, .{ .block = head, .action = .visitEdges });
 
         while (stack.pop()) |frame| {
             if (frame.action == .visitSelf) {
-                try list.append(self.mem, frame.block);
+                try list.append(mem, frame.block);
                 continue;
             }
-            const gop = try seen.getOrPut(self.mem, frame.block);
+            const gop = try seen.getOrPut(mem, frame.block);
             if (gop.found_existing) continue;
 
             // Emit marker goes on first (deepest), so it pops after every
             // successor subtree has been emitted.
-            try stack.append(self.mem, .{ .block = frame.block, .action = .visitSelf });
+            try stack.append(mem, .{ .block = frame.block, .action = .visitSelf });
             // Push successors in reverse so they're *visited* in array order
             // (a stack pops last-pushed first). This matches a recursive
             // `successors.each` DFS, so the two-way branch tiebreak lines up
@@ -384,27 +408,24 @@ pub const CFG = struct {
             std.mem.reverse(?*BasicBlock, &succs);
             for (succs) |maybe| {
                 const succ = maybe orelse continue;
-                try stack.append(self.mem, .{ .block = succ, .action = .visitEdges });
+                try stack.append(mem, .{ .block = succ, .action = .visitEdges });
             }
         }
 
-        return list.toOwnedSlice(self.mem);
+        return list.toOwnedSlice(mem);
     }
 
-    pub fn reversePostOrder(self: *CFG) ![]const *BasicBlock {
-        const po = try self.postOrder();
+    pub fn reversePostOrder(mem: std.mem.Allocator, head: *BasicBlock) ![]const *BasicBlock {
+        const po = try postOrder(mem, head);
         std.mem.reverse(*BasicBlock, @constCast(po));
         return po;
     }
 
     pub fn linearize(self: *CFG, mem: std.mem.Allocator) ![]const *Insn {
-        const blocks = try self.reversePostOrder();
-        defer self.mem.free(blocks);
-
         var list: std.ArrayList(*Insn) = .empty;
         errdefer list.deinit(mem);
 
-        for (blocks) |block| {
+        for (self.blocks) |block| {
             var iter = block.instructionIter(.{});
             while (iter.next()) |insn| {
                 if (insn.alias != null) continue; // dead phi
@@ -512,22 +533,35 @@ test "build intervals" {
     var info = try f.cfg.analyze(mem);
     defer info.deinit();
     const intervals = try f.cfg.buildIntervals(mem, &info);
-    defer mem.free(intervals);
+    defer {
+        for (intervals) |*iv| iv.deinit(mem);
+        mem.free(intervals);
+    }
 
-    const expectRange = struct {
-        fn r(ivs: []const Interval, insn: *Insn, from: u64, to: u64) !void {
-            const iv = ivs[insn.resolve().id];
-            try std.testing.expectEqual(from, iv.from);
-            try std.testing.expectEqual(to, iv.to);
+    const expectRanges = struct {
+        fn r(ivs: []const Interval, insn: *Insn, expected: []const Interval.Range) !void {
+            const got = ivs[insn.resolve().id].ranges.items;
+            try std.testing.expectEqual(expected.len, got.len);
+            for (expected, got) |e, g| {
+                try std.testing.expectEqual(e.from, g.from);
+                try std.testing.expectEqual(e.to, g.to);
+            }
         }
     }.r;
 
-    try expectRange(intervals, f.a, 18, 54); // r10: def → last use in exit (a + acc)
-    try expectRange(intervals, f.b, 20, 26); // r11: def → dies on entry→header edge
-    try expectRange(intervals, f.acc, 26, 54); // r12: header phi → last use in exit
-    try expectRange(intervals, f.n, 26, 48); // r13: header phi → last body use (n - 1)
-    try expectRange(intervals, f.acc_next, 44, 52); // r14: body def → back edge (body.to)
-    try expectRange(intervals, f.n_next, 48, 52); // r15: body def → back edge (body.to)
+    // r10: def → live through the loop → last use in exit (a + acc).
+    try expectRanges(intervals, f.a, &.{.{ .from = 18, .to = 54 }});
+    // r11: def → dies on the entry→header edge (acc phi seed).
+    try expectRanges(intervals, f.b, &.{.{ .from = 20, .to = 26 }});
+    // r12: header phi, last body use at 44, dead through the body tail, revived at
+    // the exit use (54) — the one value with a real lifetime hole [44, 52).
+    try expectRanges(intervals, f.acc, &.{ .{ .from = 26, .to = 44 }, .{ .from = 52, .to = 54 } });
+    // r13: header phi → last body use (n - 1); no post-loop use, so no hole.
+    try expectRanges(intervals, f.n, &.{.{ .from = 26, .to = 48 }});
+    // r14: body def → back edge (body.to).
+    try expectRanges(intervals, f.acc_next, &.{.{ .from = 44, .to = 52 }});
+    // r15: body def → back edge (body.to).
+    try expectRanges(intervals, f.n_next, &.{.{ .from = 48, .to = 52 }});
 }
 
 test "loop header detection and loopEnd (Wimmer CFG)" {
@@ -755,14 +789,15 @@ test "return in a branch doesn't emit a jump after leave" {
     const insn = (try findInsn(outer_cfg, ir.InstructionName.define_method)).?;
     const method_cfg = insn.data.define_method.func;
 
-    // compileIfNode creates blocks in this order: entry, then, else, if_exit.
+    // blockList is RPO. `then` ends in a leave (no successor), so it sorts last;
+    // the else→if_exit chain lands before it: entry, else, if_exit, then.
     const blocks = method_cfg.blockList();
     try std.testing.expectEqual(4, blocks.len);
 
     const entry_block = blocks[0];
-    const then_block = blocks[1];
-    const else_block = blocks[2];
-    const if_exit = blocks[3];
+    const else_block = blocks[1];
+    const if_exit = blocks[2];
+    const then_block = blocks[3];
 
     // The `then` block must end in `.leave` (from `return 42`) — the fix is
     // that pushJump no-ops on an already-terminated block, so no spurious
@@ -975,14 +1010,15 @@ test "nested if with both-branch returns: dead inner merge and its edge are swep
 
 // Regular `while`: `next` jumps to the loop header (the block that
 // evaluates the condition), so on the next iteration the predicate runs
-// again. Body block ordering:
+// again. RPO block ordering (the `next` block ends in a back-edge jump, so
+// it sorts last):
 //   0 entry
 //   1 header    ← 3 preds: entry, `next`'s block, natural body tail
-//   2 body
-//   3 exit
-//   4 next-if then (contains next)
-//   5 next-if else (empty, jumps to if_exit)
-//   6 next-if if_exit (contains `puts i`)
+//   2 exit
+//   3 body
+//   4 next-if else (empty, jumps to if_exit)
+//   5 next-if if_exit (contains `puts i`)
+//   6 next-if then (contains next)
 test "next jumps to the loop header" {
     const allocator = std.testing.allocator;
 
@@ -1003,8 +1039,8 @@ test "next jumps to the loop header" {
     try std.testing.expectEqual(7, blocks.len);
 
     const header = blocks[1];
-    const then_of_next_if = blocks[4];
-    const if_exit_of_next_if = blocks[6];
+    const then_of_next_if = blocks[6];
+    const if_exit_of_next_if = blocks[5];
 
     // Header receives 3 edges: pre-loop, natural body-tail, `next`.
     try std.testing.expectEqual(3, header.predecessors.items.len);
@@ -1039,13 +1075,15 @@ test "next jumps to the loop header" {
 }
 
 // `break VALUE` routes VALUE into the loop's exit block via a phi.
+// RPO ordering (exit is reached from the break site + the header's cond-false
+// edge, both of which sort before it):
 //   0 entry (i = 0)
 //   1 header
 //   2 body
-//   3 exit    ← 2 preds: header (nil), then_of_if (loadi 42)
-//   4 then    (`break 42`)
-//   5 else    (empty)
-//   6 if_exit
+//   3 else    (empty)
+//   4 if_exit
+//   5 then    (`break 42`)
+//   6 exit    ← 2 preds: header (nil), then_of_if (loadi 42)
 test "break with value flows into the loop exit via a phi" {
     const allocator = std.testing.allocator;
 
@@ -1062,7 +1100,7 @@ test "break with value flows into the loop exit via a phi" {
     defer cfg.deinit();
 
     const blocks = cfg.blockList();
-    const exit = blocks[3];
+    const exit = blocks[6];
 
     // exit reached from two predecessors: cond-false (header) with nil,
     // and the break site with loadi(42).
@@ -1097,7 +1135,7 @@ test "bare break emits a phi of two loadnil operands" {
     defer cfg.deinit();
 
     const blocks = cfg.blockList();
-    const exit = blocks[3];
+    const exit = blocks[6]; // RPO: same shape as the break-with-value test above
 
     try std.testing.expectEqual(2, exit.predecessors.items.len);
 
@@ -1192,8 +1230,7 @@ test "reversePostOrder on the if-diamond: entry first, merge last" {
     const blocks = cfg.blockList();
     try std.testing.expectEqual(4, blocks.len);
 
-    const rpo = try cfg.reversePostOrder();
-    defer cfg.mem.free(rpo);
+    const rpo = cfg.blocks;
 
     try std.testing.expectEqual(4, rpo.len);
     // Entry sorts first; the merge (2 predecessors) sorts last.
@@ -1227,8 +1264,7 @@ test "reversePostOrder on a loop: single back-edge, no duplicates" {
     );
     defer cfg.deinit();
 
-    const rpo = try cfg.reversePostOrder();
-    defer cfg.mem.free(rpo);
+    const rpo = cfg.blocks;
 
     try std.testing.expectEqual(cfg.head, rpo[0]);
 
@@ -1279,8 +1315,7 @@ test "finished CFG has no unreachable blocks" {
     const blocks = cfg.blockList();
     try std.testing.expectEqual(6, blocks.len);
 
-    const rpo = try cfg.reversePostOrder();
-    defer cfg.mem.free(rpo);
+    const rpo = cfg.blocks;
 
     // No unreachable blocks remain, so RPO covers the whole block list.
     try std.testing.expectEqual(blocks.len, rpo.len);
@@ -1466,8 +1501,7 @@ test "buildFunc: loop CFG shape matches build_func" {
     defer cfg.deinit();
 
     // entry → header → body → exit, all reachable (RPO drops nothing).
-    const rpo = try cfg.reversePostOrder();
-    defer cfg.mem.free(rpo);
+    const rpo = cfg.blocks;
     try std.testing.expectEqual(4, rpo.len);
     try std.testing.expectEqual(cfg.head, rpo[0]);
 

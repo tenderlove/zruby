@@ -196,8 +196,14 @@ pub const Scope = struct {
         // its live successors, dropping the matching phi operands. Takes
         // ownership of `self.blocks`, so clear the field to avoid a double-free
         // in `deinit`.
-        const blocks = try CFG.sweepUnreachableBlocks(self.allocator, self.entry_block, self.blocks);
+        // `blocks` is scratch for simplifyPhis/resolveAllOperands below; the CFG
+        // gets its own RPO-ordered slice. Capture the allocator in a local: this
+        // defer runs at function exit, *after* self.deinit() has destroyed `self`,
+        // so it must not touch `self.allocator`.
+        const alloc = self.allocator;
+        const blocks = try CFG.sweepUnreachableBlocks(alloc, self.entry_block, self.blocks);
         self.blocks = .empty;
+        defer alloc.free(blocks);
 
         // Clean phis *after* the sweep: dropping a dead predecessor's operand
         // can leave a phi with a single real input, which simplifyPhis then
@@ -217,7 +223,6 @@ pub const Scope = struct {
             self.name,
             arena_out,
             self.entry_block,
-            blocks,
             try self.children.toOwnedSlice(self.allocator),
         );
 
