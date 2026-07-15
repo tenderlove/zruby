@@ -142,11 +142,16 @@ pub const CFG = struct {
         return try live.toOwnedSlice(alloc);
     }
 
-    pub fn buildIntervals(self: *CFG, mem: std.mem.Allocator, info: *const CFGInfo) ![]Interval {
-        const intervals = try mem.alloc(Interval, info.insn_count);
+    /// Build live intervals with Wimmer's backward pass (paper Figure 4)
+    pub fn buildIntervals(self: *CFG, mem: std.mem.Allocator) ![]Interval {
+        const intervals = try mem.alloc(Interval, self.insn_count);
         for (intervals) |*iv| iv.* = Interval.empty;
 
-        var live = try BitMap.initEmpty(self.mem, info.insn_count);
+        // Scratch liveness, filled and consumed within this pass only.
+        var info = try CFGInfo.initEmpty(self.mem, self.blocks.len, self.insn_count);
+        defer info.deinit();
+
+        var live = try BitMap.initEmpty(self.mem, self.insn_count);
         defer live.deinit(self.mem);
 
         const rpo = self.blocks;
@@ -222,18 +227,21 @@ pub const CFG = struct {
                 }
             }
 
-            // Wimmer loop-header extension: values live at a loop header are
-            // live across the whole loop body, so extend them to the loop end.
-            // Subsumed by the global liveness fixpoint for single-range
-            // Intervals today; needed once Intervals carry holes (see
-            // docs/lifetime-holes.md).
+            // if b is loop header then
             if (b.isLoopHeader()) {
+                // loopEnd = last block of the loop starting at b
                 const loop_end = b.loopEnd();
+
+                // for each opnd in live do
                 var it = live.iterator(.{});
-                while (it.next()) |id| {
-                    try intervals[id].addRange(mem, b.from, loop_end);
+                while (it.next()) |opnd| {
+                    // intervals[opnd].addRange(b.from, loopEnd.to)
+                    try intervals[opnd].addRange(mem, b.from, loop_end.to);
                 }
             }
+
+            // b.liveIn = live
+            info.block_infos[b.name].live_in.setUnion(live);
         }
 
         // Ranges were discovered in descending order (reverse block walk); flip
@@ -265,8 +273,20 @@ pub const CFG = struct {
 
     pub const CFGInfo = struct {
         mem: std.mem.Allocator,
-        insn_count: u64,
         block_infos: []BlockInfo,
+
+        /// An all-empty CFGInfo, one BlockInfo per block. `buildIntervals` fills
+        /// the `live_in` sets on its single backward pass; `analyze` fills all
+        /// three via the global fixpoint.
+        pub fn initEmpty(mem: std.mem.Allocator, num_blocks: usize, insn_count: u64) !CFGInfo {
+            const block_infos = try mem.alloc(BlockInfo, num_blocks);
+            errdefer mem.free(block_infos);
+            for (block_infos, 0..) |*bi, i| {
+                errdefer for (block_infos[0..i]) |*p| p.deinit(mem);
+                bi.* = try BlockInfo.initEmpty(mem, insn_count);
+            }
+            return .{ .mem = mem, .block_infos = block_infos };
+        }
 
         /// The block's info, keyed by its name.
         pub fn get(self: *const CFGInfo, block: *BasicBlock) *const BlockInfo {
@@ -286,7 +306,7 @@ pub const CFG = struct {
 
     pub fn analyze(self: *CFG, mem: std.mem.Allocator) !CFGInfo {
         const block_infos = try self.analyzeLiveness(mem, self.insn_count);
-        return .{ .mem = mem, .insn_count = self.insn_count, .block_infos = block_infos };
+        return .{ .mem = mem, .block_infos = block_infos };
     }
 
     fn analyzeLiveness(self: *CFG, mem: std.mem.Allocator, insn_count: u64) ![]BlockInfo {
@@ -530,9 +550,7 @@ test "build intervals" {
     const mem = std.testing.allocator;
     const f = try buildFunc(mem);
     defer f.cfg.deinit();
-    var info = try f.cfg.analyze(mem);
-    defer info.deinit();
-    const intervals = try f.cfg.buildIntervals(mem, &info);
+    const intervals = try f.cfg.buildIntervals(mem);
     defer {
         for (intervals) |*iv| iv.deinit(mem);
         mem.free(intervals);
@@ -549,8 +567,11 @@ test "build intervals" {
         }
     }.r;
 
-    // r10: def → live through the loop → last use in exit (a + acc).
-    try expectRanges(intervals, f.a, &.{.{ .from = 18, .to = 54 }});
+    // r10: def → live through the loop → last use in exit (a + acc). The single
+    // self-seeded pass leaves a seam at 52 (the loop extension's range abuts the
+    // exit's range without merging) — two touching ranges, same covered set as
+    // 18..54. The paper doesn't coalesce these; touching ranges draw as one bar.
+    try expectRanges(intervals, f.a, &.{ .{ .from = 18, .to = 52 }, .{ .from = 52, .to = 54 } });
     // r11: def → dies on the entry→header edge (acc phi seed).
     try expectRanges(intervals, f.b, &.{.{ .from = 20, .to = 26 }});
     // r12: header phi, last body use at 44, dead through the body tail, revived at
@@ -578,8 +599,8 @@ test "loop header detection and loopEnd (Wimmer CFG)" {
     try std.testing.expect(!f.cfg.blocks[2].isLoopHeader());
     try std.testing.expect(!f.cfg.blocks[3].isLoopHeader());
 
-    // loopEnd == the latch's (body block's) `.to`.
-    try std.testing.expectEqual(f.cfg.blocks[2].to, f.cfg.blocks[1].loopEnd());
+    // loopEnd == the latch (body block).
+    try std.testing.expectEqual(f.cfg.blocks[2], f.cfg.blocks[1].loopEnd());
 }
 
 test "loop header detection with next" {
@@ -624,7 +645,7 @@ test "loop header detection with next" {
         }
     }
     try std.testing.expect(saw_entry);
-    try std.testing.expectEqual(latch_max, header.loopEnd());
+    try std.testing.expectEqual(latch_max, header.loopEnd().to);
 }
 
 test "no loop headers in an acyclic CFG" {

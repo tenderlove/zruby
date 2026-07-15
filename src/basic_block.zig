@@ -70,15 +70,15 @@ pub const BasicBlock = struct {
         return false;
     }
 
-    /// Loop-end position of a header: max `.to` over its predecessors. For a
-    /// header the max is always a latch (the pre-loop entry pred precedes the
+    /// Loop-end block of a header: the predecessor with the greatest `.to`. For
+    /// a header that is always a latch (the pre-loop entry pred precedes the
     /// header in RPO, so its .to is smaller) — no back-edge filter needed.
     /// Reducible loops only.
-    pub fn loopEnd(self: *BasicBlock) usize {
+    pub fn loopEnd(self: *BasicBlock) *BasicBlock {
         std.debug.assert(self.isLoopHeader());
-        var end: usize = self.to;
+        var end: *BasicBlock = self;
         for (self.predecessors.items) |p| {
-            if (p.to > end) end = p.to;
+            if (p.to > end.to) end = p;
         }
         return end;
     }
