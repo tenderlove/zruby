@@ -27,7 +27,6 @@ pub const Interval = struct {
                 return;
             }
         }
-        // A hole separates the new range from `last` → push a fresh range.
         try self.ranges.append(mem, .{ .from = from, .to = to });
     }
 
@@ -51,7 +50,7 @@ pub const CFG = struct {
     arena: std.heap.ArenaAllocator, // Owns insns
     name: []const u8,
     head: *BasicBlock,
-    blocks: []const *BasicBlock,
+    blocks: []const *BasicBlock, // in RPO order
     children: []const *CFG,
     insn_count: u64,
 
@@ -81,14 +80,6 @@ pub const CFG = struct {
         };
 
         return cfg;
-    }
-
-    pub fn getName(self: *CFG) []const u8 {
-        return self.name;
-    }
-
-    pub fn depthFirstIterator(self: *CFG, alloc: std.mem.Allocator) !BasicBlock.DepthFirstIterator {
-        return try self.head.depthFirstIterator(alloc);
     }
 
     pub fn sweepUnreachableBlocks(alloc: std.mem.Allocator, head: *BasicBlock, blocks: std.ArrayList(*BasicBlock)) ![]const *BasicBlock {
@@ -142,6 +133,77 @@ pub const CFG = struct {
         return try live.toOwnedSlice(alloc);
     }
 
+    fn numberInsns(blocks: []const *BasicBlock) !u64 {
+        var insn_id: u64 = 16;
+        for (blocks) |block| {
+            var iter = block.instructionIter(.{});
+            block.from = insn_id;
+            insn_id += 2;
+            while (iter.next()) |insn| {
+                insn.id = insn_id;
+                insn_id += 2;
+            }
+            block.to = insn_id;
+        }
+        return insn_id;
+    }
+
+    // Caller owns the returned slice: free it with `self.mem`.
+    pub fn postOrder(mem: std.mem.Allocator, head: *BasicBlock) ![]const *BasicBlock {
+        const Action = enum { visitEdges, visitSelf };
+        const Frame = struct { block: *BasicBlock, action: Action };
+
+        var list: std.ArrayList(*BasicBlock) = .empty;
+        errdefer list.deinit(mem);
+        var seen: std.AutoHashMapUnmanaged(*BasicBlock, void) = .empty;
+        defer seen.deinit(mem);
+        var stack: std.ArrayList(Frame) = .empty;
+        defer stack.deinit(mem);
+
+        try stack.append(mem, .{ .block = head, .action = .visitEdges });
+
+        while (stack.pop()) |frame| {
+            if (frame.action == .visitSelf) {
+                try list.append(mem, frame.block);
+                continue;
+            }
+            const gop = try seen.getOrPut(mem, frame.block);
+            if (gop.found_existing) continue;
+
+            // Emit marker goes on first (deepest), so it pops after every
+            // successor subtree has been emitted.
+            try stack.append(mem, .{ .block = frame.block, .action = .visitSelf });
+            // Push successors in reverse so they're *visited* in array order
+            // (a stack pops last-pushed first). This matches a recursive
+            // `successors.each` DFS, so the two-way branch tiebreak lines up
+            // with the Ruby reference: the first successor finishes earliest in
+            // postorder and thus lands latest in RPO (e.g. loop body before
+            // exit).
+            var succs = frame.block.successors();
+            std.mem.reverse(?*BasicBlock, &succs);
+            for (succs) |maybe| {
+                const succ = maybe orelse continue;
+                try stack.append(mem, .{ .block = succ, .action = .visitEdges });
+            }
+        }
+
+        return list.toOwnedSlice(mem);
+    }
+
+    pub fn reversePostOrder(mem: std.mem.Allocator, head: *BasicBlock) ![]const *BasicBlock {
+        const po = try postOrder(mem, head);
+        std.mem.reverse(*BasicBlock, @constCast(po));
+        return po;
+    }
+
+    pub fn getName(self: *CFG) []const u8 {
+        return self.name;
+    }
+
+    pub fn depthFirstIterator(self: *CFG, alloc: std.mem.Allocator) !BasicBlock.DepthFirstIterator {
+        return try self.head.depthFirstIterator(alloc);
+    }
+
     /// Build live intervals with Wimmer's backward pass (paper Figure 4)
     pub fn buildIntervals(self: *CFG, mem: std.mem.Allocator) ![]Interval {
         const intervals = try mem.alloc(Interval, self.insn_count);
@@ -156,7 +218,7 @@ pub const CFG = struct {
 
         const rpo = self.blocks;
 
-        // for each block b in reverse order
+        // for each block b in reverse RPO order
         var bi = rpo.len;
         while (bi > 0) {
             bi -= 1;
@@ -376,69 +438,6 @@ pub const CFG = struct {
         }
 
         return block_infos;
-    }
-
-    fn numberInsns(blocks: []const *BasicBlock) !u64 {
-        var insn_id: u64 = 16;
-        for (blocks) |block| {
-            var iter = block.instructionIter(.{});
-            block.from = insn_id;
-            insn_id += 2;
-            while (iter.next()) |insn| {
-                insn.id = insn_id;
-                insn_id += 2;
-            }
-            block.to = insn_id;
-        }
-        return insn_id;
-    }
-
-    // Caller owns the returned slice: free it with `self.mem`.
-    pub fn postOrder(mem: std.mem.Allocator, head: *BasicBlock) ![]const *BasicBlock {
-        const Action = enum { visitEdges, visitSelf };
-        const Frame = struct { block: *BasicBlock, action: Action };
-
-        var list: std.ArrayList(*BasicBlock) = .empty;
-        errdefer list.deinit(mem);
-        var seen: std.AutoHashMapUnmanaged(*BasicBlock, void) = .empty;
-        defer seen.deinit(mem);
-        var stack: std.ArrayList(Frame) = .empty;
-        defer stack.deinit(mem);
-
-        try stack.append(mem, .{ .block = head, .action = .visitEdges });
-
-        while (stack.pop()) |frame| {
-            if (frame.action == .visitSelf) {
-                try list.append(mem, frame.block);
-                continue;
-            }
-            const gop = try seen.getOrPut(mem, frame.block);
-            if (gop.found_existing) continue;
-
-            // Emit marker goes on first (deepest), so it pops after every
-            // successor subtree has been emitted.
-            try stack.append(mem, .{ .block = frame.block, .action = .visitSelf });
-            // Push successors in reverse so they're *visited* in array order
-            // (a stack pops last-pushed first). This matches a recursive
-            // `successors.each` DFS, so the two-way branch tiebreak lines up
-            // with the Ruby reference: the first successor finishes earliest in
-            // postorder and thus lands latest in RPO (e.g. loop body before
-            // exit).
-            var succs = frame.block.successors();
-            std.mem.reverse(?*BasicBlock, &succs);
-            for (succs) |maybe| {
-                const succ = maybe orelse continue;
-                try stack.append(mem, .{ .block = succ, .action = .visitEdges });
-            }
-        }
-
-        return list.toOwnedSlice(mem);
-    }
-
-    pub fn reversePostOrder(mem: std.mem.Allocator, head: *BasicBlock) ![]const *BasicBlock {
-        const po = try postOrder(mem, head);
-        std.mem.reverse(*BasicBlock, @constCast(po));
-        return po;
     }
 
     pub fn linearize(self: *CFG, mem: std.mem.Allocator) ![]const *Insn {
