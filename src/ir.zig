@@ -168,9 +168,11 @@ pub const Instruction = union(InstructionName) {
     }
 };
 
+pub const InstructionId = usize;
+
 pub const InstructionListNode = struct {
     node: std.DoublyLinkedList.Node,
-    id: usize,
+    id: InstructionId,
     data: Instruction,
     // Forwarding alias
     alias: ?*InstructionListNode = null,
@@ -186,7 +188,7 @@ pub const InstructionListNode = struct {
         return cur;
     }
 
-    pub fn outId(self: InstructionListNode) ?u64 {
+    pub fn outId(self: InstructionListNode) ?InstructionId {
         return if (self.data.isJump() or self.data.isReturn())
             null
         else

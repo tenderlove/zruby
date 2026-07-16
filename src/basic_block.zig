@@ -12,8 +12,8 @@ pub const BasicBlock = struct {
     predecessors: std.ArrayList(*BasicBlock),
     sealed: bool = false,
     filled: bool = false,
-    from: usize = 0,
-    to: usize = 0,
+    from: ir.InstructionId = 0,
+    to: ir.InstructionId = 0,
 
     pub const DepthFirstIterator = struct {
         seen: std.AutoHashMap(u64, *BasicBlock),

@@ -14,6 +14,7 @@ pub const Interval = struct {
         to: u64,
     };
 
+    instruction_id: ir.InstructionId,
     ranges: std.ArrayList(Range),
 
     pub fn addRange(self: *Interval, mem: std.mem.Allocator, from: u64, to: u64) !void {
@@ -42,7 +43,9 @@ pub const Interval = struct {
         self.ranges.deinit(mem);
     }
 
-    pub const empty: Interval = .{ .ranges = .empty };
+    pub fn empty(instruction_id: ir.InstructionId) Interval {
+        return .{ .instruction_id = instruction_id, .ranges = .empty };
+    }
 };
 
 pub const CFG = struct {
@@ -207,7 +210,7 @@ pub const CFG = struct {
     /// Build live intervals with Wimmer's backward pass (paper Figure 4)
     pub fn buildIntervals(self: *CFG, mem: std.mem.Allocator) ![]Interval {
         const intervals = try mem.alloc(Interval, self.insn_count);
-        for (intervals) |*iv| iv.* = Interval.empty;
+        for (intervals, 0..) |*iv, i| iv.* = Interval.empty(i);
 
         // Scratch liveness, filled and consumed within this pass only.
         var info = try CFGInfo.initEmpty(self.mem, self.blocks.len, self.insn_count);
