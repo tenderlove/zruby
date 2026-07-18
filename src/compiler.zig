@@ -3,7 +3,7 @@ const prism = @import("prism.zig");
 const Globals = @import("globals.zig").Globals;
 const ir = @import("ir.zig");
 const Insn = ir.InstructionListNode;
-const cfg = @import("cfg.zig");
+const function = @import("function.zig");
 const BasicBlock = @import("basic_block.zig").BasicBlock;
 const Scope = @import("scope.zig").Scope;
 
@@ -29,7 +29,7 @@ pub const Compiler = struct {
         allocator.destroy(self);
     }
 
-    pub fn compile(cc: *Compiler, node: *prism.pm_scope_node_t) error{ EmptyInstructionSequence, NotImplementedError, OutOfMemory }!*cfg.CFG {
+    pub fn compile(cc: *Compiler, node: *prism.pm_scope_node_t) error{ EmptyInstructionSequence, NotImplementedError, OutOfMemory }!*function.Function {
         const scope = try compileScopeNode(cc, null, node);
         return try scope.cfg(cc.allocator);
     }
@@ -525,7 +525,7 @@ fn expectInstructionType(expected: ir.InstructionName, actual: ir.InstructionNam
     try std.testing.expectEqual(expected, actual);
 }
 
-pub fn compileString(allocator: std.mem.Allocator, globals: *Globals, code: []const u8) !*cfg.CFG {
+pub fn compileString(allocator: std.mem.Allocator, globals: *Globals, code: []const u8) !*function.Function {
     const parser = try prism.Prism.newParserCtx(allocator);
     defer parser.deinit();
     parser.init(code, code.len, null);

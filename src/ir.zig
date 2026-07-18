@@ -1,5 +1,5 @@
 const std = @import("std");
-const CFG = @import("cfg.zig").CFG;
+const Function = @import("function.zig").Function;
 const BasicBlock = @import("basic_block.zig").BasicBlock;
 const Insn = @import("ir.zig").InstructionListNode;
 
@@ -55,7 +55,7 @@ pub const Instruction = union(InstructionName) {
     define_method: struct {
         const Self = @This();
         name: []const u8,
-        func: *CFG,
+        func: *Function,
     },
 
     getparam: struct {

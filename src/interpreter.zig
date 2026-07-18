@@ -1,7 +1,7 @@
 const std = @import("std");
 const ir = @import("ir.zig");
 const Scope = @import("scope.zig").Scope;
-const CFG = @import("cfg.zig").CFG;
+const Function = @import("function.zig").Function;
 const BasicBlock = @import("basic_block.zig").BasicBlock;
 const Insn = ir.InstructionListNode;
 const Value = @import("value.zig").Value;
@@ -28,7 +28,7 @@ pub const Interpreter = struct {
         current: *BasicBlock,
         prev: ?*BasicBlock = null,
 
-        pub fn init(alloc: std.mem.Allocator, c: *CFG) !Frame {
+        pub fn init(alloc: std.mem.Allocator, c: *Function) !Frame {
             const cap = maxInsnId(c) + 1;
             const env = try alloc.alloc(Value, cap);
             // Fill every slot with `qundef` in a single memset — an unwritten
@@ -81,7 +81,7 @@ pub const Interpreter = struct {
     /// collects the dead ones. The returned value lives in `heap`, so the caller
     /// keeps `heap` (and the `Gc` behind it) alive for as long as it inspects
     /// that value.
-    pub fn run(alloc: std.mem.Allocator, heap: *Heap, c: *CFG) Error!Value {
+    pub fn run(alloc: std.mem.Allocator, heap: *Heap, c: *Function) Error!Value {
         var frame = try Frame.init(alloc, c);
         defer frame.deinit();
 
@@ -148,7 +148,7 @@ pub const Interpreter = struct {
         }
     }
 
-    fn maxInsnId(c: *CFG) usize {
+    fn maxInsnId(c: *Function) usize {
         var max: usize = 0;
         for (c.blocks) |b| {
             var it = b.instructionIter(.{});

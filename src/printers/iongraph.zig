@@ -1,6 +1,6 @@
 const std = @import("std");
-const cfg_mod = @import("../cfg.zig");
-const CFG = cfg_mod.CFG;
+const function_mod = @import("../function.zig");
+const Function = function_mod.Function;
 const BasicBlock = @import("../basic_block.zig").BasicBlock;
 const ir = @import("../ir.zig");
 
@@ -81,7 +81,7 @@ pub const IonGraph = struct {
     // DFS from entry, marking blocks whose successor is currently on the
     // DFS stack (== a back-edge in classical graph-theory sense). Also
     // records each back-edge's target as a loop header.
-    fn analyzeLoops(cfg: *CFG, a: std.mem.Allocator) !LoopInfo {
+    fn analyzeLoops(cfg: *Function, a: std.mem.Allocator) !LoopInfo {
         var info: LoopInfo = .{ .backedges = .empty, .headers = .empty, .depth = .empty };
         var visited: BlockSet = .empty;
         defer visited.deinit(a);
@@ -150,7 +150,7 @@ pub const IonGraph = struct {
         _ = on_stack.remove(block);
     }
 
-    fn buildMIRBlocks(cfg: *CFG, a: std.mem.Allocator) ![]MIRBlock {
+    fn buildMIRBlocks(cfg: *Function, a: std.mem.Allocator) ![]MIRBlock {
         var info = try analyzeLoops(cfg, a);
         defer {
             info.backedges.deinit(a);
@@ -369,7 +369,7 @@ pub const IonGraph = struct {
         return buf.written();
     }
 
-    pub fn print(cfg: *CFG, mem: std.mem.Allocator, w: *std.Io.Writer) !void {
+    pub fn print(cfg: *Function, mem: std.mem.Allocator, w: *std.Io.Writer) !void {
         var arena = std.heap.ArenaAllocator.init(mem);
         defer arena.deinit();
 

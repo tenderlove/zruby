@@ -2,11 +2,11 @@ const std = @import("std");
 const prism = @import("prism.zig");
 const Compiler = @import("compiler.zig").Compiler;
 const g = @import("globals.zig");
-const cfg_z = @import("cfg.zig");
+const function_mod = @import("function.zig");
 const IonGraph = @import("printers/iongraph.zig").IonGraph;
 const ascii_printer = @import("printers/ascii.zig");
 const live_ranges_printer = @import("printers/live_ranges.zig");
-const CFG = cfg_z.CFG;
+const Function = function_mod.Function;
 const Scope = @import("scope.zig").Scope;
 const Allocator = std.mem.Allocator;
 const clap = @import("clap");
@@ -174,7 +174,7 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterator)
     std.debug.print("run file {s}\n", .{path});
 }
 
-fn compileFile(io: std.Io, alloc: std.mem.Allocator, path: []const u8, globals: *g.Globals) !*CFG {
+fn compileFile(io: std.Io, alloc: std.mem.Allocator, path: []const u8, globals: *g.Globals) !*Function {
     const src = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .unlimited);
 
     // Parse the file

@@ -48,16 +48,16 @@ pub const Interval = struct {
     }
 };
 
-pub const CFG = struct {
+pub const Function = struct {
     mem: std.mem.Allocator,
     arena: std.heap.ArenaAllocator, // Owns insns
     name: []const u8,
     head: *BasicBlock,
     blocks: []const *BasicBlock, // in RPO order
-    children: []const *CFG,
+    children: []const *Function,
     insn_count: u64,
 
-    pub fn build(mem: std.mem.Allocator, scope: *Scope) !*CFG {
+    pub fn build(mem: std.mem.Allocator, scope: *Scope) !*Function {
         return try scope.cfg(mem);
     }
 
@@ -66,13 +66,13 @@ pub const CFG = struct {
         name: []const u8,
         arena: std.heap.ArenaAllocator,
         head: *BasicBlock,
-        children: []const *CFG,
-    ) !*CFG {
-        const cfg = try mem.create(CFG);
+        children: []const *Function,
+    ) !*Function {
+        const cfg = try mem.create(Function);
 
         const rpo = try reversePostOrder(mem, head);
 
-        cfg.* = CFG{
+        cfg.* = Function{
             .mem = mem,
             .name = name,
             .arena = arena,
@@ -199,17 +199,17 @@ pub const CFG = struct {
         return po;
     }
 
-    pub fn getName(self: *CFG) []const u8 {
+    pub fn getName(self: *Function) []const u8 {
         return self.name;
     }
 
-    pub fn depthFirstIterator(self: *CFG, alloc: std.mem.Allocator) !BasicBlock.DepthFirstIterator {
+    pub fn depthFirstIterator(self: *Function, alloc: std.mem.Allocator) !BasicBlock.DepthFirstIterator {
         return try self.head.depthFirstIterator(alloc);
     }
 
     /// Build live intervals with Wimmer's backward pass (paper Figure 4),
     /// uses a precomputed global liveness fixpoint (`analyze`).
-    pub fn buildIntervals(self: *CFG, mem: std.mem.Allocator, info: *const CFGInfo) ![]Interval {
+    pub fn buildIntervals(self: *Function, mem: std.mem.Allocator, info: *const FunctionInfo) ![]Interval {
         const intervals = try mem.alloc(Interval, self.insn_count);
         for (intervals, 0..) |*iv, i| iv.* = Interval.empty(i);
 
@@ -320,14 +320,14 @@ pub const CFG = struct {
         }
     };
 
-    pub const CFGInfo = struct {
+    pub const FunctionInfo = struct {
         mem: std.mem.Allocator,
         block_infos: []BlockInfo,
 
-        /// An all-empty CFGInfo, one BlockInfo per block. `buildIntervals` fills
+        /// An all-empty FunctionInfo, one BlockInfo per block. `buildIntervals` fills
         /// the `live_in` sets on its single backward pass; `analyze` fills all
         /// three via the global fixpoint.
-        pub fn initEmpty(mem: std.mem.Allocator, num_blocks: usize, insn_count: u64) !CFGInfo {
+        pub fn initEmpty(mem: std.mem.Allocator, num_blocks: usize, insn_count: u64) !FunctionInfo {
             const block_infos = try mem.alloc(BlockInfo, num_blocks);
             errdefer mem.free(block_infos);
             for (block_infos, 0..) |*bi, i| {
@@ -338,27 +338,27 @@ pub const CFG = struct {
         }
 
         /// The block's info, keyed by its name.
-        pub fn get(self: *const CFGInfo, block: *BasicBlock) *const BlockInfo {
+        pub fn get(self: *const FunctionInfo, block: *BasicBlock) *const BlockInfo {
             return &self.block_infos[block.name];
         }
 
         /// Convenience: the block's live-in set.
-        pub fn liveIn(self: *const CFGInfo, block: *BasicBlock) BitMap {
+        pub fn liveIn(self: *const FunctionInfo, block: *BasicBlock) BitMap {
             return self.get(block).live_in;
         }
 
-        pub fn deinit(self: *CFGInfo) void {
+        pub fn deinit(self: *FunctionInfo) void {
             for (self.block_infos) |*bi| bi.deinit(self.mem);
             self.mem.free(self.block_infos);
         }
     };
 
-    pub fn analyze(self: *CFG, mem: std.mem.Allocator) !CFGInfo {
+    pub fn analyze(self: *Function, mem: std.mem.Allocator) !FunctionInfo {
         const block_infos = try self.analyzeLiveness(mem, self.insn_count);
         return .{ .mem = mem, .block_infos = block_infos };
     }
 
-    fn analyzeLiveness(self: *CFG, mem: std.mem.Allocator, insn_count: u64) ![]BlockInfo {
+    fn analyzeLiveness(self: *Function, mem: std.mem.Allocator, insn_count: u64) ![]BlockInfo {
         const block_infos = try mem.alloc(BlockInfo, self.blocks.len);
         errdefer mem.free(block_infos);
         for (block_infos, 0..) |*bi, i| {
@@ -427,7 +427,7 @@ pub const CFG = struct {
         return block_infos;
     }
 
-    pub fn linearize(self: *CFG, mem: std.mem.Allocator) ![]const *Insn {
+    pub fn linearize(self: *Function, mem: std.mem.Allocator) ![]const *Insn {
         var list: std.ArrayList(*Insn) = .empty;
         errdefer list.deinit(mem);
 
@@ -441,15 +441,15 @@ pub const CFG = struct {
         return list.toOwnedSlice(mem);
     }
 
-    pub fn blockList(self: *CFG) []const *BasicBlock {
+    pub fn blockList(self: *Function) []const *BasicBlock {
         return self.blocks;
     }
 
-    pub fn blockCount(self: *CFG) usize {
+    pub fn blockCount(self: *Function) usize {
         return self.blocks.len;
     }
 
-    pub fn deinit(self: *CFG) void {
+    pub fn deinit(self: *Function) void {
         for (self.children) |child| child.deinit();
         self.mem.free(self.children);
         for (self.blocks) |blk| {
@@ -465,7 +465,7 @@ pub const CompileError = error{
     EmptyInstructionSequence,
 };
 
-fn buildCFG(mem: std.mem.Allocator, scope: *Scope) !*CFG {
+fn buildCFG(mem: std.mem.Allocator, scope: *Scope) !*Function {
     return try scope.cfg(mem);
 }
 
@@ -1355,7 +1355,7 @@ test "linearize" {
     try std.testing.expectEqual(19, insns.len);
 }
 
-fn findBBWithInsn(cfg: *CFG, name: ir.InstructionName) !?*BasicBlock {
+fn findBBWithInsn(cfg: *Function, name: ir.InstructionName) !?*BasicBlock {
     var iter = try cfg.depthFirstIterator(cfg.mem);
     defer iter.deinit(cfg.mem);
 
@@ -1371,7 +1371,7 @@ fn findBBWithInsn(cfg: *CFG, name: ir.InstructionName) !?*BasicBlock {
     return null;
 }
 
-fn findInsn(cfg: *CFG, name: ir.InstructionName) !?*ir.InstructionListNode {
+fn findInsn(cfg: *Function, name: ir.InstructionName) !?*ir.InstructionListNode {
     var iter = try cfg.depthFirstIterator(cfg.mem);
     defer iter.deinit(cfg.mem);
 
@@ -1387,7 +1387,7 @@ fn findInsn(cfg: *CFG, name: ir.InstructionName) !?*ir.InstructionListNode {
     return null;
 }
 
-fn compileScope(allocator: std.mem.Allocator, globals: *Globals, code: []const u8) !*CFG {
+fn compileScope(allocator: std.mem.Allocator, globals: *Globals, code: []const u8) !*Function {
     const parser = try prism.Prism.newParserCtx(allocator);
     defer parser.deinit();
     parser.init(code, code.len, null);
@@ -1412,7 +1412,7 @@ fn argList(mem: std.mem.Allocator, items: []const *Insn) !std.ArrayList(*Insn) {
 /// Captured during construction (the only time the scope is live) so the test
 /// can check *which* values are live-in by name rather than just counting.
 const BuiltFunc = struct {
-    cfg: *CFG,
+    cfg: *Function,
     a: *Insn, // r10: defined once in entry, only used at exit — live across the loop
     b: *Insn, // r11: param 1, seeds n; dies on the entry→header edge
     acc: *Insn, // r12: header phi, loop-carried
@@ -1494,7 +1494,7 @@ fn buildFunc(mem: std.mem.Allocator) !BuiltFunc {
 
 /// Assert that exactly `expected` values are live-in to `block`. Resolves phi
 /// aliases so callers can pass the pre-simplification handles from BuiltFunc.
-fn expectLiveIn(info: *const CFG.CFGInfo, block: *BasicBlock, expected: []const *Insn) !void {
+fn expectLiveIn(info: *const Function.FunctionInfo, block: *BasicBlock, expected: []const *Insn) !void {
     const live_in = info.liveIn(block);
     try std.testing.expectEqual(expected.len, live_in.count());
     for (expected) |insn| {

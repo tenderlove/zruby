@@ -1,8 +1,8 @@
 const ir = @import("ir.zig");
 const Insn = ir.InstructionListNode;
 const std = @import("std");
-const cfg = @import("cfg.zig");
-const CFG = cfg.CFG;
+const function = @import("function.zig");
+const Function = function.Function;
 const BasicBlock = @import("basic_block.zig").BasicBlock;
 const assert = @import("std").debug.assert;
 
@@ -32,7 +32,7 @@ pub const Scope = struct {
     parent: ?*Scope,
     allocator: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
-    children: std.ArrayList(*CFG) = .empty,
+    children: std.ArrayList(*Function) = .empty,
     entry_block: *BasicBlock,
     current_block: *BasicBlock,
     blocks: std.ArrayList(*BasicBlock),
@@ -184,7 +184,7 @@ pub const Scope = struct {
     /// Finalize this scope into a CFG. Transfers arena / blocks / children
     /// into the new CFG, then calls the regular `deinit` on the now-empty
     /// scope. No special teardown logic here — `deinit` handles everything.
-    pub fn cfg(self: *Scope, mem: std.mem.Allocator) !*CFG {
+    pub fn cfg(self: *Scope, mem: std.mem.Allocator) !*Function {
         for (self.blocks.items) |block| {
             assert(block.sealed);
             assert(block.filled);
@@ -201,7 +201,7 @@ pub const Scope = struct {
         // defer runs at function exit, *after* self.deinit() has destroyed `self`,
         // so it must not touch `self.allocator`.
         const alloc = self.allocator;
-        const blocks = try CFG.sweepUnreachableBlocks(alloc, self.entry_block, self.blocks);
+        const blocks = try Function.sweepUnreachableBlocks(alloc, self.entry_block, self.blocks);
         self.blocks = .empty;
         defer alloc.free(blocks);
 
@@ -218,7 +218,7 @@ pub const Scope = struct {
 
         // toOwnedSlice on children leaves it an empty ArrayList, so deinit's
         // loop walks zero elements.
-        const cfg_ptr = try CFG.init(
+        const cfg_ptr = try Function.init(
             mem,
             self.name,
             arena_out,
@@ -230,7 +230,7 @@ pub const Scope = struct {
         return cfg_ptr;
     }
 
-    pub fn pushDefineMethod(self: *Scope, name: []const u8, func: *CFG) !*Insn {
+    pub fn pushDefineMethod(self: *Scope, name: []const u8, func: *Function) !*Insn {
         try self.children.append(self.allocator, func);
         return try self.pushInsn(.{ .define_method = .{
             .name = name,

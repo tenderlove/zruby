@@ -1,6 +1,6 @@
 const std = @import("std");
-const cfg_mod = @import("../cfg.zig");
-const CFG = cfg_mod.CFG;
+const function_mod = @import("../function.zig");
+const Function = function_mod.Function;
 const BasicBlock = @import("../basic_block.zig").BasicBlock;
 const ir = @import("../ir.zig");
 
@@ -15,7 +15,7 @@ const ir = @import("../ir.zig");
 ///
 /// Values are `v<id>` where id is the instruction's push-time id. Terminators
 /// use `jump` / `brif` / `return`.
-pub fn print(cfg: *CFG, w: *std.Io.Writer) !void {
+pub fn print(cfg: *Function, w: *std.Io.Writer) !void {
     try w.print("function %{s}() {{\n", .{cfg.getName()});
 
     for (cfg.blocks, 0..) |bb, i| {
