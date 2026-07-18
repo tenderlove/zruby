@@ -207,14 +207,11 @@ pub const CFG = struct {
         return try self.head.depthFirstIterator(alloc);
     }
 
-    /// Build live intervals with Wimmer's backward pass (paper Figure 4)
-    pub fn buildIntervals(self: *CFG, mem: std.mem.Allocator) ![]Interval {
+    /// Build live intervals with Wimmer's backward pass (paper Figure 4),
+    /// uses a precomputed global liveness fixpoint (`analyze`).
+    pub fn buildIntervals(self: *CFG, mem: std.mem.Allocator, info: *const CFGInfo) ![]Interval {
         const intervals = try mem.alloc(Interval, self.insn_count);
         for (intervals, 0..) |*iv, i| iv.* = Interval.empty(i);
-
-        // Scratch liveness, filled and consumed within this pass only.
-        var info = try CFGInfo.initEmpty(self.mem, self.blocks.len, self.insn_count);
-        defer info.deinit();
 
         var live = try BitMap.initEmpty(self.mem, self.insn_count);
         defer live.deinit(self.mem);
@@ -292,25 +289,12 @@ pub const CFG = struct {
                 }
             }
 
-            // if b is loop header then
-            if (b.isLoopHeader()) {
-                // loopEnd = last block of the loop starting at b
-                const loop_end = b.loopEnd();
-
-                // for each opnd in live do
-                var it = live.iterator(.{});
-                while (it.next()) |opnd| {
-                    // intervals[opnd].addRange(b.from, loopEnd.to)
-                    try intervals[opnd].addRange(mem, b.from, loop_end.to);
-                }
-            }
-
-            // b.liveIn = live
-            info.block_infos[b.name].live_in.setUnion(live);
+            // No loop-header extension because we don't guarantee all loops
+            // are in contiguous blocks at the moment (no "special RPO")
         }
 
         // Ranges were discovered in descending order (reverse block walk); flip
-        // each interval so consumers see ascending, disjoint ranges.
+        // each interval so consumers see ascending
         for (intervals) |*iv| std.mem.reverse(Interval.Range, iv.ranges.items);
 
         return intervals;
@@ -552,7 +536,9 @@ test "build intervals" {
     const mem = std.testing.allocator;
     const f = try buildFunc(mem);
     defer f.cfg.deinit();
-    const intervals = try f.cfg.buildIntervals(mem);
+    var info = try f.cfg.analyze(mem);
+    defer info.deinit();
+    const intervals = try f.cfg.buildIntervals(mem, &info);
     defer {
         for (intervals) |*iv| iv.deinit(mem);
         mem.free(intervals);
@@ -569,11 +555,10 @@ test "build intervals" {
         }
     }.r;
 
-    // r10: def → live through the loop → last use in exit (a + acc). The single
-    // self-seeded pass leaves a seam at 52 (the loop extension's range abuts the
-    // exit's range without merging) — two touching ranges, same covered set as
-    // 18..54. The paper doesn't coalesce these; touching ranges draw as one bar.
-    try expectRanges(intervals, f.a, &.{ .{ .from = 18, .to = 52 }, .{ .from = 52, .to = 54 } });
+    // r10: def → live through the loop → last use in exit (a + acc). With
+    // fixpoint seeding, `a` is live-in to every loop block, so the per-block
+    // ranges abut and merge into one contiguous range (no seam).
+    try expectRanges(intervals, f.a, &.{.{ .from = 18, .to = 54 }});
     // r11: def → dies on the entry→header edge (acc phi seed).
     try expectRanges(intervals, f.b, &.{.{ .from = 20, .to = 26 }});
     // r12: header phi, last body use at 44, dead through the body tail, revived at

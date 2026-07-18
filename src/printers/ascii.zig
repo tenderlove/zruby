@@ -30,6 +30,7 @@ fn printBlock(bb: *BasicBlock, w: *std.Io.Writer) !void {
     try w.print("block{d}:\n", .{bb.name});
     var iter = bb.instructionIter(.{});
     while (iter.next()) |insn| {
+        if (insn.alias != null) continue; // dead trivial phi, forwarded elsewhere
         try w.print("    ", .{});
         try printInsn(insn, w);
         try w.print("\n", .{});
@@ -40,7 +41,7 @@ fn printOpnd(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
     try w.print("v{d}", .{insn.id});
 }
 
-fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
+pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
     switch (insn.data) {
         // Terminators — no def, just a verb.
         .jump => |i| try w.print("jump block{d}", .{i.target.name}),

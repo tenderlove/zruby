@@ -5,6 +5,7 @@ const g = @import("globals.zig");
 const cfg_z = @import("cfg.zig");
 const IonGraph = @import("printers/iongraph.zig").IonGraph;
 const ascii_printer = @import("printers/ascii.zig");
+const live_ranges_printer = @import("printers/live_ranges.zig");
 const CFG = cfg_z.CFG;
 const Scope = @import("scope.zig").Scope;
 const Allocator = std.mem.Allocator;
@@ -74,6 +75,7 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterat
     const params = comptime clap.parseParamsComptime(
         \\-h, --help  Display this help and exit.
         \\--ir        Show the IR
+        \\--live-ranges  Show the CFG with live-range columns
         \\--cfg <FORMAT>  Show the CFG in the given format (iongraph or ascii)
         \\<str>       Ruby file to compile
         \\
@@ -120,6 +122,22 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterat
 
     const cfg = try cc.compile(&scope_node);
     defer cfg.deinit();
+
+    if (res.args.ir != 0) {
+        var buf: [4096]u8 = undefined;
+        var fw = std.Io.File.stdout().writer(io, &buf);
+        const w = &fw.interface;
+        try ascii_printer.print(cfg, w);
+        try w.flush();
+    }
+
+    if (res.args.@"live-ranges" != 0) {
+        var buf: [4096]u8 = undefined;
+        var fw = std.Io.File.stdout().writer(io, &buf);
+        const w = &fw.interface;
+        try live_ranges_printer.print(cfg, gpa, w);
+        try w.flush();
+    }
 
     if (res.args.cfg) |format| {
         var buf: [4096]u8 = undefined;
