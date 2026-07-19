@@ -53,6 +53,12 @@ pub const BasicBlock = struct {
         return block;
     }
 
+    pub fn isEmpty(self: *BasicBlock) bool {
+        std.debug.assert(self.filled);
+        std.debug.assert(self.sealed);
+        return self.startInsn().? == self.finishInsn().?;
+    }
+
     pub fn predIndexOf(self: *BasicBlock, prev: *BasicBlock) usize {
         for (self.predecessors.items, 0..) |p, i| {
             if (p == prev) return i;
@@ -81,6 +87,52 @@ pub const BasicBlock = struct {
             if (p.to > end.to) end = p;
         }
         return end;
+    }
+
+    /// Combine `other` into `self`: `self` must end in an unconditional jump to
+    /// `other`, and `other` must have `self` as its sole predecessor. `self`
+    /// absorbs `other`'s instructions and terminator; `other` is left empty (its
+    /// nodes are moved out) and should be removed/freed by the caller.
+    pub fn merge(self: *BasicBlock, other: *BasicBlock) void {
+        std.debug.assert(other.predecessors.items.len == 1);
+        std.debug.assert(other.predecessors.items[0] == self);
+
+        // Drop self's trailing jump to other.
+        const jump = self.finishInsn().?;
+        std.debug.assert(jump.data == .jump and jump.data.jump.target == other);
+        self.insns.remove(&jump.node);
+
+        // Move other's instructions into self, preserving order.
+        self.insns.concatByMoving(&other.insns);
+
+        // other's successors now flow out of self: replace other with self in
+        // each successor's predecessor list. Phi operands stay index-aligned —
+        // the incoming value on that edge is unchanged.
+        for (self.successors()) |maybe| {
+            const s = maybe orelse continue;
+            s.predecessors.items[s.predIndexOf(other)] = self;
+        }
+    }
+
+    /// Rewrite this block's terminator so any edge to `old` now points to `new`.
+    /// Does not touch predecessor lists or phis.
+    pub fn retargetTerminator(self: *BasicBlock, old: *BasicBlock, new: *BasicBlock) void {
+        const finish = self.finishInsn().?;
+        switch (finish.data) {
+            .jump => |*j| j.target = new,
+            .cond => |*c| {
+                if (c.truthy == old) c.truthy = new;
+                if (c.falsy == old) c.falsy = new;
+            },
+            else => unreachable,
+        }
+    }
+
+    pub fn retarget(self: *BasicBlock, old: *BasicBlock, new: *BasicBlock) void {
+        self.retargetTerminator(old, new);
+        // Old should be a predecessor of new; replace old with self at the same
+        // index (so new's phi operand for that edge stays valid).
+        new.predecessors.items[new.predIndexOf(old)] = self;
     }
 
     pub fn depthFirstIterator(self: *BasicBlock, alloc: std.mem.Allocator) !DepthFirstIterator {

@@ -61,6 +61,175 @@ pub const Function = struct {
         return try scope.cfg(mem);
     }
 
+    fn cleanPass(mem: std.mem.Allocator, rpo_blocks: []const *BasicBlock) !bool {
+        var changed: bool = false;
+
+        // Number our instructions and then get a count
+        const insn_count = try numberInsns(rpo_blocks);
+
+        // Renumber block names to their RPO index so `name` is a dense, valid
+        // index into rpo_blocks. This lets us track removed blocks by name —
+        // including a merged target, whose slice index we don't otherwise have,
+        // via `target.name`.
+        for (rpo_blocks, 0..) |b, i| b.name = i;
+
+        var marked = try BitMap.initEmpty(mem, insn_count);
+        defer marked.deinit(mem);
+
+        var worklist: std.ArrayList(*Insn) = .empty;
+        defer worklist.deinit(mem);
+
+        // Mark critical insns
+        for (rpo_blocks) |bb| {
+            var it = bb.instructionIter(.{});
+            while (it.next()) |insn| {
+                if (insn.isCritical()) try worklist.append(mem, insn);
+            }
+        }
+
+        // Traverse the worklist marking operands
+        while (worklist.pop()) |insn| {
+            if (marked.isSet(insn.id)) continue;
+            marked.set(insn.id);
+
+            // Phi aliases shouldn't be referred to anymore
+            std.debug.assert(!insn.isPhi() or insn.alias == null);
+
+            var opiter = insn.data.inputIter();
+            while (opiter.next()) |op| {
+                try worklist.append(mem, op.resolve());
+            }
+        }
+
+        // Sweep insns
+        for (rpo_blocks) |block| {
+            var it = block.instructionIter(.{});
+            while (it.next()) |insn| {
+                if (!marked.isSet(insn.id)) {
+                    block.removeInstruction(mem, insn);
+                    changed = true;
+                }
+            }
+        }
+
+        // Eliminate useless control flow
+        //
+        // for each block b in post order
+        var bi = rpo_blocks.len;
+        var removed = try BitMap.initEmpty(mem, bi);
+        defer removed.deinit(mem);
+
+        while (bi > 0) {
+            bi -= 1;
+
+            const b = rpo_blocks[bi];
+
+            // If we merge or unlink a block, make sure we don't
+            // try to process the block again
+            if (removed.isSet(b.name)) continue;
+
+            var last = b.finishInsn().?;
+
+            // 1. Fold redundant branches
+            if (last.isCond()) {
+                const c = last.data.cond;
+                // If both jump targets are the same, reduce this to
+                // an unconditional jump instruction
+                if (c.truthy == c.falsy) {
+                    const succ = c.truthy;
+
+                    // rewrite to a direct jump
+                    last.data = .{ .jump = .{ .target = succ } };
+
+                    // unlink one edge from succ phis
+                    const idx = succ.predIndexOf(b);
+                    var phis = succ.phiIter();
+                    while (phis.next()) |phi| {
+                        _ = phi.data.phi.params.orderedRemove(idx);
+                    }
+                    _ = succ.predecessors.orderedRemove(idx);
+                    changed = true;
+                }
+            }
+
+            // reassign last because it could have been a cond that got folded
+            last = b.finishInsn().?;
+
+            if (last.isJump()) {
+                const target = last.data.jump.target;
+
+                // 2. Remove empty blocks
+                // If the block is empty (a single jump insn), splice it out:
+                // point each of its predecessors at the jump target. Don't touch
+                // the entry block — it's held by Function.head and can't be freed.
+                if (b.isEmpty() and !b.entry) {
+                    // Are self loops even possible?
+                    std.debug.assert(b != target);
+
+                    const preds = b.predecessors.items;
+                    const idx = target.predIndexOf(b);
+
+                    // Point every predecessor's terminator at target instead of b.
+                    for (preds) |pred| pred.retargetTerminator(b, target);
+
+                    // reroute all of this block's predecessors in to
+                    // the target block's phi operands
+                    var phis = target.phiIter();
+                    while (phis.next()) |phi| {
+                        const v = phi.data.phi.params.items[idx];
+                        var k: usize = 1;
+                        while (k < preds.len) : (k += 1) {
+                            try phi.data.phi.params.insert(mem, idx, v);
+                        }
+                    }
+                    _ = target.predecessors.orderedRemove(idx);
+                    try target.predecessors.insertSlice(mem, idx, preds);
+
+                    removed.set(b.name);
+                    changed = true;
+                    continue;
+                }
+
+                // 3. Combine blocks
+                // If the target only has one predecessor, consume the target
+                if (target.predecessors.items.len == 1) {
+                    b.merge(target);
+                    removed.set(target.name);
+                    changed = true;
+                    continue;
+                }
+
+                // 4. Hoist branches (Cooper/Harvey/Kennedy's fourth rewrite)
+                // does not apply here: it targets an *empty* block that ends in
+                // a conditional branch, but a `cond` always consumes a `tst`
+                // emitted into the same block (see compiler.zig compilePredicate),
+                // so a block ending in `cond` always holds at least [tst, cond].
+                // A bare-branch block is therefore never produced, and there is
+                // nothing to hoist.
+            }
+        }
+
+        // deinit removed blocks
+        var iter = removed.iterator(.{});
+        while (iter.next()) |name| {
+            rpo_blocks[name].deinit(mem);
+        }
+
+        return changed;
+    }
+
+    fn simplify(mem: std.mem.Allocator, head: *BasicBlock) ![]const *BasicBlock {
+        while (true) {
+            const rpo = try reversePostOrder(mem, head);
+            if (!try cleanPass(mem, rpo)) {
+                for (rpo, 0..) |b, i| b.name = i;
+                return rpo;
+            } else {
+                mem.free(rpo);
+            }
+        }
+    }
+
     pub fn init(
         mem: std.mem.Allocator,
         name: []const u8,
@@ -70,7 +239,7 @@ pub const Function = struct {
     ) !*Function {
         const cfg = try mem.create(Function);
 
-        const rpo = try reversePostOrder(mem, head);
+        const rpo = try simplify(mem, head);
 
         cfg.* = Function{
             .mem = mem,
@@ -498,8 +667,10 @@ test "CFG from compiler" {
     defer cfg.deinit();
 
     const bb = cfg.head;
+    // `5 + 7` never reads self, so DCE drops the `getparam 0` that used to lead
+    // the entry block; the first surviving instruction is `loadi 5`.
     const start_type: ir.InstructionName = bb.startInsn().?.data;
-    try std.testing.expectEqual(ir.InstructionName.getparam, start_type);
+    try std.testing.expectEqual(ir.InstructionName.loadi, start_type);
 
     const finish_type: ir.InstructionName = bb.finishInsn().?.data;
     try std.testing.expectEqual(ir.InstructionName.leave, finish_type);
@@ -558,18 +729,18 @@ test "build intervals" {
     // r10: def → live through the loop → last use in exit (a + acc). With
     // fixpoint seeding, `a` is live-in to every loop block, so the per-block
     // ranges abut and merge into one contiguous range (no seam).
-    try expectRanges(intervals, f.a, &.{.{ .from = 18, .to = 54 }});
+    try expectRanges(intervals, f.a, &.{.{ .from = 18, .to = 52 }});
     // r11: def → dies on the entry→header edge (acc phi seed).
     try expectRanges(intervals, f.b, &.{.{ .from = 20, .to = 26 }});
-    // r12: header phi, last body use at 44, dead through the body tail, revived at
-    // the exit use (54) — the one value with a real lifetime hole [44, 52).
-    try expectRanges(intervals, f.acc, &.{ .{ .from = 26, .to = 44 }, .{ .from = 52, .to = 54 } });
+    // r12: header phi, last body use at 42, dead through the body tail, revived at
+    // the exit use (52) — the one value with a real lifetime hole [42, 50).
+    try expectRanges(intervals, f.acc, &.{ .{ .from = 26, .to = 42 }, .{ .from = 50, .to = 52 } });
     // r13: header phi → last body use (n - 1); no post-loop use, so no hole.
-    try expectRanges(intervals, f.n, &.{.{ .from = 26, .to = 48 }});
+    try expectRanges(intervals, f.n, &.{.{ .from = 26, .to = 46 }});
     // r14: body def → back edge (body.to).
-    try expectRanges(intervals, f.acc_next, &.{.{ .from = 44, .to = 52 }});
+    try expectRanges(intervals, f.acc_next, &.{.{ .from = 42, .to = 50 }});
     // r15: body def → back edge (body.to).
-    try expectRanges(intervals, f.n_next, &.{.{ .from = 48, .to = 52 }});
+    try expectRanges(intervals, f.n_next, &.{.{ .from = 46, .to = 50 }});
 }
 
 test "loop header detection and loopEnd (Wimmer CFG)" {
@@ -610,10 +781,12 @@ test "loop header detection with next" {
     defer info.deinit();
 
     const blocks = cfg.blockList();
-    try std.testing.expectEqual(7, blocks.len);
+    // After simplify the `next`-if empty block is threaded away and straight-line
+    // blocks combine: entry, header, exit, body, puts.
+    try std.testing.expectEqual(5, blocks.len);
 
-    // Only the header (block 1) is a loop header; the `next`-if diamond
-    // (blocks 4..6) and everything else are not.
+    // Only the header (block 1) is a loop header; the body and the `puts` block
+    // both close back edges onto it, and everything else is acyclic.
     for (blocks, 0..) |bb, idx| {
         try std.testing.expectEqual(idx == 1, bb.isLoopHeader());
     }
@@ -799,32 +972,14 @@ test "return in a branch doesn't emit a jump after leave" {
 
     // blockList is RPO. `then` ends in a leave (no successor), so it sorts last;
     // the else→if_exit chain lands before it: entry, else, if_exit, then.
+    // blockList is RPO. The `then` arm returns (leave); the `else` value (99)
+    // flowed into the former if_exit's leave, so if_exit — a single-predecessor
+    // block — was merged into the else arm. Both arms are now single-leave blocks
+    // hanging directly off the entry's cond.
     const blocks = method_cfg.blockList();
-    try std.testing.expectEqual(4, blocks.len);
+    try std.testing.expectEqual(3, blocks.len);
 
     const entry_block = blocks[0];
-    const else_block = blocks[1];
-    const if_exit = blocks[2];
-    const then_block = blocks[3];
-
-    // The `then` block must end in `.leave` (from `return 42`) — the fix is
-    // that pushJump no-ops on an already-terminated block, so no spurious
-    // jump gets appended after the leave.
-    try std.testing.expectEqual(
-        ir.InstructionName.leave,
-        @as(ir.InstructionName, then_block.finishInsn().?.data),
-    );
-
-    // The else side reached the merge with a normal jump.
-    try std.testing.expectEqual(
-        ir.InstructionName.jump,
-        @as(ir.InstructionName, else_block.finishInsn().?.data),
-    );
-
-    // if_exit has ONE predecessor: only the else side actually falls through.
-    // The then side terminated with leave, so it does NOT contribute an edge.
-    try std.testing.expectEqual(1, if_exit.predecessors.items.len);
-    try std.testing.expectEqual(else_block, if_exit.predecessors.items[0]);
 
     // Entry still splits into both branches — cond edges are eager, they
     // don't retroactively vanish just because one arm ended up terminating.
@@ -832,6 +987,18 @@ test "return in a branch doesn't emit a jump after leave" {
         ir.InstructionName.cond,
         @as(ir.InstructionName, entry_block.finishInsn().?.data),
     );
+    try std.testing.expectEqual(0, entry_block.predecessors.items.len);
+
+    // Each arm ends in a single `.leave` — no spurious jump appended after the
+    // return, no second terminator — with the entry as its sole predecessor.
+    for (blocks[1..]) |arm| {
+        try std.testing.expectEqual(
+            ir.InstructionName.leave,
+            @as(ir.InstructionName, arm.finishInsn().?.data),
+        );
+        try std.testing.expectEqual(1, arm.predecessors.items.len);
+        try std.testing.expectEqual(entry_block, arm.predecessors.items[0]);
+    }
 }
 
 // Both branches of an `if` return. compileIfNode currently leaves
@@ -983,50 +1150,53 @@ test "nested if with both-branch returns: dead inner merge and its edge are swep
     const method_cfg = insn.data.define_method.func;
 
     const blocks = method_cfg.blockList();
-    // The dead inner_if_exit (originally block 6) is swept, so six blocks
-    // survive, renumbered densely in creation order:
-    //   0 entry
-    //   1 outer_then
-    //   2 outer_else
-    //   3 outer_if_exit
-    //   4 inner_then
-    //   5 inner_else
-    try std.testing.expectEqual(6, blocks.len);
+    // The dead inner_if_exit is swept: both inner arms `return`, so nothing
+    // reaches it. That leaves the outer merge with a single predecessor (the
+    // outer else side), so `combine` folds the outer merge into the else block.
+    // Five blocks survive (RPO order):
+    //   0 entry           (outer `if x` cond)
+    //   1 else+merge      (`3`, then the folded-away single-input phi → leave)
+    //   2 outer_then      (inner `if y` cond)
+    //   3 inner arm       (return, leave)
+    //   4 inner arm       (return, leave)
+    try std.testing.expectEqual(5, blocks.len);
 
-    const outer_if_exit = blocks[3];
-    const inner_then = blocks[4];
-    const inner_else = blocks[5];
-
-    // Both inner arms end in `.leave` — the returns.
+    const entry_block = blocks[0];
     try std.testing.expectEqual(
-        ir.InstructionName.leave,
-        @as(ir.InstructionName, inner_then.finishInsn().?.data),
-    );
-    try std.testing.expectEqual(
-        ir.InstructionName.leave,
-        @as(ir.InstructionName, inner_else.finishInsn().?.data),
+        ir.InstructionName.cond,
+        @as(ir.InstructionName, entry_block.finishInsn().?.data),
     );
 
-    // The dead inner_if_exit's `jump outer_if_exit` edge was detached: the
-    // outer merge is back to a single predecessor (the outer else side)...
-    try std.testing.expectEqual(1, outer_if_exit.predecessors.items.len);
+    // The whole diamond collapsed to a tree: every merge was either swept
+    // (dead inner exit) or folded into its sole predecessor (outer exit), so
+    // no surviving block has more than one predecessor...
+    for (blocks) |b| {
+        try std.testing.expect(b.predecessors.items.len <= 1);
+        // ...and no live phi remains anywhere.
+        var phis = b.phiIter();
+        try std.testing.expectEqual(@as(?*Insn, null), phis.next());
+    }
 
-    // ...and the now single-input phi was folded away, so no live phi remains.
-    var phis = outer_if_exit.phiIter();
-    try std.testing.expectEqual(@as(?*Insn, null), phis.next());
+    // Three blocks end in `.leave`: the two inner returns and the outer
+    // else-value block (the folded merge).
+    var leaves: usize = 0;
+    for (blocks) |b| {
+        if (b.finishInsn().?.data == .leave) leaves += 1;
+    }
+    try std.testing.expectEqual(3, leaves);
 }
 
 // Regular `while`: `next` jumps to the loop header (the block that
 // evaluates the condition), so on the next iteration the predicate runs
-// again. RPO block ordering (the `next` block ends in a back-edge jump, so
-// it sorts last):
-//   0 entry
-//   1 header    ← 3 preds: entry, `next`'s block, natural body tail
-//   2 exit
-//   3 body
-//   4 next-if else (empty, jumps to if_exit)
-//   5 next-if if_exit (contains `puts i`)
-//   6 next-if then (contains next)
+// again. After simplify, the `next`'s own block — a bare `jump header` — is
+// threaded away, so the body's `i == 5` cond branches straight to the header
+// on the taken-`next` path. Likewise the empty `next-if else` block is
+// threaded into the `puts` block. RPO block ordering:
+//   0 entry            (i = 10, jump header)
+//   1 header           ← 3 preds: entry, `puts` tail, body's `next` edge
+//   2 exit             (leave)
+//   3 body             (i -= 1, then `i == 5` cond)
+//   4 puts             (puts i, jump header)
 test "next jumps to the loop header" {
     const allocator = std.testing.allocator;
 
@@ -1044,42 +1214,52 @@ test "next jumps to the loop header" {
     defer cfg.deinit();
 
     const blocks = cfg.blockList();
-    try std.testing.expectEqual(7, blocks.len);
+    try std.testing.expectEqual(5, blocks.len);
 
     const header = blocks[1];
-    const then_of_next_if = blocks[6];
-    const if_exit_of_next_if = blocks[5];
+    const body = blocks[3];
+    const puts_block = blocks[4];
 
-    // Header receives 3 edges: pre-loop, natural body-tail, `next`.
+    // Header receives 3 edges: pre-loop, the `puts` tail, and the `next` edge
+    // (now a direct back-edge from the body's cond).
     try std.testing.expectEqual(3, header.predecessors.items.len);
 
-    // The block containing `next` ends in exactly one terminator: a jump
-    // to the header.
+    // The body ends in the `i == 5` cond; one of its targets is the header —
+    // that's the threaded-away `next` jumping straight back to re-test the
+    // loop predicate.
+    try std.testing.expectEqual(
+        ir.InstructionName.cond,
+        @as(ir.InstructionName, body.finishInsn().?.data),
+    );
+    const body_cond = body.finishInsn().?.data.cond;
+    try std.testing.expect(body_cond.truthy == header or body_cond.falsy == header);
+
+    // `puts i` lives in the puts block (reached only when `next` wasn't
+    // taken), NOT in the body block.
+    var found_puts_in_body = false;
+    var body_iter = body.instructionIter(.{});
+    while (body_iter.next()) |insn| {
+        if (insn.data == .call and std.mem.eql(u8, insn.data.call.name, "puts")) {
+            found_puts_in_body = true;
+        }
+    }
+    try std.testing.expect(!found_puts_in_body);
+
+    var found_puts = false;
+    var puts_iter = puts_block.instructionIter(.{});
+    while (puts_iter.next()) |insn| {
+        if (insn.data == .call and std.mem.eql(u8, insn.data.call.name, "puts")) {
+            found_puts = true;
+        }
+    }
+    try std.testing.expect(found_puts);
+
+    // The puts block loops back to the header.
     try std.testing.expectEqual(
         ir.InstructionName.jump,
-        @as(ir.InstructionName, then_of_next_if.finishInsn().?.data),
+        @as(ir.InstructionName, puts_block.finishInsn().?.data),
     );
-    try std.testing.expectEqual(header, then_of_next_if.finishInsn().?.data.jump.target);
-
-    // `puts i` lives in the if_exit block (reached only when `next` wasn't
-    // taken), NOT in the `next` block.
-    var found_puts_in_then = false;
-    var then_iter = then_of_next_if.instructionIter(.{});
-    while (then_iter.next()) |insn| {
-        if (insn.data == .call and std.mem.eql(u8, insn.data.call.name, "puts")) {
-            found_puts_in_then = true;
-        }
-    }
-    try std.testing.expect(!found_puts_in_then);
-
-    var found_puts_in_if_exit = false;
-    var exit_iter = if_exit_of_next_if.instructionIter(.{});
-    while (exit_iter.next()) |insn| {
-        if (insn.data == .call and std.mem.eql(u8, insn.data.call.name, "puts")) {
-            found_puts_in_if_exit = true;
-        }
-    }
-    try std.testing.expect(found_puts_in_if_exit);
+    try std.testing.expectEqual(header, puts_block.finishInsn().?.data.jump.target);
 }
 
 // `break VALUE` routes VALUE into the loop's exit block via a phi.
@@ -1108,7 +1288,9 @@ test "break with value flows into the loop exit via a phi" {
     defer cfg.deinit();
 
     const blocks = cfg.blockList();
-    const exit = blocks[6];
+    // simplify threads the empty break-if `else` block away, so the exit is
+    // blocks[5] (was [6] pre-simplify).
+    const exit = blocks[5];
 
     // exit reached from two predecessors: cond-false (header) with nil,
     // and the break site with loadi(42).
@@ -1143,7 +1325,7 @@ test "bare break emits a phi of two loadnil operands" {
     defer cfg.deinit();
 
     const blocks = cfg.blockList();
-    const exit = blocks[6]; // RPO: same shape as the break-with-value test above
+    const exit = blocks[5]; // RPO: same shape as the break-with-value test above (empty break-if else threaded away)
 
     try std.testing.expectEqual(2, exit.predecessors.items.len);
 
@@ -1165,10 +1347,13 @@ test "bare break emits a phi of two loadnil operands" {
 // Both arms of the `if` read the same variable `y`, which is defined once
 // (`y = x`) in the entry block. Braun's construction reads back to entry
 // from both arm entries, so `truthy == falsy == getparam(1)`. compileIfNode
-// pushes phi(gp1, gp1) at if_exit — a textbook trivial phi. After canonicalize
-// runs, the phi should be marked as aliased to gp1, and any consumer of that
-// phi (here, the scope-final `leave`) should reference gp1 directly with no
-// phi in the operand chain.
+// pushes phi(gp1, gp1) at if_exit — a textbook trivial phi, which canonicalize
+// aliases to gp1. simplify then goes further: with the phi aliased to gp1 the
+// two arms are empty (bare jumps), so they're threaded away; the cond's targets
+// collapse to a single merge (redundant branch → jump); and the remaining
+// straight line is merged into one block. The end state is the strongest form
+// of "the phi was aliased away": no phi, no diamond — a single block whose
+// `leave` reads gp1 (x) directly.
 test "trivial phi from same-value branches is aliased away" {
     const allocator = std.testing.allocator;
 
@@ -1190,20 +1375,17 @@ test "trivial phi from same-value branches is aliased away" {
     const method_cfg = insn.data.define_method.func;
 
     const blocks = method_cfg.blockList();
-    const if_exit = blocks[3];
+    // The entire diamond collapsed to a single straight-line block.
+    try std.testing.expectEqual(1, blocks.len);
+    const block = blocks[0];
 
-    // The phi is still in the block (dead-code sweep is future work), but
-    // it's been marked as aliased.
-    const first = if_exit.startInsn().?;
-    try std.testing.expectEqual(
-        ir.InstructionName.phi,
-        @as(ir.InstructionName, first.data),
-    );
-    try std.testing.expect(first.alias != null);
+    // No phi survives anywhere.
+    var phis = block.phiIter();
+    try std.testing.expectEqual(@as(?*Insn, null), phis.next());
 
-    // The scope-final `leave` references gp1 (Ruby's `x` parameter — self
-    // is param 0, so `x` is index 1) directly, NOT the phi.
-    const leave_insn = if_exit.finishInsn().?;
+    // The scope-final `leave` references gp1 (Ruby's `x` parameter — self is
+    // param 0, so `x` is index 1) directly, NOT a phi.
+    const leave_insn = block.finishInsn().?;
     try std.testing.expectEqual(
         ir.InstructionName.leave,
         @as(ir.InstructionName, leave_insn.data),
@@ -1213,6 +1395,126 @@ test "trivial phi from same-value branches is aliased away" {
         @as(ir.InstructionName, leave_insn.data.leave.in.data),
     );
     try std.testing.expectEqual(1, leave_insn.data.leave.in.data.getparam.index);
+}
+
+// Direct pass test (Cranelift-style): drive `cleanPass` over a hand-built CFG
+// and assert it (a) reports it did work and (b) is idempotent — a second pass
+// reports no change. We exercise DCE in isolation here because it removes an
+// *instruction*, not a block, so no block is freed and ownership stays with the
+// Scope (which frees everything on deinit). Block-removal rewrites are covered
+// by the shape/count tests above, whose reduced block counts would regress the
+// moment simplify stopped running.
+test "simplify pass: DCE sweeps a dead insn by identity, then converges" {
+    const allocator = std.testing.allocator;
+
+    const scope = try Scope.init(allocator, 0, "t", null);
+    defer scope.deinit();
+
+    const entry = scope.currentBlock();
+
+    // A dead value (never used, non-critical) and a live one consumed by leave.
+    const dead = try scope.pushLoadi(99);
+    const kept = try scope.pushLoadi(1);
+    const leave = try scope.pushLeave(kept);
+    try scope.sealBlock(entry);
+
+    const rpo = try Function.reversePostOrder(allocator, entry);
+    defer allocator.free(rpo);
+
+    // First pass sweeps `dead`.
+    try std.testing.expect(try Function.cleanPass(allocator, rpo));
+
+    // `dead` is gone by identity; `kept` and the `leave` survive.
+    var saw_dead = false;
+    var saw_kept = false;
+    var saw_leave = false;
+    var it = entry.instructionIter(.{});
+    while (it.next()) |insn| {
+        if (insn == dead) saw_dead = true;
+        if (insn == kept) saw_kept = true;
+        if (insn == leave) saw_leave = true;
+    }
+    try std.testing.expect(!saw_dead);
+    try std.testing.expect(saw_kept);
+    try std.testing.expect(saw_leave);
+
+    // No block was removed, so the same RPO slice is still valid: a second pass
+    // finds nothing to do.
+    try std.testing.expect(!try Function.cleanPass(allocator, rpo));
+}
+
+/// Assert a finished CFG is a simplify fixpoint: none of Clean's rewrites still
+/// apply, and one more `cleanPass` would report no change. This is the negative
+/// half of the pass tests — if simplify silently stopped firing, a source that
+/// produces redundant control flow would trip one of these.
+fn expectFullySimplified(cfg: *Function) !void {
+    for (cfg.blocks) |b| {
+        const last = b.finishInsn().?;
+        switch (last.data) {
+            // No foldable branch: a cond's two targets must differ.
+            .cond => |c| try std.testing.expect(c.truthy != c.falsy),
+            .jump => |j| {
+                // No removable empty block: a non-entry block that is just a
+                // bare jump would have been threaded away.
+                if (!b.entry) try std.testing.expect(!b.isEmpty());
+                // No mergeable straight line: a jump whose target has a single
+                // predecessor would have been combined into this block.
+                try std.testing.expect(j.target.predecessors.items.len != 1);
+            },
+            else => {},
+        }
+    }
+
+    // And the whole thing is a fixpoint. cleanPass renumbers/renumbers ids as a
+    // side effect, so run it last — the caller deinits the cfg right after.
+    try std.testing.expect(!try Function.cleanPass(cfg.mem, cfg.blocks));
+}
+
+test "simplify pass: finished CFGs are fixpoints with no removable control flow" {
+    const allocator = std.testing.allocator;
+
+    const sources = [_][]const u8{
+        // if-without-else: the false path is an empty block that gets threaded.
+        \\ x = 1
+        \\ if x
+        \\   x = 2
+        \\ end
+        \\ x
+        ,
+        // while + next: empty next-if arms thread away, the bare `next` block
+        // folds into a direct back-edge.
+        \\ i = 10
+        \\ while i > 0
+        \\   i -= 1
+        \\   next if i == 5
+        \\   puts i
+        \\ end
+        ,
+        // nested both-branch return: dead inner merge swept, outer merge combined.
+        \\ def foo x, y
+        \\   if x
+        \\     if y
+        \\       return 1
+        \\     else
+        \\       return 2
+        \\     end
+        \\   else
+        \\     3
+        \\   end
+        \\ end
+        ,
+    };
+
+    for (sources) |src| {
+        const globals = try Globals.init(allocator);
+        defer globals.deinit(allocator);
+
+        const top = try compileScope(allocator, globals, src);
+        defer top.deinit();
+
+        try expectFullySimplified(top);
+        for (top.children) |child| try expectFullySimplified(child);
+    }
 }
 
 test "reversePostOrder on the if-diamond: entry first, merge last" {
@@ -1321,7 +1623,10 @@ test "finished CFG has no unreachable blocks" {
     const cfg = outer_cfg.children[0];
 
     const blocks = cfg.blockList();
-    try std.testing.expectEqual(6, blocks.len);
+    // Both inner arms return, so the inner merge is swept and the outer merge
+    // — left with a single predecessor — is combined into the outer else,
+    // leaving five reachable blocks.
+    try std.testing.expectEqual(5, blocks.len);
 
     const rpo = cfg.blocks;
 
@@ -1352,7 +1657,11 @@ test "linearize" {
     const inner = outer_cfg.children[0];
     const insns = try inner.linearize(allocator);
     defer allocator.free(insns);
-    try std.testing.expectEqual(19, insns.len);
+    // 18 flat insns: two getparams (x, y — self is unused and DCE'd), the
+    // outer cond (tst+cond) and its else `loadi 3`+jump, the inner `y < 3`
+    // (loadi+call+tst+cond), both inner arms (call+jump each), the inner-merge
+    // phi+jump, and the outer-merge phi+leave.
+    try std.testing.expectEqual(18, insns.len);
 }
 
 fn findBBWithInsn(cfg: *Function, name: ir.InstructionName) !?*BasicBlock {

@@ -195,6 +195,26 @@ pub const InstructionListNode = struct {
             self.id;
     }
 
+    pub fn isPhi(self: InstructionListNode) bool {
+        return self.data.isPhi();
+    }
+
+    pub fn isCond(self: InstructionListNode) bool {
+        return self.data == .cond;
+    }
+
+    pub fn isJump(self: InstructionListNode) bool {
+        return self.data == .jump;
+    }
+
+    pub fn isCritical(self: InstructionListNode) bool {
+        return switch (self.data) {
+            .call, .define_method, .jump, .cond, .leave => true,
+            .loadi, .loadstr, .loadnil, .loadtrue, .loadfalse,
+            .getparam, .phi, .tst => false,
+        };
+    }
+
 };
 
 fn dummyNode(id: usize) InstructionListNode {
