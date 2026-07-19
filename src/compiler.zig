@@ -352,11 +352,14 @@ pub const Compiler = struct {
         const frame = scope.currentLoopFrame() orelse @panic("`break` outside of a loop");
 
         // Value: `break` == nil, `break EXPR` == EXPR. Multi-arg `break a, b`
-        // would be array-wrapped; not yet handled.
+        // would be array-wrapped; not yet handled. A value-carrying break is
+        // what forces the loop to actually thread break_var through a phi; a
+        // bare break just yields nil like the natural exit.
         const val = if (node.*.arguments) |args_ptr| val_blk: {
             const arg_size = args_ptr.*.arguments.size;
             if (arg_size > 1) return error.NotImplementedError;
             const arg = args_ptr.*.arguments.nodes[0..arg_size][0];
+            frame.value_break = true;
             break :val_blk try cc.compileNode(scope, arg);
         } else try scope.pushLoadNil();
 
@@ -427,16 +430,16 @@ pub const Compiler = struct {
         //   puts x
         //   x -= 1
         // end while x > 0
+        const cond_check = try scope.newBlock();
+        const body = try scope.newBlock();
+        const exit = try scope.newBlock();
+
+        // `next` re-evaluates the condition in do-while, so its target
+        // is cond_check (NOT the top of body). `break` exits the loop.
+        const break_var = try scope.pushLoopFrame(cond_check, exit);
+        defer scope.popLoopFrame();
+
         if ((node.*.base.flags & c.PM_LOOP_FLAGS_BEGIN_MODIFIER) == c.PM_LOOP_FLAGS_BEGIN_MODIFIER) {
-            const body = try scope.newBlock();
-            const cond_check = try scope.newBlock();
-            const exit = try scope.newBlock();
-
-            // `next` re-evaluates the condition in do-while, so its target
-            // is cond_check (NOT the top of body). `break` exits the loop.
-            const break_var = try scope.pushLoopFrame(cond_check, exit);
-            defer scope.popLoopFrame();
-
             try scope.pushJump(body);
             scope.setCurrentBlock(body);
 
@@ -460,22 +463,9 @@ pub const Compiler = struct {
             try scope.pushCond(cmp, body, exit);
             try scope.sealBlock(body);
             try scope.sealBlock(cond_check);
-            try scope.sealBlock(exit);
-            scope.setCurrentBlock(exit);
-
-            return try scope.readVariable(break_var, exit);
         } else { // Regular while loops
-            const header = try scope.newBlock();
-            const body = try scope.newBlock();
-            const exit = try scope.newBlock();
-
-            // `next` jumps to header (which re-evaluates cond); `break`
-            // jumps to exit.
-            const break_var = try scope.pushLoopFrame(header, exit);
-            defer scope.popLoopFrame();
-
+            const header = cond_check;
             try scope.pushJump(header);
-
             scope.setCurrentBlock(header);
 
             // Seed break_var with nil on the cond-false edge from header.
@@ -498,11 +488,16 @@ pub const Compiler = struct {
             }
 
             try scope.sealBlock(header);
-            try scope.sealBlock(exit);
-            scope.setCurrentBlock(exit);
+        }
 
+        try scope.sealBlock(exit);
+        scope.setCurrentBlock(exit);
+
+        // If nobody write any value to the break variable, just return nil
+        if (scope.currentLoopFrame().?.value_break) {
             return try scope.readVariable(break_var, exit);
         }
+        return try scope.pushLoadNil();
     }
 
     fn stringFromId(cc: *Compiler, id: c.pm_constant_id_t) []const u8 {

@@ -18,10 +18,17 @@ pub const Scope = struct {
     /// break site does `writeVariable(break_var, current, value)` before
     /// jumping, and the loop's natural cond-false predecessor seeds it with
     /// nil. compileWhileNode reads it back at the exit block.
+    ///
+    /// `value_break` records whether any `break EXPR` (a break carrying a real
+    /// value) was seen. When it stays false — no break at all, or only bare
+    /// `break`s (which yield nil, same as a natural exit) — the loop's value is
+    /// unconditionally nil, so compileWhileNode skips the `break_var` read and
+    /// just emits a fresh nil at the exit; the now-unused seed is left for DCE.
     pub const LoopFrame = struct {
         next_target: *BasicBlock,
         break_target: *BasicBlock,
         break_var: []const u8,
+        value_break: bool = false,
     };
 
     insn_id: usize = 0,
@@ -337,9 +344,12 @@ pub const Scope = struct {
         _ = self.loop_stack.pop();
     }
 
-    pub fn currentLoopFrame(self: *Scope) ?LoopFrame {
+    /// The innermost loop frame, or null outside any loop. Returns a pointer so
+    /// callers can flip `value_break` on the live frame (returning a copy would
+    /// silently drop the mutation).
+    pub fn currentLoopFrame(self: *Scope) ?*LoopFrame {
         if (self.loop_stack.items.len == 0) return null;
-        return self.loop_stack.items[self.loop_stack.items.len - 1];
+        return &self.loop_stack.items[self.loop_stack.items.len - 1];
     }
 
     pub fn sealBlock(self: *Scope, block: *BasicBlock) !void {

@@ -1304,12 +1304,13 @@ test "break with value flows into the loop exit via a phi" {
     try std.testing.expectEqual(2, exit.startInsn().?.data.phi.params.items.len);
 }
 
-// Bare `break` (no value) — both phi operands are `loadnil` instructions,
-// but they're two DIFFERENT insns (one seeded on the cond-false edge, one
-// pushed at the break site). Braun's tryRemoveTrivialPhi compares by pointer
-// identity, not semantic equality, so the phi survives. A future value-
-// numbering / constant-folding pass would collapse it.
-test "bare break emits a phi of two loadnil operands" {
+// Bare `break` (no value) yields nil, exactly like the natural loop exit, so
+// there's no value to thread: `compileWhileNode` skips the `break_var` phi and
+// emits a single fresh nil at the exit. The header's dead nil seed and the
+// break site's dead nil are swept by DCE, and the break site — now a bare jump —
+// is threaded straight into the exit. The exit therefore has two predecessors
+// (natural cond-false + break) but NO phi: it just loads nil and returns it.
+test "bare break yields a single nil at the exit, no phi" {
     const allocator = std.testing.allocator;
 
     const globals = try Globals.init(allocator);
@@ -1325,23 +1326,28 @@ test "bare break emits a phi of two loadnil operands" {
     defer cfg.deinit();
 
     const blocks = cfg.blockList();
-    const exit = blocks[5]; // RPO: same shape as the break-with-value test above (empty break-if else threaded away)
+    const exit = blocks[4];
 
+    // Two predecessors (natural cond-false edge + the threaded break site)...
     try std.testing.expectEqual(2, exit.predecessors.items.len);
 
-    // Phi survives — two operands, both loadnil.
+    // ...but no phi: the value is an unconditional fresh nil.
+    var phis = exit.phiIter();
+    try std.testing.expectEqual(@as(?*Insn, null), phis.next());
+
     const first = exit.startInsn().?;
     try std.testing.expectEqual(
-        ir.InstructionName.phi,
+        ir.InstructionName.loadnil,
         @as(ir.InstructionName, first.data),
     );
-    try std.testing.expectEqual(2, first.data.phi.params.items.len);
-    for (first.data.phi.params.items) |p| {
-        try std.testing.expectEqual(
-            ir.InstructionName.loadnil,
-            @as(ir.InstructionName, p.data),
-        );
-    }
+
+    // The exit returns that very nil.
+    const leave_insn = exit.finishInsn().?;
+    try std.testing.expectEqual(
+        ir.InstructionName.leave,
+        @as(ir.InstructionName, leave_insn.data),
+    );
+    try std.testing.expectEqual(first, leave_insn.data.leave.in);
 }
 
 // Both arms of the `if` read the same variable `y`, which is defined once
