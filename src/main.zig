@@ -6,6 +6,7 @@ const function_mod = @import("function.zig");
 const IonGraph = @import("printers/iongraph.zig").IonGraph;
 const ascii_printer = @import("printers/ascii.zig");
 const live_ranges_printer = @import("printers/live_ranges.zig");
+const allocation_printer = @import("printers/allocation.zig");
 const Function = function_mod.Function;
 const Scope = @import("scope.zig").Scope;
 const Allocator = std.mem.Allocator;
@@ -76,6 +77,7 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterat
         \\-h, --help  Display this help and exit.
         \\--ir        Show the IR
         \\--live-ranges  Show the CFG with live-range columns
+        \\--regalloc <NUM>  Allocate NUM registers and show the assignments
         \\--cfg <FORMAT>  Show the CFG in the given format (iongraph or ascii)
         \\<str>       Ruby file to compile
         \\
@@ -84,6 +86,7 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterat
     const compile_parsers = .{
         .str = clap.parsers.string,
         .FORMAT = clap.parsers.enumeration(CfgFormat),
+        .NUM = clap.parsers.int(usize, 10),
     };
 
     var diag = clap.Diagnostic{};
@@ -136,6 +139,14 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterat
         var fw = std.Io.File.stdout().writer(io, &buf);
         const w = &fw.interface;
         try live_ranges_printer.print(cfg, gpa, w);
+        try w.flush();
+    }
+
+    if (res.args.regalloc) |num_regs| {
+        var buf: [4096]u8 = undefined;
+        var fw = std.Io.File.stdout().writer(io, &buf);
+        const w = &fw.interface;
+        try allocation_printer.print(cfg, gpa, num_regs, w);
         try w.flush();
     }
 

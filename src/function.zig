@@ -42,12 +42,18 @@ pub const Interval = struct {
     current: usize = 0, // range cursor
     state: State = .unhandled,
     assigned: ?usize = null, // preg
-    split_parent: ?*Interval = null,
     spill_slot: ?u64 = null,
 
     pub fn start(self: *const Interval) u64 {
         std.debug.assert(self.ranges.items.len > 0);
         return self.ranges.items[0].from;
+    }
+
+    pub fn setSpillSlot(self: *Interval, slot: u64) void {
+        std.debug.assert(self.spill_slot == null);
+        self.assigned = null;
+        self.spill_slot = slot;
+        self.state = .handled;
     }
 
     pub fn endsBefore(self: *const Interval, position: u64) bool {

@@ -31,6 +31,18 @@ pub fn buildUnhandled(mem: std.mem.Allocator, intervals: []Interval) !UnhandledQ
     return unhandled;
 }
 
+/// Wimmer Figure 2: the main linear scan loop.
+///
+/// `num_regs` is an abstract count — indices `0..num_regs-1` mean nothing here, and
+/// mapping them to VM registers or machine registers is the caller's job. Two
+/// things the caller owes this function, neither checkable from inside it, are
+/// written up in `docs/register-model.md`: scratch registers must sit *outside* this
+/// range, and every register inside it must survive a call, since nothing below
+/// knows that calls clobber registers.
+///
+/// `num_regs >= intervals.len` makes spilling structurally impossible — at most
+/// every interval is live at once, so a register is always free. Useful as a
+/// debugging lever to isolate whether a bug is in allocation or in spilling.
 pub fn linearScan(mem: std.mem.Allocator, intervals: []Interval, num_regs: usize) !void {
     var unhandled = try buildUnhandled(mem, intervals);
     defer unhandled.deinit(mem);
@@ -108,7 +120,10 @@ pub fn linearScan(mem: std.mem.Allocator, intervals: []Interval, num_regs: usize
                 // sooner, so current is the cheapest thing to leave in memory. It
                 // never enters active — the `current.assigned` check below skips
                 // it, since it has no register to hold.
-                .spill_current => spill(current, &next_spill_slot),
+                .spill_current => {
+                    current.setSpillSlot(next_spill_slot);
+                    next_spill_slot += 1;
+                },
 
                 // Take reg away from whoever is holding it. The paper *splits* the
                 // blockers, so their part before `position` keeps the register and
@@ -124,7 +139,8 @@ pub fn linearScan(mem: std.mem.Allocator, intervals: []Interval, num_regs: usize
                     // swapRemove from disturbing the walk.
                     for (active.items, 0..) |it, idx| {
                         if (it.assigned.? != reg) continue;
-                        spill(it, &next_spill_slot);
+                        it.setSpillSlot(next_spill_slot);
+                        next_spill_slot += 1;
                         _ = active.swapRemove(idx);
                         blockers += 1;
                         break;
@@ -141,7 +157,8 @@ pub fn linearScan(mem: std.mem.Allocator, intervals: []Interval, num_regs: usize
                         const it = inactive.items[j];
                         if (it.assigned.? != reg) continue;
                         if (it.nextIntersection(current) == null) continue;
-                        spill(it, &next_spill_slot);
+                        it.setSpillSlot(next_spill_slot);
+                        next_spill_slot += 1;
                         _ = inactive.swapRemove(j);
                         blockers += 1;
                     }
@@ -162,25 +179,6 @@ pub fn linearScan(mem: std.mem.Allocator, intervals: []Interval, num_regs: usize
             try active.append(mem, current);
         }
     }
-}
-
-/// Give up on keeping `it` in a register: it lives in memory for the rest of its
-/// life, and is finished as far as the scan is concerned.
-///
-/// Note what this does *not* do. A use of a spilled interval still needs a
-/// register to be read into, and nothing emits that reload yet; the usual fix is
-/// to hold one or two scratch registers back from `num_regs`.
-fn spill(it: *Interval, next_slot: *u64) void {
-    // Wimmer keeps the slot on the split parent so all children share one stack
-    // location. There is no parent to defer to yet, so this assert is the
-    // tripwire for when splitting lands.
-    std.debug.assert(it.split_parent == null);
-    std.debug.assert(it.spill_slot == null);
-
-    it.assigned = null;
-    it.spill_slot = next_slot.*;
-    next_slot.* += 1;
-    it.state = .handled;
 }
 
 /// Wimmer Figure 4: allocation without spilling.
@@ -206,7 +204,14 @@ fn tryAllocateFreeReg(current: *Interval, active: []const *Interval, inactive: [
         free_until_pos[reg] = @min(free_until_pos[reg], pos);
     }
 
-    // Find reg with highest freeUntilPos
+    // Find reg with highest freeUntilPos.
+    //
+    // The strict `>` is load-bearing beyond just picking a max: every free register
+    // scores `maxInt`, so ties go to the *lowest* index and allocations pack into
+    // the bottom of the register file instead of scattering. That keeps the number
+    // of registers a function touches — and so the number a prologue has to
+    // preserve — at the peak live count rather than at whatever `num_regs` happened
+    // to be. `>=` would silently widen every frame.
     var reg: usize = 0;
     var best = free_until_pos[0];
     for (free_until_pos[1..], 1..) |pos, r| {
@@ -460,6 +465,28 @@ test "linearScan assigns a register to every interval when pressure fits" {
     }
 
     try expectNoConflicts(intervals);
+}
+
+test "linearScan packs into the peak live count, not into num_regs" {
+    const mem = testing.allocator;
+    const intervals = try fixture(mem, &wimmer_specs);
+    defer freeFixture(mem, intervals);
+
+    // Far more registers than the fixture can use, so nothing spills and the only
+    // question left is how *many* get touched. That number matters even though the
+    // register count is fixed: it is how many registers a prologue has to preserve.
+    try linearScan(mem, intervals, 16);
+
+    var width: usize = 0;
+    for (intervals) |*iv| {
+        try testing.expectEqual(null, iv.spill_slot);
+        if (iv.assigned) |reg| width = @max(width, reg + 1);
+    }
+
+    // Peak pressure is 3 ({a,acc,n} at 26), and allocation comes out exactly that
+    // wide rather than sprawling across the 16 on offer. This is what the strict
+    // `>` in tryAllocateFreeReg's argmax buys — see the comment there.
+    try testing.expectEqual(3, width);
 }
 
 test "linearScan spills the blocker whose next use is furthest away" {

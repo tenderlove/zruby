@@ -26,18 +26,8 @@ pub fn print(cfg: *Function, mem: std.mem.Allocator, w: *std.Io.Writer) !void {
         mem.free(intervals);
     }
 
-    // One row per printed line, in RPO print order (== strictly increasing
-    // position, since numberInsns numbers blocks in cfg.blocks order).
-    var rows: std.ArrayList(Row) = .empty;
+    var rows = try buildRows(cfg, mem);
     defer rows.deinit(mem);
-    for (cfg.blocks) |bb| {
-        try rows.append(mem, .{ .pos = bb.from, .ref = .{ .header = bb } });
-        var it = bb.instructionIter(.{});
-        while (it.next()) |insn| {
-            if (insn.alias != null) continue; // dead trivial phi, forwarded elsewhere
-            try rows.append(mem, .{ .pos = insn.id, .ref = .{ .insn = insn } });
-        }
-    }
 
     // Columns = intervals that are live somewhere, ordered by where they open.
     var cols: std.ArrayList(usize) = .empty;
@@ -137,7 +127,7 @@ pub fn print(cfg: *Function, mem: std.mem.Allocator, w: *std.Io.Writer) !void {
     try w.print("}}\n", .{});
 }
 
-const Row = struct {
+pub const Row = struct {
     pos: u64,
     ref: union(enum) {
         header: *BasicBlock,
@@ -145,6 +135,28 @@ const Row = struct {
     },
 };
 
+/// One row per printed line, in RPO print order (== strictly increasing position,
+/// since numberInsns numbers blocks in cfg.blocks order). Shared with
+/// `allocation.zig`, which lays out the same rows against a different grid.
+pub fn buildRows(cfg: *Function, mem: std.mem.Allocator) !std.ArrayList(Row) {
+    var rows: std.ArrayList(Row) = .empty;
+    errdefer rows.deinit(mem);
+    for (cfg.blocks) |bb| {
+        try rows.append(mem, .{ .pos = bb.from, .ref = .{ .header = bb } });
+        var it = bb.instructionIter(.{});
+        while (it.next()) |insn| {
+            if (insn.alias != null) continue; // dead trivial phi, forwarded elsewhere
+            try rows.append(mem, .{ .pos = insn.id, .ref = .{ .insn = insn } });
+        }
+    }
+    return rows;
+}
+
+/// Inclusive in `to`, unlike `Interval.covers`. That is a display choice: it puts
+/// the `v` end marker on the line of the last use rather than a line above it.
+/// `allocation.zig` deliberately uses the exclusive `Interval.covers` instead, so
+/// that a register handed straight from a dying value to a new def reads as reuse
+/// rather than as a conflict.
 fn covers(iv: Interval, pos: u64) bool {
     for (iv.ranges.items) |r| {
         if (r.from <= pos and pos <= r.to) return true;
@@ -159,19 +171,19 @@ fn colLessThan(intervals: []Interval, a: usize, b: usize) bool {
     return intervals[a].instruction_id < intervals[b].instruction_id;
 }
 
-fn idLen(n: u64) usize {
+pub fn idLen(n: u64) usize {
     var d: usize = 1;
     var v = n;
     while (v >= 10) : (v /= 10) d += 1;
     return d;
 }
 
-fn writeRightJustified(w: *std.Io.Writer, s: []const u8, width: usize) !void {
+pub fn writeRightJustified(w: *std.Io.Writer, s: []const u8, width: usize) !void {
     try writeSpaces(w, width - s.len);
     try w.print("{s}", .{s});
 }
 
-fn writeSpaces(w: *std.Io.Writer, n: usize) !void {
+pub fn writeSpaces(w: *std.Io.Writer, n: usize) !void {
     var i = n;
     while (i > 0) : (i -= 1) try w.print(" ", .{});
 }
