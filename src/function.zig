@@ -14,10 +14,96 @@ pub const Interval = struct {
         to: u64,
     };
 
+    pub const State = enum {
+        unhandled,
+        active,
+        inactive,
+        handled,
+    };
+
+    /// Paper §2.3: "The use positions of an interval refer to those instructions
+    /// where the virtual register of this interval is read or written." Figure 5
+    /// needs them to decide which interval to split and spill.
+    pub const UsePos = struct {
+        pos: ir.InstructionId,
+        /// §2.3: each use position flags whether it "requires a register" or may
+        /// read straight from memory. Uniformly true until prizm's instructions
+        /// distinguish the two.
+        requires_reg: bool = true,
+    };
+
     instruction_id: ir.InstructionId,
     ranges: std.ArrayList(Range),
+    /// Ascending, but not strictly: one instruction can read the same value twice
+    /// (`acc * acc`), which lands two entries on the same position. Phi-defined
+    /// intervals get no entry for the phi itself — a phi's inputs are resolved
+    /// with moves on the incoming edges, not read at the phi.
+    uses: std.ArrayList(UsePos) = .empty,
+    current: usize = 0, // range cursor
+    state: State = .unhandled,
+    assigned: ?usize = null, // preg
+    split_parent: ?*Interval = null,
+    spill_slot: ?u64 = null,
 
-    pub fn addRange(self: *Interval, mem: std.mem.Allocator, from: u64, to: u64) !void {
+    pub fn start(self: *const Interval) u64 {
+        std.debug.assert(self.ranges.items.len > 0);
+        return self.ranges.items[0].from;
+    }
+
+    pub fn endsBefore(self: *const Interval, position: u64) bool {
+        return self.ranges.items[self.ranges.items.len - 1].to <= position;
+    }
+
+    pub fn covers(self: *const Interval, position: u64) bool {
+        for (self.ranges.items) |r| {
+            if (position < r.from) return false;
+            if (position < r.to) return true;
+        }
+        return false;
+    }
+
+    // First position where both intervals are live, or null if they never overlap
+    pub fn nextIntersection(self: *const Interval, other: *const Interval) ?u64 {
+        var i: usize = 0;
+        var j: usize = 0;
+
+        while (i < self.ranges.items.len and j < other.ranges.items.len) {
+            const a = self.ranges.items[i];
+            const b = other.ranges.items[j];
+            const lo = @max(a.from, b.from);
+            if (lo < @min(a.to, b.to)) return lo;
+            if (a.to < b.to) i += 1 else j += 1;
+        }
+        return null;
+    }
+
+    /// Paper Figure 5: "next use of it after start of current". `maxInt` when
+    /// there is none — an interval that is never used again is the best possible
+    /// spill victim, and `maxInt` makes it win the "highest nextUsePos" pick.
+    ///
+    /// `>=`, not `>`: a use sitting exactly on `position` is needed at the very
+    /// instruction being allocated, so it must read as "used immediately" rather
+    /// than being skipped in favour of some later use.
+    pub fn nextUseAfter(self: *const Interval, position: u64) u64 {
+        for (self.uses.items) |u| {
+            if (u.pos >= position) return u.pos;
+        }
+        return std.math.maxInt(u64);
+    }
+
+    /// Paper Figure 5: "first usage of current". Null when the interval is never
+    /// read or written, which only happens for a value the allocator was handed
+    /// but nothing consumes.
+    pub fn firstUse(self: *const Interval) ?u64 {
+        if (self.uses.items.len == 0) return null;
+        return self.uses.items[0].pos;
+    }
+
+    pub fn addUse(self: *Interval, mem: std.mem.Allocator, pos: UsePos) !void {
+        try self.uses.append(mem, pos);
+    }
+
+    pub fn addRange(self: *Interval, mem: std.mem.Allocator, from: ir.InstructionId, to: ir.InstructionId) !void {
         std.debug.assert(from < to);
 
         if (self.ranges.items.len > 0) {
@@ -41,6 +127,7 @@ pub const Interval = struct {
 
     pub fn deinit(self: *Interval, mem: std.mem.Allocator) void {
         self.ranges.deinit(mem);
+        self.uses.deinit(mem);
     }
 
     pub fn empty(instruction_id: ir.InstructionId) Interval {
@@ -436,6 +523,9 @@ pub const Function = struct {
                         try intervals[id].setFrom(mem, id);
                         //   live.remove(opnd)
                         live.unset(id);
+
+                        // a write is a use position too.
+                        try intervals[id].addUse(mem, .{ .pos = id });
                     }
 
                     // for each input operand opd of op do
@@ -446,6 +536,9 @@ pub const Function = struct {
                         // the beginning of the block to the current location
                         try intervals[opd.id].addRange(mem, b.from, op.id);
                         live.set(opd.id);
+
+                        // a read is a use position.
+                        try intervals[opd.id].addUse(mem, .{ .pos = op.id });
                     }
                 }
             }
@@ -463,8 +556,12 @@ pub const Function = struct {
         }
 
         // Ranges were discovered in descending order (reverse block walk); flip
-        // each interval so consumers see ascending
-        for (intervals) |*iv| std.mem.reverse(Interval.Range, iv.ranges.items);
+        // each interval so consumers see ascending. Use positions come off the
+        // same walk, so they need the same flip.
+        for (intervals) |*iv| {
+            std.mem.reverse(Interval.Range, iv.ranges.items);
+            std.mem.reverse(Interval.UsePos, iv.uses.items);
+        }
 
         return intervals;
     }
@@ -741,6 +838,63 @@ test "build intervals" {
     try expectRanges(intervals, f.acc_next, &.{.{ .from = 42, .to = 50 }});
     // r15: body def → back edge (body.to).
     try expectRanges(intervals, f.n_next, &.{.{ .from = 46, .to = 50 }});
+}
+
+test "build intervals records use positions" {
+    const mem = std.testing.allocator;
+    const f = try buildFunc(mem);
+    defer f.cfg.deinit();
+    var info = try f.cfg.analyze(mem);
+    defer info.deinit();
+    const intervals = try f.cfg.buildIntervals(mem, &info);
+    defer {
+        for (intervals) |*iv| iv.deinit(mem);
+        mem.free(intervals);
+    }
+
+    const expectUses = struct {
+        fn u(ivs: []const Interval, insn: *Insn, expected: []const u64) !void {
+            const got = ivs[insn.resolve().id].uses.items;
+            try std.testing.expectEqual(expected.len, got.len);
+            for (expected, got) |e, g| try std.testing.expectEqual(e, g.pos);
+        }
+    }.u;
+
+    // r10: written by getparam at 18, read by `a + acc` at 52.
+    try expectUses(intervals, f.a, &.{ 18, 52 });
+    // r11: written at 20, and thereafter only feeds the `n` phi. Phi inputs get
+    // no use position, so 20 is the whole list even though the interval runs to 26.
+    try expectUses(intervals, f.b, &.{20});
+    // r12: header phi, so no write position — read in the body (`acc * n`) and
+    // again in the exit (`a + acc`). The gap between them is the lifetime hole.
+    try expectUses(intervals, f.acc, &.{ 42, 52 });
+    // r13: header phi, read by the loop condition and twice in the body.
+    try expectUses(intervals, f.n, &.{ 34, 42, 46 });
+    // r14/r15: written in the body, then only feed back-edge phis.
+    try expectUses(intervals, f.acc_next, &.{42});
+    try expectUses(intervals, f.n_next, &.{46});
+
+    // Ascending after the flip, and Figure 5's two accessors agree with the list.
+    for (intervals) |*iv| {
+        var prev: u64 = 0;
+        for (iv.uses.items) |use| {
+            try std.testing.expect(use.pos >= prev);
+            prev = use.pos;
+        }
+        if (iv.uses.items.len == 0) continue;
+        try std.testing.expectEqual(iv.uses.items[0].pos, iv.firstUse().?);
+        // Nothing is used after the last position, so the spill heuristic sees
+        // "never used again".
+        try std.testing.expectEqual(
+            @as(u64, std.math.maxInt(u64)),
+            iv.nextUseAfter(prev + 1),
+        );
+    }
+
+    // r13's uses straddle r12's hole, so this walks past the first entry.
+    try std.testing.expectEqual(@as(u64, 42), intervals[f.n.resolve().id].nextUseAfter(35));
+    // A use sitting exactly on the query position counts as "next".
+    try std.testing.expectEqual(@as(u64, 42), intervals[f.n.resolve().id].nextUseAfter(42));
 }
 
 test "loop header detection and loopEnd (Wimmer CFG)" {

@@ -198,6 +198,8 @@ test {
     _ = @import("interpreter.zig");
     _ = @import("value.zig");
     _ = @import("object.zig");
+    _ = @import("parcopy.zig");
+    _ = @import("regalloc.zig");
     // The Zig collector's own tests assert reclamation against that specific
     // collector, so they only make sense for the Zig backend. (`gc.zig` still
     // compiles under either backend; interpreter.zig references its `Gc` type.)
