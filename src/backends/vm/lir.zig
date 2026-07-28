@@ -85,12 +85,6 @@ pub const LirInsn = union(enum) {
 };
 
 /// Allocate registers for `func` and lower it to a flat LIR.
-///
-/// Allocation happens here rather than in the caller because the two numbers it
-/// needs — how many registers there are and which one `parcopy` may scribble on
-/// — are both facts about this backend's register file. A JIT backend answers
-/// them differently and so runs its own `linearScan`; `regalloc.zig` is what the
-/// two share, not the answers.
 pub fn compile(mem: std.mem.Allocator, func: *Function) ![]LirInsn {
     var info = try func.analyze(mem);
     defer info.deinit();
@@ -185,10 +179,7 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval) ![
 
         if (b.entry) {
             try out.append(mem, .{ .frame_setup = frame });
-            // Directly after the setup and before anything else: the arguments
-            // are sitting in `arg(0)..` and the first definition to be assigned
-            // one of those registers destroys one. `Frame.preserved` is empty so
-            // the setup itself cannot disturb them.
+            // Copy entry parameters in to their assign regs.
             try emitCopies(mem, &out, try entryCopies(arena, intervals, b));
         }
         if (head[b.name]) |copies| try emitCopies(mem, &out, copies);

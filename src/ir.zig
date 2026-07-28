@@ -54,6 +54,7 @@ pub const Instruction = union(InstructionName) {
 
     define_method: struct {
         const Self = @This();
+        recv: *Insn,
         name: []const u8,
         func: *Function,
     },
@@ -119,7 +120,7 @@ pub const Instruction = union(InstructionName) {
             .leave => |x| .{ .head = x.in },
             .tst => |x| .{ .head = x.in },
             .phi => |x| .{ .rest = x.params.items },
-            .define_method,
+            .define_method => |x| .{ .head = x.recv },
             .getparam,
             .jump,
             .loadi,
@@ -300,7 +301,7 @@ test "inputIter: operandless instructions yield nothing" {
         .{ .loadnil = .{} },
         .{ .loadtrue = .{} },
         .{ .loadfalse = .{} },
-        .{ .define_method = .{ .name = "m", .func = undefined } },
+        .{ .define_method = .{ .recv = undefined, .name = "m", .func = undefined } },
     };
 
     for (insns) |insn| {

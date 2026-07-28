@@ -82,11 +82,19 @@ pub const Compiler = struct {
     }
 
     fn compileDefNode(cc: *Compiler, scope: *Scope, node: *const c.pm_def_node_t) !*Insn {
+        // If there's a receiver, compile it. Otherwise we know it's a
+        // "getself". In the case of a "getself" we want to do that right
+        // next to the call in order to reduce register interference
+        const recv_op = if (node.*.receiver) |recv|
+            try cc.compileNode(scope, recv)
+        else
+            try scope.readVariable(try cc.dedupString("self"), scope.currentBlock());
+
         const method_name = try cc.globals.getString(cc.stringFromId(node.*.name));
         const scope_node = try prism.pmNewScopeNode(@ptrCast(node));
         const method_scope = try cc.compileScopeNode(scope, &scope_node);
         const method_cfg = try method_scope.cfg(cc.allocator);
-        return try scope.pushDefineMethod(method_name, method_cfg);
+        return try scope.pushDefineMethod(recv_op, method_name, method_cfg);
     }
 
     fn compileCallNode(cc: *Compiler, scope: *Scope, node: *const c.pm_call_node_t) !*Insn {
