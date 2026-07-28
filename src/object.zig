@@ -11,7 +11,8 @@ const backend = build_options.gc_backend;
 /// `*Gc` and asks it for cells (`allocCell` → `gc.alloc`); the collector owns
 /// the sweep list and reclaims them. Importing the type here (rather than
 /// switching on `backend` at each allocation) is what makes allocation
-/// backend-agnostic. Re-exported so `interpreter.zig` shares one definition.
+/// backend-agnostic. Re-exported as `object.Gc` so the VM and the tests name one
+/// definition rather than switching on `backend` themselves.
 pub const Gc = if (backend == .zig)
     @import("gc.zig").Gc
 else
@@ -188,7 +189,9 @@ pub const Heap = struct {
         self.gc.writeRef(obj, slot, value);
     }
 
-    /// Force a collection at the next safepoint — the hook behind `GC.start`.
+    /// Ask for a collection — the hook behind `GC.start`. What that means depends on
+    /// the backend: MMTk collects then and there, the Zig collector records the
+    /// request. See `Gc.requestGc`.
     pub fn requestGc(self: *Heap) void {
         self.gc.requestGc();
     }

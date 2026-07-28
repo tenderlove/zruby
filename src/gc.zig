@@ -2,14 +2,13 @@ const std = @import("std");
 const Value = @import("value.zig").Value;
 const object = @import("object.zig");
 const Heap = object.Heap;
-const Interpreter = @import("interpreter.zig").Interpreter;
 
 /// A tracing mark-sweep collector — the in-Zig stand-in for an MMTk `MarkSweep`
 /// plan. It is deliberately written against the *same three VM hooks* the MMTk
 /// binding will use, so proving it correct here proves the hook surface is
 /// sufficient before any Rust is involved:
 ///
-///   * roots        — `anytype.forEachRoot(ctx, visit)` (e.g. `Interpreter.Frame`)
+///   * roots        — `anytype.forEachRoot(ctx, visit)` (`vm.interpreter.VM`)
 ///   * object graph — `object.forEachReference` (MMTk `Scanning::scan_object`)
 ///   * reclamation  — `Gc.cells` + `object.finalize` (sweep)
 ///
@@ -42,14 +41,17 @@ pub const Gc = struct {
 
     /// Allocation-driven collection trigger. `alloc` *sets* this when the
     /// live-cell count reaches `next_gc_cells` (or unconditionally under
-    /// `gc_stress`); the mutator *clears* it by collecting at its next
-    /// safepoint. Splitting "a GC is wanted" (raised mid-allocation, before the
-    /// new object is rooted) from "a GC happens" (only at a safepoint, where the
-    /// root set is complete) is the whole reason safepoints exist.
+    /// `gc_stress`); `afterCollect` clears it.
+    ///
+    /// Arming and collecting are separate because they cannot happen at the same
+    /// place: the request is raised inside `alloc`, where the new cell is already
+    /// on `cells` but is not yet reachable from any root, so a collection there
+    /// would reclaim it. Nothing acts on the flag today — this collector is one
+    /// you call, not one the mutator drives (see `collect`).
     gc_requested: bool = false,
-    /// Ruby's `GC.stress`: arm a collection at the next safepoint after *every*
-    /// allocation. Off in production; tests flip it on to exercise the collector
-    /// — and the safepoint discipline — at maximum frequency.
+    /// Ruby's `GC.stress`: arm after *every* allocation rather than at a
+    /// threshold. Off in production; tests flip it on to ask for the collector at
+    /// maximum frequency.
     gc_stress: bool = false,
 
     /// Side metadata: the address of every object marked live this cycle.
@@ -71,10 +73,14 @@ pub const Gc = struct {
     }
 
     /// Root registration is an MMTk-only concern (its collector runs on a worker
-    /// thread and pulls roots across the C ABI). The in-Zig collector is called
+    /// thread and pulls roots across the C ABI). This collector is called
     /// synchronously with its root source in hand, so these are no-ops — present
-    /// only to match the backend-agnostic `Gc` interface `run` uses.
-    pub fn register(_: *Gc, _: *Interpreter.Frame, _: *Heap) void {}
+    /// only to match the backend-agnostic `Gc` interface `VM.eval` uses.
+    ///
+    /// `roots` is `anytype` to match `collect`, which duck-types its root source on
+    /// `forEachRoot`: `vm.interpreter.VM` in a real run, a fixed slot array in the
+    /// tests below.
+    pub fn register(_: *Gc, _: anytype, _: *Heap) void {}
     pub fn unregister(_: *Gc) void {}
 
     /// Allocate one object cell of `size` bytes, 8-byte aligned (allocating as
@@ -85,9 +91,10 @@ pub const Gc = struct {
         const words = try self.backing.alloc(u64, nwords);
         errdefer self.backing.free(words);
         try self.cells.append(self.backing, words);
-        // The allocation slow path only *arms* a collection; the mutator runs it
-        // later, at a safepoint. Collecting here — where the new object isn't yet
-        // stored anywhere a root can reach — would reclaim it immediately.
+        // The allocation slow path only *arms* a collection; something else runs
+        // it later, from somewhere the root set is complete. Collecting here —
+        // where the new object isn't yet stored anywhere a root can reach — would
+        // reclaim it immediately.
         if (self.gc_stress or self.cells.items.len >= self.next_gc_cells) {
             self.gc_requested = true;
         }
@@ -105,8 +112,8 @@ pub const Gc = struct {
         return self.cells.items.len;
     }
 
-    /// Force a collection at the next safepoint, regardless of heap size — the
-    /// hook behind an explicit `GC.start`.
+    /// Ask for a collection regardless of heap size — the hook behind an explicit
+    /// `GC.start`. Records the request only; `afterCollect` retires it.
     pub fn requestGc(self: *Gc) void {
         self.gc_requested = true;
     }
@@ -156,11 +163,11 @@ pub const Gc = struct {
         }.f);
 
         // Also seed from the temp-root handle scope: objects pinned across a
-        // nested allocation (e.g. `newArray`'s buffer) that aren't in a frame
-        // env yet. The Zig collector only runs at safepoints — between whole
-        // instructions — where the scope is normally empty, so this is a no-op
-        // in practice today; it keeps the two collectors' root sets identical
-        // and stays correct if the Zig collector ever becomes alloc-triggered.
+        // nested allocation (e.g. `newArray`'s buffer) that are in no root slot
+        // yet. This collector only ever runs between whole instructions, where
+        // the scope is empty, so it is a no-op in practice today; it keeps the
+        // two collectors' root sets identical and stays correct if this one ever
+        // becomes alloc-triggered.
         for (heap.temp_roots[0..heap.temp_root_len]) |slot| {
             self.mark(backing, slot);
         }
@@ -200,8 +207,8 @@ pub const Gc = struct {
 const testing = std.testing;
 
 /// A minimal root source for tests: a fixed set of `Value` slots, exposing the
-/// same `forEachRoot` contract as `Interpreter.Frame`. Keeps the GC tests free
-/// of the interpreter's CFG machinery.
+/// same `forEachRoot` contract `vm.interpreter.VM` does. Keeps the GC tests free
+/// of the compiler and the VM.
 const Roots = struct {
     slots: []Value,
     fn forEachRoot(self: *Roots, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *Value) void) void {
@@ -295,6 +302,51 @@ test "collecting with no live roots reclaims everything" {
 
     try testing.expectEqual(3, stats.freed); // string + array handle + array buffer
     try testing.expectEqual(0, gc.cellCount());
+}
+
+test "a requested collection is armed, then retired by afterCollect" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const keep = try heap.newString("survivor");
+    _ = try heap.newString("garbage");
+    // Two cells is nowhere near the threshold, so nothing armed it on its own.
+    try testing.expect(!gc.gc_requested);
+
+    // The hook behind `GC.start`. All it does is record the wish; whoever runs the
+    // collector is the one who acts on it.
+    gc.requestGc();
+    try testing.expect(gc.gc_requested);
+
+    var slots = [_]Value{keep};
+    var roots = Roots{ .slots = &slots };
+    const stats = gc.collect(&heap, &roots);
+    try testing.expectEqual(1, stats.freed);
+
+    // Collecting does *not* clear the request — `afterCollect` does, and it needs the
+    // live count to set the next threshold, which is why it is a second call rather than
+    // the tail of `collect`. Nothing pairs them for you: the two were only ever paired by
+    // one caller, so a caller that cares about the threshold has to pair them itself.
+    try testing.expect(gc.gc_requested);
+    gc.afterCollect(stats.live);
+    try testing.expect(!gc.gc_requested);
+    // One cell live, so the doubling lands under the floor and the floor wins.
+    try testing.expectEqual(Gc.initial_gc_cells, gc.next_gc_cells);
+
+    // `GC.stress`: arm after *every* allocation, however small the heap.
+    gc.gc_stress = true;
+    _ = try heap.newString("armed the moment it exists");
+    try testing.expect(gc.gc_requested);
+    gc.gc_stress = false;
+
+    // Above the floor it is the doubling that decides. Two cells live here — the survivor
+    // and the string just allocated — so the next collection is due at four.
+    gc.min_gc_cells = 1;
+    gc.afterCollect(gc.cellCount());
+    try testing.expectEqual(2, gc.cellCount());
+    try testing.expectEqual(4, gc.next_gc_cells);
 }
 
 test "a second collection with the same roots frees nothing more" {

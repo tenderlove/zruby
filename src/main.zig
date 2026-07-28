@@ -11,9 +11,9 @@ const Function = function_mod.Function;
 const Scope = @import("scope.zig").Scope;
 const Allocator = std.mem.Allocator;
 const clap = @import("clap");
-const interpreter = @import("interpreter.zig");
 const vm_interp = @import("backends/vm/interpreter.zig");
-const Interpreter = interpreter.Interpreter;
+const object = @import("object.zig");
+const Value = @import("value.zig").Value;
 const build_options = @import("build_options");
 
 const SubCommands = enum {
@@ -130,7 +130,7 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterat
 
     if (res.args.ir != 0) {
         var buf: [4096]u8 = undefined;
-        var fw = std.Io.File.stdout().writer(io, &buf);
+        var fw = std.Io.File.stdout().writerStreaming(io, &buf);
         const w = &fw.interface;
         try ascii_printer.print(cfg, w);
         try w.flush();
@@ -138,7 +138,7 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterat
 
     if (res.args.@"live-ranges" != 0) {
         var buf: [4096]u8 = undefined;
-        var fw = std.Io.File.stdout().writer(io, &buf);
+        var fw = std.Io.File.stdout().writerStreaming(io, &buf);
         const w = &fw.interface;
         try live_ranges_printer.print(cfg, gpa, w);
         try w.flush();
@@ -146,7 +146,7 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterat
 
     if (res.args.regalloc) |num_regs| {
         var buf: [4096]u8 = undefined;
-        var fw = std.Io.File.stdout().writer(io, &buf);
+        var fw = std.Io.File.stdout().writerStreaming(io, &buf);
         const w = &fw.interface;
         try allocation_printer.print(cfg, gpa, num_regs, w);
         try w.flush();
@@ -154,7 +154,7 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterat
 
     if (res.args.@"dump-iseq" != 0) {
         var buf: [4096]u8 = undefined;
-        var fw = std.Io.File.stdout().writer(io, &buf);
+        var fw = std.Io.File.stdout().writerStreaming(io, &buf);
         const w = &fw.interface;
         try vm_interp.dump(gpa, cfg, w);
         try w.flush();
@@ -162,7 +162,7 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterat
 
     if (res.args.cfg) |format| {
         var buf: [4096]u8 = undefined;
-        var fw = std.Io.File.stdout().writer(io, &buf);
+        var fw = std.Io.File.stdout().writerStreaming(io, &buf);
         const w = &fw.interface;
         switch (format) {
             .iongraph => try IonGraph.print(cfg, gpa, w),
@@ -192,7 +192,111 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterator)
         return clap.helpToFile(io, .stderr(), clap.Help, &params, .{});
 
     const path = res.positionals[0] orelse return error.MissingFile;
-    std.debug.print("run file {s}\n", .{path});
+
+    // The source text, parse tree and HIR all die together the moment the ISeq exists,
+    // so they go in an arena. The ISeq does not: it outlives the compiler and is what
+    // the VM runs.
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+
+    const globals = try g.Globals.init(gpa);
+    defer globals.deinit(gpa);
+
+    const cfg = try compileFile(io, arena.allocator(), path, globals);
+    defer cfg.deinit();
+
+    const iseq = try vm_interp.encode(gpa, cfg);
+    defer iseq.deinit(gpa);
+
+    const vm = try vm_interp.VM.init(gpa);
+    defer vm.deinit(gpa);
+
+    const result = vm.eval(iseq) catch |err| {
+        var ebuf: [512]u8 = undefined;
+        var efw = std.Io.File.stderr().writerStreaming(io, &ebuf);
+        const ew = &efw.interface;
+        try ew.print("prizm: cannot run {s}: {s}\n", .{ path, whyEvalStopped(err) });
+        try ew.flush();
+        // Exit rather than return the error: propagating it out of `main` prints a Zig
+        // stack trace through the VM's dispatch loop, which describes prizm's internals
+        // to someone who asked about their Ruby program. The status is still nonzero.
+        std.process.exit(1);
+    };
+
+    // `writerStreaming`, not `writer`: the latter prefers *positional* writes, which for a
+    // stdout redirected to a regular file means writing at offset 0 and ignoring the file
+    // offset the shell set up — two prizm runs appending to one file overwrite each other.
+    var buf: [4096]u8 = undefined;
+    var fw = std.Io.File.stdout().writerStreaming(io, &buf);
+    const w = &fw.interface;
+    // Before `vm.deinit`, which takes the collector and every cell in it down with it —
+    // a heap result is a pointer into that heap and printing it afterwards reads freed
+    // memory. `puts` has no output sink yet, so this value is the entire output of a run.
+    try showResult(w, result);
+    try w.flush();
+}
+
+/// One sentence per way `VM.eval` can give up, so hitting a limit of the VM reads as a
+/// limit and not as a Zig stack trace. Exhaustive on purpose: a new `VM.Error` case
+/// should not compile until it has a sentence here.
+fn whyEvalStopped(err: vm_interp.VM.Error) []const u8 {
+    return switch (err) {
+        error.UnknownBuiltin => "it calls a method the VM has no builtin for — `puts` and every multi-character operator are still missing",
+        error.NotImplemented => "it needs something the VM does not have yet: a Ruby-defined method, a Bignum, or division by zero",
+        error.TypeMismatch => "it applies a Fixnum operator to something that is not a Fixnum",
+        error.InvalidOpcode => "it encoded to a word that is not an instruction — a compiler bug, not a problem with the program",
+        error.EmptyISeq => "it compiled to no instructions at all",
+        error.StackOverflow => "it ran out of value stack",
+        error.OutOfMemory => "the process ran out of memory",
+    };
+}
+
+/// Write the value a program evaluated to, on a line of its own.
+fn showResult(w: *std.Io.Writer, value: Value) !void {
+    try showValue(w, value);
+    try w.writeAll("\n");
+}
+
+/// Render one `Value`.
+///
+/// Not named `inspect` or `to_s`, and not reachable from Ruby: those are methods, they
+/// belong to the object model, and they dispatch through a method table none of which
+/// exists yet. This is a window on a `Value` for the person running `prizm run`, to be
+/// replaced by the real thing rather than grown into it.
+fn showValue(w: *std.Io.Writer, value: Value) !void {
+    // Fixnums first: it is the one case that is a bit pattern rather than a distinct
+    // word, and the common one.
+    if (value.isFixnum()) return w.print("{d}", .{value.toInt()});
+
+    if (value.isHeapObject()) {
+        switch (object.headerOf(value).type) {
+            .string => return w.print("\"{s}\"", .{object.cast(object.RString, value).slice()}),
+            .array => {
+                try w.writeAll("[");
+                for (object.cast(object.RArray, value).slice(), 0..) |elem, i| {
+                    if (i > 0) try w.writeAll(", ");
+                    try showValue(w, elem);
+                }
+                return w.writeAll("]");
+            },
+            // Never a result: a buffer is an implementation detail of the array holding
+            // it, and no `Value` the VM puts in a register points at one.
+            .array_buffer => return w.writeAll("#<ArrayBuffer>"),
+        }
+    }
+
+    return switch (value) {
+        .qnil => w.writeAll("nil"),
+        .qtrue => w.writeAll("true"),
+        .qfalse => w.writeAll("false"),
+        // Both of these mean the VM left a slot unset and the `leave` read it anyway,
+        // which is worth seeing as itself rather than printed as nil.
+        .qundef => w.writeAll("(undef)"),
+        else => if (value == Value.absent)
+            w.writeAll("(absent)")
+        else
+            w.print("(unknown value 0x{x})", .{value.raw()}),
+    };
 }
 
 fn compileFile(io: std.Io, alloc: std.mem.Allocator, path: []const u8, globals: *g.Globals) !*Function {
@@ -216,16 +320,16 @@ fn compileFile(io: std.Io, alloc: std.mem.Allocator, path: []const u8, globals: 
 }
 
 test {
-    _ = @import("interpreter.zig");
     _ = @import("value.zig");
     _ = @import("object.zig");
     _ = @import("parcopy.zig");
     _ = @import("regalloc.zig");
     _ = @import("backends/vm/lir.zig");
     _ = @import("backends/vm/interpreter.zig");
-    // The Zig collector's own tests assert reclamation against that specific
-    // collector, so they only make sense for the Zig backend. (`gc.zig` still
-    // compiles under either backend; interpreter.zig references its `Gc` type.)
+    // The Zig collector's own tests assert reclamation against its sweep list and
+    // cell count, neither of which MMTk has. Under `-Dgc=mmtk`, `object.Gc` resolves
+    // to `mmtk_gc.Gc` and nothing else imports `gc.zig`, so this line is the only
+    // thing that would pull it in.
     if (build_options.gc_backend == .zig) _ = @import("gc.zig");
     // MMTk-specific tests (real MarkSweep reclamation) exist only under -Dgc=mmtk;
     // the import stays out of the default binary so it needs no Rust toolchain.

@@ -1,0 +1,113 @@
+//! Hand-encoded ISeqs for tests that need a program the compiler will not produce.
+//!
+//! Only `AllocLoop` lives here so far, and it exists because of DCE. A test that wants
+//! the interpreter to *make garbage* needs a loop body whose allocation nothing reads —
+//! which is precisely what the HIR simplify pass deletes. `s = "filler"` inside a loop
+//! with `s` never read emits no `new_string` at all (`--ir` on such a program shows no
+//! `sconst`), so a Ruby fixture would give you a loop that allocates nothing and a test
+//! that passes without a single collection.
+//!
+//! Two tests need it, one per GC backend, and sharing it is load-bearing rather than tidy.
+//! Only the Zig-backend test can see how many cells were allocated (`Gc.cellCount`; MMTk
+//! exposes no such thing), so it is the only thing standing between the MMTk test and
+//! passing vacuously — stop this loop allocating and the MMTk test still finds its
+//! survivor intact, because nothing collected. Verified by making word 3 a `mov`: the
+//! default build fails on the cell count, `-Dgc=mmtk` stays green. Which is why these
+//! words live here and not in the file compiled under one backend only.
+
+const std = @import("std");
+const Value = @import("../../value.zig").Value;
+const interpreter = @import("interpreter.zig");
+
+/// A loop that keeps one string live in a register while allocating a fresh throwaway
+/// string every iteration:
+///
+/// ```
+///   keep = "survivor"          # r4, live across the whole loop
+///   i = 0                      # r3
+///   while i < iters
+///     filler                    # r5, unreachable the moment the next one overwrites it
+///     i = i + 1
+///   end
+///   keep
+/// ```
+///
+/// Encoded the way the compiler would encode it — the calls save what spans them with a
+/// real `push2`/`pop2` run rather than relying on `callBuiltin` happening to leave other
+/// registers alone — so the survivor is a register root outside the calls and a stack root
+/// during them, and both halves of `VM.forEachRoot` are exercised:
+///
+/// ```
+///    0  frame_setup slots=0
+///    1  new_string r4, "survivor"
+///    2  const      r3, 0
+/// >  3  new_string r5, filler        ; one per iteration, garbage
+///    4  push2      r3, r4            ; save i and the survivor across the call
+///    5  mov        r0, r3
+///    6  const      r1, iters
+///    7  call       "<", argc=2       ; result lands in ret (== r0)
+///    8  mov        r2, r0            ; stash it before the pop overwrites r0
+///    9  pop2       r4, r3            ; inverse of `push2 r3, r4`
+///   10  brif       r2, @11, @19
+///   11  push2      r3, r4            ; i = i + 1
+///   12  mov        r0, r3
+///   13  const      r1, 1
+///   14  call       "+", argc=2
+///   15  mov        r2, r0
+///   16  pop2       r4, r3
+///   17  mov        r3, r2
+///   18  jump       @3
+/// > 19  frame_teardown slots=0
+///   20  leave      r4
+/// ```
+pub const AllocLoop = struct {
+    /// What the program's `leave` returns, for the caller to assert against.
+    pub const survivor = "survivor";
+
+    insns: [21]u64,
+    consts: [3]Value,
+    strings: [4][]const u8,
+
+    pub fn init(iters: i64, filler: []const u8) AllocLoop {
+        return .{
+            .insns = .{
+                @bitCast(interpreter.FrameOp{ .op = .frame_setup, .slots = 0 }),
+                @bitCast(interpreter.Str{ .op = .new_string, .dst = 4, .str = 0 }),
+                @bitCast(interpreter.Const{ .op = .load_const, .dst = 3, .k = 0 }),
+                @bitCast(interpreter.Str{ .op = .new_string, .dst = 5, .str = 1 }),
+                @bitCast(interpreter.Pair{ .op = .push2, .a = 3, .b = 4 }),
+                @bitCast(interpreter.Mov{ .op = .mov, .dst = 0, .src = 3 }),
+                @bitCast(interpreter.Const{ .op = .load_const, .dst = 1, .k = 1 }),
+                @bitCast(interpreter.Call{ .op = .call, .argc = 2, .str = 2 }),
+                @bitCast(interpreter.Mov{ .op = .mov, .dst = 2, .src = 0 }),
+                @bitCast(interpreter.Pair{ .op = .pop2, .a = 4, .b = 3 }),
+                @bitCast(interpreter.Brif{ .op = .brif, .cond = 2, .truthy = 11, .falsy = 19 }),
+                @bitCast(interpreter.Pair{ .op = .push2, .a = 3, .b = 4 }),
+                @bitCast(interpreter.Mov{ .op = .mov, .dst = 0, .src = 3 }),
+                @bitCast(interpreter.Const{ .op = .load_const, .dst = 1, .k = 2 }),
+                @bitCast(interpreter.Call{ .op = .call, .argc = 2, .str = 3 }),
+                @bitCast(interpreter.Mov{ .op = .mov, .dst = 2, .src = 0 }),
+                @bitCast(interpreter.Pair{ .op = .pop2, .a = 4, .b = 3 }),
+                @bitCast(interpreter.Mov{ .op = .mov, .dst = 3, .src = 2 }),
+                @bitCast(interpreter.Jump{ .op = .jump, .target = 3 }),
+                @bitCast(interpreter.FrameOp{ .op = .frame_teardown, .slots = 0 }),
+                @bitCast(interpreter.Leave{ .op = .leave, .src = 4 }),
+            },
+            .consts = .{ Value.fromInt(0), Value.fromInt(iters), Value.fromInt(1) },
+            .strings = .{ survivor, filler, "<", "+" },
+        };
+    }
+
+    /// The ISeq borrows this fixture's arrays, so it must not outlive it. Takes `*AllocLoop`
+    /// and not a copy for that reason: `ISeq.insns` is a mutable slice, and pointing it at a
+    /// temporary would dangle.
+    pub fn iseq(self: *AllocLoop) interpreter.ISeq {
+        return .{
+            .name = "alloc_loop",
+            .children = &.{},
+            .insns = &self.insns,
+            .consts = &self.consts,
+            .strings = &self.strings,
+        };
+    }
+};

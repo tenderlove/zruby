@@ -2,10 +2,13 @@
 //! nothing here (and nothing it pulls in from `gc_roots.zig`/`mmtk.zig`) is
 //! compiled into the default Zig-backend binary.
 //!
-//! Where `interpreter.zig`'s tests prove that objects *survive* collection, this
-//! file proves the two things specific to the MMTk backend: that MMTk collects
-//! **at allocation** on its own (no forced GC), reclaiming garbage; and that the
-//! temp-root handle scope keeps a mid-construction object alive across a GC.
+//! What is specific to this backend is *when* a collection happens: MMTk collects
+//! **at allocation**, on its own, with no forced GC and nothing in the VM asking.
+//! These tests are the three things that follow from that — garbage is reclaimed
+//! mid-run rather than accumulating; the temp-root handle scope keeps a
+//! mid-construction object alive across one of those collections; and the root set
+//! `VM.eval` registers is discoverable for the whole time an ISeq is executing,
+//! which is the only reason a value living in a register survives.
 
 const std = @import("std");
 const object = @import("object.zig");
@@ -14,6 +17,8 @@ const Heap = object.Heap;
 const Gc = object.Gc;
 const gc_roots = @import("gc_roots.zig");
 const mmtk = @import("mmtk.zig");
+const vm_interp = @import("backends/vm/interpreter.zig");
+const fixtures = @import("backends/vm/test_fixtures.zig");
 
 // A fixed set of root slots for the test, walked by `rootWalk`. A module global
 // because `RootWalker` is a bare function pointer (no closure): the GC worker
@@ -102,4 +107,31 @@ test "a temp root keeps an otherwise-unreachable object alive across alloc-time 
     // that (or the `pushTempRoot`) and `pinned` is reclaimed and overwritten.
     // Non-moving MarkSweep leaves the survivor in place, so `slot` still resolves.
     try std.testing.expectEqualStrings("pinned via temp root", object.cast(object.RString, slot).slice());
+}
+
+test "the VM's registered roots keep a live register value across alloc-time GCs" {
+    const mem = std.testing.allocator;
+
+    const filler = "unreachable filler object";
+    // Enough iterations to churn several times the fixed heap, so MMTk's
+    // alloc-time trigger fires repeatedly *inside* `eval` — the only moment the
+    // VM's roots have to be discoverable, and the reason `eval` registers them for
+    // its whole extent rather than at some point of its own choosing.
+    const iters = (mmtk.heap_size / object.RString.cellSize(filler.len)) * 4;
+
+    var fixture = fixtures.AllocLoop.init(@intCast(iters), filler);
+    const iseq = fixture.iseq();
+
+    const vm = try vm_interp.VM.init(mem);
+    defer vm.deinit(mem);
+
+    const result = try vm.eval(&iseq);
+
+    // The survivor was reachable *only* through the VM's own root set — the register
+    // file and value stack `VM.forEachRoot` walks, published by `eval`'s
+    // `gc.register(self, &self.heap)`. Remove that registration and the collector
+    // sees no roots at all, sweeps the string mid-loop, and hands its cell to a
+    // filler, clobbering the bytes checked here.
+    const survivor = fixtures.AllocLoop.survivor;
+    try std.testing.expectEqualStrings(survivor, object.cast(object.RString, result).slice());
 }

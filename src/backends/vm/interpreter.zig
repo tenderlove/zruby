@@ -1,11 +1,290 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const lir = @import("lir.zig");
 const Value = @import("../../value.zig").Value;
 const function_mod = @import("../../function.zig");
 const Function = function_mod.Function;
 const Globals = @import("../../globals.zig").Globals;
+const object = @import("../../object.zig");
+const Gc = object.Gc;
+const Heap = object.Heap;
 
-pub const VM = struct {};
+pub const VM = struct {
+    pub const Error = error{
+        NotImplemented,
+        UnknownBuiltin,
+        TypeMismatch,
+        InvalidOpcode,
+        EmptyISeq,
+        StackOverflow,
+        OutOfMemory,
+    };
+
+    /// Size of the value stack, in `Value`s. One allocation for the whole VM: a frame
+    /// carves its spill slots off the top and the push runs bump it further, so this
+    /// bounds recursion depth the way a thread stack does.
+    pub const stack_size: usize = 1 << 16;
+
+    mem: std.mem.Allocator,
+    gc: Gc,
+    heap: Heap,
+    regs: [lir.total_regs]Value = undefined,
+    stack: []Value,
+    sp: usize = 0,
+    frame: ?*ControlFrame = null,
+
+    pub fn init(mem: std.mem.Allocator) !*VM {
+        const vm = try mem.create(VM);
+        errdefer mem.destroy(vm);
+
+        const stack = try mem.alloc(Value, stack_size);
+        errdefer mem.free(stack);
+        // An unwritten stack slot reads as a recognizable immediate rather than a stray
+        // pointer, so the root scan skips it instead of tracing from garbage.
+        @memset(std.mem.sliceAsBytes(stack), Value.undef_fill_byte);
+
+        vm.* = .{ .mem = mem, .gc = Gc.init(mem), .heap = undefined, .stack = stack };
+        vm.heap = Heap.init(&vm.gc);
+        // Once, here, and never per frame: filling the file at frame entry would erase
+        // the arguments the caller just placed in it.
+        @memset(std.mem.sliceAsBytes(&vm.regs), Value.undef_fill_byte);
+        return vm;
+    }
+
+    /// Every root the VM holds: the register file, then the slots and pushed values of
+    /// every live frame. Only heap objects, so immediates and the `qundef` fill are
+    /// skipped, and it hands out `*Value` rather than `Value` so a moving collector can
+    /// rewrite the slot in place.
+    ///
+    /// Sharing the register file is what keeps this flat. With a file per frame this
+    /// would have to walk the chain; as it is, a caller's live values are on `stack`
+    /// (option 4 put them there) and its dead ones are not roots.
+    ///
+    /// The flatness is also why `eval` registers the VM once, around the outermost frame
+    /// (`self.frame == null`) rather than per frame: one registration already covers
+    /// every nested one.
+    pub fn forEachRoot(
+        self: *VM,
+        ctx: anytype,
+        comptime visit: fn (@TypeOf(ctx), *Value) void,
+    ) void {
+        for (&self.regs) |*slot| {
+            if (slot.isHeapObject()) visit(ctx, slot);
+        }
+        for (self.stack[0..self.sp]) |*slot| {
+            if (slot.isHeapObject()) visit(ctx, slot);
+        }
+    }
+
+    pub fn deinit(self: *VM, mem: std.mem.Allocator) void {
+        self.heap.deinit();
+        self.gc.deinit();
+        mem.free(self.stack);
+        mem.destroy(self);
+    }
+
+    pub fn eval(self: *VM, iseq: *const ISeq) Error!Value {
+        const words = iseq.insns;
+        if (words.len == 0) return error.EmptyISeq;
+
+        const outermost = self.frame == null;
+
+        const regs = &self.regs;
+        if (outermost) regs[lir.ret] = .qnil;
+
+        // Publish the VM as the collector's root source, for as long as anything is
+        // executing. Only the outermost `eval` does it, for two reasons: `forEachRoot`
+        // is flat, so one registration already covers every nested frame; and the
+        // registry is a single module global, so a nested `eval` clearing it on the way
+        // out would leave the outer one unrooted for the rest of its run.
+        //
+        // Under MMTk this is what a collection inside `mmtk.alloc` scans, on its worker
+        // thread, at a moment nothing here chose. Under the Zig backend it is a no-op —
+        // `Gc.alloc` only arms `gc_requested` and nothing in `eval` acts on it, so that
+        // collector sees these roots only through a `collect(&heap, vm)` its caller
+        // makes. Registration is the interface either way.
+        if (outermost) self.gc.register(self, &self.heap);
+        defer if (outermost) self.gc.unregister();
+
+        var frame: ControlFrame = .{ .iseq = iseq, .base = self.sp, .prev = self.frame };
+        self.frame = &frame;
+        defer self.frame = frame.prev;
+
+        // `sp` and `base` are locals so the hot prongs do not reload them through
+        // `self` on every push. `sp` is published back to `self.sp` before anything that
+        // can allocate or take control, which is the only time anything else looks.
+        var sp = self.sp;
+        var base = self.sp;
+        defer self.sp = base;
+
+        var pc: usize = 0;
+
+        // Indexing `words` (a slice, not a pointer) is deliberate: a stream whose last
+        // instruction is not a terminator walks `pc` off the end, and this way that is a
+        // bounds panic in Debug and ReleaseSafe instead of a wild read.
+        return vm: switch (opOf(words[0])) {
+            .mov => {
+                const x: Mov = @bitCast(words[pc]);
+                regs[x.dst] = regs[x.src];
+                pc += 1;
+                continue :vm opOf(words[pc]);
+            },
+            .tst => {
+                const x: Mov = @bitCast(words[pc]);
+                regs[x.dst] = Value.fromBool(regs[x.src].isTruthy());
+                pc += 1;
+                continue :vm opOf(words[pc]);
+            },
+            .load => {
+                const x: Load = @bitCast(words[pc]);
+                regs[x.dst] = self.stack[base + x.slot];
+                pc += 1;
+                continue :vm opOf(words[pc]);
+            },
+            .store => {
+                const x: Store = @bitCast(words[pc]);
+                self.stack[base + x.slot] = regs[x.src];
+                pc += 1;
+                continue :vm opOf(words[pc]);
+            },
+            .load_const => {
+                const x: Const = @bitCast(words[pc]);
+                regs[x.dst] = iseq.consts[x.k];
+                pc += 1;
+                continue :vm opOf(words[pc]);
+            },
+            .new_string => {
+                const x: Str = @bitCast(words[pc]);
+                // Publish `sp` before allocating: a root scan reads it, and a stale one
+                // leaves everything a push run put above it unscanned.
+                self.sp = sp;
+                regs[x.dst] = try self.heap.newString(iseq.strings[x.str]);
+                pc += 1;
+                continue :vm opOf(words[pc]);
+            },
+            .push2 => {
+                const x: Pair = @bitCast(words[pc]);
+                if (sp + 2 > self.stack.len) return error.StackOverflow;
+                // `a` first, so `b` ends up on top — the order `pop2` mirrors.
+                self.stack[sp] = regs[x.a];
+                self.stack[sp + 1] = regs[x.b];
+                sp += 2;
+                pc += 1;
+                continue :vm opOf(words[pc]);
+            },
+            .pop2 => {
+                const x: Pair = @bitCast(words[pc]);
+                regs[x.a] = self.stack[sp - 1];
+                regs[x.b] = self.stack[sp - 2];
+                sp -= 2;
+                pc += 1;
+                continue :vm opOf(words[pc]);
+            },
+            .call => {
+                const x: Call = @bitCast(words[pc]);
+                // Publish the stack top before transferring control: everything below
+                // this point may allocate, collect, or push a frame of its own, and all
+                // of that reads `self.sp`.
+                self.sp = sp;
+                regs[lir.ret] = try self.callBuiltin(iseq.strings[x.str], regs[0..x.argc]);
+                pc += 1;
+                continue :vm opOf(words[pc]);
+            },
+            .define_method => {
+                return error.NotImplemented;
+            },
+            .frame_setup => {
+                const x: FrameOp = @bitCast(words[pc]);
+                base = sp;
+                if (sp + x.slots > self.stack.len) return error.StackOverflow;
+                sp += x.slots;
+                pc += 1;
+                continue :vm opOf(words[pc]);
+            },
+            .frame_teardown => {
+                const x: FrameOp = @bitCast(words[pc]);
+                sp -= x.slots;
+                pc += 1;
+                continue :vm opOf(words[pc]);
+            },
+            .jump => {
+                const x: Jump = @bitCast(words[pc]);
+                pc = x.target;
+                continue :vm opOf(words[pc]);
+            },
+            .brif => {
+                const x: Brif = @bitCast(words[pc]);
+                pc = if (regs[x.cond].isTruthy()) x.truthy else x.falsy;
+                continue :vm opOf(words[pc]);
+            },
+            .leave => {
+                const x: Leave = @bitCast(words[pc]);
+                break :vm regs[x.src];
+            },
+            // Every byte is a valid `Op`, so this is where a word that is not an
+            // instruction stops. Costs one compare and one not-taken branch per
+            // dispatch, with this body laid out cold, away from the loop.
+            _ => return error.InvalidOpcode,
+        };
+    }
+
+    /// Fixnum arithmetic and comparison, which is every method the LIR can currently
+    /// reach. Missing on purpose:
+    ///
+    ///   * **`puts`** and anything else that writes, which needs the VM to own an output
+    ///     sink. A decision, not a stub — so it is not made here in passing.
+    ///   * **Multi-character operators** (`==`, `<=`, `<<`) and **Ruby-defined methods**,
+    ///     which need the method table `define_method` is also waiting on.
+    ///
+    /// The one copy of these semantics now — the HIR interpreter carried a second table
+    /// that read its operands out of SSA instructions instead of out of registers, and
+    /// went away with it.
+    fn callBuiltin(self: *VM, name: []const u8, argv: []const Value) Error!Value {
+        _ = self;
+        if (name.len != 1 or argv.len != 2) return error.UnknownBuiltin;
+
+        const recv = argv[0];
+        const arg = argv[1];
+        if (!recv.isFixnum() or !arg.isFixnum()) return error.TypeMismatch;
+
+        // In i128, so a Fixnum-by-Fixnum product cannot overflow before the range check.
+        const a: i128 = recv.toInt();
+        const b: i128 = arg.toInt();
+        return switch (name[0]) {
+            '+' => boxInt(a + b),
+            '-' => boxInt(a - b),
+            '*' => boxInt(a * b),
+            '/' => if (b == 0) error.NotImplemented else boxInt(@divTrunc(a, b)),
+            '<' => Value.fromBool(a < b),
+            '>' => Value.fromBool(a > b),
+            else => error.UnknownBuiltin,
+        };
+    }
+
+    fn boxInt(x: i128) Error!Value {
+        if (x < @as(i128, Value.FIXNUM_MIN) or x > @as(i128, Value.FIXNUM_MAX)) {
+            return error.NotImplemented; // needs a Bignum
+        }
+        return Value.fromInt(@intCast(x));
+    }
+};
+
+/// One activation: which ISeq is running, and where this frame's slots start.
+///
+/// No register file — that is `VM.regs`, shared, because option 4 lets a callee clobber
+/// everything and so leaves a second copy nothing to protect. The frame is an `eval`
+/// local, so the chain runs down the Zig stack at no allocation per call.
+///
+/// No `pc` either, yet. It is an `eval` local, and it has to be published here for a
+/// backtrace to name a line — but nothing reads a backtrace, and a field nobody writes
+/// is how this grows a hole. It joins when `call` starts pushing frames.
+const ControlFrame = struct {
+    iseq: *const ISeq,
+    /// Index into `VM.stack` where this frame's spill slots begin, so `load`/`store`
+    /// resolve a `Slot` against it.
+    base: usize,
+    prev: ?*ControlFrame = null,
+};
 
 /// One `u64` per instruction, and the pools its operands index into.
 ///
@@ -44,6 +323,18 @@ pub const ISeq = struct {
 /// Declared first in every layout below, so it lands in the **low 8 bits** of the
 /// word. That is the whole trick: a decoder reads the opcode before it knows the
 /// shape, and then knows the shape.
+///
+/// **Non-exhaustive on purpose.** Every one of the 256 byte values is then a valid
+/// `Op`, so `@enumFromInt` on a word is defined behaviour and the `_` prong is where
+/// a byte nobody encodes gets rejected. Exhaustive, it would be UB: `@enumFromInt`
+/// is unchecked in ReleaseFast, and with fifteen opcodes the dispatch mask is `& 0xf`
+/// — which admits 15, one past the end of a fifteen-entry jump table. That combination
+/// segfaults rather than trapping.
+///
+/// Do **not** pad this to sixteen values to make the mask exact. It removes the crash
+/// by aliasing bytes 16..255 onto real opcodes, so a corrupt word executes some other
+/// instruction instead of failing. `_` costs `cmp`/`b.hs` per dispatch and says what
+/// happened.
 pub const Op = enum(u8) {
     mov,
     load,
@@ -60,10 +351,12 @@ pub const Op = enum(u8) {
     jump,
     brif,
     leave,
+    _,
 };
 
-/// Opcodes are dense from 0, so this is also the first *invalid* op byte — which is
-/// what the rejection test needs and what makes `std.enums.fromInt` the right check.
+/// Opcodes are dense from 0, so this is also the first *invalid* op byte, which is
+/// what the rejection test needs. `field_names` excludes `_`, so this stays a count of
+/// the real opcodes.
 const op_count = @typeInfo(Op).@"enum".field_names.len;
 
 comptime {
@@ -114,14 +407,12 @@ pub const Encoded = union(Op) {
 
 /// The checked read, for the disassembler and for tests.
 ///
-/// The op byte is validated *before* the `@bitCast`, because bitcasting an
-/// out-of-range tag into a struct with an enum field is undefined behaviour rather
-/// than an error you can catch. An eventual hot loop can switch on the raw byte and
-/// `@bitCast` directly — it wrote these words itself and has nothing to validate.
+/// `Op` being non-exhaustive is what makes this a plain switch: the cast cannot be
+/// out of range, so validation is the `_` prong rather than a test that has to happen
+/// before the `@bitCast`. `VM.eval` reaches for `opOf` and switches on the same enum;
+/// what it skips is building an `Encoded`, not the range check.
 pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
-    const byte: u8 = @truncate(word);
-    const op = std.enums.fromInt(Op, byte) orelse return error.InvalidOpcode;
-    return switch (op) {
+    return switch (opOf(word)) {
         .mov => .{ .mov = @bitCast(word) },
         .load => .{ .load = @bitCast(word) },
         .store => .{ .store = @bitCast(word) },
@@ -137,7 +428,17 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .jump => .{ .jump = @bitCast(word) },
         .brif => .{ .brif = @bitCast(word) },
         .leave => .{ .leave = @bitCast(word) },
+        _ => error.InvalidOpcode,
     };
+}
+
+/// The opcode of a word, which is its low byte.
+///
+/// `inline` because this is the operand of every `continue :vm` in `eval`: the point of
+/// a labeled switch is that each prong ends in its *own* dispatch, and a real call here
+/// would put them all back behind one return address.
+inline fn opOf(word: u64) Op {
+    return @enumFromInt(@as(u8, @truncate(word)));
 }
 
 /// The pools an instruction's operands index into, plus the narrowing checks.
@@ -342,10 +643,11 @@ fn stringAt(iseq: *const ISeq, i: u16) ![]const u8 {
 /// Disassemble `func`'s encoded form, **byte-identical to `lir.dump`**.
 ///
 /// Identical because it is the same formatter: the words are decoded back into
-/// `LirInsn` and printed by `lir.printFunction`. That is what makes
-/// `"iseq dump is byte-identical to the lir dump"` worth writing — one
-/// `expectEqualStrings` covers every opcode, operand, pool index and branch target in
-/// a whole function tree, and a mangled field arrives as a diff pointing at it.
+/// `LirInsn` and printed by `lir.printFunction`. That identity used to be asserted by
+/// three tests comparing the two dumps as text, which was worth having while nothing
+/// executed an ISeq — a diff naming a mangled field was the best signal available. Now
+/// `eval` runs the words, so the encoding is checked by what the program computes, and
+/// this is a debugging view (`prizm compile --dump-iseq`) rather than a test oracle.
 ///
 /// The one divergence is failure. `lir.dump` prints `<error: ...>` in place of a body
 /// and carries on, because a function that will not lower is a fact about the input
@@ -374,93 +676,7 @@ fn dumpISeq(mem: std.mem.Allocator, iseq: *const ISeq, func: *Function, w: *std.
 }
 
 const testing = std.testing;
-
-/// Both forms of the same fixture as text, for the identity tests.
-fn dumpBoth(mem: std.mem.Allocator, src: []const u8, lir_buf: []u8, iseq_buf: []u8) !struct {
-    lir: []const u8,
-    iseq: []const u8,
-} {
-    const globals = try Globals.init(mem);
-    defer globals.deinit(mem);
-
-    const cfg = try function_mod.compileScope(mem, globals, src);
-    defer cfg.deinit();
-
-    var lw = std.Io.Writer.fixed(lir_buf);
-    try lir.dump(mem, cfg, &lw);
-
-    var iw = std.Io.Writer.fixed(iseq_buf);
-    try dump(mem, cfg, &iw);
-
-    return .{ .lir = lw.buffered(), .iseq = iw.buffered() };
-}
-
-test "iseq dump is byte-identical to the lir dump" {
-    const mem = testing.allocator;
-
-    // The swap fixture: a sequentialized permutation, calls with push runs, a loop
-    // whose header is a branch target, and repeated constants. One assertion over
-    // every opcode, operand and target in the function — encode, decode and both
-    // pools all have to be right for the strings to match, and when they do not the
-    // diff names the instruction.
-    var a: [8192]u8 = undefined;
-    var b: [8192]u8 = undefined;
-    const text = try dumpBoth(mem,
-        \\ a = 1
-        \\ b = 2
-        \\ while a > 0
-        \\   t = a
-        \\   a = b
-        \\   b = t
-        \\ end
-        \\ puts b
-    , &a, &b);
-
-    try testing.expectEqualStrings(text.lir, text.iseq);
-    // Guards against both dumps being empty, which would pass the above.
-    try testing.expect(std.mem.indexOf(u8, text.iseq, "push2") != null);
-    try testing.expect(std.mem.indexOf(u8, text.iseq, "brif") != null);
-}
-
-test "iseq dump is byte-identical over nested functions" {
-    const mem = testing.allocator;
-
-    // `define_method`, the child ISeq tree and the string table, none of which the
-    // swap fixture reaches. Two methods rather than one, because a child *index* that
-    // is always 0 is indistinguishable from a hardcoded 0.
-    var a: [8192]u8 = undefined;
-    var b: [8192]u8 = undefined;
-    const text = try dumpBoth(mem,
-        \\ def foo x
-        \\   x + 1
-        \\ end
-        \\ def bar y
-        \\   y + 2
-        \\ end
-        \\ puts foo(bar(3))
-    , &a, &b);
-
-    try testing.expectEqualStrings(text.lir, text.iseq);
-    try testing.expect(std.mem.indexOf(u8, text.iseq, "def      %foo") != null);
-    try testing.expect(std.mem.indexOf(u8, text.iseq, "def      %bar") != null);
-    try testing.expect(std.mem.indexOf(u8, text.iseq, "function %foo()") != null);
-    try testing.expect(std.mem.indexOf(u8, text.iseq, "function %bar()") != null);
-}
-
-test "iseq dump is byte-identical over a string literal" {
-    const mem = testing.allocator;
-
-    // `new_string` is the third user of the string table and is not reachable from
-    // either fixture above.
-    var a: [8192]u8 = undefined;
-    var b: [8192]u8 = undefined;
-    const text = try dumpBoth(mem,
-        \\ puts "hello"
-    , &a, &b);
-
-    try testing.expectEqualStrings(text.lir, text.iseq);
-    try testing.expect(std.mem.indexOf(u8, text.iseq, "string   r1, \"hello\"") != null);
-}
+const fixtures = @import("test_fixtures.zig");
 
 test "every opcode round-trips its own fields" {
     const mem = testing.allocator;
@@ -721,4 +937,358 @@ test "one word per instruction, so a lir target is already a word index" {
             else => {},
         }
     }
+}
+
+/// Compile, encode and run `src`, and return what its `leave` carried.
+///
+/// The VM dies with this function, and so does its heap, so this is only usable for
+/// results that are immediates. A test whose answer is a heap object has to hold the VM
+/// open itself — see the `new_string` test below.
+fn evalSource(mem: std.mem.Allocator, src: []const u8) !Value {
+    const globals = try Globals.init(mem);
+    defer globals.deinit(mem);
+
+    const cfg = try function_mod.compileScope(mem, globals, src);
+    defer cfg.deinit();
+
+    const iseq = try encode(mem, cfg);
+    defer iseq.deinit(mem);
+
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    return vm.eval(iseq);
+}
+
+test "eval returns the value a leave carries" {
+    // The whole pipeline for the smallest program there is: frame_setup, one const,
+    // frame_teardown, leave.
+    try testing.expectEqual(Value.fromInt(2), try evalSource(testing.allocator, "2"));
+}
+
+test "eval dispatches a call and gets the result back in ret" {
+    const mem = testing.allocator;
+
+    // Each of these is a push run, an argument parallel copy, a call, and the rescue of
+    // the result out of `ret` — the sequence `emitCall` builds.
+    try testing.expectEqual(Value.fromInt(3), try evalSource(mem, "1 + 2"));
+    try testing.expectEqual(Value.fromInt(6), try evalSource(mem, "2 * 3"));
+    try testing.expectEqual(Value.fromInt(-1), try evalSource(mem, "2 - 3"));
+    try testing.expectEqual(Value.qtrue, try evalSource(mem, "1 < 2"));
+    try testing.expectEqual(Value.qfalse, try evalSource(mem, "1 > 2"));
+
+    // Two call sites in sequence, so the first result has to survive the second's push
+    // run. (Written through a local because the compiler has no parenthesized
+    // expressions yet, not because the nesting matters here.)
+    try testing.expectEqual(Value.fromInt(9), try evalSource(mem,
+        \\ a = 1 + 2
+        \\ a * 3
+    ));
+}
+
+test "eval restores a push run in the order it was pushed" {
+    // The mirror between `push2 a, b` and `pop2 b, a`, which is the one thing about the
+    // stack that no other test here can see. Getting it wrong swaps two registers, so it
+    // takes a fixture with three properties at once:
+    //
+    //   * a call site with **two distinct survivors**, so the run is a real `push2 r0, r1`
+    //     and not the duplicated tail `push2 r0, r0` that every simpler fixture produces
+    //     — a pair of identical operands is order-independent by construction;
+    //   * the survivors holding **different values**, so a swap is observable at all;
+    //   * a **non-commutative** operator consuming them afterwards, because `t + u` gives
+    //     the same answer as `u + t` and would hide the swap even so.
+    //
+    // Here `t` and `u` are both live across the `5 + 6` call, and `t - u` is what reads
+    // them back. Correct: 3 - 9 + 11 = 5. Operands swapped: 9 - 3 + 11 = 17.
+    try testing.expectEqual(Value.fromInt(5), try evalSource(testing.allocator,
+        \\ t = 1 + 2
+        \\ u = 10 - 1
+        \\ w = 5 + 6
+        \\ v = t - u
+        \\ v + w
+    ));
+}
+
+test "eval runs a loop to termination" {
+    // The test the encoding was built for. It needs, all agreeing at once: `brif` and
+    // `jump` targets landing on the right word (which is only true because one LIR
+    // instruction is one word), `tst` producing something `brif` reads the same way, and a
+    // push run that survives ten trips around the back edge.
+    //
+    // It also covers the `ret`/`arg(0)` collision behaviorally. The counter here lives in
+    // `r0`, which is both the receiver of `i > 0` and the register the result comes back
+    // in, so the lowering has to rescue the result through `ret_scratch` *before* the pops
+    // restore the counter over it. Get that order wrong and the comparison result is the
+    // counter: the loop reads 10 as its condition forever. The text-comparison tests could
+    // only have said the dump changed.
+    //
+    // What this fixture does *not* reach is the `pop2` operand order — every push run in
+    // it is the single-survivor `push2 r0, r0`, whose operands are identical. That is why
+    // the test above exists.
+    try testing.expectEqual(Value.fromInt(0), try evalSource(testing.allocator,
+        \\ i = 10
+        \\ while i > 0
+        \\   i = i - 1
+        \\ end
+        \\ i
+    ));
+}
+
+test "eval takes both arms of an if" {
+    const mem = testing.allocator;
+
+    // A diamond with a merge, which is a different shape from the loop test's back edge:
+    // it is where phi resolution becomes a parallel copy at *two* predecessors, and the
+    // arm not taken must not run at all.
+    try testing.expectEqual(Value.fromInt(1), try evalSource(mem,
+        \\ if 3 < 5
+        \\   1
+        \\ else
+        \\   2
+        \\ end
+    ));
+    try testing.expectEqual(Value.fromInt(2), try evalSource(mem,
+        \\ a = 5
+        \\ if 3 > a
+        \\   1
+        \\ else
+        \\   2
+        \\ end
+    ));
+}
+
+test "eval runs the op-assign forms" {
+    const mem = testing.allocator;
+
+    // Front-end sugar over the same calls, so mostly this guards the desugaring — except
+    // for `/=`, which is the only division anywhere in the VM's tests.
+    try testing.expectEqual(Value.fromInt(11), try evalSource(mem,
+        \\ a = 10
+        \\ a += 1
+    ));
+    try testing.expectEqual(Value.fromInt(9), try evalSource(mem,
+        \\ a = 10
+        \\ a -= 1
+    ));
+    try testing.expectEqual(Value.fromInt(30), try evalSource(mem,
+        \\ a = 10
+        \\ a *= 3
+    ));
+    try testing.expectEqual(Value.fromInt(3), try evalSource(mem,
+        \\ a = 10
+        \\ a /= 3
+    ));
+}
+
+test "eval allocates a string" {
+    const mem = testing.allocator;
+
+    const globals = try Globals.init(mem);
+    defer globals.deinit(mem);
+
+    const cfg = try function_mod.compileScope(mem, globals,
+        \\ "hello"
+    );
+    defer cfg.deinit();
+
+    const iseq = try encode(mem, cfg);
+    defer iseq.deinit(mem);
+
+    // Inline rather than through `evalSource`, because the result is a cell owned by
+    // this VM's `Gc` and reading it after `deinit` is a use-after-free.
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const result = try vm.eval(iseq);
+    try testing.expect(result.isHeapObject());
+    try testing.expectEqualStrings("hello", object.cast(object.RString, result).slice());
+}
+
+test "the root scan reports exactly the heap slots in the register file and the live stack" {
+    const mem = testing.allocator;
+
+    const globals = try Globals.init(mem);
+    defer globals.deinit(mem);
+
+    const cfg = try function_mod.compileScope(mem, globals,
+        \\ "rooted"
+    );
+    defer cfg.deinit();
+
+    const iseq = try encode(mem, cfg);
+    defer iseq.deinit(mem);
+
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const result = try vm.eval(iseq);
+
+    const Scan = struct {
+        visited: usize = 0,
+        /// Slots handed out that hold no heap object — every one is a cell address the
+        /// collector would try to trace from an immediate.
+        immediates: usize = 0,
+        target: Value = .qundef,
+        target_hits: usize = 0,
+        /// A slot that must *not* be visited.
+        forbidden: ?*Value = null,
+        forbidden_hits: usize = 0,
+
+        fn visit(self: *@This(), slot: *Value) void {
+            // A `*Value` and not a `Value`, so a moving collector could rewrite in place.
+            self.visited += 1;
+            if (!slot.isHeapObject()) self.immediates += 1;
+            if (slot.* == self.target) self.target_hits += 1;
+            if (self.forbidden) |f| {
+                if (slot == f) self.forbidden_hits += 1;
+            }
+        }
+    };
+
+    // What a real compiled program leaves behind is a root: the string is still in the
+    // register the `leave` read it out of, and `eval` does not clear the file on the way
+    // out. This half is what the registration in `eval` publishes to MMTk.
+    {
+        var scan: Scan = .{ .target = result };
+        vm.forEachRoot(&scan, Scan.visit);
+        try testing.expect(scan.target_hits >= 1);
+        try testing.expectEqual(@as(usize, 0), scan.immediates);
+    }
+
+    // For an *exact* count the test has to own the file, because which registers the
+    // allocator happens to leave a value in is its business, not this test's. So: three
+    // heap objects planted, one of them above `sp` — the slot a scan that walked the
+    // whole stack rather than its live prefix would hand over. Everything else is the
+    // mix that must be skipped: a fixnum, `nil`, `true`, `false`, and the `qundef` fill
+    // that every untouched slot still holds.
+    @memset(std.mem.sliceAsBytes(&vm.regs), Value.undef_fill_byte);
+    vm.regs[lir.ret] = try vm.heap.newString("live in a register");
+    vm.regs[1] = Value.fromInt(7);
+    vm.regs[2] = .qnil;
+    vm.regs[3] = .qtrue;
+    vm.regs[lir.total_regs - 1] = .qfalse;
+
+    vm.stack[0] = try vm.heap.newString("live on the stack");
+    vm.stack[1] = Value.fromInt(9);
+    vm.stack[2] = try vm.heap.newString("above the stack pointer");
+    vm.sp = 2;
+
+    var scan: Scan = .{ .forbidden = &vm.stack[2] };
+    vm.forEachRoot(&scan, Scan.visit);
+
+    // Two, and which two: the register and the live stack slot. `found >= 1` — what this
+    // asserted before — held just as well with every immediate visited and the slot above
+    // `sp` reported as a root.
+    try testing.expectEqual(@as(usize, 2), scan.visited);
+    try testing.expectEqual(@as(usize, 0), scan.immediates);
+    try testing.expectEqual(@as(usize, 0), scan.forbidden_hits);
+}
+
+test "a collection after eval keeps what the registers still hold and reclaims the rest" {
+    // `cellCount` is the Zig collector's own bookkeeping; MMTk exposes no cell count, and
+    // its version of this — collecting *during* the loop, at 4x the heap — is
+    // `mmtk_test.zig`'s "the VM's registered roots keep a live register value".
+    if (build_options.gc_backend != .zig) return error.SkipZigTest;
+
+    const mem = testing.allocator;
+
+    // Few enough iterations that the Zig collector never runs on its own: it has no
+    // mutator driver, so `Gc.alloc` arms `gc_requested` and nothing acts on it. The
+    // collection here is the one this test makes, with the VM as the root source.
+    const iters = 8;
+    var fixture = fixtures.AllocLoop.init(iters, "unreachable filler object");
+    const iseq = fixture.iseq();
+
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const result = try vm.eval(&iseq);
+
+    // The loop allocates its filler at the top, before the condition, so there is one per
+    // check and the failing check counts: `iters + 1` fillers, plus the survivor.
+    try testing.expectEqual(@as(usize, iters + 2), vm.gc.cellCount());
+
+    const stats = vm.gc.collect(&vm.heap, vm);
+    vm.gc.afterCollect(stats.live);
+
+    // Two survive, and the second one is the point: `r5` still holds the *last* filler,
+    // which nothing will ever read again. A register the compiler is done with is not a
+    // register the collector knows is dead, so this root set is conservative in exactly
+    // that way — which is why nothing collects at an arbitrary allocation on this backend.
+    try testing.expectEqual(@as(usize, iters), stats.freed);
+    try testing.expectEqual(@as(usize, 2), stats.live);
+    try testing.expectEqual(@as(usize, 2), vm.gc.cellCount());
+    // Traced from `regs` through the register the `leave` read, so the bytes are intact
+    // rather than a reclaimed cell that happens to still be mapped.
+    try testing.expectEqualStrings(
+        fixtures.AllocLoop.survivor,
+        object.cast(object.RString, result).slice(),
+    );
+}
+
+test "eval reports a method it cannot dispatch" {
+    const mem = testing.allocator;
+
+    // `puts` is a real call the compiler emits and the VM has no answer for. Not an
+    // encoding failure — the word decodes fine and names a method nothing implements.
+    try testing.expectError(error.UnknownBuiltin, evalSource(mem, "puts 1"));
+    // A defined operator on operands it does not accept. Via a local because the
+    // compiler cannot pass a literal `nil` or `true` as an argument yet.
+    try testing.expectError(error.TypeMismatch, evalSource(mem,
+        \\ x = true
+        \\ 1 + x
+    ));
+    // And a method that needs the table `define_method` is waiting on.
+    try testing.expectError(error.NotImplemented, evalSource(mem,
+        \\ def foo
+        \\   1
+        \\ end
+    ));
+}
+
+test "eval rejects a word that is not an instruction" {
+    // Reachable only by hand: the encoder cannot emit an invalid opcode. It matters
+    // because `Op` is non-exhaustive precisely so this is an error rather than a jump
+    // through whatever sits past the end of the dispatch table.
+    var words = [_]u64{op_count};
+    const iseq: ISeq = .{
+        .name = "hand-built",
+        .children = &.{},
+        .insns = &words,
+        .consts = &.{},
+        .strings = &.{},
+    };
+
+    const vm = try VM.init(testing.allocator);
+    defer vm.deinit(testing.allocator);
+
+    try testing.expectError(error.InvalidOpcode, vm.eval(&iseq));
+}
+
+test "eval balances the value stack across a frame" {
+    const mem = testing.allocator;
+
+    const globals = try Globals.init(mem);
+    defer globals.deinit(mem);
+
+    // A body with push runs in it, so the stack is genuinely used and not merely never
+    // touched.
+    const cfg = try function_mod.compileScope(mem, globals,
+        \\ a = 1
+        \\ b = 2
+        \\ a + b + a
+    );
+    defer cfg.deinit();
+
+    const iseq = try encode(mem, cfg);
+    defer iseq.deinit(mem);
+
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.fromInt(4), try vm.eval(iseq));
+    // Every push had its pop and the frame gave its slots back, so the next frame starts
+    // where this one did. A leak here is unbounded: it is per call, not per program.
+    try testing.expectEqual(@as(usize, 0), vm.sp);
+    try testing.expectEqual(@as(?*ControlFrame, null), vm.frame);
 }

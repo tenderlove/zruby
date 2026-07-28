@@ -68,8 +68,9 @@ pub fn build(b: *std.Build) void {
     const gc_backend = b.option(GcBackend, "gc", "Garbage collector backend: zig (default) or mmtk") orelse .zig;
 
     // Expose the choice to Zig source as `@import("build_options")`. Each of the
-    // three source modules below imports this so `object.zig`/`interpreter.zig`/
-    // `main.zig` can branch on it at comptime.
+    // three source modules below imports this so `object.zig` (which collector
+    // `object.Gc` is), `main.zig` and the VM (which tests run) can branch on it at
+    // comptime.
     const build_opts = b.addOptions();
     build_opts.addOption(GcBackend, "gc_backend", gc_backend);
     const build_options_mod = build_opts.createModule();
