@@ -24,6 +24,16 @@ pub const parcopy_spare: Reg = num_regs + 2;
 /// share `parcopy_spare` — but only for that reason, so it gets its own.
 pub const ret_scratch: Reg = num_regs + 3;
 
+/// Size of the whole register file: the allocatable set plus the four scratch
+/// registers above it. One named size, so a consumer that has to bound a register
+/// (an encoder narrowing `Reg` to a byte, a shadow stack in `verify`) has something
+/// to bound it *by* instead of repeating `num_regs + 4`.
+pub const total_regs: Reg = num_regs + 4;
+
+comptime {
+    std.debug.assert(ret_scratch == total_regs - 1);
+}
+
 /// Arguments arrive in the bottom of the allocatable file and the result comes
 /// back in `arg(0)`, as on arm64. Being *inside* the allocatable set is what
 /// makes a copy an identity whenever the allocator already put the value where
@@ -66,12 +76,10 @@ pub const LirInsn = union(enum) {
     /// here names a register. `argc` counts the receiver.
     call: struct { name: []const u8, argc: u8 },
 
-    /// Registers holding values that span the following call. Nothing preserves
-    /// anything across a call in this VM (docs/register-model.md §2, option 4),
-    /// so each call site saves exactly what it needs — and `save.regs` is
-    /// therefore also the set of GC roots at that safepoint.
-    save: struct { regs: []const Reg },
-    restore: struct { regs: []const Reg },
+    /// Push 2 regs on the stack
+    push2: struct { a: Reg, b: Reg },
+    /// Pop 2 values from the stack and write them to a and b
+    pop2: struct { a: Reg, b: Reg },
 
     frame_setup: Frame,
     frame_teardown: Frame,
@@ -385,7 +393,7 @@ fn emitCall(
     if (argc > max_args) return error.TooManyArguments;
 
     const saved = try survivors(arena, intervals, pos);
-    if (saved.len > 0) try out.append(mem, .{ .save = .{ .regs = saved } });
+    try emitPushRun(mem, out, saved);
 
     // Read every operand register *before* emitting any copy: they are all
     // sources of one parallel copy, so an argument still in an argument register
@@ -408,8 +416,8 @@ fn emitCall(
 
     if (!resultLive(intervals, pos)) {
         // Nothing reads the result, so there is nothing to rescue from `ret`
-        // before the restores overwrite it.
-        if (saved.len > 0) try out.append(mem, .{ .restore = .{ .regs = saved } });
+        // before the pops overwrite it.
+        try emitPopRun(mem, out, saved);
         return;
     }
 
@@ -419,8 +427,33 @@ fn emitCall(
         return;
     }
     try out.append(mem, .{ .mov = .{ .dst = ret_scratch, .src = ret } });
-    try out.append(mem, .{ .restore = .{ .regs = saved } });
+    try emitPopRun(mem, out, saved);
     try out.append(mem, .{ .mov = .{ .dst = dst, .src = ret_scratch } });
+}
+
+fn emitPushRun(mem: std.mem.Allocator, out: *std.ArrayList(LirInsn), regs: []const Reg) !void {
+    var i: usize = 0;
+    while (i < regs.len) : (i += 2) {
+        const a = regs[i];
+        // The duplicate, for an odd tail.
+        const b = if (i + 1 < regs.len) regs[i + 1] else a;
+        try out.append(mem, .{ .push2 = .{ .a = a, .b = b } });
+    }
+}
+
+fn emitPopRun(mem: std.mem.Allocator, out: *std.ArrayList(LirInsn), regs: []const Reg) !void {
+    if (regs.len == 0) return;
+    // Start at the last pair. `(len - 1) / 2 * 2` is the index of its first element,
+    // which for an odd length is the tail that got duplicated.
+    var i: usize = (regs.len - 1) / 2 * 2;
+    while (true) {
+        const a = regs[i];
+        const b = if (i + 1 < regs.len) regs[i + 1] else a;
+        // Reversed: `b` was pushed last, so it comes off first.
+        try out.append(mem, .{ .pop2 = .{ .a = b, .b = a } });
+        if (i == 0) break;
+        i -= 2;
+    }
 }
 
 /// Registers holding values that outlive the instruction at `pos`.
@@ -493,11 +526,20 @@ fn fixnum(val: u64) !Value {
 /// - Frame instructions disagreeing on `slots`. This is what the redundant
 ///   count on the teardown is for: an imbalance is a corrupted stack pointer on
 ///   a real machine, not an error.
-/// - A `restore` that does not undo its `save`. Same failure as the frame, one
-///   level down: pop the wrong count and every later stack reference is off.
+/// - A `pop2` that does not undo its `push2`. Same failure as the frame, one level
+///   down: pop the wrong register and a live value is silently replaced by another.
 fn verify(insns: []const LirInsn) !void {
     var slots: ?Slot = null;
-    var pending_save: ?[]const Reg = null;
+
+    // A shadow stack, so this checks LIFO discipline and not merely that two sets
+    // match. Fixed rather than allocated, which is what keeps this function
+    // allocator-free: a call site pushes at most `num_regs` registers (only
+    // allocatable ones can be survivors) and the runs do not nest, so `total_regs`
+    // is already slack. Overflow is an error rather than a wrapped write, because
+    // the whole point of the buffer is to notice.
+    var stack: [total_regs]Reg = undefined;
+    var depth: usize = 0;
+
     for (insns) |insn| {
         switch (insn) {
             .jump => |x| {
@@ -513,21 +555,34 @@ fn verify(insns: []const LirInsn) !void {
                     if (s != f.slots) return error.FrameSizeMismatch;
                 } else slots = f.slots;
             },
-            .save => |x| {
-                if (pending_save != null) return error.NestedSave;
-                pending_save = x.regs;
+            .push2 => |x| {
+                if (depth + 2 > stack.len) return error.PushStackOverflow;
+                // `a` first, so `b` ends up on top. Storing them in that order is
+                // what makes the check below sensitive to the operand reversal and
+                // not just to the set.
+                stack[depth] = x.a;
+                stack[depth + 1] = x.b;
+                depth += 2;
             },
-            .restore => |x| {
-                const saved = pending_save orelse return error.RestoreWithoutSave;
-                if (!std.mem.eql(Reg, saved, x.regs)) return error.SaveRestoreMismatch;
-                pending_save = null;
+            .pop2 => |x| {
+                if (depth < 2) return error.PopWithoutPush;
+                // Reversed: `a` comes off the top, `b` from underneath it.
+                if (stack[depth - 1] != x.a or stack[depth - 2] != x.b) {
+                    return error.PopDisagreesWithPush;
+                }
+                depth -= 2;
             },
             else => {},
         }
     }
-    // A call site emits both or neither, and they never span a branch, so an
-    // unmatched save at the end means lowering dropped the restore.
-    if (pending_save != null) return error.SaveWithoutRestore;
+    // A call site emits both runs or neither, and they never span a branch, so
+    // anything left on the stack means lowering dropped a pop.
+    //
+    // This is where a dropped run gets caught when the mismatch check cannot see it:
+    // two consecutive call sites saving *identical* register sets, with one site's
+    // pops missing, pop the other site's registers without disagreeing. Same
+    // detection, coarser location.
+    if (depth != 0) return error.PushWithoutPop;
 }
 
 /// Compile `func` and every function nested in it, and write the result as text.
@@ -608,8 +663,8 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
         .tst => "tst",
         .define_method => "def",
         .call => "call",
-        .save => "save",
-        .restore => "restore",
+        .push2 => "push2",
+        .pop2 => "pop2",
         .frame_setup => "frame_setup",
         .frame_teardown => "frame_teardown",
         .jump => "jump",
@@ -652,8 +707,16 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
         // Two arms rather than one: unlike `frame_setup`/`frame_teardown`, which
         // share the named `Frame`, these are distinct anonymous struct types and a
         // shared capture group will not compile.
-        .save => |x| try writeRegList(x.regs, w),
-        .restore => |x| try writeRegList(x.regs, w),
+        .push2 => |x| {
+            try writeReg(x.a, w);
+            try w.print(", ", .{});
+            try writeReg(x.b, w);
+        },
+        .pop2 => |x| {
+            try writeReg(x.a, w);
+            try w.print(", ", .{});
+            try writeReg(x.b, w);
+        },
         .frame_setup, .frame_teardown => |f| {
             try w.print("slots={d}", .{f.slots});
             if (f.preserved.len > 0) {
@@ -677,13 +740,18 @@ fn mnemonic(w: *std.Io.Writer, name: []const u8) !void {
 
 /// The scratch registers by name, everything else as `rN`. This is most of what
 /// makes a dump readable: a sequentialized swap says nothing as `mov 10, r1` and
-/// says everything as `mov spare, r1`.
+/// says everything as `mov parcopy_spare, r1`.
+///
+/// Each name is spelled exactly like the constant it stands for, even though two of
+/// them are long enough to be worth shortening. A register you cannot grep for is a
+/// register you have to go and identify by arithmetic on `num_regs`, which is the
+/// whole thing this function exists to spare you.
 fn writeReg(reg: Reg, w: *std.Io.Writer) !void {
     return switch (reg) {
         reload_a => w.print("reload_a", .{}),
         reload_b => w.print("reload_b", .{}),
-        parcopy_spare => w.print("spare", .{}),
-        ret_scratch => w.print("ret_tmp", .{}),
+        parcopy_spare => w.print("parcopy_spare", .{}),
+        ret_scratch => w.print("ret_scratch", .{}),
         else => w.print("r{d}", .{reg}),
     };
 }
@@ -883,23 +951,44 @@ test "compile splits a critical edge into a stub" {
     try std.testing.expectEqual(insns.len, i + 1);
 }
 
-test "verify rejects a restore that disagrees with its save" {
+test "verify rejects a pop2 that disagrees with its push2" {
     const insns = [_]LirInsn{
-        .{ .save = .{ .regs = &.{ 0, 1 } } },
+        .{ .push2 = .{ .a = 0, .b = 1 } },
         .{ .call = .{ .name = "puts", .argc = 2 } },
-        .{ .restore = .{ .regs = &.{ 0, 2 } } },
+        .{ .pop2 = .{ .a = 1, .b = 2 } },
         .{ .leave = .{ .src = 0 } },
     };
-    try std.testing.expectError(error.SaveRestoreMismatch, verify(&insns));
+    try std.testing.expectError(error.PopDisagreesWithPush, verify(&insns));
 }
 
-test "verify rejects a save nothing restores" {
+test "verify rejects a pop2 that has the right registers in the wrong order" {
+    // The same two registers, unswapped — which is exactly the mistake the operand
+    // reversal invites, and the one a set comparison could not see.
     const insns = [_]LirInsn{
-        .{ .save = .{ .regs = &.{0} } },
+        .{ .push2 = .{ .a = 0, .b = 1 } },
+        .{ .call = .{ .name = "puts", .argc = 2 } },
+        .{ .pop2 = .{ .a = 0, .b = 1 } },
+        .{ .leave = .{ .src = 0 } },
+    };
+    try std.testing.expectError(error.PopDisagreesWithPush, verify(&insns));
+}
+
+test "verify rejects a push2 nothing pops" {
+    const insns = [_]LirInsn{
+        .{ .push2 = .{ .a = 0, .b = 1 } },
         .{ .call = .{ .name = "puts", .argc = 2 } },
         .{ .leave = .{ .src = 0 } },
     };
-    try std.testing.expectError(error.SaveWithoutRestore, verify(&insns));
+    try std.testing.expectError(error.PushWithoutPop, verify(&insns));
+}
+
+test "verify rejects a pop2 with nothing pushed" {
+    const insns = [_]LirInsn{
+        .{ .call = .{ .name = "puts", .argc = 2 } },
+        .{ .pop2 = .{ .a = 1, .b = 0 } },
+        .{ .leave = .{ .src = 0 } },
+    };
+    try std.testing.expectError(error.PopWithoutPush, verify(&insns));
 }
 
 /// Position of the first instruction with the given tag, for tests that need to
@@ -921,6 +1010,25 @@ fn dstOfConst(insns: []const LirInsn, val: Value) !Reg {
     return error.ConstNotFound;
 }
 
+/// The registers a push run saves, in push order, with a duplicated odd tail
+/// collapsed back to one — the survivor set, which is now spread across a run of
+/// `push2`s rather than carried on a single instruction.
+///
+/// Collapsing is unambiguous because survivors are distinct: `a == b` can only be
+/// the pad. A test that wants to see the pad itself should read the instructions.
+fn pushRunRegs(mem: std.mem.Allocator, insns: []const LirInsn, start: usize) ![]Reg {
+    var regs: std.ArrayList(Reg) = .empty;
+    errdefer regs.deinit(mem);
+
+    var i = start;
+    while (i < insns.len and insns[i] == .push2) : (i += 1) {
+        const x = insns[i].push2;
+        try regs.append(mem, x.a);
+        if (x.b != x.a) try regs.append(mem, x.b);
+    }
+    return regs.toOwnedSlice(mem);
+}
+
 test "compile saves exactly the registers a call site would destroy" {
     const allocator = std.testing.allocator;
 
@@ -940,7 +1048,8 @@ test "compile saves exactly the registers a call site would destroy" {
     const insns = try compile(allocator, cfg);
     defer allocator.free(insns);
 
-    const save = insns[try indexOf(insns, .save)].save.regs;
+    const save = try pushRunRegs(allocator, insns, try indexOf(insns, .push2));
+    defer allocator.free(save);
 
     // Nailed to the exact set rather than to `contains`, because the failures
     // worth catching here are both over-approximations. Register 0 is `self`,
@@ -955,12 +1064,82 @@ test "compile saves exactly the registers a call site would destroy" {
     try std.testing.expect(std.mem.indexOfScalar(Reg, save, try dstOfConst(insns, try fixnum(2))) == null);
 
     // The second call saves nothing: `x` and `self` are both dead after it, so
-    // there is exactly one save in the whole function.
-    var saves: usize = 0;
-    for (insns) |insn| if (insn == .save) {
-        saves += 1;
+    // there is exactly one push *run* in the whole function. Runs rather than
+    // instructions, because the count that means "one call site saved something"
+    // is the number of runs — how many `push2`s a run takes is a function of the
+    // survivor count.
+    var runs: usize = 0;
+    for (insns, 0..) |insn, i| {
+        if (insn == .push2 and (i == 0 or insns[i - 1] != .push2)) runs += 1;
+    }
+    try std.testing.expectEqual(1, runs);
+}
+
+test "compile mirrors a push run with reversed pairs and reversed operands" {
+    const allocator = std.testing.allocator;
+
+    // Against the emission helpers directly, and asserting the whole sequence
+    // rather than a property of it. There are two independent reversals here — the
+    // chunk order and each chunk's operands — so getting one right while getting
+    // the other wrong is the likely mistake, and only an exact sequence tells those
+    // two failures apart.
+    const cases = [_]struct {
+        regs: []const Reg,
+        push: []const LirInsn,
+        pop: []const LirInsn,
+    }{
+        .{
+            .regs = &.{ 0, 1, 3, 4 },
+            .push = &.{
+                .{ .push2 = .{ .a = 0, .b = 1 } },
+                .{ .push2 = .{ .a = 3, .b = 4 } },
+            },
+            .pop = &.{
+                .{ .pop2 = .{ .a = 4, .b = 3 } },
+                .{ .pop2 = .{ .a = 1, .b = 0 } },
+            },
+        },
+        // Odd, which is where the off-by-one lives. The tail duplicates its
+        // register, and because both its operands are the same the operand reversal
+        // leaves it looking untouched — the chunk reversal still has to move it.
+        .{
+            .regs = &.{ 0, 1, 2 },
+            .push = &.{
+                .{ .push2 = .{ .a = 0, .b = 1 } },
+                .{ .push2 = .{ .a = 2, .b = 2 } },
+            },
+            .pop = &.{
+                .{ .pop2 = .{ .a = 2, .b = 2 } },
+                .{ .pop2 = .{ .a = 1, .b = 0 } },
+            },
+        },
+        // A single survivor is still a pair. There is no lone push in the
+        // instruction set, which is the property that keeps the stack depth even.
+        .{
+            .regs = &.{5},
+            .push = &.{.{ .push2 = .{ .a = 5, .b = 5 } }},
+            .pop = &.{.{ .pop2 = .{ .a = 5, .b = 5 } }},
+        },
     };
-    try std.testing.expectEqual(1, saves);
+
+    for (cases) |c| {
+        var out: std.ArrayList(LirInsn) = .empty;
+        defer out.deinit(allocator);
+
+        try emitPushRun(allocator, &out, c.regs);
+        try std.testing.expectEqualSlices(LirInsn, c.push, out.items);
+
+        const pop_start = out.items.len;
+        try emitPopRun(allocator, &out, c.regs);
+        try std.testing.expectEqualSlices(LirInsn, c.pop, out.items[pop_start..]);
+
+        // Then the same sequence through `verify`, which knows nothing about what
+        // the pairs were supposed to be and only checks LIFO. Two checks that can
+        // fail independently: the slices above could be wrong in the same way I
+        // wrote them, but the shadow stack would still see an unbalanced run.
+        try out.append(allocator, .{ .leave = .{ .src = 0 } });
+        try verify(out.items);
+    }
 }
 
 test "survivors excludes a spilled value, which a call cannot disturb" {
@@ -1117,17 +1296,26 @@ test "compile gets a call result out of ret before restoring over it" {
     const insns = try compile(allocator, cfg);
     defer allocator.free(insns);
 
-    const r = try indexOf(insns, .restore);
+    // The first `pop2` of the run — the whole run has to come after the result
+    // move, so its first instruction is the boundary to anchor on.
+    const r = try indexOf(insns, .pop2);
     try std.testing.expect(insns[r - 1] == .mov);
     try std.testing.expectEqual(ret, insns[r - 1].mov.src);
     try std.testing.expectEqual(ret_scratch, insns[r - 1].mov.dst);
 
-    try std.testing.expect(insns[r + 1] == .mov);
-    try std.testing.expectEqual(ret_scratch, insns[r + 1].mov.src);
+    // Past the end of the run, whatever its length, is where the result lands.
+    var end = r;
+    while (insns[end] == .pop2) end += 1;
+    try std.testing.expect(insns[end] == .mov);
+    try std.testing.expectEqual(ret_scratch, insns[end].mov.src);
 
-    // And the register being restored really does collide with `ret`, so the
-    // hazard is live in this fixture rather than hypothetical.
-    try std.testing.expect(std.mem.indexOfScalar(Reg, insns[r].restore.regs, ret) != null);
+    // And a register being restored really does collide with `ret`, so the
+    // hazard is live in this fixture rather than hypothetical. Scanned across the
+    // whole run: `ret` is the *first* survivor, so it comes off in the run's last
+    // pop, not its first.
+    const restored = try pushRunRegs(allocator, insns, try indexOf(insns, .push2));
+    defer allocator.free(restored);
+    try std.testing.expect(std.mem.indexOfScalar(Reg, restored, ret) != null);
 }
 
 test "dump renders scratch registers, register sets, and branch targets" {
@@ -1164,11 +1352,13 @@ test "dump renders scratch registers, register sets, and branch targets" {
     // The scratch registers print by name. Without this they come out as `r10`,
     // which reads as an ordinary allocatable register and hides the one fact the
     // reader needs — that the spare is outside the file (docs/register-model.md §3).
-    try std.testing.expect(std.mem.indexOf(u8, text, "mov      spare, r1") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "mov      ret_tmp, r0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "mov      parcopy_spare, r1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "mov      ret_scratch, r0") != null);
 
-    // A save list is a set, not a single operand.
-    try std.testing.expect(std.mem.indexOf(u8, text, "save     {r0, r1, r2}") != null);
+    // Three survivors, so a pair and a duplicated tail. Both lines, because the
+    // pad is the one operand form a reader is likely to mistake for a typo.
+    try std.testing.expect(std.mem.indexOf(u8, text, "push2    r0, r1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "push2    r2, r2") != null);
 
     // The `>` margin marker lands on the instruction a branch actually targets.
     // Derived from the LIR rather than hardcoded, so the assertion survives a
