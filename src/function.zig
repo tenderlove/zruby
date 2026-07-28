@@ -1862,7 +1862,7 @@ fn findInsn(cfg: *Function, name: ir.InstructionName) !?*ir.InstructionListNode 
     return null;
 }
 
-fn compileScope(allocator: std.mem.Allocator, globals: *Globals, code: []const u8) !*Function {
+pub fn compileScope(allocator: std.mem.Allocator, globals: *Globals, code: []const u8) !*Function {
     const parser = try prism.Prism.newParserCtx(allocator);
     defer parser.deinit();
     parser.init(code, code.len, null);
