@@ -83,7 +83,7 @@ pub fn linearScan(mem: std.mem.Allocator, intervals: []Interval, num_regs: usize
                 // move it from active to handled
                 _ = active.swapRemove(i);
                 it.state = .handled;
-            // else if it does not cover position then
+                // else if it does not cover position then
             } else if (!it.covers(position)) {
                 // move it from active to inactive
                 _ = active.swapRemove(i);

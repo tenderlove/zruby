@@ -52,13 +52,13 @@ pub const Frame = struct {
 };
 
 pub const LirInsn = union(enum) {
-    mov:   struct { dst: Reg, src: Reg },
-    load:  struct { dst: Reg, slot: Slot },
+    mov: struct { dst: Reg, src: Reg },
+    load: struct { dst: Reg, slot: Slot },
     store: struct { slot: Slot, src: Reg },
 
-    load_const:    struct { dst: Reg, val: Value },
-    new_string:    struct { dst: Reg, val: []const u8 },
-    tst:           struct { dst: Reg, src: Reg },
+    load_const: struct { dst: Reg, val: Value },
+    new_string: struct { dst: Reg, val: []const u8 },
+    tst: struct { dst: Reg, src: Reg },
     define_method: struct { name: []const u8, func: *Function },
 
     /// Receiver in `arg(0)`, arguments in `arg(1)`..`arg(argc-1)`, result in
@@ -70,14 +70,14 @@ pub const LirInsn = union(enum) {
     /// anything across a call in this VM (docs/register-model.md §2, option 4),
     /// so each call site saves exactly what it needs — and `save.regs` is
     /// therefore also the set of GC roots at that safepoint.
-    save:    struct { regs: []const Reg },
+    save: struct { regs: []const Reg },
     restore: struct { regs: []const Reg },
 
-    frame_setup:    Frame,
+    frame_setup: Frame,
     frame_teardown: Frame,
 
-    jump:  struct { target: Target },
-    brif:  struct { cond: Reg, truthy: Target, falsy: Target },
+    jump: struct { target: Target },
+    brif: struct { cond: Reg, truthy: Target, falsy: Target },
     /// Emit `frame_teardown` immediately before each of these rather than
     /// folding it in: one function can return from several places, and an
     /// explicit teardown per return is what makes a missing one visible.

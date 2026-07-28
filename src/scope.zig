@@ -64,7 +64,7 @@ pub const Scope = struct {
             // is now forwarded compares equal to whatever it forwards to.
             const op = raw_op.resolve();
             if (op == same or op == phi) continue; // dup or self-ref
-            if (same != null) return phi;          // merges >=2 distinct values
+            if (same != null) return phi; // merges >=2 distinct values
             same = op;
         }
 
@@ -181,8 +181,7 @@ pub const Scope = struct {
                     },
                     .tst => |*x| x.in = x.in.resolve(),
                     // No instruction-typed operands.
-                    .define_method, .getparam, .jump, .loadi, .loadstr,
-                    .loadnil, .loadtrue, .loadfalse => {},
+                    .define_method, .getparam, .jump, .loadi, .loadstr, .loadnil, .loadtrue, .loadfalse => {},
                 }
             }
         }
@@ -442,4 +441,3 @@ test "instructions are numbered at push time" {
     try std.testing.expectEqual(@as(usize, 1), b.id);
     try std.testing.expectEqual(@as(usize, 2), c.id);
 }
-

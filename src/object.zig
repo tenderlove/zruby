@@ -117,14 +117,14 @@ pub const ArrayBuffer = struct {
 
     pub fn slice(self: *ArrayBuffer) []Value {
         const base: [*]u8 = @ptrCast(self);
-        const items: [*]Value = @alignCast(@ptrCast(base + @sizeOf(ArrayBuffer)));
+        const items: [*]Value = @ptrCast(@alignCast(base + @sizeOf(ArrayBuffer)));
         return items[0..self.len];
     }
 
     pub fn push(self: *ArrayBuffer, heap: *Heap, v: Value) void {
         std.debug.assert(self.len < self.cap); // growth (spill to a bigger buffer) comes later
         const base: [*]u8 = @ptrCast(self);
-        const items: [*]Value = @alignCast(@ptrCast(base + @sizeOf(ArrayBuffer)));
+        const items: [*]Value = @ptrCast(@alignCast(base + @sizeOf(ArrayBuffer)));
         // Store through the heap's write-barrier seam: this is a
         // reference-into-heap store (an element slot of the buffer), the kind a
         // generational plan must record. No-op under MarkSweep (see `Heap.writeRef`).

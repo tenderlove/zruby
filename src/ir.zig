@@ -45,71 +45,54 @@ pub const InputIter = struct {
 
 pub const Instruction = union(InstructionName) {
     call: struct {
-        const Self = @This();
-
         recv: *Insn,
         name: []const u8,
         params: std.ArrayList(*Insn),
     },
 
     define_method: struct {
-        const Self = @This();
         recv: *Insn,
         name: []const u8,
         func: *Function,
     },
 
     getparam: struct {
-        const Self = @This();
         index: usize,
     },
 
     cond: struct {
-        const Self = @This();
         condition: *Insn,
         truthy: *BasicBlock,
         falsy: *BasicBlock,
     },
 
     jump: struct {
-        const Self = @This();
         target: *BasicBlock,
     },
 
     leave: struct {
-        const Self = @This();
         in: *Insn,
     },
 
     loadi: struct {
-        const Self = @This();
         val: u64,
     },
 
     loadstr: struct {
-        const Self = @This();
         val: []const u8,
     },
 
-    loadnil: struct {
-        const Self = @This();
-    },
+    loadnil: struct {},
 
-    loadtrue: struct {
-        const Self = @This();
-    },
+    loadtrue: struct {},
 
-    loadfalse: struct {
-        const Self = @This();
-    },
+    loadfalse: struct {},
 
     phi: struct {
-        const Self = @This();
         params: std.ArrayList(*Insn),
     },
 
     tst: struct {
-        const Self = @This();
         in: *Insn,
     },
 
@@ -211,11 +194,9 @@ pub const InstructionListNode = struct {
     pub fn isCritical(self: InstructionListNode) bool {
         return switch (self.data) {
             .call, .define_method, .jump, .cond, .leave => true,
-            .loadi, .loadstr, .loadnil, .loadtrue, .loadfalse,
-            .getparam, .phi, .tst => false,
+            .loadi, .loadstr, .loadnil, .loadtrue, .loadfalse, .getparam, .phi, .tst => false,
         };
     }
-
 };
 
 fn dummyNode(id: usize) InstructionListNode {

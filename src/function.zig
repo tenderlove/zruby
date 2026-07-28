@@ -746,7 +746,7 @@ test "basic block one instruction" {
     // No `defer scope.deinit()` — cfg.deinit below cascades into scope.
 
     const val = try scope.pushLoadi(123);
-    _ = try scope.pushLeave(val);  // auto-fills the block
+    _ = try scope.pushLeave(val); // auto-fills the block
 
     // scope.cfg asserts every block is sealed + filled. Fill happens on the
     // terminator push; seal has no automatic trigger, so do it here.
