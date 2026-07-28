@@ -12,7 +12,7 @@ const Scope = @import("scope.zig").Scope;
 const Allocator = std.mem.Allocator;
 const clap = @import("clap");
 const interpreter = @import("interpreter.zig");
-const vm_lir = @import("backends/vm/lir.zig");
+const vm_interp = @import("backends/vm/interpreter.zig");
 const Interpreter = interpreter.Interpreter;
 const build_options = @import("build_options");
 
@@ -80,7 +80,7 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterat
         \\--live-ranges  Show the CFG with live-range columns
         \\--regalloc <NUM>  Allocate NUM registers and show the assignments
         \\--cfg <FORMAT>  Show the CFG in the given format (iongraph or ascii)
-        \\--dump-vm-lir  Lower to the VM's LIR and disassemble it
+        \\--dump-iseq  Encode to a VM ISeq and disassemble the words
         \\<str>       Ruby file to compile
         \\
     );
@@ -152,11 +152,11 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterat
         try w.flush();
     }
 
-    if (res.args.@"dump-vm-lir" != 0) {
+    if (res.args.@"dump-iseq" != 0) {
         var buf: [4096]u8 = undefined;
         var fw = std.Io.File.stdout().writer(io, &buf);
         const w = &fw.interface;
-        try vm_lir.dump(gpa, cfg, w);
+        try vm_interp.dump(gpa, cfg, w);
         try w.flush();
     }
 
@@ -222,6 +222,7 @@ test {
     _ = @import("parcopy.zig");
     _ = @import("regalloc.zig");
     _ = @import("backends/vm/lir.zig");
+    _ = @import("backends/vm/interpreter.zig");
     // The Zig collector's own tests assert reclamation against that specific
     // collector, so they only make sense for the Zig backend. (`gc.zig` still
     // compiles under either backend; interpreter.zig references its `Gc` type.)

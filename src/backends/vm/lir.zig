@@ -587,31 +587,54 @@ fn verify(insns: []const LirInsn) !void {
 
 /// Compile `func` and every function nested in it, and write the result as text.
 ///
+/// **This is a test oracle, not a CLI dump.** The command line has `--dump-iseq`,
+/// which prints the *encoded* form — the thing that will actually be executed — and
+/// there is no reason to offer two flags whose output is identical by construction.
+/// What survives here is the reference the identity is measured against: this reads
+/// straight off the `LirInsn` union, `interpreter.dump` reads off `[]u64`, and
+/// `"iseq dump is byte-identical to the lir dump"` says the encoding lost nothing.
+/// Delete this and that test has nothing to compare to.
+///
+/// It also stays the place to print from when the encoder itself is what is suspect,
+/// since it is the one text form that does not go through it.
+///
 /// This lives here rather than in `src/printers/` because it prints *this backend's*
 /// instruction set. Zig's privacy is per-file, so a printer anywhere else would pin
 /// `LirInsn`, `Frame`, and the four scratch-register constants public for as long as
-/// the dump exists. Here they can go private, and when `compile` starts returning
-/// bytecode this becomes a bytecode disassembler in place.
+/// the dump exists.
 ///
 /// Nested functions are included, which the HIR printers do not do — a file whose
 /// whole content is `def foo ... end` would otherwise dump a `define_method` and
 /// nothing about the method.
 pub fn dump(mem: std.mem.Allocator, func: *Function, w: *std.Io.Writer) !void {
-    try w.print("function %{s}() {{\n", .{func.getName()});
-
     if (compile(mem, func)) |insns| {
         defer mem.free(insns);
-        try printBody(mem, insns, w);
+        try printFunction(mem, func.getName(), insns, w);
     } else |err| {
         // One function that will not lower should not hide the rest of the file,
         // and *which* one failed is most of what you want to know. The cost is
         // that a genuine OOM also arrives as printed text.
-        try w.print("    <error: {t}>\n", .{err});
+        try w.print("function %{s}() {{\n    <error: {t}>\n}}\n\n", .{ func.getName(), err });
     }
 
-    try w.print("}}\n\n", .{});
-
     for (func.children) |child| try dump(mem, child, w);
+}
+
+/// One already-lowered function as text, wrapper included.
+///
+/// Public for `interpreter.zig`, which disassembles the encoded form and has to
+/// produce the same bytes. Sharing the formatter is what makes that identity
+/// structural rather than something two copies of these format strings happen to
+/// agree on until one of them is edited.
+pub fn printFunction(
+    mem: std.mem.Allocator,
+    name: []const u8,
+    insns: []const LirInsn,
+    w: *std.Io.Writer,
+) !void {
+    try w.print("function %{s}() {{\n", .{name});
+    try printBody(mem, insns, w);
+    try w.print("}}\n\n", .{});
 }
 
 fn printBody(mem: std.mem.Allocator, insns: []const LirInsn, w: *std.Io.Writer) !void {
