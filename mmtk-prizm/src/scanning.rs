@@ -37,9 +37,9 @@ impl Scanning<PrizmVM> for VMScanning {
         _mutator: &'static mut Mutator<PrizmVM>,
         mut factory: impl RootsWorkFactory<PrizmSlot>,
     ) {
-        // prizm ignores the mutator's TLS: the interpreter registers its live
-        // frame globally, and `prizm_scan_roots` enumerates that frame's env
-        // slots. Collect them, then hand MMTk one root-processing work packet.
+        // prizm ignores the mutator's TLS: the VM registers itself globally, and
+        // `prizm_scan_roots` enumerates its register file and the live prefix of
+        // its value stack. Collect them, then hand MMTk one root work packet.
         let mut slots: Vec<PrizmSlot> = Vec::new();
         unsafe {
             prizm_scan_roots(&mut slots as *mut Vec<PrizmSlot> as *mut c_void, push_into_slot_vec);
@@ -73,7 +73,8 @@ impl Scanning<PrizmVM> for VMScanning {
     }
 
     fn prepare_for_roots_re_scanning() {
-        // prizm returns the same root set on every round (the frame doesn't
-        // change during a pause), so there is nothing to reset.
+        // prizm returns the same root set on every round (the mutator is parked,
+        // so its registers and stack don't change during a pause), so there is
+        // nothing to reset.
     }
 }

@@ -3,14 +3,15 @@
 //! This crate implements MMTk's `VMBinding` for prizm's object model and exposes
 //! a small C ABI (`mmtk_prizm_*`, see `api.rs`) that the Zig side calls. The plan
 //! is `MarkSweep` (non-moving, matching prizm's in-Zig collector oracle): MMTk
-//! bump/free-list allocates, and collects at stop-the-world pauses driven by the
-//! interpreter's safepoints.
+//! bump/free-list allocates, and collects at stop-the-world pauses it decides on
+//! itself, in the allocation slow path. prizm has no safepoint of its own; the
+//! mutator learns about a collection only by being parked in `block_for_gc`.
 //!
 //! The tracing hooks call *back* into Zig through three C functions the Zig side
 //! exports (`prizm_scan_roots`, `prizm_scan_object`, `prizm_object_size`) — the
-//! same VM contract the in-Zig collector uses (`forEachRoot`, `forEachReference`,
-//! `sizeOf`). MMTk's generic `SlotVisitor`/`RootsWorkFactory` are bridged across
-//! the C ABI with monomorphized trampolines (see `scanning.rs`).
+//! same VM contract the in-Zig collector uses (`VM.forEachRoot`,
+//! `forEachReference`, `sizeOf`). MMTk's generic `SlotVisitor`/`RootsWorkFactory`
+//! are bridged across the C ABI with monomorphized trampolines (`scanning.rs`).
 //!
 //! Object-model fit: prizm stores heap references *verbatim* (8-byte aligned, low
 //! bits clear) and keeps its GC mark/forwarding bits in MMTk side metadata, so the
@@ -76,8 +77,8 @@ pub(crate) fn global_mutator() -> &'static mut Mutator<PrizmVM> {
 
 // ---- stop-the-world handshake ----
 //
-// prizm's mutator triggers GC synchronously (at an interpreter safepoint, via
-// `handle_user_collection_request`, or in MMTk's alloc slow path). MMTk then
+// prizm's mutator triggers GC synchronously, either in MMTk's alloc slow path or
+// via an explicit `handle_user_collection_request`. MMTk then
 // calls `block_for_gc` on the mutator thread; the GC runs on a separate worker
 // thread and calls `resume_mutators` when done. These two rendezvous through a
 // monotonically increasing "completed collections" counter: the mutator records
@@ -113,8 +114,9 @@ pub(crate) fn signal_gc_done() {
 pub(crate) type PrizmVisitSlot = extern "C" fn(visit_ctx: *mut c_void, slot_addr: usize);
 
 extern "C" {
-    /// Enumerate the mutator's precise roots (the interpreter frame's live env
-    /// slots), calling `visit` with the address of each reference-holding slot.
+    /// Enumerate the mutator's precise roots (the VM's register file and the live
+    /// prefix of its value stack), calling `visit` with the address of each
+    /// reference-holding slot. Immediates are filtered out in Zig.
     pub(crate) fn prizm_scan_roots(visit_ctx: *mut c_void, visit: PrizmVisitSlot);
     /// Enumerate the reference slots held by the object at `object`, calling
     /// `visit` with each slot's address (immediates are filtered out in Zig).

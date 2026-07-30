@@ -24,8 +24,8 @@ extern fn mmtk_prizm_used_bytes() usize;
 /// working-set ceiling, not a total-allocation ceiling — a program that keeps
 /// little live can allocate far more than this over its lifetime. Kept modest
 /// (16 MiB) so an allocation-heavy test overruns it and exercises MMTk's
-/// native alloc-time collection trigger; still ample for the interpreter, which
-/// keeps very little live. A temporary constant until the heap size is
+/// native alloc-time collection trigger; still ample for the VM, which keeps
+/// very little live. A temporary constant until the heap size is
 /// configurable.
 pub const heap_size: usize = 16 * 1024 * 1024;
 

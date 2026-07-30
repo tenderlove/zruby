@@ -63,11 +63,7 @@ pub const VM = struct {
     /// The flatness is also why `eval` registers the VM once, around the outermost frame
     /// (`self.frame == null`) rather than per frame: one registration already covers
     /// every nested one.
-    pub fn forEachRoot(
-        self: *VM,
-        ctx: anytype,
-        comptime visit: fn (@TypeOf(ctx), *Value) void,
-    ) void {
+    pub fn forEachRoot(self: *VM, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *Value) void) void {
         for (&self.regs) |*slot| {
             if (slot.isHeapObject()) visit(ctx, slot);
         }
@@ -92,17 +88,6 @@ pub const VM = struct {
         const regs = &self.regs;
         if (outermost) regs[lir.ret] = .qnil;
 
-        // Publish the VM as the collector's root source, for as long as anything is
-        // executing. Only the outermost `eval` does it, for two reasons: `forEachRoot`
-        // is flat, so one registration already covers every nested frame; and the
-        // registry is a single module global, so a nested `eval` clearing it on the way
-        // out would leave the outer one unrooted for the rest of its run.
-        //
-        // Under MMTk this is what a collection inside `mmtk.alloc` scans, on its worker
-        // thread, at a moment nothing here chose. Under the Zig backend it is a no-op —
-        // `Gc.alloc` only arms `gc_requested` and nothing in `eval` acts on it, so that
-        // collector sees these roots only through a `collect(&heap, vm)` its caller
-        // makes. Registration is the interface either way.
         if (outermost) self.gc.register(self, &self.heap);
         defer if (outermost) self.gc.unregister();
 
@@ -197,6 +182,8 @@ pub const VM = struct {
                 const x: FrameOp = @bitCast(words[pc]);
                 base = sp;
                 if (sp + x.slots > self.stack.len) return error.StackOverflow;
+                // Fill the stack with undef
+                @memset(std.mem.sliceAsBytes(self.stack[sp..][0..x.slots]), Value.undef_fill_byte);
                 sp += x.slots;
                 pc += 1;
                 continue :vm opOf(words[pc]);
@@ -1182,6 +1169,76 @@ test "the root scan reports exactly the heap slots in the register file and the 
     try testing.expectEqual(@as(usize, 2), scan.visited);
     try testing.expectEqual(@as(usize, 0), scan.immediates);
     try testing.expectEqual(@as(usize, 0), scan.forbidden_hits);
+}
+
+test "a frame entered over a used stack region exposes none of the previous frame's slots" {
+    const mem = testing.allocator;
+
+    // Hand-encoded because the compiler emits one frame per `eval`, and the hazard needs
+    // two over the same addresses. A method table would produce this shape from Ruby; until
+    // then these words are the only way to reach it.
+    //
+    //   0  frame_setup slots=2
+    //   1  new_string r1, "left behind"
+    //   2  store slot0 <- r1
+    //   3  new_string r2, "also left behind"
+    //   4  store slot1 <- r2
+    //   5  frame_teardown slots=2      ; sp drops; the two slots keep their contents
+    //   6  frame_setup slots=2         ; and this frame reserves the same two addresses
+    //   7  load_const r0, 0
+    //   8  mov r1, r0                  ; drop the last register references, so the stale
+    //   9  mov r2, r0                  ; stack slots would be the only ones left
+    //  10  leave r0
+    var insns = [_]u64{
+        @bitCast(FrameOp{ .op = .frame_setup, .slots = 2 }),
+        @bitCast(Str{ .op = .new_string, .dst = 1, .str = 0 }),
+        @bitCast(Store{ .op = .store, .src = 1, .slot = 0 }),
+        @bitCast(Str{ .op = .new_string, .dst = 2, .str = 1 }),
+        @bitCast(Store{ .op = .store, .src = 2, .slot = 1 }),
+        @bitCast(FrameOp{ .op = .frame_teardown, .slots = 2 }),
+        @bitCast(FrameOp{ .op = .frame_setup, .slots = 2 }),
+        @bitCast(Const{ .op = .load_const, .dst = 0, .k = 0 }),
+        @bitCast(Mov{ .op = .mov, .dst = 1, .src = 0 }),
+        @bitCast(Mov{ .op = .mov, .dst = 2, .src = 0 }),
+        @bitCast(Leave{ .op = .leave, .src = 0 }),
+    };
+    var consts = [_]Value{Value.fromInt(0)};
+    var strings = [_][]const u8{ "left behind", "also left behind" };
+    const iseq: ISeq = .{
+        .name = "reused_frame",
+        .children = &.{},
+        .insns = &insns,
+        .consts = &consts,
+        .strings = &strings,
+    };
+
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.fromInt(0), try vm.eval(&iseq));
+
+    // The second `frame_setup` reserved slots 0 and 1 and the program never wrote them, so
+    // they read as the fill and not as the strings the first frame stored there.
+    try testing.expectEqual(Value.qundef, vm.stack[0]);
+    try testing.expectEqual(Value.qundef, vm.stack[1]);
+
+    // Which is what keeps the contract with the collector. `sp` here is what the second
+    // frame publishes from `new_string` or `call` — `stack[0..sp]` spans its reserved slots
+    // whether or not anything has stored to them yet, so anything left in them is a root.
+    // Without the clear those are two addresses the collector is told hold references, and
+    // a collection between the teardown and the setup would already have reclaimed both:
+    // not over-retention but a dangling root, traced from freed memory.
+    const Scan = struct {
+        visited: usize = 0,
+        fn visit(self: *@This(), _: *Value) void {
+            self.visited += 1;
+        }
+    };
+    @memset(std.mem.sliceAsBytes(&vm.regs), Value.undef_fill_byte);
+    vm.sp = 2;
+    var scan: Scan = .{};
+    vm.forEachRoot(&scan, Scan.visit);
+    try testing.expectEqual(@as(usize, 0), scan.visited);
 }
 
 test "a collection after eval keeps what the registers still hold and reclaims the rest" {

@@ -70,8 +70,9 @@ pub extern "C" fn mmtk_prizm_alloc(size: usize, align: usize) -> *mut u8 {
     addr.to_mut_ptr::<u8>()
 }
 
-/// Force a full collection now, blocking until it finishes. This is the hook
-/// behind the interpreter's safepoint-driven GC (`GC.start` / `GC.stress`).
+/// Force a full collection now, blocking until it finishes. Nothing in prizm
+/// calls this yet — MMTk collects on its own in the alloc slow path. This is the
+/// hook a `GC.start` / `GC.stress` would land on.
 #[no_mangle]
 pub extern "C" fn mmtk_prizm_gc() {
     memory_manager::handle_user_collection_request::<PrizmVM>(mmtk_instance(), mutator_tls());

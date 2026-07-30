@@ -10,7 +10,7 @@ pub struct VMCollection {}
 // Documentation: https://docs.mmtk.io/api/mmtk/vm/collection/trait.Collection.html
 //
 // prizm is single-mutator. A collection is always triggered synchronously by the
-// mutator (at an interpreter safepoint or in MMTk's alloc slow path), which then
+// mutator (in MMTk's alloc slow path, or by an explicit request), which then
 // parks in `block_for_gc`. The single GC worker thread runs the collection and
 // unparks the mutator via `resume_mutators`. See the handshake in `lib.rs`.
 impl Collection<PrizmVM> for VMCollection {
@@ -19,7 +19,7 @@ impl Collection<PrizmVM> for VMCollection {
         F: FnMut(&'static mut Mutator<PrizmVM>),
     {
         // The one mutator is already stopped (parked in `block_for_gc`). Hand it
-        // to MMTk so its stack — prizm's registered frame roots — can be scanned.
+        // to MMTk so its stack — prizm's registered VM roots — can be scanned.
         mutator_visitor(global_mutator());
     }
 

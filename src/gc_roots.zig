@@ -1,12 +1,19 @@
 //! The mutator side of the MMTk tracing contract: the three C functions the
 //! `mmtk-prizm` Rust staticlib calls back into during a collection
 //! (`prizm_scan_roots`, `prizm_scan_object`, `prizm_object_size`), plus the
-//! registry the interpreter uses to expose its live frame as the root set.
+//! registry the VM uses to expose its register file and value stack as the root
+//! set.
 //!
 //! Compiled and linked only under `-Dgc=mmtk` (nothing imports it otherwise, so
 //! its `export`s don't enter the default binary). These are the exact same VM
-//! hooks the in-Zig collector consumes — `forEachReference`, `sizeOf`, and the
-//! frame's `forEachRoot` — routed across the C ABI instead of called directly.
+//! hooks the in-Zig collector consumes — `forEachReference`, `sizeOf`, and
+//! `VM.forEachRoot` — routed across the C ABI instead of called directly.
+//!
+//! Every address that leaves this file holds a reference, because nothing on the
+//! MMTk side checks. `SimpleSlot::load` is `ObjectReference::from_raw_address`,
+//! which rejects only null and `debug_assert`s alignment; there is no VO bit and
+//! no heap-bounds test. So a fixnum handed over here is an `ObjectReference` at
+//! address 15. The filtering is `Value.isHeapObject`, on this side, always.
 
 const std = @import("std");
 const object = @import("object.zig");
@@ -19,14 +26,15 @@ pub const CVisit = *const fn (visit_ctx: *anyopaque, slot_addr: usize) callconv(
 
 /// Enumerates the mutator's precise roots, invoking `visit` for each. A plain
 /// (non-C) Zig fn pointer: it's called in-process by `prizm_scan_roots`, and the
-/// interpreter registers one that walks its live frame's env.
+/// VM registers one that walks its register file and the live prefix of its
+/// value stack.
 pub const RootWalker = *const fn (visit_ctx: *anyopaque, visit: CVisit) void;
 
 var root_walker: ?RootWalker = null;
 
-/// Register (or clear, with `null`) the current root source. The interpreter
-/// sets this on entry to `run` and clears it on exit, so a collection triggered
-/// while the interpreter is active scans the right frame.
+/// Register (or clear, with `null`) the current root source. `VM.eval` sets this
+/// on entry to the outermost frame and clears it on the way out, so a collection
+/// triggered while anything is executing scans the VM.
 pub fn setRootWalker(w: ?RootWalker) void {
     root_walker = w;
 }
@@ -46,8 +54,8 @@ pub fn setTempRootSource(h: ?*object.Heap) void {
 
 /// Enumerate the mutator's root slots. Called by MMTk's
 /// `scan_roots_in_mutator_thread` on the GC worker thread while the mutator is
-/// parked. If no frame is registered (e.g. a GC forced with no interpreter
-/// running), there are simply no roots and everything is reclaimable.
+/// parked. If no root source is registered (e.g. a GC forced with nothing
+/// executing), there are simply no roots and everything is reclaimable.
 export fn prizm_scan_roots(visit_ctx: *anyopaque, visit: CVisit) callconv(.c) void {
     if (root_walker) |w| w(visit_ctx, visit);
     // Temp roots are a second, equally-precise root source: the address of each

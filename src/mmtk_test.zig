@@ -81,9 +81,9 @@ test "a temp root keeps an otherwise-unreachable object alive across alloc-time 
     heap.pushTempRoot(&slot);
     defer heap.popTempRoot();
 
-    // Expose the heap's temp roots to the collector (the interpreter's `run`
-    // does this for a real run; here we do it directly), and register an *empty*
-    // frame-root set so the temp root is the ONLY thing keeping `pinned` alive.
+    // Expose the heap's temp roots to the collector (`Gc.register` does this for a
+    // real run, from `VM.eval`; here we do it directly), and register an *empty*
+    // walker so the temp root is the ONLY thing keeping `pinned` alive.
     gc_roots.setTempRootSource(&heap);
     defer gc_roots.setTempRootSource(null);
     root_slots = &.{};
