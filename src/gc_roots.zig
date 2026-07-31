@@ -39,15 +39,30 @@ pub fn setRootWalker(w: ?RootWalker) void {
     root_walker = w;
 }
 
-var temp_root_heap: ?*object.Heap = null;
+var heap_root_source: ?*object.Heap = null;
 
-/// Register (or clear, with `null`) the heap whose temp-root handle scope
-/// (`Heap.temp_roots`) should be scanned as roots, alongside the frame walker.
-/// The mutator pins freshly-allocated intermediates there across a nested
-/// allocation (see `Heap.pushTempRoot`); a GC triggered inside that allocation
-/// must treat them as live, or it would reclaim a half-constructed object.
-pub fn setTempRootSource(h: ?*object.Heap) void {
-    temp_root_heap = h;
+/// Register (or clear, with `null`) the heap whose own roots should be scanned,
+/// alongside the VM walker. Two sources live on a `Heap`:
+///
+///   * the temp-root handle scope (`Heap.temp_roots`) — freshly-allocated
+///     intermediates pinned across a nested allocation (see `Heap.pushTempRoot`).
+///     A GC triggered inside that allocation must treat them as live, or it would
+///     reclaim a half-constructed object.
+///   * the permanent roots (`Heap.classes`) — the bootstrap class graph.
+///
+/// **Its lifetime is the heap's, not an `eval`'s**, which is why this is separate
+/// from `setRootWalker`. `Heap.bootstrap` registers and `Heap.deinit` clears, so a
+/// collection with nothing executing still finds the classes — and so the class
+/// cells are rooted incrementally *during* bootstrap, where each allocation can
+/// collect and the ones already made are reachable from nothing else.
+pub fn setHeapRootSource(h: ?*object.Heap) void {
+    heap_root_source = h;
+}
+
+/// Clear the registration, but only if `h` is the heap that holds it — so a heap
+/// going away cannot silently unroot a different one that registered after it.
+pub fn clearHeapRootSource(h: *object.Heap) void {
+    if (heap_root_source == h) heap_root_source = null;
 }
 
 // ---- C ABI exported to the Rust binding (resolved at final link) ----
@@ -60,9 +75,18 @@ export fn prizm_scan_roots(visit_ctx: *anyopaque, visit: CVisit) callconv(.c) vo
     if (root_walker) |w| w(visit_ctx, visit);
     // Temp roots are a second, equally-precise root source: the address of each
     // pinned slot, handed to MMTk exactly like a frame slot.
-    if (temp_root_heap) |h| {
+    if (heap_root_source) |h| {
         for (h.temp_roots[0..h.temp_root_len]) |slot| {
             visit(visit_ctx, @intFromPtr(slot));
+        }
+        // The heap's permanent roots — the bootstrap class graph. These outlive
+        // `root_walker`, which the VM installs for the extent of an `eval` and
+        // clears on the way out; a class has to survive a collection that happens
+        // outside that window. `&entry` because the slot MMTk may rewrite is the
+        // array element itself, and `isHeapObject` because every address handed
+        // across this boundary is filtered on the Zig side.
+        for (h.classes[0..h.class_count]) |*entry| {
+            if (entry.isHeapObject()) visit(visit_ctx, @intFromPtr(entry));
         }
     }
 }

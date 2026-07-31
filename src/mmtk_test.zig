@@ -4,11 +4,13 @@
 //!
 //! What is specific to this backend is *when* a collection happens: MMTk collects
 //! **at allocation**, on its own, with no forced GC and nothing in the VM asking.
-//! These tests are the three things that follow from that — garbage is reclaimed
-//! mid-run rather than accumulating; the temp-root handle scope keeps a
-//! mid-construction object alive across one of those collections; and the root set
-//! `VM.eval` registers is discoverable for the whole time an ISeq is executing,
-//! which is the only reason a value living in a register survives.
+//! These tests are the things that follow from that — garbage is reclaimed mid-run
+//! rather than accumulating; the temp-root handle scope keeps a mid-construction
+//! object alive across one of those collections; and the root set `VM.eval` registers
+//! is discoverable for the whole time an ISeq is executing, which is the only reason a
+//! value living in a register survives; and the heap's *permanent* roots outlast all of
+//! that, since the bootstrap class graph is in no register and on no stack, so its
+//! survival is `prizm_scan_roots`'s doing and nothing else's.
 
 const std = @import("std");
 const object = @import("object.zig");
@@ -36,6 +38,7 @@ test "MMTk collects at allocation, reclaiming garbage without a forced GC" {
     defer gc.deinit();
     var heap = Heap.init(&gc);
     defer heap.deinit();
+    try heap.bootstrap();
 
     // One object we keep reachable for the whole run...
     const keep = try heap.newString("survivor");
@@ -72,6 +75,7 @@ test "a temp root keeps an otherwise-unreachable object alive across alloc-time 
     defer gc.deinit();
     var heap = Heap.init(&gc);
     defer heap.deinit();
+    try heap.bootstrap();
 
     // An object reachable from NO frame root — only from the temp-root scope.
     // This is exactly `newArray`'s situation: a freshly-allocated cell held in a
@@ -84,8 +88,8 @@ test "a temp root keeps an otherwise-unreachable object alive across alloc-time 
     // Expose the heap's temp roots to the collector (`Gc.register` does this for a
     // real run, from `VM.eval`; here we do it directly), and register an *empty*
     // walker so the temp root is the ONLY thing keeping `pinned` alive.
-    gc_roots.setTempRootSource(&heap);
-    defer gc_roots.setTempRootSource(null);
+    gc_roots.setHeapRootSource(&heap);
+    defer gc_roots.setHeapRootSource(null);
     root_slots = &.{};
     gc_roots.setRootWalker(rootWalk);
     defer gc_roots.setRootWalker(null);
@@ -129,9 +133,59 @@ test "the VM's registered roots keep a live register value across alloc-time GCs
 
     // The survivor was reachable *only* through the VM's own root set — the register
     // file and value stack `VM.forEachRoot` walks, published by `eval`'s
-    // `gc.register(self, &self.heap)`. Remove that registration and the collector
-    // sees no roots at all, sweeps the string mid-loop, and hands its cell to a
-    // filler, clobbering the bytes checked here.
+    // `gc.register(self)`. Remove that registration and the collector sees no roots
+    // at all, sweeps the string mid-loop, and hands its cell to a filler, clobbering
+    // the bytes checked here.
     const survivor = fixtures.AllocLoop.survivor;
     try std.testing.expectEqualStrings(survivor, object.cast(object.RString, result).slice());
+}
+
+test "the heap's permanent roots keep the bootstrap classes alive across alloc-time GCs" {
+    var gc = Gc.init(std.testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+    try heap.bootstrap();
+
+    // No mutator roots whatsoever: an empty walker, and nothing in the temp-root
+    // scope. The class graph's only tie to the collector is `Heap.classes`, which
+    // `bootstrap` published via `Gc.registerHeap` — and unlike the walker above, that
+    // registration lasts the heap's whole life rather than one `eval`.
+    root_slots = &.{};
+    gc_roots.setRootWalker(rootWalk);
+    defer gc_roots.setRootWalker(null);
+
+    // Churn cells that are an *exact* fit for an `RClass`, so a swept class cell gets
+    // handed straight back out and overwritten. MarkSweep's free lists are
+    // size-segregated: a filler of any other length leaves a reclaimed class cell
+    // sitting untouched, and then every assertion below passes whether the classes
+    // were rooted or not. Derived from the two sizes rather than written as a literal
+    // so that growing `RClass` re-derives the fit instead of silently losing it.
+    const filler_len = @sizeOf(object.RClass) - @sizeOf(object.RString);
+    comptime std.debug.assert(object.RString.cellSize(filler_len) == @sizeOf(object.RClass));
+    var filler: [filler_len]u8 = undefined;
+    @memset(&filler, 'x');
+    const count = (mmtk.heap_size / @sizeOf(object.RClass)) * 4; // ~4x the heap, in garbage
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        _ = try heap.newString(&filler);
+    }
+
+    // The cells are intact...
+    try std.testing.expectEqualStrings(
+        "Class",
+        object.cast(object.RClass, heap.classValue(.class)).name,
+    );
+    try std.testing.expectEqualStrings(
+        "String",
+        object.cast(object.RClass, heap.classValue(.string)).name,
+    );
+    // ...and still a coherent graph rather than merely unrecycled memory: the class of
+    // a class is `Class`, and `String`'s superclass is `Object`. Those are references
+    // the collector had to trace to get here — and, under a moving plan, rewrite.
+    try std.testing.expectEqual(heap.classValue(.class), heap.classOf(heap.classValue(.integer)));
+    try std.testing.expectEqual(
+        heap.classValue(.object),
+        object.cast(object.RClass, heap.classValue(.string)).super,
+    );
 }

@@ -2,59 +2,70 @@ const std = @import("std");
 const Value = @import("value.zig").Value;
 const build_options = @import("build_options");
 
-/// Which collector owns runtime memory. `.zig` (default) is the in-tree
-/// mark-sweep collector; `.mmtk` routes allocation through MMTk. Resolved at
-/// comptime so the unused backend costs nothing.
 const backend = build_options.gc_backend;
 
-/// The collector that owns runtime memory, selected at comptime. `Heap` holds a
-/// `*Gc` and asks it for cells (`allocCell` → `gc.alloc`); the collector owns
-/// the sweep list and reclaims them. Importing the type here (rather than
-/// switching on `backend` at each allocation) is what makes allocation
-/// backend-agnostic. Re-exported as `object.Gc` so the VM and the tests name one
-/// definition rather than switching on `backend` themselves.
 pub const Gc = if (backend == .zig)
     @import("gc.zig").Gc
 else
     @import("mmtk_gc.zig").Gc;
 
-/// Identifies a heap object's layout. Today this is a small tag; it will grow
-/// into a `*Class` pointer (carrying the method table and instance shape) once
-/// the class model exists. It lives in the object header so the collector can
-/// size and scan any object given only its address.
-pub const ObjectType = enum(u8) {
+pub const Layout = enum(u8) {
     string,
     array,
     array_buffer,
-    // bignum, object, class, hash, ... (later)
+    class,
+    // bignum, object, hash, ... (later)
 };
 
-/// The common prefix of every heap object: one word, 8-byte aligned, so a
-/// `Value` heap pointer (tag `000`) points straight at it.
+pub const ClassId = enum(u32) {
+    // In `Heap.bootstrap`'s creation order. `Layout.class` objects, one heap cell
+    // each, reachable by this id for the life of the heap.
+    basic_object,
+    object,
+    module,
+    class,
+    string,
+    array,
+    integer,
+    nil_class,
+    true_class,
+    false_class,
+
+    /// The size of `Heap.classes`.
+    pub const count: usize = @intFromEnum(ClassId.false_class) + 1;
+};
+
+/// The common prefix of every heap object: two words, 8-byte aligned, so a
+/// `Value` heap pointer (tag `000`) points straight at it. Same shape as CRuby's
+/// `RBasic { VALUE flags; VALUE klass; }`, and for the same reason — the two
+/// fields answer to two different consumers.
 ///
 /// Note what is deliberately *not* here: MMTk's own GC metadata (mark bit, and
 /// a forwarding word for moving plans). We let MMTk keep those in **side
 /// metadata**, so this header stays pure VM state and we never have to reserve
-/// bits for the collector. `flags` is reserved for VM-level bits (frozen, etc.).
-pub const ObjectHeader = packed struct(u64) {
-    type: ObjectType,
-    flags: u8 = 0,
-    _reserved: u48 = 0,
+/// bits for the collector.
+pub const ObjectHeader = extern struct {
+    /// Everything that fits in a word and is not a reference.
+    bits: Bits,
+
+    class: Value = Value.absent,
+
+    /// The word that is not a reference: what the collector reads, plus room for
+    /// what Ruby will need.
+    pub const Bits = packed struct(u64) {
+        layout: Layout,
+        flags: u8 = 0,
+        /// Where a shape id goes once objects have instance variables — 32 of
+        /// these 48 bits, if a narrowed field-tree index fits (CRuby spends 19 of
+        /// its 32 shape-id bits on the tree proper; the rest are capacity and
+        /// flags). The likelier answer is that the ivar-bearing layout carries its
+        /// own shape word instead: `RString`/`RArray`/`ArrayBuffer` will never
+        /// have a shape, and CRuby only pays for one on every object because on
+        /// 64-bit it is free in the unused upper half of `flags`.
+        _reserved: u48 = 0,
+    };
 };
 
-/// A String object. The character bytes are stored **inline**, immediately
-/// after this header, in the same heap cell — so a string is a single
-/// variable-length object: the cell is `@sizeOf(RString) + len` bytes. This is
-/// what MMTk is built for: the collector copies/reclaims the chars along with
-/// the cell (no separate buffer, no finalizer to free one), and it learns the
-/// size from `sizeOf` (its `ObjectModel::get_current_size`).
-///
-/// Zig has no flexible-array member, so the trailing bytes are addressed by
-/// offset from the object rather than a struct field.
-///
-/// (Mutable/growable strings that outgrow their cell will spill to a separate
-/// GC-managed buffer object later — CRuby's embed-then-heap split. `len`-only
-/// for now keeps immutable literals simple.)
 pub const RString = struct {
     header: ObjectHeader,
     len: usize,
@@ -71,13 +82,6 @@ pub const RString = struct {
     }
 };
 
-/// An Array object: a small, fixed-size *handle* whose only field is a
-/// reference to its element storage. Splitting the elements into a separate
-/// `ArrayBuffer` (CRuby's `RArray` / `RARRAY_PTR` split) means the array's
-/// address — its identity — never changes, even when growth forces the elements
-/// into a larger buffer. Every `Value` aliasing the array keeps working; only
-/// the `buf` field is repointed. The buffer is itself a GC-managed cell, so
-/// there is no off-heap allocation to free and no finalizer.
 pub const RArray = struct {
     header: ObjectHeader,
     /// Heap reference to this array's `ArrayBuffer`.
@@ -100,11 +104,6 @@ pub const RArray = struct {
     }
 };
 
-/// The element storage for an Array: a variable-length cell holding `Value`
-/// slots inline, exactly like `RString` holds chars inline — but its payload is
-/// *references*, so unlike a string the collector must **scan** it (see
-/// `forEachReference`). It is fully self-describing (`len`/`cap` live here), so
-/// it can be sized and traced on its own, with no help from the owning array.
 pub const ArrayBuffer = struct {
     header: ObjectHeader,
     len: usize,
@@ -134,6 +133,14 @@ pub const ArrayBuffer = struct {
     }
 };
 
+/// A Class object. Fixed-size; its one reference beyond the header is `super`.
+/// The method table and the constant table will each add another.
+pub const RClass = struct {
+    header: ObjectHeader,
+    super: Value = Value.absent,
+    name: []const u8,
+};
+
 pub const Heap = struct {
     pub const temp_root_cap: usize = 8;
 
@@ -144,8 +151,135 @@ pub const Heap = struct {
     temp_roots: [temp_root_cap]*Value = undefined,
     temp_root_len: usize = 0,
 
+    /// The classes the runtime has to be able to name: the bootstrap graph, one
+    /// heap cell each, indexed by `ClassId`. Also the heap's **permanent root set**
+    /// — the only classes that are permanently rooted, because these ten are the
+    /// only ones the runtime itself holds. A user-defined or anonymous class never
+    /// appears here; it is kept alive by its instances and its constant, and is
+    /// collected when those go.
+    ///
+    /// Permanent because these are rooted for the life of the heap rather than for
+    /// the extent of an `eval`. The VM's own root walker is installed by `VM.eval`
+    /// and cleared on the way out (`gc_roots.setRootWalker`), so a collection
+    /// forced with nothing executing sees no VM roots at all — and `Integer` has to
+    /// survive that. This is the first root source that is not the VM, and the
+    /// reason it cannot be.
+    ///
+    /// Empty until `bootstrap` runs; `class_count` is how much of it is live, so a
+    /// heap mid-bootstrap roots exactly the cells it has made so far.
+    classes: [ClassId.count]Value = undefined,
+    class_count: usize = 0,
+
     pub fn init(gc: *Gc) Heap {
         return .{ .gc = gc };
+    }
+
+    /// Create the bootstrap class graph. A second phase rather than part of `init`
+    /// for two reasons: it allocates, so it can fail, and it needs a settled
+    /// `*Heap` to register as a root source — `init` returns by value, so `&self`
+    /// inside it is a temporary. CRuby splits it the same way, and for the same
+    /// reason `rb_call_inits` exists at all.
+    ///
+    /// **Must be called before any other allocation**, since every object's header
+    /// names its class and `String` has to exist before the first string does.
+    /// `newString`/`newArray` assert it.
+    ///
+    /// Two passes, mirroring `Init_class_hierarchy` (`class.c:1328`). Every cell is
+    /// created *classless* — `class = .absent`, CRuby's `klass == 0` — because
+    /// `Class` does not exist yet while the first cells are being allocated; the
+    /// second pass points every one of them at it. That this is safe at all is the
+    /// payoff of keeping `Layout` out of the class: `sizeOf` and `forEachReference`
+    /// work on a cell that has no class, which is exactly the window pass 1 runs in.
+    ///
+    /// CRuby needs five `RBASIC_SET_CLASS` calls for the same job.
+    pub fn bootstrap(self: *Heap) !void {
+        std.debug.assert(self.class_count == 0);
+
+        // Before the first allocation, not after: each `bootClass` below can
+        // collect, and a class cell already made is reachable from nothing but
+        // this table. `class_count` grows with the table, so a collection part-way
+        // through roots exactly what exists.
+        self.gc.registerHeap(self);
+
+        // Pass 1: allocate, classless. A superclass's *cell* is read here, so each
+        // one must already exist — hence the order, which is `Init_class_hierarchy`'s.
+        try self.bootClass(.basic_object, null, "BasicObject");
+        try self.bootClass(.object, .basic_object, "Object");
+        try self.bootClass(.module, .object, "Module");
+        try self.bootClass(.class, .module, "Class");
+        try self.bootClass(.string, .object, "String");
+        try self.bootClass(.array, .object, "Array");
+        try self.bootClass(.integer, .object, "Integer");
+        try self.bootClass(.nil_class, .object, "NilClass");
+        try self.bootClass(.true_class, .object, "TrueClass");
+        try self.bootClass(.false_class, .object, "FalseClass");
+        std.debug.assert(self.class_count == ClassId.count);
+
+        // Pass 2: every class is an instance of `Class`, `Class` included — the
+        // knot, `Class.class == Class`.
+        const class_class = self.classes[@intFromEnum(ClassId.class)];
+        for (&self.classes) |*entry| {
+            self.writeRef(entry.*, &headerOf(entry.*).class, class_class);
+        }
+
+        // Nothing left classless. CRuby maintains this invariant by hand across its
+        // five `RBASIC_SET_CLASS` calls; here it is one assertion.
+        for (self.classes) |cls| {
+            std.debug.assert(headerOf(cls).class.raw() == class_class.raw());
+        }
+    }
+
+    /// Allocate one class cell for `id` and record it in the table. Classless on
+    /// purpose — see `bootstrap`. `super` is `null` only for `BasicObject`.
+    fn bootClass(self: *Heap, id: ClassId, super: ?ClassId, name: []const u8) !void {
+        std.debug.assert(self.class_count == @intFromEnum(id));
+        const words = try self.allocCell(@sizeOf(RClass));
+        const cls: *RClass = @ptrCast(words.ptr);
+        cls.* = .{
+            .header = .{ .bits = .{ .layout = .class } },
+            .super = if (super) |s| self.classValue(s) else Value.absent,
+            .name = name,
+        };
+        self.classes[@intFromEnum(id)] = Value.fromHeapPtr(cls);
+        self.class_count += 1;
+    }
+
+    /// The class object named by `id`. Only valid once `bootstrap` has created it.
+    pub fn classValue(self: *const Heap, id: ClassId) Value {
+        std.debug.assert(@intFromEnum(id) < self.class_count);
+        return self.classes[@intFromEnum(id)];
+    }
+
+    /// The class of any `Value` — CRuby's `rb_class_of`
+    /// (`include/ruby/internal/globals.h:174`), and the same shape: a tag switch
+    /// that reaches the header only for heap objects. Everything else has a class
+    /// fixed at bootstrap, because an immediate has nowhere to store one — which is
+    /// the entire reason `ClassId` and `classes` exist.
+    pub fn classOf(self: *const Heap, v: Value) Value {
+        // Fixnums first: the one case that is a bit pattern rather than a distinct
+        // word, and the common one.
+        if (v.isFixnum()) return self.classValue(.integer);
+        if (v.isHeapObject()) {
+            const cls = headerOf(v).class;
+            // Only `ArrayBuffer` and a mid-bootstrap class cell are classless, and
+            // neither is reachable from Ruby.
+            std.debug.assert(cls.isHeapObject());
+            return cls;
+        }
+
+        return switch (v) {
+            .qnil => self.classValue(.nil_class),
+            .qtrue => self.classValue(.true_class),
+            .qfalse => self.classValue(.false_class),
+            // `qundef` is not a Ruby object: it is the frame fill, and asking for
+            // its class is a bug in the caller, not a case to answer.
+            .qundef => unreachable,
+            // What is left is the `absent` zero and the flonum (`010`) and Symbol
+            // (`110`) tags `value.zig` reserves but nothing constructs yet. Those
+            // two become `Float` and `Symbol` when they are built; `absent` never
+            // had a class to report.
+            _ => unreachable,
+        };
     }
 
     /// Pin `slot` as a root for the duration of the enclosing allocation(s) —
@@ -164,11 +298,12 @@ pub const Heap = struct {
     }
 
     /// Teardown. The `Gc` owns every object cell and frees them in its own
-    /// `deinit`, so the heap itself owns nothing to release here (the temp-root
-    /// scope is inline). A method is kept for symmetry and so a future off-GC
-    /// field on `Heap` has a home to be freed from.
+    /// `deinit`, and both root sets are inline (`temp_roots`, `classes`), so there
+    /// is no memory to release here — only a registration to withdraw.
     pub fn deinit(self: *Heap) void {
-        _ = self;
+        // Paired with the `registerHeap` in `bootstrap`. Identity-checked on the
+        // way out, so a heap going away cannot unroot one that registered after it.
+        self.gc.unregisterHeap(self);
     }
 
     /// Allocate one raw object cell of `size` bytes from the collector — the
@@ -197,16 +332,39 @@ pub const Heap = struct {
     }
 
     pub fn newString(self: *Heap, bytes: []const u8) !Value {
+        std.debug.assert(self.class_count == ClassId.count); // `bootstrap` first
         // One cell holds the whole string: header + inline chars.
         const words = try self.allocCell(RString.cellSize(bytes.len));
         const obj: *RString = @ptrCast(words.ptr);
-        obj.* = .{ .header = .{ .type = .string }, .len = bytes.len };
+        obj.* = .{
+            .header = .{ .bits = .{ .layout = .string }, .class = self.classValue(.string) },
+            .len = bytes.len,
+        };
         const dst: [*]u8 = @ptrFromInt(@intFromPtr(obj) + @sizeOf(RString));
         @memcpy(dst[0..bytes.len], bytes);
         return Value.fromHeapPtr(obj);
     }
 
+    /// Create a class. The runtime path behind `Class.new` and `class Foo; end`, and
+    /// unlike `bootClass` it makes an ordinary object: rooted by whoever holds it,
+    /// collected when nobody does. `name` is `""` for an anonymous class.
+    ///
+    /// Nothing registers it anywhere. That is the point — a class the runtime does
+    /// not have to be able to name is a class the runtime does not have to keep.
+    pub fn newClass(self: *Heap, name: []const u8, super: Value) !Value {
+        std.debug.assert(self.class_count == ClassId.count); // `bootstrap` first
+        const words = try self.allocCell(@sizeOf(RClass));
+        const cls: *RClass = @ptrCast(words.ptr);
+        cls.* = .{
+            .header = .{ .bits = .{ .layout = .class }, .class = self.classValue(.class) },
+            .super = super,
+            .name = name,
+        };
+        return Value.fromHeapPtr(cls);
+    }
+
     pub fn newArray(self: *Heap, cap: usize) !Value {
+        std.debug.assert(self.class_count == ClassId.count); // `bootstrap` first
         // Two GC-managed cells: the element buffer and the array handle that
         // points at it. Allocate the buffer first — if the handle's cell then
         // fails, the buffer is a valid standalone garbage cell (reclaimed on the
@@ -214,7 +372,11 @@ pub const Heap = struct {
         // could trip over.
         const buf_words = try self.allocCell(ArrayBuffer.cellSize(cap));
         const buf: *ArrayBuffer = @ptrCast(buf_words.ptr);
-        buf.* = .{ .header = .{ .type = .array_buffer }, .len = 0, .cap = cap };
+        // Classless (`class` defaults to `absent`, CRuby's `klass == 0`): a buffer
+        // is an implementation detail of the array holding it, not a Ruby object.
+        // Nothing in Ruby can name one, and `classOf` on one is a bug rather than a
+        // question with an answer.
+        buf.* = .{ .header = .{ .bits = .{ .layout = .array_buffer } }, .len = 0, .cap = cap };
 
         var buf_val = Value.fromHeapPtr(buf);
         self.pushTempRoot(&buf_val); // Temp root so we can allocate
@@ -222,7 +384,7 @@ pub const Heap = struct {
 
         const arr_words = try self.allocCell(@sizeOf(RArray));
         const arr: *RArray = @ptrCast(arr_words.ptr);
-        arr.header = .{ .type = .array };
+        arr.header = .{ .bits = .{ .layout = .array }, .class = self.classValue(.array) };
         self.writeRef(Value.fromHeapPtr(arr), &arr.buf, buf_val);
         return Value.fromHeapPtr(arr);
     }
@@ -245,7 +407,7 @@ pub inline fn headerOf(v: Value) *ObjectHeader {
 /// `ObjectModel::get_current_size`, used to sweep/copy. Only the cell counts;
 /// the off-heap `bytes`/`items` buffers are separate allocations today.
 pub fn sizeOf(v: Value) usize {
-    return switch (headerOf(v).type) {
+    return switch (headerOf(v).bits.layout) {
         // Variable-length: header + inline chars/slots. This is why
         // `get_current_size` exists — the size isn't a compile-time constant.
         .string => RString.cellSize(cast(RString, v).len),
@@ -253,6 +415,10 @@ pub fn sizeOf(v: Value) usize {
         // The array handle is a fixed two-word cell; its elements live in the
         // separately-sized buffer above.
         .array => @sizeOf(RArray),
+        // Note that this reads only `bits.layout`, never `class`: a classless cell
+        // (mid-bootstrap, or an `ArrayBuffer`) sizes correctly, and no moving plan
+        // can hand us a stale class here because we never look.
+        .class => @sizeOf(RClass),
     };
 }
 
@@ -265,8 +431,18 @@ pub fn forEachReference(
     ctx: anytype,
     comptime visit: fn (@TypeOf(ctx), *Value) void,
 ) void {
-    switch (headerOf(v).type) {
+    const header = headerOf(v);
+    if (header.class.isHeapObject()) visit(ctx, &header.class);
+
+    switch (header.bits.layout) {
         .string => {}, // raw bytes — nothing to trace
+        // A class's own reference is its superclass, so an ancestor outlives every
+        // descendant. Its name is a static string, not an object. The method table
+        // and the constant table will each add a slot here.
+        .class => {
+            const cls = cast(RClass, v);
+            if (cls.super.isHeapObject()) visit(ctx, &cls.super);
+        },
         .array => {
             // The single reference an array holds is its buffer. The elements
             // live in — and are scanned by — that buffer, reached when the
@@ -294,8 +470,8 @@ pub fn forEachReference(
 /// the exhaustive switch also forces this decision for each new type.
 pub fn finalize(v: Value, backing: std.mem.Allocator) void {
     _ = backing;
-    switch (headerOf(v).type) {
-        .string, .array, .array_buffer => {},
+    switch (headerOf(v).bits.layout) {
+        .string, .array, .array_buffer, .class => {},
     }
 }
 
@@ -306,13 +482,119 @@ test "a string is a heap object the header can identify and size" {
     defer gc.deinit();
     var heap = Heap.init(&gc);
     defer heap.deinit();
+    try heap.bootstrap();
 
     const v = try heap.newString("hello");
     try testing.expect(v.isHeapObject());
-    try testing.expectEqual(ObjectType.string, headerOf(v).type);
+    try testing.expectEqual(Layout.string, headerOf(v).bits.layout);
     try testing.expectEqual(RString.cellSize("hello".len), sizeOf(v));
+    // Layout and class are separate fields that happen to agree for a direct
+    // instance of `String`. A subclass is where they part; see the test below.
+    try testing.expectEqual(heap.classValue(.string), headerOf(v).class);
 
     try testing.expectEqualStrings("hello", cast(RString, v).slice());
+}
+
+test "the bootstrap graph, including the knot Class.class == Class" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+    try heap.bootstrap();
+
+    // Every class is an instance of `Class` — `Class` included. That last one is the
+    // knot `Init_class_hierarchy` has to tie with a second pass, because the object
+    // that has to be its own class does not exist while it is being made.
+    try testing.expectEqual(heap.classValue(.class), heap.classOf(heap.classValue(.class)));
+    // Nothing was left classless when pass 2 finished, which is the invariant CRuby
+    // maintains by hand across five `RBASIC_SET_CLASS` calls.
+    for (heap.classes) |cls| {
+        try testing.expectEqual(heap.classValue(.class), heap.classOf(cls));
+        try testing.expectEqual(Layout.class, headerOf(cls).bits.layout);
+    }
+
+    // The ancestry. `Class < Module < Object < BasicObject`, and `BasicObject` is
+    // where it stops — the only class with no superclass at all.
+    const super = struct {
+        fn of(h: *const Heap, id: ClassId) Value {
+            return cast(RClass, h.classValue(id)).super;
+        }
+    }.of;
+    try testing.expectEqual(Value.absent, super(&heap, .basic_object));
+    try testing.expectEqual(heap.classValue(.basic_object), super(&heap, .object));
+    try testing.expectEqual(heap.classValue(.object), super(&heap, .module));
+    try testing.expectEqual(heap.classValue(.module), super(&heap, .class));
+    for ([_]ClassId{ .string, .array, .integer, .nil_class, .true_class, .false_class }) |id| {
+        try testing.expectEqual(heap.classValue(.object), super(&heap, id));
+    }
+}
+
+test "classOf answers for every kind of Value, immediates included" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+    try heap.bootstrap();
+
+    // A switch rather than a list of asserts, so a class added to `ClassId` is a
+    // compile error here until someone decides what `Value` reaches it. The
+    // bootstrap classes that are not the class of any *immediate* are the ones whose
+    // instances have a header to read, and `.class` covers the class objects.
+    for (std.enums.values(ClassId)) |id| {
+        const v: Value = switch (id) {
+            .integer => Value.fromInt(-7),
+            .nil_class => .qnil,
+            .true_class => .qtrue,
+            .false_class => .qfalse,
+            .string => try heap.newString("x"),
+            .array => try heap.newArray(1),
+            // Not the class of anything an expression can produce yet: `Object.new`,
+            // `Module.new` and instances of `BasicObject` need an allocator per class,
+            // which arrives with `class Foo; end`. A class object stands in, and its
+            // class is `Class` — checked in the bootstrap-graph test above.
+            .basic_object, .object, .module, .class => continue,
+        };
+        try testing.expectEqual(heap.classValue(id), heap.classOf(v));
+    }
+
+    // Fixnum classification is a bit-pattern test, not a word comparison, so check
+    // more than one — including the boundaries, where a shifted sign bit would show.
+    for ([_]i64{ 0, 1, -1, Value.FIXNUM_MAX, Value.FIXNUM_MIN }) |i| {
+        try testing.expectEqual(heap.classValue(.integer), heap.classOf(Value.fromInt(i)));
+    }
+}
+
+test "layout and class are independent: a String subclass still sizes and scans as a string" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+    try heap.bootstrap();
+
+    // The shape `class MyString < String` produces, hand-built because nothing
+    // compiles a class definition yet: `layout = .string`, but a class of its own.
+    // This is the case the design exists for — the collector must answer from
+    // `bits.layout` alone and never consult `class`.
+    const v = try heap.newString("hello");
+    const my_string = try heap.newClass("MyString", heap.classValue(.string));
+    headerOf(v).class = my_string;
+
+    try testing.expectEqual(RString.cellSize("hello".len), sizeOf(v));
+    try testing.expectEqualStrings("hello", cast(RString, v).slice());
+    try testing.expectEqual(my_string, heap.classOf(v));
+    try testing.expectEqual(heap.classValue(.string), cast(RClass, my_string).super);
+
+    // The one reference a string has is its class, and it is the subclass now — so
+    // an anonymous class stays alive through its instances. That is the whole
+    // reason this is a reference and not an index into a class table.
+    var seen: ?Value = null;
+    forEachReference(v, &seen, struct {
+        fn f(s: *?Value, slot: *Value) void {
+            testing.expect(s.* == null) catch unreachable; // exactly one
+            s.* = slot.*;
+        }
+    }.f);
+    try testing.expectEqual(my_string, seen.?);
 }
 
 test "string chars are inline: cell size grows with length" {
@@ -320,6 +602,7 @@ test "string chars are inline: cell size grows with length" {
     defer gc.deinit();
     var heap = Heap.init(&gc);
     defer heap.deinit();
+    try heap.bootstrap();
 
     const short = try heap.newString("hi");
     const long = try heap.newString("a considerably longer string");
@@ -332,20 +615,24 @@ test "string chars are inline: cell size grows with length" {
     try testing.expectEqualStrings("hi", at_offset[0..s.len]);
 }
 
-test "strings report no references to trace" {
+test "a string's only reference is its class" {
     var gc = Gc.init(testing.allocator);
     defer gc.deinit();
     var heap = Heap.init(&gc);
     defer heap.deinit();
+    try heap.bootstrap();
 
-    const v = try heap.newString("no refs here");
+    // The chars are raw bytes, so a string holds nothing of its own to trace — but
+    // every object references its class, and that slot is reported before the
+    // per-layout switch is even reached.
+    const v = try heap.newString("no refs of its own");
     var count: usize = 0;
     forEachReference(v, &count, struct {
         fn f(c: *usize, _: *Value) void {
             c.* += 1;
         }
     }.f);
-    try testing.expectEqual(0, count);
+    try testing.expectEqual(1, count);
 }
 
 test "an array points at its buffer; the buffer holds the elements" {
@@ -353,6 +640,7 @@ test "an array points at its buffer; the buffer holds the elements" {
     defer gc.deinit();
     var heap = Heap.init(&gc);
     defer heap.deinit();
+    try heap.bootstrap();
 
     const av = try heap.newArray(4);
     const arr = cast(RArray, av);
@@ -370,16 +658,18 @@ test "an array points at its buffer; the buffer holds the elements" {
         }
     };
 
-    // The array itself holds exactly one reference: its buffer.
+    // The array itself holds two references: its class, and its buffer.
     var refs: usize = 0;
     forEachReference(av, &refs, Counter.f);
-    try testing.expectEqual(1, refs);
+    try testing.expectEqual(2, refs);
 
     // The buffer is the object that actually references the elements — two of
-    // them, the immediates skipped.
+    // them, the immediates skipped. And *only* those two: a buffer is classless
+    // (CRuby's `klass == 0`), so there is no class slot to report.
     var elems: usize = 0;
     forEachReference(arr.buf, &elems, Counter.f);
     try testing.expectEqual(2, elems);
+    try testing.expect(!headerOf(arr.buf).class.isHeapObject());
 }
 
 test "an array is two cells: a fixed handle and a variable-length buffer" {
@@ -387,6 +677,7 @@ test "an array is two cells: a fixed handle and a variable-length buffer" {
     defer gc.deinit();
     var heap = Heap.init(&gc);
     defer heap.deinit();
+    try heap.bootstrap();
 
     const small = try heap.newArray(2);
     const big = try heap.newArray(64);

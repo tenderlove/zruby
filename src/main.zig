@@ -269,8 +269,11 @@ fn showValue(w: *std.Io.Writer, value: Value) !void {
     if (value.isFixnum()) return w.print("{d}", .{value.toInt()});
 
     if (value.isHeapObject()) {
-        switch (object.headerOf(value).type) {
+        switch (object.headerOf(value).bits.layout) {
             .string => return w.print("\"{s}\"", .{object.cast(object.RString, value).slice()}),
+            // A class prints as its name, which is what `Class#to_s` does. Anonymous
+            // classes (`Class.new`) have no name yet and nothing creates one.
+            .class => return w.writeAll(object.cast(object.RClass, value).name),
             .array => {
                 try w.writeAll("[");
                 for (object.cast(object.RArray, value).slice(), 0..) |elem, i| {

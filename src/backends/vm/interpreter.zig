@@ -45,6 +45,11 @@ pub const VM = struct {
 
         vm.* = .{ .mem = mem, .gc = Gc.init(mem), .heap = undefined, .stack = stack };
         vm.heap = Heap.init(&vm.gc);
+        // Before anything can allocate: every object's header names its class, so
+        // `String` has to exist before the first string does. This is prizm's
+        // `rb_call_inits`, and like CRuby's it runs once, at startup, in order.
+        errdefer vm.heap.deinit(); // withdraws the root registration `bootstrap` makes
+        try vm.heap.bootstrap();
         // Once, here, and never per frame: filling the file at frame entry would erase
         // the arguments the caller just placed in it.
         @memset(std.mem.sliceAsBytes(&vm.regs), Value.undef_fill_byte);
@@ -88,7 +93,7 @@ pub const VM = struct {
         const regs = &self.regs;
         if (outermost) regs[lir.ret] = .qnil;
 
-        if (outermost) self.gc.register(self, &self.heap);
+        if (outermost) self.gc.register(self);
         defer if (outermost) self.gc.unregister();
 
         var frame: ControlFrame = .{ .iseq = iseq, .base = self.sp, .prev = self.frame };
@@ -171,7 +176,7 @@ pub const VM = struct {
                 // this point may allocate, collect, or push a frame of its own, and all
                 // of that reads `self.sp`.
                 self.sp = sp;
-                regs[lir.ret] = try self.callBuiltin(iseq.strings[x.str], regs[0..x.argc]);
+                regs[lir.ret] = try self.callBuiltin(iseq.strings[x.str], regs[0], regs[1..x.argc]);
                 pc += 1;
                 continue :vm opOf(words[pc]);
             },
@@ -215,23 +220,31 @@ pub const VM = struct {
         };
     }
 
-    /// Fixnum arithmetic and comparison, which is every method the LIR can currently
-    /// reach. Missing on purpose:
+    /// `Object#class`, plus Fixnum arithmetic and comparison — every method the LIR can
+    /// currently reach. Missing on purpose:
     ///
     ///   * **`puts`** and anything else that writes, which needs the VM to own an output
     ///     sink. A decision, not a stub — so it is not made here in passing.
     ///   * **Multi-character operators** (`==`, `<=`, `<<`) and **Ruby-defined methods**,
     ///     which need the method table `define_method` is also waiting on.
     ///
+    /// `class` is here rather than in a method table for exactly as long as `+` is. When
+    /// the table lands they move together; until then this switch is the dispatch.
+    ///
     /// The one copy of these semantics now — the HIR interpreter carried a second table
     /// that read its operands out of SSA instructions instead of out of registers, and
     /// went away with it.
-    fn callBuiltin(self: *VM, name: []const u8, argv: []const Value) Error!Value {
-        _ = self;
-        if (name.len != 1 or argv.len != 2) return error.UnknownBuiltin;
+    fn callBuiltin(self: *VM, name: []const u8, recv: Value, argv: []const Value) Error!Value {
+        // Receiver-only methods. The receiver is its own parameter, so `argv` is the
+        // arguments alone and a zero-argument Ruby call arrives empty.
+        if (argv.len == 0) {
+            if (std.mem.eql(u8, name, "class")) return self.heap.classOf(recv);
+            return error.UnknownBuiltin;
+        }
 
-        const recv = argv[0];
-        const arg = argv[1];
+        if (name.len != 1 or argv.len != 1) return error.UnknownBuiltin;
+
+        const arg = argv[0];
         if (!recv.isFixnum() or !arg.isFixnum()) return error.TypeMismatch;
 
         // In i128, so a Fixnum-by-Fixnum product cannot overflow before the range check.
@@ -1259,11 +1272,17 @@ test "a collection after eval keeps what the registers still hold and reclaims t
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
 
+    // `VM.init` bootstraps the class graph, and those cells are permanently rooted, so
+    // every count below is relative to them. Counted rather than hardcoded so this test
+    // says "the fillers and the survivor" and does not have to be revisited when the
+    // class graph gains a member; `freed` is the one number bootstrap cannot move.
+    const boot = vm.gc.cellCount();
+
     const result = try vm.eval(&iseq);
 
     // The loop allocates its filler at the top, before the condition, so there is one per
     // check and the failing check counts: `iters + 1` fillers, plus the survivor.
-    try testing.expectEqual(@as(usize, iters + 2), vm.gc.cellCount());
+    try testing.expectEqual(boot + iters + 2, vm.gc.cellCount());
 
     const stats = vm.gc.collect(&vm.heap, vm);
     vm.gc.afterCollect(stats.live);
@@ -1273,8 +1292,8 @@ test "a collection after eval keeps what the registers still hold and reclaims t
     // register the collector knows is dead, so this root set is conservative in exactly
     // that way — which is why nothing collects at an arbitrary allocation on this backend.
     try testing.expectEqual(@as(usize, iters), stats.freed);
-    try testing.expectEqual(@as(usize, 2), stats.live);
-    try testing.expectEqual(@as(usize, 2), vm.gc.cellCount());
+    try testing.expectEqual(boot + 2, stats.live);
+    try testing.expectEqual(boot + 2, vm.gc.cellCount());
     // Traced from `regs` through the register the `leave` read, so the bytes are intact
     // rather than a reclaimed cell that happens to still be mapped.
     try testing.expectEqualStrings(

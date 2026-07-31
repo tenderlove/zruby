@@ -74,18 +74,31 @@ pub const Gc = struct {
 
     pub fn afterCollect(_: *Gc, _: usize) void {}
 
-    /// Register `roots` and `heap` as MMTk's root sources for the run's lifetime —
-    /// MMTk may collect on any allocation, so the roots have to be discoverable the
-    /// whole time an ISeq is executing, not at some chosen point. See `mmtk_roots`.
+    /// Register `roots` as MMTk's root source for the extent of an `eval` — MMTk may
+    /// collect on any allocation, so the roots have to be discoverable the whole
+    /// time an ISeq is executing, not at some chosen point. See `mmtk_roots`.
     ///
     /// `roots` is `anytype` to match `collect`, which duck-types its root source on
     /// `forEachRoot`: `vm.interpreter.VM` in a real run, a fixed slot array in tests.
-    pub fn register(_: *Gc, roots: anytype, heap: *Heap) void {
-        mmtk_roots.register(roots, heap);
+    pub fn register(_: *Gc, roots: anytype) void {
+        mmtk_roots.register(roots);
     }
 
     pub fn unregister(_: *Gc) void {
         mmtk_roots.unregister();
+    }
+
+    /// Register the heap's own roots — its temp-root scope and its permanent class
+    /// roots — for the *heap's* lifetime rather than an `eval`'s. A separate call
+    /// from `register` because that is a genuinely different extent: a class has to
+    /// survive a collection forced with nothing executing, and the class cells have
+    /// to be rooted while `bootstrap` is still allocating them.
+    pub fn registerHeap(_: *Gc, heap: *Heap) void {
+        mmtk_roots.gc_roots.setHeapRootSource(heap);
+    }
+
+    pub fn unregisterHeap(_: *Gc, heap: *Heap) void {
+        mmtk_roots.gc_roots.clearHeapRootSource(heap);
     }
 };
 
@@ -106,17 +119,13 @@ const mmtk_roots = struct {
 
     var root_ctx: ?*anyopaque = null;
 
-    fn register(roots: anytype, h: *Heap) void {
+    fn register(roots: anytype) void {
         root_ctx = roots;
         gc_roots.setRootWalker(Walker(@TypeOf(roots)).walk);
-        // The heap's temp-root scope is a second root source, scanned by
-        // `prizm_scan_roots` alongside the root walker.
-        gc_roots.setTempRootSource(h);
     }
 
     fn unregister() void {
         gc_roots.setRootWalker(null);
-        gc_roots.setTempRootSource(null);
         root_ctx = null;
     }
 
