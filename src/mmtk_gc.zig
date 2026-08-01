@@ -74,9 +74,10 @@ pub const Gc = struct {
 
     pub fn afterCollect(_: *Gc, _: usize) void {}
 
-    /// Register `roots` as MMTk's root source for the extent of an `eval` — MMTk may
-    /// collect on any allocation, so the roots have to be discoverable the whole
-    /// time an ISeq is executing, not at some chosen point. See `mmtk_roots`.
+    /// Register `roots` as MMTk's root source. MMTk may collect on any allocation, so
+    /// the roots have to be discoverable continuously rather than at a chosen point —
+    /// which for the VM means from `init` to `deinit`, since the class graph and the
+    /// constants have to survive a collection with nothing executing. See `mmtk_roots`.
     ///
     /// `roots` is `anytype` to match `collect`, which duck-types its root source on
     /// `forEachRoot`: `vm.interpreter.VM` in a real run, a fixed slot array in tests.
@@ -88,11 +89,9 @@ pub const Gc = struct {
         mmtk_roots.unregister();
     }
 
-    /// Register the heap's own roots — its temp-root scope and its permanent class
-    /// roots — for the *heap's* lifetime rather than an `eval`'s. A separate call
-    /// from `register` because that is a genuinely different extent: a class has to
-    /// survive a collection forced with nothing executing, and the class cells have
-    /// to be rooted while `bootstrap` is still allocating them.
+    /// Publish a bare `Heap`'s temp-root scope. Only a heap with no VM needs this — a
+    /// VM walks its own heap's temp roots in `forEachRoot`, so `register` above covers
+    /// them. See `gc_roots.setHeapRootSource`.
     pub fn registerHeap(_: *Gc, heap: *Heap) void {
         mmtk_roots.gc_roots.setHeapRootSource(heap);
     }

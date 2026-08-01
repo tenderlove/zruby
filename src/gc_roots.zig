@@ -32,29 +32,23 @@ pub const RootWalker = *const fn (visit_ctx: *anyopaque, visit: CVisit) void;
 
 var root_walker: ?RootWalker = null;
 
-/// Register (or clear, with `null`) the current root source. `VM.eval` sets this
-/// on entry to the outermost frame and clears it on the way out, so a collection
-/// triggered while anything is executing scans the VM.
+/// Register (or clear, with `null`) the current root source. `VM.init` sets this and
+/// `VM.deinit` clears it, so every collection over the VM's life scans it — the
+/// mutator roots *and* the permanent ones (the class graph, the constants), which
+/// have to survive a collection with nothing executing.
 pub fn setRootWalker(w: ?RootWalker) void {
     root_walker = w;
 }
 
 var heap_root_source: ?*object.Heap = null;
 
-/// Register (or clear, with `null`) the heap whose own roots should be scanned,
-/// alongside the VM walker. Two sources live on a `Heap`:
+/// Register (or clear, with `null`) a bare `Heap` whose temp-root handle scope should
+/// be scanned — freshly-allocated intermediates pinned across a nested allocation
+/// (see `Heap.pushTempRoot`), which a GC triggered inside that allocation must treat
+/// as live or it reclaims a half-constructed object.
 ///
-///   * the temp-root handle scope (`Heap.temp_roots`) — freshly-allocated
-///     intermediates pinned across a nested allocation (see `Heap.pushTempRoot`).
-///     A GC triggered inside that allocation must treat them as live, or it would
-///     reclaim a half-constructed object.
-///   * the permanent roots (`Heap.classes`) — the bootstrap class graph.
-///
-/// **Its lifetime is the heap's, not an `eval`'s**, which is why this is separate
-/// from `setRootWalker`. `Heap.bootstrap` registers and `Heap.deinit` clears, so a
-/// collection with nothing executing still finds the classes — and so the class
-/// cells are rooted incrementally *during* bootstrap, where each allocation can
-/// collect and the ones already made are reachable from nothing else.
+/// Only a heap with no VM needs this: `VM.forEachRoot` walks its own heap's temp
+/// roots, so a real run publishes them through `setRootWalker` above.
 pub fn setHeapRootSource(h: ?*object.Heap) void {
     heap_root_source = h;
 }
@@ -78,15 +72,6 @@ export fn prizm_scan_roots(visit_ctx: *anyopaque, visit: CVisit) callconv(.c) vo
     if (heap_root_source) |h| {
         for (h.temp_roots[0..h.temp_root_len]) |slot| {
             visit(visit_ctx, @intFromPtr(slot));
-        }
-        // The heap's permanent roots — the bootstrap class graph. These outlive
-        // `root_walker`, which the VM installs for the extent of an `eval` and
-        // clears on the way out; a class has to survive a collection that happens
-        // outside that window. `&entry` because the slot MMTk may rewrite is the
-        // array element itself, and `isHeapObject` because every address handed
-        // across this boundary is filtered on the Zig side.
-        for (h.classes[0..h.class_count]) |*entry| {
-            if (entry.isHeapObject()) visit(visit_ctx, @intFromPtr(entry));
         }
     }
 }

@@ -273,7 +273,8 @@ fn showValue(w: *std.Io.Writer, value: Value) !void {
             .string => return w.print("\"{s}\"", .{object.cast(object.RString, value).slice()}),
             // A class prints as its name, which is what `Class#to_s` does. Anonymous
             // classes (`Class.new`) have no name yet and nothing creates one.
-            .class => return w.writeAll(object.cast(object.RClass, value).name),
+            //.class => return w.writeAll(object.cast(object.RClass, value).name),
+            .class => return w.writeAll("CLASS FIXME"),
             .array => {
                 try w.writeAll("[");
                 for (object.cast(object.RArray, value).slice(), 0..) |elem, i| {
@@ -325,6 +326,7 @@ fn compileFile(io: std.Io, alloc: std.mem.Allocator, path: []const u8, globals: 
 test {
     _ = @import("value.zig");
     _ = @import("object.zig");
+    _ = @import("symbol.zig");
     _ = @import("parcopy.zig");
     _ = @import("regalloc.zig");
     _ = @import("backends/vm/lir.zig");

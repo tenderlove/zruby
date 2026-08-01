@@ -78,10 +78,10 @@ pub const Gc = struct {
     /// `collect`'s two parameters — so all four of these are no-ops, present only
     /// to match the backend-agnostic `Gc` interface.
     ///
-    /// `register`/`unregister` are the *VM's* roots and are scoped to an `eval`;
-    /// `registerHeap`/`unregisterHeap` are the *heap's* and are scoped to the
-    /// heap. Two calls because they are two lifetimes: a class outlives every
-    /// `eval` (see `Heap.classes`).
+    /// `register`/`unregister` are the VM's, for the VM's whole life — mutator and
+    /// permanent roots alike, since `VM.forEachRoot` walks both.
+    /// `registerHeap`/`unregisterHeap` publish a `Heap`'s temp-root scope on its own,
+    /// which only a test with no VM needs.
     ///
     /// `roots` is `anytype` to match `collect`, which duck-types its root source on
     /// `forEachRoot`: `vm.interpreter.VM` in a real run, a fixed slot array in the
@@ -180,15 +180,6 @@ pub const Gc = struct {
             self.mark(backing, slot);
         }
 
-        // And from the heap's permanent roots: the bootstrap class graph. Unlike
-        // every other root source these are live whether or not anything is
-        // executing — `roots.forEachRoot` above is the VM, and the VM only
-        // publishes itself for the extent of an `eval`. `&entry` because a moving
-        // plan rewrites the slot, and the slot is the array element itself.
-        for (heap.classes[0..heap.class_count]) |*entry| {
-            if (entry.isHeapObject()) self.mark(backing, entry);
-        }
-
         while (self.worklist.pop()) |obj| {
             object.forEachReference(obj, &ctx, struct {
                 fn f(c: *Ctx, slot: *Value) void {
@@ -235,35 +226,27 @@ const Roots = struct {
     }
 };
 
-/// Cells the heap holds after `bootstrap` and before the test allocates anything:
-/// the bootstrap class graph, which is permanently rooted and so survives every
-/// collection below. Counted rather than hardcoded, so these tests say "my three
-/// objects plus whatever the runtime needs" and do not have to be revisited every
-/// time the class graph gains a member.
-fn bootCells(gc: *const Gc) usize {
-    return gc.cellCount();
-}
-
 test "sweep reclaims objects no root points at, keeps the rooted ones" {
     var gc = Gc.init(testing.allocator);
     defer gc.deinit();
     var heap = Heap.init(&gc);
     defer heap.deinit();
-    try heap.bootstrap();
-    const boot = bootCells(&gc);
 
-    const keep = try heap.newString("rooted");
-    _ = try heap.newString("garbage 1"); // reachable from nothing
-    _ = try heap.newString("garbage 2");
-    try testing.expectEqual(boot + 3, gc.cellCount());
+    // Classless cells throughout these tests (`Value.absent`, CRuby's `klass == 0`):
+    // the class table is the VM's, and sizing, tracing and sweeping never read it.
+    // `newClass` is the exception, since a class graph is what it is under test.
+    const keep = try heap.newString("rooted", Value.absent);
+    _ = try heap.newString("garbage 1", Value.absent); // reachable from nothing
+    _ = try heap.newString("garbage 2", Value.absent);
+    try testing.expectEqual(3, gc.cellCount());
 
     var slots = [_]Value{keep};
     var roots = Roots{ .slots = &slots };
     const stats = gc.collect(&heap, &roots);
 
     try testing.expectEqual(2, stats.freed);
-    try testing.expectEqual(boot + 1, stats.live);
-    try testing.expectEqual(boot + 1, gc.cellCount());
+    try testing.expectEqual(1, stats.live);
+    try testing.expectEqual(1, gc.cellCount());
     // The survivor is untouched and still usable.
     try testing.expectEqualStrings("rooted", object.cast(object.RString, keep).slice());
 }
@@ -273,16 +256,14 @@ test "tracing keeps objects reachable only transitively through an array" {
     defer gc.deinit();
     var heap = Heap.init(&gc);
     defer heap.deinit();
-    try heap.bootstrap();
-    const boot = bootCells(&gc);
 
-    const arr_v = try heap.newArray(2);
+    const arr_v = try heap.newArray(2, Value.absent);
     const arr = object.cast(object.RArray, arr_v);
-    const inner = try heap.newString("held only by the array");
+    const inner = try heap.newString("held only by the array", Value.absent);
     arr.push(&heap, inner);
-    _ = try heap.newString("unreachable"); // dropped
+    _ = try heap.newString("unreachable", Value.absent); // dropped
     // Array handle + its buffer + inner string + unreachable string.
-    try testing.expectEqual(boot + 4, gc.cellCount());
+    try testing.expectEqual(4, gc.cellCount());
 
     // Only the array is a root; the inner string must survive via tracing
     // through the array's buffer (array -> buffer -> inner).
@@ -291,7 +272,7 @@ test "tracing keeps objects reachable only transitively through an array" {
     const stats = gc.collect(&heap, &roots);
 
     try testing.expectEqual(1, stats.freed); // only the unreachable string
-    try testing.expectEqual(boot + 3, stats.live); // handle, buffer, inner
+    try testing.expectEqual(3, stats.live); // handle, buffer, inner
     try testing.expectEqualStrings("held only by the array", object.cast(object.RString, inner).slice());
 }
 
@@ -300,23 +281,21 @@ test "a reference cycle does not wedge the mark phase" {
     defer gc.deinit();
     var heap = Heap.init(&gc);
     defer heap.deinit();
-    try heap.bootstrap();
-    const boot = bootCells(&gc);
 
     // a <-> b, both reachable from a root; plus one piece of garbage. Each
     // array is two cells (handle + buffer), so six cells in all.
-    const a = try heap.newArray(1);
-    const b = try heap.newArray(1);
+    const a = try heap.newArray(1, Value.absent);
+    const b = try heap.newArray(1, Value.absent);
     object.cast(object.RArray, a).push(&heap, b);
     object.cast(object.RArray, b).push(&heap, a); // cycle
-    _ = try heap.newArray(1); // unrooted garbage
+    _ = try heap.newArray(1, Value.absent); // unrooted garbage
 
     var slots = [_]Value{a};
     var roots = Roots{ .slots = &slots };
     const stats = gc.collect(&heap, &roots); // must terminate despite the cycle
 
     try testing.expectEqual(2, stats.freed); // the garbage array: handle + buffer
-    try testing.expectEqual(boot + 4, stats.live); // a, b, and both their buffers
+    try testing.expectEqual(4, stats.live); // a, b, and both their buffers
 }
 
 test "collecting with no live roots reclaims everything" {
@@ -324,20 +303,16 @@ test "collecting with no live roots reclaims everything" {
     defer gc.deinit();
     var heap = Heap.init(&gc);
     defer heap.deinit();
-    try heap.bootstrap();
-    const boot = bootCells(&gc);
 
-    _ = try heap.newString("x");
-    _ = try heap.newArray(3); // handle + buffer
+    _ = try heap.newString("x", Value.absent);
+    _ = try heap.newArray(3, Value.absent); // handle + buffer
 
     var slots = [_]Value{ Value.qnil, Value.fromInt(42) }; // no heap objects
     var roots = Roots{ .slots = &slots };
     const stats = gc.collect(&heap, &roots);
 
     try testing.expectEqual(3, stats.freed); // string + array handle + array buffer
-    // Not zero: the bootstrap classes are permanently rooted, so "no live roots"
-    // means no *mutator* roots. Nothing the test allocated is left.
-    try testing.expectEqual(boot, gc.cellCount());
+    try testing.expectEqual(0, gc.cellCount());
 }
 
 test "a requested collection is armed, then retired by afterCollect" {
@@ -345,11 +320,9 @@ test "a requested collection is armed, then retired by afterCollect" {
     defer gc.deinit();
     var heap = Heap.init(&gc);
     defer heap.deinit();
-    try heap.bootstrap();
-    const boot = bootCells(&gc);
 
-    const keep = try heap.newString("survivor");
-    _ = try heap.newString("garbage");
+    const keep = try heap.newString("survivor", Value.absent);
+    _ = try heap.newString("garbage", Value.absent);
     // Two cells is nowhere near the threshold, so nothing armed it on its own.
     try testing.expect(!gc.gc_requested);
 
@@ -375,7 +348,7 @@ test "a requested collection is armed, then retired by afterCollect" {
 
     // `GC.stress`: arm after *every* allocation, however small the heap.
     gc.gc_stress = true;
-    _ = try heap.newString("armed the moment it exists");
+    _ = try heap.newString("armed the moment it exists", Value.absent);
     try testing.expect(gc.gc_requested);
     gc.gc_stress = false;
 
@@ -383,34 +356,8 @@ test "a requested collection is armed, then retired by afterCollect" {
     // and the string just allocated — so the next collection is due at four.
     gc.min_gc_cells = 1;
     gc.afterCollect(gc.cellCount());
-    try testing.expectEqual(boot + 2, gc.cellCount());
-    try testing.expectEqual((boot + 2) * Gc.heap_growth, gc.next_gc_cells);
-}
-
-test "the bootstrap classes survive a collection with no mutator roots at all" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
-    try heap.bootstrap();
-    const boot = bootCells(&gc);
-    try testing.expect(boot > 0);
-
-    // Not one heap value in the root source — the situation a collection forced with
-    // nothing executing is in, since `VM.eval` is what publishes the VM as a root
-    // walker and clears it on the way out. Every class still has to survive, and the
-    // only thing that can save them is `Heap.classes` being walked as a root.
-    var slots = [_]Value{};
-    var roots = Roots{ .slots = &slots };
-    const stats = gc.collect(&heap, &roots);
-
-    try testing.expectEqual(0, stats.freed);
-    try testing.expectEqual(boot, stats.live);
-
-    // Intact, not merely uncounted: a swept cell would still be mapped, so the names
-    // are what proves the cells were not reclaimed and handed to something else.
-    try testing.expectEqualStrings("Class", object.cast(object.RClass, heap.classValue(.class)).name);
-    try testing.expectEqualStrings("Integer", object.cast(object.RClass, heap.classValue(.integer)).name);
+    try testing.expectEqual(2, gc.cellCount());
+    try testing.expectEqual(2 * Gc.heap_growth, gc.next_gc_cells);
 }
 
 test "a class with no name in the table lives and dies with its instances" {
@@ -418,16 +365,13 @@ test "a class with no name in the table lives and dies with its instances" {
     defer gc.deinit();
     var heap = Heap.init(&gc);
     defer heap.deinit();
-    try heap.bootstrap();
-    const boot = bootCells(&gc);
 
     // What `Class.new` produces: a class the runtime has no name for and does not
     // root. This is the case a class *table* could not express — an entry indexed by
     // an ever-growing id is a strong root, so a program generating classes at runtime
     // would never be able to reclaim one.
-    const anon = try heap.newClass("", heap.classValue(.object));
-    const inst = try heap.newString("an instance");
-    object.headerOf(inst).class = anon;
+    const anon = try heap.newClass(Value.qnil, Value.absent, Value.absent);
+    const inst = try heap.newString("an instance", anon);
 
     // Rooting only the *instance*: the class survives because the instance's header
     // references it, traced by `forEachReference` like any other slot.
@@ -435,15 +379,15 @@ test "a class with no name in the table lives and dies with its instances" {
     var live_roots = Roots{ .slots = &live };
     const kept = gc.collect(&heap, &live_roots);
     try testing.expectEqual(0, kept.freed);
-    try testing.expectEqual(boot + 2, kept.live);
-    try testing.expectEqualStrings("", object.cast(object.RClass, anon).name);
+    try testing.expectEqual(2, kept.live);
+    try testing.expectEqual(Value.qnil, object.cast(object.RClass, anon).classpath);
 
     // Drop the instance and the class goes with it — both cells, in one collection.
     var empty = [_]Value{};
     var empty_roots = Roots{ .slots = &empty };
     const swept = gc.collect(&heap, &empty_roots);
     try testing.expectEqual(2, swept.freed);
-    try testing.expectEqual(boot, swept.live);
+    try testing.expectEqual(0, swept.live);
 }
 
 test "a second collection with the same roots frees nothing more" {
@@ -451,11 +395,9 @@ test "a second collection with the same roots frees nothing more" {
     defer gc.deinit();
     var heap = Heap.init(&gc);
     defer heap.deinit();
-    try heap.bootstrap();
-    const boot = bootCells(&gc);
 
-    const keep = try heap.newString("survivor");
-    _ = try heap.newString("garbage");
+    const keep = try heap.newString("survivor", Value.absent);
+    _ = try heap.newString("garbage", Value.absent);
 
     var slots = [_]Value{keep};
     var roots = Roots{ .slots = &slots };
@@ -465,5 +407,5 @@ test "a second collection with the same roots frees nothing more" {
 
     const second = gc.collect(&heap, &roots); // idempotent when roots unchanged
     try testing.expectEqual(0, second.freed);
-    try testing.expectEqual(boot + 1, second.live);
+    try testing.expectEqual(1, second.live);
 }

@@ -205,13 +205,6 @@ fn tryAllocateFreeReg(current: *Interval, active: []const *Interval, inactive: [
     }
 
     // Find reg with highest freeUntilPos.
-    //
-    // The strict `>` is load-bearing beyond just picking a max: every free register
-    // scores `maxInt`, so ties go to the *lowest* index and allocations pack into
-    // the bottom of the register file instead of scattering. That keeps the number
-    // of registers a function touches — and so the number a prologue has to
-    // preserve — at the peak live count rather than at whatever `num_regs` happened
-    // to be. `>=` would silently widen every frame.
     var reg: usize = 0;
     var best = free_until_pos[0];
     for (free_until_pos[1..], 1..) |pos, r| {
