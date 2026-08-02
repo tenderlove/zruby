@@ -120,6 +120,21 @@ pub const Gc = struct {
         return self.cells.items.len;
     }
 
+    /// Whether `v`'s cell is still live — tracked by the collector rather than swept.
+    /// The per-object counterpart to `cellCount`: it lets a test assert the fate of a
+    /// *specific* object after a `collect` ("this survived", "that was reclaimed")
+    /// instead of counting totals, which couples tests to unrelated allocation. Linear
+    /// in the live set, which is fine for tests. Zig-collector only — MMTk owns liveness
+    /// and exposes none.
+    pub fn isLive(self: *const Gc, v: Value) bool {
+        if (!v.isHeapObject()) return false;
+        const addr = @intFromPtr(v.asHeapPtr());
+        for (self.cells.items) |words| {
+            if (@intFromPtr(words.ptr) == addr) return true;
+        }
+        return false;
+    }
+
     /// Ask for a collection regardless of heap size — the hook behind an explicit
     /// `GC.start`. Records the request only; `afterCollect` retires it.
     pub fn requestGc(self: *Gc) void {
@@ -388,6 +403,32 @@ test "a class with no name in the table lives and dies with its instances" {
     const swept = gc.collect(&heap, &empty_roots);
     try testing.expectEqual(2, swept.freed);
     try testing.expectEqual(0, swept.live);
+}
+
+test "a class traces its constant table, so a constant-only value survives" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    // A value reachable *only* as one of a class's constants: in no register, on no
+    // stack, named by no other table. `constSet` interns nothing, so a bare `SymbolId`
+    // stands in for the name — the table only ever compares them for equality.
+    const name: @import("../symbol.zig").SymbolId = @enumFromInt(1);
+    const holder = try heap.newClass(Value.qnil, Value.absent, Value.absent);
+    const secret = try heap.newString("only reachable via the constant", Value.absent);
+    try object.cast(object.RClass, holder).constSet(&heap, name, secret);
+    const garbage = try heap.newString("unrooted garbage", Value.absent);
+
+    // Root only the class. The secret survives via class -> const_table -> value; the
+    // garbage, which nothing references, is reclaimed.
+    var slots = [_]Value{holder};
+    var roots = Roots{ .slots = &slots };
+    _ = gc.collect(&heap, &roots);
+    try testing.expect(gc.isLive(secret));
+    try testing.expect(!gc.isLive(garbage));
+    try testing.expectEqual(secret, object.cast(object.RClass, holder).constGet(name));
+    try testing.expectEqualStrings("only reachable via the constant", object.cast(object.RString, secret).slice());
 }
 
 test "a second collection with the same roots frees nothing more" {

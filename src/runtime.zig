@@ -21,7 +21,6 @@ pub const Runtime = struct {
     globals: std.ArrayList(Value) = .empty,
     class_count: usize = 0,
     symbols: SymbolTable = .{},
-    constants: std.ArrayList(Constant) = .empty,
 
     BasicObject: Value = undefined,
     Object: Value = undefined,
@@ -162,14 +161,7 @@ pub const Runtime = struct {
     }
 
     pub fn constSet(self: *Runtime, class: Value, id: SymbolId, val: Value) !void {
-        _ = class;
-        for (self.constants.items) |*c| {
-            if (c.name == id) {
-                c.value = val;
-                return;
-            }
-        }
-        try self.constants.append(self.mem, .{ .name = id, .value = val });
+        try object.cast(object.RClass, class).constSet(&self.heap, id, val);
     }
 
     pub fn defineConst(self: *Runtime, name: []const u8, value: Value) !void {
@@ -178,10 +170,10 @@ pub const Runtime = struct {
     }
 
     pub fn constGet(self: *const Runtime, id: SymbolId) Value {
-        for (self.constants.items) |c| {
-            if (c.name == id) return c.value;
-        }
-        return Value.qnil;
+        // Top-level constants are `Object`'s constants, so a bare `constGet` resolves
+        // against `Object`'s table — the counterpart to `defineConst`/`constSet` binding
+        // there.
+        return object.cast(object.RClass, self.Object).constGet(id);
     }
 
     pub fn newString(self: *Runtime, bytes: []const u8) !Value {
@@ -202,9 +194,6 @@ pub const Runtime = struct {
         for (self.globals.items) |*c| {
             if (c.isHeapObject()) visit(ctx, c);
         }
-        for (self.constants.items) |*c| {
-            if (c.value.isHeapObject()) visit(ctx, &c.value);
-        }
         for (self.heap.temp_roots[0..self.heap.temp_root_len]) |slot| {
             if (slot.isHeapObject()) visit(ctx, slot);
         }
@@ -215,7 +204,6 @@ pub const Runtime = struct {
     /// the heap and collector.
     fn deinitRoots(self: *Runtime) void {
         self.gc.unregister();
-        self.constants.deinit(self.mem);
         self.globals.deinit(self.mem);
         self.symbols.deinit(self.mem);
     }
@@ -290,25 +278,22 @@ test "a class held only by its constant survives a collection with nothing execu
     const mem = testing.allocator;
     const rt = try bootedRuntime(mem);
     defer rt.deinit();
-    const boot = rt.gc.cellCount();
 
     // What `class Foo; end` will produce: a class with no entry in `classes`, in no
     // register and on no stack, reachable only through the constant that names it.
     const foo = try rt.defineClass("Foo", rt.Object);
 
-    var stats = rt.gc.collect(&rt.heap, rt);
-    try testing.expectEqual(0, stats.freed);
-    try testing.expectEqual(boot + 2, stats.live);
-
+    _ = rt.gc.collect(&rt.heap, rt);
+    // It survives: the constant that names it is a real reference the walk has to trace.
+    try testing.expect(rt.gc.isLive(foo));
     try testing.expectEqualStrings("Foo", object.cast(object.RClass, foo).class2name());
 
     // Unbind it and it goes: a constant is an ordinary strong reference, not a
     // permanent pin. This is the case a class *table* could not express — an entry
     // indexed by an ever-growing id would keep every runtime class forever.
     try rt.defineConst("Foo", .qnil);
-    stats = rt.gc.collect(&rt.heap, rt);
-    try testing.expectEqual(2, stats.freed);
-    try testing.expectEqual(boot, stats.live);
+    _ = rt.gc.collect(&rt.heap, rt);
+    try testing.expect(!rt.gc.isLive(foo));
 }
 
 test "a core class outlives its own constant, because the class table roots it too" {
@@ -317,17 +302,16 @@ test "a core class outlives its own constant, because the class table roots it t
     const mem = testing.allocator;
     const rt = try bootedRuntime(mem);
     defer rt.deinit();
-    const boot = rt.gc.cellCount();
+    const integer = rt.Integer;
 
     // `bootstrap` puts every core class in *both* tables, so while both agree either
-    // one alone would keep the ten alive and neither walk is falsifiable. Take the
-    // constant away — Ruby's `Integer = 1`, which warns and rebinds — and `classes` is
-    // the only thing left holding the cell.
+    // one alone would keep it alive and neither walk is falsifiable. Take the constant
+    // away — Ruby's `Integer = 1`, which warns and rebinds — and the global list is the
+    // only thing left holding the cell.
     try rt.defineConst("Integer", Value.fromInt(1));
-    const stats = rt.gc.collect(&rt.heap, rt);
-    try testing.expectEqual(@as(usize, 0), stats.freed);
-    try testing.expectEqual(boot, stats.live);
+    _ = rt.gc.collect(&rt.heap, rt);
 
-    // Which it has to be: `classOf` reads that slot on every fixnum, so a reclaimed
-    // entry is not over-collection but a dangling read on the next arithmetic.
+    // It has to survive: `classOf` reads that cell on every fixnum, so reclaiming it
+    // would be a dangling read on the next arithmetic, not mere over-collection.
+    try testing.expect(rt.gc.isLive(integer));
 }

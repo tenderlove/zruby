@@ -286,6 +286,7 @@ fn showValue(w: *std.Io.Writer, value: Value) !void {
             // Never a result: a buffer is an implementation detail of the array holding
             // it, and no `Value` the VM puts in a register points at one.
             .array_buffer => return w.writeAll("#<ArrayBuffer>"),
+            .const_table => return w.writeAll("#<ConstTable>"),
         }
     }
 

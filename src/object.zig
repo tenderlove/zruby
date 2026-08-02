@@ -1,6 +1,9 @@
 const std = @import("std");
 const Value = @import("value.zig").Value;
 const build_options = @import("build_options");
+const symbol = @import("symbol.zig");
+const SymbolId = symbol.SymbolId;
+const SymbolTable = symbol.SymbolTable;
 
 const backend = build_options.gc_backend;
 
@@ -14,6 +17,7 @@ pub const Layout = enum(u8) {
     array,
     array_buffer,
     class,
+    const_table,
     // bignum, object, hash, ... (later)
 };
 
@@ -73,7 +77,7 @@ pub const RArray = struct {
     /// Heap reference to this array's `ArrayBuffer`.
     buf: Value,
 
-    pub fn buffer(self: *const RArray) *ArrayBuffer {
+    fn buffer(self: *const RArray) *ArrayBuffer {
         return @ptrCast(@alignCast(self.buf.asHeapPtr()));
     }
 
@@ -90,24 +94,26 @@ pub const RArray = struct {
     }
 };
 
-pub const ArrayBuffer = struct {
+// An array's element buffer cell. Internal to the object model — reached only through
+// the `RArray` that owns it (`RArray.buffer`); nothing outside `object.zig` names it.
+const ArrayBuffer = struct {
     header: ObjectHeader,
     len: usize,
     cap: usize,
     // `cap` inline `Value` slots follow the header, addressed by offset.
 
     /// Total cell size for a buffer of `cap` slots, aligned for the next object.
-    pub fn cellSize(cap: usize) usize {
+    fn cellSize(cap: usize) usize {
         return std.mem.alignForward(usize, @sizeOf(ArrayBuffer) + cap * @sizeOf(Value), @alignOf(ArrayBuffer));
     }
 
-    pub fn slice(self: *ArrayBuffer) []Value {
+    fn slice(self: *ArrayBuffer) []Value {
         const base: [*]u8 = @ptrCast(self);
         const items: [*]Value = @ptrCast(@alignCast(base + @sizeOf(ArrayBuffer)));
         return items[0..self.len];
     }
 
-    pub fn push(self: *ArrayBuffer, heap: *Heap, v: Value) void {
+    fn push(self: *ArrayBuffer, heap: *Heap, v: Value) void {
         std.debug.assert(self.len < self.cap); // growth (spill to a bigger buffer) comes later
         const base: [*]u8 = @ptrCast(self);
         const items: [*]Value = @ptrCast(@alignCast(base + @sizeOf(ArrayBuffer)));
@@ -119,12 +125,20 @@ pub const ArrayBuffer = struct {
     }
 };
 
-/// A Class object. Fixed-size; its one reference beyond the header is `super`.
-/// The method table and the constant table will each add another.
+/// A Class object. Fixed-size: its references beyond the header are `super`, the
+/// `classpath` name, and `constants` — a heap reference to a `ConstTable` cell, or
+/// `absent` until the first constant is defined. The method table adds one more.
 pub const RClass = struct {
     header: ObjectHeader,
     super: Value,
     classpath: Value,
+    constants: Value = Value.absent,
+
+    pub const Constant = struct { name: SymbolId, value: Value };
+
+    /// Slots in a class's first `ConstTable`. Small: most classes name a handful of
+    /// constants, and the table grows (spills to a bigger cell) once that lands.
+    const initial_const_cap: usize = 4;
 
     pub fn getName(_: *RClass) []const u8 {
         // FIXME: actually figure out the name
@@ -138,6 +152,122 @@ pub const RClass = struct {
     pub fn setClasspath(self: *RClass, classpath: Value) void {
         // FIXME: Writebarrier
         self.classpath = classpath;
+    }
+
+    /// Look up a constant by name, or `qnil` if this class defines none by that name.
+    /// A binary search: `constSet` keeps the table sorted by `SymbolId`.
+    pub fn constGet(self: *RClass, name: SymbolId) Value {
+        if (!self.constants.isHeapObject()) return Value.qnil;
+        return cast(ConstTable, self.constants).get(name) orelse Value.qnil;
+    }
+
+    pub fn constSet(self: *RClass, heap: *Heap, name: SymbolId, value: Value) !void {
+        // Root self.  We're going to allocate stuff, and that could cause
+        // self to move.  We need to temporarily root it, and then re-derive
+        // later in case the pointer moves.
+        var cls = Value.fromHeapPtr(self);
+        var val = value;
+        heap.pushTempRoot(&cls);
+        heap.pushTempRoot(&val);
+        defer {
+            heap.popTempRoot();
+            heap.popTempRoot();
+        }
+
+        if (!cast(RClass, cls).constants.isHeapObject()) {
+            const table = try heap.newConstTable(initial_const_cap);
+            // Re-derive `self` after the allocation, then repoint through the barrier.
+            heap.writeRef(cls, &cast(RClass, cls).constants, table);
+        }
+
+        cast(ConstTable, cast(RClass, cls).constants).put(heap, name, val) catch |err| switch (err) {
+            error.FullTable => {
+                const grown = try cast(ConstTable, cast(RClass, cls).constants).grow(heap);
+                // Re-derive the class after the allocation, then repoint (old class ->
+                // young table) through the barrier.
+                heap.writeRef(cls, &cast(RClass, cls).constants, grown);
+                // Room now; the same insert cannot report `FullTable` again.
+                cast(ConstTable, cast(RClass, cls).constants).put(heap, name, val) catch unreachable;
+            },
+        };
+    }
+};
+
+// A class's constant table cell. Internal to the object model — `RClass` reaches it
+// through its `constants` slot; nothing outside `object.zig` names the type.
+const ConstTable = struct {
+    header: ObjectHeader,
+    len: usize,
+    cap: usize,
+    // `cap` inline `RClass.Constant` entries follow the header, addressed by offset.
+
+    /// Total cell size for a table of `cap` entries, aligned for the next object.
+    fn cellSize(cap: usize) usize {
+        return std.mem.alignForward(usize, @sizeOf(ConstTable) + cap * @sizeOf(RClass.Constant), @alignOf(ConstTable));
+    }
+
+    fn base(self: *ConstTable) [*]RClass.Constant {
+        const bytes: [*]u8 = @ptrCast(self);
+        return @ptrCast(@alignCast(bytes + @sizeOf(ConstTable)));
+    }
+
+    fn slice(self: *ConstTable) []RClass.Constant {
+        return self.base()[0..self.len];
+    }
+
+    fn orderByName(key: u32, entry: RClass.Constant) std.math.Order {
+        return std.math.order(key, @intFromEnum(entry.name));
+    }
+
+    fn insertionPoint(self: *ConstTable, name: SymbolId) usize {
+        return std.sort.lowerBound(RClass.Constant, self.slice(), @intFromEnum(name), orderByName);
+    }
+
+    fn get(self: *ConstTable, name: SymbolId) ?Value {
+        const items = self.slice();
+        const idx = self.insertionPoint(name);
+        if (idx < items.len and items[idx].name == name) return items[idx].value;
+        return null;
+    }
+
+    /// Insert or rebind `name`. Returns `error.FullTable` when there is no
+    /// room for a new entry. This method never allocates, so it never moves
+    /// anything.
+    fn put(self: *ConstTable, heap: *Heap, name: SymbolId, value: Value) !void {
+        const entries = self.base();
+        const idx = self.insertionPoint(name);
+        if (idx < self.len and entries[idx].name == name) {
+            // Rebinding an existing constant: a reference store through the barrier.
+            heap.writeRef(Value.fromHeapPtr(self), &entries[idx].value, value);
+            return;
+        }
+        // No room for a new entry: hand it back to the owner to grow and retry.
+        if (self.len == self.cap) return error.FullTable;
+        // Open a slot at `idx` by shifting the tail up one. These are references the
+        // table already holds, only reordered within the same cell, so the shift needs
+        // no write barrier — it introduces no new object-to-object edge.
+        var i = self.len;
+        while (i > idx) : (i -= 1) entries[i] = entries[i - 1];
+        entries[idx].name = name;
+        // The one genuinely new reference goes through the barrier.
+        heap.writeRef(Value.fromHeapPtr(self), &entries[idx].value, value);
+        self.len += 1;
+    }
+
+    fn grow(self: *ConstTable, heap: *Heap) !Value {
+        var old_val = Value.fromHeapPtr(self);
+        heap.pushTempRoot(&old_val);
+        defer heap.popTempRoot();
+
+        const new_val = try heap.newConstTable(self.cap * 2);
+        // Re-derive `self` after the allocation; nothing allocates from here on.
+        const old = cast(ConstTable, old_val);
+        const new = cast(ConstTable, new_val);
+        // Bulk-copy into the fresh (youngest) cell: storing existing references into a
+        // new object creates no old->young edge, so no per-entry write barrier.
+        @memcpy(new.base()[0..old.len], old.slice());
+        new.len = old.len;
+        return new_val;
     }
 };
 
@@ -232,6 +362,20 @@ pub const Heap = struct {
         return Value.fromHeapPtr(cls);
     }
 
+    /// A class's constant table, sized for `cap` entries. Classless (`absent`), like
+    /// `ArrayBuffer`: it is an implementation detail of the class that holds it, not a
+    /// Ruby object anything can name.
+    pub fn newConstTable(self: *Heap, cap: usize) !Value {
+        const words = try self.allocCell(ConstTable.cellSize(cap));
+        const tbl: *ConstTable = @ptrCast(words.ptr);
+        tbl.* = .{
+            .header = .{ .bits = .{ .layout = .const_table } },
+            .len = 0,
+            .cap = cap,
+        };
+        return Value.fromHeapPtr(tbl);
+    }
+
     pub fn newArray(self: *Heap, cap: usize, class: Value) !Value {
         // Two GC-managed cells: the element buffer and the array handle that
         // points at it. Allocate the buffer first — if the handle's cell then
@@ -287,6 +431,8 @@ pub fn sizeOf(v: Value) usize {
         // (mid-bootstrap, or an `ArrayBuffer`) sizes correctly, and no moving plan
         // can hand us a stale class here because we never look.
         .class => @sizeOf(RClass),
+        // Variable-length like the buffers above: header + inline constant entries.
+        .const_table => ConstTable.cellSize(cast(ConstTable, v).cap),
     };
 }
 
@@ -306,11 +452,20 @@ pub fn forEachReference(
         .string => {}, // raw bytes — nothing to trace
         // A class's own reference is its superclass, so an ancestor outlives every
         // descendant. Its name is a static string, not an object. The method table
-        // and the constant table will each add a slot here.
+        // will add one more slot here.
         .class => {
             const cls = cast(RClass, v);
             if (cls.super.isHeapObject()) visit(ctx, &cls.super);
             if (cls.classpath.isHeapObject()) visit(ctx, &cls.classpath);
+            // The constant table keeps its values alive: a class holds its constants,
+            // so tracing here is why a class-only constant is not swept.
+            if (cls.constants.isHeapObject()) visit(ctx, &cls.constants);
+        },
+        // Each entry's value is a reference; the names are `SymbolId`s, not objects.
+        .const_table => {
+            for (cast(ConstTable, v).slice()) |*c| {
+                if (c.value.isHeapObject()) visit(ctx, &c.value);
+            }
         },
         .array => {
             // The single reference an array holds is its buffer. The elements
@@ -340,11 +495,61 @@ pub fn forEachReference(
 pub fn finalize(v: Value, backing: std.mem.Allocator) void {
     _ = backing;
     switch (headerOf(v).bits.layout) {
-        .string, .array, .array_buffer, .class => {},
+        .string, .array, .array_buffer, .class, .const_table => {},
     }
 }
 
 const testing = std.testing;
+
+test "class constants: sorted insert and binary-search lookup" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    var symbols: SymbolTable = .{};
+    defer symbols.deinit(testing.allocator);
+
+    const class = try heap.newClass(Value.qnil, Value.absent, Value.absent);
+    const rclass = cast(RClass, class);
+
+    // Interned in one order (ascending `SymbolId`s)...
+    const a = try symbols.intern(testing.allocator, "A");
+    const b = try symbols.intern(testing.allocator, "B");
+    const c = try symbols.intern(testing.allocator, "C");
+    const d = try symbols.intern(testing.allocator, "D");
+
+    // An unknown name reads as `qnil`, before any table has even been allocated.
+    try testing.expectEqual(Value.qnil, rclass.constGet(a));
+
+    // ...but defined out of order, so the sorted insert has to shift existing entries.
+    try rclass.constSet(&heap, c, Value.fromInt(3));
+    try rclass.constSet(&heap, a, Value.fromInt(1));
+    try rclass.constSet(&heap, d, Value.fromInt(4));
+    try rclass.constSet(&heap, b, Value.fromInt(2));
+
+    // Every name reads back its value regardless of the order it was set in.
+    try testing.expectEqual(Value.fromInt(1), rclass.constGet(a));
+    try testing.expectEqual(Value.fromInt(2), rclass.constGet(b));
+    try testing.expectEqual(Value.fromInt(3), rclass.constGet(c));
+    try testing.expectEqual(Value.fromInt(4), rclass.constGet(d));
+
+    // The entries are physically ordered by `SymbolId` — the invariant the binary
+    // search depends on.
+    const table = cast(ConstTable, rclass.constants);
+    for (table.slice(), 0..) |entry, i| {
+        if (i > 0) try testing.expect(@intFromEnum(table.slice()[i - 1].name) < @intFromEnum(entry.name));
+    }
+
+    // Rebinding overwrites in place; the entry count does not grow.
+    try rclass.constSet(&heap, c, Value.fromInt(30));
+    try testing.expectEqual(Value.fromInt(30), rclass.constGet(c));
+    try testing.expectEqual(@as(usize, 4), table.len);
+
+    // A still-undefined name is `qnil`.
+    const unknown = try symbols.intern(testing.allocator, "Z");
+    try testing.expectEqual(Value.qnil, rclass.constGet(unknown));
+}
 
 test "a string is a heap object the header can identify and size" {
     var gc = Gc.init(testing.allocator);

@@ -57,22 +57,11 @@ pub const VM = struct {
         // registers walked by a collection, and an unwritten one holds stray bytes.
         // `sp` is 0, so the stack walk is empty regardless.
         @memset(std.mem.sliceAsBytes(&vm.regs), Value.undef_fill_byte);
-        // The VM is the collector's root source for its whole life — the mutator roots
-        // (registers, stack) *and*, by delegation, the runtime's permanent ones (the
-        // class graph, the constants), which have to survive a collection with nothing
-        // executing. Registered before `bootstrap` allocates anything.
         rt.gc.register(vm);
-        // Before anything can allocate: every object's header names its class, so
-        // `String` has to exist before the first string does.
         try rt.bootstrap();
         return vm;
     }
 
-    /// The mutator's transient roots — the register file and the live prefix of the
-    /// value stack — followed by the runtime's permanent ones. Two halves because they
-    /// have two owners: only the interpreter knows its execution state, and only the
-    /// runtime knows the class graph and constants. The collector's root contract is a
-    /// `ctx` plus a comptime `visit`, so delegating is a direct call.
     pub fn forEachRoot(self: *VM, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *Value) void) void {
         for (&self.regs) |*slot| {
             if (slot.isHeapObject()) visit(ctx, slot);
