@@ -1,11 +1,11 @@
 const std = @import("std");
-const ir = @import("frontend/ir.zig");
+const ir = @import("ir.zig");
 const Insn = ir.InstructionListNode;
-const prism = @import("frontend/prism.zig");
-const Compiler = @import("frontend/compiler.zig").Compiler;
+const prism = @import("prism.zig");
+const Compiler = @import("compiler.zig").Compiler;
 const Scope = @import("scope.zig").Scope;
-const Globals = @import("globals.zig").Globals;
-const BasicBlock = @import("frontend/basic_block.zig").BasicBlock;
+const Globals = @import("../globals.zig").Globals;
+const BasicBlock = @import("basic_block.zig").BasicBlock;
 const BitMap = std.DynamicBitSetUnmanaged;
 
 pub const Interval = struct {

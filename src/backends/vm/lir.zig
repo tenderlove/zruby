@@ -1,13 +1,13 @@
 const std = @import("std");
 pub const Value = @import("../../value.zig").Value;
-const function_mod = @import("../../function.zig");
+const function_mod = @import("../../frontend/function.zig");
 const Function = function_mod.Function;
 const Interval = function_mod.Interval;
 const BasicBlock = @import("../../frontend/basic_block.zig").BasicBlock;
 const ir = @import("../../frontend/ir.zig");
 const Insn = ir.InstructionListNode;
 const parcopy = @import("../../utils/parcopy.zig");
-const regalloc = @import("../../regalloc.zig");
+const regalloc = @import("../regalloc.zig");
 const Globals = @import("../../globals.zig").Globals;
 
 pub const Reg = u16;

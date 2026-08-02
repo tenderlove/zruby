@@ -2,13 +2,13 @@ const std = @import("std");
 const prism = @import("frontend/prism.zig");
 const Compiler = @import("frontend/compiler.zig").Compiler;
 const g = @import("globals.zig");
-const function_mod = @import("function.zig");
+const function_mod = @import("frontend/function.zig");
 const IonGraph = @import("printers/iongraph.zig").IonGraph;
 const ascii_printer = @import("printers/ascii.zig");
 const live_ranges_printer = @import("printers/live_ranges.zig");
 const allocation_printer = @import("printers/allocation.zig");
 const Function = function_mod.Function;
-const Scope = @import("scope.zig").Scope;
+const Scope = @import("frontend/scope.zig").Scope;
 const Allocator = std.mem.Allocator;
 const clap = @import("clap");
 const vm_interp = @import("backends/vm/interpreter.zig");
@@ -328,7 +328,7 @@ test {
     _ = @import("object.zig");
     _ = @import("symbol.zig");
     _ = @import("utils/parcopy.zig");
-    _ = @import("regalloc.zig");
+    _ = @import("backends/regalloc.zig");
     _ = @import("backends/vm/lir.zig");
     _ = @import("backends/vm/interpreter.zig");
     // The Zig collector's own tests assert reclamation against its sweep list and

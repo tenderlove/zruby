@@ -3,9 +3,9 @@ const prism = @import("prism.zig");
 const Globals = @import("../globals.zig").Globals;
 const ir = @import("ir.zig");
 const Insn = ir.InstructionListNode;
-const function = @import("../function.zig");
+const function = @import("function.zig");
 const BasicBlock = @import("basic_block.zig").BasicBlock;
-const Scope = @import("../scope.zig").Scope;
+const Scope = @import("scope.zig").Scope;
 
 const c = @import("prism_c");
 

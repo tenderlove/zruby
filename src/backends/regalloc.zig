@@ -1,6 +1,6 @@
 const std = @import("std");
-const ir = @import("frontend/ir.zig");
-const Interval = @import("function.zig").Interval;
+const ir = @import("../frontend/ir.zig");
+const Interval = @import("../frontend/function.zig").Interval;
 
 const FreeReg = union(enum) {
     failed, // couldn't allocate

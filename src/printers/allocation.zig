@@ -1,8 +1,8 @@
 const std = @import("std");
-const function_mod = @import("../function.zig");
+const function_mod = @import("../frontend/function.zig");
 const Function = function_mod.Function;
 const Interval = function_mod.Interval;
-const regalloc = @import("../regalloc.zig");
+const regalloc = @import("../backends/regalloc.zig");
 const ascii = @import("ascii.zig");
 const live_ranges = @import("live_ranges.zig");
 
