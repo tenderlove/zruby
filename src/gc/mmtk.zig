@@ -2,14 +2,14 @@
 //! reclamation and collects *at allocation* — inside `mmtk.alloc`'s slow path when
 //! the fixed heap fills (see `object.allocCell`) — so there is nothing here for a
 //! mutator to drive. This type exists only to give `VM.eval` a `Gc` with the same
-//! shape as the in-tree collector (`gc.zig`), so the VM stays backend-agnostic with
+//! shape as the in-tree collector (`gc/dummy.zig`), so the VM stays backend-agnostic with
 //! no `switch (gc_backend)`.
 
 const std = @import("std");
-const object = @import("object.zig");
+const object = @import("../object.zig");
 const Heap = object.Heap;
-const Value = @import("value.zig").Value;
-const mmtk = @import("mmtk.zig");
+const Value = @import("../value.zig").Value;
+const mmtk = @import("mmtk_ffi.zig");
 
 pub const Gc = struct {
     /// Always false: MMTk collects *at allocation* (inside `mmtk.alloc`), so a

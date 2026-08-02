@@ -16,8 +16,8 @@
 //! address 15. The filtering is `Value.isHeapObject`, on this side, always.
 
 const std = @import("std");
-const object = @import("object.zig");
-const Value = @import("value.zig").Value;
+const object = @import("../object.zig");
+const Value = @import("../value.zig").Value;
 
 /// A C-ABI callback (provided by the Rust side) that records one slot, given the
 /// address of the word holding a verbatim object reference. Matches Rust's

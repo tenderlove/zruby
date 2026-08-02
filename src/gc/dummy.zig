@@ -1,6 +1,6 @@
 const std = @import("std");
-const Value = @import("value.zig").Value;
-const object = @import("object.zig");
+const Value = @import("../value.zig").Value;
+const object = @import("../object.zig");
 const Heap = object.Heap;
 
 /// A tracing mark-sweep collector — the in-Zig stand-in for an MMTk `MarkSweep`

@@ -13,14 +13,14 @@
 //! no stack.
 
 const std = @import("std");
-const object = @import("object.zig");
-const Value = @import("value.zig").Value;
+const object = @import("../object.zig");
+const Value = @import("../value.zig").Value;
 const Heap = object.Heap;
 const Gc = object.Gc;
 const gc_roots = @import("gc_roots.zig");
-const mmtk = @import("mmtk.zig");
-const vm_interp = @import("backends/vm/interpreter.zig");
-const fixtures = @import("backends/vm/test_fixtures.zig");
+const mmtk = @import("mmtk_ffi.zig");
+const vm_interp = @import("../backends/vm/interpreter.zig");
+const fixtures = @import("../backends/vm/test_fixtures.zig");
 
 // A fixed set of root slots for the test, walked by `rootWalk`. A module global
 // because `RootWalker` is a bare function pointer (no closure): the GC worker

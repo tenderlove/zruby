@@ -38,7 +38,7 @@ pub fn main(init: std.process.Init) !void {
     // allocation is already served from its heap. (Allocation also self-inits
     // lazily, but doing it here keeps startup cost off the hot path.) Pruned at
     // comptime under the default Zig backend.
-    if (build_options.gc_backend == .mmtk) @import("mmtk.zig").ensureInit();
+    if (build_options.gc_backend == .mmtk) @import("gc/mmtk_ffi.zig").ensureInit();
 
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
@@ -335,9 +335,9 @@ test {
     // cell count, neither of which MMTk has. Under `-Dgc=mmtk`, `object.Gc` resolves
     // to `mmtk_gc.Gc` and nothing else imports `gc.zig`, so this line is the only
     // thing that would pull it in.
-    if (build_options.gc_backend == .zig) _ = @import("gc.zig");
+    if (build_options.gc_backend == .zig) _ = @import("gc/dummy.zig");
     // MMTk-specific tests (real MarkSweep reclamation) exist only under -Dgc=mmtk;
     // the import stays out of the default binary so it needs no Rust toolchain.
-    if (build_options.gc_backend == .mmtk) _ = @import("mmtk_test.zig");
+    if (build_options.gc_backend == .mmtk) _ = @import("gc/mmtk_test.zig");
     @import("std").testing.refAllDecls(@This());
 }
