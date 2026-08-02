@@ -1,5 +1,5 @@
 const std = @import("std");
-const Function = @import("function.zig").Function;
+const Function = @import("../function.zig").Function;
 const BasicBlock = @import("basic_block.zig").BasicBlock;
 const Insn = @import("ir.zig").InstructionListNode;
 

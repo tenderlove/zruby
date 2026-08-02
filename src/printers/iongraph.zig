@@ -1,8 +1,8 @@
 const std = @import("std");
 const function_mod = @import("../function.zig");
 const Function = function_mod.Function;
-const BasicBlock = @import("../basic_block.zig").BasicBlock;
-const ir = @import("../ir.zig");
+const BasicBlock = @import("../frontend/basic_block.zig").BasicBlock;
+const ir = @import("../frontend/ir.zig");
 
 // ion.json schema, version 1. Mirrors mozilla-spidermonkey/iongraph's
 // src/iongraph.ts — when that schema bumps, diff against this file.

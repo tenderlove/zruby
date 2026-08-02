@@ -1,9 +1,9 @@
-const ir = @import("ir.zig");
+const ir = @import("frontend/ir.zig");
 const Insn = ir.InstructionListNode;
 const std = @import("std");
 const function = @import("function.zig");
 const Function = function.Function;
-const BasicBlock = @import("basic_block.zig").BasicBlock;
+const BasicBlock = @import("frontend/basic_block.zig").BasicBlock;
 const assert = @import("std").debug.assert;
 
 pub const Scope = struct {

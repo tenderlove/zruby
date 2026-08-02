@@ -1,8 +1,8 @@
 const std = @import("std");
-const Scope = @import("scope.zig").Scope;
+const Scope = @import("../scope.zig").Scope;
 const ir = @import("ir.zig");
 const Insn = ir.InstructionListNode;
-const Function = @import("function.zig").Function;
+const Function = @import("../function.zig").Function;
 const BitMap = std.DynamicBitSetUnmanaged;
 
 pub const BasicBlock = struct {

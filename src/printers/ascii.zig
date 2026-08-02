@@ -1,8 +1,8 @@
 const std = @import("std");
 const function_mod = @import("../function.zig");
 const Function = function_mod.Function;
-const BasicBlock = @import("../basic_block.zig").BasicBlock;
-const ir = @import("../ir.zig");
+const BasicBlock = @import("../frontend/basic_block.zig").BasicBlock;
+const ir = @import("../frontend/ir.zig");
 
 /// Dumps a CFG in Cranelift-ish `.clif` shape:
 ///

@@ -1,5 +1,5 @@
 const std = @import("std");
-const ir = @import("ir.zig");
+const ir = @import("frontend/ir.zig");
 const Interval = @import("function.zig").Interval;
 
 const FreeReg = union(enum) {

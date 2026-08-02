@@ -2,8 +2,8 @@ const std = @import("std");
 const function_mod = @import("../function.zig");
 const Function = function_mod.Function;
 const Interval = function_mod.Interval;
-const BasicBlock = @import("../basic_block.zig").BasicBlock;
-const ir = @import("../ir.zig");
+const BasicBlock = @import("../frontend/basic_block.zig").BasicBlock;
+const ir = @import("../frontend/ir.zig");
 const ascii = @import("ascii.zig");
 
 /// Dumps the ascii CFG (right) with a live-range grid down the left margin.
