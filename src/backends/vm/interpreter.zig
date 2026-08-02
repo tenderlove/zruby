@@ -1,5 +1,4 @@
 const std = @import("std");
-const build_options = @import("build_options");
 const lir = @import("lir.zig");
 const Value = @import("../../value.zig").Value;
 const function_mod = @import("../../frontend/function.zig");
@@ -7,10 +6,6 @@ const Function = function_mod.Function;
 const Globals = @import("../../globals.zig").Globals;
 const object = @import("../../object.zig");
 const Gc = object.Gc;
-const Heap = object.Heap;
-const symbol = @import("../../symbol.zig");
-const SymbolId = symbol.SymbolId;
-const SymbolTable = symbol.SymbolTable;
 const Runtime = @import("../../runtime.zig").Runtime;
 
 pub const VM = struct {
@@ -1331,6 +1326,6 @@ test "eval balances the value stack across a frame" {
     try testing.expectEqual(Value.fromInt(4), try vm.eval(iseq));
     // Every push had its pop and the frame gave its slots back, so the next frame starts
     // where this one did. A leak here is unbounded: it is per call, not per program.
-    try testing.expectEqual(@as(usize, 0), vm.sp);
+    try testing.expectEqual(0, vm.sp);
     try testing.expectEqual(@as(?*ControlFrame, null), vm.frame);
 }
