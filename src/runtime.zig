@@ -107,7 +107,9 @@ pub const Runtime = struct {
     // Boots a class under another class, but also registers it as a global
     fn bootClass(self: *Runtime, outer: ?Value, name: []const u8, super: Value) !Value {
         _ = outer;
+
         const cls = try self.classBoot(Value.qnil, super);
+
         _ = try self.symbols.intern(self.mem, name);
         try self.registerGlobal(cls);
         // FIXME: we need to set constants
@@ -124,7 +126,7 @@ pub const Runtime = struct {
     pub fn classOf(self: *const Runtime, v: Value) Value {
         // Fixnums first: the one case that is a bit pattern rather than a distinct
         // word, and the common one.
-        if (v.isFixnum()) return self.constGet(self.symbols.lookup("Integer").?);
+        if (v.isFixnum()) return self.Integer;
         if (v.isHeapObject()) {
             const cls = object.headerOf(v).class;
             // Only `ArrayBuffer` and a mid-bootstrap class cell are classless, and
@@ -134,11 +136,9 @@ pub const Runtime = struct {
         }
 
         return switch (v) {
-            .qnil => self.constGet(self.symbols.lookup("NilClass").?),
-            .qtrue => self.constGet(self.symbols.lookup("TrueClass").?),
-            .qfalse => self.constGet(self.symbols.lookup("FalseClass").?),
-            // `qundef` is not a Ruby object: it is the frame fill, and asking for its
-            // class is a bug in the caller, not a case to answer.
+            .qnil => self.NilClass,
+            .qtrue => self.TrueClass,
+            .qfalse => self.FalseClass,
             .qundef => unreachable,
             // What is left is the `absent` zero and the flonum (`010`) and Symbol
             // (`110`) tags `value.zig` reserves but nothing constructs yet.
@@ -270,38 +270,18 @@ test "the bootstrap classes including the knot Class.class == Class" {
 }
 
 test "classOf answers for every kind of Value, immediates included" {
-    return error.SkipZigTest;
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
 
-    // const mem = testing.allocator;
-    // const rt = try bootedRuntime(mem);
-    // defer rt.deinit();
+    try testing.expectEqual(rt.Integer, rt.classOf(Value.fromInt(1)));
+    try testing.expectEqual(rt.NilClass, rt.classOf(Value.qnil));
+    try testing.expectEqual(rt.TrueClass, rt.classOf(Value.qtrue));
+    try testing.expectEqual(rt.FalseClass, rt.classOf(Value.qfalse));
+    try testing.expectEqual(rt.String, rt.classOf(try rt.newString("hello")));
 
-    // // A switch rather than a list of asserts, so a class added to `ClassId` is a
-    // // compile error here until someone decides what `Value` reaches it. The
-    // // bootstrap classes that are not the class of any *immediate* are the ones whose
-    // // instances have a header to read, and `.class` covers the class objects.
-    // for (std.enums.values(ClassId)) |id| {
-    //     const v: Value = switch (id) {
-    //         .integer => Value.fromInt(-7),
-    //         .nil_class => .qnil,
-    //         .true_class => .qtrue,
-    //         .false_class => .qfalse,
-    //         .string => try rt.newString("x"),
-    //         .array => try rt.newArray(1),
-    //         // Not the class of anything an expression can produce yet: `Object.new`,
-    //         // `Module.new` and instances of `BasicObject` need an allocator per class,
-    //         // which arrives with `class Foo; end`. A class object stands in, and its
-    //         // class is `Class` — checked in the bootstrap-graph test above.
-    //         .basic_object, .object, .module, .class => continue,
-    //     };
-    //     try testing.expectEqual(rt.classValue(id), rt.classOf(v));
-    // }
-
-    // // Fixnum classification is a bit-pattern test, not a word comparison, so check
-    // // more than one — including the boundaries, where a shifted sign bit would show.
-    // for ([_]i64{ 0, 1, -1, Value.FIXNUM_MAX, Value.FIXNUM_MIN }) |i| {
-    //     try testing.expectEqual(rt.classValue(.integer), rt.classOf(Value.fromInt(i)));
-    // }
+    const cls = try rt.defineClass("Foo", rt.Object);
+    try testing.expectEqual(rt.Class, rt.classOf(cls));
 }
 
 test "a class held only by its constant survives a collection with nothing executing" {
