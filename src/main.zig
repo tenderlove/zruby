@@ -327,7 +327,7 @@ test {
     _ = @import("value.zig");
     _ = @import("object.zig");
     _ = @import("symbol.zig");
-    _ = @import("parcopy.zig");
+    _ = @import("utils/parcopy.zig");
     _ = @import("regalloc.zig");
     _ = @import("backends/vm/lir.zig");
     _ = @import("backends/vm/interpreter.zig");

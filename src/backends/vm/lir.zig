@@ -6,7 +6,7 @@ const Interval = function_mod.Interval;
 const BasicBlock = @import("../../basic_block.zig").BasicBlock;
 const ir = @import("../../ir.zig");
 const Insn = ir.InstructionListNode;
-const parcopy = @import("../../parcopy.zig");
+const parcopy = @import("../../utils/parcopy.zig");
 const regalloc = @import("../../regalloc.zig");
 const Globals = @import("../../globals.zig").Globals;
 

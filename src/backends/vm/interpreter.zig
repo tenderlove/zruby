@@ -107,20 +107,26 @@ pub const VM = struct {
         object.cast(object.RClass, self.Class).setClasspath(try self.newString("Class"));
         object.cast(object.RClass, self.String).setClasspath(try self.newString("String"));
 
+        try self.constSet(self.Object, try self.intern("BasicObject"), self.BasicObject);
+        try self.constSet(self.Object, try self.intern("Object"), self.Object);
+        try self.constSet(self.Object, try self.intern("Module"), self.Module);
+        try self.constSet(self.Object, try self.intern("Class"), self.Class);
+        try self.constSet(self.Object, try self.intern("String"), self.String);
+
         // Use normal public API for setting up classes
-        self.Refinement = try self.defineClassUnder(self.Object, "Refinement", self.Module);
+        self.Refinement = try self.defineClass("Refinement", self.Module);
         try self.registerGlobal(self.Refinement);
 
-        self.Array = try self.defineClassUnder(self.Object, "Array", self.Object);
+        self.Array = try self.defineClass("Array", self.Object);
         try self.registerGlobal(self.Array);
 
-        self.Numeric = try self.defineClassUnder(self.Object, "Numeric", self.Object);
+        self.Numeric = try self.defineClass("Numeric", self.Object);
         try self.registerGlobal(self.Numeric);
 
-        self.Integer = try self.defineClassUnder(self.Object, "Integer", self.Numeric);
+        self.Integer = try self.defineClass("Integer", self.Numeric);
         try self.registerGlobal(self.Integer);
 
-        self.NilClass = try self.defineClassUnder(self.Object, "NilClass", self.Object);
+        self.NilClass = try self.defineClass("NilClass", self.Object);
         try self.registerGlobal(self.NilClass);
 
         self.TrueClass = try self.defineClassUnder(self.Object, "TrueClass", self.Object);
@@ -132,6 +138,10 @@ pub const VM = struct {
 
     fn classBoot(self: *VM, name: Value, super: Value) !Value {
         return try self.heap.newClass(name, super, self.Class);
+    }
+
+    fn intern(self: *VM, string: []const u8) !SymbolId {
+        return try self.symbols.intern(self.mem, string);
     }
 
     // Boots a class under another class, but also registers it as a global
@@ -191,17 +201,20 @@ pub const VM = struct {
         return try self.defineClassUnder(self.Object, name, super);
     }
 
-    /// Bind `name` to `value` at top level. Interns `name`, taking a copy of the bytes
-    /// — see `SymbolTable.intern`.
-    pub fn defineConst(self: *VM, name: []const u8, value: Value) !void {
-        const id = try self.symbols.intern(self.mem, name);
+    pub fn constSet(self: *VM, class: Value, id: SymbolId, val: Value) !void {
+        _ = class;
         for (self.constants.items) |*c| {
             if (c.name == id) {
-                c.value = value;
+                c.value = val;
                 return;
             }
         }
-        try self.constants.append(self.mem, .{ .name = id, .value = value });
+        try self.constants.append(self.mem, .{ .name = id, .value = val });
+    }
+
+    pub fn defineConst(self: *VM, name: []const u8, value: Value) !void {
+        const id = try self.symbols.intern(self.mem, name);
+        return try self.constSet(self.Object, id, value);
     }
 
     pub fn constGet(self: *const VM, id: SymbolId) Value {
