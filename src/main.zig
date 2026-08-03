@@ -287,6 +287,8 @@ fn showValue(w: *std.Io.Writer, value: Value) !void {
             // it, and no `Value` the VM puts in a register points at one.
             .array_buffer => return w.writeAll("#<ArrayBuffer>"),
             .const_table => return w.writeAll("#<ConstTable>"),
+            .hash => return w.writeAll("#<Hash>"),
+            .st_hash => return w.writeAll("#<StHash>"),
         }
     }
 
@@ -328,14 +330,15 @@ test {
     _ = @import("value.zig");
     _ = @import("object.zig");
     _ = @import("symbol.zig");
+    _ = @import("hash.zig");
     _ = @import("utils/parcopy.zig");
     _ = @import("backends/regalloc.zig");
     _ = @import("backends/vm/lir.zig");
     _ = @import("backends/vm/interpreter.zig");
     // The Zig collector's own tests assert reclamation against its sweep list and
-    // cell count, neither of which MMTk has. Under `-Dgc=mmtk`, `object.Gc` resolves
-    // to `mmtk_gc.Gc` and nothing else imports `gc.zig`, so this line is the only
-    // thing that would pull it in.
+    // cell count, neither of which MMTk has. `gc.zig` selects the backend, so under
+    // `-Dgc=mmtk` the dummy collector is never referenced; this line pulls its tests
+    // into the default (`.zig`) build, where they apply.
     if (build_options.gc_backend == .zig) _ = @import("gc/dummy.zig");
     // MMTk-specific tests (real MarkSweep reclamation) exist only under -Dgc=mmtk;
     // the import stays out of the default binary so it needs no Rust toolchain.

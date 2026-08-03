@@ -1,16 +1,11 @@
 const std = @import("std");
 const Value = @import("value.zig").Value;
-const build_options = @import("build_options");
 const symbol = @import("symbol.zig");
 const SymbolId = symbol.SymbolId;
 const SymbolTable = symbol.SymbolTable;
-
-const backend = build_options.gc_backend;
-
-pub const Gc = if (backend == .zig)
-    @import("gc/dummy.zig").Gc
-else
-    @import("gc/mmtk.zig").Gc;
+const Gc = @import("gc.zig").Gc;
+const Heap = @import("heap.zig").Heap;
+const hash = @import("hash.zig");
 
 pub const Layout = enum(u8) {
     string,
@@ -18,7 +13,13 @@ pub const Layout = enum(u8) {
     array_buffer,
     class,
     const_table,
-    // bignum, object, hash, ... (later)
+    /// The Ruby hash object (`RHash`). Fixed size; carries the class and references
+    /// its `StHash` table.
+    hash,
+    /// The hash's `st_table` + `[entries | bins]` block (`StHash`) — reached only
+    /// through an `RHash`'s `table` slot, replaced wholesale on rebuild.
+    st_hash,
+    // bignum, object, ... (later)
 };
 
 /// The common prefix of every heap object: two words, 8-byte aligned, so a
@@ -60,6 +61,19 @@ pub const RString = struct {
     header: ObjectHeader,
     len: usize,
 
+    pub fn init(mem: *Heap, bytes: []const u8, class: Value) !Value {
+        // One cell holds the whole string: header + inline chars.
+        const words = try mem.allocCell(RString.cellSize(bytes.len));
+        const obj: *RString = @ptrCast(words.ptr);
+        obj.* = .{
+            .header = .{ .bits = .{ .layout = .string }, .class = class },
+            .len = bytes.len,
+        };
+        const dst: [*]u8 = @ptrFromInt(@intFromPtr(obj) + @sizeOf(RString));
+        @memcpy(dst[0..bytes.len], bytes);
+        return Value.fromHeapPtr(obj);
+    }
+
     /// Total heap-cell size for a string of `len` bytes, rounded up so the
     /// next object stays aligned.
     pub fn cellSize(len: usize) usize {
@@ -76,6 +90,22 @@ pub const RArray = struct {
     header: ObjectHeader,
     /// Heap reference to this array's `ArrayBuffer`.
     buf: Value,
+
+    pub fn init(mem: *Heap, cap: usize, class: Value) !Value {
+        const buf_words = try mem.allocCell(ArrayBuffer.cellSize(cap));
+        const buf: *ArrayBuffer = @ptrCast(buf_words.ptr);
+        buf.* = .{ .header = .{ .bits = .{ .layout = .array_buffer } }, .len = 0, .cap = cap };
+
+        var buf_val = Value.fromHeapPtr(buf);
+        mem.pushTempRoot(&buf_val); // Temp root so we can allocate
+        defer mem.popTempRoot();
+
+        const arr_words = try mem.allocCell(@sizeOf(RArray));
+        const arr: *RArray = @ptrCast(arr_words.ptr);
+        arr.header = .{ .bits = .{ .layout = .array }, .class = class };
+        mem.writeRef(Value.fromHeapPtr(arr), &arr.buf, buf_val);
+        return Value.fromHeapPtr(arr);
+    }
 
     fn buffer(self: *const RArray) *ArrayBuffer {
         return @ptrCast(@alignCast(self.buf.asHeapPtr()));
@@ -94,8 +124,6 @@ pub const RArray = struct {
     }
 };
 
-// An array's element buffer cell. Internal to the object model — reached only through
-// the `RArray` that owns it (`RArray.buffer`); nothing outside `object.zig` names it.
 const ArrayBuffer = struct {
     header: ObjectHeader,
     len: usize,
@@ -125,9 +153,6 @@ const ArrayBuffer = struct {
     }
 };
 
-/// A Class object. Fixed-size: its references beyond the header are `super`, the
-/// `classpath` name, and `constants` — a heap reference to a `ConstTable` cell, or
-/// `absent` until the first constant is defined. The method table adds one more.
 pub const RClass = struct {
     header: ObjectHeader,
     super: Value,
@@ -139,6 +164,17 @@ pub const RClass = struct {
     /// Slots in a class's first `ConstTable`. Small: most classes name a handful of
     /// constants, and the table grows (spills to a bigger cell) once that lands.
     const initial_const_cap: usize = 4;
+
+    pub fn init(mem: *Heap, classpath: Value, super: Value, class: Value) !Value {
+        const words = try mem.allocCell(@sizeOf(RClass));
+        const cls: *RClass = @ptrCast(words.ptr);
+        cls.* = .{
+            .header = .{ .bits = .{ .layout = .class }, .class = class },
+            .super = super,
+            .classpath = classpath,
+        };
+        return Value.fromHeapPtr(cls);
+    }
 
     pub fn getName(_: *RClass) []const u8 {
         // FIXME: actually figure out the name
@@ -175,7 +211,7 @@ pub const RClass = struct {
         }
 
         if (!cast(RClass, cls).constants.isHeapObject()) {
-            const table = try heap.newConstTable(initial_const_cap);
+            const table = try ConstTable.init(heap,initial_const_cap);
             // Re-derive `self` after the allocation, then repoint through the barrier.
             heap.writeRef(cls, &cast(RClass, cls).constants, table);
         }
@@ -201,6 +237,16 @@ const ConstTable = struct {
     cap: usize,
     // `cap` inline `RClass.Constant` entries follow the header, addressed by offset.
 
+    pub fn init(mem: *Heap, cap: usize) !Value {
+        const words = try mem.allocCell(ConstTable.cellSize(cap));
+        const tbl: *ConstTable = @ptrCast(words.ptr);
+        tbl.* = .{
+            .header = .{ .bits = .{ .layout = .const_table } },
+            .len = 0,
+            .cap = cap,
+        };
+        return Value.fromHeapPtr(tbl);
+    }
     /// Total cell size for a table of `cap` entries, aligned for the next object.
     fn cellSize(cap: usize) usize {
         return std.mem.alignForward(usize, @sizeOf(ConstTable) + cap * @sizeOf(RClass.Constant), @alignOf(ConstTable));
@@ -259,7 +305,7 @@ const ConstTable = struct {
         heap.pushTempRoot(&old_val);
         defer heap.popTempRoot();
 
-        const new_val = try heap.newConstTable(self.cap * 2);
+        const new_val = try ConstTable.init(heap,self.cap * 2);
         // Re-derive `self` after the allocation; nothing allocates from here on.
         const old = cast(ConstTable, old_val);
         const new = cast(ConstTable, new_val);
@@ -270,139 +316,6 @@ const ConstTable = struct {
         return new_val;
     }
 };
-
-pub const Heap = struct {
-    pub const temp_root_cap: usize = 8;
-
-    gc: *Gc,
-
-    // Use temp roots when we need multiple allocations in Zig code.
-    // See pushTempRoot
-    temp_roots: [temp_root_cap]*Value = undefined,
-    temp_root_len: usize = 0,
-
-    pub fn init(gc: *Gc) Heap {
-        return .{ .gc = gc };
-    }
-
-    /// Pin `slot` as a root for the duration of the enclosing allocation(s) —
-    /// the invariant is that no heap object may be live across an `allocCell`
-    /// unless it is reachable from a root (the frame env or a temp root). Pair
-    /// every push with a `popTempRoot`, typically via `defer`.
-    pub fn pushTempRoot(self: *Heap, slot: *Value) void {
-        std.debug.assert(self.temp_root_len < temp_root_cap);
-        self.temp_roots[self.temp_root_len] = slot;
-        self.temp_root_len += 1;
-    }
-
-    pub fn popTempRoot(self: *Heap) void {
-        std.debug.assert(self.temp_root_len > 0);
-        self.temp_root_len -= 1;
-    }
-
-    /// Teardown. The `Gc` owns every object cell and frees them in its own `deinit`,
-    /// and `temp_roots` is inline, so there is no memory to release here — only a
-    /// registration to withdraw.
-    pub fn deinit(self: *Heap) void {
-        // Paired with a `Gc.registerHeap`, if the caller made one. A VM doesn't:
-        // `VM.forEachRoot` walks these temp roots itself. Identity-checked on the way
-        // out, so a heap going away cannot unroot one that registered after it.
-        self.gc.unregisterHeap(self);
-    }
-
-    /// Allocate one raw object cell of `size` bytes from the collector — the
-    /// seam between the object model and memory. `Gc.alloc` guarantees the
-    /// 8-byte alignment `Value` requires and records the cell for reclamation;
-    /// under MMTk it may collect first. The returned slice is the raw cell;
-    /// callers write the header.
-    fn allocCell(self: *Heap, size: usize) ![]u64 {
-        return self.gc.alloc(size);
-    }
-
-    /// Store `value` into `slot` (a field of heap object `obj`), running the
-    /// collector's write barrier — the mutation-side seam, paired with
-    /// `allocCell`. Like allocation, it delegates to the `Gc`, so callers mutate
-    /// through the heap and never touch the collector directly. No-op barrier
-    /// under MarkSweep; see `Gc.writeRef`.
-    pub fn writeRef(self: *Heap, obj: Value, slot: *Value, value: Value) void {
-        self.gc.writeRef(obj, slot, value);
-    }
-
-    /// Ask for a collection — the hook behind `GC.start`. What that means depends on
-    /// the backend: MMTk collects then and there, the Zig collector records the
-    /// request. See `Gc.requestGc`.
-    pub fn requestGc(self: *Heap) void {
-        self.gc.requestGc();
-    }
-
-    /// `class` is passed in rather than looked up: the class table belongs to the VM,
-    /// and the heap allocates cells. `Value.absent` makes a classless cell, which is
-    /// what the collector's own tests want.
-    pub fn newString(self: *Heap, bytes: []const u8, class: Value) !Value {
-        // One cell holds the whole string: header + inline chars.
-        const words = try self.allocCell(RString.cellSize(bytes.len));
-        const obj: *RString = @ptrCast(words.ptr);
-        obj.* = .{
-            .header = .{ .bits = .{ .layout = .string }, .class = class },
-            .len = bytes.len,
-        };
-        const dst: [*]u8 = @ptrFromInt(@intFromPtr(obj) + @sizeOf(RString));
-        @memcpy(dst[0..bytes.len], bytes);
-        return Value.fromHeapPtr(obj);
-    }
-
-    pub fn newClass(self: *Heap, classpath: Value, super: Value, class: Value) !Value {
-        const words = try self.allocCell(@sizeOf(RClass));
-        const cls: *RClass = @ptrCast(words.ptr);
-        cls.* = .{
-            .header = .{ .bits = .{ .layout = .class }, .class = class },
-            .super = super,
-            .classpath = classpath,
-        };
-        return Value.fromHeapPtr(cls);
-    }
-
-    /// A class's constant table, sized for `cap` entries. Classless (`absent`), like
-    /// `ArrayBuffer`: it is an implementation detail of the class that holds it, not a
-    /// Ruby object anything can name.
-    pub fn newConstTable(self: *Heap, cap: usize) !Value {
-        const words = try self.allocCell(ConstTable.cellSize(cap));
-        const tbl: *ConstTable = @ptrCast(words.ptr);
-        tbl.* = .{
-            .header = .{ .bits = .{ .layout = .const_table } },
-            .len = 0,
-            .cap = cap,
-        };
-        return Value.fromHeapPtr(tbl);
-    }
-
-    pub fn newArray(self: *Heap, cap: usize, class: Value) !Value {
-        // Two GC-managed cells: the element buffer and the array handle that
-        // points at it. Allocate the buffer first — if the handle's cell then
-        // fails, the buffer is a valid standalone garbage cell (reclaimed on the
-        // next sweep or at deinit), never a half-formed object the collector
-        // could trip over.
-        const buf_words = try self.allocCell(ArrayBuffer.cellSize(cap));
-        const buf: *ArrayBuffer = @ptrCast(buf_words.ptr);
-        // Classless (`class` defaults to `absent`, CRuby's `klass == 0`): a buffer
-        // is an implementation detail of the array holding it, not a Ruby object.
-        // Nothing in Ruby can name one, and `classOf` on one is a bug rather than a
-        // question with an answer.
-        buf.* = .{ .header = .{ .bits = .{ .layout = .array_buffer } }, .len = 0, .cap = cap };
-
-        var buf_val = Value.fromHeapPtr(buf);
-        self.pushTempRoot(&buf_val); // Temp root so we can allocate
-        defer self.popTempRoot();
-
-        const arr_words = try self.allocCell(@sizeOf(RArray));
-        const arr: *RArray = @ptrCast(arr_words.ptr);
-        arr.header = .{ .bits = .{ .layout = .array }, .class = class };
-        self.writeRef(Value.fromHeapPtr(arr), &arr.buf, buf_val);
-        return Value.fromHeapPtr(arr);
-    }
-};
-
-// ---- the two hooks MMTk needs from the VM ----
 
 /// View a heap `Value` as a pointer to a concrete object type.
 pub inline fn cast(comptime T: type, v: Value) *T {
@@ -433,6 +346,10 @@ pub fn sizeOf(v: Value) usize {
         .class => @sizeOf(RClass),
         // Variable-length like the buffers above: header + inline constant entries.
         .const_table => ConstTable.cellSize(cast(ConstTable, v).cap),
+        // The hash handle is fixed-size; its entries/bins live in the store below.
+        .hash => @sizeOf(hash.RHash),
+        // Variable-length: header + entries array + packed bins (see `hash.zig`).
+        .st_hash => hash.stHashCellSize(v),
     };
 }
 
@@ -479,6 +396,15 @@ pub fn forEachReference(
                 if (slot.isHeapObject()) visit(ctx, slot);
             }
         },
+        // The object's one reference (besides its class) is its table; the entries
+        // it holds are scanned when the collector traces that table.
+        .hash => {
+            const h = cast(hash.RHash, v);
+            if (h.table.isHeapObject()) visit(ctx, &h.table);
+        },
+        // The table owns the entry records. `hash.zig` walks the live range and
+        // reports each entry's key/record; the packed integer bins are never traced.
+        .st_hash => hash.stHashForEachRef(v, ctx, visit),
     }
 }
 
@@ -495,7 +421,7 @@ pub fn forEachReference(
 pub fn finalize(v: Value, backing: std.mem.Allocator) void {
     _ = backing;
     switch (headerOf(v).bits.layout) {
-        .string, .array, .array_buffer, .class, .const_table => {},
+        .string, .array, .array_buffer, .class, .const_table, .hash, .st_hash => {},
     }
 }
 
@@ -510,7 +436,7 @@ test "class constants: sorted insert and binary-search lookup" {
     var symbols: SymbolTable = .{};
     defer symbols.deinit(testing.allocator);
 
-    const class = try heap.newClass(Value.qnil, Value.absent, Value.absent);
+    const class = try RClass.init(&heap, Value.qnil, Value.absent, Value.absent);
     const rclass = cast(RClass, class);
 
     // Interned in one order (ascending `SymbolId`s)...
@@ -557,8 +483,8 @@ test "a string is a heap object the header can identify and size" {
     var heap = Heap.init(&gc);
     defer heap.deinit();
 
-    const string_class = try heap.newClass(Value.qnil, Value.absent, Value.absent);
-    const v = try heap.newString("hello", string_class);
+    const string_class = try RClass.init(&heap,Value.qnil, Value.absent, Value.absent);
+    const v = try RString.init(&heap,"hello", string_class);
     try testing.expect(v.isHeapObject());
     try testing.expectEqual(Layout.string, headerOf(v).bits.layout);
     try testing.expectEqual(RString.cellSize("hello".len), sizeOf(v));
@@ -579,9 +505,9 @@ test "layout and class are independent: a String subclass still sizes and scans 
     // compiles a class definition yet: `layout = .string`, but a class of its own.
     // This is the case the design exists for — the collector must answer from
     // `bits.layout` alone and never consult `class`.
-    const string_class = try heap.newClass(Value.qnil, Value.absent, Value.absent);
-    const my_string = try heap.newClass(Value.qnil, string_class, Value.absent);
-    const v = try heap.newString("hello", my_string);
+    const string_class = try RClass.init(&heap,Value.qnil, Value.absent, Value.absent);
+    const my_string = try RClass.init(&heap,Value.qnil, string_class, Value.absent);
+    const v = try RString.init(&heap,"hello", my_string);
 
     try testing.expectEqual(RString.cellSize("hello".len), sizeOf(v));
     try testing.expectEqualStrings("hello", cast(RString, v).slice());
@@ -607,8 +533,8 @@ test "string chars are inline: cell size grows with length" {
     var heap = Heap.init(&gc);
     defer heap.deinit();
 
-    const short = try heap.newString("hi", Value.absent);
-    const long = try heap.newString("a considerably longer string", Value.absent);
+    const short = try RString.init(&heap,"hi", Value.absent);
+    const long = try RString.init(&heap,"a considerably longer string", Value.absent);
     try testing.expect(sizeOf(long) > sizeOf(short));
     try testing.expectEqual(RString.cellSize(2), sizeOf(short));
 
@@ -627,8 +553,8 @@ test "a string's only reference is its class" {
     // The chars are raw bytes, so a string holds nothing of its own to trace — but
     // every object references its class, and that slot is reported before the
     // per-layout switch is even reached.
-    const string_class = try heap.newClass(Value.qnil, Value.absent, Value.absent);
-    const v = try heap.newString("no refs of its own", string_class);
+    const string_class = try RClass.init(&heap,Value.qnil, Value.absent, Value.absent);
+    const v = try RString.init(&heap,"no refs of its own", string_class);
     var count: usize = 0;
     forEachReference(v, &count, struct {
         fn f(c: *usize, _: *Value) void {
@@ -644,14 +570,14 @@ test "an array points at its buffer; the buffer holds the elements" {
     var heap = Heap.init(&gc);
     defer heap.deinit();
 
-    const array_class = try heap.newClass(Value.qnil, Value.absent, Value.absent);
-    const av = try heap.newArray(4, array_class);
+    const array_class = try RClass.init(&heap,Value.qnil, Value.absent, Value.absent);
+    const av = try RArray.init(&heap,4, array_class);
     const arr = cast(RArray, av);
 
     // Two references, two immediates.
-    arr.push(&heap, try heap.newString("a", Value.absent));
+    arr.push(&heap, try RString.init(&heap,"a", Value.absent));
     arr.push(&heap, Value.fromInt(123));
-    arr.push(&heap, try heap.newString("b", Value.absent));
+    arr.push(&heap, try RString.init(&heap,"b", Value.absent));
     arr.push(&heap, .qnil);
 
     const Counter = struct {
@@ -681,8 +607,8 @@ test "an array is two cells: a fixed handle and a variable-length buffer" {
     var heap = Heap.init(&gc);
     defer heap.deinit();
 
-    const small = try heap.newArray(2, Value.absent);
-    const big = try heap.newArray(64, Value.absent);
+    const small = try RArray.init(&heap,2, Value.absent);
+    const big = try RArray.init(&heap,64, Value.absent);
 
     // Object sizing is backend-agnostic: the handle is a fixed size; only the
     // buffer grows with capacity.

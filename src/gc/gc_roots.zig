@@ -17,6 +17,7 @@
 
 const std = @import("std");
 const object = @import("../object.zig");
+const Heap = @import("../heap.zig").Heap;
 const Value = @import("../value.zig").Value;
 
 /// A C-ABI callback (provided by the Rust side) that records one slot, given the
@@ -40,7 +41,7 @@ pub fn setRootWalker(w: ?RootWalker) void {
     root_walker = w;
 }
 
-var heap_root_source: ?*object.Heap = null;
+var heap_root_source: ?*Heap = null;
 
 /// Register (or clear, with `null`) a bare `Heap` whose temp-root handle scope should
 /// be scanned — freshly-allocated intermediates pinned across a nested allocation
@@ -49,13 +50,13 @@ var heap_root_source: ?*object.Heap = null;
 ///
 /// Only a heap with no VM needs this: `VM.forEachRoot` walks its own heap's temp
 /// roots, so a real run publishes them through `setRootWalker` above.
-pub fn setHeapRootSource(h: ?*object.Heap) void {
+pub fn setHeapRootSource(h: ?*Heap) void {
     heap_root_source = h;
 }
 
 /// Clear the registration, but only if `h` is the heap that holds it — so a heap
 /// going away cannot silently unroot a different one that registered after it.
-pub fn clearHeapRootSource(h: *object.Heap) void {
+pub fn clearHeapRootSource(h: *Heap) void {
     if (heap_root_source == h) heap_root_source = null;
 }
 

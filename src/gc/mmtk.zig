@@ -1,13 +1,13 @@
 //! The `Gc` the VM threads through under `-Dgc=mmtk`. MMTk owns tracing and
 //! reclamation and collects *at allocation* — inside `mmtk.alloc`'s slow path when
-//! the fixed heap fills (see `object.allocCell`) — so there is nothing here for a
+//! the fixed heap fills (see `Heap.allocCell`) — so there is nothing here for a
 //! mutator to drive. This type exists only to give `VM.eval` a `Gc` with the same
 //! shape as the in-tree collector (`gc/dummy.zig`), so the VM stays backend-agnostic with
 //! no `switch (gc_backend)`.
 
 const std = @import("std");
 const object = @import("../object.zig");
-const Heap = object.Heap;
+const Heap = @import("../heap.zig").Heap;
 const Value = @import("../value.zig").Value;
 const mmtk = @import("mmtk_ffi.zig");
 

@@ -5,7 +5,7 @@ const function_mod = @import("../../frontend/function.zig");
 const Function = function_mod.Function;
 const Globals = @import("../../globals.zig").Globals;
 const object = @import("../../object.zig");
-const Gc = object.Gc;
+const Gc = @import("../../gc.zig").Gc;
 const Runtime = @import("../../runtime.zig").Runtime;
 
 pub const VM = struct {
@@ -1154,7 +1154,6 @@ test "the root scan reports exactly the heap slots in the register file and the 
     // `classes` entry and the constant `bootstrap` bound to it.
     var base: Scan = .{};
     vm.forEachRoot(&base, Scan.visit);
-    //try testing.expectEqual(ClassId.count * 2, base.visited);
     try testing.expectEqual(@as(usize, 0), base.immediates);
 
     vm.regs[lir.ret] = try vm.rt.newString("live in a register");
@@ -1246,10 +1245,6 @@ test "a frame entered over a used stack region exposes none of the previous fram
     vm.sp = 2;
     var scan: Scan = .{};
     vm.forEachRoot(&scan, Scan.visit);
-    // The VM's permanent roots and nothing else — two per bootstrap class. The mutator
-    // contributes none: the registers are the fill, and both live stack slots read
-    // `qundef` rather than the strings the first frame left there.
-    //try testing.expectEqual(ClassId.count * 2, scan.visited);
 }
 
 test "eval reports a method it cannot dispatch" {

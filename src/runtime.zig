@@ -2,8 +2,8 @@ const std = @import("std");
 const build_options = @import("build_options");
 const Value = @import("value.zig").Value;
 const object = @import("object.zig");
-const Gc = object.Gc;
-const Heap = object.Heap;
+const Gc = @import("gc.zig").Gc;
+const Heap = @import("heap.zig").Heap;
 const symbol = @import("symbol.zig");
 const SymbolId = symbol.SymbolId;
 const SymbolTable = symbol.SymbolTable;
@@ -96,7 +96,7 @@ pub const Runtime = struct {
     }
 
     fn classBoot(self: *Runtime, name: Value, super: Value) !Value {
-        return try self.heap.newClass(name, super, self.Class);
+        return try object.RClass.init(&self.heap, name, super, self.Class);
     }
 
     fn intern(self: *Runtime, string: []const u8) !SymbolId {
@@ -177,11 +177,11 @@ pub const Runtime = struct {
     }
 
     pub fn newString(self: *Runtime, bytes: []const u8) !Value {
-        return self.heap.newString(bytes, self.String);
+        return object.RString.init(&self.heap, bytes, self.String);
     }
 
     pub fn newArray(self: *Runtime, cap: usize) !Value {
-        return self.heap.newArray(cap, self.constGet(self.symbols.lookup("Array").?));
+        return object.RArray.init(&self.heap, cap, self.constGet(self.symbols.lookup("Array").?));
     }
 
     /// The permanent roots — the object graph that has to survive a collection with

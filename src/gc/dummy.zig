@@ -1,7 +1,7 @@
 const std = @import("std");
 const Value = @import("../value.zig").Value;
 const object = @import("../object.zig");
-const Heap = object.Heap;
+const Heap = @import("../heap.zig").Heap;
 
 /// A tracing mark-sweep collector — the in-Zig stand-in for an MMTk `MarkSweep`
 /// plan. It is deliberately written against the *same three VM hooks* the MMTk
@@ -250,9 +250,9 @@ test "sweep reclaims objects no root points at, keeps the rooted ones" {
     // Classless cells throughout these tests (`Value.absent`, CRuby's `klass == 0`):
     // the class table is the VM's, and sizing, tracing and sweeping never read it.
     // `newClass` is the exception, since a class graph is what it is under test.
-    const keep = try heap.newString("rooted", Value.absent);
-    _ = try heap.newString("garbage 1", Value.absent); // reachable from nothing
-    _ = try heap.newString("garbage 2", Value.absent);
+    const keep = try object.RString.init(&heap,"rooted", Value.absent);
+    _ = try object.RString.init(&heap,"garbage 1", Value.absent); // reachable from nothing
+    _ = try object.RString.init(&heap,"garbage 2", Value.absent);
     try testing.expectEqual(3, gc.cellCount());
 
     var slots = [_]Value{keep};
@@ -272,11 +272,11 @@ test "tracing keeps objects reachable only transitively through an array" {
     var heap = Heap.init(&gc);
     defer heap.deinit();
 
-    const arr_v = try heap.newArray(2, Value.absent);
+    const arr_v = try object.RArray.init(&heap,2, Value.absent);
     const arr = object.cast(object.RArray, arr_v);
-    const inner = try heap.newString("held only by the array", Value.absent);
+    const inner = try object.RString.init(&heap,"held only by the array", Value.absent);
     arr.push(&heap, inner);
-    _ = try heap.newString("unreachable", Value.absent); // dropped
+    _ = try object.RString.init(&heap,"unreachable", Value.absent); // dropped
     // Array handle + its buffer + inner string + unreachable string.
     try testing.expectEqual(4, gc.cellCount());
 
@@ -299,11 +299,11 @@ test "a reference cycle does not wedge the mark phase" {
 
     // a <-> b, both reachable from a root; plus one piece of garbage. Each
     // array is two cells (handle + buffer), so six cells in all.
-    const a = try heap.newArray(1, Value.absent);
-    const b = try heap.newArray(1, Value.absent);
+    const a = try object.RArray.init(&heap,1, Value.absent);
+    const b = try object.RArray.init(&heap,1, Value.absent);
     object.cast(object.RArray, a).push(&heap, b);
     object.cast(object.RArray, b).push(&heap, a); // cycle
-    _ = try heap.newArray(1, Value.absent); // unrooted garbage
+    _ = try object.RArray.init(&heap,1, Value.absent); // unrooted garbage
 
     var slots = [_]Value{a};
     var roots = Roots{ .slots = &slots };
@@ -319,8 +319,8 @@ test "collecting with no live roots reclaims everything" {
     var heap = Heap.init(&gc);
     defer heap.deinit();
 
-    _ = try heap.newString("x", Value.absent);
-    _ = try heap.newArray(3, Value.absent); // handle + buffer
+    _ = try object.RString.init(&heap,"x", Value.absent);
+    _ = try object.RArray.init(&heap,3, Value.absent); // handle + buffer
 
     var slots = [_]Value{ Value.qnil, Value.fromInt(42) }; // no heap objects
     var roots = Roots{ .slots = &slots };
@@ -336,8 +336,8 @@ test "a requested collection is armed, then retired by afterCollect" {
     var heap = Heap.init(&gc);
     defer heap.deinit();
 
-    const keep = try heap.newString("survivor", Value.absent);
-    _ = try heap.newString("garbage", Value.absent);
+    const keep = try object.RString.init(&heap,"survivor", Value.absent);
+    _ = try object.RString.init(&heap,"garbage", Value.absent);
     // Two cells is nowhere near the threshold, so nothing armed it on its own.
     try testing.expect(!gc.gc_requested);
 
@@ -363,7 +363,7 @@ test "a requested collection is armed, then retired by afterCollect" {
 
     // `GC.stress`: arm after *every* allocation, however small the heap.
     gc.gc_stress = true;
-    _ = try heap.newString("armed the moment it exists", Value.absent);
+    _ = try object.RString.init(&heap,"armed the moment it exists", Value.absent);
     try testing.expect(gc.gc_requested);
     gc.gc_stress = false;
 
@@ -385,8 +385,8 @@ test "a class with no name in the table lives and dies with its instances" {
     // root. This is the case a class *table* could not express — an entry indexed by
     // an ever-growing id is a strong root, so a program generating classes at runtime
     // would never be able to reclaim one.
-    const anon = try heap.newClass(Value.qnil, Value.absent, Value.absent);
-    const inst = try heap.newString("an instance", anon);
+    const anon = try object.RClass.init(&heap,Value.qnil, Value.absent, Value.absent);
+    const inst = try object.RString.init(&heap,"an instance", anon);
 
     // Rooting only the *instance*: the class survives because the instance's header
     // references it, traced by `forEachReference` like any other slot.
@@ -415,10 +415,10 @@ test "a class traces its constant table, so a constant-only value survives" {
     // stack, named by no other table. `constSet` interns nothing, so a bare `SymbolId`
     // stands in for the name — the table only ever compares them for equality.
     const name: @import("../symbol.zig").SymbolId = @enumFromInt(1);
-    const holder = try heap.newClass(Value.qnil, Value.absent, Value.absent);
-    const secret = try heap.newString("only reachable via the constant", Value.absent);
+    const holder = try object.RClass.init(&heap,Value.qnil, Value.absent, Value.absent);
+    const secret = try object.RString.init(&heap,"only reachable via the constant", Value.absent);
     try object.cast(object.RClass, holder).constSet(&heap, name, secret);
-    const garbage = try heap.newString("unrooted garbage", Value.absent);
+    const garbage = try object.RString.init(&heap,"unrooted garbage", Value.absent);
 
     // Root only the class. The secret survives via class -> const_table -> value; the
     // garbage, which nothing references, is reclaimed.
@@ -437,8 +437,8 @@ test "a second collection with the same roots frees nothing more" {
     var heap = Heap.init(&gc);
     defer heap.deinit();
 
-    const keep = try heap.newString("survivor", Value.absent);
-    _ = try heap.newString("garbage", Value.absent);
+    const keep = try object.RString.init(&heap,"survivor", Value.absent);
+    _ = try object.RString.init(&heap,"garbage", Value.absent);
 
     var slots = [_]Value{keep};
     var roots = Roots{ .slots = &slots };

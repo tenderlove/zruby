@@ -15,8 +15,8 @@
 const std = @import("std");
 const object = @import("../object.zig");
 const Value = @import("../value.zig").Value;
-const Heap = object.Heap;
-const Gc = object.Gc;
+const Heap = @import("../heap.zig").Heap;
+const Gc = @import("../gc.zig").Gc;
 const gc_roots = @import("gc_roots.zig");
 const mmtk = @import("mmtk_ffi.zig");
 const vm_interp = @import("../backends/vm/interpreter.zig");
@@ -42,7 +42,7 @@ test "MMTk collects at allocation, reclaiming garbage without a forced GC" {
     // Classless cells (`Value.absent`): the class table is the VM's, and nothing MMTk
     // does with a cell — sizing it, tracing it, sweeping it — reads one.
     // One object we keep reachable for the whole run...
-    const keep = try heap.newString("survivor", Value.absent);
+    const keep = try object.RString.init(&heap,"survivor", Value.absent);
 
     // ...published as the sole root *before* allocating, so collections that
     // fire *during* the loop below keep it alive.
@@ -62,7 +62,7 @@ test "MMTk collects at allocation, reclaiming garbage without a forced GC" {
     const count = (mmtk.heap_size / cell) * 4; // ~4x the heap, in garbage
     var i: usize = 0;
     while (i < count) : (i += 1) {
-        _ = try heap.newString(filler, Value.absent);
+        _ = try object.RString.init(&heap,filler, Value.absent);
     }
 
     // The live set stayed bounded — garbage was reclaimed, not accumulated...
@@ -80,7 +80,7 @@ test "a temp root keeps an otherwise-unreachable object alive across alloc-time 
     // An object reachable from NO frame root — only from the temp-root scope.
     // This is exactly `newArray`'s situation: a freshly-allocated cell held in a
     // local while a second allocation (which may collect) runs.
-    const pinned = try heap.newString("pinned via temp root", Value.absent);
+    const pinned = try object.RString.init(&heap,"pinned via temp root", Value.absent);
     var slot = pinned;
     heap.pushTempRoot(&slot);
     defer heap.popTempRoot();
@@ -103,7 +103,7 @@ test "a temp root keeps an otherwise-unreachable object alive across alloc-time 
     const count = (mmtk.heap_size / cell) * 4;
     var i: usize = 0;
     while (i < count) : (i += 1) {
-        _ = try heap.newString(filler, Value.absent);
+        _ = try object.RString.init(&heap,filler, Value.absent);
     }
 
     // Survived only because `prizm_scan_roots` walks the temp-root scope. Remove
