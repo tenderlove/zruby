@@ -39,18 +39,18 @@ pub const Runtime = struct {
     class_count: usize = 0,
     symbols: SymbolTable = .{},
 
-    BasicObject: Value = undefined,
-    Object: Value = undefined,
-    Class: Value = undefined,
-    Module: Value = undefined,
-    Refinement: Value = undefined,
-    String: Value = undefined,
-    Array: Value = undefined,
-    Numeric: Value = undefined,
-    Integer: Value = undefined,
-    NilClass: Value = undefined,
-    TrueClass: Value = undefined,
-    FalseClass: Value = undefined,
+    cBasicObject: Value = undefined,
+    cObject: Value = undefined,
+    cClass: Value = undefined,
+    cModule: Value = undefined,
+    cRefinement: Value = undefined,
+    cString: Value = undefined,
+    cArray: Value = undefined,
+    cNumeric: Value = undefined,
+    cInteger: Value = undefined,
+    cNilClass: Value = undefined,
+    cTrueClass: Value = undefined,
+    cFalseClass: Value = undefined,
 
     pub fn init(mem: std.mem.Allocator, gc: Gc) !*Runtime {
         const rt = try mem.create(Runtime);
@@ -64,51 +64,51 @@ pub const Runtime = struct {
     /// Define enough of the class graph to start using the main API.
     pub fn bootstrap(self: *Runtime) !void {
         // Define enough stuff that we can start using the main API
-        self.BasicObject = try self.bootClass(null, "BasicObject", Value.qnil);
-        self.Object = try self.bootClass(null, "Object", self.BasicObject);
-        self.Module = try self.bootClass(self.Object, "Object", self.Object);
-        self.Class = try self.bootClass(self.Object, "Object", self.Module);
-        self.String = try self.bootClass(self.Object, "String", self.Object);
+        self.cBasicObject = try self.bootClass(null, "BasicObject", Value.qnil);
+        self.cObject = try self.bootClass(null, "Object", self.cBasicObject);
+        self.cModule = try self.bootClass(self.cObject, "Object", self.cObject);
+        self.cClass = try self.bootClass(self.cObject, "Object", self.cModule);
+        self.cString = try self.bootClass(self.cObject, "String", self.cObject);
 
-        object.cast(object.ObjectHeader, self.BasicObject).setClass(&self.heap, self.Class);
-        object.cast(object.ObjectHeader, self.Object).setClass(&self.heap, self.Class);
-        object.cast(object.ObjectHeader, self.Module).setClass(&self.heap, self.Class);
-        object.cast(object.ObjectHeader, self.Class).setClass(&self.heap, self.Class);
-        object.cast(object.ObjectHeader, self.String).setClass(&self.heap, self.Class);
+        object.cast(object.ObjectHeader, self.cBasicObject).setClass(&self.heap, self.cClass);
+        object.cast(object.ObjectHeader, self.cObject).setClass(&self.heap, self.cClass);
+        object.cast(object.ObjectHeader, self.cModule).setClass(&self.heap, self.cClass);
+        object.cast(object.ObjectHeader, self.cClass).setClass(&self.heap, self.cClass);
+        object.cast(object.ObjectHeader, self.cString).setClass(&self.heap, self.cClass);
 
-        object.cast(object.RClass, self.BasicObject).setClasspath(&self.heap, try self.newString("BasicObject"));
-        object.cast(object.RClass, self.Object).setClasspath(&self.heap, try self.newString("Object"));
-        object.cast(object.RClass, self.Module).setClasspath(&self.heap, try self.newString("Module"));
-        object.cast(object.RClass, self.Class).setClasspath(&self.heap, try self.newString("Class"));
-        object.cast(object.RClass, self.String).setClasspath(&self.heap, try self.newString("String"));
+        object.cast(object.RClass, self.cBasicObject).setClasspath(&self.heap, try self.newString("BasicObject"));
+        object.cast(object.RClass, self.cObject).setClasspath(&self.heap, try self.newString("Object"));
+        object.cast(object.RClass, self.cModule).setClasspath(&self.heap, try self.newString("Module"));
+        object.cast(object.RClass, self.cClass).setClasspath(&self.heap, try self.newString("Class"));
+        object.cast(object.RClass, self.cString).setClasspath(&self.heap, try self.newString("String"));
 
-        try self.constSet(self.Object, try self.intern("BasicObject"), self.BasicObject);
-        try self.constSet(self.Object, try self.intern("Object"), self.Object);
-        try self.constSet(self.Object, try self.intern("Module"), self.Module);
-        try self.constSet(self.Object, try self.intern("Class"), self.Class);
-        try self.constSet(self.Object, try self.intern("String"), self.String);
+        try self.constSet(self.cObject, try self.intern("BasicObject"), self.cBasicObject);
+        try self.constSet(self.cObject, try self.intern("Object"), self.cObject);
+        try self.constSet(self.cObject, try self.intern("Module"), self.cModule);
+        try self.constSet(self.cObject, try self.intern("Class"), self.cClass);
+        try self.constSet(self.cObject, try self.intern("String"), self.cString);
 
         // Use normal public API for setting up classes
-        self.Refinement = try self.defineClass("Refinement", self.Module);
-        try self.registerGlobal(self.Refinement);
+        self.cRefinement = try self.defineClass("Refinement", self.cModule);
+        try self.registerGlobal(self.cRefinement);
 
-        self.Array = try self.defineClass("Array", self.Object);
-        try self.registerGlobal(self.Array);
+        self.cArray = try self.defineClass("Array", self.cObject);
+        try self.registerGlobal(self.cArray);
 
-        self.Numeric = try self.defineClass("Numeric", self.Object);
-        try self.registerGlobal(self.Numeric);
+        self.cNumeric = try self.defineClass("Numeric", self.cObject);
+        try self.registerGlobal(self.cNumeric);
 
-        self.Integer = try self.defineClass("Integer", self.Numeric);
-        try self.registerGlobal(self.Integer);
+        self.cInteger = try self.defineClass("Integer", self.cNumeric);
+        try self.registerGlobal(self.cInteger);
 
-        self.NilClass = try self.defineClass("NilClass", self.Object);
-        try self.registerGlobal(self.NilClass);
+        self.cNilClass = try self.defineClass("NilClass", self.cObject);
+        try self.registerGlobal(self.cNilClass);
 
-        self.TrueClass = try self.defineClassUnder(self.Object, "TrueClass", self.Object);
-        try self.registerGlobal(self.TrueClass);
+        self.cTrueClass = try self.defineClassUnder(self.cObject, "TrueClass", self.cObject);
+        try self.registerGlobal(self.cTrueClass);
 
-        self.FalseClass = try self.defineClassUnder(self.Object, "FalseClass", self.Object);
-        try self.registerGlobal(self.FalseClass);
+        self.cFalseClass = try self.defineClassUnder(self.cObject, "FalseClass", self.cObject);
+        try self.registerGlobal(self.cFalseClass);
 
         // Built-in methods, now that the classes they hang off of exist.
         try RObject.initialize(self);
@@ -116,7 +116,7 @@ pub const Runtime = struct {
     }
 
     fn classBoot(self: *Runtime, name: Value, super: Value) !Value {
-        return try object.RClass.init(&self.heap, name, super, self.Class);
+        return try object.RClass.init(&self.heap, name, super, self.cClass);
     }
 
     fn intern(self: *Runtime, string: []const u8) !SymbolId {
@@ -147,7 +147,7 @@ pub const Runtime = struct {
     pub fn classOf(self: *const Runtime, v: Value) Value {
         // Fixnums first: the one case that is a bit pattern rather than a distinct
         // word, and the common one.
-        if (v.isFixnum()) return self.Integer;
+        if (v.isFixnum()) return self.cInteger;
         if (v.isHeapObject()) {
             const cls = object.headerOf(v).class;
             // Only `ArrayBuffer` and a mid-bootstrap class cell are classless, and
@@ -157,9 +157,9 @@ pub const Runtime = struct {
         }
 
         return switch (v) {
-            .qnil => self.NilClass,
-            .qtrue => self.TrueClass,
-            .qfalse => self.FalseClass,
+            .qnil => self.cNilClass,
+            .qtrue => self.cTrueClass,
+            .qfalse => self.cFalseClass,
             .qundef => unreachable,
             // What is left is the `absent` zero and the flonum (`010`) and Symbol
             // (`110`) tags `value.zig` reserves but nothing constructs yet.
@@ -189,7 +189,7 @@ pub const Runtime = struct {
     }
 
     pub fn defineClass(self: *Runtime, name: []const u8, super: Value) !Value {
-        return try self.defineClassUnder(self.Object, name, super);
+        return try self.defineClassUnder(self.cObject, name, super);
     }
 
     /// Define (or reopen) a top-level module. The mirror of `defineClass`: if the
@@ -197,11 +197,11 @@ pub const Runtime = struct {
     pub fn defineModule(self: *Runtime, name: []const u8) !Value {
         const n = try self.symbols.intern(self.mem, name);
 
-        if (self.Object.cast(object.RClass).constGet(n)) |constant| {
+        if (self.cObject.cast(object.RClass).constGet(n)) |constant| {
             if (!object.isModule(constant)) return error.NotAModule;
             return constant;
         } else {
-            const mod = try object.RClass.initModule(&self.heap, try self.newString(name), self.Module);
+            const mod = try object.RClass.initModule(&self.heap, try self.newString(name), self.cModule);
             return try self.defineConst(name, mod);
         }
     }
@@ -219,7 +219,7 @@ pub const Runtime = struct {
         self.heap.pushTempRoot(&slot);
         defer self.heap.popTempRoot();
         const id = try self.symbols.intern(self.mem, name);
-        try self.constSet(self.Object, id, slot);
+        try self.constSet(self.cObject, id, slot);
         return slot;
     }
 
@@ -227,7 +227,7 @@ pub const Runtime = struct {
         // Top-level constants are `Object`'s constants, so a bare `constGet` resolves
         // against `Object`'s table — the counterpart to `defineConst`/`constSet` binding
         // there. `null` when no constant by that name is bound.
-        return object.cast(object.RClass, self.Object).constGet(id);
+        return object.cast(object.RClass, self.cObject).constGet(id);
     }
 
     /// Bind a native method `name` on `class`. Creates the method's cell and, lazily,
@@ -276,11 +276,11 @@ pub const Runtime = struct {
     }
 
     pub fn newString(self: *Runtime, bytes: []const u8) !Value {
-        return object.RString.init(&self.heap, bytes, self.String);
+        return object.RString.init(&self.heap, bytes, self.cString);
     }
 
     pub fn newArray(self: *Runtime, cap: usize) !Value {
-        return object.RArray.init(&self.heap, cap, self.Array);
+        return object.RArray.init(&self.heap, cap, self.cArray);
     }
 
     /// The permanent roots — the object graph that has to survive a collection with
@@ -335,9 +335,9 @@ test "superclass mismatch" {
     defer rt.deinit();
 
     // set Foo to 1
-    _ = try rt.defineClass("Foo", rt.String);
+    _ = try rt.defineClass("Foo", rt.cString);
 
-    const cls = rt.defineClass("Foo", rt.Object);
+    const cls = rt.defineClass("Foo", rt.cObject);
     try testing.expectEqual(error.SuperClassMismatch, cls);
 }
 
@@ -349,9 +349,9 @@ test "define class when original wasn't a class" {
     const name = try rt.symbols.intern(mem, "Foo");
 
     // set Foo to 1
-    try rt.Object.cast(object.RClass).constSet(&rt.heap, name, Value.fromInt(1));
+    try rt.cObject.cast(object.RClass).constSet(&rt.heap, name, Value.fromInt(1));
 
-    const cls = rt.defineClass("Foo", rt.Object);
+    const cls = rt.defineClass("Foo", rt.cObject);
     try testing.expectEqual(error.NotAClass, cls);
 }
 
@@ -360,9 +360,9 @@ test "define class twice returns same value" {
     const rt = try bootedRuntime(mem);
     defer rt.deinit();
 
-    const cls = try rt.defineClass("Foo", rt.Object);
-    try testing.expectEqual(rt.Class, rt.classOf(cls));
-    try testing.expectEqual(cls, try rt.defineClass("Foo", rt.Object));
+    const cls = try rt.defineClass("Foo", rt.cObject);
+    try testing.expectEqual(rt.cClass, rt.classOf(cls));
+    try testing.expectEqual(cls, try rt.defineClass("Foo", rt.cObject));
 }
 
 test "modules are tagged distinctly from classes" {
@@ -375,7 +375,7 @@ test "modules are tagged distinctly from classes" {
     try testing.expect(!object.isClass(mod));
 
     // Reopening a module with `class` is a TypeError: the constant is not a class.
-    try testing.expectError(error.NotAClass, rt.defineClass("Foo", rt.Object));
+    try testing.expectError(error.NotAClass, rt.defineClass("Foo", rt.cObject));
     // And `module` on it just returns it again.
     try testing.expectEqual(mod, try rt.defineModule("Foo"));
 }
@@ -390,7 +390,7 @@ test "method dispatch: definition, inheritance, and miss" {
     defer rt.deinit();
 
     // Defined on Numeric; a Fixnum receiver finds it by walking Integer -> Numeric.
-    try rt.defineMethod(rt.Numeric, "answer", answer42, 0);
+    try rt.defineMethod(rt.cNumeric, "answer", answer42, 0);
     try testing.expectEqual(Value.fromInt(42), try rt.dispatch("answer", Value.fromInt(7), &.{}));
 
     // The real `Integer#+` registered by `RNumeric.initialize`.
@@ -408,23 +408,23 @@ test "the bootstrap classes including the knot Class.class == Class" {
     defer rt.deinit();
 
     const classes = [_]struct { class: Value, super: Value, name: []const u8 }{
-        .{ .class = rt.BasicObject, .super = Value.qnil, .name = "BasicObject" }, // BasicObject < nil
-        .{ .class = rt.Object, .super = rt.BasicObject, .name = "Object" }, // Object < BasicObject
-        .{ .class = rt.Module, .super = rt.Object, .name = "Module" }, // Module < Object
-        .{ .class = rt.Class, .super = rt.Module, .name = "Class" }, // Class < Module
-        .{ .class = rt.Refinement, .super = rt.Module, .name = "Refinement" }, // Refinement < Module
-        .{ .class = rt.String, .super = rt.Object, .name = "String" }, // String < Object
-        .{ .class = rt.Array, .super = rt.Object, .name = "Array" }, // Array < Object
-        .{ .class = rt.Numeric, .super = rt.Object, .name = "Numeric" }, // Numeric < Object
-        .{ .class = rt.Integer, .super = rt.Numeric, .name = "Integer" }, // Integer < Numeric
-        .{ .class = rt.NilClass, .super = rt.Object, .name = "NilClass" }, // NilClass < Object
-        .{ .class = rt.TrueClass, .super = rt.Object, .name = "TrueClass" }, // TrueClass < Object
-        .{ .class = rt.FalseClass, .super = rt.Object, .name = "FalseClass" }, // FalseClass < Object
+        .{ .class = rt.cBasicObject, .super = Value.qnil, .name = "BasicObject" }, // BasicObject < nil
+        .{ .class = rt.cObject, .super = rt.cBasicObject, .name = "Object" }, // Object < BasicObject
+        .{ .class = rt.cModule, .super = rt.cObject, .name = "Module" }, // Module < Object
+        .{ .class = rt.cClass, .super = rt.cModule, .name = "Class" }, // Class < Module
+        .{ .class = rt.cRefinement, .super = rt.cModule, .name = "Refinement" }, // Refinement < Module
+        .{ .class = rt.cString, .super = rt.cObject, .name = "String" }, // String < Object
+        .{ .class = rt.cArray, .super = rt.cObject, .name = "Array" }, // Array < Object
+        .{ .class = rt.cNumeric, .super = rt.cObject, .name = "Numeric" }, // Numeric < Object
+        .{ .class = rt.cInteger, .super = rt.cNumeric, .name = "Integer" }, // Integer < Numeric
+        .{ .class = rt.cNilClass, .super = rt.cObject, .name = "NilClass" }, // NilClass < Object
+        .{ .class = rt.cTrueClass, .super = rt.cObject, .name = "TrueClass" }, // TrueClass < Object
+        .{ .class = rt.cFalseClass, .super = rt.cObject, .name = "FalseClass" }, // FalseClass < Object
     };
 
     for (classes) |c| {
         try testing.expectEqual(c.super, object.cast(object.RClass, c.class).super);
-        try testing.expectEqual(rt.Class, object.cast(object.RClass, c.class).header.class);
+        try testing.expectEqual(rt.cClass, object.cast(object.RClass, c.class).header.class);
         try testing.expectEqualStrings(c.name, object.cast(object.RClass, c.class).class2name());
     }
 }
@@ -434,14 +434,14 @@ test "classOf answers for every kind of Value, immediates included" {
     const rt = try bootedRuntime(mem);
     defer rt.deinit();
 
-    try testing.expectEqual(rt.Integer, rt.classOf(Value.fromInt(1)));
-    try testing.expectEqual(rt.NilClass, rt.classOf(Value.qnil));
-    try testing.expectEqual(rt.TrueClass, rt.classOf(Value.qtrue));
-    try testing.expectEqual(rt.FalseClass, rt.classOf(Value.qfalse));
-    try testing.expectEqual(rt.String, rt.classOf(try rt.newString("hello")));
+    try testing.expectEqual(rt.cInteger, rt.classOf(Value.fromInt(1)));
+    try testing.expectEqual(rt.cNilClass, rt.classOf(Value.qnil));
+    try testing.expectEqual(rt.cTrueClass, rt.classOf(Value.qtrue));
+    try testing.expectEqual(rt.cFalseClass, rt.classOf(Value.qfalse));
+    try testing.expectEqual(rt.cString, rt.classOf(try rt.newString("hello")));
 
-    const cls = try rt.defineClass("Foo", rt.Object);
-    try testing.expectEqual(rt.Class, rt.classOf(cls));
+    const cls = try rt.defineClass("Foo", rt.cObject);
+    try testing.expectEqual(rt.cClass, rt.classOf(cls));
 }
 
 test "a class held only by its constant survives a collection with nothing executing" {
@@ -453,7 +453,7 @@ test "a class held only by its constant survives a collection with nothing execu
 
     // What `class Foo; end` will produce: a class with no entry in `classes`, in no
     // register and on no stack, reachable only through the constant that names it.
-    const foo = try rt.defineClass("Foo", rt.Object);
+    const foo = try rt.defineClass("Foo", rt.cObject);
 
     _ = rt.gc.collect(&rt.heap, rt);
     // It survives: the constant that names it is a real reference the walk has to trace.
@@ -474,7 +474,7 @@ test "a core class outlives its own constant, because the class table roots it t
     const mem = testing.allocator;
     const rt = try bootedRuntime(mem);
     defer rt.deinit();
-    const integer = rt.Integer;
+    const integer = rt.cInteger;
 
     // `bootstrap` puts every core class in *both* tables, so while both agree either
     // one alone would keep it alive and neither walk is falsifiable. Take the constant

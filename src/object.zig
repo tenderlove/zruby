@@ -69,7 +69,7 @@ pub const RObject = struct {
     }
 
     pub fn initialize(rt: *Runtime) !void {
-        try rt.defineMethod(rt.Object, "class", objClass, 0);
+        try rt.defineMethod(rt.cObject, "class", objClass, 0);
     }
 };
 

@@ -168,24 +168,24 @@ test "the VM's permanent roots keep the bootstrap classes alive across alloc-tim
     // The cells are intact...
     try std.testing.expectEqualStrings(
         "Class",
-        object.cast(object.RClass, vm.rt.Class).class2name(),
+        object.cast(object.RClass, vm.rt.cClass).class2name(),
     );
     try std.testing.expectEqualStrings(
         "String",
-        object.cast(object.RClass, vm.rt.String).class2name(),
+        object.cast(object.RClass, vm.rt.cString).class2name(),
     );
     // ...and still a coherent graph rather than merely unrecycled memory: the class of
     // a class is `Class`, and `String`'s superclass is `Object`. Those are references
     // the collector had to trace to get here — and, under a moving plan, rewrite.
-    try std.testing.expectEqual(vm.rt.Class, vm.rt.classOf(vm.rt.Integer));
+    try std.testing.expectEqual(vm.rt.cClass, vm.rt.classOf(vm.rt.cInteger));
     try std.testing.expectEqual(
-        vm.rt.Object,
-        object.cast(object.RClass, vm.rt.String).super,
+        vm.rt.cObject,
+        object.cast(object.RClass, vm.rt.cString).super,
     );
 
     // And the constants still name them, which the `classes` walk alone would not have
     // saved: a constant's slot is a second reference to the same cell, in a second
     // table, and `forEachRoot` has to hand over both or a moving plan rewrites one and
     // leaves the other pointing at the old address.
-    try std.testing.expectEqual(vm.rt.String, vm.rt.constGet(vm.rt.symbols.lookup("String").?));
+    try std.testing.expectEqual(vm.rt.cString, vm.rt.constGet(vm.rt.symbols.lookup("String").?));
 }
