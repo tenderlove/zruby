@@ -54,8 +54,8 @@ pub const ObjectHeader = extern struct {
         _reserved: u48 = 0,
     };
 
-    pub fn setClass(self: *ObjectHeader, class: Value) void {
-        self.class = class;
+    pub fn setClass(self: *ObjectHeader, heap: *Heap, class: Value) void {
+        heap.writeRef(Value.fromHeapPtr(self), &self.class, class);
     }
 };
 
@@ -178,18 +178,12 @@ pub const RClass = struct {
         return Value.fromHeapPtr(cls);
     }
 
-    pub fn getName(_: *RClass) []const u8 {
-        // FIXME: actually figure out the name
-        return "Foo";
-    }
-
     pub fn class2name(self: *RClass) []const u8 {
-        return cast(RString, self.classpath).slice();
+        return self.classpath.cast(RString).slice();
     }
 
-    pub fn setClasspath(self: *RClass, classpath: Value) void {
-        // FIXME: Writebarrier
-        self.classpath = classpath;
+    pub fn setClasspath(self: *RClass, heap: *Heap, classpath: Value) void {
+        heap.writeRef(Value.fromHeapPtr(self), &self.classpath, classpath);
     }
 
     /// Look up a constant by name, or `qnil` if this class defines none by that name.

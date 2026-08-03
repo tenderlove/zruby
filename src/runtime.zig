@@ -53,18 +53,17 @@ pub const Runtime = struct {
         self.Class = try self.bootClass(self.Object, "Object", self.Module);
         self.String = try self.bootClass(self.Object, "String", self.Object);
 
-        // FIXME: I think we need write barriers here
-        object.cast(object.ObjectHeader, self.BasicObject).setClass(self.Class);
-        object.cast(object.ObjectHeader, self.Object).setClass(self.Class);
-        object.cast(object.ObjectHeader, self.Module).setClass(self.Class);
-        object.cast(object.ObjectHeader, self.Class).setClass(self.Class);
-        object.cast(object.ObjectHeader, self.String).setClass(self.Class);
+        object.cast(object.ObjectHeader, self.BasicObject).setClass(&self.heap, self.Class);
+        object.cast(object.ObjectHeader, self.Object).setClass(&self.heap, self.Class);
+        object.cast(object.ObjectHeader, self.Module).setClass(&self.heap, self.Class);
+        object.cast(object.ObjectHeader, self.Class).setClass(&self.heap, self.Class);
+        object.cast(object.ObjectHeader, self.String).setClass(&self.heap, self.Class);
 
-        object.cast(object.RClass, self.BasicObject).setClasspath(try self.newString("BasicObject"));
-        object.cast(object.RClass, self.Object).setClasspath(try self.newString("Object"));
-        object.cast(object.RClass, self.Module).setClasspath(try self.newString("Module"));
-        object.cast(object.RClass, self.Class).setClasspath(try self.newString("Class"));
-        object.cast(object.RClass, self.String).setClasspath(try self.newString("String"));
+        object.cast(object.RClass, self.BasicObject).setClasspath(&self.heap, try self.newString("BasicObject"));
+        object.cast(object.RClass, self.Object).setClasspath(&self.heap, try self.newString("Object"));
+        object.cast(object.RClass, self.Module).setClasspath(&self.heap, try self.newString("Module"));
+        object.cast(object.RClass, self.Class).setClasspath(&self.heap, try self.newString("Class"));
+        object.cast(object.RClass, self.String).setClasspath(&self.heap, try self.newString("String"));
 
         try self.constSet(self.Object, try self.intern("BasicObject"), self.BasicObject);
         try self.constSet(self.Object, try self.intern("Object"), self.Object);
@@ -111,14 +110,16 @@ pub const Runtime = struct {
 
         _ = try self.symbols.intern(self.mem, name);
         try self.registerGlobal(cls);
-        // FIXME: we need to set constants
-        // self.constSet(under orelse cls, id, cls);
-
         return cls;
     }
 
     fn registerGlobal(self: *Runtime, obj: Value) !void {
-        // FIXME: write barrier
+        // No write barrier: `globals` is a precise root set, walked in full by
+        // `forEachRoot` every collection (its slots handed out as `*Value` so a moving
+        // plan can update them). A barrier only records edges the collector would
+        // otherwise miss, and a root is never missed. This list lives off-heap
+        // (`self.mem`), so `append` never triggers a GC and `obj` cannot move here.
+        // Were `globals` ever a heap-managed array, the store into it would need one.
         try self.globals.append(self.mem, obj);
     }
 
@@ -161,7 +162,7 @@ pub const Runtime = struct {
     }
 
     pub fn constSet(self: *Runtime, class: Value, id: SymbolId, val: Value) !void {
-        try object.cast(object.RClass, class).constSet(&self.heap, id, val);
+        try class.cast(object.RClass).constSet(&self.heap, id, val);
     }
 
     pub fn defineConst(self: *Runtime, name: []const u8, value: Value) !void {
