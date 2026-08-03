@@ -13,11 +13,13 @@ pub const Layout = enum(u8) {
     array_buffer,
     class,
     const_table,
-    /// The Ruby hash object (`RHash`). Fixed size; carries the class and references
-    /// its `StHash` table.
+    /// A hash handle (`Hash(K, V)` — e.g. `RHash`, `SymbolIdHash`). One fixed
+    /// `{ header, table }` shape for every key/value typing; carries the class and
+    /// references its `StHash`.
     hash,
-    /// The hash's `st_table` + `[entries | bins]` block (`StHash`) — reached only
-    /// through an `RHash`'s `table` slot, replaced wholesale on rebuild.
+    /// A hash's `st_table` + `[entries | bins]` block (`StHash`) — reached through a
+    /// handle's `table` slot, replaced wholesale on rebuild. Self-describing, so one
+    /// scanner in `hash.zig` serves every typing.
     st_hash,
     // bignum, object, ... (later)
 };
@@ -317,9 +319,10 @@ const ConstTable = struct {
     }
 };
 
-/// View a heap `Value` as a pointer to a concrete object type.
+/// View a heap `Value` as a pointer to a concrete object type. A thin alias for
+/// `Value.cast`; prefer the value-first `v.cast(T)` at new call sites.
 pub inline fn cast(comptime T: type, v: Value) *T {
-    return @ptrCast(@alignCast(v.asHeapPtr()));
+    return v.cast(T);
 }
 
 /// Recover the object header from any heap `Value`.
