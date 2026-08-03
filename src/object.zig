@@ -6,6 +6,9 @@ const SymbolTable = symbol.SymbolTable;
 const Gc = @import("gc.zig").Gc;
 const Heap = @import("heap.zig").Heap;
 const hash = @import("hash.zig");
+const runtime = @import("runtime.zig");
+const Runtime = runtime.Runtime;
+const Error = runtime.Error;
 
 pub const Layout = enum(u8) {
     string,
@@ -16,6 +19,7 @@ pub const Layout = enum(u8) {
     const_table,
     hash,
     st_hash,
+    method,
     // bignum, object, ... (later)
 };
 
@@ -51,6 +55,21 @@ pub const ObjectHeader = extern struct {
 
     pub fn setClass(self: *ObjectHeader, heap: *Heap, class: Value) void {
         heap.writeRef(Value.fromHeapPtr(self), &self.class, class);
+    }
+};
+
+pub const RObject = struct {
+    header: ObjectHeader,
+    len: usize,
+
+    /// `Object#class`: the receiver's class. Universal, so it is defined on `Object`.
+    fn objClass(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        _ = args;
+        return rt.classOf(recv);
+    }
+
+    pub fn initialize(rt: *Runtime) !void {
+        try rt.defineMethod(rt.Object, "class", objClass, 0);
     }
 };
 
@@ -229,6 +248,25 @@ pub const RClass = struct {
     }
 };
 
+/// A method — for now, a native (Zig) function plus its arity. Stored in a class's
+/// method table. The function pointer is kept as a `usize` so `object.zig` need not
+/// name the `Runtime`-typed signature (which would import-cycle); the caller that
+/// invokes it — `Runtime.dispatch` — casts it back. Classless and reference-free.
+pub const RMethod = struct {
+    header: ObjectHeader,
+    /// `@intFromPtr` of a native function pointer; `@ptrFromInt`-ed back at the call site.
+    func: usize,
+    /// Fixed argument count, excluding the receiver. `-1` for varargs (not used yet).
+    arity: i32,
+
+    pub fn init(mem: *Heap, func: usize, arity: i32) !Value {
+        const words = try mem.allocCell(@sizeOf(RMethod));
+        const m: *RMethod = @ptrCast(words.ptr);
+        m.* = .{ .header = .{ .bits = .{ .layout = .method } }, .func = func, .arity = arity };
+        return Value.fromHeapPtr(m);
+    }
+};
+
 // A class's constant table cell. Internal to the object model — `RClass` reaches it
 // through its `constants` slot; nothing outside `object.zig` names the type.
 const ConstTable = struct {
@@ -353,6 +391,7 @@ pub fn sizeOf(v: Value) usize {
         // (mid-bootstrap, or an `ArrayBuffer`) sizes correctly, and no moving plan
         // can hand us a stale class here because we never look.
         .class, .module => @sizeOf(RClass),
+        .method => @sizeOf(RMethod),
         // Variable-length like the buffers above: header + inline constant entries.
         .const_table => ConstTable.cellSize(cast(ConstTable, v).cap),
         // The hash handle is fixed-size; its entries/bins live in the store below.
@@ -386,6 +425,8 @@ pub fn forEachReference(
             // The constant table keeps its values alive: a class holds its constants,
             // so tracing here is why a class-only constant is not swept.
             if (cls.constants.isHeapObject()) visit(ctx, &cls.constants);
+            // The method table keeps its methods (and, later, their bytecode) alive.
+            if (cls.method_table.isHeapObject()) visit(ctx, &cls.method_table);
         },
         // Each entry's value is a reference; the names are `SymbolId`s, not objects.
         .const_table => {
@@ -414,6 +455,8 @@ pub fn forEachReference(
         // The table owns the entry records. `hash.zig` walks the live range and
         // reports each entry's key/record; the packed integer bins are never traced.
         .st_hash => hash.stHashForEachRef(v, ctx, visit),
+        // A native method holds only a raw function pointer and an arity — no refs.
+        .method => {},
     }
 }
 
@@ -430,7 +473,7 @@ pub fn forEachReference(
 pub fn finalize(v: Value, backing: std.mem.Allocator) void {
     _ = backing;
     switch (headerOf(v).bits.layout) {
-        .string, .array, .array_buffer, .class, .module, .const_table, .hash, .st_hash => {},
+        .string, .array, .array_buffer, .class, .module, .const_table, .hash, .st_hash, .method => {},
     }
 }
 

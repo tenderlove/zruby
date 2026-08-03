@@ -241,7 +241,8 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterator)
 /// should not compile until it has a sentence here.
 fn whyEvalStopped(err: vm_interp.VM.Error) []const u8 {
     return switch (err) {
-        error.UnknownBuiltin => "it calls a method the VM has no builtin for — `puts` and every multi-character operator are still missing",
+        error.UnknownBuiltin => "it calls a method no class along the receiver's ancestry defines — `puts` and every multi-character operator are still missing",
+        error.WrongNumberOfArguments => "it calls a method with the wrong number of arguments",
         error.NotImplemented => "it needs something the VM does not have yet: a Ruby-defined method, a Bignum, or division by zero",
         error.TypeMismatch => "it applies a Fixnum operator to something that is not a Fixnum",
         error.InvalidOpcode => "it encoded to a word that is not an instruction — a compiler bug, not a problem with the program",
@@ -290,6 +291,7 @@ fn showValue(w: *std.Io.Writer, value: Value) !void {
             .const_table => return w.writeAll("#<ConstTable>"),
             .hash => return w.writeAll("#<Hash>"),
             .st_hash => return w.writeAll("#<StHash>"),
+            .method => return w.writeAll("#<Method>"),
         }
     }
 

@@ -12,6 +12,7 @@ pub const VM = struct {
     pub const Error = error{
         NotImplemented,
         UnknownBuiltin,
+        WrongNumberOfArguments,
         TypeMismatch,
         InvalidOpcode,
         EmptyISeq,
@@ -169,7 +170,7 @@ pub const VM = struct {
                 // this point may allocate, collect, or push a frame of its own, and all
                 // of that reads `self.sp`.
                 self.sp = sp;
-                regs[lir.ret] = try self.callBuiltin(iseq.strings[x.str], regs[0], regs[1..x.argc]);
+                regs[lir.ret] = try self.rt.dispatch(iseq.strings[x.str], regs[0], regs[1..x.argc]);
                 pc += 1;
                 continue :vm opOf(words[pc]);
             },
@@ -211,54 +212,6 @@ pub const VM = struct {
             // dispatch, with this body laid out cold, away from the loop.
             _ => return error.InvalidOpcode,
         };
-    }
-
-    /// `Object#class`, plus Fixnum arithmetic and comparison — every method the LIR can
-    /// currently reach. Missing on purpose:
-    ///
-    ///   * **`puts`** and anything else that writes, which needs the VM to own an output
-    ///     sink. A decision, not a stub — so it is not made here in passing.
-    ///   * **Multi-character operators** (`==`, `<=`, `<<`) and **Ruby-defined methods**,
-    ///     which need the method table `define_method` is also waiting on.
-    ///
-    /// `class` is here rather than in a method table for exactly as long as `+` is. When
-    /// the table lands they move together; until then this switch is the dispatch.
-    ///
-    /// The one copy of these semantics now — the HIR interpreter carried a second table
-    /// that read its operands out of SSA instructions instead of out of registers, and
-    /// went away with it.
-    fn callBuiltin(self: *VM, name: []const u8, recv: Value, argv: []const Value) Error!Value {
-        // Receiver-only methods. The receiver is its own parameter, so `argv` is the
-        // arguments alone and a zero-argument Ruby call arrives empty.
-        if (argv.len == 0) {
-            if (std.mem.eql(u8, name, "class")) return self.rt.classOf(recv);
-            return error.UnknownBuiltin;
-        }
-
-        if (name.len != 1 or argv.len != 1) return error.UnknownBuiltin;
-
-        const arg = argv[0];
-        if (!recv.isFixnum() or !arg.isFixnum()) return error.TypeMismatch;
-
-        // In i128, so a Fixnum-by-Fixnum product cannot overflow before the range check.
-        const a: i128 = recv.toInt();
-        const b: i128 = arg.toInt();
-        return switch (name[0]) {
-            '+' => boxInt(a + b),
-            '-' => boxInt(a - b),
-            '*' => boxInt(a * b),
-            '/' => if (b == 0) error.NotImplemented else boxInt(@divTrunc(a, b)),
-            '<' => Value.fromBool(a < b),
-            '>' => Value.fromBool(a > b),
-            else => error.UnknownBuiltin,
-        };
-    }
-
-    fn boxInt(x: i128) Error!Value {
-        if (x < @as(i128, Value.FIXNUM_MIN) or x > @as(i128, Value.FIXNUM_MAX)) {
-            return error.NotImplemented; // needs a Bignum
-        }
-        return Value.fromInt(@intCast(x));
     }
 };
 

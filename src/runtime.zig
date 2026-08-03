@@ -7,6 +7,23 @@ const Heap = @import("heap.zig").Heap;
 const symbol = @import("symbol.zig");
 const SymbolId = symbol.SymbolId;
 const SymbolTable = symbol.SymbolTable;
+const hash = @import("hash.zig");
+const RNumeric = @import("numeric.zig").RNumeric;
+const RObject = object.RObject;
+
+/// Errors a method call can surface. Kept here (not on the interpreter) so native
+/// methods and `dispatch` share one set; `VM.Error` is a superset of it.
+pub const Error = error{
+    UnknownBuiltin, // no method by that name — Ruby's NoMethodError, for now
+    WrongNumberOfArguments,
+    TypeMismatch,
+    NotImplemented,
+    OutOfMemory,
+};
+
+/// A native (Zig-implemented) method: `(runtime, receiver, args) -> value`. `args`
+/// excludes the receiver. Stored type-erased in an `RMethod`; `dispatch` casts back.
+pub const NativeFn = *const fn (*Runtime, Value, []const Value) Error!Value;
 
 pub const Runtime = struct {
     /// One entry of the constant table. Flat rather than a `SymbolId`-keyed map: the
@@ -92,6 +109,10 @@ pub const Runtime = struct {
 
         self.FalseClass = try self.defineClassUnder(self.Object, "FalseClass", self.Object);
         try self.registerGlobal(self.FalseClass);
+
+        // Built-in methods, now that the classes they hang off of exist.
+        try RObject.initialize(self);
+        try RNumeric.initialize(self);
     }
 
     fn classBoot(self: *Runtime, name: Value, super: Value) !Value {
@@ -209,6 +230,51 @@ pub const Runtime = struct {
         return object.cast(object.RClass, self.Object).constGet(id);
     }
 
+    /// Bind a native method `name` on `class`. Creates the method's cell and, lazily,
+    /// the class's method table (a `SymbolIdHash`). Roots the class and the method cell
+    /// across the allocations.
+    pub fn defineMethod(self: *Runtime, class: Value, name: []const u8, func: NativeFn, arity: i32) !void {
+        const id = try self.intern(name);
+
+        var cls = class;
+        self.heap.pushTempRoot(&cls);
+        defer self.heap.popTempRoot();
+
+        var m = try object.RMethod.init(&self.heap, @intFromPtr(func), arity);
+        self.heap.pushTempRoot(&m);
+        defer self.heap.popTempRoot();
+
+        // The method table is a stable `SymbolIdHash` handle — its own backing grows
+        // internally on `put`, so unlike `constSet` we never repoint `method_table`.
+        if (!cls.cast(object.RClass).method_table.isHeapObject()) {
+            const mt = try hash.SymbolIdHash.init(&self.heap, 4, Value.absent);
+            self.heap.writeRef(cls, &cls.cast(object.RClass).method_table, mt);
+        }
+        try cls.cast(object.RClass).method_table.cast(hash.SymbolIdHash).put(&self.heap, id, m);
+    }
+
+    /// Resolve `name` on `recv`'s class (walking the superclass chain) and invoke it.
+    /// `error.UnknownBuiltin` if nothing along the chain defines it.
+    pub fn dispatch(self: *Runtime, name: []const u8, recv: Value, args: []const Value) Error!Value {
+        // A name never interned can't have been defined, so there is nothing to find.
+        const id = self.symbols.lookup(name) orelse return error.UnknownBuiltin;
+        var klass = self.classOf(recv);
+        while (klass.isHeapObject()) : (klass = klass.cast(object.RClass).super) {
+            const mt = klass.cast(object.RClass).method_table;
+            if (mt.isHeapObject()) {
+                if (mt.cast(hash.SymbolIdHash).get(id)) |mv| {
+                    const m = mv.cast(object.RMethod);
+                    if (m.arity >= 0 and @as(usize, @intCast(m.arity)) != args.len) {
+                        return error.WrongNumberOfArguments;
+                    }
+                    const func: NativeFn = @ptrFromInt(m.func);
+                    return func(self, recv, args);
+                }
+            }
+        }
+        return error.UnknownBuiltin;
+    }
+
     pub fn newString(self: *Runtime, bytes: []const u8) !Value {
         return object.RString.init(&self.heap, bytes, self.String);
     }
@@ -312,6 +378,28 @@ test "modules are tagged distinctly from classes" {
     try testing.expectError(error.NotAClass, rt.defineClass("Foo", rt.Object));
     // And `module` on it just returns it again.
     try testing.expectEqual(mod, try rt.defineModule("Foo"));
+}
+
+fn answer42(_: *Runtime, _: Value, _: []const Value) Error!Value {
+    return Value.fromInt(42);
+}
+
+test "method dispatch: definition, inheritance, and miss" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    // Defined on Numeric; a Fixnum receiver finds it by walking Integer -> Numeric.
+    try rt.defineMethod(rt.Numeric, "answer", answer42, 0);
+    try testing.expectEqual(Value.fromInt(42), try rt.dispatch("answer", Value.fromInt(7), &.{}));
+
+    // The real `Integer#+` registered by `RNumeric.initialize`.
+    try testing.expectEqual(Value.fromInt(5), try rt.dispatch("+", Value.fromInt(2), &.{Value.fromInt(3)}));
+
+    // A name nothing defines (and was never even interned) is `UnknownBuiltin`.
+    try testing.expectError(error.UnknownBuiltin, rt.dispatch("nope", Value.fromInt(1), &.{}));
+    // Wrong arity is caught before the native runs.
+    try testing.expectError(error.WrongNumberOfArguments, rt.dispatch("answer", Value.fromInt(7), &.{Value.fromInt(1)}));
 }
 
 test "the bootstrap classes including the knot Class.class == Class" {
