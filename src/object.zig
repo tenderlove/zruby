@@ -189,9 +189,9 @@ pub const RClass = struct {
 
     /// Look up a constant by name, or `qnil` if this class defines none by that name.
     /// A binary search: `constSet` keeps the table sorted by `SymbolId`.
-    pub fn constGet(self: *RClass, name: SymbolId) Value {
+    pub fn constGet(self: *RClass, name: SymbolId) ?Value {
         if (!self.constants.isHeapObject()) return Value.qnil;
-        return self.constants.cast(ConstTable).get(name) orelse Value.qnil;
+        return self.constants.cast(ConstTable).get(name);
     }
 
     pub fn constSet(self: *RClass, heap: *Heap, name: SymbolId, value: Value) !void {
@@ -324,6 +324,13 @@ pub inline fn cast(comptime T: type, v: Value) *T {
 pub inline fn headerOf(v: Value) *ObjectHeader {
     std.debug.assert(v.isHeapObject());
     return cast(ObjectHeader, v);
+}
+
+/// True iff `v` is a class cell — structural (layout `.class`), and safe on any
+/// `Value` (immediates have no header). Not the Ruby `is_a?(Class)` question; for
+/// that compare against the `Class` object via `Runtime.classOf`.
+pub inline fn isClass(v: Value) bool {
+    return v.isHeapObject() and headerOf(v).bits.layout == .class;
 }
 
 /// Size in bytes of the heap cell `v` — the VM side of MMTk's
@@ -472,7 +479,7 @@ test "class constants: sorted insert and binary-search lookup" {
 
     // A still-undefined name is `qnil`.
     const unknown = try symbols.intern(testing.allocator, "Z");
-    try testing.expectEqual(Value.qnil, rclass.constGet(unknown));
+    try testing.expectEqual(null, rclass.constGet(unknown));
 }
 
 test "a string is a heap object the header can identify and size" {

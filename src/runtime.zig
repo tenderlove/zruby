@@ -147,14 +147,27 @@ pub const Runtime = struct {
     }
 
     pub fn defineClassUnder(self: *Runtime, outer: Value, name: []const u8, super: Value) !Value {
-        _ = outer;
-        // Boot the class
-        const cls = try self.classBoot(try self.newString(name), super);
-        var slot = cls;
-        self.heap.pushTempRoot(&slot);
-        defer self.heap.popTempRoot();
-        try self.defineConst(name, slot);
-        return slot;
+        const n = try self.symbols.intern(self.mem, name);
+
+        if (outer.cast(object.RClass).constGet(n)) |constant| {
+            if (object.isClass(constant)) {
+                if (constant.cast(object.RClass).super == super) {
+                    return constant;
+                } else {
+                    return error.SuperClassMismatch;
+                }
+            } else {
+                return error.NotAClass;
+            }
+        } else {
+            // Boot the class
+            const cls = try self.classBoot(try self.newString(name), super);
+            var slot = cls;
+            self.heap.pushTempRoot(&slot);
+            defer self.heap.popTempRoot();
+            try self.defineConst(name, slot);
+            return slot;
+        }
     }
 
     pub fn defineClass(self: *Runtime, name: []const u8, super: Value) !Value {
@@ -229,6 +242,42 @@ fn bootedRuntime(mem: std.mem.Allocator) !*Runtime {
     rt.gc.register(rt);
     try rt.bootstrap();
     return rt;
+}
+
+test "superclass mismatch" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    // set Foo to 1
+    _ = try rt.defineClass("Foo", rt.String);
+
+    const cls = rt.defineClass("Foo", rt.Object);
+    try testing.expectEqual(error.SuperClassMismatch, cls);
+}
+
+test "define class when original wasn't a class" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    const name = try rt.symbols.intern(mem, "Foo");
+
+    // set Foo to 1
+    try rt.Object.cast(object.RClass).constSet(&rt.heap, name, Value.fromInt(1));
+
+    const cls = rt.defineClass("Foo", rt.Object);
+    try testing.expectEqual(error.NotAClass, cls);
+}
+
+test "define class twice returns same value" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    const cls = try rt.defineClass("Foo", rt.Object);
+    try testing.expectEqual(rt.Class, rt.classOf(cls));
+    try testing.expectEqual(cls, try rt.defineClass("Foo", rt.Object));
 }
 
 test "the bootstrap classes including the knot Class.class == Class" {
