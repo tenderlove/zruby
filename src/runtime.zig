@@ -160,13 +160,10 @@ pub const Runtime = struct {
                 return error.NotAClass;
             }
         } else {
-            // Boot the class
+            // Boot the class, then bind it — `defineConst` roots it across the insert
+            // and returns the (possibly relocated) value.
             const cls = try self.classBoot(try self.newString(name), super);
-            var slot = cls;
-            self.heap.pushTempRoot(&slot);
-            defer self.heap.popTempRoot();
-            try self.defineConst(name, slot);
-            return slot;
+            return try self.defineConst(name, cls);
         }
     }
 
@@ -184,11 +181,7 @@ pub const Runtime = struct {
             return constant;
         } else {
             const mod = try object.RClass.initModule(&self.heap, try self.newString(name), self.Module);
-            var slot = mod;
-            self.heap.pushTempRoot(&slot);
-            defer self.heap.popTempRoot();
-            try self.defineConst(name, slot);
-            return slot;
+            return try self.defineConst(name, mod);
         }
     }
 
@@ -196,9 +189,17 @@ pub const Runtime = struct {
         try class.cast(object.RClass).constSet(&self.heap, id, val);
     }
 
-    pub fn defineConst(self: *Runtime, name: []const u8, value: Value) !void {
+    /// Bind `name = value` in `Object`'s constant table and return the value. Roots
+    /// `value` across the insert (which allocates the table) and hands back the
+    /// re-derived pointer so a caller holding a freshly built, not-yet-reachable
+    /// object gets one that survived any compaction.
+    pub fn defineConst(self: *Runtime, name: []const u8, value: Value) !Value {
+        var slot = value;
+        self.heap.pushTempRoot(&slot);
+        defer self.heap.popTempRoot();
         const id = try self.symbols.intern(self.mem, name);
-        return try self.constSet(self.Object, id, value);
+        try self.constSet(self.Object, id, slot);
+        return slot;
     }
 
     pub fn constGet(self: *const Runtime, id: SymbolId) ?Value {
@@ -374,7 +375,7 @@ test "a class held only by its constant survives a collection with nothing execu
     // Unbind it and it goes: a constant is an ordinary strong reference, not a
     // permanent pin. This is the case a class *table* could not express — an entry
     // indexed by an ever-growing id would keep every runtime class forever.
-    try rt.defineConst("Foo", .qnil);
+    _ = try rt.defineConst("Foo", .qnil);
     _ = rt.gc.collect(&rt.heap, rt);
     try testing.expect(!rt.gc.isLive(foo));
 }
@@ -391,7 +392,7 @@ test "a core class outlives its own constant, because the class table roots it t
     // one alone would keep it alive and neither walk is falsifiable. Take the constant
     // away — Ruby's `Integer = 1`, which warns and rebinds — and the global list is the
     // only thing left holding the cell.
-    try rt.defineConst("Integer", Value.fromInt(1));
+    _ = try rt.defineConst("Integer", Value.fromInt(1));
     _ = rt.gc.collect(&rt.heap, rt);
 
     // It has to survive: `classOf` reads that cell on every fixnum, so reclaiming it
