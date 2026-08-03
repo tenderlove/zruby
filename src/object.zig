@@ -160,6 +160,7 @@ pub const RClass = struct {
     super: Value,
     classpath: Value,
     constants: Value = Value.absent,
+    method_table: Value = Value.absent,
 
     pub const Constant = struct { name: SymbolId, value: Value };
 
@@ -190,7 +191,7 @@ pub const RClass = struct {
     /// A binary search: `constSet` keeps the table sorted by `SymbolId`.
     pub fn constGet(self: *RClass, name: SymbolId) Value {
         if (!self.constants.isHeapObject()) return Value.qnil;
-        return cast(ConstTable, self.constants).get(name) orelse Value.qnil;
+        return self.constants.cast(ConstTable).get(name) orelse Value.qnil;
     }
 
     pub fn constSet(self: *RClass, heap: *Heap, name: SymbolId, value: Value) !void {
@@ -206,20 +207,20 @@ pub const RClass = struct {
             heap.popTempRoot();
         }
 
-        if (!cast(RClass, cls).constants.isHeapObject()) {
+        if (!cls.cast(RClass).constants.isHeapObject()) {
             const table = try ConstTable.init(heap,initial_const_cap);
             // Re-derive `self` after the allocation, then repoint through the barrier.
-            heap.writeRef(cls, &cast(RClass, cls).constants, table);
+            heap.writeRef(cls, &cls.cast(RClass).constants, table);
         }
 
-        cast(ConstTable, cast(RClass, cls).constants).put(heap, name, val) catch |err| switch (err) {
+        cls.cast(RClass).constants.cast(ConstTable).put(heap, name, val) catch |err| switch (err) {
             error.FullTable => {
-                const grown = try cast(ConstTable, cast(RClass, cls).constants).grow(heap);
+                const grown = try cls.cast(RClass).constants.cast(ConstTable).grow(heap);
                 // Re-derive the class after the allocation, then repoint (old class ->
                 // young table) through the barrier.
-                heap.writeRef(cls, &cast(RClass, cls).constants, grown);
+                heap.writeRef(cls, &cls.cast(RClass).constants, grown);
                 // Room now; the same insert cannot report `FullTable` again.
-                cast(ConstTable, cast(RClass, cls).constants).put(heap, name, val) catch unreachable;
+                cls.cast(RClass).constants.cast(ConstTable).put(heap, name, val) catch unreachable;
             },
         };
     }
