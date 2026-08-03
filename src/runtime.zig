@@ -174,6 +174,24 @@ pub const Runtime = struct {
         return try self.defineClassUnder(self.Object, name, super);
     }
 
+    /// Define (or reopen) a top-level module. The mirror of `defineClass`: if the
+    /// constant already exists it must itself be a module, else `error.NotAModule`.
+    pub fn defineModule(self: *Runtime, name: []const u8) !Value {
+        const n = try self.symbols.intern(self.mem, name);
+
+        if (self.Object.cast(object.RClass).constGet(n)) |constant| {
+            if (!object.isModule(constant)) return error.NotAModule;
+            return constant;
+        } else {
+            const mod = try object.RClass.initModule(&self.heap, try self.newString(name), self.Module);
+            var slot = mod;
+            self.heap.pushTempRoot(&slot);
+            defer self.heap.popTempRoot();
+            try self.defineConst(name, slot);
+            return slot;
+        }
+    }
+
     pub fn constSet(self: *Runtime, class: Value, id: SymbolId, val: Value) !void {
         try class.cast(object.RClass).constSet(&self.heap, id, val);
     }
@@ -183,10 +201,10 @@ pub const Runtime = struct {
         return try self.constSet(self.Object, id, value);
     }
 
-    pub fn constGet(self: *const Runtime, id: SymbolId) Value {
+    pub fn constGet(self: *const Runtime, id: SymbolId) ?Value {
         // Top-level constants are `Object`'s constants, so a bare `constGet` resolves
         // against `Object`'s table — the counterpart to `defineConst`/`constSet` binding
-        // there.
+        // there. `null` when no constant by that name is bound.
         return object.cast(object.RClass, self.Object).constGet(id);
     }
 
@@ -195,7 +213,7 @@ pub const Runtime = struct {
     }
 
     pub fn newArray(self: *Runtime, cap: usize) !Value {
-        return object.RArray.init(&self.heap, cap, self.constGet(self.symbols.lookup("Array").?));
+        return object.RArray.init(&self.heap, cap, self.Array);
     }
 
     /// The permanent roots — the object graph that has to survive a collection with
@@ -278,6 +296,21 @@ test "define class twice returns same value" {
     const cls = try rt.defineClass("Foo", rt.Object);
     try testing.expectEqual(rt.Class, rt.classOf(cls));
     try testing.expectEqual(cls, try rt.defineClass("Foo", rt.Object));
+}
+
+test "modules are tagged distinctly from classes" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    const mod = try rt.defineModule("Foo");
+    try testing.expect(object.isModule(mod));
+    try testing.expect(!object.isClass(mod));
+
+    // Reopening a module with `class` is a TypeError: the constant is not a class.
+    try testing.expectError(error.NotAClass, rt.defineClass("Foo", rt.Object));
+    // And `module` on it just returns it again.
+    try testing.expectEqual(mod, try rt.defineModule("Foo"));
 }
 
 test "the bootstrap classes including the knot Class.class == Class" {

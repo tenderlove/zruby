@@ -275,6 +275,7 @@ fn showValue(w: *std.Io.Writer, value: Value) !void {
             // classes (`Class.new`) have no name yet and nothing creates one.
             //.class => return w.writeAll(object.cast(object.RClass, value).name),
             .class => return w.writeAll("CLASS FIXME"),
+            .module => return w.writeAll("MODULE FIXME"),
             .array => {
                 try w.writeAll("[");
                 for (object.cast(object.RArray, value).slice(), 0..) |elem, i| {

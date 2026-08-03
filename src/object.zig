@@ -12,14 +12,9 @@ pub const Layout = enum(u8) {
     array,
     array_buffer,
     class,
+    module,
     const_table,
-    /// A hash handle (`Hash(K, V)` — e.g. `RHash`, `SymbolIdHash`). One fixed
-    /// `{ header, table }` shape for every key/value typing; carries the class and
-    /// references its `StHash`.
     hash,
-    /// A hash's `st_table` + `[entries | bins]` block (`StHash`) — reached through a
-    /// handle's `table` slot, replaced wholesale on rebuild. Self-describing, so one
-    /// scanner in `hash.zig` serves every typing.
     st_hash,
     // bignum, object, ... (later)
 };
@@ -169,10 +164,18 @@ pub const RClass = struct {
     const initial_const_cap: usize = 4;
 
     pub fn init(mem: *Heap, classpath: Value, super: Value, class: Value) !Value {
+        return initWithLayout(mem, .class, classpath, super, class);
+    }
+
+    pub fn initModule(mem: *Heap, classpath: Value, class: Value) !Value {
+        return initWithLayout(mem, .module, classpath, Value.qnil, class);
+    }
+
+    fn initWithLayout(mem: *Heap, layout: Layout, classpath: Value, super: Value, class: Value) !Value {
         const words = try mem.allocCell(@sizeOf(RClass));
         const cls: *RClass = @ptrCast(words.ptr);
         cls.* = .{
-            .header = .{ .bits = .{ .layout = .class }, .class = class },
+            .header = .{ .bits = .{ .layout = layout }, .class = class },
             .super = super,
             .classpath = classpath,
         };
@@ -326,11 +329,12 @@ pub inline fn headerOf(v: Value) *ObjectHeader {
     return cast(ObjectHeader, v);
 }
 
-/// True iff `v` is a class cell — structural (layout `.class`), and safe on any
-/// `Value` (immediates have no header). Not the Ruby `is_a?(Class)` question; for
-/// that compare against the `Class` object via `Runtime.classOf`.
 pub inline fn isClass(v: Value) bool {
     return v.isHeapObject() and headerOf(v).bits.layout == .class;
+}
+
+pub inline fn isModule(v: Value) bool {
+    return v.isHeapObject() and headerOf(v).bits.layout == .module;
 }
 
 /// Size in bytes of the heap cell `v` — the VM side of MMTk's
@@ -348,7 +352,7 @@ pub fn sizeOf(v: Value) usize {
         // Note that this reads only `bits.layout`, never `class`: a classless cell
         // (mid-bootstrap, or an `ArrayBuffer`) sizes correctly, and no moving plan
         // can hand us a stale class here because we never look.
-        .class => @sizeOf(RClass),
+        .class, .module => @sizeOf(RClass),
         // Variable-length like the buffers above: header + inline constant entries.
         .const_table => ConstTable.cellSize(cast(ConstTable, v).cap),
         // The hash handle is fixed-size; its entries/bins live in the store below.
@@ -374,8 +378,8 @@ pub fn forEachReference(
         .string => {}, // raw bytes — nothing to trace
         // A class's own reference is its superclass, so an ancestor outlives every
         // descendant. Its name is a static string, not an object. The method table
-        // will add one more slot here.
-        .class => {
+        // will add one more slot here. A module shares the layout, minus a superclass.
+        .class, .module => {
             const cls = cast(RClass, v);
             if (cls.super.isHeapObject()) visit(ctx, &cls.super);
             if (cls.classpath.isHeapObject()) visit(ctx, &cls.classpath);
@@ -426,7 +430,7 @@ pub fn forEachReference(
 pub fn finalize(v: Value, backing: std.mem.Allocator) void {
     _ = backing;
     switch (headerOf(v).bits.layout) {
-        .string, .array, .array_buffer, .class, .const_table, .hash, .st_hash => {},
+        .string, .array, .array_buffer, .class, .module, .const_table, .hash, .st_hash => {},
     }
 }
 
