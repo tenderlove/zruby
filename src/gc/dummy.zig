@@ -342,6 +342,14 @@ pub const Gc = struct {
         if (last == actual) return;
 
         self.barrier_violations += 1;
+        // Strict mode only, and not merely to reduce noise: `zig build test` reports a
+        // test step as *failed* when the test binary writes anything to stderr, even
+        // with every test passing. The one caller that clears `strict` is the test that
+        // triggers a violation on purpose, so a report here would fail the build on a
+        // green suite. Counting mode asserts on `barrier_violations`; strict mode is the
+        // one that needs prose, because it is about to abort.
+        if (!self.gc_verify_strict) return;
+
         // The offset is the useful half of the report: a cell start plus a byte
         // offset identifies the field, which a bare slot address does not. Heap
         // references are stored verbatim and an object reference *is* its cell
@@ -358,7 +366,7 @@ pub const Gc = struct {
                 last,
             },
         );
-        if (self.gc_verify_strict) @panic("write barrier bypassed");
+        @panic("write barrier bypassed");
     }
 
     fn reseedSanctioned(self: *Gc) void {

@@ -47,14 +47,27 @@ pub fn build(b: *std.Build) void {
     // at configure time. If they are missing, they are silently skipped and the
     // link fails with undefined pm_* symbols. Generate them synchronously here,
     // before the scan, so a clean checkout builds on the first invocation.
+    //
+    // Both paths below are built from `b.root` rather than resolved against the process
+    // working directory, so that `zig build` works from a subdirectory (`mmtk-prizm/`,
+    // say). It previously did not: this cwd died with a bare `failed to spawn rake
+    // templates: FileNotFound`, and the scan below failed worse — see there.
     switch (b.runFallible(&.{ "rake", "templates" }, .{
-        .cwd = .{ .path = b.pathResolve(&.{"prism"}) },
+        .cwd = .{ .path = b.root.joinString(b.allocator, "prism") catch @panic("OOM") },
     })) {
         .success => {},
         .spawn_failed => |err| std.debug.panic("failed to spawn `rake templates`: {t}", .{err}),
         .bad_exit_code => |code| std.debug.panic("`rake templates` exited with code {d}", .{code}),
         .crashed => @panic("`rake templates` crashed"),
     }
+
+    // `addPrismSource` scans with `Io.Dir.cwd().openDir(...) catch return`, so a
+    // cwd-relative path finds nothing at all from a subdirectory — and finds it
+    // *silently*, because that `catch return` is indistinguishable from an empty
+    // directory. The result was a link failure with undefined `pm_*` symbols pointing
+    // nowhere near the cause, and a cache entry recording "no C sources" that broke the
+    // next build from the root too.
+    const prism_src = b.root.joinString(b.allocator, "prism/src") catch @panic("OOM");
 
     const rake = b.addSystemCommand(&.{"rake"});
     rake.setCwd(b.path("prism"));
@@ -78,7 +91,7 @@ pub fn build(b: *std.Build) void {
     const gc_compact = b.option(bool, "gc-compact", "Relocate every surviving object on every collection (Zig collector)") orelse false;
 
     // Pair with `-Dgc-stress` to check after every allocation. See `Gc.sanctioned`.
-    const gc_verify_barriers = b.option(bool, "gc-verify-barriers", "Assert every traced reference edge went through the write barrier (Zig collector)") orelse false;
+    const gc_verify_barriers = b.option(bool, "gc-verify-barriers", "Assert no reference slot is overwritten without the write barrier (Zig collector)") orelse false;
 
     // Expose the choice to Zig source as `@import("build_options")`. Each of the
     // three source modules below imports this so `object.zig` (which collector
@@ -132,7 +145,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     exe_mod.addIncludePath(b.path("prism/include"));
-    addPrismSource(b, exe_mod, "prism/src");
+    addPrismSource(b, exe_mod, prism_src);
 
     const exe = b.addExecutable(.{
         .name = "prizm",
@@ -182,7 +195,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     exe_test_mod.addIncludePath(b.path("prism/include"));
-    addPrismSource(b, exe_test_mod, "prism/src");
+    addPrismSource(b, exe_test_mod, prism_src);
 
     const exe_unit_tests = b.addTest(.{
         .root_module = exe_test_mod,
