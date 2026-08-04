@@ -38,7 +38,7 @@ pub const Gc = struct {
     /// fixed heap fills — parking this mutator and tracing from the registered
     /// roots. `mmtk.alloc` guarantees the 8-byte alignment `u64` requires.
     /// `heap` is unused here: MMTk's collector runs on a worker thread and pulls
-    /// the temp-root scope across the C ABI (`gc_roots.prizm_scan_roots`), so it
+    /// the handle stack across the C ABI (`gc_roots.prizm_scan_roots`), so it
     /// never needs one handed in. The parameter is the Zig collector's, which
     /// collects synchronously on this path and does. See `Heap.allocCell`.
     pub fn alloc(_: *Gc, _: *Heap, size: usize) ![]u64 {
@@ -100,8 +100,8 @@ pub const Gc = struct {
         mmtk_roots.unregister();
     }
 
-    /// Publish a bare `Heap`'s temp-root scope. Only a heap with no VM needs this — a
-    /// VM walks its own heap's temp roots in `forEachRoot`, so `register` above covers
+    /// Publish a bare `Heap`'s handle stack. Only a heap with no VM needs this — a
+    /// VM walks its own heap's handles in `forEachRoot`, so `register` above covers
     /// them. See `gc_roots.setHeapRootSource`.
     pub fn registerHeap(_: *Gc, heap: *Heap) void {
         mmtk_roots.gc_roots.setHeapRootSource(heap);

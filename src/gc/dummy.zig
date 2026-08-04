@@ -165,9 +165,9 @@ pub const Gc = struct {
         self.root_walk = null;
     }
 
-    /// Publishing a bare `Heap`'s temp-root scope stays a no-op here: `allocCell`
+    /// Publishing a bare `Heap`'s handle stack stays a no-op here: `allocCell`
     /// hands its `*Heap` to `alloc` on every call, so this collector reaches the
-    /// temp roots directly and never needs them registered. MMTk does — its
+    /// handles directly and never needs them registered. MMTk does — its
     /// collector runs on a worker thread and pulls roots across the C ABI — so the
     /// pair stays on the interface.
     pub fn registerHeap(_: *Gc, _: *Heap) void {}
@@ -226,13 +226,13 @@ pub const Gc = struct {
     /// The distinction matters and used to be got wrong here: collecting *after*
     /// the cell is handed out reclaims it immediately, because it is not yet
     /// stored anywhere a root can reach. Collecting on entry has no such problem,
-    /// and it is the exact safepoint `Heap.pushTempRoot` is documented against —
-    /// anything the caller means to keep is already rooted by the time it asks for
+    /// and it is the exact safepoint `Heap.scope` is documented against —
+    /// anything the caller means to keep is already held by the time it asks for
     /// another cell. That makes this the most valuable place in the system to
     /// collect: every rooting bug in the object model is a bug about surviving an
     /// allocation.
     ///
-    /// `heap` is here for its temp-root scope, which the collection needs and
+    /// `heap` is here for its handle stack, which the collection needs and
     /// which the `Gc` has no other way to reach.
     pub fn alloc(self: *Gc, heap: *Heap, size: usize) ![]u64 {
         if (self.gc_requested and self.root_walk != null) {
@@ -410,16 +410,16 @@ pub const Gc = struct {
             }
         }.f);
 
-        // Also seed from the temp-root handle scope: objects pinned across a
-        // nested allocation (e.g. `newArray`'s buffer) that are in no root slot
-        // yet. This collector only ever runs between whole instructions, where
-        // the scope is empty, so it is a no-op in practice today; it keeps the
-        // two collectors' root sets identical and stays correct if this one ever
-        // becomes alloc-triggered.
-        for (heap.temp_roots[0..heap.temp_root_len]) |slot| {
-            // Immediates are skipped, not rejected: a constructor pins its result
-            // slot *before* it holds anything (`RArray.init`'s `buf_val` starts
-            // `absent`), so a pinned slot naming a non-object is ordinary.
+        // Also seed from the handle stack: objects held across a nested allocation
+        // (e.g. `RArray.init`'s buffer) that are in no root slot yet. This
+        // collector only ever runs between whole instructions, where the stack is
+        // empty, so it is a no-op in practice today; it keeps the two collectors'
+        // root sets identical and stays correct if this one ever becomes
+        // alloc-triggered.
+        for (heap.handles[0..heap.handle_len]) |*slot| {
+            // Immediates are skipped, not rejected: a caller hands whatever it has
+            // to `holdRef` without testing it, so a handle naming a non-object is
+            // ordinary.
             if (slot.isHeapObject()) self.mark(backing, slot);
         }
 
@@ -522,7 +522,7 @@ pub const Gc = struct {
         }.f;
 
         roots.forEachRoot(self, forward);
-        for (heap.temp_roots[0..heap.temp_root_len]) |slot| forward(self, slot);
+        for (heap.handles[0..heap.handle_len]) |*slot| forward(self, slot);
         // Walking the *new* copies. Their reference slots still hold old
         // addresses at this point, but nothing here dereferences a reference —
         // `forEachReference` switches on the layout byte and reads lengths, all of

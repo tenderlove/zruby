@@ -207,16 +207,16 @@ pub const Runtime = struct {
         } else {
             // `super` is a by-value copy — the caller read it out of a root slot
             // (`self.cObject`, `self.cModule`, ...) but this frame's copy is invisible
-            // to the collector, and `newString` below allocates. Pin it, then read it
-            // back through the pinned slot.
-            var sup = super;
-            const scope = self.heap.pushTempRoots(&.{&sup});
+            // to the collector, and `newString` below allocates. Hold it, then read it
+            // back through the handle.
+            const scope = self.heap.scope();
             defer scope.release();
+            const sup = scope.holdRef(super);
 
             const classpath = try self.newString(name);
-            // Boot the class, then bind it — `defineConst` roots it across the insert
+            // Boot the class, then bind it — `defineConst` holds it across the insert
             // and returns the (possibly relocated) value.
-            const cls = try self.classBoot(classpath, sup);
+            const cls = try self.classBoot(classpath, sup.get());
             return try self.defineConst(name, cls);
         }
     }
@@ -243,17 +243,13 @@ pub const Runtime = struct {
         try class.cast(object.RClass).constSet(&self.heap, id, val);
     }
 
-    /// Bind `name = value` in `Object`'s constant table and return the value. Roots
-    /// `value` across the insert (which allocates the table) and hands back the
-    /// re-derived pointer so a caller holding a freshly built, not-yet-reachable
-    /// object gets one that survived any compaction.
     pub fn defineConst(self: *Runtime, name: []const u8, value: Value) !Value {
-        var slot = value;
-        self.heap.pushTempRoot(&slot);
-        defer self.heap.popTempRoot();
+        const scope = self.heap.scope();
+        defer scope.release();
+        const held = scope.holdRef(value);
         const id = try self.symbols.intern(self.mem, name);
-        try self.constSet(self.cObject, id, slot);
-        return slot;
+        try self.constSet(self.cObject, id, held.get());
+        return held.get();
     }
 
     pub fn constGet(self: *const Runtime, id: SymbolId) ?Value {
@@ -263,27 +259,23 @@ pub const Runtime = struct {
         return object.cast(object.RClass, self.cObject).constGet(id);
     }
 
-    /// Bind a native method `name` on `class`. Creates the method's cell and, lazily,
-    /// the class's method table (a `SymbolIdHash`). Roots the class and the method cell
-    /// across the allocations.
     pub fn defineMethod(self: *Runtime, class: Value, name: []const u8, func: NativeFn, arity: i32) !void {
         const id = try self.intern(name);
 
-        var cls = class;
-        self.heap.pushTempRoot(&cls);
-        defer self.heap.popTempRoot();
-
-        var m = try object.RMethod.init(&self.heap, @intFromPtr(func), arity);
-        self.heap.pushTempRoot(&m);
-        defer self.heap.popTempRoot();
+        const scope = self.heap.scope();
+        defer scope.release();
+        // The class is held before the method cell is allocated, so that allocation
+        // cannot move it out from under the reads below.
+        const cls = scope.hold(object.RClass, class);
+        const m = scope.holdRef(try object.RMethod.init(&self.heap, @intFromPtr(func), arity));
 
         // The method table is a stable `SymbolIdHash` handle — its own backing grows
         // internally on `put`, so unlike `constSet` we never repoint `method_table`.
-        if (!cls.cast(object.RClass).method_table.isHeapObject()) {
+        if (!cls.ptr().method_table.isHeapObject()) {
             const mt = try hash.SymbolIdHash.init(&self.heap, 4, Value.absent);
-            self.heap.writeRef(cls, &cls.cast(object.RClass).method_table, mt);
+            self.heap.writeRef(cls.get(), &cls.ptr().method_table, mt);
         }
-        try cls.cast(object.RClass).method_table.cast(hash.SymbolIdHash).put(&self.heap, id, m);
+        try cls.ptr().method_table.cast(hash.SymbolIdHash).put(&self.heap, id, m.get());
     }
 
     /// Resolve `name` on `recv`'s class (walking the superclass chain) and invoke it.
@@ -316,12 +308,6 @@ pub const Runtime = struct {
         return object.RArray.init(&self.heap, cap, self.cArray);
     }
 
-    /// The permanent roots — the object graph that has to survive a collection with
-    /// nothing executing: the global object list, the constant table, and the heap's
-    /// temp-root handle scope. The transient roots (registers, value stack) belong to
-    /// the execution context, which walks them and then calls this. Kept a duck-typed
-    /// `forEachRoot` (a `ctx` plus a comptime `visit`) so the collector's root contract
-    /// is one shape whether it is handed a `VM` or a `Runtime`.
     pub fn forEachRoot(self: *Runtime, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *Value) void) void {
         // Every `Value`-typed field on `Runtime` — `cObject`, `cInteger`, and the
         // rest of the core class graph — is a root, and has to be visited *as a
@@ -346,7 +332,7 @@ pub const Runtime = struct {
         for (self.globals.items) |*c| {
             if (c.isHeapObject()) visit(ctx, c);
         }
-        for (self.heap.temp_roots[0..self.heap.temp_root_len]) |slot| {
+        for (self.heap.handles[0..self.heap.handle_len]) |*slot| {
             if (slot.isHeapObject()) visit(ctx, slot);
         }
     }

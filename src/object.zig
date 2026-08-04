@@ -78,17 +78,15 @@ pub const RString = struct {
     len: usize,
 
     pub fn init(mem: *Heap, bytes: []const u8, class: Value) !Value {
-        // `bytes` is off-heap (a Zig slice), so only `class` needs pinning across
-        // the allocation below. See `Heap.pushTempRoots`.
-        var cls = class;
-        const scope = mem.pushTempRoots(&.{&cls});
+        const scope = mem.scope();
         defer scope.release();
+        const cls = scope.holdRef(class);
 
         // One cell holds the whole string: header + inline chars.
         const words = try mem.allocCell(RString.cellSize(bytes.len));
         const obj: *RString = @ptrCast(words.ptr);
         obj.* = .{
-            .header = .{ .bits = .{ .layout = .string }, .class = cls },
+            .header = .{ .bits = .{ .layout = .string }, .class = cls.get() },
             .len = bytes.len,
         };
         const dst: [*]u8 = @ptrFromInt(@intFromPtr(obj) + @sizeOf(RString));
@@ -114,26 +112,19 @@ pub const RArray = struct {
     buf: Value,
 
     pub fn init(mem: *Heap, cap: usize, class: Value) !Value {
-        var cls = class;
-        var buf_val = Value.absent;
-        // Both slots are pinned before the first allocation: `cls` because it is a
-        // by-value copy the collector cannot find (see `Heap.pushTempRoots`), and
-        // `buf_val` because the buffer has to survive the *second* allocation with
-        // nothing else referencing it yet. Pinning `buf_val` while it is still
-        // `absent` is deliberate — the walkers skip immediates, so the slot simply
-        // starts contributing once it names the buffer.
-        const scope = mem.pushTempRoots(&.{ &cls, &buf_val });
+        const scope = mem.scope();
         defer scope.release();
+        const cls = scope.holdRef(class);
 
         const buf_words = try mem.allocCell(ArrayBuffer.cellSize(cap));
         const buf: *ArrayBuffer = @ptrCast(buf_words.ptr);
         buf.* = .{ .header = .{ .bits = .{ .layout = .array_buffer } }, .len = 0, .cap = cap };
-        buf_val = Value.fromHeapPtr(buf);
+        const buf_ref = scope.holdRef(Value.fromHeapPtr(buf));
 
         const arr_words = try mem.allocCell(@sizeOf(RArray));
         const arr: *RArray = @ptrCast(arr_words.ptr);
-        arr.header = .{ .bits = .{ .layout = .array }, .class = cls };
-        mem.writeRef(Value.fromHeapPtr(arr), &arr.buf, buf_val);
+        arr.header = .{ .bits = .{ .layout = .array }, .class = cls.get() };
+        mem.writeRef(Value.fromHeapPtr(arr), &arr.buf, buf_ref.get());
         return Value.fromHeapPtr(arr);
     }
 
@@ -202,23 +193,18 @@ pub const RClass = struct {
     }
 
     fn initWithLayout(mem: *Heap, layout: Layout, classpath: Value, super: Value, class: Value) !Value {
-        // All three are by-value copies that have to survive the allocation. The
-        // one that bites without this is `classpath`: `Runtime.defineClassUnder`
-        // hands over a freshly built `RString` that is in no root slot at all, so a
-        // collection here reclaims it and the new class is born naming a dead cell.
-        // See `Heap.pushTempRoots`.
-        var path = classpath;
-        var sup = super;
-        var meta = class;
-        const scope = mem.pushTempRoots(&.{ &path, &sup, &meta });
+        const scope = mem.scope();
         defer scope.release();
+        const path = scope.holdRef(classpath);
+        const sup = scope.holdRef(super);
+        const meta = scope.holdRef(class);
 
         const words = try mem.allocCell(@sizeOf(RClass));
         const cls: *RClass = @ptrCast(words.ptr);
         cls.* = .{
-            .header = .{ .bits = .{ .layout = layout }, .class = meta },
-            .super = sup,
-            .classpath = path,
+            .header = .{ .bits = .{ .layout = layout }, .class = meta.get() },
+            .super = sup.get(),
+            .classpath = path.get(),
         };
         return Value.fromHeapPtr(cls);
     }
@@ -239,32 +225,28 @@ pub const RClass = struct {
     }
 
     pub fn constSet(self: *RClass, heap: *Heap, name: SymbolId, value: Value) !void {
-        // Root self.  We're going to allocate stuff, and that could cause
-        // self to move.  We need to temporarily root it, and then re-derive
-        // later in case the pointer moves.
-        var cls = Value.fromHeapPtr(self);
-        var val = value;
-        heap.pushTempRoot(&cls);
-        heap.pushTempRoot(&val);
-        defer {
-            heap.popTempRoot();
-            heap.popTempRoot();
+        // Hold self.  We're going to allocate stuff, and that could cause self to
+        // move.  Every read below goes through the handle, so each one re-derives
+        // against wherever the class ended up.
+        const scope = heap.scope();
+        defer scope.release();
+        const cls = scope.hold(RClass, Value.fromHeapPtr(self));
+        const val = scope.holdRef(value);
+
+        if (!cls.ptr().constants.isHeapObject()) {
+            const table = try ConstTable.init(heap, initial_const_cap);
+            // `cls.ptr()` re-derives after the allocation; repoint through the barrier.
+            heap.writeRef(cls.get(), &cls.ptr().constants, table);
         }
 
-        if (!cls.cast(RClass).constants.isHeapObject()) {
-            const table = try ConstTable.init(heap,initial_const_cap);
-            // Re-derive `self` after the allocation, then repoint through the barrier.
-            heap.writeRef(cls, &cls.cast(RClass).constants, table);
-        }
-
-        cls.cast(RClass).constants.cast(ConstTable).put(heap, name, val) catch |err| switch (err) {
+        cls.ptr().constants.cast(ConstTable).put(heap, name, val.get()) catch |err| switch (err) {
             error.FullTable => {
-                const grown = try cls.cast(RClass).constants.cast(ConstTable).grow(heap);
-                // Re-derive the class after the allocation, then repoint (old class ->
-                // young table) through the barrier.
-                heap.writeRef(cls, &cls.cast(RClass).constants, grown);
+                const grown = try cls.ptr().constants.cast(ConstTable).grow(heap);
+                // Re-derived after the allocation, then repointed (old class -> young
+                // table) through the barrier.
+                heap.writeRef(cls.get(), &cls.ptr().constants, grown);
                 // Room now; the same insert cannot report `FullTable` again.
-                cls.cast(RClass).constants.cast(ConstTable).put(heap, name, val) catch unreachable;
+                cls.ptr().constants.cast(ConstTable).put(heap, name, val.get()) catch unreachable;
             },
         };
     }
@@ -361,13 +343,14 @@ const ConstTable = struct {
     }
 
     fn grow(self: *ConstTable, heap: *Heap) !Value {
-        var old_val = Value.fromHeapPtr(self);
-        heap.pushTempRoot(&old_val);
-        defer heap.popTempRoot();
+        const scope = heap.scope();
+        defer scope.release();
+        const held = scope.hold(ConstTable, Value.fromHeapPtr(self));
 
-        const new_val = try ConstTable.init(heap,self.cap * 2);
-        // Re-derive `self` after the allocation; nothing allocates from here on.
-        const old = cast(ConstTable, old_val);
+        const new_val = try ConstTable.init(heap, held.ptr().cap * 2);
+        // Re-derived once after the allocation; nothing allocates from here on, so a
+        // raw pointer is stable for the rest of the function.
+        const old = held.ptr();
         const new = cast(ConstTable, new_val);
         // Bulk-copy into the fresh (youngest) cell: storing existing references into a
         // new object creates no old->young edge, so no per-entry write barrier.

@@ -95,18 +95,19 @@ pub fn Hash(comptime K: type, comptime V: type) type {
         };
 
         /// Allocate an empty hash sized to hold at least `capacity` entries without a
-        /// rebuild. Two cells (table, then handle), like `RArray.init`: the table is
-        /// rooted across the second allocation so a collection cannot reclaim it
-        /// half-built. `class` is `Value.absent` for a classless internal table.
+        /// rebuild.
         pub fn init(mem: *Heap, capacity: usize, class: Value) !Value {
-            var table = try StHash.init(mem, getPower2(capacity), meta);
-            mem.pushTempRoot(&table);
-            defer mem.popTempRoot();
+            const scope = mem.scope();
+            defer scope.release();
+            // Class is held bc allocCell could fire a GC, which could possibly
+            // move the class ref
+            const cls = scope.holdRef(class);
+            const table = scope.holdRef(try StHash.init(mem, getPower2(capacity), meta));
 
             const cell = try mem.allocCell(@sizeOf(Self));
             const self: *Self = @ptrCast(cell.ptr);
-            self.* = .{ .header = .{ .bits = .{ .layout = .hash }, .class = class } };
-            mem.writeRef(Value.fromHeapPtr(self), &self.table, table);
+            self.* = .{ .header = .{ .bits = .{ .layout = .hash }, .class = cls.get() } };
+            mem.writeRef(Value.fromHeapPtr(self), &self.table, table.get());
             return Value.fromHeapPtr(self);
         }
 
@@ -115,28 +116,21 @@ pub fn Hash(comptime K: type, comptime V: type) type {
             return tableLookup(self.table.cast(StHash), key);
         }
 
-        /// Insert or update `key`. Mirrors `RClass.constSet`: attempt the insert, and
-        /// if the table is full grow it (allocate a bigger one, copy, repoint `table`)
-        /// and retry. Roots the handle across the growth — and the key/value too, but
-        /// only when they are heap `Value`s — then re-derives after the allocation.
+        /// Insert or update `key` with `value`
         pub fn put(self: *Self, mem: *Heap, key: K, value: V) !void {
-            var hv = Value.fromHeapPtr(self);
-            var kk = key;
-            var vv = value;
-            mem.pushTempRoot(&hv);
-            if (comptime K == Value) mem.pushTempRoot(&kk);
-            if (comptime V == Value) mem.pushTempRoot(&vv);
-            defer mem.popTempRoot();
-            defer if (comptime K == Value) mem.popTempRoot();
-            defer if (comptime V == Value) mem.popTempRoot();
+            const scope = mem.scope();
+            defer scope.release();
+            const h = scope.hold(Self, Value.fromHeapPtr(self));
+            const k = scope.holdIf(K, key);
+            const v = scope.holdIf(V, value);
 
-            tablePut(hv.cast(Self).table.cast(StHash), mem, kk, vv) catch |err| switch (err) {
+            tablePut(h.ptr().table.cast(StHash), mem, k.get(), v.get()) catch |err| switch (err) {
                 error.Full => {
                     // Grow, then repoint (old handle -> young table) through the barrier.
-                    const grown = try grow(hv.cast(Self).table.cast(StHash), mem);
-                    mem.writeRef(hv, &hv.cast(Self).table, grown);
+                    const grown = try grow(h.ptr().table.cast(StHash), mem);
+                    mem.writeRef(h.get(), &h.ptr().table, grown);
                     // Room now; the same insert cannot report `Full` again.
-                    tablePut(hv.cast(Self).table.cast(StHash), mem, kk, vv) catch unreachable;
+                    tablePut(h.ptr().table.cast(StHash), mem, k.get(), v.get()) catch unreachable;
                 },
             };
         }
@@ -214,15 +208,15 @@ pub fn Hash(comptime K: type, comptime V: type) type {
 
         /// Allocate a larger table, copy the live entries into it, and return it — st.c's
         /// `rebuild_table` (allocate-new branch; nothing to compact without deletion).
-        /// Like `ConstTable.grow`: roots itself across the allocation and re-derives after.
         fn grow(t: *StHash, mem: *Heap) !Value {
-            var old_val = Value.fromHeapPtr(t);
-            mem.pushTempRoot(&old_val);
-            defer mem.popTempRoot();
+            const scope = mem.scope();
+            defer scope.release();
+            const held = scope.hold(StHash, Value.fromHeapPtr(t));
 
-            const new_val = try StHash.init(mem, getPower2((2 * t.num_entries) -| 1), meta);
-            // Re-derive after the allocation; nothing allocates from here on.
-            const old = old_val.cast(StHash);
+            const new_val = try StHash.init(mem, getPower2((2 * held.ptr().num_entries) -| 1), meta);
+            // Re-derived once after the allocation; nothing allocates from here on, so
+            // raw pointers are stable for the rest of the function.
+            const old = held.ptr();
             const new = new_val.cast(StHash);
             var i = old.entries_start;
             while (i < old.entries_bound) : (i += 1) {

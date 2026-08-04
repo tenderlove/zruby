@@ -82,7 +82,7 @@ pub fn alloc(size: usize) [*]u8 {
 /// finishes — the `GC.start` hook, and how tests drive a deterministic
 /// collection. Production collections happen on their own inside `alloc` when
 /// the heap fills; either way tracing starts from the roots `gc_roots.zig`
-/// exposes (frame env + temp roots), so nothing reachable is reclaimed.
+/// exposes (frame env + handle stack), so nothing reachable is reclaimed.
 pub fn forceGc() void {
     ensureInit();
     mmtk_prizm_gc();

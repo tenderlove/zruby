@@ -5,9 +5,9 @@
 //! What is specific to this backend is *when* a collection happens: MMTk collects
 //! **at allocation**, on its own, with no forced GC and nothing in the VM asking.
 //! These tests are the things that follow from that — garbage is reclaimed mid-run
-//! rather than accumulating; the temp-root handle scope keeps a mid-construction
-//! object alive across one of those collections; the VM's root set is discoverable for
-//! the whole time an ISeq is executing, which is the only reason a value living in a
+//! rather than accumulating; the handle stack keeps a mid-construction object alive
+//! across one of those collections; the VM's root set is discoverable for the whole
+//! time an ISeq is executing, which is the only reason a value living in a
 //! register survives; and the VM's *permanent* roots survive collections that no
 //! mutator root could explain, since the bootstrap class graph is in no register and on
 //! no stack.
@@ -82,9 +82,9 @@ test "an old object's reference to a young object survives a nursery collection"
 
     // Both root sources published *before* the first allocation. MMTk's heap is
     // process-global and the tests above have already filled it, so a collection can
-    // fire inside `RArray.init` — which allocates twice (buffer, then array) and pins
-    // the buffer in the temp-root scope across the second one. Without `registerHeap`
-    // that scope is invisible to a bare heap.
+    // fire inside `RArray.init` — which allocates twice (buffer, then array) and holds
+    // the buffer across the second one. Without `registerHeap` the handle stack is
+    // invisible to a bare heap.
     gc.registerHeap(&heap);
     var env = [_]Value{Value.absent}; // `rootWalk` skips immediates, so this is empty for now
     root_slots = &env;
@@ -131,53 +131,59 @@ test "an old object's reference to a young object survives a nursery collection"
     try std.testing.expect(elem.raw() != young.raw());
 }
 
-test "a temp root keeps an otherwise-unreachable object alive across alloc-time GCs" {
+test "a handle keeps an otherwise-unreachable object alive across alloc-time GCs" {
+    // The survivor and the garbage that churns over its cell have to be the same
+    // length, or a reclaimed cell is not an exact fit for a filler and the clobber
+    // this test detects can be missed. Tied together here rather than left to two
+    // literals that happen to match.
+    const kept = "pinned via a handle!";
+    const filler = "xxxxxxxxxxxxxxxxxxxx";
+    comptime std.debug.assert(kept.len == filler.len);
+
     var gc = Gc.init(std.testing.allocator);
     defer gc.deinit();
     var heap = Heap.init(&gc);
     defer heap.deinit(); // withdraws the `registerHeap` below
 
-    // An object reachable from NO frame root — only from the temp-root scope.
-    // This is exactly `newArray`'s situation: a freshly-allocated cell held in a
-    // local while a second allocation (which may collect) runs.
-    const pinned = try object.RString.init(&heap,"pinned via temp root", Value.absent);
-    var slot = pinned;
-    heap.pushTempRoot(&slot);
-    defer heap.popTempRoot();
+    // An object reachable from NO frame root — only from the handle stack. This is
+    // exactly `RArray.init`'s situation: a freshly-allocated cell held while a
+    // second allocation (which may collect) runs.
+    const pinned = try object.RString.init(&heap, kept, Value.absent);
+    const scope = heap.scope();
+    defer scope.release();
+    const held = scope.holdRef(pinned);
 
-    // Expose the heap's temp roots to the collector. A real run has a VM, which walks
+    // Expose the heap's handles to the collector. A real run has a VM, which walks
     // them itself in `forEachRoot`; a bare heap has to publish them on its own. Then an
-    // *empty* mutator walker, so the temp root is the ONLY thing keeping `pinned` alive.
+    // *empty* mutator walker, so the handle is the ONLY thing keeping `pinned` alive.
     gc.registerHeap(&heap);
     root_slots = &.{};
     gc_roots.setRootWalker(rootWalk);
     defer gc_roots.setRootWalker(null);
 
     // Allocate several heaps' worth of garbage: this forces MMTk to collect
-    // repeatedly *and* the churn reuses reclaimed space. Same byte length as
-    // `pinned`, so a reused cell is an exact fit. If the temp-root scope were
+    // repeatedly *and* the churn reuses reclaimed space. If the handle stack were
     // not scanned, `pinned` would not be copied out of from-space, and the next
     // cycle would hand that region straight to this garbage — clobbering the bytes
     // checked below.
-    const filler = "xxxxxxxxxxxxxxxxxxxx"; // 20 bytes, == "pinned via temp root".len
     const cell = object.RString.cellSize(filler.len);
     const count = (mmtk.heap_size / cell) * 4;
     var i: usize = 0;
     while (i < count) : (i += 1) {
-        _ = try object.RString.init(&heap,filler, Value.absent);
+        _ = try object.RString.init(&heap, filler, Value.absent);
     }
 
-    // Survived only because `prizm_scan_roots` walks the temp-root scope. Remove
-    // that (or the `pushTempRoot`) and `pinned` is never copied out of from-space.
+    // Survived only because `prizm_scan_roots` walks the handle stack. Remove that
+    // (or the `holdRef`) and `pinned` is never copied out of from-space.
     //
-    // Read through `slot`, not `pinned`. That is not incidental — under SemiSpace
-    // it is the second half of what the temp-root contract has to deliver.
-    // `prizm_scan_roots` hands MMTk the *address* of `slot`, so a copying plan
-    // both keeps the object alive and repoints the pin at where it moved to. The
-    // `pinned` local beside it is the control: same value at the start, dangling
-    // now, and nothing in the system could have fixed it.
-    try std.testing.expectEqualStrings("pinned via temp root", object.cast(object.RString, slot).slice());
-    try std.testing.expect(slot.raw() != pinned.raw());
+    // Read through `held`, not `pinned`. That is not incidental — under SemiSpace
+    // it is the second half of what the handle contract has to deliver.
+    // `prizm_scan_roots` hands MMTk the *address* of the handle's slot, so a
+    // copying plan both keeps the object alive and repoints the handle at where it
+    // moved to. The `pinned` local beside it is the control: same value at the
+    // start, dangling now, and nothing in the system could have fixed it.
+    try std.testing.expectEqualStrings(kept, object.cast(object.RString, held.get()).slice());
+    try std.testing.expect(held.get().raw() != pinned.raw());
 }
 
 test "the VM's registered roots keep a live register value across alloc-time GCs" {
@@ -213,7 +219,7 @@ test "the VM's permanent roots keep the bootstrap classes alive across alloc-tim
     defer vm.deinit(mem);
 
     // No `eval`, ever: the register file is the `qundef` fill, `sp` is 0, and the
-    // temp-root scope is empty. So the class graph's only tie to the collector is the
+    // handle stack is empty. So the class graph's only tie to the collector is the
     // `classes` walk in `VM.forEachRoot`, published for the VM's whole life by the
     // `gc.register` in `VM.init` rather than for the extent of an `eval`.
 

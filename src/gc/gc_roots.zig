@@ -1,8 +1,8 @@
 //! The mutator side of the MMTk tracing contract: the three C functions the
 //! `mmtk-prizm` Rust staticlib calls back into during a collection
 //! (`prizm_scan_roots`, `prizm_scan_object`, `prizm_object_size`), plus the
-//! registry the VM uses to expose its register file and value stack as the root
-//! set.
+//! registry the VM uses to expose its register file, value stack and handle
+//! stack as the root set.
 //!
 //! Compiled and linked only under `-Dgc=mmtk` (nothing imports it otherwise, so
 //! its `export`s don't enter the default binary). These are the exact same VM
@@ -43,13 +43,13 @@ pub fn setRootWalker(w: ?RootWalker) void {
 
 var heap_root_source: ?*Heap = null;
 
-/// Register (or clear, with `null`) a bare `Heap` whose temp-root handle scope should
-/// be scanned — freshly-allocated intermediates pinned across a nested allocation
-/// (see `Heap.pushTempRoot`), which a GC triggered inside that allocation must treat
-/// as live or it reclaims a half-constructed object.
+/// Register (or clear, with `null`) a bare `Heap` whose handle stack should be
+/// scanned — freshly-allocated intermediates held across a nested allocation (see
+/// `Heap.scope`), which a GC triggered inside that allocation must treat as live or
+/// it reclaims a half-constructed object.
 ///
-/// Only a heap with no VM needs this: `VM.forEachRoot` walks its own heap's temp
-/// roots, so a real run publishes them through `setRootWalker` above.
+/// Only a heap with no VM needs this: `VM.forEachRoot` walks its own heap's
+/// handles, so a real run publishes them through `setRootWalker` above.
 pub fn setHeapRootSource(h: ?*Heap) void {
     heap_root_source = h;
 }
@@ -68,13 +68,13 @@ pub fn clearHeapRootSource(h: *Heap) void {
 /// executing), there are simply no roots and everything is reclaimable.
 export fn prizm_scan_roots(visit_ctx: *anyopaque, visit: CVisit) callconv(.c) void {
     if (root_walker) |w| w(visit_ctx, visit);
-    // Temp roots are a second, equally-precise root source: the address of each
-    // pinned slot, handed to MMTk exactly like a frame slot.
+    // The handle stack is a second, equally-precise root source: the address of
+    // each live slot, handed to MMTk exactly like a frame slot.
     if (heap_root_source) |h| {
-        for (h.temp_roots[0..h.temp_root_len]) |slot| {
-            // Filtered like every other root source: a constructor pins its result
-            // slot before it holds an object, so a pinned slot naming an immediate
-            // is ordinary and must not reach MMTk as an `ObjectReference`.
+        for (h.handles[0..h.handle_len]) |*slot| {
+            // Filtered like every other root source: a caller hands whatever it has
+            // to `holdRef` without testing it, so a handle naming an immediate is
+            // ordinary and must not reach MMTk as an `ObjectReference`.
             if (slot.isHeapObject()) visit(visit_ctx, @intFromPtr(slot));
         }
     }
