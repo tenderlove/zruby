@@ -1,4 +1,4 @@
-use crate::{global_mutator, PrizmVM};
+use crate::{global_mutator, is_gc_worker, PrizmVM};
 use mmtk::util::opaque_pointer::*;
 use mmtk::vm::ActivePlan;
 use mmtk::Mutator;
@@ -16,8 +16,7 @@ impl ActivePlan<PrizmVM> for VMActivePlan {
     }
 
     fn is_mutator(_tls: VMThread) -> bool {
-        // Every thread that allocates in prizm is the (one) mutator.
-        true
+        !is_gc_worker()
     }
 
     fn mutator(_tls: VMMutatorThread) -> &'static mut Mutator<PrizmVM> {

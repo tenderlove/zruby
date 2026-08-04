@@ -18,8 +18,28 @@ pub const OBJECT_HEADER_OFFSET: usize = 0;
 impl ObjectModel<PrizmVM> for VMObjectModel {
     const GLOBAL_LOG_BIT_SPEC: VMGlobalLogBitSpec = VMGlobalLogBitSpec::side_first();
 
+    // The forwarding pointer overlays `ObjectHeader.class` — the *second* word
+    // (bit offset 64), not the first. `in_header(0)` would land on `bits`, whose
+    // low byte is the `layout` tag, and that byte is the one thing a from-space
+    // object still has to be able to answer for: `get_current_size` reads it back
+    // through `prizm_object_size` to size the cell. Overlaying `class` instead
+    // leaves the tag readable for the whole forwarding operation.
+    //
+    // Safe because a from-space object's class is dead information by the time
+    // anything is written: `object_forwarding::forward_object` runs `copy` first —
+    // which memcpy's the original `class` into the new cell — and only then stores
+    // the pointer into the old header. Nothing reads a forwarded object's `class`
+    // afterwards; the trace reads the forwarding pointer and scans the new cell.
+    //
+    // Note this is the one place the "no collector bits in prizm's header" claim
+    // in `object.zig` bends, and it does not bend far: the word is only a
+    // forwarding pointer while the object is in from-space and already unreachable
+    // by the mutator. Side metadata is not an option for this particular spec —
+    // it is a full word per object, so its side table would need a 1:1 shadow of
+    // the address space, and MMTk aborts trying to reserve it. Every *other* spec
+    // below is genuinely on the side.
     const LOCAL_FORWARDING_POINTER_SPEC: VMLocalForwardingPointerSpec =
-        VMLocalForwardingPointerSpec::in_header(0);
+        VMLocalForwardingPointerSpec::in_header(64);
     const LOCAL_FORWARDING_BITS_SPEC: VMLocalForwardingBitsSpec =
         VMLocalForwardingBitsSpec::side_first();
     const LOCAL_MARK_BIT_SPEC: VMLocalMarkBitSpec =
@@ -29,16 +49,49 @@ impl ObjectModel<PrizmVM> for VMObjectModel {
 
     const OBJECT_REF_OFFSET_LOWER_BOUND: isize = OBJECT_REF_OFFSET as isize;
 
+    /// Relocate one object: reserve a cell in to-space, copy the bytes across
+    /// verbatim, and hand back the new reference.
+    ///
+    /// A verbatim `copy_nonoverlapping` is the whole implementation because
+    /// prizm's cells are self-contained and position-independent. A cell is a
+    /// header plus either fixed `Value` fields or inline payload (a string's
+    /// chars, an array buffer's slots, a const table's entries) addressed as
+    /// `self + sizeof(Header)`, so nothing in a cell encodes its own address and
+    /// there is no interior pointer to patch here. The *references* the cell
+    /// holds are patched later, by the plan's own trace, through the slots
+    /// `prizm_scan_object` hands back.
     fn copy(
-        _from: ObjectReference,
-        _semantics: CopySemantics,
-        _copy_context: &mut GCWorkerCopyContext<PrizmVM>,
+        from: ObjectReference,
+        semantics: CopySemantics,
+        copy_context: &mut GCWorkerCopyContext<PrizmVM>,
     ) -> ObjectReference {
-        unimplemented!()
+        let bytes = Self::get_current_size(from);
+        let dst = copy_context.alloc_copy(
+            from,
+            bytes,
+            Self::get_align_when_copied(from),
+            Self::get_align_offset_when_copied(from),
+            semantics,
+        );
+        unsafe {
+            std::ptr::copy_nonoverlapping::<u8>(
+                from.to_raw_address().to_ptr(),
+                dst.to_mut_ptr(),
+                bytes,
+            );
+        }
+        let to = Self::get_reference_when_copied_to(from, dst);
+        copy_context.post_copy(to, bytes, semantics);
+        to
     }
 
+    /// MarkCompact's path, and only MarkCompact's: it reserves the destination
+    /// region up front and copies in a separate pass, where SemiSpace and Immix
+    /// both go through `copy` above. Left unimplemented deliberately rather than
+    /// by omission — implementing it would be dead code under every plan prizm
+    /// runs, and a panic here is a clear signal that the plan changed.
     fn copy_to(_from: ObjectReference, _to: ObjectReference, _region: Address) -> Address {
-        unimplemented!()
+        unimplemented!("copy_to is MarkCompact-only; prizm runs SemiSpace")
     }
 
     // prizm's object cells are variable-length (inline string chars, inline
@@ -52,16 +105,21 @@ impl ObjectModel<PrizmVM> for VMObjectModel {
         Self::get_current_size(object)
     }
 
+    /// Every prizm cell is a `[]u64` and holds `Value`s, so 8 everywhere — the same
+    /// alignment `mmtk_prizm_alloc` is handed on the mutator path (`mmtk_ffi.alignment`).
     fn get_align_when_copied(_object: ObjectReference) -> usize {
-        unimplemented!()
+        8
     }
 
+    /// No offset: the object reference *is* the allocation start
+    /// (`OBJECT_REF_OFFSET == 0`), so there is no header to align past.
     fn get_align_offset_when_copied(_object: ObjectReference) -> usize {
-        unimplemented!()
+        0
     }
 
-    fn get_reference_when_copied_to(_from: ObjectReference, _to: Address) -> ObjectReference {
-        unimplemented!()
+    fn get_reference_when_copied_to(_from: ObjectReference, to: Address) -> ObjectReference {
+        // Same nomination rule as `mmtk_prizm_alloc`: the start is the reference.
+        unsafe { ObjectReference::from_raw_address_unchecked(to) }
     }
 
     fn get_type_descriptor(_reference: ObjectReference) -> &'static [i8] {

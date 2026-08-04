@@ -1,4 +1,5 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const Value = @import("../value.zig").Value;
 const object = @import("../object.zig");
 const Heap = @import("../heap.zig").Heap;
@@ -18,9 +19,18 @@ const Heap = @import("../heap.zig").Heap;
 /// bitmap computed from the address; a hash set is the same idea without
 /// controlling the heap's layout.)
 ///
-/// Non-moving: it never relocates an object, so the `*Value` slots the hooks
-/// hand out are only read, never rewritten. A copying plan would write through
-/// them — the reason every hook deals in `*Value` rather than `Value`.
+/// Non-moving by default, and **relocating on demand** (`gc_compact`). The
+/// hooks all deal in `*Value` rather than `Value` precisely so a copying plan
+/// can write through the slots; with `gc_compact` set, this collector is that
+/// plan. It is deliberately the most hostile one available: every surviving
+/// object relocates on every collection, where GenCopy only moves the nursery and
+/// from-space and Immix mostly does not move at all. Paired with `gc_stress` (collect at
+/// every allocation) it turns the whole test suite into a rooting-bug detector
+/// — a stale `*T` or interior slice held across an allocation becomes a read of
+/// a poisoned, freed cell instead of a plausible stale copy.
+///
+/// That hostility is the point. This collector's job is to falsify the VM's
+/// rooting discipline, not to model what MMTk will actually run.
 pub const Gc = struct {
     /// Live-cell count at which the next allocation arms a collection.
     /// Recomputed after each collection by heap-doubling, so amortized GC cost
@@ -43,16 +53,48 @@ pub const Gc = struct {
     /// live-cell count reaches `next_gc_cells` (or unconditionally under
     /// `gc_stress`); `afterCollect` clears it.
     ///
-    /// Arming and collecting are separate because they cannot happen at the same
-    /// place: the request is raised inside `alloc`, where the new cell is already
-    /// on `cells` but is not yet reachable from any root, so a collection there
-    /// would reclaim it. Nothing acts on the flag today — this collector is one
-    /// you call, not one the mutator drives (see `collect`).
+    /// Arming and collecting are one allocation apart, deliberately: the request
+    /// is raised at the *end* of `alloc`, where the new cell is on `cells` but not
+    /// yet reachable from any root, and serviced at the *start* of the next one,
+    /// where the caller has had its chance to root it. `requestGc` (the `GC.start`
+    /// hook) arms it directly for the same reason.
     gc_requested: bool = false,
     /// Ruby's `GC.stress`: arm after *every* allocation rather than at a
-    /// threshold. Off in production; tests flip it on to ask for the collector at
-    /// maximum frequency.
-    gc_stress: bool = false,
+    /// threshold. Off in production; `-Dgc-stress` flips the default so the whole
+    /// suite asks for the collector at maximum frequency.
+    gc_stress: bool = build_options.gc_stress,
+
+    /// Relocate every survivor on every collection instead of sweeping in place.
+    /// `-Dgc-compact` flips the default. See the type doc: this is the falsifier
+    /// for the VM's "re-derive after the allocation" discipline.
+    gc_compact: bool = build_options.gc_compact,
+
+    /// Check that every traced reference edge went through `Heap.writeRef`.
+    /// `-Dgc-verify-barriers` flips the default. See `sanctioned`.
+    gc_verify_barriers: bool = build_options.gc_verify_barriers,
+    /// Whether a barrier violation panics as well as counting. On by default: a
+    /// bypassed store is a bug, and the point of the check is to stop at the
+    /// collection that noticed rather than at the corruption three cycles later.
+    /// The test for the failure path itself clears this, since a panic is not a
+    /// thing a Zig test can catch.
+    gc_verify_strict: bool = true,
+    /// Reference edges found unsanctioned, cumulative across collections. The
+    /// observable half of the check — `gc_verify_strict = false` turns the verifier
+    /// from an assertion into a measurement, which is the only way to test it.
+    barrier_violations: usize = 0,
+
+    /// Barrier verification (`gc_verify_barriers`): slot address -> the value
+    /// `writeRef` last stored there. Rebuilt from the live edge set at the end of
+    /// every collection, so it never holds an entry for a slot in a dead cell.
+    ///
+    /// Keyed on the *value*, not on a "the barrier fired for this slot since the
+    /// last GC" flag. A flag would have to be cleared each cycle and would then
+    /// false-positive on every stable edge — every reference that is simply never
+    /// rewritten, which is most of them. Recording what the barrier last sanctioned
+    /// lets a stable edge validate for free, and still catches an overwrite: a raw
+    /// `slot.* =` changes the value without updating this table, so the next trace
+    /// finds a slot whose contents disagree with what the barrier last saw.
+    sanctioned: std.AutoHashMapUnmanaged(usize, u64) = .empty,
 
     /// Side metadata: the address of every object marked live this cycle.
     /// `contains` is "is marked?"; inserting is "mark it".
@@ -60,6 +102,35 @@ pub const Gc = struct {
     /// The gray stack: marked-but-not-yet-scanned objects. Draining it to empty
     /// is the transitive closure.
     worklist: std.ArrayList(Value) = .empty,
+
+    /// Compacting sweep only: old cell address -> new cell address, built by the
+    /// relocation pass and consumed by the fix-up pass. Empty between collections.
+    forwards: std.AutoHashMapUnmanaged(usize, usize) = .empty,
+    /// Compacting sweep only: each survivor's *pre-relocation* block, held alive
+    /// until the fix-up pass finishes. See `compactingSweep` for why they cannot
+    /// be freed as they are copied.
+    old_blocks: std.ArrayList([]u64) = .empty,
+
+    /// Reentrancy guard. `collect` allocates its scratch through `backing`
+    /// directly and never through `alloc`, so it must never re-enter — an
+    /// allocation from inside a collection would mark against a half-built
+    /// forwarding table.
+    in_collection: bool = false,
+
+    /// The registered mutator root source, type-erased. `register` takes
+    /// `anytype`, so the concrete type exists only there; it is recovered by
+    /// instantiating a monomorphized `Walker(T).walk` that casts `root_ctx` back
+    /// before calling `forEachRoot`. Same shape as `mmtk.zig`'s `mmtk_roots`,
+    /// minus the C ABI bridge. The pairing is the invariant: `root_ctx` is only
+    /// ever read by the walker registered in the same `register` call.
+    root_ctx: ?*anyopaque = null,
+    root_walk: ?RootWalk = null,
+
+    /// Records one root slot. A runtime fn pointer rather than a comptime one
+    /// because the erased walker cannot be generic over the visitor, and the
+    /// collector needs two different visitors (mark, then forward).
+    pub const VisitSlot = *const fn (visit_ctx: *anyopaque, slot: *Value) void;
+    const RootWalk = *const fn (roots: *anyopaque, visit_ctx: *anyopaque, visit: VisitSlot) void;
 
     pub const Stats = struct {
         /// Objects reclaimed this collection.
@@ -72,46 +143,123 @@ pub const Gc = struct {
         return .{ .backing = backing };
     }
 
-    /// Root registration is an MMTk-only concern (its collector runs on a worker
-    /// thread and pulls roots across the C ABI). This collector is called
-    /// synchronously with both its root sources in hand — `roots` and `heap` are
-    /// `collect`'s two parameters — so all four of these are no-ops, present only
-    /// to match the backend-agnostic `Gc` interface.
-    ///
-    /// `register`/`unregister` are the VM's, for the VM's whole life — mutator and
+    /// Register the mutator's root source for the VM's whole life — mutator and
     /// permanent roots alike, since `VM.forEachRoot` walks both.
-    /// `registerHeap`/`unregisterHeap` publish a `Heap`'s temp-root scope on its own,
-    /// which only a test with no VM needs.
+    ///
+    /// This used to be a no-op, on the reasoning that the Zig collector is always
+    /// called with its roots in hand (`collect`'s two parameters) and so has no
+    /// need of a registry. That was true only while nothing but a test could start
+    /// a collection. `alloc` now services `gc_requested` itself, and it has no
+    /// `roots` argument — so the root set has to be discoverable from the `Gc`.
     ///
     /// `roots` is `anytype` to match `collect`, which duck-types its root source on
     /// `forEachRoot`: `vm.interpreter.VM` in a real run, a fixed slot array in the
     /// tests below.
-    pub fn register(_: *Gc, _: anytype) void {}
-    pub fn unregister(_: *Gc) void {}
+    pub fn register(self: *Gc, roots: anytype) void {
+        self.root_ctx = roots;
+        self.root_walk = Walker(@TypeOf(roots)).walk;
+    }
+
+    pub fn unregister(self: *Gc) void {
+        self.root_ctx = null;
+        self.root_walk = null;
+    }
+
+    /// Publishing a bare `Heap`'s temp-root scope stays a no-op here: `allocCell`
+    /// hands its `*Heap` to `alloc` on every call, so this collector reaches the
+    /// temp roots directly and never needs them registered. MMTk does — its
+    /// collector runs on a worker thread and pulls roots across the C ABI — so the
+    /// pair stays on the interface.
     pub fn registerHeap(_: *Gc, _: *Heap) void {}
     pub fn unregisterHeap(_: *Gc, _: *Heap) void {}
+
+    fn Walker(comptime T: type) type {
+        return struct {
+            fn walk(roots_ptr: *anyopaque, visit_ctx: *anyopaque, visit: VisitSlot) void {
+                const roots: T = @ptrCast(@alignCast(roots_ptr));
+                const Bridge = struct {
+                    visit: VisitSlot,
+                    visit_ctx: *anyopaque,
+                    fn f(self: *@This(), slot: *Value) void {
+                        self.visit(self.visit_ctx, slot);
+                    }
+                };
+                var bridge = Bridge{ .visit = visit, .visit_ctx = visit_ctx };
+                roots.forEachRoot(&bridge, Bridge.f);
+            }
+        };
+    }
+
+    /// The registered root source, wrapped so it satisfies the same duck-typed
+    /// `forEachRoot` contract `collect` expects of an explicit one. Bridges back
+    /// from the erased `VisitSlot` to a comptime visitor; no roots registered
+    /// means an empty root set, which is what a collection with nothing executing
+    /// should see.
+    const RegisteredRoots = struct {
+        gc: *Gc,
+
+        fn forEachRoot(self: *RegisteredRoots, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *Value) void) void {
+            comptime std.debug.assert(@typeInfo(@TypeOf(ctx)) == .pointer);
+            const walk = self.gc.root_walk orelse return;
+            const roots = self.gc.root_ctx orelse return;
+            const Bridge = struct {
+                fn f(visit_ctx: *anyopaque, slot: *Value) void {
+                    visit(@ptrCast(@alignCast(visit_ctx)), slot);
+                }
+            };
+            walk(roots, ctx, Bridge.f);
+        }
+    };
+
+    /// Collect against whatever `register` published — the entry point `alloc`
+    /// uses, since it has no `roots` of its own.
+    pub fn collectRegistered(self: *Gc, heap: *Heap) Stats {
+        var roots = RegisteredRoots{ .gc = self };
+        return self.collect(heap, &roots);
+    }
 
     /// Allocate one object cell of `size` bytes, 8-byte aligned (allocating as
     /// `u64` guarantees the alignment `Value` requires) and record it for the
     /// sweeper. The returned slice is the raw cell; the caller writes the header.
-    pub fn alloc(self: *Gc, size: usize) ![]u64 {
+    ///
+    /// **Services an armed collection on the way in, before the new cell exists.**
+    /// The distinction matters and used to be got wrong here: collecting *after*
+    /// the cell is handed out reclaims it immediately, because it is not yet
+    /// stored anywhere a root can reach. Collecting on entry has no such problem,
+    /// and it is the exact safepoint `Heap.pushTempRoot` is documented against —
+    /// anything the caller means to keep is already rooted by the time it asks for
+    /// another cell. That makes this the most valuable place in the system to
+    /// collect: every rooting bug in the object model is a bug about surviving an
+    /// allocation.
+    ///
+    /// `heap` is here for its temp-root scope, which the collection needs and
+    /// which the `Gc` has no other way to reach.
+    pub fn alloc(self: *Gc, heap: *Heap, size: usize) ![]u64 {
+        if (self.gc_requested and self.root_walk != null) {
+            const stats = self.collectRegistered(heap);
+            self.afterCollect(stats.live);
+        }
+
         const nwords = (size + 7) / 8;
         const words = try self.backing.alloc(u64, nwords);
         errdefer self.backing.free(words);
         try self.cells.append(self.backing, words);
-        // The allocation slow path only *arms* a collection; something else runs
-        // it later, from somewhere the root set is complete. Collecting here —
-        // where the new object isn't yet stored anywhere a root can reach — would
-        // reclaim it immediately.
+        // Arm the *next* allocation rather than collecting now — see above.
         if (self.gc_stress or self.cells.items.len >= self.next_gc_cells) {
             self.gc_requested = true;
         }
         return words;
     }
 
-    pub fn writeRef(_: *Gc, obj: Value, slot: *Value, value: Value) void {
+    pub fn writeRef(self: *Gc, obj: Value, slot: *Value, value: Value) void {
         slot.* = value;
-        _ = obj; // consumed by the barrier once a generational plan lands
+        _ = obj;
+        if (!self.gc_verify_barriers) return;
+        // Immediates are recorded like anything else. A slot holding one is not an
+        // edge and the tracer never visits it, so the entry is inert — but recording
+        // it keeps this path branch-free and means overwriting a reference *with* an
+        // immediate leaves no stale entry behind to mislead a later cycle.
+        self.sanctioned.put(self.backing, @intFromPtr(slot), value.raw()) catch @panic("GC OOM");
     }
 
     /// Number of live object cells currently tracked — a cheap handle for tests
@@ -158,17 +306,82 @@ pub const Gc = struct {
         self.cells.deinit(self.backing);
         self.marks.deinit(self.backing);
         self.worklist.deinit(self.backing);
+        // Both are empty between collections — `compactingSweep` drains
+        // `old_blocks` before it returns — so this only releases their capacity.
+        self.forwards.deinit(self.backing);
+        self.old_blocks.deinit(self.backing);
+        self.sanctioned.deinit(self.backing);
     }
 
     fn mark(self: *Gc, backing: std.mem.Allocator, slot: *Value) void {
         const obj = slot.*;
         std.debug.assert(obj.isHeapObject());
+        // Every address reached from a root or a reference slot must be a cell this
+        // collector handed out. It is the cheapest possible statement of the rooting
+        // invariant, and it is where a violation is still attributable: one
+        // allocation later the address has been recycled or poisoned, and the failure
+        // surfaces as a corrupt `layout` byte in `forEachReference` with no way back
+        // to the slot that named it. Linear in the live set and debug-only — the
+        // hostile modes are already far slower than that.
+        if (std.debug.runtime_safety and !self.isLive(obj)) {
+            std.debug.print(
+                "GC: slot @0x{x} names 0x{x}, which is not a live cell — " ++
+                    "something held a Value across an allocation without rooting it\n",
+                .{ @intFromPtr(slot), obj.raw() },
+            );
+            @panic("traced a dangling reference");
+        }
         const gop = self.marks.getOrPut(backing, obj.raw()) catch @panic("GC OOM");
         if (gop.found_existing) return;
         self.worklist.append(backing, obj) catch @panic("GC OOM");
     }
 
+    fn verifyEdge(self: *Gc, parent: Value, slot: *Value) void {
+        const last = self.sanctioned.get(@intFromPtr(slot)) orelse return;
+        const actual = slot.*.raw();
+        if (last == actual) return;
+
+        self.barrier_violations += 1;
+        // The offset is the useful half of the report: a cell start plus a byte
+        // offset identifies the field, which a bare slot address does not. Heap
+        // references are stored verbatim and an object reference *is* its cell
+        // start, so the subtraction is exact.
+        std.debug.print(
+            "GC: unsanctioned reference store: {s}@0x{x} slot +{d} holds 0x{x}, " ++
+                "but the barrier last sanctioned 0x{x} — a raw `slot.* =` bypassed " ++
+                "`Heap.writeRef`\n",
+            .{
+                @tagName(object.headerOf(parent).bits.layout),
+                parent.raw(),
+                @intFromPtr(slot) - parent.raw(),
+                actual,
+                last,
+            },
+        );
+        if (self.gc_verify_strict) @panic("write barrier bypassed");
+    }
+
+    fn reseedSanctioned(self: *Gc) void {
+        self.sanctioned.clearRetainingCapacity();
+        const adopt = struct {
+            fn f(gc: *Gc, slot: *Value) void {
+                gc.sanctioned.put(gc.backing, @intFromPtr(slot), slot.*.raw()) catch
+                    @panic("GC OOM");
+            }
+        }.f;
+        for (self.cells.items) |words| {
+            object.forEachReference(Value.fromRaw(@intFromPtr(words.ptr)), self, adopt);
+        }
+    }
+
     pub fn collect(self: *Gc, heap: *Heap, roots: anytype) Stats {
+        // `collect` takes its scratch from `backing` directly, never from `alloc`,
+        // so it can never re-enter. An allocation from inside a collection would
+        // mark against a half-built forwarding table.
+        std.debug.assert(!self.in_collection);
+        self.in_collection = true;
+        defer self.in_collection = false;
+
         const backing = self.backing;
 
         // A fresh cycle starts with nothing marked. Retain the capacity so
@@ -177,7 +390,11 @@ pub const Gc = struct {
         self.worklist.clearRetainingCapacity();
 
         // --- mark: seed from roots, then trace to fixpoint ---
-        const Ctx = struct { gc: *Gc, backing: std.mem.Allocator };
+        // `parent` is meaningful only while draining the worklist, where it names the
+        // object whose slots are being visited. The root walks leave it `absent`; they
+        // use a visitor that never reads it, because a root is not an edge out of an
+        // object and is not the barrier's business (see `verifyEdge`).
+        const Ctx = struct { gc: *Gc, backing: std.mem.Allocator, parent: Value = Value.absent };
         var ctx = Ctx{ .gc = self, .backing = backing };
         roots.forEachRoot(&ctx, struct {
             fn f(c: *Ctx, slot: *Value) void {
@@ -192,15 +409,32 @@ pub const Gc = struct {
         // two collectors' root sets identical and stays correct if this one ever
         // becomes alloc-triggered.
         for (heap.temp_roots[0..heap.temp_root_len]) |slot| {
-            self.mark(backing, slot);
+            // Immediates are skipped, not rejected: a constructor pins its result
+            // slot *before* it holds anything (`RArray.init`'s `buf_val` starts
+            // `absent`), so a pinned slot naming a non-object is ordinary.
+            if (slot.isHeapObject()) self.mark(backing, slot);
         }
 
         while (self.worklist.pop()) |obj| {
+            ctx.parent = obj;
             object.forEachReference(obj, &ctx, struct {
                 fn f(c: *Ctx, slot: *Value) void {
+                    // Check before marking, so the report describes the slot as the
+                    // mutator left it. `mark`'s own dangling-reference check would
+                    // otherwise fire first on the very corruption a bypassed barrier
+                    // causes, and blame the rooting discipline for it.
+                    if (c.gc.gc_verify_barriers) c.gc.verifyEdge(c.parent, slot);
                     c.gc.mark(c.backing, slot);
                 }
             }.f);
+        }
+
+        if (self.gc_compact) {
+            const stats = self.compactingSweep(heap, roots);
+            // After the fix-up pass, so the slots read here hold post-relocation
+            // addresses.
+            if (self.gc_verify_barriers) self.reseedSanctioned();
+            return stats;
         }
 
         // --- sweep: keep marked cells, reclaim the rest, in place ---
@@ -218,6 +452,87 @@ pub const Gc = struct {
         }
         self.cells.shrinkRetainingCapacity(write);
 
+        // After the sweep: entries for slots in the cells just freed have to go, or a
+        // recycled address carries a dead object's value into the next cycle.
+        if (self.gc_verify_barriers) self.reseedSanctioned();
+
+        return .{ .freed = freed, .live = write };
+    }
+
+    /// The moving sweep: every survivor is copied to a fresh cell and every slot
+    /// naming it is rewritten. Runs after marking, in place of the in-place sweep.
+    ///
+    /// Three passes, and the order between the last two is load-bearing:
+    ///
+    ///   1. **relocate** — copy each survivor, record `old -> new`, keep the old
+    ///      block allocated.
+    ///   2. **fix up** — rewrite every root slot and every reference slot that
+    ///      names an old address.
+    ///   3. **poison and free** the old blocks.
+    ///
+    /// Step 3 cannot be folded into step 1. Freeing a survivor's old block as it
+    /// is copied lets `backing` hand that same address straight back as a *later*
+    /// survivor's new block; the forwarding table then holds `X -> Y` while a live
+    /// object sits at `X`, and the fix-up pass rewrites a slot that was already
+    /// correct into one pointing at the wrong object. Holding the old blocks until
+    /// the walk is done keeps the old and new address ranges disjoint, which also
+    /// makes it harmless to visit the same slot twice (a slot already rewritten
+    /// holds a new address, and no new address is a key).
+    ///
+    /// Garbage cells *are* freed in step 1. Their addresses were never marked, so
+    /// they are never forwarding-table keys, and reusing one for a new cell is
+    /// invisible to the walk.
+    fn compactingSweep(self: *Gc, heap: *Heap, roots: anytype) Stats {
+        const backing = self.backing;
+        self.forwards.clearRetainingCapacity();
+        self.old_blocks.clearRetainingCapacity();
+
+        // --- 1: relocate every survivor, reclaim everything else ---
+        var write: usize = 0;
+        var freed: usize = 0;
+        for (self.cells.items) |words| {
+            const addr = @intFromPtr(words.ptr);
+            if (!self.marks.contains(addr)) {
+                self.finalizeAndFree(words);
+                freed += 1;
+                continue;
+            }
+            const moved = backing.alloc(u64, words.len) catch @panic("GC OOM");
+            @memcpy(moved, words);
+            self.forwards.put(backing, addr, @intFromPtr(moved.ptr)) catch @panic("GC OOM");
+            self.old_blocks.append(backing, words) catch @panic("GC OOM");
+            self.cells.items[write] = moved;
+            write += 1;
+        }
+        self.cells.shrinkRetainingCapacity(write);
+
+        // --- 2: repoint every slot that named a relocated cell ---
+        const forward = struct {
+            fn f(gc: *Gc, slot: *Value) void {
+                if (gc.forwards.get(slot.raw())) |moved| slot.* = Value.fromRaw(moved);
+            }
+        }.f;
+
+        roots.forEachRoot(self, forward);
+        for (heap.temp_roots[0..heap.temp_root_len]) |slot| forward(self, slot);
+        // Walking the *new* copies. Their reference slots still hold old
+        // addresses at this point, but nothing here dereferences a reference —
+        // `forEachReference` switches on the layout byte and reads lengths, all of
+        // which came across in the memcpy.
+        for (self.cells.items) |words| {
+            object.forEachReference(Value.fromRaw(@intFromPtr(words.ptr)), self, forward);
+        }
+
+        // --- 3: now the old blocks can go. Poisoned first, so a pointer the VM
+        // failed to re-derive reads as obvious garbage rather than as a plausible
+        // stale copy — and so a `layout` byte read out of one trips the exhaustive
+        // switch in `sizeOf` instead of silently naming a real type.
+        for (self.old_blocks.items) |words| {
+            @memset(words, 0xAAAA_AAAA_AAAA_AAAA);
+            backing.free(words);
+        }
+        self.old_blocks.clearRetainingCapacity();
+
         return .{ .freed = freed, .live = write };
     }
 
@@ -228,6 +543,25 @@ pub const Gc = struct {
 };
 
 const testing = std.testing;
+
+/// A `Gc` with both hostility levers off, whatever `-Dgc-stress`/`-Dgc-compact`
+/// made the default.
+///
+/// The tests below assert exact reclamation arithmetic — "this collection freed
+/// two cells", "the survivor is still at this address". Stress-collecting during
+/// setup changes the counts, and relocating survivors invalidates every `Value`
+/// held in a Zig local across a `collect`. Both are the point of those modes and
+/// neither is what these tests are about: they check the collector's own
+/// mechanics, and are the oracle the hostile modes have to agree with. The
+/// hostile paths get their own tests at the bottom of this file, plus the rest of
+/// the suite run under `-Dgc-stress -Dgc-compact`.
+fn plainGc() Gc {
+    var gc = Gc.init(testing.allocator);
+    gc.gc_stress = false;
+    gc.gc_compact = false;
+    gc.gc_verify_barriers = false;
+    return gc;
+}
 
 /// A minimal root source for tests: a fixed set of `Value` slots, exposing the
 /// same `forEachRoot` contract `vm.interpreter.VM` does. Keeps the GC tests free
@@ -242,7 +576,7 @@ const Roots = struct {
 };
 
 test "sweep reclaims objects no root points at, keeps the rooted ones" {
-    var gc = Gc.init(testing.allocator);
+    var gc = plainGc();
     defer gc.deinit();
     var heap = Heap.init(&gc);
     defer heap.deinit();
@@ -267,7 +601,7 @@ test "sweep reclaims objects no root points at, keeps the rooted ones" {
 }
 
 test "tracing keeps objects reachable only transitively through an array" {
-    var gc = Gc.init(testing.allocator);
+    var gc = plainGc();
     defer gc.deinit();
     var heap = Heap.init(&gc);
     defer heap.deinit();
@@ -292,7 +626,7 @@ test "tracing keeps objects reachable only transitively through an array" {
 }
 
 test "a reference cycle does not wedge the mark phase" {
-    var gc = Gc.init(testing.allocator);
+    var gc = plainGc();
     defer gc.deinit();
     var heap = Heap.init(&gc);
     defer heap.deinit();
@@ -314,7 +648,7 @@ test "a reference cycle does not wedge the mark phase" {
 }
 
 test "collecting with no live roots reclaims everything" {
-    var gc = Gc.init(testing.allocator);
+    var gc = plainGc();
     defer gc.deinit();
     var heap = Heap.init(&gc);
     defer heap.deinit();
@@ -331,7 +665,7 @@ test "collecting with no live roots reclaims everything" {
 }
 
 test "a requested collection is armed, then retired by afterCollect" {
-    var gc = Gc.init(testing.allocator);
+    var gc = plainGc();
     defer gc.deinit();
     var heap = Heap.init(&gc);
     defer heap.deinit();
@@ -376,7 +710,7 @@ test "a requested collection is armed, then retired by afterCollect" {
 }
 
 test "a class with no name in the table lives and dies with its instances" {
-    var gc = Gc.init(testing.allocator);
+    var gc = plainGc();
     defer gc.deinit();
     var heap = Heap.init(&gc);
     defer heap.deinit();
@@ -406,7 +740,7 @@ test "a class with no name in the table lives and dies with its instances" {
 }
 
 test "a class traces its constant table, so a constant-only value survives" {
-    var gc = Gc.init(testing.allocator);
+    var gc = plainGc();
     defer gc.deinit();
     var heap = Heap.init(&gc);
     defer heap.deinit();
@@ -432,7 +766,7 @@ test "a class traces its constant table, so a constant-only value survives" {
 }
 
 test "a second collection with the same roots frees nothing more" {
-    var gc = Gc.init(testing.allocator);
+    var gc = plainGc();
     defer gc.deinit();
     var heap = Heap.init(&gc);
     defer heap.deinit();
@@ -449,4 +783,159 @@ test "a second collection with the same roots frees nothing more" {
     const second = gc.collect(&heap, &roots); // idempotent when roots unchanged
     try testing.expectEqual(0, second.freed);
     try testing.expectEqual(1, second.live);
+}
+
+/// A collector that relocates but does not stress: `gc_compact` on, `gc_stress`
+/// off. The two tests below are about what compaction *does*, so setup has to be
+/// deterministic — with stress on, `RArray.init`'s two allocations would each
+/// service a collection and the addresses recorded before `collect` would already
+/// be one relocation out of date. The interaction of the two modes is covered by
+/// running the rest of the suite under `-Dgc-stress -Dgc-compact`.
+fn compactingGc() Gc {
+    var gc = Gc.init(testing.allocator);
+    gc.gc_stress = false;
+    gc.gc_compact = true;
+    gc.gc_verify_barriers = false;
+    return gc;
+}
+
+test "compaction relocates every survivor and rewrites every slot naming one" {
+    var gc = compactingGc();
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    // Three cells and two interior edges: root -> array -> buffer -> string. The
+    // buffer is the interesting one — nothing outside the object model ever names
+    // it, so it can only be found and repointed by tracing.
+    const arr_v = try object.RArray.init(&heap, 2, Value.absent);
+    const inner = try object.RString.init(&heap, "held only by the array", Value.absent);
+    object.cast(object.RArray, arr_v).push(&heap, inner);
+    try testing.expectEqual(3, gc.cellCount());
+
+    const old_arr = arr_v.raw();
+    const old_buf = object.cast(object.RArray, arr_v).buf.raw();
+    const old_inner = inner.raw();
+
+    var slots = [_]Value{arr_v};
+    var roots = Roots{ .slots = &slots };
+    const stats = gc.collect(&heap, &roots);
+    try testing.expectEqual(0, stats.freed);
+    try testing.expectEqual(3, stats.live);
+
+    // Every one of the three moved. This collector relocates unconditionally, so
+    // "did not move" is a fix-up bug and never a legitimate outcome.
+    const arr = slots[0];
+    try testing.expect(arr.raw() != old_arr);
+    const buf = object.cast(object.RArray, arr).buf;
+    try testing.expect(buf.raw() != old_buf);
+    const moved_inner = object.cast(object.RArray, arr).slice()[0];
+    try testing.expect(moved_inner.raw() != old_inner);
+
+    // And the graph still reads through the root, which is the part that fails if
+    // fix-up updated the root but missed a reference slot: the string's bytes came
+    // across the relocation and the two interior edges point at the new cells.
+    try testing.expectEqualStrings(
+        "held only by the array",
+        object.cast(object.RString, moved_inner).slice(),
+    );
+    try testing.expect(gc.isLive(arr));
+    try testing.expect(gc.isLive(buf));
+    try testing.expect(gc.isLive(moved_inner));
+}
+
+test "a Value held across a compacting collection goes stale, and isLive says so" {
+    var gc = compactingGc();
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const before = try object.RString.init(&heap, "survivor", Value.absent);
+    var slots = [_]Value{before};
+    var roots = Roots{ .slots = &slots };
+
+    _ = gc.collect(&heap, &roots);
+
+    // `before` is a Zig local. The collector had no way to find it and no way to
+    // update it, so it still names the pre-relocation address — which by then has
+    // been poisoned and freed. `isLive` answering `false` for it is what makes the
+    // rest of the suite's rooting bugs detectable rather than merely latent.
+    try testing.expect(!gc.isLive(before));
+    try testing.expect(gc.isLive(slots[0]));
+    try testing.expect(slots[0].raw() != before.raw());
+    try testing.expectEqualStrings("survivor", object.cast(object.RString, slots[0]).slice());
+}
+
+/// A collector that verifies barriers and *reports* rather than panics.
+///
+/// `gc_verify_strict = false` is what makes the failure path testable at all: a Zig
+/// test cannot catch a panic, so the only way to assert that the verifier fires is to
+/// have it count. Production keeps `strict` on — a bypassed store is a bug, and the
+/// point of the check is to stop at the collection that noticed it.
+fn verifyingGc() Gc {
+    var gc = Gc.init(testing.allocator);
+    gc.gc_stress = false;
+    gc.gc_compact = false;
+    gc.gc_verify_barriers = true;
+    gc.gc_verify_strict = false;
+    return gc;
+}
+
+test "a raw store that bypasses the write barrier is caught at the next collection" {
+    var gc = verifyingGc();
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    // `RArray.push` stores through `Heap.writeRef`; `RArray.slice()` hands out the
+    // same slots as a plain mutable `[]Value`. So the two below are the sanctioned
+    // and unsanctioned spellings of one operation, which is exactly the mistake the
+    // verifier exists to catch.
+    const arr_v = try object.RArray.init(&heap, 2, Value.absent);
+    const first = try object.RString.init(&heap, "stored through the barrier", Value.absent);
+    object.cast(object.RArray, arr_v).push(&heap, first);
+
+    var slots = [_]Value{arr_v};
+    var roots = Roots{ .slots = &slots };
+
+    // The first collection adopts the buffer's element slot: it has never been traced
+    // before, which is not a violation (see `verifyEdge`).
+    _ = gc.collect(&heap, &roots);
+    try testing.expectEqual(0, gc.barrier_violations);
+
+    // Now overwrite that already-sanctioned slot the way a careless VM would.
+    const smuggled = try object.RString.init(&heap, "stored around it", Value.absent);
+    object.cast(object.RArray, slots[0]).slice()[0] = smuggled;
+
+    _ = gc.collect(&heap, &roots);
+    try testing.expectEqual(1, gc.barrier_violations);
+}
+
+test "a stable edge validates without the barrier firing again" {
+    var gc = verifyingGc();
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const arr_v = try object.RArray.init(&heap, 2, Value.absent);
+    const inner = try object.RString.init(&heap, "written once, never rewritten", Value.absent);
+    object.cast(object.RArray, arr_v).push(&heap, inner);
+
+    var slots = [_]Value{arr_v};
+    var roots = Roots{ .slots = &slots };
+
+    // Three collections, one barrier call ever. This is what pins the decision to key
+    // `sanctioned` on the stored *value* rather than on a "the barrier fired for this
+    // slot since the last GC" flag: a flag would have to be cleared each cycle, and
+    // every one of these collections would then report a violation for an edge that
+    // nothing ever touched. Most edges in a real heap are this kind.
+    _ = gc.collect(&heap, &roots);
+    _ = gc.collect(&heap, &roots);
+    _ = gc.collect(&heap, &roots);
+
+    try testing.expectEqual(0, gc.barrier_violations);
+    try testing.expectEqualStrings(
+        "written once, never rewritten",
+        object.cast(object.RString, object.cast(object.RArray, slots[0]).slice()[0]).slice(),
+    );
 }

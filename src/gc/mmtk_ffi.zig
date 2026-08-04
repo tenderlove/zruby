@@ -3,11 +3,24 @@
 //! backend this file is never imported, so a normal `zig build test` needs no
 //! cargo/Rust toolchain.
 //!
-//! The plan is **MarkSweep**: a real tracing collector. It collects on two
-//! triggers — MMTk's own allocator slow path when the fixed heap fills (the
-//! production path; the mutator is parked while a GC worker traces from the
-//! roots `gc_roots.zig` exposes), and an explicit `forceGc` (the `GC.start`
-//! hook, and how tests drive a deterministic collection).
+//! The plan is **GenCopy**: a real tracing collector, a **moving** one, and a
+//! **generational** one.
+//!
+//! Moving means every survivor of a collection is copied — the nursery's into the
+//! mature space, the mature space's into its other half — so the `*Value` slot
+//! addresses `gc_roots.zig` hands over are rewritten rather than merely read.
+//!
+//! Generational means most collections trace only the nursery. That makes
+//! `writeBarrier` below load-bearing: a reference from an already-promoted object into
+//! a young one is invisible to a nursery trace, reachable only through the remembered
+//! set the barrier feeds. Under the previous full-heap SemiSpace plan a missed barrier
+//! was undetectable; now it reclaims live objects.
+//!
+//! It collects on two triggers: MMTk's own allocator slow path when the
+//! fixed heap fills (the production path; the mutator is parked while a GC
+//! worker traces from the roots `gc_roots.zig` exposes), and an explicit
+//! `forceGc` (the `GC.start` hook, and how tests drive a deterministic
+//! collection).
 
 const std = @import("std");
 
@@ -19,15 +32,22 @@ extern fn mmtk_prizm_init(heap_size: usize) void;
 extern fn mmtk_prizm_alloc(size: usize, alignment: usize) [*]u8;
 extern fn mmtk_prizm_gc() void;
 extern fn mmtk_prizm_used_bytes() usize;
+extern fn mmtk_prizm_write_barrier(src: usize, slot: usize, target: usize) void;
 
-/// Fixed heap size (MMTk `FixedHeapSize`). MarkSweep reclaims, so this is a
+/// Fixed heap size (MMTk `FixedHeapSize`). The plan reclaims, so this is a
 /// working-set ceiling, not a total-allocation ceiling — a program that keeps
 /// little live can allocate far more than this over its lifetime. Kept modest
-/// (16 MiB) so an allocation-heavy test overruns it and exercises MMTk's
-/// native alloc-time collection trigger; still ample for the VM, which keeps
-/// very little live. A temporary constant until the heap size is
-/// configurable.
-pub const heap_size: usize = 16 * 1024 * 1024;
+/// so an allocation-heavy test overruns it and exercises MMTk's native
+/// alloc-time collection trigger; still ample for the VM, which keeps very
+/// little live. A temporary constant until the heap size is configurable.
+///
+/// Raised twice as the plan got more space-hungry, for the same reason each time: the
+/// four tests that size their garbage as a multiple of `heap_size` should keep driving
+/// roughly the same number of collections rather than silently testing less.
+/// MarkSweep used all 16 MiB; SemiSpace splits the heap in two and allocates out of
+/// one half, so 32 gave back the same usable 16; GenCopy adds a nursery in front of a
+/// two-copyspace mature region, so 64 keeps the mature half comparable again.
+pub const heap_size: usize = 64 * 1024 * 1024;
 
 /// Object cells are 8-byte aligned (see `object.zig`: allocation is in `u64`
 /// units so a verbatim heap `Value` — tag `000` — points straight at the
@@ -50,14 +70,15 @@ pub fn ensureInit() void {
 }
 
 /// Allocate one object cell of `size` bytes from MMTk's mutator. Returns the
-/// object start (header offset 0). Under NoGC this is a bump-pointer bump; the
-/// memory is never freed.
+/// object start (header offset 0). A bump-pointer bump in the fast path — that
+/// is what a copying plan buys — falling into MMTk's slow path, and from
+/// there possibly a whole collection, when the nursery fills.
 pub fn alloc(size: usize) [*]u8 {
     ensureInit();
     return mmtk_prizm_alloc(size, alignment);
 }
 
-/// Force a full stop-the-world MarkSweep collection now, blocking until it
+/// Force a full stop-the-world collection now, blocking until it
 /// finishes — the `GC.start` hook, and how tests drive a deterministic
 /// collection. Production collections happen on their own inside `alloc` when
 /// the heap fills; either way tracing starts from the roots `gc_roots.zig`
@@ -65,6 +86,18 @@ pub fn alloc(size: usize) [*]u8 {
 pub fn forceGc() void {
     ensureInit();
     mmtk_prizm_gc();
+}
+
+/// Record a reference store in MMTk's remembered set — the post-write barrier.
+///
+/// `src` is the object whose field was written, `slot` the address of that field, and
+/// `target` the reference now in it, or `0` for a non-reference (prizm's `Value` can
+/// hold an integer or `nil`; MMTk wants `None` for those). Call *after* the store.
+///
+/// Not guarded by `ensureInit`: reaching a reference store before the first allocation
+/// is impossible — there is no object to store into.
+pub fn writeBarrier(src: usize, slot: usize, target: usize) void {
+    mmtk_prizm_write_barrier(src, slot, target);
 }
 
 /// Bytes currently held by live objects (page-granular). For tests to observe

@@ -251,10 +251,16 @@ pub fn Hash(comptime K: type, comptime V: type) type {
             setBin(bins, t.size_ind, ind, ei + entry_base);
         }
 
-        /// Placeholder hash. For `Value` keys: fmix64 of the raw word (TODO: Ruby
-        /// `hash`, and content hashing — a moving collector rehomes objects, so a
-        /// pointer-derived hash is only stable under the non-moving backend). For
-        /// other keys: Wyhash of the raw bytes.
+        /// Placeholder hash. For `Value` keys: fmix64 of the raw word. For other
+        /// keys: Wyhash of the raw bytes.
+        ///
+        /// TODO: Ruby `hash`, and content hashing. Hashing the raw word means a
+        /// *heap* key hashes by address, and both collectors now relocate — the Zig
+        /// one under `-Dgc-compact`, MMTk under GenCopy — so every such key lands
+        /// in the wrong bin the moment its object moves. Latent only because the one
+        /// instantiation in the tree (`SymbolIdHash`, the method tables) keys on an
+        /// integer id. The fix is a content hash for heap keys, not a pin: a
+        /// `Hash` with object keys is otherwise unimplementable on a moving plan.
         fn doHash(key: K) u64 {
             if (comptime K == Value) {
                 var h = key.raw();

@@ -37,19 +37,30 @@ pub const Gc = struct {
     /// MMTk tracks the heap itself (no sweep list) and collects here when the
     /// fixed heap fills — parking this mutator and tracing from the registered
     /// roots. `mmtk.alloc` guarantees the 8-byte alignment `u64` requires.
-    pub fn alloc(_: *Gc, size: usize) ![]u64 {
+    /// `heap` is unused here: MMTk's collector runs on a worker thread and pulls
+    /// the temp-root scope across the C ABI (`gc_roots.prizm_scan_roots`), so it
+    /// never needs one handed in. The parameter is the Zig collector's, which
+    /// collects synchronously on this path and does. See `Heap.allocCell`.
+    pub fn alloc(_: *Gc, _: *Heap, size: usize) ![]u64 {
         const nwords = (size + 7) / 8;
         const base: [*]u64 = @ptrCast(@alignCast(mmtk.alloc(size)));
         return base[0..nwords];
     }
 
-    /// Write-barrier seam (see `gc.Gc.writeRef`). MarkSweep needs no barrier, so
-    /// today this is just the store. A generational MMTk plan would call
-    /// `mmtk_prizm_object_reference_write` here, reaching the process-global
-    /// mutator the same way `mmtk.alloc` does.
     pub fn writeRef(_: *Gc, obj: Value, slot: *Value, value: Value) void {
         slot.* = value;
-        _ = obj;
+        // `src` has to be a real cell: MMTk reads the log bit out of `obj`'s side
+        // metadata, and an immediate would index that table with a tagged word. Every
+        // call site passes a `Value.fromHeapPtr` or a heap-valued local, and this is
+        // where that stays true.
+        std.debug.assert(obj.isHeapObject());
+        mmtk.writeBarrier(
+            obj.raw(),
+            @intFromPtr(slot),
+            // 0 means "not a reference". A `Value` can hold an integer, `nil` or
+            // `true` just as well as a pointer, and MMTk wants `None` for those.
+            if (value.isHeapObject()) value.raw() else 0,
+        );
     }
 
     /// MMTk owns liveness bookkeeping, so it exposes no cell count; the callers

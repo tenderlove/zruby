@@ -78,11 +78,17 @@ pub const RString = struct {
     len: usize,
 
     pub fn init(mem: *Heap, bytes: []const u8, class: Value) !Value {
+        // `bytes` is off-heap (a Zig slice), so only `class` needs pinning across
+        // the allocation below. See `Heap.pushTempRoots`.
+        var cls = class;
+        const scope = mem.pushTempRoots(&.{&cls});
+        defer scope.release();
+
         // One cell holds the whole string: header + inline chars.
         const words = try mem.allocCell(RString.cellSize(bytes.len));
         const obj: *RString = @ptrCast(words.ptr);
         obj.* = .{
-            .header = .{ .bits = .{ .layout = .string }, .class = class },
+            .header = .{ .bits = .{ .layout = .string }, .class = cls },
             .len = bytes.len,
         };
         const dst: [*]u8 = @ptrFromInt(@intFromPtr(obj) + @sizeOf(RString));
@@ -108,17 +114,25 @@ pub const RArray = struct {
     buf: Value,
 
     pub fn init(mem: *Heap, cap: usize, class: Value) !Value {
+        var cls = class;
+        var buf_val = Value.absent;
+        // Both slots are pinned before the first allocation: `cls` because it is a
+        // by-value copy the collector cannot find (see `Heap.pushTempRoots`), and
+        // `buf_val` because the buffer has to survive the *second* allocation with
+        // nothing else referencing it yet. Pinning `buf_val` while it is still
+        // `absent` is deliberate — the walkers skip immediates, so the slot simply
+        // starts contributing once it names the buffer.
+        const scope = mem.pushTempRoots(&.{ &cls, &buf_val });
+        defer scope.release();
+
         const buf_words = try mem.allocCell(ArrayBuffer.cellSize(cap));
         const buf: *ArrayBuffer = @ptrCast(buf_words.ptr);
         buf.* = .{ .header = .{ .bits = .{ .layout = .array_buffer } }, .len = 0, .cap = cap };
-
-        var buf_val = Value.fromHeapPtr(buf);
-        mem.pushTempRoot(&buf_val); // Temp root so we can allocate
-        defer mem.popTempRoot();
+        buf_val = Value.fromHeapPtr(buf);
 
         const arr_words = try mem.allocCell(@sizeOf(RArray));
         const arr: *RArray = @ptrCast(arr_words.ptr);
-        arr.header = .{ .bits = .{ .layout = .array }, .class = class };
+        arr.header = .{ .bits = .{ .layout = .array }, .class = cls };
         mem.writeRef(Value.fromHeapPtr(arr), &arr.buf, buf_val);
         return Value.fromHeapPtr(arr);
     }
@@ -161,9 +175,6 @@ const ArrayBuffer = struct {
         std.debug.assert(self.len < self.cap); // growth (spill to a bigger buffer) comes later
         const base: [*]u8 = @ptrCast(self);
         const items: [*]Value = @ptrCast(@alignCast(base + @sizeOf(ArrayBuffer)));
-        // Store through the heap's write-barrier seam: this is a
-        // reference-into-heap store (an element slot of the buffer), the kind a
-        // generational plan must record. No-op under MarkSweep (see `Heap.writeRef`).
         heap.writeRef(Value.fromHeapPtr(self), &items[self.len], v);
         self.len += 1;
     }
@@ -191,12 +202,23 @@ pub const RClass = struct {
     }
 
     fn initWithLayout(mem: *Heap, layout: Layout, classpath: Value, super: Value, class: Value) !Value {
+        // All three are by-value copies that have to survive the allocation. The
+        // one that bites without this is `classpath`: `Runtime.defineClassUnder`
+        // hands over a freshly built `RString` that is in no root slot at all, so a
+        // collection here reclaims it and the new class is born naming a dead cell.
+        // See `Heap.pushTempRoots`.
+        var path = classpath;
+        var sup = super;
+        var meta = class;
+        const scope = mem.pushTempRoots(&.{ &path, &sup, &meta });
+        defer scope.release();
+
         const words = try mem.allocCell(@sizeOf(RClass));
         const cls: *RClass = @ptrCast(words.ptr);
         cls.* = .{
-            .header = .{ .bits = .{ .layout = layout }, .class = class },
-            .super = super,
-            .classpath = classpath,
+            .header = .{ .bits = .{ .layout = layout }, .class = meta },
+            .super = sup,
+            .classpath = path,
         };
         return Value.fromHeapPtr(cls);
     }

@@ -72,7 +72,10 @@ export fn prizm_scan_roots(visit_ctx: *anyopaque, visit: CVisit) callconv(.c) vo
     // pinned slot, handed to MMTk exactly like a frame slot.
     if (heap_root_source) |h| {
         for (h.temp_roots[0..h.temp_root_len]) |slot| {
-            visit(visit_ctx, @intFromPtr(slot));
+            // Filtered like every other root source: a constructor pins its result
+            // slot before it holds an object, so a pinned slot naming an immediate
+            // is ordinary and must not reach MMTk as an `ObjectReference`.
+            if (slot.isHeapObject()) visit(visit_ctx, @intFromPtr(slot));
         }
     }
 }

@@ -67,8 +67,68 @@ test "MMTk collects at allocation, reclaiming garbage without a forced GC" {
 
     // The live set stayed bounded — garbage was reclaimed, not accumulated...
     try std.testing.expect(mmtk.usedBytes() < mmtk.heap_size);
-    // ...and the survivor crossed every collection intact.
-    try std.testing.expectEqualStrings("survivor", object.cast(object.RString, keep).slice());
+    // ...and the survivor crossed every collection intact. Read through `env[0]`,
+    // not the `keep` local: SemiSpace copies survivors, so what the collector
+    // updated is the root *slot* it was handed. `keep` is a private copy naming a
+    // from-space cell that has been abandoned — dereferencing it faults.
+    try std.testing.expectEqualStrings("survivor", object.cast(object.RString, env[0]).slice());
+}
+
+test "an old object's reference to a young object survives a nursery collection" {
+    var gc = Gc.init(std.testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit(); // withdraws the `registerHeap` below
+
+    // Both root sources published *before* the first allocation. MMTk's heap is
+    // process-global and the tests above have already filled it, so a collection can
+    // fire inside `RArray.init` — which allocates twice (buffer, then array) and pins
+    // the buffer in the temp-root scope across the second one. Without `registerHeap`
+    // that scope is invisible to a bare heap.
+    gc.registerHeap(&heap);
+    var env = [_]Value{Value.absent}; // `rootWalk` skips immediates, so this is empty for now
+    root_slots = &env;
+    gc_roots.setRootWalker(rootWalk);
+    defer gc_roots.setRootWalker(null);
+
+    // Capacity 1: the single element slot written below is the entire point, and spare
+    // capacity would just be buffer padding nothing traces.
+    env[0] = try object.RArray.init(&heap, 1, Value.absent);
+
+    // Promote the array and its buffer out of the nursery, so the store below is
+    // genuinely old->young rather than a nursery-internal edge a nursery collection
+    // would have traced anyway. Twice: the first collection copies them into the mature
+    // space, the second runs with them already there.
+    mmtk.forceGc();
+    mmtk.forceGc();
+
+    // The store this whole phase exists for. `young` is allocated *after* the promoting
+    // collections, so it is in the nursery; `push` stores it into the promoted buffer
+    // through `Heap.writeRef`. A nursery collection traces the nursery and the
+    // remembered set and nothing else, so this edge is reachable *only* via the barrier
+    // that `push` just ran.
+    const young = try object.RString.init(&heap, "young", Value.absent);
+    object.cast(object.RArray, env[0]).push(&heap, young);
+
+    // Churn several heaps' worth of garbage to drive nursery collections. `young` is now
+    // the one thing in the nursery that has to survive them, and the only reason it can
+    // is the remembered set.
+    const filler = "unreachable filler object";
+    const count = (mmtk.heap_size / object.RString.cellSize(filler.len)) * 4;
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        _ = try object.RString.init(&heap, filler, Value.absent);
+    }
+
+    // Read the element back through the container rather than through the `young`
+    // local — the same discipline as the tests above, for the same reason. What the
+    // collector repointed when it promoted the string is the buffer slot `push` wrote,
+    // which is precisely the slot the barrier made visible.
+    const elem = object.cast(object.RArray, env[0]).slice()[0];
+    try std.testing.expectEqualStrings("young", object.cast(object.RString, elem).slice());
+    // And it did move, so the assertion above read a repointed slot rather than passing
+    // on memory that merely happened to sit undisturbed.
+    try std.testing.expect(elem.raw() != young.raw());
 }
 
 test "a temp root keeps an otherwise-unreachable object alive across alloc-time GCs" {
@@ -94,10 +154,11 @@ test "a temp root keeps an otherwise-unreachable object alive across alloc-time 
     defer gc_roots.setRootWalker(null);
 
     // Allocate several heaps' worth of garbage: this forces MMTk to collect
-    // repeatedly *and* the churn reuses reclaimed cells. Same byte length as
+    // repeatedly *and* the churn reuses reclaimed space. Same byte length as
     // `pinned`, so a reused cell is an exact fit. If the temp-root scope were
-    // not scanned, `pinned` would be swept during these collections and its cell
-    // handed straight to this garbage — clobbering the bytes checked below.
+    // not scanned, `pinned` would not be copied out of from-space, and the next
+    // cycle would hand that region straight to this garbage — clobbering the bytes
+    // checked below.
     const filler = "xxxxxxxxxxxxxxxxxxxx"; // 20 bytes, == "pinned via temp root".len
     const cell = object.RString.cellSize(filler.len);
     const count = (mmtk.heap_size / cell) * 4;
@@ -107,9 +168,16 @@ test "a temp root keeps an otherwise-unreachable object alive across alloc-time 
     }
 
     // Survived only because `prizm_scan_roots` walks the temp-root scope. Remove
-    // that (or the `pushTempRoot`) and `pinned` is reclaimed and overwritten.
-    // Non-moving MarkSweep leaves the survivor in place, so `slot` still resolves.
+    // that (or the `pushTempRoot`) and `pinned` is never copied out of from-space.
+    //
+    // Read through `slot`, not `pinned`. That is not incidental — under SemiSpace
+    // it is the second half of what the temp-root contract has to deliver.
+    // `prizm_scan_roots` hands MMTk the *address* of `slot`, so a copying plan
+    // both keeps the object alive and repoints the pin at where it moved to. The
+    // `pinned` local beside it is the control: same value at the start, dangling
+    // now, and nothing in the system could have fixed it.
     try std.testing.expectEqualStrings("pinned via temp root", object.cast(object.RString, slot).slice());
+    try std.testing.expect(slot.raw() != pinned.raw());
 }
 
 test "the VM's registered roots keep a live register value across alloc-time GCs" {
@@ -149,12 +217,14 @@ test "the VM's permanent roots keep the bootstrap classes alive across alloc-tim
     // `classes` walk in `VM.forEachRoot`, published for the VM's whole life by the
     // `gc.register` in `VM.init` rather than for the extent of an `eval`.
 
-    // Churn cells that are an *exact* fit for an `RClass`, so a swept class cell gets
-    // handed straight back out and overwritten. MarkSweep's free lists are
-    // size-segregated: a filler of any other length leaves a reclaimed class cell
-    // sitting untouched, and then every assertion below passes whether the classes
-    // were rooted or not. Derived from the two sizes rather than written as a literal
-    // so that growing `RClass` re-derives the fit instead of silently losing it.
+    // Churn cells that are an *exact* fit for an `RClass`, so an unrooted class cell
+    // gets handed straight back out and overwritten rather than sitting undisturbed
+    // and passing every assertion below by accident. The exact fit mattered most
+    // under MarkSweep, whose free lists are size-segregated; SemiSpace bump-allocates
+    // and would eventually land on the region either way, but keeping the fit makes
+    // the clobber immediate and the test independent of the plan. Derived from the
+    // two sizes rather than written as a literal so that growing `RClass` re-derives
+    // the fit instead of silently losing it.
     const filler_len = @sizeOf(object.RClass) - @sizeOf(object.RString);
     comptime std.debug.assert(object.RString.cellSize(filler_len) == @sizeOf(object.RClass));
     var filler: [filler_len]u8 = undefined;

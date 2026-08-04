@@ -343,7 +343,7 @@ test {
     // `-Dgc=mmtk` the dummy collector is never referenced; this line pulls its tests
     // into the default (`.zig`) build, where they apply.
     if (build_options.gc_backend == .zig) _ = @import("gc/dummy.zig");
-    // MMTk-specific tests (real MarkSweep reclamation) exist only under -Dgc=mmtk;
+    // MMTk-specific tests (real SemiSpace reclamation) exist only under -Dgc=mmtk;
     // the import stays out of the default binary so it needs no Rust toolchain.
     if (build_options.gc_backend == .mmtk) _ = @import("gc/mmtk_test.zig");
     @import("std").testing.refAllDecls(@This());

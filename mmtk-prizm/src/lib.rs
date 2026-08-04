@@ -1,11 +1,27 @@
-//! MMTk binding for the `prizm` Ruby interpreter — Milestone 2 (MarkSweep).
+//! MMTk binding for the `prizm` Ruby interpreter — Milestone 4 (GenCopy).
 //!
 //! This crate implements MMTk's `VMBinding` for prizm's object model and exposes
 //! a small C ABI (`mmtk_prizm_*`, see `api.rs`) that the Zig side calls. The plan
-//! is `MarkSweep` (non-moving, matching prizm's in-Zig collector oracle): MMTk
-//! bump/free-list allocates, and collects at stop-the-world pauses it decides on
-//! itself, in the allocation slow path. prizm has no safepoint of its own; the
-//! mutator learns about a collection only by being parked in `block_for_gc`.
+//! is `GenCopy`: MMTk bump-allocates into a nursery, and collects at
+//! stop-the-world pauses it decides on itself, in the allocation slow path,
+//! **copying every survivor** — nursery survivors into a SemiSpace mature region,
+//! and that region into its other half when a full-heap collection is needed. prizm
+//! has no safepoint of its own; the mutator learns about a collection only by being
+//! parked in `block_for_gc`.
+//!
+//! Moving is one point of the choice. Every hook on both sides of the ABI deals
+//! in slot *addresses* rather than values, so that a copying plan can write
+//! through them — and a non-moving plan cannot tell a binding that gets this
+//! right from one that hands back copies. prizm's in-Zig collector has a
+//! relocate-everything mode (`-Dgc-compact`) for the same reason.
+//!
+//! Generational is the other. Most collections trace only the nursery, so a reference
+//! from a promoted object into a young one survives only if the write barrier
+//! (`mmtk_prizm_write_barrier`) recorded it. That makes prizm's `Heap.writeRef` seam
+//! load-bearing where every previous plan left it decorative — and it is why the Zig
+//! collector grew `-Dgc-verify-barriers`, which asserts that every live reference edge
+//! went through that seam. The two collectors divide the labour: MMTk consumes the
+//! barriers, the Zig collector proves they are complete.
 //!
 //! The tracing hooks call *back* into Zig through three C functions the Zig side
 //! exports (`prizm_scan_roots`, `prizm_scan_object`, `prizm_object_size`) — the
@@ -17,6 +33,7 @@
 //! bits clear) and keeps its GC mark/forwarding bits in MMTk side metadata, so the
 //! stock `SimpleSlot` and a side-metadata `ObjectModel` map onto prizm directly.
 
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::atomic::AtomicPtr;
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -73,6 +90,29 @@ pub(crate) fn global_mutator() -> &'static mut Mutator<PrizmVM> {
     let ptr = MUTATOR.load(std::sync::atomic::Ordering::SeqCst);
     assert!(!ptr.is_null(), "mutator not bound");
     unsafe { &mut *ptr }
+}
+
+// ---- which thread am I? ----
+
+thread_local! {
+    /// Set once, for the lifetime of a GC worker thread, by `spawn_gc_thread`.
+    ///
+    /// `VMActivePlan::is_mutator` needs this and cannot get it from the `VMThread` it
+    /// is handed: prizm never uses MMTk's TLS to find roots (the Zig side publishes
+    /// them globally), so both the mutator and every worker carry
+    /// `OpaquePointer::UNINITIALIZED` and are indistinguishable by value.
+    static IS_GC_WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Mark the calling thread as a GC worker. Called at the top of the worker thread
+/// body, before `start_worker`, so the flag is set before any GC work can allocate.
+pub(crate) fn mark_as_gc_worker() {
+    IS_GC_WORKER.set(true);
+}
+
+/// Whether the calling thread is a GC worker rather than the mutator.
+pub(crate) fn is_gc_worker() -> bool {
+    IS_GC_WORKER.get()
 }
 
 // ---- stop-the-world handshake ----

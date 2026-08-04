@@ -1,4 +1,6 @@
-use crate::{block_until_gc_done, global_mutator, mmtk_instance, signal_gc_done, PrizmVM};
+use crate::{
+    block_until_gc_done, global_mutator, mark_as_gc_worker, mmtk_instance, signal_gc_done, PrizmVM,
+};
 use mmtk::memory_manager;
 use mmtk::util::opaque_pointer::*;
 use mmtk::vm::Collection;
@@ -35,6 +37,10 @@ impl Collection<PrizmVM> for VMCollection {
         match ctx {
             GCThreadContext::Worker(worker) => {
                 std::thread::spawn(move || {
+                    // Before any GC work runs, so `is_mutator` can tell this thread from
+                    // the mutator. The TLS below cannot: it is the same uninitialized
+                    // opaque pointer the mutator carries.
+                    mark_as_gc_worker();
                     // GC worker threads have their own dummy TLS; prizm never
                     // dereferences it. `run` blocks, processing GC work until
                     // the process exits.

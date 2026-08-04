@@ -7,11 +7,11 @@ use std::sync::atomic::Ordering;
 use mmtk::memory_manager;
 use mmtk::util::options::GCTriggerSelector;
 use mmtk::util::opaque_pointer::*;
-use mmtk::util::ObjectReference;
+use mmtk::util::{Address, ObjectReference};
 use mmtk::AllocationSemantics;
 use mmtk::MMTKBuilder;
 
-use crate::{global_mutator, mmtk_instance, PrizmVM, MUTATOR, SINGLETON};
+use crate::{global_mutator, mmtk_instance, PrizmSlot, PrizmVM, MUTATOR, SINGLETON};
 
 /// The dummy TLS for prizm's single mutator. prizm does not use MMTk's TLS to
 /// find roots (the Zig side registers the live frame globally), so an
@@ -20,18 +20,34 @@ fn mutator_tls() -> VMMutatorThread {
     VMMutatorThread(VMThread(OpaquePointer::UNINITIALIZED))
 }
 
-/// Initialize MMTk with the MarkSweep plan and a fixed heap, bind the single
+/// Initialize MMTk with the GenCopy plan and a fixed heap, bind the single
 /// mutator, and spawn the GC worker thread. Idempotency is the caller's
 /// responsibility (the Zig side guards this with a once-flag); calling twice
 /// panics via `SINGLETON`.
 #[no_mangle]
 pub extern "C" fn mmtk_prizm_init(heap_size: usize) {
     let mut builder = MMTKBuilder::new();
-    // MarkSweep: non-moving tracing collector, matching prizm's in-Zig oracle.
+    // GenCopy: a **generational** collector with a copying nursery and a SemiSpace
+    // mature space. Two properties make it the right next step after SemiSpace:
+    //
+    //   * It is generational, so `mmtk_prizm_write_barrier` below stops being
+    //     decorative. A nursery collection traces only the nursery, so an old->young
+    //     reference is reachable *only* through the remembered set the barrier feeds.
+    //     Nothing before this plan could tell a correct barrier from a no-op.
+    //   * Everything still moves — nursery *and* mature — so it keeps the property
+    //     that made SemiSpace the right oracle over Immix. A plan that mostly does
+    //     not relocate cannot tell a binding that writes through slot addresses from
+    //     one that hands back copies.
+    //
+    // GenImmix is the eventual production choice and, for the same reason, a weaker
+    // test of this binding.
     assert!(
-        builder.set_option("plan", "MarkSweep"),
-        "failed to set plan=MarkSweep"
+        builder.set_option("plan", "GenCopy"),
+        "failed to set plan=GenCopy"
     );
+    // The nursery is left at MMTk's default (`ProportionalBounded { min: 0.25,
+    // max: 1.0 }` of the heap) — measured, not assumed: pinning it to a small absolute
+    // `Bounded:1MiB,4MiB` moves the suite's runtime by under 3%.
     // One GC worker thread keeps the stop-the-world handshake single-threaded
     // and easy to reason about; prizm has one mutator, so more buys nothing yet.
     assert!(
@@ -68,6 +84,33 @@ pub extern "C" fn mmtk_prizm_alloc(size: usize, align: usize) -> *mut u8 {
     let object = unsafe { ObjectReference::from_raw_address_unchecked(addr) };
     memory_manager::post_alloc::<PrizmVM>(mutator, object, size, AllocationSemantics::Default);
     addr.to_mut_ptr::<u8>()
+}
+
+/// The post-write barrier: record that `src`'s field at `slot` now holds `target`.
+///
+/// Called from Zig's `Heap.writeRef` *after* the store has landed. Under GenCopy this
+/// is load-bearing rather than advisory: a nursery collection traces only the nursery,
+/// so a reference from an already-promoted object into a young one is reachable only
+/// through the remembered set this feeds. Miss the call and the young object is
+/// collected — or moved without its referrer being updated — while `src` still names
+/// it.
+///
+/// The fast path inside MMTk is a side-metadata log-bit load and a branch, so calling
+/// this on every reference store (including nursery-to-nursery ones, which need no
+/// remembering) costs little and keeps the Zig side free of plan-specific knowledge.
+///
+/// `target` is `0` for a non-reference: prizm's `Value` is a tagged word, and the Zig
+/// side passes 0 for anything `isHeapObject()` rejects — an integer, `nil`, `true`.
+/// MMTk wants `None` for those.
+#[no_mangle]
+pub extern "C" fn mmtk_prizm_write_barrier(src: usize, slot: usize, target: usize) {
+    let mutator = global_mutator();
+    let src = unsafe { ObjectReference::from_raw_address_unchecked(Address::from_usize(src)) };
+    let slot = PrizmSlot::from_address(unsafe { Address::from_usize(slot) });
+    let target = (target != 0).then(|| unsafe {
+        ObjectReference::from_raw_address_unchecked(Address::from_usize(target))
+    });
+    memory_manager::object_reference_write_post::<PrizmVM>(mutator, src, slot, target);
 }
 
 /// Force a full collection now, blocking until it finishes. Nothing in prizm

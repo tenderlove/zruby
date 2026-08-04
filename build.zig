@@ -67,12 +67,28 @@ pub fn build(b: *std.Build) void {
     const GcBackend = enum { zig, mmtk };
     const gc_backend = b.option(GcBackend, "gc", "Garbage collector backend: zig (default) or mmtk") orelse .zig;
 
+    // The two hostility levers on the in-Zig collector, off by default so the
+    // ordinary `zig build test` stays fast and stays a faithful non-moving
+    // MarkSweep oracle. Together (`-Dgc-stress -Dgc-compact`) they relocate every
+    // object at every allocation, which is what turns the whole suite into a
+    // rooting-bug detector — far more hostile than any plan MMTk would run.
+    // They set the *defaults* for `Gc.gc_stress`/`Gc.gc_compact`; a test that
+    // asserts exact reclamation arithmetic overrides them on its own `Gc`.
+    const gc_stress = b.option(bool, "gc-stress", "Arm a collection after every allocation (Zig collector)") orelse false;
+    const gc_compact = b.option(bool, "gc-compact", "Relocate every surviving object on every collection (Zig collector)") orelse false;
+
+    // Pair with `-Dgc-stress` to check after every allocation. See `Gc.sanctioned`.
+    const gc_verify_barriers = b.option(bool, "gc-verify-barriers", "Assert every traced reference edge went through the write barrier (Zig collector)") orelse false;
+
     // Expose the choice to Zig source as `@import("build_options")`. Each of the
     // three source modules below imports this so `object.zig` (which collector
     // `object.Gc` is), `main.zig` and the VM (which tests run) can branch on it at
     // comptime.
     const build_opts = b.addOptions();
     build_opts.addOption(GcBackend, "gc_backend", gc_backend);
+    build_opts.addOption(bool, "gc_stress", gc_stress);
+    build_opts.addOption(bool, "gc_compact", gc_compact);
+    build_opts.addOption(bool, "gc_verify_barriers", gc_verify_barriers);
     const build_options_mod = build_opts.createModule();
 
     // Standard target options allows the person running `zig build` to choose

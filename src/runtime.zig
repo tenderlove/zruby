@@ -39,18 +39,29 @@ pub const Runtime = struct {
     class_count: usize = 0,
     symbols: SymbolTable = .{},
 
-    cBasicObject: Value = undefined,
-    cObject: Value = undefined,
-    cClass: Value = undefined,
-    cModule: Value = undefined,
-    cRefinement: Value = undefined,
-    cString: Value = undefined,
-    cArray: Value = undefined,
-    cNumeric: Value = undefined,
-    cInteger: Value = undefined,
-    cNilClass: Value = undefined,
-    cTrueClass: Value = undefined,
-    cFalseClass: Value = undefined,
+    // `absent`, not `undefined`. These are roots (see `forEachRoot`), and
+    // `bootstrap` allocates — so a collection can walk them while the ones below
+    // the current line are still unassigned. `undefined` there is stack garbage
+    // that `isHeapObject` will sometimes accept, and the mark phase then traces a
+    // bogus pointer and trips the layout switch. `absent` is the sentinel that
+    // exists for exactly this ("not yet written", and never a heap object), which
+    // is also why `ObjectHeader.class` defaults to it.
+    //
+    // The same reasoning covers `classBoot` passing `self.cClass` as the class of
+    // the first few cells: absent until the knot is tied at the top of
+    // `bootstrap`, and skipped by the tracer until then.
+    cBasicObject: Value = Value.absent,
+    cObject: Value = Value.absent,
+    cClass: Value = Value.absent,
+    cModule: Value = Value.absent,
+    cRefinement: Value = Value.absent,
+    cString: Value = Value.absent,
+    cArray: Value = Value.absent,
+    cNumeric: Value = Value.absent,
+    cInteger: Value = Value.absent,
+    cNilClass: Value = Value.absent,
+    cTrueClass: Value = Value.absent,
+    cFalseClass: Value = Value.absent,
 
     pub fn init(mem: std.mem.Allocator, gc: Gc) !*Runtime {
         const rt = try mem.create(Runtime);
@@ -76,11 +87,11 @@ pub const Runtime = struct {
         object.cast(object.ObjectHeader, self.cClass).setClass(&self.heap, self.cClass);
         object.cast(object.ObjectHeader, self.cString).setClass(&self.heap, self.cClass);
 
-        object.cast(object.RClass, self.cBasicObject).setClasspath(&self.heap, try self.newString("BasicObject"));
-        object.cast(object.RClass, self.cObject).setClasspath(&self.heap, try self.newString("Object"));
-        object.cast(object.RClass, self.cModule).setClasspath(&self.heap, try self.newString("Module"));
-        object.cast(object.RClass, self.cClass).setClasspath(&self.heap, try self.newString("Class"));
-        object.cast(object.RClass, self.cString).setClasspath(&self.heap, try self.newString("String"));
+        try self.nameClass(&self.cBasicObject, "BasicObject");
+        try self.nameClass(&self.cObject, "Object");
+        try self.nameClass(&self.cModule, "Module");
+        try self.nameClass(&self.cClass, "Class");
+        try self.nameClass(&self.cString, "String");
 
         try self.constSet(self.cObject, try self.intern("BasicObject"), self.cBasicObject);
         try self.constSet(self.cObject, try self.intern("Object"), self.cObject);
@@ -113,6 +124,19 @@ pub const Runtime = struct {
         // Built-in methods, now that the classes they hang off of exist.
         try RObject.initialize(self);
         try RNumeric.initialize(self);
+    }
+
+    /// Give the class held in `slot` its `classpath` string.
+    ///
+    /// `slot` is the *address* of the root holding the class, not a copy, and the
+    /// order below is the whole point: allocate the name first, then re-read the
+    /// receiver. Written the obvious way —
+    /// `cast(RClass, self.cObject).setClasspath(&heap, try self.newString("Object"))`
+    /// — Zig evaluates the receiver into a bare `*RClass` *before* `newString` runs,
+    /// so a collection there relocates the class and the store lands in a freed cell.
+    fn nameClass(self: *Runtime, slot: *Value, name: []const u8) !void {
+        const path = try self.newString(name);
+        object.cast(object.RClass, slot.*).setClasspath(&self.heap, path);
     }
 
     fn classBoot(self: *Runtime, name: Value, super: Value) !Value {
@@ -181,9 +205,18 @@ pub const Runtime = struct {
                 return error.NotAClass;
             }
         } else {
+            // `super` is a by-value copy — the caller read it out of a root slot
+            // (`self.cObject`, `self.cModule`, ...) but this frame's copy is invisible
+            // to the collector, and `newString` below allocates. Pin it, then read it
+            // back through the pinned slot.
+            var sup = super;
+            const scope = self.heap.pushTempRoots(&.{&sup});
+            defer scope.release();
+
+            const classpath = try self.newString(name);
             // Boot the class, then bind it — `defineConst` roots it across the insert
             // and returns the (possibly relocated) value.
-            const cls = try self.classBoot(try self.newString(name), super);
+            const cls = try self.classBoot(classpath, sup);
             return try self.defineConst(name, cls);
         }
     }
@@ -290,6 +323,26 @@ pub const Runtime = struct {
     /// `forEachRoot` (a `ctx` plus a comptime `visit`) so the collector's root contract
     /// is one shape whether it is handed a `VM` or a `Runtime`.
     pub fn forEachRoot(self: *Runtime, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *Value) void) void {
+        // Every `Value`-typed field on `Runtime` — `cObject`, `cInteger`, and the
+        // rest of the core class graph — is a root, and has to be visited *as a
+        // slot*. `registerGlobal` also puts each of these in `globals`, but that
+        // stores a **copy**: a moving collector updates the list entry and leaves
+        // the named field pointing at a cell that has been relocated out from
+        // under it, after which `classOf` hands back a dangling class for every
+        // fixnum. Enumerating the fields rather than listing them by hand is what
+        // keeps that fixed — a core class added later is rooted by construction,
+        // with no list to forget to update.
+        const info = @typeInfo(Runtime).@"struct";
+        inline for (info.field_names, info.field_types) |name, FieldType| {
+            if (FieldType == Value) {
+                const slot = &@field(self, name);
+                if (slot.isHeapObject()) visit(ctx, slot);
+            }
+        }
+        // Redundant with the field walk above for the core classes, and not
+        // redundant for anything `registerGlobal` roots that has no named field.
+        // Visiting a slot twice is harmless: marking is idempotent, and the
+        // relocating sweep only rewrites addresses it is still forwarding.
         for (self.globals.items) |*c| {
             if (c.isHeapObject()) visit(ctx, c);
         }
@@ -438,7 +491,12 @@ test "classOf answers for every kind of Value, immediates included" {
     try testing.expectEqual(rt.cNilClass, rt.classOf(Value.qnil));
     try testing.expectEqual(rt.cTrueClass, rt.classOf(Value.qtrue));
     try testing.expectEqual(rt.cFalseClass, rt.classOf(Value.qfalse));
-    try testing.expectEqual(rt.cString, rt.classOf(try rt.newString("hello")));
+    // Allocate first, compare second. Inlined as
+    // `expectEqual(rt.cString, rt.classOf(try rt.newString(...)))` this reads
+    // `rt.cString` *before* `newString` runs, so under a moving collector the
+    // expectation is the pre-relocation address and the actual is the new one.
+    const str = try rt.newString("hello");
+    try testing.expectEqual(rt.cString, rt.classOf(str));
 
     const cls = try rt.defineClass("Foo", rt.cObject);
     try testing.expectEqual(rt.cClass, rt.classOf(cls));
@@ -453,19 +511,31 @@ test "a class held only by its constant survives a collection with nothing execu
 
     // What `class Foo; end` will produce: a class with no entry in `classes`, in no
     // register and on no stack, reachable only through the constant that names it.
-    const foo = try rt.defineClass("Foo", rt.cObject);
+    _ = try rt.defineClass("Foo", rt.cObject);
+    const foo_name = try rt.intern("Foo");
 
     _ = rt.gc.collect(&rt.heap, rt);
-    // It survives: the constant that names it is a real reference the walk has to trace.
+    // Read it back *through the constant* rather than keeping the `defineClass`
+    // return value. That is both what the test is about — the constant is the only
+    // thing holding this class — and what stays correct under a moving collector,
+    // where a bare local is a pre-relocation address the walk never saw.
+    const foo = rt.constGet(foo_name).?;
     try testing.expect(rt.gc.isLive(foo));
     try testing.expectEqualStrings("Foo", object.cast(object.RClass, foo).class2name());
 
     // Unbind it and it goes: a constant is an ordinary strong reference, not a
     // permanent pin. This is the case a class *table* could not express — an entry
     // indexed by an ever-growing id would keep every runtime class forever.
+    //
+    // Counted rather than probed by address. `isLive(foo)` would be the direct
+    // question, but a reclaimed address can be handed straight back to a survivor's
+    // relocated copy in the same sweep, so under `gc_compact` it answers "still
+    // live" for a cell that is long gone. The class and its classpath string are the
+    // two cells that lose their last reference here.
+    const before = rt.gc.cellCount();
     _ = try rt.defineConst("Foo", .qnil);
     _ = rt.gc.collect(&rt.heap, rt);
-    try testing.expect(!rt.gc.isLive(foo));
+    try testing.expectEqual(before - 2, rt.gc.cellCount());
 }
 
 test "a core class outlives its own constant, because the class table roots it too" {
@@ -474,7 +544,6 @@ test "a core class outlives its own constant, because the class table roots it t
     const mem = testing.allocator;
     const rt = try bootedRuntime(mem);
     defer rt.deinit();
-    const integer = rt.cInteger;
 
     // `bootstrap` puts every core class in *both* tables, so while both agree either
     // one alone would keep it alive and neither walk is falsifiable. Take the constant
@@ -485,5 +554,44 @@ test "a core class outlives its own constant, because the class table roots it t
 
     // It has to survive: `classOf` reads that cell on every fixnum, so reclaiming it
     // would be a dangling read on the next arithmetic, not mere over-collection.
-    try testing.expect(rt.gc.isLive(integer));
+    // Asked through `rt.cInteger` rather than a copy taken before the collection —
+    // that field is a root, so under `gc_compact` it names the relocated cell, and a
+    // stale local would fail here for the wrong reason. Reading the classpath back
+    // out is the part that would not survive a bogus answer: it dereferences the
+    // class *and* the string hanging off it.
+    try testing.expect(rt.gc.isLive(rt.cInteger));
+    try testing.expectEqualStrings("Integer", object.cast(object.RClass, rt.cInteger).class2name());
+}
+
+test "the core class fields are roots in their own right, so relocation updates them" {
+    if (build_options.gc_backend != .zig) return error.SkipZigTest;
+
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    // Compaction is switched on *after* boot so the addresses below are the ones
+    // bootstrap produced; what is under test is the fix-up, not the bootstrap.
+    rt.gc.gc_compact = true;
+
+    const old_integer = rt.cInteger.raw();
+    const old_string = rt.cString.raw();
+    _ = rt.gc.collect(&rt.heap, rt);
+
+    // Every core class is named twice: by its `Runtime` field and by a *copy* of
+    // that field in `globals`. `forEachRoot` used to walk only the copies, which a
+    // moving collector happily updates while leaving the field naming a cell that
+    // has been relocated out from under it. Nothing failed then only because
+    // nothing moved.
+    try testing.expect(rt.cInteger.raw() != old_integer);
+    try testing.expect(rt.cString.raw() != old_string);
+
+    // The consequence the field walk exists to prevent: `classOf` reads `cInteger`
+    // on every fixnum and `RString.init` reads `cString` on every string literal,
+    // so a stale field is a dangling class on the next arithmetic — not a leak.
+    try testing.expectEqual(rt.cInteger, rt.classOf(Value.fromInt(1)));
+    try testing.expectEqualStrings("Integer", object.cast(object.RClass, rt.cInteger).class2name());
+
+    const str = try rt.newString("hello");
+    try testing.expectEqual(rt.cString, rt.classOf(str));
 }

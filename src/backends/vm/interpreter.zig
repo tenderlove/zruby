@@ -1266,3 +1266,36 @@ test "eval balances the value stack across a frame" {
     try testing.expectEqual(0, vm.sp);
     try testing.expectEqual(@as(?*ControlFrame, null), vm.frame);
 }
+
+test "a register-only survivor crosses a relocating collection at every allocation" {
+    if (@import("build_options").gc_backend != .zig) return error.SkipZigTest;
+
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // Both hostility levers, switched on after `VM.init` so bootstrap runs at the
+    // ordinary cost and only the loop below is under them. Every `new_string` in the
+    // loop now services a full collection that relocates every survivor.
+    vm.rt.gc.gc_stress = true;
+    vm.rt.gc.gc_compact = true;
+
+    // Small on purpose: the trigger fires on *every* allocation, so the iteration
+    // count buys nothing past the first few collections. What it has to cross is the
+    // loop's two calls, where the survivor is a stack root rather than a register one.
+    var fixture = fixtures.AllocLoop.init(64, "unreachable filler object");
+    const iseq = fixture.iseq();
+
+    const result = try vm.eval(&iseq);
+
+    // The survivor is named by nothing but `VM.forEachRoot`'s two walks — r4 between
+    // the calls, and the value stack across them. Under compaction that is a stronger
+    // claim than it was: the walks do not merely have to *find* the string, they have
+    // to hand over the register and stack slots as addresses so the fix-up pass can
+    // repoint them. A walk that copied the values out would leave `eval` returning a
+    // freed, poisoned cell here.
+    try testing.expectEqualStrings(
+        fixtures.AllocLoop.survivor,
+        object.cast(object.RString, result).slice(),
+    );
+}
