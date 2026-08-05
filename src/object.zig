@@ -20,6 +20,7 @@ pub const Layout = enum(u8) {
     hash,
     st_hash,
     method,
+    iseq,
     // bignum, object, ... (later)
 };
 
@@ -94,6 +95,30 @@ pub const RString = struct {
         return Value.fromHeapPtr(obj);
     }
 
+    /// Copy an existing heap string `String#dup`
+    ///
+    /// Unlike `init`, the memcpy source is itself a heap cell, so a collection
+    /// serviced inside `allocCell` can move it. `src` is therefore held and
+    /// re-derived after the allocation, and the length is read out first as a
+    /// `usize` copy that no relocation can invalidate.
+    pub fn initFrom(mem: *Heap, src: Value, class: Value) !Value {
+        const scope = mem.scope();
+        defer scope.release();
+        const from = scope.hold(RString, src);
+        const cls = scope.holdRef(class);
+
+        const len = from.ptr().len;
+        const words = try mem.allocCell(RString.cellSize(len));
+        const obj: *RString = @ptrCast(words.ptr);
+        obj.* = .{
+            .header = .{ .bits = .{ .layout = .string }, .class = cls.get() },
+            .len = len,
+        };
+        const dst: [*]u8 = @ptrFromInt(@intFromPtr(obj) + @sizeOf(RString));
+        @memcpy(dst[0..len], from.ptr().slice());
+        return Value.fromHeapPtr(obj);
+    }
+
     /// Total heap-cell size for a string of `len` bytes, rounded up so the
     /// next object stays aligned.
     pub fn cellSize(len: usize) usize {
@@ -116,10 +141,7 @@ pub const RArray = struct {
         defer scope.release();
         const cls = scope.holdRef(class);
 
-        const buf_words = try mem.allocCell(ArrayBuffer.cellSize(cap));
-        const buf: *ArrayBuffer = @ptrCast(buf_words.ptr);
-        buf.* = .{ .header = .{ .bits = .{ .layout = .array_buffer } }, .len = 0, .cap = cap };
-        const buf_ref = scope.holdRef(Value.fromHeapPtr(buf));
+        const buf_ref = scope.holdRef(try ArrayBuffer.init(mem, cap));
 
         const arr_words = try mem.allocCell(@sizeOf(RArray));
         const arr: *RArray = @ptrCast(arr_words.ptr);
@@ -145,24 +167,33 @@ pub const RArray = struct {
     }
 };
 
-const ArrayBuffer = struct {
+pub const ArrayBuffer = struct {
     header: ObjectHeader,
     len: usize,
     cap: usize,
     // `cap` inline `Value` slots follow the header, addressed by offset.
 
+    /// Allocate an empty buffer with room for `cap` slots. The caller is
+    /// responsible for rooting the result before its next allocation
+    pub fn init(mem: *Heap, cap: usize) !Value {
+        const words = try mem.allocCell(ArrayBuffer.cellSize(cap));
+        const buf: *ArrayBuffer = @ptrCast(words.ptr);
+        buf.* = .{ .header = .{ .bits = .{ .layout = .array_buffer } }, .len = 0, .cap = cap };
+        return Value.fromHeapPtr(buf);
+    }
+
     /// Total cell size for a buffer of `cap` slots, aligned for the next object.
-    fn cellSize(cap: usize) usize {
+    pub fn cellSize(cap: usize) usize {
         return std.mem.alignForward(usize, @sizeOf(ArrayBuffer) + cap * @sizeOf(Value), @alignOf(ArrayBuffer));
     }
 
-    fn slice(self: *ArrayBuffer) []Value {
+    pub fn slice(self: *ArrayBuffer) []Value {
         const base: [*]u8 = @ptrCast(self);
         const items: [*]Value = @ptrCast(@alignCast(base + @sizeOf(ArrayBuffer)));
         return items[0..self.len];
     }
 
-    fn push(self: *ArrayBuffer, heap: *Heap, v: Value) void {
+    pub fn push(self: *ArrayBuffer, heap: *Heap, v: Value) void {
         std.debug.assert(self.len < self.cap); // growth (spill to a bigger buffer) comes later
         const base: [*]u8 = @ptrCast(self);
         const items: [*]Value = @ptrCast(@alignCast(base + @sizeOf(ArrayBuffer)));
@@ -268,6 +299,92 @@ pub const RMethod = struct {
         const m: *RMethod = @ptrCast(words.ptr);
         m.* = .{ .header = .{ .bits = .{ .layout = .method } }, .func = func, .arity = arity };
         return Value.fromHeapPtr(m);
+    }
+};
+
+/// A compiled instruction sequence.
+pub const RISeq = struct {
+    header: ObjectHeader,
+    /// `ArrayBuffer` of `load_const` operands, or `absent`. Traced.
+    consts: Value = Value.absent,
+    /// `ArrayBuffer` of `new_string` literals, each an `RString`, or `absent`.
+    literals: Value = Value.absent,
+    /// `ArrayBuffer` of child `RISeq` references, or `absent`. Traced.
+    children: Value = Value.absent,
+    name: SymbolId,
+    sym_len: u32,
+    insn_len: usize,
+
+    pub fn init(
+        mem: *Heap,
+        name: SymbolId,
+        words: []const u64,
+        consts: Value,
+        literals: Value,
+        children: Value,
+        symbols: []const SymbolId,
+    ) !Value {
+        const scope = mem.scope();
+        defer scope.release();
+        const k = scope.holdRef(consts);
+        const l = scope.holdRef(literals);
+        const c = scope.holdRef(children);
+
+        const cell = try mem.allocCell(RISeq.cellSize(words.len, symbols.len));
+        const obj: *RISeq = @ptrCast(cell.ptr);
+        // The three reference slots default to `absent`, so the cell is traceable
+        // from here on even though the stores below have not happened yet.
+        obj.* = .{
+            .header = .{ .bits = .{ .layout = .iseq } },
+            .name = name,
+            .sym_len = @intCast(symbols.len),
+            .insn_len = words.len,
+        };
+        @memcpy(obj.insns(), words);
+        @memcpy(obj.symbolIds(), symbols);
+        mem.writeRef(Value.fromHeapPtr(obj), &obj.consts, k.get());
+        mem.writeRef(Value.fromHeapPtr(obj), &obj.literals, l.get());
+        mem.writeRef(Value.fromHeapPtr(obj), &obj.children, c.get());
+        return Value.fromHeapPtr(obj);
+    }
+
+    /// Total cell size for the two inline regions, aligned for the next object.
+    pub fn cellSize(insn_len: usize, sym_len: usize) usize {
+        return std.mem.alignForward(
+            usize,
+            @sizeOf(RISeq) + insn_len * @sizeOf(u64) + sym_len * @sizeOf(SymbolId),
+            @alignOf(RISeq),
+        );
+    }
+
+    pub fn insns(self: *RISeq) []u64 {
+        const bytes: [*]u8 = @ptrCast(self);
+        const items: [*]u64 = @ptrCast(@alignCast(bytes + @sizeOf(RISeq)));
+        return items[0..self.insn_len];
+    }
+
+    pub fn symbolIds(self: *RISeq) []SymbolId {
+        const bytes: [*]u8 = @ptrCast(self);
+        const off = @sizeOf(RISeq) + self.insn_len * @sizeOf(u64);
+        const items: [*]SymbolId = @ptrCast(@alignCast(bytes + off));
+        return items[0..self.sym_len];
+    }
+
+    pub fn constSlice(self: *RISeq) []Value {
+        return bufferSlice(self.consts);
+    }
+
+    pub fn literalSlice(self: *RISeq) []Value {
+        return bufferSlice(self.literals);
+    }
+
+    pub fn childSlice(self: *RISeq) []Value {
+        return bufferSlice(self.children);
+    }
+
+    fn bufferSlice(buf: Value) []Value {
+        if (!buf.isHeapObject()) return &.{};
+        return cast(ArrayBuffer, buf).slice();
     }
 };
 
@@ -399,6 +516,7 @@ pub fn sizeOf(v: Value) usize {
         .method => @sizeOf(RMethod),
         // Variable-length like the buffers above: header + inline constant entries.
         .const_table => ConstTable.cellSize(cast(ConstTable, v).cap),
+        .iseq => RISeq.cellSize(cast(RISeq, v).insn_len, cast(RISeq, v).sym_len),
         // The hash handle is fixed-size; its entries/bins live in the store below.
         .hash => @sizeOf(hash.RHash),
         // Variable-length: header + entries array + packed bins (see `hash.zig`).
@@ -462,6 +580,12 @@ pub fn forEachReference(
         .st_hash => hash.stHashForEachRef(v, ctx, visit),
         // A native method holds only a raw function pointer and an arity — no refs.
         .method => {},
+        .iseq => {
+            const iseq = cast(RISeq, v);
+            if (iseq.consts.isHeapObject()) visit(ctx, &iseq.consts);
+            if (iseq.literals.isHeapObject()) visit(ctx, &iseq.literals);
+            if (iseq.children.isHeapObject()) visit(ctx, &iseq.children);
+        },
     }
 }
 
@@ -478,7 +602,7 @@ pub fn forEachReference(
 pub fn finalize(v: Value, backing: std.mem.Allocator) void {
     _ = backing;
     switch (headerOf(v).bits.layout) {
-        .string, .array, .array_buffer, .class, .module, .const_table, .hash, .st_hash, .method => {},
+        .string, .array, .array_buffer, .class, .module, .const_table, .hash, .st_hash, .method, .iseq => {},
     }
 }
 
@@ -656,6 +780,41 @@ test "an array points at its buffer; the buffer holds the elements" {
     forEachReference(arr.buf, &elems, Counter.f);
     try testing.expectEqual(2, elems);
     try testing.expect(!headerOf(arr.buf).class.isHeapObject());
+}
+
+test "an ISeq's two inline regions size independently" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const words = [_]u64{ 0, 0, 0, 0 };
+    const syms = [_]SymbolId{ @enumFromInt(1), @enumFromInt(2), @enumFromInt(3) };
+    const none = Value.absent;
+
+    const small = try RISeq.init(&heap, @enumFromInt(0), words[0..1], none, none, none, syms[0..1]);
+    const more_words = try RISeq.init(&heap, @enumFromInt(0), words[0..4], none, none, none, syms[0..1]);
+    const more_syms = try RISeq.init(&heap, @enumFromInt(0), words[0..1], none, none, none, syms[0..3]);
+
+    // Both regions have to be in `cellSize`, and each has to be multiplied by its own
+    // element width. Growing one at a time is what distinguishes that from a formula
+    // that happens to be big enough — a `sym_len * 8` would pass a test that only ever
+    // grew the words.
+    try testing.expect(sizeOf(more_words) > sizeOf(small));
+    try testing.expect(sizeOf(more_syms) > sizeOf(small));
+    try testing.expectEqual(RISeq.cellSize(1, 1), sizeOf(small));
+    try testing.expectEqual(sizeOf(small) + 3 * @sizeOf(u64), sizeOf(more_words));
+
+    // And the second region has to start after the first, not overlap it: reading the
+    // ids back is the only thing that catches a `symbolIds` offset computed from
+    // `@sizeOf(RISeq)` alone.
+    try testing.expectEqualSlices(u64, words[0..4], cast(RISeq, more_words).insns());
+    try testing.expectEqualSlices(SymbolId, syms[0..3], cast(RISeq, more_syms).symbolIds());
+
+    // Empty pools cost no cell at all, which is why they are `absent` rather than
+    // zero-capacity buffers.
+    try testing.expectEqual(Value.absent, cast(RISeq, small).consts);
+    try testing.expectEqual(0, cast(RISeq, small).constSlice().len);
 }
 
 test "an array is two cells: a fixed handle and a variable-length buffer" {

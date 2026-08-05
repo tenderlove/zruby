@@ -7,6 +7,7 @@ const Globals = @import("../../globals.zig").Globals;
 const object = @import("../../object.zig");
 const Gc = @import("../../gc.zig").Gc;
 const Runtime = @import("../../runtime.zig").Runtime;
+const SymbolId = @import("../../symbol.zig").SymbolId;
 
 pub const VM = struct {
     pub const Error = error{
@@ -70,6 +71,15 @@ pub const VM = struct {
         for (self.stack[0..self.sp]) |*slot| {
             if (slot.isHeapObject()) visit(ctx, slot);
         }
+        // Every live frame's ISeq. Not just the innermost: a caller's words are walked
+        // again the moment control returns to it, so its sequence has to survive the
+        // whole call. Handing out `&cf.iseq` — a pointer into Zig stack memory, since
+        // frames are locals of `eval` — is fine for a moving plan; it is a writable
+        // `*Value`, live exactly as long as the frame is on this chain.
+        var cf = self.frame;
+        while (cf) |f| : (cf = f.prev) {
+            if (f.iseq.isHeapObject()) visit(ctx, &f.iseq);
+        }
         self.rt.forEachRoot(ctx, visit);
     }
 
@@ -81,18 +91,42 @@ pub const VM = struct {
         mem.destroy(self);
     }
 
-    pub fn eval(self: *VM, iseq: *const ISeq) Error!Value {
-        const words = iseq.insns;
-        if (words.len == 0) return error.EmptyISeq;
+    pub fn eval(self: *VM, iseq_val: Value) Error!Value {
+        if (object.cast(object.RISeq, iseq_val).insn_len == 0) return error.EmptyISeq;
 
         const outermost = self.frame == null;
 
         const regs = &self.regs;
         if (outermost) regs[lir.ret] = .qnil;
 
-        var frame: ControlFrame = .{ .iseq = iseq, .base = self.sp, .prev = self.frame };
+        // Published before anything below can allocate, because this is what roots the
+        // sequence for the rest of the call — see `ControlFrame.iseq`.
+        var frame: ControlFrame = .{ .iseq = iseq_val, .base = self.sp, .prev = self.frame };
         self.frame = &frame;
         defer self.frame = frame.prev;
+
+        // Four views into the ISeq's cell, hoisted for the same reason `sp` is: the
+        // dispatch loop reads `words[pc]` on every instruction and should not chase
+        // `self` to do it.
+        //
+        // All four die the instant the cell moves, and it can move at any allocation.
+        // Exactly two prongs allocate — `.new_string` and `.call` — and each reloads all
+        // four immediately after. Nothing enforces that statically; what catches a
+        // missed reload is `-Dgc-stress -Dgc-compact`, which relocates every survivor at
+        // every allocation and poisons the vacated block, so a stale `words` decodes
+        // `0xAAAA...` and stops at `error.InvalidOpcode` on the next dispatch. Verified
+        // by deleting the `.new_string` reload: four tests fail exactly that way.
+        //
+        // `.call`'s reload is the one that build does *not* yet cover, because no builtin
+        // reachable today allocates — the whole table is numeric operators. Probed the
+        // same way, with a panic on `iseq != cast(frame.iseq)` after the dispatch, and it
+        // never fires. It stays because the next thing to land there is a Ruby method
+        // body, which allocates by definition.
+        var iseq = object.cast(object.RISeq, iseq_val);
+        var words = iseq.insns();
+        var consts = iseq.constSlice();
+        var lits = iseq.literalSlice();
+        var syms = iseq.symbolIds();
 
         // `sp` and `base` are locals so the hot prongs do not reload them through
         // `self` on every push. `sp` is published back to `self.sp` before anything that
@@ -131,9 +165,12 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm opOf(words[pc]);
             },
+            // Does not allocate, so nothing to reload. A register is a root, so handing
+            // a heap constant out here would be safe — but nothing produces one yet, and
+            // `Pools.constIndex` asserts as much.
             .load_const => {
                 const x: Const = @bitCast(words[pc]);
-                regs[x.dst] = iseq.consts[x.k];
+                regs[x.dst] = consts[x.k];
                 pc += 1;
                 continue :vm opOf(words[pc]);
             },
@@ -142,7 +179,16 @@ pub const VM = struct {
                 // Publish `sp` before allocating: a root scan reads it, and a stale one
                 // leaves everything a push run put above it unscanned.
                 self.sp = sp;
-                regs[x.dst] = try self.rt.newString(iseq.strings[x.str]);
+                // A copy, not the literal itself: a Ruby string literal evaluates to a
+                // fresh mutable String every time it is reached. `lits[x.lit]` is read
+                // into a `Value` before the call, and `dupString` roots it before it
+                // allocates — which it has to, since the memcpy source is a heap cell.
+                regs[x.dst] = try self.rt.dupString(lits[x.lit]);
+                iseq = object.cast(object.RISeq, frame.iseq);
+                words = iseq.insns();
+                consts = iseq.constSlice();
+                lits = iseq.literalSlice();
+                syms = iseq.symbolIds();
                 pc += 1;
                 continue :vm opOf(words[pc]);
             },
@@ -170,7 +216,14 @@ pub const VM = struct {
                 // this point may allocate, collect, or push a frame of its own, and all
                 // of that reads `self.sp`.
                 self.sp = sp;
-                regs[lir.ret] = try self.rt.dispatch(iseq.strings[x.str], regs[0], regs[1..x.argc]);
+                // `syms[x.sym]` is a `SymbolId` — a plain integer copy, so unlike the
+                // literal above it cannot be invalidated by what `dispatch` does.
+                regs[lir.ret] = try self.rt.dispatch(syms[x.sym], regs[0], regs[1..x.argc]);
+                iseq = object.cast(object.RISeq, frame.iseq);
+                words = iseq.insns();
+                consts = iseq.constSlice();
+                lits = iseq.literalSlice();
+                syms = iseq.symbolIds();
                 pc += 1;
                 continue :vm opOf(words[pc]);
             },
@@ -216,47 +269,33 @@ pub const VM = struct {
 };
 
 const ControlFrame = struct {
-    iseq: *const ISeq,
+    /// The `RISeq` this frame is executing. A `Value` and not a `*RISeq` because this
+    /// is the slot that **roots** the sequence: `VM.forEachRoot` walks the frame chain
+    /// and hands this over, so a moving collector repoints it instead of leaving the
+    /// frame holding a relocated cell.
+    ///
+    /// Rooting here is load-bearing rather than belt-and-braces. It is tempting to
+    /// argue the ISeq is reachable anyway — from its `RMethod` in some class's method
+    /// table, and that class from the constant table — but redefinition breaks it: a
+    /// method that reassigns or removes itself while a frame is mid-execution drops the
+    /// only other reference to the words being walked. The top-level ISeq has no other
+    /// reference at all.
+    iseq: Value,
     /// Index into `VM.stack` where this frame's spill slots begin, so `load`/`store`
     /// resolve a `Slot` against it.
     base: usize,
     prev: ?*ControlFrame = null,
 };
 
-/// One `u64` per instruction, and the pools its operands index into.
+/// One `u64` per instruction. The pools those words index into live in the
+/// `object.RISeq` cell they are encoded next to.
 ///
 /// The LIR is a tagged union holding slices and pointers — fine for a compiler to
 /// walk, useless as an execution format: the interpreter would chase a pointer to
 /// find out what to do, and nothing about it could be cached or handed to a JIT.
 /// Here every operand is a small integer, either a register or an index into one of
-/// the tables below, so a word means the same thing wherever it is read from.
+/// those pools, so a word means the same thing wherever it is read from.
 ///
-/// `strings` holds **borrowed** slices. Every name reaches the LIR through
-/// `Globals.getString`, which interns into VM-owned storage, so the bytes outlive any
-/// ISeq that points at them. `deinit` frees the tables and the child ISeqs and never
-/// the bytes.
-pub const ISeq = struct {
-    name: []const u8,
-    children: []const *ISeq,
-    insns: []u64,
-    /// `load_const` operands. One pooled opcode rather than a specialized one per
-    /// Value shape: any width fits, and today's constants are all Fixnums or
-    /// `nil`/`true`/`false`, so specializing is a measurement to make once something
-    /// executes these.
-    consts: []Value,
-    /// `call`, `new_string` and `define_method` names.
-    strings: []const []const u8,
-
-    pub fn deinit(self: *ISeq, mem: std.mem.Allocator) void {
-        for (self.children) |child| child.deinit(mem);
-        mem.free(self.children);
-        mem.free(self.insns);
-        mem.free(self.consts);
-        mem.free(self.strings);
-        mem.destroy(self);
-    }
-};
-
 /// Declared first in every layout below, so it lands in the **low 8 bits** of the
 /// word. That is the whole trick: a decoder reads the opcode before it knows the
 /// shape, and then knows the shape.
@@ -315,11 +354,14 @@ pub const Leave = packed struct(u64) { op: Op, src: u8, _pad: u48 = 0 };
 pub const Load = packed struct(u64) { op: Op, dst: u8, slot: u16, _pad: u32 = 0 };
 pub const Store = packed struct(u64) { op: Op, src: u8, slot: u16, _pad: u32 = 0 };
 pub const Const = packed struct(u64) { op: Op, dst: u8, k: u16, _pad: u32 = 0 };
-pub const Str = packed struct(u64) { op: Op, dst: u8, str: u16, _pad: u32 = 0 };
-pub const Def = packed struct(u64) { op: Op, _pad0: u8 = 0, str: u16, child: u16, _pad: u16 = 0 };
+/// `lit` indexes the ISeq's literal pool — an `RString` to copy, not bytes to intern.
+pub const Str = packed struct(u64) { op: Op, dst: u8, lit: u16, _pad: u32 = 0 };
+/// `sym`, here and in `Call`, indexes the ISeq's symbol pool: a method name is an id,
+/// resolved once at encode time rather than looked up per call.
+pub const Def = packed struct(u64) { op: Op, _pad0: u8 = 0, sym: u16, child: u16, _pad: u16 = 0 };
 /// `cache` is reserved and encoded 0 — where a monomorphic inline cache index goes
 /// once dispatch exists. Free to leave room for now, a format change to add later.
-pub const Call = packed struct(u64) { op: Op, argc: u8, str: u16, cache: u16 = 0, _pad: u16 = 0 };
+pub const Call = packed struct(u64) { op: Op, argc: u8, sym: u16, cache: u16 = 0, _pad: u16 = 0 };
 pub const FrameOp = packed struct(u64) { op: Op, _pad0: u8 = 0, slots: u16, _pad: u32 = 0 };
 pub const Jump = packed struct(u64) { op: Op, _pad0: u8 = 0, target: u16, _pad: u32 = 0 };
 pub const Brif = packed struct(u64) { op: Op, cond: u8, truthy: u16, falsy: u16, _pad: u16 = 0 };
@@ -383,23 +425,47 @@ inline fn opOf(word: u64) Op {
 /// Every method here can fail, and each failure is a case where truncating instead
 /// would produce a program that runs and is wrong: a target silently landing on
 /// position 65535, a register aliasing another register. Loud beats plausible.
+/// These stay **off-heap and reference-free**, and `encode`'s publish phase turns them
+/// into cells at the very end. That is deliberate: a `Value` sitting in one of these
+/// lists is a heap reference the collector cannot see, so it would not survive the next
+/// allocation. `literals` therefore holds borrowed bytes rather than `RString`s, and
+/// `constIndex` asserts that nothing hands it a heap object.
 const Pools = struct {
     mem: std.mem.Allocator,
+    /// Interns method names, and supplies the heap and string class at publish time.
+    /// A `*Runtime` and not an allocator because the symbol table's copies have to come
+    /// from `rt.mem` — they outlive these pools, which is exactly what makes a
+    /// `SymbolId` safe to store in an ISeq untraced. See `Runtime.intern`.
+    rt: *Runtime,
+    /// `load_const` operands. One pooled opcode rather than a specialized one per
+    /// Value shape: any width fits, and today's constants are all Fixnums or
+    /// `nil`/`true`/`false`, so specializing is a measurement to make once something
+    /// executes these.
     consts: std.ArrayList(Value) = .empty,
-    strings: std.ArrayList([]const u8) = .empty,
+    /// `new_string` literals, as borrowed bytes.
+    literals: std.ArrayList([]const u8) = .empty,
+    /// `call` and `define_method` names, interned.
+    symbols: std.ArrayList(SymbolId) = .empty,
     /// For `define_method`, whose LIR operand is a `*Function` that has to become an
     /// index into the ISeq's children.
     children: []const *Function,
 
     fn deinit(self: *Pools) void {
         self.consts.deinit(self.mem);
-        self.strings.deinit(self.mem);
+        self.literals.deinit(self.mem);
+        self.symbols.deinit(self.mem);
     }
 
     /// Append-if-absent, linear. Dedup matters — the swap fixture loads `0` three
     /// times — and the tables are small enough that a hash map is more code and more
     /// allocation than the scan it replaces.
     fn constIndex(self: *Pools, val: Value) !u16 {
+        // This pool is unrooted until publish, so a heap reference here would be
+        // invisible to the collector for the rest of encoding — and then dangle. Every
+        // `load_const` operand is an immediate today; the day a frozen string literal or
+        // a Symbol becomes one, the pool has to move to the publish phase like
+        // `literals` did. Fail here rather than hand `eval` a stale pointer.
+        std.debug.assert(!val.isHeapObject());
         for (self.consts.items, 0..) |k, i| {
             if (k == val) return @intCast(i);
         }
@@ -412,13 +478,25 @@ const Pools = struct {
     /// `Globals.getString`, so pointer equality would nearly always do — "nearly" is
     /// the problem, and a duplicate table entry is a silent size regression that no
     /// test would catch.
-    fn stringIndex(self: *Pools, str: []const u8) !u16 {
-        for (self.strings.items, 0..) |s, i| {
+    fn literalIndex(self: *Pools, str: []const u8) !u16 {
+        for (self.literals.items, 0..) |s, i| {
             if (std.mem.eql(u8, s, str)) return @intCast(i);
         }
-        if (self.strings.items.len == std.math.maxInt(u16)) return error.TooManyStrings;
-        try self.strings.append(self.mem, str);
-        return @intCast(self.strings.items.len - 1);
+        if (self.literals.items.len == std.math.maxInt(u16)) return error.TooManyStrings;
+        try self.literals.append(self.mem, str);
+        return @intCast(self.literals.items.len - 1);
+    }
+
+    /// Deduped by id, not by bytes: interning already collapsed the names, so two
+    /// spellings of the same method cannot reach this list as different entries.
+    fn symbolIndex(self: *Pools, name: []const u8) !u16 {
+        const id = try self.rt.intern(name);
+        for (self.symbols.items, 0..) |s, i| {
+            if (s == id) return @intCast(i);
+        }
+        if (self.symbols.items.len == std.math.maxInt(u16)) return error.TooManySymbols;
+        try self.symbols.append(self.mem, id);
+        return @intCast(self.symbols.items.len - 1);
     }
 
     fn childIndex(self: *Pools, func: *Function) !u16 {
@@ -462,17 +540,17 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
         .new_string => |x| @bitCast(Str{
             .op = .new_string,
             .dst = try p.reg(x.dst),
-            .str = try p.stringIndex(x.val),
+            .lit = try p.literalIndex(x.val),
         }),
         .define_method => |x| @bitCast(Def{
             .op = .define_method,
-            .str = try p.stringIndex(x.name),
+            .sym = try p.symbolIndex(x.name),
             .child = try p.childIndex(x.func),
         }),
         .call => |x| @bitCast(Call{
             .op = .call,
             .argc = x.argc,
-            .str = try p.stringIndex(x.name),
+            .sym = try p.symbolIndex(x.name),
         }),
         .push2 => |x| @bitCast(Pair{ .op = .push2, .a = try p.reg(x.a), .b = try p.reg(x.b) }),
         .pop2 => |x| @bitCast(Pair{ .op = .pop2, .a = try p.reg(x.a), .b = try p.reg(x.b) }),
@@ -500,39 +578,73 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
     };
 }
 
-/// Lower `func` and every function nested in it, and encode the result.
-pub fn encode(mem: std.mem.Allocator, func: *Function) !*ISeq {
-    const iseq = try mem.create(ISeq);
-    errdefer mem.destroy(iseq);
+/// Lower `func` and every function nested in it, and encode the result as an
+/// `object.RISeq`. Returns the sequence as a `Value`; the caller must root it before
+/// its next allocation (`eval` does that by putting it in a control frame).
+///
+/// `mem` is scratch only — the pools and the word list. Every heap cell is allocated in
+/// the publish phase at the bottom, which is what keeps the rooting rules confined to
+/// one readable stretch instead of spread across the encoder.
+pub fn encode(mem: std.mem.Allocator, rt: *Runtime, func: *Function) !Value {
+    const scope = rt.heap.scope();
+    defer scope.release();
 
-    // Children first, so a failure below has a complete list to unwind. Each is a
-    // full ISeq of its own; `define_method` refers to one by index.
-    var children: std.ArrayList(*ISeq) = .empty;
-    errdefer {
-        for (children.items) |child| child.deinit(mem);
-        children.deinit(mem);
+    // Children first, and held for the rest of this call. Each recursion allocates, so a
+    // finished child sitting in a Zig local would not survive its next sibling; pushing
+    // into a buffer of known capacity costs one handle per level of *nesting* instead of
+    // one per child, which is the reason `children` is its own cell rather than inline.
+    const children_ref = scope.holdRef(if (func.children.len == 0)
+        Value.absent
+    else
+        try object.ArrayBuffer.init(&rt.heap, func.children.len));
+    for (func.children) |child| {
+        const child_iseq = try encode(mem, rt, child);
+        // `.get()` re-derives the buffer, which the recursion above may have moved.
+        children_ref.get().cast(object.ArrayBuffer).push(&rt.heap, child_iseq);
     }
-    for (func.children) |child| try children.append(mem, try encode(mem, child));
 
     const insns = try lir.compile(mem, func);
     defer mem.free(insns);
 
-    var pools: Pools = .{ .mem = mem, .children = func.children };
-    errdefer pools.deinit();
+    var pools: Pools = .{ .mem = mem, .rt = rt, .children = func.children };
+    defer pools.deinit();
 
     var words: std.ArrayList(u64) = .empty;
-    errdefer words.deinit(mem);
+    defer words.deinit(mem);
     try words.ensureTotalCapacityPrecise(mem, insns.len);
+    // Interning is the only allocation in here and it comes from `rt.mem`, not the GC
+    // heap, so nothing in this loop needs rooting.
     for (insns) |insn| words.appendAssumeCapacity(try encodeInsn(&pools, insn));
 
-    iseq.* = .{
-        .name = func.getName(),
-        .children = try children.toOwnedSlice(mem),
-        .insns = try words.toOwnedSlice(mem),
-        .consts = try pools.consts.toOwnedSlice(mem),
-        .strings = try pools.strings.toOwnedSlice(mem),
-    };
-    return iseq;
+    // Immediates only, so this one can be filled from an off-heap list in one pass.
+    const consts_ref = scope.holdRef(if (pools.consts.items.len == 0)
+        Value.absent
+    else
+        try object.ArrayBuffer.init(&rt.heap, pools.consts.items.len));
+    for (pools.consts.items) |k| {
+        consts_ref.get().cast(object.ArrayBuffer).push(&rt.heap, k);
+    }
+
+    // Each literal becomes an `RString` only once there is a rooted buffer to put it in,
+    // so a fresh string is never left unrooted across the following allocation.
+    const literals_ref = scope.holdRef(if (pools.literals.items.len == 0)
+        Value.absent
+    else
+        try object.ArrayBuffer.init(&rt.heap, pools.literals.items.len));
+    for (pools.literals.items) |bytes| {
+        const str = try rt.newString(bytes);
+        literals_ref.get().cast(object.ArrayBuffer).push(&rt.heap, str);
+    }
+
+    return object.RISeq.init(
+        &rt.heap,
+        try rt.intern(func.getName()),
+        words.items,
+        consts_ref.get(),
+        literals_ref.get(),
+        children_ref.get(),
+        pools.symbols.items,
+    );
 }
 
 /// One encoded instruction back as a `LirInsn`, pools resolved.
@@ -541,22 +653,22 @@ pub fn encode(mem: std.mem.Allocator, func: *Function) !*ISeq {
 /// second copy of the formatter. `func` supplies `define_method`'s target: the ISeq
 /// stores a child *index*, and the LIR wants the `*Function`, so the two trees are
 /// walked in step.
-fn toLir(iseq: *const ISeq, func: *Function, word: u64) !lir.LirInsn {
+fn toLir(rt: *Runtime, iseq: *object.RISeq, func: *Function, word: u64) !lir.LirInsn {
     return switch (try decode(word)) {
         .mov => |x| .{ .mov = .{ .dst = x.dst, .src = x.src } },
         .load => |x| .{ .load = .{ .dst = x.dst, .slot = x.slot } },
         .store => |x| .{ .store = .{ .slot = x.slot, .src = x.src } },
         .load_const => |x| .{ .load_const = .{ .dst = x.dst, .val = try constAt(iseq, x.k) } },
-        .new_string => |x| .{ .new_string = .{ .dst = x.dst, .val = try stringAt(iseq, x.str) } },
+        .new_string => |x| .{ .new_string = .{ .dst = x.dst, .val = try literalAt(iseq, x.lit) } },
         .tst => |x| .{ .tst = .{ .dst = x.dst, .src = x.src } },
         .define_method => |x| .{ .define_method = .{
-            .name = try stringAt(iseq, x.str),
+            .name = try symbolAt(rt, iseq, x.sym),
             .func = if (x.child < func.children.len)
                 func.children[x.child]
             else
                 return error.ChildIndexOutOfRange,
         } },
-        .call => |x| .{ .call = .{ .name = try stringAt(iseq, x.str), .argc = x.argc } },
+        .call => |x| .{ .call = .{ .name = try symbolAt(rt, iseq, x.sym), .argc = x.argc } },
         .push2 => |x| .{ .push2 = .{ .a = x.a, .b = x.b } },
         .pop2 => |x| .{ .pop2 = .{ .a = x.a, .b = x.b } },
         .frame_setup => |x| .{ .frame_setup = .{ .slots = x.slots, .preserved = &.{} } },
@@ -567,14 +679,24 @@ fn toLir(iseq: *const ISeq, func: *Function, word: u64) !lir.LirInsn {
     };
 }
 
-fn constAt(iseq: *const ISeq, k: u16) !Value {
-    if (k >= iseq.consts.len) return error.ConstIndexOutOfRange;
-    return iseq.consts[k];
+fn constAt(iseq: *object.RISeq, k: u16) !Value {
+    const pool = iseq.constSlice();
+    if (k >= pool.len) return error.ConstIndexOutOfRange;
+    return pool[k];
 }
 
-fn stringAt(iseq: *const ISeq, i: u16) ![]const u8 {
-    if (i >= iseq.strings.len) return error.StringIndexOutOfRange;
-    return iseq.strings[i];
+/// The literal's bytes, read out of the `RString` the pool holds. Borrowed, and only
+/// valid until the next allocation — fine for `dumpISeq`, which formats and discards.
+fn literalAt(iseq: *object.RISeq, i: u16) ![]const u8 {
+    const pool = iseq.literalSlice();
+    if (i >= pool.len) return error.StringIndexOutOfRange;
+    return pool[i].cast(object.RString).slice();
+}
+
+fn symbolAt(rt: *Runtime, iseq: *object.RISeq, i: u16) ![]const u8 {
+    const pool = iseq.symbolIds();
+    if (i >= pool.len) return error.StringIndexOutOfRange;
+    return rt.symbols.nameOf(pool[i]);
 }
 
 /// Disassemble `func`'s encoded form, **byte-identical to `lir.dump`**.
@@ -591,32 +713,107 @@ fn stringAt(iseq: *const ISeq, i: u16) ![]const u8 {
 /// and the rest of the file is still worth seeing. An encoder error is a bug in *this*
 /// file, so it propagates instead — writing it into the text is how you ship a corrupt
 /// ISeq and read it back as a successful dump.
+///
+/// An ISeq now holds Ruby objects (its literals are `RString`s) and interned ids, so
+/// encoding one needs a runtime — where this used to need only an allocator. `prizm
+/// compile` has no VM, so one is stood up here and torn down on the way out; that keeps
+/// the cost inside the one caller that pays it rather than in `main`.
 pub fn dump(mem: std.mem.Allocator, func: *Function, w: *std.Io.Writer) !void {
-    const iseq = try encode(mem, func);
-    defer iseq.deinit(mem);
-    try dumpISeq(mem, iseq, func, w);
+    const rt = try Runtime.init(mem, Gc.init(mem));
+    defer rt.deinit();
+    // Registered as the root source before bootstrap allocates anything, exactly as
+    // `VM.init` does it.
+    rt.gc.register(rt);
+    try rt.bootstrap();
+
+    // No handle here: `dumpISeq` takes the sequence by value and roots it itself, and
+    // nothing allocates between `encode` returning and that happening.
+    try dumpISeq(mem, rt, try encode(mem, rt, func), func, w);
 }
 
-fn dumpISeq(mem: std.mem.Allocator, iseq: *const ISeq, func: *Function, w: *std.Io.Writer) !void {
-    const insns = try mem.alloc(lir.LirInsn, iseq.insns.len);
-    defer mem.free(insns);
-    for (iseq.insns, insns) |word, *slot| slot.* = try toLir(iseq, func, word);
+fn dumpISeq(mem: std.mem.Allocator, rt: *Runtime, iseq_val: Value, func: *Function, w: *std.Io.Writer) !void {
+    // Rooted for the extent of this function, which is what the recursion below needs:
+    // a child's `dumpISeq` may allocate, and after it returns the parent still has to
+    // find child *i + 1*. A `Value` parameter cannot survive that — it is a copy the
+    // collector never sees — so `held` is read through on both sides of the loop.
+    //
+    // One handle per level of nesting, the same bound `encode` has.
+    const scope = rt.heap.scope();
+    defer scope.release();
+    const held = scope.hold(object.RISeq, iseq_val);
 
-    try lir.printFunction(mem, iseq.name, insns, w);
+    const insns = try mem.alloc(lir.LirInsn, held.ptr().insn_len);
+    defer mem.free(insns);
+    // Nothing may allocate from the heap between here and `printFunction`: `toLir`
+    // leaves borrowed literal bytes in `insns` (see `literalAt`), and a relocation would
+    // leave every one of them pointing into a vacated cell.
+    for (held.ptr().insns(), insns) |word, *slot| slot.* = try toLir(rt, held.ptr(), func, word);
+
+    try lir.printFunction(mem, rt.symbols.nameOf(held.ptr().name), insns, w);
 
     // In step: `encode` builds `children` by walking `func.children` in order, so
     // index *i* is the same function in both trees. `define_method`'s operand is that
     // same index, which is what lets `toLir` resolve it above.
-    for (iseq.children, func.children) |child, child_func| {
-        try dumpISeq(mem, child, child_func, w);
+    for (func.children, 0..) |child_func, i| {
+        try dumpISeq(mem, rt, held.ptr().childSlice()[i], child_func, w);
     }
 }
 
 const testing = std.testing;
 const fixtures = @import("test_fixtures.zig");
 
+/// Publish hand-written words as an `RISeq`, for the tests whose programs the compiler
+/// will not emit. Takes the pools the way a reader thinks of them — literals as bytes,
+/// names as strings — and builds the same two cells `encode` would: `RString`s for the
+/// first, `SymbolId`s for the second.
+///
+/// The caller must root the result before its next allocation; passing it straight to
+/// `VM.eval` does that, since the control frame is the root.
+fn handEncode(
+    rt: *Runtime,
+    name: []const u8,
+    words: []const u64,
+    consts: []const Value,
+    literals: []const []const u8,
+    names: []const []const u8,
+) !Value {
+    const scope = rt.heap.scope();
+    defer scope.release();
+
+    const k = scope.holdRef(if (consts.len == 0)
+        Value.absent
+    else
+        try object.ArrayBuffer.init(&rt.heap, consts.len));
+    for (consts) |c| k.get().cast(object.ArrayBuffer).push(&rt.heap, c);
+
+    const l = scope.holdRef(if (literals.len == 0)
+        Value.absent
+    else
+        try object.ArrayBuffer.init(&rt.heap, literals.len));
+    for (literals) |bytes| {
+        const str = try rt.newString(bytes);
+        l.get().cast(object.ArrayBuffer).push(&rt.heap, str);
+    }
+
+    var ids: std.ArrayList(SymbolId) = .empty;
+    defer ids.deinit(rt.mem);
+    for (names) |n| try ids.append(rt.mem, try rt.intern(n));
+
+    return object.RISeq.init(
+        &rt.heap,
+        try rt.intern(name),
+        words,
+        k.get(),
+        l.get(),
+        Value.absent,
+        ids.items,
+    );
+}
+
 test "every opcode round-trips its own fields" {
     const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
     // Against expected field values rather than against `toLir`, deliberately. A test
     // that only asserts the encoder and the decoder agree passes when both are wrong
@@ -650,11 +847,13 @@ test "every opcode round-trips its own fields" {
         },
         .{
             .insn = .{ .new_string = .{ .dst = 6, .val = "hi" } },
-            .want = .{ .new_string = .{ .op = .new_string, .dst = 6, .str = 0 } },
+            .want = .{ .new_string = .{ .op = .new_string, .dst = 6, .lit = 0 } },
         },
         .{
+            // Symbol 0, not 1: names and literals are separate pools now, so `"hi"`
+            // above does not shift this index.
             .insn = .{ .call = .{ .name = "puts", .argc = 2 } },
-            .want = .{ .call = .{ .op = .call, .argc = 2, .str = 1, .cache = 0 } },
+            .want = .{ .call = .{ .op = .call, .argc = 2, .sym = 0, .cache = 0 } },
         },
         .{
             .insn = .{ .push2 = .{ .a = 0, .b = 1 } },
@@ -688,7 +887,7 @@ test "every opcode round-trips its own fields" {
         },
     };
 
-    var pools: Pools = .{ .mem = mem, .children = &.{} };
+    var pools: Pools = .{ .mem = mem, .rt = vm.rt, .children = &.{} };
     defer pools.deinit();
 
     for (cases) |c| {
@@ -708,8 +907,10 @@ test "every opcode round-trips its own fields" {
 
 test "the widest layout occupies the bits it claims to" {
     const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    var pools: Pools = .{ .mem = mem, .children = &.{} };
+    var pools: Pools = .{ .mem = mem, .rt = vm.rt, .children = &.{} };
     defer pools.deinit();
 
     // Against a literal word, which is the only thing that pins the *layout*. Every
@@ -729,6 +930,8 @@ test "the widest layout occupies the bits it claims to" {
 
 test "define_method encodes a child index and a pooled name" {
     const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
     const globals = try Globals.init(mem);
     defer globals.deinit(mem);
@@ -739,7 +942,7 @@ test "define_method encodes a child index and a pooled name" {
     );
     defer cfg.deinit();
 
-    var pools: Pools = .{ .mem = mem, .children = cfg.children };
+    var pools: Pools = .{ .mem = mem, .rt = vm.rt, .children = cfg.children };
     defer pools.deinit();
 
     // The second child, so a hardcoded 0 fails.
@@ -748,7 +951,7 @@ test "define_method encodes a child index and a pooled name" {
     });
     const def = (try decode(word)).define_method;
     try testing.expectEqual(@as(u16, 1), def.child);
-    try testing.expectEqualStrings("bar", pools.strings.items[def.str]);
+    try testing.expectEqualStrings("bar", vm.rt.symbols.nameOf(pools.symbols.items[def.sym]));
 
     // A function that is not a child of this one cannot be named by an index into a
     // list it is absent from, and silently encoding 0 would call the wrong method.
@@ -759,11 +962,13 @@ test "define_method encodes a child index and a pooled name" {
 
 test "the pools dedup" {
     const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
     const globals = try Globals.init(mem);
     defer globals.deinit(mem);
 
-    // Three `puts` calls and three `0` constants — one string entry and one const
+    // Three `puts` calls and three `0` constants — one symbol entry and one const
     // entry each if the append-if-absent scan works, three if it does not.
     const cfg = try function_mod.compileScope(mem, globals,
         \\ puts 0
@@ -772,26 +977,33 @@ test "the pools dedup" {
     );
     defer cfg.deinit();
 
-    const iseq = try encode(mem, cfg);
-    defer iseq.deinit(mem);
+    const scope = vm.rt.heap.scope();
+    defer scope.release();
+    const iseq = scope.hold(object.RISeq, try encode(mem, vm.rt, cfg));
 
     // More instructions than pool entries, which is the property being tested — the
     // tables are not just short, they are short *because* of the dedup.
-    try testing.expect(iseq.insns.len > 6);
-    try testing.expectEqual(@as(usize, 1), iseq.strings.len);
-    try testing.expectEqualStrings("puts", iseq.strings[0]);
+    try testing.expect(iseq.ptr().insn_len > 6);
+    try testing.expectEqual(@as(u32, 1), iseq.ptr().sym_len);
+    try testing.expectEqualStrings("puts", vm.rt.symbols.nameOf(iseq.ptr().symbolIds()[0]));
 
     var zeros: usize = 0;
-    for (iseq.insns) |word| {
+    for (iseq.ptr().insns()) |word| {
         if ((try decode(word)) == .load_const) zeros += 1;
     }
     try testing.expectEqual(@as(usize, 3), zeros);
-    try testing.expectEqual(@as(usize, 1), iseq.consts.len);
-    try testing.expectEqual(Value.fromInt(0), iseq.consts[0]);
+    try testing.expectEqual(@as(usize, 1), iseq.ptr().constSlice().len);
+    try testing.expectEqual(Value.fromInt(0), iseq.ptr().constSlice()[0]);
+
+    // No `new_string` in this program, so the literal pool is not merely empty — it was
+    // never allocated. An ISeq that names no literals costs no cell for them.
+    try testing.expectEqual(Value.absent, iseq.ptr().literals);
 }
 
 test "the encoder rejects what it cannot narrow" {
     const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
     // Hand-built, because `lir.compile` cannot produce any of these — which is
     // exactly why they are worth a test. Each one truncated instead of rejected is a
@@ -818,7 +1030,7 @@ test "the encoder rejects what it cannot narrow" {
         },
     };
 
-    var pools: Pools = .{ .mem = mem, .children = &.{} };
+    var pools: Pools = .{ .mem = mem, .rt = vm.rt, .children = &.{} };
     defer pools.deinit();
 
     for (cases) |c| try testing.expectError(c.want, encodeInsn(&pools, c.insn));
@@ -836,6 +1048,8 @@ test "decode rejects a word that is not an instruction" {
 
 test "one word per instruction, so a lir target is already a word index" {
     const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
     const globals = try Globals.init(mem);
     defer globals.deinit(mem);
@@ -854,13 +1068,14 @@ test "one word per instruction, so a lir target is already a word index" {
     const insns = try lir.compile(mem, cfg);
     defer mem.free(insns);
 
-    const iseq = try encode(mem, cfg);
-    defer iseq.deinit(mem);
+    const scope = vm.rt.heap.scope();
+    defer scope.release();
+    const iseq = scope.hold(object.RISeq, try encode(mem, vm.rt, cfg));
 
-    try testing.expectEqual(insns.len, iseq.insns.len);
+    try testing.expectEqual(insns.len, iseq.ptr().insn_len);
 
     // And each word's target agrees with the LIR instruction at the same index.
-    for (insns, iseq.insns) |insn, word| {
+    for (insns, iseq.ptr().insns()) |insn, word| {
         switch (insn) {
             .brif => |x| {
                 const b = (try decode(word)).brif;
@@ -888,13 +1103,11 @@ fn evalSource(mem: std.mem.Allocator, src: []const u8) !Value {
     const cfg = try function_mod.compileScope(mem, globals, src);
     defer cfg.deinit();
 
-    const iseq = try encode(mem, cfg);
-    defer iseq.deinit(mem);
-
+    // The VM before the encode: the ISeq is allocated in its heap.
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
 
-    return vm.eval(iseq);
+    return vm.eval(try encode(mem, vm.rt, cfg));
 }
 
 test "eval returns the value a leave carries" {
@@ -1028,17 +1241,107 @@ test "eval allocates a string" {
     );
     defer cfg.deinit();
 
-    const iseq = try encode(mem, cfg);
-    defer iseq.deinit(mem);
-
     // Inline rather than through `evalSource`, because the result is a cell owned by
     // this VM's `Gc` and reading it after `deinit` is a use-after-free.
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
 
-    const result = try vm.eval(iseq);
+    const result = try vm.eval(try encode(mem, vm.rt, cfg));
     try testing.expect(result.isHeapObject());
     try testing.expectEqualStrings("hello", object.cast(object.RString, result).slice());
+}
+
+/// Two `new_string`s from the same literal, and nothing else:
+///
+/// ```
+///   0  frame_setup slots=0
+///   1  new_string r1, lit0
+///   2  new_string r2, lit0
+///   3  frame_teardown slots=0
+///   4  leave r1
+/// ```
+///
+/// Hand-encoded because the compiler will not emit it: two reads of one literal with both
+/// results still live needs the same string written twice and both halves used, and
+/// simplify would fold or delete most spellings of that.
+fn twoStrings() [5]u64 {
+    return .{
+        @bitCast(FrameOp{ .op = .frame_setup, .slots = 0 }),
+        @bitCast(Str{ .op = .new_string, .dst = 1, .lit = 0 }),
+        @bitCast(Str{ .op = .new_string, .dst = 2, .lit = 0 }),
+        @bitCast(FrameOp{ .op = .frame_teardown, .slots = 0 }),
+        @bitCast(Leave{ .op = .leave, .src = 1 }),
+    };
+}
+
+test "the executing frame is the only thing rooting its ISeq" {
+    if (@import("build_options").gc_backend != .zig) return error.SkipZigTest;
+
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // Every allocation below services a collection that relocates and poisons every
+    // survivor — so the two `new_string`s are two chances to lose the sequence being
+    // executed.
+    vm.rt.gc.gc_stress = true;
+    vm.rt.gc.gc_compact = true;
+
+    var insns = twoStrings();
+
+    // Deliberately not held: no handle, no register, no method table entry, no constant.
+    // The moment `handEncode` releases its scope, `frame.iseq` is the only slot in the
+    // process that names this cell.
+    //
+    // Which is the case that makes the frame-chain walk in `forEachRoot` a correctness
+    // requirement rather than tidiness. It is tempting to argue a method's ISeq is
+    // always reachable from its `RMethod` in some class's method table — but a top-level
+    // sequence is reachable from nothing at all, and even a method's is dropped from the
+    // table by `def f; def f; end; f; end` or a `remove_method` from inside the call,
+    // while its words are still being walked. (This is why CRuby scans the control frame
+    // stack.) Delete the walk and this test stops at `error.InvalidOpcode`: the reload
+    // after the first `new_string` reads the poisoned cell the ISeq used to be.
+    const iseq = try handEncode(vm.rt, "unrooted", &insns, &.{}, &.{"survivor"}, &.{});
+    const result = try vm.eval(iseq);
+
+    try testing.expectEqualStrings("survivor", object.cast(object.RString, result).slice());
+}
+
+test "new_string hands out a copy, not the literal in the ISeq's own pool" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    var insns = twoStrings();
+
+    // Held, because unlike the test above this one has to still name the ISeq afterwards
+    // to look at its literal pool. Plain collector settings for the same reason: the
+    // three addresses compared below have to stay put.
+    const scope = vm.rt.heap.scope();
+    defer scope.release();
+    const iseq = scope.holdRef(try handEncode(vm.rt, "two_strings", &insns, &.{}, &.{"hello"}, &.{}));
+
+    _ = try vm.eval(iseq.get());
+
+    // `eval` does not clear the register file on the way out, so both results are still
+    // where the program left them.
+    const first = vm.regs[1];
+    const second = vm.regs[2];
+    const pooled = object.cast(object.RISeq, iseq.get()).literalSlice()[0];
+
+    // A Ruby string literal evaluates to a fresh mutable String every time control
+    // reaches it, so all three of these are distinct objects with equal bytes. Handing
+    // back `pooled` would pass every other test in this file — and then `x = "a"; x << "b"`
+    // would edit the program.
+    try testing.expect(first.raw() != second.raw());
+    try testing.expect(first.raw() != pooled.raw());
+    try testing.expect(second.raw() != pooled.raw());
+    for ([_]Value{ first, second, pooled }) |v| {
+        try testing.expectEqualStrings("hello", object.cast(object.RString, v).slice());
+    }
+
+    // And a copy carries the class, so the dup is a String rather than a classless cell.
+    try testing.expectEqual(vm.rt.cString, vm.rt.classOf(first));
 }
 
 test "the root scan reports exactly the heap slots in the register file and the live stack" {
@@ -1052,13 +1355,10 @@ test "the root scan reports exactly the heap slots in the register file and the 
     );
     defer cfg.deinit();
 
-    const iseq = try encode(mem, cfg);
-    defer iseq.deinit(mem);
-
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
 
-    const result = try vm.eval(iseq);
+    const result = try vm.eval(try encode(mem, vm.rt, cfg));
 
     const Scan = struct {
         visited: usize = 0,
@@ -1151,9 +1451,9 @@ test "a frame entered over a used stack region exposes none of the previous fram
     //  10  leave r0
     var insns = [_]u64{
         @bitCast(FrameOp{ .op = .frame_setup, .slots = 2 }),
-        @bitCast(Str{ .op = .new_string, .dst = 1, .str = 0 }),
+        @bitCast(Str{ .op = .new_string, .dst = 1, .lit = 0 }),
         @bitCast(Store{ .op = .store, .src = 1, .slot = 0 }),
-        @bitCast(Str{ .op = .new_string, .dst = 2, .str = 1 }),
+        @bitCast(Str{ .op = .new_string, .dst = 2, .lit = 1 }),
         @bitCast(Store{ .op = .store, .src = 2, .slot = 1 }),
         @bitCast(FrameOp{ .op = .frame_teardown, .slots = 2 }),
         @bitCast(FrameOp{ .op = .frame_setup, .slots = 2 }),
@@ -1162,20 +1462,20 @@ test "a frame entered over a used stack region exposes none of the previous fram
         @bitCast(Mov{ .op = .mov, .dst = 2, .src = 0 }),
         @bitCast(Leave{ .op = .leave, .src = 0 }),
     };
-    var consts = [_]Value{Value.fromInt(0)};
-    var strings = [_][]const u8{ "left behind", "also left behind" };
-    const iseq: ISeq = .{
-        .name = "reused_frame",
-        .children = &.{},
-        .insns = &insns,
-        .consts = &consts,
-        .strings = &strings,
-    };
 
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
 
-    try testing.expectEqual(Value.fromInt(0), try vm.eval(&iseq));
+    const iseq = try handEncode(
+        vm.rt,
+        "reused_frame",
+        &insns,
+        &.{Value.fromInt(0)},
+        &.{ "left behind", "also left behind" },
+        &.{},
+    );
+
+    try testing.expectEqual(Value.fromInt(0), try vm.eval(iseq));
 
     // The second `frame_setup` reserved slots 0 and 1 and the program never wrote them, so
     // they read as the fill and not as the strings the first frame stored there.
@@ -1225,18 +1525,13 @@ test "eval rejects a word that is not an instruction" {
     // because `Op` is non-exhaustive precisely so this is an error rather than a jump
     // through whatever sits past the end of the dispatch table.
     var words = [_]u64{op_count};
-    const iseq: ISeq = .{
-        .name = "hand-built",
-        .children = &.{},
-        .insns = &words,
-        .consts = &.{},
-        .strings = &.{},
-    };
 
     const vm = try VM.init(testing.allocator);
     defer vm.deinit(testing.allocator);
 
-    try testing.expectError(error.InvalidOpcode, vm.eval(&iseq));
+    const iseq = try handEncode(vm.rt, "hand-built", &words, &.{}, &.{}, &.{});
+
+    try testing.expectError(error.InvalidOpcode, vm.eval(iseq));
 }
 
 test "eval balances the value stack across a frame" {
@@ -1254,11 +1549,10 @@ test "eval balances the value stack across a frame" {
     );
     defer cfg.deinit();
 
-    const iseq = try encode(mem, cfg);
-    defer iseq.deinit(mem);
-
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
+
+    const iseq = try encode(mem, vm.rt, cfg);
 
     try testing.expectEqual(Value.fromInt(4), try vm.eval(iseq));
     // Every push had its pop and the frame gave its slots back, so the next frame starts
@@ -1284,9 +1578,23 @@ test "a register-only survivor crosses a relocating collection at every allocati
     // count buys nothing past the first few collections. What it has to cross is the
     // loop's two calls, where the survivor is a stack root rather than a register one.
     var fixture = fixtures.AllocLoop.init(64, "unreachable filler object");
-    const iseq = fixture.iseq();
 
-    const result = try vm.eval(&iseq);
+    // Held so the test can still name the ISeq after `eval` has dropped its frame. The
+    // handle is a root in its own right, so this does not weaken what the walks below
+    // have to find.
+    const scope = vm.rt.heap.scope();
+    defer scope.release();
+    const iseq = scope.holdRef(try fixture.build(vm.rt));
+    const before = object.cast(object.RISeq, iseq.get());
+
+    const result = try vm.eval(iseq.get());
+
+    // The ISeq is a cell like any other now, so it relocated too — which is the whole
+    // reason `eval` re-derives `words`, `consts`, `lits` and `syms` from `frame.iseq`
+    // after every allocating prong. Asserting it actually moved keeps that from being
+    // proved vacuously: with a non-relocating heap the reload could be missing entirely
+    // and every claim below would still hold.
+    try testing.expect(before != object.cast(object.RISeq, iseq.get()));
 
     // The survivor is named by nothing but `VM.forEachRoot`'s two walks — r4 between
     // the calls, and the value stack across them. Under compaction that is a stronger

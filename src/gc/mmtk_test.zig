@@ -197,12 +197,14 @@ test "the VM's registered roots keep a live register value across alloc-time GCs
     const iters = (mmtk.heap_size / object.RString.cellSize(filler.len)) * 4;
 
     var fixture = fixtures.AllocLoop.init(@intCast(iters), filler);
-    const iseq = fixture.iseq();
 
     const vm = try vm_interp.VM.init(mem);
     defer vm.deinit(mem);
 
-    const result = try vm.eval(&iseq);
+    // The ISeq is a heap cell too, so it needs the VM before it can be built — and it
+    // needs no handle here, because `eval` puts it in a control frame before its first
+    // allocation and `VM.forEachRoot` walks the frame chain.
+    const result = try vm.eval(try fixture.build(vm.rt));
 
     // The survivor was reachable *only* through the VM's own root set — the register
     // file and value stack `VM.forEachRoot` walks, published by the `gc.register(vm)` in

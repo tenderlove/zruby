@@ -194,8 +194,8 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterator)
     const path = res.positionals[0] orelse return error.MissingFile;
 
     // The source text, parse tree and HIR all die together the moment the ISeq exists,
-    // so they go in an arena. The ISeq does not: it outlives the compiler and is what
-    // the VM runs.
+    // so they go in an arena. The ISeq does not: it is a GC-managed object in the VM's
+    // own heap, reclaimed with it.
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
 
@@ -205,11 +205,15 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterator)
     const cfg = try compileFile(io, arena.allocator(), path, globals);
     defer cfg.deinit();
 
-    const iseq = try vm_interp.encode(gpa, cfg);
-    defer iseq.deinit(gpa);
-
+    // The VM comes first now: an ISeq is allocated in its heap and its literals are
+    // Ruby Strings, so there is nothing to encode into until the runtime is booted.
     const vm = try vm_interp.VM.init(gpa);
     defer vm.deinit(gpa);
+
+    // No handle needed between here and `eval`: nothing allocates in between, and
+    // `eval`'s first act is to put the sequence in a control frame, which is what roots
+    // it for the rest of the run.
+    const iseq = try vm_interp.encode(gpa, vm.rt, cfg);
 
     const result = vm.eval(iseq) catch |err| {
         var ebuf: [512]u8 = undefined;
@@ -292,6 +296,9 @@ fn showValue(w: *std.Io.Writer, value: Value) !void {
             .hash => return w.writeAll("#<Hash>"),
             .st_hash => return w.writeAll("#<StHash>"),
             .method => return w.writeAll("#<Method>"),
+            // Never a result either: an ISeq is bytecode, reached from a control
+            // frame or (later) a method table, never from a register.
+            .iseq => return w.writeAll("#<ISeq>"),
         }
     }
 

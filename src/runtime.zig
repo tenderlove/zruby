@@ -143,7 +143,7 @@ pub const Runtime = struct {
         return try object.RClass.init(&self.heap, name, super, self.cClass);
     }
 
-    fn intern(self: *Runtime, string: []const u8) !SymbolId {
+    pub fn intern(self: *Runtime, string: []const u8) !SymbolId {
         return try self.symbols.intern(self.mem, string);
     }
 
@@ -278,11 +278,9 @@ pub const Runtime = struct {
         try cls.ptr().method_table.cast(hash.SymbolIdHash).put(&self.heap, id, m.get());
     }
 
-    /// Resolve `name` on `recv`'s class (walking the superclass chain) and invoke it.
+    /// Resolve `id` on `recv`'s class (walking the superclass chain) and invoke it.
     /// `error.UnknownBuiltin` if nothing along the chain defines it.
-    pub fn dispatch(self: *Runtime, name: []const u8, recv: Value, args: []const Value) Error!Value {
-        // A name never interned can't have been defined, so there is nothing to find.
-        const id = self.symbols.lookup(name) orelse return error.UnknownBuiltin;
+    pub fn dispatch(self: *Runtime, id: SymbolId, recv: Value, args: []const Value) Error!Value {
         var klass = self.classOf(recv);
         while (klass.isHeapObject()) : (klass = klass.cast(object.RClass).super) {
             const mt = klass.cast(object.RClass).method_table;
@@ -302,6 +300,10 @@ pub const Runtime = struct {
 
     pub fn newString(self: *Runtime, bytes: []const u8) !Value {
         return object.RString.init(&self.heap, bytes, self.cString);
+    }
+
+    pub fn dupString(self: *Runtime, src: Value) !Value {
+        return object.RString.initFrom(&self.heap, src, self.cString);
     }
 
     pub fn newArray(self: *Runtime, cap: usize) !Value {
@@ -430,15 +432,15 @@ test "method dispatch: definition, inheritance, and miss" {
 
     // Defined on Numeric; a Fixnum receiver finds it by walking Integer -> Numeric.
     try rt.defineMethod(rt.cNumeric, "answer", answer42, 0);
-    try testing.expectEqual(Value.fromInt(42), try rt.dispatch("answer", Value.fromInt(7), &.{}));
+    const answer = try rt.intern("answer");
+    try testing.expectEqual(Value.fromInt(42), try rt.dispatch(answer, Value.fromInt(7), &.{}));
 
     // The real `Integer#+` registered by `RNumeric.initialize`.
-    try testing.expectEqual(Value.fromInt(5), try rt.dispatch("+", Value.fromInt(2), &.{Value.fromInt(3)}));
+    try testing.expectEqual(Value.fromInt(5), try rt.dispatch(try rt.intern("+"), Value.fromInt(2), &.{Value.fromInt(3)}));
 
-    // A name nothing defines (and was never even interned) is `UnknownBuiltin`.
-    try testing.expectError(error.UnknownBuiltin, rt.dispatch("nope", Value.fromInt(1), &.{}));
+    try testing.expectError(error.UnknownBuiltin, rt.dispatch(try rt.intern("nope"), Value.fromInt(1), &.{}));
     // Wrong arity is caught before the native runs.
-    try testing.expectError(error.WrongNumberOfArguments, rt.dispatch("answer", Value.fromInt(7), &.{Value.fromInt(1)}));
+    try testing.expectError(error.WrongNumberOfArguments, rt.dispatch(answer, Value.fromInt(7), &.{Value.fromInt(1)}));
 }
 
 test "the bootstrap classes including the knot Class.class == Class" {

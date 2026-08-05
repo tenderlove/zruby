@@ -773,6 +773,95 @@ test "a class traces its constant table, so a constant-only value survives" {
     try testing.expectEqualStrings("only reachable via the constant", object.cast(object.RString, secret).slice());
 }
 
+test "an ISeq's operand pools are traced, so a heap constant in one is not garbage" {
+    var gc = plainGc();
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    // The bug this exists to prevent. Until an ISeq was a cell, `consts` was a plain
+    // `[]Value` nothing traced, latent only because every `load_const` operand the
+    // compiler emits today is a Fixnum. Put a heap object in that pool and the previous
+    // shape would hand `eval` a freed cell; here it is an ordinary traced edge.
+    const consts = try object.ArrayBuffer.init(&heap, 1);
+    const operand = try object.RString.init(&heap, "a heap load_const operand", Value.absent);
+    object.cast(object.ArrayBuffer, consts).push(&heap, operand);
+
+    const lits = try object.ArrayBuffer.init(&heap, 1);
+    const literal = try object.RString.init(&heap, "a new_string literal", Value.absent);
+    object.cast(object.ArrayBuffer, lits).push(&heap, literal);
+
+    var words = [_]u64{0};
+    const iseq = try object.RISeq.init(
+        &heap,
+        @enumFromInt(1),
+        &words,
+        consts,
+        lits,
+        Value.absent,
+        &.{@as(@import("../symbol.zig").SymbolId, @enumFromInt(2))},
+    );
+    const garbage = try object.RString.init(&heap, "unrooted garbage", Value.absent);
+
+    // Root only the ISeq. Both operands survive two edges deep — iseq -> buffer ->
+    // operand — and the buffers themselves survive because nothing but tracing names
+    // them at all.
+    var slots = [_]Value{iseq};
+    var roots = Roots{ .slots = &slots };
+    _ = gc.collect(&heap, &roots);
+
+    try testing.expect(gc.isLive(operand));
+    try testing.expect(gc.isLive(literal));
+    try testing.expect(!gc.isLive(garbage));
+    try testing.expectEqualStrings(
+        "a heap load_const operand",
+        object.cast(object.RString, object.cast(object.RISeq, iseq).constSlice()[0]).slice(),
+    );
+    try testing.expectEqualStrings(
+        "a new_string literal",
+        object.cast(object.RString, object.cast(object.RISeq, iseq).literalSlice()[0]).slice(),
+    );
+
+    // The symbol region is inline `u32`s and deliberately *not* traced: the names those
+    // ids index live in the `SymbolTable`'s own immovable allocation, which outlives
+    // every ISeq. Reading one back after a collection is the claim.
+    try testing.expectEqual(@as(u32, 2), @intFromEnum(object.cast(object.RISeq, iseq).symbolIds()[0]));
+}
+
+test "a child ISeq is reachable only through its parent, and dies with it" {
+    var gc = plainGc();
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    // The shape `def` produces: a nested method body the outer sequence names by index
+    // and nothing else names at all. This is what `define_method` will need, and the
+    // reason a malloc'd ISeq could never be the target of a method-table edge.
+    var child_words = [_]u64{1};
+    const child = try object.RISeq.init(&heap, @enumFromInt(1), &child_words, Value.absent, Value.absent, Value.absent, &.{});
+
+    const children = try object.ArrayBuffer.init(&heap, 1);
+    object.cast(object.ArrayBuffer, children).push(&heap, child);
+
+    var parent_words = [_]u64{2};
+    const parent = try object.RISeq.init(&heap, @enumFromInt(2), &parent_words, Value.absent, Value.absent, children, &.{});
+
+    var slots = [_]Value{parent};
+    var roots = Roots{ .slots = &slots };
+    _ = gc.collect(&heap, &roots);
+    try testing.expect(gc.isLive(child));
+    try testing.expectEqual(3, gc.cellCount()); // parent, children buffer, child
+
+    // Drop the parent and the whole tree goes in one collection — an ISeq is an
+    // ordinary object, not a permanent pin, which is the half of this that the old
+    // `ISeq.deinit` recursion was hand-written to do.
+    var none = [_]Value{};
+    var empty = Roots{ .slots = &none };
+    const stats = gc.collect(&heap, &empty);
+    try testing.expectEqual(3, stats.freed);
+    try testing.expectEqual(0, gc.cellCount());
+}
+
 test "a second collection with the same roots frees nothing more" {
     var gc = plainGc();
     defer gc.deinit();

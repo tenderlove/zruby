@@ -17,6 +17,9 @@
 
 const std = @import("std");
 const Value = @import("../../value.zig").Value;
+const object = @import("../../object.zig");
+const Runtime = @import("../../runtime.zig").Runtime;
+const SymbolId = @import("../../symbol.zig").SymbolId;
 const interpreter = @import("interpreter.zig");
 
 /// A loop that keeps one string live in a register while allocating a fresh throwaway
@@ -66,26 +69,31 @@ pub const AllocLoop = struct {
 
     insns: [21]u64,
     consts: [3]Value,
-    strings: [4][]const u8,
+    /// `new_string` operands, indexed by `Str.lit`. Bytes here, `RString`s once `build`
+    /// has put them in the heap.
+    literals: [2][]const u8,
+    /// `call` names, indexed by `Call.sym`. A separate pool from the literals, so `"<"`
+    /// is symbol 0 rather than string 2.
+    symbols: [2][]const u8,
 
     pub fn init(iters: i64, filler: []const u8) AllocLoop {
         return .{
             .insns = .{
                 @bitCast(interpreter.FrameOp{ .op = .frame_setup, .slots = 0 }),
-                @bitCast(interpreter.Str{ .op = .new_string, .dst = 4, .str = 0 }),
+                @bitCast(interpreter.Str{ .op = .new_string, .dst = 4, .lit = 0 }),
                 @bitCast(interpreter.Const{ .op = .load_const, .dst = 3, .k = 0 }),
-                @bitCast(interpreter.Str{ .op = .new_string, .dst = 5, .str = 1 }),
+                @bitCast(interpreter.Str{ .op = .new_string, .dst = 5, .lit = 1 }),
                 @bitCast(interpreter.Pair{ .op = .push2, .a = 3, .b = 4 }),
                 @bitCast(interpreter.Mov{ .op = .mov, .dst = 0, .src = 3 }),
                 @bitCast(interpreter.Const{ .op = .load_const, .dst = 1, .k = 1 }),
-                @bitCast(interpreter.Call{ .op = .call, .argc = 2, .str = 2 }),
+                @bitCast(interpreter.Call{ .op = .call, .argc = 2, .sym = 0 }),
                 @bitCast(interpreter.Mov{ .op = .mov, .dst = 2, .src = 0 }),
                 @bitCast(interpreter.Pair{ .op = .pop2, .a = 4, .b = 3 }),
                 @bitCast(interpreter.Brif{ .op = .brif, .cond = 2, .truthy = 11, .falsy = 19 }),
                 @bitCast(interpreter.Pair{ .op = .push2, .a = 3, .b = 4 }),
                 @bitCast(interpreter.Mov{ .op = .mov, .dst = 0, .src = 3 }),
                 @bitCast(interpreter.Const{ .op = .load_const, .dst = 1, .k = 2 }),
-                @bitCast(interpreter.Call{ .op = .call, .argc = 2, .str = 3 }),
+                @bitCast(interpreter.Call{ .op = .call, .argc = 2, .sym = 1 }),
                 @bitCast(interpreter.Mov{ .op = .mov, .dst = 2, .src = 0 }),
                 @bitCast(interpreter.Pair{ .op = .pop2, .a = 4, .b = 3 }),
                 @bitCast(interpreter.Mov{ .op = .mov, .dst = 3, .src = 2 }),
@@ -94,20 +102,43 @@ pub const AllocLoop = struct {
                 @bitCast(interpreter.Leave{ .op = .leave, .src = 4 }),
             },
             .consts = .{ Value.fromInt(0), Value.fromInt(iters), Value.fromInt(1) },
-            .strings = .{ survivor, filler, "<", "+" },
+            .literals = .{ survivor, filler },
+            .symbols = .{ "<", "+" },
         };
     }
 
-    /// The ISeq borrows this fixture's arrays, so it must not outlive it. Takes `*AllocLoop`
-    /// and not a copy for that reason: `ISeq.insns` is a mutable slice, and pointing it at a
-    /// temporary would dangle.
-    pub fn iseq(self: *AllocLoop) interpreter.ISeq {
-        return .{
-            .name = "alloc_loop",
-            .children = &.{},
-            .insns = &self.insns,
-            .consts = &self.consts,
-            .strings = &self.strings,
-        };
+    /// Publish this fixture as a real `RISeq` in `rt`'s heap, the way `encode` would.
+    /// The caller must root the result before its next allocation; `VM.eval` does that
+    /// by putting it in a control frame.
+    ///
+    /// Takes `*AllocLoop` and not a copy because `RISeq.init` memcpys out of `insns`,
+    /// which must therefore outlive the call.
+    pub fn build(self: *AllocLoop, rt: *Runtime) !Value {
+        const scope = rt.heap.scope();
+        defer scope.release();
+
+        const consts = scope.holdRef(try object.ArrayBuffer.init(&rt.heap, self.consts.len));
+        for (self.consts) |k| consts.get().cast(object.ArrayBuffer).push(&rt.heap, k);
+
+        const lits = scope.holdRef(try object.ArrayBuffer.init(&rt.heap, self.literals.len));
+        for (self.literals) |bytes| {
+            const str = try rt.newString(bytes);
+            lits.get().cast(object.ArrayBuffer).push(&rt.heap, str);
+        }
+
+        // On the Zig stack, so immovable — which is what `RISeq.init` requires of a
+        // memcpy source.
+        var ids: [self.symbols.len]SymbolId = undefined;
+        for (self.symbols, &ids) |name, *slot| slot.* = try rt.intern(name);
+
+        return object.RISeq.init(
+            &rt.heap,
+            try rt.intern("alloc_loop"),
+            &self.insns,
+            consts.get(),
+            lits.get(),
+            Value.absent,
+            &ids,
+        );
     }
 };
