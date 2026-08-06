@@ -2,7 +2,6 @@ const std = @import("std");
 const Value = @import("value.zig").Value;
 const object = @import("object.zig");
 const ObjectHeader = object.ObjectHeader;
-const cast = object.cast;
 const Gc = @import("gc.zig").Gc;
 const Heap = @import("heap.zig").Heap;
 
@@ -88,7 +87,7 @@ test "an array points at its buffer; the buffer holds the elements" {
 
     const array_class = try RClass.init(&heap, Value.qnil, Value.absent, Value.absent);
     const av = try RArray.init(&heap, 4, array_class);
-    const arr = cast(RArray, av);
+    const arr = av.cast(RArray);
 
     // Two references, two immediates.
     arr.push(&heap, try RString.init(&heap, "a", Value.absent));
@@ -130,5 +129,5 @@ test "an array is two cells: a fixed handle and a variable-length buffer" {
     // buffer grows with capacity.
     try testing.expectEqual(@sizeOf(RArray), object.sizeOf(small));
     try testing.expectEqual(@sizeOf(RArray), object.sizeOf(big));
-    try testing.expect(object.sizeOf(cast(RArray, big).buf) > object.sizeOf(cast(RArray, small).buf));
+    try testing.expect(object.sizeOf(big.cast(RArray).buf) > object.sizeOf(small.cast(RArray).buf));
 }

@@ -3,7 +3,6 @@ const Value = @import("value.zig").Value;
 const object = @import("object.zig");
 const ObjectHeader = object.ObjectHeader;
 const Layout = object.Layout;
-const cast = object.cast;
 const Gc = @import("gc.zig").Gc;
 const Heap = @import("heap.zig").Heap;
 
@@ -175,7 +174,7 @@ const ConstTable = struct {
         // Re-derived once after the allocation; nothing allocates from here on, so a
         // raw pointer is stable for the rest of the function.
         const old = held.ptr();
-        const new = cast(ConstTable, new_val);
+        const new = new_val.cast(ConstTable);
         // Bulk-copy into the fresh (youngest) cell: storing existing references into a
         // new object creates no old->young edge, so no per-entry write barrier.
         @memcpy(new.base()[0..old.len], old.slice());
@@ -206,7 +205,7 @@ test "class constants: sorted insert and binary-search lookup" {
     defer symbols.deinit(testing.allocator);
 
     const class = try RClass.init(&heap, Value.qnil, Value.absent, Value.absent);
-    const rclass = cast(RClass, class);
+    const rclass = class.cast(RClass);
 
     // Interned in one order (ascending `SymbolId`s)...
     const a = try symbols.intern(testing.allocator, "A");
@@ -231,7 +230,7 @@ test "class constants: sorted insert and binary-search lookup" {
 
     // The entries are physically ordered by `SymbolId` — the invariant the binary
     // search depends on.
-    const table = cast(ConstTable, rclass.constants);
+    const table = rclass.constants.cast(ConstTable);
     for (table.slice(), 0..) |entry, i| {
         if (i > 0) try testing.expect(@intFromEnum(table.slice()[i - 1].name) < @intFromEnum(entry.name));
     }

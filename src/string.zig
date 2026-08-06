@@ -2,7 +2,6 @@ const std = @import("std");
 const Value = @import("value.zig").Value;
 const object = @import("object.zig");
 const ObjectHeader = object.ObjectHeader;
-const cast = object.cast;
 const Gc = @import("gc.zig").Gc;
 const Heap = @import("heap.zig").Heap;
 const runtime = @import("runtime.zig");
@@ -85,7 +84,7 @@ test "a string is a heap object the header can identify and size" {
     // test in `object.zig`.
     try testing.expectEqual(string_class, object.headerOf(v).class);
 
-    try testing.expectEqualStrings("hello", cast(RString, v).slice());
+    try testing.expectEqualStrings("hello", v.cast(RString).slice());
 }
 
 test "string chars are inline: cell size grows with length" {
@@ -100,7 +99,7 @@ test "string chars are inline: cell size grows with length" {
     try testing.expectEqual(RString.cellSize(2), object.sizeOf(short));
 
     // The chars sit immediately after the header, in the same cell.
-    const s = cast(RString, short);
+    const s = short.cast(RString);
     const at_offset: [*]const u8 = @ptrFromInt(@intFromPtr(s) + @sizeOf(RString));
     try testing.expectEqualStrings("hi", at_offset[0..s.len]);
 }

@@ -2,7 +2,6 @@ const std = @import("std");
 const Value = @import("value.zig").Value;
 const object = @import("object.zig");
 const ObjectHeader = object.ObjectHeader;
-const cast = object.cast;
 const ArrayBuffer = @import("array.zig").ArrayBuffer;
 const Gc = @import("gc.zig").Gc;
 const Heap = @import("heap.zig").Heap;
@@ -124,11 +123,11 @@ test "an ISeq's two inline regions size independently" {
     // And the second region has to start after the first, not overlap it: reading the
     // ids back is the only thing that catches a `symbolIds` offset computed from
     // `@sizeOf(RISeq)` alone.
-    try testing.expectEqualSlices(u64, words[0..4], cast(RISeq, more_words).insns());
-    try testing.expectEqualSlices(SymbolId, syms[0..3], cast(RISeq, more_syms).symbolIds());
+    try testing.expectEqualSlices(u64, words[0..4], more_words.cast(RISeq).insns());
+    try testing.expectEqualSlices(SymbolId, syms[0..3], more_syms.cast(RISeq).symbolIds());
 
     // Empty pools cost no cell at all, which is why they are `absent` rather than
     // zero-capacity buffers.
-    try testing.expectEqual(Value.absent, cast(RISeq, small).consts);
-    try testing.expectEqual(0, cast(RISeq, small).constSlice().len);
+    try testing.expectEqual(Value.absent, small.cast(RISeq).consts);
+    try testing.expectEqual(0, small.cast(RISeq).constSlice().len);
 }
