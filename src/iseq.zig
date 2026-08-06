@@ -92,7 +92,7 @@ pub const RISeq = struct {
 
     fn bufferSlice(buf: Value) []Value {
         if (!buf.isHeapObject()) return &.{};
-        return cast(ArrayBuffer, buf).slice();
+        return buf.cast(ArrayBuffer).slice();
     }
 };
 
