@@ -1,6 +1,10 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const Value = @import("value.zig").Value;
+const RString = @import("string.zig").RString;
+const RClass = @import("class.zig").RClass;
+const RArray = @import("array.zig").RArray;
+const RMethod = @import("method.zig").RMethod;
 const object = @import("object.zig");
 const Gc = @import("gc.zig").Gc;
 const Heap = @import("heap.zig").Heap;
@@ -136,11 +140,11 @@ pub const Runtime = struct {
     /// so a collection there relocates the class and the store lands in a freed cell.
     fn nameClass(self: *Runtime, slot: *Value, name: []const u8) !void {
         const path = try self.newString(name);
-        object.cast(object.RClass, slot.*).setClasspath(&self.heap, path);
+        object.cast(RClass, slot.*).setClasspath(&self.heap, path);
     }
 
     fn classBoot(self: *Runtime, name: Value, super: Value) !Value {
-        return try object.RClass.init(&self.heap, name, super, self.cClass);
+        return try RClass.init(&self.heap, name, super, self.cClass);
     }
 
     pub fn intern(self: *Runtime, string: []const u8) !SymbolId {
@@ -194,9 +198,9 @@ pub const Runtime = struct {
     pub fn defineClassUnder(self: *Runtime, outer: Value, name: []const u8, super: Value) !Value {
         const n = try self.symbols.intern(self.mem, name);
 
-        if (outer.cast(object.RClass).constGet(n)) |constant| {
+        if (outer.cast(RClass).constGet(n)) |constant| {
             if (object.isClass(constant)) {
-                if (constant.cast(object.RClass).super == super) {
+                if (constant.cast(RClass).super == super) {
                     return constant;
                 } else {
                     return error.SuperClassMismatch;
@@ -230,17 +234,17 @@ pub const Runtime = struct {
     pub fn defineModule(self: *Runtime, name: []const u8) !Value {
         const n = try self.symbols.intern(self.mem, name);
 
-        if (self.cObject.cast(object.RClass).constGet(n)) |constant| {
+        if (self.cObject.cast(RClass).constGet(n)) |constant| {
             if (!object.isModule(constant)) return error.NotAModule;
             return constant;
         } else {
-            const mod = try object.RClass.initModule(&self.heap, try self.newString(name), self.cModule);
+            const mod = try RClass.initModule(&self.heap, try self.newString(name), self.cModule);
             return try self.defineConst(name, mod);
         }
     }
 
     pub fn constSet(self: *Runtime, class: Value, id: SymbolId, val: Value) !void {
-        try class.cast(object.RClass).constSet(&self.heap, id, val);
+        try class.cast(RClass).constSet(&self.heap, id, val);
     }
 
     pub fn defineConst(self: *Runtime, name: []const u8, value: Value) !Value {
@@ -256,7 +260,7 @@ pub const Runtime = struct {
         // Top-level constants are `Object`'s constants, so a bare `constGet` resolves
         // against `Object`'s table — the counterpart to `defineConst`/`constSet` binding
         // there. `null` when no constant by that name is bound.
-        return object.cast(object.RClass, self.cObject).constGet(id);
+        return object.cast(RClass, self.cObject).constGet(id);
     }
 
     pub fn defineMethod(self: *Runtime, class: Value, name: []const u8, func: NativeFn, arity: i32) !void {
@@ -266,8 +270,8 @@ pub const Runtime = struct {
         defer scope.release();
         // The class is held before the method cell is allocated, so that allocation
         // cannot move it out from under the reads below.
-        const cls = scope.hold(object.RClass, class);
-        const m = scope.holdRef(try object.RMethod.init(&self.heap, @intFromPtr(func), arity));
+        const cls = scope.hold(RClass, class);
+        const m = scope.holdRef(try RMethod.init(&self.heap, @intFromPtr(func), arity));
 
         // The method table is a stable `SymbolIdHash` handle — its own backing grows
         // internally on `put`, so unlike `constSet` we never repoint `method_table`.
@@ -282,11 +286,11 @@ pub const Runtime = struct {
     /// `error.UnknownBuiltin` if nothing along the chain defines it.
     pub fn dispatch(self: *Runtime, id: SymbolId, recv: Value, args: []const Value) Error!Value {
         var klass = self.classOf(recv);
-        while (klass.isHeapObject()) : (klass = klass.cast(object.RClass).super) {
-            const mt = klass.cast(object.RClass).method_table;
+        while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
+            const mt = klass.cast(RClass).method_table;
             if (mt.isHeapObject()) {
                 if (mt.cast(hash.SymbolIdHash).get(id)) |mv| {
-                    const m = mv.cast(object.RMethod);
+                    const m = mv.cast(RMethod);
                     if (m.arity >= 0 and @as(usize, @intCast(m.arity)) != args.len) {
                         return error.WrongNumberOfArguments;
                     }
@@ -299,15 +303,15 @@ pub const Runtime = struct {
     }
 
     pub fn newString(self: *Runtime, bytes: []const u8) !Value {
-        return object.RString.init(&self.heap, bytes, self.cString);
+        return RString.init(&self.heap, bytes, self.cString);
     }
 
     pub fn dupString(self: *Runtime, src: Value) !Value {
-        return object.RString.initFrom(&self.heap, src, self.cString);
+        return RString.initFrom(&self.heap, src, self.cString);
     }
 
     pub fn newArray(self: *Runtime, cap: usize) !Value {
-        return object.RArray.init(&self.heap, cap, self.cArray);
+        return RArray.init(&self.heap, cap, self.cArray);
     }
 
     pub fn forEachRoot(self: *Runtime, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *Value) void) void {
@@ -390,7 +394,7 @@ test "define class when original wasn't a class" {
     const name = try rt.symbols.intern(mem, "Foo");
 
     // set Foo to 1
-    try rt.cObject.cast(object.RClass).constSet(&rt.heap, name, Value.fromInt(1));
+    try rt.cObject.cast(RClass).constSet(&rt.heap, name, Value.fromInt(1));
 
     const cls = rt.defineClass("Foo", rt.cObject);
     try testing.expectEqual(error.NotAClass, cls);
@@ -464,9 +468,9 @@ test "the bootstrap classes including the knot Class.class == Class" {
     };
 
     for (classes) |c| {
-        try testing.expectEqual(c.super, object.cast(object.RClass, c.class).super);
-        try testing.expectEqual(rt.cClass, object.cast(object.RClass, c.class).header.class);
-        try testing.expectEqualStrings(c.name, object.cast(object.RClass, c.class).class2name());
+        try testing.expectEqual(c.super, object.cast(RClass, c.class).super);
+        try testing.expectEqual(rt.cClass, object.cast(RClass, c.class).header.class);
+        try testing.expectEqualStrings(c.name, object.cast(RClass, c.class).class2name());
     }
 }
 
@@ -509,7 +513,7 @@ test "a class held only by its constant survives a collection with nothing execu
     // where a bare local is a pre-relocation address the walk never saw.
     const foo = rt.constGet(foo_name).?;
     try testing.expect(rt.gc.isLive(foo));
-    try testing.expectEqualStrings("Foo", object.cast(object.RClass, foo).class2name());
+    try testing.expectEqualStrings("Foo", object.cast(RClass, foo).class2name());
 
     // Unbind it and it goes: a constant is an ordinary strong reference, not a
     // permanent pin. This is the case a class *table* could not express — an entry
@@ -548,7 +552,7 @@ test "a core class outlives its own constant, because the class table roots it t
     // out is the part that would not survive a bogus answer: it dereferences the
     // class *and* the string hanging off it.
     try testing.expect(rt.gc.isLive(rt.cInteger));
-    try testing.expectEqualStrings("Integer", object.cast(object.RClass, rt.cInteger).class2name());
+    try testing.expectEqualStrings("Integer", object.cast(RClass, rt.cInteger).class2name());
 }
 
 test "the core class fields are roots in their own right, so relocation updates them" {
@@ -578,7 +582,7 @@ test "the core class fields are roots in their own right, so relocation updates 
     // on every fixnum and `RString.init` reads `cString` on every string literal,
     // so a stale field is a dangling class on the next arithmetic — not a leak.
     try testing.expectEqual(rt.cInteger, rt.classOf(Value.fromInt(1)));
-    try testing.expectEqualStrings("Integer", object.cast(object.RClass, rt.cInteger).class2name());
+    try testing.expectEqualStrings("Integer", object.cast(RClass, rt.cInteger).class2name());
 
     const str = try rt.newString("hello");
     try testing.expectEqual(rt.cString, rt.classOf(str));

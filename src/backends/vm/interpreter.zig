@@ -4,6 +4,9 @@ const Value = @import("../../value.zig").Value;
 const function_mod = @import("../../frontend/function.zig");
 const Function = function_mod.Function;
 const Globals = @import("../../globals.zig").Globals;
+const RString = @import("../../string.zig").RString;
+const ArrayBuffer = @import("../../array.zig").ArrayBuffer;
+const RISeq = @import("../../iseq.zig").RISeq;
 const object = @import("../../object.zig");
 const Gc = @import("../../gc.zig").Gc;
 const Runtime = @import("../../runtime.zig").Runtime;
@@ -92,7 +95,7 @@ pub const VM = struct {
     }
 
     pub fn eval(self: *VM, iseq_val: Value) Error!Value {
-        if (object.cast(object.RISeq, iseq_val).insn_len == 0) return error.EmptyISeq;
+        if (object.cast(RISeq, iseq_val).insn_len == 0) return error.EmptyISeq;
 
         const outermost = self.frame == null;
 
@@ -122,7 +125,7 @@ pub const VM = struct {
         // same way, with a panic on `iseq != cast(frame.iseq)` after the dispatch, and it
         // never fires. It stays because the next thing to land there is a Ruby method
         // body, which allocates by definition.
-        var iseq = object.cast(object.RISeq, iseq_val);
+        var iseq = object.cast(RISeq, iseq_val);
         var words = iseq.insns();
         var consts = iseq.constSlice();
         var lits = iseq.literalSlice();
@@ -184,7 +187,7 @@ pub const VM = struct {
                 // into a `Value` before the call, and `dupString` roots it before it
                 // allocates — which it has to, since the memcpy source is a heap cell.
                 regs[x.dst] = try self.rt.dupString(lits[x.lit]);
-                iseq = object.cast(object.RISeq, frame.iseq);
+                iseq = object.cast(RISeq, frame.iseq);
                 words = iseq.insns();
                 consts = iseq.constSlice();
                 lits = iseq.literalSlice();
@@ -219,7 +222,7 @@ pub const VM = struct {
                 // `syms[x.sym]` is a `SymbolId` — a plain integer copy, so unlike the
                 // literal above it cannot be invalidated by what `dispatch` does.
                 regs[lir.ret] = try self.rt.dispatch(syms[x.sym], regs[0], regs[1..x.argc]);
-                iseq = object.cast(object.RISeq, frame.iseq);
+                iseq = object.cast(RISeq, frame.iseq);
                 words = iseq.insns();
                 consts = iseq.constSlice();
                 lits = iseq.literalSlice();
@@ -288,7 +291,7 @@ const ControlFrame = struct {
 };
 
 /// One `u64` per instruction. The pools those words index into live in the
-/// `object.RISeq` cell they are encoded next to.
+/// `RISeq` cell they are encoded next to.
 ///
 /// The LIR is a tagged union holding slices and pointers — fine for a compiler to
 /// walk, useless as an execution format: the interpreter would chase a pointer to
@@ -579,7 +582,7 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
 }
 
 /// Lower `func` and every function nested in it, and encode the result as an
-/// `object.RISeq`. Returns the sequence as a `Value`; the caller must root it before
+/// `RISeq`. Returns the sequence as a `Value`; the caller must root it before
 /// its next allocation (`eval` does that by putting it in a control frame).
 ///
 /// `mem` is scratch only — the pools and the word list. Every heap cell is allocated in
@@ -596,11 +599,11 @@ pub fn encode(mem: std.mem.Allocator, rt: *Runtime, func: *Function) !Value {
     const children_ref = scope.holdRef(if (func.children.len == 0)
         Value.absent
     else
-        try object.ArrayBuffer.init(&rt.heap, func.children.len));
+        try ArrayBuffer.init(&rt.heap, func.children.len));
     for (func.children) |child| {
         const child_iseq = try encode(mem, rt, child);
         // `.get()` re-derives the buffer, which the recursion above may have moved.
-        children_ref.get().cast(object.ArrayBuffer).push(&rt.heap, child_iseq);
+        children_ref.get().cast(ArrayBuffer).push(&rt.heap, child_iseq);
     }
 
     const insns = try lir.compile(mem, func);
@@ -620,9 +623,9 @@ pub fn encode(mem: std.mem.Allocator, rt: *Runtime, func: *Function) !Value {
     const consts_ref = scope.holdRef(if (pools.consts.items.len == 0)
         Value.absent
     else
-        try object.ArrayBuffer.init(&rt.heap, pools.consts.items.len));
+        try ArrayBuffer.init(&rt.heap, pools.consts.items.len));
     for (pools.consts.items) |k| {
-        consts_ref.get().cast(object.ArrayBuffer).push(&rt.heap, k);
+        consts_ref.get().cast(ArrayBuffer).push(&rt.heap, k);
     }
 
     // Each literal becomes an `RString` only once there is a rooted buffer to put it in,
@@ -630,13 +633,13 @@ pub fn encode(mem: std.mem.Allocator, rt: *Runtime, func: *Function) !Value {
     const literals_ref = scope.holdRef(if (pools.literals.items.len == 0)
         Value.absent
     else
-        try object.ArrayBuffer.init(&rt.heap, pools.literals.items.len));
+        try ArrayBuffer.init(&rt.heap, pools.literals.items.len));
     for (pools.literals.items) |bytes| {
         const str = try rt.newString(bytes);
-        literals_ref.get().cast(object.ArrayBuffer).push(&rt.heap, str);
+        literals_ref.get().cast(ArrayBuffer).push(&rt.heap, str);
     }
 
-    return object.RISeq.init(
+    return RISeq.init(
         &rt.heap,
         try rt.intern(func.getName()),
         words.items,
@@ -653,7 +656,7 @@ pub fn encode(mem: std.mem.Allocator, rt: *Runtime, func: *Function) !Value {
 /// second copy of the formatter. `func` supplies `define_method`'s target: the ISeq
 /// stores a child *index*, and the LIR wants the `*Function`, so the two trees are
 /// walked in step.
-fn toLir(rt: *Runtime, iseq: *object.RISeq, func: *Function, word: u64) !lir.LirInsn {
+fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
     return switch (try decode(word)) {
         .mov => |x| .{ .mov = .{ .dst = x.dst, .src = x.src } },
         .load => |x| .{ .load = .{ .dst = x.dst, .slot = x.slot } },
@@ -679,7 +682,7 @@ fn toLir(rt: *Runtime, iseq: *object.RISeq, func: *Function, word: u64) !lir.Lir
     };
 }
 
-fn constAt(iseq: *object.RISeq, k: u16) !Value {
+fn constAt(iseq: *RISeq, k: u16) !Value {
     const pool = iseq.constSlice();
     if (k >= pool.len) return error.ConstIndexOutOfRange;
     return pool[k];
@@ -687,13 +690,13 @@ fn constAt(iseq: *object.RISeq, k: u16) !Value {
 
 /// The literal's bytes, read out of the `RString` the pool holds. Borrowed, and only
 /// valid until the next allocation — fine for `dumpISeq`, which formats and discards.
-fn literalAt(iseq: *object.RISeq, i: u16) ![]const u8 {
+fn literalAt(iseq: *RISeq, i: u16) ![]const u8 {
     const pool = iseq.literalSlice();
     if (i >= pool.len) return error.StringIndexOutOfRange;
-    return pool[i].cast(object.RString).slice();
+    return pool[i].cast(RString).slice();
 }
 
-fn symbolAt(rt: *Runtime, iseq: *object.RISeq, i: u16) ![]const u8 {
+fn symbolAt(rt: *Runtime, iseq: *RISeq, i: u16) ![]const u8 {
     const pool = iseq.symbolIds();
     if (i >= pool.len) return error.StringIndexOutOfRange;
     return rt.symbols.nameOf(pool[i]);
@@ -740,7 +743,7 @@ fn dumpISeq(mem: std.mem.Allocator, rt: *Runtime, iseq_val: Value, func: *Functi
     // One handle per level of nesting, the same bound `encode` has.
     const scope = rt.heap.scope();
     defer scope.release();
-    const held = scope.hold(object.RISeq, iseq_val);
+    const held = scope.hold(RISeq, iseq_val);
 
     const insns = try mem.alloc(lir.LirInsn, held.ptr().insn_len);
     defer mem.free(insns);
@@ -783,23 +786,23 @@ fn handEncode(
     const k = scope.holdRef(if (consts.len == 0)
         Value.absent
     else
-        try object.ArrayBuffer.init(&rt.heap, consts.len));
-    for (consts) |c| k.get().cast(object.ArrayBuffer).push(&rt.heap, c);
+        try ArrayBuffer.init(&rt.heap, consts.len));
+    for (consts) |c| k.get().cast(ArrayBuffer).push(&rt.heap, c);
 
     const l = scope.holdRef(if (literals.len == 0)
         Value.absent
     else
-        try object.ArrayBuffer.init(&rt.heap, literals.len));
+        try ArrayBuffer.init(&rt.heap, literals.len));
     for (literals) |bytes| {
         const str = try rt.newString(bytes);
-        l.get().cast(object.ArrayBuffer).push(&rt.heap, str);
+        l.get().cast(ArrayBuffer).push(&rt.heap, str);
     }
 
     var ids: std.ArrayList(SymbolId) = .empty;
     defer ids.deinit(rt.mem);
     for (names) |n| try ids.append(rt.mem, try rt.intern(n));
 
-    return object.RISeq.init(
+    return RISeq.init(
         &rt.heap,
         try rt.intern(name),
         words,
@@ -979,7 +982,7 @@ test "the pools dedup" {
 
     const scope = vm.rt.heap.scope();
     defer scope.release();
-    const iseq = scope.hold(object.RISeq, try encode(mem, vm.rt, cfg));
+    const iseq = scope.hold(RISeq, try encode(mem, vm.rt, cfg));
 
     // More instructions than pool entries, which is the property being tested — the
     // tables are not just short, they are short *because* of the dedup.
@@ -1070,7 +1073,7 @@ test "one word per instruction, so a lir target is already a word index" {
 
     const scope = vm.rt.heap.scope();
     defer scope.release();
-    const iseq = scope.hold(object.RISeq, try encode(mem, vm.rt, cfg));
+    const iseq = scope.hold(RISeq, try encode(mem, vm.rt, cfg));
 
     try testing.expectEqual(insns.len, iseq.ptr().insn_len);
 
@@ -1248,7 +1251,7 @@ test "eval allocates a string" {
 
     const result = try vm.eval(try encode(mem, vm.rt, cfg));
     try testing.expect(result.isHeapObject());
-    try testing.expectEqualStrings("hello", object.cast(object.RString, result).slice());
+    try testing.expectEqualStrings("hello", object.cast(RString, result).slice());
 }
 
 /// Two `new_string`s from the same literal, and nothing else:
@@ -1304,7 +1307,7 @@ test "the executing frame is the only thing rooting its ISeq" {
     const iseq = try handEncode(vm.rt, "unrooted", &insns, &.{}, &.{"survivor"}, &.{});
     const result = try vm.eval(iseq);
 
-    try testing.expectEqualStrings("survivor", object.cast(object.RString, result).slice());
+    try testing.expectEqualStrings("survivor", object.cast(RString, result).slice());
 }
 
 test "new_string hands out a copy, not the literal in the ISeq's own pool" {
@@ -1327,7 +1330,7 @@ test "new_string hands out a copy, not the literal in the ISeq's own pool" {
     // where the program left them.
     const first = vm.regs[1];
     const second = vm.regs[2];
-    const pooled = object.cast(object.RISeq, iseq.get()).literalSlice()[0];
+    const pooled = object.cast(RISeq, iseq.get()).literalSlice()[0];
 
     // A Ruby string literal evaluates to a fresh mutable String every time control
     // reaches it, so all three of these are distinct objects with equal bytes. Handing
@@ -1337,7 +1340,7 @@ test "new_string hands out a copy, not the literal in the ISeq's own pool" {
     try testing.expect(first.raw() != pooled.raw());
     try testing.expect(second.raw() != pooled.raw());
     for ([_]Value{ first, second, pooled }) |v| {
-        try testing.expectEqualStrings("hello", object.cast(object.RString, v).slice());
+        try testing.expectEqualStrings("hello", object.cast(RString, v).slice());
     }
 
     // And a copy carries the class, so the dup is a String rather than a classless cell.
@@ -1585,7 +1588,7 @@ test "a register-only survivor crosses a relocating collection at every allocati
     const scope = vm.rt.heap.scope();
     defer scope.release();
     const iseq = scope.holdRef(try fixture.build(vm.rt));
-    const before = object.cast(object.RISeq, iseq.get());
+    const before = object.cast(RISeq, iseq.get());
 
     const result = try vm.eval(iseq.get());
 
@@ -1594,7 +1597,7 @@ test "a register-only survivor crosses a relocating collection at every allocati
     // after every allocating prong. Asserting it actually moved keeps that from being
     // proved vacuously: with a non-relocating heap the reload could be missing entirely
     // and every claim below would still hold.
-    try testing.expect(before != object.cast(object.RISeq, iseq.get()));
+    try testing.expect(before != object.cast(RISeq, iseq.get()));
 
     // The survivor is named by nothing but `VM.forEachRoot`'s two walks — r4 between
     // the calls, and the value stack across them. Under compaction that is a stronger
@@ -1604,6 +1607,6 @@ test "a register-only survivor crosses a relocating collection at every allocati
     // freed, poisoned cell here.
     try testing.expectEqualStrings(
         fixtures.AllocLoop.survivor,
-        object.cast(object.RString, result).slice(),
+        object.cast(RString, result).slice(),
     );
 }

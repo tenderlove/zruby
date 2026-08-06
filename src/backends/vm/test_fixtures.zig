@@ -17,7 +17,8 @@
 
 const std = @import("std");
 const Value = @import("../../value.zig").Value;
-const object = @import("../../object.zig");
+const ArrayBuffer = @import("../../array.zig").ArrayBuffer;
+const RISeq = @import("../../iseq.zig").RISeq;
 const Runtime = @import("../../runtime.zig").Runtime;
 const SymbolId = @import("../../symbol.zig").SymbolId;
 const interpreter = @import("interpreter.zig");
@@ -117,13 +118,13 @@ pub const AllocLoop = struct {
         const scope = rt.heap.scope();
         defer scope.release();
 
-        const consts = scope.holdRef(try object.ArrayBuffer.init(&rt.heap, self.consts.len));
-        for (self.consts) |k| consts.get().cast(object.ArrayBuffer).push(&rt.heap, k);
+        const consts = scope.holdRef(try ArrayBuffer.init(&rt.heap, self.consts.len));
+        for (self.consts) |k| consts.get().cast(ArrayBuffer).push(&rt.heap, k);
 
-        const lits = scope.holdRef(try object.ArrayBuffer.init(&rt.heap, self.literals.len));
+        const lits = scope.holdRef(try ArrayBuffer.init(&rt.heap, self.literals.len));
         for (self.literals) |bytes| {
             const str = try rt.newString(bytes);
-            lits.get().cast(object.ArrayBuffer).push(&rt.heap, str);
+            lits.get().cast(ArrayBuffer).push(&rt.heap, str);
         }
 
         // On the Zig stack, so immovable — which is what `RISeq.init` requires of a
@@ -131,7 +132,7 @@ pub const AllocLoop = struct {
         var ids: [self.symbols.len]SymbolId = undefined;
         for (self.symbols, &ids) |name, *slot| slot.* = try rt.intern(name);
 
-        return object.RISeq.init(
+        return RISeq.init(
             &rt.heap,
             try rt.intern("alloc_loop"),
             &self.insns,

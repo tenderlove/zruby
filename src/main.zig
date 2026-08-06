@@ -12,6 +12,9 @@ const Scope = @import("frontend/scope.zig").Scope;
 const Allocator = std.mem.Allocator;
 const clap = @import("clap");
 const vm_interp = @import("backends/vm/interpreter.zig");
+const RString = @import("string.zig").RString;
+const RClass = @import("class.zig").RClass;
+const RArray = @import("array.zig").RArray;
 const object = @import("object.zig");
 const Value = @import("value.zig").Value;
 const build_options = @import("build_options");
@@ -275,15 +278,15 @@ fn showValue(w: *std.Io.Writer, value: Value) !void {
 
     if (value.isHeapObject()) {
         switch (object.headerOf(value).bits.layout) {
-            .string => return w.print("\"{s}\"", .{object.cast(object.RString, value).slice()}),
+            .string => return w.print("\"{s}\"", .{object.cast(RString, value).slice()}),
             // A class prints as its name, which is what `Class#to_s` does. Anonymous
             // classes (`Class.new`) have no name yet and nothing creates one.
-            //.class => return w.writeAll(object.cast(object.RClass, value).name),
+            //.class => return w.writeAll(object.cast(RClass, value).name),
             .class => return w.writeAll("CLASS FIXME"),
             .module => return w.writeAll("MODULE FIXME"),
             .array => {
                 try w.writeAll("[");
-                for (object.cast(object.RArray, value).slice(), 0..) |elem, i| {
+                for (object.cast(RArray, value).slice(), 0..) |elem, i| {
                     if (i > 0) try w.writeAll(", ");
                     try showValue(w, elem);
                 }

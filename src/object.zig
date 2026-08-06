@@ -8,12 +8,14 @@ const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const Error = runtime.Error;
 
-pub const RString = @import("string.zig").RString;
-pub const RClass = class.RClass;
-pub const RArray = @import("array.zig").RArray;
-pub const ArrayBuffer = @import("array.zig").ArrayBuffer;
-pub const RMethod = @import("method.zig").RMethod;
-pub const RISeq = @import("iseq.zig").RISeq;
+// For the switches below only, and deliberately not re-exported: callers reach each
+// type through its own file, the way `hash.RHash` already does.
+const RString = @import("string.zig").RString;
+const RClass = class.RClass;
+const RArray = @import("array.zig").RArray;
+const ArrayBuffer = @import("array.zig").ArrayBuffer;
+const RMethod = @import("method.zig").RMethod;
+const RISeq = @import("iseq.zig").RISeq;
 
 pub const Layout = enum(u8) {
     string,

@@ -13,6 +13,9 @@
 //! no stack.
 
 const std = @import("std");
+const RString = @import("../string.zig").RString;
+const RClass = @import("../class.zig").RClass;
+const RArray = @import("../array.zig").RArray;
 const object = @import("../object.zig");
 const Value = @import("../value.zig").Value;
 const Heap = @import("../heap.zig").Heap;
@@ -42,7 +45,7 @@ test "MMTk collects at allocation, reclaiming garbage without a forced GC" {
     // Classless cells (`Value.absent`): the class table is the VM's, and nothing MMTk
     // does with a cell — sizing it, tracing it, sweeping it — reads one.
     // One object we keep reachable for the whole run...
-    const keep = try object.RString.init(&heap,"survivor", Value.absent);
+    const keep = try RString.init(&heap,"survivor", Value.absent);
 
     // ...published as the sole root *before* allocating, so collections that
     // fire *during* the loop below keep it alive.
@@ -58,11 +61,11 @@ test "MMTk collects at allocation, reclaiming garbage without a forced GC" {
     // completes at all is the proof that the native trigger ran and reclaimed the
     // garbage.
     const filler = "unreachable filler object";
-    const cell = object.RString.cellSize(filler.len);
+    const cell = RString.cellSize(filler.len);
     const count = (mmtk.heap_size / cell) * 4; // ~4x the heap, in garbage
     var i: usize = 0;
     while (i < count) : (i += 1) {
-        _ = try object.RString.init(&heap,filler, Value.absent);
+        _ = try RString.init(&heap,filler, Value.absent);
     }
 
     // The live set stayed bounded — garbage was reclaimed, not accumulated...
@@ -71,7 +74,7 @@ test "MMTk collects at allocation, reclaiming garbage without a forced GC" {
     // not the `keep` local: SemiSpace copies survivors, so what the collector
     // updated is the root *slot* it was handed. `keep` is a private copy naming a
     // from-space cell that has been abandoned — dereferencing it faults.
-    try std.testing.expectEqualStrings("survivor", object.cast(object.RString, env[0]).slice());
+    try std.testing.expectEqualStrings("survivor", object.cast(RString, env[0]).slice());
 }
 
 test "an old object's reference to a young object survives a nursery collection" {
@@ -93,7 +96,7 @@ test "an old object's reference to a young object survives a nursery collection"
 
     // Capacity 1: the single element slot written below is the entire point, and spare
     // capacity would just be buffer padding nothing traces.
-    env[0] = try object.RArray.init(&heap, 1, Value.absent);
+    env[0] = try RArray.init(&heap, 1, Value.absent);
 
     // Promote the array and its buffer out of the nursery, so the store below is
     // genuinely old->young rather than a nursery-internal edge a nursery collection
@@ -107,25 +110,25 @@ test "an old object's reference to a young object survives a nursery collection"
     // through `Heap.writeRef`. A nursery collection traces the nursery and the
     // remembered set and nothing else, so this edge is reachable *only* via the barrier
     // that `push` just ran.
-    const young = try object.RString.init(&heap, "young", Value.absent);
-    object.cast(object.RArray, env[0]).push(&heap, young);
+    const young = try RString.init(&heap, "young", Value.absent);
+    object.cast(RArray, env[0]).push(&heap, young);
 
     // Churn several heaps' worth of garbage to drive nursery collections. `young` is now
     // the one thing in the nursery that has to survive them, and the only reason it can
     // is the remembered set.
     const filler = "unreachable filler object";
-    const count = (mmtk.heap_size / object.RString.cellSize(filler.len)) * 4;
+    const count = (mmtk.heap_size / RString.cellSize(filler.len)) * 4;
     var i: usize = 0;
     while (i < count) : (i += 1) {
-        _ = try object.RString.init(&heap, filler, Value.absent);
+        _ = try RString.init(&heap, filler, Value.absent);
     }
 
     // Read the element back through the container rather than through the `young`
     // local — the same discipline as the tests above, for the same reason. What the
     // collector repointed when it promoted the string is the buffer slot `push` wrote,
     // which is precisely the slot the barrier made visible.
-    const elem = object.cast(object.RArray, env[0]).slice()[0];
-    try std.testing.expectEqualStrings("young", object.cast(object.RString, elem).slice());
+    const elem = object.cast(RArray, env[0]).slice()[0];
+    try std.testing.expectEqualStrings("young", object.cast(RString, elem).slice());
     // And it did move, so the assertion above read a repointed slot rather than passing
     // on memory that merely happened to sit undisturbed.
     try std.testing.expect(elem.raw() != young.raw());
@@ -148,7 +151,7 @@ test "a handle keeps an otherwise-unreachable object alive across alloc-time GCs
     // An object reachable from NO frame root — only from the handle stack. This is
     // exactly `RArray.init`'s situation: a freshly-allocated cell held while a
     // second allocation (which may collect) runs.
-    const pinned = try object.RString.init(&heap, kept, Value.absent);
+    const pinned = try RString.init(&heap, kept, Value.absent);
     const scope = heap.scope();
     defer scope.release();
     const held = scope.holdRef(pinned);
@@ -166,11 +169,11 @@ test "a handle keeps an otherwise-unreachable object alive across alloc-time GCs
     // not scanned, `pinned` would not be copied out of from-space, and the next
     // cycle would hand that region straight to this garbage — clobbering the bytes
     // checked below.
-    const cell = object.RString.cellSize(filler.len);
+    const cell = RString.cellSize(filler.len);
     const count = (mmtk.heap_size / cell) * 4;
     var i: usize = 0;
     while (i < count) : (i += 1) {
-        _ = try object.RString.init(&heap, filler, Value.absent);
+        _ = try RString.init(&heap, filler, Value.absent);
     }
 
     // Survived only because `prizm_scan_roots` walks the handle stack. Remove that
@@ -182,7 +185,7 @@ test "a handle keeps an otherwise-unreachable object alive across alloc-time GCs
     // copying plan both keeps the object alive and repoints the handle at where it
     // moved to. The `pinned` local beside it is the control: same value at the
     // start, dangling now, and nothing in the system could have fixed it.
-    try std.testing.expectEqualStrings(kept, object.cast(object.RString, held.get()).slice());
+    try std.testing.expectEqualStrings(kept, object.cast(RString, held.get()).slice());
     try std.testing.expect(held.get().raw() != pinned.raw());
 }
 
@@ -194,7 +197,7 @@ test "the VM's registered roots keep a live register value across alloc-time GCs
     // alloc-time trigger fires repeatedly *inside* `eval` — the moment the mutator's
     // roots have to be discoverable, and the reason the registration spans an extent
     // rather than happening at some point of the VM's own choosing.
-    const iters = (mmtk.heap_size / object.RString.cellSize(filler.len)) * 4;
+    const iters = (mmtk.heap_size / RString.cellSize(filler.len)) * 4;
 
     var fixture = fixtures.AllocLoop.init(@intCast(iters), filler);
 
@@ -212,7 +215,7 @@ test "the VM's registered roots keep a live register value across alloc-time GCs
     // the string mid-loop, and hands its cell to a filler, clobbering the bytes checked
     // here.
     const survivor = fixtures.AllocLoop.survivor;
-    try std.testing.expectEqualStrings(survivor, object.cast(object.RString, result).slice());
+    try std.testing.expectEqualStrings(survivor, object.cast(RString, result).slice());
 }
 
 test "the VM's permanent roots keep the bootstrap classes alive across alloc-time GCs" {
@@ -233,11 +236,11 @@ test "the VM's permanent roots keep the bootstrap classes alive across alloc-tim
     // the clobber immediate and the test independent of the plan. Derived from the
     // two sizes rather than written as a literal so that growing `RClass` re-derives
     // the fit instead of silently losing it.
-    const filler_len = @sizeOf(object.RClass) - @sizeOf(object.RString);
-    comptime std.debug.assert(object.RString.cellSize(filler_len) == @sizeOf(object.RClass));
+    const filler_len = @sizeOf(RClass) - @sizeOf(RString);
+    comptime std.debug.assert(RString.cellSize(filler_len) == @sizeOf(RClass));
     var filler: [filler_len]u8 = undefined;
     @memset(&filler, 'x');
-    const count = (mmtk.heap_size / @sizeOf(object.RClass)) * 4; // ~4x the heap, in garbage
+    const count = (mmtk.heap_size / @sizeOf(RClass)) * 4; // ~4x the heap, in garbage
     var i: usize = 0;
     while (i < count) : (i += 1) {
         _ = try vm.rt.newString(&filler);
@@ -246,11 +249,11 @@ test "the VM's permanent roots keep the bootstrap classes alive across alloc-tim
     // The cells are intact...
     try std.testing.expectEqualStrings(
         "Class",
-        object.cast(object.RClass, vm.rt.cClass).class2name(),
+        object.cast(RClass, vm.rt.cClass).class2name(),
     );
     try std.testing.expectEqualStrings(
         "String",
-        object.cast(object.RClass, vm.rt.cString).class2name(),
+        object.cast(RClass, vm.rt.cString).class2name(),
     );
     // ...and still a coherent graph rather than merely unrecycled memory: the class of
     // a class is `Class`, and `String`'s superclass is `Object`. Those are references
@@ -258,7 +261,7 @@ test "the VM's permanent roots keep the bootstrap classes alive across alloc-tim
     try std.testing.expectEqual(vm.rt.cClass, vm.rt.classOf(vm.rt.cInteger));
     try std.testing.expectEqual(
         vm.rt.cObject,
-        object.cast(object.RClass, vm.rt.cString).super,
+        object.cast(RClass, vm.rt.cString).super,
     );
 
     // And the constants still name them, which the `classes` walk alone would not have
