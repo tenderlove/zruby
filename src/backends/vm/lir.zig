@@ -68,6 +68,7 @@ pub const LirInsn = union(enum) {
 
     load_const: struct { dst: Reg, val: Value },
     new_string: struct { dst: Reg, val: []const u8 },
+    get_constant: struct { dst: Reg, cref: Reg, name: []const u8 },
     tst: struct { dst: Reg, src: Reg },
     define_method: struct { name: []const u8, func: *Function },
 
@@ -220,6 +221,11 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval) ![
                 .loadstr => |x| try out.append(mem, .{ .new_string = .{
                     .dst = regOf(intervals, insn),
                     .val = x.val,
+                } }),
+                .get_constant => |x| try out.append(mem, .{ .get_constant = .{
+                    .dst = regOf(intervals, insn),
+                    .cref = regOf(intervals, x.cref),
+                    .name = x.name,
                 } }),
                 .tst => |x| try out.append(mem, .{ .tst = .{
                     .dst = regOf(intervals, insn),
@@ -683,6 +689,7 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
         .store => "store",
         .load_const => "const",
         .new_string => "string",
+        .get_constant => "getconst",
         .tst => "tst",
         .define_method => "def",
         .call => "call",
@@ -717,6 +724,12 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
         .new_string => |x| {
             try writeReg(x.dst, w);
             try w.print(", \"{s}\"", .{x.val});
+        },
+        .get_constant => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", ", .{});
+            try writeReg(x.cref, w);
+            try w.print(", %{s}", .{x.name});
         },
         .tst => |x| {
             try writeReg(x.dst, w);

@@ -39,6 +39,7 @@ pub const Compiler = struct {
         const opnd = switch (node.*.type) {
             c.PM_BEGIN_NODE => try cc.compileBeginNode(scope, @ptrCast(node)),
             c.PM_BREAK_NODE => try cc.compileBreakNode(scope, @ptrCast(node)),
+            c.PM_CONSTANT_READ_NODE => try cc.compileConstantReadNode(scope, @ptrCast(node)),
             c.PM_NEXT_NODE => try cc.compileNextNode(scope, @ptrCast(node)),
             c.PM_DEF_NODE => try cc.compileDefNode(scope, @ptrCast(node)),
             c.PM_CALL_NODE => try cc.compileCallNode(scope, @ptrCast(node)),
@@ -150,12 +151,14 @@ pub const Compiler = struct {
             null;
 
         const ast_node = node.*.ast_node;
-        const scope_name = switch (c.PM_NODE_TYPE(ast_node)) {
-            c.PM_PROGRAM_NODE => "main",
+        const ScopeKind = enum { top, method };
+
+        const info: struct { name: []const u8, kind: ScopeKind } = switch (c.PM_NODE_TYPE(ast_node)) {
+            c.PM_PROGRAM_NODE => .{ .name = "main", .kind = .top },
             c.PM_DEF_NODE => blk: {
                 const cast: *const c.pm_def_node_t = @ptrCast(ast_node);
                 const name = try cc.globals.getString(cc.stringFromId(cast.*.name));
-                break :blk name;
+                break :blk .{ .name = name, .kind = .method };
             },
             else => {
                 std.debug.print("can't get name for {s}\n", .{c.pm_node_type_to_str(ast_node.*.type)});
@@ -163,12 +166,27 @@ pub const Compiler = struct {
             },
         };
 
-        const scope = try Scope.init(cc.allocator, cc.scope_ids, scope_name, parent);
+        const scope = try Scope.init(cc.allocator, cc.scope_ids, info.name, parent);
         try scope.sealBlock(scope.currentBlock());
         cc.scope_ids += 1;
 
         // Every scope gets a "self" as a parameter
         try scope.writeVariable("self", scope.currentBlock(), try scope.pushGetParam(0));
+
+        // Top-level receives its cref as parameter 1, because a top-level cref genuinely
+        // varies per invocation — `load(path, wrap: true)` wraps the program in an
+        // anonymous module. A method's is lexical and captured at `def` time, so it will
+        // ride on the `RMethod` and its parameter 1 stays the first real argument.
+        //
+        // Named `%cref` rather than `cref` because this shares the namespace with Ruby
+        // locals: `self` gets away with a bare name only because Ruby reserves the word.
+        const param_base: usize = switch (info.kind) {
+            .top => blk: {
+                try scope.writeVariable("%cref", scope.currentBlock(), try scope.pushGetParam(1));
+                break :blk 2;
+            },
+            .method => 1,
+        };
 
         if (parameters_node) |params| {
             requireds_list = &params.*.requireds;
@@ -184,7 +202,7 @@ pub const Compiler = struct {
                     const p: *const c.pm_required_parameter_node_t = @ptrCast(param);
 
                     const name = try cc.dedupString(cc.stringFromId(p.*.name));
-                    const value = try scope.pushGetParam(i + 1); // 0 is self
+                    const value = try scope.pushGetParam(i + param_base);
                     try scope.writeVariable(name, scope.currentBlock(), value);
                 }
             }
@@ -377,6 +395,12 @@ pub const Compiler = struct {
 
         // Sentinel — callers who happen to use this value are on a dead path.
         return val;
+    }
+
+    fn compileConstantReadNode(cc: *Compiler, scope: *Scope, node: *const c.pm_constant_read_node_t) !*Insn {
+        const cref = try scope.readVariable(try cc.dedupString("%cref"), scope.currentBlock());
+        const constant_name = try cc.globals.getString(cc.stringFromId(node.*.name));
+        return try scope.pushGetConstant(cref, constant_name);
     }
 
     fn compileNextNode(cc: *Compiler, scope: *Scope, node: *const c.pm_next_node_t) !*Insn {

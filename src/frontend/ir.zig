@@ -12,6 +12,7 @@ pub const InstructionName = enum {
     cond,
     jump,
     leave,
+    get_constant,
     loadi,
     loadstr,
     loadnil,
@@ -74,6 +75,11 @@ pub const Instruction = union(InstructionName) {
         in: *Insn,
     },
 
+    get_constant: struct {
+        cref: *Insn,
+        name: []const u8,
+    },
+
     loadi: struct {
         val: u64,
     },
@@ -104,6 +110,7 @@ pub const Instruction = union(InstructionName) {
             .tst => |x| .{ .head = x.in },
             .phi => |x| .{ .rest = x.params.items },
             .define_method => |x| .{ .head = x.recv },
+            .get_constant => |x| .{ .head = x.cref },
             .getparam,
             .jump,
             .loadi,
@@ -194,7 +201,7 @@ pub const InstructionListNode = struct {
     pub fn isCritical(self: InstructionListNode) bool {
         return switch (self.data) {
             .call, .define_method, .jump, .cond, .leave => true,
-            .loadi, .loadstr, .loadnil, .loadtrue, .loadfalse, .getparam, .phi, .tst => false,
+            .get_constant, .loadi, .loadstr, .loadnil, .loadtrue, .loadfalse, .getparam, .phi, .tst => false,
         };
     }
 };

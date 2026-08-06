@@ -22,6 +22,7 @@ pub const VM = struct {
         EmptyISeq,
         StackOverflow,
         OutOfMemory,
+        NameError,
     };
 
     /// Size of the value stack, in `Value`s. One allocation for the whole VM: a frame
@@ -195,6 +196,13 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm opOf(words[pc]);
             },
+            .get_constant => {
+                // FIXME: Needs to read the CREF
+                const x: GetConstant = @bitCast(words[pc]);
+                regs[x.dst] = self.rt.constGet(syms[x.sym]) orelse return error.NameError;
+                pc += 1;
+                continue :vm opOf(words[pc]);
+            },
             .push2 => {
                 const x: Pair = @bitCast(words[pc]);
                 if (sp + 2 > self.stack.len) return error.StackOverflow;
@@ -320,6 +328,7 @@ pub const Op = enum(u8) {
     store,
     load_const,
     new_string,
+    get_constant,
     tst,
     define_method,
     call,
@@ -359,6 +368,7 @@ pub const Store = packed struct(u64) { op: Op, src: u8, slot: u16, _pad: u32 = 0
 pub const Const = packed struct(u64) { op: Op, dst: u8, k: u16, _pad: u32 = 0 };
 /// `lit` indexes the ISeq's literal pool — an `RString` to copy, not bytes to intern.
 pub const Str = packed struct(u64) { op: Op, dst: u8, lit: u16, _pad: u32 = 0 };
+pub const GetConstant = packed struct(u64) { op: Op, dst: u8, cref: u8, sym: u16, _pad: u24 = 0 };
 /// `sym`, here and in `Call`, indexes the ISeq's symbol pool: a method name is an id,
 /// resolved once at encode time rather than looked up per call.
 pub const Def = packed struct(u64) { op: Op, _pad0: u8 = 0, sym: u16, child: u16, _pad: u16 = 0 };
@@ -375,6 +385,7 @@ pub const Encoded = union(Op) {
     store: Store,
     load_const: Const,
     new_string: Str,
+    get_constant: GetConstant,
     tst: Mov,
     define_method: Def,
     call: Call,
@@ -400,6 +411,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .store => .{ .store = @bitCast(word) },
         .load_const => .{ .load_const = @bitCast(word) },
         .new_string => .{ .new_string = @bitCast(word) },
+        .get_constant => .{ .get_constant = @bitCast(word) },
         .tst => .{ .tst = @bitCast(word) },
         .define_method => .{ .define_method = @bitCast(word) },
         .call => .{ .call = @bitCast(word) },
@@ -545,6 +557,12 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
             .dst = try p.reg(x.dst),
             .lit = try p.literalIndex(x.val),
         }),
+        .get_constant => |x| @bitCast(GetConstant{
+            .op = .get_constant,
+            .dst = try p.reg(x.dst),
+            .cref = try p.reg(x.cref),
+            .sym = try p.symbolIndex(x.name),
+        }),
         .define_method => |x| @bitCast(Def{
             .op = .define_method,
             .sym = try p.symbolIndex(x.name),
@@ -663,6 +681,11 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
         .store => |x| .{ .store = .{ .slot = x.slot, .src = x.src } },
         .load_const => |x| .{ .load_const = .{ .dst = x.dst, .val = try constAt(iseq, x.k) } },
         .new_string => |x| .{ .new_string = .{ .dst = x.dst, .val = try literalAt(iseq, x.lit) } },
+        .get_constant => |x| .{ .get_constant = .{
+            .dst = x.dst,
+            .cref = x.cref,
+            .name = try symbolAt(rt, iseq, x.sym),
+        } },
         .tst => |x| .{ .tst = .{ .dst = x.dst, .src = x.src } },
         .define_method => |x| .{ .define_method = .{
             .name = try symbolAt(rt, iseq, x.sym),
@@ -859,6 +882,12 @@ test "every opcode round-trips its own fields" {
             .want = .{ .call = .{ .op = .call, .argc = 2, .sym = 0, .cache = 0 } },
         },
         .{
+            // Symbol 1: shares the name pool with `"puts"` above, so this case has to
+            // stay *after* it or that one's hardcoded 0 moves.
+            .insn = .{ .get_constant = .{ .dst = 7, .cref = 2, .name = "Object" } },
+            .want = .{ .get_constant = .{ .op = .get_constant, .dst = 7, .cref = 2, .sym = 1 } },
+        },
+        .{
             .insn = .{ .push2 = .{ .a = 0, .b = 1 } },
             .want = .{ .push2 = .{ .op = .push2, .a = 0, .b = 1 } },
         },
@@ -922,13 +951,13 @@ test "the widest layout occupies the bits it claims to" {
     // only raw bits can see. `brif` because it is the widest: three operands and a
     // pad, so a field at the wrong offset moves a value somewhere visible here.
     //
-    //   falsy 22 ─┐    truthy 11 ─┐   cond 3 ─┐  ┌─ op .brif = 13
-    const want: u64 = 0x0000_0016_000b_030d;
+    //   falsy 22 ─┐    truthy 11 ─┐   cond 3 ─┐  ┌─ op .brif = 14
+    const want: u64 = 0x0000_0016_000b_030e;
     const word = try encodeInsn(&pools, .{
         .brif = .{ .cond = 3, .truthy = 11, .falsy = 22 },
     });
     try testing.expectEqual(want, word);
-    try testing.expectEqual(@as(u64, 13), @intFromEnum(Op.brif));
+    try testing.expectEqual(@as(u64, 14), @intFromEnum(Op.brif));
 }
 
 test "define_method encodes a child index and a pooled name" {
@@ -1252,6 +1281,27 @@ test "eval allocates a string" {
     const result = try vm.eval(try encode(mem, vm.rt, cfg));
     try testing.expect(result.isHeapObject());
     try testing.expectEqualStrings("hello", object.cast(RString, result).slice());
+}
+
+test "we can read the Object constant" {
+    const mem = testing.allocator;
+
+    const globals = try Globals.init(mem);
+    defer globals.deinit(mem);
+
+    const cfg = try function_mod.compileScope(mem, globals,
+        \\ Object
+    );
+    defer cfg.deinit();
+
+    // Inline rather than through `evalSource`, because the result is a cell owned by
+    // this VM's `Gc` and reading it after `deinit` is a use-after-free.
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const result = try vm.eval(try encode(mem, vm.rt, cfg));
+    try testing.expect(result.isHeapObject());
+    try testing.expectEqual(vm.rt.cObject, result);
 }
 
 /// Two `new_string`s from the same literal, and nothing else:

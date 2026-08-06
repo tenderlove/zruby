@@ -255,6 +255,7 @@ fn whyEvalStopped(err: vm_interp.VM.Error) []const u8 {
         error.InvalidOpcode => "it encoded to a word that is not an instruction — a compiler bug, not a problem with the program",
         error.EmptyISeq => "it compiled to no instructions at all",
         error.StackOverflow => "it ran out of value stack",
+        error.NameError => "it reads a constant nothing has defined",
         error.OutOfMemory => "the process ran out of memory",
     };
 }
@@ -282,8 +283,8 @@ fn showValue(w: *std.Io.Writer, value: Value) !void {
             // A class prints as its name, which is what `Class#to_s` does. Anonymous
             // classes (`Class.new`) have no name yet and nothing creates one.
             //.class => return w.writeAll(object.cast(RClass, value).name),
-            .class => return w.writeAll("CLASS FIXME"),
-            .module => return w.writeAll("MODULE FIXME"),
+            .class => return w.writeAll(value.cast(RClass).class2name()),
+            .module => return w.writeAll(value.cast(RClass).class2name()),
             .array => {
                 try w.writeAll("[");
                 for (object.cast(RArray, value).slice(), 0..) |elem, i| {
