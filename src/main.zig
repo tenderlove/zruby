@@ -339,6 +339,11 @@ fn compileFile(io: std.Io, alloc: std.mem.Allocator, path: []const u8, globals: 
 test {
     _ = @import("value.zig");
     _ = @import("object.zig");
+    _ = @import("string.zig");
+    _ = @import("class.zig");
+    _ = @import("array.zig");
+    _ = @import("method.zig");
+    _ = @import("iseq.zig");
     _ = @import("symbol.zig");
     _ = @import("hash.zig");
     _ = @import("utils/parcopy.zig");

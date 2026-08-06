@@ -1,0 +1,134 @@
+const std = @import("std");
+const Value = @import("value.zig").Value;
+const object = @import("object.zig");
+const ObjectHeader = object.ObjectHeader;
+const cast = object.cast;
+const Gc = @import("gc.zig").Gc;
+const Heap = @import("heap.zig").Heap;
+
+pub const RArray = struct {
+    header: ObjectHeader,
+    /// Heap reference to this array's `ArrayBuffer`.
+    buf: Value,
+
+    pub fn init(mem: *Heap, cap: usize, class: Value) !Value {
+        const scope = mem.scope();
+        defer scope.release();
+        const cls = scope.holdRef(class);
+
+        const buf_ref = scope.holdRef(try ArrayBuffer.init(mem, cap));
+
+        const arr_words = try mem.allocCell(@sizeOf(RArray));
+        const arr: *RArray = @ptrCast(arr_words.ptr);
+        arr.header = .{ .bits = .{ .layout = .array }, .class = cls.get() };
+        mem.writeRef(Value.fromHeapPtr(arr), &arr.buf, buf_ref.get());
+        return Value.fromHeapPtr(arr);
+    }
+
+    fn buffer(self: *const RArray) *ArrayBuffer {
+        return @ptrCast(@alignCast(self.buf.asHeapPtr()));
+    }
+
+    pub fn slice(self: *const RArray) []Value {
+        return self.buffer().slice();
+    }
+
+    pub fn push(self: *const RArray, heap: *Heap, v: Value) void {
+        self.buffer().push(heap, v);
+    }
+
+    pub fn len(self: *const RArray) usize {
+        return self.buffer().len;
+    }
+};
+
+pub const ArrayBuffer = struct {
+    header: ObjectHeader,
+    len: usize,
+    cap: usize,
+
+    /// Allocate an empty buffer with room for `cap` slots. The caller is
+    /// responsible for rooting the result before its next allocation
+    pub fn init(mem: *Heap, cap: usize) !Value {
+        const words = try mem.allocCell(ArrayBuffer.cellSize(cap));
+        const buf: *ArrayBuffer = @ptrCast(words.ptr);
+        buf.* = .{ .header = .{ .bits = .{ .layout = .array_buffer } }, .len = 0, .cap = cap };
+        return Value.fromHeapPtr(buf);
+    }
+
+    /// Total cell size for a buffer of `cap` slots, aligned for the next object.
+    pub fn cellSize(cap: usize) usize {
+        return std.mem.alignForward(usize, @sizeOf(ArrayBuffer) + cap * @sizeOf(Value), @alignOf(ArrayBuffer));
+    }
+
+    pub fn slice(self: *ArrayBuffer) []Value {
+        const base: [*]u8 = @ptrCast(self);
+        const items: [*]Value = @ptrCast(@alignCast(base + @sizeOf(ArrayBuffer)));
+        return items[0..self.len];
+    }
+
+    pub fn push(self: *ArrayBuffer, heap: *Heap, v: Value) void {
+        std.debug.assert(self.len < self.cap); // growth (spill to a bigger buffer) comes later
+        const base: [*]u8 = @ptrCast(self);
+        const items: [*]Value = @ptrCast(@alignCast(base + @sizeOf(ArrayBuffer)));
+        heap.writeRef(Value.fromHeapPtr(self), &items[self.len], v);
+        self.len += 1;
+    }
+};
+
+const testing = std.testing;
+const RClass = @import("class.zig").RClass;
+const RString = @import("string.zig").RString;
+
+test "an array points at its buffer; the buffer holds the elements" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const array_class = try RClass.init(&heap, Value.qnil, Value.absent, Value.absent);
+    const av = try RArray.init(&heap, 4, array_class);
+    const arr = cast(RArray, av);
+
+    // Two references, two immediates.
+    arr.push(&heap, try RString.init(&heap, "a", Value.absent));
+    arr.push(&heap, Value.fromInt(123));
+    arr.push(&heap, try RString.init(&heap, "b", Value.absent));
+    arr.push(&heap, .qnil);
+
+    const Counter = struct {
+        fn f(c: *usize, slot: *Value) void {
+            std.debug.assert(slot.isHeapObject());
+            c.* += 1;
+        }
+    };
+
+    // The array itself holds two references: its class, and its buffer.
+    var refs: usize = 0;
+    object.forEachReference(av, &refs, Counter.f);
+    try testing.expectEqual(2, refs);
+
+    // The buffer is the object that actually references the elements — two of
+    // them, the immediates skipped. And *only* those two: a buffer is classless
+    // (CRuby's `klass == 0`), so there is no class slot to report.
+    var elems: usize = 0;
+    object.forEachReference(arr.buf, &elems, Counter.f);
+    try testing.expectEqual(2, elems);
+    try testing.expect(!object.headerOf(arr.buf).class.isHeapObject());
+}
+
+test "an array is two cells: a fixed handle and a variable-length buffer" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const small = try RArray.init(&heap, 2, Value.absent);
+    const big = try RArray.init(&heap, 64, Value.absent);
+
+    // Object sizing is backend-agnostic: the handle is a fixed size; only the
+    // buffer grows with capacity.
+    try testing.expectEqual(@sizeOf(RArray), object.sizeOf(small));
+    try testing.expectEqual(@sizeOf(RArray), object.sizeOf(big));
+    try testing.expect(object.sizeOf(cast(RArray, big).buf) > object.sizeOf(cast(RArray, small).buf));
+}

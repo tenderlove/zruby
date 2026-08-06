@@ -1,0 +1,106 @@
+const std = @import("std");
+const Value = @import("value.zig").Value;
+const object = @import("object.zig");
+const ObjectHeader = object.ObjectHeader;
+const cast = object.cast;
+const Gc = @import("gc.zig").Gc;
+const Heap = @import("heap.zig").Heap;
+const runtime = @import("runtime.zig");
+const Runtime = runtime.Runtime;
+const Error = runtime.Error;
+
+pub const RString = struct {
+    header: ObjectHeader,
+    len: usize,
+
+    pub fn init(mem: *Heap, bytes: []const u8, class: Value) !Value {
+        const scope = mem.scope();
+        defer scope.release();
+        const cls = scope.holdRef(class);
+
+        // One cell holds the whole string: header + inline chars.
+        const words = try mem.allocCell(RString.cellSize(bytes.len));
+        const obj: *RString = @ptrCast(words.ptr);
+        obj.* = .{
+            .header = .{ .bits = .{ .layout = .string }, .class = cls.get() },
+            .len = bytes.len,
+        };
+        const dst: [*]u8 = @ptrFromInt(@intFromPtr(obj) + @sizeOf(RString));
+        @memcpy(dst[0..bytes.len], bytes);
+        return Value.fromHeapPtr(obj);
+    }
+
+    /// Copy an existing heap string `String#dup`
+    ///
+    /// Unlike `init`, the memcpy source is itself a heap cell, so a collection
+    /// serviced inside `allocCell` can move it. `src` is therefore held and
+    /// re-derived after the allocation, and the length is read out first as a
+    /// `usize` copy that no relocation can invalidate.
+    pub fn initFrom(mem: *Heap, src: Value, class: Value) !Value {
+        const scope = mem.scope();
+        defer scope.release();
+        const from = scope.hold(RString, src);
+        const cls = scope.holdRef(class);
+
+        const len = from.ptr().len;
+        const words = try mem.allocCell(RString.cellSize(len));
+        const obj: *RString = @ptrCast(words.ptr);
+        obj.* = .{
+            .header = .{ .bits = .{ .layout = .string }, .class = cls.get() },
+            .len = len,
+        };
+        const dst: [*]u8 = @ptrFromInt(@intFromPtr(obj) + @sizeOf(RString));
+        @memcpy(dst[0..len], from.ptr().slice());
+        return Value.fromHeapPtr(obj);
+    }
+
+    /// Total heap-cell size for a string of `len` bytes, rounded up so the
+    /// next object stays aligned.
+    pub fn cellSize(len: usize) usize {
+        return std.mem.alignForward(usize, @sizeOf(RString) + len, @alignOf(RString));
+    }
+
+    pub fn slice(self: *const RString) []const u8 {
+        const base: [*]const u8 = @ptrCast(self);
+        return (base + @sizeOf(RString))[0..self.len];
+    }
+};
+
+const testing = std.testing;
+const RClass = @import("class.zig").RClass;
+
+test "a string is a heap object the header can identify and size" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const string_class = try RClass.init(&heap, Value.qnil, Value.absent, Value.absent);
+    const v = try RString.init(&heap, "hello", string_class);
+    try testing.expect(v.isHeapObject());
+    try testing.expectEqual(object.Layout.string, object.headerOf(v).bits.layout);
+    try testing.expectEqual(RString.cellSize("hello".len), object.sizeOf(v));
+    // Layout and class are separate fields that happen to agree for a direct
+    // instance of `String`. A subclass is where they part; see the header-contract
+    // test in `object.zig`.
+    try testing.expectEqual(string_class, object.headerOf(v).class);
+
+    try testing.expectEqualStrings("hello", cast(RString, v).slice());
+}
+
+test "string chars are inline: cell size grows with length" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const short = try RString.init(&heap, "hi", Value.absent);
+    const long = try RString.init(&heap, "a considerably longer string", Value.absent);
+    try testing.expect(object.sizeOf(long) > object.sizeOf(short));
+    try testing.expectEqual(RString.cellSize(2), object.sizeOf(short));
+
+    // The chars sit immediately after the header, in the same cell.
+    const s = cast(RString, short);
+    const at_offset: [*]const u8 = @ptrFromInt(@intFromPtr(s) + @sizeOf(RString));
+    try testing.expectEqualStrings("hi", at_offset[0..s.len]);
+}
