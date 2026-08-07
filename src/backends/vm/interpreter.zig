@@ -10,6 +10,7 @@ const RISeq = @import("../../iseq.zig").RISeq;
 const object = @import("../../object.zig");
 const Gc = @import("../../gc.zig").Gc;
 const Runtime = @import("../../runtime.zig").Runtime;
+const Heap = @import("../../heap.zig").Heap;
 const SymbolId = @import("../../symbol.zig").SymbolId;
 
 pub const VM = struct {
@@ -109,28 +110,11 @@ pub const VM = struct {
         self.frame = &frame;
         defer self.frame = frame.prev;
 
-        // Four views into the ISeq's cell, hoisted for the same reason `sp` is: the
-        // dispatch loop reads `words[pc]` on every instruction and should not chase
-        // `self` to do it.
-        //
-        // All four die the instant the cell moves, and it can move at any allocation.
-        // Exactly three prongs allocate — `.new_string`, `.set_constant` and `.call` —
-        // and each reloads all four immediately after. Nothing enforces that; what catches a
-        // missed reload is `-Dgc-stress -Dgc-compact`, which relocates every survivor at
-        // every allocation and poisons the vacated block, so a stale `words` decodes
-        // `0xAAAA...` and stops at `error.InvalidOpcode` on the next dispatch. Verified
-        // by deleting the `.new_string` reload: four tests fail exactly that way.
-        //
-        // `.call`'s reload is the one that build does *not* yet cover, because no builtin
-        // reachable today allocates — the whole table is numeric operators. Probed the
-        // same way, with a panic on `iseq != cast(frame.iseq)` after the dispatch, and it
-        // never fires. It stays because the next thing to land there is a Ruby method
-        // body, which allocates by definition.
-        var iseq = object.cast(RISeq, iseq_val);
-        var words = iseq.insns();
-        var consts = iseq.constSlice();
-        var lits = iseq.literalSlice();
-        var syms = iseq.symbolIds();
+        // The views into the ISeq's cell, hoisted for the same reason `sp` is: the
+        // dispatch loop reads `v.words[pc]` on every instruction and should not chase
+        // `self` to do it. All of them die the instant the cell moves, and it can move
+        // at any allocation — see `Views` for what keeps that honest.
+        var v: Views = .init(&self.rt.heap, &frame);
 
         // `sp` and `base` are locals so the hot prongs do not reload them through
         // `self` on every push. `sp` is published back to `self.sp` before anything that
@@ -141,152 +125,125 @@ pub const VM = struct {
 
         var pc: usize = 0;
 
-        // Indexing `words` (a slice, not a pointer) is deliberate: a stream whose last
-        // instruction is not a terminator walks `pc` off the end, and this way that is a
-        // bounds panic in Debug and ReleaseSafe instead of a wild read.
-        return vm: switch (opOf(words[0])) {
+        return vm: switch (v.opAt(0)) {
             .mov => {
-                const x: Mov = @bitCast(words[pc]);
+                const x: Mov = @bitCast(v.words[pc]);
                 regs[x.dst] = regs[x.src];
                 pc += 1;
-                continue :vm opOf(words[pc]);
+                continue :vm v.opAt(pc);
             },
             .tst => {
-                const x: Mov = @bitCast(words[pc]);
+                const x: Mov = @bitCast(v.words[pc]);
                 regs[x.dst] = Value.fromBool(regs[x.src].isTruthy());
                 pc += 1;
-                continue :vm opOf(words[pc]);
+                continue :vm v.opAt(pc);
             },
             .load => {
-                const x: Load = @bitCast(words[pc]);
+                const x: Load = @bitCast(v.words[pc]);
                 regs[x.dst] = self.stack[base + x.slot];
                 pc += 1;
-                continue :vm opOf(words[pc]);
+                continue :vm v.opAt(pc);
             },
             .store => {
-                const x: Store = @bitCast(words[pc]);
+                const x: Store = @bitCast(v.words[pc]);
                 self.stack[base + x.slot] = regs[x.src];
                 pc += 1;
-                continue :vm opOf(words[pc]);
+                continue :vm v.opAt(pc);
             },
-            // Does not allocate, so nothing to reload. A register is a root, so handing
-            // a heap constant out here would be safe — but nothing produces one yet, and
-            // `Pools.constIndex` asserts as much.
             .load_const => {
-                const x: Const = @bitCast(words[pc]);
-                regs[x.dst] = consts[x.k];
+                const x: Const = @bitCast(v.words[pc]);
+                regs[x.dst] = v.consts[x.k];
                 pc += 1;
-                continue :vm opOf(words[pc]);
+                continue :vm v.opAt(pc);
             },
             .new_string => {
-                const x: Str = @bitCast(words[pc]);
-                // Publish `sp` before allocating: a root scan reads it, and a stale one
-                // leaves everything a push run put above it unscanned.
+                const x: Str = @bitCast(v.words[pc]);
                 self.sp = sp;
-                // A copy, not the literal itself: a Ruby string literal evaluates to a
-                // fresh mutable String every time it is reached. `lits[x.lit]` is read
-                // into a `Value` before the call, and `dupString` roots it before it
-                // allocates — which it has to, since the memcpy source is a heap cell.
-                regs[x.dst] = try self.rt.dupString(lits[x.lit]);
-                iseq = object.cast(RISeq, frame.iseq);
-                words = iseq.insns();
-                consts = iseq.constSlice();
-                lits = iseq.literalSlice();
-                syms = iseq.symbolIds();
+                regs[x.dst] = try self.rt.dupString(v.lits[x.lit]);
+                v.reload();
                 pc += 1;
-                continue :vm opOf(words[pc]);
+                continue :vm v.opAt(pc);
             },
             .get_constant => {
                 // FIXME: Needs to read the CREF
-                const x: GetConstant = @bitCast(words[pc]);
-                regs[x.dst] = self.rt.constGet(syms[x.sym]) orelse return error.NameError;
+                const x: GetConstant = @bitCast(v.words[pc]);
+                regs[x.dst] = self.rt.constGet(v.syms[x.sym]) orelse return error.NameError;
                 pc += 1;
-                continue :vm opOf(words[pc]);
+                continue :vm v.opAt(pc);
             },
             .set_constant => {
                 // FIXME: Needs to read the CREF. Binding on `cObject` is the store
                 // counterpart to `constGet` scanning it — top-level only, until classes
                 // carry a cref of their own.
-                const x: SetConstant = @bitCast(words[pc]);
+                const x: SetConstant = @bitCast(v.words[pc]);
                 self.sp = sp;
-                // `regs[x.src]` is read into a `Value` before the call, and `constSet`
-                // roots it before its first allocation, so a heap value here survives a
-                // collection triggered by growing the table it is being stored into.
-                try self.rt.constSet(self.rt.cObject, syms[x.sym], regs[x.src]);
-                iseq = object.cast(RISeq, frame.iseq);
-                words = iseq.insns();
-                consts = iseq.constSlice();
-                lits = iseq.literalSlice();
-                syms = iseq.symbolIds();
+                try self.rt.constSet(self.rt.cObject, v.syms[x.sym], regs[x.src]);
+                v.reload();
                 pc += 1;
-                continue :vm opOf(words[pc]);
+                continue :vm v.opAt(pc);
             },
             .push2 => {
-                const x: Pair = @bitCast(words[pc]);
+                const x: Pair = @bitCast(v.words[pc]);
                 if (sp + 2 > self.stack.len) return error.StackOverflow;
                 // `a` first, so `b` ends up on top — the order `pop2` mirrors.
                 self.stack[sp] = regs[x.a];
                 self.stack[sp + 1] = regs[x.b];
                 sp += 2;
                 pc += 1;
-                continue :vm opOf(words[pc]);
+                continue :vm v.opAt(pc);
             },
             .pop2 => {
-                const x: Pair = @bitCast(words[pc]);
+                const x: Pair = @bitCast(v.words[pc]);
                 regs[x.a] = self.stack[sp - 1];
                 regs[x.b] = self.stack[sp - 2];
                 sp -= 2;
                 pc += 1;
-                continue :vm opOf(words[pc]);
+                continue :vm v.opAt(pc);
             },
             .call => {
-                const x: Call = @bitCast(words[pc]);
+                const x: Call = @bitCast(v.words[pc]);
                 // Publish the stack top before transferring control: everything below
                 // this point may allocate, collect, or push a frame of its own, and all
                 // of that reads `self.sp`.
                 self.sp = sp;
-                // `syms[x.sym]` is a `SymbolId` — a plain integer copy, so unlike the
+                // `v.syms[x.sym]` is a `SymbolId` — a plain integer copy, so unlike the
                 // literal above it cannot be invalidated by what `dispatch` does.
-                regs[lir.ret] = try self.rt.dispatch(syms[x.sym], regs[0], regs[1..x.argc]);
-                iseq = object.cast(RISeq, frame.iseq);
-                words = iseq.insns();
-                consts = iseq.constSlice();
-                lits = iseq.literalSlice();
-                syms = iseq.symbolIds();
+                regs[lir.ret] = try self.rt.dispatch(v.syms[x.sym], regs[0], regs[1..x.argc]);
+                v.reload();
                 pc += 1;
-                continue :vm opOf(words[pc]);
+                continue :vm v.opAt(pc);
             },
             .define_method => {
                 return error.NotImplemented;
             },
             .frame_setup => {
-                const x: FrameOp = @bitCast(words[pc]);
+                const x: FrameOp = @bitCast(v.words[pc]);
                 base = sp;
                 if (sp + x.slots > self.stack.len) return error.StackOverflow;
                 // Fill the stack with undef
                 @memset(std.mem.sliceAsBytes(self.stack[sp..][0..x.slots]), Value.undef_fill_byte);
                 sp += x.slots;
                 pc += 1;
-                continue :vm opOf(words[pc]);
+                continue :vm v.opAt(pc);
             },
             .frame_teardown => {
-                const x: FrameOp = @bitCast(words[pc]);
+                const x: FrameOp = @bitCast(v.words[pc]);
                 sp -= x.slots;
                 pc += 1;
-                continue :vm opOf(words[pc]);
+                continue :vm v.opAt(pc);
             },
             .jump => {
-                const x: Jump = @bitCast(words[pc]);
+                const x: Jump = @bitCast(v.words[pc]);
                 pc = x.target;
-                continue :vm opOf(words[pc]);
+                continue :vm v.opAt(pc);
             },
             .brif => {
-                const x: Brif = @bitCast(words[pc]);
+                const x: Brif = @bitCast(v.words[pc]);
                 pc = if (regs[x.cond].isTruthy()) x.truthy else x.falsy;
-                continue :vm opOf(words[pc]);
+                continue :vm v.opAt(pc);
             },
             .leave => {
-                const x: Leave = @bitCast(words[pc]);
+                const x: Leave = @bitCast(v.words[pc]);
                 break :vm regs[x.src];
             },
             // Every byte is a valid `Op`, so this is where a word that is not an
@@ -314,6 +271,52 @@ const ControlFrame = struct {
     /// resolve a `Slot` against it.
     base: usize,
     prev: ?*ControlFrame = null,
+};
+
+/// The dispatch loop's cached view of the ISeq cell it is executing: the word stream
+/// and the three pools its operands index into, derived once instead of re-chased
+/// through `self.frame` on every instruction.
+///
+/// Use this to reload pointers on instructions that allocate
+const Views = struct {
+    /// Debug and ReleaseSafe only. In ReleaseFast the assert is gone, `allocation_count`
+    /// is a dead store, and this whole struct is the four slices it was before.
+    const check = std.debug.runtime_safety;
+
+    heap: *const Heap,
+    /// The rooted slot to re-derive from — `ControlFrame.iseq`, not the `Value` `eval`
+    /// was handed, because that local is not a root and a collection rewrites only the
+    /// frame's copy.
+    frame: *const ControlFrame,
+
+    words: []const u64,
+    consts: []Value,
+    lits: []Value,
+    syms: []const SymbolId,
+    /// `heap.allocation_count` as of the last `reload`.
+    allocation_count: u64,
+
+    fn init(heap: *const Heap, frame: *const ControlFrame) Views {
+        var v: Views = undefined;
+        v.heap = heap;
+        v.frame = frame;
+        v.reload();
+        return v;
+    }
+
+    fn reload(v: *Views) void {
+        const iseq = object.cast(RISeq, v.frame.iseq);
+        v.words = iseq.insns();
+        v.consts = iseq.constSlice();
+        v.lits = iseq.literalSlice();
+        v.syms = iseq.symbolIds();
+        v.allocation_count = v.heap.allocation_count;
+    }
+
+    inline fn opAt(v: *const Views, pc: usize) Op {
+        if (check) std.debug.assert(v.allocation_count == v.heap.allocation_count);
+        return opOf(v.words[pc]);
+    }
 };
 
 /// One `u64` per instruction. The pools those words index into live in the

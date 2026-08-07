@@ -15,6 +15,7 @@ pub const Heap = struct {
     /// `&handles[i]` for a moving plan to rewrite.
     handles: [handle_cap]Value = undefined,
     handle_len: u32 = 0,
+    allocation_count: u64 = 0,
 
     pub fn init(gc: *Gc) Heap {
         return .{ .gc = gc };
@@ -61,9 +62,7 @@ pub const Heap = struct {
     /// through this seam; they are the disciplined callers that always stamp a
     /// valid `Layout` before the cell is visible to the collector.
     pub fn allocCell(self: *Heap, size: usize) ![]u64 {
-        // Hands the collector this heap, not just the size: a collection serviced
-        // on the way into `alloc` has to see the handle stack, and the `Gc` has no
-        // other route to it.
+        self.allocation_count += 1;
         return self.gc.alloc(self, size);
     }
 
