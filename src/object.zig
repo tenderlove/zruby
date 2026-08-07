@@ -16,6 +16,7 @@ const RArray = @import("array.zig").RArray;
 const ArrayBuffer = @import("array.zig").ArrayBuffer;
 const RMethod = @import("method.zig").RMethod;
 const RCRef = @import("method.zig").RCRef;
+const RBlock = @import("method.zig").RBlock;
 const RISeq = @import("iseq.zig").RISeq;
 
 pub const Layout = enum(u8) {
@@ -30,6 +31,7 @@ pub const Layout = enum(u8) {
     method,
     iseq,
     cref,
+    block,
     object,
     // bignum, ... (later)
 };
@@ -110,6 +112,9 @@ pub const RObject = struct {
     /// The Zig bootstrap hook, unrelated to `objInitialize` above despite the word.
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineMethod(rt.cObject, "class", objClass, 0);
+        // A real method entry (Kernel#block_given? is one), so redefinition
+        // shadows it; the interpreter's call arm supplies the answer.
+        try rt.defineFrameSpecialMethod(rt.cObject, "block_given?", .block_given, 0);
         try rt.defineMethod(rt.cBasicObject, "initialize", objInitialize, 0);
         try rt.defineMethod(rt.cBasicObject, "==", objEqual, 1);
         try rt.defineAllocFunc(rt.cBasicObject, objectAlloc);
@@ -148,6 +153,7 @@ pub fn sizeOf(v: Value) usize {
         .class, .module => @sizeOf(RClass),
         .method => @sizeOf(RMethod),
         .cref => @sizeOf(RCRef),
+        .block => @sizeOf(RBlock),
         .object => @sizeOf(RObject),
         // Variable-length like the buffers above: header + inline constant entries.
         // The type is private to `class.zig`, so the size comes from there.
@@ -225,6 +231,15 @@ pub fn forEachReference(
             if (cref.class_or_self.isHeapObject()) visit(ctx, &cref.class_or_self);
             if (cref.next.isHeapObject()) visit(ctx, &cref.next);
         },
+        // All four fields: a block keeps its bytecode, lexical scope, receiver,
+        // and its creator's block alive for as long as it is itself reachable.
+        .block => {
+            const blk = v.cast(RBlock);
+            if (blk.iseq.isHeapObject()) visit(ctx, &blk.iseq);
+            if (blk.cref.isHeapObject()) visit(ctx, &blk.cref);
+            if (blk.self.isHeapObject()) visit(ctx, &blk.self);
+            if (blk.block.isHeapObject()) visit(ctx, &blk.block);
+        },
         .iseq => {
             const iseq = v.cast(RISeq);
             if (iseq.consts.isHeapObject()) visit(ctx, &iseq.consts);
@@ -247,7 +262,7 @@ pub fn forEachReference(
 pub fn finalize(v: Value, backing: std.mem.Allocator) void {
     _ = backing;
     switch (headerOf(v).bits.layout) {
-        .string, .array, .array_buffer, .class, .module, .const_table, .hash, .st_hash, .method, .iseq, .cref, .object => {},
+        .string, .array, .array_buffer, .class, .module, .const_table, .hash, .st_hash, .method, .iseq, .cref, .block, .object => {},
     }
 }
 

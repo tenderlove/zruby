@@ -263,6 +263,7 @@ fn whyEvalStopped(err: vm_interp.VM.Error) []const u8 {
         error.NotAClass => "it opens a class body on a constant that is not a class, or under something that is not a class or module",
         error.SuperClassMismatch => "it reopens a class with an explicit superclass different from the one it already has",
         error.SuperClassMustBeAClass => "it names a superclass expression that is not a class",
+        error.NoBlockGiven => "it yields in a method that was called without a block",
         error.OutOfMemory => "the process ran out of memory",
     };
 }
@@ -317,6 +318,9 @@ fn showValue(w: *std.Io.Writer, value: Value) !void {
             // A cref does sit in a register — `%cref` is an ordinary operand — but it
             // is never what an expression evaluates to, because no Ruby syntax names it.
             .cref => return w.writeAll("#<CRef>"),
+            // A block *can* be a result (`def m(&b); b; end`); prints Proc-ish
+            // until Proc exists.
+            .block => return w.writeAll("#<Block>"),
         }
     }
 

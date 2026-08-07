@@ -9,6 +9,8 @@ const ArrayBuffer = @import("../../array.zig").ArrayBuffer;
 const RISeq = @import("../../iseq.zig").RISeq;
 const RMethod = @import("../../method.zig").RMethod;
 const RCRef = @import("../../method.zig").RCRef;
+const RBlock = @import("../../method.zig").RBlock;
+const method_mod = @import("../../method.zig");
 const object = @import("../../object.zig");
 const Gc = @import("../../gc.zig").Gc;
 const Runtime = @import("../../runtime.zig").Runtime;
@@ -30,6 +32,7 @@ pub const VM = struct {
         NotAClass,
         SuperClassMismatch,
         SuperClassMustBeAClass,
+        NoBlockGiven,
     };
 
     /// Size of the value stack, in `Value`s. One allocation for the whole VM: a frame
@@ -116,6 +119,7 @@ pub const VM = struct {
             if (entry_fp) |prev| Value.fromInt(@intCast(prev)) else .qnil;
         self.stack[fp_start + frame_ret_pc] = Value.fromInt(0);
         self.stack[fp_start + frame_method] = top_method;
+        self.stack[fp_start + frame_block] = .qnil;
 
         // `sp` and `fp` are locals so the hot prongs do not reload them through `self` on
         // every push; `base` is `fp + frame_header_len` cached, so `load`/`store` stay a
@@ -164,8 +168,17 @@ pub const VM = struct {
                 const x: CrefLoad = @bitCast(v.words[pc]);
                 // Through the header's method entry, which is why the header holds one:
                 // constant lookup wants the cref the method was *defined* in, not the
-                // one it was called from, and that is what `def` captured.
-                regs[x.dst] = self.stack[fp + frame_method].cast(RMethod).cref;
+                // one it was called from, and that is what `def` captured. `codeCref`
+                // because a block frame's slot holds an RBlock.
+                regs[x.dst] = method_mod.codeCref(self.stack[fp + frame_method]);
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
+            .load_block => {
+                const x: BlockLoad = @bitCast(v.words[pc]);
+                // qnil when this invocation got no block, so `block_given?` is a
+                // truthiness test on this and nothing more.
+                regs[x.dst] = self.stack[fp + frame_block];
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
@@ -247,6 +260,16 @@ pub const VM = struct {
                         pc += 1;
                         continue :vm v.opAt(pc);
                     },
+                    // No frame is pushed, so `fp` is still the *calling* method's
+                    // frame — exactly the frame the question asks about. A block
+                    // frame carries its creator's block in this slot, so asking
+                    // from inside a block answers about the enclosing method,
+                    // the same routing `yield` gets. Nothing allocates; no reload.
+                    .block_given => {
+                        regs[lir.ret] = Value.fromBool(self.stack[fp + frame_block].isTruthy());
+                        pc += 1;
+                        continue :vm v.opAt(pc);
+                    },
                     // A Ruby method is *entered*, not called: the loop retargets at the
                     // callee's words rather than recursing into Zig, so depth costs a
                     // frame here instead of a C stack frame and overflowing raises.
@@ -261,6 +284,8 @@ pub const VM = struct {
                         self.stack[sp + frame_prev_fp] = Value.fromInt(@intCast(fp));
                         self.stack[sp + frame_ret_pc] = Value.fromInt(@intCast(pc + 1));
                         self.stack[sp + frame_method] = mv;
+                        self.stack[sp + frame_block] =
+                            if (x.has_block != 0) regs[lir.blk_transfer] else .qnil;
                         fp = sp;
                         sp += frame_header_len;
                         base = fp + frame_header_len;
@@ -309,9 +334,63 @@ pub const VM = struct {
                 self.stack[sp + frame_prev_fp] = Value.fromInt(@intCast(fp));
                 self.stack[sp + frame_ret_pc] = Value.fromInt(@intCast(pc + 1));
                 self.stack[sp + frame_method] = mv;
+                // Class bodies take no block
+                self.stack[sp + frame_block] = .qnil;
                 // Nothing allocates between `defineClassISeq` returning and this
                 // read, so the by-value `mv` is still good.
                 regs[lir.arg(0)] = mv.cast(RMethod).cref.cast(RCRef).crefClass();
+                fp = sp;
+                sp += frame_header_len;
+                base = fp + frame_header_len;
+                self.sp = sp;
+                self.fp = fp;
+                v.method = &self.stack[fp + frame_method];
+                v.reload();
+                pc = 0;
+                continue :vm v.opAt(pc);
+            },
+            .make_block => {
+                const x: MakeBlock = @bitCast(v.words[pc]);
+                self.sp = sp;
+                // Operands read out before the allocation, which can move anything
+                // the registers point at and stale `v.children`.
+                regs[x.dst] = try RBlock.init(
+                    &self.rt.heap,
+                    v.children[x.child],
+                    regs[x.cref],
+                    regs[x.self],
+                    regs[x.blk],
+                    x.arity,
+                );
+                v.reload();
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
+            .invoke_block => {
+                const x: InvokeBlock = @bitCast(v.words[pc]);
+                self.sp = sp;
+
+                const bv = regs[lir.blk_transfer];
+                // `yield` with no block. The qnil is the same one `block_given?`
+                // tests, arriving here through `load_block`.
+                if (!bv.isHeapObject()) return error.NoBlockGiven;
+                const b = bv.cast(RBlock);
+
+                // Strict for now
+                if (@as(usize, @intCast(b.arity)) != x.argc - 1) {
+                    return error.WrongNumberOfArguments;
+                }
+
+                // Entered like an iseq call. The frame's method slot carries the
+                // RBlock itself (Views and load_cref read through `codeIseq`/
+                // `codeCref`), and the frame's block slot carries the *creator's*
+                // block, which is what `yield` inside the block body means.
+                if (sp + frame_header_len > self.stack.len) return error.StackOverflow;
+                self.stack[sp + frame_prev_fp] = Value.fromInt(@intCast(fp));
+                self.stack[sp + frame_ret_pc] = Value.fromInt(@intCast(pc + 1));
+                self.stack[sp + frame_method] = bv;
+                self.stack[sp + frame_block] = b.block;
+                regs[lir.arg(0)] = b.self;
                 fp = sp;
                 sp += frame_header_len;
                 base = fp + frame_header_len;
@@ -380,13 +459,14 @@ pub const VM = struct {
 /// stack[fp + 0]  prev_fp   fixnum, or qnil on the outermost frame
 /// stack[fp + 1]  ret_pc    fixnum: where the caller resumes
 /// stack[fp + 2]  method    RMethod: the running code
-/// stack[fp + 3]  the first spill slot, which is `base`
+/// stack[fp + 3]  block     the block this invocation was passed, or qnil
+/// stack[fp + 4]  the first spill slot, which is `base`
 /// ```
-///
 const frame_prev_fp = 0;
 const frame_ret_pc = 1;
 const frame_method = 2;
-pub const frame_header_len = 3;
+const frame_block = 3;
+pub const frame_header_len = 4;
 
 /// The dispatch loop's cached view of the ISeq cell it is executing: the word stream
 /// and the four pools its operands index into, derived once instead of re-chased
@@ -426,10 +506,7 @@ const Views = struct {
     }
 
     fn reload(v: *Views) void {
-        // Both hops re-derived, not cached: a collection can move the `RMethod` and the
-        // `RISeq` independently, and only the stack slot is guaranteed to have been
-        // repointed.
-        const iseq = v.method.*.cast(RMethod).iseq.cast(RISeq);
+        const iseq = method_mod.codeIseq(v.method.*).cast(RISeq);
         v.words = iseq.insns();
         v.consts = iseq.constSlice();
         v.lits = iseq.literalSlice();
@@ -473,6 +550,7 @@ pub const Op = enum(u8) {
     load,
     store,
     load_cref,
+    load_block,
     load_const,
     new_string,
     get_constant,
@@ -481,6 +559,8 @@ pub const Op = enum(u8) {
     tst,
     define_method,
     define_class,
+    make_block,
+    invoke_block,
     call,
     push2,
     pop2,
@@ -516,6 +596,7 @@ pub const Leave = packed struct(u64) { op: Op, src: u8, _pad: u48 = 0 };
 pub const Load = packed struct(u64) { op: Op, dst: u8, slot: u16, _pad: u32 = 0 };
 pub const Store = packed struct(u64) { op: Op, src: u8, slot: u16, _pad: u32 = 0 };
 pub const CrefLoad = packed struct(u64) { op: Op, dst: u8, _pad: u48 = 0 };
+pub const BlockLoad = packed struct(u64) { op: Op, dst: u8, _pad: u48 = 0 };
 pub const Const = packed struct(u64) { op: Op, dst: u8, k: u16, _pad: u32 = 0 };
 /// `lit` indexes the ISeq's literal pool — an `RString` to copy, not bytes to intern.
 pub const Str = packed struct(u64) { op: Op, dst: u8, lit: u16, _pad: u32 = 0 };
@@ -529,9 +610,12 @@ pub const CbaseGet = packed struct(u64) { op: Op, dst: u8, cref: u8, _pad: u40 =
 /// resolved once at encode time rather than looked up per call.
 pub const Def = packed struct(u64) { op: Op, cref: u8, sym: u16, child: u16, arity: u8, _pad: u8 = 0 };
 pub const DefClass = packed struct(u64) { op: Op, cbase: u8, cref: u8, super: u8, sym: u16, child: u16 };
+pub const MakeBlock = packed struct(u64) { op: Op, dst: u8, self: u8, cref: u8, blk: u8, child: u16, arity: u8 };
+pub const InvokeBlock = packed struct(u64) { op: Op, argc: u8, _pad: u48 = 0 };
 /// `cache` is reserved and encoded 0 — where a monomorphic inline cache index goes
 /// once dispatch exists. Free to leave room for now, a format change to add later.
-pub const Call = packed struct(u64) { op: Op, argc: u8, sym: u16, cache: u16 = 0, _pad: u16 = 0 };
+/// `has_block` nonzero means the caller staged a block in `blk_transfer`.
+pub const Call = packed struct(u64) { op: Op, argc: u8, sym: u16, cache: u16 = 0, has_block: u8 = 0, _pad: u8 = 0 };
 pub const FrameOp = packed struct(u64) { op: Op, _pad0: u8 = 0, slots: u16, _pad: u32 = 0 };
 pub const Jump = packed struct(u64) { op: Op, _pad0: u8 = 0, target: u16, _pad: u32 = 0 };
 pub const Brif = packed struct(u64) { op: Op, cond: u8, truthy: u16, falsy: u16, _pad: u16 = 0 };
@@ -541,6 +625,7 @@ pub const Encoded = union(Op) {
     load: Load,
     store: Store,
     load_cref: CrefLoad,
+    load_block: BlockLoad,
     load_const: Const,
     new_string: Str,
     get_constant: GetConstant,
@@ -549,6 +634,8 @@ pub const Encoded = union(Op) {
     tst: Mov,
     define_method: Def,
     define_class: DefClass,
+    make_block: MakeBlock,
+    invoke_block: InvokeBlock,
     call: Call,
     push2: Pair,
     pop2: Pair,
@@ -571,6 +658,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .load => .{ .load = @bitCast(word) },
         .store => .{ .store = @bitCast(word) },
         .load_cref => .{ .load_cref = @bitCast(word) },
+        .load_block => .{ .load_block = @bitCast(word) },
         .load_const => .{ .load_const = @bitCast(word) },
         .new_string => .{ .new_string = @bitCast(word) },
         .get_constant => .{ .get_constant = @bitCast(word) },
@@ -579,6 +667,8 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .tst => .{ .tst = @bitCast(word) },
         .define_method => .{ .define_method = @bitCast(word) },
         .define_class => .{ .define_class = @bitCast(word) },
+        .make_block => .{ .make_block = @bitCast(word) },
+        .invoke_block => .{ .invoke_block = @bitCast(word) },
         .call => .{ .call = @bitCast(word) },
         .push2 => .{ .push2 = @bitCast(word) },
         .pop2 => .{ .pop2 = @bitCast(word) },
@@ -713,6 +803,7 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
         .load => |x| @bitCast(Load{ .op = .load, .dst = try p.reg(x.dst), .slot = x.slot }),
         .store => |x| @bitCast(Store{ .op = .store, .src = try p.reg(x.src), .slot = x.slot }),
         .load_cref => |x| @bitCast(CrefLoad{ .op = .load_cref, .dst = try p.reg(x.dst) }),
+        .load_block => |x| @bitCast(BlockLoad{ .op = .load_block, .dst = try p.reg(x.dst) }),
         .load_const => |x| @bitCast(Const{
             .op = .load_const,
             .dst = try p.reg(x.dst),
@@ -755,10 +846,24 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
             .sym = try p.symbolIndex(x.name),
             .child = try p.childIndex(x.func),
         }),
+        .make_block => |x| @bitCast(MakeBlock{
+            .op = .make_block,
+            .dst = try p.reg(x.dst),
+            .self = try p.reg(x.self),
+            .cref = try p.reg(x.cref),
+            .blk = try p.reg(x.blk),
+            .child = try p.childIndex(x.func),
+            .arity = x.arity,
+        }),
+        .invoke_block => |x| @bitCast(InvokeBlock{
+            .op = .invoke_block,
+            .argc = x.argc,
+        }),
         .call => |x| @bitCast(Call{
             .op = .call,
             .argc = x.argc,
             .sym = try p.symbolIndex(x.name),
+            .has_block = @intFromBool(x.has_block),
         }),
         .push2 => |x| @bitCast(Pair{ .op = .push2, .a = try p.reg(x.a), .b = try p.reg(x.b) }),
         .pop2 => |x| @bitCast(Pair{ .op = .pop2, .a = try p.reg(x.a), .b = try p.reg(x.b) }),
@@ -867,6 +972,7 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
         .load => |x| .{ .load = .{ .dst = x.dst, .slot = x.slot } },
         .store => |x| .{ .store = .{ .slot = x.slot, .src = x.src } },
         .load_cref => |x| .{ .load_cref = .{ .dst = x.dst } },
+        .load_block => |x| .{ .load_block = .{ .dst = x.dst } },
         .load_const => |x| .{ .load_const = .{ .dst = x.dst, .val = try constAt(iseq, x.k) } },
         .new_string => |x| .{ .new_string = .{ .dst = x.dst, .val = try literalAt(iseq, x.lit) } },
         .get_constant => |x| .{ .get_constant = .{
@@ -900,7 +1006,23 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
             else
                 return error.ChildIndexOutOfRange,
         } },
-        .call => |x| .{ .call = .{ .name = try symbolAt(rt, iseq, x.sym), .argc = x.argc } },
+        .make_block => |x| .{ .make_block = .{
+            .dst = x.dst,
+            .self = x.self,
+            .cref = x.cref,
+            .blk = x.blk,
+            .arity = x.arity,
+            .func = if (x.child < func.children.len)
+                func.children[x.child]
+            else
+                return error.ChildIndexOutOfRange,
+        } },
+        .invoke_block => |x| .{ .invoke_block = .{ .argc = x.argc } },
+        .call => |x| .{ .call = .{
+            .name = try symbolAt(rt, iseq, x.sym),
+            .argc = x.argc,
+            .has_block = x.has_block != 0,
+        } },
         .push2 => |x| .{ .push2 = .{ .a = x.a, .b = x.b } },
         .pop2 => |x| .{ .pop2 = .{ .a = x.a, .b = x.b } },
         .frame_setup => |x| .{ .frame_setup = .{ .slots = x.slots, .preserved = &.{} } },
@@ -1168,13 +1290,13 @@ test "the widest layout occupies the bits it claims to" {
     // only raw bits can see. `brif` because it is the widest: three operands and a
     // pad, so a field at the wrong offset moves a value somewhere visible here.
     //
-    //   falsy 22 ─┐    truthy 11 ─┐   cond 3 ─┐  ┌─ op .brif = 18
-    const want: u64 = 0x0000_0016_000b_0312;
+    //   falsy 22 ─┐    truthy 11 ─┐   cond 3 ─┐  ┌─ op .brif = 21
+    const want: u64 = 0x0000_0016_000b_0315;
     const word = try encodeInsn(&pools, .{
         .brif = .{ .cond = 3, .truthy = 11, .falsy = 22 },
     });
     try testing.expectEqual(want, word);
-    try testing.expectEqual(@as(u64, 18), @intFromEnum(Op.brif));
+    try testing.expectEqual(@as(u64, 21), @intFromEnum(Op.brif));
 }
 
 test "define_method encodes a child index and a pooled name" {
@@ -1241,6 +1363,55 @@ test "define_class encodes a child index and a pooled name" {
     try testing.expectEqual(@as(u8, 3), dc.cbase);
     try testing.expectEqual(@as(u8, 5), dc.cref);
     try testing.expectEqual(@as(u8, 7), dc.super);
+}
+
+test "make_block encodes a child index, three registers, and an arity" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const globals = try Globals.init(mem);
+    defer globals.deinit(mem);
+
+    const cfg = try function_mod.compileScope(mem, globals,
+        \\ def foo; end
+        \\ def bar; end
+    );
+    defer cfg.deinit();
+
+    var pools: Pools = .{ .mem = mem, .rt = vm.rt, .children = cfg.children };
+    defer pools.deinit();
+
+    // The second child, so a hardcoded 0 fails.
+    const word = try encodeInsn(&pools, .{
+        .make_block = .{ .dst = 2, .self = 3, .cref = 4, .blk = 5, .arity = 1, .func = cfg.children[1] },
+    });
+    const mb = (try decode(word)).make_block;
+    try testing.expectEqual(@as(u16, 1), mb.child);
+    try testing.expectEqual(@as(u8, 2), mb.dst);
+    try testing.expectEqual(@as(u8, 3), mb.self);
+    try testing.expectEqual(@as(u8, 4), mb.cref);
+    try testing.expectEqual(@as(u8, 5), mb.blk);
+    try testing.expectEqual(@as(u8, 1), mb.arity);
+}
+
+test "call round-trips its has_block bit" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    var pools: Pools = .{ .mem = mem, .rt = vm.rt, .children = &.{} };
+    defer pools.deinit();
+
+    const with = (try decode(try encodeInsn(&pools, .{
+        .call = .{ .name = "each", .argc = 1, .has_block = true },
+    }))).call;
+    try testing.expect(with.has_block != 0);
+
+    const without = (try decode(try encodeInsn(&pools, .{
+        .call = .{ .name = "each", .argc = 1 },
+    }))).call;
+    try testing.expectEqual(@as(u8, 0), without.has_block);
 }
 
 test "the pools dedup" {

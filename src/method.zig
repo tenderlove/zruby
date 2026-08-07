@@ -21,9 +21,11 @@ pub const RMethod = struct {
     };
 
     /// Which of `func` and `iseq` is the live one.
+    /// The .block_given? one is so we can implement block_given?
     pub const Kind = enum(u8) {
         native,
         iseq,
+        block_given,
     };
 
     header: ObjectHeader,
@@ -45,6 +47,24 @@ pub const RMethod = struct {
     /// method's cref is fixed at definition time and its body has to resolve constants
     /// through it on every later call. `qnil` for `.native`.
     cref: Value,
+
+    /// A frame-special method (see `Kind`). Holds no references and no code of
+    /// its own — the kind byte is the entire payload.
+    pub fn initFrameSpecial(mem: *Heap, kind: Kind, arity: i32, visibility: Visibility) !Value {
+        std.debug.assert(kind == .block_given);
+        const words = try mem.allocCell(@sizeOf(RMethod));
+        const m: *RMethod = @ptrCast(words.ptr);
+        m.* = .{
+            .header = .{ .bits = .{ .layout = .method } },
+            .kind = kind,
+            .visibility = visibility,
+            .arity = arity,
+            .func = 0,
+            .iseq = Value.qnil,
+            .cref = Value.qnil,
+        };
+        return Value.fromHeapPtr(m);
+    }
 
     /// A native method. Holds no references, so nothing to root across the allocation.
     pub fn init(mem: *Heap, func: usize, arity: i32, visibility: Visibility) !Value {
@@ -129,3 +149,58 @@ pub const RCRef = struct {
         return k;
     }
 };
+
+pub const RBlock = struct {
+    header: ObjectHeader,
+    iseq: Value,
+    cref: Value,
+    self: Value,
+    /// The block of the frame this block was created in, or qnil.
+    block: Value,
+    /// Required parameter count, checked strictly at invocation. Real procs
+    /// are lenient; revisit when Proc exists.
+    arity: i32,
+
+    /// All four references are the caller's by-value copies, invisible to the
+    /// collector — held, then read back, the same shape as `RMethod.initISeq`.
+    pub fn init(mem: *Heap, iseq: Value, cref: Value, self_v: Value, block: Value, arity: i32) !Value {
+        const scope = mem.scope();
+        defer scope.release();
+        const seq = scope.holdRef(iseq);
+        const cr = scope.holdRef(cref);
+        const slf = scope.holdRef(self_v);
+        const blk = scope.holdRef(block);
+
+        const words = try mem.allocCell(@sizeOf(RBlock));
+        const b: *RBlock = @ptrCast(words.ptr);
+        b.* = .{
+            .header = .{ .bits = .{ .layout = .block } },
+            .iseq = seq.get(),
+            .cref = cr.get(),
+            .self = slf.get(),
+            .block = blk.get(),
+            .arity = arity,
+        };
+        return Value.fromHeapPtr(b);
+    }
+};
+
+/// A frame's method slot holds whichever code object is running — an `RMethod`
+/// for a method (or class body), an `RBlock` for a block. These two accessors
+/// are what the interpreter's frame-relative reads (`Views.reload`,
+/// `load_cref`) go through so neither caller carries the layout switch.
+pub fn codeIseq(v: Value) Value {
+    return switch (object.headerOf(v).bits.layout) {
+        .method => v.cast(RMethod).iseq,
+        .block => v.cast(RBlock).iseq,
+        else => unreachable,
+    };
+}
+
+pub fn codeCref(v: Value) Value {
+    return switch (object.headerOf(v).bits.layout) {
+        .method => v.cast(RMethod).cref,
+        .block => v.cast(RBlock).cref,
+        else => unreachable,
+    };
+}

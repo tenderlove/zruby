@@ -31,6 +31,12 @@ fn scope_node_init(node: *const c.pm_node_t, scope: *pm_scope_node_t, prev: ?*pm
             scope.*.body = cast.*.body;
             scope.*.locals = cast.*.locals;
         },
+        c.PM_BLOCK_NODE => {
+            const cast: *const c.pm_block_node_t = @ptrCast(node);
+            scope.*.parameters = cast.*.parameters;
+            scope.*.body = cast.*.body;
+            scope.*.locals = cast.*.locals;
+        },
         else => {
             std.debug.print("unknown type {s}\n", .{c.pm_node_type_to_str(node.*.type)});
             return error.NotImplementedError;

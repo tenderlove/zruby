@@ -19,6 +19,17 @@ class Integer
     self == 0
   end
 
+  def times
+    if block_given?
+      i = 0
+      while i < self
+        yield i
+        i = i + 1
+      end
+    end
+    self
+  end
+
   def succ
     self + 1
   end

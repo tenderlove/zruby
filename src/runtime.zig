@@ -328,6 +328,19 @@ pub const Runtime = struct {
         try self.methodTableSet(cls.get(), id, m.get());
     }
 
+    /// Register a frame-special method (`RMethod.initFrameSpecial`) on `class`.
+    pub fn defineFrameSpecialMethod(self: *Runtime, class: Value, name: []const u8, kind: RMethod.Kind, arity: i32) !void {
+        const id = try self.intern(name);
+
+        const scope = self.heap.scope();
+        defer scope.release();
+        const cls = scope.holdRef(class);
+        // Private, as Kernel#block_given? is — not that visibility is checked yet.
+        const m = scope.holdRef(try RMethod.initFrameSpecial(&self.heap, kind, arity, .private));
+
+        try self.methodTableSet(cls.get(), id, m.get());
+    }
+
     pub fn defineISeqMethod(self: *Runtime, cref: Value, id: SymbolId, iseq: Value, arity: i32) !void {
         const scope = self.heap.scope();
         defer scope.release();
@@ -440,6 +453,9 @@ pub const Runtime = struct {
                 return func(self, recv, args);
             },
             .iseq => return error.NotImplemented,
+            // Answered from the caller's Ruby frame, which a Zig-side dispatch
+            // does not have.
+            .block_given => return error.NotImplemented,
         }
     }
 

@@ -9,6 +9,8 @@ pub const InstructionName = enum {
     call,
     define_method,
     define_class,
+    makeblock,
+    invokeblock,
     getparam,
     cond,
     jump,
@@ -22,6 +24,7 @@ pub const InstructionName = enum {
     loadtrue,
     loadfalse,
     loadcref,
+    loadblock,
     phi,
     tst,
 };
@@ -70,6 +73,9 @@ pub const Instruction = union(InstructionName) {
         recv: *Insn,
         name: []const u8,
         params: std.ArrayList(*Insn),
+        /// The block the call passes, or null for the ordinary blockless call.
+        /// Defaulted so the many block-less construction sites stay untouched.
+        block: ?*Insn = null,
     },
 
     define_method: struct {
@@ -88,6 +94,26 @@ pub const Instruction = union(InstructionName) {
         /// encoded word has one shape.
         superclass: *Insn,
         func: *Function,
+    },
+
+    /// Materialize an RBlock: the compiled body plus the three values its
+    /// invocation re-establishes. `block` is the *creator's* block (a
+    /// `loadblock`), captured so `yield` inside the block reaches the
+    /// enclosing method's block.
+    makeblock: struct {
+        self: *Insn,
+        cref: *Insn,
+        block: *Insn,
+        func: *Function,
+        arity: u8,
+    },
+
+    /// Enter a block value. Call-like: clobbers registers, result in `ret`.
+    /// `self` comes from the RBlock at runtime, so unlike `call` there is no
+    /// receiver operand.
+    invokeblock: struct {
+        block: *Insn,
+        params: std.ArrayList(*Insn),
     },
 
     getparam: struct {
@@ -139,6 +165,8 @@ pub const Instruction = union(InstructionName) {
 
     loadcref: struct {},
 
+    loadblock: struct {},
+
     phi: struct {
         params: std.ArrayList(*Insn),
     },
@@ -149,13 +177,15 @@ pub const Instruction = union(InstructionName) {
 
     pub fn inputIter(self: Instruction) InputIter {
         return switch (self) {
-            .call => |x| .{ .head = x.recv, .rest = x.params.items },
+            .call => |x| .{ .head = x.recv, .head2 = x.block, .rest = x.params.items },
             .cond => |x| .{ .head = x.condition },
             .leave => |x| .{ .head = x.in },
             .tst => |x| .{ .head = x.in },
             .phi => |x| .{ .rest = x.params.items },
             .define_method => |x| .{ .head = x.recv, .head2 = x.cref },
             .define_class => |x| .{ .head = x.cbase, .head2 = x.cref, .head3 = x.superclass },
+            .makeblock => |x| .{ .head = x.self, .head2 = x.cref, .head3 = x.block },
+            .invokeblock => |x| .{ .head = x.block, .rest = x.params.items },
             .get_constant => |x| .{ .head = x.cref },
             .set_constant => |x| .{ .head = x.cref, .head2 = x.value },
             .get_cbase => |x| .{ .head = x.cref },
@@ -167,6 +197,7 @@ pub const Instruction = union(InstructionName) {
             .loadtrue,
             .loadfalse,
             .loadcref,
+            .loadblock,
             => .{},
         };
     }
@@ -203,6 +234,7 @@ pub const Instruction = union(InstructionName) {
         switch (self.*) {
             .call => |*x| x.params.deinit(alloc),
             .phi => |*x| x.params.deinit(alloc),
+            .invokeblock => |*x| x.params.deinit(alloc),
             else => {},
         }
     }
@@ -249,8 +281,8 @@ pub const InstructionListNode = struct {
 
     pub fn isCritical(self: InstructionListNode) bool {
         return switch (self.data) {
-            .call, .define_method, .define_class, .jump, .cond, .leave, .get_constant, .set_constant => true,
-            .loadi, .loadstr, .loadnil, .loadtrue, .loadfalse, .loadcref, .get_cbase, .getparam, .phi, .tst => false,
+            .call, .define_method, .define_class, .invokeblock, .jump, .cond, .leave, .get_constant, .set_constant => true,
+            .loadi, .loadstr, .loadnil, .loadtrue, .loadfalse, .loadcref, .loadblock, .get_cbase, .getparam, .phi, .tst, .makeblock => false,
         };
     }
 };
@@ -399,10 +431,33 @@ test "inputIter: operandless instructions yield nothing" {
         .{ .loadtrue = .{} },
         .{ .loadfalse = .{} },
         .{ .loadcref = .{} },
+        .{ .loadblock = .{} },
     };
 
     for (insns) |insn| {
         var it = insn.inputIter();
         try std.testing.expectEqual(null, it.next());
     }
+}
+
+test "inputIter: a call with a block yields recv, block, then params" {
+    const alloc = std.testing.allocator;
+
+    var recv = dummyNode(0);
+    var blk = dummyNode(1);
+    var arg0 = dummyNode(2);
+
+    var params: std.ArrayList(*Insn) = .empty;
+    defer params.deinit(alloc);
+    try params.append(alloc, &arg0);
+
+    const insn: Instruction = .{ .call = .{ .recv = &recv, .name = "each", .params = params, .block = &blk } };
+
+    // The block is a real operand the register allocator must keep live to the
+    // call — the staging copy reads it there.
+    var it = insn.inputIter();
+    try std.testing.expectEqual(&recv, it.next().?);
+    try std.testing.expectEqual(&blk, it.next().?);
+    try std.testing.expectEqual(&arg0, it.next().?);
+    try std.testing.expectEqual(null, it.next());
 }

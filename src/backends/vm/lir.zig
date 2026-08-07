@@ -23,15 +23,17 @@ pub const parcopy_spare: Reg = num_regs + 2;
 /// The argument parcopy is finished by the time this is needed, so it could
 /// share `parcopy_spare` — but only for that reason, so it gets its own.
 pub const ret_scratch: Reg = num_regs + 3;
+/// Where a call site stages the block it passes.
+pub const blk_transfer: Reg = num_regs + 4;
 
-/// Size of the whole register file: the allocatable set plus the four scratch
+/// Size of the whole register file: the allocatable set plus the five scratch
 /// registers above it. One named size, so a consumer that has to bound a register
 /// (an encoder narrowing `Reg` to a byte, a shadow stack in `verify`) has something
-/// to bound it *by* instead of repeating `num_regs + 4`.
-pub const total_regs: Reg = num_regs + 4;
+/// to bound it *by* instead of repeating `num_regs + 5`.
+pub const total_regs: Reg = num_regs + 5;
 
 comptime {
-    std.debug.assert(ret_scratch == total_regs - 1);
+    std.debug.assert(blk_transfer == total_regs - 1);
 }
 
 /// Arguments arrive in the bottom of the allocatable file and the result comes
@@ -66,6 +68,7 @@ pub const LirInsn = union(enum) {
     load: struct { dst: Reg, slot: Slot },
     store: struct { slot: Slot, src: Reg },
     load_cref: struct { dst: Reg },
+    load_block: struct { dst: Reg },
 
     load_const: struct { dst: Reg, val: Value },
     new_string: struct { dst: Reg, val: []const u8 },
@@ -76,10 +79,15 @@ pub const LirInsn = union(enum) {
     define_method: struct { cref: Reg, name: []const u8, func: *Function, arity: u8 },
     define_class: struct { cbase: Reg, cref: Reg, super: Reg, name: []const u8, func: *Function },
 
+    make_block: struct { dst: Reg, self: Reg, cref: Reg, blk: Reg, arity: u8, func: *Function },
+    invoke_block: struct { argc: u8 },
+
     /// Receiver in `arg(0)`, arguments in `arg(1)`..`arg(argc-1)`, result in
     /// `ret` — all moved into place by `mov`s the lowering emits, so nothing
-    /// here names a register. `argc` counts the receiver.
-    call: struct { name: []const u8, argc: u8 },
+    /// here names a register. `argc` counts the receiver. When `has_block`, the
+    /// block value was staged in `blk_transfer` by the same copies; the callee's
+    /// frame push moves it into the frame's block slot.
+    call: struct { name: []const u8, argc: u8, has_block: bool = false },
 
     /// Push 2 regs on the stack
     push2: struct { a: Reg, b: Reg },
@@ -240,6 +248,9 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval) ![
                 .loadcref => try out.append(mem, .{ .load_cref = .{
                     .dst = regOf(intervals, insn),
                 } }),
+                .loadblock => try out.append(mem, .{ .load_block = .{
+                    .dst = regOf(intervals, insn),
+                } }),
                 .loadtrue => try out.append(mem, .{ .load_const = .{
                     .dst = regOf(intervals, insn),
                     .val = .qtrue,
@@ -277,6 +288,15 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval) ![
                     .arity = x.arity,
                 } }),
                 .define_class => |x| try emitDefineClass(mem, arena, &out, intervals, insn, x),
+                .makeblock => |x| try out.append(mem, .{ .make_block = .{
+                    .dst = regOf(intervals, insn),
+                    .self = regOf(intervals, x.self),
+                    .cref = regOf(intervals, x.cref),
+                    .blk = regOf(intervals, x.block),
+                    .arity = x.arity,
+                    .func = x.func,
+                } }),
+                .invokeblock => |x| try emitInvokeBlock(mem, arena, &out, intervals, insn, x),
                 .call => |x| try emitCall(mem, arena, &out, intervals, insn, x),
 
                 .leave => |x| {
@@ -463,9 +483,22 @@ fn emitCall(
             .destination = arg(@intCast(i + 1)),
         });
     }
+    // The block rides the same parallel copy into its staging register: its
+    // allocated register may be an `arg(..)` the copies above overwrite, and
+    // one copy with all the sources read up front is what makes that safe.
+    if (call.block) |blk| {
+        try parallel.append(arena, .{
+            .source = regOf(intervals, blk),
+            .destination = blk_transfer,
+        });
+    }
     try emitCopies(mem, out, try sequentialize(arena, parallel.items));
 
-    try out.append(mem, .{ .call = .{ .name = call.name, .argc = @intCast(argc) } });
+    try out.append(mem, .{ .call = .{
+        .name = call.name,
+        .argc = @intCast(argc),
+        .has_block = call.block != null,
+    } });
 
     try emitResultTail(mem, out, intervals, insn, saved);
 }
@@ -496,7 +529,44 @@ fn emitDefineClass(
     try emitResultTail(mem, out, intervals, insn, saved);
 }
 
-/// Restore the survivors and move the result out of `ret`. 
+/// A block invocation is bracketed like a call site: survivors saved, result
+/// rescued from `ret`. 
+fn emitInvokeBlock(
+    mem: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    out: *std.ArrayList(LirInsn),
+    intervals: []Interval,
+    insn: *Insn,
+    ib: @FieldType(ir.Instruction, "invokeblock"),
+) !void {
+    const pos = insn.resolve().id;
+
+    const argc = ib.params.items.len + 1; // +1 for the self slot
+    if (argc > max_args) return error.TooManyArguments;
+
+    const saved = try survivors(arena, intervals, pos);
+    try emitPushRun(mem, out, saved);
+
+    var parallel: std.ArrayList(RegCopy) = .empty;
+    defer parallel.deinit(arena);
+    for (ib.params.items, 0..) |param, i| {
+        try parallel.append(arena, .{
+            .source = regOf(intervals, param),
+            .destination = arg(@intCast(i + 1)),
+        });
+    }
+    try parallel.append(arena, .{
+        .source = regOf(intervals, ib.block),
+        .destination = blk_transfer,
+    });
+    try emitCopies(mem, out, try sequentialize(arena, parallel.items));
+
+    try out.append(mem, .{ .invoke_block = .{ .argc = @intCast(argc) } });
+
+    try emitResultTail(mem, out, intervals, insn, saved);
+}
+
+/// Restore the survivors and move the result out of `ret`.
 fn emitResultTail(
     mem: std.mem.Allocator,
     out: *std.ArrayList(LirInsn),
@@ -774,6 +844,7 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
         .load => "load",
         .store => "store",
         .load_cref => "getcref",
+        .load_block => "getblock",
         .load_const => "const",
         .new_string => "string",
         .get_constant => "getconst",
@@ -782,6 +853,8 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
         .tst => "tst",
         .define_method => "def",
         .define_class => "defclass",
+        .make_block => "mkblock",
+        .invoke_block => "invkblock",
         .call => "call",
         .push2 => "push2",
         .pop2 => "pop2",
@@ -807,6 +880,7 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try writeReg(x.src, w);
         },
         .load_cref => |x| try writeReg(x.dst, w),
+        .load_block => |x| try writeReg(x.dst, w),
         .load_const => |x| {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
@@ -848,9 +922,25 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try w.print(", ", .{});
             try writeReg(x.cref, w);
         },
+        .make_block => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", ", .{});
+            try writeReg(x.self, w);
+            try w.print(", ", .{});
+            try writeReg(x.cref, w);
+            try w.print(", ", .{});
+            try writeReg(x.blk, w);
+            try w.print(", arity={d}", .{x.arity});
+        },
+        // Like `call`: the block is in `blk_transfer`, arguments in `arg(1)..`.
+        .invoke_block => |x| try w.print("argc={d}", .{x.argc}),
         // No registers to name: the receiver and arguments are in `arg(0)..` by
-        // the time this runs, put there by the `mov`s just above it.
-        .call => |x| try w.print("\"{s}\", argc={d}", .{ x.name, x.argc }),
+        // the time this runs, put there by the `mov`s just above it (and the
+        // block, when there is one, in `blk_transfer`).
+        .call => |x| {
+            try w.print("\"{s}\", argc={d}", .{ x.name, x.argc });
+            if (x.has_block) try w.print(", block", .{});
+        },
         // Two arms rather than one: unlike `frame_setup`/`frame_teardown`, which
         // share the named `Frame`, these are distinct anonymous struct types and a
         // shared capture group will not compile.

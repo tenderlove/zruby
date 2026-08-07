@@ -98,3 +98,41 @@ test "builtins load and their methods dispatch" {
     try testing.expectEqual(Value.qfalse, try evalSnippet(vm, "3.zero?"));
     try testing.expectEqual(@as(i64, 8), (try evalSnippet(vm, "7.succ")).toInt());
 }
+
+test "block_given? is a real method, so redefinition shadows it" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // Own VM: this pollutes Object's method table on purpose.
+    const shadowed = try evalSnippet(vm,
+        \\def block_given?
+        \\  42
+        \\end
+        \\def m
+        \\  block_given?
+        \\end
+        \\m { }
+    );
+    try testing.expectEqual(@as(i64, 42), shadowed.toInt());
+}
+
+test "Integer#times is a Ruby-implemented iterator" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    // No local capture yet, so the block can't accumulate into a local —
+    // observe via the return value (`times` returns self) and via a constant,
+    // which a block *can* write: it goes through the block's captured cref,
+    // not the local scope. Reading it back in a second snippet also proves the
+    // write landed on Object and not somewhere transient.
+    const n = try evalSnippet(vm, "3.times { |i| LAST = i }");
+    try testing.expectEqual(3, n.toInt());
+    try testing.expectEqual(2, (try evalSnippet(vm, "LAST")).toInt());
+
+    // Blockless: the `block_given?` guard makes it a no-op rather than a
+    // NoBlockGiven error.
+    try testing.expectEqual(5, (try evalSnippet(vm, "5.times")).toInt());
+}

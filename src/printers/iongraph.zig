@@ -212,6 +212,7 @@ pub const IonGraph = struct {
         switch (insn) {
             .call => |cc| {
                 try out.append(a, @intCast(cc.recv.id));
+                if (cc.block) |b| try out.append(a, @intCast(b.id));
                 for (cc.params.items) |p| try out.append(a, @intCast(p.id));
             },
             .cond => |co| try out.append(a, @intCast(co.condition.id)),
@@ -232,8 +233,17 @@ pub const IonGraph = struct {
                 try out.append(a, @intCast(d.cref.id));
                 try out.append(a, @intCast(d.superclass.id));
             },
+            .makeblock => |m| {
+                try out.append(a, @intCast(m.self.id));
+                try out.append(a, @intCast(m.cref.id));
+                try out.append(a, @intCast(m.block.id));
+            },
+            .invokeblock => |i| {
+                try out.append(a, @intCast(i.block.id));
+                for (i.params.items) |p| try out.append(a, @intCast(p.id));
+            },
             .get_cbase => |g| try out.append(a, @intCast(g.cref.id)),
-            .getparam, .jump, .loadi, .loadstr, .loadnil, .loadtrue, .loadfalse, .loadcref => {},
+            .getparam, .jump, .loadi, .loadstr, .loadnil, .loadtrue, .loadfalse, .loadcref, .loadblock => {},
         }
     }
 
@@ -321,6 +331,7 @@ pub const IonGraph = struct {
             .loadtrue => "true",
             .loadfalse => "false",
             .loadcref => "cref",
+            .loadblock => "block",
             .getparam => "param",
             .get_constant => "getconst",
             .set_constant => "setconst",
@@ -328,6 +339,8 @@ pub const IonGraph = struct {
             .call => "call",
             .define_method => "def_method",
             .define_class => "def_class",
+            .makeblock => "mkblock",
+            .invokeblock => "invkblock",
             .jump => "jump",
             .cond => "brif",
             .leave => "return",
@@ -351,7 +364,7 @@ pub const IonGraph = struct {
         switch (insn) {
             .loadi => |i| try w.print(" {d}", .{i.val}),
             .loadstr => |i| try w.print(" \"{s}\"", .{i.val}),
-            .loadtrue, .loadfalse, .loadnil, .loadcref => {},
+            .loadtrue, .loadfalse, .loadnil, .loadcref, .loadblock => {},
             .getparam => |i| try w.print(" {d}", .{i.index}),
             .get_constant => |i| {
                 try w.print(" ", .{});
@@ -377,6 +390,10 @@ pub const IonGraph = struct {
                     try w.print(", ", .{});
                     try writeRef(w, p);
                 }
+                if (i.block) |b| {
+                    try w.print(", &", .{});
+                    try writeRef(w, b);
+                }
             },
             .phi => |i| {
                 for (i.params.items, 0..) |p, idx| {
@@ -387,6 +404,22 @@ pub const IonGraph = struct {
 
             .define_method => |i| try w.print(" %{s}", .{i.name}),
             .define_class => |i| try w.print(" %{s}", .{i.name}),
+            .makeblock => |i| {
+                try w.print(" ", .{});
+                try writeRef(w, i.self);
+                try w.print(", ", .{});
+                try writeRef(w, i.cref);
+                try w.print(", ", .{});
+                try writeRef(w, i.block);
+            },
+            .invokeblock => |i| {
+                try w.print(" ", .{});
+                try writeRef(w, i.block);
+                for (i.params.items) |p| {
+                    try w.print(", ", .{});
+                    try writeRef(w, p);
+                }
+            },
             .jump => |i| try w.print(" block{d}", .{i.target.name}),
             .cond => |i| {
                 try w.print(" ", .{});

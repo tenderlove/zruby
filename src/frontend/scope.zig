@@ -172,6 +172,7 @@ pub const Scope = struct {
                 switch (insn.data) {
                     .call => |*x| {
                         x.recv = x.recv.resolve();
+                        if (x.block) |b| x.block = b.resolve();
                         for (x.params.items) |*p| p.* = p.*.resolve();
                     },
                     .get_constant => |*x| x.cref = x.cref.resolve(),
@@ -195,8 +196,17 @@ pub const Scope = struct {
                         x.superclass = x.superclass.resolve();
                     },
                     .get_cbase => |*x| x.cref = x.cref.resolve(),
+                    .makeblock => |*x| {
+                        x.self = x.self.resolve();
+                        x.cref = x.cref.resolve();
+                        x.block = x.block.resolve();
+                    },
+                    .invokeblock => |*x| {
+                        x.block = x.block.resolve();
+                        for (x.params.items) |*p| p.* = p.*.resolve();
+                    },
                     // No instruction-typed operands.
-                    .getparam, .jump, .loadi, .loadstr, .loadnil, .loadtrue, .loadfalse, .loadcref => {},
+                    .getparam, .jump, .loadi, .loadstr, .loadnil, .loadtrue, .loadfalse, .loadcref, .loadblock => {},
                 }
             }
         }
@@ -281,6 +291,33 @@ pub const Scope = struct {
         } });
     }
 
+    pub fn pushMakeBlock(self: *Scope, self_op: *Insn, cref: *Insn, block: *Insn, func: *Function, arity: u8) !*Insn {
+        try self.children.append(self.allocator, func);
+        return try self.pushInsn(.{ .makeblock = .{
+            .self = self_op,
+            .cref = cref,
+            .block = block,
+            .func = func,
+            .arity = arity,
+        } });
+    }
+
+    pub fn pushInvokeBlock(self: *Scope, block: *Insn, params: std.ArrayList(*Insn)) !*Insn {
+        return try self.pushInsn(.{ .invokeblock = .{
+            .block = block,
+            .params = params,
+        } });
+    }
+
+    pub fn pushCallWithBlock(self: *Scope, recv: *Insn, name: []const u8, params: std.ArrayList(*Insn), block: *Insn) !*Insn {
+        return try self.pushInsn(.{ .call = .{
+            .recv = recv,
+            .name = name,
+            .params = params,
+            .block = block,
+        } });
+    }
+
     pub fn pushPhi(self: *Scope, params: std.ArrayList(*Insn)) !*Insn {
         return try self.pushInsn(.{ .phi = .{
             .params = params,
@@ -342,6 +379,10 @@ pub const Scope = struct {
 
     pub fn pushLoadCref(self: *Scope) !*Insn {
         return try self.pushInsn(.{ .loadcref = .{} });
+    }
+
+    pub fn pushLoadBlock(self: *Scope) !*Insn {
+        return try self.pushInsn(.{ .loadblock = .{} });
     }
 
     pub fn pushLoadTrue(self: *Scope) !*Insn {

@@ -63,6 +63,7 @@ pub const Compiler = struct {
             c.PM_STRING_NODE => try cc.compileStringNode(scope, @ptrCast(node)),
             c.PM_TRUE_NODE => try cc.compileTrueNode(scope, @ptrCast(node)),
             c.PM_WHILE_NODE => try cc.compileWhileNode(scope, @ptrCast(node)),
+            c.PM_YIELD_NODE => try cc.compileYieldNode(scope, @ptrCast(node)),
             else => {
                 std.debug.print("unknown type {s}\n", .{c.pm_node_type_to_str(node.*.type)});
                 return error.NotImplementedError;
@@ -144,9 +145,61 @@ pub const Compiler = struct {
             }
         }
 
+        // A literal block is materialized here (an RBlock capturing self, the
+        // cref, and *this* frame's block — the last is what routes a `yield`
+        // written inside the block to the enclosing method's block); a `&blk`
+        // argument is just an expression whose value travels the same operand.
+        const block_op: ?*Insn = if (node.*.block) |blk_node| switch (c.PM_NODE_TYPE(blk_node)) {
+            c.PM_BLOCK_NODE => blk: {
+                const bn: *const c.pm_block_node_t = @ptrCast(blk_node);
+                const requireds: usize = if (bn.*.parameters) |bp| req: {
+                    if (c.PM_NODE_TYPE(bp) != c.PM_BLOCK_PARAMETERS_NODE) return error.NotImplementedError;
+                    const cast: *const c.pm_block_parameters_node_t = @ptrCast(bp);
+                    const inner: ?*const c.pm_parameters_node_t = @ptrCast(cast.*.parameters);
+                    break :req if (inner) |p| p.*.requireds.size else 0;
+                } else 0;
+                if (requireds > std.math.maxInt(u8)) return error.NotImplementedError;
+
+                const scope_node = try prism.pmNewScopeNode(@ptrCast(blk_node));
+                const block_scope = try cc.compileScopeNode(scope, &scope_node);
+                const block_cfg = try block_scope.cfg(cc.allocator);
+
+                const self_op = try scope.readVariable(try cc.dedupString("self"), scope.currentBlock());
+                const cref = try scope.readVariable(try cc.dedupString("%cref"), scope.currentBlock());
+                const cur_blk = try scope.pushLoadBlock();
+                break :blk try scope.pushMakeBlock(self_op, cref, cur_blk, block_cfg, @intCast(requireds));
+            },
+            c.PM_BLOCK_ARGUMENT_NODE => blk: {
+                const ban: *const c.pm_block_argument_node_t = @ptrCast(blk_node);
+                // Bare `&` forwarding has no expression.
+                const expr = ban.*.expression orelse return error.NotImplementedError;
+                break :blk try cc.compileNode(scope, expr);
+            },
+            else => return error.NotImplementedError,
+        } else null;
+
         // Get a pooled string that's owned by the VM
         const name = try cc.globals.getString(method_name);
-        return try scope.pushCall(recv_op, name, params);
+        return if (block_op) |b|
+            try scope.pushCallWithBlock(recv_op, name, params, b)
+        else
+            try scope.pushCall(recv_op, name, params);
+    }
+
+    fn compileYieldNode(cc: *Compiler, scope: *Scope, node: *const c.pm_yield_node_t) !*Insn {
+        var params: std.ArrayList(*Insn) = .empty;
+
+        if (node.*.arguments) |argnode| {
+            const arg_size = argnode.*.arguments.size;
+            const args = argnode.*.arguments.nodes[0..arg_size];
+
+            for (args) |arg| {
+                try params.append(cc.allocator, (try cc.compileNode(scope, arg)));
+            }
+        }
+
+        const blk = try scope.pushLoadBlock();
+        return try scope.pushInvokeBlock(blk, params);
     }
 
     fn compileClassNode(cc: *Compiler, scope: *Scope, node: *const c.pm_class_node_t) !*Insn {
@@ -195,6 +248,12 @@ pub const Compiler = struct {
         const parameters_node: ?*const c.pm_parameters_node_t = if (node.*.parameters) |params|
             switch (c.PM_NODE_TYPE(params)) {
                 c.PM_PARAMETERS_NODE => @ptrCast(params),
+                // A block's `|x, y|` — a wrapper whose `parameters` is the same
+                // ParametersNode a `def` carries (null for `{ || }`).
+                c.PM_BLOCK_PARAMETERS_NODE => blk: {
+                    const cast: *const c.pm_block_parameters_node_t = @ptrCast(params);
+                    break :blk @ptrCast(cast.*.parameters);
+                },
                 else => {
                     std.debug.print("unknown parameter type {s}\n", .{c.pm_node_type_to_str(params.*.type)});
                     return error.NotImplementedError;
@@ -215,6 +274,7 @@ pub const Compiler = struct {
                 const cast: *const c.pm_class_node_t = @ptrCast(ast_node);
                 break :blk try cc.globals.getString(cc.stringFromId(cast.*.name));
             },
+            c.PM_BLOCK_NODE => "block",
             else => {
                 std.debug.print("can't get name for {s}\n", .{c.pm_node_type_to_str(ast_node.*.type)});
                 return error.NotImplementedError;
@@ -236,17 +296,30 @@ pub const Compiler = struct {
             keywords_list = &params.*.keywords;
             posts_list = &params.*.posts;
 
+            // `nodes` is null when the list is empty (`def foo(&b)`), and
+            // slicing a null [*c] pointer traps even at length zero.
             if (requireds_list) |listptr| {
-                const list = listptr.*.nodes[0..listptr.*.size];
-                for (list, 0..) |param, i| {
-                    // We only expect required parameter nodes here.
-                    std.debug.assert(c.PM_NODE_TYPE(param) == c.PM_REQUIRED_PARAMETER_NODE);
-                    const p: *const c.pm_required_parameter_node_t = @ptrCast(param);
+                if (listptr.*.size > 0) {
+                    const list = listptr.*.nodes[0..listptr.*.size];
+                    for (list, 0..) |param, i| {
+                        // We only expect required parameter nodes here.
+                        std.debug.assert(c.PM_NODE_TYPE(param) == c.PM_REQUIRED_PARAMETER_NODE);
+                        const p: *const c.pm_required_parameter_node_t = @ptrCast(param);
 
-                    const name = try cc.dedupString(cc.stringFromId(p.*.name));
-                    const value = try scope.pushGetParam(i + param_base);
-                    try scope.writeVariable(name, scope.currentBlock(), value);
+                        const name = try cc.dedupString(cc.stringFromId(p.*.name));
+                        const value = try scope.pushGetParam(i + param_base);
+                        try scope.writeVariable(name, scope.currentBlock(), value);
+                    }
                 }
+            }
+
+            // `def foo(&b)`: an RBlock is first-class, so reifying the block
+            // parameter is just binding the frame's block slot to the local.
+            // (Proc#call on it is separate, future work.)
+            if (params.*.block) |blk_param| {
+                if (blk_param.*.name == 0) return error.NotImplementedError; // anonymous `&`
+                const name = try cc.dedupString(cc.stringFromId(blk_param.*.name));
+                try scope.writeVariable(name, scope.currentBlock(), try scope.pushLoadBlock());
             }
         }
 
@@ -411,10 +484,13 @@ pub const Compiler = struct {
     }
 
     fn compileLocalVariableReadNode(cc: *Compiler, scope: *Scope, node: *const c.pm_local_variable_write_node_t) !*Insn {
+        // FIXME: support local variable reads in blocks
+        if (node.*.depth != 0) return error.NotImplementedError;
         return try scope.readVariable(try cc.dedupString(cc.stringFromId(node.*.name)), scope.currentBlock());
     }
 
     fn compileLocalVariableOperatorWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_local_variable_operator_write_node_t) !*Insn {
+        if (node.*.depth != 0) return error.NotImplementedError; // capture — see the read node
         const name = try cc.dedupString(cc.stringFromId(node.*.name));
         const recv = try scope.readVariable(name, scope.currentBlock());
 
@@ -435,6 +511,7 @@ pub const Compiler = struct {
     }
 
     fn compileLocalVariableWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_local_variable_write_node_t) !*Insn {
+        if (node.*.depth != 0) return error.NotImplementedError; // capture — see the read node
         const out = try cc.compileNode(scope, node.*.value);
         try scope.writeVariable(cc.stringFromId(node.*.name), scope.currentBlock(), out);
         return out;

@@ -86,6 +86,10 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             try printOpnd(insn, w);
             try w.print(" = cref", .{});
         },
+        .loadblock => {
+            try printOpnd(insn, w);
+            try w.print(" = block", .{});
+        },
         .loadtrue => {
             try printOpnd(insn, w);
             try w.print(" = true", .{});
@@ -126,6 +130,10 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
                 try w.print(", ", .{});
                 try printOpnd(p, w);
             }
+            if (i.block) |b| {
+                try w.print(", &", .{});
+                try printOpnd(b, w);
+            }
         },
         .define_method => |i| {
             try printOpnd(insn, w);
@@ -143,6 +151,25 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             try printOpnd(i.cref, w);
             try w.print(", ", .{});
             try printOpnd(i.superclass, w);
+        },
+        .makeblock => |i| {
+            try printOpnd(insn, w);
+            try w.print(" = mkblock ", .{});
+            try printOpnd(i.self, w);
+            try w.print(", ", .{});
+            try printOpnd(i.cref, w);
+            try w.print(", ", .{});
+            try printOpnd(i.block, w);
+            try w.print(", arity={d}", .{i.arity});
+        },
+        .invokeblock => |i| {
+            try printOpnd(insn, w);
+            try w.print(" = invkblock ", .{});
+            try printOpnd(i.block, w);
+            for (i.params.items) |p| {
+                try w.print(", ", .{});
+                try printOpnd(p, w);
+            }
         },
         .tst => |i| {
             try printOpnd(insn, w);
