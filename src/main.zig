@@ -303,6 +303,9 @@ fn showValue(w: *std.Io.Writer, value: Value) !void {
             // Never a result either: an ISeq is bytecode, reached from a control
             // frame or (later) a method table, never from a register.
             .iseq => return w.writeAll("#<ISeq>"),
+            // A cref does sit in a register — `%cref` is an ordinary operand — but it
+            // is never what an expression evaluates to, because no Ruby syntax names it.
+            .cref => return w.writeAll("#<CRef>"),
         }
     }
 

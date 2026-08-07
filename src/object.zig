@@ -15,6 +15,7 @@ const RClass = class.RClass;
 const RArray = @import("array.zig").RArray;
 const ArrayBuffer = @import("array.zig").ArrayBuffer;
 const RMethod = @import("method.zig").RMethod;
+const RCRef = @import("method.zig").RCRef;
 const RISeq = @import("iseq.zig").RISeq;
 
 pub const Layout = enum(u8) {
@@ -28,6 +29,7 @@ pub const Layout = enum(u8) {
     st_hash,
     method,
     iseq,
+    cref,
     // bignum, object, ... (later)
 };
 
@@ -118,6 +120,7 @@ pub fn sizeOf(v: Value) usize {
         // can hand us a stale class here because we never look.
         .class, .module => @sizeOf(RClass),
         .method => @sizeOf(RMethod),
+        .cref => @sizeOf(RCRef),
         // Variable-length like the buffers above: header + inline constant entries.
         // The type is private to `class.zig`, so the size comes from there.
         .const_table => class.constTableCellSize(v),
@@ -182,6 +185,14 @@ pub fn forEachReference(
         .st_hash => hash.stHashForEachRef(v, ctx, visit),
         // A native method holds only a raw function pointer and an arity — no refs.
         .method => {},
+        // Both of a cref's fields. Tracing `next` is what keeps a whole lexical chain
+        // alive from its innermost scope, which is the only thing that holds one: an
+        // inner cref is reachable from running code, its outer ones only through here.
+        .cref => {
+            const cref = v.cast(RCRef);
+            if (cref.class_or_self.isHeapObject()) visit(ctx, &cref.class_or_self);
+            if (cref.next.isHeapObject()) visit(ctx, &cref.next);
+        },
         .iseq => {
             const iseq = cast(RISeq, v);
             if (iseq.consts.isHeapObject()) visit(ctx, &iseq.consts);
@@ -204,7 +215,7 @@ pub fn forEachReference(
 pub fn finalize(v: Value, backing: std.mem.Allocator) void {
     _ = backing;
     switch (headerOf(v).bits.layout) {
-        .string, .array, .array_buffer, .class, .module, .const_table, .hash, .st_hash, .method, .iseq => {},
+        .string, .array, .array_buffer, .class, .module, .const_table, .hash, .st_hash, .method, .iseq, .cref => {},
     }
 }
 
@@ -240,6 +251,48 @@ test "layout and class are independent: a String subclass still sizes and scans 
         }
     }.f);
     try testing.expectEqual(my_string, seen.?);
+}
+
+test "a cref reports the class it names and the scope outside it" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const outer_class = try RClass.init(&heap, Value.qnil, Value.absent, Value.absent);
+    const outer = try RCRef.init(&heap, outer_class, Value.qnil, .public);
+    const inner_class = try RClass.init(&heap, Value.qnil, Value.absent, Value.absent);
+    const inner = try RCRef.init(&heap, inner_class, outer, .public);
+
+    // Exactly two, and not three: a cref is classless, so the `header.class` slot every
+    // other object contributes is `absent` here and the tracer skips it.
+    var seen: [4]Value = @splat(Value.absent);
+    var count: usize = 0;
+    var ctx = .{ .seen = &seen, .count = &count };
+    forEachReference(inner, &ctx, struct {
+        fn f(c: *@TypeOf(ctx), slot: *Value) void {
+            c.seen[c.count.*] = slot.*;
+            c.count.* += 1;
+        }
+    }.f);
+
+    try testing.expectEqual(2, count);
+    try testing.expectEqual(inner_class, seen[0]);
+    // The one that matters: an outer scope is reachable through this slot and no other,
+    // so a cref that failed to report `next` would have the enclosing scope swept while
+    // code inside it was still running.
+    try testing.expectEqual(outer, seen[1]);
+
+    // ...and the outermost scope terminates the walk with an immediate, not a pointer.
+    count = 0;
+    forEachReference(outer, &ctx, struct {
+        fn f(c: *@TypeOf(ctx), slot: *Value) void {
+            c.seen[c.count.*] = slot.*;
+            c.count.* += 1;
+        }
+    }.f);
+    try testing.expectEqual(1, count);
+    try testing.expectEqual(outer_class, seen[0]);
 }
 
 test "a string's only reference is its class" {

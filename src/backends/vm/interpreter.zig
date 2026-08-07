@@ -102,7 +102,13 @@ pub const VM = struct {
         const outermost = self.frame == null;
 
         const regs = &self.regs;
-        if (outermost) regs[lir.ret] = .qnil;
+        // The outermost frame has no caller to have set up its arguments, so `eval` is
+        // the caller: `self` (nil until there is a `main` object) and the lexical scope
+        // the program is read in. An inner frame arrives with both already in place.
+        if (outermost) {
+            regs[lir.arg(0)] = .qnil;
+            regs[lir.arg(1)] = self.rt.top_cref;
+        }
 
         // Published before anything below can allocate, because this is what roots the
         // sequence for the rest of the call — see `ControlFrame.iseq`.
@@ -165,19 +171,15 @@ pub const VM = struct {
                 continue :vm v.opAt(pc);
             },
             .get_constant => {
-                // FIXME: Needs to read the CREF
                 const x: GetConstant = @bitCast(v.words[pc]);
-                regs[x.dst] = self.rt.constGet(v.syms[x.sym]) orelse return error.NameError;
+                regs[x.dst] = self.rt.crefConstGet(regs[x.cref], v.syms[x.sym]) orelse return error.NameError;
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
             .set_constant => {
-                // FIXME: Needs to read the CREF. Binding on `cObject` is the store
-                // counterpart to `constGet` scanning it — top-level only, until classes
-                // carry a cref of their own.
                 const x: SetConstant = @bitCast(v.words[pc]);
                 self.sp = sp;
-                try self.rt.constSet(self.rt.cObject, v.syms[x.sym], regs[x.src]);
+                try self.rt.crefConstSet(regs[x.cref], v.syms[x.sym], regs[x.src]);
                 v.reload();
                 pc += 1;
                 continue :vm v.opAt(pc);

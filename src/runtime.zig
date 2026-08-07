@@ -5,6 +5,7 @@ const RString = @import("string.zig").RString;
 const RClass = @import("class.zig").RClass;
 const RArray = @import("array.zig").RArray;
 const RMethod = @import("method.zig").RMethod;
+const RCRef = @import("method.zig").RCRef;
 const object = @import("object.zig");
 const Gc = @import("gc.zig").Gc;
 const Heap = @import("heap.zig").Heap;
@@ -67,6 +68,17 @@ pub const Runtime = struct {
     cTrueClass: Value = Value.absent,
     cFalseClass: Value = Value.absent,
 
+    /// The lexical scope a top-level program runs in: `Object`, with nothing outside
+    /// it. `VM.eval` hands this to the outermost frame as its `%cref` argument, which
+    /// is what makes `Foo = 1` at the top of a file bind into `Object`.
+    ///
+    /// Built once and reused rather than made per `eval` for the ordinary reason a
+    /// singleton is: two top-level evaluations are the same lexical scope, and if they
+    /// were not — `load(path, wrap: true)` wraps the program in an anonymous module —
+    /// the caller would be passing its own cref in anyway. A `Value` field, so the
+    /// field walk in `forEachRoot` roots it with no list to update.
+    top_cref: Value = Value.absent,
+
     pub fn init(mem: std.mem.Allocator, gc: Gc) !*Runtime {
         const rt = try mem.create(Runtime);
         errdefer mem.destroy(rt);
@@ -124,6 +136,9 @@ pub const Runtime = struct {
 
         self.cFalseClass = try self.defineClassUnder(self.cObject, "FalseClass", self.cObject);
         try self.registerGlobal(self.cFalseClass);
+
+        // The outermost lexical scope, now that there is an `Object` for it to name.
+        self.top_cref = try RCRef.init(&self.heap, self.cObject, Value.qnil, .public);
 
         // Built-in methods, now that the classes they hang off of exist.
         try RObject.initialize(self);
@@ -261,6 +276,27 @@ pub const Runtime = struct {
         // against `Object`'s table — the counterpart to `defineConst`/`constSet` binding
         // there. `null` when no constant by that name is bound.
         return object.cast(RClass, self.cObject).constGet(id);
+    }
+
+    pub fn crefConstGet(self: *const Runtime, cref: Value, id: SymbolId) ?Value {
+        _ = self;
+        const innermost = cref.cast(RCRef);
+
+        var scope: ?*RCRef = innermost;
+        while (scope) |s| : (scope = s.outer()) {
+            if (s.crefClass().cast(RClass).constGet(id)) |found| return found;
+        }
+
+        var klass = innermost.crefClass().cast(RClass).super;
+        while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
+            if (klass.cast(RClass).constGet(id)) |found| return found;
+        }
+
+        return null;
+    }
+
+    pub fn crefConstSet(self: *Runtime, cref: Value, id: SymbolId, val: Value) !void {
+        try self.constSet(cref.cast(RCRef).crefClass(), id, val);
     }
 
     pub fn defineMethod(self: *Runtime, class: Value, name: []const u8, func: NativeFn, arity: i32) !void {
@@ -586,4 +622,125 @@ test "the core class fields are roots in their own right, so relocation updates 
 
     const str = try rt.newString("hello");
     try testing.expectEqual(rt.cString, rt.classOf(str));
+}
+
+test "a constant read searches the lexical chain before the class hierarchy" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    // Handles throughout, because every step here allocates and the collector is
+    // registered: a bare local naming a class would be a pre-relocation address by the
+    // time the next `RCRef.init` returned.
+    const scope = rt.heap.scope();
+    defer scope.release();
+
+    // `class Outer; class Inner; ...; end; end`, hand-built — nothing compiles a class
+    // body yet. Note what `Inner` is *not*: a subclass of `Outer`. Both descend from
+    // `Object`, so the lexical relationship between them exists nowhere in the class
+    // graph, which is the entire reason a cref chain is a separate structure.
+    const outer_class = scope.holdRef(try rt.defineClass("Outer", rt.cObject));
+    const inner_class = scope.holdRef(try rt.defineClass("Inner", rt.cObject));
+
+    const foo = try rt.intern("Foo");
+    try rt.constSet(rt.cObject, foo, Value.fromInt(1)); // ::Foo
+    try rt.constSet(outer_class.get(), foo, Value.fromInt(2)); // Outer::Foo
+
+    const outer_cref = scope.holdRef(try RCRef.init(&rt.heap, outer_class.get(), rt.top_cref, .public));
+    const inner_cref = scope.holdRef(try RCRef.init(&rt.heap, inner_class.get(), outer_cref.get(), .public));
+
+    // `Inner` names no constant of its own and its ancestry runs straight to `Object`,
+    // so a lookup that knew only the class graph would answer 1. The enclosing scope
+    // gets there first.
+    try testing.expectEqual(Value.fromInt(2), rt.crefConstGet(inner_cref.get(), foo));
+
+    // A name no enclosing scope binds still reaches the top level, because `Object` is
+    // both the outermost scope and an ancestor of everything.
+    const bar = try rt.intern("Bar");
+    try rt.constSet(rt.cObject, bar, Value.fromInt(3));
+    try testing.expectEqual(Value.fromInt(3), rt.crefConstGet(inner_cref.get(), bar));
+
+    // And a name nothing binds is a miss rather than a nil — what `get_constant` turns
+    // into a NameError.
+    try testing.expectEqual(null, rt.crefConstGet(inner_cref.get(), try rt.intern("Nope")));
+}
+
+test "a constant read falls back to the ancestors of the innermost scope" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+
+    const parent = scope.holdRef(try rt.defineClass("Parent", rt.cObject));
+    const child = scope.holdRef(try rt.defineClass("Child", parent.get()));
+
+    const foo = try rt.intern("Foo");
+    try rt.constSet(parent.get(), foo, Value.fromInt(7));
+
+    // The mirror of the test above: `Parent` appears in the cref chain nowhere — the
+    // chain is `Child`, then top level — and is found only as `Child`'s superclass.
+    // Inheritance and lexical nesting are separate searches and this is the other one.
+    const cref = scope.holdRef(try RCRef.init(&rt.heap, child.get(), rt.top_cref, .public));
+    try testing.expectEqual(Value.fromInt(7), rt.crefConstGet(cref.get(), foo));
+}
+
+test "a constant assignment binds in the innermost lexical scope" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+
+    const outer_class = scope.holdRef(try rt.defineClass("Outer", rt.cObject));
+    const cref = scope.holdRef(try RCRef.init(&rt.heap, outer_class.get(), rt.top_cref, .public));
+
+    const foo = try rt.intern("Foo");
+    try rt.crefConstSet(cref.get(), foo, Value.fromInt(5));
+
+    // Bound on `Outer` and nowhere else. A read searches outward; a write never does,
+    // so `Foo = 5` inside a class body is `Outer::Foo` even when `::Foo` already exists.
+    try testing.expectEqual(Value.fromInt(5), outer_class.get().cast(RClass).constGet(foo));
+    try testing.expectEqual(null, rt.constGet(foo));
+
+    // The top-level cref is the same mechanism with a chain of one, and it is what
+    // makes `Foo = 1` at the top of a file an `Object` constant.
+    try rt.crefConstSet(rt.top_cref, foo, Value.fromInt(6));
+    try testing.expectEqual(Value.fromInt(6), rt.constGet(foo).?);
+}
+
+test "an outer lexical scope is held alive by the cref chain and nothing else" {
+    if (build_options.gc_backend != .zig) return error.SkipZigTest;
+
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+
+    // An anonymous scope: no constant names this class, so the only reference to it in
+    // the whole heap is the `class_or_self` slot of a cref that is itself reachable
+    // only through the `next` slot of the inner one. Both edges have to be traced or
+    // the chain is swept out from under running code.
+    const anon = try RClass.init(&rt.heap, try rt.newString("anon"), rt.cObject, rt.cClass);
+    const outer_cref = try RCRef.init(&rt.heap, anon, rt.top_cref, .public);
+    const inner = scope.holdRef(try RCRef.init(&rt.heap, rt.cObject, outer_cref, .public));
+
+    const foo = try rt.intern("Foo");
+    try rt.constSet(inner.get().cast(RCRef).outer().?.class_or_self, foo, Value.fromInt(9));
+
+    rt.gc.gc_compact = true;
+    _ = rt.gc.collect(&rt.heap, rt);
+
+    // Re-derived through the held inner cref rather than off the locals above, which
+    // the compacting collection has just invalidated. Reading the constant back is what
+    // proves the whole chain survived: it dereferences `next`, then `class_or_self`,
+    // then that class's constant table.
+    const survived = inner.get().cast(RCRef).outer().?;
+    try testing.expect(rt.gc.isLive(inner.get().cast(RCRef).next));
+    try testing.expectEqual(Value.fromInt(9), survived.class_or_self.cast(RClass).constGet(foo));
+    try testing.expectEqual(Value.fromInt(9), rt.crefConstGet(inner.get(), foo));
 }

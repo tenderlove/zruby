@@ -61,10 +61,10 @@ pub const RClass = struct {
         heap.writeRef(Value.fromHeapPtr(self), &self.classpath, classpath);
     }
 
-    /// Look up a constant by name, or `qnil` if this class defines none by that name.
+    /// Look up a constant by name, or `null` if this class defines none by that name.
     /// A binary search: `constSet` keeps the table sorted by `SymbolId`.
     pub fn constGet(self: *RClass, name: SymbolId) ?Value {
-        if (!self.constants.isHeapObject()) return Value.qnil;
+        if (!self.constants.isHeapObject()) return null;
         return self.constants.cast(ConstTable).get(name);
     }
 
@@ -213,8 +213,8 @@ test "class constants: sorted insert and binary-search lookup" {
     const c = try symbols.intern(testing.allocator, "C");
     const d = try symbols.intern(testing.allocator, "D");
 
-    // An unknown name reads as `qnil`, before any table has even been allocated.
-    try testing.expectEqual(Value.qnil, rclass.constGet(a));
+    // An unknown name is a miss, before any table has even been allocated.
+    try testing.expectEqual(null, rclass.constGet(a));
 
     // ...but defined out of order, so the sorted insert has to shift existing entries.
     try rclass.constSet(&heap, c, Value.fromInt(3));
@@ -240,7 +240,7 @@ test "class constants: sorted insert and binary-search lookup" {
     try testing.expectEqual(Value.fromInt(30), rclass.constGet(c));
     try testing.expectEqual(@as(usize, 4), table.len);
 
-    // A still-undefined name is `qnil`.
+    // A still-undefined name is a miss, now that there is a table to miss in.
     const unknown = try symbols.intern(testing.allocator, "Z");
     try testing.expectEqual(null, rclass.constGet(unknown));
 }
