@@ -104,6 +104,11 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             try printOpnd(i.cref, w);
             try w.print(", %{s}", .{i.name});
         },
+        .get_cbase => |i| {
+            try printOpnd(insn, w);
+            try w.print(" = get_cbase ", .{});
+            try printOpnd(i.cref, w);
+        },
         // No `vN =` prefix: this defines nothing, so naming a destination would
         // advertise a value the backend never allocates a register for.
         .set_constant => |i| {
@@ -129,6 +134,15 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             try w.print(", %{s}, ", .{i.name});
             try printOpnd(i.cref, w);
             try w.print(", arity={d}", .{i.arity});
+        },
+        .define_class => |i| {
+            try printOpnd(insn, w);
+            try w.print(" = def_class ", .{});
+            try printOpnd(i.cbase, w);
+            try w.print(", %{s}, ", .{i.name});
+            try printOpnd(i.cref, w);
+            try w.print(", ", .{});
+            try printOpnd(i.superclass, w);
         },
         .tst => |i| {
             try printOpnd(insn, w);

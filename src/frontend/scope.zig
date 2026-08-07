@@ -189,6 +189,12 @@ pub const Scope = struct {
                         x.recv = x.recv.resolve();
                         x.cref = x.cref.resolve();
                     },
+                    .define_class => |*x| {
+                        x.cbase = x.cbase.resolve();
+                        x.cref = x.cref.resolve();
+                        x.superclass = x.superclass.resolve();
+                    },
+                    .get_cbase => |*x| x.cref = x.cref.resolve(),
                     // No instruction-typed operands.
                     .getparam, .jump, .loadi, .loadstr, .loadnil, .loadtrue, .loadfalse, .loadcref => {},
                 }
@@ -256,6 +262,17 @@ pub const Scope = struct {
         } });
     }
 
+    pub fn pushDefineClass(self: *Scope, cbase: *Insn, name: []const u8, cref: *Insn, superclass: *Insn, func: *Function) !*Insn {
+        try self.children.append(self.allocator, func);
+        return try self.pushInsn(.{ .define_class = .{
+            .cbase = cbase,
+            .name = name,
+            .cref = cref,
+            .superclass = superclass,
+            .func = func,
+        } });
+    }
+
     pub fn pushCall(self: *Scope, recv: *Insn, name: []const u8, params: std.ArrayList(*Insn)) !*Insn {
         return try self.pushInsn(.{ .call = .{
             .recv = recv,
@@ -293,6 +310,10 @@ pub const Scope = struct {
 
     pub fn pushSetConstant(self: *Scope, cref: *Insn, name: []const u8, value: *Insn) !*Insn {
         return try self.pushInsn(.{ .set_constant = .{ .cref = cref, .name = name, .value = value } });
+    }
+
+    pub fn pushGetCbase(self: *Scope, cref: *Insn) !*Insn {
+        return try self.pushInsn(.{ .get_cbase = .{ .cref = cref } });
     }
 
     pub fn pushTest(self: *Scope, in: *Insn) !*Insn {

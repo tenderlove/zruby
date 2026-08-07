@@ -256,6 +256,9 @@ fn whyEvalStopped(err: vm_interp.VM.Error) []const u8 {
         error.EmptyISeq => "it compiled to no instructions at all",
         error.StackOverflow => "it nested too deeply — out of value stack",
         error.NameError => "it reads a constant nothing has defined",
+        error.NotAClass => "it opens a class body on a constant that is not a class, or under something that is not a class or module",
+        error.SuperClassMismatch => "it reopens a class with an explicit superclass different from the one it already has",
+        error.SuperClassMustBeAClass => "it names a superclass expression that is not a class",
         error.OutOfMemory => "the process ran out of memory",
     };
 }

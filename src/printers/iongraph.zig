@@ -227,6 +227,12 @@ pub const IonGraph = struct {
                 try out.append(a, @intCast(d.recv.id));
                 try out.append(a, @intCast(d.cref.id));
             },
+            .define_class => |d| {
+                try out.append(a, @intCast(d.cbase.id));
+                try out.append(a, @intCast(d.cref.id));
+                try out.append(a, @intCast(d.superclass.id));
+            },
+            .get_cbase => |g| try out.append(a, @intCast(g.cref.id)),
             .getparam, .jump, .loadi, .loadstr, .loadnil, .loadtrue, .loadfalse, .loadcref => {},
         }
     }
@@ -318,8 +324,10 @@ pub const IonGraph = struct {
             .getparam => "param",
             .get_constant => "getconst",
             .set_constant => "setconst",
+            .get_cbase => "get_cbase",
             .call => "call",
             .define_method => "def_method",
+            .define_class => "def_class",
             .jump => "jump",
             .cond => "brif",
             .leave => "return",
@@ -356,6 +364,10 @@ pub const IonGraph = struct {
                 try w.print(", %{s}, ", .{i.name});
                 try writeRef(w, i.value);
             },
+            .get_cbase => |i| {
+                try w.print(" ", .{});
+                try writeRef(w, i.cref);
+            },
 
             .call => |i| {
                 try w.print(" ", .{});
@@ -374,6 +386,7 @@ pub const IonGraph = struct {
             },
 
             .define_method => |i| try w.print(" %{s}", .{i.name}),
+            .define_class => |i| try w.print(" %{s}", .{i.name}),
             .jump => |i| try w.print(" block{d}", .{i.target.name}),
             .cond => |i| {
                 try w.print(" ", .{});

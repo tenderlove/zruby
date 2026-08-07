@@ -71,8 +71,10 @@ pub const LirInsn = union(enum) {
     new_string: struct { dst: Reg, val: []const u8 },
     get_constant: struct { dst: Reg, cref: Reg, name: []const u8 },
     set_constant: struct { cref: Reg, name: []const u8, src: Reg },
+    get_cbase: struct { dst: Reg, cref: Reg },
     tst: struct { dst: Reg, src: Reg },
     define_method: struct { cref: Reg, name: []const u8, func: *Function, arity: u8 },
+    define_class: struct { cbase: Reg, cref: Reg, super: Reg, name: []const u8, func: *Function },
 
     /// Receiver in `arg(0)`, arguments in `arg(1)`..`arg(argc-1)`, result in
     /// `ret` — all moved into place by `mov`s the lowering emits, so nothing
@@ -260,6 +262,10 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval) ![
                     .name = x.name,
                     .src = regOf(intervals, x.value),
                 } }),
+                .get_cbase => |x| try out.append(mem, .{ .get_cbase = .{
+                    .dst = regOf(intervals, insn),
+                    .cref = regOf(intervals, x.cref),
+                } }),
                 .tst => |x| try out.append(mem, .{ .tst = .{
                     .dst = regOf(intervals, insn),
                     .src = regOf(intervals, x.in),
@@ -270,6 +276,7 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval) ![
                     .func = x.func,
                     .arity = x.arity,
                 } }),
+                .define_class => |x| try emitDefineClass(mem, arena, &out, intervals, insn, x),
                 .call => |x| try emitCall(mem, arena, &out, intervals, insn, x),
 
                 .leave => |x| {
@@ -424,12 +431,7 @@ fn regOf(intervals: []Interval, insn: *Insn) Reg {
 }
 
 /// The call sequence: save what spans the call, move the receiver and arguments
-/// into the argument registers, call, then get the result out.
-///
-/// The restore is what forces the shape of the tail. It can clobber `ret` — `ret`
-/// is `arg(0)` is register 0, so a survivor may well live there — which is why
-/// the result goes to `ret_scratch` first and only reaches its allocated register
-/// once the restores are done.
+/// into the argument registers, call, then get the result out (`emitResultTail`).
 fn emitCall(
     mem: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -464,6 +466,45 @@ fn emitCall(
     try emitCopies(mem, out, try sequentialize(arena, parallel.items));
 
     try out.append(mem, .{ .call = .{ .name = call.name, .argc = @intCast(argc) } });
+
+    try emitResultTail(mem, out, intervals, insn, saved);
+}
+
+/// The class body is entered like a callee, so the site is bracketed like a call
+/// site: survivors saved before, result rescued from `ret` after.
+fn emitDefineClass(
+    mem: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    out: *std.ArrayList(LirInsn),
+    intervals: []Interval,
+    insn: *Insn,
+    dc: @FieldType(ir.Instruction, "define_class"),
+) !void {
+    const pos = insn.resolve().id;
+
+    const saved = try survivors(arena, intervals, pos);
+    try emitPushRun(mem, out, saved);
+
+    try out.append(mem, .{ .define_class = .{
+        .cbase = regOf(intervals, dc.cbase),
+        .cref = regOf(intervals, dc.cref),
+        .super = regOf(intervals, dc.superclass),
+        .name = dc.name,
+        .func = dc.func,
+    } });
+
+    try emitResultTail(mem, out, intervals, insn, saved);
+}
+
+/// Restore the survivors and move the result out of `ret`. 
+fn emitResultTail(
+    mem: std.mem.Allocator,
+    out: *std.ArrayList(LirInsn),
+    intervals: []Interval,
+    insn: *Insn,
+    saved: []const Reg,
+) !void {
+    const pos = insn.resolve().id;
 
     if (!resultLive(intervals, pos)) {
         // Nothing reads the result, so there is nothing to rescue from `ret`
@@ -737,8 +778,10 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
         .new_string => "string",
         .get_constant => "getconst",
         .set_constant => "setconst",
+        .get_cbase => "getcbase",
         .tst => "tst",
         .define_method => "def",
+        .define_class => "defclass",
         .call => "call",
         .push2 => "push2",
         .pop2 => "pop2",
@@ -792,6 +835,18 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
         .define_method => |x| {
             try writeReg(x.cref, w);
             try w.print(", %{s}, arity={d}", .{ x.name, x.arity });
+        },
+        .define_class => |x| {
+            try writeReg(x.cbase, w);
+            try w.print(", %{s}, ", .{x.name});
+            try writeReg(x.cref, w);
+            try w.print(", ", .{});
+            try writeReg(x.super, w);
+        },
+        .get_cbase => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", ", .{});
+            try writeReg(x.cref, w);
         },
         // No registers to name: the receiver and arguments are in `arg(0)..` by
         // the time this runs, put there by the `mov`s just above it.

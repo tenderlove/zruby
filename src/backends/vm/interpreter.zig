@@ -8,6 +8,7 @@ const RString = @import("../../string.zig").RString;
 const ArrayBuffer = @import("../../array.zig").ArrayBuffer;
 const RISeq = @import("../../iseq.zig").RISeq;
 const RMethod = @import("../../method.zig").RMethod;
+const RCRef = @import("../../method.zig").RCRef;
 const object = @import("../../object.zig");
 const Gc = @import("../../gc.zig").Gc;
 const Runtime = @import("../../runtime.zig").Runtime;
@@ -26,6 +27,9 @@ pub const VM = struct {
         StackOverflow,
         OutOfMemory,
         NameError,
+        NotAClass,
+        SuperClassMismatch,
+        SuperClassMustBeAClass,
     };
 
     /// Size of the value stack, in `Value`s. One allocation for the whole VM: a frame
@@ -193,6 +197,12 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
+            .get_cbase => {
+                const x: CbaseGet = @bitCast(v.words[pc]);
+                regs[x.dst] = object.cast(RCRef, regs[x.cref]).crefClass();
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
             .push2 => {
                 const x: Pair = @bitCast(v.words[pc]);
                 if (sp + 2 > self.stack.len) return error.StackOverflow;
@@ -272,6 +282,44 @@ pub const VM = struct {
                 try self.rt.defineISeqMethod(regs[x.cref], v.syms[x.sym], v.children[x.child], x.arity);
                 v.reload();
                 pc += 1;
+                continue :vm v.opAt(pc);
+            },
+            .define_class => {
+                const x: DefClass = @bitCast(v.words[pc]);
+                self.sp = sp;
+
+                // defineClassISeq allocates an RMethod thing that we push on
+                // the stack.  When we evaluate the class body, it'll use that
+                // RMethod to look up the cref which will point at the newly
+                // allocated class
+                const mv = try self.rt.defineClassISeq(
+                    regs[x.cbase],
+                    v.syms[x.sym],
+                    regs[x.super],
+                    regs[x.cref],
+                    v.children[x.child],
+                );
+
+                // Entered like an iseq call, not defined-and-moved-on like a
+                // method: the body runs now, with the class as `self` and the
+                // frame's method slot carrying the body's cref for `load_cref`.
+                // Its `leave` puts the body's value in `ret`, which is where the
+                // lowering's tail expects the result of `define_class`.
+                if (sp + frame_header_len > self.stack.len) return error.StackOverflow;
+                self.stack[sp + frame_prev_fp] = Value.fromInt(@intCast(fp));
+                self.stack[sp + frame_ret_pc] = Value.fromInt(@intCast(pc + 1));
+                self.stack[sp + frame_method] = mv;
+                // Nothing allocates between `defineClassISeq` returning and this
+                // read, so the by-value `mv` is still good.
+                regs[lir.arg(0)] = object.cast(RCRef, object.cast(RMethod, mv).cref).crefClass();
+                fp = sp;
+                sp += frame_header_len;
+                base = fp + frame_header_len;
+                self.sp = sp;
+                self.fp = fp;
+                v.method = &self.stack[fp + frame_method];
+                v.reload();
+                pc = 0;
                 continue :vm v.opAt(pc);
             },
             .frame_setup => {
@@ -429,8 +477,10 @@ pub const Op = enum(u8) {
     new_string,
     get_constant,
     set_constant,
+    get_cbase,
     tst,
     define_method,
+    define_class,
     call,
     push2,
     pop2,
@@ -474,9 +524,11 @@ pub const GetConstant = packed struct(u64) { op: Op, dst: u8, cref: u8, sym: u16
 /// register here is read, not written, and a site that reads `x.dst` off one of these
 /// is a bug the names should catch.
 pub const SetConstant = packed struct(u64) { op: Op, cref: u8, src: u8, sym: u16, _pad: u24 = 0 };
+pub const CbaseGet = packed struct(u64) { op: Op, dst: u8, cref: u8, _pad: u40 = 0 };
 /// `sym`, here and in `Call`, indexes the ISeq's symbol pool: a method name is an id,
 /// resolved once at encode time rather than looked up per call.
 pub const Def = packed struct(u64) { op: Op, cref: u8, sym: u16, child: u16, arity: u8, _pad: u8 = 0 };
+pub const DefClass = packed struct(u64) { op: Op, cbase: u8, cref: u8, super: u8, sym: u16, child: u16 };
 /// `cache` is reserved and encoded 0 — where a monomorphic inline cache index goes
 /// once dispatch exists. Free to leave room for now, a format change to add later.
 pub const Call = packed struct(u64) { op: Op, argc: u8, sym: u16, cache: u16 = 0, _pad: u16 = 0 };
@@ -493,8 +545,10 @@ pub const Encoded = union(Op) {
     new_string: Str,
     get_constant: GetConstant,
     set_constant: SetConstant,
+    get_cbase: CbaseGet,
     tst: Mov,
     define_method: Def,
+    define_class: DefClass,
     call: Call,
     push2: Pair,
     pop2: Pair,
@@ -521,8 +575,10 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .new_string => .{ .new_string = @bitCast(word) },
         .get_constant => .{ .get_constant = @bitCast(word) },
         .set_constant => .{ .set_constant = @bitCast(word) },
+        .get_cbase => .{ .get_cbase = @bitCast(word) },
         .tst => .{ .tst = @bitCast(word) },
         .define_method => .{ .define_method = @bitCast(word) },
+        .define_class => .{ .define_class = @bitCast(word) },
         .call => .{ .call = @bitCast(word) },
         .push2 => .{ .push2 = @bitCast(word) },
         .pop2 => .{ .pop2 = @bitCast(word) },
@@ -679,12 +735,25 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
             .src = try p.reg(x.src),
             .sym = try p.symbolIndex(x.name),
         }),
+        .get_cbase => |x| @bitCast(CbaseGet{
+            .op = .get_cbase,
+            .dst = try p.reg(x.dst),
+            .cref = try p.reg(x.cref),
+        }),
         .define_method => |x| @bitCast(Def{
             .op = .define_method,
             .cref = try p.reg(x.cref),
             .sym = try p.symbolIndex(x.name),
             .child = try p.childIndex(x.func),
             .arity = x.arity,
+        }),
+        .define_class => |x| @bitCast(DefClass{
+            .op = .define_class,
+            .cbase = try p.reg(x.cbase),
+            .cref = try p.reg(x.cref),
+            .super = try p.reg(x.super),
+            .sym = try p.symbolIndex(x.name),
+            .child = try p.childIndex(x.func),
         }),
         .call => |x| @bitCast(Call{
             .op = .call,
@@ -811,6 +880,7 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
             .src = x.src,
         } },
         .tst => |x| .{ .tst = .{ .dst = x.dst, .src = x.src } },
+        .get_cbase => |x| .{ .get_cbase = .{ .dst = x.dst, .cref = x.cref } },
         .define_method => |x| .{ .define_method = .{
             .cref = x.cref,
             .name = try symbolAt(rt, iseq, x.sym),
@@ -819,6 +889,16 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
             else
                 return error.ChildIndexOutOfRange,
             .arity = x.arity,
+        } },
+        .define_class => |x| .{ .define_class = .{
+            .cbase = x.cbase,
+            .cref = x.cref,
+            .super = x.super,
+            .name = try symbolAt(rt, iseq, x.sym),
+            .func = if (x.child < func.children.len)
+                func.children[x.child]
+            else
+                return error.ChildIndexOutOfRange,
         } },
         .call => |x| .{ .call = .{ .name = try symbolAt(rt, iseq, x.sym), .argc = x.argc } },
         .push2 => |x| .{ .push2 = .{ .a = x.a, .b = x.b } },
@@ -1088,13 +1168,13 @@ test "the widest layout occupies the bits it claims to" {
     // only raw bits can see. `brif` because it is the widest: three operands and a
     // pad, so a field at the wrong offset moves a value somewhere visible here.
     //
-    //   falsy 22 ─┐    truthy 11 ─┐   cond 3 ─┐  ┌─ op .brif = 16
-    const want: u64 = 0x0000_0016_000b_0310;
+    //   falsy 22 ─┐    truthy 11 ─┐   cond 3 ─┐  ┌─ op .brif = 18
+    const want: u64 = 0x0000_0016_000b_0312;
     const word = try encodeInsn(&pools, .{
         .brif = .{ .cond = 3, .truthy = 11, .falsy = 22 },
     });
     try testing.expectEqual(want, word);
-    try testing.expectEqual(@as(u64, 16), @intFromEnum(Op.brif));
+    try testing.expectEqual(@as(u64, 18), @intFromEnum(Op.brif));
 }
 
 test "define_method encodes a child index and a pooled name" {
@@ -1131,6 +1211,36 @@ test "define_method encodes a child index and a pooled name" {
     try testing.expectError(error.ChildNotFound, encodeInsn(&pools, .{
         .define_method = .{ .cref = 0, .name = "nope", .func = cfg, .arity = 0 },
     }));
+}
+
+test "define_class encodes a child index and a pooled name" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const globals = try Globals.init(mem);
+    defer globals.deinit(mem);
+
+    const cfg = try function_mod.compileScope(mem, globals,
+        \\ def foo; end
+        \\ class Bar; end
+    );
+    defer cfg.deinit();
+
+    var pools: Pools = .{ .mem = mem, .rt = vm.rt, .children = cfg.children };
+    defer pools.deinit();
+
+    // The second child, so a hardcoded 0 fails.
+    const word = try encodeInsn(&pools, .{
+        .define_class = .{ .cbase = 3, .cref = 5, .super = 7, .name = "Bar", .func = cfg.children[1] },
+    });
+    const dc = (try decode(word)).define_class;
+    try testing.expectEqual(@as(u16, 1), dc.child);
+    try testing.expectEqualStrings("Bar", vm.rt.symbols.nameOf(pools.symbols.items[dc.sym]));
+    // The three register operands sharing the word with `sym` and `child`.
+    try testing.expectEqual(@as(u8, 3), dc.cbase);
+    try testing.expectEqual(@as(u8, 5), dc.cref);
+    try testing.expectEqual(@as(u8, 7), dc.super);
 }
 
 test "the pools dedup" {

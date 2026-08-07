@@ -8,12 +8,14 @@ pub const InstructionList = std.DoublyLinkedList;
 pub const InstructionName = enum {
     call,
     define_method,
+    define_class,
     getparam,
     cond,
     jump,
     leave,
     get_constant,
     set_constant,
+    get_cbase,
     loadi,
     loadstr,
     loadnil,
@@ -24,19 +26,21 @@ pub const InstructionName = enum {
     tst,
 };
 
-/// Forward iterator over an instruction's value inputs. Up to two fixed
+/// Forward iterator over an instruction's value inputs. Up to three fixed
 /// operands (`head` — a call's receiver, a cond's condition, a leave/tst input
-/// — then `head2`) are yielded first, then any variadic operands (`rest` — call
-/// args or phi params). Instructions with no value inputs yield nothing.
+/// — then `head2`, then `head3`) are yielded first, then any variadic operands
+/// (`rest` — call args or phi params). Instructions with no value inputs yield
+/// nothing.
 ///
-/// `head2` rather than a two-element `rest`, because `rest` has to point at
+/// Fixed slots rather than a `rest` slice, because `rest` has to point at
 /// storage that outlives the iterator and `inputIter` takes its instruction by
 /// value: `call` and `phi` get away with it only because an `ArrayList`'s items
-/// live on the heap. A fixed pair with nowhere to borrow from — `set_constant`'s
-/// cref and value — needs a slot of its own.
+/// live on the heap. A fixed group with nowhere to borrow from — `set_constant`'s
+/// cref and value, `define_class`'s cbase/cref/superclass — needs slots of its own.
 pub const InputIter = struct {
     head: ?*Insn = null,
     head2: ?*Insn = null,
+    head3: ?*Insn = null,
     rest: []const *Insn = &[_]*Insn{},
     idx: usize = 0,
 
@@ -47,6 +51,10 @@ pub const InputIter = struct {
         }
         if (self.head2) |h| {
             self.head2 = null;
+            return h;
+        }
+        if (self.head3) |h| {
+            self.head3 = null;
             return h;
         }
         if (self.idx < self.rest.len) {
@@ -70,6 +78,16 @@ pub const Instruction = union(InstructionName) {
         cref: *Insn,
         func: *Function,
         arity: u8,
+    },
+
+    define_class: struct {
+        cbase: *Insn,
+        name: []const u8,
+        cref: *Insn,
+        /// `nil` means Object. Always an operand rather than an optional so the
+        /// encoded word has one shape.
+        superclass: *Insn,
+        func: *Function,
     },
 
     getparam: struct {
@@ -99,6 +117,10 @@ pub const Instruction = union(InstructionName) {
         cref: *Insn,
         name: []const u8,
         value: *Insn,
+    },
+
+    get_cbase: struct {
+        cref: *Insn,
     },
 
     loadi: struct {
@@ -133,8 +155,10 @@ pub const Instruction = union(InstructionName) {
             .tst => |x| .{ .head = x.in },
             .phi => |x| .{ .rest = x.params.items },
             .define_method => |x| .{ .head = x.recv, .head2 = x.cref },
+            .define_class => |x| .{ .head = x.cbase, .head2 = x.cref, .head3 = x.superclass },
             .get_constant => |x| .{ .head = x.cref },
             .set_constant => |x| .{ .head = x.cref, .head2 = x.value },
+            .get_cbase => |x| .{ .head = x.cref },
             .getparam,
             .jump,
             .loadi,
@@ -225,8 +249,8 @@ pub const InstructionListNode = struct {
 
     pub fn isCritical(self: InstructionListNode) bool {
         return switch (self.data) {
-            .call, .define_method, .jump, .cond, .leave, .get_constant, .set_constant => true,
-            .loadi, .loadstr, .loadnil, .loadtrue, .loadfalse, .loadcref, .getparam, .phi, .tst => false,
+            .call, .define_method, .define_class, .jump, .cond, .leave, .get_constant, .set_constant => true,
+            .loadi, .loadstr, .loadnil, .loadtrue, .loadfalse, .loadcref, .get_cbase, .getparam, .phi, .tst => false,
         };
     }
 };
@@ -307,6 +331,28 @@ test "inputIter: define_method yields its receiver then its cref" {
     var it = insn.inputIter();
     try std.testing.expectEqual(&recv, it.next().?);
     try std.testing.expectEqual(&cref, it.next().?);
+    try std.testing.expectEqual(null, it.next());
+}
+
+test "inputIter: define_class yields cbase, cref, then superclass" {
+    var cbase = dummyNode(0);
+    var cref = dummyNode(1);
+    var superclass = dummyNode(2);
+
+    const insn: Instruction = .{ .define_class = .{
+        .cbase = &cbase,
+        .name = "Foo",
+        .cref = &cref,
+        .superclass = &superclass,
+        .func = undefined,
+    } };
+
+    // All three are real operands the register allocator has to keep live to
+    // the definition, same as define_method's cref.
+    var it = insn.inputIter();
+    try std.testing.expectEqual(&cbase, it.next().?);
+    try std.testing.expectEqual(&cref, it.next().?);
+    try std.testing.expectEqual(&superclass, it.next().?);
     try std.testing.expectEqual(null, it.next());
 }
 

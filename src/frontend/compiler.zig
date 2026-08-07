@@ -40,6 +40,7 @@ pub const Compiler = struct {
             c.PM_BEGIN_NODE => try cc.compileBeginNode(scope, @ptrCast(node)),
             c.PM_BREAK_NODE => try cc.compileBreakNode(scope, @ptrCast(node)),
             c.PM_CALL_NODE => try cc.compileCallNode(scope, @ptrCast(node)),
+            c.PM_CLASS_NODE => try cc.compileClassNode(scope, @ptrCast(node)),
             c.PM_CONSTANT_READ_NODE => try cc.compileConstantReadNode(scope, @ptrCast(node)),
             c.PM_CONSTANT_WRITE_NODE => try cc.compileConstantWriteNode(scope, @ptrCast(node)),
             c.PM_DEF_NODE => try cc.compileDefNode(scope, @ptrCast(node)),
@@ -144,6 +145,35 @@ pub const Compiler = struct {
         return try scope.pushCall(recv_op, name, params);
     }
 
+    fn compileClassNode(cc: *Compiler, scope: *Scope, node: *const c.pm_class_node_t) !*Insn {
+        const cref = try scope.readVariable(try cc.dedupString("%cref"), scope.currentBlock());
+
+        const path = node.*.constant_path;
+        const cbase = switch (c.PM_NODE_TYPE(path)) {
+            c.PM_CONSTANT_READ_NODE => try scope.pushGetCbase(cref),
+            c.PM_CONSTANT_PATH_NODE => blk: {
+                const cast: *const c.pm_constant_path_node_t = @ptrCast(path);
+                // No parent means `class ::Foo` — the root cbase isn't wired yet.
+                const parent = cast.*.parent orelse return error.NotImplementedError;
+                break :blk try cc.compileNode(scope, parent);
+            },
+            else => return error.NotImplementedError,
+        };
+
+        const superclass = if (node.*.superclass) |sup|
+            try cc.compileNode(scope, sup)
+        else
+            try scope.pushLoadNil();
+
+        const class_name = try cc.globals.getString(cc.stringFromId(node.*.name));
+
+        const scope_node = try prism.pmNewScopeNode(@ptrCast(node));
+        const class_scope = try cc.compileScopeNode(scope, &scope_node);
+        const body_cfg = try class_scope.cfg(cc.allocator);
+
+        return try scope.pushDefineClass(cbase, class_name, cref, superclass, body_cfg);
+    }
+
     fn compileElseNode(cc: *Compiler, scope: *Scope, node: *const c.pm_else_node_t) !*Insn {
         if (node.*.statements) |stmt| {
             return cc.compileNode(scope, @ptrCast(stmt));
@@ -175,6 +205,10 @@ pub const Compiler = struct {
             c.PM_PROGRAM_NODE => "main",
             c.PM_DEF_NODE => blk: {
                 const cast: *const c.pm_def_node_t = @ptrCast(ast_node);
+                break :blk try cc.globals.getString(cc.stringFromId(cast.*.name));
+            },
+            c.PM_CLASS_NODE => blk: {
+                const cast: *const c.pm_class_node_t = @ptrCast(ast_node);
                 break :blk try cc.globals.getString(cc.stringFromId(cast.*.name));
             },
             else => {

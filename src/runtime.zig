@@ -341,6 +341,42 @@ pub const Runtime = struct {
         try self.methodTableSet(cls.get(), id, m.get());
     }
 
+    /// Returns an RMethod that is used as the context for evaluating the
+    /// class body.  The RMethod points at the cbase for the current class, so
+    /// everything will look up the right class.
+    pub fn defineClassISeq(self: *Runtime, cbase: Value, id: SymbolId, super: Value, outer_cref: Value, iseq: Value) !Value {
+        const scope = self.heap.scope();
+        defer scope.release();
+        // All by-value copies out of VM registers, invisible to the collector.
+        const base = scope.holdRef(cbase);
+        const sup = scope.holdRef(super);
+        const outer = scope.holdRef(outer_cref);
+        const seq = scope.holdRef(iseq);
+
+        if (!object.isClass(base.get()) and !object.isModule(base.get())) return error.NotAClass;
+        if (sup.get() != Value.qnil and !object.isClass(sup.get())) return error.SuperClassMustBeAClass;
+
+        const cls = if (base.get().cast(RClass).constGet(id)) |existing| reopen: {
+            if (!object.isClass(existing)) return error.NotAClass;
+            if (sup.get() != Value.qnil and existing.cast(RClass).super != sup.get()) {
+                return error.SuperClassMismatch;
+            }
+            break :reopen scope.holdRef(existing);
+        } else create: {
+            const classpath = try self.newString(self.symbols.nameOf(id));
+            const created = scope.holdRef(try self.classBoot(
+                classpath,
+                if (sup.get() == Value.qnil) self.cObject else sup.get(),
+            ));
+            // Set the class constant before executing the class body.
+            try self.constSet(base.get(), id, created.get());
+            break :create created;
+        };
+
+        const cref = scope.holdRef(try RCRef.init(&self.heap, cls.get(), outer.get(), .public));
+        return try RMethod.initISeq(&self.heap, seq.get(), cref.get(), 0, .public);
+    }
+
     fn methodTableSet(self: *Runtime, class: Value, id: SymbolId, m: Value) !void {
         const scope = self.heap.scope();
         defer scope.release();
