@@ -37,6 +37,7 @@ pub const Compiler = struct {
     fn compileNode(cc: *Compiler, scope: *Scope, node: *const c.pm_node_t) error{ NotImplementedError, OutOfMemory }!*Insn {
         // std.debug.print("--> compiling type {s} {} op: {any}\n", .{c.pm_node_type_to_str(node.*.type), op});
         const opnd = switch (node.*.type) {
+            c.PM_AND_NODE => try cc.compileAndNode(scope, @ptrCast(node)),
             c.PM_BEGIN_NODE => try cc.compileBeginNode(scope, @ptrCast(node)),
             c.PM_BREAK_NODE => try cc.compileBreakNode(scope, @ptrCast(node)),
             c.PM_CALL_NODE => try cc.compileCallNode(scope, @ptrCast(node)),
@@ -53,6 +54,7 @@ pub const Compiler = struct {
             c.PM_LOCAL_VARIABLE_WRITE_NODE => try cc.compileLocalVariableWriteNode(scope, @ptrCast(node)),
             c.PM_NEXT_NODE => try cc.compileNextNode(scope, @ptrCast(node)),
             c.PM_NIL_NODE => try scope.pushLoadNil(),
+            c.PM_OR_NODE => try cc.compileOrNode(scope, @ptrCast(node)),
             c.PM_REQUIRED_PARAMETER_NODE => try cc.compileRequiredParameterNode(scope, @ptrCast(node)),
             c.PM_RETURN_NODE => try cc.compileReturnNode(scope, @ptrCast(node)),
             c.PM_SCOPE_NODE => return error.NotImplementedError,
@@ -322,27 +324,69 @@ pub const Compiler = struct {
         }
     }
 
-    fn compilePredicate(cc: *Compiler, scope: *Scope, node: *const c.pm_node_t) !*Insn {
-        while (true) {
-            switch (node.*.type) {
-                c.PM_CALL_NODE, c.PM_LOCAL_VARIABLE_READ_NODE => {
-                    const val = try cc.compileNode(scope, node);
-                    return try scope.pushTest(val);
-                },
-                c.PM_INTEGER_NODE, c.PM_TRUE_NODE => {
-                    const val = try cc.compileNode(scope, node);
-                    return try scope.pushTest(val);
-                },
-                c.PM_NIL_NODE, c.PM_FALSE_NODE => {
-                    const val = try cc.compileNode(scope, node);
-                    return try scope.pushTest(val);
-                },
-                else => {
-                    std.debug.print("unknown type {s}\n", .{c.pm_node_type_to_str(node.*.type)});
-                    return error.NotImplementedError;
-                },
-            }
+    fn compileAndNode(cc: *Compiler, scope: *Scope, node: *const c.pm_and_node_t) !*Insn {
+        return cc.compileShortCircuit(scope, node.*.left, node.*.right, true);
+    }
+
+    fn compileOrNode(cc: *Compiler, scope: *Scope, node: *const c.pm_or_node_t) !*Insn {
+        return cc.compileShortCircuit(scope, node.*.left, node.*.right, false);
+    }
+
+    /// Short-circuit `&&`/`||`.
+    fn compileShortCircuit(cc: *Compiler, scope: *Scope, left_node: *c.pm_node_t, right_node: *c.pm_node_t, is_and: bool) !*Insn {
+        const left = try cc.compileNode(scope, left_node);
+
+        const eval_right = try scope.newBlock();
+        const short_circuit = try scope.newBlock();
+        const merge = try scope.newBlock();
+
+        // `&&`: a truthy left means the result depends on the right, so branch
+        // to eval_right; a falsy left short-circuits to `left`. `||` swaps the
+        // two targets. `cond` applies its own truthiness test, so the raw
+        // operand value is a fine condition.
+        if (is_and)
+            try scope.pushCond(left, eval_right, short_circuit)
+        else
+            try scope.pushCond(left, short_circuit, eval_right);
+
+        // Nobody else jumps into these two.
+        try scope.sealBlock(eval_right);
+        try scope.sealBlock(short_circuit);
+
+        // Evaluate the right operand. It jumps to merge first, so it is merge's
+        // predecessor 0 — the phi lists its value first to match.
+        scope.setCurrentBlock(eval_right);
+        const right = try cc.compileNode(scope, right_node);
+        const right_terminated = scope.currentBlock().isTerminated();
+        if (!right_terminated) {
+            try scope.pushJump(merge);
         }
+
+        // The short-circuit arm just carries `left` through to merge.
+        scope.setCurrentBlock(short_circuit);
+        try scope.pushJump(merge);
+
+        try scope.sealBlock(merge);
+        scope.setCurrentBlock(merge);
+
+        // If the right operand terminated its block (e.g. `a && return`), only
+        // the short-circuit arm reaches merge, so the value is just `left`.
+        if (right_terminated) {
+            return left;
+        }
+
+        var phi_params: std.ArrayList(*Insn) = .empty;
+        try phi_params.appendSlice(cc.allocator, &.{ right, left });
+        return try scope.pushPhi(phi_params);
+    }
+
+    /// A predicate is any expression evaluated for its truthiness: compile it
+    /// to a value, then `tst` it to a boolean. There is nothing type-specific to
+    /// do — `compileNode` already rejects genuinely unimplemented nodes — so this
+    /// takes anything an expression position takes (`self`, `a && b`, `!x`, ...).
+    fn compilePredicate(cc: *Compiler, scope: *Scope, node: *const c.pm_node_t) !*Insn {
+        const val = try cc.compileNode(scope, node);
+        return try scope.pushTest(val);
     }
 
     fn compileTrueNode(_: *Compiler, scope: *Scope, _: *const c.pm_true_node_t) !*Insn {

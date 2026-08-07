@@ -15,6 +15,7 @@ const Feature = struct {
 /// an earlier one defined — so this is an ordered list, not a directory scan.
 /// CRuby's `rb_call_builtin_inits` is the same hand-maintained list.
 const features = [_]Feature{
+    .{ .name = "object", .source = @embedFile("builtin/object.rb") },
     .{ .name = "numeric", .source = @embedFile("builtin/numeric.rb") },
     .{ .name = "nilclass", .source = @embedFile("builtin/nilclass.rb") },
 };
