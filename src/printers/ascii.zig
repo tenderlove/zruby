@@ -86,6 +86,14 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             try printOpnd(i.cref, w);
             try w.print(", %{s}", .{i.name});
         },
+        // No `vN =` prefix: this defines nothing, so naming a destination would
+        // advertise a value the backend never allocates a register for.
+        .set_constant => |i| {
+            try w.print("setconst ", .{});
+            try printOpnd(i.cref, w);
+            try w.print(", %{s}, ", .{i.name});
+            try printOpnd(i.value, w);
+        },
         .call => |i| {
             try printOpnd(insn, w);
             try w.print(" = call ", .{});

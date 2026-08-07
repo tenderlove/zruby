@@ -175,6 +175,10 @@ pub const Scope = struct {
                         for (x.params.items) |*p| p.* = p.*.resolve();
                     },
                     .get_constant => |*x| x.cref = x.cref.resolve(),
+                    .set_constant => |*x| {
+                        x.cref = x.cref.resolve();
+                        x.value = x.value.resolve();
+                    },
                     .cond => |*x| x.condition = x.condition.resolve(),
                     .leave => |*x| x.in = x.in.resolve(),
                     .phi => |*x| {
@@ -279,6 +283,10 @@ pub const Scope = struct {
 
     pub fn pushGetConstant(self: *Scope, cref: *Insn, name: []const u8) !*Insn {
         return try self.pushInsn(.{ .get_constant = .{ .cref = cref, .name = name } });
+    }
+
+    pub fn pushSetConstant(self: *Scope, cref: *Insn, name: []const u8, value: *Insn) !*Insn {
+        return try self.pushInsn(.{ .set_constant = .{ .cref = cref, .name = name, .value = value } });
     }
 
     pub fn pushTest(self: *Scope, in: *Insn) !*Insn {

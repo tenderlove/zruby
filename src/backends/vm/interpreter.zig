@@ -114,8 +114,8 @@ pub const VM = struct {
         // `self` to do it.
         //
         // All four die the instant the cell moves, and it can move at any allocation.
-        // Exactly two prongs allocate — `.new_string` and `.call` — and each reloads all
-        // four immediately after. Nothing enforces that statically; what catches a
+        // Exactly three prongs allocate — `.new_string`, `.set_constant` and `.call` —
+        // and each reloads all four immediately after. Nothing enforces that; what catches a
         // missed reload is `-Dgc-stress -Dgc-compact`, which relocates every survivor at
         // every allocation and poisons the vacated block, so a stale `words` decodes
         // `0xAAAA...` and stops at `error.InvalidOpcode` on the next dispatch. Verified
@@ -200,6 +200,24 @@ pub const VM = struct {
                 // FIXME: Needs to read the CREF
                 const x: GetConstant = @bitCast(words[pc]);
                 regs[x.dst] = self.rt.constGet(syms[x.sym]) orelse return error.NameError;
+                pc += 1;
+                continue :vm opOf(words[pc]);
+            },
+            .set_constant => {
+                // FIXME: Needs to read the CREF. Binding on `cObject` is the store
+                // counterpart to `constGet` scanning it — top-level only, until classes
+                // carry a cref of their own.
+                const x: SetConstant = @bitCast(words[pc]);
+                self.sp = sp;
+                // `regs[x.src]` is read into a `Value` before the call, and `constSet`
+                // roots it before its first allocation, so a heap value here survives a
+                // collection triggered by growing the table it is being stored into.
+                try self.rt.constSet(self.rt.cObject, syms[x.sym], regs[x.src]);
+                iseq = object.cast(RISeq, frame.iseq);
+                words = iseq.insns();
+                consts = iseq.constSlice();
+                lits = iseq.literalSlice();
+                syms = iseq.symbolIds();
                 pc += 1;
                 continue :vm opOf(words[pc]);
             },
@@ -314,14 +332,14 @@ const ControlFrame = struct {
 /// **Non-exhaustive on purpose.** Every one of the 256 byte values is then a valid
 /// `Op`, so `@enumFromInt` on a word is defined behaviour and the `_` prong is where
 /// a byte nobody encodes gets rejected. Exhaustive, it would be UB: `@enumFromInt`
-/// is unchecked in ReleaseFast, and with fifteen opcodes the dispatch mask is `& 0xf`
-/// — which admits 15, one past the end of a fifteen-entry jump table. That combination
-/// segfaults rather than trapping.
+/// is unchecked in ReleaseFast, and with seventeen opcodes the dispatch mask is
+/// `& 0x1f` — which admits 17..31, past the end of a seventeen-entry jump table. That
+/// combination segfaults rather than trapping.
 ///
-/// Do **not** pad this to sixteen values to make the mask exact. It removes the crash
-/// by aliasing bytes 16..255 onto real opcodes, so a corrupt word executes some other
-/// instruction instead of failing. `_` costs `cmp`/`b.hs` per dispatch and says what
-/// happened.
+/// Do **not** pad this to a power of two to make the mask exact. It removes the crash
+/// by aliasing the leftover bytes onto real opcodes, so a corrupt word executes some
+/// other instruction instead of failing. `_` costs `cmp`/`b.hs` per dispatch and says
+/// what happened.
 pub const Op = enum(u8) {
     mov,
     load,
@@ -329,6 +347,7 @@ pub const Op = enum(u8) {
     load_const,
     new_string,
     get_constant,
+    set_constant,
     tst,
     define_method,
     call,
@@ -369,6 +388,10 @@ pub const Const = packed struct(u64) { op: Op, dst: u8, k: u16, _pad: u32 = 0 };
 /// `lit` indexes the ISeq's literal pool — an `RString` to copy, not bytes to intern.
 pub const Str = packed struct(u64) { op: Op, dst: u8, lit: u16, _pad: u32 = 0 };
 pub const GetConstant = packed struct(u64) { op: Op, dst: u8, cref: u8, sym: u16, _pad: u24 = 0 };
+/// Same three operand widths as `GetConstant` and deliberately a different type: the
+/// register here is read, not written, and a site that reads `x.dst` off one of these
+/// is a bug the names should catch.
+pub const SetConstant = packed struct(u64) { op: Op, cref: u8, src: u8, sym: u16, _pad: u24 = 0 };
 /// `sym`, here and in `Call`, indexes the ISeq's symbol pool: a method name is an id,
 /// resolved once at encode time rather than looked up per call.
 pub const Def = packed struct(u64) { op: Op, _pad0: u8 = 0, sym: u16, child: u16, _pad: u16 = 0 };
@@ -386,6 +409,7 @@ pub const Encoded = union(Op) {
     load_const: Const,
     new_string: Str,
     get_constant: GetConstant,
+    set_constant: SetConstant,
     tst: Mov,
     define_method: Def,
     call: Call,
@@ -412,6 +436,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .load_const => .{ .load_const = @bitCast(word) },
         .new_string => .{ .new_string = @bitCast(word) },
         .get_constant => .{ .get_constant = @bitCast(word) },
+        .set_constant => .{ .set_constant = @bitCast(word) },
         .tst => .{ .tst = @bitCast(word) },
         .define_method => .{ .define_method = @bitCast(word) },
         .call => .{ .call = @bitCast(word) },
@@ -563,6 +588,12 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
             .cref = try p.reg(x.cref),
             .sym = try p.symbolIndex(x.name),
         }),
+        .set_constant => |x| @bitCast(SetConstant{
+            .op = .set_constant,
+            .cref = try p.reg(x.cref),
+            .src = try p.reg(x.src),
+            .sym = try p.symbolIndex(x.name),
+        }),
         .define_method => |x| @bitCast(Def{
             .op = .define_method,
             .sym = try p.symbolIndex(x.name),
@@ -685,6 +716,11 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
             .dst = x.dst,
             .cref = x.cref,
             .name = try symbolAt(rt, iseq, x.sym),
+        } },
+        .set_constant => |x| .{ .set_constant = .{
+            .cref = x.cref,
+            .name = try symbolAt(rt, iseq, x.sym),
+            .src = x.src,
         } },
         .tst => |x| .{ .tst = .{ .dst = x.dst, .src = x.src } },
         .define_method => |x| .{ .define_method = .{
@@ -888,6 +924,13 @@ test "every opcode round-trips its own fields" {
             .want = .{ .get_constant = .{ .op = .get_constant, .dst = 7, .cref = 2, .sym = 1 } },
         },
         .{
+            // Symbol 1 again, deduped against the case above: two spellings of the same
+            // name cannot reach the pool as separate entries. Distinct `cref` and `src`
+            // so a field copied from the wrong one is visible.
+            .insn = .{ .set_constant = .{ .cref = 2, .name = "Object", .src = 9 } },
+            .want = .{ .set_constant = .{ .op = .set_constant, .cref = 2, .src = 9, .sym = 1 } },
+        },
+        .{
             .insn = .{ .push2 = .{ .a = 0, .b = 1 } },
             .want = .{ .push2 = .{ .op = .push2, .a = 0, .b = 1 } },
         },
@@ -951,13 +994,13 @@ test "the widest layout occupies the bits it claims to" {
     // only raw bits can see. `brif` because it is the widest: three operands and a
     // pad, so a field at the wrong offset moves a value somewhere visible here.
     //
-    //   falsy 22 ─┐    truthy 11 ─┐   cond 3 ─┐  ┌─ op .brif = 14
-    const want: u64 = 0x0000_0016_000b_030e;
+    //   falsy 22 ─┐    truthy 11 ─┐   cond 3 ─┐  ┌─ op .brif = 15
+    const want: u64 = 0x0000_0016_000b_030f;
     const word = try encodeInsn(&pools, .{
         .brif = .{ .cond = 3, .truthy = 11, .falsy = 22 },
     });
     try testing.expectEqual(want, word);
-    try testing.expectEqual(@as(u64, 14), @intFromEnum(Op.brif));
+    try testing.expectEqual(@as(u64, 15), @intFromEnum(Op.brif));
 }
 
 test "define_method encodes a child index and a pooled name" {
@@ -1302,6 +1345,65 @@ test "we can read the Object constant" {
     const result = try vm.eval(try encode(mem, vm.rt, cfg));
     try testing.expect(result.isHeapObject());
     try testing.expectEqual(vm.rt.cObject, result);
+}
+
+test "we can set a constant and get a constant" {
+    const mem = testing.allocator;
+
+    const globals = try Globals.init(mem);
+    defer globals.deinit(mem);
+
+    const cfg = try function_mod.compileScope(mem, globals,
+        \\ Foo = 1
+        \\ Foo
+    );
+    defer cfg.deinit();
+
+    // Inline rather than through `evalSource`, because the result is a cell owned by
+    // this VM's `Gc` and reading it after `deinit` is a use-after-free.
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const result = try vm.eval(try encode(mem, vm.rt, cfg));
+    try testing.expectEqual(Value.fromInt(1), result);
+}
+
+test "a constant store survives the collection its own table growth can trigger" {
+    if (@import("build_options").gc_backend != .zig) return error.SkipZigTest;
+
+    const mem = testing.allocator;
+
+    const globals = try Globals.init(mem);
+    defer globals.deinit(mem);
+
+    // Strings rather than immediates, so the value being stored is itself movable, and
+    // enough bindings to push `Object`'s table past a capacity boundary — `constSet`
+    // allocates a fresh table and copies, mid-instruction. Under the stress settings
+    // below every one of those allocations relocates the ISeq being executed, so a
+    // `set_constant` prong that skipped the four-view reload reads freed words on the
+    // very next dispatch.
+    const cfg = try function_mod.compileScope(mem, globals,
+        \\ A = "a"
+        \\ B = "b"
+        \\ C = "c"
+        \\ D = "d"
+        \\ E = "e"
+        \\ F = "f"
+        \\ A
+    );
+    defer cfg.deinit();
+
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    vm.rt.gc.gc_stress = true;
+    vm.rt.gc.gc_compact = true;
+
+    const result = try vm.eval(try encode(mem, vm.rt, cfg));
+    // Read back through the constant table rather than off `result` alone: that is what
+    // says the *stored* reference was fixed up, not just the register the load landed in.
+    const bound = vm.rt.constGet(try vm.rt.intern("A")).?;
+    try testing.expectEqual(bound, result);
+    try testing.expectEqualStrings("a", bound.cast(RString).slice());
 }
 
 /// Two `new_string`s from the same literal, and nothing else:

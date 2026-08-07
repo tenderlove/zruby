@@ -13,6 +13,7 @@ pub const InstructionName = enum {
     jump,
     leave,
     get_constant,
+    set_constant,
     loadi,
     loadstr,
     loadnil,
@@ -22,18 +23,29 @@ pub const InstructionName = enum {
     tst,
 };
 
-/// Forward iterator over an instruction's value inputs. A single leading
-/// operand (`head` — a call's receiver, a cond's condition, a leave/tst input)
-/// is yielded first, then any variadic operands (`rest` — call args or phi
-/// params). Instructions with no value inputs yield nothing.
+/// Forward iterator over an instruction's value inputs. Up to two fixed
+/// operands (`head` — a call's receiver, a cond's condition, a leave/tst input
+/// — then `head2`) are yielded first, then any variadic operands (`rest` — call
+/// args or phi params). Instructions with no value inputs yield nothing.
+///
+/// `head2` rather than a two-element `rest`, because `rest` has to point at
+/// storage that outlives the iterator and `inputIter` takes its instruction by
+/// value: `call` and `phi` get away with it only because an `ArrayList`'s items
+/// live on the heap. A fixed pair with nowhere to borrow from — `set_constant`'s
+/// cref and value — needs a slot of its own.
 pub const InputIter = struct {
     head: ?*Insn = null,
+    head2: ?*Insn = null,
     rest: []const *Insn = &[_]*Insn{},
     idx: usize = 0,
 
     pub fn next(self: *InputIter) ?*Insn {
         if (self.head) |h| {
             self.head = null;
+            return h;
+        }
+        if (self.head2) |h| {
+            self.head2 = null;
             return h;
         }
         if (self.idx < self.rest.len) {
@@ -80,6 +92,12 @@ pub const Instruction = union(InstructionName) {
         name: []const u8,
     },
 
+    set_constant: struct {
+        cref: *Insn,
+        name: []const u8,
+        value: *Insn,
+    },
+
     loadi: struct {
         val: u64,
     },
@@ -111,6 +129,7 @@ pub const Instruction = union(InstructionName) {
             .phi => |x| .{ .rest = x.params.items },
             .define_method => |x| .{ .head = x.recv },
             .get_constant => |x| .{ .head = x.cref },
+            .set_constant => |x| .{ .head = x.cref, .head2 = x.value },
             .getparam,
             .jump,
             .loadi,
@@ -200,7 +219,7 @@ pub const InstructionListNode = struct {
 
     pub fn isCritical(self: InstructionListNode) bool {
         return switch (self.data) {
-            .call, .define_method, .jump, .cond, .leave => true,
+            .call, .define_method, .jump, .cond, .leave, .set_constant => true,
             .get_constant, .loadi, .loadstr, .loadnil, .loadtrue, .loadfalse, .getparam, .phi, .tst => false,
         };
     }
@@ -245,6 +264,22 @@ test "inputIter: single-operand instructions yield exactly that operand" {
         try std.testing.expectEqual(&op, it.next().?);
         try std.testing.expectEqual(@as(?*Insn, null), it.next());
     }
+}
+
+test "inputIter: set_constant yields its cref then its value" {
+    var cref = dummyNode(0);
+    var value = dummyNode(1);
+
+    const insn: Instruction = .{ .set_constant = .{
+        .cref = &cref,
+        .name = "Foo",
+        .value = &value,
+    } };
+
+    var it = insn.inputIter();
+    try std.testing.expectEqual(&cref, it.next().?);
+    try std.testing.expectEqual(&value, it.next().?);
+    try std.testing.expectEqual(@as(?*Insn, null), it.next());
 }
 
 test "inputIter: phi yields every param" {

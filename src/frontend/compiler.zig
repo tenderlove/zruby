@@ -39,23 +39,24 @@ pub const Compiler = struct {
         const opnd = switch (node.*.type) {
             c.PM_BEGIN_NODE => try cc.compileBeginNode(scope, @ptrCast(node)),
             c.PM_BREAK_NODE => try cc.compileBreakNode(scope, @ptrCast(node)),
-            c.PM_CONSTANT_READ_NODE => try cc.compileConstantReadNode(scope, @ptrCast(node)),
-            c.PM_NEXT_NODE => try cc.compileNextNode(scope, @ptrCast(node)),
-            c.PM_DEF_NODE => try cc.compileDefNode(scope, @ptrCast(node)),
             c.PM_CALL_NODE => try cc.compileCallNode(scope, @ptrCast(node)),
+            c.PM_CONSTANT_READ_NODE => try cc.compileConstantReadNode(scope, @ptrCast(node)),
+            c.PM_CONSTANT_WRITE_NODE => try cc.compileConstantWriteNode(scope, @ptrCast(node)),
+            c.PM_DEF_NODE => try cc.compileDefNode(scope, @ptrCast(node)),
             c.PM_ELSE_NODE => try cc.compileElseNode(scope, @ptrCast(node)),
+            c.PM_FALSE_NODE => try cc.compileFalseNode(scope, @ptrCast(node)),
             c.PM_IF_NODE => try cc.compileIfNode(scope, @ptrCast(node)),
             c.PM_INTEGER_NODE => try cc.compileIntegerNode(scope, @ptrCast(node)),
-            c.PM_TRUE_NODE => try cc.compileTrueNode(scope, @ptrCast(node)),
-            c.PM_FALSE_NODE => try cc.compileFalseNode(scope, @ptrCast(node)),
-            c.PM_LOCAL_VARIABLE_READ_NODE => try cc.compileLocalVariableReadNode(scope, @ptrCast(node)),
             c.PM_LOCAL_VARIABLE_OPERATOR_WRITE_NODE => try cc.compileLocalVariableOperatorWriteNode(scope, @ptrCast(node)),
+            c.PM_LOCAL_VARIABLE_READ_NODE => try cc.compileLocalVariableReadNode(scope, @ptrCast(node)),
             c.PM_LOCAL_VARIABLE_WRITE_NODE => try cc.compileLocalVariableWriteNode(scope, @ptrCast(node)),
-            c.PM_RETURN_NODE => try cc.compileReturnNode(scope, @ptrCast(node)),
+            c.PM_NEXT_NODE => try cc.compileNextNode(scope, @ptrCast(node)),
             c.PM_REQUIRED_PARAMETER_NODE => try cc.compileRequiredParameterNode(scope, @ptrCast(node)),
+            c.PM_RETURN_NODE => try cc.compileReturnNode(scope, @ptrCast(node)),
             c.PM_SCOPE_NODE => return error.NotImplementedError,
             c.PM_STATEMENTS_NODE => try cc.compileStatementsNode(scope, @ptrCast(node)),
             c.PM_STRING_NODE => try cc.compileStringNode(scope, @ptrCast(node)),
+            c.PM_TRUE_NODE => try cc.compileTrueNode(scope, @ptrCast(node)),
             c.PM_WHILE_NODE => try cc.compileWhileNode(scope, @ptrCast(node)),
             else => {
                 std.debug.print("unknown type {s}\n", .{c.pm_node_type_to_str(node.*.type)});
@@ -401,6 +402,14 @@ pub const Compiler = struct {
         const cref = try scope.readVariable(try cc.dedupString("%cref"), scope.currentBlock());
         const constant_name = try cc.globals.getString(cc.stringFromId(node.*.name));
         return try scope.pushGetConstant(cref, constant_name);
+    }
+
+    fn compileConstantWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_constant_write_node_t) !*Insn {
+        const cref = try scope.readVariable(try cc.dedupString("%cref"), scope.currentBlock());
+        const constant_name = try cc.globals.getString(cc.stringFromId(node.*.name));
+        const value = try cc.compileNode(scope, @ptrCast(node.*.value));
+        _ = try scope.pushSetConstant(cref, constant_name, value);
+        return value;
     }
 
     fn compileNextNode(cc: *Compiler, scope: *Scope, node: *const c.pm_next_node_t) !*Insn {
