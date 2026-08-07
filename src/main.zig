@@ -251,7 +251,7 @@ fn whyEvalStopped(err: vm_interp.VM.Error) []const u8 {
         error.UnknownBuiltin => "it calls a method no class along the receiver's ancestry defines — `puts` and every multi-character operator are still missing",
         error.WrongNumberOfArguments => "it calls a method with the wrong number of arguments",
         error.NotImplemented => "it needs something the VM does not have yet: a Ruby-defined method, a Bignum, or division by zero",
-        error.TypeMismatch => "it applies a Fixnum operator to something that is not a Fixnum",
+        error.TypeMismatch => "it applies a Fixnum operator to something that is not a Fixnum, or calls `new` on a class with no allocator",
         error.InvalidOpcode => "it encoded to a word that is not an instruction — a compiler bug, not a problem with the program",
         error.EmptyISeq => "it compiled to no instructions at all",
         error.StackOverflow => "it nested too deeply — out of value stack",
@@ -300,6 +300,10 @@ fn showValue(w: *std.Io.Writer, value: Value) !void {
             .hash => return w.writeAll("#<Hash>"),
             .st_hash => return w.writeAll("#<StHash>"),
             .method => return w.writeAll("#<Method>"),
+            // The one layout whose interesting part is its class: every instance of
+            // every ordinary class shares it, so `#<Object>` and `#<Foo>` are the same
+            // arm. Real `inspect` adds an address and the ivars; there are no ivars yet.
+            .object => return w.print("#<{s}>", .{object.cast(RClass, object.headerOf(value).class).class2name()}),
             // Never a result either: an ISeq is bytecode, reached from a control
             // frame or (later) a method table, never from a register.
             .iseq => return w.writeAll("#<ISeq>"),

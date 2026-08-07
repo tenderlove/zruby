@@ -21,6 +21,7 @@ pub const RClass = struct {
     classpath: Value,
     constants: Value = Value.absent,
     method_table: Value = Value.absent,
+    alloc_func: ?runtime.AllocFn = null,
 
     pub const Constant = struct { name: SymbolId, value: Value };
 
@@ -93,6 +94,28 @@ pub const RClass = struct {
                 cls.ptr().constants.cast(ConstTable).put(heap, name, val.get()) catch unreachable;
             },
         };
+    }
+
+    fn classAllocate(rt: *Runtime, recv: Value, _: []const Value) Error!Value {
+        if (!object.isClass(recv)) return error.TypeMismatch;
+        // Ruby's TypeError: "allocator undefined for Integer". Not every class has one,
+        // and the ones that do not are answering correctly rather than missing a step.
+        const alloc = rt.allocFuncFor(recv) orelse return error.TypeMismatch;
+        return alloc(rt, recv);
+    }
+
+    /// `Class#new`: allocate, initialize, and hand back the object
+    fn classNew(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        const scope = rt.heap.scope();
+        defer scope.release();
+        const obj = scope.holdRef(try classAllocate(rt, recv, &.{}));
+        _ = try rt.dispatch(rt.id_initialize, obj.get(), args);
+        return obj.get();
+    }
+
+    pub fn initialize(rt: *Runtime) !void {
+        try rt.defineMethod(rt.cClass, "allocate", classAllocate, 0);
+        try rt.defineMethod(rt.cClass, "new", classNew, -1);
     }
 };
 

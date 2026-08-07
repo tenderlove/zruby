@@ -30,6 +30,8 @@ pub const Error = error{
 /// excludes the receiver. Stored type-erased in an `RMethod`; `dispatch` casts back.
 pub const NativeFn = *const fn (*Runtime, Value, []const Value) Error!Value;
 
+pub const AllocFn = *const fn (*Runtime, Value) Error!Value;
+
 pub const Runtime = struct {
     /// One entry of the constant table. Flat rather than a `SymbolId`-keyed map: the
     /// values are roots, so the walk wants a contiguous array, and there is no lookup
@@ -78,6 +80,8 @@ pub const Runtime = struct {
     /// the caller would be passing its own cref in anyway. A `Value` field, so the
     /// field walk in `forEachRoot` roots it with no list to update.
     top_cref: Value = Value.absent,
+
+    id_initialize: SymbolId = @enumFromInt(std.math.maxInt(u32)),
 
     pub fn init(mem: std.mem.Allocator, gc: Gc) !*Runtime {
         const rt = try mem.create(Runtime);
@@ -140,9 +144,20 @@ pub const Runtime = struct {
         // The outermost lexical scope, now that there is an `Object` for it to name.
         self.top_cref = try RCRef.init(&self.heap, self.cObject, Value.qnil, .public);
 
-        // Built-in methods, now that the classes they hang off of exist.
+        self.id_initialize = try self.intern("initialize");
+
         try RObject.initialize(self);
         try RNumeric.initialize(self);
+        try RString.initialize(self);
+        try RArray.initialize(self);
+        try RClass.initialize(self);
+
+        try self.undefAllocFunc(self.cInteger);
+        try self.undefAllocFunc(self.cNilClass);
+        try self.undefAllocFunc(self.cTrueClass);
+        try self.undefAllocFunc(self.cFalseClass);
+        try self.undefAllocFunc(self.cClass);
+        try self.undefAllocFunc(self.cModule);
     }
 
     /// Give the class held in `slot` its `classpath` string.
@@ -340,6 +355,29 @@ pub const Runtime = struct {
             self.heap.writeRef(cls.get(), &cls.ptr().method_table, mt);
         }
         try cls.ptr().method_table.cast(hash.SymbolIdHash).put(&self.heap, id, meth.get());
+    }
+
+    pub fn defineAllocFunc(self: *Runtime, class: Value, func: AllocFn) !void {
+        _ = self;
+        class.cast(RClass).alloc_func = func;
+    }
+
+    pub fn undefAllocFunc(self: *Runtime, class: Value) !void {
+        _ = self;
+        class.cast(RClass).alloc_func = undefinedAlloc;
+    }
+
+    fn undefinedAlloc(_: *Runtime, _: Value) Error!Value {
+        return error.TypeMismatch;
+    }
+
+    pub fn allocFuncFor(self: *const Runtime, class: Value) ?AllocFn {
+        _ = self;
+        var klass = class;
+        while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
+            if (klass.cast(RClass).alloc_func) |f| return f;
+        }
+        return null;
     }
 
     pub fn findMethod(self: *Runtime, recv: Value, id: SymbolId) ?Value {
@@ -773,4 +811,43 @@ test "an outer lexical scope is held alive by the cref chain and nothing else" {
     try testing.expect(rt.gc.isLive(inner.get().cast(RCRef).next));
     try testing.expectEqual(Value.fromInt(9), survived.class_or_self.cast(RClass).constGet(foo));
     try testing.expectEqual(Value.fromInt(9), rt.crefConstGet(inner.get(), foo));
+}
+
+test "an allocator is looked up through the ancestry, not copied at class creation" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    // `Foo` never registers one, so every answer here comes from an ancestor.
+    const foo = try rt.defineClass("Foo", rt.cObject);
+    const inherited = rt.allocFuncFor(foo);
+    try testing.expect(inherited != null);
+    // The same function `BasicObject` holds — inheritance is the walk finding it there,
+    // not a copy taken when `Foo` was defined.
+    try testing.expectEqual(rt.allocFuncFor(rt.cBasicObject), inherited);
+
+    // Redefining an ancestor's allocator reaches a class that already existed. This is
+    // the difference a walk makes: a copy-at-creation scheme would leave `Foo` on the
+    // allocator that was current when it was defined.
+    try rt.undefAllocFunc(rt.cObject);
+    try testing.expectError(error.TypeMismatch, rt.dispatch(try rt.intern("allocate"), foo, &.{}));
+
+    // And the walk stops at the nearest ancestor that answers, so undefining on
+    // `Object` did not disturb `BasicObject` below it.
+    try testing.expect(rt.allocFuncFor(rt.cBasicObject) != null);
+}
+
+test "a class that defines its own allocator overrides the inherited one" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    // `String`'s is registered on `String` itself, so it must win over the one
+    // `BasicObject` offers — otherwise every `String.new` would be a plain object
+    // wearing `String` as its class.
+    try testing.expect(rt.allocFuncFor(rt.cString) != rt.allocFuncFor(rt.cBasicObject));
+
+    const s = try rt.dispatch(try rt.intern("allocate"), rt.cString, &.{});
+    try testing.expectEqual(object.Layout.string, object.headerOf(s).bits.layout);
+    try testing.expectEqual(rt.cString, rt.classOf(s));
 }

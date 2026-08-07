@@ -4,11 +4,25 @@ const object = @import("object.zig");
 const ObjectHeader = object.ObjectHeader;
 const Gc = @import("gc.zig").Gc;
 const Heap = @import("heap.zig").Heap;
+const runtime = @import("runtime.zig");
+const Runtime = runtime.Runtime;
+const Error = runtime.Error;
 
 pub const RArray = struct {
     header: ObjectHeader,
     /// Heap reference to this array's `ArrayBuffer`.
     buf: Value,
+
+    const initial_cap: usize = 4;
+
+    /// `Array.allocate`: an empty array belonging to the class it was handed.
+    fn arrayAlloc(rt: *Runtime, class: Value) Error!Value {
+        return RArray.init(&rt.heap, initial_cap, class);
+    }
+
+    pub fn initialize(rt: *Runtime) !void {
+        try rt.defineAllocFunc(rt.cArray, arrayAlloc);
+    }
 
     pub fn init(mem: *Heap, cap: usize, class: Value) !Value {
         const scope = mem.scope();

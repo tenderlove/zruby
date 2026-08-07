@@ -12,6 +12,14 @@ pub const RString = struct {
     header: ObjectHeader,
     len: usize,
 
+    fn stringAlloc(rt: *Runtime, class: Value) Error!Value {
+        return RString.init(&rt.heap, "", class);
+    }
+
+    pub fn initialize(rt: *Runtime) !void {
+        try rt.defineAllocFunc(rt.cString, stringAlloc);
+    }
+
     pub fn init(mem: *Heap, bytes: []const u8, class: Value) !Value {
         const scope = mem.scope();
         defer scope.release();

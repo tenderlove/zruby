@@ -30,7 +30,8 @@ pub const Layout = enum(u8) {
     method,
     iseq,
     cref,
-    // bignum, object, ... (later)
+    object,
+    // bignum, ... (later)
 };
 
 /// The common prefix of every heap object: two words, 8-byte aligned, so a
@@ -70,7 +71,23 @@ pub const ObjectHeader = extern struct {
 
 pub const RObject = struct {
     header: ObjectHeader,
-    len: usize,
+
+    pub fn init(mem: *Heap, klass: Value) !Value {
+        const scope = mem.scope();
+        defer scope.release();
+        const cls = scope.holdRef(klass);
+
+        const words = try mem.allocCell(@sizeOf(RObject));
+        const obj: *RObject = @ptrCast(words.ptr);
+        obj.* = .{
+            .header = .{ .bits = .{ .layout = .object }, .class = cls.get() },
+        };
+        return Value.fromHeapPtr(obj);
+    }
+
+    fn objectAlloc(rt: *Runtime, klass: Value) Error!Value {
+        return RObject.init(&rt.heap, klass);
+    }
 
     /// `Object#class`: the receiver's class. Universal, so it is defined on `Object`.
     fn objClass(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
@@ -78,8 +95,15 @@ pub const RObject = struct {
         return rt.classOf(recv);
     }
 
+    fn objInitialize(_: *Runtime, _: Value, _: []const Value) Error!Value {
+        return Value.qnil;
+    }
+
+    /// The Zig bootstrap hook, unrelated to `objInitialize` above despite the word.
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineMethod(rt.cObject, "class", objClass, 0);
+        try rt.defineMethod(rt.cBasicObject, "initialize", objInitialize, 0);
+        try rt.defineAllocFunc(rt.cBasicObject, objectAlloc);
     }
 };
 
@@ -121,6 +145,7 @@ pub fn sizeOf(v: Value) usize {
         .class, .module => @sizeOf(RClass),
         .method => @sizeOf(RMethod),
         .cref => @sizeOf(RCRef),
+        .object => @sizeOf(RObject),
         // Variable-length like the buffers above: header + inline constant entries.
         // The type is private to `class.zig`, so the size comes from there.
         .const_table => class.constTableCellSize(v),
@@ -146,6 +171,7 @@ pub fn forEachReference(
 
     switch (header.bits.layout) {
         .string => {}, // raw bytes — nothing to trace
+        .object => {},
         // A class's own reference is its superclass, so an ancestor outlives every
         // descendant. Its name is a static string, not an object. The method table
         // will add one more slot here. A module shares the layout, minus a superclass.
@@ -218,7 +244,7 @@ pub fn forEachReference(
 pub fn finalize(v: Value, backing: std.mem.Allocator) void {
     _ = backing;
     switch (headerOf(v).bits.layout) {
-        .string, .array, .array_buffer, .class, .module, .const_table, .hash, .st_hash, .method, .iseq, .cref => {},
+        .string, .array, .array_buffer, .class, .module, .const_table, .hash, .st_hash, .method, .iseq, .cref, .object => {},
     }
 }
 

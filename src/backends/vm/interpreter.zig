@@ -2051,3 +2051,121 @@ test "a register-only survivor crosses a relocating collection at every allocati
         object.cast(RString, result).slice(),
     );
 }
+
+/// Compile, run, and hand back the VM still standing so the caller can look at a heap
+/// result. `evalSource` cannot serve here — it tears its VM down in a `defer` before
+/// returning, which is fine for the fixnum it was written for and hands back a freed
+/// cell for anything else.
+fn evalInVM(vm: *VM, mem: std.mem.Allocator, src: []const u8) !Value {
+    const globals = try Globals.init(mem);
+    defer globals.deinit(mem);
+
+    const cfg = try function_mod.compileScope(mem, globals, src);
+    defer cfg.deinit();
+
+    return vm.eval(try encode(mem, vm.rt, cfg));
+}
+
+test "Object.new makes an instance of the class it was sent to" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const result = try evalInVM(vm, mem, "Object.new");
+
+    try testing.expectEqual(vm.rt.cObject, vm.rt.classOf(result));
+    try testing.expectEqual(object.Layout.object, object.headerOf(result).bits.layout);
+}
+
+test "the arity check for new lands on initialize, not on new" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // `Class#new` is arity -1 and takes anything; `BasicObject#initialize` is arity 0
+    // and takes nothing. Ruby's split, and the reason `new` needs no varargs machinery
+    // of its own: the forwarding is unconditional and the initializer does the
+    // rejecting, which is exactly what a user-defined `initialize` will do later.
+    try testing.expectError(error.WrongNumberOfArguments, evalInVM(vm, mem, "Object.new(1)"));
+}
+
+test "new stamps the receiver's class, not the class the allocator was registered on" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // Built in Zig because the compiler has no class-definition syntax yet.
+    // `defineClass` binds the constant too, which is what makes `Foo` nameable from the
+    // source below. `Foo` gets no allocator of its own, so this runs on `BasicObject`'s
+    // — and if that allocator named a class rather than using the one it was handed,
+    // every instance in the system would be an `Object`.
+    const foo_id = try vm.rt.intern("Foo");
+    _ = try vm.rt.defineClass("Foo", vm.rt.cObject);
+
+    const result = try evalInVM(vm, mem, "Foo.new");
+
+    // Re-read rather than comparing against what `defineClass` returned: the class is
+    // rooted through the constant table, not through this frame, so a compacting
+    // collection during the eval moves it and leaves a by-value copy pointing at the
+    // vacated cell.
+    const foo = vm.rt.constGet(foo_id).?;
+    try testing.expectEqual(foo, vm.rt.classOf(result));
+    try testing.expectEqual(object.Layout.object, object.headerOf(result).bits.layout);
+}
+
+test "layout follows the inherited allocator while the class follows the receiver" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // The `String` subclass case the object model is built around: `MyString` inherits
+    // `String`'s allocator, so the cell is a `.string` the collector sizes and scans as
+    // one, while its class is `MyString`. A `new` that picked the layout itself instead
+    // of asking the class would produce a cell whose class says `String` and whose
+    // bytes are an `RObject` — corrupt on the first `slice()`.
+    const my_string_id = try vm.rt.intern("MyString");
+    _ = try vm.rt.defineClass("MyString", vm.rt.cString);
+
+    const result = try evalInVM(vm, mem, "MyString.new");
+
+    // Re-read for the same reason as the test above: rooted by the constant table, so
+    // the local copy is stale the moment a collection relocates it.
+    const my_string = vm.rt.constGet(my_string_id).?;
+    try testing.expectEqual(my_string, vm.rt.classOf(result));
+    try testing.expectEqual(object.Layout.string, object.headerOf(result).bits.layout);
+    try testing.expectEqualStrings("", object.cast(RString, result).slice());
+}
+
+test "a class with no allocator refuses rather than inheriting one" {
+    const mem = testing.allocator;
+
+    // Undefining has to beat inheriting: everything descends from `BasicObject`, which
+    // *does* have an allocator, so a class that merely left the slot empty would hand
+    // `Integer.new` a plain object. `Class` is here too — anonymous classes do not
+    // exist, and minting a non-class cell that claims `Class` as its class is the one
+    // outcome that would make `isClass` disagree with a value's own header.
+    for ([_][]const u8{ "Integer.new", "NilClass.new", "Class.new", "Module.new" }) |src| {
+        const vm = try VM.init(mem);
+        defer vm.deinit(mem);
+        try testing.expectError(error.TypeMismatch, evalInVM(vm, mem, src));
+    }
+}
+
+test "an instance survives a collection that moves it and its class" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    vm.rt.gc.gc_compact = true;
+    vm.rt.gc.gc_stress = true;
+
+    // Two allocations inside one `new` — the cell in `RObject.init` and whatever
+    // `initialize` does — with a collection possible at each. The object is reachable
+    // only from `classNew`'s frame in between, which is what its `holdRef` is for, and
+    // the class is reachable only from that frame's argument, which is what
+    // `RObject.init`'s is for. Drop either hold and the class read below is a dangling
+    // pointer rather than a wrong answer.
+    const result = try evalInVM(vm, mem, "Object.new");
+
+    try testing.expectEqual(vm.rt.cObject, vm.rt.classOf(result));
+}
