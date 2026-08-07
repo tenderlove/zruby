@@ -12,6 +12,7 @@ const Scope = @import("frontend/scope.zig").Scope;
 const Allocator = std.mem.Allocator;
 const clap = @import("clap");
 const vm_interp = @import("backends/vm/interpreter.zig");
+const builtins = @import("builtins.zig");
 const RString = @import("string.zig").RString;
 const RClass = @import("class.zig").RClass;
 const RArray = @import("array.zig").RArray;
@@ -213,6 +214,9 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterator)
     const vm = try vm_interp.VM.init(gpa);
     defer vm.deinit(gpa);
 
+    // The Ruby-implemented part of the core library, before any user code runs.
+    try builtins.load(gpa, vm);
+
     // No handle needed between here and `eval`: nothing allocates in between, and
     // `eval`'s first act is to put the sequence in a control frame, which is what roots
     // it for the rest of the run.
@@ -364,6 +368,7 @@ test {
     _ = @import("backends/regalloc.zig");
     _ = @import("backends/vm/lir.zig");
     _ = @import("backends/vm/interpreter.zig");
+    _ = @import("builtins.zig");
     // The Zig collector's own tests assert reclamation against its sweep list and
     // cell count, neither of which MMTk has. `gc.zig` selects the backend, so under
     // `-Dgc=mmtk` the dummy collector is never referenced; this line pulls its tests

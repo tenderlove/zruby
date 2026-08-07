@@ -99,10 +99,19 @@ pub const RObject = struct {
         return Value.qnil;
     }
 
+    fn objEqual(_: *Runtime, l: Value, r: []const Value) Error!Value {
+        if (l == r[0]) {
+            return Value.qtrue;
+        } else {
+            return Value.qfalse;
+        }
+    }
+
     /// The Zig bootstrap hook, unrelated to `objInitialize` above despite the word.
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineMethod(rt.cObject, "class", objClass, 0);
         try rt.defineMethod(rt.cBasicObject, "initialize", objInitialize, 0);
+        try rt.defineMethod(rt.cBasicObject, "==", objEqual, 1);
         try rt.defineAllocFunc(rt.cBasicObject, objectAlloc);
     }
 };
