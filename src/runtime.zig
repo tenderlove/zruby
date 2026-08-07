@@ -15,6 +15,7 @@ const SymbolTable = symbol.SymbolTable;
 const hash = @import("hash.zig");
 const RNumeric = @import("numeric.zig").RNumeric;
 const RObject = object.RObject;
+const ObjectHeader = object.ObjectHeader;
 
 /// Errors a method call can surface. Kept here (not on the interpreter) so native
 /// methods and `dispatch` share one set; `VM.Error` is a superset of it.
@@ -101,11 +102,11 @@ pub const Runtime = struct {
         self.cClass = try self.bootClass(self.cObject, "Object", self.cModule);
         self.cString = try self.bootClass(self.cObject, "String", self.cObject);
 
-        object.cast(object.ObjectHeader, self.cBasicObject).setClass(&self.heap, self.cClass);
-        object.cast(object.ObjectHeader, self.cObject).setClass(&self.heap, self.cClass);
-        object.cast(object.ObjectHeader, self.cModule).setClass(&self.heap, self.cClass);
-        object.cast(object.ObjectHeader, self.cClass).setClass(&self.heap, self.cClass);
-        object.cast(object.ObjectHeader, self.cString).setClass(&self.heap, self.cClass);
+        self.cBasicObject.cast(ObjectHeader).setClass(&self.heap, self.cClass);
+        self.cObject.cast(ObjectHeader).setClass(&self.heap, self.cClass);
+        self.cModule.cast(ObjectHeader).setClass(&self.heap, self.cClass);
+        self.cClass.cast(ObjectHeader).setClass(&self.heap, self.cClass);
+        self.cString.cast(ObjectHeader).setClass(&self.heap, self.cClass);
 
         try self.nameClass(&self.cBasicObject, "BasicObject");
         try self.nameClass(&self.cObject, "Object");
@@ -165,12 +166,12 @@ pub const Runtime = struct {
     /// `slot` is the *address* of the root holding the class, not a copy, and the
     /// order below is the whole point: allocate the name first, then re-read the
     /// receiver. Written the obvious way —
-    /// `cast(RClass, self.cObject).setClasspath(&heap, try self.newString("Object"))`
+    /// `self.cObject.cast(RClass).setClasspath(&heap, try self.newString("Object"))`
     /// — Zig evaluates the receiver into a bare `*RClass` *before* `newString` runs,
     /// so a collection there relocates the class and the store lands in a freed cell.
     fn nameClass(self: *Runtime, slot: *Value, name: []const u8) !void {
         const path = try self.newString(name);
-        object.cast(RClass, slot.*).setClasspath(&self.heap, path);
+        slot.*.cast(RClass).setClasspath(&self.heap, path);
     }
 
     fn classBoot(self: *Runtime, name: Value, super: Value) !Value {
@@ -290,7 +291,7 @@ pub const Runtime = struct {
         // Top-level constants are `Object`'s constants, so a bare `constGet` resolves
         // against `Object`'s table — the counterpart to `defineConst`/`constSet` binding
         // there. `null` when no constant by that name is bound.
-        return object.cast(RClass, self.cObject).constGet(id);
+        return self.cObject.cast(RClass).constGet(id);
     }
 
     pub fn crefConstGet(self: *const Runtime, cref: Value, id: SymbolId) ?Value {
@@ -608,9 +609,9 @@ test "the bootstrap classes including the knot Class.class == Class" {
     };
 
     for (classes) |c| {
-        try testing.expectEqual(c.super, object.cast(RClass, c.class).super);
-        try testing.expectEqual(rt.cClass, object.cast(RClass, c.class).header.class);
-        try testing.expectEqualStrings(c.name, object.cast(RClass, c.class).class2name());
+        try testing.expectEqual(c.super, c.class.cast(RClass).super);
+        try testing.expectEqual(rt.cClass, c.class.cast(RClass).header.class);
+        try testing.expectEqualStrings(c.name, c.class.cast(RClass).class2name());
     }
 }
 
@@ -653,7 +654,7 @@ test "a class held only by its constant survives a collection with nothing execu
     // where a bare local is a pre-relocation address the walk never saw.
     const foo = rt.constGet(foo_name).?;
     try testing.expect(rt.gc.isLive(foo));
-    try testing.expectEqualStrings("Foo", object.cast(RClass, foo).class2name());
+    try testing.expectEqualStrings("Foo", foo.cast(RClass).class2name());
 
     // Unbind it and it goes: a constant is an ordinary strong reference, not a
     // permanent pin. This is the case a class *table* could not express — an entry
@@ -692,7 +693,7 @@ test "a core class outlives its own constant, because the class table roots it t
     // out is the part that would not survive a bogus answer: it dereferences the
     // class *and* the string hanging off it.
     try testing.expect(rt.gc.isLive(rt.cInteger));
-    try testing.expectEqualStrings("Integer", object.cast(RClass, rt.cInteger).class2name());
+    try testing.expectEqualStrings("Integer", rt.cInteger.cast(RClass).class2name());
 }
 
 test "the core class fields are roots in their own right, so relocation updates them" {
@@ -722,7 +723,7 @@ test "the core class fields are roots in their own right, so relocation updates 
     // on every fixnum and `RString.init` reads `cString` on every string literal,
     // so a stale field is a dangling class on the next arithmetic — not a leak.
     try testing.expectEqual(rt.cInteger, rt.classOf(Value.fromInt(1)));
-    try testing.expectEqualStrings("Integer", object.cast(RClass, rt.cInteger).class2name());
+    try testing.expectEqualStrings("Integer", rt.cInteger.cast(RClass).class2name());
 
     const str = try rt.newString("hello");
     try testing.expectEqual(rt.cString, rt.classOf(str));

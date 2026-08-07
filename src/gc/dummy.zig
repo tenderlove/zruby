@@ -610,7 +610,7 @@ test "sweep reclaims objects no root points at, keeps the rooted ones" {
     try testing.expectEqual(1, stats.live);
     try testing.expectEqual(1, gc.cellCount());
     // The survivor is untouched and still usable.
-    try testing.expectEqualStrings("rooted", object.cast(RString, keep).slice());
+    try testing.expectEqualStrings("rooted", keep.cast(RString).slice());
 }
 
 test "tracing keeps objects reachable only transitively through an array" {
@@ -620,7 +620,7 @@ test "tracing keeps objects reachable only transitively through an array" {
     defer heap.deinit();
 
     const arr_v = try RArray.init(&heap,2, Value.absent);
-    const arr = object.cast(RArray, arr_v);
+    const arr = arr_v.cast(RArray);
     const inner = try RString.init(&heap,"held only by the array", Value.absent);
     arr.push(&heap, inner);
     _ = try RString.init(&heap,"unreachable", Value.absent); // dropped
@@ -635,7 +635,7 @@ test "tracing keeps objects reachable only transitively through an array" {
 
     try testing.expectEqual(1, stats.freed); // only the unreachable string
     try testing.expectEqual(3, stats.live); // handle, buffer, inner
-    try testing.expectEqualStrings("held only by the array", object.cast(RString, inner).slice());
+    try testing.expectEqualStrings("held only by the array", inner.cast(RString).slice());
 }
 
 test "a reference cycle does not wedge the mark phase" {
@@ -648,8 +648,8 @@ test "a reference cycle does not wedge the mark phase" {
     // array is two cells (handle + buffer), so six cells in all.
     const a = try RArray.init(&heap,1, Value.absent);
     const b = try RArray.init(&heap,1, Value.absent);
-    object.cast(RArray, a).push(&heap, b);
-    object.cast(RArray, b).push(&heap, a); // cycle
+    a.cast(RArray).push(&heap, b);
+    b.cast(RArray).push(&heap, a); // cycle
     _ = try RArray.init(&heap,1, Value.absent); // unrooted garbage
 
     var slots = [_]Value{a};
@@ -742,7 +742,7 @@ test "a class with no name in the table lives and dies with its instances" {
     const kept = gc.collect(&heap, &live_roots);
     try testing.expectEqual(0, kept.freed);
     try testing.expectEqual(2, kept.live);
-    try testing.expectEqual(Value.qnil, object.cast(RClass, anon).classpath);
+    try testing.expectEqual(Value.qnil, anon.cast(RClass).classpath);
 
     // Drop the instance and the class goes with it — both cells, in one collection.
     var empty = [_]Value{};
@@ -764,7 +764,7 @@ test "a class traces its constant table, so a constant-only value survives" {
     const name: @import("../symbol.zig").SymbolId = @enumFromInt(1);
     const holder = try RClass.init(&heap,Value.qnil, Value.absent, Value.absent);
     const secret = try RString.init(&heap,"only reachable via the constant", Value.absent);
-    try object.cast(RClass, holder).constSet(&heap, name, secret);
+    try holder.cast(RClass).constSet(&heap, name, secret);
     const garbage = try RString.init(&heap,"unrooted garbage", Value.absent);
 
     // Root only the class. The secret survives via class -> const_table -> value; the
@@ -774,8 +774,8 @@ test "a class traces its constant table, so a constant-only value survives" {
     _ = gc.collect(&heap, &roots);
     try testing.expect(gc.isLive(secret));
     try testing.expect(!gc.isLive(garbage));
-    try testing.expectEqual(secret, object.cast(RClass, holder).constGet(name));
-    try testing.expectEqualStrings("only reachable via the constant", object.cast(RString, secret).slice());
+    try testing.expectEqual(secret, holder.cast(RClass).constGet(name));
+    try testing.expectEqualStrings("only reachable via the constant", secret.cast(RString).slice());
 }
 
 test "an ISeq's operand pools are traced, so a heap constant in one is not garbage" {
@@ -790,11 +790,11 @@ test "an ISeq's operand pools are traced, so a heap constant in one is not garba
     // shape would hand `eval` a freed cell; here it is an ordinary traced edge.
     const consts = try ArrayBuffer.init(&heap, 1);
     const operand = try RString.init(&heap, "a heap load_const operand", Value.absent);
-    object.cast(ArrayBuffer, consts).push(&heap, operand);
+    consts.cast(ArrayBuffer).push(&heap, operand);
 
     const lits = try ArrayBuffer.init(&heap, 1);
     const literal = try RString.init(&heap, "a new_string literal", Value.absent);
-    object.cast(ArrayBuffer, lits).push(&heap, literal);
+    lits.cast(ArrayBuffer).push(&heap, literal);
 
     var words = [_]u64{0};
     const iseq = try RISeq.init(
@@ -820,17 +820,17 @@ test "an ISeq's operand pools are traced, so a heap constant in one is not garba
     try testing.expect(!gc.isLive(garbage));
     try testing.expectEqualStrings(
         "a heap load_const operand",
-        object.cast(RString, object.cast(RISeq, iseq).constSlice()[0]).slice(),
+        iseq.cast(RISeq).constSlice()[0].cast(RString).slice(),
     );
     try testing.expectEqualStrings(
         "a new_string literal",
-        object.cast(RString, object.cast(RISeq, iseq).literalSlice()[0]).slice(),
+        iseq.cast(RISeq).literalSlice()[0].cast(RString).slice(),
     );
 
     // The symbol region is inline `u32`s and deliberately *not* traced: the names those
     // ids index live in the `SymbolTable`'s own immovable allocation, which outlives
     // every ISeq. Reading one back after a collection is the claim.
-    try testing.expectEqual(@as(u32, 2), @intFromEnum(object.cast(RISeq, iseq).symbolIds()[0]));
+    try testing.expectEqual(@as(u32, 2), @intFromEnum(iseq.cast(RISeq).symbolIds()[0]));
 }
 
 test "a child ISeq is reachable only through its parent, and dies with it" {
@@ -846,7 +846,7 @@ test "a child ISeq is reachable only through its parent, and dies with it" {
     const child = try RISeq.init(&heap, @enumFromInt(1), &child_words, Value.absent, Value.absent, Value.absent, &.{});
 
     const children = try ArrayBuffer.init(&heap, 1);
-    object.cast(ArrayBuffer, children).push(&heap, child);
+    children.cast(ArrayBuffer).push(&heap, child);
 
     var parent_words = [_]u64{2};
     const parent = try RISeq.init(&heap, @enumFromInt(2), &parent_words, Value.absent, Value.absent, children, &.{});
@@ -912,11 +912,11 @@ test "compaction relocates every survivor and rewrites every slot naming one" {
     // it, so it can only be found and repointed by tracing.
     const arr_v = try RArray.init(&heap, 2, Value.absent);
     const inner = try RString.init(&heap, "held only by the array", Value.absent);
-    object.cast(RArray, arr_v).push(&heap, inner);
+    arr_v.cast(RArray).push(&heap, inner);
     try testing.expectEqual(3, gc.cellCount());
 
     const old_arr = arr_v.raw();
-    const old_buf = object.cast(RArray, arr_v).buf.raw();
+    const old_buf = arr_v.cast(RArray).buf.raw();
     const old_inner = inner.raw();
 
     var slots = [_]Value{arr_v};
@@ -929,9 +929,9 @@ test "compaction relocates every survivor and rewrites every slot naming one" {
     // "did not move" is a fix-up bug and never a legitimate outcome.
     const arr = slots[0];
     try testing.expect(arr.raw() != old_arr);
-    const buf = object.cast(RArray, arr).buf;
+    const buf = arr.cast(RArray).buf;
     try testing.expect(buf.raw() != old_buf);
-    const moved_inner = object.cast(RArray, arr).slice()[0];
+    const moved_inner = arr.cast(RArray).slice()[0];
     try testing.expect(moved_inner.raw() != old_inner);
 
     // And the graph still reads through the root, which is the part that fails if
@@ -939,7 +939,7 @@ test "compaction relocates every survivor and rewrites every slot naming one" {
     // across the relocation and the two interior edges point at the new cells.
     try testing.expectEqualStrings(
         "held only by the array",
-        object.cast(RString, moved_inner).slice(),
+        moved_inner.cast(RString).slice(),
     );
     try testing.expect(gc.isLive(arr));
     try testing.expect(gc.isLive(buf));
@@ -965,7 +965,7 @@ test "a Value held across a compacting collection goes stale, and isLive says so
     try testing.expect(!gc.isLive(before));
     try testing.expect(gc.isLive(slots[0]));
     try testing.expect(slots[0].raw() != before.raw());
-    try testing.expectEqualStrings("survivor", object.cast(RString, slots[0]).slice());
+    try testing.expectEqualStrings("survivor", slots[0].cast(RString).slice());
 }
 
 /// A collector that verifies barriers and *reports* rather than panics.
@@ -995,7 +995,7 @@ test "a raw store that bypasses the write barrier is caught at the next collecti
     // verifier exists to catch.
     const arr_v = try RArray.init(&heap, 2, Value.absent);
     const first = try RString.init(&heap, "stored through the barrier", Value.absent);
-    object.cast(RArray, arr_v).push(&heap, first);
+    arr_v.cast(RArray).push(&heap, first);
 
     var slots = [_]Value{arr_v};
     var roots = Roots{ .slots = &slots };
@@ -1007,7 +1007,7 @@ test "a raw store that bypasses the write barrier is caught at the next collecti
 
     // Now overwrite that already-sanctioned slot the way a careless VM would.
     const smuggled = try RString.init(&heap, "stored around it", Value.absent);
-    object.cast(RArray, slots[0]).slice()[0] = smuggled;
+    slots[0].cast(RArray).slice()[0] = smuggled;
 
     _ = gc.collect(&heap, &roots);
     try testing.expectEqual(1, gc.barrier_violations);
@@ -1021,7 +1021,7 @@ test "a stable edge validates without the barrier firing again" {
 
     const arr_v = try RArray.init(&heap, 2, Value.absent);
     const inner = try RString.init(&heap, "written once, never rewritten", Value.absent);
-    object.cast(RArray, arr_v).push(&heap, inner);
+    arr_v.cast(RArray).push(&heap, inner);
 
     var slots = [_]Value{arr_v};
     var roots = Roots{ .slots = &slots };
@@ -1038,6 +1038,6 @@ test "a stable edge validates without the barrier firing again" {
     try testing.expectEqual(0, gc.barrier_violations);
     try testing.expectEqualStrings(
         "written once, never rewritten",
-        object.cast(RString, object.cast(RArray, slots[0]).slice()[0]).slice(),
+        slots[0].cast(RArray).slice()[0].cast(RString).slice(),
     );
 }

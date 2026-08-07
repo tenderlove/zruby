@@ -282,15 +282,15 @@ fn showValue(w: *std.Io.Writer, value: Value) !void {
 
     if (value.isHeapObject()) {
         switch (object.headerOf(value).bits.layout) {
-            .string => return w.print("\"{s}\"", .{object.cast(RString, value).slice()}),
+            .string => return w.print("\"{s}\"", .{value.cast(RString).slice()}),
             // A class prints as its name, which is what `Class#to_s` does. Anonymous
             // classes (`Class.new`) have no name yet and nothing creates one.
-            //.class => return w.writeAll(object.cast(RClass, value).name),
+            //.class => return w.writeAll(value.cast(RClass).name),
             .class => return w.writeAll(value.cast(RClass).class2name()),
             .module => return w.writeAll(value.cast(RClass).class2name()),
             .array => {
                 try w.writeAll("[");
-                for (object.cast(RArray, value).slice(), 0..) |elem, i| {
+                for (value.cast(RArray).slice(), 0..) |elem, i| {
                     if (i > 0) try w.writeAll(", ");
                     try showValue(w, elem);
                 }
@@ -306,7 +306,7 @@ fn showValue(w: *std.Io.Writer, value: Value) !void {
             // The one layout whose interesting part is its class: every instance of
             // every ordinary class shares it, so `#<Object>` and `#<Foo>` are the same
             // arm. Real `inspect` adds an address and the ivars; there are no ivars yet.
-            .object => return w.print("#<{s}>", .{object.cast(RClass, object.headerOf(value).class).class2name()}),
+            .object => return w.print("#<{s}>", .{object.headerOf(value).class.cast(RClass).class2name()}),
             // Never a result either: an ISeq is bytecode, reached from a control
             // frame or (later) a method table, never from a register.
             .iseq => return w.writeAll("#<ISeq>"),

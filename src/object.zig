@@ -107,16 +107,10 @@ pub const RObject = struct {
     }
 };
 
-/// View a heap `Value` as a pointer to a concrete object type. A thin alias for
-/// `Value.cast`; prefer the value-first `v.cast(T)` at new call sites.
-pub inline fn cast(comptime T: type, v: Value) *T {
-    return v.cast(T);
-}
-
 /// Recover the object header from any heap `Value`.
 pub inline fn headerOf(v: Value) *ObjectHeader {
     std.debug.assert(v.isHeapObject());
-    return cast(ObjectHeader, v);
+    return v.cast(ObjectHeader);
 }
 
 pub inline fn isClass(v: Value) bool {
@@ -134,8 +128,8 @@ pub fn sizeOf(v: Value) usize {
     return switch (headerOf(v).bits.layout) {
         // Variable-length: header + inline chars/slots. This is why
         // `get_current_size` exists — the size isn't a compile-time constant.
-        .string => RString.cellSize(cast(RString, v).len),
-        .array_buffer => ArrayBuffer.cellSize(cast(ArrayBuffer, v).cap),
+        .string => RString.cellSize(v.cast(RString).len),
+        .array_buffer => ArrayBuffer.cellSize(v.cast(ArrayBuffer).cap),
         // The array handle is a fixed two-word cell; its elements live in the
         // separately-sized buffer above.
         .array => @sizeOf(RArray),
@@ -149,7 +143,7 @@ pub fn sizeOf(v: Value) usize {
         // Variable-length like the buffers above: header + inline constant entries.
         // The type is private to `class.zig`, so the size comes from there.
         .const_table => class.constTableCellSize(v),
-        .iseq => RISeq.cellSize(cast(RISeq, v).insn_len, cast(RISeq, v).sym_len),
+        .iseq => RISeq.cellSize(v.cast(RISeq).insn_len, v.cast(RISeq).sym_len),
         // The hash handle is fixed-size; its entries/bins live in the store below.
         .hash => @sizeOf(hash.RHash),
         // Variable-length: header + entries array + packed bins (see `hash.zig`).
@@ -176,7 +170,7 @@ pub fn forEachReference(
         // descendant. Its name is a static string, not an object. The method table
         // will add one more slot here. A module shares the layout, minus a superclass.
         .class, .module => {
-            const cls = cast(RClass, v);
+            const cls = v.cast(RClass);
             if (cls.super.isHeapObject()) visit(ctx, &cls.super);
             if (cls.classpath.isHeapObject()) visit(ctx, &cls.classpath);
             // The constant table keeps its values alive: a class holds its constants,
@@ -193,24 +187,24 @@ pub fn forEachReference(
             // live in — and are scanned by — that buffer, reached when the
             // collector traces it. Handed out as a `*Value` slot so a moving
             // collector can repoint it after relocating the buffer.
-            visit(ctx, &cast(RArray, v).buf);
+            visit(ctx, &v.cast(RArray).buf);
         },
         .array_buffer => {
-            for (cast(ArrayBuffer, v).slice()) |*slot| {
+            for (v.cast(ArrayBuffer).slice()) |*slot| {
                 if (slot.isHeapObject()) visit(ctx, slot);
             }
         },
         // The object's one reference (besides its class) is its table; the entries
         // it holds are scanned when the collector traces that table.
         .hash => {
-            const h = cast(hash.RHash, v);
+            const h = v.cast(hash.RHash);
             if (h.table.isHeapObject()) visit(ctx, &h.table);
         },
         // The table owns the entry records. `hash.zig` walks the live range and
         // reports each entry's key/record; the packed integer bins are never traced.
         .st_hash => hash.stHashForEachRef(v, ctx, visit),
         .method => {
-            const m = cast(RMethod, v);
+            const m = v.cast(RMethod);
             if (m.iseq.isHeapObject()) visit(ctx, &m.iseq);
             if (m.cref.isHeapObject()) visit(ctx, &m.cref);
         },
@@ -223,7 +217,7 @@ pub fn forEachReference(
             if (cref.next.isHeapObject()) visit(ctx, &cref.next);
         },
         .iseq => {
-            const iseq = cast(RISeq, v);
+            const iseq = v.cast(RISeq);
             if (iseq.consts.isHeapObject()) visit(ctx, &iseq.consts);
             if (iseq.literals.isHeapObject()) visit(ctx, &iseq.literals);
             if (iseq.children.isHeapObject()) visit(ctx, &iseq.children);
@@ -265,9 +259,9 @@ test "layout and class are independent: a String subclass still sizes and scans 
     const v = try RString.init(&heap, "hello", my_string);
 
     try testing.expectEqual(RString.cellSize("hello".len), sizeOf(v));
-    try testing.expectEqualStrings("hello", cast(RString, v).slice());
+    try testing.expectEqualStrings("hello", v.cast(RString).slice());
     try testing.expectEqual(my_string, headerOf(v).class);
-    try testing.expectEqual(string_class, cast(RClass, my_string).super);
+    try testing.expectEqual(string_class, my_string.cast(RClass).super);
 
     // The one reference a string has is its class, and it is the subclass now — so
     // an anonymous class stays alive through its instances. That is the whole

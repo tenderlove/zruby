@@ -94,7 +94,7 @@ pub const VM = struct {
     }
 
     pub fn eval(self: *VM, iseq_val: Value) Error!Value {
-        if (object.cast(RISeq, iseq_val).insn_len == 0) return error.EmptyISeq;
+        if (iseq_val.cast(RISeq).insn_len == 0) return error.EmptyISeq;
 
         const entry_sp = self.sp;
         const entry_fp = self.fp;
@@ -165,7 +165,7 @@ pub const VM = struct {
                 // Through the header's method entry, which is why the header holds one:
                 // constant lookup wants the cref the method was *defined* in, not the
                 // one it was called from, and that is what `def` captured.
-                regs[x.dst] = object.cast(RMethod, self.stack[fp + frame_method]).cref;
+                regs[x.dst] = self.stack[fp + frame_method].cast(RMethod).cref;
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
@@ -199,7 +199,7 @@ pub const VM = struct {
             },
             .get_cbase => {
                 const x: CbaseGet = @bitCast(v.words[pc]);
-                regs[x.dst] = object.cast(RCRef, regs[x.cref]).crefClass();
+                regs[x.dst] = regs[x.cref].cast(RCRef).crefClass();
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
@@ -311,7 +311,7 @@ pub const VM = struct {
                 self.stack[sp + frame_method] = mv;
                 // Nothing allocates between `defineClassISeq` returning and this
                 // read, so the by-value `mv` is still good.
-                regs[lir.arg(0)] = object.cast(RCRef, object.cast(RMethod, mv).cref).crefClass();
+                regs[lir.arg(0)] = mv.cast(RMethod).cref.cast(RCRef).crefClass();
                 fp = sp;
                 sp += frame_header_len;
                 base = fp + frame_header_len;
@@ -429,7 +429,7 @@ const Views = struct {
         // Both hops re-derived, not cached: a collection can move the `RMethod` and the
         // `RISeq` independently, and only the stack slot is guaranteed to have been
         // repointed.
-        const iseq = object.cast(RISeq, object.cast(RMethod, v.method.*).iseq);
+        const iseq = v.method.*.cast(RMethod).iseq.cast(RISeq);
         v.words = iseq.insns();
         v.consts = iseq.constSlice();
         v.lits = iseq.literalSlice();
@@ -1531,7 +1531,7 @@ test "a frame's method entry survives a collection inside its own body" {
     vm.rt.gc.gc_compact = true;
 
     const result = try vm.eval(iseq.get());
-    try testing.expectEqualStrings("x", object.cast(RString, result).slice());
+    try testing.expectEqualStrings("x", result.cast(RString).slice());
 }
 
 test "eval unwinds nested frames and restores the caller's state" {
@@ -1733,7 +1733,7 @@ test "eval allocates a string" {
 
     const result = try vm.eval(try encode(mem, vm.rt, cfg));
     try testing.expect(result.isHeapObject());
-    try testing.expectEqualStrings("hello", object.cast(RString, result).slice());
+    try testing.expectEqualStrings("hello", result.cast(RString).slice());
 }
 
 test "unread getconst can error, it's not eliminated by DCE" {
@@ -1863,7 +1863,7 @@ test "the executing frame is the only thing rooting its ISeq" {
     const iseq = try handEncode(vm.rt, "unrooted", &insns, &.{}, &.{"survivor"}, &.{});
     const result = try vm.eval(iseq);
 
-    try testing.expectEqualStrings("survivor", object.cast(RString, result).slice());
+    try testing.expectEqualStrings("survivor", result.cast(RString).slice());
 }
 
 test "new_string hands out a copy, not the literal in the ISeq's own pool" {
@@ -1886,7 +1886,7 @@ test "new_string hands out a copy, not the literal in the ISeq's own pool" {
     // where the program left them.
     const first = vm.regs[1];
     const second = vm.regs[2];
-    const pooled = object.cast(RISeq, iseq.get()).literalSlice()[0];
+    const pooled = iseq.get().cast(RISeq).literalSlice()[0];
 
     // A Ruby string literal evaluates to a fresh mutable String every time control
     // reaches it, so all three of these are distinct objects with equal bytes. Handing
@@ -1896,7 +1896,7 @@ test "new_string hands out a copy, not the literal in the ISeq's own pool" {
     try testing.expect(first.raw() != pooled.raw());
     try testing.expect(second.raw() != pooled.raw());
     for ([_]Value{ first, second, pooled }) |v| {
-        try testing.expectEqualStrings("hello", object.cast(RString, v).slice());
+        try testing.expectEqualStrings("hello", v.cast(RString).slice());
     }
 
     // And a copy carries the class, so the dup is a String rather than a classless cell.
@@ -2139,7 +2139,7 @@ test "a register-only survivor crosses a relocating collection at every allocati
     const scope = vm.rt.heap.scope();
     defer scope.release();
     const iseq = scope.holdRef(try fixture.build(vm.rt));
-    const before = object.cast(RISeq, iseq.get());
+    const before = iseq.get().cast(RISeq);
 
     const result = try vm.eval(iseq.get());
 
@@ -2148,7 +2148,7 @@ test "a register-only survivor crosses a relocating collection at every allocati
     // after every allocating prong. Asserting it actually moved keeps that from being
     // proved vacuously: with a non-relocating heap the reload could be missing entirely
     // and every claim below would still hold.
-    try testing.expect(before != object.cast(RISeq, iseq.get()));
+    try testing.expect(before != iseq.get().cast(RISeq));
 
     // The survivor is named by nothing but `VM.forEachRoot`'s two walks — r4 between
     // the calls, and the value stack across them. Under compaction that is a stronger
@@ -2158,7 +2158,7 @@ test "a register-only survivor crosses a relocating collection at every allocati
     // freed, poisoned cell here.
     try testing.expectEqualStrings(
         fixtures.AllocLoop.survivor,
-        object.cast(RString, result).slice(),
+        result.cast(RString).slice(),
     );
 }
 
@@ -2243,7 +2243,7 @@ test "layout follows the inherited allocator while the class follows the receive
     const my_string = vm.rt.constGet(my_string_id).?;
     try testing.expectEqual(my_string, vm.rt.classOf(result));
     try testing.expectEqual(object.Layout.string, object.headerOf(result).bits.layout);
-    try testing.expectEqualStrings("", object.cast(RString, result).slice());
+    try testing.expectEqualStrings("", result.cast(RString).slice());
 }
 
 test "a class with no allocator refuses rather than inheriting one" {

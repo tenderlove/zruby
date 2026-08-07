@@ -74,7 +74,7 @@ test "MMTk collects at allocation, reclaiming garbage without a forced GC" {
     // not the `keep` local: SemiSpace copies survivors, so what the collector
     // updated is the root *slot* it was handed. `keep` is a private copy naming a
     // from-space cell that has been abandoned — dereferencing it faults.
-    try std.testing.expectEqualStrings("survivor", object.cast(RString, env[0]).slice());
+    try std.testing.expectEqualStrings("survivor", env[0].cast(RString).slice());
 }
 
 test "an old object's reference to a young object survives a nursery collection" {
@@ -111,7 +111,7 @@ test "an old object's reference to a young object survives a nursery collection"
     // remembered set and nothing else, so this edge is reachable *only* via the barrier
     // that `push` just ran.
     const young = try RString.init(&heap, "young", Value.absent);
-    object.cast(RArray, env[0]).push(&heap, young);
+    env[0].cast(RArray).push(&heap, young);
 
     // Churn several heaps' worth of garbage to drive nursery collections. `young` is now
     // the one thing in the nursery that has to survive them, and the only reason it can
@@ -127,8 +127,8 @@ test "an old object's reference to a young object survives a nursery collection"
     // local — the same discipline as the tests above, for the same reason. What the
     // collector repointed when it promoted the string is the buffer slot `push` wrote,
     // which is precisely the slot the barrier made visible.
-    const elem = object.cast(RArray, env[0]).slice()[0];
-    try std.testing.expectEqualStrings("young", object.cast(RString, elem).slice());
+    const elem = env[0].cast(RArray).slice()[0];
+    try std.testing.expectEqualStrings("young", elem.cast(RString).slice());
     // And it did move, so the assertion above read a repointed slot rather than passing
     // on memory that merely happened to sit undisturbed.
     try std.testing.expect(elem.raw() != young.raw());
@@ -185,7 +185,7 @@ test "a handle keeps an otherwise-unreachable object alive across alloc-time GCs
     // copying plan both keeps the object alive and repoints the handle at where it
     // moved to. The `pinned` local beside it is the control: same value at the
     // start, dangling now, and nothing in the system could have fixed it.
-    try std.testing.expectEqualStrings(kept, object.cast(RString, held.get()).slice());
+    try std.testing.expectEqualStrings(kept, held.get().cast(RString).slice());
     try std.testing.expect(held.get().raw() != pinned.raw());
 }
 
@@ -215,7 +215,7 @@ test "the VM's registered roots keep a live register value across alloc-time GCs
     // the string mid-loop, and hands its cell to a filler, clobbering the bytes checked
     // here.
     const survivor = fixtures.AllocLoop.survivor;
-    try std.testing.expectEqualStrings(survivor, object.cast(RString, result).slice());
+    try std.testing.expectEqualStrings(survivor, result.cast(RString).slice());
 }
 
 test "the VM's permanent roots keep the bootstrap classes alive across alloc-time GCs" {
@@ -249,11 +249,11 @@ test "the VM's permanent roots keep the bootstrap classes alive across alloc-tim
     // The cells are intact...
     try std.testing.expectEqualStrings(
         "Class",
-        object.cast(RClass, vm.rt.cClass).class2name(),
+        vm.rt.cClass.cast(RClass).class2name(),
     );
     try std.testing.expectEqualStrings(
         "String",
-        object.cast(RClass, vm.rt.cString).class2name(),
+        vm.rt.cString.cast(RClass).class2name(),
     );
     // ...and still a coherent graph rather than merely unrecycled memory: the class of
     // a class is `Class`, and `String`'s superclass is `Object`. Those are references
@@ -261,7 +261,7 @@ test "the VM's permanent roots keep the bootstrap classes alive across alloc-tim
     try std.testing.expectEqual(vm.rt.cClass, vm.rt.classOf(vm.rt.cInteger));
     try std.testing.expectEqual(
         vm.rt.cObject,
-        object.cast(RClass, vm.rt.cString).super,
+        vm.rt.cString.cast(RClass).super,
     );
 
     // And the constants still name them, which the `classes` walk alone would not have
