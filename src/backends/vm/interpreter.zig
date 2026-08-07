@@ -1326,6 +1326,12 @@ test "eval allocates a string" {
     try testing.expectEqualStrings("hello", object.cast(RString, result).slice());
 }
 
+test "unread getconst can error, it's not eliminated by DCE" {
+    const mem = testing.allocator;
+
+    try testing.expectError(error.NameError, evalSource(mem, "Foo; 1"));
+}
+
 test "we can read the Object constant" {
     const mem = testing.allocator;
 

@@ -219,8 +219,8 @@ pub const InstructionListNode = struct {
 
     pub fn isCritical(self: InstructionListNode) bool {
         return switch (self.data) {
-            .call, .define_method, .jump, .cond, .leave, .set_constant => true,
-            .get_constant, .loadi, .loadstr, .loadnil, .loadtrue, .loadfalse, .getparam, .phi, .tst => false,
+            .call, .define_method, .jump, .cond, .leave, .get_constant, .set_constant => true,
+            .loadi, .loadstr, .loadnil, .loadtrue, .loadfalse, .getparam, .phi, .tst => false,
         };
     }
 };
