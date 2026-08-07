@@ -63,7 +63,7 @@ fn printOne(cfg: *Function, mem: std.mem.Allocator, w: *std.Io.Writer) !void {
     }
     try w.print("\n", .{});
 
-    try w.print("live ranges: ^ start  │ live  v end\n\n", .{});
+    try w.print("live ranges: ┌ start  │ live  └ end\n\n", .{});
 
     // Width of the `iN` instruction-number column in the disasm.
     const num_w = 1 + idLen(cfg.insn_count);
@@ -104,7 +104,7 @@ fn printOne(cfg: *Function, mem: std.mem.Allocator, w: *std.Io.Writer) !void {
                 if (!covers(iv, row.pos)) break :blk " ";
                 const prev_live = ri > 0 and covers(iv, rows.items[ri - 1].pos);
                 const next_live = ri + 1 < rows.items.len and covers(iv, rows.items[ri + 1].pos);
-                break :blk if (!prev_live) "^" else if (!next_live) "v" else "│";
+                break :blk if (!prev_live) "┌" else if (!next_live) "└" else "│";
             };
             // Right-justify the marker within the column so bars line up under
             // the last digit of the id, then a single-space column separator.
