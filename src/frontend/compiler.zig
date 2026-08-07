@@ -190,7 +190,6 @@ pub const Compiler = struct {
         // Every scope gets a "self" as a parameter
         try scope.writeVariable("self", scope.currentBlock(), try scope.pushGetParam(0));
 
-        try scope.writeVariable("%cref", scope.currentBlock(), try scope.pushLoadCref());
         const param_base: usize = 1;
 
         if (parameters_node) |params| {
@@ -212,6 +211,8 @@ pub const Compiler = struct {
                 }
             }
         }
+
+        try scope.writeVariable("%cref", scope.currentBlock(), try scope.pushLoadCref());
 
         const last_op = if (node.*.body) |body|
             (try cc.compileNode(scope, @ptrCast(body)))

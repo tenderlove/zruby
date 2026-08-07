@@ -2152,6 +2152,9 @@ test "a class with no allocator refuses rather than inheriting one" {
 }
 
 test "an instance survives a collection that moves it and its class" {
+    // The two hostility levers are the Zig collector's; MMTk has no equivalent knobs.
+    if (@import("build_options").gc_backend != .zig) return error.SkipZigTest;
+
     const mem = testing.allocator;
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
@@ -2168,4 +2171,30 @@ test "an instance survives a collection that moves it and its class" {
     const result = try evalInVM(vm, mem, "Object.new");
 
     try testing.expectEqual(vm.rt.cObject, vm.rt.classOf(result));
+}
+
+test "a parameter survives a constant reference earlier in the same body" {
+    const mem = testing.allocator;
+
+    try testing.expectEqual(Value.fromInt(9), try evalSource(mem,
+        \\def f(n)
+        \\  Object
+        \\  n + 2
+        \\end
+        \\f(7)
+    ));
+
+    // Recursion as well, where self is live across the constant reference too — which
+    // is what makes the allocator pick a *different* register to clobber.
+    try testing.expectEqual(Value.fromInt(55), try evalSource(mem,
+        \\def fib(n)
+        \\  Object
+        \\  if n < 2
+        \\    n
+        \\  else
+        \\    fib(n-2) + fib(n-1)
+        \\  end
+        \\end
+        \\fib(10)
+    ));
 }

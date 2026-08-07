@@ -176,6 +176,8 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval) ![
     defer mem.free(head);
     @memset(head, null);
 
+    try verifyParamPrologue(func);
+
     const Stub = struct { from: u64, to: u64, id: Target, copies: []RegCopy };
     var stubs: std.ArrayList(Stub) = .empty;
     defer stubs.deinit(mem);
@@ -356,16 +358,26 @@ fn edgeCopies(
     return sequentialize(arena, parallel.items);
 }
 
-/// The mirror of a call site's argument copies, on the callee's side: move each
-/// parameter out of the argument register it arrived in and into the register the
-/// allocator gave it.
-///
-/// This has to be a parallel copy rather than a `getparam` per parameter. DCE
-/// removes unused parameters, so the surviving ones are not `arg(0), arg(1), ...`
-/// in order — `def foo a, b, c; c; end` leaves only index 3 (indices count the
-/// receiver), which the allocator is free to place in register 0, on top of the
-/// incoming receiver. A sequence of reads would take the wrong value; a
-/// permutation cannot.
+// Ensure getparams are in the prologue
+fn verifyParamPrologue(func: *Function) !void {
+    for (func.blocks) |b| {
+        // Only the entry block has a prologue at all; a `getparam` anywhere else is
+        // wrong no matter what precedes it.
+        var in_prologue = b.entry;
+        var it = b.instructionIter(.{});
+        while (it.next()) |insn| {
+            if (insn.alias != null) continue;
+            switch (insn.data) {
+                .getparam => if (!in_prologue) return error.ParamsNotInEntryPrologue,
+                // Phis emit no code of their own — they become edge copies placed
+                // before this block — so one does not end the run.
+                .phi => {},
+                else => in_prologue = false,
+            }
+        }
+    }
+}
+
 fn entryCopies(arena: std.mem.Allocator, intervals: []Interval, entry: *BasicBlock) ![]RegCopy {
     var parallel: std.ArrayList(RegCopy) = .empty;
     defer parallel.deinit(arena);
