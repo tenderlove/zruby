@@ -254,7 +254,7 @@ fn whyEvalStopped(err: vm_interp.VM.Error) []const u8 {
         error.TypeMismatch => "it applies a Fixnum operator to something that is not a Fixnum",
         error.InvalidOpcode => "it encoded to a word that is not an instruction — a compiler bug, not a problem with the program",
         error.EmptyISeq => "it compiled to no instructions at all",
-        error.StackOverflow => "it nested too deeply — out of call frames or value stack",
+        error.StackOverflow => "it nested too deeply — out of value stack",
         error.NameError => "it reads a constant nothing has defined",
         error.OutOfMemory => "the process ran out of memory",
     };

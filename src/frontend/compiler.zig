@@ -170,14 +170,12 @@ pub const Compiler = struct {
             null;
 
         const ast_node = node.*.ast_node;
-        const ScopeKind = enum { top, method };
 
-        const info: struct { name: []const u8, kind: ScopeKind } = switch (c.PM_NODE_TYPE(ast_node)) {
-            c.PM_PROGRAM_NODE => .{ .name = "main", .kind = .top },
+        const scope_name: []const u8 = switch (c.PM_NODE_TYPE(ast_node)) {
+            c.PM_PROGRAM_NODE => "main",
             c.PM_DEF_NODE => blk: {
                 const cast: *const c.pm_def_node_t = @ptrCast(ast_node);
-                const name = try cc.globals.getString(cc.stringFromId(cast.*.name));
-                break :blk .{ .name = name, .kind = .method };
+                break :blk try cc.globals.getString(cc.stringFromId(cast.*.name));
             },
             else => {
                 std.debug.print("can't get name for {s}\n", .{c.pm_node_type_to_str(ast_node.*.type)});
@@ -185,27 +183,15 @@ pub const Compiler = struct {
             },
         };
 
-        const scope = try Scope.init(cc.allocator, cc.scope_ids, info.name, parent);
+        const scope = try Scope.init(cc.allocator, cc.scope_ids, scope_name, parent);
         try scope.sealBlock(scope.currentBlock());
         cc.scope_ids += 1;
 
         // Every scope gets a "self" as a parameter
         try scope.writeVariable("self", scope.currentBlock(), try scope.pushGetParam(0));
 
-        // Top-level receives its cref as parameter 1, because a top-level cref genuinely
-        // varies per invocation — `load(path, wrap: true)` wraps the program in an
-        // anonymous module. A method's is lexical and captured at `def` time, so it will
-        // ride on the `RMethod` and its parameter 1 stays the first real argument.
-        //
-        // Named `%cref` rather than `cref` because this shares the namespace with Ruby
-        // locals: `self` gets away with a bare name only because Ruby reserves the word.
-        const param_base: usize = switch (info.kind) {
-            .top => blk: {
-                try scope.writeVariable("%cref", scope.currentBlock(), try scope.pushGetParam(1));
-                break :blk 2;
-            },
-            .method => 1,
-        };
+        try scope.writeVariable("%cref", scope.currentBlock(), try scope.pushLoadCref());
+        const param_base: usize = 1;
 
         if (parameters_node) |params| {
             requireds_list = &params.*.requireds;

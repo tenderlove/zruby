@@ -19,6 +19,7 @@ pub const InstructionName = enum {
     loadnil,
     loadtrue,
     loadfalse,
+    loadcref,
     phi,
     tst,
 };
@@ -114,6 +115,8 @@ pub const Instruction = union(InstructionName) {
 
     loadfalse: struct {},
 
+    loadcref: struct {},
+
     phi: struct {
         params: std.ArrayList(*Insn),
     },
@@ -139,6 +142,7 @@ pub const Instruction = union(InstructionName) {
             .loadnil,
             .loadtrue,
             .loadfalse,
+            .loadcref,
             => .{},
         };
     }
@@ -222,7 +226,7 @@ pub const InstructionListNode = struct {
     pub fn isCritical(self: InstructionListNode) bool {
         return switch (self.data) {
             .call, .define_method, .jump, .cond, .leave, .get_constant, .set_constant => true,
-            .loadi, .loadstr, .loadnil, .loadtrue, .loadfalse, .getparam, .phi, .tst => false,
+            .loadi, .loadstr, .loadnil, .loadtrue, .loadfalse, .loadcref, .getparam, .phi, .tst => false,
         };
     }
 };
@@ -348,6 +352,7 @@ test "inputIter: operandless instructions yield nothing" {
         .{ .loadnil = .{} },
         .{ .loadtrue = .{} },
         .{ .loadfalse = .{} },
+        .{ .loadcref = .{} },
     };
 
     for (insns) |insn| {

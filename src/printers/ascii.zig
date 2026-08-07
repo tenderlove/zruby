@@ -68,6 +68,10 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             try printOpnd(insn, w);
             try w.print(" = nil", .{});
         },
+        .loadcref => {
+            try printOpnd(insn, w);
+            try w.print(" = cref", .{});
+        },
         .loadtrue => {
             try printOpnd(insn, w);
             try w.print(" = true", .{});

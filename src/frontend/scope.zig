@@ -185,8 +185,12 @@ pub const Scope = struct {
                         for (x.params.items) |*p| p.* = p.*.resolve();
                     },
                     .tst => |*x| x.in = x.in.resolve(),
+                    .define_method => |*x| {
+                        x.recv = x.recv.resolve();
+                        x.cref = x.cref.resolve();
+                    },
                     // No instruction-typed operands.
-                    .define_method, .getparam, .jump, .loadi, .loadstr, .loadnil, .loadtrue, .loadfalse => {},
+                    .getparam, .jump, .loadi, .loadstr, .loadnil, .loadtrue, .loadfalse, .loadcref => {},
                 }
             }
         }
@@ -313,6 +317,10 @@ pub const Scope = struct {
 
     pub fn pushLoadNil(self: *Scope) !*Insn {
         return try self.pushInsn(.{ .loadnil = .{} });
+    }
+
+    pub fn pushLoadCref(self: *Scope) !*Insn {
+        return try self.pushInsn(.{ .loadcref = .{} });
     }
 
     pub fn pushLoadTrue(self: *Scope) !*Insn {

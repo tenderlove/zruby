@@ -33,8 +33,6 @@ pub const VM = struct {
     /// bounds recursion depth the way a thread stack does.
     pub const stack_size: usize = 1 << 16;
 
-    pub const max_frames: usize = 1 << 10;
-
     /// The object model and global state this interpreter runs against — the heap and
     /// collector, the class graph, the symbol and constant tables. Owned here (created
     /// in `init`, torn down in `deinit`) but conceptually separate: everything that is
@@ -43,8 +41,7 @@ pub const VM = struct {
     regs: [lir.total_regs]Value = undefined,
     stack: []Value,
     sp: usize = 0,
-    frames: []ControlFrame,
-    frame_depth: usize = 0,
+    fp: ?usize = null,
 
     pub fn init(mem: std.mem.Allocator) !*VM {
         const vm = try mem.create(VM);
@@ -56,9 +53,6 @@ pub const VM = struct {
         // pointer, so the root scan skips it instead of tracing from garbage.
         @memset(std.mem.sliceAsBytes(stack), Value.undef_fill_byte);
 
-        const frames = try mem.alloc(ControlFrame, max_frames);
-        errdefer mem.free(frames);
-
         // Construct the collector here and hand it to the runtime, which owns it from
         // then on. The seam a parameterized collector would use: a caller wanting a
         // stress-tuned `Gc` builds it and passes it through instead.
@@ -67,7 +61,7 @@ pub const VM = struct {
         // heap, collector and tables.
         errdefer rt.deinit();
 
-        vm.* = .{ .rt = rt, .stack = stack, .frames = frames };
+        vm.* = .{ .rt = rt, .stack = stack };
         // Before the registration below, not after: a registered VM can have its
         // registers walked by a collection, and an unwritten one holds stray bytes.
         // `sp` is 0, so the stack walk is empty regardless.
@@ -84,14 +78,6 @@ pub const VM = struct {
         for (self.stack[0..self.sp]) |*slot| {
             if (slot.isHeapObject()) visit(ctx, slot);
         }
-        // Every live frame's ISeq. Not just the innermost: a caller's words are walked
-        // again the moment control returns to it, so its sequence has to survive the
-        // whole call. `frames` is allocated once and never resized, so `&f.iseq` is a
-        // writable `*Value` a moving plan can repoint, stable for as long as the frame
-        // is live. Past `frame_depth` the entries are stale and must not be traced.
-        for (self.frames[0..self.frame_depth]) |*f| {
-            if (f.iseq.isHeapObject()) visit(ctx, &f.iseq);
-        }
         self.rt.forEachRoot(ctx, visit);
     }
 
@@ -99,7 +85,6 @@ pub const VM = struct {
         // Withdraws the root registration and takes the heap, collector and tables down
         // with it — before the stack, since a heap result is a pointer into it.
         self.rt.deinit();
-        mem.free(self.frames);
         mem.free(self.stack);
         mem.destroy(self);
     }
@@ -107,50 +92,42 @@ pub const VM = struct {
     pub fn eval(self: *VM, iseq_val: Value) Error!Value {
         if (object.cast(RISeq, iseq_val).insn_len == 0) return error.EmptyISeq;
 
-        if (self.frame_depth == self.frames.len) return error.StackOverflow;
+        const entry_sp = self.sp;
+        const entry_fp = self.fp;
+        defer {
+            self.sp = entry_sp;
+            self.fp = entry_fp;
+        }
 
-        const outermost = self.frame_depth == 0;
+        if (entry_sp + frame_header_len > self.stack.len) return error.StackOverflow;
 
         const regs = &self.regs;
-        // The outermost frame has no caller to have set up its arguments, so `eval` is
-        // the caller: `self` (nil until there is a `main` object) and the lexical scope
-        // the program is read in. An inner frame arrives with both already in place.
-        if (outermost) {
-            regs[lir.arg(0)] = .qnil;
-            regs[lir.arg(1)] = self.rt.top_cref;
-        }
+        if (entry_fp == null) regs[lir.arg(0)] = .qnil;
 
-        // Where to unwind to. `eval` can be re-entered — a native calling back into
-        // Ruby would land here with frames already live — so "done" is the depth this
-        // call started at, not zero, and an error partway through has to put both the
-        // frame stack and the value stack back rather than leaving the caller's loop
-        // reading slots the failed frames abandoned.
-        const entry_depth = self.frame_depth;
-        const entry_sp = self.sp;
-        defer {
-            self.frame_depth = entry_depth;
-            self.sp = entry_sp;
-        }
+        // Allocate a top method to fill in the stack.  CREF lookups will use this
+        const top_method = try RMethod.initISeq(&self.rt.heap, iseq_val, self.rt.top_cref, -1, .private);
 
-        // Published before anything below can allocate, because this is what roots the
-        // sequence for the rest of the call — see `ControlFrame.iseq`. The two `ret_`
-        // fields are dead on this frame: `leave` breaks out of the loop here rather
-        // than resuming a caller.
-        self.frames[self.frame_depth] = .{ .iseq = iseq_val, .ret_pc = 0, .ret_base = self.sp };
-        self.frame_depth += 1;
-        const frame = &self.frames[self.frame_depth - 1];
+        const fp_start = entry_sp;
+        self.stack[fp_start + frame_prev_fp] =
+            if (entry_fp) |prev| Value.fromInt(@intCast(prev)) else .qnil;
+        self.stack[fp_start + frame_ret_pc] = Value.fromInt(0);
+        self.stack[fp_start + frame_method] = top_method;
+
+        // `sp` and `fp` are locals so the hot prongs do not reload them through `self` on
+        // every push; `base` is `fp + frame_header_len` cached, so `load`/`store` stay a
+        // single add. All three are published back before anything that can allocate or
+        // take control, which is the only time anything else looks.
+        var fp = fp_start;
+        var sp = fp_start + frame_header_len;
+        var base = fp + frame_header_len;
+        self.sp = sp;
+        self.fp = fp;
 
         // The views into the ISeq's cell, hoisted for the same reason `sp` is: the
         // dispatch loop reads `v.words[pc]` on every instruction and should not chase
         // `self` to do it. All of them die the instant the cell moves, and it can move
         // at any allocation — see `Views` for what keeps that honest.
-        var v: Views = .init(&self.rt.heap, frame);
-
-        // `sp` and `base` are locals so the hot prongs do not reload them through
-        // `self` on every push. `sp` is published back to `self.sp` before anything that
-        // can allocate or take control, which is the only time anything else looks.
-        var sp = self.sp;
-        var base = self.sp;
+        var v: Views = .init(&self.rt.heap, &self.stack[fp + frame_method]);
 
         var pc: usize = 0;
 
@@ -176,6 +153,15 @@ pub const VM = struct {
             .store => {
                 const x: Store = @bitCast(v.words[pc]);
                 self.stack[base + x.slot] = regs[x.src];
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
+            .load_cref => {
+                const x: CrefLoad = @bitCast(v.words[pc]);
+                // Through the header's method entry, which is why the header holds one:
+                // constant lookup wants the cref the method was *defined* in, not the
+                // one it was called from, and that is what `def` captured.
+                regs[x.dst] = object.cast(RMethod, self.stack[fp + frame_method]).cref;
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
@@ -261,14 +247,16 @@ pub const VM = struct {
                     // `push2` run just above. `sp` stays put — the callee's own
                     // `frame_setup` carves its slots off the top of that push run.
                     .iseq => {
-                        if (self.frame_depth == self.frames.len) return error.StackOverflow;
-                        self.frames[self.frame_depth] = .{
-                            .iseq = m.iseq,
-                            .ret_pc = pc + 1,
-                            .ret_base = base,
-                        };
-                        self.frame_depth += 1;
-                        v.frame = &self.frames[self.frame_depth - 1];
+                        if (sp + frame_header_len > self.stack.len) return error.StackOverflow;
+                        self.stack[sp + frame_prev_fp] = Value.fromInt(@intCast(fp));
+                        self.stack[sp + frame_ret_pc] = Value.fromInt(@intCast(pc + 1));
+                        self.stack[sp + frame_method] = mv;
+                        fp = sp;
+                        sp += frame_header_len;
+                        base = fp + frame_header_len;
+                        self.sp = sp;
+                        self.fp = fp;
+                        v.method = &self.stack[fp + frame_method];
                         v.reload();
                         pc = 0;
                         continue :vm v.opAt(pc);
@@ -288,7 +276,7 @@ pub const VM = struct {
             },
             .frame_setup => {
                 const x: FrameOp = @bitCast(v.words[pc]);
-                base = sp;
+                // `base` is `fp + frame_header_len`, set when // the frame was pushed.
                 if (sp + x.slots > self.stack.len) return error.StackOverflow;
                 // Fill the stack with undef
                 @memset(std.mem.sliceAsBytes(self.stack[sp..][0..x.slots]), Value.undef_fill_byte);
@@ -315,21 +303,20 @@ pub const VM = struct {
             .leave => {
                 const x: Leave = @bitCast(v.words[pc]);
                 const result = regs[x.src];
-                self.frame_depth -= 1;
-                // Back to where this `eval` came in: the value is the caller's, not a
-                // frame's. Anything above `entry_depth` was pushed by a `.call` in this
-                // loop and returns into it.
-                if (self.frame_depth == entry_depth) break :vm result;
 
-                // The frame just popped is the one that recorded where to resume; the
-                // one below it is what to execute. `sp` needs no restoring — the
-                // callee's `frame_teardown` already gave its slots back, leaving it
-                // where the caller's `call` left it.
-                const done = &self.frames[self.frame_depth];
+                const done = fp;
+                sp = done;
+
+                // Back to where this `eval` came in: the value is the caller's, not a
+                // frame's. Checked before reading `prev_fp`, so the outermost frame's
+                // `qnil` sentinel is never decoded as an offset.
+                if (done == entry_sp) break :vm result;
+
+                fp = @intCast(self.stack[done + frame_prev_fp].toInt());
+                pc = @intCast(self.stack[done + frame_ret_pc].toInt());
+                base = fp + frame_header_len;
                 regs[lir.ret] = result;
-                pc = done.ret_pc;
-                base = done.ret_base;
-                v.frame = &self.frames[self.frame_depth - 1];
+                v.method = &self.stack[fp + frame_method];
                 v.reload();
                 continue :vm v.opAt(pc);
             },
@@ -341,26 +328,17 @@ pub const VM = struct {
     }
 };
 
-const ControlFrame = struct {
-    /// The `RISeq` this frame is executing. A `Value` and not a `*RISeq` because this
-    /// is the slot that **roots** the sequence: `VM.forEachRoot` walks the frame chain
-    /// and hands this over, so a moving collector repoints it instead of leaving the
-    /// frame holding a relocated cell.
-    ///
-    /// Rooting here is load-bearing rather than belt-and-braces. It is tempting to
-    /// argue the ISeq is reachable anyway — from its `RMethod` in some class's method
-    /// table, and that class from the constant table — but redefinition breaks it: a
-    /// method that reassigns or removes itself while a frame is mid-execution drops the
-    /// only other reference to the words being walked. The top-level ISeq has no other
-    /// reference at all.
-    iseq: Value,
-    /// Where the *caller* resumes: the index of the instruction after its `call`.
-    /// Meaningless on the outermost frame, which no `leave` pops back into.
-    ret_pc: usize,
-    /// The caller's `base` at the moment of the call, restored by `leave`. The callee's
-    /// own base is set by its `frame_setup` and never needs saving — it is `sp`.
-    ret_base: usize,
-};
+/// ```
+/// stack[fp + 0]  prev_fp   fixnum, or qnil on the outermost frame
+/// stack[fp + 1]  ret_pc    fixnum: where the caller resumes
+/// stack[fp + 2]  method    RMethod: the running code
+/// stack[fp + 3]  the first spill slot, which is `base`
+/// ```
+///
+const frame_prev_fp = 0;
+const frame_ret_pc = 1;
+const frame_method = 2;
+pub const frame_header_len = 3;
 
 /// The dispatch loop's cached view of the ISeq cell it is executing: the word stream
 /// and the four pools its operands index into, derived once instead of re-chased
@@ -373,13 +351,14 @@ const Views = struct {
     const check = std.debug.runtime_safety;
 
     heap: *const Heap,
-    /// The rooted slot to re-derive from — `ControlFrame.iseq`, not the `Value` `eval`
-    /// was handed, because that local is not a root and a collection rewrites only the
-    /// frame's copy.
+    /// The rooted slot to re-derive from — `stack[fp + frame_method]`, not the `Value`
+    /// `eval` was handed, because that local is not a root and a collection rewrites
+    /// only the stack's copy. A pointer into the stack is stable for the same reason a
+    /// pointer into the old frame array was: one allocation in `VM.init`, never resized.
     ///
     /// Reassigned on a call and on a return, which is how one dispatch loop runs many
     /// frames: point at the new frame, `reload`, and every slice below is the callee's.
-    frame: *const ControlFrame,
+    method: *const Value,
 
     words: []const u64,
     consts: []Value,
@@ -390,16 +369,19 @@ const Views = struct {
     /// `heap.allocation_count` as of the last `reload`.
     allocation_count: u64,
 
-    fn init(heap: *const Heap, frame: *const ControlFrame) Views {
+    fn init(heap: *const Heap, method: *const Value) Views {
         var v: Views = undefined;
         v.heap = heap;
-        v.frame = frame;
+        v.method = method;
         v.reload();
         return v;
     }
 
     fn reload(v: *Views) void {
-        const iseq = object.cast(RISeq, v.frame.iseq);
+        // Both hops re-derived, not cached: a collection can move the `RMethod` and the
+        // `RISeq` independently, and only the stack slot is guaranteed to have been
+        // repointed.
+        const iseq = object.cast(RISeq, object.cast(RMethod, v.method.*).iseq);
         v.words = iseq.insns();
         v.consts = iseq.constSlice();
         v.lits = iseq.literalSlice();
@@ -442,6 +424,7 @@ pub const Op = enum(u8) {
     mov,
     load,
     store,
+    load_cref,
     load_const,
     new_string,
     get_constant,
@@ -482,6 +465,7 @@ pub const Pair = packed struct(u64) { op: Op, a: u8, b: u8, _pad: u40 = 0 };
 pub const Leave = packed struct(u64) { op: Op, src: u8, _pad: u48 = 0 };
 pub const Load = packed struct(u64) { op: Op, dst: u8, slot: u16, _pad: u32 = 0 };
 pub const Store = packed struct(u64) { op: Op, src: u8, slot: u16, _pad: u32 = 0 };
+pub const CrefLoad = packed struct(u64) { op: Op, dst: u8, _pad: u48 = 0 };
 pub const Const = packed struct(u64) { op: Op, dst: u8, k: u16, _pad: u32 = 0 };
 /// `lit` indexes the ISeq's literal pool — an `RString` to copy, not bytes to intern.
 pub const Str = packed struct(u64) { op: Op, dst: u8, lit: u16, _pad: u32 = 0 };
@@ -504,6 +488,7 @@ pub const Encoded = union(Op) {
     mov: Mov,
     load: Load,
     store: Store,
+    load_cref: CrefLoad,
     load_const: Const,
     new_string: Str,
     get_constant: GetConstant,
@@ -531,6 +516,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .mov => .{ .mov = @bitCast(word) },
         .load => .{ .load = @bitCast(word) },
         .store => .{ .store = @bitCast(word) },
+        .load_cref => .{ .load_cref = @bitCast(word) },
         .load_const => .{ .load_const = @bitCast(word) },
         .new_string => .{ .new_string = @bitCast(word) },
         .get_constant => .{ .get_constant = @bitCast(word) },
@@ -670,6 +656,7 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
         .tst => |x| @bitCast(Mov{ .op = .tst, .dst = try p.reg(x.dst), .src = try p.reg(x.src) }),
         .load => |x| @bitCast(Load{ .op = .load, .dst = try p.reg(x.dst), .slot = x.slot }),
         .store => |x| @bitCast(Store{ .op = .store, .src = try p.reg(x.src), .slot = x.slot }),
+        .load_cref => |x| @bitCast(CrefLoad{ .op = .load_cref, .dst = try p.reg(x.dst) }),
         .load_const => |x| @bitCast(Const{
             .op = .load_const,
             .dst = try p.reg(x.dst),
@@ -810,6 +797,7 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
         .mov => |x| .{ .mov = .{ .dst = x.dst, .src = x.src } },
         .load => |x| .{ .load = .{ .dst = x.dst, .slot = x.slot } },
         .store => |x| .{ .store = .{ .slot = x.slot, .src = x.src } },
+        .load_cref => |x| .{ .load_cref = .{ .dst = x.dst } },
         .load_const => |x| .{ .load_const = .{ .dst = x.dst, .val = try constAt(iseq, x.k) } },
         .new_string => |x| .{ .new_string = .{ .dst = x.dst, .val = try literalAt(iseq, x.lit) } },
         .get_constant => |x| .{ .get_constant = .{
@@ -1006,6 +994,10 @@ test "every opcode round-trips its own fields" {
             .want = .{ .store = .{ .op = .store, .src = 4, .slot = 301 } },
         },
         .{
+            .insn = .{ .load_cref = .{ .dst = 2 } },
+            .want = .{ .load_cref = .{ .op = .load_cref, .dst = 2 } },
+        },
+        .{
             .insn = .{ .load_const = .{ .dst = 5, .val = .qtrue } },
             .want = .{ .load_const = .{ .op = .load_const, .dst = 5, .k = 0 } },
         },
@@ -1096,13 +1088,13 @@ test "the widest layout occupies the bits it claims to" {
     // only raw bits can see. `brif` because it is the widest: three operands and a
     // pad, so a field at the wrong offset moves a value somewhere visible here.
     //
-    //   falsy 22 ─┐    truthy 11 ─┐   cond 3 ─┐  ┌─ op .brif = 15
-    const want: u64 = 0x0000_0016_000b_030f;
+    //   falsy 22 ─┐    truthy 11 ─┐   cond 3 ─┐  ┌─ op .brif = 16
+    const want: u64 = 0x0000_0016_000b_0310;
     const word = try encodeInsn(&pools, .{
         .brif = .{ .cond = 3, .truthy = 11, .falsy = 22 },
     });
     try testing.expectEqual(want, word);
-    try testing.expectEqual(@as(u64, 15), @intFromEnum(Op.brif));
+    try testing.expectEqual(@as(u64, 16), @intFromEnum(Op.brif));
 }
 
 test "define_method encodes a child index and a pooled name" {
@@ -1364,15 +1356,77 @@ test "eval returns nil from a def and keeps going" {
     ));
 }
 
+test "a method body reads the cref it was defined in" {
+    const mem = testing.allocator;
+
+    // The reason the frame header holds a method entry rather than a bare ISeq. A
+    // method's cref is captured on its `RMethod` at `def` time and reached through the
+    // header by `load_cref`; before that it came from `getparam 1`, which only a
+    // top-level scope had, so this program did not fail at run time — it panicked in
+    // `Scope.readVariable`, which has no fallback for a name nothing defined.
+    try testing.expectEqual(Value.fromInt(5), try evalSource(mem,
+        \\ X = 5
+        \\ def foo
+        \\   X
+        \\ end
+        \\ foo
+    ));
+
+    // A `def` inside a `def` reads `%cref` too — in the *enclosing* method's body, to
+    // decide what to define the inner method on. Same panic before, and it is the case
+    // that proves the header is per-frame: `outer`'s frame supplies the cref while
+    // `outer` runs, not the top-level one that is no longer executing.
+    try testing.expectEqual(Value.fromInt(7), try evalSource(mem,
+        \\ def outer
+        \\   def inner
+        \\     7
+        \\   end
+        \\ end
+        \\ outer
+        \\ inner
+    ));
+}
+
+test "a frame's method entry survives a collection inside its own body" {
+    if (@import("build_options").gc_backend != .zig) return error.SkipZigTest;
+
+    const mem = testing.allocator;
+
+    const globals = try Globals.init(mem);
+    defer globals.deinit(mem);
+
+    // `"x"` is the point: `new_string` allocates, which under stress collects, which
+    // relocates both the callee's `RMethod` and the `RISeq` it names — while that
+    // sequence is mid-walk. Only the stack slot is repointed, so `Views.reload` has to
+    // re-derive through it rather than through anything it cached. A version that
+    // cached either hop reads a poisoned cell and stops at `error.InvalidOpcode`.
+    const cfg = try function_mod.compileScope(mem, globals,
+        \\ def foo
+        \\   "x"
+        \\ end
+        \\ foo
+    );
+    defer cfg.deinit();
+
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const scope = vm.rt.heap.scope();
+    defer scope.release();
+    const iseq = scope.hold(RISeq, try encode(mem, vm.rt, cfg));
+
+    // Stress goes on *after* the encode: relocating the ISeq tree as it is built is a
+    // different test's job, and `eval` allocates before it has a frame to root from.
+    vm.rt.gc.gc_stress = true;
+    vm.rt.gc.gc_compact = true;
+
+    const result = try vm.eval(iseq.get());
+    try testing.expectEqualStrings("x", object.cast(RString, result).slice());
+}
+
 test "eval unwinds nested frames and restores the caller's state" {
     const mem = testing.allocator;
 
-    // Recursion is the only fixture that exercises every part of the return path at
-    // once: `ret_pc` (resume after the right `call`, not at 0), `ret_base` (the
-    // caller's spill slots, which a wrong base would read from the callee's), and the
-    // caller's live registers surviving through the `push2` run around the call. 5! is
-    // five nested frames deep, so an off-by-one in any of them shows up as a wrong
-    // number rather than a crash.
     try testing.expectEqual(Value.fromInt(120), try evalSource(mem,
         \\ def fact(n)
         \\   if n < 2
@@ -1414,11 +1468,8 @@ test "eval leaves no frames or stack behind after a Ruby call" {
     defer vm.deinit(mem);
 
     try testing.expectEqual(Value.fromInt(3), try vm.eval(try encode(mem, vm.rt, cfg)));
-    // Both stacks back where they started. A frame that is pushed and not popped is a
-    // leak per call, and it is also a root the collector keeps tracing — the ISeq of
-    // every method ever entered would stay live.
-    try testing.expectEqual(@as(usize, 0), vm.sp);
-    try testing.expectEqual(@as(usize, 0), vm.frame_depth);
+    try testing.expectEqual(0, vm.sp);
+    try testing.expectEqual(null, vm.fp);
 }
 
 test "eval bounds recursion instead of running off the end" {
@@ -1699,18 +1750,6 @@ test "the executing frame is the only thing rooting its ISeq" {
 
     var insns = twoStrings();
 
-    // Deliberately not held: no handle, no register, no method table entry, no constant.
-    // The moment `handEncode` releases its scope, `frame.iseq` is the only slot in the
-    // process that names this cell.
-    //
-    // Which is the case that makes the frame-chain walk in `forEachRoot` a correctness
-    // requirement rather than tidiness. It is tempting to argue a method's ISeq is
-    // always reachable from its `RMethod` in some class's method table — but a top-level
-    // sequence is reachable from nothing at all, and even a method's is dropped from the
-    // table by `def f; def f; end; f; end` or a `remove_method` from inside the call,
-    // while its words are still being walked. (This is why CRuby scans the control frame
-    // stack.) Delete the walk and this test stops at `error.InvalidOpcode`: the reload
-    // after the first `new_string` reads the poisoned cell the ISeq used to be.
     const iseq = try handEncode(vm.rt, "unrooted", &insns, &.{}, &.{"survivor"}, &.{});
     const result = try vm.eval(iseq);
 
@@ -1888,9 +1927,10 @@ test "a frame entered over a used stack region exposes none of the previous fram
     try testing.expectEqual(Value.fromInt(0), try vm.eval(iseq));
 
     // The second `frame_setup` reserved slots 0 and 1 and the program never wrote them, so
-    // they read as the fill and not as the strings the first frame stored there.
-    try testing.expectEqual(Value.qundef, vm.stack[0]);
-    try testing.expectEqual(Value.qundef, vm.stack[1]);
+    // they read as the fill and not as the strings the first frame stored there. Slot `n`
+    // is `stack[frame_header_len + n]`: `eval` pushed this frame's header at 0.
+    try testing.expectEqual(Value.qundef, vm.stack[frame_header_len + 0]);
+    try testing.expectEqual(Value.qundef, vm.stack[frame_header_len + 1]);
 
     // Which is what keeps the contract with the collector. `sp` here is what the second
     // frame publishes from `new_string` or `call` — `stack[0..sp]` spans its reserved slots
@@ -1905,7 +1945,7 @@ test "a frame entered over a used stack region exposes none of the previous fram
         }
     };
     @memset(std.mem.sliceAsBytes(&vm.regs), Value.undef_fill_byte);
-    vm.sp = 2;
+    vm.sp = frame_header_len + 2;
     var scan: Scan = .{};
     vm.forEachRoot(&scan, Scan.visit);
 }
@@ -1962,7 +2002,7 @@ test "eval balances the value stack across a frame" {
     // Every push had its pop and the frame gave its slots back, so the next frame starts
     // where this one did. A leak here is unbounded: it is per call, not per program.
     try testing.expectEqual(0, vm.sp);
-    try testing.expectEqual(@as(usize, 0), vm.frame_depth);
+    try testing.expectEqual(null, vm.fp);
 }
 
 test "a register-only survivor crosses a relocating collection at every allocation" {

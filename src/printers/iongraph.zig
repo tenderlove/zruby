@@ -223,7 +223,11 @@ pub const IonGraph = struct {
                 try out.append(a, @intCast(s.cref.id));
                 try out.append(a, @intCast(s.value.id));
             },
-            .define_method, .getparam, .jump, .loadi, .loadstr, .loadnil, .loadtrue, .loadfalse => {},
+            .define_method => |d| {
+                try out.append(a, @intCast(d.recv.id));
+                try out.append(a, @intCast(d.cref.id));
+            },
+            .getparam, .jump, .loadi, .loadstr, .loadnil, .loadtrue, .loadfalse, .loadcref => {},
         }
     }
 
@@ -310,6 +314,7 @@ pub const IonGraph = struct {
             .loadnil => "nil",
             .loadtrue => "true",
             .loadfalse => "false",
+            .loadcref => "cref",
             .getparam => "param",
             .get_constant => "getconst",
             .set_constant => "setconst",
@@ -338,7 +343,7 @@ pub const IonGraph = struct {
         switch (insn) {
             .loadi => |i| try w.print(" {d}", .{i.val}),
             .loadstr => |i| try w.print(" \"{s}\"", .{i.val}),
-            .loadtrue, .loadfalse, .loadnil => {},
+            .loadtrue, .loadfalse, .loadnil, .loadcref => {},
             .getparam => |i| try w.print(" {d}", .{i.index}),
             .get_constant => |i| {
                 try w.print(" ", .{});
