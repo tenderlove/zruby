@@ -105,8 +105,29 @@ pub fn compile(mem: std.mem.Allocator, func: *Function) ![]LirInsn {
         mem.free(intervals);
     }
 
+    try hintCallingConvention(intervals, func);
     try regalloc.linearScan(mem, intervals, num_regs);
     return resolveSSA(mem, func, intervals);
+}
+
+fn hintCallingConvention(intervals: []Interval, func: *Function) !void {
+    const b = func.head;
+    std.debug.assert(b.entry);
+
+    var it = b.instructionIter(.{});
+    while (it.next()) |insn| {
+        if (insn.alias != null) continue;
+        const x = switch (insn.data) {
+            .getparam => |x| x,
+            .phi => continue,
+            else => break,
+        };
+        if (x.index >= max_args) return error.TooManyArguments;
+        // Dead parameters are dropped by DCE and have no interval to hint; the
+        // ones left are not necessarily `arg(0), arg(1), ...` in order, which is
+        // the same reason `entryCopies` has to be a parallel copy.
+        intervals[insn.id].hint = arg(@intCast(x.index));
+    }
 }
 
 fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval) ![]LirInsn {
@@ -1224,17 +1245,17 @@ test "survivors excludes a spilled value, which a call cannot disturb" {
     try std.testing.expectEqualSlices(Reg, &.{4}, saved);
 }
 
-test "compile copies each parameter from its own argument register" {
+test "compile leaves a parameter in the register it arrived in" {
     const allocator = std.testing.allocator;
 
     const globals = try Globals.init(allocator);
     defer globals.deinit(allocator);
 
-    // `a` and `b` are unused, so DCE removes their `getparam`s and the surviving
-    // one is the entry block's first definition — which the allocator therefore
-    // assigns register 0. The incoming value is nowhere near register 0: indices
-    // count the receiver, so `c` arrives in `arg(3)`. A lowering that read
-    // `arg(0)` here, or read arguments in definition order, would return `self`.
+    // `a` and `b` are unused, so DCE removes their `getparam`s and the surviving one
+    // is the entry block's first definition — which without a hint the allocator puts
+    // in register 0, because that is the register with the widest free window at
+    // entry. The incoming value is nowhere near register 0: indices count the
+    // receiver, so `c` arrives in `arg(3)`.
     const outer_cfg = try function_mod.compileScope(allocator, globals,
         \\ def foo a, b, c
         \\   c
@@ -1246,14 +1267,53 @@ test "compile copies each parameter from its own argument register" {
     const insns = try compile(allocator, cfg);
     defer allocator.free(insns);
 
-    try std.testing.expectEqual(4, insns.len);
-    try std.testing.expect(insns[1] == .mov);
-    try std.testing.expectEqual(arg(3), insns[1].mov.src);
-    try std.testing.expectEqual(insns[3].leave.src, insns[1].mov.dst);
+    // Three instructions, not four: `hintCallingConvention` asked for `arg(3)`, it was
+    // free, and the entry copy this used to need collapsed to an identity.
+    try std.testing.expectEqualSlices(LirInsn, &.{
+        .{ .frame_setup = .{ .slots = 0, .preserved = &.{} } },
+        .{ .frame_teardown = .{ .slots = 0, .preserved = &.{} } },
+        .{ .leave = .{ .src = arg(3) } },
+    }, insns);
+}
 
-    // Also the placement rule: the copy reads an argument register, so nothing
-    // that might write one may precede it.
-    try std.testing.expect(insns[0] == .frame_setup);
+test "entryCopies moves a parameter that did not get its argument register" {
+    const allocator = std.testing.allocator;
+
+    const globals = try Globals.init(allocator);
+    defer globals.deinit(allocator);
+
+    const outer_cfg = try function_mod.compileScope(allocator, globals,
+        \\ def foo a, b, c
+        \\   c
+        \\ end
+    );
+    defer outer_cfg.deinit();
+    const cfg = outer_cfg.children[0];
+
+    // `compile`'s pipeline with `hintCallingConvention` left out, which is the only
+    // reason the copy below does not appear in a real build.
+    //
+    // The two halves are not interchangeable: the hint is the optimization and
+    // `entryCopies` is the correctness backstop, and a hint is advisory by
+    // construction — `tryAllocateFreeReg` drops it the moment the register is taken.
+    // At entry nothing is ever active, so today every parameter gets its hint and
+    // every entry copy is an identity; that leaves this the only thing exercising the
+    // half that has to keep working when that stops being true.
+    var info = try cfg.analyze(allocator);
+    defer info.deinit();
+    const intervals = try cfg.buildIntervals(allocator, &info);
+    defer {
+        for (intervals) |*iv| iv.deinit(allocator);
+        allocator.free(intervals);
+    }
+    try regalloc.linearScan(allocator, intervals, num_regs);
+
+    // One copy, from `arg(3)` and not from `arg(0)`: a lowering that read the argument
+    // registers in definition order rather than by index would move `self` here.
+    const copies = try entryCopies(cfg.arena.allocator(), intervals, cfg.head);
+    try std.testing.expectEqualSlices(RegCopy, &.{
+        .{ .source = arg(3), .destination = 0 },
+    }, copies);
 }
 
 test "compile sequentializes an argument cycle through parcopy_spare" {
@@ -1262,13 +1322,14 @@ test "compile sequentializes an argument cycle through parcopy_spare" {
     const globals = try Globals.init(allocator);
     defer globals.deinit(allocator);
 
-    // The receiver and the argument arrive in each other's argument registers.
-    // `a` is defined first so it gets register 0 and `b` gets register 1, then
-    // the call wants `b` in `arg(0)` and `a` in `arg(1)` — a two-cycle, in
-    // argument position rather than on a block edge.
+    // Parameters keep the registers they arrive in, so `a` is in `arg(1)`, `b` in
+    // `arg(2)` and `c` in `arg(3)`. Reversing the two arguments then crosses them:
+    // the call wants `b` in `arg(1)` and `a` in `arg(2)`, a two-cycle in argument
+    // position rather than on a block edge. (Passing them in order would only shift
+    // each one down a register, which sequentializes into a chain and needs no spare.)
     const outer_cfg = try function_mod.compileScope(allocator, globals,
-        \\ def foo a, b
-        \\   b.bar a
+        \\ def foo a, b, c
+        \\   c.bar b, a
         \\ end
     );
     defer outer_cfg.deinit();
@@ -1279,10 +1340,13 @@ test "compile sequentializes an argument cycle through parcopy_spare" {
 
     const c = try indexOf(insns, .call);
     try std.testing.expectEqualSlices(LirInsn, &.{
-        .{ .mov = .{ .dst = parcopy_spare, .src = arg(0) } },
-        .{ .mov = .{ .dst = arg(0), .src = arg(1) } },
-        .{ .mov = .{ .dst = arg(1), .src = parcopy_spare } },
-    }, insns[c - 3 .. c]);
+        // Not part of the cycle — `arg(0)` is nobody's source, so it is free to go
+        // first and the swap below is what is left.
+        .{ .mov = .{ .dst = arg(0), .src = arg(3) } },
+        .{ .mov = .{ .dst = parcopy_spare, .src = arg(1) } },
+        .{ .mov = .{ .dst = arg(1), .src = arg(2) } },
+        .{ .mov = .{ .dst = arg(2), .src = parcopy_spare } },
+    }, insns[c - 4 .. c]);
 
     // This is the coupling `ret_scratch` exists to avoid: the argument parcopy
     // does use the spare, so a result move that shared it would be relying on
@@ -1296,12 +1360,15 @@ test "compile handles two arguments reading one register" {
     const globals = try Globals.init(allocator);
     defer globals.deinit(allocator);
 
-    // Two copies with the same source, which phi deconstruction never produces —
-    // a block edge assigns each phi once. `a` is in register 0 and wanted in
-    // `arg(1)` and `arg(2)`; `b` is in register 1 and wanted in `arg(0)`.
+    // Two copies with the same source, which phi deconstruction never produces — a
+    // block edge assigns each phi once. `b` is unused, so `c` stays in `arg(3)` and
+    // is wanted in both `arg(1)` and `arg(2)`; `a` stays in `arg(1)` and is wanted
+    // in `arg(0)`. Passing `c` twice rather than `a` twice is what keeps both reads
+    // real: an argument passed in the slot it already occupies copies to itself, and
+    // `sequentialize` drops that.
     const outer_cfg = try function_mod.compileScope(allocator, globals,
-        \\ def foo a, b
-        \\   b.bar a, a
+        \\ def foo a, b, c
+        \\   a.bar c, c
         \\ end
     );
     defer outer_cfg.deinit();
@@ -1314,12 +1381,12 @@ test "compile handles two arguments reading one register" {
     try std.testing.expectEqual(3, insns[c].call.argc);
 
     // No spare needed: `arg(2)` is not a source of anything, so writing it first
-    // frees `a`'s register and turns the rest into a chain. Both readers of
-    // register 0 still get `a` — the second reads it via `arg(2)`.
+    // frees nothing but costs nothing, and `arg(0) <- arg(1)` then clears `arg(1)`
+    // to receive the second copy of `c`. Both readers of `arg(3)` still get `c`.
     try std.testing.expectEqualSlices(LirInsn, &.{
-        .{ .mov = .{ .dst = arg(2), .src = arg(0) } },
+        .{ .mov = .{ .dst = arg(2), .src = arg(3) } },
         .{ .mov = .{ .dst = arg(0), .src = arg(1) } },
-        .{ .mov = .{ .dst = arg(1), .src = arg(2) } },
+        .{ .mov = .{ .dst = arg(1), .src = arg(3) } },
     }, insns[c - 3 .. c]);
 }
 

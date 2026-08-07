@@ -204,6 +204,14 @@ fn tryAllocateFreeReg(current: *Interval, active: []const *Interval, inactive: [
         free_until_pos[reg] = @min(free_until_pos[reg], pos);
     }
 
+    // Paper §5.2: take the hinted register before looking for the widest-open one.
+    if (current.hint) |h| {
+        if (current.endsBefore(free_until_pos[h])) {
+            current.assigned = h;
+            return .assigned;
+        }
+    }
+
     // Find reg with highest freeUntilPos.
     var reg: usize = 0;
     var best = free_until_pos[0];

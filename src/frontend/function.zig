@@ -43,6 +43,7 @@ pub const Interval = struct {
     state: State = .unhandled,
     assigned: ?usize = null, // preg
     spill_slot: ?u64 = null,
+    hint: ?usize = null,
 
     pub fn start(self: *const Interval) u64 {
         std.debug.assert(self.ranges.items.len > 0);
