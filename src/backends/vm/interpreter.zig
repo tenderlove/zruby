@@ -7,9 +7,11 @@ const Globals = @import("../../globals.zig").Globals;
 const RString = @import("../../string.zig").RString;
 const ArrayBuffer = @import("../../array.zig").ArrayBuffer;
 const RISeq = @import("../../iseq.zig").RISeq;
+const RMethod = @import("../../method.zig").RMethod;
 const object = @import("../../object.zig");
 const Gc = @import("../../gc.zig").Gc;
 const Runtime = @import("../../runtime.zig").Runtime;
+const NativeFn = @import("../../runtime.zig").NativeFn;
 const Heap = @import("../../heap.zig").Heap;
 const SymbolId = @import("../../symbol.zig").SymbolId;
 
@@ -31,6 +33,8 @@ pub const VM = struct {
     /// bounds recursion depth the way a thread stack does.
     pub const stack_size: usize = 1 << 16;
 
+    pub const max_frames: usize = 1 << 10;
+
     /// The object model and global state this interpreter runs against — the heap and
     /// collector, the class graph, the symbol and constant tables. Owned here (created
     /// in `init`, torn down in `deinit`) but conceptually separate: everything that is
@@ -39,7 +43,8 @@ pub const VM = struct {
     regs: [lir.total_regs]Value = undefined,
     stack: []Value,
     sp: usize = 0,
-    frame: ?*ControlFrame = null,
+    frames: []ControlFrame,
+    frame_depth: usize = 0,
 
     pub fn init(mem: std.mem.Allocator) !*VM {
         const vm = try mem.create(VM);
@@ -51,6 +56,9 @@ pub const VM = struct {
         // pointer, so the root scan skips it instead of tracing from garbage.
         @memset(std.mem.sliceAsBytes(stack), Value.undef_fill_byte);
 
+        const frames = try mem.alloc(ControlFrame, max_frames);
+        errdefer mem.free(frames);
+
         // Construct the collector here and hand it to the runtime, which owns it from
         // then on. The seam a parameterized collector would use: a caller wanting a
         // stress-tuned `Gc` builds it and passes it through instead.
@@ -59,7 +67,7 @@ pub const VM = struct {
         // heap, collector and tables.
         errdefer rt.deinit();
 
-        vm.* = .{ .rt = rt, .stack = stack };
+        vm.* = .{ .rt = rt, .stack = stack, .frames = frames };
         // Before the registration below, not after: a registered VM can have its
         // registers walked by a collection, and an unwritten one holds stray bytes.
         // `sp` is 0, so the stack walk is empty regardless.
@@ -78,11 +86,10 @@ pub const VM = struct {
         }
         // Every live frame's ISeq. Not just the innermost: a caller's words are walked
         // again the moment control returns to it, so its sequence has to survive the
-        // whole call. Handing out `&cf.iseq` — a pointer into Zig stack memory, since
-        // frames are locals of `eval` — is fine for a moving plan; it is a writable
-        // `*Value`, live exactly as long as the frame is on this chain.
-        var cf = self.frame;
-        while (cf) |f| : (cf = f.prev) {
+        // whole call. `frames` is allocated once and never resized, so `&f.iseq` is a
+        // writable `*Value` a moving plan can repoint, stable for as long as the frame
+        // is live. Past `frame_depth` the entries are stale and must not be traced.
+        for (self.frames[0..self.frame_depth]) |*f| {
             if (f.iseq.isHeapObject()) visit(ctx, &f.iseq);
         }
         self.rt.forEachRoot(ctx, visit);
@@ -92,6 +99,7 @@ pub const VM = struct {
         // Withdraws the root registration and takes the heap, collector and tables down
         // with it — before the stack, since a heap result is a pointer into it.
         self.rt.deinit();
+        mem.free(self.frames);
         mem.free(self.stack);
         mem.destroy(self);
     }
@@ -99,7 +107,9 @@ pub const VM = struct {
     pub fn eval(self: *VM, iseq_val: Value) Error!Value {
         if (object.cast(RISeq, iseq_val).insn_len == 0) return error.EmptyISeq;
 
-        const outermost = self.frame == null;
+        if (self.frame_depth == self.frames.len) return error.StackOverflow;
+
+        const outermost = self.frame_depth == 0;
 
         const regs = &self.regs;
         // The outermost frame has no caller to have set up its arguments, so `eval` is
@@ -110,24 +120,37 @@ pub const VM = struct {
             regs[lir.arg(1)] = self.rt.top_cref;
         }
 
+        // Where to unwind to. `eval` can be re-entered — a native calling back into
+        // Ruby would land here with frames already live — so "done" is the depth this
+        // call started at, not zero, and an error partway through has to put both the
+        // frame stack and the value stack back rather than leaving the caller's loop
+        // reading slots the failed frames abandoned.
+        const entry_depth = self.frame_depth;
+        const entry_sp = self.sp;
+        defer {
+            self.frame_depth = entry_depth;
+            self.sp = entry_sp;
+        }
+
         // Published before anything below can allocate, because this is what roots the
-        // sequence for the rest of the call — see `ControlFrame.iseq`.
-        var frame: ControlFrame = .{ .iseq = iseq_val, .base = self.sp, .prev = self.frame };
-        self.frame = &frame;
-        defer self.frame = frame.prev;
+        // sequence for the rest of the call — see `ControlFrame.iseq`. The two `ret_`
+        // fields are dead on this frame: `leave` breaks out of the loop here rather
+        // than resuming a caller.
+        self.frames[self.frame_depth] = .{ .iseq = iseq_val, .ret_pc = 0, .ret_base = self.sp };
+        self.frame_depth += 1;
+        const frame = &self.frames[self.frame_depth - 1];
 
         // The views into the ISeq's cell, hoisted for the same reason `sp` is: the
         // dispatch loop reads `v.words[pc]` on every instruction and should not chase
         // `self` to do it. All of them die the instant the cell moves, and it can move
         // at any allocation — see `Views` for what keeps that honest.
-        var v: Views = .init(&self.rt.heap, &frame);
+        var v: Views = .init(&self.rt.heap, frame);
 
         // `sp` and `base` are locals so the hot prongs do not reload them through
         // `self` on every push. `sp` is published back to `self.sp` before anything that
         // can allocate or take control, which is the only time anything else looks.
         var sp = self.sp;
         var base = self.sp;
-        defer self.sp = base;
 
         var pc: usize = 0;
 
@@ -208,15 +231,60 @@ pub const VM = struct {
                 // this point may allocate, collect, or push a frame of its own, and all
                 // of that reads `self.sp`.
                 self.sp = sp;
+
                 // `v.syms[x.sym]` is a `SymbolId` — a plain integer copy, so unlike the
-                // literal above it cannot be invalidated by what `dispatch` does.
-                regs[lir.ret] = try self.rt.dispatch(v.syms[x.sym], regs[0], regs[1..x.argc]);
+                // literal pools it cannot be invalidated by what the callee does.
+                // `findMethod` allocates nothing, so the `RMethod` pointer below is good
+                // until the first allocating step of whichever arm runs.
+                const mv = self.rt.findMethod(regs[0], v.syms[x.sym]) orelse return error.UnknownBuiltin;
+                const m = mv.cast(RMethod);
+                // `argc` counts the receiver; `arity` does not.
+                if (m.arity >= 0 and @as(usize, @intCast(m.arity)) != x.argc - 1) {
+                    return error.WrongNumberOfArguments;
+                }
+
+                switch (m.kind) {
+                    .native => {
+                        const func: NativeFn = @ptrFromInt(m.func);
+                        regs[lir.ret] = try func(self.rt, regs[0], regs[1..x.argc]);
+                        v.reload();
+                        pc += 1;
+                        continue :vm v.opAt(pc);
+                    },
+                    // A Ruby method is *entered*, not called: the loop retargets at the
+                    // callee's words rather than recursing into Zig, so depth costs a
+                    // frame here instead of a C stack frame and overflowing raises.
+                    //
+                    // Nothing moves: the receiver and arguments are already in
+                    // `arg(0..argc-1)` from the copies the lowering emitted, and the
+                    // caller's other live registers are on the value stack from the
+                    // `push2` run just above. `sp` stays put — the callee's own
+                    // `frame_setup` carves its slots off the top of that push run.
+                    .iseq => {
+                        if (self.frame_depth == self.frames.len) return error.StackOverflow;
+                        self.frames[self.frame_depth] = .{
+                            .iseq = m.iseq,
+                            .ret_pc = pc + 1,
+                            .ret_base = base,
+                        };
+                        self.frame_depth += 1;
+                        v.frame = &self.frames[self.frame_depth - 1];
+                        v.reload();
+                        pc = 0;
+                        continue :vm v.opAt(pc);
+                    },
+                }
+            },
+            .define_method => {
+                const x: Def = @bitCast(v.words[pc]);
+                self.sp = sp;
+                // Every operand is read out before the call, because the call allocates
+                // the `RMethod` and can grow the method table: `v.children` would be
+                // stale on the way in, and `defineISeqMethod` holds what it is handed.
+                try self.rt.defineISeqMethod(regs[x.cref], v.syms[x.sym], v.children[x.child], x.arity);
                 v.reload();
                 pc += 1;
                 continue :vm v.opAt(pc);
-            },
-            .define_method => {
-                return error.NotImplemented;
             },
             .frame_setup => {
                 const x: FrameOp = @bitCast(v.words[pc]);
@@ -246,7 +314,24 @@ pub const VM = struct {
             },
             .leave => {
                 const x: Leave = @bitCast(v.words[pc]);
-                break :vm regs[x.src];
+                const result = regs[x.src];
+                self.frame_depth -= 1;
+                // Back to where this `eval` came in: the value is the caller's, not a
+                // frame's. Anything above `entry_depth` was pushed by a `.call` in this
+                // loop and returns into it.
+                if (self.frame_depth == entry_depth) break :vm result;
+
+                // The frame just popped is the one that recorded where to resume; the
+                // one below it is what to execute. `sp` needs no restoring — the
+                // callee's `frame_teardown` already gave its slots back, leaving it
+                // where the caller's `call` left it.
+                const done = &self.frames[self.frame_depth];
+                regs[lir.ret] = result;
+                pc = done.ret_pc;
+                base = done.ret_base;
+                v.frame = &self.frames[self.frame_depth - 1];
+                v.reload();
+                continue :vm v.opAt(pc);
             },
             // Every byte is a valid `Op`, so this is where a word that is not an
             // instruction stops. Costs one compare and one not-taken branch per
@@ -269,15 +354,17 @@ const ControlFrame = struct {
     /// only other reference to the words being walked. The top-level ISeq has no other
     /// reference at all.
     iseq: Value,
-    /// Index into `VM.stack` where this frame's spill slots begin, so `load`/`store`
-    /// resolve a `Slot` against it.
-    base: usize,
-    prev: ?*ControlFrame = null,
+    /// Where the *caller* resumes: the index of the instruction after its `call`.
+    /// Meaningless on the outermost frame, which no `leave` pops back into.
+    ret_pc: usize,
+    /// The caller's `base` at the moment of the call, restored by `leave`. The callee's
+    /// own base is set by its `frame_setup` and never needs saving — it is `sp`.
+    ret_base: usize,
 };
 
 /// The dispatch loop's cached view of the ISeq cell it is executing: the word stream
-/// and the three pools its operands index into, derived once instead of re-chased
-/// through `self.frame` on every instruction.
+/// and the four pools its operands index into, derived once instead of re-chased
+/// through the frame on every instruction.
 ///
 /// Use this to reload pointers on instructions that allocate
 const Views = struct {
@@ -289,12 +376,17 @@ const Views = struct {
     /// The rooted slot to re-derive from — `ControlFrame.iseq`, not the `Value` `eval`
     /// was handed, because that local is not a root and a collection rewrites only the
     /// frame's copy.
+    ///
+    /// Reassigned on a call and on a return, which is how one dispatch loop runs many
+    /// frames: point at the new frame, `reload`, and every slice below is the callee's.
     frame: *const ControlFrame,
 
     words: []const u64,
     consts: []Value,
     lits: []Value,
     syms: []const SymbolId,
+    /// The sequences this one defines methods from, in `func.children` order.
+    children: []Value,
     /// `heap.allocation_count` as of the last `reload`.
     allocation_count: u64,
 
@@ -312,6 +404,7 @@ const Views = struct {
         v.consts = iseq.constSlice();
         v.lits = iseq.literalSlice();
         v.syms = iseq.symbolIds();
+        v.children = iseq.childSlice();
         v.allocation_count = v.heap.allocation_count;
     }
 
@@ -399,7 +492,7 @@ pub const GetConstant = packed struct(u64) { op: Op, dst: u8, cref: u8, sym: u16
 pub const SetConstant = packed struct(u64) { op: Op, cref: u8, src: u8, sym: u16, _pad: u24 = 0 };
 /// `sym`, here and in `Call`, indexes the ISeq's symbol pool: a method name is an id,
 /// resolved once at encode time rather than looked up per call.
-pub const Def = packed struct(u64) { op: Op, _pad0: u8 = 0, sym: u16, child: u16, _pad: u16 = 0 };
+pub const Def = packed struct(u64) { op: Op, cref: u8, sym: u16, child: u16, arity: u8, _pad: u8 = 0 };
 /// `cache` is reserved and encoded 0 — where a monomorphic inline cache index goes
 /// once dispatch exists. Free to leave room for now, a format change to add later.
 pub const Call = packed struct(u64) { op: Op, argc: u8, sym: u16, cache: u16 = 0, _pad: u16 = 0 };
@@ -601,8 +694,10 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
         }),
         .define_method => |x| @bitCast(Def{
             .op = .define_method,
+            .cref = try p.reg(x.cref),
             .sym = try p.symbolIndex(x.name),
             .child = try p.childIndex(x.func),
+            .arity = x.arity,
         }),
         .call => |x| @bitCast(Call{
             .op = .call,
@@ -729,11 +824,13 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
         } },
         .tst => |x| .{ .tst = .{ .dst = x.dst, .src = x.src } },
         .define_method => |x| .{ .define_method = .{
+            .cref = x.cref,
             .name = try symbolAt(rt, iseq, x.sym),
             .func = if (x.child < func.children.len)
                 func.children[x.child]
             else
                 return error.ChildIndexOutOfRange,
+            .arity = x.arity,
         } },
         .call => |x| .{ .call = .{ .name = try symbolAt(rt, iseq, x.sym), .argc = x.argc } },
         .push2 => |x| .{ .push2 = .{ .a = x.a, .b = x.b } },
@@ -1027,16 +1124,20 @@ test "define_method encodes a child index and a pooled name" {
 
     // The second child, so a hardcoded 0 fails.
     const word = try encodeInsn(&pools, .{
-        .define_method = .{ .name = "bar", .func = cfg.children[1] },
+        .define_method = .{ .cref = 5, .name = "bar", .func = cfg.children[1], .arity = 2 },
     });
     const def = (try decode(word)).define_method;
     try testing.expectEqual(@as(u16, 1), def.child);
     try testing.expectEqualStrings("bar", vm.rt.symbols.nameOf(pools.symbols.items[def.sym]));
+    // The two operands sharing the word with `sym` and `child`: a layout that
+    // overlapped them would still read the child index back correctly.
+    try testing.expectEqual(@as(u8, 5), def.cref);
+    try testing.expectEqual(@as(u8, 2), def.arity);
 
     // A function that is not a child of this one cannot be named by an index into a
     // list it is absent from, and silently encoding 0 would call the wrong method.
     try testing.expectError(error.ChildNotFound, encodeInsn(&pools, .{
-        .define_method = .{ .name = "nope", .func = cfg },
+        .define_method = .{ .cref = 0, .name = "nope", .func = cfg, .arity = 0 },
     }));
 }
 
@@ -1213,6 +1314,149 @@ test "eval dispatches a call and gets the result back in ret" {
     try testing.expectEqual(Value.fromInt(9), try evalSource(mem,
         \\ a = 1 + 2
         \\ a * 3
+    ));
+}
+
+test "eval defines a Ruby method and calls it" {
+    const mem = testing.allocator;
+
+    // The whole point of the change, at its smallest: `define_method` installs the
+    // child sequence on the class the `def`'s cref names, and `call` finds it there
+    // and enters it. A top-level `def` reaching a top-level call is not obvious —
+    // the receiver is `nil`, so the lookup starts at `NilClass` and only finds `foo`
+    // by walking up to the `Object` the cref pointed at.
+    try testing.expectEqual(Value.fromInt(42), try evalSource(mem,
+        \\ def foo
+        \\   42
+        \\ end
+        \\ foo
+    ));
+
+    // With an argument, which is the callee reading `getparam 1` out of the register
+    // the caller's parallel copy put it in.
+    try testing.expectEqual(Value.fromInt(3), try evalSource(mem,
+        \\ def foo(a)
+        \\   a + 1
+        \\ end
+        \\ foo(2)
+    ));
+
+    // Three parameters is the most the register model allows (`max_args` counts the
+    // receiver), so this is the widest call that can exist.
+    try testing.expectEqual(Value.fromInt(9), try evalSource(mem,
+        \\ def add3(a, b, cc)
+        \\   d = a + b
+        \\   d + cc
+        \\ end
+        \\ add3(2, 3, 4)
+    ));
+}
+
+test "eval returns nil from a def and keeps going" {
+    // `define_method` has no destination register, so a `def` cannot be the value of
+    // the expression it is: it used to lower to `leave r0` reading a register nothing
+    // wrote, which printed whatever `self` happened to leave there. Two statements,
+    // because the interesting half is that the *first* one's value is discardable and
+    // the second still runs.
+    try testing.expectEqual(Value.qnil, try evalSource(testing.allocator,
+        \\ def foo
+        \\ end
+    ));
+}
+
+test "eval unwinds nested frames and restores the caller's state" {
+    const mem = testing.allocator;
+
+    // Recursion is the only fixture that exercises every part of the return path at
+    // once: `ret_pc` (resume after the right `call`, not at 0), `ret_base` (the
+    // caller's spill slots, which a wrong base would read from the callee's), and the
+    // caller's live registers surviving through the `push2` run around the call. 5! is
+    // five nested frames deep, so an off-by-one in any of them shows up as a wrong
+    // number rather than a crash.
+    try testing.expectEqual(Value.fromInt(120), try evalSource(mem,
+        \\ def fact(n)
+        \\   if n < 2
+        \\     1
+        \\   else
+        \\     n * fact(n - 1)
+        \\   end
+        \\ end
+        \\ fact(5)
+    ));
+
+    // Two calls in sequence rather than nested: the second must start from the same
+    // frame depth the first returned to.
+    try testing.expectEqual(Value.fromInt(30), try evalSource(mem,
+        \\ def dbl(x)
+        \\   x + x
+        \\ end
+        \\ a = dbl(5)
+        \\ b = dbl(10)
+        \\ a + b
+    ));
+}
+
+test "eval leaves no frames or stack behind after a Ruby call" {
+    const mem = testing.allocator;
+
+    const globals = try Globals.init(mem);
+    defer globals.deinit(mem);
+
+    const cfg = try function_mod.compileScope(mem, globals,
+        \\ def foo(a)
+        \\   a + 1
+        \\ end
+        \\ foo(2)
+    );
+    defer cfg.deinit();
+
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.fromInt(3), try vm.eval(try encode(mem, vm.rt, cfg)));
+    // Both stacks back where they started. A frame that is pushed and not popped is a
+    // leak per call, and it is also a root the collector keeps tracing — the ISeq of
+    // every method ever entered would stay live.
+    try testing.expectEqual(@as(usize, 0), vm.sp);
+    try testing.expectEqual(@as(usize, 0), vm.frame_depth);
+}
+
+test "eval bounds recursion instead of running off the end" {
+    // Unbounded recursion has to *raise*. Before frames were an explicit array this
+    // was native `eval` recursion, where the failure mode is the process stack, which
+    // is to say a segfault with no error to report.
+    try testing.expectError(error.StackOverflow, evalSource(testing.allocator,
+        \\ def foo
+        \\   foo
+        \\ end
+        \\ foo
+    ));
+}
+
+test "eval checks a Ruby method's arity at the call site" {
+    const mem = testing.allocator;
+
+    // The arity travels from the `def`'s parameter list through the encoded word to
+    // the `RMethod`, and `argc` counts the receiver where `arity` does not — an
+    // off-by-one either way turns one of these two into a pass.
+    try testing.expectError(error.WrongNumberOfArguments, evalSource(mem,
+        \\ def one(a)
+        \\   a
+        \\ end
+        \\ one(1, 2)
+    ));
+    try testing.expectError(error.WrongNumberOfArguments, evalSource(mem,
+        \\ def two(a, b)
+        \\   a + b
+        \\ end
+        \\ two(1)
+    ));
+    // And the arity that is right still runs, so the check is not simply rejecting.
+    try testing.expectEqual(Value.fromInt(1), try evalSource(mem,
+        \\ def one(a)
+        \\   a
+        \\ end
+        \\ one(1)
     ));
 }
 
@@ -1678,12 +1922,6 @@ test "eval reports a method it cannot dispatch" {
         \\ x = true
         \\ 1 + x
     ));
-    // And a method that needs the table `define_method` is waiting on.
-    try testing.expectError(error.NotImplemented, evalSource(mem,
-        \\ def foo
-        \\   1
-        \\ end
-    ));
 }
 
 test "eval rejects a word that is not an instruction" {
@@ -1724,7 +1962,7 @@ test "eval balances the value stack across a frame" {
     // Every push had its pop and the frame gave its slots back, so the next frame starts
     // where this one did. A leak here is unbounded: it is per call, not per program.
     try testing.expectEqual(0, vm.sp);
-    try testing.expectEqual(@as(?*ControlFrame, null), vm.frame);
+    try testing.expectEqual(@as(usize, 0), vm.frame_depth);
 }
 
 test "a register-only survivor crosses a relocating collection at every allocation" {

@@ -306,8 +306,32 @@ pub const Runtime = struct {
         defer scope.release();
         // The class is held before the method cell is allocated, so that allocation
         // cannot move it out from under the reads below.
-        const cls = scope.hold(RClass, class);
+        const cls = scope.holdRef(class);
         const m = scope.holdRef(try RMethod.init(&self.heap, @intFromPtr(func), arity, .public));
+
+        try self.methodTableSet(cls.get(), id, m.get());
+    }
+
+    pub fn defineISeqMethod(self: *Runtime, cref: Value, id: SymbolId, iseq: Value, arity: i32) !void {
+        const scope = self.heap.scope();
+        defer scope.release();
+        // All three are the caller's by-value copies — for the VM prong, registers and
+        // a pool slot it read before this call. `RMethod.initISeq` and the table insert
+        // both allocate, so every one of them is held rather than re-read.
+        const cr = scope.holdRef(cref);
+        const cls = scope.holdRef(cref.cast(RCRef).crefClass());
+        const visibility = cref.cast(RCRef).visibility;
+        const m = scope.holdRef(try RMethod.initISeq(&self.heap, iseq, cr.get(), arity, visibility));
+
+        try self.methodTableSet(cls.get(), id, m.get());
+    }
+
+    fn methodTableSet(self: *Runtime, class: Value, id: SymbolId, m: Value) !void {
+        const scope = self.heap.scope();
+        defer scope.release();
+        // The class is held because the table allocation below can move it.
+        const cls = scope.hold(RClass, class);
+        const meth = scope.holdRef(m);
 
         // The method table is a stable `SymbolIdHash` handle — its own backing grows
         // internally on `put`, so unlike `constSet` we never repoint `method_table`.
@@ -315,27 +339,33 @@ pub const Runtime = struct {
             const mt = try hash.SymbolIdHash.init(&self.heap, 4, Value.absent);
             self.heap.writeRef(cls.get(), &cls.ptr().method_table, mt);
         }
-        try cls.ptr().method_table.cast(hash.SymbolIdHash).put(&self.heap, id, m.get());
+        try cls.ptr().method_table.cast(hash.SymbolIdHash).put(&self.heap, id, meth.get());
     }
 
-    /// Resolve `id` on `recv`'s class (walking the superclass chain) and invoke it.
-    /// `error.UnknownBuiltin` if nothing along the chain defines it.
-    pub fn dispatch(self: *Runtime, id: SymbolId, recv: Value, args: []const Value) Error!Value {
+    pub fn findMethod(self: *Runtime, recv: Value, id: SymbolId) ?Value {
         var klass = self.classOf(recv);
         while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
             const mt = klass.cast(RClass).method_table;
             if (mt.isHeapObject()) {
-                if (mt.cast(hash.SymbolIdHash).get(id)) |mv| {
-                    const m = mv.cast(RMethod);
-                    if (m.arity >= 0 and @as(usize, @intCast(m.arity)) != args.len) {
-                        return error.WrongNumberOfArguments;
-                    }
-                    const func: NativeFn = @ptrFromInt(m.func);
-                    return func(self, recv, args);
-                }
+                if (mt.cast(hash.SymbolIdHash).get(id)) |mv| return mv;
             }
         }
-        return error.UnknownBuiltin;
+        return null;
+    }
+
+    pub fn dispatch(self: *Runtime, id: SymbolId, recv: Value, args: []const Value) Error!Value {
+        const mv = self.findMethod(recv, id) orelse return error.UnknownBuiltin;
+        const m = mv.cast(RMethod);
+        if (m.arity >= 0 and @as(usize, @intCast(m.arity)) != args.len) {
+            return error.WrongNumberOfArguments;
+        }
+        switch (m.kind) {
+            .native => {
+                const func: NativeFn = @ptrFromInt(m.func);
+                return func(self, recv, args);
+            },
+            .iseq => return error.NotImplemented,
+        }
     }
 
     pub fn newString(self: *Runtime, bytes: []const u8) !Value {

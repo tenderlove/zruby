@@ -66,7 +66,9 @@ pub const Instruction = union(InstructionName) {
     define_method: struct {
         recv: *Insn,
         name: []const u8,
+        cref: *Insn,
         func: *Function,
+        arity: u8,
     },
 
     getparam: struct {
@@ -127,7 +129,7 @@ pub const Instruction = union(InstructionName) {
             .leave => |x| .{ .head = x.in },
             .tst => |x| .{ .head = x.in },
             .phi => |x| .{ .rest = x.params.items },
-            .define_method => |x| .{ .head = x.recv },
+            .define_method => |x| .{ .head = x.recv, .head2 = x.cref },
             .get_constant => |x| .{ .head = x.cref },
             .set_constant => |x| .{ .head = x.cref, .head2 = x.value },
             .getparam,
@@ -247,7 +249,7 @@ test "inputIter: call yields recv then params in order" {
     try std.testing.expectEqual(&recv, it.next().?);
     try std.testing.expectEqual(&arg0, it.next().?);
     try std.testing.expectEqual(&arg1, it.next().?);
-    try std.testing.expectEqual(@as(?*Insn, null), it.next());
+    try std.testing.expectEqual(null, it.next());
 }
 
 test "inputIter: single-operand instructions yield exactly that operand" {
@@ -262,7 +264,7 @@ test "inputIter: single-operand instructions yield exactly that operand" {
     for (insns) |insn| {
         var it = insn.inputIter();
         try std.testing.expectEqual(&op, it.next().?);
-        try std.testing.expectEqual(@as(?*Insn, null), it.next());
+        try std.testing.expectEqual(null, it.next());
     }
 }
 
@@ -279,7 +281,29 @@ test "inputIter: set_constant yields its cref then its value" {
     var it = insn.inputIter();
     try std.testing.expectEqual(&cref, it.next().?);
     try std.testing.expectEqual(&value, it.next().?);
-    try std.testing.expectEqual(@as(?*Insn, null), it.next());
+    try std.testing.expectEqual(null, it.next());
+}
+
+test "inputIter: define_method yields its receiver then its cref" {
+    var recv = dummyNode(0);
+    var cref = dummyNode(1);
+
+    const insn: Instruction = .{ .define_method = .{
+        .recv = &recv,
+        .name = "foo",
+        .cref = &cref,
+        .func = undefined,
+        .arity = 0,
+    } };
+
+    // Both, and in this order: the cref is a real operand the register allocator has
+    // to keep live to the definition, not just a field the instruction happens to
+    // carry. Yielding only the receiver — which is what this did before there was a
+    // cref — leaves the scope's register holding whatever the allocator put there.
+    var it = insn.inputIter();
+    try std.testing.expectEqual(&recv, it.next().?);
+    try std.testing.expectEqual(&cref, it.next().?);
+    try std.testing.expectEqual(null, it.next());
 }
 
 test "inputIter: phi yields every param" {
@@ -298,21 +322,21 @@ test "inputIter: phi yields every param" {
     var it = insn.inputIter();
     try std.testing.expectEqual(&a, it.next().?);
     try std.testing.expectEqual(&b, it.next().?);
-    try std.testing.expectEqual(@as(?*Insn, null), it.next());
+    try std.testing.expectEqual(null, it.next());
 }
 
 test "inputIter: empty phi and empty call params yield only the head" {
     // A phi with no params (operandless — mid-construction shape) yields nothing.
     const phi: Instruction = .{ .phi = .{ .params = .empty } };
     var pit = phi.inputIter();
-    try std.testing.expectEqual(@as(?*Insn, null), pit.next());
+    try std.testing.expectEqual(null, pit.next());
 
     // A call with no args still yields its receiver.
     var recv = dummyNode(0);
     const call: Instruction = .{ .call = .{ .recv = &recv, .name = "foo", .params = .empty } };
     var cit = call.inputIter();
     try std.testing.expectEqual(&recv, cit.next().?);
-    try std.testing.expectEqual(@as(?*Insn, null), cit.next());
+    try std.testing.expectEqual(null, cit.next());
 }
 
 test "inputIter: operandless instructions yield nothing" {
@@ -324,11 +348,10 @@ test "inputIter: operandless instructions yield nothing" {
         .{ .loadnil = .{} },
         .{ .loadtrue = .{} },
         .{ .loadfalse = .{} },
-        .{ .define_method = .{ .recv = undefined, .name = "m", .func = undefined } },
     };
 
     for (insns) |insn| {
         var it = insn.inputIter();
-        try std.testing.expectEqual(@as(?*Insn, null), it.next());
+        try std.testing.expectEqual(null, it.next());
     }
 }

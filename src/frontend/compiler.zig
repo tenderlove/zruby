@@ -96,7 +96,25 @@ pub const Compiler = struct {
         const scope_node = try prism.pmNewScopeNode(@ptrCast(node));
         const method_scope = try cc.compileScopeNode(scope, &scope_node);
         const method_cfg = try method_scope.cfg(cc.allocator);
-        return try scope.pushDefineMethod(recv_op, method_name, method_cfg);
+        const cref = try scope.readVariable(try cc.dedupString("%cref"), scope.currentBlock());
+
+        // Read here rather than derived from the compiled body, because this is the
+        // count the *caller* is checked against and the caller never sees the body —
+        // it sees the `RMethod` this instruction builds. It is the same list
+        // `compileScopeNode` walked to emit the callee's `getparam`s, so the two
+        // cannot drift.
+        //
+        // Narrowed to a `u8` for the encoded `Def` word. The register model caps a
+        // method at three parameters anyway (`max_args` counts the receiver), and
+        // `hintCallingConvention` is what reports that; this only has to not
+        // overflow on the way there.
+        const requireds: usize = if (node.*.parameters) |params| params.*.requireds.size else 0;
+        if (requireds > std.math.maxInt(u8)) return error.NotImplementedError;
+
+        _ = try scope.pushDefineMethod(recv_op, method_name, cref, method_cfg, @intCast(requireds));
+
+        // FIXME: We need to return a symbol here
+        return try scope.pushLoadNil();
     }
 
     fn compileCallNode(cc: *Compiler, scope: *Scope, node: *const c.pm_call_node_t) !*Insn {

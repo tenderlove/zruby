@@ -183,8 +183,11 @@ pub fn forEachReference(
         // The table owns the entry records. `hash.zig` walks the live range and
         // reports each entry's key/record; the packed integer bins are never traced.
         .st_hash => hash.stHashForEachRef(v, ctx, visit),
-        // A native method holds only a raw function pointer and an arity — no refs.
-        .method => {},
+        .method => {
+            const m = cast(RMethod, v);
+            if (m.iseq.isHeapObject()) visit(ctx, &m.iseq);
+            if (m.cref.isHeapObject()) visit(ctx, &m.cref);
+        },
         // Both of a cref's fields. Tracing `next` is what keeps a whole lexical chain
         // alive from its innermost scope, which is the only thing that holds one: an
         // inner cref is reachable from running code, its outer ones only through here.

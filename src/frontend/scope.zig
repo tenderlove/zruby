@@ -241,12 +241,14 @@ pub const Scope = struct {
         return cfg_ptr;
     }
 
-    pub fn pushDefineMethod(self: *Scope, recv: *Insn, name: []const u8, func: *Function) !*Insn {
+    pub fn pushDefineMethod(self: *Scope, recv: *Insn, name: []const u8, cref: *Insn, func: *Function, arity: u8) !*Insn {
         try self.children.append(self.allocator, func);
         return try self.pushInsn(.{ .define_method = .{
             .recv = recv,
             .name = name,
+            .cref = cref,
             .func = func,
+            .arity = arity,
         } });
     }
 

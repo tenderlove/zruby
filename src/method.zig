@@ -4,10 +4,15 @@ const object = @import("object.zig");
 const ObjectHeader = object.ObjectHeader;
 const Heap = @import("heap.zig").Heap;
 
-/// A method — for now, a native (Zig) function plus its arity. Stored in a class's
-/// method table. The function pointer is kept as a `usize` so this file need not
-/// name the `Runtime`-typed signature (which would import-cycle); the caller that
-/// invokes it — `Runtime.dispatch` — casts it back. Classless and reference-free.
+/// A method: either a native (Zig) function or a compiled `RISeq`, plus its arity.
+/// Stored in a class's method table. The function pointer is kept as a `usize` so
+/// this file need not name the `Runtime`-typed signature (which would import-cycle);
+/// the caller that invokes it — `Runtime.dispatch` — casts it back. Classless.
+///
+/// One layout for both kinds rather than two, because everything that finds a method
+/// finds it the same way — one walk up `super` reading one method table — and only
+/// the last step differs. A second layout would double that walk's switch for two
+/// unused words per native method.
 pub const RMethod = struct {
     pub const Visibility = enum {
         public,
@@ -15,17 +20,68 @@ pub const RMethod = struct {
         protected,
     };
 
+    /// Which of `func` and `iseq` is the live one.
+    pub const Kind = enum(u8) {
+        native,
+        iseq,
+    };
+
     header: ObjectHeader,
-    /// `@intFromPtr` of a native function pointer; `@ptrFromInt`-ed back at the call site.
-    func: usize,
+    kind: Kind,
+    visibility: Visibility,
     /// Fixed argument count, excluding the receiver. `-1` for varargs (not used yet).
     arity: i32,
-    visibility: Visibility,
+    /// `.native`: `@intFromPtr` of a native function pointer, `@ptrFromInt`-ed back at
+    /// the call site. Zero for `.iseq`.
+    func: usize,
+    /// `.iseq`: the sequence to enter. `qnil` for `.native`.
+    ///
+    /// This slot is the *only* thing keeping a method's bytecode alive once the
+    /// program that defined it has returned — the parent ISeq that encoded it as a
+    /// child is itself unreachable by then. See the `.method` arm of
+    /// `object.forEachReference`.
+    iseq: Value,
+    /// `.iseq`: the lexical scope the `def` was written in, captured here because a
+    /// method's cref is fixed at definition time and its body has to resolve constants
+    /// through it on every later call. `qnil` for `.native`.
+    cref: Value,
 
+    /// A native method. Holds no references, so nothing to root across the allocation.
     pub fn init(mem: *Heap, func: usize, arity: i32, visibility: Visibility) !Value {
         const words = try mem.allocCell(@sizeOf(RMethod));
         const m: *RMethod = @ptrCast(words.ptr);
-        m.* = .{ .header = .{ .bits = .{ .layout = .method } }, .func = func, .arity = arity, .visibility = visibility };
+        m.* = .{
+            .header = .{ .bits = .{ .layout = .method } },
+            .kind = .native,
+            .visibility = visibility,
+            .arity = arity,
+            .func = func,
+            .iseq = Value.qnil,
+            .cref = Value.qnil,
+        };
+        return Value.fromHeapPtr(m);
+    }
+
+    /// A Ruby method. Both references are the caller's by-value copies, invisible to
+    /// the collector, and `allocCell` below may move what they point at — held, then
+    /// read back, the same shape as `RCRef.init`.
+    pub fn initISeq(mem: *Heap, iseq: Value, cref: Value, arity: i32, visibility: Visibility) !Value {
+        const scope = mem.scope();
+        defer scope.release();
+        const seq = scope.holdRef(iseq);
+        const cr = scope.holdRef(cref);
+
+        const words = try mem.allocCell(@sizeOf(RMethod));
+        const m: *RMethod = @ptrCast(words.ptr);
+        m.* = .{
+            .header = .{ .bits = .{ .layout = .method } },
+            .kind = .iseq,
+            .visibility = visibility,
+            .arity = arity,
+            .func = 0,
+            .iseq = seq.get(),
+            .cref = cr.get(),
+        };
         return Value.fromHeapPtr(m);
     }
 };

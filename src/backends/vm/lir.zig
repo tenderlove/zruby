@@ -71,7 +71,7 @@ pub const LirInsn = union(enum) {
     get_constant: struct { dst: Reg, cref: Reg, name: []const u8 },
     set_constant: struct { cref: Reg, name: []const u8, src: Reg },
     tst: struct { dst: Reg, src: Reg },
-    define_method: struct { name: []const u8, func: *Function },
+    define_method: struct { cref: Reg, name: []const u8, func: *Function, arity: u8 },
 
     /// Receiver in `arg(0)`, arguments in `arg(1)`..`arg(argc-1)`, result in
     /// `ret` — all moved into place by `mov`s the lowering emits, so nothing
@@ -259,8 +259,10 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval) ![
                     .src = regOf(intervals, x.in),
                 } }),
                 .define_method => |x| try out.append(mem, .{ .define_method = .{
+                    .cref = regOf(intervals, x.cref),
                     .name = x.name,
                     .func = x.func,
+                    .arity = x.arity,
                 } }),
                 .call => |x| try emitCall(mem, arena, &out, intervals, insn, x),
 
@@ -769,7 +771,10 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try w.print(", ", .{});
             try writeReg(x.src, w);
         },
-        .define_method => |x| try w.print("%{s}", .{x.name}),
+        .define_method => |x| {
+            try writeReg(x.cref, w);
+            try w.print(", %{s}, arity={d}", .{ x.name, x.arity });
+        },
         // No registers to name: the receiver and arguments are in `arg(0)..` by
         // the time this runs, put there by the `mov`s just above it.
         .call => |x| try w.print("\"{s}\", argc={d}", .{ x.name, x.argc }),
