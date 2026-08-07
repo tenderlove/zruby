@@ -37,7 +37,20 @@ const writeRightJustified = live_ranges.writeRightJustified;
 /// and make `!` unreliable. The visible consequence is that the row for a value's
 /// last use shows its register as already belonging to something else — e.g.
 /// `i34 brif v32` leaves v32's column blank.
+/// Children follow the root, depth-first — see `ascii.print`. Each function is
+/// allocated separately, which is the point: `num_regs` is a per-function budget, so a
+/// method body that spills while its caller does not is exactly what you want to see.
 pub fn print(cfg: *Function, mem: std.mem.Allocator, num_regs: usize, w: *std.Io.Writer) !void {
+    try w.print("function %{s}()\n", .{cfg.getName()});
+    try printOne(cfg, mem, num_regs, w);
+
+    for (cfg.children) |child| {
+        try w.print("\n", .{});
+        try print(child, mem, num_regs, w);
+    }
+}
+
+fn printOne(cfg: *Function, mem: std.mem.Allocator, num_regs: usize, w: *std.Io.Writer) !void {
     var info = try cfg.analyze(mem);
     defer info.deinit();
     const intervals = try cfg.buildIntervals(mem, &info);

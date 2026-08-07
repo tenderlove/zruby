@@ -392,24 +392,34 @@ pub const IonGraph = struct {
         return buf.written();
     }
 
+    /// Children are collected into the one document rather than printed after it, the
+    /// way the text printers do it: two JSON values back to back are not a JSON
+    /// document, and `functions` is already an array because the viewer expects a whole
+    /// compilation per file. Order is root then depth-first, matching `ascii.print`.
     pub fn print(cfg: *Function, mem: std.mem.Allocator, w: *std.Io.Writer) !void {
         var arena = std.heap.ArenaAllocator.init(mem);
         defer arena.deinit();
 
         const a = arena.allocator();
 
-        const blocks = try buildMIRBlocks(cfg, a);
-        const doc = IonJSON{
-            .functions = try a.dupe(Func, &.{.{
-                .name = cfg.name,
-                .passes = try a.dupe(Pass, &.{.{
-                    .name = "CFG built",
-                    .mir = .{ .blocks = blocks },
-                }}),
-            }}),
-        };
+        var funcs: std.ArrayList(Func) = .empty;
+        try collectFunctions(cfg, a, &funcs);
+
+        const doc = IonJSON{ .functions = funcs.items };
 
         try std.json.Stringify.value(doc, .{ .whitespace = .indent_2 }, w);
         try w.writeByte('\n');
+    }
+
+    fn collectFunctions(cfg: *Function, a: std.mem.Allocator, out: *std.ArrayList(Func)) !void {
+        try out.append(a, .{
+            .name = cfg.name,
+            .passes = try a.dupe(Pass, &.{.{
+                .name = "CFG built",
+                .mir = .{ .blocks = try buildMIRBlocks(cfg, a) },
+            }}),
+        });
+
+        for (cfg.children) |child| try collectFunctions(child, a, out);
     }
 };

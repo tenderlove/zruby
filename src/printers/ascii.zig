@@ -15,7 +15,21 @@ const ir = @import("../frontend/ir.zig");
 ///
 /// Values are `v<id>` where id is the instruction's push-time id. Terminators
 /// use `jump` / `brif` / `return`.
+/// Children follow the root, depth-first. A `def` compiles to a whole separate
+/// `Function` hanging off `cfg.children`, and printing only the root shows you the
+/// `def_method` that creates it but not the body it creates — which is usually the
+/// part you opened the dump to read. Same order `vm_interp.dumpISeq` walks in, so
+/// `--ir` and `--dump-iseq` list functions alike.
 pub fn print(cfg: *Function, w: *std.Io.Writer) !void {
+    try printOne(cfg, w);
+
+    for (cfg.children) |child| {
+        try w.print("\n", .{});
+        try print(child, w);
+    }
+}
+
+fn printOne(cfg: *Function, w: *std.Io.Writer) !void {
     try w.print("function %{s}() {{\n", .{cfg.getName()});
 
     for (cfg.blocks, 0..) |bb, i| {
@@ -110,7 +124,11 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
         },
         .define_method => |i| {
             try printOpnd(insn, w);
-            try w.print(" = def_method %{s}", .{i.name});
+            try w.print(" = def_method ", .{});
+            try printOpnd(i.recv, w);
+            try w.print(", %{s}, ", .{i.name});
+            try printOpnd(i.cref, w);
+            try w.print(", arity={d}", .{i.arity});
         },
         .tst => |i| {
             try printOpnd(insn, w);

@@ -17,7 +17,19 @@ const ascii = @import("ascii.zig");
 ///
 /// Columns open left-to-right in the order values first become live, so a
 /// column's `^` sits on the line that defines it (`vN = ...` on the right).
+/// Children follow the root, depth-first — see `ascii.print`. Intervals are per
+/// function, so each one gets its own grid rather than a shared numbering.
 pub fn print(cfg: *Function, mem: std.mem.Allocator, w: *std.Io.Writer) !void {
+    try w.print("function %{s}()\n", .{cfg.getName()});
+    try printOne(cfg, mem, w);
+
+    for (cfg.children) |child| {
+        try w.print("\n", .{});
+        try print(child, mem, w);
+    }
+}
+
+fn printOne(cfg: *Function, mem: std.mem.Allocator, w: *std.Io.Writer) !void {
     var info = try cfg.analyze(mem);
     defer info.deinit();
     const intervals = try cfg.buildIntervals(mem, &info);
