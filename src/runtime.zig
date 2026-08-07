@@ -271,7 +271,7 @@ pub const Runtime = struct {
         // The class is held before the method cell is allocated, so that allocation
         // cannot move it out from under the reads below.
         const cls = scope.hold(RClass, class);
-        const m = scope.holdRef(try RMethod.init(&self.heap, @intFromPtr(func), arity));
+        const m = scope.holdRef(try RMethod.init(&self.heap, @intFromPtr(func), arity, .public));
 
         // The method table is a stable `SymbolIdHash` handle — its own backing grows
         // internally on `put`, so unlike `constSet` we never repoint `method_table`.
