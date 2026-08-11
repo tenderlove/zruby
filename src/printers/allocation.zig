@@ -63,7 +63,7 @@ fn printOne(cfg: *Function, mem: std.mem.Allocator, num_regs: usize, w: *std.Io.
     const slots = try regalloc.linearScan(mem, intervals, num_regs);
 
     // Registers actually touched, which is what a prologue would have to preserve.
-    // A number a function's metadata would carry; see docs/register-model.md.
+    // A number a function's metadata would carry.
     var width: usize = 0;
     for (intervals) |iv| {
         if (iv.assigned) |reg| width = @max(width, reg + 1);

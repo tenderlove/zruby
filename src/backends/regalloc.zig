@@ -199,8 +199,11 @@ fn tryAllocateFreeReg(current: *Interval, active: []const *Interval, inactive: [
     }
 
     // Paper §5.2: take the hinted register before looking for the widest-open one.
+    // A hint past the end of the file is ignored rather than rejected: the hint is
+    // advisory, and the calling convention names argument registers without knowing
+    // how many of them a given scan was told it may hand out.
     if (current.hint) |h| {
-        if (current.endsBefore(free_until_pos[h])) {
+        if (h < free_until_pos.len and current.endsBefore(free_until_pos[h])) {
             current.assigned = h;
             return .assigned;
         }

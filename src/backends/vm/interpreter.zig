@@ -1,3 +1,71 @@
+//! The RTL interpreter: a register machine (`regs`) over a value stack (`stack`).
+//!
+//! # Frame layout
+//!
+//!   low index
+//!       |
+//!       |   the stack grows this way (`sp` increases)
+//!       v
+//!
+//!                     +-------------------------------------+
+//!         fp + 0 ---> | prev_fp   caller's fp, or qnil      |  \
+//!              fp + 1 | ret_pc    where the caller resumes  |  |  frame_header_len = 4
+//!              fp + 2 | method    the RMethod running here  |  |  VM-owned; no Slot
+//!              fp + 3 | block     block passed in, or qnil  |  /  can address it
+//!                     +=====================================+
+//!       base + 0 ---> | env[0]                              |  \
+//!            base + 1 | env[1]                              |  |  env area: slots
+//!                 ... | ...                                 |  |  [0, env_size), reached
+//!                     |                                     |  /  by getlocal/setlocal
+//!                     +-------------------------------------+
+//!  base+env_size ---> | spill slot 0                        |  \
+//!                     | spill slot 1                        |  |  register spills: slots
+//!                 ... | ...                                 |  |  [env_size, N), reached
+//!                     |                                     |  /  by load/store
+//!                     +=====================================+
+//!                     | survivor 0                          |  \
+//!                     | survivor 1                          |  |  saved by push2 before
+//!                 ... | ...                                 |  |  a call, popped after;
+//!                     |                                     |  /  also the GC root set.
+//!             sp ---> +-------------------------------------+
+//!                     | (a callee's fp lands here)          |
+//!                     +-------------------------------------+
+//!
+//! `base` is **derived, never stored**: `base = fp + frame_header_len`. That holds
+//! because `frame_setup` is unconditionally the entry block's first instruction, so
+//! a frame's slots always begin immediately above its header. `frame_setup slots=N`
+//! fills `N` words with `qundef` and bumps `sp` by `N`, where `N` is
+//! `env_size + spill_count`. The fill is what makes a reserved-but-unwritten slot
+//! safe for the GC to scan: `qundef` is never a heap pointer.
+//!
+//! A callee's header lands directly above the caller's push run, and `leave` sets
+//! `sp = fp`, which drops the callee's slots and header together before restoring
+//! `fp`, `pc` and `base` from the header it is about to discard.
+//!
+//! # Two ways to address one frame
+//!
+//! | instruction              | resolves to                  | reaches            |
+//! |--------------------------|------------------------------|--------------------|
+//! | `load`/`store [n]`       | `stack[base + n]`            | spills             |
+//! | `get_ep` depth 0         | `base`, as a fixnum in a reg | -                  |
+//! | `get_ep` depth 1         | creator frame's `base`       | -                  |
+//! | `getlocal`/`setlocal`    | `stack[ep + offset]`         | env area           |
+//! | `push2`/`pop2`           | `stack[sp]`, `stack[sp+1]`   | above the slots    |
+//! | `load_cref`              | `stack[fp + frame_method]`   | the header         |
+//!
+//! Both land in the same frame and **only one of them carries the env bias**:
+//! `Layout.env_base` in `lir.zig` adds `env_size` to every spill slot, while
+//! `getlocal`/`setlocal` offsets index the env from its own base and are unbiased.
+//! A `load` that forgot the bias reads a captured local; a `getlocal` that gained
+//! one reads a spill. Neither traps — both quietly produce a wrong value.
+//!
+//! Two things the picture leaves out. The registers are *not* on the stack: `regs`
+//! is a separate array, which is why the GC scans it alongside `stack[0..sp]` and
+//! why the push run has to double as the root set across a call. And nothing reuses
+//! a spill slot — one interval, one slot, for the life of the frame — so that
+//! region grows with the number of spilled intervals rather than with peak spill
+//! pressure.
+
 const std = @import("std");
 const lir = @import("lir.zig");
 const Value = @import("../../value.zig").Value;
@@ -477,8 +545,11 @@ pub const VM = struct {
 /// stack[fp + 1]  ret_pc    fixnum: where the caller resumes
 /// stack[fp + 2]  method    RMethod: the running code
 /// stack[fp + 3]  block     the block this invocation was passed, or qnil
-/// stack[fp + 4]  the first spill slot, which is `base`
+/// stack[fp + 4]  `base`: the frame's first slot, which is `env[0]` when the
+///                frame has an env area and spill slot 0 when it does not
 /// ```
+///
+/// What sits above `base` is the diagram at the top of this file.
 const frame_prev_fp = 0;
 const frame_ret_pc = 1;
 const frame_method = 2;
@@ -896,8 +967,9 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
         }),
         .push2 => |x| @bitCast(Pair{ .op = .push2, .a = try p.reg(x.a), .b = try p.reg(x.b) }),
         .pop2 => |x| @bitCast(Pair{ .op = .pop2, .a = try p.reg(x.a), .b = try p.reg(x.b) }),
-        // `preserved` is empty under option 4 of docs/register-model.md §2 — nothing
-        // is callee-saved, so there is nothing for a prologue to preserve. Rather
+        // `preserved` is empty because nothing is callee-saved: every register is
+        // caller-saved and each call site pushes exactly what spans it, so there is
+        // nothing left for a prologue to preserve. Rather
         // than carry a permanently-zero register mask in the word, error if it ever
         // stops being empty. A vestigial field nobody sets is how a format grows a
         // hole; an error is how the next person finds out the convention changed.
@@ -941,6 +1013,14 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
 /// the publish phase at the bottom, which is what keeps the rooting rules confined to
 /// one readable stretch instead of spread across the encoder.
 pub fn encode(mem: std.mem.Allocator, rt: *Runtime, func: *Function) !Value {
+    return encodeWithRegs(mem, rt, func, lir.num_regs);
+}
+
+/// `encode` with the allocatable register file shrunk, for tests that want a
+/// program the allocator had to spill. See `lir.compileWithRegs`; the count is
+/// passed down to nested functions too, so a method body spills on the same terms
+/// as its caller.
+pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, regs: usize) !Value {
     const scope = rt.heap.scope();
     defer scope.release();
 
@@ -953,12 +1033,12 @@ pub fn encode(mem: std.mem.Allocator, rt: *Runtime, func: *Function) !Value {
     else
         try ArrayBuffer.init(&rt.heap, func.children.len));
     for (func.children) |child| {
-        const child_iseq = try encode(mem, rt, child);
+        const child_iseq = try encodeWithRegs(mem, rt, child, regs);
         // `.get()` re-derives the buffer, which the recursion above may have moved.
         children_ref.get().cast(ArrayBuffer).push(&rt.heap, child_iseq);
     }
 
-    const insns = try lir.compile(mem, func);
+    const insns = try lir.compileWithRegs(mem, func, regs);
     defer mem.free(insns);
 
     var pools: Pools = .{ .mem = mem, .rt = rt, .children = func.children };
@@ -1226,7 +1306,7 @@ test "every opcode round-trips its own fields" {
     const cases = [_]struct { insn: lir.LirInsn, want: Encoded }{
         .{
             .insn = .{ .mov = .{ .dst = 3, .src = lir.ret_scratch } },
-            .want = .{ .mov = .{ .op = .mov, .dst = 3, .src = 11 } },
+            .want = .{ .mov = .{ .op = .mov, .dst = 3, .src = 12 } },
         },
         .{
             .insn = .{ .tst = .{ .dst = 2, .src = 7 } },
@@ -1596,6 +1676,12 @@ test "one word per instruction, so a lir target is already a word index" {
 /// results that are immediates. A test whose answer is a heap object has to hold the VM
 /// open itself — see the `new_string` test below.
 fn evalSource(mem: std.mem.Allocator, src: []const u8) !Value {
+    return evalSourceWithRegs(mem, src, lir.num_regs);
+}
+
+/// `evalSource` with the allocatable register file shrunk to `regs`, which is how a
+/// fixture small enough to read is made to spill. See `lir.compileWithRegs`.
+fn evalSourceWithRegs(mem: std.mem.Allocator, src: []const u8, regs: usize) !Value {
     const globals = try Globals.init(mem);
     defer globals.deinit(mem);
 
@@ -1606,7 +1692,7 @@ fn evalSource(mem: std.mem.Allocator, src: []const u8) !Value {
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
 
-    return vm.eval(try encode(mem, vm.rt, cfg));
+    return vm.eval(try encodeWithRegs(mem, vm.rt, cfg, regs));
 }
 
 test "eval returns the value a leave carries" {
@@ -2523,4 +2609,121 @@ test "a parameter survives a constant reference earlier in the same body" {
         \\end
         \\fib(10)
     ));
+}
+
+test "a spilled program computes what the unspilled one does" {
+    const mem = testing.allocator;
+
+    // Spilling is a property of the allocator's *inputs*, not of the program: the same
+    // source that fits in eight registers has to give the same answer in one. So rather
+    // than assert on any particular spill decision, run each fixture at every register
+    // count from one up to the default and require one answer throughout. Every count in
+    // between is a different set of spill choices — different intervals evicted,
+    // different slots, different reload placement — and any one of them getting a
+    // different answer is a lowering bug the eight-register path would never show.
+    //
+    // The shapes here are chosen for the parts of the lowering that spilling touches:
+    // a straight line (store at def, reload at use), a loop and a diamond (parallel
+    // copies with memory endpoints), calls (survivor push runs and a spilled result),
+    // blocks (spill slots biased past the env area), and a class body.
+    const cases = [_]struct { src: []const u8, want: Value }{
+        .{ .src =
+        \\ a = 1
+        \\ b = 2
+        \\ c = a + b
+        \\ d = c + a
+        \\ e = d + b
+        \\ a + b + c + d + e
+        , .want = Value.fromInt(1 + 2 + 3 + 4 + 6) },
+
+        .{ .src =
+        \\ i = 10
+        \\ acc = 0
+        \\ while i > 0
+        \\   acc = acc + i
+        \\   i = i - 1
+        \\ end
+        \\ acc
+        , .want = Value.fromInt(55) },
+
+        // Two locals swapping around the back edge, which is the parallel copy that
+        // actually needs its cycle broken — and at one register both endpoints are in
+        // memory.
+        .{ .src =
+        \\ x = 1
+        \\ y = 2
+        \\ n = 5
+        \\ while n > 0
+        \\   t = x
+        \\   x = y
+        \\   y = t
+        \\   n = n - 1
+        \\ end
+        \\ x * 10 + y
+        , .want = Value.fromInt(21) },
+
+        .{ .src =
+        \\ a = 3
+        \\ b = 4
+        \\ if a < b
+        \\   c = a + b
+        \\ else
+        \\   c = a - b
+        \\ end
+        \\ c * 2
+        , .want = Value.fromInt(14) },
+
+        .{ .src =
+        \\ a = 1
+        \\ a += 2
+        \\ a -= 1
+        \\ a *= 5
+        \\ a
+        , .want = Value.fromInt(10) },
+
+        .{ .src =
+        \\ def three a, b, c
+        \\   a + b + c
+        \\ end
+        \\ x = 1
+        \\ y = 2
+        \\ z = 3
+        \\ three x, y, z
+        , .want = Value.fromInt(6) },
+
+        // A block: the frame has an env area, so a spill slot landing on slot zero would
+        // overwrite the local the block reads through its `ep`.
+        .{ .src =
+        \\ def twice
+        \\   yield
+        \\   yield
+        \\ end
+        \\ sum = 0
+        \\ acc = 5
+        \\ twice { sum = sum + 1 }
+        \\ sum + acc
+        , .want = Value.fromInt(7) },
+
+        .{ .src =
+        \\ class Foo
+        \\   def bar a
+        \\     a + 1
+        \\   end
+        \\ end
+        \\ f = Foo.new
+        \\ n = 41
+        \\ f.bar n
+        , .want = Value.fromInt(42) },
+    };
+
+    for (cases) |f| {
+        var regs: usize = 1;
+        while (regs <= lir.num_regs) : (regs += 1) {
+            const got = try evalSourceWithRegs(mem, f.src, regs);
+            testing.expectEqual(f.want, got) catch |err| {
+                std.debug.print("with {d} register(s):\n{s}\n", .{ regs, f.src });
+                return err;
+            };
+        }
+    }
 }

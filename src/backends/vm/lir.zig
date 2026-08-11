@@ -12,29 +12,30 @@ const Globals = @import("../../globals.zig").Globals;
 
 pub const Reg = u16;
 
-const RegCopy = parcopy.RegisterCopy(Reg);
-
 pub const Slot = u16;
 
 pub const num_regs: Reg = 8;
 pub const reload_a: Reg = num_regs;
 pub const reload_b: Reg = num_regs + 1;
-pub const parcopy_spare: Reg = num_regs + 2;
+pub const reload_c: Reg = num_regs + 2;
+pub const parcopy_spare: Reg = num_regs + 3;
 /// The argument parcopy is finished by the time this is needed, so it could
 /// share `parcopy_spare` — but only for that reason, so it gets its own.
-pub const ret_scratch: Reg = num_regs + 3;
+pub const ret_scratch: Reg = num_regs + 4;
 /// Where a call site stages the block it passes.
-pub const blk_transfer: Reg = num_regs + 4;
+pub const blk_transfer: Reg = num_regs + 5;
 
-/// Size of the whole register file: the allocatable set plus the five scratch
+/// Size of the whole register file: the allocatable set plus the six scratch
 /// registers above it. One named size, so a consumer that has to bound a register
 /// (an encoder narrowing `Reg` to a byte, a shadow stack in `verify`) has something
-/// to bound it *by* instead of repeating `num_regs + 5`.
-pub const total_regs: Reg = num_regs + 5;
+/// to bound it *by* instead of repeating `num_regs + 6`.
+pub const total_regs: Reg = num_regs + 6;
 
 comptime {
     std.debug.assert(blk_transfer == total_regs - 1);
 }
+
+const reload_regs = [_]Reg{ reload_a, reload_b, reload_c };
 
 /// Arguments arrive in the bottom of the allocatable file and the result comes
 /// back in `arg(0)`, as on arm64. Being *inside* the allocatable set is what
@@ -117,6 +118,12 @@ pub const LirInsn = union(enum) {
 
 /// Allocate registers for `func` and lower it to a flat LIR.
 pub fn compile(mem: std.mem.Allocator, func: *Function) ![]LirInsn {
+    return compileWithRegs(mem, func, num_regs);
+}
+
+pub fn compileWithRegs(mem: std.mem.Allocator, func: *Function, regs: usize) ![]LirInsn {
+    std.debug.assert(regs > 0 and regs <= num_regs);
+
     var info = try func.analyze(mem);
     defer info.deinit();
 
@@ -127,11 +134,96 @@ pub fn compile(mem: std.mem.Allocator, func: *Function) ![]LirInsn {
     }
 
     try hintCallingConvention(intervals, func);
-    // linearScan now returns the spill-slot count; `resolveSSA` re-derives it from
-    // the intervals via `slotCount`, so it is discarded here.
-    const stack = try regalloc.linearScan(mem, intervals, num_regs);
-    return resolveSSA(mem, func, intervals, @intCast(stack));
+    const spills = try regalloc.linearScan(mem, intervals, regs);
+    return resolveSSA(mem, func, intervals, spills);
 }
+
+/// Where the allocator left a value: in a register, or in a frame slot.
+const Home = union(enum) {
+    reg: Reg,
+    slot: Slot,
+
+    pub fn order(a: Home, b: Home) std.math.Order {
+        const tags = std.math.order(@intFromEnum(a), @intFromEnum(b));
+        if (tags != .eq) return tags;
+        return switch (a) {
+            .reg => |x| std.math.order(x, b.reg),
+            .slot => |x| std.math.order(x, b.slot),
+        };
+    }
+};
+
+/// The allocation result as the lowering reads it.
+///
+/// We need this in order to calculate the spill slot since they will be above
+/// any env slots we needed to allocate.
+const Layout = struct {
+    intervals: []Interval,
+    env_base: Slot,
+
+    fn homeOf(self: Layout, insn: *Insn) Home {
+        const iv = self.intervals[insn.resolve().id];
+        if (iv.assigned) |reg| return .{ .reg = @intCast(reg) };
+        return .{ .slot = self.env_base + @as(Slot, @intCast(iv.spill_slot.?)) };
+    }
+};
+
+// This figures out what reload reg to use
+const Site = struct {
+    mem: std.mem.Allocator,
+    out: *std.ArrayList(LirInsn),
+    layout: Layout,
+
+    /// Which value each scratch register is holding, `reload_regs` order.
+    held: [reload_regs.len]ir.InstructionId = undefined,
+    len: usize = 0,
+
+    /// Where a spilled result has to be stored once the instruction has computed
+    /// it. Set by `write`, emitted by `flush`.
+    pending: ?Slot = null,
+
+    /// The register holding `op`'s value here, reloading it first if that is not
+    /// where the allocator left it.
+    fn read(self: *Site, op: *Insn) !Reg {
+        const target = op.resolve();
+        const slot = switch (self.layout.homeOf(target)) {
+            .reg => |r| return r,
+            .slot => |s| s,
+        };
+        for (self.held[0..self.len], reload_regs[0..self.len]) |id, reg| {
+            if (id == target.id) return reg;
+        }
+        // One more spilled operand than there are scratch registers. Adding a
+        // scratch is the fix — see `reload_regs` — and failing here is what makes
+        // the day that happens obvious rather than silent.
+        if (self.len == reload_regs.len) return error.OutOfReloadRegisters;
+        const reg = reload_regs[self.len];
+        self.held[self.len] = target.id;
+        self.len += 1;
+        try self.out.append(self.mem, .{ .load = .{ .dst = reg, .slot = slot } });
+        return reg;
+    }
+
+    /// The register `insn`'s result is written to.
+    ///
+    /// Any instruction that writes to a slot is considered a "spill" and we'll
+    /// need to load / store it.
+    fn write(self: *Site, insn: *Insn) Reg {
+        return switch (self.layout.homeOf(insn)) {
+            .reg => |r| r,
+            .slot => |s| blk: {
+                self.pending = s;
+                break :blk reload_a;
+            },
+        };
+    }
+
+    /// Store a spilled result, immediately after the instruction that computed it.
+    fn flush(self: *Site) !void {
+        const slot = self.pending orelse return;
+        try self.out.append(self.mem, .{ .store = .{ .slot = slot, .src = reload_a } });
+    }
+};
 
 fn hintCallingConvention(intervals: []Interval, func: *Function) !void {
     const b = func.head;
@@ -153,14 +245,7 @@ fn hintCallingConvention(intervals: []Interval, func: *Function) !void {
     }
 }
 
-fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval, spill_slots: Slot) ![]LirInsn {
-    // The lowering writes `reload_a`/`reload_b`/`parcopy_spare`/`ret_scratch`
-    // without asking whether anything is in them, which is only safe because
-    // nothing allocated lives at or past `num_regs`. `compile` is the sole caller
-    // and passes that same constant to `linearScan`, so this cannot fail without an
-    // edit to this file — but the thing it prevents is a value quietly overwritten
-    // on some block edge, and `parcopy`'s own spare check does not reliably catch
-    // that (docs/register-model.md §3), so it is worth stating.
+fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval, spill_slots: u64) ![]LirInsn {
     for (intervals) |*iv| {
         if (iv.assigned) |reg| std.debug.assert(reg < num_regs);
     }
@@ -176,24 +261,18 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval, sp
     defer positions.deinit(mem);
     try positions.appendNTimes(mem, unresolved, func.blocks.len);
 
-    // The env area sits at the bottom of the spill space, slots `[0, env_size)`,
-    // so a captured local's slot is its index and a block can find it through
-    // `ep` without knowing this function's spill count. Register-allocator spills
-    // would therefore have to start at `env_size`, but nothing lowers a spilled
-    // interval yet (`regOf` asserts every interval got a register), so for now the
-    // two cannot coexist. Catch it loudly if that ever changes rather than let a
-    // spill quietly land on a local.
-    if (func.env_size > 0 and spill_slots > 0) return error.EnvSpillOverlap;
+    const layout: Layout = .{ .intervals = intervals, .env_base = func.env_size };
     const frame: Frame = .{
-        .slots = func.env_size + @as(Slot, @intCast(spill_slots)),
-        // Which registers a prologue preserves depends on the calling
-        // convention, which docs/register-model.md §2 has not settled.
+        .slots = std.math.cast(Slot, @as(u64, func.env_size) + spill_slots) orelse
+            return error.FrameTooLarge,
+        // Nothing is callee-saved, so a prologue has nothing to preserve: the
+        // survivors of each call are pushed at the call site instead.
         .preserved = &.{},
     };
 
     // Placement is decided before emitting anything, because the critical
     // case has to redirect a terminator that gets emitted mid-walk.
-    const tail = try mem.alloc(?[]RegCopy, func.blocks.len);
+    const tail = try mem.alloc(?[]Move, func.blocks.len);
     defer mem.free(tail);
     @memset(tail, null);
     // Unreachable as things stand: a successor with one predecessor has
@@ -202,13 +281,13 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval, sp
     // place. Kept because the case reappears the moment something else
     // introduces a phi that removal doesn't reach, and silently mishandling
     // it would be worse than carrying three lines.
-    const head = try mem.alloc(?[]RegCopy, func.blocks.len);
+    const head = try mem.alloc(?[]Move, func.blocks.len);
     defer mem.free(head);
     @memset(head, null);
 
     try verifyParamPrologue(func);
 
-    const Stub = struct { from: u64, to: u64, id: Target, copies: []RegCopy };
+    const Stub = struct { from: u64, to: u64, id: Target, copies: []Move };
     var stubs: std.ArrayList(Stub) = .empty;
     defer stubs.deinit(mem);
 
@@ -223,7 +302,7 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval, sp
         if (!has_phi) continue;
 
         for (s.predecessors.items, 0..) |p, pi| {
-            const copies = try edgeCopies(arena, intervals, s, pi);
+            const copies = try edgeCopies(arena, layout, s, pi);
             if (copies.len == 0) continue;
 
             if (countSuccessors(p) == 1) {
@@ -244,13 +323,17 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval, sp
         if (b.entry) {
             try out.append(mem, .{ .frame_setup = frame });
             // Copy entry parameters in to their assign regs.
-            try emitCopies(mem, &out, try entryCopies(arena, intervals, b));
+            try emitParallel(mem, arena, &out, try entryCopies(arena, layout, b));
         }
-        if (head[b.name]) |copies| try emitCopies(mem, &out, copies);
+        if (head[b.name]) |copies| try emitParallel(mem, arena, &out, copies);
 
         var it = b.instructionIter(.{});
         while (it.next()) |insn| {
             if (insn.alias != null) continue;
+            // Fresh per instruction: a reload is live for exactly the instruction
+            // that asked for it, and nothing between two instructions preserves a
+            // scratch register.
+            var site: Site = .{ .mem = mem, .out = &out, .layout = layout };
             switch (insn.data) {
                 // Both are deconstructed into parallel copies rather than
                 // instructions: phis into the edge copies placed above,
@@ -258,84 +341,86 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval, sp
                 .phi, .getparam => {},
 
                 .loadi => |x| try out.append(mem, .{ .load_const = .{
-                    .dst = regOf(intervals, insn),
+                    .dst = site.write(insn),
                     .val = try fixnum(x.val),
                 } }),
                 .loadnil => try out.append(mem, .{ .load_const = .{
-                    .dst = regOf(intervals, insn),
+                    .dst = site.write(insn),
                     .val = .qnil,
                 } }),
                 .loadcref => try out.append(mem, .{ .load_cref = .{
-                    .dst = regOf(intervals, insn),
+                    .dst = site.write(insn),
                 } }),
                 .loadblock => try out.append(mem, .{ .load_block = .{
-                    .dst = regOf(intervals, insn),
+                    .dst = site.write(insn),
                 } }),
                 .loadtrue => try out.append(mem, .{ .load_const = .{
-                    .dst = regOf(intervals, insn),
+                    .dst = site.write(insn),
                     .val = .qtrue,
                 } }),
                 .loadfalse => try out.append(mem, .{ .load_const = .{
-                    .dst = regOf(intervals, insn),
+                    .dst = site.write(insn),
                     .val = .qfalse,
                 } }),
                 .loadstr => |x| try out.append(mem, .{ .new_string = .{
-                    .dst = regOf(intervals, insn),
+                    .dst = site.write(insn),
                     .val = x.val,
                 } }),
                 .get_constant => |x| try out.append(mem, .{ .get_constant = .{
-                    .dst = regOf(intervals, insn),
-                    .cref = regOf(intervals, x.cref),
+                    .dst = site.write(insn),
+                    .cref = try site.read(x.cref),
                     .name = x.name,
                 } }),
                 .set_constant => |x| try out.append(mem, .{ .set_constant = .{
-                    .cref = regOf(intervals, x.cref),
+                    .cref = try site.read(x.cref),
                     .name = x.name,
-                    .src = regOf(intervals, x.value),
+                    .src = try site.read(x.value),
                 } }),
                 .get_cbase => |x| try out.append(mem, .{ .get_cbase = .{
-                    .dst = regOf(intervals, insn),
-                    .cref = regOf(intervals, x.cref),
+                    .dst = site.write(insn),
+                    .cref = try site.read(x.cref),
                 } }),
                 .tst => |x| try out.append(mem, .{ .tst = .{
-                    .dst = regOf(intervals, insn),
-                    .src = regOf(intervals, x.in),
+                    .dst = site.write(insn),
+                    .src = try site.read(x.in),
                 } }),
                 .define_method => |x| try out.append(mem, .{ .define_method = .{
-                    .cref = regOf(intervals, x.cref),
+                    .cref = try site.read(x.cref),
                     .name = x.name,
                     .func = x.func,
                     .arity = x.arity,
                 } }),
-                .define_class => |x| try emitDefineClass(mem, arena, &out, intervals, insn, x),
+                .define_class => |x| try emitDefineClass(mem, arena, &out, &site, insn, x),
                 .makeblock => |x| try out.append(mem, .{ .make_block = .{
-                    .dst = regOf(intervals, insn),
-                    .self = regOf(intervals, x.self),
-                    .cref = regOf(intervals, x.cref),
-                    .blk = regOf(intervals, x.block),
+                    .dst = site.write(insn),
+                    .self = try site.read(x.self),
+                    .cref = try site.read(x.cref),
+                    .blk = try site.read(x.block),
                     .arity = x.arity,
                     .func = x.func,
                 } }),
-                .invokeblock => |x| try emitInvokeBlock(mem, arena, &out, intervals, insn, x),
-                .call => |x| try emitCall(mem, arena, &out, intervals, insn, x),
+                .invokeblock => |x| try emitInvokeBlock(mem, arena, &out, layout, insn, x),
+                .call => |x| try emitCall(mem, arena, &out, layout, insn, x),
 
                 .get_ep => |x| try out.append(mem, .{ .get_ep = .{
-                    .dst = regOf(intervals, insn),
+                    .dst = site.write(insn),
                     .depth = x.depth,
                 } }),
                 .getlocal => |x| try out.append(mem, .{ .getlocal = .{
-                    .dst = regOf(intervals, insn),
-                    .ep = regOf(intervals, x.ep),
+                    .dst = site.write(insn),
+                    .ep = try site.read(x.ep),
                     .offset = x.offset,
                 } }),
                 .setlocal => |x| try out.append(mem, .{ .setlocal = .{
-                    .ep = regOf(intervals, x.ep),
+                    .ep = try site.read(x.ep),
                     .offset = x.offset,
-                    .src = regOf(intervals, x.value),
+                    .src = try site.read(x.value),
                 } }),
 
                 .leave => |x| {
-                    const src = regOf(intervals, x.in);
+                    // The reload, if there is one, lands before the teardown and
+                    // so reads the slot while the frame still owns it.
+                    const src = try site.read(x.in);
                     try out.append(mem, .{ .frame_teardown = frame });
                     try out.append(mem, .{ .leave = .{ .src = src } });
                 },
@@ -344,24 +429,25 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval, sp
                 // immediately before the branch. Targets are block names
                 // until the fixup below, except where a stub intercepts.
                 .jump => |x| {
-                    if (tail[b.name]) |copies| try emitCopies(mem, &out, copies);
+                    if (tail[b.name]) |copies| try emitParallel(mem, arena, &out, copies);
                     try out.append(mem, .{ .jump = .{
                         .target = stubOrBlock(stubs.items, b.name, x.target.name),
                     } });
                 },
                 .cond => |x| try out.append(mem, .{ .brif = .{
-                    .cond = regOf(intervals, x.condition),
+                    .cond = try site.read(x.condition),
                     .truthy = stubOrBlock(stubs.items, b.name, x.truthy.name),
                     .falsy = stubOrBlock(stubs.items, b.name, x.falsy.name),
                 } }),
             }
+            try site.flush();
         }
     }
 
     // Stubs last, so nothing falls into them.
     for (stubs.items) |stub| {
         positions.items[stub.id] = @intCast(out.items.len);
-        try emitCopies(mem, &out, stub.copies);
+        try emitParallel(mem, arena, &out, stub.copies);
         try out.append(mem, .{ .jump = .{ .target = @intCast(stub.to) } });
     }
 
@@ -391,33 +477,84 @@ fn stubOrBlock(stubs: anytype, from: u64, to: u64) Target {
     return @intCast(to);
 }
 
-fn emitCopies(mem: std.mem.Allocator, out: *std.ArrayList(LirInsn), copies: []const RegCopy) !void {
-    for (copies) |c| {
-        try out.append(mem, .{ .mov = .{ .dst = c.destination, .src = c.source } });
+/// One move of a parallel copy, with endpoints that may be registers or slots.
+const Move = struct {
+    src: Home,
+    dst: Home,
+
+    // Returns true if it's an identity move. Same notion of "same place" that
+    // `parcopy` will use, because it is literally the ordering `parcopy` is given.
+    fn isIdentity(m: Move) bool {
+        return Home.order(m.src, m.dst) == .eq;
+    }
+};
+
+const HomeCopy = parcopy.RegisterCopy(Home);
+
+fn emitParallel(
+    mem: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    out: *std.ArrayList(LirInsn),
+    moves: []const Move,
+) !void {
+    if (moves.len == 0) return;
+
+    var parallel: std.ArrayList(HomeCopy) = .empty;
+    defer parallel.deinit(arena);
+    for (moves) |m| {
+        try parallel.append(arena, .{ .source = m.src, .destination = m.dst });
+    }
+
+    const spare: Home = .{ .reg = parcopy_spare };
+    for (try parcopy.sequentializeRegister(Home, arena, parallel.items, spare)) |c| {
+        try emitMove(mem, out, c.source, c.destination);
     }
 }
 
-/// The parallel copy implied by `s`'s phis on the edge from predecessor
-/// `pi`, with identity copies dropped and the rest sequentialized so they
-/// can run one at a time. Empty when every copy was an identity, which is
-/// what keeps a no-op edge from earning a stub.
+/// One already-sequentialized move, as whichever of the four instructions its two
+/// endpoints call for.
+fn emitMove(mem: std.mem.Allocator, out: *std.ArrayList(LirInsn), src: Home, dst: Home) !void {
+    switch (dst) {
+        .reg => |d| switch (src) {
+            .reg => |s| try out.append(mem, .{ .mov = .{ .dst = d, .src = s } }),
+            .slot => |s| try out.append(mem, .{ .load = .{ .dst = d, .slot = s } }),
+        },
+        .slot => |d| switch (src) {
+            .reg => |s| try out.append(mem, .{ .store = .{ .slot = d, .src = s } }),
+            // Memory to memory has to touch a register on the way, and `reload_a`
+            // is free here for the same reason it is free at an instruction: no
+            // reload outlives the thing that asked for it, and a parallel copy is
+            // never emitted between a reload and its reader.
+            .slot => |s| {
+                try out.append(mem, .{ .load = .{ .dst = reload_a, .slot = s } });
+                try out.append(mem, .{ .store = .{ .slot = d, .src = reload_a } });
+            },
+        },
+    }
+}
+
+/// The parallel copy implied by `s`'s phis on the edge from predecessor `pi`, with
+/// identity moves dropped. Empty when every move was an identity, which is what
+/// keeps a no-op edge from earning a stub.
 fn edgeCopies(
     arena: std.mem.Allocator,
-    intervals: []Interval,
+    layout: Layout,
     s: *BasicBlock,
     pi: usize,
-) ![]RegCopy {
-    var parallel: std.ArrayList(RegCopy) = .empty;
-    defer parallel.deinit(arena);
+) ![]Move {
+    var parallel: std.ArrayList(Move) = .empty;
+    errdefer parallel.deinit(arena);
 
     var phis = s.phiIter();
     while (phis.next()) |phi| {
         if (phi.alias != null) continue;
-        const dst = regOf(intervals, phi);
-        const src = regOf(intervals, phi.data.phi.params.items[pi]);
-        try parallel.append(arena, .{ .source = src, .destination = dst });
+        const move: Move = .{
+            .src = layout.homeOf(phi.data.phi.params.items[pi]),
+            .dst = layout.homeOf(phi),
+        };
+        if (!move.isIdentity()) try parallel.append(arena, move);
     }
-    return sequentialize(arena, parallel.items);
+    return parallel.toOwnedSlice(arena);
 }
 
 // Ensure getparams are in the prologue
@@ -440,9 +577,9 @@ fn verifyParamPrologue(func: *Function) !void {
     }
 }
 
-fn entryCopies(arena: std.mem.Allocator, intervals: []Interval, entry: *BasicBlock) ![]RegCopy {
-    var parallel: std.ArrayList(RegCopy) = .empty;
-    defer parallel.deinit(arena);
+fn entryCopies(arena: std.mem.Allocator, layout: Layout, entry: *BasicBlock) ![]Move {
+    var parallel: std.ArrayList(Move) = .empty;
+    errdefer parallel.deinit(arena);
 
     var it = entry.instructionIter(.{});
     while (it.next()) |insn| {
@@ -455,34 +592,13 @@ fn entryCopies(arena: std.mem.Allocator, intervals: []Interval, entry: *BasicBlo
             else => break,
         };
         if (x.index >= max_args) return error.TooManyArguments;
-        try parallel.append(arena, .{
-            .source = arg(@intCast(x.index)),
-            .destination = regOf(intervals, insn),
-        });
+        const move: Move = .{
+            .src = .{ .reg = arg(@intCast(x.index)) },
+            .dst = layout.homeOf(insn),
+        };
+        if (!move.isIdentity()) try parallel.append(arena, move);
     }
-    return sequentialize(arena, parallel.items);
-}
-
-fn sequentialize(arena: std.mem.Allocator, parallel: []const RegCopy) ![]RegCopy {
-    var real: std.ArrayList(RegCopy) = .empty;
-    defer real.deinit(arena);
-
-    // Remove identity copies
-    for (parallel) |copy| {
-        if (copy.source != copy.destination) try real.append(arena, copy);
-    }
-    if (real.items.len == 0) return &.{};
-
-    return parcopy.sequentializeRegister(Reg, arena, real.items, parcopy_spare);
-}
-
-/// The register holding `insn`'s value. A plain lookup: `resolveSSA`'s precondition
-/// has already established that every assignment is a `Reg` below `num_regs`.
-fn regOf(intervals: []Interval, insn: *Insn) Reg {
-    const iv = intervals[insn.resolve().id];
-    // Reloading a spilled operand needs a scratch register outside the
-    // allocatable set (docs/register-model.md §3), and nothing emits those yet.
-    return @intCast(iv.assigned.?);
+    return parallel.toOwnedSlice(arena);
 }
 
 /// The call sequence: save what spans the call, move the receiver and arguments
@@ -491,7 +607,7 @@ fn emitCall(
     mem: std.mem.Allocator,
     arena: std.mem.Allocator,
     out: *std.ArrayList(LirInsn),
-    intervals: []Interval,
+    layout: Layout,
     insn: *Insn,
     call: @FieldType(ir.Instruction, "call"),
 ) !void {
@@ -500,34 +616,27 @@ fn emitCall(
     const argc = call.params.items.len + 1; // +1 for the receiver
     if (argc > max_args) return error.TooManyArguments;
 
-    const saved = try survivors(arena, intervals, pos);
+    const saved = try survivors(arena, layout.intervals, pos);
     try emitPushRun(mem, out, saved);
 
-    // Read every operand register *before* emitting any copy: they are all
-    // sources of one parallel copy, so an argument still in an argument register
-    // reads as its original home.
-    var parallel: std.ArrayList(RegCopy) = .empty;
+    // Read every operand's home *before* emitting any copy: they are all sources
+    // of one parallel copy, so an argument still in an argument register reads as
+    // its original home. A spilled one needs no scratch — `emitParallel` loads it
+    // straight into the argument register it is wanted in, which is why a call can
+    // have more spilled operands than there are reload registers.
+    var parallel: std.ArrayList(Move) = .empty;
     defer parallel.deinit(arena);
-    try parallel.append(arena, .{
-        .source = regOf(intervals, call.recv),
-        .destination = arg(0),
-    });
+    try appendMove(arena, &parallel, layout.homeOf(call.recv), .{ .reg = arg(0) });
     for (call.params.items, 0..) |param, i| {
-        try parallel.append(arena, .{
-            .source = regOf(intervals, param),
-            .destination = arg(@intCast(i + 1)),
-        });
+        try appendMove(arena, &parallel, layout.homeOf(param), .{ .reg = arg(@intCast(i + 1)) });
     }
     // The block rides the same parallel copy into its staging register: its
     // allocated register may be an `arg(..)` the copies above overwrite, and
     // one copy with all the sources read up front is what makes that safe.
     if (call.block) |blk| {
-        try parallel.append(arena, .{
-            .source = regOf(intervals, blk),
-            .destination = blk_transfer,
-        });
+        try appendMove(arena, &parallel, layout.homeOf(blk), .{ .reg = blk_transfer });
     }
-    try emitCopies(mem, out, try sequentialize(arena, parallel.items));
+    try emitParallel(mem, arena, out, parallel.items);
 
     try out.append(mem, .{ .call = .{
         .name = call.name,
@@ -535,7 +644,14 @@ fn emitCall(
         .has_block = call.block != null,
     } });
 
-    try emitResultTail(mem, out, intervals, insn, saved);
+    try emitResultTail(mem, out, layout, insn, saved);
+}
+
+/// Append a move unless it is a no-op. `parcopy` rejects a copy from a register to
+/// itself, and a slot-to-slot no-op would emit a pointless load/store pair.
+fn appendMove(arena: std.mem.Allocator, list: *std.ArrayList(Move), src: Home, dst: Home) !void {
+    const move: Move = .{ .src = src, .dst = dst };
+    if (!move.isIdentity()) try list.append(arena, move);
 }
 
 /// The class body is entered like a callee, so the site is bracketed like a call
@@ -544,33 +660,44 @@ fn emitDefineClass(
     mem: std.mem.Allocator,
     arena: std.mem.Allocator,
     out: *std.ArrayList(LirInsn),
-    intervals: []Interval,
+    site: *Site,
     insn: *Insn,
     dc: @FieldType(ir.Instruction, "define_class"),
 ) !void {
     const pos = insn.resolve().id;
 
-    const saved = try survivors(arena, intervals, pos);
+    // Reloads before the push run, not after: the run saves allocatable registers
+    // only, so nothing it pushes can be a scratch, and nothing between the loads
+    // and the instruction touches one. All three operands can be spilled at once,
+    // which is what fixes the size of `reload_regs`.
+    const cbase = try site.read(dc.cbase);
+    const cref = try site.read(dc.cref);
+    const super = try site.read(dc.superclass);
+
+    const saved = try survivors(arena, site.layout.intervals, pos);
     try emitPushRun(mem, out, saved);
 
     try out.append(mem, .{ .define_class = .{
-        .cbase = regOf(intervals, dc.cbase),
-        .cref = regOf(intervals, dc.cref),
-        .super = regOf(intervals, dc.superclass),
+        .cbase = cbase,
+        .cref = cref,
+        .super = super,
         .name = dc.name,
         .func = dc.func,
     } });
 
-    try emitResultTail(mem, out, intervals, insn, saved);
+    // Not `site.write`: the result arrives in `ret` after the body returns rather
+    // than being written by the instruction, so `emitResultTail` owns getting it
+    // home and `site.flush` must find nothing pending.
+    try emitResultTail(mem, out, site.layout, insn, saved);
 }
 
 /// A block invocation is bracketed like a call site: survivors saved, result
-/// rescued from `ret`. 
+/// rescued from `ret`.
 fn emitInvokeBlock(
     mem: std.mem.Allocator,
     arena: std.mem.Allocator,
     out: *std.ArrayList(LirInsn),
-    intervals: []Interval,
+    layout: Layout,
     insn: *Insn,
     ib: @FieldType(ir.Instruction, "invokeblock"),
 ) !void {
@@ -579,53 +706,57 @@ fn emitInvokeBlock(
     const argc = ib.params.items.len + 1; // +1 for the self slot
     if (argc > max_args) return error.TooManyArguments;
 
-    const saved = try survivors(arena, intervals, pos);
+    const saved = try survivors(arena, layout.intervals, pos);
     try emitPushRun(mem, out, saved);
 
-    var parallel: std.ArrayList(RegCopy) = .empty;
+    var parallel: std.ArrayList(Move) = .empty;
     defer parallel.deinit(arena);
     for (ib.params.items, 0..) |param, i| {
-        try parallel.append(arena, .{
-            .source = regOf(intervals, param),
-            .destination = arg(@intCast(i + 1)),
-        });
+        try appendMove(arena, &parallel, layout.homeOf(param), .{ .reg = arg(@intCast(i + 1)) });
     }
-    try parallel.append(arena, .{
-        .source = regOf(intervals, ib.block),
-        .destination = blk_transfer,
-    });
-    try emitCopies(mem, out, try sequentialize(arena, parallel.items));
+    try appendMove(arena, &parallel, layout.homeOf(ib.block), .{ .reg = blk_transfer });
+    try emitParallel(mem, arena, out, parallel.items);
 
     try out.append(mem, .{ .invoke_block = .{ .argc = @intCast(argc) } });
 
-    try emitResultTail(mem, out, intervals, insn, saved);
+    try emitResultTail(mem, out, layout, insn, saved);
 }
 
 /// Restore the survivors and move the result out of `ret`.
 fn emitResultTail(
     mem: std.mem.Allocator,
     out: *std.ArrayList(LirInsn),
-    intervals: []Interval,
+    layout: Layout,
     insn: *Insn,
     saved: []const Reg,
 ) !void {
     const pos = insn.resolve().id;
 
-    if (!resultLive(intervals, pos)) {
+    if (!resultLive(layout.intervals, pos)) {
         // Nothing reads the result, so there is nothing to rescue from `ret`
         // before the pops overwrite it.
         try emitPopRun(mem, out, saved);
         return;
     }
 
-    const dst = regOf(intervals, insn);
-    if (saved.len == 0) {
-        if (dst != ret) try out.append(mem, .{ .mov = .{ .dst = dst, .src = ret } });
-        return;
+    switch (layout.homeOf(insn)) {
+        .reg => |dst| {
+            if (saved.len == 0) {
+                if (dst != ret) try out.append(mem, .{ .mov = .{ .dst = dst, .src = ret } });
+                return;
+            }
+            try out.append(mem, .{ .mov = .{ .dst = ret_scratch, .src = ret } });
+            try emitPopRun(mem, out, saved);
+            try out.append(mem, .{ .mov = .{ .dst = dst, .src = ret_scratch } });
+        },
+        // A spilled result needs no `ret_scratch` and no ordering care: the store
+        // goes before the pops, and a pop run writes registers only, so nothing it
+        // does can disturb a value already in memory.
+        .slot => |slot| {
+            try out.append(mem, .{ .store = .{ .slot = slot, .src = ret } });
+            try emitPopRun(mem, out, saved);
+        },
     }
-    try out.append(mem, .{ .mov = .{ .dst = ret_scratch, .src = ret } });
-    try emitPopRun(mem, out, saved);
-    try out.append(mem, .{ .mov = .{ .dst = dst, .src = ret_scratch } });
 }
 
 fn emitPushRun(mem: std.mem.Allocator, out: *std.ArrayList(LirInsn), regs: []const Reg) !void {
@@ -717,6 +848,9 @@ fn fixnum(val: u64) !Value {
 ///   a real machine, not an error.
 /// - A `pop2` that does not undo its `push2`. Same failure as the frame, one level
 ///   down: pop the wrong register and a live value is silently replaced by another.
+/// - A `load` or `store` outside the slots the frame reserved. `base + slot` is not
+///   bounds-checked by the VM, so an off-by-one in the env bias reads or writes
+///   another frame's memory — silently, and only sometimes.
 fn verify(insns: []const LirInsn) !void {
     var slots: ?Slot = null;
 
@@ -743,6 +877,15 @@ fn verify(insns: []const LirInsn) !void {
                 if (slots) |s| {
                     if (s != f.slots) return error.FrameSizeMismatch;
                 } else slots = f.slots;
+            },
+            // The entry block's `frame_setup` is the first instruction emitted, so
+            // a slot reference with no frame yet is a lowering that reordered
+            // blocks rather than a frame this check cannot see.
+            .load => |x| {
+                if (x.slot >= (slots orelse return error.SlotBeforeFrame)) return error.SlotOutOfFrame;
+            },
+            .store => |x| {
+                if (x.slot >= (slots orelse return error.SlotBeforeFrame)) return error.SlotOutOfFrame;
             },
             .push2 => |x| {
                 if (depth + 2 > stack.len) return error.PushStackOverflow;
@@ -1032,8 +1175,10 @@ fn writeReg(reg: Reg, w: *std.Io.Writer) !void {
     return switch (reg) {
         reload_a => w.print("reload_a", .{}),
         reload_b => w.print("reload_b", .{}),
+        reload_c => w.print("reload_c", .{}),
         parcopy_spare => w.print("parcopy_spare", .{}),
         ret_scratch => w.print("ret_scratch", .{}),
+        blk_transfer => w.print("blk_transfer", .{}),
         else => w.print("r{d}", .{reg}),
     };
 }
@@ -1525,9 +1670,10 @@ test "entryCopies moves a parameter that did not get its argument register" {
 
     // One copy, from `arg(3)` and not from `arg(0)`: a lowering that read the argument
     // registers in definition order rather than by index would move `self` here.
-    const copies = try entryCopies(cfg.arena.allocator(), intervals, cfg.head);
-    try std.testing.expectEqualSlices(RegCopy, &.{
-        .{ .source = arg(3), .destination = 0 },
+    const layout: Layout = .{ .intervals = intervals, .env_base = cfg.env_size };
+    const copies = try entryCopies(cfg.arena.allocator(), layout, cfg.head);
+    try std.testing.expectEqualSlices(Move, &.{
+        .{ .src = .{ .reg = arg(3) }, .dst = .{ .reg = 0 } },
     }, copies);
 }
 
@@ -1681,7 +1827,7 @@ test "dump renders scratch registers, register sets, and branch targets" {
 
     // The scratch registers print by name. Without this they come out as `r10`,
     // which reads as an ordinary allocatable register and hides the one fact the
-    // reader needs — that the spare is outside the file (docs/register-model.md §3).
+    // reader needs — that the spare is outside the allocatable register file.
     try std.testing.expect(std.mem.indexOf(u8, text, "mov      parcopy_spare, r1") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "mov      ret_scratch, r0") != null);
 
@@ -1704,4 +1850,348 @@ test "dump renders scratch registers, register sets, and branch targets" {
     try ew.splatByteAll(' ', digits(insns.len) - digits(target) + 2);
     try ew.print("{d}   ", .{target});
     try std.testing.expect(std.mem.indexOf(u8, text, ew.buffered()) != null);
+}
+
+/// The slot each `store` writes and each `load` reads, in emission order, tagged
+/// with which it was. Enough for the ordering questions the spill tests ask and
+/// nothing more.
+const SlotUse = struct { slot: Slot, kind: enum { load, store }, at: usize };
+
+fn slotUses(mem: std.mem.Allocator, insns: []const LirInsn) ![]SlotUse {
+    var uses: std.ArrayList(SlotUse) = .empty;
+    errdefer uses.deinit(mem);
+    for (insns, 0..) |insn, i| {
+        switch (insn) {
+            .load => |x| try uses.append(mem, .{ .slot = x.slot, .kind = .load, .at = i }),
+            .store => |x| try uses.append(mem, .{ .slot = x.slot, .kind = .store, .at = i }),
+            else => {},
+        }
+    }
+    return uses.toOwnedSlice(mem);
+}
+
+test "a spilled value is stored where it is defined and reloaded where it is read" {
+    const allocator = std.testing.allocator;
+
+    const globals = try Globals.init(allocator);
+    defer globals.deinit(allocator);
+
+    // Straight-line and phi-free, which is what makes "one store per slot" a
+    // meaningful assertion: with no interval splitting an SSA value is defined
+    // once, so a second store to the same slot is either a def-store emitted twice
+    // or two intervals handed the same slot.
+    const cfg = try function_mod.compileScope(allocator, globals,
+        \\ a = 1
+        \\ b = 2
+        \\ c = a + b
+        \\ puts a
+        \\ puts b
+        \\ puts c
+    );
+    defer cfg.deinit();
+
+    const insns = try compileWithRegs(allocator, cfg, 2);
+    defer allocator.free(insns);
+
+    const uses = try slotUses(allocator, insns);
+    defer allocator.free(uses);
+
+    // The fixture has to actually spill, or everything below passes vacuously.
+    try std.testing.expect(uses.len > 0);
+
+    var stores: usize = 0;
+    for (uses) |u| {
+        if (u.kind != .store) continue;
+        stores += 1;
+        for (uses) |other| {
+            if (other.slot != u.slot or other.at == u.at) continue;
+            // A second store to this slot.
+            try std.testing.expect(other.kind == .load);
+            // And every read of it comes after the write. The reverse is a value
+            // read out of a slot nothing has filled yet, which reads back as
+            // `qundef` and fails somewhere else entirely.
+            try std.testing.expect(other.at > u.at);
+        }
+    }
+    try std.testing.expect(stores > 0);
+
+    // Every load is of a slot something stored: a load with no store is the same
+    // bug seen from the other end, and the loop above cannot see it.
+    for (uses) |u| {
+        if (u.kind != .load) continue;
+        var found = false;
+        for (uses) |other| {
+            if (other.kind == .store and other.slot == u.slot) found = true;
+        }
+        try std.testing.expect(found);
+    }
+}
+
+test "a spilled call result reaches its slot before the restores overwrite ret" {
+    const allocator = std.testing.allocator;
+
+    const globals = try Globals.init(allocator);
+    defer globals.deinit(allocator);
+
+    // `d` is defined by a call, spans two later calls, and at two registers it
+    // spills — so its call site has both a live survivor set and a result that has
+    // to go to memory. `ret` is `arg(0)` is register 0, so the pops are restoring
+    // over the very register the result came back in.
+    const cfg = try function_mod.compileScope(allocator, globals,
+        \\ a = 1
+        \\ b = 2
+        \\ c = a + b
+        \\ d = c + a
+        \\ e = d + b
+        \\ puts a
+        \\ puts b
+        \\ puts c
+        \\ puts d
+        \\ e + c
+    );
+    defer cfg.deinit();
+
+    const insns = try compileWithRegs(allocator, cfg, 2);
+    defer allocator.free(insns);
+
+    // A result store is a `store` from `ret` immediately after a `call`. Anchored
+    // on the pattern rather than an index, so a different allocation does not turn
+    // this into a failure about instruction numbering.
+    var checked: usize = 0;
+    for (insns, 0..) |insn, i| {
+        if (insn != .call or i + 1 == insns.len) continue;
+        const next = insns[i + 1];
+        if (next != .store or next.store.src != ret) continue;
+        checked += 1;
+        // No `mov` out of `ret` first: a memory destination needs no rescue into
+        // `ret_scratch`, because a pop run writes registers only.
+        try std.testing.expect(insns[i + 1] == .store);
+    }
+    try std.testing.expect(checked > 0);
+
+    // And at least one of those sites really is followed by a restore, which is
+    // the ordering the test is named for. Without it the store could be after the
+    // pops and nothing above would notice.
+    var with_pops: usize = 0;
+    for (insns, 0..) |insn, i| {
+        if (insn != .call or i + 2 >= insns.len) continue;
+        if (insns[i + 1] != .store or insns[i + 1].store.src != ret) continue;
+        if (insns[i + 2] == .pop2) with_pops += 1;
+    }
+    try std.testing.expectEqual(1, with_pops);
+}
+
+test "spill slots start above the env area" {
+    const allocator = std.testing.allocator;
+
+    const globals = try Globals.init(allocator);
+    defer globals.deinit(allocator);
+
+    // A literal block, which is what gives the frame an env area at all: the
+    // compiler stores every local into it around the call so the block body can
+    // reach them. Two locals, so `env_size` is 2 and a spill landing on slot 0 or 1
+    // would silently corrupt one of them rather than fail.
+    const cfg = try function_mod.compileScope(allocator, globals,
+        \\ def twice
+        \\   yield
+        \\   yield
+        \\ end
+        \\ sum = 0
+        \\ acc = 5
+        \\ twice { sum = sum + 1 }
+        \\ sum + acc
+    );
+    defer cfg.deinit();
+
+    try std.testing.expect(cfg.env_size > 0);
+
+    const insns = try compileWithRegs(allocator, cfg, 2);
+    defer allocator.free(insns);
+
+    const uses = try slotUses(allocator, insns);
+    defer allocator.free(uses);
+    try std.testing.expect(uses.len > 0);
+
+    var top: Slot = 0;
+    for (uses) |u| {
+        // The bias `Layout.env_base` applies. Off by one and this is the local the
+        // block reads through `ep`.
+        try std.testing.expect(u.slot >= cfg.env_size);
+        top = @max(top, u.slot + 1);
+    }
+
+    // The frame is exactly the env area plus the spills, with nothing over-reserved
+    // and — more to the point — nothing under-reserved. `verify` already rejects a
+    // slot past the frame, so this pins the other direction.
+    try std.testing.expectEqual(top, insns[0].frame_setup.slots);
+
+    // The env area is still addressed the other way, through `get_ep` and an
+    // offset, and those offsets are *not* biased: they index the env from its own
+    // base. One layout, two addressings, and the bias belongs to exactly one.
+    for (insns) |insn| {
+        switch (insn) {
+            .getlocal => |x| try std.testing.expect(x.offset < cfg.env_size),
+            .setlocal => |x| try std.testing.expect(x.offset < cfg.env_size),
+            else => {},
+        }
+    }
+}
+
+test "a spilled call argument is reloaded straight into its argument register" {
+    const allocator = std.testing.allocator;
+
+    const globals = try Globals.init(allocator);
+    defer globals.deinit(allocator);
+
+    // The widest call prizm emits — receiver plus three arguments — compiled with a
+    // single allocatable register, so all but one of those operands is in memory at
+    // the call.
+    const cfg = try function_mod.compileScope(allocator, globals,
+        \\ def three a, b, c
+        \\   a + b + c
+        \\ end
+        \\ x = 1
+        \\ y = 2
+        \\ z = 3
+        \\ three x, y, z
+    );
+    defer cfg.deinit();
+
+    const insns = try compileWithRegs(allocator, cfg, 1);
+    defer allocator.free(insns);
+
+    var call_at: ?usize = null;
+    for (insns, 0..) |insn, i| {
+        if (insn == .call and insn.call.argc == max_args) call_at = i;
+    }
+    const c = call_at orelse return error.NoWideCall;
+
+    // Walk back over the run that stages the operands. Every one of them arrives in
+    // the argument register it is wanted in, whether it came from a register (`mov`)
+    // or from a slot (`load`) — no scratch in between. That is what keeps a call
+    // site's operand count independent of `reload_regs.len`: three is already every
+    // reload register there is, and a spilled receiver would be a fourth.
+    var staged: usize = 0;
+    var loads: usize = 0;
+    var i = c;
+    while (i > 0) {
+        i -= 1;
+        const dst = switch (insns[i]) {
+            .load => |x| blk: {
+                loads += 1;
+                break :blk x.dst;
+            },
+            .mov => |x| x.dst,
+            else => break,
+        };
+        staged += 1;
+        try std.testing.expect(dst < max_args);
+    }
+    try std.testing.expectEqual(max_args, staged);
+    // And most of them really did come from memory, or the loop above proved
+    // nothing about spilled arguments.
+    try std.testing.expectEqual(reload_regs.len, loads);
+}
+
+test "Site hands out one scratch per distinct spilled operand and runs out loudly" {
+    const allocator = std.testing.allocator;
+
+    // Hand-built, because the widest instruction prizm emits reads three registers
+    // and getting a Ruby fixture to spill all three at once is a matter of luck
+    // with the allocator. The claim under test is about `Site`, so `Site` is what
+    // it tests: three distinct spilled operands get three distinct scratches, a
+    // repeat of one of them reuses its load, and a fourth is an error rather than
+    // a silently clobbered reload.
+    var intervals: [5]Interval = undefined;
+    for (&intervals, 0..) |*iv, i| iv.* = Interval.empty(i);
+    defer for (&intervals) |*iv| iv.deinit(allocator);
+
+    var insns: [5]Insn = undefined;
+    for (&insns, 0..) |*insn, i| {
+        insn.* = .{ .node = .{}, .id = i, .data = .{ .loadnil = .{} } };
+        try intervals[i].addRange(allocator, i, i + 1);
+        intervals[i].setSpillSlot(i);
+    }
+    // One of them is in a register, so `read` is seen returning it untouched.
+    intervals[4].spill_slot = null;
+    intervals[4].assigned = 5;
+
+    var out: std.ArrayList(LirInsn) = .empty;
+    defer out.deinit(allocator);
+
+    var site: Site = .{
+        .mem = allocator,
+        .out = &out,
+        .layout = .{ .intervals = &intervals, .env_base = 10 },
+    };
+
+    try std.testing.expectEqual(reload_a, try site.read(&insns[0]));
+    try std.testing.expectEqual(reload_b, try site.read(&insns[1]));
+    try std.testing.expectEqual(reload_c, try site.read(&insns[2]));
+    // `acc * acc`: one load, two reads, and no scratch burned on the second.
+    try std.testing.expectEqual(reload_b, try site.read(&insns[1]));
+    // Already in a register, so nothing is emitted and nothing is consumed.
+    try std.testing.expectEqual(5, try site.read(&insns[4]));
+    try std.testing.expectError(error.OutOfReloadRegisters, site.read(&insns[3]));
+
+    // Three loads, each from its interval's slot biased past the env area.
+    try std.testing.expectEqualSlices(LirInsn, &.{
+        .{ .load = .{ .dst = reload_a, .slot = 10 } },
+        .{ .load = .{ .dst = reload_b, .slot = 11 } },
+        .{ .load = .{ .dst = reload_c, .slot = 12 } },
+    }, out.items);
+}
+
+test "a parallel copy that swaps a register with a slot goes through the spare" {
+    const allocator = std.testing.allocator;
+
+    const globals = try Globals.init(allocator);
+    defer globals.deinit(allocator);
+
+    // Two locals trading places around a back edge. At three registers one of the
+    // two phis is spilled and the other is not, so the back edge's parallel copy is
+    // `slot <- reg` and `reg <- slot` over the *same* slot: a swap with one end in
+    // memory.
+    //
+    // This is the case that makes a mixed parallel copy one permutation rather than
+    // two orderable halves. Store-then-load with no spare reads back what it just
+    // wrote and leaves both locals holding the same value, which is a wrong answer
+    // and not a crash.
+    const cfg = try function_mod.compileScope(allocator, globals,
+        \\ x = 1
+        \\ y = 2
+        \\ n = 5
+        \\ while n > 0
+        \\   t = x
+        \\   x = y
+        \\   y = t
+        \\   n = n - 1
+        \\ end
+        \\ x * 10 + y
+    );
+    defer cfg.deinit();
+
+    const insns = try compileWithRegs(allocator, cfg, 3);
+    defer allocator.free(insns);
+
+    // The swap, wherever the allocator put it: a slot whose old value is read out
+    // before its new value lands, with `parcopy_spare` holding one of the two ends.
+    // Which end depends on where the sequentializer chose to cut the cycle, and both
+    // cuts are correct, so the test accepts either.
+    var found = false;
+    for (insns, 0..) |insn, i| {
+        const store = switch (insn) {
+            .store => |x| x,
+            else => continue,
+        };
+        for (insns[0..i]) |earlier| {
+            const load = switch (earlier) {
+                .load => |x| x,
+                else => continue,
+            };
+            if (load.slot != store.slot) continue;
+            if (load.dst == parcopy_spare or store.src == parcopy_spare) found = true;
+        }
+    }
+    try std.testing.expect(found);
 }
