@@ -127,8 +127,10 @@ pub fn compile(mem: std.mem.Allocator, func: *Function) ![]LirInsn {
     }
 
     try hintCallingConvention(intervals, func);
-    try regalloc.linearScan(mem, intervals, num_regs);
-    return resolveSSA(mem, func, intervals);
+    // linearScan now returns the spill-slot count; `resolveSSA` re-derives it from
+    // the intervals via `slotCount`, so it is discarded here.
+    const stack = try regalloc.linearScan(mem, intervals, num_regs);
+    return resolveSSA(mem, func, intervals, @intCast(stack));
 }
 
 fn hintCallingConvention(intervals: []Interval, func: *Function) !void {
@@ -151,7 +153,7 @@ fn hintCallingConvention(intervals: []Interval, func: *Function) !void {
     }
 }
 
-fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval) ![]LirInsn {
+fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval, spill_slots: Slot) ![]LirInsn {
     // The lowering writes `reload_a`/`reload_b`/`parcopy_spare`/`ret_scratch`
     // without asking whether anything is in them, which is only safe because
     // nothing allocated lives at or past `num_regs`. `compile` is the sole caller
@@ -181,10 +183,9 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval) ![
     // interval yet (`regOf` asserts every interval got a register), so for now the
     // two cannot coexist. Catch it loudly if that ever changes rather than let a
     // spill quietly land on a local.
-    const spill_slots = slotCount(intervals);
     if (func.env_size > 0 and spill_slots > 0) return error.EnvSpillOverlap;
     const frame: Frame = .{
-        .slots = func.env_size + spill_slots,
+        .slots = func.env_size + @as(Slot, @intCast(spill_slots)),
         // Which registers a prologue preserves depends on the calling
         // convention, which docs/register-model.md §2 has not settled.
         .preserved = &.{},
@@ -691,14 +692,6 @@ fn resultLive(intervals: []Interval, pos: u64) bool {
     const iv = intervals[pos];
     if (iv.ranges.items.len == 0) return false;
     return !iv.endsBefore(pos + 1);
-}
-
-fn slotCount(intervals: []Interval) Slot {
-    var slots: u64 = 0;
-    for (intervals) |iv| {
-        if (iv.spill_slot) |slot| slots = @max(slots, slot + 1);
-    }
-    return @intCast(slots);
 }
 
 fn countSuccessors(b: *BasicBlock) usize {
@@ -1526,7 +1519,9 @@ test "entryCopies moves a parameter that did not get its argument register" {
         for (intervals) |*iv| iv.deinit(allocator);
         allocator.free(intervals);
     }
-    try regalloc.linearScan(allocator, intervals, num_regs);
+    const spills = try regalloc.linearScan(allocator, intervals, num_regs);
+    // This fixture fits comfortably in registers, so nothing spills.
+    try std.testing.expectEqual(0, spills);
 
     // One copy, from `arg(3)` and not from `arg(0)`: a lowering that read the argument
     // registers in definition order rather than by index would move `self` here.

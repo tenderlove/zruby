@@ -59,16 +59,14 @@ fn printOne(cfg: *Function, mem: std.mem.Allocator, num_regs: usize, w: *std.Io.
         mem.free(intervals);
     }
 
-    try regalloc.linearScan(mem, intervals, num_regs);
+    // The spill-slot count comes straight back from the scan.
+    const slots = try regalloc.linearScan(mem, intervals, num_regs);
 
-    // Registers actually touched, which is what a prologue would have to preserve,
-    // and the stack slots handed out. Both are numbers a function's metadata would
-    // carry; see docs/register-model.md.
+    // Registers actually touched, which is what a prologue would have to preserve.
+    // A number a function's metadata would carry; see docs/register-model.md.
     var width: usize = 0;
-    var slots: usize = 0;
     for (intervals) |iv| {
         if (iv.assigned) |reg| width = @max(width, reg + 1);
-        if (iv.spill_slot) |slot| slots = @max(slots, slot + 1);
     }
 
     try w.print("allocation: {d} of {d} registers used, {d} spill slot(s)\n\n", .{ width, num_regs, slots });

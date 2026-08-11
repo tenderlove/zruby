@@ -33,17 +33,9 @@ pub fn buildUnhandled(mem: std.mem.Allocator, intervals: []Interval) !UnhandledQ
 
 /// Wimmer Figure 2: the main linear scan loop.
 ///
-/// `num_regs` is an abstract count — indices `0..num_regs-1` mean nothing here, and
-/// mapping them to VM registers or machine registers is the caller's job. Two
-/// things the caller owes this function, neither checkable from inside it, are
-/// written up in `docs/register-model.md`: scratch registers must sit *outside* this
-/// range, and every register inside it must survive a call, since nothing below
-/// knows that calls clobber registers.
-///
-/// `num_regs >= intervals.len` makes spilling structurally impossible — at most
-/// every interval is live at once, so a register is always free. Useful as a
-/// debugging lever to isolate whether a bug is in allocation or in spilling.
-pub fn linearScan(mem: std.mem.Allocator, intervals: []Interval, num_regs: usize) !void {
+/// num_regs = number of allocatable regs
+/// returns the number of spill slots
+pub fn linearScan(mem: std.mem.Allocator, intervals: []Interval, num_regs: usize) !u64 {
     var unhandled = try buildUnhandled(mem, intervals);
     defer unhandled.deinit(mem);
 
@@ -179,6 +171,8 @@ pub fn linearScan(mem: std.mem.Allocator, intervals: []Interval, num_regs: usize
             try active.append(mem, current);
         }
     }
+
+    return next_spill_slot;
 }
 
 /// Wimmer Figure 4: allocation without spilling.
@@ -452,7 +446,7 @@ test "linearScan assigns a register to every interval when pressure fits" {
 
     // Three is the peak pressure: {a,acc,n} at 26, {a,n,acc_next} at 42,
     // {a,acc_next,n_next} at 46, {a,acc,n_next} at 50.
-    try linearScan(mem, intervals, 3);
+    const spills = try linearScan(mem, intervals, 3);
 
     for (intervals) |*iv| {
         if (iv.ranges.items.len == 0) {
@@ -464,7 +458,7 @@ test "linearScan assigns a register to every interval when pressure fits" {
         try testing.expect(iv.assigned != null);
         try testing.expectEqual(null, iv.spill_slot);
     }
-
+    try testing.expectEqual(0, spills);
     try expectNoConflicts(intervals);
 }
 
@@ -476,7 +470,9 @@ test "linearScan packs into the peak live count, not into num_regs" {
     // Far more registers than the fixture can use, so nothing spills and the only
     // question left is how *many* get touched. That number matters even though the
     // register count is fixed: it is how many registers a prologue has to preserve.
-    try linearScan(mem, intervals, 16);
+    const spills = try linearScan(mem, intervals, 16);
+    // Nothing spills at 16 registers, so no slots are handed out.
+    try testing.expectEqual(0, spills);
 
     var width: usize = 0;
     for (intervals) |*iv| {
@@ -496,7 +492,7 @@ test "linearScan spills the blocker whose next use is furthest away" {
     defer freeFixture(mem, intervals);
 
     // One register short of the peak, so Figure 5 has to run.
-    try linearScan(mem, intervals, 2);
+    const spills = try linearScan(mem, intervals, 2);
 
     const a = &intervals[2]; // v10 [18,52), read at 18 and 52
 
@@ -513,6 +509,8 @@ test "linearScan spills the blocker whose next use is furthest away" {
         if (iv.spill_slot != null) spilled += 1;
     }
     try testing.expectEqual(1, spilled);
+    // The returned count matches the spilled intervals found by scanning.
+    try testing.expectEqual(spilled, spills);
 
     try expectNoConflicts(intervals);
 }
@@ -531,7 +529,7 @@ test "linearScan evicts an inactive blocker that overlaps current" {
     });
     defer freeFixture(mem, intervals);
 
-    try linearScan(mem, intervals, 2);
+    const spills = try linearScan(mem, intervals, 2);
 
     const a = &intervals[0];
     const hole = &intervals[1];
@@ -546,6 +544,9 @@ test "linearScan evicts an inactive blocker that overlaps current" {
 
     // `c` gets the register that was taken away, not the one `a` is holding.
     try testing.expectEqual(1, c.assigned);
+
+    // Only the evicted blocker `hole` spills.
+    try testing.expectEqual(1, spills);
 
     try expectNoConflicts(intervals);
 }
@@ -562,7 +563,7 @@ test "linearScan spills current when every blocker is needed sooner" {
     });
     defer freeFixture(mem, intervals);
 
-    try linearScan(mem, intervals, 1);
+    const spills = try linearScan(mem, intervals, 1);
 
     const x = &intervals[0];
     const y = &intervals[1];
@@ -573,4 +574,7 @@ test "linearScan spills current when every blocker is needed sooner" {
     try testing.expectEqual(null, y.assigned);
     try testing.expectEqual(0, y.spill_slot);
     try testing.expectEqual(.handled, y.state);
+
+    // Only `y` spills.
+    try testing.expectEqual(1, spills);
 }
