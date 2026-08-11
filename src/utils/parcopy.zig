@@ -39,6 +39,10 @@ pub fn RegisterCopy(comptime T: type) type {
 /// enums compare numerically, structs compare field by field in declaration
 /// order. Used to keep cycle breaking deterministic (see `pending` below).
 fn order(comptime T: type, a: T, b: T) std.math.Order {
+    switch (@typeInfo(T)) {
+        .@"struct", .@"union", .@"enum" => if (@hasDecl(T, "order")) return T.order(a, b),
+        else => {},
+    }
     return switch (@typeInfo(T)) {
         .int, .comptime_int, .float, .comptime_float => std.math.order(a, b),
         .@"enum" => std.math.order(@intFromEnum(a), @intFromEnum(b)),
