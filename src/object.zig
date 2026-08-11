@@ -112,8 +112,6 @@ pub const RObject = struct {
     /// The Zig bootstrap hook, unrelated to `objInitialize` above despite the word.
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineMethod(rt.cObject, "class", objClass, 0);
-        // A real method entry (Kernel#block_given? is one), so redefinition
-        // shadows it; the interpreter's call arm supplies the answer.
         try rt.defineFrameSpecialMethod(rt.cObject, "block_given?", .block_given, 0);
         try rt.defineMethod(rt.cBasicObject, "initialize", objInitialize, 0);
         try rt.defineMethod(rt.cBasicObject, "==", objEqual, 1);
@@ -231,8 +229,11 @@ pub fn forEachReference(
             if (cref.class_or_self.isHeapObject()) visit(ctx, &cref.class_or_self);
             if (cref.next.isHeapObject()) visit(ctx, &cref.next);
         },
-        // All four fields: a block keeps its bytecode, lexical scope, receiver,
-        // and its creator's block alive for as long as it is itself reachable.
+        // Four of the five fields: a block keeps its bytecode, lexical scope,
+        // receiver, and its creator's block alive for as long as it is itself
+        // reachable. `ep` is deliberately absent — it is a fixnum stack offset,
+        // not a heap reference, and the frame it points into is kept alive by the
+        // value stack root scan, not by the block.
         .block => {
             const blk = v.cast(RBlock);
             if (blk.iseq.isHeapObject()) visit(ctx, &blk.iseq);

@@ -243,7 +243,12 @@ pub const IonGraph = struct {
                 for (i.params.items) |p| try out.append(a, @intCast(p.id));
             },
             .get_cbase => |g| try out.append(a, @intCast(g.cref.id)),
-            .getparam, .jump, .loadi, .loadstr, .loadnil, .loadtrue, .loadfalse, .loadcref, .loadblock => {},
+            .getlocal => |x| try out.append(a, @intCast(x.ep.id)),
+            .setlocal => |x| {
+                try out.append(a, @intCast(x.ep.id));
+                try out.append(a, @intCast(x.value.id));
+            },
+            .getparam, .get_ep, .jump, .loadi, .loadstr, .loadnil, .loadtrue, .loadfalse, .loadcref, .loadblock => {},
         }
     }
 
@@ -333,6 +338,9 @@ pub const IonGraph = struct {
             .loadcref => "cref",
             .loadblock => "block",
             .getparam => "param",
+            .get_ep => "get_ep",
+            .getlocal => "getlocal",
+            .setlocal => "setlocal",
             .get_constant => "getconst",
             .set_constant => "setconst",
             .get_cbase => "get_cbase",
@@ -433,6 +441,18 @@ pub const IonGraph = struct {
             .tst => |i| {
                 try w.print(" ", .{});
                 try writeRef(w, i.in);
+            },
+            .get_ep => |i| try w.print(" depth={d}", .{i.depth}),
+            .getlocal => |i| {
+                try w.print(" ", .{});
+                try writeRef(w, i.ep);
+                try w.print(", {d}", .{i.offset});
+            },
+            .setlocal => |i| {
+                try w.print(" ", .{});
+                try writeRef(w, i.ep);
+                try w.print(", {d}, ", .{i.offset});
+                try writeRef(w, i.value);
             },
         }
         return buf.written();

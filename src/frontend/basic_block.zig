@@ -276,7 +276,7 @@ pub const BasicBlock = struct {
 
 test "isTerminated()" {
     const alloc = std.testing.allocator;
-    const scope = try Scope.init(alloc, 0, "test", null);
+    const scope = try Scope.init(alloc, 0, "test", null, &.{});
     defer scope.deinit();
 
     const block = scope.entry_block;

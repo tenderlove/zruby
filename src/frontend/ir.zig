@@ -12,6 +12,9 @@ pub const InstructionName = enum {
     makeblock,
     invokeblock,
     getparam,
+    get_ep,
+    getlocal,
+    setlocal,
     cond,
     jump,
     leave,
@@ -120,6 +123,21 @@ pub const Instruction = union(InstructionName) {
         index: usize,
     },
 
+    get_ep: struct {
+        depth: u16,
+    },
+
+    getlocal: struct {
+        ep: *Insn,
+        offset: u16,
+    },
+
+    setlocal: struct {
+        ep: *Insn,
+        offset: u16,
+        value: *Insn,
+    },
+
     cond: struct {
         condition: *Insn,
         truthy: *BasicBlock,
@@ -189,7 +207,10 @@ pub const Instruction = union(InstructionName) {
             .get_constant => |x| .{ .head = x.cref },
             .set_constant => |x| .{ .head = x.cref, .head2 = x.value },
             .get_cbase => |x| .{ .head = x.cref },
+            .getlocal => |x| .{ .head = x.ep },
+            .setlocal => |x| .{ .head = x.ep, .head2 = x.value },
             .getparam,
+            .get_ep,
             .jump,
             .loadi,
             .loadstr,
@@ -281,8 +302,12 @@ pub const InstructionListNode = struct {
 
     pub fn isCritical(self: InstructionListNode) bool {
         return switch (self.data) {
-            .call, .define_method, .define_class, .invokeblock, .jump, .cond, .leave, .get_constant, .set_constant => true,
-            .loadi, .loadstr, .loadnil, .loadtrue, .loadfalse, .loadcref, .loadblock, .get_cbase, .getparam, .phi, .tst, .makeblock => false,
+            // `setlocal` writes a slot the block (or a later reload) reads, so it
+            // must survive DCE even when its stored value looks otherwise dead.
+            // `getlocal` is an ordinary load and `get_ep` a pure address calc:
+            // kept only if used, which is what lets an unused reload fold away.
+            .call, .define_method, .define_class, .invokeblock, .jump, .cond, .leave, .get_constant, .set_constant, .setlocal => true,
+            .loadi, .loadstr, .loadnil, .loadtrue, .loadfalse, .loadcref, .loadblock, .get_cbase, .getparam, .get_ep, .getlocal, .phi, .tst, .makeblock => false,
         };
     }
 };

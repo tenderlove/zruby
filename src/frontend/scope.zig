@@ -36,6 +36,9 @@ pub const Scope = struct {
     loop_var_seq: u32 = 0,
     id: u32,
     name: []const u8,
+    /// This scope's Ruby locals, in the order Prism lists them
+    locals: []const []const u8 = &.{},
+    has_blocks: bool = false,
     parent: ?*Scope,
     allocator: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
@@ -205,8 +208,13 @@ pub const Scope = struct {
                         x.block = x.block.resolve();
                         for (x.params.items) |*p| p.* = p.*.resolve();
                     },
+                    .getlocal => |*x| x.ep = x.ep.resolve(),
+                    .setlocal => |*x| {
+                        x.ep = x.ep.resolve();
+                        x.value = x.value.resolve();
+                    },
                     // No instruction-typed operands.
-                    .getparam, .jump, .loadi, .loadstr, .loadnil, .loadtrue, .loadfalse, .loadcref, .loadblock => {},
+                    .getparam, .get_ep, .jump, .loadi, .loadstr, .loadnil, .loadtrue, .loadfalse, .loadcref, .loadblock => {},
                 }
             }
         }
@@ -255,6 +263,7 @@ pub const Scope = struct {
             arena_out,
             self.entry_block,
             try self.children.toOwnedSlice(self.allocator),
+            self.envSize(),
         );
 
         self.deinit();
@@ -292,6 +301,7 @@ pub const Scope = struct {
     }
 
     pub fn pushMakeBlock(self: *Scope, self_op: *Insn, cref: *Insn, block: *Insn, func: *Function, arity: u8) !*Insn {
+        self.has_blocks = true;
         try self.children.append(self.allocator, func);
         return try self.pushInsn(.{ .makeblock = .{
             .self = self_op,
@@ -326,6 +336,45 @@ pub const Scope = struct {
 
     pub fn pushGetParam(self: *Scope, index: usize) !*Insn {
         return try self.pushInsn(.{ .getparam = .{ .index = index } });
+    }
+
+    pub fn pushGetEp(self: *Scope, depth: u16) !*Insn {
+        return try self.pushInsn(.{ .get_ep = .{ .depth = depth } });
+    }
+
+    pub fn pushGetLocal(self: *Scope, ep: *Insn, offset: u16) !*Insn {
+        return try self.pushInsn(.{ .getlocal = .{ .ep = ep, .offset = offset } });
+    }
+
+    pub fn pushSetLocal(self: *Scope, ep: *Insn, offset: u16, value: *Insn) !void {
+        _ = try self.pushInsn(.{ .setlocal = .{ .ep = ep, .offset = offset, .value = value } });
+    }
+
+    pub fn envSize(self: *Scope) u16 {
+        return if (self.has_blocks) @intCast(self.locals.len) else 0;
+    }
+
+    /// This local's env-slot index, or null if it is not in this scope's table.
+    pub fn localIndex(self: *Scope, name: []const u8) ?u16 {
+        for (self.locals, 0..) |l, i| {
+            if (std.mem.eql(u8, l, name)) return @intCast(i);
+        }
+        return null;
+    }
+
+    /// The env-slot index of `name` in the scope `depth` levels out, or null if
+    /// the chain is too short or the name is absent there.
+    pub fn localIndexAtDepth(self: *Scope, name: []const u8, depth: u16) ?u16 {
+        var s: *Scope = self;
+        var d: u16 = depth;
+        while (d > 0) : (d -= 1) {
+            s = s.parent orelse return null;
+        }
+        return s.localIndex(name);
+    }
+
+    pub fn hasDef(self: *Scope, name: []const u8) bool {
+        return self.currentDef.getPtr(name) != null;
     }
 
     pub fn pushJump(self: *Scope, target: *BasicBlock) !void {
@@ -455,7 +504,7 @@ pub const Scope = struct {
         return node;
     }
 
-    pub fn init(alloc: std.mem.Allocator, id: u32, name: []const u8, parent: ?*Scope) !*Scope {
+    pub fn init(alloc: std.mem.Allocator, id: u32, name: []const u8, parent: ?*Scope, locals: []const []const u8) !*Scope {
         const scope = try alloc.create(Scope);
 
         const entry_block = try BasicBlock.initBlock(alloc, 0, true);
@@ -471,6 +520,8 @@ pub const Scope = struct {
             .current_block = entry_block,
             .arena = std.heap.ArenaAllocator.init(alloc),
         };
+
+        scope.locals = try scope.arena.allocator().dupe([]const u8, locals);
 
         // Invariant: `self.blocks` owns every block including the entry.
         // `Scope.deinit` frees each block from this list.
@@ -514,7 +565,7 @@ pub const Scope = struct {
 test "instructions are numbered at push time" {
     const alloc = std.testing.allocator;
 
-    const scope = try Scope.init(alloc, 0, "test", null);
+    const scope = try Scope.init(alloc, 0, "test", null, &.{});
     defer scope.deinit();
 
     const a = try scope.pushLoadi(123);

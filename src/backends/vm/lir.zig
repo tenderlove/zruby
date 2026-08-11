@@ -103,6 +103,16 @@ pub const LirInsn = union(enum) {
     /// folding it in: one function can return from several places, and an
     /// explicit teardown per return is what makes a missing one visible.
     leave: struct { src: Reg },
+
+    /// Get the ep at `depth` and write it to `dst`.
+    /// `depth == 0` is this frame's own env
+    /// base; `depth > 0` follows the block's `RBlock.ep` chain.
+    get_ep: struct { dst: Reg, depth: u16 },
+
+    /// Load/store a local at `ep[offset]`, where `ep` came from `get_ep`. See
+    /// `Function.env_size`.
+    getlocal: struct { dst: Reg, ep: Reg, offset: u16 },
+    setlocal: struct { ep: Reg, offset: u16, src: Reg },
 };
 
 /// Allocate registers for `func` and lower it to a flat LIR.
@@ -164,8 +174,17 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval) ![
     defer positions.deinit(mem);
     try positions.appendNTimes(mem, unresolved, func.blocks.len);
 
+    // The env area sits at the bottom of the spill space, slots `[0, env_size)`,
+    // so a captured local's slot is its index and a block can find it through
+    // `ep` without knowing this function's spill count. Register-allocator spills
+    // would therefore have to start at `env_size`, but nothing lowers a spilled
+    // interval yet (`regOf` asserts every interval got a register), so for now the
+    // two cannot coexist. Catch it loudly if that ever changes rather than let a
+    // spill quietly land on a local.
+    const spill_slots = slotCount(intervals);
+    if (func.env_size > 0 and spill_slots > 0) return error.EnvSpillOverlap;
     const frame: Frame = .{
-        .slots = slotCount(intervals),
+        .slots = func.env_size + spill_slots,
         // Which registers a prologue preserves depends on the calling
         // convention, which docs/register-model.md §2 has not settled.
         .preserved = &.{},
@@ -298,6 +317,21 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval) ![
                 } }),
                 .invokeblock => |x| try emitInvokeBlock(mem, arena, &out, intervals, insn, x),
                 .call => |x| try emitCall(mem, arena, &out, intervals, insn, x),
+
+                .get_ep => |x| try out.append(mem, .{ .get_ep = .{
+                    .dst = regOf(intervals, insn),
+                    .depth = x.depth,
+                } }),
+                .getlocal => |x| try out.append(mem, .{ .getlocal = .{
+                    .dst = regOf(intervals, insn),
+                    .ep = regOf(intervals, x.ep),
+                    .offset = x.offset,
+                } }),
+                .setlocal => |x| try out.append(mem, .{ .setlocal = .{
+                    .ep = regOf(intervals, x.ep),
+                    .offset = x.offset,
+                    .src = regOf(intervals, x.value),
+                } }),
 
                 .leave => |x| {
                     const src = regOf(intervals, x.in);
@@ -863,6 +897,9 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
         .jump => "jump",
         .brif => "brif",
         .leave => "leave",
+        .get_ep => "get_ep",
+        .getlocal => "getlocal",
+        .setlocal => "setlocal",
     });
 
     switch (insn) {
@@ -967,6 +1004,21 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try w.print(", @{d}, @{d}", .{ x.truthy, x.falsy });
         },
         .leave => |x| try writeReg(x.src, w),
+        .get_ep => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", depth={d}", .{x.depth});
+        },
+        .getlocal => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", ", .{});
+            try writeReg(x.ep, w);
+            try w.print(", [{d}]", .{x.offset});
+        },
+        .setlocal => |x| {
+            try writeReg(x.ep, w);
+            try w.print(", [{d}], ", .{x.offset});
+            try writeReg(x.src, w);
+        },
     }
 }
 

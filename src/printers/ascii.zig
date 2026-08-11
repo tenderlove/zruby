@@ -176,6 +176,22 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             try w.print(" = tst ", .{});
             try printOpnd(i.in, w);
         },
+        .get_ep => |i| {
+            try printOpnd(insn, w);
+            try w.print(" = get_ep depth={d}", .{i.depth});
+        },
+        .getlocal => |i| {
+            try printOpnd(insn, w);
+            try w.print(" = getlocal ", .{});
+            try printOpnd(i.ep, w);
+            try w.print(", {d}", .{i.offset});
+        },
+        .setlocal => |i| {
+            try w.print("setlocal ", .{});
+            try printOpnd(i.ep, w);
+            try w.print(", {d}, ", .{i.offset});
+            try printOpnd(i.value, w);
+        },
         .phi => |i| {
             try printOpnd(insn, w);
             try w.print(" = phi", .{});

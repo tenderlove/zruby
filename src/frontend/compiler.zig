@@ -145,12 +145,15 @@ pub const Compiler = struct {
             }
         }
 
+        var literal_block = false;
+
         // A literal block is materialized here (an RBlock capturing self, the
         // cref, and *this* frame's block — the last is what routes a `yield`
         // written inside the block to the enclosing method's block); a `&blk`
         // argument is just an expression whose value travels the same operand.
         const block_op: ?*Insn = if (node.*.block) |blk_node| switch (c.PM_NODE_TYPE(blk_node)) {
             c.PM_BLOCK_NODE => blk: {
+                literal_block = true;
                 const bn: *const c.pm_block_node_t = @ptrCast(blk_node);
                 const requireds: usize = if (bn.*.parameters) |bp| req: {
                     if (c.PM_NODE_TYPE(bp) != c.PM_BLOCK_PARAMETERS_NODE) return error.NotImplementedError;
@@ -180,10 +183,63 @@ pub const Compiler = struct {
 
         // Get a pooled string that's owned by the VM
         const name = try cc.globals.getString(method_name);
-        return if (block_op) |b|
-            try scope.pushCallWithBlock(recv_op, name, params, b)
-        else
-            try scope.pushCall(recv_op, name, params);
+
+        if (block_op) |b| {
+            // We need to spill locals because the callee could refer to them
+            if (literal_block) {
+                // This branch is for code that's like:
+                //
+                // sum = 0
+                // list.each { sum += 1 }
+                try cc.spillLocals(scope);
+                const call = try scope.pushCallWithBlock(recv_op, name, params, b);
+                try cc.reloadLocals(scope);
+                return call;
+            } else {
+                // This is for `list.each(&foo)`
+                return try scope.pushCallWithBlock(recv_op, name, params, b);
+            }
+        } else {
+            return try scope.pushCall(recv_op, name, params);
+        }
+    }
+
+    /// Store each defined local into this frame's env area ahead of a
+    /// call-with-block: `get_ep 0` resolves our own env, and each local writes to
+    /// the slot at its local-table index via `setlocal`.
+    fn spillLocals(cc: *Compiler, scope: *Scope) !void {
+        _ = cc;
+        var ep: ?*Insn = null;
+        for (scope.locals, 0..) |lname, i| {
+            if (!scope.hasDef(lname)) continue;
+            const env = ep orelse blk: {
+                const e = try scope.pushGetEp(0);
+                ep = e;
+                break :blk e;
+            };
+            const v = try scope.readVariable(lname, scope.currentBlock());
+            try scope.pushSetLocal(env, @intCast(i), v);
+        }
+    }
+
+    /// Reload each defined local from its env slot after a call-with-block, and
+    /// route later reads at the reloaded value. The set matches `spillLocals`:
+    /// the call adds no locals and removes no defs. A fresh `get_ep 0` rather than
+    /// one saved across the call — the base is frame-invariant, so recomputing it
+    /// is cheaper than keeping a register live over the call.
+    fn reloadLocals(cc: *Compiler, scope: *Scope) !void {
+        _ = cc;
+        var ep: ?*Insn = null;
+        for (scope.locals, 0..) |lname, i| {
+            if (!scope.hasDef(lname)) continue;
+            const env = ep orelse blk: {
+                const e = try scope.pushGetEp(0);
+                ep = e;
+                break :blk e;
+            };
+            const r = try scope.pushGetLocal(env, @intCast(i));
+            try scope.writeVariable(lname, scope.currentBlock(), r);
+        }
     }
 
     fn compileYieldNode(cc: *Compiler, scope: *Scope, node: *const c.pm_yield_node_t) !*Insn {
@@ -281,7 +337,17 @@ pub const Compiler = struct {
             },
         };
 
-        const scope = try Scope.init(cc.allocator, cc.scope_ids, scope_name, parent);
+        // Copy the local names
+        var names: []const []const u8 = &.{};
+        if (node.*.locals.size > 0) {
+            const ids = node.*.locals.ids[0..node.*.locals.size];
+            const buf = try cc.allocator.alloc([]const u8, ids.len);
+            for (ids, buf) |id, *slot| slot.* = try cc.dedupString(cc.stringFromId(id));
+            names = buf;
+        }
+        defer if (names.len > 0) cc.allocator.free(names);
+
+        const scope = try Scope.init(cc.allocator, cc.scope_ids, scope_name, parent, names);
         try scope.sealBlock(scope.currentBlock());
         cc.scope_ids += 1;
 
@@ -484,15 +550,32 @@ pub const Compiler = struct {
     }
 
     fn compileLocalVariableReadNode(cc: *Compiler, scope: *Scope, node: *const c.pm_local_variable_write_node_t) !*Insn {
-        // FIXME: support local variable reads in blocks
-        if (node.*.depth != 0) return error.NotImplementedError;
-        return try scope.readVariable(try cc.dedupString(cc.stringFromId(node.*.name)), scope.currentBlock());
+        const name = try cc.dedupString(cc.stringFromId(node.*.name));
+        // Own frame: an ordinary SSA read.
+        if (node.*.depth == 0) return try scope.readVariable(name, scope.currentBlock());
+        // An enclosing frame: read through `ep`. depth>=2 needs a walk over parent
+        // env pointers the block frames do not yet carry.
+        if (node.*.depth > 1) return error.NotImplementedError;
+        const depth: u16 = @intCast(node.*.depth);
+        const offset = scope.localIndexAtDepth(name, depth) orelse return error.NotImplementedError;
+        const ep = try scope.pushGetEp(depth);
+        return try scope.pushGetLocal(ep, offset);
     }
 
     fn compileLocalVariableOperatorWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_local_variable_operator_write_node_t) !*Insn {
-        if (node.*.depth != 0) return error.NotImplementedError; // capture — see the read node
         const name = try cc.dedupString(cc.stringFromId(node.*.name));
-        const recv = try scope.readVariable(name, scope.currentBlock());
+        const depth: u16 = @intCast(node.*.depth);
+        if (depth > 1) return error.NotImplementedError; // depth>=2 needs an ep chain
+
+        // For an enclosing frame, the slot is fixed; resolve it once for both the
+        // read and the write-back.
+        const offset = if (depth == 0) 0 else (scope.localIndexAtDepth(name, depth) orelse return error.NotImplementedError);
+
+        // Read the current value: SSA at depth 0, through `ep` otherwise.
+        const recv = if (depth == 0)
+            try scope.readVariable(name, scope.currentBlock())
+        else
+            try scope.pushGetLocal(try scope.pushGetEp(depth), offset);
 
         const op = cc.stringFromId(node.*.binary_operator);
         var params: std.ArrayList(*Insn) = .empty;
@@ -503,7 +586,11 @@ pub const Compiler = struct {
                 '+', '-', '*', '/' => try scope.pushCall(recv, op, params),
                 else => return error.NotImplementedError,
             };
-            try scope.writeVariable(name, scope.currentBlock(), result);
+            if (depth == 0) {
+                try scope.writeVariable(name, scope.currentBlock(), result);
+            } else {
+                try scope.pushSetLocal(try scope.pushGetEp(depth), offset, result);
+            }
             return result;
         } else {
             return error.NotImplementedError;
@@ -511,9 +598,17 @@ pub const Compiler = struct {
     }
 
     fn compileLocalVariableWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_local_variable_write_node_t) !*Insn {
-        if (node.*.depth != 0) return error.NotImplementedError; // capture — see the read node
         const out = try cc.compileNode(scope, node.*.value);
-        try scope.writeVariable(cc.stringFromId(node.*.name), scope.currentBlock(), out);
+        if (node.*.depth == 0) {
+            try scope.writeVariable(cc.stringFromId(node.*.name), scope.currentBlock(), out);
+            return out;
+        }
+        if (node.*.depth > 1) return error.NotImplementedError; // depth>=2 needs an ep chain
+        const name = try cc.dedupString(cc.stringFromId(node.*.name));
+        const depth: u16 = @intCast(node.*.depth);
+        const offset = scope.localIndexAtDepth(name, depth) orelse return error.NotImplementedError;
+        const ep = try scope.pushGetEp(depth);
+        try scope.pushSetLocal(ep, offset, out);
         return out;
     }
 

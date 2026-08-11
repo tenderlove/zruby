@@ -335,7 +335,6 @@ pub const Runtime = struct {
         const scope = self.heap.scope();
         defer scope.release();
         const cls = scope.holdRef(class);
-        // Private, as Kernel#block_given? is — not that visibility is checked yet.
         const m = scope.holdRef(try RMethod.initFrameSpecial(&self.heap, kind, arity, .private));
 
         try self.methodTableSet(cls.get(), id, m.get());

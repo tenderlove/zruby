@@ -150,6 +150,7 @@ pub const Function = struct {
     blocks: []const *BasicBlock, // in RPO order
     children: []const *Function,
     insn_count: u64,
+    env_size: u16,
 
     pub fn build(mem: std.mem.Allocator, scope: *Scope) !*Function {
         return try scope.cfg(mem);
@@ -330,6 +331,7 @@ pub const Function = struct {
         arena: std.heap.ArenaAllocator,
         head: *BasicBlock,
         children: []const *Function,
+        env_size: u16,
     ) !*Function {
         const cfg = try mem.create(Function);
 
@@ -343,6 +345,7 @@ pub const Function = struct {
             .blocks = rpo,
             .insn_count = try numberInsns(rpo),
             .children = children,
+            .env_size = env_size,
         };
 
         return cfg;
@@ -743,7 +746,7 @@ fn buildCFG(mem: std.mem.Allocator, scope: *Scope) !*Function {
 }
 
 test "basic block one instruction" {
-    const scope = try Scope.init(std.testing.allocator, 0, "empty", null);
+    const scope = try Scope.init(std.testing.allocator, 0, "empty", null, &.{});
     // No `defer scope.deinit()` — cfg.deinit below cascades into scope.
 
     const val = try scope.pushLoadi(123);
@@ -1574,7 +1577,7 @@ test "trivial phi from same-value branches is aliased away" {
 test "simplify pass: DCE sweeps a dead insn by identity, then converges" {
     const allocator = std.testing.allocator;
 
-    const scope = try Scope.init(allocator, 0, "t", null);
+    const scope = try Scope.init(allocator, 0, "t", null, &.{});
     defer scope.deinit();
 
     const entry = scope.currentBlock();
@@ -1908,7 +1911,7 @@ const BuiltFunc = struct {
 ///   end
 ///
 fn buildFunc(mem: std.mem.Allocator) !BuiltFunc {
-    const scope = try Scope.init(mem, 0, "f", null);
+    const scope = try Scope.init(mem, 0, "f", null, &.{});
 
     const entry = scope.currentBlock(); // b1
     const header = try scope.newBlock(); // b2 (phis land here)

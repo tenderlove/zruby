@@ -121,21 +121,13 @@ pub const VM = struct {
         self.stack[fp_start + frame_method] = top_method;
         self.stack[fp_start + frame_block] = .qnil;
 
-        // `sp` and `fp` are locals so the hot prongs do not reload them through `self` on
-        // every push; `base` is `fp + frame_header_len` cached, so `load`/`store` stay a
-        // single add. All three are published back before anything that can allocate or
-        // take control, which is the only time anything else looks.
         var fp = fp_start;
         var sp = fp_start + frame_header_len;
         var base = fp + frame_header_len;
         self.sp = sp;
         self.fp = fp;
 
-        // The views into the ISeq's cell, hoisted for the same reason `sp` is: the
-        // dispatch loop reads `v.words[pc]` on every instruction and should not chase
-        // `self` to do it. All of them die the instant the cell moves, and it can move
-        // at any allocation — see `Views` for what keeps that honest.
-        var v: Views = .init(&self.rt.heap, &self.stack[fp + frame_method]);
+        var v = Views.init(&self.rt.heap, &self.stack[fp + frame_method]);
 
         var pc: usize = 0;
 
@@ -166,18 +158,12 @@ pub const VM = struct {
             },
             .load_cref => {
                 const x: CrefLoad = @bitCast(v.words[pc]);
-                // Through the header's method entry, which is why the header holds one:
-                // constant lookup wants the cref the method was *defined* in, not the
-                // one it was called from, and that is what `def` captured. `codeCref`
-                // because a block frame's slot holds an RBlock.
                 regs[x.dst] = method_mod.codeCref(self.stack[fp + frame_method]);
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
             .load_block => {
                 const x: BlockLoad = @bitCast(v.words[pc]);
-                // qnil when this invocation got no block, so `block_given?` is a
-                // truthiness test on this and nothing more.
                 regs[x.dst] = self.stack[fp + frame_block];
                 pc += 1;
                 continue :vm v.opAt(pc);
@@ -361,6 +347,7 @@ pub const VM = struct {
                     regs[x.self],
                     regs[x.blk],
                     x.arity,
+                    Value.fromInt(@intCast(base)),
                 );
                 v.reload();
                 pc += 1;
@@ -445,6 +432,36 @@ pub const VM = struct {
                 regs[lir.ret] = result;
                 v.method = &self.stack[fp + frame_method];
                 v.reload();
+                continue :vm v.opAt(pc);
+            },
+            .get_ep => {
+                const x: GetEp = @bitCast(v.words[pc]);
+                regs[x.dst] = switch (x.depth) {
+                    // This frame's own env base, as a fixnum stack index.
+                    0 => Value.fromInt(@intCast(base)),
+                    // One level out: the creator frame the running block closed
+                    // over. The frame's method slot holds the RBlock, whose `ep`
+                    // is that frame's base.
+                    1 => self.stack[fp + frame_method].cast(RBlock).ep,
+                    // depth>1 needs an ep chain the frontend does not emit yet.
+                    else => unreachable,
+                };
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
+            .getlocal => {
+                const x: GetLocal = @bitCast(v.words[pc]);
+                // `ep` is an env pointer: a stack index resolved by `get_ep`.
+                const at: usize = @intCast(regs[x.ep].toInt());
+                regs[x.dst] = self.stack[at + x.offset];
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
+            .setlocal => {
+                const x: SetLocal = @bitCast(v.words[pc]);
+                const at: usize = @intCast(regs[x.ep].toInt());
+                self.stack[at + x.offset] = regs[x.src];
+                pc += 1;
                 continue :vm v.opAt(pc);
             },
             // Every byte is a valid `Op`, so this is where a word that is not an
@@ -569,6 +586,9 @@ pub const Op = enum(u8) {
     jump,
     brif,
     leave,
+    get_ep,
+    getlocal,
+    setlocal,
     _,
 };
 
@@ -619,6 +639,9 @@ pub const Call = packed struct(u64) { op: Op, argc: u8, sym: u16, cache: u16 = 0
 pub const FrameOp = packed struct(u64) { op: Op, _pad0: u8 = 0, slots: u16, _pad: u32 = 0 };
 pub const Jump = packed struct(u64) { op: Op, _pad0: u8 = 0, target: u16, _pad: u32 = 0 };
 pub const Brif = packed struct(u64) { op: Op, cond: u8, truthy: u16, falsy: u16, _pad: u16 = 0 };
+pub const GetEp = packed struct(u64) { op: Op, dst: u8, depth: u16, _pad: u32 = 0 };
+pub const GetLocal = packed struct(u64) { op: Op, dst: u8, ep: u8, offset: u16, _pad: u24 = 0 };
+pub const SetLocal = packed struct(u64) { op: Op, ep: u8, src: u8, offset: u16, _pad: u24 = 0 };
 
 pub const Encoded = union(Op) {
     mov: Mov,
@@ -644,6 +667,9 @@ pub const Encoded = union(Op) {
     jump: Jump,
     brif: Brif,
     leave: Leave,
+    get_ep: GetEp,
+    getlocal: GetLocal,
+    setlocal: SetLocal,
 };
 
 /// The checked read, for the disassembler and for tests.
@@ -677,6 +703,9 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .jump => .{ .jump = @bitCast(word) },
         .brif => .{ .brif = @bitCast(word) },
         .leave => .{ .leave = @bitCast(word) },
+        .get_ep => .{ .get_ep = @bitCast(word) },
+        .getlocal => .{ .getlocal = @bitCast(word) },
+        .setlocal => .{ .setlocal = @bitCast(word) },
         _ => error.InvalidOpcode,
     };
 }
@@ -888,6 +917,19 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
             .falsy = try p.target(x.falsy),
         }),
         .leave => |x| @bitCast(Leave{ .op = .leave, .src = try p.reg(x.src) }),
+        .get_ep => |x| @bitCast(GetEp{ .op = .get_ep, .dst = try p.reg(x.dst), .depth = x.depth }),
+        .getlocal => |x| @bitCast(GetLocal{
+            .op = .getlocal,
+            .dst = try p.reg(x.dst),
+            .ep = try p.reg(x.ep),
+            .offset = x.offset,
+        }),
+        .setlocal => |x| @bitCast(SetLocal{
+            .op = .setlocal,
+            .ep = try p.reg(x.ep),
+            .src = try p.reg(x.src),
+            .offset = x.offset,
+        }),
     };
 }
 
@@ -1030,6 +1072,9 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
         .jump => |x| .{ .jump = .{ .target = x.target } },
         .brif => |x| .{ .brif = .{ .cond = x.cond, .truthy = x.truthy, .falsy = x.falsy } },
         .leave => |x| .{ .leave = .{ .src = x.src } },
+        .get_ep => |x| .{ .get_ep = .{ .dst = x.dst, .depth = x.depth } },
+        .getlocal => |x| .{ .getlocal = .{ .dst = x.dst, .ep = x.ep, .offset = x.offset } },
+        .setlocal => |x| .{ .setlocal = .{ .ep = x.ep, .offset = x.offset, .src = x.src } },
     };
 }
 
@@ -1497,7 +1542,7 @@ test "decode rejects a word that is not an instruction" {
     try testing.expectError(error.InvalidOpcode, decode(0xffff_ffff_ffff_ffff));
     try testing.expectError(error.InvalidOpcode, decode(op_count));
     // And the last valid opcode is valid, so the boundary above is the right one.
-    try testing.expectEqual(Op.leave, @as(Op, try decode(op_count - 1)));
+    try testing.expectEqual(Op.setlocal, @as(Op, try decode(op_count - 1)));
 }
 
 test "one word per instruction, so a lir target is already a word index" {
