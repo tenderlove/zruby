@@ -553,9 +553,6 @@ pub const Compiler = struct {
         const name = try cc.dedupString(cc.stringFromId(node.*.name));
         // Own frame: an ordinary SSA read.
         if (node.*.depth == 0) return try scope.readVariable(name, scope.currentBlock());
-        // An enclosing frame: read through `ep`. depth>=2 needs a walk over parent
-        // env pointers the block frames do not yet carry.
-        if (node.*.depth > 1) return error.NotImplementedError;
         const depth: u16 = @intCast(node.*.depth);
         const offset = scope.localIndexAtDepth(name, depth) orelse return error.NotImplementedError;
         const ep = try scope.pushGetEp(depth);
@@ -565,7 +562,6 @@ pub const Compiler = struct {
     fn compileLocalVariableOperatorWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_local_variable_operator_write_node_t) !*Insn {
         const name = try cc.dedupString(cc.stringFromId(node.*.name));
         const depth: u16 = @intCast(node.*.depth);
-        if (depth > 1) return error.NotImplementedError; // depth>=2 needs an ep chain
 
         // For an enclosing frame, the slot is fixed; resolve it once for both the
         // read and the write-back.
@@ -603,7 +599,6 @@ pub const Compiler = struct {
             try scope.writeVariable(cc.stringFromId(node.*.name), scope.currentBlock(), out);
             return out;
         }
-        if (node.*.depth > 1) return error.NotImplementedError; // depth>=2 needs an ep chain
         const name = try cc.dedupString(cc.stringFromId(node.*.name));
         const depth: u16 = @intCast(node.*.depth);
         const offset = scope.localIndexAtDepth(name, depth) orelse return error.NotImplementedError;

@@ -504,16 +504,13 @@ pub const VM = struct {
             },
             .get_ep => {
                 const x: GetEp = @bitCast(v.words[pc]);
-                regs[x.dst] = switch (x.depth) {
-                    // This frame's own env base, as a fixnum stack index.
-                    0 => Value.fromInt(@intCast(base)),
-                    // One level out: the creator frame the running block closed
-                    // over. The frame's method slot holds the RBlock, whose `ep`
-                    // is that frame's base.
-                    1 => self.stack[fp + frame_method].cast(RBlock).ep,
-                    // depth>1 needs an ep chain the frontend does not emit yet.
-                    else => unreachable,
-                };
+                var env = base;
+                var out_levels = x.depth;
+                while (out_levels > 0) : (out_levels -= 1) {
+                    const owner = env - frame_header_len;
+                    env = @intCast(self.stack[owner + frame_method].cast(RBlock).ep.toInt());
+                }
+                regs[x.dst] = Value.fromInt(@intCast(env));
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
