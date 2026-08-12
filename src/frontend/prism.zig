@@ -90,6 +90,10 @@ pub const Prism = struct {
     pub fn unwrapString(node: *const c.pm_string_node_t) []const u8 {
         return c.pm_string_source(&node.unescaped)[0..(c.pm_string_length(&node.unescaped))];
     }
+
+    pub fn unwrapSymbol(node: *const c.pm_symbol_node_t) []const u8 {
+        return c.pm_string_source(&node.unescaped)[0..(c.pm_string_length(&node.unescaped))];
+    }
 };
 
 pub fn pmNewScopeNode(node: *const c.pm_node_t) !pm_scope_node_t {

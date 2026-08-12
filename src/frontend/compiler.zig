@@ -62,6 +62,7 @@ pub const Compiler = struct {
             c.PM_SELF_NODE => try scope.readVariable(try cc.dedupString("self"), scope.currentBlock()),
             c.PM_STATEMENTS_NODE => try cc.compileStatementsNode(scope, @ptrCast(node)),
             c.PM_STRING_NODE => try cc.compileStringNode(scope, @ptrCast(node)),
+            c.PM_SYMBOL_NODE => try cc.compileSymbolNode(scope, @ptrCast(node)),
             c.PM_TRUE_NODE => try cc.compileTrueNode(scope, @ptrCast(node)),
             c.PM_WHILE_NODE => try cc.compileWhileNode(scope, @ptrCast(node)),
             c.PM_YIELD_NODE => try cc.compileYieldNode(scope, @ptrCast(node)),
@@ -552,6 +553,11 @@ pub const Compiler = struct {
     fn compileStringNode(cc: *Compiler, scope: *Scope, node: *const c.pm_string_node_t) !*Insn {
         const str = try cc.globals.getString(prism.Prism.unwrapString(node));
         return try scope.pushLoadString(str);
+    }
+
+    fn compileSymbolNode(cc: *Compiler, scope: *Scope, node: *const c.pm_symbol_node_t) !*Insn {
+        const name = try cc.globals.getString(prism.Prism.unwrapSymbol(node));
+        return try scope.pushLoadSymbol(name);
     }
 
     fn compileLocalVariableReadNode(cc: *Compiler, scope: *Scope, node: *const c.pm_local_variable_write_node_t) !*Insn {

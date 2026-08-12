@@ -24,6 +24,7 @@ pub const InstructionName = enum {
     get_cbase,
     loadi,
     loadstr,
+    loadsym,
     loadnil,
     loadtrue,
     loadfalse,
@@ -183,6 +184,10 @@ pub const Instruction = union(InstructionName) {
         val: []const u8,
     },
 
+    loadsym: struct {
+        name: []const u8,
+    },
+
     loadnil: struct {},
 
     loadtrue: struct {},
@@ -224,6 +229,7 @@ pub const Instruction = union(InstructionName) {
             .jump,
             .loadi,
             .loadstr,
+            .loadsym,
             .loadnil,
             .loadtrue,
             .loadfalse,
@@ -317,7 +323,7 @@ pub const InstructionListNode = struct {
             // `getlocal` is an ordinary load and `get_ep` a pure address calc:
             // kept only if used, which is what lets an unused reload fold away.
             .call, .define_method, .define_class, .define_module, .invokeblock, .jump, .cond, .leave, .get_constant, .set_constant, .setlocal => true,
-            .loadi, .loadstr, .loadnil, .loadtrue, .loadfalse, .loadcref, .loadblock, .get_cbase, .getparam, .get_ep, .getlocal, .phi, .tst, .makeblock => false,
+            .loadi, .loadstr, .loadsym, .loadnil, .loadtrue, .loadfalse, .loadcref, .loadblock, .get_cbase, .getparam, .get_ep, .getlocal, .phi, .tst, .makeblock => false,
         };
     }
 };

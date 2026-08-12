@@ -1,4 +1,5 @@
 const std = @import("std");
+const SymbolId = @import("symbol.zig").SymbolId;
 
 /// A Ruby value packed into a single machine word (a tagged pointer).
 ///
@@ -15,7 +16,7 @@ const std = @import("std");
 ///   xx1  Fixnum  -> 63-bit signed integer, value = raw >> 1
 ///   010  flonum  (reserved for immediate Float, not yet used)
 ///   100  special constant (nil / true / false / undef)
-///   110  Symbol  (reserved, not yet used)
+///   110  Symbol  -> a `SymbolId`, value = raw >> 3
 ///
 /// Two reserved words act as sentinels, both chosen to be byte-repeating so a
 /// region can be initialized to them with a single `@memset`:
@@ -38,7 +39,7 @@ pub const Value = enum(u64) {
     pub const FIXNUM_TAG: u64 = 0b001; // any word with bit 0 set
     pub const FLONUM_TAG: u64 = 0b010; // reserved
     pub const SPECIAL_TAG: u64 = 0b100;
-    pub const SYMBOL_TAG: u64 = 0b110; // reserved
+    pub const SYMBOL_TAG: u64 = 0b110;
 
     /// The byte whose repetition yields `qundef`. Use with
     /// `@memset(std.mem.sliceAsBytes(slice), Value.undef_fill_byte)`.
@@ -74,6 +75,10 @@ pub const Value = enum(u64) {
         return self.raw() & TAG_MASK == SPECIAL_TAG;
     }
 
+    pub inline fn isSymbol(self: Value) bool {
+        return self.raw() & TAG_MASK == SYMBOL_TAG;
+    }
+
     pub inline fn isAbsent(self: Value) bool {
         return self.raw() == 0;
     }
@@ -104,6 +109,17 @@ pub const Value = enum(u64) {
         std.debug.assert(self.isFixnum());
         // Arithmetic shift preserves sign.
         return @as(i64, @bitCast(self.raw())) >> 1;
+    }
+
+    // ---- Symbol ----
+
+    pub inline fn fromSymbolId(id: SymbolId) Value {
+        return @enumFromInt((@as(u64, @intFromEnum(id)) << TAG_BITS) | SYMBOL_TAG);
+    }
+
+    pub inline fn toSymbolId(self: Value) SymbolId {
+        std.debug.assert(self.isSymbol());
+        return @enumFromInt(@as(u32, @intCast(self.raw() >> TAG_BITS)));
     }
 
     // ---- booleans / nil ----
@@ -162,6 +178,32 @@ test "absent (0) is the null sentinel, distinct from every constant" {
     try testing.expect(!Value.absent.isSpecial());
     try testing.expect(Value.absent != Value.qnil);
     try testing.expect(Value.absent != Value.qundef);
+}
+
+test "symbols are immediates carrying an id, and only that id" {
+    // 0 included: the smallest id must still be distinguishable from `absent`, whose
+    // payload is also zero — the tag is the only thing separating them.
+    for ([_]u32{ 0, 1, 42, std.math.maxInt(u32) }) |raw_id| {
+        const id: SymbolId = @enumFromInt(raw_id);
+        const sym = Value.fromSymbolId(id);
+
+        try testing.expect(sym.isSymbol());
+        try testing.expectEqual(id, sym.toSymbolId());
+
+        // Nothing that scans or dispatches on a word may mistake it for anything else.
+        try testing.expect(!sym.isHeapObject());
+        try testing.expect(!sym.isFixnum());
+        try testing.expect(!sym.isSpecial());
+        try testing.expect(!sym.isAbsent());
+        try testing.expect(sym.isTruthy());
+    }
+
+    // Equality is word equality, which is what lets `==` and `hash` work on symbols
+    // with no symbol-specific code at all.
+    const a: SymbolId = @enumFromInt(7);
+    const b: SymbolId = @enumFromInt(8);
+    try testing.expectEqual(Value.fromSymbolId(a), Value.fromSymbolId(a));
+    try testing.expect(Value.fromSymbolId(a) != Value.fromSymbolId(b));
 }
 
 test "qundef is a repeating byte so memset produces it" {

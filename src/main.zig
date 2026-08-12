@@ -18,6 +18,7 @@ const RClass = @import("class.zig").RClass;
 const RArray = @import("array.zig").RArray;
 const object = @import("object.zig");
 const Value = @import("value.zig").Value;
+const Runtime = @import("runtime.zig").Runtime;
 const build_options = @import("build_options");
 
 const SubCommands = enum {
@@ -243,7 +244,7 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterator)
     // Before `vm.deinit`, which takes the collector and every cell in it down with it —
     // a heap result is a pointer into that heap and printing it afterwards reads freed
     // memory. `puts` has no output sink yet, so this value is the entire output of a run.
-    try showResult(w, result);
+    try showResult(w, vm.rt, result);
     try w.flush();
 }
 
@@ -270,8 +271,8 @@ fn whyEvalStopped(err: vm_interp.VM.Error) []const u8 {
 }
 
 /// Write the value a program evaluated to, on a line of its own.
-fn showResult(w: *std.Io.Writer, value: Value) !void {
-    try showValue(w, value);
+fn showResult(w: *std.Io.Writer, rt: *const Runtime, value: Value) !void {
+    try showValue(w, rt, value);
     try w.writeAll("\n");
 }
 
@@ -281,10 +282,13 @@ fn showResult(w: *std.Io.Writer, value: Value) !void {
 /// belong to the object model, and they dispatch through a method table none of which
 /// exists yet. This is a window on a `Value` for the person running `prizm run`, to be
 /// replaced by the real thing rather than grown into it.
-fn showValue(w: *std.Io.Writer, value: Value) !void {
+/// `rt` is here only for the symbol table: a symbol's word carries an id, and the name
+/// it stands for lives off-heap in the runtime.
+fn showValue(w: *std.Io.Writer, rt: *const Runtime, value: Value) !void {
     // Fixnums first: it is the one case that is a bit pattern rather than a distinct
     // word, and the common one.
     if (value.isFixnum()) return w.print("{d}", .{value.toInt()});
+    if (value.isSymbol()) return w.print(":{s}", .{rt.symbols.nameOf(value.toSymbolId())});
 
     if (value.isHeapObject()) {
         switch (object.headerOf(value).bits.layout) {
@@ -303,7 +307,7 @@ fn showValue(w: *std.Io.Writer, value: Value) !void {
                 try w.writeAll("[");
                 for (value.cast(RArray).slice(), 0..) |elem, i| {
                     if (i > 0) try w.writeAll(", ");
-                    try showValue(w, elem);
+                    try showValue(w, rt, elem);
                 }
                 return w.writeAll("]");
             },

@@ -71,6 +71,7 @@ pub const Runtime = struct {
     cNilClass: Value = Value.absent,
     cTrueClass: Value = Value.absent,
     cFalseClass: Value = Value.absent,
+    cSymbol: Value = Value.absent,
     mKernel: Value = Value.absent,
 
     /// The lexical scope a top-level program runs in: `Object`, with nothing outside
@@ -132,6 +133,7 @@ pub const Runtime = struct {
         self.cNilClass = try self.defineClass("NilClass", self.cObject);
         self.cTrueClass = try self.defineClassUnder(self.cObject, "TrueClass", self.cObject);
         self.cFalseClass = try self.defineClassUnder(self.cObject, "FalseClass", self.cObject);
+        self.cSymbol = try self.defineClass("Symbol", self.cObject);
 
         // The outermost lexical scope, now that there is an `Object` for it to name.
         self.top_cref = try RCRef.init(&self.heap, self.cObject, Value.qnil, .public);
@@ -154,6 +156,7 @@ pub const Runtime = struct {
         try self.undefAllocFunc(self.cNilClass);
         try self.undefAllocFunc(self.cTrueClass);
         try self.undefAllocFunc(self.cFalseClass);
+        try self.undefAllocFunc(self.cSymbol);
         try self.undefAllocFunc(self.cClass);
         try self.undefAllocFunc(self.cModule);
     }
@@ -198,6 +201,7 @@ pub const Runtime = struct {
         // Fixnums first: the one case that is a bit pattern rather than a distinct
         // word, and the common one.
         if (v.isFixnum()) return self.cInteger;
+        if (v.isSymbol()) return self.cSymbol;
         if (v.isHeapObject()) {
             const cls = object.headerOf(v).class;
             // Only `ArrayBuffer` and a mid-bootstrap class cell are classless, and
@@ -211,8 +215,8 @@ pub const Runtime = struct {
             .qtrue => self.cTrueClass,
             .qfalse => self.cFalseClass,
             .qundef => unreachable,
-            // What is left is the `absent` zero and the flonum (`010`) and Symbol
-            // (`110`) tags `value.zig` reserves but nothing constructs yet.
+            // What is left is the `absent` zero and the flonum (`010`) tag `value.zig`
+            // reserves but nothing constructs yet.
             _ => unreachable,
         };
     }

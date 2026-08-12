@@ -251,6 +251,12 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
+            .load_symbol => {
+                const x: Sym = @bitCast(v.words[pc]);
+                regs[x.dst] = Value.fromSymbolId(v.syms[x.sym]);
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
             .get_constant => {
                 const x: GetConstant = @bitCast(v.words[pc]);
                 regs[x.dst] = self.rt.crefConstGet(regs[x.cref], v.syms[x.sym]) orelse return error.NameError;
@@ -669,6 +675,7 @@ pub const Op = enum(u8) {
     load_block,
     load_const,
     new_string,
+    load_symbol,
     get_constant,
     set_constant,
     get_cbase,
@@ -720,6 +727,9 @@ pub const BlockLoad = packed struct(u64) { op: Op, dst: u8, _pad: u48 = 0 };
 pub const Const = packed struct(u64) { op: Op, dst: u8, k: u16, _pad: u32 = 0 };
 /// `lit` indexes the ISeq's literal pool — an `RString` to copy, not bytes to intern.
 pub const Str = packed struct(u64) { op: Op, dst: u8, lit: u16, _pad: u32 = 0 };
+/// Same widths as `Str` and deliberately a different type: `sym` indexes the *symbol*
+/// pool, and a site that fed one of these to the literal pool would be a bug.
+pub const Sym = packed struct(u64) { op: Op, dst: u8, sym: u16, _pad: u32 = 0 };
 pub const GetConstant = packed struct(u64) { op: Op, dst: u8, cref: u8, sym: u16, _pad: u24 = 0 };
 /// Same three operand widths as `GetConstant` and deliberately a different type: the
 /// register here is read, not written, and a site that reads `x.dst` off one of these
@@ -752,6 +762,7 @@ pub const Encoded = union(Op) {
     load_block: BlockLoad,
     load_const: Const,
     new_string: Str,
+    load_symbol: Sym,
     get_constant: GetConstant,
     set_constant: SetConstant,
     get_cbase: CbaseGet,
@@ -789,6 +800,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .load_block => .{ .load_block = @bitCast(word) },
         .load_const => .{ .load_const = @bitCast(word) },
         .new_string => .{ .new_string = @bitCast(word) },
+        .load_symbol => .{ .load_symbol = @bitCast(word) },
         .get_constant => .{ .get_constant = @bitCast(word) },
         .set_constant => .{ .set_constant = @bitCast(word) },
         .get_cbase => .{ .get_cbase = @bitCast(word) },
@@ -945,6 +957,11 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
             .op = .new_string,
             .dst = try p.reg(x.dst),
             .lit = try p.literalIndex(x.val),
+        }),
+        .load_symbol => |x| @bitCast(Sym{
+            .op = .load_symbol,
+            .dst = try p.reg(x.dst),
+            .sym = try p.symbolIndex(x.name),
         }),
         .get_constant => |x| @bitCast(GetConstant{
             .op = .get_constant,
@@ -1136,6 +1153,7 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
         .load_block => |x| .{ .load_block = .{ .dst = x.dst } },
         .load_const => |x| .{ .load_const = .{ .dst = x.dst, .val = try constAt(iseq, x.k) } },
         .new_string => |x| .{ .new_string = .{ .dst = x.dst, .val = try literalAt(iseq, x.lit) } },
+        .load_symbol => |x| .{ .load_symbol = .{ .dst = x.dst, .name = try symbolAt(rt, iseq, x.sym) } },
         .get_constant => |x| .{ .get_constant = .{
             .dst = x.dst,
             .cref = x.cref,
@@ -1381,23 +1399,27 @@ test "every opcode round-trips its own fields" {
             .want = .{ .new_string = .{ .op = .new_string, .dst = 6, .lit = 0 } },
         },
         .{
-            // Symbol 0, not 1: names and literals are separate pools now, so `"hi"`
-            // above does not shift this index.
+            // Symbol 0, not 1: names and literals are separate pools, so `"hi"` above
+            // does not shift this index.
+            .insn = .{ .load_symbol = .{ .dst = 7, .name = "sym" } },
+            .want = .{ .load_symbol = .{ .op = .load_symbol, .dst = 7, .sym = 0 } },
+        },
+        .{
             .insn = .{ .call = .{ .name = "puts", .argc = 2 } },
-            .want = .{ .call = .{ .op = .call, .argc = 2, .sym = 0, .cache = 0 } },
+            .want = .{ .call = .{ .op = .call, .argc = 2, .sym = 1, .cache = 0 } },
         },
         .{
-            // Symbol 1: shares the name pool with `"puts"` above, so this case has to
-            // stay *after* it or that one's hardcoded 0 moves.
+            // Symbol 2: shares the name pool with `:sym` and `"puts"` above, so this
+            // case has to stay *after* them or their hardcoded indices move.
             .insn = .{ .get_constant = .{ .dst = 7, .cref = 2, .name = "Object" } },
-            .want = .{ .get_constant = .{ .op = .get_constant, .dst = 7, .cref = 2, .sym = 1 } },
+            .want = .{ .get_constant = .{ .op = .get_constant, .dst = 7, .cref = 2, .sym = 2 } },
         },
         .{
-            // Symbol 1 again, deduped against the case above: two spellings of the same
+            // Symbol 2 again, deduped against the case above: two spellings of the same
             // name cannot reach the pool as separate entries. Distinct `cref` and `src`
             // so a field copied from the wrong one is visible.
             .insn = .{ .set_constant = .{ .cref = 2, .name = "Object", .src = 9 } },
-            .want = .{ .set_constant = .{ .op = .set_constant, .cref = 2, .src = 9, .sym = 1 } },
+            .want = .{ .set_constant = .{ .op = .set_constant, .cref = 2, .src = 9, .sym = 2 } },
         },
         .{
             .insn = .{ .push2 = .{ .a = 0, .b = 1 } },
@@ -1463,13 +1485,13 @@ test "the widest layout occupies the bits it claims to" {
     // only raw bits can see. `brif` because it is the widest: three operands and a
     // pad, so a field at the wrong offset moves a value somewhere visible here.
     //
-    //   falsy 22 ─┐    truthy 11 ─┐   cond 3 ─┐  ┌─ op .brif = 22
-    const want: u64 = 0x0000_0016_000b_0316;
+    //   falsy 22 ─┐    truthy 11 ─┐   cond 3 ─┐  ┌─ op .brif = 23
+    const want: u64 = 0x0000_0016_000b_0317;
     const word = try encodeInsn(&pools, .{
         .brif = .{ .cond = 3, .truthy = 11, .falsy = 22 },
     });
     try testing.expectEqual(want, word);
-    try testing.expectEqual(@as(u64, 22), @intFromEnum(Op.brif));
+    try testing.expectEqual(@as(u64, 23), @intFromEnum(Op.brif));
 }
 
 test "define_method encodes a child index and a pooled name" {

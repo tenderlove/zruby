@@ -78,6 +78,10 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             try printOpnd(insn, w);
             try w.print(" = sconst \"{s}\"", .{i.val});
         },
+        .loadsym => |i| {
+            try printOpnd(insn, w);
+            try w.print(" = symconst :{s}", .{i.name});
+        },
         .loadnil => {
             try printOpnd(insn, w);
             try w.print(" = nil", .{});

@@ -183,3 +183,65 @@ test "a module defined in Ruby can be included, and its methods dispatch" {
     );
     try testing.expectEqual(@as(i64, 1), which.toInt());
 }
+
+test "symbol literals are interned immediates that carry their name" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    const sym = try evalSnippet(vm, ":greeting");
+    try testing.expect(sym.isSymbol());
+    try testing.expectEqualStrings("greeting", vm.rt.symbols.nameOf(sym.toSymbolId()));
+
+    // The word itself, not just the name: two occurrences of `:foo` in separate
+    // compilations must land on one id, which is what makes `==` and `hash` work
+    // with no symbol-specific code behind them.
+    try testing.expectEqual(sym, try evalSnippet(vm, ":greeting"));
+    try testing.expect(sym != try evalSnippet(vm, ":other"));
+
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, ":foo == :foo"));
+    try testing.expectEqual(Value.qfalse, try evalSnippet(vm, ":foo == :bar"));
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, ":foo.hash == :foo.hash"));
+    try testing.expectEqual(Value.qfalse, try evalSnippet(vm, ":foo.hash == :bar.hash"));
+
+    // A name that is not an identifier still reaches the pool verbatim: the parser
+    // hands over the unescaped bytes, and nothing downstream re-lexes them.
+    const quoted = try evalSnippet(vm, ":\"two words\"");
+    try testing.expectEqualStrings("two words", vm.rt.symbols.nameOf(quoted.toSymbolId()));
+
+    // The escaped form, where the bytes prism hands over are a buffer it allocated
+    // rather than a slice of the source — so it is also the case where the name has
+    // to be copied out before the parse tree is destroyed.
+    const escaped = try evalSnippet(vm, ":\"a\\tb\"");
+    try testing.expectEqualStrings("a\tb", vm.rt.symbols.nameOf(escaped.toSymbolId()));
+
+    // `Symbol` is a real class, reachable by name, and a symbol reports it.
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, ":foo.class == Symbol"));
+    try testing.expectEqual(vm.rt.cSymbol, vm.rt.classOf(sym));
+
+    // Through a local and through a call, so the value crosses the register
+    // allocator and a frame boundary rather than going straight to `leave`.
+    try testing.expectEqual(sym, try evalSnippet(vm,
+        \\def echo(x)
+        \\  x
+        \\end
+        \\y = :greeting
+        \\echo(y)
+    ));
+}
+
+test "a symbol shares the pool with the method and constant names around it" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    // `String` was interned during bootstrap, so the literal has to find that id
+    // rather than mint a second one — otherwise a later `send`-style lookup would
+    // miss on a symbol that prints identically to the name it is meant to match.
+    const before = vm.rt.symbols.count();
+    const sym = try evalSnippet(vm, ":String");
+    try testing.expectEqual(before, vm.rt.symbols.count());
+    try testing.expectEqual(vm.rt.symbols.lookup("String").?, sym.toSymbolId());
+}
