@@ -17,6 +17,7 @@ const RString = @import("string.zig").RString;
 const RClass = @import("class.zig").RClass;
 const RArray = @import("array.zig").RArray;
 const object = @import("object.zig");
+const RException = @import("exception.zig").RException;
 const Value = @import("value.zig").Value;
 const Runtime = @import("runtime.zig").Runtime;
 const build_options = @import("build_options");
@@ -227,7 +228,13 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterator)
         var ebuf: [512]u8 = undefined;
         var efw = std.Io.File.stderr().writerStreaming(io, &ebuf);
         const ew = &efw.interface;
-        try ew.print("prizm: cannot run {s}: {s}\n", .{ path, whyEvalStopped(err) });
+        // An uncaught exception is the program running correctly and raising, not
+        // prizm failing to run it, so it gets Ruby's report rather than "cannot run".
+        if (err == error.RubyException) {
+            try showUncaught(ew, vm.rt, path);
+        } else {
+            try ew.print("prizm: cannot run {s}: {s}\n", .{ path, whyEvalStopped(err) });
+        }
         try ew.flush();
         // Exit rather than return the error: propagating it out of `main` prints a Zig
         // stack trace through the VM's dispatch loop, which describes prizm's internals
@@ -246,6 +253,25 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterator)
     // memory. `puts` has no output sink yet, so this value is the entire output of a run.
     try showResult(w, vm.rt, result);
     try w.flush();
+}
+
+/// Report an exception that reached the top of the program: CRuby's
+/// `path: message (Class)`, minus the line and frame a backtrace would supply.
+///
+/// Reads `rt.errinfo`, which is where a raise leaves the object and where it stays
+/// until something clears it. Defensive about the shape only because `errinfo` is a
+/// plain field: nothing but a raise writes it, but nothing enforces that either.
+fn showUncaught(w: *std.Io.Writer, rt: *const Runtime, path: []const u8) !void {
+    const exc = rt.errinfo;
+    if (!rt.isExceptionInstance(exc)) {
+        return w.print("prizm: cannot run {s}: it raised, but left no exception behind\n", .{path});
+    }
+    const name = object.headerOf(exc).class.cast(RClass).class2name();
+    const msg = exc.cast(RException).message;
+    if (msg.isHeapObject()) {
+        return w.print("{s}: {s} ({s})\n", .{ path, msg.cast(RString).slice(), name });
+    }
+    return w.print("{s}: {s} ({s})\n", .{ path, name, name });
 }
 
 /// One sentence per way `VM.eval` can give up, so hitting a limit of the VM reads as a
@@ -267,6 +293,7 @@ fn whyEvalStopped(err: vm_interp.VM.Error) []const u8 {
         error.SuperClassMustBeAClass => "it names a superclass expression that is not a class",
         error.NoBlockGiven => "it yields in a method that was called without a block",
         error.OutOfMemory => "the process ran out of memory",
+        error.RubyException => "it raised an exception nothing rescued",
     };
 }
 
@@ -310,6 +337,17 @@ fn showValue(w: *std.Io.Writer, rt: *const Runtime, value: Value) !void {
                     try showValue(w, rt, elem);
                 }
                 return w.writeAll("]");
+            },
+            // `#<RuntimeError: boom>`, CRuby's `Exception#inspect` shape. The one
+            // heap object here that a person is likely to see the *inside* of, since
+            // an unhandled raise prints through this.
+            .exception => {
+                const exc = value.cast(RException);
+                try w.print("#<{s}", .{object.headerOf(value).class.cast(RClass).class2name()});
+                if (exc.message.isHeapObject()) {
+                    try w.print(": {s}", .{exc.message.cast(RString).slice()});
+                }
+                return w.writeAll(">");
             },
             // Never a result: a buffer is an implementation detail of the array holding
             // it, and no `Value` the VM puts in a register points at one.

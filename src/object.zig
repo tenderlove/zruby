@@ -18,6 +18,7 @@ const RMethod = @import("method.zig").RMethod;
 const RCRef = @import("method.zig").RCRef;
 const RBlock = @import("method.zig").RBlock;
 const RISeq = @import("iseq.zig").RISeq;
+const RException = @import("exception.zig").RException;
 
 pub const Layout = enum(u8) {
     string,
@@ -34,6 +35,7 @@ pub const Layout = enum(u8) {
     block,
     object,
     iclass,
+    exception,
     // bignum, ... (later)
 };
 
@@ -239,10 +241,15 @@ fn baseSizeOf(v: Value) usize {
         .cref => @sizeOf(RCRef),
         .block => @sizeOf(RBlock),
         .object => @sizeOf(RObject),
+        .exception => @sizeOf(RException),
         // Variable-length like the buffers above: header + inline constant entries.
         // The type is private to `class.zig`, so the size comes from there.
         .const_table => class.constTableCellSize(v),
-        .iseq => RISeq.cellSize(v.cast(RISeq).insn_len, v.cast(RISeq).sym_len),
+        .iseq => RISeq.cellSize(
+            v.cast(RISeq).insn_len,
+            v.cast(RISeq).catch_len,
+            v.cast(RISeq).sym_len,
+        ),
         // The hash handle is fixed-size; its entries/bins live in the store below.
         .hash => @sizeOf(hash.RHash),
         // Variable-length: header + entries array + packed bins (see `hash.zig`).
@@ -265,6 +272,11 @@ pub fn forEachReference(
     switch (header.bits.layout) {
         .string => {}, // raw bytes — nothing to trace
         .object => {},
+        // The message is the only field, and it is a `String` or `nil`.
+        .exception => {
+            const exc = v.cast(RException);
+            if (exc.message.isHeapObject()) visit(ctx, &exc.message);
+        },
         .class, .module, .iclass => {
             const cls = v.cast(RClass);
             if (cls.super.isHeapObject()) visit(ctx, &cls.super);
@@ -347,7 +359,7 @@ pub fn forEachReference(
 pub fn finalize(v: Value, backing: std.mem.Allocator) void {
     _ = backing;
     switch (headerOf(v).bits.layout) {
-        .string, .array, .array_buffer, .class, .module, .iclass, .const_table, .hash, .st_hash, .method, .iseq, .cref, .block, .object => {},
+        .string, .array, .array_buffer, .class, .module, .iclass, .const_table, .hash, .st_hash, .method, .iseq, .cref, .block, .object, .exception => {},
     }
 }
 

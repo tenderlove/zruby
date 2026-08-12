@@ -9,6 +9,14 @@ const Heap = @import("heap.zig").Heap;
 const symbol = @import("symbol.zig");
 const SymbolId = symbol.SymbolId;
 
+/// One protected range and where a raise inside it goes. `end_pc` is exclusive.
+pub const CatchEntry = packed struct(u64) {
+    start_pc: u16,
+    end_pc: u16,
+    handler_pc: u16,
+    _pad: u16 = 0,
+};
+
 /// A compiled instruction sequence.
 pub const RISeq = struct {
     header: ObjectHeader,
@@ -20,6 +28,7 @@ pub const RISeq = struct {
     children: Value = Value.absent,
     name: SymbolId,
     sym_len: u32,
+    catch_len: u32,
     insn_len: usize,
 
     pub fn init(
@@ -30,6 +39,7 @@ pub const RISeq = struct {
         literals: Value,
         children: Value,
         symbols: []const SymbolId,
+        catches: []const CatchEntry,
     ) !Value {
         const scope = mem.scope();
         defer scope.release();
@@ -37,7 +47,7 @@ pub const RISeq = struct {
         const l = scope.holdRef(literals);
         const c = scope.holdRef(children);
 
-        const cell = try mem.allocCell(RISeq.cellSize(words.len, symbols.len));
+        const cell = try mem.allocCell(RISeq.cellSize(words.len, catches.len, symbols.len));
         const obj: *RISeq = @ptrCast(cell.ptr);
         // The three reference slots default to `absent`, so the cell is traceable
         // from here on even though the stores below have not happened yet.
@@ -45,9 +55,11 @@ pub const RISeq = struct {
             .header = .{ .bits = .{ .layout = .iseq } },
             .name = name,
             .sym_len = @intCast(symbols.len),
+            .catch_len = @intCast(catches.len),
             .insn_len = words.len,
         };
         @memcpy(obj.insns(), words);
+        @memcpy(obj.catchTable(), catches);
         @memcpy(obj.symbolIds(), symbols);
         mem.writeRef(Value.fromHeapPtr(obj), &obj.consts, k.get());
         mem.writeRef(Value.fromHeapPtr(obj), &obj.literals, l.get());
@@ -55,11 +67,16 @@ pub const RISeq = struct {
         return Value.fromHeapPtr(obj);
     }
 
-    /// Total cell size for the two inline regions, aligned for the next object.
-    pub fn cellSize(insn_len: usize, sym_len: usize) usize {
+    /// Total cell size for the three inline regions, aligned for the next object.
+    /// The two word-wide regions come first so the 4-byte symbol ids cannot leave
+    /// the table misaligned.
+    pub fn cellSize(insn_len: usize, catch_len: usize, sym_len: usize) usize {
         return std.mem.alignForward(
             usize,
-            @sizeOf(RISeq) + insn_len * @sizeOf(u64) + sym_len * @sizeOf(SymbolId),
+            @sizeOf(RISeq) +
+                insn_len * @sizeOf(u64) +
+                catch_len * @sizeOf(CatchEntry) +
+                sym_len * @sizeOf(SymbolId),
             @alignOf(RISeq),
         );
     }
@@ -70,9 +87,27 @@ pub const RISeq = struct {
         return items[0..self.insn_len];
     }
 
-    pub fn symbolIds(self: *RISeq) []SymbolId {
+    pub fn catchTable(self: *RISeq) []CatchEntry {
         const bytes: [*]u8 = @ptrCast(self);
         const off = @sizeOf(RISeq) + self.insn_len * @sizeOf(u64);
+        const items: [*]CatchEntry = @ptrCast(@alignCast(bytes + off));
+        return items[0..self.catch_len];
+    }
+
+    /// Where a raise at `pc` in this sequence goes, or null when nothing here
+    /// covers it and the unwind has to continue into the caller.
+    pub fn handlerFor(self: *RISeq, pc: usize) ?usize {
+        for (self.catchTable()) |row| {
+            if (pc >= row.start_pc and pc < row.end_pc) return row.handler_pc;
+        }
+        return null;
+    }
+
+    pub fn symbolIds(self: *RISeq) []SymbolId {
+        const bytes: [*]u8 = @ptrCast(self);
+        const off = @sizeOf(RISeq) +
+            self.insn_len * @sizeOf(u64) +
+            self.catch_len * @sizeOf(CatchEntry);
         const items: [*]SymbolId = @ptrCast(@alignCast(bytes + off));
         return items[0..self.sym_len];
     }
@@ -97,7 +132,7 @@ pub const RISeq = struct {
 
 const testing = std.testing;
 
-test "an ISeq's two inline regions size independently" {
+test "an ISeq's three inline regions size independently" {
     var gc = Gc.init(testing.allocator);
     defer gc.deinit();
     var heap = Heap.init(&gc);
@@ -105,26 +140,42 @@ test "an ISeq's two inline regions size independently" {
 
     const words = [_]u64{ 0, 0, 0, 0 };
     const syms = [_]SymbolId{ @enumFromInt(1), @enumFromInt(2), @enumFromInt(3) };
+    const rows = [_]CatchEntry{
+        .{ .start_pc = 1, .end_pc = 2, .handler_pc = 3 },
+        .{ .start_pc = 0, .end_pc = 4, .handler_pc = 5 },
+    };
     const none = Value.absent;
 
-    const small = try RISeq.init(&heap, @enumFromInt(0), words[0..1], none, none, none, syms[0..1]);
-    const more_words = try RISeq.init(&heap, @enumFromInt(0), words[0..4], none, none, none, syms[0..1]);
-    const more_syms = try RISeq.init(&heap, @enumFromInt(0), words[0..1], none, none, none, syms[0..3]);
+    const small = try RISeq.init(&heap, @enumFromInt(0), words[0..1], none, none, none, syms[0..1], &.{});
+    const more_words = try RISeq.init(&heap, @enumFromInt(0), words[0..4], none, none, none, syms[0..1], &.{});
+    const more_syms = try RISeq.init(&heap, @enumFromInt(0), words[0..1], none, none, none, syms[0..3], &.{});
+    const with_rows = try RISeq.init(&heap, @enumFromInt(0), words[0..1], none, none, none, syms[0..1], rows[0..2]);
 
-    // Both regions have to be in `cellSize`, and each has to be multiplied by its own
+    // Every region has to be in `cellSize`, and each has to be multiplied by its own
     // element width. Growing one at a time is what distinguishes that from a formula
     // that happens to be big enough — a `sym_len * 8` would pass a test that only ever
     // grew the words.
     try testing.expect(object.sizeOf(more_words) > object.sizeOf(small));
     try testing.expect(object.sizeOf(more_syms) > object.sizeOf(small));
-    try testing.expectEqual(RISeq.cellSize(1, 1), object.sizeOf(small));
+    try testing.expect(object.sizeOf(with_rows) > object.sizeOf(small));
+    try testing.expectEqual(RISeq.cellSize(1, 0, 1), object.sizeOf(small));
     try testing.expectEqual(object.sizeOf(small) + 3 * @sizeOf(u64), object.sizeOf(more_words));
 
-    // And the second region has to start after the first, not overlap it: reading the
-    // ids back is the only thing that catches a `symbolIds` offset computed from
-    // `@sizeOf(RISeq)` alone.
+    // And each region has to start after the one before it, not overlap it: reading the
+    // contents back is the only thing that catches an offset computed from
+    // `@sizeOf(RISeq)` alone. The catch table sits between the words and the ids, so
+    // `with_rows` is what catches a `symbolIds` that forgot to skip it.
     try testing.expectEqualSlices(u64, words[0..4], more_words.cast(RISeq).insns());
     try testing.expectEqualSlices(SymbolId, syms[0..3], more_syms.cast(RISeq).symbolIds());
+    try testing.expectEqualSlices(CatchEntry, rows[0..2], with_rows.cast(RISeq).catchTable());
+    try testing.expectEqualSlices(SymbolId, syms[0..1], with_rows.cast(RISeq).symbolIds());
+
+    // Innermost first, so the narrower row wins on a pc both cover.
+    try testing.expectEqual(@as(?usize, 3), with_rows.cast(RISeq).handlerFor(1));
+    try testing.expectEqual(@as(?usize, 5), with_rows.cast(RISeq).handlerFor(2));
+    // `end_pc` is exclusive, and a pc past every row has no handler here.
+    try testing.expectEqual(@as(?usize, null), with_rows.cast(RISeq).handlerFor(4));
+    try testing.expectEqual(@as(?usize, null), small.cast(RISeq).handlerFor(0));
 
     // Empty pools cost no cell at all, which is why they are `absent` rather than
     // zero-capacity buffers.

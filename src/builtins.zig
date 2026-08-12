@@ -4,6 +4,9 @@ const Globals = @import("globals.zig").Globals;
 const vm_interp = @import("backends/vm/interpreter.zig");
 const VM = vm_interp.VM;
 const Value = @import("value.zig").Value;
+const RException = @import("exception.zig").RException;
+const RString = @import("string.zig").RString;
+const RClass = @import("class.zig").RClass;
 
 /// One builtin feature: a name for failure reports and the embedded source.
 const Feature = struct {
@@ -229,6 +232,104 @@ test "symbol literals are interned immediates that carry their name" {
         \\y = :greeting
         \\echo(y)
     ));
+}
+
+test "raise builds an exception, leaves it in errinfo, and stops the program" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    // Nothing rescues yet, so every raise reaches the boundary of `eval` as
+    // `error.RubyException` with the object left behind in `errinfo`. That pairing
+    // is the whole contract stage 1 establishes — the error says "look", the field
+    // says what at.
+    try testing.expectError(error.RubyException, evalSnippet(vm, "raise \"boom\""));
+    try testing.expect(vm.rt.isExceptionInstance(vm.rt.errinfo));
+    try testing.expectEqual(vm.rt.eRuntimeError, vm.rt.classOf(vm.rt.errinfo));
+    try testing.expectEqualStrings("boom", messageOf(vm, vm.rt.errinfo).?);
+
+    // A bare raise: RuntimeError, no message.
+    try testing.expectError(error.RubyException, evalSnippet(vm, "raise"));
+    try testing.expectEqual(vm.rt.eRuntimeError, vm.rt.classOf(vm.rt.errinfo));
+    try testing.expectEqual(null, messageOf(vm, vm.rt.errinfo));
+
+    // A class, reached as an ordinary constant — which is what makes the tree in
+    // `bootstrap` load-bearing rather than decorative.
+    try testing.expectError(error.RubyException, evalSnippet(vm, "raise TypeError, \"nope\""));
+    try testing.expectEqual(vm.rt.eTypeError, vm.rt.classOf(vm.rt.errinfo));
+    try testing.expectEqualStrings("nope", messageOf(vm, vm.rt.errinfo).?);
+
+    // A subclass defined in Ruby inherits `Exception`'s allocator through the
+    // superclass walk in `allocFuncFor`, so `raise MyError` needs no registration.
+    try testing.expectError(error.RubyException, evalSnippet(vm,
+        \\class MyError < StandardError
+        \\end
+        \\raise MyError, "mine"
+    ));
+    try testing.expectEqualStrings("mine", messageOf(vm, vm.rt.errinfo).?);
+    try testing.expectEqualStrings(
+        "MyError",
+        vm.rt.classOf(vm.rt.errinfo).cast(RClass).class2name(),
+    );
+
+    // Raising something that is not a class is a TypeError rather than a cell whose
+    // class word is a fixnum — `newException` checks instead of trusting.
+    try testing.expectError(error.TypeMismatch, evalSnippet(vm, "raise 42, \"x\""));
+
+    // An exception is an ordinary object: `new` reaches `Exception`'s allocator
+    // through the same superclass walk any other class uses, and it dispatches.
+    // `message` falls back to the class name when there is none, so a bare
+    // `raise TypeError` still prints something.
+    //
+    // The snippet runs on its own line before the field is read: under
+    // `-Dgc-compact` the collection inside it relocates `TypeError`, and Zig
+    // evaluates `vm.rt.eTypeError` as an argument *before* the call that moves it.
+    // Same hazard `Runtime.nameClass` documents.
+    const klass = try evalSnippet(vm, "TypeError.new.class");
+    try testing.expectEqual(vm.rt.eTypeError, klass);
+    try testing.expectEqualStrings(
+        "TypeError",
+        (try evalSnippet(vm, "TypeError.new.message")).cast(RString).slice(),
+    );
+}
+
+test "a raise crosses frames on its way out" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    // Two Ruby frames deep. Nothing unwinds them one at a time yet — that is stage
+    // 2 — but the Zig error has to survive the trip and `eval`'s `defer` has to put
+    // `sp` and `fp` back, or the next snippet on this VM runs on a corrupt stack.
+    const entry_sp = vm.sp;
+    const entry_fp = vm.fp;
+    try testing.expectError(error.RubyException, evalSnippet(vm,
+        \\def inner
+        \\  raise "deep"
+        \\end
+        \\def outer
+        \\  inner
+        \\end
+        \\outer
+    ));
+    try testing.expectEqualStrings("deep", messageOf(vm, vm.rt.errinfo).?);
+    try testing.expectEqual(entry_sp, vm.sp);
+    try testing.expectEqual(entry_fp, vm.fp);
+
+    // And the VM still works afterwards.
+    try testing.expectEqual(@as(i64, 3), (try evalSnippet(vm, "1 + 2")).toInt());
+}
+
+/// The message of an exception as bytes, or null when it has none. A helper rather
+/// than `Exception#message` because that method answers the class name for an unset
+/// message, which is the one distinction these tests are checking.
+fn messageOf(vm: *VM, exc: Value) ?[]const u8 {
+    _ = vm;
+    const msg = exc.cast(RException).message;
+    if (!msg.isHeapObject()) return null;
+    return msg.cast(RString).slice();
 }
 
 test "a symbol shares the pool with the method and constant names around it" {

@@ -116,6 +116,7 @@ pub const LirInsn = union(enum) {
     /// `Function.env_size`.
     getlocal: struct { dst: Reg, ep: Reg, offset: u16 },
     setlocal: struct { ep: Reg, offset: u16, src: Reg },
+    get_exception: struct { dst: Reg },
 };
 
 /// Allocate registers for `func` and lower it to a flat LIR.
@@ -1071,6 +1072,7 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
         .get_ep => "get_ep",
         .getlocal => "getlocal",
         .setlocal => "setlocal",
+        .get_exception => "getexc",
     });
 
     switch (insn) {
@@ -1199,6 +1201,7 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try w.print(", [{d}], ", .{x.offset});
             try writeReg(x.src, w);
         },
+        .get_exception => |x| try writeReg(x.dst, w),
     }
 }
 

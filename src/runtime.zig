@@ -16,6 +16,7 @@ const hash = @import("hash.zig");
 const RHash = hash.RHash;
 const RNumeric = @import("numeric.zig").RNumeric;
 const RObject = object.RObject;
+const RException = @import("exception.zig").RException;
 const ObjectHeader = object.ObjectHeader;
 
 /// Errors a method call can surface. Kept here (not on the interpreter) so native
@@ -26,6 +27,7 @@ pub const Error = error{
     TypeMismatch,
     NotImplemented,
     OutOfMemory,
+    RubyException,
 };
 
 /// A native (Zig-implemented) method: `(runtime, receiver, args) -> value`. `args`
@@ -73,6 +75,19 @@ pub const Runtime = struct {
     cFalseClass: Value = Value.absent,
     cSymbol: Value = Value.absent,
     mKernel: Value = Value.absent,
+
+    cException: Value = Value.absent,
+    eStandardError: Value = Value.absent,
+    eRuntimeError: Value = Value.absent,
+    eNoMethodError: Value = Value.absent,
+    eArgumentError: Value = Value.absent,
+    eNameError: Value = Value.absent,
+    eTypeError: Value = Value.absent,
+    eLocalJumpError: Value = Value.absent,
+    eSystemStackError: Value = Value.absent,
+
+    /// The in flight exception or `nil`
+    errinfo: Value = Value.qnil,
 
     /// The lexical scope a top-level program runs in: `Object`, with nothing outside
     /// it. `VM.eval` hands this to the outermost frame as its `%cref` argument, which
@@ -135,6 +150,16 @@ pub const Runtime = struct {
         self.cFalseClass = try self.defineClassUnder(self.cObject, "FalseClass", self.cObject);
         self.cSymbol = try self.defineClass("Symbol", self.cObject);
 
+        self.cException = try self.defineClass("Exception", self.cObject);
+        self.eStandardError = try self.defineClass("StandardError", self.cException);
+        self.eRuntimeError = try self.defineClass("RuntimeError", self.eStandardError);
+        self.eArgumentError = try self.defineClass("ArgumentError", self.eStandardError);
+        self.eTypeError = try self.defineClass("TypeError", self.eStandardError);
+        self.eNameError = try self.defineClass("NameError", self.eStandardError);
+        self.eNoMethodError = try self.defineClass("NoMethodError", self.eNameError);
+        self.eLocalJumpError = try self.defineClass("LocalJumpError", self.eStandardError);
+        self.eSystemStackError = try self.defineClass("SystemStackError", self.cException);
+
         // The outermost lexical scope, now that there is an `Object` for it to name.
         self.top_cref = try RCRef.init(&self.heap, self.cObject, Value.qnil, .public);
 
@@ -146,6 +171,7 @@ pub const Runtime = struct {
         try self.includeModule(self.cObject, self.mKernel);
 
         try RObject.initialize(self);
+        try RException.initialize(self);
         try RNumeric.initialize(self);
         try RString.initialize(self);
         try RArray.initialize(self);
@@ -513,6 +539,28 @@ pub const Runtime = struct {
 
     pub fn newString(self: *Runtime, bytes: []const u8) !Value {
         return RString.init(&self.heap, bytes, self.cString);
+    }
+
+    /// Build an exception of `class` with `message`, for a raise from Zig.
+    pub fn newException(self: *Runtime, class: Value, message: Value) !Value {
+        if (!object.isClass(class)) return error.TypeMismatch;
+        return RException.init(&self.heap, class, message);
+    }
+
+    pub fn isExceptionInstance(self: *const Runtime, v: Value) bool {
+        _ = self;
+        return v.isHeapObject() and object.headerOf(v).bits.layout == .exception;
+    }
+
+    /// Build an exception and report it as in flight. Every interpreter site that
+    /// used to `return error.SomethingRubyish` becomes a call to this.
+    pub fn raiseWith(self: *Runtime, class: Value, message: []const u8) Error {
+        // If building the message or the exception fails there is nothing better to
+        // report than the allocation failure itself, so let it propagate: an
+        // out-of-memory during a raise is not a Ruby-level condition.
+        const msg = self.newString(message) catch |err| return err;
+        self.errinfo = self.newException(class, msg) catch |err| return err;
+        return error.RubyException;
     }
 
     pub fn dupString(self: *Runtime, src: Value) !Value {
