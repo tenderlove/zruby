@@ -261,6 +261,7 @@ fn whyEvalStopped(err: vm_interp.VM.Error) []const u8 {
         error.StackOverflow => "it nested too deeply — out of value stack",
         error.NameError => "it reads a constant nothing has defined",
         error.NotAClass => "it opens a class body on a constant that is not a class, or under something that is not a class or module",
+        error.NotAModule => "it opens a module body on a constant that is not a module",
         error.SuperClassMismatch => "it reopens a class with an explicit superclass different from the one it already has",
         error.SuperClassMustBeAClass => "it names a superclass expression that is not a class",
         error.NoBlockGiven => "it yields in a method that was called without a block",
@@ -293,6 +294,11 @@ fn showValue(w: *std.Io.Writer, value: Value) !void {
             //.class => return w.writeAll(value.cast(RClass).name),
             .class => return w.writeAll(value.cast(RClass).class2name()),
             .module => return w.writeAll(value.cast(RClass).class2name()),
+            // Never a result either: an iclass lives inside a superclass chain, and no
+            // lookup hands one back. CRuby prints it the same way, for the same reason.
+            .iclass => return w.print("#<IClass:{s}>", .{
+                object.headerOf(value).class.cast(RClass).class2name(),
+            }),
             .array => {
                 try w.writeAll("[");
                 for (value.cast(RArray).slice(), 0..) |elem, i| {

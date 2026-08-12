@@ -136,3 +136,50 @@ test "Integer#times is a Ruby-implemented iterator" {
     // NoBlockGiven error.
     try testing.expectEqual(5, (try evalSnippet(vm, "5.times")).toInt());
 }
+
+test "a module defined in Ruby can be included, and its methods dispatch" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    const v = try evalSnippet(vm,
+        \\module Foo
+        \\  def bar
+        \\    42
+        \\  end
+        \\end
+        \\class Baz
+        \\  include Foo
+        \\end
+        \\Baz.new.bar
+    );
+    try testing.expectEqual(@as(i64, 42), v.toInt());
+
+    // `hash` and `class` still answer now that `Kernel` owns them rather than
+    // `Object`, and reach a Ruby-defined class through the same ancestry walk.
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, "x = Baz.new\nx.hash == x.hash"));
+    try testing.expectEqual(Value.qfalse, try evalSnippet(vm, "Baz.new.hash == Baz.new.hash"));
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, "Baz.new.class == Baz"));
+
+    // `include A, B` applies its arguments in reverse, so `A` ends up nearest and
+    // wins. Here rather than in a Zig test because the argument list has to be in
+    // slots the collector rewrites, and the VM's register file is exactly that.
+    const which = try evalSnippet(vm,
+        \\module A
+        \\  def which
+        \\    1
+        \\  end
+        \\end
+        \\module B
+        \\  def which
+        \\    2
+        \\  end
+        \\end
+        \\class Both
+        \\  include A, B
+        \\end
+        \\Both.new.which
+    );
+    try testing.expectEqual(@as(i64, 1), which.toInt());
+}

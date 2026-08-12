@@ -198,6 +198,10 @@ pub const Scope = struct {
                         x.cref = x.cref.resolve();
                         x.superclass = x.superclass.resolve();
                     },
+                    .define_module => |*x| {
+                        x.cbase = x.cbase.resolve();
+                        x.cref = x.cref.resolve();
+                    },
                     .get_cbase => |*x| x.cref = x.cref.resolve(),
                     .makeblock => |*x| {
                         x.self = x.self.resolve();
@@ -288,6 +292,16 @@ pub const Scope = struct {
             .name = name,
             .cref = cref,
             .superclass = superclass,
+            .func = func,
+        } });
+    }
+
+    pub fn pushDefineModule(self: *Scope, cbase: *Insn, name: []const u8, cref: *Insn, func: *Function) !*Insn {
+        try self.children.append(self.allocator, func);
+        return try self.pushInsn(.{ .define_module = .{
+            .cbase = cbase,
+            .name = name,
+            .cref = cref,
             .func = func,
         } });
     }

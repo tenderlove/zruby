@@ -52,6 +52,7 @@ pub const Compiler = struct {
             c.PM_LOCAL_VARIABLE_OPERATOR_WRITE_NODE => try cc.compileLocalVariableOperatorWriteNode(scope, @ptrCast(node)),
             c.PM_LOCAL_VARIABLE_READ_NODE => try cc.compileLocalVariableReadNode(scope, @ptrCast(node)),
             c.PM_LOCAL_VARIABLE_WRITE_NODE => try cc.compileLocalVariableWriteNode(scope, @ptrCast(node)),
+            c.PM_MODULE_NODE => try cc.compileModuleNode(scope, @ptrCast(node)),
             c.PM_NEXT_NODE => try cc.compileNextNode(scope, @ptrCast(node)),
             c.PM_NIL_NODE => try scope.pushLoadNil(),
             c.PM_OR_NODE => try cc.compileOrNode(scope, @ptrCast(node)),
@@ -328,6 +329,10 @@ pub const Compiler = struct {
             },
             c.PM_CLASS_NODE => blk: {
                 const cast: *const c.pm_class_node_t = @ptrCast(ast_node);
+                break :blk try cc.globals.getString(cc.stringFromId(cast.*.name));
+            },
+            c.PM_MODULE_NODE => blk: {
+                const cast: *const c.pm_module_node_t = @ptrCast(ast_node);
                 break :blk try cc.globals.getString(cc.stringFromId(cast.*.name));
             },
             c.PM_BLOCK_NODE => "block",
@@ -662,6 +667,30 @@ pub const Compiler = struct {
         const value = try cc.compileNode(scope, @ptrCast(node.*.value));
         _ = try scope.pushSetConstant(cref, constant_name, value);
         return value;
+    }
+
+    fn compileModuleNode(cc: *Compiler, scope: *Scope, node: *const c.pm_module_node_t) !*Insn {
+        const cref = try scope.readVariable(try cc.dedupString("%cref"), scope.currentBlock());
+
+        const path = node.*.constant_path;
+        const cbase = switch (c.PM_NODE_TYPE(path)) {
+            c.PM_CONSTANT_READ_NODE => try scope.pushGetCbase(cref),
+            c.PM_CONSTANT_PATH_NODE => blk: {
+                const cast: *const c.pm_constant_path_node_t = @ptrCast(path);
+                // No parent means `class ::Foo` — the root cbase isn't wired yet.
+                const parent = cast.*.parent orelse return error.NotImplementedError;
+                break :blk try cc.compileNode(scope, parent);
+            },
+            else => return error.NotImplementedError,
+        };
+
+        const module_name = try cc.globals.getString(cc.stringFromId(node.*.name));
+
+        const scope_node = try prism.pmNewScopeNode(@ptrCast(node));
+        const module_scope = try cc.compileScopeNode(scope, &scope_node);
+        const body_cfg = try module_scope.cfg(cc.allocator);
+
+        return try scope.pushDefineModule(cbase, module_name, cref, body_cfg);
     }
 
     fn compileNextNode(cc: *Compiler, scope: *Scope, node: *const c.pm_next_node_t) !*Insn {

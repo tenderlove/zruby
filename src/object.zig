@@ -33,6 +33,7 @@ pub const Layout = enum(u8) {
     cref,
     block,
     object,
+    iclass,
     // bignum, ... (later)
 };
 
@@ -119,9 +120,9 @@ pub const RObject = struct {
 
     /// The Zig bootstrap hook, unrelated to `objInitialize` above despite the word.
     pub fn initialize(rt: *Runtime) !void {
-        try rt.defineMethod(rt.cObject, "class", objClass, 0);
-        try rt.defineMethod(rt.cObject, "hash", objHash, 0);
-        try rt.defineFrameSpecialMethod(rt.cObject, "block_given?", .block_given, 0);
+        try rt.defineMethod(rt.mKernel, "class", objClass, 0);
+        try rt.defineMethod(rt.mKernel, "hash", objHash, 0);
+        try rt.defineFrameSpecialMethod(rt.mKernel, "block_given?", .block_given, 0);
         try rt.defineMethod(rt.cBasicObject, "initialize", objInitialize, 0);
         try rt.defineMethod(rt.cBasicObject, "==", objEqual, 1);
         try rt.defineAllocFunc(rt.cBasicObject, objectAlloc);
@@ -140,6 +141,21 @@ pub inline fn isClass(v: Value) bool {
 
 pub inline fn isModule(v: Value) bool {
     return v.isHeapObject() and headerOf(v).bits.layout == .module;
+}
+
+pub inline fn isIClass(v: Value) bool {
+    return v.isHeapObject() and headerOf(v).bits.layout == .iclass;
+}
+
+pub inline fn tableOwner(v: Value) Value {
+    return if (isIClass(v)) headerOf(v).class else v;
+}
+
+/// The next *real* class up the chain, skipping iclasses
+pub inline fn superclassOf(v: Value) Value {
+    var s = v.cast(RClass).super;
+    while (isIClass(s)) s = s.cast(RClass).super;
+    return s;
 }
 
 /// Hash observed, but still recomputed from the address on every read.
@@ -218,7 +234,7 @@ fn baseSizeOf(v: Value) usize {
         // Note that this reads only `bits.layout`, never `class`: a classless cell
         // (mid-bootstrap, or an `ArrayBuffer`) sizes correctly, and no moving plan
         // can hand us a stale class here because we never look.
-        .class, .module => @sizeOf(RClass),
+        .class, .module, .iclass => @sizeOf(RClass),
         .method => @sizeOf(RMethod),
         .cref => @sizeOf(RCRef),
         .block => @sizeOf(RBlock),
@@ -249,10 +265,7 @@ pub fn forEachReference(
     switch (header.bits.layout) {
         .string => {}, // raw bytes — nothing to trace
         .object => {},
-        // A class's own reference is its superclass, so an ancestor outlives every
-        // descendant. Its name is a static string, not an object. The method table
-        // will add one more slot here. A module shares the layout, minus a superclass.
-        .class, .module => {
+        .class, .module, .iclass => {
             const cls = v.cast(RClass);
             if (cls.super.isHeapObject()) visit(ctx, &cls.super);
             if (cls.classpath.isHeapObject()) visit(ctx, &cls.classpath);
@@ -334,7 +347,7 @@ pub fn forEachReference(
 pub fn finalize(v: Value, backing: std.mem.Allocator) void {
     _ = backing;
     switch (headerOf(v).bits.layout) {
-        .string, .array, .array_buffer, .class, .module, .const_table, .hash, .st_hash, .method, .iseq, .cref, .block, .object => {},
+        .string, .array, .array_buffer, .class, .module, .iclass, .const_table, .hash, .st_hash, .method, .iseq, .cref, .block, .object => {},
     }
 }
 

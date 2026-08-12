@@ -233,6 +233,10 @@ pub const IonGraph = struct {
                 try out.append(a, @intCast(d.cref.id));
                 try out.append(a, @intCast(d.superclass.id));
             },
+            .define_module => |d| {
+                try out.append(a, @intCast(d.cbase.id));
+                try out.append(a, @intCast(d.cref.id));
+            },
             .makeblock => |m| {
                 try out.append(a, @intCast(m.self.id));
                 try out.append(a, @intCast(m.cref.id));
@@ -347,6 +351,7 @@ pub const IonGraph = struct {
             .call => "call",
             .define_method => "def_method",
             .define_class => "def_class",
+            .define_module => "def_module",
             .makeblock => "mkblock",
             .invokeblock => "invkblock",
             .jump => "jump",
@@ -412,6 +417,7 @@ pub const IonGraph = struct {
 
             .define_method => |i| try w.print(" %{s}", .{i.name}),
             .define_class => |i| try w.print(" %{s}", .{i.name}),
+            .define_module => |i| try w.print(" %{s}", .{i.name}),
             .makeblock => |i| {
                 try w.print(" ", .{});
                 try writeRef(w, i.self);

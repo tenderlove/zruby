@@ -8,6 +8,7 @@ pub const InstructionList = std.DoublyLinkedList;
 pub const InstructionName = enum {
     call,
     define_method,
+    define_module,
     define_class,
     makeblock,
     invokeblock,
@@ -87,6 +88,13 @@ pub const Instruction = union(InstructionName) {
         cref: *Insn,
         func: *Function,
         arity: u8,
+    },
+
+    define_module: struct {
+        cbase: *Insn,
+        name: []const u8,
+        cref: *Insn,
+        func: *Function,
     },
 
     define_class: struct {
@@ -202,6 +210,8 @@ pub const Instruction = union(InstructionName) {
             .phi => |x| .{ .rest = x.params.items },
             .define_method => |x| .{ .head = x.recv, .head2 = x.cref },
             .define_class => |x| .{ .head = x.cbase, .head2 = x.cref, .head3 = x.superclass },
+            // Same inputs as `define_class`, minus the superclass a module cannot have.
+            .define_module => |x| .{ .head = x.cbase, .head2 = x.cref },
             .makeblock => |x| .{ .head = x.self, .head2 = x.cref, .head3 = x.block },
             .invokeblock => |x| .{ .head = x.block, .rest = x.params.items },
             .get_constant => |x| .{ .head = x.cref },
@@ -306,7 +316,7 @@ pub const InstructionListNode = struct {
             // must survive DCE even when its stored value looks otherwise dead.
             // `getlocal` is an ordinary load and `get_ep` a pure address calc:
             // kept only if used, which is what lets an unused reload fold away.
-            .call, .define_method, .define_class, .invokeblock, .jump, .cond, .leave, .get_constant, .set_constant, .setlocal => true,
+            .call, .define_method, .define_class, .define_module, .invokeblock, .jump, .cond, .leave, .get_constant, .set_constant, .setlocal => true,
             .loadi, .loadstr, .loadnil, .loadtrue, .loadfalse, .loadcref, .loadblock, .get_cbase, .getparam, .get_ep, .getlocal, .phi, .tst, .makeblock => false,
         };
     }

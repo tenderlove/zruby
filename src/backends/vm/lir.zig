@@ -78,6 +78,7 @@ pub const LirInsn = union(enum) {
     get_cbase: struct { dst: Reg, cref: Reg },
     tst: struct { dst: Reg, src: Reg },
     define_method: struct { cref: Reg, name: []const u8, func: *Function, arity: u8 },
+    define_module: struct { cbase: Reg, cref: Reg, name: []const u8, func: *Function },
     define_class: struct { cbase: Reg, cref: Reg, super: Reg, name: []const u8, func: *Function },
 
     make_block: struct { dst: Reg, self: Reg, cref: Reg, blk: Reg, arity: u8, func: *Function },
@@ -391,6 +392,7 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval, sp
                     .arity = x.arity,
                 } }),
                 .define_class => |x| try emitDefineClass(mem, arena, &out, &site, insn, x),
+                .define_module => |x| try emitDefineModule(mem, arena, &out, &site, insn, x),
                 .makeblock => |x| try out.append(mem, .{ .make_block = .{
                     .dst = site.write(insn),
                     .self = try site.read(x.self),
@@ -652,6 +654,32 @@ fn emitCall(
 fn appendMove(arena: std.mem.Allocator, list: *std.ArrayList(Move), src: Home, dst: Home) !void {
     const move: Move = .{ .src = src, .dst = dst };
     if (!move.isIdentity()) try list.append(arena, move);
+}
+
+fn emitDefineModule(
+    mem: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    out: *std.ArrayList(LirInsn),
+    site: *Site,
+    insn: *Insn,
+    dc: @FieldType(ir.Instruction, "define_module"),
+) !void {
+    const pos = insn.resolve().id;
+
+    const cbase = try site.read(dc.cbase);
+    const cref = try site.read(dc.cref);
+
+    const saved = try survivors(arena, site.layout.intervals, pos);
+    try emitPushRun(mem, out, saved);
+
+    try out.append(mem, .{ .define_module = .{
+        .cbase = cbase,
+        .cref = cref,
+        .name = dc.name,
+        .func = dc.func,
+    } });
+
+    try emitResultTail(mem, out, site.layout, insn, saved);
 }
 
 /// The class body is entered like a callee, so the site is bracketed like a call
@@ -1023,6 +1051,7 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
         .tst => "tst",
         .define_method => "def",
         .define_class => "defclass",
+        .define_module => "defmodule",
         .make_block => "mkblock",
         .invoke_block => "invkblock",
         .call => "call",
@@ -1089,6 +1118,11 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try writeReg(x.cref, w);
             try w.print(", ", .{});
             try writeReg(x.super, w);
+        },
+        .define_module => |x| {
+            try writeReg(x.cbase, w);
+            try w.print(", %{s}, ", .{x.name});
+            try writeReg(x.cref, w);
         },
         .get_cbase => |x| {
             try writeReg(x.dst, w);

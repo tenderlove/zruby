@@ -1128,3 +1128,45 @@ test "a stable edge validates without the barrier firing again" {
         slots[0].cast(RArray).slice()[0].cast(RString).slice(),
     );
 }
+
+test "a module reachable only through an iclass survives compaction, splice and all" {
+    var gc = compactingGc();
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    // What `class C < B; include M; end` builds: `C -> iclass(M) -> B`. Nothing names
+    // the module or the iclass but the chain itself, so both can only be found by
+    // tracing — the module through the iclass's `header.class`, the iclass through
+    // `C.super`.
+    const base = try RClass.init(&heap, Value.qnil, Value.qnil, Value.absent);
+    const mod = try RClass.initModule(&heap, Value.qnil, Value.absent);
+    const name: @import("../symbol.zig").SymbolId = @enumFromInt(1);
+    try mod.cast(RClass).constSet(&heap, name, Value.fromInt(7));
+
+    const cls = try RClass.init(&heap, Value.qnil, base, Value.absent);
+    const ic = try RClass.initIClass(&heap, mod, cls.cast(RClass).super);
+    cls.cast(RClass).setSuper(&heap, ic);
+
+    var slots = [_]Value{cls};
+    var roots = Roots{ .slots = &slots };
+    _ = gc.collect(&heap, &roots);
+
+    // Every link is a slot the collector had to rewrite: `C.super`, the iclass's
+    // `header.class`, and the iclass's own `super`. A missed one leaves the walk
+    // reading a freed cell rather than merely losing a method.
+    const moved_cls = slots[0];
+    const moved_ic = moved_cls.cast(RClass).super;
+    try testing.expect(object.isIClass(moved_ic));
+    try testing.expect(gc.isLive(moved_ic));
+    try testing.expect(moved_ic.raw() != ic.raw());
+
+    const moved_mod = object.tableOwner(moved_ic);
+    try testing.expect(gc.isLive(moved_mod));
+    try testing.expect(moved_mod.raw() != mod.raw());
+    try testing.expectEqual(Value.fromInt(7), moved_mod.cast(RClass).constGet(name));
+
+    // And the real superclass is still behind the splice.
+    try testing.expect(gc.isLive(moved_ic.cast(RClass).super));
+    try testing.expectEqual(moved_ic.cast(RClass).super, object.superclassOf(moved_cls));
+}

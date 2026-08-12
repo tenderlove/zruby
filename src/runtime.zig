@@ -71,6 +71,7 @@ pub const Runtime = struct {
     cNilClass: Value = Value.absent,
     cTrueClass: Value = Value.absent,
     cFalseClass: Value = Value.absent,
+    mKernel: Value = Value.absent,
 
     /// The lexical scope a top-level program runs in: `Object`, with nothing outside
     /// it. `VM.eval` hands this to the outermost frame as its `%cref` argument, which
@@ -137,6 +138,11 @@ pub const Runtime = struct {
 
         self.id_initialize = try self.intern("initialize");
 
+        // Before `RObject.initialize`, which defines methods on it. `Object` includes
+        // it, so everything inherits from `Object` finds them.
+        self.mKernel = try self.defineModule("Kernel");
+        try self.includeModule(self.cObject, self.mKernel);
+
         try RObject.initialize(self);
         try RNumeric.initialize(self);
         try RString.initialize(self);
@@ -167,6 +173,10 @@ pub const Runtime = struct {
 
     fn classBoot(self: *Runtime, name: Value, super: Value) !Value {
         return try RClass.init(&self.heap, name, super, self.cClass);
+    }
+
+    fn moduleBoot(self: *Runtime, name: Value) !Value {
+        return try RClass.initModule(&self.heap, name, self.cModule);
     }
 
     pub fn intern(self: *Runtime, string: []const u8) !SymbolId {
@@ -212,7 +222,7 @@ pub const Runtime = struct {
 
         if (outer.cast(RClass).constGet(n)) |constant| {
             if (object.isClass(constant)) {
-                if (constant.cast(RClass).super == super) {
+                if (object.superclassOf(constant) == super) {
                     return constant;
                 } else {
                     return error.SuperClassMismatch;
@@ -250,8 +260,41 @@ pub const Runtime = struct {
             if (!object.isModule(constant)) return error.NotAModule;
             return constant;
         } else {
-            const mod = try RClass.initModule(&self.heap, try self.newString(name), self.cModule);
+            const mod = try self.moduleBoot(try self.newString(name));
             return try self.defineConst(name, mod);
+        }
+    }
+
+    /// Is `owner` already somewhere in `klass`'s ancestry? Compared by table owner, so
+    /// a module reached through an iclass counts as present.
+    fn chainHas(klass: Value, owner: Value) bool {
+        var c = klass;
+        while (c.isHeapObject()) : (c = c.cast(RClass).super) {
+            if (object.tableOwner(c) == owner) return true;
+        }
+        return false;
+    }
+
+    pub fn includeModule(self: *Runtime, klass: Value, mod: Value) !void {
+        if (!object.isModule(mod)) return error.TypeMismatch;
+
+        const scope = self.heap.scope();
+        defer scope.release();
+        // Allocating an iclass can move any of these, so the walk reads them all back
+        // through handles rather than from the by-value copies it was handed.
+        const cls = scope.holdRef(klass);
+        const insert = scope.holdRef(klass);
+        const cursor = scope.holdRef(mod);
+
+        while (cursor.get().isHeapObject()) : (cursor.set(cursor.get().cast(RClass).super)) {
+            const owner = object.tableOwner(cursor.get());
+            if (chainHas(cls.get(), owner)) continue;
+
+            // `initIClass` holds both arguments, so reading them here is safe; `insert`
+            // is re-read after it returns.
+            const ic = try RClass.initIClass(&self.heap, owner, insert.get().cast(RClass).super);
+            insert.get().cast(RClass).setSuper(&self.heap, ic);
+            insert.set(ic);
         }
     }
 
@@ -286,7 +329,7 @@ pub const Runtime = struct {
 
         var klass = innermost.crefClass().cast(RClass).super;
         while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
-            if (klass.cast(RClass).constGet(id)) |found| return found;
+            if (object.tableOwner(klass).cast(RClass).constGet(id)) |found| return found;
         }
 
         return null;
@@ -335,6 +378,31 @@ pub const Runtime = struct {
         try self.methodTableSet(cls.get(), id, m.get());
     }
 
+    pub fn defineModuleISeq(self: *Runtime, cbase: Value, id: SymbolId, outer_cref: Value, iseq: Value) !Value {
+        const scope = self.heap.scope();
+        defer scope.release();
+        // All by-value copies out of VM registers, invisible to the collector.
+        const base = scope.holdRef(cbase);
+        const outer = scope.holdRef(outer_cref);
+        const seq = scope.holdRef(iseq);
+
+        if (!object.isClass(base.get()) and !object.isModule(base.get())) return error.NotAClass;
+
+        const cls = if (base.get().cast(RClass).constGet(id)) |existing| reopen: {
+            if (!object.isModule(existing)) return error.NotAModule;
+            break :reopen scope.holdRef(existing);
+        } else create: {
+            const classpath = try self.newString(self.symbols.nameOf(id));
+            const created = scope.holdRef(try self.moduleBoot(classpath));
+            // Set the class constant before executing the class body.
+            try self.constSet(base.get(), id, created.get());
+            break :create created;
+        };
+
+        const cref = scope.holdRef(try RCRef.init(&self.heap, cls.get(), outer.get(), .public));
+        return try RMethod.initISeq(&self.heap, seq.get(), cref.get(), 0, .public);
+    }
+
     /// Returns an RMethod that is used as the context for evaluating the
     /// class body.  The RMethod points at the cbase for the current class, so
     /// everything will look up the right class.
@@ -352,7 +420,7 @@ pub const Runtime = struct {
 
         const cls = if (base.get().cast(RClass).constGet(id)) |existing| reopen: {
             if (!object.isClass(existing)) return error.NotAClass;
-            if (sup.get() != Value.qnil and existing.cast(RClass).super != sup.get()) {
+            if (sup.get() != Value.qnil and object.superclassOf(existing) != sup.get()) {
                 return error.SuperClassMismatch;
             }
             break :reopen scope.holdRef(existing);
@@ -405,7 +473,7 @@ pub const Runtime = struct {
         _ = self;
         var klass = class;
         while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
-            if (klass.cast(RClass).alloc_func) |f| return f;
+            if (object.tableOwner(klass).cast(RClass).alloc_func) |f| return f;
         }
         return null;
     }
@@ -413,7 +481,7 @@ pub const Runtime = struct {
     pub fn findMethod(self: *Runtime, recv: Value, id: SymbolId) ?Value {
         var klass = self.classOf(recv);
         while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
-            const mt = klass.cast(RClass).method_table;
+            const mt = object.tableOwner(klass).cast(RClass).method_table;
             if (mt.isHeapObject()) {
                 if (mt.cast(hash.SymbolIdHash).get(id)) |mv| return mv;
             }
@@ -601,10 +669,19 @@ test "the bootstrap classes including the knot Class.class == Class" {
     };
 
     for (classes) |c| {
-        try testing.expectEqual(c.super, c.class.cast(RClass).super);
+        // `superclassOf`, not the raw `super`: `Object` includes `Kernel`, so its own
+        // `super` is that iclass and `BasicObject` is one link further up.
+        try testing.expectEqual(c.super, object.superclassOf(c.class));
         try testing.expectEqual(rt.cClass, c.class.cast(RClass).header.class);
         try testing.expectEqualStrings(c.name, c.class.cast(RClass).class2name());
     }
+
+    // And that link is really there, rather than the walk having been made lenient:
+    // `Object`'s immediate superclass is the iclass standing for `Kernel`.
+    const spliced = rt.cObject.cast(RClass).super;
+    try testing.expect(object.isIClass(spliced));
+    try testing.expectEqual(rt.mKernel, object.tableOwner(spliced));
+    try testing.expectEqual(rt.cBasicObject, spliced.cast(RClass).super);
 }
 
 test "classOf answers for every kind of Value, immediates included" {
@@ -877,4 +954,190 @@ test "a class that defines its own allocator overrides the inherited one" {
     const s = try rt.dispatch(try rt.intern("allocate"), rt.cString, &.{});
     try testing.expectEqual(object.Layout.string, object.headerOf(s).bits.layout);
     try testing.expectEqual(rt.cString, rt.classOf(s));
+}
+
+/// Distinguishable answers for the include-ordering tests below, where which method
+/// was found matters and what it computes does not.
+fn answers1(_: *Runtime, _: Value, _: []const Value) Error!Value {
+    return Value.fromInt(1);
+}
+
+fn answers2(_: *Runtime, _: Value, _: []const Value) Error!Value {
+    return Value.fromInt(2);
+}
+
+/// How many links `klass`'s ancestry has, iclasses included — what the duplicate
+/// check is there to keep from growing.
+fn chainLength(klass: Value) usize {
+    var n: usize = 0;
+    var c = klass;
+    while (c.isHeapObject()) : (c = c.cast(RClass).super) n += 1;
+    return n;
+}
+
+test "an included module's methods are callable on instances of the including class" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    // Held, not copied: every `defineMethod` and `defineClass` below allocates, and
+    // under a moving collector a by-value class goes stale at the first one.
+    const scope = rt.heap.scope();
+    defer scope.release();
+
+    const mod = scope.holdRef(try rt.defineModule("M"));
+    try rt.defineMethod(mod.get(), "before", answers1, 0);
+
+    const cls = scope.holdRef(try rt.defineClass("C", rt.cObject));
+    try rt.includeModule(cls.get(), mod.get());
+
+    // Defined on the module *after* the include. The iclass holds no table of its
+    // own — only the module it stands for — so the lookup reaches this. An iclass
+    // that copied `method_table` at include time would miss it.
+    try rt.defineMethod(mod.get(), "after", answers2, 0);
+
+    const obj = scope.holdRef(try rt.dispatch(try rt.intern("allocate"), cls.get(), &.{}));
+    try testing.expectEqual(1, (try rt.dispatch(try rt.intern("before"), obj.get(), &.{})).toInt());
+    try testing.expectEqual(2, (try rt.dispatch(try rt.intern("after"), obj.get(), &.{})).toInt());
+}
+
+test "a constant on an included module resolves through the including class" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+
+    const mod = scope.holdRef(try rt.defineModule("M"));
+    const id = try rt.intern("K");
+    try rt.constSet(mod.get(), id, Value.fromInt(99));
+
+    const cls = scope.holdRef(try rt.defineClass("C", rt.cObject));
+    try rt.includeModule(cls.get(), mod.get());
+
+    // A cref naming `C` and nothing outside it, so the answer can only come from the
+    // ancestor walk — the lexical loop above it finds nothing.
+    const cref = scope.holdRef(try RCRef.init(&rt.heap, cls.get(), Value.qnil, .public));
+    try testing.expectEqual(Value.fromInt(99), rt.crefConstGet(cref.get(), id).?);
+}
+
+test "including the same module twice does not lengthen the ancestry" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+
+    const mod = scope.holdRef(try rt.defineModule("M"));
+    const cls = scope.holdRef(try rt.defineClass("C", rt.cObject));
+
+    const before = chainLength(cls.get());
+    try rt.includeModule(cls.get(), mod.get());
+    const once = chainLength(cls.get());
+    try testing.expectEqual(before + 1, once);
+
+    try rt.includeModule(cls.get(), mod.get());
+    try testing.expectEqual(once, chainLength(cls.get()));
+
+    // The same skip covers inheritance: `D < C` already has `M` in its chain, so
+    // including it again splices nothing.
+    const sub = scope.holdRef(try rt.defineClass("D", cls.get()));
+    const sub_before = chainLength(sub.get());
+    try rt.includeModule(sub.get(), mod.get());
+    try testing.expectEqual(sub_before, chainLength(sub.get()));
+}
+
+test "including a module brings in what that module itself includes" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+
+    const a = scope.holdRef(try rt.defineModule("A"));
+    try rt.defineMethod(a.get(), "from_a", answers1, 0);
+
+    const b = scope.holdRef(try rt.defineModule("B"));
+    try rt.includeModule(b.get(), a.get());
+
+    const cls = scope.holdRef(try rt.defineClass("C", rt.cObject));
+    try rt.includeModule(cls.get(), b.get());
+
+    const obj = scope.holdRef(try rt.dispatch(try rt.intern("allocate"), cls.get(), &.{}));
+    try testing.expectEqual(1, (try rt.dispatch(try rt.intern("from_a"), obj.get(), &.{})).toInt());
+
+    // And in Ruby's order — `[C, B, A]`, so `B` shadows `A`, not the other way round.
+    const first = cls.get().cast(RClass).super;
+    try testing.expectEqual(b.get(), object.tableOwner(first));
+    try testing.expectEqual(a.get(), object.tableOwner(first.cast(RClass).super));
+}
+
+test "the last include wins when two modules define the same method" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+
+    const a = scope.holdRef(try rt.defineModule("A"));
+    try rt.defineMethod(a.get(), "foo", answers1, 0);
+    const b = scope.holdRef(try rt.defineModule("B"));
+    try rt.defineMethod(b.get(), "foo", answers2, 0);
+
+    const cls = scope.holdRef(try rt.defineClass("C", rt.cObject));
+    try rt.includeModule(cls.get(), a.get());
+    try rt.includeModule(cls.get(), b.get());
+
+    const obj = scope.holdRef(try rt.dispatch(try rt.intern("allocate"), cls.get(), &.{}));
+    try testing.expectEqual(2, (try rt.dispatch(try rt.intern("foo"), obj.get(), &.{})).toInt());
+}
+
+test "Module#include rejects an argument that is not a module" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+    const cls = scope.holdRef(try rt.defineClass("C", rt.cObject));
+
+    // Ruby's TypeError. A Fixnum, so the stack literal holds nothing the collector
+    // could move — the multi-module case needs arguments in rooted slots, and is
+    // tested through the VM in `builtins.zig` for that reason.
+    try testing.expectError(
+        error.TypeMismatch,
+        rt.dispatch(try rt.intern("include"), cls.get(), &.{Value.fromInt(1)}),
+    );
+}
+
+test "Kernel owns hash, class and block_given?, and Object finds them through it" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    // Not on `Object` itself — the whole point of the move — but reachable from any
+    // object, because `Object` includes `Kernel`.
+    for ([_][]const u8{ "hash", "class", "block_given?" }) |name| {
+        const id = try rt.intern(name);
+        const kernel_mt = rt.mKernel.cast(RClass).method_table;
+        try testing.expect(kernel_mt.cast(hash.SymbolIdHash).get(id) != null);
+        const obj_mt = rt.cObject.cast(RClass).method_table;
+        if (obj_mt.isHeapObject()) {
+            try testing.expect(obj_mt.cast(hash.SymbolIdHash).get(id) == null);
+        }
+        try testing.expect(rt.findMethod(rt.cObject, id) != null);
+    }
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+    const obj = scope.holdRef(try rt.dispatch(try rt.intern("allocate"), rt.cObject, &.{}));
+    try testing.expectEqual(rt.cObject, try rt.dispatch(try rt.intern("class"), obj.get(), &.{}));
+    try testing.expectEqual(
+        object.hashToFixnum(object.identityHash(obj.get())),
+        try rt.dispatch(try rt.intern("hash"), obj.get(), &.{}),
+    );
 }

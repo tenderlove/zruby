@@ -152,6 +152,13 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             try w.print(", ", .{});
             try printOpnd(i.superclass, w);
         },
+        .define_module => |i| {
+            try printOpnd(insn, w);
+            try w.print(" = def_module ", .{});
+            try printOpnd(i.cbase, w);
+            try w.print(", %{s}, ", .{i.name});
+            try printOpnd(i.cref, w);
+        },
         .makeblock => |i| {
             try printOpnd(insn, w);
             try w.print(" = mkblock ", .{});

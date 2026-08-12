@@ -37,6 +37,10 @@ pub const RClass = struct {
         return initWithLayout(mem, .module, classpath, Value.qnil, class);
     }
 
+    pub fn initIClass(mem: *Heap, module: Value, super: Value) !Value {
+        return initWithLayout(mem, .iclass, Value.absent, super, module);
+    }
+
     fn initWithLayout(mem: *Heap, layout: Layout, classpath: Value, super: Value, class: Value) !Value {
         const scope = mem.scope();
         defer scope.release();
@@ -60,6 +64,10 @@ pub const RClass = struct {
 
     pub fn setClasspath(self: *RClass, heap: *Heap, classpath: Value) void {
         heap.writeRef(Value.fromHeapPtr(self), &self.classpath, classpath);
+    }
+
+    pub fn setSuper(self: *RClass, heap: *Heap, super: Value) void {
+        heap.writeRef(Value.fromHeapPtr(self), &self.super, super);
     }
 
     /// Look up a constant by name, or `null` if this class defines none by that name.
@@ -119,9 +127,31 @@ pub const RClass = struct {
         return obj.get();
     }
 
+    /// `Module#include`
+    fn modInclude(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        if (!object.isClass(recv) and !object.isModule(recv)) return error.TypeMismatch;
+
+        // Each `includeModule` allocates, so the receiver is held: the by-value copy
+        // would be stale by the second argument. `args` needs no handle — it is the
+        // caller's to root, and the VM's register file is walked as slots.
+        const scope = rt.heap.scope();
+        defer scope.release();
+        const cls = scope.holdRef(recv);
+
+        var i = args.len;
+        while (i > 0) {
+            i -= 1;
+            // Ruby's TypeError: "wrong argument type Integer (expected Module)".
+            if (!object.isModule(args[i])) return error.TypeMismatch;
+            try rt.includeModule(cls.get(), args[i]);
+        }
+        return cls.get();
+    }
+
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineMethod(rt.cClass, "allocate", classAllocate, 0);
         try rt.defineMethod(rt.cClass, "new", classNew, -1);
+        try rt.defineMethod(rt.cModule, "include", modInclude, -1);
     }
 };
 
