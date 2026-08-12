@@ -13,6 +13,7 @@ const symbol = @import("symbol.zig");
 const SymbolId = symbol.SymbolId;
 const SymbolTable = symbol.SymbolTable;
 const hash = @import("hash.zig");
+const RHash = hash.RHash;
 const RNumeric = @import("numeric.zig").RNumeric;
 const RObject = object.RObject;
 const ObjectHeader = object.ObjectHeader;
@@ -43,7 +44,6 @@ pub const Runtime = struct {
     mem: std.mem.Allocator,
     gc: Gc,
     heap: Heap,
-    globals: std.ArrayList(Value) = .empty,
     class_count: usize = 0,
     symbols: SymbolTable = .{},
 
@@ -65,6 +65,7 @@ pub const Runtime = struct {
     cRefinement: Value = Value.absent,
     cString: Value = Value.absent,
     cArray: Value = Value.absent,
+    cHash: Value = Value.absent,
     cNumeric: Value = Value.absent,
     cInteger: Value = Value.absent,
     cNilClass: Value = Value.absent,
@@ -120,27 +121,16 @@ pub const Runtime = struct {
         try self.constSet(self.cObject, try self.intern("Class"), self.cClass);
         try self.constSet(self.cObject, try self.intern("String"), self.cString);
 
-        // Use normal public API for setting up classes
+        // Use normal public API for setting up classes. Each lands in a `Value` field,
+        // which is all it takes to be a root — see `forEachRoot`.
         self.cRefinement = try self.defineClass("Refinement", self.cModule);
-        try self.registerGlobal(self.cRefinement);
-
         self.cArray = try self.defineClass("Array", self.cObject);
-        try self.registerGlobal(self.cArray);
-
+        self.cHash = try self.defineClass("Hash", self.cObject);
         self.cNumeric = try self.defineClass("Numeric", self.cObject);
-        try self.registerGlobal(self.cNumeric);
-
         self.cInteger = try self.defineClass("Integer", self.cNumeric);
-        try self.registerGlobal(self.cInteger);
-
         self.cNilClass = try self.defineClass("NilClass", self.cObject);
-        try self.registerGlobal(self.cNilClass);
-
         self.cTrueClass = try self.defineClassUnder(self.cObject, "TrueClass", self.cObject);
-        try self.registerGlobal(self.cTrueClass);
-
         self.cFalseClass = try self.defineClassUnder(self.cObject, "FalseClass", self.cObject);
-        try self.registerGlobal(self.cFalseClass);
 
         // The outermost lexical scope, now that there is an `Object` for it to name.
         self.top_cref = try RCRef.init(&self.heap, self.cObject, Value.qnil, .public);
@@ -151,6 +141,7 @@ pub const Runtime = struct {
         try RNumeric.initialize(self);
         try RString.initialize(self);
         try RArray.initialize(self);
+        try RHash.initialize(self);
         try RClass.initialize(self);
 
         try self.undefAllocFunc(self.cInteger);
@@ -182,25 +173,15 @@ pub const Runtime = struct {
         return try self.symbols.intern(self.mem, string);
     }
 
-    // Boots a class under another class, but also registers it as a global
+    // Boots a class under another class. The caller stores the result in a `Value`
+    // field, which is what roots it.
     fn bootClass(self: *Runtime, outer: ?Value, name: []const u8, super: Value) !Value {
         _ = outer;
 
         const cls = try self.classBoot(Value.qnil, super);
 
         _ = try self.symbols.intern(self.mem, name);
-        try self.registerGlobal(cls);
         return cls;
-    }
-
-    fn registerGlobal(self: *Runtime, obj: Value) !void {
-        // No write barrier: `globals` is a precise root set, walked in full by
-        // `forEachRoot` every collection (its slots handed out as `*Value` so a moving
-        // plan can update them). A barrier only records edges the collector would
-        // otherwise miss, and a root is never missed. This list lives off-heap
-        // (`self.mem`), so `append` never triggers a GC and `obj` cannot move here.
-        // Were `globals` ever a heap-managed array, the store into it would need one.
-        try self.globals.append(self.mem, obj);
     }
 
     pub fn classOf(self: *const Runtime, v: Value) Value {
@@ -470,29 +451,23 @@ pub const Runtime = struct {
         return RArray.init(&self.heap, cap, self.cArray);
     }
 
+    pub fn newHash(self: *Runtime, cap: usize) !Value {
+        return RHash.init(&self.heap, cap, self.cHash);
+    }
+
     pub fn forEachRoot(self: *Runtime, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *Value) void) void {
-        // Every `Value`-typed field on `Runtime` — `cObject`, `cInteger`, and the
-        // rest of the core class graph — is a root, and has to be visited *as a
-        // slot*. `registerGlobal` also puts each of these in `globals`, but that
-        // stores a **copy**: a moving collector updates the list entry and leaves
-        // the named field pointing at a cell that has been relocated out from
-        // under it, after which `classOf` hands back a dangling class for every
-        // fixnum. Enumerating the fields rather than listing them by hand is what
-        // keeps that fixed — a core class added later is rooted by construction,
-        // with no list to forget to update.
+        // Every `Value`-typed field is a root and must be visited *as a slot*. A
+        // parallel `globals` list once held **copies**; a moving collector updated the
+        // copy and left the named field on a relocated cell, so `classOf` handed back a
+        // dangling class for every fixnum. Walking the fields fixes that and retires
+        // the list: a core class added later is rooted by construction. Roots that are
+        // not named fields need their own walk, like the handle stack below.
         const info = @typeInfo(Runtime).@"struct";
         inline for (info.field_names, info.field_types) |name, FieldType| {
             if (FieldType == Value) {
                 const slot = &@field(self, name);
                 if (slot.isHeapObject()) visit(ctx, slot);
             }
-        }
-        // Redundant with the field walk above for the core classes, and not
-        // redundant for anything `registerGlobal` roots that has no named field.
-        // Visiting a slot twice is harmless: marking is idempotent, and the
-        // relocating sweep only rewrites addresses it is still forwarding.
-        for (self.globals.items) |*c| {
-            if (c.isHeapObject()) visit(ctx, c);
         }
         for (self.heap.handles[0..self.heap.handle_len]) |*slot| {
             if (slot.isHeapObject()) visit(ctx, slot);
@@ -504,7 +479,6 @@ pub const Runtime = struct {
     /// the heap and collector.
     fn deinitRoots(self: *Runtime) void {
         self.gc.unregister();
-        self.globals.deinit(self.mem);
         self.symbols.deinit(self.mem);
     }
 
@@ -523,7 +497,10 @@ const testing = std.testing;
 /// constants) are the whole precise root set — and `bootstrap` run. This is what
 /// `VM.init` does minus the interpreter, which is exactly what these tests want: they
 /// exercise the object model, and "with nothing executing" is literally true here.
-fn bootedRuntime(mem: std.mem.Allocator) !*Runtime {
+/// A registered, bootstrapped runtime — the harness for any test that needs the class
+/// graph but not the compiler. `pub` so the files that own a core class (`hash.zig`,
+/// and whatever follows) can test their own `initialize` without going through the VM.
+pub fn bootedRuntime(mem: std.mem.Allocator) !*Runtime {
     const rt = try Runtime.init(mem, Gc.init(mem));
     rt.gc.register(rt);
     try rt.bootstrap();
@@ -726,11 +703,9 @@ test "the core class fields are roots in their own right, so relocation updates 
     const old_string = rt.cString.raw();
     _ = rt.gc.collect(&rt.heap, rt);
 
-    // Every core class is named twice: by its `Runtime` field and by a *copy* of
-    // that field in `globals`. `forEachRoot` used to walk only the copies, which a
-    // moving collector happily updates while leaving the field naming a cell that
-    // has been relocated out from under it. Nothing failed then only because
-    // nothing moved.
+    // Each core class used to be named twice: by its `Runtime` field and by a *copy* in
+    // a `globals` list. `forEachRoot` walked only the copies, updating those and leaving
+    // the fields on relocated cells. It held up only while nothing moved.
     try testing.expect(rt.cInteger.raw() != old_integer);
     try testing.expect(rt.cString.raw() != old_string);
 

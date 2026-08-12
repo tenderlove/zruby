@@ -5,6 +5,9 @@ const ObjectHeader = object.ObjectHeader;
 const Gc = @import("gc.zig").Gc;
 const Heap = @import("heap.zig").Heap;
 const SymbolId = @import("symbol.zig").SymbolId;
+const runtime = @import("runtime.zig");
+const Runtime = runtime.Runtime;
+const Error = runtime.Error;
 
 // Hash table ported from st.c in CRuby.
 //
@@ -143,6 +146,9 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         header: ObjectHeader,
         /// Heap reference to the `StHash`; repointed through the barrier on grow.
         table: Value = Value.absent,
+        /// What a miss answers with — CRuby's `RHash.ifnone`, set by
+        /// `Hash.new(default)`. Inert for the internal tables.
+        ifnone: Value = Value.qnil,
 
         const Self = @This();
 
@@ -174,9 +180,8 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             bound: usize,
 
             pub fn next(it: *Iterator) error{HashModified}!?Pair {
-                // Re-read the table every step rather than caching it. `clear` swaps
-                // the cell outright, and reading the live one is how that gets noticed
-                // instead of followed.
+                // Re-read rather than cache: `clear` swaps the cell, and reading the
+                // live one is how that gets noticed instead of followed.
                 const t = it.hash.table.cast(StHash);
                 if (t.rebuilds_num != it.rebuilds or t.entries_bound != it.bound) {
                     return error.HashModified;
@@ -301,6 +306,46 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         /// How many times the underlying table has been rebuilt (grown).
         pub fn rebuilds(self: *Self) usize {
             return self.table.cast(StHash).rebuilds_num;
+        }
+
+        /// `Hash.allocate`: an empty hash belonging to the class it was handed.
+        fn hashAlloc(rt: *Runtime, class: Value) Error!Value {
+            return Self.init(&rt.heap, 0, class);
+        }
+
+        /// `Hash#initialize`: `Hash.new` leaves the default `nil`, `Hash.new(obj)`
+        /// stores `obj`. No `Hash.new { |h, k| ... }` — a `NativeFn` gets receiver and
+        /// arguments, so it cannot see a block at all.
+        fn hashInitialize(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+            if (args.len > 1) return error.WrongNumberOfArguments;
+            if (args.len == 1) {
+                rt.heap.writeRef(recv, &recv.cast(Self).ifnone, args[0]);
+            }
+            return Value.qnil;
+        }
+
+        /// `Hash#default`: what a miss answers with.
+        fn hashDefault(_: *Runtime, recv: Value, _: []const Value) Error!Value {
+            return recv.cast(Self).ifnone;
+        }
+
+        /// `Hash#size`.
+        fn hashSize(_: *Runtime, recv: Value, _: []const Value) Error!Value {
+            return Value.fromInt(@intCast(recv.cast(Self).size()));
+        }
+
+        /// The Zig bootstrap hook, unrelated to `hashInitialize` despite the word —
+        /// the same collision `object.zig` has.
+        ///
+        /// `Hash#[]`/`#[]=` wait for Ruby-level `hash`/`eql?`: on `DefaultKeyOps` they
+        /// would be right for fixnums and quietly wrong for everything else.
+        pub fn initialize(rt: *Runtime) !void {
+            // `RHash` only — the generic also backs classless tables like `SymbolIdHash`.
+            comptime std.debug.assert(Self == RHash);
+            try rt.defineAllocFunc(rt.cHash, hashAlloc);
+            try rt.defineMethod(rt.cHash, "initialize", hashInitialize, -1);
+            try rt.defineMethod(rt.cHash, "default", hashDefault, 0);
+            try rt.defineMethod(rt.cHash, "size", hashSize, 0);
         }
 
         // --- typed access over the monomorphic store ---
@@ -771,6 +816,8 @@ fn getPower2(hint: usize) usize {
 }
 
 const testing = std.testing;
+const RClass = @import("class.zig").RClass;
+const RString = @import("string.zig").RString;
 
 /// How the bins of `t` are divided up. A reused bin and a fresh one look the same to
 /// a caller, so bin reuse can only be checked by looking.
@@ -817,6 +864,39 @@ test "allocate hash" {
     const obj = v.cast(RHash);
     try testing.expect(v.isHeapObject());
     try testing.expectEqual(0, obj.size());
+    // `Hash#initialize` overwrites this; until it does, a miss answers `nil`.
+    try testing.expectEqual(Value.qnil, obj.ifnone);
+}
+
+test "hash: the default value is a slot the collector follows" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const cls = try RClass.init(&heap, Value.qnil, Value.absent, Value.absent);
+    const v = try RHash.init(&heap, 0, cls);
+    const h = v.cast(RHash);
+
+    const Counter = struct {
+        fn f(c: *usize, slot: *Value) void {
+            std.debug.assert(slot.isHeapObject());
+            c.* += 1;
+        }
+    };
+
+    // Class and table to start with; `nil` is not a heap object, so the default is
+    // not yet a reference.
+    var refs: usize = 0;
+    object.forEachReference(v, &refs, Counter.f);
+    try testing.expectEqual(2, refs);
+
+    // Give it a heap default and it becomes a third. Without this the collector
+    // reclaims the only thing keeping a `Hash.new(SomeObject.new)` default alive.
+    heap.writeRef(v, &h.ifnone, try RString.init(&heap, "fallback", Value.absent));
+    refs = 0;
+    object.forEachReference(v, &refs, Counter.f);
+    try testing.expectEqual(3, refs);
 }
 
 test "hash put/get: insert, update, miss, and rebuild" {
@@ -1608,6 +1688,82 @@ test "hash iterate: works on a hash whose keys are not references" {
         try testing.expectEqual(Value.fromInt(@intCast(want * 2)), pair.value);
     }
     try testing.expectEqual(19, seen);
+}
+
+// --- the Ruby `Hash` class ---
+//
+// A bootstrapped `Runtime`, no compiler: `Class#new` is native, so `dispatch` reaches
+// `hashAlloc` and `hashInitialize` by the path compiled `Hash.new` takes.
+
+test "Hash is bound as a top-level constant naming the class RHash allocates" {
+    const rt = try runtime.bootedRuntime(testing.allocator);
+    defer rt.deinit();
+
+    // A literal reaches the class through `rt.cHash` and Ruby source through the
+    // constant; the two must name one object.
+    try testing.expectEqual(rt.cHash, rt.constGet(try rt.intern("Hash")).?);
+
+    // Allocate first, then read `rt.cHash`: as one expression Zig evaluates the
+    // expected side before the call, naming a cell compaction has since moved off.
+    // The trap `nameClass` documents.
+    const h = try rt.newHash(0);
+    try testing.expectEqual(rt.cHash, rt.classOf(h));
+}
+
+test "Hash.new makes a working empty hash" {
+    const rt = try runtime.bootedRuntime(testing.allocator);
+    defer rt.deinit();
+
+    const v = try rt.dispatch(try rt.intern("new"), rt.cHash, &.{});
+    const h = v.cast(RHash);
+
+    try testing.expectEqual(rt.cHash, rt.classOf(v));
+    try testing.expectEqual(object.Layout.hash, object.headerOf(v).bits.layout);
+    try testing.expectEqual(0, h.size());
+
+    // Out of the allocator it already has a table, not an absent slot to trip on.
+    try h.put(&rt.heap, Value.fromInt(1), Value.fromInt(2));
+    try testing.expectEqual(Value.fromInt(2), h.get(Value.fromInt(1)).?);
+    try testing.expectEqual(Value.fromInt(1), try rt.dispatch(try rt.intern("size"), v, &.{}));
+}
+
+test "Hash#initialize keeps the default value it is given" {
+    const rt = try runtime.bootedRuntime(testing.allocator);
+    defer rt.deinit();
+
+    const id_new = try rt.intern("new");
+    const id_default = try rt.intern("default");
+
+    // No argument leaves it nil, which is what a miss answers with in Ruby.
+    const plain = try rt.dispatch(id_new, rt.cHash, &.{});
+    try testing.expectEqual(Value.qnil, try rt.dispatch(id_default, plain, &.{}));
+
+    const boxed = try rt.dispatch(id_new, rt.cHash, &.{Value.fromInt(7)});
+    try testing.expectEqual(Value.fromInt(7), try rt.dispatch(id_default, boxed, &.{}));
+
+    // A heap default is what the write barrier is for. Dispatched at an existing hash
+    // rather than through `Class#new`, which allocates after this frame builds the
+    // argument array: the VM's arguments live in the rooted register file and get
+    // updated in place, but a `&.{...}` on the Zig stack does not. `hashInitialize`
+    // allocates nothing, so the array stays good here.
+    const scope = rt.heap.scope();
+    defer scope.release();
+    const h = scope.holdRef(try rt.newHash(0));
+    const str = scope.holdRef(try rt.newString("fallback"));
+    _ = try rt.dispatch(rt.id_initialize, h.get(), &.{str.get()});
+    try testing.expectEqual(str.get(), try rt.dispatch(id_default, h.get(), &.{}));
+}
+
+test "Hash#initialize rejects more arguments than it takes" {
+    const rt = try runtime.bootedRuntime(testing.allocator);
+    defer rt.deinit();
+
+    // Arity -1, so `dispatch` waves it through and the method counts for itself.
+    try testing.expectError(error.WrongNumberOfArguments, rt.dispatch(
+        try rt.intern("new"),
+        rt.cHash,
+        &.{ Value.fromInt(1), Value.fromInt(2) },
+    ));
 }
 
 /// A key policy where keys are equal when they agree mod 10, so `3` and `13` are the

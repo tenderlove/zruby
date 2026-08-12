@@ -207,11 +207,12 @@ pub fn forEachReference(
                 if (slot.isHeapObject()) visit(ctx, slot);
             }
         },
-        // The object's one reference (besides its class) is its table; the entries
-        // it holds are scanned when the collector traces that table.
+        // Besides its class, a hash references its table and its default value. The
+        // entries are scanned when the collector traces the table.
         .hash => {
             const h = v.cast(hash.RHash);
             if (h.table.isHeapObject()) visit(ctx, &h.table);
+            if (h.ifnone.isHeapObject()) visit(ctx, &h.ifnone);
         },
         // The table owns the entry records. `hash.zig` walks the live range and
         // reports each entry's key/record; the packed integer bins are never traced.

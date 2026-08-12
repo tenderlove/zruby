@@ -105,6 +105,12 @@ pub const RClass = struct {
     }
 
     /// `Class#new`: allocate, initialize, and hand back the object
+    ///
+    /// `args` is the caller's to root: `classAllocate` can collect and move what it
+    /// names. The VM is covered — its arguments live in the register file, which
+    /// `forEachRoot` walks as slots, so relocation rewrites this very memory. A Zig
+    /// caller passing a stack literal (`&.{obj}`) gets no such fixup and would hand
+    /// `initialize` a stale address.
     fn classNew(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
         const scope = rt.heap.scope();
         defer scope.release();
