@@ -14,6 +14,7 @@ pub const BasicBlock = struct {
     filled: bool = false,
     from: ir.InstructionId = 0,
     to: ir.InstructionId = 0,
+    handler: ?*BasicBlock = null,
 
     pub const DepthFirstIterator = struct {
         seen: std.AutoHashMap(u64, *BasicBlock),
@@ -23,8 +24,8 @@ pub const BasicBlock = struct {
             while (self.work.pop()) |bb| {
                 if (!self.seen.contains(bb.name)) {
                     try self.seen.put(bb.name, bb);
-                    for (bb.successors()) |maybe| {
-                        const succ = maybe orelse continue;
+                    for (bb.allSuccessors()) |edge| {
+                        const succ = edge.block orelse continue;
                         try self.work.append(alloc, succ);
                     }
                     return bb;
@@ -96,6 +97,9 @@ pub const BasicBlock = struct {
     pub fn merge(self: *BasicBlock, other: *BasicBlock) void {
         std.debug.assert(other.predecessors.items.len == 1);
         std.debug.assert(other.predecessors.items[0] == self);
+        // The merged block gets one catch-table row, so both halves must already
+        // agree on where a raise in them goes.
+        std.debug.assert(self.handler == other.handler);
 
         // Drop self's trailing jump to other.
         const jump = self.finishInsn().?;
@@ -166,6 +170,22 @@ pub const BasicBlock = struct {
             .jump => |j| .{ j.target, null },
             .leave => .{ null, null },
             else => @panic("last instruction is not a terminator"),
+        };
+    }
+
+    pub const Edge = struct {
+        block: ?*BasicBlock,
+        kind: Kind,
+
+        pub const Kind = enum { normal, exception_handler };
+    };
+
+    pub fn allSuccessors(self: *BasicBlock) [3]Edge {
+        const normal = self.successors();
+        return .{
+            .{ .block = normal[0], .kind = .normal },
+            .{ .block = normal[1], .kind = .normal },
+            .{ .block = self.handler, .kind = .exception_handler },
         };
     }
 

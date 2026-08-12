@@ -102,6 +102,15 @@ pub fn linearScan(mem: std.mem.Allocator, intervals: []Interval, num_regs: usize
             }
         }
 
+        // A value a landing pad reads has to be in memory whatever the pressure
+        // is, so it never competes for a register. Before Figure 4, not inside
+        // it: this is not a spill decision, it is a location the pad requires.
+        if (current.must_spill) {
+            current.setSpillSlot(next_spill_slot);
+            next_spill_slot += 1;
+            continue;
+        }
+
         // find a register for current
         // TRYALLOCATEFREEREG
         // If allocation fails, then allocateblockedreg

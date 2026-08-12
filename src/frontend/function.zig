@@ -44,6 +44,7 @@ pub const Interval = struct {
     assigned: ?usize = null, // preg
     spill_slot: ?u64 = null,
     hint: ?usize = null,
+    must_spill: bool = false,
 
     pub fn start(self: *const Interval) u64 {
         std.debug.assert(self.ranges.items.len > 0);
@@ -448,10 +449,10 @@ pub const Function = struct {
             // with the Ruby reference: the first successor finishes earliest in
             // postorder and thus lands latest in RPO (e.g. loop body before
             // exit).
-            var succs = frame.block.successors();
-            std.mem.reverse(?*BasicBlock, &succs);
-            for (succs) |maybe| {
-                const succ = maybe orelse continue;
+            var succs = frame.block.allSuccessors();
+            std.mem.reverse(BasicBlock.Edge, &succs);
+            for (succs) |edge| {
+                const succ = edge.block orelse continue;
                 try stack.append(mem, .{ .block = succ, .action = .visitEdges });
             }
         }
@@ -491,11 +492,15 @@ pub const Function = struct {
             const b = rpo[bi];
             live.unsetAll();
             // Union all successors
-            for (b.successors()) |maybe| {
-                const succ = maybe orelse continue;
+            for (b.allSuccessors()) |edge| {
+                const succ = edge.block orelse continue;
 
                 // live = union of successor.liveIn for each successor of b
                 live.setUnion(info.liveIn(succ));
+
+                // No value travels the exception edge, so a pad has no phi inputs
+                // from here — and `b` is not in its predecessor list to index by.
+                if (edge.kind == .exception_handler) continue;
 
                 // for each phi function phi of successors of b
                 var phis = succ.phiIter();
@@ -673,9 +678,12 @@ pub const Function = struct {
                 const bi = &block_infos[block.name];
                 block_live.unsetAll();
 
-                for (block.successors()) |maybe| {
-                    const succ = maybe orelse continue;
+                for (block.allSuccessors()) |edge| {
+                    const succ = edge.block orelse continue;
                     block_live.setUnion(block_infos[succ.name].live_in);
+
+                    // See the matching skip in `buildIntervals`.
+                    if (edge.kind == .exception_handler) continue;
 
                     const idx = succ.predIndexOf(block);
                     var it = succ.phiIter();

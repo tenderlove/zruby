@@ -9,6 +9,7 @@ const Insn = ir.InstructionListNode;
 const parcopy = @import("../../utils/parcopy.zig");
 const regalloc = @import("../regalloc.zig");
 const Globals = @import("../../globals.zig").Globals;
+const CatchEntry = @import("../../iseq.zig").CatchEntry;
 
 pub const Reg = u16;
 
@@ -120,11 +121,11 @@ pub const LirInsn = union(enum) {
 };
 
 /// Allocate registers for `func` and lower it to a flat LIR.
-pub fn compile(mem: std.mem.Allocator, func: *Function) ![]LirInsn {
+pub fn compile(mem: std.mem.Allocator, func: *Function) !Compiled {
     return compileWithRegs(mem, func, num_regs);
 }
 
-pub fn compileWithRegs(mem: std.mem.Allocator, func: *Function, regs: usize) ![]LirInsn {
+pub fn compileWithRegs(mem: std.mem.Allocator, func: *Function, regs: usize) !Compiled {
     std.debug.assert(regs > 0 and regs <= num_regs);
 
     var info = try func.analyze(mem);
@@ -137,8 +138,35 @@ pub fn compileWithRegs(mem: std.mem.Allocator, func: *Function, regs: usize) ![]
     }
 
     try hintCallingConvention(intervals, func);
+    markHandlerLiveIn(intervals, func, &info);
     const spills = try regalloc.linearScan(mem, intervals, regs);
+    try verifyHandlerLiveIn(intervals, func, &info);
     return resolveSSA(mem, func, intervals, spills);
+}
+
+pub const Compiled = struct {
+    insns: []LirInsn,
+    catches: []const CatchEntry,
+};
+
+/// An unwind restores no registers, so every value a landing pad reads has to be
+/// in memory.
+fn markHandlerLiveIn(intervals: []Interval, func: *Function, info: *const Function.FunctionInfo) void {
+    for (func.blocks) |b| {
+        const pad = b.handler orelse continue;
+        var it = info.liveIn(pad).iterator(.{});
+        while (it.next()) |id| intervals[id].must_spill = true;
+    }
+}
+
+fn verifyHandlerLiveIn(intervals: []const Interval, func: *Function, info: *const Function.FunctionInfo) !void {
+    for (func.blocks) |b| {
+        const pad = b.handler orelse continue;
+        var it = info.liveIn(pad).iterator(.{});
+        while (it.next()) |id| {
+            if (intervals[id].spill_slot == null) return error.HandlerLiveInNotSpilled;
+        }
+    }
 }
 
 /// Where the allocator left a value: in a register, or in a frame slot.
@@ -248,7 +276,7 @@ fn hintCallingConvention(intervals: []Interval, func: *Function) !void {
     }
 }
 
-fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval, spill_slots: u64) ![]LirInsn {
+fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval, spill_slots: u64) !Compiled {
     for (intervals) |*iv| {
         if (iv.assigned) |reg| std.debug.assert(reg < num_regs);
     }
@@ -319,6 +347,11 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval, sp
             }
         }
     }
+
+    // Where each block ended, so a protected block's pc range is known once the
+    // walk is done. Its start is `positions.items[b.name]`.
+    const ends = try mem.alloc(usize, func.blocks.len);
+    defer mem.free(ends);
 
     for (func.blocks) |b| {
         positions.items[b.name] = @intCast(out.items.len);
@@ -450,6 +483,8 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval, sp
             }
             try site.flush();
         }
+
+        ends[b.name] = out.items.len;
     }
 
     // Stubs last, so nothing falls into them.
@@ -471,10 +506,35 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval, sp
         }
     }
 
+    // One row per run of consecutive blocks sharing a handler. Blocks are
+    // emitted in `func.blocks` order, so a run is contiguous in pc.
+    var catches: std.ArrayList(CatchEntry) = .empty;
+    for (func.blocks) |b| {
+        const pad = b.handler orelse continue;
+        const start = positions.items[b.name];
+        const end = ends[b.name];
+        if (start == end) continue;
+
+        const handler_pc = std.math.cast(u16, positions.items[pad.name]) orelse
+            return error.TargetOutOfRange;
+        if (catches.items.len > 0) {
+            const last = &catches.items[catches.items.len - 1];
+            if (last.end_pc == start and last.handler_pc == handler_pc) {
+                last.end_pc = std.math.cast(u16, end) orelse return error.TargetOutOfRange;
+                continue;
+            }
+        }
+        try catches.append(arena, .{
+            .start_pc = std.math.cast(u16, start) orelse return error.TargetOutOfRange,
+            .end_pc = std.math.cast(u16, end) orelse return error.TargetOutOfRange,
+            .handler_pc = handler_pc,
+        });
+    }
+
     const insns = try out.toOwnedSlice(mem);
     errdefer mem.free(insns);
     try verify(insns);
-    return insns;
+    return .{ .insns = insns, .catches = catches.items };
 }
 
 /// A stub id if this edge was split, otherwise the successor's block name.
@@ -973,9 +1033,9 @@ fn verify(insns: []const LirInsn) !void {
 /// whole content is `def foo ... end` would otherwise dump a `define_method` and
 /// nothing about the method.
 pub fn dump(mem: std.mem.Allocator, func: *Function, w: *std.Io.Writer) !void {
-    if (compile(mem, func)) |insns| {
-        defer mem.free(insns);
-        try printFunction(mem, func.getName(), insns, w);
+    if (compile(mem, func)) |compiled| {
+        defer mem.free(compiled.insns);
+        try printFunction(mem, func.getName(), compiled.insns, w);
     } else |err| {
         // One function that will not lower should not hide the rest of the file,
         // and *which* one failed is most of what you want to know. The cost is
@@ -1297,7 +1357,7 @@ test "compile lowers to a flat LIR with resolved targets" {
     defer outer_cfg.deinit();
     const cfg = outer_cfg.children[0];
 
-    const insns = try compile(allocator, cfg);
+    const insns = (try compile(allocator, cfg)).insns;
     defer allocator.free(insns);
 
     // `resolveSSA` runs `verify` itself, so reaching here already means every
@@ -1341,7 +1401,7 @@ test "compile sequentializes a phi swap through parcopy_spare" {
     );
     defer cfg.deinit();
 
-    const insns = try compile(allocator, cfg);
+    const insns = (try compile(allocator, cfg)).insns;
     defer allocator.free(insns);
 
     var movs: usize = 0;
@@ -1401,7 +1461,7 @@ test "compile splits a critical edge into a stub" {
     );
     defer cfg.deinit();
 
-    const insns = try compile(allocator, cfg);
+    const insns = (try compile(allocator, cfg)).insns;
     defer allocator.free(insns);
 
     // Find the `brif` and follow its taken edge. It must land on copies rather
@@ -1519,7 +1579,7 @@ test "compile saves exactly the registers a call site would destroy" {
     );
     defer cfg.deinit();
 
-    const insns = try compile(allocator, cfg);
+    const insns = (try compile(allocator, cfg)).insns;
     defer allocator.free(insns);
 
     const save = try pushRunRegs(allocator, insns, try indexOf(insns, .push2));
@@ -1669,7 +1729,7 @@ test "compile leaves a parameter in the register it arrived in" {
     defer outer_cfg.deinit();
     const cfg = outer_cfg.children[0];
 
-    const insns = try compile(allocator, cfg);
+    const insns = (try compile(allocator, cfg)).insns;
     defer allocator.free(insns);
 
     // Three instructions, not four: `hintCallingConvention` asked for `arg(3)`, it was
@@ -1743,7 +1803,7 @@ test "compile sequentializes an argument cycle through parcopy_spare" {
     defer outer_cfg.deinit();
     const cfg = outer_cfg.children[0];
 
-    const insns = try compile(allocator, cfg);
+    const insns = (try compile(allocator, cfg)).insns;
     defer allocator.free(insns);
 
     const c = try indexOf(insns, .call);
@@ -1782,7 +1842,7 @@ test "compile handles two arguments reading one register" {
     defer outer_cfg.deinit();
     const cfg = outer_cfg.children[0];
 
-    const insns = try compile(allocator, cfg);
+    const insns = (try compile(allocator, cfg)).insns;
     defer allocator.free(insns);
 
     const c = try indexOf(insns, .call);
@@ -1816,7 +1876,7 @@ test "compile gets a call result out of ret before restoring over it" {
     );
     defer cfg.deinit();
 
-    const insns = try compile(allocator, cfg);
+    const insns = (try compile(allocator, cfg)).insns;
     defer allocator.free(insns);
 
     // The first `pop2` of the run — the whole run has to come after the result
@@ -1887,7 +1947,7 @@ test "dump renders scratch registers, register sets, and branch targets" {
     // Derived from the LIR rather than hardcoded, so the assertion survives a
     // different block layout — the marker is what makes a loop header findable in
     // a flat list, so it is worth checking against the real target.
-    const insns = try compile(allocator, cfg);
+    const insns = (try compile(allocator, cfg)).insns;
     defer allocator.free(insns);
     const target = insns[try indexOf(insns, .brif)].brif.truthy;
 
@@ -1937,7 +1997,7 @@ test "a spilled value is stored where it is defined and reloaded where it is rea
     );
     defer cfg.deinit();
 
-    const insns = try compileWithRegs(allocator, cfg, 2);
+    const insns = (try compileWithRegs(allocator, cfg, 2)).insns;
     defer allocator.free(insns);
 
     const uses = try slotUses(allocator, insns);
@@ -1998,7 +2058,7 @@ test "a spilled call result reaches its slot before the restores overwrite ret" 
     );
     defer cfg.deinit();
 
-    const insns = try compileWithRegs(allocator, cfg, 2);
+    const insns = (try compileWithRegs(allocator, cfg, 2)).insns;
     defer allocator.free(insns);
 
     // A result store is a `store` from `ret` immediately after a `call`. Anchored
@@ -2052,7 +2112,7 @@ test "spill slots start above the env area" {
 
     try std.testing.expect(cfg.env_size > 0);
 
-    const insns = try compileWithRegs(allocator, cfg, 2);
+    const insns = (try compileWithRegs(allocator, cfg, 2)).insns;
     defer allocator.free(insns);
 
     const uses = try slotUses(allocator, insns);
@@ -2104,7 +2164,7 @@ test "a spilled call argument is reloaded straight into its argument register" {
     );
     defer cfg.deinit();
 
-    const insns = try compileWithRegs(allocator, cfg, 1);
+    const insns = (try compileWithRegs(allocator, cfg, 1)).insns;
     defer allocator.free(insns);
 
     var call_at: ?usize = null;
@@ -2218,7 +2278,7 @@ test "a parallel copy that swaps a register with a slot goes through the spare" 
     );
     defer cfg.deinit();
 
-    const insns = try compileWithRegs(allocator, cfg, 3);
+    const insns = (try compileWithRegs(allocator, cfg, 3)).insns;
     defer allocator.free(insns);
 
     // The swap, wherever the allocator put it: a slot whose old value is read out
@@ -2241,4 +2301,105 @@ test "a parallel copy that swaps a register with a slot goes through the spare" 
         }
     }
     try std.testing.expect(found);
+}
+
+/// `a = 1; if a; b = 2; else; b = 3; end; puts a; puts b` — four blocks: entry,
+/// the two arms, and a join that reads `a`. The stage-3 tests below hang a
+/// handler on the arms and look at what changes.
+fn branchingScope(mem: std.mem.Allocator, globals: *Globals) !*Function {
+    return function_mod.compileScope(mem, globals,
+        \\ a = 1
+        \\ if a
+        \\   b = 2
+        \\ else
+        \\   b = 3
+        \\ end
+        \\ puts a
+        \\ puts b
+    );
+}
+
+test "a protected block gets a catch row, and neighbours sharing a handler share the row" {
+    const allocator = std.testing.allocator;
+
+    const globals = try Globals.init(allocator);
+    defer globals.deinit(allocator);
+
+    {
+        const cfg = try branchingScope(allocator, globals);
+        defer cfg.deinit();
+        // The other arm stands in for a landing pad: a block this one does not
+        // reach normally, so the handler edge is the only way in. Nothing in the
+        // frontend builds that yet, so the edge is hung on by hand.
+        cfg.blocks[1].handler = cfg.blocks[2];
+
+        const compiled = try compileWithRegs(allocator, cfg, num_regs);
+        defer allocator.free(compiled.insns);
+
+        try std.testing.expectEqual(@as(usize, 1), compiled.catches.len);
+        const row = compiled.catches[0];
+        try std.testing.expect(row.start_pc < row.end_pc);
+        // The row covers the arm and stops at its terminator, exclusive end.
+        try std.testing.expect(compiled.insns[row.end_pc - 1] == .jump);
+        try std.testing.expect(compiled.insns[row.end_pc] != .jump);
+        // And the second arm, which has no handler, is outside it.
+        try std.testing.expect(row.end_pc <= row.handler_pc);
+    }
+
+    {
+        const cfg = try branchingScope(allocator, globals);
+        defer cfg.deinit();
+        cfg.blocks[1].handler = cfg.blocks[3];
+        cfg.blocks[2].handler = cfg.blocks[3];
+
+        const compiled = try compileWithRegs(allocator, cfg, num_regs);
+        defer allocator.free(compiled.insns);
+
+        // Two blocks, one row: they are adjacent in pc and go to the same pad.
+        try std.testing.expectEqual(@as(usize, 1), compiled.catches.len);
+        try std.testing.expectEqual(compiled.catches[0].end_pc, compiled.catches[0].handler_pc);
+    }
+}
+
+test "a value a landing pad reads is spilled even with registers to spare" {
+    const allocator = std.testing.allocator;
+
+    const globals = try Globals.init(allocator);
+    defer globals.deinit(allocator);
+
+    {
+        // Same program with no handler, to show the fixture has no reason of its
+        // own to touch memory.
+        const cfg = try branchingScope(allocator, globals);
+        defer cfg.deinit();
+
+        const compiled = try compileWithRegs(allocator, cfg, num_regs);
+        defer allocator.free(compiled.insns);
+
+        const uses = try slotUses(allocator, compiled.insns);
+        defer allocator.free(uses);
+        try std.testing.expectEqual(@as(usize, 0), uses.len);
+    }
+
+    const cfg = try branchingScope(allocator, globals);
+    defer cfg.deinit();
+    cfg.blocks[1].handler = cfg.blocks[2];
+
+    const compiled = try compileWithRegs(allocator, cfg, num_regs);
+    defer allocator.free(compiled.insns);
+
+    const uses = try slotUses(allocator, compiled.insns);
+    defer allocator.free(uses);
+
+    // `a` is live into the pad, so it is in a slot: stored where it is defined and
+    // reloaded in the pad, which is the only way an unwind can find it.
+    const handler_pc = compiled.catches[0].handler_pc;
+    var stored_before: usize = 0;
+    var loaded_in_pad: usize = 0;
+    for (uses) |u| {
+        if (u.kind == .store and u.at < handler_pc) stored_before += 1;
+        if (u.kind == .load and u.at >= handler_pc) loaded_in_pad += 1;
+    }
+    try std.testing.expect(stored_before > 0);
+    try std.testing.expect(loaded_in_pad > 0);
 }

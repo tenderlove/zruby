@@ -1169,7 +1169,8 @@ pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, reg
         children_ref.get().cast(ArrayBuffer).push(&rt.heap, child_iseq);
     }
 
-    const insns = try lir.compileWithRegs(mem, func, regs);
+    const compiled = try lir.compileWithRegs(mem, func, regs);
+    const insns = compiled.insns;
     defer mem.free(insns);
 
     var pools: Pools = .{ .mem = mem, .rt = rt, .children = func.children };
@@ -1210,9 +1211,7 @@ pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, reg
         literals_ref.get(),
         children_ref.get(),
         pools.symbols.items,
-        // No `begin` reaches the compiler yet, so nothing is protected and every
-        // raise walks straight out of `eval`.
-        &.{},
+        compiled.catches,
     );
 }
 
@@ -1829,7 +1828,7 @@ test "one word per instruction, so a lir target is already a word index" {
     );
     defer cfg.deinit();
 
-    const insns = try lir.compile(mem, cfg);
+    const insns = (try lir.compile(mem, cfg)).insns;
     defer mem.free(insns);
 
     const scope = vm.rt.heap.scope();
