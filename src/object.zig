@@ -134,6 +134,7 @@ pub const RObject = struct {
         try rt.defineFrameSpecialMethod(rt.mKernel, "block_given?", .block_given, 0);
         try rt.defineMethod(rt.cBasicObject, "initialize", objInitialize, 0);
         try rt.defineMethod(rt.cBasicObject, "==", objEqual, 1);
+        try rt.defineMethod(rt.cBasicObject, "equal?", objEqual, 1);
         try rt.defineAllocFunc(rt.cBasicObject, objectAlloc);
     }
 };

@@ -8,6 +8,6 @@ class Object
   end
 
   def === other
-    self == other
+    equal?(other) || self == other
   end
 end

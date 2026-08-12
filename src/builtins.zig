@@ -760,4 +760,46 @@ test "Object#=== is ==, and Module#=== still wins where both apply" {
         \\end
         \\Y.new === Y.new
     ));
+
+    // Identity comes first, so an object is `===` itself however its `==` votes.
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm,
+        \\y = Y.new
+        \\y === y
+    ));
+    try testing.expectEqual(Value.qfalse, try evalSnippet(vm,
+        \\y = Y.new
+        \\y == y
+    ));
+}
+
+test "equal? is identity and ignores ==" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm,
+        \\x = "a"
+        \\x.equal?(x)
+    ));
+    // Two heap objects with equal contents are still two objects.
+    try testing.expectEqual(Value.qfalse, try evalSnippet(vm, "\"a\".equal?(\"a\")"));
+
+    // Immediates are the same word, so identity holds without any allocation.
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, "5.equal?(5)"));
+    try testing.expectEqual(Value.qfalse, try evalSnippet(vm, "5.equal?(6)"));
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, "nil.equal?(nil)"));
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, ":a.equal?(:a)"));
+
+    // Redefining `==` does not move it: `equal?` is the one that stays identity.
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm,
+        \\class Z
+        \\  def ==(o)
+        \\    false
+        \\  end
+        \\end
+        \\z = Z.new
+        \\z.equal?(z)
+    ));
+    try testing.expectEqual(Value.qfalse, try evalSnippet(vm, "Z.new.equal?(Z.new)"));
 }
