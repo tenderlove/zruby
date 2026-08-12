@@ -563,3 +563,83 @@ test "an unused begin still compiles and still catches" {
         \\7
     )).toInt());
 }
+
+test "is_a? and kind_of? answer for the whole ancestry" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    // The receiver's own class, then each link up the superclass chain.
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, "5.is_a?(Integer)"));
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, "5.is_a?(Numeric)"));
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, "5.is_a?(Object)"));
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, "5.is_a?(BasicObject)"));
+    try testing.expectEqual(Value.qfalse, try evalSnippet(vm, "5.is_a?(String)"));
+
+    // A module in the chain, not a class: `Object` includes `Kernel`, so the walk
+    // has to see through the iclass standing for it.
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, "5.is_a?(Kernel)"));
+
+    // The same function under both names, so neither is the poor relation.
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, "5.kind_of?(Numeric)"));
+    try testing.expectEqual(Value.qfalse, try evalSnippet(vm, "5.kind_of?(String)"));
+
+    // Immediates and heap objects alike, since `classOf` reaches them differently.
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, "nil.is_a?(NilClass)"));
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, "true.is_a?(TrueClass)"));
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, ":a.is_a?(Symbol)"));
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, "\"x\".is_a?(String)"));
+    try testing.expectEqual(Value.qfalse, try evalSnippet(vm, "nil.is_a?(Integer)"));
+
+    // A class is an instance too: `Class` is a `Module`.
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, "Integer.is_a?(Class)"));
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, "Integer.is_a?(Module)"));
+
+    // Not a class or module: TypeError once stage 6 makes these real raises.
+    try testing.expectError(error.TypeMismatch, evalSnippet(vm, "5.is_a?(3)"));
+    try testing.expectError(error.TypeMismatch, evalSnippet(vm, "5.is_a?(nil)"));
+}
+
+test "is_a? follows user-defined classes and includes" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm,
+        \\class A; end
+        \\class B < A; end
+        \\B.new.is_a?(A)
+    ));
+
+    // Ancestry is one-way: a parent is not an instance of its child.
+    try testing.expectEqual(Value.qfalse, try evalSnippet(vm,
+        \\class A; end
+        \\class B < A; end
+        \\A.new.is_a?(B)
+    ));
+
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm,
+        \\module M; end
+        \\class C
+        \\  include M
+        \\end
+        \\C.new.is_a?(M)
+    ));
+
+    // An uninvolved module answers false, so the walk is not just "is a module".
+    // Fresh names: one VM serves every snippet here, and `class C` would reopen
+    // the C above rather than declare a new one.
+    try testing.expectEqual(Value.qfalse, try evalSnippet(vm,
+        \\module N; end
+        \\class E; end
+        \\E.new.is_a?(N)
+    ));
+
+    // Inherited through the superclass, one link past where the include happened.
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm,
+        \\class F < C; end
+        \\F.new.is_a?(M)
+    ));
+}

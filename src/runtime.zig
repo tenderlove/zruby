@@ -295,12 +295,12 @@ pub const Runtime = struct {
         }
     }
 
-    /// Is `owner` already somewhere in `klass`'s ancestry? Compared by table owner, so
-    /// a module reached through an iclass counts as present.
+    /// Is `owner` already somewhere in `klass`'s ancestry? Compared through
+    /// `resolveIClass`, so a module reached through an iclass counts as present.
     fn chainHas(klass: Value, owner: Value) bool {
         var c = klass;
         while (c.isHeapObject()) : (c = c.cast(RClass).super) {
-            if (object.tableOwner(c) == owner) return true;
+            if (object.resolveIClass(c) == owner) return true;
         }
         return false;
     }
@@ -317,7 +317,7 @@ pub const Runtime = struct {
         const cursor = scope.holdRef(mod);
 
         while (cursor.get().isHeapObject()) : (cursor.set(cursor.get().cast(RClass).super)) {
-            const owner = object.tableOwner(cursor.get());
+            const owner = object.resolveIClass(cursor.get());
             if (chainHas(cls.get(), owner)) continue;
 
             // `initIClass` holds both arguments, so reading them here is safe; `insert`
@@ -359,7 +359,7 @@ pub const Runtime = struct {
 
         var klass = innermost.crefClass().cast(RClass).super;
         while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
-            if (object.tableOwner(klass).cast(RClass).constGet(id)) |found| return found;
+            if (object.resolveIClass(klass).cast(RClass).constGet(id)) |found| return found;
         }
 
         return null;
@@ -503,7 +503,7 @@ pub const Runtime = struct {
         _ = self;
         var klass = class;
         while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
-            if (object.tableOwner(klass).cast(RClass).alloc_func) |f| return f;
+            if (object.resolveIClass(klass).cast(RClass).alloc_func) |f| return f;
         }
         return null;
     }
@@ -511,12 +511,21 @@ pub const Runtime = struct {
     pub fn findMethod(self: *Runtime, recv: Value, id: SymbolId) ?Value {
         var klass = self.classOf(recv);
         while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
-            const mt = object.tableOwner(klass).cast(RClass).method_table;
+            const mt = object.resolveIClass(klass).cast(RClass).method_table;
             if (mt.isHeapObject()) {
                 if (mt.cast(hash.SymbolIdHash).get(id)) |mv| return mv;
             }
         }
         return null;
+    }
+
+    /// Is `mod` in the receiver's ancestry?
+    pub fn isKindOf(self: *const Runtime, recv: Value, mod: Value) bool {
+        var klass = self.classOf(recv);
+        while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
+            if (object.resolveIClass(klass) == mod) return true;
+        }
+        return false;
     }
 
     pub fn dispatch(self: *Runtime, id: SymbolId, recv: Value, args: []const Value) Error!Value {
@@ -732,7 +741,7 @@ test "the bootstrap classes including the knot Class.class == Class" {
     // `Object`'s immediate superclass is the iclass standing for `Kernel`.
     const spliced = rt.cObject.cast(RClass).super;
     try testing.expect(object.isIClass(spliced));
-    try testing.expectEqual(rt.mKernel, object.tableOwner(spliced));
+    try testing.expectEqual(rt.mKernel, object.resolveIClass(spliced));
     try testing.expectEqual(rt.cBasicObject, spliced.cast(RClass).super);
 }
 
@@ -1123,8 +1132,8 @@ test "including a module brings in what that module itself includes" {
 
     // And in Ruby's order — `[C, B, A]`, so `B` shadows `A`, not the other way round.
     const first = cls.get().cast(RClass).super;
-    try testing.expectEqual(b.get(), object.tableOwner(first));
-    try testing.expectEqual(a.get(), object.tableOwner(first.cast(RClass).super));
+    try testing.expectEqual(b.get(), object.resolveIClass(first));
+    try testing.expectEqual(a.get(), object.resolveIClass(first.cast(RClass).super));
 }
 
 test "the last include wins when two modules define the same method" {

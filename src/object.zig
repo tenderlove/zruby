@@ -102,6 +102,13 @@ pub const RObject = struct {
         return rt.classOf(recv);
     }
 
+    /// `Object#is_a?`, and `#kind_of?`
+    fn objIsA(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        const mod = args[0];
+        if (!isClass(mod) and !isModule(mod)) return error.TypeMismatch;
+        return if (rt.isKindOf(recv, mod)) Value.qtrue else Value.qfalse;
+    }
+
     fn objInitialize(_: *Runtime, _: Value, _: []const Value) Error!Value {
         return Value.qnil;
     }
@@ -124,6 +131,8 @@ pub const RObject = struct {
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineMethod(rt.mKernel, "class", objClass, 0);
         try rt.defineMethod(rt.mKernel, "hash", objHash, 0);
+        try rt.defineMethod(rt.mKernel, "is_a?", objIsA, 1);
+        try rt.defineMethod(rt.mKernel, "kind_of?", objIsA, 1);
         try rt.defineFrameSpecialMethod(rt.mKernel, "block_given?", .block_given, 0);
         try rt.defineMethod(rt.cBasicObject, "initialize", objInitialize, 0);
         try rt.defineMethod(rt.cBasicObject, "==", objEqual, 1);
@@ -149,7 +158,7 @@ pub inline fn isIClass(v: Value) bool {
     return v.isHeapObject() and headerOf(v).bits.layout == .iclass;
 }
 
-pub inline fn tableOwner(v: Value) Value {
+pub inline fn resolveIClass(v: Value) Value {
     return if (isIClass(v)) headerOf(v).class else v;
 }
 

@@ -1162,7 +1162,7 @@ test "a module reachable only through an iclass survives compaction, splice and 
     try testing.expect(gc.isLive(moved_ic));
     try testing.expect(moved_ic.raw() != ic.raw());
 
-    const moved_mod = object.tableOwner(moved_ic);
+    const moved_mod = object.resolveIClass(moved_ic);
     try testing.expect(gc.isLive(moved_mod));
     try testing.expect(moved_mod.raw() != mod.raw());
     try testing.expectEqual(Value.fromInt(7), moved_mod.cast(RClass).constGet(name));
