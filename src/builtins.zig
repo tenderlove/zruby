@@ -346,3 +346,220 @@ test "a symbol shares the pool with the method and constant names around it" {
     try testing.expectEqual(before, vm.rt.symbols.count());
     try testing.expectEqual(vm.rt.symbols.lookup("String").?, sym.toSymbolId());
 }
+
+test "rescue catches a raise and the begin yields the handler's value" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    // The value of the whole `begin` comes from whichever arm ran, so this is the
+    // join phi as much as it is the unwind.
+    try testing.expectEqual(@as(i64, 2), (try evalSnippet(vm,
+        \\begin
+        \\  raise "boom"
+        \\  1
+        \\rescue
+        \\  2
+        \\end
+    )).toInt());
+
+    // No raise: the body's value, and the pad never runs.
+    try testing.expectEqual(@as(i64, 1), (try evalSnippet(vm,
+        \\begin
+        \\  1
+        \\rescue
+        \\  2
+        \\end
+    )).toInt());
+
+    // A raise a frame down still lands here: the catch table is per frame and the
+    // unwind walks out until one covers the pc.
+    try testing.expectEqual(@as(i64, 42), (try evalSnippet(vm,
+        \\def f
+        \\  raise "boom"
+        \\end
+        \\begin
+        \\  f
+        \\rescue
+        \\  42
+        \\end
+    )).toInt());
+
+    // Nothing here is protected, so the raise still leaves `eval` — a catch table
+    // that over-covers would swallow this.
+    try testing.expectError(error.RubyException, evalSnippet(vm,
+        \\begin
+        \\  1
+        \\rescue
+        \\  2
+        \\end
+        \\raise "escaped"
+    ));
+    try testing.expectEqualStrings("escaped", messageOf(vm, vm.rt.errinfo).?);
+}
+
+test "a landing pad reads the last assignment made inside the region" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    // The pad has no predecessors, so this value cannot arrive through a phi. It
+    // comes from the env area, written through at the assignment.
+    try testing.expectEqual(@as(i64, 2), (try evalSnippet(vm,
+        \\x = 1
+        \\begin
+        \\  x = 2
+        \\  raise "boom"
+        \\  x = 3
+        \\rescue
+        \\  x
+        \\end
+    )).toInt());
+
+    // Assigned before the region and not inside it: the pad still sees it.
+    try testing.expectEqual(@as(i64, 7), (try evalSnippet(vm,
+        \\x = 7
+        \\begin
+        \\  raise "boom"
+        \\rescue
+        \\  x
+        \\end
+    )).toInt());
+
+    // First assigned inside the region, raise before the assignment: nil, not the
+    // `qundef` fill `frame_setup` leaves in an untouched slot.
+    try testing.expectEqual(Value.qnil, try evalSnippet(vm,
+        \\begin
+        \\  raise "boom"
+        \\  y = 5
+        \\rescue
+        \\  y
+        \\end
+    ));
+
+    // Assignments in both arms, read after the join: an ordinary phi over the two
+    // paths, on top of the env traffic.
+    try testing.expectEqual(@as(i64, 3), (try evalSnippet(vm,
+        \\a = 1
+        \\begin
+        \\  a = 2
+        \\  raise "boom"
+        \\rescue
+        \\  a = 3
+        \\end
+        \\a
+    )).toInt());
+
+    // A branch inside the region: every block the body makes is protected, not
+    // just the first one.
+    try testing.expectEqual(@as(i64, 7), (try evalSnippet(vm,
+        \\begin
+        \\  if true
+        \\    raise "boom"
+        \\  else
+        \\    1
+        \\  end
+        \\rescue
+        \\  7
+        \\end
+    )).toInt());
+}
+
+test "rescue nests, and a rescue body is protected only by the outer handler" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    // The innermost enclosing handler wins.
+    try testing.expectEqual(@as(i64, 1), (try evalSnippet(vm,
+        \\begin
+        \\  begin
+        \\    raise "boom"
+        \\  rescue
+        \\    1
+        \\  end
+        \\rescue
+        \\  2
+        \\end
+    )).toInt());
+
+    // A raise after the inner `end` is outside the inner region.
+    try testing.expectEqual(@as(i64, 2), (try evalSnippet(vm,
+        \\begin
+        \\  begin
+        \\    3
+        \\  rescue
+        \\    1
+        \\  end
+        \\  raise "boom"
+        \\rescue
+        \\  2
+        \\end
+    )).toInt());
+
+    // A raise in the handler is not caught by its own `rescue` — the pad carries
+    // the enclosing handler, which here is none.
+    try testing.expectError(error.RubyException, evalSnippet(vm,
+        \\begin
+        \\  raise "inner"
+        \\rescue
+        \\  raise "outer"
+        \\end
+    ));
+    try testing.expectEqualStrings("outer", messageOf(vm, vm.rt.errinfo).?);
+
+    // A method that catches its own raise leaves nothing behind for its caller.
+    try testing.expectEqual(@as(i64, 2), (try evalSnippet(vm,
+        \\def g
+        \\  begin
+        \\    raise "a"
+        \\  rescue
+        \\    1
+        \\  end
+        \\end
+        \\begin
+        \\  g
+        \\  raise "b"
+        \\rescue
+        \\  2
+        \\end
+    )).toInt());
+}
+
+test "an unused begin still compiles and still catches" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    // Nothing reads the value, so DCE takes the join phi and both arms with it.
+    // `get_exception` has to survive that — it clears `errinfo` — and the pad has
+    // to stay a block the CFG cleanup will not splice away.
+    try testing.expectEqual(@as(i64, 99), (try evalSnippet(vm,
+        \\begin
+        \\  raise "boom"
+        \\rescue
+        \\  1
+        \\end
+        \\99
+    )).toInt());
+
+    // An empty body and an empty handler: both arms are a bare jump before
+    // cleanup, which is the shape that finds an off-by-one in block splicing.
+    try testing.expectEqual(Value.qnil, try evalSnippet(vm,
+        \\begin
+        \\rescue
+        \\end
+    ));
+
+    try testing.expectEqual(@as(i64, 7), (try evalSnippet(vm,
+        \\begin
+        \\rescue
+        \\  5
+        \\end
+        \\7
+    )).toInt());
+}

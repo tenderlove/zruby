@@ -80,8 +80,8 @@ pub const Compiler = struct {
             return error.NotImplementedError;
         }
 
-        if (node.*.rescue_clause) |_| {
-            return error.NotImplementedError;
+        if (node.*.rescue_clause) |rescue| {
+            return try cc.compileRescue(scope, node.*.statements, rescue);
         }
 
         if (node.*.statements) |stmt| {
@@ -89,6 +89,108 @@ pub const Compiler = struct {
         } else {
             return try scope.pushLoadNil();
         }
+    }
+
+    /// nil fill locals that haven't been defined yet. Locals with a "use"
+    /// but no defs (for example locals used in a rescue block)
+    fn seedEnv(cc: *Compiler, scope: *Scope) !void {
+        _ = cc;
+        if (scope.locals.len == 0) return;
+        const ep = try scope.pushGetEp(0);
+        for (scope.locals, 0..) |lname, i| {
+            const v = if (scope.hasDef(lname))
+                try scope.readVariable(lname, scope.currentBlock())
+            else
+                try scope.pushLoadNil();
+            try scope.pushSetLocal(ep, @intCast(i), v);
+        }
+    }
+
+    /// `begin BODY rescue HANDLER end`, bare `rescue` only.
+    fn compileRescue(
+        cc: *Compiler,
+        scope: *Scope,
+        statements: ?*c.pm_statements_node_t,
+        rescue: *const c.pm_rescue_node_t,
+    ) !*Insn {
+        // Stage 4 is bare `rescue` only: no class filter, no `=> e`, no chain.
+        if (rescue.*.exceptions.size > 0) return error.NotImplementedError;
+        if (rescue.*.reference != null) return error.NotImplementedError;
+        if (rescue.*.subsequent != null) return error.NotImplementedError;
+
+        scope.has_rescue = true;
+
+        // Nil fill any variables that haven't been defined yet
+        try cc.seedEnv(scope);
+
+        const outer = scope.handler;
+        const body_entry = try scope.newBlock();
+        const pad = try scope.newBlock();
+        const exit = try scope.newBlock();
+
+        try scope.pushJump(body_entry);
+        try scope.sealBlock(body_entry);
+        // Nothing jumps to the pad. Sealing it now is what tells the phi
+        // construction not to wait for predecessors that never arrive.
+        try scope.sealBlock(pad);
+
+        // Names that are not Ruby locals — `self`, `%cref`, a loop's break
+        // variable — reach the pad as ordinary SSA values off the entering
+        // block, which dominates it. Collected first: `writeVariable` can grow
+        // the map out from under an iterator.
+        var carried: std.ArrayList([]const u8) = .empty;
+        defer carried.deinit(cc.allocator);
+        var names = scope.currentDef.keyIterator();
+        while (names.next()) |name| {
+            if (scope.localIndex(name.*) != null) continue;
+            try carried.append(cc.allocator, name.*);
+        }
+        for (carried.items) |name| {
+            const v = try scope.readVariable(name, scope.currentBlock());
+            try scope.writeVariable(name, pad, v);
+        }
+
+        scope.handler = pad;
+        body_entry.handler = pad;
+        scope.setCurrentBlock(body_entry);
+        const body_val = if (statements) |stmt|
+            try cc.compileNode(scope, @ptrCast(stmt))
+        else
+            try scope.pushLoadNil();
+        const body_terminated = scope.currentBlock().isTerminated();
+        if (!body_terminated) try scope.pushJump(exit);
+        scope.handler = outer;
+
+        scope.setCurrentBlock(pad);
+        // Read even when the rescue body ignores it: `errinfo` is cleared here,
+        // so skipping it would leave a caught exception live for the next unwind.
+        _ = try scope.pushGetException();
+        if (scope.locals.len > 0) {
+            const ep = try scope.pushGetEp(0);
+            for (scope.locals, 0..) |lname, i| {
+                const r = try scope.pushGetLocal(ep, @intCast(i));
+                try scope.writeVariable(lname, pad, r);
+            }
+        }
+        const rescue_val = if (rescue.*.statements) |stmt|
+            try cc.compileNode(scope, @ptrCast(stmt))
+        else
+            try scope.pushLoadNil();
+        const pad_terminated = scope.currentBlock().isTerminated();
+        if (!pad_terminated) try scope.pushJump(exit);
+
+        try scope.sealBlock(exit);
+        scope.setCurrentBlock(exit);
+
+        if (body_terminated and pad_terminated) return try scope.pushLoadNil();
+        if (body_terminated) return rescue_val;
+        if (pad_terminated) return body_val;
+
+        // Operand order follows the jumps above, which is the order `exit`
+        // recorded its predecessors in.
+        var phi_params: std.ArrayList(*Insn) = .empty;
+        try phi_params.appendSlice(cc.allocator, &.{ body_val, rescue_val });
+        return try scope.pushPhi(phi_params);
     }
 
     fn compileDefNode(cc: *Compiler, scope: *Scope, node: *const c.pm_def_node_t) !*Insn {
@@ -595,6 +697,7 @@ pub const Compiler = struct {
             };
             if (depth == 0) {
                 try scope.writeVariable(name, scope.currentBlock(), result);
+                try cc.writeThrough(scope, name, result);
             } else {
                 try scope.pushSetLocal(try scope.pushGetEp(depth), offset, result);
             }
@@ -604,10 +707,22 @@ pub const Compiler = struct {
         }
     }
 
+    /// Mirror a depth-0 assignment into the env area when a landing pad could
+    /// observe it. The pad has no predecessors to build a phi from, so memory is
+    /// the only place it can find whichever assignment ran last.
+    fn writeThrough(cc: *Compiler, scope: *Scope, name: []const u8, value: *Insn) !void {
+        _ = cc;
+        if (scope.handler == null) return;
+        const offset = scope.localIndex(name) orelse return;
+        try scope.pushSetLocal(try scope.pushGetEp(0), offset, value);
+    }
+
     fn compileLocalVariableWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_local_variable_write_node_t) !*Insn {
         const out = try cc.compileNode(scope, node.*.value);
         if (node.*.depth == 0) {
-            try scope.writeVariable(cc.stringFromId(node.*.name), scope.currentBlock(), out);
+            const name = try cc.dedupString(cc.stringFromId(node.*.name));
+            try scope.writeVariable(name, scope.currentBlock(), out);
+            try cc.writeThrough(scope, name, out);
             return out;
         }
         const name = try cc.dedupString(cc.stringFromId(node.*.name));

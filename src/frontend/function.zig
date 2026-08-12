@@ -287,8 +287,11 @@ pub const Function = struct {
                 }
 
                 // 3. Combine blocks
-                // If the target only has one predecessor, consume the target
-                if (target.predecessors.items.len == 1) {
+                // If the target only has one predecessor, consume the target.
+                // Only when both are protected by the same handler: the merged
+                // block gets one catch-table row, so combining across a region
+                // boundary would move code into or out of a `begin`.
+                if (target.predecessors.items.len == 1 and b.handler == target.handler) {
                     b.merge(target);
                     removed.set(target.name);
                     changed = true;

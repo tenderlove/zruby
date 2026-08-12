@@ -390,6 +390,9 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval, sp
                 .loadblock => try out.append(mem, .{ .load_block = .{
                     .dst = site.write(insn),
                 } }),
+                .getexception => try out.append(mem, .{ .get_exception = .{
+                    .dst = site.write(insn),
+                } }),
                 .loadtrue => try out.append(mem, .{ .load_const = .{
                     .dst = site.write(insn),
                     .val = .qtrue,

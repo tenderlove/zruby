@@ -38,7 +38,13 @@ pub const Scope = struct {
     name: []const u8,
     /// This scope's Ruby locals, in the order Prism lists them
     locals: []const []const u8 = &.{},
+
+    /// Blocks and "rescue" force env to exist. We have to read / write locals
+    /// in memory for those cases.
     has_blocks: bool = false,
+    has_rescue: bool = false,
+    /// The innermost landing pad, while a protected region is being compiled.
+    handler: ?*BasicBlock = null,
     parent: ?*Scope,
     allocator: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
@@ -218,7 +224,7 @@ pub const Scope = struct {
                         x.value = x.value.resolve();
                     },
                     // No instruction-typed operands.
-                    .getparam, .get_ep, .jump, .loadi, .loadstr, .loadsym, .loadnil, .loadtrue, .loadfalse, .loadcref, .loadblock => {},
+                    .getparam, .get_ep, .jump, .loadi, .loadstr, .loadsym, .loadnil, .loadtrue, .loadfalse, .loadcref, .loadblock, .getexception => {},
                 }
             }
         }
@@ -365,7 +371,7 @@ pub const Scope = struct {
     }
 
     pub fn envSize(self: *Scope) u16 {
-        return if (self.has_blocks) @intCast(self.locals.len) else 0;
+        return if (self.has_blocks or self.has_rescue) @intCast(self.locals.len) else 0;
     }
 
     /// This local's env-slot index, or null if it is not in this scope's table.
@@ -462,9 +468,14 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .loadfalse = .{} });
     }
 
+    pub fn pushGetException(self: *Scope) !*Insn {
+        return try self.pushInsn(.{ .getexception = .{} });
+    }
+
     pub fn newBlock(self: *Scope) !*BasicBlock {
         defer self.block_name += 1;
         const bb = try BasicBlock.initBlock(self.allocator, self.block_name, false);
+        bb.handler = self.handler;
         try self.blocks.append(self.allocator, bb);
         return bb;
     }

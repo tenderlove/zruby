@@ -30,6 +30,7 @@ pub const InstructionName = enum {
     loadfalse,
     loadcref,
     loadblock,
+    getexception,
     phi,
     tst,
 };
@@ -198,6 +199,8 @@ pub const Instruction = union(InstructionName) {
 
     loadblock: struct {},
 
+    getexception: struct {},
+
     phi: struct {
         params: std.ArrayList(*Insn),
     },
@@ -235,6 +238,7 @@ pub const Instruction = union(InstructionName) {
             .loadfalse,
             .loadcref,
             .loadblock,
+            .getexception,
             => .{},
         };
     }
@@ -322,7 +326,8 @@ pub const InstructionListNode = struct {
             // must survive DCE even when its stored value looks otherwise dead.
             // `getlocal` is an ordinary load and `get_ep` a pure address calc:
             // kept only if used, which is what lets an unused reload fold away.
-            .call, .define_method, .define_class, .define_module, .invokeblock, .jump, .cond, .leave, .get_constant, .set_constant, .setlocal => true,
+            // `getexception` clears `errinfo`, so it is a store as much as a read.
+            .call, .define_method, .define_class, .define_module, .invokeblock, .jump, .cond, .leave, .get_constant, .set_constant, .setlocal, .getexception => true,
             .loadi, .loadstr, .loadsym, .loadnil, .loadtrue, .loadfalse, .loadcref, .loadblock, .get_cbase, .getparam, .get_ep, .getlocal, .phi, .tst, .makeblock => false,
         };
     }
@@ -473,6 +478,7 @@ test "inputIter: operandless instructions yield nothing" {
         .{ .loadfalse = .{} },
         .{ .loadcref = .{} },
         .{ .loadblock = .{} },
+        .{ .getexception = .{} },
     };
 
     for (insns) |insn| {
