@@ -23,17 +23,33 @@ const SymbolId = @import("symbol.zig").SymbolId;
 //                on grow (MMTk gives allocate-and-copy, not realloc).
 //
 // WIP / not yet ported:
-//   * Deletion (deleted bins/entries, bin reuse, compaction on rebuild).
 //   * The small-table (entry_power <= 4) linear-search-without-bins optimization;
 //     for now every table has bins.
 //   * Ruby-level `hash`/`eql?` and the "table rebuilt mid-compare" retry path.
 //     `doHash`/`keyEqual` are placeholders — see their notes.
+//   * Iteration (`st_foreach`). Deletion gave the entry array holes, so an iterator
+//     has to skip tombstones the way `stHashForEachRef` now does.
 
 // --- reserved bin values (st.c EMPTY_BIN / DELETED_BIN / ENTRY_BASE) ---
 const empty_bin: usize = 0;
 const deleted_bin: usize = 1;
 /// A real bin stores `entry_index + entry_base`, keeping 0/1 free as sentinels.
 const entry_base: usize = 2;
+
+/// The hash stamped on a deleted entry (st.c RESERVED_HASH_VAL). No live entry may
+/// carry it, so `doHash` reroutes a key that lands here to `reserved_hash_substitution`.
+const reserved_hash: u64 = std.math.maxInt(u64);
+const reserved_hash_substitution: u64 = 0;
+
+/// Keep a real hash off the tombstone stamp (st.c `normalize_hash_value`). The cost is
+/// a bin shared with hash zero, for the one key in 2^64 that needs it.
+fn normalizeHash(h: u64) u64 {
+    return if (h == reserved_hash) reserved_hash_substitution else h;
+}
+
+/// Live entries this many times fewer than allocated ones makes a rebuild shrink the
+/// table rather than keep its size (st.c REBUILD_THRESHOLD).
+const rebuild_threshold = 4;
 
 /// Below this power a table uses linear search with no bins (st.c). Not yet honored
 /// — recorded so the future optimization has a name.
@@ -70,10 +86,61 @@ const features = blk: {
     break :blk f;
 };
 
+/// How a table hashes and compares its keys — st.c's `struct st_hash_type`, which is
+/// a per-table pair of `hash` and `compare` pointers rather than anything intrinsic to
+/// the key. Per-table is the load-bearing part: `RHash` and the VM's internal tables
+/// both key on `Value` and do not agree on what makes two keys the same, so this
+/// cannot be a decl hung off `Value` itself.
+///
+/// An implementation is any type providing:
+///
+/// ```zig
+/// pub fn hash(key: K) u64
+/// pub fn eql(a: K, b: K) bool
+/// ```
+///
+/// `hash` may return anything; the table normalizes the one value it reserves.
+pub fn DefaultKeyOps(comptime K: type) type {
+    return struct {
+        /// For `Value` keys: fmix64 of the raw word. For everything else: Wyhash of
+        /// the raw bytes.
+        ///
+        /// TODO: Ruby `hash`, and content hashing. Hashing the raw word means a
+        /// *heap* key hashes by address, and both collectors now relocate — the Zig
+        /// one under `-Dgc-compact`, MMTk under GenCopy — so every such key lands
+        /// in the wrong bin the moment its object moves. Latent only because the one
+        /// instantiation that could hit it (`RHash`) is not reachable from Ruby yet.
+        /// The fix is a content hash for heap keys, not a pin: a `Hash` with object
+        /// keys is otherwise unimplementable on a moving plan. It belongs in a
+        /// separate ops type for `RHash`, not here — these are the right semantics
+        /// for the VM's own identity-keyed tables.
+        pub fn hash(key: K) u64 {
+            if (comptime K == Value) {
+                var h = key.raw();
+                h ^= h >> 33;
+                h *%= 0xff51afd7ed558ccd;
+                h ^= h >> 33;
+                h *%= 0xc4ceb9fe1a85ec53;
+                h ^= h >> 33;
+                return h;
+            }
+            return std.hash.Wyhash.hash(0, std.mem.asBytes(&key));
+        }
+
+        /// `Value` keys compare by identity; other keys by value. Ruby `eql?` will
+        /// need its own ops type — it can run user code, so it has to take a runtime
+        /// and can rebuild the table underneath a probe.
+        pub fn eql(a: K, b: K) bool {
+            return if (comptime K == Value) a.raw() == b.raw() else std.meta.eql(a, b);
+        }
+    };
+}
+
 /// A typed hash. Every instantiation shares one handle shape (`{ header, table }`,
 /// layout `.hash`) and one backing-store type (`StHash`); only this access layer is
-/// specialized on `K`/`V`. Use `RHash`/`SymbolIdHash` below, or instantiate more.
-pub fn Hash(comptime K: type, comptime V: type) type {
+/// specialized on `K`/`V`. `KeyOps` supplies the key policy — see `DefaultKeyOps`.
+/// Use `RHash`/`SymbolIdHash` below, or instantiate more.
+pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
     return struct {
         header: ObjectHeader,
         /// Heap reference to the `StHash`; repointed through the barrier on grow.
@@ -82,8 +149,25 @@ pub fn Hash(comptime K: type, comptime V: type) type {
         const Self = @This();
 
         /// One table entry — st.c's `struct st_table_entry`, typed. `extern` so the
-        /// field offsets the store stamps for the collector are stable.
-        pub const Entry = extern struct { hash: u64, key: K, record: V };
+        /// field offsets the store stamps for the collector are stable. `hash` leads
+        /// so `StHash` can spot a tombstone without knowing `K` or `V`.
+        pub const Entry = extern struct {
+            hash: u64,
+            key: K,
+            record: V,
+
+            comptime {
+                std.debug.assert(@offsetOf(Entry, "hash") == 0);
+            }
+
+            /// Deleted, and waiting for the next rebuild (st.c DELETED_ENTRY_P).
+            fn isDeleted(e: *const Entry) bool {
+                return e.hash == reserved_hash;
+            }
+        };
+
+        /// What `shift` hands back: the `[key, value]` of `Hash#shift`.
+        pub const Pair = struct { key: K, value: V };
 
         /// What `StHash.init` records so the collector can size/scan this typing.
         const meta: StHash.Meta = .{
@@ -126,13 +210,52 @@ pub fn Hash(comptime K: type, comptime V: type) type {
 
             tablePut(h.ptr().table.cast(StHash), mem, k.get(), v.get()) catch |err| switch (err) {
                 error.Full => {
-                    // Grow, then repoint (old handle -> young table) through the barrier.
-                    const grown = try grow(h.ptr().table.cast(StHash), mem);
-                    mem.writeRef(h.get(), &h.ptr().table, grown);
+                    // Rebuild compacts in place or hands back a new table; only the
+                    // latter needs repointing (old handle -> young table) through
+                    // the barrier.
+                    const rebuilt = try rebuild(h.ptr().table.cast(StHash), mem);
+                    if (rebuilt.raw() != h.ptr().table.raw()) {
+                        mem.writeRef(h.get(), &h.ptr().table, rebuilt);
+                    }
                     // Room now; the same insert cannot report `Full` again.
                     tablePut(h.ptr().table.cast(StHash), mem, k.get(), v.get()) catch unreachable;
                 },
             };
+        }
+
+        /// Remove `key`, returning the value it held, or `null` if it was absent.
+        pub fn delete(self: *Self, key: K) ?V {
+            return tableDelete(self.table.cast(StHash), key);
+        }
+
+        /// Remove and return the oldest surviving entry, or `null` if the hash is
+        /// empty — st.c's `st_shift`, which is what backs `Hash#shift`.
+        pub fn shift(self: *Self) ?Pair {
+            return tableShift(self.table.cast(StHash));
+        }
+
+        /// Drop every entry — st.c's `st_clear`, but by replacing the backing table
+        /// instead of emptying it.
+        ///
+        /// st.c empties in place: reset the bounds, memset the bins, keep the array.
+        /// That leaves a table that once held ten thousand keys sized for ten thousand
+        /// keys forever, which is why Ruby follows `st_clear` with
+        /// `compact_after_delete` to swap in its small-hash representation. We have no
+        /// second representation, so the swap is the whole operation: a fresh minimal
+        /// table right-sizes and drops every reference the old one held in one move.
+        /// The old cell is garbage the moment the handle stops pointing at it.
+        ///
+        /// The cost is that clearing allocates, so it can collect and can fail.
+        pub fn clear(self: *Self, mem: *Heap) !void {
+            const scope = mem.scope();
+            defer scope.release();
+            const h = scope.hold(Self, Value.fromHeapPtr(self));
+
+            const fresh = try StHash.init(mem, minimal_power2, meta);
+            // Carried over, not restarted: this counter answers "has the table changed
+            // under you", and it has.
+            fresh.cast(StHash).rebuilds_num = h.ptr().table.cast(StHash).rebuilds_num + 1;
+            mem.writeRef(h.get(), &h.ptr().table, fresh);
         }
 
         /// Number of live entries.
@@ -154,6 +277,10 @@ pub fn Hash(comptime K: type, comptime V: type) type {
 
         /// Look up `key`; `null` if absent (st.c find_table_entry_ind + st_lookup).
         /// A pure read — never allocates.
+        ///
+        /// Only an empty bin ends the probe. A deleted one is stepped over, since the
+        /// key may have been inserted past it before the delete. Entries reached
+        /// through a bin are always live: `tableDelete` stamps bin and entry together.
         fn tableLookup(t: *StHash, key: K) ?V {
             const bins = t.binsPtr();
             const es = entries(t);
@@ -171,9 +298,10 @@ pub fn Hash(comptime K: type, comptime V: type) type {
             }
         }
 
-        /// Insert or update `key` in place (st.c st_insert, sans deletion). Returns
-        /// `error.Full` when a new key needs a slot but the array is full — the caller
-        /// grows and retries. Never allocates, so `t` cannot move here.
+        /// Insert or update `key` in place (st.c st_insert +
+        /// find_table_bin_ptr_and_reserve). Returns `error.Full` when a new key needs
+        /// an entry slot but the array is full — the caller rebuilds and retries.
+        /// Never allocates, so `t` cannot move here.
         fn tablePut(t: *StHash, mem: *Heap, key: K, value: V) error{Full}!void {
             const bins = t.binsPtr();
             const es = entries(t);
@@ -181,21 +309,33 @@ pub fn Hash(comptime K: type, comptime V: type) type {
             var ind = t.hashBin(h);
             var perturb: usize = @intCast(h);
             const table = Value.fromHeapPtr(t);
+
+            // First tombstoned bin walked over. If the key turns out to be absent the
+            // new entry claims it rather than the empty bin that ended the probe, which
+            // is what keeps a chain from growing by one per delete. Claiming it any
+            // earlier would truncate the chain for keys already living past it.
+            var reuse: ?usize = null;
+
             while (true) {
                 const bin = getBin(bins, t.size_ind, ind);
                 if (bin == empty_bin) {
-                    // New key: it needs a fresh entry slot. Hand it back to grow if full.
+                    // New key, so it needs an entry slot. Nothing is mutated yet, so
+                    // the caller's rebuild-and-retry starts clean.
                     if (t.entries_bound == t.allocatedEntries()) return error.Full;
                     const ei = t.entries_bound;
                     const e = &es[ei];
+                    // A live entry carrying the stamp would read as a tombstone.
+                    std.debug.assert(h != reserved_hash);
                     e.hash = h;
                     storeSlot(K, mem, table, &e.key, key);
                     storeSlot(V, mem, table, &e.record, value);
                     t.entries_bound = ei + 1; // publish only after the fields are written
-                    setBin(bins, t.size_ind, ind, ei + entry_base);
+                    setBin(bins, t.size_ind, reuse orelse ind, ei + entry_base);
                     t.num_entries += 1;
                     return;
-                } else if (bin != deleted_bin) {
+                } else if (bin == deleted_bin) {
+                    if (reuse == null) reuse = ind;
+                } else {
                     const e = &es[bin - entry_base];
                     if (e.hash == h and keyEqual(e.key, key)) {
                         storeSlot(V, mem, table, &e.record, value); // rebind in place
@@ -206,82 +346,182 @@ pub fn Hash(comptime K: type, comptime V: type) type {
             }
         }
 
-        /// Allocate a larger table, copy the live entries into it, and return it — st.c's
-        /// `rebuild_table` (allocate-new branch; nothing to compact without deletion).
-        fn grow(t: *StHash, mem: *Heap) !Value {
+        /// Remove `key`, returning the value it held, or `null` if it was absent —
+        /// st.c's `st_general_delete`. Never allocates, so `t` cannot move here.
+        ///
+        /// Bin and entry are both tombstoned and neither is reclaimed: closing the gap
+        /// would renumber entries that other bins point at. The next rebuild sweeps.
+        fn tableDelete(t: *StHash, key: K) ?V {
+            const bins = t.binsPtr();
+            const es = entries(t);
+            const h = doHash(key);
+            var ind = t.hashBin(h);
+            var perturb: usize = @intCast(h);
+            while (true) {
+                const bin = getBin(bins, t.size_ind, ind);
+                if (bin == empty_bin) return null;
+                if (bin != deleted_bin) {
+                    const ei = bin - entry_base;
+                    const e = &es[ei];
+                    if (e.hash == h and keyEqual(e.key, key)) {
+                        const record = e.record;
+                        setBin(bins, t.size_ind, ind, deleted_bin);
+                        e.hash = reserved_hash;
+                        // st.c leaves these words behind; we blank them. The scanner
+                        // skips tombstones and both collectors relocate, so anything
+                        // left here is a reference nobody updates.
+                        clearSlot(K, &e.key);
+                        clearSlot(V, &e.record);
+                        t.num_entries -= 1;
+                        t.updateRangeForDeleted(ei);
+                        return record;
+                    }
+                }
+                ind = t.secondaryHash(ind, &perturb);
+            }
+        }
+
+        /// Remove and return the oldest surviving entry — st.c's `st_shift`. `null`
+        /// when nothing is left. Never allocates, so `t` cannot move here.
+        ///
+        /// "Oldest" is the entry array's own order, which is why that array exists:
+        /// the bins are a hash index, the entries are the insertion sequence Ruby
+        /// promises.
+        ///
+        /// The scan never actually iterates today. `updateRangeForDeleted` leaves
+        /// `entries_start` on a live entry or at `entries_bound`, so the first slot
+        /// looked at is always the answer. It is st.c's loop and costs nothing, so it
+        /// stays as the thing that would absorb that invariant weakening.
+        fn tableShift(t: *StHash) ?Pair {
+            const es = entries(t);
+            var i = t.entries_start;
+            while (i < t.entries_bound) : (i += 1) {
+                const e = &es[i];
+                if (e.isDeleted()) continue;
+                const pair: Pair = .{ .key = e.key, .value = e.record };
+
+                // An entry has no back-pointer to its bin, so re-probe to find the bin
+                // holding index `i`. st.c matches on hash and key here; matching on the
+                // index is the same walk without the `keyEqual` call.
+                const bins = t.binsPtr();
+                var ind = t.hashBin(e.hash);
+                var perturb: usize = @intCast(e.hash);
+                while (true) {
+                    const bin = getBin(bins, t.size_ind, ind);
+                    // The bin is always on this path: it was placed by walking the
+                    // same sequence, and nothing on the way to it can have turned
+                    // empty since — a bin only goes empty at a rebuild, which clears
+                    // the whole array. So an empty bin here means the table is torn.
+                    std.debug.assert(bin != empty_bin);
+                    if (bin != deleted_bin and bin - entry_base == i) break;
+                    ind = t.secondaryHash(ind, &perturb);
+                }
+
+                setBin(bins, t.size_ind, ind, deleted_bin);
+                e.hash = reserved_hash;
+                clearSlot(K, &e.key);
+                clearSlot(V, &e.record);
+                t.num_entries -= 1;
+                t.updateRangeForDeleted(i);
+                return pair;
+            }
+            return null;
+        }
+
+        /// Make room in `t` — st.c's `rebuild_table`. Either compacts in place and
+        /// returns the same table, or allocates a right-sized one. Both drop every
+        /// tombstone; this is the only thing that reclaims a deleted entry slot.
+        ///
+        /// Compact in place when the live entries already belong in this size class
+        /// (a quarter to a half of the array), or when there are too few for a smaller
+        /// one to exist. Otherwise size for `2 * num_entries - 1`, which grows a full
+        /// table and shrinks one that deletion has hollowed out.
+        fn rebuild(t: *StHash, mem: *Heap) !Value {
+            const live = t.num_entries;
+            const allocated = t.allocatedEntries();
+
+            if ((2 * live <= allocated and rebuild_threshold * live > allocated) or
+                live < (1 << minimal_power2))
+            {
+                // Nothing allocates here, so `t` cannot move. Snapshot the live range
+                // before resetting the bounds, since `rebuildWith` reads the range it
+                // is also writing into.
+                const start = t.entries_start;
+                const bound = t.entries_bound;
+                t.clearBins();
+                t.entries_bound = 0;
+                rebuildWith(t, t, start, bound);
+                std.debug.assert(t.entries_bound == live);
+                t.entries_start = 0;
+                t.rebuilds_num += 1;
+                return Value.fromHeapPtr(t);
+            }
+
             const scope = mem.scope();
             defer scope.release();
             const held = scope.hold(StHash, Value.fromHeapPtr(t));
 
-            const new_val = try StHash.init(mem, getPower2((2 * held.ptr().num_entries) -| 1), meta);
+            const new_val = try StHash.init(mem, getPower2((2 * live) -| 1), meta);
             // Re-derived once after the allocation; nothing allocates from here on, so
             // raw pointers are stable for the rest of the function.
             const old = held.ptr();
             const new = new_val.cast(StHash);
-            var i = old.entries_start;
-            while (i < old.entries_bound) : (i += 1) {
-                const e = &entries(old)[i];
-                addDirect(new, e.hash, e.key, e.record);
-            }
-            new.num_entries = old.num_entries; // unchanged without deletion
+            rebuildWith(new, old, old.entries_start, old.entries_bound);
+            std.debug.assert(new.entries_bound == live);
+            new.num_entries = live;
             new.rebuilds_num = old.rebuilds_num + 1;
             return new_val;
         }
 
-        /// Insert a known-unique entry into a fresh table during grow (st.c
-        /// find_table_bin_ind_direct + set_bin). No equality checks and no write
-        /// barrier: storing existing references into the youngest cell creates no
-        /// old→young edge.
-        fn addDirect(t: *StHash, h: u64, key: K, record: V) void {
-            const bins = t.binsPtr();
-            var ind = t.hashBin(h);
-            var perturb: usize = @intCast(h);
-            while (getBin(bins, t.size_ind, ind) != empty_bin) {
-                ind = t.secondaryHash(ind, &perturb);
+        /// Copy `old`'s live entries in `[start, bound)` into `new`, closing the gaps —
+        /// st.c's `rebuild_table_with`. `new` arrives with cleared bins and
+        /// `entries_bound == 0`, and may be `old` (the in-place compaction). Aliasing
+        /// is safe because the destination counts survivors in `[start, i)` and so
+        /// never outruns `i`: entries only ever move down over ground already read.
+        fn rebuildWith(new: *StHash, old: *StHash, start: usize, bound: usize) void {
+            const src = entries(old);
+            var i = start;
+            while (i < bound) : (i += 1) {
+                const e = &src[i];
+                if (e.isDeleted()) continue;
+                addDirect(new, e.hash, e.key, e.record);
             }
+        }
+
+        /// Append a known-unique entry to a table being rebuilt (st.c
+        /// find_table_bin_ind_direct + set_bin). No equality checks, and no write
+        /// barrier: a fresh table is the youngest cell, and in-place compaction never
+        /// moves a reference out of the cell it was already in.
+        fn addDirect(t: *StHash, h: u64, key: K, record: V) void {
+            std.debug.assert(h != reserved_hash); // never carry a tombstone forward
             const ei = t.entries_bound;
             entries(t)[ei] = .{ .hash = h, .key = key, .record = record };
             t.entries_bound = ei + 1;
-            setBin(bins, t.size_ind, ind, ei + entry_base);
+            setBin(t.binsPtr(), t.size_ind, t.freeBin(h), ei + entry_base);
         }
 
         /// Placeholder hash. For `Value` keys: fmix64 of the raw word. For other
         /// keys: Wyhash of the raw bytes.
         ///
-        /// TODO: Ruby `hash`, and content hashing. Hashing the raw word means a
-        /// *heap* key hashes by address, and both collectors now relocate — the Zig
-        /// one under `-Dgc-compact`, MMTk under GenCopy — so every such key lands
-        /// in the wrong bin the moment its object moves. Latent only because the one
-        /// instantiation in the tree (`SymbolIdHash`, the method tables) keys on an
-        /// integer id. The fix is a content hash for heap keys, not a pin: a
-        /// `Hash` with object keys is otherwise unimplementable on a moving plan.
+        /// `KeyOps.hash`, normalized so no live entry can carry the tombstone stamp.
         fn doHash(key: K) u64 {
-            if (comptime K == Value) {
-                var h = key.raw();
-                h ^= h >> 33;
-                h *%= 0xff51afd7ed558ccd;
-                h ^= h >> 33;
-                h *%= 0xc4ceb9fe1a85ec53;
-                h ^= h >> 33;
-                return h;
-            }
-            return std.hash.Wyhash.hash(0, std.mem.asBytes(&key));
+            return normalizeHash(KeyOps.hash(key));
         }
 
-        /// Placeholder equality. `Value` keys compare by identity (TODO: Ruby `eql?`);
-        /// other keys by value.
         fn keyEqual(a: K, b: K) bool {
-            return if (comptime K == Value) a.raw() == b.raw() else std.meta.eql(a, b);
+            return KeyOps.eql(a, b);
         }
     };
 }
 
 /// The Ruby hash object — `Value` keys and values. Init passes the real `Hash` class.
-pub const RHash = Hash(Value, Value);
+/// Still on `DefaultKeyOps`, so keys compare by identity rather than Ruby `eql?`;
+/// that swap is a new ops type here, not a change to `Hash`.
+pub const RHash = Hash(Value, Value, DefaultKeyOps(Value));
 
 /// A VM-internal table keyed by interned symbol (constants, methods, ivars, globals).
 /// Classless — pass `Value.absent` as the class.
-pub const SymbolIdHash = Hash(SymbolId, Value);
+pub const SymbolIdHash = Hash(SymbolId, Value, DefaultKeyOps(SymbolId));
 
 /// Write `value` into `slot`, going through the write barrier only when `T` is a heap
 /// `Value` (the barrier records old→young edges; a plain `SymbolId`/int needs none).
@@ -293,10 +533,19 @@ inline fn storeSlot(comptime T: type, mem: *Heap, owner: Value, slot: *T, value:
     }
 }
 
+/// Blank a dead entry slot. Only references need it — a leftover `SymbolId` is inert,
+/// a leftover `Value` is a pointer the collector will not update. No barrier: dropping
+/// a reference adds no old→young edge.
+inline fn clearSlot(comptime T: type, slot: *T) void {
+    if (comptime T == Value) slot.* = Value.absent;
+}
+
 /// st.c's `st_table` + its `[entries | bins]` block, in one classless, reallocated-on-
 /// grow cell. Monomorphic and self-describing (carries its geometry, live bounds, and
 /// the entry metadata `Hash(K, V)` stamps) so the collector can size/scan any typing
-/// through one path. Layout:
+/// through one path. Beyond the stamped offsets it assumes one thing about entry
+/// layout: the `hash` word leads, so a tombstone can be spotted without knowing the
+/// typing. `Hash(K, V).Entry` asserts that at comptime. Layout:
 ///
 ///     [ StHash header ][ 2^entry_power × entry ][ features[entry_power].bins_words words of bins ]
 const StHash = struct {
@@ -341,9 +590,58 @@ const StHash = struct {
             .key_ref = meta.key_ref,
             .record_ref = meta.record_ref,
         };
-        const bins = t.binsPtr();
-        @memset(bins[0 .. f.bins_words * @sizeOf(usize)], 0);
+        t.clearBins();
         return Value.fromHeapPtr(t);
+    }
+
+    /// Set every bin to `empty_bin` (st.c `initialize_bins`) — how a fresh cell is made
+    /// usable, and how a rebuild drops all its deleted bins at once.
+    fn clearBins(t: *StHash) void {
+        const words = features[t.entry_power].bins_words;
+        @memset(t.binsPtr()[0 .. words * @sizeOf(usize)], 0);
+    }
+
+    /// The `hash` word of entry `i`, read without knowing `K` or `V` — see the type's
+    /// note on offset 0.
+    fn entryHash(t: *StHash, i: usize) u64 {
+        const p: *const u64 = @ptrCast(@alignCast(t.entriesBase() + i * t.entry_size));
+        return p.*;
+    }
+
+    fn entryDeleted(t: *StHash, i: usize) bool {
+        return t.entryHash(i) == reserved_hash;
+    }
+
+    /// Where an entry known not to be in the table belongs — st.c's
+    /// `find_table_bin_ind_direct`. A deleted bin serves as well as an empty one.
+    ///
+    /// Terminates because bins are twice the entries and each insert consumes one bin
+    /// for one entry, so at most half the bins can be non-empty.
+    fn freeBin(t: *StHash, h: u64) usize {
+        const bins = t.binsPtr();
+        var ind = t.hashBin(h);
+        var perturb: usize = @intCast(h);
+        while (getBin(bins, t.size_ind, ind) > deleted_bin) {
+            ind = t.secondaryHash(ind, &perturb);
+        }
+        return ind;
+    }
+
+    /// Advance `entries_start` past the tombstones deleting entry `n` exposed, so scans
+    /// and rebuilds skip a dead prefix — st.c's `update_range_for_deleted`.
+    ///
+    /// `entries_bound` deliberately never rewinds, even when the last entry goes: it is
+    /// the bump pointer, so rewinding would reissue an index live bins still hold. It
+    /// is also the rebuild trigger, so holding it still is what guarantees a
+    /// tombstone-filled table eventually gets swept.
+    ///
+    /// st.c also caps `entries_start`, because its field is narrower than an entry
+    /// index. Ours is a `usize`, so there is nothing to cap.
+    fn updateRangeForDeleted(t: *StHash, n: usize) void {
+        if (t.entries_start != n) return;
+        var start = n + 1;
+        while (start < t.entries_bound and t.entryDeleted(start)) start += 1;
+        t.entries_start = start;
     }
 
     // --- geometry (st.c get_allocated_entries / bins_mask) ---
@@ -414,7 +712,10 @@ pub fn stHashForEachRef(v: Value, ctx: anytype, comptime visit: fn (@TypeOf(ctx)
     const base = t.entriesBase();
     var i = t.entries_start;
     while (i < t.entries_bound) : (i += 1) {
-        // (No deletion yet, so every slot in range is live.)
+        // Tombstones sit inside the live range until the next rebuild. `tableDelete`
+        // already blanked their slots, so this skip changes nothing today; it is here
+        // so the scan stays correct on its own terms if that ever stops being true.
+        if (t.entryDeleted(i)) continue;
         const e = base + i * t.entry_size;
         if (t.key_ref) {
             const slot: *Value = @ptrCast(@alignCast(e + t.key_off));
@@ -435,6 +736,41 @@ fn getPower2(hint: usize) usize {
 }
 
 const testing = std.testing;
+
+/// How the bins of `t` are divided up. A reused bin and a fresh one look the same to
+/// a caller, so bin reuse can only be checked by looking.
+const BinCensus = struct { live: usize, deleted: usize };
+
+fn censusBins(t: *StHash) BinCensus {
+    const bins = t.binsPtr();
+    var c: BinCensus = .{ .live = 0, .deleted = 0 };
+    var i: usize = 0;
+    while (i < (@as(usize, 1) << @intCast(t.bin_power))) : (i += 1) {
+        switch (getBin(bins, t.size_ind, i)) {
+            empty_bin => {},
+            deleted_bin => c.deleted += 1,
+            else => c.live += 1,
+        }
+    }
+    return c;
+}
+
+/// Two fixnum keys whose probes start in the same bin of `t`, so a test can build a
+/// real collision chain rather than hope for one.
+fn collidingKeys(t: *StHash) ![2]Value {
+    var a: i64 = 0;
+    while (a < 4096) : (a += 1) {
+        var b: i64 = a + 1;
+        while (b < 4096) : (b += 1) {
+            if (t.hashBin(RHash.doHash(Value.fromInt(a))) ==
+                t.hashBin(RHash.doHash(Value.fromInt(b))))
+            {
+                return .{ Value.fromInt(a), Value.fromInt(b) };
+            }
+        }
+    }
+    return error.NoCollisionFound;
+}
 
 test "allocate hash" {
     var gc = Gc.init(testing.allocator);
@@ -477,6 +813,598 @@ test "hash put/get: insert, update, miss, and rebuild" {
     i = 0;
     while (i < 50) : (i += 1) try testing.expectEqual(Value.fromInt(i * 10), h.get(Value.fromInt(i)).?);
     try testing.expect(h.rebuilds() > 0);
+}
+
+test "hash delete: removes the key, reports the old value, and misses after" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const v = try RHash.init(&heap, 0, Value.qnil);
+    const h = v.cast(RHash);
+
+    try h.put(&heap, Value.fromInt(1), Value.fromInt(100));
+    try h.put(&heap, Value.fromInt(2), Value.fromInt(200));
+
+    try testing.expectEqual(Value.fromInt(100), h.delete(Value.fromInt(1)).?);
+    try testing.expect(h.get(Value.fromInt(1)) == null);
+    try testing.expectEqual(1, h.size());
+
+    // The other key is untouched.
+    try testing.expectEqual(Value.fromInt(200), h.get(Value.fromInt(2)).?);
+
+    // Deleting what is not there is a miss, not a decrement.
+    try testing.expect(h.delete(Value.fromInt(1)) == null);
+    try testing.expect(h.delete(Value.fromInt(999)) == null);
+    try testing.expectEqual(1, h.size());
+
+    // Reinsert: the key comes back with no trace of having been deleted.
+    try h.put(&heap, Value.fromInt(1), Value.fromInt(111));
+    try testing.expectEqual(Value.fromInt(111), h.get(Value.fromInt(1)).?);
+    try testing.expectEqual(2, h.size());
+}
+
+test "hash delete: a tombstone does not cut a probe chain short" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const v = try RHash.init(&heap, 0, Value.qnil);
+    const h = v.cast(RHash);
+
+    // Both keys probe to the same bin, so the second sits one step past the first.
+    // Deleting the first has to leave a "keep going" marker; a bin that read as empty
+    // would make the second unreachable.
+    const keys = try collidingKeys(h.table.cast(StHash));
+    try h.put(&heap, keys[0], Value.fromInt(10));
+    try h.put(&heap, keys[1], Value.fromInt(20));
+
+    try testing.expectEqual(Value.fromInt(10), h.delete(keys[0]).?);
+    try testing.expectEqual(Value.fromInt(20), h.get(keys[1]).?);
+    try testing.expect(h.get(keys[0]) == null);
+
+    // And deletion still works from the middle of a chain it has already holed.
+    try testing.expectEqual(Value.fromInt(20), h.delete(keys[1]).?);
+    try testing.expectEqual(0, h.size());
+}
+
+test "hash delete: an insert reclaims the tombstoned bin instead of a fresh one" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const v = try RHash.init(&heap, 0, Value.qnil);
+    const h = v.cast(RHash);
+    const keys = try collidingKeys(h.table.cast(StHash));
+
+    try h.put(&heap, keys[0], Value.fromInt(10));
+    try h.put(&heap, keys[1], Value.fromInt(20));
+    try testing.expectEqual(BinCensus{ .live = 2, .deleted = 0 }, censusBins(h.table.cast(StHash)));
+
+    // Delete the head of the chain, leaving a tombstone every later probe walks over.
+    _ = h.delete(keys[0]);
+    try testing.expectEqual(BinCensus{ .live = 1, .deleted = 1 }, censusBins(h.table.cast(StHash)));
+
+    // Reinserting probes to the end of the chain, then comes back for the tombstone.
+    // Without reuse this reads `{ .live = 2, .deleted = 1 }` — the chain permanently
+    // one longer, and every future probe of it paying for the delete.
+    try h.put(&heap, keys[0], Value.fromInt(11));
+    try testing.expectEqual(BinCensus{ .live = 2, .deleted = 0 }, censusBins(h.table.cast(StHash)));
+    try testing.expectEqual(Value.fromInt(11), h.get(keys[0]).?);
+    try testing.expectEqual(Value.fromInt(20), h.get(keys[1]).?);
+}
+
+test "hash delete: entries_start walks off the dead prefix, entries_bound holds still" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const v = try RHash.init(&heap, 0, Value.qnil);
+    const h = v.cast(RHash);
+
+    // Entries land in insertion order, so keys 0..7 occupy entry slots 0..7.
+    var i: i64 = 0;
+    while (i < 8) : (i += 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i));
+    const t = h.table.cast(StHash);
+    try testing.expectEqual(0, t.entries_start);
+    try testing.expectEqual(8, t.entries_bound);
+
+    // A hole in the middle moves nothing: the prefix is still live.
+    _ = h.delete(Value.fromInt(3));
+    try testing.expectEqual(0, t.entries_start);
+    try testing.expectEqual(8, t.entries_bound);
+
+    // Deleting slot 0 skips the whole dead run behind it — 1, 2, and the earlier
+    // hole at 3 — and stops on the first live slot.
+    _ = h.delete(Value.fromInt(1));
+    _ = h.delete(Value.fromInt(2));
+    _ = h.delete(Value.fromInt(0));
+    try testing.expectEqual(4, t.entries_start);
+
+    // Losing the last entry does not rewind the bump pointer.
+    _ = h.delete(Value.fromInt(7));
+    try testing.expectEqual(8, t.entries_bound);
+    try testing.expectEqual(3, h.size());
+}
+
+test "hash delete: rebuild compacts in place when the table is the right size" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const v = try RHash.init(&heap, 0, Value.qnil);
+    const h = v.cast(RHash);
+
+    // Doubling from 4 lands exactly on `allocated == bound == 128` after 128 keys.
+    var i: i64 = 0;
+    while (i < 128) : (i += 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i * 10));
+    const before = h.table;
+    try testing.expectEqual(128, before.cast(StHash).allocatedEntries());
+    try testing.expectEqual(128, before.cast(StHash).entries_bound);
+
+    // Delete 5 of every 8. Entries land in insertion order, so this leaves 48 live
+    // ones with tombstones interleaved between them rather than bunched at the front
+    // — `entries_start` can only skip the first five, so the rebuild has to walk over
+    // the rest. 48 is between a quarter and a half of 128, so it stays in place.
+    i = 0;
+    while (i < 128) : (i += 1) {
+        if (@mod(i, 8) < 5) try testing.expect(h.delete(Value.fromInt(i)) != null);
+    }
+    try testing.expectEqual(48, h.size());
+    try testing.expectEqual(5, before.cast(StHash).entries_start);
+
+    const rebuilds = h.rebuilds();
+    try h.put(&heap, Value.fromInt(1000), Value.fromInt(1000));
+
+    // Same cell: nothing allocated, the entries slid down over the tombstones.
+    try testing.expectEqual(before, h.table);
+    const t = h.table.cast(StHash);
+    try testing.expectEqual(rebuilds + 1, h.rebuilds());
+    try testing.expectEqual(128, t.allocatedEntries());
+    try testing.expectEqual(49, t.entries_bound); // 48 survivors, then the new key
+    try testing.expectEqual(0, t.entries_start);
+    try testing.expectEqual(BinCensus{ .live = 49, .deleted = 0 }, censusBins(t));
+
+    // Every survivor still resolves through the rebuilt bins.
+    i = 0;
+    while (i < 128) : (i += 1) {
+        if (@mod(i, 8) < 5) {
+            try testing.expect(h.get(Value.fromInt(i)) == null);
+        } else {
+            try testing.expectEqual(Value.fromInt(i * 10), h.get(Value.fromInt(i)).?);
+        }
+    }
+    try testing.expectEqual(Value.fromInt(1000), h.get(Value.fromInt(1000)).?);
+}
+
+test "hash delete: rebuild shrinks a table that deletion hollowed out" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const v = try RHash.init(&heap, 0, Value.qnil);
+    const h = v.cast(RHash);
+
+    var i: i64 = 0;
+    while (i < 128) : (i += 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i * 10));
+    try testing.expectEqual(128, h.table.cast(StHash).allocatedEntries());
+
+    // Down to 10 live in a 128-entry array: too sparse to keep, so the rebuild sizes
+    // a new table to the survivors rather than compacting in place.
+    i = 0;
+    while (i < 118) : (i += 1) try testing.expect(h.delete(Value.fromInt(i)) != null);
+    try testing.expectEqual(10, h.size());
+    // Still 128 entries: deleting never resizes, it only leaves tombstones.
+    try testing.expectEqual(128, h.table.cast(StHash).allocatedEntries());
+
+    try h.put(&heap, Value.fromInt(1000), Value.fromInt(1000));
+
+    // 2 * 10 - 1 = 19 -> the next power of two up is 32.
+    const t = h.table.cast(StHash);
+    try testing.expectEqual(32, t.allocatedEntries());
+    try testing.expectEqual(11, t.entries_bound);
+    try testing.expectEqual(11, h.size());
+
+    i = 118;
+    while (i < 128) : (i += 1) try testing.expectEqual(Value.fromInt(i * 10), h.get(Value.fromInt(i)).?);
+    try testing.expectEqual(Value.fromInt(1000), h.get(Value.fromInt(1000)).?);
+}
+
+test "hash delete: churn does not leak entries or lose keys" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const v = try RHash.init(&heap, 0, Value.qnil);
+    const h = v.cast(RHash);
+
+    // A sliding window of 32 live keys over 2000 inserts. Each insert past the first
+    // 32 is paired with a delete, so the table only stays bounded if rebuilds really
+    // reclaim the tombstoned entry slots.
+    var i: i64 = 0;
+    while (i < 2000) : (i += 1) {
+        try h.put(&heap, Value.fromInt(i), Value.fromInt(i * 3));
+        if (i >= 32) try testing.expect(h.delete(Value.fromInt(i - 32)) != null);
+    }
+    try testing.expectEqual(32, h.size());
+
+    const t = h.table.cast(StHash);
+    try testing.expect(t.allocatedEntries() <= 128);
+    try testing.expect(t.entries_bound <= t.allocatedEntries());
+    try testing.expect(t.entries_start <= t.entries_bound);
+
+    // The window that should be live, and one key that should not be.
+    i = 2000 - 32;
+    while (i < 2000) : (i += 1) try testing.expectEqual(Value.fromInt(i * 3), h.get(Value.fromInt(i)).?);
+    try testing.expect(h.get(Value.fromInt(2000 - 33)) == null);
+}
+
+test "hash delete: a hash emptied entirely still works" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const v = try RHash.init(&heap, 0, Value.qnil);
+    const h = v.cast(RHash);
+
+    var i: i64 = 0;
+    while (i < 40) : (i += 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i));
+    i = 0;
+    while (i < 40) : (i += 1) try testing.expect(h.delete(Value.fromInt(i)) != null);
+    try testing.expectEqual(0, h.size());
+
+    // Lookups on an all-tombstone table terminate: bins are twice the entries, so an
+    // empty bin always survives to end the probe.
+    i = 0;
+    while (i < 40) : (i += 1) try testing.expect(h.get(Value.fromInt(i)) == null);
+
+    // And it refills.
+    i = 0;
+    while (i < 40) : (i += 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i * 7));
+    try testing.expectEqual(40, h.size());
+    i = 0;
+    while (i < 40) : (i += 1) try testing.expectEqual(Value.fromInt(i * 7), h.get(Value.fromInt(i)).?);
+}
+
+test "hash shift: drains in insertion order, then reports empty" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const v = try RHash.init(&heap, 0, Value.qnil);
+    const h = v.cast(RHash);
+
+    try testing.expect(h.shift() == null); // empty from the start
+
+    var i: i64 = 0;
+    while (i < 40) : (i += 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i * 10));
+
+    // Insertion order survives the rebuilds that inserting 40 keys forced.
+    i = 0;
+    while (i < 40) : (i += 1) {
+        const pair = h.shift().?;
+        try testing.expectEqual(Value.fromInt(i), pair.key);
+        try testing.expectEqual(Value.fromInt(i * 10), pair.value);
+        try testing.expectEqual(@as(usize, @intCast(39 - i)), h.size());
+        try testing.expect(h.get(Value.fromInt(i)) == null);
+    }
+    try testing.expect(h.shift() == null);
+    try testing.expectEqual(0, h.size());
+}
+
+test "hash shift: rebinding a key does not move it in the order" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const v = try RHash.init(&heap, 0, Value.qnil);
+    const h = v.cast(RHash);
+
+    try h.put(&heap, Value.fromInt(1), Value.fromInt(10));
+    try h.put(&heap, Value.fromInt(2), Value.fromInt(20));
+    // A rebind writes the record in place, so key 1 keeps its entry slot and stays
+    // the oldest — which is what Ruby promises.
+    try h.put(&heap, Value.fromInt(1), Value.fromInt(11));
+
+    const first = h.shift().?;
+    try testing.expectEqual(Value.fromInt(1), first.key);
+    try testing.expectEqual(Value.fromInt(11), first.value);
+
+    // Deleting and reinserting, on the other hand, does move it to the back.
+    try h.put(&heap, Value.fromInt(3), Value.fromInt(30));
+    _ = h.delete(Value.fromInt(2));
+    try h.put(&heap, Value.fromInt(2), Value.fromInt(22));
+    try testing.expectEqual(Value.fromInt(3), h.shift().?.key);
+    try testing.expectEqual(Value.fromInt(2), h.shift().?.key);
+    try testing.expect(h.shift() == null);
+}
+
+test "hash shift: finds the bin of an entry that is not in its home bin" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const v = try RHash.init(&heap, 0, Value.qnil);
+    const h = v.cast(RHash);
+    const keys = try collidingKeys(h.table.cast(StHash));
+
+    // Set up the case the re-probe exists for. Both keys share a home bin, so `b`
+    // lands one step down the chain. Deleting and reinserting `a` then parks entry 2
+    // in the *home* bin, via bin reuse. Now walking `b`'s probe from its home bin
+    // hits `a`'s entry first: anything that assumed the first bin on the path is the
+    // right one would tombstone `a` and lose `b`.
+    try h.put(&heap, keys[0], Value.fromInt(10));
+    try h.put(&heap, keys[1], Value.fromInt(20));
+    _ = h.delete(keys[0]);
+    try h.put(&heap, keys[0], Value.fromInt(11));
+
+    // `b` is now the oldest survivor: `a`'s reinsert put it in a later entry slot.
+    const first = h.shift().?;
+    try testing.expectEqual(keys[1], first.key);
+    try testing.expectEqual(Value.fromInt(20), first.value);
+    try testing.expectEqual(1, h.size());
+    try testing.expectEqual(Value.fromInt(11), h.get(keys[0]).?);
+    try testing.expect(h.get(keys[1]) == null);
+
+    const second = h.shift().?;
+    try testing.expectEqual(keys[0], second.key);
+    try testing.expectEqual(Value.fromInt(11), second.value);
+    try testing.expect(h.shift() == null);
+    try testing.expectEqual(BinCensus{ .live = 0, .deleted = 2 }, censusBins(h.table.cast(StHash)));
+}
+
+test "hash shift: skips holes left by delete" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const v = try RHash.init(&heap, 0, Value.qnil);
+    const h = v.cast(RHash);
+
+    var i: i64 = 0;
+    while (i < 8) : (i += 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i));
+
+    // Take out the front of the entry array by key, then shift: it has to land on
+    // the first survivor, not on a tombstone.
+    _ = h.delete(Value.fromInt(0));
+    _ = h.delete(Value.fromInt(1));
+    _ = h.delete(Value.fromInt(3));
+    try testing.expectEqual(Value.fromInt(2), h.shift().?.key);
+    try testing.expectEqual(Value.fromInt(4), h.shift().?.key); // 3 was already gone
+    try testing.expectEqual(3, h.size());
+}
+
+test "hash shift: interleaving with put keeps the queue honest" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const v = try RHash.init(&heap, 0, Value.qnil);
+    const h = v.cast(RHash);
+
+    // Used as a FIFO across enough traffic to force rebuilds under it.
+    var i: i64 = 0;
+    while (i < 16) : (i += 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i));
+    i = 16;
+    while (i < 2000) : (i += 1) {
+        try h.put(&heap, Value.fromInt(i), Value.fromInt(i));
+        const pair = h.shift().?;
+        try testing.expectEqual(Value.fromInt(i - 16), pair.key);
+        try testing.expectEqual(Value.fromInt(i - 16), pair.value);
+        try testing.expectEqual(16, h.size());
+    }
+    i = 2000 - 16;
+    while (i < 2000) : (i += 1) try testing.expectEqual(Value.fromInt(i), h.shift().?.key);
+    try testing.expect(h.shift() == null);
+}
+
+test "hash shift: works on a hash whose keys are not references" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const v = try SymbolIdHash.init(&heap, 0, Value.absent);
+    const h = v.cast(SymbolIdHash);
+
+    var i: u32 = 0;
+    while (i < 20) : (i += 1) try h.put(&heap, @enumFromInt(i), Value.fromInt(@intCast(i * 2)));
+
+    i = 0;
+    while (i < 20) : (i += 1) {
+        const pair = h.shift().?;
+        try testing.expectEqual(@as(SymbolId, @enumFromInt(i)), pair.key);
+        try testing.expectEqual(Value.fromInt(@intCast(i * 2)), pair.value);
+    }
+    try testing.expect(h.shift() == null);
+}
+
+test "hash clear: swaps in a fresh minimal table" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const v = try RHash.init(&heap, 0, Value.qnil);
+    const h = v.cast(RHash);
+
+    var i: i64 = 0;
+    while (i < 40) : (i += 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i * 10));
+    // Leave a tombstone behind too, so there is both kinds of debris to shed.
+    _ = h.delete(Value.fromInt(5));
+
+    const before = h.table;
+    try testing.expect(before.cast(StHash).allocatedEntries() > 4);
+    const rebuilds = h.rebuilds();
+
+    try h.clear(&heap);
+
+    // A different cell, sized back down. The old one is unreferenced from here on,
+    // which is what drops the 40 keys and values in one move.
+    try testing.expect(before.raw() != h.table.raw());
+    const t = h.table.cast(StHash);
+    try testing.expectEqual(4, t.allocatedEntries());
+    try testing.expectEqual(rebuilds + 1, h.rebuilds());
+
+    try testing.expectEqual(0, h.size());
+    try testing.expectEqual(0, t.entries_start);
+    try testing.expectEqual(0, t.entries_bound);
+    try testing.expectEqual(BinCensus{ .live = 0, .deleted = 0 }, censusBins(t));
+
+    i = 0;
+    while (i < 40) : (i += 1) try testing.expect(h.get(Value.fromInt(i)) == null);
+    try testing.expect(h.shift() == null);
+    try testing.expect(h.delete(Value.fromInt(1)) == null);
+}
+
+test "hash clear: the hash stops referring to what it held" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const v = try RHash.init(&heap, 0, Value.qnil);
+    const h = v.cast(RHash);
+
+    var i: i64 = 0;
+    while (i < 6) : (i += 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i * 10));
+    const old = h.table;
+
+    try h.clear(&heap);
+
+    // The old cell still holds the keys — nothing overwrote it — but the hash no
+    // longer names it, so the collector is free to take it and everything it kept
+    // alive. That indirection is the whole reclamation story; there is no slot
+    // blanking to get wrong.
+    try testing.expectEqual(Value.fromInt(0), RHash.entries(old.cast(StHash))[0].key);
+    try testing.expect(old.raw() != h.table.raw());
+    try testing.expectEqual(0, h.table.cast(StHash).entries_bound);
+}
+
+test "hash clear: the table is reusable and starts its order over" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const v = try RHash.init(&heap, 0, Value.qnil);
+    const h = v.cast(RHash);
+
+    // Clearing an untouched hash is legal and still counts as a rebuild.
+    const rebuilds = h.rebuilds();
+    try h.clear(&heap);
+    try testing.expectEqual(rebuilds + 1, h.rebuilds());
+    try testing.expectEqual(0, h.size());
+
+    var i: i64 = 0;
+    while (i < 40) : (i += 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i));
+    try h.clear(&heap);
+
+    // Refill in a different order and shift it back out: the insertion order is the
+    // new one, with nothing surviving from before the clear.
+    i = 40;
+    while (i > 0) : (i -= 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i * 2));
+    try testing.expectEqual(40, h.size());
+    i = 40;
+    while (i > 0) : (i -= 1) {
+        const pair = h.shift().?;
+        try testing.expectEqual(Value.fromInt(i), pair.key);
+        try testing.expectEqual(Value.fromInt(i * 2), pair.value);
+    }
+    try testing.expect(h.shift() == null);
+}
+
+/// A key policy where keys are equal when they agree mod 10, so `3` and `13` are the
+/// same key. Nothing about `i64` says that — it has to come from the ops type.
+const ModTenKeyOps = struct {
+    pub fn hash(key: i64) u64 {
+        return @intCast(@mod(key, 10));
+    }
+    pub fn eql(a: i64, b: i64) bool {
+        return @mod(a, 10) == @mod(b, 10);
+    }
+};
+
+test "hash: the key policy comes from KeyOps, not from the key type" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const ModTenHash = Hash(i64, Value, ModTenKeyOps);
+    const v = try ModTenHash.init(&heap, 0, Value.absent);
+    const h = v.cast(ModTenHash);
+
+    try h.put(&heap, 3, Value.fromInt(100));
+
+    // Both hooks have to be in play to get here: `hash` to land 13 in 3's bin, `eql`
+    // to recognize it once there.
+    try testing.expectEqual(Value.fromInt(100), h.get(13).?);
+    try h.put(&heap, 23, Value.fromInt(200));
+    try testing.expectEqual(1, h.size()); // a rebind, not a second key
+    try testing.expectEqual(Value.fromInt(200), h.get(3).?);
+    try testing.expect(h.get(4) == null);
+
+    // Deletion and shift run through the same policy.
+    try h.put(&heap, 7, Value.fromInt(700));
+    try testing.expectEqual(Value.fromInt(200), h.delete(33).?);
+    try testing.expectEqual(1, h.size());
+    const pair = h.shift().?;
+    try testing.expectEqual(7, pair.key);
+    try testing.expectEqual(Value.fromInt(700), pair.value);
+    try testing.expect(h.shift() == null);
+}
+
+test "hash: a hash landing on the tombstone stamp is nudged off it" {
+    // No key we can name reaches this branch — it needs an fmix64 or Wyhash output of
+    // all ones — so the guard is tested where it can be reached rather than through
+    // `put`. `addDirect` and `tablePut` assert the invariant it upholds, which is what
+    // every other test in this file exercises.
+    try testing.expectEqual(reserved_hash_substitution, normalizeHash(reserved_hash));
+    try testing.expectEqual(reserved_hash - 1, normalizeHash(reserved_hash - 1));
+    try testing.expectEqual(0, normalizeHash(0));
+}
+
+test "hash delete: works on a hash whose keys are not references" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const v = try SymbolIdHash.init(&heap, 0, Value.absent);
+    const h = v.cast(SymbolIdHash);
+
+    var i: u32 = 0;
+    while (i < 40) : (i += 1) try h.put(&heap, @enumFromInt(i), Value.fromInt(@intCast(i)));
+
+    i = 0;
+    while (i < 40) : (i += 2) {
+        try testing.expectEqual(Value.fromInt(@intCast(i)), h.delete(@as(SymbolId, @enumFromInt(i))).?);
+    }
+    try testing.expectEqual(20, h.size());
+
+    i = 0;
+    while (i < 40) : (i += 1) {
+        const got = h.get(@as(SymbolId, @enumFromInt(i)));
+        if (i % 2 == 0) {
+            try testing.expect(got == null);
+        } else {
+            try testing.expectEqual(Value.fromInt(@intCast(i)), got.?);
+        }
+    }
 }
 
 test "SymbolIdHash: a generic hash keyed by a non-reference type" {
