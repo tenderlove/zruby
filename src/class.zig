@@ -148,10 +148,16 @@ pub const RClass = struct {
         return cls.get();
     }
 
+    /// `Module#===`
+    fn modEqq(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        return object.kindOf(rt, args[0], recv);
+    }
+
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineMethod(rt.cClass, "allocate", classAllocate, 0);
         try rt.defineMethod(rt.cClass, "new", classNew, -1);
         try rt.defineMethod(rt.cModule, "include", modInclude, -1);
+        try rt.defineMethod(rt.cModule, "===", modEqq, 1);
     }
 };
 

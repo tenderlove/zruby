@@ -643,3 +643,121 @@ test "is_a? follows user-defined classes and includes" {
         \\F.new.is_a?(M)
     ));
 }
+
+test "Module#=== asks about the argument's ancestry" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, "Integer === 5"));
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, "Numeric === 5"));
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, "Object === 5"));
+    try testing.expectEqual(Value.qfalse, try evalSnippet(vm, "String === 5"));
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, "String === \"x\""));
+
+    // A module, reached through the iclass `include` spliced in.
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, "Kernel === 5"));
+
+    // Receiver and argument are not interchangeable: `Integer` is an instance of
+    // `Class`, and `String` is not an instance of `Integer`.
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, "Class === Integer"));
+    try testing.expectEqual(Value.qfalse, try evalSnippet(vm, "Integer === String"));
+
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm,
+        \\class P; end
+        \\class Q < P; end
+        \\P === Q.new
+    ));
+    try testing.expectEqual(Value.qfalse, try evalSnippet(vm,
+        \\Q === P.new
+    ));
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm,
+        \\module R; end
+        \\class S
+        \\  include R
+        \\end
+        \\R === S.new
+    ));
+
+    // The exception hierarchy, which is what a `rescue` filter will match on.
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, "StandardError === RuntimeError.new"));
+    try testing.expectEqual(Value.qfalse, try evalSnippet(vm, "TypeError === RuntimeError.new"));
+}
+
+test "Module#=== does not go through the argument's is_a?" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    // Own VM: this redefines `is_a?` on a class, and the point is what that does
+    // *not* affect. `===` walks the ancestry itself, so a `rescue` filter cannot be
+    // steered by a method the raised object happens to define.
+    try testing.expectEqual(Value.qfalse, try evalSnippet(vm,
+        \\class T
+        \\  def is_a?(x)
+        \\    false
+        \\  end
+        \\end
+        \\T.new.is_a?(T)
+    ));
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, "T === T.new"));
+
+    // And the other direction: `is_a?` claiming everything does not widen `===`.
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm,
+        \\class U
+        \\  def is_a?(x)
+        \\    true
+        \\  end
+        \\end
+        \\U.new.is_a?(String)
+    ));
+    try testing.expectEqual(Value.qfalse, try evalSnippet(vm, "String === U.new"));
+}
+
+test "Object#=== is ==, and Module#=== still wins where both apply" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, "5 === 5"));
+    try testing.expectEqual(Value.qfalse, try evalSnippet(vm, "5 === 6"));
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, "nil === nil"));
+    try testing.expectEqual(Value.qfalse, try evalSnippet(vm, "nil === false"));
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, ":a === :a"));
+    try testing.expectEqual(Value.qfalse, try evalSnippet(vm, ":a === :b"));
+
+    // Whatever `==` answers, `===` answers. Asserting the agreement rather than a
+    // literal, because `String#==` is identity today and will not stay that way.
+    try testing.expectEqual(
+        try evalSnippet(vm, "\"a\" == \"a\""),
+        try evalSnippet(vm, "\"a\" === \"a\""),
+    );
+
+    // `Module` is nearer than `Object` on a class's ancestry, so a class receiver
+    // asks about ancestry and everything else asks about equality.
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, "Integer === 5"));
+    try testing.expectEqual(Value.qfalse, try evalSnippet(vm, "Integer === Integer"));
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, "Class === Integer"));
+
+    // The reason this one is Ruby and `Module#===` is Zig: it dispatches `==`, and
+    // a native method cannot reach a Ruby-defined one.
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm,
+        \\class X
+        \\  def ==(o)
+        \\    true
+        \\  end
+        \\end
+        \\X.new === 7
+    ));
+    try testing.expectEqual(Value.qfalse, try evalSnippet(vm,
+        \\class Y
+        \\  def ==(o)
+        \\    false
+        \\  end
+        \\end
+        \\Y.new === Y.new
+    ));
+}

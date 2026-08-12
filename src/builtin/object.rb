@@ -6,4 +6,8 @@ class Object
       true
     end
   end
+
+  def === other
+    self == other
+  end
 end

@@ -104,9 +104,7 @@ pub const RObject = struct {
 
     /// `Object#is_a?`, and `#kind_of?`
     fn objIsA(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
-        const mod = args[0];
-        if (!isClass(mod) and !isModule(mod)) return error.TypeMismatch;
-        return if (rt.isKindOf(recv, mod)) Value.qtrue else Value.qfalse;
+        return kindOf(rt, recv, args[0]);
     }
 
     fn objInitialize(_: *Runtime, _: Value, _: []const Value) Error!Value {
@@ -156,6 +154,14 @@ pub inline fn isModule(v: Value) bool {
 
 pub inline fn isIClass(v: Value) bool {
     return v.isHeapObject() and headerOf(v).bits.layout == .iclass;
+}
+
+/// CRuby's `rb_obj_is_kind_of`: the shared body of `Object#is_a?` and
+/// `Module#===`, argument check included, so the two cannot drift apart.
+pub fn kindOf(rt: *Runtime, obj: Value, mod: Value) Error!Value {
+    // Ruby's TypeError: "class or module required".
+    if (!isClass(mod) and !isModule(mod)) return error.TypeMismatch;
+    return if (rt.isKindOf(obj, mod)) Value.qtrue else Value.qfalse;
 }
 
 pub inline fn resolveIClass(v: Value) Value {
