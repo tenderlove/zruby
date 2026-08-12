@@ -55,6 +55,8 @@ pub const ObjectHeader = extern struct {
     /// what Ruby will need.
     pub const Bits = packed struct(u64) {
         layout: Layout,
+        /// Bit 0 `hash_from_address`, bit 1 `has_hash_field` — see `identityHash`.
+        /// The other six are unclaimed.
         flags: u8 = 0,
         /// Where a shape id goes once objects have instance variables — 32 of
         /// these 48 bits, if a narrowed field-tree index fits (CRuby spends 19 of
@@ -109,9 +111,16 @@ pub const RObject = struct {
         }
     }
 
+    fn objHash(_: *Runtime, recv: Value, args: []const Value) Error!Value {
+        _ = args;
+        const h = if (recv.isHeapObject()) identityHash(recv) else mix64(recv.raw());
+        return hashToFixnum(h);
+    }
+
     /// The Zig bootstrap hook, unrelated to `objInitialize` above despite the word.
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineMethod(rt.cObject, "class", objClass, 0);
+        try rt.defineMethod(rt.cObject, "hash", objHash, 0);
         try rt.defineFrameSpecialMethod(rt.cObject, "block_given?", .block_given, 0);
         try rt.defineMethod(rt.cBasicObject, "initialize", objInitialize, 0);
         try rt.defineMethod(rt.cBasicObject, "==", objEqual, 1);
@@ -133,10 +142,71 @@ pub inline fn isModule(v: Value) bool {
     return v.isHeapObject() and headerOf(v).bits.layout == .module;
 }
 
+/// Hash observed, but still recomputed from the address on every read.
+const hash_from_address: u8 = 1 << 0;
+/// Materialized into the trailing word.
+const has_hash_field: u8 = 1 << 1;
+
+pub fn mix64(word: u64) u64 {
+    var h = word;
+    h ^= h >> 33;
+    h *%= 0xff51afd7ed558ccd;
+    h ^= h >> 33;
+    h *%= 0xc4ceb9fe1a85ec53;
+    h ^= h >> 33;
+    return h;
+}
+
+/// The identity hash of a heap object, fixed for its lifetime and assigned here on
+/// first call. Allocates nothing and needs no write barrier — a flag bit is not a
+/// reference — so this is callable anywhere a `Value` is, `KeyOps.hash` included.
+pub fn identityHash(v: Value) u64 {
+    const bits = &headerOf(v).bits;
+    if (bits.flags & has_hash_field != 0) return hashFieldPtr(v).*;
+    bits.flags |= hash_from_address;
+    return mix64(v.raw());
+}
+
+/// Narrow a 64-bit hash to something `Value.fromInt` accepts, preserving sign —
+/// CRuby's `any_hash` (hash.c). Ruby's `hash` has to answer with an Integer, and a
+/// Fixnum is two bits short of a `u64`. Shared with the eventual `any_hash` port.
+pub fn hashToFixnum(h: u64) Value {
+    const signed: i64 = @bitCast(h);
+    return Value.fromInt(if (signed > 0) signed & Value.FIXNUM_MAX else signed | Value.FIXNUM_MIN);
+}
+
+/// The trailing word. Sits at `baseSizeOf`, which does not depend on the flag, so
+/// this is equally valid either side of `installIdentityHash`.
+fn hashFieldPtr(v: Value) *u64 {
+    return @ptrFromInt(v.raw() + baseSizeOf(v));
+}
+
+/// Whether relocating `v` has to grow it by a word.
+pub fn needsHashField(v: Value) bool {
+    return headerOf(v).bits.flags & hash_from_address != 0;
+}
+
+pub fn installIdentityHash(dst: Value, from_addr: usize) void {
+    hashFieldPtr(dst).* = mix64(from_addr);
+    const bits = &headerOf(dst).bits;
+    bits.flags = (bits.flags & ~hash_from_address) | has_hash_field;
+}
+
+pub fn sizeWhenCopied(v: Value) usize {
+    return sizeOf(v) + if (needsHashField(v)) @as(usize, @sizeOf(u64)) else 0;
+}
+
 /// Size in bytes of the heap cell `v` — the VM side of MMTk's
 /// `ObjectModel::get_current_size`, used to sweep/copy. Only the cell counts;
 /// the off-heap `bytes`/`items` buffers are separate allocations today.
 pub fn sizeOf(v: Value) usize {
+    const has_field = headerOf(v).bits.flags & has_hash_field != 0;
+    return baseSizeOf(v) + if (has_field) @as(usize, @sizeOf(u64)) else 0;
+}
+
+/// `sizeOf` without the optional identity-hash word, which is also the offset that
+/// word sits at.
+fn baseSizeOf(v: Value) usize {
     return switch (headerOf(v).bits.layout) {
         // Variable-length: header + inline chars/slots. This is why
         // `get_current_size` exists — the size isn't a compile-time constant.
@@ -342,6 +412,53 @@ test "a cref reports the class it names and the scope outside it" {
     }.f);
     try testing.expectEqual(1, count);
     try testing.expectEqual(outer_class, seen[0]);
+}
+
+test "Object#hash answers a Fixnum, the same one every time, and differs per object" {
+    const rt = try runtime.bootedRuntime(testing.allocator);
+    defer rt.deinit();
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+    const id_hash = try rt.intern("hash");
+
+    const a = scope.holdRef(try rt.newString("a"));
+    const b = scope.holdRef(try rt.newString("b"));
+
+    const ha = try rt.dispatch(id_hash, a.get(), &.{});
+    // A Fixnum, not a raw u64: `hash` is Ruby-visible and has to answer an Integer.
+    try testing.expect(ha.isFixnum());
+    try testing.expectEqual(ha, try rt.dispatch(id_hash, a.get(), &.{}));
+
+    // Two distinct objects with equal contents still hash apart — this is identity,
+    // not the content hash `String#hash` will eventually override it with.
+    try testing.expect(ha != try rt.dispatch(id_hash, b.get(), &.{}));
+}
+
+test "immediates reach Object#hash and hash by their word" {
+    const rt = try runtime.bootedRuntime(testing.allocator);
+    defer rt.deinit();
+
+    const id_hash = try rt.intern("hash");
+
+    // `1.hash` resolves Integer -> Numeric -> Object, so the same method serves a
+    // receiver with no header to record anything in. Its word *is* its identity.
+    for ([_]Value{ Value.fromInt(1), Value.qnil, Value.qtrue }) |v| {
+        const h = try rt.dispatch(id_hash, v, &.{});
+        try testing.expect(h.isFixnum());
+        try testing.expectEqual(h, try rt.dispatch(id_hash, v, &.{}));
+    }
+
+    // Equal fixnums are the same word, so they hash alike — which is what a `Hash`
+    // keyed by integers needs, and comes for free from hashing the word.
+    try testing.expectEqual(
+        try rt.dispatch(id_hash, Value.fromInt(42), &.{}),
+        try rt.dispatch(id_hash, Value.fromInt(42), &.{}),
+    );
+    try testing.expect(
+        try rt.dispatch(id_hash, Value.fromInt(1), &.{}) !=
+            try rt.dispatch(id_hash, Value.fromInt(2), &.{}),
+    );
 }
 
 test "a string's only reference is its class" {

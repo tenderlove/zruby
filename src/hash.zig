@@ -103,27 +103,17 @@ const features = blk: {
 /// `hash` may return anything; the table normalizes the one value it reserves.
 pub fn DefaultKeyOps(comptime K: type) type {
     return struct {
-        /// For `Value` keys: fmix64 of the raw word. For everything else: Wyhash of
+        /// For a heap `Value` key: its identity hash, which survives relocation
+        /// (`object.identityHash`) — an address would not, and both collectors move.
+        /// For an immediate: fmix64 of the raw word. For everything else: Wyhash of
         /// the raw bytes.
         ///
-        /// TODO: Ruby `hash`, and content hashing. Hashing the raw word means a
-        /// *heap* key hashes by address, and both collectors now relocate — the Zig
-        /// one under `-Dgc-compact`, MMTk under GenCopy — so every such key lands
-        /// in the wrong bin the moment its object moves. Latent only because the one
-        /// instantiation that could hit it (`RHash`) is not reachable from Ruby yet.
-        /// The fix is a content hash for heap keys, not a pin: a `Hash` with object
-        /// keys is otherwise unimplementable on a moving plan. It belongs in a
-        /// separate ops type for `RHash`, not here — these are the right semantics
-        /// for the VM's own identity-keyed tables.
+        /// TODO: Ruby-level `hash` dispatch, for a `Hash` whose keys are compared by
+        /// `eql?` rather than identity. It belongs in a separate ops type for `RHash` —
+        /// identity is what the VM's own tables want.
         pub fn hash(key: K) u64 {
             if (comptime K == Value) {
-                var h = key.raw();
-                h ^= h >> 33;
-                h *%= 0xff51afd7ed558ccd;
-                h ^= h >> 33;
-                h *%= 0xc4ceb9fe1a85ec53;
-                h ^= h >> 33;
-                return h;
+                return if (key.isHeapObject()) object.identityHash(key) else object.mix64(key.raw());
             }
             return std.hash.Wyhash.hash(0, std.mem.asBytes(&key));
         }

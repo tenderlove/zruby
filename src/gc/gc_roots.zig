@@ -101,3 +101,17 @@ export fn prizm_scan_object(object_addr: usize, visit_ctx: *anyopaque, visit: CV
 export fn prizm_object_size(object_addr: usize) callconv(.c) usize {
     return object.sizeOf(Value.fromRaw(object_addr));
 }
+
+/// MMTk's `ObjectModel::get_size_when_copied`. Exceeds `prizm_object_size` by a word
+/// exactly when relocating this object has to materialize a deferred identity hash —
+/// see `object.identityHash`.
+export fn prizm_object_size_when_copied(object_addr: usize) callconv(.c) usize {
+    return object.sizeWhenCopied(Value.fromRaw(object_addr));
+}
+
+/// Pin the identity hash into the copy at `dst_addr` of the object that lived at
+/// `from_addr`. Called from `VMObjectModel::copy` after the memcpy, and only when
+/// `prizm_object_size_when_copied` asked for the extra word.
+export fn prizm_install_identity_hash(dst_addr: usize, from_addr: usize) callconv(.c) void {
+    object.installIdentityHash(Value.fromRaw(dst_addr), from_addr);
+}

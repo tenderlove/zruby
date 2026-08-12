@@ -45,7 +45,7 @@ test "MMTk collects at allocation, reclaiming garbage without a forced GC" {
     // Classless cells (`Value.absent`): the class table is the VM's, and nothing MMTk
     // does with a cell — sizing it, tracing it, sweeping it — reads one.
     // One object we keep reachable for the whole run...
-    const keep = try RString.init(&heap,"survivor", Value.absent);
+    const keep = try RString.init(&heap, "survivor", Value.absent);
 
     // ...published as the sole root *before* allocating, so collections that
     // fire *during* the loop below keep it alive.
@@ -65,7 +65,7 @@ test "MMTk collects at allocation, reclaiming garbage without a forced GC" {
     const count = (mmtk.heap_size / cell) * 4; // ~4x the heap, in garbage
     var i: usize = 0;
     while (i < count) : (i += 1) {
-        _ = try RString.init(&heap,filler, Value.absent);
+        _ = try RString.init(&heap, filler, Value.absent);
     }
 
     // The live set stayed bounded — garbage was reclaimed, not accumulated...
@@ -216,6 +216,41 @@ test "the VM's registered roots keep a live register value across alloc-time GCs
     // here.
     const survivor = fixtures.AllocLoop.survivor;
     try std.testing.expectEqualStrings(survivor, result.cast(RString).slice());
+}
+
+test "an identity hash observed before a GenCopy promotion survives it" {
+    var gc = Gc.init(std.testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    gc.registerHeap(&heap);
+    var env = [_]Value{Value.absent};
+    root_slots = &env;
+    gc_roots.setRootWalker(rootWalk);
+    defer gc_roots.setRootWalker(null);
+
+    env[0] = try RString.init(&heap, "hashed", Value.absent);
+
+    // Observed in the nursery, where the value is still derived from an address the
+    // next collection will abandon. `VMObjectModel::copy` has to reserve the extra
+    // word and pin it, driven by `get_size_when_copied` — the same contract the Zig
+    // collector meets in `compactingSweep`.
+    const observed = object.identityHash(env[0]);
+    const before_size = object.sizeOf(env[0]);
+    const from_addr = env[0].raw();
+
+    mmtk.forceGc();
+
+    try std.testing.expect(env[0].raw() != from_addr);
+    try std.testing.expectEqual(observed, object.identityHash(env[0]));
+    try std.testing.expectEqual(before_size + 8, object.sizeOf(env[0]));
+
+    // A second collection, now with the word already inside the cell: carried by the
+    // memcpy, so no further growth and the same value.
+    mmtk.forceGc();
+    try std.testing.expectEqual(observed, object.identityHash(env[0]));
+    try std.testing.expectEqual(before_size + 8, object.sizeOf(env[0]));
 }
 
 test "the VM's permanent roots keep the bootstrap classes alive across alloc-time GCs" {

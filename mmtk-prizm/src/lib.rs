@@ -163,4 +163,11 @@ extern "C" {
     pub(crate) fn prizm_scan_object(object: usize, visit_ctx: *mut c_void, visit: PrizmVisitSlot);
     /// The size in bytes of the object cell at `object` (prizm's `sizeOf`).
     pub(crate) fn prizm_object_size(object: usize) -> usize;
+    /// What `prizm_object_size` will report for `object` once it has been relocated.
+    /// A word larger when the move owes it a materialized identity hash.
+    pub(crate) fn prizm_object_size_when_copied(object: usize) -> usize;
+    /// Write that identity hash into the copy at `dst` of the object that lived at
+    /// `from`, and mark it stored. Only valid when the copy was allocated at
+    /// `prizm_object_size_when_copied` bytes.
+    pub(crate) fn prizm_install_identity_hash(dst: usize, from: usize);
 }

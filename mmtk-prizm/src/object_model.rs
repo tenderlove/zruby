@@ -1,4 +1,6 @@
-use crate::{prizm_object_size, PrizmVM};
+use crate::{
+    prizm_install_identity_hash, prizm_object_size, prizm_object_size_when_copied, PrizmVM,
+};
 use mmtk::util::copy::{CopySemantics, GCWorkerCopyContext};
 use mmtk::util::{Address, ObjectReference};
 use mmtk::vm::*;
@@ -52,23 +54,33 @@ impl ObjectModel<PrizmVM> for VMObjectModel {
     /// Relocate one object: reserve a cell in to-space, copy the bytes across
     /// verbatim, and hand back the new reference.
     ///
-    /// A verbatim `copy_nonoverlapping` is the whole implementation because
-    /// prizm's cells are self-contained and position-independent. A cell is a
-    /// header plus either fixed `Value` fields or inline payload (a string's
-    /// chars, an array buffer's slots, a const table's entries) addressed as
-    /// `self + sizeof(Header)`, so nothing in a cell encodes its own address and
-    /// there is no interior pointer to patch here. The *references* the cell
-    /// holds are patched later, by the plan's own trace, through the slots
-    /// `prizm_scan_object` hands back.
+    /// A verbatim `copy_nonoverlapping` carries the payload because prizm's cells
+    /// are self-contained and position-independent. A cell is a header plus either
+    /// fixed `Value` fields or inline payload (a string's chars, an array buffer's
+    /// slots, a const table's entries) addressed as `self + sizeof(Header)`, so
+    /// nothing in a cell encodes its own address and there is no interior pointer to
+    /// patch. The *references* the cell holds are patched later, by the plan's own
+    /// trace, through the slots `prizm_scan_object` hands back.
+    ///
+    /// The one thing that is not verbatim is the identity hash. An object whose hash
+    /// has been observed is still deriving it from its address, so the destination is
+    /// reserved a word longer and the pre-move value is written into it here — this
+    /// is the last point at which `from`'s address still means anything. See
+    /// `object.identityHash` on the Zig side.
+    ///
+    /// Reading the from-object's header is safe throughout: the forwarding pointer
+    /// overlays `class`, not `bits`, exactly so the layout tag and flags stay
+    /// readable for the whole operation (see `LOCAL_FORWARDING_POINTER_SPEC` above).
     fn copy(
         from: ObjectReference,
         semantics: CopySemantics,
         copy_context: &mut GCWorkerCopyContext<PrizmVM>,
     ) -> ObjectReference {
         let bytes = Self::get_current_size(from);
+        let copy_bytes = Self::get_size_when_copied(from);
         let dst = copy_context.alloc_copy(
             from,
-            bytes,
+            copy_bytes,
             Self::get_align_when_copied(from),
             Self::get_align_offset_when_copied(from),
             semantics,
@@ -80,8 +92,16 @@ impl ObjectModel<PrizmVM> for VMObjectModel {
                 bytes,
             );
         }
+        if copy_bytes != bytes {
+            unsafe {
+                prizm_install_identity_hash(
+                    dst.as_usize(),
+                    from.to_raw_address().as_usize(),
+                );
+            }
+        }
         let to = Self::get_reference_when_copied_to(from, dst);
-        copy_context.post_copy(to, bytes, semantics);
+        copy_context.post_copy(to, copy_bytes, semantics);
         to
     }
 
@@ -90,6 +110,10 @@ impl ObjectModel<PrizmVM> for VMObjectModel {
     /// both go through `copy` above. Left unimplemented deliberately rather than
     /// by omission — implementing it would be dead code under every plan prizm
     /// runs, and a panic here is a clear signal that the plan changed.
+    ///
+    /// If prizm ever does run MarkCompact, this has to grow the destination the
+    /// same way `copy` does and call `prizm_install_identity_hash`, or a hashed
+    /// object silently changes its hash on relocation.
     fn copy_to(_from: ObjectReference, _to: ObjectReference, _region: Address) -> Address {
         unimplemented!("copy_to is MarkCompact-only; prizm runs SemiSpace")
     }
@@ -101,8 +125,10 @@ impl ObjectModel<PrizmVM> for VMObjectModel {
         unsafe { prizm_object_size(object.to_raw_address().as_usize()) }
     }
 
+    /// A word larger than `get_current_size` exactly when the move has to
+    /// materialize a deferred identity hash — see `copy` above.
     fn get_size_when_copied(object: ObjectReference) -> usize {
-        Self::get_current_size(object)
+        unsafe { prizm_object_size_when_copied(object.to_raw_address().as_usize()) }
     }
 
     /// Every prizm cell is a `[]u64` and holds `Value`s, so 8 everywhere — the same
