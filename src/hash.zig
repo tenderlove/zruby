@@ -26,9 +26,7 @@ const SymbolId = @import("symbol.zig").SymbolId;
 //   * The small-table (entry_power <= 4) linear-search-without-bins optimization;
 //     for now every table has bins.
 //   * Ruby-level `hash`/`eql?` and the "table rebuilt mid-compare" retry path.
-//     `doHash`/`keyEqual` are placeholders — see their notes.
-//   * Iteration (`st_foreach`). Deletion gave the entry array holes, so an iterator
-//     has to skip tombstones the way `stHashForEachRef` now does.
+//     `DefaultKeyOps` is a placeholder — see its notes.
 
 // --- reserved bin values (st.c EMPTY_BIN / DELETED_BIN / ENTRY_BASE) ---
 const empty_bin: usize = 0;
@@ -166,8 +164,45 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             }
         };
 
-        /// What `shift` hands back: the `[key, value]` of `Hash#shift`.
+        /// What `shift` and `Iterator` hand back: the `[key, value]` of `Hash#shift`.
         pub const Pair = struct { key: K, value: V };
+
+        pub const Iterator = struct {
+            hash: *Self,
+            index: usize,
+            rebuilds: usize,
+            bound: usize,
+
+            pub fn next(it: *Iterator) error{HashModified}!?Pair {
+                // Re-read the table every step rather than caching it. `clear` swaps
+                // the cell outright, and reading the live one is how that gets noticed
+                // instead of followed.
+                const t = it.hash.table.cast(StHash);
+                if (t.rebuilds_num != it.rebuilds or t.entries_bound != it.bound) {
+                    return error.HashModified;
+                }
+                const es = entries(t);
+                while (it.index < it.bound) {
+                    const e = &es[it.index];
+                    it.index += 1;
+                    if (e.isDeleted()) continue; // a hole, from before the walk or during
+                    return .{ .key = e.key, .value = e.record };
+                }
+                return null;
+            }
+        };
+
+        /// Walk the live entries in insertion order. See `Iterator` for what may and
+        /// may not be done to the hash during the walk.
+        pub fn iterator(self: *Self) Iterator {
+            const t = self.table.cast(StHash);
+            return .{
+                .hash = self,
+                .index = t.entries_start,
+                .rebuilds = t.rebuilds_num,
+                .bound = t.entries_bound,
+            };
+        }
 
         /// What `StHash.init` records so the collector can size/scan this typing.
         const meta: StHash.Meta = .{
@@ -1325,6 +1360,254 @@ test "hash clear: the table is reusable and starts its order over" {
         try testing.expectEqual(Value.fromInt(i * 2), pair.value);
     }
     try testing.expect(h.shift() == null);
+}
+
+test "hash iterate: hands back every live entry in insertion order" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const v = try RHash.init(&heap, 0, Value.qnil);
+    const h = v.cast(RHash);
+
+    // Enough traffic to rebuild underneath, since a rebuild rewrites the entry array
+    // and the order has to come out the other side.
+    var i: i64 = 0;
+    while (i < 200) : (i += 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i * 3));
+
+    var seen: i64 = 0;
+    var it = h.iterator();
+    while (try it.next()) |pair| : (seen += 1) {
+        try testing.expectEqual(Value.fromInt(seen), pair.key);
+        try testing.expectEqual(Value.fromInt(seen * 3), pair.value);
+    }
+    try testing.expectEqual(200, seen);
+
+    // Exhausted, and it stays exhausted.
+    try testing.expect(try it.next() == null);
+}
+
+test "hash iterate: an empty hash yields nothing" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const v = try RHash.init(&heap, 0, Value.qnil);
+    const h = v.cast(RHash);
+
+    var it = h.iterator();
+    try testing.expect(try it.next() == null);
+
+    // Emptied by deletion is a different shape from never filled: the entry array is
+    // all tombstones rather than untouched.
+    try h.put(&heap, Value.fromInt(1), Value.fromInt(1));
+    try h.put(&heap, Value.fromInt(2), Value.fromInt(2));
+    _ = h.delete(Value.fromInt(1));
+    _ = h.delete(Value.fromInt(2));
+    var it2 = h.iterator();
+    try testing.expect(try it2.next() == null);
+}
+
+test "hash iterate: steps over holes left by delete" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const v = try RHash.init(&heap, 0, Value.qnil);
+    const h = v.cast(RHash);
+
+    var i: i64 = 0;
+    while (i < 12) : (i += 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i));
+
+    // Holes at the front, in the middle, and at the back, so the skip has to work
+    // at the start of the walk, mid-walk, and on the way to the end.
+    for ([_]i64{ 0, 1, 5, 6, 7, 11 }) |k| _ = h.delete(Value.fromInt(k));
+
+    var got: [16]i64 = undefined;
+    var n: usize = 0;
+    var it = h.iterator();
+    while (try it.next()) |pair| : (n += 1) got[n] = pair.key.toInt();
+    try testing.expectEqualSlices(i64, &.{ 2, 3, 4, 8, 9, 10 }, got[0..n]);
+}
+
+test "hash iterate: deleting entries mid-walk is allowed" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const v = try RHash.init(&heap, 0, Value.qnil);
+    const h = v.cast(RHash);
+
+    var i: i64 = 0;
+    while (i < 30) : (i += 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i));
+
+    // `delete_if`: drop each entry as it comes back. Deletion never rebuilds, so the
+    // walk is undisturbed and every key still shows up exactly once.
+    var seen: i64 = 0;
+    var it = h.iterator();
+    while (try it.next()) |pair| : (seen += 1) {
+        try testing.expectEqual(Value.fromInt(seen), pair.key);
+        try testing.expectEqual(pair.value, h.delete(pair.key).?);
+    }
+    try testing.expectEqual(30, seen);
+    try testing.expectEqual(0, h.size());
+}
+
+test "hash iterate: a key deleted ahead of the walk is not visited" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const v = try RHash.init(&heap, 0, Value.qnil);
+    const h = v.cast(RHash);
+
+    var i: i64 = 0;
+    while (i < 6) : (i += 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i));
+
+    // Ruby agrees: deleting a key the block has not reached yet means the block
+    // never sees it.
+    var got: [8]i64 = undefined;
+    var n: usize = 0;
+    var it = h.iterator();
+    while (try it.next()) |pair| : (n += 1) {
+        got[n] = pair.key.toInt();
+        if (pair.key.toInt() == 1) {
+            _ = h.delete(Value.fromInt(4));
+        }
+    }
+    try testing.expectEqualSlices(i64, &.{ 0, 1, 2, 3, 5 }, got[0..n]);
+}
+
+test "hash iterate: rebinding a key mid-walk is allowed and shows through" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const v = try RHash.init(&heap, 0, Value.qnil);
+    const h = v.cast(RHash);
+
+    var i: i64 = 0;
+    while (i < 6) : (i += 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i));
+
+    // Writing over an existing key rewrites the record in place — no new entry, no
+    // rebuild — so the walk carries on and later entries hand back the new value.
+    var it = h.iterator();
+    while (try it.next()) |pair| {
+        if (pair.key.toInt() == 0) {
+            var j: i64 = 0;
+            while (j < 6) : (j += 1) try h.put(&heap, Value.fromInt(j), Value.fromInt(j * 100));
+        } else {
+            try testing.expectEqual(Value.fromInt(pair.key.toInt() * 100), pair.value);
+        }
+    }
+    try testing.expectEqual(6, h.size());
+}
+
+test "hash iterate: adding a key mid-walk is refused" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const v = try RHash.init(&heap, 0, Value.qnil);
+    const h = v.cast(RHash);
+
+    // Two of four slots used, so this insert has room and cannot rebuild. The only
+    // thing that moves is `entries_bound`.
+    try h.put(&heap, Value.fromInt(0), Value.fromInt(0));
+    try h.put(&heap, Value.fromInt(1), Value.fromInt(1));
+    const t = h.table.cast(StHash);
+    try testing.expect(t.entries_bound < t.allocatedEntries());
+
+    var it = h.iterator();
+    _ = try it.next();
+    try h.put(&heap, Value.fromInt(2), Value.fromInt(2));
+    try testing.expectEqual(t.rebuilds_num, h.rebuilds());
+    try testing.expectError(error.HashModified, it.next());
+}
+
+test "hash iterate: an insert that rebuilds is refused" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const v = try RHash.init(&heap, 0, Value.qnil);
+    const h = v.cast(RHash);
+
+    // Fill the entry array exactly, so the next insert has to grow the table. That
+    // swaps the cell out from under the walk — the case st.c recovers from by
+    // re-finding its key, and the one Ruby refuses outright.
+    const allocated: i64 = @intCast(h.table.cast(StHash).allocatedEntries());
+    var i: i64 = 0;
+    while (i < allocated) : (i += 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i));
+
+    var it = h.iterator();
+    _ = try it.next();
+    const before = h.table;
+    try h.put(&heap, Value.fromInt(allocated), Value.fromInt(allocated));
+    try testing.expect(before.raw() != h.table.raw());
+    try testing.expectError(error.HashModified, it.next());
+}
+
+test "hash iterate: clearing mid-walk is refused" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const v = try RHash.init(&heap, 0, Value.qnil);
+    const h = v.cast(RHash);
+
+    var i: i64 = 0;
+    while (i < 8) : (i += 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i));
+
+    var it = h.iterator();
+    _ = try it.next();
+    try h.clear(&heap);
+    try testing.expectError(error.HashModified, it.next());
+
+    // Ruby allows `clear` during `each`, because it clears by deleting entry by entry
+    // when a walk is live. Ours swaps the table, so it has to be refused until
+    // something above knows to do the same.
+    //
+    // An empty hash isolates the check that catches this: `entries_bound` is 0 before
+    // and after, so only the rebuild counter has anything to say.
+    const empty = (try RHash.init(&heap, 0, Value.qnil)).cast(RHash);
+    var it2 = empty.iterator();
+    try h.clear(&heap); // a clear on some *other* hash must not disturb this walk
+    try testing.expect(try it2.next() == null);
+    try empty.clear(&heap);
+    try testing.expectError(error.HashModified, it2.next());
+}
+
+test "hash iterate: works on a hash whose keys are not references" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const v = try SymbolIdHash.init(&heap, 0, Value.absent);
+    const h = v.cast(SymbolIdHash);
+
+    var i: u32 = 0;
+    while (i < 20) : (i += 1) try h.put(&heap, @enumFromInt(i), Value.fromInt(@intCast(i * 2)));
+    _ = h.delete(@enumFromInt(7));
+
+    var seen: u32 = 0;
+    var it = h.iterator();
+    while (try it.next()) |pair| : (seen += 1) {
+        const want: u32 = if (seen < 7) seen else seen + 1;
+        try testing.expectEqual(@as(SymbolId, @enumFromInt(want)), pair.key);
+        try testing.expectEqual(Value.fromInt(@intCast(want * 2)), pair.value);
+    }
+    try testing.expectEqual(19, seen);
 }
 
 /// A key policy where keys are equal when they agree mod 10, so `3` and `13` are the
