@@ -2163,6 +2163,68 @@ test "eval checks a Ruby method's arity at the call site" {
     ));
 }
 
+test "an explicit return is the value of the call, wherever it sits" {
+    const mem = testing.allocator;
+
+    // A `return` on the way out of the scope is the case that used to trip the compiler:
+    // it terminates the block, and `compileScopeNode` then appended its own `leave` to
+    // the same block. Both `leave`s were emitted; the second hit `pushInsn`'s assert.
+    try testing.expectEqual(Value.fromInt(7), try evalSource(mem,
+        \\ def m
+        \\   return 7
+        \\ end
+        \\ m
+    ));
+    try testing.expectEqual(Value.qnil, try evalSource(mem,
+        \\ def m
+        \\   return
+        \\ end
+        \\ m
+    ));
+    // Same shape at the top level, which is a scope like any other.
+    try testing.expectEqual(Value.fromInt(7), try evalSource(mem, "return 7"));
+
+    // Statements after the `return` are unreachable and are not compiled at all, so
+    // nothing is emitted past the terminator.
+    try testing.expectEqual(Value.fromInt(7), try evalSource(mem,
+        \\ def m
+        \\   return 7
+        \\   8
+        \\ end
+        \\ m
+    ));
+
+    // A `return` that is *not* on the way out already worked, because the merge block
+    // after the `if` is a fresh one. Both arms, so the early return is real and the
+    // fall-through still reaches the trailing `leave`.
+    const conditional =
+        \\ def m(x)
+        \\   if x
+        \\     return 1
+        \\   end
+        \\   2
+        \\ end
+        \\ m(
+    ;
+    try testing.expectEqual(Value.fromInt(1), try evalSource(mem, conditional ++ "true)"));
+    try testing.expectEqual(Value.fromInt(2), try evalSource(mem, conditional ++ "false)"));
+
+    // Out of a loop, which is the reason to write one.
+    try testing.expectEqual(Value.fromInt(3), try evalSource(mem,
+        \\ def m
+        \\   i = 0
+        \\   while i < 5
+        \\     if i == 3
+        \\       return i
+        \\     end
+        \\     i = i + 1
+        \\   end
+        \\   99
+        \\ end
+        \\ m
+    ));
+}
+
 test "eval restores a push run in the order it was pushed" {
     // The mirror between `push2 a, b` and `pop2 b, a`, which is the one thing about the
     // stack that no other test here can see. Getting it wrong swaps two registers, so it

@@ -659,7 +659,7 @@ pub const Compiler = struct {
         else
             try scope.pushLoadNil();
 
-        _ = try scope.pushLeave(last_op);
+        if (!scope.currentBlock().isTerminated()) _ = try scope.pushLeave(last_op);
 
         return scope;
     }
@@ -1021,6 +1021,7 @@ pub const Compiler = struct {
 
             for (list) |item| {
                 reg = try cc.compileNode(scope, item);
+                if (scope.currentBlock().isTerminated()) break;
             }
             // A popped, if statement is basically a void statement and will return
             // a null operand.
