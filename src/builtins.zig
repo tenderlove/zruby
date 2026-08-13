@@ -803,3 +803,334 @@ test "equal? is identity and ignores ==" {
     ));
     try testing.expectEqual(Value.qfalse, try evalSnippet(vm, "Z.new.equal?(Z.new)"));
 }
+
+test "a rescue clause matches on the exception's class" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    // The exact class, and each ancestor above it.
+    try testing.expectEqual(@as(i64, 1), (try evalSnippet(vm,
+        \\begin
+        \\  raise "x"
+        \\rescue RuntimeError
+        \\  1
+        \\end
+    )).toInt());
+    try testing.expectEqual(@as(i64, 1), (try evalSnippet(vm,
+        \\begin
+        \\  raise "x"
+        \\rescue StandardError
+        \\  1
+        \\end
+    )).toInt());
+    try testing.expectEqual(@as(i64, 1), (try evalSnippet(vm,
+        \\begin
+        \\  raise "x"
+        \\rescue Exception
+        \\  1
+        \\end
+    )).toInt());
+
+    // A sibling class does not match, so the raise carries on out.
+    try testing.expectError(error.RubyException, evalSnippet(vm,
+        \\begin
+        \\  raise "x"
+        \\rescue TypeError
+        \\  1
+        \\end
+    ));
+
+    // Several classes in one clause: any of them is enough.
+    try testing.expectEqual(@as(i64, 1), (try evalSnippet(vm,
+        \\begin
+        \\  raise "x"
+        \\rescue TypeError, RuntimeError
+        \\  1
+        \\end
+    )).toInt());
+    try testing.expectError(error.RubyException, evalSnippet(vm,
+        \\begin
+        \\  raise "x"
+        \\rescue TypeError, ArgumentError
+        \\  1
+        \\end
+    ));
+
+    // A user-defined class, matched exactly and through its superclass.
+    try testing.expectEqual(@as(i64, 1), (try evalSnippet(vm,
+        \\class AppError < StandardError; end
+        \\begin
+        \\  raise AppError
+        \\rescue AppError
+        \\  1
+        \\end
+    )).toInt());
+    try testing.expectEqual(@as(i64, 2), (try evalSnippet(vm,
+        \\begin
+        \\  raise AppError
+        \\rescue StandardError
+        \\  2
+        \\end
+    )).toInt());
+    // ...and a sibling of it does not catch it.
+    try testing.expectError(error.RubyException, evalSnippet(vm,
+        \\class OtherError < StandardError; end
+        \\begin
+        \\  raise AppError
+        \\rescue OtherError
+        \\  1
+        \\end
+    ));
+}
+
+test "a bare rescue is rescue StandardError" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    try testing.expectEqual(@as(i64, 1), (try evalSnippet(vm,
+        \\begin
+        \\  raise "x"
+        \\rescue
+        \\  1
+        \\end
+    )).toInt());
+
+    // `SystemStackError` hangs off `Exception`, not `StandardError`, so a bare
+    // clause has to let it past — this is the whole reason the bare case is a
+    // `StandardError` test rather than an unconditional jump.
+    try testing.expectError(error.RubyException, evalSnippet(vm,
+        \\begin
+        \\  raise SystemStackError
+        \\rescue
+        \\  1
+        \\end
+    ));
+    try testing.expectEqual(vm.rt.eSystemStackError, vm.rt.classOf(vm.rt.errinfo));
+
+    try testing.expectEqual(@as(i64, 1), (try evalSnippet(vm,
+        \\begin
+        \\  raise SystemStackError
+        \\rescue Exception
+        \\  1
+        \\end
+    )).toInt());
+}
+
+test "rescue clauses are tried in source order" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    // The second clause runs only because the first one declined.
+    try testing.expectEqual(@as(i64, 2), (try evalSnippet(vm,
+        \\begin
+        \\  raise "x"
+        \\rescue TypeError
+        \\  1
+        \\rescue RuntimeError
+        \\  2
+        \\end
+    )).toInt());
+
+    // Both clauses could match; the earlier one wins.
+    try testing.expectEqual(@as(i64, 1), (try evalSnippet(vm,
+        \\begin
+        \\  raise "x"
+        \\rescue RuntimeError
+        \\  1
+        \\rescue StandardError
+        \\  2
+        \\end
+    )).toInt());
+    try testing.expectEqual(@as(i64, 2), (try evalSnippet(vm,
+        \\begin
+        \\  raise "x"
+        \\rescue StandardError
+        \\  2
+        \\rescue RuntimeError
+        \\  1
+        \\end
+    )).toInt());
+
+    // Three that all decline.
+    try testing.expectError(error.RubyException, evalSnippet(vm,
+        \\begin
+        \\  raise "x"
+        \\rescue TypeError
+        \\  1
+        \\rescue ArgumentError
+        \\  2
+        \\rescue NameError
+        \\  3
+        \\end
+    ));
+}
+
+test "rescue => e binds the exception that was caught" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    try testing.expectEqualStrings("boom", messageOf(vm, try evalSnippet(vm,
+        \\begin
+        \\  raise "boom"
+        \\rescue => e
+        \\  e
+        \\end
+    )).?);
+    try testing.expectEqualStrings("boom", messageOf(vm, try evalSnippet(vm,
+        \\begin
+        \\  raise "boom"
+        \\rescue RuntimeError => e
+        \\  e
+        \\end
+    )).?);
+
+    // Each clause binds its own, and only the one that ran.
+    try testing.expectEqualStrings("second", messageOf(vm, try evalSnippet(vm,
+        \\begin
+        \\  raise TypeError, "second"
+        \\rescue ArgumentError => a
+        \\  a
+        \\rescue TypeError => b
+        \\  b
+        \\end
+    )).?);
+
+    // An ordinary local afterwards, not something scoped to the clause.
+    try testing.expectEqualStrings("boom", messageOf(vm, try evalSnippet(vm,
+        \\begin
+        \\  raise "boom"
+        \\rescue => e
+        \\  1
+        \\end
+        \\e
+    )).?);
+
+    // Never assigned when nothing raises.
+    try testing.expectEqual(Value.qnil, try evalSnippet(vm,
+        \\begin
+        \\  1
+        \\rescue => e
+        \\  2
+        \\end
+        \\e
+    ));
+}
+
+test "an exception no clause claims is re-raised unchanged" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    // Out through a `begin` that declined, into one that does not.
+    try testing.expectEqual(@as(i64, 2), (try evalSnippet(vm,
+        \\begin
+        \\  begin
+        \\    raise "x"
+        \\  rescue TypeError
+        \\    1
+        \\  end
+        \\rescue RuntimeError
+        \\  2
+        \\end
+    )).toInt());
+
+    // Class and message survive the round trip, so it is the same exception
+    // travelling on rather than a fresh one wrapping it.
+    try testing.expectEqualStrings("keep me", messageOf(vm, try evalSnippet(vm,
+        \\begin
+        \\  begin
+        \\    raise TypeError, "keep me"
+        \\  rescue ArgumentError
+        \\    1
+        \\  end
+        \\rescue TypeError => e
+        \\  e
+        \\end
+    )).?);
+
+    // And out of the program entirely, still itself.
+    try testing.expectError(error.RubyException, evalSnippet(vm,
+        \\begin
+        \\  raise TypeError, "escaped"
+        \\rescue ArgumentError
+        \\  1
+        \\end
+    ));
+    try testing.expectEqual(vm.rt.eTypeError, vm.rt.classOf(vm.rt.errinfo));
+    try testing.expectEqualStrings("escaped", messageOf(vm, vm.rt.errinfo).?);
+
+    // A declining `begin` one frame down.
+    try testing.expectEqual(@as(i64, 5), (try evalSnippet(vm,
+        \\def f
+        \\  begin
+        \\    raise "x"
+        \\  rescue TypeError
+        \\    1
+        \\  end
+        \\end
+        \\begin
+        \\  f
+        \\rescue RuntimeError
+        \\  5
+        \\end
+    )).toInt());
+}
+
+test "a rescue whose body cannot raise still compiles" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    // Nothing in the body can raise, so cleanup empties the protected block. It
+    // must not then splice that block away: the pad is reachable only through the
+    // handler edge, and blocks that survive still hold operands defined in it.
+    try testing.expectEqual(Value.qnil, try evalSnippet(vm,
+        \\begin
+        \\  1
+        \\rescue
+        \\  y = 5
+        \\end
+        \\y
+    ));
+    try testing.expectEqual(Value.qnil, try evalSnippet(vm,
+        \\begin
+        \\  1
+        \\rescue => e
+        \\  2
+        \\end
+        \\e
+    ));
+
+    // The begin's own value still comes from the body.
+    try testing.expectEqual(@as(i64, 1), (try evalSnippet(vm,
+        \\begin
+        \\  1
+        \\rescue
+        \\  2
+        \\end
+    )).toInt());
+
+    // Same shape one level in, where the outer region protects the inner one.
+    try testing.expectEqual(Value.qnil, try evalSnippet(vm,
+        \\begin
+        \\  begin
+        \\    1
+        \\  rescue
+        \\    w = 5
+        \\  end
+        \\rescue
+        \\  2
+        \\end
+        \\w
+    ));
+}

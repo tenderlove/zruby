@@ -154,7 +154,7 @@ pub const Scope = struct {
     /// use-lists; we don't have those, so we re-scan every phi until no new
     /// alias is created. Each phi can be aliased at most once, so this
     /// terminates in O(phis * passes) with passes bounded by phi count.
-    fn simplifyPhis(blocks: []const *BasicBlock) !void {
+    pub fn simplifyPhis(blocks: []const *BasicBlock) !void {
         var changed = true;
         while (changed) {
             changed = false;
@@ -174,7 +174,7 @@ pub const Scope = struct {
     /// mid-end / interpreter / printer see a clean pointer graph with no
     /// forwarding to chase. Aliased phis are left in the insn list as dead
     /// code (nothing references them anymore) for a future sweep.
-    fn resolveAllOperands(blocks: []const *BasicBlock) void {
+    pub fn resolveAllOperands(blocks: []const *BasicBlock) void {
         for (blocks) |block| {
             var it = block.instructionIter(.{});
             while (it.next()) |insn| {

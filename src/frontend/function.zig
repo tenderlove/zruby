@@ -157,6 +157,76 @@ pub const Function = struct {
         return try scope.cfg(mem);
     }
 
+    // Sweep unreachable blocks and remove any phi parameters.
+    //
+    // It's possible we can remove a block from the CFG and another block
+    // has input phi values from the removed block.  The specific case is
+    // a "rescue" handler where we completely remove the blocks in the begin
+    // case.  For example:
+    //
+    // ```
+    // begin
+    //   1
+    // rescue
+    //   y = 123
+    // end
+    // y
+    // ```
+    //
+    // We'll eliminate the block with "1" in it, but the final block has a phi
+    // parameter from the "rescue" block.  But since we eliminated all blocks
+    // in the "begin", nothing can possibly raise, so we should just remove
+    // the "rescue" block too and unlink its output vars from any inputs.
+    fn sweepUnreachable(mem: std.mem.Allocator, rpo_blocks: []const *BasicBlock, removed: BitMap) !bool {
+        var reachable = try BitMap.initEmpty(mem, rpo_blocks.len);
+        defer reachable.deinit(mem);
+
+        // Follows handler edges, so a pad counts as reachable while any block it
+        // protects survives.
+        var iter = try rpo_blocks[0].depthFirstIterator(mem);
+        defer iter.deinit(mem);
+        while (try iter.next(mem)) |bb| reachable.set(bb.name);
+
+        // A `removed` block was unlinked by the rewrite that removed it, and is
+        // empty if that was a merge, so leave its edges alone.
+        for (rpo_blocks) |b| {
+            if (reachable.isSet(b.name) or removed.isSet(b.name)) continue;
+            for (b.successors()) |maybe| {
+                const succ = maybe orelse continue;
+                if (!reachable.isSet(succ.name)) continue;
+                const idx = succ.predIndexOf(b);
+                var phis = succ.phiIter();
+                while (phis.next()) |phi| {
+                    _ = phi.data.phi.params.orderedRemove(idx);
+                }
+                _ = succ.predecessors.orderedRemove(idx);
+            }
+        }
+
+        var survivors: std.ArrayList(*BasicBlock) = .empty;
+        defer survivors.deinit(mem);
+
+        var freed = false;
+        for (rpo_blocks) |b| {
+            std.debug.assert(!removed.isSet(b.name) or !reachable.isSet(b.name));
+            if (reachable.isSet(b.name)) {
+                try survivors.append(mem, b);
+            } else {
+                b.deinit(mem);
+                freed = true;
+            }
+        }
+
+        // Losing an operand can leave a phi with one input, which the rewrites
+        // above are not written for: rewrite 3 would move it into a predecessor
+        // whose own predecessors it no longer matches.
+        if (freed) {
+            try Scope.simplifyPhis(survivors.items);
+            Scope.resolveAllOperands(survivors.items);
+        }
+        return freed;
+    }
+
     fn cleanPass(mem: std.mem.Allocator, rpo_blocks: []const *BasicBlock) !bool {
         var changed: bool = false;
 
@@ -308,11 +378,9 @@ pub const Function = struct {
             }
         }
 
-        // deinit removed blocks
-        var iter = removed.iterator(.{});
-        while (iter.next()) |name| {
-            rpo_blocks[name].deinit(mem);
-        }
+        // Runs after every rewrite so the graph handed to the next
+        // `reversePostOrder` has no block pointing at a freed one.
+        if (try sweepUnreachable(mem, rpo_blocks, removed)) changed = true;
 
         return changed;
     }

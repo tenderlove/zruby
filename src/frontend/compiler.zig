@@ -80,6 +80,12 @@ pub const Compiler = struct {
             return error.NotImplementedError;
         }
 
+        // Rejected rather than ignored: its statements are the value of the whole
+        // `begin` when nothing raises, so dropping it gives a wrong answer quietly.
+        if (node.*.else_clause) |_| {
+            return error.NotImplementedError;
+        }
+
         if (node.*.rescue_clause) |rescue| {
             return try cc.compileRescue(scope, node.*.statements, rescue);
         }
@@ -106,18 +112,31 @@ pub const Compiler = struct {
         }
     }
 
-    /// `begin BODY rescue HANDLER end`, bare `rescue` only.
+    const RescueArm = struct {
+        block: *BasicBlock,
+        clause: *const c.pm_rescue_node_t,
+    };
+
+    fn emitRescueTest(cc: *Compiler, scope: *Scope, klass: *Insn, exc: *Insn, arm: *BasicBlock) !void {
+        var params: std.ArrayList(*Insn) = .empty;
+        try params.append(cc.allocator, exc);
+        const matched = try scope.pushCall(klass, "===", params);
+
+        const next = try scope.newBlock();
+        try scope.pushCond(try scope.pushTest(matched), arm, next);
+        try scope.sealBlock(next);
+        scope.setCurrentBlock(next);
+    }
+
+    /// `begin BODY rescue ... end`: one landing pad for the whole `begin`, then a
+    /// dispatch chain testing each clause's classes in source order. An exception
+    /// no clause claims is re-raised, so it reaches an outer handler unchanged.
     fn compileRescue(
         cc: *Compiler,
         scope: *Scope,
         statements: ?*c.pm_statements_node_t,
         rescue: *const c.pm_rescue_node_t,
     ) !*Insn {
-        // Stage 4 is bare `rescue` only: no class filter, no `=> e`, no chain.
-        if (rescue.*.exceptions.size > 0) return error.NotImplementedError;
-        if (rescue.*.reference != null) return error.NotImplementedError;
-        if (rescue.*.subsequent != null) return error.NotImplementedError;
-
         scope.has_rescue = true;
 
         // Nil fill any variables that haven't been defined yet
@@ -162,9 +181,7 @@ pub const Compiler = struct {
         scope.handler = outer;
 
         scope.setCurrentBlock(pad);
-        // Read even when the rescue body ignores it: `errinfo` is cleared here,
-        // so skipping it would leave a caught exception live for the next unwind.
-        _ = try scope.pushGetException();
+        const exc = try scope.pushGetException();
         if (scope.locals.len > 0) {
             const ep = try scope.pushGetEp(0);
             for (scope.locals, 0..) |lname, i| {
@@ -172,25 +189,87 @@ pub const Compiler = struct {
                 try scope.writeVariable(lname, pad, r);
             }
         }
-        const rescue_val = if (rescue.*.statements) |stmt|
-            try cc.compileNode(scope, @ptrCast(stmt))
-        else
-            try scope.pushLoadNil();
-        const pad_terminated = scope.currentBlock().isTerminated();
-        if (!pad_terminated) try scope.pushJump(exit);
+
+        // The dispatch chain, then the bodies. Two passes because an arm's
+        // predecessors are not all known until the last clause has been tested.
+        var arms: std.ArrayList(RescueArm) = .empty;
+        defer arms.deinit(cc.allocator);
+
+        var clause: ?*const c.pm_rescue_node_t = rescue;
+        while (clause) |rc| : (clause = @ptrCast(rc.*.subsequent)) {
+            const arm = try scope.newBlock();
+            try arms.append(cc.allocator, .{ .block = arm, .clause = rc });
+
+            if (rc.*.exceptions.size == 0) {
+                // A bare `rescue` is `rescue StandardError`, so a raise of
+                // something outside that hierarchy passes through it.
+                const cref = try scope.readVariable(try cc.dedupString("%cref"), scope.currentBlock());
+                const klass = try scope.pushGetConstant(cref, "StandardError");
+                try cc.emitRescueTest(scope, klass, exc, arm);
+            } else {
+                for (rc.*.exceptions.nodes[0..rc.*.exceptions.size]) |exc_node| {
+                    const klass = try cc.compileNode(scope, exc_node);
+                    try cc.emitRescueTest(scope, klass, exc, arm);
+                }
+            }
+        }
+
+        // Every test fell through, so this `begin` is not the owner. Back in flight
+        // it goes, from a block the pad does not protect, and `leave` only marks the
+        // block terminated — `raise` has already left by then.
+        const self_val = try scope.readVariable(try cc.dedupString("self"), scope.currentBlock());
+        var raise_params: std.ArrayList(*Insn) = .empty;
+        try raise_params.append(cc.allocator, exc);
+        _ = try scope.pushLeave(try scope.pushCall(self_val, "raise", raise_params));
+
+        // One value per path that reaches `exit`, in the order those paths jump to
+        // it, which is the order `exit` recorded its predecessors in.
+        var phi_params: std.ArrayList(*Insn) = .empty;
+        errdefer phi_params.deinit(cc.allocator);
+        if (!body_terminated) try phi_params.append(cc.allocator, body_val);
+
+        for (arms.items) |arm| {
+            try scope.sealBlock(arm.block);
+            scope.setCurrentBlock(arm.block);
+            if (arm.clause.*.reference) |ref| try cc.bindRescueRef(scope, ref, exc);
+
+            const val = if (arm.clause.*.statements) |stmt|
+                try cc.compileNode(scope, @ptrCast(stmt))
+            else
+                try scope.pushLoadNil();
+
+            if (!scope.currentBlock().isTerminated()) {
+                try scope.pushJump(exit);
+                try phi_params.append(cc.allocator, val);
+            }
+        }
 
         try scope.sealBlock(exit);
         scope.setCurrentBlock(exit);
 
-        if (body_terminated and pad_terminated) return try scope.pushLoadNil();
-        if (body_terminated) return rescue_val;
-        if (pad_terminated) return body_val;
-
-        // Operand order follows the jumps above, which is the order `exit`
-        // recorded its predecessors in.
-        var phi_params: std.ArrayList(*Insn) = .empty;
-        try phi_params.appendSlice(cc.allocator, &.{ body_val, rescue_val });
+        // No path reaches `exit`; the block is unreachable and cleanup drops it.
+        if (phi_params.items.len == 0) {
+            phi_params.deinit(cc.allocator);
+            return try scope.pushLoadNil();
+        }
+        if (phi_params.items.len == 1) {
+            const only = phi_params.items[0];
+            phi_params.deinit(cc.allocator);
+            return only;
+        }
         return try scope.pushPhi(phi_params);
+    }
+
+    /// `rescue => e`: the exception is already in hand, so this is an assignment
+    /// like any other, env write-through included.
+    fn bindRescueRef(cc: *Compiler, scope: *Scope, ref: *c.pm_node_t, exc: *Insn) !void {
+        if (c.PM_NODE_TYPE(ref) != c.PM_LOCAL_VARIABLE_TARGET_NODE) return error.NotImplementedError;
+        const target: *const c.pm_local_variable_target_node_t = @ptrCast(ref);
+        if (target.*.depth != 0) return error.NotImplementedError;
+
+        const name = try cc.dedupString(cc.stringFromId(target.*.name));
+        try scope.writeVariable(name, scope.currentBlock(), exc);
+        try cc.writeThrough(scope, name, exc);
     }
 
     fn compileDefNode(cc: *Compiler, scope: *Scope, node: *const c.pm_def_node_t) !*Insn {
