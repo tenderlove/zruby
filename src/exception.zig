@@ -62,7 +62,11 @@ pub const RException = struct {
                 break :blk try RException.init(&rt.heap, rt.eRuntimeError, arg);
             },
             2 => try rt.newException(args[0], args[1]),
-            else => return error.WrongNumberOfArguments,
+            else => return rt.raisef(
+                rt.eArgumentError,
+                "wrong number of arguments (given {d}, expected 0..2)",
+                .{args.len},
+            ),
         };
         rt.errinfo = exc;
         return error.RubyException;

@@ -160,8 +160,9 @@ pub inline fn isIClass(v: Value) bool {
 /// CRuby's `rb_obj_is_kind_of`: the shared body of `Object#is_a?` and
 /// `Module#===`, argument check included, so the two cannot drift apart.
 pub fn kindOf(rt: *Runtime, obj: Value, mod: Value) Error!Value {
-    // Ruby's TypeError: "class or module required".
-    if (!isClass(mod) and !isModule(mod)) return error.TypeMismatch;
+    if (!isClass(mod) and !isModule(mod)) {
+        return rt.raiseWith(rt.eTypeError, "class or module required");
+    }
     return if (rt.isKindOf(obj, mod)) Value.qtrue else Value.qfalse;
 }
 

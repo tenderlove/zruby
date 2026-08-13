@@ -307,7 +307,13 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         /// stores `obj`. No `Hash.new { |h, k| ... }` — a `NativeFn` gets receiver and
         /// arguments, so it cannot see a block at all.
         fn hashInitialize(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
-            if (args.len > 1) return error.WrongNumberOfArguments;
+            if (args.len > 1) {
+                return rt.raisef(
+                    rt.eArgumentError,
+                    "wrong number of arguments (given {d}, expected 0..1)",
+                    .{args.len},
+                );
+            }
             if (args.len == 1) {
                 rt.heap.writeRef(recv, &recv.cast(Self).ifnone, args[0]);
             }
@@ -1749,7 +1755,7 @@ test "Hash#initialize rejects more arguments than it takes" {
     defer rt.deinit();
 
     // Arity -1, so `dispatch` waves it through and the method counts for itself.
-    try testing.expectError(error.WrongNumberOfArguments, rt.dispatch(
+    try runtime.expectRaised(rt, &rt.eArgumentError, "wrong number of arguments (given 2, expected 0..1)", rt.dispatch(
         try rt.intern("new"),
         rt.cHash,
         &.{ Value.fromInt(1), Value.fromInt(2) },

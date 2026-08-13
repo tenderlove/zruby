@@ -279,19 +279,9 @@ fn showUncaught(w: *std.Io.Writer, rt: *const Runtime, path: []const u8) !void {
 /// should not compile until it has a sentence here.
 fn whyEvalStopped(err: vm_interp.VM.Error) []const u8 {
     return switch (err) {
-        error.UnknownBuiltin => "it calls a method no class along the receiver's ancestry defines — `puts` and every multi-character operator are still missing",
-        error.WrongNumberOfArguments => "it calls a method with the wrong number of arguments",
         error.NotImplemented => "it needs something the VM does not have yet: a Ruby-defined method, a Bignum, or division by zero",
-        error.TypeMismatch => "it applies a Fixnum operator to something that is not a Fixnum, or calls `new` on a class with no allocator",
         error.InvalidOpcode => "it encoded to a word that is not an instruction — a compiler bug, not a problem with the program",
         error.EmptyISeq => "it compiled to no instructions at all",
-        error.StackOverflow => "it nested too deeply — out of value stack",
-        error.NameError => "it reads a constant nothing has defined",
-        error.NotAClass => "it opens a class body on a constant that is not a class, or under something that is not a class or module",
-        error.NotAModule => "it opens a module body on a constant that is not a module",
-        error.SuperClassMismatch => "it reopens a class with an explicit superclass different from the one it already has",
-        error.SuperClassMustBeAClass => "it names a superclass expression that is not a class",
-        error.NoBlockGiven => "it yields in a method that was called without a block",
         error.OutOfMemory => "the process ran out of memory",
         error.RubyException => "it raised an exception nothing rescued",
     };

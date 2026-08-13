@@ -21,10 +21,11 @@ const ObjectHeader = object.ObjectHeader;
 
 /// Errors a method call can surface. Kept here (not on the interpreter) so native
 /// methods and `dispatch` share one set; `VM.Error` is a superset of it.
+///
+/// Short because everything a Ruby program can be blamed for is a `RubyException` now:
+/// what is left is the two ways the process itself gives up, and the features that do
+/// not exist yet.
 pub const Error = error{
-    UnknownBuiltin, // no method by that name — Ruby's NoMethodError, for now
-    WrongNumberOfArguments,
-    TypeMismatch,
     NotImplemented,
     OutOfMemory,
     RubyException,
@@ -255,10 +256,10 @@ pub const Runtime = struct {
                 if (object.superclassOf(constant) == super) {
                     return constant;
                 } else {
-                    return error.SuperClassMismatch;
+                    return self.raisef(self.eTypeError, "superclass mismatch for class {s}", .{name});
                 }
             } else {
-                return error.NotAClass;
+                return self.raisef(self.eTypeError, "{s} is not a class", .{name});
             }
         } else {
             // `super` is a by-value copy — the caller read it out of a root slot
@@ -287,7 +288,9 @@ pub const Runtime = struct {
         const n = try self.symbols.intern(self.mem, name);
 
         if (self.cObject.cast(RClass).constGet(n)) |constant| {
-            if (!object.isModule(constant)) return error.NotAModule;
+            if (!object.isModule(constant)) {
+                return self.raisef(self.eTypeError, "{s} is not a module", .{name});
+            }
             return constant;
         } else {
             const mod = try self.moduleBoot(try self.newString(name));
@@ -306,7 +309,13 @@ pub const Runtime = struct {
     }
 
     pub fn includeModule(self: *Runtime, klass: Value, mod: Value) !void {
-        if (!object.isModule(mod)) return error.TypeMismatch;
+        if (!object.isModule(mod)) {
+            return self.raisef(
+                self.eTypeError,
+                "wrong argument type {s} (expected Module)",
+                .{self.nameOfClassOf(mod)},
+            );
+        }
 
         const scope = self.heap.scope();
         defer scope.release();
@@ -416,10 +425,16 @@ pub const Runtime = struct {
         const outer = scope.holdRef(outer_cref);
         const seq = scope.holdRef(iseq);
 
-        if (!object.isClass(base.get()) and !object.isModule(base.get())) return error.NotAClass;
+        // CRuby names the offending value here ("5 is not a class/module"), which needs
+        // an `inspect` this runtime does not have yet.
+        if (!object.isClass(base.get()) and !object.isModule(base.get())) {
+            return self.raiseWith(self.eTypeError, "the enclosing scope is not a class or module");
+        }
 
         const cls = if (base.get().cast(RClass).constGet(id)) |existing| reopen: {
-            if (!object.isModule(existing)) return error.NotAModule;
+            if (!object.isModule(existing)) {
+                return self.raisef(self.eTypeError, "{s} is not a module", .{self.symbols.nameOf(id)});
+            }
             break :reopen scope.holdRef(existing);
         } else create: {
             const classpath = try self.newString(self.symbols.nameOf(id));
@@ -445,13 +460,27 @@ pub const Runtime = struct {
         const outer = scope.holdRef(outer_cref);
         const seq = scope.holdRef(iseq);
 
-        if (!object.isClass(base.get()) and !object.isModule(base.get())) return error.NotAClass;
-        if (sup.get() != Value.qnil and !object.isClass(sup.get())) return error.SuperClassMustBeAClass;
+        if (!object.isClass(base.get()) and !object.isModule(base.get())) {
+            return self.raiseWith(self.eTypeError, "the enclosing scope is not a class or module");
+        }
+        if (sup.get() != Value.qnil and !object.isClass(sup.get())) {
+            return self.raisef(
+                self.eTypeError,
+                "superclass must be an instance of Class (given an instance of {s})",
+                .{self.nameOfClassOf(sup.get())},
+            );
+        }
 
         const cls = if (base.get().cast(RClass).constGet(id)) |existing| reopen: {
-            if (!object.isClass(existing)) return error.NotAClass;
+            if (!object.isClass(existing)) {
+                return self.raisef(self.eTypeError, "{s} is not a class", .{self.symbols.nameOf(id)});
+            }
             if (sup.get() != Value.qnil and object.superclassOf(existing) != sup.get()) {
-                return error.SuperClassMismatch;
+                return self.raisef(
+                    self.eTypeError,
+                    "superclass mismatch for class {s}",
+                    .{self.symbols.nameOf(id)},
+                );
             }
             break :reopen scope.holdRef(existing);
         } else create: {
@@ -495,8 +524,8 @@ pub const Runtime = struct {
         class.cast(RClass).alloc_func = undefinedAlloc;
     }
 
-    fn undefinedAlloc(_: *Runtime, _: Value) Error!Value {
-        return error.TypeMismatch;
+    fn undefinedAlloc(rt: *Runtime, class: Value) Error!Value {
+        return rt.raisef(rt.eTypeError, "allocator undefined for {s}", .{class.cast(RClass).class2name()});
     }
 
     pub fn allocFuncFor(self: *const Runtime, class: Value) ?AllocFn {
@@ -529,10 +558,10 @@ pub const Runtime = struct {
     }
 
     pub fn dispatch(self: *Runtime, id: SymbolId, recv: Value, args: []const Value) Error!Value {
-        const mv = self.findMethod(recv, id) orelse return error.UnknownBuiltin;
+        const mv = self.findMethod(recv, id) orelse return self.raiseNoMethod(recv, id);
         const m = mv.cast(RMethod);
         if (m.arity >= 0 and @as(usize, @intCast(m.arity)) != args.len) {
-            return error.WrongNumberOfArguments;
+            return self.raiseArity(args.len, m.arity);
         }
         switch (m.kind) {
             .native => {
@@ -550,9 +579,10 @@ pub const Runtime = struct {
         return RString.init(&self.heap, bytes, self.cString);
     }
 
-    /// Build an exception of `class` with `message`, for a raise from Zig.
+    /// Build an exception of `class` with `message`, for a raise from Zig. `class` is
+    /// whatever `raise` was handed, so it is checked here rather than trusted.
     pub fn newException(self: *Runtime, class: Value, message: Value) !Value {
-        if (!object.isClass(class)) return error.TypeMismatch;
+        if (!object.isClass(class)) return self.raiseWith(self.eTypeError, "exception class/object expected");
         return RException.init(&self.heap, class, message);
     }
 
@@ -564,12 +594,60 @@ pub const Runtime = struct {
     /// Build an exception and report it as in flight. Every interpreter site that
     /// used to `return error.SomethingRubyish` becomes a call to this.
     pub fn raiseWith(self: *Runtime, class: Value, message: []const u8) Error {
+        // Not through `newException`: that one checks its class and reports the failure
+        // by raising, which would come back here. Every caller below passes a class
+        // straight out of a bootstrap field, so the assert is the whole check needed.
+        std.debug.assert(object.isClass(class));
+        // `class` is a by-value copy out of a root slot, and `newString` below allocates:
+        // a compacting collection there moves the class and leaves this frame holding its
+        // old address, which the exception would then carry as its class word.
+        const scope = self.heap.scope();
+        defer scope.release();
+        const cls = scope.holdRef(class);
         // If building the message or the exception fails there is nothing better to
         // report than the allocation failure itself, so let it propagate: an
         // out-of-memory during a raise is not a Ruby-level condition.
         const msg = self.newString(message) catch |err| return err;
-        self.errinfo = self.newException(class, msg) catch |err| return err;
+        self.errinfo = RException.init(&self.heap, cls.get(), msg) catch |err| return err;
         return error.RubyException;
+    }
+
+    /// `raiseWith` with a formatted message, for the ones that name a class or a method.
+    pub fn raisef(self: *Runtime, class: Value, comptime fmt: []const u8, args: anytype) Error {
+        const msg = std.fmt.allocPrint(self.mem, fmt, args) catch |err| return err;
+        defer self.mem.free(msg);
+        return self.raiseWith(class, msg);
+    }
+
+    /// `NoMethodError`, worded as CRuby words it: the receiver is named by what it is
+    /// when that reads better than naming its class.
+    pub fn raiseNoMethod(self: *Runtime, recv: Value, id: SymbolId) Error {
+        const name = self.symbols.nameOf(id);
+        const e = self.eNoMethodError;
+        if (recv == Value.qnil) return self.raisef(e, "undefined method '{s}' for nil", .{name});
+        if (recv == Value.qtrue) return self.raisef(e, "undefined method '{s}' for true", .{name});
+        if (recv == Value.qfalse) return self.raisef(e, "undefined method '{s}' for false", .{name});
+        if (object.isClass(recv)) {
+            return self.raisef(e, "undefined method '{s}' for class {s}", .{ name, recv.cast(RClass).class2name() });
+        }
+        if (object.isModule(recv)) {
+            return self.raisef(e, "undefined method '{s}' for module {s}", .{ name, recv.cast(RClass).class2name() });
+        }
+        return self.raisef(e, "undefined method '{s}' for an instance of {s}", .{ name, self.nameOfClassOf(recv) });
+    }
+
+    /// `ArgumentError` for a fixed arity. A method whose arity is a range words its own.
+    pub fn raiseArity(self: *Runtime, given: usize, expected: i32) Error {
+        return self.raisef(
+            self.eArgumentError,
+            "wrong number of arguments (given {d}, expected {d})",
+            .{ given, expected },
+        );
+    }
+
+    /// The name of `v`'s class, for a message that has to say what something is.
+    pub fn nameOfClassOf(self: *const Runtime, v: Value) []const u8 {
+        return self.classOf(v).cast(RClass).class2name();
     }
 
     pub fn dupString(self: *Runtime, src: Value) !Value {
@@ -621,6 +699,18 @@ pub const Runtime = struct {
 
 const testing = std.testing;
 
+/// Expect `result` to have raised `class` with `message`, reading the object back out of
+/// `errinfo` where a raise leaves it.
+///
+/// `class` comes in by pointer, not by value: `result` is evaluated before this call and
+/// may have collected, so a `Value` argument would be the pre-collection address of a
+/// class the compaction has since moved.
+pub fn expectRaised(rt: *Runtime, class: *const Value, message: []const u8, result: anytype) !void {
+    try testing.expectError(error.RubyException, result);
+    try testing.expectEqual(class.*, rt.classOf(rt.errinfo));
+    try testing.expectEqualStrings(message, rt.errinfo.cast(RException).message.cast(RString).slice());
+}
+
 /// A bootstrapped runtime with no execution context: the collector registered as the
 /// runtime's own root source — so its permanent roots (the class graph and the
 /// constants) are the whole precise root set — and `bootstrap` run. This is what
@@ -644,8 +734,7 @@ test "superclass mismatch" {
     // set Foo to 1
     _ = try rt.defineClass("Foo", rt.cString);
 
-    const cls = rt.defineClass("Foo", rt.cObject);
-    try testing.expectEqual(error.SuperClassMismatch, cls);
+    try expectRaised(rt, &rt.eTypeError, "superclass mismatch for class Foo", rt.defineClass("Foo", rt.cObject));
 }
 
 test "define class when original wasn't a class" {
@@ -658,8 +747,7 @@ test "define class when original wasn't a class" {
     // set Foo to 1
     try rt.cObject.cast(RClass).constSet(&rt.heap, name, Value.fromInt(1));
 
-    const cls = rt.defineClass("Foo", rt.cObject);
-    try testing.expectEqual(error.NotAClass, cls);
+    try expectRaised(rt, &rt.eTypeError, "Foo is not a class", rt.defineClass("Foo", rt.cObject));
 }
 
 test "define class twice returns same value" {
@@ -677,14 +765,18 @@ test "modules are tagged distinctly from classes" {
     const rt = try bootedRuntime(mem);
     defer rt.deinit();
 
-    const mod = try rt.defineModule("Foo");
-    try testing.expect(object.isModule(mod));
-    try testing.expect(!object.isClass(mod));
+    // Held, not a by-value local: the raise below builds a message and an exception, and
+    // a compacting collection there moves the module out from under a plain copy.
+    const scope = rt.heap.scope();
+    defer scope.release();
+    const mod = scope.holdRef(try rt.defineModule("Foo"));
+    try testing.expect(object.isModule(mod.get()));
+    try testing.expect(!object.isClass(mod.get()));
 
     // Reopening a module with `class` is a TypeError: the constant is not a class.
-    try testing.expectError(error.NotAClass, rt.defineClass("Foo", rt.cObject));
+    try expectRaised(rt, &rt.eTypeError, "Foo is not a class", rt.defineClass("Foo", rt.cObject));
     // And `module` on it just returns it again.
-    try testing.expectEqual(mod, try rt.defineModule("Foo"));
+    try testing.expectEqual(mod.get(), try rt.defineModule("Foo"));
 }
 
 fn answer42(_: *Runtime, _: Value, _: []const Value) Error!Value {
@@ -704,9 +796,19 @@ test "method dispatch: definition, inheritance, and miss" {
     // The real `Integer#+` registered by `RNumeric.initialize`.
     try testing.expectEqual(Value.fromInt(5), try rt.dispatch(try rt.intern("+"), Value.fromInt(2), &.{Value.fromInt(3)}));
 
-    try testing.expectError(error.UnknownBuiltin, rt.dispatch(try rt.intern("nope"), Value.fromInt(1), &.{}));
+    try expectRaised(
+        rt,
+        &rt.eNoMethodError,
+        "undefined method 'nope' for an instance of Integer",
+        rt.dispatch(try rt.intern("nope"), Value.fromInt(1), &.{}),
+    );
     // Wrong arity is caught before the native runs.
-    try testing.expectError(error.WrongNumberOfArguments, rt.dispatch(answer, Value.fromInt(7), &.{Value.fromInt(1)}));
+    try expectRaised(
+        rt,
+        &rt.eArgumentError,
+        "wrong number of arguments (given 1, expected 0)",
+        rt.dispatch(answer, Value.fromInt(7), &.{Value.fromInt(1)}),
+    );
 }
 
 test "the bootstrap classes including the knot Class.class == Class" {
@@ -995,7 +1097,12 @@ test "an allocator is looked up through the ancestry, not copied at class creati
     // the difference a walk makes: a copy-at-creation scheme would leave `Foo` on the
     // allocator that was current when it was defined.
     try rt.undefAllocFunc(rt.cObject);
-    try testing.expectError(error.TypeMismatch, rt.dispatch(try rt.intern("allocate"), foo, &.{}));
+    try expectRaised(
+        rt,
+        &rt.eTypeError,
+        "allocator undefined for Foo",
+        rt.dispatch(try rt.intern("allocate"), foo, &.{}),
+    );
 
     // And the walk stops at the nearest ancestor that answers, so undefining on
     // `Object` did not disturb `BasicObject` below it.
@@ -1169,8 +1276,10 @@ test "Module#include rejects an argument that is not a module" {
     // Ruby's TypeError. A Fixnum, so the stack literal holds nothing the collector
     // could move — the multi-module case needs arguments in rooted slots, and is
     // tested through the VM in `builtins.zig` for that reason.
-    try testing.expectError(
-        error.TypeMismatch,
+    try expectRaised(
+        rt,
+        &rt.eTypeError,
+        "wrong argument type Integer (expected Module)",
         rt.dispatch(try rt.intern("include"), cls.get(), &.{Value.fromInt(1)}),
     );
 }

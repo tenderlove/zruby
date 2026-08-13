@@ -105,10 +105,13 @@ pub const RClass = struct {
     }
 
     fn classAllocate(rt: *Runtime, recv: Value, _: []const Value) Error!Value {
-        if (!object.isClass(recv)) return error.TypeMismatch;
-        // Ruby's TypeError: "allocator undefined for Integer". Not every class has one,
-        // and the ones that do not are answering correctly rather than missing a step.
-        const alloc = rt.allocFuncFor(recv) orelse return error.TypeMismatch;
+        // Not every class has an allocator, and the ones that do not are answering
+        // correctly rather than missing a step.
+        if (!object.isClass(recv)) {
+            return rt.raisef(rt.eTypeError, "allocator undefined for {s}", .{rt.nameOfClassOf(recv)});
+        }
+        const alloc = rt.allocFuncFor(recv) orelse
+            return rt.raisef(rt.eTypeError, "allocator undefined for {s}", .{recv.cast(RClass).class2name()});
         return alloc(rt, recv);
     }
 
@@ -129,7 +132,9 @@ pub const RClass = struct {
 
     /// `Module#include`
     fn modInclude(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
-        if (!object.isClass(recv) and !object.isModule(recv)) return error.TypeMismatch;
+        if (!object.isClass(recv) and !object.isModule(recv)) {
+            return rt.raiseWith(rt.eTypeError, "the receiver is not a class or module");
+        }
 
         // Each `includeModule` allocates, so the receiver is held: the by-value copy
         // would be stale by the second argument. `args` needs no handle — it is the
@@ -141,8 +146,13 @@ pub const RClass = struct {
         var i = args.len;
         while (i > 0) {
             i -= 1;
-            // Ruby's TypeError: "wrong argument type Integer (expected Module)".
-            if (!object.isModule(args[i])) return error.TypeMismatch;
+            if (!object.isModule(args[i])) {
+                return rt.raisef(
+                    rt.eTypeError,
+                    "wrong argument type {s} (expected Module)",
+                    .{rt.nameOfClassOf(args[i])},
+                );
+            }
             try rt.includeModule(cls.get(), args[i]);
         }
         return cls.get();

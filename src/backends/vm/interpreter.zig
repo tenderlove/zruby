@@ -73,6 +73,7 @@ const function_mod = @import("../../frontend/function.zig");
 const Function = function_mod.Function;
 const Globals = @import("../../globals.zig").Globals;
 const RString = @import("../../string.zig").RString;
+const RException = @import("../../exception.zig").RException;
 const ArrayBuffer = @import("../../array.zig").ArrayBuffer;
 const RISeq = @import("../../iseq.zig").RISeq;
 const CatchEntry = @import("../../iseq.zig").CatchEntry;
@@ -90,19 +91,9 @@ const SymbolId = @import("../../symbol.zig").SymbolId;
 pub const VM = struct {
     pub const Error = error{
         NotImplemented,
-        UnknownBuiltin,
-        WrongNumberOfArguments,
-        TypeMismatch,
         InvalidOpcode,
         EmptyISeq,
-        StackOverflow,
         OutOfMemory,
-        NameError,
-        NotAClass,
-        NotAModule,
-        SuperClassMismatch,
-        SuperClassMustBeAClass,
-        NoBlockGiven,
         RubyException,
     };
 
@@ -187,6 +178,38 @@ pub const VM = struct {
         }
     }
 
+    const Cursor = struct {
+        fp: *usize,
+        pc: *usize,
+        base: *usize,
+        sp: *usize,
+        v: *Views,
+    };
+
+    /// An error reported from inside the dispatch loop. A Ruby exception moves the loop
+    /// to whichever landing pad claims it; anything else, and an exception no pad in
+    /// this `eval` claims, is passed on to the caller.
+    inline fn intoHandler(self: *VM, err: Error, at: Cursor, entry_sp: usize) Error!void {
+        if (err != error.RubyException) return err;
+        const landing = self.unwind(at.fp.*, at.pc.*, entry_sp) orelse return error.RubyException;
+        at.fp.* = landing.fp;
+        at.pc.* = landing.pc;
+        at.base.* = landing.fp + frame_header_len;
+        // Everything the frame pushed above its slots is gone — the `pop2` that would
+        // have balanced it is on the normal path, which is the path not taken. The slots
+        // themselves stay, and are where every value the pad reads lives.
+        at.sp.* = at.base.* + frameSlots(self.stack[landing.fp + frame_method]);
+        self.sp = at.sp.*;
+        self.fp = landing.fp;
+        at.v.method = &self.stack[landing.fp + frame_method];
+        at.v.reload();
+    }
+
+    /// `SystemStackError`: no room on the value stack for the frame about to be pushed.
+    inline fn overflow(self: *VM) Error {
+        return self.rt.raiseWith(self.rt.eSystemStackError, "stack level too deep");
+    }
+
     pub fn eval(self: *VM, iseq_val: Value) Error!Value {
         if (iseq_val.cast(RISeq).insn_len == 0) return error.EmptyISeq;
 
@@ -197,7 +220,7 @@ pub const VM = struct {
             self.fp = entry_fp;
         }
 
-        if (entry_sp + frame_header_len > self.stack.len) return error.StackOverflow;
+        if (entry_sp + frame_header_len > self.stack.len) return self.overflow();
 
         const regs = &self.regs;
         if (entry_fp == null) regs[lir.arg(0)] = .qnil;
@@ -221,6 +244,8 @@ pub const VM = struct {
         var v = Views.init(&self.rt.heap, &self.stack[fp + frame_method]);
 
         var pc: usize = 0;
+
+        const cursor: Cursor = .{ .fp = &fp, .pc = &pc, .base = &base, .sp = &sp, .v = &v };
 
         return vm: switch (v.opAt(0)) {
             .mov => {
@@ -281,7 +306,14 @@ pub const VM = struct {
             },
             .get_constant => {
                 const x: GetConstant = @bitCast(v.words[pc]);
-                regs[x.dst] = self.rt.crefConstGet(regs[x.cref], v.syms[x.sym]) orelse return error.NameError;
+                self.sp = sp;
+                regs[x.dst] = self.rt.crefConstGet(regs[x.cref], v.syms[x.sym]) orelse {
+                    const name = self.rt.symbols.nameOf(v.syms[x.sym]);
+                    const err = self.rt.raisef(self.rt.eNameError, "uninitialized constant {s}", .{name});
+                    try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.opAt(pc);
+                };
+                v.reload();
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
@@ -301,7 +333,11 @@ pub const VM = struct {
             },
             .push2 => {
                 const x: Pair = @bitCast(v.words[pc]);
-                if (sp + 2 > self.stack.len) return error.StackOverflow;
+                if (sp + 2 > self.stack.len) {
+                    self.sp = sp;
+                    try self.intoHandler(self.overflow(), cursor, entry_sp);
+                    continue :vm v.opAt(pc);
+                }
                 // `a` first, so `b` ends up on top — the order `pop2` mirrors.
                 self.stack[sp] = regs[x.a];
                 self.stack[sp + 1] = regs[x.b];
@@ -328,36 +364,24 @@ pub const VM = struct {
                 // literal pools it cannot be invalidated by what the callee does.
                 // `findMethod` allocates nothing, so the `RMethod` pointer below is good
                 // until the first allocating step of whichever arm runs.
-                const mv = self.rt.findMethod(regs[0], v.syms[x.sym]) orelse return error.UnknownBuiltin;
+                const mv = self.rt.findMethod(regs[0], v.syms[x.sym]) orelse {
+                    const err = self.rt.raiseNoMethod(regs[0], v.syms[x.sym]);
+                    try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.opAt(pc);
+                };
                 const m = mv.cast(RMethod);
                 // `argc` counts the receiver; `arity` does not.
                 if (m.arity >= 0 and @as(usize, @intCast(m.arity)) != x.argc - 1) {
-                    return error.WrongNumberOfArguments;
+                    const err = self.rt.raiseArity(x.argc - 1, m.arity);
+                    try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.opAt(pc);
                 }
 
                 switch (m.kind) {
                     .native => {
                         const func: NativeFn = @ptrFromInt(m.func);
-                        // The one site a Ruby exception can start from today, so the
-                        // only one that routes into `unwind`. Stage by stage, the
-                        // other `return error.*` sites in this loop become raises and
-                        // join it.
                         const result = func(self.rt, regs[0], regs[1..x.argc]) catch |err| {
-                            if (err != error.RubyException) return err;
-                            const at = self.unwind(fp, pc, entry_sp) orelse
-                                return error.RubyException;
-                            fp = at.fp;
-                            pc = at.pc;
-                            base = fp + frame_header_len;
-                            // Everything the frame pushed above its slots is gone —
-                            // the `pop2` that would have balanced it is on the normal
-                            // path, which is the path not taken. The slots themselves
-                            // stay, and are where every value the pad reads lives.
-                            sp = base + frameSlots(self.stack[fp + frame_method]);
-                            self.sp = sp;
-                            self.fp = fp;
-                            v.method = &self.stack[fp + frame_method];
-                            v.reload();
+                            try self.intoHandler(err, cursor, entry_sp);
                             continue :vm v.opAt(pc);
                         };
                         regs[lir.ret] = result;
@@ -385,7 +409,11 @@ pub const VM = struct {
                     // `push2` run just above. `sp` stays put — the callee's own
                     // `frame_setup` carves its slots off the top of that push run.
                     .iseq => {
-                        if (sp + frame_header_len > self.stack.len) return error.StackOverflow;
+                        if (sp + frame_header_len > self.stack.len) {
+                            self.sp = sp;
+                            try self.intoHandler(self.overflow(), cursor, entry_sp);
+                            continue :vm v.opAt(pc);
+                        }
                         self.stack[sp + frame_prev_fp] = Value.fromInt(@intCast(fp));
                         self.stack[sp + frame_ret_pc] = Value.fromInt(@intCast(pc + 1));
                         self.stack[sp + frame_method] = mv;
@@ -418,14 +446,21 @@ pub const VM = struct {
                 const x: DefModule = @bitCast(v.words[pc]);
                 self.sp = sp;
 
-                const mv = try self.rt.defineModuleISeq(
+                const mv = self.rt.defineModuleISeq(
                     regs[x.cbase],
                     v.syms[x.sym],
                     regs[x.cref],
                     v.children[x.child],
-                );
+                ) catch |err| {
+                    try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.opAt(pc);
+                };
 
-                if (sp + frame_header_len > self.stack.len) return error.StackOverflow;
+                if (sp + frame_header_len > self.stack.len) {
+                    self.sp = sp;
+                    try self.intoHandler(self.overflow(), cursor, entry_sp);
+                    continue :vm v.opAt(pc);
+                }
                 self.stack[sp + frame_prev_fp] = Value.fromInt(@intCast(fp));
                 self.stack[sp + frame_ret_pc] = Value.fromInt(@intCast(pc + 1));
                 self.stack[sp + frame_method] = mv;
@@ -452,20 +487,27 @@ pub const VM = struct {
                 // the stack.  When we evaluate the class body, it'll use that
                 // RMethod to look up the cref which will point at the newly
                 // allocated class
-                const mv = try self.rt.defineClassISeq(
+                const mv = self.rt.defineClassISeq(
                     regs[x.cbase],
                     v.syms[x.sym],
                     regs[x.super],
                     regs[x.cref],
                     v.children[x.child],
-                );
+                ) catch |err| {
+                    try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.opAt(pc);
+                };
 
                 // Entered like an iseq call, not defined-and-moved-on like a
                 // method: the body runs now, with the class as `self` and the
                 // frame's method slot carrying the body's cref for `load_cref`.
                 // Its `leave` puts the body's value in `ret`, which is where the
                 // lowering's tail expects the result of `define_class`.
-                if (sp + frame_header_len > self.stack.len) return error.StackOverflow;
+                if (sp + frame_header_len > self.stack.len) {
+                    self.sp = sp;
+                    try self.intoHandler(self.overflow(), cursor, entry_sp);
+                    continue :vm v.opAt(pc);
+                }
                 self.stack[sp + frame_prev_fp] = Value.fromInt(@intCast(fp));
                 self.stack[sp + frame_ret_pc] = Value.fromInt(@intCast(pc + 1));
                 self.stack[sp + frame_method] = mv;
@@ -509,19 +551,29 @@ pub const VM = struct {
                 const bv = regs[lir.blk_transfer];
                 // `yield` with no block. The qnil is the same one `block_given?`
                 // tests, arriving here through `load_block`.
-                if (!bv.isHeapObject()) return error.NoBlockGiven;
+                if (!bv.isHeapObject()) {
+                    const err = self.rt.raiseWith(self.rt.eLocalJumpError, "no block given (yield)");
+                    try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.opAt(pc);
+                }
                 const b = bv.cast(RBlock);
 
                 // Strict for now
                 if (@as(usize, @intCast(b.arity)) != x.argc - 1) {
-                    return error.WrongNumberOfArguments;
+                    const err = self.rt.raiseArity(x.argc - 1, b.arity);
+                    try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.opAt(pc);
                 }
 
                 // Entered like an iseq call. The frame's method slot carries the
                 // RBlock itself (Views and load_cref read through `codeIseq`/
                 // `codeCref`), and the frame's block slot carries the *creator's*
                 // block, which is what `yield` inside the block body means.
-                if (sp + frame_header_len > self.stack.len) return error.StackOverflow;
+                if (sp + frame_header_len > self.stack.len) {
+                    self.sp = sp;
+                    try self.intoHandler(self.overflow(), cursor, entry_sp);
+                    continue :vm v.opAt(pc);
+                }
                 self.stack[sp + frame_prev_fp] = Value.fromInt(@intCast(fp));
                 self.stack[sp + frame_ret_pc] = Value.fromInt(@intCast(pc + 1));
                 self.stack[sp + frame_method] = bv;
@@ -540,7 +592,11 @@ pub const VM = struct {
             .frame_setup => {
                 const x: FrameOp = @bitCast(v.words[pc]);
                 // `base` is `fp + frame_header_len`, set when // the frame was pushed.
-                if (sp + x.slots > self.stack.len) return error.StackOverflow;
+                if (sp + x.slots > self.stack.len) {
+                    self.sp = sp;
+                    try self.intoHandler(self.overflow(), cursor, entry_sp);
+                    continue :vm v.opAt(pc);
+                }
                 // Fill the stack with undef
                 @memset(std.mem.sliceAsBytes(self.stack[sp..][0..x.slots]), Value.undef_fill_byte);
                 sp += x.slots;
@@ -2072,12 +2128,12 @@ test "eval bounds recursion instead of running off the end" {
     // Unbounded recursion has to *raise*. Before frames were an explicit array this
     // was native `eval` recursion, where the failure mode is the process stack, which
     // is to say a segfault with no error to report.
-    try testing.expectError(error.StackOverflow, evalSource(testing.allocator,
+    try expectRaise(testing.allocator,
         \\ def foo
         \\   foo
         \\ end
         \\ foo
-    ));
+    , "eSystemStackError", "stack level too deep");
 }
 
 test "eval checks a Ruby method's arity at the call site" {
@@ -2086,18 +2142,18 @@ test "eval checks a Ruby method's arity at the call site" {
     // The arity travels from the `def`'s parameter list through the encoded word to
     // the `RMethod`, and `argc` counts the receiver where `arity` does not — an
     // off-by-one either way turns one of these two into a pass.
-    try testing.expectError(error.WrongNumberOfArguments, evalSource(mem,
+    try expectRaise(mem,
         \\ def one(a)
         \\   a
         \\ end
         \\ one(1, 2)
-    ));
-    try testing.expectError(error.WrongNumberOfArguments, evalSource(mem,
+    , "eArgumentError", "wrong number of arguments (given 2, expected 1)");
+    try expectRaise(mem,
         \\ def two(a, b)
         \\   a + b
         \\ end
         \\ two(1)
-    ));
+    , "eArgumentError", "wrong number of arguments (given 1, expected 2)");
     // And the arity that is right still runs, so the check is not simply rejecting.
     try testing.expectEqual(Value.fromInt(1), try evalSource(mem,
         \\ def one(a)
@@ -2225,7 +2281,7 @@ test "eval allocates a string" {
 test "unread getconst can error, it's not eliminated by DCE" {
     const mem = testing.allocator;
 
-    try testing.expectError(error.NameError, evalSource(mem, "Foo; 1"));
+    try expectRaise(mem, "Foo; 1", "eNameError", "uninitialized constant Foo");
 }
 
 test "we can read the Object constant" {
@@ -2552,13 +2608,14 @@ test "eval reports a method it cannot dispatch" {
 
     // `puts` is a real call the compiler emits and the VM has no answer for. Not an
     // encoding failure — the word decodes fine and names a method nothing implements.
-    try testing.expectError(error.UnknownBuiltin, evalSource(mem, "puts 1"));
+    // "for nil" because top-level `self` is `nil` here; CRuby's is `main`, an Object.
+    try expectRaise(mem, "puts 1", "eNoMethodError", "undefined method 'puts' for nil");
     // A defined operator on operands it does not accept. Via a local because the
     // compiler cannot pass a literal `nil` or `true` as an argument yet.
-    try testing.expectError(error.TypeMismatch, evalSource(mem,
+    try expectRaise(mem,
         \\ x = true
         \\ 1 + x
-    ));
+    , "eTypeError", "TrueClass can't be coerced into Integer");
 }
 
 test "eval rejects a word that is not an instruction" {
@@ -2871,6 +2928,23 @@ fn evalInVM(vm: *VM, mem: std.mem.Allocator, src: []const u8) !Value {
     return vm.eval(try encode(mem, vm.rt, cfg));
 }
 
+/// Run `src` and expect it to raise `class_field`'s class with `message`. Its own VM,
+/// held open past the eval: `evalSource` frees the heap the exception lives in before a
+/// test could read it.
+fn expectRaise(
+    mem: std.mem.Allocator,
+    src: []const u8,
+    comptime class_field: []const u8,
+    message: []const u8,
+) !void {
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try testing.expectError(error.RubyException, evalInVM(vm, mem, src));
+    const exc = vm.rt.errinfo;
+    try testing.expectEqual(@field(vm.rt.*, class_field), vm.rt.classOf(exc));
+    try testing.expectEqualStrings(message, exc.cast(RException).message.cast(RString).slice());
+}
+
 test "Object.new makes an instance of the class it was sent to" {
     const mem = testing.allocator;
     const vm = try VM.init(mem);
@@ -2891,7 +2965,8 @@ test "the arity check for new lands on initialize, not on new" {
     // and takes nothing. Ruby's split, and the reason `new` needs no varargs machinery
     // of its own: the forwarding is unconditional and the initializer does the
     // rejecting, which is exactly what a user-defined `initialize` will do later.
-    try testing.expectError(error.WrongNumberOfArguments, evalInVM(vm, mem, "Object.new(1)"));
+    try testing.expectError(error.RubyException, evalInVM(vm, mem, "Object.new(1)"));
+    try testing.expectEqual(vm.rt.eArgumentError, vm.rt.classOf(vm.rt.errinfo));
 }
 
 test "new stamps the receiver's class, not the class the allocator was registered on" {
@@ -2949,10 +3024,11 @@ test "a class with no allocator refuses rather than inheriting one" {
     // `Integer.new` a plain object. `Class` is here too — anonymous classes do not
     // exist, and minting a non-class cell that claims `Class` as its class is the one
     // outcome that would make `isClass` disagree with a value's own header.
-    for ([_][]const u8{ "Integer.new", "NilClass.new", "Class.new", "Module.new" }) |src| {
-        const vm = try VM.init(mem);
-        defer vm.deinit(mem);
-        try testing.expectError(error.TypeMismatch, evalInVM(vm, mem, src));
+    for ([_][]const u8{ "Integer", "NilClass", "Class", "Module" }) |name| {
+        var buf: [64]u8 = undefined;
+        const src = try std.fmt.bufPrint(&buf, "{s}.new", .{name});
+        var msg: [64]u8 = undefined;
+        try expectRaise(mem, src, "eTypeError", try std.fmt.bufPrint(&msg, "allocator undefined for {s}", .{name}));
     }
 }
 

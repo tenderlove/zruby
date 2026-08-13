@@ -275,7 +275,8 @@ test "raise builds an exception, leaves it in errinfo, and stops the program" {
 
     // Raising something that is not a class is a TypeError rather than a cell whose
     // class word is a fixnum — `newException` checks instead of trusting.
-    try testing.expectError(error.TypeMismatch, evalSnippet(vm, "raise 42, \"x\""));
+    try testing.expectError(error.RubyException, evalSnippet(vm, "raise 42, \"x\""));
+    try testing.expectEqualStrings("exception class/object expected", messageOf(vm, vm.rt.errinfo).?);
 
     // An exception is an ordinary object: `new` reaches `Exception`'s allocator
     // through the same superclass walk any other class uses, and it dispatches.
@@ -597,8 +598,10 @@ test "is_a? and kind_of? answer for the whole ancestry" {
     try testing.expectEqual(Value.qtrue, try evalSnippet(vm, "Integer.is_a?(Module)"));
 
     // Not a class or module: TypeError once stage 6 makes these real raises.
-    try testing.expectError(error.TypeMismatch, evalSnippet(vm, "5.is_a?(3)"));
-    try testing.expectError(error.TypeMismatch, evalSnippet(vm, "5.is_a?(nil)"));
+    try testing.expectError(error.RubyException, evalSnippet(vm, "5.is_a?(3)"));
+    try testing.expectEqualStrings("class or module required", messageOf(vm, vm.rt.errinfo).?);
+    try testing.expectError(error.RubyException, evalSnippet(vm, "5.is_a?(nil)"));
+    try testing.expectEqual(vm.rt.eTypeError, vm.rt.classOf(vm.rt.errinfo));
 }
 
 test "is_a? follows user-defined classes and includes" {
@@ -1359,4 +1362,197 @@ test "a jump that would skip an ensure body is rejected" {
         \\  9
         \\end
     )).toInt());
+}
+
+/// The message a snippet's `rescue` arm produced. The arm names one exception class, so
+/// a wrong class does not match and the exception escapes as `error.RubyException` —
+/// which is why these cases assert only the message and still pin the class.
+fn rescuedMessage(vm: *VM, code: []const u8) ![]const u8 {
+    return (try evalSnippet(vm, code)).cast(RString).slice();
+}
+
+test "a failure the VM used to report as a Zig error is a rescuable exception" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    // Top-level `self` is `nil` here where CRuby's is `main`, so the receiver reads as
+    // `nil` rather than `an instance of Object`.
+    try testing.expectEqualStrings("undefined method 'nope' for nil", try rescuedMessage(vm,
+        \\begin
+        \\  nope
+        \\rescue NoMethodError => e
+        \\  e.message
+        \\end
+    ));
+
+    try testing.expectEqualStrings("undefined method 'nope' for an instance of Integer", try rescuedMessage(vm,
+        \\begin
+        \\  5.nope
+        \\rescue NoMethodError => e
+        \\  e.message
+        \\end
+    ));
+
+    // A class and a module are named by what they are, not by their own class, which is
+    // `Class` and `Module` for every one of them and so says nothing.
+    try testing.expectEqualStrings("undefined method 'nope' for class Integer", try rescuedMessage(vm,
+        \\begin
+        \\  Integer.nope
+        \\rescue NoMethodError => e
+        \\  e.message
+        \\end
+    ));
+
+    try testing.expectEqualStrings("undefined method 'nope' for module Named", try rescuedMessage(vm,
+        \\module Named
+        \\end
+        \\begin
+        \\  Named.nope
+        \\rescue NoMethodError => e
+        \\  e.message
+        \\end
+    ));
+
+    try testing.expectEqualStrings("uninitialized constant Missing", try rescuedMessage(vm,
+        \\begin
+        \\  Missing
+        \\rescue NameError => e
+        \\  e.message
+        \\end
+    ));
+
+    // NoMethodError is a NameError, so the wider clause claims it too.
+    try testing.expectEqualStrings("undefined method 'gone' for nil", try rescuedMessage(vm,
+        \\begin
+        \\  gone
+        \\rescue NameError => e
+        \\  e.message
+        \\end
+    ));
+
+    try testing.expectEqualStrings("wrong number of arguments (given 2, expected 1)", try rescuedMessage(vm,
+        \\def one(a)
+        \\  a
+        \\end
+        \\begin
+        \\  one(1, 2)
+        \\rescue ArgumentError => e
+        \\  e.message
+        \\end
+    ));
+
+    try testing.expectEqualStrings("no block given (yield)", try rescuedMessage(vm,
+        \\def needs_block
+        \\  yield
+        \\end
+        \\begin
+        \\  needs_block
+        \\rescue LocalJumpError => e
+        \\  e.message
+        \\end
+    ));
+
+    // Via a local: the compiler cannot pass a literal `true` as an argument yet.
+    try testing.expectEqualStrings("TrueClass can't be coerced into Integer", try rescuedMessage(vm,
+        \\begin
+        \\  x = true
+        \\  1 + x
+        \\rescue TypeError => e
+        \\  e.message
+        \\end
+    ));
+
+    try testing.expectEqualStrings("allocator undefined for Integer", try rescuedMessage(vm,
+        \\begin
+        \\  Integer.new
+        \\rescue TypeError => e
+        \\  e.message
+        \\end
+    ));
+}
+
+test "a class or module definition that cannot stand raises TypeError" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    // Raised from `defineClassISeq`, which the dispatch loop calls directly rather than
+    // through a native — so this is the path that only reaches a pad because the loop
+    // hands its own errors to the catch tables.
+    try testing.expectEqualStrings(
+        "superclass must be an instance of Class (given an instance of Integer)",
+        try rescuedMessage(vm,
+            \\begin
+            \\  class Bad < 5
+            \\  end
+            \\rescue TypeError => e
+            \\  e.message
+            \\end
+        ),
+    );
+
+    try testing.expectEqualStrings("Taken is not a class", try rescuedMessage(vm,
+        \\Taken = 5
+        \\begin
+        \\  class Taken
+        \\  end
+        \\rescue TypeError => e
+        \\  e.message
+        \\end
+    ));
+
+    try testing.expectEqualStrings("Held is not a module", try rescuedMessage(vm,
+        \\Held = 5
+        \\begin
+        \\  module Held
+        \\  end
+        \\rescue TypeError => e
+        \\  e.message
+        \\end
+    ));
+
+    try testing.expectEqualStrings("wrong argument type Integer (expected Module)", try rescuedMessage(vm,
+        \\begin
+        \\  class Includer
+        \\    include 5
+        \\  end
+        \\rescue TypeError => e
+        \\  e.message
+        \\end
+    ));
+}
+
+test "running out of value stack raises SystemStackError, which a bare rescue misses" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    try testing.expectEqualStrings("stack level too deep", try rescuedMessage(vm,
+        \\def deep
+        \\  deep
+        \\end
+        \\begin
+        \\  deep
+        \\rescue SystemStackError => e
+        \\  e.message
+        \\end
+    ));
+
+    // Under `Exception`, not `StandardError`, so a clause naming `StandardError` does
+    // not claim it and it keeps going.
+    try testing.expectError(error.RubyException, evalSnippet(vm,
+        \\def deeper
+        \\  deeper
+        \\end
+        \\begin
+        \\  deeper
+        \\rescue StandardError => e
+        \\  e.message
+        \\end
+    ));
+    try testing.expectEqual(vm.rt.eSystemStackError, vm.rt.classOf(vm.rt.errinfo));
 }
