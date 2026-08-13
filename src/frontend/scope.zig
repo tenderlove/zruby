@@ -45,6 +45,10 @@ pub const Scope = struct {
     has_rescue: bool = false,
     /// The innermost landing pad, while a protected region is being compiled.
     handler: ?*BasicBlock = null,
+    /// How many `ensure` regions enclose the node being compiled, and the height
+    /// of `loop_stack` when the innermost one opened.
+    ensure_depth: u32 = 0,
+    ensure_loop_floor: usize = 0,
     parent: ?*Scope,
     allocator: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,

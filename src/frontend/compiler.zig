@@ -76,14 +76,15 @@ pub const Compiler = struct {
     }
 
     fn compileBeginNode(cc: *Compiler, scope: *Scope, node: *const c.pm_begin_node_t) !*Insn {
-        if (node.*.ensure_clause) |_| {
-            return error.NotImplementedError;
-        }
-
         // Rejected rather than ignored: its statements are the value of the whole
         // `begin` when nothing raises, so dropping it gives a wrong answer quietly.
         if (node.*.else_clause) |_| {
             return error.NotImplementedError;
+        }
+
+        // Takes the rescue clause with it: `ensure` has to cover the clauses too.
+        if (node.*.ensure_clause) |ensure| {
+            return try cc.compileEnsure(scope, node, ensure);
         }
 
         if (node.*.rescue_clause) |rescue| {
@@ -109,6 +110,53 @@ pub const Compiler = struct {
             else
                 try scope.pushLoadNil();
             try scope.pushSetLocal(ep, @intCast(i), v);
+        }
+    }
+
+    const Region = struct {
+        outer: ?*BasicBlock,
+        body_entry: *BasicBlock,
+        pad: *BasicBlock,
+        exit: *BasicBlock,
+    };
+
+    /// Open a protected region at the current block: the body the pad covers, the
+    /// pad itself, and the block both paths leave through.
+    fn openRegion(cc: *Compiler, scope: *Scope) !Region {
+        const outer = scope.handler;
+        const body_entry = try scope.newBlock();
+        const pad = try scope.newBlock();
+        const exit = try scope.newBlock();
+
+        try scope.pushJump(body_entry);
+        try scope.sealBlock(body_entry);
+        // Nothing jumps to the pad. Sealing it now is what tells the phi
+        // construction not to wait for predecessors that never arrive.
+        try scope.sealBlock(pad);
+
+        // Names that are not Ruby locals like `self`, `%cref`, a loop's break
+        // variable all reach the pad as ordinary SSA values.
+        var carried: std.ArrayList([]const u8) = .empty;
+        defer carried.deinit(cc.allocator);
+        var names = scope.currentDef.keyIterator();
+        while (names.next()) |name| {
+            if (scope.localIndex(name.*) != null) continue;
+            try carried.append(cc.allocator, name.*);
+        }
+        for (carried.items) |name| {
+            const v = try scope.readVariable(name, scope.currentBlock());
+            try scope.writeVariable(name, pad, v);
+        }
+
+        return .{ .outer = outer, .body_entry = body_entry, .pad = pad, .exit = exit };
+    }
+
+    fn reloadLocalsInPad(_: *Compiler, scope: *Scope, pad: *BasicBlock) !void {
+        if (scope.locals.len == 0) return;
+        const ep = try scope.pushGetEp(0);
+        for (scope.locals, 0..) |lname, i| {
+            const r = try scope.pushGetLocal(ep, @intCast(i));
+            try scope.writeVariable(lname, pad, r);
         }
     }
 
@@ -142,53 +190,24 @@ pub const Compiler = struct {
         // Nil fill any variables that haven't been defined yet
         try cc.seedEnv(scope);
 
-        const outer = scope.handler;
-        const body_entry = try scope.newBlock();
-        const pad = try scope.newBlock();
-        const exit = try scope.newBlock();
-
-        try scope.pushJump(body_entry);
-        try scope.sealBlock(body_entry);
-        // Nothing jumps to the pad. Sealing it now is what tells the phi
-        // construction not to wait for predecessors that never arrive.
-        try scope.sealBlock(pad);
-
-        // Names that are not Ruby locals — `self`, `%cref`, a loop's break
-        // variable — reach the pad as ordinary SSA values off the entering
-        // block, which dominates it. Collected first: `writeVariable` can grow
-        // the map out from under an iterator.
-        var carried: std.ArrayList([]const u8) = .empty;
-        defer carried.deinit(cc.allocator);
-        var names = scope.currentDef.keyIterator();
-        while (names.next()) |name| {
-            if (scope.localIndex(name.*) != null) continue;
-            try carried.append(cc.allocator, name.*);
-        }
-        for (carried.items) |name| {
-            const v = try scope.readVariable(name, scope.currentBlock());
-            try scope.writeVariable(name, pad, v);
-        }
+        const region = try cc.openRegion(scope);
+        const pad = region.pad;
+        const exit = region.exit;
 
         scope.handler = pad;
-        body_entry.handler = pad;
-        scope.setCurrentBlock(body_entry);
+        region.body_entry.handler = pad;
+        scope.setCurrentBlock(region.body_entry);
         const body_val = if (statements) |stmt|
             try cc.compileNode(scope, @ptrCast(stmt))
         else
             try scope.pushLoadNil();
         const body_terminated = scope.currentBlock().isTerminated();
         if (!body_terminated) try scope.pushJump(exit);
-        scope.handler = outer;
+        scope.handler = region.outer;
 
         scope.setCurrentBlock(pad);
         const exc = try scope.pushGetException();
-        if (scope.locals.len > 0) {
-            const ep = try scope.pushGetEp(0);
-            for (scope.locals, 0..) |lname, i| {
-                const r = try scope.pushGetLocal(ep, @intCast(i));
-                try scope.writeVariable(lname, pad, r);
-            }
-        }
+        try cc.reloadLocalsInPad(scope, pad);
 
         // The dispatch chain, then the bodies. Two passes because an arm's
         // predecessors are not all known until the last clause has been tested.
@@ -258,6 +277,63 @@ pub const Compiler = struct {
             return only;
         }
         return try scope.pushPhi(phi_params);
+    }
+
+    /// `begin BODY ensure E end`: E runs on the way out whichever way that is, so
+    /// it is emitted twice — once on the normal path, once in a pad that puts the
+    /// exception back in flight afterwards. The `begin`'s value is BODY's; E's is
+    /// discarded. A `rescue` on the same `begin` is compiled inside the region, so
+    /// E also covers the clauses and their bodies.
+    fn compileEnsure(
+        cc: *Compiler,
+        scope: *Scope,
+        node: *const c.pm_begin_node_t,
+        ensure: *const c.pm_ensure_node_t,
+    ) !*Insn {
+        scope.has_rescue = true;
+        try cc.seedEnv(scope);
+
+        const region = try cc.openRegion(scope);
+
+        const outer_depth = scope.ensure_depth;
+        const outer_floor = scope.ensure_loop_floor;
+        scope.ensure_depth += 1;
+        scope.ensure_loop_floor = scope.loop_stack.items.len;
+
+        scope.handler = region.pad;
+        region.body_entry.handler = region.pad;
+        scope.setCurrentBlock(region.body_entry);
+        const body_val = if (node.*.rescue_clause) |rescue|
+            try cc.compileRescue(scope, node.*.statements, rescue)
+        else if (node.*.statements) |stmt|
+            try cc.compileNode(scope, @ptrCast(stmt))
+        else
+            try scope.pushLoadNil();
+        const body_terminated = scope.currentBlock().isTerminated();
+        if (!body_terminated) try scope.pushJump(region.exit);
+
+        scope.handler = region.outer;
+        scope.ensure_depth = outer_depth;
+        scope.ensure_loop_floor = outer_floor;
+
+        // Throw path. `getexception` clears `errinfo` before E runs, so a raise
+        // inside E replaces this exception rather than fighting with it.
+        scope.setCurrentBlock(region.pad);
+        const exc = try scope.pushGetException();
+        try cc.reloadLocalsInPad(scope, region.pad);
+        if (ensure.*.statements) |stmt| _ = try cc.compileNode(scope, @ptrCast(stmt));
+        const self_val = try scope.readVariable(try cc.dedupString("self"), scope.currentBlock());
+        var raise_params: std.ArrayList(*Insn) = .empty;
+        try raise_params.append(cc.allocator, exc);
+        _ = try scope.pushLeave(try scope.pushCall(self_val, "raise", raise_params));
+
+        // Normal path. Nothing reaches `exit` when the body left by itself, and
+        // then there is no normal path for E to run on.
+        try scope.sealBlock(region.exit);
+        scope.setCurrentBlock(region.exit);
+        if (body_terminated) return try scope.pushLoadNil();
+        if (ensure.*.statements) |stmt| _ = try cc.compileNode(scope, @ptrCast(stmt));
+        return body_val;
     }
 
     /// `rescue => e`: the exception is already in hand, so this is an assignment
@@ -813,6 +889,10 @@ pub const Compiler = struct {
     }
 
     fn compileReturnNode(cc: *Compiler, scope: *Scope, node: *const c.pm_return_node_t) !*Insn {
+        // `leave` walks straight out of the frame, past any `ensure` body owing a
+        // run. Rejected until returns go through the pads on the way.
+        if (scope.ensure_depth > 0) return error.NotImplementedError;
+
         const arguments = node.*.arguments;
 
         if (arguments) |arg| {
@@ -834,6 +914,12 @@ pub const Compiler = struct {
 
     fn compileBreakNode(cc: *Compiler, scope: *Scope, node: *const c.pm_break_node_t) !*Insn {
         const frame = scope.currentLoopFrame() orelse @panic("`break` outside of a loop");
+
+        // The loop this jumps to opened before the innermost `ensure` did, so the
+        // jump would leave the region without running its body.
+        if (scope.ensure_depth > 0 and scope.loop_stack.items.len <= scope.ensure_loop_floor) {
+            return error.NotImplementedError;
+        }
 
         // Value: `break` == nil, `break EXPR` == EXPR. Multi-arg `break a, b`
         // would be array-wrapped; not yet handled. A value-carrying break is
@@ -895,6 +981,12 @@ pub const Compiler = struct {
 
     fn compileNextNode(cc: *Compiler, scope: *Scope, node: *const c.pm_next_node_t) !*Insn {
         const frame = scope.currentLoopFrame() orelse @panic("`next` outside of a loop");
+
+        // The loop this jumps to opened before the innermost `ensure` did, so the
+        // jump would leave the region without running its body.
+        if (scope.ensure_depth > 0 and scope.loop_stack.items.len <= scope.ensure_loop_floor) {
+            return error.NotImplementedError;
+        }
 
         // Ruby: `next VALUE` in a `while` loop does NOT set the loop's
         // value (that's `break`'s job). Compile for side effects, discard.

@@ -1134,3 +1134,229 @@ test "a rescue whose body cannot raise still compiles" {
         \\w
     ));
 }
+
+test "ensure runs on the way out and contributes no value" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    // The `begin` is worth what the body is worth; the ensure body is evaluated
+    // for its effect and then dropped.
+    try testing.expectEqual(@as(i64, 1), (try evalSnippet(vm,
+        \\begin
+        \\  1
+        \\ensure
+        \\  2
+        \\end
+    )).toInt());
+
+    // Run it did, though.
+    try testing.expectEqual(@as(i64, 9), (try evalSnippet(vm,
+        \\x = 0
+        \\begin
+        \\  1
+        \\ensure
+        \\  x = 9
+        \\end
+        \\x
+    )).toInt());
+}
+
+test "ensure runs on the throw path, then the exception carries on" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    // Class and message both come through, so it is the same exception being
+    // handed on and not a new one raised by the pad.
+    try testing.expectEqualStrings("keep me", messageOf(vm, try evalSnippet(vm,
+        \\begin
+        \\  begin
+        \\    raise TypeError, "keep me"
+        \\  ensure
+        \\    1
+        \\  end
+        \\rescue TypeError => e
+        \\  e
+        \\end
+    )).?);
+
+    // The ensure body ran before the outer handler saw anything.
+    try testing.expectEqual(@as(i64, 9), (try evalSnippet(vm,
+        \\x = 0
+        \\begin
+        \\  begin
+        \\    raise "boom"
+        \\  ensure
+        \\    x = 9
+        \\  end
+        \\rescue
+        \\  x
+        \\end
+    )).toInt());
+
+    // Nothing rescues, so it leaves the program — after the ensure body.
+    try testing.expectError(error.RubyException, evalSnippet(vm,
+        \\begin
+        \\  raise "escapes"
+        \\ensure
+        \\  1
+        \\end
+    ));
+}
+
+test "ensure and rescue on one begin: the ensure covers the clauses too" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    // Rescued path: the clause supplies the value, the ensure still runs.
+    try testing.expectEqual(@as(i64, 2), (try evalSnippet(vm,
+        \\begin
+        \\  raise "boom"
+        \\rescue
+        \\  2
+        \\ensure
+        \\  9
+        \\end
+    )).toInt());
+    try testing.expectEqual(@as(i64, 9), (try evalSnippet(vm,
+        \\x = 0
+        \\begin
+        \\  raise "boom"
+        \\rescue
+        \\  2
+        \\ensure
+        \\  x = 9
+        \\end
+        \\x
+    )).toInt());
+
+    // A raise from inside the rescue arm is inside the ensure's region.
+    try testing.expectEqualStrings("two", messageOf(vm, try evalSnippet(vm,
+        \\begin
+        \\  begin
+        \\    raise "one"
+        \\  rescue
+        \\    raise "two"
+        \\  ensure
+        \\    x = 9
+        \\  end
+        \\rescue => e
+        \\  e
+        \\end
+    )).?);
+    try testing.expectEqual(@as(i64, 9), (try evalSnippet(vm,
+        \\x = 0
+        \\begin
+        \\  begin
+        \\    raise "one"
+        \\  rescue
+        \\    raise "two"
+        \\  ensure
+        \\    x = 9
+        \\  end
+        \\rescue
+        \\  x
+        \\end
+    )).toInt());
+}
+
+test "ensure nests, innermost first, and a raising ensure wins" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    // 1 then +10: the inner ensure runs before the outer one sees the exception.
+    try testing.expectEqual(@as(i64, 11), (try evalSnippet(vm,
+        \\a = 0
+        \\begin
+        \\  begin
+        \\    begin
+        \\      raise "boom"
+        \\    ensure
+        \\      a = 1
+        \\    end
+        \\  ensure
+        \\    a = a + 10
+        \\  end
+        \\rescue
+        \\  a
+        \\end
+    )).toInt());
+
+    // `getexception` clears errinfo before the body runs, so a raise in the
+    // ensure replaces the one in flight rather than being lost behind it.
+    try testing.expectEqualStrings("from ensure", messageOf(vm, try evalSnippet(vm,
+        \\begin
+        \\  begin
+        \\    raise "original"
+        \\  ensure
+        \\    raise "from ensure"
+        \\  end
+        \\rescue => e
+        \\  e
+        \\end
+    )).?);
+}
+
+test "a jump that would skip an ensure body is rejected" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    // `leave` walks out of the frame without passing the pad.
+    try testing.expectError(error.NotImplementedError, evalSnippet(vm,
+        \\def m
+        \\  begin
+        \\    return 1
+        \\  ensure
+        \\    2
+        \\  end
+        \\end
+    ));
+
+    // Same for a jump to a loop that opened outside the region.
+    try testing.expectError(error.NotImplementedError, evalSnippet(vm,
+        \\i = 0
+        \\while i < 3
+        \\  begin
+        \\    break
+        \\  ensure
+        \\    i = i + 1
+        \\  end
+        \\end
+    ));
+    try testing.expectError(error.NotImplementedError, evalSnippet(vm,
+        \\i = 0
+        \\while i < 3
+        \\  i = i + 1
+        \\  begin
+        \\    next
+        \\  ensure
+        \\    i = i + 10
+        \\  end
+        \\end
+    ));
+
+    // A loop wholly inside the region still compiles: the jump stays put.
+    try testing.expectEqual(@as(i64, 2), (try evalSnippet(vm,
+        \\begin
+        \\  i = 0
+        \\  while i < 3
+        \\    i = i + 1
+        \\    if i == 2
+        \\      break
+        \\    end
+        \\  end
+        \\  i
+        \\ensure
+        \\  9
+        \\end
+    )).toInt());
+}
