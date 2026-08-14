@@ -15,6 +15,7 @@ const SymbolTable = symbol.SymbolTable;
 const hash = @import("hash.zig");
 const RHash = hash.RHash;
 const RNumeric = @import("numeric.zig").RNumeric;
+const VM = @import("backends/vm/interpreter.zig").VM;
 const RObject = object.RObject;
 const RException = @import("exception.zig").RException;
 const ObjectHeader = object.ObjectHeader;
@@ -102,6 +103,10 @@ pub const Runtime = struct {
     top_cref: Value = Value.absent,
 
     id_initialize: SymbolId = @enumFromInt(std.math.maxInt(u32)),
+
+    /// The VM that executes `.iseq` methods, set by `VM.init`. `null` for test
+    /// runtimes, where `dispatch` reports `error.NotImplemented` instead.
+    vm: ?*VM = null,
 
     pub fn init(mem: std.mem.Allocator, gc: Gc) !*Runtime {
         const rt = try mem.create(Runtime);
@@ -569,11 +574,27 @@ pub const Runtime = struct {
                 const func: NativeFn = @ptrFromInt(m.func);
                 return func(self, recv, args);
             },
-            .iseq => return error.NotImplemented,
+            .iseq => {
+                const vm = self.vm orelse return error.NotImplemented;
+                return vm.callISeqMethod(mv, recv, args);
+            },
             // Answered from the caller's Ruby frame, which a Zig-side dispatch
             // does not have.
             .block_given => return error.NotImplemented,
         }
+    }
+
+    /// Call a Ruby method by name from native code. Interns `name` (which may
+    /// allocate), finds the method on `recv`'s class, and dispatches — native
+    /// directly, iseq by re-entering the VM. The caller must hold `recv` and
+    /// `args` across this call if they are heap references, since interning and
+    /// the method body can both trigger a collection.
+    ///
+    /// Prefer `dispatch` with a cached `SymbolId` on a hot path: the intern here
+    /// is a table lookup *and* the one allocation callers have to hold across.
+    pub fn callRuby(self: *Runtime, recv: Value, name: []const u8, args: []const Value) Error!Value {
+        const id = try self.intern(name);
+        return self.dispatch(id, recv, args);
     }
 
     pub fn newString(self: *Runtime, bytes: []const u8) !Value {

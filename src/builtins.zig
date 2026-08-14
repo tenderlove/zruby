@@ -7,6 +7,8 @@ const Value = @import("value.zig").Value;
 const RException = @import("exception.zig").RException;
 const RString = @import("string.zig").RString;
 const RClass = @import("class.zig").RClass;
+const Runtime = @import("runtime.zig").Runtime;
+const RtError = @import("runtime.zig").Error;
 
 /// One builtin feature: a name for failure reports and the embedded source.
 const Feature = struct {
@@ -1625,4 +1627,216 @@ test "running out of value stack raises SystemStackError, which a bare rescue mi
         \\end
     ));
     try testing.expectEqual(vm.rt.eSystemStackError, vm.rt.classOf(vm.rt.errinfo));
+}
+
+test "dispatch calls a Ruby-defined (iseq) method via reentrancy" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    _ = try evalSnippet(vm,
+        \\class Foo
+        \\  def bar
+        \\    42
+        \\  end
+        \\end
+    );
+
+    const id_bar = try vm.rt.intern("bar");
+    const scope = vm.rt.heap.scope();
+    defer scope.release();
+    const foo = scope.holdRef(try evalSnippet(vm, "Foo.new"));
+    const result = try vm.rt.dispatch(id_bar, foo.get(), &.{});
+    try testing.expectEqual(@as(i64, 42), result.toInt());
+}
+
+test "callRuby dispatches to a Ruby-defined method by name" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    _ = try evalSnippet(vm,
+        \\class Key
+        \\  def hash
+        \\    100
+        \\  end
+        \\end
+    );
+
+    const scope = vm.rt.heap.scope();
+    defer scope.release();
+    const key = scope.holdRef(try evalSnippet(vm, "Key.new"));
+    const result = try vm.rt.callRuby(key.get(), "hash", &.{});
+    try testing.expectEqual(@as(i64, 100), result.toInt());
+}
+
+test "reentrancy: iseq method called from native can call native methods and use locals" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    _ = try evalSnippet(vm,
+        \\class Calculator
+        \\  def compute(n)
+        \\    x = n * 2
+        \\    x + 30
+        \\  end
+        \\end
+    );
+
+    const id_compute = try vm.rt.intern("compute");
+    const scope = vm.rt.heap.scope();
+    defer scope.release();
+    const calc = scope.holdRef(try evalSnippet(vm, "Calculator.new"));
+    const result = try vm.rt.dispatch(id_compute, calc.get(), &.{Value.fromInt(6)});
+    try testing.expectEqual(@as(i64, 42), result.toInt());
+}
+
+test "reentrancy: exception in iseq method propagates to dispatch caller" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    _ = try evalSnippet(vm,
+        \\class Raiser
+        \\  def boom
+        \\    raise "from iseq"
+        \\  end
+        \\end
+    );
+
+    const id_boom = try vm.rt.intern("boom");
+    const scope = vm.rt.heap.scope();
+    defer scope.release();
+    const raiser = scope.holdRef(try evalSnippet(vm, "Raiser.new"));
+    try testing.expectError(error.RubyException, vm.rt.dispatch(id_boom, raiser.get(), &.{}));
+    try testing.expect(vm.rt.isExceptionInstance(vm.rt.errinfo));
+    try testing.expectEqualStrings("from iseq", vm.rt.errinfo.cast(RException).message.cast(RString).slice());
+}
+
+/// The native half of the argument-clobber test below. Calls `churn` on its first
+/// argument — Ruby code, so `run` writes the register file that the `.native` arm
+/// carved this very `args` slice out of — then reports whether its own arguments
+/// came back intact.
+fn reentryArgProbe(rt: *Runtime, _: Value, args: []const Value) RtError!Value {
+    const before_a = args[0];
+    const before_b = args[1];
+    _ = try rt.callRuby(before_a, "churn", &.{});
+    const kept = args[0].raw() == before_a.raw() and args[1].raw() == before_b.raw();
+    return Value.fromBool(kept);
+}
+
+test "re-entry leaves the calling native method's arguments alone" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    // Enough locals that the callee is sure to want the low registers `args`
+    // occupies — a callee needing none of them would pass by luck.
+    _ = try evalSnippet(vm,
+        \\class Churn
+        \\  def churn
+        \\    a = 1
+        \\    b = 2
+        \\    c = a + b
+        \\    c + 4
+        \\  end
+        \\end
+    );
+
+    const scope = vm.rt.heap.scope();
+    defer scope.release();
+    const cls = scope.holdRef(try evalSnippet(vm, "Churn"));
+    try vm.rt.defineMethod(cls.get(), "probe", reentryArgProbe, 2);
+
+    // A heap receiver in `args[0]`: a fixnum would survive a stale read, a
+    // forwarded pointer would not.
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, "Churn.new.probe(Churn.new, 99)"));
+}
+
+/// Native half of the depth test: calls straight back into Ruby, so each level
+/// costs Zig frames the value stack never sees.
+fn reentryRecurse(rt: *Runtime, _: Value, args: []const Value) RtError!Value {
+    return rt.callRuby(args[0], "go", &.{args[0]});
+}
+
+test "re-entry past the depth limit raises SystemStackError instead of exhausting the C stack" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    _ = try evalSnippet(vm,
+        \\class Deep
+        \\  def go(x)
+        \\    hop(x)
+        \\  end
+        \\end
+    );
+
+    const scope = vm.rt.heap.scope();
+    defer scope.release();
+    const cls = scope.holdRef(try evalSnippet(vm, "Deep"));
+    try vm.rt.defineMethod(cls.get(), "hop", reentryRecurse, 1);
+
+    // Ruby -> native -> Ruby, unbounded. Without the depth limit this segfaults
+    // around 900 levels; `stack_size` would have allowed some 8000, so the value
+    // stack never gets the chance to report it.
+    try testing.expectEqualStrings("stack level too deep", try rescuedMessage(vm,
+        \\d = Deep.new
+        \\begin
+        \\  d.go(d)
+        \\rescue SystemStackError => e
+        \\  e.message
+        \\end
+    ));
+
+    // The counter came back down with the unwind, so the VM is still usable.
+    try testing.expectEqual(0, vm.reentry_depth);
+    try testing.expectEqual(Value.fromInt(3), try evalSnippet(vm, "1 + 2"));
+}
+
+test "a re-entrant call wider than the argument convention raises rather than writing out of bounds" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    _ = try evalSnippet(vm,
+        \\class Narrow
+        \\  def one(a)
+        \\    a
+        \\  end
+        \\  def three(a, b, c)
+        \\    a + b + c
+        \\  end
+        \\end
+    );
+
+    const scope = vm.rt.heap.scope();
+    defer scope.release();
+    const recv = scope.holdRef(try evalSnippet(vm, "Narrow.new"));
+    const one = scope.holdRef(vm.rt.findMethod(recv.get(), try vm.rt.intern("one")).?);
+    const three = scope.holdRef(vm.rt.findMethod(recv.get(), try vm.rt.intern("three")).?);
+
+    // The boundary the check is drawn at: receiver plus three is exactly
+    // `max_args`, and has to still go through.
+    try testing.expectEqual(Value.fromInt(6), try vm.callISeqMethod(three.get(), recv.get(), &.{
+        Value.fromInt(1), Value.fromInt(2), Value.fromInt(3),
+    }));
+
+    // One past it, aimed straight at `callISeqMethod` to get by the arity check in
+    // `dispatch`. No Ruby method is this wide today — the compiler rejects it — so
+    // this guards the variadic native caller that would reach here without one.
+    const args = [_]Value{ Value.fromInt(1), Value.fromInt(2), Value.fromInt(3), Value.fromInt(4) };
+    try testing.expectError(
+        error.RubyException,
+        vm.callISeqMethod(one.get(), recv.get(), &args),
+    );
+    try testing.expectEqual(vm.rt.eArgumentError, vm.rt.classOf(vm.rt.errinfo));
 }

@@ -85,6 +85,7 @@ const object = @import("../../object.zig");
 const Gc = @import("../../gc.zig").Gc;
 const Runtime = @import("../../runtime.zig").Runtime;
 const NativeFn = @import("../../runtime.zig").NativeFn;
+const RtError = @import("../../runtime.zig").Error;
 const Heap = @import("../../heap.zig").Heap;
 const SymbolId = @import("../../symbol.zig").SymbolId;
 
@@ -102,6 +103,10 @@ pub const VM = struct {
     /// bounds recursion depth the way a thread stack does.
     pub const stack_size: usize = 1 << 16;
 
+    /// How deep native-to-Ruby re-entry may nest. Bounds the C stack, which
+    /// `stack_size` does not.
+    pub const max_reentry_depth: usize = 256;
+
     /// The object model and global state this interpreter runs against — the heap and
     /// collector, the class graph, the symbol and constant tables. Owned here (created
     /// in `init`, torn down in `deinit`) but conceptually separate: everything that is
@@ -111,6 +116,8 @@ pub const VM = struct {
     stack: []Value,
     sp: usize = 0,
     fp: ?usize = null,
+    /// Nesting level of `callISeqMethod`, checked against `max_reentry_depth`.
+    reentry_depth: usize = 0,
 
     pub fn init(mem: std.mem.Allocator) !*VM {
         const vm = try mem.create(VM);
@@ -137,6 +144,8 @@ pub const VM = struct {
         @memset(std.mem.sliceAsBytes(&vm.regs), Value.undef_fill_byte);
         rt.gc.register(vm);
         try rt.bootstrap();
+        // Lets `dispatch` re-enter this VM, so native code can call `.iseq` methods.
+        rt.vm = vm;
         return vm;
     }
 
@@ -205,8 +214,8 @@ pub const VM = struct {
         at.v.reload();
     }
 
-    /// `SystemStackError`: no room on the value stack for the frame about to be pushed.
-    inline fn overflow(self: *VM) Error {
+    /// `SystemStackError`
+    inline fn overflow(self: *VM) RtError {
         return self.rt.raiseWith(self.rt.eSystemStackError, "stack level too deep");
     }
 
@@ -222,29 +231,33 @@ pub const VM = struct {
 
         if (entry_sp + frame_header_len > self.stack.len) return self.overflow();
 
-        const regs = &self.regs;
-        if (entry_fp == null) regs[lir.arg(0)] = .qnil;
+        if (entry_fp == null) self.regs[lir.arg(0)] = .qnil;
 
         // Allocate a top method to fill in the stack.  CREF lookups will use this
         const top_method = try RMethod.initISeq(&self.rt.heap, iseq_val, self.rt.top_cref, -1, .private);
 
-        const fp_start = entry_sp;
-        self.stack[fp_start + frame_prev_fp] =
+        self.stack[entry_sp + frame_prev_fp] =
             if (entry_fp) |prev| Value.fromInt(@intCast(prev)) else .qnil;
-        self.stack[fp_start + frame_ret_pc] = Value.fromInt(0);
-        self.stack[fp_start + frame_method] = top_method;
-        self.stack[fp_start + frame_block] = .qnil;
+        self.stack[entry_sp + frame_ret_pc] = Value.fromInt(0);
+        self.stack[entry_sp + frame_method] = top_method;
+        self.stack[entry_sp + frame_block] = .qnil;
 
-        var fp = fp_start;
-        var sp = fp_start + frame_header_len;
+        self.sp = entry_sp + frame_header_len;
+        self.fp = entry_sp;
+
+        return self.run(entry_sp);
+    }
+
+    /// The dispatch loop, shared by `eval` and `callISeqMethod`. Callers push the
+    /// entry frame and publish `self.sp`/`self.fp`; this runs until a `leave`
+    /// unwinds back to `entry_sp`.
+    fn run(self: *VM, entry_sp: usize) Error!Value {
+        const regs = &self.regs;
+        var fp = self.fp.?;
+        var sp = self.sp;
         var base = fp + frame_header_len;
-        self.sp = sp;
-        self.fp = fp;
-
         var v = Views.init(&self.rt.heap, &self.stack[fp + frame_method]);
-
         var pc: usize = 0;
-
         const cursor: Cursor = .{ .fp = &fp, .pc = &pc, .base = &base, .sp = &sp, .v = &v };
 
         return vm: switch (v.opAt(0)) {
@@ -402,6 +415,8 @@ pub const VM = struct {
                     // A Ruby method is *entered*, not called: the loop retargets at the
                     // callee's words rather than recursing into Zig, so depth costs a
                     // frame here instead of a C stack frame and overflowing raises.
+                    // Only on this path: `callISeqMethod` does add Zig frames, so it
+                    // carries its own depth limit.
                     //
                     // Nothing moves: the receiver and arguments are already in
                     // `arg(0..argc-1)` from the copies the lowering emitted, and the
@@ -680,6 +695,63 @@ pub const VM = struct {
             // instruction stops. Costs one compare and one not-taken branch per
             // dispatch, with this body laid out cold, away from the loop.
             _ => return error.InvalidOpcode,
+        };
+    }
+
+    pub fn callISeqMethod(self: *VM, method: Value, recv: Value, args: []const Value) RtError!Value {
+        // `arg(0)` is the receiver, so args get one slot fewer. The compiler
+        // rejects a method this wide, but a variadic native caller never saw it.
+        if (args.len + 1 > lir.max_args) {
+            return self.rt.raiseWith(self.rt.eArgumentError, "too many arguments for a re-entrant call");
+        }
+
+        std.debug.assert(method_mod.codeIseq(method).cast(RISeq).insn_len > 0);
+
+        if (self.reentry_depth >= max_reentry_depth) return self.overflow();
+
+        // The saved register file sits at `entry_sp`; the frame goes above it.
+        const frame_at = self.sp + lir.total_regs;
+        if (frame_at + frame_header_len > self.stack.len) return self.overflow();
+
+        // Read out before the file is touched: `args` may alias `self.regs`, and
+        // one argument's register can be another's destination.
+        var staged: [lir.max_args]Value = undefined;
+        staged[0] = recv;
+        for (args, 0..) |a, i| staged[i + 1] = a;
+
+        const entry_sp = self.sp;
+        const entry_fp = self.fp;
+        self.reentry_depth += 1;
+        defer {
+            self.reentry_depth -= 1;
+            @memcpy(&self.regs, self.stack[entry_sp..][0..lir.total_regs]);
+            self.sp = entry_sp;
+            self.fp = entry_fp;
+        }
+        @memcpy(self.stack[entry_sp..][0..lir.total_regs], &self.regs);
+
+        for (staged[0 .. args.len + 1], 0..) |val, i| {
+            self.regs[lir.arg(@intCast(i))] = val;
+        }
+
+        self.stack[frame_at + frame_prev_fp] =
+            if (entry_fp) |prev| Value.fromInt(@intCast(prev)) else .qnil;
+        self.stack[frame_at + frame_ret_pc] = Value.fromInt(0);
+        self.stack[frame_at + frame_method] = method;
+        self.stack[frame_at + frame_block] = .qnil;
+
+        self.fp = frame_at;
+        // Published before `run` so the saved file and the header are both inside
+        // the region `forEachRoot` scans.
+        self.sp = frame_at + frame_header_len;
+
+        return self.run(frame_at) catch |err| switch (err) {
+            error.RubyException => error.RubyException,
+            error.OutOfMemory => error.OutOfMemory,
+            error.NotImplemented => error.NotImplemented,
+            // Encoder bugs, unreachable for validated code. Mapped rather than
+            // leaking the VM's error set into the runtime's.
+            error.InvalidOpcode, error.EmptyISeq => error.NotImplemented,
         };
     }
 };
