@@ -109,6 +109,7 @@ pub const Runtime = struct {
         rt.* = .{ .mem = mem, .gc = gc, .heap = undefined };
         // `heap` holds `&rt.gc`, which is stable because `rt` is heap-allocated.
         rt.heap = Heap.init(&rt.gc);
+        object.seedHashSalt();
         return rt;
     }
 

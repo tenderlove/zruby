@@ -732,8 +732,9 @@ test "Object#=== is ==, and Module#=== still wins where both apply" {
     try testing.expectEqual(Value.qtrue, try evalSnippet(vm, ":a === :a"));
     try testing.expectEqual(Value.qfalse, try evalSnippet(vm, ":a === :b"));
 
-    // Whatever `==` answers, `===` answers. Asserting the agreement rather than a
-    // literal, because `String#==` is identity today and will not stay that way.
+    // Whatever `==` answers, `===` answers — so `String#==` becoming a content
+    // comparison carried `===` along with it, with nothing here to change.
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, "\"a\" === \"a\""));
     try testing.expectEqual(
         try evalSnippet(vm, "\"a\" == \"a\""),
         try evalSnippet(vm, "\"a\" === \"a\""),
@@ -805,6 +806,75 @@ test "equal? is identity and ignores ==" {
         \\z.equal?(z)
     ));
     try testing.expectEqual(Value.qfalse, try evalSnippet(vm, "Z.new.equal?(Z.new)"));
+}
+
+test "String#hash is over the bytes, not the address" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    // Two distinct objects — `equal?` says so — with one hash between them. Identity
+    // hashing cannot produce this, which is the whole point of the change.
+    try testing.expectEqual(Value.qfalse, try evalSnippet(vm, "\"abc\".equal?(\"abc\")"));
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, "\"abc\".hash == \"abc\".hash"));
+
+    try testing.expectEqual(Value.qfalse, try evalSnippet(vm, "\"abc\".hash == \"abd\".hash"));
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, "\"\".hash == \"\".hash"));
+    try testing.expectEqual(Value.qfalse, try evalSnippet(vm, "\"\".hash == \"a\".hash"));
+
+    // `Integer`, so the u64 came through `hashToFixnum` rather than out a side door.
+    // Read after the eval, not as an argument beside it: a compaction in there moves
+    // the class, and the comparison would be against its old address.
+    const hash_class = try evalSnippet(vm, "\"abc\".hash.class");
+    try testing.expectEqual(vm.rt.cInteger, hash_class);
+
+    // Allocations between the two strings, so under `-Dgc-stress -Dgc-compact` both
+    // have moved by the time they are hashed. Bytes do not care where they landed.
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm,
+        \\a = "abc"
+        \\filler = "some other string"
+        \\more = "and another"
+        \\b = "abc"
+        \\a.hash == b.hash
+    ));
+}
+
+test "String equality is by content, and only against a String" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, "\"abc\".eql?(\"abc\")"));
+    try testing.expectEqual(Value.qfalse, try evalSnippet(vm, "\"abc\".eql?(\"abd\")"));
+    // A prefix is not a match: the length is compared, not just the shared bytes.
+    try testing.expectEqual(Value.qfalse, try evalSnippet(vm, "\"abc\".eql?(\"ab\")"));
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, "\"\".eql?(\"\")"));
+
+    // Anything that is not a String is false rather than an error.
+    try testing.expectEqual(Value.qfalse, try evalSnippet(vm, "\"abc\".eql?(:abc)"));
+    try testing.expectEqual(Value.qfalse, try evalSnippet(vm, "\"abc\".eql?(1)"));
+    try testing.expectEqual(Value.qfalse, try evalSnippet(vm, "\"abc\".eql?(nil)"));
+    try testing.expectEqual(Value.qfalse, try evalSnippet(vm, "\"abc\".eql?(String)"));
+
+    // `==` is the same comparison, where it used to be `Object#==`'s identity.
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm, "\"abc\" == \"abc\""));
+    try testing.expectEqual(Value.qfalse, try evalSnippet(vm, "\"abc\" == \"abd\""));
+    try testing.expectEqual(Value.qfalse, try evalSnippet(vm, "\"abc\" == 1"));
+
+    // Content equality and equal hashes agree, since both read the same bytes — the
+    // contract a `Hash` will lean on.
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm,
+        \\a = "hello"
+        \\b = "hello"
+        \\a.eql?(b)
+    ));
+    try testing.expectEqual(Value.qtrue, try evalSnippet(vm,
+        \\a = "hello"
+        \\b = "hello"
+        \\a.hash == b.hash
+    ));
 }
 
 test "a rescue clause matches on the exception's class" {

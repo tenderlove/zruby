@@ -16,8 +16,23 @@ pub const RString = struct {
         return RString.init(&rt.heap, "", class);
     }
 
+    fn strHash(_: *Runtime, recv: Value, _: []const Value) Error!Value {
+        return object.hashToFixnum(object.stringHash(recv.cast(RString).slice()));
+    }
+
+    /// `String#eql?`, and `String#==`
+    fn strEql(_: *Runtime, recv: Value, args: []const Value) Error!Value {
+        if (!object.isString(args[0])) return Value.qfalse;
+        const l = recv.cast(RString).slice();
+        const r = args[0].cast(RString).slice();
+        return if (std.mem.eql(u8, l, r)) Value.qtrue else Value.qfalse;
+    }
+
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineAllocFunc(rt.cString, stringAlloc);
+        try rt.defineMethod(rt.cString, "hash", strHash, 0);
+        try rt.defineMethod(rt.cString, "eql?", strEql, 1);
+        try rt.defineMethod(rt.cString, "==", strEql, 1);
     }
 
     pub fn init(mem: *Heap, bytes: []const u8, class: Value) !Value {

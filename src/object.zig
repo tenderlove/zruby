@@ -157,6 +157,10 @@ pub inline fn isIClass(v: Value) bool {
     return v.isHeapObject() and headerOf(v).bits.layout == .iclass;
 }
 
+pub inline fn isString(v: Value) bool {
+    return v.isHeapObject() and headerOf(v).bits.layout == .string;
+}
+
 /// CRuby's `rb_obj_is_kind_of`: the shared body of `Object#is_a?` and
 /// `Module#===`, argument check included, so the two cannot drift apart.
 pub fn kindOf(rt: *Runtime, obj: Value, mod: Value) Error!Value {
@@ -200,6 +204,39 @@ pub fn identityHash(v: Value) u64 {
     if (bits.flags & has_hash_field != 0) return hashFieldPtr(v).*;
     bits.flags |= hash_from_address;
     return mix64(v.raw());
+}
+
+const SipHash13 = std.crypto.auth.siphash.SipHash64(1, 3);
+
+var hash_salt: [SipHash13.key_length]u8 = @splat(0);
+var salt_seeded = false;
+
+/// `Init_RandomSeedCore`'s job. Idempotent, so several `Runtime`s in one process share
+/// the first one's salt.
+pub fn seedHashSalt() void {
+    if (salt_seeded) return;
+    salt_seeded = true;
+    if (@TypeOf(std.c.arc4random_buf) != void) {
+        std.c.arc4random_buf(&hash_salt, hash_salt.len);
+    } else if (@TypeOf(std.c.getrandom) != void) {
+        var filled: usize = 0;
+        while (filled < hash_salt.len) {
+            const n = std.c.getrandom(hash_salt[filled..].ptr, hash_salt.len - filled, 0);
+            // Only EINTR is worth retrying; anything else means no entropy at all,
+            // and a predictable salt is not something to continue quietly with.
+            if (n < 0) {
+                if (std.posix.errno(n) == .INTR) continue;
+                @panic("getrandom failed seeding the hash salt");
+            }
+            filled += @intCast(n);
+        }
+    } else {
+        @compileError("no OS entropy source for this target");
+    }
+}
+
+pub fn stringHash(bytes: []const u8) u64 {
+    return SipHash13.toInt(bytes, &hash_salt);
 }
 
 /// Narrow a 64-bit hash to something `Value.fromInt` accepts, preserving sign —
@@ -463,18 +500,44 @@ test "Object#hash answers a Fixnum, the same one every time, and differs per obj
     const scope = rt.heap.scope();
     defer scope.release();
     const id_hash = try rt.intern("hash");
+    const id_alloc = try rt.intern("allocate");
 
-    const a = scope.holdRef(try rt.newString("a"));
-    const b = scope.holdRef(try rt.newString("b"));
+    // Plain objects rather than strings: `String#hash` overrides this one, so a string
+    // receiver would not reach it.
+    const a = scope.holdRef(try rt.dispatch(id_alloc, rt.cObject, &.{}));
+    const b = scope.holdRef(try rt.dispatch(id_alloc, rt.cObject, &.{}));
 
     const ha = try rt.dispatch(id_hash, a.get(), &.{});
     // A Fixnum, not a raw u64: `hash` is Ruby-visible and has to answer an Integer.
     try testing.expect(ha.isFixnum());
     try testing.expectEqual(ha, try rt.dispatch(id_hash, a.get(), &.{}));
 
-    // Two distinct objects with equal contents still hash apart — this is identity,
-    // not the content hash `String#hash` will eventually override it with.
+    // Two objects that are alike in every visible way still hash apart — this is
+    // identity, which is what `Object#hash` is for.
     try testing.expect(ha != try rt.dispatch(id_hash, b.get(), &.{}));
+}
+
+test "stringHash reads the bytes it is given" {
+    try testing.expectEqual(stringHash("abc"), stringHash("abc"));
+    try testing.expect(stringHash("abc") != stringHash("abd"));
+    try testing.expect(stringHash("abc") != stringHash("ab"));
+    try testing.expectEqual(stringHash(""), stringHash(""));
+    try testing.expect(stringHash("") != stringHash("a"));
+
+    // A separate buffer with the same bytes: the input is content, not a pointer.
+    var copy = [_]u8{ 'a', 'b', 'c' };
+    try testing.expectEqual(stringHash("abc"), stringHash(&copy));
+}
+
+test "the hash salt is seeded from the OS, not left at zero" {
+    // Booting a runtime is what seeds it, and the salt is what makes a string hash
+    // unpredictable across processes. Zero is the one value that would mean the
+    // seeding never ran, so it is the property worth pinning.
+    const rt = try runtime.bootedRuntime(testing.allocator);
+    defer rt.deinit();
+
+    var zeros: [hash_salt.len]u8 = @splat(0);
+    try testing.expect(!std.mem.eql(u8, &hash_salt, &zeros));
 }
 
 test "immediates reach Object#hash and hash by their word" {
