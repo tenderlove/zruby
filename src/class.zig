@@ -229,11 +229,14 @@ const ConstTable = struct {
         }
         // No room for a new entry: hand it back to the owner to grow and retry.
         if (self.len == self.cap) return error.FullTable;
-        // Open a slot at `idx` by shifting the tail up one. These are references the
-        // table already holds, only reordered within the same cell, so the shift needs
-        // no write barrier — it introduces no new object-to-object edge.
+        // Open a slot at `idx` by shifting the tail up one. No new object-to-object edge
+        // — these are references the table already holds — but each one lands in a
+        // *different slot*, and the barrier tracks slots, so it has to see them.
         var i = self.len;
-        while (i > idx) : (i -= 1) entries[i] = entries[i - 1];
+        while (i > idx) : (i -= 1) {
+            entries[i].name = entries[i - 1].name;
+            heap.writeRef(Value.fromHeapPtr(self), &entries[i].value, entries[i - 1].value);
+        }
         entries[idx].name = name;
         // The one genuinely new reference goes through the barrier.
         heap.writeRef(Value.fromHeapPtr(self), &entries[idx].value, value);

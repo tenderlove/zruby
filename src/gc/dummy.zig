@@ -7,7 +7,7 @@ const RArray = @import("../array.zig").RArray;
 const ArrayBuffer = @import("../array.zig").ArrayBuffer;
 const RISeq = @import("../iseq.zig").RISeq;
 const object = @import("../object.zig");
-const RHash = @import("../hash.zig").RHash;
+const IdentityHash = @import("../hash.zig").IdentityHash;
 const Heap = @import("../heap.zig").Heap;
 
 /// A tracing mark-sweep collector — the in-Zig stand-in for an MMTk `MarkSweep`
@@ -1039,18 +1039,15 @@ test "an object key stays findable in a hash across a compacting collection" {
     var heap = Heap.init(&gc);
     defer heap.deinit();
 
-    // The payoff. Hashing a heap key by its raw address put it in the wrong bin the
-    // moment it moved, and the collector rewrites the stored key without rehashing —
-    // so the entry was still there and simply unreachable by lookup.
-    const hash_v = try RHash.init(&heap, 0, Value.qnil);
+    const hash_v = try IdentityHash.init(&heap, 0, Value.qnil);
     const key = try RString.init(&heap, "the key", Value.absent);
-    try hash_v.cast(RHash).put(&heap, key, Value.fromInt(7));
+    try hash_v.cast(IdentityHash).put(&heap, key, Value.fromInt(7));
 
     var slots = [_]Value{ hash_v, key };
     var roots = Roots{ .slots = &slots };
     _ = gc.collect(&heap, &roots);
 
-    const moved_hash = slots[0].cast(RHash);
+    const moved_hash = slots[0].cast(IdentityHash);
     const moved_key = slots[1];
     try testing.expect(moved_key.raw() != key.raw());
     try testing.expectEqual(Value.fromInt(7), moved_hash.get(moved_key).?);

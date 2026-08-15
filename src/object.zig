@@ -129,6 +129,7 @@ pub const RObject = struct {
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineMethod(rt.mKernel, "class", objClass, 0);
         try rt.defineMethod(rt.mKernel, "hash", objHash, 0);
+        try rt.defineMethod(rt.mKernel, "eql?", objEqual, 1);
         try rt.defineMethod(rt.mKernel, "is_a?", objIsA, 1);
         try rt.defineMethod(rt.mKernel, "kind_of?", objIsA, 1);
         try rt.defineFrameSpecialMethod(rt.mKernel, "block_given?", .block_given, 0);

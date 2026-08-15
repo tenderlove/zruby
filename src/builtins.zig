@@ -1840,3 +1840,227 @@ test "a re-entrant call wider than the argument convention raises rather than wr
     );
     try testing.expectEqual(vm.rt.eArgumentError, vm.rt.classOf(vm.rt.errinfo));
 }
+
+// --- `Hash` keys, from Ruby source ---
+
+test "Hash: strings with the same bytes are one key" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    // The bug that motivated all of this: `a` and `b` are two objects, so an
+    // identity-keyed table filed them separately.
+    try testing.expectEqual(Value.fromInt(1), try evalSnippet(vm,
+        \\h = Hash.new
+        \\a = "abc"
+        \\b = "abc"
+        \\h[a] = 1
+        \\h[b]
+    ));
+
+    try testing.expectEqual(Value.fromInt(1), try evalSnippet(vm,
+        \\h = Hash.new
+        \\h["abc"] = 1
+        \\h["abc"] = 2
+        \\h.size
+    ));
+}
+
+test "Hash: a Ruby class's own hash and eql? decide what one key is" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    _ = try evalSnippet(vm,
+        \\class Same
+        \\  def hash
+        \\    7
+        \\  end
+        \\  def eql?(other)
+        \\    true
+        \\  end
+        \\end
+        \\class Colliding
+        \\  def hash
+        \\    7
+        \\  end
+        \\end
+    );
+
+    // Two instances agree on both hooks, so they are one key and the second store
+    // rebinds the first entry.
+    try testing.expectEqual(Value.fromInt(1), try evalSnippet(vm,
+        \\h = Hash.new
+        \\h[Same.new] = 1
+        \\h[Same.new] = 2
+        \\h.size
+    ));
+    try testing.expectEqual(Value.fromInt(2), try evalSnippet(vm,
+        \\h = Hash.new
+        \\h[Same.new] = 1
+        \\h[Same.new] = 2
+        \\h[Same.new]
+    ));
+
+    // Same bin, no `eql?` override: `Kernel#eql?` is identity, so these are two keys
+    // sharing a probe chain — the collision path, and the reason `Kernel#eql?` has to
+    // exist at all.
+    try testing.expectEqual(Value.fromInt(2), try evalSnippet(vm,
+        \\h = Hash.new
+        \\h[Colliding.new] = 1
+        \\h[Colliding.new] = 2
+        \\h.size
+    ));
+    try testing.expectEqual(Value.fromInt(1), try evalSnippet(vm,
+        \\h = Hash.new
+        \\k = Colliding.new
+        \\h[k] = 1
+        \\h[Colliding.new] = 2
+        \\h[k]
+    ));
+}
+
+test "Hash: String's hash shortcut goes on the layout and eql? on the exact class" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    // `String.new` cannot take bytes yet, so the subclass instances are built here and
+    // the classes come from Ruby. Both override exactly one hook.
+    _ = try evalSnippet(vm,
+        \\class Loud < String
+        \\  def hash
+        \\    999
+        \\  end
+        \\end
+        \\class Picky < String
+        \\  def eql?(other)
+        \\    false
+        \\  end
+        \\end
+    );
+
+    const rt = vm.rt;
+    const id_aset = try rt.intern("[]=");
+    const id_aref = try rt.intern("[]");
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+    const h = scope.holdRef(try rt.newHash(0));
+    const plain = scope.holdRef(try rt.newString("abc"));
+    _ = try rt.dispatch(id_aset, h.get(), &.{ plain.get(), Value.fromInt(1) });
+
+    // CRuby hashes on the `T_STRING` type flag, so a subclass's `hash` override is
+    // ignored and `Loud.new` still lands in the plain string's bin. A hit is what
+    // pins that: dispatching `hash` would answer 999 and miss.
+    const loud = scope.holdRef(try RString.init(
+        &rt.heap,
+        "abc",
+        rt.constGet(try rt.intern("Loud")).?,
+    ));
+    try testing.expectEqual(Value.fromInt(1), try rt.dispatch(id_aref, h.get(), &.{loud.get()}));
+
+    // Comparing goes on the exact class, so a subclass's `eql?` override *is* honored.
+    // Same bin as above, and it still misses.
+    const picky = scope.holdRef(try RString.init(
+        &rt.heap,
+        "abc",
+        rt.constGet(try rt.intern("Picky")).?,
+    ));
+    try testing.expectEqual(Value.qnil, try rt.dispatch(id_aref, h.get(), &.{picky.get()}));
+}
+
+test "Hash: a raising or non-Integer hash surfaces as an exception at the call site" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    _ = try evalSnippet(vm,
+        \\class Boom
+        \\  def hash
+        \\    raise ArgumentError, "boom"
+        \\  end
+        \\end
+        \\class Wrong
+        \\  def hash
+        \\    "nope"
+        \\  end
+        \\end
+    );
+
+    try testing.expectEqualStrings("boom", try rescuedMessage(vm,
+        \\h = Hash.new
+        \\begin
+        \\  h[Boom.new] = 1
+        \\rescue ArgumentError => e
+        \\  e.message
+        \\end
+    ));
+
+    try testing.expectEqualStrings("hash must return an Integer, got String", try rescuedMessage(vm,
+        \\h = Hash.new
+        \\begin
+        \\  h[Wrong.new] = 1
+        \\rescue TypeError => e
+        \\  e.message
+        \\end
+    ));
+}
+
+test "Hash: an eql? that stores into the same hash restarts the probe" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    // `Anchor` and `Meddler` share bin 7, so looking up a `Meddler` compares against
+    // the anchor's entry. That compare fills `H` past a rebuild — the table is replaced
+    // and every bin index the walk was holding stops meaning anything.
+    //
+    // `eql?` answers false the first time and true after, so the anchor's entry is a
+    // *hit* on the restarted walk. Resuming the old walk instead would step off the
+    // anchor's bin into the rebuilt table and find nothing.
+    _ = try evalSnippet(vm,
+        \\H = Hash.new
+        \\CALLS = Hash.new(0)
+        \\class Anchor
+        \\  def hash
+        \\    7
+        \\  end
+        \\end
+        \\class Meddler
+        \\  def hash
+        \\    7
+        \\  end
+        \\  def eql?(other)
+        \\    n = CALLS[:n]
+        \\    CALLS[:n] = n + 1
+        \\    if n == 0
+        \\      i = 0
+        \\      while i < 40
+        \\        H[i] = i
+        \\        i = i + 1
+        \\      end
+        \\      false
+        \\    else
+        \\      true
+        \\    end
+        \\  end
+        \\end
+        \\H[Anchor.new] = 1
+    );
+
+    try testing.expectEqual(Value.fromInt(1), try evalSnippet(vm, "H[Meddler.new]"));
+
+    // The compare ran twice: once before the rebuild, once on the restarted walk.
+    try testing.expectEqual(Value.fromInt(2), try evalSnippet(vm, "CALLS[:n]"));
+
+    // The anchor's entry and everything `eql?` inserted came through the rebuild.
+    try testing.expectEqual(Value.fromInt(41), try evalSnippet(vm, "H.size"));
+    try testing.expectEqual(Value.fromInt(39), try evalSnippet(vm, "H[39]"));
+}
+

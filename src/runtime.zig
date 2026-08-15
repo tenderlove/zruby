@@ -103,6 +103,10 @@ pub const Runtime = struct {
     top_cref: Value = Value.absent,
 
     id_initialize: SymbolId = @enumFromInt(std.math.maxInt(u32)),
+    /// `hash` and `eql?`, interned up front because `ObjectKeyOps` dispatches them
+    /// once per probe step and interning allocates.
+    id_hash: SymbolId = @enumFromInt(std.math.maxInt(u32)),
+    id_eql: SymbolId = @enumFromInt(std.math.maxInt(u32)),
 
     /// The VM that executes `.iseq` methods, set by `VM.init`. `null` for test
     /// runtimes, where `dispatch` reports `error.NotImplemented` instead.
@@ -171,6 +175,8 @@ pub const Runtime = struct {
         self.top_cref = try RCRef.init(&self.heap, self.cObject, Value.qnil, .public);
 
         self.id_initialize = try self.intern("initialize");
+        self.id_hash = try self.intern("hash");
+        self.id_eql = try self.intern("eql?");
 
         // Before `RObject.initialize`, which defines methods on it. `Object` includes
         // it, so everything inherits from `Object` finds them.
