@@ -3,6 +3,7 @@ const Value = @import("value.zig").Value;
 const Gc = @import("gc.zig").Gc;
 const Heap = @import("heap.zig").Heap;
 const hash = @import("hash.zig");
+const encoding = @import("encoding.zig");
 const class = @import("class.zig");
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
@@ -54,21 +55,16 @@ pub const ObjectHeader = extern struct {
 
     class: Value = Value.absent,
 
-    /// The word that is not a reference: what the collector reads, plus room for
-    /// what Ruby will need.
     pub const Bits = packed struct(u64) {
         layout: Layout,
         /// Bit 0 `hash_from_address`, bit 1 `has_hash_field` — see `identityHash`.
-        /// The other six are unclaimed.
         flags: u8 = 0,
-        /// Where a shape id goes once objects have instance variables — 32 of
-        /// these 48 bits, if a narrowed field-tree index fits (CRuby spends 19 of
-        /// its 32 shape-id bits on the tree proper; the rest are capacity and
-        /// flags). The likelier answer is that the ivar-bearing layout carries its
-        /// own shape word instead: `RString`/`RArray`/`ArrayBuffer` will never
-        /// have a shape, and CRuby only pays for one on every object because on
-        /// 64-bit it is free in the unused upper half of `flags`.
-        _reserved: u48 = 0,
+        payload: Payload = .{ .raw = 0 },
+    };
+
+    pub const Payload = packed union {
+        raw: u48,
+        string: packed struct(u48) { encoding: u8, _rest: u40 = 0 },
     };
 
     pub fn setClass(self: *ObjectHeader, heap: *Heap, klass: Value) void {
@@ -160,6 +156,15 @@ pub inline fn isIClass(v: Value) bool {
 
 pub inline fn isString(v: Value) bool {
     return v.isHeapObject() and headerOf(v).bits.layout == .string;
+}
+
+pub inline fn encodingOf(v: Value) encoding.Index {
+    return @enumFromInt(headerOf(v).bits.payload.string.encoding);
+}
+
+/// Tag `v` with encoding `idx`. A flag-word write, not a reference, so no barrier.
+pub inline fn setEncoding(v: Value, idx: encoding.Index) void {
+    headerOf(v).bits.payload.string.encoding = @intFromEnum(idx);
 }
 
 /// CRuby's `rb_obj_is_kind_of`: the shared body of `Object#is_a?` and

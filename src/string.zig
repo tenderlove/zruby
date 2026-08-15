@@ -1,6 +1,7 @@
 const std = @import("std");
 const Value = @import("value.zig").Value;
 const object = @import("object.zig");
+const encoding = @import("encoding.zig");
 const ObjectHeader = object.ObjectHeader;
 const Gc = @import("gc.zig").Gc;
 const Heap = @import("heap.zig").Heap;
@@ -44,7 +45,7 @@ pub const RString = struct {
         const words = try mem.allocCell(RString.cellSize(bytes.len));
         const obj: *RString = @ptrCast(words.ptr);
         obj.* = .{
-            .header = .{ .bits = .{ .layout = .string }, .class = cls.get() },
+            .header = .{ .bits = .{ .layout = .string, .payload = .{ .string = .{ .encoding = @intFromEnum(encoding.Index.utf_8) } } }, .class = cls.get() },
             .len = bytes.len,
         };
         const dst: [*]u8 = @ptrFromInt(@intFromPtr(obj) + @sizeOf(RString));
@@ -65,10 +66,11 @@ pub const RString = struct {
         const cls = scope.holdRef(class);
 
         const len = from.ptr().len;
+        const enc = object.encodingOf(src);
         const words = try mem.allocCell(RString.cellSize(len));
         const obj: *RString = @ptrCast(words.ptr);
         obj.* = .{
-            .header = .{ .bits = .{ .layout = .string }, .class = cls.get() },
+            .header = .{ .bits = .{ .layout = .string, .payload = .{ .string = .{ .encoding = @intFromEnum(enc) } } }, .class = cls.get() },
             .len = len,
         };
         const dst: [*]u8 = @ptrFromInt(@intFromPtr(obj) + @sizeOf(RString));
@@ -108,6 +110,21 @@ test "a string is a heap object the header can identify and size" {
     try testing.expectEqual(string_class, object.headerOf(v).class);
 
     try testing.expectEqualStrings("hello", v.cast(RString).slice());
+}
+
+test "a new string is tagged UTF-8, and a dup inherits the tag" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const v = try RString.init(&heap, "hi", Value.absent);
+    try testing.expectEqual(encoding.Index.utf_8, object.encodingOf(v));
+
+    // Re-tag, then dup: the copy carries the source's encoding, not the default.
+    object.setEncoding(v, .us_ascii);
+    const dup = try RString.initFrom(&heap, v, Value.absent);
+    try testing.expectEqual(encoding.Index.us_ascii, object.encodingOf(dup));
 }
 
 test "string chars are inline: cell size grows with length" {
