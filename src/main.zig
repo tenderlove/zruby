@@ -81,13 +81,13 @@ const CfgFormat = enum { iongraph, ascii };
 
 fn runCompile(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterator) !void {
     const params = comptime clap.parseParamsComptime(
-        \\-h, --help  Display this help and exit.
-        \\--ir        Show the IR
-        \\--live-ranges  Show the CFG with live-range columns
-        \\--regalloc <NUM>  Allocate NUM registers and show the assignments
-        \\--cfg <FORMAT>  Show the CFG in the given format (iongraph or ascii)
-        \\--dump-iseq  Encode to a VM ISeq and disassemble the words
-        \\<str>       Ruby file to compile
+        \\-h, --help        Display this help and exit.
+        \\--hir             Show the high-level IR (HIR).
+        \\--live-ranges     Show the HIR CFG with live-range columns.
+        \\--regalloc <NUM>  Allocate NUM registers and show the assignments.
+        \\--cfg <FORMAT>    Show the HIR CFG in the given format (iongraph or ascii).
+        \\--lir             Show the low-level IR (LIR), disassembled from the encoded ISeq.
+        \\<str>             Ruby file to compile.
         \\
     );
 
@@ -134,50 +134,29 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterat
     const cfg = try cc.compile(&scope_node);
     defer cfg.deinit();
 
-    if (res.args.ir != 0) {
-        var buf: [4096]u8 = undefined;
-        var fw = std.Io.File.stdout().writerStreaming(io, &buf);
-        const w = &fw.interface;
-        try ascii_printer.print(cfg, w);
-        try w.flush();
-    }
+    // Each flag is one view of the same compiled function; they are independent,
+    // so passing several prints several. `emit` owns the writer plumbing.
+    if (res.args.hir != 0) try emit(io, ascii_printer.print, .{cfg});
+    if (res.args.@"live-ranges" != 0) try emit(io, live_ranges_printer.print, .{ cfg, gpa });
+    if (res.args.regalloc) |num_regs| try emit(io, allocation_printer.print, .{ cfg, gpa, num_regs });
+    if (res.args.lir != 0) try emit(io, vm_interp.dump, .{ gpa, cfg });
+    if (res.args.cfg) |format| switch (format) {
+        .iongraph => try emit(io, IonGraph.print, .{ cfg, gpa }),
+        .ascii => try emit(io, ascii_printer.print, .{cfg}),
+    };
+}
 
-    if (res.args.@"live-ranges" != 0) {
-        var buf: [4096]u8 = undefined;
-        var fw = std.Io.File.stdout().writerStreaming(io, &buf);
-        const w = &fw.interface;
-        try live_ranges_printer.print(cfg, gpa, w);
-        try w.flush();
-    }
-
-    if (res.args.regalloc) |num_regs| {
-        var buf: [4096]u8 = undefined;
-        var fw = std.Io.File.stdout().writerStreaming(io, &buf);
-        const w = &fw.interface;
-        try allocation_printer.print(cfg, gpa, num_regs, w);
-        try w.flush();
-    }
-
-    if (res.args.@"dump-iseq" != 0) {
-        var buf: [4096]u8 = undefined;
-        var fw = std.Io.File.stdout().writerStreaming(io, &buf);
-        const w = &fw.interface;
-        try vm_interp.dump(gpa, cfg, w);
-        try w.flush();
-    }
-
-    if (res.args.cfg) |format| {
-        var buf: [4096]u8 = undefined;
-        var fw = std.Io.File.stdout().writerStreaming(io, &buf);
-        const w = &fw.interface;
-        switch (format) {
-            .iongraph => try IonGraph.print(cfg, gpa, w),
-            .ascii => try ascii_printer.print(cfg, w),
-        }
-        try w.flush();
-    }
-
-    return;
+/// Run one printer against stdout: set up a buffered writer, call `print_fn`
+/// with `args` followed by that writer, then flush. Every `compile` output flag
+/// is one of these rather than five lines of identical writer plumbing. The
+/// printers all take their `*std.Io.Writer` last, which is what lets this append
+/// it uniformly.
+fn emit(io: std.Io, comptime print_fn: anytype, args: anytype) !void {
+    var buf: [4096]u8 = undefined;
+    var fw = std.Io.File.stdout().writerStreaming(io, &buf);
+    const w = &fw.interface;
+    try @call(.auto, print_fn, args ++ .{w});
+    try w.flush();
 }
 
 fn runMain(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterator) !void {

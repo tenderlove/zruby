@@ -19,7 +19,7 @@ const ir = @import("../frontend/ir.zig");
 /// `Function` hanging off `cfg.children`, and printing only the root shows you the
 /// `def_method` that creates it but not the body it creates — which is usually the
 /// part you opened the dump to read. Same order `vm_interp.dumpISeq` walks in, so
-/// `--ir` and `--dump-iseq` list functions alike.
+/// `--hir` and `--lir` list functions alike.
 pub fn print(cfg: *Function, w: *std.Io.Writer) !void {
     try printOne(cfg, w);
 

@@ -88,7 +88,7 @@ fn printOne(cfg: *Function, mem: std.mem.Allocator, w: *std.Io.Writer) !void {
     // header, block labels, closing brace). Each column renders as col_w + 1.
     const grid_w = cols.items.len * (col_w + 1);
     // `iN` field width; block labels and `function`/`}` sit just past it, and
-    // instruction bodies are indented a further 4 spaces (matching --ir).
+    // instruction bodies are indented a further 4 spaces (matching --hir).
     const label_indent = num_w + 1;
 
     // function %name() {
@@ -120,7 +120,7 @@ fn printOne(cfg: *Function, mem: std.mem.Allocator, w: *std.Io.Writer) !void {
             },
             .insn => |insn| {
                 // `iN` in the margin, then a 4-space indent so instruction
-                // bodies nest under their block label (matching --ir).
+                // bodies nest under their block label (matching --hir).
                 var buf: [24]u8 = undefined;
                 const s = std.fmt.bufPrint(&buf, "i{d}", .{insn.id}) catch unreachable;
                 try w.print("{s}", .{s});

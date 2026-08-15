@@ -3,7 +3,7 @@
 //! Only `AllocLoop` lives here so far, and it exists because of DCE. A test that wants
 //! the interpreter to *make garbage* needs a loop body whose allocation nothing reads —
 //! which is precisely what the HIR simplify pass deletes. `s = "filler"` inside a loop
-//! with `s` never read emits no `new_string` at all (`--ir` on such a program shows no
+//! with `s` never read emits no `new_string` at all (`--hir` on such a program shows no
 //! `sconst`), so a Ruby fixture would give you a loop that allocates nothing and a test
 //! that passes without a single collection.
 //!

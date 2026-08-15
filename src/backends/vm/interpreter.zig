@@ -1505,7 +1505,7 @@ fn symbolAt(rt: *Runtime, iseq: *RISeq, i: u16) ![]const u8 {
 /// three tests comparing the two dumps as text, which was worth having while nothing
 /// executed an ISeq — a diff naming a mangled field was the best signal available. Now
 /// `eval` runs the words, so the encoding is checked by what the program computes, and
-/// this is a debugging view (`prizm compile --dump-iseq`) rather than a test oracle.
+/// this is a debugging view (`prizm compile --lir`) rather than a test oracle.
 ///
 /// The one divergence is failure. `lir.dump` prints `<error: ...>` in place of a body
 /// and carries on, because a function that will not lower is a fact about the input

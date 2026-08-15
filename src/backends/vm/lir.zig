@@ -1027,7 +1027,7 @@ fn verify(insns: []const LirInsn) !void {
 
 /// Compile `func` and every function nested in it, and write the result as text.
 ///
-/// **This is a test oracle, not a CLI dump.** The command line has `--dump-iseq`,
+/// **This is a test oracle, not a CLI dump.** The command line has `--lir`,
 /// which prints the *encoded* form — the thing that will actually be executed — and
 /// there is no reason to offer two flags whose output is identical by construction.
 /// What survives here is the reference the identity is measured against: this reads
