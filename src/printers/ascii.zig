@@ -207,6 +207,19 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             try w.print(", {d}, ", .{i.offset});
             try printOpnd(i.value, w);
         },
+        .new_hash => |i| {
+            try printOpnd(insn, w);
+            try w.print(" = new_hash ", .{});
+            try printOpnd(i.size, w);
+        },
+        .aset => |i| {
+            try w.print("aset ", .{});
+            try printOpnd(i.recv, w);
+            try w.print(", ", .{});
+            try printOpnd(i.key, w);
+            try w.print(", ", .{});
+            try printOpnd(i.value, w);
+        },
         .phi => |i| {
             try printOpnd(insn, w);
             try w.print(" = phi", .{});

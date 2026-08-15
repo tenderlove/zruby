@@ -1,5 +1,6 @@
 const std = @import("std");
 const SymbolId = @import("symbol.zig").SymbolId;
+const ObjectHeader = @import("object.zig").ObjectHeader;
 
 /// A Ruby value packed into a single machine word (a tagged pointer).
 ///
@@ -77,6 +78,15 @@ pub const Value = enum(u64) {
 
     pub inline fn isSymbol(self: Value) bool {
         return self.raw() & TAG_MASK == SYMBOL_TAG;
+    }
+
+    pub inline fn isHash(self: Value) bool {
+        return self.isHeapObject() and self.header().bits.layout == .string;
+    }
+
+    pub inline fn header(self: Value) *ObjectHeader {
+        std.debug.assert(self.isHeapObject());
+        return self.cast(ObjectHeader);
     }
 
     pub inline fn isAbsent(self: Value) bool {

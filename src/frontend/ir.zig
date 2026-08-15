@@ -6,6 +6,7 @@ const Insn = @import("ir.zig").InstructionListNode;
 pub const InstructionList = std.DoublyLinkedList;
 
 pub const InstructionName = enum {
+    aset,
     call,
     define_method,
     define_module,
@@ -30,6 +31,7 @@ pub const InstructionName = enum {
     loadfalse,
     loadcref,
     loadblock,
+    new_hash,
     getexception,
     phi,
     tst,
@@ -75,6 +77,11 @@ pub const InputIter = struct {
 };
 
 pub const Instruction = union(InstructionName) {
+    aset: struct {
+        recv: *Insn,
+        key: *Insn,
+        value: *Insn,
+    },
     call: struct {
         recv: *Insn,
         name: []const u8,
@@ -199,6 +206,10 @@ pub const Instruction = union(InstructionName) {
 
     loadblock: struct {},
 
+    new_hash: struct {
+        size: *Insn,
+    },
+
     getexception: struct {},
 
     phi: struct {
@@ -227,6 +238,8 @@ pub const Instruction = union(InstructionName) {
             .get_cbase => |x| .{ .head = x.cref },
             .getlocal => |x| .{ .head = x.ep },
             .setlocal => |x| .{ .head = x.ep, .head2 = x.value },
+            .new_hash => |x| .{ .head = x.size },
+            .aset => |x| .{ .head = x.recv, .head2 = x.key, .head3 = x.value },
             .getparam,
             .get_ep,
             .jump,
@@ -327,8 +340,8 @@ pub const InstructionListNode = struct {
             // `getlocal` is an ordinary load and `get_ep` a pure address calc:
             // kept only if used, which is what lets an unused reload fold away.
             // `getexception` clears `errinfo`, so it is a store as much as a read.
-            .call, .define_method, .define_class, .define_module, .invokeblock, .jump, .cond, .leave, .get_constant, .set_constant, .setlocal, .getexception => true,
-            .loadi, .loadstr, .loadsym, .loadnil, .loadtrue, .loadfalse, .loadcref, .loadblock, .get_cbase, .getparam, .get_ep, .getlocal, .phi, .tst, .makeblock => false,
+            .aset, .call, .define_method, .define_class, .define_module, .invokeblock, .jump, .cond, .leave, .get_constant, .set_constant, .setlocal, .getexception => true,
+            .loadi, .loadstr, .loadsym, .loadnil, .loadtrue, .loadfalse, .loadcref, .loadblock, .get_cbase, .getparam, .get_ep, .getlocal, .phi, .tst, .makeblock, .new_hash => false,
         };
     }
 };

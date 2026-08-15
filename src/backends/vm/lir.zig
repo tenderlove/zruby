@@ -118,6 +118,8 @@ pub const LirInsn = union(enum) {
     getlocal: struct { dst: Reg, ep: Reg, offset: u16 },
     setlocal: struct { ep: Reg, offset: u16, src: Reg },
     get_exception: struct { dst: Reg },
+    new_hash: struct { dst: Reg, size: Reg },
+    aset: struct { recv: Reg, key: Reg, value: Reg },
 };
 
 /// Allocate registers for `func` and lower it to a flat LIR.
@@ -376,6 +378,11 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval, sp
                 // parameters into the entry copies.
                 .phi, .getparam => {},
 
+                .aset => |x| try out.append(mem, .{ .aset = .{
+                    .recv = try site.read(x.recv),
+                    .key = try site.read(x.key),
+                    .value = try site.read(x.value),
+                } }),
                 .loadi => |x| try out.append(mem, .{ .load_const = .{
                     .dst = site.write(insn),
                     .val = try fixnum(x.val),
@@ -389,6 +396,10 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval, sp
                 } }),
                 .loadblock => try out.append(mem, .{ .load_block = .{
                     .dst = site.write(insn),
+                } }),
+                .new_hash => |x| try out.append(mem, .{ .new_hash = .{
+                    .dst = site.write(insn),
+                    .size = try site.read(x.size),
                 } }),
                 .getexception => try out.append(mem, .{ .get_exception = .{
                     .dst = site.write(insn),
@@ -1136,6 +1147,8 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
         .getlocal => "getlocal",
         .setlocal => "setlocal",
         .get_exception => "getexc",
+        .new_hash => "new_hash",
+        .aset => "aset",
     });
 
     switch (insn) {
@@ -1265,6 +1278,18 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try writeReg(x.src, w);
         },
         .get_exception => |x| try writeReg(x.dst, w),
+        .new_hash => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", ", .{});
+            try writeReg(x.size, w);
+        },
+        .aset => |x| {
+            try writeReg(x.recv, w);
+            try w.print(", ", .{});
+            try writeReg(x.key, w);
+            try w.print(", ", .{});
+            try writeReg(x.value, w);
+        },
     }
 }
 

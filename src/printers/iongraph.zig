@@ -252,6 +252,12 @@ pub const IonGraph = struct {
                 try out.append(a, @intCast(x.ep.id));
                 try out.append(a, @intCast(x.value.id));
             },
+            .new_hash => |x| try out.append(a, @intCast(x.size.id)),
+            .aset => |x| {
+                try out.append(a, @intCast(x.recv.id));
+                try out.append(a, @intCast(x.key.id));
+                try out.append(a, @intCast(x.value.id));
+            },
             .getparam, .get_ep, .jump, .loadi, .loadstr, .loadsym, .loadnil, .loadtrue, .loadfalse, .loadcref, .loadblock, .getexception => {},
         }
     }
@@ -347,6 +353,8 @@ pub const IonGraph = struct {
             .get_ep => "get_ep",
             .getlocal => "getlocal",
             .setlocal => "setlocal",
+            .new_hash => "new_hash",
+            .aset => "aset",
             .get_constant => "getconst",
             .set_constant => "setconst",
             .get_cbase => "get_cbase",
@@ -461,6 +469,18 @@ pub const IonGraph = struct {
                 try w.print(" ", .{});
                 try writeRef(w, i.ep);
                 try w.print(", {d}, ", .{i.offset});
+                try writeRef(w, i.value);
+            },
+            .new_hash => |i| {
+                try w.print(" ", .{});
+                try writeRef(w, i.size);
+            },
+            .aset => |i| {
+                try w.print(" ", .{});
+                try writeRef(w, i.recv);
+                try w.print(", ", .{});
+                try writeRef(w, i.key);
+                try w.print(", ", .{});
                 try writeRef(w, i.value);
             },
         }

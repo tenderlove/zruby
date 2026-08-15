@@ -47,6 +47,7 @@ pub const Compiler = struct {
             c.PM_DEF_NODE => try cc.compileDefNode(scope, @ptrCast(node)),
             c.PM_ELSE_NODE => try cc.compileElseNode(scope, @ptrCast(node)),
             c.PM_FALSE_NODE => try cc.compileFalseNode(scope, @ptrCast(node)),
+            c.PM_HASH_NODE => try cc.compileHashNode(scope, @ptrCast(node)),
             c.PM_IF_NODE => try cc.compileIfNode(scope, @ptrCast(node)),
             c.PM_INTEGER_NODE => try cc.compileIntegerNode(scope, @ptrCast(node)),
             c.PM_LOCAL_VARIABLE_OPERATOR_WRITE_NODE => try cc.compileLocalVariableOperatorWriteNode(scope, @ptrCast(node)),
@@ -662,6 +663,28 @@ pub const Compiler = struct {
         if (!scope.currentBlock().isTerminated()) _ = try scope.pushLeave(last_op);
 
         return scope;
+    }
+
+    fn compileHashNode(cc: *Compiler, scope: *Scope, node: *const c.pm_hash_node_t) !*Insn {
+        const size = try scope.pushLoadi(node.elements.size);
+        const hash = try scope.pushNewHash(size);
+        if (node.elements.size > 0) {
+            const elements = node.*.elements.nodes[0..node.elements.size];
+            for (elements) |element| {
+                switch (element.*.type) {
+                    c.PM_ASSOC_NODE => {
+                        const assoc: *const c.pm_assoc_node_t = @ptrCast(element);
+                        const key = try cc.compileNode(scope, assoc.key);
+                        const value = try cc.compileNode(scope, assoc.value);
+                        try scope.pushAset(hash, key, value);
+                    },
+                    else => {
+                        return error.NotImplementedError;
+                    },
+                }
+            }
+        }
+        return hash;
     }
 
     fn compileIfNode(cc: *Compiler, scope: *Scope, node: *const c.pm_if_node_t) !*Insn {

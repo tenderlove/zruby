@@ -227,6 +227,12 @@ pub const Scope = struct {
                         x.ep = x.ep.resolve();
                         x.value = x.value.resolve();
                     },
+                    .new_hash => |*x| x.size = x.size.resolve(),
+                    .aset => |*x| {
+                        x.recv = x.recv.resolve();
+                        x.key = x.key.resolve();
+                        x.value = x.value.resolve();
+                    },
                     // No instruction-typed operands.
                     .getparam, .get_ep, .jump, .loadi, .loadstr, .loadsym, .loadnil, .loadtrue, .loadfalse, .loadcref, .loadblock, .getexception => {},
                 }
@@ -412,6 +418,14 @@ pub const Scope = struct {
         try truthy.addPredecessor(self.allocator, self.current_block);
         try falsy.addPredecessor(self.allocator, self.current_block);
         self.current_block.filled = true;
+    }
+
+    pub fn pushNewHash(self: *Scope, size: *Insn) !*Insn {
+        return try self.pushInsn(.{ .new_hash = .{ .size = size } });
+    }
+
+    pub fn pushAset(self: *Scope, obj: *Insn, key: *Insn, value: *Insn) !void {
+        _ = try self.pushInsn(.{ .aset = .{ .recv = obj, .key = key, .value = value } });
     }
 
     pub fn pushGetConstant(self: *Scope, cref: *Insn, name: []const u8) !*Insn {

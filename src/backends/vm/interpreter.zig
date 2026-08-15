@@ -73,6 +73,7 @@ const function_mod = @import("../../frontend/function.zig");
 const Function = function_mod.Function;
 const Globals = @import("../../globals.zig").Globals;
 const RString = @import("../../string.zig").RString;
+const RHash = @import("../../hash.zig").RHash;
 const RException = @import("../../exception.zig").RException;
 const ArrayBuffer = @import("../../array.zig").ArrayBuffer;
 const RISeq = @import("../../iseq.zig").RISeq;
@@ -261,6 +262,21 @@ pub const VM = struct {
         const cursor: Cursor = .{ .fp = &fp, .pc = &pc, .base = &base, .sp = &sp, .v = &v };
 
         return vm: switch (v.opAt(0)) {
+            .aset => {
+                const x: Aset = @bitCast(v.words[pc]);
+                // Setting a key can grow the table, which allocates: publish `sp`,
+                // and hold the hash and value across it (they may move) the same way
+                // `Hash#[]=` does. Void — no result register. Hashes only for now.
+                self.sp = sp;
+                const scope = self.rt.heap.scope();
+                defer scope.release();
+                const h = scope.hold(RHash, regs[x.recv]);
+                const val = scope.holdRef(regs[x.value]);
+                try h.ptr().put(self.rt, regs[x.key], val.get());
+                v.reload();
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
             .mov => {
                 const x: Mov = @bitCast(v.words[pc]);
                 regs[x.dst] = regs[x.src];
@@ -270,6 +286,17 @@ pub const VM = struct {
             .tst => {
                 const x: Mov = @bitCast(v.words[pc]);
                 regs[x.dst] = Value.fromBool(regs[x.src].isTruthy());
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
+            .new_hash => {
+                const x: NewHash = @bitCast(v.words[pc]);
+                // Allocates, so publish `sp` first and reload the cached views
+                // after. `size` is the literal's pair count, used to pre-size the table.
+                self.sp = sp;
+                const cap: usize = @intCast(regs[x.size].toInt());
+                regs[x.dst] = try self.rt.newHash(cap);
+                v.reload();
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
@@ -892,6 +919,8 @@ pub const Op = enum(u8) {
     getlocal,
     setlocal,
     get_exception,
+    new_hash,
+    aset,
     _,
 };
 
@@ -950,6 +979,8 @@ pub const GetEp = packed struct(u64) { op: Op, dst: u8, depth: u16, _pad: u32 = 
 pub const GetLocal = packed struct(u64) { op: Op, dst: u8, ep: u8, offset: u16, _pad: u24 = 0 };
 pub const SetLocal = packed struct(u64) { op: Op, ep: u8, src: u8, offset: u16, _pad: u24 = 0 };
 pub const GetException = packed struct(u64) { op: Op, dst: u8, _pad: u48 = 0 };
+pub const NewHash = packed struct(u64) { op: Op, dst: u8, size: u8, _pad: u40 = 0 };
+pub const Aset = packed struct(u64) { op: Op, recv: u8, key: u8, value: u8, _pad: u32 = 0 };
 
 pub const Encoded = union(Op) {
     mov: Mov,
@@ -981,6 +1012,8 @@ pub const Encoded = union(Op) {
     getlocal: GetLocal,
     setlocal: SetLocal,
     get_exception: GetException,
+    new_hash: NewHash,
+    aset: Aset,
 };
 
 /// The checked read, for the disassembler and for tests.
@@ -1020,6 +1053,8 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .getlocal => .{ .getlocal = @bitCast(word) },
         .setlocal => .{ .setlocal = @bitCast(word) },
         .get_exception => .{ .get_exception = @bitCast(word) },
+        .new_hash => .{ .new_hash = @bitCast(word) },
+        .aset => .{ .aset = @bitCast(word) },
         _ => error.InvalidOpcode,
     };
 }
@@ -1261,6 +1296,17 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
             .op = .get_exception,
             .dst = try p.reg(x.dst),
         }),
+        .new_hash => |x| @bitCast(NewHash{
+            .op = .new_hash,
+            .dst = try p.reg(x.dst),
+            .size = try p.reg(x.size),
+        }),
+        .aset => |x| @bitCast(Aset{
+            .op = .aset,
+            .recv = try p.reg(x.recv),
+            .key = try p.reg(x.key),
+            .value = try p.reg(x.value),
+        }),
     };
 }
 
@@ -1425,6 +1471,8 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
         .leave => |x| .{ .leave = .{ .src = x.src } },
         .get_ep => |x| .{ .get_ep = .{ .dst = x.dst, .depth = x.depth } },
         .getlocal => |x| .{ .getlocal = .{ .dst = x.dst, .ep = x.ep, .offset = x.offset } },
+        .new_hash => |x| .{ .new_hash = .{ .dst = x.dst, .size = x.size } },
+        .aset => |x| .{ .aset = .{ .recv = x.recv, .key = x.key, .value = x.value } },
         .setlocal => |x| .{ .setlocal = .{ .ep = x.ep, .offset = x.offset, .src = x.src } },
         .get_exception => |x| .{ .get_exception = .{ .dst = x.dst } },
     };
@@ -1605,6 +1653,16 @@ test "every opcode round-trips its own fields" {
         .{
             .insn = .{ .new_string = .{ .dst = 6, .val = "hi" } },
             .want = .{ .new_string = .{ .op = .new_string, .dst = 6, .lit = 0 } },
+        },
+        .{
+            // Distinct dst and size registers so a field copied from the wrong one shows.
+            .insn = .{ .new_hash = .{ .dst = 3, .size = 4 } },
+            .want = .{ .new_hash = .{ .op = .new_hash, .dst = 3, .size = 4 } },
+        },
+        .{
+            // Three distinct registers so a field read off the wrong one shows.
+            .insn = .{ .aset = .{ .recv = 2, .key = 5, .value = 7 } },
+            .want = .{ .aset = .{ .op = .aset, .recv = 2, .key = 5, .value = 7 } },
         },
         .{
             // Symbol 0, not 1: names and literals are separate pools, so `"hi"` above
@@ -1934,7 +1992,7 @@ test "decode rejects a word that is not an instruction" {
     try testing.expectError(error.InvalidOpcode, decode(0xffff_ffff_ffff_ffff));
     try testing.expectError(error.InvalidOpcode, decode(op_count));
     // And the last valid opcode is valid, so the boundary above is the right one.
-    try testing.expectEqual(Op.get_exception, @as(Op, try decode(op_count - 1)));
+    try testing.expectEqual(Op.aset, @as(Op, try decode(op_count - 1)));
 }
 
 test "one word per instruction, so a lir target is already a word index" {
