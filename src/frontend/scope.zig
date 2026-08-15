@@ -203,6 +203,10 @@ pub const Scope = struct {
                         x.recv = x.recv.resolve();
                         x.cref = x.cref.resolve();
                     },
+                    .definesmethod => |*x| {
+                        x.recv = x.recv.resolve();
+                        x.cref = x.cref.resolve();
+                    },
                     .define_class => |*x| {
                         x.cbase = x.cbase.resolve();
                         x.cref = x.cref.resolve();
@@ -293,6 +297,17 @@ pub const Scope = struct {
     pub fn pushDefineMethod(self: *Scope, recv: *Insn, name: []const u8, cref: *Insn, func: *Function, arity: u8) !*Insn {
         try self.children.append(self.allocator, func);
         return try self.pushInsn(.{ .define_method = .{
+            .recv = recv,
+            .name = name,
+            .cref = cref,
+            .func = func,
+            .arity = arity,
+        } });
+    }
+
+    pub fn pushDefinesMethod(self: *Scope, recv: *Insn, name: []const u8, cref: *Insn, func: *Function, arity: u8) !*Insn {
+        try self.children.append(self.allocator, func);
+        return try self.pushInsn(.{ .definesmethod = .{
             .recv = recv,
             .name = name,
             .cref = cref,

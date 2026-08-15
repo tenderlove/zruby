@@ -151,6 +151,14 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             try printOpnd(i.cref, w);
             try w.print(", arity={d}", .{i.arity});
         },
+        .definesmethod => |i| {
+            try printOpnd(insn, w);
+            try w.print(" = def_smethod ", .{});
+            try printOpnd(i.recv, w);
+            try w.print(", %{s}, ", .{i.name});
+            try printOpnd(i.cref, w);
+            try w.print(", arity={d}", .{i.arity});
+        },
         .define_class => |i| {
             try printOpnd(insn, w);
             try w.print(" = def_class ", .{});

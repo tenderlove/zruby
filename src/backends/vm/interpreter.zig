@@ -484,6 +484,16 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
+            .definesmethod => {
+                const x: DefS = @bitCast(v.words[pc]);
+                self.sp = sp;
+                // Defines on `recv`'s singleton class; `cref` is the method body's
+                // lexical scope. Both read before the allocating call.
+                try self.rt.defineSingletonISeqMethod(regs[x.recv], v.syms[x.sym], regs[x.cref], v.children[x.child], x.arity);
+                v.reload();
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
             .define_module => {
                 const x: DefModule = @bitCast(v.words[pc]);
                 self.sp = sp;
@@ -903,6 +913,7 @@ pub const Op = enum(u8) {
     get_cbase,
     tst,
     define_method,
+    definesmethod,
     define_module,
     define_class,
     make_block,
@@ -964,6 +975,7 @@ pub const CbaseGet = packed struct(u64) { op: Op, dst: u8, cref: u8, _pad: u40 =
 /// `sym`, here and in `Call`, indexes the ISeq's symbol pool: a method name is an id,
 /// resolved once at encode time rather than looked up per call.
 pub const Def = packed struct(u64) { op: Op, cref: u8, sym: u16, child: u16, arity: u8, _pad: u8 = 0 };
+pub const DefS = packed struct(u64) { op: Op, recv: u8, cref: u8, sym: u16, child: u16, arity: u8 };
 pub const DefModule = packed struct(u64) { op: Op, cbase: u8, cref: u8, sym: u16, child: u16, _pad: u8 = 0 };
 pub const DefClass = packed struct(u64) { op: Op, cbase: u8, cref: u8, super: u8, sym: u16, child: u16 };
 pub const MakeBlock = packed struct(u64) { op: Op, dst: u8, self: u8, cref: u8, blk: u8, child: u16, arity: u8 };
@@ -996,6 +1008,7 @@ pub const Encoded = union(Op) {
     get_cbase: CbaseGet,
     tst: Mov,
     define_method: Def,
+    definesmethod: DefS,
     define_module: DefModule,
     define_class: DefClass,
     make_block: MakeBlock,
@@ -1037,6 +1050,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .get_cbase => .{ .get_cbase = @bitCast(word) },
         .tst => .{ .tst = @bitCast(word) },
         .define_method => .{ .define_method = @bitCast(word) },
+        .definesmethod => .{ .definesmethod = @bitCast(word) },
         .define_module => .{ .define_module = @bitCast(word) },
         .define_class => .{ .define_class = @bitCast(word) },
         .make_block => .{ .make_block = @bitCast(word) },
@@ -1216,6 +1230,14 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
         }),
         .define_method => |x| @bitCast(Def{
             .op = .define_method,
+            .cref = try p.reg(x.cref),
+            .sym = try p.symbolIndex(x.name),
+            .child = try p.childIndex(x.func),
+            .arity = x.arity,
+        }),
+        .definesmethod => |x| @bitCast(DefS{
+            .op = .definesmethod,
+            .recv = try p.reg(x.recv),
             .cref = try p.reg(x.cref),
             .sym = try p.symbolIndex(x.name),
             .child = try p.childIndex(x.func),
@@ -1418,6 +1440,16 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
         .tst => |x| .{ .tst = .{ .dst = x.dst, .src = x.src } },
         .get_cbase => |x| .{ .get_cbase = .{ .dst = x.dst, .cref = x.cref } },
         .define_method => |x| .{ .define_method = .{
+            .cref = x.cref,
+            .name = try symbolAt(rt, iseq, x.sym),
+            .func = if (x.child < func.children.len)
+                func.children[x.child]
+            else
+                return error.ChildIndexOutOfRange,
+            .arity = x.arity,
+        } },
+        .definesmethod => |x| .{ .definesmethod = .{
+            .recv = x.recv,
             .cref = x.cref,
             .name = try symbolAt(rt, iseq, x.sym),
             .func = if (x.child < func.children.len)
@@ -1755,13 +1787,13 @@ test "the widest layout occupies the bits it claims to" {
     // only raw bits can see. `brif` because it is the widest: three operands and a
     // pad, so a field at the wrong offset moves a value somewhere visible here.
     //
-    //   falsy 22 ─┐    truthy 11 ─┐   cond 3 ─┐  ┌─ op .brif = 23
-    const want: u64 = 0x0000_0016_000b_0317;
+    //   falsy 22 ─┐    truthy 11 ─┐   cond 3 ─┐  ┌─ op .brif = 24
+    const want: u64 = 0x0000_0016_000b_0318;
     const word = try encodeInsn(&pools, .{
         .brif = .{ .cond = 3, .truthy = 11, .falsy = 22 },
     });
     try testing.expectEqual(want, word);
-    try testing.expectEqual(@as(u64, 23), @intFromEnum(Op.brif));
+    try testing.expectEqual(@as(u64, 24), @intFromEnum(Op.brif));
 }
 
 test "define_method encodes a child index and a pooled name" {

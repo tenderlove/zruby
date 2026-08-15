@@ -9,6 +9,7 @@ pub const InstructionName = enum {
     aset,
     call,
     define_method,
+    definesmethod,
     define_module,
     define_class,
     makeblock,
@@ -92,6 +93,14 @@ pub const Instruction = union(InstructionName) {
     },
 
     define_method: struct {
+        recv: *Insn,
+        name: []const u8,
+        cref: *Insn,
+        func: *Function,
+        arity: u8,
+    },
+
+    definesmethod: struct {
         recv: *Insn,
         name: []const u8,
         cref: *Insn,
@@ -228,6 +237,7 @@ pub const Instruction = union(InstructionName) {
             .tst => |x| .{ .head = x.in },
             .phi => |x| .{ .rest = x.params.items },
             .define_method => |x| .{ .head = x.recv, .head2 = x.cref },
+            .definesmethod => |x| .{ .head = x.recv, .head2 = x.cref },
             .define_class => |x| .{ .head = x.cbase, .head2 = x.cref, .head3 = x.superclass },
             // Same inputs as `define_class`, minus the superclass a module cannot have.
             .define_module => |x| .{ .head = x.cbase, .head2 = x.cref },
@@ -340,7 +350,7 @@ pub const InstructionListNode = struct {
             // `getlocal` is an ordinary load and `get_ep` a pure address calc:
             // kept only if used, which is what lets an unused reload fold away.
             // `getexception` clears `errinfo`, so it is a store as much as a read.
-            .aset, .call, .define_method, .define_class, .define_module, .invokeblock, .jump, .cond, .leave, .get_constant, .set_constant, .setlocal, .getexception => true,
+            .aset, .call, .define_method, .definesmethod, .define_class, .define_module, .invokeblock, .jump, .cond, .leave, .get_constant, .set_constant, .setlocal, .getexception => true,
             .loadi, .loadstr, .loadsym, .loadnil, .loadtrue, .loadfalse, .loadcref, .loadblock, .get_cbase, .getparam, .get_ep, .getlocal, .phi, .tst, .makeblock, .new_hash => false,
         };
     }

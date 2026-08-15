@@ -22,6 +22,9 @@ pub const RClass = struct {
     constants: Value = Value.absent,
     method_table: Value = Value.absent,
     alloc_func: ?runtime.AllocFn = null,
+    /// For a singleton class (metaclass), the object it is the singleton of;
+    /// `absent` for an ordinary class.
+    attached: Value = Value.absent,
 
     pub const Constant = struct { name: SymbolId, value: Value };
 
@@ -30,23 +33,30 @@ pub const RClass = struct {
     const initial_const_cap: usize = 4;
 
     pub fn init(mem: *Heap, classpath: Value, super: Value, class: Value) !Value {
-        return initWithLayout(mem, .class, classpath, super, class);
+        return initWithLayout(mem, .class, classpath, super, class, Value.absent);
     }
 
     pub fn initModule(mem: *Heap, classpath: Value, class: Value) !Value {
-        return initWithLayout(mem, .module, classpath, Value.qnil, class);
+        return initWithLayout(mem, .module, classpath, Value.qnil, class, Value.absent);
     }
 
     pub fn initIClass(mem: *Heap, module: Value, super: Value) !Value {
-        return initWithLayout(mem, .iclass, Value.absent, super, module);
+        return initWithLayout(mem, .iclass, Value.absent, super, module, Value.absent);
     }
 
-    fn initWithLayout(mem: *Heap, layout: Layout, classpath: Value, super: Value, class: Value) !Value {
+    /// A singleton class (metaclass) of `attached`: anonymous, layout `.class`,
+    /// with `super` the (already-resolved) metaclass of `attached`'s super.
+    pub fn initSingleton(mem: *Heap, super: Value, class: Value, attached: Value) !Value {
+        return initWithLayout(mem, .class, Value.qnil, super, class, attached);
+    }
+
+    fn initWithLayout(mem: *Heap, layout: Layout, classpath: Value, super: Value, class: Value, attached: Value) !Value {
         const scope = mem.scope();
         defer scope.release();
         const path = scope.holdRef(classpath);
         const sup = scope.holdRef(super);
         const meta = scope.holdRef(class);
+        const att = scope.holdRef(attached);
 
         const words = try mem.allocCell(@sizeOf(RClass));
         const cls: *RClass = @ptrCast(words.ptr);
@@ -54,6 +64,7 @@ pub const RClass = struct {
             .header = .{ .bits = .{ .layout = layout }, .class = meta.get() },
             .super = sup.get(),
             .classpath = path.get(),
+            .attached = att.get(),
         };
         return Value.fromHeapPtr(cls);
     }
@@ -163,11 +174,17 @@ pub const RClass = struct {
         return object.kindOf(rt, args[0], recv);
     }
 
+    /// `Module#name
+    fn modName(_: *Runtime, self: Value, _: []const Value) Error!Value {
+        return self.cast(RClass).classpath;
+    }
+
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineMethod(rt.cClass, "allocate", classAllocate, 0);
         try rt.defineMethod(rt.cClass, "new", classNew, -1);
         try rt.defineMethod(rt.cModule, "include", modInclude, -1);
         try rt.defineMethod(rt.cModule, "===", modEqq, 1);
+        try rt.defineMethod(rt.cModule, "name", modName, 0);
     }
 };
 

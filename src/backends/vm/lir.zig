@@ -80,6 +80,7 @@ pub const LirInsn = union(enum) {
     get_cbase: struct { dst: Reg, cref: Reg },
     tst: struct { dst: Reg, src: Reg },
     define_method: struct { cref: Reg, name: []const u8, func: *Function, arity: u8 },
+    definesmethod: struct { recv: Reg, cref: Reg, name: []const u8, func: *Function, arity: u8 },
     define_module: struct { cbase: Reg, cref: Reg, name: []const u8, func: *Function },
     define_class: struct { cbase: Reg, cref: Reg, super: Reg, name: []const u8, func: *Function },
 
@@ -439,6 +440,13 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval, sp
                     .src = try site.read(x.in),
                 } }),
                 .define_method => |x| try out.append(mem, .{ .define_method = .{
+                    .cref = try site.read(x.cref),
+                    .name = x.name,
+                    .func = x.func,
+                    .arity = x.arity,
+                } }),
+                .definesmethod => |x| try out.append(mem, .{ .definesmethod = .{
+                    .recv = try site.read(x.recv),
                     .cref = try site.read(x.cref),
                     .name = x.name,
                     .func = x.func,
@@ -1131,6 +1139,7 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
         .get_cbase => "getcbase",
         .tst => "tst",
         .define_method => "def",
+        .definesmethod => "defs",
         .define_class => "defclass",
         .define_module => "defmodule",
         .make_block => "mkblock",
@@ -1197,6 +1206,12 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try writeReg(x.src, w);
         },
         .define_method => |x| {
+            try writeReg(x.cref, w);
+            try w.print(", %{s}, arity={d}", .{ x.name, x.arity });
+        },
+        .definesmethod => |x| {
+            try writeReg(x.recv, w);
+            try w.print(", ", .{});
             try writeReg(x.cref, w);
             try w.print(", %{s}, arity={d}", .{ x.name, x.arity });
         },

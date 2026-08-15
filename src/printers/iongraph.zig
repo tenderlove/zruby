@@ -228,6 +228,10 @@ pub const IonGraph = struct {
                 try out.append(a, @intCast(d.recv.id));
                 try out.append(a, @intCast(d.cref.id));
             },
+            .definesmethod => |d| {
+                try out.append(a, @intCast(d.recv.id));
+                try out.append(a, @intCast(d.cref.id));
+            },
             .define_class => |d| {
                 try out.append(a, @intCast(d.cbase.id));
                 try out.append(a, @intCast(d.cref.id));
@@ -360,6 +364,7 @@ pub const IonGraph = struct {
             .get_cbase => "get_cbase",
             .call => "call",
             .define_method => "def_method",
+            .definesmethod => "def_smethod",
             .define_class => "def_class",
             .define_module => "def_module",
             .makeblock => "mkblock",
@@ -427,6 +432,7 @@ pub const IonGraph = struct {
             },
 
             .define_method => |i| try w.print(" %{s}", .{i.name}),
+            .definesmethod => |i| try w.print(" %{s}", .{i.name}),
             .define_class => |i| try w.print(" %{s}", .{i.name}),
             .define_module => |i| try w.print(" %{s}", .{i.name}),
             .makeblock => |i| {

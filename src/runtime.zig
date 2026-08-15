@@ -260,6 +260,36 @@ pub const Runtime = struct {
         };
     }
 
+    /// Get or lazily create `obj`'s singleton class (metaclass). CRuby model: a
+    /// class's metaclass has as its super the metaclass of the class's super,
+    /// created on the way up and bottoming out at `Class` (so `Foo.new` still
+    /// resolves and subclasses inherit class methods); any other object's
+    /// singleton has the object's own class as its super. Modules interrupting a
+    /// class's super chain are not handled yet — the chain stops at `Class`.
+    pub fn singletonClassOf(self: *Runtime, obj_in: Value) !Value {
+        const scope = self.heap.scope();
+        defer scope.release();
+        const obj = scope.holdRef(obj_in);
+
+        // Already has one? Its class is a singleton whose `attached` is itself.
+        const cur = self.classOf(obj.get());
+        if (cur.isHeapObject() and cur.cast(RClass).attached == obj.get()) return cur;
+
+        var super_meta: Value = self.cClass;
+        if (object.isClass(obj.get()) or object.isModule(obj.get())) {
+            const s = obj.get().cast(RClass).super;
+            if (object.isClass(s)) super_meta = try self.singletonClassOf(s);
+        } else {
+            super_meta = cur;
+        }
+
+        const sm = scope.holdRef(super_meta);
+        const meta = try RClass.initSingleton(&self.heap, sm.get(), self.cClass, obj.get());
+        // The allocation above may have moved `obj`; re-read before writing it.
+        obj.get().cast(ObjectHeader).setClass(&self.heap, meta);
+        return meta;
+    }
+
     pub fn defineClassUnder(self: *Runtime, outer: Value, name: []const u8, super: Value) !Value {
         const n = try self.symbols.intern(self.mem, name);
 
@@ -429,6 +459,20 @@ pub const Runtime = struct {
         try self.methodTableSet(cls.get(), id, m.get());
     }
 
+    pub fn defineSingletonISeqMethod(self: *Runtime, recv: Value, id: SymbolId, cref: Value, iseq: Value, arity: i32) !void {
+        const scope = self.heap.scope();
+        defer scope.release();
+        const rec = scope.holdRef(recv);
+        const cr = scope.holdRef(cref);
+        const seq = scope.holdRef(iseq);
+        // An enum value, immune to the relocations `singletonClassOf` can cause.
+        const visibility = cref.cast(RCRef).visibility;
+
+        const meta = scope.holdRef(try self.singletonClassOf(rec.get()));
+        const m = scope.holdRef(try RMethod.initISeq(&self.heap, seq.get(), cr.get(), arity, visibility));
+        try self.methodTableSet(meta.get(), id, m.get());
+    }
+
     pub fn defineModuleISeq(self: *Runtime, cbase: Value, id: SymbolId, outer_cref: Value, iseq: Value) !Value {
         const scope = self.heap.scope();
         defer scope.release();
@@ -505,6 +549,9 @@ pub const Runtime = struct {
             try self.constSet(base.get(), id, created.get());
             break :create created;
         };
+
+        // Give the class its metaclass now.
+        _ = try self.singletonClassOf(cls.get());
 
         const cref = scope.holdRef(try RCRef.init(&self.heap, cls.get(), outer.get(), .public));
         return try RMethod.initISeq(&self.heap, seq.get(), cref.get(), 0, .public);

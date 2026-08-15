@@ -346,6 +346,7 @@ pub fn forEachReference(
             if (cls.constants.isHeapObject()) visit(ctx, &cls.constants);
             // The method table keeps its methods (and, later, their bytecode) alive.
             if (cls.method_table.isHeapObject()) visit(ctx, &cls.method_table);
+            if (cls.attached.isHeapObject()) visit(ctx, &cls.attached);
         },
         // Each entry's value is a reference; the names are `SymbolId`s, not objects.
         // `class.zig` owns the entry layout and walks it.

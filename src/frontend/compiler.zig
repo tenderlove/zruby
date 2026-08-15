@@ -377,7 +377,11 @@ pub const Compiler = struct {
         const requireds: usize = if (node.*.parameters) |params| params.*.requireds.size else 0;
         if (requireds > std.math.maxInt(u8)) return error.NotImplementedError;
 
-        _ = try scope.pushDefineMethod(recv_op, method_name, cref, method_cfg, @intCast(requireds));
+        if (node.*.receiver != null) {
+            _ = try scope.pushDefinesMethod(recv_op, method_name, cref, method_cfg, @intCast(requireds));
+        } else {
+            _ = try scope.pushDefineMethod(recv_op, method_name, cref, method_cfg, @intCast(requireds));
+        }
 
         // FIXME: We need to return a symbol here
         return try scope.pushLoadNil();
