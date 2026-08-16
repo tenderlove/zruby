@@ -58,6 +58,22 @@ pub const AbstractHeap = struct {
     }
 };
 
+pub const TrackedHeap = enum {
+    locals,
+    constant,
+    heap,
+
+    pub const count = @typeInfo(TrackedHeap).@"enum".field_names.len;
+
+    pub fn asHeap(self: TrackedHeap) AbstractHeap {
+        return switch (self) {
+            .locals => .Locals,
+            .constant => .Constant,
+            .heap => .Heap,
+        };
+    }
+};
+
 pub const Effect = struct {
     read: AbstractHeap,
     write: AbstractHeap,

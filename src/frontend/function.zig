@@ -6,6 +6,7 @@ const Compiler = @import("compiler.zig").Compiler;
 const Scope = @import("scope.zig").Scope;
 const Globals = @import("../globals.zig").Globals;
 const BasicBlock = @import("basic_block.zig").BasicBlock;
+const memory_ssa = @import("memory_ssa.zig");
 const BitMap = std.DynamicBitSetUnmanaged;
 
 pub const Interval = struct {
@@ -152,6 +153,12 @@ pub const Function = struct {
     children: []const *Function,
     insn_count: u64,
     env_size: u16,
+    memory_table: std.AutoHashMapUnmanaged(*Insn, *memory_ssa.MemoryAccess) = .empty,
+
+    pub fn getMemoryAccess(self: *const Function, insn: *Insn) ?*memory_ssa.MemoryAccess {
+        const acc = self.memory_table.get(insn) orelse return null;
+        return acc.resolve();
+    }
 
     pub fn build(mem: std.mem.Allocator, scope: *Scope) !*Function {
         return try scope.cfg(mem);
@@ -404,6 +411,7 @@ pub const Function = struct {
         head: *BasicBlock,
         children: []const *Function,
         env_size: u16,
+        memory_table: std.AutoHashMapUnmanaged(*Insn, *memory_ssa.MemoryAccess),
     ) !*Function {
         const cfg = try mem.create(Function);
 
@@ -418,6 +426,7 @@ pub const Function = struct {
             .insn_count = try numberInsns(rpo),
             .children = children,
             .env_size = env_size,
+            .memory_table = memory_table,
         };
 
         return cfg;
@@ -811,6 +820,7 @@ pub const Function = struct {
             blk.deinit(self.mem);
         }
         self.mem.free(self.blocks);
+        self.memory_table.deinit(self.mem);
         self.arena.deinit();
         self.mem.destroy(self);
     }
