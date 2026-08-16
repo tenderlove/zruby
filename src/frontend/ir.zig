@@ -2,6 +2,8 @@ const std = @import("std");
 const Function = @import("function.zig").Function;
 const BasicBlock = @import("basic_block.zig").BasicBlock;
 const Insn = @import("ir.zig").InstructionListNode;
+const effect = @import("effect.zig");
+pub const Effect = effect.Effect;
 
 pub const InstructionList = std.DoublyLinkedList;
 
@@ -266,6 +268,56 @@ pub const Instruction = union(InstructionName) {
         };
     }
 
+    pub fn effectsOf(self: Instruction) Effect {
+        return switch (self) {
+            // Pure: no reads or writes of any heap.
+            .loadi,
+            .loadsym,
+            .loadnil,
+            .loadtrue,
+            .loadfalse,
+            .loadcref,
+            .loadblock,
+            .getparam,
+            .get_ep,
+            .phi,
+            .tst,
+            => .Empty,
+
+            // Fresh allocations: `Allocator` only, so an unused one is dead.
+            .loadstr, .makeblock, .new_hash => Effect.writeOnly(.Allocator),
+
+            // Env frame slots.
+            .getlocal => Effect.readOnly(.Locals),
+            .setlocal => Effect.writeOnly(.Locals),
+
+            // Constant table. `get_constant` can raise NameError, so it writes
+            // `Control` (which is what keeps it critical); `get_cbase` cannot.
+            .get_constant => Effect.readWrite(.Constant, .Control),
+            .set_constant => Effect.writeOnly(.Constant),
+            .get_cbase => Effect.readOnly(.Constant),
+
+            // Object heap. `aset` on a literal is a direct store (no user
+            // dispatch), so it stays out of `Any`.
+            .aset => Effect.promote(.Heap),
+
+            // Reads and clears `errinfo`
+            .getexception => Effect.promote(.Control),
+
+            // Terminators write `Control`
+            .jump, .cond, .leave => Effect.writeOnly(.Control),
+
+            // Arbitrary user code: assume it touches everything.
+            .call,
+            .invokeblock,
+            .define_method,
+            .definesmethod,
+            .define_class,
+            .define_module,
+            => .Any,
+        };
+    }
+
     pub fn isJump(self: Instruction) bool {
         return switch (self) {
             .jump, .cond => true,
@@ -344,15 +396,7 @@ pub const InstructionListNode = struct {
     }
 
     pub fn isCritical(self: InstructionListNode) bool {
-        return switch (self.data) {
-            // `setlocal` writes a slot the block (or a later reload) reads, so it
-            // must survive DCE even when its stored value looks otherwise dead.
-            // `getlocal` is an ordinary load and `get_ep` a pure address calc:
-            // kept only if used, which is what lets an unused reload fold away.
-            // `getexception` clears `errinfo`, so it is a store as much as a read.
-            .aset, .call, .define_method, .definesmethod, .define_class, .define_module, .invokeblock, .jump, .cond, .leave, .get_constant, .set_constant, .setlocal, .getexception => true,
-            .loadi, .loadstr, .loadsym, .loadnil, .loadtrue, .loadfalse, .loadcref, .loadblock, .get_cbase, .getparam, .get_ep, .getlocal, .phi, .tst, .makeblock, .new_hash => false,
-        };
+        return self.data.effectsOf().writesObservable();
     }
 };
 
