@@ -392,10 +392,15 @@ pub const Function = struct {
         return changed;
     }
 
-    fn simplify(mem: std.mem.Allocator, head: *BasicBlock) ![]const *BasicBlock {
+    fn simplify(mem: std.mem.Allocator, head: *BasicBlock, memory_table: *const memory_ssa.Table) ![]const *BasicBlock {
         while (true) {
             const rpo = try reversePostOrder(mem, head);
-            if (!try cleanPass(mem, rpo)) {
+
+            const forwarded = memory_ssa.eliminateRedundantLoads(rpo, memory_table);
+            if (forwarded > 0) Scope.resolveAllOperands(rpo);
+
+            const changed = try cleanPass(mem, rpo);
+            if (!changed and forwarded == 0) {
                 for (rpo, 0..) |b, i| b.name = i;
                 return rpo;
             } else {
@@ -415,7 +420,7 @@ pub const Function = struct {
     ) !*Function {
         const cfg = try mem.create(Function);
 
-        const rpo = try simplify(mem, head);
+        const rpo = try simplify(mem, head, &memory_table);
 
         cfg.* = Function{
             .mem = mem,

@@ -6,6 +6,10 @@ const Function = @import("function.zig").Function;
 const effect = @import("effect.zig");
 const AbstractHeap = effect.AbstractHeap;
 
+/// Maps an instruction to the memory access it produces. Owned by the `Scope`
+/// during construction, then handed to the `Function`.
+pub const Table = std.AutoHashMapUnmanaged(*Insn, *MemoryAccess);
+
 pub const MemoryAccessKind = enum {
     /// Root memory state at function entry
     live_on_entry,
@@ -64,20 +68,23 @@ pub const MemoryAccess = struct {
     }
 };
 
-/// Forwarding pass that eliminates redundant `getlocal` instructions
-/// when an earlier `setlocal` or `getlocal` loaded the same slot in the same
-/// memory state.
-pub fn eliminateRedundantLoads(func: *Function) usize {
+/// Forwarding pass that eliminates redundant `getlocal` instructions when an
+/// earlier `setlocal` or `getlocal` loaded the same slot in the same memory
+/// state. It only rewires `insn.alias`; the caller is responsible for
+/// re-resolving operands (`Scope.resolveAllOperands`) and sweeping the now-dead
+/// loads (DCE). Returns the number of loads forwarded.
+pub fn eliminateRedundantLoads(blocks: []const *BasicBlock, memory_table: *const Table) usize {
     var eliminated_count: usize = 0;
 
-    for (func.blocks) |bb| {
+    for (blocks) |bb| {
         var it = bb.instructionIter(.{ .direction = .forward });
         while (it.next()) |insn| {
             if (insn.alias != null) continue;
 
             switch (insn.data) {
                 .getlocal => |get| {
-                    const access = func.getMemoryAccess(insn) orelse continue;
+                    const raw = memory_table.get(insn) orelse continue;
+                    const access = raw.resolve();
                     const reaching_def = (access.incoming orelse continue).resolve();
 
                     if (reaching_def.insn) |def_insn| {
@@ -139,7 +146,7 @@ test "Scope: basic local variable store-load memory tracking" {
     try std.testing.expect(def_access.insn.?.data == .setlocal);
 }
 
-test "eliminateRedundantLoads: forwards store value to load without pass rebuild" {
+test "eliminateRedundantLoads: the pipeline forwards a store value to a later load" {
     const alloc = std.testing.allocator;
     const Scope = @import("scope.zig").Scope;
 
@@ -151,11 +158,11 @@ test "eliminateRedundantLoads: forwards store value to load without pass rebuild
     _ = try scope.pushLeave(read);
     try scope.sealBlock(scope.currentBlock());
 
+    // `cfg` runs the simplify pipeline, which forwards the redundant load to the
+    // stored value and then DCE-sweeps it — no explicit pass call needed.
     const f = try scope.cfg(alloc);
     defer f.deinit();
 
-    const count = eliminateRedundantLoads(f);
-    try std.testing.expectEqual(@as(usize, 1), count);
     try std.testing.expectEqual(val.resolve(), read.resolve());
 }
 
@@ -267,10 +274,9 @@ test "Scope: a call clobbers the env chain so loads do not forward across it" {
     const f = try scope.cfg(alloc);
     defer f.deinit();
 
-    // The load's reaching def is the call, not the setlocal, so it must not be
-    // forwarded.
-    const count = eliminateRedundantLoads(f);
-    try std.testing.expectEqual(@as(usize, 0), count);
+    // The load's reaching def is the call, not the setlocal, so the pipeline must
+    // NOT forward it: the getlocal survives unaliased.
+    try std.testing.expectEqual(read, read.resolve());
 
     const read_access = f.getMemoryAccess(read).?;
     const reaching = read_access.incoming.?.resolve();
