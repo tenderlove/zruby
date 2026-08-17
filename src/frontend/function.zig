@@ -7,6 +7,7 @@ const Scope = @import("scope.zig").Scope;
 const Globals = @import("../globals.zig").Globals;
 const BasicBlock = @import("basic_block.zig").BasicBlock;
 const memory_ssa = @import("memory_ssa.zig");
+const heap_ssa = @import("heap_ssa.zig");
 const BitMap = std.DynamicBitSetUnmanaged;
 
 pub const Interval = struct {
@@ -399,8 +400,10 @@ pub const Function = struct {
             const forwarded = memory_ssa.eliminateRedundantLoads(rpo, memory_table);
             if (forwarded > 0) Scope.resolveAllOperands(rpo);
 
+            const stores_removed = try heap_ssa.eliminateDeadStores(mem, rpo);
+
             const changed = try cleanPass(mem, rpo);
-            if (!changed and forwarded == 0) {
+            if (!changed and forwarded == 0 and stores_removed == 0) {
                 for (rpo, 0..) |b, i| b.name = i;
                 return rpo;
             } else {

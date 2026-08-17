@@ -391,6 +391,7 @@ test {
     _ = @import("backends/vm/interpreter.zig");
     _ = @import("builtins.zig");
     _ = @import("frontend/memory_ssa.zig");
+    _ = @import("frontend/heap_ssa.zig");
     // The Zig collector's own tests assert reclamation against its sweep list and
     // cell count, neither of which MMTk has. `gc.zig` selects the backend, so under
     // `-Dgc=mmtk` the dummy collector is never referenced; this line pulls its tests
