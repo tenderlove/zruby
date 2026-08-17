@@ -483,34 +483,34 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         }
 
         /// `Hash#default`: what a miss answers with.
-        fn hashDefault(_: *Runtime, recv: Value, _: []const Value) Error!Value {
+        fn hashDefault(_: *Runtime, recv: Value) Error!Value {
             return recv.cast(Self).ifnone;
         }
 
         /// `Hash#size`.
-        fn hashSize(_: *Runtime, recv: Value, _: []const Value) Error!Value {
+        fn hashSize(_: *Runtime, recv: Value) Error!Value {
             return Value.fromInt(@intCast(recv.cast(Self).size()));
         }
 
         /// `Hash#[]`: the value for `key`, or the default on a miss.
-        fn hashAref(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        fn hashAref(rt: *Runtime, recv: Value, key: Value) Error!Value {
             const scope = rt.heap.scope();
             defer scope.release();
             const h = scope.hold(Self, recv);
 
             // `get` dispatches `hash`/`eql?`, so `recv` may have moved by the time the
             // default is needed — read `ifnone` off the handle, not off `recv`.
-            return (try h.ptr().get(rt, args[0])) orelse h.ptr().ifnone;
+            return (try h.ptr().get(rt, key)) orelse h.ptr().ifnone;
         }
 
         /// `Hash#[]=`, answering with the stored value the way Ruby's assignment does.
-        fn hashAset(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        fn hashAset(rt: *Runtime, recv: Value, key: Value, value: Value) Error!Value {
             const scope = rt.heap.scope();
             defer scope.release();
             const h = scope.hold(Self, recv);
-            const v = scope.holdRef(args[1]);
+            const v = scope.holdRef(value);
 
-            try h.ptr().put(rt, args[0], v.get());
+            try h.ptr().put(rt, key, v.get());
             return v.get();
         }
 
@@ -520,11 +520,11 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             // `RHash` only — the generic also backs classless tables like `SymbolIdHash`.
             comptime std.debug.assert(Self == RHash);
             try rt.defineAllocFunc(rt.cHash, hashAlloc);
-            try rt.defineMethod(rt.cHash, "initialize", hashInitialize, -1);
-            try rt.defineMethod(rt.cHash, "default", hashDefault, 0);
-            try rt.defineMethod(rt.cHash, "size", hashSize, 0);
-            try rt.defineMethod(rt.cHash, "[]", hashAref, 1);
-            try rt.defineMethod(rt.cHash, "[]=", hashAset, 2);
+            try rt.defineMethod(rt.cHash, "initialize", hashInitialize);
+            try rt.defineMethod(rt.cHash, "default", hashDefault);
+            try rt.defineMethod(rt.cHash, "size", hashSize);
+            try rt.defineMethod(rt.cHash, "[]", hashAref);
+            try rt.defineMethod(rt.cHash, "[]=", hashAset);
         }
 
         // --- typed access over the monomorphic store ---

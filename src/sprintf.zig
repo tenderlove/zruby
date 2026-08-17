@@ -19,8 +19,8 @@ const Flags = struct {
 const Out = std.ArrayList(u8);
 
 pub fn initialize(rt: *Runtime) !void {
-    try rt.defineMethod(rt.mKernel, "sprintf", kernelSprintf, -1);
-    try rt.defineMethod(rt.mKernel, "format", kernelSprintf, -1);
+    try rt.defineMethod(rt.mKernel, "sprintf", kernelSprintf);
+    try rt.defineMethod(rt.mKernel, "format", kernelSprintf);
 }
 
 fn kernelSprintf(rt: *Runtime, _: Value, args: []const Value) Error!Value {

@@ -11,34 +11,66 @@ const Error = runtime.Error;
 
 pub const RString = struct {
     header: ObjectHeader,
+    capa: usize,
     len: usize,
 
     fn stringAlloc(rt: *Runtime, class: Value) Error!Value {
         return RString.init(&rt.heap, "", class);
     }
 
-    fn strHash(_: *Runtime, recv: Value, _: []const Value) Error!Value {
+    fn strHash(_: *Runtime, recv: Value) Error!Value {
         return object.hashToFixnum(object.stringHash(recv.cast(RString).slice()));
     }
 
     /// `String#eql?`, and `String#==`
-    fn strEql(_: *Runtime, recv: Value, args: []const Value) Error!Value {
-        if (!object.isString(args[0])) return Value.qfalse;
+    fn strEql(_: *Runtime, recv: Value, other: Value) Error!Value {
+        if (!object.isString(other)) return Value.qfalse;
         const l = recv.cast(RString).slice();
-        const r = args[0].cast(RString).slice();
+        const r = other.cast(RString).slice();
         return if (std.mem.eql(u8, l, r)) Value.qtrue else Value.qfalse;
+    }
+
+    /// `String#+` — a new string with `other`'s bytes appended. The operand must
+    /// be a String.
+    fn strPlus(rt: *Runtime, recv: Value, other: Value) Error!Value {
+        if (!object.isString(other)) {
+            return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(other)});
+        }
+
+        const scope = rt.heap.scope();
+        defer scope.release();
+        // Held across the allocation below: `initSizedBuffer` can trigger a
+        // compacting collection that relocates the operands, which would dangle
+        // any byte pointer taken beforehand. Same reason `initFrom` holds `src`.
+        const lhs = scope.hold(RString, recv);
+        const rhs = scope.hold(RString, other);
+
+        const total = lhs.ptr().len + rhs.ptr().len;
+        const str = try RString.initSizedBuffer(&rt.heap, total, rt.cString);
+
+        // Derive the slices only now, from the (possibly-moved) handles. Nothing
+        // allocates after this, so `str` itself needs no handle.
+        const l = lhs.ptr().slice();
+        const r = rhs.ptr().slice();
+        const dst: [*]u8 = @ptrFromInt(str.raw() + @sizeOf(RString));
+        @memcpy(dst[0..l.len], l);
+        @memcpy(dst[l.len..][0..r.len], r);
+        str.cast(RString).len = total;
+
+        return str;
     }
 
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineAllocFunc(rt.cString, stringAlloc);
-        try rt.defineMethod(rt.cString, "hash", strHash, 0);
-        try rt.defineMethod(rt.cString, "eql?", strEql, 1);
-        try rt.defineMethod(rt.cString, "==", strEql, 1);
-        try rt.defineMethod(rt.cString, "%", strFormat, 1);
+        try rt.defineMethod(rt.cString, "hash", strHash);
+        try rt.defineMethod(rt.cString, "eql?", strEql);
+        try rt.defineMethod(rt.cString, "==", strEql);
+        try rt.defineMethod(rt.cString, "%", strFormat);
+        try rt.defineMethod(rt.cString, "+", strPlus);
     }
 
-    fn strFormat(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
-        return @import("sprintf.zig").format(rt, recv.cast(RString).slice(), args[0..1]);
+    fn strFormat(rt: *Runtime, recv: Value, arg: Value) Error!Value {
+        return @import("sprintf.zig").format(rt, recv.cast(RString).slice(), &.{arg});
     }
 
     pub fn init(mem: *Heap, bytes: []const u8, class: Value) !Value {
@@ -52,9 +84,26 @@ pub const RString = struct {
         obj.* = .{
             .header = .{ .bits = .{ .layout = .string, .payload = .{ .string = .{ .encoding = @intFromEnum(encoding.Index.utf_8) } } }, .class = cls.get() },
             .len = bytes.len,
+            .capa = bytes.len,
         };
         const dst: [*]u8 = @ptrFromInt(@intFromPtr(obj) + @sizeOf(RString));
         @memcpy(dst[0..bytes.len], bytes);
+        return Value.fromHeapPtr(obj);
+    }
+
+    pub fn initSizedBuffer(mem: *Heap, size: usize, class: Value) !Value {
+        const scope = mem.scope();
+        defer scope.release();
+        const cls = scope.holdRef(class);
+
+        // One cell holds the whole string: header + inline chars.
+        const words = try mem.allocCell(RString.cellSize(size));
+        const obj: *RString = @ptrCast(words.ptr);
+        obj.* = .{
+            .header = .{ .bits = .{ .layout = .string, .payload = .{ .string = .{ .encoding = @intFromEnum(encoding.Index.utf_8) } } }, .class = cls.get() },
+            .len = 0,
+            .capa = size,
+        };
         return Value.fromHeapPtr(obj);
     }
 
@@ -77,6 +126,7 @@ pub const RString = struct {
         obj.* = .{
             .header = .{ .bits = .{ .layout = .string, .payload = .{ .string = .{ .encoding = @intFromEnum(enc) } } }, .class = cls.get() },
             .len = len,
+            .capa = len,
         };
         const dst: [*]u8 = @ptrFromInt(@intFromPtr(obj) + @sizeOf(RString));
         @memcpy(dst[0..len], from.ptr().slice());

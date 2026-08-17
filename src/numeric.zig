@@ -9,45 +9,47 @@ pub const RNumeric = struct {
     /// Register the built-in `Integer` and `Float` methods. Called from
     /// `Runtime.bootstrap` once those classes exist.
     pub fn initialize(rt: *Runtime) !void {
-        try rt.defineMethod(rt.cInteger, "+", intPlus, 1);
-        try rt.defineMethod(rt.cInteger, "-", intMinus, 1);
-        try rt.defineMethod(rt.cInteger, "*", intMul, 1);
-        try rt.defineMethod(rt.cInteger, "/", intDiv, 1);
-        try rt.defineMethod(rt.cInteger, "<", intLt, 1);
-        try rt.defineMethod(rt.cInteger, ">", intGt, 1);
+        try rt.defineMethod(rt.cInteger, "+", intPlus);
+        try rt.defineMethod(rt.cInteger, "-", intMinus);
+        try rt.defineMethod(rt.cInteger, "*", intMul);
+        try rt.defineMethod(rt.cInteger, "/", intDiv);
+        try rt.defineMethod(rt.cInteger, "<", intLt);
+        try rt.defineMethod(rt.cInteger, ">", intGt);
 
-        try rt.defineMethod(rt.cFloat, "+", floatPlus, 1);
-        try rt.defineMethod(rt.cFloat, "-", floatMinus, 1);
-        try rt.defineMethod(rt.cFloat, "*", floatMul, 1);
-        try rt.defineMethod(rt.cFloat, "/", floatDiv, 1);
-        try rt.defineMethod(rt.cFloat, "<", floatLt, 1);
-        try rt.defineMethod(rt.cFloat, ">", floatGt, 1);
-        try rt.defineMethod(rt.cFloat, "to_s", floatToS, 0);
+        try rt.defineMethod(rt.cFloat, "+", floatPlus);
+        try rt.defineMethod(rt.cFloat, "-", floatMinus);
+        try rt.defineMethod(rt.cFloat, "*", floatMul);
+        try rt.defineMethod(rt.cFloat, "/", floatDiv);
+        try rt.defineMethod(rt.cFloat, "<", floatLt);
+        try rt.defineMethod(rt.cFloat, ">", floatGt);
+        try rt.defineMethod(rt.cFloat, "to_s", floatToS);
     }
 
-    fn intPlus(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
-        const a = args[0];
+    // ---- Integer ----
+    //
+    // The receiver is always a Fixnum (dispatch guarantees it). A Fixnum argument
+    // stays on the integer path; a Float argument promotes the whole operation to
+    // Float, the way `Integer#coerce` does in Ruby.
+
+    fn intPlus(rt: *Runtime, recv: Value, a: Value) Error!Value {
         if (a.isFixnum()) return boxInt(@as(i128, recv.toInt()) + a.toInt());
         if (a.isFlonum()) return newFloat(intToF64(recv) + a.flonumToDouble());
         return coerceError(rt, a, "Integer");
     }
 
-    fn intMinus(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
-        const a = args[0];
+    fn intMinus(rt: *Runtime, recv: Value, a: Value) Error!Value {
         if (a.isFixnum()) return boxInt(@as(i128, recv.toInt()) - a.toInt());
         if (a.isFlonum()) return newFloat(intToF64(recv) - a.flonumToDouble());
         return coerceError(rt, a, "Integer");
     }
 
-    fn intMul(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
-        const a = args[0];
+    fn intMul(rt: *Runtime, recv: Value, a: Value) Error!Value {
         if (a.isFixnum()) return boxInt(@as(i128, recv.toInt()) * a.toInt());
         if (a.isFlonum()) return newFloat(intToF64(recv) * a.flonumToDouble());
         return coerceError(rt, a, "Integer");
     }
 
-    fn intDiv(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
-        const a = args[0];
+    fn intDiv(rt: *Runtime, recv: Value, a: Value) Error!Value {
         if (a.isFlonum()) return newFloat(intToF64(recv) / a.flonumToDouble());
         if (a.isFixnum()) {
             const b = a.toInt();
@@ -58,15 +60,13 @@ pub const RNumeric = struct {
         return coerceError(rt, a, "Integer");
     }
 
-    fn intLt(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
-        const a = args[0];
+    fn intLt(rt: *Runtime, recv: Value, a: Value) Error!Value {
         if (a.isFixnum()) return Value.fromBool(recv.toInt() < a.toInt());
         if (a.isFlonum()) return Value.fromBool(intToF64(recv) < a.flonumToDouble());
         return coerceError(rt, a, "Integer");
     }
 
-    fn intGt(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
-        const a = args[0];
+    fn intGt(rt: *Runtime, recv: Value, a: Value) Error!Value {
         if (a.isFixnum()) return Value.fromBool(recv.toInt() > a.toInt());
         if (a.isFlonum()) return Value.fromBool(intToF64(recv) > a.flonumToDouble());
         return coerceError(rt, a, "Integer");
@@ -77,31 +77,31 @@ pub const RNumeric = struct {
     // The receiver is always a Float; any numeric argument (Fixnum or Float) is
     // taken as a double, and the result is a Float.
 
-    fn floatPlus(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
-        return newFloat(recv.flonumToDouble() + (try argToF64(rt, args[0])));
+    fn floatPlus(rt: *Runtime, recv: Value, a: Value) Error!Value {
+        return newFloat(recv.flonumToDouble() + (try argToF64(rt, a)));
     }
 
-    fn floatMinus(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
-        return newFloat(recv.flonumToDouble() - (try argToF64(rt, args[0])));
+    fn floatMinus(rt: *Runtime, recv: Value, a: Value) Error!Value {
+        return newFloat(recv.flonumToDouble() - (try argToF64(rt, a)));
     }
 
-    fn floatMul(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
-        return newFloat(recv.flonumToDouble() * (try argToF64(rt, args[0])));
+    fn floatMul(rt: *Runtime, recv: Value, a: Value) Error!Value {
+        return newFloat(recv.flonumToDouble() * (try argToF64(rt, a)));
     }
 
-    fn floatDiv(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
-        return newFloat(recv.flonumToDouble() / (try argToF64(rt, args[0])));
+    fn floatDiv(rt: *Runtime, recv: Value, a: Value) Error!Value {
+        return newFloat(recv.flonumToDouble() / (try argToF64(rt, a)));
     }
 
-    fn floatLt(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
-        return Value.fromBool(recv.flonumToDouble() < (try argToF64(rt, args[0])));
+    fn floatLt(rt: *Runtime, recv: Value, a: Value) Error!Value {
+        return Value.fromBool(recv.flonumToDouble() < (try argToF64(rt, a)));
     }
 
-    fn floatGt(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
-        return Value.fromBool(recv.flonumToDouble() > (try argToF64(rt, args[0])));
+    fn floatGt(rt: *Runtime, recv: Value, a: Value) Error!Value {
+        return Value.fromBool(recv.flonumToDouble() > (try argToF64(rt, a)));
     }
 
-    fn floatToS(rt: *Runtime, recv: Value, _: []const Value) Error!Value {
+    fn floatToS(rt: *Runtime, recv: Value) Error!Value {
         // Ruby's Float#to_s is the shortest round-tripping decimal, always with a
         // decimal point (`1.0`, not `1`). `newString` copies, so the stack buffer
         // is fine to hand it.

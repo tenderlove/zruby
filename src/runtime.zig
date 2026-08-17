@@ -37,6 +37,37 @@ pub const Error = error{
 /// excludes the receiver. Stored type-erased in an `RMethod`; `dispatch` casts back.
 pub const NativeFn = *const fn (*Runtime, Value, []const Value) Error!Value;
 
+/// Compile-time bridge from a natural-signature method to the uniform `NativeFn`.
+/// Returns the wrapped function pointer and the arity inferred from the signature
+/// (`-1` when the method takes the raw `[]const Value`, otherwise one per `Value`
+/// parameter after the receiver). The interpreter arity-checks before dispatch, so
+/// the fixed-arity wrapper can index `args` without bounds worries.
+fn nativeWrap(comptime f: anytype) struct { func: NativeFn, arity: i32 } {
+    const Fn = @TypeOf(f);
+    const params = @typeInfo(Fn).@"fn".param_types;
+
+    if (params.len == 3 and params[2].? == []const Value) {
+        const W = struct {
+            fn call(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+                return f(rt, recv, args);
+            }
+        };
+        return .{ .func = &W.call, .arity = -1 };
+    }
+
+    const n = params.len - 2;
+    const W = struct {
+        fn call(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+            var tuple: std.meta.ArgsTuple(Fn) = undefined;
+            tuple[0] = rt;
+            tuple[1] = recv;
+            inline for (0..n) |i| tuple[i + 2] = args[i];
+            return @call(.auto, f, tuple);
+        }
+    };
+    return .{ .func = &W.call, .arity = @intCast(n) };
+}
+
 pub const AllocFn = *const fn (*Runtime, Value) Error!Value;
 
 pub const Runtime = struct {
@@ -424,7 +455,18 @@ pub const Runtime = struct {
         try self.constSet(cref.cast(RCRef).crefClass(), id, val);
     }
 
-    pub fn defineMethod(self: *Runtime, class: Value, name: []const u8, func: NativeFn, arity: i32) !void {
+    /// Register a native method written with a *natural* Zig signature:
+    /// `fn(*Runtime, recv)`, `fn(*Runtime, recv, a)`, `fn(*Runtime, recv, a, b)`,
+    /// … each extra parameter a `Value`; or `fn(*Runtime, recv, []const Value)`
+    /// for a variadic method. The arity is inferred and a wrapper with the
+    /// uniform `NativeFn` shape is generated at comptime, so method bodies read
+    /// their arguments by name instead of indexing an `args` slice.
+    pub fn defineMethod(self: *Runtime, class: Value, name: []const u8, comptime f: anytype) !void {
+        const w = comptime nativeWrap(f);
+        return self.defineMethodRaw(class, name, w.func, w.arity);
+    }
+
+    fn defineMethodRaw(self: *Runtime, class: Value, name: []const u8, func: NativeFn, arity: i32) !void {
         const id = try self.intern(name);
 
         const scope = self.heap.scope();
@@ -858,7 +900,7 @@ test "modules are tagged distinctly from classes" {
     try testing.expectEqual(mod.get(), try rt.defineModule("Foo"));
 }
 
-fn answer42(_: *Runtime, _: Value, _: []const Value) Error!Value {
+fn answer42(_: *Runtime, _: Value) Error!Value {
     return Value.fromInt(42);
 }
 
@@ -868,7 +910,7 @@ test "method dispatch: definition, inheritance, and miss" {
     defer rt.deinit();
 
     // Defined on Numeric; a Fixnum receiver finds it by walking Integer -> Numeric.
-    try rt.defineMethod(rt.cNumeric, "answer", answer42, 0);
+    try rt.defineMethod(rt.cNumeric, "answer", answer42);
     const answer = try rt.intern("answer");
     try testing.expectEqual(Value.fromInt(42), try rt.dispatch(answer, Value.fromInt(7), &.{}));
 
@@ -1205,11 +1247,11 @@ test "a class that defines its own allocator overrides the inherited one" {
 
 /// Distinguishable answers for the include-ordering tests below, where which method
 /// was found matters and what it computes does not.
-fn answers1(_: *Runtime, _: Value, _: []const Value) Error!Value {
+fn answers1(_: *Runtime, _: Value) Error!Value {
     return Value.fromInt(1);
 }
 
-fn answers2(_: *Runtime, _: Value, _: []const Value) Error!Value {
+fn answers2(_: *Runtime, _: Value) Error!Value {
     return Value.fromInt(2);
 }
 
@@ -1233,7 +1275,7 @@ test "an included module's methods are callable on instances of the including cl
     defer scope.release();
 
     const mod = scope.holdRef(try rt.defineModule("M"));
-    try rt.defineMethod(mod.get(), "before", answers1, 0);
+    try rt.defineMethod(mod.get(), "before", answers1);
 
     const cls = scope.holdRef(try rt.defineClass("C", rt.cObject));
     try rt.includeModule(cls.get(), mod.get());
@@ -1241,7 +1283,7 @@ test "an included module's methods are callable on instances of the including cl
     // Defined on the module *after* the include. The iclass holds no table of its
     // own — only the module it stands for — so the lookup reaches this. An iclass
     // that copied `method_table` at include time would miss it.
-    try rt.defineMethod(mod.get(), "after", answers2, 0);
+    try rt.defineMethod(mod.get(), "after", answers2);
 
     const obj = scope.holdRef(try rt.dispatch(try rt.intern("allocate"), cls.get(), &.{}));
     try testing.expectEqual(1, (try rt.dispatch(try rt.intern("before"), obj.get(), &.{})).toInt());
@@ -1305,7 +1347,7 @@ test "including a module brings in what that module itself includes" {
     defer scope.release();
 
     const a = scope.holdRef(try rt.defineModule("A"));
-    try rt.defineMethod(a.get(), "from_a", answers1, 0);
+    try rt.defineMethod(a.get(), "from_a", answers1);
 
     const b = scope.holdRef(try rt.defineModule("B"));
     try rt.includeModule(b.get(), a.get());
@@ -1331,9 +1373,9 @@ test "the last include wins when two modules define the same method" {
     defer scope.release();
 
     const a = scope.holdRef(try rt.defineModule("A"));
-    try rt.defineMethod(a.get(), "foo", answers1, 0);
+    try rt.defineMethod(a.get(), "foo", answers1);
     const b = scope.holdRef(try rt.defineModule("B"));
-    try rt.defineMethod(b.get(), "foo", answers2, 0);
+    try rt.defineMethod(b.get(), "foo", answers2);
 
     const cls = scope.holdRef(try rt.defineClass("C", rt.cObject));
     try rt.includeModule(cls.get(), a.get());

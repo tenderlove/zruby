@@ -93,45 +93,39 @@ pub const RObject = struct {
     }
 
     /// `Object#class`: the receiver's class. Universal, so it is defined on `Object`.
-    fn objClass(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
-        _ = args;
+    fn objClass(rt: *Runtime, recv: Value) Error!Value {
         return rt.classOf(recv);
     }
 
     /// `Object#is_a?`, and `#kind_of?`
-    fn objIsA(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
-        return kindOf(rt, recv, args[0]);
+    fn objIsA(rt: *Runtime, recv: Value, other: Value) Error!Value {
+        return kindOf(rt, recv, other);
     }
 
-    fn objInitialize(_: *Runtime, _: Value, _: []const Value) Error!Value {
+    fn objInitialize(_: *Runtime, _: Value) Error!Value {
         return Value.qnil;
     }
 
-    fn objEqual(_: *Runtime, l: Value, r: []const Value) Error!Value {
-        if (l == r[0]) {
-            return Value.qtrue;
-        } else {
-            return Value.qfalse;
-        }
+    fn objEqual(_: *Runtime, l: Value, r: Value) Error!Value {
+        return if (l == r) Value.qtrue else Value.qfalse;
     }
 
-    fn objHash(_: *Runtime, recv: Value, args: []const Value) Error!Value {
-        _ = args;
+    fn objHash(_: *Runtime, recv: Value) Error!Value {
         const h = if (recv.isHeapObject()) identityHash(recv) else mix64(recv.raw());
         return hashToFixnum(h);
     }
 
     /// The Zig bootstrap hook, unrelated to `objInitialize` above despite the word.
     pub fn initialize(rt: *Runtime) !void {
-        try rt.defineMethod(rt.mKernel, "class", objClass, 0);
-        try rt.defineMethod(rt.mKernel, "hash", objHash, 0);
-        try rt.defineMethod(rt.mKernel, "eql?", objEqual, 1);
-        try rt.defineMethod(rt.mKernel, "is_a?", objIsA, 1);
-        try rt.defineMethod(rt.mKernel, "kind_of?", objIsA, 1);
+        try rt.defineMethod(rt.mKernel, "class", objClass);
+        try rt.defineMethod(rt.mKernel, "hash", objHash);
+        try rt.defineMethod(rt.mKernel, "eql?", objEqual);
+        try rt.defineMethod(rt.mKernel, "is_a?", objIsA);
+        try rt.defineMethod(rt.mKernel, "kind_of?", objIsA);
         try rt.defineFrameSpecialMethod(rt.mKernel, "block_given?", .block_given, 0);
-        try rt.defineMethod(rt.cBasicObject, "initialize", objInitialize, 0);
-        try rt.defineMethod(rt.cBasicObject, "==", objEqual, 1);
-        try rt.defineMethod(rt.cBasicObject, "equal?", objEqual, 1);
+        try rt.defineMethod(rt.cBasicObject, "initialize", objInitialize);
+        try rt.defineMethod(rt.cBasicObject, "==", objEqual);
+        try rt.defineMethod(rt.cBasicObject, "equal?", objEqual);
         try rt.defineAllocFunc(rt.cBasicObject, objectAlloc);
     }
 };

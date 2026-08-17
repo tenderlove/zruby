@@ -115,7 +115,7 @@ pub const RClass = struct {
         };
     }
 
-    fn classAllocate(rt: *Runtime, recv: Value, _: []const Value) Error!Value {
+    fn classAllocate(rt: *Runtime, recv: Value) Error!Value {
         // Not every class has an allocator, and the ones that do not are answering
         // correctly rather than missing a step.
         if (!object.isClass(recv)) {
@@ -136,7 +136,7 @@ pub const RClass = struct {
     fn classNew(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
         const scope = rt.heap.scope();
         defer scope.release();
-        const obj = scope.holdRef(try classAllocate(rt, recv, &.{}));
+        const obj = scope.holdRef(try classAllocate(rt, recv));
         _ = try rt.dispatch(rt.id_initialize, obj.get(), args);
         return obj.get();
     }
@@ -170,21 +170,21 @@ pub const RClass = struct {
     }
 
     /// `Module#===`
-    fn modEqq(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
-        return object.kindOf(rt, args[0], recv);
+    fn modEqq(rt: *Runtime, recv: Value, other: Value) Error!Value {
+        return object.kindOf(rt, other, recv);
     }
 
     /// `Module#name
-    fn modName(_: *Runtime, self: Value, _: []const Value) Error!Value {
+    fn modName(_: *Runtime, self: Value) Error!Value {
         return self.cast(RClass).classpath;
     }
 
     pub fn initialize(rt: *Runtime) !void {
-        try rt.defineMethod(rt.cClass, "allocate", classAllocate, 0);
-        try rt.defineMethod(rt.cClass, "new", classNew, -1);
-        try rt.defineMethod(rt.cModule, "include", modInclude, -1);
-        try rt.defineMethod(rt.cModule, "===", modEqq, 1);
-        try rt.defineMethod(rt.cModule, "name", modName, 0);
+        try rt.defineMethod(rt.cClass, "allocate", classAllocate);
+        try rt.defineMethod(rt.cClass, "new", classNew);
+        try rt.defineMethod(rt.cModule, "include", modInclude);
+        try rt.defineMethod(rt.cModule, "===", modEqq);
+        try rt.defineMethod(rt.cModule, "name", modName);
     }
 };
 

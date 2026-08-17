@@ -31,8 +31,8 @@ pub const RException = struct {
 
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineAllocFunc(rt.cException, exceptionAlloc);
-        try rt.defineMethod(rt.cException, "message", excMessage, 0);
-        try rt.defineMethod(rt.mKernel, "raise", kernelRaise, -1);
+        try rt.defineMethod(rt.cException, "message", excMessage);
+        try rt.defineMethod(rt.mKernel, "raise", kernelRaise);
     }
 
     fn exceptionAlloc(rt: *Runtime, class: Value) Error!Value {
@@ -40,8 +40,7 @@ pub const RException = struct {
     }
 
     /// `Exception#message`.
-    fn excMessage(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
-        _ = args;
+    fn excMessage(rt: *Runtime, recv: Value) Error!Value {
         const exc = recv.cast(RException);
         if (exc.message.isHeapObject()) return exc.message;
         return rt.classOf(recv).cast(RClass).classpath;

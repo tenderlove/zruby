@@ -1752,7 +1752,7 @@ test "re-entry leaves the calling native method's arguments alone" {
     const scope = vm.rt.heap.scope();
     defer scope.release();
     const cls = scope.holdRef(try evalSnippet(vm, "Churn"));
-    try vm.rt.defineMethod(cls.get(), "probe", reentryArgProbe, 2);
+    try vm.rt.defineMethod(cls.get(), "probe", reentryArgProbe);
 
     // A heap receiver in `args[0]`: a fixnum would survive a stale read, a
     // forwarded pointer would not.
@@ -1761,8 +1761,8 @@ test "re-entry leaves the calling native method's arguments alone" {
 
 /// Native half of the depth test: calls straight back into Ruby, so each level
 /// costs Zig frames the value stack never sees.
-fn reentryRecurse(rt: *Runtime, _: Value, args: []const Value) RtError!Value {
-    return rt.callRuby(args[0], "go", &.{args[0]});
+fn reentryRecurse(rt: *Runtime, _: Value, x: Value) RtError!Value {
+    return rt.callRuby(x, "go", &.{x});
 }
 
 test "re-entry past the depth limit raises SystemStackError instead of exhausting the C stack" {
@@ -1782,7 +1782,7 @@ test "re-entry past the depth limit raises SystemStackError instead of exhaustin
     const scope = vm.rt.heap.scope();
     defer scope.release();
     const cls = scope.holdRef(try evalSnippet(vm, "Deep"));
-    try vm.rt.defineMethod(cls.get(), "hop", reentryRecurse, 1);
+    try vm.rt.defineMethod(cls.get(), "hop", reentryRecurse);
 
     // Ruby -> native -> Ruby, unbounded. Without the depth limit this segfaults
     // around 900 levels; `stack_size` would have allowed some 8000, so the value
