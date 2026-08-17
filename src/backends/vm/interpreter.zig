@@ -86,6 +86,7 @@ const object = @import("../../object.zig");
 const Gc = @import("../../gc.zig").Gc;
 const Runtime = @import("../../runtime.zig").Runtime;
 const NativeFn = @import("../../runtime.zig").NativeFn;
+const primitive = @import("../../primitive.zig");
 const RtError = @import("../../runtime.zig").Error;
 const Heap = @import("../../heap.zig").Heap;
 const SymbolId = @import("../../symbol.zig").SymbolId;
@@ -390,6 +391,18 @@ pub const VM = struct {
                 regs[x.a] = self.stack[sp - 1];
                 regs[x.b] = self.stack[sp - 2];
                 sp -= 2;
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
+            .invoke_builtin => {
+                const x: InvokeBuiltin = @bitCast(v.words[pc]);
+                self.sp = sp;
+                const result = primitive.table[x.index].func(self.rt, regs[0..x.argc]) catch |err| {
+                    try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.opAt(pc);
+                };
+                regs[lir.ret] = result;
+                v.reload();
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
@@ -932,6 +945,7 @@ pub const Op = enum(u8) {
     get_exception,
     new_hash,
     aset,
+    invoke_builtin,
     _,
 };
 
@@ -993,6 +1007,9 @@ pub const SetLocal = packed struct(u64) { op: Op, ep: u8, src: u8, offset: u16, 
 pub const GetException = packed struct(u64) { op: Op, dst: u8, _pad: u48 = 0 };
 pub const NewHash = packed struct(u64) { op: Op, dst: u8, size: u8, _pad: u40 = 0 };
 pub const Aset = packed struct(u64) { op: Op, recv: u8, key: u8, value: u8, _pad: u32 = 0 };
+/// `index` selects the native fn from `primitive.table`; `argc` counts `self`.
+/// No symbol-pool entry — the index is the resolution.
+pub const InvokeBuiltin = packed struct(u64) { op: Op, argc: u8, index: u16, _pad: u32 = 0 };
 
 pub const Encoded = union(Op) {
     mov: Mov,
@@ -1027,6 +1044,7 @@ pub const Encoded = union(Op) {
     get_exception: GetException,
     new_hash: NewHash,
     aset: Aset,
+    invoke_builtin: InvokeBuiltin,
 };
 
 /// The checked read, for the disassembler and for tests.
@@ -1069,6 +1087,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .get_exception => .{ .get_exception = @bitCast(word) },
         .new_hash => .{ .new_hash = @bitCast(word) },
         .aset => .{ .aset = @bitCast(word) },
+        .invoke_builtin => .{ .invoke_builtin = @bitCast(word) },
         _ => error.InvalidOpcode,
     };
 }
@@ -1329,6 +1348,11 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
             .key = try p.reg(x.key),
             .value = try p.reg(x.value),
         }),
+        .invoke_builtin => |x| @bitCast(InvokeBuiltin{
+            .op = .invoke_builtin,
+            .argc = x.argc,
+            .index = x.index,
+        }),
     };
 }
 
@@ -1505,6 +1529,7 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
         .getlocal => |x| .{ .getlocal = .{ .dst = x.dst, .ep = x.ep, .offset = x.offset } },
         .new_hash => |x| .{ .new_hash = .{ .dst = x.dst, .size = x.size } },
         .aset => |x| .{ .aset = .{ .recv = x.recv, .key = x.key, .value = x.value } },
+        .invoke_builtin => |x| .{ .invoke_builtin = .{ .index = x.index, .argc = x.argc } },
         .setlocal => |x| .{ .setlocal = .{ .ep = x.ep, .offset = x.offset, .src = x.src } },
         .get_exception => |x| .{ .get_exception = .{ .dst = x.dst } },
     };
@@ -2024,7 +2049,7 @@ test "decode rejects a word that is not an instruction" {
     try testing.expectError(error.InvalidOpcode, decode(0xffff_ffff_ffff_ffff));
     try testing.expectError(error.InvalidOpcode, decode(op_count));
     // And the last valid opcode is valid, so the boundary above is the right one.
-    try testing.expectEqual(Op.aset, @as(Op, try decode(op_count - 1)));
+    try testing.expectEqual(Op.invoke_builtin, @as(Op, try decode(op_count - 1)));
 }
 
 test "one word per instruction, so a lir target is already a word index" {

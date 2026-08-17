@@ -16,6 +16,7 @@ pub const InstructionName = enum {
     define_class,
     makeblock,
     invokeblock,
+    invokebuiltin,
     getparam,
     get_ep,
     getlocal,
@@ -148,6 +149,12 @@ pub const Instruction = union(InstructionName) {
         params: std.ArrayList(*Insn),
     },
 
+    invokebuiltin: struct {
+        index: u16,
+        name: []const u8,
+        params: std.ArrayList(*Insn),
+    },
+
     getparam: struct {
         index: usize,
     },
@@ -250,6 +257,7 @@ pub const Instruction = union(InstructionName) {
             .define_module => |x| .{ .head = x.cbase, .head2 = x.cref },
             .makeblock => |x| .{ .head = x.self, .head2 = x.cref, .head3 = x.block },
             .invokeblock => |x| .{ .head = x.block, .rest = x.params.items },
+            .invokebuiltin => |x| .{ .rest = x.params.items },
             .get_constant => |x| .{ .head = x.cref },
             .set_constant => |x| .{ .head = x.cref, .head2 = x.value },
             .get_cbase => |x| .{ .head = x.cref },
@@ -317,6 +325,7 @@ pub const Instruction = union(InstructionName) {
             // Arbitrary user code: assume it touches everything.
             .call,
             .invokeblock,
+            .invokebuiltin,
             .define_method,
             .definesmethod,
             .define_class,
@@ -358,6 +367,7 @@ pub const Instruction = union(InstructionName) {
             .call => |*x| x.params.deinit(alloc),
             .phi => |*x| x.params.deinit(alloc),
             .invokeblock => |*x| x.params.deinit(alloc),
+            .invokebuiltin => |*x| x.params.deinit(alloc),
             else => {},
         }
     }

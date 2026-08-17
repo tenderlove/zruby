@@ -52,7 +52,7 @@ fn loadFeature(gpa: std.mem.Allocator, vm: *VM, feature: Feature) !void {
     const globals = try Globals.init(gpa);
     defer globals.deinit(gpa);
 
-    const cfg = try function_mod.compileScope(arena.allocator(), globals, feature.source);
+    const cfg = try function_mod.compileBuiltinScope(arena.allocator(), globals, feature.source);
     defer cfg.deinit();
 
     const iseq = try vm_interp.encode(gpa, vm.rt, cfg);
@@ -104,6 +104,23 @@ test "builtins load and their methods dispatch" {
     try testing.expectEqual(Value.qtrue, try evalSnippet(vm, "0.zero?"));
     try testing.expectEqual(Value.qfalse, try evalSnippet(vm, "3.zero?"));
     try testing.expectEqual(@as(i64, 8), (try evalSnippet(vm, "7.succ")).toInt());
+}
+
+test "the Primitive escape hatch backs a builtin, but is inert in user code" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    // `Object#inspect` (builtin/object.rb) reaches native code through
+    // `Primitive.obj_address`, so a working result proves the whole vertical:
+    // compile-time resolution, `invokebuiltin`, and the native call.
+    const inspected = try evalSnippet(vm, "Object.new.inspect");
+    try testing.expect(std.mem.startsWith(u8, inspected.cast(RString).slice(), "#<Object:0x"));
+
+    // The same call in user code has no table installed, so `Primitive` is an
+    // ordinary (undefined) constant — a NameError, exactly as in CRuby.
+    try testing.expectError(error.RubyException, evalSnippet(vm, "Primitive.address_of(self)"));
 }
 
 test "block_given? is a real method, so redefinition shadows it" {

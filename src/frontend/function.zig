@@ -8,6 +8,7 @@ const Globals = @import("../globals.zig").Globals;
 const BasicBlock = @import("basic_block.zig").BasicBlock;
 const memory_ssa = @import("memory_ssa.zig");
 const heap_ssa = @import("heap_ssa.zig");
+const primitive = @import("../primitive.zig");
 const BitMap = std.DynamicBitSetUnmanaged;
 
 pub const Interval = struct {
@@ -1964,6 +1965,16 @@ fn findInsn(cfg: *Function, name: ir.InstructionName) !?*ir.InstructionListNode 
 }
 
 pub fn compileScope(allocator: std.mem.Allocator, globals: *Globals, code: []const u8) !*Function {
+    return compileScopeInner(allocator, globals, code, null);
+}
+
+/// Like `compileScope`, but enables the `Primitive` escape hatch — for compiling
+/// the builtin `.rb` features. See `docs/ruby-in-ruby.md`.
+pub fn compileBuiltinScope(allocator: std.mem.Allocator, globals: *Globals, code: []const u8) !*Function {
+    return compileScopeInner(allocator, globals, code, &primitive.table);
+}
+
+fn compileScopeInner(allocator: std.mem.Allocator, globals: *Globals, code: []const u8, builtin_table: ?[]const primitive.Builtin) !*Function {
     const parser = try prism.Prism.newParserCtx(allocator);
     defer parser.deinit();
     parser.init(code, code.len, null);
@@ -1973,6 +1984,7 @@ pub fn compileScope(allocator: std.mem.Allocator, globals: *Globals, code: []con
     var scope_node = try prism.pmNewScopeNode(root);
     const cc = try Compiler.init(allocator, globals, parser);
     defer cc.deinit(allocator);
+    cc.builtin_table = builtin_table;
     return try cc.compile(&scope_node);
 }
 

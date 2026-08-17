@@ -198,6 +198,14 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
                 try printOpnd(p, w);
             }
         },
+        .invokebuiltin => |i| {
+            try printOpnd(insn, w);
+            try w.print(" = invokebuiltin %{s}", .{i.name});
+            for (i.params.items) |p| {
+                try w.print(", ", .{});
+                try printOpnd(p, w);
+            }
+        },
         .tst => |i| {
             try printOpnd(insn, w);
             try w.print(" = tst ", .{});

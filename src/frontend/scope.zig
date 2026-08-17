@@ -358,6 +358,9 @@ pub const Scope = struct {
                         x.block = x.block.resolve();
                         for (x.params.items) |*p| p.* = p.*.resolve();
                     },
+                    .invokebuiltin => |*x| {
+                        for (x.params.items) |*p| p.* = p.*.resolve();
+                    },
                     .getlocal => |*x| x.ep = x.ep.resolve(),
                     .setlocal => |*x| {
                         x.ep = x.ep.resolve();
@@ -496,6 +499,14 @@ pub const Scope = struct {
     pub fn pushInvokeBlock(self: *Scope, block: *Insn, params: std.ArrayList(*Insn)) !*Insn {
         return try self.pushInsn(.{ .invokeblock = .{
             .block = block,
+            .params = params,
+        } });
+    }
+
+    pub fn pushInvokeBuiltin(self: *Scope, index: u16, name: []const u8, params: std.ArrayList(*Insn)) !*Insn {
+        return try self.pushInsn(.{ .invokebuiltin = .{
+            .index = index,
+            .name = name,
             .params = params,
         } });
     }

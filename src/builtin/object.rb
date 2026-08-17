@@ -12,6 +12,6 @@ class Object
   end
 
   def inspect
-    "#<" + self.class.name + ">"
+    "#<" + self.class.name + ":0x" + sprintf("%016x", Primitive.address_of(self)) + ">"
   end
 end

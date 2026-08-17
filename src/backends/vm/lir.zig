@@ -121,6 +121,7 @@ pub const LirInsn = union(enum) {
     get_exception: struct { dst: Reg },
     new_hash: struct { dst: Reg, size: Reg },
     aset: struct { recv: Reg, key: Reg, value: Reg },
+    invoke_builtin: struct { index: u16, argc: u8 },
 };
 
 /// Allocate registers for `func` and lower it to a flat LIR.
@@ -467,6 +468,7 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval, sp
                     .func = x.func,
                 } }),
                 .invokeblock => |x| try emitInvokeBlock(mem, arena, &out, layout, insn, x),
+                .invokebuiltin => |x| try emitInvokeBuiltin(mem, arena, &out, layout, insn, x),
                 .call => |x| try emitCall(mem, arena, &out, layout, insn, x),
 
                 .get_ep => |x| try out.append(mem, .{ .get_ep = .{
@@ -697,6 +699,37 @@ fn entryCopies(arena: std.mem.Allocator, layout: Layout, entry: *BasicBlock) ![]
 
 /// The call sequence: save what spans the call, move the receiver and arguments
 /// into the argument registers, call, then get the result out (`emitResultTail`).
+fn emitInvokeBuiltin(
+    mem: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    out: *std.ArrayList(LirInsn),
+    layout: Layout,
+    insn: *Insn,
+    ib: @FieldType(ir.Instruction, "invokebuiltin"),
+) !void {
+    const pos = insn.resolve().id;
+
+    const argc = ib.params.items.len; // no implicit receiver
+    if (argc > max_args) return error.TooManyArguments;
+
+    const saved = try survivors(arena, layout.intervals, pos);
+    try emitPushRun(mem, out, saved);
+
+    var parallel: std.ArrayList(Move) = .empty;
+    defer parallel.deinit(arena);
+    for (ib.params.items, 0..) |param, i| {
+        try appendMove(arena, &parallel, layout.homeOf(param), .{ .reg = arg(@intCast(i)) });
+    }
+    try emitParallel(mem, arena, out, parallel.items);
+
+    try out.append(mem, .{ .invoke_builtin = .{
+        .index = ib.index,
+        .argc = @intCast(argc),
+    } });
+
+    try emitResultTail(mem, out, layout, insn, saved);
+}
+
 fn emitCall(
     mem: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -1166,6 +1199,7 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
         .get_exception => "getexc",
         .new_hash => "new_hash",
         .aset => "aset",
+        .invoke_builtin => "invkbuiltin",
     });
 
     switch (insn) {
@@ -1259,6 +1293,7 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try w.print("\"{s}\", argc={d}", .{ x.name, x.argc });
             if (x.has_block) try w.print(", block", .{});
         },
+        .invoke_builtin => |x| try w.print("#{d}, argc={d}", .{ x.index, x.argc }),
         // Two arms rather than one: unlike `frame_setup`/`frame_teardown`, which
         // share the named `Frame`, these are distinct anonymous struct types and a
         // shared capture group will not compile.

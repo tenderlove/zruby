@@ -9,11 +9,14 @@ const Scope = @import("scope.zig").Scope;
 
 const c = @import("prism_c");
 
+const primitive = @import("../primitive.zig");
+
 pub const Compiler = struct {
     parser: *c.pm_parser_t,
     allocator: std.mem.Allocator,
     globals: *Globals,
     scope_ids: u32 = 0,
+    builtin_table: ?[]const primitive.Builtin = null,
 
     pub fn init(allocator: std.mem.Allocator, m: *Globals, parser: *prism.Prism) !*Compiler {
         const cc = try allocator.create(Compiler);
@@ -383,6 +386,17 @@ pub const Compiler = struct {
     fn compileCallNode(cc: *Compiler, scope: *Scope, node: *const c.pm_call_node_t) !*Insn {
         const method_name = try cc.globals.getString(cc.stringFromId(node.*.name));
 
+        if (cc.builtin_table) |tbl| {
+            if (node.*.receiver) |recv_node| {
+                if (c.PM_NODE_TYPE(recv_node) == c.PM_CONSTANT_READ_NODE) {
+                    const const_node: *const c.pm_constant_read_node_t = @ptrCast(recv_node);
+                    if (std.mem.eql(u8, cc.stringFromId(const_node.*.name), "Primitive")) {
+                        return try cc.compilePrimitiveCall(scope, node, method_name, tbl);
+                    }
+                }
+            }
+        }
+
         // If there's a receiver, compile it. Otherwise we know it's a
         // "getself". In the case of a "getself" we want to do that right
         // next to the call in order to reduce register interference
@@ -744,6 +758,25 @@ pub const Compiler = struct {
                 return try scope.pushPhi(phi_params);
             }
         }
+    }
+
+    fn compilePrimitiveCall(cc: *Compiler, scope: *Scope, node: *const c.pm_call_node_t, name: []const u8, tbl: []const primitive.Builtin) !*Insn {
+        const index = primitive.indexOf(tbl, name) orelse {
+            std.debug.print("unknown Primitive.{s}\n", .{name});
+            return error.NotImplementedError;
+        };
+
+        var params: std.ArrayList(*Insn) = .empty;
+        if (node.*.arguments) |argnode| {
+            const args = argnode.*.arguments.nodes[0..argnode.*.arguments.size];
+            for (args) |arg| try params.append(cc.allocator, try cc.compileNode(scope, arg));
+        }
+        if (params.items.len != tbl[index].arity) {
+            std.debug.print("Primitive.{s} expects {d} args, got {d}\n", .{ name, tbl[index].arity, params.items.len });
+            return error.NotImplementedError;
+        }
+
+        return try scope.pushInvokeBuiltin(index, name, params);
     }
 
     fn compileParenthesesNode(cc: *Compiler, scope: *Scope, node: *const c.pm_parentheses_node_t) !*Insn {

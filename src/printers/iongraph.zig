@@ -250,6 +250,9 @@ pub const IonGraph = struct {
                 try out.append(a, @intCast(i.block.id));
                 for (i.params.items) |p| try out.append(a, @intCast(p.id));
             },
+            .invokebuiltin => |i| {
+                for (i.params.items) |p| try out.append(a, @intCast(p.id));
+            },
             .get_cbase => |g| try out.append(a, @intCast(g.cref.id)),
             .getlocal => |x| try out.append(a, @intCast(x.ep.id)),
             .setlocal => |x| {
@@ -370,6 +373,7 @@ pub const IonGraph = struct {
             .define_module => "def_module",
             .makeblock => "mkblock",
             .invokeblock => "invkblock",
+            .invokebuiltin => "invokebuiltin",
             .jump => "jump",
             .cond => "brif",
             .leave => "return",
@@ -448,6 +452,13 @@ pub const IonGraph = struct {
             .invokeblock => |i| {
                 try w.print(" ", .{});
                 try writeRef(w, i.block);
+                for (i.params.items) |p| {
+                    try w.print(", ", .{});
+                    try writeRef(w, p);
+                }
+            },
+            .invokebuiltin => |i| {
+                try w.print(" %{s}", .{i.name});
                 for (i.params.items) |p| {
                     try w.print(", ", .{});
                     try writeRef(w, p);
