@@ -11,13 +11,23 @@ const ObjectHeader = @import("object.zig").ObjectHeader;
 /// `test`/`jz` and which the GC uses to decide whether a slot holds a
 /// reference to trace.
 ///
-///   tag  meaning
-///   ---  -------------------------------------------------------------
-///   000  heap object pointer (when the whole word is nonzero)
-///   xx1  Fixnum  -> 63-bit signed integer, value = raw >> 1
-///   010  flonum  (reserved for immediate Float, not yet used)
-///   100  special constant (nil / true / false / undef)
-///   110  Symbol  -> a `SymbolId`, value = raw >> 3
+/// The layout mirrors CRuby's flonum-enabled 64-bit scheme so an immediate
+/// Float can live in the low-2-bits == `10` space:
+///
+///   test              meaning
+///   ----------------  ------------------------------------------------------
+///   raw & 1           Fixnum  -> 63-bit signed integer, value = raw >> 1
+///   raw & 3 == 0b10   flonum  -> immediate Float (CRuby bit rotation)
+///   raw & 7 == 0b000  heap object pointer (when the whole word is nonzero)
+///   raw & 0xff == 0x0c  Symbol -> a `SymbolId`, value = raw >> 8
+///   raw & 7 == 0b100  special constant (nil / true / false / undef),
+///                     excluding the 0x0c symbol tag that shares this space
+///
+/// Symbols use an 8-bit tag (`SPECIAL_SHIFT` == 8), like CRuby, rather than the
+/// old 3-bit `0b110` — that tag collided with the flonum `10` space. Symbols and
+/// the special constants both sit at `raw & 7 == 0b100`; the symbol's distinct
+/// low byte (`0x0c`) separates them. (CRuby uses bit 3 for that, but `qundef`'s
+/// `0x1c` byte has bit 3 set, so we key on the whole low byte to keep `qundef`.)
 ///
 /// Two reserved words act as sentinels, both chosen to be byte-repeating so a
 /// region can be initialized to them with a single `@memset`:
@@ -29,7 +39,7 @@ const ObjectHeader = @import("object.zig").ObjectHeader;
 ///     pointer.
 pub const Value = enum(u64) {
     qfalse = 0x04,
-    qnil = 0x0c,
+    qnil = 0x24,
     qtrue = 0x14,
     qundef = 0x1c1c_1c1c_1c1c_1c1c,
     _,
@@ -38,9 +48,18 @@ pub const Value = enum(u64) {
     pub const TAG_MASK: u64 = (1 << TAG_BITS) - 1; // 0b111
 
     pub const FIXNUM_TAG: u64 = 0b001; // any word with bit 0 set
-    pub const FLONUM_TAG: u64 = 0b010; // reserved
-    pub const SPECIAL_TAG: u64 = 0b100;
-    pub const SYMBOL_TAG: u64 = 0b110;
+    pub const SPECIAL_TAG: u64 = 0b100; // nil / true / false / undef (and symbols)
+
+    /// Flonum: the low two bits are `10`. This is a 2-bit tag, unlike the others,
+    /// so bit 2 and up are Float payload.
+    pub const FLONUM_MASK: u64 = 0b011;
+    pub const FLONUM_TAG: u64 = 0b010;
+
+    /// Symbols reserve the low 8 bits (`SPECIAL_SHIFT`), CRuby-style, so their
+    /// tag lives in the special-constant space rather than the flonum space.
+    pub const SPECIAL_SHIFT: u6 = 8;
+    pub const SYMBOL_TAG: u64 = 0x0c;
+    pub const SYMBOL_MASK: u64 = 0xff;
 
     /// The byte whose repetition yields `qundef`. Use with
     /// `@memset(std.mem.sliceAsBytes(slice), Value.undef_fill_byte)`.
@@ -72,12 +91,19 @@ pub const Value = enum(u64) {
         return self.raw() & FIXNUM_TAG != 0;
     }
 
-    pub inline fn isSpecial(self: Value) bool {
-        return self.raw() & TAG_MASK == SPECIAL_TAG;
+    pub inline fn isFlonum(self: Value) bool {
+        return self.raw() & FLONUM_MASK == FLONUM_TAG;
     }
 
     pub inline fn isSymbol(self: Value) bool {
-        return self.raw() & TAG_MASK == SYMBOL_TAG;
+        return self.raw() & SYMBOL_MASK == SYMBOL_TAG;
+    }
+
+    /// One of the four special constants (nil / true / false / undef). Symbols
+    /// share the `SPECIAL_TAG` low-3-bits space, so they are excluded by their
+    /// distinct low byte.
+    pub inline fn isSpecial(self: Value) bool {
+        return self.raw() & TAG_MASK == SPECIAL_TAG and !self.isSymbol();
     }
 
     pub inline fn isHash(self: Value) bool {
@@ -124,12 +150,12 @@ pub const Value = enum(u64) {
     // ---- Symbol ----
 
     pub inline fn fromSymbolId(id: SymbolId) Value {
-        return @enumFromInt((@as(u64, @intFromEnum(id)) << TAG_BITS) | SYMBOL_TAG);
+        return @enumFromInt((@as(u64, @intFromEnum(id)) << SPECIAL_SHIFT) | SYMBOL_TAG);
     }
 
     pub inline fn toSymbolId(self: Value) SymbolId {
         std.debug.assert(self.isSymbol());
-        return @enumFromInt(@as(u32, @intCast(self.raw() >> TAG_BITS)));
+        return @enumFromInt(@as(u32, @intCast(self.raw() >> SPECIAL_SHIFT)));
     }
 
     // ---- booleans / nil ----
@@ -138,10 +164,10 @@ pub const Value = enum(u64) {
         return if (b) .qtrue else .qfalse;
     }
 
-    /// Ruby truthiness: only `false` and `nil` are falsy. Because those two
-    /// constants differ only in bit 3, this is a single mask-and-compare.
+    /// Ruby truthiness: only `false` (0x04) and `nil` (0x24) are falsy. Because
+    /// those two constants differ only in bit 5, this is a single mask-and-compare.
     pub inline fn isTruthy(self: Value) bool {
-        return (self.raw() & ~@as(u64, 0x08)) != @intFromEnum(Value.qfalse);
+        return (self.raw() & ~@as(u64, 0x20)) != @intFromEnum(Value.qfalse);
     }
 
     // ---- heap pointers ----
