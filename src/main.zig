@@ -284,6 +284,15 @@ fn showValue(w: *std.Io.Writer, rt: *const Runtime, value: Value) !void {
     // Fixnums first: it is the one case that is a bit pattern rather than a distinct
     // word, and the common one.
     if (value.isFixnum()) return w.print("{d}", .{value.toInt()});
+    if (value.isFlonum()) {
+        // Ruby always shows a Float with a decimal point (`1.0`, not `1`), so add
+        // `.0` when the shortest form came out looking like an integer.
+        const d = value.flonumToDouble();
+        var buf: [64]u8 = undefined;
+        const s = std.fmt.bufPrint(&buf, "{d}", .{d}) catch unreachable;
+        const bare = std.mem.indexOfAny(u8, s, ".eEni") == null; // no dot/exponent/nan/inf
+        return w.print("{s}{s}", .{ s, if (bare) ".0" else "" });
+    }
     if (value.isSymbol()) return w.print(":{s}", .{rt.symbols.nameOf(value.toSymbolId())});
 
     if (value.isHeapObject()) {

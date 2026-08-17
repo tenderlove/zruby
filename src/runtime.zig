@@ -72,6 +72,7 @@ pub const Runtime = struct {
     cHash: Value = Value.absent,
     cNumeric: Value = Value.absent,
     cInteger: Value = Value.absent,
+    cFloat: Value = Value.absent,
     cNilClass: Value = Value.absent,
     cTrueClass: Value = Value.absent,
     cFalseClass: Value = Value.absent,
@@ -156,6 +157,7 @@ pub const Runtime = struct {
         self.cHash = try self.defineClass("Hash", self.cObject);
         self.cNumeric = try self.defineClass("Numeric", self.cObject);
         self.cInteger = try self.defineClass("Integer", self.cNumeric);
+        self.cFloat = try self.defineClass("Float", self.cNumeric);
         self.cNilClass = try self.defineClass("NilClass", self.cObject);
         self.cTrueClass = try self.defineClassUnder(self.cObject, "TrueClass", self.cObject);
         self.cFalseClass = try self.defineClassUnder(self.cObject, "FalseClass", self.cObject);
@@ -192,6 +194,7 @@ pub const Runtime = struct {
         try RClass.initialize(self);
 
         try self.undefAllocFunc(self.cInteger);
+        try self.undefAllocFunc(self.cFloat);
         try self.undefAllocFunc(self.cNilClass);
         try self.undefAllocFunc(self.cTrueClass);
         try self.undefAllocFunc(self.cFalseClass);
@@ -240,6 +243,7 @@ pub const Runtime = struct {
         // Fixnums first: the one case that is a bit pattern rather than a distinct
         // word, and the common one.
         if (v.isFixnum()) return self.cInteger;
+        if (v.isFlonum()) return self.cFloat;
         if (v.isSymbol()) return self.cSymbol;
         if (v.isHeapObject()) {
             const cls = object.headerOf(v).class;
@@ -254,8 +258,6 @@ pub const Runtime = struct {
             .qtrue => self.cTrueClass,
             .qfalse => self.cFalseClass,
             .qundef => unreachable,
-            // What is left is the `absent` zero and the flonum (`010`) tag `value.zig`
-            // reserves but nothing constructs yet.
             _ => unreachable,
         };
     }

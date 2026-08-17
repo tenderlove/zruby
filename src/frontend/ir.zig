@@ -27,6 +27,7 @@ pub const InstructionName = enum {
     set_constant,
     get_cbase,
     loadi,
+    loadfloat,
     loadstr,
     loadsym,
     loadnil,
@@ -199,6 +200,10 @@ pub const Instruction = union(InstructionName) {
         val: u64,
     },
 
+    loadfloat: struct {
+        val: f64,
+    },
+
     loadstr: struct {
         val: []const u8,
     },
@@ -256,6 +261,7 @@ pub const Instruction = union(InstructionName) {
             .get_ep,
             .jump,
             .loadi,
+            .loadfloat,
             .loadstr,
             .loadsym,
             .loadnil,
@@ -272,6 +278,7 @@ pub const Instruction = union(InstructionName) {
         return switch (self) {
             // Pure: no reads or writes of any heap.
             .loadi,
+            .loadfloat,
             .loadsym,
             .loadnil,
             .loadtrue,

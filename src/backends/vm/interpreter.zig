@@ -2458,6 +2458,18 @@ test "eval takes both arms of an if" {
     ));
 }
 
+test "eval produces an immediate flonum for a float literal" {
+    const mem = testing.allocator;
+
+    const v = try evalSource(mem, "3.14");
+    try testing.expect(v.isFlonum());
+    try testing.expectEqual(3.14, v.flonumToDouble());
+
+    // A negative literal and a whole-valued one both round-trip.
+    try testing.expectEqual(-2.5, (try evalSource(mem, "-2.5")).flonumToDouble());
+    try testing.expectEqual(1.0, (try evalSource(mem, "1.0")).flonumToDouble());
+}
+
 test "eval groups with parentheses" {
     const mem = testing.allocator;
 

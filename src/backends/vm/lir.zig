@@ -388,6 +388,10 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval, sp
                     .dst = site.write(insn),
                     .val = try fixnum(x.val),
                 } }),
+                .loadfloat => |x| try out.append(mem, .{ .load_const = .{
+                    .dst = site.write(insn),
+                    .val = try flonum(x.val),
+                } }),
                 .loadnil => try out.append(mem, .{ .load_const = .{
                     .dst = site.write(insn),
                     .val = .qnil,
@@ -952,6 +956,10 @@ fn countSuccessors(b: *BasicBlock) usize {
 fn fixnum(val: u64) !Value {
     const signed = std.math.cast(i64, val) orelse return error.IntegerTooWideForFixnum;
     return Value.fromIntChecked(signed) orelse error.IntegerTooWideForFixnum;
+}
+
+fn flonum(val: f64) !Value {
+    return Value.flonumFromDouble(val) orelse error.FloatNotImmediate;
 }
 
 /// The two things a flat instruction list can get wrong silently:

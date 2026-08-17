@@ -370,7 +370,7 @@ pub const Scope = struct {
                         x.value = x.value.resolve();
                     },
                     // No instruction-typed operands.
-                    .getparam, .get_ep, .jump, .loadi, .loadstr, .loadsym, .loadnil, .loadtrue, .loadfalse, .loadcref, .loadblock, .getexception => {},
+                    .getparam, .get_ep, .jump, .loadi, .loadfloat, .loadstr, .loadsym, .loadnil, .loadtrue, .loadfalse, .loadcref, .loadblock, .getexception => {},
                 }
             }
         }
@@ -603,6 +603,10 @@ pub const Scope = struct {
 
     pub fn pushLoadi(self: *Scope, val: u64) !*Insn {
         return try self.pushInsn(.{ .loadi = .{ .val = val } });
+    }
+
+    pub fn pushLoadFloat(self: *Scope, val: f64) !*Insn {
+        return try self.pushInsn(.{ .loadfloat = .{ .val = val } });
     }
 
     pub fn pushLoadString(self: *Scope, val: []const u8) !*Insn {

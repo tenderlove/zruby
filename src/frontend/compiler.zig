@@ -47,6 +47,7 @@ pub const Compiler = struct {
             c.PM_DEF_NODE => try cc.compileDefNode(scope, @ptrCast(node)),
             c.PM_ELSE_NODE => try cc.compileElseNode(scope, @ptrCast(node)),
             c.PM_FALSE_NODE => try cc.compileFalseNode(scope, @ptrCast(node)),
+            c.PM_FLOAT_NODE => try cc.compileFloatNode(scope, @ptrCast(node)),
             c.PM_HASH_NODE => try cc.compileHashNode(scope, @ptrCast(node)),
             c.PM_IF_NODE => try cc.compileIfNode(scope, @ptrCast(node)),
             c.PM_INTEGER_NODE => try cc.compileIntegerNode(scope, @ptrCast(node)),
@@ -873,6 +874,10 @@ pub const Compiler = struct {
 
     fn compileFalseNode(_: *Compiler, scope: *Scope, _: *const c.pm_false_node_t) !*Insn {
         return try scope.pushLoadFalse();
+    }
+
+    fn compileFloatNode(_: *Compiler, scope: *Scope, node: *const c.pm_float_node_t) !*Insn {
+        return try scope.pushLoadFloat(node.*.value);
     }
 
     fn compileIntegerNode(_: *Compiler, scope: *Scope, node: *const c.pm_integer_node_t) !*Insn {

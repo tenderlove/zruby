@@ -147,6 +147,43 @@ pub const Value = enum(u64) {
         return @as(i64, @bitCast(self.raw())) >> 1;
     }
 
+    // ---- Flonum (immediate Float) ----
+    //
+    // Ported from CRuby's `rb_float_new_inline` / `rb_float_flonum_value`
+    // (internal/numeric.h). Only doubles whose exponent falls in a middle band
+    // fit as an immediate; the rest (and `-0.0`) return null so the caller boxes
+    // them. `+0.0` has a dedicated encoding because its bits are all zero.
+
+    /// The `+0.0` flonum. Its natural rotation would be `0`, which collides with
+    /// `absent`, so CRuby hands it this reserved word instead.
+    const FLONUM_ZERO: u64 = 0x8000_0000_0000_0002;
+
+    /// Encode `d` as an immediate flonum, or null if it must be heap-boxed.
+    pub inline fn flonumFromDouble(d: f64) ?Value {
+        const v: u64 = @bitCast(d);
+        // Bits 62..60 — the top three exponent bits. In range when they are
+        // `011` or `100` (i.e. `bits - 3` is 0 or 1), excluding the one aliasing
+        // bit pattern CRuby carves out.
+        const bits: i32 = @intCast((v >> 60) & 0x7);
+        if (v != 0x3000_0000_0000_0000 and ((bits - 3) & ~@as(i32, 0x01)) == 0) {
+            return @enumFromInt((std.math.rotl(u64, v, 3) & ~@as(u64, 0x01)) | FLONUM_TAG);
+        } else if (v == 0) {
+            return @enumFromInt(FLONUM_ZERO); // +0.0
+        }
+        return null;
+    }
+
+    pub inline fn flonumToDouble(self: Value) f64 {
+        std.debug.assert(self.isFlonum());
+        const v = self.raw();
+        if (v != FLONUM_ZERO) {
+            const b63 = v >> 63;
+            const rot = std.math.rotr(u64, (2 - b63) | (v & ~@as(u64, 0x03)), 3);
+            return @bitCast(rot);
+        }
+        return 0.0;
+    }
+
     // ---- Symbol ----
 
     pub inline fn fromSymbolId(id: SymbolId) Value {
@@ -271,6 +308,32 @@ test "fromIntChecked rejects values outside fixnum range" {
     try testing.expect(Value.fromIntChecked(Value.FIXNUM_MIN) != null);
     try testing.expect(Value.fromIntChecked(Value.FIXNUM_MAX + 1) == null);
     try testing.expect(Value.fromIntChecked(Value.FIXNUM_MIN - 1) == null);
+}
+
+test "flonum round-trips representable doubles as immediates" {
+    const cases = [_]f64{ 0.0, 1.0, -1.0, 0.5, 2.0, -2.5, 3.14, 100.0, -100.0, 1.0e10, 1.0e-10 };
+    for (cases) |d| {
+        const v = Value.flonumFromDouble(d) orelse {
+            std.debug.print("expected {d} to be an immediate flonum\n", .{d});
+            return error.TestExpectedEqual;
+        };
+        try testing.expect(v.isFlonum());
+        // A flonum is not any other immediate, and not a heap object.
+        try testing.expect(!v.isHeapObject());
+        try testing.expect(!v.isFixnum());
+        try testing.expect(!v.isSymbol());
+        try testing.expect(!v.isSpecial());
+        try testing.expect(v.isTruthy()); // every Float, including 0.0, is truthy
+        try testing.expectEqual(d, v.flonumToDouble());
+    }
+}
+
+test "flonum boxes out-of-band magnitudes" {
+    // Very large / very small exponents fall outside the immediate band.
+    try testing.expect(Value.flonumFromDouble(1.0e300) == null);
+    try testing.expect(Value.flonumFromDouble(1.0e-300) == null);
+    // -0.0 is deliberately boxed (only +0.0 gets the immediate encoding).
+    try testing.expect(Value.flonumFromDouble(-0.0) == null);
 }
 
 test "heap pointers store verbatim and classify with one test" {

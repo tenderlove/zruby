@@ -262,7 +262,7 @@ pub const IonGraph = struct {
                 try out.append(a, @intCast(x.key.id));
                 try out.append(a, @intCast(x.value.id));
             },
-            .getparam, .get_ep, .jump, .loadi, .loadstr, .loadsym, .loadnil, .loadtrue, .loadfalse, .loadcref, .loadblock, .getexception => {},
+            .getparam, .get_ep, .jump, .loadi, .loadfloat, .loadstr, .loadsym, .loadnil, .loadtrue, .loadfalse, .loadcref, .loadblock, .getexception => {},
         }
     }
 
@@ -345,6 +345,7 @@ pub const IonGraph = struct {
     fn mnemonic(insn: ir.Instruction) []const u8 {
         return switch (insn) {
             .loadi => "iconst",
+            .loadfloat => "fconst",
             .loadstr => "sconst",
             .loadsym => "symconst",
             .loadnil => "nil",
@@ -391,6 +392,7 @@ pub const IonGraph = struct {
         try w.print("{s}", .{mnemonic(insn)});
         switch (insn) {
             .loadi => |i| try w.print(" {d}", .{i.val}),
+            .loadfloat => |i| try w.print(" {d}", .{i.val}),
             .loadstr => |i| try w.print(" \"{s}\"", .{i.val}),
             .loadsym => |i| try w.print(" :{s}", .{i.name}),
             .loadtrue, .loadfalse, .loadnil, .loadcref, .loadblock, .getexception => {},
