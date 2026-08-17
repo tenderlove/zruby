@@ -34,6 +34,11 @@ pub const RString = struct {
         try rt.defineMethod(rt.cString, "hash", strHash, 0);
         try rt.defineMethod(rt.cString, "eql?", strEql, 1);
         try rt.defineMethod(rt.cString, "==", strEql, 1);
+        try rt.defineMethod(rt.cString, "%", strFormat, 1);
+    }
+
+    fn strFormat(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        return @import("sprintf.zig").format(rt, recv.cast(RString).slice(), args[0..1]);
     }
 
     pub fn init(mem: *Heap, bytes: []const u8, class: Value) !Value {

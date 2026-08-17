@@ -15,6 +15,7 @@ const SymbolTable = symbol.SymbolTable;
 const hash = @import("hash.zig");
 const RHash = hash.RHash;
 const RNumeric = @import("numeric.zig").RNumeric;
+const Sprintf = @import("sprintf.zig");
 const VM = @import("backends/vm/interpreter.zig").VM;
 const RObject = object.RObject;
 const RException = @import("exception.zig").RException;
@@ -189,6 +190,7 @@ pub const Runtime = struct {
         try RException.initialize(self);
         try RNumeric.initialize(self);
         try RString.initialize(self);
+        try Sprintf.initialize(self);
         try RArray.initialize(self);
         try RHash.initialize(self);
         try RClass.initialize(self);
