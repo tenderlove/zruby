@@ -57,6 +57,7 @@ pub const Compiler = struct {
             c.PM_NEXT_NODE => try cc.compileNextNode(scope, @ptrCast(node)),
             c.PM_NIL_NODE => try scope.pushLoadNil(),
             c.PM_OR_NODE => try cc.compileOrNode(scope, @ptrCast(node)),
+            c.PM_PARENTHESES_NODE => try cc.compileParenthesesNode(scope, @ptrCast(node)),
             c.PM_REQUIRED_PARAMETER_NODE => try cc.compileRequiredParameterNode(scope, @ptrCast(node)),
             c.PM_RETURN_NODE => try cc.compileReturnNode(scope, @ptrCast(node)),
             c.PM_SCOPE_NODE => return error.NotImplementedError,
@@ -65,6 +66,7 @@ pub const Compiler = struct {
             c.PM_STRING_NODE => try cc.compileStringNode(scope, @ptrCast(node)),
             c.PM_SYMBOL_NODE => try cc.compileSymbolNode(scope, @ptrCast(node)),
             c.PM_TRUE_NODE => try cc.compileTrueNode(scope, @ptrCast(node)),
+            c.PM_UNLESS_NODE => try cc.compileUnlessNode(scope, @ptrCast(node)),
             c.PM_WHILE_NODE => try cc.compileWhileNode(scope, @ptrCast(node)),
             c.PM_YIELD_NODE => try cc.compileYieldNode(scope, @ptrCast(node)),
             else => {
@@ -740,6 +742,63 @@ pub const Compiler = struct {
                 try phi_params.appendSlice(cc.allocator, &.{ truthy, falsy });
                 return try scope.pushPhi(phi_params);
             }
+        }
+    }
+
+    fn compileParenthesesNode(cc: *Compiler, scope: *Scope, node: *const c.pm_parentheses_node_t) !*Insn {
+        if (node.*.body) |body| {
+            return try cc.compileNode(scope, body);
+        }
+        return try scope.pushLoadNil();
+    }
+
+    fn compileUnlessNode(cc: *Compiler, scope: *Scope, node: *const c.pm_unless_node_t) !*Insn {
+        const predicate = try cc.compilePredicate(scope, node.*.predicate);
+
+        const body_entry = try scope.newBlock(); // predicate falsey
+        const else_entry = try scope.newBlock(); // predicate truthy
+        const unless_exit = try scope.newBlock();
+
+        // Truthy skips the body and runs the else clause; falsey runs the body.
+        try scope.pushCond(predicate, else_entry, body_entry);
+
+        // Nobody else can jump to these two blocks.
+        try scope.sealBlock(body_entry);
+        try scope.sealBlock(else_entry);
+
+        // Body arm (predicate falsey). `statements` is null for an empty body.
+        scope.setCurrentBlock(body_entry);
+        const body_val = if (node.*.statements) |stmts|
+            try cc.compileNode(scope, @ptrCast(stmts))
+        else
+            try scope.pushLoadNil();
+        const body_terminated = scope.currentBlock().isTerminated();
+        if (!body_terminated) try scope.pushJump(unless_exit);
+
+        // Else arm (predicate truthy).
+        scope.setCurrentBlock(else_entry);
+        const else_val = if (node.*.else_clause) |els|
+            try cc.compileNode(scope, @ptrCast(els))
+        else
+            try scope.pushLoadNil();
+        const else_terminated = scope.currentBlock().isTerminated();
+        if (!else_terminated) try scope.pushJump(unless_exit);
+
+        try scope.sealBlock(unless_exit);
+        scope.setCurrentBlock(unless_exit);
+
+        if (body_terminated and else_terminated) {
+            return try scope.pushLoadNil();
+        } else if (body_terminated) {
+            return else_val;
+        } else if (else_terminated) {
+            return body_val;
+        } else {
+            // The body arm jumps to the exit first, so it is predecessor 0; the
+            // phi lists its value first to match, same convention as the `if`.
+            var phi_params: std.ArrayList(*Insn) = .empty;
+            try phi_params.appendSlice(cc.allocator, &.{ body_val, else_val });
+            return try scope.pushPhi(phi_params);
         }
     }
 

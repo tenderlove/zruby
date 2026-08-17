@@ -2458,6 +2458,46 @@ test "eval takes both arms of an if" {
     ));
 }
 
+test "eval groups with parentheses" {
+    const mem = testing.allocator;
+
+    // Grouping overrides precedence: without the parens this is 2*3 + 4 = 10.
+    try testing.expectEqual(Value.fromInt(14), try evalSource(mem,
+        \\ 2 * (3 + 4)
+    ));
+    // An empty `()` is nil.
+    try testing.expectEqual(Value.qnil, try evalSource(mem,
+        \\ ()
+    ));
+}
+
+test "eval takes both arms of an unless" {
+    const mem = testing.allocator;
+
+    // Falsey predicate runs the body...
+    try testing.expectEqual(Value.fromInt(1), try evalSource(mem,
+        \\ unless 3 > 5
+        \\   1
+        \\ else
+        \\   2
+        \\ end
+    ));
+    // ...truthy runs the else clause.
+    try testing.expectEqual(Value.fromInt(2), try evalSource(mem,
+        \\ unless 3 < 5
+        \\   1
+        \\ else
+        \\   2
+        \\ end
+    ));
+    // Modifier form with no else: a truthy condition skips the assignment.
+    try testing.expectEqual(Value.fromInt(5), try evalSource(mem,
+        \\ x = 5
+        \\ x = 99 unless 1 < 2
+        \\ x
+    ));
+}
+
 test "eval runs the op-assign forms" {
     const mem = testing.allocator;
 
