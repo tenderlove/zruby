@@ -22,6 +22,8 @@ const Feature = struct {
 const features = [_]Feature{
     .{ .name = "object", .source = @embedFile("builtin/object.rb") },
     .{ .name = "numeric", .source = @embedFile("builtin/numeric.rb") },
+    .{ .name = "string", .source = @embedFile("builtin/string.rb") },
+    .{ .name = "symbol", .source = @embedFile("builtin/symbol.rb") },
     .{ .name = "nilclass", .source = @embedFile("builtin/nilclass.rb") },
 };
 

@@ -230,7 +230,17 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterator)
     // Before `vm.deinit`, which takes the collector and every cell in it down with it —
     // a heap result is a pointer into that heap and printing it afterwards reads freed
     // memory. `puts` has no output sink yet, so this value is the entire output of a run.
-    try showResult(w, vm.rt, result);
+    showResult(w, vm.rt, result) catch |err| {
+        // Rendering runs Ruby (`inspect`), which can itself raise; report that like
+        // any other uncaught exception rather than as a prizm failure.
+        if (err != error.RubyException) return err;
+        var ebuf: [512]u8 = undefined;
+        var efw = std.Io.File.stderr().writerStreaming(io, &ebuf);
+        const ew = &efw.interface;
+        try showUncaught(ew, vm.rt, path);
+        try ew.flush();
+        std.process.exit(1);
+    };
     try w.flush();
 }
 
@@ -266,102 +276,32 @@ fn whyEvalStopped(err: vm_interp.VM.Error) []const u8 {
     };
 }
 
-/// Write the value a program evaluated to, on a line of its own.
-fn showResult(w: *std.Io.Writer, rt: *const Runtime, value: Value) !void {
-    try showValue(w, rt, value);
+/// Render the value a program evaluated to, on a line of its own — the way a REPL
+/// does, by dispatching `inspect` through the object model and printing the String
+/// it returns. (Superseded the old ad-hoc `showValue` window into a `Value`.)
+fn showResult(w: *std.Io.Writer, rt: *Runtime, value: Value) !void {
+    assertReturnable(value);
+    const shown = try rt.callRuby(value, "inspect", &.{});
+    // `inspect` is expected to hand back a String.
+    std.debug.assert(object.isString(shown));
+    try w.writeAll(shown.cast(RString).slice());
     try w.writeAll("\n");
 }
 
-/// Render one `Value`.
-///
-/// Not named `inspect` or `to_s`, and not reachable from Ruby: those are methods, they
-/// belong to the object model, and they dispatch through a method table none of which
-/// exists yet. This is a window on a `Value` for the person running `prizm run`, to be
-/// replaced by the real thing rather than grown into it.
-/// `rt` is here only for the symbol table: a symbol's word carries an id, and the name
-/// it stands for lives off-heap in the runtime.
-fn showValue(w: *std.Io.Writer, rt: *const Runtime, value: Value) !void {
-    // Fixnums first: it is the one case that is a bit pattern rather than a distinct
-    // word, and the common one.
-    if (value.isFixnum()) return w.print("{d}", .{value.toInt()});
-    if (value.isFlonum()) {
-        // Ruby always shows a Float with a decimal point (`1.0`, not `1`), so add
-        // `.0` when the shortest form came out looking like an integer.
-        const d = value.flonumToDouble();
-        var buf: [64]u8 = undefined;
-        const s = std.fmt.bufPrint(&buf, "{d}", .{d}) catch unreachable;
-        const bare = std.mem.indexOfAny(u8, s, ".eEni") == null; // no dot/exponent/nan/inf
-        return w.print("{s}{s}", .{ s, if (bare) ".0" else "" });
-    }
-    if (value.isSymbol()) return w.print(":{s}", .{rt.symbols.nameOf(value.toSymbolId())});
-
+/// The value a program evaluates to must be a real Ruby object — never one of the
+/// VM's own internals: the `absent`/`qundef` sentinels, or a heap layout that only
+/// exists inside the machinery (an iclass in a superclass chain, an array's backing
+/// buffer, an ISeq, a CRef, …). No Ruby expression names any of these, so one
+/// reaching here is a VM bug rather than something to render — hence the assert.
+fn assertReturnable(value: Value) void {
+    std.debug.assert(!value.isAbsent());
+    std.debug.assert(value != Value.qundef);
     if (value.isHeapObject()) {
-        switch (object.headerOf(value).bits.layout) {
-            .string => return w.print("\"{s}\"", .{value.cast(RString).slice()}),
-            // A class prints as its name, which is what `Class#to_s` does. Anonymous
-            // classes (`Class.new`) have no name yet and nothing creates one.
-            //.class => return w.writeAll(value.cast(RClass).name),
-            .class => return w.writeAll(value.cast(RClass).class2name()),
-            .module => return w.writeAll(value.cast(RClass).class2name()),
-            // Never a result either: an iclass lives inside a superclass chain, and no
-            // lookup hands one back. CRuby prints it the same way, for the same reason.
-            .iclass => return w.print("#<IClass:{s}>", .{
-                object.headerOf(value).class.cast(RClass).class2name(),
-            }),
-            .array => {
-                try w.writeAll("[");
-                for (value.cast(RArray).slice(), 0..) |elem, i| {
-                    if (i > 0) try w.writeAll(", ");
-                    try showValue(w, rt, elem);
-                }
-                return w.writeAll("]");
-            },
-            // `#<RuntimeError: boom>`, CRuby's `Exception#inspect` shape. The one
-            // heap object here that a person is likely to see the *inside* of, since
-            // an unhandled raise prints through this.
-            .exception => {
-                const exc = value.cast(RException);
-                try w.print("#<{s}", .{object.headerOf(value).class.cast(RClass).class2name()});
-                if (exc.message.isHeapObject()) {
-                    try w.print(": {s}", .{exc.message.cast(RString).slice()});
-                }
-                return w.writeAll(">");
-            },
-            // Never a result: a buffer is an implementation detail of the array holding
-            // it, and no `Value` the VM puts in a register points at one.
-            .array_buffer => return w.writeAll("#<ArrayBuffer>"),
-            .const_table => return w.writeAll("#<ConstTable>"),
-            .hash => return w.writeAll("#<Hash>"),
-            .st_hash => return w.writeAll("#<StHash>"),
-            .method => return w.writeAll("#<Method>"),
-            // The one layout whose interesting part is its class: every instance of
-            // every ordinary class shares it, so `#<Object>` and `#<Foo>` are the same
-            // arm. Real `inspect` adds an address and the ivars; there are no ivars yet.
-            .object => return w.print("#<{s}>", .{object.headerOf(value).class.cast(RClass).class2name()}),
-            // Never a result either: an ISeq is bytecode, reached from a control
-            // frame or (later) a method table, never from a register.
-            .iseq => return w.writeAll("#<ISeq>"),
-            // A cref does sit in a register — `%cref` is an ordinary operand — but it
-            // is never what an expression evaluates to, because no Ruby syntax names it.
-            .cref => return w.writeAll("#<CRef>"),
-            // A block *can* be a result (`def m(&b); b; end`); prints Proc-ish
-            // until Proc exists.
-            .block => return w.writeAll("#<Block>"),
-        }
+        std.debug.assert(switch (object.headerOf(value).bits.layout) {
+            .string, .class, .module, .array, .exception, .hash, .object, .block => true,
+            .iclass, .array_buffer, .const_table, .st_hash, .method, .iseq, .cref => false,
+        });
     }
-
-    return switch (value) {
-        .qnil => w.writeAll("nil"),
-        .qtrue => w.writeAll("true"),
-        .qfalse => w.writeAll("false"),
-        // Both of these mean the VM left a slot unset and the `leave` read it anyway,
-        // which is worth seeing as itself rather than printed as nil.
-        .qundef => w.writeAll("(undef)"),
-        else => if (value == Value.absent)
-            w.writeAll("(absent)")
-        else
-            w.print("(unknown value 0x{x})", .{value.raw()}),
-    };
 }
 
 fn compileFile(io: std.Io, alloc: std.mem.Allocator, path: []const u8, globals: *g.Globals) !*Function {

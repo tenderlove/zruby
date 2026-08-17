@@ -10,4 +10,8 @@ class Object
   def === other
     equal?(other) || self == other
   end
+
+  def inspect
+    "#<" + self.class.name + ">"
+  end
 end

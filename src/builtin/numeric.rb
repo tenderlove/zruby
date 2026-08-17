@@ -37,4 +37,18 @@ class Integer
   def pred
     self - 1
   end
+
+  def to_s
+    sprintf("%d", self)
+  end
+
+  def inspect
+    to_s
+  end
+end
+
+class Float
+  def inspect
+    to_s
+  end
 end
