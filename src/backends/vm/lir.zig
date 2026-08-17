@@ -954,7 +954,7 @@ fn countSuccessors(b: *BasicBlock) usize {
 }
 
 fn fixnum(val: u64) !Value {
-    const signed = std.math.cast(i64, val) orelse return error.IntegerTooWideForFixnum;
+    const signed: i64 = @bitCast(val);
     return Value.fromIntChecked(signed) orelse error.IntegerTooWideForFixnum;
 }
 

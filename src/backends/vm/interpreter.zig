@@ -2470,6 +2470,31 @@ test "eval produces an immediate flonum for a float literal" {
     try testing.expectEqual(1.0, (try evalSource(mem, "1.0")).flonumToDouble());
 }
 
+test "eval does float arithmetic with fixnum coercion" {
+    const mem = testing.allocator;
+
+    // Float op Float, and Float op Integer / Integer op Float all yield a Float.
+    try testing.expectEqual(3.5, (try evalSource(mem, "1.5 + 2.0")).flonumToDouble());
+    try testing.expectEqual(6.0, (try evalSource(mem, "2.0 * 3.0")).flonumToDouble());
+    try testing.expectEqual(3.5, (try evalSource(mem, "1 + 2.5")).flonumToDouble());
+    try testing.expectEqual(2.0, (try evalSource(mem, "3.0 - 1")).flonumToDouble());
+    try testing.expectEqual(2.5, (try evalSource(mem, "10.0 / 4.0")).flonumToDouble());
+
+    // Comparisons across the two types return booleans.
+    try testing.expectEqual(Value.qtrue, try evalSource(mem, "1.5 < 2"));
+    try testing.expectEqual(Value.qfalse, try evalSource(mem, "3.0 > 5"));
+}
+
+test "eval honors negative integer literals and floor division" {
+    const mem = testing.allocator;
+
+    try testing.expectEqual(Value.fromInt(-7), try evalSource(mem, "-7"));
+    try testing.expectEqual(Value.fromInt(-12), try evalSource(mem, "-3 * 4"));
+    // Ruby integer division floors toward negative infinity.
+    try testing.expectEqual(Value.fromInt(-4), try evalSource(mem, "-7 / 2"));
+    try testing.expectEqual(Value.fromInt(3), try evalSource(mem, "7 / 2"));
+}
+
 test "eval groups with parentheses" {
     const mem = testing.allocator;
 

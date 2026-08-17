@@ -881,8 +881,12 @@ pub const Compiler = struct {
     }
 
     fn compileIntegerNode(_: *Compiler, scope: *Scope, node: *const c.pm_integer_node_t) !*Insn {
+        // `values == null` means it fits in the single `value` word (else Bignum).
+        // Prism stores the magnitude and a separate sign flag, so apply the sign.
         if (node.*.value.values == null) {
-            return try scope.pushLoadi(node.*.value.value);
+            var v: i64 = node.*.value.value;
+            if (node.*.value.negative) v = -v;
+            return try scope.pushLoadi(@bitCast(v));
         } else {
             return error.NotImplementedError;
         }
