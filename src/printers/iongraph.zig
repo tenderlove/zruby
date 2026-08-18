@@ -291,44 +291,10 @@ pub const IonGraph = struct {
     /// Display mnemonic for an instruction — used both as the leading verb
     /// on its own row AND when other instructions reference it as an input
     /// (via `<mnemonic>#<id>`, which iongraph recognizes as a clickable
-    /// use marker per Graph.ts's split on `/([A-Za-z0-9_]+)#(\d+)/`).
+    /// use marker per Graph.ts's split on `/([A-Za-z0-9_]+)#(\d+)/`). Shared with
+    /// the ascii printer so the two never disagree on a name.
     fn mnemonic(insn: ir.Instruction) []const u8 {
-        return switch (insn) {
-            .loadi => "iconst",
-            .loadfloat => "fconst",
-            .loadstr => "sconst",
-            .loadsym => "symconst",
-            .loadnil => "nil",
-            .loadtrue => "true",
-            .loadfalse => "false",
-            .loadcref => "cref",
-            .getexception => "getexc",
-            .loadblock => "block",
-            .getparam => "param",
-            .get_ep => "get_ep",
-            .getlocal => "getlocal",
-            .setlocal => "setlocal",
-            .new_hash => "new_hash",
-            .aset => "aset",
-            .get_global => "getglobal",
-            .set_global => "setglobal",
-            .get_constant => "getconst",
-            .set_constant => "setconst",
-            .get_cbase => "get_cbase",
-            .call => "call",
-            .define_method => "def_method",
-            .definesmethod => "def_smethod",
-            .define_class => "def_class",
-            .define_module => "def_module",
-            .makeblock => "mkblock",
-            .invokeblock => "invkblock",
-            .invokebuiltin => "invokebuiltin",
-            .jump => "jump",
-            .cond => "brif",
-            .leave => "return",
-            .tst => "tst",
-            .phi => "phi",
-        };
+        return insn.mnemonic();
     }
 
     /// Renders `<mnemonic>#<id>` for an SSA operand reference. Matches the
@@ -348,7 +314,6 @@ pub const IonGraph = struct {
             .loadfloat => |i| try w.print(" {d}", .{i.val}),
             .loadstr => |i| try w.print(" \"{s}\"", .{i.val}),
             .loadsym => |i| try w.print(" :{s}", .{i.name}),
-            .loadtrue, .loadfalse, .loadnil, .loadcref, .loadblock, .getexception => {},
             .getparam => |i| try w.print(" {d}", .{i.index}),
             .get_constant => |i| {
                 try w.print(" ", .{});
@@ -360,10 +325,6 @@ pub const IonGraph = struct {
                 try writeRef(w, i.cref);
                 try w.print(", %{s}, ", .{i.name});
                 try writeRef(w, i.value);
-            },
-            .get_cbase => |i| {
-                try w.print(" ", .{});
-                try writeRef(w, i.cref);
             },
 
             .call => |i| {
@@ -379,33 +340,11 @@ pub const IonGraph = struct {
                     try writeRef(w, b);
                 }
             },
-            .phi => |i| {
-                for (i.params.items, 0..) |p, idx| {
-                    if (idx == 0) try w.print(" ", .{}) else try w.print(", ", .{});
-                    try writeRef(w, p);
-                }
-            },
 
             .define_method => |i| try w.print(" %{s}", .{i.name}),
             .definesmethod => |i| try w.print(" %{s}", .{i.name}),
             .define_class => |i| try w.print(" %{s}", .{i.name}),
             .define_module => |i| try w.print(" %{s}", .{i.name}),
-            .makeblock => |i| {
-                try w.print(" ", .{});
-                try writeRef(w, i.self);
-                try w.print(", ", .{});
-                try writeRef(w, i.cref);
-                try w.print(", ", .{});
-                try writeRef(w, i.block);
-            },
-            .invokeblock => |i| {
-                try w.print(" ", .{});
-                try writeRef(w, i.block);
-                for (i.params.items) |p| {
-                    try w.print(", ", .{});
-                    try writeRef(w, p);
-                }
-            },
             .invokebuiltin => |i| {
                 try w.print(" %{s}", .{i.name});
                 for (i.params.items) |p| {
@@ -419,14 +358,6 @@ pub const IonGraph = struct {
                 try writeRef(w, i.condition);
                 try w.print(", block{d}, block{d}", .{ i.truthy.name, i.falsy.name });
             },
-            .leave => |i| {
-                try w.print(" ", .{});
-                try writeRef(w, i.in);
-            },
-            .tst => |i| {
-                try w.print(" ", .{});
-                try writeRef(w, i.in);
-            },
             .get_ep => |i| try w.print(" depth={d}", .{i.depth}),
             .getlocal => |i| {
                 try w.print(" ", .{});
@@ -439,22 +370,21 @@ pub const IonGraph = struct {
                 try w.print(", {d}, ", .{i.offset});
                 try writeRef(w, i.value);
             },
-            .new_hash => |i| {
-                try w.print(" ", .{});
-                try writeRef(w, i.size);
-            },
-            .aset => |i| {
-                try w.print(" ", .{});
-                try writeRef(w, i.recv);
-                try w.print(", ", .{});
-                try writeRef(w, i.key);
-                try w.print(", ", .{});
-                try writeRef(w, i.value);
-            },
             .get_global => |i| try w.print(" {s}", .{i.name}),
             .set_global => |i| {
                 try w.print(" {s}, ", .{i.name});
                 try writeRef(w, i.value);
+            },
+            // Operand-only instructions render as their value inputs in order,
+            // reflected off `inputIter` — same `<mnemonic>#<id>` refs, no per-op arm.
+            else => {
+                var it = insn.inputIter();
+                var first = true;
+                while (it.next()) |op| {
+                    try w.print("{s}", .{if (first) " " else ", "});
+                    first = false;
+                    try writeRef(w, op);
+                }
             },
         }
         return buf.written();

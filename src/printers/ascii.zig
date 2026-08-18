@@ -86,30 +86,6 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             try printOpnd(insn, w);
             try w.print(" = symconst :{s}", .{i.name});
         },
-        .loadnil => {
-            try printOpnd(insn, w);
-            try w.print(" = nil", .{});
-        },
-        .loadcref => {
-            try printOpnd(insn, w);
-            try w.print(" = cref", .{});
-        },
-        .loadblock => {
-            try printOpnd(insn, w);
-            try w.print(" = block", .{});
-        },
-        .getexception => {
-            try printOpnd(insn, w);
-            try w.print(" = getexc", .{});
-        },
-        .loadtrue => {
-            try printOpnd(insn, w);
-            try w.print(" = true", .{});
-        },
-        .loadfalse => {
-            try printOpnd(insn, w);
-            try w.print(" = false", .{});
-        },
         .getparam => |i| {
             try printOpnd(insn, w);
             try w.print(" = param {d}", .{i.index});
@@ -119,11 +95,6 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             try w.print(" = getconst ", .{});
             try printOpnd(i.cref, w);
             try w.print(", %{s}", .{i.name});
-        },
-        .get_cbase => |i| {
-            try printOpnd(insn, w);
-            try w.print(" = get_cbase ", .{});
-            try printOpnd(i.cref, w);
         },
         // No `vN =` prefix: this defines nothing, so naming a destination would
         // advertise a value the backend never allocates a register for.
@@ -189,15 +160,6 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             try printOpnd(i.block, w);
             try w.print(", arity={d}", .{i.arity});
         },
-        .invokeblock => |i| {
-            try printOpnd(insn, w);
-            try w.print(" = invkblock ", .{});
-            try printOpnd(i.block, w);
-            for (i.params.items) |p| {
-                try w.print(", ", .{});
-                try printOpnd(p, w);
-            }
-        },
         .invokebuiltin => |i| {
             try printOpnd(insn, w);
             try w.print(" = invokebuiltin %{s}", .{i.name});
@@ -205,11 +167,6 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
                 try w.print(", ", .{});
                 try printOpnd(p, w);
             }
-        },
-        .tst => |i| {
-            try printOpnd(insn, w);
-            try w.print(" = tst ", .{});
-            try printOpnd(i.in, w);
         },
         .get_ep => |i| {
             try printOpnd(insn, w);
@@ -235,11 +192,6 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             try w.print("setglobal {s}, ", .{i.name});
             try printOpnd(i.value, w);
         },
-        .new_hash => |i| {
-            try printOpnd(insn, w);
-            try w.print(" = new_hash ", .{});
-            try printOpnd(i.size, w);
-        },
         .aset => |i| {
             try w.print("aset ", .{});
             try printOpnd(i.recv, w);
@@ -248,12 +200,19 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             try w.print(", ", .{});
             try printOpnd(i.value, w);
         },
-        .phi => |i| {
+        // Everything else is `vN = mnemonic` followed by its value operands in
+        // order — reflected off `inputIter` so an operand-only instruction needs no
+        // arm here. Ops that carry a name, an immediate, or omit the `vN =` (the
+        // stores and terminators above) keep their own arm.
+        else => {
             try printOpnd(insn, w);
-            try w.print(" = phi", .{});
-            for (i.params.items, 0..) |p, idx| {
-                if (idx == 0) try w.print(" ", .{}) else try w.print(", ", .{});
-                try printOpnd(p, w);
+            try w.print(" = {s}", .{insn.data.mnemonic()});
+            var it = insn.data.inputIter();
+            var first = true;
+            while (it.next()) |op| {
+                try w.print("{s}", .{if (first) " " else ", "});
+                first = false;
+                try printOpnd(op, w);
             }
         },
     }

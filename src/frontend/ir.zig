@@ -308,6 +308,36 @@ pub const Instruction = union(InstructionName) {
         }
     }
 
+    /// display name for printers
+    pub fn mnemonic(self: Instruction) []const u8 {
+        return switch (self) {
+            .loadi => "iconst",
+            .loadfloat => "fconst",
+            .loadstr => "sconst",
+            .loadsym => "symconst",
+            .loadnil => "nil",
+            .loadtrue => "true",
+            .loadfalse => "false",
+            .loadcref => "cref",
+            .loadblock => "block",
+            .getexception => "getexc",
+            .getparam => "param",
+            .get_constant => "getconst",
+            .set_constant => "setconst",
+            .get_global => "getglobal",
+            .set_global => "setglobal",
+            .define_method => "def_method",
+            .definesmethod => "def_smethod",
+            .define_class => "def_class",
+            .define_module => "def_module",
+            .makeblock => "mkblock",
+            .invokeblock => "invkblock",
+            .cond => "brif",
+            .leave => "return",
+            else => @tagName(self),
+        };
+    }
+
     pub fn effectsOf(self: Instruction) Effect {
         return switch (self) {
             // Pure: no reads or writes of any heap.
