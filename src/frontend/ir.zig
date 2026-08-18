@@ -62,6 +62,15 @@ pub const InputIter = struct {
     rest: []const *Insn = &[_]*Insn{},
     idx: usize = 0,
 
+    fn setFixed(self: *InputIter, comptime i: usize, insn: *Insn) void {
+        switch (i) {
+            0 => self.head = insn,
+            1 => self.head2 = insn,
+            2 => self.head3 = insn,
+            else => @compileError("instruction has more than 3 fixed operands; widen InputIter"),
+        }
+    }
+
     pub fn next(self: *InputIter) ?*Insn {
         if (self.head) |h| {
             self.head = null;
@@ -255,44 +264,27 @@ pub const Instruction = union(InstructionName) {
     },
 
     pub fn inputIter(self: Instruction) InputIter {
-        return switch (self) {
-            .call => |x| .{ .head = x.recv, .head2 = x.block, .rest = x.params.items },
-            .cond => |x| .{ .head = x.condition },
-            .leave => |x| .{ .head = x.in },
-            .tst => |x| .{ .head = x.in },
-            .phi => |x| .{ .rest = x.params.items },
-            .define_method => |x| .{ .head = x.recv, .head2 = x.cref },
-            .definesmethod => |x| .{ .head = x.recv, .head2 = x.cref },
-            .define_class => |x| .{ .head = x.cbase, .head2 = x.cref, .head3 = x.superclass },
-            // Same inputs as `define_class`, minus the superclass a module cannot have.
-            .define_module => |x| .{ .head = x.cbase, .head2 = x.cref },
-            .makeblock => |x| .{ .head = x.self, .head2 = x.cref, .head3 = x.block },
-            .invokeblock => |x| .{ .head = x.block, .rest = x.params.items },
-            .invokebuiltin => |x| .{ .rest = x.params.items },
-            .get_constant => |x| .{ .head = x.cref },
-            .set_constant => |x| .{ .head = x.cref, .head2 = x.value },
-            .get_cbase => |x| .{ .head = x.cref },
-            .getlocal => |x| .{ .head = x.ep },
-            .setlocal => |x| .{ .head = x.ep, .head2 = x.value },
-            .set_global => |x| .{ .head = x.value },
-            .new_hash => |x| .{ .head = x.size },
-            .aset => |x| .{ .head = x.recv, .head2 = x.key, .head3 = x.value },
-            .getparam,
-            .get_global,
-            .get_ep,
-            .jump,
-            .loadi,
-            .loadfloat,
-            .loadstr,
-            .loadsym,
-            .loadnil,
-            .loadtrue,
-            .loadfalse,
-            .loadcref,
-            .loadblock,
-            .getexception,
-            => .{},
-        };
+        var iter: InputIter = .{};
+        switch (self) {
+            inline else => |payload| {
+                const info = @typeInfo(@TypeOf(payload)).@"struct";
+                comptime var fixed: usize = 0;
+                inline for (info.field_names, info.field_types) |name, F| {
+                    if (F == *Insn) {
+                        iter.setFixed(fixed, @field(payload, name));
+                        fixed += 1;
+                    } else if (F == ?*Insn) {
+                        // Reserve the slot at comptime regardless; fill it only when
+                        // the optional operand is actually present (a blockless call).
+                        if (@field(payload, name)) |p| iter.setFixed(fixed, p);
+                        fixed += 1;
+                    } else if (F == std.ArrayList(*Insn)) {
+                        iter.rest = @field(payload, name).items;
+                    }
+                }
+            },
+        }
+        return iter;
     }
 
     pub fn effectsOf(self: Instruction) Effect {
