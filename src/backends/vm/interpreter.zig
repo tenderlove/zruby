@@ -926,59 +926,22 @@ const Views = struct {
 /// by aliasing the leftover bytes onto real opcodes, so a corrupt word executes some
 /// other instruction instead of failing. `_` costs `cmp`/`b.hs` per dispatch and says
 /// what happened.
-pub const Op = enum(u8) {
-    mov,
-    load,
-    store,
-    load_cref,
-    load_block,
-    load_const,
-    new_string,
-    load_symbol,
-    get_constant,
-    set_constant,
-    get_cbase,
-    tst,
-    define_method,
-    definesmethod,
-    define_module,
-    define_class,
-    make_block,
-    invoke_block,
-    call,
-    push2,
-    pop2,
-    frame_setup,
-    frame_teardown,
-    jump,
-    brif,
-    leave,
-    get_ep,
-    getlocal,
-    setlocal,
-    get_exception,
-    new_hash,
-    aset,
-    invoke_builtin,
-    set_global,
-    get_global,
-    _,
+pub const Op = opEnum: {
+    // Generate all of the op codes from LIR instructions.  Same name / order
+    const names = @typeInfo(lir.LirInsn).@"union".field_names;
+    var nm: [names.len][]const u8 = undefined;
+    var values: [names.len]u8 = undefined;
+    for (names, 0..) |n, i| {
+        nm[i] = n;
+        values[i] = @intCast(i);
+    }
+    break :opEnum @Enum(u8, .nonexhaustive, &nm, &values);
 };
 
 /// Opcodes are dense from 0, so this is also the first *invalid* op byte, which is
 /// what the rejection test needs. `field_names` excludes `_`, so this stays a count of
 /// the real opcodes.
 const op_count = @typeInfo(Op).@"enum".field_names.len;
-
-comptime {
-    // One opcode per LIR instruction, same names in the same order. `encode`'s
-    // switch already fails to compile on a new `LirInsn` member, but that failure
-    // says "unhandled prong" where this one says "add an opcode".
-    const ops = @typeInfo(Op).@"enum".field_names;
-    const insns = @typeInfo(lir.LirInsn).@"union".field_names;
-    std.debug.assert(ops.len == insns.len);
-    for (ops, insns) |o, i| std.debug.assert(std.mem.eql(u8, o, i));
-}
 
 pub const Mov = packed struct(u64) { op: Op, dst: u8, src: u8, _pad: u40 = 0 };
 /// Same bits as `Mov`, deliberately a different type: a push names two stack
