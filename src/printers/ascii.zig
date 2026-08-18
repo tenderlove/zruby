@@ -227,6 +227,14 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             try w.print(", {d}, ", .{i.offset});
             try printOpnd(i.value, w);
         },
+        .get_global => |i| {
+            try printOpnd(insn, w);
+            try w.print(" = getglobal {s}", .{i.name});
+        },
+        .set_global => |i| {
+            try w.print("setglobal {s}, ", .{i.name});
+            try printOpnd(i.value, w);
+        },
         .new_hash => |i| {
             try printOpnd(insn, w);
             try w.print(" = new_hash ", .{});

@@ -325,6 +325,7 @@ pub const Scope = struct {
                         x.cref = x.cref.resolve();
                         x.value = x.value.resolve();
                     },
+                    .set_global => |*x| x.value = x.value.resolve(),
                     .cond => |*x| x.condition = x.condition.resolve(),
                     .leave => |*x| x.in = x.in.resolve(),
                     .phi => |*x| {
@@ -373,7 +374,7 @@ pub const Scope = struct {
                         x.value = x.value.resolve();
                     },
                     // No instruction-typed operands.
-                    .getparam, .get_ep, .jump, .loadi, .loadfloat, .loadstr, .loadsym, .loadnil, .loadtrue, .loadfalse, .loadcref, .loadblock, .getexception => {},
+                    .get_global, .getparam, .get_ep, .jump, .loadi, .loadfloat, .loadstr, .loadsym, .loadnil, .loadtrue, .loadfalse, .loadcref, .loadblock, .getexception => {},
                 }
             }
         }
@@ -596,6 +597,14 @@ pub const Scope = struct {
 
     pub fn pushSetConstant(self: *Scope, cref: *Insn, name: []const u8, value: *Insn) !*Insn {
         return try self.pushInsn(.{ .set_constant = .{ .cref = cref, .name = name, .value = value } });
+    }
+
+    pub fn pushSetGlobalVariable(self: *Scope, name: []const u8, value: *Insn) !void {
+        _ = try self.pushInsn(.{ .set_global = .{ .name = name, .value = value } });
+    }
+
+    pub fn pushGetGlobalVariable(self: *Scope, name: []const u8) !*Insn {
+        return try self.pushInsn(.{ .get_global = .{ .name = name } });
     }
 
     pub fn pushGetCbase(self: *Scope, cref: *Insn) !*Insn {

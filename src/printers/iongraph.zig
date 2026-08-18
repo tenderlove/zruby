@@ -265,7 +265,8 @@ pub const IonGraph = struct {
                 try out.append(a, @intCast(x.key.id));
                 try out.append(a, @intCast(x.value.id));
             },
-            .getparam, .get_ep, .jump, .loadi, .loadfloat, .loadstr, .loadsym, .loadnil, .loadtrue, .loadfalse, .loadcref, .loadblock, .getexception => {},
+            .set_global => |x| try out.append(a, @intCast(x.value.id)),
+            .getparam, .get_ep, .jump, .loadi, .loadfloat, .loadstr, .loadsym, .loadnil, .loadtrue, .loadfalse, .loadcref, .loadblock, .getexception, .get_global => {},
         }
     }
 
@@ -363,6 +364,8 @@ pub const IonGraph = struct {
             .setlocal => "setlocal",
             .new_hash => "new_hash",
             .aset => "aset",
+            .get_global => "getglobal",
+            .set_global => "setglobal",
             .get_constant => "getconst",
             .set_constant => "setconst",
             .get_cbase => "get_cbase",
@@ -500,6 +503,11 @@ pub const IonGraph = struct {
                 try w.print(", ", .{});
                 try writeRef(w, i.key);
                 try w.print(", ", .{});
+                try writeRef(w, i.value);
+            },
+            .get_global => |i| try w.print(" {s}", .{i.name}),
+            .set_global => |i| {
+                try w.print(" {s}, ", .{i.name});
                 try writeRef(w, i.value);
             },
         }

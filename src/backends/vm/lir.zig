@@ -122,6 +122,8 @@ pub const LirInsn = union(enum) {
     new_hash: struct { dst: Reg, size: Reg },
     aset: struct { recv: Reg, key: Reg, value: Reg },
     invoke_builtin: struct { index: u16, argc: u8 },
+    set_global: struct { name: []const u8, src: Reg },
+    get_global: struct { dst: Reg, name: []const u8 },
 };
 
 /// Allocate registers for `func` and lower it to a flat LIR.
@@ -439,6 +441,14 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval, sp
                 .get_cbase => |x| try out.append(mem, .{ .get_cbase = .{
                     .dst = site.write(insn),
                     .cref = try site.read(x.cref),
+                } }),
+                .get_global => |x| try out.append(mem, .{ .get_global = .{
+                    .dst = site.write(insn),
+                    .name = x.name,
+                } }),
+                .set_global => |x| try out.append(mem, .{ .set_global = .{
+                    .src = try site.read(x.value),
+                    .name = x.name,
                 } }),
                 .tst => |x| try out.append(mem, .{ .tst = .{
                     .dst = site.write(insn),
@@ -1200,6 +1210,8 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
         .new_hash => "new_hash",
         .aset => "aset",
         .invoke_builtin => "invkbuiltin",
+        .get_global => "getglobal",
+        .set_global => "setglobal",
     });
 
     switch (insn) {
@@ -1340,6 +1352,14 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
             try writeReg(x.size, w);
+        },
+        .get_global => |x| {
+            try writeReg(x.dst, w);
+            try w.print(" (\"{s}\")", .{ x.name });
+        },
+        .set_global => |x| {
+            try writeReg(x.src, w);
+            try w.print(" (\"{s}\")", .{ x.name });
         },
         .aset => |x| {
             try writeReg(x.recv, w);

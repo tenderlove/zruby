@@ -741,6 +741,20 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
+            .get_global => {
+                const x: GetGlobal = @bitCast(v.words[pc]);
+                regs[x.dst] = self.rt.globalGet(v.syms[x.sym]);
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
+            .set_global => {
+                const x: SetGlobal = @bitCast(v.words[pc]);
+                self.sp = sp;
+                try self.rt.globalSet(v.syms[x.sym], regs[x.src]);
+                v.reload();
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
             // Every byte is a valid `Op`, so this is where a word that is not an
             // instruction stops. Costs one compare and one not-taken branch per
             // dispatch, with this body laid out cold, away from the loop.
@@ -946,6 +960,8 @@ pub const Op = enum(u8) {
     new_hash,
     aset,
     invoke_builtin,
+    set_global,
+    get_global,
     _,
 };
 
@@ -980,6 +996,8 @@ pub const Str = packed struct(u64) { op: Op, dst: u8, lit: u16, _pad: u32 = 0 };
 /// Same widths as `Str` and deliberately a different type: `sym` indexes the *symbol*
 /// pool, and a site that fed one of these to the literal pool would be a bug.
 pub const Sym = packed struct(u64) { op: Op, dst: u8, sym: u16, _pad: u32 = 0 };
+pub const GetGlobal = packed struct(u64) { op: Op, dst: u8, sym: u16, _pad: u32 = 0 };
+pub const SetGlobal = packed struct(u64) { op: Op, src: u8, sym: u16, _pad: u32 = 0 };
 pub const GetConstant = packed struct(u64) { op: Op, dst: u8, cref: u8, sym: u16, _pad: u24 = 0 };
 /// Same three operand widths as `GetConstant` and deliberately a different type: the
 /// register here is read, not written, and a site that reads `x.dst` off one of these
@@ -1045,6 +1063,8 @@ pub const Encoded = union(Op) {
     new_hash: NewHash,
     aset: Aset,
     invoke_builtin: InvokeBuiltin,
+    set_global: SetGlobal,
+    get_global: GetGlobal,
 };
 
 /// The checked read, for the disassembler and for tests.
@@ -1088,6 +1108,8 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .new_hash => .{ .new_hash = @bitCast(word) },
         .aset => .{ .aset = @bitCast(word) },
         .invoke_builtin => .{ .invoke_builtin = @bitCast(word) },
+        .set_global => .{ .set_global = @bitCast(word) },
+        .get_global => .{ .get_global = @bitCast(word) },
         _ => error.InvalidOpcode,
     };
 }
@@ -1228,6 +1250,16 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
         .load_symbol => |x| @bitCast(Sym{
             .op = .load_symbol,
             .dst = try p.reg(x.dst),
+            .sym = try p.symbolIndex(x.name),
+        }),
+        .get_global => |x| @bitCast(GetGlobal{
+            .op = .get_global,
+            .dst = try p.reg(x.dst),
+            .sym = try p.symbolIndex(x.name),
+        }),
+        .set_global => |x| @bitCast(SetGlobal{
+            .op = .set_global,
+            .src = try p.reg(x.src),
             .sym = try p.symbolIndex(x.name),
         }),
         .get_constant => |x| @bitCast(GetConstant{
@@ -1532,6 +1564,8 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
         .invoke_builtin => |x| .{ .invoke_builtin = .{ .index = x.index, .argc = x.argc } },
         .setlocal => |x| .{ .setlocal = .{ .ep = x.ep, .offset = x.offset, .src = x.src } },
         .get_exception => |x| .{ .get_exception = .{ .dst = x.dst } },
+        .get_global => |x| .{ .get_global = .{ .dst = x.dst, .name = try symbolAt(rt, iseq, x.sym) } },
+        .set_global => |x| .{ .set_global = .{ .name = try symbolAt(rt, iseq, x.sym), .src = x.src } },
     };
 }
 
@@ -2049,7 +2083,7 @@ test "decode rejects a word that is not an instruction" {
     try testing.expectError(error.InvalidOpcode, decode(0xffff_ffff_ffff_ffff));
     try testing.expectError(error.InvalidOpcode, decode(op_count));
     // And the last valid opcode is valid, so the boundary above is the right one.
-    try testing.expectEqual(Op.invoke_builtin, @as(Op, try decode(op_count - 1)));
+    try testing.expectEqual(Op.get_global, @as(Op, try decode(op_count - 1)));
 }
 
 test "one word per instruction, so a lir target is already a word index" {
@@ -2932,10 +2966,7 @@ test "a frame entered over a used stack region exposes none of the previous fram
 test "eval reports a method it cannot dispatch" {
     const mem = testing.allocator;
 
-    // `puts` is a real call the compiler emits and the VM has no answer for. Not an
-    // encoding failure — the word decodes fine and names a method nothing implements.
-    // "for nil" because top-level `self` is `nil` here; CRuby's is `main`, an Object.
-    try expectRaise(mem, "puts 1", "eNoMethodError", "undefined method 'puts' for nil");
+    try expectRaise(mem, "no_such_method 1", "eNoMethodError", "undefined method 'no_such_method' for nil");
     // A defined operator on operands it does not accept. Via a local because the
     // compiler cannot pass a literal `nil` or `true` as an argument yet.
     try expectRaise(mem,

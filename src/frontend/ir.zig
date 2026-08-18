@@ -21,6 +21,8 @@ pub const InstructionName = enum {
     get_ep,
     getlocal,
     setlocal,
+    get_global,
+    set_global,
     cond,
     jump,
     leave,
@@ -174,6 +176,15 @@ pub const Instruction = union(InstructionName) {
         value: *Insn,
     },
 
+    get_global: struct {
+        name: []const u8,
+    },
+
+    set_global: struct {
+        name: []const u8,
+        value: *Insn,
+    },
+
     cond: struct {
         condition: *Insn,
         truthy: *BasicBlock,
@@ -263,9 +274,11 @@ pub const Instruction = union(InstructionName) {
             .get_cbase => |x| .{ .head = x.cref },
             .getlocal => |x| .{ .head = x.ep },
             .setlocal => |x| .{ .head = x.ep, .head2 = x.value },
+            .set_global => |x| .{ .head = x.value },
             .new_hash => |x| .{ .head = x.size },
             .aset => |x| .{ .head = x.recv, .head2 = x.key, .head3 = x.value },
             .getparam,
+            .get_global,
             .get_ep,
             .jump,
             .loadi,
@@ -305,6 +318,8 @@ pub const Instruction = union(InstructionName) {
             // Env frame slots.
             .getlocal => Effect.readOnly(.Locals),
             .setlocal => Effect.writeOnly(.Locals),
+            .get_global => Effect.readOnly(.Heap),
+            .set_global => Effect.writeOnly(.Heap),
 
             // Constant table. `get_constant` can raise NameError, so it writes
             // `Control` (which is what keeps it critical); `get_cbase` cannot.

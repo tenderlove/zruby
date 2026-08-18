@@ -135,6 +135,8 @@ pub const Runtime = struct {
     /// field walk in `forEachRoot` roots it with no list to update.
     top_cref: Value = Value.absent,
 
+    global_variables: Value = Value.absent,
+
     id_initialize: SymbolId = @enumFromInt(std.math.maxInt(u32)),
     /// `hash` and `eql?`, interned up front because `ObjectKeyOps` dispatches them
     /// once per probe step and interning allocates.
@@ -432,6 +434,22 @@ pub const Runtime = struct {
         // against `Object`'s table — the counterpart to `defineConst`/`constSet` binding
         // there. `null` when no constant by that name is bound.
         return self.cObject.cast(RClass).constGet(id);
+    }
+
+    pub fn globalGet(self: *const Runtime, id: SymbolId) Value {
+        if (!self.global_variables.isHeapObject()) return Value.qnil;
+        return self.global_variables.cast(hash.SymbolIdHash).get(id) orelse Value.qnil;
+    }
+
+    pub fn globalSet(self: *Runtime, id: SymbolId, val: Value) !void {
+        // Allocating the table can fire a GC that moves `val`; hold it across the init.
+        const scope = self.heap.scope();
+        defer scope.release();
+        const held = scope.holdRef(val);
+        if (!self.global_variables.isHeapObject()) {
+            self.global_variables = try hash.SymbolIdHash.init(&self.heap, 4, Value.absent);
+        }
+        try self.global_variables.cast(hash.SymbolIdHash).put(&self.heap, id, held.get());
     }
 
     pub fn crefConstGet(self: *const Runtime, cref: Value, id: SymbolId) ?Value {

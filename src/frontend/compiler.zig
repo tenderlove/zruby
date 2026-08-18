@@ -51,6 +51,8 @@ pub const Compiler = struct {
             c.PM_ELSE_NODE => try cc.compileElseNode(scope, @ptrCast(node)),
             c.PM_FALSE_NODE => try cc.compileFalseNode(scope, @ptrCast(node)),
             c.PM_FLOAT_NODE => try cc.compileFloatNode(scope, @ptrCast(node)),
+            c.PM_GLOBAL_VARIABLE_READ_NODE => try cc.compileGlobalVariableReadNode(scope, @ptrCast(node)),
+            c.PM_GLOBAL_VARIABLE_WRITE_NODE => try cc.compileGlobalVariableWriteNode(scope, @ptrCast(node)),
             c.PM_HASH_NODE => try cc.compileHashNode(scope, @ptrCast(node)),
             c.PM_IF_NODE => try cc.compileIfNode(scope, @ptrCast(node)),
             c.PM_INTEGER_NODE => try cc.compileIntegerNode(scope, @ptrCast(node)),
@@ -674,6 +676,18 @@ pub const Compiler = struct {
         if (!scope.currentBlock().isTerminated()) _ = try scope.pushLeave(last_op);
 
         return scope;
+    }
+
+    fn compileGlobalVariableReadNode(cc: *Compiler, scope: *Scope, node: *const c.pm_global_variable_read_node_t) !*Insn {
+        const name = try cc.globals.getString(cc.stringFromId(node.*.name));
+        return try scope.pushGetGlobalVariable(name);
+    }
+
+    fn compileGlobalVariableWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_global_variable_write_node_t) !*Insn {
+        const name = try cc.globals.getString(cc.stringFromId(node.*.name));
+        const value = try cc.compileNode(scope, @ptrCast(node.*.value));
+        try scope.pushSetGlobalVariable(name, value);
+        return value;
     }
 
     fn compileHashNode(cc: *Compiler, scope: *Scope, node: *const c.pm_hash_node_t) !*Insn {
