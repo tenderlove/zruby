@@ -124,6 +124,9 @@ pub const LirInsn = union(enum) {
     invoke_builtin: struct { index: u16, argc: u8 },
     set_global: struct { name: []const u8, src: Reg },
     get_global: struct { dst: Reg, name: []const u8 },
+    push_arg: struct { src: Reg },
+    load_incoming: struct { dst: Reg, back: u16 },
+    drop_args: struct { count: u16 },
 };
 
 /// Allocate registers for `func` and lower it to a flat LIR.
@@ -274,7 +277,7 @@ fn hintCallingConvention(intervals: []Interval, func: *Function) !void {
             .phi => continue,
             else => break,
         };
-        if (x.index >= max_args) return error.TooManyArguments;
+        if (x.index >= max_args) continue;
         // Dead parameters are dropped by DCE and have no interval to hint; the
         // ones left are not necessarily `arg(0), arg(1), ...` in order, which is
         // the same reason `entryCopies` has to be a parallel copy.
@@ -366,6 +369,8 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval, sp
             try out.append(mem, .{ .frame_setup = frame });
             // Copy entry parameters in to their assign regs.
             try emitParallel(mem, arena, &out, try entryCopies(arena, layout, b));
+            // Then reload any parameters that overflowed the register window.
+            try emitIncomingLoads(mem, &out, layout, b, func.arity);
         }
         if (head[b.name]) |copies| try emitParallel(mem, arena, &out, copies);
 
@@ -697,7 +702,7 @@ fn entryCopies(arena: std.mem.Allocator, layout: Layout, entry: *BasicBlock) ![]
             .phi => continue,
             else => break,
         };
-        if (x.index >= max_args) return error.TooManyArguments;
+        if (x.index >= max_args) continue;
         const move: Move = .{
             .src = .{ .reg = arg(@intCast(x.index)) },
             .dst = layout.homeOf(insn),
@@ -705,6 +710,39 @@ fn entryCopies(arena: std.mem.Allocator, layout: Layout, entry: *BasicBlock) ![]
         if (!move.isIdentity()) try parallel.append(arena, move);
     }
     return parallel.toOwnedSlice(arena);
+}
+
+/// Emit `load_incoming` for each parameter that arrived on the stack rather than in
+/// an argument register (index `>= max_args`). Runs right after `entryCopies`, so the
+/// argument-register parcopy is finished and `reload_a` is free for a spilled home.
+/// A param at `index` sits at `fp - (argc - index)`.
+fn emitIncomingLoads(
+    mem: std.mem.Allocator,
+    out: *std.ArrayList(LirInsn),
+    layout: Layout,
+    entry: *BasicBlock,
+    arity: function_mod.Arity,
+) !void {
+    const argc = arity.argc();
+    var it = entry.instructionIter(.{});
+    while (it.next()) |insn| {
+        if (insn.alias != null) continue;
+        const x = switch (insn.data) {
+            .getparam => |x| x,
+            .phi => continue,
+            else => break,
+        };
+        if (x.index < max_args) continue;
+        const back: u16 = argc - @as(u16, @intCast(x.index));
+        switch (layout.homeOf(insn)) {
+            .reg => |r| try out.append(mem, .{ .load_incoming = .{ .dst = r, .back = back } }),
+            // A spilled parameter: land it in a scratch, then store it home.
+            .slot => |s| {
+                try out.append(mem, .{ .load_incoming = .{ .dst = reload_a, .back = back } });
+                try out.append(mem, .{ .store = .{ .slot = s, .src = reload_a } });
+            },
+        }
+    }
 }
 
 /// The call sequence: save what spans the call, move the receiver and arguments
@@ -751,10 +789,26 @@ fn emitCall(
     const pos = insn.resolve().id;
 
     const argc = call.params.items.len + 1; // +1 for the receiver
-    if (argc > max_args) return error.TooManyArguments;
 
     const saved = try survivors(arena, layout.intervals, pos);
     try emitPushRun(mem, out, saved);
+
+    // Arguments past the register window spill to the stack, pushed after the
+    // survivors so they land just below the callee's `fp` (see `load_incoming`).
+    // Param `i` takes argument register `arg(i + 1)`, so it overflows once
+    // `i + 1 >= max_args`. Pushed in index order, the last one ends up topmost —
+    // the `back == 1` slot the callee reads first. Emitted before the argument
+    // parcopy so a value still sitting in an argument register is read intact.
+    const reg_params = @min(call.params.items.len, max_args - 1);
+    for (call.params.items[reg_params..]) |param| {
+        switch (layout.homeOf(param)) {
+            .reg => |r| try out.append(mem, .{ .push_arg = .{ .src = r } }),
+            .slot => |s| {
+                try out.append(mem, .{ .load = .{ .dst = reload_a, .slot = s } });
+                try out.append(mem, .{ .push_arg = .{ .src = reload_a } });
+            },
+        }
+    }
 
     // Read every operand's home *before* emitting any copy: they are all sources
     // of one parallel copy, so an argument still in an argument register reads as
@@ -764,7 +818,7 @@ fn emitCall(
     var parallel: std.ArrayList(Move) = .empty;
     defer parallel.deinit(arena);
     try appendMove(arena, &parallel, layout.homeOf(call.recv), .{ .reg = arg(0) });
-    for (call.params.items, 0..) |param, i| {
+    for (call.params.items[0..reg_params], 0..) |param, i| {
         try appendMove(arena, &parallel, layout.homeOf(param), .{ .reg = arg(@intCast(i + 1)) });
     }
     // The block rides the same parallel copy into its staging register: its
@@ -780,6 +834,10 @@ fn emitCall(
         .argc = @intCast(argc),
         .has_block = call.block != null,
     } });
+
+    // Caller-cleanup: drop the overflow arguments now that the call has returned
+    const overflow = call.params.items.len - reg_params;
+    if (overflow > 0) try out.append(mem, .{ .drop_args = .{ .count = @intCast(overflow) } });
 
     try emitResultTail(mem, out, layout, insn, saved);
 }
@@ -1030,6 +1088,8 @@ fn verify(insns: []const LirInsn) !void {
     var stack: [total_regs]Reg = undefined;
     var depth: usize = 0;
 
+    var arg_depth: usize = 0;
+
     for (insns) |insn| {
         switch (insn) {
             .jump => |x| {
@@ -1055,6 +1115,7 @@ fn verify(insns: []const LirInsn) !void {
                 if (x.slot >= (slots orelse return error.SlotBeforeFrame)) return error.SlotOutOfFrame;
             },
             .push2 => |x| {
+                if (arg_depth != 0) return error.ArgsSpanSurvivorRun;
                 if (depth + 2 > stack.len) return error.PushStackOverflow;
                 // `a` first, so `b` ends up on top. Storing them in that order is
                 // what makes the check below sensitive to the operand reversal and
@@ -1064,12 +1125,18 @@ fn verify(insns: []const LirInsn) !void {
                 depth += 2;
             },
             .pop2 => |x| {
+                if (arg_depth != 0) return error.ArgsSpanSurvivorRun;
                 if (depth < 2) return error.PopWithoutPush;
                 // Reversed: `a` comes off the top, `b` from underneath it.
                 if (stack[depth - 1] != x.a or stack[depth - 2] != x.b) {
                     return error.PopDisagreesWithPush;
                 }
                 depth -= 2;
+            },
+            .push_arg => arg_depth += 1,
+            .drop_args => |x| {
+                if (arg_depth < x.count) return error.DropWithoutPush;
+                arg_depth -= x.count;
             },
             else => {},
         }
@@ -1082,6 +1149,7 @@ fn verify(insns: []const LirInsn) !void {
     // pops missing, pop the other site's registers without disagreeing. Same
     // detection, coarser location.
     if (depth != 0) return error.PushWithoutPop;
+    if (arg_depth != 0) return error.PushWithoutPop;
 }
 
 /// Compile `func` and every function nested in it, and write the result as text.
@@ -1212,6 +1280,9 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
         .invoke_builtin => "invkbuiltin",
         .get_global => "getglobal",
         .set_global => "setglobal",
+        .push_arg => "push_arg",
+        .load_incoming => "load_incoming",
+        .drop_args => "drop_args",
     });
 
     switch (insn) {
@@ -1368,6 +1439,12 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try w.print(", ", .{});
             try writeReg(x.value, w);
         },
+        .push_arg => |x| try writeReg(x.src, w),
+        .load_incoming => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", fp-{d}", .{x.back});
+        },
+        .drop_args => |x| try w.print("{d}", .{x.count}),
     }
 }
 
@@ -1629,6 +1706,37 @@ test "verify rejects a pop2 with nothing pushed" {
         .{ .leave = .{ .src = 0 } },
     };
     try std.testing.expectError(error.PopWithoutPush, verify(&insns));
+}
+
+test "verify rejects an overflow arg push nothing drops" {
+    const insns = [_]LirInsn{
+        .{ .push_arg = .{ .src = 3 } },
+        .{ .call = .{ .name = "wide", .argc = 9 } },
+        .{ .leave = .{ .src = 0 } },
+    };
+    try std.testing.expectError(error.PushWithoutPop, verify(&insns));
+}
+
+test "verify rejects dropping more overflow args than were pushed" {
+    const insns = [_]LirInsn{
+        .{ .push_arg = .{ .src = 3 } },
+        .{ .call = .{ .name = "wide", .argc = 9 } },
+        .{ .drop_args = .{ .count = 2 } },
+        .{ .leave = .{ .src = 0 } },
+    };
+    try std.testing.expectError(error.DropWithoutPush, verify(&insns));
+}
+
+test "verify rejects popping survivors while overflow args are still up" {
+    const insns = [_]LirInsn{
+        .{ .push2 = .{ .a = 0, .b = 1 } },
+        .{ .push_arg = .{ .src = 2 } },
+        .{ .call = .{ .name = "wide", .argc = 9 } },
+        // Missing `drop_args` before the survivor pop.
+        .{ .pop2 = .{ .a = 1, .b = 0 } },
+        .{ .leave = .{ .src = 0 } },
+    };
+    try std.testing.expectError(error.ArgsSpanSurvivorRun, verify(&insns));
 }
 
 /// Position of the first instruction with the given tag, for tests that need to

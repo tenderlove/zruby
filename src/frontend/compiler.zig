@@ -639,6 +639,8 @@ pub const Compiler = struct {
             keywords_list = &params.*.keywords;
             posts_list = &params.*.posts;
 
+            scope.arity = .{ .required = @intCast(params.*.requireds.size) };
+
             // `nodes` is null when the list is empty (`def foo(&b)`), and
             // slicing a null [*c] pointer traps even at length zero.
             if (requireds_list) |listptr| {

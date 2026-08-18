@@ -146,6 +146,21 @@ pub const Interval = struct {
     }
 };
 
+/// The shape of a function's parameters, built once at compile time from the parse
+/// tree and carried on the `Function`. Only required positionals exist today; optional,
+/// rest, post, keyword, and block counts join it as the calling convention grows. The
+/// backend reads it to place and bind arguments — never re-deriving it from the IR.
+pub const Arity = struct {
+    /// Required positional parameters, receiver excluded.
+    required: u16 = 0,
+
+    /// Incoming argument count with the receiver — what a caller passes and the
+    /// prologue distributes across parameters.
+    pub fn argc(self: Arity) u16 {
+        return self.required + 1;
+    }
+};
+
 pub const Function = struct {
     mem: std.mem.Allocator,
     arena: std.heap.ArenaAllocator, // Owns insns
@@ -155,6 +170,7 @@ pub const Function = struct {
     children: []const *Function,
     insn_count: u64,
     env_size: u16,
+    arity: Arity = .{},
     memory_table: std.AutoHashMapUnmanaged(*Insn, *memory_ssa.MemoryAccess) = .empty,
 
     pub fn getMemoryAccess(self: *const Function, insn: *Insn) ?*memory_ssa.MemoryAccess {
@@ -420,6 +436,7 @@ pub const Function = struct {
         head: *BasicBlock,
         children: []const *Function,
         env_size: u16,
+        arity: Arity,
         memory_table: std.AutoHashMapUnmanaged(*Insn, *memory_ssa.MemoryAccess),
     ) !*Function {
         const cfg = try mem.create(Function);
@@ -435,6 +452,7 @@ pub const Function = struct {
             .insn_count = try numberInsns(rpo),
             .children = children,
             .env_size = env_size,
+            .arity = arity,
             .memory_table = memory_table,
         };
 

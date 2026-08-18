@@ -43,6 +43,7 @@ pub const Scope = struct {
     name: []const u8,
     /// This scope's Ruby locals, in the order Prism lists them
     locals: []const []const u8 = &.{},
+    arity: function.Arity = .{},
 
     /// Blocks and "rescue" force env to exist. We have to read / write locals
     /// in memory for those cases.
@@ -370,6 +371,7 @@ pub const Scope = struct {
             self.entry_block,
             try self.children.toOwnedSlice(self.allocator),
             self.envSize(),
+            self.arity,
             mem_table_out,
         );
 

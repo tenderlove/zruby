@@ -755,6 +755,31 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
+            .push_arg => {
+                const x: PushArg = @bitCast(v.words[pc]);
+                if (sp + 1 > self.stack.len) {
+                    self.sp = sp;
+                    try self.intoHandler(self.overflow(), cursor, entry_sp);
+                    continue :vm v.opAt(pc);
+                }
+                self.stack[sp] = regs[x.src];
+                sp += 1;
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
+            // Read an incoming argument the caller spilled just below this frame's `fp`.
+            .load_incoming => {
+                const x: LoadIncoming = @bitCast(v.words[pc]);
+                regs[x.dst] = self.stack[fp - x.back];
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
+            .drop_args => {
+                const x: DropArgs = @bitCast(v.words[pc]);
+                sp -= x.count;
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
             // Every byte is a valid `Op`, so this is where a word that is not an
             // instruction stops. Costs one compare and one not-taken branch per
             // dispatch, with this body laid out cold, away from the loop.
@@ -991,6 +1016,9 @@ pub const Aset = packed struct(u64) { op: Op, recv: u8, key: u8, value: u8, _pad
 /// `index` selects the native fn from `primitive.table`; `argc` counts `self`.
 /// No symbol-pool entry — the index is the resolution.
 pub const InvokeBuiltin = packed struct(u64) { op: Op, argc: u8, index: u16, _pad: u32 = 0 };
+pub const PushArg = packed struct(u64) { op: Op, src: u8, _pad: u48 = 0 };
+pub const LoadIncoming = packed struct(u64) { op: Op, dst: u8, back: u16, _pad: u32 = 0 };
+pub const DropArgs = packed struct(u64) { op: Op, _pad0: u8 = 0, count: u16, _pad: u32 = 0 };
 
 pub const Encoded = union(Op) {
     mov: Mov,
@@ -1028,6 +1056,9 @@ pub const Encoded = union(Op) {
     invoke_builtin: InvokeBuiltin,
     set_global: SetGlobal,
     get_global: GetGlobal,
+    push_arg: PushArg,
+    load_incoming: LoadIncoming,
+    drop_args: DropArgs,
 };
 
 /// The checked read, for the disassembler and for tests.
@@ -1073,6 +1104,9 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .invoke_builtin => .{ .invoke_builtin = @bitCast(word) },
         .set_global => .{ .set_global = @bitCast(word) },
         .get_global => .{ .get_global = @bitCast(word) },
+        .push_arg => .{ .push_arg = @bitCast(word) },
+        .load_incoming => .{ .load_incoming = @bitCast(word) },
+        .drop_args => .{ .drop_args = @bitCast(word) },
         _ => error.InvalidOpcode,
     };
 }
@@ -1348,6 +1382,13 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
             .argc = x.argc,
             .index = x.index,
         }),
+        .push_arg => |x| @bitCast(PushArg{ .op = .push_arg, .src = try p.reg(x.src) }),
+        .load_incoming => |x| @bitCast(LoadIncoming{
+            .op = .load_incoming,
+            .dst = try p.reg(x.dst),
+            .back = x.back,
+        }),
+        .drop_args => |x| @bitCast(DropArgs{ .op = .drop_args, .count = x.count }),
     };
 }
 
@@ -1529,6 +1570,9 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
         .get_exception => |x| .{ .get_exception = .{ .dst = x.dst } },
         .get_global => |x| .{ .get_global = .{ .dst = x.dst, .name = try symbolAt(rt, iseq, x.sym) } },
         .set_global => |x| .{ .set_global = .{ .name = try symbolAt(rt, iseq, x.sym), .src = x.src } },
+        .push_arg => |x| .{ .push_arg = .{ .src = x.src } },
+        .load_incoming => |x| .{ .load_incoming = .{ .dst = x.dst, .back = x.back } },
+        .drop_args => |x| .{ .drop_args = .{ .count = x.count } },
     };
 }
 
@@ -2046,7 +2090,7 @@ test "decode rejects a word that is not an instruction" {
     try testing.expectError(error.InvalidOpcode, decode(0xffff_ffff_ffff_ffff));
     try testing.expectError(error.InvalidOpcode, decode(op_count));
     // And the last valid opcode is valid, so the boundary above is the right one.
-    try testing.expectEqual(Op.get_global, @as(Op, try decode(op_count - 1)));
+    try testing.expectEqual(Op.drop_args, @as(Op, try decode(op_count - 1)));
 }
 
 test "one word per instruction, so a lir target is already a word index" {

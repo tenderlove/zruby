@@ -1864,6 +1864,52 @@ test "a re-entrant call wider than the argument convention raises rather than wr
     try testing.expectEqual(vm.rt.eArgumentError, vm.rt.classOf(vm.rt.errinfo));
 }
 
+test "a method call wider than the register window spills arguments to the stack" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try load(mem, vm);
+
+    // `max_args` is 8 (receiver + 7), so eight parameters is one past the window:
+    // `h` arrives on the stack. Ten is three past it. Distinct values catch a
+    // mis-indexed reload — each answer only comes out right if every argument lands
+    // in the parameter it was passed for.
+    try testing.expectEqual(Value.fromInt(36), try evalSnippet(vm,
+        \\class Wide
+        \\  def eight(a, b, c, d, e, f, g, h)
+        \\    a + b + c + d + e + f + g + h
+        \\  end
+        \\end
+        \\Wide.new.eight(1, 2, 3, 4, 5, 6, 7, 8)
+    ));
+
+    // Ten parameters — three overflow — and not in sorted order, so a slot read off
+    // by one would still be caught.
+    try testing.expectEqual(Value.fromInt(1000), try evalSnippet(vm,
+        \\class Wider
+        \\  def ten(a, b, c, d, e, f, g, h, i, j)
+        \\    a + b + c + d + e + f + g + h + i + j
+        \\  end
+        \\end
+        \\Wider.new.ten(1, 2, 4, 8, 16, 32, 64, 128, 256, 489)
+    ));
+
+    // Heap-object arguments through the overflow slots, with `String#+` allocating
+    // mid-call while they are live on the stack — so the spilled region has to be a
+    // GC root, not just scratch.
+    const scope = vm.rt.heap.scope();
+    defer scope.release();
+    const joined = scope.holdRef(try evalSnippet(vm,
+        \\class Joiner
+        \\  def eight(a, b, c, d, e, f, g, h)
+        \\    a + b + c + d + e + f + g + h
+        \\  end
+        \\end
+        \\Joiner.new.eight("1", "2", "3", "4", "5", "6", "7", "8")
+    ));
+    try testing.expectEqualStrings("12345678", joined.get().cast(RString).slice());
+}
+
 // --- `Hash` keys, from Ruby source ---
 
 test "Hash: strings with the same bytes are one key" {
