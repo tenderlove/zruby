@@ -15,7 +15,7 @@ pub const Reg = u16;
 
 pub const Slot = u16;
 
-pub const num_regs: Reg = 8;
+pub const num_regs: Reg = 16;
 pub const reload_a: Reg = num_regs;
 pub const reload_b: Reg = num_regs + 1;
 pub const reload_c: Reg = num_regs + 2;
@@ -44,7 +44,7 @@ const reload_regs = [_]Reg{ reload_a, reload_b, reload_c };
 /// the convention wants it — and it is why `getparam` cannot exist: an
 /// instruction that reads "argument N" has no way to say that registers
 /// `0..argc-1` are spoken for before the first definition.
-pub const max_args: u8 = 4; // including the receiver
+pub const max_args: u8 = 8; // including the receiver
 pub const ret: Reg = 0;
 
 pub fn arg(index: u8) Reg {
@@ -2256,17 +2256,18 @@ test "a spilled call argument is reloaded straight into its argument register" {
     const globals = try Globals.init(allocator);
     defer globals.deinit(allocator);
 
-    // The widest call prizm emits — receiver plus three arguments — compiled with a
-    // single allocatable register, so all but one of those operands is in memory at
-    // the call.
     const cfg = try function_mod.compileScope(allocator, globals,
-        \\ def three a, b, c
-        \\   a + b + c
+        \\ def seven a, b, c, d, e, f, g
+        \\   a + b + c + d + e + f + g
         \\ end
-        \\ x = 1
-        \\ y = 2
-        \\ z = 3
-        \\ three x, y, z
+        \\ s = 1
+        \\ t = 2
+        \\ u = 3
+        \\ v = 4
+        \\ w = 5
+        \\ x = 6
+        \\ y = 7
+        \\ seven s, t, u, v, w, x, y
     );
     defer cfg.deinit();
 
@@ -2282,8 +2283,8 @@ test "a spilled call argument is reloaded straight into its argument register" {
     // Walk back over the run that stages the operands. Every one of them arrives in
     // the argument register it is wanted in, whether it came from a register (`mov`)
     // or from a slot (`load`) — no scratch in between. That is what keeps a call
-    // site's operand count independent of `reload_regs.len`: three is already every
-    // reload register there is, and a spilled receiver would be a fourth.
+    // site's operand count independent of `reload_regs.len`: this call has more spilled
+    // operands (all but one of `max_args`) than there are reload registers.
     var staged: usize = 0;
     var loads: usize = 0;
     var i = c;
@@ -2301,9 +2302,7 @@ test "a spilled call argument is reloaded straight into its argument register" {
         try std.testing.expect(dst < max_args);
     }
     try std.testing.expectEqual(max_args, staged);
-    // And most of them really did come from memory, or the loop above proved
-    // nothing about spilled arguments.
-    try std.testing.expectEqual(reload_regs.len, loads);
+    try std.testing.expectEqual(@as(usize, max_args - 1), loads);
 }
 
 test "Site hands out one scratch per distinct spilled operand and runs out loudly" {

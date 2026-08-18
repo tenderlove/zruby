@@ -1682,7 +1682,7 @@ test "every opcode round-trips its own fields" {
     const cases = [_]struct { insn: lir.LirInsn, want: Encoded }{
         .{
             .insn = .{ .mov = .{ .dst = 3, .src = lir.ret_scratch } },
-            .want = .{ .mov = .{ .op = .mov, .dst = 3, .src = 12 } },
+            .want = .{ .mov = .{ .op = .mov, .dst = 3, .src = @intCast(lir.ret_scratch) } },
         },
         .{
             .insn = .{ .tst = .{ .dst = 2, .src = 7 } },

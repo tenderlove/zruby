@@ -1831,8 +1831,8 @@ test "a re-entrant call wider than the argument convention raises rather than wr
         \\  def one(a)
         \\    a
         \\  end
-        \\  def three(a, b, c)
-        \\    a + b + c
+        \\  def seven(a, b, c, d, e, f, g)
+        \\    a + b + c + d + e + f + g
         \\  end
         \\end
     );
@@ -1841,18 +1841,22 @@ test "a re-entrant call wider than the argument convention raises rather than wr
     defer scope.release();
     const recv = scope.holdRef(try evalSnippet(vm, "Narrow.new"));
     const one = scope.holdRef(vm.rt.findMethod(recv.get(), try vm.rt.intern("one")).?);
-    const three = scope.holdRef(vm.rt.findMethod(recv.get(), try vm.rt.intern("three")).?);
+    const seven = scope.holdRef(vm.rt.findMethod(recv.get(), try vm.rt.intern("seven")).?);
 
-    // The boundary the check is drawn at: receiver plus three is exactly
+    // The boundary the check is drawn at: receiver plus `max_args - 1` is exactly
     // `max_args`, and has to still go through.
-    try testing.expectEqual(Value.fromInt(6), try vm.callISeqMethod(three.get(), recv.get(), &.{
-        Value.fromInt(1), Value.fromInt(2), Value.fromInt(3),
+    try testing.expectEqual(Value.fromInt(28), try vm.callISeqMethod(seven.get(), recv.get(), &.{
+        Value.fromInt(1), Value.fromInt(2), Value.fromInt(3), Value.fromInt(4),
+        Value.fromInt(5), Value.fromInt(6), Value.fromInt(7),
     }));
 
     // One past it, aimed straight at `callISeqMethod` to get by the arity check in
     // `dispatch`. No Ruby method is this wide today — the compiler rejects it — so
     // this guards the variadic native caller that would reach here without one.
-    const args = [_]Value{ Value.fromInt(1), Value.fromInt(2), Value.fromInt(3), Value.fromInt(4) };
+    const args = [_]Value{
+        Value.fromInt(1), Value.fromInt(2), Value.fromInt(3), Value.fromInt(4),
+        Value.fromInt(5), Value.fromInt(6), Value.fromInt(7), Value.fromInt(8),
+    };
     try testing.expectError(
         error.RubyException,
         vm.callISeqMethod(one.get(), recv.get(), &args),
