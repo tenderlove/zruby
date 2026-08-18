@@ -314,70 +314,13 @@ pub const Scope = struct {
         for (blocks) |block| {
             var it = block.instructionIter(.{});
             while (it.next()) |insn| {
-                switch (insn.data) {
-                    .call => |*x| {
-                        x.recv = x.recv.resolve();
-                        if (x.block) |b| x.block = b.resolve();
-                        for (x.params.items) |*p| p.* = p.*.resolve();
-                    },
-                    .get_constant => |*x| x.cref = x.cref.resolve(),
-                    .set_constant => |*x| {
-                        x.cref = x.cref.resolve();
-                        x.value = x.value.resolve();
-                    },
-                    .set_global => |*x| x.value = x.value.resolve(),
-                    .cond => |*x| x.condition = x.condition.resolve(),
-                    .leave => |*x| x.in = x.in.resolve(),
-                    .phi => |*x| {
-                        for (x.params.items) |*p| p.* = p.*.resolve();
-                    },
-                    .tst => |*x| x.in = x.in.resolve(),
-                    .define_method => |*x| {
-                        x.recv = x.recv.resolve();
-                        x.cref = x.cref.resolve();
-                    },
-                    .definesmethod => |*x| {
-                        x.recv = x.recv.resolve();
-                        x.cref = x.cref.resolve();
-                    },
-                    .define_class => |*x| {
-                        x.cbase = x.cbase.resolve();
-                        x.cref = x.cref.resolve();
-                        x.superclass = x.superclass.resolve();
-                    },
-                    .define_module => |*x| {
-                        x.cbase = x.cbase.resolve();
-                        x.cref = x.cref.resolve();
-                    },
-                    .get_cbase => |*x| x.cref = x.cref.resolve(),
-                    .makeblock => |*x| {
-                        x.self = x.self.resolve();
-                        x.cref = x.cref.resolve();
-                        x.block = x.block.resolve();
-                    },
-                    .invokeblock => |*x| {
-                        x.block = x.block.resolve();
-                        for (x.params.items) |*p| p.* = p.*.resolve();
-                    },
-                    .invokebuiltin => |*x| {
-                        for (x.params.items) |*p| p.* = p.*.resolve();
-                    },
-                    .getlocal => |*x| x.ep = x.ep.resolve(),
-                    .setlocal => |*x| {
-                        x.ep = x.ep.resolve();
-                        x.value = x.value.resolve();
-                    },
-                    .new_hash => |*x| x.size = x.size.resolve(),
-                    .aset => |*x| {
-                        x.recv = x.recv.resolve();
-                        x.key = x.key.resolve();
-                        x.value = x.value.resolve();
-                    },
-                    // No instruction-typed operands.
-                    .get_global, .getparam, .get_ep, .jump, .loadi, .loadfloat, .loadstr, .loadsym, .loadnil, .loadtrue, .loadfalse, .loadcref, .loadblock, .getexception => {},
-                }
+                insn.data.mapOperands({}, resolveOperand);
             }
         }
+    }
+
+    fn resolveOperand(_: void, op: *Insn) *Insn {
+        return op.resolve();
     }
 
     /// Finalize this scope into a CFG. Transfers arena / blocks / children

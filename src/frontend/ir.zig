@@ -287,6 +287,27 @@ pub const Instruction = union(InstructionName) {
         return iter;
     }
 
+    /// Rewrite every value operand in place through `f`.
+    ///
+    /// We need this for resolving all operands (rewriting forwarded phis).
+    pub fn mapOperands(self: *Instruction, ctx: anytype, comptime f: fn (@TypeOf(ctx), *Insn) *Insn) void {
+        switch (self.*) {
+            inline else => |*payload| {
+                const info = @typeInfo(@TypeOf(payload.*)).@"struct";
+                inline for (info.field_names, info.field_types) |name, F| {
+                    if (F == *Insn) {
+                        const slot = &@field(payload, name);
+                        slot.* = f(ctx, slot.*);
+                    } else if (F == ?*Insn) {
+                        if (@field(payload, name)) |p| @field(payload, name) = f(ctx, p);
+                    } else if (F == std.ArrayList(*Insn)) {
+                        for (@field(payload, name).items) |*p| p.* = f(ctx, p.*);
+                    }
+                }
+            },
+        }
+    }
+
     pub fn effectsOf(self: Instruction) Effect {
         return switch (self) {
             // Pure: no reads or writes of any heap.

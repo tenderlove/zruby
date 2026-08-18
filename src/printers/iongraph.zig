@@ -209,65 +209,11 @@ pub const IonGraph = struct {
         out: *std.ArrayList(u32),
         a: std.mem.Allocator,
     ) !void {
-        switch (insn) {
-            .call => |cc| {
-                try out.append(a, @intCast(cc.recv.id));
-                if (cc.block) |b| try out.append(a, @intCast(b.id));
-                for (cc.params.items) |p| try out.append(a, @intCast(p.id));
-            },
-            .cond => |co| try out.append(a, @intCast(co.condition.id)),
-            .leave => |l| try out.append(a, @intCast(l.in.id)),
-            .tst => |t| try out.append(a, @intCast(t.in.id)),
-            .phi => |p| for (p.params.items) |x| try out.append(a, @intCast(x.id)),
-            .get_constant => |g| try out.append(a, @intCast(g.cref.id)),
-            .set_constant => |s| {
-                try out.append(a, @intCast(s.cref.id));
-                try out.append(a, @intCast(s.value.id));
-            },
-            .define_method => |d| {
-                try out.append(a, @intCast(d.recv.id));
-                try out.append(a, @intCast(d.cref.id));
-            },
-            .definesmethod => |d| {
-                try out.append(a, @intCast(d.recv.id));
-                try out.append(a, @intCast(d.cref.id));
-            },
-            .define_class => |d| {
-                try out.append(a, @intCast(d.cbase.id));
-                try out.append(a, @intCast(d.cref.id));
-                try out.append(a, @intCast(d.superclass.id));
-            },
-            .define_module => |d| {
-                try out.append(a, @intCast(d.cbase.id));
-                try out.append(a, @intCast(d.cref.id));
-            },
-            .makeblock => |m| {
-                try out.append(a, @intCast(m.self.id));
-                try out.append(a, @intCast(m.cref.id));
-                try out.append(a, @intCast(m.block.id));
-            },
-            .invokeblock => |i| {
-                try out.append(a, @intCast(i.block.id));
-                for (i.params.items) |p| try out.append(a, @intCast(p.id));
-            },
-            .invokebuiltin => |i| {
-                for (i.params.items) |p| try out.append(a, @intCast(p.id));
-            },
-            .get_cbase => |g| try out.append(a, @intCast(g.cref.id)),
-            .getlocal => |x| try out.append(a, @intCast(x.ep.id)),
-            .setlocal => |x| {
-                try out.append(a, @intCast(x.ep.id));
-                try out.append(a, @intCast(x.value.id));
-            },
-            .new_hash => |x| try out.append(a, @intCast(x.size.id)),
-            .aset => |x| {
-                try out.append(a, @intCast(x.recv.id));
-                try out.append(a, @intCast(x.key.id));
-                try out.append(a, @intCast(x.value.id));
-            },
-            .set_global => |x| try out.append(a, @intCast(x.value.id)),
-            .getparam, .get_ep, .jump, .loadi, .loadfloat, .loadstr, .loadsym, .loadnil, .loadtrue, .loadfalse, .loadcref, .loadblock, .getexception, .get_global => {},
-        }
+        // Same operand set and order as `inputIter`, which is exactly what the edge
+        // list wants; reflecting it keeps this from being one more switch to extend
+        // per instruction.
+        var it = insn.inputIter();
+        while (it.next()) |op| try out.append(a, @intCast(op.id));
     }
 
     const BlockKind = struct {
