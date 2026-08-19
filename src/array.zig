@@ -79,7 +79,7 @@ pub const RArray = struct {
         const i: usize = @intCast(signed);
 
         if (i > self.len()) {
-            return error.NotImplemented;
+            return Value.qnil;
         } else {
             return self.buffer().get(i);
         }
@@ -244,4 +244,14 @@ test "array with literals" {
     const v = try vm.evalString(mem, "[1, 2, 3][1]");
 
     try testing.expectEqual(Value.fromInt(2), v);
+}
+
+test "array returns nil on oob" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem, "[][1]");
+
+    try testing.expectEqual(Value.qnil, v);
 }
