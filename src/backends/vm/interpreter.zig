@@ -301,6 +301,17 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
+            .new_array => {
+                const x: NewArray = @bitCast(v.words[pc]);
+                // Allocates, so publish `sp` first and reload the cached views
+                // after. `size` is the literal's pair count, used to pre-size the table.
+                self.sp = sp;
+                const cap: usize = @intCast(regs[x.size].toInt());
+                regs[x.dst] = try self.rt.newArray(cap);
+                v.reload();
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
             .load => {
                 const x: Load = @bitCast(v.words[pc]);
                 regs[x.dst] = self.stack[base + x.slot];
@@ -1012,6 +1023,7 @@ pub const GetLocal = packed struct(u64) { op: Op, dst: u8, ep: u8, offset: u16, 
 pub const SetLocal = packed struct(u64) { op: Op, ep: u8, src: u8, offset: u16, _pad: u24 = 0 };
 pub const GetException = packed struct(u64) { op: Op, dst: u8, _pad: u48 = 0 };
 pub const NewHash = packed struct(u64) { op: Op, dst: u8, size: u8, _pad: u40 = 0 };
+pub const NewArray = packed struct(u64) { op: Op, dst: u8, size: u8, _pad: u40 = 0 };
 pub const Aset = packed struct(u64) { op: Op, recv: u8, key: u8, value: u8, _pad: u32 = 0 };
 /// `index` selects the native fn from `primitive.table`; `argc` counts `self`.
 /// No symbol-pool entry — the index is the resolution.
@@ -1052,6 +1064,7 @@ pub const Encoded = union(Op) {
     setlocal: SetLocal,
     get_exception: GetException,
     new_hash: NewHash,
+    new_array: NewArray,
     aset: Aset,
     invoke_builtin: InvokeBuiltin,
     set_global: SetGlobal,
@@ -1100,6 +1113,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .setlocal => .{ .setlocal = @bitCast(word) },
         .get_exception => .{ .get_exception = @bitCast(word) },
         .new_hash => .{ .new_hash = @bitCast(word) },
+        .new_array => .{ .new_array = @bitCast(word) },
         .aset => .{ .aset = @bitCast(word) },
         .invoke_builtin => .{ .invoke_builtin = @bitCast(word) },
         .set_global => .{ .set_global = @bitCast(word) },
@@ -1371,6 +1385,11 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
             .dst = try p.reg(x.dst),
             .size = try p.reg(x.size),
         }),
+        .new_array => |x| @bitCast(NewArray{
+            .op = .new_array,
+            .dst = try p.reg(x.dst),
+            .size = try p.reg(x.size),
+        }),
         .aset => |x| @bitCast(Aset{
             .op = .aset,
             .recv = try p.reg(x.recv),
@@ -1564,6 +1583,7 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
         .get_ep => |x| .{ .get_ep = .{ .dst = x.dst, .depth = x.depth } },
         .getlocal => |x| .{ .getlocal = .{ .dst = x.dst, .ep = x.ep, .offset = x.offset } },
         .new_hash => |x| .{ .new_hash = .{ .dst = x.dst, .size = x.size } },
+        .new_array => |x| .{ .new_array = .{ .dst = x.dst, .size = x.size } },
         .aset => |x| .{ .aset = .{ .recv = x.recv, .key = x.key, .value = x.value } },
         .invoke_builtin => |x| .{ .invoke_builtin = .{ .index = x.index, .argc = x.argc } },
         .setlocal => |x| .{ .setlocal = .{ .ep = x.ep, .offset = x.offset, .src = x.src } },

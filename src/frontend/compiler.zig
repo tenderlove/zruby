@@ -41,6 +41,7 @@ pub const Compiler = struct {
         // std.debug.print("--> compiling type {s} {} op: {any}\n", .{c.pm_node_type_to_str(node.*.type), op});
         const opnd = switch (node.*.type) {
             c.PM_AND_NODE => try cc.compileAndNode(scope, @ptrCast(node)),
+            c.PM_ARRAY_NODE => try cc.compileArrayNode(scope, @ptrCast(node)),
             c.PM_BEGIN_NODE => try cc.compileBeginNode(scope, @ptrCast(node)),
             c.PM_BREAK_NODE => try cc.compileBreakNode(scope, @ptrCast(node)),
             c.PM_CALL_NODE => try cc.compileCallNode(scope, @ptrCast(node)),
@@ -854,6 +855,20 @@ pub const Compiler = struct {
 
     fn compileAndNode(cc: *Compiler, scope: *Scope, node: *const c.pm_and_node_t) !*Insn {
         return cc.compileShortCircuit(scope, node.*.left, node.*.right, true);
+    }
+
+    fn compileArrayNode(_: *Compiler, scope: *Scope, node: *const c.pm_array_node_t) !*Insn {
+        const size = try scope.pushLoadi(node.elements.size);
+        const array = try scope.pushNewArray(size);
+        if (node.elements.size > 0) {
+            return error.NotImplementedError;
+            //const elements = node.*.elements.nodes[0..node.elements.size];
+            //for (elements) |element| {
+            //    switch (element.*.type) {
+            //    }
+            //}
+        }
+        return array;
     }
 
     fn compileOrNode(cc: *Compiler, scope: *Scope, node: *const c.pm_or_node_t) !*Insn {

@@ -532,6 +532,10 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .new_hash = .{ .size = size } });
     }
 
+    pub fn pushNewArray(self: *Scope, size: *Insn) !*Insn {
+        return try self.pushInsn(.{ .new_array = .{ .size = size } });
+    }
+
     pub fn pushAset(self: *Scope, obj: *Insn, key: *Insn, value: *Insn) !void {
         _ = try self.pushInsn(.{ .aset = .{ .recv = obj, .key = key, .value = value } });
     }

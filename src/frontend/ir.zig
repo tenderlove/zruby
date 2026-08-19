@@ -39,6 +39,7 @@ pub const InstructionName = enum {
     loadcref,
     loadblock,
     new_hash,
+    new_array,
     getexception,
     phi,
     tst,
@@ -253,6 +254,10 @@ pub const Instruction = union(InstructionName) {
         size: *Insn,
     },
 
+    new_array: struct {
+        size: *Insn,
+    },
+
     getexception: struct {},
 
     phi: struct {
@@ -356,7 +361,7 @@ pub const Instruction = union(InstructionName) {
             => .Empty,
 
             // Fresh allocations: `Allocator` only, so an unused one is dead.
-            .loadstr, .makeblock, .new_hash => Effect.writeOnly(.Allocator),
+            .loadstr, .makeblock, .new_hash, .new_array => Effect.writeOnly(.Allocator),
 
             // Env frame slots.
             .getlocal => Effect.readOnly(.Locals),

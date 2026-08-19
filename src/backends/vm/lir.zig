@@ -120,6 +120,7 @@ pub const LirInsn = union(enum) {
     setlocal: struct { ep: Reg, offset: u16, src: Reg },
     get_exception: struct { dst: Reg },
     new_hash: struct { dst: Reg, size: Reg },
+    new_array: struct { dst: Reg, size: Reg },
     aset: struct { recv: Reg, key: Reg, value: Reg },
     invoke_builtin: struct { index: u16, argc: u8 },
     set_global: struct { name: []const u8, src: Reg },
@@ -447,6 +448,10 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval, sp
                     .dst = site.write(insn),
                 } }),
                 .new_hash => |x| try out.append(mem, .{ .new_hash = .{
+                    .dst = site.write(insn),
+                    .size = try site.read(x.size),
+                } }),
+                .new_array => |x| try out.append(mem, .{ .new_array = .{
                     .dst = site.write(insn),
                     .size = try site.read(x.size),
                 } }),
@@ -1292,6 +1297,7 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
         .setlocal => "setlocal",
         .get_exception => "getexc",
         .new_hash => "new_hash",
+        .new_array => "new_array",
         .aset => "aset",
         .invoke_builtin => "invkbuiltin",
         .get_global => "getglobal",
@@ -1436,6 +1442,11 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
         },
         .get_exception => |x| try writeReg(x.dst, w),
         .new_hash => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", ", .{});
+            try writeReg(x.size, w);
+        },
+        .new_array => |x| {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
             try writeReg(x.size, w);

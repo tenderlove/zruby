@@ -15,13 +15,21 @@ pub const RArray = struct {
 
     const initial_cap: usize = 4;
 
+    const Self = @This();
+
     /// `Array.allocate`: an empty array belonging to the class it was handed.
     fn arrayAlloc(rt: *Runtime, class: Value) Error!Value {
         return RArray.init(&rt.heap, initial_cap, class);
     }
 
+    /// `Array#length`
+    fn arrayLength(_: *Runtime, recv: Value) Error!Value {
+        return Value.fromInt(@intCast(recv.cast(Self).len()));
+    }
+
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineAllocFunc(rt.cArray, arrayAlloc);
+        try rt.defineMethod(rt.cArray, "length", arrayLength);
     }
 
     pub fn init(mem: *Heap, cap: usize, class: Value) !Value {
