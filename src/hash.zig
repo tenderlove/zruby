@@ -130,6 +130,8 @@ pub fn DefaultKeyOps(comptime K: type) type {
     };
 }
 
+pub const KeyCtx = struct { rt: *Runtime, by_identity: bool };
+
 /// This struct is the key policy for a Ruby `Hash`. Two keys are the same based
 /// on `hash` and `eql?` method calls. That means we need to call back in to
 /// Ruby to get the values.
@@ -141,7 +143,9 @@ pub const ObjectKeyOps = struct {
 
     /// Calls `hash` on an object.  Has a fast path for non-heap objects and
     /// for strings.
-    pub fn hash(rt: *Runtime, key: Value) Error!u64 {
+    pub fn hash(ctx: KeyCtx, key: Value) Error!u64 {
+        if (ctx.by_identity) return DefaultKeyOps(Value).hash(key);
+
         // `rb_any_hash`: an immediate hashes by its word...
         if (!key.isHeapObject()) return hashBits(object.hashToFixnum(object.mix64(key.raw())));
         // ...and a string by its bytes. On the layout, not the class, which is CRuby's
@@ -151,34 +155,38 @@ pub const ObjectKeyOps = struct {
             return hashBits(object.hashToFixnum(object.stringHash(key.cast(RString).slice())));
         }
 
-        const scope = rt.heap.scope();
+        const scope = ctx.rt.heap.scope();
         defer scope.release();
         const k = scope.holdRef(key);
 
-        const answer = try rt.dispatch(rt.id_hash, k.get(), &.{});
+        const answer = try ctx.rt.dispatch(ctx.rt.id_hash, k.get(), &.{});
         if (!answer.isFixnum()) {
-            return rt.raisef(rt.eTypeError, "hash must return an Integer, got {s}", .{
-                rt.nameOfClassOf(answer),
+            return ctx.rt.raisef(ctx.rt.eTypeError, "hash must return an Integer, got {s}", .{
+                ctx.rt.nameOfClassOf(answer),
             });
         }
         return hashBits(answer);
     }
 
     /// Calls `eql?` on the object.
-    pub fn eql(rt: *Runtime, a: Value, b: Value) Error!bool {
+    pub fn eql(ctx: KeyCtx, a: Value, b: Value) Error!bool {
         // The same object, and every immediate pair, settles here without dispatching.
         if (a.raw() == b.raw()) return true;
-        if (isDirectString(rt, a) and isDirectString(rt, b)) {
+        // `compare_by_identity`: nothing but the same object is equal, so a raw-word
+        // mismatch is the final answer — no contents, no `eql?`.
+        if (ctx.by_identity) return false;
+
+        if (isDirectString(ctx.rt, a) and isDirectString(ctx.rt, b)) {
             return std.mem.eql(u8, a.cast(RString).slice(), b.cast(RString).slice());
         }
 
-        const scope = rt.heap.scope();
+        const scope = ctx.rt.heap.scope();
         defer scope.release();
         const ha = scope.holdRef(a);
         const hb = scope.holdRef(b);
         // Re-read both at the call: `dispatch` allocates, and a `&.{...}` on the Zig
         // stack is not a slot the collector updates.
-        return (try rt.dispatch(rt.id_eql, ha.get(), &.{hb.get()})).isTruthy();
+        return (try ctx.rt.dispatch(ctx.rt.id_eql, ha.get(), &.{hb.get()})).isTruthy();
     }
 
     /// A `String` and not a subclass of one — `rb_any_cmp`'s `klass == rb_cString`.
@@ -205,6 +213,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         /// What a miss answers with — CRuby's `RHash.ifnone`, set by
         /// `Hash.new(default)`. Inert for the internal tables.
         ifnone: Value = Value.qnil,
+        by_identity: if (dispatches) bool else void = if (dispatches) false else {},
 
         const Self = @This();
 
@@ -212,8 +221,9 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         /// because calling back in to Ruby code requires special handling.
         const dispatches = @hasDecl(KeyOps, "dispatches") and KeyOps.dispatches;
 
-        /// What the key policy is handed. Nothing, unless it dispatches.
-        const Ctx = if (dispatches) *Runtime else void;
+        /// What the key policy is handed. Nothing, unless it dispatches — then it is
+        /// the runtime plus this hash's `compare_by_identity` mode (see `KeyCtx`).
+        const Ctx = if (dispatches) KeyCtx else void;
 
         /// What a probe may fail with. Empty unless the policy dispatches, so `try`
         /// on the shared internals costs nothing for the tables that cannot raise.
@@ -326,8 +336,14 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             return normalizeHash(KeyOps.hash(key));
         }
 
-        fn doHashRt(rt: *Runtime, key: K) Error!u64 {
-            return normalizeHash(try KeyOps.hash(rt, key));
+        fn doHashRt(ctx: Ctx, key: K) Error!u64 {
+            return normalizeHash(try KeyOps.hash(ctx, key));
+        }
+
+        /// The dispatch context for an operation on `held`: the runtime, plus whether
+        /// this hash compares by identity. Read once, up front — see `KeyCtx`.
+        inline fn keyCtx(held: handle.Local(Self), rt: *Runtime) Ctx {
+            return .{ .rt = rt, .by_identity = held.ptr().by_identity };
         }
 
         fn getPlain(self: *Self, key: K) ?V {
@@ -342,11 +358,12 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             defer scope.release();
             const hself = scope.hold(Self, Value.fromHeapPtr(self));
             const hkey = scope.holdIf(K, key);
+            const ctx = keyCtx(hself, rt);
 
             // Hashed before any raw table pointer is taken, since it dispatches.
-            const h = try doHashRt(rt, hkey.get());
+            const h = try doHashRt(ctx, hkey.get());
             var p = Probe.init(hself);
-            return tableLookup(&p, rt, hkey, h);
+            return tableLookup(&p, ctx, hkey, h);
         }
 
         fn putPlain(self: *Self, mem: *Heap, key: K, value: V) !void {
@@ -380,15 +397,16 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             const hself = scope.hold(Self, Value.fromHeapPtr(self));
             const hkey = scope.holdIf(K, key);
             const hval = scope.holdIf(V, value);
+            const ctx = keyCtx(hself, rt);
 
-            const h = try doHashRt(rt, hkey.get());
+            const h = try doHashRt(ctx, hkey.get());
             // Looped rather than retried once: a compare can run Ruby code that fills
             // the table this just grew, so `Full` is not a one-shot condition here.
             // Each round grows it again, and `eql?` running more than once for a single
             // insert is something Ruby permits.
             while (true) {
                 var p = Probe.init(hself);
-                tablePut(&p, rt, &rt.heap, hkey, hval, h) catch |err| switch (err) {
+                tablePut(&p, ctx, &rt.heap, hkey, hval, h) catch |err| switch (err) {
                     error.Full => {
                         const rebuilt = try rebuild(hself.ptr().table.cast(StHash), &rt.heap);
                         if (rebuilt.raw() != hself.ptr().table.raw()) {
@@ -413,10 +431,11 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             defer scope.release();
             const hself = scope.hold(Self, Value.fromHeapPtr(self));
             const hkey = scope.holdIf(K, key);
+            const ctx = keyCtx(hself, rt);
 
-            const h = try doHashRt(rt, hkey.get());
+            const h = try doHashRt(ctx, hkey.get());
             var p = Probe.init(hself);
-            return tableDelete(&p, rt, hkey, h);
+            return tableDelete(&p, ctx, hkey, h);
         }
 
         /// Remove and return the oldest surviving entry, or `null` if the hash is
@@ -513,6 +532,26 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             return v.get();
         }
 
+        /// `Hash#compare_by_identity`: switch to comparing keys by object identity
+        fn hashCompareById(rt: *Runtime, recv: Value) Error!Value {
+            const self = recv.cast(Self);
+            if (!self.by_identity) {
+                self.by_identity = true; // a bool, so no barrier and no allocation
+                // `rehash` allocates nothing here, so `recv`/`self` cannot have moved.
+                if (self.size() > 0) try self.rehash(keyCtxOf(self, rt));
+            }
+            return recv;
+        }
+
+        /// `Hash#compare_by_identity?`.
+        fn hashComparesById(_: *Runtime, recv: Value) Error!Value {
+            return if (recv.cast(Self).by_identity) Value.qtrue else Value.qfalse;
+        }
+
+        inline fn keyCtxOf(self: *Self, rt: *Runtime) Ctx {
+            return .{ .rt = rt, .by_identity = self.by_identity };
+        }
+
         /// The Zig bootstrap hook, unrelated to `hashInitialize` despite the word —
         /// the same collision `object.zig` has.
         pub fn initialize(rt: *Runtime) !void {
@@ -524,6 +563,8 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             try rt.defineMethod(rt.cHash, "size", hashSize);
             try rt.defineMethod(rt.cHash, "[]", hashAref);
             try rt.defineMethod(rt.cHash, "[]=", hashAset);
+            try rt.defineMethod(rt.cHash, "compare_by_identity", hashCompareById);
+            try rt.defineMethod(rt.cHash, "compare_by_identity?", hashComparesById);
         }
 
         // --- typed access over the monomorphic store ---
@@ -829,6 +870,27 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         fn keyEqual(ctx: Ctx, a: K, b: K) Err!bool {
             if (comptime dispatches) return KeyOps.eql(ctx, a, b);
             return KeyOps.eql(a, b);
+        }
+
+        fn rehash(self: *Self, ctx: Ctx) Err!void {
+            const t = self.table.cast(StHash);
+            const es = entries(t);
+            const start = t.entries_start;
+            const bound = t.entries_bound;
+
+            // Reset the index and refill it; entries slide down over any tombstones,
+            // exactly as the in-place branch of `rebuild` does.
+            t.clearBins();
+            t.entries_bound = 0;
+            var i = start;
+            while (i < bound) : (i += 1) {
+                const e = &es[i];
+                if (e.isDeleted()) continue;
+                const h = try doHash(ctx, e.key);
+                addDirect(t, h, e.key, e.record);
+            }
+            t.entries_start = 0;
+            t.rebuilds_num += 1;
         }
     };
 }
@@ -2134,7 +2196,7 @@ test "ObjectKeyOps: a shortcut answers the same number the Ruby method would" {
     // `newString` would move the one before it.
     for ([_][]const u8{ "abc", "" }) |bytes| {
         const held = scope.holdRef(try rt.newString(bytes));
-        const shortcut = try ObjectKeyOps.hash(rt, held.get());
+        const shortcut = try ObjectKeyOps.hash(.{ .rt = rt, .by_identity = false }, held.get());
         const dispatched = try rt.dispatch(rt.id_hash, held.get(), &.{});
         try testing.expectEqual(shortcut, @as(u64, @bitCast(dispatched.toInt())));
     }
@@ -2148,7 +2210,7 @@ test "ObjectKeyOps: a shortcut answers the same number the Ruby method would" {
         Value.fromSymbolId(try rt.intern("sym")),
     };
     for (immediates) |v| {
-        const shortcut = try ObjectKeyOps.hash(rt, v);
+        const shortcut = try ObjectKeyOps.hash(.{ .rt = rt, .by_identity = false }, v);
         const dispatched = try rt.dispatch(rt.id_hash, v, &.{});
         try testing.expectEqual(shortcut, @as(u64, @bitCast(dispatched.toInt())));
     }
@@ -2234,4 +2296,75 @@ test "Hash#[] and #[]= reach the key policy, and a miss answers with the default
     // A miss answers with `ifnone`, read off the receiver after the probe dispatched.
     const miss = scope.holdRef(try rt.newString("nope"));
     try testing.expectEqual(Value.fromInt(9), try rt.dispatch(id_aref, h.get(), &.{miss.get()}));
+}
+
+test "Hash#compare_by_identity: content-equal strings become distinct keys, and it rehashes" {
+    const rt = try runtime.bootedRuntime(testing.allocator);
+    defer rt.deinit();
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+    const h = scope.hold(RHash, try rt.newHash(0));
+    const a = scope.holdRef(try rt.newString("k"));
+    const b = scope.holdRef(try rt.newString("k"));
+    try testing.expect(a.get().raw() != b.get().raw()); // two objects, same bytes
+
+    // Before the switch these are one key, the way `eql?` makes them.
+    try h.ptr().put(rt, a.get(), Value.fromInt(1));
+    try testing.expectEqual(Value.fromInt(1), (try h.ptr().get(rt, b.get())).?);
+    try testing.expectEqual(1, h.ptr().size());
+
+    // Switch to identity comparison. The existing entry has to be rehashed under the
+    // new rule, or the original key would go missing.
+    try testing.expectEqual(h.get(), try rt.dispatch(try rt.intern("compare_by_identity"), h.get(), &.{}));
+    try testing.expect(h.ptr().by_identity);
+    try testing.expectEqual(1, h.ptr().size());
+
+    // The original object still resolves; its content-equal twin no longer does.
+    try testing.expectEqual(Value.fromInt(1), (try h.ptr().get(rt, a.get())).?);
+    try testing.expectEqual(null, try h.ptr().get(rt, b.get()));
+
+    // Storing through the twin now adds a second, distinct key.
+    try h.ptr().put(rt, b.get(), Value.fromInt(2));
+    try testing.expectEqual(2, h.ptr().size());
+    try testing.expectEqual(Value.fromInt(1), (try h.ptr().get(rt, a.get())).?);
+    try testing.expectEqual(Value.fromInt(2), (try h.ptr().get(rt, b.get())).?);
+}
+
+test "Hash#compare_by_identity? reports the mode and the switch is idempotent" {
+    const rt = try runtime.bootedRuntime(testing.allocator);
+    defer rt.deinit();
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+    const h = scope.hold(RHash, try rt.newHash(0));
+    const ask = try rt.intern("compare_by_identity?");
+    const set = try rt.intern("compare_by_identity");
+
+    try testing.expectEqual(Value.qfalse, try rt.dispatch(ask, h.get(), &.{}));
+    _ = try rt.dispatch(set, h.get(), &.{});
+    try testing.expectEqual(Value.qtrue, try rt.dispatch(ask, h.get(), &.{}));
+
+    // Calling it again is a no-op that neither rebuilds nor loses the flag.
+    const rebuilds = h.ptr().rebuilds();
+    _ = try rt.dispatch(set, h.get(), &.{});
+    try testing.expectEqual(Value.qtrue, try rt.dispatch(ask, h.get(), &.{}));
+    try testing.expectEqual(rebuilds, h.ptr().rebuilds());
+}
+
+test "Hash#compare_by_identity: immediate keys are unaffected" {
+    const rt = try runtime.bootedRuntime(testing.allocator);
+    defer rt.deinit();
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+    const h = scope.hold(RHash, try rt.newHash(0));
+
+    // Fixnums are immediates: identity and value already coincide, so switching
+    // changes nothing about how they key.
+    try h.ptr().put(rt, Value.fromInt(7), Value.fromInt(70));
+    _ = try rt.dispatch(try rt.intern("compare_by_identity"), h.get(), &.{});
+    try testing.expectEqual(Value.fromInt(70), (try h.ptr().get(rt, Value.fromInt(7))).?);
+    try h.ptr().put(rt, Value.fromInt(7), Value.fromInt(77));
+    try testing.expectEqual(1, h.ptr().size()); // a rebind, not a second key
 }
