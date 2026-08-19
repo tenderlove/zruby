@@ -9,18 +9,15 @@ const Compiler = @import("frontend/compiler.zig").Compiler;
 
 pub const Context = struct {
     allocator: std.mem.Allocator,
-    globals: *g.Globals,
     vm: *VM,
 
     pub fn init(gpa: std.mem.Allocator) !*Context {
         const self = try gpa.create(Context);
-        const globals = try g.Globals.init(gpa);
         const vm = try vm_interp.VM.init(gpa);
         try builtins.load(gpa, vm);
 
         self.* = .{
             .allocator = gpa,
-            .globals = globals,
             .vm = vm
         };
         return self;
@@ -28,7 +25,6 @@ pub const Context = struct {
 
     pub fn deinit(self: *Context) void {
         self.vm.deinit(self.allocator);
-        self.globals.deinit(self.allocator);
         self.allocator.destroy(self);
     }
 
@@ -48,6 +44,8 @@ pub const Context = struct {
         defer arena.deinit();
 
         const alloc = arena.allocator();
+        const globals = try g.Globals.init(alloc);
+        defer globals.deinit(alloc);
 
         // Parse the file
         const parser = try prism.Prism.newParserCtx(alloc);
@@ -60,7 +58,7 @@ pub const Context = struct {
         var scope_node = try prism.pmNewScopeNode(root_node);
 
         // Compile the parse tree
-        const cc = try Compiler.init(alloc, self.globals, parser);
+        const cc = try Compiler.init(alloc, globals, parser);
         defer cc.deinit(alloc);
 
         const cfg = try cc.compile(&scope_node);
