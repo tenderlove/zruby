@@ -580,13 +580,13 @@ pub const Scope = struct {
 
     pub fn pushLoadString(self: *Scope, val: []const u8) !*Insn {
         return try self.pushInsn(.{ .loadstr = .{
-            .val = val,
+            .val = try self.arena.allocator().dupe(u8, val),
         } });
     }
 
     pub fn pushLoadSymbol(self: *Scope, name: []const u8) !*Insn {
         return try self.pushInsn(.{ .loadsym = .{
-            .name = name,
+            .name = try self.arena.allocator().dupe(u8, name),
         } });
     }
 

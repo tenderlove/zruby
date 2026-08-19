@@ -84,6 +84,38 @@ test "builtins load and their methods dispatch" {
     try testing.expectEqual(8, (try vm.evalString(mem, "7.succ")).toInt());
 }
 
+test "an escaped literal in the prelude survives the parse tree it came from" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // `String#inspect` is `"\"" + self + "\""`, and that `"\""` is the only escaped
+    // literal in the whole prelude. Escaped literals are the case where prism hands
+    // over a buffer *it* owns (`PM_STRING_OWNED`) rather than a view into the source,
+    // so they are the only ones that can dangle.
+    //
+    // They did. `compileScopeInner` destroys the parse tree when it returns the CFG,
+    // and `loadFeature` calls `encode` afterwards — so the bytes were copied out of
+    // freed memory and the quotes came back as whatever was there. Under the Zig
+    // collector that was usually zero and looked like a display quirk; under MMTk,
+    // whose recycled lines are not zeroed, it was visibly a different byte each run.
+    // The HIR now owns its literal bytes (`Compiler.compileStringNode`).
+    const inspected = try vm.evalString(mem, "\"hi\".inspect");
+    try testing.expectEqualStrings("\"hi\"", inspected.cast(RString).slice());
+
+    // The unescaped prelude literals, for contrast: these were always fine, because
+    // they point into the `@embedFile` source, which outlives everything. Asserting
+    // both halves keeps the test honest about what actually broke.
+    const obj = try vm.evalString(mem, "Object.new.inspect");
+    try testing.expect(std.mem.startsWith(u8, obj.cast(RString).slice(), "#<Object:0x"));
+    try testing.expect(std.mem.endsWith(u8, obj.cast(RString).slice(), ">"));
+
+    // An escaped literal reaching the prelude's *symbol* path has the same hazard and
+    // the same fix; nothing in the prelude spells one yet, so this covers the path
+    // from user code, where it also has to keep working.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, ":\"a\\tb\" == :\"a\\tb\""));
+}
+
 test "the Primitive escape hatch backs a builtin, but is inert in user code" {
     const mem = testing.allocator;
     const vm = try VM.init(mem);

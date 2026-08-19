@@ -986,13 +986,11 @@ pub const Compiler = struct {
     }
 
     fn compileStringNode(_: *Compiler, scope: *Scope, node: *const c.pm_string_node_t) !*Insn {
-        const str = prism.Prism.unwrapString(node);
-        return try scope.pushLoadString(str);
+        return try scope.pushLoadString(prism.Prism.unwrapString(node));
     }
 
     fn compileSymbolNode(_: *Compiler, scope: *Scope, node: *const c.pm_symbol_node_t) !*Insn {
-        const name = prism.Prism.unwrapSymbol(node);
-        return try scope.pushLoadSymbol(name);
+        return try scope.pushLoadSymbol(prism.Prism.unwrapSymbol(node));
     }
 
     fn compileLocalVariableReadNode(cc: *Compiler, scope: *Scope, node: *const c.pm_local_variable_write_node_t) !*Insn {
