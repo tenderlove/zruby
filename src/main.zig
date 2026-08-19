@@ -281,7 +281,7 @@ fn assertReturnable(value: Value) void {
     std.debug.assert(value != Value.qundef);
     if (value.isHeapObject()) {
         std.debug.assert(switch (object.headerOf(value).bits.layout) {
-            .string, .class, .module, .array, .exception, .hash, .object, .block => true,
+            .string, .class, .module, .array, .exception, .hash, .object, .block, .data => true,
             .iclass, .array_buffer, .const_table, .st_hash, .method, .iseq, .cref => false,
         });
     }
@@ -290,6 +290,7 @@ fn assertReturnable(value: Value) void {
 test {
     _ = @import("value.zig");
     _ = @import("object.zig");
+    _ = @import("data.zig");
     _ = @import("string.zig");
     _ = @import("class.zig");
     _ = @import("array.zig");

@@ -72,6 +72,29 @@ pub const Heap = struct {
         self.gc.writeRef(obj, slot, value);
     }
 
+    /// Ask the collector to run `object.finalize` on `obj` once it dies.
+    /// Only DataType needs this for now.
+    pub fn registerFinalizer(self: *Heap, obj: Value) void {
+        self.gc.registerFinalizer(obj);
+    }
+
+    /// Forbid relocation of `obj` until `unpin`. Answers true when this call is
+    /// what pinned it.
+    ///
+    /// This should only be used for stuff that expects pinning, which should
+    /// only be C extensions (which we don't have right now).
+    pub fn pin(self: *Heap, obj: Value) bool {
+        return self.gc.pin(obj);
+    }
+
+    pub fn unpin(self: *Heap, obj: Value) bool {
+        return self.gc.unpin(obj);
+    }
+
+    pub fn isPinned(self: *Heap, obj: Value) bool {
+        return self.gc.isPinned(obj);
+    }
+
     /// Ask for a collection — the hook behind `GC.start`. What that means depends on
     /// the backend: MMTk collects then and there, the Zig collector records the
     /// request. See `Gc.requestGc`.

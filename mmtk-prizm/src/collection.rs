@@ -1,5 +1,6 @@
 use crate::{
-    block_until_gc_done, global_mutator, mark_as_gc_worker, mmtk_instance, signal_gc_done, PrizmVM,
+    block_until_gc_done, global_mutator, mark_as_gc_worker, mmtk_instance, prizm_finalize_object,
+    signal_gc_done, PrizmVM,
 };
 use mmtk::memory_manager;
 use mmtk::util::opaque_pointer::*;
@@ -26,6 +27,25 @@ impl Collection<PrizmVM> for VMCollection {
     }
 
     fn resume_mutators(_tls: VMWorkerThread) {
+        // Run VM finalizers before unparking. Every object MMTk hands back here
+        // was found unreachable this cycle and then resurrected by the finalizer
+        // processor, so its cell is intact and readable — and it dies for real at
+        // the next collection.
+        //
+        // This is the right thread and the right moment for two reasons. The
+        // mutator is still parked, so a `free` cannot race it; and the collection
+        // is over, so `prizm_finalize_object` runs against post-forwarding
+        // addresses. Doing it on the mutator instead would mean polling, and
+        // polling means either a check on every allocation or a leak that lasts
+        // until the next one.
+        //
+        // A finalizer must not allocate. Nothing in `object.finalize` does: the
+        // only arm with a body hands a raw pointer to the extension's `free`.
+        while let Some(object) =
+            memory_manager::get_finalized_object::<PrizmVM>(mmtk_instance())
+        {
+            unsafe { prizm_finalize_object(object.to_raw_address().as_usize()) };
+        }
         signal_gc_done();
     }
 

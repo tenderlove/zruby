@@ -14,6 +14,14 @@ crate-type = ["staticlib"]
 
 [dependencies]
 # Path dependency on the in-repo mmtk-core submodule (../mmtk-core).
-mmtk = { path = "../mmtk-core" }
+#
+# `object_pinning` reserves the side-metadata pinning bit and enables
+# `pin_object`/`unpin_object`/`is_pinned`. Required before any C extension can
+# hold a raw pointer across a collection — see `docs/extensions.md`.
+#
+# Deliberately *not* enabled: `vo_bit`. It exists for `is_mmtk_object`, which only
+# conservative stack scanning calls (step 4), and it drags in `eager_sweeping` plus
+# a global side table. It arrives with the code that uses it.
+mmtk = { path = "../mmtk-core", features = ["object_pinning"] }
 libc = "0.2"
 atomic = "0.6"

@@ -115,3 +115,17 @@ export fn prizm_object_size_when_copied(object_addr: usize) callconv(.c) usize {
 export fn prizm_install_identity_hash(dst_addr: usize, from_addr: usize) callconv(.c) void {
     object.installIdentityHash(Value.fromRaw(dst_addr), from_addr);
 }
+
+/// Run `v`'s finalizer — `object.finalize`, i.e. a data object's `DataType.free`.
+///
+/// Called from `Collection::resume_mutators` on the GC worker, after MMTk's
+/// finalizer processing decided the object is unreachable and while the mutator
+/// is still parked. That parking is what makes it safe to run VM code here at
+/// all: nothing else is touching the heap.
+///
+/// The object has been resurrected for this cycle, so its cell is intact and its
+/// fields are readable; it dies for real at the next collection. `finalize` is
+/// idempotent, and MMTk hands each object back exactly once.
+export fn prizm_finalize_object(object_addr: usize) callconv(.c) void {
+    object.finalize(Value.fromRaw(object_addr));
+}

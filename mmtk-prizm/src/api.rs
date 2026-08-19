@@ -20,30 +20,39 @@ fn mutator_tls() -> VMMutatorThread {
     VMMutatorThread(VMThread(OpaquePointer::UNINITIALIZED))
 }
 
-/// Initialize MMTk with the GenCopy plan and a fixed heap, bind the single
+/// Initialize MMTk with the StickyImmix plan and a fixed heap, bind the single
 /// mutator, and spawn the GC worker thread. Idempotency is the caller's
 /// responsibility (the Zig side guards this with a once-flag); calling twice
 /// panics via `SINGLETON`.
 #[no_mangle]
 pub extern "C" fn mmtk_prizm_init(heap_size: usize) {
     let mut builder = MMTKBuilder::new();
-    // GenCopy: a **generational** collector with a copying nursery and a SemiSpace
-    // mature space. Two properties make it the right next step after SemiSpace:
+    // StickyImmix: generational, moving, and — the reason it replaced GenCopy —
+    // **pinnable**.
     //
-    //   * It is generational, so `mmtk_prizm_write_barrier` below stops being
-    //     decorative. A nursery collection traces only the nursery, so an old->young
-    //     reference is reachable *only* through the remembered set the barrier feeds.
-    //     Nothing before this plan could tell a correct barrier from a no-op.
-    //   * Everything still moves — nursery *and* mature — so it keeps the property
-    //     that made SemiSpace the right oracle over Immix. A plan that mostly does
-    //     not relocate cannot tell a binding that writes through slot addresses from
-    //     one that hands back copies.
+    //   * Generational, so `mmtk_prizm_write_barrier` stays load-bearing. A nursery
+    //     collection traces only the nursery, so an old->young reference is
+    //     reachable *only* through the remembered set the barrier feeds. Nothing
+    //     weaker can tell a correct barrier from a no-op.
+    //   * Pinnable. MMTk implements object pinning in `ImmixSpace` alone;
+    //     `CopySpace::pin_object` returns `false`, so GenCopy's nursery and
+    //     SemiSpace mature region could never honour a pin. StickyImmix allocates
+    //     young *and* old into one `ImmixSpace`, so both are pinnable. A C
+    //     extension holding a raw pointer across a collection needs this, and the
+    //     capability lands before the ABI that depends on it
+    //     (`docs/extensions.md`).
     //
-    // GenImmix is the eventual production choice and, for the same reason, a weaker
-    // test of this binding.
+    // What this gives up is motion pressure: Immix relocates opportunistically and
+    // mostly leaves objects alone, where GenCopy copied every survivor. A plan that
+    // does not move cannot distinguish a binding that writes through slot addresses
+    // from one that hands back copies — so that job now belongs entirely to the Zig
+    // collector under `-Dgc-stress -Dgc-compact`, which relocates every survivor at
+    // every allocation and is more hostile than any MMTk plan. The two collectors
+    // divide the labour: MMTk consumes the barriers and the pins, the Zig collector
+    // proves motion correctness.
     assert!(
-        builder.set_option("plan", "GenCopy"),
-        "failed to set plan=GenCopy"
+        builder.set_option("plan", "StickyImmix"),
+        "failed to set plan=StickyImmix"
     );
     // The nursery is left at MMTk's default (`ProportionalBounded { min: 0.25,
     // max: 1.0 }` of the heap) — measured, not assumed: pinning it to a small absolute
@@ -119,6 +128,55 @@ pub extern "C" fn mmtk_prizm_write_barrier(src: usize, slot: usize, target: usiz
 #[no_mangle]
 pub extern "C" fn mmtk_prizm_gc() {
     memory_manager::handle_user_collection_request::<PrizmVM>(mmtk_instance(), mutator_tls());
+}
+
+/// Add `object` to MMTk's finalizer table.
+///
+/// Called from the Zig side at construction, for a data object whose `DataType`
+/// has a `free` (see `data.zig`). MMTk's `FinalizableProcessor` traces the table
+/// as weak roots, forwards its entries across a moving collection
+/// (`ForwardFinalization`), and moves an entry to the ready queue once nothing
+/// else keeps the object alive. `resume_mutators` drains that queue.
+///
+/// `ObjectReference` is `FinalizableType` here (the stock `Finalizable` impl for
+/// it), so no wrapper type is needed: prizm's finalizer is a property of the
+/// object's layout, not of the registration.
+#[no_mangle]
+pub extern "C" fn mmtk_prizm_register_finalizer(object: usize) {
+    memory_manager::add_finalizer::<PrizmVM>(mmtk_instance(), object_ref(object));
+}
+
+/// Pin `object`: the collector may reclaim it, but must not relocate it while the
+/// bit is set. Returns true when this call is what pinned it.
+///
+/// Backed by the side-metadata pinning bit (`LOCAL_PINNING_BIT_SPEC`) and honoured
+/// by `ImmixSpace`, which is where StickyImmix puts everything. This is a *bit*,
+/// not a count — a second `pin` on an already-pinned object returns false and a
+/// single `unpin` releases it. Nesting is the caller's bookkeeping, deliberately:
+/// MMTk's own semantics are a bit, and a count here would be a second, divergent
+/// model of the same state.
+#[no_mangle]
+pub extern "C" fn mmtk_prizm_pin_object(object: usize) -> bool {
+    memory_manager::pin_object(object_ref(object))
+}
+
+/// Release a pin. Returns true when this call is what unpinned it.
+#[no_mangle]
+pub extern "C" fn mmtk_prizm_unpin_object(object: usize) -> bool {
+    memory_manager::unpin_object(object_ref(object))
+}
+
+/// Whether `object` is currently pinned.
+#[no_mangle]
+pub extern "C" fn mmtk_prizm_is_pinned(object: usize) -> bool {
+    memory_manager::is_pinned(object_ref(object))
+}
+
+/// Reconstitute the `ObjectReference` for a verbatim prizm heap address. Unchecked
+/// because the Zig side filters: every address reaching this file came from a
+/// `Value` that passed `isHeapObject`.
+fn object_ref(object: usize) -> ObjectReference {
+    unsafe { ObjectReference::from_raw_address_unchecked(Address::from_usize(object)) }
 }
 
 /// Bytes currently in use by live objects (page-granular). Lets tests observe

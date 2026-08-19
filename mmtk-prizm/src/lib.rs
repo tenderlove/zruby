@@ -170,4 +170,8 @@ extern "C" {
     /// `from`, and mark it stored. Only valid when the copy was allocated at
     /// `prizm_object_size_when_copied` bytes.
     pub(crate) fn prizm_install_identity_hash(dst: usize, from: usize);
+    /// Run the VM-side finalizer for `object` (`object.finalize` in Zig — a data
+    /// object's `DataType.free`). Called at the end of a collection, from
+    /// `Collection::resume_mutators`, while the mutator is still parked.
+    pub(crate) fn prizm_finalize_object(object: usize);
 }

@@ -33,6 +33,10 @@ extern fn mmtk_prizm_alloc(size: usize, alignment: usize) [*]u8;
 extern fn mmtk_prizm_gc() void;
 extern fn mmtk_prizm_used_bytes() usize;
 extern fn mmtk_prizm_write_barrier(src: usize, slot: usize, target: usize) void;
+extern fn mmtk_prizm_register_finalizer(object: usize) void;
+extern fn mmtk_prizm_pin_object(object: usize) bool;
+extern fn mmtk_prizm_unpin_object(object: usize) bool;
+extern fn mmtk_prizm_is_pinned(object: usize) bool;
 
 /// Fixed heap size (MMTk `FixedHeapSize`). The plan reclaims, so this is a
 /// working-set ceiling, not a total-allocation ceiling — a program that keeps
@@ -98,6 +102,44 @@ pub fn forceGc() void {
 /// is impossible — there is no object to store into.
 pub fn writeBarrier(src: usize, slot: usize, target: usize) void {
     mmtk_prizm_write_barrier(src, slot, target);
+}
+
+/// Add `object` to MMTk's finalizer table, so `prizm_finalize_object` runs for it
+/// once it becomes unreachable.
+///
+/// MMTk's finalizer processing *resurrects*: the object survives the collection
+/// that discovered its death, is handed back at the end of that collection (see
+/// `Collection::resume_mutators` in the binding), and is reclaimed by the next
+/// one. So the payload comes back one collection before the cell does. The
+/// alternative — a sweep hook — does not exist in MMTk's VM interface, and paying
+/// one extra cycle only for objects that asked for a finalizer is the cheaper
+/// trade than making every object sweepable.
+///
+/// Registration happens at construction, from the mutator, with the cell already
+/// stamped. MMTk forwards its own table across a moving collection
+/// (`ForwardFinalization`), so a relocated object stays registered.
+pub fn registerFinalizer(object: usize) void {
+    ensureInit();
+    mmtk_prizm_register_finalizer(object);
+}
+
+/// Forbid relocation of `object` until `unpin`. Returns true when this call is
+/// what pinned it — a pin is a bit, not a count, so nesting is the caller's
+/// bookkeeping and that return value is how a caller keeps it.
+///
+/// Honoured because the plan is StickyImmix and `ImmixSpace` is the one MMTk
+/// policy that implements pinning. Reclamation is unaffected: a pinned object that
+/// nothing references is still collected. Pinning only promises an address.
+pub fn pin(object: usize) bool {
+    return mmtk_prizm_pin_object(object);
+}
+
+pub fn unpin(object: usize) bool {
+    return mmtk_prizm_unpin_object(object);
+}
+
+pub fn isPinned(object: usize) bool {
+    return mmtk_prizm_is_pinned(object);
 }
 
 /// Bytes currently held by live objects (page-granular). For tests to observe

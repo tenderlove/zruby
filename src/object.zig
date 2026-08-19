@@ -20,6 +20,7 @@ const RCRef = @import("method.zig").RCRef;
 const RBlock = @import("method.zig").RBlock;
 const RISeq = @import("iseq.zig").RISeq;
 const RException = @import("exception.zig").RException;
+const RData = @import("data.zig").RData;
 
 pub const Layout = enum(u8) {
     string,
@@ -37,6 +38,7 @@ pub const Layout = enum(u8) {
     object,
     iclass,
     exception,
+    data,
     // bignum, ... (later)
 };
 
@@ -150,6 +152,10 @@ pub inline fn isIClass(v: Value) bool {
 
 pub inline fn isString(v: Value) bool {
     return v.isHeapObject() and headerOf(v).bits.layout == .string;
+}
+
+pub inline fn isData(v: Value) bool {
+    return v.isHeapObject() and headerOf(v).bits.layout == .data;
 }
 
 pub inline fn encodingOf(v: Value) encoding.Index {
@@ -296,6 +302,7 @@ fn baseSizeOf(v: Value) usize {
         .block => @sizeOf(RBlock),
         .object => @sizeOf(RObject),
         .exception => @sizeOf(RException),
+        .data => @sizeOf(RData),
         // Variable-length like the buffers above: header + inline constant entries.
         // The type is private to `class.zig`, so the size comes from there.
         .const_table => class.constTableCellSize(v),
@@ -326,6 +333,7 @@ pub fn forEachReference(
     switch (header.bits.layout) {
         .string => {}, // raw bytes — nothing to trace
         .object => {},
+        .data => RData.forEachReference(v, ctx, visit),
         // The message is the only field, and it is a `String` or `nil`.
         .exception => {
             const exc = v.cast(RException);
@@ -401,20 +409,10 @@ pub fn forEachReference(
     }
 }
 
-/// Release any memory `v` owns *outside* its own cell — the VM side of MMTk's
-/// finalizer / CRuby's per-type `free` function. The collector calls this on an
-/// object just before reclaiming its cell; the heap frees the cell itself.
-///
-/// Every runtime object's storage now lives inside its own GC-managed cell
-/// (strings' chars and arrays' element buffers alike), so nothing here owns
-/// off-heap memory and every arm is empty — the payoff of making the array
-/// buffer a real cell. The hook stays because MMTk requires it and future
-/// objects that wrap OS resources (a File's fd, a socket) will close them here;
-/// the exhaustive switch also forces this decision for each new type.
-pub fn finalize(v: Value, backing: std.mem.Allocator) void {
-    _ = backing;
+pub fn finalize(v: Value) void {
     switch (headerOf(v).bits.layout) {
         .string, .array, .array_buffer, .class, .module, .iclass, .const_table, .hash, .st_hash, .method, .iseq, .cref, .block, .object, .exception => {},
+        .data => RData.runFree(v),
     }
 }
 

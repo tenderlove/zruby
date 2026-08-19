@@ -49,6 +49,16 @@ impl ObjectModel<PrizmVM> for VMObjectModel {
     const LOCAL_LOS_MARK_NURSERY_SPEC: VMLocalLOSMarkNurserySpec =
         VMLocalLOSMarkNurserySpec::side_after(Self::LOCAL_MARK_BIT_SPEC.as_spec());
 
+    /// The pinning bit — "this object must not be relocated". On the side, like
+    /// everything but the forwarding pointer, and last in the chain so adding it
+    /// did not renumber the others.
+    ///
+    /// Only `ImmixSpace` honours it. `CopySpace::pin_object` returns `false`, which
+    /// is why the plan is StickyImmix rather than GenCopy: a copying nursery cannot
+    /// promise not to move something. See `docs/extensions.md`.
+    const LOCAL_PINNING_BIT_SPEC: VMLocalPinningBitSpec =
+        VMLocalPinningBitSpec::side_after(Self::LOCAL_LOS_MARK_NURSERY_SPEC.as_spec());
+
     const OBJECT_REF_OFFSET_LOWER_BOUND: isize = OBJECT_REF_OFFSET as isize;
 
     /// Relocate one object: reserve a cell in to-space, copy the bytes across

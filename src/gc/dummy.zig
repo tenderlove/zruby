@@ -105,6 +105,22 @@ pub const Gc = struct {
     /// Side metadata: the address of every object marked live this cycle.
     /// `contains` is "is marked?"; inserting is "mark it".
     marks: std.AutoHashMapUnmanaged(usize, void) = .empty,
+
+    /// Side metadata: the address of every pinned object — "do not relocate this".
+    /// The counterpart to MMTk's `LOCAL_PINNING_BIT_SPEC`, which is likewise on the
+    /// side; under `-Dgc=mmtk` this table does not exist at all, because MMTk keeps
+    /// the state itself and `Gc.isPinned` reads it back out.
+    ///
+    /// On the side rather than in `ObjectHeader.bits.flags`, where a spare bit was
+    /// going begging. The header is VM state; the claim in `object.zig` that it
+    /// carries no collector bits is worth more than the byte, and a set of addresses
+    /// is what `marks` above already is.
+    ///
+    /// Unlike `marks`, this is **not** cleared between collections: a pin outlives
+    /// the cycle that observed it, and is dropped only by `unpin` or by the sweep
+    /// reclaiming the cell (see `finalizeAndFree` — a stale entry would otherwise
+    /// pin whatever new object landed on the recycled address).
+    pins: std.AutoHashMapUnmanaged(usize, void) = .empty,
     /// The gray stack: marked-but-not-yet-scanned objects. Draining it to empty
     /// is the transitive closure.
     worklist: std.ArrayList(Value) = .empty,
@@ -178,6 +194,33 @@ pub const Gc = struct {
     /// pair stays on the interface.
     pub fn registerHeap(_: *Gc, _: *Heap) void {}
     pub fn unregisterHeap(_: *Gc, _: *Heap) void {}
+
+    /// Also a no-op, and for the same shape of reason: this collector's sweep
+    /// walks `cells` and finalizes every one it reclaims, so an object that owns
+    /// native state is already covered without joining a table. MMTk has no sweep
+    /// the VM can see and does keep one. See `Heap.registerFinalizer`.
+    pub fn registerFinalizer(_: *Gc, _: Value) void {}
+
+    /// Forbid relocation of `obj` until `unpin`. Answers true when this call is what
+    /// pinned it — see `Heap.pin` for the contract the two backends share.
+    ///
+    /// A set membership, so it is a bit and not a count, which is MMTk's semantics
+    /// exactly.
+    pub fn pin(self: *Gc, obj: Value) bool {
+        std.debug.assert(obj.isHeapObject());
+        const gop = self.pins.getOrPut(self.backing, obj.raw()) catch @panic("GC OOM");
+        return !gop.found_existing;
+    }
+
+    pub fn unpin(self: *Gc, obj: Value) bool {
+        std.debug.assert(obj.isHeapObject());
+        return self.pins.remove(obj.raw());
+    }
+
+    pub fn isPinned(self: *const Gc, obj: Value) bool {
+        std.debug.assert(obj.isHeapObject());
+        return self.pins.contains(obj.raw());
+    }
 
     fn Walker(comptime T: type) type {
         return struct {
@@ -306,11 +349,12 @@ pub const Gc = struct {
         // The Gc owns every object cell, so shutdown finalizes and frees them all
         // here — no collection required to avoid leaks at teardown.
         for (self.cells.items) |words| {
-            object.finalize(Value.fromRaw(@intFromPtr(words.ptr)), self.backing);
+            object.finalize(Value.fromRaw(@intFromPtr(words.ptr)));
             self.backing.free(words);
         }
         self.cells.deinit(self.backing);
         self.marks.deinit(self.backing);
+        self.pins.deinit(self.backing);
         self.worklist.deinit(self.backing);
         // Both are empty between collections — `compactingSweep` drains
         // `old_blocks` before it returns — so this only releases their capacity.
@@ -511,6 +555,22 @@ pub const Gc = struct {
                 freed += 1;
                 continue;
             }
+            // A pinned survivor stays exactly where it is. It keeps its cell, so it
+            // gets no forwarding entry (nothing names an address that changed) and
+            // its block does not join `old_blocks` (it must not be poisoned or
+            // freed). Pinning promises an address and nothing else: the object was
+            // still marked, still traced, and would still have been reclaimed above
+            // had it been unreachable.
+            //
+            // It also cannot owe an identity hash by the time it matters — the hash
+            // is derived from the address, and this address is now permanent for as
+            // long as the pin holds. `needsHashField` stays true and keeps deriving
+            // the same value, which is exactly right.
+            if (self.pins.contains(addr)) {
+                self.cells.items[write] = words;
+                write += 1;
+                continue;
+            }
             // One word longer if this object owes an identity hash: the value the
             // mutator saw came from `addr`, which is about to stop meaning anything,
             // so the move is the last chance to pin it (`object.identityHash`).
@@ -558,7 +618,10 @@ pub const Gc = struct {
     }
 
     inline fn finalizeAndFree(self: *Gc, words: []u64) void {
-        object.finalize(Value.fromRaw(@intFromPtr(words.ptr)), self.backing);
+        const addr = @intFromPtr(words.ptr);
+        object.finalize(Value.fromRaw(addr));
+        // Retire any pin on the way out.
+        _ = self.pins.remove(addr);
         self.backing.free(words);
     }
 };
@@ -1167,4 +1230,128 @@ test "a module reachable only through an iclass survives compaction, splice and 
     // And the real superclass is still behind the splice.
     try testing.expect(gc.isLive(moved_ic.cast(RClass).super));
     try testing.expectEqual(moved_ic.cast(RClass).super, object.superclassOf(moved_cls));
+}
+
+test "a pinned object keeps its address through a collection that moves everything else" {
+    var gc = compactingGc();
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    // Two survivors reachable the same way, differing only in the pin. The
+    // unpinned one is the control: this collector relocates unconditionally, so it
+    // *must* move, and a test where nothing moved would prove nothing.
+    const pinned = try RString.init(&heap, "native code holds this", Value.absent);
+    const loose = try RString.init(&heap, "ordinary", Value.absent);
+    try testing.expect(heap.pin(pinned));
+    try testing.expect(heap.isPinned(pinned));
+
+    const pinned_addr = pinned.raw();
+    const loose_addr = loose.raw();
+
+    var slots = [_]Value{ pinned, loose };
+    var roots = Roots{ .slots = &slots };
+    _ = gc.collect(&heap, &roots);
+
+    try testing.expectEqual(pinned_addr, slots[0].raw());
+    try testing.expect(slots[1].raw() != loose_addr);
+
+    // Not merely unmoved — still the object, still readable, and still the cell the
+    // collector tracks. A pinned survivor that was skipped by the relocation pass
+    // but dropped from `cells` would satisfy the address check and fail here.
+    try testing.expect(gc.isLive(slots[0]));
+    try testing.expectEqualStrings("native code holds this", slots[0].cast(RString).slice());
+
+    // Unpinning releases it: the very next collection relocates it like anything
+    // else, which is what makes a scoped pin around a native call sound.
+    try testing.expect(heap.unpin(slots[0]));
+    try testing.expect(!heap.isPinned(slots[0]));
+    _ = gc.collect(&heap, &roots);
+    try testing.expect(slots[0].raw() != pinned_addr);
+    try testing.expectEqualStrings("native code holds this", slots[0].cast(RString).slice());
+}
+
+test "pinning is a bit, not a count, and is not rooting" {
+    var gc = compactingGc();
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const v = try RString.init(&heap, "pinned", Value.absent);
+
+    // The return value is the whole nesting protocol: the second pin reports that
+    // it changed nothing, so a caller knows it does not own the unpin.
+    try testing.expect(heap.pin(v));
+    try testing.expect(!heap.pin(v));
+    try testing.expect(heap.unpin(v));
+    try testing.expect(!heap.unpin(v));
+    try testing.expect(!heap.isPinned(v));
+
+    // And a pin does not keep anything alive. `v` is pinned and named by no root,
+    // so it is reclaimed — an address promise, not a liveness one. Conflating the
+    // two would leak every object a native frame ever touched.
+    try testing.expect(heap.pin(v));
+    var slots = [_]Value{};
+    var roots = Roots{ .slots = &slots };
+    const stats = gc.collect(&heap, &roots);
+    try testing.expectEqual(1, stats.freed);
+    try testing.expectEqual(0, stats.live);
+}
+
+test "reclaiming a pinned cell retires its pin, so a recycled address is not pinned" {
+    // The hazard a side table has and a header bit does not: the bit dies with the
+    // cell, an entry keyed on the address does not. `backing` hands the same block
+    // straight back for a same-sized allocation, so a leaked entry would pin an
+    // unrelated new object — silently, and only under compaction.
+    var gc = compactingGc();
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const doomed = try RString.init(&heap, "doomed", Value.absent);
+    const addr = doomed.raw();
+    try testing.expect(heap.pin(doomed));
+
+    // Rooted by nothing: reclaimed, and the pin retired with it.
+    var none = [_]Value{};
+    var no_roots = Roots{ .slots = &none };
+    try testing.expectEqual(1, gc.collect(&heap, &no_roots).freed);
+    try testing.expectEqual(@as(usize, 0), gc.pins.count());
+
+    // Same byte size, so the allocator is free to reuse the block. Whether it
+    // actually does is its business — the assertion is about the pin state, which
+    // must be "not pinned" either way.
+    const reused = try RString.init(&heap, "reused", Value.absent);
+    try testing.expect(!heap.isPinned(reused));
+
+    var slots = [_]Value{reused};
+    var roots = Roots{ .slots = &slots };
+    _ = gc.collect(&heap, &roots);
+
+    // It relocated like any unpinned survivor. Had the stale entry survived *and*
+    // the address been recycled, this would have stayed put.
+    if (reused.raw() == addr) try testing.expect(slots[0].raw() != addr);
+    try testing.expectEqualStrings("reused", slots[0].cast(RString).slice());
+}
+
+test "an identity hash observed on a pinned object stays derived from its address" {
+    var gc = compactingGc();
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const v = try RString.init(&heap, "hashed and pinned", Value.absent);
+    try testing.expect(heap.pin(v));
+    const before = object.identityHash(v);
+
+    var slots = [_]Value{v};
+    var roots = Roots{ .slots = &slots };
+    _ = gc.collect(&heap, &roots);
+
+    // The hash-materializing path (`needsHashField` -> grow by a word) only runs on
+    // relocation, and a pinned object never relocates. So the hash keeps coming from
+    // the address — which is exactly as stable as the pin, and the cell never grew.
+    try testing.expectEqual(v, slots[0]);
+    try testing.expectEqual(before, object.identityHash(slots[0]));
+    try testing.expectEqual(RString.cellSize("hashed and pinned".len), object.sizeOf(slots[0]));
 }

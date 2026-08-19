@@ -17,6 +17,7 @@ const RString = @import("../string.zig").RString;
 const RClass = @import("../class.zig").RClass;
 const RArray = @import("../array.zig").RArray;
 const object = @import("../object.zig");
+const data = @import("../data.zig");
 const Value = @import("../value.zig").Value;
 const Heap = @import("../heap.zig").Heap;
 const Gc = @import("../gc.zig").Gc;
@@ -111,7 +112,7 @@ test "an old object's reference to a young object survives a nursery collection"
     // remembered set and nothing else, so this edge is reachable *only* via the barrier
     // that `push` just ran.
     const young = try RString.init(&heap, "young", Value.absent);
-    env[0].cast(RArray).push(&heap, young);
+    try env[0].cast(RArray).push(&heap, young);
 
     // Churn several heaps' worth of garbage to drive nursery collections. `young` is now
     // the one thing in the nursery that has to survive them, and the only reason it can
@@ -290,10 +291,20 @@ test "the VM's permanent roots keep the bootstrap classes alive across alloc-tim
         "String",
         vm.rt.cString.cast(RClass).class2name(),
     );
-    // ...and still a coherent graph rather than merely unrecycled memory: the class of
-    // a class is `Class`, and `String`'s superclass is `Object`. Those are references
-    // the collector had to trace to get here — and, under a moving plan, rewrite.
-    try std.testing.expectEqual(vm.rt.cClass, vm.rt.classOf(vm.rt.cInteger));
+    // ...and still a coherent graph rather than merely unrecycled memory. Every edge
+    // below is a reference the collector had to trace to get here — and, under a
+    // moving plan, rewrite.
+    //
+    // `classOf(Integer)` is Integer's *metaclass*, not `Class`: the bootstrap gives
+    // `Integer` a singleton class, so its header names that, and the metaclass's own
+    // class is `Class`. This assertion used to read `cClass == classOf(cInteger)` and
+    // had been failing since the bootstrap grew that metaclass — the collector was
+    // never at fault, the assertion had simply stopped describing the graph. Going
+    // through the metaclass is also the stronger check: two hops instead of one, and
+    // `attached` is an edge nothing else in this test covers.
+    const meta = vm.rt.classOf(vm.rt.cInteger);
+    try std.testing.expectEqual(vm.rt.cInteger, meta.cast(RClass).attached);
+    try std.testing.expectEqual(vm.rt.cClass, vm.rt.classOf(meta));
     try std.testing.expectEqual(
         vm.rt.cObject,
         vm.rt.cString.cast(RClass).super,
@@ -304,4 +315,104 @@ test "the VM's permanent roots keep the bootstrap classes alive across alloc-tim
     // table, and `forEachRoot` has to hand over both or a moving plan rewrites one and
     // leaves the other pointing at the old address.
     try std.testing.expectEqual(vm.rt.cString, vm.rt.constGet(vm.rt.symbols.lookup("String").?));
+}
+
+test "MMTk honours a pin: the object keeps its address while its neighbours move" {
+    var gc = Gc.init(std.testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+    gc.registerHeap(&heap);
+
+    var env = [_]Value{ Value.absent, Value.absent };
+    root_slots = &env;
+    gc_roots.setRootWalker(rootWalk);
+    defer gc_roots.setRootWalker(null);
+
+    env[0] = try RString.init(&heap, "pinned for native code", Value.absent);
+    env[1] = try RString.init(&heap, "ordinary", Value.absent);
+    try std.testing.expect(heap.pin(env[0]));
+    try std.testing.expect(heap.isPinned(env[0]));
+
+    const pinned_addr = env[0].raw();
+
+    // Enough garbage to drive real collections, including at least one full-heap
+    // one, so the pinned object is offered to the defrag path rather than merely
+    // left alone by an opportunistic nursery copy.
+    const filler = "churn";
+    const count = (mmtk.heap_size / RString.cellSize(filler.len)) * 2;
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        _ = try RString.init(&heap, filler, Value.absent);
+    }
+    mmtk.forceGc();
+    mmtk.forceGc();
+
+    // The address survived, and so did the object. Unlike the Zig collector's
+    // relocate-everything mode, Immix may legitimately leave the *unpinned* string
+    // where it is too — so the control here is the read-back, not a "did move"
+    // assertion the plan does not owe us.
+    try std.testing.expectEqual(pinned_addr, env[0].raw());
+    try std.testing.expect(heap.isPinned(env[0]));
+    try std.testing.expectEqualStrings("pinned for native code", env[0].cast(RString).slice());
+    try std.testing.expectEqualStrings("ordinary", env[1].cast(RString).slice());
+
+    // Releasing reports that this call is what released it, and leaves the object
+    // ordinary again.
+    try std.testing.expect(heap.unpin(env[0]));
+    try std.testing.expect(!heap.unpin(env[0]));
+    try std.testing.expect(!heap.isPinned(env[0]));
+}
+
+/// Payload for the finalization test below. A process-global counter because the
+/// `free` callback is a bare C function pointer with nowhere to put a context —
+/// the same reason `rootWalk` is a global.
+var data_frees: usize = 0;
+
+fn countingFree(_: *anyopaque) callconv(.c) void {
+    data_frees += 1;
+}
+
+const counting_type: data.DataType = .{ .name = "Counting", .free = countingFree };
+
+test "MMTk runs a data object's free once it dies, and never for a live one" {
+    var gc = Gc.init(std.testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+    gc.registerHeap(&heap);
+
+    var env = [_]Value{Value.absent};
+    root_slots = &env;
+    gc_roots.setRootWalker(rootWalk);
+    defer gc_roots.setRootWalker(null);
+
+    // Rooted for the whole test, so its finalizer must never run...
+    var live_payload: u64 = 1;
+    env[0] = try data.RData.init(&heap, Value.absent, &counting_type, &live_payload);
+
+    const before = data_frees;
+
+    // ...and one that is unreachable the instant it is returned.
+    var dead_payload: u64 = 2;
+    _ = try data.RData.init(&heap, Value.absent, &counting_type, &dead_payload);
+
+    // Three collections, not one. MMTk's finalizer processing resurrects: the first
+    // collection discovers the death and queues the object, `resume_mutators` runs
+    // `free` at the end of it. The extra ones cover the reclamation that follows and
+    // would expose a double-run.
+    mmtk.forceGc();
+    mmtk.forceGc();
+    mmtk.forceGc();
+
+    try std.testing.expectEqual(before + 1, data_frees);
+
+    // The survivor is intact, still holds its payload, and did not finalize — a
+    // finalizer table that forgot to trace, or forgot to forward across a move,
+    // fails right here.
+    try std.testing.expect(object.isData(env[0]));
+    try std.testing.expectEqual(
+        @as(?*anyopaque, &live_payload),
+        data.RData.unwrap(env[0], &counting_type),
+    );
 }

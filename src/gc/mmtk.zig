@@ -110,6 +110,30 @@ pub const Gc = struct {
     pub fn unregisterHeap(_: *Gc, heap: *Heap) void {
         mmtk_roots.gc_roots.clearHeapRootSource(heap);
     }
+
+    /// Join MMTk's finalizer table. Unlike the Zig collector, MMTk exposes no sweep
+    /// the VM can hook, so an object that owns native state has to say so up front.
+    /// See `mmtk_ffi.registerFinalizer` for what that costs.
+    pub fn registerFinalizer(_: *Gc, obj: Value) void {
+        std.debug.assert(obj.isHeapObject());
+        mmtk.registerFinalizer(obj.raw());
+    }
+
+    /// Forbid relocation of `obj`. See `Heap.pin`.
+    pub fn pin(_: *Gc, obj: Value) bool {
+        std.debug.assert(obj.isHeapObject());
+        return mmtk.pin(obj.raw());
+    }
+
+    pub fn unpin(_: *Gc, obj: Value) bool {
+        std.debug.assert(obj.isHeapObject());
+        return mmtk.unpin(obj.raw());
+    }
+
+    pub fn isPinned(_: *Gc, obj: Value) bool {
+        std.debug.assert(obj.isHeapObject());
+        return mmtk.isPinned(obj.raw());
+    }
 };
 
 /// MMTk root registration. The collector runs on a GC worker thread and asks the
