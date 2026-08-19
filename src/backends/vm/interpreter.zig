@@ -1155,7 +1155,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
 /// a labeled switch is that each prong ends in its *own* dispatch, and a real call here
 /// would put them all back behind one return address.
 inline fn opOf(word: u64) Op {
-    return @fromBackingInt(@intCast(@as(u8, @truncate(word))));
+    return @enumFromInt(@as(u8, @truncate(word)));
 }
 
 /// The pools an instruction's operands index into, plus the narrowing checks.
@@ -1873,7 +1873,7 @@ test "every opcode round-trips its own fields" {
         // so a layout that put `op` anywhere else would decode every word as
         // whatever its first operand happens to be.
         try testing.expectEqual(
-            @as(u64, @backingInt(@as(Op, c.want))),
+            @as(u64, @intFromEnum(@as(Op, c.want))),
             word & 0xff,
         );
     }
@@ -1899,7 +1899,7 @@ test "the widest layout occupies the bits it claims to" {
         .brif = .{ .cond = 3, .truthy = 11, .falsy = 22 },
     });
     try testing.expectEqual(want, word);
-    try testing.expectEqual(@as(u64, 24), @backingInt(Op.brif));
+    try testing.expectEqual(@as(u64, 24), @intFromEnum(Op.brif));
 }
 
 test "define_method encodes a child index and a pooled name" {

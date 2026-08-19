@@ -1578,12 +1578,12 @@ test "hash shift: works on a hash whose keys are not references" {
     const h = v.cast(SymbolIdHash);
 
     var i: u32 = 0;
-    while (i < 20) : (i += 1) try h.put(&heap, @fromBackingInt(@intCast(i)), Value.fromInt(@intCast(i * 2)));
+    while (i < 20) : (i += 1) try h.put(&heap, @enumFromInt(i), Value.fromInt(@intCast(i * 2)));
 
     i = 0;
     while (i < 20) : (i += 1) {
         const pair = h.shift().?;
-        try testing.expectEqual(@as(SymbolId, @fromBackingInt(@intCast(i))), pair.key);
+        try testing.expectEqual(@as(SymbolId, @enumFromInt(i)), pair.key);
         try testing.expectEqual(Value.fromInt(@intCast(i * 2)), pair.value);
     }
     try testing.expect(h.shift() == null);
@@ -1919,14 +1919,14 @@ test "hash iterate: works on a hash whose keys are not references" {
     const h = v.cast(SymbolIdHash);
 
     var i: u32 = 0;
-    while (i < 20) : (i += 1) try h.put(&heap, @fromBackingInt(@intCast(i)), Value.fromInt(@intCast(i * 2)));
-    _ = h.delete(@fromBackingInt(@intCast(7)));
+    while (i < 20) : (i += 1) try h.put(&heap, @enumFromInt(i), Value.fromInt(@intCast(i * 2)));
+    _ = h.delete(@enumFromInt(7));
 
     var seen: u32 = 0;
     var it = h.iterator();
     while (try it.next()) |pair| : (seen += 1) {
         const want: u32 = if (seen < 7) seen else seen + 1;
-        try testing.expectEqual(@as(SymbolId, @fromBackingInt(@intCast(want))), pair.key);
+        try testing.expectEqual(@as(SymbolId, @enumFromInt(want)), pair.key);
         try testing.expectEqual(Value.fromInt(@intCast(want * 2)), pair.value);
     }
     try testing.expectEqual(19, seen);
@@ -2071,17 +2071,17 @@ test "hash delete: works on a hash whose keys are not references" {
     const h = v.cast(SymbolIdHash);
 
     var i: u32 = 0;
-    while (i < 40) : (i += 1) try h.put(&heap, @fromBackingInt(@intCast(i)), Value.fromInt(@intCast(i)));
+    while (i < 40) : (i += 1) try h.put(&heap, @enumFromInt(i), Value.fromInt(@intCast(i)));
 
     i = 0;
     while (i < 40) : (i += 2) {
-        try testing.expectEqual(Value.fromInt(@intCast(i)), h.delete(@as(SymbolId, @fromBackingInt(@intCast(i)))).?);
+        try testing.expectEqual(Value.fromInt(@intCast(i)), h.delete(@as(SymbolId, @enumFromInt(i))).?);
     }
     try testing.expectEqual(20, h.size());
 
     i = 0;
     while (i < 40) : (i += 1) {
-        const got = h.get(@as(SymbolId, @fromBackingInt(@intCast(i))));
+        const got = h.get(@as(SymbolId, @enumFromInt(i)));
         if (i % 2 == 0) {
             try testing.expect(got == null);
         } else {
@@ -2100,19 +2100,19 @@ test "SymbolIdHash: a generic hash keyed by a non-reference type" {
     const v = try SymbolIdHash.init(&heap, 0, Value.absent);
     const h = v.cast(SymbolIdHash);
 
-    const a: SymbolId = @fromBackingInt(@intCast(1));
-    const b: SymbolId = @fromBackingInt(@intCast(2));
+    const a: SymbolId = @enumFromInt(1);
+    const b: SymbolId = @enumFromInt(2);
     try h.put(&heap, a, Value.fromInt(10));
     try h.put(&heap, b, Value.fromInt(20));
     try testing.expectEqual(Value.fromInt(10), h.get(a).?);
     try testing.expectEqual(Value.fromInt(20), h.get(b).?);
-    try testing.expect(h.get(@as(SymbolId, @fromBackingInt(@intCast(3)))) == null);
+    try testing.expect(h.get(@as(SymbolId, @enumFromInt(3))) == null);
 
     // Grow across many symbol keys.
     var i: u32 = 0;
-    while (i < 50) : (i += 1) try h.put(&heap, @fromBackingInt(@intCast(i)), Value.fromInt(@intCast(i)));
+    while (i < 50) : (i += 1) try h.put(&heap, @enumFromInt(i), Value.fromInt(@intCast(i)));
     i = 0;
-    while (i < 50) : (i += 1) try testing.expectEqual(Value.fromInt(@intCast(i)), h.get(@fromBackingInt(@intCast(i))).?);
+    while (i < 50) : (i += 1) try testing.expectEqual(Value.fromInt(@intCast(i)), h.get(@enumFromInt(i)).?);
     try testing.expect(h.rebuilds() > 0);
 }
 

@@ -22,7 +22,7 @@ pub const SymbolTable = struct {
         const owned = try mem.dupe(u8, name);
         errdefer mem.free(owned);
 
-        const id: SymbolId = @fromBackingInt(@intCast(self.names.items.len));
+        const id: SymbolId = @enumFromInt(self.names.items.len);
         try self.names.append(mem, owned);
         errdefer _ = self.names.pop();
 
@@ -31,8 +31,8 @@ pub const SymbolTable = struct {
     }
 
     pub fn nameOf(self: *const SymbolTable, id: SymbolId) []const u8 {
-        std.debug.assert(@backingInt(id) < self.names.items.len);
-        return self.names.items[@backingInt(id)];
+        std.debug.assert(@intFromEnum(id) < self.names.items.len);
+        return self.names.items[@intFromEnum(id)];
     }
 
     pub fn lookup(self: *const SymbolTable, name: []const u8) ?SymbolId {
@@ -73,7 +73,7 @@ test "distinct names get distinct ids, and every id names itself back" {
         try testing.expectEqualStrings(name, syms.nameOf(id));
     }
     // Dense from zero, so `nameOf` can index rather than search.
-    for (ids, 0..) |id, i| try testing.expectEqual(i, @backingInt(id));
+    for (ids, 0..) |id, i| try testing.expectEqual(i, @intFromEnum(id));
 }
 
 test "the table owns its names, so a caller's buffer can go away" {

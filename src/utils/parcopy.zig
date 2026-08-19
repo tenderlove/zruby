@@ -45,7 +45,7 @@ fn order(comptime T: type, a: T, b: T) std.math.Order {
     }
     return switch (@typeInfo(T)) {
         .int, .comptime_int, .float, .comptime_float => std.math.order(a, b),
-        .@"enum" => std.math.order(@backingInt(a), @backingInt(b)),
+        .@"enum" => std.math.order(@intFromEnum(a), @intFromEnum(b)),
         .@"struct" => |info| blk: {
             inline for (info.field_names, info.field_types) |name, Field| {
                 switch (order(Field, @field(a, name), @field(b, name))) {

@@ -187,7 +187,7 @@ const Home = union(enum) {
     incoming: u16,
 
     pub fn order(a: Home, b: Home) std.math.Order {
-        const tags = std.math.order(@backingInt(a), @backingInt(b));
+        const tags = std.math.order(@intFromEnum(a), @intFromEnum(b));
         if (tags != .eq) return tags;
         return switch (a) {
             .reg => |x| std.math.order(x, b.reg),

@@ -153,12 +153,12 @@ pub inline fn isString(v: Value) bool {
 }
 
 pub inline fn encodingOf(v: Value) encoding.Index {
-    return @fromBackingInt(@intCast(headerOf(v).bits.payload.string.encoding));
+    return @enumFromInt(headerOf(v).bits.payload.string.encoding);
 }
 
 /// Tag `v` with encoding `idx`. A flag-word write, not a reference, so no barrier.
 pub inline fn setEncoding(v: Value, idx: encoding.Index) void {
-    headerOf(v).bits.payload.string.encoding = @backingInt(idx);
+    headerOf(v).bits.payload.string.encoding = @intFromEnum(idx);
 }
 
 /// CRuby's `rb_obj_is_kind_of`: the shared body of `Object#is_a?` and

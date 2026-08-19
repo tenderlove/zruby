@@ -18,7 +18,7 @@ pub const table = [_]Encoding{
 };
 
 pub fn get(idx: Index) Encoding {
-    const i = @backingInt(idx);
+    const i = @intFromEnum(idx);
     std.debug.assert(i < table.len);
     return table[i];
 }
@@ -29,15 +29,15 @@ pub fn name(idx: Index) []const u8 {
 
 pub fn fromName(n: []const u8) ?Index {
     for (table, 0..) |e, i| {
-        if (std.mem.eql(u8, e.name, n)) return @fromBackingInt(@intCast(i));
+        if (std.mem.eql(u8, e.name, n)) return @enumFromInt(i);
     }
     return null;
 }
 
 test "built-in indices match CRuby and round-trip through names" {
-    try std.testing.expectEqual(@as(u8, 0), @backingInt(Index.ascii_8bit));
-    try std.testing.expectEqual(@as(u8, 1), @backingInt(Index.utf_8));
-    try std.testing.expectEqual(@as(u8, 2), @backingInt(Index.us_ascii));
+    try std.testing.expectEqual(@as(u8, 0), @intFromEnum(Index.ascii_8bit));
+    try std.testing.expectEqual(@as(u8, 1), @intFromEnum(Index.utf_8));
+    try std.testing.expectEqual(@as(u8, 2), @intFromEnum(Index.us_ascii));
 
     try std.testing.expectEqualStrings("UTF-8", name(.utf_8));
     try std.testing.expectEqual(Index.utf_8, fromName("UTF-8").?);
