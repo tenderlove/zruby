@@ -39,10 +39,16 @@ pub const RArray = struct {
         return recv;
     }
 
+    /// `Array#[]=`
+    fn arraySet(rt: *Runtime, recv: Value, index: Value, v: Value) Error!Value {
+        return recv.cast(Self).put(&rt.heap, index, v);
+    }
+
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineAllocFunc(rt.cArray, arrayAlloc);
         try rt.defineMethod(rt.cArray, "length", arrayLength);
         try rt.defineMethod(rt.cArray, "[]", arrayGet);
+        try rt.defineMethod(rt.cArray, "[]=", arraySet);
         try rt.defineMethod(rt.cArray, "<<", arrayPush);
     }
 
@@ -338,4 +344,25 @@ test "array push works" {
     const v = try vm.evalString(mem, "x = []; x << 1; x[0] + x.length");
 
     try testing.expectEqual(Value.fromInt(2), v);
+}
+
+test "array index assignment returns the assigned value" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem, "x = []; x[0] = 42");
+
+    try testing.expectEqual(Value.fromInt(42), v);
+}
+
+test "array index assignment grows the array, filling the gap with nil" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // Assigning past the end grows well beyond the initial capacity of 4.
+    const v = try vm.evalString(mem, "x = []; x[10] = 7; x[10] + x.length");
+
+    try testing.expectEqual(Value.fromInt(18), v); // 7 + length 11
 }
