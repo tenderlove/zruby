@@ -630,7 +630,7 @@ test "tracing keeps objects reachable only transitively through an array" {
     const arr_v = try RArray.init(&heap, 2, Value.absent);
     const arr = arr_v.cast(RArray);
     const inner = try RString.init(&heap, "held only by the array", Value.absent);
-    arr.push(&heap, inner);
+    try arr.push(&heap, inner);
     _ = try RString.init(&heap, "unreachable", Value.absent); // dropped
     // Array handle + its buffer + inner string + unreachable string.
     try testing.expectEqual(4, gc.cellCount());
@@ -656,8 +656,8 @@ test "a reference cycle does not wedge the mark phase" {
     // array is two cells (handle + buffer), so six cells in all.
     const a = try RArray.init(&heap, 1, Value.absent);
     const b = try RArray.init(&heap, 1, Value.absent);
-    a.cast(RArray).push(&heap, b);
-    b.cast(RArray).push(&heap, a); // cycle
+    try a.cast(RArray).push(&heap, b);
+    try b.cast(RArray).push(&heap, a); // cycle
     _ = try RArray.init(&heap, 1, Value.absent); // unrooted garbage
 
     var slots = [_]Value{a};
@@ -921,7 +921,7 @@ test "compaction relocates every survivor and rewrites every slot naming one" {
     // it, so it can only be found and repointed by tracing.
     const arr_v = try RArray.init(&heap, 2, Value.absent);
     const inner = try RString.init(&heap, "held only by the array", Value.absent);
-    arr_v.cast(RArray).push(&heap, inner);
+    try arr_v.cast(RArray).push(&heap, inner);
     try testing.expectEqual(3, gc.cellCount());
 
     const old_arr = arr_v.raw();
@@ -1080,7 +1080,7 @@ test "a raw store that bypasses the write barrier is caught at the next collecti
     // verifier exists to catch.
     const arr_v = try RArray.init(&heap, 2, Value.absent);
     const first = try RString.init(&heap, "stored through the barrier", Value.absent);
-    arr_v.cast(RArray).push(&heap, first);
+    try arr_v.cast(RArray).push(&heap, first);
 
     var slots = [_]Value{arr_v};
     var roots = Roots{ .slots = &slots };
@@ -1106,7 +1106,7 @@ test "a stable edge validates without the barrier firing again" {
 
     const arr_v = try RArray.init(&heap, 2, Value.absent);
     const inner = try RString.init(&heap, "written once, never rewritten", Value.absent);
-    arr_v.cast(RArray).push(&heap, inner);
+    try arr_v.cast(RArray).push(&heap, inner);
 
     var slots = [_]Value{arr_v};
     var roots = Roots{ .slots = &slots };

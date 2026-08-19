@@ -61,8 +61,14 @@ pub const RArray = struct {
         return self.buffer().slice();
     }
 
-    pub fn push(self: *const RArray, heap: *Heap, v: Value) void {
-        self.buffer().push(heap, v);
+    pub fn push(self: *const RArray, heap: *Heap, v: Value) !void {
+        const scope = heap.scope();
+        defer scope.release();
+        const arr = scope.hold(RArray, Value.fromHeapPtr(@constCast(self)));
+        const hv = scope.holdRef(v);
+
+        try arr.ptr().ensureCapacity(heap, arr.ptr().len() + 1);
+        arr.ptr().buffer().push(heap, hv.get());
     }
 
     pub fn len(self: *const RArray) usize {
@@ -78,7 +84,7 @@ pub const RArray = struct {
 
         const i: usize = @intCast(signed);
 
-        if (i > self.len()) {
+        if (i >= self.len()) {
             return Value.qnil;
         } else {
             return self.buffer().get(i);
@@ -95,10 +101,40 @@ pub const RArray = struct {
         if (signed < 0) return error.NotImplemented; // past the front -> IndexError, later
 
         const i: usize = @intCast(signed);
+
+        const scope = heap.scope();
+        defer scope.release();
+        const arr = scope.hold(RArray, Value.fromHeapPtr(@constCast(self)));
+        const hv = scope.holdRef(v);
+
         // Room for `i + 1` elements: index `i` needs slot `i` to exist.
-        try self.buffer().ensureCapacity(heap, i + 1);
-        self.buffer().put(heap, i, v);
-        return v;
+        try arr.ptr().ensureCapacity(heap, i + 1);
+        // Re-derive: growth (and rooting `v`) may have collected and moved cells.
+        arr.ptr().buffer().put(heap, i, hv.get());
+        return hv.get();
+    }
+
+    fn ensureCapacity(self: *const RArray, heap: *Heap, min_cap: usize) !void {
+        if (self.buffer().cap >= min_cap) return;
+
+        const scope = heap.scope();
+        defer scope.release();
+        const arr = scope.hold(RArray, Value.fromHeapPtr(@constCast(self)));
+
+        var new_cap: usize = @max(arr.ptr().buffer().cap, 1);
+        while (new_cap < min_cap) new_cap *= 2;
+
+        // Allocating the fresh buffer may collect and move `arr`, so read the old
+        // buffer's contents only after re-deriving through the handle.
+        const fresh = scope.holdRef(try ArrayBuffer.init(heap, new_cap));
+        const src = arr.ptr().buffer();
+        const dst = fresh.get().cast(ArrayBuffer);
+        for (src.slice(), 0..) |elem, i| {
+            heap.writeRef(fresh.get(), &dst.items()[i], elem);
+        }
+        dst.len = src.len;
+
+        heap.writeRef(arr.get(), &arr.ptr().buf, fresh.get());
     }
 };
 
@@ -121,47 +157,35 @@ pub const ArrayBuffer = struct {
         return std.mem.alignForward(usize, @sizeOf(ArrayBuffer) + cap * @sizeOf(Value), @alignOf(ArrayBuffer));
     }
 
-    pub fn slice(self: *ArrayBuffer) []Value {
+    inline fn items(self: *ArrayBuffer) [*]Value {
         const base: [*]u8 = @ptrCast(self);
-        const items: [*]Value = @ptrCast(@alignCast(base + @sizeOf(ArrayBuffer)));
-        return items[0..self.len];
+        return @ptrCast(@alignCast(base + @sizeOf(ArrayBuffer)));
+    }
+
+    pub fn slice(self: *ArrayBuffer) []Value {
+        return self.items()[0..self.len];
     }
 
     pub fn push(self: *ArrayBuffer, heap: *Heap, v: Value) void {
-        std.debug.assert(self.len < self.cap); // growth (spill to a bigger buffer) comes later
-        const base: [*]u8 = @ptrCast(self);
-        const items: [*]Value = @ptrCast(@alignCast(base + @sizeOf(ArrayBuffer)));
-        heap.writeRef(Value.fromHeapPtr(self), &items[self.len], v);
+        std.debug.assert(self.len < self.cap);
+        heap.writeRef(Value.fromHeapPtr(self), &self.items()[self.len], v);
         self.len += 1;
     }
 
-    pub fn ensureCapacity(self: *ArrayBuffer, heap: *Heap, size: usize) !void {
-        _  = heap;
-        if (self.cap < size) {
-            return error.NotImplemented;
-        }
-    }
-
     pub fn get(self: *ArrayBuffer, idx: usize) Value {
-        std.debug.assert(idx < self.len); // `ensureCapacity` is the caller's job
-        std.debug.assert(idx >= 0);
-
-        const base: [*]u8 = @ptrCast(self);
-        const items: [*]Value = @ptrCast(@alignCast(base + @sizeOf(ArrayBuffer)));
-        return items[idx];
+        std.debug.assert(idx < self.len); // bounds-checking is the caller's job
+        return self.items()[idx];
     }
 
     pub fn put(self: *ArrayBuffer, heap: *Heap, idx: usize, v: Value) void {
-        std.debug.assert(idx < self.cap); // `ensureCapacity` is the caller's job
-        std.debug.assert(idx >= 0);
+        std.debug.assert(idx < self.cap); // `RArray.ensureCapacity` is the caller's job
 
-        const base: [*]u8 = @ptrCast(self);
-        const items: [*]Value = @ptrCast(@alignCast(base + @sizeOf(ArrayBuffer)));
+        const slots = self.items();
         // Writing past the end grows the array, filling the gap with nil (Ruby
         // semantics). nil is an immediate, so those slots need no write barrier.
         var i = self.len;
-        while (i < idx) : (i += 1) items[i] = Value.qnil;
-        heap.writeRef(Value.fromHeapPtr(self), &items[idx], v);
+        while (i < idx) : (i += 1) slots[i] = Value.qnil;
+        heap.writeRef(Value.fromHeapPtr(self), &slots[idx], v);
         if (idx + 1 > self.len) self.len = idx + 1;
     }
 };
@@ -184,10 +208,10 @@ test "an array points at its buffer; the buffer holds the elements" {
     const arr = av.cast(RArray);
 
     // Two references, two immediates.
-    arr.push(&heap, try RString.init(&heap, "a", Value.absent));
-    arr.push(&heap, Value.fromInt(123));
-    arr.push(&heap, try RString.init(&heap, "b", Value.absent));
-    arr.push(&heap, .qnil);
+    try arr.push(&heap, try RString.init(&heap, "a", Value.absent));
+    try arr.push(&heap, Value.fromInt(123));
+    try arr.push(&heap, try RString.init(&heap, "b", Value.absent));
+    try arr.push(&heap, .qnil);
 
     const Counter = struct {
         fn f(c: *usize, slot: *Value) void {
@@ -224,6 +248,39 @@ test "an array is two cells: a fixed handle and a variable-length buffer" {
     try testing.expectEqual(@sizeOf(RArray), object.sizeOf(small));
     try testing.expectEqual(@sizeOf(RArray), object.sizeOf(big));
     try testing.expect(object.sizeOf(big.cast(RArray).buf) > object.sizeOf(small.cast(RArray).buf));
+}
+
+test "an array grows past its initial capacity, preserving its elements" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    // Hold the array in a handle: growing it allocates, which may collect and
+    // move the cell, so a raw `Value` copy would go stale mid-loop.
+    const scope = heap.scope();
+    defer scope.release();
+    const arr = scope.hold(RArray, try RArray.init(&heap, RArray.initial_cap, Value.absent));
+    const start_buf = arr.ptr().buf;
+
+    // Push well past the initial capacity, exercising the barriered copy into
+    // each successively larger buffer.
+    var i: i64 = 0;
+    while (i < 100) : (i += 1) {
+        try arr.ptr().push(&heap, Value.fromInt(i));
+    }
+
+    // The array grew: same handle, but a fresh (larger) buffer.
+    try testing.expectEqual(@as(usize, 100), arr.ptr().len());
+    try testing.expect(arr.ptr().buffer().cap >= 100);
+    try testing.expect(arr.ptr().buf.raw() != start_buf.raw());
+
+    // Every element survived the reallocation, in order.
+    i = 0;
+    while (i < 100) : (i += 1) {
+        try testing.expectEqual(Value.fromInt(i), try arr.ptr().get(i));
+    }
+    try testing.expectEqual(Value.qnil, try arr.ptr().get(100));
 }
 
 test "Array: we can make one" {
