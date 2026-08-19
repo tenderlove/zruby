@@ -246,6 +246,16 @@ test "array with literals" {
     try testing.expectEqual(Value.fromInt(2), v);
 }
 
+test "array get last" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem, "[1, 2, 3][-1]");
+
+    try testing.expectEqual(Value.fromInt(3), v);
+}
+
 test "array returns nil on oob" {
     const mem = testing.allocator;
     const vm = try VM.init(mem);
