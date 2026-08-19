@@ -33,10 +33,17 @@ pub const RArray = struct {
         return recv.cast(Self).get(index.toInt());
     }
 
+    /// `Array#<<`
+    fn arrayPush(rt: *Runtime, recv: Value, v: Value) Error!Value {
+        try recv.cast(Self).push(&rt.heap, v);
+        return recv;
+    }
+
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineAllocFunc(rt.cArray, arrayAlloc);
         try rt.defineMethod(rt.cArray, "length", arrayLength);
         try rt.defineMethod(rt.cArray, "[]", arrayGet);
+        try rt.defineMethod(rt.cArray, "<<", arrayPush);
     }
 
     pub fn init(mem: *Heap, cap: usize, class: Value) !Value {
@@ -321,4 +328,14 @@ test "array returns nil on oob" {
     const v = try vm.evalString(mem, "[][1]");
 
     try testing.expectEqual(Value.qnil, v);
+}
+
+test "array push works" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem, "x = []; x << 1; x[0] + x.length");
+
+    try testing.expectEqual(Value.fromInt(2), v);
 }
