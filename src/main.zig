@@ -2,7 +2,6 @@ const std = @import("std");
 const prism = @import("frontend/prism.zig");
 const Compiler = @import("frontend/compiler.zig").Compiler;
 const Context = @import("context.zig").Context;
-const g = @import("globals.zig");
 const function_mod = @import("frontend/function.zig");
 const IonGraph = @import("printers/iongraph.zig").IonGraph;
 const ascii_printer = @import("printers/ascii.zig");
@@ -125,11 +124,9 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterat
 
     var scope_node = try prism.pmNewScopeNode(root_node);
 
-    const globals = try g.Globals.init(gpa);
-    defer globals.deinit(gpa);
 
     // Compile the parse tree
-    const cc = try Compiler.init(gpa, globals, parser);
+    const cc = try Compiler.init(gpa, parser);
     defer cc.deinit(gpa);
 
     const cfg = try cc.compile(&scope_node);

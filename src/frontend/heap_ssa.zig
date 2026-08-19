@@ -117,7 +117,6 @@ pub fn eliminateDeadStores(mem: std.mem.Allocator, blocks: []const *BasicBlock) 
 }
 
 const function_mod = @import("function.zig");
-const Globals = @import("../globals.zig").Globals;
 
 fn countInsn(cfg: *function_mod.Function, name: ir.InstructionName) usize {
     var n: usize = 0;
@@ -132,10 +131,8 @@ fn countInsn(cfg: *function_mod.Function, name: ir.InstructionName) usize {
 
 test "a dead hash literal with literal keys is eliminated entirely" {
     const alloc = std.testing.allocator;
-    const globals = try Globals.init(alloc);
-    defer globals.deinit(alloc);
 
-    const cfg = try function_mod.compileScope(alloc, globals,
+    const cfg = try function_mod.compileScope(alloc,
         \\ {"foo" => 123}
         \\ nil
     );
@@ -143,56 +140,50 @@ test "a dead hash literal with literal keys is eliminated entirely" {
 
     // The hash never escapes and is never read, so the store, the allocation and
     // the values that fed them are all gone.
-    try std.testing.expectEqual(@as(usize, 0), countInsn(cfg, .aset));
-    try std.testing.expectEqual(@as(usize, 0), countInsn(cfg, .new_hash));
+    try std.testing.expectEqual(0, countInsn(cfg, .aset));
+    try std.testing.expectEqual(0, countInsn(cfg, .new_hash));
 }
 
 test "an escaping hash keeps its store" {
     const alloc = std.testing.allocator;
-    const globals = try Globals.init(alloc);
-    defer globals.deinit(alloc);
 
     // The hash is the scope's result, so it flows out through `leave` — it must
     // survive.
-    const cfg = try function_mod.compileScope(alloc, globals,
+    const cfg = try function_mod.compileScope(alloc,
         \\ {"foo" => 123}
     );
     defer cfg.deinit();
 
-    try std.testing.expectEqual(@as(usize, 1), countInsn(cfg, .new_hash));
-    try std.testing.expectEqual(@as(usize, 1), countInsn(cfg, .aset));
+    try std.testing.expectEqual(1, countInsn(cfg, .new_hash));
+    try std.testing.expectEqual(1, countInsn(cfg, .aset));
 }
 
 test "per-site: a dead hash and an escaping hash in one scope are distinguished" {
     const alloc = std.testing.allocator;
-    const globals = try Globals.init(alloc);
-    defer globals.deinit(alloc);
 
     // First hash is discarded (dead); second is the scope result (escapes). Only
     // the second survives — the two allocations own distinct heaps.
-    const cfg = try function_mod.compileScope(alloc, globals,
+    const cfg = try function_mod.compileScope(alloc,
         \\ {"a" => 1}
         \\ {"b" => 2}
     );
     defer cfg.deinit();
 
-    try std.testing.expectEqual(@as(usize, 1), countInsn(cfg, .new_hash));
-    try std.testing.expectEqual(@as(usize, 1), countInsn(cfg, .aset));
+    try std.testing.expectEqual(1, countInsn(cfg, .new_hash));
+    try std.testing.expectEqual(1, countInsn(cfg, .aset));
 }
 
 test "a dead hash with a non-literal key is kept (key hash may run user code)" {
     const alloc = std.testing.allocator;
-    const globals = try Globals.init(alloc);
-    defer globals.deinit(alloc);
 
     // The key is a call result, not a literal, so inserting it might run a
     // user-defined `hash`/`eql?`. The store must survive.
-    const cfg = try function_mod.compileScope(alloc, globals,
+    const cfg = try function_mod.compileScope(alloc,
         \\ {1 + 2 => 123}
         \\ nil
     );
     defer cfg.deinit();
 
-    try std.testing.expectEqual(@as(usize, 1), countInsn(cfg, .new_hash));
-    try std.testing.expectEqual(@as(usize, 1), countInsn(cfg, .aset));
+    try std.testing.expectEqual(1, countInsn(cfg, .new_hash));
+    try std.testing.expectEqual(1, countInsn(cfg, .aset));
 }

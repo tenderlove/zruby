@@ -71,7 +71,6 @@ const lir = @import("lir.zig");
 const Value = @import("../../value.zig").Value;
 const function_mod = @import("../../frontend/function.zig");
 const Function = function_mod.Function;
-const Globals = @import("../../globals.zig").Globals;
 const RString = @import("../../string.zig").RString;
 const RHash = @import("../../hash.zig").RHash;
 const RException = @import("../../exception.zig").RException;
@@ -1188,10 +1187,6 @@ const Pools = struct {
         return @intCast(self.consts.items.len - 1);
     }
 
-    /// Compared by bytes rather than by pointer. Names arrive interned through
-    /// `Globals.getString`, so pointer equality would nearly always do — "nearly" is
-    /// the problem, and a duplicate table entry is a silent size regression that no
-    /// test would catch.
     fn literalIndex(self: *Pools, str: []const u8) !u16 {
         for (self.literals.items, 0..) |s, i| {
             if (std.mem.eql(u8, s, str)) return @intCast(i);
@@ -1887,10 +1882,8 @@ test "define_method encodes a child index and a pooled name" {
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
 
-    const globals = try Globals.init(mem);
-    defer globals.deinit(mem);
 
-    const cfg = try function_mod.compileScope(mem, globals,
+    const cfg = try function_mod.compileScope(mem,
         \\ def foo; end
         \\ def bar; end
     );
@@ -1923,10 +1916,8 @@ test "define_class encodes a child index and a pooled name" {
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
 
-    const globals = try Globals.init(mem);
-    defer globals.deinit(mem);
 
-    const cfg = try function_mod.compileScope(mem, globals,
+    const cfg = try function_mod.compileScope(mem,
         \\ def foo; end
         \\ class Bar; end
     );
@@ -1953,10 +1944,8 @@ test "define_module encodes a child index and a pooled name" {
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
 
-    const globals = try Globals.init(mem);
-    defer globals.deinit(mem);
 
-    const cfg = try function_mod.compileScope(mem, globals,
+    const cfg = try function_mod.compileScope(mem,
         \\ def foo; end
         \\ module Bar; end
     );
@@ -1983,10 +1972,8 @@ test "make_block encodes a child index, three registers, and an arity" {
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
 
-    const globals = try Globals.init(mem);
-    defer globals.deinit(mem);
 
-    const cfg = try function_mod.compileScope(mem, globals,
+    const cfg = try function_mod.compileScope(mem,
         \\ def foo; end
         \\ def bar; end
     );
@@ -2032,12 +2019,10 @@ test "the pools dedup" {
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
 
-    const globals = try Globals.init(mem);
-    defer globals.deinit(mem);
 
     // Three `puts` calls and three `0` constants — one symbol entry and one const
     // entry each if the append-if-absent scan works, three if it does not.
-    const cfg = try function_mod.compileScope(mem, globals,
+    const cfg = try function_mod.compileScope(mem,
         \\ puts 0
         \\ puts 0
         \\ puts 0
@@ -2118,13 +2103,11 @@ test "one word per instruction, so a lir target is already a word index" {
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
 
-    const globals = try Globals.init(mem);
-    defer globals.deinit(mem);
 
     // The property Part A bought and Part B depends on. If it ever stops holding, the
     // encoder needs a position map and a branch-fixup pass, and every `brif` target
     // silently points at the wrong instruction until then.
-    const cfg = try function_mod.compileScope(mem, globals,
+    const cfg = try function_mod.compileScope(mem,
         \\ a = 1
         \\ while a > 0
         \\   a = a - 1
@@ -2170,10 +2153,8 @@ fn evalSource(mem: std.mem.Allocator, src: []const u8) !Value {
 /// `evalSource` with the allocatable register file shrunk to `regs`, which is how a
 /// fixture small enough to read is made to spill. See `lir.compileWithRegs`.
 fn evalSourceWithRegs(mem: std.mem.Allocator, src: []const u8, regs: usize) !Value {
-    const globals = try Globals.init(mem);
-    defer globals.deinit(mem);
 
-    const cfg = try function_mod.compileScope(mem, globals, src);
+    const cfg = try function_mod.compileScope(mem, src);
     defer cfg.deinit();
 
     // The VM before the encode: the ISeq is allocated in its heap.
@@ -2292,15 +2273,13 @@ test "a frame's method entry survives a collection inside its own body" {
 
     const mem = testing.allocator;
 
-    const globals = try Globals.init(mem);
-    defer globals.deinit(mem);
 
     // `"x"` is the point: `new_string` allocates, which under stress collects, which
     // relocates both the callee's `RMethod` and the `RISeq` it names — while that
     // sequence is mid-walk. Only the stack slot is repointed, so `Views.reload` has to
     // re-derive through it rather than through anything it cached. A version that
     // cached either hop reads a poisoned cell and stops at `error.InvalidOpcode`.
-    const cfg = try function_mod.compileScope(mem, globals,
+    const cfg = try function_mod.compileScope(mem,
         \\ def foo
         \\   "x"
         \\ end
@@ -2353,10 +2332,8 @@ test "eval unwinds nested frames and restores the caller's state" {
 test "eval leaves no frames or stack behind after a Ruby call" {
     const mem = testing.allocator;
 
-    const globals = try Globals.init(mem);
-    defer globals.deinit(mem);
 
-    const cfg = try function_mod.compileScope(mem, globals,
+    const cfg = try function_mod.compileScope(mem,
         \\ def foo(a)
         \\   a + 1
         \\ end
@@ -2647,10 +2624,8 @@ test "eval runs the op-assign forms" {
 test "eval allocates a string" {
     const mem = testing.allocator;
 
-    const globals = try Globals.init(mem);
-    defer globals.deinit(mem);
 
-    const cfg = try function_mod.compileScope(mem, globals,
+    const cfg = try function_mod.compileScope(mem,
         \\ "hello"
     );
     defer cfg.deinit();
@@ -2674,10 +2649,8 @@ test "unread getconst can error, it's not eliminated by DCE" {
 test "we can read the Object constant" {
     const mem = testing.allocator;
 
-    const globals = try Globals.init(mem);
-    defer globals.deinit(mem);
 
-    const cfg = try function_mod.compileScope(mem, globals,
+    const cfg = try function_mod.compileScope(mem,
         \\ Object
     );
     defer cfg.deinit();
@@ -2695,10 +2668,8 @@ test "we can read the Object constant" {
 test "we can set a constant and get a constant" {
     const mem = testing.allocator;
 
-    const globals = try Globals.init(mem);
-    defer globals.deinit(mem);
 
-    const cfg = try function_mod.compileScope(mem, globals,
+    const cfg = try function_mod.compileScope(mem,
         \\ Foo = 1
         \\ Foo
     );
@@ -2718,8 +2689,6 @@ test "a constant store survives the collection its own table growth can trigger"
 
     const mem = testing.allocator;
 
-    const globals = try Globals.init(mem);
-    defer globals.deinit(mem);
 
     // Strings rather than immediates, so the value being stored is itself movable, and
     // enough bindings to push `Object`'s table past a capacity boundary — `constSet`
@@ -2727,7 +2696,7 @@ test "a constant store survives the collection its own table growth can trigger"
     // below every one of those allocations relocates the ISeq being executed, so a
     // `set_constant` prong that skipped the four-view reload reads freed words on the
     // very next dispatch.
-    const cfg = try function_mod.compileScope(mem, globals,
+    const cfg = try function_mod.compileScope(mem,
         \\ A = "a"
         \\ B = "b"
         \\ C = "c"
@@ -2835,10 +2804,8 @@ test "new_string hands out a copy, not the literal in the ISeq's own pool" {
 test "the root scan reports exactly the heap slots in the register file and the live stack" {
     const mem = testing.allocator;
 
-    const globals = try Globals.init(mem);
-    defer globals.deinit(mem);
 
-    const cfg = try function_mod.compileScope(mem, globals,
+    const cfg = try function_mod.compileScope(mem,
         \\ "rooted"
     );
     defer cfg.deinit();
@@ -3227,12 +3194,10 @@ test "a raise the table does not cover leaves eval" {
 test "eval balances the value stack across a frame" {
     const mem = testing.allocator;
 
-    const globals = try Globals.init(mem);
-    defer globals.deinit(mem);
 
     // A body with push runs in it, so the stack is genuinely used and not merely never
     // touched.
-    const cfg = try function_mod.compileScope(mem, globals,
+    const cfg = try function_mod.compileScope(mem,
         \\ a = 1
         \\ b = 2
         \\ a + b + a
@@ -3303,10 +3268,8 @@ test "a register-only survivor crosses a relocating collection at every allocati
 /// returning, which is fine for the fixnum it was written for and hands back a freed
 /// cell for anything else.
 fn evalInVM(vm: *VM, mem: std.mem.Allocator, src: []const u8) !Value {
-    const globals = try Globals.init(mem);
-    defer globals.deinit(mem);
 
-    const cfg = try function_mod.compileScope(mem, globals, src);
+    const cfg = try function_mod.compileScope(mem, src);
     defer cfg.deinit();
 
     return vm.eval(try encode(mem, vm.rt, cfg));

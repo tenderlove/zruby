@@ -8,7 +8,6 @@ const ir = @import("../../frontend/ir.zig");
 const Insn = ir.InstructionListNode;
 const parcopy = @import("../../utils/parcopy.zig");
 const regalloc = @import("../regalloc.zig");
-const Globals = @import("../../globals.zig").Globals;
 const CatchEntry = @import("../../iseq.zig").CatchEntry;
 
 pub const Reg = u16;
@@ -1552,10 +1551,8 @@ test "verify rejects a teardown that disagrees with its setup" {
 test "compile lowers to a flat LIR with resolved targets" {
     const allocator = std.testing.allocator;
 
-    const globals = try Globals.init(allocator);
-    defer globals.deinit(allocator);
 
-    const outer_cfg = try function_mod.compileScope(allocator, globals,
+    const outer_cfg = try function_mod.compileScope(allocator,
         \\ def foo x
         \\   if x
         \\     1
@@ -1592,14 +1589,12 @@ test "compile lowers to a flat LIR with resolved targets" {
 test "compile sequentializes a phi swap through parcopy_spare" {
     const allocator = std.testing.allocator;
 
-    const globals = try Globals.init(allocator);
-    defer globals.deinit(allocator);
 
     // Swapping two loop variables is the smallest thing that makes the header's
     // phi copies a genuine permutation rather than a set of identities. The
     // assignments themselves lower to nothing — they are pure SSA renaming — so
     // every instruction in the body block below comes from deconstruction.
-    const cfg = try function_mod.compileScope(allocator, globals,
+    const cfg = try function_mod.compileScope(allocator,
         \\ a = 1
         \\ b = 2
         \\ while a > 0
@@ -1649,15 +1644,13 @@ test "compile sequentializes a phi swap through parcopy_spare" {
 test "compile splits a critical edge into a stub" {
     const allocator = std.testing.allocator;
 
-    const globals = try Globals.init(allocator);
-    defer globals.deinit(allocator);
 
     // The swap above, plus a `next` *after* it, so the branch's taken edge runs
     // from a two-successor block to a two-predecessor header while carrying real
     // copies. There is nowhere to put them: before the `brif` they would also run
     // on the fall-through path, and the header's other predecessor needs
     // different copies. Only a stub works.
-    const cfg = try function_mod.compileScope(allocator, globals,
+    const cfg = try function_mod.compileScope(allocator,
         \\ a = 1
         \\ b = 2
         \\ while a > 0
@@ -1807,13 +1800,11 @@ fn pushRunRegs(mem: std.mem.Allocator, insns: []const LirInsn, start: usize) ![]
 test "compile saves exactly the registers a call site would destroy" {
     const allocator = std.testing.allocator;
 
-    const globals = try Globals.init(allocator);
-    defer globals.deinit(allocator);
 
     // `x` is defined before the first call and read after it, so it spans the
     // call; the literal `2` is defined before the call and consumed *by* it, so
     // it does not. One fixture, both directions.
-    const cfg = try function_mod.compileScope(allocator, globals,
+    const cfg = try function_mod.compileScope(allocator,
         \\ x = 1
         \\ puts 2
         \\ puts x
@@ -1954,15 +1945,13 @@ test "survivors excludes a spilled value, which a call cannot disturb" {
 test "compile leaves a parameter in the register it arrived in" {
     const allocator = std.testing.allocator;
 
-    const globals = try Globals.init(allocator);
-    defer globals.deinit(allocator);
 
     // `a` and `b` are unused, so DCE removes their `getparam`s and the surviving one
     // is the entry block's first definition — which without a hint the allocator puts
     // in register 0, because that is the register with the widest free window at
     // entry. The incoming value is nowhere near register 0: indices count the
     // receiver, so `c` arrives in `arg(3)`.
-    const outer_cfg = try function_mod.compileScope(allocator, globals,
+    const outer_cfg = try function_mod.compileScope(allocator,
         \\ def foo a, b, c
         \\   c
         \\ end
@@ -1985,10 +1974,8 @@ test "compile leaves a parameter in the register it arrived in" {
 test "entryCopies moves a parameter that did not get its argument register" {
     const allocator = std.testing.allocator;
 
-    const globals = try Globals.init(allocator);
-    defer globals.deinit(allocator);
 
-    const outer_cfg = try function_mod.compileScope(allocator, globals,
+    const outer_cfg = try function_mod.compileScope(allocator,
         \\ def foo a, b, c
         \\   c
         \\ end
@@ -2028,15 +2015,13 @@ test "entryCopies moves a parameter that did not get its argument register" {
 test "compile sequentializes an argument cycle through parcopy_spare" {
     const allocator = std.testing.allocator;
 
-    const globals = try Globals.init(allocator);
-    defer globals.deinit(allocator);
 
     // Parameters keep the registers they arrive in, so `a` is in `arg(1)`, `b` in
     // `arg(2)` and `c` in `arg(3)`. Reversing the two arguments then crosses them:
     // the call wants `b` in `arg(1)` and `a` in `arg(2)`, a two-cycle in argument
     // position rather than on a block edge. (Passing them in order would only shift
     // each one down a register, which sequentializes into a chain and needs no spare.)
-    const outer_cfg = try function_mod.compileScope(allocator, globals,
+    const outer_cfg = try function_mod.compileScope(allocator,
         \\ def foo a, b, c
         \\   c.bar b, a
         \\ end
@@ -2066,8 +2051,6 @@ test "compile sequentializes an argument cycle through parcopy_spare" {
 test "compile handles two arguments reading one register" {
     const allocator = std.testing.allocator;
 
-    const globals = try Globals.init(allocator);
-    defer globals.deinit(allocator);
 
     // Two copies with the same source, which phi deconstruction never produces — a
     // block edge assigns each phi once. `b` is unused, so `c` stays in `arg(3)` and
@@ -2075,7 +2058,7 @@ test "compile handles two arguments reading one register" {
     // in `arg(0)`. Passing `c` twice rather than `a` twice is what keeps both reads
     // real: an argument passed in the slot it already occupies copies to itself, and
     // `sequentialize` drops that.
-    const outer_cfg = try function_mod.compileScope(allocator, globals,
+    const outer_cfg = try function_mod.compileScope(allocator,
         \\ def foo a, b, c
         \\   a.bar c, c
         \\ end
@@ -2102,14 +2085,12 @@ test "compile handles two arguments reading one register" {
 test "compile gets a call result out of ret before restoring over it" {
     const allocator = std.testing.allocator;
 
-    const globals = try Globals.init(allocator);
-    defer globals.deinit(allocator);
 
     // A call with both survivors and a live result, which is what makes the
     // ordering matter: `x` spans the call, and `ret` is `arg(0)` is register 0,
     // so a survivor can be sitting in the very register the result comes back in.
     // Restoring first would overwrite the result with the saved value.
-    const cfg = try function_mod.compileScope(allocator, globals,
+    const cfg = try function_mod.compileScope(allocator,
         \\ x = 1
         \\ y = x.foo
         \\ puts x
@@ -2145,14 +2126,12 @@ test "compile gets a call result out of ret before restoring over it" {
 test "dump renders scratch registers, register sets, and branch targets" {
     const allocator = std.testing.allocator;
 
-    const globals = try Globals.init(allocator);
-    defer globals.deinit(allocator);
 
     // The swap fixture again, because it is the one that exercises all three
     // things at once: a sequentialized permutation (scratch register), a call
     // with survivors (register set), and a loop (a branch target that is not the
     // next instruction).
-    const cfg = try function_mod.compileScope(allocator, globals,
+    const cfg = try function_mod.compileScope(allocator,
         \\ a = 1
         \\ b = 2
         \\ while a > 0
@@ -2221,14 +2200,12 @@ fn slotUses(mem: std.mem.Allocator, insns: []const LirInsn) ![]SlotUse {
 test "a spilled value is stored where it is defined and reloaded where it is read" {
     const allocator = std.testing.allocator;
 
-    const globals = try Globals.init(allocator);
-    defer globals.deinit(allocator);
 
     // Straight-line and phi-free, which is what makes "one store per slot" a
     // meaningful assertion: with no interval splitting an SSA value is defined
     // once, so a second store to the same slot is either a def-store emitted twice
     // or two intervals handed the same slot.
-    const cfg = try function_mod.compileScope(allocator, globals,
+    const cfg = try function_mod.compileScope(allocator,
         \\ a = 1
         \\ b = 2
         \\ c = a + b
@@ -2278,14 +2255,12 @@ test "a spilled value is stored where it is defined and reloaded where it is rea
 test "a spilled call result reaches its slot before the restores overwrite ret" {
     const allocator = std.testing.allocator;
 
-    const globals = try Globals.init(allocator);
-    defer globals.deinit(allocator);
 
     // `d` is defined by a call, spans two later calls, and at two registers it
     // spills — so its call site has both a live survivor set and a result that has
     // to go to memory. `ret` is `arg(0)` is register 0, so the pops are restoring
     // over the very register the result came back in.
-    const cfg = try function_mod.compileScope(allocator, globals,
+    const cfg = try function_mod.compileScope(allocator,
         \\ a = 1
         \\ b = 2
         \\ c = a + b
@@ -2332,14 +2307,12 @@ test "a spilled call result reaches its slot before the restores overwrite ret" 
 test "spill slots start above the env area" {
     const allocator = std.testing.allocator;
 
-    const globals = try Globals.init(allocator);
-    defer globals.deinit(allocator);
 
     // A literal block, which is what gives the frame an env area at all: the
     // compiler stores every local into it around the call so the block body can
     // reach them. Two locals, so `env_size` is 2 and a spill landing on slot 0 or 1
     // would silently corrupt one of them rather than fail.
-    const cfg = try function_mod.compileScope(allocator, globals,
+    const cfg = try function_mod.compileScope(allocator,
         \\ def twice
         \\   yield
         \\   yield
@@ -2388,10 +2361,8 @@ test "spill slots start above the env area" {
 test "a spilled call argument is reloaded straight into its argument register" {
     const allocator = std.testing.allocator;
 
-    const globals = try Globals.init(allocator);
-    defer globals.deinit(allocator);
 
-    const cfg = try function_mod.compileScope(allocator, globals,
+    const cfg = try function_mod.compileScope(allocator,
         \\ def seven a, b, c, d, e, f, g
         \\   a + b + c + d + e + f + g
         \\ end
@@ -2492,8 +2463,6 @@ test "Site hands out one scratch per distinct spilled operand and runs out loudl
 test "a parallel copy that swaps a register with a slot goes through the spare" {
     const allocator = std.testing.allocator;
 
-    const globals = try Globals.init(allocator);
-    defer globals.deinit(allocator);
 
     // Two locals trading places around a back edge. At three registers one of the
     // two phis is spilled and the other is not, so the back edge's parallel copy is
@@ -2504,7 +2473,7 @@ test "a parallel copy that swaps a register with a slot goes through the spare" 
     // two orderable halves. Store-then-load with no spare reads back what it just
     // wrote and leaves both locals holding the same value, which is a wrong answer
     // and not a crash.
-    const cfg = try function_mod.compileScope(allocator, globals,
+    const cfg = try function_mod.compileScope(allocator,
         \\ x = 1
         \\ y = 2
         \\ n = 5
@@ -2546,8 +2515,8 @@ test "a parallel copy that swaps a register with a slot goes through the spare" 
 /// `a = 1; if a; b = 2; else; b = 3; end; puts a; puts b` — four blocks: entry,
 /// the two arms, and a join that reads `a`. The stage-3 tests below hang a
 /// handler on the arms and look at what changes.
-fn branchingScope(mem: std.mem.Allocator, globals: *Globals) !*Function {
-    return function_mod.compileScope(mem, globals,
+fn branchingScope(mem: std.mem.Allocator) !*Function {
+    return function_mod.compileScope(mem,
         \\ a = 1
         \\ if a
         \\   b = 2
@@ -2562,11 +2531,9 @@ fn branchingScope(mem: std.mem.Allocator, globals: *Globals) !*Function {
 test "a protected block gets a catch row, and neighbours sharing a handler share the row" {
     const allocator = std.testing.allocator;
 
-    const globals = try Globals.init(allocator);
-    defer globals.deinit(allocator);
 
     {
-        const cfg = try branchingScope(allocator, globals);
+        const cfg = try branchingScope(allocator);
         defer cfg.deinit();
         // The other arm stands in for a landing pad: a block this one does not
         // reach normally, so the handler edge is the only way in. Nothing in the
@@ -2587,7 +2554,7 @@ test "a protected block gets a catch row, and neighbours sharing a handler share
     }
 
     {
-        const cfg = try branchingScope(allocator, globals);
+        const cfg = try branchingScope(allocator);
         defer cfg.deinit();
         cfg.blocks[1].handler = cfg.blocks[3];
         cfg.blocks[2].handler = cfg.blocks[3];
@@ -2604,13 +2571,11 @@ test "a protected block gets a catch row, and neighbours sharing a handler share
 test "a value a landing pad reads is spilled even with registers to spare" {
     const allocator = std.testing.allocator;
 
-    const globals = try Globals.init(allocator);
-    defer globals.deinit(allocator);
 
     {
         // Same program with no handler, to show the fixture has no reason of its
         // own to touch memory.
-        const cfg = try branchingScope(allocator, globals);
+        const cfg = try branchingScope(allocator);
         defer cfg.deinit();
 
         const compiled = try compileWithRegs(allocator, cfg, num_regs);
@@ -2621,7 +2586,7 @@ test "a value a landing pad reads is spilled even with registers to spare" {
         try std.testing.expectEqual(@as(usize, 0), uses.len);
     }
 
-    const cfg = try branchingScope(allocator, globals);
+    const cfg = try branchingScope(allocator);
     defer cfg.deinit();
     cfg.blocks[1].handler = cfg.blocks[2];
 

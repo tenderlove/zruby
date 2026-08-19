@@ -1,6 +1,5 @@
 const std = @import("std");
 const prism = @import("prism.zig");
-const Globals = @import("../globals.zig").Globals;
 const ir = @import("ir.zig");
 const Insn = ir.InstructionListNode;
 const function = @import("function.zig");
@@ -14,15 +13,13 @@ const primitive = @import("../primitive.zig");
 pub const Compiler = struct {
     parser: *c.pm_parser_t,
     allocator: std.mem.Allocator,
-    globals: *Globals,
     scope_ids: u32 = 0,
     builtin_table: ?[]const primitive.Builtin = null,
 
-    pub fn init(allocator: std.mem.Allocator, m: *Globals, parser: *prism.Prism) !*Compiler {
+    pub fn init(allocator: std.mem.Allocator, parser: *prism.Prism) !*Compiler {
         const cc = try allocator.create(Compiler);
         cc.* = Compiler{
             .parser = @ptrCast(parser.parser),
-            .globals = m,
             .allocator = allocator,
         };
         return cc;
@@ -68,7 +65,7 @@ pub const Compiler = struct {
             c.PM_REQUIRED_PARAMETER_NODE => try cc.compileRequiredParameterNode(scope, @ptrCast(node)),
             c.PM_RETURN_NODE => try cc.compileReturnNode(scope, @ptrCast(node)),
             c.PM_SCOPE_NODE => return error.NotImplementedError,
-            c.PM_SELF_NODE => try scope.readVariable(try cc.dedupString("self"), scope.currentBlock()),
+            c.PM_SELF_NODE => try scope.readVariable("self", scope.currentBlock()),
             c.PM_STATEMENTS_NODE => try cc.compileStatementsNode(scope, @ptrCast(node)),
             c.PM_STRING_NODE => try cc.compileStringNode(scope, @ptrCast(node)),
             c.PM_SYMBOL_NODE => try cc.compileSymbolNode(scope, @ptrCast(node)),
@@ -232,7 +229,7 @@ pub const Compiler = struct {
             if (rc.*.exceptions.size == 0) {
                 // A bare `rescue` is `rescue StandardError`, so a raise of
                 // something outside that hierarchy passes through it.
-                const cref = try scope.readVariable(try cc.dedupString("%cref"), scope.currentBlock());
+                const cref = try scope.readVariable("%cref", scope.currentBlock());
                 const klass = try scope.pushGetConstant(cref, "StandardError");
                 try cc.emitRescueTest(scope, klass, exc, arm);
             } else {
@@ -246,7 +243,7 @@ pub const Compiler = struct {
         // Every test fell through, so this `begin` is not the owner. Back in flight
         // it goes, from a block the pad does not protect, and `leave` only marks the
         // block terminated — `raise` has already left by then.
-        const self_val = try scope.readVariable(try cc.dedupString("self"), scope.currentBlock());
+        const self_val = try scope.readVariable("self", scope.currentBlock());
         var raise_params: std.ArrayList(*Insn) = .empty;
         try raise_params.append(cc.allocator, exc);
         _ = try scope.pushLeave(try scope.pushCall(self_val, "raise", raise_params));
@@ -332,7 +329,7 @@ pub const Compiler = struct {
         const exc = try scope.pushGetException();
         try cc.reloadLocalsInPad(scope, region.pad);
         if (ensure.*.statements) |stmt| _ = try cc.compileNode(scope, @ptrCast(stmt));
-        const self_val = try scope.readVariable(try cc.dedupString("self"), scope.currentBlock());
+        const self_val = try scope.readVariable("self", scope.currentBlock());
         var raise_params: std.ArrayList(*Insn) = .empty;
         try raise_params.append(cc.allocator, exc);
         _ = try scope.pushLeave(try scope.pushCall(self_val, "raise", raise_params));
@@ -353,7 +350,7 @@ pub const Compiler = struct {
         const target: *const c.pm_local_variable_target_node_t = @ptrCast(ref);
         if (target.*.depth != 0) return error.NotImplementedError;
 
-        const name = try cc.dedupString(cc.stringFromId(target.*.name));
+        const name = cc.stringFromId(target.*.name);
         try scope.writeVariable(name, scope.currentBlock(), exc);
         try cc.writeThrough(scope, name, exc);
     }
@@ -365,13 +362,13 @@ pub const Compiler = struct {
         const recv_op = if (node.*.receiver) |recv|
             try cc.compileNode(scope, recv)
         else
-            try scope.readVariable(try cc.dedupString("self"), scope.currentBlock());
+            try scope.readVariable("self", scope.currentBlock());
 
-        const method_name = try cc.globals.getString(cc.stringFromId(node.*.name));
+        const method_name = cc.stringFromId(node.*.name);
         const scope_node = try prism.pmNewScopeNode(@ptrCast(node));
         const method_scope = try cc.compileScopeNode(scope, &scope_node);
         const method_cfg = try method_scope.cfg(cc.allocator);
-        const cref = try scope.readVariable(try cc.dedupString("%cref"), scope.currentBlock());
+        const cref = try scope.readVariable("%cref", scope.currentBlock());
 
         const requireds: usize = if (node.*.parameters) |params| params.*.requireds.size else 0;
         if (requireds > std.math.maxInt(u8)) return error.NotImplementedError;
@@ -387,7 +384,7 @@ pub const Compiler = struct {
     }
 
     fn compileCallNode(cc: *Compiler, scope: *Scope, node: *const c.pm_call_node_t) !*Insn {
-        const method_name = try cc.globals.getString(cc.stringFromId(node.*.name));
+        const method_name = cc.stringFromId(node.*.name);
 
         if (cc.builtin_table) |tbl| {
             if (node.*.receiver) |recv_node| {
@@ -406,7 +403,7 @@ pub const Compiler = struct {
         const recv_op = if (node.*.receiver) |recv|
             try cc.compileNode(scope, recv)
         else
-            try scope.readVariable(try cc.dedupString("self"), scope.currentBlock());
+            try scope.readVariable("self", scope.currentBlock());
 
         var params: std.ArrayList(*Insn) = .empty;
 
@@ -441,8 +438,8 @@ pub const Compiler = struct {
                 const block_scope = try cc.compileScopeNode(scope, &scope_node);
                 const block_cfg = try block_scope.cfg(cc.allocator);
 
-                const self_op = try scope.readVariable(try cc.dedupString("self"), scope.currentBlock());
-                const cref = try scope.readVariable(try cc.dedupString("%cref"), scope.currentBlock());
+                const self_op = try scope.readVariable("self", scope.currentBlock());
+                const cref = try scope.readVariable("%cref", scope.currentBlock());
                 const cur_blk = try scope.pushLoadBlock();
                 break :blk try scope.pushMakeBlock(self_op, cref, cur_blk, block_cfg, @intCast(requireds));
             },
@@ -456,7 +453,7 @@ pub const Compiler = struct {
         } else null;
 
         // Get a pooled string that's owned by the VM
-        const name = try cc.globals.getString(method_name);
+        const name = method_name;
 
         if (block_op) |b| {
             // We need to spill locals because the callee could refer to them
@@ -533,7 +530,7 @@ pub const Compiler = struct {
     }
 
     fn compileClassNode(cc: *Compiler, scope: *Scope, node: *const c.pm_class_node_t) !*Insn {
-        const cref = try scope.readVariable(try cc.dedupString("%cref"), scope.currentBlock());
+        const cref = try scope.readVariable("%cref", scope.currentBlock());
 
         const path = node.*.constant_path;
         const cbase = switch (c.PM_NODE_TYPE(path)) {
@@ -552,7 +549,7 @@ pub const Compiler = struct {
         else
             try scope.pushLoadNil();
 
-        const class_name = try cc.globals.getString(cc.stringFromId(node.*.name));
+        const class_name = cc.stringFromId(node.*.name);
 
         const scope_node = try prism.pmNewScopeNode(@ptrCast(node));
         const class_scope = try cc.compileScopeNode(scope, &scope_node);
@@ -598,15 +595,15 @@ pub const Compiler = struct {
             c.PM_PROGRAM_NODE => "main",
             c.PM_DEF_NODE => blk: {
                 const cast: *const c.pm_def_node_t = @ptrCast(ast_node);
-                break :blk try cc.globals.getString(cc.stringFromId(cast.*.name));
+                break :blk cc.stringFromId(cast.*.name);
             },
             c.PM_CLASS_NODE => blk: {
                 const cast: *const c.pm_class_node_t = @ptrCast(ast_node);
-                break :blk try cc.globals.getString(cc.stringFromId(cast.*.name));
+                break :blk cc.stringFromId(cast.*.name);
             },
             c.PM_MODULE_NODE => blk: {
                 const cast: *const c.pm_module_node_t = @ptrCast(ast_node);
-                break :blk try cc.globals.getString(cc.stringFromId(cast.*.name));
+                break :blk cc.stringFromId(cast.*.name);
             },
             c.PM_BLOCK_NODE => "block",
             else => {
@@ -620,7 +617,7 @@ pub const Compiler = struct {
         if (node.*.locals.size > 0) {
             const ids = node.*.locals.ids[0..node.*.locals.size];
             const buf = try cc.allocator.alloc([]const u8, ids.len);
-            for (ids, buf) |id, *slot| slot.* = try cc.dedupString(cc.stringFromId(id));
+            for (ids, buf) |id, *slot| slot.* = cc.stringFromId(id);
             names = buf;
         }
         defer if (names.len > 0) cc.allocator.free(names);
@@ -652,7 +649,7 @@ pub const Compiler = struct {
                         std.debug.assert(c.PM_NODE_TYPE(param) == c.PM_REQUIRED_PARAMETER_NODE);
                         const p: *const c.pm_required_parameter_node_t = @ptrCast(param);
 
-                        const name = try cc.dedupString(cc.stringFromId(p.*.name));
+                        const name = cc.stringFromId(p.*.name);
                         const value = try scope.pushGetParam(i + param_base);
                         try scope.writeVariable(name, scope.currentBlock(), value);
                     }
@@ -664,7 +661,7 @@ pub const Compiler = struct {
             // (Proc#call on it is separate, future work.)
             if (params.*.block) |blk_param| {
                 if (blk_param.*.name == 0) return error.NotImplementedError; // anonymous `&`
-                const name = try cc.dedupString(cc.stringFromId(blk_param.*.name));
+                const name = cc.stringFromId(blk_param.*.name);
                 try scope.writeVariable(name, scope.currentBlock(), try scope.pushLoadBlock());
             }
         }
@@ -682,12 +679,12 @@ pub const Compiler = struct {
     }
 
     fn compileGlobalVariableReadNode(cc: *Compiler, scope: *Scope, node: *const c.pm_global_variable_read_node_t) !*Insn {
-        const name = try cc.globals.getString(cc.stringFromId(node.*.name));
+        const name = cc.stringFromId(node.*.name);
         return try scope.pushGetGlobalVariable(name);
     }
 
     fn compileGlobalVariableWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_global_variable_write_node_t) !*Insn {
-        const name = try cc.globals.getString(cc.stringFromId(node.*.name));
+        const name = cc.stringFromId(node.*.name);
         const value = try cc.compileNode(scope, @ptrCast(node.*.value));
         try scope.pushSetGlobalVariable(name, value);
         return value;
@@ -956,18 +953,18 @@ pub const Compiler = struct {
         }
     }
 
-    fn compileStringNode(cc: *Compiler, scope: *Scope, node: *const c.pm_string_node_t) !*Insn {
-        const str = try cc.globals.getString(prism.Prism.unwrapString(node));
+    fn compileStringNode(_: *Compiler, scope: *Scope, node: *const c.pm_string_node_t) !*Insn {
+        const str = prism.Prism.unwrapString(node);
         return try scope.pushLoadString(str);
     }
 
-    fn compileSymbolNode(cc: *Compiler, scope: *Scope, node: *const c.pm_symbol_node_t) !*Insn {
-        const name = try cc.globals.getString(prism.Prism.unwrapSymbol(node));
+    fn compileSymbolNode(_: *Compiler, scope: *Scope, node: *const c.pm_symbol_node_t) !*Insn {
+        const name = prism.Prism.unwrapSymbol(node);
         return try scope.pushLoadSymbol(name);
     }
 
     fn compileLocalVariableReadNode(cc: *Compiler, scope: *Scope, node: *const c.pm_local_variable_write_node_t) !*Insn {
-        const name = try cc.dedupString(cc.stringFromId(node.*.name));
+        const name = cc.stringFromId(node.*.name);
         // Own frame: an ordinary SSA read.
         if (node.*.depth == 0) return try scope.readVariable(name, scope.currentBlock());
         const depth: u16 = @intCast(node.*.depth);
@@ -977,7 +974,7 @@ pub const Compiler = struct {
     }
 
     fn compileLocalVariableOperatorWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_local_variable_operator_write_node_t) !*Insn {
-        const name = try cc.dedupString(cc.stringFromId(node.*.name));
+        const name = cc.stringFromId(node.*.name);
         const depth: u16 = @intCast(node.*.depth);
 
         // For an enclosing frame, the slot is fixed; resolve it once for both the
@@ -1024,12 +1021,12 @@ pub const Compiler = struct {
     fn compileLocalVariableWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_local_variable_write_node_t) !*Insn {
         const out = try cc.compileNode(scope, node.*.value);
         if (node.*.depth == 0) {
-            const name = try cc.dedupString(cc.stringFromId(node.*.name));
+            const name = cc.stringFromId(node.*.name);
             try scope.writeVariable(name, scope.currentBlock(), out);
             try cc.writeThrough(scope, name, out);
             return out;
         }
-        const name = try cc.dedupString(cc.stringFromId(node.*.name));
+        const name = cc.stringFromId(node.*.name);
         const depth: u16 = @intCast(node.*.depth);
         const offset = scope.localIndexAtDepth(name, depth) orelse return error.NotImplementedError;
         const ep = try scope.pushGetEp(depth);
@@ -1091,21 +1088,21 @@ pub const Compiler = struct {
     }
 
     fn compileConstantReadNode(cc: *Compiler, scope: *Scope, node: *const c.pm_constant_read_node_t) !*Insn {
-        const cref = try scope.readVariable(try cc.dedupString("%cref"), scope.currentBlock());
-        const constant_name = try cc.globals.getString(cc.stringFromId(node.*.name));
+        const cref = try scope.readVariable("%cref", scope.currentBlock());
+        const constant_name = cc.stringFromId(node.*.name);
         return try scope.pushGetConstant(cref, constant_name);
     }
 
     fn compileConstantWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_constant_write_node_t) !*Insn {
-        const cref = try scope.readVariable(try cc.dedupString("%cref"), scope.currentBlock());
-        const constant_name = try cc.globals.getString(cc.stringFromId(node.*.name));
+        const cref = try scope.readVariable("%cref", scope.currentBlock());
+        const constant_name = cc.stringFromId(node.*.name);
         const value = try cc.compileNode(scope, @ptrCast(node.*.value));
         _ = try scope.pushSetConstant(cref, constant_name, value);
         return value;
     }
 
     fn compileModuleNode(cc: *Compiler, scope: *Scope, node: *const c.pm_module_node_t) !*Insn {
-        const cref = try scope.readVariable(try cc.dedupString("%cref"), scope.currentBlock());
+        const cref = try scope.readVariable("%cref", scope.currentBlock());
 
         const path = node.*.constant_path;
         const cbase = switch (c.PM_NODE_TYPE(path)) {
@@ -1119,7 +1116,7 @@ pub const Compiler = struct {
             else => return error.NotImplementedError,
         };
 
-        const module_name = try cc.globals.getString(cc.stringFromId(node.*.name));
+        const module_name = cc.stringFromId(node.*.name);
 
         const scope_node = try prism.pmNewScopeNode(@ptrCast(node));
         const module_scope = try cc.compileScopeNode(scope, &scope_node);
@@ -1264,19 +1261,12 @@ pub const Compiler = struct {
         return try scope.pushLoadNil();
     }
 
+    /// The slice is valid only while the parser is alive `Function` must be
+    /// encoded before its parser is torn down because the IR holds these
+    /// pointers rather than owning copies.
     fn stringFromId(cc: *Compiler, id: c.pm_constant_id_t) []const u8 {
         const constant = c.pm_constant_pool_id_to_constant(&cc.parser.*.constant_pool, id);
         return constant.*.start[0..(constant.*.length)];
-    }
-
-    fn dedupString(self: *Compiler, str: []const u8) ![]const u8 {
-        return try self.globals.getString(str);
-    }
-
-    fn writeVariable(self: *Compiler, name: []const u8, block: *BasicBlock, value: *Insn) !void {
-        // deduplicate the string
-        const dedup = try self.globals.getString(name);
-        try self.scope.?.writeVariable(dedup, block, value);
     }
 };
 
@@ -1284,7 +1274,7 @@ fn expectInstructionType(expected: ir.InstructionName, actual: ir.InstructionNam
     try std.testing.expectEqual(expected, actual);
 }
 
-pub fn compileString(allocator: std.mem.Allocator, globals: *Globals, code: []const u8) !*function.Function {
+pub fn compileString(allocator: std.mem.Allocator, code: []const u8) !*function.Function {
     const parser = try prism.Prism.newParserCtx(allocator);
     defer parser.deinit();
     parser.init(code, code.len, null);
@@ -1292,7 +1282,7 @@ pub fn compileString(allocator: std.mem.Allocator, globals: *Globals, code: []co
     defer parser.nodeDestroy(root);
 
     var scope_node = try prism.pmNewScopeNode(root);
-    const cc = try Compiler.init(allocator, globals, parser);
+    const cc = try Compiler.init(allocator, parser);
     defer cc.deinit(allocator);
     return try cc.compile(&scope_node);
 }

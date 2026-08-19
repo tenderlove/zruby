@@ -1,5 +1,4 @@
 const std = @import("std");
-const g = @import("globals.zig");
 const vm_interp = @import("backends/vm/interpreter.zig");
 const VM = vm_interp.VM;
 const builtins = @import("builtins.zig");
@@ -44,8 +43,6 @@ pub const Context = struct {
         defer arena.deinit();
 
         const alloc = arena.allocator();
-        const globals = try g.Globals.init(alloc);
-        defer globals.deinit(alloc);
 
         // Parse the file
         const parser = try prism.Prism.newParserCtx(alloc);
@@ -58,7 +55,7 @@ pub const Context = struct {
         var scope_node = try prism.pmNewScopeNode(root_node);
 
         // Compile the parse tree
-        const cc = try Compiler.init(alloc, globals, parser);
+        const cc = try Compiler.init(alloc, parser);
         defer cc.deinit(alloc);
 
         const cfg = try cc.compile(&scope_node);

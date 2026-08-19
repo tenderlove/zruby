@@ -286,13 +286,10 @@ test "Scope: a call clobbers the env chain so loads do not forward across it" {
 
 test "Scope: end-to-end Ruby compilation tracks memory effects across blocks" {
     const alloc = std.testing.allocator;
-    const Globals = @import("../globals.zig").Globals;
     const function_mod = @import("function.zig");
 
-    const globals = try Globals.init(alloc);
-    defer globals.deinit(alloc);
 
-    const cfg = try function_mod.compileScope(alloc, globals,
+    const cfg = try function_mod.compileScope(alloc,
         \\ begin
         \\   x = 10
         \\   y = x + 5

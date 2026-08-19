@@ -1,6 +1,5 @@
 const std = @import("std");
 const function_mod = @import("frontend/function.zig");
-const Globals = @import("globals.zig").Globals;
 const vm_interp = @import("backends/vm/interpreter.zig");
 const VM = vm_interp.VM;
 const Value = @import("value.zig").Value;
@@ -50,10 +49,8 @@ fn loadFeature(gpa: std.mem.Allocator, vm: *VM, feature: Feature) !void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
 
-    const globals = try Globals.init(gpa);
-    defer globals.deinit(gpa);
 
-    const cfg = try function_mod.compileBuiltinScope(arena.allocator(), globals, feature.source);
+    const cfg = try function_mod.compileBuiltinScope(arena.allocator(), feature.source);
     defer cfg.deinit();
 
     const iseq = try vm_interp.encode(gpa, vm.rt, cfg);
