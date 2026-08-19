@@ -3541,10 +3541,19 @@ test "a spilled program computes what the unspilled one does" {
         , .want = Value.fromInt(42) },
     };
 
+    // One VM for the whole test, not one per iteration: `VM.init` compiles the entire
+    // Ruby builtin library, and this loop runs ~150 iterations. Reusing it is safe here
+    // — the fixtures use distinct method/class names, redefinition is idempotent, and
+    // top-level locals are frame-scoped, so nothing leaks across iterations.
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
     for (cases) |f| {
         var regs: usize = 1;
         while (regs <= lir.num_regs) : (regs += 1) {
-            const got = try evalSourceWithRegs(mem, f.src, regs);
+            const cfg = try function_mod.compileScope(mem, f.src);
+            defer cfg.deinit();
+            const got = try vm.eval(try encodeWithRegs(mem, vm.rt, cfg, regs));
             testing.expectEqual(f.want, got) catch |err| {
                 std.debug.print("with {d} register(s):\n{s}\n", .{ regs, f.src });
                 return err;
