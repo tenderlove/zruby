@@ -187,7 +187,7 @@ const Home = union(enum) {
     incoming: u16,
 
     pub fn order(a: Home, b: Home) std.math.Order {
-        const tags = std.math.order(@intFromEnum(a), @intFromEnum(b));
+        const tags = std.math.order(@backingInt(a), @backingInt(b));
         if (tags != .eq) return tags;
         return switch (a) {
             .reg => |x| std.math.order(x, b.reg),
@@ -1452,11 +1452,11 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
         },
         .get_global => |x| {
             try writeReg(x.dst, w);
-            try w.print(" (\"{s}\")", .{ x.name });
+            try w.print(" (\"{s}\")", .{x.name});
         },
         .set_global => |x| {
             try writeReg(x.src, w);
-            try w.print(" (\"{s}\")", .{ x.name });
+            try w.print(" (\"{s}\")", .{x.name});
         },
         .aset => |x| {
             try writeReg(x.recv, w);
@@ -1551,7 +1551,6 @@ test "verify rejects a teardown that disagrees with its setup" {
 test "compile lowers to a flat LIR with resolved targets" {
     const allocator = std.testing.allocator;
 
-
     const outer_cfg = try function_mod.compileScope(allocator,
         \\ def foo x
         \\   if x
@@ -1588,7 +1587,6 @@ test "compile lowers to a flat LIR with resolved targets" {
 
 test "compile sequentializes a phi swap through parcopy_spare" {
     const allocator = std.testing.allocator;
-
 
     // Swapping two loop variables is the smallest thing that makes the header's
     // phi copies a genuine permutation rather than a set of identities. The
@@ -1643,7 +1641,6 @@ test "compile sequentializes a phi swap through parcopy_spare" {
 
 test "compile splits a critical edge into a stub" {
     const allocator = std.testing.allocator;
-
 
     // The swap above, plus a `next` *after* it, so the branch's taken edge runs
     // from a two-successor block to a two-predecessor header while carrying real
@@ -1800,7 +1797,6 @@ fn pushRunRegs(mem: std.mem.Allocator, insns: []const LirInsn, start: usize) ![]
 test "compile saves exactly the registers a call site would destroy" {
     const allocator = std.testing.allocator;
 
-
     // `x` is defined before the first call and read after it, so it spans the
     // call; the literal `2` is defined before the call and consumed *by* it, so
     // it does not. One fixture, both directions.
@@ -1945,7 +1941,6 @@ test "survivors excludes a spilled value, which a call cannot disturb" {
 test "compile leaves a parameter in the register it arrived in" {
     const allocator = std.testing.allocator;
 
-
     // `a` and `b` are unused, so DCE removes their `getparam`s and the surviving one
     // is the entry block's first definition — which without a hint the allocator puts
     // in register 0, because that is the register with the widest free window at
@@ -1973,7 +1968,6 @@ test "compile leaves a parameter in the register it arrived in" {
 
 test "entryCopies moves a parameter that did not get its argument register" {
     const allocator = std.testing.allocator;
-
 
     const outer_cfg = try function_mod.compileScope(allocator,
         \\ def foo a, b, c
@@ -2015,7 +2009,6 @@ test "entryCopies moves a parameter that did not get its argument register" {
 test "compile sequentializes an argument cycle through parcopy_spare" {
     const allocator = std.testing.allocator;
 
-
     // Parameters keep the registers they arrive in, so `a` is in `arg(1)`, `b` in
     // `arg(2)` and `c` in `arg(3)`. Reversing the two arguments then crosses them:
     // the call wants `b` in `arg(1)` and `a` in `arg(2)`, a two-cycle in argument
@@ -2051,7 +2044,6 @@ test "compile sequentializes an argument cycle through parcopy_spare" {
 test "compile handles two arguments reading one register" {
     const allocator = std.testing.allocator;
 
-
     // Two copies with the same source, which phi deconstruction never produces — a
     // block edge assigns each phi once. `b` is unused, so `c` stays in `arg(3)` and
     // is wanted in both `arg(1)` and `arg(2)`; `a` stays in `arg(1)` and is wanted
@@ -2084,7 +2076,6 @@ test "compile handles two arguments reading one register" {
 
 test "compile gets a call result out of ret before restoring over it" {
     const allocator = std.testing.allocator;
-
 
     // A call with both survivors and a live result, which is what makes the
     // ordering matter: `x` spans the call, and `ret` is `arg(0)` is register 0,
@@ -2125,7 +2116,6 @@ test "compile gets a call result out of ret before restoring over it" {
 
 test "dump renders scratch registers, register sets, and branch targets" {
     const allocator = std.testing.allocator;
-
 
     // The swap fixture again, because it is the one that exercises all three
     // things at once: a sequentialized permutation (scratch register), a call
@@ -2200,7 +2190,6 @@ fn slotUses(mem: std.mem.Allocator, insns: []const LirInsn) ![]SlotUse {
 test "a spilled value is stored where it is defined and reloaded where it is read" {
     const allocator = std.testing.allocator;
 
-
     // Straight-line and phi-free, which is what makes "one store per slot" a
     // meaningful assertion: with no interval splitting an SSA value is defined
     // once, so a second store to the same slot is either a def-store emitted twice
@@ -2255,7 +2244,6 @@ test "a spilled value is stored where it is defined and reloaded where it is rea
 test "a spilled call result reaches its slot before the restores overwrite ret" {
     const allocator = std.testing.allocator;
 
-
     // `d` is defined by a call, spans two later calls, and at two registers it
     // spills — so its call site has both a live survivor set and a result that has
     // to go to memory. `ret` is `arg(0)` is register 0, so the pops are restoring
@@ -2306,7 +2294,6 @@ test "a spilled call result reaches its slot before the restores overwrite ret" 
 
 test "spill slots start above the env area" {
     const allocator = std.testing.allocator;
-
 
     // A literal block, which is what gives the frame an env area at all: the
     // compiler stores every local into it around the call so the block body can
@@ -2360,7 +2347,6 @@ test "spill slots start above the env area" {
 
 test "a spilled call argument is reloaded straight into its argument register" {
     const allocator = std.testing.allocator;
-
 
     const cfg = try function_mod.compileScope(allocator,
         \\ def seven a, b, c, d, e, f, g
@@ -2463,7 +2449,6 @@ test "Site hands out one scratch per distinct spilled operand and runs out loudl
 test "a parallel copy that swaps a register with a slot goes through the spare" {
     const allocator = std.testing.allocator;
 
-
     // Two locals trading places around a back edge. At three registers one of the
     // two phis is spilled and the other is not, so the back edge's parallel copy is
     // `slot <- reg` and `reg <- slot` over the *same* slot: a swap with one end in
@@ -2531,7 +2516,6 @@ fn branchingScope(mem: std.mem.Allocator) !*Function {
 test "a protected block gets a catch row, and neighbours sharing a handler share the row" {
     const allocator = std.testing.allocator;
 
-
     {
         const cfg = try branchingScope(allocator);
         defer cfg.deinit();
@@ -2570,7 +2554,6 @@ test "a protected block gets a catch row, and neighbours sharing a handler share
 
 test "a value a landing pad reads is spilled even with registers to spare" {
     const allocator = std.testing.allocator;
-
 
     {
         // Same program with no handler, to show the fixture has no reason of its

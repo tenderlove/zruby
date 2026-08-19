@@ -288,7 +288,6 @@ test "Scope: end-to-end Ruby compilation tracks memory effects across blocks" {
     const alloc = std.testing.allocator;
     const function_mod = @import("function.zig");
 
-
     const cfg = try function_mod.compileScope(alloc,
         \\ begin
         \\   x = 10

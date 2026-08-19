@@ -137,11 +137,11 @@ pub const Runtime = struct {
 
     global_variables: Value = Value.absent,
 
-    id_initialize: SymbolId = @enumFromInt(std.math.maxInt(u32)),
+    id_initialize: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
     /// `hash` and `eql?`, interned up front because `ObjectKeyOps` dispatches them
     /// once per probe step and interning allocates.
-    id_hash: SymbolId = @enumFromInt(std.math.maxInt(u32)),
-    id_eql: SymbolId = @enumFromInt(std.math.maxInt(u32)),
+    id_hash: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
+    id_eql: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
 
     /// The VM that executes `.iseq` methods, set by `VM.init`. `null` for test
     /// runtimes, where `dispatch` reports `error.NotImplemented` instead.

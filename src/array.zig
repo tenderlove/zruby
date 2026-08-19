@@ -103,7 +103,6 @@ const RString = @import("string.zig").RString;
 const vm_interp = @import("backends/vm/interpreter.zig");
 const VM = vm_interp.VM;
 const builtins = @import("builtins.zig");
-const Context = @import("context.zig").Context;
 
 test "an array points at its buffer; the buffer holds the elements" {
     var gc = Gc.init(testing.allocator);
@@ -160,10 +159,10 @@ test "an array is two cells: a fixed handle and a variable-length buffer" {
 
 test "Array: we can make one" {
     const mem = testing.allocator;
-    const context = try Context.init(mem);
-    defer context.deinit();
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const v = try context.evalString("[].length");
+    const v = try vm.evalString(mem, "[].length");
 
     try testing.expectEqual(Value.fromInt(0), v);
 }

@@ -219,11 +219,11 @@ const ConstTable = struct {
     }
 
     fn orderByName(key: u32, entry: RClass.Constant) std.math.Order {
-        return std.math.order(key, @intFromEnum(entry.name));
+        return std.math.order(key, @backingInt(entry.name));
     }
 
     fn insertionPoint(self: *ConstTable, name: SymbolId) usize {
-        return std.sort.lowerBound(RClass.Constant, self.slice(), @intFromEnum(name), orderByName);
+        return std.sort.lowerBound(RClass.Constant, self.slice(), @backingInt(name), orderByName);
     }
 
     fn get(self: *ConstTable, name: SymbolId) ?Value {
@@ -327,7 +327,7 @@ test "class constants: sorted insert and binary-search lookup" {
     // search depends on.
     const table = rclass.constants.cast(ConstTable);
     for (table.slice(), 0..) |entry, i| {
-        if (i > 0) try testing.expect(@intFromEnum(table.slice()[i - 1].name) < @intFromEnum(entry.name));
+        if (i > 0) try testing.expect(@backingInt(table.slice()[i - 1].name) < @backingInt(entry.name));
     }
 
     // Rebinding overwrites in place; the entry count does not grow.

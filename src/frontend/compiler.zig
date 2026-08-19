@@ -5,6 +5,9 @@ const Insn = ir.InstructionListNode;
 const function = @import("function.zig");
 const BasicBlock = @import("basic_block.zig").BasicBlock;
 const Scope = @import("scope.zig").Scope;
+const Value = @import("../value.zig").Value;
+const vm_interp = @import("../backends/vm/interpreter.zig");
+const Runtime = @import("../runtime.zig").Runtime;
 
 const c = @import("prism_c");
 
@@ -15,6 +18,35 @@ pub const Compiler = struct {
     allocator: std.mem.Allocator,
     scope_ids: u32 = 0,
     builtin_table: ?[]const primitive.Builtin = null,
+
+    pub fn compileFile(allocator: std.mem.Allocator, rt: *Runtime, io: std.Io, path: []const u8) !Value {
+        // Read the file source
+        const src = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .unlimited);
+        defer allocator.free(src);
+        return try Compiler.compileString(allocator, rt, src);
+    }
+
+    pub fn compileString(allocator: std.mem.Allocator, rt: *Runtime, code: []const u8) !Value {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+
+        const parser = try prism.Prism.newParserCtx(alloc);
+        parser.init(code, code.len, null);
+        defer parser.deinit();
+
+        const root_node = parser.parse();
+        defer parser.nodeDestroy(root_node);
+
+        var scope_node = try prism.pmNewScopeNode(root_node);
+        const cc = try Compiler.init(alloc, parser);
+        defer cc.deinit(alloc);
+
+        const cfg = try cc.compile(&scope_node);
+        defer cfg.deinit();
+
+        return try vm_interp.encode(allocator, rt, cfg);
+    }
 
     pub fn init(allocator: std.mem.Allocator, parser: *prism.Prism) !*Compiler {
         const cc = try allocator.create(Compiler);

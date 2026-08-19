@@ -89,6 +89,8 @@ const primitive = @import("../../primitive.zig");
 const RtError = @import("../../runtime.zig").Error;
 const Heap = @import("../../heap.zig").Heap;
 const SymbolId = @import("../../symbol.zig").SymbolId;
+const builtins = @import("../../builtins.zig");
+const Compiler = @import("../../frontend/compiler.zig").Compiler;
 
 pub const VM = struct {
     pub const Error = error{
@@ -145,9 +147,22 @@ pub const VM = struct {
         @memset(std.mem.sliceAsBytes(&vm.regs), Value.undef_fill_byte);
         rt.gc.register(vm);
         try rt.bootstrap();
+
         // Lets `dispatch` re-enter this VM, so native code can call `.iseq` methods.
         rt.vm = vm;
+
+        try builtins.load(mem, vm);
         return vm;
+    }
+
+    pub fn evalString(self: *VM, allocator: std.mem.Allocator, code: []const u8) !Value {
+        const iseq = try Compiler.compileString(allocator, self.rt, code);
+        return try self.eval(iseq);
+    }
+
+    pub fn evalFile(self: *VM, allocator: std.mem.Allocator, io: std.IO, path: []const u8) !Value {
+        const iseq = try Compiler.compileFile(allocator, self.rt, io, path);
+        return try self.eval(iseq);
     }
 
     pub fn forEachRoot(self: *VM, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *Value) void) void {
@@ -1130,7 +1145,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
 /// a labeled switch is that each prong ends in its *own* dispatch, and a real call here
 /// would put them all back behind one return address.
 inline fn opOf(word: u64) Op {
-    return @enumFromInt(@as(u8, @truncate(word)));
+    return @fromBackingInt(@intCast(@as(u8, @truncate(word))));
 }
 
 /// The pools an instruction's operands index into, plus the narrowing checks.
@@ -1848,7 +1863,7 @@ test "every opcode round-trips its own fields" {
         // so a layout that put `op` anywhere else would decode every word as
         // whatever its first operand happens to be.
         try testing.expectEqual(
-            @as(u64, @intFromEnum(@as(Op, c.want))),
+            @as(u64, @backingInt(@as(Op, c.want))),
             word & 0xff,
         );
     }
@@ -1874,14 +1889,13 @@ test "the widest layout occupies the bits it claims to" {
         .brif = .{ .cond = 3, .truthy = 11, .falsy = 22 },
     });
     try testing.expectEqual(want, word);
-    try testing.expectEqual(@as(u64, 24), @intFromEnum(Op.brif));
+    try testing.expectEqual(@as(u64, 24), @backingInt(Op.brif));
 }
 
 test "define_method encodes a child index and a pooled name" {
     const mem = testing.allocator;
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
-
 
     const cfg = try function_mod.compileScope(mem,
         \\ def foo; end
@@ -1916,7 +1930,6 @@ test "define_class encodes a child index and a pooled name" {
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
 
-
     const cfg = try function_mod.compileScope(mem,
         \\ def foo; end
         \\ class Bar; end
@@ -1944,7 +1957,6 @@ test "define_module encodes a child index and a pooled name" {
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
 
-
     const cfg = try function_mod.compileScope(mem,
         \\ def foo; end
         \\ module Bar; end
@@ -1971,7 +1983,6 @@ test "make_block encodes a child index, three registers, and an arity" {
     const mem = testing.allocator;
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
-
 
     const cfg = try function_mod.compileScope(mem,
         \\ def foo; end
@@ -2018,7 +2029,6 @@ test "the pools dedup" {
     const mem = testing.allocator;
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
-
 
     // Three `puts` calls and three `0` constants — one symbol entry and one const
     // entry each if the append-if-absent scan works, three if it does not.
@@ -2103,7 +2113,6 @@ test "one word per instruction, so a lir target is already a word index" {
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
 
-
     // The property Part A bought and Part B depends on. If it ever stops holding, the
     // encoder needs a position map and a branch-fixup pass, and every `brif` target
     // silently points at the wrong instruction until then.
@@ -2153,7 +2162,6 @@ fn evalSource(mem: std.mem.Allocator, src: []const u8) !Value {
 /// `evalSource` with the allocatable register file shrunk to `regs`, which is how a
 /// fixture small enough to read is made to spill. See `lir.compileWithRegs`.
 fn evalSourceWithRegs(mem: std.mem.Allocator, src: []const u8, regs: usize) !Value {
-
     const cfg = try function_mod.compileScope(mem, src);
     defer cfg.deinit();
 
@@ -2273,7 +2281,6 @@ test "a frame's method entry survives a collection inside its own body" {
 
     const mem = testing.allocator;
 
-
     // `"x"` is the point: `new_string` allocates, which under stress collects, which
     // relocates both the callee's `RMethod` and the `RISeq` it names — while that
     // sequence is mid-walk. Only the stack slot is repointed, so `Views.reload` has to
@@ -2331,7 +2338,6 @@ test "eval unwinds nested frames and restores the caller's state" {
 
 test "eval leaves no frames or stack behind after a Ruby call" {
     const mem = testing.allocator;
-
 
     const cfg = try function_mod.compileScope(mem,
         \\ def foo(a)
@@ -2624,7 +2630,6 @@ test "eval runs the op-assign forms" {
 test "eval allocates a string" {
     const mem = testing.allocator;
 
-
     const cfg = try function_mod.compileScope(mem,
         \\ "hello"
     );
@@ -2649,7 +2654,6 @@ test "unread getconst can error, it's not eliminated by DCE" {
 test "we can read the Object constant" {
     const mem = testing.allocator;
 
-
     const cfg = try function_mod.compileScope(mem,
         \\ Object
     );
@@ -2667,7 +2671,6 @@ test "we can read the Object constant" {
 
 test "we can set a constant and get a constant" {
     const mem = testing.allocator;
-
 
     const cfg = try function_mod.compileScope(mem,
         \\ Foo = 1
@@ -2688,7 +2691,6 @@ test "a constant store survives the collection its own table growth can trigger"
     if (@import("build_options").gc_backend != .zig) return error.SkipZigTest;
 
     const mem = testing.allocator;
-
 
     // Strings rather than immediates, so the value being stored is itself movable, and
     // enough bindings to push `Object`'s table past a capacity boundary — `constSet`
@@ -2803,7 +2805,6 @@ test "new_string hands out a copy, not the literal in the ISeq's own pool" {
 
 test "the root scan reports exactly the heap slots in the register file and the live stack" {
     const mem = testing.allocator;
-
 
     const cfg = try function_mod.compileScope(mem,
         \\ "rooted"
@@ -3194,7 +3195,6 @@ test "a raise the table does not cover leaves eval" {
 test "eval balances the value stack across a frame" {
     const mem = testing.allocator;
 
-
     // A body with push runs in it, so the stack is genuinely used and not merely never
     // touched.
     const cfg = try function_mod.compileScope(mem,
@@ -3268,7 +3268,6 @@ test "a register-only survivor crosses a relocating collection at every allocati
 /// returning, which is fine for the fixnum it was written for and hands back a freed
 /// cell for anything else.
 fn evalInVM(vm: *VM, mem: std.mem.Allocator, src: []const u8) !Value {
-
     const cfg = try function_mod.compileScope(mem, src);
     defer cfg.deinit();
 

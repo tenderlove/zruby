@@ -1,7 +1,7 @@
 const std = @import("std");
 const prism = @import("frontend/prism.zig");
 const Compiler = @import("frontend/compiler.zig").Compiler;
-const Context = @import("context.zig").Context;
+const VM = @import("backends/vm/interpreter.zig").VM;
 const function_mod = @import("frontend/function.zig");
 const IonGraph = @import("printers/iongraph.zig").IonGraph;
 const ascii_printer = @import("printers/ascii.zig");
@@ -124,7 +124,6 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterat
 
     var scope_node = try prism.pmNewScopeNode(root_node);
 
-
     // Compile the parse tree
     const cc = try Compiler.init(gpa, parser);
     defer cc.deinit(gpa);
@@ -182,19 +181,19 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterator)
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
 
-    const context = try Context.init(gpa);
-    defer context.deinit();
+    const vm = try VM.init(gpa);
+    defer vm.deinit(gpa);
 
-    const iseq = try context.compileFile(io, path);
+    const iseq = try Compiler.compileFile(gpa, vm.rt, io, path);
 
-    const result = context.evalIseq(iseq) catch |err| {
+    const result = vm.eval(iseq) catch |err| {
         var ebuf: [512]u8 = undefined;
         var efw = std.Io.File.stderr().writerStreaming(io, &ebuf);
         const ew = &efw.interface;
         // An uncaught exception is the program running correctly and raising, not
         // prizm failing to run it, so it gets Ruby's report rather than "cannot run".
         if (err == error.RubyException) {
-            try showUncaught(ew, context.vm.rt, path);
+            try showUncaught(ew, vm.rt, path);
         } else {
             try ew.print("prizm: cannot run {s}: {s}\n", .{ path, whyEvalStopped(err) });
         }
@@ -214,14 +213,14 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterator)
     // Before `vm.deinit`, which takes the collector and every cell in it down with it —
     // a heap result is a pointer into that heap and printing it afterwards reads freed
     // memory. `puts` has no output sink yet, so this value is the entire output of a run.
-    showResult(w, context.vm.rt, result) catch |err| {
+    showResult(w, vm.rt, result) catch |err| {
         // Rendering runs Ruby (`inspect`), which can itself raise; report that like
         // any other uncaught exception rather than as a prizm failure.
         if (err != error.RubyException) return err;
         var ebuf: [512]u8 = undefined;
         var efw = std.Io.File.stderr().writerStreaming(io, &ebuf);
         const ew = &efw.interface;
-        try showUncaught(ew, context.vm.rt, path);
+        try showUncaught(ew, vm.rt, path);
         try ew.flush();
         std.process.exit(1);
     };
