@@ -107,7 +107,11 @@ pub const Value = enum(u64) {
     }
 
     pub inline fn isHash(self: Value) bool {
-        return self.isHeapObject() and self.header().bits.layout == .string;
+        return self.isHeapObject() and self.header().bits.layout == .hash;
+    }
+
+    pub inline fn isArray(self: Value) bool {
+        return self.isHeapObject() and self.header().bits.layout == .array;
     }
 
     pub inline fn header(self: Value) *ObjectHeader {

@@ -886,16 +886,16 @@ pub const Compiler = struct {
         return cc.compileShortCircuit(scope, node.*.left, node.*.right, true);
     }
 
-    fn compileArrayNode(_: *Compiler, scope: *Scope, node: *const c.pm_array_node_t) !*Insn {
+    fn compileArrayNode(self: *Compiler, scope: *Scope, node: *const c.pm_array_node_t) !*Insn {
         const size = try scope.pushLoadi(node.elements.size);
         const array = try scope.pushNewArray(size);
         if (node.elements.size > 0) {
-            return error.NotImplementedError;
-            //const elements = node.*.elements.nodes[0..node.elements.size];
-            //for (elements) |element| {
-            //    switch (element.*.type) {
-            //    }
-            //}
+            const elements = node.*.elements.nodes[0..node.elements.size];
+            for (elements, 0..) |element, i| {
+                const val = try self.compileNode(scope, element);
+                const key = try scope.pushLoadi(i);
+                try scope.pushAset(array, key, val);
+            }
         }
         return array;
     }

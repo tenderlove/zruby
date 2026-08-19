@@ -73,6 +73,7 @@ const function_mod = @import("../../frontend/function.zig");
 const Function = function_mod.Function;
 const RString = @import("../../string.zig").RString;
 const RHash = @import("../../hash.zig").RHash;
+const RArray = @import("../../array.zig").RArray;
 const RException = @import("../../exception.zig").RException;
 const ArrayBuffer = @import("../../array.zig").ArrayBuffer;
 const RISeq = @import("../../iseq.zig").RISeq;
@@ -285,9 +286,18 @@ pub const VM = struct {
                 self.sp = sp;
                 const scope = self.rt.heap.scope();
                 defer scope.release();
-                const h = scope.hold(RHash, regs[x.recv]);
-                const val = scope.holdRef(regs[x.value]);
-                try h.ptr().put(self.rt, regs[x.key], val.get());
+                const obj = regs[x.recv];
+                if (obj.isHash()) {
+                    const h = scope.hold(RHash, regs[x.recv]);
+                    const val = scope.holdRef(regs[x.value]);
+                    try h.ptr().put(self.rt, regs[x.key], val.get());
+                } else if (obj.isArray()) {
+                    const h = scope.hold(RArray, regs[x.recv]);
+                    const val = scope.holdRef(regs[x.value]);
+                    _ = try h.ptr().put(&self.rt.heap, regs[x.key], val.get());
+                } else {
+                    return error.NotImplemented;
+                }
                 v.reload();
                 pc += 1;
                 continue :vm v.opAt(pc);

@@ -27,9 +27,16 @@ pub const RArray = struct {
         return Value.fromInt(@intCast(recv.cast(Self).len()));
     }
 
+    /// `Array#[]`
+    fn arrayGet(_: *Runtime, recv: Value, index: Value) Error!Value {
+        if (!index.isFixnum()) return error.NotImplemented;
+        return recv.cast(Self).get(index.toInt());
+    }
+
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineAllocFunc(rt.cArray, arrayAlloc);
         try rt.defineMethod(rt.cArray, "length", arrayLength);
+        try rt.defineMethod(rt.cArray, "[]", arrayGet);
     }
 
     pub fn init(mem: *Heap, cap: usize, class: Value) !Value {
@@ -60,6 +67,38 @@ pub const RArray = struct {
 
     pub fn len(self: *const RArray) usize {
         return self.buffer().len;
+    }
+
+    pub fn get(self: *const RArray, idx: i64) Error!Value {
+        var signed = idx;
+
+        // A negative index counts back from the end, as in Ruby.
+        if (signed < 0) signed += @intCast(self.len());
+        if (signed < 0) return error.NotImplemented; // past the front -> IndexError, later
+
+        const i: usize = @intCast(signed);
+
+        if (i > self.len()) {
+            return error.NotImplemented;
+        } else {
+            return self.buffer().get(i);
+        }
+    }
+
+    pub fn put(self: *const RArray, heap: *Heap, idx: Value, v: Value) Error!Value {
+        // Only integer indices for now; a Float or Range index is a later feature.
+        if (!idx.isFixnum()) return error.NotImplemented;
+
+        var signed = idx.toInt();
+        // A negative index counts back from the end, as in Ruby.
+        if (signed < 0) signed += @intCast(self.len());
+        if (signed < 0) return error.NotImplemented; // past the front -> IndexError, later
+
+        const i: usize = @intCast(signed);
+        // Room for `i + 1` elements: index `i` needs slot `i` to exist.
+        try self.buffer().ensureCapacity(heap, i + 1);
+        self.buffer().put(heap, i, v);
+        return v;
     }
 };
 
@@ -94,6 +133,36 @@ pub const ArrayBuffer = struct {
         const items: [*]Value = @ptrCast(@alignCast(base + @sizeOf(ArrayBuffer)));
         heap.writeRef(Value.fromHeapPtr(self), &items[self.len], v);
         self.len += 1;
+    }
+
+    pub fn ensureCapacity(self: *ArrayBuffer, heap: *Heap, size: usize) !void {
+        _  = heap;
+        if (self.cap < size) {
+            return error.NotImplemented;
+        }
+    }
+
+    pub fn get(self: *ArrayBuffer, idx: usize) Value {
+        std.debug.assert(idx < self.len); // `ensureCapacity` is the caller's job
+        std.debug.assert(idx >= 0);
+
+        const base: [*]u8 = @ptrCast(self);
+        const items: [*]Value = @ptrCast(@alignCast(base + @sizeOf(ArrayBuffer)));
+        return items[idx];
+    }
+
+    pub fn put(self: *ArrayBuffer, heap: *Heap, idx: usize, v: Value) void {
+        std.debug.assert(idx < self.cap); // `ensureCapacity` is the caller's job
+        std.debug.assert(idx >= 0);
+
+        const base: [*]u8 = @ptrCast(self);
+        const items: [*]Value = @ptrCast(@alignCast(base + @sizeOf(ArrayBuffer)));
+        // Writing past the end grows the array, filling the gap with nil (Ruby
+        // semantics). nil is an immediate, so those slots need no write barrier.
+        var i = self.len;
+        while (i < idx) : (i += 1) items[i] = Value.qnil;
+        heap.writeRef(Value.fromHeapPtr(self), &items[idx], v);
+        if (idx + 1 > self.len) self.len = idx + 1;
     }
 };
 
@@ -165,4 +234,14 @@ test "Array: we can make one" {
     const v = try vm.evalString(mem, "[].length");
 
     try testing.expectEqual(Value.fromInt(0), v);
+}
+
+test "array with literals" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem, "[1, 2, 3][1]");
+
+    try testing.expectEqual(Value.fromInt(2), v);
 }
