@@ -100,6 +100,10 @@ pub const ArrayBuffer = struct {
 const testing = std.testing;
 const RClass = @import("class.zig").RClass;
 const RString = @import("string.zig").RString;
+const vm_interp = @import("backends/vm/interpreter.zig");
+const VM = vm_interp.VM;
+const builtins = @import("builtins.zig");
+const Context = @import("context.zig").Context;
 
 test "an array points at its buffer; the buffer holds the elements" {
     var gc = Gc.init(testing.allocator);
@@ -152,4 +156,14 @@ test "an array is two cells: a fixed handle and a variable-length buffer" {
     try testing.expectEqual(@sizeOf(RArray), object.sizeOf(small));
     try testing.expectEqual(@sizeOf(RArray), object.sizeOf(big));
     try testing.expect(object.sizeOf(big.cast(RArray).buf) > object.sizeOf(small.cast(RArray).buf));
+}
+
+test "Array: we can make one" {
+    const mem = testing.allocator;
+    const context = try Context.init(mem);
+    defer context.deinit();
+
+    const v = try context.evalString("[].length");
+
+    try testing.expectEqual(Value.fromInt(0), v);
 }

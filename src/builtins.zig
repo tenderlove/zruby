@@ -2182,16 +2182,3 @@ test "Hash: an eql? that stores into the same hash restarts the probe" {
     try testing.expectEqual(Value.fromInt(41), try evalSnippet(vm, "H.size"));
     try testing.expectEqual(Value.fromInt(39), try evalSnippet(vm, "H[39]"));
 }
-
-test "Array: we can make one" {
-    const mem = testing.allocator;
-    const vm = try VM.init(mem);
-    defer vm.deinit(mem);
-    try load(mem, vm);
-
-    const v = try evalSnippet(vm,
-        \\[].length
-    );
-
-    try testing.expectEqual(Value.fromInt(0), v);
-}

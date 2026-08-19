@@ -1,6 +1,7 @@
 const std = @import("std");
 const prism = @import("frontend/prism.zig");
 const Compiler = @import("frontend/compiler.zig").Compiler;
+const Context = @import("context.zig").Context;
 const g = @import("globals.zig");
 const function_mod = @import("frontend/function.zig");
 const IonGraph = @import("printers/iongraph.zig").IonGraph;
@@ -184,33 +185,19 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterator)
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
 
-    const globals = try g.Globals.init(gpa);
-    defer globals.deinit(gpa);
+    const context = try Context.init(gpa);
+    defer context.deinit();
 
-    const cfg = try compileFile(io, arena.allocator(), path, globals);
-    defer cfg.deinit();
+    const iseq = try context.compileFile(io, path);
 
-    // The VM comes first now: an ISeq is allocated in its heap and its literals are
-    // Ruby Strings, so there is nothing to encode into until the runtime is booted.
-    const vm = try vm_interp.VM.init(gpa);
-    defer vm.deinit(gpa);
-
-    // The Ruby-implemented part of the core library, before any user code runs.
-    try builtins.load(gpa, vm);
-
-    // No handle needed between here and `eval`: nothing allocates in between, and
-    // `eval`'s first act is to put the sequence in a control frame, which is what roots
-    // it for the rest of the run.
-    const iseq = try vm_interp.encode(gpa, vm.rt, cfg);
-
-    const result = vm.eval(iseq) catch |err| {
+    const result = context.evalIseq(iseq) catch |err| {
         var ebuf: [512]u8 = undefined;
         var efw = std.Io.File.stderr().writerStreaming(io, &ebuf);
         const ew = &efw.interface;
         // An uncaught exception is the program running correctly and raising, not
         // prizm failing to run it, so it gets Ruby's report rather than "cannot run".
         if (err == error.RubyException) {
-            try showUncaught(ew, vm.rt, path);
+            try showUncaught(ew, context.vm.rt, path);
         } else {
             try ew.print("prizm: cannot run {s}: {s}\n", .{ path, whyEvalStopped(err) });
         }
@@ -230,14 +217,14 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterator)
     // Before `vm.deinit`, which takes the collector and every cell in it down with it —
     // a heap result is a pointer into that heap and printing it afterwards reads freed
     // memory. `puts` has no output sink yet, so this value is the entire output of a run.
-    showResult(w, vm.rt, result) catch |err| {
+    showResult(w, context.vm.rt, result) catch |err| {
         // Rendering runs Ruby (`inspect`), which can itself raise; report that like
         // any other uncaught exception rather than as a prizm failure.
         if (err != error.RubyException) return err;
         var ebuf: [512]u8 = undefined;
         var efw = std.Io.File.stderr().writerStreaming(io, &ebuf);
         const ew = &efw.interface;
-        try showUncaught(ew, vm.rt, path);
+        try showUncaught(ew, context.vm.rt, path);
         try ew.flush();
         std.process.exit(1);
     };
@@ -302,26 +289,6 @@ fn assertReturnable(value: Value) void {
             .iclass, .array_buffer, .const_table, .st_hash, .method, .iseq, .cref => false,
         });
     }
-}
-
-fn compileFile(io: std.Io, alloc: std.mem.Allocator, path: []const u8, globals: *g.Globals) !*Function {
-    const src = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .unlimited);
-
-    // Parse the file
-    const parser = try prism.Prism.newParserCtx(alloc);
-    parser.init(src, src.len, null);
-    defer parser.deinit();
-
-    const root_node = parser.parse();
-    defer parser.nodeDestroy(root_node);
-
-    var scope_node = try prism.pmNewScopeNode(root_node);
-
-    // Compile the parse tree
-    const cc = try Compiler.init(alloc, globals, parser);
-    defer cc.deinit(alloc);
-
-    return try cc.compile(&scope_node);
 }
 
 test {
