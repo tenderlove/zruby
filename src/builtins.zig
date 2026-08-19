@@ -1894,6 +1894,56 @@ test "a method call wider than the register window spills arguments to the stack
         \\Wider.new.ten(1, 2, 4, 8, 16, 32, 64, 128, 256, 489)
     ));
 
+    // An overflow parameter that *escapes* to the env. The param is rematerialized,
+    // not prologue-materialized, so these check it still reaches the env: `seedEnv`/
+    // `spillLocals` read the `getparam` (the backend loads it from its incoming slot
+    // there) and store it to the env for the exception edge / the block to read back.
+
+    // Read in a rescue *handler*: the handler is on the exception edge, so `h` comes
+    // from the env, not the SSA value.
+    try testing.expectEqual(Value.fromInt(8), try evalSnippet(vm,
+        \\class Rescued
+        \\  def eight(a, b, c, d, e, f, g, h)
+        \\    begin
+        \\      raise "boom"
+        \\    rescue
+        \\      h
+        \\    end
+        \\  end
+        \\end
+        \\Rescued.new.eight(1, 2, 3, 4, 5, 6, 7, 8)
+    ));
+
+    // Control: same block capture but a *register* param, to isolate whether the
+    // overflow param is what breaks.
+    try testing.expectEqual(Value.fromInt(6), try evalSnippet(vm,
+        \\class Ctrl
+        \\  def two(a, b)
+        \\    r = 0
+        \\    3.times do |i|
+        \\      r = r + b
+        \\    end
+        \\    r
+        \\  end
+        \\end
+        \\Ctrl.new.two(1, 2)
+    ));
+
+    // Captured by a block: the block reads `h` at depth 1 through the env chain, so
+    // `spillLocals` must have written the overflow param's value there.
+    try testing.expectEqual(Value.fromInt(24), try evalSnippet(vm,
+        \\class Captured
+        \\  def eight(a, b, c, d, e, f, g, h)
+        \\    r = 0
+        \\    3.times do |i|
+        \\      r = r + h
+        \\    end
+        \\    r
+        \\  end
+        \\end
+        \\Captured.new.eight(1, 2, 3, 4, 5, 6, 7, 8)
+    ));
+
     // Heap-object arguments through the overflow slots, with `String#+` allocating
     // mid-call while they are live on the stack — so the spilled region has to be a
     // GC root, not just scratch.

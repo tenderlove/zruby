@@ -146,6 +146,7 @@ pub fn compileWithRegs(mem: std.mem.Allocator, func: *Function, regs: usize) !Co
         mem.free(intervals);
     }
 
+    detachOverflowParams(intervals, func);
     try hintCallingConvention(intervals, func);
     markHandlerLiveIn(intervals, func, &info);
     const spills = try regalloc.linearScan(mem, intervals, regs);
@@ -178,10 +179,12 @@ fn verifyHandlerLiveIn(intervals: []const Interval, func: *Function, info: *cons
     }
 }
 
-/// Where the allocator left a value: in a register, or in a frame slot.
+/// Where the allocator left a value: in a register, in a frame slot, or it's
+/// incoming stack slot (below FP).
 const Home = union(enum) {
     reg: Reg,
     slot: Slot,
+    incoming: u16,
 
     pub fn order(a: Home, b: Home) std.math.Order {
         const tags = std.math.order(@intFromEnum(a), @intFromEnum(b));
@@ -189,6 +192,7 @@ const Home = union(enum) {
         return switch (a) {
             .reg => |x| std.math.order(x, b.reg),
             .slot => |x| std.math.order(x, b.slot),
+            .incoming => |x| std.math.order(x, b.incoming),
         };
     }
 };
@@ -200,9 +204,18 @@ const Home = union(enum) {
 const Layout = struct {
     intervals: []Interval,
     env_base: Slot,
+    argc: u16,
 
     fn homeOf(self: Layout, insn: *Insn) Home {
-        const iv = self.intervals[insn.resolve().id];
+        const target = insn.resolve();
+        // An overflow parameter has no allocated home: it stays in its incoming slot
+        // and is loaded at each use. `back = argc - index` (the last argument is at
+        // `fp - 1`), the same offset `load_incoming` reads.
+        if (target.data == .getparam) {
+            const idx = target.data.getparam.index;
+            if (idx >= max_args) return .{ .incoming = @intCast(@as(usize, self.argc) - idx) };
+        }
+        const iv = self.intervals[target.id];
         if (iv.assigned) |reg| return .{ .reg = @intCast(reg) };
         return .{ .slot = self.env_base + @as(Slot, @intCast(iv.spill_slot.?)) };
     }
@@ -222,14 +235,16 @@ const Site = struct {
     /// it. Set by `write`, emitted by `flush`.
     pending: ?Slot = null,
 
-    /// The register holding `op`'s value here, reloading it first if that is not
-    /// where the allocator left it.
+    // Get the register to read `op` from.  This could end up loading the
+    // value from memory in the case that it's been spilled or is an incoming
+    // overflow parameter
     fn read(self: *Site, op: *Insn) !Reg {
         const target = op.resolve();
-        const slot = switch (self.layout.homeOf(target)) {
+        const home = self.layout.homeOf(target);
+        switch (home) {
             .reg => |r| return r,
-            .slot => |s| s,
-        };
+            .slot, .incoming => {},
+        }
         for (self.held[0..self.len], reload_regs[0..self.len]) |id, reg| {
             if (id == target.id) return reg;
         }
@@ -240,7 +255,11 @@ const Site = struct {
         const reg = reload_regs[self.len];
         self.held[self.len] = target.id;
         self.len += 1;
-        try self.out.append(self.mem, .{ .load = .{ .dst = reg, .slot = slot } });
+        switch (home) {
+            .slot => |slot| try self.out.append(self.mem, .{ .load = .{ .dst = reg, .slot = slot } }),
+            .incoming => |back| try self.out.append(self.mem, .{ .load_incoming = .{ .dst = reg, .back = back } }),
+            .reg => unreachable,
+        }
         return reg;
     }
 
@@ -255,6 +274,7 @@ const Site = struct {
                 self.pending = s;
                 break :blk reload_a;
             },
+            .incoming => unreachable,
         };
     }
 
@@ -264,6 +284,24 @@ const Site = struct {
         try self.out.append(self.mem, .{ .store = .{ .slot = slot, .src = reload_a } });
     }
 };
+
+/// Remove live intervals from overflow parameters.  We want overflow
+/// parameters to get re-materialized as loads, so we're going to clear their
+/// live ranges.  Then linear scan won't try to assign regs.
+fn detachOverflowParams(intervals: []Interval, func: *Function) void {
+    var it = func.head.instructionIter(.{});
+    while (it.next()) |insn| {
+        if (insn.alias != null) continue;
+        switch (insn.data) {
+            .getparam => |x| if (x.index >= max_args) {
+                intervals[insn.id].ranges.clearRetainingCapacity();
+                intervals[insn.id].uses.clearRetainingCapacity();
+            },
+            .phi => {},
+            else => break,
+        }
+    }
+}
 
 fn hintCallingConvention(intervals: []Interval, func: *Function) !void {
     const b = func.head;
@@ -301,7 +339,7 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval, sp
     defer positions.deinit(mem);
     try positions.appendNTimes(mem, unresolved, func.blocks.len);
 
-    const layout: Layout = .{ .intervals = intervals, .env_base = func.env_size };
+    const layout: Layout = .{ .intervals = intervals, .env_base = func.env_size, .argc = func.arity.argc() };
     const frame: Frame = .{
         .slots = std.math.cast(Slot, @as(u64, func.env_size) + spill_slots) orelse
             return error.FrameTooLarge,
@@ -367,10 +405,8 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval, sp
 
         if (b.entry) {
             try out.append(mem, .{ .frame_setup = frame });
-            // Copy entry parameters in to their assign regs.
+            // Copy entry (register) parameters in to their assign regs.
             try emitParallel(mem, arena, &out, try entryCopies(arena, layout, b));
-            // Then reload any parameters that overflowed the register window.
-            try emitIncomingLoads(mem, &out, layout, b, func.arity);
         }
         if (head[b.name]) |copies| try emitParallel(mem, arena, &out, copies);
 
@@ -629,6 +665,7 @@ fn emitMove(mem: std.mem.Allocator, out: *std.ArrayList(LirInsn), src: Home, dst
         .reg => |d| switch (src) {
             .reg => |s| try out.append(mem, .{ .mov = .{ .dst = d, .src = s } }),
             .slot => |s| try out.append(mem, .{ .load = .{ .dst = d, .slot = s } }),
+            .incoming => |back| try out.append(mem, .{ .load_incoming = .{ .dst = d, .back = back } }),
         },
         .slot => |d| switch (src) {
             .reg => |s| try out.append(mem, .{ .store = .{ .slot = d, .src = s } }),
@@ -640,7 +677,14 @@ fn emitMove(mem: std.mem.Allocator, out: *std.ArrayList(LirInsn), src: Home, dst
                 try out.append(mem, .{ .load = .{ .dst = reload_a, .slot = s } });
                 try out.append(mem, .{ .store = .{ .slot = d, .src = reload_a } });
             },
+            .incoming => |back| {
+                try out.append(mem, .{ .load_incoming = .{ .dst = reload_a, .back = back } });
+                try out.append(mem, .{ .store = .{ .slot = d, .src = reload_a } });
+            },
         },
+        // A parallel copy never targets an incoming slot: overflow parameters are
+        // read-only sources, never destinations.
+        .incoming => unreachable,
     }
 }
 
@@ -712,39 +756,6 @@ fn entryCopies(arena: std.mem.Allocator, layout: Layout, entry: *BasicBlock) ![]
     return parallel.toOwnedSlice(arena);
 }
 
-/// Emit `load_incoming` for each parameter that arrived on the stack rather than in
-/// an argument register (index `>= max_args`). Runs right after `entryCopies`, so the
-/// argument-register parcopy is finished and `reload_a` is free for a spilled home.
-/// A param at `index` sits at `fp - (argc - index)`.
-fn emitIncomingLoads(
-    mem: std.mem.Allocator,
-    out: *std.ArrayList(LirInsn),
-    layout: Layout,
-    entry: *BasicBlock,
-    arity: function_mod.Arity,
-) !void {
-    const argc = arity.argc();
-    var it = entry.instructionIter(.{});
-    while (it.next()) |insn| {
-        if (insn.alias != null) continue;
-        const x = switch (insn.data) {
-            .getparam => |x| x,
-            .phi => continue,
-            else => break,
-        };
-        if (x.index < max_args) continue;
-        const back: u16 = argc - @as(u16, @intCast(x.index));
-        switch (layout.homeOf(insn)) {
-            .reg => |r| try out.append(mem, .{ .load_incoming = .{ .dst = r, .back = back } }),
-            // A spilled parameter: land it in a scratch, then store it home.
-            .slot => |s| {
-                try out.append(mem, .{ .load_incoming = .{ .dst = reload_a, .back = back } });
-                try out.append(mem, .{ .store = .{ .slot = s, .src = reload_a } });
-            },
-        }
-    }
-}
-
 /// The call sequence: save what spans the call, move the receiver and arguments
 /// into the argument registers, call, then get the result out (`emitResultTail`).
 fn emitInvokeBuiltin(
@@ -805,6 +816,10 @@ fn emitCall(
             .reg => |r| try out.append(mem, .{ .push_arg = .{ .src = r } }),
             .slot => |s| {
                 try out.append(mem, .{ .load = .{ .dst = reload_a, .slot = s } });
+                try out.append(mem, .{ .push_arg = .{ .src = reload_a } });
+            },
+            .incoming => |back| {
+                try out.append(mem, .{ .load_incoming = .{ .dst = reload_a, .back = back } });
                 try out.append(mem, .{ .push_arg = .{ .src = reload_a } });
             },
         }
@@ -977,6 +992,7 @@ fn emitResultTail(
             try out.append(mem, .{ .store = .{ .slot = slot, .src = ret } });
             try emitPopRun(mem, out, saved);
         },
+        .incoming => unreachable,
     }
 }
 
@@ -1991,7 +2007,7 @@ test "entryCopies moves a parameter that did not get its argument register" {
 
     // One copy, from `arg(3)` and not from `arg(0)`: a lowering that read the argument
     // registers in definition order rather than by index would move `self` here.
-    const layout: Layout = .{ .intervals = intervals, .env_base = cfg.env_size };
+    const layout: Layout = .{ .intervals = intervals, .env_base = cfg.env_size, .argc = cfg.arity.argc() };
     const copies = try entryCopies(cfg.arena.allocator(), layout, cfg.head);
     try std.testing.expectEqualSlices(Move, &.{
         .{ .src = .{ .reg = arg(3) }, .dst = .{ .reg = 0 } },
@@ -2442,7 +2458,7 @@ test "Site hands out one scratch per distinct spilled operand and runs out loudl
     var site: Site = .{
         .mem = allocator,
         .out = &out,
-        .layout = .{ .intervals = &intervals, .env_base = 10 },
+        .layout = .{ .intervals = &intervals, .env_base = 10, .argc = 0 },
     };
 
     try std.testing.expectEqual(reload_a, try site.read(&insns[0]));
