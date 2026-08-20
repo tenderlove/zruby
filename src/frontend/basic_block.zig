@@ -163,6 +163,16 @@ pub const BasicBlock = struct {
         return @fieldParentPtr("node", node);
     }
 
+    pub fn successorCount(self: *BasicBlock) u8 {
+        const terminator = self.finishInsn() orelse @panic("successors() on empty block");
+        return switch (terminator.data) {
+            .cond => 2,
+            .jump => 1,
+            .leave => 0,
+            else => @panic("last instruction is not a terminator"),
+        };
+    }
+
     pub fn successors(self: *BasicBlock) [2]?*BasicBlock {
         const terminator = self.finishInsn() orelse @panic("successors() on empty block");
         return switch (terminator.data) {

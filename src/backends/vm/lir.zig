@@ -383,7 +383,7 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval, sp
             const copies = try edgeCopies(arena, layout, s, pi);
             if (copies.len == 0) continue;
 
-            if (countSuccessors(p) == 1) {
+            if (p.successorCount() == 1) {
                 tail[p.name] = copies;
             } else if (s.predecessors.items.len == 1) {
                 head[s.name] = copies;
@@ -1064,14 +1064,6 @@ fn resultLive(intervals: []Interval, pos: u64) bool {
     const iv = intervals[pos];
     if (iv.ranges.items.len == 0) return false;
     return !iv.endsBefore(pos + 1);
-}
-
-fn countSuccessors(b: *BasicBlock) usize {
-    var n: usize = 0;
-    for (b.successors()) |maybe| {
-        if (maybe != null) n += 1;
-    }
-    return n;
 }
 
 fn fixnum(val: u64) !Value {
