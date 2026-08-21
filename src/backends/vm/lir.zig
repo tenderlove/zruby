@@ -64,6 +64,13 @@ pub const Frame = struct {
     preserved: []const Reg,
 };
 
+/// Shared by `check_block` and `block_self` so the printer and the encoder can
+/// capture both prongs in one arm — the same reason `Frame` is a named type.
+pub const BlockOp = struct {
+    dst: Reg,
+    src: Reg,
+};
+
 pub const LirInsn = union(enum) {
     mov: struct { dst: Reg, src: Reg },
     load: struct { dst: Reg, slot: Slot },
@@ -84,6 +91,8 @@ pub const LirInsn = union(enum) {
     define_class: struct { cbase: Reg, cref: Reg, super: Reg, name: []const u8, func: *Function },
 
     make_block: struct { dst: Reg, self: Reg, cref: Reg, blk: Reg, arity: u8, func: *Function },
+    check_block: BlockOp,
+    block_self: BlockOp,
     invoke_block: struct { argc: u8 },
 
     /// Receiver in `arg(0)`, arguments in `arg(1)`..`arg(argc-1)`, result in
@@ -522,6 +531,14 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval, sp
                     .arity = x.arity,
                     .func = x.func,
                 } }),
+                .checkblock => |x| try out.append(mem, .{ .check_block = .{
+                    .dst = site.write(insn),
+                    .src = try site.read(x.block),
+                } }),
+                .blockself => |x| try out.append(mem, .{ .block_self = .{
+                    .dst = site.write(insn),
+                    .src = try site.read(x.block),
+                } }),
                 .invokeblock => |x| try emitInvokeBlock(mem, arena, &out, layout, insn, x),
                 .invokebuiltin => |x| try emitInvokeBuiltin(mem, arena, &out, layout, insn, x),
                 .call => |x| try emitCall(mem, arena, &out, layout, insn, x),
@@ -931,8 +948,6 @@ fn emitDefineClass(
     try emitResultTail(mem, out, site.layout, insn, saved);
 }
 
-/// A block invocation is bracketed like a call site: survivors saved, result
-/// rescued from `ret`.
 fn emitInvokeBlock(
     mem: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -951,6 +966,7 @@ fn emitInvokeBlock(
 
     var parallel: std.ArrayList(Move) = .empty;
     defer parallel.deinit(arena);
+    try appendMove(arena, &parallel, layout.homeOf(ib.self), .{ .reg = arg(0) });
     for (ib.params.items, 0..) |param, i| {
         try appendMove(arena, &parallel, layout.homeOf(param), .{ .reg = arg(@intCast(i + 1)) });
     }
@@ -1274,6 +1290,8 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
         .define_class => "defclass",
         .define_module => "defmodule",
         .make_block => "mkblock",
+        .check_block => "ckblock",
+        .block_self => "blkself",
         .invoke_block => "invkblock",
         .call => "call",
         .push2 => "push2",
@@ -1380,7 +1398,13 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try writeReg(x.blk, w);
             try w.print(", arity={d}", .{x.arity});
         },
-        // Like `call`: the block is in `blk_transfer`, arguments in `arg(1)..`.
+        .check_block, .block_self => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", ", .{});
+            try writeReg(x.src, w);
+        },
+        // Like `call`: the block is in `blk_transfer`, `self` and arguments in
+        // `arg(0)..`.
         .invoke_block => |x| try w.print("argc={d}", .{x.argc}),
         // No registers to name: the receiver and arguments are in `arg(0)..` by
         // the time this runs, put there by the `mov`s just above it (and the

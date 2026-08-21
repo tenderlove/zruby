@@ -15,6 +15,8 @@ pub const InstructionName = enum {
     define_module,
     define_class,
     makeblock,
+    checkblock,
+    blockself,
     invokeblock,
     invokebuiltin,
     getparam,
@@ -153,11 +155,17 @@ pub const Instruction = union(InstructionName) {
         arity: u8,
     },
 
-    /// Enter a block value. Call-like: clobbers registers, result in `ret`.
-    /// `self` comes from the RBlock at runtime, so unlike `call` there is no
-    /// receiver operand.
+    checkblock: struct {
+        block: *Insn,
+    },
+
+    blockself: struct {
+        block: *Insn,
+    },
+
     invokeblock: struct {
         block: *Insn,
+        self: *Insn,
         params: std.ArrayList(*Insn),
     },
 
@@ -336,6 +344,8 @@ pub const Instruction = union(InstructionName) {
             .define_class => "def_class",
             .define_module => "def_module",
             .makeblock => "mkblock",
+            .checkblock => "ckblock",
+            .blockself => "blkself",
             .invokeblock => "invkblock",
             .cond => "brif",
             .leave => "return",
@@ -354,6 +364,7 @@ pub const Instruction = union(InstructionName) {
             .loadfalse,
             .loadcref,
             .loadblock,
+            .blockself,
             .getparam,
             .get_ep,
             .phi,
@@ -384,6 +395,9 @@ pub const Instruction = union(InstructionName) {
 
             // Terminators write `Control`
             .jump, .cond, .leave => Effect.writeOnly(.Control),
+
+            // Raises `LocalJumpError`, which is what keeps it critical.
+            .checkblock => Effect.writeOnly(.Control),
 
             // Arbitrary user code: assume it touches everything.
             .call,

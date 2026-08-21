@@ -442,9 +442,18 @@ pub const Scope = struct {
         } });
     }
 
-    pub fn pushInvokeBlock(self: *Scope, block: *Insn, params: std.ArrayList(*Insn)) !*Insn {
+    pub fn pushCheckBlock(self: *Scope, block: *Insn) !*Insn {
+        return try self.pushInsn(.{ .checkblock = .{ .block = block } });
+    }
+
+    pub fn pushBlockSelf(self: *Scope, block: *Insn) !*Insn {
+        return try self.pushInsn(.{ .blockself = .{ .block = block } });
+    }
+
+    pub fn pushInvokeBlock(self: *Scope, block: *Insn, self_op: *Insn, params: std.ArrayList(*Insn)) !*Insn {
         return try self.pushInsn(.{ .invokeblock = .{
             .block = block,
+            .self = self_op,
             .params = params,
         } });
     }

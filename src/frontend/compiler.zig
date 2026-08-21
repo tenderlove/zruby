@@ -557,8 +557,9 @@ pub const Compiler = struct {
             }
         }
 
-        const blk = try scope.pushLoadBlock();
-        return try scope.pushInvokeBlock(blk, params);
+        const blk = try scope.pushCheckBlock(try scope.pushLoadBlock());
+        const blk_self = try scope.pushBlockSelf(blk);
+        return try scope.pushInvokeBlock(blk, blk_self, params);
     }
 
     fn compileClassNode(cc: *Compiler, scope: *Scope, node: *const c.pm_class_node_t) !*Insn {

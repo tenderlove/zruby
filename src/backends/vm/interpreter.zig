@@ -644,19 +644,35 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .invoke_block => {
-                const x: InvokeBlock = @bitCast(v.words[pc]);
-                self.sp = sp;
-
-                const bv = regs[lir.blk_transfer];
+            .check_block => {
+                const x: Mov = @bitCast(v.words[pc]);
+                const bv = regs[x.src];
                 // `yield` with no block. The qnil is the same one `block_given?`
                 // tests, arriving here through `load_block`.
                 if (!bv.isHeapObject()) {
+                    self.sp = sp;
                     const err = self.rt.raiseWith(self.rt.eLocalJumpError, "no block given (yield)");
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.opAt(pc);
                 }
-                const b = bv.cast(RBlock);
+                std.debug.assert(object.headerOf(bv).bits.layout == .block);
+                regs[x.dst] = bv;
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
+            .block_self => {
+                const x: Mov = @bitCast(v.words[pc]);
+                regs[x.dst] = regs[x.src].cast(RBlock).self;
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
+            .invoke_block => {
+                const x: InvokeBlock = @bitCast(v.words[pc]);
+                self.sp = sp;
+
+                // Guarded by the `check_block` the lowering puts ahead of every
+                // invocation, so this is a block.
+                const b = regs[lir.blk_transfer].cast(RBlock);
 
                 // Strict for now
                 if (@as(usize, @intCast(b.arity)) != x.argc - 1) {
@@ -676,9 +692,8 @@ pub const VM = struct {
                 }
                 self.stack[sp + frame_prev_fp] = Value.fromInt(@intCast(fp));
                 self.stack[sp + frame_ret_pc] = Value.fromInt(@intCast(pc + 1));
-                self.stack[sp + frame_method] = bv;
+                self.stack[sp + frame_method] = regs[lir.blk_transfer];
                 self.stack[sp + frame_block] = b.block;
-                regs[lir.arg(0)] = b.self;
                 fp = sp;
                 sp += frame_header_len;
                 base = fp + frame_header_len;
@@ -1074,6 +1089,8 @@ pub const Encoded = union(Op) {
     define_module: DefModule,
     define_class: DefClass,
     make_block: MakeBlock,
+    check_block: Mov,
+    block_self: Mov,
     invoke_block: InvokeBlock,
     call: Call,
     push2: Pair,
@@ -1123,6 +1140,8 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .define_module => .{ .define_module = @bitCast(word) },
         .define_class => .{ .define_class = @bitCast(word) },
         .make_block => .{ .make_block = @bitCast(word) },
+        .check_block => .{ .check_block = @bitCast(word) },
+        .block_self => .{ .block_self = @bitCast(word) },
         .invoke_block => .{ .invoke_block = @bitCast(word) },
         .call => .{ .call = @bitCast(word) },
         .push2 => .{ .push2 = @bitCast(word) },
@@ -1348,6 +1367,16 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
             .blk = try p.reg(x.blk),
             .child = try p.childIndex(x.func),
             .arity = x.arity,
+        }),
+        .check_block => |x| @bitCast(Mov{
+            .op = .check_block,
+            .dst = try p.reg(x.dst),
+            .src = try p.reg(x.src),
+        }),
+        .block_self => |x| @bitCast(Mov{
+            .op = .block_self,
+            .dst = try p.reg(x.dst),
+            .src = try p.reg(x.src),
         }),
         .invoke_block => |x| @bitCast(InvokeBlock{
             .op = .invoke_block,
@@ -1587,6 +1616,8 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
             else
                 return error.ChildIndexOutOfRange,
         } },
+        .check_block => |x| .{ .check_block = .{ .dst = x.dst, .src = x.src } },
+        .block_self => |x| .{ .block_self = .{ .dst = x.dst, .src = x.src } },
         .invoke_block => |x| .{ .invoke_block = .{ .argc = x.argc } },
         .call => |x| .{ .call = .{
             .name = try symbolAt(rt, iseq, x.sym),
@@ -1893,13 +1924,13 @@ test "the widest layout occupies the bits it claims to" {
     // only raw bits can see. `brif` because it is the widest: three operands and a
     // pad, so a field at the wrong offset moves a value somewhere visible here.
     //
-    //   falsy 22 ─┐    truthy 11 ─┐   cond 3 ─┐  ┌─ op .brif = 24
-    const want: u64 = 0x0000_0016_000b_0318;
+    //   falsy 22 ─┐    truthy 11 ─┐   cond 3 ─┐  ┌─ op .brif = 26
+    const want: u64 = 0x0000_0016_000b_031a;
     const word = try encodeInsn(&pools, .{
         .brif = .{ .cond = 3, .truthy = 11, .falsy = 22 },
     });
     try testing.expectEqual(want, word);
-    try testing.expectEqual(@as(u64, 24), @intFromEnum(Op.brif));
+    try testing.expectEqual(@as(u64, 26), @intFromEnum(Op.brif));
 }
 
 test "define_method encodes a child index and a pooled name" {
@@ -3539,6 +3570,28 @@ test "a spilled program computes what the unspilled one does" {
         \\ n = 41
         \\ f.bar n
         , .want = Value.fromInt(42) },
+
+        // The block's `self` is the *creator's*, not the yielding frame's: `three`
+        // resolves on the Foo, while the frame running the `yield` is a Helper.
+        .{ .src =
+        \\ class Helper
+        \\   def each
+        \\     yield
+        \\   end
+        \\ end
+        \\ class Foo
+        \\   def three
+        \\     3
+        \\   end
+        \\   def run
+        \\     h = Helper.new
+        \\     n = 0
+        \\     h.each { n = three }
+        \\     n
+        \\   end
+        \\ end
+        \\ Foo.new.run
+        , .want = Value.fromInt(3) },
     };
 
     // One VM for the whole test, not one per iteration: `VM.init` compiles the entire
