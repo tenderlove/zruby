@@ -385,13 +385,13 @@ pub const Compiler = struct {
     }
 
     fn compileDefNode(cc: *Compiler, scope: *Scope, node: *const c.pm_def_node_t) !*Insn {
-        // If there's a receiver, compile it. Otherwise we know it's a
-        // "getself". In the case of a "getself" we want to do that right
-        // next to the call in order to reduce register interference
+        // Only a singleton `def obj.foo` has a receiver. A plain `def` installs
+        // into the cref, so there is nothing to evaluate here — reading `self`
+        // anyway held a register live across the definition for nothing.
         const recv_op = if (node.*.receiver) |recv|
             try cc.compileNode(scope, recv)
         else
-            try scope.readVariable("self", scope.currentBlock());
+            null;
 
         const method_name = cc.stringFromId(node.*.name);
         const scope_node = try prism.pmNewScopeNode(@ptrCast(node));
@@ -402,10 +402,10 @@ pub const Compiler = struct {
         const requireds: usize = if (node.*.parameters) |params| params.*.requireds.size else 0;
         if (requireds > std.math.maxInt(u8)) return error.NotImplementedError;
 
-        if (node.*.receiver != null) {
-            _ = try scope.pushDefinesMethod(recv_op, method_name, cref, method_cfg, @intCast(requireds));
+        if (recv_op) |recv| {
+            _ = try scope.pushDefinesMethod(recv, method_name, cref, method_cfg, @intCast(requireds));
         } else {
-            _ = try scope.pushDefineMethod(recv_op, method_name, cref, method_cfg, @intCast(requireds));
+            _ = try scope.pushDefineMethod(method_name, cref, method_cfg, @intCast(requireds));
         }
 
         // FIXME: We need to return a symbol here

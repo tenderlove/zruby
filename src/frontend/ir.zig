@@ -111,7 +111,6 @@ pub const Instruction = union(InstructionName) {
     },
 
     define_method: struct {
-        recv: *Insn,
         name: []const u8,
         cref: *Insn,
         func: *Function,
@@ -551,24 +550,21 @@ test "inputIter: set_constant yields its cref then its value" {
     try std.testing.expectEqual(null, it.next());
 }
 
-test "inputIter: define_method yields its receiver then its cref" {
-    var recv = dummyNode(0);
-    var cref = dummyNode(1);
+test "inputIter: define_method yields only its cref" {
+    var cref = dummyNode(0);
 
     const insn: Instruction = .{ .define_method = .{
-        .recv = &recv,
         .name = "foo",
         .cref = &cref,
         .func = undefined,
         .arity = 0,
     } };
 
-    // Both, and in this order: the cref is a real operand the register allocator has
-    // to keep live to the definition, not just a field the instruction happens to
-    // carry. Yielding only the receiver — which is what this did before there was a
-    // cref — leaves the scope's register holding whatever the allocator put there.
+    // The cref is a real operand the allocator has to keep live to the definition,
+    // not just a field the instruction carries. Nothing else is: a non-singleton
+    // `def` installs into the cref, so the interpreter never reads a receiver, and
+    // yielding one held a register live across the definition for nothing.
     var it = insn.inputIter();
-    try std.testing.expectEqual(&recv, it.next().?);
     try std.testing.expectEqual(&cref, it.next().?);
     try std.testing.expectEqual(null, it.next());
 }

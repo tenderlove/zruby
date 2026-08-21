@@ -7,6 +7,7 @@ const BasicBlock = @import("../../frontend/basic_block.zig").BasicBlock;
 const ir = @import("../../frontend/ir.zig");
 const Insn = ir.InstructionListNode;
 const parcopy = @import("../../utils/parcopy.zig");
+const UnionFind = @import("../../utils/union_find.zig").UnionFind;
 const regalloc = @import("../regalloc.zig");
 const CatchEntry = @import("../../iseq.zig").CatchEntry;
 
@@ -102,9 +103,7 @@ pub const LirInsn = union(enum) {
     /// frame push moves it into the frame's block slot.
     call: struct { name: []const u8, argc: u8, has_block: bool = false },
 
-    /// Push 2 regs on the stack
     push2: struct { a: Reg, b: Reg },
-    /// Pop 2 values from the stack and write them to a and b
     pop2: struct { a: Reg, b: Reg },
 
     frame_setup: Frame,
@@ -196,7 +195,7 @@ const Home = union(enum) {
     incoming: u16,
 
     pub fn order(a: Home, b: Home) std.math.Order {
-        const tags = std.math.order(@intFromEnum(a), @intFromEnum(b));
+        const tags = std.math.order(@backingInt(a), @backingInt(b));
         if (tags != .eq) return tags;
         return switch (a) {
             .reg => |x| std.math.order(x, b.reg),
@@ -233,8 +232,7 @@ const Layout = struct {
 // This figures out what reload reg to use
 const Site = struct {
     mem: std.mem.Allocator,
-    out: *std.ArrayList(LirInsn),
-    layout: Layout,
+    out: *LirAssembler,
 
     /// Which value each scratch register is holding, `reload_regs` order.
     held: [reload_regs.len]ir.InstructionId = undefined,
@@ -249,7 +247,7 @@ const Site = struct {
     // overflow parameter
     fn read(self: *Site, op: *Insn) !Reg {
         const target = op.resolve();
-        const home = self.layout.homeOf(target);
+        const home = self.out.layout.homeOf(target);
         switch (home) {
             .reg => |r| return r,
             .slot, .incoming => {},
@@ -257,6 +255,7 @@ const Site = struct {
         for (self.held[0..self.len], reload_regs[0..self.len]) |id, reg| {
             if (id == target.id) return reg;
         }
+
         // One more spilled operand than there are scratch registers. Adding a
         // scratch is the fix — see `reload_regs` — and failing here is what makes
         // the day that happens obvious rather than silent.
@@ -265,8 +264,8 @@ const Site = struct {
         self.held[self.len] = target.id;
         self.len += 1;
         switch (home) {
-            .slot => |slot| try self.out.append(self.mem, .{ .load = .{ .dst = reg, .slot = slot } }),
-            .incoming => |back| try self.out.append(self.mem, .{ .load_incoming = .{ .dst = reg, .back = back } }),
+            .slot => |slot| try self.out.appendReload(self.mem, .{ .load = .{ .dst = reg, .slot = slot } }),
+            .incoming => |back| try self.out.appendReload(self.mem, .{ .load_incoming = .{ .dst = reg, .back = back } }),
             .reg => unreachable,
         }
         return reg;
@@ -277,7 +276,7 @@ const Site = struct {
     /// Any instruction that writes to a slot is considered a "spill" and we'll
     /// need to load / store it.
     fn write(self: *Site, insn: *Insn) Reg {
-        return switch (self.layout.homeOf(insn)) {
+        return switch (self.out.layout.homeOf(insn)) {
             .reg => |r| r,
             .slot => |s| blk: {
                 self.pending = s;
@@ -290,7 +289,660 @@ const Site = struct {
     /// Store a spilled result, immediately after the instruction that computed it.
     fn flush(self: *Site) !void {
         const slot = self.pending orelse return;
-        try self.out.append(self.mem, .{ .store = .{ .slot = slot, .src = reload_a } });
+        try self.out.appendSpill(self.mem, .{ .store = .{ .slot = slot, .src = reload_a } });
+    }
+};
+
+/// On in Debug and ReleaseSafe, compiled out in ReleaseFast. Everything the
+/// checker needs and nothing else does hangs off this.
+const check = std.debug.runtime_safety;
+
+/// A register operand and the SSA value it is supposed to be holding.
+const Operand = struct {
+    reg: Reg,
+    orig: ir.InstructionId,
+};
+
+const Op = struct {
+    const max_reads = max_args + 1;
+
+    reads: [max_reads]Operand = undefined,
+    read_len: u8 = 0,
+    write: ?Operand = null,
+
+    fn of(hir: ?*Insn, insn: LirInsn) Op {
+        var op: Op = .{};
+        const node = hir orelse return op;
+
+        switch (insn) {
+            // Reads only.
+            .aset => |l| {
+                const h = node.data.aset;
+                op.addRead(l.recv, h.recv);
+                op.addRead(l.key, h.key);
+                op.addRead(l.value, h.value);
+            },
+            .set_constant => |l| {
+                const h = node.data.set_constant;
+                op.addRead(l.cref, h.cref);
+                op.addRead(l.src, h.value);
+            },
+            .set_global => |l| op.addRead(l.src, node.data.set_global.value),
+            .setlocal => |l| {
+                const h = node.data.setlocal;
+                op.addRead(l.ep, h.ep);
+                op.addRead(l.src, h.value);
+            },
+            .define_method => |l| op.addRead(l.cref, node.data.define_method.cref),
+            .definesmethod => |l| {
+                const h = node.data.definesmethod;
+                op.addRead(l.recv, h.recv);
+                op.addRead(l.cref, h.cref);
+            },
+            .brif => |l| op.addRead(l.cond, node.data.cond.condition),
+            .leave => |l| op.addRead(l.src, node.data.leave.in),
+            // The `*Insn` handed to `append` is the argument itself, not an
+            // instruction that has one: this is the last point the value is checked
+            // before the callee reads it off the stack.
+            .push_arg => |l| op.addRead(l.src, node),
+
+            // A read and a write.
+            .get_constant => |l| {
+                op.addRead(l.cref, node.data.get_constant.cref);
+                op.setWrite(l.dst, node);
+            },
+            .get_cbase => |l| {
+                op.addRead(l.cref, node.data.get_cbase.cref);
+                op.setWrite(l.dst, node);
+            },
+            .tst => |l| {
+                op.addRead(l.src, node.data.tst.in);
+                op.setWrite(l.dst, node);
+            },
+            .new_hash => |l| {
+                op.addRead(l.size, node.data.new_hash.size);
+                op.setWrite(l.dst, node);
+            },
+            .new_array => |l| {
+                op.addRead(l.size, node.data.new_array.size);
+                op.setWrite(l.dst, node);
+            },
+            .getlocal => |l| {
+                op.addRead(l.ep, node.data.getlocal.ep);
+                op.setWrite(l.dst, node);
+            },
+            .check_block => |l| {
+                op.addRead(l.src, node.data.checkblock.block);
+                op.setWrite(l.dst, node);
+            },
+            .block_self => |l| {
+                op.addRead(l.src, node.data.blockself.block);
+                op.setWrite(l.dst, node);
+            },
+            .make_block => |l| {
+                const h = node.data.makeblock;
+                op.addRead(l.self, h.self);
+                op.addRead(l.cref, h.cref);
+                op.addRead(l.blk, h.block);
+                op.setWrite(l.dst, node);
+            },
+            // These re-enter the interpreter and so clobber everything, which the
+            // checker handles by tag; the operands are the same shape regardless.
+            .define_module => |l| {
+                const h = node.data.define_module;
+                op.addRead(l.cbase, h.cbase);
+                op.addRead(l.cref, h.cref);
+                op.setWrite(ret, node);
+            },
+            .define_class => |l| {
+                const h = node.data.define_class;
+                op.addRead(l.cbase, h.cbase);
+                op.addRead(l.cref, h.cref);
+                op.addRead(l.super, h.superclass);
+                op.setWrite(ret, node);
+            },
+
+            // A write only: the value comes from somewhere the checker cannot see,
+            // which is exactly what makes it a definition.
+            .load_const => |l| op.setWrite(l.dst, node),
+            .new_string => |l| op.setWrite(l.dst, node),
+            .load_symbol => |l| op.setWrite(l.dst, node),
+            .load_cref => |l| op.setWrite(l.dst, node),
+            .load_block => |l| op.setWrite(l.dst, node),
+            .get_exception => |l| op.setWrite(l.dst, node),
+            .get_global => |l| op.setWrite(l.dst, node),
+            .get_ep => |l| op.setWrite(l.dst, node),
+
+            // Neither: `frame_teardown` is appended against the `leave` it precedes,
+            // and `jump` against the terminator it came from.
+            .frame_setup, .frame_teardown, .jump, .drop_args => {},
+
+            // The calling convention records at the emitter, and the three
+            // propagating forms never come through here.
+            .call,
+            .invoke_block,
+            .invoke_builtin,
+            .mov,
+            .load,
+            .store,
+            .load_incoming,
+            .push2,
+            .pop2,
+            => unreachable,
+        }
+        return op;
+    }
+
+    fn addRead(self: *Op, reg: Reg, value: *Insn) void {
+        std.debug.assert(self.read_len < max_reads);
+        self.reads[self.read_len] = .{ .reg = reg, .orig = value.resolve().id };
+        self.read_len += 1;
+    }
+
+    fn setWrite(self: *Op, reg: Reg, value: *Insn) void {
+        self.write = .{ .reg = reg, .orig = value.resolve().id };
+    }
+
+    fn readList(self: *const Op) []const Operand {
+        return self.reads[0..self.read_len];
+    }
+};
+
+const SymbolicIr = union(enum) {
+    spill,
+    reload,
+    move,
+    op: Op,
+};
+
+/// A critical edge's copies, parked in a block of their own between the two ends.
+/// `id` is the target the terminator branches to instead of `to`.
+const Stub = struct { from: u64, to: u64, id: Target, copies: []Move };
+
+const LirAssembler = struct {
+    insns: std.ArrayList(LirInsn) = .empty,
+
+    /// One entry per instruction in `insns`, and empty when `check` is off.
+    symbols: std.ArrayList(SymbolicIr) = .empty,
+
+    layout: Layout,
+    frame: Frame,
+    arena: std.mem.Allocator,
+    stubs: []const Stub,
+
+    pub fn init(layout: Layout, frame: Frame, arena: std.mem.Allocator, stubs: []const Stub) LirAssembler {
+        return .{ .layout = layout, .frame = frame, .arena = arena, .stubs = stubs };
+    }
+
+    pub fn deinit(self: *LirAssembler, mem: std.mem.Allocator) void {
+        self.insns.deinit(mem);
+        self.symbols.deinit(mem);
+    }
+
+    pub fn currentPosition(self: *LirAssembler) usize {
+        return self.insns.items.len;
+    }
+
+    pub fn append(self: *LirAssembler, mem: std.mem.Allocator, hir: ?*Insn, insn: LirInsn) !void {
+        if (check) try self.symbols.append(mem, .{ .op = Op.of(hir, insn) });
+        return try self.insns.append(mem, insn);
+    }
+
+    /// An instruction whose operands the caller had to compute, because the LIR
+    /// does not name them: everything that goes through the calling convention.
+    pub fn appendOp(self: *LirAssembler, mem: std.mem.Allocator, op: Op, insn: LirInsn) !void {
+        if (check) try self.symbols.append(mem, .{ .op = op });
+        return try self.insns.append(mem, insn);
+    }
+
+    pub fn appendReload(self: *LirAssembler, mem: std.mem.Allocator, insn: LirInsn) !void {
+        if (check) try self.symbols.append(mem, .reload);
+        return try self.insns.append(mem, insn);
+    }
+
+    pub fn appendMov(self: *LirAssembler, mem: std.mem.Allocator, insn: LirInsn) !void {
+        if (check) try self.symbols.append(mem, .move);
+        return try self.insns.append(mem, insn);
+    }
+
+    pub fn appendSpill(self: *LirAssembler, mem: std.mem.Allocator, insn: LirInsn) !void {
+        if (check) try self.symbols.append(mem, .spill);
+        return try self.insns.append(mem, insn);
+    }
+
+    pub fn rewriteStubs(self: *LirAssembler, positions: *std.ArrayList(Target)) void {
+        // Rewrite every target from a block/stub id to an instruction position.
+        for (self.insns.items) |*insn| {
+            switch (insn.*) {
+                .jump => |*x| x.target = positions.items[x.target],
+                .brif => |*x| {
+                    x.truthy = positions.items[x.truthy];
+                    x.falsy = positions.items[x.falsy];
+                },
+                else => {},
+            }
+        }
+    }
+
+    /// Lower one HIR instruction. `b` and `tail` are the only context here that
+    /// changes as the walk proceeds, which is why they are arguments and the rest
+    /// is not.
+    pub fn pushInsn(
+        self: *LirAssembler,
+        mem: std.mem.Allocator,
+        insn: *Insn,
+        b: *BasicBlock,
+        tail: []const ?[]Move,
+    ) !void {
+        var site: Site = .{ .mem = mem, .out = self };
+
+        switch (insn.data) {
+            // Both are deconstructed into parallel copies rather than
+            // instructions: phis into the edge copies placed above,
+            // parameters into the entry copies.
+            .phi, .getparam => {},
+
+            .aset => |x| try self.append(mem, insn, .{ .aset = .{
+                .recv = try site.read(x.recv),
+                .key = try site.read(x.key),
+                .value = try site.read(x.value),
+            } }),
+            .loadi => |x| try self.append(mem, insn, .{ .load_const = .{
+                .dst = site.write(insn),
+                .val = try fixnum(x.val),
+            } }),
+            .loadfloat => |x| try self.append(mem, insn, .{ .load_const = .{
+                .dst = site.write(insn),
+                .val = try flonum(x.val),
+            } }),
+            .loadnil => try self.append(mem, insn, .{ .load_const = .{
+                .dst = site.write(insn),
+                .val = .qnil,
+            } }),
+            .loadcref => try self.append(mem, insn, .{ .load_cref = .{
+                .dst = site.write(insn),
+            } }),
+            .loadblock => try self.append(mem, insn, .{ .load_block = .{
+                .dst = site.write(insn),
+            } }),
+            .new_hash => |x| try self.append(mem, insn, .{ .new_hash = .{
+                .dst = site.write(insn),
+                .size = try site.read(x.size),
+            } }),
+            .new_array => |x| try self.append(mem, insn, .{ .new_array = .{
+                .dst = site.write(insn),
+                .size = try site.read(x.size),
+            } }),
+            .getexception => try self.append(mem, insn, .{ .get_exception = .{
+                .dst = site.write(insn),
+            } }),
+            .loadtrue => try self.append(mem, insn, .{ .load_const = .{
+                .dst = site.write(insn),
+                .val = .qtrue,
+            } }),
+            .loadfalse => try self.append(mem, insn, .{ .load_const = .{
+                .dst = site.write(insn),
+                .val = .qfalse,
+            } }),
+            .loadstr => |x| try self.append(mem, insn, .{ .new_string = .{
+                .dst = site.write(insn),
+                .val = x.val,
+            } }),
+            .loadsym => |x| try self.append(mem, insn, .{ .load_symbol = .{
+                .dst = site.write(insn),
+                .name = x.name,
+            } }),
+            .get_constant => |x| try self.append(mem, insn, .{ .get_constant = .{
+                .dst = site.write(insn),
+                .cref = try site.read(x.cref),
+                .name = x.name,
+            } }),
+            .set_constant => |x| try self.append(mem, insn, .{ .set_constant = .{
+                .cref = try site.read(x.cref),
+                .name = x.name,
+                .src = try site.read(x.value),
+            } }),
+            .get_cbase => |x| try self.append(mem, insn, .{ .get_cbase = .{
+                .dst = site.write(insn),
+                .cref = try site.read(x.cref),
+            } }),
+            .get_global => |x| try self.append(mem, insn, .{ .get_global = .{
+                .dst = site.write(insn),
+                .name = x.name,
+            } }),
+            .set_global => |x| try self.append(mem, insn, .{ .set_global = .{
+                .src = try site.read(x.value),
+                .name = x.name,
+            } }),
+            .tst => |x| try self.append(mem, insn, .{ .tst = .{
+                .dst = site.write(insn),
+                .src = try site.read(x.in),
+            } }),
+            .define_method => |x| try self.append(mem, insn, .{ .define_method = .{
+                .cref = try site.read(x.cref),
+                .name = x.name,
+                .func = x.func,
+                .arity = x.arity,
+            } }),
+            .definesmethod => |x| try self.append(mem, insn, .{ .definesmethod = .{
+                .recv = try site.read(x.recv),
+                .cref = try site.read(x.cref),
+                .name = x.name,
+                .func = x.func,
+                .arity = x.arity,
+            } }),
+            .define_class => |x| try self.emitDefineClass(mem, &site, insn, x),
+            .define_module => |x| try self.emitDefineModule(mem, &site, insn, x),
+            .makeblock => |x| try self.append(mem, insn, .{ .make_block = .{
+                .dst = site.write(insn),
+                .self = try site.read(x.self),
+                .cref = try site.read(x.cref),
+                .blk = try site.read(x.block),
+                .arity = x.arity,
+                .func = x.func,
+            } }),
+            .checkblock => |x| try self.append(mem, insn, .{ .check_block = .{
+                .dst = site.write(insn),
+                .src = try site.read(x.block),
+            } }),
+            .blockself => |x| try self.append(mem, insn, .{ .block_self = .{
+                .dst = site.write(insn),
+                .src = try site.read(x.block),
+            } }),
+            .invokeblock => |x| try self.emitInvokeBlock(mem, insn, x),
+            .invokebuiltin => |x| try self.emitInvokeBuiltin(mem, insn, x),
+            .call => |x| try self.emitCall(mem, insn, x),
+
+            .get_ep => |x| try self.append(mem, insn, .{ .get_ep = .{
+                .dst = site.write(insn),
+                .depth = x.depth,
+            } }),
+            .getlocal => |x| try self.append(mem, insn, .{ .getlocal = .{
+                .dst = site.write(insn),
+                .ep = try site.read(x.ep),
+                .offset = x.offset,
+            } }),
+            .setlocal => |x| try self.append(mem, insn, .{ .setlocal = .{
+                .ep = try site.read(x.ep),
+                .offset = x.offset,
+                .src = try site.read(x.value),
+            } }),
+
+            .leave => |x| {
+                // The reload, if there is one, lands before the teardown and
+                // so reads the slot while the frame still owns it.
+                const src = try site.read(x.in);
+                try self.append(mem, insn, .{ .frame_teardown = self.frame });
+                try self.append(mem, insn, .{ .leave = .{ .src = src } });
+            },
+
+            // Terminators: copies for a single-successor edge go here,
+            // immediately before the branch. Targets are block names
+            // until the fixup below, except where a stub intercepts.
+            .jump => |x| {
+                if (tail[b.name]) |copies| try self.emitParallel(mem, copies);
+                try self.append(mem, insn, .{ .jump = .{
+                    .target = self.stubOrBlock(b.name, x.target.name),
+                } });
+            },
+            .cond => |x| try self.append(mem, insn, .{ .brif = .{
+                .cond = try site.read(x.condition),
+                .truthy = self.stubOrBlock(b.name, x.truthy.name),
+                .falsy = self.stubOrBlock(b.name, x.falsy.name),
+            } }),
+        }
+        try site.flush();
+    }
+
+    fn emitParallel(self: *LirAssembler, mem: std.mem.Allocator, moves: []const Move) !void {
+        if (moves.len == 0) return;
+
+        var parallel: std.ArrayList(HomeCopy) = .empty;
+        defer parallel.deinit(self.arena);
+        for (moves) |m| {
+            try parallel.append(self.arena, .{ .source = m.src, .destination = m.dst });
+        }
+
+        const spare: Home = .{ .reg = parcopy_spare };
+        for (try parcopy.sequentializeRegister(Home, self.arena, parallel.items, spare)) |c| {
+            try self.emitMove(mem, c.source, c.destination);
+        }
+    }
+
+    /// A stub id if this edge was split, otherwise the successor's block name.
+    fn stubOrBlock(self: *LirAssembler, from: u64, to: u64) Target {
+        for (self.stubs) |stub| {
+            if (stub.from == from and stub.to == to) return stub.id;
+        }
+        return @intCast(to);
+    }
+
+    fn emitInvokeBuiltin(
+        out: *LirAssembler,
+        mem: std.mem.Allocator,
+        insn: *Insn,
+        ib: @FieldType(ir.Instruction, "invokebuiltin"),
+    ) !void {
+        const pos = insn.resolve().id;
+
+        const argc = ib.params.items.len; // no implicit receiver
+        if (argc > max_args) return error.TooManyArguments;
+
+        const saved = try survivors(out.arena, out.layout.intervals, pos);
+        try emitPushRun(mem, out, saved);
+
+        var parallel: std.ArrayList(Move) = .empty;
+        defer parallel.deinit(out.arena);
+        var op: Op = .{};
+        for (ib.params.items, 0..) |param, i| {
+            try passArg(out.arena, &parallel, &op, out.layout, param, arg(@intCast(i)));
+        }
+        try out.emitParallel(mem, parallel.items);
+
+        op.setWrite(ret, insn);
+        try out.appendOp(mem, op, .{ .invoke_builtin = .{
+            .index = ib.index,
+            .argc = @intCast(argc),
+        } });
+
+        try emitResultTail(mem, out, insn, saved);
+    }
+
+    fn emitMove(out: *LirAssembler, mem: std.mem.Allocator, src: Home, dst: Home) !void {
+        switch (dst) {
+            .reg => |d| switch (src) {
+                .reg => |s| try out.appendMov(mem, .{ .mov = .{ .dst = d, .src = s } }),
+                .slot => |s| try out.appendReload(mem, .{ .load = .{ .dst = d, .slot = s } }),
+                .incoming => |back| try out.appendReload(mem, .{ .load_incoming = .{ .dst = d, .back = back } }),
+            },
+            .slot => |d| switch (src) {
+                .reg => |s| try out.appendSpill(mem, .{ .store = .{ .slot = d, .src = s } }),
+                // Memory to memory has to touch a register on the way, and `reload_a`
+                // is free here for the same reason it is free at an instruction: no
+                // reload outlives the thing that asked for it, and a parallel copy is
+                // never emitted between a reload and its reader.
+                .slot => |s| {
+                    try out.appendReload(mem, .{ .load = .{ .dst = reload_a, .slot = s } });
+                    try out.appendSpill(mem, .{ .store = .{ .slot = d, .src = reload_a } });
+                },
+                .incoming => |back| {
+                    try out.appendReload(mem, .{ .load_incoming = .{ .dst = reload_a, .back = back } });
+                    try out.appendSpill(mem, .{ .store = .{ .slot = d, .src = reload_a } });
+                },
+                },
+            // A parallel copy never targets an incoming slot: overflow parameters are
+            // read-only sources, never destinations.
+            .incoming => unreachable,
+        }
+    }
+
+    fn emitDefineClass(
+        out: *LirAssembler,
+        mem: std.mem.Allocator,
+        site: *Site,
+        insn: *Insn,
+        dc: @FieldType(ir.Instruction, "define_class"),
+    ) !void {
+        const pos = insn.resolve().id;
+
+        // Reloads before the push run, not after: the run saves allocatable registers
+        // only, so nothing it pushes can be a scratch, and nothing between the loads
+        // and the instruction touches one. All three operands can be spilled at once,
+        // which is what fixes the size of `reload_regs`.
+        const cbase = try site.read(dc.cbase);
+        const cref = try site.read(dc.cref);
+        const super = try site.read(dc.superclass);
+
+        const saved = try survivors(out.arena, out.layout.intervals, pos);
+        try emitPushRun(mem, out, saved);
+
+        try out.append(mem, insn, .{ .define_class = .{
+            .cbase = cbase,
+            .cref = cref,
+            .super = super,
+            .name = dc.name,
+            .func = dc.func,
+        } });
+
+        // Not `site.write`: the result arrives in `ret` after the body returns rather
+        // than being written by the instruction, so `emitResultTail` owns getting it
+        // home and `site.flush` must find nothing pending.
+        try emitResultTail(mem, out, insn, saved);
+    }
+
+    fn emitDefineModule(
+        out: *LirAssembler,
+        mem: std.mem.Allocator,
+        site: *Site,
+        insn: *Insn,
+        dc: @FieldType(ir.Instruction, "define_module"),
+    ) !void {
+        const pos = insn.resolve().id;
+
+        const cbase = try site.read(dc.cbase);
+        const cref = try site.read(dc.cref);
+
+        const saved = try survivors(out.arena, out.layout.intervals, pos);
+        try emitPushRun(mem, out, saved);
+
+        try out.append(mem, insn, .{ .define_module = .{
+            .cbase = cbase,
+            .cref = cref,
+            .name = dc.name,
+            .func = dc.func,
+        } });
+
+        try emitResultTail(mem, out, insn, saved);
+    }
+
+    fn emitInvokeBlock(
+        out: *LirAssembler,
+        mem: std.mem.Allocator,
+        insn: *Insn,
+        ib: @FieldType(ir.Instruction, "invokeblock"),
+    ) !void {
+        const pos = insn.resolve().id;
+
+        const argc = ib.params.items.len + 1; // +1 for the self slot
+        if (argc > max_args) return error.TooManyArguments;
+
+        const saved = try survivors(out.arena, out.layout.intervals, pos);
+        try emitPushRun(mem, out, saved);
+
+        var parallel: std.ArrayList(Move) = .empty;
+        defer parallel.deinit(out.arena);
+        var op: Op = .{};
+        try passArg(out.arena, &parallel, &op, out.layout, ib.self, arg(0));
+        for (ib.params.items, 0..) |param, i| {
+            try passArg(out.arena, &parallel, &op, out.layout, param, arg(@intCast(i + 1)));
+        }
+        try passArg(out.arena, &parallel, &op, out.layout, ib.block, blk_transfer);
+        try out.emitParallel(mem, parallel.items);
+
+        op.setWrite(ret, insn);
+        try out.appendOp(mem, op, .{ .invoke_block = .{ .argc = @intCast(argc) } });
+
+        try emitResultTail(mem, out, insn, saved);
+    }
+
+    fn emitCall(
+        out: *LirAssembler,
+        mem: std.mem.Allocator,
+        insn: *Insn,
+        call: @FieldType(ir.Instruction, "call"),
+    ) !void {
+        const pos = insn.resolve().id;
+
+        const argc = call.params.items.len + 1; // +1 for the receiver
+
+        const saved = try survivors(out.arena, out.layout.intervals, pos);
+        try emitPushRun(mem, out, saved);
+
+        // Arguments past the register window spill to the stack, pushed after the
+        // survivors so they land just below the callee's `fp` (see `load_incoming`).
+        // Param `i` takes argument register `arg(i + 1)`, so it overflows once
+        // `i + 1 >= max_args`. Pushed in index order, the last one ends up topmost —
+        // the `back == 1` slot the callee reads first. Emitted before the argument
+        // parcopy so a value still sitting in an argument register is read intact.
+        const reg_params = @min(call.params.items.len, max_args - 1);
+        for (call.params.items[reg_params..]) |param| {
+            switch (out.layout.homeOf(param)) {
+                .reg => |r| try out.append(mem, param, .{ .push_arg = .{ .src = r } }),
+                .slot => |s| {
+                    try out.appendReload(mem, .{ .load = .{ .dst = reload_a, .slot = s } });
+                    try out.append(mem, param, .{ .push_arg = .{ .src = reload_a } });
+                },
+                .incoming => |back| {
+                    try out.appendReload(mem, .{ .load_incoming = .{ .dst = reload_a, .back = back } });
+                    try out.append(mem, param, .{ .push_arg = .{ .src = reload_a } });
+                },
+            }
+        }
+
+        // Read every operand's home *before* emitting any copy: they are all sources
+        // of one parallel copy, so an argument still in an argument register reads as
+        // its original home. A spilled one needs no scratch — `emitParallel` loads it
+        // straight into the argument register it is wanted in, which is why a call can
+        // have more spilled operands than there are reload registers.
+        var parallel: std.ArrayList(Move) = .empty;
+        defer parallel.deinit(out.arena);
+        var op: Op = .{};
+        try passArg(out.arena, &parallel, &op, out.layout, call.recv, arg(0));
+        for (call.params.items[0..reg_params], 0..) |param, i| {
+            try passArg(out.arena, &parallel, &op, out.layout, param, arg(@intCast(i + 1)));
+        }
+        // The block rides the same parallel copy into its staging register: its
+        // allocated register may be an `arg(..)` the copies above overwrite, and
+        // one copy with all the sources read up front is what makes that safe.
+        if (call.block) |blk| {
+            try passArg(out.arena, &parallel, &op, out.layout, blk, blk_transfer);
+        }
+        try out.emitParallel(mem, parallel.items);
+
+        op.setWrite(ret, insn);
+        try out.appendOp(mem, op, .{ .call = .{
+            .name = call.name,
+            .argc = @intCast(argc),
+            .has_block = call.block != null,
+        } });
+
+        // Caller-cleanup: drop the overflow arguments now that the call has returned
+        const overflow = call.params.items.len - reg_params;
+        if (overflow > 0) try out.append(mem, null, .{ .drop_args = .{ .count = @intCast(overflow) } });
+
+        try emitResultTail(mem, out, insn, saved);
+    }
+
+    fn passArg(
+        arena: std.mem.Allocator,
+        list: *std.ArrayList(Move),
+        op: *Op,
+        layout: Layout,
+        value: *Insn,
+        reg: Reg,
+    ) !void {
+        try appendMove(arena, list, layout.homeOf(value), .{ .reg = reg });
+        op.addRead(reg, value);
     }
 };
 
@@ -339,8 +991,11 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval, sp
 
     const arena = func.arena.allocator();
 
-    var out: std.ArrayList(LirInsn) = .empty;
-    errdefer out.deinit(mem);
+    const layout: Layout = .{
+        .intervals = intervals,
+        .env_base = func.env_size,
+        .argc = func.arity.argc(),
+    };
 
     // Target ids 0..blocks.len-1 are HIR blocks — `simplify` renumbered
     // names to match RPO index. Ids past that are critical-edge stubs.
@@ -348,7 +1003,6 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval, sp
     defer positions.deinit(mem);
     try positions.appendNTimes(mem, unresolved, func.blocks.len);
 
-    const layout: Layout = .{ .intervals = intervals, .env_base = func.env_size, .argc = func.arity.argc() };
     const frame: Frame = .{
         .slots = std.math.cast(Slot, @as(u64, func.env_size) + spill_slots) orelse
             return error.FrameTooLarge,
@@ -357,31 +1011,21 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval, sp
         .preserved = &.{},
     };
 
-    // Placement is decided before emitting anything, because the critical
-    // case has to redirect a terminator that gets emitted mid-walk.
     const tail = try mem.alloc(?[]Move, func.blocks.len);
     defer mem.free(tail);
     @memset(tail, null);
-    // Unreachable as things stand: a successor with one predecessor has
-    // one-argument phis, which are trivial, and trivial phis are already
-    // forwarded to `alias` and skipped below — so the edge has no copies to
-    // place. Kept because the case reappears the moment something else
-    // introduces a phi that removal doesn't reach, and silently mishandling
-    // it would be worse than carrying three lines.
+
     const head = try mem.alloc(?[]Move, func.blocks.len);
     defer mem.free(head);
     @memset(head, null);
 
     try verifyParamPrologue(func);
 
-    const Stub = struct { from: u64, to: u64, id: Target, copies: []Move };
     var stubs: std.ArrayList(Stub) = .empty;
     defer stubs.deinit(mem);
 
+    // Loop over all blocks, figure out where copies go on each edge.
     for (func.blocks) |s| {
-        // `simplify` renumbers names to RPO index, so a name past the end
-        // means the caller skipped it and `positions` would be indexed out
-        // of range below.
         if (s.name >= func.blocks.len) return error.BlockNamesNotNormalized;
 
         var phis = s.phiIter();
@@ -404,207 +1048,46 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval, sp
         }
     }
 
+    // Everything the assembler needs is now settled, which is the point it can be
+    // built at all.
+    var out = LirAssembler.init(layout, frame, arena, stubs.items);
+    defer out.deinit(mem);
+
     // Where each block ended, so a protected block's pc range is known once the
     // walk is done. Its start is `positions.items[b.name]`.
     const ends = try mem.alloc(usize, func.blocks.len);
     defer mem.free(ends);
 
     for (func.blocks) |b| {
-        positions.items[b.name] = @intCast(out.items.len);
+        positions.items[b.name] = @intCast(out.currentPosition());
 
         if (b.entry) {
-            try out.append(mem, .{ .frame_setup = frame });
+            try out.append(mem, null, .{ .frame_setup = frame });
             // Copy entry (register) parameters in to their assign regs.
-            try emitParallel(mem, arena, &out, try entryCopies(arena, layout, b));
+            try out.emitParallel(mem, try entryCopies(arena, layout, b));
         }
-        if (head[b.name]) |copies| try emitParallel(mem, arena, &out, copies);
+
+        // Emit any copies for incoming edges
+        if (head[b.name]) |copies| try out.emitParallel(mem, copies);
 
         var it = b.instructionIter(.{});
         while (it.next()) |insn| {
             if (insn.alias != null) continue;
-            // Fresh per instruction: a reload is live for exactly the instruction
-            // that asked for it, and nothing between two instructions preserves a
-            // scratch register.
-            var site: Site = .{ .mem = mem, .out = &out, .layout = layout };
-            switch (insn.data) {
-                // Both are deconstructed into parallel copies rather than
-                // instructions: phis into the edge copies placed above,
-                // parameters into the entry copies.
-                .phi, .getparam => {},
 
-                .aset => |x| try out.append(mem, .{ .aset = .{
-                    .recv = try site.read(x.recv),
-                    .key = try site.read(x.key),
-                    .value = try site.read(x.value),
-                } }),
-                .loadi => |x| try out.append(mem, .{ .load_const = .{
-                    .dst = site.write(insn),
-                    .val = try fixnum(x.val),
-                } }),
-                .loadfloat => |x| try out.append(mem, .{ .load_const = .{
-                    .dst = site.write(insn),
-                    .val = try flonum(x.val),
-                } }),
-                .loadnil => try out.append(mem, .{ .load_const = .{
-                    .dst = site.write(insn),
-                    .val = .qnil,
-                } }),
-                .loadcref => try out.append(mem, .{ .load_cref = .{
-                    .dst = site.write(insn),
-                } }),
-                .loadblock => try out.append(mem, .{ .load_block = .{
-                    .dst = site.write(insn),
-                } }),
-                .new_hash => |x| try out.append(mem, .{ .new_hash = .{
-                    .dst = site.write(insn),
-                    .size = try site.read(x.size),
-                } }),
-                .new_array => |x| try out.append(mem, .{ .new_array = .{
-                    .dst = site.write(insn),
-                    .size = try site.read(x.size),
-                } }),
-                .getexception => try out.append(mem, .{ .get_exception = .{
-                    .dst = site.write(insn),
-                } }),
-                .loadtrue => try out.append(mem, .{ .load_const = .{
-                    .dst = site.write(insn),
-                    .val = .qtrue,
-                } }),
-                .loadfalse => try out.append(mem, .{ .load_const = .{
-                    .dst = site.write(insn),
-                    .val = .qfalse,
-                } }),
-                .loadstr => |x| try out.append(mem, .{ .new_string = .{
-                    .dst = site.write(insn),
-                    .val = x.val,
-                } }),
-                .loadsym => |x| try out.append(mem, .{ .load_symbol = .{
-                    .dst = site.write(insn),
-                    .name = x.name,
-                } }),
-                .get_constant => |x| try out.append(mem, .{ .get_constant = .{
-                    .dst = site.write(insn),
-                    .cref = try site.read(x.cref),
-                    .name = x.name,
-                } }),
-                .set_constant => |x| try out.append(mem, .{ .set_constant = .{
-                    .cref = try site.read(x.cref),
-                    .name = x.name,
-                    .src = try site.read(x.value),
-                } }),
-                .get_cbase => |x| try out.append(mem, .{ .get_cbase = .{
-                    .dst = site.write(insn),
-                    .cref = try site.read(x.cref),
-                } }),
-                .get_global => |x| try out.append(mem, .{ .get_global = .{
-                    .dst = site.write(insn),
-                    .name = x.name,
-                } }),
-                .set_global => |x| try out.append(mem, .{ .set_global = .{
-                    .src = try site.read(x.value),
-                    .name = x.name,
-                } }),
-                .tst => |x| try out.append(mem, .{ .tst = .{
-                    .dst = site.write(insn),
-                    .src = try site.read(x.in),
-                } }),
-                .define_method => |x| try out.append(mem, .{ .define_method = .{
-                    .cref = try site.read(x.cref),
-                    .name = x.name,
-                    .func = x.func,
-                    .arity = x.arity,
-                } }),
-                .definesmethod => |x| try out.append(mem, .{ .definesmethod = .{
-                    .recv = try site.read(x.recv),
-                    .cref = try site.read(x.cref),
-                    .name = x.name,
-                    .func = x.func,
-                    .arity = x.arity,
-                } }),
-                .define_class => |x| try emitDefineClass(mem, arena, &out, &site, insn, x),
-                .define_module => |x| try emitDefineModule(mem, arena, &out, &site, insn, x),
-                .makeblock => |x| try out.append(mem, .{ .make_block = .{
-                    .dst = site.write(insn),
-                    .self = try site.read(x.self),
-                    .cref = try site.read(x.cref),
-                    .blk = try site.read(x.block),
-                    .arity = x.arity,
-                    .func = x.func,
-                } }),
-                .checkblock => |x| try out.append(mem, .{ .check_block = .{
-                    .dst = site.write(insn),
-                    .src = try site.read(x.block),
-                } }),
-                .blockself => |x| try out.append(mem, .{ .block_self = .{
-                    .dst = site.write(insn),
-                    .src = try site.read(x.block),
-                } }),
-                .invokeblock => |x| try emitInvokeBlock(mem, arena, &out, layout, insn, x),
-                .invokebuiltin => |x| try emitInvokeBuiltin(mem, arena, &out, layout, insn, x),
-                .call => |x| try emitCall(mem, arena, &out, layout, insn, x),
-
-                .get_ep => |x| try out.append(mem, .{ .get_ep = .{
-                    .dst = site.write(insn),
-                    .depth = x.depth,
-                } }),
-                .getlocal => |x| try out.append(mem, .{ .getlocal = .{
-                    .dst = site.write(insn),
-                    .ep = try site.read(x.ep),
-                    .offset = x.offset,
-                } }),
-                .setlocal => |x| try out.append(mem, .{ .setlocal = .{
-                    .ep = try site.read(x.ep),
-                    .offset = x.offset,
-                    .src = try site.read(x.value),
-                } }),
-
-                .leave => |x| {
-                    // The reload, if there is one, lands before the teardown and
-                    // so reads the slot while the frame still owns it.
-                    const src = try site.read(x.in);
-                    try out.append(mem, .{ .frame_teardown = frame });
-                    try out.append(mem, .{ .leave = .{ .src = src } });
-                },
-
-                // Terminators: copies for a single-successor edge go here,
-                // immediately before the branch. Targets are block names
-                // until the fixup below, except where a stub intercepts.
-                .jump => |x| {
-                    if (tail[b.name]) |copies| try emitParallel(mem, arena, &out, copies);
-                    try out.append(mem, .{ .jump = .{
-                        .target = stubOrBlock(stubs.items, b.name, x.target.name),
-                    } });
-                },
-                .cond => |x| try out.append(mem, .{ .brif = .{
-                    .cond = try site.read(x.condition),
-                    .truthy = stubOrBlock(stubs.items, b.name, x.truthy.name),
-                    .falsy = stubOrBlock(stubs.items, b.name, x.falsy.name),
-                } }),
-            }
-            try site.flush();
+            try out.pushInsn(mem, insn, b, tail);
         }
 
-        ends[b.name] = out.items.len;
+        ends[b.name] = out.currentPosition();
     }
 
     // Stubs last, so nothing falls into them.
     for (stubs.items) |stub| {
-        positions.items[stub.id] = @intCast(out.items.len);
-        try emitParallel(mem, arena, &out, stub.copies);
-        try out.append(mem, .{ .jump = .{ .target = @intCast(stub.to) } });
+        positions.items[stub.id] = @intCast(out.currentPosition());
+        try out.emitParallel(mem, stub.copies);
+        try out.append(mem, null, .{ .jump = .{ .target = @intCast(stub.to) } });
     }
 
-    // Rewrite every target from a block/stub id to an instruction position.
-    for (out.items) |*insn| {
-        switch (insn.*) {
-            .jump => |*x| x.target = positions.items[x.target],
-            .brif => |*x| {
-                x.truthy = positions.items[x.truthy];
-                x.falsy = positions.items[x.falsy];
-            },
-            else => {},
-        }
-    }
+    out.rewriteStubs(&positions);
 
     // One row per run of consecutive blocks sharing a handler. Blocks are
     // emitted in `func.blocks` order, so a run is contiguous in pc.
@@ -631,18 +1114,11 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval, sp
         });
     }
 
-    const insns = try out.toOwnedSlice(mem);
+    const insns = try out.insns.toOwnedSlice(mem);
     errdefer mem.free(insns);
     try verify(insns);
+    if (check) try checkAllocation(mem, func, out.layout, frame, insns, out.symbols.items, catches.items);
     return .{ .insns = insns, .catches = catches.items };
-}
-
-/// A stub id if this edge was split, otherwise the successor's block name.
-fn stubOrBlock(stubs: anytype, from: u64, to: u64) Target {
-    for (stubs) |stub| {
-        if (stub.from == from and stub.to == to) return stub.id;
-    }
-    return @intCast(to);
 }
 
 /// One move of a parallel copy, with endpoints that may be registers or slots.
@@ -658,56 +1134,6 @@ const Move = struct {
 };
 
 const HomeCopy = parcopy.RegisterCopy(Home);
-
-fn emitParallel(
-    mem: std.mem.Allocator,
-    arena: std.mem.Allocator,
-    out: *std.ArrayList(LirInsn),
-    moves: []const Move,
-) !void {
-    if (moves.len == 0) return;
-
-    var parallel: std.ArrayList(HomeCopy) = .empty;
-    defer parallel.deinit(arena);
-    for (moves) |m| {
-        try parallel.append(arena, .{ .source = m.src, .destination = m.dst });
-    }
-
-    const spare: Home = .{ .reg = parcopy_spare };
-    for (try parcopy.sequentializeRegister(Home, arena, parallel.items, spare)) |c| {
-        try emitMove(mem, out, c.source, c.destination);
-    }
-}
-
-/// One already-sequentialized move, as whichever of the four instructions its two
-/// endpoints call for.
-fn emitMove(mem: std.mem.Allocator, out: *std.ArrayList(LirInsn), src: Home, dst: Home) !void {
-    switch (dst) {
-        .reg => |d| switch (src) {
-            .reg => |s| try out.append(mem, .{ .mov = .{ .dst = d, .src = s } }),
-            .slot => |s| try out.append(mem, .{ .load = .{ .dst = d, .slot = s } }),
-            .incoming => |back| try out.append(mem, .{ .load_incoming = .{ .dst = d, .back = back } }),
-        },
-        .slot => |d| switch (src) {
-            .reg => |s| try out.append(mem, .{ .store = .{ .slot = d, .src = s } }),
-            // Memory to memory has to touch a register on the way, and `reload_a`
-            // is free here for the same reason it is free at an instruction: no
-            // reload outlives the thing that asked for it, and a parallel copy is
-            // never emitted between a reload and its reader.
-            .slot => |s| {
-                try out.append(mem, .{ .load = .{ .dst = reload_a, .slot = s } });
-                try out.append(mem, .{ .store = .{ .slot = d, .src = reload_a } });
-            },
-            .incoming => |back| {
-                try out.append(mem, .{ .load_incoming = .{ .dst = reload_a, .back = back } });
-                try out.append(mem, .{ .store = .{ .slot = d, .src = reload_a } });
-            },
-        },
-        // A parallel copy never targets an incoming slot: overflow parameters are
-        // read-only sources, never destinations.
-        .incoming => unreachable,
-    }
-}
 
 /// The parallel copy implied by `s`'s phis on the edge from predecessor `pi`, with
 /// identity moves dropped. Empty when every move was an identity, which is what
@@ -777,256 +1203,59 @@ fn entryCopies(arena: std.mem.Allocator, layout: Layout, entry: *BasicBlock) ![]
     return parallel.toOwnedSlice(arena);
 }
 
-/// The call sequence: save what spans the call, move the receiver and arguments
-/// into the argument registers, call, then get the result out (`emitResultTail`).
-fn emitInvokeBuiltin(
-    mem: std.mem.Allocator,
-    arena: std.mem.Allocator,
-    out: *std.ArrayList(LirInsn),
-    layout: Layout,
-    insn: *Insn,
-    ib: @FieldType(ir.Instruction, "invokebuiltin"),
-) !void {
-    const pos = insn.resolve().id;
-
-    const argc = ib.params.items.len; // no implicit receiver
-    if (argc > max_args) return error.TooManyArguments;
-
-    const saved = try survivors(arena, layout.intervals, pos);
-    try emitPushRun(mem, out, saved);
-
-    var parallel: std.ArrayList(Move) = .empty;
-    defer parallel.deinit(arena);
-    for (ib.params.items, 0..) |param, i| {
-        try appendMove(arena, &parallel, layout.homeOf(param), .{ .reg = arg(@intCast(i)) });
-    }
-    try emitParallel(mem, arena, out, parallel.items);
-
-    try out.append(mem, .{ .invoke_builtin = .{
-        .index = ib.index,
-        .argc = @intCast(argc),
-    } });
-
-    try emitResultTail(mem, out, layout, insn, saved);
-}
-
-fn emitCall(
-    mem: std.mem.Allocator,
-    arena: std.mem.Allocator,
-    out: *std.ArrayList(LirInsn),
-    layout: Layout,
-    insn: *Insn,
-    call: @FieldType(ir.Instruction, "call"),
-) !void {
-    const pos = insn.resolve().id;
-
-    const argc = call.params.items.len + 1; // +1 for the receiver
-
-    const saved = try survivors(arena, layout.intervals, pos);
-    try emitPushRun(mem, out, saved);
-
-    // Arguments past the register window spill to the stack, pushed after the
-    // survivors so they land just below the callee's `fp` (see `load_incoming`).
-    // Param `i` takes argument register `arg(i + 1)`, so it overflows once
-    // `i + 1 >= max_args`. Pushed in index order, the last one ends up topmost —
-    // the `back == 1` slot the callee reads first. Emitted before the argument
-    // parcopy so a value still sitting in an argument register is read intact.
-    const reg_params = @min(call.params.items.len, max_args - 1);
-    for (call.params.items[reg_params..]) |param| {
-        switch (layout.homeOf(param)) {
-            .reg => |r| try out.append(mem, .{ .push_arg = .{ .src = r } }),
-            .slot => |s| {
-                try out.append(mem, .{ .load = .{ .dst = reload_a, .slot = s } });
-                try out.append(mem, .{ .push_arg = .{ .src = reload_a } });
-            },
-            .incoming => |back| {
-                try out.append(mem, .{ .load_incoming = .{ .dst = reload_a, .back = back } });
-                try out.append(mem, .{ .push_arg = .{ .src = reload_a } });
-            },
-        }
-    }
-
-    // Read every operand's home *before* emitting any copy: they are all sources
-    // of one parallel copy, so an argument still in an argument register reads as
-    // its original home. A spilled one needs no scratch — `emitParallel` loads it
-    // straight into the argument register it is wanted in, which is why a call can
-    // have more spilled operands than there are reload registers.
-    var parallel: std.ArrayList(Move) = .empty;
-    defer parallel.deinit(arena);
-    try appendMove(arena, &parallel, layout.homeOf(call.recv), .{ .reg = arg(0) });
-    for (call.params.items[0..reg_params], 0..) |param, i| {
-        try appendMove(arena, &parallel, layout.homeOf(param), .{ .reg = arg(@intCast(i + 1)) });
-    }
-    // The block rides the same parallel copy into its staging register: its
-    // allocated register may be an `arg(..)` the copies above overwrite, and
-    // one copy with all the sources read up front is what makes that safe.
-    if (call.block) |blk| {
-        try appendMove(arena, &parallel, layout.homeOf(blk), .{ .reg = blk_transfer });
-    }
-    try emitParallel(mem, arena, out, parallel.items);
-
-    try out.append(mem, .{ .call = .{
-        .name = call.name,
-        .argc = @intCast(argc),
-        .has_block = call.block != null,
-    } });
-
-    // Caller-cleanup: drop the overflow arguments now that the call has returned
-    const overflow = call.params.items.len - reg_params;
-    if (overflow > 0) try out.append(mem, .{ .drop_args = .{ .count = @intCast(overflow) } });
-
-    try emitResultTail(mem, out, layout, insn, saved);
-}
-
-/// Append a move unless it is a no-op. `parcopy` rejects a copy from a register to
-/// itself, and a slot-to-slot no-op would emit a pointless load/store pair.
 fn appendMove(arena: std.mem.Allocator, list: *std.ArrayList(Move), src: Home, dst: Home) !void {
     const move: Move = .{ .src = src, .dst = dst };
     if (!move.isIdentity()) try list.append(arena, move);
 }
 
-fn emitDefineModule(
-    mem: std.mem.Allocator,
-    arena: std.mem.Allocator,
-    out: *std.ArrayList(LirInsn),
-    site: *Site,
-    insn: *Insn,
-    dc: @FieldType(ir.Instruction, "define_module"),
-) !void {
-    const pos = insn.resolve().id;
-
-    const cbase = try site.read(dc.cbase);
-    const cref = try site.read(dc.cref);
-
-    const saved = try survivors(arena, site.layout.intervals, pos);
-    try emitPushRun(mem, out, saved);
-
-    try out.append(mem, .{ .define_module = .{
-        .cbase = cbase,
-        .cref = cref,
-        .name = dc.name,
-        .func = dc.func,
-    } });
-
-    try emitResultTail(mem, out, site.layout, insn, saved);
-}
-
-/// The class body is entered like a callee, so the site is bracketed like a call
-/// site: survivors saved before, result rescued from `ret` after.
-fn emitDefineClass(
-    mem: std.mem.Allocator,
-    arena: std.mem.Allocator,
-    out: *std.ArrayList(LirInsn),
-    site: *Site,
-    insn: *Insn,
-    dc: @FieldType(ir.Instruction, "define_class"),
-) !void {
-    const pos = insn.resolve().id;
-
-    // Reloads before the push run, not after: the run saves allocatable registers
-    // only, so nothing it pushes can be a scratch, and nothing between the loads
-    // and the instruction touches one. All three operands can be spilled at once,
-    // which is what fixes the size of `reload_regs`.
-    const cbase = try site.read(dc.cbase);
-    const cref = try site.read(dc.cref);
-    const super = try site.read(dc.superclass);
-
-    const saved = try survivors(arena, site.layout.intervals, pos);
-    try emitPushRun(mem, out, saved);
-
-    try out.append(mem, .{ .define_class = .{
-        .cbase = cbase,
-        .cref = cref,
-        .super = super,
-        .name = dc.name,
-        .func = dc.func,
-    } });
-
-    // Not `site.write`: the result arrives in `ret` after the body returns rather
-    // than being written by the instruction, so `emitResultTail` owns getting it
-    // home and `site.flush` must find nothing pending.
-    try emitResultTail(mem, out, site.layout, insn, saved);
-}
-
-fn emitInvokeBlock(
-    mem: std.mem.Allocator,
-    arena: std.mem.Allocator,
-    out: *std.ArrayList(LirInsn),
-    layout: Layout,
-    insn: *Insn,
-    ib: @FieldType(ir.Instruction, "invokeblock"),
-) !void {
-    const pos = insn.resolve().id;
-
-    const argc = ib.params.items.len + 1; // +1 for the self slot
-    if (argc > max_args) return error.TooManyArguments;
-
-    const saved = try survivors(arena, layout.intervals, pos);
-    try emitPushRun(mem, out, saved);
-
-    var parallel: std.ArrayList(Move) = .empty;
-    defer parallel.deinit(arena);
-    try appendMove(arena, &parallel, layout.homeOf(ib.self), .{ .reg = arg(0) });
-    for (ib.params.items, 0..) |param, i| {
-        try appendMove(arena, &parallel, layout.homeOf(param), .{ .reg = arg(@intCast(i + 1)) });
-    }
-    try appendMove(arena, &parallel, layout.homeOf(ib.block), .{ .reg = blk_transfer });
-    try emitParallel(mem, arena, out, parallel.items);
-
-    try out.append(mem, .{ .invoke_block = .{ .argc = @intCast(argc) } });
-
-    try emitResultTail(mem, out, layout, insn, saved);
-}
-
 /// Restore the survivors and move the result out of `ret`.
 fn emitResultTail(
     mem: std.mem.Allocator,
-    out: *std.ArrayList(LirInsn),
-    layout: Layout,
+    out: *LirAssembler,
     insn: *Insn,
     saved: []const Reg,
 ) !void {
     const pos = insn.resolve().id;
 
-    if (!resultLive(layout.intervals, pos)) {
+    if (!resultLive(out.layout.intervals, pos)) {
         // Nothing reads the result, so there is nothing to rescue from `ret`
         // before the pops overwrite it.
         try emitPopRun(mem, out, saved);
         return;
     }
 
-    switch (layout.homeOf(insn)) {
+    switch (out.layout.homeOf(insn)) {
         .reg => |dst| {
             if (saved.len == 0) {
-                if (dst != ret) try out.append(mem, .{ .mov = .{ .dst = dst, .src = ret } });
+                if (dst != ret) try out.appendMov(mem, .{ .mov = .{ .dst = dst, .src = ret } });
                 return;
             }
-            try out.append(mem, .{ .mov = .{ .dst = ret_scratch, .src = ret } });
+            try out.appendMov(mem, .{ .mov = .{ .dst = ret_scratch, .src = ret } });
             try emitPopRun(mem, out, saved);
-            try out.append(mem, .{ .mov = .{ .dst = dst, .src = ret_scratch } });
+            try out.appendMov(mem, .{ .mov = .{ .dst = dst, .src = ret_scratch } });
         },
         // A spilled result needs no `ret_scratch` and no ordering care: the store
         // goes before the pops, and a pop run writes registers only, so nothing it
         // does can disturb a value already in memory.
         .slot => |slot| {
-            try out.append(mem, .{ .store = .{ .slot = slot, .src = ret } });
+            try out.appendSpill(mem, .{ .store = .{ .slot = slot, .src = ret } });
             try emitPopRun(mem, out, saved);
         },
         .incoming => unreachable,
     }
 }
 
-fn emitPushRun(mem: std.mem.Allocator, out: *std.ArrayList(LirInsn), regs: []const Reg) !void {
+fn emitPushRun(mem: std.mem.Allocator, out: *LirAssembler, regs: []const Reg) !void {
     var i: usize = 0;
     while (i < regs.len) : (i += 2) {
         const a = regs[i];
         // The duplicate, for an odd tail.
         const b = if (i + 1 < regs.len) regs[i + 1] else a;
-        try out.append(mem, .{ .push2 = .{ .a = a, .b = b } });
+        try out.appendSpill(mem, .{ .push2 = .{ .a = a, .b = b } });
     }
 }
 
-fn emitPopRun(mem: std.mem.Allocator, out: *std.ArrayList(LirInsn), regs: []const Reg) !void {
+fn emitPopRun(mem: std.mem.Allocator, out: *LirAssembler, regs: []const Reg) !void {
     if (regs.len == 0) return;
     // Start at the last pair. `(len - 1) / 2 * 2` is the index of its first element,
     // which for an odd length is the tail that got duplicated.
@@ -1035,7 +1264,7 @@ fn emitPopRun(mem: std.mem.Allocator, out: *std.ArrayList(LirInsn), regs: []cons
         const a = regs[i];
         const b = if (i + 1 < regs.len) regs[i + 1] else a;
         // Reversed: `b` was pushed last, so it comes off first.
-        try out.append(mem, .{ .pop2 = .{ .a = b, .b = a } });
+        try out.appendReload(mem, .{ .pop2 = .{ .a = b, .b = a } });
         if (i == 0) break;
         i -= 2;
     }
@@ -1178,6 +1407,479 @@ fn verify(insns: []const LirInsn) !void {
     // detection, coarser location.
     if (depth != 0) return error.PushWithoutPop;
     if (arg_depth != 0) return error.PushWithoutPop;
+}
+
+const Congruence = struct {
+    classes: UnionFind(ir.InstructionId),
+
+    fn of(mem: std.mem.Allocator, func: *Function, count: usize) !Congruence {
+        var classes = try UnionFind(ir.InstructionId).init(mem, count);
+
+        for (func.blocks) |b| {
+            var phis = b.phiIter();
+            while (phis.next()) |phi| {
+                // A trivial phi is already forwarded to what it aliases, so uniting
+                // it would drag a dead id into the class.
+                if (phi.alias != null) continue;
+                // The frontend nil-seeds every declared local, so a live phi
+                // always merges something.
+                std.debug.assert(phi.data.phi.params.items.len > 0);
+                const id = phi.resolve().id;
+                // The phi second, so the class is named after it rather than after an argument.
+                for (phi.data.phi.params.items) |param| classes.unite(param.resolve().id, id);
+            }
+        }
+        classes.flatten();
+
+        return .{ .classes = classes };
+    }
+
+    /// Get the representative instruction id for `id`.
+    pub fn classOf(self: *const Congruence, id: ir.InstructionId) ir.InstructionId {
+        return self.classes.classOf(id);
+    }
+};
+
+const Checker = struct {
+    const BlockId = u32;
+
+    const no_block: BlockId = std.math.maxInt(u32);
+
+    /// A location's symbolic contents.
+    ///
+    /// This is a lattice where unknown is the top (we don't know the value),
+    /// the middle is a vreg, and the bottom is "conflicted", which means we
+    /// saw conflicting vregs as values.
+    const Sym = enum(ir.InstructionId) {
+        conflicted = std.math.maxInt(ir.InstructionId),
+        unknown = std.math.maxInt(ir.InstructionId) - 1,
+        _,
+
+        fn of(id: ir.InstructionId) Sym {
+            std.debug.assert(id < @backingInt(Sym.unknown));
+            return @fromBackingInt(@intCast(id));
+        }
+
+        /// Commutative and associative, with `unknown` the identity and `conflicted`
+        /// absorbing: the three properties that make the merge below reach a fixpoint
+        /// no matter what order the blocks are walked in.
+        fn meet(a: Sym, b: Sym) Sym {
+            if (a == .unknown) return b;
+            if (b == .unknown) return a;
+            return if (a == b) a else .conflicted;
+        }
+
+        fn label(self: Sym, buf: []u8) []const u8 {
+            return switch (self) {
+                .unknown => "nothing",
+                .conflicted => "two different values",
+                else => std.fmt.bufPrint(buf, "v{d}", .{@backingInt(self)}) catch "v?",
+            };
+        }
+    };
+
+    insns: []const LirInsn,
+    symbols: []const SymbolicIr,
+    catches: []const CatchEntry,
+    congruence: Congruence,
+
+    /// Start pc of each block in ascending order, with `insns.len` as a sentinel
+    /// so block `b` runs from `starts[b]` to `starts[b + 1]`.
+    starts: []const u32,
+
+    /// LUT of block index. Key is PC, `no_block` for a pc that doesn't start one.
+    block_of: []const BlockId,
+
+    /// `blocks * width`: the state on entry to each block. One state is the whole
+    /// register file followed by one symbol per frame slot.
+    states: []Sym,
+
+    width: usize, // number of regs + stack slots used
+
+    /// Whether a block has ever been queued, so a first visit that establishes
+    /// nothing still gets walked. Doubles as reachability once `solve` is done.
+    queued: []bool,
+
+    /// Whether reads are being checked. Off while the fixpoint is still moving.
+    checking: bool = false,
+
+    /// Whether a failed check prints who to blame. Off only in the tests that hand
+    /// the checker a stream built to fail, where the log line is the expected
+    /// result and the test runner counts a logged error as a failure.
+    blame: bool = true,
+
+    /// Incoming argument slots below `fp`, by `back - 1`. The entry seeding is the
+    /// only thing that writes them — a parallel copy never targets one — so they
+    /// are not part of the per-block state.
+    incoming: []Sym,
+
+    fn init(
+        mem: std.mem.Allocator,
+        insns: []const LirInsn,
+        symbols: []const SymbolicIr,
+        catches: []const CatchEntry,
+        congruence: Congruence,
+        slots: Slot,
+        argc: u16,
+    ) !Checker {
+        std.debug.assert(insns.len == symbols.len);
+        std.debug.assert(insns.len > 0);
+
+        // Leaders: pc 0, every branch target, and whatever follows a terminator.
+        // `verify` has already bounded every target, so these indexes are in range.
+        const leader = try mem.alloc(bool, insns.len);
+        @memset(leader, false);
+        leader[0] = true;
+        for (insns, 0..) |insn, pc| {
+            const next = pc + 1;
+            switch (insn) {
+                .jump => |x| {
+                    leader[x.target] = true;
+                    if (next < insns.len) leader[next] = true;
+                },
+                .brif => |x| {
+                    leader[x.truthy] = true;
+                    leader[x.falsy] = true;
+                    if (next < insns.len) leader[next] = true;
+                },
+                .leave => if (next < insns.len) {
+                    leader[next] = true;
+                },
+                else => {},
+            }
+        }
+        // A landing pad is reached by no branch, so nothing above marks it.
+        for (catches) |c| leader[c.handler_pc] = true;
+
+        var starts: std.ArrayList(u32) = .empty;
+        const block_of = try mem.alloc(u32, insns.len);
+        for (leader, 0..) |is_leader, pc| {
+            block_of[pc] = no_block;
+            if (!is_leader) continue;
+            block_of[pc] = @intCast(starts.items.len);
+            try starts.append(mem, @intCast(pc));
+        }
+        try starts.append(mem, @intCast(insns.len));
+
+        const width = total_regs + @as(usize, slots);
+        const blocks = starts.items.len - 1;
+        const self: Checker = .{
+            .insns = insns,
+            .symbols = symbols,
+            .catches = catches,
+            .congruence = congruence,
+            .starts = starts.items,
+            .block_of = block_of,
+            .states = try mem.alloc(Sym, blocks * width),
+            .width = width,
+            .queued = try mem.alloc(bool, blocks),
+            .incoming = try mem.alloc(Sym, argc),
+        };
+        @memset(self.states, .unknown);
+        @memset(self.queued, false);
+        @memset(self.incoming, .unknown);
+        return self;
+    }
+
+    /// On entry, argument `i` is in `arg(i)` and the overflow arguments are in the
+    /// incoming slots — the homes `entryCopies` reads from. Without this every
+    /// parameter reads as unestablished and nothing downstream can be checked.
+    fn seedParams(self: *Checker, func: *Function, layout: Layout) void {
+        var it = func.head.instructionIter(.{});
+        while (it.next()) |insn| {
+            if (insn.alias != null) continue;
+            // Parameters are only meaningful while they are still contiguous
+            // with entry, the same window `entryCopies` reads.
+            const param = switch (insn.data) {
+                .getparam => |x| x,
+                // Nothing branches to the entry block, so nothing merges into it
+                // either: a live phi here is a frontend bug, not a run to skip.
+                // Nothing branches to the entry block, so nothing merges into
+                // it and a phi cannot be here.
+                .phi => unreachable,
+                else => break,
+            };
+            const value = self.sym(insn.resolve().id);
+
+            // deal with calling convention here.  Params point at their
+            // index, but it's up to us to split them in to regs vs
+            // "passed in via stack values"
+            if (param.index < max_args) {
+                regsOf(self.stateOf(0))[arg(@intCast(param.index))] = value;
+            } else {
+                // `back = argc - index`, the offset `homeOf` gives it.
+                self.incoming[layout.argc - param.index - 1] = value;
+            }
+        }
+    }
+
+    fn stateOf(self: *const Checker, b: BlockId) []Sym {
+        return self.states[b * self.width ..][0..self.width];
+    }
+
+    fn regsOf(state: []Sym) []Sym {
+        return state[0..total_regs];
+    }
+
+    fn slotsOf(state: []Sym) []Sym {
+        return state[total_regs..];
+    }
+
+    fn sym(self: *const Checker, id: ir.InstructionId) Sym {
+        return Sym.of(self.congruence.classOf(id));
+    }
+
+    /// The handler protecting the block starting at `pc`, if any. Rows are built
+    /// out of whole blocks, so the start pc decides for the whole block.
+    fn handlerOf(self: *const Checker, pc: u32) ?u32 {
+        for (self.catches) |c| {
+            if (pc >= c.start_pc and pc < c.end_pc) return c.handler_pc;
+        }
+        return null;
+    }
+
+    fn read(self: *const Checker, pc: u32, operand: Operand, regs: []const Sym) !void {
+        if (!self.checking) return;
+
+        const want = self.sym(operand.orig);
+        const got = regs[operand.reg];
+        if (got == want) return;
+
+        // An error set carries no payload, and where and what is the whole value
+        // of this over the crash it is meant to precede.
+        var rbuf: [32]u8 = undefined;
+        var wbuf: [32]u8 = undefined;
+        var gbuf: [32]u8 = undefined;
+        if (self.blame) std.log.err(
+            "regalloc check: pc {d} ({s}) reads {s}, which should hold {s} but holds {s}",
+            .{
+                pc,
+                @tagName(self.insns[pc]),
+                regLabel(operand.reg, &rbuf),
+                want.label(&wbuf),
+                got.label(&gbuf),
+            },
+        );
+        return switch (got) {
+            .unknown => error.ReadUnestablished,
+            .conflicted => error.ReadConflicted,
+            else => error.ReadWrongValue,
+        };
+    }
+
+    /// `writeReg`'s names, for a log line rather than a dump.
+    fn regLabel(reg: Reg, buf: []u8) []const u8 {
+        var w = std.Io.Writer.fixed(buf);
+        writeReg(reg, &w) catch return "r?";
+        return w.buffered();
+    }
+
+    fn step(self: *const Checker,
+        mem: std.mem.Allocator,
+        pc: u32,
+        state: []Sym,
+        stack: *std.ArrayList(Sym)
+    ) !void {
+        const insn = self.insns[pc];
+        const regs = regsOf(state);
+        const slots = slotsOf(state);
+
+        switch (self.symbols[pc]) {
+            .move => {
+                const x = insn.mov;
+                regs[x.dst] = regs[x.src];
+            },
+            .spill => switch (insn) {
+                .store => |x| slots[x.slot] = regs[x.src],
+                // `a` first, so `b` ends up on top — `pop2` mirrors it.
+                .push2 => |x| {
+                    try stack.append(mem, regs[x.a]);
+                    try stack.append(mem, regs[x.b]);
+                },
+                else => unreachable,
+            },
+            .reload => switch (insn) {
+                .load => |x| regs[x.dst] = slots[x.slot],
+                .load_incoming => |x| regs[x.dst] = self.incoming[x.back - 1],
+                .pop2 => |x| {
+                    if (stack.items.len < 2) return error.PopWithoutPush;
+                    regs[x.a] = stack.pop().?;
+                    regs[x.b] = stack.pop().?;
+                },
+                else => unreachable,
+            },
+            .op => |op| {
+                // Every read before any write: an instruction whose result lands
+                // in one of its own operand registers still read the operand.
+                for (op.readList()) |operand| try self.read(pc, operand, regs);
+
+                switch (insn) {
+                    .push_arg => |x| try stack.append(mem, regs[x.src]),
+                    .drop_args => |x| {
+                        if (stack.items.len < x.count) return error.DropWithoutPush;
+                        stack.items.len -= x.count;
+                    },
+                    // Everything that re-enters the interpreter destroys all regs
+                    .call,
+                    .invoke_block,
+                    .invoke_builtin,
+                    .define_class,
+                    .define_module,
+                    => @memset(regs, .unknown),
+                    else => {},
+                }
+
+                if (op.write) |w| regs[w.reg] = self.sym(w.orig);
+            },
+        }
+    }
+
+    /// Merge `state` into the entry state of the block starting at `pc`, and queue
+    /// that block if anything moved.
+    fn propagate(
+        self: *Checker,
+        mem: std.mem.Allocator,
+        pc: u32,
+        state: []const Sym,
+        work: *std.ArrayList(u32),
+    ) !void {
+        const b = self.block_of[pc];
+        if (b == no_block) return error.TargetNotBlockStart;
+
+        var moved = !self.queued[b];
+        for (self.stateOf(b), state) |*dst, src| {
+            const merged = Sym.meet(dst.*, src);
+            if (merged != dst.*) {
+                dst.* = merged;
+                moved = true;
+            }
+        }
+        if (!moved) return;
+        self.queued[b] = true;
+        try work.append(mem, b);
+    }
+
+    /// Per-walk buffers, so walking a block allocates nothing of its own.
+    const Scratch = struct {
+        cur: []Sym,
+        /// The running meet over a protected block: an exception can fire at any
+        /// instruction in the range, so the handler gets a contribution from every
+        /// instruction point rather than only from the block's exit. A location the
+        /// block writes twice reaches the handler as `conflicted`, which is the
+        /// truth — an unwind from between the two writes leaves the first value.
+        raised: []Sym,
+        stack: std.ArrayList(Sym) = .empty,
+    };
+
+    /// Walk one block from its entry state. With `work`, this is a fixpoint
+    /// iteration and the exit state is merged into the successors; without it, the
+    /// entry states are already final and this is the pass that assigns blame.
+    fn walk(
+        self: *Checker,
+        mem: std.mem.Allocator,
+        b: u32,
+        s: *Scratch,
+        work: ?*std.ArrayList(u32),
+    ) !void {
+        @memcpy(s.cur, self.stateOf(b));
+        @memset(s.raised, .unknown);
+        s.stack.clearRetainingCapacity();
+
+        const start = self.starts[b];
+        const end = self.starts[b + 1];
+        const handler = self.handlerOf(start);
+
+        for (start..end) |pc| {
+            if (handler != null) {
+                for (s.raised, s.cur) |*dst, src| dst.* = Sym.meet(dst.*, src);
+            }
+            try self.step(mem, @intCast(pc), s.cur, &s.stack);
+        }
+
+        // A survivor run and its restores, and an overflow-argument run and its
+        // drop, are emitted together inside one instruction's lowering, so anything
+        // still on the stack means a run escaped the block it was emitted in and
+        // everything above it is being read at the wrong depth.
+        if (s.stack.items.len != 0) return error.StackSpansBlocks;
+
+        const w = work orelse return;
+
+        if (handler) |pad| {
+            // An unwind restores no registers, which costs no precision here:
+            // `verifyHandlerLiveIn` has already established that everything a
+            // landing pad reads is in a slot.
+            @memset(regsOf(s.raised), .unknown);
+            try self.propagate(mem, pad, s.raised, w);
+        }
+
+        switch (self.insns[end - 1]) {
+            .jump => |x| try self.propagate(mem, x.target, s.cur, w),
+            .brif => |x| {
+                try self.propagate(mem, x.truthy, s.cur, w);
+                try self.propagate(mem, x.falsy, s.cur, w);
+            },
+            .leave => {},
+            // Every block ends in a terminator today, so this is the shape a
+            // fall-through would take rather than one that happens.
+            else => if (end < self.insns.len) try self.propagate(mem, end, s.cur, w),
+        }
+    }
+
+    /// walk a block, merge its exit state into each successor, re-queue whatever moved
+    fn solve(self: *Checker, mem: std.mem.Allocator, s: *Scratch) !void {
+        var work: std.ArrayList(BlockId) = .empty;
+        try work.append(mem, 0);
+        self.queued[0] = true;
+
+        while (work.pop()) |b| try self.walk(mem, b, s, &work);
+    }
+
+    fn run(self: *Checker, mem: std.mem.Allocator) !void {
+        var s: Scratch = .{
+            .cur = try mem.alloc(Sym, self.width),
+            .raised = try mem.alloc(Sym, self.width),
+        };
+        try self.solve(mem, &s);
+
+        // Entry states are final now, so the same bad read is reported the same way
+        // whatever order the worklist happened to take through the CFG. Checking
+        // during the fixpoint would blame whichever predecessor arrived first.
+        self.checking = true;
+        for (0..self.starts.len - 1) |b| {
+            // `queued` was set the first time a block was reached, so a block that
+            // never got queued is unreachable and its entry state is meaningless.
+            if (self.queued[b]) try self.walk(mem, @intCast(b), &s, null);
+        }
+    }
+};
+
+/// Check the allocator's answer against what the lowering said it was doing.
+fn checkAllocation(
+    mem: std.mem.Allocator,
+    func: *Function,
+    layout: Layout,
+    frame: Frame,
+    insns: []const LirInsn,
+    symbols: []const SymbolicIr,
+    catches: []const CatchEntry,
+) !void {
+    if (insns.len == 0) return;
+
+    var scratch = std.heap.ArenaAllocator.init(mem);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+
+    var ck = try Checker.init(
+        a,
+        insns,
+        symbols,
+        catches,
+        try Congruence.of(a, func, layout.intervals.len),
+        frame.slots,
+        layout.argc,
+    );
+    ck.seedParams(func, layout);
+    return ck.run(a);
 }
 
 /// Compile `func` and every function nested in it, and write the result as text.
@@ -1853,71 +2555,99 @@ test "compile saves exactly the registers a call site would destroy" {
     try std.testing.expectEqual(1, runs);
 }
 
-test "compile mirrors a push run with reversed pairs and reversed operands" {
+/// Every operand of a run of `push2`s in the order they reach the stack, or of a
+/// run of `pop2`s in the order they leave it. Including the duplicated tail of an
+/// odd run, because reproducing that duplication is part of what the restore has
+/// to get right.
+fn runOrder(mem: std.mem.Allocator, insns: []const LirInsn, start: usize) ![]Reg {
+    var regs: std.ArrayList(Reg) = .empty;
+    errdefer regs.deinit(mem);
+
+    const want = @as(std.meta.Tag(LirInsn), insns[start]);
+    var i = start;
+    while (i < insns.len and @as(std.meta.Tag(LirInsn), insns[i]) == want) : (i += 1) {
+        switch (insns[i]) {
+            .push2 => |x| {
+                try regs.append(mem, x.a);
+                try regs.append(mem, x.b);
+            },
+            .pop2 => |x| {
+                try regs.append(mem, x.a);
+                try regs.append(mem, x.b);
+            },
+            else => unreachable,
+        }
+    }
+    return regs.toOwnedSlice(mem);
+}
+
+test "compile mirrors every push run with reversed pairs and reversed operands" {
     const allocator = std.testing.allocator;
 
-    // Against the emission helpers directly, and asserting the whole sequence
-    // rather than a property of it. There are two independent reversals here — the
-    // chunk order and each chunk's operands — so getting one right while getting
-    // the other wrong is the likely mistake, and only an exact sequence tells those
-    // two failures apart.
-    const cases = [_]struct {
-        regs: []const Reg,
-        push: []const LirInsn,
-        pop: []const LirInsn,
-    }{
-        .{
-            .regs = &.{ 0, 1, 3, 4 },
-            .push = &.{
-                .{ .push2 = .{ .a = 0, .b = 1 } },
-                .{ .push2 = .{ .a = 3, .b = 4 } },
-            },
-            .pop = &.{
-                .{ .pop2 = .{ .a = 4, .b = 3 } },
-                .{ .pop2 = .{ .a = 1, .b = 0 } },
-            },
-        },
-        // Odd, which is where the off-by-one lives. The tail duplicates its
-        // register, and because both its operands are the same the operand reversal
-        // leaves it looking untouched — the chunk reversal still has to move it.
-        .{
-            .regs = &.{ 0, 1, 2 },
-            .push = &.{
-                .{ .push2 = .{ .a = 0, .b = 1 } },
-                .{ .push2 = .{ .a = 2, .b = 2 } },
-            },
-            .pop = &.{
-                .{ .pop2 = .{ .a = 2, .b = 2 } },
-                .{ .pop2 = .{ .a = 1, .b = 0 } },
-            },
-        },
-        // A single survivor is still a pair. There is no lone push in the
-        // instruction set, which is the property that keeps the stack depth even.
-        .{
-            .regs = &.{5},
-            .push = &.{.{ .push2 = .{ .a = 5, .b = 5 } }},
-            .pop = &.{.{ .pop2 = .{ .a = 5, .b = 5 } }},
-        },
+    // Over real compiles rather than hand-written register lists: the runs come out
+    // of `survivors`, so this covers the lengths the allocator actually produces
+    // and not the ones I would have thought to write down. Two fixtures for the
+    // two parities — at `puts 3` in the second, `self`, `x` and `y` all span the
+    // call, and an odd run is where the off-by-one lives.
+    const sources = [_][]const u8{
+        \\ x = 1
+        \\ puts 2
+        \\ puts x
+        ,
+        \\ x = 1
+        \\ y = 2
+        \\ puts 3
+        \\ puts x + y
     };
 
-    for (cases) |c| {
-        var out: std.ArrayList(LirInsn) = .empty;
-        defer out.deinit(allocator);
+    var seen_even = false;
+    var seen_odd = false;
 
-        try emitPushRun(allocator, &out, c.regs);
-        try std.testing.expectEqualSlices(LirInsn, c.push, out.items);
+    for (sources) |src| {
+        const cfg = try function_mod.compileScope(allocator, src);
+        defer cfg.deinit();
 
-        const pop_start = out.items.len;
-        try emitPopRun(allocator, &out, c.regs);
-        try std.testing.expectEqualSlices(LirInsn, c.pop, out.items[pop_start..]);
+        const insns = (try compile(allocator, cfg)).insns;
+        defer allocator.free(insns);
 
-        // Then the same sequence through `verify`, which knows nothing about what
-        // the pairs were supposed to be and only checks LIFO. Two checks that can
-        // fail independently: the slices above could be wrong in the same way I
-        // wrote them, but the shadow stack would still see an unbalanced run.
-        try out.append(allocator, .{ .leave = .{ .src = 0 } });
-        try verify(out.items);
+        for (insns, 0..) |insn, i| {
+            if (insn != .push2) continue;
+            if (i > 0 and insns[i - 1] == .push2) continue; // mid-run
+
+            const pushed = try runOrder(allocator, insns, i);
+            defer allocator.free(pushed);
+
+            const popped = try runOrder(allocator, insns, try indexOf(insns[i..], .pop2) + i);
+            defer allocator.free(popped);
+
+            // The one property, stated on the instruction text rather than
+            // simulated: what comes off is what went on, backwards. Both reversals
+            // — the chunk order and each chunk's operands — have to be right for
+            // this to hold, and getting one without the other is the likely
+            // mistake.
+            std.mem.reverse(Reg, popped);
+            try std.testing.expectEqualSlices(Reg, pushed, popped);
+
+            // The survivor count, which is `pushed` minus any duplicated tail.
+            const saved = try pushRunRegs(allocator, insns, i);
+            defer allocator.free(saved);
+
+            if (saved.len % 2 == 0) {
+                seen_even = true;
+                try std.testing.expectEqual(saved.len, pushed.len);
+            } else {
+                seen_odd = true;
+                // A lone register is still a pair: there is no single push in the
+                // instruction set, which is what keeps the stack depth even.
+                try std.testing.expectEqual(saved.len + 1, pushed.len);
+                try std.testing.expectEqual(pushed[pushed.len - 1], pushed[pushed.len - 2]);
+            }
+        }
     }
+
+    // Or one of the two branches above never ran and its half of this is vacuous.
+    try std.testing.expect(seen_even);
+    try std.testing.expect(seen_odd);
 }
 
 test "survivors excludes a spilled value, which a call cannot disturb" {
@@ -2436,14 +3166,15 @@ test "Site hands out one scratch per distinct spilled operand and runs out loudl
     intervals[4].spill_slot = null;
     intervals[4].assigned = 5;
 
-    var out: std.ArrayList(LirInsn) = .empty;
+    var out = LirAssembler.init(
+        .{ .intervals = &intervals, .env_base = 10, .argc = 0 },
+        .{ .slots = 15, .preserved = &.{} },
+        allocator,
+        &.{},
+    );
     defer out.deinit(allocator);
 
-    var site: Site = .{
-        .mem = allocator,
-        .out = &out,
-        .layout = .{ .intervals = &intervals, .env_base = 10, .argc = 0 },
-    };
+    var site: Site = .{ .mem = allocator, .out = &out };
 
     try std.testing.expectEqual(reload_a, try site.read(&insns[0]));
     try std.testing.expectEqual(reload_b, try site.read(&insns[1]));
@@ -2459,7 +3190,7 @@ test "Site hands out one scratch per distinct spilled operand and runs out loudl
         .{ .load = .{ .dst = reload_a, .slot = 10 } },
         .{ .load = .{ .dst = reload_b, .slot = 11 } },
         .{ .load = .{ .dst = reload_c, .slot = 12 } },
-    }, out.items);
+    }, out.insns.items);
 }
 
 test "a parallel copy that swaps a register with a slot goes through the spare" {
@@ -2606,4 +3337,232 @@ test "a value a landing pad reads is spilled even with registers to spare" {
     }
     try std.testing.expect(stored_before > 0);
     try std.testing.expect(loaded_in_pad > 0);
+}
+
+/// Compile `func` and everything it contains, which is what puts the checker over
+/// a block body and an inner method rather than only over `main`.
+fn compileAll(mem: std.mem.Allocator, func: *Function, regs: usize, seen: *std.ArrayList(LirInsn)) !void {
+    const compiled = try compileWithRegs(mem, func, regs);
+    defer mem.free(compiled.insns);
+    try seen.appendSlice(mem, compiled.insns);
+    for (func.children) |child| try compileAll(mem, child, regs, seen);
+}
+
+test "the checker covers overflow arguments, blocks and handler edges" {
+    const allocator = std.testing.allocator;
+
+    // The two paths the rest of the suite barely reaches — a call wider than the
+    // argument window, and a protected region — plus a block, so the argument
+    // convention gets checked through all three of its emitters.
+    const cfg = try function_mod.compileScope(allocator,
+        \\ def wide(a, b, c, d, e, f, g, h, i)
+        \\   a + i
+        \\ end
+        \\
+        \\ def twice
+        \\   yield 1
+        \\   yield 2
+        \\ end
+        \\
+        \\ begin
+        \\   x = wide(1, 2, 3, 4, 5, 6, 7, 8, 9)
+        \\   twice { |v| x = x + v }
+        \\   x
+        \\ rescue
+        \\   0
+        \\ end
+    );
+    defer cfg.deinit();
+
+    // Register counts that force spills and reloads on top of all of the above:
+    // the checker has to follow a value through a slot to say anything about it.
+    for ([_]usize{ num_regs, 3, 2 }) |regs| {
+        var seen: std.ArrayList(LirInsn) = .empty;
+        defer seen.deinit(allocator);
+        try compileAll(allocator, cfg, regs, &seen);
+
+        // Or all of the above passes vacuously.
+        var pushed = false;
+        var dropped = false;
+        var blocks = false;
+        var reloaded = false;
+        for (seen.items) |insn| {
+            switch (insn) {
+                .push_arg => pushed = true,
+                .drop_args => dropped = true,
+                .invoke_block => blocks = true,
+                .load, .load_incoming => reloaded = true,
+                else => {},
+            }
+        }
+        try std.testing.expect(pushed);
+        try std.testing.expect(dropped);
+        try std.testing.expect(blocks);
+        try std.testing.expect(reloaded);
+    }
+
+    // And the protected region really is protected, so the handler edge ran.
+    const compiled = try compileWithRegs(allocator, cfg, num_regs);
+    defer allocator.free(compiled.insns);
+    try std.testing.expect(compiled.catches.len > 0);
+}
+
+/// One `op`, built the way an emitter would.
+fn symOp(read_list: []const Operand, write: ?Operand) SymbolicIr {
+    var op: Op = .{ .write = write };
+    for (read_list) |operand| {
+        op.reads[op.read_len] = operand;
+        op.read_len += 1;
+    }
+    return .{ .op = op };
+}
+
+/// Drive the checker over a hand-built stream, the way the `verify` tests drive
+/// `verify`: no allocator to be right or wrong, just the instructions and what
+/// they claim about themselves. `expected` is the error the stream was built to
+/// trip, or null for one that should pass.
+fn expectCheck(
+    insns: []const LirInsn,
+    symbols: []const SymbolicIr,
+    slots: Slot,
+    expected: ?anyerror,
+) !void {
+    const allocator = std.testing.allocator;
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+
+    // No phis, so every value is its own class.
+    const values = 32;
+
+    var ck = try Checker.init(a, insns, symbols, &.{}, .{
+        .classes = try UnionFind(ir.InstructionId).init(a, values),
+    }, slots, 0);
+    if (expected) |e| {
+        ck.blame = false;
+        return std.testing.expectError(e, ck.run(a));
+    }
+    return ck.run(a);
+}
+
+test "the checker follows a value through a move and through a slot" {
+    const insns = [_]LirInsn{
+        .{ .load_const = .{ .dst = 1, .val = .qnil } },
+        .{ .mov = .{ .dst = 3, .src = 1 } },
+        .{ .store = .{ .slot = 0, .src = 3 } },
+        // Whatever was in the registers is gone; the slot is the only copy left.
+        .{ .load_const = .{ .dst = 1, .val = .qtrue } },
+        .{ .load_const = .{ .dst = 3, .val = .qtrue } },
+        .{ .load = .{ .dst = 2, .slot = 0 } },
+        .{ .leave = .{ .src = 2 } },
+    };
+    const symbols = [_]SymbolicIr{
+        symOp(&.{}, .{ .reg = 1, .orig = 7 }),
+        .move,
+        .spill,
+        symOp(&.{}, .{ .reg = 1, .orig = 9 }),
+        symOp(&.{}, .{ .reg = 3, .orig = 9 }),
+        .reload,
+        symOp(&.{.{ .reg = 2, .orig = 7 }}, null),
+    };
+    try expectCheck(&insns, &symbols, 1, null);
+}
+
+test "the checker rejects a read of a register holding the wrong value" {
+    const insns = [_]LirInsn{
+        .{ .load_const = .{ .dst = 1, .val = .qnil } },
+        .{ .load_const = .{ .dst = 2, .val = .qtrue } },
+        // The move the allocator should have made, from the wrong source.
+        .{ .mov = .{ .dst = 3, .src = 2 } },
+        .{ .leave = .{ .src = 3 } },
+    };
+    const symbols = [_]SymbolicIr{
+        symOp(&.{}, .{ .reg = 1, .orig = 7 }),
+        symOp(&.{}, .{ .reg = 2, .orig = 9 }),
+        .move,
+        symOp(&.{.{ .reg = 3, .orig = 7 }}, null),
+    };
+    try expectCheck(&insns, &symbols, 0, error.ReadWrongValue);
+}
+
+test "the checker rejects a read of a register nothing wrote" {
+    const insns = [_]LirInsn{
+        .{ .load_const = .{ .dst = 1, .val = .qnil } },
+        .{ .leave = .{ .src = 3 } },
+    };
+    const symbols = [_]SymbolicIr{
+        symOp(&.{}, .{ .reg = 1, .orig = 7 }),
+        symOp(&.{.{ .reg = 3, .orig = 7 }}, null),
+    };
+    try expectCheck(&insns, &symbols, 0, error.ReadUnestablished);
+}
+
+test "the checker rejects a read of a register two paths disagree about" {
+    const insns = [_]LirInsn{
+        .{ .load_const = .{ .dst = 0, .val = .qtrue } },
+        .{ .brif = .{ .cond = 0, .truthy = 2, .falsy = 4 } },
+        .{ .load_const = .{ .dst = 1, .val = .qnil } },
+        .{ .jump = .{ .target = 6 } },
+        .{ .load_const = .{ .dst = 1, .val = .qtrue } },
+        .{ .jump = .{ .target = 6 } },
+        .{ .leave = .{ .src = 1 } },
+    };
+    const symbols = [_]SymbolicIr{
+        symOp(&.{}, .{ .reg = 0, .orig = 1 }),
+        symOp(&.{.{ .reg = 0, .orig = 1 }}, null),
+        symOp(&.{}, .{ .reg = 1, .orig = 7 }),
+        symOp(&.{}, null),
+        symOp(&.{}, .{ .reg = 1, .orig = 9 }),
+        symOp(&.{}, null),
+        symOp(&.{.{ .reg = 1, .orig = 7 }}, null),
+    };
+    try expectCheck(&insns, &symbols, 0, error.ReadConflicted);
+}
+
+test "the checker rejects a survivor a call site forgot to save" {
+    const saved = [_]LirInsn{
+        .{ .load_const = .{ .dst = 5, .val = .qnil } },
+        .{ .push2 = .{ .a = 5, .b = 5 } },
+        .{ .call = .{ .name = "f", .argc = 1 } },
+        .{ .pop2 = .{ .a = 5, .b = 5 } },
+        .{ .leave = .{ .src = 5 } },
+    };
+    const saved_symbols = [_]SymbolicIr{
+        symOp(&.{}, .{ .reg = 5, .orig = 7 }),
+        .spill,
+        symOp(&.{}, .{ .reg = ret, .orig = 9 }),
+        .reload,
+        symOp(&.{.{ .reg = 5, .orig = 7 }}, null),
+    };
+    try expectCheck(&saved, &saved_symbols, 0, null);
+
+    // The same call site with the run dropped: the call destroys the whole
+    // register file, so `r5` no longer holds what the `leave` reads.
+    const lost = [_]LirInsn{
+        .{ .load_const = .{ .dst = 5, .val = .qnil } },
+        .{ .call = .{ .name = "f", .argc = 1 } },
+        .{ .leave = .{ .src = 5 } },
+    };
+    const lost_symbols = [_]SymbolicIr{
+        symOp(&.{}, .{ .reg = 5, .orig = 7 }),
+        symOp(&.{}, .{ .reg = ret, .orig = 9 }),
+        symOp(&.{.{ .reg = 5, .orig = 7 }}, null),
+    };
+    try expectCheck(&lost, &lost_symbols, 0, error.ReadUnestablished);
+}
+
+test "the checker rejects a survivor run that outlives its block" {
+    const insns = [_]LirInsn{
+        .{ .load_const = .{ .dst = 5, .val = .qnil } },
+        .{ .push2 = .{ .a = 5, .b = 5 } },
+        .{ .jump = .{ .target = 3 } },
+        .{ .leave = .{ .src = 5 } },
+    };
+    const symbols = [_]SymbolicIr{
+        symOp(&.{}, .{ .reg = 5, .orig = 7 }),
+        .spill,
+        symOp(&.{}, null),
+        symOp(&.{.{ .reg = 5, .orig = 7 }}, null),
+    };
+    try expectCheck(&insns, &symbols, 0, error.StackSpansBlocks);
 }
