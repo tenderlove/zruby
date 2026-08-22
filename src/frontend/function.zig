@@ -409,6 +409,13 @@ pub const Function = struct {
         return changed;
     }
 
+    fn assertNoEmptyPhis(blocks: []const *BasicBlock) void {
+        for (blocks) |block| {
+            var phis = block.phiIter();
+            while (phis.next()) |phi| std.debug.assert(phi.data.phi.params.items.len > 0);
+        }
+    }
+
     fn simplify(mem: std.mem.Allocator, head: *BasicBlock, memory_table: *const memory_ssa.Table) ![]const *BasicBlock {
         while (true) {
             const rpo = try reversePostOrder(mem, head);
@@ -421,6 +428,7 @@ pub const Function = struct {
             const changed = try cleanPass(mem, rpo);
             if (!changed and forwarded == 0 and stores_removed == 0) {
                 for (rpo, 0..) |b, i| b.name = i;
+                if (std.debug.runtime_safety) assertNoEmptyPhis(rpo);
                 return rpo;
             } else {
                 mem.free(rpo);
@@ -1638,6 +1646,127 @@ test "trivial phi from same-value branches is aliased away" {
         @as(ir.InstructionName, leave_insn.data.leave.in.data),
     );
     try std.testing.expectEqual(1, leave_insn.data.leave.in.data.getparam.index);
+}
+
+fn countInsns(cfg: *Function) usize {
+    var total: usize = 0;
+    for (cfg.blockList()) |block| {
+        var it = block.instructionIter(.{});
+        while (it.next()) |insn| {
+            if (insn.alias == null) total += 1;
+        }
+    }
+    return total;
+}
+
+fn countInsnsOf(cfg: *Function, name: ir.InstructionName) usize {
+    var total: usize = 0;
+    for (cfg.blockList()) |block| {
+        var it = block.instructionIter(.{});
+        while (it.next()) |insn| {
+            if (insn.alias == null and insn.data == name) total += 1;
+        }
+    }
+    return total;
+}
+
+// `y` is assigned only inside the rescue, and nothing in the body can raise, so
+// cleanup empties the protected block. The read of `y` afterwards still resolves
+// to the nil the scope's entry seeded it with — the frontend used to answer with
+// an argumentless phi that no rewrite could ever fill.
+test "a local assigned only in a rescue reads back as the entry seed" {
+    const allocator = std.testing.allocator;
+
+    const cfg = try compileScope(allocator,
+        \\ begin
+        \\   1
+        \\ rescue
+        \\   y = 5
+        \\ end
+        \\ y
+    );
+    defer cfg.deinit();
+
+    for (cfg.blockList()) |block| {
+        var phis = block.phiIter();
+        try std.testing.expectEqual(@as(?*Insn, null), phis.next());
+    }
+
+    const leave_insn = cfg.blockList()[cfg.blockList().len - 1].finishInsn().?;
+    try std.testing.expectEqual(
+        ir.InstructionName.leave,
+        @as(ir.InstructionName, leave_insn.data),
+    );
+    try std.testing.expectEqual(
+        ir.InstructionName.loadnil,
+        @as(ir.InstructionName, leave_insn.data.leave.in.data),
+    );
+}
+
+// One arm assigns `y` and one does not, so the merge phi survives. Its operand
+// for the arm that skipped the assignment is the entry seed.
+test "an arm that skips an assignment feeds the entry seed into the merge phi" {
+    const allocator = std.testing.allocator;
+
+    const cfg = try compileScope(allocator,
+        \\ y = 5 if false
+        \\ y
+    );
+    defer cfg.deinit();
+
+    // The one surviving phi is phi(iconst 5, nil).
+    var found: usize = 0;
+    for (cfg.blockList()) |block| {
+        var phis = block.phiIter();
+        while (phis.next()) |phi| {
+            found += 1;
+            const params = phi.data.phi.params.items;
+            try std.testing.expectEqual(2, params.len);
+            try std.testing.expectEqual(
+                ir.InstructionName.loadi,
+                @as(ir.InstructionName, params[0].resolve().data),
+            );
+            try std.testing.expectEqual(
+                ir.InstructionName.loadnil,
+                @as(ir.InstructionName, params[1].resolve().data),
+            );
+        }
+    }
+    try std.testing.expectEqual(1, found);
+
+    // The nil is the entry block's seed, not a fresh one, so there is exactly one.
+    try std.testing.expectEqual(1, countInsnsOf(cfg, ir.InstructionName.loadnil));
+}
+
+// Every declared local is seeded with nil at scope entry. A seed nothing reads
+// is a plain unused value, so instruction DCE sweeps it: a method whose locals
+// are all assigned before they are read compiles to the same instructions as
+// the same code written without locals at all.
+test "entry seeds for locals cost nothing once DCE runs" {
+    const allocator = std.testing.allocator;
+
+    const with_locals = try compileScope(allocator,
+        \\ def foo
+        \\   a = 1
+        \\   b = 2
+        \\   c = 3
+        \\   a + b + c
+        \\ end
+    );
+    defer with_locals.deinit();
+
+    const without_locals = try compileScope(allocator,
+        \\ def foo
+        \\   1 + 2 + 3
+        \\ end
+    );
+    defer without_locals.deinit();
+
+    const seeded = (try findInsn(with_locals, ir.InstructionName.define_method)).?.data.define_method.func;
+    const bare = (try findInsn(without_locals, ir.InstructionName.define_method)).?.data.define_method.func;
+
+    try std.testing.expectEqual(0, countInsnsOf(seeded, ir.InstructionName.loadnil));
+    try std.testing.expectEqual(countInsns(bare), countInsns(seeded));
 }
 
 // Direct pass test (Cranelift-style): drive `cleanPass` over a hand-built CFG

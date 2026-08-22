@@ -137,17 +137,14 @@ pub const Compiler = struct {
         }
     }
 
-    /// nil fill locals that haven't been defined yet. Locals with a "use"
-    /// but no defs (for example locals used in a rescue block)
+    /// Spill every local into its env slot, so the pad can reload them after a
+    /// raise. Entry seeding means each one already has an SSA definition.
     fn seedEnv(cc: *Compiler, scope: *Scope) !void {
         _ = cc;
         if (scope.locals.len == 0) return;
         const ep = try scope.pushGetEp(0);
         for (scope.locals, 0..) |lname, i| {
-            const v = if (scope.hasDef(lname))
-                try scope.readVariable(lname, scope.currentBlock())
-            else
-                try scope.pushLoadNil();
+            const v = try scope.readVariable(lname, scope.currentBlock());
             try scope.pushSetLocal(ep, @intCast(i), v);
         }
     }
@@ -700,6 +697,12 @@ pub const Compiler = struct {
         }
 
         try scope.writeVariable("%cref", scope.currentBlock(), try scope.pushLoadCref());
+
+        // Define all locals as nil up front
+        for (scope.locals) |lname| {
+            if (scope.hasDef(lname)) continue;
+            try scope.writeVariable(lname, scope.currentBlock(), try scope.pushLoadNil());
+        }
 
         const last_op = if (node.*.body) |body|
             (try cc.compileNode(scope, @ptrCast(body)))

@@ -223,6 +223,7 @@ pub const Scope = struct {
             const operand = try self.readVariable(name, pred);
             try phi.data.phi.params.append(self.allocator, operand);
         }
+        std.debug.assert(phi.data.phi.params.items.len > 0);
         return try tryRemoveTrivialPhi(phi);
     }
 
@@ -238,6 +239,8 @@ pub const Scope = struct {
         } else if (block.predecessors.items.len == 1) {
             // Common case of 1 predecessor
             val = try self.readVariable(name, block.predecessors.items[0]);
+        } else if (block.predecessors.items.len == 0) {
+            unreachable;
         } else {
             // Break potential cycles with operandless phi
             val = try self.newPhiAtStart(block);
