@@ -7,6 +7,9 @@ const Gc = @import("gc.zig").Gc;
 const Heap = @import("heap.zig").Heap;
 
 const RString = @import("string.zig").RString;
+const RArray = @import("array.zig").RArray;
+const RMethod = @import("method.zig").RMethod;
+const RCRef = @import("method.zig").RCRef;
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const Error = runtime.Error;
@@ -179,12 +182,56 @@ pub const RClass = struct {
         return self.cast(RClass).classpath;
     }
 
+    fn setVisibility(rt: *Runtime, recv: Value, args: []const Value, visi: RMethod.Visibility) Error!Value {
+        if (args.len == 0) {
+            // The class body's cref is the caller's frame cref.
+            const vm = rt.vm orelse return error.NotImplemented;
+            vm.callerCref().cast(RCRef).visibility = visi;
+            return Value.qnil;
+        }
+
+        // `recv` is held: `nameArgToId` interns string arguments, and that allocation
+        // could move the class out from under the by-value copy. The `args` values live
+        // in the caller's register file, which the collector walks, so they need no hold.
+        const scope = rt.heap.scope();
+        defer scope.release();
+        const cls = scope.holdRef(recv);
+
+        for (args) |a| {
+            const id = try rt.nameArgToId(a);
+            const mv = rt.findInstanceMethod(cls.get(), id) orelse
+                return rt.raisef(rt.eNameError, "undefined method '{s}' for class '{s}'", .{ rt.symbols.nameOf(id), cls.get().cast(RClass).class2name() });
+            mv.cast(RMethod).visibility = visi;
+        }
+
+        if (args.len == 1) return args[0];
+
+        const arr = scope.holdRef(try RArray.init(&rt.heap, args.len, rt.cArray));
+        for (args) |a| try arr.get().cast(RArray).push(&rt.heap, a);
+        return arr.get();
+    }
+
+    fn modPrivate(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        return setVisibility(rt, recv, args, .private);
+    }
+
+    fn modPublic(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        return setVisibility(rt, recv, args, .public);
+    }
+
+    fn modProtected(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        return setVisibility(rt, recv, args, .protected);
+    }
+
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineMethod(rt.cClass, "allocate", classAllocate);
         try rt.defineMethod(rt.cClass, "new", classNew);
         try rt.defineMethod(rt.cModule, "include", modInclude);
         try rt.defineMethod(rt.cModule, "===", modEqq);
         try rt.defineMethod(rt.cModule, "name", modName);
+        try rt.defineMethod(rt.cModule, "private", modPrivate);
+        try rt.defineMethod(rt.cModule, "public", modPublic);
+        try rt.defineMethod(rt.cModule, "protected", modProtected);
     }
 };
 

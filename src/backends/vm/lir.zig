@@ -101,7 +101,7 @@ pub const LirInsn = union(enum) {
     /// here names a register. `argc` counts the receiver. When `has_block`, the
     /// block value was staged in `blk_transfer` by the same copies; the callee's
     /// frame push moves it into the frame's block slot.
-    call: struct { name: []const u8, argc: u8, has_block: bool = false },
+    call: struct { name: []const u8, argc: u8, has_block: bool = false, self_call: bool = true },
 
     push2: struct { a: Reg, b: Reg },
     pop2: struct { a: Reg, b: Reg },
@@ -924,6 +924,7 @@ const LirAssembler = struct {
             .name = call.name,
             .argc = @intCast(argc),
             .has_block = call.block != null,
+            .self_call = call.self_call,
         } });
 
         // Caller-cleanup: drop the overflow arguments now that the call has returned

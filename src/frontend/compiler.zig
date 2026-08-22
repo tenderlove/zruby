@@ -434,6 +434,14 @@ pub const Compiler = struct {
         else
             try scope.readVariable("self", scope.currentBlock());
 
+        // A call reaches a private method only when its receiver is `self`: either
+        // implicit (no receiver written) or an explicit `self.foo`. Any other explicit
+        // receiver makes a private target a NoMethodError at dispatch.
+        const is_self_call = if (node.*.receiver) |recv|
+            c.PM_NODE_TYPE(recv) == c.PM_SELF_NODE
+        else
+            true;
+
         var params: std.ArrayList(*Insn) = .empty;
 
         if (node.*.arguments) |argnode| {
@@ -484,7 +492,7 @@ pub const Compiler = struct {
         // Get a pooled string that's owned by the VM
         const name = method_name;
 
-        if (block_op) |b| {
+        const call = if (block_op) |b| blk: {
             // We need to spill locals because the callee could refer to them
             if (literal_block) {
                 // This branch is for code that's like:
@@ -494,14 +502,15 @@ pub const Compiler = struct {
                 try cc.spillLocals(scope);
                 const call = try scope.pushCallWithBlock(recv_op, name, params, b);
                 try cc.reloadLocals(scope);
-                return call;
+                break :blk call;
             } else {
                 // This is for `list.each(&foo)`
-                return try scope.pushCallWithBlock(recv_op, name, params, b);
+                break :blk try scope.pushCallWithBlock(recv_op, name, params, b);
             }
-        } else {
-            return try scope.pushCall(recv_op, name, params);
-        }
+        } else try scope.pushCall(recv_op, name, params);
+
+        call.data.call.self_call = is_self_call;
+        return call;
     }
 
     /// Store each defined local into this frame's env area ahead of a

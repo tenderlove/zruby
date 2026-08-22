@@ -108,6 +108,7 @@ pub const Instruction = union(InstructionName) {
         /// The block the call passes, or null for the ordinary blockless call.
         /// Defaulted so the many block-less construction sites stay untouched.
         block: ?*Insn = null,
+        self_call: bool = true,
     },
 
     define_method: struct {

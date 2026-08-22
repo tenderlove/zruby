@@ -464,9 +464,22 @@ pub const VM = struct {
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.opAt(pc);
                 }
+                // A private method is reachable only through a `self` receiver. Any
+                // other explicit receiver (`self_call == 0`) makes the send an error,
+                // exactly as CRuby reports it at the call site.
+                if (x.self_call == 0 and m.visibility == .private) {
+                    const err = self.rt.raisePrivateMethod(regs[0], v.syms[x.sym]);
+                    try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.opAt(pc);
+                }
 
                 switch (m.kind) {
                     .native => {
+                        // Publish `fp`: no frame is pushed for a native call, so a
+                        // native method that inspects its caller's frame (e.g.
+                        // `private` reading the class body's cref) reads it through
+                        // `self.fp`, which `leave` does not otherwise keep current.
+                        self.fp = fp;
                         const func: NativeFn = @ptrFromInt(m.func);
                         const result = func(self.rt, regs[0], regs[1..x.argc]) catch |err| {
                             try self.intoHandler(err, cursor, entry_sp);
@@ -893,6 +906,14 @@ pub const VM = struct {
             error.InvalidOpcode, error.EmptyISeq => error.NotImplemented,
         };
     }
+
+    /// The cref of the frame that made the currently-running native call — the
+    /// lexical scope `private`/`public`/`protected` mutate when called bare. Valid
+    /// only from inside a native method, where `self.fp` was published by the
+    /// `.call` arm before the call and no frame was pushed on top of the caller's.
+    pub fn callerCref(self: *VM) Value {
+        return method_mod.codeCref(self.stack[self.fp.? + frame_method]);
+    }
 };
 
 /// ```
@@ -1053,7 +1074,9 @@ pub const InvokeBlock = packed struct(u64) { op: Op, argc: u8, _pad: u48 = 0 };
 /// `cache` is reserved and encoded 0 — where a monomorphic inline cache index goes
 /// once dispatch exists. Free to leave room for now, a format change to add later.
 /// `has_block` nonzero means the caller staged a block in `blk_transfer`.
-pub const Call = packed struct(u64) { op: Op, argc: u8, sym: u16, cache: u16 = 0, has_block: u8 = 0, _pad: u8 = 0 };
+// TODO: `sym`, `argc`, `has_block`, and `self_call` are per-call-site metadata that
+// belong on a future call-info object
+pub const Call = packed struct(u64) { op: Op, argc: u8, sym: u16, cache: u16 = 0, has_block: u8 = 0, self_call: u8 = 1 };
 pub const FrameOp = packed struct(u64) { op: Op, _pad0: u8 = 0, slots: u16, _pad: u32 = 0 };
 pub const Jump = packed struct(u64) { op: Op, _pad0: u8 = 0, target: u16, _pad: u32 = 0 };
 pub const Brif = packed struct(u64) { op: Op, cond: u8, truthy: u16, falsy: u16, _pad: u16 = 0 };
@@ -1387,6 +1410,7 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
             .argc = x.argc,
             .sym = try p.symbolIndex(x.name),
             .has_block = @intFromBool(x.has_block),
+            .self_call = @intFromBool(x.self_call),
         }),
         .push2 => |x| @bitCast(Pair{ .op = .push2, .a = try p.reg(x.a), .b = try p.reg(x.b) }),
         .pop2 => |x| @bitCast(Pair{ .op = .pop2, .a = try p.reg(x.a), .b = try p.reg(x.b) }),
@@ -1623,6 +1647,7 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
             .name = try symbolAt(rt, iseq, x.sym),
             .argc = x.argc,
             .has_block = x.has_block != 0,
+            .self_call = x.self_call != 0,
         } },
         .push2 => |x| .{ .push2 = .{ .a = x.a, .b = x.b } },
         .pop2 => |x| .{ .pop2 = .{ .a = x.a, .b = x.b } },

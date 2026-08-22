@@ -671,6 +671,28 @@ pub const Runtime = struct {
         return null;
     }
 
+    /// Look up an *instance* method by name, starting from `class` itself (not its
+    /// metaclass) and walking `super`. This is the table `def` writes into and the one
+    /// `private :foo` re-tags — distinct from `findMethod`, which starts at `classOf`.
+    pub fn findInstanceMethod(self: *Runtime, class: Value, id: SymbolId) ?Value {
+        _ = self;
+        var klass = class;
+        while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
+            const mt = object.resolveIClass(klass).cast(RClass).method_table;
+            if (mt.isHeapObject()) {
+                if (mt.cast(hash.SymbolIdHash).get(id)) |mv| return mv;
+            }
+        }
+        return null;
+    }
+
+    /// A method-name argument to `private`/`public`/`protected`: a Symbol or a String.
+    pub fn nameArgToId(self: *Runtime, v: Value) !SymbolId {
+        if (v.isSymbol()) return v.toSymbolId();
+        if (object.isString(v)) return self.intern(v.cast(RString).slice());
+        return self.raisef(self.eTypeError, "{s} is not a symbol nor a string", .{self.nameOfClassOf(v)});
+    }
+
     /// Is `mod` in the receiver's ancestry?
     pub fn isKindOf(self: *const Runtime, recv: Value, mod: Value) bool {
         var klass = self.classOf(recv);
@@ -773,6 +795,20 @@ pub const Runtime = struct {
             return self.raisef(e, "undefined method '{s}' for module {s}", .{ name, recv.cast(RClass).class2name() });
         }
         return self.raisef(e, "undefined method '{s}' for an instance of {s}", .{ name, self.nameOfClassOf(recv) });
+    }
+
+    /// `NoMethodError` for a private method reached through a non-`self` receiver,
+    /// worded as CRuby words it.
+    pub fn raisePrivateMethod(self: *Runtime, recv: Value, id: SymbolId) Error {
+        const name = self.symbols.nameOf(id);
+        const e = self.eNoMethodError;
+        if (object.isClass(recv)) {
+            return self.raisef(e, "private method '{s}' called for class {s}", .{ name, recv.cast(RClass).class2name() });
+        }
+        if (object.isModule(recv)) {
+            return self.raisef(e, "private method '{s}' called for module {s}", .{ name, recv.cast(RClass).class2name() });
+        }
+        return self.raisef(e, "private method '{s}' called for an instance of {s}", .{ name, self.nameOfClassOf(recv) });
     }
 
     /// `ArgumentError` for a fixed arity. A method whose arity is a range words its own.
