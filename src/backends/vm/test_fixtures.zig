@@ -19,6 +19,7 @@ const std = @import("std");
 const Value = @import("../../value.zig").Value;
 const ArrayBuffer = @import("../../array.zig").ArrayBuffer;
 const RISeq = @import("../../iseq.zig").RISeq;
+const CallInfo = @import("../../iseq.zig").CallInfo;
 const Runtime = @import("../../runtime.zig").Runtime;
 const SymbolId = @import("../../symbol.zig").SymbolId;
 const interpreter = @import("interpreter.zig");
@@ -73,9 +74,9 @@ pub const AllocLoop = struct {
     /// `new_string` operands, indexed by `Str.lit`. Bytes here, `RString`s once `build`
     /// has put them in the heap.
     literals: [2][]const u8,
-    /// `call` names, indexed by `Call.sym`. A separate pool from the literals, so `"<"`
-    /// is symbol 0 rather than string 2.
-    symbols: [2][]const u8,
+    /// `call` targets, indexed by `Call.ci`. Names here, packed `CallInfo`s once `build`
+    /// has interned them. `"<"` is call 0, `"+"` is call 1; both take one argument.
+    calls: [2][]const u8,
 
     pub fn init(iters: i64, filler: []const u8) AllocLoop {
         return .{
@@ -87,14 +88,14 @@ pub const AllocLoop = struct {
                 @bitCast(interpreter.Pair{ .op = .push2, .a = 3, .b = 4 }),
                 @bitCast(interpreter.Mov{ .op = .mov, .dst = 0, .src = 3 }),
                 @bitCast(interpreter.Const{ .op = .load_const, .dst = 1, .k = 1 }),
-                @bitCast(interpreter.Call{ .op = .call, .argc = 2, .sym = 0 }),
+                @bitCast(interpreter.Call{ .op = .call, .ci = 0 }),
                 @bitCast(interpreter.Mov{ .op = .mov, .dst = 2, .src = 0 }),
                 @bitCast(interpreter.Pair{ .op = .pop2, .a = 4, .b = 3 }),
                 @bitCast(interpreter.Brif{ .op = .brif, .cond = 2, .truthy = 11, .falsy = 19 }),
                 @bitCast(interpreter.Pair{ .op = .push2, .a = 3, .b = 4 }),
                 @bitCast(interpreter.Mov{ .op = .mov, .dst = 0, .src = 3 }),
                 @bitCast(interpreter.Const{ .op = .load_const, .dst = 1, .k = 2 }),
-                @bitCast(interpreter.Call{ .op = .call, .argc = 2, .sym = 1 }),
+                @bitCast(interpreter.Call{ .op = .call, .ci = 1 }),
                 @bitCast(interpreter.Mov{ .op = .mov, .dst = 2, .src = 0 }),
                 @bitCast(interpreter.Pair{ .op = .pop2, .a = 4, .b = 3 }),
                 @bitCast(interpreter.Mov{ .op = .mov, .dst = 3, .src = 2 }),
@@ -104,7 +105,7 @@ pub const AllocLoop = struct {
             },
             .consts = .{ Value.fromInt(0), Value.fromInt(iters), Value.fromInt(1) },
             .literals = .{ survivor, filler },
-            .symbols = .{ "<", "+" },
+            .calls = .{ "<", "+" },
         };
     }
 
@@ -127,10 +128,14 @@ pub const AllocLoop = struct {
             lits.get().cast(ArrayBuffer).push(&rt.heap, str);
         }
 
-        // On the Zig stack, so immovable — which is what `RISeq.init` requires of a
-        // memcpy source.
-        var ids: [self.symbols.len]SymbolId = undefined;
-        for (self.symbols, &ids) |name, *slot| slot.* = try rt.intern(name);
+        // Both calls take one argument (argc counts the receiver, so 2), and neither
+        // passes a block or targets `self`, so every flag is its default. Packed into
+        // immediate `Value`s in a rooted buffer, the way `encode` builds this pool.
+        const cis = scope.holdRef(try ArrayBuffer.init(&rt.heap, self.calls.len));
+        for (self.calls) |name| {
+            const info: CallInfo = .{ .name = try rt.intern(name), .argc = 2, .flags = .{} };
+            cis.get().cast(ArrayBuffer).push(&rt.heap, info.toValue());
+        }
 
         return RISeq.init(
             &rt.heap,
@@ -139,8 +144,9 @@ pub const AllocLoop = struct {
             consts.get(),
             lits.get(),
             Value.absent,
-            &ids,
             &.{},
+            &.{},
+            cis.get(),
         );
     }
 };

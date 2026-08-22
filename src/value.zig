@@ -199,6 +199,23 @@ pub const Value = enum(u64) {
         return @enumFromInt(@as(u32, @intCast(self.raw() >> SPECIAL_SHIFT)));
     }
 
+    // packed call info (CRuby's embedded `ci`)
+
+    pub const PACKED_CI_TAG: u64 = 0x2c;
+
+    pub inline fn isPackedCallInfo(self: Value) bool {
+        return self.raw() & SYMBOL_MASK == PACKED_CI_TAG;
+    }
+
+    pub inline fn fromCallInfoBits(bits: u56) Value {
+        return @enumFromInt((@as(u64, bits) << SPECIAL_SHIFT) | PACKED_CI_TAG);
+    }
+
+    pub inline fn toCallInfoBits(self: Value) u56 {
+        std.debug.assert(self.isPackedCallInfo());
+        return @intCast(self.raw() >> SPECIAL_SHIFT);
+    }
+
     // ---- booleans / nil ----
 
     pub inline fn fromBool(b: bool) Value {

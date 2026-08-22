@@ -17,6 +17,32 @@ pub const CatchEntry = packed struct(u64) {
     _pad: u16 = 0,
 };
 
+/// Static, immutable metadata for one call site
+///
+/// This is the decoded view.  We use tagged pointers like CRuby.
+pub const CallInfo = packed struct(u56) {
+    name: SymbolId,
+    argc: u16, // Argument count including the receiver
+    flags: Flags,
+
+    pub const Flags = packed struct(u8) {
+        has_block: bool = false,
+        self_call: bool = false,
+        _pad: u6 = 0,
+    };
+
+    /// As a packed immediate `Value`, for a call site that fits one (all of them, today).
+    pub fn toValue(self: CallInfo) Value {
+        return Value.fromCallInfoBits(@bitCast(self));
+    }
+
+    /// The inverse of `toValue`. Asserts the slot is a packed immediate; the heap-object
+    /// fallback (kwargs) is not built yet, so a non-immediate here is a bug, not a case.
+    pub fn fromValue(v: Value) CallInfo {
+        return @bitCast(v.toCallInfoBits());
+    }
+};
+
 /// A compiled instruction sequence.
 pub const RISeq = struct {
     header: ObjectHeader,
@@ -26,6 +52,7 @@ pub const RISeq = struct {
     literals: Value = Value.absent,
     /// `ArrayBuffer` of child `RISeq` references, or `absent`. Traced.
     children: Value = Value.absent,
+    call_infos: Value = Value.absent,
     name: SymbolId,
     sym_len: u32,
     catch_len: u32,
@@ -40,16 +67,18 @@ pub const RISeq = struct {
         children: Value,
         symbols: []const SymbolId,
         catches: []const CatchEntry,
+        call_infos: Value,
     ) !Value {
         const scope = mem.scope();
         defer scope.release();
         const k = scope.holdRef(consts);
         const l = scope.holdRef(literals);
         const c = scope.holdRef(children);
+        const ci = scope.holdRef(call_infos);
 
         const cell = try mem.allocCell(RISeq.cellSize(words.len, catches.len, symbols.len));
         const obj: *RISeq = @ptrCast(cell.ptr);
-        // The three reference slots default to `absent`, so the cell is traceable
+        // The four reference slots default to `absent`, so the cell is traceable
         // from here on even though the stores below have not happened yet.
         obj.* = .{
             .header = .{ .bits = .{ .layout = .iseq } },
@@ -64,6 +93,7 @@ pub const RISeq = struct {
         mem.writeRef(Value.fromHeapPtr(obj), &obj.consts, k.get());
         mem.writeRef(Value.fromHeapPtr(obj), &obj.literals, l.get());
         mem.writeRef(Value.fromHeapPtr(obj), &obj.children, c.get());
+        mem.writeRef(Value.fromHeapPtr(obj), &obj.call_infos, ci.get());
         return Value.fromHeapPtr(obj);
     }
 
@@ -124,6 +154,10 @@ pub const RISeq = struct {
         return bufferSlice(self.children);
     }
 
+    pub fn callInfoSlice(self: *RISeq) []Value {
+        return bufferSlice(self.call_infos);
+    }
+
     fn bufferSlice(buf: Value) []Value {
         if (!buf.isHeapObject()) return &.{};
         return buf.cast(ArrayBuffer).slice();
@@ -146,10 +180,10 @@ test "an ISeq's three inline regions size independently" {
     };
     const none = Value.absent;
 
-    const small = try RISeq.init(&heap, @enumFromInt(0), words[0..1], none, none, none, syms[0..1], &.{});
-    const more_words = try RISeq.init(&heap, @enumFromInt(0), words[0..4], none, none, none, syms[0..1], &.{});
-    const more_syms = try RISeq.init(&heap, @enumFromInt(0), words[0..1], none, none, none, syms[0..3], &.{});
-    const with_rows = try RISeq.init(&heap, @enumFromInt(0), words[0..1], none, none, none, syms[0..1], rows[0..2]);
+    const small = try RISeq.init(&heap, @enumFromInt(0), words[0..1], none, none, none, syms[0..1], &.{}, none);
+    const more_words = try RISeq.init(&heap, @enumFromInt(0), words[0..4], none, none, none, syms[0..1], &.{}, none);
+    const more_syms = try RISeq.init(&heap, @enumFromInt(0), words[0..1], none, none, none, syms[0..3], &.{}, none);
+    const with_rows = try RISeq.init(&heap, @enumFromInt(0), words[0..1], none, none, none, syms[0..1], rows[0..2], none);
 
     // Every region has to be in `cellSize`, and each has to be multiplied by its own
     // element width. Growing one at a time is what distinguishes that from a formula
@@ -181,4 +215,14 @@ test "an ISeq's three inline regions size independently" {
     // zero-capacity buffers.
     try testing.expectEqual(Value.absent, small.cast(RISeq).consts);
     try testing.expectEqual(0, small.cast(RISeq).constSlice().len);
+    try testing.expectEqual(Value.absent, small.cast(RISeq).call_infos);
+    try testing.expectEqual(0, small.cast(RISeq).callInfoSlice().len);
+}
+
+test "a CallInfo round-trips through its packed immediate Value" {
+    const ci: CallInfo = .{ .name = @enumFromInt(1234), .argc = 3, .flags = .{ .self_call = true } };
+    const v = ci.toValue();
+    // An immediate, so the collector skips it and it costs no cell.
+    try testing.expect(!v.isHeapObject());
+    try testing.expectEqual(ci, CallInfo.fromValue(v));
 }

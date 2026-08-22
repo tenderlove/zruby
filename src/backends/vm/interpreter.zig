@@ -78,6 +78,7 @@ const RException = @import("../../exception.zig").RException;
 const ArrayBuffer = @import("../../array.zig").ArrayBuffer;
 const RISeq = @import("../../iseq.zig").RISeq;
 const CatchEntry = @import("../../iseq.zig").CatchEntry;
+const CallInfo = @import("../../iseq.zig").CallInfo;
 const RMethod = @import("../../method.zig").RMethod;
 const RCRef = @import("../../method.zig").RCRef;
 const RBlock = @import("../../method.zig").RBlock;
@@ -443,32 +444,29 @@ pub const VM = struct {
             },
             .call => {
                 const x: Call = @bitCast(v.words[pc]);
+                const info = CallInfo.fromValue(v.call_infos[x.ci]);
                 // Publish the stack top before transferring control: everything below
                 // this point may allocate, collect, or push a frame of its own, and all
                 // of that reads `self.sp`.
                 self.sp = sp;
 
-                // `v.syms[x.sym]` is a `SymbolId` — a plain integer copy, so unlike the
-                // literal pools it cannot be invalidated by what the callee does.
                 // `findMethod` allocates nothing, so the `RMethod` pointer below is good
                 // until the first allocating step of whichever arm runs.
-                const mv = self.rt.findMethod(regs[0], v.syms[x.sym]) orelse {
-                    const err = self.rt.raiseNoMethod(regs[0], v.syms[x.sym]);
+                const mv = self.rt.findMethod(regs[0], info.name) orelse {
+                    const err = self.rt.raiseNoMethod(regs[0], info.name);
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.opAt(pc);
                 };
                 const m = mv.cast(RMethod);
                 // `argc` counts the receiver; `arity` does not.
-                if (m.arity >= 0 and @as(usize, @intCast(m.arity)) != x.argc - 1) {
-                    const err = self.rt.raiseArity(x.argc - 1, m.arity);
+                if (m.arity >= 0 and @as(usize, @intCast(m.arity)) != info.argc - 1) {
+                    const err = self.rt.raiseArity(info.argc - 1, m.arity);
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.opAt(pc);
                 }
-                // A private method is reachable only through a `self` receiver. Any
-                // other explicit receiver (`self_call == 0`) makes the send an error,
-                // exactly as CRuby reports it at the call site.
-                if (x.self_call == 0 and m.visibility == .private) {
-                    const err = self.rt.raisePrivateMethod(regs[0], v.syms[x.sym]);
+                // A private method is reachable only through a `self` receiver.
+                if (!info.flags.self_call and m.visibility == .private) {
+                    const err = self.rt.raisePrivateMethod(regs[0], info.name);
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.opAt(pc);
                 }
@@ -481,7 +479,7 @@ pub const VM = struct {
                         // `self.fp`, which `leave` does not otherwise keep current.
                         self.fp = fp;
                         const func: NativeFn = @ptrFromInt(m.func);
-                        const result = func(self.rt, regs[0], regs[1..x.argc]) catch |err| {
+                        const result = func(self.rt, regs[0], regs[1..info.argc]) catch |err| {
                             try self.intoHandler(err, cursor, entry_sp);
                             continue :vm v.opAt(pc);
                         };
@@ -521,7 +519,7 @@ pub const VM = struct {
                         self.stack[sp + frame_ret_pc] = Value.fromInt(@intCast(pc + 1));
                         self.stack[sp + frame_method] = mv;
                         self.stack[sp + frame_block] =
-                            if (x.has_block != 0) regs[lir.blk_transfer] else .qnil;
+                            if (info.flags.has_block) regs[lir.blk_transfer] else .qnil;
                         fp = sp;
                         sp += frame_header_len;
                         base = fp + frame_header_len;
@@ -969,6 +967,7 @@ const Views = struct {
     consts: []Value,
     lits: []Value,
     syms: []const SymbolId,
+    call_infos: []const Value,
     /// The sequences this one defines methods from, in `func.children` order.
     children: []Value,
     /// `heap.allocation_count` as of the last `reload`.
@@ -988,6 +987,7 @@ const Views = struct {
         v.consts = iseq.constSlice();
         v.lits = iseq.literalSlice();
         v.syms = iseq.symbolIds();
+        v.call_infos = iseq.callInfoSlice();
         v.children = iseq.childSlice();
         v.allocation_count = v.heap.allocation_count;
     }
@@ -1071,12 +1071,7 @@ pub const DefModule = packed struct(u64) { op: Op, cbase: u8, cref: u8, sym: u16
 pub const DefClass = packed struct(u64) { op: Op, cbase: u8, cref: u8, super: u8, sym: u16, child: u16 };
 pub const MakeBlock = packed struct(u64) { op: Op, dst: u8, self: u8, cref: u8, blk: u8, child: u16, arity: u8 };
 pub const InvokeBlock = packed struct(u64) { op: Op, argc: u8, _pad: u48 = 0 };
-/// `cache` is reserved and encoded 0 — where a monomorphic inline cache index goes
-/// once dispatch exists. Free to leave room for now, a format change to add later.
-/// `has_block` nonzero means the caller staged a block in `blk_transfer`.
-// TODO: `sym`, `argc`, `has_block`, and `self_call` are per-call-site metadata that
-// belong on a future call-info object
-pub const Call = packed struct(u64) { op: Op, argc: u8, sym: u16, cache: u16 = 0, has_block: u8 = 0, self_call: u8 = 1 };
+pub const Call = packed struct(u64) { op: Op, ci: u16, _pad: u40 = 0 };
 pub const FrameOp = packed struct(u64) { op: Op, _pad0: u8 = 0, slots: u16, _pad: u32 = 0 };
 pub const Jump = packed struct(u64) { op: Op, _pad0: u8 = 0, target: u16, _pad: u32 = 0 };
 pub const Brif = packed struct(u64) { op: Op, cond: u8, truthy: u16, falsy: u16, _pad: u16 = 0 };
@@ -1226,6 +1221,8 @@ const Pools = struct {
     literals: std.ArrayList([]const u8) = .empty,
     /// `call` and `define_method` names, interned.
     symbols: std.ArrayList(SymbolId) = .empty,
+    /// One packed `CallInfo` per distinct call site, addressed by a `call`'s `ci` field.
+    call_infos: std.ArrayList(CallInfo) = .empty,
     /// For `define_method`, whose LIR operand is a `*Function` that has to become an
     /// index into the ISeq's children.
     children: []const *Function,
@@ -1234,6 +1231,7 @@ const Pools = struct {
         self.consts.deinit(self.mem);
         self.literals.deinit(self.mem);
         self.symbols.deinit(self.mem);
+        self.call_infos.deinit(self.mem);
     }
 
     /// Append-if-absent, linear. Dedup matters — the swap fixture loads `0` three
@@ -1273,6 +1271,23 @@ const Pools = struct {
         if (self.symbols.items.len == std.math.maxInt(u16)) return error.TooManySymbols;
         try self.symbols.append(self.mem, id);
         return @intCast(self.symbols.items.len - 1);
+    }
+
+    /// Intern the call's name, pack its static metadata into one `CallInfo`, and return
+    /// its index — deduped by content, since two call sites that agree on name, argc, and
+    /// flags can share one entry (and, later, one call cache).
+    fn callInfoIndex(self: *Pools, name: []const u8, argc: u8, has_block: bool, self_call: bool) !u16 {
+        const info: CallInfo = .{
+            .name = try self.rt.intern(name),
+            .argc = argc,
+            .flags = .{ .has_block = has_block, .self_call = self_call },
+        };
+        for (self.call_infos.items, 0..) |ci, i| {
+            if (@as(u56, @bitCast(ci)) == @as(u56, @bitCast(info))) return @intCast(i);
+        }
+        if (self.call_infos.items.len == std.math.maxInt(u16)) return error.TooManyCallInfos;
+        try self.call_infos.append(self.mem, info);
+        return @intCast(self.call_infos.items.len - 1);
     }
 
     fn childIndex(self: *Pools, func: *Function) !u16 {
@@ -1407,10 +1422,7 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
         }),
         .call => |x| @bitCast(Call{
             .op = .call,
-            .argc = x.argc,
-            .sym = try p.symbolIndex(x.name),
-            .has_block = @intFromBool(x.has_block),
-            .self_call = @intFromBool(x.self_call),
+            .ci = try p.callInfoIndex(x.name, x.argc, x.has_block, x.self_call),
         }),
         .push2 => |x| @bitCast(Pair{ .op = .push2, .a = try p.reg(x.a), .b = try p.reg(x.b) }),
         .pop2 => |x| @bitCast(Pair{ .op = .pop2, .a = try p.reg(x.a), .b = try p.reg(x.b) }),
@@ -1551,6 +1563,17 @@ pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, reg
         literals_ref.get().cast(ArrayBuffer).push(&rt.heap, str);
     }
 
+    // Every entry packs into an immediate today, so this fills in one pass like `consts`;
+    // when a kwarg site needs a heap call-info object, its cell gets allocated here (into
+    // the rooted buffer) the way `literals` allocates its `RString`s.
+    const call_infos_ref = scope.holdRef(if (pools.call_infos.items.len == 0)
+        Value.absent
+    else
+        try ArrayBuffer.init(&rt.heap, pools.call_infos.items.len));
+    for (pools.call_infos.items) |ci| {
+        call_infos_ref.get().cast(ArrayBuffer).push(&rt.heap, ci.toValue());
+    }
+
     return RISeq.init(
         &rt.heap,
         try rt.intern(func.getName()),
@@ -1560,6 +1583,7 @@ pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, reg
         children_ref.get(),
         pools.symbols.items,
         compiled.catches,
+        call_infos_ref.get(),
     );
 }
 
@@ -1643,12 +1667,15 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
         .check_block => |x| .{ .check_block = .{ .dst = x.dst, .src = x.src } },
         .block_self => |x| .{ .block_self = .{ .dst = x.dst, .src = x.src } },
         .invoke_block => |x| .{ .invoke_block = .{ .argc = x.argc } },
-        .call => |x| .{ .call = .{
-            .name = try symbolAt(rt, iseq, x.sym),
-            .argc = x.argc,
-            .has_block = x.has_block != 0,
-            .self_call = x.self_call != 0,
-        } },
+        .call => |x| blk: {
+            const info = try callInfoAt(iseq, x.ci);
+            break :blk .{ .call = .{
+                .name = rt.symbols.nameOf(info.name),
+                .argc = @intCast(info.argc),
+                .has_block = info.flags.has_block,
+                .self_call = info.flags.self_call,
+            } };
+        },
         .push2 => |x| .{ .push2 = .{ .a = x.a, .b = x.b } },
         .pop2 => |x| .{ .pop2 = .{ .a = x.a, .b = x.b } },
         .frame_setup => |x| .{ .frame_setup = .{ .slots = x.slots, .preserved = &.{} } },
@@ -1690,6 +1717,12 @@ fn symbolAt(rt: *Runtime, iseq: *RISeq, i: u16) ![]const u8 {
     const pool = iseq.symbolIds();
     if (i >= pool.len) return error.StringIndexOutOfRange;
     return rt.symbols.nameOf(pool[i]);
+}
+
+fn callInfoAt(iseq: *RISeq, i: u16) !CallInfo {
+    const pool = iseq.callInfoSlice();
+    if (i >= pool.len) return error.CallInfoIndexOutOfRange;
+    return CallInfo.fromValue(pool[i]);
 }
 
 /// Disassemble `func`'s encoded form, **byte-identical to `lir.dump`**.
@@ -1762,6 +1795,16 @@ const fixtures = @import("test_fixtures.zig");
 ///
 /// The caller must root the result before its next allocation; passing it straight to
 /// `VM.eval` does that, since the control frame is the root.
+/// A call site as a reader thinks of it — name and shape — which `handEncode` interns
+/// into a `CallInfo`. The `.call` words a test hand-writes carry the index into the
+/// order these appear in.
+const CallSpec = struct {
+    name: []const u8,
+    argc: u16,
+    has_block: bool = false,
+    self_call: bool = false,
+};
+
 fn handEncode(
     rt: *Runtime,
     name: []const u8,
@@ -1770,6 +1813,7 @@ fn handEncode(
     literals: []const []const u8,
     names: []const []const u8,
     catches: []const CatchEntry,
+    calls: []const CallSpec,
 ) !Value {
     const scope = rt.heap.scope();
     defer scope.release();
@@ -1793,6 +1837,19 @@ fn handEncode(
     defer ids.deinit(rt.mem);
     for (names) |n| try ids.append(rt.mem, try rt.intern(n));
 
+    const ci = scope.holdRef(if (calls.len == 0)
+        Value.absent
+    else
+        try ArrayBuffer.init(&rt.heap, calls.len));
+    for (calls) |spec| {
+        const info: CallInfo = .{
+            .name = try rt.intern(spec.name),
+            .argc = spec.argc,
+            .flags = .{ .has_block = spec.has_block, .self_call = spec.self_call },
+        };
+        ci.get().cast(ArrayBuffer).push(&rt.heap, info.toValue());
+    }
+
     return RISeq.init(
         &rt.heap,
         try rt.intern(name),
@@ -1802,6 +1859,7 @@ fn handEncode(
         Value.absent,
         ids.items,
         catches,
+        ci.get(),
     );
 }
 
@@ -1865,21 +1923,25 @@ test "every opcode round-trips its own fields" {
             .want = .{ .load_symbol = .{ .op = .load_symbol, .dst = 7, .sym = 0 } },
         },
         .{
+            // A call carries only its call-info index; the name is interned into the
+            // call-info table, not the symbol pool, so it does not shift `:sym` or
+            // `Object`.
             .insn = .{ .call = .{ .name = "puts", .argc = 2 } },
-            .want = .{ .call = .{ .op = .call, .argc = 2, .sym = 1, .cache = 0 } },
+            .want = .{ .call = .{ .op = .call, .ci = 0 } },
         },
         .{
-            // Symbol 2: shares the name pool with `:sym` and `"puts"` above, so this
-            // case has to stay *after* them or their hardcoded indices move.
+            // Symbol 1: shares the name pool with `:sym` above (but not with `"puts"`,
+            // which lives in the call-info table), so this case has to stay *after*
+            // `:sym` or its hardcoded index moves.
             .insn = .{ .get_constant = .{ .dst = 7, .cref = 2, .name = "Object" } },
-            .want = .{ .get_constant = .{ .op = .get_constant, .dst = 7, .cref = 2, .sym = 2 } },
+            .want = .{ .get_constant = .{ .op = .get_constant, .dst = 7, .cref = 2, .sym = 1 } },
         },
         .{
-            // Symbol 2 again, deduped against the case above: two spellings of the same
+            // Symbol 1 again, deduped against the case above: two spellings of the same
             // name cannot reach the pool as separate entries. Distinct `cref` and `src`
             // so a field copied from the wrong one is visible.
             .insn = .{ .set_constant = .{ .cref = 2, .name = "Object", .src = 9 } },
-            .want = .{ .set_constant = .{ .op = .set_constant, .cref = 2, .src = 9, .sym = 2 } },
+            .want = .{ .set_constant = .{ .op = .set_constant, .cref = 2, .src = 9, .sym = 1 } },
         },
         .{
             .insn = .{ .push2 = .{ .a = 0, .b = 1 } },
@@ -2083,12 +2145,15 @@ test "call round-trips its has_block bit" {
     const with = (try decode(try encodeInsn(&pools, .{
         .call = .{ .name = "each", .argc = 1, .has_block = true },
     }))).call;
-    try testing.expect(with.has_block != 0);
+    try testing.expect(pools.call_infos.items[with.ci].flags.has_block);
 
     const without = (try decode(try encodeInsn(&pools, .{
         .call = .{ .name = "each", .argc = 1 },
     }))).call;
-    try testing.expectEqual(@as(u8, 0), without.has_block);
+    try testing.expect(!pools.call_infos.items[without.ci].flags.has_block);
+
+    // The flag is part of the call-info identity, so the two sites cannot share an entry.
+    try testing.expect(with.ci != without.ci);
 }
 
 test "the pools dedup" {
@@ -2096,7 +2161,7 @@ test "the pools dedup" {
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
 
-    // Three `puts` calls and three `0` constants — one symbol entry and one const
+    // Three `puts` calls and three `0` constants — one call-info entry and one const
     // entry each if the append-if-absent scan works, three if it does not.
     const cfg = try function_mod.compileScope(mem,
         \\ puts 0
@@ -2112,8 +2177,8 @@ test "the pools dedup" {
     // More instructions than pool entries, which is the property being tested — the
     // tables are not just short, they are short *because* of the dedup.
     try testing.expect(iseq.ptr().insn_len > 6);
-    try testing.expectEqual(@as(u32, 1), iseq.ptr().sym_len);
-    try testing.expectEqualStrings("puts", vm.rt.symbols.nameOf(iseq.ptr().symbolIds()[0]));
+    try testing.expectEqual(@as(usize, 1), iseq.ptr().callInfoSlice().len);
+    try testing.expectEqualStrings("puts", vm.rt.symbols.nameOf(CallInfo.fromValue(iseq.ptr().callInfoSlice()[0]).name));
 
     var zeros: usize = 0;
     for (iseq.ptr().insns()) |word| {
@@ -2826,7 +2891,7 @@ test "the executing frame is the only thing rooting its ISeq" {
 
     var insns = twoStrings();
 
-    const iseq = try handEncode(vm.rt, "unrooted", &insns, &.{}, &.{"survivor"}, &.{}, &.{});
+    const iseq = try handEncode(vm.rt, "unrooted", &insns, &.{}, &.{"survivor"}, &.{}, &.{}, &.{});
     const result = try vm.eval(iseq);
 
     try testing.expectEqualStrings("survivor", result.cast(RString).slice());
@@ -2844,7 +2909,7 @@ test "new_string hands out a copy, not the literal in the ISeq's own pool" {
     // three addresses compared below have to stay put.
     const scope = vm.rt.heap.scope();
     defer scope.release();
-    const iseq = scope.holdRef(try handEncode(vm.rt, "two_strings", &insns, &.{}, &.{"hello"}, &.{}, &.{}));
+    const iseq = scope.holdRef(try handEncode(vm.rt, "two_strings", &insns, &.{}, &.{"hello"}, &.{}, &.{}, &.{}));
 
     _ = try vm.eval(iseq.get());
 
@@ -2996,6 +3061,7 @@ test "a frame entered over a used stack region exposes none of the previous fram
         &.{ "left behind", "also left behind" },
         &.{},
         &.{},
+        &.{},
     );
 
     try testing.expectEqual(Value.fromInt(0), try vm.eval(iseq));
@@ -3045,7 +3111,7 @@ test "eval rejects a word that is not an instruction" {
     const vm = try VM.init(testing.allocator);
     defer vm.deinit(testing.allocator);
 
-    const iseq = try handEncode(vm.rt, "hand-built", &words, &.{}, &.{}, &.{}, &.{});
+    const iseq = try handEncode(vm.rt, "hand-built", &words, &.{}, &.{}, &.{}, &.{}, &.{});
 
     try testing.expectError(error.InvalidOpcode, vm.eval(iseq));
 }
@@ -3063,28 +3129,30 @@ test "eval rejects a word that is not an instruction" {
 ///   7  leave r0
 /// ```
 ///
+/// `callee_ci` and `message_ci` index the call-info table the test hands `handEncode`.
+///
 /// One slot so `frameSlots` has something to get wrong: with zero, an unwind that
 /// forgot to add it would land on the right `sp` by accident.
-fn protectedBody(callee_sym: u16) [8]u64 {
+fn protectedBody(callee_ci: u16, message_ci: u16) [8]u64 {
     return .{
         @bitCast(FrameOp{ .op = .frame_setup, .slots = 1 }),
-        @bitCast(Call{ .op = .call, .argc = 1, .sym = callee_sym }),
+        @bitCast(Call{ .op = .call, .ci = callee_ci }),
         @bitCast(Const{ .op = .load_const, .dst = 0, .k = 0 }),
         @bitCast(Jump{ .op = .jump, .target = 6 }),
         @bitCast(GetException{ .op = .get_exception, .dst = 0 }),
-        @bitCast(Call{ .op = .call, .argc = 1, .sym = 1 }),
+        @bitCast(Call{ .op = .call, .ci = message_ci }),
         @bitCast(FrameOp{ .op = .frame_teardown, .slots = 1 }),
         @bitCast(Leave{ .op = .leave, .src = 0 }),
     };
 }
 
-/// A pass-through frame: calls `callee_sym` on the same receiver and returns its
+/// A pass-through frame: calls `callee_ci` on the same receiver and returns its
 /// value, with no catch table of its own. Two of these stacked is what makes an
 /// unwind cross frames instead of turning around inside one.
-fn forwardingBody(callee_sym: u16) [4]u64 {
+fn forwardingBody(callee_ci: u16) [4]u64 {
     return .{
         @bitCast(FrameOp{ .op = .frame_setup, .slots = 0 }),
-        @bitCast(Call{ .op = .call, .argc = 1, .sym = callee_sym }),
+        @bitCast(Call{ .op = .call, .ci = callee_ci }),
         @bitCast(FrameOp{ .op = .frame_teardown, .slots = 0 }),
         @bitCast(Leave{ .op = .leave, .src = 0 }),
     };
@@ -3096,7 +3164,7 @@ test "a raise lands on a handler in the frame that raised" {
     defer vm.deinit(mem);
 
     // Hand-encoded because the compiler cannot emit a catch table until stage 3.
-    const words = protectedBody(0);
+    const words = protectedBody(0, 1);
     // The `call` at pc 1, and nothing else. `end_pc` exclusive, so this is one
     // instruction wide.
     const rows = [_]CatchEntry{.{ .start_pc = 1, .end_pc = 2, .handler_pc = 4 }};
@@ -3107,8 +3175,9 @@ test "a raise lands on a handler in the frame that raised" {
         &words,
         &.{Value.fromInt(99)},
         &.{},
-        &.{ "raise", "message" },
+        &.{},
         &rows,
+        &.{ .{ .name = "raise", .argc = 1 }, .{ .name = "message", .argc = 1 } },
     );
 
     // A bare `raise` is a RuntimeError with no message, and `Exception#message`
@@ -3143,8 +3212,9 @@ test "a raise crosses frames to the nearest enclosing handler" {
         &inner_words,
         &.{},
         &.{},
-        &.{"raise"},
         &.{},
+        &.{},
+        &.{.{ .name = "raise", .argc = 1 }},
     ));
     try vm.rt.defineISeqMethod(vm.rt.top_cref, try vm.rt.intern("inner"), inner.get(), 0);
 
@@ -3155,12 +3225,13 @@ test "a raise crosses frames to the nearest enclosing handler" {
         &mid_words,
         &.{},
         &.{},
-        &.{"inner"},
         &.{},
+        &.{},
+        &.{.{ .name = "inner", .argc = 1 }},
     ));
     try vm.rt.defineISeqMethod(vm.rt.top_cref, try vm.rt.intern("mid"), mid.get(), 0);
 
-    const top_words = protectedBody(0);
+    const top_words = protectedBody(0, 1);
     const rows = [_]CatchEntry{.{ .start_pc = 1, .end_pc = 2, .handler_pc = 4 }};
     const top = scope.holdRef(try handEncode(
         vm.rt,
@@ -3168,8 +3239,9 @@ test "a raise crosses frames to the nearest enclosing handler" {
         &top_words,
         &.{Value.fromInt(99)},
         &.{},
-        &.{ "mid", "message" },
+        &.{},
         &rows,
+        &.{ .{ .name = "mid", .argc = 1 }, .{ .name = "message", .argc = 1 } },
     ));
 
     const result = try vm.eval(top.get());
@@ -3203,7 +3275,7 @@ test "a handler resumes above the frame's slots, not on top of them" {
         @bitCast(FrameOp{ .op = .frame_setup, .slots = 1 }),
         @bitCast(Str{ .op = .new_string, .dst = 1, .lit = 0 }),
         @bitCast(Store{ .op = .store, .src = 1, .slot = 0 }),
-        @bitCast(Call{ .op = .call, .argc = 1, .sym = 0 }),
+        @bitCast(Call{ .op = .call, .ci = 0 }),
         @bitCast(Const{ .op = .load_const, .dst = 0, .k = 0 }),
         @bitCast(Jump{ .op = .jump, .target = 10 }),
         @bitCast(GetException{ .op = .get_exception, .dst = 0 }),
@@ -3221,8 +3293,9 @@ test "a handler resumes above the frame's slots, not on top of them" {
         &words,
         &.{Value.fromInt(99)},
         &.{"spilled"},
-        &.{"raise"},
+        &.{},
         &rows,
+        &.{.{ .name = "raise", .argc = 1 }},
     );
 
     // The string, not the exception the push would have written over it. This is the
@@ -3240,7 +3313,7 @@ test "a raise the table does not cover leaves eval" {
     // A table that exists but covers the wrong range. The empty-table case is the
     // one every other program in the suite already runs; this is the one that
     // separates a real range check from "a row is present, so use it".
-    const words = protectedBody(0);
+    const words = protectedBody(0, 1);
     const rows = [_]CatchEntry{.{ .start_pc = 3, .end_pc = 5, .handler_pc = 4 }};
 
     const iseq = try handEncode(
@@ -3249,8 +3322,9 @@ test "a raise the table does not cover leaves eval" {
         &words,
         &.{Value.fromInt(99)},
         &.{},
-        &.{ "raise", "message" },
+        &.{},
         &rows,
+        &.{ .{ .name = "raise", .argc = 1 }, .{ .name = "message", .argc = 1 } },
     );
 
     try testing.expectError(error.RubyException, vm.eval(iseq));
