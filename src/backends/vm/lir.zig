@@ -148,18 +148,16 @@ pub fn compileWithRegs(mem: std.mem.Allocator, func: *Function, regs: usize) !Co
     var info = try func.analyze(mem);
     defer info.deinit();
 
-    const intervals = try func.buildIntervals(mem, &info);
-    defer {
-        for (intervals) |*iv| iv.deinit(mem);
-        mem.free(intervals);
-    }
+    var built = try func.buildIntervals(mem, &info);
+    defer built.deinit(mem);
+    const intervals = built.intervals;
 
     detachOverflowParams(intervals, func);
     try hintCallingConvention(intervals, func);
     markHandlerLiveIn(intervals, func, &info);
     const spills = try regalloc.linearScan(mem, intervals, regs);
     try verifyHandlerLiveIn(intervals, func, &info);
-    return resolveSSA(mem, func, intervals, spills);
+    return resolveSSA(mem, func, built, spills);
 }
 
 pub const Compiled = struct {
@@ -470,8 +468,16 @@ const LirAssembler = struct {
     arena: std.mem.Allocator,
     stubs: []const Stub,
 
-    pub fn init(layout: Layout, frame: Frame, arena: std.mem.Allocator, stubs: []const Stub) LirAssembler {
-        return .{ .layout = layout, .frame = frame, .arena = arena, .stubs = stubs };
+    save_sets: SaveSets,
+
+    pub fn init(layout: Layout, frame: Frame, arena: std.mem.Allocator, stubs: []const Stub, save_sets: SaveSets) LirAssembler {
+        return .{
+            .layout = layout,
+            .frame = frame,
+            .arena = arena,
+            .stubs = stubs,
+            .save_sets = save_sets
+        };
     }
 
     pub fn deinit(self: *LirAssembler, mem: std.mem.Allocator) void {
@@ -728,7 +734,7 @@ const LirAssembler = struct {
         const argc = ib.params.items.len; // no implicit receiver
         if (argc > max_args) return error.TooManyArguments;
 
-        const saved = try survivors(out.arena, out.layout.intervals, pos);
+        const saved = out.save_sets.get(pos);
         try emitPushRun(mem, out, saved);
 
         var parallel: std.ArrayList(Move) = .empty;
@@ -793,7 +799,7 @@ const LirAssembler = struct {
         const cref = try site.read(dc.cref);
         const super = try site.read(dc.superclass);
 
-        const saved = try survivors(out.arena, out.layout.intervals, pos);
+        const saved = out.save_sets.get(pos);
         try emitPushRun(mem, out, saved);
 
         try out.append(mem, insn, .{ .define_class = .{
@@ -822,7 +828,7 @@ const LirAssembler = struct {
         const cbase = try site.read(dc.cbase);
         const cref = try site.read(dc.cref);
 
-        const saved = try survivors(out.arena, out.layout.intervals, pos);
+        const saved = out.save_sets.get(pos);
         try emitPushRun(mem, out, saved);
 
         try out.append(mem, insn, .{ .define_module = .{
@@ -846,7 +852,7 @@ const LirAssembler = struct {
         const argc = ib.params.items.len + 1; // +1 for the self slot
         if (argc > max_args) return error.TooManyArguments;
 
-        const saved = try survivors(out.arena, out.layout.intervals, pos);
+        const saved = out.save_sets.get(pos);
         try emitPushRun(mem, out, saved);
 
         var parallel: std.ArrayList(Move) = .empty;
@@ -875,7 +881,7 @@ const LirAssembler = struct {
 
         const argc = call.params.items.len + 1; // +1 for the receiver
 
-        const saved = try survivors(out.arena, out.layout.intervals, pos);
+        const saved = out.save_sets.get(pos);
         try emitPushRun(mem, out, saved);
 
         // Arguments past the register window spill to the stack, pushed after the
@@ -985,7 +991,8 @@ fn hintCallingConvention(intervals: []Interval, func: *Function) !void {
     }
 }
 
-fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval, spill_slots: u64) !Compiled {
+fn resolveSSA(mem: std.mem.Allocator, func: *Function, built: Function.Intervals, spill_slots: u64) !Compiled {
+    const intervals = built.intervals;
     for (intervals) |*iv| {
         if (iv.assigned) |reg| std.debug.assert(reg < num_regs);
     }
@@ -1049,9 +1056,11 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, intervals: []Interval, sp
         }
     }
 
+    const save_sets = try SaveSets.build(arena, built);
+
     // Everything the assembler needs is now settled, which is the point it can be
     // built at all.
-    var out = LirAssembler.init(layout, frame, arena, stubs.items);
+    var out = LirAssembler.init(layout, frame, arena, stubs.items, save_sets);
     defer out.deinit(mem);
 
     // Where each block ended, so a protected block's pc range is known once the
@@ -1271,36 +1280,99 @@ fn emitPopRun(mem: std.mem.Allocator, out: *LirAssembler, regs: []const Reg) !vo
     }
 }
 
-/// Registers holding values that outlive the instruction at `pos`.
-///
-/// Strict on both sides, which is the whole content of the test: an interval
-/// *defined* at `pos` does not survive it (`covers` is inclusive of `from`, so
-/// the `start() < pos` conjunct is what excludes the call's own result), and one
-/// whose last read is at `pos` does not either — range ends are exclusive, so
-/// `covers` already handles that side.
-///
-/// Spilled intervals are absent on purpose rather than by oversight: a call
-/// cannot disturb memory, so there is nothing to save.
-fn survivors(arena: std.mem.Allocator, intervals: []Interval, pos: u64) ![]const Reg {
-    var regs: std.ArrayList(Reg) = .empty;
-    errdefer regs.deinit(arena);
+const RegMask = u32;
 
-    for (intervals) |*iv| {
-        const reg = iv.assigned orelse continue;
-        if (iv.ranges.items.len == 0) continue;
-        if (!iv.covers(pos)) continue;
-        if (iv.start() >= pos) continue;
-        try regs.append(arena, @intCast(reg));
+/// The registers listed by a full mask, ascending — which `@ctz` gives for free,
+/// so the pop run's reversal and the checker's list comparison stay meaningful.
+fn regsFromMask(arena: std.mem.Allocator, mask: RegMask) ![]const Reg {
+    if (mask == 0) return &.{};
+    const regs = try arena.alloc(Reg, @popCount(mask));
+    var m = mask;
+    var i: usize = 0;
+    while (m != 0) : (i += 1) {
+        regs[i] = @intCast(@ctz(m));
+        m &= m - 1; // clear the lowest set bit
     }
-    if (regs.items.len == 0) {
-        regs.deinit(arena);
-        return &.{};
-    }
-    // Restores run in reverse, so a deterministic order is what makes `verify`'s
-    // list comparison meaningful.
-    std.mem.sort(Reg, regs.items, {}, std.sort.asc(Reg));
-    return regs.toOwnedSlice(arena);
+    return regs;
 }
+
+const SaveSets = struct {
+    /// Indexed by instruction id. The shared empty slice at any position that is
+    /// not a clobber site or that saves nothing; a sorted slice elsewhere.
+    by_pos: []const []const Reg,
+
+    const empty: SaveSets = .{ .by_pos = &.{} };
+
+    fn get(self: SaveSets, pos: u64) []const Reg {
+        return self.by_pos[@intCast(pos)];
+    }
+
+    fn deinit(self: SaveSets, mem: std.mem.Allocator) void {
+        for (self.by_pos) |regs| {
+            if (regs.len != 0) mem.free(regs);
+        }
+        mem.free(self.by_pos);
+    }
+
+    const Event = struct {
+        pos: u64,
+        kind: enum(u2) { end, start, query },
+        reg: Reg,
+
+        fn less(_: void, a: Event, b: Event) bool {
+            if (a.pos != b.pos) return a.pos < b.pos;
+            return @intFromEnum(a.kind) < @intFromEnum(b.kind);
+        }
+    };
+
+    fn build(arena: std.mem.Allocator, built: Function.Intervals) !SaveSets {
+        const intervals = built.intervals;
+        const by_pos = try arena.alloc([]const Reg, intervals.len);
+        @memset(by_pos, &.{});
+
+        var events: std.ArrayList(Event) = .empty;
+        defer events.deinit(arena);
+
+        // Build up a list of events, where we start using a register, then
+        // end using a register
+        for (intervals) |*iv| {
+            const reg: Reg = @intCast(iv.assigned orelse continue);
+            for (iv.ranges.items) |r| {
+                try events.append(arena, .{ .pos = r.from, .kind = .start, .reg = reg });
+                try events.append(arena, .{ .pos = r.to, .kind = .end, .reg = reg });
+            }
+        }
+
+        // Then add events where we need to push live regs
+        for (built.call_sites) |pos| {
+            try events.append(arena, .{ .pos = @intCast(pos), .kind = .query, .reg = 0 });
+        }
+
+        // Sort by pos
+        std.mem.sort(Event, events.items, {}, Event.less);
+
+        // Calculate bit masks of live registers at each point where we need
+        // to preserve them.
+        var live: RegMask = 0;
+        for (events.items) |e| {
+            const bit = @as(RegMask, 1) << @intCast(e.reg);
+            switch (e.kind) {
+                .start => live |= bit,
+                .end => live &= ~bit,
+                .query => {
+                    // The value defined here started at this position, so its bit
+                    // is set by now; a call's own result is never its survivor.
+                    var mask = live;
+                    if (intervals[@intCast(e.pos)].assigned) |r| {
+                        mask &= ~(@as(RegMask, 1) << @intCast(r));
+                    }
+                    by_pos[@intCast(e.pos)] = try regsFromMask(arena, mask);
+                },
+            }
+        }
+        return .{ .by_pos = by_pos };
+    }
+};
 
 /// Whether anything reads the value defined at `pos`. `Interval.setFrom` gives a
 /// definition with no reads exactly the range `[pos, pos+1)`, so a result nobody
@@ -2586,7 +2658,7 @@ test "compile mirrors every push run with reversed pairs and reversed operands" 
     const allocator = std.testing.allocator;
 
     // Over real compiles rather than hand-written register lists: the runs come out
-    // of `survivors`, so this covers the lengths the allocator actually produces
+    // of the save-set sweep, so this covers the lengths the allocator actually produces
     // and not the ones I would have thought to write down. Two fixtures for the
     // two parities — at `puts 3` in the second, `self`, `x` and `y` all span the
     // call, and an odd run is where the off-by-one lives.
@@ -2651,38 +2723,47 @@ test "compile mirrors every push run with reversed pairs and reversed operands" 
     try std.testing.expect(seen_odd);
 }
 
-test "survivors excludes a spilled value, which a call cannot disturb" {
+test "the save-set sweep excludes spilled, dead, and result values at a call" {
     const allocator = std.testing.allocator;
 
     // Hand-built rather than compiled from Ruby: a spilled value that is live
     // across a call is necessarily an operand of something, and `regOf` rejects
-    // spilled operands outright, so the lowering cannot reach this predicate with
-    // a real spill yet. Testing `survivors` directly is what is available.
+    // spilled operands outright, so the lowering cannot reach this case with a
+    // real spill yet. Sweeping intervals directly is what is available. The call
+    // is at position 4, so `intervals[4]` is its result.
     var intervals = [_]Interval{
         .{ .instruction_id = 0, .ranges = .empty },
         .{ .instruction_id = 1, .ranges = .empty },
         .{ .instruction_id = 2, .ranges = .empty },
+        .{ .instruction_id = 3, .ranges = .empty },
+        .{ .instruction_id = 4, .ranges = .empty },
     };
     defer {
         for (&intervals) |*iv| iv.deinit(allocator);
     }
 
     // Held a register and was then evicted, which is the shape `setSpillSlot`
-    // leaves behind: `assigned` cleared for the interval's whole life.
+    // leaves behind: `assigned` cleared for the interval's whole life. Spilled,
+    // so a call cannot disturb it — absent from the save set.
     try intervals[0].addRange(allocator, 0, 20);
     intervals[0].assigned = 3;
     intervals[0].setSpillSlot(0);
 
+    // Live across the call in a register — the one thing that must be saved.
     try intervals[1].addRange(allocator, 0, 20);
     intervals[1].assigned = 4;
 
-    // Dies exactly at the call.
-    try intervals[2].addRange(allocator, 0, 10);
+    // Dies exactly at the call: range ends are exclusive, so it is not live at 4.
+    try intervals[2].addRange(allocator, 0, 4);
     intervals[2].assigned = 5;
 
-    const saved = try survivors(allocator, &intervals, 10);
-    defer allocator.free(saved);
-    try std.testing.expectEqualSlices(Reg, &.{4}, saved);
+    // The call's own result: defined *at* 4, so not its own survivor.
+    try intervals[4].addRange(allocator, 4, 8);
+    intervals[4].assigned = 6;
+
+    const sets = try SaveSets.build(allocator, .{ .intervals = &intervals, .call_sites = &.{4} });
+    defer sets.deinit(allocator);
+    try std.testing.expectEqualSlices(Reg, &.{4}, sets.get(4));
 }
 
 test "compile leaves a parameter in the register it arrived in" {
@@ -2735,11 +2816,9 @@ test "entryCopies moves a parameter that did not get its argument register" {
     // half that has to keep working when that stops being true.
     var info = try cfg.analyze(allocator);
     defer info.deinit();
-    const intervals = try cfg.buildIntervals(allocator, &info);
-    defer {
-        for (intervals) |*iv| iv.deinit(allocator);
-        allocator.free(intervals);
-    }
+    var built = try cfg.buildIntervals(allocator, &info);
+    defer built.deinit(allocator);
+    const intervals = built.intervals;
     const spills = try regalloc.linearScan(allocator, intervals, num_regs);
     // This fixture fits comfortably in registers, so nothing spills.
     try std.testing.expectEqual(0, spills);
@@ -3172,6 +3251,7 @@ test "Site hands out one scratch per distinct spilled operand and runs out loudl
         .{ .slots = 15, .preserved = &.{} },
         allocator,
         &.{},
+        SaveSets.empty,
     );
     defer out.deinit(allocator);
 

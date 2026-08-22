@@ -32,11 +32,9 @@ pub fn print(cfg: *Function, mem: std.mem.Allocator, w: *std.Io.Writer) !void {
 fn printOne(cfg: *Function, mem: std.mem.Allocator, w: *std.Io.Writer) !void {
     var info = try cfg.analyze(mem);
     defer info.deinit();
-    const intervals = try cfg.buildIntervals(mem, &info);
-    defer {
-        for (intervals) |*iv| iv.deinit(mem);
-        mem.free(intervals);
-    }
+    var built = try cfg.buildIntervals(mem, &info);
+    defer built.deinit(mem);
+    const intervals = built.intervals;
 
     var rows = try buildRows(cfg, mem);
     defer rows.deinit(mem);

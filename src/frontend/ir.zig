@@ -432,6 +432,14 @@ pub const Instruction = union(InstructionName) {
         };
     }
 
+    /// Do we need to save live regs across this instruction?
+    pub fn clobbersRegisters(self: Instruction) bool {
+        return switch (self) {
+            .call, .invokebuiltin, .invokeblock, .define_class, .define_module => true,
+            else => false,
+        };
+    }
+
     pub fn isPhi(self: Instruction) bool {
         return switch (self) {
             .phi => true,

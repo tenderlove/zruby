@@ -53,11 +53,9 @@ pub fn print(cfg: *Function, mem: std.mem.Allocator, num_regs: usize, w: *std.Io
 fn printOne(cfg: *Function, mem: std.mem.Allocator, num_regs: usize, w: *std.Io.Writer) !void {
     var info = try cfg.analyze(mem);
     defer info.deinit();
-    const intervals = try cfg.buildIntervals(mem, &info);
-    defer {
-        for (intervals) |*iv| iv.deinit(mem);
-        mem.free(intervals);
-    }
+    var built = try cfg.buildIntervals(mem, &info);
+    defer built.deinit(mem);
+    const intervals = built.intervals;
 
     // The spill-slot count comes straight back from the scan.
     const slots = try regalloc.linearScan(mem, intervals, num_regs);

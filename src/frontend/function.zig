@@ -588,11 +588,27 @@ pub const Function = struct {
         return try self.head.depthFirstIterator(alloc);
     }
 
-    /// Build live intervals with Wimmer's backward pass (paper Figure 4),
-    /// uses a precomputed global liveness fixpoint (`analyze`).
-    pub fn buildIntervals(self: *Function, mem: std.mem.Allocator, info: *const FunctionInfo) ![]Interval {
+    pub const Intervals = struct {
+        intervals: []Interval, // Live intervals
+        call_sites: []const ir.InstructionId, // Instruction sites that clobber regs
+
+        pub fn deinit(self: *Intervals, mem: std.mem.Allocator) void {
+            for (self.intervals) |*iv| iv.deinit(mem);
+            mem.free(self.intervals);
+            mem.free(self.call_sites);
+        }
+    };
+
+    /// Build live intervals with Wimmer's backward pass (paper Figure 4), using a
+    /// precomputed global liveness fixpoint (`analyze`). The same walk collects
+    /// the call sites the backend needs (see `Intervals`).
+    pub fn buildIntervals(self: *Function, mem: std.mem.Allocator, info: *const FunctionInfo) !Intervals {
         const intervals = try mem.alloc(Interval, self.insn_count);
+        errdefer mem.free(intervals);
         for (intervals, 0..) |*iv, i| iv.* = Interval.empty(i);
+
+        var call_sites: std.ArrayList(ir.InstructionId) = .empty;
+        errdefer call_sites.deinit(mem);
 
         var live = try BitMap.initEmpty(self.mem, self.insn_count);
         defer live.deinit(self.mem);
@@ -641,6 +657,11 @@ pub const Function = struct {
                 var iter = b.instructionIter(.{ .direction = .reverse });
                 while (iter.next()) |op| {
                     if (op.data.isPhi()) break;
+
+                    if (op.data.clobbersRegisters()) {
+                        std.debug.assert(op.alias == null);
+                        try call_sites.append(mem, op.id);
+                    }
 
                     // for each output operand opnd of op do
                     if (op.outId()) |id| {
@@ -692,7 +713,10 @@ pub const Function = struct {
             std.mem.reverse(Interval.UsePos, iv.uses.items);
         }
 
-        return intervals;
+        return .{
+            .intervals = intervals,
+            .call_sites = try call_sites.toOwnedSlice(mem),
+        };
     }
 
     pub const BlockInfo = struct {
@@ -936,11 +960,9 @@ test "build intervals" {
     defer f.cfg.deinit();
     var info = try f.cfg.analyze(mem);
     defer info.deinit();
-    const intervals = try f.cfg.buildIntervals(mem, &info);
-    defer {
-        for (intervals) |*iv| iv.deinit(mem);
-        mem.free(intervals);
-    }
+    var built = try f.cfg.buildIntervals(mem, &info);
+    defer built.deinit(mem);
+    const intervals = built.intervals;
 
     const expectRanges = struct {
         fn r(ivs: []const Interval, insn: *Insn, expected: []const Interval.Range) !void {
@@ -976,11 +998,9 @@ test "build intervals records use positions" {
     defer f.cfg.deinit();
     var info = try f.cfg.analyze(mem);
     defer info.deinit();
-    const intervals = try f.cfg.buildIntervals(mem, &info);
-    defer {
-        for (intervals) |*iv| iv.deinit(mem);
-        mem.free(intervals);
-    }
+    var built = try f.cfg.buildIntervals(mem, &info);
+    defer built.deinit(mem);
+    const intervals = built.intervals;
 
     const expectUses = struct {
         fn u(ivs: []const Interval, insn: *Insn, expected: []const u64) !void {
