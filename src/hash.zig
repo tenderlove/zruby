@@ -331,6 +331,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         pub const get = if (dispatches) getRt else getPlain;
         pub const put = if (dispatches) putRt else putPlain;
         pub const delete = if (dispatches) deleteRt else deletePlain;
+        pub const includes = if (dispatches) includesRt else includesPlain;
 
         fn doHashPlain(key: K) u64 {
             return normalizeHash(KeyOps.hash(key));
@@ -349,6 +350,15 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         fn getPlain(self: *Self, key: K) ?V {
             var p = Probe.init(self);
             return tableLookup(&p, {}, key, doHashPlain(key)) catch unreachable;
+        }
+
+        fn includesPlain(self: *Self, key: K) bool {
+            return getPlain(self, key) != null;
+        }
+
+        /// Dispatches `hash`/`eql?`, so it allocates and can raise, exactly like `get`.
+        fn includesRt(self: *Self, rt: *Runtime, key: K) Error!bool {
+            return (try getRt(self, rt, key)) != null;
         }
 
         /// Hashing and comparing are Ruby method calls, so this allocates, can collect,
@@ -510,6 +520,11 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             return Value.fromInt(@intCast(recv.cast(Self).size()));
         }
 
+        /// `Hash#include?`/`member?`/`key?`/`has_key?`: whether `key` has an entry.
+        fn hashIncludes(rt: *Runtime, recv: Value, key: Value) Error!Value {
+            return if (try recv.cast(Self).includes(rt, key)) Value.qtrue else Value.qfalse;
+        }
+
         /// `Hash#[]`: the value for `key`, or the default on a miss.
         fn hashAref(rt: *Runtime, recv: Value, key: Value) Error!Value {
             const scope = rt.heap.scope();
@@ -532,20 +547,29 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             return v.get();
         }
 
-        /// `Hash#compare_by_identity`: switch to comparing keys by object identity
+        pub fn compareByIdentity(self: *Self, rt: *Runtime) Error!void {
+            comptime std.debug.assert(dispatches);
+            if (self.by_identity) return;
+            self.by_identity = true; // a bool, so no barrier and no allocation
+            // `rehash` allocates nothing here, so `self` cannot have moved.
+            if (self.size() > 0) try self.rehash(keyCtxOf(self, rt));
+        }
+
+        /// Whether `compareByIdentity` has been called. Backs the `?` predicates.
+        pub fn comparesByIdentity(self: *const Self) bool {
+            comptime std.debug.assert(dispatches);
+            return self.by_identity;
+        }
+
+        /// `Hash#compare_by_identity`
         fn hashCompareById(rt: *Runtime, recv: Value) Error!Value {
-            const self = recv.cast(Self);
-            if (!self.by_identity) {
-                self.by_identity = true; // a bool, so no barrier and no allocation
-                // `rehash` allocates nothing here, so `recv`/`self` cannot have moved.
-                if (self.size() > 0) try self.rehash(keyCtxOf(self, rt));
-            }
+            try recv.cast(Self).compareByIdentity(rt);
             return recv;
         }
 
         /// `Hash#compare_by_identity?`.
         fn hashComparesById(_: *Runtime, recv: Value) Error!Value {
-            return if (recv.cast(Self).by_identity) Value.qtrue else Value.qfalse;
+            return if (recv.cast(Self).comparesByIdentity()) Value.qtrue else Value.qfalse;
         }
 
         inline fn keyCtxOf(self: *Self, rt: *Runtime) Ctx {
@@ -563,6 +587,10 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             try rt.defineMethod(rt.cHash, "size", hashSize);
             try rt.defineMethod(rt.cHash, "[]", hashAref);
             try rt.defineMethod(rt.cHash, "[]=", hashAset);
+            try rt.defineMethod(rt.cHash, "include?", hashIncludes);
+            try rt.defineMethod(rt.cHash, "member?", hashIncludes);
+            try rt.defineMethod(rt.cHash, "key?", hashIncludes);
+            try rt.defineMethod(rt.cHash, "has_key?", hashIncludes);
             try rt.defineMethod(rt.cHash, "compare_by_identity", hashCompareById);
             try rt.defineMethod(rt.cHash, "compare_by_identity?", hashComparesById);
         }
@@ -907,6 +935,35 @@ pub const IdentityHash = Hash(Value, Value, DefaultKeyOps(Value));
 /// A VM-internal table keyed by interned symbol (constants, methods, ivars, globals).
 /// Classless — pass `Value.absent` as the class.
 pub const SymbolIdHash = Hash(SymbolId, Value, DefaultKeyOps(SymbolId));
+
+pub const SetTable = Hash(Value, void, ObjectKeyOps);
+
+test "SetTable: value-less, and toggles compare_by_identity like a hash" {
+    const rt = try runtime.bootedRuntime(testing.allocator);
+    defer rt.deinit();
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+    const s = scope.hold(SetTable, try SetTable.init(&rt.heap, 0, Value.absent));
+    const a = scope.holdRef(try rt.newString("x"));
+    const b = scope.holdRef(try rt.newString("x"));
+
+    // Membership is "did the key land an entry"; the record carries nothing.
+    try s.ptr().put(rt, a.get(), {});
+    try testing.expect(try s.ptr().includes(rt, a.get()));
+    try testing.expect(try s.ptr().includes(rt, b.get())); // content-equal ⇒ member
+    try testing.expectEqual(1, s.ptr().size());
+
+    // Same identity switch a Ruby `Set#compare_by_identity` would drive: the
+    // content-equal twin stops counting as a member, and adding it grows the set.
+    try testing.expect(!s.ptr().comparesByIdentity());
+    try s.ptr().compareByIdentity(rt);
+    try testing.expect(s.ptr().comparesByIdentity());
+    try testing.expect(try s.ptr().includes(rt, a.get()));
+    try testing.expect(!try s.ptr().includes(rt, b.get()));
+    try s.ptr().put(rt, b.get(), {});
+    try testing.expectEqual(2, s.ptr().size());
+}
 
 /// Write `value` into `slot`, going through the write barrier only when `T` is a heap
 /// `Value` (the barrier records old→young edges; a plain `SymbolId`/int needs none).
@@ -2296,6 +2353,24 @@ test "Hash#[] and #[]= reach the key policy, and a miss answers with the default
     // A miss answers with `ifnone`, read off the receiver after the probe dispatched.
     const miss = scope.holdRef(try rt.newString("nope"));
     try testing.expectEqual(Value.fromInt(9), try rt.dispatch(id_aref, h.get(), &.{miss.get()}));
+}
+
+test "Hash#include? reports key presence, not value truthiness" {
+    const rt = try runtime.bootedRuntime(testing.allocator);
+    defer rt.deinit();
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+    const h = scope.hold(RHash, try rt.newHash(0));
+
+    // A key mapped to nil is still present — membership asks about the key, not the
+    // value. This is the case `get(...) != null` gets right and a truthiness test does not.
+    try h.ptr().put(rt, Value.fromInt(1), Value.qnil);
+    for ([_][]const u8{ "include?", "member?", "key?", "has_key?" }) |name| {
+        const m = try rt.intern(name);
+        try testing.expectEqual(Value.qtrue, try rt.dispatch(m, h.get(), &.{Value.fromInt(1)}));
+        try testing.expectEqual(Value.qfalse, try rt.dispatch(m, h.get(), &.{Value.fromInt(2)}));
+    }
 }
 
 test "Hash#compare_by_identity: content-equal strings become distinct keys, and it rehashes" {
