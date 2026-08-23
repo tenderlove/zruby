@@ -11,6 +11,21 @@ const primitive = @import("../primitive.zig");
 const BitMap = std.DynamicBitSetUnmanaged;
 
 pub const Interval = struct {
+    instruction_id: ir.InstructionId,
+    ranges: std.ArrayList(Range),
+    uses: std.ArrayList(UsePos) = .empty,
+    current: usize = 0, // range cursor
+    state: State = .unhandled,
+    assigned: ?usize = null, // preg
+    spill_slot: ?u64 = null,
+    hint: ?usize = null,
+    must_spill: bool = false,
+    /// A call site threaded through the scan as a zero-width marker rather than a
+    /// value: it holds no register and never enters `active`, it only exists so the
+    /// linear scan can snapshot the live set at its position (the call's save set).
+    /// See `linearScan`. `instruction_id` doubles as its position.
+    is_call: bool = false,
+
     pub const Range = struct {
         from: u64,
         to: u64,
@@ -34,21 +49,9 @@ pub const Interval = struct {
         requires_reg: bool = true,
     };
 
-    instruction_id: ir.InstructionId,
-    ranges: std.ArrayList(Range),
-    /// Ascending, but not strictly: one instruction can read the same value twice
-    /// (`acc * acc`), which lands two entries on the same position. Phi-defined
-    /// intervals get no entry for the phi itself — a phi's inputs are resolved
-    /// with moves on the incoming edges, not read at the phi.
-    uses: std.ArrayList(UsePos) = .empty,
-    current: usize = 0, // range cursor
-    state: State = .unhandled,
-    assigned: ?usize = null, // preg
-    spill_slot: ?u64 = null,
-    hint: ?usize = null,
-    must_spill: bool = false,
-
     pub fn start(self: *const Interval) u64 {
+        // A call marker carries no ranges; its position is its id.
+        if (self.is_call) return self.instruction_id;
         std.debug.assert(self.ranges.items.len > 0);
         return self.ranges.items[0].from;
     }

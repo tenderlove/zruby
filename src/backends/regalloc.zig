@@ -7,9 +7,9 @@ const FreeReg = union(enum) {
     assigned, // success
 };
 
-/// Increasing start position, ties broken by instruction id.
 fn startOrder(_: void, a: *Interval, b: *Interval) std.math.Order {
     if (a.start() != b.start()) return std.math.order(a.start(), b.start());
+    if (a.is_call != b.is_call) return if (a.is_call) .gt else .lt;
     return std.math.order(a.instruction_id, b.instruction_id);
 }
 
@@ -184,6 +184,102 @@ pub fn linearScan(mem: std.mem.Allocator, intervals: []Interval, num_regs: usize
     return next_spill_slot;
 }
 
+/// Bit `r` set means physical register `r` is live across a call. 64 bits is far
+/// more than the allocator ever hands out (`num_regs` is 16), and a mask keeps a
+/// call's save set cheap: no allocation, ascending for free via `@ctz`, and trivial
+/// set algebra if a caller-saved/managed split is ever needed.
+pub const RegSet = u64;
+
+pub const SaveSets = struct {
+    entries: []const Entry,
+
+    const Entry = struct { pos: u64, regs: RegSet };
+
+    pub const empty: SaveSets = .{ .entries = &.{} };
+
+    /// The mask live across the call at `pos`, or 0 when `pos` is not a clobber
+    /// site or saves nothing.
+    pub fn get(self: SaveSets, pos: u64) RegSet {
+        const idx = std.sort.binarySearch(Entry, self.entries, pos, struct {
+            fn cmp(key: u64, e: Entry) std.math.Order {
+                return std.math.order(key, e.pos);
+            }
+        }.cmp) orelse return 0;
+        return self.entries[idx].regs;
+    }
+
+    pub fn deinit(self: SaveSets, mem: std.mem.Allocator) void {
+        mem.free(self.entries);
+    }
+};
+
+pub fn computeSaves(mem: std.mem.Allocator, intervals: []Interval, call_sites: []const ir.InstructionId) !SaveSets {
+    var order: std.ArrayList(*Interval) = .empty;
+    defer order.deinit(mem);
+
+    // Build up a list of "fake" intervals that represent each clobber site.
+    // We're just doing this because we need a homogeneous list of intervals
+    // with clobber sites built-in.
+    const markers = try mem.alloc(Interval, call_sites.len);
+    defer mem.free(markers);
+    for (markers, call_sites) |*m, pos| {
+        m.* = Interval.empty(pos);
+        m.is_call = true;
+        try order.append(mem, m);
+    }
+
+    for (intervals) |*iv| {
+        // A spilled or never-live value has no register to save.
+        if (iv.assigned == null) continue;
+        try order.append(mem, iv);
+    }
+
+    // Sort all of the intervals by start
+    std.mem.sort(*Interval, order.items, {}, struct {
+        fn less(_: void, a: *Interval, b: *Interval) bool {
+            return startOrder({}, a, b) == .lt;
+        }
+    }.less);
+
+    // Set up an active set just like in linear scan
+    var active: std.ArrayList(*Interval) = .empty;
+    defer active.deinit(mem);
+
+    // Markers are swept in ascending start order, so entries land sorted by pos —
+    // exactly what `SaveSets.get` binary-searches over.
+    var entries: std.ArrayList(SaveSets.Entry) = .empty;
+    errdefer entries.deinit(mem);
+
+    for (order.items) |current| {
+        const pos = current.start();
+
+        // Expire whatever has ended. An interval sitting in a lifetime hole here
+        // has not ended, so it stays; `covers` below skips it at the snapshot.
+        var i = active.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (active.items[i].endsBefore(pos)) _ = active.swapRemove(i);
+        }
+
+        if (!current.is_call) {
+            try active.append(mem, current);
+            continue;
+        }
+
+        const result = &intervals[@intCast(current.instruction_id)];
+        var regs: RegSet = 0;
+        for (active.items) |it| {
+            if (it == result) continue; // the call's own result
+            if (!it.covers(pos)) continue; // in a lifetime hole across the call
+            regs |= @as(RegSet, 1) << @intCast(it.assigned.?);
+        }
+        // A call that saves nothing needs no entry; `get` returns 0 for a miss.
+        if (regs == 0) continue;
+        try entries.append(mem, .{ .pos = current.instruction_id, .regs = regs });
+    }
+    return .{ .entries = try entries.toOwnedSlice(mem) };
+}
+
 /// Wimmer Figure 4: allocation without spilling.
 fn tryAllocateFreeReg(current: *Interval, active: []const *Interval, inactive: []const *Interval, free_until_pos: []u64) FreeReg {
     std.debug.assert(free_until_pos.len > 0);
@@ -336,6 +432,29 @@ fn fixture(mem: std.mem.Allocator, specs: []const Spec) ![]Interval {
 fn freeFixture(mem: std.mem.Allocator, intervals: []Interval) void {
     for (intervals) |*iv| iv.deinit(mem);
     mem.free(intervals);
+}
+
+/// A `RegSet` with the given register bits set — the expected shape of a save.
+fn maskOf(regs: []const usize) RegSet {
+    var m: RegSet = 0;
+    for (regs) |r| m |= @as(RegSet, 1) << @intCast(r);
+    return m;
+}
+
+/// Like `fixture` but indexed by id (index == instruction_id), with every slot the
+/// specs skip left as an empty interval. This is the shape `buildIntervals` returns
+/// and the one the call-marker save-set path needs, since it finds a call's result
+/// at `intervals[pos]`.
+fn idFixture(mem: std.mem.Allocator, len: usize, specs: []const Spec) ![]Interval {
+    const intervals = try mem.alloc(Interval, len);
+    errdefer mem.free(intervals);
+    for (intervals, 0..) |*iv, i| iv.* = Interval.empty(i);
+    for (specs) |spec| {
+        const iv = &intervals[spec.id];
+        try iv.ranges.appendSlice(mem, spec.ranges);
+        for (spec.uses) |pos| try iv.uses.append(mem, .{ .pos = pos });
+    }
+    return intervals;
 }
 
 // Ranges and uses mirror the `buildFunc` fixture asserted by "build intervals"
@@ -589,4 +708,76 @@ test "linearScan spills current when every blocker is needed sooner" {
 
     // Only `y` spills.
     try testing.expectEqual(1, spills);
+}
+
+test "computeSaves keeps the values live across a call, dropping the dying arg and result" {
+    const mem = testing.allocator;
+    // Call at 4. `across` spans it; `arg` is last used *at* it (range ends
+    // exclusive, so dead by 4); `live_in` starts exactly at the call without being
+    // its result — a value live into a block whose first instruction is the call,
+    // the case the marker's sort-last ordering exists to catch; `result` is the
+    // call's own output.
+    const intervals = try idFixture(mem, 5, &.{
+        .{ .id = 0, .ranges = &.{.{ .from = 0, .to = 20 }}, .uses = &.{ 0, 15 } }, // across
+        .{ .id = 1, .ranges = &.{.{ .from = 1, .to = 4 }}, .uses = &.{1} }, // dies at 4
+        .{ .id = 2, .ranges = &.{.{ .from = 4, .to = 10 }}, .uses = &.{ 4, 9 } }, // live-in at 4
+        .{ .id = 4, .ranges = &.{.{ .from = 4, .to = 7 }}, .uses = &.{6} }, // result
+    });
+    defer freeFixture(mem, intervals);
+
+    _ = try linearScan(mem, intervals, 8);
+    const saves = try computeSaves(mem, intervals, &.{4});
+    defer saves.deinit(mem);
+
+    // Exactly {across, live_in}: both are live across the call, the arg and the
+    // result are not. Asserted on the registers the scan actually handed them so
+    // the test does not pin a particular allocation.
+    try testing.expectEqual(1, saves.entries.len);
+    try testing.expectEqual(maskOf(&.{ intervals[0].assigned.?, intervals[2].assigned.? }), saves.get(4));
+}
+
+test "computeSaves drops a value spilled across the call" {
+    const mem = testing.allocator;
+    // One register, two values both spanning the call at 6. `keep` is read again
+    // right away and holds the register; `evict` is not read until 25, so Figure 5
+    // spills it — and a spilled value has no register to save whether it is live
+    // across the call or not. The call has no result, so `intervals[6]` is empty.
+    const intervals = try idFixture(mem, 7, &.{
+        .{ .id = 0, .ranges = &.{.{ .from = 0, .to = 30 }}, .uses = &.{ 0, 25 } }, // evict
+        .{ .id = 1, .ranges = &.{.{ .from = 2, .to = 30 }}, .uses = &.{ 2, 4 } }, // keep
+    });
+    defer freeFixture(mem, intervals);
+
+    _ = try linearScan(mem, intervals, 1);
+    const saves = try computeSaves(mem, intervals, &.{6});
+    defer saves.deinit(mem);
+
+    const evict = &intervals[0];
+    const keep = &intervals[1];
+    try testing.expectEqual(null, evict.assigned);
+    try testing.expect(evict.spill_slot != null);
+    try testing.expectEqual(0, keep.assigned);
+
+    try testing.expectEqual(1, saves.entries.len);
+    // Only the value in a register; the spilled one is absent.
+    try testing.expectEqual(maskOf(&.{0}), saves.get(6));
+}
+
+test "computeSaves drops a value in a lifetime hole across the call" {
+    const mem = testing.allocator;
+    // `hole` holds a register but is dead across the call at 8 — it lives [2,6)
+    // then [12,20), and 8 sits in the gap. It must not be saved there. `live`
+    // spans the call and must be.
+    const intervals = try idFixture(mem, 9, &.{
+        .{ .id = 0, .ranges = &.{ .{ .from = 2, .to = 6 }, .{ .from = 12, .to = 20 } }, .uses = &.{ 2, 12 } }, // hole
+        .{ .id = 1, .ranges = &.{.{ .from = 3, .to = 20 }}, .uses = &.{ 3, 19 } }, // live across
+    });
+    defer freeFixture(mem, intervals);
+
+    _ = try linearScan(mem, intervals, 8);
+    const saves = try computeSaves(mem, intervals, &.{8});
+    defer saves.deinit(mem);
+
+    try testing.expectEqual(1, saves.entries.len);
+    try testing.expectEqual(maskOf(&.{intervals[1].assigned.?}), saves.get(8));
 }
