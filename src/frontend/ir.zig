@@ -20,6 +20,8 @@ pub const InstructionName = enum {
     invokeblock,
     invokebuiltin,
     getparam,
+    param_layout,
+    gather_rest,
     get_ep,
     getlocal,
     setlocal,
@@ -115,7 +117,9 @@ pub const Instruction = union(InstructionName) {
         name: []const u8,
         cref: *Insn,
         func: *Function,
-        arity: u8,
+        /// Dispatch arity, CRuby-signed: `required` when exact, `-(required+1)` when
+        /// the method has a `*rest` parameter. See `function.Arity.dispatchArity`.
+        arity: i8,
     },
 
     definesmethod: struct {
@@ -123,7 +127,8 @@ pub const Instruction = union(InstructionName) {
         name: []const u8,
         cref: *Insn,
         func: *Function,
-        arity: u8,
+        /// Dispatch arity, CRuby-signed. See `define_method`.
+        arity: i8,
     },
 
     define_module: struct {
@@ -177,6 +182,14 @@ pub const Instruction = union(InstructionName) {
 
     getparam: struct {
         index: usize,
+    },
+
+    param_layout: struct {},
+
+    gather_rest: struct {
+        layout: *Insn,
+        first: u16,
+        slots: std.ArrayList(*Insn),
     },
 
     get_ep: struct {
@@ -366,13 +379,18 @@ pub const Instruction = union(InstructionName) {
             .loadblock,
             .blockself,
             .getparam,
+            // Recovers the caller's `CallInfo` from immutable frame/ISeq state — a pure
+            // read, so an unused one is dead.
+            .param_layout,
             .get_ep,
             .phi,
             .tst,
             => .Empty,
 
-            // Fresh allocations: `Allocator` only, so an unused one is dead.
-            .loadstr, .makeblock, .new_hash, .new_array => Effect.writeOnly(.Allocator),
+            // Fresh allocations: `Allocator` only, so an unused one is dead. `gather_rest`
+            // reads only incoming argument registers (not the heap) and allocates the
+            // rest Array.
+            .loadstr, .makeblock, .new_hash, .new_array, .gather_rest => Effect.writeOnly(.Allocator),
 
             // Env frame slots.
             .getlocal => Effect.readOnly(.Locals),
@@ -453,6 +471,7 @@ pub const Instruction = union(InstructionName) {
             .phi => |*x| x.params.deinit(alloc),
             .invokeblock => |*x| x.params.deinit(alloc),
             .invokebuiltin => |*x| x.params.deinit(alloc),
+            .gather_rest => |*x| x.slots.deinit(alloc),
             else => {},
         }
     }

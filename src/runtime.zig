@@ -820,6 +820,15 @@ pub const Runtime = struct {
         );
     }
 
+    /// `ArgumentError` for a variadic method (a `*rest` parameter): only a lower bound.
+    pub fn raiseArityAtLeast(self: *Runtime, given: usize, min: usize) Error {
+        return self.raisef(
+            self.eArgumentError,
+            "wrong number of arguments (given {d}, expected {d}+)",
+            .{ given, min },
+        );
+    }
+
     /// The name of `v`'s class, for a message that has to say what something is.
     pub fn nameOfClassOf(self: *const Runtime, v: Value) []const u8 {
         return self.classOf(v).cast(RClass).class2name();

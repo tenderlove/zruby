@@ -86,8 +86,8 @@ pub const LirInsn = union(enum) {
     set_constant: struct { cref: Reg, name: []const u8, src: Reg },
     get_cbase: struct { dst: Reg, cref: Reg },
     tst: struct { dst: Reg, src: Reg },
-    define_method: struct { cref: Reg, name: []const u8, func: *Function, arity: u8 },
-    definesmethod: struct { recv: Reg, cref: Reg, name: []const u8, func: *Function, arity: u8 },
+    define_method: struct { cref: Reg, name: []const u8, func: *Function, arity: i8 },
+    definesmethod: struct { recv: Reg, cref: Reg, name: []const u8, func: *Function, arity: i8 },
     define_module: struct { cbase: Reg, cref: Reg, name: []const u8, func: *Function },
     define_class: struct { cbase: Reg, cref: Reg, super: Reg, name: []const u8, func: *Function },
 
@@ -135,6 +135,8 @@ pub const LirInsn = union(enum) {
     push_arg: struct { src: Reg },
     load_incoming: struct { dst: Reg, back: u16 },
     drop_args: struct { count: u16 },
+    param_layout: struct { dst: Reg },
+    gather_rest: struct { dst: Reg, first: u16, layout: Reg },
 };
 
 /// Allocate registers for `func` and lower it to a flat LIR.
@@ -410,16 +412,16 @@ const Op = struct {
             .get_exception => |l| op.setWrite(l.dst, node),
             .get_global => |l| op.setWrite(l.dst, node),
             .get_ep => |l| op.setWrite(l.dst, node),
+            .param_layout => |l| op.setWrite(l.dst, node),
 
             // Neither: `frame_teardown` is appended against the `leave` it precedes,
             // and `jump` against the terminator it came from.
             .frame_setup, .frame_teardown, .jump, .drop_args => {},
 
-            // The calling convention records at the emitter, and the three
-            // propagating forms never come through here.
             .call,
             .invoke_block,
             .invoke_builtin,
+            .gather_rest,
             .mov,
             .load,
             .store,
@@ -658,6 +660,10 @@ const LirAssembler = struct {
             .invokeblock => |x| try self.emitInvokeBlock(mem, insn, x),
             .invokebuiltin => |x| try self.emitInvokeBuiltin(mem, insn, x),
             .call => |x| try self.emitCall(mem, insn, x),
+            .param_layout => try self.append(mem, insn, .{ .param_layout = .{
+                .dst = site.write(insn),
+            } }),
+            .gather_rest => |x| try self.emitGatherRest(mem, &site, insn, x),
 
             .get_ep => |x| try self.append(mem, insn, .{ .get_ep = .{
                 .dst = site.write(insn),
@@ -752,6 +758,36 @@ const LirAssembler = struct {
         } });
 
         try emitResultTail(mem, out, insn, saved);
+    }
+
+    /// `def foo(a, *rest)`: gather the incoming arguments at `[first, argc)` into the
+    /// rest Array
+    fn emitGatherRest(
+        out: *LirAssembler,
+        mem: std.mem.Allocator,
+        site: *Site,
+        insn: *Insn,
+        gr: @FieldType(ir.Instruction, "gather_rest"),
+    ) !void {
+        var parallel: std.ArrayList(Move) = .empty;
+        defer parallel.deinit(out.arena);
+        var op: Op = .{};
+        for (gr.slots.items, 0..) |slot, j| {
+            try passArg(out.arena, &parallel, &op, out.layout, slot, arg(@intCast(gr.first + j)));
+        }
+        try out.emitParallel(mem, parallel.items);
+
+        // After the copy: a reload here lands between it and the op, never inside it.
+        const layout_reg = try site.read(gr.layout);
+        op.addRead(layout_reg, gr.layout);
+
+        const dst = site.write(insn);
+        op.setWrite(dst, insn);
+        try out.appendOp(mem, op, .{ .gather_rest = .{
+            .dst = dst,
+            .first = gr.first,
+            .layout = layout_reg,
+        } });
     }
 
     fn emitMove(out: *LirAssembler, mem: std.mem.Allocator, src: Home, dst: Home) !void {
@@ -2089,6 +2125,8 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
         .push_arg => "push_arg",
         .load_incoming => "load_incoming",
         .drop_args => "drop_args",
+        .param_layout => "param_layout",
+        .gather_rest => "gather_rest",
     });
 
     switch (insn) {
@@ -2262,6 +2300,12 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try w.print(", fp-{d}", .{x.back});
         },
         .drop_args => |x| try w.print("{d}", .{x.count}),
+        .param_layout => |x| try writeReg(x.dst, w),
+        .gather_rest => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", first={d}, layout=", .{x.first});
+            try writeReg(x.layout, w);
+        },
     }
 }
 

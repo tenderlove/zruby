@@ -121,8 +121,9 @@ pub const VM = struct {
     stack: []Value,
     sp: usize = 0,
     fp: ?usize = null,
-    /// Nesting level of `callISeqMethod`, checked against `max_reentry_depth`.
     reentry_depth: usize = 0,
+    // call_info staging area for when we do Zig -> Ruby calls
+    pending_call_info: Value = Value.absent,
 
     pub fn init(mem: std.mem.Allocator) !*VM {
         const vm = try mem.create(VM);
@@ -458,11 +459,20 @@ pub const VM = struct {
                     continue :vm v.opAt(pc);
                 };
                 const m = mv.cast(RMethod);
-                // `argc` counts the receiver; `arity` does not.
-                if (m.arity >= 0 and @as(usize, @intCast(m.arity)) != info.argc - 1) {
-                    const err = self.rt.raiseArity(info.argc - 1, m.arity);
-                    try self.intoHandler(err, cursor, entry_sp);
-                    continue :vm v.opAt(pc);
+                const given = info.argc - 1;
+                if (m.arity >= 0) {
+                    if (@as(usize, @intCast(m.arity)) != given) {
+                        const err = self.rt.raiseArity(given, m.arity);
+                        try self.intoHandler(err, cursor, entry_sp);
+                        continue :vm v.opAt(pc);
+                    }
+                } else {
+                    const min: usize = @intCast(-m.arity - 1);
+                    if (given < min) {
+                        const err = self.rt.raiseArityAtLeast(given, min);
+                        try self.intoHandler(err, cursor, entry_sp);
+                        continue :vm v.opAt(pc);
+                    }
                 }
                 // A private method is reachable only through a `self` receiver.
                 if (!info.flags.self_call and m.visibility == .private) {
@@ -835,6 +845,48 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
+            .param_layout => {
+                const x: ParamLayout = @bitCast(v.words[pc]);
+                const ret_pc: usize = @intCast(self.stack[fp + frame_ret_pc].toInt());
+                if (ret_pc == 0) { // Caller is a Zig frame
+                    regs[x.dst] = self.pending_call_info;
+                } else {
+                    const caller_fp: usize = @intCast(self.stack[fp + frame_prev_fp].toInt());
+                    const caller_iseq = method_mod.codeIseq(self.stack[caller_fp + frame_method]).cast(RISeq);
+                    const call: Call = @bitCast(caller_iseq.insns()[ret_pc - 1]);
+                    regs[x.dst] = caller_iseq.callInfoSlice()[call.ci];
+                }
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
+            // Build the `*rest` Array from the incoming arguments at `[first, argc)`.
+            // Those in the register window are read out of `arg(first..)`; any past it
+            // sit below `fp` where the caller pushed them, the same slots `load_incoming`
+            // reads. `push` roots each value across its own growth, and the array is held
+            // across the loop, so a collection here is safe.
+            .gather_rest => {
+                const x: GatherRest = @bitCast(v.words[pc]);
+                const info = CallInfo.fromValue(regs[x.layout]);
+                const argc: usize = info.argc;
+                self.sp = sp;
+
+                const n = if (argc > x.first) argc - x.first else 0;
+                const scope = self.rt.heap.scope();
+                defer scope.release();
+                const arr = scope.holdRef(try RArray.init(&self.rt.heap, n, self.rt.cArray));
+                var i: usize = x.first;
+                while (i < argc) : (i += 1) {
+                    const val = if (i < lir.max_args)
+                        regs[lir.arg(@intCast(i))]
+                    else
+                        self.stack[fp - (argc - i)];
+                    try arr.get().cast(RArray).push(&self.rt.heap, val);
+                }
+                regs[x.dst] = arr.get();
+                v.reload();
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
             .drop_args => {
                 const x: DropArgs = @bitCast(v.words[pc]);
                 sp -= x.count;
@@ -889,6 +941,12 @@ pub const VM = struct {
         self.stack[frame_at + frame_ret_pc] = Value.fromInt(0);
         self.stack[frame_at + frame_method] = method;
         self.stack[frame_at + frame_block] = .qnil;
+
+        self.pending_call_info = (CallInfo{
+            .name = @enumFromInt(0),
+            .argc = @intCast(args.len + 1),
+            .flags = .{},
+        }).toValue();
 
         self.fp = frame_at;
         // Published before `run` so the saved file and the header are both inside
@@ -1065,8 +1123,10 @@ pub const SetConstant = packed struct(u64) { op: Op, cref: u8, src: u8, sym: u16
 pub const CbaseGet = packed struct(u64) { op: Op, dst: u8, cref: u8, _pad: u40 = 0 };
 /// `sym`, here and in `Call`, indexes the ISeq's symbol pool: a method name is an id,
 /// resolved once at encode time rather than looked up per call.
-pub const Def = packed struct(u64) { op: Op, cref: u8, sym: u16, child: u16, arity: u8, _pad: u8 = 0 };
-pub const DefS = packed struct(u64) { op: Op, recv: u8, cref: u8, sym: u16, child: u16, arity: u8 };
+pub const Def = packed struct(u64) { op: Op, cref: u8, sym: u16, child: u16, arity: i8, _pad: u8 = 0 };
+pub const DefS = packed struct(u64) { op: Op, recv: u8, cref: u8, sym: u16, child: u16, arity: i8 };
+pub const ParamLayout = packed struct(u64) { op: Op, dst: u8, _pad: u48 = 0 };
+pub const GatherRest = packed struct(u64) { op: Op, dst: u8, layout: u8, first: u16, _pad: u24 = 0 };
 pub const DefModule = packed struct(u64) { op: Op, cbase: u8, cref: u8, sym: u16, child: u16, _pad: u8 = 0 };
 pub const DefClass = packed struct(u64) { op: Op, cbase: u8, cref: u8, super: u8, sym: u16, child: u16 };
 pub const MakeBlock = packed struct(u64) { op: Op, dst: u8, self: u8, cref: u8, blk: u8, child: u16, arity: u8 };
@@ -1131,6 +1191,8 @@ pub const Encoded = union(Op) {
     push_arg: PushArg,
     load_incoming: LoadIncoming,
     drop_args: DropArgs,
+    param_layout: ParamLayout,
+    gather_rest: GatherRest,
 };
 
 /// The checked read, for the disassembler and for tests.
@@ -1182,6 +1244,8 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .push_arg => .{ .push_arg = @bitCast(word) },
         .load_incoming => .{ .load_incoming = @bitCast(word) },
         .drop_args => .{ .drop_args = @bitCast(word) },
+        .param_layout => .{ .param_layout = @bitCast(word) },
+        .gather_rest => .{ .gather_rest = @bitCast(word) },
         _ => error.InvalidOpcode,
     };
 }
@@ -1423,6 +1487,13 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
         .call => |x| @bitCast(Call{
             .op = .call,
             .ci = try p.callInfoIndex(x.name, x.argc, x.has_block, x.self_call),
+        }),
+        .param_layout => |x| @bitCast(ParamLayout{ .op = .param_layout, .dst = try p.reg(x.dst) }),
+        .gather_rest => |x| @bitCast(GatherRest{
+            .op = .gather_rest,
+            .dst = try p.reg(x.dst),
+            .layout = try p.reg(x.layout),
+            .first = x.first,
         }),
         .push2 => |x| @bitCast(Pair{ .op = .push2, .a = try p.reg(x.a), .b = try p.reg(x.b) }),
         .pop2 => |x| @bitCast(Pair{ .op = .pop2, .a = try p.reg(x.a), .b = try p.reg(x.b) }),
@@ -1696,6 +1767,8 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
         .push_arg => |x| .{ .push_arg = .{ .src = x.src } },
         .load_incoming => |x| .{ .load_incoming = .{ .dst = x.dst, .back = x.back } },
         .drop_args => |x| .{ .drop_args = .{ .count = x.count } },
+        .param_layout => |x| .{ .param_layout = .{ .dst = x.dst } },
+        .gather_rest => |x| .{ .gather_rest = .{ .dst = x.dst, .first = x.first, .layout = x.layout } },
     };
 }
 
@@ -2017,7 +2090,7 @@ test "the widest layout occupies the bits it claims to" {
         .brif = .{ .cond = 3, .truthy = 11, .falsy = 22 },
     });
     try testing.expectEqual(want, word);
-    try testing.expectEqual(@as(u64, 26), @intFromEnum(Op.brif));
+    try testing.expectEqual(26, @intFromEnum(Op.brif));
 }
 
 test "define_method encodes a child index and a pooled name" {
@@ -2039,12 +2112,12 @@ test "define_method encodes a child index and a pooled name" {
         .define_method = .{ .cref = 5, .name = "bar", .func = cfg.children[1], .arity = 2 },
     });
     const def = (try decode(word)).define_method;
-    try testing.expectEqual(@as(u16, 1), def.child);
+    try testing.expectEqual(1, def.child);
     try testing.expectEqualStrings("bar", vm.rt.symbols.nameOf(pools.symbols.items[def.sym]));
     // The two operands sharing the word with `sym` and `child`: a layout that
     // overlapped them would still read the child index back correctly.
-    try testing.expectEqual(@as(u8, 5), def.cref);
-    try testing.expectEqual(@as(u8, 2), def.arity);
+    try testing.expectEqual(5, def.cref);
+    try testing.expectEqual(2, def.arity);
 
     // A function that is not a child of this one cannot be named by an index into a
     // list it is absent from, and silently encoding 0 would call the wrong method.
@@ -2072,12 +2145,12 @@ test "define_class encodes a child index and a pooled name" {
         .define_class = .{ .cbase = 3, .cref = 5, .super = 7, .name = "Bar", .func = cfg.children[1] },
     });
     const dc = (try decode(word)).define_class;
-    try testing.expectEqual(@as(u16, 1), dc.child);
+    try testing.expectEqual(1, dc.child);
     try testing.expectEqualStrings("Bar", vm.rt.symbols.nameOf(pools.symbols.items[dc.sym]));
     // The three register operands sharing the word with `sym` and `child`.
-    try testing.expectEqual(@as(u8, 3), dc.cbase);
-    try testing.expectEqual(@as(u8, 5), dc.cref);
-    try testing.expectEqual(@as(u8, 7), dc.super);
+    try testing.expectEqual(3, dc.cbase);
+    try testing.expectEqual(5, dc.cref);
+    try testing.expectEqual(7, dc.super);
 }
 
 test "define_module encodes a child index and a pooled name" {
@@ -2099,12 +2172,12 @@ test "define_module encodes a child index and a pooled name" {
         .define_module = .{ .cbase = 3, .cref = 5, .name = "Bar", .func = cfg.children[1] },
     });
     const dm = (try decode(word)).define_module;
-    try testing.expectEqual(@as(u16, 1), dm.child);
+    try testing.expectEqual(1, dm.child);
     try testing.expectEqualStrings("Bar", vm.rt.symbols.nameOf(pools.symbols.items[dm.sym]));
     // `DefModule` has no `super`, so `sym` and `child` sit where `define_class` puts
     // `super` and `sym`. Decoding through the wrong struct reads these as garbage.
-    try testing.expectEqual(@as(u8, 3), dm.cbase);
-    try testing.expectEqual(@as(u8, 5), dm.cref);
+    try testing.expectEqual(3, dm.cbase);
+    try testing.expectEqual(5, dm.cref);
 }
 
 test "make_block encodes a child index, three registers, and an arity" {
@@ -2126,12 +2199,12 @@ test "make_block encodes a child index, three registers, and an arity" {
         .make_block = .{ .dst = 2, .self = 3, .cref = 4, .blk = 5, .arity = 1, .func = cfg.children[1] },
     });
     const mb = (try decode(word)).make_block;
-    try testing.expectEqual(@as(u16, 1), mb.child);
-    try testing.expectEqual(@as(u8, 2), mb.dst);
-    try testing.expectEqual(@as(u8, 3), mb.self);
-    try testing.expectEqual(@as(u8, 4), mb.cref);
-    try testing.expectEqual(@as(u8, 5), mb.blk);
-    try testing.expectEqual(@as(u8, 1), mb.arity);
+    try testing.expectEqual(1, mb.child);
+    try testing.expectEqual(2, mb.dst);
+    try testing.expectEqual(3, mb.self);
+    try testing.expectEqual(4, mb.cref);
+    try testing.expectEqual(5, mb.blk);
+    try testing.expectEqual(1, mb.arity);
 }
 
 test "call round-trips its has_block bit" {
@@ -2177,15 +2250,15 @@ test "the pools dedup" {
     // More instructions than pool entries, which is the property being tested — the
     // tables are not just short, they are short *because* of the dedup.
     try testing.expect(iseq.ptr().insn_len > 6);
-    try testing.expectEqual(@as(usize, 1), iseq.ptr().callInfoSlice().len);
+    try testing.expectEqual(1, iseq.ptr().callInfoSlice().len);
     try testing.expectEqualStrings("puts", vm.rt.symbols.nameOf(CallInfo.fromValue(iseq.ptr().callInfoSlice()[0]).name));
 
     var zeros: usize = 0;
     for (iseq.ptr().insns()) |word| {
         if ((try decode(word)) == .load_const) zeros += 1;
     }
-    try testing.expectEqual(@as(usize, 3), zeros);
-    try testing.expectEqual(@as(usize, 1), iseq.ptr().constSlice().len);
+    try testing.expectEqual(3, zeros);
+    try testing.expectEqual(1, iseq.ptr().constSlice().len);
     try testing.expectEqual(Value.fromInt(0), iseq.ptr().constSlice()[0]);
 
     // No `new_string` in this program, so the literal pool is not merely empty — it was
@@ -2236,7 +2309,9 @@ test "decode rejects a word that is not an instruction" {
     try testing.expectError(error.InvalidOpcode, decode(0xffff_ffff_ffff_ffff));
     try testing.expectError(error.InvalidOpcode, decode(op_count));
     // And the last valid opcode is valid, so the boundary above is the right one.
-    try testing.expectEqual(Op.drop_args, @as(Op, try decode(op_count - 1)));
+    // Keyed off the generated enum rather than a hardcoded name so adding an opcode
+    // moves the boundary without touching this.
+    try testing.expectEqual(@as(Op, @enumFromInt(op_count - 1)), @as(Op, try decode(op_count - 1)));
 }
 
 test "one word per instruction, so a lir target is already a word index" {
@@ -2976,7 +3051,7 @@ test "the root scan reports exactly the heap slots in the register file and the 
         var scan: Scan = .{ .target = result };
         vm.forEachRoot(&scan, Scan.visit);
         try testing.expect(scan.target_hits >= 1);
-        try testing.expectEqual(@as(usize, 0), scan.immediates);
+        try testing.expectEqual(0, scan.immediates);
     }
 
     // For an *exact* count the test has to own the file, because which registers the
@@ -2994,7 +3069,7 @@ test "the root scan reports exactly the heap slots in the register file and the 
     // `classes` entry and the constant `bootstrap` bound to it.
     var base: Scan = .{};
     vm.forEachRoot(&base, Scan.visit);
-    try testing.expectEqual(@as(usize, 0), base.immediates);
+    try testing.expectEqual(0, base.immediates);
 
     vm.regs[lir.ret] = try vm.rt.newString("live in a register");
     vm.regs[1] = Value.fromInt(7);
@@ -3014,8 +3089,8 @@ test "the root scan reports exactly the heap slots in the register file and the 
     // this asserted before — held just as well with every immediate visited and the slot
     // above `sp` reported as a root.
     try testing.expectEqual(base.visited + 2, scan.visited);
-    try testing.expectEqual(@as(usize, 0), scan.immediates);
-    try testing.expectEqual(@as(usize, 0), scan.forbidden_hits);
+    try testing.expectEqual(0, scan.immediates);
+    try testing.expectEqual(0, scan.forbidden_hits);
 }
 
 test "a frame entered over a used stack region exposes none of the previous frame's slots" {
@@ -3429,6 +3504,39 @@ fn expectRaise(
     const exc = vm.rt.errinfo;
     try testing.expectEqual(@field(vm.rt.*, class_field), vm.rt.classOf(exc));
     try testing.expectEqualStrings(message, exc.cast(RException).message.cast(RString).slice());
+}
+
+test "a *rest parameter gathers the trailing arguments into an Array" {
+    const mem = testing.allocator;
+    const cases = [_]struct { src: []const u8, want: i64 }{
+        // Bare rest: every argument is gathered.
+        .{ .src = "def f(*r); r.length; end; f(1, 2, 3)", .want = 3 },
+        .{ .src = "def f(*r); r[0]; end; f(99)", .want = 99 },
+        // A leading required takes the first argument; the rest gathers the tail.
+        .{ .src = "def f(a, *r); r.length; end; f(10, 20, 30, 40)", .want = 3 },
+        .{ .src = "def f(a, *r); r[1]; end; f(10, 20, 30, 40)", .want = 30 },
+        // No trailing arguments: the rest is an empty (but real) Array.
+        .{ .src = "def f(a, *r); r.length; end; f(1)", .want = 0 },
+        // More arguments than the register window (max_args = 8): the overflow is read
+        // back off the stack, so the count still comes out right.
+        .{ .src = "def f(*r); r.length; end; f(1,2,3,4,5,6,7,8,9,10,11,12)", .want = 12 },
+        .{ .src = "def f(a, *r); r[8]; end; f(0,1,2,3,4,5,6,7,8,9,10)", .want = 9 },
+    };
+    for (cases) |c| {
+        const vm = try VM.init(mem);
+        defer vm.deinit(mem);
+        const result = try evalInVM(vm, mem, c.src);
+        try testing.expectEqual(Value.fromInt(c.want), result);
+    }
+}
+
+test "a *rest method still rejects too few arguments" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    // `def f(a, b, *r)` needs at least two arguments.
+    try testing.expectError(error.RubyException, evalInVM(vm, mem, "def f(a, b, *r); r; end; f(1)"));
+    try testing.expectEqual(vm.rt.eArgumentError, vm.rt.classOf(vm.rt.errinfo));
 }
 
 test "Object.new makes an instance of the class it was sent to" {

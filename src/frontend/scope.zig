@@ -382,7 +382,7 @@ pub const Scope = struct {
         return cfg_ptr;
     }
 
-    pub fn pushDefineMethod(self: *Scope, name: []const u8, cref: *Insn, func: *Function, arity: u8) !*Insn {
+    pub fn pushDefineMethod(self: *Scope, name: []const u8, cref: *Insn, func: *Function, arity: i8) !*Insn {
         try self.children.append(self.allocator, func);
         return try self.pushInsn(.{ .define_method = .{
             .name = name,
@@ -392,7 +392,7 @@ pub const Scope = struct {
         } });
     }
 
-    pub fn pushDefinesMethod(self: *Scope, recv: *Insn, name: []const u8, cref: *Insn, func: *Function, arity: u8) !*Insn {
+    pub fn pushDefinesMethod(self: *Scope, recv: *Insn, name: []const u8, cref: *Insn, func: *Function, arity: i8) !*Insn {
         try self.children.append(self.allocator, func);
         return try self.pushInsn(.{ .definesmethod = .{
             .recv = recv,
@@ -485,6 +485,18 @@ pub const Scope = struct {
 
     pub fn pushGetParam(self: *Scope, index: usize) !*Insn {
         return try self.pushInsn(.{ .getparam = .{ .index = index } });
+    }
+
+    pub fn pushParamLayout(self: *Scope) !*Insn {
+        return try self.pushInsn(.{ .param_layout = .{} });
+    }
+
+    pub fn pushGatherRest(self: *Scope, layout: *Insn, first: u16, slots: std.ArrayList(*Insn)) !*Insn {
+        return try self.pushInsn(.{ .gather_rest = .{
+            .layout = layout,
+            .first = first,
+            .slots = slots,
+        } });
     }
 
     pub fn pushGetEp(self: *Scope, depth: u16) !*Insn {

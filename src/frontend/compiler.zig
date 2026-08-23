@@ -7,6 +7,7 @@ const BasicBlock = @import("basic_block.zig").BasicBlock;
 const Scope = @import("scope.zig").Scope;
 const Value = @import("../value.zig").Value;
 const vm_interp = @import("../backends/vm/interpreter.zig");
+const lir = @import("../backends/vm/lir.zig");
 const Runtime = @import("../runtime.zig").Runtime;
 
 const c = @import("prism_c");
@@ -400,12 +401,20 @@ pub const Compiler = struct {
         const cref = try scope.readVariable("%cref", scope.currentBlock());
 
         const requireds: usize = if (node.*.parameters) |params| params.*.requireds.size else 0;
-        if (requireds > std.math.maxInt(u8)) return error.NotImplementedError;
+        const has_rest = if (node.*.parameters) |params| params.*.rest != null else false;
+        // `dispatchArity` is a signed i8, so `required` has to leave room for the
+        // `-(required+1)` variadic encoding.
+        if (requireds >= std.math.maxInt(i8)) return error.NotImplementedError;
+
+        const arity = (function.Arity{
+            .required = @intCast(requireds),
+            .has_rest = has_rest,
+        }).dispatchArity();
 
         if (recv_op) |recv| {
-            _ = try scope.pushDefinesMethod(recv, method_name, cref, method_cfg, @intCast(requireds));
+            _ = try scope.pushDefinesMethod(recv, method_name, cref, method_cfg, arity);
         } else {
-            _ = try scope.pushDefineMethod(method_name, cref, method_cfg, @intCast(requireds));
+            _ = try scope.pushDefineMethod(method_name, cref, method_cfg, arity);
         }
 
         // FIXME: We need to return a symbol here
@@ -676,7 +685,10 @@ pub const Compiler = struct {
             keywords_list = &params.*.keywords;
             posts_list = &params.*.posts;
 
-            scope.arity = .{ .required = @intCast(params.*.requireds.size) };
+            scope.arity = .{
+                .required = @intCast(params.*.requireds.size),
+                .has_rest = params.*.rest != null,
+            };
 
             // `nodes` is null when the list is empty (`def foo(&b)`), and
             // slicing a null [*c] pointer traps even at length zero.
@@ -693,6 +705,33 @@ pub const Compiler = struct {
                         try scope.writeVariable(name, scope.currentBlock(), value);
                     }
                 }
+            }
+
+            // `def foo(a, *rest)`: gather the arguments past the requireds into an Array.
+            // `param_layout` recovers the caller's argument count; `gather_rest` reads the
+            // register-resident rest arguments (`getparam(first..max_args-1)`, listed so
+            // the allocator keeps those arg registers live) plus any stack overflow. Only
+            // leading requireds + rest is handled — optionals/posts alongside a rest
+            // parameter shift where the rest begins and are not supported yet.
+            if (params.*.rest) |rest_node| {
+                if (params.*.optionals.size > 0 or params.*.posts.size > 0) return error.NotImplementedError;
+                if (c.PM_NODE_TYPE(rest_node) != c.PM_REST_PARAMETER_NODE) return error.NotImplementedError;
+                const rp: *const c.pm_rest_parameter_node_t = @ptrCast(rest_node);
+                if (rp.*.name == 0) return error.NotImplementedError; // anonymous `*`
+
+                const first = param_base + params.*.requireds.size;
+
+                // The register-resident rest arguments, emitted first: every `getparam`
+                // has to sit in the entry prologue, ahead of `param_layout`.
+                var slots: std.ArrayList(*Insn) = .empty;
+                var idx = first;
+                while (idx < lir.max_args) : (idx += 1) {
+                    try slots.append(cc.allocator, try scope.pushGetParam(idx));
+                }
+
+                const layout = try scope.pushParamLayout();
+                const rest = try scope.pushGatherRest(layout, @intCast(first), slots);
+                try scope.writeVariable(cc.stringFromId(rp.*.name), scope.currentBlock(), rest);
             }
 
             // `def foo(&b)`: an RBlock is first-class, so reifying the block

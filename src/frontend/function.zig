@@ -153,10 +153,23 @@ pub const Arity = struct {
     /// Required positional parameters, receiver excluded.
     required: u16 = 0,
 
-    /// Incoming argument count with the receiver — what a caller passes and the
-    /// prologue distributes across parameters.
+    /// A trailing `*rest` parameter gathers the excess positionals into an Array,
+    /// so the callee accepts `required` or more arguments rather than exactly
+    /// `required`. Optional/post/keyword counts join this as the convention grows.
+    has_rest: bool = false,
+
+    /// Minimum incoming argument count with the receiver — what a fixed-arity
+    /// caller passes and the prologue distributes across parameters. With `has_rest`
+    /// the real count can be larger; the rest gather reads the actual argc at runtime.
     pub fn argc(self: Arity) u16 {
         return self.required + 1;
+    }
+
+    /// The dispatch arity in CRuby's signed convention: `required` when exact,
+    /// `-(required + 1)` when variadic (a lower bound). Stored in `RMethod.arity`.
+    pub fn dispatchArity(self: Arity) i8 {
+        const req: i8 = @intCast(self.required);
+        return if (self.has_rest) -(req + 1) else req;
     }
 };
 
