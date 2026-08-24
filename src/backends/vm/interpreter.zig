@@ -316,6 +316,16 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
+            .fixnum_add_imm => {
+                const x: FixnumAddImm = @bitCast(v.words[pc]);
+                const src = regs[x.src];
+                std.debug.assert(src.isFixnum());
+                const sum = src.toInt() + @as(i64, x.imm);
+                std.debug.assert(Value.fixnumFits(sum));
+                regs[x.dst] = Value.fromInt(sum);
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
             .new_hash => {
                 const x: NewHash = @bitCast(v.words[pc]);
                 // Allocates, so publish `sp` first and reload the cached views
@@ -1098,6 +1108,7 @@ pub const Op = opEnum: {
 const op_count = @typeInfo(Op).@"enum".field_names.len;
 
 pub const Mov = packed struct(u64) { op: Op, dst: u8, src: u8, _pad: u40 = 0 };
+pub const FixnumAddImm = packed struct(u64) { op: Op, dst: u8, src: u8, imm: i16, _pad: u24 = 0 };
 /// Same bits as `Mov`, deliberately a different type: a push names two stack
 /// operands rather than a destination and a source, and a use site that reads
 /// `x.dst` off one of these has a bug the names should be able to catch.
@@ -1162,6 +1173,7 @@ pub const Encoded = union(Op) {
     set_constant: SetConstant,
     get_cbase: CbaseGet,
     tst: Mov,
+    fixnum_add_imm: FixnumAddImm,
     define_method: Def,
     definesmethod: DefS,
     define_module: DefModule,
@@ -1215,6 +1227,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .set_constant => .{ .set_constant = @bitCast(word) },
         .get_cbase => .{ .get_cbase = @bitCast(word) },
         .tst => .{ .tst = @bitCast(word) },
+        .fixnum_add_imm => .{ .fixnum_add_imm = @bitCast(word) },
         .define_method => .{ .define_method = @bitCast(word) },
         .definesmethod => .{ .definesmethod = @bitCast(word) },
         .define_module => .{ .define_module = @bitCast(word) },
@@ -1385,6 +1398,12 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
     return switch (insn) {
         .mov => |x| @bitCast(Mov{ .op = .mov, .dst = try p.reg(x.dst), .src = try p.reg(x.src) }),
         .tst => |x| @bitCast(Mov{ .op = .tst, .dst = try p.reg(x.dst), .src = try p.reg(x.src) }),
+        .fixnum_add_imm => |x| @bitCast(FixnumAddImm{
+            .op = .fixnum_add_imm,
+            .dst = try p.reg(x.dst),
+            .src = try p.reg(x.src),
+            .imm = x.imm,
+        }),
         .load => |x| @bitCast(Load{ .op = .load, .dst = try p.reg(x.dst), .slot = x.slot }),
         .store => |x| @bitCast(Store{ .op = .store, .src = try p.reg(x.src), .slot = x.slot }),
         .load_cref => |x| @bitCast(CrefLoad{ .op = .load_cref, .dst = try p.reg(x.dst) }),
@@ -1685,6 +1704,7 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
             .src = x.src,
         } },
         .tst => |x| .{ .tst = .{ .dst = x.dst, .src = x.src } },
+        .fixnum_add_imm => |x| .{ .fixnum_add_imm = .{ .dst = x.dst, .src = x.src, .imm = x.imm } },
         .get_cbase => |x| .{ .get_cbase = .{ .dst = x.dst, .cref = x.cref } },
         .define_method => |x| .{ .define_method = .{
             .cref = x.cref,
@@ -2084,13 +2104,16 @@ test "the widest layout occupies the bits it claims to" {
     // only raw bits can see. `brif` because it is the widest: three operands and a
     // pad, so a field at the wrong offset moves a value somewhere visible here.
     //
-    //   falsy 22 ─┐    truthy 11 ─┐   cond 3 ─┐  ┌─ op .brif = 26
-    const want: u64 = 0x0000_0016_000b_031a;
+    // `Op` is derived from `LirInsn`'s field order, so inserting an opcode above
+    // `brif` shifts this literal — expected maintenance, not a regression.
+    //
+    //   falsy 22 ─┐    truthy 11 ─┐   cond 3 ─┐  ┌─ op .brif = 27
+    const want: u64 = 0x0000_0016_000b_031b;
     const word = try encodeInsn(&pools, .{
         .brif = .{ .cond = 3, .truthy = 11, .falsy = 22 },
     });
     try testing.expectEqual(want, word);
-    try testing.expectEqual(26, @intFromEnum(Op.brif));
+    try testing.expectEqual(27, @intFromEnum(Op.brif));
 }
 
 test "define_method encodes a child index and a pooled name" {

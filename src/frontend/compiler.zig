@@ -860,22 +860,34 @@ pub const Compiler = struct {
     }
 
     fn compilePrimitiveCall(cc: *Compiler, scope: *Scope, node: *const c.pm_call_node_t, name: []const u8, tbl: []const primitive.Builtin) !*Insn {
-        const index = primitive.indexOf(tbl, name) orelse {
-            std.debug.print("unknown Primitive.{s}\n", .{name});
-            return error.NotImplementedError;
-        };
-
         var params: std.ArrayList(*Insn) = .empty;
         if (node.*.arguments) |argnode| {
             const args = argnode.*.arguments.nodes[0..argnode.*.arguments.size];
             for (args) |arg| try params.append(cc.allocator, try cc.compileNode(scope, arg));
         }
-        if (params.items.len != tbl[index].arity) {
-            std.debug.print("Primitive.{s} expects {d} args, got {d}\n", .{ name, tbl[index].arity, params.items.len });
-            return error.NotImplementedError;
+
+        if (primitive.Inlined.lookup(name)) |inl| {
+            defer params.deinit(cc.allocator);
+            try cc.checkPrimitiveArity(name, params.items.len, inl.arity());
+            return switch (inl) {
+                .rb_builtin_fixnum_inc => try scope.pushFixnumAddImm(params.items[0], 1),
+            };
         }
 
+        const index = primitive.indexOf(tbl, name) orelse {
+            params.deinit(cc.allocator);
+            std.debug.print("unknown Primitive.{s}\n", .{name});
+            return error.NotImplementedError;
+        };
+        try cc.checkPrimitiveArity(name, params.items.len, tbl[index].arity);
+
         return try scope.pushInvokeBuiltin(index, name, params);
+    }
+
+    fn checkPrimitiveArity(_: *Compiler, name: []const u8, given: usize, want: u8) !void {
+        if (given == want) return;
+        std.debug.print("Primitive.{s} expects {d} args, got {d}\n", .{ name, want, given });
+        return error.NotImplementedError;
     }
 
     fn compileParenthesesNode(cc: *Compiler, scope: *Scope, node: *const c.pm_parentheses_node_t) !*Insn {

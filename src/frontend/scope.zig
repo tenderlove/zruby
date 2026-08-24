@@ -468,6 +468,10 @@ pub const Scope = struct {
         } });
     }
 
+    pub fn pushFixnumAddImm(self: *Scope, src: *Insn, imm: i16) !*Insn {
+        return try self.pushInsn(.{ .fixnum_add_imm = .{ .src = src, .imm = imm } });
+    }
+
     pub fn pushCallWithBlock(self: *Scope, recv: *Insn, name: []const u8, params: std.ArrayList(*Insn), block: *Insn) !*Insn {
         return try self.pushInsn(.{ .call = .{
             .recv = recv,

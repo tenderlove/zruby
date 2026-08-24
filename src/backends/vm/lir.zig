@@ -86,6 +86,7 @@ pub const LirInsn = union(enum) {
     set_constant: struct { cref: Reg, name: []const u8, src: Reg },
     get_cbase: struct { dst: Reg, cref: Reg },
     tst: struct { dst: Reg, src: Reg },
+    fixnum_add_imm: struct { dst: Reg, src: Reg, imm: i16 },
     define_method: struct { cref: Reg, name: []const u8, func: *Function, arity: i8 },
     definesmethod: struct { recv: Reg, cref: Reg, name: []const u8, func: *Function, arity: i8 },
     define_module: struct { cbase: Reg, cref: Reg, name: []const u8, func: *Function },
@@ -362,6 +363,10 @@ const Op = struct {
                 op.addRead(l.src, node.data.tst.in);
                 op.setWrite(l.dst, node);
             },
+            .fixnum_add_imm => |l| {
+                op.addRead(l.src, node.data.fixnum_add_imm.src);
+                op.setWrite(l.dst, node);
+            },
             .new_hash => |l| {
                 op.addRead(l.size, node.data.new_hash.size);
                 op.setWrite(l.dst, node);
@@ -629,6 +634,11 @@ const LirAssembler = struct {
             .tst => |x| try self.append(mem, insn, .{ .tst = .{
                 .dst = site.write(insn),
                 .src = try site.read(x.in),
+            } }),
+            .fixnum_add_imm => |x| try self.append(mem, insn, .{ .fixnum_add_imm = .{
+                .dst = site.write(insn),
+                .src = try site.read(x.src),
+                .imm = x.imm,
             } }),
             .define_method => |x| try self.append(mem, insn, .{ .define_method = .{
                 .cref = try site.read(x.cref),
@@ -2022,6 +2032,7 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
         .set_constant => "setconst",
         .get_cbase => "getcbase",
         .tst => "tst",
+        .fixnum_add_imm => "fixadd",
         .define_method => "def",
         .definesmethod => "defs",
         .define_class => "defclass",
@@ -2099,6 +2110,12 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
             try writeReg(x.src, w);
+        },
+        .fixnum_add_imm => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", ", .{});
+            try writeReg(x.src, w);
+            try w.print(", {d}", .{x.imm});
         },
         .define_method => |x| {
             try writeReg(x.cref, w);

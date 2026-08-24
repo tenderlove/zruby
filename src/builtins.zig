@@ -85,6 +85,27 @@ test "builtins load and their methods dispatch" {
     try testing.expectEqual(8, (try vm.evalString(mem, "7.succ")).toInt());
 }
 
+test "Array#each survives redefinition of the methods it used to depend on" {
+    const mem = testing.allocator;
+
+    for ([_][]const u8{
+        "class Integer\n  def succ\n    self + 2\n  end\nend\n",
+        "class Integer\n  def ==(o)\n    true\n  end\nend\n",
+        "class Object\n  def !\n    false\n  end\nend\n",
+    }) |patch| {
+        const vm = try VM.init(mem);
+        defer vm.deinit(mem);
+
+        const src = try std.mem.concat(mem, u8, &.{
+            patch,
+            "sum = 0\n[1, 2, 3].each { |x| sum = sum + x }\nsum\n",
+        });
+        defer mem.free(src);
+
+        try testing.expectEqual(6, (try vm.evalString(mem, src)).toInt());
+    }
+}
+
 test "an escaped literal in the prelude survives the parse tree it came from" {
     const mem = testing.allocator;
     const vm = try VM.init(mem);

@@ -19,6 +19,7 @@ pub const InstructionName = enum {
     blockself,
     invokeblock,
     invokebuiltin,
+    fixnum_add_imm,
     getparam,
     param_layout,
     gather_rest,
@@ -178,6 +179,11 @@ pub const Instruction = union(InstructionName) {
         index: u16,
         name: []const u8,
         params: std.ArrayList(*Insn),
+    },
+
+    fixnum_add_imm: struct {
+        src: *Insn,
+        imm: i16,
     },
 
     getparam: struct {
@@ -385,6 +391,7 @@ pub const Instruction = union(InstructionName) {
             .get_ep,
             .phi,
             .tst,
+            .fixnum_add_imm,
             => .Empty,
 
             // Fresh allocations: `Allocator` only, so an unused one is dead. `gather_rest`

@@ -19,6 +19,22 @@ pub const table = [_]Builtin{
     .{ .name = "rb_builtin_ary_at", .func = &RArray.builtinAryAt, .arity = 2 },
 };
 
+pub const Inlined = enum {
+    /// `Primitive.rb_builtin_fixnum_inc(i)` -> `i + 1`, no dispatch.
+    rb_builtin_fixnum_inc,
+
+    pub fn lookup(name: []const u8) ?Inlined {
+        return std.meta.stringToEnum(Inlined, name);
+    }
+
+    /// Argument count, counting an explicit `self` if the primitive takes one.
+    pub fn arity(self: Inlined) u8 {
+        return switch (self) {
+            .rb_builtin_fixnum_inc => 1,
+        };
+    }
+};
+
 /// Resolve a `Primitive.<name>` call to its table index, or null if unknown.
 pub fn indexOf(tbl: []const Builtin, name: []const u8) ?u16 {
     for (tbl, 0..) |b, i| {

@@ -3,8 +3,7 @@ class Array
     i = 0
     until Primitive.rb_builtin_ary_at_end(self, i)
       yield Primitive.rb_builtin_ary_at(self, i)
-      #i = Primitive.rb_builtin_fixnum_inc(i)
-      i = i.succ
+      i = Primitive.rb_builtin_fixnum_inc(i)
     end
     self
   end

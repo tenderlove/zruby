@@ -1562,6 +1562,45 @@ test "next jumps to the loop header" {
 //   4 if_exit
 //   5 then    (`break 42`)
 //   6 exit    ← 2 preds: header (nil), then_of_if (loadi 42)
+// The point of lowering `Primitive.rb_builtin_fixnum_inc` to an instruction rather
+// than a table entry is that no dispatch survives compilation — that is what user
+// code cannot reach in to redefine. Asserted as the absence of `call` and
+// `invokebuiltin` rather than against a golden listing, because the absence *is*
+// the property.
+test "an inlined Primitive lowers to fixnum_add_imm with no dispatch left" {
+    const allocator = std.testing.allocator;
+
+    const cfg = try compileBuiltinScope(allocator,
+        \\ i = 0
+        \\ Primitive.rb_builtin_fixnum_inc(i)
+    );
+    defer cfg.deinit();
+
+    var adds: usize = 0;
+    for (cfg.blockList()) |b| {
+        var iter = b.instructionIter(.{});
+        while (iter.next()) |insn| {
+            switch (insn.data) {
+                .fixnum_add_imm => |x| {
+                    adds += 1;
+                    try std.testing.expectEqual(@as(i16, 1), x.imm);
+                },
+                // A `getconst %Primitive` would mean the receiver was compiled as a
+                // real constant read, which is the shape that precedes a real send.
+                .call, .invokebuiltin, .get_constant => return error.UnexpectedDispatch,
+                else => {},
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), adds);
+
+    // Nothing to save across it: that is what `Effect.Empty` buys.
+    try std.testing.expect(!(ir.Instruction{ .fixnum_add_imm = .{
+        .src = undefined,
+        .imm = 1,
+    } }).clobbersRegisters());
+}
+
 test "break with value flows into the loop exit via a phi" {
     const allocator = std.testing.allocator;
 

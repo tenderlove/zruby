@@ -352,6 +352,11 @@ pub const IonGraph = struct {
                     try writeRef(w, p);
                 }
             },
+            .fixnum_add_imm => |i| {
+                try w.print(" ", .{});
+                try writeRef(w, i.src);
+                try w.print(", {d}", .{i.imm});
+            },
             .jump => |i| try w.print(" block{d}", .{i.target.name}),
             .cond => |i| {
                 try w.print(" ", .{});

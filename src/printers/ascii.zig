@@ -166,6 +166,12 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
                 try printOpnd(p, w);
             }
         },
+        .fixnum_add_imm => |i| {
+            try printOpnd(insn, w);
+            try w.print(" = fixadd ", .{});
+            try printOpnd(i.src, w);
+            try w.print(", {d}", .{i.imm});
+        },
         .get_ep => |i| {
             try printOpnd(insn, w);
             try w.print(" = get_ep depth={d}", .{i.depth});
