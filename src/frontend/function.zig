@@ -2093,8 +2093,7 @@ pub fn compileScope(allocator: std.mem.Allocator, code: []const u8) !*Function {
     return compileScopeInner(allocator, code, null);
 }
 
-/// Like `compileScope`, but enables the `Primitive` escape hatch — for compiling
-/// the builtin `.rb` features. See `docs/ruby-in-ruby.md`.
+/// Like `compileScope`, but enables the `Primitive` escape hatch
 pub fn compileBuiltinScope(allocator: std.mem.Allocator, code: []const u8) !*Function {
     return compileScopeInner(allocator, code, &primitive.table);
 }
