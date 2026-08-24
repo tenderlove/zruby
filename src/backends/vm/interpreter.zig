@@ -2710,6 +2710,54 @@ test "eval runs a loop to termination" {
     ));
 }
 
+test "eval runs until loops" {
+    const mem = testing.allocator;
+
+    // `until` is `while` with the `cond` targets swapped, so the interesting
+    // part is that the body runs on the *false* edge and the exit on the true
+    // one. A counter climbing to a fixed bound pins both.
+    try testing.expectEqual(Value.fromInt(10), try evalSource(mem,
+        \\ i = 0
+        \\ until i == 10
+        \\   i = i + 1
+        \\ end
+        \\ i
+    ));
+
+    // The modifier form parses to the same node with no begin flag.
+    try testing.expectEqual(Value.fromInt(6), try evalSource(mem,
+        \\ i = 0
+        \\ i = i + 1 until i == 6
+        \\ i
+    ));
+
+    // A predicate that is already true still runs a `begin`/`end until` body
+    // once, because the flag moves the test to the bottom of the loop.
+    try testing.expectEqual(Value.fromInt(1), try evalSource(mem,
+        \\ n = 0
+        \\ begin
+        \\   n = n + 1
+        \\ end until true
+        \\ n
+    ));
+
+    // `break` with a value flows out through the exit phi, and a loop that
+    // never breaks is nil.
+    try testing.expectEqual(Value.fromInt(103), try evalSource(mem,
+        \\ i = 0
+        \\ until false
+        \\   i = i + 1
+        \\   break i + 100 if i == 3
+        \\ end
+    ));
+    try testing.expectEqual(Value.qnil, try evalSource(mem,
+        \\ i = 0
+        \\ until i == 2
+        \\   i = i + 1
+        \\ end
+    ));
+}
+
 test "eval takes both arms of an if" {
     const mem = testing.allocator;
 

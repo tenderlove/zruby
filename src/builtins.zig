@@ -24,6 +24,7 @@ const features = [_]Feature{
     .{ .name = "string", .source = @embedFile("builtin/string.rb") },
     .{ .name = "symbol", .source = @embedFile("builtin/symbol.rb") },
     .{ .name = "nilclass", .source = @embedFile("builtin/nilclass.rb") },
+    .{ .name = "array", .source = @embedFile("builtin/array.rb") },
 };
 
 /// Compile and evaluate every builtin feature, in order. Called once per VM,

@@ -149,6 +149,22 @@ pub const RArray = struct {
 
         heap.writeRef(arr.get(), &arr.ptr().buf, fresh.get());
     }
+
+    pub fn builtinAryAtEnd(_: *Runtime, args: []const Value) Error!Value {
+        const recv = args[0];
+        const index = args[1];
+        if (recv.cast(Self).len() == index.toInt()) {
+            return Value.qtrue;
+        } else {
+            return Value.qfalse;
+        }
+    }
+
+    pub fn builtinAryAt(_: *Runtime, args: []const Value) Error!Value {
+        const recv = args[0];
+        const index = args[1];
+        return recv.cast(Self).get(index.toInt());
+    }
 };
 
 pub const ArrayBuffer = struct {

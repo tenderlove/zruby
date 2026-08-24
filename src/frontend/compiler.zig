@@ -104,6 +104,7 @@ pub const Compiler = struct {
             c.PM_SYMBOL_NODE => try cc.compileSymbolNode(scope, @ptrCast(node)),
             c.PM_TRUE_NODE => try cc.compileTrueNode(scope, @ptrCast(node)),
             c.PM_UNLESS_NODE => try cc.compileUnlessNode(scope, @ptrCast(node)),
+            c.PM_UNTIL_NODE => try cc.compileUntilNode(scope, @ptrCast(node)),
             c.PM_WHILE_NODE => try cc.compileWhileNode(scope, @ptrCast(node)),
             c.PM_YIELD_NODE => try cc.compileYieldNode(scope, @ptrCast(node)),
             else => {
@@ -1267,8 +1268,25 @@ pub const Compiler = struct {
         }
     }
 
+    const LoopSense = enum { while_true, until_true };
+
     fn compileWhileNode(cc: *Compiler, scope: *Scope, node: *const c.pm_while_node_t) !*Insn {
-        // Handle while loops with begin / end:
+        return try cc.compileLoop(scope, node.*.predicate, node.*.statements, node.*.base.flags, .while_true);
+    }
+
+    fn compileUntilNode(cc: *Compiler, scope: *Scope, node: *const c.pm_until_node_t) !*Insn {
+        return try cc.compileLoop(scope, node.*.predicate, node.*.statements, node.*.base.flags, .until_true);
+    }
+
+    fn compileLoop(
+        cc: *Compiler,
+        scope: *Scope,
+        predicate_node: [*c]c.pm_node_t,
+        statements: [*c]c.pm_statements_node_t,
+        flags: c.pm_node_flags_t,
+        sense: LoopSense,
+    ) !*Insn {
+        // Handle loops with begin / end:
         // begin
         //   puts x
         //   x -= 1
@@ -1282,11 +1300,17 @@ pub const Compiler = struct {
         const break_var = try scope.pushLoopFrame(cond_check, exit);
         defer scope.popLoopFrame();
 
-        if ((node.*.base.flags & c.PM_LOOP_FLAGS_BEGIN_MODIFIER) == c.PM_LOOP_FLAGS_BEGIN_MODIFIER) {
+        // `while` falls into the body when the predicate holds; `until` exits.
+        const on_true, const on_false = switch (sense) {
+            .while_true => .{ body, exit },
+            .until_true => .{ exit, body },
+        };
+
+        if ((flags & c.PM_LOOP_FLAGS_BEGIN_MODIFIER) == c.PM_LOOP_FLAGS_BEGIN_MODIFIER) {
             try scope.pushJump(body);
             scope.setCurrentBlock(body);
 
-            if (node.*.statements) |stmt| {
+            if (statements) |stmt| {
                 _ = try cc.compileNode(scope, @ptrCast(stmt));
             }
             // Body may terminate via `return`/`break`/`next`; skip fallthrough
@@ -1297,33 +1321,32 @@ pub const Compiler = struct {
 
             scope.setCurrentBlock(cond_check);
 
-            // Seed break_var with nil on the cond-false edge. Dead if no
+            // Seed break_var with nil on the loop-exit edge. Dead if no
             // `break` occurs; picked up by Braun's phi otherwise.
             const nil_natural = try scope.pushLoadNil();
             try scope.writeVariable(break_var, cond_check, nil_natural);
 
-            const cmp = try cc.compilePredicate(scope, node.*.predicate);
-            try scope.pushCond(cmp, body, exit);
+            const cmp = try cc.compilePredicate(scope, predicate_node);
+            try scope.pushCond(cmp, on_true, on_false);
             try scope.sealBlock(body);
             try scope.sealBlock(cond_check);
-        } else { // Regular while loops
+        } else { // Regular pre-test loops
             const header = cond_check;
             try scope.pushJump(header);
             scope.setCurrentBlock(header);
 
-            // Seed break_var with nil on the cond-false edge from header.
+            // Seed break_var with nil on the loop-exit edge from header.
             const nil_natural = try scope.pushLoadNil();
             try scope.writeVariable(break_var, header, nil_natural);
 
-            // If predicate is false, jump to exit
-            const predicate = try cc.compilePredicate(scope, node.*.predicate);
+            const predicate = try cc.compilePredicate(scope, predicate_node);
 
-            try scope.pushCond(predicate, body, exit);
+            try scope.pushCond(predicate, on_true, on_false);
 
             // Compile the loop body
             try scope.sealBlock(body);
             scope.setCurrentBlock(body);
-            if (node.*.statements) |stmt| {
+            if (statements) |stmt| {
                 _ = try cc.compileNode(scope, @ptrCast(stmt));
             }
             if (!scope.currentBlock().isTerminated()) {

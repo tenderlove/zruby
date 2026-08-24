@@ -3,6 +3,7 @@ const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const Error = runtime.Error;
 const Value = @import("value.zig").Value;
+const RArray = @import("array.zig").RArray;
 
 pub const PrimitiveFn = *const fn (*Runtime, []const Value) Error!Value;
 
@@ -14,6 +15,8 @@ pub const Builtin = struct {
 
 pub const table = [_]Builtin{
     .{ .name = "address_of", .func = &addressOf, .arity = 1 },
+    .{ .name = "rb_builtin_ary_at_end", .func = &RArray.builtinAryAtEnd, .arity = 2 },
+    .{ .name = "rb_builtin_ary_at", .func = &RArray.builtinAryAt, .arity = 2 },
 };
 
 /// Resolve a `Primitive.<name>` call to its table index, or null if unknown.
