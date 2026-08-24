@@ -89,6 +89,8 @@ pub const Compiler = struct {
             c.PM_HASH_NODE => try cc.compileHashNode(scope, @ptrCast(node)),
             c.PM_IF_NODE => try cc.compileIfNode(scope, @ptrCast(node)),
             c.PM_INTEGER_NODE => try cc.compileIntegerNode(scope, @ptrCast(node)),
+            c.PM_EMBEDDED_STATEMENTS_NODE => try cc.compileEmbeddedStatementsNode(scope, @ptrCast(node)),
+            c.PM_INTERPOLATED_STRING_NODE => try cc.compileInterpolatedStringNode(scope, @ptrCast(node)),
             c.PM_LOCAL_VARIABLE_OPERATOR_WRITE_NODE => try cc.compileLocalVariableOperatorWriteNode(scope, @ptrCast(node)),
             c.PM_LOCAL_VARIABLE_READ_NODE => try cc.compileLocalVariableReadNode(scope, @ptrCast(node)),
             c.PM_LOCAL_VARIABLE_WRITE_NODE => try cc.compileLocalVariableWriteNode(scope, @ptrCast(node)),
@@ -1050,6 +1052,34 @@ pub const Compiler = struct {
         } else {
             return error.NotImplementedError;
         }
+    }
+
+    fn compileInterpolatedStringNode(cc: *Compiler, scope: *Scope, node: *const c.pm_interpolated_string_node_t) !*Insn {
+        const parts = node.*.parts.nodes[0..node.*.parts.size];
+
+        var acc: ?*Insn = null;
+        for (parts) |part| {
+            const str = if (c.PM_NODE_TYPE(part) == c.PM_STRING_NODE)
+                try cc.compileNode(scope, part)
+            else blk: {
+                const val = try cc.compileNode(scope, part);
+                const tos = try scope.pushCall(val, "to_s", .empty);
+                break :blk try scope.pushAnyToString(val, tos);
+            };
+            // `concatstring` allocates rather than appending, so folding never
+            // mutates the literal `acc` started as.
+            acc = if (acc) |a| try scope.pushConcatString(a, str) else str;
+        }
+
+        // `""` parses as a plain string node, so an empty parts list only turns up
+        // for shapes the parser builds oddly; an empty String is still the answer.
+        return acc orelse try scope.pushLoadString("");
+    }
+
+    /// The `#{...}` in an interpolation. `statements` is null for `"#{}"`.
+    fn compileEmbeddedStatementsNode(cc: *Compiler, scope: *Scope, node: *const c.pm_embedded_statements_node_t) !*Insn {
+        const statements = node.*.statements orelse return try scope.pushLoadNil();
+        return try cc.compileNode(scope, @ptrCast(statements));
     }
 
     fn compileStringNode(_: *Compiler, scope: *Scope, node: *const c.pm_string_node_t) !*Insn {

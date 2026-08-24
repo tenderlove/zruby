@@ -320,6 +320,18 @@ pub const IonGraph = struct {
                 try writeRef(w, i.owner);
                 try w.print(", %{s}", .{i.name});
             },
+            .anytostring => |i| {
+                try w.print(" ", .{});
+                try writeRef(w, i.recv);
+                try w.print(", ", .{});
+                try writeRef(w, i.str);
+            },
+            .concatstring => |i| {
+                try w.print(" ", .{});
+                try writeRef(w, i.lhs);
+                try w.print(", ", .{});
+                try writeRef(w, i.rhs);
+            },
             .set_constant => |i| {
                 try w.print(" ", .{});
                 try writeRef(w, i.owner);

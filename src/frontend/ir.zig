@@ -37,6 +37,8 @@ pub const InstructionName = enum {
     loadi,
     loadfloat,
     loadstr,
+    anytostring,
+    concatstring,
     loadsym,
     loadnil,
     loadtrue,
@@ -263,6 +265,16 @@ pub const Instruction = union(InstructionName) {
         val: []const u8,
     },
 
+    anytostring: struct {
+        recv: *Insn,
+        str: *Insn,
+    },
+
+    concatstring: struct {
+        lhs: *Insn,
+        rhs: *Insn,
+    },
+
     loadsym: struct {
         name: []const u8,
     },
@@ -346,6 +358,8 @@ pub const Instruction = union(InstructionName) {
             .loadi => "iconst",
             .loadfloat => "fconst",
             .loadstr => "sconst",
+            .anytostring => "anytostring",
+            .concatstring => "concatstring",
             .loadsym => "symconst",
             .loadnil => "nil",
             .loadtrue => "true",
@@ -397,7 +411,7 @@ pub const Instruction = union(InstructionName) {
             // Fresh allocations: `Allocator` only, so an unused one is dead. `gather_rest`
             // reads only incoming argument registers (not the heap) and allocates the
             // rest Array.
-            .loadstr, .makeblock, .new_hash, .new_array, .gather_rest => Effect.writeOnly(.Allocator),
+            .loadstr, .makeblock, .new_hash, .new_array, .gather_rest, .concatstring, .anytostring => Effect.writeOnly(.Allocator),
 
             // Env frame slots.
             .getlocal => Effect.readOnly(.Locals),

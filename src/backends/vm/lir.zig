@@ -81,6 +81,8 @@ pub const LirInsn = union(enum) {
 
     load_const: struct { dst: Reg, val: Value },
     new_string: struct { dst: Reg, val: []const u8 },
+    anytostring: struct { dst: Reg, recv: Reg, str: Reg },
+    concatstring: struct { dst: Reg, lhs: Reg, rhs: Reg },
     load_symbol: struct { dst: Reg, name: []const u8 },
     get_constant: struct { dst: Reg, owner: Reg, name: []const u8 },
     set_constant: struct { owner: Reg, name: []const u8, src: Reg },
@@ -414,6 +416,18 @@ const Op = struct {
             // which is exactly what makes it a definition.
             .load_const => |l| op.setWrite(l.dst, node),
             .new_string => |l| op.setWrite(l.dst, node),
+            .anytostring => |l| {
+                const h = node.data.anytostring;
+                op.addRead(l.recv, h.recv);
+                op.addRead(l.str, h.str);
+                op.setWrite(l.dst, node);
+            },
+            .concatstring => |l| {
+                const h = node.data.concatstring;
+                op.addRead(l.lhs, h.lhs);
+                op.addRead(l.rhs, h.rhs);
+                op.setWrite(l.dst, node);
+            },
             .load_symbol => |l| op.setWrite(l.dst, node),
             .load_cref => |l| op.setWrite(l.dst, node),
             .load_block => |l| op.setWrite(l.dst, node),
@@ -604,6 +618,16 @@ const LirAssembler = struct {
             .loadstr => |x| try self.append(mem, insn, .{ .new_string = .{
                 .dst = site.write(insn),
                 .val = x.val,
+            } }),
+            .anytostring => |x| try self.append(mem, insn, .{ .anytostring = .{
+                .dst = site.write(insn),
+                .recv = try site.read(x.recv),
+                .str = try site.read(x.str),
+            } }),
+            .concatstring => |x| try self.append(mem, insn, .{ .concatstring = .{
+                .dst = site.write(insn),
+                .lhs = try site.read(x.lhs),
+                .rhs = try site.read(x.rhs),
             } }),
             .loadsym => |x| try self.append(mem, insn, .{ .load_symbol = .{
                 .dst = site.write(insn),
@@ -2027,6 +2051,8 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
         .load_block => "getblock",
         .load_const => "const",
         .new_string => "string",
+        .anytostring => "anytostring",
+        .concatstring => "concatstring",
         .load_symbol => "symbol",
         .get_constant => "getconst",
         .set_constant => "setconst",
@@ -2090,6 +2116,20 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
         .new_string => |x| {
             try writeReg(x.dst, w);
             try w.print(", \"{s}\"", .{x.val});
+        },
+        .anytostring => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", ", .{});
+            try writeReg(x.recv, w);
+            try w.print(", ", .{});
+            try writeReg(x.str, w);
+        },
+        .concatstring => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", ", .{});
+            try writeReg(x.lhs, w);
+            try w.print(", ", .{});
+            try writeReg(x.rhs, w);
         },
         .load_symbol => |x| {
             try writeReg(x.dst, w);

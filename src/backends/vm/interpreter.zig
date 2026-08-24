@@ -386,6 +386,28 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
+            .anytostring => {
+                const x: AnyToString = @bitCast(v.words[pc]);
+                if (regs[x.str].isString()) {
+                    regs[x.dst] = regs[x.str];
+                } else {
+                    // Allocates, so `sp` is published and the views re-derived. No
+                    // handler: the fallback cannot raise, only run out of memory.
+                    self.sp = sp;
+                    regs[x.dst] = try RString.anyToS(self.rt, regs[x.recv]);
+                    v.reload();
+                }
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
+            .concatstring => {
+                const x: ConcatString = @bitCast(v.words[pc]);
+                self.sp = sp;
+                regs[x.dst] = try RString.concat(self.rt, regs[x.lhs], regs[x.rhs]);
+                v.reload();
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
             .load_symbol => {
                 const x: Sym = @bitCast(v.words[pc]);
                 regs[x.dst] = Value.fromSymbolId(v.syms[x.sym]);
@@ -1122,6 +1144,10 @@ pub const BlockLoad = packed struct(u64) { op: Op, dst: u8, _pad: u48 = 0 };
 pub const Const = packed struct(u64) { op: Op, dst: u8, k: u16, _pad: u32 = 0 };
 /// `lit` indexes the ISeq's literal pool — an `RString` to copy, not bytes to intern.
 pub const Str = packed struct(u64) { op: Op, dst: u8, lit: u16, _pad: u32 = 0 };
+/// Three registers: `str` is the `to_s` result being checked, `recv` the object it
+/// came from, needed only for the fallback.
+pub const AnyToString = packed struct(u64) { op: Op, dst: u8, recv: u8, str: u8, _pad: u32 = 0 };
+pub const ConcatString = packed struct(u64) { op: Op, dst: u8, lhs: u8, rhs: u8, _pad: u32 = 0 };
 /// Same widths as `Str` and deliberately a different type: `sym` indexes the *symbol*
 /// pool, and a site that fed one of these to the literal pool would be a bug.
 pub const Sym = packed struct(u64) { op: Op, dst: u8, sym: u16, _pad: u32 = 0 };
@@ -1169,6 +1195,8 @@ pub const Encoded = union(Op) {
     load_block: BlockLoad,
     load_const: Const,
     new_string: Str,
+    anytostring: AnyToString,
+    concatstring: ConcatString,
     load_symbol: Sym,
     get_constant: GetConstant,
     set_constant: SetConstant,
@@ -1223,6 +1251,8 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .load_block => .{ .load_block = @bitCast(word) },
         .load_const => .{ .load_const = @bitCast(word) },
         .new_string => .{ .new_string = @bitCast(word) },
+        .anytostring => .{ .anytostring = @bitCast(word) },
+        .concatstring => .{ .concatstring = @bitCast(word) },
         .load_symbol => .{ .load_symbol = @bitCast(word) },
         .get_constant => .{ .get_constant = @bitCast(word) },
         .set_constant => .{ .set_constant = @bitCast(word) },
@@ -1413,6 +1443,18 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
             .op = .load_const,
             .dst = try p.reg(x.dst),
             .k = try p.constIndex(x.val),
+        }),
+        .anytostring => |x| @bitCast(AnyToString{
+            .op = .anytostring,
+            .dst = try p.reg(x.dst),
+            .recv = try p.reg(x.recv),
+            .str = try p.reg(x.str),
+        }),
+        .concatstring => |x| @bitCast(ConcatString{
+            .op = .concatstring,
+            .dst = try p.reg(x.dst),
+            .lhs = try p.reg(x.lhs),
+            .rhs = try p.reg(x.rhs),
         }),
         .new_string => |x| @bitCast(Str{
             .op = .new_string,
@@ -1693,6 +1735,8 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
         .load_block => |x| .{ .load_block = .{ .dst = x.dst } },
         .load_const => |x| .{ .load_const = .{ .dst = x.dst, .val = try constAt(iseq, x.k) } },
         .new_string => |x| .{ .new_string = .{ .dst = x.dst, .val = try literalAt(iseq, x.lit) } },
+        .anytostring => |x| .{ .anytostring = .{ .dst = x.dst, .recv = x.recv, .str = x.str } },
+        .concatstring => |x| .{ .concatstring = .{ .dst = x.dst, .lhs = x.lhs, .rhs = x.rhs } },
         .load_symbol => |x| .{ .load_symbol = .{ .dst = x.dst, .name = try symbolAt(rt, iseq, x.sym) } },
         .get_constant => |x| .{ .get_constant = .{
             .dst = x.dst,
@@ -2108,13 +2152,13 @@ test "the widest layout occupies the bits it claims to" {
     // `Op` is derived from `LirInsn`'s field order, so inserting an opcode above
     // `brif` shifts this literal — expected maintenance, not a regression.
     //
-    //   falsy 22 ─┐    truthy 11 ─┐   cond 3 ─┐  ┌─ op .brif = 27
-    const want: u64 = 0x0000_0016_000b_031b;
+    //   falsy 22 ─┐    truthy 11 ─┐   cond 3 ─┐  ┌─ op .brif = 29
+    const want: u64 = 0x0000_0016_000b_031d;
     const word = try encodeInsn(&pools, .{
         .brif = .{ .cond = 3, .truthy = 11, .falsy = 22 },
     });
     try testing.expectEqual(want, word);
-    try testing.expectEqual(27, @intFromEnum(Op.brif));
+    try testing.expectEqual(29, @intFromEnum(Op.brif));
 }
 
 test "define_method encodes a child index and a pooled name" {
@@ -4026,4 +4070,58 @@ test "a spilled program computes what the unspilled one does" {
             };
         }
     }
+}
+
+test "we can use interpolated strings" {
+    const mem = testing.allocator;
+
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const result = try vm.evalString(mem, "bar = \"hello\"; \"foo #{bar} baz\"");
+    try testing.expectEqualStrings("foo hello baz", result.cast(RString).slice());
+}
+
+test "interpolation stringifies every part, whatever position it is in" {
+    const mem = testing.allocator;
+
+    // Leading and trailing interpolation: the fold has to stringify the first part
+    // too, not just the ones it concatenates onto an accumulator.
+    try expectStringEval(mem, "x = 1; \"#{x} trailing\"", "1 trailing");
+    try expectStringEval(mem, "x = 1; \"leading #{x}\"", "leading 1");
+    try expectStringEval(mem, "x = 1; \"#{x}\"", "1");
+    try expectStringEval(mem, "a = 1; b = 2; \"#{a}#{b}\"", "12");
+
+    // Non-String parts go through `to_s`, and an interpolation is a full
+    // expression, not just a variable read.
+    try expectStringEval(mem, "\"n = #{1 + 2}\"", "n = 3");
+    try expectStringEval(mem, "\"#{nil}|#{:sym}\"", "|sym");
+}
+
+test "interpolation survives a to_s that does not return a String" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // `anytostring`'s reason to exist: `to_s` is user-definable, so the value it
+    // hands back may not be a String. CRuby falls back to the `#<Name:0xADDR>`
+    // form rather than raising, and so do we.
+    const result = try vm.evalString(mem,
+        \\ class Bad
+        \\   def to_s
+        \\     5
+        \\   end
+        \\ end
+        \\ "v = #{Bad.new}"
+    );
+    const text = result.cast(RString).slice();
+    try testing.expect(std.mem.startsWith(u8, text, "v = #<Bad:0x"));
+    try testing.expect(std.mem.endsWith(u8, text, ">"));
+}
+
+fn expectStringEval(mem: std.mem.Allocator, src: []const u8, want: []const u8) !void {
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    const result = try vm.evalString(mem, src);
+    try testing.expectEqualStrings(want, result.cast(RString).slice());
 }

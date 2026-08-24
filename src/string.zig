@@ -36,6 +36,13 @@ pub const RString = struct {
         if (!other.isString()) {
             return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(other)});
         }
+        return concat(rt, recv, other);
+    }
+
+    pub fn concat(rt: *Runtime, recv: Value, other: Value) Error!Value {
+        // Callers check: `String#+` raises TypeError, `concatstring`'s operands come
+        // from literals and `anytostring`. Nothing here can raise, only fail to allocate.
+        std.debug.assert(recv.isString() and other.isString());
 
         const scope = rt.heap.scope();
         defer scope.release();
@@ -58,6 +65,16 @@ pub const RString = struct {
         str.cast(RString).len = total;
 
         return str;
+    }
+
+    pub fn anyToS(rt: *Runtime, v: Value) Error!Value {
+        var buf: [256]u8 = undefined;
+        const name = rt.nameOfClassOf(v);
+        // Truncated rather than erroring: a class name long enough to overflow
+        // this still wants *some* representation.
+        const text = std.fmt.bufPrint(&buf, "#<{s}:0x{x:0>16}>", .{ name, v.raw() }) catch
+            std.fmt.bufPrint(&buf, "#<{s}>", .{name[0..@min(name.len, 200)]}) catch unreachable;
+        return RString.init(&rt.heap, text, rt.cString);
     }
 
     pub fn initialize(rt: *Runtime) !void {

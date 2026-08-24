@@ -605,6 +605,14 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .loadfloat = .{ .val = val } });
     }
 
+    pub fn pushAnyToString(self: *Scope, recv: *Insn, str: *Insn) !*Insn {
+        return try self.pushInsn(.{ .anytostring = .{ .recv = recv, .str = str } });
+    }
+
+    pub fn pushConcatString(self: *Scope, lhs: *Insn, rhs: *Insn) !*Insn {
+        return try self.pushInsn(.{ .concatstring = .{ .lhs = lhs, .rhs = rhs } });
+    }
+
     pub fn pushLoadString(self: *Scope, val: []const u8) !*Insn {
         return try self.pushInsn(.{ .loadstr = .{
             .val = try self.arena.allocator().dupe(u8, val),

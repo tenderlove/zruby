@@ -98,6 +98,20 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
         },
         // No `vN =` prefix: this defines nothing, so naming a destination would
         // advertise a value the backend never allocates a register for.
+        .anytostring => |i| {
+            try printOpnd(insn, w);
+            try w.print(" = anytostring ", .{});
+            try printOpnd(i.recv, w);
+            try w.print(", ", .{});
+            try printOpnd(i.str, w);
+        },
+        .concatstring => |i| {
+            try printOpnd(insn, w);
+            try w.print(" = concatstring ", .{});
+            try printOpnd(i.lhs, w);
+            try w.print(", ", .{});
+            try printOpnd(i.rhs, w);
+        },
         .set_constant => |i| {
             try w.print("setconst ", .{});
             try printOpnd(i.owner, w);
