@@ -131,63 +131,13 @@ pub const RObject = struct {
     }
 };
 
-/// Recover the object header from any heap `Value`.
-pub inline fn headerOf(v: Value) *ObjectHeader {
-    std.debug.assert(v.isHeapObject());
-    return v.cast(ObjectHeader);
-}
-
-pub inline fn isClass(v: Value) bool {
-    return v.isHeapObject() and headerOf(v).bits.layout == .class;
-}
-
-pub inline fn isModule(v: Value) bool {
-    return v.isHeapObject() and headerOf(v).bits.layout == .module;
-}
-
-pub inline fn isCref(v: Value) bool {
-    return v.isHeapObject() and headerOf(v).bits.layout == .cref;
-}
-
-pub inline fn isIClass(v: Value) bool {
-    return v.isHeapObject() and headerOf(v).bits.layout == .iclass;
-}
-
-pub inline fn isString(v: Value) bool {
-    return v.isHeapObject() and headerOf(v).bits.layout == .string;
-}
-
-pub inline fn isData(v: Value) bool {
-    return v.isHeapObject() and headerOf(v).bits.layout == .data;
-}
-
-pub inline fn encodingOf(v: Value) encoding.Index {
-    return @enumFromInt(headerOf(v).bits.payload.string.encoding);
-}
-
-/// Tag `v` with encoding `idx`. A flag-word write, not a reference, so no barrier.
-pub inline fn setEncoding(v: Value, idx: encoding.Index) void {
-    headerOf(v).bits.payload.string.encoding = @intFromEnum(idx);
-}
-
 /// CRuby's `rb_obj_is_kind_of`: the shared body of `Object#is_a?` and
 /// `Module#===`, argument check included, so the two cannot drift apart.
 pub fn kindOf(rt: *Runtime, obj: Value, mod: Value) Error!Value {
-    if (!isClass(mod) and !isModule(mod)) {
+    if (!mod.isClass() and !mod.isModule()) {
         return rt.raiseWith(rt.eTypeError, "class or module required");
     }
     return if (rt.isKindOf(obj, mod)) Value.qtrue else Value.qfalse;
-}
-
-pub inline fn resolveIClass(v: Value) Value {
-    return if (isIClass(v)) headerOf(v).class else v;
-}
-
-/// The next *real* class up the chain, skipping iclasses
-pub inline fn superclassOf(v: Value) Value {
-    var s = v.cast(RClass).super;
-    while (isIClass(s)) s = s.cast(RClass).super;
-    return s;
 }
 
 /// Hash observed, but still recomputed from the address on every read.
@@ -209,7 +159,7 @@ pub fn mix64(word: u64) u64 {
 /// first call. Allocates nothing and needs no write barrier — a flag bit is not a
 /// reference — so this is callable anywhere a `Value` is, `KeyOps.hash` included.
 pub fn identityHash(v: Value) u64 {
-    const bits = &headerOf(v).bits;
+    const bits = &v.header().bits;
     if (bits.flags & has_hash_field != 0) return hashFieldPtr(v).*;
     bits.flags |= hash_from_address;
     return mix64(v.raw());
@@ -264,12 +214,12 @@ fn hashFieldPtr(v: Value) *u64 {
 
 /// Whether relocating `v` has to grow it by a word.
 pub fn needsHashField(v: Value) bool {
-    return headerOf(v).bits.flags & hash_from_address != 0;
+    return v.header().bits.flags & hash_from_address != 0;
 }
 
 pub fn installIdentityHash(dst: Value, from_addr: usize) void {
     hashFieldPtr(dst).* = mix64(from_addr);
-    const bits = &headerOf(dst).bits;
+    const bits = &dst.header().bits;
     bits.flags = (bits.flags & ~hash_from_address) | has_hash_field;
 }
 
@@ -281,14 +231,14 @@ pub fn sizeWhenCopied(v: Value) usize {
 /// `ObjectModel::get_current_size`, used to sweep/copy. Only the cell counts;
 /// the off-heap `bytes`/`items` buffers are separate allocations today.
 pub fn sizeOf(v: Value) usize {
-    const has_field = headerOf(v).bits.flags & has_hash_field != 0;
+    const has_field = v.header().bits.flags & has_hash_field != 0;
     return baseSizeOf(v) + if (has_field) @as(usize, @sizeOf(u64)) else 0;
 }
 
 /// `sizeOf` without the optional identity-hash word, which is also the offset that
 /// word sits at.
 fn baseSizeOf(v: Value) usize {
-    return switch (headerOf(v).bits.layout) {
+    return switch (v.header().bits.layout) {
         // Variable-length: header + inline chars/slots. This is why
         // `get_current_size` exists — the size isn't a compile-time constant.
         .string => RString.cellSize(v.cast(RString).len),
@@ -330,7 +280,7 @@ pub fn forEachReference(
     ctx: anytype,
     comptime visit: fn (@TypeOf(ctx), *Value) void,
 ) void {
-    const header = headerOf(v);
+    const header = v.header();
     if (header.class.isHeapObject()) visit(ctx, &header.class);
 
     switch (header.bits.layout) {
@@ -414,7 +364,7 @@ pub fn forEachReference(
 }
 
 pub fn finalize(v: Value) void {
-    switch (headerOf(v).bits.layout) {
+    switch (v.header().bits.layout) {
         .string, .array, .array_buffer, .class, .module, .iclass, .const_table, .hash, .st_hash, .method, .iseq, .cref, .block, .object, .exception => {},
         .data => RData.runFree(v),
     }
@@ -438,7 +388,7 @@ test "layout and class are independent: a String subclass still sizes and scans 
 
     try testing.expectEqual(RString.cellSize("hello".len), sizeOf(v));
     try testing.expectEqualStrings("hello", v.cast(RString).slice());
-    try testing.expectEqual(my_string, headerOf(v).class);
+    try testing.expectEqual(my_string, v.header().class);
     try testing.expectEqual(string_class, my_string.cast(RClass).super);
 
     // The one reference a string has is its class, and it is the subclass now — so

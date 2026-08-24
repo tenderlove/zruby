@@ -224,7 +224,6 @@ const RClass = @import("class.zig").RClass;
 const RString = @import("string.zig").RString;
 const vm_interp = @import("backends/vm/interpreter.zig");
 const VM = vm_interp.VM;
-const builtins = @import("builtins.zig");
 
 test "an array points at its buffer; the buffer holds the elements" {
     var gc = Gc.init(testing.allocator);
@@ -260,7 +259,7 @@ test "an array points at its buffer; the buffer holds the elements" {
     var elems: usize = 0;
     object.forEachReference(arr.buf, &elems, Counter.f);
     try testing.expectEqual(2, elems);
-    try testing.expect(!object.headerOf(arr.buf).class.isHeapObject());
+    try testing.expect(!arr.buf.header().class.isHeapObject());
 }
 
 test "an array is two cells: a fixed handle and a variable-length buffer" {

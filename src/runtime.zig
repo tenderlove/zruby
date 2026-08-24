@@ -283,7 +283,7 @@ pub const Runtime = struct {
         if (v.isFlonum()) return self.cFloat;
         if (v.isSymbol()) return self.cSymbol;
         if (v.isHeapObject()) {
-            const cls = object.headerOf(v).class;
+            const cls = v.header().class;
             // Only `ArrayBuffer` and a mid-bootstrap class cell are classless, and
             // neither is reachable from Ruby.
             std.debug.assert(cls.isHeapObject());
@@ -315,9 +315,9 @@ pub const Runtime = struct {
         if (cur.isHeapObject() and cur.cast(RClass).attached == obj.get()) return cur;
 
         var super_meta: Value = self.cClass;
-        if (object.isClass(obj.get()) or object.isModule(obj.get())) {
+        if (obj.get().isClass() or obj.get().isModule()) {
             const s = obj.get().cast(RClass).super;
-            if (object.isClass(s)) super_meta = try self.singletonClassOf(s);
+            if (s.isClass()) super_meta = try self.singletonClassOf(s);
         } else {
             super_meta = cur;
         }
@@ -333,8 +333,8 @@ pub const Runtime = struct {
         const n = try self.symbols.intern(self.mem, name);
 
         if (outer.cast(RClass).constGet(n)) |constant| {
-            if (object.isClass(constant)) {
-                if (object.superclassOf(constant) == super) {
+            if (constant.isClass()) {
+                if (constant.superclassOf() == super) {
                     return constant;
                 } else {
                     return self.raisef(self.eTypeError, "superclass mismatch for class {s}", .{name});
@@ -365,7 +365,7 @@ pub const Runtime = struct {
         const n = try self.symbols.intern(self.mem, name);
 
         if (self.cObject.cast(RClass).constGet(n)) |constant| {
-            if (!object.isModule(constant)) {
+            if (!constant.isModule()) {
                 return self.raisef(self.eTypeError, "{s} is not a module", .{name});
             }
             return constant;
@@ -380,13 +380,13 @@ pub const Runtime = struct {
     fn chainHas(klass: Value, owner: Value) bool {
         var c = klass;
         while (c.isHeapObject()) : (c = c.cast(RClass).super) {
-            if (object.resolveIClass(c) == owner) return true;
+            if (c.resolveIClass() == owner) return true;
         }
         return false;
     }
 
     pub fn includeModule(self: *Runtime, klass: Value, mod: Value) !void {
-        if (!object.isModule(mod)) {
+        if (!mod.isModule()) {
             return self.raisef(
                 self.eTypeError,
                 "wrong argument type {s} (expected Module)",
@@ -403,7 +403,7 @@ pub const Runtime = struct {
         const cursor = scope.holdRef(mod);
 
         while (cursor.get().isHeapObject()) : (cursor.set(cursor.get().cast(RClass).super)) {
-            const owner = object.resolveIClass(cursor.get());
+            const owner = cursor.get().resolveIClass();
             if (chainHas(cls.get(), owner)) continue;
 
             // `initIClass` holds both arguments, so reading them here is safe; `insert`
@@ -461,7 +461,7 @@ pub const Runtime = struct {
 
         var klass = innermost.crefClass().cast(RClass).super;
         while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
-            if (object.resolveIClass(klass).cast(RClass).constGet(id)) |found| return found;
+            if (klass.resolveIClass().cast(RClass).constGet(id)) |found| return found;
         }
 
         return null;
@@ -469,20 +469,20 @@ pub const Runtime = struct {
 
     pub fn scopedConstGet(self: *const Runtime, owner: Value, id: SymbolId) ?Value {
         _ = self;
-        if (object.resolveIClass(owner).cast(RClass).constGet(id)) |found| return found;
+        if (owner.resolveIClass().cast(RClass).constGet(id)) |found| return found;
 
-        var klass = object.superclassOf(owner);
+        var klass = owner.superclassOf();
         while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
-            if (object.resolveIClass(klass).cast(RClass).constGet(id)) |found| return found;
+            if (klass.resolveIClass().cast(RClass).constGet(id)) |found| return found;
         }
 
         return null;
     }
 
     pub fn constLookup(self: *Runtime, owner: Value, id: SymbolId) Error!Value {
-        const found = if (object.isCref(owner))
+        const found = if (owner.isCref())
             self.crefConstGet(owner, id)
-        else if (object.isClass(owner) or object.isModule(owner))
+        else if (owner.isClass() or owner.isModule())
             self.scopedConstGet(owner, id)
         else
             // Only a `::` path can land here; a bare constant's operand is always
@@ -502,9 +502,9 @@ pub const Runtime = struct {
     }
 
     pub fn constAssign(self: *Runtime, owner: Value, id: SymbolId, val: Value) Error!void {
-        const target = if (object.isCref(owner))
+        const target = if (owner.isCref())
             owner.cast(RCRef).crefClass()
-        else if (object.isClass(owner) or object.isModule(owner))
+        else if (owner.isClass() or owner.isModule())
             owner
         else
             return self.raisef(self.eTypeError, "assigning ::{s}: expected a class/module, got {s}", .{
@@ -588,12 +588,12 @@ pub const Runtime = struct {
 
         // CRuby names the offending value here ("5 is not a class/module"), which needs
         // an `inspect` this runtime does not have yet.
-        if (!object.isClass(base.get()) and !object.isModule(base.get())) {
+        if (!base.get().isClass() and !base.get().isModule()) {
             return self.raiseWith(self.eTypeError, "the enclosing scope is not a class or module");
         }
 
         const cls = if (base.get().cast(RClass).constGet(id)) |existing| reopen: {
-            if (!object.isModule(existing)) {
+            if (!existing.isModule()) {
                 return self.raisef(self.eTypeError, "{s} is not a module", .{self.symbols.nameOf(id)});
             }
             break :reopen scope.holdRef(existing);
@@ -621,10 +621,10 @@ pub const Runtime = struct {
         const outer = scope.holdRef(outer_cref);
         const seq = scope.holdRef(iseq);
 
-        if (!object.isClass(base.get()) and !object.isModule(base.get())) {
+        if (!base.get().isClass() and !base.get().isModule()) {
             return self.raiseWith(self.eTypeError, "the enclosing scope is not a class or module");
         }
-        if (sup.get() != Value.qnil and !object.isClass(sup.get())) {
+        if (sup.get() != Value.qnil and !sup.get().isClass()) {
             return self.raisef(
                 self.eTypeError,
                 "superclass must be an instance of Class (given an instance of {s})",
@@ -633,10 +633,10 @@ pub const Runtime = struct {
         }
 
         const cls = if (base.get().cast(RClass).constGet(id)) |existing| reopen: {
-            if (!object.isClass(existing)) {
+            if (!existing.isClass()) {
                 return self.raisef(self.eTypeError, "{s} is not a class", .{self.symbols.nameOf(id)});
             }
-            if (sup.get() != Value.qnil and object.superclassOf(existing) != sup.get()) {
+            if (sup.get() != Value.qnil and existing.superclassOf() != sup.get()) {
                 return self.raisef(
                     self.eTypeError,
                     "superclass mismatch for class {s}",
@@ -696,7 +696,7 @@ pub const Runtime = struct {
         _ = self;
         var klass = class;
         while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
-            if (object.resolveIClass(klass).cast(RClass).alloc_func) |f| return f;
+            if (klass.resolveIClass().cast(RClass).alloc_func) |f| return f;
         }
         return null;
     }
@@ -704,7 +704,7 @@ pub const Runtime = struct {
     pub fn findMethod(self: *Runtime, recv: Value, id: SymbolId) ?Value {
         var klass = self.classOf(recv);
         while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
-            const mt = object.resolveIClass(klass).cast(RClass).method_table;
+            const mt = klass.resolveIClass().cast(RClass).method_table;
             if (mt.isHeapObject()) {
                 if (mt.cast(hash.SymbolIdHash).get(id)) |mv| return mv;
             }
@@ -719,7 +719,7 @@ pub const Runtime = struct {
         _ = self;
         var klass = class;
         while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
-            const mt = object.resolveIClass(klass).cast(RClass).method_table;
+            const mt = klass.resolveIClass().cast(RClass).method_table;
             if (mt.isHeapObject()) {
                 if (mt.cast(hash.SymbolIdHash).get(id)) |mv| return mv;
             }
@@ -730,7 +730,7 @@ pub const Runtime = struct {
     /// A method-name argument to `private`/`public`/`protected`: a Symbol or a String.
     pub fn nameArgToId(self: *Runtime, v: Value) !SymbolId {
         if (v.isSymbol()) return v.toSymbolId();
-        if (object.isString(v)) return self.intern(v.cast(RString).slice());
+        if (v.isString()) return self.intern(v.cast(RString).slice());
         return self.raisef(self.eTypeError, "{s} is not a symbol nor a string", .{self.nameOfClassOf(v)});
     }
 
@@ -738,7 +738,7 @@ pub const Runtime = struct {
     pub fn isKindOf(self: *const Runtime, recv: Value, mod: Value) bool {
         var klass = self.classOf(recv);
         while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
-            if (object.resolveIClass(klass) == mod) return true;
+            if (klass.resolveIClass() == mod) return true;
         }
         return false;
     }
@@ -784,13 +784,13 @@ pub const Runtime = struct {
     /// Build an exception of `class` with `message`, for a raise from Zig. `class` is
     /// whatever `raise` was handed, so it is checked here rather than trusted.
     pub fn newException(self: *Runtime, class: Value, message: Value) !Value {
-        if (!object.isClass(class)) return self.raiseWith(self.eTypeError, "exception class/object expected");
+        if (!class.isClass()) return self.raiseWith(self.eTypeError, "exception class/object expected");
         return RException.init(&self.heap, class, message);
     }
 
     pub fn isExceptionInstance(self: *const Runtime, v: Value) bool {
         _ = self;
-        return v.isHeapObject() and object.headerOf(v).bits.layout == .exception;
+        return v.isHeapObject() and v.header().bits.layout == .exception;
     }
 
     /// Build an exception and report it as in flight. Every interpreter site that
@@ -799,7 +799,7 @@ pub const Runtime = struct {
         // Not through `newException`: that one checks its class and reports the failure
         // by raising, which would come back here. Every caller below passes a class
         // straight out of a bootstrap field, so the assert is the whole check needed.
-        std.debug.assert(object.isClass(class));
+        std.debug.assert(class.isClass());
         // `class` is a by-value copy out of a root slot, and `newString` below allocates:
         // a compacting collection there moves the class and leaves this frame holding its
         // old address, which the exception would then carry as its class word.
@@ -829,10 +829,10 @@ pub const Runtime = struct {
         if (recv == Value.qnil) return self.raisef(e, "undefined method '{s}' for nil", .{name});
         if (recv == Value.qtrue) return self.raisef(e, "undefined method '{s}' for true", .{name});
         if (recv == Value.qfalse) return self.raisef(e, "undefined method '{s}' for false", .{name});
-        if (object.isClass(recv)) {
+        if (recv.isClass()) {
             return self.raisef(e, "undefined method '{s}' for class {s}", .{ name, recv.cast(RClass).class2name() });
         }
-        if (object.isModule(recv)) {
+        if (recv.isModule()) {
             return self.raisef(e, "undefined method '{s}' for module {s}", .{ name, recv.cast(RClass).class2name() });
         }
         return self.raisef(e, "undefined method '{s}' for an instance of {s}", .{ name, self.nameOfClassOf(recv) });
@@ -843,10 +843,10 @@ pub const Runtime = struct {
     pub fn raisePrivateMethod(self: *Runtime, recv: Value, id: SymbolId) Error {
         const name = self.symbols.nameOf(id);
         const e = self.eNoMethodError;
-        if (object.isClass(recv)) {
+        if (recv.isClass()) {
             return self.raisef(e, "private method '{s}' called for class {s}", .{ name, recv.cast(RClass).class2name() });
         }
-        if (object.isModule(recv)) {
+        if (recv.isModule()) {
             return self.raisef(e, "private method '{s}' called for module {s}", .{ name, recv.cast(RClass).class2name() });
         }
         return self.raisef(e, "private method '{s}' called for an instance of {s}", .{ name, self.nameOfClassOf(recv) });
@@ -995,8 +995,8 @@ test "modules are tagged distinctly from classes" {
     const scope = rt.heap.scope();
     defer scope.release();
     const mod = scope.holdRef(try rt.defineModule("Foo"));
-    try testing.expect(object.isModule(mod.get()));
-    try testing.expect(!object.isClass(mod.get()));
+    try testing.expect(mod.get().isModule());
+    try testing.expect(!mod.get().isClass());
 
     // Reopening a module with `class` is a TypeError: the constant is not a class.
     try expectRaised(rt, &rt.eTypeError, "Foo is not a class", rt.defineClass("Foo", rt.cObject));
@@ -1059,7 +1059,7 @@ test "the bootstrap classes including the knot Class.class == Class" {
     for (classes) |c| {
         // `superclassOf`, not the raw `super`: `Object` includes `Kernel`, so its own
         // `super` is that iclass and `BasicObject` is one link further up.
-        try testing.expectEqual(c.super, object.superclassOf(c.class));
+        try testing.expectEqual(c.super, c.class.superclassOf());
         try testing.expectEqual(rt.cClass, c.class.cast(RClass).header.class);
         try testing.expectEqualStrings(c.name, c.class.cast(RClass).class2name());
     }
@@ -1067,8 +1067,8 @@ test "the bootstrap classes including the knot Class.class == Class" {
     // And that link is really there, rather than the walk having been made lenient:
     // `Object`'s immediate superclass is the iclass standing for `Kernel`.
     const spliced = rt.cObject.cast(RClass).super;
-    try testing.expect(object.isIClass(spliced));
-    try testing.expectEqual(rt.mKernel, object.resolveIClass(spliced));
+    try testing.expect(spliced.isIClass());
+    try testing.expectEqual(rt.mKernel, spliced.resolveIClass());
     try testing.expectEqual(rt.cBasicObject, spliced.cast(RClass).super);
 }
 
@@ -1345,7 +1345,7 @@ test "a class that defines its own allocator overrides the inherited one" {
     try testing.expect(rt.allocFuncFor(rt.cString) != rt.allocFuncFor(rt.cBasicObject));
 
     const s = try rt.dispatch(try rt.intern("allocate"), rt.cString, &.{});
-    try testing.expectEqual(object.Layout.string, object.headerOf(s).bits.layout);
+    try testing.expectEqual(object.Layout.string, s.header().bits.layout);
     try testing.expectEqual(rt.cString, rt.classOf(s));
 }
 
@@ -1464,8 +1464,8 @@ test "including a module brings in what that module itself includes" {
 
     // And in Ruby's order — `[C, B, A]`, so `B` shadows `A`, not the other way round.
     const first = cls.get().cast(RClass).super;
-    try testing.expectEqual(b.get(), object.resolveIClass(first));
-    try testing.expectEqual(a.get(), object.resolveIClass(first.cast(RClass).super));
+    try testing.expectEqual(b.get(), first.resolveIClass());
+    try testing.expectEqual(a.get(), first.cast(RClass).super.resolveIClass());
 }
 
 test "the last include wins when two modules define the same method" {

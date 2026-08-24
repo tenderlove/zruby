@@ -15,13 +15,11 @@
 //! default build fails on the cell count, `-Dgc=mmtk` stays green. Which is why these
 //! words live here and not in the file compiled under one backend only.
 
-const std = @import("std");
 const Value = @import("../../value.zig").Value;
 const ArrayBuffer = @import("../../array.zig").ArrayBuffer;
 const RISeq = @import("../../iseq.zig").RISeq;
 const CallInfo = @import("../../iseq.zig").CallInfo;
 const Runtime = @import("../../runtime.zig").Runtime;
-const SymbolId = @import("../../symbol.zig").SymbolId;
 const interpreter = @import("interpreter.zig");
 
 /// A loop that keeps one string live in a register while allocating a fresh throwaway

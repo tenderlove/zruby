@@ -15,7 +15,6 @@
 //! no heap-bounds test. So a fixnum handed over here is an `ObjectReference` at
 //! address 15. The filtering is `Value.isHeapObject`, on this side, always.
 
-const std = @import("std");
 const object = @import("../object.zig");
 const Heap = @import("../heap.zig").Heap;
 const Value = @import("../value.zig").Value;

@@ -1,7 +1,6 @@
 //! `Kernel#sprintf` / `Kernel#format`
 
 const std = @import("std");
-const object = @import("object.zig");
 const Value = @import("value.zig").Value;
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
@@ -25,7 +24,7 @@ pub fn initialize(rt: *Runtime) !void {
 
 fn kernelSprintf(rt: *Runtime, _: Value, args: []const Value) Error!Value {
     if (args.len == 0) return rt.raiseWith(rt.eArgumentError, "no format string given");
-    if (!object.isString(args[0])) {
+    if (!args[0].isString()) {
         return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(args[0])});
     }
     return format(rt, args[0].cast(RString).slice(), args[1..]);
@@ -194,7 +193,7 @@ fn appendStr(rt: *Runtime, out: *Out, v: Value, flags: Flags, width: ?usize, pre
 /// immediates get their obvious form. Anything else would need a `to_s` dispatch,
 /// which is not wired through here yet.
 fn stringBytes(rt: *Runtime, v: Value, scratch: []u8) Error![]const u8 {
-    if (object.isString(v)) return v.cast(RString).slice();
+    if (v.isString()) return v.cast(RString).slice();
     if (v.isSymbol()) return rt.symbols.nameOf(v.toSymbolId());
     if (v.isFixnum()) return std.fmt.bufPrint(scratch, "{d}", .{v.toInt()}) catch unreachable;
     if (v.isFlonum()) return std.fmt.bufPrint(scratch, "{d}", .{v.flonumToDouble()}) catch unreachable;
@@ -207,7 +206,7 @@ fn stringBytes(rt: *Runtime, v: Value, scratch: []u8) Error![]const u8 {
 }
 
 fn appendChar(rt: *Runtime, out: *Out, v: Value) Error!void {
-    if (object.isString(v)) {
+    if (v.isString()) {
         const s = v.cast(RString).slice();
         return out.appendSlice(rt.mem, s[0..@min(s.len, 1)]);
     }

@@ -6,7 +6,6 @@
 //! no `switch (gc_backend)`.
 
 const std = @import("std");
-const object = @import("../object.zig");
 const Heap = @import("../heap.zig").Heap;
 const Value = @import("../value.zig").Value;
 const mmtk = @import("mmtk_ffi.zig");

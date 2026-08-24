@@ -22,7 +22,6 @@
 //! `forceGc` (the `GC.start` hook, and how tests drive a deterministic
 //! collection).
 
-const std = @import("std");
 
 // The two C entry points exported by mmtk-prizm/src/api.rs. Signatures are
 // authored Zig-friendly (plain `usize`/pointer) rather than MMTk's

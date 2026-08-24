@@ -121,7 +121,7 @@ pub const RClass = struct {
     fn classAllocate(rt: *Runtime, recv: Value) Error!Value {
         // Not every class has an allocator, and the ones that do not are answering
         // correctly rather than missing a step.
-        if (!object.isClass(recv)) {
+        if (!recv.isClass()) {
             return rt.raisef(rt.eTypeError, "allocator undefined for {s}", .{rt.nameOfClassOf(recv)});
         }
         const alloc = rt.allocFuncFor(recv) orelse
@@ -146,7 +146,7 @@ pub const RClass = struct {
 
     /// `Module#include`
     fn modInclude(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
-        if (!object.isClass(recv) and !object.isModule(recv)) {
+        if (!recv.isClass() and !recv.isModule()) {
             return rt.raiseWith(rt.eTypeError, "the receiver is not a class or module");
         }
 
@@ -160,7 +160,7 @@ pub const RClass = struct {
         var i = args.len;
         while (i > 0) {
             i -= 1;
-            if (!object.isModule(args[i])) {
+            if (!args[i].isModule()) {
                 return rt.raisef(
                     rt.eTypeError,
                     "wrong argument type {s} (expected Module)",

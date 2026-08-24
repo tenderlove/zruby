@@ -53,7 +53,7 @@ pub const RException = struct {
             0 => try RException.init(&rt.heap, rt.eRuntimeError, .qnil),
             1 => blk: {
                 const arg = args[0];
-                if (object.isClass(arg)) break :blk try rt.newException(arg, .qnil);
+                if (arg.isClass()) break :blk try rt.newException(arg, .qnil);
                 // A string, or an already-built exception being re-raised. The
                 // latter is what a `rescue`'s fall-through uses, so it has to
                 // pass the object through rather than wrap it.

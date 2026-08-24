@@ -8,14 +8,12 @@ const ascii_printer = @import("printers/ascii.zig");
 const live_ranges_printer = @import("printers/live_ranges.zig");
 const allocation_printer = @import("printers/allocation.zig");
 const Function = function_mod.Function;
-const Scope = @import("frontend/scope.zig").Scope;
 const Allocator = std.mem.Allocator;
 const clap = @import("clap");
 const vm_interp = @import("backends/vm/interpreter.zig");
 const builtins = @import("builtins.zig");
 const RString = @import("string.zig").RString;
 const RClass = @import("class.zig").RClass;
-const RArray = @import("array.zig").RArray;
 const object = @import("object.zig");
 const RException = @import("exception.zig").RException;
 const Value = @import("value.zig").Value;
@@ -238,7 +236,7 @@ fn showUncaught(w: *std.Io.Writer, rt: *const Runtime, path: []const u8) !void {
     if (!rt.isExceptionInstance(exc)) {
         return w.print("prizm: cannot run {s}: it raised, but left no exception behind\n", .{path});
     }
-    const name = object.headerOf(exc).class.cast(RClass).class2name();
+    const name = exc.header().class.cast(RClass).class2name();
     const msg = exc.cast(RException).message;
     if (msg.isHeapObject()) {
         return w.print("{s}: {s} ({s})\n", .{ path, msg.cast(RString).slice(), name });
@@ -266,7 +264,7 @@ fn showResult(w: *std.Io.Writer, rt: *Runtime, value: Value) !void {
     assertReturnable(value);
     const shown = try rt.callRuby(value, "inspect", &.{});
     // `inspect` is expected to hand back a String.
-    std.debug.assert(object.isString(shown));
+    std.debug.assert(shown.isString());
     try w.writeAll(shown.cast(RString).slice());
     try w.writeAll("\n");
 }
@@ -280,7 +278,7 @@ fn assertReturnable(value: Value) void {
     std.debug.assert(!value.isAbsent());
     std.debug.assert(value != Value.qundef);
     if (value.isHeapObject()) {
-        std.debug.assert(switch (object.headerOf(value).bits.layout) {
+        std.debug.assert(switch (value.header().bits.layout) {
             .string, .class, .module, .array, .exception, .hash, .object, .block, .data => true,
             .iclass, .array_buffer, .const_table, .st_hash, .method, .iseq, .cref => false,
         });

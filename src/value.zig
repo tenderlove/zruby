@@ -1,6 +1,8 @@
 const std = @import("std");
 const SymbolId = @import("symbol.zig").SymbolId;
 const ObjectHeader = @import("object.zig").ObjectHeader;
+const encoding = @import("encoding.zig");
+const RClass = @import("class.zig").RClass;
 
 /// A Ruby value packed into a single machine word (a tagged pointer).
 ///
@@ -114,6 +116,31 @@ pub const Value = enum(u64) {
         return self.isHeapObject() and self.header().bits.layout == .array;
     }
 
+    pub inline fn isClass(self: Value) bool {
+        return self.isHeapObject() and self.header().bits.layout == .class;
+    }
+
+    pub inline fn isModule(self: Value) bool {
+        return self.isHeapObject() and self.header().bits.layout == .module;
+    }
+
+    pub inline fn isCref(self: Value) bool {
+        return self.isHeapObject() and self.header().bits.layout == .cref;
+    }
+
+    pub inline fn isIClass(self: Value) bool {
+        return self.isHeapObject() and self.header().bits.layout == .iclass;
+    }
+
+    pub inline fn isString(self: Value) bool {
+        return self.isHeapObject() and self.header().bits.layout == .string;
+    }
+
+    pub inline fn isData(self: Value) bool {
+        return self.isHeapObject() and self.header().bits.layout == .data;
+    }
+
+    /// Recover the object header from any heap `Value`.
     pub inline fn header(self: Value) *ObjectHeader {
         std.debug.assert(self.isHeapObject());
         return self.cast(ObjectHeader);
@@ -121,6 +148,26 @@ pub const Value = enum(u64) {
 
     pub inline fn isAbsent(self: Value) bool {
         return self.raw() == 0;
+    }
+
+    pub inline fn encodingOf(self: Value) encoding.Index {
+        return @enumFromInt(self.header().bits.payload.string.encoding);
+    }
+
+    /// Tag `self` with encoding `idx`. A flag-word write, not a reference, so no barrier.
+    pub inline fn setEncoding(self: Value, idx: encoding.Index) void {
+        self.header().bits.payload.string.encoding = @intFromEnum(idx);
+    }
+
+    pub inline fn resolveIClass(self: Value) Value {
+        return if (self.isIClass()) self.header().class else self;
+    }
+
+    /// The next *real* class up the chain, skipping iclasses
+    pub inline fn superclassOf(self: Value) Value {
+        var s = self.cast(RClass).super;
+        while (s.isIClass()) s = s.cast(RClass).super;
+        return s;
     }
 
     // ---- Fixnum ----

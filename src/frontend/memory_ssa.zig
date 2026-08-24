@@ -2,7 +2,6 @@ const std = @import("std");
 const ir = @import("ir.zig");
 const Insn = ir.InstructionListNode;
 const BasicBlock = @import("basic_block.zig").BasicBlock;
-const Function = @import("function.zig").Function;
 const effect = @import("effect.zig");
 const AbstractHeap = effect.AbstractHeap;
 

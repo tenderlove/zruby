@@ -687,7 +687,7 @@ pub const VM = struct {
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.opAt(pc);
                 }
-                std.debug.assert(object.headerOf(bv).bits.layout == .block);
+                std.debug.assert(bv.header().bits.layout == .block);
                 regs[x.dst] = bv;
                 pc += 1;
                 continue :vm v.opAt(pc);
@@ -3093,7 +3093,7 @@ test "a nested native class binds under its outer module, not Object" {
     defer vm.deinit(mem);
 
     const nested = try vm.evalString(mem, "RubyVM::InstructionSequence");
-    try testing.expect(object.isClass(nested));
+    try testing.expect(nested.isClass());
 
     try testing.expectError(error.RubyException, vm.evalString(mem, "InstructionSequence"));
     try testing.expectEqual(vm.rt.eNameError, vm.rt.classOf(vm.rt.errinfo));
@@ -3753,7 +3753,7 @@ test "Object.new makes an instance of the class it was sent to" {
     const result = try evalInVM(vm, mem, "Object.new");
 
     try testing.expectEqual(vm.rt.cObject, vm.rt.classOf(result));
-    try testing.expectEqual(object.Layout.object, object.headerOf(result).bits.layout);
+    try testing.expectEqual(object.Layout.object, result.header().bits.layout);
 }
 
 test "the arity check for new lands on initialize, not on new" {
@@ -3790,7 +3790,7 @@ test "new stamps the receiver's class, not the class the allocator was registere
     // vacated cell.
     const foo = vm.rt.constGet(foo_id).?;
     try testing.expectEqual(foo, vm.rt.classOf(result));
-    try testing.expectEqual(object.Layout.object, object.headerOf(result).bits.layout);
+    try testing.expectEqual(object.Layout.object, result.header().bits.layout);
 }
 
 test "layout follows the inherited allocator while the class follows the receiver" {
@@ -3812,7 +3812,7 @@ test "layout follows the inherited allocator while the class follows the receive
     // the local copy is stale the moment a collection relocates it.
     const my_string = vm.rt.constGet(my_string_id).?;
     try testing.expectEqual(my_string, vm.rt.classOf(result));
-    try testing.expectEqual(object.Layout.string, object.headerOf(result).bits.layout);
+    try testing.expectEqual(object.Layout.string, result.header().bits.layout);
     try testing.expectEqualStrings("", result.cast(RString).slice());
 }
 

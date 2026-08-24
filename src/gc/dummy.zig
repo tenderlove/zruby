@@ -409,7 +409,7 @@ pub const Gc = struct {
                 "but the barrier last sanctioned 0x{x} — a raw `slot.* =` bypassed " ++
                 "`Heap.writeRef`\n",
             .{
-                @tagName(object.headerOf(parent).bits.layout),
+                @tagName(parent.header().bits.layout),
                 parent.raw(),
                 @intFromPtr(slot) - parent.raw(),
                 actual,
@@ -1219,18 +1219,18 @@ test "a module reachable only through an iclass survives compaction, splice and 
     // reading a freed cell rather than merely losing a method.
     const moved_cls = slots[0];
     const moved_ic = moved_cls.cast(RClass).super;
-    try testing.expect(object.isIClass(moved_ic));
+    try testing.expect(moved_ic.isIClass());
     try testing.expect(gc.isLive(moved_ic));
     try testing.expect(moved_ic.raw() != ic.raw());
 
-    const moved_mod = object.resolveIClass(moved_ic);
+    const moved_mod = moved_ic.resolveIClass();
     try testing.expect(gc.isLive(moved_mod));
     try testing.expect(moved_mod.raw() != mod.raw());
     try testing.expectEqual(Value.fromInt(7), moved_mod.cast(RClass).constGet(name));
 
     // And the real superclass is still behind the splice.
     try testing.expect(gc.isLive(moved_ic.cast(RClass).super));
-    try testing.expectEqual(moved_ic.cast(RClass).super, object.superclassOf(moved_cls));
+    try testing.expectEqual(moved_ic.cast(RClass).super, moved_cls.superclassOf());
 }
 
 test "a pinned object keeps its address through a collection that moves everything else" {

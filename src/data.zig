@@ -51,7 +51,7 @@ pub const RData = extern struct {
     }
 
     pub fn unwrap(v: Value, dtype: *const DataType) ?*anyopaque {
-        if (!object.isData(v)) return null;
+        if (!v.isData()) return null;
         const d = v.cast(RData);
         if (d.dtype != dtype) return null;
         return d.data;
@@ -184,7 +184,7 @@ test "a data object reports its payload's reference slots, and only the referenc
     // The class, plus the payload's two references. Not the fixnum: an address
     // handed to MMTk must hold a real reference, so the bridge filters.
     try testing.expectEqual(@as(usize, 3), count);
-    try testing.expectEqual(&object.headerOf(obj.get()).class, slots[0]);
+    try testing.expectEqual(&obj.get().header().class, slots[0]);
     try testing.expectEqual(&w.refs[0], slots[1]);
     try testing.expectEqual(&w.refs[2], slots[2]);
 

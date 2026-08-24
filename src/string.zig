@@ -24,7 +24,7 @@ pub const RString = struct {
 
     /// `String#eql?`, and `String#==`
     fn strEql(_: *Runtime, recv: Value, other: Value) Error!Value {
-        if (!object.isString(other)) return Value.qfalse;
+        if (!other.isString()) return Value.qfalse;
         const l = recv.cast(RString).slice();
         const r = other.cast(RString).slice();
         return if (std.mem.eql(u8, l, r)) Value.qtrue else Value.qfalse;
@@ -33,7 +33,7 @@ pub const RString = struct {
     /// `String#+` — a new string with `other`'s bytes appended. The operand must
     /// be a String.
     fn strPlus(rt: *Runtime, recv: Value, other: Value) Error!Value {
-        if (!object.isString(other)) {
+        if (!other.isString()) {
             return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(other)});
         }
 
@@ -120,7 +120,7 @@ pub const RString = struct {
         const cls = scope.holdRef(class);
 
         const len = from.ptr().len;
-        const enc = object.encodingOf(src);
+        const enc = src.encodingOf();
         const words = try mem.allocCell(RString.cellSize(len));
         const obj: *RString = @ptrCast(words.ptr);
         obj.* = .{
@@ -157,12 +157,12 @@ test "a string is a heap object the header can identify and size" {
     const string_class = try RClass.init(&heap, Value.qnil, Value.absent, Value.absent);
     const v = try RString.init(&heap, "hello", string_class);
     try testing.expect(v.isHeapObject());
-    try testing.expectEqual(object.Layout.string, object.headerOf(v).bits.layout);
+    try testing.expectEqual(object.Layout.string, v.header().bits.layout);
     try testing.expectEqual(RString.cellSize("hello".len), object.sizeOf(v));
     // Layout and class are separate fields that happen to agree for a direct
     // instance of `String`. A subclass is where they part; see the header-contract
     // test in `object.zig`.
-    try testing.expectEqual(string_class, object.headerOf(v).class);
+    try testing.expectEqual(string_class, v.header().class);
 
     try testing.expectEqualStrings("hello", v.cast(RString).slice());
 }
@@ -174,12 +174,12 @@ test "a new string is tagged UTF-8, and a dup inherits the tag" {
     defer heap.deinit();
 
     const v = try RString.init(&heap, "hi", Value.absent);
-    try testing.expectEqual(encoding.Index.utf_8, object.encodingOf(v));
+    try testing.expectEqual(encoding.Index.utf_8, v.encodingOf());
 
     // Re-tag, then dup: the copy carries the source's encoding, not the default.
-    object.setEncoding(v, .us_ascii);
+    v.setEncoding(.us_ascii);
     const dup = try RString.initFrom(&heap, v, Value.absent);
-    try testing.expectEqual(encoding.Index.us_ascii, object.encodingOf(dup));
+    try testing.expectEqual(encoding.Index.us_ascii, dup.encodingOf());
 }
 
 test "string chars are inline: cell size grows with length" {

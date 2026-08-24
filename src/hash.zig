@@ -151,7 +151,7 @@ pub const ObjectKeyOps = struct {
         // ...and a string by its bytes. On the layout, not the class, which is CRuby's
         // check: a `String` subclass overriding `hash` is ignored here. `eql` below
         // does look at the class, so an overridden `eql?` is not — CRuby's asymmetry.
-        if (object.isString(key)) {
+        if (key.isString()) {
             return hashBits(object.hashToFixnum(object.stringHash(key.cast(RString).slice())));
         }
 
@@ -191,7 +191,7 @@ pub const ObjectKeyOps = struct {
 
     /// A `String` and not a subclass of one — `rb_any_cmp`'s `klass == rb_cString`.
     fn isDirectString(rt: *Runtime, v: Value) bool {
-        return object.isString(v) and rt.classOf(v).raw() == rt.cString.raw();
+        return v.isString() and rt.classOf(v).raw() == rt.cString.raw();
     }
 
     /// A Ruby `hash` answers with an Integer, so the table hash is that Fixnum's value
@@ -2080,7 +2080,7 @@ test "Hash.new makes a working empty hash" {
     const h = scope.hold(RHash, try rt.dispatch(try rt.intern("new"), rt.cHash, &.{}));
 
     try testing.expectEqual(rt.cHash, rt.classOf(h.get()));
-    try testing.expectEqual(object.Layout.hash, object.headerOf(h.get()).bits.layout);
+    try testing.expectEqual(object.Layout.hash, h.get().header().bits.layout);
     try testing.expectEqual(0, h.ptr().size());
 
     // Out of the allocator it already has a table, not an absent slot to trip on.

@@ -145,7 +145,7 @@ pub const RCRef = struct {
 
     pub fn crefClass(self: *RCRef) Value {
         const k = self.class_or_self;
-        std.debug.assert(object.isClass(k) or object.isModule(k));
+        std.debug.assert(k.isClass() or k.isModule());
         return k;
     }
 };
@@ -193,7 +193,7 @@ pub const RBlock = struct {
 /// are what the interpreter's frame-relative reads (`Views.reload`,
 /// `load_cref`) go through so neither caller carries the layout switch.
 pub fn codeIseq(v: Value) Value {
-    return switch (object.headerOf(v).bits.layout) {
+    return switch (v.header().bits.layout) {
         .method => v.cast(RMethod).iseq,
         .block => v.cast(RBlock).iseq,
         else => unreachable,
@@ -201,7 +201,7 @@ pub fn codeIseq(v: Value) Value {
 }
 
 pub fn codeCref(v: Value) Value {
-    return switch (object.headerOf(v).bits.layout) {
+    return switch (v.header().bits.layout) {
         .method => v.cast(RMethod).cref,
         .block => v.cast(RBlock).cref,
         else => unreachable,

@@ -410,7 +410,7 @@ test "MMTk runs a data object's free once it dies, and never for a live one" {
     // The survivor is intact, still holds its payload, and did not finalize — a
     // finalizer table that forgot to trace, or forgot to forward across a move,
     // fails right here.
-    try std.testing.expect(object.isData(env[0]));
+    try std.testing.expect(env[0].isData());
     try std.testing.expectEqual(
         @as(?*anyopaque, &live_payload),
         data.RData.unwrap(env[0], &counting_type),
