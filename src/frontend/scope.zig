@@ -568,7 +568,7 @@ pub const Scope = struct {
     }
 
     pub fn pushGetConstant(self: *Scope, cref: *Insn, name: []const u8) !*Insn {
-        return try self.pushInsn(.{ .get_constant = .{ .cref = cref, .name = name } });
+        return try self.pushInsn(.{ .get_constant = .{ .owner = cref, .name = name } });
     }
 
     pub fn pushSetConstant(self: *Scope, cref: *Insn, name: []const u8, value: *Insn) !*Insn {

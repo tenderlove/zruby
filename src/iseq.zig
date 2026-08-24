@@ -9,6 +9,9 @@ const Heap = @import("heap.zig").Heap;
 const symbol = @import("symbol.zig");
 const SymbolId = symbol.SymbolId;
 
+const runtime = @import("runtime.zig");
+const Runtime = runtime.Runtime;
+
 /// One protected range and where a raise inside it goes. `end_pc` is exclusive.
 pub const CatchEntry = packed struct(u64) {
     start_pc: u16,
@@ -161,6 +164,11 @@ pub const RISeq = struct {
     fn bufferSlice(buf: Value) []Value {
         if (!buf.isHeapObject()) return &.{};
         return buf.cast(ArrayBuffer).slice();
+    }
+
+    pub fn initialize(rt: *Runtime) !void {
+        const mRubyVM = try rt.defineModule("RubyVM");
+        _ = try rt.defineClassUnder(mRubyVM, "InstructionSequence", rt.cObject);
     }
 };
 

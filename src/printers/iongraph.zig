@@ -317,7 +317,7 @@ pub const IonGraph = struct {
             .getparam => |i| try w.print(" {d}", .{i.index}),
             .get_constant => |i| {
                 try w.print(" ", .{});
-                try writeRef(w, i.cref);
+                try writeRef(w, i.owner);
                 try w.print(", %{s}", .{i.name});
             },
             .set_constant => |i| {

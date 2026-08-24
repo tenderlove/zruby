@@ -76,6 +76,7 @@ pub const Compiler = struct {
             c.PM_BREAK_NODE => try cc.compileBreakNode(scope, @ptrCast(node)),
             c.PM_CALL_NODE => try cc.compileCallNode(scope, @ptrCast(node)),
             c.PM_CLASS_NODE => try cc.compileClassNode(scope, @ptrCast(node)),
+            c.PM_CONSTANT_PATH_NODE => try cc.compileConstantPathNode(scope, @ptrCast(node)),
             c.PM_CONSTANT_READ_NODE => try cc.compileConstantReadNode(scope, @ptrCast(node)),
             c.PM_CONSTANT_WRITE_NODE => try cc.compileConstantWriteNode(scope, @ptrCast(node)),
             c.PM_DEF_NODE => try cc.compileDefNode(scope, @ptrCast(node)),
@@ -1186,6 +1187,12 @@ pub const Compiler = struct {
         const cref = try scope.readVariable("%cref", scope.currentBlock());
         const constant_name = cc.stringFromId(node.*.name);
         return try scope.pushGetConstant(cref, constant_name);
+    }
+
+    fn compileConstantPathNode(cc: *Compiler, scope: *Scope, node: *const c.pm_constant_path_node_t) !*Insn {
+        const parent = node.*.parent orelse return error.NotImplementedError;
+        const owner = try cc.compileNode(scope, parent);
+        return try scope.pushGetConstant(owner, cc.stringFromId(node.*.name));
     }
 
     fn compileConstantWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_constant_write_node_t) !*Insn {

@@ -82,7 +82,7 @@ pub const LirInsn = union(enum) {
     load_const: struct { dst: Reg, val: Value },
     new_string: struct { dst: Reg, val: []const u8 },
     load_symbol: struct { dst: Reg, name: []const u8 },
-    get_constant: struct { dst: Reg, cref: Reg, name: []const u8 },
+    get_constant: struct { dst: Reg, owner: Reg, name: []const u8 },
     set_constant: struct { cref: Reg, name: []const u8, src: Reg },
     get_cbase: struct { dst: Reg, cref: Reg },
     tst: struct { dst: Reg, src: Reg },
@@ -352,7 +352,7 @@ const Op = struct {
 
             // A read and a write.
             .get_constant => |l| {
-                op.addRead(l.cref, node.data.get_constant.cref);
+                op.addRead(l.owner, node.data.get_constant.owner);
                 op.setWrite(l.dst, node);
             },
             .get_cbase => |l| {
@@ -611,7 +611,7 @@ const LirAssembler = struct {
             } }),
             .get_constant => |x| try self.append(mem, insn, .{ .get_constant = .{
                 .dst = site.write(insn),
-                .cref = try site.read(x.cref),
+                .owner = try site.read(x.owner),
                 .name = x.name,
             } }),
             .set_constant => |x| try self.append(mem, insn, .{ .set_constant = .{
@@ -2098,7 +2098,7 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
         .get_constant => |x| {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
-            try writeReg(x.cref, w);
+            try writeReg(x.owner, w);
             try w.print(", %{s}", .{x.name});
         },
         .set_constant => |x| {

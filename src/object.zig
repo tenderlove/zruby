@@ -117,7 +117,6 @@ pub const RObject = struct {
         return hashToFixnum(h);
     }
 
-    /// The Zig bootstrap hook, unrelated to `objInitialize` above despite the word.
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineMethod(rt.mKernel, "class", objClass);
         try rt.defineMethod(rt.mKernel, "hash", objHash);
@@ -144,6 +143,10 @@ pub inline fn isClass(v: Value) bool {
 
 pub inline fn isModule(v: Value) bool {
     return v.isHeapObject() and headerOf(v).bits.layout == .module;
+}
+
+pub inline fn isCref(v: Value) bool {
+    return v.isHeapObject() and headerOf(v).bits.layout == .cref;
 }
 
 pub inline fn isIClass(v: Value) bool {

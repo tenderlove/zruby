@@ -6,6 +6,7 @@ const RClass = @import("class.zig").RClass;
 const RArray = @import("array.zig").RArray;
 const RMethod = @import("method.zig").RMethod;
 const RCRef = @import("method.zig").RCRef;
+const RISeq = @import("iseq.zig").RISeq;
 const object = @import("object.zig");
 const Gc = @import("gc.zig").Gc;
 const Heap = @import("heap.zig").Heap;
@@ -227,6 +228,7 @@ pub const Runtime = struct {
         try RArray.initialize(self);
         try RHash.initialize(self);
         try RClass.initialize(self);
+        try RISeq.initialize(self);
 
         try self.undefAllocFunc(self.cInteger);
         try self.undefAllocFunc(self.cFloat);
@@ -341,19 +343,15 @@ pub const Runtime = struct {
                 return self.raisef(self.eTypeError, "{s} is not a class", .{name});
             }
         } else {
-            // `super` is a by-value copy — the caller read it out of a root slot
-            // (`self.cObject`, `self.cModule`, ...) but this frame's copy is invisible
-            // to the collector, and `newString` below allocates. Hold it, then read it
-            // back through the handle.
             const scope = self.heap.scope();
             defer scope.release();
             const sup = scope.holdRef(super);
+            const under = scope.holdRef(outer);
 
             const classpath = try self.newString(name);
-            // Boot the class, then bind it — `defineConst` holds it across the insert
-            // and returns the (possibly relocated) value.
-            const cls = try self.classBoot(classpath, sup.get());
-            return try self.defineConst(name, cls);
+            const cls = scope.holdRef(try self.classBoot(classpath, sup.get()));
+            try self.constSet(under.get(), n, cls.get());
+            return cls.get();
         }
     }
 
@@ -467,6 +465,36 @@ pub const Runtime = struct {
         }
 
         return null;
+    }
+
+    pub fn scopedConstGet(self: *const Runtime, owner: Value, id: SymbolId) ?Value {
+        _ = self;
+        if (object.resolveIClass(owner).cast(RClass).constGet(id)) |found| return found;
+
+        var klass = object.superclassOf(owner);
+        while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
+            if (object.resolveIClass(klass).cast(RClass).constGet(id)) |found| return found;
+        }
+
+        return null;
+    }
+
+    pub fn constLookup(self: *Runtime, owner: Value, id: SymbolId) Error!Value {
+        const found = if (object.isCref(owner))
+            self.crefConstGet(owner, id)
+        else if (object.isClass(owner) or object.isModule(owner))
+            self.scopedConstGet(owner, id)
+        else
+            // Only a `::` path can land here; a bare constant's operand is always
+            // the cref. Naming the receiver's class rather than inspecting it, which
+            // would mean a dispatch from inside the interpreter's arm.
+            return self.raisef(self.eTypeError, "resolving ::{s}: expected a class/module, got {s}", .{
+                self.symbols.nameOf(id),
+                self.nameOfClassOf(owner),
+            });
+
+        return found orelse
+            self.raisef(self.eNameError, "uninitialized constant {s}", .{self.symbols.nameOf(id)});
     }
 
     pub fn crefConstSet(self: *Runtime, cref: Value, id: SymbolId, val: Value) !void {

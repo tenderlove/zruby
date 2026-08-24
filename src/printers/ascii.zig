@@ -93,7 +93,7 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
         .get_constant => |i| {
             try printOpnd(insn, w);
             try w.print(" = getconst ", .{});
-            try printOpnd(i.cref, w);
+            try printOpnd(i.owner, w);
             try w.print(", %{s}", .{i.name});
         },
         // No `vN =` prefix: this defines nothing, so naming a destination would

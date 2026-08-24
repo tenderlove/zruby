@@ -237,7 +237,7 @@ pub const Instruction = union(InstructionName) {
     },
 
     get_constant: struct {
-        cref: *Insn,
+        owner: *Insn,
         name: []const u8,
     },
 

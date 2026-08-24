@@ -395,9 +395,7 @@ pub const VM = struct {
             .get_constant => {
                 const x: GetConstant = @bitCast(v.words[pc]);
                 self.sp = sp;
-                regs[x.dst] = self.rt.crefConstGet(regs[x.cref], v.syms[x.sym]) orelse {
-                    const name = self.rt.symbols.nameOf(v.syms[x.sym]);
-                    const err = self.rt.raisef(self.rt.eNameError, "uninitialized constant {s}", .{name});
+                regs[x.dst] = self.rt.constLookup(regs[x.owner], v.syms[x.sym]) catch |err| {
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.opAt(pc);
                 };
@@ -1126,7 +1124,7 @@ pub const Str = packed struct(u64) { op: Op, dst: u8, lit: u16, _pad: u32 = 0 };
 pub const Sym = packed struct(u64) { op: Op, dst: u8, sym: u16, _pad: u32 = 0 };
 pub const GetGlobal = packed struct(u64) { op: Op, dst: u8, sym: u16, _pad: u32 = 0 };
 pub const SetGlobal = packed struct(u64) { op: Op, src: u8, sym: u16, _pad: u32 = 0 };
-pub const GetConstant = packed struct(u64) { op: Op, dst: u8, cref: u8, sym: u16, _pad: u24 = 0 };
+pub const GetConstant = packed struct(u64) { op: Op, dst: u8, owner: u8, sym: u16, _pad: u24 = 0 };
 /// Same three operand widths as `GetConstant` and deliberately a different type: the
 /// register here is read, not written, and a site that reads `x.dst` off one of these
 /// is a bug the names should catch.
@@ -1436,7 +1434,7 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
         .get_constant => |x| @bitCast(GetConstant{
             .op = .get_constant,
             .dst = try p.reg(x.dst),
-            .cref = try p.reg(x.cref),
+            .owner = try p.reg(x.owner),
             .sym = try p.symbolIndex(x.name),
         }),
         .set_constant => |x| @bitCast(SetConstant{
@@ -1695,7 +1693,7 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
         .load_symbol => |x| .{ .load_symbol = .{ .dst = x.dst, .name = try symbolAt(rt, iseq, x.sym) } },
         .get_constant => |x| .{ .get_constant = .{
             .dst = x.dst,
-            .cref = x.cref,
+            .owner = x.owner,
             .name = try symbolAt(rt, iseq, x.sym),
         } },
         .set_constant => |x| .{ .set_constant = .{
@@ -2026,8 +2024,8 @@ test "every opcode round-trips its own fields" {
             // Symbol 1: shares the name pool with `:sym` above (but not with `"puts"`,
             // which lives in the call-info table), so this case has to stay *after*
             // `:sym` or its hardcoded index moves.
-            .insn = .{ .get_constant = .{ .dst = 7, .cref = 2, .name = "Object" } },
-            .want = .{ .get_constant = .{ .op = .get_constant, .dst = 7, .cref = 2, .sym = 1 } },
+            .insn = .{ .get_constant = .{ .dst = 7, .owner = 2, .name = "Object" } },
+            .want = .{ .get_constant = .{ .op = .get_constant, .dst = 7, .owner = 2, .sym = 1 } },
         },
         .{
             // Symbol 1 again, deduped against the case above: two spellings of the same
@@ -2962,6 +2960,75 @@ test "we can set a constant and get a constant" {
 
     const result = try vm.eval(try encode(mem, vm.rt, cfg));
     try testing.expectEqual(Value.fromInt(1), result);
+}
+
+test "a constant path resolves through the module it names, not the lexical scope" {
+    const mem = testing.allocator;
+
+    // `A::B` starts its lookup at whatever the left-hand side evaluates to, so the
+    // nesting the reference is *written* in must not matter. `C` here would shadow
+    // `A::C` under a cref walk.
+    try testing.expectEqual(Value.fromInt(1), try evalSource(mem,
+        \\ module A
+        \\   C = 1
+        \\ end
+        \\ C = 2
+        \\ A::C
+    ));
+
+    // Ancestors of the named class count, so an inherited constant resolves.
+    try testing.expectEqual(Value.fromInt(5), try evalSource(mem,
+        \\ class P
+        \\   X = 5
+        \\ end
+        \\ class Q < P
+        \\ end
+        \\ Q::X
+    ));
+
+    // The parent is an arbitrary expression, not just a constant read.
+    try testing.expectEqual(Value.fromInt(9), try evalSource(mem,
+        \\ class Z
+        \\   Y = 9
+        \\   def get
+        \\     self.class::Y
+        \\   end
+        \\ end
+        \\ Z.new.get
+    ));
+
+    // Unbound name is a NameError; a non-module left-hand side is a TypeError. The
+    // class matters as much as the fact of raising — a NameError for `5::Nope` would
+    // mean the type check never ran.
+    {
+        const vm = try VM.init(mem);
+        defer vm.deinit(mem);
+        try testing.expectError(error.RubyException, evalInVM(vm, mem, "module A\nend\nA::Nope"));
+        try testing.expectEqual(vm.rt.eNameError, vm.rt.classOf(vm.rt.errinfo));
+    }
+    {
+        const vm = try VM.init(mem);
+        defer vm.deinit(mem);
+        try testing.expectError(error.RubyException, evalInVM(vm, mem, "5::Nope"));
+        try testing.expectEqual(vm.rt.eTypeError, vm.rt.classOf(vm.rt.errinfo));
+    }
+}
+
+// `defineClassUnder` searched `outer`'s constant table but bound through
+// `defineConst`, which always binds on `Object` — so the only nested native class
+// there is, `RubyVM::InstructionSequence`, was reachable as top-level
+// `::InstructionSequence` and not reachable by its own path at all. Nothing caught
+// it until a constant path could be compiled.
+test "a nested native class binds under its outer module, not Object" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const nested = try vm.evalString(mem, "RubyVM::InstructionSequence");
+    try testing.expect(object.isClass(nested));
+
+    try testing.expectError(error.RubyException, vm.evalString(mem, "InstructionSequence"));
+    try testing.expectEqual(vm.rt.eNameError, vm.rt.classOf(vm.rt.errinfo));
 }
 
 test "a constant store survives the collection its own table growth can trigger" {
