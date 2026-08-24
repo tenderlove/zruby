@@ -4,6 +4,9 @@ const object = @import("object.zig");
 const ObjectHeader = object.ObjectHeader;
 const Heap = @import("heap.zig").Heap;
 
+const runtime = @import("runtime.zig");
+const Runtime = runtime.Runtime;
+
 /// A method: either a native (Zig) function or a compiled `RISeq`, plus its arity.
 /// Stored in a class's method table. The function pointer is kept as a `usize` so
 /// this file need not name the `Runtime`-typed signature (which would import-cycle);
@@ -103,6 +106,11 @@ pub const RMethod = struct {
             .cref = cr.get(),
         };
         return Value.fromHeapPtr(m);
+    }
+
+    pub fn initialize(rt: *Runtime) !void {
+        const cMethod = try rt.defineClass("Method", rt.cObject);
+        try rt.undefAllocFunc(cMethod);
     }
 };
 

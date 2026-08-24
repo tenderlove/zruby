@@ -229,6 +229,7 @@ pub const Runtime = struct {
         try RHash.initialize(self);
         try RClass.initialize(self);
         try RISeq.initialize(self);
+        try RMethod.initialize(self);
 
         try self.undefAllocFunc(self.cInteger);
         try self.undefAllocFunc(self.cFloat);
