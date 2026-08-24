@@ -100,7 +100,7 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
         // advertise a value the backend never allocates a register for.
         .set_constant => |i| {
             try w.print("setconst ", .{});
-            try printOpnd(i.cref, w);
+            try printOpnd(i.owner, w);
             try w.print(", %{s}, ", .{i.name});
             try printOpnd(i.value, w);
         },

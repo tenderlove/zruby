@@ -571,8 +571,8 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .get_constant = .{ .owner = cref, .name = name } });
     }
 
-    pub fn pushSetConstant(self: *Scope, cref: *Insn, name: []const u8, value: *Insn) !*Insn {
-        return try self.pushInsn(.{ .set_constant = .{ .cref = cref, .name = name, .value = value } });
+    pub fn pushSetConstant(self: *Scope, owner: *Insn, name: []const u8, value: *Insn) !*Insn {
+        return try self.pushInsn(.{ .set_constant = .{ .owner = owner, .name = name, .value = value } });
     }
 
     pub fn pushSetGlobalVariable(self: *Scope, name: []const u8, value: *Insn) !void {

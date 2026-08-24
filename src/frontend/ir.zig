@@ -60,7 +60,7 @@ pub const InstructionName = enum {
 /// storage that outlives the iterator and `inputIter` takes its instruction by
 /// value: `call` and `phi` get away with it only because an `ArrayList`'s items
 /// live on the heap. A fixed group with nowhere to borrow from — `set_constant`'s
-/// cref and value, `define_class`'s cbase/cref/superclass — needs slots of its own.
+/// owner and value, `define_class`'s cbase/cref/superclass — needs slots of its own.
 pub const InputIter = struct {
     head: ?*Insn = null,
     head2: ?*Insn = null,
@@ -242,7 +242,7 @@ pub const Instruction = union(InstructionName) {
     },
 
     set_constant: struct {
-        cref: *Insn,
+        owner: *Insn,
         name: []const u8,
         value: *Insn,
     },
@@ -569,18 +569,18 @@ test "inputIter: single-operand instructions yield exactly that operand" {
     }
 }
 
-test "inputIter: set_constant yields its cref then its value" {
-    var cref = dummyNode(0);
+test "inputIter: set_constant yields its owner then its value" {
+    var owner = dummyNode(0);
     var value = dummyNode(1);
 
     const insn: Instruction = .{ .set_constant = .{
-        .cref = &cref,
+        .owner = &owner,
         .name = "Foo",
         .value = &value,
     } };
 
     var it = insn.inputIter();
-    try std.testing.expectEqual(&cref, it.next().?);
+    try std.testing.expectEqual(&owner, it.next().?);
     try std.testing.expectEqual(&value, it.next().?);
     try std.testing.expectEqual(null, it.next());
 }

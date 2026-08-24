@@ -77,6 +77,7 @@ pub const Compiler = struct {
             c.PM_CALL_NODE => try cc.compileCallNode(scope, @ptrCast(node)),
             c.PM_CLASS_NODE => try cc.compileClassNode(scope, @ptrCast(node)),
             c.PM_CONSTANT_PATH_NODE => try cc.compileConstantPathNode(scope, @ptrCast(node)),
+            c.PM_CONSTANT_PATH_WRITE_NODE => try cc.compileConstantPathWriteNode(scope, @ptrCast(node)),
             c.PM_CONSTANT_READ_NODE => try cc.compileConstantReadNode(scope, @ptrCast(node)),
             c.PM_CONSTANT_WRITE_NODE => try cc.compileConstantWriteNode(scope, @ptrCast(node)),
             c.PM_DEF_NODE => try cc.compileDefNode(scope, @ptrCast(node)),
@@ -1200,6 +1201,18 @@ pub const Compiler = struct {
         const constant_name = cc.stringFromId(node.*.name);
         const value = try cc.compileNode(scope, @ptrCast(node.*.value));
         _ = try scope.pushSetConstant(cref, constant_name, value);
+        return value;
+    }
+
+    fn compileConstantPathWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_constant_path_write_node_t) !*Insn {
+        const target: *const c.pm_constant_path_node_t = @ptrCast(node.*.target);
+        // No parent means `::B = v`, a write rooted at Object; the root cbase isn't
+        // wired yet, same gap as `compileConstantPathNode`.
+        const parent = target.*.parent orelse return error.NotImplementedError;
+        // Receiver before value: `a::B = c` evaluates left to right.
+        const owner = try cc.compileNode(scope, parent);
+        const value = try cc.compileNode(scope, @ptrCast(node.*.value));
+        _ = try scope.pushSetConstant(owner, cc.stringFromId(target.*.name), value);
         return value;
     }
 

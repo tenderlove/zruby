@@ -406,7 +406,10 @@ pub const VM = struct {
             .set_constant => {
                 const x: SetConstant = @bitCast(v.words[pc]);
                 self.sp = sp;
-                try self.rt.crefConstSet(regs[x.cref], v.syms[x.sym], regs[x.src]);
+                self.rt.constAssign(regs[x.owner], v.syms[x.sym], regs[x.src]) catch |err| {
+                    try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.opAt(pc);
+                };
                 v.reload();
                 pc += 1;
                 continue :vm v.opAt(pc);
@@ -1128,7 +1131,7 @@ pub const GetConstant = packed struct(u64) { op: Op, dst: u8, owner: u8, sym: u1
 /// Same three operand widths as `GetConstant` and deliberately a different type: the
 /// register here is read, not written, and a site that reads `x.dst` off one of these
 /// is a bug the names should catch.
-pub const SetConstant = packed struct(u64) { op: Op, cref: u8, src: u8, sym: u16, _pad: u24 = 0 };
+pub const SetConstant = packed struct(u64) { op: Op, owner: u8, src: u8, sym: u16, _pad: u24 = 0 };
 pub const CbaseGet = packed struct(u64) { op: Op, dst: u8, cref: u8, _pad: u40 = 0 };
 /// `sym`, here and in `Call`, indexes the ISeq's symbol pool: a method name is an id,
 /// resolved once at encode time rather than looked up per call.
@@ -1439,7 +1442,7 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
         }),
         .set_constant => |x| @bitCast(SetConstant{
             .op = .set_constant,
-            .cref = try p.reg(x.cref),
+            .owner = try p.reg(x.owner),
             .src = try p.reg(x.src),
             .sym = try p.symbolIndex(x.name),
         }),
@@ -1697,7 +1700,7 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
             .name = try symbolAt(rt, iseq, x.sym),
         } },
         .set_constant => |x| .{ .set_constant = .{
-            .cref = x.cref,
+            .owner = x.owner,
             .name = try symbolAt(rt, iseq, x.sym),
             .src = x.src,
         } },
@@ -2031,8 +2034,8 @@ test "every opcode round-trips its own fields" {
             // Symbol 1 again, deduped against the case above: two spellings of the same
             // name cannot reach the pool as separate entries. Distinct `cref` and `src`
             // so a field copied from the wrong one is visible.
-            .insn = .{ .set_constant = .{ .cref = 2, .name = "Object", .src = 9 } },
-            .want = .{ .set_constant = .{ .op = .set_constant, .cref = 2, .src = 9, .sym = 1 } },
+            .insn = .{ .set_constant = .{ .owner = 2, .name = "Object", .src = 9 } },
+            .want = .{ .set_constant = .{ .op = .set_constant, .owner = 2, .src = 9, .sym = 1 } },
         },
         .{
             .insn = .{ .push2 = .{ .a = 0, .b = 1 } },
@@ -3012,6 +3015,71 @@ test "a constant path resolves through the module it names, not the lexical scop
         try testing.expectError(error.RubyException, evalInVM(vm, mem, "5::Nope"));
         try testing.expectEqual(vm.rt.eTypeError, vm.rt.classOf(vm.rt.errinfo));
     }
+}
+
+test "a constant path write binds on the module it names, not the lexical scope" {
+    const mem = testing.allocator;
+
+    // The mirror of the read case: `M::X = v` targets whatever the left-hand side
+    // evaluates to, so the top-level `X` must be left alone. Reading back `X` rather
+    // than `M::X` is the part that fails if the write goes through the cref.
+    try testing.expectEqual(Value.fromInt(1), try evalSource(mem,
+        \\ X = 1
+        \\ module M
+        \\ end
+        \\ M::X = 2
+        \\ X
+    ));
+    try testing.expectEqual(Value.fromInt(2), try evalSource(mem,
+        \\ X = 1
+        \\ module M
+        \\ end
+        \\ M::X = 2
+        \\ M::X
+    ));
+
+    // A write rebinds on the module itself, so an existing constant there is replaced
+    // rather than shadowed somewhere else.
+    try testing.expectEqual(Value.fromInt(4), try evalSource(mem,
+        \\ module M
+        \\   X = 3
+        \\ end
+        \\ M::X = 4
+        \\ M::X
+    ));
+
+    // Left to right: the path's parent runs before the value.
+    try testing.expectEqual(Value.fromInt(12), try evalSource(mem,
+        \\ module M
+        \\ end
+        \\ $log = 0
+        \\ def recv
+        \\   $log = 1
+        \\   M
+        \\ end
+        \\ def val
+        \\   $log = $log + 10
+        \\   1
+        \\ end
+        \\ recv::Z = val
+        \\ $log + 1
+    ));
+
+    // A non-module target is a TypeError, and it goes through the handler rather than
+    // unwinding out of the interpreter — so `rescue` can see it.
+    {
+        const vm = try VM.init(mem);
+        defer vm.deinit(mem);
+        try testing.expectError(error.RubyException, evalInVM(vm, mem, "5::Nope = 1"));
+        try testing.expectEqual(vm.rt.eTypeError, vm.rt.classOf(vm.rt.errinfo));
+    }
+    try testing.expectEqual(Value.fromInt(7), try evalSource(mem,
+        \\ begin
+        \\   5::Nope = 1
+        \\ rescue TypeError
+        \\   7
+        \\ end
+    ));
 }
 
 // `defineClassUnder` searched `outer`'s constant table but bound through

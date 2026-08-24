@@ -501,6 +501,19 @@ pub const Runtime = struct {
         try self.constSet(cref.cast(RCRef).crefClass(), id, val);
     }
 
+    pub fn constAssign(self: *Runtime, owner: Value, id: SymbolId, val: Value) Error!void {
+        const target = if (object.isCref(owner))
+            owner.cast(RCRef).crefClass()
+        else if (object.isClass(owner) or object.isModule(owner))
+            owner
+        else
+            return self.raisef(self.eTypeError, "assigning ::{s}: expected a class/module, got {s}", .{
+                self.symbols.nameOf(id),
+                self.nameOfClassOf(owner),
+            });
+        try self.constSet(target, id, val);
+    }
+
     /// Register a native method written with a *natural* Zig signature:
     /// `fn(*Runtime, recv)`, `fn(*Runtime, recv, a)`, `fn(*Runtime, recv, a, b)`,
     /// … each extra parameter a `Value`; or `fn(*Runtime, recv, []const Value)`
