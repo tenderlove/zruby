@@ -17,6 +17,7 @@ const hash = @import("hash.zig");
 const RHash = hash.RHash;
 const RNumeric = @import("numeric.zig").RNumeric;
 const Sprintf = @import("sprintf.zig");
+const IO = @import("io.zig");
 const VM = @import("backends/vm/interpreter.zig").VM;
 const RObject = object.RObject;
 const RException = @import("exception.zig").RException;
@@ -106,6 +107,7 @@ pub const Runtime = struct {
     cNumeric: Value = Value.absent,
     cInteger: Value = Value.absent,
     cFloat: Value = Value.absent,
+    cIO: Value = Value.absent,
     cNilClass: Value = Value.absent,
     cTrueClass: Value = Value.absent,
     cFalseClass: Value = Value.absent,
@@ -197,6 +199,7 @@ pub const Runtime = struct {
         self.cTrueClass = try self.defineClassUnder(self.cObject, "TrueClass", self.cObject);
         self.cFalseClass = try self.defineClassUnder(self.cObject, "FalseClass", self.cObject);
         self.cSymbol = try self.defineClass("Symbol", self.cObject);
+        self.cIO = try self.defineClass("IO", self.cObject);
 
         self.cException = try self.defineClass("Exception", self.cObject);
         self.eStandardError = try self.defineClass("StandardError", self.cException);
@@ -233,6 +236,12 @@ pub const Runtime = struct {
 
         try self.undefAllocFunc(self.cInteger);
         try self.undefAllocFunc(self.cFloat);
+        try self.undefAllocFunc(self.cIO);
+
+        // `$stdout` / `$stderr`: IO objects over fds 1 and 2, so builtin `puts`
+        // and `print` can write through the object model.
+        try self.globalSet(try self.intern("$stdout"), try IO.RIO.init(&self.heap, self.cIO, 1));
+        try self.globalSet(try self.intern("$stderr"), try IO.RIO.init(&self.heap, self.cIO, 2));
         try self.undefAllocFunc(self.cNilClass);
         try self.undefAllocFunc(self.cTrueClass);
         try self.undefAllocFunc(self.cFalseClass);

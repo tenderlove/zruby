@@ -140,6 +140,10 @@ pub const Value = enum(u64) {
         return self.isHeapObject() and self.header().bits.layout == .data;
     }
 
+    pub inline fn isIO(self: Value) bool {
+        return self.isHeapObject() and self.header().bits.layout == .io;
+    }
+
     /// Recover the object header from any heap `Value`.
     pub inline fn header(self: Value) *ObjectHeader {
         std.debug.assert(self.isHeapObject());

@@ -229,6 +229,7 @@ pub const RClass = struct {
         try rt.defineMethod(rt.cModule, "include", modInclude);
         try rt.defineMethod(rt.cModule, "===", modEqq);
         try rt.defineMethod(rt.cModule, "name", modName);
+        try rt.defineMethod(rt.cModule, "to_s", modName);
         try rt.defineMethod(rt.cModule, "private", modPrivate);
         try rt.defineMethod(rt.cModule, "public", modPublic);
         try rt.defineMethod(rt.cModule, "protected", modProtected);

@@ -25,6 +25,7 @@ const features = [_]Feature{
     .{ .name = "symbol", .source = @embedFile("builtin/symbol.rb") },
     .{ .name = "nilclass", .source = @embedFile("builtin/nilclass.rb") },
     .{ .name = "array", .source = @embedFile("builtin/array.rb") },
+    .{ .name = "io", .source = @embedFile("builtin/io.rb") },
 };
 
 /// Compile and evaluate every builtin feature, in order. Called once per VM,
@@ -152,6 +153,15 @@ test "the Primitive escape hatch backs a builtin, but is inert in user code" {
     // The same call in user code has no table installed, so `Primitive` is an
     // ordinary (undefined) constant — a NameError, exactly as in CRuby.
     try testing.expectError(error.RubyException, vm.evalString(mem, "Primitive.address_of(self)"));
+}
+
+test "$stdout is an IO and puts/write reach it through the object model" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(0, (try vm.evalString(mem, "$stdout.write(\"\")")).toInt());
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "$stdout.class == IO"));
 }
 
 test "block_given? is a real method, so redefinition shadows it" {

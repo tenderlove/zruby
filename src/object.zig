@@ -12,6 +12,7 @@ const Error = runtime.Error;
 // For the switches below only, and deliberately not re-exported: callers reach each
 // type through its own file, the way `hash.RHash` already does.
 const RString = @import("string.zig").RString;
+const RIO = @import("io.zig").RIO;
 const RClass = class.RClass;
 const RArray = @import("array.zig").RArray;
 const ArrayBuffer = @import("array.zig").ArrayBuffer;
@@ -39,18 +40,10 @@ pub const Layout = enum(u8) {
     iclass,
     exception,
     data,
+    io,
     // bignum, ... (later)
 };
 
-/// The common prefix of every heap object: two words, 8-byte aligned, so a
-/// `Value` heap pointer (tag `000`) points straight at it. Same shape as CRuby's
-/// `RBasic { VALUE flags; VALUE klass; }`, and for the same reason — the two
-/// fields answer to two different consumers.
-///
-/// Note what is deliberately *not* here: MMTk's own GC metadata (mark bit, and
-/// a forwarding word for moving plans). We let MMTk keep those in **side
-/// metadata**, so this header stays pure VM state and we never have to reserve
-/// bits for the collector.
 pub const ObjectHeader = extern struct {
     /// Everything that fits in a word and is not a reference.
     bits: Bits,
@@ -256,6 +249,7 @@ fn baseSizeOf(v: Value) usize {
         .object => @sizeOf(RObject),
         .exception => @sizeOf(RException),
         .data => @sizeOf(RData),
+        .io => @sizeOf(RIO),
         // Variable-length like the buffers above: header + inline constant entries.
         // The type is private to `class.zig`, so the size comes from there.
         .const_table => class.constTableCellSize(v),
@@ -286,6 +280,7 @@ pub fn forEachReference(
     switch (header.bits.layout) {
         .string => {}, // raw bytes — nothing to trace
         .object => {},
+        .io => {}, // just an fd — no Ruby references
         .data => RData.forEachReference(v, ctx, visit),
         // The message is the only field, and it is a `String` or `nil`.
         .exception => {
@@ -365,7 +360,7 @@ pub fn forEachReference(
 
 pub fn finalize(v: Value) void {
     switch (v.header().bits.layout) {
-        .string, .array, .array_buffer, .class, .module, .iclass, .const_table, .hash, .st_hash, .method, .iseq, .cref, .block, .object, .exception => {},
+        .string, .array, .array_buffer, .class, .module, .iclass, .const_table, .hash, .st_hash, .method, .iseq, .cref, .block, .object, .exception, .io => {},
         .data => RData.runFree(v),
     }
 }

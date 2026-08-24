@@ -279,7 +279,7 @@ fn assertReturnable(value: Value) void {
     std.debug.assert(value != Value.qundef);
     if (value.isHeapObject()) {
         std.debug.assert(switch (value.header().bits.layout) {
-            .string, .class, .module, .array, .exception, .hash, .object, .block, .data => true,
+            .string, .class, .module, .array, .exception, .hash, .object, .block, .data, .io => true,
             .iclass, .array_buffer, .const_table, .st_hash, .method, .iseq, .cref => false,
         });
     }
@@ -304,6 +304,7 @@ test {
     _ = @import("frontend/memory_ssa.zig");
     _ = @import("frontend/heap_ssa.zig");
     _ = @import("sprintf.zig");
+    _ = @import("io.zig");
     // The Zig collector's own tests assert reclamation against its sweep list and
     // cell count, neither of which MMTk has. `gc.zig` selects the backend, so under
     // `-Dgc=mmtk` the dummy collector is never referenced; this line pulls its tests
