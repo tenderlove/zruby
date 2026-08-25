@@ -2,10 +2,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const SymbolId = @import("symbol.zig").SymbolId;
 
-/// Bits a `ShapeId` may occupy
 pub const id_bits = 19;
 
-/// Identifies a shape: an index into `ShapeTree.arena`.
 pub const ShapeId = enum(u19) {
     root = 0,
     none = std.math.maxInt(u19),
@@ -20,12 +18,9 @@ comptime {
     std.debug.assert(@bitSizeOf(ShapeId) == id_bits);
 }
 
-/// Where an object's instance variables live.
 pub const FieldLayout = enum(u2) {
-    /// An `ArrayBuffer` pointer at the fixed slot offset.
-    slot,
-    /// A runtime-level side table, for receivers with no slot (`String`, ...).
-    side_table,
+    embedded,
+    spilled,
 };
 
 pub const ShapeWord = packed struct(u32) {
@@ -34,13 +29,9 @@ pub const ShapeWord = packed struct(u32) {
     complex: bool = false,
     has_object_id: bool = false,
     layout: FieldLayout,
-    /// Embedded-field capacity. Unused while fields always live in a side
-    /// `ArrayBuffer`; reserved because it is the only route the *collector* has to
-    /// an embedded cell's size, and `baseSizeOf` reads `bits` but never `class`.
     capacity: u8 = 0,
 
-    /// Advance to `new_id` keeping every flag, which is CRuby's whole propagation
-    /// rule (`offset | RSHAPE_FLAGS(prev)`, shape.c:382).
+    /// New shape with `new_id`, but maintains flags
     pub fn withId(self: ShapeWord, new_id: ShapeId) ShapeWord {
         var out = self;
         out.id = new_id;
@@ -51,9 +42,7 @@ pub const ShapeWord = packed struct(u32) {
         return @bitCast(self);
     }
 
-    /// The value a cache compares against. Masking is what lets one entry serve
-    /// many objects: `.write` ignores capacity and object_id, `.read` also ignores
-    /// frozen.
+    /// The value a cache compares against.
     pub fn guard(self: ShapeWord, comptime kind: Guard) u32 {
         return self.raw() & switch (kind) {
             .write => write_mask,
@@ -64,14 +53,16 @@ pub const ShapeWord = packed struct(u32) {
     pub const Guard = enum { write, read };
 };
 
+/// Mask of one `ShapeWord` field, derived from the struct so bit positions cannot
+/// drift away from the layout the JIT encodes.
 fn fieldMask(comptime name: []const u8) u32 {
     const width = @bitSizeOf(@FieldType(ShapeWord, name));
     return ((@as(u32, 1) << width) - 1) << @bitOffsetOf(ShapeWord, name);
 }
 
-pub const write_mask = fieldMask("id") | fieldMask("frozen") | fieldMask("complex") | fieldMask("layout");
+pub const write_mask = fieldMask("id") | fieldMask("frozen") | fieldMask("complex");
 
-pub const read_mask = fieldMask("id") | fieldMask("complex") | fieldMask("layout");
+pub const read_mask = fieldMask("id") | fieldMask("complex");
 
 pub const private_mask = fieldMask("layout") | fieldMask("capacity");
 
@@ -364,20 +355,24 @@ test "guard masks are the documented immediates" {
     try testing.expectEqual(0x00C0_0000, fieldMask("layout"));
     try testing.expectEqual(0xFF00_0000, fieldMask("capacity"));
 
-    try testing.expectEqual(0x00DF_FFFF, write_mask);
-    try testing.expectEqual(0x00D7_FFFF, read_mask);
+    try testing.expectEqual(0x001F_FFFF, write_mask);
+    try testing.expectEqual(0x0017_FFFF, read_mask);
     try testing.expectEqual(0xFFC0_0000, private_mask);
 
     // object_id is in neither guard: it is derivable from the path, so it adds
     // nothing to a compare that already includes the id.
     try testing.expectEqual(0, write_mask & fieldMask("has_object_id"));
     try testing.expectEqual(0, read_mask & fieldMask("has_object_id"));
+
+    // Nor is layout, which is exactly what the uniform slot offset buys.
+    try testing.expectEqual(0, write_mask & fieldMask("layout"));
+    try testing.expectEqual(0, read_mask & fieldMask("layout"));
 }
 
 test "freezing invalidates a write cache but not a read cache" {
     // The reason FROZEN lives in the word at all: the store fast path never tests
     // it, the guard miss does the work and the slow path raises.
-    const w: ShapeWord = .{ .id = .root, .layout = .slot };
+    const w: ShapeWord = .{ .id = .root, .layout = .spilled };
     var frozen = w;
     frozen.frozen = true;
 
@@ -392,10 +387,23 @@ test "freezing invalidates a write cache but not a read cache" {
     try testing.expect(w.guard(.read) != complex.guard(.read));
 }
 
+test "an object keeps its cache entries when it spills" {
+    // The reason the slot offsets are unified. Outgrowing embedded capacity is a
+    // one-way transition every growing object makes; were layout guard input, it
+    // would dead-cache every site that had already read that object.
+    const embedded: ShapeWord = .{ .id = .root, .layout = .embedded, .capacity = 3 };
+    var spilled = embedded;
+    spilled.layout = .spilled;
+    spilled.capacity = 0; // capacity moves into the side cell
+
+    try testing.expectEqual(embedded.guard(.read), spilled.guard(.read));
+    try testing.expectEqual(embedded.guard(.write), spilled.guard(.write));
+}
+
 test "capacity and object_id do not perturb either guard" {
     // What the masks buy: one cache entry serving objects that differ in bits the
     // operation does not care about.
-    const w: ShapeWord = .{ .id = .root, .layout = .slot };
+    const w: ShapeWord = .{ .id = .root, .layout = .spilled };
     var other = w;
     other.capacity = 12;
     other.has_object_id = true;
@@ -403,10 +411,11 @@ test "capacity and object_id do not perturb either guard" {
     try testing.expectEqual(w.guard(.write), other.guard(.write));
     try testing.expectEqual(w.guard(.read), other.guard(.read));
 
-    // ...but a different storage kind must not, even at the same shape: a String
-    // and an RObject reach the same tree node with their fields in different places.
+    // A side-table receiver is not densely indexed, so it must miss — but through
+    // `complex`, not through a layout compare, since layout is not guard input.
     var side = w;
     side.layout = .side_table;
+    side.complex = true;
     try testing.expect(w.guard(.write) != side.guard(.write));
     try testing.expect(w.guard(.read) != side.guard(.read));
 }

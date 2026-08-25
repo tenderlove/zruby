@@ -70,6 +70,10 @@ pub const ObjectHeader = extern struct {
 pub const RObject = struct {
     header: ObjectHeader,
 
+    comptime {
+        std.debug.assert(@sizeOf(RObject) == @sizeOf(ObjectHeader));
+    }
+
     pub fn init(mem: *Heap, klass: Value) !Value {
         const scope = mem.scope();
         defer scope.release();
