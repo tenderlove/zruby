@@ -70,7 +70,7 @@ pub fn main(init: std.process.Init) !void {
     if (res.args.help != 0)
         return clap.helpToFile(init.io, .stderr(), clap.Help, &main_params, .{});
 
-    // `prizm -v` / `prizm --version`: print the banner and exit. At the top level
+    // `zruby -v` / `zruby --version`: print the banner and exit. At the top level
     // there is no program to run (those live under `run`), so this matches both
     // `ruby --version` and `ruby -v` with no script. To print the banner *and* run
     // with `$VERBOSE` on, `run` takes its own `-v` (see `runMain`). The same string
@@ -240,27 +240,27 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterator)
         var efw = std.Io.File.stderr().writerStreaming(io, &ebuf);
         const ew = &efw.interface;
         // An uncaught exception is the program running correctly and raising, not
-        // prizm failing to run it, so it gets Ruby's report rather than "cannot run".
+        // ZRuby failing to run it, so it gets Ruby's report rather than "cannot run".
         if (err == error.RubyException) {
             try showUncaught(ew, vm.rt, label);
         } else {
-            try ew.print("prizm: cannot run {s}: {s}\n", .{ label, whyEvalStopped(err) });
+            try ew.print("zruby: cannot run {s}: {s}\n", .{ label, whyEvalStopped(err) });
         }
         try ew.flush();
         // Exit rather than return the error: propagating it out of `main` prints a Zig
-        // stack trace through the VM's dispatch loop, which describes prizm's internals
+        // stack trace through the VM's dispatch loop, which describes ZRuby's internals
         // to someone who asked about their Ruby program. The status is still nonzero.
         std.process.exit(1);
     };
 
-    // Off by default so a plain `prizm run file.rb` matches `ruby file.rb`, which
+    // Off by default so a plain `zruby run file.rb` matches `ruby file.rb`, which
     // prints nothing on its own — the program's output is whatever it wrote itself
     // (via `puts` etc.). `--print-last` opts into echoing the final value the way a
-    // REPL does; it is a prizm-only flag, deliberately not one of Ruby's.
+    // REPL does; it is a ZRuby-only flag, deliberately not one of Ruby's.
     if (res.args.@"print-last" != 0) {
         // `writerStreaming`, not `writer`: the latter prefers *positional* writes, which for a
         // stdout redirected to a regular file means writing at offset 0 and ignoring the file
-        // offset the shell set up — two prizm runs appending to one file overwrite each other.
+        // offset the shell set up — two zruby runs appending to one file overwrite each other.
         var buf: [4096]u8 = undefined;
         var fw = std.Io.File.stdout().writerStreaming(io, &buf);
         const w = &fw.interface;
@@ -268,7 +268,7 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterator)
         // a heap result is a pointer into that heap and printing it afterwards reads freed memory.
         showResult(w, vm.rt, result) catch |err| {
             // Rendering runs Ruby (`inspect`), which can itself raise; report that like
-            // any other uncaught exception rather than as a prizm failure.
+            // any other uncaught exception rather than as a ZRuby failure.
             if (err != error.RubyException) return err;
             var ebuf: [512]u8 = undefined;
             var efw = std.Io.File.stderr().writerStreaming(io, &ebuf);
@@ -290,7 +290,7 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterator)
 fn showUncaught(w: *std.Io.Writer, rt: *const Runtime, path: []const u8) !void {
     const exc = rt.errinfo;
     if (!rt.isExceptionInstance(exc)) {
-        return w.print("prizm: cannot run {s}: it raised, but left no exception behind\n", .{path});
+        return w.print("zruby: cannot run {s}: it raised, but left no exception behind\n", .{path});
     }
     const name = exc.header().class.cast(RClass).class2name();
     const msg = exc.cast(RException).message;

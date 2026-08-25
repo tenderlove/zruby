@@ -1,3 +1,3 @@
-# PRIZM
+# ZRuby
 
-This is just an example of how to use the [Prism parser](https://github.com/ruby/prism) from Zig.
+A Ruby implementation written in [Zig](https://ziglang.org), built on the [Prism parser](https://github.com/ruby/prism).

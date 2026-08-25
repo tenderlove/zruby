@@ -1870,7 +1870,7 @@ fn callInfoAt(iseq: *RISeq, i: u16) !CallInfo {
 /// three tests comparing the two dumps as text, which was worth having while nothing
 /// executed an ISeq — a diff naming a mangled field was the best signal available. Now
 /// `eval` runs the words, so the encoding is checked by what the program computes, and
-/// this is a debugging view (`prizm compile --lir`) rather than a test oracle.
+/// this is a debugging view (`zruby compile --lir`) rather than a test oracle.
 ///
 /// The one divergence is failure. `lir.dump` prints `<error: ...>` in place of a body
 /// and carries on, because a function that will not lower is a fact about the input
@@ -1879,7 +1879,7 @@ fn callInfoAt(iseq: *RISeq, i: u16) !CallInfo {
 /// ISeq and read it back as a successful dump.
 ///
 /// An ISeq now holds Ruby objects (its literals are `RString`s) and interned ids, so
-/// encoding one needs a runtime — where this used to need only an allocator. `prizm
+/// encoding one needs a runtime — where this used to need only an allocator. `zruby
 /// compile` has no VM, so one is stood up here and torn down on the way out; that keeps
 /// the cost inside the one caller that pays it rather than in `main`.
 pub fn dump(mem: std.mem.Allocator, func: *Function, w: *std.Io.Writer) !void {

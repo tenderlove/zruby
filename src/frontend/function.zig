@@ -44,7 +44,7 @@ pub const Interval = struct {
     pub const UsePos = struct {
         pos: ir.InstructionId,
         /// §2.3: each use position flags whether it "requires a register" or may
-        /// read straight from memory. Uniformly true until prizm's instructions
+        /// read straight from memory. Uniformly true until ZRuby's instructions
         /// distinguish the two.
         requires_reg: bool = true,
     };

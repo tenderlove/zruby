@@ -113,7 +113,7 @@ pub fn build(b: *std.Build) void {
     build_opts.addOption(bool, "gc_compact", gc_compact);
     build_opts.addOption(bool, "gc_verify_barriers", gc_verify_barriers);
 
-    build_opts.addOption([]const u8, "prizm_version", @import("build.zig.zon").version);
+    build_opts.addOption([]const u8, "zruby_version", @import("build.zig.zon").version);
     build_opts.addOption([]const u8, "git_rev", gitLine(b, &.{ "git", "rev-parse", "--short", "HEAD" }));
     build_opts.addOption([]const u8, "git_branch", gitLine(b, &.{ "git", "rev-parse", "--abbrev-ref", "HEAD" }));
     build_opts.addOption([]const u8, "git_date", gitLine(b, &.{ "git", "show", "-s", "--format=%cI", "HEAD" }));
@@ -164,7 +164,7 @@ pub fn build(b: *std.Build) void {
     addPrismSource(b, exe_mod, prism_src);
 
     const exe = b.addExecutable(.{
-        .name = "prizm",
+        .name = "zruby",
         .root_module = exe_mod,
     });
 

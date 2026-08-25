@@ -3210,7 +3210,7 @@ test "a spilled call argument is reloaded straight into its argument register" {
 test "Site hands out one scratch per distinct spilled operand and runs out loudly" {
     const allocator = std.testing.allocator;
 
-    // Hand-built, because the widest instruction prizm emits reads three registers
+    // Hand-built, because the widest instruction ZRuby emits reads three registers
     // and getting a Ruby fixture to spill all three at once is a matter of luck
     // with the allocator. The claim under test is about `Site`, so `Site` is what
     // it tests: three distinct spilled operands get three distinct scratches, a

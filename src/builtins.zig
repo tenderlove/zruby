@@ -32,13 +32,13 @@ const features = [_]Feature{
 /// after `Runtime.bootstrap` (the class graph and native methods must exist)
 /// and before any user code.
 ///
-/// A failure here is a broken prizm binary, not a problem with anyone's
+/// A failure here is a broken ZRuby binary, not a problem with anyone's
 /// program — the sources are compiled in — so the feature name goes to stderr
 /// before the error propagates, and the caller need not translate it.
 pub fn load(gpa: std.mem.Allocator, vm: *VM) !void {
     for (features) |feature| {
         loadFeature(gpa, vm, feature) catch |err| {
-            std.debug.print("prizm: builtin '{s}' failed to load: {t}\n", .{ feature.name, err });
+            std.debug.print("zruby: builtin '{s}' failed to load: {t}\n", .{ feature.name, err });
             return err;
         };
     }

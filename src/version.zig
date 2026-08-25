@@ -3,10 +3,10 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 
 /// The implementation name
-pub const engine = "prizm";
+pub const engine = "zruby";
 
-/// prizm's own version, from build.zig.zon.
-pub const version = build_options.prizm_version;
+/// ZRuby's own version, from build.zig.zon.
+pub const version = build_options.zruby_version;
 
 /// The short commit the build was cut from, or "unknown" outside a git checkout.
 pub const revision = build_options.git_rev;

@@ -400,7 +400,7 @@ fn allocateBlockedReg(current: *Interval, active: []const *Interval, inactive: [
     // Still to come, after both arms above: Figure 5 closes with
     //   if current intersects with the fixed interval for reg then
     //       split current before this intersection
-    // which needs fixed (precolored) intervals, which prizm has none of yet.
+    // which needs fixed (precolored) intervals, which ZRuby has none of yet.
 }
 
 const testing = std.testing;
