@@ -529,9 +529,6 @@ pub const Runtime = struct {
         }
     }
 
-    /// Make `index` a storable slot on `obj`, spilling to an `RFields` cell — or to a
-    /// larger one — when the current storage cannot reach it. Allocates, so `obj` is a
-    /// handle: the caller's raw pointer is stale after this.
     fn ensureFields(self: *Runtime, obj: handle.Local(RObject), index: u8) !void {
         const have = obj.ptr().fieldsBase().len;
         if (index < have) return;
