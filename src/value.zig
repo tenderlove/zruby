@@ -222,6 +222,17 @@ pub const Value = enum(u64) {
         return @as(i64, @bitCast(self.raw())) >> 1;
     }
 
+    pub fn isFrozen(v: Value) bool {
+        return !v.isHeapObject() or v.header().shape().frozen;
+    }
+
+    pub fn freeze(v: Value) void {
+        if (!v.isHeapObject()) return;
+        var word = v.header().shape();
+        word.frozen = true;
+        v.header().setShape(word);
+    }
+
     // ---- Flonum (immediate Float) ----
     //
     // Ported from CRuby's `rb_float_new_inline` / `rb_float_flonum_value`

@@ -24,6 +24,7 @@ const RISeq = @import("iseq.zig").RISeq;
 const RException = @import("exception.zig").RException;
 const RData = @import("data.zig").RData;
 const ShapeWord = @import("shape.zig").ShapeWord;
+const ShapeId = @import("shape.zig").ShapeId;
 
 pub const Layout = enum(u8) {
     string,
@@ -58,21 +59,29 @@ pub const ObjectHeader = extern struct {
         /// Bit 0 `hash_from_address`, bit 1 `has_hash_field` — see `identityHash`.
         flags: u8 = 0,
         payload: Payload = .{ .raw = 0 },
+        shape: ShapeWord = .{ .id = .root, .layout = .embedded },
     };
 
     pub const Payload = packed union {
-        raw: u48,
-        string: packed struct(u48) { encoding: u8, _rest: u40 = 0 },
-        object: packed struct(u48) { _lo: u16 = 0, shape: ShapeWord },
-        fields: packed struct(u48) { cap: u8, _rest: u40 = 0 },
+        raw: u16,
+        string: packed struct(u16) { encoding: u8, _rest: u8 = 0 },
+        fields: packed struct(u16) { cap: u8, _rest: u8 = 0 },
     };
 
     comptime {
-        std.debug.assert(@bitOffsetOf(Bits, "payload") + @bitOffsetOf(@FieldType(Payload, "object"), "shape") == 32);
+        std.debug.assert(@bitOffsetOf(Bits, "shape") == 32);
     }
 
     pub fn setClass(self: *ObjectHeader, heap: *Heap, klass: Value) void {
         heap.writeRef(Value.fromHeapPtr(self), &self.class, klass);
+    }
+
+    pub fn shape(self: *const ObjectHeader) ShapeWord {
+        return self.bits.shape;
+    }
+
+    pub fn setShape(self: *ObjectHeader, word: ShapeWord) void {
+        self.bits.shape = word;
     }
 };
 
@@ -113,11 +122,11 @@ pub const RObject = struct {
     pub const max_capacity: u8 = std.math.maxInt(u8);
 
     pub fn shape(self: *const RObject) ShapeWord {
-        return self.header.bits.payload.object.shape;
+        return self.header.shape();
     }
 
     pub fn setShape(self: *RObject, word: ShapeWord) void {
-        self.header.bits.payload.object.shape = word;
+        self.header.setShape(word);
     }
 
     /// Total cell size for `cap` embedded slots, aligned for the next object.
@@ -173,7 +182,7 @@ pub const RObject = struct {
         const obj: *RObject = @ptrCast(words.ptr);
         obj.* = .{ .header = .{ .bits = .{
             .layout = .object,
-            .payload = .{ .object = .{ .shape = .{ .id = .root, .layout = .embedded, .capacity = room } } },
+            .shape = .{ .id = .root, .layout = .embedded, .capacity = room },
         }, .class = cls.get() } };
         @memset(obj.slots(), Value.qundef);
         return Value.fromHeapPtr(obj);
@@ -207,12 +216,23 @@ pub const RObject = struct {
         return hashToFixnum(h);
     }
 
+    fn objFrozenP(_: *Runtime, recv: Value) Error!Value {
+        return if (recv.isFrozen()) Value.qtrue else Value.qfalse;
+    }
+
+    fn objFreeze(_: *Runtime, recv: Value) Error!Value {
+        recv.freeze();
+        return recv;
+    }
+
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineMethod(rt.mKernel, "class", objClass);
         try rt.defineMethod(rt.mKernel, "hash", objHash);
         try rt.defineMethod(rt.mKernel, "eql?", objEqual);
         try rt.defineMethod(rt.mKernel, "is_a?", objIsA);
         try rt.defineMethod(rt.mKernel, "kind_of?", objIsA);
+        try rt.defineMethod(rt.mKernel, "frozen?", objFrozenP);
+        try rt.defineMethod(rt.mKernel, "freeze", objFreeze);
         try rt.defineFrameSpecialMethod(rt.mKernel, "block_given?", .block_given, 0);
         try rt.defineMethod(rt.cBasicObject, "initialize", objInitialize);
         try rt.defineMethod(rt.cBasicObject, "==", objEqual);
@@ -598,6 +618,60 @@ test "the hash salt is seeded from the OS, not left at zero" {
 
     var zeros: [hash_salt.len]u8 = @splat(0);
     try testing.expect(!std.mem.eql(u8, &hash_salt, &zeros));
+}
+
+test "every layout carries a shape word, so frozen is readable without a layout test" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    // One cell per layout family that allocates without a booted runtime. The point
+    // is that `freeze`/`isFrozen` never switch on `bits.layout` — a String's word is
+    // in the same bits as an RObject's.
+    const cells = [_]Value{
+        try RString.init(&heap, "str", Value.absent),
+        try RArray.init(&heap, 2, Value.absent),
+        try RClass.init(&heap, Value.qnil, Value.absent, Value.absent),
+        try RObject.init(&heap, Value.absent),
+        try RFields.init(&heap, 2),
+        try RCRef.init(&heap, Value.qnil, Value.qnil, .public),
+    };
+
+    for (cells) |v| {
+        try testing.expect(!v.isFrozen());
+        v.freeze();
+        try testing.expect(v.isFrozen());
+        // Freezing touches nothing else: it is one bit of the shape word.
+        try testing.expectEqual(ShapeId.root, v.header().shape().id);
+    }
+}
+
+test "an immediate has no header and is frozen" {
+    // Nothing to mutate and nowhere to record a bit, so the answer is a constant.
+    for ([_]Value{ Value.fromInt(1), Value.qnil, Value.qtrue, Value.qfalse }) |v| {
+        try testing.expect(v.isFrozen());
+    }
+}
+
+test "freezing an object survives the shape transitions its ivars cause" {
+    const rt = try runtime.bootedRuntime(testing.allocator);
+    defer rt.deinit();
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+    const obj = scope.holdRef(try RObject.init(&rt.heap, rt.cObject));
+
+    obj.get().freeze();
+    // Enough ivars to spill out of the embedded slots, which rewrites both `id` and
+    // `layout`. `frozen` is in the same word, so a careless rewrite would clear it.
+    for (0..6) |i| {
+        var name: [3]u8 = .{ '@', 'a', @intCast('0' + i) };
+        try rt.ivarSet(obj.get(), try rt.intern(&name), Value.fromInt(@intCast(i)));
+    }
+
+    try testing.expectEqual(.spilled, obj.get().cast(RObject).shape().layout);
+    try testing.expect(obj.get().isFrozen());
 }
 
 test "immediates reach Object#hash and hash by their word" {
