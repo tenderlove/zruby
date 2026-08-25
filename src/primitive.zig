@@ -20,6 +20,7 @@ pub const table = [_]Builtin{
     .{ .name = "rb_builtin_ary_at", .func = &RArray.builtinAryAt, .arity = 2 },
     .{ .name = "rb_builtin_io_write", .func = &io.builtinIoWrite, .arity = 2 },
     .{ .name = "rb_builtin_str_ends_with_nl", .func = &io.builtinStrEndsWithNl, .arity = 1 },
+    .{ .name = "rb_getiv", .func = &ivarGet, .arity = 2 },
 };
 
 pub const Inlined = enum {
@@ -37,6 +38,10 @@ pub const Inlined = enum {
         };
     }
 };
+
+fn ivarGet(rt: *Runtime, args: []const Value) Error!Value {
+    return rt.ivarGet(args[0], try rt.nameArgToId(args[1]));
+}
 
 /// Resolve a `Primitive.<name>` call to its table index, or null if unknown.
 pub fn indexOf(tbl: []const Builtin, name: []const u8) ?u16 {

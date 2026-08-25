@@ -20,4 +20,8 @@ module Kernel
   def to_s
     "#<" + self.class.name + ":0x" + sprintf("%016x", Primitive.address_of(self)) + ">"
   end
+
+  def instance_variable_get name
+    Primitive.rb_getiv self, name
+  end
 end
