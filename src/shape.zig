@@ -1,0 +1,430 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const SymbolId = @import("symbol.zig").SymbolId;
+
+/// Bits a `ShapeId` may occupy
+pub const id_bits = 19;
+
+/// Identifies a shape: an index into `ShapeTree.arena`.
+pub const ShapeId = enum(u19) {
+    root = 0,
+    none = std.math.maxInt(u19),
+    _,
+
+    fn index(self: ShapeId) u32 {
+        return @intFromEnum(self);
+    }
+};
+
+comptime {
+    std.debug.assert(@bitSizeOf(ShapeId) == id_bits);
+}
+
+/// Where an object's instance variables live.
+pub const FieldLayout = enum(u2) {
+    /// An `ArrayBuffer` pointer at the fixed slot offset.
+    slot,
+    /// A runtime-level side table, for receivers with no slot (`String`, ...).
+    side_table,
+};
+
+pub const ShapeWord = packed struct(u32) {
+    id: ShapeId,
+    frozen: bool = false,
+    complex: bool = false,
+    has_object_id: bool = false,
+    layout: FieldLayout,
+    /// Embedded-field capacity. Unused while fields always live in a side
+    /// `ArrayBuffer`; reserved because it is the only route the *collector* has to
+    /// an embedded cell's size, and `baseSizeOf` reads `bits` but never `class`.
+    capacity: u8 = 0,
+
+    /// Advance to `new_id` keeping every flag, which is CRuby's whole propagation
+    /// rule (`offset | RSHAPE_FLAGS(prev)`, shape.c:382).
+    pub fn withId(self: ShapeWord, new_id: ShapeId) ShapeWord {
+        var out = self;
+        out.id = new_id;
+        return out;
+    }
+
+    pub fn raw(self: ShapeWord) u32 {
+        return @bitCast(self);
+    }
+
+    /// The value a cache compares against. Masking is what lets one entry serve
+    /// many objects: `.write` ignores capacity and object_id, `.read` also ignores
+    /// frozen.
+    pub fn guard(self: ShapeWord, comptime kind: Guard) u32 {
+        return self.raw() & switch (kind) {
+            .write => write_mask,
+            .read => read_mask,
+        };
+    }
+
+    pub const Guard = enum { write, read };
+};
+
+fn fieldMask(comptime name: []const u8) u32 {
+    const width = @bitSizeOf(@FieldType(ShapeWord, name));
+    return ((@as(u32, 1) << width) - 1) << @bitOffsetOf(ShapeWord, name);
+}
+
+pub const write_mask = fieldMask("id") | fieldMask("frozen") | fieldMask("complex") | fieldMask("layout");
+
+pub const read_mask = fieldMask("id") | fieldMask("complex") | fieldMask("layout");
+
+pub const private_mask = fieldMask("layout") | fieldMask("capacity");
+
+pub const Shape = struct {
+    edge_name: SymbolId,
+    parent: ShapeId,
+    child: ShapeId,
+    field_count: u8,
+};
+
+const Edge = packed struct(u51) {
+    parent: ShapeId,
+    name: SymbolId,
+};
+
+pub const ShapeTree = struct {
+    arena: []Shape,
+    next: u32 = 0, // bump cursor: one past the last id, so not a ShapeId itself
+    edges: std.AutoHashMapUnmanaged(Edge, ShapeId) = .empty,
+    limit: u32,
+
+    const Self = @This();
+
+    pub fn init() !Self {
+        return initCapacity(@intFromEnum(ShapeId.none));
+    }
+
+    pub fn initCapacity(limit: u32) !Self {
+        std.debug.assert(limit > 0 and limit <= @intFromEnum(ShapeId.none));
+
+        const bytes = try std.posix.mmap(
+            null,
+            @as(usize, limit) * @sizeOf(Shape),
+            .{ .READ = true, .WRITE = true },
+            .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+            -1,
+            0,
+        );
+
+        var self: Self = .{
+            .arena = std.mem.bytesAsSlice(Shape, bytes),
+            .limit = limit,
+        };
+
+        // The root has to be offset 0, because that is the shape id a freshly
+        // allocated object is born with.
+        const r = self.alloc().?;
+        std.debug.assert(r == .root);
+        self.arena[r.index()] = .{
+            .edge_name = @enumFromInt(0),
+            .parent = .none,
+            .child = .none,
+            .field_count = 0,
+        };
+
+        return self;
+    }
+
+    pub fn deinit(self: *Self, mem: Allocator) void {
+        self.edges.deinit(mem);
+        std.posix.munmap(@alignCast(std.mem.sliceAsBytes(self.arena)));
+        self.* = undefined;
+    }
+
+    pub fn at(self: *const Self, id: ShapeId) *Shape {
+        std.debug.assert(id.index() < self.next);
+        return &self.arena[id.index()];
+    }
+
+    pub fn count(self: *const Self) u32 {
+        return self.next;
+    }
+
+    fn alloc(self: *Self) ?ShapeId {
+        if (self.next >= self.limit) return null;
+        defer self.next += 1;
+        return @enumFromInt(self.next);
+    }
+
+    /// The child of `parent` that adds `name`, if it already exists.
+    pub fn find(self: *const Self, parent: ShapeId, name: SymbolId) ?ShapeId {
+        const p = self.at(parent);
+        // Inline slot first: most shapes have exactly one child, and this path
+        // touches no hash table.
+        if (p.child != .none and self.at(p.child).edge_name == name) return p.child;
+        return self.edges.get(.{ .parent = parent, .name = name });
+    }
+
+    pub fn transition(self: *Self, mem: Allocator, parent: ShapeId, name: SymbolId) !?ShapeId {
+        if (self.find(parent, name)) |existing| return existing;
+
+        // `field_count` is a u8, so a shape 255 ivars deep stops here and the
+        // caller goes complex
+        const parent_count = self.at(parent).field_count;
+        if (parent_count == std.math.maxInt(u8)) return null;
+
+        // Reserve the map slot before bumping: a failure here must not leave a
+        // shape allocated that nothing can reach.
+        const spill = self.at(parent).child != .none;
+        if (spill) try self.edges.ensureUnusedCapacity(mem, 1);
+
+        const id = self.alloc() orelse return null;
+        self.arena[id.index()] = .{
+            .edge_name = name,
+            .parent = parent,
+            .child = .none,
+            .field_count = parent_count + 1,
+        };
+
+        if (spill) {
+            self.edges.putAssumeCapacity(.{ .parent = parent, .name = name }, id);
+        } else {
+            self.at(parent).child = id;
+        }
+        return id;
+    }
+
+    pub fn indexOf(self: *const Self, id: ShapeId, name: SymbolId) ?u8 {
+        var cur = id;
+        while (self.at(cur).parent != .none) {
+            const s = self.at(cur);
+            if (s.edge_name == name) return s.field_count - 1;
+            cur = s.parent;
+        }
+        return null;
+    }
+};
+
+const testing = std.testing;
+
+test "the arena holds no heap references, so the collector never has to see it" {
+    const Value = @import("value.zig").Value;
+    inline for (@typeInfo(Shape).@"struct".field_types) |F| {
+        comptime std.debug.assert(F != Value);
+        comptime std.debug.assert(std.meta.activeTag(@typeInfo(F)) != .pointer);
+        comptime std.debug.assert(std.meta.activeTag(@typeInfo(F)) != .optional);
+    }
+}
+
+test "the root is offset 0, parentless, and has no fields" {
+    var tree = try ShapeTree.init();
+    defer tree.deinit(testing.allocator);
+
+    try testing.expectEqual(0, @intFromEnum(ShapeId.root));
+    try testing.expectEqual(1, tree.count());
+    const r = tree.at(.root);
+    try testing.expectEqual(ShapeId.none, r.parent); // the only parentless shape
+    try testing.expectEqual(ShapeId.none, r.child);
+    try testing.expectEqual(0, r.field_count);
+}
+
+test "the same (parent, name) always transitions to the same shape" {
+    var tree = try ShapeTree.init();
+    defer tree.deinit(testing.allocator);
+    const mem = testing.allocator;
+
+    const x: SymbolId = @enumFromInt(1);
+    const a = (try tree.transition(mem, .root, x)).?;
+    const b = (try tree.transition(mem, .root, x)).?;
+
+    // The property inline caches depend on: a cached transition stays correct
+    // forever because the second ask cannot produce a different node.
+    try testing.expectEqual(a, b);
+    try testing.expectEqual(2, tree.count());
+    try testing.expectEqual(x, tree.at(a).edge_name);
+    try testing.expectEqual(ShapeId.root, tree.at(a).parent);
+    try testing.expectEqual(1, tree.at(a).field_count);
+}
+
+test "a second child spills to the edge map and both stay findable" {
+    var tree = try ShapeTree.init();
+    defer tree.deinit(testing.allocator);
+    const mem = testing.allocator;
+
+    const x: SymbolId = @enumFromInt(1);
+    const y: SymbolId = @enumFromInt(2);
+
+    // Two different ivars written first: the shape variation the whole tree
+    // exists to distinguish.
+    const sx = (try tree.transition(mem, .root, x)).?;
+    const sy = (try tree.transition(mem, .root, y)).?;
+    try testing.expect(sx != sy);
+
+    // The first child lives inline in `root.child`, the second in the map, and
+    // lookup has to find either.
+    try testing.expectEqual(sx, tree.find(.root, x).?);
+    try testing.expectEqual(sy, tree.find(.root, y).?);
+    try testing.expectEqual(@as(?ShapeId, null), tree.find(.root, @enumFromInt(3)));
+
+    // Both are one field deep: they are siblings, not a chain.
+    try testing.expectEqual(1, tree.at(sx).field_count);
+    try testing.expectEqual(1, tree.at(sy).field_count);
+}
+
+test "order of definition produces distinct shapes and distinct indices" {
+    var tree = try ShapeTree.init();
+    defer tree.deinit(testing.allocator);
+    const mem = testing.allocator;
+
+    const x: SymbolId = @enumFromInt(1);
+    const y: SymbolId = @enumFromInt(2);
+
+    // `@x` then `@y` versus `@y` then `@x` — same ivars, different layout. This
+    // is the case that makes a shape a tree rather than a set, and the reason
+    // CRuby warns about inconsistent ivar order.
+    const xy = (try tree.transition(mem, (try tree.transition(mem, .root, x)).?, y)).?;
+    const yx = (try tree.transition(mem, (try tree.transition(mem, .root, y)).?, x)).?;
+    try testing.expect(xy != yx);
+
+    try testing.expectEqual(2, tree.at(xy).field_count);
+    try testing.expectEqual(2, tree.at(yx).field_count);
+
+    // ...and the indices are swapped between them, which is why an inline cache
+    // has to key on the shape and not just the name.
+    try testing.expectEqual(0, tree.indexOf(xy, x).?);
+    try testing.expectEqual(1, tree.indexOf(xy, y).?);
+    try testing.expectEqual(0, tree.indexOf(yx, y).?);
+    try testing.expectEqual(1, tree.indexOf(yx, x).?);
+
+    // An ivar the shape does not define reads as absent, not as index 0.
+    try testing.expectEqual(@as(?u8, null), tree.indexOf(xy, @enumFromInt(3)));
+}
+
+test "running out of shapes answers null instead of failing" {
+    // A tiny arena so exhaustion is reachable. The root consumes one, leaving
+    // three transitions before the tree is full.
+    var tree = try ShapeTree.initCapacity(4);
+    defer tree.deinit(testing.allocator);
+    const mem = testing.allocator;
+
+    var cur: ShapeId = .root;
+    for (1..4) |i| {
+        cur = (try tree.transition(mem, cur, @enumFromInt(@as(u32, @intCast(i))))).?;
+    }
+    try testing.expectEqual(4, tree.count());
+
+    // Full. This is not an error: the caller's answer is to stop tracking a
+    // layout and put the object's ivars in a hash instead, the way CRuby falls
+    // back to COMPLEX when `shape_get_next` returns NULL.
+    try testing.expectEqual(@as(?ShapeId, null), try tree.transition(mem, cur, @enumFromInt(99)));
+    try testing.expectEqual(4, tree.count());
+
+    // And an existing edge still resolves after the arena is full, so a cache
+    // hit keeps working once new shapes stop being available.
+    try testing.expectEqual(cur, tree.find(tree.at(cur).parent, tree.at(cur).edge_name).?);
+}
+
+test "a reserved-but-untouched arena does not cost resident memory" {
+    // The reason this is `mmap` and not a heap allocation: the default tree
+    // reserves 8MiB of address space, and a `Runtime` that never defines an ivar
+    // must not pay for it. Nothing portable reads RSS, so what is pinned here is
+    // the arithmetic that makes the claim true — the reservation is address
+    // space measured in pages, and only the root's page is written.
+    var tree = try ShapeTree.init();
+    defer tree.deinit(testing.allocator);
+
+    // Every offset the id space can name is backed by the reservation. That is
+    // what lets an offset be used unchecked: there is no growable table it could
+    // outrun, so the only bound to test is `limit`, and only when allocating.
+    try testing.expectEqual(@intFromEnum(ShapeId.none), tree.arena.len);
+
+    // Hundreds of pages reserved against one shape written, so at most one is
+    // dirty. Nothing portable reads RSS, so the ratio is what gets pinned.
+    const reserved = tree.arena.len * @sizeOf(Shape);
+    try testing.expect(reserved / std.heap.page_size_min >= 100);
+    try testing.expectEqual(1, tree.count());
+}
+
+test "the shape word matches the layout the JIT encodes" {
+    // One 32-bit load at a 4-byte boundary is the whole reason this struct is
+    // packed the way it is, so both the width and every bit position are pinned.
+    try testing.expectEqual(32, @bitSizeOf(ShapeWord));
+    try testing.expectEqual(0, @bitOffsetOf(ShapeWord, "id"));
+    try testing.expectEqual(19, @bitOffsetOf(ShapeWord, "frozen"));
+    try testing.expectEqual(20, @bitOffsetOf(ShapeWord, "complex"));
+    try testing.expectEqual(21, @bitOffsetOf(ShapeWord, "has_object_id"));
+    try testing.expectEqual(22, @bitOffsetOf(ShapeWord, "layout"));
+    try testing.expectEqual(24, @bitOffsetOf(ShapeWord, "capacity"));
+
+    // No spare bits: widening `id_bits` has to come out of `capacity`, and
+    // `capacity` is what unblocks embedded fields.
+    try testing.expectEqual(32, id_bits + 3 + 2 + 8);
+}
+
+test "guard masks are the documented immediates" {
+    try testing.expectEqual(0x0007_FFFF, fieldMask("id"));
+    try testing.expectEqual(0x0008_0000, fieldMask("frozen"));
+    try testing.expectEqual(0x0010_0000, fieldMask("complex"));
+    try testing.expectEqual(0x0020_0000, fieldMask("has_object_id"));
+    try testing.expectEqual(0x00C0_0000, fieldMask("layout"));
+    try testing.expectEqual(0xFF00_0000, fieldMask("capacity"));
+
+    try testing.expectEqual(0x00DF_FFFF, write_mask);
+    try testing.expectEqual(0x00D7_FFFF, read_mask);
+    try testing.expectEqual(0xFFC0_0000, private_mask);
+
+    // object_id is in neither guard: it is derivable from the path, so it adds
+    // nothing to a compare that already includes the id.
+    try testing.expectEqual(0, write_mask & fieldMask("has_object_id"));
+    try testing.expectEqual(0, read_mask & fieldMask("has_object_id"));
+}
+
+test "freezing invalidates a write cache but not a read cache" {
+    // The reason FROZEN lives in the word at all: the store fast path never tests
+    // it, the guard miss does the work and the slow path raises.
+    const w: ShapeWord = .{ .id = .root, .layout = .slot };
+    var frozen = w;
+    frozen.frozen = true;
+
+    try testing.expect(w.guard(.write) != frozen.guard(.write));
+    try testing.expectEqual(w.guard(.read), frozen.guard(.read));
+
+    // Going complex must miss on both: the storage is a hash, so a dense-index
+    // store or load would go to the wrong place.
+    var complex = w;
+    complex.complex = true;
+    try testing.expect(w.guard(.write) != complex.guard(.write));
+    try testing.expect(w.guard(.read) != complex.guard(.read));
+}
+
+test "capacity and object_id do not perturb either guard" {
+    // What the masks buy: one cache entry serving objects that differ in bits the
+    // operation does not care about.
+    const w: ShapeWord = .{ .id = .root, .layout = .slot };
+    var other = w;
+    other.capacity = 12;
+    other.has_object_id = true;
+
+    try testing.expectEqual(w.guard(.write), other.guard(.write));
+    try testing.expectEqual(w.guard(.read), other.guard(.read));
+
+    // ...but a different storage kind must not, even at the same shape: a String
+    // and an RObject reach the same tree node with their fields in different places.
+    var side = w;
+    side.layout = .side_table;
+    try testing.expect(w.guard(.write) != side.guard(.write));
+    try testing.expect(w.guard(.read) != side.guard(.read));
+}
+
+test "a transition carries every flag and swaps only the id" {
+    var tree = try ShapeTree.init();
+    defer tree.deinit(testing.allocator);
+
+    const next = (try tree.transition(testing.allocator, .root, @enumFromInt(1))).?;
+    const before: ShapeWord = .{
+        .id = .root, .layout = .side_table, .frozen = true, .capacity = 7,
+    };
+    const after = before.withId(next);
+
+    // CRuby's `offset | RSHAPE_FLAGS(prev)` (shape.c:382): frozen survives a
+    // transition, which is what makes `freeze` a pure bit-or with no tree walk.
+    try testing.expectEqual(next, after.id);
+    try testing.expect(after.frozen);
+    try testing.expectEqual(FieldLayout.side_table, after.layout);
+    try testing.expectEqual(7, after.capacity);
+}

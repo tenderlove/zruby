@@ -11,6 +11,7 @@ const object = @import("object.zig");
 const Gc = @import("gc.zig").Gc;
 const Heap = @import("heap.zig").Heap;
 const symbol = @import("symbol.zig");
+const ShapeTree = @import("shape.zig").ShapeTree;
 const SymbolId = symbol.SymbolId;
 const SymbolTable = symbol.SymbolTable;
 const hash = @import("hash.zig");
@@ -85,6 +86,10 @@ pub const Runtime = struct {
     heap: Heap,
     class_count: usize = 0,
     symbols: SymbolTable = .{},
+    /// Ivar layouts. Per-`Runtime` because its edges are keyed by `SymbolId`,
+    /// which `symbols` above interns per-`Runtime`. Set in `init`, not defaulted:
+    /// it reserves address space and can fail.
+    shapes: ShapeTree,
 
     // `absent`, not `undefined`. These are roots (see `forEachRoot`), and
     // `bootstrap` allocates — so a collection can walk them while the ones below
@@ -154,7 +159,8 @@ pub const Runtime = struct {
     pub fn init(mem: std.mem.Allocator, gc: Gc) !*Runtime {
         const rt = try mem.create(Runtime);
         errdefer mem.destroy(rt);
-        rt.* = .{ .mem = mem, .gc = gc, .heap = undefined };
+        rt.* = .{ .mem = mem, .gc = gc, .heap = undefined, .shapes = undefined };
+        rt.shapes = try ShapeTree.init();
         // `heap` holds `&rt.gc`, which is stable because `rt` is heap-allocated.
         rt.heap = Heap.init(&rt.gc);
         object.seedHashSalt();
@@ -936,6 +942,7 @@ pub const Runtime = struct {
     fn deinitRoots(self: *Runtime) void {
         self.gc.unregister();
         self.symbols.deinit(self.mem);
+        self.shapes.deinit(self.mem);
     }
 
     pub fn deinit(self: *Runtime) void {
