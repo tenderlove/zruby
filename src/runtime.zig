@@ -1766,28 +1766,33 @@ test "the class an object reports skips the singleton and iclass links" {
     const rt = try bootedRuntime(mem);
     defer rt.deinit();
 
-    const obj = try rt.dispatch(try rt.intern("allocate"), rt.cObject, &.{});
-    try testing.expectEqual(rt.cObject, rt.realClassOf(obj));
+    // Held, not copied: `rt`'s own class fields are roots, but a local is not, so under
+    // a compacting collector it goes stale the moment anything below allocates.
+    const scope = rt.heap.scope();
+    defer scope.release();
+
+    const obj = scope.holdRef(try rt.dispatch(try rt.intern("allocate"), rt.cObject, &.{}));
+    try testing.expectEqual(rt.cObject, rt.realClassOf(obj.get()));
 
     // Giving it a singleton changes where lookup starts but not what it *is* — the bug
     // this fixes made `Object.new.tap { |o| def o.f; end }.class` an anonymous class,
     // whose `name` is nil, so printing it raised.
-    const meta = try rt.singletonClassOf(obj);
-    try testing.expectEqual(meta, rt.classOf(obj));
-    try testing.expectEqual(rt.cObject, rt.realClassOf(obj));
+    const meta = scope.holdRef(try rt.singletonClassOf(obj.get()));
+    try testing.expectEqual(meta.get(), rt.classOf(obj.get()));
+    try testing.expectEqual(rt.cObject, rt.realClassOf(obj.get()));
 
     // A class reports `Class` for the same reason: every step up from its metaclass is
     // another metaclass until the chain bottoms out at a real one.
-    const foo = try rt.defineClass("Foo", rt.cObject);
-    try testing.expectEqual(rt.cClass, rt.realClassOf(foo));
+    const foo = scope.holdRef(try rt.defineClass("Foo", rt.cObject));
+    try testing.expectEqual(rt.cClass, rt.realClassOf(foo.get()));
 
     // A module included into the *singleton* — what `obj.extend(M)` will compile to —
     // puts an iclass between the singleton and the real class, and it is no more of an
     // answer than the singleton was. Done by hand because `extend` does not exist yet.
-    const m = try rt.defineModule("Mixin");
-    try rt.includeModule(rt.classOf(obj), m);
-    try testing.expect(rt.classOf(obj).cast(RClass).super.isIClass());
-    try testing.expectEqual(rt.cObject, rt.realClassOf(obj));
+    const m = scope.holdRef(try rt.defineModule("Mixin"));
+    try rt.includeModule(rt.classOf(obj.get()), m.get());
+    try testing.expect(rt.classOf(obj.get()).cast(RClass).super.isIClass());
+    try testing.expectEqual(rt.cObject, rt.realClassOf(obj.get()));
 }
 
 test "a class that defines its own allocator overrides the inherited one" {

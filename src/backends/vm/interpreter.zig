@@ -4109,7 +4109,11 @@ test "top-level self is main, a plain Object that prints as main" {
 
     // CRuby's `Init_top_self`: an `Object` instance, not a distinguished kind of value,
     // so everything `Object` answers it answers too.
-    try testing.expectEqual(vm.rt.top_self, try evalInVM(vm, mem, "self"));
+    //
+    // The eval can move `main`. `rt.top_self` is a root and gets fixed up, so it has to
+    // be read *after* rather than copied into the argument before.
+    const got = try evalInVM(vm, mem, "self");
+    try testing.expectEqual(vm.rt.top_self, got);
     try testing.expectEqual(vm.rt.cObject, vm.rt.realClassOf(vm.rt.top_self));
     try testing.expectEqual(object.Layout.object, vm.rt.top_self.header().bits.layout);
 
@@ -4129,7 +4133,10 @@ test "main carries a singleton class, but reports Object as its class" {
     const meta = vm.rt.classOf(vm.rt.top_self);
     try testing.expect(meta != vm.rt.cObject);
     try testing.expectEqual(vm.rt.top_self, meta.cast(RClass).attached);
-    try testing.expectEqual(vm.rt.cObject, try evalInVM(vm, mem, "self.class"));
+
+    // Read after the eval, for the same reason as above — `cObject` moves too.
+    const reported = try evalInVM(vm, mem, "self.class");
+    try testing.expectEqual(vm.rt.cObject, reported);
     try testing.expectEqual(Value.qtrue, try evalInVM(vm, mem, "self.is_a?(Object)"));
 }
 
