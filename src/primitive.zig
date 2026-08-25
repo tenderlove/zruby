@@ -19,6 +19,10 @@ pub const table = [_]Builtin{
     .{ .name = "rb_builtin_ary_at_end", .func = &RArray.builtinAryAtEnd, .arity = 2 },
     .{ .name = "rb_builtin_ary_at", .func = &RArray.builtinAryAt, .arity = 2 },
     .{ .name = "rb_builtin_io_write", .func = &io.builtinIoWrite, .arity = 2 },
+    .{ .name = "rb_builtin_io_read", .func = &io.builtinIoRead, .arity = 1 },
+    .{ .name = "rb_builtin_io_close", .func = &io.builtinIoClose, .arity = 1 },
+    .{ .name = "rb_builtin_io_closed", .func = &io.builtinIoClosed, .arity = 1 },
+    .{ .name = "rb_builtin_file_open", .func = &io.builtinFileOpen, .arity = 2 },
     .{ .name = "rb_builtin_str_ends_with_nl", .func = &io.builtinStrEndsWithNl, .arity = 1 },
     .{ .name = "rb_getiv", .func = &ivarGet, .arity = 2 },
 };

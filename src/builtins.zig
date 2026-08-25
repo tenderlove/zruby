@@ -26,6 +26,7 @@ const features = [_]Feature{
     .{ .name = "nilclass", .source = @embedFile("builtin/nilclass.rb") },
     .{ .name = "array", .source = @embedFile("builtin/array.rb") },
     .{ .name = "io", .source = @embedFile("builtin/io.rb") },
+    .{ .name = "file", .source = @embedFile("builtin/file.rb") },
 };
 
 /// Compile and evaluate every builtin feature, in order. Called once per VM,
@@ -162,6 +163,53 @@ test "$stdout is an IO and puts/write reach it through the object model" {
 
     try testing.expectEqual(0, (try vm.evalString(mem, "$stdout.write(\"\")")).toInt());
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "$stdout.class == IO"));
+}
+
+test "File writes, reads back, and is an IO through the class graph" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // A real file (never fd 1: raw bytes on the test runner's stdout deadlock the
+    // build). Pid-unique so concurrent `zig build test` processes do not collide.
+    const path = try std.fmt.allocPrintSentinel(mem, "/tmp/zruby_filetest_{d}.txt", .{std.c.getpid()}, 0);
+    defer mem.free(path);
+    defer _ = std.c.unlink(path.ptr);
+
+    // Write through the block form, then read the whole thing back. That `f.write`
+    // and `f.read` resolve at all is the inheritance check: they are defined on IO,
+    // and File < IO shares the `.io` layout — so a File instance is a working IO.
+    const write_then_read = try std.fmt.allocPrint(mem,
+        \\File.open("{s}", "w") {{ |f| f.write("hi\nbye\n") }}
+        \\File.read("{s}")
+    , .{ path, path });
+    defer mem.free(write_then_read);
+    const contents = try vm.evalString(mem, write_then_read);
+    try testing.expectEqualStrings("hi\nbye\n", contents.cast(RString).slice());
+
+    // The block form closes on the way out, however the block leaves.
+    const block_closes = try std.fmt.allocPrint(mem,
+        \\saved = nil
+        \\File.open("{s}") {{ |f| saved = f }}
+        \\saved.closed?
+    , .{path});
+    defer mem.free(block_closes);
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, block_closes));
+
+    // Explicit close is idempotent, and reading a closed file raises IOError.
+    const closed_raises = try std.fmt.allocPrint(mem,
+        \\f = File.open("{s}")
+        \\f.close
+        \\f.close
+        \\begin
+        \\  f.read
+        \\  false
+        \\rescue IOError
+        \\  true
+        \\end
+    , .{path});
+    defer mem.free(closed_raises);
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, closed_raises));
 }
 
 test "block_given? is a real method, so redefinition shadows it" {

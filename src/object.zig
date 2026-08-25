@@ -12,7 +12,8 @@ const Error = runtime.Error;
 // For the switches below only, and deliberately not re-exported: callers reach each
 // type through its own file, the way `hash.RHash` already does.
 const RString = @import("string.zig").RString;
-const RIO = @import("io.zig").RIO;
+const io = @import("io.zig");
+const RIO = io.RIO;
 const RClass = class.RClass;
 const RArray = @import("array.zig").RArray;
 const ArrayBuffer = @import("array.zig").ArrayBuffer;
@@ -470,7 +471,8 @@ pub fn forEachReference(
 
 pub fn finalize(v: Value) void {
     switch (v.header().bits.layout) {
-        .string, .array, .array_buffer, .class, .module, .iclass, .const_table, .hash, .st_hash, .method, .iseq, .cref, .block, .object, .fields, .exception, .io => {},
+        .string, .array, .array_buffer, .class, .module, .iclass, .const_table, .hash, .st_hash, .method, .iseq, .cref, .block, .object, .fields, .exception => {},
+        .io => io.finalizeIO(v),
         .data => RData.runFree(v),
     }
 }

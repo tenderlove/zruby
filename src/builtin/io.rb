@@ -2,6 +2,18 @@ class IO
   def write str
     Primitive.rb_builtin_io_write(self, str)
   end
+
+  def read
+    Primitive.rb_builtin_io_read(self)
+  end
+
+  def close
+    Primitive.rb_builtin_io_close(self)
+  end
+
+  def closed?
+    Primitive.rb_builtin_io_closed(self)
+  end
 end
 
 class Object

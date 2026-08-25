@@ -124,6 +124,7 @@ pub const Runtime = struct {
     cInteger: Value = Value.absent,
     cFloat: Value = Value.absent,
     cIO: Value = Value.absent,
+    cFile: Value = Value.absent,
     cNilClass: Value = Value.absent,
     cTrueClass: Value = Value.absent,
     cFalseClass: Value = Value.absent,
@@ -139,6 +140,7 @@ pub const Runtime = struct {
     eTypeError: Value = Value.absent,
     eLocalJumpError: Value = Value.absent,
     eSystemStackError: Value = Value.absent,
+    eIOError: Value = Value.absent,
 
     /// The in flight exception or `nil`
     errinfo: Value = Value.qnil,
@@ -224,6 +226,10 @@ pub const Runtime = struct {
         self.cFalseClass = try self.defineClassUnder(self.cObject, "FalseClass", self.cObject);
         self.cSymbol = try self.defineClass("Symbol", self.cObject);
         self.cIO = try self.defineClass("IO", self.cObject);
+        // File is IO with a class of its own — same `.io` layout, but its instances
+        // own their descriptor (`autoclose`). The Ruby side (builtin/file.rb) reopens
+        // this to hang `File.open`/`File.read` on it.
+        self.cFile = try self.defineClass("File", self.cIO);
 
         self.cException = try self.defineClass("Exception", self.cObject);
         self.eStandardError = try self.defineClass("StandardError", self.cException);
@@ -234,6 +240,7 @@ pub const Runtime = struct {
         self.eNoMethodError = try self.defineClass("NoMethodError", self.eNameError);
         self.eLocalJumpError = try self.defineClass("LocalJumpError", self.eStandardError);
         self.eSystemStackError = try self.defineClass("SystemStackError", self.cException);
+        self.eIOError = try self.defineClass("IOError", self.eStandardError);
 
         // The outermost lexical scope, now that there is an `Object` for it to name.
         self.top_cref = try RCRef.init(&self.heap, self.cObject, Value.qnil, .public);
@@ -261,11 +268,12 @@ pub const Runtime = struct {
         try self.undefAllocFunc(self.cInteger);
         try self.undefAllocFunc(self.cFloat);
         try self.undefAllocFunc(self.cIO);
+        try self.undefAllocFunc(self.cFile);
 
         // `$stdout` / `$stderr`: IO objects over fds 1 and 2, so builtin `puts`
         // and `print` can write through the object model.
-        try self.globalSet(try self.intern("$stdout"), try IO.RIO.init(&self.heap, self.cIO, 1));
-        try self.globalSet(try self.intern("$stderr"), try IO.RIO.init(&self.heap, self.cIO, 2));
+        try self.globalSet(try self.intern("$stdout"), try IO.RIO.init(&self.heap, self.cIO, 1, false));
+        try self.globalSet(try self.intern("$stderr"), try IO.RIO.init(&self.heap, self.cIO, 2, false));
         try self.globalSet(try self.intern("$VERBOSE"), Value.qfalse);
         try self.undefAllocFunc(self.cNilClass);
         try self.undefAllocFunc(self.cTrueClass);
@@ -1101,6 +1109,19 @@ pub const Runtime = struct {
         }
         for (self.heap.handles[0..self.heap.handle_len]) |*slot| {
             if (slot.isHeapObject()) visit(ctx, slot);
+        }
+    }
+
+    pub fn gcForFd(self: *Runtime) void {
+        if (build_options.gc_backend == .zig) {
+            if (self.gc.root_walk != null) {
+                const stats = self.gc.collectRegistered(&self.heap);
+                self.gc.afterCollect(stats.live);
+            }
+        } else {
+            // MMTk finalization resurrects, so a single cycle may not have run the
+            // `close` yet; the bounded retry in `File.open` calls this again.
+            self.gc.requestGc();
         }
     }
 
