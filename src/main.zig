@@ -336,7 +336,7 @@ fn assertReturnable(value: Value) void {
     if (value.isHeapObject()) {
         std.debug.assert(switch (value.header().bits.layout) {
             .string, .class, .module, .array, .exception, .hash, .object, .block, .data, .io => true,
-            .iclass, .array_buffer, .const_table, .st_hash, .method, .iseq, .cref => false,
+            .iclass, .array_buffer, .fields, .const_table, .st_hash, .method, .iseq, .cref => false,
         });
     }
 }

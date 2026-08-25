@@ -28,6 +28,7 @@ pub const RClass = struct {
     /// For a singleton class (metaclass), the object it is the singleton of;
     /// `absent` for an ordinary class.
     attached: Value = Value.absent,
+    size_estimate: usize = 0,
 
     pub const Constant = struct { name: SymbolId, value: Value };
 

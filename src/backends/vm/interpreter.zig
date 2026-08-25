@@ -84,6 +84,7 @@ const RCRef = @import("../../method.zig").RCRef;
 const RBlock = @import("../../method.zig").RBlock;
 const method_mod = @import("../../method.zig");
 const object = @import("../../object.zig");
+const FieldLayout = @import("../../shape.zig").FieldLayout;
 const Gc = @import("../../gc.zig").Gc;
 const Runtime = @import("../../runtime.zig").Runtime;
 const NativeFn = @import("../../runtime.zig").NativeFn;
@@ -859,6 +860,17 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
+            .set_ivar => {
+                const x: SetIvar = @bitCast(v.words[pc]);
+                self.sp = sp;
+                self.rt.ivarSet(regs[x.recv], v.syms[x.sym], regs[x.src]) catch |err| {
+                    try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.opAt(pc);
+                };
+                v.reload();
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
             .push_arg => {
                 const x: PushArg = @bitCast(v.words[pc]);
                 if (sp + 1 > self.stack.len) {
@@ -1180,6 +1192,7 @@ pub const GetException = packed struct(u64) { op: Op, dst: u8, _pad: u48 = 0 };
 pub const NewHash = packed struct(u64) { op: Op, dst: u8, size: u8, _pad: u40 = 0 };
 pub const NewArray = packed struct(u64) { op: Op, dst: u8, size: u8, _pad: u40 = 0 };
 pub const Aset = packed struct(u64) { op: Op, recv: u8, key: u8, value: u8, _pad: u32 = 0 };
+pub const SetIvar = packed struct(u64) { op: Op, recv: u8, src: u8, sym: u16, _pad: u24 = 0 };
 /// `index` selects the native fn from `primitive.table`; `argc` counts `self`.
 /// No symbol-pool entry — the index is the resolution.
 pub const InvokeBuiltin = packed struct(u64) { op: Op, argc: u8, index: u16, _pad: u32 = 0 };
@@ -1226,6 +1239,7 @@ pub const Encoded = union(Op) {
     new_hash: NewHash,
     new_array: NewArray,
     aset: Aset,
+    set_ivar: SetIvar,
     invoke_builtin: InvokeBuiltin,
     set_global: SetGlobal,
     get_global: GetGlobal,
@@ -1282,6 +1296,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .new_hash => .{ .new_hash = @bitCast(word) },
         .new_array => .{ .new_array = @bitCast(word) },
         .aset => .{ .aset = @bitCast(word) },
+        .set_ivar => .{ .set_ivar = @bitCast(word) },
         .invoke_builtin => .{ .invoke_builtin = @bitCast(word) },
         .set_global => .{ .set_global = @bitCast(word) },
         .get_global => .{ .get_global = @bitCast(word) },
@@ -1469,6 +1484,12 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
         .get_global => |x| @bitCast(GetGlobal{
             .op = .get_global,
             .dst = try p.reg(x.dst),
+            .sym = try p.symbolIndex(x.name),
+        }),
+        .set_ivar => |x| @bitCast(SetIvar{
+            .op = .set_ivar,
+            .recv = try p.reg(x.recv),
+            .src = try p.reg(x.src),
             .sym = try p.symbolIndex(x.name),
         }),
         .set_global => |x| @bitCast(SetGlobal{
@@ -1824,6 +1845,11 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
         .new_hash => |x| .{ .new_hash = .{ .dst = x.dst, .size = x.size } },
         .new_array => |x| .{ .new_array = .{ .dst = x.dst, .size = x.size } },
         .aset => |x| .{ .aset = .{ .recv = x.recv, .key = x.key, .value = x.value } },
+        .set_ivar => |x| .{ .set_ivar = .{
+            .recv = x.recv,
+            .name = try symbolAt(rt, iseq, x.sym),
+            .src = x.src,
+        } },
         .invoke_builtin => |x| .{ .invoke_builtin = .{ .index = x.index, .argc = x.argc } },
         .setlocal => |x| .{ .setlocal = .{ .ep = x.ep, .offset = x.offset, .src = x.src } },
         .get_exception => |x| .{ .get_exception = .{ .dst = x.dst } },
@@ -3787,6 +3813,210 @@ test "a *rest method still rejects too few arguments" {
     // `def f(a, b, *r)` needs at least two arguments.
     try testing.expectError(error.RubyException, evalInVM(vm, mem, "def f(a, b, *r); r; end; f(1)"));
     try testing.expectEqual(vm.rt.eArgumentError, vm.rt.classOf(vm.rt.errinfo));
+}
+
+test "an initialize full of ivar writes leaves them on the instance" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // Five names, which the capacity estimate reads off `initialize` — so this stays
+    // embedded, and the growth path is exercised by the spill test below instead.
+    const result = try evalInVM(vm, mem,
+        \\ class Foo
+        \\   def initialize a, b
+        \\     @a = a
+        \\     @b = b
+        \\     @c = a + b
+        \\     @d = 4
+        \\     @e = 5
+        \\   end
+        \\ end
+        \\ Foo.new 1, 2
+    );
+
+    // Read back through the runtime, because no HIR instruction reads an ivar yet.
+    const names = [_][]const u8{ "@a", "@b", "@c", "@d", "@e" };
+    const want = [_]i64{ 1, 2, 3, 4, 5 };
+    for (names, want) |n, w| {
+        try testing.expectEqual(Value.fromInt(w), vm.rt.ivarGet(result, try vm.rt.intern(n)));
+    }
+
+    // A name nobody assigned reads nil rather than whatever the growth left in the
+    // slack slots of the last cell.
+    try testing.expectEqual(Value.qnil, vm.rt.ivarGet(result, try vm.rt.intern("@f")));
+}
+
+test "the capacity estimate counts distinct ivars, not stores" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // Six stores to one name. Sizing by instruction count would allocate six slots
+    // for the one value that ends up there.
+    const result = try evalInVM(vm, mem,
+        \\ class Foo
+        \\   def initialize x
+        \\     @x = x
+        \\     @x = x
+        \\     @x = x
+        \\     @x = x
+        \\     @x = x
+        \\     @x = x
+        \\   end
+        \\ end
+        \\ Foo.new 7
+    );
+
+    try testing.expectEqual(@as(u8, 1), result.cast(object.RObject).capacity());
+    try testing.expectEqual(FieldLayout.embedded, result.cast(object.RObject).shape().layout);
+    try testing.expectEqual(Value.fromInt(7), vm.rt.ivarGet(result, try vm.rt.intern("@x")));
+}
+
+test "an estimated object is wide enough that its ivars never spill" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const result = try evalInVM(vm, mem,
+        \\ class Foo
+        \\   def initialize
+        \\     @a = 1
+        \\     @b = 2
+        \\     @c = 3
+        \\     @d = 4
+        \\     @e = 5
+        \\   end
+        \\ end
+        \\ Foo.new
+    );
+
+    try testing.expectEqual(@as(u8, 5), result.cast(object.RObject).capacity());
+    try testing.expectEqual(FieldLayout.embedded, result.cast(object.RObject).shape().layout);
+}
+
+test "the estimate walks the ancestors, not just the receiver's class" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // `Foo` defines no `initialize`, so reading only `Foo` would size this at the
+    // minimum and spill on the very first store the inherited one makes.
+    const result = try evalInVM(vm, mem,
+        \\ class Base
+        \\   def initialize
+        \\     @a = 1
+        \\     @b = 2
+        \\     @c = 3
+        \\   end
+        \\ end
+        \\ class Foo < Base
+        \\ end
+        \\ Foo.new
+    );
+
+    try testing.expectEqual(@as(u8, 3), result.cast(object.RObject).capacity());
+    try testing.expectEqual(FieldLayout.embedded, result.cast(object.RObject).shape().layout);
+    const names = [_][]const u8{ "@a", "@b", "@c" };
+    const want = [_]i64{ 1, 2, 3 };
+    for (names, want) |n, w| {
+        try testing.expectEqual(Value.fromInt(w), vm.rt.ivarGet(result, try vm.rt.intern(n)));
+    }
+}
+
+test "an included module's initialize counts toward the estimate" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // `include` grows the ancestor chain after `Foo` exists, so the estimate has to be
+    // recomputed there and not only at `def`. Reading through the iclass is what finds
+    // the module's table.
+    const result = try evalInVM(vm, mem,
+        \\ module M
+        \\   def initialize
+        \\     @a = 1
+        \\     @b = 2
+        \\     @c = 3
+        \\   end
+        \\ end
+        \\ class Foo
+        \\   include M
+        \\ end
+        \\ Foo.new
+    );
+
+    try testing.expectEqual(@as(u8, 3), result.cast(object.RObject).capacity());
+    try testing.expectEqual(FieldLayout.embedded, result.cast(object.RObject).shape().layout);
+    const names = [_][]const u8{ "@a", "@b", "@c" };
+    const want = [_]i64{ 1, 2, 3 };
+    for (names, want) |n, w| {
+        try testing.expectEqual(Value.fromInt(w), vm.rt.ivarGet(result, try vm.rt.intern(n)));
+    }
+}
+
+test "a subclass created before its parent's initialize keeps a stale estimate" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // The one case a cached estimate cannot catch: `Foo` is sized when it is created,
+    // and nothing revisits it when `Base` is reopened — there is no subclass list to
+    // walk down. Pinned because the cost has to stay a spill and not a wrong value.
+    const result = try evalInVM(vm, mem,
+        \\ class Base
+        \\ end
+        \\ class Foo < Base
+        \\ end
+        \\ class Base
+        \\   def initialize
+        \\     @a = 1
+        \\     @b = 2
+        \\   end
+        \\ end
+        \\ Foo.new
+    );
+
+    try testing.expectEqual(FieldLayout.spilled, result.cast(object.RObject).shape().layout);
+    try testing.expectEqual(Value.fromInt(1), vm.rt.ivarGet(result, try vm.rt.intern("@a")));
+    try testing.expectEqual(Value.fromInt(2), vm.rt.ivarGet(result, try vm.rt.intern("@b")));
+}
+
+test "an ivar the estimate did not see still spills, with the earlier ones intact" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // `initialize` names one ivar, so the object is one slot wide. The second write
+    // happens in another method, which the estimate cannot see — this is the growth
+    // path, run inside the interpreter with a live frame.
+    const result = try evalInVM(vm, mem,
+        \\ class Foo
+        \\   def initialize
+        \\     @a = 1
+        \\   end
+        \\   def more
+        \\     @b = 2
+        \\   end
+        \\ end
+        \\ f = Foo.new
+        \\ f.more
+        \\ f
+    );
+
+    try testing.expectEqual(FieldLayout.spilled, result.cast(object.RObject).shape().layout);
+    try testing.expectEqual(Value.fromInt(1), vm.rt.ivarGet(result, try vm.rt.intern("@a")));
+    try testing.expectEqual(Value.fromInt(2), vm.rt.ivarGet(result, try vm.rt.intern("@b")));
+}
+
+test "a setiv on a receiver without field storage raises out of the interpreter" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // Top-level `self` is nil here, and nil has nowhere to put an ivar. The
+    // interpreter has to surface that rather than storing into the void.
+    try testing.expectError(error.NotImplemented, evalInVM(vm, mem, "@a = 1"));
 }
 
 test "Object.new makes an instance of the class it was sent to" {

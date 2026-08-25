@@ -22,6 +22,7 @@ const RBlock = @import("method.zig").RBlock;
 const RISeq = @import("iseq.zig").RISeq;
 const RException = @import("exception.zig").RException;
 const RData = @import("data.zig").RData;
+const ShapeWord = @import("shape.zig").ShapeWord;
 
 pub const Layout = enum(u8) {
     string,
@@ -37,6 +38,7 @@ pub const Layout = enum(u8) {
     cref,
     block,
     object,
+    fields,
     iclass,
     exception,
     data,
@@ -60,10 +62,42 @@ pub const ObjectHeader = extern struct {
     pub const Payload = packed union {
         raw: u48,
         string: packed struct(u48) { encoding: u8, _rest: u40 = 0 },
+        object: packed struct(u48) { _lo: u16 = 0, shape: ShapeWord },
+        fields: packed struct(u48) { cap: u8, _rest: u40 = 0 },
     };
+
+    comptime {
+        std.debug.assert(@bitOffsetOf(Bits, "payload") + @bitOffsetOf(@FieldType(Payload, "object"), "shape") == 32);
+    }
 
     pub fn setClass(self: *ObjectHeader, heap: *Heap, klass: Value) void {
         heap.writeRef(Value.fromHeapPtr(self), &self.class, klass);
+    }
+};
+
+pub const RFields = struct {
+    header: ObjectHeader,
+
+    pub fn init(mem: *Heap, cap: u8) !Value {
+        const words = try mem.allocCell(RFields.cellSize(cap));
+        const buf: *RFields = @ptrCast(words.ptr);
+        buf.header = .{ .bits = .{ .layout = .fields, .payload = .{ .fields = .{ .cap = cap } } } };
+        @memset(buf.slots(), Value.qundef);
+        return Value.fromHeapPtr(buf);
+    }
+
+    pub fn cellSize(cap: usize) usize {
+        return std.mem.alignForward(usize, @sizeOf(RFields) + cap * @sizeOf(Value), @alignOf(RFields));
+    }
+
+    pub fn capacity(self: *const RFields) u8 {
+        return self.header.bits.payload.fields.cap;
+    }
+
+    pub fn slots(self: *RFields) []Value {
+        const base: [*]u8 = @ptrCast(self);
+        const items: [*]Value = @ptrCast(@alignCast(base + @sizeOf(RFields)));
+        return items[0..self.capacity()];
     }
 };
 
@@ -71,24 +105,82 @@ pub const RObject = struct {
     header: ObjectHeader,
 
     comptime {
-        std.debug.assert(@sizeOf(RObject) == @sizeOf(ObjectHeader));
+        std.debug.assert(@sizeOf(RObject) == @sizeOf(RFields));
+    }
+
+    pub const min_capacity: u8 = 1;
+    pub const max_capacity: u8 = std.math.maxInt(u8);
+
+    pub fn shape(self: *const RObject) ShapeWord {
+        return self.header.bits.payload.object.shape;
+    }
+
+    pub fn setShape(self: *RObject, word: ShapeWord) void {
+        self.header.bits.payload.object.shape = word;
+    }
+
+    /// Total cell size for `cap` embedded slots, aligned for the next object.
+    pub fn cellSize(cap: usize) usize {
+        return std.mem.alignForward(usize, @sizeOf(RObject) + cap * @sizeOf(Value), @alignOf(RObject));
+    }
+
+    /// How many slots this object was allocated with.
+    pub fn capacity(self: *const RObject) u8 {
+        return self.shape().capacity;
+    }
+
+    /// The embedded slot region. Ivars when `.embedded`; when `.spilled`, slot 0
+    /// holds the `RFields` pointer and the rest are dead (and nil, so the collector
+    /// does not retain what the spill copied out).
+    pub fn slots(self: *RObject) []Value {
+        const base: [*]u8 = @ptrCast(self);
+        const items: [*]Value = @ptrCast(@alignCast(base + @sizeOf(RObject)));
+        return items[0..self.capacity()];
+    }
+
+    /// The cell this object's fields live in itself, or its `RFields`
+    pub fn fieldsOwner(self: *RObject) Value {
+        return switch (self.shape().layout) {
+            .embedded => Value.fromHeapPtr(self),
+            .spilled => self.slots()[0],
+            .side_table => unreachable, // TODO
+        };
+    }
+
+    pub fn fieldsBase(self: *RObject) []Value {
+        return switch (self.shape().layout) {
+            .embedded => self.slots(),
+            .spilled => self.slots()[0].cast(RFields).slots(),
+            .side_table => unreachable,
+        };
     }
 
     pub fn init(mem: *Heap, klass: Value) !Value {
+        return initCapacity(mem, min_capacity, klass);
+    }
+
+    /// `cap` is a hint about how many ivars this object will take, clamped up to
+    /// `min_capacity`. `Runtime.ivarEstimateOf` is where the hint comes from for
+    /// `Class#new`
+    pub fn initCapacity(mem: *Heap, cap: u8, klass: Value) !Value {
         const scope = mem.scope();
         defer scope.release();
         const cls = scope.holdRef(klass);
 
-        const words = try mem.allocCell(@sizeOf(RObject));
+        const room = @max(cap, min_capacity);
+        const words = try mem.allocCell(RObject.cellSize(room));
         const obj: *RObject = @ptrCast(words.ptr);
-        obj.* = .{
-            .header = .{ .bits = .{ .layout = .object }, .class = cls.get() },
-        };
+        obj.* = .{ .header = .{ .bits = .{
+            .layout = .object,
+            .payload = .{ .object = .{ .shape = .{ .id = .root, .layout = .embedded, .capacity = room } } },
+        }, .class = cls.get() } };
+        @memset(obj.slots(), Value.qundef);
         return Value.fromHeapPtr(obj);
     }
 
     fn objectAlloc(rt: *Runtime, klass: Value) Error!Value {
-        return RObject.init(&rt.heap, klass);
+        const size = klass.cast(RClass).size_estimate;
+        return RObject.initCapacity(&rt.heap, @intCast(size), klass);
     }
 
     /// `Object#class`: the receiver's class. Universal, so it is defined on `Object`.
@@ -250,7 +342,8 @@ fn baseSizeOf(v: Value) usize {
         .method => @sizeOf(RMethod),
         .cref => @sizeOf(RCRef),
         .block => @sizeOf(RBlock),
-        .object => @sizeOf(RObject),
+        .object => RObject.cellSize(v.cast(RObject).capacity()),
+        .fields => RFields.cellSize(v.cast(RFields).capacity()),
         .exception => @sizeOf(RException),
         .data => @sizeOf(RData),
         .io => @sizeOf(RIO),
@@ -283,7 +376,6 @@ pub fn forEachReference(
 
     switch (header.bits.layout) {
         .string => {}, // raw bytes — nothing to trace
-        .object => {},
         .io => {}, // just an fd — no Ruby references
         .data => RData.forEachReference(v, ctx, visit),
         // The message is the only field, and it is a `String` or `nil`.
@@ -314,6 +406,20 @@ pub fn forEachReference(
         },
         .array_buffer => {
             for (v.cast(ArrayBuffer).slice()) |*slot| {
+                if (slot.isHeapObject()) visit(ctx, slot);
+            }
+        },
+        // One arm for both layouts, and it needs no `layout` test: an embedded slot
+        // holding a reference is an ivar to trace, and a spilled slot 0 is the cell to
+        // trace. What makes that safe is the spill clearing the slots it copied out —
+        // otherwise the dead ones would retain garbage for the object's life.
+        .object => {
+            for (v.cast(RObject).slots()) |*slot| {
+                if (slot.isHeapObject()) visit(ctx, slot);
+            }
+        },
+        .fields => {
+            for (v.cast(RFields).slots()) |*slot| {
                 if (slot.isHeapObject()) visit(ctx, slot);
             }
         },
@@ -364,7 +470,7 @@ pub fn forEachReference(
 
 pub fn finalize(v: Value) void {
     switch (v.header().bits.layout) {
-        .string, .array, .array_buffer, .class, .module, .iclass, .const_table, .hash, .st_hash, .method, .iseq, .cref, .block, .object, .exception, .io => {},
+        .string, .array, .array_buffer, .class, .module, .iclass, .const_table, .hash, .st_hash, .method, .iseq, .cref, .block, .object, .fields, .exception, .io => {},
         .data => RData.runFree(v),
     }
 }

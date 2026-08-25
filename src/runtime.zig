@@ -12,6 +12,7 @@ const Gc = @import("gc.zig").Gc;
 const Heap = @import("heap.zig").Heap;
 const symbol = @import("symbol.zig");
 const ShapeTree = @import("shape.zig").ShapeTree;
+const ShapeId = @import("shape.zig").ShapeId;
 const SymbolId = symbol.SymbolId;
 const SymbolTable = symbol.SymbolTable;
 const hash = @import("hash.zig");
@@ -20,8 +21,11 @@ const RNumeric = @import("numeric.zig").RNumeric;
 const Sprintf = @import("sprintf.zig");
 const IO = @import("io.zig");
 const version = @import("version.zig");
-const VM = @import("backends/vm/interpreter.zig").VM;
+const interp = @import("backends/vm/interpreter.zig");
+const VM = interp.VM;
 const RObject = object.RObject;
+const RFields = object.RFields;
+const handle = @import("handle.zig");
 const RException = @import("exception.zig").RException;
 const ObjectHeader = object.ObjectHeader;
 
@@ -284,7 +288,11 @@ pub const Runtime = struct {
     }
 
     fn classBoot(self: *Runtime, name: Value, super: Value) !Value {
-        return try RClass.init(&self.heap, name, super, self.cClass);
+        const cls = try RClass.init(&self.heap, name, super, self.cClass);
+        // A class with no `initialize` of its own still allocates for the inherited
+        // one, and `methodTableSet` will never run for it.
+        self.recomputeIvarEstimate(cls);
+        return cls;
     }
 
     fn moduleBoot(self: *Runtime, name: Value) !Value {
@@ -442,6 +450,9 @@ pub const Runtime = struct {
             insert.get().cast(RClass).setSuper(&self.heap, ic);
             insert.set(ic);
         }
+
+        // The chain just grew, so a module's `initialize` may now be on it.
+        self.recomputeIvarEstimate(cls.get());
     }
 
     pub fn constSet(self: *Runtime, class: Value, id: SymbolId, val: Value) !void {
@@ -478,6 +489,88 @@ pub const Runtime = struct {
             self.global_variables = try hash.SymbolIdHash.init(&self.heap, 4, Value.absent);
         }
         try self.global_variables.cast(hash.SymbolIdHash).put(&self.heap, id, held.get());
+    }
+
+    /// `@name` — nil for a name this object has never been given, which is what
+    /// Ruby answers, so this raises nothing and allocates nothing.
+    pub fn ivarGet(self: *const Runtime, recv: Value, name: SymbolId) Value {
+        if (!recv.isObject()) return Value.qnil;
+        const obj = recv.cast(RObject);
+        const index = self.shapes.indexOf(obj.shape().id, name) orelse return Value.qnil;
+        return obj.fieldsBase()[index];
+    }
+
+    /// `@name = val` in its general form: resolve the name to a field index through
+    /// the shape tree, transitioning the shape and growing the cell as needed. This
+    /// is the uncached path — the `fields_base`/`store_field` split that skips the
+    /// lookup is a later optimization (docs/instance-variables.md §3).
+    ///
+    /// Only `Layout.object` receivers for now. Everything else — String, Class, the
+    /// nil that is top-level `self` — needs the runtime-level side table from §2,
+    /// which is not built.
+    pub fn ivarSet(self: *Runtime, recv: Value, name: SymbolId, val: Value) Error!void {
+        if (!recv.isObject()) return error.NotImplemented;
+
+        const scope = self.heap.scope();
+        defer scope.release();
+        const obj = scope.hold(RObject, recv);
+        const held = scope.holdRef(val);
+
+        // The tree allocates from `self.mem`, not the object heap, so resolving the
+        // name cannot move `obj` — only `ensureFields` below can.
+        var advance_to: ?ShapeId = null;
+        const index = self.shapes.indexOf(obj.ptr().shape().id, name) orelse blk: {
+            const next = try self.shapes.transition(self.mem, obj.ptr().shape().id, name) orelse
+                return error.NotImplemented; // the shape budget is spent: go complex (§6)
+            advance_to = next;
+            break :blk self.shapes.at(next).field_count - 1;
+        };
+
+        try self.ensureFields(obj, index);
+        self.heap.writeRef(obj.ptr().fieldsOwner(), &obj.ptr().fieldsBase()[index], held.get());
+
+        // Read fresh and assign only the id: `layout` may have changed under us in
+        // `ensureFields`, and `capacity` was never ours to write. An overwrite of a
+        // name the object already had transitions nothing and so touches no bits.
+        if (advance_to) |id| {
+            var word = obj.ptr().shape();
+            word.id = id;
+            obj.ptr().setShape(word);
+        }
+    }
+
+    /// Make `index` a storable slot on `obj`, spilling to an `RFields` cell — or to a
+    /// larger one — when the current storage cannot reach it. Allocates, so `obj` is a
+    /// handle: the caller's raw pointer is stale after this.
+    fn ensureFields(self: *Runtime, obj: handle.Local(RObject), index: u8) !void {
+        const have = obj.ptr().fieldsBase().len;
+        if (index < have) return;
+
+        const scope = self.heap.scope();
+        defer scope.release();
+        // Doubling, floored at 4: a constructor setting three ivars should allocate
+        // once. Capped at 255 because a shape's `field_count` is a u8.
+        const want: u8 = @intCast(@min(255, @max(4, @as(u16, index) + 1, have * 2)));
+        const fresh = scope.holdRef(try RFields.init(&self.heap, want));
+
+        {
+            // Copy through the barrier one slot at a time: values moving into a fresh
+            // cell are edges the collector has to be told about.
+            const src = obj.ptr().fieldsBase();
+            const dst = fresh.get().cast(RFields).slots();
+            for (src, dst[0..src.len]) |v, *slot| self.heap.writeRef(fresh.get(), slot, v);
+        }
+
+        // Clear the embedded slots before installing the pointer. Slot 0 is about to
+        // become that pointer; the rest are dead once spilled, and leaving the copied
+        // references there would retain them for the object's whole life — the
+        // over-retention the single `forEachReference` arm depends on not existing.
+        @memset(obj.ptr().slots(), Value.qundef);
+        self.heap.writeRef(obj.get(), &obj.ptr().slots()[0], fresh.get());
+
+        var word = obj.ptr().shape();
+        word.layout = .spilled;
+        obj.ptr().setShape(word);
     }
 
     pub fn crefConstGet(self: *const Runtime, cref: Value, id: SymbolId) ?Value {
@@ -706,6 +799,44 @@ pub const Runtime = struct {
             self.heap.writeRef(cls.get(), &cls.ptr().method_table, mt);
         }
         try cls.ptr().method_table.cast(hash.SymbolIdHash).put(&self.heap, id, meth.get());
+
+        if (id == self.id_initialize) self.recomputeIvarEstimate(cls.get());
+    }
+
+    fn recomputeIvarEstimate(self: *Runtime, class: Value) void {
+        var total: usize = 0;
+        var klass = class;
+        while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
+            // Advance along `klass`, but read through the iclass: an included module's
+            // `initialize` counts, and the iclass is a view onto the module's table.
+            const mt = klass.resolveIClass().cast(RClass).method_table;
+            if (!mt.isHeapObject()) continue;
+            const m = mt.cast(hash.SymbolIdHash).get(self.id_initialize) orelse continue;
+            if (m.cast(RMethod).kind != .iseq) continue;
+            total += ivarsAssignedBy(m.cast(RMethod).iseq);
+        }
+        // Clamped here so the read side is a bare field access.
+        class.cast(RClass).size_estimate = @min(total, RObject.max_capacity);
+    }
+
+    /// How many distinct ivars `iseq` assigns.
+    fn ivarsAssignedBy(iseq: Value) u8 {
+        const seq = iseq.cast(RISeq);
+        const syms = seq.symbolIds();
+
+        var seen: [RObject.max_capacity]SymbolId = undefined;
+        var n: usize = 0;
+        insns: for (seq.insns()) |word| {
+            const op: interp.Op = @enumFromInt(@as(u8, @truncate(word)));
+            if (op != .set_ivar) continue;
+            const name = syms[@as(interp.SetIvar, @bitCast(word)).sym];
+            // Linear, because `n` is bounded by the ivars one method assigns.
+            for (seen[0..n]) |s| if (s == name) continue :insns;
+            if (n == seen.len) break;
+            seen[n] = name;
+            n += 1;
+        }
+        return @intCast(n);
     }
 
     pub fn defineAllocFunc(self: *Runtime, class: Value, func: AllocFn) !void {
@@ -980,6 +1111,234 @@ pub fn bootedRuntime(mem: std.mem.Allocator) !*Runtime {
     rt.gc.register(rt);
     try rt.bootstrap();
     return rt;
+}
+
+fn ivarFixture(rt: *Runtime, const_name: []const u8) !SymbolId {
+    _ = try rt.defineConst(const_name, try RObject.init(&rt.heap, rt.cObject));
+    return rt.intern(const_name);
+}
+
+test "an ivar round-trips through the shape tree; an unset name is nil" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    const at_a = try rt.intern("@a");
+    const at_b = try rt.intern("@b");
+    const obj = try ivarFixture(rt, "Obj");
+
+    // Nothing set yet, and the read still answers: `@nope` is nil, not an error,
+    // which is what keeps the eventual `load_field` free of an allocator effect.
+    try testing.expectEqual(Value.qnil, rt.ivarGet(rt.constGet(obj).?, at_a));
+
+    try rt.ivarSet(rt.constGet(obj).?, at_a, Value.fromInt(1));
+    try testing.expectEqual(Value.fromInt(1), rt.ivarGet(rt.constGet(obj).?, at_a));
+    try testing.expectEqual(Value.qnil, rt.ivarGet(rt.constGet(obj).?, at_b));
+
+    // One slot comes with the object, so the first ivar needs no cell at all.
+    try testing.expectEqual(.embedded, rt.constGet(obj).?.cast(RObject).shape().layout);
+
+    // Overwriting reuses the index, so the shape must not advance — an assignment
+    // to a name the object already has is not a new variation.
+    const before = rt.constGet(obj).?.cast(RObject).shape();
+    try rt.ivarSet(rt.constGet(obj).?, at_a, Value.fromInt(2));
+    try testing.expectEqual(Value.fromInt(2), rt.ivarGet(rt.constGet(obj).?, at_a));
+    try testing.expectEqual(before, rt.constGet(obj).?.cast(RObject).shape());
+}
+
+test "the first ivar is embedded; the second spills, and takes the first with it" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    const at_a = try rt.intern("@a");
+    const at_b = try rt.intern("@b");
+    const obj = try ivarFixture(rt, "Obj");
+
+    // Minimum capacity is one slot, so this is the whole storage story for a
+    // one-ivar object: no cell, no indirection, 24 bytes.
+    try rt.ivarSet(rt.constGet(obj).?, at_a, Value.fromInt(1));
+    try testing.expectEqual(.embedded, rt.constGet(obj).?.cast(RObject).shape().layout);
+    try testing.expectEqual(object.RObject.cellSize(1), object.sizeOf(rt.constGet(obj).?));
+
+    // The second ivar cannot fit, so slot 0 stops being an ivar and becomes the
+    // pointer. `@a` only survives if the spill copied it out first.
+    try rt.ivarSet(rt.constGet(obj).?, at_b, Value.fromInt(2));
+    try testing.expectEqual(.spilled, rt.constGet(obj).?.cast(RObject).shape().layout);
+    try testing.expectEqual(Value.fromInt(1), rt.ivarGet(rt.constGet(obj).?, at_a));
+    try testing.expectEqual(Value.fromInt(2), rt.ivarGet(rt.constGet(obj).?, at_b));
+
+    // Spilling must not change what the object *is*: same class, same size, and the
+    // cell it now points at is a real `.fields` cell rather than whatever was in the
+    // slot before.
+    const spilled = rt.constGet(obj).?;
+    try testing.expectEqual(rt.cObject, rt.classOf(spilled));
+    try testing.expectEqual(object.RObject.cellSize(1), object.sizeOf(spilled));
+    try testing.expectEqual(object.Layout.fields, spilled.cast(RObject).slots()[0].header().bits.layout);
+}
+
+test "a wider-than-minimum object embeds more, and the collector sizes it from the header" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    // Hand-built at capacity 3, wider than `initialize` would ask for, so the slots
+    // past the assigned ones stay unwritten — including `baseSizeOf` recovering a
+    // size it cannot get from `@sizeOf`.
+    _ = try rt.defineConst("Wide", try RObject.initCapacity(&rt.heap, 3, rt.cObject));
+    const obj = try rt.intern("Wide");
+
+    try testing.expectEqual(3, rt.constGet(obj).?.cast(RObject).capacity());
+    try testing.expectEqual(object.RObject.cellSize(3), object.sizeOf(rt.constGet(obj).?));
+
+    // Slots nobody has written hold `qundef`, and a read still answers nil — because
+    // the miss in the shape tree answers, without producing an index to load from.
+    try testing.expectEqual(Value.qundef, rt.constGet(obj).?.cast(RObject).slots()[1]);
+    try testing.expectEqual(Value.qnil, rt.ivarGet(rt.constGet(obj).?, try rt.intern("@nope")));
+
+    // Three ivars, three embedded slots: no cell at any point.
+    for ([_][]const u8{ "@a", "@b", "@c" }, 1..) |n, i| {
+        try rt.ivarSet(rt.constGet(obj).?, try rt.intern(n), Value.fromInt(@intCast(i)));
+        try testing.expectEqual(.embedded, rt.constGet(obj).?.cast(RObject).shape().layout);
+    }
+    try testing.expectEqual(Value.fromInt(1), rt.ivarGet(rt.constGet(obj).?, try rt.intern("@a")));
+    try testing.expectEqual(Value.fromInt(3), rt.ivarGet(rt.constGet(obj).?, try rt.intern("@c")));
+
+    // The fourth is what spills, and all three earlier values have to come along.
+    try rt.ivarSet(rt.constGet(obj).?, try rt.intern("@d"), Value.fromInt(4));
+    try testing.expectEqual(.spilled, rt.constGet(obj).?.cast(RObject).shape().layout);
+    for ([_][]const u8{ "@a", "@b", "@c", "@d" }, 1..) |n, i| {
+        try testing.expectEqual(Value.fromInt(@intCast(i)), rt.ivarGet(rt.constGet(obj).?, try rt.intern(n)));
+    }
+}
+
+test "spilling drops the embedded references it copied out" {
+    if (build_options.gc_backend != .zig) return error.SkipZigTest;
+
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    _ = try rt.defineConst("Wide", try RObject.initCapacity(&rt.heap, 3, rt.cObject));
+    const obj = try rt.intern("Wide");
+
+    // Two strings into embedded slots, then a third ivar to force the spill. After
+    // it, the strings are reachable only through the cell — the embedded copies are
+    // dead. Overwriting the ivars should therefore make both strings collectable; if
+    // the spill left them in the embedded slots, `forEachReference` still finds them
+    // there and nothing is reclaimed.
+    for ([_][]const u8{ "@a", "@b" }) |n| {
+        const scope = rt.heap.scope();
+        defer scope.release();
+        const val = scope.holdRef(try RString.init(&rt.heap, "x", rt.cString));
+        try rt.ivarSet(rt.constGet(obj).?, try rt.intern(n), val.get());
+    }
+    try rt.ivarSet(rt.constGet(obj).?, try rt.intern("@c"), Value.fromInt(1));
+    try rt.ivarSet(rt.constGet(obj).?, try rt.intern("@d"), Value.fromInt(2)); // spills
+    try testing.expectEqual(.spilled, rt.constGet(obj).?.cast(RObject).shape().layout);
+
+    _ = rt.gc.collect(&rt.heap, rt);
+    const before = rt.gc.cellCount();
+    try rt.ivarSet(rt.constGet(obj).?, try rt.intern("@a"), Value.qnil);
+    try rt.ivarSet(rt.constGet(obj).?, try rt.intern("@b"), Value.qnil);
+    _ = rt.gc.collect(&rt.heap, rt);
+
+    // Counted, not probed by address: a reclaimed cell can be handed straight back
+    // to a survivor's relocated copy in the same sweep.
+    try testing.expectEqual(before - 2, rt.gc.cellCount());
+}
+
+test "the fields cell grows, and the values set before the growth come with it" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    const obj = try ivarFixture(rt, "Obj");
+
+    // Six names against an initial capacity of four, so the cell is replaced part
+    // way through and the earlier values only survive if the copy happens.
+    var names: [6]SymbolId = undefined;
+    for (&names, 0..) |*n, i| {
+        var buf: [4]u8 = undefined;
+        n.* = try rt.intern(try std.fmt.bufPrint(&buf, "@v{d}", .{i}));
+        try rt.ivarSet(rt.constGet(obj).?, n.*, Value.fromInt(@intCast(i)));
+    }
+
+    for (names, 0..) |n, i| {
+        try testing.expectEqual(Value.fromInt(@intCast(i)), rt.ivarGet(rt.constGet(obj).?, n));
+    }
+    try testing.expect(rt.constGet(obj).?.cast(RObject).fieldsBase().len >= 6);
+}
+
+test "two objects written in the same order share a shape, and so share indices" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    const at_a = try rt.intern("@a");
+    const at_b = try rt.intern("@b");
+    const first = try ivarFixture(rt, "First");
+    const second = try ivarFixture(rt, "Second");
+
+    for ([_]SymbolId{ first, second }) |obj| {
+        try rt.ivarSet(rt.constGet(obj).?, at_a, Value.fromInt(1));
+        try rt.ivarSet(rt.constGet(obj).?, at_b, Value.fromInt(2));
+    }
+
+    // The whole point of a shape tree: `@a` then `@b` walks the same two edges the
+    // second time, so one cached (shape, index) pair serves both receivers.
+    try testing.expectEqual(
+        rt.constGet(first).?.cast(RObject).shape(),
+        rt.constGet(second).?.cast(RObject).shape(),
+    );
+    try testing.expectEqual(Value.fromInt(2), rt.ivarGet(rt.constGet(second).?, at_b));
+}
+
+test "a receiver with no field storage refuses the write rather than dropping it" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    const at_a = try rt.intern("@a");
+
+    // nil is top-level `self` here, and a String has no fields word — both are the
+    // side table from docs/instance-variables.md §2, which is not built. Silently
+    // discarding the store would be the bad failure, so this is `NotImplemented`
+    // rather than a no-op.
+    try testing.expectError(error.NotImplemented, rt.ivarSet(Value.qnil, at_a, Value.fromInt(1)));
+    const str = try RString.init(&rt.heap, "s", rt.cString);
+    try testing.expectError(error.NotImplemented, rt.ivarSet(str, at_a, Value.fromInt(1)));
+}
+
+test "an ivar keeps its value alive across a collection, and the cell is repointed" {
+    if (build_options.gc_backend != .zig) return error.SkipZigTest;
+
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    const at_a = try rt.intern("@a");
+    const obj = try ivarFixture(rt, "Obj");
+
+    // A string reachable *only* through the ivar slot, so it survives just in case
+    // both new arms of `forEachReference` work: the object reports its cell, and the
+    // cell reports its slots.
+    //
+    // The string is allocated and rooted *before* the receiver is read, not inline as
+    // an argument. Under `-Dgc-stress` the allocation collects, and the argument
+    // evaluated first would be a pre-relocation address by the time the call runs.
+    {
+        const scope = rt.heap.scope();
+        defer scope.release();
+        const val = scope.holdRef(try RString.init(&rt.heap, "kept", rt.cString));
+        try rt.ivarSet(rt.constGet(obj).?, at_a, val.get());
+    }
+
+    _ = rt.gc.collect(&rt.heap, rt);
+
+    const kept = rt.ivarGet(rt.constGet(obj).?, at_a);
+    try testing.expect(rt.gc.isLive(kept));
+    try testing.expectEqualStrings("kept", kept.cast(RString).slice());
 }
 
 test "superclass mismatch" {

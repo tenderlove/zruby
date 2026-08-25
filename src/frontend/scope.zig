@@ -452,6 +452,10 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .blockself = .{ .block = block } });
     }
 
+    pub fn pushInstanceVariableWrite(self: *Scope, recv: *Insn, name: []const u8, value: *Insn) !*Insn {
+        return try self.pushInsn(.{ .setiv = .{ .recv = recv, .name = name, .value = value } });
+    }
+
     pub fn pushInvokeBlock(self: *Scope, block: *Insn, self_op: *Insn, params: std.ArrayList(*Insn)) !*Insn {
         return try self.pushInsn(.{ .invokeblock = .{
             .block = block,

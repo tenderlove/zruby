@@ -28,6 +28,7 @@ pub const InstructionName = enum {
     setlocal,
     get_global,
     set_global,
+    setiv,
     cond,
     jump,
     leave,
@@ -220,6 +221,12 @@ pub const Instruction = union(InstructionName) {
     },
 
     set_global: struct {
+        name: []const u8,
+        value: *Insn,
+    },
+
+    setiv: struct {
+        recv: *Insn,
         name: []const u8,
         value: *Insn,
     },
@@ -425,9 +432,7 @@ pub const Instruction = union(InstructionName) {
             .set_constant => Effect.writeOnly(.Constant),
             .get_cbase => Effect.readOnly(.Constant),
 
-            // Object heap. `aset` on a literal is a direct store (no user
-            // dispatch), so it stays out of `Any`.
-            .aset => Effect.promote(.Heap),
+            .aset, .setiv => Effect.promote(.Heap),
 
             // Reads and clears `errinfo`
             .getexception => Effect.promote(.Control),
