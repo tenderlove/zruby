@@ -18,6 +18,7 @@ const RHash = hash.RHash;
 const RNumeric = @import("numeric.zig").RNumeric;
 const Sprintf = @import("sprintf.zig");
 const IO = @import("io.zig");
+const version = @import("version.zig");
 const VM = @import("backends/vm/interpreter.zig").VM;
 const RObject = object.RObject;
 const RException = @import("exception.zig").RException;
@@ -242,12 +243,25 @@ pub const Runtime = struct {
         // and `print` can write through the object model.
         try self.globalSet(try self.intern("$stdout"), try IO.RIO.init(&self.heap, self.cIO, 1));
         try self.globalSet(try self.intern("$stderr"), try IO.RIO.init(&self.heap, self.cIO, 2));
+        try self.globalSet(try self.intern("$VERBOSE"), Value.qfalse);
         try self.undefAllocFunc(self.cNilClass);
         try self.undefAllocFunc(self.cTrueClass);
         try self.undefAllocFunc(self.cFalseClass);
         try self.undefAllocFunc(self.cSymbol);
         try self.undefAllocFunc(self.cClass);
         try self.undefAllocFunc(self.cModule);
+
+        try self.defineStringConst("RUBY_ENGINE", version.engine);
+        try self.defineStringConst("RUBY_VERSION", version.version);
+        try self.defineStringConst("RUBY_PLATFORM", version.platform);
+        try self.defineStringConst("RUBY_DESCRIPTION", version.description);
+    }
+
+    fn defineStringConst(self: *Runtime, name: []const u8, bytes: []const u8) !void {
+        const scope = self.heap.scope();
+        defer scope.release();
+        const str = scope.holdRef(try self.newString(bytes));
+        try self.constSet(self.cObject, try self.intern(name), str.get());
     }
 
     /// Give the class held in `slot` its `classpath` string.

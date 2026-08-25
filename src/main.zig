@@ -18,6 +18,7 @@ const object = @import("object.zig");
 const RException = @import("exception.zig").RException;
 const Value = @import("value.zig").Value;
 const Runtime = @import("runtime.zig").Runtime;
+const version = @import("version.zig");
 const build_options = @import("build_options");
 
 const SubCommands = enum {
@@ -30,7 +31,8 @@ const main_parsers = .{
 };
 
 const main_params = clap.parseParamsComptime(
-    \\-h, --help Display this help and exit
+    \\-h, --help    Display this help and exit
+    \\-v, --version Print the version and exit
     \\<command>
     \\
 );
@@ -67,6 +69,14 @@ pub fn main(init: std.process.Init) !void {
 
     if (res.args.help != 0)
         return clap.helpToFile(init.io, .stderr(), clap.Help, &main_params, .{});
+
+    // `prizm -v` / `prizm --version`: print the banner and exit. At the top level
+    // there is no program to run (those live under `run`), so this matches both
+    // `ruby --version` and `ruby -v` with no script. To print the banner *and* run
+    // with `$VERBOSE` on, `run` takes its own `-v` (see `runMain`). The same string
+    // is `RUBY_DESCRIPTION` in-language.
+    if (res.args.version != 0)
+        return printVersion(init.io);
 
     const command = res.positionals[0] orelse return error.MissingCommand;
     switch (command) {
@@ -154,10 +164,24 @@ fn emit(io: std.Io, comptime print_fn: anytype, args: anytype) !void {
     try w.flush();
 }
 
+/// Print the one-line version banner (`RUBY_DESCRIPTION`) to stdout. Shared by the
+/// top-level `--version` and `run`'s `-v`, which both emit exactly this line.
+fn printVersion(io: std.Io) !void {
+    var buf: [256]u8 = undefined;
+    var fw = std.Io.File.stdout().writerStreaming(io, &buf);
+    const w = &fw.interface;
+    try w.writeAll(version.description);
+    try w.writeAll("\n");
+    try w.flush();
+}
+
 fn runMain(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterator) !void {
     const params = comptime clap.parseParamsComptime(
-        \\-h, --help  Display this help and exit.
-        \\<str>       Ruby file to run
+        \\-h, --help       Display this help and exit.
+        \\-v, --verbose    Print the version banner and run with $VERBOSE set to true.
+        \\-e, --eval <str>... Execute the given Ruby code instead of a file; may be repeated.
+        \\--print-last     Print the value of the last evaluated expression (off by default).
+        \\<str>            Ruby file to run (omit when using -e).
         \\
     );
 
@@ -171,7 +195,23 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterator)
     if (res.args.help != 0)
         return clap.helpToFile(io, .stderr(), clap.Help, &params, .{});
 
-    const path = res.positionals[0] orelse return error.MissingFile;
+    // `-e` and a file path are mutually exclusive program sources; `-e` wins if
+    // given (and Ruby allows several, joined by newlines).
+    const eval = res.args.eval;
+    const have_program = eval.len != 0 or res.positionals[0] != null;
+
+    // `-v` alone, like `ruby -v` with no script: print the banner and exit rather
+    // than demanding a program (Ruby's `-v` ignores stdin). With a program it falls
+    // through to run it below, verbosely. Done before requiring a source and before
+    // standing up the VM, since neither is needed just to print the version.
+    if (res.args.verbose != 0 and !have_program)
+        return printVersion(io);
+
+    if (!have_program) return error.MissingFile;
+
+    // `label` stands in for the filename in error reports — "-e" for eval, matching
+    // how `ruby -e` names its own frames.
+    const label: []const u8 = if (eval.len != 0) "-e" else res.positionals[0].?;
 
     // The source text, parse tree and HIR all die together the moment the ISeq exists,
     // so they go in an arena. The ISeq does not: it is a GC-managed object in the VM's
@@ -182,7 +222,18 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterator)
     const vm = try VM.init(gpa);
     defer vm.deinit(gpa);
 
-    const iseq = try Compiler.compileFile(gpa, vm.rt, io, path);
+    // `-v` with a program, like `ruby -v file.rb`: print the banner first, then run
+    // with `$VERBOSE` true (its boot default is false). Ordered before `eval` so the
+    // banner precedes any output the program itself produces.
+    if (res.args.verbose != 0) {
+        try printVersion(io);
+        try vm.rt.globalSet(try vm.rt.intern("$VERBOSE"), Value.qtrue);
+    }
+
+    const iseq = if (eval.len != 0)
+        try Compiler.compileString(gpa, vm.rt, try std.mem.join(arena.allocator(), "\n", eval))
+    else
+        try Compiler.compileFile(gpa, vm.rt, io, label);
 
     const result = vm.eval(iseq) catch |err| {
         var ebuf: [512]u8 = undefined;
@@ -191,9 +242,9 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterator)
         // An uncaught exception is the program running correctly and raising, not
         // prizm failing to run it, so it gets Ruby's report rather than "cannot run".
         if (err == error.RubyException) {
-            try showUncaught(ew, vm.rt, path);
+            try showUncaught(ew, vm.rt, label);
         } else {
-            try ew.print("prizm: cannot run {s}: {s}\n", .{ path, whyEvalStopped(err) });
+            try ew.print("prizm: cannot run {s}: {s}\n", .{ label, whyEvalStopped(err) });
         }
         try ew.flush();
         // Exit rather than return the error: propagating it out of `main` prints a Zig
@@ -202,27 +253,32 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterator)
         std.process.exit(1);
     };
 
-    // `writerStreaming`, not `writer`: the latter prefers *positional* writes, which for a
-    // stdout redirected to a regular file means writing at offset 0 and ignoring the file
-    // offset the shell set up — two prizm runs appending to one file overwrite each other.
-    var buf: [4096]u8 = undefined;
-    var fw = std.Io.File.stdout().writerStreaming(io, &buf);
-    const w = &fw.interface;
-    // Before `vm.deinit`, which takes the collector and every cell in it down with it —
-    // a heap result is a pointer into that heap and printing it afterwards reads freed
-    // memory. `puts` has no output sink yet, so this value is the entire output of a run.
-    showResult(w, vm.rt, result) catch |err| {
-        // Rendering runs Ruby (`inspect`), which can itself raise; report that like
-        // any other uncaught exception rather than as a prizm failure.
-        if (err != error.RubyException) return err;
-        var ebuf: [512]u8 = undefined;
-        var efw = std.Io.File.stderr().writerStreaming(io, &ebuf);
-        const ew = &efw.interface;
-        try showUncaught(ew, vm.rt, path);
-        try ew.flush();
-        std.process.exit(1);
-    };
-    try w.flush();
+    // Off by default so a plain `prizm run file.rb` matches `ruby file.rb`, which
+    // prints nothing on its own — the program's output is whatever it wrote itself
+    // (via `puts` etc.). `--print-last` opts into echoing the final value the way a
+    // REPL does; it is a prizm-only flag, deliberately not one of Ruby's.
+    if (res.args.@"print-last" != 0) {
+        // `writerStreaming`, not `writer`: the latter prefers *positional* writes, which for a
+        // stdout redirected to a regular file means writing at offset 0 and ignoring the file
+        // offset the shell set up — two prizm runs appending to one file overwrite each other.
+        var buf: [4096]u8 = undefined;
+        var fw = std.Io.File.stdout().writerStreaming(io, &buf);
+        const w = &fw.interface;
+        // Before `vm.deinit`, which takes the collector and every cell in it down with it —
+        // a heap result is a pointer into that heap and printing it afterwards reads freed memory.
+        showResult(w, vm.rt, result) catch |err| {
+            // Rendering runs Ruby (`inspect`), which can itself raise; report that like
+            // any other uncaught exception rather than as a prizm failure.
+            if (err != error.RubyException) return err;
+            var ebuf: [512]u8 = undefined;
+            var efw = std.Io.File.stderr().writerStreaming(io, &ebuf);
+            const ew = &efw.interface;
+            try showUncaught(ew, vm.rt, label);
+            try ew.flush();
+            std.process.exit(1);
+        };
+        try w.flush();
+    }
 }
 
 /// Report an exception that reached the top of the program: CRuby's

@@ -1,5 +1,15 @@
 const std = @import("std");
 
+/// Run a git command at configure time and return its trimmed output, or
+/// "unknown" if git is missing, errors, or this is not a checkout (e.g. a source
+/// tarball). Best-effort by design: version metadata must never break the build.
+fn gitLine(b: *std.Build, argv: []const []const u8) []const u8 {
+    return switch (b.runFallible(argv, .{ .stderr_behavior = .ignore })) {
+        .success => |out| std.mem.trim(u8, out, " \t\r\n"),
+        else => "unknown",
+    };
+}
+
 pub fn addPrismSource(b: *std.Build,
     mod: *std.Build.Module,
     prism_path: []const u8) void
@@ -102,6 +112,12 @@ pub fn build(b: *std.Build) void {
     build_opts.addOption(bool, "gc_stress", gc_stress);
     build_opts.addOption(bool, "gc_compact", gc_compact);
     build_opts.addOption(bool, "gc_verify_barriers", gc_verify_barriers);
+
+    build_opts.addOption([]const u8, "prizm_version", @import("build.zig.zon").version);
+    build_opts.addOption([]const u8, "git_rev", gitLine(b, &.{ "git", "rev-parse", "--short", "HEAD" }));
+    build_opts.addOption([]const u8, "git_branch", gitLine(b, &.{ "git", "rev-parse", "--abbrev-ref", "HEAD" }));
+    build_opts.addOption([]const u8, "git_date", gitLine(b, &.{ "git", "show", "-s", "--format=%cI", "HEAD" }));
+
     const build_options_mod = build_opts.createModule();
 
     // Standard target options allows the person running `zig build` to choose
