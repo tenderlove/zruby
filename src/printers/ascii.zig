@@ -3,6 +3,7 @@ const function_mod = @import("../frontend/function.zig");
 const Function = function_mod.Function;
 const BasicBlock = @import("../frontend/basic_block.zig").BasicBlock;
 const ir = @import("../frontend/ir.zig");
+const source = @import("../source.zig");
 
 /// Dumps a CFG in Cranelift-ish `.clif` shape:
 ///
@@ -21,34 +22,80 @@ const ir = @import("../frontend/ir.zig");
 /// part you opened the dump to read. Same order `vm_interp.dumpISeq` walks in, so
 /// `--hir` and `--lir` list functions alike.
 pub fn print(cfg: *Function, w: *std.Io.Writer) !void {
-    try printOne(cfg, w);
+    try printWith(cfg, .{}, w);
+}
+
+/// `print` plus a `; path:line:column` column per instruction, from the
+/// function's origin table. Off by default: the coordinates are noise when you
+/// are reading the IR itself, and every existing dump would grow a column.
+pub fn printOrigins(cfg: *Function, w: *std.Io.Writer) !void {
+    try printWith(cfg, .{ .origins = true }, w);
+}
+
+pub const Options = struct {
+    origins: bool = false,
+};
+
+fn printWith(cfg: *Function, opts: Options, w: *std.Io.Writer) !void {
+    try printOne(cfg, opts, w);
 
     for (cfg.children) |child| {
         try w.print("\n", .{});
-        try print(child, w);
+        try printWith(child, opts, w);
     }
 }
 
-fn printOne(cfg: *Function, w: *std.Io.Writer) !void {
+fn printOne(cfg: *Function, opts: Options, w: *std.Io.Writer) !void {
     try w.print("function %{s}() {{\n", .{cfg.getName()});
 
     for (cfg.blocks, 0..) |bb, i| {
         if (i > 0) try w.print("\n", .{});
-        try printBlock(bb, w);
+        try printBlock(bb, cfg.origins, opts, w);
     }
 
     try w.print("}}\n", .{});
 }
 
-fn printBlock(bb: *BasicBlock, w: *std.Io.Writer) !void {
+/// Column the origin comment starts at. Instructions wider than this get one
+/// space before the comment rather than a wrapped line.
+const origin_column = 48;
+
+fn printBlock(bb: *BasicBlock, origins: ?*const source.OriginTable, opts: Options, w: *std.Io.Writer) !void {
     try w.print("block{d}:\n", .{bb.name});
     var iter = bb.instructionIter(.{});
     while (iter.next()) |insn| {
         if (insn.alias != null) continue; // dead trivial phi, forwarded elsewhere
         try w.print("    ", .{});
-        try printInsn(insn, w);
+
+        if (opts.origins) {
+            // Rendered into a buffer first because the comment is aligned, and the
+            // width is not known until the instruction has been printed.
+            var buf: [512]u8 = undefined;
+            var line = std.Io.Writer.fixed(&buf);
+            printInsn(insn, &line) catch {
+                // Too long to align. Print it plain and skip the comment rather
+                // than truncate the instruction.
+                try printInsn(insn, w);
+                try w.print("\n", .{});
+                continue;
+            };
+            const text = line.buffered();
+            try w.writeAll(text);
+            try w.splatByteAll(' ', (origin_column -| text.len) + 1);
+            try printOrigin(insn.origin, origins, w);
+        } else {
+            try printInsn(insn, w);
+        }
+
         try w.print("\n", .{});
     }
+}
+
+/// `; path:line:column`, or `; -` for an instruction with no source position.
+fn printOrigin(id: source.OriginId, origins: ?*const source.OriginTable, w: *std.Io.Writer) !void {
+    const table = origins orelse return w.print("; -", .{});
+    const loc = table.locate(id) orelse return w.print("; -", .{});
+    try w.print("; {f}", .{loc});
 }
 
 fn printOpnd(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {

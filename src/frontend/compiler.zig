@@ -13,6 +13,7 @@ const Runtime = @import("../runtime.zig").Runtime;
 const c = @import("prism_c");
 
 const primitive = @import("../primitive.zig");
+const source = @import("../source.zig");
 
 pub const Compiler = struct {
     parser: *c.pm_parser_t,
@@ -20,14 +21,25 @@ pub const Compiler = struct {
     scope_ids: u32 = 0,
     builtin_table: ?[]const primitive.Builtin = null,
 
+    origins: *source.OriginTable,
+
+    origins_owned: bool = true,
+
+    /// The file being compiled
+    file: source.FileId,
+
     pub fn compileFile(allocator: std.mem.Allocator, rt: *Runtime, io: std.Io, path: []const u8) !Value {
         // Read the file source
         const src = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .unlimited);
         defer allocator.free(src);
-        return try Compiler.compileString(allocator, rt, src);
+        return try Compiler.compileStringNamed(allocator, rt, src, path);
     }
 
     pub fn compileString(allocator: std.mem.Allocator, rt: *Runtime, code: []const u8) !Value {
+        return try Compiler.compileStringNamed(allocator, rt, code, "-e");
+    }
+
+    pub fn compileStringNamed(allocator: std.mem.Allocator, rt: *Runtime, code: []const u8, path: []const u8) !Value {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         const alloc = arena.allocator();
@@ -40,7 +52,7 @@ pub const Compiler = struct {
         defer parser.nodeDestroy(root_node);
 
         var scope_node = try prism.pmNewScopeNode(root_node);
-        const cc = try Compiler.init(alloc, parser);
+        const cc = try Compiler.init(alloc, parser, path);
         defer cc.deinit(alloc);
 
         const cfg = try cc.compile(&scope_node);
@@ -49,26 +61,69 @@ pub const Compiler = struct {
         return try vm_interp.encode(allocator, rt, cfg);
     }
 
-    pub fn init(allocator: std.mem.Allocator, parser: *prism.Prism) !*Compiler {
+    pub fn init(allocator: std.mem.Allocator, parser: *prism.Prism, path: []const u8) !*Compiler {
         const cc = try allocator.create(Compiler);
+        errdefer allocator.destroy(cc);
+
+        const p: *c.pm_parser_t = @ptrCast(parser.parser);
+        const len = @intFromPtr(p.end) - @intFromPtr(p.start);
+
+        const origins = try allocator.create(source.OriginTable);
+        errdefer allocator.destroy(origins);
+        origins.* = .{};
+        errdefer origins.deinit(allocator);
+
         cc.* = Compiler{
-            .parser = @ptrCast(parser.parser),
+            .parser = p,
             .allocator = allocator,
+            .origins = origins,
+            .file = undefined,
         };
+        cc.file = try origins.sources.addFile(allocator, path, p.start[0..len]);
         return cc;
     }
 
     pub fn deinit(self: *Compiler, allocator: std.mem.Allocator) void {
+        // Only reached when `compile` never ran or failed; a successful compile
+        // hands the table to the root function.
+        if (self.origins_owned) {
+            self.origins.deinit(allocator);
+            allocator.destroy(self.origins);
+        }
         allocator.destroy(self);
+    }
+
+    fn originOf(cc: *Compiler, node: *const c.pm_node_t) !source.OriginId {
+        return try cc.originOfLocation(node.*.location);
+    }
+
+    fn originOfLocation(cc: *Compiler, loc: c.pm_location_t) !source.OriginId {
+        const base = @intFromPtr(cc.parser.start);
+        return try cc.origins.intern(cc.allocator, .{
+            .file = cc.file,
+            .start = @intCast(@intFromPtr(loc.start) - base),
+            .end = @intCast(@intFromPtr(loc.end) - base),
+        });
     }
 
     pub fn compile(cc: *Compiler, node: *prism.pm_scope_node_t) error{ EmptyInstructionSequence, NotImplementedError, OutOfMemory }!*function.Function {
         const scope = try compileScopeNode(cc, null, node);
-        return try scope.cfg(cc.allocator);
+        const root = try scope.cfg(cc.allocator);
+
+        // Hand the origin table over. Children already hold the same pointer
+        // (`Scope.cfg` copies it); the root is the one that frees it, after its
+        // children are gone.
+        root.owns_origins = true;
+        cc.origins_owned = false;
+        return root;
     }
 
     fn compileNode(cc: *Compiler, scope: *Scope, node: *const c.pm_node_t) error{ NotImplementedError, OutOfMemory }!*Insn {
         // std.debug.print("--> compiling type {s} {} op: {any}\n", .{c.pm_node_type_to_str(node.*.type), op});
+        const saved_origin = scope.current_origin;
+        defer scope.current_origin = saved_origin;
+        if (scope.origins != null) scope.current_origin = try cc.originOf(node);
+
         const opnd = switch (node.*.type) {
             c.PM_AND_NODE => try cc.compileAndNode(scope, @ptrCast(node)),
             c.PM_ARRAY_NODE => try cc.compileArrayNode(scope, @ptrCast(node)),
@@ -680,6 +735,9 @@ pub const Compiler = struct {
         const scope = try Scope.init(cc.allocator, cc.scope_ids, scope_name, parent, names);
         try scope.sealBlock(scope.currentBlock());
         cc.scope_ids += 1;
+
+        scope.origins = cc.origins;
+        scope.current_origin = try cc.originOf(ast_node);
 
         // Every scope gets a "self" as a parameter
         try scope.writeVariable("self", scope.currentBlock(), try scope.pushGetParam(0));
@@ -1463,7 +1521,7 @@ pub fn compileString(allocator: std.mem.Allocator, code: []const u8) !*function.
     defer parser.nodeDestroy(root);
 
     var scope_node = try prism.pmNewScopeNode(root);
-    const cc = try Compiler.init(allocator, parser);
+    const cc = try Compiler.init(allocator, parser, "(test)");
     defer cc.deinit(allocator);
     return try cc.compile(&scope_node);
 }
@@ -1474,4 +1532,126 @@ fn expectInstructionList(expected: []const ir.InstructionName, actual: ir.Instru
         try expectInstructionType(expected_insn, @as(*ir.InstructionListNode, @fieldParentPtr("node", insn.?)).data);
         insn = insn.?.next;
     }
+}
+
+const testing = std.testing;
+
+/// The first instruction of the given kind, in block order.
+fn findInsn(cfg: *function.Function, name: ir.InstructionName) ?*Insn {
+    for (cfg.blocks) |bb| {
+        var it = bb.instructionIter(.{});
+        while (it.next()) |insn| {
+            if (insn.alias == null and insn.data == name) return insn;
+        }
+    }
+    return null;
+}
+
+fn locationOf(cfg: *function.Function, name: ir.InstructionName) !source.Location {
+    const insn = findInsn(cfg, name) orelse return error.NoSuchInstruction;
+    const table = cfg.origins orelse return error.NoOriginTable;
+    return table.locate(insn.origin) orelse return error.NoOrigin;
+}
+
+test "an instruction carries the position of the expression it came from" {
+    // Both literals are live (`x` is read on line 2), so neither is swept before
+    // the origins can be checked.
+    const cfg = try compileString(testing.allocator, "x = 1\nx + 22\n");
+    defer cfg.deinit();
+
+    // Two literals on two lines: the columns are what catch an origin that
+    // resolved against the wrong file offset but happened to land on the right
+    // line.
+    const first = findInsn(cfg, .loadi).?;
+    const table = cfg.origins.?;
+    const loc = table.locate(first.origin).?;
+    try testing.expectEqualStrings("(test)", loc.path);
+    try testing.expectEqual(source.LineColumn{ .line = 1, .column = 4 }, loc.pos);
+    try testing.expectEqualStrings("1", table.snippet(first.origin));
+
+    // The second literal, on the next line: `22` starts at column 4 there too, so
+    // the line is what separates them.
+    const second = findInsn(cfg, .call).?.data.call.params.items[0];
+    try testing.expectEqual(source.LineColumn{ .line = 2, .column = 4 }, table.locate(second.origin).?.pos);
+    try testing.expectEqualStrings("22", table.snippet(second.origin));
+}
+
+test "a parent's origin is restored once its children are compiled" {
+    const cfg = try compileString(testing.allocator, "puts(1)");
+    defer cfg.deinit();
+
+    // The argument is compiled between setting the call's origin and pushing the
+    // call, so this is the case a set-without-restore gets wrong: the `call` would
+    // inherit the argument's position and a backtrace would point at `1`.
+    try testing.expectEqual(source.LineColumn{ .line = 1, .column = 5 }, (try locationOf(cfg, .loadi)).pos);
+    try testing.expectEqual(source.LineColumn{ .line = 1, .column = 0 }, (try locationOf(cfg, .call)).pos);
+}
+
+test "instructions sharing an expression share one interned origin" {
+    const cfg = try compileString(testing.allocator, "1 + 2 + 3\n");
+    defer cfg.deinit();
+
+    const table = cfg.origins.?;
+
+    // The point of the side table: an `OriginId` on an instruction stays 4 bytes
+    // because rows are per source range, not per instruction. A table that grew
+    // one row per instruction would still resolve correctly, so counting rows is
+    // the only thing that checks the interning.
+    var insns: usize = 0;
+    for (cfg.blocks) |bb| {
+        var it = bb.instructionIter(.{});
+        while (it.next()) |insn| {
+            if (insn.alias == null and !insn.origin.isNone()) insns += 1;
+        }
+    }
+    try testing.expect(insns > table.origins.items.len);
+}
+
+test "a method body resolves through the same table as its caller" {
+    const cfg = try compileString(testing.allocator,
+        \\def foo(a)
+        \\  a + 1
+        \\end
+        \\foo(2)
+    );
+    defer cfg.deinit();
+
+    // One table for the whole compile, so a child function's instructions resolve
+    // without the child carrying its own copy of the file.
+    try testing.expectEqual(1, cfg.children.len);
+    const body = cfg.children[0];
+    try testing.expectEqual(cfg.origins.?, body.origins.?);
+
+    // The body's `+`, on line 2.
+    try testing.expectEqual(source.LineColumn{ .line = 2, .column = 2 }, (try locationOf(body, .call)).pos);
+    // The call in the root, on line 4.
+    try testing.expectEqual(source.LineColumn{ .line = 4, .column = 0 }, (try locationOf(cfg, .call)).pos);
+}
+
+test "a function's prologue is attributed to its definition" {
+    const cfg = try compileString(testing.allocator,
+        \\def foo(a)
+        \\  a
+        \\end
+    );
+    defer cfg.deinit();
+
+    // Parameter binds are pushed before any node in the body is walked, so
+    // without a seed from the scope node they would be the only instructions in
+    // the function with no position at all.
+    const body = cfg.children[0];
+    try testing.expectEqual(source.LineColumn{ .line = 1, .column = 0 }, (try locationOf(body, .getparam)).pos);
+}
+
+test "printOrigins annotates each instruction with its position" {
+    const cfg = try compileString(testing.allocator, "x = 1\nputs x\n");
+    defer cfg.deinit();
+
+    var buf: [4096]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try @import("../printers/ascii.zig").printOrigins(cfg, &w);
+    const out = w.buffered();
+
+    try testing.expect(std.mem.indexOf(u8, out, "; (test):1:4") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "; (test):2:0") != null);
 }

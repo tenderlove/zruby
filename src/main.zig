@@ -91,6 +91,7 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterat
     const params = comptime clap.parseParamsComptime(
         \\-h, --help        Display this help and exit.
         \\--hir             Show the high-level IR (HIR).
+        \\--hir-origins     Show the HIR with each instruction's source position.
         \\--live-ranges     Show the HIR CFG with live-range columns.
         \\--regalloc <NUM>  Allocate NUM registers and show the assignments.
         \\--cfg <FORMAT>    Show the HIR CFG in the given format (iongraph or ascii).
@@ -133,7 +134,7 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterat
     var scope_node = try prism.pmNewScopeNode(root_node);
 
     // Compile the parse tree
-    const cc = try Compiler.init(gpa, parser);
+    const cc = try Compiler.init(gpa, parser, path);
     defer cc.deinit(gpa);
 
     const cfg = try cc.compile(&scope_node);
@@ -142,6 +143,7 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterat
     // Each flag is one view of the same compiled function; they are independent,
     // so passing several prints several. `emit` owns the writer plumbing.
     if (res.args.hir != 0) try emit(io, ascii_printer.print, .{cfg});
+    if (res.args.@"hir-origins" != 0) try emit(io, ascii_printer.printOrigins, .{cfg});
     if (res.args.@"live-ranges" != 0) try emit(io, live_ranges_printer.print, .{ cfg, gpa });
     if (res.args.regalloc) |num_regs| try emit(io, allocation_printer.print, .{ cfg, gpa, num_regs });
     if (res.args.lir != 0) try emit(io, vm_interp.dump, .{ gpa, cfg });

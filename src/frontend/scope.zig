@@ -7,6 +7,7 @@ const BasicBlock = @import("basic_block.zig").BasicBlock;
 const effect = @import("effect.zig");
 const TrackedHeap = effect.TrackedHeap;
 const memory_ssa = @import("memory_ssa.zig");
+const source = @import("../source.zig");
 pub const MemoryAccessKind = memory_ssa.MemoryAccessKind;
 pub const MemoryAccess = memory_ssa.MemoryAccess;
 const assert = @import("std").debug.assert;
@@ -58,6 +59,10 @@ pub const Scope = struct {
     parent: ?*Scope,
     allocator: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
+
+    origins: ?*source.OriginTable = null,
+
+    current_origin: source.OriginId = .none,
     children: std.ArrayList(*Function) = .empty,
     entry_block: *BasicBlock,
     current_block: *BasicBlock,
@@ -273,7 +278,12 @@ pub const Scope = struct {
 
     fn makeInsn(self: *Scope, insn: ir.Instruction) !*Insn {
         const node = try self.arena.allocator().create(ir.InstructionListNode);
-        node.* = .{ .node = .{}, .id = self.insn_id, .data = insn };
+        node.* = .{
+            .node = .{},
+            .id = self.insn_id,
+            .data = insn,
+            .origin = self.current_origin,
+        };
         self.insn_id += 1;
         return node;
     }
@@ -377,6 +387,8 @@ pub const Scope = struct {
             self.arity,
             mem_table_out,
         );
+
+        cfg_ptr.origins = self.origins;
 
         self.deinit();
         return cfg_ptr;
