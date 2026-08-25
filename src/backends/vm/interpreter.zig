@@ -1705,7 +1705,7 @@ pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, reg
 
     const compiled = try lir.compileWithRegs(mem, func, regs);
     const insns = compiled.insns;
-    defer mem.free(insns);
+    defer compiled.deinit(mem);
 
     var pools: Pools = .{ .mem = mem, .rt = rt, .children = func.children };
     defer pools.deinit();
@@ -2449,8 +2449,9 @@ test "one word per instruction, so a lir target is already a word index" {
     );
     defer cfg.deinit();
 
-    const insns = (try lir.compile(mem, cfg)).insns;
-    defer mem.free(insns);
+    const compiled = try lir.compile(mem, cfg);
+    defer compiled.deinit(mem);
+    const insns = compiled.insns;
 
     const scope = vm.rt.heap.scope();
     defer scope.release();
