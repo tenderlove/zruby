@@ -76,6 +76,12 @@ fn nativeWrap(comptime f: anytype) struct { func: NativeFn, arity: i32 } {
     return .{ .func = &W.call, .arity = @intCast(n) };
 }
 
+/// CRuby's `main_to_s`: `main`, and not `#<Object:0x...>`, is what the top-level
+/// `self` prints as. Backs both `to_s` and `inspect` on its singleton.
+fn mainToS(rt: *Runtime, _: Value) Error!Value {
+    return rt.newString("main");
+}
+
 pub const AllocFn = *const fn (*Runtime, Value) Error!Value;
 
 pub const Runtime = struct {
@@ -147,6 +153,13 @@ pub const Runtime = struct {
     /// the caller would be passing its own cref in anyway. A `Value` field, so the
     /// field walk in `forEachRoot` roots it with no list to update.
     top_cref: Value = Value.absent,
+
+    /// The object a top-level program runs as: Ruby's `main`. CRuby's `Init_top_self`
+    /// builds it as a plain `Object` instance whose singleton prints as "main", and
+    /// this is the same object — `VM.eval` hands it to the outermost frame as `self`.
+    ///
+    /// A `Value` field, so the walk in `forEachRoot` roots it.
+    top_self: Value = Value.absent,
 
     global_variables: Value = Value.absent,
 
@@ -265,6 +278,35 @@ pub const Runtime = struct {
         try self.defineStringConst("RUBY_VERSION", version.version);
         try self.defineStringConst("RUBY_PLATFORM", version.platform);
         try self.defineStringConst("RUBY_DESCRIPTION", version.description);
+
+        // Last, like CRuby's `Init_top_self`: it needs `Object` to have an allocator
+        // and a `Kernel` to inherit, so everything above has to be standing first.
+        try self.initTopSelf();
+    }
+
+    /// CRuby's `Init_top_self`: build `main`.
+    ///
+    /// It is deliberately unremarkable — a plain `Object` instance, allocated through
+    /// `Object`'s own allocator the way `Object.new` would, with two singleton methods
+    /// so it prints as "main" instead of `#<Object:0x...>`. Everything else that makes
+    /// top-level code behave the way it does lives elsewhere: `top_cref` is what puts
+    /// constants and `def`s on `Object`, not this object.
+    fn initTopSelf(self: *Runtime) !void {
+        const scope = self.heap.scope();
+        defer scope.release();
+
+        const alloc = self.allocFuncFor(self.cObject) orelse return error.NotImplemented;
+        // Assigned before anything else allocates, so the root walk keeps it alive
+        // across the metaclass and the two method cells below.
+        self.top_self = try alloc(self, self.cObject);
+
+        // Held because `defineMethod` allocates twice and can move it; `self.top_self`
+        // is a root and would be updated, but the metaclass is only this local.
+        const meta = scope.holdRef(try self.singletonClassOf(self.top_self));
+        try self.defineMethod(meta.get(), "to_s", mainToS);
+        // CRuby aliases `inspect` to `to_s` here. With no alias mechanism yet, both
+        // names on one function is the same thing observably.
+        try self.defineMethod(meta.get(), "inspect", mainToS);
     }
 
     fn defineStringConst(self: *Runtime, name: []const u8, bytes: []const u8) !void {
@@ -983,6 +1025,7 @@ pub const Runtime = struct {
         if (recv.isModule()) {
             return self.raisef(e, "undefined method '{s}' for module {s}", .{ name, recv.cast(RClass).class2name() });
         }
+        if (recv == self.top_self) return self.raisef(e, "undefined method '{s}' for main", .{name});
         return self.raisef(e, "undefined method '{s}' for an instance of {s}", .{ name, self.nameOfClassOf(recv) });
     }
 
@@ -1018,9 +1061,16 @@ pub const Runtime = struct {
         );
     }
 
+    /// Use this for anything user facing that wants to look at the class
+    pub fn realClassOf(self: *const Runtime, v: Value) Value {
+        var cls = self.classOf(v);
+        while (cls.isHeapObject() and cls.isFakeClass()) cls = cls.cast(RClass).super;
+        return cls;
+    }
+
     /// The name of `v`'s class, for a message that has to say what something is.
     pub fn nameOfClassOf(self: *const Runtime, v: Value) []const u8 {
-        return self.classOf(v).cast(RClass).class2name();
+        return self.realClassOf(v).cast(RClass).class2name();
     }
 
     pub fn dupString(self: *Runtime, src: Value) !Value {
@@ -1709,6 +1759,35 @@ test "an allocator is looked up through the ancestry, not copied at class creati
     // And the walk stops at the nearest ancestor that answers, so undefining on
     // `Object` did not disturb `BasicObject` below it.
     try testing.expect(rt.allocFuncFor(rt.cBasicObject) != null);
+}
+
+test "the class an object reports skips the singleton and iclass links" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    const obj = try rt.dispatch(try rt.intern("allocate"), rt.cObject, &.{});
+    try testing.expectEqual(rt.cObject, rt.realClassOf(obj));
+
+    // Giving it a singleton changes where lookup starts but not what it *is* — the bug
+    // this fixes made `Object.new.tap { |o| def o.f; end }.class` an anonymous class,
+    // whose `name` is nil, so printing it raised.
+    const meta = try rt.singletonClassOf(obj);
+    try testing.expectEqual(meta, rt.classOf(obj));
+    try testing.expectEqual(rt.cObject, rt.realClassOf(obj));
+
+    // A class reports `Class` for the same reason: every step up from its metaclass is
+    // another metaclass until the chain bottoms out at a real one.
+    const foo = try rt.defineClass("Foo", rt.cObject);
+    try testing.expectEqual(rt.cClass, rt.realClassOf(foo));
+
+    // A module included into the *singleton* — what `obj.extend(M)` will compile to —
+    // puts an iclass between the singleton and the real class, and it is no more of an
+    // answer than the singleton was. Done by hand because `extend` does not exist yet.
+    const m = try rt.defineModule("Mixin");
+    try rt.includeModule(rt.classOf(obj), m);
+    try testing.expect(rt.classOf(obj).cast(RClass).super.isIClass());
+    try testing.expectEqual(rt.cObject, rt.realClassOf(obj));
 }
 
 test "a class that defines its own allocator overrides the inherited one" {

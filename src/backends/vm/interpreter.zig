@@ -72,6 +72,7 @@ const Value = @import("../../value.zig").Value;
 const function_mod = @import("../../frontend/function.zig");
 const Function = function_mod.Function;
 const RString = @import("../../string.zig").RString;
+const RClass = @import("../../class.zig").RClass;
 const RHash = @import("../../hash.zig").RHash;
 const RArray = @import("../../array.zig").RArray;
 const RException = @import("../../exception.zig").RException;
@@ -251,7 +252,7 @@ pub const VM = struct {
 
         if (entry_sp + frame_header_len > self.stack.len) return self.overflow();
 
-        if (entry_fp == null) self.regs[lir.arg(0)] = .qnil;
+        if (entry_fp == null) self.regs[lir.arg(0)] = self.rt.top_self;
 
         // Allocate a top method to fill in the stack.  CREF lookups will use this
         const top_method = try RMethod.initISeq(&self.rt.heap, iseq_val, self.rt.top_cref, -1, .private);
@@ -3468,7 +3469,8 @@ test "a frame entered over a used stack region exposes none of the previous fram
 test "eval reports a method it cannot dispatch" {
     const mem = testing.allocator;
 
-    try expectRaise(mem, "no_such_method 1", "eNoMethodError", "undefined method 'no_such_method' for nil");
+    // `main` is the receiver, since a bare call at the top level is a call on `self`.
+    try expectRaise(mem, "no_such_method 1", "eNoMethodError", "undefined method 'no_such_method' for main");
     // A defined operator on operands it does not accept. Via a local because the
     // compiler cannot pass a literal `nil` or `true` as an argument yet.
     try expectRaise(mem,
@@ -4089,9 +4091,59 @@ test "a setiv on a receiver without field storage raises out of the interpreter"
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
 
-    // Top-level `self` is nil here, and nil has nowhere to put an ivar. The
-    // interpreter has to surface that rather than storing into the void.
-    try testing.expectError(error.NotImplemented, evalInVM(vm, mem, "@a = 1"));
+    // A fixnum is a bit pattern with nowhere to put an ivar, so the interpreter has to
+    // surface that rather than storing into the void. Reached through a method on
+    // `Integer` because top-level `self` is `main`, which does have storage.
+    try testing.expectError(error.NotImplemented, evalInVM(vm, mem,
+        \\class Integer
+        \\  def stash; @a = 1; end
+        \\end
+        \\5.stash
+    ));
+}
+
+test "top-level self is main, a plain Object that prints as main" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // CRuby's `Init_top_self`: an `Object` instance, not a distinguished kind of value,
+    // so everything `Object` answers it answers too.
+    try testing.expectEqual(vm.rt.top_self, try evalInVM(vm, mem, "self"));
+    try testing.expectEqual(vm.rt.cObject, vm.rt.realClassOf(vm.rt.top_self));
+    try testing.expectEqual(object.Layout.object, vm.rt.top_self.header().bits.layout);
+
+    // The singleton is the whole of what makes it special, and it is only there to
+    // supply these two names.
+    try testing.expectEqualStrings("main", (try evalInVM(vm, mem, "self.to_s")).cast(RString).slice());
+    try testing.expectEqualStrings("main", (try evalInVM(vm, mem, "self.inspect")).cast(RString).slice());
+}
+
+test "main carries a singleton class, but reports Object as its class" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // `classOf` is where method lookup starts, so it must see the singleton holding
+    // `to_s`; `Object#class` must not. The two answers differing is the point.
+    const meta = vm.rt.classOf(vm.rt.top_self);
+    try testing.expect(meta != vm.rt.cObject);
+    try testing.expectEqual(vm.rt.top_self, meta.cast(RClass).attached);
+    try testing.expectEqual(vm.rt.cObject, try evalInVM(vm, mem, "self.class"));
+    try testing.expectEqual(Value.qtrue, try evalInVM(vm, mem, "self.is_a?(Object)"));
+}
+
+test "a top-level ivar lands on main rather than nowhere" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // With `self` nil there was nothing to store into and `@x` read back nil forever.
+    // `main` has field storage like any other object, so the top level does too.
+    try testing.expectEqual(Value.fromInt(7), try evalInVM(vm, mem,
+        \\@x = 7
+        \\@x
+    ));
 }
 
 test "Object.new makes an instance of the class it was sent to" {

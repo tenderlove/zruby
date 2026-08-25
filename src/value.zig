@@ -148,6 +148,22 @@ pub const Value = enum(u64) {
         return self.isHeapObject() and self.header().bits.layout == .object;
     }
 
+    pub inline fn isNil(self: Value) bool {
+        return self == Value.qnil;
+    }
+
+    pub inline fn isTrue(self: Value) bool {
+        return self == Value.qtrue;
+    }
+
+    pub inline fn isFalse(self: Value) bool {
+        return self == Value.qfalse;
+    }
+
+    pub inline fn isFakeClass(self: Value) bool {
+        return self.isIClass() or self.cast(RClass).attached != Value.absent;
+    }
+
     /// Recover the object header from any heap `Value`.
     pub inline fn header(self: Value) *ObjectHeader {
         std.debug.assert(self.isHeapObject());

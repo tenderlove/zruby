@@ -1478,9 +1478,9 @@ test "a failure the VM used to report as a Zig error is a rescuable exception" {
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
 
-    // Top-level `self` is `nil` here where CRuby's is `main`, so the receiver reads as
-    // `nil` rather than `an instance of Object`.
-    try testing.expectEqualStrings("undefined method 'nope' for nil", try rescuedMessage(vm,
+    // Top-level `self` is `main`, and CRuby names an object that has a singleton by
+    // itself rather than by its class — so not "an instance of Object".
+    try testing.expectEqualStrings("undefined method 'nope' for main", try rescuedMessage(vm,
         \\begin
         \\  nope
         \\rescue NoMethodError => e
@@ -1525,7 +1525,7 @@ test "a failure the VM used to report as a Zig error is a rescuable exception" {
     ));
 
     // NoMethodError is a NameError, so the wider clause claims it too.
-    try testing.expectEqualStrings("undefined method 'gone' for nil", try rescuedMessage(vm,
+    try testing.expectEqualStrings("undefined method 'gone' for main", try rescuedMessage(vm,
         \\begin
         \\  gone
         \\rescue NameError => e

@@ -185,7 +185,7 @@ pub const RObject = struct {
 
     /// `Object#class`: the receiver's class. Universal, so it is defined on `Object`.
     fn objClass(rt: *Runtime, recv: Value) Error!Value {
-        return rt.classOf(recv);
+        return rt.realClassOf(recv);
     }
 
     /// `Object#is_a?`, and `#kind_of?`
