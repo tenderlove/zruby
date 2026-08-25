@@ -181,17 +181,17 @@ test "an ISeq's three inline regions size independently" {
     defer heap.deinit();
 
     const words = [_]u64{ 0, 0, 0, 0 };
-    const syms = [_]SymbolId{ @enumFromInt(1), @enumFromInt(2), @enumFromInt(3) };
+    const syms = [_]SymbolId{ @fromBackingInt(@intCast(1)), @fromBackingInt(@intCast(2)), @fromBackingInt(@intCast(3)) };
     const rows = [_]CatchEntry{
         .{ .start_pc = 1, .end_pc = 2, .handler_pc = 3 },
         .{ .start_pc = 0, .end_pc = 4, .handler_pc = 5 },
     };
     const none = Value.absent;
 
-    const small = try RISeq.init(&heap, @enumFromInt(0), words[0..1], none, none, none, syms[0..1], &.{}, none);
-    const more_words = try RISeq.init(&heap, @enumFromInt(0), words[0..4], none, none, none, syms[0..1], &.{}, none);
-    const more_syms = try RISeq.init(&heap, @enumFromInt(0), words[0..1], none, none, none, syms[0..3], &.{}, none);
-    const with_rows = try RISeq.init(&heap, @enumFromInt(0), words[0..1], none, none, none, syms[0..1], rows[0..2], none);
+    const small = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, none, syms[0..1], &.{}, none);
+    const more_words = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..4], none, none, none, syms[0..1], &.{}, none);
+    const more_syms = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, none, syms[0..3], &.{}, none);
+    const with_rows = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, none, syms[0..1], rows[0..2], none);
 
     // Every region has to be in `cellSize`, and each has to be multiplied by its own
     // element width. Growing one at a time is what distinguishes that from a formula
@@ -228,7 +228,7 @@ test "an ISeq's three inline regions size independently" {
 }
 
 test "a CallInfo round-trips through its packed immediate Value" {
-    const ci: CallInfo = .{ .name = @enumFromInt(1234), .argc = 3, .flags = .{ .self_call = true } };
+    const ci: CallInfo = .{ .name = @fromBackingInt(@intCast(1234)), .argc = 3, .flags = .{ .self_call = true } };
     const v = ci.toValue();
     // An immediate, so the collector skips it and it costs no cell.
     try testing.expect(!v.isHeapObject());

@@ -997,7 +997,7 @@ pub const VM = struct {
         self.stack[frame_at + frame_block] = .qnil;
 
         self.pending_call_info = (CallInfo{
-            .name = @enumFromInt(0),
+            .name = @fromBackingInt(@intCast(0)),
             .argc = @intCast(args.len + 1),
             .flags = .{},
         }).toValue();
@@ -1329,7 +1329,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
 /// a labeled switch is that each prong ends in its *own* dispatch, and a real call here
 /// would put them all back behind one return address.
 inline fn opOf(word: u64) Op {
-    return @enumFromInt(@as(u8, @truncate(word)));
+    return @fromBackingInt(@intCast(@as(u8, @truncate(word))));
 }
 
 /// The pools an instruction's operands index into, plus the narrowing checks.
@@ -2180,7 +2180,7 @@ test "every opcode round-trips its own fields" {
         // so a layout that put `op` anywhere else would decode every word as
         // whatever its first operand happens to be.
         try testing.expectEqual(
-            @as(u64, @intFromEnum(@as(Op, c.want))),
+            @as(u64, @backingInt(@as(Op, c.want))),
             word & 0xff,
         );
     }
@@ -2209,7 +2209,7 @@ test "the widest layout occupies the bits it claims to" {
         .brif = .{ .cond = 3, .truthy = 11, .falsy = 22 },
     });
     try testing.expectEqual(want, word);
-    try testing.expectEqual(29, @intFromEnum(Op.brif));
+    try testing.expectEqual(29, @backingInt(Op.brif));
 }
 
 test "define_method encodes a child index and a pooled name" {
@@ -2430,7 +2430,7 @@ test "decode rejects a word that is not an instruction" {
     // And the last valid opcode is valid, so the boundary above is the right one.
     // Keyed off the generated enum rather than a hardcoded name so adding an opcode
     // moves the boundary without touching this.
-    try testing.expectEqual(@as(Op, @enumFromInt(op_count - 1)), @as(Op, try decode(op_count - 1)));
+    try testing.expectEqual(@as(Op, @fromBackingInt(@intCast(op_count - 1))), @as(Op, try decode(op_count - 1)));
 }
 
 test "one word per instruction, so a lir target is already a word index" {

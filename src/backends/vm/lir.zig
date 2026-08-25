@@ -519,13 +519,7 @@ const LirAssembler = struct {
     save_sets: regalloc.SaveSets,
 
     pub fn init(layout: Layout, frame: Frame, arena: std.mem.Allocator, stubs: []const Stub, save_sets: regalloc.SaveSets) LirAssembler {
-        return .{
-            .layout = layout,
-            .frame = frame,
-            .arena = arena,
-            .stubs = stubs,
-            .save_sets = save_sets
-        };
+        return .{ .layout = layout, .frame = frame, .arena = arena, .stubs = stubs, .save_sets = save_sets };
     }
 
     pub fn deinit(self: *LirAssembler, mem: std.mem.Allocator) void {
@@ -892,7 +886,7 @@ const LirAssembler = struct {
                     try out.appendReload(mem, .{ .load_incoming = .{ .dst = reload_a, .back = back } });
                     try out.appendSpill(mem, .{ .store = .{ .slot = d, .src = reload_a } });
                 },
-                },
+            },
             // A parallel copy never targets an incoming slot: overflow parameters are
             // read-only sources, never destinations.
             .incoming => unreachable,
@@ -1796,12 +1790,7 @@ const Checker = struct {
         return w.buffered();
     }
 
-    fn step(self: *const Checker,
-        mem: std.mem.Allocator,
-        pc: u32,
-        state: []Sym,
-        stack: *std.ArrayList(Sym)
-    ) !void {
+    fn step(self: *const Checker, mem: std.mem.Allocator, pc: u32, state: []Sym, stack: *std.ArrayList(Sym)) !void {
         const insn = self.insns[pc];
         const regs = regsOf(state);
         const slots = slotsOf(state);

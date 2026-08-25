@@ -99,7 +99,7 @@ pub const RString = struct {
         const words = try mem.allocCell(RString.cellSize(bytes.len));
         const obj: *RString = @ptrCast(words.ptr);
         obj.* = .{
-            .header = .{ .bits = .{ .layout = .string, .payload = .{ .string = .{ .encoding = @intFromEnum(encoding.Index.utf_8) } } }, .class = cls.get() },
+            .header = .{ .bits = .{ .layout = .string, .payload = .{ .string = .{ .encoding = @backingInt(encoding.Index.utf_8) } } }, .class = cls.get() },
             .len = bytes.len,
             .capa = bytes.len,
         };
@@ -117,7 +117,7 @@ pub const RString = struct {
         const words = try mem.allocCell(RString.cellSize(size));
         const obj: *RString = @ptrCast(words.ptr);
         obj.* = .{
-            .header = .{ .bits = .{ .layout = .string, .payload = .{ .string = .{ .encoding = @intFromEnum(encoding.Index.utf_8) } } }, .class = cls.get() },
+            .header = .{ .bits = .{ .layout = .string, .payload = .{ .string = .{ .encoding = @backingInt(encoding.Index.utf_8) } } }, .class = cls.get() },
             .len = 0,
             .capa = size,
         };
@@ -141,7 +141,7 @@ pub const RString = struct {
         const words = try mem.allocCell(RString.cellSize(len));
         const obj: *RString = @ptrCast(words.ptr);
         obj.* = .{
-            .header = .{ .bits = .{ .layout = .string, .payload = .{ .string = .{ .encoding = @intFromEnum(enc) } } }, .class = cls.get() },
+            .header = .{ .bits = .{ .layout = .string, .payload = .{ .string = .{ .encoding = @backingInt(enc) } } }, .class = cls.get() },
             .len = len,
             .capa = len,
         };
