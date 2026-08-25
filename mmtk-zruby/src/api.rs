@@ -11,9 +11,9 @@ use mmtk::util::{Address, ObjectReference};
 use mmtk::AllocationSemantics;
 use mmtk::MMTKBuilder;
 
-use crate::{global_mutator, mmtk_instance, PrizmSlot, PrizmVM, MUTATOR, SINGLETON};
+use crate::{global_mutator, mmtk_instance, ZRubySlot, ZRubyVM, MUTATOR, SINGLETON};
 
-/// The dummy TLS for prizm's single mutator. prizm does not use MMTk's TLS to
+/// The dummy TLS for ZRuby's single mutator. ZRuby does not use MMTk's TLS to
 /// find roots (the Zig side registers the live frame globally), so an
 /// uninitialized opaque pointer is sufficient.
 fn mutator_tls() -> VMMutatorThread {
@@ -25,12 +25,12 @@ fn mutator_tls() -> VMMutatorThread {
 /// responsibility (the Zig side guards this with a once-flag); calling twice
 /// panics via `SINGLETON`.
 #[no_mangle]
-pub extern "C" fn mmtk_prizm_init(heap_size: usize) {
+pub extern "C" fn mmtk_zruby_init(heap_size: usize) {
     let mut builder = MMTKBuilder::new();
     // StickyImmix: generational, moving, and — the reason it replaced GenCopy —
     // **pinnable**.
     //
-    //   * Generational, so `mmtk_prizm_write_barrier` stays load-bearing. A nursery
+    //   * Generational, so `mmtk_zruby_write_barrier` stays load-bearing. A nursery
     //     collection traces only the nursery, so an old->young reference is
     //     reachable *only* through the remembered set the barrier feeds. Nothing
     //     weaker can tell a correct barrier from a no-op.
@@ -58,7 +58,7 @@ pub extern "C" fn mmtk_prizm_init(heap_size: usize) {
     // max: 1.0 }` of the heap) — measured, not assumed: pinning it to a small absolute
     // `Bounded:1MiB,4MiB` moves the suite's runtime by under 3%.
     // One GC worker thread keeps the stop-the-world handshake single-threaded
-    // and easy to reason about; prizm has one mutator, so more buys nothing yet.
+    // and easy to reason about; ZRuby has one mutator, so more buys nothing yet.
     assert!(
         builder.set_option("threads", "1"),
         "failed to set threads=1"
@@ -68,7 +68,7 @@ pub extern "C" fn mmtk_prizm_init(heap_size: usize) {
         .gc_trigger
         .set(GCTriggerSelector::FixedHeapSize(heap_size));
 
-    let mmtk = memory_manager::mmtk_init::<PrizmVM>(&builder);
+    let mmtk = memory_manager::mmtk_init::<ZRubyVM>(&builder);
     SINGLETON
         .set(mmtk)
         .unwrap_or_else(|_| panic!("MMTk already initialized"));
@@ -86,12 +86,12 @@ pub extern "C" fn mmtk_prizm_init(heap_size: usize) {
 /// writes the header and payload into the returned cell. MMTk's alloc slow path
 /// may trigger a GC here (blocking until it completes) before returning.
 #[no_mangle]
-pub extern "C" fn mmtk_prizm_alloc(size: usize, align: usize) -> *mut u8 {
+pub extern "C" fn mmtk_zruby_alloc(size: usize, align: usize) -> *mut u8 {
     let mutator = global_mutator();
-    let addr = memory_manager::alloc::<PrizmVM>(mutator, size, align, 0, AllocationSemantics::Default);
+    let addr = memory_manager::alloc::<ZRubyVM>(mutator, size, align, 0, AllocationSemantics::Default);
     // Nominate the start as the object reference and record allocation metadata.
     let object = unsafe { ObjectReference::from_raw_address_unchecked(addr) };
-    memory_manager::post_alloc::<PrizmVM>(mutator, object, size, AllocationSemantics::Default);
+    memory_manager::post_alloc::<ZRubyVM>(mutator, object, size, AllocationSemantics::Default);
     addr.to_mut_ptr::<u8>()
 }
 
@@ -108,26 +108,26 @@ pub extern "C" fn mmtk_prizm_alloc(size: usize, align: usize) -> *mut u8 {
 /// this on every reference store (including nursery-to-nursery ones, which need no
 /// remembering) costs little and keeps the Zig side free of plan-specific knowledge.
 ///
-/// `target` is `0` for a non-reference: prizm's `Value` is a tagged word, and the Zig
+/// `target` is `0` for a non-reference: ZRuby's `Value` is a tagged word, and the Zig
 /// side passes 0 for anything `isHeapObject()` rejects — an integer, `nil`, `true`.
 /// MMTk wants `None` for those.
 #[no_mangle]
-pub extern "C" fn mmtk_prizm_write_barrier(src: usize, slot: usize, target: usize) {
+pub extern "C" fn mmtk_zruby_write_barrier(src: usize, slot: usize, target: usize) {
     let mutator = global_mutator();
     let src = unsafe { ObjectReference::from_raw_address_unchecked(Address::from_usize(src)) };
-    let slot = PrizmSlot::from_address(unsafe { Address::from_usize(slot) });
+    let slot = ZRubySlot::from_address(unsafe { Address::from_usize(slot) });
     let target = (target != 0).then(|| unsafe {
         ObjectReference::from_raw_address_unchecked(Address::from_usize(target))
     });
-    memory_manager::object_reference_write_post::<PrizmVM>(mutator, src, slot, target);
+    memory_manager::object_reference_write_post::<ZRubyVM>(mutator, src, slot, target);
 }
 
-/// Force a full collection now, blocking until it finishes. Nothing in prizm
+/// Force a full collection now, blocking until it finishes. Nothing in ZRuby
 /// calls this yet — MMTk collects on its own in the alloc slow path. This is the
 /// hook a `GC.start` / `GC.stress` would land on.
 #[no_mangle]
-pub extern "C" fn mmtk_prizm_gc() {
-    memory_manager::handle_user_collection_request::<PrizmVM>(mmtk_instance(), mutator_tls());
+pub extern "C" fn mmtk_zruby_gc() {
+    memory_manager::handle_user_collection_request::<ZRubyVM>(mmtk_instance(), mutator_tls());
 }
 
 /// Add `object` to MMTk's finalizer table.
@@ -139,11 +139,11 @@ pub extern "C" fn mmtk_prizm_gc() {
 /// else keeps the object alive. `resume_mutators` drains that queue.
 ///
 /// `ObjectReference` is `FinalizableType` here (the stock `Finalizable` impl for
-/// it), so no wrapper type is needed: prizm's finalizer is a property of the
+/// it), so no wrapper type is needed: ZRuby's finalizer is a property of the
 /// object's layout, not of the registration.
 #[no_mangle]
-pub extern "C" fn mmtk_prizm_register_finalizer(object: usize) {
-    memory_manager::add_finalizer::<PrizmVM>(mmtk_instance(), object_ref(object));
+pub extern "C" fn mmtk_zruby_register_finalizer(object: usize) {
+    memory_manager::add_finalizer::<ZRubyVM>(mmtk_instance(), object_ref(object));
 }
 
 /// Pin `object`: the collector may reclaim it, but must not relocate it while the
@@ -156,23 +156,23 @@ pub extern "C" fn mmtk_prizm_register_finalizer(object: usize) {
 /// MMTk's own semantics are a bit, and a count here would be a second, divergent
 /// model of the same state.
 #[no_mangle]
-pub extern "C" fn mmtk_prizm_pin_object(object: usize) -> bool {
+pub extern "C" fn mmtk_zruby_pin_object(object: usize) -> bool {
     memory_manager::pin_object(object_ref(object))
 }
 
 /// Release a pin. Returns true when this call is what unpinned it.
 #[no_mangle]
-pub extern "C" fn mmtk_prizm_unpin_object(object: usize) -> bool {
+pub extern "C" fn mmtk_zruby_unpin_object(object: usize) -> bool {
     memory_manager::unpin_object(object_ref(object))
 }
 
 /// Whether `object` is currently pinned.
 #[no_mangle]
-pub extern "C" fn mmtk_prizm_is_pinned(object: usize) -> bool {
+pub extern "C" fn mmtk_zruby_is_pinned(object: usize) -> bool {
     memory_manager::is_pinned(object_ref(object))
 }
 
-/// Reconstitute the `ObjectReference` for a verbatim prizm heap address. Unchecked
+/// Reconstitute the `ObjectReference` for a verbatim ZRuby heap address. Unchecked
 /// because the Zig side filters: every address reaching this file came from a
 /// `Value` that passed `isHeapObject`.
 fn object_ref(object: usize) -> ObjectReference {
@@ -182,6 +182,6 @@ fn object_ref(object: usize) -> ObjectReference {
 /// Bytes currently in use by live objects (page-granular). Lets tests observe
 /// that a collection reclaimed unreachable objects.
 #[no_mangle]
-pub extern "C" fn mmtk_prizm_used_bytes() -> usize {
+pub extern "C" fn mmtk_zruby_used_bytes() -> usize {
     memory_manager::used_bytes(mmtk_instance())
 }

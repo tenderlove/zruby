@@ -177,12 +177,12 @@ test "a handle keeps an otherwise-unreachable object alive across alloc-time GCs
         _ = try RString.init(&heap, filler, Value.absent);
     }
 
-    // Survived only because `prizm_scan_roots` walks the handle stack. Remove that
+    // Survived only because `zruby_scan_roots` walks the handle stack. Remove that
     // (or the `holdRef`) and `pinned` is never copied out of from-space.
     //
     // Read through `held`, not `pinned`. That is not incidental — under SemiSpace
     // it is the second half of what the handle contract has to deliver.
-    // `prizm_scan_roots` hands MMTk the *address* of the handle's slot, so a
+    // `zruby_scan_roots` hands MMTk the *address* of the handle's slot, so a
     // copying plan both keeps the object alive and repoints the handle at where it
     // moved to. The `pinned` local beside it is the control: same value at the
     // start, dangling now, and nothing in the system could have fixed it.

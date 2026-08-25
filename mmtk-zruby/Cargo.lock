@@ -644,7 +644,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "mmtk_prizm"
+name = "mmtk_zruby"
 version = "0.1.0"
 dependencies = [
  "atomic",

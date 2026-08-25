@@ -37,7 +37,7 @@ pub const Gc = struct {
     /// fixed heap fills — parking this mutator and tracing from the registered
     /// roots. `mmtk.alloc` guarantees the 8-byte alignment `u64` requires.
     /// `heap` is unused here: MMTk's collector runs on a worker thread and pulls
-    /// the handle stack across the C ABI (`gc_roots.prizm_scan_roots`), so it
+    /// the handle stack across the C ABI (`gc_roots.zruby_scan_roots`), so it
     /// never needs one handed in. The parameter is the Zig collector's, which
     /// collects synchronously on this path and does. See `Heap.allocCell`.
     pub fn alloc(_: *Gc, _: *Heap, size: usize) ![]u64 {
@@ -136,7 +136,7 @@ pub const Gc = struct {
 };
 
 /// MMTk root registration. The collector runs on a GC worker thread and asks the
-/// mutator for its roots via the `prizm_scan_roots` export in `gc_roots.zig`,
+/// mutator for its roots via the `zruby_scan_roots` export in `gc_roots.zig`,
 /// which calls the `RootWalker` registered here. We keep the active root source
 /// in a module global and walk it — the mutator's whole precise root set today.
 /// Referenced only under `-Dgc=mmtk` (comptime-pruned otherwise, so neither this

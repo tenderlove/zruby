@@ -1,37 +1,37 @@
-//! MMTk binding for the `prizm` Ruby interpreter — Milestone 4 (GenCopy).
+//! MMTk binding for the ZRuby interpreter — Milestone 4 (GenCopy).
 //!
-//! This crate implements MMTk's `VMBinding` for prizm's object model and exposes
-//! a small C ABI (`mmtk_prizm_*`, see `api.rs`) that the Zig side calls. The plan
+//! This crate implements MMTk's `VMBinding` for ZRuby's object model and exposes
+//! a small C ABI (`mmtk_zruby_*`, see `api.rs`) that the Zig side calls. The plan
 //! is `GenCopy`: MMTk bump-allocates into a nursery, and collects at
 //! stop-the-world pauses it decides on itself, in the allocation slow path,
 //! **copying every survivor** — nursery survivors into a SemiSpace mature region,
-//! and that region into its other half when a full-heap collection is needed. prizm
+//! and that region into its other half when a full-heap collection is needed. ZRuby
 //! has no safepoint of its own; the mutator learns about a collection only by being
 //! parked in `block_for_gc`.
 //!
 //! Moving is one point of the choice. Every hook on both sides of the ABI deals
 //! in slot *addresses* rather than values, so that a copying plan can write
 //! through them — and a non-moving plan cannot tell a binding that gets this
-//! right from one that hands back copies. prizm's in-Zig collector has a
+//! right from one that hands back copies. ZRuby's in-Zig collector has a
 //! relocate-everything mode (`-Dgc-compact`) for the same reason.
 //!
 //! Generational is the other. Most collections trace only the nursery, so a reference
 //! from a promoted object into a young one survives only if the write barrier
-//! (`mmtk_prizm_write_barrier`) recorded it. That makes prizm's `Heap.writeRef` seam
+//! (`mmtk_zruby_write_barrier`) recorded it. That makes ZRuby's `Heap.writeRef` seam
 //! load-bearing where every previous plan left it decorative — and it is why the Zig
 //! collector grew `-Dgc-verify-barriers`, which asserts that every live reference edge
 //! went through that seam. The two collectors divide the labour: MMTk consumes the
 //! barriers, the Zig collector proves they are complete.
 //!
 //! The tracing hooks call *back* into Zig through three C functions the Zig side
-//! exports (`prizm_scan_roots`, `prizm_scan_object`, `prizm_object_size`) — the
+//! exports (`zruby_scan_roots`, `zruby_scan_object`, `zruby_object_size`) — the
 //! same VM contract the in-Zig collector uses (`VM.forEachRoot`,
 //! `forEachReference`, `sizeOf`). MMTk's generic `SlotVisitor`/`RootsWorkFactory`
 //! are bridged across the C ABI with monomorphized trampolines (`scanning.rs`).
 //!
-//! Object-model fit: prizm stores heap references *verbatim* (8-byte aligned, low
+//! Object-model fit: ZRuby stores heap references *verbatim* (8-byte aligned, low
 //! bits clear) and keeps its GC mark/forwarding bits in MMTk side metadata, so the
-//! stock `SimpleSlot` and a side-metadata `ObjectModel` map onto prizm directly.
+//! stock `SimpleSlot` and a side-metadata `ObjectModel` map onto ZRuby directly.
 
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -48,23 +48,23 @@ pub mod object_model;
 pub mod reference_glue;
 pub mod scanning;
 
-/// prizm heap references carry no tag bits, so MMTk's stock slot — which loads
+/// ZRuby heap references carry no tag bits, so MMTk's stock slot — which loads
 /// and stores the word verbatim — is exactly right. We only ever hand MMTk slots
 /// that already hold a heap object, so `load`'s null check is the only guard
 /// needed.
-pub type PrizmSlot = mmtk::vm::slot::SimpleSlot;
+pub type ZRubySlot = mmtk::vm::slot::SimpleSlot;
 
 #[derive(Default)]
-pub struct PrizmVM;
+pub struct ZRubyVM;
 
 // Documentation: https://docs.mmtk.io/api/mmtk/vm/trait.VMBinding.html
-impl VMBinding for PrizmVM {
+impl VMBinding for ZRubyVM {
     type VMObjectModel = object_model::VMObjectModel;
     type VMScanning = scanning::VMScanning;
     type VMCollection = collection::VMCollection;
     type VMActivePlan = active_plan::VMActivePlan;
     type VMReferenceGlue = reference_glue::VMReferenceGlue;
-    type VMSlot = PrizmSlot;
+    type VMSlot = ZRubySlot;
     type VMMemorySlice = mmtk::vm::slot::UnimplementedMemorySlice;
 
     /// Allowed maximum alignment in bytes.
@@ -72,21 +72,21 @@ impl VMBinding for PrizmVM {
 }
 
 /// The single MMTk instance. MMTk assumes exactly one instance per process; the
-/// Zig side guards `mmtk_prizm_init` so this is set once.
-pub(crate) static SINGLETON: OnceLock<Box<MMTK<PrizmVM>>> = OnceLock::new();
+/// Zig side guards `mmtk_zruby_init` so this is set once.
+pub(crate) static SINGLETON: OnceLock<Box<MMTK<ZRubyVM>>> = OnceLock::new();
 
-/// The single bound mutator. prizm is single-threaded today, so one global
+/// The single bound mutator. ZRuby is single-threaded today, so one global
 /// mutator suffices; `alloc` borrows it mutably (safe under that assumption).
-pub(crate) static MUTATOR: AtomicPtr<Mutator<PrizmVM>> = AtomicPtr::new(std::ptr::null_mut());
+pub(crate) static MUTATOR: AtomicPtr<Mutator<ZRubyVM>> = AtomicPtr::new(std::ptr::null_mut());
 
-pub(crate) fn mmtk_instance() -> &'static MMTK<PrizmVM> {
+pub(crate) fn mmtk_instance() -> &'static MMTK<ZRubyVM> {
     SINGLETON.get().expect("MMTk not initialized")
 }
 
-/// Borrow the single global mutator mutably. Sound under prizm's single-mutator
+/// Borrow the single global mutator mutably. Sound under ZRuby's single-mutator
 /// model: the mutator thread is parked in `block_for_gc` whenever a GC worker
 /// touches it, so there is never concurrent access.
-pub(crate) fn global_mutator() -> &'static mut Mutator<PrizmVM> {
+pub(crate) fn global_mutator() -> &'static mut Mutator<ZRubyVM> {
     let ptr = MUTATOR.load(std::sync::atomic::Ordering::SeqCst);
     assert!(!ptr.is_null(), "mutator not bound");
     unsafe { &mut *ptr }
@@ -98,7 +98,7 @@ thread_local! {
     /// Set once, for the lifetime of a GC worker thread, by `spawn_gc_thread`.
     ///
     /// `VMActivePlan::is_mutator` needs this and cannot get it from the `VMThread` it
-    /// is handed: prizm never uses MMTk's TLS to find roots (the Zig side publishes
+    /// is handed: ZRuby never uses MMTk's TLS to find roots (the Zig side publishes
     /// them globally), so both the mutator and every worker carry
     /// `OpaquePointer::UNINITIALIZED` and are indistinguishable by value.
     static IS_GC_WORKER: Cell<bool> = const { Cell::new(false) };
@@ -117,7 +117,7 @@ pub(crate) fn is_gc_worker() -> bool {
 
 // ---- stop-the-world handshake ----
 //
-// prizm's mutator triggers GC synchronously, either in MMTk's alloc slow path or
+// ZRuby's mutator triggers GC synchronously, either in MMTk's alloc slow path or
 // via an explicit `handle_user_collection_request`. MMTk then
 // calls `block_for_gc` on the mutator thread; the GC runs on a separate worker
 // thread and calls `resume_mutators` when done. These two rendezvous through a
@@ -151,27 +151,27 @@ pub(crate) fn signal_gc_done() {
 
 /// A C-ABI callback that records one root/reference slot, identified by the
 /// address of the word holding the (verbatim) object reference.
-pub(crate) type PrizmVisitSlot = extern "C" fn(visit_ctx: *mut c_void, slot_addr: usize);
+pub(crate) type ZRubyVisitSlot = extern "C" fn(visit_ctx: *mut c_void, slot_addr: usize);
 
 extern "C" {
     /// Enumerate the mutator's precise roots (the VM's register file and the live
     /// prefix of its value stack), calling `visit` with the address of each
     /// reference-holding slot. Immediates are filtered out in Zig.
-    pub(crate) fn prizm_scan_roots(visit_ctx: *mut c_void, visit: PrizmVisitSlot);
+    pub(crate) fn zruby_scan_roots(visit_ctx: *mut c_void, visit: ZRubyVisitSlot);
     /// Enumerate the reference slots held by the object at `object`, calling
     /// `visit` with each slot's address (immediates are filtered out in Zig).
-    pub(crate) fn prizm_scan_object(object: usize, visit_ctx: *mut c_void, visit: PrizmVisitSlot);
-    /// The size in bytes of the object cell at `object` (prizm's `sizeOf`).
-    pub(crate) fn prizm_object_size(object: usize) -> usize;
-    /// What `prizm_object_size` will report for `object` once it has been relocated.
+    pub(crate) fn zruby_scan_object(object: usize, visit_ctx: *mut c_void, visit: ZRubyVisitSlot);
+    /// The size in bytes of the object cell at `object` (ZRuby's `sizeOf`).
+    pub(crate) fn zruby_object_size(object: usize) -> usize;
+    /// What `zruby_object_size` will report for `object` once it has been relocated.
     /// A word larger when the move owes it a materialized identity hash.
-    pub(crate) fn prizm_object_size_when_copied(object: usize) -> usize;
+    pub(crate) fn zruby_object_size_when_copied(object: usize) -> usize;
     /// Write that identity hash into the copy at `dst` of the object that lived at
     /// `from`, and mark it stored. Only valid when the copy was allocated at
-    /// `prizm_object_size_when_copied` bytes.
-    pub(crate) fn prizm_install_identity_hash(dst: usize, from: usize);
+    /// `zruby_object_size_when_copied` bytes.
+    pub(crate) fn zruby_install_identity_hash(dst: usize, from: usize);
     /// Run the VM-side finalizer for `object` (`object.finalize` in Zig — a data
     /// object's `DataType.free`). Called at the end of a collection, from
     /// `Collection::resume_mutators`, while the mutator is still parked.
-    pub(crate) fn prizm_finalize_object(object: usize);
+    pub(crate) fn zruby_finalize_object(object: usize);
 }

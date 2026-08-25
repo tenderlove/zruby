@@ -59,7 +59,7 @@ pub fn build(b: *std.Build) void {
     // before the scan, so a clean checkout builds on the first invocation.
     //
     // Both paths below are built from `b.root` rather than resolved against the process
-    // working directory, so that `zig build` works from a subdirectory (`mmtk-prizm/`,
+    // working directory, so that `zig build` works from a subdirectory (`mmtk-zruby/`,
     // say). It previously did not: this cwd died with a bare `failed to spawn rake
     // templates: FileNotFound`, and the scan below failed worse — see there.
     switch (b.runFallible(&.{ "rake", "templates" }, .{
@@ -86,7 +86,7 @@ pub fn build(b: *std.Build) void {
     // GC backend selection. The default is the in-Zig mark-sweep collector, so
     // the ordinary `zig build test` loop needs no Rust/cargo toolchain and the
     // Zig collector stays available as a differential oracle. `-Dgc=mmtk` swaps
-    // in MMTk (via the mmtk-prizm staticlib) for the NoGC bring-up.
+    // in MMTk (via the mmtk-zruby staticlib) for the NoGC bring-up.
     const GcBackend = enum { zig, mmtk };
     const gc_backend = b.option(GcBackend, "gc", "Garbage collector backend: zig (default) or mmtk") orelse .zig;
 
@@ -239,7 +239,7 @@ pub fn build(b: *std.Build) void {
     // time the linker needs it.
     if (gc_backend == .mmtk) {
         switch (b.runFallible(&.{ "cargo", "build", "--release" }, .{
-            .cwd = .{ .path = b.pathResolve(&.{"mmtk-prizm"}) },
+            .cwd = .{ .path = b.pathResolve(&.{"mmtk-zruby"}) },
         })) {
             .success => {},
             .spawn_failed => |err| std.debug.panic("failed to spawn `cargo build`: {t}", .{err}),
@@ -250,7 +250,7 @@ pub fn build(b: *std.Build) void {
         // Link inputs resolved empirically from `rustc --print native-static-libs`
         // (the toolchain spike). `-lSystem`/`-lc`/`-lm` come from `link_libc`.
         for ([_]*std.Build.Module{ exe_mod, exe_test_mod }) |m| {
-            m.addObjectFile(b.path("mmtk-prizm/target/release/libmmtk_prizm.a"));
+            m.addObjectFile(b.path("mmtk-zruby/target/release/libmmtk_zruby.a"));
             m.linkSystemLibrary("objc", .{});
             m.linkSystemLibrary("iconv", .{});
             m.linkFramework("IOKit", .{});

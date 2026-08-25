@@ -1,6 +1,6 @@
 //! The mutator side of the MMTk tracing contract: the three C functions the
-//! `mmtk-prizm` Rust staticlib calls back into during a collection
-//! (`prizm_scan_roots`, `prizm_scan_object`, `prizm_object_size`), plus the
+//! `mmtk-zruby` Rust staticlib calls back into during a collection
+//! (`zruby_scan_roots`, `zruby_scan_object`, `zruby_object_size`), plus the
 //! registry the VM uses to expose its register file, value stack and handle
 //! stack as the root set.
 //!
@@ -21,11 +21,11 @@ const Value = @import("../value.zig").Value;
 
 /// A C-ABI callback (provided by the Rust side) that records one slot, given the
 /// address of the word holding a verbatim object reference. Matches Rust's
-/// `PrizmVisitSlot = extern "C" fn(*mut c_void, usize)`.
+/// `ZRubyVisitSlot = extern "C" fn(*mut c_void, usize)`.
 pub const CVisit = *const fn (visit_ctx: *anyopaque, slot_addr: usize) callconv(.c) void;
 
 /// Enumerates the mutator's precise roots, invoking `visit` for each. A plain
-/// (non-C) Zig fn pointer: it's called in-process by `prizm_scan_roots`, and the
+/// (non-C) Zig fn pointer: it's called in-process by `zruby_scan_roots`, and the
 /// VM registers one that walks its register file and the live prefix of its
 /// value stack.
 pub const RootWalker = *const fn (visit_ctx: *anyopaque, visit: CVisit) void;
@@ -65,7 +65,7 @@ pub fn clearHeapRootSource(h: *Heap) void {
 /// `scan_roots_in_mutator_thread` on the GC worker thread while the mutator is
 /// parked. If no root source is registered (e.g. a GC forced with nothing
 /// executing), there are simply no roots and everything is reclaimable.
-export fn prizm_scan_roots(visit_ctx: *anyopaque, visit: CVisit) callconv(.c) void {
+export fn zruby_scan_roots(visit_ctx: *anyopaque, visit: CVisit) callconv(.c) void {
     if (root_walker) |w| w(visit_ctx, visit);
     // The handle stack is a second, equally-precise root source: the address of
     // each live slot, handed to MMTk exactly like a frame slot.
@@ -83,7 +83,7 @@ export fn prizm_scan_roots(visit_ctx: *anyopaque, visit: CVisit) callconv(.c) vo
 /// in-Zig collector traces them. Immediates are filtered out on the Zig side
 /// (`forEachReference` only visits heap slots), so every address handed to MMTk
 /// holds a real reference.
-export fn prizm_scan_object(object_addr: usize, visit_ctx: *anyopaque, visit: CVisit) callconv(.c) void {
+export fn zruby_scan_object(object_addr: usize, visit_ctx: *anyopaque, visit: CVisit) callconv(.c) void {
     const Bridge = struct {
         visit: CVisit,
         visit_ctx: *anyopaque,
@@ -96,22 +96,22 @@ export fn prizm_scan_object(object_addr: usize, visit_ctx: *anyopaque, visit: CV
 }
 
 /// The size in bytes of the object cell at `object_addr` — MMTk's
-/// `ObjectModel::get_current_size`, delegating to prizm's `sizeOf`.
-export fn prizm_object_size(object_addr: usize) callconv(.c) usize {
+/// `ObjectModel::get_current_size`, delegating to ZRuby's `sizeOf`.
+export fn zruby_object_size(object_addr: usize) callconv(.c) usize {
     return object.sizeOf(Value.fromRaw(object_addr));
 }
 
-/// MMTk's `ObjectModel::get_size_when_copied`. Exceeds `prizm_object_size` by a word
+/// MMTk's `ObjectModel::get_size_when_copied`. Exceeds `zruby_object_size` by a word
 /// exactly when relocating this object has to materialize a deferred identity hash —
 /// see `object.identityHash`.
-export fn prizm_object_size_when_copied(object_addr: usize) callconv(.c) usize {
+export fn zruby_object_size_when_copied(object_addr: usize) callconv(.c) usize {
     return object.sizeWhenCopied(Value.fromRaw(object_addr));
 }
 
 /// Pin the identity hash into the copy at `dst_addr` of the object that lived at
 /// `from_addr`. Called from `VMObjectModel::copy` after the memcpy, and only when
-/// `prizm_object_size_when_copied` asked for the extra word.
-export fn prizm_install_identity_hash(dst_addr: usize, from_addr: usize) callconv(.c) void {
+/// `zruby_object_size_when_copied` asked for the extra word.
+export fn zruby_install_identity_hash(dst_addr: usize, from_addr: usize) callconv(.c) void {
     object.installIdentityHash(Value.fromRaw(dst_addr), from_addr);
 }
 
@@ -125,6 +125,6 @@ export fn prizm_install_identity_hash(dst_addr: usize, from_addr: usize) callcon
 /// The object has been resurrected for this cycle, so its cell is intact and its
 /// fields are readable; it dies for real at the next collection. `finalize` is
 /// idempotent, and MMTk hands each object back exactly once.
-export fn prizm_finalize_object(object_addr: usize) callconv(.c) void {
+export fn zruby_finalize_object(object_addr: usize) callconv(.c) void {
     object.finalize(Value.fromRaw(object_addr));
 }

@@ -1,5 +1,5 @@
 use crate::{
-    prizm_install_identity_hash, prizm_object_size, prizm_object_size_when_copied, PrizmVM,
+    zruby_install_identity_hash, zruby_object_size, zruby_object_size_when_copied, ZRubyVM,
 };
 use mmtk::util::copy::{CopySemantics, GCWorkerCopyContext};
 use mmtk::util::{Address, ObjectReference};
@@ -7,7 +7,7 @@ use mmtk::vm::*;
 
 pub struct VMObjectModel {}
 
-/// prizm nominates the allocation start itself as the object reference, so the
+/// ZRuby nominates the allocation start itself as the object reference, so the
 /// ref-to-start and ref-to-header offsets are both zero.
 pub const OBJECT_REF_OFFSET: usize = 0;
 pub const OBJECT_HEADER_OFFSET: usize = 0;
@@ -15,16 +15,16 @@ pub const OBJECT_HEADER_OFFSET: usize = 0;
 // Documentation: https://docs.mmtk.io/api/mmtk/vm/object_model/trait.ObjectModel.html
 //
 // All GC metadata lives in side metadata (not the object header) — which matches
-// prizm's design intent: `ObjectHeader` stays pure VM state with no reserved
+// ZRuby's design intent: `ObjectHeader` stays pure VM state with no reserved
 // collector bits.
-impl ObjectModel<PrizmVM> for VMObjectModel {
+impl ObjectModel<ZRubyVM> for VMObjectModel {
     const GLOBAL_LOG_BIT_SPEC: VMGlobalLogBitSpec = VMGlobalLogBitSpec::side_first();
 
     // The forwarding pointer overlays `ObjectHeader.class` — the *second* word
     // (bit offset 64), not the first. `in_header(0)` would land on `bits`, whose
     // low byte is the `layout` tag, and that byte is the one thing a from-space
     // object still has to be able to answer for: `get_current_size` reads it back
-    // through `prizm_object_size` to size the cell. Overlaying `class` instead
+    // through `zruby_object_size` to size the cell. Overlaying `class` instead
     // leaves the tag readable for the whole forwarding operation.
     //
     // Safe because a from-space object's class is dead information by the time
@@ -33,7 +33,7 @@ impl ObjectModel<PrizmVM> for VMObjectModel {
     // the pointer into the old header. Nothing reads a forwarded object's `class`
     // afterwards; the trace reads the forwarding pointer and scans the new cell.
     //
-    // Note this is the one place the "no collector bits in prizm's header" claim
+    // Note this is the one place the "no collector bits in ZRuby's header" claim
     // in `object.zig` bends, and it does not bend far: the word is only a
     // forwarding pointer while the object is in from-space and already unreachable
     // by the mutator. Side metadata is not an option for this particular spec —
@@ -64,13 +64,13 @@ impl ObjectModel<PrizmVM> for VMObjectModel {
     /// Relocate one object: reserve a cell in to-space, copy the bytes across
     /// verbatim, and hand back the new reference.
     ///
-    /// A verbatim `copy_nonoverlapping` carries the payload because prizm's cells
+    /// A verbatim `copy_nonoverlapping` carries the payload because ZRuby's cells
     /// are self-contained and position-independent. A cell is a header plus either
     /// fixed `Value` fields or inline payload (a string's chars, an array buffer's
     /// slots, a const table's entries) addressed as `self + sizeof(Header)`, so
     /// nothing in a cell encodes its own address and there is no interior pointer to
     /// patch. The *references* the cell holds are patched later, by the plan's own
-    /// trace, through the slots `prizm_scan_object` hands back.
+    /// trace, through the slots `zruby_scan_object` hands back.
     ///
     /// The one thing that is not verbatim is the identity hash. An object whose hash
     /// has been observed is still deriving it from its address, so the destination is
@@ -84,7 +84,7 @@ impl ObjectModel<PrizmVM> for VMObjectModel {
     fn copy(
         from: ObjectReference,
         semantics: CopySemantics,
-        copy_context: &mut GCWorkerCopyContext<PrizmVM>,
+        copy_context: &mut GCWorkerCopyContext<ZRubyVM>,
     ) -> ObjectReference {
         let bytes = Self::get_current_size(from);
         let copy_bytes = Self::get_size_when_copied(from);
@@ -104,7 +104,7 @@ impl ObjectModel<PrizmVM> for VMObjectModel {
         }
         if copy_bytes != bytes {
             unsafe {
-                prizm_install_identity_hash(
+                zruby_install_identity_hash(
                     dst.as_usize(),
                     from.to_raw_address().as_usize(),
                 );
@@ -118,31 +118,31 @@ impl ObjectModel<PrizmVM> for VMObjectModel {
     /// MarkCompact's path, and only MarkCompact's: it reserves the destination
     /// region up front and copies in a separate pass, where SemiSpace and Immix
     /// both go through `copy` above. Left unimplemented deliberately rather than
-    /// by omission — implementing it would be dead code under every plan prizm
+    /// by omission — implementing it would be dead code under every plan ZRuby
     /// runs, and a panic here is a clear signal that the plan changed.
     ///
-    /// If prizm ever does run MarkCompact, this has to grow the destination the
-    /// same way `copy` does and call `prizm_install_identity_hash`, or a hashed
+    /// If ZRuby ever does run MarkCompact, this has to grow the destination the
+    /// same way `copy` does and call `zruby_install_identity_hash`, or a hashed
     /// object silently changes its hash on relocation.
     fn copy_to(_from: ObjectReference, _to: ObjectReference, _region: Address) -> Address {
-        unimplemented!("copy_to is MarkCompact-only; prizm runs SemiSpace")
+        unimplemented!("copy_to is MarkCompact-only; ZRuby runs SemiSpace")
     }
 
-    // prizm's object cells are variable-length (inline string chars, inline
+    // ZRuby's object cells are variable-length (inline string chars, inline
     // array slots), so the size lives in the VM, not in a constant. Delegates to
     // the Zig `sizeOf` over the C ABI.
     fn get_current_size(object: ObjectReference) -> usize {
-        unsafe { prizm_object_size(object.to_raw_address().as_usize()) }
+        unsafe { zruby_object_size(object.to_raw_address().as_usize()) }
     }
 
     /// A word larger than `get_current_size` exactly when the move has to
     /// materialize a deferred identity hash — see `copy` above.
     fn get_size_when_copied(object: ObjectReference) -> usize {
-        unsafe { prizm_object_size_when_copied(object.to_raw_address().as_usize()) }
+        unsafe { zruby_object_size_when_copied(object.to_raw_address().as_usize()) }
     }
 
-    /// Every prizm cell is a `[]u64` and holds `Value`s, so 8 everywhere — the same
-    /// alignment `mmtk_prizm_alloc` is handed on the mutator path (`mmtk_ffi.alignment`).
+    /// Every ZRuby cell is a `[]u64` and holds `Value`s, so 8 everywhere — the same
+    /// alignment `mmtk_zruby_alloc` is handed on the mutator path (`mmtk_ffi.alignment`).
     fn get_align_when_copied(_object: ObjectReference) -> usize {
         8
     }
@@ -154,7 +154,7 @@ impl ObjectModel<PrizmVM> for VMObjectModel {
     }
 
     fn get_reference_when_copied_to(_from: ObjectReference, to: Address) -> ObjectReference {
-        // Same nomination rule as `mmtk_prizm_alloc`: the start is the reference.
+        // Same nomination rule as `mmtk_zruby_alloc`: the start is the reference.
         unsafe { ObjectReference::from_raw_address_unchecked(to) }
     }
 

@@ -2,6 +2,6 @@
 # and links the resulting staticlib, so nothing here belongs in the repo.
 /target
 
-# Cargo.lock is intentionally NOT ignored: mmtk-prizm is the final linked
+# Cargo.lock is intentionally NOT ignored: mmtk-zruby is the final linked
 # artifact (nothing depends on it as a crate), so pinning its dependency
 # versions keeps MMTk builds reproducible.

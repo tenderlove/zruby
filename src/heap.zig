@@ -10,7 +10,7 @@ pub const Heap = struct {
 
     /// The handle stack: the object model's root slots for values that must
     /// survive an allocation. Walked in full by every collection — see
-    /// `Runtime.forEachRoot` and `gc_roots.prizm_scan_roots`. Contiguous
+    /// `Runtime.forEachRoot` and `gc_roots.zruby_scan_roots`. Contiguous
     /// `Value`s, so a walk reads eight roots per cache line and hands out
     /// `&handles[i]` for a moving plan to rewrite.
     handles: [handle_cap]Value = undefined,

@@ -1,14 +1,14 @@
 [package]
-name = "mmtk_prizm"
+name = "mmtk_zruby"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.84"
 resolver = "3"
 
 [lib]
-name = "mmtk_prizm"
+name = "mmtk_zruby"
 # staticlib: cargo emits a self-contained `.a` (bundling the Rust std it needs)
-# that the Zig build links straight into the `prizm` executable, the same way
+# that the Zig build links straight into the `zruby` executable, the same way
 # prism's C sources are compiled in.
 crate-type = ["staticlib"]
 
