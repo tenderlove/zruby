@@ -133,6 +133,7 @@ pub const LirInsn = union(enum) {
     new_array: struct { dst: Reg, size: Reg },
     aset: struct { recv: Reg, key: Reg, value: Reg },
     set_ivar: struct { recv: Reg, name: []const u8, src: Reg },
+    get_ivar: struct { dst: Reg, recv: Reg, name: []const u8 },
     invoke_builtin: struct { index: u16, argc: u8 },
     set_global: struct { name: []const u8, src: Reg },
     get_global: struct { dst: Reg, name: []const u8 },
@@ -338,6 +339,10 @@ const Op = struct {
                 const h = node.data.setiv;
                 op.addRead(l.recv, h.recv);
                 op.addRead(l.src, h.value);
+            },
+            .get_ivar => |l| {
+                op.addRead(l.recv, node.data.getiv.recv);
+                op.setWrite(l.dst, node);
             },
             .set_global => |l| op.addRead(l.src, node.data.set_global.value),
             .setlocal => |l| {
@@ -665,6 +670,11 @@ const LirAssembler = struct {
                 .recv = try site.read(x.recv),
                 .name = x.name,
                 .src = try site.read(x.value),
+            } }),
+            .getiv => |x| try self.append(mem, insn, .{ .get_ivar = .{
+                .dst = site.write(insn),
+                .recv = try site.read(x.recv),
+                .name = x.name,
             } }),
             .tst => |x| try self.append(mem, insn, .{ .tst = .{
                 .dst = site.write(insn),
@@ -2094,6 +2104,7 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
         .new_array => "new_array",
         .aset => "aset",
         .set_ivar => "setiv",
+        .get_ivar => "getiv",
         .invoke_builtin => "invkbuiltin",
         .get_global => "getglobal",
         .set_global => "setglobal",
@@ -2293,6 +2304,12 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try writeReg(x.recv, w);
             try w.print(", ", .{});
             try writeReg(x.src, w);
+            try w.print(" (\"{s}\")", .{x.name});
+        },
+        .get_ivar => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", ", .{});
+            try writeReg(x.recv, w);
             try w.print(" (\"{s}\")", .{x.name});
         },
         .push_arg => |x| try writeReg(x.src, w),

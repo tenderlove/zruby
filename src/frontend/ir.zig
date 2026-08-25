@@ -28,6 +28,7 @@ pub const InstructionName = enum {
     setlocal,
     get_global,
     set_global,
+    getiv,
     setiv,
     cond,
     jump,
@@ -223,6 +224,11 @@ pub const Instruction = union(InstructionName) {
     set_global: struct {
         name: []const u8,
         value: *Insn,
+    },
+
+    getiv: struct {
+        recv: *Insn,
+        name: []const u8,
     },
 
     setiv: struct {
@@ -433,6 +439,7 @@ pub const Instruction = union(InstructionName) {
             .get_cbase => Effect.readOnly(.Constant),
 
             .aset, .setiv => Effect.promote(.Heap),
+            .getiv => Effect.readOnly(.Heap),
 
             // Reads and clears `errinfo`
             .getexception => Effect.promote(.Control),

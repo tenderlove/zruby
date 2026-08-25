@@ -88,6 +88,7 @@ pub const Compiler = struct {
             c.PM_GLOBAL_VARIABLE_WRITE_NODE => try cc.compileGlobalVariableWriteNode(scope, @ptrCast(node)),
             c.PM_HASH_NODE => try cc.compileHashNode(scope, @ptrCast(node)),
             c.PM_IF_NODE => try cc.compileIfNode(scope, @ptrCast(node)),
+            c.PM_INSTANCE_VARIABLE_READ_NODE => try cc.compileInstanceVariableReadNode(scope, @ptrCast(node)),
             c.PM_INSTANCE_VARIABLE_WRITE_NODE => try cc.compileInstanceVariableWriteNode(scope, @ptrCast(node)),
             c.PM_INTEGER_NODE => try cc.compileIntegerNode(scope, @ptrCast(node)),
             c.PM_EMBEDDED_STATEMENTS_NODE => try cc.compileEmbeddedStatementsNode(scope, @ptrCast(node)),
@@ -862,6 +863,11 @@ pub const Compiler = struct {
                 return try scope.pushPhi(phi_params);
             }
         }
+    }
+
+    fn compileInstanceVariableReadNode(cc: *Compiler, scope: *Scope, node: *const c.pm_instance_variable_read_node_t) !*Insn {
+        const target = try scope.readVariable("self", scope.currentBlock());
+        return try scope.pushInstanceVariableRead(target, cc.stringFromId(node.*.name));
     }
 
     fn compileInstanceVariableWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_instance_variable_write_node_t) !*Insn {

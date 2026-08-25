@@ -210,6 +210,12 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             try w.print("setglobal {s}, ", .{i.name});
             try printOpnd(i.value, w);
         },
+        .getiv => |i| {
+            try printOpnd(insn, w);
+            try w.print(" = getiv ", .{});
+            try printOpnd(i.recv, w);
+            try w.print(", {s}", .{i.name});
+        },
         .setiv => |i| {
             try w.print("setiv ", .{});
             try printOpnd(i.recv, w);

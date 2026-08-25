@@ -491,8 +491,6 @@ pub const Runtime = struct {
         try self.global_variables.cast(hash.SymbolIdHash).put(&self.heap, id, held.get());
     }
 
-    /// `@name` — nil for a name this object has never been given, which is what
-    /// Ruby answers, so this raises nothing and allocates nothing.
     pub fn ivarGet(self: *const Runtime, recv: Value, name: SymbolId) Value {
         if (!recv.isObject()) return Value.qnil;
         const obj = recv.cast(RObject);
@@ -500,14 +498,6 @@ pub const Runtime = struct {
         return obj.fieldsBase()[index];
     }
 
-    /// `@name = val` in its general form: resolve the name to a field index through
-    /// the shape tree, transitioning the shape and growing the cell as needed. This
-    /// is the uncached path — the `fields_base`/`store_field` split that skips the
-    /// lookup is a later optimization (docs/instance-variables.md §3).
-    ///
-    /// Only `Layout.object` receivers for now. Everything else — String, Class, the
-    /// nil that is top-level `self` — needs the runtime-level side table from §2,
-    /// which is not built.
     pub fn ivarSet(self: *Runtime, recv: Value, name: SymbolId, val: Value) Error!void {
         if (!recv.isObject()) return error.NotImplemented;
 

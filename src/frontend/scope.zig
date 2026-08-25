@@ -452,6 +452,10 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .blockself = .{ .block = block } });
     }
 
+    pub fn pushInstanceVariableRead(self: *Scope, recv: *Insn, name: []const u8) !*Insn {
+        return try self.pushInsn(.{ .getiv = .{ .recv = recv, .name = name } });
+    }
+
     pub fn pushInstanceVariableWrite(self: *Scope, recv: *Insn, name: []const u8, value: *Insn) !*Insn {
         return try self.pushInsn(.{ .setiv = .{ .recv = recv, .name = name, .value = value } });
     }

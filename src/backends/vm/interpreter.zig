@@ -871,6 +871,14 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
+            .get_ivar => {
+                const x: GetIvar = @bitCast(v.words[pc]);
+                // No `sp` publish and no reload: the read cannot allocate, so nothing
+                // can move under it, and an unset name answers nil rather than raising.
+                regs[x.dst] = self.rt.ivarGet(regs[x.recv], v.syms[x.sym]);
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
             .push_arg => {
                 const x: PushArg = @bitCast(v.words[pc]);
                 if (sp + 1 > self.stack.len) {
@@ -1193,6 +1201,9 @@ pub const NewHash = packed struct(u64) { op: Op, dst: u8, size: u8, _pad: u40 = 
 pub const NewArray = packed struct(u64) { op: Op, dst: u8, size: u8, _pad: u40 = 0 };
 pub const Aset = packed struct(u64) { op: Op, recv: u8, key: u8, value: u8, _pad: u32 = 0 };
 pub const SetIvar = packed struct(u64) { op: Op, recv: u8, src: u8, sym: u16, _pad: u24 = 0 };
+/// `sym` indexes the symbol pool, the same as `SetIvar`: `Runtime.ivarGet` looks the
+/// name up in the shape tree.
+pub const GetIvar = packed struct(u64) { op: Op, dst: u8, recv: u8, sym: u16, _pad: u24 = 0 };
 /// `index` selects the native fn from `primitive.table`; `argc` counts `self`.
 /// No symbol-pool entry — the index is the resolution.
 pub const InvokeBuiltin = packed struct(u64) { op: Op, argc: u8, index: u16, _pad: u32 = 0 };
@@ -1240,6 +1251,7 @@ pub const Encoded = union(Op) {
     new_array: NewArray,
     aset: Aset,
     set_ivar: SetIvar,
+    get_ivar: GetIvar,
     invoke_builtin: InvokeBuiltin,
     set_global: SetGlobal,
     get_global: GetGlobal,
@@ -1297,6 +1309,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .new_array => .{ .new_array = @bitCast(word) },
         .aset => .{ .aset = @bitCast(word) },
         .set_ivar => .{ .set_ivar = @bitCast(word) },
+        .get_ivar => .{ .get_ivar = @bitCast(word) },
         .invoke_builtin => .{ .invoke_builtin = @bitCast(word) },
         .set_global => .{ .set_global = @bitCast(word) },
         .get_global => .{ .get_global = @bitCast(word) },
@@ -1490,6 +1503,12 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
             .op = .set_ivar,
             .recv = try p.reg(x.recv),
             .src = try p.reg(x.src),
+            .sym = try p.symbolIndex(x.name),
+        }),
+        .get_ivar => |x| @bitCast(GetIvar{
+            .op = .get_ivar,
+            .dst = try p.reg(x.dst),
+            .recv = try p.reg(x.recv),
             .sym = try p.symbolIndex(x.name),
         }),
         .set_global => |x| @bitCast(SetGlobal{
@@ -1849,6 +1868,11 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
             .recv = x.recv,
             .name = try symbolAt(rt, iseq, x.sym),
             .src = x.src,
+        } },
+        .get_ivar => |x| .{ .get_ivar = .{
+            .dst = x.dst,
+            .recv = x.recv,
+            .name = try symbolAt(rt, iseq, x.sym),
         } },
         .invoke_builtin => |x| .{ .invoke_builtin = .{ .index = x.index, .argc = x.argc } },
         .setlocal => |x| .{ .setlocal = .{ .ep = x.ep, .offset = x.offset, .src = x.src } },
@@ -4007,6 +4031,57 @@ test "an ivar the estimate did not see still spills, with the earlier ones intac
     try testing.expectEqual(FieldLayout.spilled, result.cast(object.RObject).shape().layout);
     try testing.expectEqual(Value.fromInt(1), vm.rt.ivarGet(result, try vm.rt.intern("@a")));
     try testing.expectEqual(Value.fromInt(2), vm.rt.ivarGet(result, try vm.rt.intern("@b")));
+}
+
+test "a getiv reads back what a setiv wrote, embedded and spilled alike" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // `Foo` is estimated at two slots, so `@c` spills — and the reader has to find all
+    // three through whichever layout the object ended up in.
+    const result = try evalInVM(vm, mem,
+        \\ class Foo
+        \\   def initialize
+        \\     @a = 1
+        \\     @b = 2
+        \\   end
+        \\   def grow
+        \\     @c = 3
+        \\   end
+        \\   def all
+        \\     @a + @b + @c
+        \\   end
+        \\ end
+        \\ f = Foo.new
+        \\ f.grow
+        \\ f.all
+    );
+
+    try testing.expectEqual(Value.fromInt(6), result);
+}
+
+test "a getiv on an unset name answers nil rather than raising" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // Two receivers with nothing in common: an object that has field storage but not
+    // this name, and top-level `self`, which is nil and has no storage at all. The
+    // read cannot raise for either — the shape-tree miss is what answers.
+    try testing.expectEqual(Value.qnil, try evalInVM(vm, mem,
+        \\ class Foo
+        \\   def initialize
+        \\     @a = 1
+        \\   end
+        \\   def nope
+        \\     @nope
+        \\   end
+        \\ end
+        \\ Foo.new.nope
+    ));
+
+    try testing.expectEqual(Value.qnil, try evalInVM(vm, mem, "@never_set"));
 }
 
 test "a setiv on a receiver without field storage raises out of the interpreter" {
