@@ -21,6 +21,7 @@ comptime {
 pub const FieldLayout = enum(u2) {
     embedded,
     spilled,
+    side_table,
 };
 
 pub const ShapeWord = packed struct(u32) {
@@ -31,7 +32,6 @@ pub const ShapeWord = packed struct(u32) {
     layout: FieldLayout,
     capacity: u8 = 0,
 
-    /// New shape with `new_id`, but maintains flags
     pub fn withId(self: ShapeWord, new_id: ShapeId) ShapeWord {
         var out = self;
         out.id = new_id;
@@ -42,7 +42,6 @@ pub const ShapeWord = packed struct(u32) {
         return @bitCast(self);
     }
 
-    /// The value a cache compares against.
     pub fn guard(self: ShapeWord, comptime kind: Guard) u32 {
         return self.raw() & switch (kind) {
             .write => write_mask,
