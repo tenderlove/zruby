@@ -807,19 +807,20 @@ test "a class with no name in the table lives and dies with its instances" {
     const inst = try RString.init(&heap, "an instance", anon);
 
     // Rooting only the *instance*: the class survives because the instance's header
-    // references it, traced by `forEachReference` like any other slot.
+    // references it, traced by `forEachReference` like any other slot. Three cells,
+    // because a class also owns the `RFields` holding its class-level ivars.
     var live = [_]Value{inst};
     var live_roots = Roots{ .slots = &live };
     const kept = gc.collect(&heap, &live_roots);
     try testing.expectEqual(0, kept.freed);
-    try testing.expectEqual(2, kept.live);
+    try testing.expectEqual(3, kept.live);
     try testing.expectEqual(Value.qnil, anon.cast(RClass).classpath);
 
-    // Drop the instance and the class goes with it — both cells, in one collection.
+    // Drop the instance and the class goes with it — every cell, in one collection.
     var empty = [_]Value{};
     var empty_roots = Roots{ .slots = &empty };
     const swept = gc.collect(&heap, &empty_roots);
-    try testing.expectEqual(2, swept.freed);
+    try testing.expectEqual(3, swept.freed);
     try testing.expectEqual(0, swept.live);
 }
 

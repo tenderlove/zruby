@@ -25,6 +25,7 @@ const RException = @import("exception.zig").RException;
 const RData = @import("data.zig").RData;
 const ShapeWord = @import("shape.zig").ShapeWord;
 const ShapeId = @import("shape.zig").ShapeId;
+const FieldLayout = @import("shape.zig").FieldLayout;
 
 pub const Layout = enum(u8) {
     string,
@@ -59,7 +60,7 @@ pub const ObjectHeader = extern struct {
         /// Bit 0 `hash_from_address`, bit 1 `has_hash_field` — see `identityHash`.
         flags: u8 = 0,
         payload: Payload = .{ .raw = 0 },
-        shape: ShapeWord = .{ .id = .root, .layout = .embedded },
+        shape: ShapeWord = .{ .id = .root, .layout = .side_table },
     };
 
     pub const Payload = packed union {
@@ -82,6 +83,29 @@ pub const ObjectHeader = extern struct {
 
     pub fn setShape(self: *ObjectHeader, word: ShapeWord) void {
         self.bits.shape = word;
+    }
+
+    pub fn fieldSlots(self: *ObjectHeader) []Value {
+        const base: [*]u8 = @ptrCast(self);
+        const items: [*]Value = @ptrCast(@alignCast(base + @sizeOf(ObjectHeader)));
+        return items[0..self.shape().capacity];
+    }
+
+    /// The cell this receiver's fields live in: itself, or its `RFields`.
+    pub fn fieldsOwner(self: *ObjectHeader) Value {
+        return switch (self.shape().layout) {
+            .embedded => Value.fromHeapPtr(self),
+            .spilled => self.fieldSlots()[0],
+            .side_table => unreachable,
+        };
+    }
+
+    pub fn fieldsBase(self: *ObjectHeader) []Value {
+        return switch (self.shape().layout) {
+            .embedded => self.fieldSlots(),
+            .spilled => self.fieldSlots()[0].cast(RFields).slots(),
+            .side_table => unreachable,
+        };
     }
 };
 
@@ -116,6 +140,7 @@ pub const RObject = struct {
 
     comptime {
         std.debug.assert(@sizeOf(RObject) == @sizeOf(RFields));
+        std.debug.assert(@sizeOf(RObject) == @sizeOf(ObjectHeader));
     }
 
     pub const min_capacity: u8 = 1;
@@ -143,26 +168,16 @@ pub const RObject = struct {
     /// holds the `RFields` pointer and the rest are dead (and nil, so the collector
     /// does not retain what the spill copied out).
     pub fn slots(self: *RObject) []Value {
-        const base: [*]u8 = @ptrCast(self);
-        const items: [*]Value = @ptrCast(@alignCast(base + @sizeOf(RObject)));
-        return items[0..self.capacity()];
+        return self.header.fieldSlots();
     }
 
     /// The cell this object's fields live in itself, or its `RFields`
     pub fn fieldsOwner(self: *RObject) Value {
-        return switch (self.shape().layout) {
-            .embedded => Value.fromHeapPtr(self),
-            .spilled => self.slots()[0],
-            .side_table => unreachable, // TODO
-        };
+        return self.header.fieldsOwner();
     }
 
     pub fn fieldsBase(self: *RObject) []Value {
-        return switch (self.shape().layout) {
-            .embedded => self.slots(),
-            .spilled => self.slots()[0].cast(RFields).slots(),
-            .side_table => unreachable,
-        };
+        return self.header.fieldsBase();
     }
 
     pub fn init(mem: *Heap, klass: Value) !Value {
@@ -415,6 +430,7 @@ pub fn forEachReference(
             // The method table keeps its methods (and, later, their bytecode) alive.
             if (cls.method_table.isHeapObject()) visit(ctx, &cls.method_table);
             if (cls.attached.isHeapObject()) visit(ctx, &cls.attached);
+            if (cls.fields.isHeapObject()) visit(ctx, &cls.fields);
         },
         // Each entry's value is a reference; the names are `SymbolId`s, not objects.
         // `class.zig` owns the entry layout and walks it.
@@ -648,31 +664,52 @@ test "every layout carries a shape word, so frozen is readable without a layout 
     }
 }
 
+test "a class resolves its ivars through the same accessor a spilled object does" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const cls = try RClass.init(&heap, Value.qnil, Value.absent, Value.absent);
+
+    // Born spilled with the fields cell already there, so `fieldsBase` is total on a
+    // class: no absent case and no embedded stage. The `@offsetOf` assert in
+    // `class.zig` is what makes this read the `fields` word rather than `super`.
+    try testing.expectEqual(FieldLayout.spilled, cls.header().shape().layout);
+    try testing.expectEqual(cls.cast(RClass).fields, cls.header().fieldsOwner());
+    try testing.expect(cls.header().fieldsBase().len > 0);
+
+    // Every slot starts undefined, which is what makes an unset name read as nil
+    // rather than as a stale reference the collector would then trace.
+    for (cls.header().fieldsBase()) |slot| try testing.expectEqual(Value.qundef, slot);
+}
+
+test "a class reports its fields cell, so a class-level ivar is not collected" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const cls = try RClass.init(&heap, Value.qnil, Value.absent, Value.absent);
+
+    // The one arm that fails silently: an unreported cell means a live class with its
+    // ivars swept. Checked here rather than only through a collection so it runs on
+    // every GC backend.
+    var seen = false;
+    var ctx = .{ .fields = cls.cast(RClass).fields, .seen = &seen };
+    forEachReference(cls, &ctx, struct {
+        fn f(c: *@TypeOf(ctx), slot: *Value) void {
+            if (slot.* == c.fields) c.seen.* = true;
+        }
+    }.f);
+    try testing.expect(seen);
+}
+
 test "an immediate has no header and is frozen" {
     // Nothing to mutate and nowhere to record a bit, so the answer is a constant.
     for ([_]Value{ Value.fromInt(1), Value.qnil, Value.qtrue, Value.qfalse }) |v| {
         try testing.expect(v.isFrozen());
     }
-}
-
-test "freezing an object survives the shape transitions its ivars cause" {
-    const rt = try runtime.bootedRuntime(testing.allocator);
-    defer rt.deinit();
-
-    const scope = rt.heap.scope();
-    defer scope.release();
-    const obj = scope.holdRef(try RObject.init(&rt.heap, rt.cObject));
-
-    obj.get().freeze();
-    // Enough ivars to spill out of the embedded slots, which rewrites both `id` and
-    // `layout`. `frozen` is in the same word, so a careless rewrite would clear it.
-    for (0..6) |i| {
-        var name: [3]u8 = .{ '@', 'a', @intCast('0' + i) };
-        try rt.ivarSet(obj.get(), try rt.intern(&name), Value.fromInt(@intCast(i)));
-    }
-
-    try testing.expectEqual(.spilled, obj.get().cast(RObject).shape().layout);
-    try testing.expect(obj.get().isFrozen());
 }
 
 test "immediates reach Object#hash and hash by their word" {

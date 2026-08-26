@@ -210,15 +210,12 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         header: ObjectHeader,
         /// Heap reference to the `StHash`; repointed through the barrier on grow.
         table: Value = Value.absent,
-        /// What a miss answers with — CRuby's `RHash.ifnone`, set by
-        /// `Hash.new(default)`. Inert for the internal tables.
         ifnone: Value = Value.qnil,
         by_identity: if (dispatches) bool else void = if (dispatches) false else {},
 
         const Self = @This();
 
-        /// Whether `KeyOps` runs Ruby code.  We need to specialize on this
-        /// because calling back in to Ruby code requires special handling.
+        /// Whether `KeyOps` runs Ruby code.
         const dispatches = @hasDecl(KeyOps, "dispatches") and KeyOps.dispatches;
 
         /// What the key policy is handed. Nothing, unless it dispatches — then it is
@@ -505,6 +502,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
                 );
             }
             if (args.len == 1) {
+                if (recv.isFrozen()) return rt.raiseFrozen(recv);
                 rt.heap.writeRef(recv, &recv.cast(Self).ifnone, args[0]);
             }
             return Value.qnil;
@@ -538,6 +536,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
 
         /// `Hash#[]=`, answering with the stored value the way Ruby's assignment does.
         fn hashAset(rt: *Runtime, recv: Value, key: Value, value: Value) Error!Value {
+            if (recv.isFrozen()) return rt.raiseFrozen(recv);
             const scope = rt.heap.scope();
             defer scope.release();
             const h = scope.hold(Self, recv);
@@ -563,6 +562,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
 
         /// `Hash#compare_by_identity`
         fn hashCompareById(rt: *Runtime, recv: Value) Error!Value {
+            if (recv.isFrozen()) return rt.raiseFrozen(recv);
             try recv.cast(Self).compareByIdentity(rt);
             return recv;
         }
@@ -937,6 +937,24 @@ pub const IdentityHash = Hash(Value, Value, DefaultKeyOps(Value));
 pub const SymbolIdHash = Hash(SymbolId, Value, DefaultKeyOps(SymbolId));
 
 pub const SetTable = Hash(Value, void, ObjectKeyOps);
+
+test "a frozen hash raises FrozenError from every mutator" {
+    const rt = try runtime.bootedRuntime(testing.allocator);
+    defer rt.deinit();
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+    const h = scope.holdRef(try rt.newHash(0));
+    _ = try rt.callRuby(h.get(), "[]=", &.{ Value.fromInt(1), Value.fromInt(2) });
+    h.get().freeze();
+
+    // `compare_by_identity` counts as a mutation: it rehashes the table, so a frozen
+    // hash refuses it the same way CRuby does.
+    try runtime.expectRaised(rt, &rt.eFrozenError, "can't modify frozen Hash", rt.callRuby(h.get(), "[]=", &.{ Value.fromInt(3), Value.fromInt(4) }));
+    try runtime.expectRaised(rt, &rt.eFrozenError, "can't modify frozen Hash", rt.callRuby(h.get(), "compare_by_identity", &.{}));
+    try testing.expectEqual(Value.fromInt(2), try rt.callRuby(h.get(), "[]", &.{Value.fromInt(1)}));
+    try testing.expectEqual(Value.fromInt(1), try rt.callRuby(h.get(), "size", &.{}));
+}
 
 test "SetTable: value-less, and toggles compare_by_identity like a hash" {
     const rt = try runtime.bootedRuntime(testing.allocator);

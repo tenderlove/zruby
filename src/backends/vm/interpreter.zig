@@ -586,7 +586,12 @@ pub const VM = struct {
                 // Every operand is read out before the call, because the call allocates
                 // the `RMethod` and can grow the method table: `v.children` would be
                 // stale on the way in, and `defineISeqMethod` holds what it is handed.
-                try self.rt.defineISeqMethod(regs[x.cref], v.syms[x.sym], v.children[x.child], x.arity);
+                // Through `intoHandler`, not a bare `try`: defining on a frozen class
+                // raises, and a raise that skips the rescue table is uncatchable.
+                self.rt.defineISeqMethod(regs[x.cref], v.syms[x.sym], v.children[x.child], x.arity) catch |err| {
+                    try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.opAt(pc);
+                };
                 v.reload();
                 pc += 1;
                 continue :vm v.opAt(pc);
@@ -596,7 +601,10 @@ pub const VM = struct {
                 self.sp = sp;
                 // Defines on `recv`'s singleton class; `cref` is the method body's
                 // lexical scope. Both read before the allocating call.
-                try self.rt.defineSingletonISeqMethod(regs[x.recv], v.syms[x.sym], regs[x.cref], v.children[x.child], x.arity);
+                self.rt.defineSingletonISeqMethod(regs[x.recv], v.syms[x.sym], regs[x.cref], v.children[x.child], x.arity) catch |err| {
+                    try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.opAt(pc);
+                };
                 v.reload();
                 pc += 1;
                 continue :vm v.opAt(pc);
@@ -4312,14 +4320,58 @@ test "a setiv on a receiver without field storage raises out of the interpreter"
     defer vm.deinit(mem);
 
     // A fixnum is a bit pattern with nowhere to put an ivar, so the interpreter has to
-    // surface that rather than storing into the void. Reached through a method on
-    // `Integer` because top-level `self` is `main`, which does have storage.
-    try testing.expectError(error.NotImplemented, evalInVM(vm, mem,
+    // surface that rather than storing into the void. It arrives as `FrozenError`,
+    // because an immediate is frozen and that is the answer CRuby gives here too.
+    // Reached through a method on `Integer` because top-level `self` is `main`, which
+    // does have storage.
+    try testing.expectError(error.RubyException, evalInVM(vm, mem,
         \\class Integer
         \\  def stash; @a = 1; end
         \\end
         \\5.stash
     ));
+    try testing.expectEqual(vm.rt.eFrozenError, vm.rt.classOf(vm.rt.errinfo));
+}
+
+test "a frozen class raises FrozenError from def, where a rescue can catch it" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // The raise has to reach the rescue table. A bare `try` out of the opcode would
+    // leave the VM entirely, and no `rescue` in the program could ever see it.
+    const caught = try evalInVM(vm, mem,
+        \\class Sealed
+        \\end
+        \\Sealed.freeze
+        \\begin
+        \\  class Sealed
+        \\    def late; 1; end
+        \\  end
+        \\  "reached the body"
+        \\rescue FrozenError => e
+        \\  e.message
+        \\end
+    );
+    try testing.expectEqualStrings("can't modify frozen Class: Sealed", caught.cast(RString).slice());
+}
+
+test "a frozen object raises FrozenError from a singleton def" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const caught = try evalInVM(vm, mem,
+        \\o = Object.new
+        \\o.freeze
+        \\begin
+        \\  def o.solo; 1; end
+        \\  "reached the body"
+        \\rescue FrozenError => e
+        \\  e.message
+        \\end
+    );
+    try testing.expectEqualStrings("can't modify frozen Object", caught.cast(RString).slice());
 }
 
 test "top-level self is main, a plain Object that prints as main" {

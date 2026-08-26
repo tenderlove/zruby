@@ -35,12 +35,14 @@ pub const RArray = struct {
 
     /// `Array#<<`
     fn arrayPush(rt: *Runtime, recv: Value, v: Value) Error!Value {
+        if (recv.isFrozen()) return rt.raiseFrozen(recv);
         try recv.cast(Self).push(&rt.heap, v);
         return recv;
     }
 
     /// `Array#[]=`
     fn arraySet(rt: *Runtime, recv: Value, index: Value, v: Value) Error!Value {
+        if (recv.isFrozen()) return rt.raiseFrozen(recv);
         return recv.cast(Self).put(&rt.heap, index, v);
     }
 
@@ -224,6 +226,24 @@ const RClass = @import("class.zig").RClass;
 const RString = @import("string.zig").RString;
 const vm_interp = @import("backends/vm/interpreter.zig");
 const VM = vm_interp.VM;
+
+test "a frozen array raises FrozenError from every mutator" {
+    const rt = try runtime.bootedRuntime(testing.allocator);
+    defer rt.deinit();
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+    const arr = scope.holdRef(try rt.newArray(2));
+    _ = try rt.callRuby(arr.get(), "<<", &.{Value.fromInt(1)});
+    arr.get().freeze();
+
+    // Every method that writes checks, so freezing is not defeated by picking the
+    // other one. A read still works.
+    try runtime.expectRaised(rt, &rt.eFrozenError, "can't modify frozen Array", rt.callRuby(arr.get(), "<<", &.{Value.fromInt(2)}));
+    try runtime.expectRaised(rt, &rt.eFrozenError, "can't modify frozen Array", rt.callRuby(arr.get(), "[]=", &.{ Value.fromInt(0), Value.fromInt(9) }));
+    try testing.expectEqual(Value.fromInt(1), try rt.callRuby(arr.get(), "[]", &.{Value.fromInt(0)}));
+    try testing.expectEqual(Value.fromInt(1), try rt.callRuby(arr.get(), "length", &.{}));
+}
 
 test "an array points at its buffer; the buffer holds the elements" {
     var gc = Gc.init(testing.allocator);

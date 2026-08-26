@@ -134,6 +134,7 @@ pub const Runtime = struct {
     cException: Value = Value.absent,
     eStandardError: Value = Value.absent,
     eRuntimeError: Value = Value.absent,
+    eFrozenError: Value = Value.absent,
     eNoMethodError: Value = Value.absent,
     eArgumentError: Value = Value.absent,
     eNameError: Value = Value.absent,
@@ -234,6 +235,7 @@ pub const Runtime = struct {
         self.cException = try self.defineClass("Exception", self.cObject);
         self.eStandardError = try self.defineClass("StandardError", self.cException);
         self.eRuntimeError = try self.defineClass("RuntimeError", self.eStandardError);
+        self.eFrozenError = try self.defineClass("FrozenError", self.eRuntimeError);
         self.eArgumentError = try self.defineClass("ArgumentError", self.eStandardError);
         self.eTypeError = try self.defineClass("TypeError", self.eStandardError);
         self.eNameError = try self.defineClass("NameError", self.eStandardError);
@@ -542,18 +544,19 @@ pub const Runtime = struct {
     }
 
     pub fn ivarGet(self: *const Runtime, recv: Value, name: SymbolId) Value {
-        if (!recv.isObject()) return Value.qnil;
-        const obj = recv.cast(RObject);
-        const index = self.shapes.indexOf(obj.shape().id, name) orelse return Value.qnil;
-        return obj.fieldsBase()[index];
+        if (!recv.isHeapObject()) return Value.qnil;
+        const header = recv.header();
+        const index = self.shapes.indexOf(header.shape().id, name) orelse return Value.qnil;
+        return header.fieldsBase()[index];
     }
 
     pub fn ivarSet(self: *Runtime, recv: Value, name: SymbolId, val: Value) Error!void {
-        if (!recv.isObject()) return error.NotImplemented;
+        if (recv.isFrozen()) return self.raiseFrozen(recv);
+        if (recv.header().shape().layout == .side_table) return error.NotImplemented;
 
         const scope = self.heap.scope();
         defer scope.release();
-        const obj = scope.hold(RObject, recv);
+        const obj = scope.hold(ObjectHeader, recv);
         const held = scope.holdRef(val);
 
         // The tree allocates from `self.mem`, not the object heap, so resolving the
@@ -579,7 +582,7 @@ pub const Runtime = struct {
         }
     }
 
-    fn ensureFields(self: *Runtime, obj: handle.Local(RObject), index: u8) !void {
+    fn ensureFields(self: *Runtime, obj: handle.Local(ObjectHeader), index: u8) !void {
         const have = obj.ptr().fieldsBase().len;
         if (index < have) return;
 
@@ -598,12 +601,14 @@ pub const Runtime = struct {
             for (src, dst[0..src.len]) |v, *slot| self.heap.writeRef(fresh.get(), slot, v);
         }
 
-        // Clear the embedded slots before installing the pointer. Slot 0 is about to
+        // Clear the slot region before installing the pointer. Slot 0 is about to
         // become that pointer; the rest are dead once spilled, and leaving the copied
         // references there would retain them for the object's whole life — the
         // over-retention the single `forEachReference` arm depends on not existing.
-        @memset(obj.ptr().slots(), Value.qundef);
-        self.heap.writeRef(obj.get(), &obj.ptr().slots()[0], fresh.get());
+        // An already-spilled receiver (a class, or an object regrowing) clears the
+        // one word holding the old cell, which is what wants dropping anyway.
+        @memset(obj.ptr().fieldSlots(), Value.qundef);
+        self.heap.writeRef(obj.get(), &obj.ptr().fieldSlots()[0], fresh.get());
 
         var word = obj.ptr().shape();
         word.layout = .spilled;
@@ -671,6 +676,7 @@ pub const Runtime = struct {
                 self.symbols.nameOf(id),
                 self.nameOfClassOf(owner),
             });
+        if (target.isFrozen()) return self.raiseFrozen(target);
         try self.constSet(target, id, val);
     }
 
@@ -711,6 +717,9 @@ pub const Runtime = struct {
     }
 
     pub fn defineISeqMethod(self: *Runtime, cref: Value, id: SymbolId, iseq: Value, arity: i32) !void {
+        const target = cref.cast(RCRef).crefClass();
+        if (target.isFrozen()) return self.raiseFrozen(target);
+
         const scope = self.heap.scope();
         defer scope.release();
         // All three are the caller's by-value copies — for the VM prong, registers and
@@ -725,6 +734,8 @@ pub const Runtime = struct {
     }
 
     pub fn defineSingletonISeqMethod(self: *Runtime, recv: Value, id: SymbolId, cref: Value, iseq: Value, arity: i32) !void {
+        if (recv.isHeapObject() and recv.isFrozen()) return self.raiseFrozen(recv);
+
         const scope = self.heap.scope();
         defer scope.release();
         const rec = scope.holdRef(recv);
@@ -1051,6 +1062,19 @@ pub const Runtime = struct {
         return self.raisef(e, "private method '{s}' called for an instance of {s}", .{ name, self.nameOfClassOf(recv) });
     }
 
+    /// `FrozenError`. CRuby appends `: <recv.inspect>`; supplied only where it costs
+    /// no dispatch, since calling `inspect` from a raise path re-enters Ruby.
+    pub fn raiseFrozen(self: *Runtime, recv: Value) Error {
+        const e = self.eFrozenError;
+        if (recv.isClass() or recv.isModule()) {
+            return self.raisef(e, "can't modify frozen {s}: {s}", .{ self.nameOfClassOf(recv), recv.cast(RClass).class2name() });
+        }
+        if (recv == Value.qnil) return self.raiseWith(e, "can't modify frozen NilClass: nil");
+        if (recv == Value.qtrue) return self.raiseWith(e, "can't modify frozen TrueClass: true");
+        if (recv == Value.qfalse) return self.raiseWith(e, "can't modify frozen FalseClass: false");
+        return self.raisef(e, "can't modify frozen {s}", .{self.nameOfClassOf(recv)});
+    }
+
     /// `ArgumentError` for a fixed arity. A method whose arity is a range words its own.
     pub fn raiseArity(self: *Runtime, given: usize, expected: i32) Error {
         return self.raisef(
@@ -1359,13 +1383,92 @@ test "a receiver with no field storage refuses the write rather than dropping it
 
     const at_a = try rt.intern("@a");
 
-    // nil is top-level `self` here, and a String has no fields word — both are the
-    // side table from docs/instance-variables.md §2, which is not built. Silently
-    // discarding the store would be the bad failure, so this is `NotImplemented`
-    // rather than a no-op.
-    try testing.expectError(error.NotImplemented, rt.ivarSet(Value.qnil, at_a, Value.fromInt(1)));
+    // A String is the side table from docs/instance-variables.md §2, which is not
+    // built. Silently discarding the store would be the bad failure, so this is
+    // `NotImplemented` rather than a no-op. Distinct from a frozen receiver, which
+    // has a permanent answer and raises.
     const str = try RString.init(&rt.heap, "s", rt.cString);
     try testing.expectError(error.NotImplemented, rt.ivarSet(str, at_a, Value.fromInt(1)));
+}
+
+test "a frozen receiver raises FrozenError on an ivar store, and keeps the ivars it has" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    const at_a = try rt.intern("@a");
+    const at_b = try rt.intern("@b");
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+    const obj = scope.holdRef(try RObject.init(&rt.heap, rt.cObject));
+
+    try rt.ivarSet(obj.get(), at_a, Value.fromInt(1));
+    obj.get().freeze();
+
+    // A new name (which would transition the shape) and an overwrite of one it
+    // already has (which would not). Both raise.
+    try expectRaised(rt, &rt.eFrozenError, "can't modify frozen Object", rt.ivarSet(obj.get(), at_b, Value.fromInt(2)));
+    try expectRaised(rt, &rt.eFrozenError, "can't modify frozen Object", rt.ivarSet(obj.get(), at_a, Value.fromInt(3)));
+
+    // Reads are unaffected and the pre-freeze value is intact: `frozen` shares the
+    // shape word with `id`, so a careless write to either would show up here.
+    try testing.expectEqual(Value.fromInt(1), rt.ivarGet(obj.get(), at_a));
+    try testing.expectEqual(Value.qnil, rt.ivarGet(obj.get(), at_b));
+    try testing.expect(obj.get().isFrozen());
+}
+
+test "FrozenError names the receiver where that costs no dispatch" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    const at_a = try rt.intern("@a");
+    const one = Value.fromInt(1);
+
+    // `realClassOf` skips the metaclass, so a class reports `Class` and a module
+    // `Module` — the same pair CRuby prints.
+    const cls = try rt.defineClass("Sealed", rt.cObject);
+    cls.freeze();
+    try expectRaised(rt, &rt.eFrozenError, "can't modify frozen Class: Sealed", rt.ivarSet(cls, at_a, one));
+
+    const mod = try rt.defineModule("Locked");
+    mod.freeze();
+    try expectRaised(rt, &rt.eFrozenError, "can't modify frozen Module: Locked", rt.ivarSet(mod, at_a, one));
+
+    // Immediates are frozen by construction, so they reach the same raise. nil is
+    // top-level `self`, which makes `@a = 1` at the top level this error.
+    try expectRaised(rt, &rt.eFrozenError, "can't modify frozen NilClass: nil", rt.ivarSet(Value.qnil, at_a, one));
+    try expectRaised(rt, &rt.eFrozenError, "can't modify frozen TrueClass: true", rt.ivarSet(Value.qtrue, at_a, one));
+    try expectRaised(rt, &rt.eFrozenError, "can't modify frozen FalseClass: false", rt.ivarSet(Value.qfalse, at_a, one));
+
+    // No inspect suffix here: an Integer would need a dispatch to name itself.
+    try expectRaised(rt, &rt.eFrozenError, "can't modify frozen Integer", rt.ivarSet(one, at_a, one));
+}
+
+test "a frozen class refuses a constant assignment" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    const cls = try rt.defineClass("Shut", rt.cObject);
+    cls.freeze();
+
+    // `constAssign` is the Ruby-visible path and is where the check lives; `constSet`
+    // stays open because bootstrap builds the class graph through it.
+    try expectRaised(rt, &rt.eFrozenError, "can't modify frozen Class: Shut", rt.constAssign(cls, try rt.intern("K"), Value.fromInt(1)));
+    try rt.constSet(cls, try rt.intern("K"), Value.fromInt(1));
+}
+
+test "FrozenError is a RuntimeError, so a bare rescue catches it" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    // The reason the parent matters: `rescue => e` binds `StandardError`, and code
+    // that means to catch a frozen-object write writes `rescue RuntimeError` or less.
+    try testing.expectEqual(rt.eRuntimeError, rt.eFrozenError.cast(RClass).super);
+    try testing.expectEqual(rt.eStandardError, rt.eRuntimeError.cast(RClass).super);
 }
 
 test "an ivar keeps its value alive across a collection, and the cell is repointed" {
@@ -1395,6 +1498,96 @@ test "an ivar keeps its value alive across a collection, and the cell is repoint
     _ = rt.gc.collect(&rt.heap, rt);
 
     const kept = rt.ivarGet(rt.constGet(obj).?, at_a);
+    try testing.expect(rt.gc.isLive(kept));
+    try testing.expectEqualStrings("kept", kept.cast(RString).slice());
+}
+
+test "a class stores its own ivars, and a subclass does not inherit them" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    const at_a = try rt.intern("@a");
+    _ = try rt.defineClass("Parent", rt.cObject);
+    const parent = try rt.intern("Parent");
+
+    try testing.expectEqual(Value.qnil, rt.ivarGet(rt.constGet(parent).?, at_a));
+    try rt.ivarSet(rt.constGet(parent).?, at_a, Value.fromInt(1));
+    try testing.expectEqual(Value.fromInt(1), rt.ivarGet(rt.constGet(parent).?, at_a));
+
+    // Class-level ivars are per-class storage, not looked up along the ancestor
+    // chain — CRuby answers nil here too.
+    _ = try rt.defineClass("Child", rt.constGet(parent).?);
+    try testing.expectEqual(Value.qnil, rt.ivarGet(rt.constGet(try rt.intern("Child")).?, at_a));
+}
+
+test "a module and a singleton class have field storage too" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    const at_a = try rt.intern("@a");
+
+    // All three go through `RClass.initWithLayout`, so all three are born spilled
+    // with a fields cell. A singleton is the case that would break first if only
+    // `.class` were wired up.
+    const mod = try rt.defineModule("M");
+    try rt.ivarSet(mod, at_a, Value.fromInt(1));
+    try testing.expectEqual(Value.fromInt(1), rt.ivarGet(mod, at_a));
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+    const obj = scope.holdRef(try RObject.init(&rt.heap, rt.cObject));
+    const meta = scope.holdRef(try rt.singletonClassOf(obj.get()));
+    try rt.ivarSet(meta.get(), at_a, Value.fromInt(2));
+    try testing.expectEqual(Value.fromInt(2), rt.ivarGet(meta.get(), at_a));
+}
+
+test "a class past its initial fields capacity regrows and keeps every ivar" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    _ = try rt.defineClass("Wide", rt.cObject);
+    const wide = try rt.intern("Wide");
+
+    // A class is born `.spilled` with room for `RClass.initial_fields_cap`, so this
+    // crosses into `ensureFields`' grow-and-copy path. It stays spilled: there is no
+    // embedded stage to leave.
+    const names = [_][]const u8{ "@a", "@b", "@c", "@d", "@e", "@f", "@g" };
+    for (names, 0..) |n, i| {
+        try rt.ivarSet(rt.constGet(wide).?, try rt.intern(n), Value.fromInt(@intCast(i)));
+    }
+    for (names, 0..) |n, i| {
+        try testing.expectEqual(Value.fromInt(@intCast(i)), rt.ivarGet(rt.constGet(wide).?, try rt.intern(n)));
+    }
+    try testing.expectEqual(.spilled, rt.constGet(wide).?.header().shape().layout);
+}
+
+test "a class ivar keeps its value alive across a collection" {
+    if (build_options.gc_backend != .zig) return error.SkipZigTest;
+
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    const at_a = try rt.intern("@a");
+    _ = try rt.defineClass("Holder", rt.cObject);
+    const holder = try rt.intern("Holder");
+
+    // Reachable only through the class's fields cell, so this fails unless
+    // `forEachReference`'s `.class` arm reports `fields`. Allocated and rooted before
+    // the receiver is read, for the `-Dgc-stress` reason the object version documents.
+    {
+        const scope = rt.heap.scope();
+        defer scope.release();
+        const val = scope.holdRef(try RString.init(&rt.heap, "kept", rt.cString));
+        try rt.ivarSet(rt.constGet(holder).?, at_a, val.get());
+    }
+
+    _ = rt.gc.collect(&rt.heap, rt);
+
+    const kept = rt.ivarGet(rt.constGet(holder).?, at_a);
     try testing.expect(rt.gc.isLive(kept));
     try testing.expectEqualStrings("kept", kept.cast(RString).slice());
 }
@@ -1568,12 +1761,13 @@ test "a class held only by its constant survives a collection with nothing execu
     // Counted rather than probed by address. `isLive(foo)` would be the direct
     // question, but a reclaimed address can be handed straight back to a survivor's
     // relocated copy in the same sweep, so under `gc_compact` it answers "still
-    // live" for a cell that is long gone. The class and its classpath string are the
-    // two cells that lose their last reference here.
+    // live" for a cell that is long gone. The class, its classpath string, and the
+    // `RFields` holding its class-level ivars are the three cells that lose their
+    // last reference here.
     const before = rt.gc.cellCount();
     _ = try rt.defineConst("Foo", .qnil);
     _ = rt.gc.collect(&rt.heap, rt);
-    try testing.expectEqual(before - 2, rt.gc.cellCount());
+    try testing.expectEqual(before - 3, rt.gc.cellCount());
 }
 
 test "a core class outlives its own constant, because the class table roots it too" {

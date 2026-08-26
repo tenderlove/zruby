@@ -7,6 +7,7 @@ const Gc = @import("gc.zig").Gc;
 const Heap = @import("heap.zig").Heap;
 
 const RString = @import("string.zig").RString;
+const RFields = object.RFields;
 const RArray = @import("array.zig").RArray;
 const RMethod = @import("method.zig").RMethod;
 const RCRef = @import("method.zig").RCRef;
@@ -20,6 +21,12 @@ const SymbolTable = symbol.SymbolTable;
 
 pub const RClass = struct {
     header: ObjectHeader,
+    /// This class's own ivars, always present and always an `RFields`. It sits at
+    /// exactly the offset where a spilled `RObject` keeps its fields pointer, so a
+    /// class is just an object that skipped the embedded stage and every accessor
+    /// in `object.zig` works on it unchanged. No default, deliberately: a
+    /// construction site that forgot it would read ivars out of `absent`.
+    fields: Value,
     super: Value,
     classpath: Value,
     constants: Value = Value.absent,
@@ -30,7 +37,14 @@ pub const RClass = struct {
     attached: Value = Value.absent,
     size_estimate: usize = 0,
 
+    comptime {
+        std.debug.assert(@offsetOf(RClass, "fields") == @sizeOf(ObjectHeader));
+    }
+
     pub const Constant = struct { name: SymbolId, value: Value };
+
+    /// Slots in a class's initial `RFields`
+    const initial_fields_cap: u8 = 4;
 
     /// Slots in a class's first `ConstTable`. Small: most classes name a handful of
     /// constants, and the table grows (spills to a bigger cell) once that lands.
@@ -62,10 +76,19 @@ pub const RClass = struct {
         const meta = scope.holdRef(class);
         const att = scope.holdRef(attached);
 
+        const flds = scope.holdRef(try RFields.init(mem, initial_fields_cap));
+
         const words = try mem.allocCell(@sizeOf(RClass));
         const cls: *RClass = @ptrCast(words.ptr);
         cls.* = .{
-            .header = .{ .bits = .{ .layout = layout }, .class = meta.get() },
+            // Born `.spilled`: the fields cell is the storage, so there is no
+            // embedded stage and no transition to one. `capacity` is the single
+            // word `fields` occupies.
+            .header = .{ .bits = .{
+                .layout = layout,
+                .shape = .{ .id = .root, .layout = .spilled, .capacity = 1 },
+            }, .class = meta.get() },
+            .fields = flds.get(),
             .super = sup.get(),
             .classpath = path.get(),
             .attached = att.get(),
