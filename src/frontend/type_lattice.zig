@@ -1,0 +1,289 @@
+const std = @import("std");
+const ir = @import("ir.zig");
+const Insn = ir.InstructionListNode;
+const BasicBlock = @import("basic_block.zig").BasicBlock;
+
+pub const Atom = enum {
+    fixnum,
+    flonum,
+    symbol,
+    nil,
+    true_,
+    false_,
+    string,
+    array,
+    hash,
+    class,
+    module,
+    object,
+    exception,
+    data,
+    io,
+    cref,
+    block,
+};
+
+const Atoms = std.EnumSet(Atom);
+
+const falsy: Atoms = .initMany(&.{ .nil, .false_ });
+
+/// An element of the lattice: every type a value might be at runtime.
+pub const TypeSet = struct {
+    atoms: Atoms,
+
+    /// Nothing reaches this value.
+    pub const bottom: TypeSet = .{ .atoms = .empty };
+
+    /// Could be anything.
+    pub const top: TypeSet = .{ .atoms = .full };
+
+    pub fn initOne(atom: Atom) TypeSet {
+        return .{ .atoms = .initOne(atom) };
+    }
+
+    pub fn initMany(atoms: []const Atom) TypeSet {
+        return .{ .atoms = .initMany(atoms) };
+    }
+
+    pub fn meet(self: TypeSet, other: TypeSet) TypeSet {
+        return .{ .atoms = self.atoms.unionWith(other.atoms) };
+    }
+
+    pub fn eql(self: TypeSet, other: TypeSet) bool {
+        return self.atoms.eql(other.atoms);
+    }
+
+    pub fn contains(self: TypeSet, atom: Atom) bool {
+        return self.atoms.contains(atom);
+    }
+
+    pub fn isBottom(self: TypeSet) bool {
+        return self.atoms.count() == 0;
+    }
+
+    pub fn isOnly(self: TypeSet, atom: Atom) bool {
+        return self.atoms.count() == 1 and self.contains(atom);
+    }
+
+    pub fn cannotBe(self: TypeSet, atom: Atom) bool {
+        return !self.isBottom() and !self.contains(atom);
+    }
+
+    pub fn definitelyTruthy(self: TypeSet) bool {
+        return !self.isBottom() and self.atoms.intersectWith(falsy).count() == 0;
+    }
+
+    pub fn definitelyFalsy(self: TypeSet) bool {
+        return !self.isBottom() and self.atoms.subsetOf(falsy);
+    }
+};
+
+fn transfer(insn: *Insn, types: []const TypeSet) TypeSet {
+    return switch (insn.data) {
+        // `loadi` lowers through `fixnum()`, and `fixaddi` asserts the sum still
+        // fits — prizm has no bignum to fall out to.
+        .loadi, .fixnum_add_imm => .initOne(.fixnum),
+        .loadfloat => .initOne(.flonum),
+        // `anytostring` is `rb_obj_as_string_result`: a String or nothing.
+        .loadstr, .dupstr, .anytostring, .concatstring => .initOne(.string),
+        .loadsym => .initOne(.symbol),
+        .loadnil => .initOne(.nil),
+        .loadtrue => .initOne(.true_),
+        .loadfalse => .initOne(.false_),
+        // Both go through `Value.fromBool`.
+        .tst, .isstring => .initMany(&.{ .true_, .false_ }),
+        .new_array, .gather_rest => .initOne(.array),
+        .new_hash => .initOne(.hash),
+        .makeblock => .initOne(.block),
+        .loadcref => .initOne(.cref),
+
+        .phi => |p| {
+            var set: TypeSet = .bottom;
+            for (p.params.items) |param| set = set.meet(types[param.resolve().id]);
+            return set;
+        },
+
+        // `loadblock` reads the frame's block slot, which is nil when the caller
+        // passed no block. `param_layout` is not a Ruby value at all — it is a
+        // packed CallInfo, and nothing asks it for a type.
+        .loadblock,
+        .param_layout,
+        .aset,
+        .call,
+        .define_method,
+        .definesmethod,
+        .define_module,
+        .define_class,
+        .checkblock,
+        .blockself,
+        .invokeblock,
+        .invokebuiltin,
+        .getparam,
+        .get_ep,
+        .getlocal,
+        .setlocal,
+        .get_global,
+        .set_global,
+        .getiv,
+        .setiv,
+        .cond,
+        .jump,
+        .leave,
+        .get_constant,
+        .set_constant,
+        .get_cbase,
+        .getexception,
+        => .top,
+    };
+}
+
+pub fn analyze(mem: std.mem.Allocator, rpo: []const *BasicBlock, insn_count: u64) ![]TypeSet {
+    const types = try mem.alloc(TypeSet, insn_count);
+    @memset(types, .bottom);
+
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (rpo) |block| {
+            var it = block.instructionIter(.{});
+            while (it.next()) |insn| {
+                const next = transfer(insn, types);
+                if (!next.eql(types[insn.id])) {
+                    types[insn.id] = next;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    return types;
+}
+
+pub fn fold(rpo: []const *BasicBlock, types: []const TypeSet) usize {
+    var folded: usize = 0;
+
+    for (rpo) |block| {
+        var it = block.instructionIter(.{});
+        while (it.next()) |insn| {
+            switch (insn.data) {
+                .isstring => |x| {
+                    const set = types[x.in.resolve().id];
+                    // Both directions are useful: `"#{1}"` proves the test false
+                    // and keeps its dispatch.
+                    if (set.isOnly(.string)) {
+                        insn.data = .{ .loadtrue = .{} };
+                    } else if (set.cannotBe(.string)) {
+                        insn.data = .{ .loadfalse = .{} };
+                    } else continue;
+                    folded += 1;
+                },
+                .tst => |x| {
+                    const set = types[x.in.resolve().id];
+                    if (set.definitelyTruthy()) {
+                        insn.data = .{ .loadtrue = .{} };
+                    } else if (set.definitelyFalsy()) {
+                        insn.data = .{ .loadfalse = .{} };
+                    } else continue;
+                    folded += 1;
+                },
+                .cond => |c| {
+                    // Identical targets are `cleanPass`'s job; this only handles a
+                    // condition the lattice determined. Asking the lattice rather
+                    // than looking for a `loadtrue` operand matters: a short-circuit
+                    // `&&` hands `cond` a raw value with no `tst` in front of it.
+                    if (c.truthy == c.falsy) continue;
+                    const set = types[c.condition.resolve().id];
+                    const taken, const dropped = if (set.definitelyTruthy())
+                        .{ c.truthy, c.falsy }
+                    else if (set.definitelyFalsy())
+                        .{ c.falsy, c.truthy }
+                    else
+                        continue;
+
+                    insn.data = .{ .jump = .{ .target = taken } };
+                    dropped.removePredecessor(block);
+                    folded += 1;
+                },
+                else => {},
+            }
+        }
+    }
+
+    return folded;
+}
+
+test "the lattice's meet is set union" {
+    const a: TypeSet = .initOne(.string);
+    const b: TypeSet = .initOne(.fixnum);
+    const m = a.meet(b);
+
+    try std.testing.expect(m.contains(.string));
+    try std.testing.expect(m.contains(.fixnum));
+    try std.testing.expect(m.eql(.initMany(&.{ .string, .fixnum })));
+
+    // Idempotent, and ⊥ is the identity.
+    try std.testing.expect(a.meet(a).eql(a));
+    try std.testing.expect(a.meet(.bottom).eql(a));
+    try std.testing.expect(a.meet(.top).eql(.top));
+}
+
+test "the lattice's bottom answers no to every question" {
+    // ⊥ at fixpoint means unreachable, not "both". Folding on it would rewrite
+    // code the sweep is about to delete.
+    const bottom: TypeSet = .bottom;
+    try std.testing.expect(!bottom.isOnly(.string));
+    try std.testing.expect(!bottom.cannotBe(.string));
+    try std.testing.expect(!bottom.definitelyTruthy());
+    try std.testing.expect(!bottom.definitelyFalsy());
+}
+
+test "the lattice's top answers no to every question" {
+    const top: TypeSet = .top;
+    try std.testing.expect(!top.isOnly(.string));
+    try std.testing.expect(!top.cannotBe(.string));
+    try std.testing.expect(!top.definitelyTruthy());
+    try std.testing.expect(!top.definitelyFalsy());
+}
+
+test "truthiness falls out of the lattice's atoms" {
+    // Nothing in the lattice says a String is truthy. It is truthy because it is
+    // not nil and not false, which is exactly what the runtime checks.
+    const str: TypeSet = .initOne(.string);
+    try std.testing.expect(str.definitelyTruthy());
+    try std.testing.expect(!str.definitelyFalsy());
+
+    // 0 is truthy in Ruby, and the lattice gets that for free too.
+    const zero: TypeSet = .initOne(.fixnum);
+    try std.testing.expect(zero.definitelyTruthy());
+
+    for ([_]Atom{ .nil, .false_ }) |atom| {
+        const set: TypeSet = .initOne(atom);
+        try std.testing.expect(set.definitelyFalsy());
+        try std.testing.expect(!set.definitelyTruthy());
+    }
+
+    // `{nil, false}` is still decidable — both arms are falsy.
+    const both: TypeSet = .initMany(&.{ .nil, .false_ });
+    try std.testing.expect(both.definitelyFalsy());
+    try std.testing.expect(!both.definitelyTruthy());
+
+    // One falsy atom mixed with a truthy one is not.
+    const mixed: TypeSet = .initMany(&.{ .nil, .string });
+    try std.testing.expect(!mixed.definitelyFalsy());
+    try std.testing.expect(!mixed.definitelyTruthy());
+}
+
+test "the lattice proves with isOnly and refutes with cannotBe" {
+    const str: TypeSet = .initOne(.string);
+    try std.testing.expect(str.isOnly(.string));
+    try std.testing.expect(!str.cannotBe(.string));
+
+    const num: TypeSet = .initOne(.fixnum);
+    try std.testing.expect(!num.isOnly(.string));
+    try std.testing.expect(num.cannotBe(.string));
+
+    // A String-or-Symbol value proves neither.
+    const either: TypeSet = .initMany(&.{ .string, .symbol });
+    try std.testing.expect(!either.isOnly(.string));
+    try std.testing.expect(!either.cannotBe(.string));
+}

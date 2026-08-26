@@ -3437,12 +3437,15 @@ test "a parallel copy that swaps a register with a slot goes through the spare" 
     try std.testing.expect(found);
 }
 
-/// `a = 1; if a; b = 2; else; b = 3; end; puts a; puts b` — four blocks: entry,
+/// `a = $a; if a; b = 2; else; b = 3; end; puts a; puts b` — four blocks: entry,
 /// the two arms, and a join that reads `a`. The stage-3 tests below hang a
 /// handler on the arms and look at what changes.
+///
+/// The condition is a global read rather than a literal so the type lattice cannot
+/// decide it: a literal would fold the branch away and leave one block.
 fn branchingScope(mem: std.mem.Allocator) !*Function {
     return function_mod.compileScope(mem,
-        \\ a = 1
+        \\ a = $a
         \\ if a
         \\   b = 2
         \\ else

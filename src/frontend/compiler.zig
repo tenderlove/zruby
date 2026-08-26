@@ -1670,16 +1670,21 @@ test "adjacent literals are joined at compile time, so the frozen one is shareab
 
 test "an interpolation allocates whatever the comment says" {
     // Ruby's `"#{x}"` is always a fresh mutable String. The single-part case is the one
-    // that needs saying so: `anytostring` passes a String straight through rather than
-    // copying it, so without the `dupstr` this would hand back `s` itself — and under
-    // the comment, hand back the frozen literal `s` is bound to.
+    // that needs saying so: nothing on the String path copies, so without the `dupstr`
+    // this would hand back `s` itself — and under the comment, hand back the frozen
+    // literal `s` is bound to.
+    //
+    // Proving the type makes that the *only* thing standing in the way: the lattice
+    // folds the test, the branch, and `anytostring` out, so the copy is load-bearing on
+    // its own. Under the comment `s = "q"` needs no copy of its own, so the one `dupstr`
+    // left is the interpolation's.
     const cfg = try compileString(testing.allocator,
         \\# frozen_string_literal: true
         \\s = "q"
         \\"#{s}"
     );
     defer cfg.deinit();
-    try testing.expectEqual(1, countInsn(cfg, .anytostring));
+    try testing.expectEqual(0, countInsn(cfg, .anytostring));
     try testing.expectEqual(1, countInsn(cfg, .dupstr));
 }
 
@@ -1687,8 +1692,12 @@ test "an interpolated part tests for a String before it dispatches to_s" {
     // CRuby's `objtostring` returns a String receiver untouched without looking `to_s`
     // up at all, so the dispatch has to sit behind a runtime type test rather than in
     // front of every part.
+    //
+    // A global read, so the type lattice cannot prove anything about the part and the
+    // whole diamond survives to be counted. `get_global` also keeps the `call` count
+    // honest — a receiverless `something` would add a dispatch of its own.
     const cfg = try compileString(testing.allocator,
-        \\x = 1
+        \\x = $x
         \\"a#{x}b"
     );
     defer cfg.deinit();
@@ -1702,7 +1711,7 @@ test "an interpolated part tests for a String before it dispatches to_s" {
 
     // Two parts, two tests — the guard is per-part, not per-string.
     const two = try compileString(testing.allocator,
-        \\x = 1
+        \\x = $x
         \\"a#{x}b#{x}c"
     );
     defer two.deinit();
@@ -1712,6 +1721,121 @@ test "an interpolated part tests for a String before it dispatches to_s" {
     const literal = try compileString(testing.allocator, "\"a\" \"b\"");
     defer literal.deinit();
     try testing.expectEqual(0, countInsn(literal, .isstring));
+}
+
+test "the type lattice folds a type test it can decide" {
+    // A String part needs no test at all: the lattice proves `isstring` true, the fold
+    // rewrites it to `true`, and the branch, the dispatch, `anytostring` and the merge
+    // phi all go with it. This is what `x = "foo"; puts "hello #{x} world"` compiles to.
+    const known = try compileString(testing.allocator,
+        \\x = "foo"
+        \\"hello #{x} world"
+    );
+    defer known.deinit();
+    for ([_]ir.InstructionName{ .isstring, .cond, .phi, .call, .anytostring }) |name| {
+        try testing.expectEqual(0, countInsn(known, name));
+    }
+    // What is left is the concatenation itself.
+    try testing.expectEqual(2, countInsn(known, .concatstring));
+
+    // The other direction, which is the half a yes/no/maybe answer would get wrong: an
+    // Integer part proves the test *false*, so the check disappears but the dispatch
+    // it was guarding stays.
+    const refuted = try compileString(testing.allocator, "\"a#{1}b\"");
+    defer refuted.deinit();
+    try testing.expectEqual(0, countInsn(refuted, .isstring));
+    try testing.expectEqual(0, countInsn(refuted, .cond));
+    try testing.expectEqual(0, countInsn(refuted, .phi));
+    try testing.expectEqual(1, countInsn(refuted, .call));
+    try testing.expectEqual(1, countInsn(refuted, .anytostring));
+}
+
+test "the type lattice folds a branch on a condition it can decide" {
+    // Truthiness is not an atom — it is a question asked of the atom set — so every one
+    // of these folds for the same reason: the set is disjoint from {nil, false}, or
+    // contained in it.
+    const truthy = [_][]const u8{
+        "x = true\nif x then 1 else 2 end",
+        "x = \"s\"\nif x then 1 else 2 end",
+        // 0 is truthy in Ruby, and the lattice never had to be told.
+        "x = 0\nif x then 1 else 2 end",
+        ":sym && 1",
+    };
+    for (truthy) |src| {
+        const cfg = try compileString(testing.allocator, src);
+        defer cfg.deinit();
+        for ([_]ir.InstructionName{ .tst, .cond, .phi }) |name| {
+            try testing.expectEqual(0, countInsn(cfg, name));
+        }
+        try testing.expectEqual(1, countInsn(cfg, .loadi));
+    }
+
+    const falsy = [_][]const u8{
+        "x = nil\nif x then 1 else 2 end",
+        "x = false\nif x then 1 else 2 end",
+    };
+    for (falsy) |src| {
+        const cfg = try compileString(testing.allocator, src);
+        defer cfg.deinit();
+        for ([_]ir.InstructionName{ .tst, .cond, .phi }) |name| {
+            try testing.expectEqual(0, countInsn(cfg, name));
+        }
+        try testing.expectEqual(1, countInsn(cfg, .loadi));
+    }
+
+    // A short-circuit hands `cond` a raw value with no `tst` in front of it, so this
+    // only folds if the fold asks the lattice rather than looking for a `true` operand.
+    const short_circuit = try compileString(testing.allocator, "x = $x\n\"s\" && x");
+    defer short_circuit.deinit();
+    try testing.expectEqual(0, countInsn(short_circuit, .cond));
+    try testing.expectEqual(0, countInsn(short_circuit, .phi));
+}
+
+test "the type lattice folds nothing it cannot prove" {
+    // A parameter is the top of the lattice, and so is anything a call returns. Nothing
+    // here is decidable, so the diamond has to survive intact.
+    const outer = try compileString(testing.allocator,
+        \\def f(x)
+        \\  if x then 1 else 2 end
+        \\end
+    );
+    defer outer.deinit();
+    const body = outer.children[0];
+    try testing.expectEqual(1, countInsn(body, .tst));
+    try testing.expectEqual(1, countInsn(body, .cond));
+    try testing.expectEqual(1, countInsn(body, .phi));
+
+    // A String on one path and an Integer on the other meets to {string, fixnum},
+    // which proves neither answer. The loop matters: on the first round the back edge
+    // is still bottom, so an analysis that stopped there would wrongly conclude
+    // {string} and fold the test to `true`.
+    const loop = try compileString(testing.allocator,
+        \\x = "a"
+        \\i = 0
+        \\while i < 3
+        \\  x = 1
+        \\  i = i + 1
+        \\end
+        \\"v#{x}"
+    );
+    defer loop.deinit();
+    try testing.expectEqual(1, countInsn(loop, .isstring));
+    try testing.expectEqual(1, countInsn(loop, .anytostring));
+
+    // Same loop with both paths agreeing folds, which is what makes the case above a
+    // statement about the meet rather than about loops being opaque.
+    const agreeing = try compileString(testing.allocator,
+        \\x = "a"
+        \\i = 0
+        \\while i < 3
+        \\  x = "b"
+        \\  i = i + 1
+        \\end
+        \\"v#{x}"
+    );
+    defer agreeing.deinit();
+    try testing.expectEqual(0, countInsn(agreeing, .isstring));
+    try testing.expectEqual(0, countInsn(agreeing, .anytostring));
 }
 
 fn locationOf(cfg: *function.Function, name: ir.InstructionName) !source.Location {

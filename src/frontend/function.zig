@@ -8,6 +8,7 @@ const BasicBlock = @import("basic_block.zig").BasicBlock;
 const memory_ssa = @import("memory_ssa.zig");
 const source = @import("../source.zig");
 const heap_ssa = @import("heap_ssa.zig");
+const type_lattice = @import("type_lattice.zig");
 const primitive = @import("../primitive.zig");
 const BitMap = std.DynamicBitSetUnmanaged;
 
@@ -271,6 +272,33 @@ pub const Function = struct {
         return freed;
     }
 
+    /// Whether an empty block (a bare jump) can be threaded out by pointing its
+    /// predecessors straight at its target. Two cases where it cannot:
+    ///
+    /// - No predecessors. Nothing points at it, so there is nothing to rethread,
+    ///   and the splice would drop the target's predecessor entry while leaving
+    ///   the phi operand that rode that edge. `sweepUnreachable` removes both.
+    ///
+    /// - A predecessor already reaches the target directly, and the target has a
+    ///   phi. Threading would make that block arrive on two edges, so the phi
+    ///   would need two different values from one predecessor — a select, which
+    ///   this IR does not have. Worse, the cond would then have identical targets
+    ///   and rewrite 1 would drop one of the two values on the floor. Left alone,
+    ///   the graph stays an honest diamond.
+    fn canThreadEmptyBlock(b: *BasicBlock, target: *BasicBlock) bool {
+        if (b.predecessors.items.len == 0) return false;
+
+        var phis = target.phiIter();
+        if (phis.next() == null) return true;
+
+        for (b.predecessors.items) |pred| {
+            for (target.predecessors.items) |existing| {
+                if (pred == existing) return false;
+            }
+        }
+        return true;
+    }
+
     fn cleanPass(mem: std.mem.Allocator, rpo_blocks: []const *BasicBlock) !bool {
         var changed: bool = false;
 
@@ -348,16 +376,9 @@ pub const Function = struct {
                 if (c.truthy == c.falsy) {
                     const succ = c.truthy;
 
-                    // rewrite to a direct jump
+                    // rewrite to a direct jump, dropping one of the two edges
                     last.data = .{ .jump = .{ .target = succ } };
-
-                    // unlink one edge from succ phis
-                    const idx = succ.predIndexOf(b);
-                    var phis = succ.phiIter();
-                    while (phis.next()) |phi| {
-                        _ = phi.data.phi.params.orderedRemove(idx);
-                    }
-                    _ = succ.predecessors.orderedRemove(idx);
+                    succ.removePredecessor(b);
                     changed = true;
                 }
             }
@@ -372,7 +393,7 @@ pub const Function = struct {
                 // If the block is empty (a single jump insn), splice it out:
                 // point each of its predecessors at the jump target. Don't touch
                 // the entry block — it's held by Function.head and can't be freed.
-                if (b.isEmpty() and !b.entry) {
+                if (b.isEmpty() and !b.entry and canThreadEmptyBlock(b, target)) {
                     // Are self loops even possible?
                     std.debug.assert(b != target);
 
@@ -436,6 +457,13 @@ pub const Function = struct {
         }
     }
 
+    fn foldTypeTests(mem: std.mem.Allocator, rpo: []const *BasicBlock) !usize {
+        const insn_count = try numberInsns(rpo);
+        const types = try type_lattice.analyze(mem, rpo, insn_count);
+        defer mem.free(types);
+        return type_lattice.fold(rpo, types);
+    }
+
     fn simplify(mem: std.mem.Allocator, head: *BasicBlock, memory_table: *const memory_ssa.Table) ![]const *BasicBlock {
         while (true) {
             const rpo = try reversePostOrder(mem, head);
@@ -445,8 +473,10 @@ pub const Function = struct {
 
             const stores_removed = try heap_ssa.eliminateDeadStores(mem, rpo);
 
+            const folded = try foldTypeTests(mem, rpo);
+
             const changed = try cleanPass(mem, rpo);
-            if (!changed and forwarded == 0 and stores_removed == 0) {
+            if (!changed and forwarded == 0 and stores_removed == 0 and folded == 0) {
                 for (rpo, 0..) |b, i| b.name = i;
                 if (std.debug.runtime_safety) assertNoEmptyPhis(rpo);
                 return rpo;
@@ -1237,8 +1267,11 @@ test "jumps targets get predecessors" {
 test "if without else evaluates to nil on false path" {
     const allocator = std.testing.allocator;
 
+    // A global read for the condition: this test is about the shape an
+    // if-without-else builds, and a literal condition would let the type lattice
+    // fold the diamond away before it could be looked at.
     const cfg = try compileScope(allocator,
-        \\ x = if false then 1 end
+        \\ x = if $c then 1 end
     );
     defer cfg.deinit();
 
@@ -1796,8 +1829,9 @@ test "a local assigned only in a rescue reads back as the entry seed" {
 test "an arm that skips an assignment feeds the entry seed into the merge phi" {
     const allocator = std.testing.allocator;
 
+    // Opaque condition, so the lattice leaves the phi in place to be inspected.
     const cfg = try compileScope(allocator,
-        \\ y = 5 if false
+        \\ y = 5 if $c
         \\ y
     );
     defer cfg.deinit();
@@ -1915,8 +1949,10 @@ fn expectFullySimplified(cfg: *Function) !void {
             .cond => |c| try std.testing.expect(c.truthy != c.falsy),
             .jump => |j| {
                 // No removable empty block: a non-entry block that is just a
-                // bare jump would have been threaded away.
-                if (!b.entry) try std.testing.expect(!b.isEmpty());
+                // bare jump would have been threaded away, unless threading it
+                // would have merged two phi inputs (see canThreadEmptyBlock).
+                if (!b.entry and Function.canThreadEmptyBlock(b, j.target))
+                    try std.testing.expect(!b.isEmpty());
                 // No mergeable straight line: a jump whose target has a single
                 // predecessor would have been combined into this block.
                 try std.testing.expect(j.target.predecessors.items.len != 1);
@@ -1925,8 +1961,12 @@ fn expectFullySimplified(cfg: *Function) !void {
         }
     }
 
-    // And the whole thing is a fixpoint. cleanPass renumbers/renumbers ids as a
-    // side effect, so run it last — the caller deinits the cfg right after.
+    // And the whole thing is a fixpoint. Both of these renumber ids as a side
+    // effect, so run them last — the caller deinits the cfg right after.
+    //
+    // Nothing the type lattice can still decide: a surviving `tst`, `isstring`, or
+    // `cond` on a determined operand means the fold missed a round.
+    try std.testing.expectEqual(0, try Function.foldTypeTests(cfg.mem, cfg.blocks));
     try std.testing.expect(!try Function.cleanPass(cfg.mem, cfg.blocks));
 }
 

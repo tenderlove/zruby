@@ -288,6 +288,15 @@ pub const BasicBlock = struct {
         try self.predecessors.append(alloc, predecessor);
     }
 
+    pub fn removePredecessor(self: *BasicBlock, pred: *BasicBlock) void {
+        const idx = self.predIndexOf(pred);
+        var phis = self.phiIter();
+        while (phis.next()) |phi| {
+            _ = phi.data.phi.params.orderedRemove(idx);
+        }
+        _ = self.predecessors.orderedRemove(idx);
+    }
+
     pub fn pushVoidInsn(self: *BasicBlock, node: *Insn) void {
         std.debug.assert(!self.filled);
         switch (node.data) {
