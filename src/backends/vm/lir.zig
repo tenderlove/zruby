@@ -144,6 +144,34 @@ pub const LirInsn = union(enum) {
     drop_args: struct { count: u16 },
     param_layout: struct { dst: Reg },
     gather_rest: struct { dst: Reg, first: u16, layout: Reg },
+
+    pub fn canRaise(self: LirInsn) bool {
+        return switch (self) {
+            // Enters another frame, which can raise whatever it likes.
+            .call, .invoke_block, .invoke_builtin => true,
+
+            // Raises without entering a frame: a missing constant is a NameError, a
+            // missing block a LocalJumpError, a frozen receiver a FrozenError.
+            .get_constant, .set_constant, .check_block, .aset => true,
+            .set_ivar, .get_ivar => true,
+            .new_hash, .new_array, .new_string, .concatstring, .anytostring => true,
+            .define_method, .definesmethod, .define_class, .define_module, .make_block => true,
+            .gather_rest, .param_layout => true,
+
+            // Register and slot traffic, constants, and control flow inside this
+            // frame. `fixnum_add_imm` is here because it asserts its operand and its
+            // result rather than checking them: a violation is a bug in the guard
+            // that let it be emitted, not an exception.
+            .mov, .load, .store, .load_cref, .load_block => false,
+            .load_const, .load_symbol, .get_cbase, .tst, .fixnum_add_imm => false,
+            .block_self, .push2, .pop2 => false,
+            .frame_setup, .frame_teardown => false,
+            .jump, .brif, .leave => false,
+            .get_ep, .getlocal, .setlocal => false,
+            .get_exception, .set_global, .get_global => false,
+            .push_arg, .load_incoming, .drop_args => false,
+        };
+    }
 };
 
 /// Allocate registers for `func` and lower it to a flat LIR.
@@ -2040,12 +2068,36 @@ pub fn printFunction(
     insns: []const LirInsn,
     w: *std.Io.Writer,
 ) !void {
+    try printFunctionWith(mem, name, insns, null, w);
+}
+
+pub const Position = struct {
+    path: []const u8,
+    line: u32,
+    column: u32,
+};
+
+pub fn printFunctionWith(
+    mem: std.mem.Allocator,
+    name: []const u8,
+    insns: []const LirInsn,
+    positions: ?[]const ?Position,
+    w: *std.Io.Writer,
+) !void {
     try w.print("function %{s}() {{\n", .{name});
-    try printBody(mem, insns, w);
+    try printBody(mem, insns, positions, w);
     try w.print("}}\n\n", .{});
 }
 
-fn printBody(mem: std.mem.Allocator, insns: []const LirInsn, w: *std.Io.Writer) !void {
+/// Column the position comment starts at, matching the HIR printer's.
+const position_column = 40;
+
+fn printBody(
+    mem: std.mem.Allocator,
+    insns: []const LirInsn,
+    positions: ?[]const ?Position,
+    w: *std.Io.Writer,
+) !void {
     // Which instructions something branches to. In a flat list this is the only
     // thing distinguishing a loop header or a critical-edge stub from an ordinary
     // run of instructions, so it gets a margin column of its own.
@@ -2068,8 +2120,32 @@ fn printBody(mem: std.mem.Allocator, insns: []const LirInsn, w: *std.Io.Writer) 
         try w.print("{s}", .{if (targeted[i]) ">" else " "});
         try w.splatByteAll(' ', pos_width - digits(i) + 2);
         try w.print("{d}   ", .{i});
-        try printInsn(insn, w);
-        try w.print("\n", .{});
+
+        const all = positions orelse {
+            try printInsn(insn, w);
+            try w.print("\n", .{});
+            continue;
+        };
+
+        // Rendered into a buffer first because the comment is aligned, and the width
+        // is not known until the instruction has been printed.
+        var buf: [512]u8 = undefined;
+        var line = std.Io.Writer.fixed(&buf);
+        printInsn(insn, &line) catch {
+            // Too long to align. Print it plain and skip the comment rather than
+            // truncate the instruction.
+            try printInsn(insn, w);
+            try w.print("\n", .{});
+            continue;
+        };
+        const text = line.buffered();
+        try w.writeAll(text);
+        try w.splatByteAll(' ', (position_column -| text.len) + 1);
+        if (all[i]) |pos| {
+            try w.print("; {s}:{d}:{d}\n", .{ pos.path, pos.line, pos.column });
+        } else {
+            try w.print("; -\n", .{});
+        }
     }
 }
 

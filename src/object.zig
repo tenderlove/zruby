@@ -354,6 +354,8 @@ fn baseSizeOf(v: Value) usize {
             v.cast(RISeq).insn_len,
             v.cast(RISeq).catch_len,
             v.cast(RISeq).sym_len,
+            v.cast(RISeq).origin_len,
+            v.cast(RISeq).site_len,
         ),
         // The hash handle is fixed-size; its entries/bins live in the store below.
         .hash => @sizeOf(hash.RHash),

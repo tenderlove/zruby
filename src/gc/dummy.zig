@@ -878,6 +878,7 @@ test "an ISeq's operand pools are traced, so a heap constant in one is not garba
         &.{@as(@import("../symbol.zig").SymbolId, @fromBackingInt(@intCast(2)))},
         &.{},
         Value.absent,
+        .{},
     );
     const garbage = try RString.init(&heap, "unrooted garbage", Value.absent);
 
@@ -916,13 +917,13 @@ test "a child ISeq is reachable only through its parent, and dies with it" {
     // and nothing else names at all. This is what `define_method` will need, and the
     // reason a malloc'd ISeq could never be the target of a method-table edge.
     var child_words = [_]u64{1};
-    const child = try RISeq.init(&heap, @fromBackingInt(@intCast(1)), &child_words, Value.absent, Value.absent, Value.absent, &.{}, &.{}, Value.absent);
+    const child = try RISeq.init(&heap, @fromBackingInt(@intCast(1)), &child_words, Value.absent, Value.absent, Value.absent, &.{}, &.{}, Value.absent, .{});
 
     const children = try ArrayBuffer.init(&heap, 1);
     children.cast(ArrayBuffer).push(&heap, child);
 
     var parent_words = [_]u64{2};
-    const parent = try RISeq.init(&heap, @fromBackingInt(@intCast(2)), &parent_words, Value.absent, Value.absent, children, &.{}, &.{}, Value.absent);
+    const parent = try RISeq.init(&heap, @fromBackingInt(@intCast(2)), &parent_words, Value.absent, Value.absent, children, &.{}, &.{}, Value.absent, .{});
 
     var slots = [_]Value{parent};
     var roots = Roots{ .slots = &slots };
