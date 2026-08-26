@@ -366,6 +366,7 @@ test {
     _ = @import("array.zig");
     _ = @import("method.zig");
     _ = @import("iseq.zig");
+    _ = @import("line_program.zig");
     _ = @import("symbol.zig");
     _ = @import("hash.zig");
     _ = @import("utils/parcopy.zig");

@@ -144,34 +144,6 @@ pub const LirInsn = union(enum) {
     drop_args: struct { count: u16 },
     param_layout: struct { dst: Reg },
     gather_rest: struct { dst: Reg, first: u16, layout: Reg },
-
-    pub fn canRaise(self: LirInsn) bool {
-        return switch (self) {
-            // Enters another frame, which can raise whatever it likes.
-            .call, .invoke_block, .invoke_builtin => true,
-
-            // Raises without entering a frame: a missing constant is a NameError, a
-            // missing block a LocalJumpError, a frozen receiver a FrozenError.
-            .get_constant, .set_constant, .check_block, .aset => true,
-            .set_ivar, .get_ivar => true,
-            .new_hash, .new_array, .new_string, .concatstring, .anytostring => true,
-            .define_method, .definesmethod, .define_class, .define_module, .make_block => true,
-            .gather_rest, .param_layout => true,
-
-            // Register and slot traffic, constants, and control flow inside this
-            // frame. `fixnum_add_imm` is here because it asserts its operand and its
-            // result rather than checking them: a violation is a bug in the guard
-            // that let it be emitted, not an exception.
-            .mov, .load, .store, .load_cref, .load_block => false,
-            .load_const, .load_symbol, .get_cbase, .tst, .fixnum_add_imm => false,
-            .block_self, .push2, .pop2 => false,
-            .frame_setup, .frame_teardown => false,
-            .jump, .brif, .leave => false,
-            .get_ep, .getlocal, .setlocal => false,
-            .get_exception, .set_global, .get_global => false,
-            .push_arg, .load_incoming, .drop_args => false,
-        };
-    }
 };
 
 /// Allocate registers for `func` and lower it to a flat LIR.
