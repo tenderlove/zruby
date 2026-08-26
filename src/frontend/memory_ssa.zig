@@ -3,6 +3,7 @@ const ir = @import("ir.zig");
 const Insn = ir.InstructionListNode;
 const BasicBlock = @import("basic_block.zig").BasicBlock;
 const effect = @import("effect.zig");
+const DominatorTree = @import("dominators.zig").DominatorTree;
 const AbstractHeap = effect.AbstractHeap;
 
 /// Maps an instruction to the memory access it produces. Owned by the `Scope`
@@ -67,12 +68,195 @@ pub const MemoryAccess = struct {
     }
 };
 
-/// Forwarding pass that eliminates redundant `getlocal` instructions when an
-/// earlier `setlocal` or `getlocal` loaded the same slot in the same memory
-/// state. It only rewires `insn.alias`; the caller is responsible for
-/// re-resolving operands (`Scope.resolveAllOperands`) and sweeping the now-dead
-/// loads (DCE). Returns the number of loads forwarded.
-pub fn eliminateRedundantLoads(blocks: []const *BasicBlock, memory_table: *const Table) usize {
+/// A location in memory a load can read or a store can write.
+///
+/// Two addresses that do not `mayAlias` are provably different storage
+pub const Address = union(enum) {
+    local: struct { ep: *Insn, offset: u16 },
+    ivar: struct { recv: *Insn, name: []const u8 },
+    global: struct { name: []const u8 },
+    /// A hash or array element. Nothing loads one yet (`[]` is a `call`), so this
+    /// exists to be recognized and stepped over rather than forwarded.
+    element,
+
+    /// Whether these two might name the same storage. Note what is *not* provable:
+    /// the same ivar name on two different SSA receivers may well be one object, so
+    /// only differing names disprove aliasing.
+    pub fn mayAlias(self: Address, other: Address) bool {
+        return switch (self) {
+            // Slot i and slot j are different slots whether or not the frames are.
+            .local => |a| other == .local and a.offset == other.local.offset,
+            .ivar => |a| other == .ivar and std.mem.eql(u8, a.name, other.ivar.name),
+            .global => |a| other == .global and std.mem.eql(u8, a.name, other.global.name),
+            .element => other == .element,
+        };
+    }
+
+    /// The same slot, provably: same name or offset *and* the same SSA value for the
+    /// object it hangs off. One SSA value is one runtime value, so this is identity.
+    pub fn eql(self: Address, other: Address) bool {
+        return switch (self) {
+            .local => |a| other == .local and
+                a.offset == other.local.offset and
+                a.ep.resolve() == other.local.ep.resolve(),
+            .ivar => |a| other == .ivar and
+                a.recv.resolve() == other.ivar.recv.resolve() and
+                std.mem.eql(u8, a.name, other.ivar.name),
+            .global => |a| other == .global and std.mem.eql(u8, a.name, other.global.name),
+            .element => false,
+        };
+    }
+
+    fn hashInto(self: Address, h: *std.hash.Wyhash) void {
+        h.update(std.mem.asBytes(&@backingInt(self)));
+        switch (self) {
+            .local => |a| {
+                const ep = a.ep.resolve();
+                h.update(std.mem.asBytes(&ep));
+                h.update(std.mem.asBytes(&a.offset));
+            },
+            .ivar => |a| {
+                const recv = a.recv.resolve();
+                h.update(std.mem.asBytes(&recv));
+                h.update(a.name);
+            },
+            .global => |a| h.update(a.name),
+            .element => {},
+        }
+    }
+};
+
+/// The address this instruction reads, if it is a load we can reason about.
+/// Unrecognized reads simply do not get optimized, so this needs no `else` guard.
+fn loadAddress(insn: *Insn) ?Address {
+    return switch (insn.data) {
+        .getlocal => |x| .{ .local = .{ .ep = x.ep, .offset = x.offset } },
+        .getiv => |x| .{ .ivar = .{ .recv = x.recv, .name = x.name } },
+        .get_global => |x| .{ .global = .{ .name = x.name } },
+        else => null,
+    };
+}
+
+/// The address this instruction writes, or null when we cannot name it.
+fn storeAddress(insn: *Insn) ?Address {
+    return switch (insn.data) {
+        .setlocal => |x| .{ .local = .{ .ep = x.ep, .offset = x.offset } },
+        .setiv => |x| .{ .ivar = .{ .recv = x.recv, .name = x.name } },
+        .set_global => |x| .{ .global = .{ .name = x.name } },
+        .aset => .element,
+
+        .call,
+        .invokeblock,
+        .invokebuiltin,
+        .define_method,
+        .definesmethod,
+        .define_module,
+        .define_class,
+        .set_constant,
+        .get_constant,
+        .getexception,
+        .makeblock,
+        .checkblock,
+        .blockself,
+        .fixnum_add_imm,
+        .getparam,
+        .param_layout,
+        .gather_rest,
+        .get_ep,
+        .getlocal,
+        .getiv,
+        .get_global,
+        .cond,
+        .jump,
+        .leave,
+        .get_cbase,
+        .loadi,
+        .loadfloat,
+        .loadstr,
+        .dupstr,
+        .anytostring,
+        .concatstring,
+        .loadsym,
+        .loadnil,
+        .loadtrue,
+        .loadfalse,
+        .loadcref,
+        .loadblock,
+        .new_hash,
+        .new_array,
+        .phi,
+        .tst,
+        .isstring,
+        => null,
+    };
+}
+
+/// The value a store puts in memory. `aset` is excluded: nothing loads an element,
+/// and returning its value would forward a hash store to an ivar read.
+fn storedValue(insn: *Insn) ?*Insn {
+    return switch (insn.data) {
+        .setlocal => |x| x.value,
+        .setiv => |x| x.value,
+        .set_global => |x| x.value,
+        else => null,
+    };
+}
+
+/// The value a load of `addr` is guaranteed to see, or null
+fn forwardableStore(access: *MemoryAccess, addr: Address) ?*Insn {
+    var cur = (access.incoming orelse return null).resolve();
+
+    while (cur.isDef()) {
+        const insn = cur.insn orelse return null;
+        const written = storeAddress(insn) orelse return null;
+
+        if (written.mayAlias(addr)) {
+            // Either it is the store we want, or it might be and we cannot tell.
+            if (!written.eql(addr)) return null;
+            return storedValue(insn);
+        }
+
+        cur = (cur.incoming orelse return null).resolve();
+    }
+
+    return null;
+}
+
+/// An earlier load of the same address at the same memory version.
+const Available = struct {
+    const Key = struct {
+        version: usize,
+        addr: Address,
+
+        const Context = struct {
+            pub fn hash(_: Context, key: Key) u64 {
+                var h = std.hash.Wyhash.init(0);
+                h.update(std.mem.asBytes(&key.version));
+                key.addr.hashInto(&h);
+                return h.final();
+            }
+
+            pub fn eql(_: Context, a: Key, b: Key) bool {
+                return a.version == b.version and a.addr.eql(b.addr);
+            }
+        };
+    };
+
+    const Entry = struct { load: *Insn, block: *BasicBlock };
+
+    const Map = std.HashMapUnmanaged(Key, Entry, Key.Context, std.hash_map.default_max_load_percentage);
+};
+
+/// Forwarding pass over loads: `getlocal`, `getiv`, and `get_global`.
+pub fn eliminateRedundantLoads(
+    mem: std.mem.Allocator,
+    blocks: []const *BasicBlock,
+    memory_table: *const Table,
+    dom: *const DominatorTree,
+) !usize {
+    var available: Available.Map = .empty;
+    defer available.deinit(mem);
+
     var eliminated_count: usize = 0;
 
     for (blocks) |bb| {
@@ -80,34 +264,28 @@ pub fn eliminateRedundantLoads(blocks: []const *BasicBlock, memory_table: *const
         while (it.next()) |insn| {
             if (insn.alias != null) continue;
 
-            switch (insn.data) {
-                .getlocal => |get| {
-                    const raw = memory_table.get(insn) orelse continue;
-                    const access = raw.resolve();
-                    const reaching_def = (access.incoming orelse continue).resolve();
+            const addr = loadAddress(insn) orelse continue;
+            const access = (memory_table.get(insn) orelse continue).resolve();
 
-                    if (reaching_def.insn) |def_insn| {
-                        switch (def_insn.data) {
-                            .setlocal => |set| {
-                                // If setlocal wrote to the exact same ep & offset:
-                                if (set.offset == get.offset and set.ep.resolve() == get.ep.resolve()) {
-                                    insn.alias = set.value.resolve();
-                                    eliminated_count += 1;
-                                }
-                            },
-                            .getlocal => |earlier_get| {
-                                // If an earlier getlocal read the same ep & offset from the same memory version:
-                                if (earlier_get.offset == get.offset and earlier_get.ep.resolve() == get.ep.resolve()) {
-                                    insn.alias = def_insn.resolve();
-                                    eliminated_count += 1;
-                                }
-                            },
-                            else => {},
-                        }
-                    }
-                },
-                else => {},
+            if (forwardableStore(access, addr)) |value| {
+                insn.alias = value.resolve();
+                eliminated_count += 1;
+                continue;
             }
+
+            const version = (access.incoming orelse continue).resolve();
+            const gop = try available.getOrPut(mem, .{ .version = version.id, .addr = addr });
+            if (gop.found_existing) {
+                if (dom.dominates(gop.value_ptr.block, bb)) {
+                    insn.alias = gop.value_ptr.load.resolve();
+                    eliminated_count += 1;
+                    continue;
+                }
+                // Sibling arms of a branch: neither can serve the other, but this
+                // one is the later of the two and so is no worse placed for what
+                // comes next.
+            }
+            gop.value_ptr.* = .{ .load = insn, .block = bb };
         }
     }
 
@@ -281,6 +459,153 @@ test "Scope: a call clobbers the env chain so loads do not forward across it" {
     const reaching = read_access.incoming.?.resolve();
     try std.testing.expectEqual(MemoryAccessKind.def, reaching.kind);
     try std.testing.expect(reaching.insn.?.data == .call);
+}
+
+test "forwarding: an ivar store reaches the load right after it" {
+    const alloc = std.testing.allocator;
+    const Scope = @import("scope.zig").Scope;
+
+    const scope = try Scope.init(alloc, 0, "test", null, &.{});
+    const recv = try scope.pushLoadi(0);
+    const val = try scope.pushLoadi(99);
+    _ = try scope.pushInstanceVariableWrite(recv, "@x", val);
+    const read = try scope.pushInstanceVariableRead(recv, "@x");
+    _ = try scope.pushLeave(read);
+    try scope.sealBlock(scope.currentBlock());
+
+    const f = try scope.cfg(alloc);
+    defer f.deinit();
+
+    try std.testing.expectEqual(val.resolve(), read.resolve());
+}
+
+test "forwarding: the walk steps over a store to a different ivar" {
+    const alloc = std.testing.allocator;
+    const Scope = @import("scope.zig").Scope;
+
+    const scope = try Scope.init(alloc, 0, "test", null, &.{});
+    const recv = try scope.pushLoadi(0);
+    const val = try scope.pushLoadi(99);
+    _ = try scope.pushInstanceVariableWrite(recv, "@x", val);
+
+    // Same abstract heap leaf, so this is the load's reaching def — but `@y` and
+    // `@x` are different slots, so the walk keeps going.
+    const other = try scope.pushLoadi(1);
+    _ = try scope.pushInstanceVariableWrite(recv, "@y", other);
+
+    const read = try scope.pushInstanceVariableRead(recv, "@x");
+    _ = try scope.pushLeave(read);
+    try scope.sealBlock(scope.currentBlock());
+
+    const f = try scope.cfg(alloc);
+    defer f.deinit();
+
+    try std.testing.expectEqual(val.resolve(), read.resolve());
+}
+
+test "forwarding: a call between the store and the load stops the walk" {
+    const alloc = std.testing.allocator;
+    const Scope = @import("scope.zig").Scope;
+
+    const scope = try Scope.init(alloc, 0, "test", null, &.{});
+    const recv = try scope.pushLoadi(0);
+    const val = try scope.pushLoadi(99);
+    _ = try scope.pushInstanceVariableWrite(recv, "@x", val);
+
+    // Arbitrary user code: it could assign `@x` itself.
+    _ = try scope.pushCall(recv, "foo", .empty);
+
+    const read = try scope.pushInstanceVariableRead(recv, "@x");
+    _ = try scope.pushLeave(read);
+    try scope.sealBlock(scope.currentBlock());
+
+    const f = try scope.cfg(alloc);
+    defer f.deinit();
+
+    try std.testing.expectEqual(read, read.resolve());
+}
+
+test "forwarding: the same ivar name on a different receiver value does not forward" {
+    const alloc = std.testing.allocator;
+    const Scope = @import("scope.zig").Scope;
+
+    const scope = try Scope.init(alloc, 0, "test", null, &.{});
+    const a = try scope.pushLoadi(0);
+    const b = try scope.pushLoadi(1);
+    const val = try scope.pushLoadi(99);
+    _ = try scope.pushInstanceVariableWrite(a, "@x", val);
+
+    // Two SSA values can hold one object, so `b.@x` may be the slot just written —
+    // may, not must, which is exactly the case we cannot fold.
+    const read = try scope.pushInstanceVariableRead(b, "@x");
+    _ = try scope.pushLeave(read);
+    try scope.sealBlock(scope.currentBlock());
+
+    const f = try scope.cfg(alloc);
+    defer f.deinit();
+
+    try std.testing.expectEqual(read, read.resolve());
+}
+
+test "forwarding: a second load of the same ivar reuses the first" {
+    const alloc = std.testing.allocator;
+    const Scope = @import("scope.zig").Scope;
+
+    const scope = try Scope.init(alloc, 0, "test", null, &.{});
+    const recv = try scope.pushLoadi(0);
+    const first = try scope.pushInstanceVariableRead(recv, "@x");
+    const second = try scope.pushInstanceVariableRead(recv, "@x");
+    _ = try scope.pushCall(first, "+", .empty);
+    _ = try scope.pushLeave(second);
+    try scope.sealBlock(scope.currentBlock());
+
+    const f = try scope.cfg(alloc);
+    defer f.deinit();
+
+    // No store is involved, so there is no reaching def to hop to: this is the
+    // available-loads table, keyed on the memory version the two share.
+    try std.testing.expectEqual(first.resolve(), second.resolve());
+}
+
+test "forwarding: loads in opposite arms of a branch do not feed each other" {
+    const alloc = std.testing.allocator;
+    const Scope = @import("scope.zig").Scope;
+
+    const scope = try Scope.init(alloc, 0, "test", null, &.{});
+    const recv = try scope.pushLoadi(0);
+    const cond_val = try scope.pushGetGlobalVariable("$c");
+
+    const b_then = try scope.newBlock();
+    const b_else = try scope.newBlock();
+    const b_exit = try scope.newBlock();
+
+    try scope.pushCond(cond_val, b_then, b_else);
+    try scope.sealBlock(scope.currentBlock());
+
+    scope.setCurrentBlock(b_then);
+    const then_read = try scope.pushInstanceVariableRead(recv, "@x");
+    _ = try scope.pushCall(then_read, "puts", .empty);
+    try scope.pushJump(b_exit);
+    try scope.sealBlock(b_then);
+
+    scope.setCurrentBlock(b_else);
+    const else_read = try scope.pushInstanceVariableRead(recv, "@x");
+    _ = try scope.pushCall(else_read, "puts", .empty);
+    try scope.pushJump(b_exit);
+    try scope.sealBlock(b_else);
+
+    scope.setCurrentBlock(b_exit);
+    const nil = try scope.pushLoadNil();
+    _ = try scope.pushLeave(nil);
+    try scope.sealBlock(b_exit);
+
+    const f = try scope.cfg(alloc);
+    defer f.deinit();
+
+    // Both read the same memory version, so the version key alone would match.
+    // Neither arm dominates the other, which is what the dominator tree is for.
+    try std.testing.expectEqual(then_read, then_read.resolve());
+    try std.testing.expectEqual(else_read, else_read.resolve());
 }
 
 test "Scope: end-to-end Ruby compilation tracks memory effects across blocks" {

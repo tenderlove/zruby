@@ -129,7 +129,18 @@ pub const Scope = struct {
         } else if (block.predecessors.items.len == 1) {
             val = try self.readMemory(leaf, block.predecessors.items[0]);
         } else if (block.predecessors.items.len == 0) {
-            val = self.entry_mem[@backingInt(leaf)];
+            // No CFG predecessors and not the entry block means an exception
+            // handler: `predecessors` only records jump/cond edges, so control
+            // arrives here from an unmodeled point inside the protected region and
+            // the memory state is whatever that region left. An opaque def (no
+            // instruction) says exactly that, and keeps the version distinct from
+            // every version on the normal path — reusing `entry_mem` would claim
+            // the handler sees function-entry memory, which is a lie a forwarding
+            // pass would act on.
+            val = if (block.entry)
+                self.entry_mem[@backingInt(leaf)]
+            else
+                try self.createMemoryAccess(.def, leaf.asHeap(), block, null, self.entry_mem[@backingInt(leaf)]);
         } else {
             val = try self.newMemoryPhi(leaf, block);
             try self.writeMemory(leaf, block, val);

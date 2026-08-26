@@ -1838,6 +1838,119 @@ test "the type lattice folds nothing it cannot prove" {
     try testing.expectEqual(0, countInsn(agreeing, .anytostring));
 }
 
+test "store to load forwarding replaces a read of an ivar just written" {
+    // The whole point of the pass, and what `test.rb` compiles to: the store's value
+    // is already in a register, so the read is a load of something we are holding.
+    const outer = try compileString(testing.allocator,
+        \\class Foo
+        \\  def initialize x
+        \\    @x = x
+        \\    puts @x
+        \\  end
+        \\end
+    );
+    defer outer.deinit();
+    const initialize = outer.children[0].children[0];
+    try testing.expectEqual(1, countInsn(initialize, .setiv));
+    try testing.expectEqual(0, countInsn(initialize, .getiv));
+}
+
+test "store to load forwarding walks past a store it can prove misses" {
+    // Every ivar shares one abstract heap leaf, so the `@b` store is the `@a` read's
+    // reaching def. Different names are different slots, so the walk steps over it —
+    // without that, no constructor that stores two ivars forwards either of them.
+    //
+    // Note the read has to come before any call: `puts` clobbers memory, which is
+    // what the next test pins down.
+    const outer = try compileString(testing.allocator,
+        \\class Foo
+        \\  def initialize a, b
+        \\    @a = a
+        \\    @b = b
+        \\    puts @a
+        \\  end
+        \\end
+    );
+    defer outer.deinit();
+    const initialize = outer.children[0].children[0];
+    try testing.expectEqual(2, countInsn(initialize, .setiv));
+    try testing.expectEqual(0, countInsn(initialize, .getiv));
+}
+
+test "load to load forwarding reads an ivar once" {
+    // No store in sight, so there is no reaching def to hop to: the second read is
+    // redundant because the first one already has the value at that memory version.
+    const outer = try compileString(testing.allocator,
+        \\class Foo
+        \\  def sum
+        \\    @x + @x
+        \\  end
+        \\end
+    );
+    defer outer.deinit();
+    const sum = outer.children[0].children[0];
+    try testing.expectEqual(1, countInsn(sum, .getiv));
+}
+
+test "forwarding stops where the memory version does" {
+    // A call can assign the ivar itself, so the read after it stands.
+    const clobbered = try compileString(testing.allocator,
+        \\class Foo
+        \\  def f
+        \\    @x = 1
+        \\    bar
+        \\    @x
+        \\  end
+        \\end
+    );
+    defer clobbered.deinit();
+    try testing.expectEqual(1, countInsn(clobbered.children[0].children[0], .getiv));
+
+    // Stores on both arms of a branch meet in a memory phi, and the walk stops at a
+    // phi: the two arms store different values, so there is no single one to forward.
+    const merged = try compileString(testing.allocator,
+        \\class Foo
+        \\  def f
+        \\    if $c then @x = 1 else @x = 2 end
+        \\    @x
+        \\  end
+        \\end
+    );
+    defer merged.deinit();
+    try testing.expectEqual(1, countInsn(merged.children[0].children[0], .getiv));
+}
+
+test "forwarding does not cross an exception edge" {
+    // An `ensure` body runs on the exception path too, where control arrives from an
+    // unmodeled point inside the protected region — so the store to `@x` may or may
+    // not have happened. Forwarding the read to the load before the `begin` would
+    // print the pre-`begin` value after `@x` was assigned 99.
+    //
+    // `rescue` hides this: prizm emits a `StandardError === e` dispatch at the top of
+    // every rescue handler, and that call clobbers memory. An `ensure` handler starts
+    // with `getexc`, which only touches Control.
+    const outer = try compileString(testing.allocator,
+        \\class Foo
+        \\  def f
+        \\    a = @x
+        \\    begin
+        \\      @x = 99
+        \\      raise "x"
+        \\    ensure
+        \\      puts @x
+        \\    end
+        \\    a
+        \\  end
+        \\end
+    );
+    defer outer.deinit();
+    const body = outer.children[0].children[0];
+
+    // The read before the `begin`, plus one in each of the ensure body's two copies
+    // (normal exit and exception path) — none of them folded into another.
+    try testing.expectEqual(3, countInsn(body, .getiv));
+}
+
 fn locationOf(cfg: *function.Function, name: ir.InstructionName) !source.Location {
     const insn = findInsn(cfg, name) orelse return error.NoSuchInstruction;
     const table = cfg.origins orelse return error.NoOriginTable;

@@ -377,6 +377,7 @@ test {
     _ = @import("frontend/memory_ssa.zig");
     _ = @import("frontend/heap_ssa.zig");
     _ = @import("frontend/type_lattice.zig");
+    _ = @import("frontend/dominators.zig");
     _ = @import("sprintf.zig");
     _ = @import("io.zig");
     // The Zig collector's own tests assert reclamation against its sweep list and

@@ -9,6 +9,7 @@ const memory_ssa = @import("memory_ssa.zig");
 const source = @import("../source.zig");
 const heap_ssa = @import("heap_ssa.zig");
 const type_lattice = @import("type_lattice.zig");
+const dominators = @import("dominators.zig");
 const primitive = @import("../primitive.zig");
 const BitMap = std.DynamicBitSetUnmanaged;
 
@@ -468,7 +469,12 @@ pub const Function = struct {
         while (true) {
             const rpo = try reversePostOrder(mem, head);
 
-            const forwarded = memory_ssa.eliminateRedundantLoads(rpo, memory_table);
+            // Built here rather than inside the pass because it describes the graph
+            // as it stands at the top of the round: the rewrites below mutate edges.
+            var dom = try dominators.build(mem, rpo);
+            defer dom.deinit(mem);
+
+            const forwarded = try memory_ssa.eliminateRedundantLoads(mem, rpo, memory_table, &dom);
             if (forwarded > 0) Scope.resolveAllOperands(rpo);
 
             const stores_removed = try heap_ssa.eliminateDeadStores(mem, rpo);
