@@ -80,6 +80,10 @@ const ArrayBuffer = @import("../../array.zig").ArrayBuffer;
 const RISeq = @import("../../iseq.zig").RISeq;
 const CatchEntry = @import("../../iseq.zig").CatchEntry;
 const CallInfo = @import("../../iseq.zig").CallInfo;
+const OriginEntry = @import("../../iseq.zig").OriginEntry;
+const OriginSite = @import("../../iseq.zig").OriginSite;
+const Origins = @import("../../iseq.zig").Origins;
+const source = @import("../../source.zig");
 const RMethod = @import("../../method.zig").RMethod;
 const RCRef = @import("../../method.zig").RCRef;
 const RBlock = @import("../../method.zig").RBlock;
@@ -997,7 +1001,7 @@ pub const VM = struct {
         self.stack[frame_at + frame_block] = .qnil;
 
         self.pending_call_info = (CallInfo{
-            .name = @enumFromInt(0),
+            .name = @fromBackingInt(@intCast(0)),
             .argc = @intCast(args.len + 1),
             .flags = .{},
         }).toValue();
@@ -1329,7 +1333,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
 /// a labeled switch is that each prong ends in its *own* dispatch, and a real call here
 /// would put them all back behind one return address.
 inline fn opOf(word: u64) Op {
-    return @enumFromInt(@as(u8, @truncate(word)));
+    return @fromBackingInt(@intCast(@as(u8, @truncate(word))));
 }
 
 /// The pools an instruction's operands index into, plus the narrowing checks.
@@ -1705,7 +1709,14 @@ pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, reg
 
     const compiled = try lir.compileWithRegs(mem, func, regs);
     const insns = compiled.insns;
-    defer mem.free(insns);
+    defer compiled.deinit(mem);
+
+    var origins: OriginBuilder = .{ .mem = mem, .rt = rt, .table = func.origins };
+    defer origins.deinit();
+
+    for (insns, compiled.origins, 0..) |insn, origin, pc| {
+        if (insn.canRaise()) try origins.record(@intCast(pc), origin);
+    }
 
     var pools: Pools = .{ .mem = mem, .rt = rt, .children = func.children };
     defer pools.deinit();
@@ -1758,8 +1769,65 @@ pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, reg
         pools.symbols.items,
         compiled.catches,
         call_infos_ref.get(),
+        origins.regions(),
     );
 }
+
+/// Builds the two origin regions an `RISeq`: one row per faulting pc, and
+/// the distinct positions those rows point at.
+///
+/// The positions are resolved to `path:line:column` here, while the source text is
+/// still alive.
+const OriginBuilder = struct {
+    mem: std.mem.Allocator,
+    rt: *Runtime,
+    table: ?*const source.OriginTable,
+
+    entries: std.ArrayList(OriginEntry) = .empty,
+    sites: std.ArrayList(OriginSite) = .empty,
+    interned: std.AutoHashMapUnmanaged(source.OriginId, u16) = .empty,
+
+    pub fn deinit(self: *OriginBuilder) void {
+        self.entries.deinit(self.mem);
+        self.sites.deinit(self.mem);
+        self.interned.deinit(self.mem);
+    }
+
+    /// Record that `pc` came from `origin`.
+    ///
+    /// Only pcs that can raise are offered here (see `LirInsn.canRaise`) — the rest
+    /// can never be the pc a backtrace resolves.
+    pub fn record(self: *OriginBuilder, pc: u16, origin: source.OriginId) !void {
+        const entry = try self.intern(origin) orelse return;
+        try self.sites.append(self.mem, .{ .pc = pc, .entry = entry });
+    }
+
+    pub fn regions(self: *const OriginBuilder) Origins {
+        return .{ .entries = self.entries.items, .sites = self.sites.items };
+    }
+
+    fn intern(self: *OriginBuilder, origin: source.OriginId) !?u16 {
+        const table = self.table orelse return null;
+        if (self.interned.get(origin)) |i| return i;
+        const loc = table.locate(origin) orelse return null;
+
+        if (self.entries.items.len == std.math.maxInt(u16)) return error.TooManyOrigins;
+        // Published to `interned` before the recursion below, so a caller chain that
+        // ever loops back on itself terminates instead of spinning.
+        const index: u16 = @intCast(self.entries.items.len);
+        try self.interned.put(self.mem, origin, index);
+        try self.entries.append(self.mem, .{
+            .path = try self.rt.intern(loc.path),
+            .line = loc.pos.line,
+            .column = @intCast(@min(loc.pos.column, OriginEntry.max_column)),
+        });
+
+        if (try self.intern(loc.origin.caller)) |caller| {
+            self.entries.items[index].caller = caller;
+        }
+        return index;
+    }
+};
 
 /// One encoded instruction back as a `LirInsn`, pools resolved.
 ///
@@ -1943,10 +2011,28 @@ pub fn dump(mem: std.mem.Allocator, func: *Function, w: *std.Io.Writer) !void {
 
     // No handle here: `dumpISeq` takes the sequence by value and roots it itself, and
     // nothing allocates between `encode` returning and that happening.
-    try dumpISeq(mem, rt, try encode(mem, rt, func), func, w);
+    try dumpISeq(mem, rt, try encode(mem, rt, func), func, false, w);
 }
 
-fn dumpISeq(mem: std.mem.Allocator, rt: *Runtime, iseq_val: Value, func: *Function, w: *std.Io.Writer) !void {
+/// `dump` plus each instruction's source position, read back out of the encoded
+/// sequence rather than out of the compile — so what it prints is exactly what a
+/// backtrace would have to work with.
+pub fn dumpOrigins(mem: std.mem.Allocator, func: *Function, w: *std.Io.Writer) !void {
+    const rt = try Runtime.init(mem, Gc.init(mem));
+    defer rt.deinit();
+    rt.gc.register(rt);
+    try rt.bootstrap();
+    try dumpISeq(mem, rt, try encode(mem, rt, func), func, true, w);
+}
+
+fn dumpISeq(
+    mem: std.mem.Allocator,
+    rt: *Runtime,
+    iseq_val: Value,
+    func: *Function,
+    origins: bool,
+    w: *std.Io.Writer,
+) !void {
     // Rooted for the extent of this function, which is what the recursion below needs:
     // a child's `dumpISeq` may allocate, and after it returns the parent still has to
     // find child *i + 1*. A `Value` parameter cannot survive that — it is a copy the
@@ -1964,14 +2050,32 @@ fn dumpISeq(mem: std.mem.Allocator, rt: *Runtime, iseq_val: Value, func: *Functi
     // leave every one of them pointing into a vacated cell.
     for (held.ptr().insns(), insns) |word, *slot| slot.* = try toLir(rt, held.ptr(), func, word);
 
-    try lir.printFunction(mem, rt.symbols.nameOf(held.ptr().name), insns, w);
+    const positions: ?[]const ?lir.Position = if (origins) try readPositions(mem, rt, held.ptr()) else null;
+    defer if (positions) |p| mem.free(p);
+
+    try lir.printFunctionWith(mem, rt.symbols.nameOf(held.ptr().name), insns, positions, w);
 
     // In step: `encode` builds `children` by walking `func.children` in order, so
     // index *i* is the same function in both trees. `define_method`'s operand is that
     // same index, which is what lets `toLir` resolve it above.
     for (func.children, 0..) |child_func, i| {
-        try dumpISeq(mem, rt, held.ptr().childSlice()[i], child_func, w);
+        try dumpISeq(mem, rt, held.ptr().childSlice()[i], child_func, origins, w);
     }
+}
+
+fn readPositions(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq) ![]const ?lir.Position {
+    const out = try mem.alloc(?lir.Position, iseq.insn_len);
+    @memset(out, null);
+    const entries = iseq.originEntries();
+    for (iseq.originSites()) |site| {
+        const entry = entries[site.entry];
+        out[site.pc] = .{
+            .path = rt.symbols.nameOf(entry.path),
+            .line = entry.line,
+            .column = entry.column,
+        };
+    }
+    return out;
 }
 
 const testing = std.testing;
@@ -2049,6 +2153,7 @@ fn handEncode(
         ids.items,
         catches,
         ci.get(),
+        .{},
     );
 }
 
@@ -2180,7 +2285,7 @@ test "every opcode round-trips its own fields" {
         // so a layout that put `op` anywhere else would decode every word as
         // whatever its first operand happens to be.
         try testing.expectEqual(
-            @as(u64, @intFromEnum(@as(Op, c.want))),
+            @as(u64, @backingInt(@as(Op, c.want))),
             word & 0xff,
         );
     }
@@ -2209,7 +2314,7 @@ test "the widest layout occupies the bits it claims to" {
         .brif = .{ .cond = 3, .truthy = 11, .falsy = 22 },
     });
     try testing.expectEqual(want, word);
-    try testing.expectEqual(29, @intFromEnum(Op.brif));
+    try testing.expectEqual(29, @backingInt(Op.brif));
 }
 
 test "define_method encodes a child index and a pooled name" {
@@ -2430,7 +2535,7 @@ test "decode rejects a word that is not an instruction" {
     // And the last valid opcode is valid, so the boundary above is the right one.
     // Keyed off the generated enum rather than a hardcoded name so adding an opcode
     // moves the boundary without touching this.
-    try testing.expectEqual(@as(Op, @enumFromInt(op_count - 1)), @as(Op, try decode(op_count - 1)));
+    try testing.expectEqual(@as(Op, @fromBackingInt(@intCast(op_count - 1))), @as(Op, try decode(op_count - 1)));
 }
 
 test "one word per instruction, so a lir target is already a word index" {
@@ -2449,8 +2554,9 @@ test "one word per instruction, so a lir target is already a word index" {
     );
     defer cfg.deinit();
 
-    const insns = (try lir.compile(mem, cfg)).insns;
-    defer mem.free(insns);
+    const compiled = try lir.compile(mem, cfg);
+    defer compiled.deinit(mem);
+    const insns = compiled.insns;
 
     const scope = vm.rt.heap.scope();
     defer scope.release();
@@ -2471,6 +2577,116 @@ test "one word per instruction, so a lir target is already a word index" {
                 try testing.expectEqual(x.target, @as(lir.Target, j.target));
             },
             else => {},
+        }
+    }
+}
+
+test "an encoded sequence reports the line of each call it contains" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const cfg = try function_mod.compileScope(mem,
+        \\ x = 1
+        \\ y = x + 2
+        \\ puts y
+    );
+    defer cfg.deinit();
+
+    const scope = vm.rt.heap.scope();
+    defer scope.release();
+    const iseq = scope.hold(RISeq, try encode(mem, vm.rt, cfg));
+
+    // Walk the words rather than the LIR: the point is that the *encoded* form can
+    // answer for a pc, with nothing from the compile still alive.
+    var lines: std.ArrayList(u32) = .empty;
+    defer lines.deinit(mem);
+    for (iseq.ptr().insns(), 0..) |word, pc| {
+        switch (try decode(word)) {
+            .call => {},
+            else => continue,
+        }
+        const entry = iseq.ptr().originAt(pc).?;
+        try lines.append(mem, entry.line);
+        try testing.expectEqualStrings("(test)", vm.rt.symbols.nameOf(entry.path));
+    }
+
+    // `x + 2` on line 2, `puts y` on line 3, in that order.
+    try testing.expectEqualSlices(u32, &.{ 2, 3 }, lines.items);
+}
+
+test "an encoded sequence records a position for its raising pcs and no others" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const cfg = try function_mod.compileScope(mem,
+        \\ a = 1
+        \\ b = 2
+        \\ if a > b
+        \\   puts a
+        \\ else
+        \\   puts b
+        \\ end
+    );
+    defer cfg.deinit();
+
+    const compiled = try lir.compile(mem, cfg);
+    defer compiled.deinit(mem);
+
+    const scope = vm.rt.heap.scope();
+    defer scope.release();
+    const iseq = scope.hold(RISeq, try encode(mem, vm.rt, cfg));
+
+    // One row per raising pc, and the rows name those pcs exactly. This is the claim
+    // that keeps the table sparse: it is `canRaise` and nothing else.
+    var raising: std.ArrayList(u16) = .empty;
+    defer raising.deinit(mem);
+    for (compiled.insns, 0..) |insn, pc| {
+        if (insn.canRaise()) try raising.append(mem, @intCast(pc));
+    }
+    const sites = iseq.ptr().originSites();
+    try testing.expectEqual(raising.items.len, sites.len);
+    for (raising.items, sites) |pc, site| try testing.expectEqual(pc, site.pc);
+
+    // Sparse enough to be worth the indirection: this is a small function and the
+    // rows are already a fraction of the words.
+    try testing.expect(sites.len * 3 < iseq.ptr().insn_len);
+
+    // Ascending, which is what the binary search in `originAt` assumes.
+    for (sites[1..], sites[0 .. sites.len - 1]) |next, prev| {
+        try testing.expect(next.pc > prev.pc);
+    }
+
+    // And every row points at a position that exists.
+    for (sites) |site| try testing.expect(site.entry < iseq.ptr().origin_len);
+}
+
+test "one position reached from two pcs is stored once" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // `a[0] = 1` lowers to an `aset` and the `new_array`/`get_constant` traffic
+    // around it, so more than one faulting pc comes from the same expression.
+    const cfg = try function_mod.compileScope(mem,
+        \\ a = [1, 2]
+        \\ a[0] = 3
+    );
+    defer cfg.deinit();
+
+    const scope = vm.rt.heap.scope();
+    defer scope.release();
+    const iseq = scope.hold(RISeq, try encode(mem, vm.rt, cfg));
+
+    // The whole reason the positions are a separate table: fewer of them than rows.
+    try testing.expect(iseq.ptr().origin_len < iseq.ptr().site_len);
+
+    // No duplicate positions survived the interning.
+    const entries = iseq.ptr().originEntries();
+    for (entries, 0..) |a, i| {
+        for (entries[i + 1 ..]) |b| {
+            try testing.expect(a.line != b.line or a.column != b.column or a.path != b.path);
         }
     }
 }

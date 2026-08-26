@@ -10,6 +10,8 @@ const parcopy = @import("../../utils/parcopy.zig");
 const UnionFind = @import("../../utils/union_find.zig").UnionFind;
 const regalloc = @import("../regalloc.zig");
 const CatchEntry = @import("../../iseq.zig").CatchEntry;
+const source = @import("../../source.zig");
+const OriginId = source.OriginId;
 
 pub const Reg = u16;
 
@@ -142,6 +144,34 @@ pub const LirInsn = union(enum) {
     drop_args: struct { count: u16 },
     param_layout: struct { dst: Reg },
     gather_rest: struct { dst: Reg, first: u16, layout: Reg },
+
+    pub fn canRaise(self: LirInsn) bool {
+        return switch (self) {
+            // Enters another frame, which can raise whatever it likes.
+            .call, .invoke_block, .invoke_builtin => true,
+
+            // Raises without entering a frame: a missing constant is a NameError, a
+            // missing block a LocalJumpError, a frozen receiver a FrozenError.
+            .get_constant, .set_constant, .check_block, .aset => true,
+            .set_ivar, .get_ivar => true,
+            .new_hash, .new_array, .new_string, .concatstring, .anytostring => true,
+            .define_method, .definesmethod, .define_class, .define_module, .make_block => true,
+            .gather_rest, .param_layout => true,
+
+            // Register and slot traffic, constants, and control flow inside this
+            // frame. `fixnum_add_imm` is here because it asserts its operand and its
+            // result rather than checking them: a violation is a bug in the guard
+            // that let it be emitted, not an exception.
+            .mov, .load, .store, .load_cref, .load_block => false,
+            .load_const, .load_symbol, .get_cbase, .tst, .fixnum_add_imm => false,
+            .block_self, .push2, .pop2 => false,
+            .frame_setup, .frame_teardown => false,
+            .jump, .brif, .leave => false,
+            .get_ep, .getlocal, .setlocal => false,
+            .get_exception, .set_global, .get_global => false,
+            .push_arg, .load_incoming, .drop_args => false,
+        };
+    }
 };
 
 /// Allocate registers for `func` and lower it to a flat LIR.
@@ -173,6 +203,13 @@ pub fn compileWithRegs(mem: std.mem.Allocator, func: *Function, regs: usize) !Co
 pub const Compiled = struct {
     insns: []LirInsn,
     catches: []const CatchEntry,
+
+    origins: []OriginId,
+
+    pub fn deinit(self: Compiled, mem: std.mem.Allocator) void {
+        mem.free(self.insns);
+        mem.free(self.origins);
+    }
 };
 
 /// An unwind restores no registers, so every value a landing pad reads has to be
@@ -498,6 +535,10 @@ const LirAssembler = struct {
     /// One entry per instruction in `insns`, and empty when `check` is off.
     symbols: std.ArrayList(SymbolicIr) = .empty,
 
+    origins: std.ArrayList(OriginId) = .empty,
+
+    cur_origin: OriginId = .none,
+
     layout: Layout,
     frame: Frame,
     arena: std.mem.Allocator,
@@ -506,18 +547,13 @@ const LirAssembler = struct {
     save_sets: regalloc.SaveSets,
 
     pub fn init(layout: Layout, frame: Frame, arena: std.mem.Allocator, stubs: []const Stub, save_sets: regalloc.SaveSets) LirAssembler {
-        return .{
-            .layout = layout,
-            .frame = frame,
-            .arena = arena,
-            .stubs = stubs,
-            .save_sets = save_sets
-        };
+        return .{ .layout = layout, .frame = frame, .arena = arena, .stubs = stubs, .save_sets = save_sets };
     }
 
     pub fn deinit(self: *LirAssembler, mem: std.mem.Allocator) void {
         self.insns.deinit(mem);
         self.symbols.deinit(mem);
+        self.origins.deinit(mem);
         self.save_sets.deinit(mem);
     }
 
@@ -527,6 +563,7 @@ const LirAssembler = struct {
 
     pub fn append(self: *LirAssembler, mem: std.mem.Allocator, hir: ?*Insn, insn: LirInsn) !void {
         if (check) try self.symbols.append(mem, .{ .op = Op.of(hir, insn) });
+        try self.origins.append(mem, self.cur_origin);
         return try self.insns.append(mem, insn);
     }
 
@@ -534,21 +571,25 @@ const LirAssembler = struct {
     /// does not name them: everything that goes through the calling convention.
     pub fn appendOp(self: *LirAssembler, mem: std.mem.Allocator, op: Op, insn: LirInsn) !void {
         if (check) try self.symbols.append(mem, .{ .op = op });
+        try self.origins.append(mem, self.cur_origin);
         return try self.insns.append(mem, insn);
     }
 
     pub fn appendReload(self: *LirAssembler, mem: std.mem.Allocator, insn: LirInsn) !void {
         if (check) try self.symbols.append(mem, .reload);
+        try self.origins.append(mem, self.cur_origin);
         return try self.insns.append(mem, insn);
     }
 
     pub fn appendMov(self: *LirAssembler, mem: std.mem.Allocator, insn: LirInsn) !void {
         if (check) try self.symbols.append(mem, .move);
+        try self.origins.append(mem, self.cur_origin);
         return try self.insns.append(mem, insn);
     }
 
     pub fn appendSpill(self: *LirAssembler, mem: std.mem.Allocator, insn: LirInsn) !void {
         if (check) try self.symbols.append(mem, .spill);
+        try self.origins.append(mem, self.cur_origin);
         return try self.insns.append(mem, insn);
     }
 
@@ -576,6 +617,9 @@ const LirAssembler = struct {
         b: *BasicBlock,
         tail: []const ?[]Move,
     ) !void {
+        self.cur_origin = insn.origin;
+        defer self.cur_origin = .none;
+
         var site: Site = .{ .mem = mem, .out = self };
 
         switch (insn.data) {
@@ -870,7 +914,7 @@ const LirAssembler = struct {
                     try out.appendReload(mem, .{ .load_incoming = .{ .dst = reload_a, .back = back } });
                     try out.appendSpill(mem, .{ .store = .{ .slot = d, .src = reload_a } });
                 },
-                },
+            },
             // A parallel copy never targets an incoming slot: overflow parameters are
             // read-only sources, never destinations.
             .incoming => unreachable,
@@ -1230,6 +1274,9 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, built: Function.Intervals
     for (func.blocks) |b| {
         positions.items[b.name] = @intCast(out.currentPosition());
 
+        out.cur_origin = b.firstOrigin();
+        defer out.cur_origin = .none;
+
         if (b.entry) {
             try out.append(mem, null, .{ .frame_setup = frame });
             // Copy entry (register) parameters in to their assign regs.
@@ -1252,6 +1299,9 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, built: Function.Intervals
     // Stubs last, so nothing falls into them.
     for (stubs.items) |stub| {
         positions.items[stub.id] = @intCast(out.currentPosition());
+        out.cur_origin = func.blocks[stub.from].terminatorOrigin();
+        defer out.cur_origin = .none;
+
         try out.emitParallel(mem, stub.copies);
         try out.append(mem, null, .{ .jump = .{ .target = @intCast(stub.to) } });
     }
@@ -1283,11 +1333,15 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, built: Function.Intervals
         });
     }
 
+    std.debug.assert(out.origins.items.len == out.insns.items.len);
+
     const insns = try out.insns.toOwnedSlice(mem);
     errdefer mem.free(insns);
+    const origins = try out.origins.toOwnedSlice(mem);
+    errdefer mem.free(origins);
     try verify(insns);
     if (check) try checkAllocation(mem, func, out.layout, frame, insns, out.symbols.items, catches.items);
-    return .{ .insns = insns, .catches = catches.items };
+    return .{ .insns = insns, .catches = catches.items, .origins = origins };
 }
 
 /// One move of a parallel copy, with endpoints that may be registers or slots.
@@ -1764,12 +1818,7 @@ const Checker = struct {
         return w.buffered();
     }
 
-    fn step(self: *const Checker,
-        mem: std.mem.Allocator,
-        pc: u32,
-        state: []Sym,
-        stack: *std.ArrayList(Sym)
-    ) !void {
+    fn step(self: *const Checker, mem: std.mem.Allocator, pc: u32, state: []Sym, stack: *std.ArrayList(Sym)) !void {
         const insn = self.insns[pc];
         const regs = regsOf(state);
         const slots = slotsOf(state);
@@ -1995,7 +2044,7 @@ fn checkAllocation(
 /// nothing about the method.
 pub fn dump(mem: std.mem.Allocator, func: *Function, w: *std.Io.Writer) !void {
     if (compile(mem, func)) |compiled| {
-        defer mem.free(compiled.insns);
+        defer compiled.deinit(mem);
         try printFunction(mem, func.getName(), compiled.insns, w);
     } else |err| {
         // One function that will not lower should not hide the rest of the file,
@@ -2019,12 +2068,36 @@ pub fn printFunction(
     insns: []const LirInsn,
     w: *std.Io.Writer,
 ) !void {
+    try printFunctionWith(mem, name, insns, null, w);
+}
+
+pub const Position = struct {
+    path: []const u8,
+    line: u32,
+    column: u32,
+};
+
+pub fn printFunctionWith(
+    mem: std.mem.Allocator,
+    name: []const u8,
+    insns: []const LirInsn,
+    positions: ?[]const ?Position,
+    w: *std.Io.Writer,
+) !void {
     try w.print("function %{s}() {{\n", .{name});
-    try printBody(mem, insns, w);
+    try printBody(mem, insns, positions, w);
     try w.print("}}\n\n", .{});
 }
 
-fn printBody(mem: std.mem.Allocator, insns: []const LirInsn, w: *std.Io.Writer) !void {
+/// Column the position comment starts at, matching the HIR printer's.
+const position_column = 40;
+
+fn printBody(
+    mem: std.mem.Allocator,
+    insns: []const LirInsn,
+    positions: ?[]const ?Position,
+    w: *std.Io.Writer,
+) !void {
     // Which instructions something branches to. In a flat list this is the only
     // thing distinguishing a loop header or a critical-edge stub from an ordinary
     // run of instructions, so it gets a margin column of its own.
@@ -2047,8 +2120,32 @@ fn printBody(mem: std.mem.Allocator, insns: []const LirInsn, w: *std.Io.Writer) 
         try w.print("{s}", .{if (targeted[i]) ">" else " "});
         try w.splatByteAll(' ', pos_width - digits(i) + 2);
         try w.print("{d}   ", .{i});
-        try printInsn(insn, w);
-        try w.print("\n", .{});
+
+        const all = positions orelse {
+            try printInsn(insn, w);
+            try w.print("\n", .{});
+            continue;
+        };
+
+        // Rendered into a buffer first because the comment is aligned, and the width
+        // is not known until the instruction has been printed.
+        var buf: [512]u8 = undefined;
+        var line = std.Io.Writer.fixed(&buf);
+        printInsn(insn, &line) catch {
+            // Too long to align. Print it plain and skip the comment rather than
+            // truncate the instruction.
+            try printInsn(insn, w);
+            try w.print("\n", .{});
+            continue;
+        };
+        const text = line.buffered();
+        try w.writeAll(text);
+        try w.splatByteAll(' ', (position_column -| text.len) + 1);
+        if (all[i]) |pos| {
+            try w.print("; {s}:{d}:{d}\n", .{ pos.path, pos.line, pos.column });
+        } else {
+            try w.print("; -\n", .{});
+        }
     }
 }
 
@@ -2416,8 +2513,9 @@ test "compile lowers to a flat LIR with resolved targets" {
     defer outer_cfg.deinit();
     const cfg = outer_cfg.children[0];
 
-    const insns = (try compile(allocator, cfg)).insns;
-    defer allocator.free(insns);
+    const compiled = try compile(allocator, cfg);
+    defer compiled.deinit(allocator);
+    const insns = compiled.insns;
 
     // `resolveSSA` runs `verify` itself, so reaching here already means every
     // target is in range. What's left to pin is that the frame is bracketed and
@@ -2457,8 +2555,9 @@ test "compile sequentializes a phi swap through parcopy_spare" {
     );
     defer cfg.deinit();
 
-    const insns = (try compile(allocator, cfg)).insns;
-    defer allocator.free(insns);
+    const compiled = try compile(allocator, cfg);
+    defer compiled.deinit(allocator);
+    const insns = compiled.insns;
 
     var movs: usize = 0;
     var spare_uses: usize = 0;
@@ -2514,8 +2613,9 @@ test "compile splits a critical edge into a stub" {
     );
     defer cfg.deinit();
 
-    const insns = (try compile(allocator, cfg)).insns;
-    defer allocator.free(insns);
+    const compiled = try compile(allocator, cfg);
+    defer compiled.deinit(allocator);
+    const insns = compiled.insns;
 
     // Find the `brif` and follow its taken edge. It must land on copies rather
     // than directly on the header, and the block it lands in must end in a jump
@@ -2660,8 +2760,9 @@ test "compile saves exactly the registers a call site would destroy" {
     );
     defer cfg.deinit();
 
-    const insns = (try compile(allocator, cfg)).insns;
-    defer allocator.free(insns);
+    const compiled = try compile(allocator, cfg);
+    defer compiled.deinit(allocator);
+    const insns = compiled.insns;
 
     const save = try pushRunRegs(allocator, insns, try indexOf(insns, .push2));
     defer allocator.free(save);
@@ -2742,8 +2843,9 @@ test "compile mirrors every push run with reversed pairs and reversed operands" 
         const cfg = try function_mod.compileScope(allocator, src);
         defer cfg.deinit();
 
-        const insns = (try compile(allocator, cfg)).insns;
-        defer allocator.free(insns);
+        const compiled = try compile(allocator, cfg);
+        defer compiled.deinit(allocator);
+        const insns = compiled.insns;
 
         for (insns, 0..) |insn, i| {
             if (insn != .push2) continue;
@@ -2801,8 +2903,9 @@ test "compile leaves a parameter in the register it arrived in" {
     defer outer_cfg.deinit();
     const cfg = outer_cfg.children[0];
 
-    const insns = (try compile(allocator, cfg)).insns;
-    defer allocator.free(insns);
+    const compiled = try compile(allocator, cfg);
+    defer compiled.deinit(allocator);
+    const insns = compiled.insns;
 
     // Three instructions, not four: `hintCallingConvention` asked for `arg(3)`, it was
     // free, and the entry copy this used to need collapsed to an identity.
@@ -2867,8 +2970,9 @@ test "compile sequentializes an argument cycle through parcopy_spare" {
     defer outer_cfg.deinit();
     const cfg = outer_cfg.children[0];
 
-    const insns = (try compile(allocator, cfg)).insns;
-    defer allocator.free(insns);
+    const compiled = try compile(allocator, cfg);
+    defer compiled.deinit(allocator);
+    const insns = compiled.insns;
 
     const c = try indexOf(insns, .call);
     try std.testing.expectEqualSlices(LirInsn, &.{
@@ -2903,8 +3007,9 @@ test "compile handles two arguments reading one register" {
     defer outer_cfg.deinit();
     const cfg = outer_cfg.children[0];
 
-    const insns = (try compile(allocator, cfg)).insns;
-    defer allocator.free(insns);
+    const compiled = try compile(allocator, cfg);
+    defer compiled.deinit(allocator);
+    const insns = compiled.insns;
 
     const c = try indexOf(insns, .call);
     try std.testing.expectEqual(3, insns[c].call.argc);
@@ -2934,8 +3039,9 @@ test "compile gets a call result out of ret before restoring over it" {
     );
     defer cfg.deinit();
 
-    const insns = (try compile(allocator, cfg)).insns;
-    defer allocator.free(insns);
+    const compiled = try compile(allocator, cfg);
+    defer compiled.deinit(allocator);
+    const insns = compiled.insns;
 
     // The first `pop2` of the run — the whole run has to come after the result
     // move, so its first instruction is the boundary to anchor on.
@@ -3002,8 +3108,9 @@ test "dump renders scratch registers, register sets, and branch targets" {
     // Derived from the LIR rather than hardcoded, so the assertion survives a
     // different block layout — the marker is what makes a loop header findable in
     // a flat list, so it is worth checking against the real target.
-    const insns = (try compile(allocator, cfg)).insns;
-    defer allocator.free(insns);
+    const compiled = try compile(allocator, cfg);
+    defer compiled.deinit(allocator);
+    const insns = compiled.insns;
     const target = insns[try indexOf(insns, .brif)].brif.truthy;
 
     var expected: [32]u8 = undefined;
@@ -3049,8 +3156,9 @@ test "a spilled value is stored where it is defined and reloaded where it is rea
     );
     defer cfg.deinit();
 
-    const insns = (try compileWithRegs(allocator, cfg, 2)).insns;
-    defer allocator.free(insns);
+    const compiled = try compileWithRegs(allocator, cfg, 2);
+    defer compiled.deinit(allocator);
+    const insns = compiled.insns;
 
     const uses = try slotUses(allocator, insns);
     defer allocator.free(uses);
@@ -3107,8 +3215,9 @@ test "a spilled call result reaches its slot before the restores overwrite ret" 
     );
     defer cfg.deinit();
 
-    const insns = (try compileWithRegs(allocator, cfg, 2)).insns;
-    defer allocator.free(insns);
+    const compiled = try compileWithRegs(allocator, cfg, 2);
+    defer compiled.deinit(allocator);
+    const insns = compiled.insns;
 
     // A result store is a `store` from `ret` immediately after a `call`. Anchored
     // on the pattern rather than an index, so a different allocation does not turn
@@ -3158,8 +3267,9 @@ test "spill slots start above the env area" {
 
     try std.testing.expect(cfg.env_size > 0);
 
-    const insns = (try compileWithRegs(allocator, cfg, 2)).insns;
-    defer allocator.free(insns);
+    const compiled = try compileWithRegs(allocator, cfg, 2);
+    defer compiled.deinit(allocator);
+    const insns = compiled.insns;
 
     const uses = try slotUses(allocator, insns);
     defer allocator.free(uses);
@@ -3208,8 +3318,9 @@ test "a spilled call argument is reloaded straight into its argument register" {
     );
     defer cfg.deinit();
 
-    const insns = (try compileWithRegs(allocator, cfg, 1)).insns;
-    defer allocator.free(insns);
+    const compiled = try compileWithRegs(allocator, cfg, 1);
+    defer compiled.deinit(allocator);
+    const insns = compiled.insns;
 
     var call_at: ?usize = null;
     for (insns, 0..) |insn, i| {
@@ -3319,8 +3430,9 @@ test "a parallel copy that swaps a register with a slot goes through the spare" 
     );
     defer cfg.deinit();
 
-    const insns = (try compileWithRegs(allocator, cfg, 3)).insns;
-    defer allocator.free(insns);
+    const compiled = try compileWithRegs(allocator, cfg, 3);
+    defer compiled.deinit(allocator);
+    const insns = compiled.insns;
 
     // The swap, wherever the allocator put it: a slot whose old value is read out
     // before its new value lands, with `parcopy_spare` holding one of the two ends.
@@ -3372,7 +3484,7 @@ test "a protected block gets a catch row, and neighbours sharing a handler share
         cfg.blocks[1].handler = cfg.blocks[2];
 
         const compiled = try compileWithRegs(allocator, cfg, num_regs);
-        defer allocator.free(compiled.insns);
+        defer compiled.deinit(allocator);
 
         try std.testing.expectEqual(@as(usize, 1), compiled.catches.len);
         const row = compiled.catches[0];
@@ -3391,7 +3503,7 @@ test "a protected block gets a catch row, and neighbours sharing a handler share
         cfg.blocks[2].handler = cfg.blocks[3];
 
         const compiled = try compileWithRegs(allocator, cfg, num_regs);
-        defer allocator.free(compiled.insns);
+        defer compiled.deinit(allocator);
 
         // Two blocks, one row: they are adjacent in pc and go to the same pad.
         try std.testing.expectEqual(@as(usize, 1), compiled.catches.len);
@@ -3409,7 +3521,7 @@ test "a value a landing pad reads is spilled even with registers to spare" {
         defer cfg.deinit();
 
         const compiled = try compileWithRegs(allocator, cfg, num_regs);
-        defer allocator.free(compiled.insns);
+        defer compiled.deinit(allocator);
 
         const uses = try slotUses(allocator, compiled.insns);
         defer allocator.free(uses);
@@ -3421,7 +3533,7 @@ test "a value a landing pad reads is spilled even with registers to spare" {
     cfg.blocks[1].handler = cfg.blocks[2];
 
     const compiled = try compileWithRegs(allocator, cfg, num_regs);
-    defer allocator.free(compiled.insns);
+    defer compiled.deinit(allocator);
 
     const uses = try slotUses(allocator, compiled.insns);
     defer allocator.free(uses);
@@ -3443,7 +3555,7 @@ test "a value a landing pad reads is spilled even with registers to spare" {
 /// a block body and an inner method rather than only over `main`.
 fn compileAll(mem: std.mem.Allocator, func: *Function, regs: usize, seen: *std.ArrayList(LirInsn)) !void {
     const compiled = try compileWithRegs(mem, func, regs);
-    defer mem.free(compiled.insns);
+    defer compiled.deinit(mem);
     try seen.appendSlice(mem, compiled.insns);
     for (func.children) |child| try compileAll(mem, child, regs, seen);
 }
@@ -3503,8 +3615,116 @@ test "the checker covers overflow arguments, blocks and handler edges" {
 
     // And the protected region really is protected, so the handler edge ran.
     const compiled = try compileWithRegs(allocator, cfg, num_regs);
-    defer allocator.free(compiled.insns);
+    defer compiled.deinit(allocator);
     try std.testing.expect(compiled.catches.len > 0);
+}
+
+test "every lowered instruction carries the origin it was emitted for" {
+    const allocator = std.testing.allocator;
+    const cfg = try function_mod.compileScope(allocator,
+        \\ x = 1
+        \\ if x > 0
+        \\   x = x + 22
+        \\ end
+        \\ x
+    );
+    defer cfg.deinit();
+
+    const compiled = try compile(allocator, cfg);
+    defer compiled.deinit(allocator);
+
+    // Parallel arrays, so a consumer can index one with the other's index.
+    try std.testing.expectEqual(compiled.insns.len, compiled.origins.len);
+
+    // Every instruction, including the ones the lowering synthesized: a frame
+    // setup, an edge copy and a teardown all inherit a position from the HIR
+    // instruction or block they were emitted for. An unwinder that lands on a
+    // `.none` has nothing to report.
+    const table = cfg.origins.?;
+    for (compiled.origins, 0..) |id, i| {
+        if (table.locate(id) != null) continue;
+        std.debug.print("insn {d} ({s}) has no origin\n", .{ i, @tagName(compiled.insns[i]) });
+        return error.MissingOrigin;
+    }
+}
+
+test "a lowered call reports the position of the call it came from" {
+    const allocator = std.testing.allocator;
+    const cfg = try function_mod.compileScope(allocator,
+        \\ x = 1
+        \\ x + 22
+    );
+    defer cfg.deinit();
+
+    const compiled = try compile(allocator, cfg);
+    defer compiled.deinit(allocator);
+
+    const table = cfg.origins.?;
+    var found = false;
+    for (compiled.insns, compiled.origins) |insn, id| {
+        const call = switch (insn) {
+            .call => |c| c,
+            else => continue,
+        };
+        if (!std.mem.eql(u8, call.name, "+")) continue;
+        found = true;
+        const loc = table.locate(id).?;
+        try std.testing.expectEqual(@as(u32, 2), loc.pos.line);
+        try std.testing.expectEqualStrings("x + 22", table.snippet(id));
+    }
+    try std.testing.expect(found);
+}
+
+test "a spill and its reload inherit the origin of the instruction they serve" {
+    const allocator = std.testing.allocator;
+    // Enough live values to run out of registers, so the allocator has to spill
+    // around the calls rather than keeping everything in registers.
+    const cfg = try function_mod.compileScope(allocator,
+        \\ a = 1
+        \\ b = 2
+        \\ c = 3
+        \\ a + b + c
+    );
+    defer cfg.deinit();
+
+    const compiled = try compileWithRegs(allocator, cfg, 2);
+    defer compiled.deinit(allocator);
+
+    // A spill is not in the program the user wrote, so the only honest position
+    // is the one of the instruction it was inserted for — which is either side of
+    // it, since a reload is emitted before its reader and a store after its
+    // writer. Matching a neighbour is the check; a non-null origin alone would
+    // pass on a spill that inherited some unrelated instruction's position.
+    var spills: usize = 0;
+    for (compiled.insns, compiled.origins, 0..) |insn, id, i| {
+        switch (insn) {
+            .store, .load => spills += 1,
+            else => continue,
+        }
+        var matched = false;
+        var back = i;
+        while (back > 0) {
+            back -= 1;
+            if (isSpill(compiled.insns[back])) continue;
+            matched = compiled.origins[back] == id;
+            break;
+        }
+        var fwd = i + 1;
+        while (!matched and fwd < compiled.insns.len) : (fwd += 1) {
+            if (isSpill(compiled.insns[fwd])) continue;
+            matched = compiled.origins[fwd] == id;
+            break;
+        }
+        try std.testing.expect(matched);
+    }
+    try std.testing.expect(spills > 0);
+}
+
+fn isSpill(insn: LirInsn) bool {
+    return switch (insn) {
+        .store, .load, .mov => true,
+        else => false,
+    };
 }
 
 /// One `op`, built the way an emitter would.

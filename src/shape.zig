@@ -10,7 +10,7 @@ pub const ShapeId = enum(u19) {
     _,
 
     fn index(self: ShapeId) u32 {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 };
 
@@ -86,11 +86,11 @@ pub const ShapeTree = struct {
     const Self = @This();
 
     pub fn init() !Self {
-        return initCapacity(@intFromEnum(ShapeId.none));
+        return initCapacity(@backingInt(ShapeId.none));
     }
 
     pub fn initCapacity(limit: u32) !Self {
-        std.debug.assert(limit > 0 and limit <= @intFromEnum(ShapeId.none));
+        std.debug.assert(limit > 0 and limit <= @backingInt(ShapeId.none));
 
         const bytes = try std.posix.mmap(
             null,
@@ -111,7 +111,7 @@ pub const ShapeTree = struct {
         const r = self.alloc().?;
         std.debug.assert(r == .root);
         self.arena[r.index()] = .{
-            .edge_name = @enumFromInt(0),
+            .edge_name = @fromBackingInt(@intCast(0)),
             .parent = .none,
             .child = .none,
             .field_count = 0,
@@ -138,7 +138,7 @@ pub const ShapeTree = struct {
     fn alloc(self: *Self) ?ShapeId {
         if (self.next >= self.limit) return null;
         defer self.next += 1;
-        return @enumFromInt(self.next);
+        return @fromBackingInt(@intCast(self.next));
     }
 
     /// The child of `parent` that adds `name`, if it already exists.
@@ -205,7 +205,7 @@ test "the root is offset 0, parentless, and has no fields" {
     var tree = try ShapeTree.init();
     defer tree.deinit(testing.allocator);
 
-    try testing.expectEqual(0, @intFromEnum(ShapeId.root));
+    try testing.expectEqual(0, @backingInt(ShapeId.root));
     try testing.expectEqual(1, tree.count());
     const r = tree.at(.root);
     try testing.expectEqual(ShapeId.none, r.parent); // the only parentless shape
@@ -218,7 +218,7 @@ test "the same (parent, name) always transitions to the same shape" {
     defer tree.deinit(testing.allocator);
     const mem = testing.allocator;
 
-    const x: SymbolId = @enumFromInt(1);
+    const x: SymbolId = @fromBackingInt(@intCast(1));
     const a = (try tree.transition(mem, .root, x)).?;
     const b = (try tree.transition(mem, .root, x)).?;
 
@@ -236,8 +236,8 @@ test "a second child spills to the edge map and both stay findable" {
     defer tree.deinit(testing.allocator);
     const mem = testing.allocator;
 
-    const x: SymbolId = @enumFromInt(1);
-    const y: SymbolId = @enumFromInt(2);
+    const x: SymbolId = @fromBackingInt(@intCast(1));
+    const y: SymbolId = @fromBackingInt(@intCast(2));
 
     // Two different ivars written first: the shape variation the whole tree
     // exists to distinguish.
@@ -249,7 +249,7 @@ test "a second child spills to the edge map and both stay findable" {
     // lookup has to find either.
     try testing.expectEqual(sx, tree.find(.root, x).?);
     try testing.expectEqual(sy, tree.find(.root, y).?);
-    try testing.expectEqual(@as(?ShapeId, null), tree.find(.root, @enumFromInt(3)));
+    try testing.expectEqual(@as(?ShapeId, null), tree.find(.root, @fromBackingInt(@intCast(3))));
 
     // Both are one field deep: they are siblings, not a chain.
     try testing.expectEqual(1, tree.at(sx).field_count);
@@ -261,8 +261,8 @@ test "order of definition produces distinct shapes and distinct indices" {
     defer tree.deinit(testing.allocator);
     const mem = testing.allocator;
 
-    const x: SymbolId = @enumFromInt(1);
-    const y: SymbolId = @enumFromInt(2);
+    const x: SymbolId = @fromBackingInt(@intCast(1));
+    const y: SymbolId = @fromBackingInt(@intCast(2));
 
     // `@x` then `@y` versus `@y` then `@x` — same ivars, different layout. This
     // is the case that makes a shape a tree rather than a set, and the reason
@@ -282,7 +282,7 @@ test "order of definition produces distinct shapes and distinct indices" {
     try testing.expectEqual(1, tree.indexOf(yx, x).?);
 
     // An ivar the shape does not define reads as absent, not as index 0.
-    try testing.expectEqual(@as(?u8, null), tree.indexOf(xy, @enumFromInt(3)));
+    try testing.expectEqual(@as(?u8, null), tree.indexOf(xy, @fromBackingInt(@intCast(3))));
 }
 
 test "running out of shapes answers null instead of failing" {
@@ -294,14 +294,14 @@ test "running out of shapes answers null instead of failing" {
 
     var cur: ShapeId = .root;
     for (1..4) |i| {
-        cur = (try tree.transition(mem, cur, @enumFromInt(@as(u32, @intCast(i))))).?;
+        cur = (try tree.transition(mem, cur, @fromBackingInt(@intCast(@as(u32, @intCast(i)))))).?;
     }
     try testing.expectEqual(4, tree.count());
 
     // Full. This is not an error: the caller's answer is to stop tracking a
     // layout and put the object's ivars in a hash instead, the way CRuby falls
     // back to COMPLEX when `shape_get_next` returns NULL.
-    try testing.expectEqual(@as(?ShapeId, null), try tree.transition(mem, cur, @enumFromInt(99)));
+    try testing.expectEqual(@as(?ShapeId, null), try tree.transition(mem, cur, @fromBackingInt(@intCast(99))));
     try testing.expectEqual(4, tree.count());
 
     // And an existing edge still resolves after the arena is full, so a cache
@@ -321,7 +321,7 @@ test "a reserved-but-untouched arena does not cost resident memory" {
     // Every offset the id space can name is backed by the reservation. That is
     // what lets an offset be used unchecked: there is no growable table it could
     // outrun, so the only bound to test is `limit`, and only when allocating.
-    try testing.expectEqual(@intFromEnum(ShapeId.none), tree.arena.len);
+    try testing.expectEqual(@backingInt(ShapeId.none), tree.arena.len);
 
     // Hundreds of pages reserved against one shape written, so at most one is
     // dirty. Nothing portable reads RSS, so the ratio is what gets pinned.
@@ -423,9 +423,12 @@ test "a transition carries every flag and swaps only the id" {
     var tree = try ShapeTree.init();
     defer tree.deinit(testing.allocator);
 
-    const next = (try tree.transition(testing.allocator, .root, @enumFromInt(1))).?;
+    const next = (try tree.transition(testing.allocator, .root, @fromBackingInt(@intCast(1)))).?;
     const before: ShapeWord = .{
-        .id = .root, .layout = .side_table, .frozen = true, .capacity = 7,
+        .id = .root,
+        .layout = .side_table,
+        .frozen = true,
+        .capacity = 7,
     };
     const after = before.withId(next);
 

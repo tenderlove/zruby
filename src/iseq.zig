@@ -20,6 +20,28 @@ pub const CatchEntry = packed struct(u64) {
     _pad: u16 = 0,
 };
 
+pub const OriginEntry = extern struct {
+    path: SymbolId,
+    line: u32,
+    column: u16,
+    caller: u16 = no_caller,
+
+    pub const no_caller = std.math.maxInt(u16);
+    pub const max_column = std.math.maxInt(u16);
+};
+
+pub const OriginSite = packed struct(u32) {
+    pc: u16,
+    entry: u16,
+};
+
+pub const Origins = struct {
+    /// Distinct positions, indexed by `OriginSite.entry` and by `OriginEntry.caller`.
+    entries: []const OriginEntry = &.{},
+    /// Ascending by `pc`, which is what makes the lookup a binary search.
+    sites: []const OriginSite = &.{},
+};
+
 /// Static, immutable metadata for one call site
 ///
 /// This is the decoded view.  We use tagged pointers like CRuby.
@@ -59,6 +81,8 @@ pub const RISeq = struct {
     name: SymbolId,
     sym_len: u32,
     catch_len: u32,
+    origin_len: u32,
+    site_len: u32,
     insn_len: usize,
 
     pub fn init(
@@ -71,6 +95,7 @@ pub const RISeq = struct {
         symbols: []const SymbolId,
         catches: []const CatchEntry,
         call_infos: Value,
+        origins: Origins,
     ) !Value {
         const scope = mem.scope();
         defer scope.release();
@@ -79,7 +104,13 @@ pub const RISeq = struct {
         const c = scope.holdRef(children);
         const ci = scope.holdRef(call_infos);
 
-        const cell = try mem.allocCell(RISeq.cellSize(words.len, catches.len, symbols.len));
+        const cell = try mem.allocCell(RISeq.cellSize(
+            words.len,
+            catches.len,
+            symbols.len,
+            origins.entries.len,
+            origins.sites.len,
+        ));
         const obj: *RISeq = @ptrCast(cell.ptr);
         // The four reference slots default to `absent`, so the cell is traceable
         // from here on even though the stores below have not happened yet.
@@ -88,11 +119,15 @@ pub const RISeq = struct {
             .name = name,
             .sym_len = @intCast(symbols.len),
             .catch_len = @intCast(catches.len),
+            .origin_len = @intCast(origins.entries.len),
+            .site_len = @intCast(origins.sites.len),
             .insn_len = words.len,
         };
         @memcpy(obj.insns(), words);
         @memcpy(obj.catchTable(), catches);
         @memcpy(obj.symbolIds(), symbols);
+        @memcpy(obj.originEntries(), origins.entries);
+        @memcpy(obj.originSites(), origins.sites);
         mem.writeRef(Value.fromHeapPtr(obj), &obj.consts, k.get());
         mem.writeRef(Value.fromHeapPtr(obj), &obj.literals, l.get());
         mem.writeRef(Value.fromHeapPtr(obj), &obj.children, c.get());
@@ -100,16 +135,24 @@ pub const RISeq = struct {
         return Value.fromHeapPtr(obj);
     }
 
-    /// Total cell size for the three inline regions, aligned for the next object.
-    /// The two word-wide regions come first so the 4-byte symbol ids cannot leave
-    /// the table misaligned.
-    pub fn cellSize(insn_len: usize, catch_len: usize, sym_len: usize) usize {
+    /// Total cell size for the five inline regions, aligned for the next object.
+    /// The two word-wide regions come first so the 4-byte tables after them cannot
+    /// leave one misaligned.
+    pub fn cellSize(
+        insn_len: usize,
+        catch_len: usize,
+        sym_len: usize,
+        origin_len: usize,
+        site_len: usize,
+    ) usize {
         return std.mem.alignForward(
             usize,
             @sizeOf(RISeq) +
                 insn_len * @sizeOf(u64) +
                 catch_len * @sizeOf(CatchEntry) +
-                sym_len * @sizeOf(SymbolId),
+                sym_len * @sizeOf(SymbolId) +
+                origin_len * @sizeOf(OriginEntry) +
+                site_len * @sizeOf(OriginSite),
             @alignOf(RISeq),
         );
     }
@@ -145,6 +188,42 @@ pub const RISeq = struct {
         return items[0..self.sym_len];
     }
 
+    pub fn originEntries(self: *RISeq) []OriginEntry {
+        const bytes: [*]u8 = @ptrCast(self);
+        const off = @sizeOf(RISeq) +
+            self.insn_len * @sizeOf(u64) +
+            self.catch_len * @sizeOf(CatchEntry) +
+            self.sym_len * @sizeOf(SymbolId);
+        const items: [*]OriginEntry = @ptrCast(@alignCast(bytes + off));
+        return items[0..self.origin_len];
+    }
+
+    pub fn originSites(self: *RISeq) []OriginSite {
+        const bytes: [*]u8 = @ptrCast(self);
+        const off = @sizeOf(RISeq) +
+            self.insn_len * @sizeOf(u64) +
+            self.catch_len * @sizeOf(CatchEntry) +
+            self.sym_len * @sizeOf(SymbolId) +
+            self.origin_len * @sizeOf(OriginEntry);
+        const items: [*]OriginSite = @ptrCast(@alignCast(bytes + off));
+        return items[0..self.site_len];
+    }
+
+    pub fn originAt(self: *RISeq, pc: usize) ?OriginEntry {
+        const sites = self.originSites();
+        if (sites.len == 0) return null;
+        // Row pcs are `u16` like the catch table's, so a pc past that range is past
+        // every row: clamping answers with the last one rather than with nothing.
+        const key: u16 = @intCast(@min(pc, std.math.maxInt(u16)));
+        const i = std.sort.upperBound(OriginSite, sites, key, orderSitePc);
+        if (i == 0) return null;
+        return self.originEntries()[sites[i - 1].entry];
+    }
+
+    fn orderSitePc(context: u16, item: OriginSite) std.math.Order {
+        return std.math.order(context, item.pc);
+    }
+
     pub fn constSlice(self: *RISeq) []Value {
         return bufferSlice(self.consts);
     }
@@ -174,24 +253,42 @@ pub const RISeq = struct {
 
 const testing = std.testing;
 
-test "an ISeq's three inline regions size independently" {
+/// `originAt`'s line, which is the field every assertion about it wants.
+fn lineAt(iseq: Value, pc: usize) ?u32 {
+    const entry = iseq.cast(RISeq).originAt(pc) orelse return null;
+    return entry.line;
+}
+
+test "an ISeq's five inline regions size independently" {
     var gc = Gc.init(testing.allocator);
     defer gc.deinit();
     var heap = Heap.init(&gc);
     defer heap.deinit();
 
     const words = [_]u64{ 0, 0, 0, 0 };
-    const syms = [_]SymbolId{ @enumFromInt(1), @enumFromInt(2), @enumFromInt(3) };
+    const syms = [_]SymbolId{ @fromBackingInt(@intCast(1)), @fromBackingInt(@intCast(2)), @fromBackingInt(@intCast(3)) };
     const rows = [_]CatchEntry{
         .{ .start_pc = 1, .end_pc = 2, .handler_pc = 3 },
         .{ .start_pc = 0, .end_pc = 4, .handler_pc = 5 },
     };
+    const entries = [_]OriginEntry{
+        .{ .path = @fromBackingInt(@intCast(7)), .line = 3, .column = 4 },
+        .{ .path = @fromBackingInt(@intCast(8)), .line = 9, .column = 0 },
+    };
+    const sites = [_]OriginSite{
+        .{ .pc = 1, .entry = 0 },
+        .{ .pc = 3, .entry = 1 },
+    };
     const none = Value.absent;
 
-    const small = try RISeq.init(&heap, @enumFromInt(0), words[0..1], none, none, none, syms[0..1], &.{}, none);
-    const more_words = try RISeq.init(&heap, @enumFromInt(0), words[0..4], none, none, none, syms[0..1], &.{}, none);
-    const more_syms = try RISeq.init(&heap, @enumFromInt(0), words[0..1], none, none, none, syms[0..3], &.{}, none);
-    const with_rows = try RISeq.init(&heap, @enumFromInt(0), words[0..1], none, none, none, syms[0..1], rows[0..2], none);
+    const small = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, none, syms[0..1], &.{}, none, .{});
+    const more_words = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..4], none, none, none, syms[0..1], &.{}, none, .{});
+    const more_syms = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, none, syms[0..3], &.{}, none, .{});
+    const with_rows = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, none, syms[0..1], rows[0..2], none, .{});
+    const with_origins = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..4], none, none, none, syms[0..1], rows[0..2], none, .{
+        .entries = &entries,
+        .sites = &sites,
+    });
 
     // Every region has to be in `cellSize`, and each has to be multiplied by its own
     // element width. Growing one at a time is what distinguishes that from a formula
@@ -200,7 +297,8 @@ test "an ISeq's three inline regions size independently" {
     try testing.expect(object.sizeOf(more_words) > object.sizeOf(small));
     try testing.expect(object.sizeOf(more_syms) > object.sizeOf(small));
     try testing.expect(object.sizeOf(with_rows) > object.sizeOf(small));
-    try testing.expectEqual(RISeq.cellSize(1, 0, 1), object.sizeOf(small));
+    try testing.expect(object.sizeOf(with_origins) > object.sizeOf(with_rows));
+    try testing.expectEqual(RISeq.cellSize(1, 0, 1, 0, 0), object.sizeOf(small));
     try testing.expectEqual(object.sizeOf(small) + 3 * @sizeOf(u64), object.sizeOf(more_words));
 
     // And each region has to start after the one before it, not overlap it: reading the
@@ -211,6 +309,10 @@ test "an ISeq's three inline regions size independently" {
     try testing.expectEqualSlices(SymbolId, syms[0..3], more_syms.cast(RISeq).symbolIds());
     try testing.expectEqualSlices(CatchEntry, rows[0..2], with_rows.cast(RISeq).catchTable());
     try testing.expectEqualSlices(SymbolId, syms[0..1], with_rows.cast(RISeq).symbolIds());
+    // The origin regions come after all three of those, so reading both back is what
+    // catches an offset that forgot one of the tables in front of it.
+    try testing.expectEqualSlices(OriginEntry, &entries, with_origins.cast(RISeq).originEntries());
+    try testing.expectEqualSlices(OriginSite, &sites, with_origins.cast(RISeq).originSites());
 
     // Innermost first, so the narrower row wins on a pc both cover.
     try testing.expectEqual(@as(?usize, 3), with_rows.cast(RISeq).handlerFor(1));
@@ -218,6 +320,22 @@ test "an ISeq's three inline regions size independently" {
     // `end_pc` is exclusive, and a pc past every row has no handler here.
     try testing.expectEqual(@as(?usize, null), with_rows.cast(RISeq).handlerFor(4));
     try testing.expectEqual(@as(?usize, null), small.cast(RISeq).handlerFor(0));
+
+    // A pc with its own row answers with it; a pc between two rows answers with the
+    // one before it, because only faulting pcs get a row and the expression they
+    // belong to is the last one entered.
+    try testing.expectEqual(@as(?u32, 3), lineAt(with_origins, 1));
+    try testing.expectEqual(@as(?u32, 3), lineAt(with_origins, 2));
+    try testing.expectEqual(@as(?u32, 9), lineAt(with_origins, 3));
+    // Past every row, and past the `u16` a row's pc is stored in.
+    try testing.expectEqual(@as(?u32, 9), lineAt(with_origins, 4));
+    try testing.expectEqual(@as(?u32, 9), lineAt(with_origins, 1 << 20));
+    // Before the first row, and in a sequence that carries no rows at all.
+    try testing.expectEqual(@as(?u32, null), lineAt(with_origins, 0));
+    try testing.expectEqual(@as(?u32, null), lineAt(small, 0));
+    // The entry a row points at, not the row's own index.
+    try testing.expectEqual(@as(u32, 0), with_origins.cast(RISeq).originAt(3).?.column);
+    try testing.expectEqual(OriginEntry.no_caller, with_origins.cast(RISeq).originAt(3).?.caller);
 
     // Empty pools cost no cell at all, which is why they are `absent` rather than
     // zero-capacity buffers.
@@ -228,7 +346,7 @@ test "an ISeq's three inline regions size independently" {
 }
 
 test "a CallInfo round-trips through its packed immediate Value" {
-    const ci: CallInfo = .{ .name = @enumFromInt(1234), .argc = 3, .flags = .{ .self_call = true } };
+    const ci: CallInfo = .{ .name = @fromBackingInt(@intCast(1234)), .argc = 3, .flags = .{ .self_call = true } };
     const v = ci.toValue();
     // An immediate, so the collector skips it and it costs no cell.
     try testing.expect(!v.isHeapObject());

@@ -3,6 +3,7 @@ const Scope = @import("scope.zig").Scope;
 const ir = @import("ir.zig");
 const Insn = ir.InstructionListNode;
 const BitMap = std.DynamicBitSetUnmanaged;
+const OriginId = @import("../source.zig").OriginId;
 
 pub const BasicBlock = struct {
     name: u64,
@@ -160,6 +161,19 @@ pub const BasicBlock = struct {
     pub fn finishInsn(self: *BasicBlock) ?*ir.InstructionListNode {
         const node = self.insns.last orelse return null;
         return @fieldParentPtr("node", node);
+    }
+
+    pub fn firstOrigin(self: *BasicBlock) OriginId {
+        var it = self.instructionIter(.{});
+        while (it.next()) |insn| {
+            if (insn.alias == null) return insn.origin;
+        }
+        return .none;
+    }
+
+    pub fn terminatorOrigin(self: *BasicBlock) OriginId {
+        const insn = self.finishInsn() orelse return .none;
+        return insn.origin;
     }
 
     pub fn successorCount(self: *BasicBlock) u8 {

@@ -95,6 +95,7 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterat
         \\--regalloc <NUM>  Allocate NUM registers and show the assignments.
         \\--cfg <FORMAT>    Show the HIR CFG in the given format (iongraph or ascii).
         \\--lir             Show the low-level IR (LIR), disassembled from the encoded ISeq.
+        \\--origins         Add a source position column to the views above that carry one.
         \\<str>             Ruby file to compile.
         \\
     );
@@ -133,7 +134,7 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterat
     var scope_node = try prism.pmNewScopeNode(root_node);
 
     // Compile the parse tree
-    const cc = try Compiler.init(gpa, parser);
+    const cc = try Compiler.init(gpa, parser, path);
     defer cc.deinit(gpa);
 
     const cfg = try cc.compile(&scope_node);
@@ -141,13 +142,28 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterat
 
     // Each flag is one view of the same compiled function; they are independent,
     // so passing several prints several. `emit` owns the writer plumbing.
-    if (res.args.hir != 0) try emit(io, ascii_printer.print, .{cfg});
+    //
+    // `--origins` is a modifier rather than a view of its own: the positions belong
+    // beside the instructions they came from, and a separate flag per view meant two
+    // dumps that differed by one column. The two printers stay separate entry points
+    // because `emit` takes its function at comptime.
+    const origins = res.args.origins != 0;
+
+    if (res.args.hir != 0) {
+        if (origins) try emit(io, ascii_printer.printOrigins, .{cfg}) else try emit(io, ascii_printer.print, .{cfg});
+    }
     if (res.args.@"live-ranges" != 0) try emit(io, live_ranges_printer.print, .{ cfg, gpa });
     if (res.args.regalloc) |num_regs| try emit(io, allocation_printer.print, .{ cfg, gpa, num_regs });
-    if (res.args.lir != 0) try emit(io, vm_interp.dump, .{ gpa, cfg });
+    if (res.args.lir != 0) {
+        if (origins) try emit(io, vm_interp.dumpOrigins, .{ gpa, cfg }) else try emit(io, vm_interp.dump, .{ gpa, cfg });
+    }
     if (res.args.cfg) |format| switch (format) {
         .iongraph => try emit(io, IonGraph.print, .{ cfg, gpa }),
-        .ascii => try emit(io, ascii_printer.print, .{cfg}),
+        // The same printer `--hir` uses, so it takes the same modifier.
+        .ascii => if (origins)
+            try emit(io, ascii_printer.printOrigins, .{cfg})
+        else
+            try emit(io, ascii_printer.print, .{cfg}),
     };
 }
 

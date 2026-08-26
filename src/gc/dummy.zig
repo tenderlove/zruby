@@ -832,7 +832,7 @@ test "a class traces its constant table, so a constant-only value survives" {
     // A value reachable *only* as one of a class's constants: in no register, on no
     // stack, named by no other table. `constSet` interns nothing, so a bare `SymbolId`
     // stands in for the name — the table only ever compares them for equality.
-    const name: @import("../symbol.zig").SymbolId = @enumFromInt(1);
+    const name: @import("../symbol.zig").SymbolId = @fromBackingInt(@intCast(1));
     const holder = try RClass.init(&heap, Value.qnil, Value.absent, Value.absent);
     const secret = try RString.init(&heap, "only reachable via the constant", Value.absent);
     try holder.cast(RClass).constSet(&heap, name, secret);
@@ -870,14 +870,15 @@ test "an ISeq's operand pools are traced, so a heap constant in one is not garba
     var words = [_]u64{0};
     const iseq = try RISeq.init(
         &heap,
-        @enumFromInt(1),
+        @fromBackingInt(@intCast(1)),
         &words,
         consts,
         lits,
         Value.absent,
-        &.{@as(@import("../symbol.zig").SymbolId, @enumFromInt(2))},
+        &.{@as(@import("../symbol.zig").SymbolId, @fromBackingInt(@intCast(2)))},
         &.{},
         Value.absent,
+        .{},
     );
     const garbage = try RString.init(&heap, "unrooted garbage", Value.absent);
 
@@ -903,7 +904,7 @@ test "an ISeq's operand pools are traced, so a heap constant in one is not garba
     // The symbol region is inline `u32`s and deliberately *not* traced: the names those
     // ids index live in the `SymbolTable`'s own immovable allocation, which outlives
     // every ISeq. Reading one back after a collection is the claim.
-    try testing.expectEqual(@as(u32, 2), @intFromEnum(iseq.cast(RISeq).symbolIds()[0]));
+    try testing.expectEqual(@as(u32, 2), @backingInt(iseq.cast(RISeq).symbolIds()[0]));
 }
 
 test "a child ISeq is reachable only through its parent, and dies with it" {
@@ -916,13 +917,13 @@ test "a child ISeq is reachable only through its parent, and dies with it" {
     // and nothing else names at all. This is what `define_method` will need, and the
     // reason a malloc'd ISeq could never be the target of a method-table edge.
     var child_words = [_]u64{1};
-    const child = try RISeq.init(&heap, @enumFromInt(1), &child_words, Value.absent, Value.absent, Value.absent, &.{}, &.{}, Value.absent);
+    const child = try RISeq.init(&heap, @fromBackingInt(@intCast(1)), &child_words, Value.absent, Value.absent, Value.absent, &.{}, &.{}, Value.absent, .{});
 
     const children = try ArrayBuffer.init(&heap, 1);
     children.cast(ArrayBuffer).push(&heap, child);
 
     var parent_words = [_]u64{2};
-    const parent = try RISeq.init(&heap, @enumFromInt(2), &parent_words, Value.absent, Value.absent, children, &.{}, &.{}, Value.absent);
+    const parent = try RISeq.init(&heap, @fromBackingInt(@intCast(2)), &parent_words, Value.absent, Value.absent, children, &.{}, &.{}, Value.absent, .{});
 
     var slots = [_]Value{parent};
     var roots = Roots{ .slots = &slots };
@@ -1203,7 +1204,7 @@ test "a module reachable only through an iclass survives compaction, splice and 
     // `C.super`.
     const base = try RClass.init(&heap, Value.qnil, Value.qnil, Value.absent);
     const mod = try RClass.initModule(&heap, Value.qnil, Value.absent);
-    const name: @import("../symbol.zig").SymbolId = @enumFromInt(1);
+    const name: @import("../symbol.zig").SymbolId = @fromBackingInt(@intCast(1));
     try mod.cast(RClass).constSet(&heap, name, Value.fromInt(7));
 
     const cls = try RClass.init(&heap, Value.qnil, base, Value.absent);

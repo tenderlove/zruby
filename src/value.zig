@@ -69,14 +69,14 @@ pub const Value = enum(u64) {
 
     /// Reserved word meaning "absent / not yet written". Zero-initialized
     /// memory is `absent` with no extra work.
-    pub const absent: Value = @enumFromInt(0);
+    pub const absent: Value = @fromBackingInt(@intCast(0));
 
     pub inline fn raw(self: Value) u64 {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 
     pub inline fn fromRaw(word: u64) Value {
-        return @enumFromInt(word);
+        return @fromBackingInt(@intCast(word));
     }
 
     // ---- classification: each of these is a single test ----
@@ -175,12 +175,12 @@ pub const Value = enum(u64) {
     }
 
     pub inline fn encodingOf(self: Value) encoding.Index {
-        return @enumFromInt(self.header().bits.payload.string.encoding);
+        return @fromBackingInt(@intCast(self.header().bits.payload.string.encoding));
     }
 
     /// Tag `self` with encoding `idx`. A flag-word write, not a reference, so no barrier.
     pub inline fn setEncoding(self: Value, idx: encoding.Index) void {
-        self.header().bits.payload.string.encoding = @intFromEnum(idx);
+        self.header().bits.payload.string.encoding = @backingInt(idx);
     }
 
     pub inline fn resolveIClass(self: Value) Value {
@@ -208,7 +208,7 @@ pub const Value = enum(u64) {
     pub inline fn fromInt(i: i64) Value {
         std.debug.assert(fixnumFits(i));
         const bits: u64 = @bitCast(i);
-        return @enumFromInt((bits << 1) | FIXNUM_TAG);
+        return @fromBackingInt(@intCast((bits << 1) | FIXNUM_TAG));
     }
 
     pub inline fn fromIntChecked(i: i64) ?Value {
@@ -252,9 +252,9 @@ pub const Value = enum(u64) {
         // bit pattern CRuby carves out.
         const bits: i32 = @intCast((v >> 60) & 0x7);
         if (v != 0x3000_0000_0000_0000 and ((bits - 3) & ~@as(i32, 0x01)) == 0) {
-            return @enumFromInt((std.math.rotl(u64, v, 3) & ~@as(u64, 0x01)) | FLONUM_TAG);
+            return @fromBackingInt(@intCast((std.math.rotl(u64, v, 3) & ~@as(u64, 0x01)) | FLONUM_TAG));
         } else if (v == 0) {
-            return @enumFromInt(FLONUM_ZERO); // +0.0
+            return @fromBackingInt(@intCast(FLONUM_ZERO)); // +0.0
         }
         return null;
     }
@@ -273,12 +273,12 @@ pub const Value = enum(u64) {
     // ---- Symbol ----
 
     pub inline fn fromSymbolId(id: SymbolId) Value {
-        return @enumFromInt((@as(u64, @intFromEnum(id)) << SPECIAL_SHIFT) | SYMBOL_TAG);
+        return @fromBackingInt(@intCast((@as(u64, @backingInt(id)) << SPECIAL_SHIFT) | SYMBOL_TAG));
     }
 
     pub inline fn toSymbolId(self: Value) SymbolId {
         std.debug.assert(self.isSymbol());
-        return @enumFromInt(@as(u32, @intCast(self.raw() >> SPECIAL_SHIFT)));
+        return @fromBackingInt(@intCast(@as(u32, @intCast(self.raw() >> SPECIAL_SHIFT))));
     }
 
     // packed call info (CRuby's embedded `ci`)
@@ -290,7 +290,7 @@ pub const Value = enum(u64) {
     }
 
     pub inline fn fromCallInfoBits(bits: u56) Value {
-        return @enumFromInt((@as(u64, bits) << SPECIAL_SHIFT) | PACKED_CI_TAG);
+        return @fromBackingInt(@intCast((@as(u64, bits) << SPECIAL_SHIFT) | PACKED_CI_TAG));
     }
 
     pub inline fn toCallInfoBits(self: Value) u56 {
@@ -307,7 +307,7 @@ pub const Value = enum(u64) {
     /// Ruby truthiness: only `false` (0x04) and `nil` (0x24) are falsy. Because
     /// those two constants differ only in bit 5, this is a single mask-and-compare.
     pub inline fn isTruthy(self: Value) bool {
-        return (self.raw() & ~@as(u64, 0x20)) != @intFromEnum(Value.qfalse);
+        return (self.raw() & ~@as(u64, 0x20)) != @backingInt(Value.qfalse);
     }
 
     // ---- heap pointers ----
@@ -320,7 +320,7 @@ pub const Value = enum(u64) {
         const word = @intFromPtr(ptr);
         std.debug.assert(word & TAG_MASK == 0);
         std.debug.assert(word != 0);
-        return @enumFromInt(word);
+        return @fromBackingInt(@intCast(word));
     }
 
     pub inline fn asHeapPtr(self: Value) *anyopaque {
@@ -360,7 +360,7 @@ test "symbols are immediates carrying an id, and only that id" {
     // 0 included: the smallest id must still be distinguishable from `absent`, whose
     // payload is also zero — the tag is the only thing separating them.
     for ([_]u32{ 0, 1, 42, std.math.maxInt(u32) }) |raw_id| {
-        const id: SymbolId = @enumFromInt(raw_id);
+        const id: SymbolId = @fromBackingInt(@intCast(raw_id));
         const sym = Value.fromSymbolId(id);
 
         try testing.expect(sym.isSymbol());
@@ -376,8 +376,8 @@ test "symbols are immediates carrying an id, and only that id" {
 
     // Equality is word equality, which is what lets `==` and `hash` work on symbols
     // with no symbol-specific code at all.
-    const a: SymbolId = @enumFromInt(7);
-    const b: SymbolId = @enumFromInt(8);
+    const a: SymbolId = @fromBackingInt(@intCast(7));
+    const b: SymbolId = @fromBackingInt(@intCast(8));
     try testing.expectEqual(Value.fromSymbolId(a), Value.fromSymbolId(a));
     try testing.expect(Value.fromSymbolId(a) != Value.fromSymbolId(b));
 }

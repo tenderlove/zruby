@@ -3,7 +3,9 @@ const Function = @import("function.zig").Function;
 const BasicBlock = @import("basic_block.zig").BasicBlock;
 const Insn = @import("ir.zig").InstructionListNode;
 const effect = @import("effect.zig");
+const source = @import("../source.zig");
 pub const Effect = effect.Effect;
+pub const OriginId = source.OriginId;
 
 pub const InstructionList = std.DoublyLinkedList;
 
@@ -518,6 +520,8 @@ pub const InstructionListNode = struct {
     data: Instruction,
     // Forwarding alias
     alias: ?*InstructionListNode = null,
+
+    origin: OriginId = .none,
 
     pub fn resolve(self: *InstructionListNode) *InstructionListNode {
         var cur = self;

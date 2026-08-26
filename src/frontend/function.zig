@@ -6,6 +6,7 @@ const Compiler = @import("compiler.zig").Compiler;
 const Scope = @import("scope.zig").Scope;
 const BasicBlock = @import("basic_block.zig").BasicBlock;
 const memory_ssa = @import("memory_ssa.zig");
+const source = @import("../source.zig");
 const heap_ssa = @import("heap_ssa.zig");
 const primitive = @import("../primitive.zig");
 const BitMap = std.DynamicBitSetUnmanaged;
@@ -187,6 +188,9 @@ pub const Function = struct {
     env_size: u16,
     arity: Arity = .{},
     memory_table: std.AutoHashMapUnmanaged(*Insn, *memory_ssa.MemoryAccess) = .empty,
+
+    origins: ?*source.OriginTable = null,
+    owns_origins: bool = false,
 
     pub fn getMemoryAccess(self: *const Function, insn: *Insn) ?*memory_ssa.MemoryAccess {
         const acc = self.memory_table.get(insn) orelse return null;
@@ -890,6 +894,15 @@ pub const Function = struct {
     pub fn deinit(self: *Function) void {
         for (self.children) |child| child.deinit();
         self.mem.free(self.children);
+
+        // After the children, which borrow it.
+        if (self.owns_origins) {
+            if (self.origins) |table| {
+                table.deinit(self.mem);
+                self.mem.destroy(table);
+            }
+        }
+
         for (self.blocks) |blk| {
             blk.deinit(self.mem);
         }
@@ -2145,7 +2158,7 @@ fn compileScopeInner(allocator: std.mem.Allocator, code: []const u8, builtin_tab
     defer parser.nodeDestroy(root);
 
     var scope_node = try prism.pmNewScopeNode(root);
-    const cc = try Compiler.init(allocator, parser);
+    const cc = try Compiler.init(allocator, parser, "(test)");
     defer cc.deinit(allocator);
     cc.builtin_table = builtin_table;
     return try cc.compile(&scope_node);

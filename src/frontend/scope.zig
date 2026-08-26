@@ -7,6 +7,7 @@ const BasicBlock = @import("basic_block.zig").BasicBlock;
 const effect = @import("effect.zig");
 const TrackedHeap = effect.TrackedHeap;
 const memory_ssa = @import("memory_ssa.zig");
+const source = @import("../source.zig");
 pub const MemoryAccessKind = memory_ssa.MemoryAccessKind;
 pub const MemoryAccess = memory_ssa.MemoryAccess;
 const assert = @import("std").debug.assert;
@@ -58,6 +59,10 @@ pub const Scope = struct {
     parent: ?*Scope,
     allocator: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
+
+    origins: ?*source.OriginTable = null,
+
+    current_origin: source.OriginId = .none,
     children: std.ArrayList(*Function) = .empty,
     entry_block: *BasicBlock,
     current_block: *BasicBlock,
@@ -103,11 +108,11 @@ pub const Scope = struct {
     }
 
     fn writeMemory(self: *Scope, leaf: TrackedHeap, block: *BasicBlock, access: *MemoryAccess) !void {
-        try self.currentMem[@intFromEnum(leaf)].put(self.allocator, block, access);
+        try self.currentMem[@backingInt(leaf)].put(self.allocator, block, access);
     }
 
     fn readMemory(self: *Scope, leaf: TrackedHeap, block: *BasicBlock) error{OutOfMemory}!*MemoryAccess {
-        if (self.currentMem[@intFromEnum(leaf)].get(block)) |v| {
+        if (self.currentMem[@backingInt(leaf)].get(block)) |v| {
             return v.resolve();
         }
         return try self.readMemoryRecursive(leaf, block);
@@ -120,11 +125,11 @@ pub const Scope = struct {
             val = try self.newMemoryPhi(leaf, block);
             const gop = try self.incomplete_mem_phis.getOrPut(self.allocator, block);
             if (!gop.found_existing) gop.value_ptr.* = @splat(null);
-            gop.value_ptr.*[@intFromEnum(leaf)] = val;
+            gop.value_ptr.*[@backingInt(leaf)] = val;
         } else if (block.predecessors.items.len == 1) {
             val = try self.readMemory(leaf, block.predecessors.items[0]);
         } else if (block.predecessors.items.len == 0) {
-            val = self.entry_mem[@intFromEnum(leaf)];
+            val = self.entry_mem[@backingInt(leaf)];
         } else {
             val = try self.newMemoryPhi(leaf, block);
             try self.writeMemory(leaf, block, val);
@@ -170,7 +175,7 @@ pub const Scope = struct {
         if (!writes.isEmpty()) {
             const access = try self.createMemoryAccess(.def, writes, block, insn, null);
             inline for (0..TrackedHeap.count) |i| {
-                const leaf: TrackedHeap = @enumFromInt(i);
+                const leaf: TrackedHeap = @fromBackingInt(@intCast(i));
                 if (writes.overlaps(leaf.asHeap())) {
                     const prev = try self.readMemory(leaf, block);
                     // The first written leaf supplies the clobbered predecessor;
@@ -182,7 +187,7 @@ pub const Scope = struct {
             try self.memory_table.put(self.allocator, insn, access);
         } else if (!reads.isEmpty()) {
             inline for (0..TrackedHeap.count) |i| {
-                const leaf: TrackedHeap = @enumFromInt(i);
+                const leaf: TrackedHeap = @fromBackingInt(@intCast(i));
                 if (reads.overlaps(leaf.asHeap())) {
                     const cur = try self.readMemory(leaf, block);
                     const access = try self.createMemoryAccess(.use, reads, block, insn, cur);
@@ -273,7 +278,12 @@ pub const Scope = struct {
 
     fn makeInsn(self: *Scope, insn: ir.Instruction) !*Insn {
         const node = try self.arena.allocator().create(ir.InstructionListNode);
-        node.* = .{ .node = .{}, .id = self.insn_id, .data = insn };
+        node.* = .{
+            .node = .{},
+            .id = self.insn_id,
+            .data = insn,
+            .origin = self.current_origin,
+        };
         self.insn_id += 1;
         return node;
     }
@@ -377,6 +387,8 @@ pub const Scope = struct {
             self.arity,
             mem_table_out,
         );
+
+        cfg_ptr.origins = self.origins;
 
         self.deinit();
         return cfg_ptr;
@@ -715,7 +727,7 @@ pub const Scope = struct {
         if (self.incomplete_mem_phis.getPtr(block)) |inner| {
             inline for (0..TrackedHeap.count) |i| {
                 if (inner.*[i]) |phi| {
-                    const leaf: TrackedHeap = @enumFromInt(i);
+                    const leaf: TrackedHeap = @fromBackingInt(@intCast(i));
                     _ = try self.addMemoryPhiOperands(leaf, block, phi);
                 }
             }
@@ -751,7 +763,7 @@ pub const Scope = struct {
         scope.locals = try scope.arena.allocator().dupe([]const u8, locals);
 
         inline for (0..TrackedHeap.count) |i| {
-            const leaf: TrackedHeap = @enumFromInt(i);
+            const leaf: TrackedHeap = @fromBackingInt(@intCast(i));
             const entry_access = try scope.createMemoryAccess(.live_on_entry, leaf.asHeap(), entry_block, null, null);
             scope.entry_mem[i] = entry_access;
             try scope.currentMem[i].put(alloc, entry_block, entry_access);
