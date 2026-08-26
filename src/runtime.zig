@@ -876,7 +876,7 @@ pub const Runtime = struct {
         var n: usize = 0;
         insns: for (seq.insns()) |word| {
             const op: interp.Op = @fromBackingInt(@intCast(@as(u8, @truncate(word))));
-            if (op != .set_ivar) continue;
+            if (op != .strivar) continue;
             const name = syms[@as(interp.SetIvar, @bitCast(word)).sym];
             // Linear, because `n` is bounded by the ivars one method assigns.
             for (seen[0..n]) |s| if (s == name) continue :insns;
@@ -1426,15 +1426,20 @@ test "FrozenError names the receiver where that costs no dispatch" {
     const at_a = try rt.intern("@a");
     const one = Value.fromInt(1);
 
+    // Held, not copied: `defineModule` below allocates, and a compacting collection
+    // there moves the class this frame is still holding.
+    const scope = rt.heap.scope();
+    defer scope.release();
+
     // `realClassOf` skips the metaclass, so a class reports `Class` and a module
     // `Module` — the same pair CRuby prints.
-    const cls = try rt.defineClass("Sealed", rt.cObject);
-    cls.freeze();
-    try expectRaised(rt, &rt.eFrozenError, "can't modify frozen Class: Sealed", rt.ivarSet(cls, at_a, one));
+    const cls = scope.holdRef(try rt.defineClass("Sealed", rt.cObject));
+    cls.get().freeze();
+    try expectRaised(rt, &rt.eFrozenError, "can't modify frozen Class: Sealed", rt.ivarSet(cls.get(), at_a, one));
 
-    const mod = try rt.defineModule("Locked");
-    mod.freeze();
-    try expectRaised(rt, &rt.eFrozenError, "can't modify frozen Module: Locked", rt.ivarSet(mod, at_a, one));
+    const mod = scope.holdRef(try rt.defineModule("Locked"));
+    mod.get().freeze();
+    try expectRaised(rt, &rt.eFrozenError, "can't modify frozen Module: Locked", rt.ivarSet(mod.get(), at_a, one));
 
     // Immediates are frozen by construction, so they reach the same raise. nil is
     // top-level `self`, which makes `@a = 1` at the top level this error.
@@ -1451,13 +1456,19 @@ test "a frozen class refuses a constant assignment" {
     const rt = try bootedRuntime(mem);
     defer rt.deinit();
 
-    const cls = try rt.defineClass("Shut", rt.cObject);
-    cls.freeze();
+    const k = try rt.intern("K");
+
+    // Held, not copied: the raise allocates its message and exception, and both calls
+    // below allocate a constant table.
+    const scope = rt.heap.scope();
+    defer scope.release();
+    const cls = scope.holdRef(try rt.defineClass("Shut", rt.cObject));
+    cls.get().freeze();
 
     // `constAssign` is the Ruby-visible path and is where the check lives; `constSet`
     // stays open because bootstrap builds the class graph through it.
-    try expectRaised(rt, &rt.eFrozenError, "can't modify frozen Class: Shut", rt.constAssign(cls, try rt.intern("K"), Value.fromInt(1)));
-    try rt.constSet(cls, try rt.intern("K"), Value.fromInt(1));
+    try expectRaised(rt, &rt.eFrozenError, "can't modify frozen Class: Shut", rt.constAssign(cls.get(), k, Value.fromInt(1)));
+    try rt.constSet(cls.get(), k, Value.fromInt(1));
 }
 
 test "FrozenError is a RuntimeError, so a bare rescue catches it" {

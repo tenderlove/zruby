@@ -16,12 +16,12 @@
 //!       base + 0 ---> | env[0]                              |  \
 //!            base + 1 | env[1]                              |  |  env area: slots
 //!                 ... | ...                                 |  |  [0, env_size), reached
-//!                     |                                     |  /  by getlocal/setlocal
+//!                     |                                     |  /  by ldrlocal/strlocal
 //!                     +-------------------------------------+
 //!  base+env_size ---> | spill slot 0                        |  \
 //!                     | spill slot 1                        |  |  register spills: slots
 //!                 ... | ...                                 |  |  [env_size, N), reached
-//!                     |                                     |  /  by load/store
+//!                     |                                     |  /  by ldrslot/strslot
 //!                     +=====================================+
 //!                     | survivor 0                          |  \
 //!                     | survivor 1                          |  |  saved by push2 before
@@ -32,8 +32,8 @@
 //!                     +-------------------------------------+
 //!
 //! `base` is **derived, never stored**: `base = fp + frame_header_len`. That holds
-//! because `frame_setup` is unconditionally the entry block's first instruction, so
-//! a frame's slots always begin immediately above its header. `frame_setup slots=N`
+//! because `pushframe` is unconditionally the entry block's first instruction, so
+//! a frame's slots always begin immediately above its header. `pushframe slots=N`
 //! fills `N` words with `qundef` and bumps `sp` by `N`, where `N` is
 //! `env_size + spill_count`. The fill is what makes a reserved-but-unwritten slot
 //! safe for the GC to scan: `qundef` is never a heap pointer.
@@ -44,20 +44,20 @@
 //!
 //! # Two ways to address one frame
 //!
-//! | instruction              | resolves to                  | reaches            |
-//! |--------------------------|------------------------------|--------------------|
-//! | `load`/`store [n]`       | `stack[base + n]`            | spills             |
-//! | `get_ep` depth 0         | `base`, as a fixnum in a reg | -                  |
-//! | `get_ep` depth 1         | creator frame's `base`       | -                  |
-//! | `getlocal`/`setlocal`    | `stack[ep + offset]`         | env area           |
-//! | `push2`/`pop2`           | `stack[sp]`, `stack[sp+1]`   | above the slots    |
-//! | `load_cref`              | `stack[fp + frame_method]`   | the header         |
+//! | instruction             | resolves to                  | reaches         |
+//! |-------------------------|------------------------------|-----------------|
+//! | `ldrslot`/`strslot [n]` | `stack[base + n]`            | spills          |
+//! | `ldrep` depth 0         | `base`, as a fixnum in a reg | -               |
+//! | `ldrep` depth 1         | creator frame's `base`       | -               |
+//! | `ldrlocal`/`strlocal`   | `stack[ep + offset]`         | env area        |
+//! | `push2`/`pop2`          | `stack[sp]`, `stack[sp+1]`   | above the slots |
+//! | `ldrcref`               | `stack[fp + frame_method]`   | the header      |
 //!
 //! Both land in the same frame and **only one of them carries the env bias**:
 //! `Layout.env_base` in `lir.zig` adds `env_size` to every spill slot, while
-//! `getlocal`/`setlocal` offsets index the env from its own base and are unbiased.
-//! A `load` that forgot the bias reads a captured local; a `getlocal` that gained
-//! one reads a spill. Neither traps — both quietly produce a wrong value.
+//! `ldrlocal`/`strlocal` offsets index the env from its own base and are unbiased.
+//! An `ldrslot` that forgot the bias reads a captured local; an `ldrlocal` that
+//! gained one reads a spill. Neither traps — both quietly produce a wrong value.
 //!
 //! Two things the picture leaves out. The registers are *not* on the stack: `regs`
 //! is a separate array, which is why the GC scans it alongside `stack[0..sp]` and
@@ -321,7 +321,7 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .fixnum_add_imm => {
+            .fixaddi => {
                 const x: FixnumAddImm = @bitCast(v.words[pc]);
                 const src = regs[x.src];
                 std.debug.assert(src.isFixnum());
@@ -331,7 +331,7 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .new_hash => {
+            .newhash => {
                 const x: NewHash = @bitCast(v.words[pc]);
                 // Allocates, so publish `sp` first and reload the cached views
                 // after. `size` is the literal's pair count, used to pre-size the table.
@@ -342,7 +342,7 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .new_array => {
+            .newarray => {
                 const x: NewArray = @bitCast(v.words[pc]);
                 // Allocates, so publish `sp` first and reload the cached views
                 // after. `size` is the literal's pair count, used to pre-size the table.
@@ -353,37 +353,37 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .load => {
+            .ldrslot => {
                 const x: Load = @bitCast(v.words[pc]);
                 regs[x.dst] = self.stack[base + x.slot];
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .store => {
+            .strslot => {
                 const x: Store = @bitCast(v.words[pc]);
                 self.stack[base + x.slot] = regs[x.src];
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .load_cref => {
+            .ldrcref => {
                 const x: CrefLoad = @bitCast(v.words[pc]);
                 regs[x.dst] = method_mod.codeCref(self.stack[fp + frame_method]);
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .load_block => {
+            .ldrblock => {
                 const x: BlockLoad = @bitCast(v.words[pc]);
                 regs[x.dst] = self.stack[fp + frame_block];
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .load_const => {
+            .ldrimm => {
                 const x: Const = @bitCast(v.words[pc]);
                 regs[x.dst] = v.consts[x.k];
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .new_string => {
+            .newstr => {
                 const x: Str = @bitCast(v.words[pc]);
                 self.sp = sp;
                 regs[x.dst] = try self.rt.dupString(v.lits[x.lit]);
@@ -413,13 +413,13 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .load_symbol => {
+            .ldrsym => {
                 const x: Sym = @bitCast(v.words[pc]);
                 regs[x.dst] = Value.fromSymbolId(v.syms[x.sym]);
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .get_constant => {
+            .ldrconst => {
                 const x: GetConstant = @bitCast(v.words[pc]);
                 self.sp = sp;
                 regs[x.dst] = self.rt.constLookup(regs[x.owner], v.syms[x.sym]) catch |err| {
@@ -430,7 +430,7 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .set_constant => {
+            .strconst => {
                 const x: SetConstant = @bitCast(v.words[pc]);
                 self.sp = sp;
                 self.rt.constAssign(regs[x.owner], v.syms[x.sym], regs[x.src]) catch |err| {
@@ -441,7 +441,7 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .get_cbase => {
+            .ldrcbase => {
                 const x: CbaseGet = @bitCast(v.words[pc]);
                 regs[x.dst] = regs[x.cref].cast(RCRef).crefClass();
                 pc += 1;
@@ -469,7 +469,7 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .invoke_builtin => {
+            .invokebuiltin => {
                 const x: InvokeBuiltin = @bitCast(v.words[pc]);
                 self.sp = sp;
                 const result = primitive.table[x.index].func(self.rt, regs[0..x.argc]) catch |err| {
@@ -556,7 +556,7 @@ pub const VM = struct {
                     // `arg(0..argc-1)` from the copies the lowering emitted, and the
                     // caller's other live registers are on the value stack from the
                     // `push2` run just above. `sp` stays put — the callee's own
-                    // `frame_setup` carves its slots off the top of that push run.
+                    // `pushframe` carves its slots off the top of that push run.
                     .iseq => {
                         if (sp + frame_header_len > self.stack.len) {
                             self.sp = sp;
@@ -580,7 +580,7 @@ pub const VM = struct {
                     },
                 }
             },
-            .define_method => {
+            .defmethod => {
                 const x: Def = @bitCast(v.words[pc]);
                 self.sp = sp;
                 // Every operand is read out before the call, because the call allocates
@@ -596,7 +596,7 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .definesmethod => {
+            .defsmethod => {
                 const x: DefS = @bitCast(v.words[pc]);
                 self.sp = sp;
                 // Defines on `recv`'s singleton class; `cref` is the method body's
@@ -609,7 +609,7 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .define_module => {
+            .defmodule => {
                 const x: DefModule = @bitCast(v.words[pc]);
                 self.sp = sp;
 
@@ -646,7 +646,7 @@ pub const VM = struct {
                 pc = 0;
                 continue :vm v.opAt(pc);
             },
-            .define_class => {
+            .defclass => {
                 const x: DefClass = @bitCast(v.words[pc]);
                 self.sp = sp;
 
@@ -667,9 +667,9 @@ pub const VM = struct {
 
                 // Entered like an iseq call, not defined-and-moved-on like a
                 // method: the body runs now, with the class as `self` and the
-                // frame's method slot carrying the body's cref for `load_cref`.
+                // frame's method slot carrying the body's cref for `ldrcref`.
                 // Its `leave` puts the body's value in `ret`, which is where the
-                // lowering's tail expects the result of `define_class`.
+                // lowering's tail expects the result of `defclass`.
                 if (sp + frame_header_len > self.stack.len) {
                     self.sp = sp;
                     try self.intoHandler(self.overflow(), cursor, entry_sp);
@@ -693,7 +693,7 @@ pub const VM = struct {
                 pc = 0;
                 continue :vm v.opAt(pc);
             },
-            .make_block => {
+            .makeblock => {
                 const x: MakeBlock = @bitCast(v.words[pc]);
                 self.sp = sp;
                 // Operands read out before the allocation, which can move anything
@@ -711,11 +711,11 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .check_block => {
+            .checkblock => {
                 const x: Mov = @bitCast(v.words[pc]);
                 const bv = regs[x.src];
                 // `yield` with no block. The qnil is the same one `block_given?`
-                // tests, arriving here through `load_block`.
+                // tests, arriving here through `ldrblock`.
                 if (!bv.isHeapObject()) {
                     self.sp = sp;
                     const err = self.rt.raiseWith(self.rt.eLocalJumpError, "no block given (yield)");
@@ -727,17 +727,17 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .block_self => {
+            .ldrblockself => {
                 const x: Mov = @bitCast(v.words[pc]);
                 regs[x.dst] = regs[x.src].cast(RBlock).self;
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .invoke_block => {
+            .invokeblock => {
                 const x: InvokeBlock = @bitCast(v.words[pc]);
                 self.sp = sp;
 
-                // Guarded by the `check_block` the lowering puts ahead of every
+                // Guarded by the `checkblock` the lowering puts ahead of every
                 // invocation, so this is a block.
                 const b = regs[lir.blk_transfer].cast(RBlock);
 
@@ -749,7 +749,7 @@ pub const VM = struct {
                 }
 
                 // Entered like an iseq call. The frame's method slot carries the
-                // RBlock itself (Views and load_cref read through `codeIseq`/
+                // RBlock itself (Views and ldrcref read through `codeIseq`/
                 // `codeCref`), and the frame's block slot carries the *creator's*
                 // block, which is what `yield` inside the block body means.
                 if (sp + frame_header_len > self.stack.len) {
@@ -771,7 +771,7 @@ pub const VM = struct {
                 pc = 0;
                 continue :vm v.opAt(pc);
             },
-            .frame_setup => {
+            .pushframe => {
                 const x: FrameOp = @bitCast(v.words[pc]);
                 // `base` is `fp + frame_header_len`, set when // the frame was pushed.
                 if (sp + x.slots > self.stack.len) {
@@ -785,7 +785,7 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .frame_teardown => {
+            .popframe => {
                 const x: FrameOp = @bitCast(v.words[pc]);
                 sp -= x.slots;
                 pc += 1;
@@ -821,7 +821,7 @@ pub const VM = struct {
                 v.reload();
                 continue :vm v.opAt(pc);
             },
-            .get_ep => {
+            .ldrep => {
                 const x: GetEp = @bitCast(v.words[pc]);
                 var env = base;
                 var out_levels = x.depth;
@@ -833,22 +833,22 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .getlocal => {
+            .ldrlocal => {
                 const x: GetLocal = @bitCast(v.words[pc]);
-                // `ep` is an env pointer: a stack index resolved by `get_ep`.
+                // `ep` is an env pointer: a stack index resolved by `ldrep`.
                 const at: usize = @intCast(regs[x.ep].toInt());
                 regs[x.dst] = self.stack[at + x.offset];
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .setlocal => {
+            .strlocal => {
                 const x: SetLocal = @bitCast(v.words[pc]);
                 const at: usize = @intCast(regs[x.ep].toInt());
                 self.stack[at + x.offset] = regs[x.src];
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .get_exception => {
+            .ldrexc => {
                 const x: GetException = @bitCast(v.words[pc]);
                 regs[x.dst] = self.rt.errinfo;
                 // Cleared here rather than at the end of the handler: the object is
@@ -858,13 +858,13 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .get_global => {
+            .ldrglobal => {
                 const x: GetGlobal = @bitCast(v.words[pc]);
                 regs[x.dst] = self.rt.globalGet(v.syms[x.sym]);
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .set_global => {
+            .strglobal => {
                 const x: SetGlobal = @bitCast(v.words[pc]);
                 self.sp = sp;
                 try self.rt.globalSet(v.syms[x.sym], regs[x.src]);
@@ -872,7 +872,7 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .set_ivar => {
+            .strivar => {
                 const x: SetIvar = @bitCast(v.words[pc]);
                 self.sp = sp;
                 self.rt.ivarSet(regs[x.recv], v.syms[x.sym], regs[x.src]) catch |err| {
@@ -883,7 +883,7 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .get_ivar => {
+            .ldrivar => {
                 const x: GetIvar = @bitCast(v.words[pc]);
                 // No `sp` publish and no reload: the read cannot allocate, so nothing
                 // can move under it, and an unset name answers nil rather than raising.
@@ -891,7 +891,7 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .push_arg => {
+            .pusharg => {
                 const x: PushArg = @bitCast(v.words[pc]);
                 if (sp + 1 > self.stack.len) {
                     self.sp = sp;
@@ -904,13 +904,13 @@ pub const VM = struct {
                 continue :vm v.opAt(pc);
             },
             // Read an incoming argument the caller spilled just below this frame's `fp`.
-            .load_incoming => {
+            .ldrarg => {
                 const x: LoadIncoming = @bitCast(v.words[pc]);
                 regs[x.dst] = self.stack[fp - x.back];
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .param_layout => {
+            .ldrlayout => {
                 const x: ParamLayout = @bitCast(v.words[pc]);
                 const ret_pc: usize = @intCast(self.stack[fp + frame_ret_pc].toInt());
                 if (ret_pc == 0) { // Caller is a Zig frame
@@ -926,7 +926,7 @@ pub const VM = struct {
             },
             // Build the `*rest` Array from the incoming arguments at `[first, argc)`.
             // Those in the register window are read out of `arg(first..)`; any past it
-            // sit below `fp` where the caller pushed them, the same slots `load_incoming`
+            // sit below `fp` where the caller pushed them, the same slots `ldrarg`
             // reads. `push` roots each value across its own growth, and the array is held
             // across the loop, so a collection here is safe.
             .gather_rest => {
@@ -952,7 +952,7 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .drop_args => {
+            .dropargs => {
                 const x: DropArgs = @bitCast(v.words[pc]);
                 sp -= x.count;
                 pc += 1;
@@ -1056,13 +1056,13 @@ pub const frame_header_len = 4;
 /// Where an unwind resumes. `sp` and `base` follow from `fp`, so they are not here.
 const Landing = struct { fp: usize, pc: usize };
 
-/// A frame's slot count, read back from the `frame_setup` its entry block opens
+/// A frame's slot count, read back from the `pushframe` its entry block opens
 /// with. That instruction is unconditionally `insns[0]` — `lir` asserts it — which
 /// is what makes the top of a frame recoverable without a second header word.
 fn frameSlots(method: Value) u16 {
     const words = method_mod.codeIseq(method).cast(RISeq).insns();
     const first: FrameOp = @bitCast(words[0]);
-    std.debug.assert(first.op == .frame_setup);
+    std.debug.assert(first.op == .pushframe);
     return first.slots;
 }
 
@@ -1225,52 +1225,52 @@ pub const DropArgs = packed struct(u64) { op: Op, _pad0: u8 = 0, count: u16, _pa
 
 pub const Encoded = union(Op) {
     mov: Mov,
-    load: Load,
-    store: Store,
-    load_cref: CrefLoad,
-    load_block: BlockLoad,
-    load_const: Const,
-    new_string: Str,
+    ldrslot: Load,
+    strslot: Store,
+    ldrcref: CrefLoad,
+    ldrblock: BlockLoad,
+    ldrimm: Const,
+    newstr: Str,
     anytostring: AnyToString,
     concatstring: ConcatString,
-    load_symbol: Sym,
-    get_constant: GetConstant,
-    set_constant: SetConstant,
-    get_cbase: CbaseGet,
+    ldrsym: Sym,
+    ldrconst: GetConstant,
+    strconst: SetConstant,
+    ldrcbase: CbaseGet,
     tst: Mov,
-    fixnum_add_imm: FixnumAddImm,
-    define_method: Def,
-    definesmethod: DefS,
-    define_module: DefModule,
-    define_class: DefClass,
-    make_block: MakeBlock,
-    check_block: Mov,
-    block_self: Mov,
-    invoke_block: InvokeBlock,
+    fixaddi: FixnumAddImm,
+    defmethod: Def,
+    defsmethod: DefS,
+    defmodule: DefModule,
+    defclass: DefClass,
+    makeblock: MakeBlock,
+    checkblock: Mov,
+    ldrblockself: Mov,
+    invokeblock: InvokeBlock,
     call: Call,
     push2: Pair,
     pop2: Pair,
-    frame_setup: FrameOp,
-    frame_teardown: FrameOp,
+    pushframe: FrameOp,
+    popframe: FrameOp,
     jump: Jump,
     brif: Brif,
     leave: Leave,
-    get_ep: GetEp,
-    getlocal: GetLocal,
-    setlocal: SetLocal,
-    get_exception: GetException,
-    new_hash: NewHash,
-    new_array: NewArray,
+    ldrep: GetEp,
+    ldrlocal: GetLocal,
+    strlocal: SetLocal,
+    ldrexc: GetException,
+    newhash: NewHash,
+    newarray: NewArray,
     aset: Aset,
-    set_ivar: SetIvar,
-    get_ivar: GetIvar,
-    invoke_builtin: InvokeBuiltin,
-    set_global: SetGlobal,
-    get_global: GetGlobal,
-    push_arg: PushArg,
-    load_incoming: LoadIncoming,
-    drop_args: DropArgs,
-    param_layout: ParamLayout,
+    strivar: SetIvar,
+    ldrivar: GetIvar,
+    invokebuiltin: InvokeBuiltin,
+    strglobal: SetGlobal,
+    ldrglobal: GetGlobal,
+    pusharg: PushArg,
+    ldrarg: LoadIncoming,
+    dropargs: DropArgs,
+    ldrlayout: ParamLayout,
     gather_rest: GatherRest,
 };
 
@@ -1283,52 +1283,52 @@ pub const Encoded = union(Op) {
 pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
     return switch (opOf(word)) {
         .mov => .{ .mov = @bitCast(word) },
-        .load => .{ .load = @bitCast(word) },
-        .store => .{ .store = @bitCast(word) },
-        .load_cref => .{ .load_cref = @bitCast(word) },
-        .load_block => .{ .load_block = @bitCast(word) },
-        .load_const => .{ .load_const = @bitCast(word) },
-        .new_string => .{ .new_string = @bitCast(word) },
+        .ldrslot => .{ .ldrslot = @bitCast(word) },
+        .strslot => .{ .strslot = @bitCast(word) },
+        .ldrcref => .{ .ldrcref = @bitCast(word) },
+        .ldrblock => .{ .ldrblock = @bitCast(word) },
+        .ldrimm => .{ .ldrimm = @bitCast(word) },
+        .newstr => .{ .newstr = @bitCast(word) },
         .anytostring => .{ .anytostring = @bitCast(word) },
         .concatstring => .{ .concatstring = @bitCast(word) },
-        .load_symbol => .{ .load_symbol = @bitCast(word) },
-        .get_constant => .{ .get_constant = @bitCast(word) },
-        .set_constant => .{ .set_constant = @bitCast(word) },
-        .get_cbase => .{ .get_cbase = @bitCast(word) },
+        .ldrsym => .{ .ldrsym = @bitCast(word) },
+        .ldrconst => .{ .ldrconst = @bitCast(word) },
+        .strconst => .{ .strconst = @bitCast(word) },
+        .ldrcbase => .{ .ldrcbase = @bitCast(word) },
         .tst => .{ .tst = @bitCast(word) },
-        .fixnum_add_imm => .{ .fixnum_add_imm = @bitCast(word) },
-        .define_method => .{ .define_method = @bitCast(word) },
-        .definesmethod => .{ .definesmethod = @bitCast(word) },
-        .define_module => .{ .define_module = @bitCast(word) },
-        .define_class => .{ .define_class = @bitCast(word) },
-        .make_block => .{ .make_block = @bitCast(word) },
-        .check_block => .{ .check_block = @bitCast(word) },
-        .block_self => .{ .block_self = @bitCast(word) },
-        .invoke_block => .{ .invoke_block = @bitCast(word) },
+        .fixaddi => .{ .fixaddi = @bitCast(word) },
+        .defmethod => .{ .defmethod = @bitCast(word) },
+        .defsmethod => .{ .defsmethod = @bitCast(word) },
+        .defmodule => .{ .defmodule = @bitCast(word) },
+        .defclass => .{ .defclass = @bitCast(word) },
+        .makeblock => .{ .makeblock = @bitCast(word) },
+        .checkblock => .{ .checkblock = @bitCast(word) },
+        .ldrblockself => .{ .ldrblockself = @bitCast(word) },
+        .invokeblock => .{ .invokeblock = @bitCast(word) },
         .call => .{ .call = @bitCast(word) },
         .push2 => .{ .push2 = @bitCast(word) },
         .pop2 => .{ .pop2 = @bitCast(word) },
-        .frame_setup => .{ .frame_setup = @bitCast(word) },
-        .frame_teardown => .{ .frame_teardown = @bitCast(word) },
+        .pushframe => .{ .pushframe = @bitCast(word) },
+        .popframe => .{ .popframe = @bitCast(word) },
         .jump => .{ .jump = @bitCast(word) },
         .brif => .{ .brif = @bitCast(word) },
         .leave => .{ .leave = @bitCast(word) },
-        .get_ep => .{ .get_ep = @bitCast(word) },
-        .getlocal => .{ .getlocal = @bitCast(word) },
-        .setlocal => .{ .setlocal = @bitCast(word) },
-        .get_exception => .{ .get_exception = @bitCast(word) },
-        .new_hash => .{ .new_hash = @bitCast(word) },
-        .new_array => .{ .new_array = @bitCast(word) },
+        .ldrep => .{ .ldrep = @bitCast(word) },
+        .ldrlocal => .{ .ldrlocal = @bitCast(word) },
+        .strlocal => .{ .strlocal = @bitCast(word) },
+        .ldrexc => .{ .ldrexc = @bitCast(word) },
+        .newhash => .{ .newhash = @bitCast(word) },
+        .newarray => .{ .newarray = @bitCast(word) },
         .aset => .{ .aset = @bitCast(word) },
-        .set_ivar => .{ .set_ivar = @bitCast(word) },
-        .get_ivar => .{ .get_ivar = @bitCast(word) },
-        .invoke_builtin => .{ .invoke_builtin = @bitCast(word) },
-        .set_global => .{ .set_global = @bitCast(word) },
-        .get_global => .{ .get_global = @bitCast(word) },
-        .push_arg => .{ .push_arg = @bitCast(word) },
-        .load_incoming => .{ .load_incoming = @bitCast(word) },
-        .drop_args => .{ .drop_args = @bitCast(word) },
-        .param_layout => .{ .param_layout = @bitCast(word) },
+        .strivar => .{ .strivar = @bitCast(word) },
+        .ldrivar => .{ .ldrivar = @bitCast(word) },
+        .invokebuiltin => .{ .invokebuiltin = @bitCast(word) },
+        .strglobal => .{ .strglobal = @bitCast(word) },
+        .ldrglobal => .{ .ldrglobal = @bitCast(word) },
+        .pusharg => .{ .pusharg = @bitCast(word) },
+        .ldrarg => .{ .ldrarg = @bitCast(word) },
+        .dropargs => .{ .dropargs = @bitCast(word) },
+        .ldrlayout => .{ .ldrlayout = @bitCast(word) },
         .gather_rest => .{ .gather_rest = @bitCast(word) },
         _ => error.InvalidOpcode,
     };
@@ -1360,18 +1360,18 @@ const Pools = struct {
     /// from `rt.mem` — they outlive these pools, which is exactly what makes a
     /// `SymbolId` safe to store in an ISeq untraced. See `Runtime.intern`.
     rt: *Runtime,
-    /// `load_const` operands. One pooled opcode rather than a specialized one per
+    /// `ldrimm` operands. One pooled opcode rather than a specialized one per
     /// Value shape: any width fits, and today's constants are all Fixnums or
     /// `nil`/`true`/`false`, so specializing is a measurement to make once something
     /// executes these.
     consts: std.ArrayList(Value) = .empty,
-    /// `new_string` literals, as borrowed bytes.
+    /// `newstr` literals, as borrowed bytes.
     literals: std.ArrayList([]const u8) = .empty,
-    /// `call` and `define_method` names, interned.
+    /// `call` and `defmethod` names, interned.
     symbols: std.ArrayList(SymbolId) = .empty,
     /// One packed `CallInfo` per distinct call site, addressed by a `call`'s `ci` field.
     call_infos: std.ArrayList(CallInfo) = .empty,
-    /// For `define_method`, whose LIR operand is a `*Function` that has to become an
+    /// For `defmethod`, whose LIR operand is a `*Function` that has to become an
     /// index into the ISeq's children.
     children: []const *Function,
 
@@ -1388,7 +1388,7 @@ const Pools = struct {
     fn constIndex(self: *Pools, val: Value) !u16 {
         // This pool is unrooted until publish, so a heap reference here would be
         // invisible to the collector for the rest of encoding — and then dangle. Every
-        // `load_const` operand is an immediate today; the day a frozen string literal or
+        // `ldrimm` operand is an immediate today; the day a frozen string literal or
         // a Symbol becomes one, the pool has to move to the publish phase like
         // `literals` did. Fail here rather than hand `eval` a stale pointer.
         std.debug.assert(!val.isHeapObject());
@@ -1469,18 +1469,18 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
     return switch (insn) {
         .mov => |x| @bitCast(Mov{ .op = .mov, .dst = try p.reg(x.dst), .src = try p.reg(x.src) }),
         .tst => |x| @bitCast(Mov{ .op = .tst, .dst = try p.reg(x.dst), .src = try p.reg(x.src) }),
-        .fixnum_add_imm => |x| @bitCast(FixnumAddImm{
-            .op = .fixnum_add_imm,
+        .fixaddi => |x| @bitCast(FixnumAddImm{
+            .op = .fixaddi,
             .dst = try p.reg(x.dst),
             .src = try p.reg(x.src),
             .imm = x.imm,
         }),
-        .load => |x| @bitCast(Load{ .op = .load, .dst = try p.reg(x.dst), .slot = x.slot }),
-        .store => |x| @bitCast(Store{ .op = .store, .src = try p.reg(x.src), .slot = x.slot }),
-        .load_cref => |x| @bitCast(CrefLoad{ .op = .load_cref, .dst = try p.reg(x.dst) }),
-        .load_block => |x| @bitCast(BlockLoad{ .op = .load_block, .dst = try p.reg(x.dst) }),
-        .load_const => |x| @bitCast(Const{
-            .op = .load_const,
+        .ldrslot => |x| @bitCast(Load{ .op = .ldrslot, .dst = try p.reg(x.dst), .slot = x.slot }),
+        .strslot => |x| @bitCast(Store{ .op = .strslot, .src = try p.reg(x.src), .slot = x.slot }),
+        .ldrcref => |x| @bitCast(CrefLoad{ .op = .ldrcref, .dst = try p.reg(x.dst) }),
+        .ldrblock => |x| @bitCast(BlockLoad{ .op = .ldrblock, .dst = try p.reg(x.dst) }),
+        .ldrimm => |x| @bitCast(Const{
+            .op = .ldrimm,
             .dst = try p.reg(x.dst),
             .k = try p.constIndex(x.val),
         }),
@@ -1496,87 +1496,87 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
             .lhs = try p.reg(x.lhs),
             .rhs = try p.reg(x.rhs),
         }),
-        .new_string => |x| @bitCast(Str{
-            .op = .new_string,
+        .newstr => |x| @bitCast(Str{
+            .op = .newstr,
             .dst = try p.reg(x.dst),
             .lit = try p.literalIndex(x.val),
         }),
-        .load_symbol => |x| @bitCast(Sym{
-            .op = .load_symbol,
+        .ldrsym => |x| @bitCast(Sym{
+            .op = .ldrsym,
             .dst = try p.reg(x.dst),
             .sym = try p.symbolIndex(x.name),
         }),
-        .get_global => |x| @bitCast(GetGlobal{
-            .op = .get_global,
+        .ldrglobal => |x| @bitCast(GetGlobal{
+            .op = .ldrglobal,
             .dst = try p.reg(x.dst),
             .sym = try p.symbolIndex(x.name),
         }),
-        .set_ivar => |x| @bitCast(SetIvar{
-            .op = .set_ivar,
+        .strivar => |x| @bitCast(SetIvar{
+            .op = .strivar,
             .recv = try p.reg(x.recv),
             .src = try p.reg(x.src),
             .sym = try p.symbolIndex(x.name),
         }),
-        .get_ivar => |x| @bitCast(GetIvar{
-            .op = .get_ivar,
+        .ldrivar => |x| @bitCast(GetIvar{
+            .op = .ldrivar,
             .dst = try p.reg(x.dst),
             .recv = try p.reg(x.recv),
             .sym = try p.symbolIndex(x.name),
         }),
-        .set_global => |x| @bitCast(SetGlobal{
-            .op = .set_global,
+        .strglobal => |x| @bitCast(SetGlobal{
+            .op = .strglobal,
             .src = try p.reg(x.src),
             .sym = try p.symbolIndex(x.name),
         }),
-        .get_constant => |x| @bitCast(GetConstant{
-            .op = .get_constant,
+        .ldrconst => |x| @bitCast(GetConstant{
+            .op = .ldrconst,
             .dst = try p.reg(x.dst),
             .owner = try p.reg(x.owner),
             .sym = try p.symbolIndex(x.name),
         }),
-        .set_constant => |x| @bitCast(SetConstant{
-            .op = .set_constant,
+        .strconst => |x| @bitCast(SetConstant{
+            .op = .strconst,
             .owner = try p.reg(x.owner),
             .src = try p.reg(x.src),
             .sym = try p.symbolIndex(x.name),
         }),
-        .get_cbase => |x| @bitCast(CbaseGet{
-            .op = .get_cbase,
+        .ldrcbase => |x| @bitCast(CbaseGet{
+            .op = .ldrcbase,
             .dst = try p.reg(x.dst),
             .cref = try p.reg(x.cref),
         }),
-        .define_method => |x| @bitCast(Def{
-            .op = .define_method,
+        .defmethod => |x| @bitCast(Def{
+            .op = .defmethod,
             .cref = try p.reg(x.cref),
             .sym = try p.symbolIndex(x.name),
             .child = try p.childIndex(x.func),
             .arity = x.arity,
         }),
-        .definesmethod => |x| @bitCast(DefS{
-            .op = .definesmethod,
+        .defsmethod => |x| @bitCast(DefS{
+            .op = .defsmethod,
             .recv = try p.reg(x.recv),
             .cref = try p.reg(x.cref),
             .sym = try p.symbolIndex(x.name),
             .child = try p.childIndex(x.func),
             .arity = x.arity,
         }),
-        .define_class => |x| @bitCast(DefClass{
-            .op = .define_class,
+        .defclass => |x| @bitCast(DefClass{
+            .op = .defclass,
             .cbase = try p.reg(x.cbase),
             .cref = try p.reg(x.cref),
             .super = try p.reg(x.super),
             .sym = try p.symbolIndex(x.name),
             .child = try p.childIndex(x.func),
         }),
-        .define_module => |x| @bitCast(DefModule{
-            .op = .define_module,
+        .defmodule => |x| @bitCast(DefModule{
+            .op = .defmodule,
             .cbase = try p.reg(x.cbase),
             .cref = try p.reg(x.cref),
             .sym = try p.symbolIndex(x.name),
             .child = try p.childIndex(x.func),
         }),
-        .make_block => |x| @bitCast(MakeBlock{
-            .op = .make_block,
+        .makeblock => |x| @bitCast(MakeBlock{
+            .op = .makeblock,
             .dst = try p.reg(x.dst),
             .self = try p.reg(x.self),
             .cref = try p.reg(x.cref),
@@ -1584,25 +1584,25 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
             .child = try p.childIndex(x.func),
             .arity = x.arity,
         }),
-        .check_block => |x| @bitCast(Mov{
-            .op = .check_block,
+        .checkblock => |x| @bitCast(Mov{
+            .op = .checkblock,
             .dst = try p.reg(x.dst),
             .src = try p.reg(x.src),
         }),
-        .block_self => |x| @bitCast(Mov{
-            .op = .block_self,
+        .ldrblockself => |x| @bitCast(Mov{
+            .op = .ldrblockself,
             .dst = try p.reg(x.dst),
             .src = try p.reg(x.src),
         }),
-        .invoke_block => |x| @bitCast(InvokeBlock{
-            .op = .invoke_block,
+        .invokeblock => |x| @bitCast(InvokeBlock{
+            .op = .invokeblock,
             .argc = x.argc,
         }),
         .call => |x| @bitCast(Call{
             .op = .call,
             .ci = try p.callInfoIndex(x.name, x.argc, x.has_block, x.self_call),
         }),
-        .param_layout => |x| @bitCast(ParamLayout{ .op = .param_layout, .dst = try p.reg(x.dst) }),
+        .ldrlayout => |x| @bitCast(ParamLayout{ .op = .ldrlayout, .dst = try p.reg(x.dst) }),
         .gather_rest => |x| @bitCast(GatherRest{
             .op = .gather_rest,
             .dst = try p.reg(x.dst),
@@ -1617,14 +1617,14 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
         // than carry a permanently-zero register mask in the word, error if it ever
         // stops being empty. A vestigial field nobody sets is how a format grows a
         // hole; an error is how the next person finds out the convention changed.
-        .frame_setup => |x| if (x.preserved.len > 0)
+        .pushframe => |x| if (x.preserved.len > 0)
             error.PreservedRegistersUnsupported
         else
-            @bitCast(FrameOp{ .op = .frame_setup, .slots = x.slots }),
-        .frame_teardown => |x| if (x.preserved.len > 0)
+            @bitCast(FrameOp{ .op = .pushframe, .slots = x.slots }),
+        .popframe => |x| if (x.preserved.len > 0)
             error.PreservedRegistersUnsupported
         else
-            @bitCast(FrameOp{ .op = .frame_teardown, .slots = x.slots }),
+            @bitCast(FrameOp{ .op = .popframe, .slots = x.slots }),
         .jump => |x| @bitCast(Jump{ .op = .jump, .target = try p.target(x.target) }),
         .brif => |x| @bitCast(Brif{
             .op = .brif,
@@ -1633,30 +1633,30 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
             .falsy = try p.target(x.falsy),
         }),
         .leave => |x| @bitCast(Leave{ .op = .leave, .src = try p.reg(x.src) }),
-        .get_ep => |x| @bitCast(GetEp{ .op = .get_ep, .dst = try p.reg(x.dst), .depth = x.depth }),
-        .getlocal => |x| @bitCast(GetLocal{
-            .op = .getlocal,
+        .ldrep => |x| @bitCast(GetEp{ .op = .ldrep, .dst = try p.reg(x.dst), .depth = x.depth }),
+        .ldrlocal => |x| @bitCast(GetLocal{
+            .op = .ldrlocal,
             .dst = try p.reg(x.dst),
             .ep = try p.reg(x.ep),
             .offset = x.offset,
         }),
-        .setlocal => |x| @bitCast(SetLocal{
-            .op = .setlocal,
+        .strlocal => |x| @bitCast(SetLocal{
+            .op = .strlocal,
             .ep = try p.reg(x.ep),
             .src = try p.reg(x.src),
             .offset = x.offset,
         }),
-        .get_exception => |x| @bitCast(GetException{
-            .op = .get_exception,
+        .ldrexc => |x| @bitCast(GetException{
+            .op = .ldrexc,
             .dst = try p.reg(x.dst),
         }),
-        .new_hash => |x| @bitCast(NewHash{
-            .op = .new_hash,
+        .newhash => |x| @bitCast(NewHash{
+            .op = .newhash,
             .dst = try p.reg(x.dst),
             .size = try p.reg(x.size),
         }),
-        .new_array => |x| @bitCast(NewArray{
-            .op = .new_array,
+        .newarray => |x| @bitCast(NewArray{
+            .op = .newarray,
             .dst = try p.reg(x.dst),
             .size = try p.reg(x.size),
         }),
@@ -1666,18 +1666,18 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
             .key = try p.reg(x.key),
             .value = try p.reg(x.value),
         }),
-        .invoke_builtin => |x| @bitCast(InvokeBuiltin{
-            .op = .invoke_builtin,
+        .invokebuiltin => |x| @bitCast(InvokeBuiltin{
+            .op = .invokebuiltin,
             .argc = x.argc,
             .index = x.index,
         }),
-        .push_arg => |x| @bitCast(PushArg{ .op = .push_arg, .src = try p.reg(x.src) }),
-        .load_incoming => |x| @bitCast(LoadIncoming{
-            .op = .load_incoming,
+        .pusharg => |x| @bitCast(PushArg{ .op = .pusharg, .src = try p.reg(x.src) }),
+        .ldrarg => |x| @bitCast(LoadIncoming{
+            .op = .ldrarg,
             .dst = try p.reg(x.dst),
             .back = x.back,
         }),
-        .drop_args => |x| @bitCast(DropArgs{ .op = .drop_args, .count = x.count }),
+        .dropargs => |x| @bitCast(DropArgs{ .op = .dropargs, .count = x.count }),
     };
 }
 
@@ -1837,35 +1837,35 @@ const OriginBuilder = struct {
 /// One encoded instruction back as a `LirInsn`, pools resolved.
 ///
 /// This exists so `dump` can hand words to `lir.printFunction` instead of carrying a
-/// second copy of the formatter. `func` supplies `define_method`'s target: the ISeq
+/// second copy of the formatter. `func` supplies `defmethod`'s target: the ISeq
 /// stores a child *index*, and the LIR wants the `*Function`, so the two trees are
 /// walked in step.
 fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
     return switch (try decode(word)) {
         .mov => |x| .{ .mov = .{ .dst = x.dst, .src = x.src } },
-        .load => |x| .{ .load = .{ .dst = x.dst, .slot = x.slot } },
-        .store => |x| .{ .store = .{ .slot = x.slot, .src = x.src } },
-        .load_cref => |x| .{ .load_cref = .{ .dst = x.dst } },
-        .load_block => |x| .{ .load_block = .{ .dst = x.dst } },
-        .load_const => |x| .{ .load_const = .{ .dst = x.dst, .val = try constAt(iseq, x.k) } },
-        .new_string => |x| .{ .new_string = .{ .dst = x.dst, .val = try literalAt(iseq, x.lit) } },
+        .ldrslot => |x| .{ .ldrslot = .{ .dst = x.dst, .slot = x.slot } },
+        .strslot => |x| .{ .strslot = .{ .slot = x.slot, .src = x.src } },
+        .ldrcref => |x| .{ .ldrcref = .{ .dst = x.dst } },
+        .ldrblock => |x| .{ .ldrblock = .{ .dst = x.dst } },
+        .ldrimm => |x| .{ .ldrimm = .{ .dst = x.dst, .val = try constAt(iseq, x.k) } },
+        .newstr => |x| .{ .newstr = .{ .dst = x.dst, .val = try literalAt(iseq, x.lit) } },
         .anytostring => |x| .{ .anytostring = .{ .dst = x.dst, .recv = x.recv, .str = x.str } },
         .concatstring => |x| .{ .concatstring = .{ .dst = x.dst, .lhs = x.lhs, .rhs = x.rhs } },
-        .load_symbol => |x| .{ .load_symbol = .{ .dst = x.dst, .name = try symbolAt(rt, iseq, x.sym) } },
-        .get_constant => |x| .{ .get_constant = .{
+        .ldrsym => |x| .{ .ldrsym = .{ .dst = x.dst, .name = try symbolAt(rt, iseq, x.sym) } },
+        .ldrconst => |x| .{ .ldrconst = .{
             .dst = x.dst,
             .owner = x.owner,
             .name = try symbolAt(rt, iseq, x.sym),
         } },
-        .set_constant => |x| .{ .set_constant = .{
+        .strconst => |x| .{ .strconst = .{
             .owner = x.owner,
             .name = try symbolAt(rt, iseq, x.sym),
             .src = x.src,
         } },
         .tst => |x| .{ .tst = .{ .dst = x.dst, .src = x.src } },
-        .fixnum_add_imm => |x| .{ .fixnum_add_imm = .{ .dst = x.dst, .src = x.src, .imm = x.imm } },
-        .get_cbase => |x| .{ .get_cbase = .{ .dst = x.dst, .cref = x.cref } },
-        .define_method => |x| .{ .define_method = .{
+        .fixaddi => |x| .{ .fixaddi = .{ .dst = x.dst, .src = x.src, .imm = x.imm } },
+        .ldrcbase => |x| .{ .ldrcbase = .{ .dst = x.dst, .cref = x.cref } },
+        .defmethod => |x| .{ .defmethod = .{
             .cref = x.cref,
             .name = try symbolAt(rt, iseq, x.sym),
             .func = if (x.child < func.children.len)
@@ -1874,7 +1874,7 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
                 return error.ChildIndexOutOfRange,
             .arity = x.arity,
         } },
-        .definesmethod => |x| .{ .definesmethod = .{
+        .defsmethod => |x| .{ .defsmethod = .{
             .recv = x.recv,
             .cref = x.cref,
             .name = try symbolAt(rt, iseq, x.sym),
@@ -1884,7 +1884,7 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
                 return error.ChildIndexOutOfRange,
             .arity = x.arity,
         } },
-        .define_class => |x| .{ .define_class = .{
+        .defclass => |x| .{ .defclass = .{
             .cbase = x.cbase,
             .cref = x.cref,
             .super = x.super,
@@ -1894,7 +1894,7 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
             else
                 return error.ChildIndexOutOfRange,
         } },
-        .define_module => |x| .{ .define_module = .{
+        .defmodule => |x| .{ .defmodule = .{
             .cbase = x.cbase,
             .cref = x.cref,
             .name = try symbolAt(rt, iseq, x.sym),
@@ -1903,7 +1903,7 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
             else
                 return error.ChildIndexOutOfRange,
         } },
-        .make_block => |x| .{ .make_block = .{
+        .makeblock => |x| .{ .makeblock = .{
             .dst = x.dst,
             .self = x.self,
             .cref = x.cref,
@@ -1914,9 +1914,9 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
             else
                 return error.ChildIndexOutOfRange,
         } },
-        .check_block => |x| .{ .check_block = .{ .dst = x.dst, .src = x.src } },
-        .block_self => |x| .{ .block_self = .{ .dst = x.dst, .src = x.src } },
-        .invoke_block => |x| .{ .invoke_block = .{ .argc = x.argc } },
+        .checkblock => |x| .{ .checkblock = .{ .dst = x.dst, .src = x.src } },
+        .ldrblockself => |x| .{ .ldrblockself = .{ .dst = x.dst, .src = x.src } },
+        .invokeblock => |x| .{ .invokeblock = .{ .argc = x.argc } },
         .call => |x| blk: {
             const info = try callInfoAt(iseq, x.ci);
             break :blk .{ .call = .{
@@ -1928,35 +1928,35 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
         },
         .push2 => |x| .{ .push2 = .{ .a = x.a, .b = x.b } },
         .pop2 => |x| .{ .pop2 = .{ .a = x.a, .b = x.b } },
-        .frame_setup => |x| .{ .frame_setup = .{ .slots = x.slots, .preserved = &.{} } },
-        .frame_teardown => |x| .{ .frame_teardown = .{ .slots = x.slots, .preserved = &.{} } },
+        .pushframe => |x| .{ .pushframe = .{ .slots = x.slots, .preserved = &.{} } },
+        .popframe => |x| .{ .popframe = .{ .slots = x.slots, .preserved = &.{} } },
         .jump => |x| .{ .jump = .{ .target = x.target } },
         .brif => |x| .{ .brif = .{ .cond = x.cond, .truthy = x.truthy, .falsy = x.falsy } },
         .leave => |x| .{ .leave = .{ .src = x.src } },
-        .get_ep => |x| .{ .get_ep = .{ .dst = x.dst, .depth = x.depth } },
-        .getlocal => |x| .{ .getlocal = .{ .dst = x.dst, .ep = x.ep, .offset = x.offset } },
-        .new_hash => |x| .{ .new_hash = .{ .dst = x.dst, .size = x.size } },
-        .new_array => |x| .{ .new_array = .{ .dst = x.dst, .size = x.size } },
+        .ldrep => |x| .{ .ldrep = .{ .dst = x.dst, .depth = x.depth } },
+        .ldrlocal => |x| .{ .ldrlocal = .{ .dst = x.dst, .ep = x.ep, .offset = x.offset } },
+        .newhash => |x| .{ .newhash = .{ .dst = x.dst, .size = x.size } },
+        .newarray => |x| .{ .newarray = .{ .dst = x.dst, .size = x.size } },
         .aset => |x| .{ .aset = .{ .recv = x.recv, .key = x.key, .value = x.value } },
-        .set_ivar => |x| .{ .set_ivar = .{
+        .strivar => |x| .{ .strivar = .{
             .recv = x.recv,
             .name = try symbolAt(rt, iseq, x.sym),
             .src = x.src,
         } },
-        .get_ivar => |x| .{ .get_ivar = .{
+        .ldrivar => |x| .{ .ldrivar = .{
             .dst = x.dst,
             .recv = x.recv,
             .name = try symbolAt(rt, iseq, x.sym),
         } },
-        .invoke_builtin => |x| .{ .invoke_builtin = .{ .index = x.index, .argc = x.argc } },
-        .setlocal => |x| .{ .setlocal = .{ .ep = x.ep, .offset = x.offset, .src = x.src } },
-        .get_exception => |x| .{ .get_exception = .{ .dst = x.dst } },
-        .get_global => |x| .{ .get_global = .{ .dst = x.dst, .name = try symbolAt(rt, iseq, x.sym) } },
-        .set_global => |x| .{ .set_global = .{ .name = try symbolAt(rt, iseq, x.sym), .src = x.src } },
-        .push_arg => |x| .{ .push_arg = .{ .src = x.src } },
-        .load_incoming => |x| .{ .load_incoming = .{ .dst = x.dst, .back = x.back } },
-        .drop_args => |x| .{ .drop_args = .{ .count = x.count } },
-        .param_layout => |x| .{ .param_layout = .{ .dst = x.dst } },
+        .invokebuiltin => |x| .{ .invokebuiltin = .{ .index = x.index, .argc = x.argc } },
+        .strlocal => |x| .{ .strlocal = .{ .ep = x.ep, .offset = x.offset, .src = x.src } },
+        .ldrexc => |x| .{ .ldrexc = .{ .dst = x.dst } },
+        .ldrglobal => |x| .{ .ldrglobal = .{ .dst = x.dst, .name = try symbolAt(rt, iseq, x.sym) } },
+        .strglobal => |x| .{ .strglobal = .{ .name = try symbolAt(rt, iseq, x.sym), .src = x.src } },
+        .pusharg => |x| .{ .pusharg = .{ .src = x.src } },
+        .ldrarg => |x| .{ .ldrarg = .{ .dst = x.dst, .back = x.back } },
+        .dropargs => |x| .{ .dropargs = .{ .count = x.count } },
+        .ldrlayout => |x| .{ .ldrlayout = .{ .dst = x.dst } },
         .gather_rest => |x| .{ .gather_rest = .{ .dst = x.dst, .first = x.first, .layout = x.layout } },
     };
 }
@@ -2061,7 +2061,7 @@ fn dumpISeq(
     try lir.printFunctionWith(mem, rt.symbols.nameOf(held.ptr().name), insns, positions, w);
 
     // In step: `encode` builds `children` by walking `func.children` in order, so
-    // index *i* is the same function in both trees. `define_method`'s operand is that
+    // index *i* is the same function in both trees. `defmethod`'s operand is that
     // same index, which is what lets `toLir` resolve it above.
     for (func.children, 0..) |child_func, i| {
         try dumpISeq(mem, rt, held.ptr().childSlice()[i], child_func, origins, w);
@@ -2193,29 +2193,29 @@ test "every opcode round-trips its own fields" {
             .want = .{ .tst = .{ .op = .tst, .dst = 2, .src = 7 } },
         },
         .{
-            .insn = .{ .load = .{ .dst = 1, .slot = 300 } },
-            .want = .{ .load = .{ .op = .load, .dst = 1, .slot = 300 } },
+            .insn = .{ .ldrslot = .{ .dst = 1, .slot = 300 } },
+            .want = .{ .ldrslot = .{ .op = .ldrslot, .dst = 1, .slot = 300 } },
         },
         .{
-            .insn = .{ .store = .{ .slot = 301, .src = 4 } },
-            .want = .{ .store = .{ .op = .store, .src = 4, .slot = 301 } },
+            .insn = .{ .strslot = .{ .slot = 301, .src = 4 } },
+            .want = .{ .strslot = .{ .op = .strslot, .src = 4, .slot = 301 } },
         },
         .{
-            .insn = .{ .load_cref = .{ .dst = 2 } },
-            .want = .{ .load_cref = .{ .op = .load_cref, .dst = 2 } },
+            .insn = .{ .ldrcref = .{ .dst = 2 } },
+            .want = .{ .ldrcref = .{ .op = .ldrcref, .dst = 2 } },
         },
         .{
-            .insn = .{ .load_const = .{ .dst = 5, .val = .qtrue } },
-            .want = .{ .load_const = .{ .op = .load_const, .dst = 5, .k = 0 } },
+            .insn = .{ .ldrimm = .{ .dst = 5, .val = .qtrue } },
+            .want = .{ .ldrimm = .{ .op = .ldrimm, .dst = 5, .k = 0 } },
         },
         .{
-            .insn = .{ .new_string = .{ .dst = 6, .val = "hi" } },
-            .want = .{ .new_string = .{ .op = .new_string, .dst = 6, .lit = 0 } },
+            .insn = .{ .newstr = .{ .dst = 6, .val = "hi" } },
+            .want = .{ .newstr = .{ .op = .newstr, .dst = 6, .lit = 0 } },
         },
         .{
             // Distinct dst and size registers so a field copied from the wrong one shows.
-            .insn = .{ .new_hash = .{ .dst = 3, .size = 4 } },
-            .want = .{ .new_hash = .{ .op = .new_hash, .dst = 3, .size = 4 } },
+            .insn = .{ .newhash = .{ .dst = 3, .size = 4 } },
+            .want = .{ .newhash = .{ .op = .newhash, .dst = 3, .size = 4 } },
         },
         .{
             // Three distinct registers so a field read off the wrong one shows.
@@ -2225,8 +2225,8 @@ test "every opcode round-trips its own fields" {
         .{
             // Symbol 0, not 1: names and literals are separate pools, so `"hi"` above
             // does not shift this index.
-            .insn = .{ .load_symbol = .{ .dst = 7, .name = "sym" } },
-            .want = .{ .load_symbol = .{ .op = .load_symbol, .dst = 7, .sym = 0 } },
+            .insn = .{ .ldrsym = .{ .dst = 7, .name = "sym" } },
+            .want = .{ .ldrsym = .{ .op = .ldrsym, .dst = 7, .sym = 0 } },
         },
         .{
             // A call carries only its call-info index; the name is interned into the
@@ -2239,15 +2239,15 @@ test "every opcode round-trips its own fields" {
             // Symbol 1: shares the name pool with `:sym` above (but not with `"puts"`,
             // which lives in the call-info table), so this case has to stay *after*
             // `:sym` or its hardcoded index moves.
-            .insn = .{ .get_constant = .{ .dst = 7, .owner = 2, .name = "Object" } },
-            .want = .{ .get_constant = .{ .op = .get_constant, .dst = 7, .owner = 2, .sym = 1 } },
+            .insn = .{ .ldrconst = .{ .dst = 7, .owner = 2, .name = "Object" } },
+            .want = .{ .ldrconst = .{ .op = .ldrconst, .dst = 7, .owner = 2, .sym = 1 } },
         },
         .{
             // Symbol 1 again, deduped against the case above: two spellings of the same
             // name cannot reach the pool as separate entries. Distinct `cref` and `src`
             // so a field copied from the wrong one is visible.
-            .insn = .{ .set_constant = .{ .owner = 2, .name = "Object", .src = 9 } },
-            .want = .{ .set_constant = .{ .op = .set_constant, .owner = 2, .src = 9, .sym = 1 } },
+            .insn = .{ .strconst = .{ .owner = 2, .name = "Object", .src = 9 } },
+            .want = .{ .strconst = .{ .op = .strconst, .owner = 2, .src = 9, .sym = 1 } },
         },
         .{
             .insn = .{ .push2 = .{ .a = 0, .b = 1 } },
@@ -2258,12 +2258,12 @@ test "every opcode round-trips its own fields" {
             .want = .{ .pop2 = .{ .op = .pop2, .a = 1, .b = 0 } },
         },
         .{
-            .insn = .{ .frame_setup = .{ .slots = 9, .preserved = &.{} } },
-            .want = .{ .frame_setup = .{ .op = .frame_setup, .slots = 9 } },
+            .insn = .{ .pushframe = .{ .slots = 9, .preserved = &.{} } },
+            .want = .{ .pushframe = .{ .op = .pushframe, .slots = 9 } },
         },
         .{
-            .insn = .{ .frame_teardown = .{ .slots = 9, .preserved = &.{} } },
-            .want = .{ .frame_teardown = .{ .op = .frame_teardown, .slots = 9 } },
+            .insn = .{ .popframe = .{ .slots = 9, .preserved = &.{} } },
+            .want = .{ .popframe = .{ .op = .popframe, .slots = 9 } },
         },
         .{
             .insn = .{ .jump = .{ .target = 40000 } },
@@ -2280,8 +2280,8 @@ test "every opcode round-trips its own fields" {
             .want = .{ .leave = .{ .op = .leave, .src = 5 } },
         },
         .{
-            .insn = .{ .get_exception = .{ .dst = 8 } },
-            .want = .{ .get_exception = .{ .op = .get_exception, .dst = 8 } },
+            .insn = .{ .ldrexc = .{ .dst = 8 } },
+            .want = .{ .ldrexc = .{ .op = .ldrexc, .dst = 8 } },
         },
     };
 
@@ -2329,7 +2329,7 @@ test "the widest layout occupies the bits it claims to" {
     try testing.expectEqual(29, @backingInt(Op.brif));
 }
 
-test "define_method encodes a child index and a pooled name" {
+test "defmethod encodes a child index and a pooled name" {
     const mem = testing.allocator;
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
@@ -2345,9 +2345,9 @@ test "define_method encodes a child index and a pooled name" {
 
     // The second child, so a hardcoded 0 fails.
     const word = try encodeInsn(&pools, .{
-        .define_method = .{ .cref = 5, .name = "bar", .func = cfg.children[1], .arity = 2 },
+        .defmethod = .{ .cref = 5, .name = "bar", .func = cfg.children[1], .arity = 2 },
     });
-    const def = (try decode(word)).define_method;
+    const def = (try decode(word)).defmethod;
     try testing.expectEqual(1, def.child);
     try testing.expectEqualStrings("bar", vm.rt.symbols.nameOf(pools.symbols.items[def.sym]));
     // The two operands sharing the word with `sym` and `child`: a layout that
@@ -2358,11 +2358,11 @@ test "define_method encodes a child index and a pooled name" {
     // A function that is not a child of this one cannot be named by an index into a
     // list it is absent from, and silently encoding 0 would call the wrong method.
     try testing.expectError(error.ChildNotFound, encodeInsn(&pools, .{
-        .define_method = .{ .cref = 0, .name = "nope", .func = cfg, .arity = 0 },
+        .defmethod = .{ .cref = 0, .name = "nope", .func = cfg, .arity = 0 },
     }));
 }
 
-test "define_class encodes a child index and a pooled name" {
+test "defclass encodes a child index and a pooled name" {
     const mem = testing.allocator;
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
@@ -2378,9 +2378,9 @@ test "define_class encodes a child index and a pooled name" {
 
     // The second child, so a hardcoded 0 fails.
     const word = try encodeInsn(&pools, .{
-        .define_class = .{ .cbase = 3, .cref = 5, .super = 7, .name = "Bar", .func = cfg.children[1] },
+        .defclass = .{ .cbase = 3, .cref = 5, .super = 7, .name = "Bar", .func = cfg.children[1] },
     });
-    const dc = (try decode(word)).define_class;
+    const dc = (try decode(word)).defclass;
     try testing.expectEqual(1, dc.child);
     try testing.expectEqualStrings("Bar", vm.rt.symbols.nameOf(pools.symbols.items[dc.sym]));
     // The three register operands sharing the word with `sym` and `child`.
@@ -2389,7 +2389,7 @@ test "define_class encodes a child index and a pooled name" {
     try testing.expectEqual(7, dc.super);
 }
 
-test "define_module encodes a child index and a pooled name" {
+test "defmodule encodes a child index and a pooled name" {
     const mem = testing.allocator;
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
@@ -2405,18 +2405,18 @@ test "define_module encodes a child index and a pooled name" {
 
     // The second child, so a hardcoded 0 fails.
     const word = try encodeInsn(&pools, .{
-        .define_module = .{ .cbase = 3, .cref = 5, .name = "Bar", .func = cfg.children[1] },
+        .defmodule = .{ .cbase = 3, .cref = 5, .name = "Bar", .func = cfg.children[1] },
     });
-    const dm = (try decode(word)).define_module;
+    const dm = (try decode(word)).defmodule;
     try testing.expectEqual(1, dm.child);
     try testing.expectEqualStrings("Bar", vm.rt.symbols.nameOf(pools.symbols.items[dm.sym]));
-    // `DefModule` has no `super`, so `sym` and `child` sit where `define_class` puts
+    // `DefModule` has no `super`, so `sym` and `child` sit where `defclass` puts
     // `super` and `sym`. Decoding through the wrong struct reads these as garbage.
     try testing.expectEqual(3, dm.cbase);
     try testing.expectEqual(5, dm.cref);
 }
 
-test "make_block encodes a child index, three registers, and an arity" {
+test "makeblock encodes a child index, three registers, and an arity" {
     const mem = testing.allocator;
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
@@ -2432,9 +2432,9 @@ test "make_block encodes a child index, three registers, and an arity" {
 
     // The second child, so a hardcoded 0 fails.
     const word = try encodeInsn(&pools, .{
-        .make_block = .{ .dst = 2, .self = 3, .cref = 4, .blk = 5, .arity = 1, .func = cfg.children[1] },
+        .makeblock = .{ .dst = 2, .self = 3, .cref = 4, .blk = 5, .arity = 1, .func = cfg.children[1] },
     });
-    const mb = (try decode(word)).make_block;
+    const mb = (try decode(word)).makeblock;
     try testing.expectEqual(1, mb.child);
     try testing.expectEqual(2, mb.dst);
     try testing.expectEqual(3, mb.self);
@@ -2491,13 +2491,13 @@ test "the pools dedup" {
 
     var zeros: usize = 0;
     for (iseq.ptr().insns()) |word| {
-        if ((try decode(word)) == .load_const) zeros += 1;
+        if ((try decode(word)) == .ldrimm) zeros += 1;
     }
     try testing.expectEqual(3, zeros);
     try testing.expectEqual(1, iseq.ptr().constSlice().len);
     try testing.expectEqual(Value.fromInt(0), iseq.ptr().constSlice()[0]);
 
-    // No `new_string` in this program, so the literal pool is not merely empty — it was
+    // No `newstr` in this program, so the literal pool is not merely empty — it was
     // never allocated. An ISeq that names no literals costs no cell for them.
     try testing.expectEqual(Value.absent, iseq.ptr().literals);
 }
@@ -2523,11 +2523,11 @@ test "the encoder rejects what it cannot narrow" {
         .{ .insn = .{ .mov = .{ .dst = lir.total_regs, .src = 0 } }, .want = error.RegisterOutOfRange },
         .{ .insn = .{ .leave = .{ .src = 500 } }, .want = error.RegisterOutOfRange },
         .{
-            .insn = .{ .frame_setup = .{ .slots = 0, .preserved = &.{3} } },
+            .insn = .{ .pushframe = .{ .slots = 0, .preserved = &.{3} } },
             .want = error.PreservedRegistersUnsupported,
         },
         .{
-            .insn = .{ .frame_teardown = .{ .slots = 0, .preserved = &.{3} } },
+            .insn = .{ .popframe = .{ .slots = 0, .preserved = &.{3} } },
             .want = error.PreservedRegistersUnsupported,
         },
     };
@@ -2707,7 +2707,7 @@ test "consecutive pcs from one expression cost one row" {
 ///
 /// The VM dies with this function, and so does its heap, so this is only usable for
 /// results that are immediates. A test whose answer is a heap object has to hold the VM
-/// open itself — see the `new_string` test below.
+/// open itself — see the `newstr` test below.
 fn evalSource(mem: std.mem.Allocator, src: []const u8) !Value {
     return evalSourceWithRegs(mem, src, lir.num_regs);
 }
@@ -2726,8 +2726,8 @@ fn evalSourceWithRegs(mem: std.mem.Allocator, src: []const u8, regs: usize) !Val
 }
 
 test "eval returns the value a leave carries" {
-    // The whole pipeline for the smallest program there is: frame_setup, one const,
-    // frame_teardown, leave.
+    // The whole pipeline for the smallest program there is: pushframe, one ldrimm,
+    // popframe, leave.
     try testing.expectEqual(Value.fromInt(2), try evalSource(testing.allocator, "2"));
 }
 
@@ -2754,7 +2754,7 @@ test "eval dispatches a call and gets the result back in ret" {
 test "eval defines a Ruby method and calls it" {
     const mem = testing.allocator;
 
-    // The whole point of the change, at its smallest: `define_method` installs the
+    // The whole point of the change, at its smallest: `defmethod` installs the
     // child sequence on the class the `def`'s cref names, and `call` finds it there
     // and enters it. A top-level `def` reaching a top-level call is not obvious —
     // the receiver is `nil`, so the lookup starts at `NilClass` and only finds `foo`
@@ -2787,7 +2787,7 @@ test "eval defines a Ruby method and calls it" {
 }
 
 test "eval returns nil from a def and keeps going" {
-    // `define_method` has no destination register, so a `def` cannot be the value of
+    // `defmethod` has no destination register, so a `def` cannot be the value of
     // the expression it is: it used to lower to `leave r0` reading a register nothing
     // wrote, which printed whatever `self` happened to leave there. Two statements,
     // because the interesting half is that the *first* one's value is discardable and
@@ -2803,7 +2803,7 @@ test "a method body reads the cref it was defined in" {
 
     // The reason the frame header holds a method entry rather than a bare ISeq. A
     // method's cref is captured on its `RMethod` at `def` time and reached through the
-    // header by `load_cref`; before that it came from `getparam 1`, which only a
+    // header by `ldrcref`; before that it came from `getparam 1`, which only a
     // top-level scope had, so this program did not fail at run time — it panicked in
     // `Scope.readVariable`, which has no fallback for a name nothing defined.
     try testing.expectEqual(Value.fromInt(5), try evalSource(mem,
@@ -2834,7 +2834,7 @@ test "a frame's method entry survives a collection inside its own body" {
 
     const mem = testing.allocator;
 
-    // `"x"` is the point: `new_string` allocates, which under stress collects, which
+    // `"x"` is the point: `newstr` allocates, which under stress collects, which
     // relocates both the callee's `RMethod` and the `RISeq` it names — while that
     // sequence is mid-walk. Only the stack slot is repointed, so `Views.reload` has to
     // re-derive through it rather than through anything it cached. A version that
@@ -3431,7 +3431,7 @@ test "a constant store survives the collection its own table growth can trigger"
     // enough bindings to push `Object`'s table past a capacity boundary — `constSet`
     // allocates a fresh table and copies, mid-instruction. Under the stress settings
     // below every one of those allocations relocates the ISeq being executed, so a
-    // `set_constant` prong that skipped the four-view reload reads freed words on the
+    // `strconst` prong that skipped the four-view reload reads freed words on the
     // very next dispatch.
     const cfg = try function_mod.compileScope(mem,
         \\ A = "a"
@@ -3457,14 +3457,14 @@ test "a constant store survives the collection its own table growth can trigger"
     try testing.expectEqualStrings("a", bound.cast(RString).slice());
 }
 
-/// Two `new_string`s from the same literal, and nothing else:
+/// Two `newstr`s from the same literal, and nothing else:
 ///
 /// ```
-///   0  frame_setup slots=0
-///   1  new_string r1, lit0
-///   2  new_string r2, lit0
-///   3  frame_teardown slots=0
-///   4  leave r1
+///   0  pushframe slots=0
+///   1  newstr    r1, lit0
+///   2  newstr    r2, lit0
+///   3  popframe  slots=0
+///   4  leave     r1
 /// ```
 ///
 /// Hand-encoded because the compiler will not emit it: two reads of one literal with both
@@ -3472,10 +3472,10 @@ test "a constant store survives the collection its own table growth can trigger"
 /// simplify would fold or delete most spellings of that.
 fn twoStrings() [5]u64 {
     return .{
-        @bitCast(FrameOp{ .op = .frame_setup, .slots = 0 }),
-        @bitCast(Str{ .op = .new_string, .dst = 1, .lit = 0 }),
-        @bitCast(Str{ .op = .new_string, .dst = 2, .lit = 0 }),
-        @bitCast(FrameOp{ .op = .frame_teardown, .slots = 0 }),
+        @bitCast(FrameOp{ .op = .pushframe, .slots = 0 }),
+        @bitCast(Str{ .op = .newstr, .dst = 1, .lit = 0 }),
+        @bitCast(Str{ .op = .newstr, .dst = 2, .lit = 0 }),
+        @bitCast(FrameOp{ .op = .popframe, .slots = 0 }),
         @bitCast(Leave{ .op = .leave, .src = 1 }),
     };
 }
@@ -3488,7 +3488,7 @@ test "the executing frame is the only thing rooting its ISeq" {
     defer vm.deinit(mem);
 
     // Every allocation below services a collection that relocates and poisons every
-    // survivor — so the two `new_string`s are two chances to lose the sequence being
+    // survivor — so the two `newstr`s are two chances to lose the sequence being
     // executed.
     vm.rt.gc.gc_stress = true;
     vm.rt.gc.gc_compact = true;
@@ -3501,7 +3501,7 @@ test "the executing frame is the only thing rooting its ISeq" {
     try testing.expectEqualStrings("survivor", result.cast(RString).slice());
 }
 
-test "new_string hands out a copy, not the literal in the ISeq's own pool" {
+test "newstr hands out a copy, not the literal in the ISeq's own pool" {
     const mem = testing.allocator;
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
@@ -3629,26 +3629,26 @@ test "a frame entered over a used stack region exposes none of the previous fram
     // two over the same addresses. A method table would produce this shape from Ruby; until
     // then these words are the only way to reach it.
     //
-    //   0  frame_setup slots=2
-    //   1  new_string r1, "left behind"
-    //   2  store slot0 <- r1
-    //   3  new_string r2, "also left behind"
-    //   4  store slot1 <- r2
-    //   5  frame_teardown slots=2      ; sp drops; the two slots keep their contents
-    //   6  frame_setup slots=2         ; and this frame reserves the same two addresses
-    //   7  load_const r0, 0
-    //   8  mov r1, r0                  ; drop the last register references, so the stale
-    //   9  mov r2, r0                  ; stack slots would be the only ones left
-    //  10  leave r0
+    //   0  pushframe slots=2
+    //   1  newstr    r1, "left behind"
+    //   2  strslot   slot0 <- r1
+    //   3  newstr    r2, "also left behind"
+    //   4  strslot   slot1 <- r2
+    //   5  popframe  slots=2  ; sp drops; the two slots keep their contents
+    //   6  pushframe slots=2  ; and this frame reserves the same two addresses
+    //   7  ldrimm    r0, 0
+    //   8  mov       r1, r0   ; drop the last register references, so the stale
+    //   9  mov       r2, r0   ; stack slots would be the only ones left
+    //  10  leave     r0
     var insns = [_]u64{
-        @bitCast(FrameOp{ .op = .frame_setup, .slots = 2 }),
-        @bitCast(Str{ .op = .new_string, .dst = 1, .lit = 0 }),
-        @bitCast(Store{ .op = .store, .src = 1, .slot = 0 }),
-        @bitCast(Str{ .op = .new_string, .dst = 2, .lit = 1 }),
-        @bitCast(Store{ .op = .store, .src = 2, .slot = 1 }),
-        @bitCast(FrameOp{ .op = .frame_teardown, .slots = 2 }),
-        @bitCast(FrameOp{ .op = .frame_setup, .slots = 2 }),
-        @bitCast(Const{ .op = .load_const, .dst = 0, .k = 0 }),
+        @bitCast(FrameOp{ .op = .pushframe, .slots = 2 }),
+        @bitCast(Str{ .op = .newstr, .dst = 1, .lit = 0 }),
+        @bitCast(Store{ .op = .strslot, .src = 1, .slot = 0 }),
+        @bitCast(Str{ .op = .newstr, .dst = 2, .lit = 1 }),
+        @bitCast(Store{ .op = .strslot, .src = 2, .slot = 1 }),
+        @bitCast(FrameOp{ .op = .popframe, .slots = 2 }),
+        @bitCast(FrameOp{ .op = .pushframe, .slots = 2 }),
+        @bitCast(Const{ .op = .ldrimm, .dst = 0, .k = 0 }),
         @bitCast(Mov{ .op = .mov, .dst = 1, .src = 0 }),
         @bitCast(Mov{ .op = .mov, .dst = 2, .src = 0 }),
         @bitCast(Leave{ .op = .leave, .src = 0 }),
@@ -3670,14 +3670,14 @@ test "a frame entered over a used stack region exposes none of the previous fram
 
     try testing.expectEqual(Value.fromInt(0), try vm.eval(iseq));
 
-    // The second `frame_setup` reserved slots 0 and 1 and the program never wrote them, so
+    // The second `pushframe` reserved slots 0 and 1 and the program never wrote them, so
     // they read as the fill and not as the strings the first frame stored there. Slot `n`
     // is `stack[frame_header_len + n]`: `eval` pushed this frame's header at 0.
     try testing.expectEqual(Value.qundef, vm.stack[frame_header_len + 0]);
     try testing.expectEqual(Value.qundef, vm.stack[frame_header_len + 1]);
 
     // Which is what keeps the contract with the collector. `sp` here is what the second
-    // frame publishes from `new_string` or `call` — `stack[0..sp]` spans its reserved slots
+    // frame publishes from `newstr` or `call` — `stack[0..sp]` spans its reserved slots
     // whether or not anything has stored to them yet, so anything left in them is a root.
     // Without the clear those are two addresses the collector is told hold references, and
     // a collection between the teardown and the setup would already have reclaimed both:
@@ -3724,14 +3724,14 @@ test "eval rejects a word that is not an instruction" {
 /// The body every unwind test raises from and catches in, as words.
 ///
 /// ```
-///   0  frame_setup slots=1
-///   1  call <callee>, argc=1     ; the protected instruction
-///   2  load_const r0, 99         ; the normal path, which never runs
-///   3  jump 6
-///   4  get_exception r0          ; the landing pad
-///   5  call :message, argc=1     ; r0 = the exception's message; `ret` is r0
-///   6  frame_teardown slots=1
-///   7  leave r0
+///   0  pushframe slots=1
+///   1  call      <callee>, argc=1  ; the protected instruction
+///   2  ldrimm    r0, 99            ; the normal path, which never runs
+///   3  jump      6
+///   4  ldrexc    r0                ; the landing pad
+///   5  call      :message, argc=1  ; r0 = the exception's message; `ret` is r0
+///   6  popframe  slots=1
+///   7  leave     r0
 /// ```
 ///
 /// `callee_ci` and `message_ci` index the call-info table the test hands `handEncode`.
@@ -3740,13 +3740,13 @@ test "eval rejects a word that is not an instruction" {
 /// forgot to add it would land on the right `sp` by accident.
 fn protectedBody(callee_ci: u16, message_ci: u16) [8]u64 {
     return .{
-        @bitCast(FrameOp{ .op = .frame_setup, .slots = 1 }),
+        @bitCast(FrameOp{ .op = .pushframe, .slots = 1 }),
         @bitCast(Call{ .op = .call, .ci = callee_ci }),
-        @bitCast(Const{ .op = .load_const, .dst = 0, .k = 0 }),
+        @bitCast(Const{ .op = .ldrimm, .dst = 0, .k = 0 }),
         @bitCast(Jump{ .op = .jump, .target = 6 }),
-        @bitCast(GetException{ .op = .get_exception, .dst = 0 }),
+        @bitCast(GetException{ .op = .ldrexc, .dst = 0 }),
         @bitCast(Call{ .op = .call, .ci = message_ci }),
-        @bitCast(FrameOp{ .op = .frame_teardown, .slots = 1 }),
+        @bitCast(FrameOp{ .op = .popframe, .slots = 1 }),
         @bitCast(Leave{ .op = .leave, .src = 0 }),
     };
 }
@@ -3756,9 +3756,9 @@ fn protectedBody(callee_ci: u16, message_ci: u16) [8]u64 {
 /// unwind cross frames instead of turning around inside one.
 fn forwardingBody(callee_ci: u16) [4]u64 {
     return .{
-        @bitCast(FrameOp{ .op = .frame_setup, .slots = 0 }),
+        @bitCast(FrameOp{ .op = .pushframe, .slots = 0 }),
         @bitCast(Call{ .op = .call, .ci = callee_ci }),
-        @bitCast(FrameOp{ .op = .frame_teardown, .slots = 0 }),
+        @bitCast(FrameOp{ .op = .popframe, .slots = 0 }),
         @bitCast(Leave{ .op = .leave, .src = 0 }),
     };
 }
@@ -3859,35 +3859,35 @@ test "a handler resumes above the frame's slots, not on top of them" {
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
 
-    // The landing site rebuilds `sp` from the frame's `frame_setup`, and nothing in
+    // The landing site rebuilds `sp` from the frame's `pushframe`, and nothing in
     // the control flow notices if it rebuilds it one slot too low — the teardown and
     // the `leave` both put it back either way. What notices is the first push run in
     // the handler: it would land on slot 0 instead of above it.
     //
-    //   0  frame_setup slots=1
-    //   1  new_string r1, "spilled"
-    //   2  store [0], r1          ; the value the pad reads, in memory across the raise
-    //   3  call :raise, argc=1    ; protected {3,4}
-    //   4  load_const r0, 99
-    //   5  jump 10
-    //   6  get_exception r0       ; the pad
-    //   7  push2 r0, r0           ; a push run, which must sit *above* slot 0
-    //   8  pop2 r0, r0
-    //   9  load r0, [0]
-    //  10  frame_teardown slots=1
-    //  11  leave r0
+    //   0  pushframe slots=1
+    //   1  newstr    r1, "spilled"
+    //   2  strslot   [0], r1         ; the value the pad reads, in memory across the raise
+    //   3  call      :raise, argc=1  ; protected {3,4}
+    //   4  ldrimm    r0, 99
+    //   5  jump      10
+    //   6  ldrexc    r0              ; the pad
+    //   7  push2     r0, r0          ; a push run, which must sit *above* slot 0
+    //   8  pop2      r0, r0
+    //   9  ldrslot   r0, [0]
+    //  10  popframe  slots=1
+    //  11  leave     r0
     const words = [_]u64{
-        @bitCast(FrameOp{ .op = .frame_setup, .slots = 1 }),
-        @bitCast(Str{ .op = .new_string, .dst = 1, .lit = 0 }),
-        @bitCast(Store{ .op = .store, .src = 1, .slot = 0 }),
+        @bitCast(FrameOp{ .op = .pushframe, .slots = 1 }),
+        @bitCast(Str{ .op = .newstr, .dst = 1, .lit = 0 }),
+        @bitCast(Store{ .op = .strslot, .src = 1, .slot = 0 }),
         @bitCast(Call{ .op = .call, .ci = 0 }),
-        @bitCast(Const{ .op = .load_const, .dst = 0, .k = 0 }),
+        @bitCast(Const{ .op = .ldrimm, .dst = 0, .k = 0 }),
         @bitCast(Jump{ .op = .jump, .target = 10 }),
-        @bitCast(GetException{ .op = .get_exception, .dst = 0 }),
+        @bitCast(GetException{ .op = .ldrexc, .dst = 0 }),
         @bitCast(Pair{ .op = .push2, .a = 0, .b = 0 }),
         @bitCast(Pair{ .op = .pop2, .a = 0, .b = 0 }),
-        @bitCast(Load{ .op = .load, .dst = 0, .slot = 0 }),
-        @bitCast(FrameOp{ .op = .frame_teardown, .slots = 1 }),
+        @bitCast(Load{ .op = .ldrslot, .dst = 0, .slot = 0 }),
+        @bitCast(FrameOp{ .op = .popframe, .slots = 1 }),
         @bitCast(Leave{ .op = .leave, .src = 0 }),
     };
     const rows = [_]CatchEntry{.{ .start_pc = 3, .end_pc = 4, .handler_pc = 6 }};
@@ -3969,7 +3969,7 @@ test "a register-only survivor crosses a relocating collection at every allocati
     defer vm.deinit(mem);
 
     // Both hostility levers, switched on after `VM.init` so bootstrap runs at the
-    // ordinary cost and only the loop below is under them. Every `new_string` in the
+    // ordinary cost and only the loop below is under them. Every `newstr` in the
     // loop now services a full collection that relocates every survivor.
     vm.rt.gc.gc_stress = true;
     vm.rt.gc.gc_compact = true;

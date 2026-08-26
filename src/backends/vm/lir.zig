@@ -67,7 +67,7 @@ pub const Frame = struct {
     preserved: []const Reg,
 };
 
-/// Shared by `check_block` and `block_self` so the printer and the encoder can
+/// Shared by `checkblock` and `ldrblockself` so the printer and the encoder can
 /// capture both prongs in one arm — the same reason `Frame` is a named type.
 pub const BlockOp = struct {
     dst: Reg,
@@ -76,30 +76,30 @@ pub const BlockOp = struct {
 
 pub const LirInsn = union(enum) {
     mov: struct { dst: Reg, src: Reg },
-    load: struct { dst: Reg, slot: Slot },
-    store: struct { slot: Slot, src: Reg },
-    load_cref: struct { dst: Reg },
-    load_block: struct { dst: Reg },
+    ldrslot: struct { dst: Reg, slot: Slot },
+    strslot: struct { slot: Slot, src: Reg },
+    ldrcref: struct { dst: Reg },
+    ldrblock: struct { dst: Reg },
 
-    load_const: struct { dst: Reg, val: Value },
-    new_string: struct { dst: Reg, val: []const u8 },
+    ldrimm: struct { dst: Reg, val: Value },
+    newstr: struct { dst: Reg, val: []const u8 },
     anytostring: struct { dst: Reg, recv: Reg, str: Reg },
     concatstring: struct { dst: Reg, lhs: Reg, rhs: Reg },
-    load_symbol: struct { dst: Reg, name: []const u8 },
-    get_constant: struct { dst: Reg, owner: Reg, name: []const u8 },
-    set_constant: struct { owner: Reg, name: []const u8, src: Reg },
-    get_cbase: struct { dst: Reg, cref: Reg },
+    ldrsym: struct { dst: Reg, name: []const u8 },
+    ldrconst: struct { dst: Reg, owner: Reg, name: []const u8 },
+    strconst: struct { owner: Reg, name: []const u8, src: Reg },
+    ldrcbase: struct { dst: Reg, cref: Reg },
     tst: struct { dst: Reg, src: Reg },
-    fixnum_add_imm: struct { dst: Reg, src: Reg, imm: i16 },
-    define_method: struct { cref: Reg, name: []const u8, func: *Function, arity: i8 },
-    definesmethod: struct { recv: Reg, cref: Reg, name: []const u8, func: *Function, arity: i8 },
-    define_module: struct { cbase: Reg, cref: Reg, name: []const u8, func: *Function },
-    define_class: struct { cbase: Reg, cref: Reg, super: Reg, name: []const u8, func: *Function },
+    fixaddi: struct { dst: Reg, src: Reg, imm: i16 },
+    defmethod: struct { cref: Reg, name: []const u8, func: *Function, arity: i8 },
+    defsmethod: struct { recv: Reg, cref: Reg, name: []const u8, func: *Function, arity: i8 },
+    defmodule: struct { cbase: Reg, cref: Reg, name: []const u8, func: *Function },
+    defclass: struct { cbase: Reg, cref: Reg, super: Reg, name: []const u8, func: *Function },
 
-    make_block: struct { dst: Reg, self: Reg, cref: Reg, blk: Reg, arity: u8, func: *Function },
-    check_block: BlockOp,
-    block_self: BlockOp,
-    invoke_block: struct { argc: u8 },
+    makeblock: struct { dst: Reg, self: Reg, cref: Reg, blk: Reg, arity: u8, func: *Function },
+    checkblock: BlockOp,
+    ldrblockself: BlockOp,
+    invokeblock: struct { argc: u8 },
 
     /// Receiver in `arg(0)`, arguments in `arg(1)`..`arg(argc-1)`, result in
     /// `ret` — all moved into place by `mov`s the lowering emits, so nothing
@@ -111,12 +111,12 @@ pub const LirInsn = union(enum) {
     push2: struct { a: Reg, b: Reg },
     pop2: struct { a: Reg, b: Reg },
 
-    frame_setup: Frame,
-    frame_teardown: Frame,
+    pushframe: Frame,
+    popframe: Frame,
 
     jump: struct { target: Target },
     brif: struct { cond: Reg, truthy: Target, falsy: Target },
-    /// Emit `frame_teardown` immediately before each of these rather than
+    /// Emit `popframe` immediately before each of these rather than
     /// folding it in: one function can return from several places, and an
     /// explicit teardown per return is what makes a missing one visible.
     leave: struct { src: Reg },
@@ -124,25 +124,25 @@ pub const LirInsn = union(enum) {
     /// Get the ep at `depth` and write it to `dst`.
     /// `depth == 0` is this frame's own env
     /// base; `depth > 0` follows the block's `RBlock.ep` chain.
-    get_ep: struct { dst: Reg, depth: u16 },
+    ldrep: struct { dst: Reg, depth: u16 },
 
-    /// Load/store a local at `ep[offset]`, where `ep` came from `get_ep`. See
+    /// Load/store a local at `ep[offset]`, where `ep` came from `ldrep`. See
     /// `Function.env_size`.
-    getlocal: struct { dst: Reg, ep: Reg, offset: u16 },
-    setlocal: struct { ep: Reg, offset: u16, src: Reg },
-    get_exception: struct { dst: Reg },
-    new_hash: struct { dst: Reg, size: Reg },
-    new_array: struct { dst: Reg, size: Reg },
+    ldrlocal: struct { dst: Reg, ep: Reg, offset: u16 },
+    strlocal: struct { ep: Reg, offset: u16, src: Reg },
+    ldrexc: struct { dst: Reg },
+    newhash: struct { dst: Reg, size: Reg },
+    newarray: struct { dst: Reg, size: Reg },
     aset: struct { recv: Reg, key: Reg, value: Reg },
-    set_ivar: struct { recv: Reg, name: []const u8, src: Reg },
-    get_ivar: struct { dst: Reg, recv: Reg, name: []const u8 },
-    invoke_builtin: struct { index: u16, argc: u8 },
-    set_global: struct { name: []const u8, src: Reg },
-    get_global: struct { dst: Reg, name: []const u8 },
-    push_arg: struct { src: Reg },
-    load_incoming: struct { dst: Reg, back: u16 },
-    drop_args: struct { count: u16 },
-    param_layout: struct { dst: Reg },
+    strivar: struct { recv: Reg, name: []const u8, src: Reg },
+    ldrivar: struct { dst: Reg, recv: Reg, name: []const u8 },
+    invokebuiltin: struct { index: u16, argc: u8 },
+    strglobal: struct { name: []const u8, src: Reg },
+    ldrglobal: struct { dst: Reg, name: []const u8 },
+    pusharg: struct { src: Reg },
+    ldrarg: struct { dst: Reg, back: u16 },
+    dropargs: struct { count: u16 },
+    ldrlayout: struct { dst: Reg },
     gather_rest: struct { dst: Reg, first: u16, layout: Reg },
 };
 
@@ -235,7 +235,7 @@ const Layout = struct {
         const target = insn.resolve();
         // An overflow parameter has no allocated home: it stays in its incoming slot
         // and is loaded at each use. `back = argc - index` (the last argument is at
-        // `fp - 1`), the same offset `load_incoming` reads.
+        // `fp - 1`), the same offset `ldrarg` reads.
         if (target.data == .getparam) {
             const idx = target.data.getparam.index;
             if (idx >= max_args) return .{ .incoming = @intCast(@as(usize, self.argc) - idx) };
@@ -281,8 +281,8 @@ const Site = struct {
         self.held[self.len] = target.id;
         self.len += 1;
         switch (home) {
-            .slot => |slot| try self.out.appendReload(self.mem, .{ .load = .{ .dst = reg, .slot = slot } }),
-            .incoming => |back| try self.out.appendReload(self.mem, .{ .load_incoming = .{ .dst = reg, .back = back } }),
+            .slot => |slot| try self.out.appendReload(self.mem, .{ .ldrslot = .{ .dst = reg, .slot = slot } }),
+            .incoming => |back| try self.out.appendReload(self.mem, .{ .ldrarg = .{ .dst = reg, .back = back } }),
             .reg => unreachable,
         }
         return reg;
@@ -306,7 +306,7 @@ const Site = struct {
     /// Store a spilled result, immediately after the instruction that computed it.
     fn flush(self: *Site) !void {
         const slot = self.pending orelse return;
-        try self.out.appendSpill(self.mem, .{ .store = .{ .slot = slot, .src = reload_a } });
+        try self.out.appendSpill(self.mem, .{ .strslot = .{ .slot = slot, .src = reload_a } });
     }
 };
 
@@ -339,28 +339,28 @@ const Op = struct {
                 op.addRead(l.key, h.key);
                 op.addRead(l.value, h.value);
             },
-            .set_constant => |l| {
+            .strconst => |l| {
                 const h = node.data.set_constant;
                 op.addRead(l.owner, h.owner);
                 op.addRead(l.src, h.value);
             },
-            .set_ivar => |l| {
+            .strivar => |l| {
                 const h = node.data.setiv;
                 op.addRead(l.recv, h.recv);
                 op.addRead(l.src, h.value);
             },
-            .get_ivar => |l| {
+            .ldrivar => |l| {
                 op.addRead(l.recv, node.data.getiv.recv);
                 op.setWrite(l.dst, node);
             },
-            .set_global => |l| op.addRead(l.src, node.data.set_global.value),
-            .setlocal => |l| {
+            .strglobal => |l| op.addRead(l.src, node.data.set_global.value),
+            .strlocal => |l| {
                 const h = node.data.setlocal;
                 op.addRead(l.ep, h.ep);
                 op.addRead(l.src, h.value);
             },
-            .define_method => |l| op.addRead(l.cref, node.data.define_method.cref),
-            .definesmethod => |l| {
+            .defmethod => |l| op.addRead(l.cref, node.data.define_method.cref),
+            .defsmethod => |l| {
                 const h = node.data.definesmethod;
                 op.addRead(l.recv, h.recv);
                 op.addRead(l.cref, h.cref);
@@ -370,14 +370,14 @@ const Op = struct {
             // The `*Insn` handed to `append` is the argument itself, not an
             // instruction that has one: this is the last point the value is checked
             // before the callee reads it off the stack.
-            .push_arg => |l| op.addRead(l.src, node),
+            .pusharg => |l| op.addRead(l.src, node),
 
             // A read and a write.
-            .get_constant => |l| {
+            .ldrconst => |l| {
                 op.addRead(l.owner, node.data.get_constant.owner);
                 op.setWrite(l.dst, node);
             },
-            .get_cbase => |l| {
+            .ldrcbase => |l| {
                 op.addRead(l.cref, node.data.get_cbase.cref);
                 op.setWrite(l.dst, node);
             },
@@ -385,31 +385,31 @@ const Op = struct {
                 op.addRead(l.src, node.data.tst.in);
                 op.setWrite(l.dst, node);
             },
-            .fixnum_add_imm => |l| {
+            .fixaddi => |l| {
                 op.addRead(l.src, node.data.fixnum_add_imm.src);
                 op.setWrite(l.dst, node);
             },
-            .new_hash => |l| {
+            .newhash => |l| {
                 op.addRead(l.size, node.data.new_hash.size);
                 op.setWrite(l.dst, node);
             },
-            .new_array => |l| {
+            .newarray => |l| {
                 op.addRead(l.size, node.data.new_array.size);
                 op.setWrite(l.dst, node);
             },
-            .getlocal => |l| {
+            .ldrlocal => |l| {
                 op.addRead(l.ep, node.data.getlocal.ep);
                 op.setWrite(l.dst, node);
             },
-            .check_block => |l| {
+            .checkblock => |l| {
                 op.addRead(l.src, node.data.checkblock.block);
                 op.setWrite(l.dst, node);
             },
-            .block_self => |l| {
+            .ldrblockself => |l| {
                 op.addRead(l.src, node.data.blockself.block);
                 op.setWrite(l.dst, node);
             },
-            .make_block => |l| {
+            .makeblock => |l| {
                 const h = node.data.makeblock;
                 op.addRead(l.self, h.self);
                 op.addRead(l.cref, h.cref);
@@ -418,13 +418,13 @@ const Op = struct {
             },
             // These re-enter the interpreter and so clobber everything, which the
             // checker handles by tag; the operands are the same shape regardless.
-            .define_module => |l| {
+            .defmodule => |l| {
                 const h = node.data.define_module;
                 op.addRead(l.cbase, h.cbase);
                 op.addRead(l.cref, h.cref);
                 op.setWrite(ret, node);
             },
-            .define_class => |l| {
+            .defclass => |l| {
                 const h = node.data.define_class;
                 op.addRead(l.cbase, h.cbase);
                 op.addRead(l.cref, h.cref);
@@ -434,8 +434,8 @@ const Op = struct {
 
             // A write only: the value comes from somewhere the checker cannot see,
             // which is exactly what makes it a definition.
-            .load_const => |l| op.setWrite(l.dst, node),
-            .new_string => |l| op.setWrite(l.dst, node),
+            .ldrimm => |l| op.setWrite(l.dst, node),
+            .newstr => |l| op.setWrite(l.dst, node),
             .anytostring => |l| {
                 const h = node.data.anytostring;
                 op.addRead(l.recv, h.recv);
@@ -448,26 +448,26 @@ const Op = struct {
                 op.addRead(l.rhs, h.rhs);
                 op.setWrite(l.dst, node);
             },
-            .load_symbol => |l| op.setWrite(l.dst, node),
-            .load_cref => |l| op.setWrite(l.dst, node),
-            .load_block => |l| op.setWrite(l.dst, node),
-            .get_exception => |l| op.setWrite(l.dst, node),
-            .get_global => |l| op.setWrite(l.dst, node),
-            .get_ep => |l| op.setWrite(l.dst, node),
-            .param_layout => |l| op.setWrite(l.dst, node),
+            .ldrsym => |l| op.setWrite(l.dst, node),
+            .ldrcref => |l| op.setWrite(l.dst, node),
+            .ldrblock => |l| op.setWrite(l.dst, node),
+            .ldrexc => |l| op.setWrite(l.dst, node),
+            .ldrglobal => |l| op.setWrite(l.dst, node),
+            .ldrep => |l| op.setWrite(l.dst, node),
+            .ldrlayout => |l| op.setWrite(l.dst, node),
 
-            // Neither: `frame_teardown` is appended against the `leave` it precedes,
+            // Neither: `popframe` is appended against the `leave` it precedes,
             // and `jump` against the terminator it came from.
-            .frame_setup, .frame_teardown, .jump, .drop_args => {},
+            .pushframe, .popframe, .jump, .dropargs => {},
 
             .call,
-            .invoke_block,
-            .invoke_builtin,
+            .invokeblock,
+            .invokebuiltin,
             .gather_rest,
             .mov,
-            .load,
-            .store,
-            .load_incoming,
+            .ldrslot,
+            .strslot,
+            .ldrarg,
             .push2,
             .pop2,
             => unreachable,
@@ -605,44 +605,44 @@ const LirAssembler = struct {
                 .key = try site.read(x.key),
                 .value = try site.read(x.value),
             } }),
-            .loadi => |x| try self.append(mem, insn, .{ .load_const = .{
+            .loadi => |x| try self.append(mem, insn, .{ .ldrimm = .{
                 .dst = site.write(insn),
                 .val = try fixnum(x.val),
             } }),
-            .loadfloat => |x| try self.append(mem, insn, .{ .load_const = .{
+            .loadfloat => |x| try self.append(mem, insn, .{ .ldrimm = .{
                 .dst = site.write(insn),
                 .val = try flonum(x.val),
             } }),
-            .loadnil => try self.append(mem, insn, .{ .load_const = .{
+            .loadnil => try self.append(mem, insn, .{ .ldrimm = .{
                 .dst = site.write(insn),
                 .val = .qnil,
             } }),
-            .loadcref => try self.append(mem, insn, .{ .load_cref = .{
+            .loadcref => try self.append(mem, insn, .{ .ldrcref = .{
                 .dst = site.write(insn),
             } }),
-            .loadblock => try self.append(mem, insn, .{ .load_block = .{
+            .loadblock => try self.append(mem, insn, .{ .ldrblock = .{
                 .dst = site.write(insn),
             } }),
-            .new_hash => |x| try self.append(mem, insn, .{ .new_hash = .{
-                .dst = site.write(insn),
-                .size = try site.read(x.size),
-            } }),
-            .new_array => |x| try self.append(mem, insn, .{ .new_array = .{
+            .new_hash => |x| try self.append(mem, insn, .{ .newhash = .{
                 .dst = site.write(insn),
                 .size = try site.read(x.size),
             } }),
-            .getexception => try self.append(mem, insn, .{ .get_exception = .{
+            .new_array => |x| try self.append(mem, insn, .{ .newarray = .{
+                .dst = site.write(insn),
+                .size = try site.read(x.size),
+            } }),
+            .getexception => try self.append(mem, insn, .{ .ldrexc = .{
                 .dst = site.write(insn),
             } }),
-            .loadtrue => try self.append(mem, insn, .{ .load_const = .{
+            .loadtrue => try self.append(mem, insn, .{ .ldrimm = .{
                 .dst = site.write(insn),
                 .val = .qtrue,
             } }),
-            .loadfalse => try self.append(mem, insn, .{ .load_const = .{
+            .loadfalse => try self.append(mem, insn, .{ .ldrimm = .{
                 .dst = site.write(insn),
                 .val = .qfalse,
             } }),
-            .loadstr => |x| try self.append(mem, insn, .{ .new_string = .{
+            .loadstr => |x| try self.append(mem, insn, .{ .newstr = .{
                 .dst = site.write(insn),
                 .val = x.val,
             } }),
@@ -656,38 +656,38 @@ const LirAssembler = struct {
                 .lhs = try site.read(x.lhs),
                 .rhs = try site.read(x.rhs),
             } }),
-            .loadsym => |x| try self.append(mem, insn, .{ .load_symbol = .{
+            .loadsym => |x| try self.append(mem, insn, .{ .ldrsym = .{
                 .dst = site.write(insn),
                 .name = x.name,
             } }),
-            .get_constant => |x| try self.append(mem, insn, .{ .get_constant = .{
+            .get_constant => |x| try self.append(mem, insn, .{ .ldrconst = .{
                 .dst = site.write(insn),
                 .owner = try site.read(x.owner),
                 .name = x.name,
             } }),
-            .set_constant => |x| try self.append(mem, insn, .{ .set_constant = .{
+            .set_constant => |x| try self.append(mem, insn, .{ .strconst = .{
                 .owner = try site.read(x.owner),
                 .name = x.name,
                 .src = try site.read(x.value),
             } }),
-            .get_cbase => |x| try self.append(mem, insn, .{ .get_cbase = .{
+            .get_cbase => |x| try self.append(mem, insn, .{ .ldrcbase = .{
                 .dst = site.write(insn),
                 .cref = try site.read(x.cref),
             } }),
-            .get_global => |x| try self.append(mem, insn, .{ .get_global = .{
+            .get_global => |x| try self.append(mem, insn, .{ .ldrglobal = .{
                 .dst = site.write(insn),
                 .name = x.name,
             } }),
-            .set_global => |x| try self.append(mem, insn, .{ .set_global = .{
+            .set_global => |x| try self.append(mem, insn, .{ .strglobal = .{
                 .src = try site.read(x.value),
                 .name = x.name,
             } }),
-            .setiv => |x| try self.append(mem, insn, .{ .set_ivar = .{
+            .setiv => |x| try self.append(mem, insn, .{ .strivar = .{
                 .recv = try site.read(x.recv),
                 .name = x.name,
                 .src = try site.read(x.value),
             } }),
-            .getiv => |x| try self.append(mem, insn, .{ .get_ivar = .{
+            .getiv => |x| try self.append(mem, insn, .{ .ldrivar = .{
                 .dst = site.write(insn),
                 .recv = try site.read(x.recv),
                 .name = x.name,
@@ -696,18 +696,18 @@ const LirAssembler = struct {
                 .dst = site.write(insn),
                 .src = try site.read(x.in),
             } }),
-            .fixnum_add_imm => |x| try self.append(mem, insn, .{ .fixnum_add_imm = .{
+            .fixnum_add_imm => |x| try self.append(mem, insn, .{ .fixaddi = .{
                 .dst = site.write(insn),
                 .src = try site.read(x.src),
                 .imm = x.imm,
             } }),
-            .define_method => |x| try self.append(mem, insn, .{ .define_method = .{
+            .define_method => |x| try self.append(mem, insn, .{ .defmethod = .{
                 .cref = try site.read(x.cref),
                 .name = x.name,
                 .func = x.func,
                 .arity = x.arity,
             } }),
-            .definesmethod => |x| try self.append(mem, insn, .{ .definesmethod = .{
+            .definesmethod => |x| try self.append(mem, insn, .{ .defsmethod = .{
                 .recv = try site.read(x.recv),
                 .cref = try site.read(x.cref),
                 .name = x.name,
@@ -716,7 +716,7 @@ const LirAssembler = struct {
             } }),
             .define_class => |x| try self.emitDefineClass(mem, &site, insn, x),
             .define_module => |x| try self.emitDefineModule(mem, &site, insn, x),
-            .makeblock => |x| try self.append(mem, insn, .{ .make_block = .{
+            .makeblock => |x| try self.append(mem, insn, .{ .makeblock = .{
                 .dst = site.write(insn),
                 .self = try site.read(x.self),
                 .cref = try site.read(x.cref),
@@ -724,32 +724,32 @@ const LirAssembler = struct {
                 .arity = x.arity,
                 .func = x.func,
             } }),
-            .checkblock => |x| try self.append(mem, insn, .{ .check_block = .{
+            .checkblock => |x| try self.append(mem, insn, .{ .checkblock = .{
                 .dst = site.write(insn),
                 .src = try site.read(x.block),
             } }),
-            .blockself => |x| try self.append(mem, insn, .{ .block_self = .{
+            .blockself => |x| try self.append(mem, insn, .{ .ldrblockself = .{
                 .dst = site.write(insn),
                 .src = try site.read(x.block),
             } }),
             .invokeblock => |x| try self.emitInvokeBlock(mem, insn, x),
             .invokebuiltin => |x| try self.emitInvokeBuiltin(mem, insn, x),
             .call => |x| try self.emitCall(mem, insn, x),
-            .param_layout => try self.append(mem, insn, .{ .param_layout = .{
+            .param_layout => try self.append(mem, insn, .{ .ldrlayout = .{
                 .dst = site.write(insn),
             } }),
             .gather_rest => |x| try self.emitGatherRest(mem, &site, insn, x),
 
-            .get_ep => |x| try self.append(mem, insn, .{ .get_ep = .{
+            .get_ep => |x| try self.append(mem, insn, .{ .ldrep = .{
                 .dst = site.write(insn),
                 .depth = x.depth,
             } }),
-            .getlocal => |x| try self.append(mem, insn, .{ .getlocal = .{
+            .getlocal => |x| try self.append(mem, insn, .{ .ldrlocal = .{
                 .dst = site.write(insn),
                 .ep = try site.read(x.ep),
                 .offset = x.offset,
             } }),
-            .setlocal => |x| try self.append(mem, insn, .{ .setlocal = .{
+            .setlocal => |x| try self.append(mem, insn, .{ .strlocal = .{
                 .ep = try site.read(x.ep),
                 .offset = x.offset,
                 .src = try site.read(x.value),
@@ -759,7 +759,7 @@ const LirAssembler = struct {
                 // The reload, if there is one, lands before the teardown and
                 // so reads the slot while the frame still owns it.
                 const src = try site.read(x.in);
-                try self.append(mem, insn, .{ .frame_teardown = self.frame });
+                try self.append(mem, insn, .{ .popframe = self.frame });
                 try self.append(mem, insn, .{ .leave = .{ .src = src } });
             },
 
@@ -827,7 +827,7 @@ const LirAssembler = struct {
         try out.emitParallel(mem, parallel.items);
 
         op.setWrite(ret, insn);
-        try out.appendOp(mem, op, .{ .invoke_builtin = .{
+        try out.appendOp(mem, op, .{ .invokebuiltin = .{
             .index = ib.index,
             .argc = @intCast(argc),
         } });
@@ -869,22 +869,22 @@ const LirAssembler = struct {
         switch (dst) {
             .reg => |d| switch (src) {
                 .reg => |s| try out.appendMov(mem, .{ .mov = .{ .dst = d, .src = s } }),
-                .slot => |s| try out.appendReload(mem, .{ .load = .{ .dst = d, .slot = s } }),
-                .incoming => |back| try out.appendReload(mem, .{ .load_incoming = .{ .dst = d, .back = back } }),
+                .slot => |s| try out.appendReload(mem, .{ .ldrslot = .{ .dst = d, .slot = s } }),
+                .incoming => |back| try out.appendReload(mem, .{ .ldrarg = .{ .dst = d, .back = back } }),
             },
             .slot => |d| switch (src) {
-                .reg => |s| try out.appendSpill(mem, .{ .store = .{ .slot = d, .src = s } }),
+                .reg => |s| try out.appendSpill(mem, .{ .strslot = .{ .slot = d, .src = s } }),
                 // Memory to memory has to touch a register on the way, and `reload_a`
                 // is free here for the same reason it is free at an instruction: no
                 // reload outlives the thing that asked for it, and a parallel copy is
                 // never emitted between a reload and its reader.
                 .slot => |s| {
-                    try out.appendReload(mem, .{ .load = .{ .dst = reload_a, .slot = s } });
-                    try out.appendSpill(mem, .{ .store = .{ .slot = d, .src = reload_a } });
+                    try out.appendReload(mem, .{ .ldrslot = .{ .dst = reload_a, .slot = s } });
+                    try out.appendSpill(mem, .{ .strslot = .{ .slot = d, .src = reload_a } });
                 },
                 .incoming => |back| {
-                    try out.appendReload(mem, .{ .load_incoming = .{ .dst = reload_a, .back = back } });
-                    try out.appendSpill(mem, .{ .store = .{ .slot = d, .src = reload_a } });
+                    try out.appendReload(mem, .{ .ldrarg = .{ .dst = reload_a, .back = back } });
+                    try out.appendSpill(mem, .{ .strslot = .{ .slot = d, .src = reload_a } });
                 },
             },
             // A parallel copy never targets an incoming slot: overflow parameters are
@@ -913,7 +913,7 @@ const LirAssembler = struct {
         const saved = out.save_sets.get(pos);
         try out.emitPushRun(mem, saved);
 
-        try out.append(mem, insn, .{ .define_class = .{
+        try out.append(mem, insn, .{ .defclass = .{
             .cbase = cbase,
             .cref = cref,
             .super = super,
@@ -942,7 +942,7 @@ const LirAssembler = struct {
         const saved = out.save_sets.get(pos);
         try out.emitPushRun(mem, saved);
 
-        try out.append(mem, insn, .{ .define_module = .{
+        try out.append(mem, insn, .{ .defmodule = .{
             .cbase = cbase,
             .cref = cref,
             .name = dc.name,
@@ -977,7 +977,7 @@ const LirAssembler = struct {
         try out.emitParallel(mem, parallel.items);
 
         op.setWrite(ret, insn);
-        try out.appendOp(mem, op, .{ .invoke_block = .{ .argc = @intCast(argc) } });
+        try out.appendOp(mem, op, .{ .invokeblock = .{ .argc = @intCast(argc) } });
 
         try out.emitResultTail(mem, insn, saved);
     }
@@ -996,7 +996,7 @@ const LirAssembler = struct {
         try out.emitPushRun(mem, saved);
 
         // Arguments past the register window spill to the stack, pushed after the
-        // survivors so they land just below the callee's `fp` (see `load_incoming`).
+        // survivors so they land just below the callee's `fp` (see `ldrarg`).
         // Param `i` takes argument register `arg(i + 1)`, so it overflows once
         // `i + 1 >= max_args`. Pushed in index order, the last one ends up topmost —
         // the `back == 1` slot the callee reads first. Emitted before the argument
@@ -1004,14 +1004,14 @@ const LirAssembler = struct {
         const reg_params = @min(call.params.items.len, max_args - 1);
         for (call.params.items[reg_params..]) |param| {
             switch (out.layout.homeOf(param)) {
-                .reg => |r| try out.append(mem, param, .{ .push_arg = .{ .src = r } }),
+                .reg => |r| try out.append(mem, param, .{ .pusharg = .{ .src = r } }),
                 .slot => |s| {
-                    try out.appendReload(mem, .{ .load = .{ .dst = reload_a, .slot = s } });
-                    try out.append(mem, param, .{ .push_arg = .{ .src = reload_a } });
+                    try out.appendReload(mem, .{ .ldrslot = .{ .dst = reload_a, .slot = s } });
+                    try out.append(mem, param, .{ .pusharg = .{ .src = reload_a } });
                 },
                 .incoming => |back| {
-                    try out.appendReload(mem, .{ .load_incoming = .{ .dst = reload_a, .back = back } });
-                    try out.append(mem, param, .{ .push_arg = .{ .src = reload_a } });
+                    try out.appendReload(mem, .{ .ldrarg = .{ .dst = reload_a, .back = back } });
+                    try out.append(mem, param, .{ .pusharg = .{ .src = reload_a } });
                 },
             }
         }
@@ -1046,7 +1046,7 @@ const LirAssembler = struct {
 
         // Caller-cleanup: drop the overflow arguments now that the call has returned
         const overflow = call.params.items.len - reg_params;
-        if (overflow > 0) try out.append(mem, null, .{ .drop_args = .{ .count = @intCast(overflow) } });
+        if (overflow > 0) try out.append(mem, null, .{ .dropargs = .{ .count = @intCast(overflow) } });
 
         try out.emitResultTail(mem, insn, saved);
     }
@@ -1093,7 +1093,7 @@ const LirAssembler = struct {
             // goes before the pops, and a pop run writes registers only, so nothing it
             // does can disturb a value already in memory.
             .slot => |slot| {
-                try out.appendSpill(mem, .{ .store = .{ .slot = slot, .src = ret } });
+                try out.appendSpill(mem, .{ .strslot = .{ .slot = slot, .src = ret } });
                 try out.emitPopRun(mem, saved);
             },
             .incoming => unreachable,
@@ -1250,7 +1250,7 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, built: Function.Intervals
         defer out.cur_origin = .none;
 
         if (b.entry) {
-            try out.append(mem, null, .{ .frame_setup = frame });
+            try out.append(mem, null, .{ .pushframe = frame });
             // Copy entry (register) parameters in to their assign regs.
             try out.emitParallel(mem, try entryCopies(arena, layout, b));
         }
@@ -1446,7 +1446,7 @@ fn flonum(val: f64) !Value {
 ///   a real machine, not an error.
 /// - A `pop2` that does not undo its `push2`. Same failure as the frame, one level
 ///   down: pop the wrong register and a live value is silently replaced by another.
-/// - A `load` or `store` outside the slots the frame reserved. `base + slot` is not
+/// - An `ldrslot` or `strslot` outside the slots the frame reserved. `base + slot` is not
 ///   bounds-checked by the VM, so an off-by-one in the env bias reads or writes
 ///   another frame's memory — silently, and only sometimes.
 fn verify(insns: []const LirInsn) !void {
@@ -1473,18 +1473,18 @@ fn verify(insns: []const LirInsn) !void {
             },
             // Capturing both prongs in one arm is legal only because `Frame` is
             // a single named type.
-            .frame_setup, .frame_teardown => |f| {
+            .pushframe, .popframe => |f| {
                 if (slots) |s| {
                     if (s != f.slots) return error.FrameSizeMismatch;
                 } else slots = f.slots;
             },
-            // The entry block's `frame_setup` is the first instruction emitted, so
+            // The entry block's `pushframe` is the first instruction emitted, so
             // a slot reference with no frame yet is a lowering that reordered
             // blocks rather than a frame this check cannot see.
-            .load => |x| {
+            .ldrslot => |x| {
                 if (x.slot >= (slots orelse return error.SlotBeforeFrame)) return error.SlotOutOfFrame;
             },
-            .store => |x| {
+            .strslot => |x| {
                 if (x.slot >= (slots orelse return error.SlotBeforeFrame)) return error.SlotOutOfFrame;
             },
             .push2 => |x| {
@@ -1506,8 +1506,8 @@ fn verify(insns: []const LirInsn) !void {
                 }
                 depth -= 2;
             },
-            .push_arg => arg_depth += 1,
-            .drop_args => |x| {
+            .pusharg => arg_depth += 1,
+            .dropargs => |x| {
                 if (arg_depth < x.count) return error.DropWithoutPush;
                 arg_depth -= x.count;
             },
@@ -1801,7 +1801,7 @@ const Checker = struct {
                 regs[x.dst] = regs[x.src];
             },
             .spill => switch (insn) {
-                .store => |x| slots[x.slot] = regs[x.src],
+                .strslot => |x| slots[x.slot] = regs[x.src],
                 // `a` first, so `b` ends up on top — `pop2` mirrors it.
                 .push2 => |x| {
                     try stack.append(mem, regs[x.a]);
@@ -1810,8 +1810,8 @@ const Checker = struct {
                 else => unreachable,
             },
             .reload => switch (insn) {
-                .load => |x| regs[x.dst] = slots[x.slot],
-                .load_incoming => |x| regs[x.dst] = self.incoming[x.back - 1],
+                .ldrslot => |x| regs[x.dst] = slots[x.slot],
+                .ldrarg => |x| regs[x.dst] = self.incoming[x.back - 1],
                 .pop2 => |x| {
                     if (stack.items.len < 2) return error.PopWithoutPush;
                     regs[x.a] = stack.pop().?;
@@ -1825,17 +1825,17 @@ const Checker = struct {
                 for (op.readList()) |operand| try self.read(pc, operand, regs);
 
                 switch (insn) {
-                    .push_arg => |x| try stack.append(mem, regs[x.src]),
-                    .drop_args => |x| {
+                    .pusharg => |x| try stack.append(mem, regs[x.src]),
+                    .dropargs => |x| {
                         if (stack.items.len < x.count) return error.DropWithoutPush;
                         stack.items.len -= x.count;
                     },
                     // Everything that re-enters the interpreter destroys all regs
                     .call,
-                    .invoke_block,
-                    .invoke_builtin,
-                    .define_class,
-                    .define_module,
+                    .invokeblock,
+                    .invokebuiltin,
+                    .defclass,
+                    .defmodule,
                     => @memset(regs, .unknown),
                     else => {},
                 }
@@ -2012,7 +2012,7 @@ fn checkAllocation(
 /// the dump exists.
 ///
 /// Nested functions are included, which the HIR printers do not do — a file whose
-/// whole content is `def foo ... end` would otherwise dump a `define_method` and
+/// whole content is `def foo ... end` would otherwise dump a `defmethod` and
 /// nothing about the method.
 pub fn dump(mem: std.mem.Allocator, func: *Function, w: *std.Io.Writer) !void {
     if (compile(mem, func)) |compiled| {
@@ -2128,61 +2128,19 @@ fn digits(n: usize) usize {
     return d;
 }
 
-/// Width of the mnemonic column. `frame_setup` and `frame_teardown` overrun it and
-/// get a single space instead; every other mnemonic fits, so operands line up.
-const mnemonic_width = 9;
+/// Wide enough for the longest tag, so the operand column lines up. Computed rather
+/// than chosen: an instruction added tomorrow keeps the dump aligned.
+const mnemonic_width = blk: {
+    var max = 0;
+    for (@typeInfo(LirInsn).@"union".field_names) |n| max = @max(max, n.len);
+    break :blk max + 1;
+};
 
 fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
-    try mnemonic(w, switch (insn) {
-        .mov => "mov",
-        .load => "load",
-        .store => "store",
-        .load_cref => "getcref",
-        .load_block => "getblock",
-        .load_const => "const",
-        .new_string => "string",
-        .anytostring => "anytostring",
-        .concatstring => "concatstring",
-        .load_symbol => "symbol",
-        .get_constant => "getconst",
-        .set_constant => "setconst",
-        .get_cbase => "getcbase",
-        .tst => "tst",
-        .fixnum_add_imm => "fixadd",
-        .define_method => "def",
-        .definesmethod => "defs",
-        .define_class => "defclass",
-        .define_module => "defmodule",
-        .make_block => "mkblock",
-        .check_block => "ckblock",
-        .block_self => "blkself",
-        .invoke_block => "invkblock",
-        .call => "call",
-        .push2 => "push2",
-        .pop2 => "pop2",
-        .frame_setup => "frame_setup",
-        .frame_teardown => "frame_teardown",
-        .jump => "jump",
-        .brif => "brif",
-        .leave => "leave",
-        .get_ep => "get_ep",
-        .getlocal => "getlocal",
-        .setlocal => "setlocal",
-        .get_exception => "getexc",
-        .new_hash => "new_hash",
-        .new_array => "new_array",
-        .aset => "aset",
-        .set_ivar => "setiv",
-        .get_ivar => "getiv",
-        .invoke_builtin => "invkbuiltin",
-        .get_global => "getglobal",
-        .set_global => "setglobal",
-        .push_arg => "push_arg",
-        .load_incoming => "load_incoming",
-        .drop_args => "drop_args",
-        .param_layout => "param_layout",
-        .gather_rest => "gather_rest",
-    });
+    // The tag name verbatim, not a mnemonic table. `interpreter.Op` is generated from
+    // these same field names, so a dump reads with the same words as the dispatch loop
+    // it predicts — and there is no second list to drift out of step.
+    try mnemonic(w, @tagName(insn));
 
     switch (insn) {
         .mov => |x| {
@@ -2190,22 +2148,22 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try w.print(", ", .{});
             try writeReg(x.src, w);
         },
-        .load => |x| {
+        .ldrslot => |x| {
             try writeReg(x.dst, w);
             try w.print(", [{d}]", .{x.slot});
         },
-        .store => |x| {
+        .strslot => |x| {
             try w.print("[{d}], ", .{x.slot});
             try writeReg(x.src, w);
         },
-        .load_cref => |x| try writeReg(x.dst, w),
-        .load_block => |x| try writeReg(x.dst, w),
-        .load_const => |x| {
+        .ldrcref => |x| try writeReg(x.dst, w),
+        .ldrblock => |x| try writeReg(x.dst, w),
+        .ldrimm => |x| {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
             try writeValue(x.val, w);
         },
-        .new_string => |x| {
+        .newstr => |x| {
             try writeReg(x.dst, w);
             try w.print(", \"{s}\"", .{x.val});
         },
@@ -2223,17 +2181,17 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try w.print(", ", .{});
             try writeReg(x.rhs, w);
         },
-        .load_symbol => |x| {
+        .ldrsym => |x| {
             try writeReg(x.dst, w);
             try w.print(", :{s}", .{x.name});
         },
-        .get_constant => |x| {
+        .ldrconst => |x| {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
             try writeReg(x.owner, w);
             try w.print(", %{s}", .{x.name});
         },
-        .set_constant => |x| {
+        .strconst => |x| {
             try writeReg(x.owner, w);
             try w.print(", %{s}, ", .{x.name});
             try writeReg(x.src, w);
@@ -2243,40 +2201,40 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try w.print(", ", .{});
             try writeReg(x.src, w);
         },
-        .fixnum_add_imm => |x| {
+        .fixaddi => |x| {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
             try writeReg(x.src, w);
             try w.print(", {d}", .{x.imm});
         },
-        .define_method => |x| {
+        .defmethod => |x| {
             try writeReg(x.cref, w);
             try w.print(", %{s}, arity={d}", .{ x.name, x.arity });
         },
-        .definesmethod => |x| {
+        .defsmethod => |x| {
             try writeReg(x.recv, w);
             try w.print(", ", .{});
             try writeReg(x.cref, w);
             try w.print(", %{s}, arity={d}", .{ x.name, x.arity });
         },
-        .define_class => |x| {
+        .defclass => |x| {
             try writeReg(x.cbase, w);
             try w.print(", %{s}, ", .{x.name});
             try writeReg(x.cref, w);
             try w.print(", ", .{});
             try writeReg(x.super, w);
         },
-        .define_module => |x| {
+        .defmodule => |x| {
             try writeReg(x.cbase, w);
             try w.print(", %{s}, ", .{x.name});
             try writeReg(x.cref, w);
         },
-        .get_cbase => |x| {
+        .ldrcbase => |x| {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
             try writeReg(x.cref, w);
         },
-        .make_block => |x| {
+        .makeblock => |x| {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
             try writeReg(x.self, w);
@@ -2286,14 +2244,14 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try writeReg(x.blk, w);
             try w.print(", arity={d}", .{x.arity});
         },
-        .check_block, .block_self => |x| {
+        .checkblock, .ldrblockself => |x| {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
             try writeReg(x.src, w);
         },
         // Like `call`: the block is in `blk_transfer`, `self` and arguments in
         // `arg(0)..`.
-        .invoke_block => |x| try w.print("argc={d}", .{x.argc}),
+        .invokeblock => |x| try w.print("argc={d}", .{x.argc}),
         // No registers to name: the receiver and arguments are in `arg(0)..` by
         // the time this runs, put there by the `mov`s just above it (and the
         // block, when there is one, in `blk_transfer`).
@@ -2301,8 +2259,8 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try w.print("\"{s}\", argc={d}", .{ x.name, x.argc });
             if (x.has_block) try w.print(", block", .{});
         },
-        .invoke_builtin => |x| try w.print("#{d}, argc={d}", .{ x.index, x.argc }),
-        // Two arms rather than one: unlike `frame_setup`/`frame_teardown`, which
+        .invokebuiltin => |x| try w.print("#{d}, argc={d}", .{ x.index, x.argc }),
+        // Two arms rather than one: unlike `pushframe`/`popframe`, which
         // share the named `Frame`, these are distinct anonymous struct types and a
         // shared capture group will not compile.
         .push2 => |x| {
@@ -2315,7 +2273,7 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try w.print(", ", .{});
             try writeReg(x.b, w);
         },
-        .frame_setup, .frame_teardown => |f| {
+        .pushframe, .popframe => |f| {
             try w.print("slots={d}", .{f.slots});
             if (f.preserved.len > 0) {
                 try w.print(", preserved=", .{});
@@ -2328,37 +2286,37 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try w.print(", @{d}, @{d}", .{ x.truthy, x.falsy });
         },
         .leave => |x| try writeReg(x.src, w),
-        .get_ep => |x| {
+        .ldrep => |x| {
             try writeReg(x.dst, w);
             try w.print(", depth={d}", .{x.depth});
         },
-        .getlocal => |x| {
+        .ldrlocal => |x| {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
             try writeReg(x.ep, w);
             try w.print(", [{d}]", .{x.offset});
         },
-        .setlocal => |x| {
+        .strlocal => |x| {
             try writeReg(x.ep, w);
             try w.print(", [{d}], ", .{x.offset});
             try writeReg(x.src, w);
         },
-        .get_exception => |x| try writeReg(x.dst, w),
-        .new_hash => |x| {
+        .ldrexc => |x| try writeReg(x.dst, w),
+        .newhash => |x| {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
             try writeReg(x.size, w);
         },
-        .new_array => |x| {
+        .newarray => |x| {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
             try writeReg(x.size, w);
         },
-        .get_global => |x| {
+        .ldrglobal => |x| {
             try writeReg(x.dst, w);
             try w.print(" (\"{s}\")", .{x.name});
         },
-        .set_global => |x| {
+        .strglobal => |x| {
             try writeReg(x.src, w);
             try w.print(" (\"{s}\")", .{x.name});
         },
@@ -2369,25 +2327,25 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try w.print(", ", .{});
             try writeReg(x.value, w);
         },
-        .set_ivar => |x| {
+        .strivar => |x| {
             try writeReg(x.recv, w);
             try w.print(", ", .{});
             try writeReg(x.src, w);
             try w.print(" (\"{s}\")", .{x.name});
         },
-        .get_ivar => |x| {
+        .ldrivar => |x| {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
             try writeReg(x.recv, w);
             try w.print(" (\"{s}\")", .{x.name});
         },
-        .push_arg => |x| try writeReg(x.src, w),
-        .load_incoming => |x| {
+        .pusharg => |x| try writeReg(x.src, w),
+        .ldrarg => |x| {
             try writeReg(x.dst, w);
             try w.print(", fp-{d}", .{x.back});
         },
-        .drop_args => |x| try w.print("{d}", .{x.count}),
-        .param_layout => |x| try writeReg(x.dst, w),
+        .dropargs => |x| try w.print("{d}", .{x.count}),
+        .ldrlayout => |x| try writeReg(x.dst, w),
         .gather_rest => |x| {
             try writeReg(x.dst, w);
             try w.print(", first={d}, layout=", .{x.first});
@@ -2444,10 +2402,10 @@ fn writeValue(val: Value, w: *std.Io.Writer) !void {
 
 test "verify accepts resolved targets and a balanced frame" {
     const insns = [_]LirInsn{
-        .{ .frame_setup = .{ .slots = 2, .preserved = &.{} } },
+        .{ .pushframe = .{ .slots = 2, .preserved = &.{} } },
         .{ .brif = .{ .cond = 0, .truthy = 2, .falsy = 3 } },
         .{ .jump = .{ .target = 3 } },
-        .{ .frame_teardown = .{ .slots = 2, .preserved = &.{} } },
+        .{ .popframe = .{ .slots = 2, .preserved = &.{} } },
         .{ .leave = .{ .src = 0 } },
     };
     try verify(&insns);
@@ -2463,8 +2421,8 @@ test "verify rejects a target lowering never resolved" {
 
 test "verify rejects a teardown that disagrees with its setup" {
     const insns = [_]LirInsn{
-        .{ .frame_setup = .{ .slots = 3, .preserved = &.{} } },
-        .{ .frame_teardown = .{ .slots = 2, .preserved = &.{} } },
+        .{ .pushframe = .{ .slots = 3, .preserved = &.{} } },
+        .{ .popframe = .{ .slots = 2, .preserved = &.{} } },
         .{ .leave = .{ .src = 0 } },
     };
     try std.testing.expectError(error.FrameSizeMismatch, verify(&insns));
@@ -2493,13 +2451,13 @@ test "compile lowers to a flat LIR with resolved targets" {
     // target is in range. What's left to pin is that the frame is bracketed and
     // that no phi survived into the output.
     try std.testing.expect(insns.len > 0);
-    try std.testing.expectEqual(LirInsn.frame_setup, @as(std.meta.Tag(LirInsn), insns[0]));
+    try std.testing.expectEqual(LirInsn.pushframe, @as(std.meta.Tag(LirInsn), insns[0]));
 
     var teardowns: usize = 0;
     var leaves: usize = 0;
     for (insns) |insn| {
         switch (insn) {
-            .frame_teardown => teardowns += 1,
+            .popframe => teardowns += 1,
             .leave => leaves += 1,
             else => {},
         }
@@ -2652,7 +2610,7 @@ test "verify rejects a pop2 with nothing pushed" {
 
 test "verify rejects an overflow arg push nothing drops" {
     const insns = [_]LirInsn{
-        .{ .push_arg = .{ .src = 3 } },
+        .{ .pusharg = .{ .src = 3 } },
         .{ .call = .{ .name = "wide", .argc = 9 } },
         .{ .leave = .{ .src = 0 } },
     };
@@ -2661,9 +2619,9 @@ test "verify rejects an overflow arg push nothing drops" {
 
 test "verify rejects dropping more overflow args than were pushed" {
     const insns = [_]LirInsn{
-        .{ .push_arg = .{ .src = 3 } },
+        .{ .pusharg = .{ .src = 3 } },
         .{ .call = .{ .name = "wide", .argc = 9 } },
-        .{ .drop_args = .{ .count = 2 } },
+        .{ .dropargs = .{ .count = 2 } },
         .{ .leave = .{ .src = 0 } },
     };
     try std.testing.expectError(error.DropWithoutPush, verify(&insns));
@@ -2672,9 +2630,9 @@ test "verify rejects dropping more overflow args than were pushed" {
 test "verify rejects popping survivors while overflow args are still up" {
     const insns = [_]LirInsn{
         .{ .push2 = .{ .a = 0, .b = 1 } },
-        .{ .push_arg = .{ .src = 2 } },
+        .{ .pusharg = .{ .src = 2 } },
         .{ .call = .{ .name = "wide", .argc = 9 } },
-        // Missing `drop_args` before the survivor pop.
+        // Missing `dropargs` before the survivor pop.
         .{ .pop2 = .{ .a = 1, .b = 0 } },
         .{ .leave = .{ .src = 0 } },
     };
@@ -2693,7 +2651,7 @@ fn indexOf(insns: []const LirInsn, tag: std.meta.Tag(LirInsn)) !usize {
 fn dstOfConst(insns: []const LirInsn, val: Value) !Reg {
     for (insns) |insn| {
         switch (insn) {
-            .load_const => |x| if (x.val == val) return x.dst,
+            .ldrimm => |x| if (x.val == val) return x.dst,
             else => {},
         }
     }
@@ -2882,8 +2840,8 @@ test "compile leaves a parameter in the register it arrived in" {
     // Three instructions, not four: `hintCallingConvention` asked for `arg(3)`, it was
     // free, and the entry copy this used to need collapsed to an identity.
     try std.testing.expectEqualSlices(LirInsn, &.{
-        .{ .frame_setup = .{ .slots = 0, .preserved = &.{} } },
-        .{ .frame_teardown = .{ .slots = 0, .preserved = &.{} } },
+        .{ .pushframe = .{ .slots = 0, .preserved = &.{} } },
+        .{ .popframe = .{ .slots = 0, .preserved = &.{} } },
         .{ .leave = .{ .src = arg(3) } },
     }, insns);
 }
@@ -3037,6 +2995,15 @@ test "compile gets a call result out of ret before restoring over it" {
     try std.testing.expect(std.mem.indexOfScalar(Reg, restored, ret) != null);
 }
 
+/// One dump line as the printer would write it, for a test that means to assert the
+/// operands rather than the width of the column in front of them.
+fn insnLine(buf: []u8, op: []const u8, operands: []const u8) ![]const u8 {
+    var w = std.Io.Writer.fixed(buf);
+    try mnemonic(&w, op);
+    try w.print("{s}", .{operands});
+    return w.buffered();
+}
+
 test "dump renders scratch registers, register sets, and branch targets" {
     const allocator = std.testing.allocator;
 
@@ -3065,16 +3032,21 @@ test "dump renders scratch registers, register sets, and branch targets" {
     // changed once, and a golden file would turn the next such change into a
     // failure here instead of where it belongs.
 
+    // Built through `mnemonic` rather than spelled out with a literal run of spaces:
+    // the operand column is computed from the longest tag, so a hardcoded pad would
+    // fail here every time an instruction is added.
+    var linebuf: [64]u8 = undefined;
+
     // The scratch registers print by name. Without this they come out as `r10`,
     // which reads as an ordinary allocatable register and hides the one fact the
     // reader needs — that the spare is outside the allocatable register file.
-    try std.testing.expect(std.mem.indexOf(u8, text, "mov      parcopy_spare, r1") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "mov      ret_scratch, r0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, try insnLine(&linebuf, "mov", "parcopy_spare, r1")) != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, try insnLine(&linebuf, "mov", "ret_scratch, r0")) != null);
 
     // Three survivors, so a pair and a duplicated tail. Both lines, because the
     // pad is the one operand form a reader is likely to mistake for a typo.
-    try std.testing.expect(std.mem.indexOf(u8, text, "push2    r0, r1") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "push2    r2, r2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, try insnLine(&linebuf, "push2", "r0, r1")) != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, try insnLine(&linebuf, "push2", "r2, r2")) != null);
 
     // The `>` margin marker lands on the instruction a branch actually targets.
     // Derived from the LIR rather than hardcoded, so the assertion survives a
@@ -3093,18 +3065,18 @@ test "dump renders scratch registers, register sets, and branch targets" {
     try std.testing.expect(std.mem.indexOf(u8, text, ew.buffered()) != null);
 }
 
-/// The slot each `store` writes and each `load` reads, in emission order, tagged
+/// The slot each `strslot` writes and each `ldrslot` reads, in emission order, tagged
 /// with which it was. Enough for the ordering questions the spill tests ask and
 /// nothing more.
-const SlotUse = struct { slot: Slot, kind: enum { load, store }, at: usize };
+const SlotUse = struct { slot: Slot, kind: enum { ldrslot, strslot }, at: usize };
 
 fn slotUses(mem: std.mem.Allocator, insns: []const LirInsn) ![]SlotUse {
     var uses: std.ArrayList(SlotUse) = .empty;
     errdefer uses.deinit(mem);
     for (insns, 0..) |insn, i| {
         switch (insn) {
-            .load => |x| try uses.append(mem, .{ .slot = x.slot, .kind = .load, .at = i }),
-            .store => |x| try uses.append(mem, .{ .slot = x.slot, .kind = .store, .at = i }),
+            .ldrslot => |x| try uses.append(mem, .{ .slot = x.slot, .kind = .ldrslot, .at = i }),
+            .strslot => |x| try uses.append(mem, .{ .slot = x.slot, .kind = .strslot, .at = i }),
             else => {},
         }
     }
@@ -3140,12 +3112,12 @@ test "a spilled value is stored where it is defined and reloaded where it is rea
 
     var stores: usize = 0;
     for (uses) |u| {
-        if (u.kind != .store) continue;
+        if (u.kind != .strslot) continue;
         stores += 1;
         for (uses) |other| {
             if (other.slot != u.slot or other.at == u.at) continue;
             // A second store to this slot.
-            try std.testing.expect(other.kind == .load);
+            try std.testing.expect(other.kind == .ldrslot);
             // And every read of it comes after the write. The reverse is a value
             // read out of a slot nothing has filled yet, which reads back as
             // `qundef` and fails somewhere else entirely.
@@ -3157,10 +3129,10 @@ test "a spilled value is stored where it is defined and reloaded where it is rea
     // Every load is of a slot something stored: a load with no store is the same
     // bug seen from the other end, and the loop above cannot see it.
     for (uses) |u| {
-        if (u.kind != .load) continue;
+        if (u.kind != .ldrslot) continue;
         var found = false;
         for (uses) |other| {
-            if (other.kind == .store and other.slot == u.slot) found = true;
+            if (other.kind == .strslot and other.slot == u.slot) found = true;
         }
         try std.testing.expect(found);
     }
@@ -3191,18 +3163,18 @@ test "a spilled call result reaches its slot before the restores overwrite ret" 
     defer compiled.deinit(allocator);
     const insns = compiled.insns;
 
-    // A result store is a `store` from `ret` immediately after a `call`. Anchored
+    // A result store is a `strslot` from `ret` immediately after a `call`. Anchored
     // on the pattern rather than an index, so a different allocation does not turn
     // this into a failure about instruction numbering.
     var checked: usize = 0;
     for (insns, 0..) |insn, i| {
         if (insn != .call or i + 1 == insns.len) continue;
         const next = insns[i + 1];
-        if (next != .store or next.store.src != ret) continue;
+        if (next != .strslot or next.strslot.src != ret) continue;
         checked += 1;
         // No `mov` out of `ret` first: a memory destination needs no rescue into
         // `ret_scratch`, because a pop run writes registers only.
-        try std.testing.expect(insns[i + 1] == .store);
+        try std.testing.expect(insns[i + 1] == .strslot);
     }
     try std.testing.expect(checked > 0);
 
@@ -3212,7 +3184,7 @@ test "a spilled call result reaches its slot before the restores overwrite ret" 
     var with_pops: usize = 0;
     for (insns, 0..) |insn, i| {
         if (insn != .call or i + 2 >= insns.len) continue;
-        if (insns[i + 1] != .store or insns[i + 1].store.src != ret) continue;
+        if (insns[i + 1] != .strslot or insns[i + 1].strslot.src != ret) continue;
         if (insns[i + 2] == .pop2) with_pops += 1;
     }
     try std.testing.expectEqual(1, with_pops);
@@ -3258,15 +3230,15 @@ test "spill slots start above the env area" {
     // The frame is exactly the env area plus the spills, with nothing over-reserved
     // and — more to the point — nothing under-reserved. `verify` already rejects a
     // slot past the frame, so this pins the other direction.
-    try std.testing.expectEqual(top, insns[0].frame_setup.slots);
+    try std.testing.expectEqual(top, insns[0].pushframe.slots);
 
-    // The env area is still addressed the other way, through `get_ep` and an
+    // The env area is still addressed the other way, through `ldrep` and an
     // offset, and those offsets are *not* biased: they index the env from its own
     // base. One layout, two addressings, and the bias belongs to exactly one.
     for (insns) |insn| {
         switch (insn) {
-            .getlocal => |x| try std.testing.expect(x.offset < cfg.env_size),
-            .setlocal => |x| try std.testing.expect(x.offset < cfg.env_size),
+            .ldrlocal => |x| try std.testing.expect(x.offset < cfg.env_size),
+            .strlocal => |x| try std.testing.expect(x.offset < cfg.env_size),
             else => {},
         }
     }
@@ -3302,7 +3274,7 @@ test "a spilled call argument is reloaded straight into its argument register" {
 
     // Walk back over the run that stages the operands. Every one of them arrives in
     // the argument register it is wanted in, whether it came from a register (`mov`)
-    // or from a slot (`load`) — no scratch in between. That is what keeps a call
+    // or from a slot (`ldrslot`) — no scratch in between. That is what keeps a call
     // site's operand count independent of `reload_regs.len`: this call has more spilled
     // operands (all but one of `max_args`) than there are reload registers.
     var staged: usize = 0;
@@ -3311,7 +3283,7 @@ test "a spilled call argument is reloaded straight into its argument register" {
     while (i > 0) {
         i -= 1;
         const dst = switch (insns[i]) {
-            .load => |x| blk: {
+            .ldrslot => |x| blk: {
                 loads += 1;
                 break :blk x.dst;
             },
@@ -3370,9 +3342,9 @@ test "Site hands out one scratch per distinct spilled operand and runs out loudl
 
     // Three loads, each from its interval's slot biased past the env area.
     try std.testing.expectEqualSlices(LirInsn, &.{
-        .{ .load = .{ .dst = reload_a, .slot = 10 } },
-        .{ .load = .{ .dst = reload_b, .slot = 11 } },
-        .{ .load = .{ .dst = reload_c, .slot = 12 } },
+        .{ .ldrslot = .{ .dst = reload_a, .slot = 10 } },
+        .{ .ldrslot = .{ .dst = reload_b, .slot = 11 } },
+        .{ .ldrslot = .{ .dst = reload_c, .slot = 12 } },
     }, out.insns.items);
 }
 
@@ -3413,12 +3385,12 @@ test "a parallel copy that swaps a register with a slot goes through the spare" 
     var found = false;
     for (insns, 0..) |insn, i| {
         const store = switch (insn) {
-            .store => |x| x,
+            .strslot => |x| x,
             else => continue,
         };
         for (insns[0..i]) |earlier| {
             const load = switch (earlier) {
-                .load => |x| x,
+                .ldrslot => |x| x,
                 else => continue,
             };
             if (load.slot != store.slot) continue;
@@ -3516,8 +3488,8 @@ test "a value a landing pad reads is spilled even with registers to spare" {
     var stored_before: usize = 0;
     var loaded_in_pad: usize = 0;
     for (uses) |u| {
-        if (u.kind == .store and u.at < handler_pc) stored_before += 1;
-        if (u.kind == .load and u.at >= handler_pc) loaded_in_pad += 1;
+        if (u.kind == .strslot and u.at < handler_pc) stored_before += 1;
+        if (u.kind == .ldrslot and u.at >= handler_pc) loaded_in_pad += 1;
     }
     try std.testing.expect(stored_before > 0);
     try std.testing.expect(loaded_in_pad > 0);
@@ -3572,10 +3544,10 @@ test "the checker covers overflow arguments, blocks and handler edges" {
         var reloaded = false;
         for (seen.items) |insn| {
             switch (insn) {
-                .push_arg => pushed = true,
-                .drop_args => dropped = true,
-                .invoke_block => blocks = true,
-                .load, .load_incoming => reloaded = true,
+                .pusharg => pushed = true,
+                .dropargs => dropped = true,
+                .invokeblock => blocks = true,
+                .ldrslot, .ldrarg => reloaded = true,
                 else => {},
             }
         }
@@ -3670,7 +3642,7 @@ test "a spill and its reload inherit the origin of the instruction they serve" {
     var spills: usize = 0;
     for (compiled.insns, compiled.origins, 0..) |insn, id, i| {
         switch (insn) {
-            .store, .load => spills += 1,
+            .strslot, .ldrslot => spills += 1,
             else => continue,
         }
         var matched = false;
@@ -3694,7 +3666,7 @@ test "a spill and its reload inherit the origin of the instruction they serve" {
 
 fn isSpill(insn: LirInsn) bool {
     return switch (insn) {
-        .store, .load, .mov => true,
+        .strslot, .ldrslot, .mov => true,
         else => false,
     };
 }
@@ -3739,13 +3711,13 @@ fn expectCheck(
 
 test "the checker follows a value through a move and through a slot" {
     const insns = [_]LirInsn{
-        .{ .load_const = .{ .dst = 1, .val = .qnil } },
+        .{ .ldrimm = .{ .dst = 1, .val = .qnil } },
         .{ .mov = .{ .dst = 3, .src = 1 } },
-        .{ .store = .{ .slot = 0, .src = 3 } },
+        .{ .strslot = .{ .slot = 0, .src = 3 } },
         // Whatever was in the registers is gone; the slot is the only copy left.
-        .{ .load_const = .{ .dst = 1, .val = .qtrue } },
-        .{ .load_const = .{ .dst = 3, .val = .qtrue } },
-        .{ .load = .{ .dst = 2, .slot = 0 } },
+        .{ .ldrimm = .{ .dst = 1, .val = .qtrue } },
+        .{ .ldrimm = .{ .dst = 3, .val = .qtrue } },
+        .{ .ldrslot = .{ .dst = 2, .slot = 0 } },
         .{ .leave = .{ .src = 2 } },
     };
     const symbols = [_]SymbolicIr{
@@ -3762,8 +3734,8 @@ test "the checker follows a value through a move and through a slot" {
 
 test "the checker rejects a read of a register holding the wrong value" {
     const insns = [_]LirInsn{
-        .{ .load_const = .{ .dst = 1, .val = .qnil } },
-        .{ .load_const = .{ .dst = 2, .val = .qtrue } },
+        .{ .ldrimm = .{ .dst = 1, .val = .qnil } },
+        .{ .ldrimm = .{ .dst = 2, .val = .qtrue } },
         // The move the allocator should have made, from the wrong source.
         .{ .mov = .{ .dst = 3, .src = 2 } },
         .{ .leave = .{ .src = 3 } },
@@ -3779,7 +3751,7 @@ test "the checker rejects a read of a register holding the wrong value" {
 
 test "the checker rejects a read of a register nothing wrote" {
     const insns = [_]LirInsn{
-        .{ .load_const = .{ .dst = 1, .val = .qnil } },
+        .{ .ldrimm = .{ .dst = 1, .val = .qnil } },
         .{ .leave = .{ .src = 3 } },
     };
     const symbols = [_]SymbolicIr{
@@ -3791,11 +3763,11 @@ test "the checker rejects a read of a register nothing wrote" {
 
 test "the checker rejects a read of a register two paths disagree about" {
     const insns = [_]LirInsn{
-        .{ .load_const = .{ .dst = 0, .val = .qtrue } },
+        .{ .ldrimm = .{ .dst = 0, .val = .qtrue } },
         .{ .brif = .{ .cond = 0, .truthy = 2, .falsy = 4 } },
-        .{ .load_const = .{ .dst = 1, .val = .qnil } },
+        .{ .ldrimm = .{ .dst = 1, .val = .qnil } },
         .{ .jump = .{ .target = 6 } },
-        .{ .load_const = .{ .dst = 1, .val = .qtrue } },
+        .{ .ldrimm = .{ .dst = 1, .val = .qtrue } },
         .{ .jump = .{ .target = 6 } },
         .{ .leave = .{ .src = 1 } },
     };
@@ -3813,7 +3785,7 @@ test "the checker rejects a read of a register two paths disagree about" {
 
 test "the checker rejects a survivor a call site forgot to save" {
     const saved = [_]LirInsn{
-        .{ .load_const = .{ .dst = 5, .val = .qnil } },
+        .{ .ldrimm = .{ .dst = 5, .val = .qnil } },
         .{ .push2 = .{ .a = 5, .b = 5 } },
         .{ .call = .{ .name = "f", .argc = 1 } },
         .{ .pop2 = .{ .a = 5, .b = 5 } },
@@ -3831,7 +3803,7 @@ test "the checker rejects a survivor a call site forgot to save" {
     // The same call site with the run dropped: the call destroys the whole
     // register file, so `r5` no longer holds what the `leave` reads.
     const lost = [_]LirInsn{
-        .{ .load_const = .{ .dst = 5, .val = .qnil } },
+        .{ .ldrimm = .{ .dst = 5, .val = .qnil } },
         .{ .call = .{ .name = "f", .argc = 1 } },
         .{ .leave = .{ .src = 5 } },
     };
@@ -3845,7 +3817,7 @@ test "the checker rejects a survivor a call site forgot to save" {
 
 test "the checker rejects a survivor run that outlives its block" {
     const insns = [_]LirInsn{
-        .{ .load_const = .{ .dst = 5, .val = .qnil } },
+        .{ .ldrimm = .{ .dst = 5, .val = .qnil } },
         .{ .push2 = .{ .a = 5, .b = 5 } },
         .{ .jump = .{ .target = 3 } },
         .{ .leave = .{ .src = 5 } },
