@@ -80,9 +80,8 @@ const ArrayBuffer = @import("../../array.zig").ArrayBuffer;
 const RISeq = @import("../../iseq.zig").RISeq;
 const CatchEntry = @import("../../iseq.zig").CatchEntry;
 const CallInfo = @import("../../iseq.zig").CallInfo;
-const OriginEntry = @import("../../iseq.zig").OriginEntry;
-const OriginSite = @import("../../iseq.zig").OriginSite;
 const Origins = @import("../../iseq.zig").Origins;
+const line_program = @import("../../line_program.zig");
 const source = @import("../../source.zig");
 const RMethod = @import("../../method.zig").RMethod;
 const RCRef = @import("../../method.zig").RCRef;
@@ -1714,8 +1713,8 @@ pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, reg
     var origins: OriginBuilder = .{ .mem = mem, .rt = rt, .table = func.origins };
     defer origins.deinit();
 
-    for (insns, compiled.origins, 0..) |insn, origin, pc| {
-        if (insn.canRaise()) try origins.record(@intCast(pc), origin);
+    for (compiled.origins, 0..) |origin, pc| {
+        try origins.record(@intCast(pc), origin);
     }
 
     var pools: Pools = .{ .mem = mem, .rt = rt, .children = func.children };
@@ -1773,59 +1772,57 @@ pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, reg
     );
 }
 
-/// Builds the two origin regions an `RISeq`: one row per faulting pc, and
-/// the distinct positions those rows point at.
+/// Builds an `RISeq`'s line program: one row per pc whose source position differs from
+/// the pc before it, which is what makes the program cover every pc while costing
+/// roughly a byte per *expression* rather than per instruction.
 ///
 /// The positions are resolved to `path:line:column` here, while the source text is
-/// still alive.
+/// still alive. A pc whose origin is `.none` gets no row and so inherits the position
+/// of the last pc that had one; there is nothing better to say about it, and the
+/// instruction it belongs to came from somewhere.
 const OriginBuilder = struct {
     mem: std.mem.Allocator,
     rt: *Runtime,
     table: ?*const source.OriginTable,
 
-    entries: std.ArrayList(OriginEntry) = .empty,
-    sites: std.ArrayList(OriginSite) = .empty,
-    interned: std.AutoHashMapUnmanaged(source.OriginId, u16) = .empty,
+    program: line_program.Encoder = .{},
+    /// The file the rows so far are lines in, or null before the first row.
+    path: ?SymbolId = null,
+    /// The position the last row carried, so an unchanged one costs nothing.
+    last: ?source.LineColumn = null,
 
     pub fn deinit(self: *OriginBuilder) void {
-        self.entries.deinit(self.mem);
-        self.sites.deinit(self.mem);
-        self.interned.deinit(self.mem);
+        self.program.deinit(self.mem);
     }
 
-    /// Record that `pc` came from `origin`.
-    ///
-    /// Only pcs that can raise are offered here (see `LirInsn.canRaise`) — the rest
-    /// can never be the pc a backtrace resolves.
-    pub fn record(self: *OriginBuilder, pc: u16, origin: source.OriginId) !void {
-        const entry = try self.intern(origin) orelse return;
-        try self.sites.append(self.mem, .{ .pc = pc, .entry = entry });
+    /// Record that `pc` came from `origin`. Pcs must arrive in order.
+    pub fn record(self: *OriginBuilder, pc: u32, origin: source.OriginId) !void {
+        const table = self.table orelse return;
+        const loc = table.locate(origin) orelse return;
+
+        const path = try self.rt.intern(loc.path);
+        if (self.path) |already| {
+            // One file per sequence is what lets the path live on the `RISeq` instead of
+            // in every row.
+            if (already != path) return error.OriginPathMismatch;
+        } else self.path = path;
+
+        if (self.last) |prev| {
+            if (prev.line == loc.pos.line and prev.column == loc.pos.column) return;
+        }
+        self.last = loc.pos;
+        try self.program.row(self.mem, .{
+            .pc = pc,
+            .line = loc.pos.line,
+            .column = loc.pos.column,
+        });
     }
 
     pub fn regions(self: *const OriginBuilder) Origins {
-        return .{ .entries = self.entries.items, .sites = self.sites.items };
-    }
-
-    fn intern(self: *OriginBuilder, origin: source.OriginId) !?u16 {
-        const table = self.table orelse return null;
-        if (self.interned.get(origin)) |i| return i;
-        const loc = table.locate(origin) orelse return null;
-
-        if (self.entries.items.len == std.math.maxInt(u16)) return error.TooManyOrigins;
-        // Published to `interned` before the recursion below, so a caller chain that
-        // ever loops back on itself terminates instead of spinning.
-        const index: u16 = @intCast(self.entries.items.len);
-        try self.interned.put(self.mem, origin, index);
-        try self.entries.append(self.mem, .{
-            .path = try self.rt.intern(loc.path),
-            .line = loc.pos.line,
-            .column = @intCast(@min(loc.pos.column, OriginEntry.max_column)),
-        });
-
-        if (try self.intern(loc.origin.caller)) |caller| {
-            self.entries.items[index].caller = caller;
-        }
-        return index;
+        return .{
+            .path = self.path orelse @fromBackingInt(0),
+            .program = self.program.bytes.items,
+        };
     }
 };
 
@@ -2066,14 +2063,21 @@ fn dumpISeq(
 fn readPositions(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq) ![]const ?lir.Position {
     const out = try mem.alloc(?lir.Position, iseq.insn_len);
     @memset(out, null);
-    const entries = iseq.originEntries();
-    for (iseq.originSites()) |site| {
-        const entry = entries[site.entry];
-        out[site.pc] = .{
-            .path = rt.symbols.nameOf(entry.path),
-            .line = entry.line,
-            .column = entry.column,
-        };
+    if (iseq.origin_len == 0) return out;
+
+    // Filled forward from each row to the next, because that is what a row means: the
+    // dump shows the position of every pc, not only of the pcs that got a row.
+    const path = rt.symbols.nameOf(iseq.origin_path);
+    var it: line_program.Iterator = .{ .program = iseq.originProgram() };
+    var row = it.next();
+    while (row) |r| {
+        const next = it.next();
+        const end = if (next) |n| @min(@as(usize, n.pc), out.len) else out.len;
+        var pc: usize = @min(@as(usize, r.pc), out.len);
+        while (pc < end) : (pc += 1) {
+            out[pc] = .{ .path = path, .line = r.line, .column = r.column };
+        }
+        row = next;
     }
     return out;
 }
@@ -2606,16 +2610,16 @@ test "an encoded sequence reports the line of each call it contains" {
             .call => {},
             else => continue,
         }
-        const entry = iseq.ptr().originAt(pc).?;
-        try lines.append(mem, entry.line);
-        try testing.expectEqualStrings("(test)", vm.rt.symbols.nameOf(entry.path));
+        const pos = iseq.ptr().positionAt(pc).?;
+        try lines.append(mem, pos.line);
+        try testing.expectEqualStrings("(test)", vm.rt.symbols.nameOf(pos.path));
     }
 
     // `x + 2` on line 2, `puts y` on line 3, in that order.
     try testing.expectEqualSlices(u32, &.{ 2, 3 }, lines.items);
 }
 
-test "an encoded sequence records a position for its raising pcs and no others" {
+test "an encoded sequence has a position for every one of its pcs" {
     const mem = testing.allocator;
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
@@ -2631,44 +2635,34 @@ test "an encoded sequence records a position for its raising pcs and no others" 
     );
     defer cfg.deinit();
 
-    const compiled = try lir.compile(mem, cfg);
-    defer compiled.deinit(mem);
-
     const scope = vm.rt.heap.scope();
     defer scope.release();
     const iseq = scope.hold(RISeq, try encode(mem, vm.rt, cfg));
 
-    // One row per raising pc, and the rows name those pcs exactly. This is the claim
-    // that keeps the table sparse: it is `canRaise` and nothing else.
-    var raising: std.ArrayList(u16) = .empty;
-    defer raising.deinit(mem);
-    for (compiled.insns, 0..) |insn, pc| {
-        if (insn.canRaise()) try raising.append(mem, @intCast(pc));
-    }
-    const sites = iseq.ptr().originSites();
-    try testing.expectEqual(raising.items.len, sites.len);
-    for (raising.items, sites) |pc, site| try testing.expectEqual(pc, site.pc);
-
-    // Sparse enough to be worth the indirection: this is a small function and the
-    // rows are already a fraction of the words.
-    try testing.expect(sites.len * 3 < iseq.ptr().insn_len);
-
-    // Ascending, which is what the binary search in `originAt` assumes.
-    for (sites[1..], sites[0 .. sites.len - 1]) |next, prev| {
-        try testing.expect(next.pc > prev.pc);
+    // Total coverage is the whole point of the line program: there is no pc a
+    // backtrace can land on that the sequence cannot answer for, including the ones
+    // that only move registers around.
+    for (0..iseq.ptr().insn_len) |pc| {
+        const pos = iseq.ptr().positionAt(pc) orelse {
+            std.debug.print("no position for pc {d}\n", .{pc});
+            return error.MissingPosition;
+        };
+        // The fixture is seven lines and every line of it compiles to something.
+        try testing.expect(pos.line >= 1 and pos.line <= 7);
     }
 
-    // And every row points at a position that exists.
-    for (sites) |site| try testing.expect(site.entry < iseq.ptr().origin_len);
+    // And it is cheaper than the words it describes, which is the reason for the
+    // deltas: a fixed-size row per position would be several times this.
+    try testing.expect(iseq.ptr().origin_len < iseq.ptr().insn_len * @sizeOf(u64));
 }
 
-test "one position reached from two pcs is stored once" {
+test "consecutive pcs from one expression cost one row" {
     const mem = testing.allocator;
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
 
-    // `a[0] = 1` lowers to an `aset` and the `new_array`/`get_constant` traffic
-    // around it, so more than one faulting pc comes from the same expression.
+    // `a[0] = 3` lowers to an `aset` and the register traffic around it, so several
+    // consecutive pcs come from the same expression.
     const cfg = try function_mod.compileScope(mem,
         \\ a = [1, 2]
         \\ a[0] = 3
@@ -2679,16 +2673,26 @@ test "one position reached from two pcs is stored once" {
     defer scope.release();
     const iseq = scope.hold(RISeq, try encode(mem, vm.rt, cfg));
 
-    // The whole reason the positions are a separate table: fewer of them than rows.
-    try testing.expect(iseq.ptr().origin_len < iseq.ptr().site_len);
-
-    // No duplicate positions survived the interning.
-    const entries = iseq.ptr().originEntries();
-    for (entries, 0..) |a, i| {
-        for (entries[i + 1 ..]) |b| {
-            try testing.expect(a.line != b.line or a.column != b.column or a.path != b.path);
+    var rows: usize = 0;
+    var it: line_program.Iterator = .{ .program = iseq.ptr().originProgram() };
+    var prev: ?line_program.Row = null;
+    while (it.next()) |row| {
+        rows += 1;
+        if (prev) |p| {
+            // Ascending, and never two rows for one pc: a row is a change, and the
+            // pcs are offered to the builder in order.
+            try testing.expect(row.pc > p.pc);
+            // Never two rows carrying the same position either — that is the repeat
+            // the builder exists to drop.
+            try testing.expect(row.line != p.line or row.column != p.column);
         }
+        prev = row;
     }
+
+    // Fewer rows than pcs, and the first one is at pc 0 so nothing is unattributed.
+    try testing.expect(rows > 0);
+    try testing.expect(rows < iseq.ptr().insn_len);
+    try testing.expectEqual(@as(?u32, 0), if (line_program.lookup(iseq.ptr().originProgram(), 0)) |r| r.pc else null);
 }
 
 /// Compile, encode and run `src`, and return what its `leave` carried.

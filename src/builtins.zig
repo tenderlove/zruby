@@ -394,6 +394,8 @@ test "a symbol shares the pool with the method and constant names around it" {
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
 
+    _ = try vm.evalString(mem, "nil");
+
     // `String` was interned during bootstrap, so the literal has to find that id
     // rather than mint a second one — otherwise a later `send`-style lookup would
     // miss on a symbol that prints identically to the name it is meant to match.

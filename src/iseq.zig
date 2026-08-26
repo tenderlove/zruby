@@ -6,6 +6,8 @@ const ArrayBuffer = @import("array.zig").ArrayBuffer;
 const Gc = @import("gc.zig").Gc;
 const Heap = @import("heap.zig").Heap;
 
+const line_program = @import("line_program.zig");
+
 const symbol = @import("symbol.zig");
 const SymbolId = symbol.SymbolId;
 
@@ -20,26 +22,20 @@ pub const CatchEntry = packed struct(u64) {
     _pad: u16 = 0,
 };
 
-pub const OriginEntry = extern struct {
+/// Where the pcs of a sequence came from: a `line_program` covering the whole
+/// instruction stream, and the file its rows are lines in.
+pub const Origins = struct {
+    /// Meaningless when `program` is empty; `positionAt` checks that before reading it.
+    path: SymbolId = @fromBackingInt(0),
+    program: []const u8 = &.{},
+};
+
+/// A resolved source position, which is what a backtrace line and an ISeq dump both
+/// want. The column is 0-based bytes and the line is 1-based, matching Prism.
+pub const Position = struct {
     path: SymbolId,
     line: u32,
-    column: u16,
-    caller: u16 = no_caller,
-
-    pub const no_caller = std.math.maxInt(u16);
-    pub const max_column = std.math.maxInt(u16);
-};
-
-pub const OriginSite = packed struct(u32) {
-    pc: u16,
-    entry: u16,
-};
-
-pub const Origins = struct {
-    /// Distinct positions, indexed by `OriginSite.entry` and by `OriginEntry.caller`.
-    entries: []const OriginEntry = &.{},
-    /// Ascending by `pc`, which is what makes the lookup a binary search.
-    sites: []const OriginSite = &.{},
+    column: u32,
 };
 
 /// Static, immutable metadata for one call site
@@ -79,10 +75,10 @@ pub const RISeq = struct {
     children: Value = Value.absent,
     call_infos: Value = Value.absent,
     name: SymbolId,
+    origin_path: SymbolId,
     sym_len: u32,
     catch_len: u32,
     origin_len: u32,
-    site_len: u32,
     insn_len: usize,
 
     pub fn init(
@@ -108,8 +104,7 @@ pub const RISeq = struct {
             words.len,
             catches.len,
             symbols.len,
-            origins.entries.len,
-            origins.sites.len,
+            origins.program.len,
         ));
         const obj: *RISeq = @ptrCast(cell.ptr);
         // The four reference slots default to `absent`, so the cell is traceable
@@ -117,17 +112,16 @@ pub const RISeq = struct {
         obj.* = .{
             .header = .{ .bits = .{ .layout = .iseq } },
             .name = name,
+            .origin_path = origins.path,
             .sym_len = @intCast(symbols.len),
             .catch_len = @intCast(catches.len),
-            .origin_len = @intCast(origins.entries.len),
-            .site_len = @intCast(origins.sites.len),
+            .origin_len = @intCast(origins.program.len),
             .insn_len = words.len,
         };
         @memcpy(obj.insns(), words);
         @memcpy(obj.catchTable(), catches);
         @memcpy(obj.symbolIds(), symbols);
-        @memcpy(obj.originEntries(), origins.entries);
-        @memcpy(obj.originSites(), origins.sites);
+        @memcpy(obj.originProgram(), origins.program);
         mem.writeRef(Value.fromHeapPtr(obj), &obj.consts, k.get());
         mem.writeRef(Value.fromHeapPtr(obj), &obj.literals, l.get());
         mem.writeRef(Value.fromHeapPtr(obj), &obj.children, c.get());
@@ -135,15 +129,14 @@ pub const RISeq = struct {
         return Value.fromHeapPtr(obj);
     }
 
-    /// Total cell size for the five inline regions, aligned for the next object.
-    /// The two word-wide regions come first so the 4-byte tables after them cannot
-    /// leave one misaligned.
+    /// Total cell size for the four inline regions, aligned for the next object.
+    /// Widest first: the word-wide regions, then the 4-byte table, then the line
+    /// program, which is bytes and so can align nothing after it.
     pub fn cellSize(
         insn_len: usize,
         catch_len: usize,
         sym_len: usize,
         origin_len: usize,
-        site_len: usize,
     ) usize {
         return std.mem.alignForward(
             usize,
@@ -151,8 +144,7 @@ pub const RISeq = struct {
                 insn_len * @sizeOf(u64) +
                 catch_len * @sizeOf(CatchEntry) +
                 sym_len * @sizeOf(SymbolId) +
-                origin_len * @sizeOf(OriginEntry) +
-                site_len * @sizeOf(OriginSite),
+                origin_len,
             @alignOf(RISeq),
         );
     }
@@ -188,40 +180,20 @@ pub const RISeq = struct {
         return items[0..self.sym_len];
     }
 
-    pub fn originEntries(self: *RISeq) []OriginEntry {
+    pub fn originProgram(self: *RISeq) []u8 {
         const bytes: [*]u8 = @ptrCast(self);
         const off = @sizeOf(RISeq) +
             self.insn_len * @sizeOf(u64) +
             self.catch_len * @sizeOf(CatchEntry) +
             self.sym_len * @sizeOf(SymbolId);
-        const items: [*]OriginEntry = @ptrCast(@alignCast(bytes + off));
-        return items[0..self.origin_len];
+        return bytes[off..][0..self.origin_len];
     }
 
-    pub fn originSites(self: *RISeq) []OriginSite {
-        const bytes: [*]u8 = @ptrCast(self);
-        const off = @sizeOf(RISeq) +
-            self.insn_len * @sizeOf(u64) +
-            self.catch_len * @sizeOf(CatchEntry) +
-            self.sym_len * @sizeOf(SymbolId) +
-            self.origin_len * @sizeOf(OriginEntry);
-        const items: [*]OriginSite = @ptrCast(@alignCast(bytes + off));
-        return items[0..self.site_len];
-    }
-
-    pub fn originAt(self: *RISeq, pc: usize) ?OriginEntry {
-        const sites = self.originSites();
-        if (sites.len == 0) return null;
-        // Row pcs are `u16` like the catch table's, so a pc past that range is past
-        // every row: clamping answers with the last one rather than with nothing.
-        const key: u16 = @intCast(@min(pc, std.math.maxInt(u16)));
-        const i = std.sort.upperBound(OriginSite, sites, key, orderSitePc);
-        if (i == 0) return null;
-        return self.originEntries()[sites[i - 1].entry];
-    }
-
-    fn orderSitePc(context: u16, item: OriginSite) std.math.Order {
-        return std.math.order(context, item.pc);
+    pub fn positionAt(self: *RISeq, pc: usize) ?Position {
+        if (self.origin_len == 0) return null;
+        const key: u32 = @intCast(@min(pc, std.math.maxInt(u32)));
+        const row = line_program.lookup(self.originProgram(), key) orelse return null;
+        return .{ .path = self.origin_path, .line = row.line, .column = row.column };
     }
 
     pub fn constSlice(self: *RISeq) []Value {
@@ -253,13 +225,13 @@ pub const RISeq = struct {
 
 const testing = std.testing;
 
-/// `originAt`'s line, which is the field every assertion about it wants.
+/// `positionAt`'s line, which is the field every assertion about it wants.
 fn lineAt(iseq: Value, pc: usize) ?u32 {
-    const entry = iseq.cast(RISeq).originAt(pc) orelse return null;
-    return entry.line;
+    const pos = iseq.cast(RISeq).positionAt(pc) orelse return null;
+    return pos.line;
 }
 
-test "an ISeq's five inline regions size independently" {
+test "an ISeq's four inline regions size independently" {
     var gc = Gc.init(testing.allocator);
     defer gc.deinit();
     var heap = Heap.init(&gc);
@@ -271,14 +243,11 @@ test "an ISeq's five inline regions size independently" {
         .{ .start_pc = 1, .end_pc = 2, .handler_pc = 3 },
         .{ .start_pc = 0, .end_pc = 4, .handler_pc = 5 },
     };
-    const entries = [_]OriginEntry{
-        .{ .path = @fromBackingInt(@intCast(7)), .line = 3, .column = 4 },
-        .{ .path = @fromBackingInt(@intCast(8)), .line = 9, .column = 0 },
-    };
-    const sites = [_]OriginSite{
-        .{ .pc = 1, .entry = 0 },
-        .{ .pc = 3, .entry = 1 },
-    };
+    // A row at pc 1 and another at pc 3, encoded the way `encode` would.
+    var program: line_program.Encoder = .{};
+    defer program.deinit(testing.allocator);
+    try program.row(testing.allocator, .{ .pc = 1, .line = 3, .column = 4 });
+    try program.row(testing.allocator, .{ .pc = 3, .line = 9, .column = 0 });
     const none = Value.absent;
 
     const small = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, none, syms[0..1], &.{}, none, .{});
@@ -286,8 +255,8 @@ test "an ISeq's five inline regions size independently" {
     const more_syms = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, none, syms[0..3], &.{}, none, .{});
     const with_rows = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, none, syms[0..1], rows[0..2], none, .{});
     const with_origins = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..4], none, none, none, syms[0..1], rows[0..2], none, .{
-        .entries = &entries,
-        .sites = &sites,
+        .path = @fromBackingInt(@intCast(7)),
+        .program = program.bytes.items,
     });
 
     // Every region has to be in `cellSize`, and each has to be multiplied by its own
@@ -297,8 +266,7 @@ test "an ISeq's five inline regions size independently" {
     try testing.expect(object.sizeOf(more_words) > object.sizeOf(small));
     try testing.expect(object.sizeOf(more_syms) > object.sizeOf(small));
     try testing.expect(object.sizeOf(with_rows) > object.sizeOf(small));
-    try testing.expect(object.sizeOf(with_origins) > object.sizeOf(with_rows));
-    try testing.expectEqual(RISeq.cellSize(1, 0, 1, 0, 0), object.sizeOf(small));
+    try testing.expectEqual(RISeq.cellSize(1, 0, 1, 0), object.sizeOf(small));
     try testing.expectEqual(object.sizeOf(small) + 3 * @sizeOf(u64), object.sizeOf(more_words));
 
     // And each region has to start after the one before it, not overlap it: reading the
@@ -309,10 +277,9 @@ test "an ISeq's five inline regions size independently" {
     try testing.expectEqualSlices(SymbolId, syms[0..3], more_syms.cast(RISeq).symbolIds());
     try testing.expectEqualSlices(CatchEntry, rows[0..2], with_rows.cast(RISeq).catchTable());
     try testing.expectEqualSlices(SymbolId, syms[0..1], with_rows.cast(RISeq).symbolIds());
-    // The origin regions come after all three of those, so reading both back is what
-    // catches an offset that forgot one of the tables in front of it.
-    try testing.expectEqualSlices(OriginEntry, &entries, with_origins.cast(RISeq).originEntries());
-    try testing.expectEqualSlices(OriginSite, &sites, with_origins.cast(RISeq).originSites());
+    // The program comes after all three of those, so reading it back is what catches an
+    // offset that forgot one of the tables in front of it.
+    try testing.expectEqualSlices(u8, program.bytes.items, with_origins.cast(RISeq).originProgram());
 
     // Innermost first, so the narrower row wins on a pc both cover.
     try testing.expectEqual(@as(?usize, 3), with_rows.cast(RISeq).handlerFor(1));
@@ -321,21 +288,20 @@ test "an ISeq's five inline regions size independently" {
     try testing.expectEqual(@as(?usize, null), with_rows.cast(RISeq).handlerFor(4));
     try testing.expectEqual(@as(?usize, null), small.cast(RISeq).handlerFor(0));
 
-    // A pc with its own row answers with it; a pc between two rows answers with the
-    // one before it, because only faulting pcs get a row and the expression they
-    // belong to is the last one entered.
+    // A pc with its own row answers with it; a pc between two rows answers with the one
+    // before it, because a row is where the position changed.
     try testing.expectEqual(@as(?u32, 3), lineAt(with_origins, 1));
     try testing.expectEqual(@as(?u32, 3), lineAt(with_origins, 2));
     try testing.expectEqual(@as(?u32, 9), lineAt(with_origins, 3));
-    // Past every row, and past the `u16` a row's pc is stored in.
+    // Past every row, and past the `u32` a row's pc is stored in.
     try testing.expectEqual(@as(?u32, 9), lineAt(with_origins, 4));
-    try testing.expectEqual(@as(?u32, 9), lineAt(with_origins, 1 << 20));
-    // Before the first row, and in a sequence that carries no rows at all.
+    try testing.expectEqual(@as(?u32, 9), lineAt(with_origins, 1 << 40));
+    // Before the first row, and in a sequence that carries no program at all.
     try testing.expectEqual(@as(?u32, null), lineAt(with_origins, 0));
     try testing.expectEqual(@as(?u32, null), lineAt(small, 0));
-    // The entry a row points at, not the row's own index.
-    try testing.expectEqual(@as(u32, 0), with_origins.cast(RISeq).originAt(3).?.column);
-    try testing.expectEqual(OriginEntry.no_caller, with_origins.cast(RISeq).originAt(3).?.caller);
+    // The path is on the sequence, not in the row.
+    try testing.expectEqual(@as(SymbolId, @fromBackingInt(@intCast(7))), with_origins.cast(RISeq).positionAt(3).?.path);
+    try testing.expectEqual(@as(u32, 0), with_origins.cast(RISeq).positionAt(3).?.column);
 
     // Empty pools cost no cell at all, which is why they are `absent` rather than
     // zero-capacity buffers.
