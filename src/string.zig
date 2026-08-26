@@ -91,6 +91,14 @@ pub const RString = struct {
     }
 
     pub fn init(mem: *Heap, bytes: []const u8, class: Value) !Value {
+        return initWith(mem, bytes, class, false);
+    }
+
+    pub fn initFrozen(mem: *Heap, bytes: []const u8, class: Value) !Value {
+        return initWith(mem, bytes, class, true);
+    }
+
+    fn initWith(mem: *Heap, bytes: []const u8, class: Value, frozen: bool) !Value {
         const scope = mem.scope();
         defer scope.release();
         const cls = scope.holdRef(class);
@@ -103,6 +111,7 @@ pub const RString = struct {
             .len = bytes.len,
             .capa = bytes.len,
         };
+        obj.header.bits.shape.frozen = frozen;
         const dst: [*]u8 = @ptrFromInt(@intFromPtr(obj) + @sizeOf(RString));
         @memcpy(dst[0..bytes.len], bytes);
         return Value.fromHeapPtr(obj);
@@ -214,4 +223,23 @@ test "string chars are inline: cell size grows with length" {
     const s = short.cast(RString);
     const at_offset: [*]const u8 = @ptrFromInt(@intFromPtr(s) + @sizeOf(RString));
     try testing.expectEqualStrings("hi", at_offset[0..s.len]);
+}
+
+test "a frozen literal is frozen from birth, and a copy of one is not" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    // `initFrozen` is what the ISeq's constant pool builds its string literals with,
+    // and `ldrimm` hands that object itself to every execution — so the bit has to be
+    // set by the constructor rather than by a `freeze()` afterwards, which would leave
+    // a window where a mutable literal is reachable.
+    const literal = try RString.initFrozen(&heap, "lit", Value.absent);
+    try testing.expect(literal.isFrozen());
+    try testing.expect(!(try RString.init(&heap, "lit", Value.absent)).isFrozen());
+
+    // Which is the whole point of `dupstr`: the copy a non-frozen file gets is
+    // writable even though the pool's original is not.
+    try testing.expect(!(try RString.initFrom(&heap, literal, Value.absent)).isFrozen());
 }

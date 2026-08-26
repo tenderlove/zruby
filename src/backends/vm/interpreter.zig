@@ -321,6 +321,12 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
+            .isstring => {
+                const x: Mov = @bitCast(v.words[pc]);
+                regs[x.dst] = Value.fromBool(regs[x.src].isString());
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
             .fixaddi => {
                 const x: FixnumAddImm = @bitCast(v.words[pc]);
                 const src = regs[x.src];
@@ -383,10 +389,11 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .newstr => {
-                const x: Str = @bitCast(v.words[pc]);
+            .dupstr => {
+                const x: Mov = @bitCast(v.words[pc]);
+                std.debug.assert(regs[x.src].isString());
                 self.sp = sp;
-                regs[x.dst] = try self.rt.dupString(v.lits[x.lit]);
+                regs[x.dst] = try self.rt.dupString(regs[x.src]);
                 v.reload();
                 pc += 1;
                 continue :vm v.opAt(pc);
@@ -1088,7 +1095,6 @@ const Views = struct {
 
     words: []const u64,
     consts: []Value,
-    lits: []Value,
     syms: []const SymbolId,
     call_infos: []const Value,
     /// The sequences this one defines methods from, in `func.children` order.
@@ -1108,7 +1114,6 @@ const Views = struct {
         const iseq = method_mod.codeIseq(v.method.*).cast(RISeq);
         v.words = iseq.insns();
         v.consts = iseq.constSlice();
-        v.lits = iseq.literalSlice();
         v.syms = iseq.symbolIds();
         v.call_infos = iseq.callInfoSlice();
         v.children = iseq.childSlice();
@@ -1174,8 +1179,6 @@ pub const Store = packed struct(u64) { op: Op, src: u8, slot: u16, _pad: u32 = 0
 pub const CrefLoad = packed struct(u64) { op: Op, dst: u8, _pad: u48 = 0 };
 pub const BlockLoad = packed struct(u64) { op: Op, dst: u8, _pad: u48 = 0 };
 pub const Const = packed struct(u64) { op: Op, dst: u8, k: u16, _pad: u32 = 0 };
-/// `lit` indexes the ISeq's literal pool — an `RString` to copy, not bytes to intern.
-pub const Str = packed struct(u64) { op: Op, dst: u8, lit: u16, _pad: u32 = 0 };
 /// Three registers: `str` is the `to_s` result being checked, `recv` the object it
 /// came from, needed only for the fallback.
 pub const AnyToString = packed struct(u64) { op: Op, dst: u8, recv: u8, str: u8, _pad: u32 = 0 };
@@ -1230,7 +1233,7 @@ pub const Encoded = union(Op) {
     ldrcref: CrefLoad,
     ldrblock: BlockLoad,
     ldrimm: Const,
-    newstr: Str,
+    dupstr: Mov,
     anytostring: AnyToString,
     concatstring: ConcatString,
     ldrsym: Sym,
@@ -1238,6 +1241,7 @@ pub const Encoded = union(Op) {
     strconst: SetConstant,
     ldrcbase: CbaseGet,
     tst: Mov,
+    isstring: Mov,
     fixaddi: FixnumAddImm,
     defmethod: Def,
     defsmethod: DefS,
@@ -1288,7 +1292,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .ldrcref => .{ .ldrcref = @bitCast(word) },
         .ldrblock => .{ .ldrblock = @bitCast(word) },
         .ldrimm => .{ .ldrimm = @bitCast(word) },
-        .newstr => .{ .newstr = @bitCast(word) },
+        .dupstr => .{ .dupstr = @bitCast(word) },
         .anytostring => .{ .anytostring = @bitCast(word) },
         .concatstring => .{ .concatstring = @bitCast(word) },
         .ldrsym => .{ .ldrsym = @bitCast(word) },
@@ -1296,6 +1300,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .strconst => .{ .strconst = @bitCast(word) },
         .ldrcbase => .{ .ldrcbase = @bitCast(word) },
         .tst => .{ .tst = @bitCast(word) },
+        .isstring => .{ .isstring = @bitCast(word) },
         .fixaddi => .{ .fixaddi = @bitCast(word) },
         .defmethod => .{ .defmethod = @bitCast(word) },
         .defsmethod => .{ .defsmethod = @bitCast(word) },
@@ -1351,8 +1356,9 @@ inline fn opOf(word: u64) Op {
 /// These stay **off-heap and reference-free**, and `encode`'s publish phase turns them
 /// into cells at the very end. That is deliberate: a `Value` sitting in one of these
 /// lists is a heap reference the collector cannot see, so it would not survive the next
-/// allocation. `literals` therefore holds borrowed bytes rather than `RString`s, and
-/// `constIndex` asserts that nothing hands it a heap object.
+/// allocation. `consts` therefore stores a *description* of each entry — an immediate,
+/// or the borrowed bytes of a string literal — and publishing is where the strings
+/// become cells.
 const Pools = struct {
     mem: std.mem.Allocator,
     /// Interns method names, and supplies the heap and string class at publish time.
@@ -1361,12 +1367,9 @@ const Pools = struct {
     /// `SymbolId` safe to store in an ISeq untraced. See `Runtime.intern`.
     rt: *Runtime,
     /// `ldrimm` operands. One pooled opcode rather than a specialized one per
-    /// Value shape: any width fits, and today's constants are all Fixnums or
-    /// `nil`/`true`/`false`, so specializing is a measurement to make once something
-    /// executes these.
-    consts: std.ArrayList(Value) = .empty,
-    /// `newstr` literals, as borrowed bytes.
-    literals: std.ArrayList([]const u8) = .empty,
+    /// Value shape: any width fits, and the constants are immediates plus string
+    /// literals, so specializing is a measurement to make once something executes these.
+    consts: std.ArrayList(lir.Immediate) = .empty,
     /// `call` and `defmethod` names, interned.
     symbols: std.ArrayList(SymbolId) = .empty,
     /// One packed `CallInfo` per distinct call site, addressed by a `call`'s `ci` field.
@@ -1377,7 +1380,6 @@ const Pools = struct {
 
     fn deinit(self: *Pools) void {
         self.consts.deinit(self.mem);
-        self.literals.deinit(self.mem);
         self.symbols.deinit(self.mem);
         self.call_infos.deinit(self.mem);
     }
@@ -1385,28 +1387,14 @@ const Pools = struct {
     /// Append-if-absent, linear. Dedup matters — the swap fixture loads `0` three
     /// times — and the tables are small enough that a hash map is more code and more
     /// allocation than the scan it replaces.
-    fn constIndex(self: *Pools, val: Value) !u16 {
-        // This pool is unrooted until publish, so a heap reference here would be
-        // invisible to the collector for the rest of encoding — and then dangle. Every
-        // `ldrimm` operand is an immediate today; the day a frozen string literal or
-        // a Symbol becomes one, the pool has to move to the publish phase like
-        // `literals` did. Fail here rather than hand `eval` a stale pointer.
-        std.debug.assert(!val.isHeapObject());
+    fn constIndex(self: *Pools, val: lir.Immediate) !u16 {
+        std.debug.assert(val == .str or !val.imm.isHeapObject());
         for (self.consts.items, 0..) |k, i| {
-            if (k == val) return @intCast(i);
+            if (k.eql(val)) return @intCast(i);
         }
         if (self.consts.items.len == std.math.maxInt(u16)) return error.TooManyConstants;
         try self.consts.append(self.mem, val);
         return @intCast(self.consts.items.len - 1);
-    }
-
-    fn literalIndex(self: *Pools, str: []const u8) !u16 {
-        for (self.literals.items, 0..) |s, i| {
-            if (std.mem.eql(u8, s, str)) return @intCast(i);
-        }
-        if (self.literals.items.len == std.math.maxInt(u16)) return error.TooManyStrings;
-        try self.literals.append(self.mem, str);
-        return @intCast(self.literals.items.len - 1);
     }
 
     /// Deduped by id, not by bytes: interning already collapsed the names, so two
@@ -1469,6 +1457,7 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
     return switch (insn) {
         .mov => |x| @bitCast(Mov{ .op = .mov, .dst = try p.reg(x.dst), .src = try p.reg(x.src) }),
         .tst => |x| @bitCast(Mov{ .op = .tst, .dst = try p.reg(x.dst), .src = try p.reg(x.src) }),
+        .isstring => |x| @bitCast(Mov{ .op = .isstring, .dst = try p.reg(x.dst), .src = try p.reg(x.src) }),
         .fixaddi => |x| @bitCast(FixnumAddImm{
             .op = .fixaddi,
             .dst = try p.reg(x.dst),
@@ -1496,11 +1485,7 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
             .lhs = try p.reg(x.lhs),
             .rhs = try p.reg(x.rhs),
         }),
-        .newstr => |x| @bitCast(Str{
-            .op = .newstr,
-            .dst = try p.reg(x.dst),
-            .lit = try p.literalIndex(x.val),
-        }),
+        .dupstr => |x| @bitCast(Mov{ .op = .dupstr, .dst = try p.reg(x.dst), .src = try p.reg(x.src) }),
         .ldrsym => |x| @bitCast(Sym{
             .op = .ldrsym,
             .dst = try p.reg(x.dst),
@@ -1735,29 +1720,25 @@ pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, reg
     // heap, so nothing in this loop needs rooting.
     for (insns) |insn| words.appendAssumeCapacity(try encodeInsn(&pools, insn));
 
-    // Immediates only, so this one can be filled from an off-heap list in one pass.
+    // A string literal becomes its `RString` only once there is a rooted buffer to put
+    // it in, so a fresh string is never left unrooted across the following allocation.
+    // Frozen, and one cell per distinct literal: `ldrimm` hands out the pool's own
+    // object, so nothing may mutate it.
     const consts_ref = scope.holdRef(if (pools.consts.items.len == 0)
         Value.absent
     else
         try ArrayBuffer.init(&rt.heap, pools.consts.items.len));
     for (pools.consts.items) |k| {
-        consts_ref.get().cast(ArrayBuffer).push(&rt.heap, k);
+        const val = switch (k) {
+            .imm => |v| v,
+            .str => |bytes| try rt.newFrozenString(bytes),
+        };
+        consts_ref.get().cast(ArrayBuffer).push(&rt.heap, val);
     }
 
-    // Each literal becomes an `RString` only once there is a rooted buffer to put it in,
-    // so a fresh string is never left unrooted across the following allocation.
-    const literals_ref = scope.holdRef(if (pools.literals.items.len == 0)
-        Value.absent
-    else
-        try ArrayBuffer.init(&rt.heap, pools.literals.items.len));
-    for (pools.literals.items) |bytes| {
-        const str = try rt.newString(bytes);
-        literals_ref.get().cast(ArrayBuffer).push(&rt.heap, str);
-    }
-
-    // Every entry packs into an immediate today, so this fills in one pass like `consts`;
-    // when a kwarg site needs a heap call-info object, its cell gets allocated here (into
-    // the rooted buffer) the way `literals` allocates its `RString`s.
+    // Every entry packs into an immediate today, so this fills in one pass; when a kwarg
+    // site needs a heap call-info object, its cell gets allocated here (into the rooted
+    // buffer) the way `consts` allocates its `RString`s.
     const call_infos_ref = scope.holdRef(if (pools.call_infos.items.len == 0)
         Value.absent
     else
@@ -1771,7 +1752,6 @@ pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, reg
         try rt.intern(func.getName()),
         words.items,
         consts_ref.get(),
-        literals_ref.get(),
         children_ref.get(),
         pools.symbols.items,
         compiled.catches,
@@ -1847,8 +1827,8 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
         .strslot => |x| .{ .strslot = .{ .slot = x.slot, .src = x.src } },
         .ldrcref => |x| .{ .ldrcref = .{ .dst = x.dst } },
         .ldrblock => |x| .{ .ldrblock = .{ .dst = x.dst } },
-        .ldrimm => |x| .{ .ldrimm = .{ .dst = x.dst, .val = try constAt(iseq, x.k) } },
-        .newstr => |x| .{ .newstr = .{ .dst = x.dst, .val = try literalAt(iseq, x.lit) } },
+        .ldrimm => |x| .{ .ldrimm = .{ .dst = x.dst, .val = try immediateAt(iseq, x.k) } },
+        .dupstr => |x| .{ .dupstr = .{ .dst = x.dst, .src = x.src } },
         .anytostring => |x| .{ .anytostring = .{ .dst = x.dst, .recv = x.recv, .str = x.str } },
         .concatstring => |x| .{ .concatstring = .{ .dst = x.dst, .lhs = x.lhs, .rhs = x.rhs } },
         .ldrsym => |x| .{ .ldrsym = .{ .dst = x.dst, .name = try symbolAt(rt, iseq, x.sym) } },
@@ -1863,6 +1843,7 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
             .src = x.src,
         } },
         .tst => |x| .{ .tst = .{ .dst = x.dst, .src = x.src } },
+        .isstring => |x| .{ .isstring = .{ .dst = x.dst, .src = x.src } },
         .fixaddi => |x| .{ .fixaddi = .{ .dst = x.dst, .src = x.src, .imm = x.imm } },
         .ldrcbase => |x| .{ .ldrcbase = .{ .dst = x.dst, .cref = x.cref } },
         .defmethod => |x| .{ .defmethod = .{
@@ -1967,12 +1948,14 @@ fn constAt(iseq: *RISeq, k: u16) !Value {
     return pool[k];
 }
 
-/// The literal's bytes, read out of the `RString` the pool holds. Borrowed, and only
-/// valid until the next allocation — fine for `dumpISeq`, which formats and discards.
-fn literalAt(iseq: *RISeq, i: u16) ![]const u8 {
-    const pool = iseq.literalSlice();
-    if (i >= pool.len) return error.StringIndexOutOfRange;
-    return pool[i].cast(RString).slice();
+/// The pool entry as `ldrimm`'s operand, so a decoded dump prints what the pre-encode
+/// one printed. A string literal's bytes are borrowed out of its `RString` and stay
+/// valid only until the next allocation — fine for `dumpISeq`, which formats and
+/// discards.
+fn immediateAt(iseq: *RISeq, k: u16) !lir.Immediate {
+    const val = try constAt(iseq, k);
+    if (val.isString()) return .{ .str = val.cast(RString).slice() };
+    return .{ .imm = val };
 }
 
 fn symbolAt(rt: *Runtime, iseq: *RISeq, i: u16) ![]const u8 {
@@ -2094,9 +2077,9 @@ const testing = std.testing;
 const fixtures = @import("test_fixtures.zig");
 
 /// Publish hand-written words as an `RISeq`, for the tests whose programs the compiler
-/// will not emit. Takes the pools the way a reader thinks of them — literals as bytes,
-/// names as strings — and builds the same two cells `encode` would: `RString`s for the
-/// first, `SymbolId`s for the second.
+/// will not emit. Takes the pools the way a reader thinks of them — constants as
+/// immediates or literal bytes, names as strings — and builds the same two cells
+/// `encode` would: frozen `RString`s for the first, `SymbolId`s for the second.
 ///
 /// The caller must root the result before its next allocation; passing it straight to
 /// `VM.eval` does that, since the control frame is the root.
@@ -2114,8 +2097,7 @@ fn handEncode(
     rt: *Runtime,
     name: []const u8,
     words: []const u64,
-    consts: []const Value,
-    literals: []const []const u8,
+    consts: []const lir.Immediate,
     names: []const []const u8,
     catches: []const CatchEntry,
     calls: []const CallSpec,
@@ -2127,15 +2109,12 @@ fn handEncode(
         Value.absent
     else
         try ArrayBuffer.init(&rt.heap, consts.len));
-    for (consts) |c| k.get().cast(ArrayBuffer).push(&rt.heap, c);
-
-    const l = scope.holdRef(if (literals.len == 0)
-        Value.absent
-    else
-        try ArrayBuffer.init(&rt.heap, literals.len));
-    for (literals) |bytes| {
-        const str = try rt.newString(bytes);
-        l.get().cast(ArrayBuffer).push(&rt.heap, str);
+    for (consts) |c| {
+        const val = switch (c) {
+            .imm => |v| v,
+            .str => |bytes| try rt.newFrozenString(bytes),
+        };
+        k.get().cast(ArrayBuffer).push(&rt.heap, val);
     }
 
     var ids: std.ArrayList(SymbolId) = .empty;
@@ -2160,7 +2139,6 @@ fn handEncode(
         try rt.intern(name),
         words,
         k.get(),
-        l.get(),
         Value.absent,
         ids.items,
         catches,
@@ -2193,6 +2171,10 @@ test "every opcode round-trips its own fields" {
             .want = .{ .tst = .{ .op = .tst, .dst = 2, .src = 7 } },
         },
         .{
+            .insn = .{ .isstring = .{ .dst = 2, .src = 7 } },
+            .want = .{ .isstring = .{ .op = .isstring, .dst = 2, .src = 7 } },
+        },
+        .{
             .insn = .{ .ldrslot = .{ .dst = 1, .slot = 300 } },
             .want = .{ .ldrslot = .{ .op = .ldrslot, .dst = 1, .slot = 300 } },
         },
@@ -2205,12 +2187,12 @@ test "every opcode round-trips its own fields" {
             .want = .{ .ldrcref = .{ .op = .ldrcref, .dst = 2 } },
         },
         .{
-            .insn = .{ .ldrimm = .{ .dst = 5, .val = .qtrue } },
+            .insn = .{ .ldrimm = .{ .dst = 5, .val = .{ .imm = .qtrue } } },
             .want = .{ .ldrimm = .{ .op = .ldrimm, .dst = 5, .k = 0 } },
         },
         .{
-            .insn = .{ .newstr = .{ .dst = 6, .val = "hi" } },
-            .want = .{ .newstr = .{ .op = .newstr, .dst = 6, .lit = 0 } },
+            .insn = .{ .dupstr = .{ .dst = 6, .src = 7 } },
+            .want = .{ .dupstr = .{ .op = .dupstr, .dst = 6, .src = 7 } },
         },
         .{
             // Distinct dst and size registers so a field copied from the wrong one shows.
@@ -2320,13 +2302,13 @@ test "the widest layout occupies the bits it claims to" {
     // `Op` is derived from `LirInsn`'s field order, so inserting an opcode above
     // `brif` shifts this literal — expected maintenance, not a regression.
     //
-    //   falsy 22 ─┐    truthy 11 ─┐   cond 3 ─┐  ┌─ op .brif = 29
-    const want: u64 = 0x0000_0016_000b_031d;
+    //   falsy 22 ─┐    truthy 11 ─┐   cond 3 ─┐  ┌─ op .brif = 30
+    const want: u64 = 0x0000_0016_000b_031e;
     const word = try encodeInsn(&pools, .{
         .brif = .{ .cond = 3, .truthy = 11, .falsy = 22 },
     });
     try testing.expectEqual(want, word);
-    try testing.expectEqual(29, @backingInt(Op.brif));
+    try testing.expectEqual(30, @backingInt(Op.brif));
 }
 
 test "defmethod encodes a child index and a pooled name" {
@@ -2497,9 +2479,9 @@ test "the pools dedup" {
     try testing.expectEqual(1, iseq.ptr().constSlice().len);
     try testing.expectEqual(Value.fromInt(0), iseq.ptr().constSlice()[0]);
 
-    // No `newstr` in this program, so the literal pool is not merely empty — it was
-    // never allocated. An ISeq that names no literals costs no cell for them.
-    try testing.expectEqual(Value.absent, iseq.ptr().literals);
+    // Nothing in this program names a child sequence, so that pool is not merely empty —
+    // it was never allocated. An ISeq that defines no methods costs no cell for them.
+    try testing.expectEqual(Value.absent, iseq.ptr().children);
 }
 
 test "the encoder rejects what it cannot narrow" {
@@ -3457,24 +3439,26 @@ test "a constant store survives the collection its own table growth can trigger"
     try testing.expectEqualStrings("a", bound.cast(RString).slice());
 }
 
-/// Two `newstr`s from the same literal, and nothing else:
+/// Two copies of one frozen literal, and nothing else:
 ///
 /// ```
 ///   0  pushframe slots=0
-///   1  newstr    r1, lit0
-///   2  newstr    r2, lit0
-///   3  popframe  slots=0
-///   4  leave     r1
+///   1  ldrimm    r3, k0
+///   2  dupstr    r1, r3
+///   3  dupstr    r2, r3
+///   4  popframe  slots=0
+///   5  leave     r1
 /// ```
 ///
 /// Hand-encoded because the compiler will not emit it: two reads of one literal with both
 /// results still live needs the same string written twice and both halves used, and
 /// simplify would fold or delete most spellings of that.
-fn twoStrings() [5]u64 {
+fn twoStrings() [6]u64 {
     return .{
         @bitCast(FrameOp{ .op = .pushframe, .slots = 0 }),
-        @bitCast(Str{ .op = .newstr, .dst = 1, .lit = 0 }),
-        @bitCast(Str{ .op = .newstr, .dst = 2, .lit = 0 }),
+        @bitCast(Const{ .op = .ldrimm, .dst = 3, .k = 0 }),
+        @bitCast(Mov{ .op = .dupstr, .dst = 1, .src = 3 }),
+        @bitCast(Mov{ .op = .dupstr, .dst = 2, .src = 3 }),
         @bitCast(FrameOp{ .op = .popframe, .slots = 0 }),
         @bitCast(Leave{ .op = .leave, .src = 1 }),
     };
@@ -3488,20 +3472,20 @@ test "the executing frame is the only thing rooting its ISeq" {
     defer vm.deinit(mem);
 
     // Every allocation below services a collection that relocates and poisons every
-    // survivor — so the two `newstr`s are two chances to lose the sequence being
+    // survivor — so the two `dupstr`s are two chances to lose the sequence being
     // executed.
     vm.rt.gc.gc_stress = true;
     vm.rt.gc.gc_compact = true;
 
     var insns = twoStrings();
 
-    const iseq = try handEncode(vm.rt, "unrooted", &insns, &.{}, &.{"survivor"}, &.{}, &.{}, &.{});
+    const iseq = try handEncode(vm.rt, "unrooted", &insns, &.{.{ .str = "survivor" }}, &.{}, &.{}, &.{});
     const result = try vm.eval(iseq);
 
     try testing.expectEqualStrings("survivor", result.cast(RString).slice());
 }
 
-test "newstr hands out a copy, not the literal in the ISeq's own pool" {
+test "dupstr hands out a copy, not the frozen literal in the ISeq's own pool" {
     const mem = testing.allocator;
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
@@ -3509,11 +3493,11 @@ test "newstr hands out a copy, not the literal in the ISeq's own pool" {
     var insns = twoStrings();
 
     // Held, because unlike the test above this one has to still name the ISeq afterwards
-    // to look at its literal pool. Plain collector settings for the same reason: the
+    // to look at its constant pool. Plain collector settings for the same reason: the
     // three addresses compared below have to stay put.
     const scope = vm.rt.heap.scope();
     defer scope.release();
-    const iseq = scope.holdRef(try handEncode(vm.rt, "two_strings", &insns, &.{}, &.{"hello"}, &.{}, &.{}, &.{}));
+    const iseq = scope.holdRef(try handEncode(vm.rt, "two_strings", &insns, &.{.{ .str = "hello" }}, &.{}, &.{}, &.{}));
 
     _ = try vm.eval(iseq.get());
 
@@ -3521,12 +3505,16 @@ test "newstr hands out a copy, not the literal in the ISeq's own pool" {
     // where the program left them.
     const first = vm.regs[1];
     const second = vm.regs[2];
-    const pooled = iseq.get().cast(RISeq).literalSlice()[0];
+    const pooled = iseq.get().cast(RISeq).constSlice()[0];
 
-    // A Ruby string literal evaluates to a fresh mutable String every time control
-    // reaches it, so all three of these are distinct objects with equal bytes. Handing
-    // back `pooled` would pass every other test in this file — and then `x = "a"; x << "b"`
-    // would edit the program.
+    // Without the magic comment a Ruby string literal evaluates to a fresh mutable String
+    // every time control reaches it, so all three of these are distinct objects with equal
+    // bytes. Handing back `pooled` would pass every other test in this file — and then
+    // `x = "a"; x << "b"` would edit the program. The pool's own copy is frozen, which is
+    // what makes that failure loud rather than silent.
+    try testing.expect(pooled.isFrozen());
+    try testing.expect(!first.isFrozen());
+    try testing.expect(!second.isFrozen());
     try testing.expect(first.raw() != second.raw());
     try testing.expect(first.raw() != pooled.raw());
     try testing.expect(second.raw() != pooled.raw());
@@ -3630,9 +3618,9 @@ test "a frame entered over a used stack region exposes none of the previous fram
     // then these words are the only way to reach it.
     //
     //   0  pushframe slots=2
-    //   1  newstr    r1, "left behind"
+    //   1  ldrimm    r1, "left behind"
     //   2  strslot   slot0 <- r1
-    //   3  newstr    r2, "also left behind"
+    //   3  ldrimm    r2, "also left behind"
     //   4  strslot   slot1 <- r2
     //   5  popframe  slots=2  ; sp drops; the two slots keep their contents
     //   6  pushframe slots=2  ; and this frame reserves the same two addresses
@@ -3642,9 +3630,9 @@ test "a frame entered over a used stack region exposes none of the previous fram
     //  10  leave     r0
     var insns = [_]u64{
         @bitCast(FrameOp{ .op = .pushframe, .slots = 2 }),
-        @bitCast(Str{ .op = .newstr, .dst = 1, .lit = 0 }),
+        @bitCast(Const{ .op = .ldrimm, .dst = 1, .k = 1 }),
         @bitCast(Store{ .op = .strslot, .src = 1, .slot = 0 }),
-        @bitCast(Str{ .op = .newstr, .dst = 2, .lit = 1 }),
+        @bitCast(Const{ .op = .ldrimm, .dst = 2, .k = 2 }),
         @bitCast(Store{ .op = .strslot, .src = 2, .slot = 1 }),
         @bitCast(FrameOp{ .op = .popframe, .slots = 2 }),
         @bitCast(FrameOp{ .op = .pushframe, .slots = 2 }),
@@ -3661,8 +3649,11 @@ test "a frame entered over a used stack region exposes none of the previous fram
         vm.rt,
         "reused_frame",
         &insns,
-        &.{Value.fromInt(0)},
-        &.{ "left behind", "also left behind" },
+        &.{
+            .{ .imm = Value.fromInt(0) },
+            .{ .str = "left behind" },
+            .{ .str = "also left behind" },
+        },
         &.{},
         &.{},
         &.{},
@@ -3676,8 +3667,8 @@ test "a frame entered over a used stack region exposes none of the previous fram
     try testing.expectEqual(Value.qundef, vm.stack[frame_header_len + 0]);
     try testing.expectEqual(Value.qundef, vm.stack[frame_header_len + 1]);
 
-    // Which is what keeps the contract with the collector. `sp` here is what the second
-    // frame publishes from `newstr` or `call` — `stack[0..sp]` spans its reserved slots
+    // Which is what keeps the contract with the collector. `sp` here is what a frame
+    // publishes before it allocates — `dupstr`, `call` — and `stack[0..sp]` spans its slots
     // whether or not anything has stored to them yet, so anything left in them is a root.
     // Without the clear those are two addresses the collector is told hold references, and
     // a collection between the teardown and the setup would already have reclaimed both:
@@ -3716,7 +3707,7 @@ test "eval rejects a word that is not an instruction" {
     const vm = try VM.init(testing.allocator);
     defer vm.deinit(testing.allocator);
 
-    const iseq = try handEncode(vm.rt, "hand-built", &words, &.{}, &.{}, &.{}, &.{}, &.{});
+    const iseq = try handEncode(vm.rt, "hand-built", &words, &.{}, &.{}, &.{}, &.{});
 
     try testing.expectError(error.InvalidOpcode, vm.eval(iseq));
 }
@@ -3778,8 +3769,7 @@ test "a raise lands on a handler in the frame that raised" {
         vm.rt,
         "caught_here",
         &words,
-        &.{Value.fromInt(99)},
-        &.{},
+        &.{.{ .imm = Value.fromInt(99) }},
         &.{},
         &rows,
         &.{ .{ .name = "raise", .argc = 1 }, .{ .name = "message", .argc = 1 } },
@@ -3818,7 +3808,6 @@ test "a raise crosses frames to the nearest enclosing handler" {
         &.{},
         &.{},
         &.{},
-        &.{},
         &.{.{ .name = "raise", .argc = 1 }},
     ));
     try vm.rt.defineISeqMethod(vm.rt.top_cref, try vm.rt.intern("inner"), inner.get(), 0);
@@ -3828,7 +3817,6 @@ test "a raise crosses frames to the nearest enclosing handler" {
         vm.rt,
         "mid",
         &mid_words,
-        &.{},
         &.{},
         &.{},
         &.{},
@@ -3842,8 +3830,7 @@ test "a raise crosses frames to the nearest enclosing handler" {
         vm.rt,
         "top",
         &top_words,
-        &.{Value.fromInt(99)},
-        &.{},
+        &.{.{ .imm = Value.fromInt(99) }},
         &.{},
         &rows,
         &.{ .{ .name = "mid", .argc = 1 }, .{ .name = "message", .argc = 1 } },
@@ -3865,7 +3852,7 @@ test "a handler resumes above the frame's slots, not on top of them" {
     // the handler: it would land on slot 0 instead of above it.
     //
     //   0  pushframe slots=1
-    //   1  newstr    r1, "spilled"
+    //   1  ldrimm    r1, "spilled"
     //   2  strslot   [0], r1         ; the value the pad reads, in memory across the raise
     //   3  call      :raise, argc=1  ; protected {3,4}
     //   4  ldrimm    r0, 99
@@ -3878,7 +3865,7 @@ test "a handler resumes above the frame's slots, not on top of them" {
     //  11  leave     r0
     const words = [_]u64{
         @bitCast(FrameOp{ .op = .pushframe, .slots = 1 }),
-        @bitCast(Str{ .op = .newstr, .dst = 1, .lit = 0 }),
+        @bitCast(Const{ .op = .ldrimm, .dst = 1, .k = 1 }),
         @bitCast(Store{ .op = .strslot, .src = 1, .slot = 0 }),
         @bitCast(Call{ .op = .call, .ci = 0 }),
         @bitCast(Const{ .op = .ldrimm, .dst = 0, .k = 0 }),
@@ -3896,8 +3883,7 @@ test "a handler resumes above the frame's slots, not on top of them" {
         vm.rt,
         "pad_sp",
         &words,
-        &.{Value.fromInt(99)},
-        &.{"spilled"},
+        &.{ .{ .imm = Value.fromInt(99) }, .{ .str = "spilled" } },
         &.{},
         &rows,
         &.{.{ .name = "raise", .argc = 1 }},
@@ -3925,8 +3911,7 @@ test "a raise the table does not cover leaves eval" {
         vm.rt,
         "uncovered",
         &words,
-        &.{Value.fromInt(99)},
-        &.{},
+        &.{.{ .imm = Value.fromInt(99) }},
         &.{},
         &rows,
         &.{ .{ .name = "raise", .argc = 1 }, .{ .name = "message", .argc = 1 } },
@@ -4753,6 +4738,87 @@ test "interpolation survives a to_s that does not return a String" {
     const text = result.cast(RString).slice();
     try testing.expect(std.mem.startsWith(u8, text, "v = #<Bad:0x"));
     try testing.expect(std.mem.endsWith(u8, text, ">"));
+}
+
+test "the frozen_string_literal comment reaches the objects a program hands out" {
+    const mem = testing.allocator;
+
+    // End to end: prism reads the comment, the compiler picks the emission shape, and
+    // publishing decides whether the pool's `RString` is the one the program sees.
+    try expectStringEval(mem, "# frozen_string_literal: true\n\"x\".frozen?.to_s", "true");
+    try expectStringEval(mem, "\"x\".frozen?.to_s", "false");
+    try expectStringEval(mem, "# frozen_string_literal: false\n\"x\".frozen?.to_s", "false");
+
+    // Deduped by bytes within one sequence, so two frozen occurrences are one object.
+    // Across sequences they are not — the pool is per-ISeq, where CRuby's fstring table
+    // is global — which is the one place this diverges from Ruby.
+    try expectStringEval(mem, "# frozen_string_literal: true\n\"x\".equal?(\"x\").to_s", "true");
+    try expectStringEval(mem, "\"x\".equal?(\"x\").to_s", "false");
+
+    // Adjacent literals follow the comment because they are joined into one literal;
+    // an interpolation never does, because it always allocates.
+    try expectStringEval(mem, "# frozen_string_literal: true\nx = \"a\" \"b\"\nx.frozen?.to_s", "true");
+    try expectStringEval(mem, "x = \"a\" \"b\"\nx.frozen?.to_s", "false");
+    try expectStringEval(mem, "# frozen_string_literal: true\n\"n=#{1 + 1}\".frozen?.to_s", "false");
+    try expectStringEval(mem, "# frozen_string_literal: true\ns = \"q\"\n\"#{s}\".equal?(s).to_s", "false");
+}
+
+test "interpolating a String does not consult to_s, whatever the program redefined" {
+    const mem = testing.allocator;
+
+    // The whole point: `String#to_s` is redefined and never runs, because CRuby's
+    // `objtostring` opens with `TYPE(recv) == T_STRING` and returns the receiver without
+    // a method lookup.
+    const redefined = "class String\n  def to_s\n    \"hahaha\"\n  end\nend\n";
+    try expectStringEval(mem, redefined ++ "x = \"foo\"\n\"hello #{x} world\"", "hello foo world");
+
+    // The type test is on the object's layout, so a singleton `to_s` is skipped too —
+    // there is no method lookup for it to be found by.
+    try expectStringEval(mem,
+        \\s = "plain"
+        \\def s.to_s
+        \\  "singleton"
+        \\end
+        \\"a#{s}b"
+    , "aplainb");
+
+    // The guard must not over-apply. Every other type dispatches as before: CRuby's
+    // remaining `objtostring` arms are guarded by "is `to_s` still the built-in", so
+    // they never disagree with a plain dispatch.
+    try expectStringEval(mem, "class Symbol\n  def to_s\n    \"SYM\"\n  end\nend\n\"a#{:q}b\"", "aSYMb");
+    try expectStringEval(mem, "class NilClass\n  def to_s\n    \"NIL\"\n  end\nend\n\"a#{nil}b\"", "aNILb");
+
+    // A String still comes back as a fresh mutable copy — the phi hands `val` itself to
+    // the tail, so the `dupstr` after the fold is what keeps `"#{s}"` from being `s`.
+    try expectStringEval(mem, redefined ++ "s = \"q\"\n\"#{s}\".equal?(s).to_s", "false");
+    try expectStringEval(mem, "# frozen_string_literal: true\n" ++ redefined ++ "s = \"q\"\n\"#{s}\".frozen?.to_s", "false");
+}
+
+test "a frozen literal is the object in the ISeq's pool, and a mutable one is not" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // Held: the assertions below name the sequence after it has run, and `constSlice`
+    // is a borrowed slice into its cell.
+    const scope = vm.rt.heap.scope();
+    defer scope.release();
+
+    const cfg = try function_mod.compileScope(mem,
+        \\# frozen_string_literal: true
+        \\"pooled"
+    );
+    defer cfg.deinit();
+    const iseq = scope.holdRef(try encode(mem, vm.rt, cfg));
+    const result = try vm.eval(iseq.get());
+
+    // `ldrimm` reads the pool, so the value the program returns *is* the pool entry —
+    // which is what makes freezing it at publish load-bearing rather than cosmetic.
+    const pooled = iseq.get().cast(RISeq).constSlice()[0];
+    try testing.expectEqual(pooled.raw(), result.raw());
+    try testing.expect(result.isFrozen());
+    try testing.expectEqualStrings("pooled", result.cast(RString).slice());
+    try testing.expectEqual(vm.rt.cString, vm.rt.classOf(result));
 }
 
 fn expectStringEval(mem: std.mem.Allocator, src: []const u8, want: []const u8) !void {

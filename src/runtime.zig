@@ -990,6 +990,11 @@ pub const Runtime = struct {
         return RString.init(&self.heap, bytes, self.cString);
     }
 
+    /// A frozen string literal, for an ISeq's constant pool.
+    pub fn newFrozenString(self: *Runtime, bytes: []const u8) !Value {
+        return RString.initFrozen(&self.heap, bytes, self.cString);
+    }
+
     /// Build an exception of `class` with `message`, for a raise from Zig. `class` is
     /// whatever `raise` was handed, so it is checked here rather than trusted.
     pub fn newException(self: *Runtime, class: Value, message: Value) !Value {

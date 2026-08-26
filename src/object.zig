@@ -499,7 +499,6 @@ pub fn forEachReference(
         .iseq => {
             const iseq = v.cast(RISeq);
             if (iseq.consts.isHeapObject()) visit(ctx, &iseq.consts);
-            if (iseq.literals.isHeapObject()) visit(ctx, &iseq.literals);
             if (iseq.children.isHeapObject()) visit(ctx, &iseq.children);
             if (iseq.call_infos.isHeapObject()) visit(ctx, &iseq.call_infos);
         },

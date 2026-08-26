@@ -212,6 +212,41 @@ test "File writes, reads back, and is an IO through the class graph" {
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem, closed_raises));
 }
 
+test "puts and print use a String argument as-is, without calling to_s" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // Pid-unique, and never fd 1: raw bytes on the test runner's stdout deadlock the
+    // build. `$stdout` is a plain global, so redirecting it captures what `puts` writes.
+    const path = try std.fmt.allocPrintSentinel(mem, "/tmp/zruby_putstest_{d}.txt", .{std.c.getpid()}, 0);
+    defer mem.free(path);
+    defer _ = std.c.unlink(path.ptr);
+
+    // CRuby's `rb_io_puts` tests `RB_TYPE_P(argv[i], T_STRING)` and writes the argument
+    // itself, so a redefined `String#to_s` never runs; `print` short-circuits the same
+    // way through `rb_obj_as_string`. Non-Strings still dispatch, which is what the
+    // Integer line checks.
+    const src = try std.fmt.allocPrint(mem,
+        \\class String
+        \\  def to_s
+        \\    "hahaha"
+        \\  end
+        \\end
+        \\f = File.open("{s}", "w")
+        \\$stdout = f
+        \\puts "kept"
+        \\print "also"
+        \\puts 7
+        \\f.close
+        \\File.read("{s}")
+    , .{ path, path });
+    defer mem.free(src);
+
+    const contents = try vm.evalString(mem, src);
+    try testing.expectEqualStrings("kept\nalso7\n", contents.cast(RString).slice());
+}
+
 test "block_given? is a real method, so redefinition shadows it" {
     const mem = testing.allocator;
     const vm = try VM.init(mem);

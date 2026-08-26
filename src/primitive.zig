@@ -31,6 +31,11 @@ pub const Inlined = enum {
     /// `Primitive.rb_builtin_fixnum_inc(i)` -> `i + 1`, no dispatch.
     rb_builtin_fixnum_inc,
 
+    /// `Primitive.rb_builtin_is_string(x)` -> whether `x` is a String. The type test
+    /// CRuby's `puts` and `rb_obj_as_string` use, which `is_a?(String)` cannot stand in
+    /// for because `is_a?` is redefinable and CRuby's check is not.
+    rb_builtin_is_string,
+
     pub fn lookup(name: []const u8) ?Inlined {
         return std.meta.stringToEnum(Inlined, name);
     }
@@ -38,7 +43,7 @@ pub const Inlined = enum {
     /// Argument count, counting an explicit `self` if the primitive takes one.
     pub fn arity(self: Inlined) u8 {
         return switch (self) {
-            .rb_builtin_fixnum_inc => 1,
+            .rb_builtin_fixnum_inc, .rb_builtin_is_string => 1,
         };
     }
 };

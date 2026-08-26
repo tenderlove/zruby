@@ -74,6 +74,18 @@ pub const BlockOp = struct {
     src: Reg,
 };
 
+pub const Immediate = union(enum) {
+    imm: Value,
+    str: []const u8,
+
+    pub fn eql(self: Immediate, other: Immediate) bool {
+        return switch (self) {
+            .imm => |v| other == .imm and other.imm == v,
+            .str => |b| other == .str and std.mem.eql(u8, other.str, b),
+        };
+    }
+};
+
 pub const LirInsn = union(enum) {
     mov: struct { dst: Reg, src: Reg },
     ldrslot: struct { dst: Reg, slot: Slot },
@@ -81,8 +93,8 @@ pub const LirInsn = union(enum) {
     ldrcref: struct { dst: Reg },
     ldrblock: struct { dst: Reg },
 
-    ldrimm: struct { dst: Reg, val: Value },
-    newstr: struct { dst: Reg, val: []const u8 },
+    ldrimm: struct { dst: Reg, val: Immediate },
+    dupstr: struct { dst: Reg, src: Reg },
     anytostring: struct { dst: Reg, recv: Reg, str: Reg },
     concatstring: struct { dst: Reg, lhs: Reg, rhs: Reg },
     ldrsym: struct { dst: Reg, name: []const u8 },
@@ -90,6 +102,7 @@ pub const LirInsn = union(enum) {
     strconst: struct { owner: Reg, name: []const u8, src: Reg },
     ldrcbase: struct { dst: Reg, cref: Reg },
     tst: struct { dst: Reg, src: Reg },
+    isstring: struct { dst: Reg, src: Reg },
     fixaddi: struct { dst: Reg, src: Reg, imm: i16 },
     defmethod: struct { cref: Reg, name: []const u8, func: *Function, arity: i8 },
     defsmethod: struct { recv: Reg, cref: Reg, name: []const u8, func: *Function, arity: i8 },
@@ -385,6 +398,10 @@ const Op = struct {
                 op.addRead(l.src, node.data.tst.in);
                 op.setWrite(l.dst, node);
             },
+            .isstring => |l| {
+                op.addRead(l.src, node.data.isstring.in);
+                op.setWrite(l.dst, node);
+            },
             .fixaddi => |l| {
                 op.addRead(l.src, node.data.fixnum_add_imm.src);
                 op.setWrite(l.dst, node);
@@ -435,7 +452,10 @@ const Op = struct {
             // A write only: the value comes from somewhere the checker cannot see,
             // which is exactly what makes it a definition.
             .ldrimm => |l| op.setWrite(l.dst, node),
-            .newstr => |l| op.setWrite(l.dst, node),
+            .dupstr => |l| {
+                op.addRead(l.src, node.data.dupstr.val);
+                op.setWrite(l.dst, node);
+            },
             .anytostring => |l| {
                 const h = node.data.anytostring;
                 op.addRead(l.recv, h.recv);
@@ -607,15 +627,15 @@ const LirAssembler = struct {
             } }),
             .loadi => |x| try self.append(mem, insn, .{ .ldrimm = .{
                 .dst = site.write(insn),
-                .val = try fixnum(x.val),
+                .val = .{ .imm = try fixnum(x.val) },
             } }),
             .loadfloat => |x| try self.append(mem, insn, .{ .ldrimm = .{
                 .dst = site.write(insn),
-                .val = try flonum(x.val),
+                .val = .{ .imm = try flonum(x.val) },
             } }),
             .loadnil => try self.append(mem, insn, .{ .ldrimm = .{
                 .dst = site.write(insn),
-                .val = .qnil,
+                .val = .{ .imm = .qnil },
             } }),
             .loadcref => try self.append(mem, insn, .{ .ldrcref = .{
                 .dst = site.write(insn),
@@ -636,15 +656,19 @@ const LirAssembler = struct {
             } }),
             .loadtrue => try self.append(mem, insn, .{ .ldrimm = .{
                 .dst = site.write(insn),
-                .val = .qtrue,
+                .val = .{ .imm = .qtrue },
             } }),
             .loadfalse => try self.append(mem, insn, .{ .ldrimm = .{
                 .dst = site.write(insn),
-                .val = .qfalse,
+                .val = .{ .imm = .qfalse },
             } }),
-            .loadstr => |x| try self.append(mem, insn, .{ .newstr = .{
+            .loadstr => |x| try self.append(mem, insn, .{ .ldrimm = .{
                 .dst = site.write(insn),
-                .val = x.val,
+                .val = .{ .str = x.val },
+            } }),
+            .dupstr => |x| try self.append(mem, insn, .{ .dupstr = .{
+                .dst = site.write(insn),
+                .src = try site.read(x.val),
             } }),
             .anytostring => |x| try self.append(mem, insn, .{ .anytostring = .{
                 .dst = site.write(insn),
@@ -693,6 +717,10 @@ const LirAssembler = struct {
                 .name = x.name,
             } }),
             .tst => |x| try self.append(mem, insn, .{ .tst = .{
+                .dst = site.write(insn),
+                .src = try site.read(x.in),
+            } }),
+            .isstring => |x| try self.append(mem, insn, .{ .isstring = .{
                 .dst = site.write(insn),
                 .src = try site.read(x.in),
             } }),
@@ -2161,11 +2189,15 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
         .ldrimm => |x| {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
-            try writeValue(x.val, w);
+            switch (x.val) {
+                .imm => |v| try writeValue(v, w),
+                .str => |b| try w.print("\"{s}\"", .{b}),
+            }
         },
-        .newstr => |x| {
+        .dupstr => |x| {
             try writeReg(x.dst, w);
-            try w.print(", \"{s}\"", .{x.val});
+            try w.print(", ", .{});
+            try writeReg(x.src, w);
         },
         .anytostring => |x| {
             try writeReg(x.dst, w);
@@ -2197,6 +2229,11 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try writeReg(x.src, w);
         },
         .tst => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", ", .{});
+            try writeReg(x.src, w);
+        },
+        .isstring => |x| {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
             try writeReg(x.src, w);
@@ -2651,7 +2688,7 @@ fn indexOf(insns: []const LirInsn, tag: std.meta.Tag(LirInsn)) !usize {
 fn dstOfConst(insns: []const LirInsn, val: Value) !Reg {
     for (insns) |insn| {
         switch (insn) {
-            .ldrimm => |x| if (x.val == val) return x.dst,
+            .ldrimm => |x| if (x.val == .imm and x.val.imm == val) return x.dst,
             else => {},
         }
     }
@@ -3711,12 +3748,12 @@ fn expectCheck(
 
 test "the checker follows a value through a move and through a slot" {
     const insns = [_]LirInsn{
-        .{ .ldrimm = .{ .dst = 1, .val = .qnil } },
+        .{ .ldrimm = .{ .dst = 1, .val = .{ .imm = .qnil } } },
         .{ .mov = .{ .dst = 3, .src = 1 } },
         .{ .strslot = .{ .slot = 0, .src = 3 } },
         // Whatever was in the registers is gone; the slot is the only copy left.
-        .{ .ldrimm = .{ .dst = 1, .val = .qtrue } },
-        .{ .ldrimm = .{ .dst = 3, .val = .qtrue } },
+        .{ .ldrimm = .{ .dst = 1, .val = .{ .imm = .qtrue } } },
+        .{ .ldrimm = .{ .dst = 3, .val = .{ .imm = .qtrue } } },
         .{ .ldrslot = .{ .dst = 2, .slot = 0 } },
         .{ .leave = .{ .src = 2 } },
     };
@@ -3734,8 +3771,8 @@ test "the checker follows a value through a move and through a slot" {
 
 test "the checker rejects a read of a register holding the wrong value" {
     const insns = [_]LirInsn{
-        .{ .ldrimm = .{ .dst = 1, .val = .qnil } },
-        .{ .ldrimm = .{ .dst = 2, .val = .qtrue } },
+        .{ .ldrimm = .{ .dst = 1, .val = .{ .imm = .qnil } } },
+        .{ .ldrimm = .{ .dst = 2, .val = .{ .imm = .qtrue } } },
         // The move the allocator should have made, from the wrong source.
         .{ .mov = .{ .dst = 3, .src = 2 } },
         .{ .leave = .{ .src = 3 } },
@@ -3751,7 +3788,7 @@ test "the checker rejects a read of a register holding the wrong value" {
 
 test "the checker rejects a read of a register nothing wrote" {
     const insns = [_]LirInsn{
-        .{ .ldrimm = .{ .dst = 1, .val = .qnil } },
+        .{ .ldrimm = .{ .dst = 1, .val = .{ .imm = .qnil } } },
         .{ .leave = .{ .src = 3 } },
     };
     const symbols = [_]SymbolicIr{
@@ -3763,11 +3800,11 @@ test "the checker rejects a read of a register nothing wrote" {
 
 test "the checker rejects a read of a register two paths disagree about" {
     const insns = [_]LirInsn{
-        .{ .ldrimm = .{ .dst = 0, .val = .qtrue } },
+        .{ .ldrimm = .{ .dst = 0, .val = .{ .imm = .qtrue } } },
         .{ .brif = .{ .cond = 0, .truthy = 2, .falsy = 4 } },
-        .{ .ldrimm = .{ .dst = 1, .val = .qnil } },
+        .{ .ldrimm = .{ .dst = 1, .val = .{ .imm = .qnil } } },
         .{ .jump = .{ .target = 6 } },
-        .{ .ldrimm = .{ .dst = 1, .val = .qtrue } },
+        .{ .ldrimm = .{ .dst = 1, .val = .{ .imm = .qtrue } } },
         .{ .jump = .{ .target = 6 } },
         .{ .leave = .{ .src = 1 } },
     };
@@ -3785,7 +3822,7 @@ test "the checker rejects a read of a register two paths disagree about" {
 
 test "the checker rejects a survivor a call site forgot to save" {
     const saved = [_]LirInsn{
-        .{ .ldrimm = .{ .dst = 5, .val = .qnil } },
+        .{ .ldrimm = .{ .dst = 5, .val = .{ .imm = .qnil } } },
         .{ .push2 = .{ .a = 5, .b = 5 } },
         .{ .call = .{ .name = "f", .argc = 1 } },
         .{ .pop2 = .{ .a = 5, .b = 5 } },
@@ -3803,7 +3840,7 @@ test "the checker rejects a survivor a call site forgot to save" {
     // The same call site with the run dropped: the call destroys the whole
     // register file, so `r5` no longer holds what the `leave` reads.
     const lost = [_]LirInsn{
-        .{ .ldrimm = .{ .dst = 5, .val = .qnil } },
+        .{ .ldrimm = .{ .dst = 5, .val = .{ .imm = .qnil } } },
         .{ .call = .{ .name = "f", .argc = 1 } },
         .{ .leave = .{ .src = 5 } },
     };
@@ -3817,7 +3854,7 @@ test "the checker rejects a survivor a call site forgot to save" {
 
 test "the checker rejects a survivor run that outlives its block" {
     const insns = [_]LirInsn{
-        .{ .ldrimm = .{ .dst = 5, .val = .qnil } },
+        .{ .ldrimm = .{ .dst = 5, .val = .{ .imm = .qnil } } },
         .{ .push2 = .{ .a = 5, .b = 5 } },
         .{ .jump = .{ .target = 3 } },
         .{ .leave = .{ .src = 5 } },

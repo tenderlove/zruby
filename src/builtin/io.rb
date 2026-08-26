@@ -23,7 +23,7 @@ class Object
       return nil
     end
     args.each do |arg|
-      s = arg.to_s
+      s = if Primitive.rb_builtin_is_string(arg) then arg else arg.to_s end
       $stdout.write(s)
       unless Primitive.rb_builtin_str_ends_with_nl(s)
         $stdout.write("\n")
@@ -34,7 +34,7 @@ class Object
 
   def print *args
     args.each do |arg|
-      $stdout.write(arg.to_s)
+      $stdout.write(if Primitive.rb_builtin_is_string(arg) then arg else arg.to_s end)
     end
     nil
   end

@@ -857,16 +857,15 @@ test "an ISeq's operand pools are traced, so a heap constant in one is not garba
     defer heap.deinit();
 
     // The bug this exists to prevent. Until an ISeq was a cell, `consts` was a plain
-    // `[]Value` nothing traced, latent only because every `load_const` operand the
-    // compiler emits today is a Fixnum. Put a heap object in that pool and the previous
-    // shape would hand `eval` a freed cell; here it is an ordinary traced edge.
-    const consts = try ArrayBuffer.init(&heap, 1);
-    const operand = try RString.init(&heap, "a heap load_const operand", Value.absent);
+    // `[]Value` nothing traced, latent only because every `ldrimm` operand the compiler
+    // emitted was a Fixnum. Frozen string literals live in that pool now, so put a heap
+    // object in it: the previous shape would hand `eval` a freed cell, here it is an
+    // ordinary traced edge.
+    const consts = try ArrayBuffer.init(&heap, 2);
+    const operand = try RString.init(&heap, "a heap ldrimm operand", Value.absent);
     consts.cast(ArrayBuffer).push(&heap, operand);
-
-    const lits = try ArrayBuffer.init(&heap, 1);
-    const literal = try RString.init(&heap, "a new_string literal", Value.absent);
-    lits.cast(ArrayBuffer).push(&heap, literal);
+    const literal = try RString.initFrozen(&heap, "a frozen string literal", Value.absent);
+    consts.cast(ArrayBuffer).push(&heap, literal);
 
     var words = [_]u64{0};
     const iseq = try RISeq.init(
@@ -874,7 +873,6 @@ test "an ISeq's operand pools are traced, so a heap constant in one is not garba
         @fromBackingInt(@intCast(1)),
         &words,
         consts,
-        lits,
         Value.absent,
         &.{@as(@import("../symbol.zig").SymbolId, @fromBackingInt(@intCast(2)))},
         &.{},
@@ -894,12 +892,12 @@ test "an ISeq's operand pools are traced, so a heap constant in one is not garba
     try testing.expect(gc.isLive(literal));
     try testing.expect(!gc.isLive(garbage));
     try testing.expectEqualStrings(
-        "a heap load_const operand",
+        "a heap ldrimm operand",
         iseq.cast(RISeq).constSlice()[0].cast(RString).slice(),
     );
     try testing.expectEqualStrings(
-        "a new_string literal",
-        iseq.cast(RISeq).literalSlice()[0].cast(RString).slice(),
+        "a frozen string literal",
+        iseq.cast(RISeq).constSlice()[1].cast(RString).slice(),
     );
 
     // The symbol region is inline `u32`s and deliberately *not* traced: the names those
@@ -918,13 +916,13 @@ test "a child ISeq is reachable only through its parent, and dies with it" {
     // and nothing else names at all. This is what `define_method` will need, and the
     // reason a malloc'd ISeq could never be the target of a method-table edge.
     var child_words = [_]u64{1};
-    const child = try RISeq.init(&heap, @fromBackingInt(@intCast(1)), &child_words, Value.absent, Value.absent, Value.absent, &.{}, &.{}, Value.absent, .{});
+    const child = try RISeq.init(&heap, @fromBackingInt(@intCast(1)), &child_words, Value.absent, Value.absent, &.{}, &.{}, Value.absent, .{});
 
     const children = try ArrayBuffer.init(&heap, 1);
     children.cast(ArrayBuffer).push(&heap, child);
 
     var parent_words = [_]u64{2};
-    const parent = try RISeq.init(&heap, @fromBackingInt(@intCast(2)), &parent_words, Value.absent, Value.absent, children, &.{}, &.{}, Value.absent, .{});
+    const parent = try RISeq.init(&heap, @fromBackingInt(@intCast(2)), &parent_words, Value.absent, children, &.{}, &.{}, Value.absent, .{});
 
     var slots = [_]Value{parent};
     var roots = Roots{ .slots = &slots };

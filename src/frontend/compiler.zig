@@ -947,6 +947,7 @@ pub const Compiler = struct {
             try cc.checkPrimitiveArity(name, params.items.len, inl.arity());
             return switch (inl) {
                 .rb_builtin_fixnum_inc => try scope.pushFixnumAddImm(params.items[0], 1),
+                .rb_builtin_is_string => try scope.pushIsString(params.items[0]),
             };
         }
 
@@ -1129,15 +1130,26 @@ pub const Compiler = struct {
     fn compileInterpolatedStringNode(cc: *Compiler, scope: *Scope, node: *const c.pm_interpolated_string_node_t) !*Insn {
         const parts = node.*.parts.nodes[0..node.*.parts.size];
 
+        // Adjacent literals — `"a" "b"`, a heredoc's plain lines. There is nothing to
+        // interpolate, and CRuby joins these at parse time, so join them here into one
+        // literal. That is also the only way a frozen result can be the pool's own
+        // object rather than something `concatstring` freshly allocated.
+        if (parts.len > 0 and allStringNodes(parts)) {
+            var bytes: std.ArrayList(u8) = .empty;
+            for (parts) |part| {
+                try bytes.appendSlice(scope.arena.allocator(), prism.Prism.unwrapString(@ptrCast(part)));
+            }
+            const joined = try scope.pushLoadString(bytes.items);
+            if ((node.*.base.flags & c.PM_INTERPOLATED_STRING_NODE_FLAGS_FROZEN) != 0) return joined;
+            return try scope.pushDupStr(joined);
+        }
+
         var acc: ?*Insn = null;
         for (parts) |part| {
             const str = if (c.PM_NODE_TYPE(part) == c.PM_STRING_NODE)
                 try cc.compileNode(scope, part)
-            else blk: {
-                const val = try cc.compileNode(scope, part);
-                const tos = try scope.pushCall(val, "to_s", .empty);
-                break :blk try scope.pushAnyToString(val, tos);
-            };
+            else
+                try cc.compileObjToString(scope, try cc.compileNode(scope, part));
             // `concatstring` allocates rather than appending, so folding never
             // mutates the literal `acc` started as.
             acc = if (acc) |a| try scope.pushConcatString(a, str) else str;
@@ -1145,7 +1157,52 @@ pub const Compiler = struct {
 
         // `""` parses as a plain string node, so an empty parts list only turns up
         // for shapes the parser builds oddly; an empty String is still the answer.
-        return acc orelse try scope.pushLoadString("");
+        const result = acc orelse try scope.pushLoadString("");
+
+        if (result.data == .concatstring) return result;
+        return try scope.pushDupStr(result);
+    }
+
+    fn compileObjToString(cc: *Compiler, scope: *Scope, val: *Insn) !*Insn {
+        const is_str = try scope.pushIsString(val);
+
+        const do_call = try scope.newBlock();
+        const already_str = try scope.newBlock();
+        const merge = try scope.newBlock();
+
+        try scope.pushCond(is_str, already_str, do_call);
+
+        // Nobody else jumps into these two.
+        try scope.sealBlock(do_call);
+        try scope.sealBlock(already_str);
+
+        // This arm jumps to merge first, so it is merge's predecessor 0 — the phi lists
+        // its value first to match.
+        scope.setCurrentBlock(do_call);
+        const tos = try scope.pushCall(val, "to_s", .empty);
+        const converted = try scope.pushAnyToString(val, tos);
+        try scope.pushJump(merge);
+
+        scope.setCurrentBlock(already_str);
+        try scope.pushJump(merge);
+
+        try scope.sealBlock(merge);
+        scope.setCurrentBlock(merge);
+
+        var phi_params: std.ArrayList(*Insn) = .empty;
+        try phi_params.appendSlice(cc.allocator, &.{ converted, val });
+        return try scope.pushPhi(phi_params);
+    }
+
+    /// Whether every part is a plain string literal, which is what separates
+    /// `"a" "b"` from `"a#{b}"` — and from `"#{"a"}"`, whose one part is an embedded
+    /// statement that happens to contain a string and which CRuby leaves mutable.
+    fn allStringNodes(parts: []const ?*c.pm_node_t) bool {
+        for (parts) |part| {
+            const p = part orelse return false;
+            if (c.PM_NODE_TYPE(p) != c.PM_STRING_NODE) return false;
+        }
+        return true;
     }
 
     /// The `#{...}` in an interpolation. `statements` is null for `"#{}"`.
@@ -1155,7 +1212,11 @@ pub const Compiler = struct {
     }
 
     fn compileStringNode(_: *Compiler, scope: *Scope, node: *const c.pm_string_node_t) !*Insn {
-        return try scope.pushLoadString(prism.Prism.unwrapString(node));
+        const str = try scope.pushLoadString(prism.Prism.unwrapString(node));
+        // Prism stamps this from the file's `frozen_string_literal` comment, so a
+        // literal that stays mutable needs its own copy on every evaluation.
+        if ((node.*.base.flags & c.PM_STRING_FLAGS_FROZEN) != 0) return str;
+        return try scope.pushDupStr(str);
     }
 
     fn compileSymbolNode(_: *Compiler, scope: *Scope, node: *const c.pm_symbol_node_t) !*Insn {
@@ -1545,6 +1606,112 @@ fn findInsn(cfg: *function.Function, name: ir.InstructionName) ?*Insn {
         }
     }
     return null;
+}
+
+/// How many instructions of the given kind the whole CFG holds.
+fn countInsn(cfg: *function.Function, name: ir.InstructionName) usize {
+    var n: usize = 0;
+    for (cfg.blocks) |bb| {
+        var it = bb.instructionIter(.{});
+        while (it.next()) |insn| {
+            if (insn.alias == null and insn.data == name) n += 1;
+        }
+    }
+    return n;
+}
+
+test "the frozen_string_literal comment decides whether a literal is copied" {
+    // `loadstr` hands back the ISeq's own frozen object, so a mutable literal is that
+    // load *plus* a `dupstr`. Which shape the compiler picks is the whole feature:
+    // under the comment a literal costs a load, without it a load and an allocation.
+    const frozen = try compileString(testing.allocator,
+        \\# frozen_string_literal: true
+        \\"x"
+    );
+    defer frozen.deinit();
+    try testing.expectEqual(1, countInsn(frozen, .loadstr));
+    try testing.expectEqual(0, countInsn(frozen, .dupstr));
+
+    const mutable = try compileString(testing.allocator, "\"x\"");
+    defer mutable.deinit();
+    try testing.expectEqual(1, countInsn(mutable, .loadstr));
+    try testing.expectEqual(1, countInsn(mutable, .dupstr));
+
+    // Spelled out rather than left to the default, since the two are separate values
+    // in prism and only one of them is the absence of the comment.
+    const disabled = try compileString(testing.allocator,
+        \\# frozen_string_literal: false
+        \\"x"
+    );
+    defer disabled.deinit();
+    try testing.expectEqual(1, countInsn(disabled, .dupstr));
+}
+
+test "adjacent literals are joined at compile time, so the frozen one is shareable" {
+    // `"a" "b"` parses as an interpolated string with two literal parts and nothing to
+    // interpolate. Folding it with `concatstring` would allocate at runtime and could
+    // never produce a frozen result — the only frozen strings are pool literals — so
+    // the bytes are joined here instead.
+    const frozen = try compileString(testing.allocator,
+        \\# frozen_string_literal: true
+        \\"a" "b"
+    );
+    defer frozen.deinit();
+    try testing.expectEqual(0, countInsn(frozen, .concatstring));
+    try testing.expectEqual(0, countInsn(frozen, .dupstr));
+    try testing.expectEqualStrings("ab", findInsn(frozen, .loadstr).?.data.loadstr.val);
+
+    const mutable = try compileString(testing.allocator, "\"a\" \"b\"");
+    defer mutable.deinit();
+    try testing.expectEqual(0, countInsn(mutable, .concatstring));
+    try testing.expectEqual(1, countInsn(mutable, .dupstr));
+    try testing.expectEqualStrings("ab", findInsn(mutable, .loadstr).?.data.loadstr.val);
+}
+
+test "an interpolation allocates whatever the comment says" {
+    // Ruby's `"#{x}"` is always a fresh mutable String. The single-part case is the one
+    // that needs saying so: `anytostring` passes a String straight through rather than
+    // copying it, so without the `dupstr` this would hand back `s` itself — and under
+    // the comment, hand back the frozen literal `s` is bound to.
+    const cfg = try compileString(testing.allocator,
+        \\# frozen_string_literal: true
+        \\s = "q"
+        \\"#{s}"
+    );
+    defer cfg.deinit();
+    try testing.expectEqual(1, countInsn(cfg, .anytostring));
+    try testing.expectEqual(1, countInsn(cfg, .dupstr));
+}
+
+test "an interpolated part tests for a String before it dispatches to_s" {
+    // CRuby's `objtostring` returns a String receiver untouched without looking `to_s`
+    // up at all, so the dispatch has to sit behind a runtime type test rather than in
+    // front of every part.
+    const cfg = try compileString(testing.allocator,
+        \\x = 1
+        \\"a#{x}b"
+    );
+    defer cfg.deinit();
+    try testing.expectEqual(1, countInsn(cfg, .isstring));
+    try testing.expectEqual(1, countInsn(cfg, .cond));
+    try testing.expectEqual(1, countInsn(cfg, .phi));
+    // Both halves of CRuby's pair survive: the dispatch on the not-a-String side, and
+    // `anytostring` for a `to_s` that answered with a non-String.
+    try testing.expectEqual(1, countInsn(cfg, .call));
+    try testing.expectEqual(1, countInsn(cfg, .anytostring));
+
+    // Two parts, two tests — the guard is per-part, not per-string.
+    const two = try compileString(testing.allocator,
+        \\x = 1
+        \\"a#{x}b#{x}c"
+    );
+    defer two.deinit();
+    try testing.expectEqual(2, countInsn(two, .isstring));
+
+    // Literal parts are Strings by construction, so they never get the test.
+    const literal = try compileString(testing.allocator, "\"a\" \"b\"");
+    defer literal.deinit();
+    try testing.expectEqual(0, countInsn(literal, .isstring));
 }
 
 fn locationOf(cfg: *function.Function, name: ir.InstructionName) !source.Location {

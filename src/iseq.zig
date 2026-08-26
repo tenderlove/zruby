@@ -67,10 +67,9 @@ pub const CallInfo = packed struct(u56) {
 /// A compiled instruction sequence.
 pub const RISeq = struct {
     header: ObjectHeader,
-    /// `ArrayBuffer` of `load_const` operands, or `absent`. Traced.
+    /// `ArrayBuffer` of `ldrimm` operands, or `absent`. Traced — a string literal's
+    /// entry is a frozen `RString`, so tracing this is what keeps it alive.
     consts: Value = Value.absent,
-    /// `ArrayBuffer` of `new_string` literals, each an `RString`, or `absent`.
-    literals: Value = Value.absent,
     /// `ArrayBuffer` of child `RISeq` references, or `absent`. Traced.
     children: Value = Value.absent,
     call_infos: Value = Value.absent,
@@ -86,7 +85,6 @@ pub const RISeq = struct {
         name: SymbolId,
         words: []const u64,
         consts: Value,
-        literals: Value,
         children: Value,
         symbols: []const SymbolId,
         catches: []const CatchEntry,
@@ -96,7 +94,6 @@ pub const RISeq = struct {
         const scope = mem.scope();
         defer scope.release();
         const k = scope.holdRef(consts);
-        const l = scope.holdRef(literals);
         const c = scope.holdRef(children);
         const ci = scope.holdRef(call_infos);
 
@@ -107,7 +104,7 @@ pub const RISeq = struct {
             origins.program.len,
         ));
         const obj: *RISeq = @ptrCast(cell.ptr);
-        // The four reference slots default to `absent`, so the cell is traceable
+        // The three reference slots default to `absent`, so the cell is traceable
         // from here on even though the stores below have not happened yet.
         obj.* = .{
             .header = .{ .bits = .{ .layout = .iseq } },
@@ -123,7 +120,6 @@ pub const RISeq = struct {
         @memcpy(obj.symbolIds(), symbols);
         @memcpy(obj.originProgram(), origins.program);
         mem.writeRef(Value.fromHeapPtr(obj), &obj.consts, k.get());
-        mem.writeRef(Value.fromHeapPtr(obj), &obj.literals, l.get());
         mem.writeRef(Value.fromHeapPtr(obj), &obj.children, c.get());
         mem.writeRef(Value.fromHeapPtr(obj), &obj.call_infos, ci.get());
         return Value.fromHeapPtr(obj);
@@ -200,10 +196,6 @@ pub const RISeq = struct {
         return bufferSlice(self.consts);
     }
 
-    pub fn literalSlice(self: *RISeq) []Value {
-        return bufferSlice(self.literals);
-    }
-
     pub fn childSlice(self: *RISeq) []Value {
         return bufferSlice(self.children);
     }
@@ -250,11 +242,11 @@ test "an ISeq's four inline regions size independently" {
     try program.row(testing.allocator, .{ .pc = 3, .line = 9, .column = 0 });
     const none = Value.absent;
 
-    const small = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, none, syms[0..1], &.{}, none, .{});
-    const more_words = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..4], none, none, none, syms[0..1], &.{}, none, .{});
-    const more_syms = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, none, syms[0..3], &.{}, none, .{});
-    const with_rows = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, none, syms[0..1], rows[0..2], none, .{});
-    const with_origins = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..4], none, none, none, syms[0..1], rows[0..2], none, .{
+    const small = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, syms[0..1], &.{}, none, .{});
+    const more_words = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..4], none, none, syms[0..1], &.{}, none, .{});
+    const more_syms = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, syms[0..3], &.{}, none, .{});
+    const with_rows = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, syms[0..1], rows[0..2], none, .{});
+    const with_origins = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..4], none, none, syms[0..1], rows[0..2], none, .{
         .path = @fromBackingInt(@intCast(7)),
         .program = program.bytes.items,
     });

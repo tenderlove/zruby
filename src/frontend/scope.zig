@@ -611,6 +611,10 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .tst = .{ .in = in } });
     }
 
+    pub fn pushIsString(self: *Scope, in: *Insn) !*Insn {
+        return try self.pushInsn(.{ .isstring = .{ .in = in } });
+    }
+
     pub fn pushLeave(self: *Scope, in: *Insn) !*Insn {
         const insn = try self.pushInsn(.{ .leave = .{ .in = in } });
         self.current_block.filled = true;
@@ -637,6 +641,10 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .loadstr = .{
             .val = try self.arena.allocator().dupe(u8, val),
         } });
+    }
+
+    pub fn pushDupStr(self: *Scope, val: *Insn) !*Insn {
+        return try self.pushInsn(.{ .dupstr = .{ .val = val } });
     }
 
     pub fn pushLoadSymbol(self: *Scope, name: []const u8) !*Insn {
