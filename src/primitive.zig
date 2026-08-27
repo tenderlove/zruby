@@ -4,6 +4,7 @@ const Runtime = runtime.Runtime;
 const Error = runtime.Error;
 const Value = @import("value.zig").Value;
 const RArray = @import("array.zig").RArray;
+const method = @import("method.zig");
 const io = @import("io.zig");
 
 pub const PrimitiveFn = *const fn (*Runtime, []const Value) Error!Value;
@@ -25,6 +26,8 @@ pub const table = [_]Builtin{
     .{ .name = "rb_builtin_file_open", .func = &io.builtinFileOpen, .arity = 2 },
     .{ .name = "rb_builtin_str_ends_with_nl", .func = &io.builtinStrEndsWithNl, .arity = 1 },
     .{ .name = "rb_getiv", .func = &ivarGet, .arity = 2 },
+    .{ .name = "rb_method_klass", .func = &methodKlass, .arity = 1 },
+    .{ .name = "rb_method_body_owner", .func = &methodBodyOwner, .arity = 1 },
 };
 
 pub const Inlined = enum {
@@ -50,6 +53,14 @@ pub const Inlined = enum {
 
 fn ivarGet(rt: *Runtime, args: []const Value) Error!Value {
     return rt.ivarGet(args[0], try rt.nameArgToId(args[1]));
+}
+
+fn methodKlass(_: *Runtime, args: []const Value) Error!Value {
+    return args[0].cast(method.RMethodObj).klass;
+}
+
+fn methodBodyOwner(_: *Runtime, args: []const Value) Error!Value {
+    return args[0].cast(method.RMethodObj).entry.cast(method.RMethod).owner;
 }
 
 /// Resolve a `Primitive.<name>` call to its table index, or null if unknown.

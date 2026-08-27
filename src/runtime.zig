@@ -131,6 +131,7 @@ pub const Runtime = struct {
     cTrueClass: Value = Value.absent,
     cFalseClass: Value = Value.absent,
     cSymbol: Value = Value.absent,
+    cMethod: Value = Value.absent,
     mKernel: Value = Value.absent,
 
     cException: Value = Value.absent,

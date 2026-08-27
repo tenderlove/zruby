@@ -9,7 +9,9 @@ const RClass = @import("class.zig").RClass;
 const Runtime = @import("runtime.zig").Runtime;
 const RMethod = @import("method.zig").RMethod;
 const RMethodDef = @import("method.zig").RMethodDef;
+const RMethodObj = @import("method.zig").RMethodObj;
 const RtError = @import("runtime.zig").Error;
+const expectRaised = @import("runtime.zig").expectRaised;
 
 /// One builtin feature: a name for failure reports and the embedded source.
 const Feature = struct {
@@ -25,6 +27,7 @@ const features = [_]Feature{
     .{ .name = "numeric", .source = @embedFile("builtin/numeric.rb") },
     .{ .name = "string", .source = @embedFile("builtin/string.rb") },
     .{ .name = "symbol", .source = @embedFile("builtin/symbol.rb") },
+    .{ .name = "method", .source = @embedFile("builtin/method.rb") },
     .{ .name = "nilclass", .source = @embedFile("builtin/nilclass.rb") },
     .{ .name = "array", .source = @embedFile("builtin/array.rb") },
     .{ .name = "io", .source = @embedFile("builtin/io.rb") },
@@ -121,6 +124,194 @@ test "retagging visibility installs a delegating entry and leaves the parent's a
 
     try testing.expectEqual(in_a, rt.resolveZSuper(in_b).?);
 }
+
+test "a bound method calls, and reports its name, owner, receiver, and arity" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    _ = try vm.evalString(mem,
+        \\class A
+        \\  def foo x
+        \\    x + 1
+        \\  end
+        \\end
+        \\class B < A
+        \\end
+        \\module M
+        \\  def hi
+        \\    7
+        \\  end
+        \\end
+        \\class D
+        \\  include M
+        \\end
+    );
+
+    try testing.expectEqual(3, (try vm.evalString(mem, "A.new.method(:foo).call(2)")).toInt());
+    try testing.expectEqual(1, (try vm.evalString(mem, "A.new.method(:foo).arity")).toInt());
+    try testing.expectEqualStrings("foo", (try vm.evalString(mem, "A.new.method(:foo).name.to_s")).cast(RString).slice());
+    try testing.expectEqualStrings("A", (try vm.evalString(mem, "A.new.method(:foo).owner.name")).cast(RString).slice());
+
+    // `owner` is where the entry lives, not what it was bound through.
+    try testing.expectEqualStrings("B", (try vm.evalString(mem, "B.new.method(:foo).receiver.class.name")).cast(RString).slice());
+    try testing.expectEqualStrings("A", (try vm.evalString(mem, "B.new.method(:foo).owner.name")).cast(RString).slice());
+    try testing.expectEqualStrings("M", (try vm.evalString(mem, "D.new.method(:hi).owner.name")).cast(RString).slice());
+    try testing.expectEqual(7, (try vm.evalString(mem, "D.new.method(:hi).call")).toInt());
+
+    // A native, then a variadic one.
+    try testing.expectEqual(2, (try vm.evalString(mem, "[1, 2].method(:length).call")).toInt());
+    try testing.expectEqual(0, (try vm.evalString(mem, "[1, 2].method(:length).arity")).toInt());
+    try testing.expectEqual(-1, (try vm.evalString(mem, "A.method(:new).arity")).toInt());
+    try testing.expectEqualStrings("A", (try vm.evalString(mem, "A.method(:new).call.class.name")).cast(RString).slice());
+}
+
+test "a bound method for a retagged entry runs the inherited body" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    _ = try vm.evalString(mem,
+        \\class A
+        \\  def foo
+        \\    1
+        \\  end
+        \\end
+        \\class C < A
+        \\  private :foo
+        \\end
+    );
+
+    // CRuby binds and calls a private method through `Method` without complaint.
+    try testing.expectEqual(1, (try vm.evalString(mem, "C.new.method(:foo).call")).toInt());
+    try testing.expectEqual(0, (try vm.evalString(mem, "C.new.method(:foo).arity")).toInt());
+    try testing.expectEqualStrings("C", (try vm.evalString(mem, "C.new.method(:foo).owner.name")).cast(RString).slice());
+
+    const scope = vm.rt.heap.scope();
+    defer scope.release();
+    const m = scope.holdRef(try vm.evalString(mem, "C.new.method(:foo)"));
+    // The delegating entry was followed at bind time, so what is stored is `A`'s.
+    const entry = m.get().cast(RMethodObj).entry;
+    try testing.expectEqual(RMethodDef.Kind.iseq, entry.cast(RMethod).body().kind);
+    try testing.expectEqualStrings("A", entry.cast(RMethod).owner.cast(RClass).class2name());
+    try testing.expectEqualStrings("C", m.get().cast(RMethodObj).owner.cast(RClass).class2name());
+}
+
+test "a bound method keeps the body it was bound to when the class is reopened" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // CRuby binds the entry, and a redefinition installs a fresh one, so every one of
+    // these keeps answering 1 — including the delegating case, which is why `method`
+    // resolves `.zsuper` at bind time rather than on each call.
+    const sum = try vm.evalString(mem,
+        \\class A
+        \\  def foo
+        \\    1
+        \\  end
+        \\end
+        \\class B < A
+        \\end
+        \\class C < A
+        \\  private :foo
+        \\end
+        \\ma = A.new.method(:foo)
+        \\mb = B.new.method(:foo)
+        \\mc = C.new.method(:foo)
+        \\class A
+        \\  def foo
+        \\    2
+        \\  end
+        \\end
+        \\ma.call + mb.call + mc.call
+    );
+    try testing.expectEqual(3, sum.toInt());
+    // The redefinition did land; it is only the bound entries that predate it.
+    try testing.expectEqual(2, (try vm.evalString(mem, "A.new.foo")).toInt());
+}
+
+test "Method#inspect names the receiver's class, and the body's owner when it differs" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    _ = try vm.evalString(mem,
+        \\class A
+        \\  def foo x
+        \\    x
+        \\  end
+        \\end
+        \\class B < A
+        \\end
+        \\class C < A
+        \\  private :foo
+        \\end
+        \\module M
+        \\  def hi
+        \\    1
+        \\  end
+        \\end
+        \\class D
+        \\  include M
+        \\end
+    );
+
+    // CRuby appends `(params) path:line`, which is out of scope here.
+    try testing.expectEqualStrings("#<Method: A#foo>", (try vm.evalString(mem, "A.new.method(:foo).inspect")).cast(RString).slice());
+    try testing.expectEqualStrings("#<Method: B(A)#foo>", (try vm.evalString(mem, "B.new.method(:foo).inspect")).cast(RString).slice());
+    // The paren is the *resolved* owner, so a retagged entry still points at `A`.
+    try testing.expectEqualStrings("#<Method: C(A)#foo>", (try vm.evalString(mem, "C.new.method(:foo).inspect")).cast(RString).slice());
+    try testing.expectEqualStrings("#<Method: D(M)#hi>", (try vm.evalString(mem, "D.new.method(:hi).inspect")).cast(RString).slice());
+    try testing.expectEqualStrings("#<Method: Array#length>", (try vm.evalString(mem, "[].method(:length).inspect")).cast(RString).slice());
+}
+
+test "a bound method keeps its receiver and its body alive across collections" {
+    if (@import("build_options").gc_backend != .zig) return error.SkipZigTest;
+
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    _ = try vm.evalString(mem,
+        \\class A
+        \\  def initialize
+        \\    @n = 41
+        \\  end
+        \\  def bump
+        \\    @n + 1
+        \\  end
+        \\end
+    );
+
+    const scope = vm.rt.heap.scope();
+    defer scope.release();
+    // Nothing else reaches this receiver, or the def its entry names.
+    const m = scope.holdRef(try vm.evalString(mem, "A.new.method(:bump)"));
+
+    vm.rt.gc.gc_stress = true;
+    vm.rt.gc.gc_compact = true;
+    defer {
+        vm.rt.gc.gc_stress = false;
+        vm.rt.gc.gc_compact = false;
+    }
+
+    _ = try vm.evalString(mem, "x = 0\nwhile x < 20\n  x = x + 1\nend\n");
+    try testing.expectEqual(42, (try vm.rt.dispatch(try vm.rt.intern("call"), m.get(), &.{})).toInt());
+}
+
+test "Object#method raises for a name nothing defines, and Method has no allocator" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    _ = try vm.evalString(mem, "class A\nend\n");
+    try expectRaised(vm.rt, &vm.rt.eNameError, "undefined method 'nope' for class 'A'", vm.evalString(mem, "A.new.method(:nope)"));
+    // CRuby says `undefined method 'new' for class Method`; prizm reports every
+    // undefined allocator this way, `Integer.new` included.
+    try expectRaised(vm.rt, &vm.rt.eTypeError, "allocator undefined for Method", vm.evalString(mem, "Method.new"));
+}
+
 
 test "a method records whether it was defined during boot" {
     const mem = testing.allocator;

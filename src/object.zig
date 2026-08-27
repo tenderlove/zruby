@@ -19,6 +19,7 @@ const RArray = @import("array.zig").RArray;
 const ArrayBuffer = @import("array.zig").ArrayBuffer;
 const RMethod = @import("method.zig").RMethod;
 const RMethodDef = @import("method.zig").RMethodDef;
+const RMethodObj = @import("method.zig").RMethodObj;
 const RCRef = @import("method.zig").RCRef;
 const RBlock = @import("method.zig").RBlock;
 const RISeq = @import("iseq.zig").RISeq;
@@ -39,6 +40,7 @@ pub const Layout = enum(u8) {
     st_hash,
     method,
     method_def,
+    bound_method,
     iseq,
     cref,
     block,
@@ -379,6 +381,7 @@ fn baseSizeOf(v: Value) usize {
         .class, .module, .iclass => @sizeOf(RClass),
         .method => @sizeOf(RMethod),
         .method_def => @sizeOf(RMethodDef),
+        .bound_method => @sizeOf(RMethodObj),
         .cref => @sizeOf(RCRef),
         .block => @sizeOf(RBlock),
         .object => RObject.cellSize(v.cast(RObject).capacity()),
@@ -491,6 +494,15 @@ pub fn forEachReference(
             // A code address, or no body at all; none of the three has a cref.
             .native, .block_given, .zsuper => {},
         },
+        // `entry` is the one that fails silently: unvisited, a live `Method` has its
+        // def and bytecode swept from under it.
+        .bound_method => {
+            const m = v.cast(RMethodObj);
+            if (m.recv.isHeapObject()) visit(ctx, &m.recv);
+            if (m.klass.isHeapObject()) visit(ctx, &m.klass);
+            if (m.owner.isHeapObject()) visit(ctx, &m.owner);
+            if (m.entry.isHeapObject()) visit(ctx, &m.entry);
+        },
         // Both of a cref's fields. Tracing `next` is what keeps a whole lexical chain
         // alive from its innermost scope, which is the only thing that holds one: an
         // inner cref is reachable from running code, its outer ones only through here.
@@ -522,7 +534,7 @@ pub fn forEachReference(
 
 pub fn finalize(v: Value) void {
     switch (v.header().bits.layout) {
-        .string, .array, .array_buffer, .class, .module, .iclass, .const_table, .hash, .st_hash, .method, .method_def, .iseq, .cref, .block, .object, .fields, .exception => {},
+        .string, .array, .array_buffer, .class, .module, .iclass, .const_table, .hash, .st_hash, .method, .method_def, .bound_method, .iseq, .cref, .block, .object, .fields, .exception => {},
         .io => io.finalizeIO(v),
         .data => RData.runFree(v),
     }
@@ -616,6 +628,42 @@ test "a method entry reports its body and its owner; the body reports its code" 
 
     try testing.expectEqual(@sizeOf(RMethodDef), sizeOf(zsuper));
     try testing.expectEqual(@sizeOf(u64), @sizeOf(RMethodDef.Code));
+}
+
+test "a bound method reports its receiver, class, owner, and entry" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const cls = try RClass.init(&heap, Value.qnil, Value.absent, Value.absent);
+    const owner = try RClass.init(&heap, Value.qnil, Value.absent, Value.absent);
+    const def = try RMethodDef.initNative(&heap, @intFromPtr(&gc), 0, @fromBackingInt(0));
+    const entry = try RMethod.init(&heap, def, owner, @fromBackingInt(0), .public, false);
+    const recv = try RObject.init(&heap, cls);
+    const m = try RMethodObj.init(&heap, cls, recv, cls, owner, entry);
+
+    var seen: [8]Value = @splat(Value.absent);
+    var count: usize = 0;
+    var ctx = .{ .seen = &seen, .count = &count };
+    const walk = struct {
+        fn f(c: *@TypeOf(ctx), slot: *Value) void {
+            c.seen[c.count.*] = slot.*;
+            c.count.* += 1;
+        }
+    }.f;
+
+    forEachReference(m, &ctx, walk);
+    try testing.expectEqual(5, count);
+    // `header.class` first, then the four fields.
+    try testing.expectEqual(cls, seen[0]);
+    try testing.expectEqual(recv, seen[1]);
+    try testing.expectEqual(cls, seen[2]);
+    try testing.expectEqual(owner, seen[3]);
+    // Unreported, a live `Method` has its def and bytecode swept from under it.
+    try testing.expectEqual(entry, seen[4]);
+
+    try testing.expectEqual(@sizeOf(RMethodObj), sizeOf(m));
 }
 
 test "a cref reports the class it names and the scope outside it" {

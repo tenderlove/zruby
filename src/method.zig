@@ -145,8 +145,101 @@ pub const RMethod = struct {
     }
 
     pub fn initialize(rt: *Runtime) !void {
-        const cMethod = try rt.defineClass("Method", rt.cObject);
-        try rt.undefAllocFunc(cMethod);
+        rt.cMethod = try rt.defineClass("Method", rt.cObject);
+        try rt.undefAllocFunc(rt.cMethod);
+        try rt.defineMethod(rt.cMethod, "call", doCall);
+        try rt.defineMethod(rt.cMethod, "arity", getArity);
+        try rt.defineMethod(rt.cMethod, "name", getName);
+        try rt.defineMethod(rt.cMethod, "owner", getOwner);
+        try rt.defineMethod(rt.cMethod, "receiver", getReceiver);
+        try rt.defineMethod(rt.mKernel, "method", objMethod);
+    }
+
+    /// Both are read out of the cell and held: the body can collect, and the bound
+    /// receiver may be reachable through this cell and nowhere else.
+    fn doCall(rt: *Runtime, recv: Value, args: []const Value) runtime.Error!Value {
+        const scope = rt.heap.scope();
+        defer scope.release();
+        const target = scope.holdRef(recv.cast(RMethodObj).recv);
+        const entry = scope.holdRef(recv.cast(RMethodObj).entry);
+        const id = entry.get().cast(RMethod).name;
+        return rt.dispatchEntry(entry.get(), id, target.get(), args);
+    }
+
+    fn getArity(_: *Runtime, recv: Value) runtime.Error!Value {
+        return Value.fromInt(recv.cast(RMethodObj).entry.cast(RMethod).body().arity);
+    }
+
+    fn getName(_: *Runtime, recv: Value) runtime.Error!Value {
+        return Value.fromSymbolId(recv.cast(RMethodObj).entry.cast(RMethod).name);
+    }
+
+    fn getOwner(_: *Runtime, recv: Value) runtime.Error!Value {
+        return recv.cast(RMethodObj).owner;
+    }
+
+    fn getReceiver(_: *Runtime, recv: Value) runtime.Error!Value {
+        return recv.cast(RMethodObj).recv;
+    }
+
+    fn objMethod(rt: *Runtime, recv: Value, name: Value) runtime.Error!Value {
+        const scope = rt.heap.scope();
+        defer scope.release();
+        const obj = scope.holdRef(recv);
+        const id = try rt.nameArgToId(name);
+
+        // Delegation is followed at bind time, not at call time: CRuby binds the def as it
+        // stands, so redefining what a `.zsuper` entry points at afterwards does not show
+        // through. `owner` still comes from the slot the lookup landed in.
+        const found = rt.findMethod(obj.get(), id);
+        const entry = if (found) |f| rt.resolveZSuper(f) else null;
+        if (entry == null) return rt.raisef(
+            rt.eNameError,
+            "undefined method '{s}' for class '{s}'",
+            .{ rt.symbols.nameOf(id), rt.nameOfClassOf(obj.get()) },
+        );
+
+        return RMethodObj.init(
+            &rt.heap,
+            rt.cMethod,
+            obj.get(),
+            rt.realClassOf(obj.get()),
+            found.?.cast(RMethod).owner,
+            entry.?,
+        );
+    }
+};
+
+/// A method detached from the lookup that found it: `obj.method(:foo)`. `owner` is the
+/// entry's owner read at bind time, which is what `Method#owner` reports; `klass` is the
+/// receiver's real class, so a singleton bind inspects as `Class#new` where CRuby says
+/// `#<Class:A>(Class)#new`.
+pub const RMethodObj = struct {
+    header: ObjectHeader,
+    recv: Value,
+    klass: Value,
+    owner: Value,
+    entry: Value,
+
+    pub fn init(mem: *Heap, class: Value, recv: Value, klass: Value, owner: Value, entry: Value) !Value {
+        const scope = mem.scope();
+        defer scope.release();
+        const cls = scope.holdRef(class);
+        const rc = scope.holdRef(recv);
+        const kl = scope.holdRef(klass);
+        const ow = scope.holdRef(owner);
+        const en = scope.holdRef(entry);
+
+        const words = try mem.allocCell(@sizeOf(RMethodObj));
+        const m: *RMethodObj = @ptrCast(words.ptr);
+        m.* = .{
+            .header = .{ .bits = .{ .layout = .bound_method }, .class = cls.get() },
+            .recv = rc.get(),
+            .klass = kl.get(),
+            .owner = ow.get(),
+            .entry = en.get(),
+        };
+        return Value.fromHeapPtr(m);
     }
 };
 
