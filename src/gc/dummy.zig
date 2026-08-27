@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
 const Value = @import("../value.zig").Value;
 const RString = @import("../string.zig").RString;
@@ -9,6 +10,16 @@ const RISeq = @import("../iseq.zig").RISeq;
 const object = @import("../object.zig");
 const IdentityHash = @import("../hash.zig").IdentityHash;
 const Heap = @import("../heap.zig").Heap;
+
+/// Backs every object cell under test. Process-wide because a `Gc` travels by value —
+/// `Gc.init` returns one and `Runtime.init` copies it — so a `SafeAllocator` field would
+/// need `cells_backing` to hold `&self.safe`, a self-reference that every copy leaves
+/// dangling. At file scope the address is fixed and there is no init order to get wrong.
+///
+/// `stack_trace_frames = 0` is the whole point: see `cells_backing`.
+var cell_checker: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{
+    .stack_trace_frames = 0,
+});
 
 /// A tracing mark-sweep collector — the in-Zig stand-in for an MMTk `MarkSweep`
 /// plan. It is deliberately written against the *same three VM hooks* the MMTk
@@ -45,6 +56,25 @@ pub const Gc = struct {
     pub const heap_growth: usize = 2;
 
     backing: std.mem.Allocator,
+
+    /// Where object cells come from — not `backing`, and the difference is only about
+    /// stack traces.
+    ///
+    /// Under `-Dgc-stress -Dgc-compact` the compacting sweep re-allocates every
+    /// survivor on every collection and a collection runs on every mutator allocation,
+    /// so cell allocation is the suite's hot path by a wide margin. `backing` under test
+    /// is `std.testing.allocator`, a `SafeAllocator` whose `stack_trace_frames` defaults
+    /// to 7 in Debug, and on aarch64 macOS each frame is a DWARF CFI unwind: measured at
+    /// ~95% of the suite's wall clock. `cell_checker` is the same allocator with the
+    /// traces off, so every check it makes is still made.
+    ///
+    /// Only under test. A real run has no reason to route cells around the allocator
+    /// `main` chose, and `cell_checker` frees a bucket only once every cell in it is
+    /// dead — fine for a process that exits after one program, wrong for one that runs.
+    cells_backing: std.mem.Allocator = if (builtin.is_test)
+        cell_checker.allocator()
+    else
+        std.heap.smp_allocator,
 
     /// Every live object cell, in allocation order. `alloc` appends; the sweep
     /// phase compacts this list, dropping the cells it reclaims.
@@ -84,6 +114,18 @@ pub const Gc = struct {
     /// The test for the failure path itself clears this, since a panic is not a
     /// thing a Zig test can catch.
     gc_verify_strict: bool = true,
+    /// Survivors relocated, cumulative across collections. A test that needs to know
+    /// the heap really moved cannot compare addresses across more than one cycle: old
+    /// blocks are freed at the end of each sweep, so the next cycle may hand the same
+    /// address back and a cell can land where it started.
+    relocations: usize = 0,
+
+    /// Cell blocks allocated and not yet freed. `cell_checker` is process-wide, so
+    /// nothing can call its `deinit` to report leaks per test; this does that job
+    /// directly, and per `Gc` rather than per process. A nonzero count at `deinit` means
+    /// a cell left `cells` without being freed.
+    live_cell_blocks: usize = 0,
+
     /// Reference edges found unsanctioned, cumulative across collections. The
     /// observable half of the check — `gc_verify_strict = false` turns the verifier
     /// from an assertion into a measurement, which is the only way to test it.
@@ -290,8 +332,9 @@ pub const Gc = struct {
         }
 
         const nwords = (size + 7) / 8;
-        const words = try self.backing.alloc(u64, nwords);
-        errdefer self.backing.free(words);
+        const words = try self.cells_backing.alloc(u64, nwords);
+        self.live_cell_blocks += 1;
+        errdefer self.freeCell(words);
         try self.cells.append(self.backing, words);
         // Arm the *next* allocation rather than collecting now — see above.
         if (self.gc_stress or self.cells.items.len >= self.next_gc_cells) {
@@ -350,8 +393,9 @@ pub const Gc = struct {
         // here — no collection required to avoid leaks at teardown.
         for (self.cells.items) |words| {
             object.finalize(Value.fromRaw(@intFromPtr(words.ptr)));
-            self.backing.free(words);
+            self.freeCell(words);
         }
+        std.debug.assert(self.live_cell_blocks == 0);
         self.cells.deinit(self.backing);
         self.marks.deinit(self.backing);
         self.pins.deinit(self.backing);
@@ -575,12 +619,14 @@ pub const Gc = struct {
             // mutator saw came from `addr`, which is about to stop meaning anything,
             // so the move is the last chance to pin it (`object.identityHash`).
             const grow: usize = @intFromBool(object.needsHashField(Value.fromRaw(addr)));
-            const moved = backing.alloc(u64, words.len + grow) catch @panic("GC OOM");
+            const moved = self.cells_backing.alloc(u64, words.len + grow) catch @panic("GC OOM");
+            self.live_cell_blocks += 1;
             @memcpy(moved[0..words.len], words);
             if (grow == 1) {
                 object.installIdentityHash(Value.fromRaw(@intFromPtr(moved.ptr)), addr);
             }
             self.forwards.put(backing, addr, @intFromPtr(moved.ptr)) catch @panic("GC OOM");
+            self.relocations += 1;
             self.old_blocks.append(backing, words) catch @panic("GC OOM");
             self.cells.items[write] = moved;
             write += 1;
@@ -610,7 +656,7 @@ pub const Gc = struct {
         // switch in `sizeOf` instead of silently naming a real type.
         for (self.old_blocks.items) |words| {
             @memset(words, 0xAAAA_AAAA_AAAA_AAAA);
-            backing.free(words);
+            self.freeCell(words);
         }
         self.old_blocks.clearRetainingCapacity();
 
@@ -622,7 +668,12 @@ pub const Gc = struct {
         object.finalize(Value.fromRaw(addr));
         // Retire any pin on the way out.
         _ = self.pins.remove(addr);
-        self.backing.free(words);
+        self.freeCell(words);
+    }
+
+    inline fn freeCell(self: *Gc, words: []u64) void {
+        self.live_cell_blocks -= 1;
+        self.cells_backing.free(words);
     }
 };
 

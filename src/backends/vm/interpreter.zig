@@ -4027,16 +4027,18 @@ test "a register-only survivor crosses a relocating collection at every allocati
     const scope = vm.rt.heap.scope();
     defer scope.release();
     const iseq = scope.holdRef(try fixture.build(vm.rt));
-    const before = iseq.get().cast(RISeq);
+    const relocations_before = vm.rt.gc.relocations;
 
     const result = try vm.eval(iseq.get());
 
     // The ISeq is a cell like any other now, so it relocated too — which is the whole
     // reason `eval` re-derives `words`, `consts`, `lits` and `syms` from `frame.iseq`
-    // after every allocating prong. Asserting it actually moved keeps that from being
-    // proved vacuously: with a non-relocating heap the reload could be missing entirely
-    // and every claim below would still hold.
-    try testing.expect(before != iseq.get().cast(RISeq));
+    // after every allocating prong. Asserting the heap really moved keeps that from
+    // being proved vacuously: with a non-relocating heap the reload could be missing
+    // entirely and every claim below would still hold. A counter, not the ISeq's
+    // address: across this many cycles a cell can be handed back an address it already
+    // had, and under compaction every survivor moves, so a nonzero count covers it.
+    try testing.expect(vm.rt.gc.relocations > relocations_before);
 
     // The survivor is named by nothing but `VM.forEachRoot`'s two walks — r4 between
     // the calls, and the value stack across them. Under compaction that is a stronger

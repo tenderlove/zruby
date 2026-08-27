@@ -393,6 +393,12 @@ test "an alias chain flattens onto one def, and an alias of an inherited method 
         \\end
     );
 
+    // Every eval first, then the cell-level reads with nothing allocating between
+    // them: an eval collects, and under `-Dgc-compact` that moves the classes a
+    // `constGet` already handed back.
+    try testing.expectEqual(3, (try vm.evalString(mem, "A.new.b2")).toInt());
+    try testing.expectEqual(3, (try vm.evalString(mem, "C.new.bar")).toInt());
+
     const cls_a = rt.constGet(id_a).?;
     const cls_c = rt.constGet(id_c).?;
 
@@ -400,13 +406,11 @@ test "an alias chain flattens onto one def, and an alias of an inherited method 
     const b2 = rt.findInstanceMethod(cls_a, id_b2).?;
     try testing.expectEqual(rt.findInstanceMethod(cls_a, id_foo).?.cast(RMethod).def, b2.cast(RMethod).def);
     try testing.expectEqual(id_foo, b2.cast(RMethod).body().original_id);
-    try testing.expectEqual(3, (try vm.evalString(mem, "A.new.b2")).toInt());
 
     // The entry goes in the aliasing class, so the parent never sees the new name.
     const bar = rt.findInstanceMethod(cls_c, id_bar).?;
     try testing.expectEqual(cls_c, bar.cast(RMethod).owner);
     try testing.expect(rt.findInstanceMethod(cls_a, id_bar) == null);
-    try testing.expectEqual(3, (try vm.evalString(mem, "C.new.bar")).toInt());
 }
 
 test "an alias of a private method is private, and the last delegating entry decides" {
