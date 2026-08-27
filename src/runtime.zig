@@ -5,6 +5,7 @@ const RString = @import("string.zig").RString;
 const RClass = @import("class.zig").RClass;
 const RArray = @import("array.zig").RArray;
 const RMethod = @import("method.zig").RMethod;
+const RMethodDef = @import("method.zig").RMethodDef;
 const RCRef = @import("method.zig").RCRef;
 const RISeq = @import("iseq.zig").RISeq;
 const object = @import("object.zig");
@@ -42,7 +43,7 @@ pub const Error = error{
 };
 
 /// A native (Zig-implemented) method: `(runtime, receiver, args) -> value`. `args`
-/// excludes the receiver. Stored type-erased in an `RMethod`; `dispatch` casts back.
+/// excludes the receiver. Stored type-erased in an `RMethodDef`; `dispatch` casts back.
 pub const NativeFn = *const fn (*Runtime, Value, []const Value) Error!Value;
 
 /// Compile-time bridge from a natural-signature method to the uniform `NativeFn`.
@@ -94,6 +95,7 @@ pub const Runtime = struct {
     mem: std.mem.Allocator,
     gc: Gc,
     heap: Heap,
+    booting: bool = true,
     class_count: usize = 0,
     symbols: SymbolTable = .{},
     /// Ivar layouts. Per-`Runtime` because its edges are keyed by `SymbolId`,
@@ -693,44 +695,67 @@ pub const Runtime = struct {
 
     fn defineMethodRaw(self: *Runtime, class: Value, name: []const u8, func: NativeFn, arity: i32) !void {
         const id = try self.intern(name);
-
-        const scope = self.heap.scope();
-        defer scope.release();
-        // The class is held before the method cell is allocated, so that allocation
-        // cannot move it out from under the reads below.
-        const cls = scope.holdRef(class);
-        const m = scope.holdRef(try RMethod.init(&self.heap, @intFromPtr(func), arity, .public));
-
-        try self.methodTableSet(cls.get(), id, m.get());
+        try self.defineEntry(class, id, .{ .native = .{ .func = @intFromPtr(func), .arity = arity } }, .public);
     }
 
-    /// Register a frame-special method (`RMethod.initFrameSpecial`) on `class`.
-    pub fn defineFrameSpecialMethod(self: *Runtime, class: Value, name: []const u8, kind: RMethod.Kind, arity: i32) !void {
+    /// Register a frame-special method (`RMethodDef.initFrameSpecial`) on `class`.
+    pub fn defineFrameSpecialMethod(self: *Runtime, class: Value, name: []const u8, kind: RMethodDef.Kind, arity: i32) !void {
         const id = try self.intern(name);
+        try self.defineEntry(class, id, .{ .frame_special = .{ .kind = kind, .arity = arity } }, .private);
+    }
 
+    /// Which body `defineEntry` should build. A tagged union rather than four
+    /// near-identical define paths, so the hold discipline the split needs — two
+    /// allocations where there used to be one — lives in exactly one place.
+    pub const DefSpec = union(enum) {
+        native: struct { func: usize, arity: i32 },
+        iseq: struct { iseq: Value, cref: Value, arity: i32 },
+        frame_special: struct { kind: RMethodDef.Kind, arity: i32 },
+    };
+
+    /// Build a body and the entry that names it, and install the entry on `class`.
+    /// Every reference the caller handed in is held: the def allocation can move the
+    /// class, the entry allocation can move the def, and the table insert can move
+    /// the entry.
+    pub fn defineEntry(self: *Runtime, class: Value, id: SymbolId, spec: DefSpec, visibility: RMethod.Visibility) !void {
         const scope = self.heap.scope();
         defer scope.release();
         const cls = scope.holdRef(class);
-        const m = scope.holdRef(try RMethod.initFrameSpecial(&self.heap, kind, arity, .private));
 
-        try self.methodTableSet(cls.get(), id, m.get());
+        const def = scope.holdRef(switch (spec) {
+            .native => |n| try RMethodDef.initNative(&self.heap, n.func, n.arity, id),
+            .iseq => |i| try RMethodDef.initISeq(&self.heap, i.iseq, i.cref, i.arity, id),
+            .frame_special => |f| try RMethodDef.initFrameSpecial(&self.heap, f.kind, f.arity, id),
+        });
+        const entry = scope.holdRef(try RMethod.init(&self.heap, def.get(), cls.get(), id, visibility, self.booting));
+
+        try self.methodTableSet(cls.get(), id, entry.get());
+    }
+
+    /// The entry a class body or a top-level program runs under. In no method table:
+    /// the frame header needs an entry to reach `cref` through, and this code has no
+    /// name and no slot of its own.
+    pub fn newFrameEntry(self: *Runtime, iseq: Value, cref: Value) !Value {
+        const scope = self.heap.scope();
+        defer scope.release();
+        const cr = scope.holdRef(cref);
+        const def = scope.holdRef(try RMethodDef.initISeq(&self.heap, iseq, cr.get(), 0, RMethod.no_name));
+        return RMethod.init(&self.heap, def.get(), cr.get().cast(RCRef).crefClass(), RMethod.no_name, .public, self.booting);
     }
 
     pub fn defineISeqMethod(self: *Runtime, cref: Value, id: SymbolId, iseq: Value, arity: i32) !void {
         const target = cref.cast(RCRef).crefClass();
         if (target.isFrozen()) return self.raiseFrozen(target);
 
-        const scope = self.heap.scope();
-        defer scope.release();
         // All three are the caller's by-value copies — for the VM prong, registers and
-        // a pool slot it read before this call. `RMethod.initISeq` and the table insert
-        // both allocate, so every one of them is held rather than re-read.
-        const cr = scope.holdRef(cref);
-        const cls = scope.holdRef(cref.cast(RCRef).crefClass());
-        const visibility = cref.cast(RCRef).visibility;
-        const m = scope.holdRef(try RMethod.initISeq(&self.heap, iseq, cr.get(), arity, visibility));
-
-        try self.methodTableSet(cls.get(), id, m.get());
+        // a pool slot it read before this call. `defineEntry` holds each of them
+        // across the two allocations and the table insert.
+        return self.defineEntry(
+            target,
+            id,
+            .{ .iseq = .{ .iseq = iseq, .cref = cref, .arity = arity } },
+            cref.cast(RCRef).visibility,
+        );
     }
 
     pub fn defineSingletonISeqMethod(self: *Runtime, recv: Value, id: SymbolId, cref: Value, iseq: Value, arity: i32) !void {
@@ -745,8 +770,12 @@ pub const Runtime = struct {
         const visibility = cref.cast(RCRef).visibility;
 
         const meta = scope.holdRef(try self.singletonClassOf(rec.get()));
-        const m = scope.holdRef(try RMethod.initISeq(&self.heap, seq.get(), cr.get(), arity, visibility));
-        try self.methodTableSet(meta.get(), id, m.get());
+        return self.defineEntry(
+            meta.get(),
+            id,
+            .{ .iseq = .{ .iseq = seq.get(), .cref = cr.get(), .arity = arity } },
+            visibility,
+        );
     }
 
     pub fn defineModuleISeq(self: *Runtime, cbase: Value, id: SymbolId, outer_cref: Value, iseq: Value) !Value {
@@ -777,11 +806,11 @@ pub const Runtime = struct {
         };
 
         const cref = scope.holdRef(try RCRef.init(&self.heap, cls.get(), outer.get(), .public));
-        return try RMethod.initISeq(&self.heap, seq.get(), cref.get(), 0, .public);
+        return try self.newFrameEntry(seq.get(), cref.get());
     }
 
-    /// Returns an RMethod that is used as the context for evaluating the
-    /// class body.  The RMethod points at the cbase for the current class, so
+    /// Returns a method entry that is used as the context for evaluating the
+    /// class body.  The entry's def points at the cbase for the current class, so
     /// everything will look up the right class.
     pub fn defineClassISeq(self: *Runtime, cbase: Value, id: SymbolId, super: Value, outer_cref: Value, iseq: Value) !Value {
         const scope = self.heap.scope();
@@ -830,7 +859,7 @@ pub const Runtime = struct {
         _ = try self.singletonClassOf(cls.get());
 
         const cref = scope.holdRef(try RCRef.init(&self.heap, cls.get(), outer.get(), .public));
-        return try RMethod.initISeq(&self.heap, seq.get(), cref.get(), 0, .public);
+        return try self.newFrameEntry(seq.get(), cref.get());
     }
 
     fn methodTableSet(self: *Runtime, class: Value, id: SymbolId, m: Value) !void {
@@ -839,6 +868,11 @@ pub const Runtime = struct {
         // The class is held because the table allocation below can move it.
         const cls = scope.hold(RClass, class);
         const meth = scope.holdRef(m);
+
+        // What `Method#name` reports and what a visibility change reads to decide
+        // whether it may mutate in place rather than install a delegating entry.
+        std.debug.assert(m.cast(RMethod).owner == class);
+        std.debug.assert(m.cast(RMethod).name == id);
 
         // The method table is a stable `SymbolIdHash` handle — its own backing grows
         // internally on `put`, so unlike `constSet` we never repoint `method_table`.
@@ -860,8 +894,9 @@ pub const Runtime = struct {
             const mt = klass.resolveIClass().cast(RClass).method_table;
             if (!mt.isHeapObject()) continue;
             const m = mt.cast(hash.SymbolIdHash).get(self.id_initialize) orelse continue;
-            if (m.cast(RMethod).kind != .iseq) continue;
-            total += ivarsAssignedBy(m.cast(RMethod).iseq);
+            const def = m.cast(RMethod).body();
+            if (def.kind != .iseq) continue;
+            total += ivarsAssignedBy(def.iseq);
         }
         // Clamped here so the read side is a bare field access.
         class.cast(RClass).size_estimate = @min(total, RObject.max_capacity);
@@ -954,13 +989,13 @@ pub const Runtime = struct {
 
     pub fn dispatch(self: *Runtime, id: SymbolId, recv: Value, args: []const Value) Error!Value {
         const mv = self.findMethod(recv, id) orelse return self.raiseNoMethod(recv, id);
-        const m = mv.cast(RMethod);
-        if (m.arity >= 0 and @as(usize, @intCast(m.arity)) != args.len) {
-            return self.raiseArity(args.len, m.arity);
+        const def = mv.cast(RMethod).body();
+        if (def.arity >= 0 and @as(usize, @intCast(def.arity)) != args.len) {
+            return self.raiseArity(args.len, def.arity);
         }
-        switch (m.kind) {
+        switch (def.kind) {
             .native => {
-                const func: NativeFn = @ptrFromInt(m.func);
+                const func: NativeFn = @ptrFromInt(def.func);
                 return func(self, recv, args);
             },
             .iseq => {

@@ -7,6 +7,8 @@ const RException = @import("exception.zig").RException;
 const RString = @import("string.zig").RString;
 const RClass = @import("class.zig").RClass;
 const Runtime = @import("runtime.zig").Runtime;
+const RMethod = @import("method.zig").RMethod;
+const RMethodDef = @import("method.zig").RMethodDef;
 const RtError = @import("runtime.zig").Error;
 
 /// One builtin feature: a name for failure reports and the embedded source.
@@ -85,6 +87,37 @@ test "builtins load and their methods dispatch" {
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "0.zero?"));
     try testing.expectEqual(Value.qfalse, try vm.evalString(mem, "3.zero?"));
     try testing.expectEqual(8, (try vm.evalString(mem, "7.succ")).toInt());
+}
+
+test "a method records whether it was defined during boot" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    const rt = vm.rt;
+
+    // Interned up front because `intern` allocates, and the class Values read below
+    // must not move between the lookup and the field read.
+    const id_abs = try rt.intern("abs");
+    const id_length = try rt.intern("length");
+    const id_integer = try rt.intern("Integer");
+    const id_array = try rt.intern("Array");
+
+    // Ruby, from builtin/numeric.rb: the prelude loads inside `builtins.load`, which
+    // is what makes a Ruby-defined core method a builtin too.
+    const abs = rt.findInstanceMethod(rt.constGet(id_integer).?, id_abs).?;
+    try testing.expectEqual(RMethodDef.Kind.iseq, abs.cast(RMethod).body().kind);
+    try testing.expect(abs.cast(RMethod).builtin);
+
+    // Zig, from `RArray.initialize`.
+    const length = rt.findInstanceMethod(rt.constGet(id_array).?, id_length).?;
+    try testing.expectEqual(RMethodDef.Kind.native, length.cast(RMethod).body().kind);
+    try testing.expect(length.cast(RMethod).builtin);
+
+    // Same name, redefined after boot: the pair a monkey-patch check is looking for.
+    _ = try vm.evalString(mem, "class Integer\n  def abs\n    42\n  end\nend\n");
+    const patched = rt.findInstanceMethod(rt.constGet(id_integer).?, id_abs).?;
+    try testing.expect(!patched.cast(RMethod).builtin);
+    try testing.expectEqual(42, (try vm.evalString(mem, "x = 0 - 1\nx.abs")).toInt());
 }
 
 test "Array#each survives redefinition of the methods it used to depend on" {

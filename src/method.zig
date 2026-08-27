@@ -3,26 +3,21 @@ const Value = @import("value.zig").Value;
 const object = @import("object.zig");
 const ObjectHeader = object.ObjectHeader;
 const Heap = @import("heap.zig").Heap;
+const SymbolId = @import("symbol.zig").SymbolId;
 
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 
-/// A method: either a native (Zig) function or a compiled `RISeq`, plus its arity.
-/// Stored in a class's method table. The function pointer is kept as a `usize` so
-/// this file need not name the `Runtime`-typed signature (which would import-cycle);
-/// the caller that invokes it — `Runtime.dispatch` — casts it back. Classless.
+/// A method *body*: either a native (Zig) function or a compiled `RISeq`, plus its
+/// arity. The function pointer is kept as a `usize` so this file need not name the
+/// `Runtime`-typed signature (which would import-cycle); the caller that invokes it —
+/// `Runtime.dispatch` — casts it back. Classless.
 ///
 /// One layout for both kinds rather than two, because everything that finds a method
 /// finds it the same way — one walk up `super` reading one method table — and only
 /// the last step differs. A second layout would double that walk's switch for two
 /// unused words per native method.
-pub const RMethod = struct {
-    pub const Visibility = enum {
-        public,
-        private,
-        protected,
-    };
-
+pub const RMethodDef = struct {
     /// Which of `func` and `iseq` is the live one.
     /// The .block_given? one is so we can implement block_given?
     pub const Kind = enum(u8) {
@@ -32,80 +27,108 @@ pub const RMethod = struct {
     };
 
     header: ObjectHeader,
-    kind: Kind,
-    visibility: Visibility,
-    /// Fixed argument count, excluding the receiver. `-1` for varargs (not used yet).
-    arity: i32,
-    /// `.native`: `@intFromPtr` of a native function pointer, `@ptrFromInt`-ed back at
-    /// the call site. Zero for `.iseq`.
-    func: usize,
     /// `.iseq`: the sequence to enter. `qnil` for `.native`.
     ///
     /// This slot is the *only* thing keeping a method's bytecode alive once the
     /// program that defined it has returned — the parent ISeq that encoded it as a
-    /// child is itself unreachable by then. See the `.method` arm of
+    /// child is itself unreachable by then. See the `.method_def` arm of
     /// `object.forEachReference`.
     iseq: Value,
     /// `.iseq`: the lexical scope the `def` was written in, captured here because a
     /// method's cref is fixed at definition time and its body has to resolve constants
     /// through it on every later call. `qnil` for `.native`.
     cref: Value,
+    func: usize,
+    arity: i32,
+    original_id: SymbolId,
+    kind: Kind,
 
     /// A frame-special method (see `Kind`). Holds no references and no code of
     /// its own — the kind byte is the entire payload.
-    pub fn initFrameSpecial(mem: *Heap, kind: Kind, arity: i32, visibility: Visibility) !Value {
+    pub fn initFrameSpecial(mem: *Heap, kind: Kind, arity: i32, original_id: SymbolId) !Value {
         std.debug.assert(kind == .block_given);
-        const words = try mem.allocCell(@sizeOf(RMethod));
-        const m: *RMethod = @ptrCast(words.ptr);
-        m.* = .{
-            .header = .{ .bits = .{ .layout = .method } },
-            .kind = kind,
-            .visibility = visibility,
-            .arity = arity,
-            .func = 0,
-            .iseq = Value.qnil,
-            .cref = Value.qnil,
-        };
-        return Value.fromHeapPtr(m);
+        return Value.fromHeapPtr(try alloc(mem, kind, 0, arity, original_id));
     }
 
     /// A native method. Holds no references, so nothing to root across the allocation.
-    pub fn init(mem: *Heap, func: usize, arity: i32, visibility: Visibility) !Value {
-        const words = try mem.allocCell(@sizeOf(RMethod));
-        const m: *RMethod = @ptrCast(words.ptr);
-        m.* = .{
-            .header = .{ .bits = .{ .layout = .method } },
-            .kind = .native,
-            .visibility = visibility,
-            .arity = arity,
-            .func = func,
-            .iseq = Value.qnil,
-            .cref = Value.qnil,
-        };
-        return Value.fromHeapPtr(m);
+    pub fn initNative(mem: *Heap, func: usize, arity: i32, original_id: SymbolId) !Value {
+        return Value.fromHeapPtr(try alloc(mem, .native, func, arity, original_id));
     }
 
     /// A Ruby method. Both references are the caller's by-value copies, invisible to
-    /// the collector, and `allocCell` below may move what they point at — held, then
+    /// the collector, and `alloc` below may move what they point at — held, then
     /// read back, the same shape as `RCRef.init`.
-    pub fn initISeq(mem: *Heap, iseq: Value, cref: Value, arity: i32, visibility: Visibility) !Value {
+    pub fn initISeq(mem: *Heap, iseq: Value, cref: Value, arity: i32, original_id: SymbolId) !Value {
         const scope = mem.scope();
         defer scope.release();
         const seq = scope.holdRef(iseq);
         const cr = scope.holdRef(cref);
 
+        const d = try alloc(mem, .iseq, 0, arity, original_id);
+        // Read back *after* the allocation, which is the whole reason the two
+        // reference fields are filled here rather than passed in.
+        d.iseq = seq.get();
+        d.cref = cr.get();
+        return Value.fromHeapPtr(d);
+    }
+
+    /// The cell, with both reference slots `nil`. `.iseq` fills them in once its
+    /// handles have survived this call.
+    fn alloc(mem: *Heap, kind: Kind, func: usize, arity: i32, original_id: SymbolId) !*RMethodDef {
+        const words = try mem.allocCell(@sizeOf(RMethodDef));
+        const d: *RMethodDef = @ptrCast(words.ptr);
+        d.* = .{
+            .header = .{ .bits = .{ .layout = .method_def } },
+            .iseq = Value.qnil,
+            .cref = Value.qnil,
+            .func = func,
+            .arity = arity,
+            .original_id = original_id,
+            .kind = kind,
+        };
+        return d;
+    }
+};
+
+pub const RMethod = struct {
+    pub const Visibility = enum {
+        public,
+        private,
+        protected,
+    };
+
+    pub const no_name: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32)));
+
+    header: ObjectHeader,
+    def: Value,
+    owner: Value,
+    name: SymbolId,
+    visibility: Visibility,
+    builtin: bool, // whether or not this is a "builtin" method
+
+    /// Both references are the caller's by-value copies, invisible to the collector,
+    /// and `allocCell` below may move what they point at — held, then read back.
+    pub fn init(mem: *Heap, def: Value, owner: Value, name: SymbolId, visibility: Visibility, builtin: bool) !Value {
+        const scope = mem.scope();
+        defer scope.release();
+        const d = scope.holdRef(def);
+        const own = scope.holdRef(owner);
+
         const words = try mem.allocCell(@sizeOf(RMethod));
         const m: *RMethod = @ptrCast(words.ptr);
         m.* = .{
             .header = .{ .bits = .{ .layout = .method } },
-            .kind = .iseq,
+            .def = d.get(),
+            .owner = own.get(),
+            .name = name,
             .visibility = visibility,
-            .arity = arity,
-            .func = 0,
-            .iseq = seq.get(),
-            .cref = cr.get(),
+            .builtin = builtin,
         };
         return Value.fromHeapPtr(m);
+    }
+
+    pub fn body(self: *const RMethod) *RMethodDef {
+        return self.def.cast(RMethodDef);
     }
 
     pub fn initialize(rt: *Runtime) !void {
@@ -199,10 +222,12 @@ pub const RBlock = struct {
 /// A frame's method slot holds whichever code object is running — an `RMethod`
 /// for a method (or class body), an `RBlock` for a block. These two accessors
 /// are what the interpreter's frame-relative reads (`Views.reload`,
-/// `load_cref`) go through so neither caller carries the layout switch.
+/// `load_cref`) go through so neither caller carries the layout switch. The
+/// method arm hops through the entry to its def; the block arm holds its code
+/// directly, since a block has no slot to be installed in.
 pub fn codeIseq(v: Value) Value {
     return switch (v.header().bits.layout) {
-        .method => v.cast(RMethod).iseq,
+        .method => v.cast(RMethod).body().iseq,
         .block => v.cast(RBlock).iseq,
         else => unreachable,
     };
@@ -210,7 +235,7 @@ pub fn codeIseq(v: Value) Value {
 
 pub fn codeCref(v: Value) Value {
     return switch (v.header().bits.layout) {
-        .method => v.cast(RMethod).cref,
+        .method => v.cast(RMethod).body().cref,
         .block => v.cast(RBlock).cref,
         else => unreachable,
     };

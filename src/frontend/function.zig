@@ -172,7 +172,7 @@ pub const Arity = struct {
     }
 
     /// The dispatch arity in CRuby's signed convention: `required` when exact,
-    /// `-(required + 1)` when variadic (a lower bound). Stored in `RMethod.arity`.
+    /// `-(required + 1)` when variadic (a lower bound). Stored in `RMethodDef.arity`.
     pub fn dispatchArity(self: Arity) i8 {
         const req: i8 = @intCast(self.required);
         return if (self.has_rest) -(req + 1) else req;

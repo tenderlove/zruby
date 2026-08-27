@@ -10,7 +10,7 @@
 //!                     +-------------------------------------+
 //!         fp + 0 ---> | prev_fp   caller's fp, or qnil      |  \
 //!              fp + 1 | ret_pc    where the caller resumes  |  |  frame_header_len = 4
-//!              fp + 2 | method    the RMethod running here  |  |  VM-owned; no Slot
+//!              fp + 2 | method    the entry running here    |  |  VM-owned; no Slot
 //!              fp + 3 | block     block passed in, or qnil  |  /  can address it
 //!                     +=====================================+
 //!       base + 0 ---> | env[0]                              |  \
@@ -84,6 +84,7 @@ const Origins = @import("../../iseq.zig").Origins;
 const line_program = @import("../../line_program.zig");
 const source = @import("../../source.zig");
 const RMethod = @import("../../method.zig").RMethod;
+const RMethodDef = @import("../../method.zig").RMethodDef;
 const RCRef = @import("../../method.zig").RCRef;
 const RBlock = @import("../../method.zig").RBlock;
 const method_mod = @import("../../method.zig");
@@ -160,6 +161,7 @@ pub const VM = struct {
         rt.vm = vm;
 
         try builtins.load(mem, vm);
+        rt.booting = false;
         return vm;
     }
 
@@ -258,7 +260,7 @@ pub const VM = struct {
         if (entry_fp == null) self.regs[lir.arg(0)] = self.rt.top_self;
 
         // Allocate a top method to fill in the stack.  CREF lookups will use this
-        const top_method = try RMethod.initISeq(&self.rt.heap, iseq_val, self.rt.top_cref, -1, .private);
+        const top_method = try self.rt.newFrameEntry(iseq_val, self.rt.top_cref);
 
         self.stack[entry_sp + frame_prev_fp] =
             if (entry_fp) |prev| Value.fromInt(@intCast(prev)) else .qnil;
@@ -496,23 +498,24 @@ pub const VM = struct {
                 // of that reads `self.sp`.
                 self.sp = sp;
 
-                // `findMethod` allocates nothing, so the `RMethod` pointer below is good
-                // until the first allocating step of whichever arm runs.
+                // `findMethod` allocates nothing, so the entry and def pointers below
+                // are good until the first allocating step of whichever arm runs.
                 const mv = self.rt.findMethod(regs[0], info.name) orelse {
                     const err = self.rt.raiseNoMethod(regs[0], info.name);
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.opAt(pc);
                 };
                 const m = mv.cast(RMethod);
+                const def = m.body();
                 const given = info.argc - 1;
-                if (m.arity >= 0) {
-                    if (@as(usize, @intCast(m.arity)) != given) {
-                        const err = self.rt.raiseArity(given, m.arity);
+                if (def.arity >= 0) {
+                    if (@as(usize, @intCast(def.arity)) != given) {
+                        const err = self.rt.raiseArity(given, def.arity);
                         try self.intoHandler(err, cursor, entry_sp);
                         continue :vm v.opAt(pc);
                     }
                 } else {
-                    const min: usize = @intCast(-m.arity - 1);
+                    const min: usize = @intCast(-def.arity - 1);
                     if (given < min) {
                         const err = self.rt.raiseArityAtLeast(given, min);
                         try self.intoHandler(err, cursor, entry_sp);
@@ -526,14 +529,14 @@ pub const VM = struct {
                     continue :vm v.opAt(pc);
                 }
 
-                switch (m.kind) {
+                switch (def.kind) {
                     .native => {
                         // Publish `fp`: no frame is pushed for a native call, so a
                         // native method that inspects its caller's frame (e.g.
                         // `private` reading the class body's cref) reads it through
                         // `self.fp`, which `leave` does not otherwise keep current.
                         self.fp = fp;
-                        const func: NativeFn = @ptrFromInt(m.func);
+                        const func: NativeFn = @ptrFromInt(def.func);
                         const result = func(self.rt, regs[0], regs[1..info.argc]) catch |err| {
                             try self.intoHandler(err, cursor, entry_sp);
                             continue :vm v.opAt(pc);
@@ -591,7 +594,7 @@ pub const VM = struct {
                 const x: Def = @bitCast(v.words[pc]);
                 self.sp = sp;
                 // Every operand is read out before the call, because the call allocates
-                // the `RMethod` and can grow the method table: `v.children` would be
+                // the method cells and can grow the method table: `v.children` would be
                 // stale on the way in, and `defineISeqMethod` holds what it is handed.
                 // Through `intoHandler`, not a bare `try`: defining on a frozen class
                 // raises, and a raise that skips the rescue table is uncatchable.
@@ -642,7 +645,7 @@ pub const VM = struct {
                 self.stack[sp + frame_block] = .qnil;
                 // Nothing allocates between `defineClassISeq` returning and this
                 // read, so the by-value `mv` is still good.
-                regs[lir.arg(0)] = mv.cast(RMethod).cref.cast(RCRef).crefClass();
+                regs[lir.arg(0)] = method_mod.codeCref(mv).cast(RCRef).crefClass();
                 fp = sp;
                 sp += frame_header_len;
                 base = fp + frame_header_len;
@@ -657,10 +660,10 @@ pub const VM = struct {
                 const x: DefClass = @bitCast(v.words[pc]);
                 self.sp = sp;
 
-                // defineClassISeq allocates an RMethod thing that we push on
-                // the stack.  When we evaluate the class body, it'll use that
-                // RMethod to look up the cref which will point at the newly
-                // allocated class
+                // defineClassISeq allocates a method entry that we push on the
+                // stack.  When we evaluate the class body, it'll use that entry
+                // to look up the cref which will point at the newly allocated
+                // class
                 const mv = self.rt.defineClassISeq(
                     regs[x.cbase],
                     v.syms[x.sym],
@@ -689,7 +692,7 @@ pub const VM = struct {
                 self.stack[sp + frame_block] = .qnil;
                 // Nothing allocates between `defineClassISeq` returning and this
                 // read, so the by-value `mv` is still good.
-                regs[lir.arg(0)] = mv.cast(RMethod).cref.cast(RCRef).crefClass();
+                regs[lir.arg(0)] = method_mod.codeCref(mv).cast(RCRef).crefClass();
                 fp = sp;
                 sp += frame_header_len;
                 base = fp + frame_header_len;
@@ -1047,7 +1050,7 @@ pub const VM = struct {
 /// ```
 /// stack[fp + 0]  prev_fp   fixnum, or qnil on the outermost frame
 /// stack[fp + 1]  ret_pc    fixnum: where the caller resumes
-/// stack[fp + 2]  method    RMethod: the running code
+/// stack[fp + 2]  method    RMethod: the entry for the running code
 /// stack[fp + 3]  block     the block this invocation was passed, or qnil
 /// stack[fp + 4]  `base`: the frame's first slot, which is `env[0]` when the
 ///                frame has an env area and spill slot 0 when it does not
@@ -2784,7 +2787,7 @@ test "a method body reads the cref it was defined in" {
     const mem = testing.allocator;
 
     // The reason the frame header holds a method entry rather than a bare ISeq. A
-    // method's cref is captured on its `RMethod` at `def` time and reached through the
+    // method's cref is captured on its `RMethodDef` at `def` time and reached through the
     // header by `ldrcref`; before that it came from `getparam 1`, which only a
     // top-level scope had, so this program did not fail at run time — it panicked in
     // `Scope.readVariable`, which has no fallback for a name nothing defined.
@@ -2817,7 +2820,7 @@ test "a frame's method entry survives a collection inside its own body" {
     const mem = testing.allocator;
 
     // `"x"` is the point: `newstr` allocates, which under stress collects, which
-    // relocates both the callee's `RMethod` and the `RISeq` it names — while that
+    // relocates the callee's entry, its def, and the `RISeq` that def names — while that
     // sequence is mid-walk. Only the stack slot is repointed, so `Views.reload` has to
     // re-derive through it rather than through anything it cached. A version that
     // cached either hop reads a poisoned cell and stops at `error.InvalidOpcode`.
@@ -2842,6 +2845,30 @@ test "a frame's method entry survives a collection inside its own body" {
     vm.rt.gc.gc_compact = true;
 
     const result = try vm.eval(iseq.get());
+    try testing.expectEqualStrings("x", result.cast(RString).slice());
+}
+
+test "a method's def and bytecode survive collections after the defining program returned" {
+    if (@import("build_options").gc_backend != .zig) return error.SkipZigTest;
+
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // Two separate programs, because the point is what the *first* one leaves behind:
+    // its own ISeq tree is unreachable once it returns, so the only path to `foo`'s
+    // bytecode is table -> entry -> def -> iseq. The split added a hop to that chain,
+    // and a def whose `iseq` slot went untraced would be swept right here.
+    _ = try vm.evalString(mem, "class C\n  def foo\n    \"x\"\n  end\nend\n");
+
+    vm.rt.gc.gc_stress = true;
+    vm.rt.gc.gc_compact = true;
+    defer {
+        vm.rt.gc.gc_stress = false;
+        vm.rt.gc.gc_compact = false;
+    }
+
+    const result = try vm.evalString(mem, "C.new.foo");
     try testing.expectEqualStrings("x", result.cast(RString).slice());
 }
 
@@ -2906,7 +2933,7 @@ test "eval checks a Ruby method's arity at the call site" {
     const mem = testing.allocator;
 
     // The arity travels from the `def`'s parameter list through the encoded word to
-    // the `RMethod`, and `argc` counts the receiver where `arity` does not — an
+    // the def, and `argc` counts the receiver where `arity` does not — an
     // off-by-one either way turns one of these two into a pass.
     try expectRaise(mem,
         \\ def one(a)

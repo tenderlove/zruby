@@ -18,6 +18,7 @@ const RClass = class.RClass;
 const RArray = @import("array.zig").RArray;
 const ArrayBuffer = @import("array.zig").ArrayBuffer;
 const RMethod = @import("method.zig").RMethod;
+const RMethodDef = @import("method.zig").RMethodDef;
 const RCRef = @import("method.zig").RCRef;
 const RBlock = @import("method.zig").RBlock;
 const RISeq = @import("iseq.zig").RISeq;
@@ -37,6 +38,7 @@ pub const Layout = enum(u8) {
     hash,
     st_hash,
     method,
+    method_def,
     iseq,
     cref,
     block,
@@ -376,6 +378,7 @@ fn baseSizeOf(v: Value) usize {
         // can hand us a stale class here because we never look.
         .class, .module, .iclass => @sizeOf(RClass),
         .method => @sizeOf(RMethod),
+        .method_def => @sizeOf(RMethodDef),
         .cref => @sizeOf(RCRef),
         .block => @sizeOf(RBlock),
         .object => RObject.cellSize(v.cast(RObject).capacity()),
@@ -471,10 +474,21 @@ pub fn forEachReference(
         // The table owns the entry records. `hash.zig` walks the live range and
         // reports each entry's key/record; the packed integer bins are never traced.
         .st_hash => hash.stHashForEachRef(v, ctx, visit),
+        // An entry keeps its body alive, and its owner: the class is normally what
+        // reaches the entry rather than the other way round, but a `Method` object
+        // holds an entry directly, and `Method#owner` has to still answer.
         .method => {
             const m = v.cast(RMethod);
-            if (m.iseq.isHeapObject()) visit(ctx, &m.iseq);
-            if (m.cref.isHeapObject()) visit(ctx, &m.cref);
+            if (m.def.isHeapObject()) visit(ctx, &m.def);
+            if (m.owner.isHeapObject()) visit(ctx, &m.owner);
+        },
+        // `iseq` here is the only thing keeping a method's bytecode alive once the
+        // program that defined it has returned. `func` is a text-segment address and
+        // deliberately not a `Value` — see the field comment.
+        .method_def => {
+            const d = v.cast(RMethodDef);
+            if (d.iseq.isHeapObject()) visit(ctx, &d.iseq);
+            if (d.cref.isHeapObject()) visit(ctx, &d.cref);
         },
         // Both of a cref's fields. Tracing `next` is what keeps a whole lexical chain
         // alive from its innermost scope, which is the only thing that holds one: an
@@ -507,7 +521,7 @@ pub fn forEachReference(
 
 pub fn finalize(v: Value) void {
     switch (v.header().bits.layout) {
-        .string, .array, .array_buffer, .class, .module, .iclass, .const_table, .hash, .st_hash, .method, .iseq, .cref, .block, .object, .fields, .exception => {},
+        .string, .array, .array_buffer, .class, .module, .iclass, .const_table, .hash, .st_hash, .method, .method_def, .iseq, .cref, .block, .object, .fields, .exception => {},
         .io => io.finalizeIO(v),
         .data => RData.runFree(v),
     }
@@ -545,6 +559,55 @@ test "layout and class are independent: a String subclass still sizes and scans 
         }
     }.f);
     try testing.expectEqual(my_string, seen.?);
+}
+
+test "a method entry reports its body and its owner; the body reports its code" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const owner = try RClass.init(&heap, Value.qnil, Value.absent, Value.absent);
+    const cref = try RCRef.init(&heap, owner, Value.qnil, .public);
+    // A fake ISeq stands in for real bytecode: nothing here runs the method, and the
+    // tracer answers from `bits.layout` alone, so a class is a reference like any other.
+    const iseq = try RClass.init(&heap, Value.qnil, Value.absent, Value.absent);
+    const def = try RMethodDef.initISeq(&heap, iseq, cref, 0, @fromBackingInt(0));
+    const entry = try RMethod.init(&heap, def, owner, @fromBackingInt(0), .public, false);
+
+    var seen: [4]Value = @splat(Value.absent);
+    var count: usize = 0;
+    var ctx = .{ .seen = &seen, .count = &count };
+    const walk = struct {
+        fn f(c: *@TypeOf(ctx), slot: *Value) void {
+            c.seen[c.count.*] = slot.*;
+            c.count.* += 1;
+        }
+    }.f;
+
+    // Two, and no `header.class`: entries and defs are classless, like a cref.
+    forEachReference(entry, &ctx, walk);
+    try testing.expectEqual(2, count);
+    try testing.expectEqual(def, seen[0]);
+    // The slot a `Method` object depends on: unreported, `Method#owner` would answer
+    // from a swept class.
+    try testing.expectEqual(owner, seen[1]);
+
+    count = 0;
+    forEachReference(def, &ctx, walk);
+    try testing.expectEqual(2, count);
+    // The only thing keeping a method's bytecode alive once the program that defined
+    // it has returned.
+    try testing.expectEqual(iseq, seen[0]);
+    try testing.expectEqual(cref, seen[1]);
+
+    // A native body reports nothing at all: `func` is a text-segment address, and the
+    // reason it is not unioned with `iseq` is that the walk above never consults
+    // `kind` — a code pointer in that slot would pass `isHeapObject` and be traced.
+    const native = try RMethodDef.initNative(&heap, @intFromPtr(&gc), 1, @fromBackingInt(0));
+    count = 0;
+    forEachReference(native, &ctx, walk);
+    try testing.expectEqual(0, count);
 }
 
 test "a cref reports the class it names and the scope outside it" {
