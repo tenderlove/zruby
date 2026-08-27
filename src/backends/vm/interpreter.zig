@@ -505,8 +505,19 @@ pub const VM = struct {
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.opAt(pc);
                 };
-                const m = mv.cast(RMethod);
-                const def = m.body();
+                // Before arity: a delegating entry has no arity of its own, and this
+                // is the order that answers NoMethodError when both are wrong.
+                if (!info.flags.self_call and mv.cast(RMethod).visibility == .private) {
+                    const err = self.rt.raisePrivateMethod(regs[0], info.name);
+                    try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.opAt(pc);
+                }
+                const target = self.rt.resolveZSuper(mv) orelse {
+                    const err = self.rt.raiseNoMethod(regs[0], info.name);
+                    try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.opAt(pc);
+                };
+                const def = target.cast(RMethod).body();
                 const given = info.argc - 1;
                 if (def.arity >= 0) {
                     if (@as(usize, @intCast(def.arity)) != given) {
@@ -522,12 +533,6 @@ pub const VM = struct {
                         continue :vm v.opAt(pc);
                     }
                 }
-                // A private method is reachable only through a `self` receiver.
-                if (!info.flags.self_call and m.visibility == .private) {
-                    const err = self.rt.raisePrivateMethod(regs[0], info.name);
-                    try self.intoHandler(err, cursor, entry_sp);
-                    continue :vm v.opAt(pc);
-                }
 
                 switch (def.kind) {
                     .native => {
@@ -536,7 +541,7 @@ pub const VM = struct {
                         // `private` reading the class body's cref) reads it through
                         // `self.fp`, which `leave` does not otherwise keep current.
                         self.fp = fp;
-                        const func: NativeFn = @ptrFromInt(def.func);
+                        const func: NativeFn = @ptrFromInt(def.func());
                         const result = func(self.rt, regs[0], regs[1..info.argc]) catch |err| {
                             try self.intoHandler(err, cursor, entry_sp);
                             continue :vm v.opAt(pc);
@@ -556,6 +561,7 @@ pub const VM = struct {
                         pc += 1;
                         continue :vm v.opAt(pc);
                     },
+                    .zsuper => unreachable, // `resolveZSuper` returns no such entry
                     // A Ruby method is *entered*, not called: the loop retargets at the
                     // callee's words rather than recursing into Zig, so depth costs a
                     // frame here instead of a C stack frame and overflowing raises.
@@ -575,7 +581,8 @@ pub const VM = struct {
                         }
                         self.stack[sp + frame_prev_fp] = Value.fromInt(@intCast(fp));
                         self.stack[sp + frame_ret_pc] = Value.fromInt(@intCast(pc + 1));
-                        self.stack[sp + frame_method] = mv;
+                        // The resolved entry: `Views.reload` reads the body through it.
+                        self.stack[sp + frame_method] = target;
                         self.stack[sp + frame_block] =
                             if (info.flags.has_block) regs[lir.blk_transfer] else .qnil;
                         fp = sp;
@@ -4046,6 +4053,156 @@ fn expectRaise(
     const exc = vm.rt.errinfo;
     try testing.expectEqual(@field(vm.rt.*, class_field), vm.rt.classOf(exc));
     try testing.expectEqualStrings(message, exc.cast(RException).message.cast(RString).slice());
+}
+
+test "private in a subclass retags only the subclass's own slot" {
+    const mem = testing.allocator;
+
+    // The bug the split exists for: `private :foo` in `B` used to write `A`'s cell,
+    // so `A.new.foo` started raising.
+    try testing.expectEqual(Value.fromInt(1), try evalSource(mem,
+        \\ class A
+        \\   def foo
+        \\     1
+        \\   end
+        \\ end
+        \\ class B < A
+        \\   private :foo
+        \\ end
+        \\ A.new.foo
+    ));
+
+    // Still private through `B`, and still callable — via a wrapper, since there is
+    // no `send`.
+    try expectRaise(
+        mem,
+        "class A\n def foo\n 1\n end\nend\nclass B < A\n private :foo\nend\nB.new.foo",
+        "eNoMethodError",
+        "private method 'foo' called for an instance of B",
+    );
+    try testing.expectEqual(Value.fromInt(1), try evalSource(mem,
+        \\ class A
+        \\   def foo
+        \\     1
+        \\   end
+        \\ end
+        \\ class B < A
+        \\   private :foo
+        \\   def wrap
+        \\     foo
+        \\   end
+        \\ end
+        \\ B.new.wrap
+    ));
+
+    // Worse before the fix: a module's cell is shared, so `D` privatized `C` too.
+    try testing.expectEqual(Value.fromInt(7), try evalSource(mem,
+        \\ module M
+        \\   def hello
+        \\     7
+        \\   end
+        \\ end
+        \\ class C
+        \\   include M
+        \\ end
+        \\ class D
+        \\   include M
+        \\   private :hello
+        \\ end
+        \\ C.new.hello
+    ));
+}
+
+test "a delegating entry re-resolves rather than snapshotting the body" {
+    const mem = testing.allocator;
+
+    // Why it cannot be a copy: reopening `A` after `B` retagged has to show through.
+    try testing.expectEqual(Value.fromInt(2), try evalSource(mem,
+        \\ class A
+        \\   def foo
+        \\     1
+        \\   end
+        \\ end
+        \\ class B < A
+        \\   private :foo
+        \\   def wrap
+        \\     foo
+        \\   end
+        \\ end
+        \\ class A
+        \\   def foo
+        \\     2
+        \\   end
+        \\ end
+        \\ B.new.wrap
+    ));
+
+    // Two hops: `C`'s delegating entry resolves past `B`'s empty table to `A`.
+    try testing.expectEqual(Value.fromInt(1), try evalSource(mem,
+        \\ class A
+        \\   def foo
+        \\     1
+        \\   end
+        \\ end
+        \\ class B < A
+        \\ end
+        \\ class C < B
+        \\   private :foo
+        \\   def wrap
+        \\     foo
+        \\   end
+        \\ end
+        \\ C.new.wrap
+    ));
+
+    try testing.expectEqual(Value.fromInt(4), try evalSource(mem,
+        \\ class A
+        \\   def foo
+        \\     1
+        \\   end
+        \\ end
+        \\ class B < A
+        \\   private :foo
+        \\ end
+        \\ class C < B
+        \\   def foo
+        \\     4
+        \\   end
+        \\ end
+        \\ C.new.foo
+    ));
+}
+
+test "retagging visibility is idempotent and reversible" {
+    const mem = testing.allocator;
+
+    // `private` twice must not stack a second entry, and `public` after it must
+    // reach the one already there.
+    try testing.expectEqual(Value.fromInt(1), try evalSource(mem,
+        \\ class A
+        \\   def foo
+        \\     1
+        \\   end
+        \\ end
+        \\ class B < A
+        \\   private :foo
+        \\   private :foo
+        \\   public :foo
+        \\ end
+        \\ B.new.foo
+    ));
+}
+
+test "visibility is checked before arity" {
+    const mem = testing.allocator;
+
+    // Both wrong at once; CRuby answers NoMethodError.
+    try expectRaise(
+        mem,
+        "class A\n def foo(a)\n a\n end\n private :foo\nend\nA.new.foo(1, 2)",
+        "eNoMethodError",
+        "private method 'foo' called for an instance of A",
+    );
 }
 
 test "a *rest parameter gathers the trailing arguments into an Array" {

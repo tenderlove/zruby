@@ -89,6 +89,39 @@ test "builtins load and their methods dispatch" {
     try testing.expectEqual(8, (try vm.evalString(mem, "7.succ")).toInt());
 }
 
+test "retagging visibility installs a delegating entry and leaves the parent's alone" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    const rt = vm.rt;
+
+    // Interned up front: `intern` allocates and would move the classes read below.
+    const id_foo = try rt.intern("foo");
+    const id_a = try rt.intern("A");
+    const id_b = try rt.intern("B");
+
+    _ = try vm.evalString(mem, "class A\n  def foo\n    1\n  end\nend\nclass B < A\n  private :foo\nend\n");
+
+    const cls_a = rt.constGet(id_a).?;
+    const cls_b = rt.constGet(id_b).?;
+
+    // The slot the old fused cell corrupted.
+    const in_a = rt.findInstanceMethod(cls_a, id_foo).?;
+    try testing.expectEqual(cls_a, in_a.cast(RMethod).owner);
+    try testing.expectEqual(RMethod.Visibility.public, in_a.cast(RMethod).visibility);
+    try testing.expectEqual(RMethodDef.Kind.iseq, in_a.cast(RMethod).body().kind);
+
+    // `B` gets its own slot, with no body: visibility here, code from above.
+    const in_b = rt.findInstanceMethod(cls_b, id_foo).?;
+    try testing.expect(in_b != in_a);
+    try testing.expectEqual(cls_b, in_b.cast(RMethod).owner);
+    try testing.expectEqual(RMethod.Visibility.private, in_b.cast(RMethod).visibility);
+    try testing.expectEqual(RMethodDef.Kind.zsuper, in_b.cast(RMethod).body().kind);
+    try testing.expectEqual(id_foo, in_b.cast(RMethod).body().original_id);
+
+    try testing.expectEqual(in_a, rt.resolveZSuper(in_b).?);
+}
+
 test "a method records whether it was defined during boot" {
     const mem = testing.allocator;
     const vm = try VM.init(mem);

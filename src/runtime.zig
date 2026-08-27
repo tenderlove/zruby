@@ -711,6 +711,7 @@ pub const Runtime = struct {
         native: struct { func: usize, arity: i32 },
         iseq: struct { iseq: Value, cref: Value, arity: i32 },
         frame_special: struct { kind: RMethodDef.Kind, arity: i32 },
+        zsuper,
     };
 
     /// Build a body and the entry that names it, and install the entry on `class`.
@@ -726,6 +727,7 @@ pub const Runtime = struct {
             .native => |n| try RMethodDef.initNative(&self.heap, n.func, n.arity, id),
             .iseq => |i| try RMethodDef.initISeq(&self.heap, i.iseq, i.cref, i.arity, id),
             .frame_special => |f| try RMethodDef.initFrameSpecial(&self.heap, f.kind, f.arity, id),
+            .zsuper => try RMethodDef.initZSuper(&self.heap, id),
         });
         const entry = scope.holdRef(try RMethod.init(&self.heap, def.get(), cls.get(), id, visibility, self.booting));
 
@@ -896,7 +898,7 @@ pub const Runtime = struct {
             const m = mt.cast(hash.SymbolIdHash).get(self.id_initialize) orelse continue;
             const def = m.cast(RMethod).body();
             if (def.kind != .iseq) continue;
-            total += ivarsAssignedBy(def.iseq);
+            total += ivarsAssignedBy(def.iseq());
         }
         // Clamped here so the read side is a bare field access.
         class.cast(RClass).size_estimate = @min(total, RObject.max_capacity);
@@ -987,15 +989,30 @@ pub const Runtime = struct {
         return false;
     }
 
+    pub fn resolveZSuper(self: *Runtime, entry: Value) ?Value {
+        var v = entry;
+        while (v.cast(RMethod).body().kind == .zsuper) {
+            const e = v.cast(RMethod);
+            v = self.findInstanceMethod(e.owner.cast(RClass).super, e.body().original_id) orelse
+                return null;
+        }
+        return v;
+    }
+
     pub fn dispatch(self: *Runtime, id: SymbolId, recv: Value, args: []const Value) Error!Value {
         const mv = self.findMethod(recv, id) orelse return self.raiseNoMethod(recv, id);
+        return self.dispatchEntry(mv, id, recv, args);
+    }
+
+    pub fn dispatchEntry(self: *Runtime, entry: Value, id: SymbolId, recv: Value, args: []const Value) Error!Value {
+        const mv = self.resolveZSuper(entry) orelse return self.raiseNoMethod(recv, id);
         const def = mv.cast(RMethod).body();
         if (def.arity >= 0 and @as(usize, @intCast(def.arity)) != args.len) {
             return self.raiseArity(args.len, def.arity);
         }
         switch (def.kind) {
             .native => {
-                const func: NativeFn = @ptrFromInt(def.func);
+                const func: NativeFn = @ptrFromInt(def.func());
                 return func(self, recv, args);
             },
             .iseq => {
@@ -1005,7 +1022,25 @@ pub const Runtime = struct {
             // Answered from the caller's Ruby frame, which a Zig-side dispatch
             // does not have.
             .block_given => return error.NotImplemented,
+            .zsuper => unreachable, // `resolveZSuper` returns no such entry
         }
+    }
+
+    pub fn exportMethod(self: *Runtime, class: Value, id: SymbolId, visi: RMethod.Visibility) !void {
+        const found = self.findInstanceMethod(class, id) orelse return self.raisef(
+            self.eNameError,
+            "undefined method '{s}' for class '{s}'",
+            .{ self.symbols.nameOf(id), class.cast(RClass).class2name() },
+        );
+
+        // What makes `private :foo` idempotent instead of stacking an entry per call.
+        if (found.cast(RMethod).visibility == visi) return;
+
+        if (found.cast(RMethod).owner == class) {
+            found.cast(RMethod).visibility = visi;
+            return;
+        }
+        try self.defineEntry(class, id, .zsuper, visi);
     }
 
     /// Call a Ruby method by name from native code. Interns `name` (which may

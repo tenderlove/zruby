@@ -18,70 +18,83 @@ const Runtime = runtime.Runtime;
 /// the last step differs. A second layout would double that walk's switch for two
 /// unused words per native method.
 pub const RMethodDef = struct {
-    /// Which of `func` and `iseq` is the live one.
+    /// Which member of `code` is the live one.
     /// The .block_given? one is so we can implement block_given?
     pub const Kind = enum(u8) {
         native,
         iseq,
         block_given,
+        zsuper,
+    };
+
+    pub const Code = packed union {
+        iseq: Value,
+        func: usize,
+        none: u64,
     };
 
     header: ObjectHeader,
-    /// `.iseq`: the sequence to enter. `qnil` for `.native`.
-    ///
-    /// This slot is the *only* thing keeping a method's bytecode alive once the
-    /// program that defined it has returned — the parent ISeq that encoded it as a
-    /// child is itself unreachable by then. See the `.method_def` arm of
-    /// `object.forEachReference`.
-    iseq: Value,
+    code: Code,
     /// `.iseq`: the lexical scope the `def` was written in, captured here because a
     /// method's cref is fixed at definition time and its body has to resolve constants
-    /// through it on every later call. `qnil` for `.native`.
+    /// through it on every later call. `qnil` for every other kind.
     cref: Value,
-    func: usize,
     arity: i32,
     original_id: SymbolId,
     kind: Kind,
+
+    pub fn iseq(self: *const RMethodDef) Value {
+        std.debug.assert(self.kind == .iseq);
+        return self.code.iseq;
+    }
+
+    pub fn func(self: *const RMethodDef) usize {
+        std.debug.assert(self.kind == .native);
+        return self.code.func;
+    }
 
     /// A frame-special method (see `Kind`). Holds no references and no code of
     /// its own — the kind byte is the entire payload.
     pub fn initFrameSpecial(mem: *Heap, kind: Kind, arity: i32, original_id: SymbolId) !Value {
         std.debug.assert(kind == .block_given);
-        return Value.fromHeapPtr(try alloc(mem, kind, 0, arity, original_id));
+        return Value.fromHeapPtr(try alloc(mem, kind, .{ .none = 0 }, arity, original_id));
     }
 
     /// A native method. Holds no references, so nothing to root across the allocation.
-    pub fn initNative(mem: *Heap, func: usize, arity: i32, original_id: SymbolId) !Value {
-        return Value.fromHeapPtr(try alloc(mem, .native, func, arity, original_id));
+    pub fn initNative(mem: *Heap, fn_addr: usize, arity: i32, original_id: SymbolId) !Value {
+        return Value.fromHeapPtr(try alloc(mem, .native, .{ .func = fn_addr }, arity, original_id));
+    }
+
+    pub fn initZSuper(mem: *Heap, original_id: SymbolId) !Value {
+        return Value.fromHeapPtr(try alloc(mem, .zsuper, .{ .none = 0 }, 0, original_id));
     }
 
     /// A Ruby method. Both references are the caller's by-value copies, invisible to
     /// the collector, and `alloc` below may move what they point at — held, then
     /// read back, the same shape as `RCRef.init`.
-    pub fn initISeq(mem: *Heap, iseq: Value, cref: Value, arity: i32, original_id: SymbolId) !Value {
+    pub fn initISeq(mem: *Heap, seq_v: Value, cref: Value, arity: i32, original_id: SymbolId) !Value {
         const scope = mem.scope();
         defer scope.release();
-        const seq = scope.holdRef(iseq);
+        const seq = scope.holdRef(seq_v);
         const cr = scope.holdRef(cref);
 
-        const d = try alloc(mem, .iseq, 0, arity, original_id);
+        const d = try alloc(mem, .iseq, .{ .none = 0 }, arity, original_id);
         // Read back *after* the allocation, which is the whole reason the two
         // reference fields are filled here rather than passed in.
-        d.iseq = seq.get();
+        d.code = .{ .iseq = seq.get() };
         d.cref = cr.get();
         return Value.fromHeapPtr(d);
     }
 
-    /// The cell, with both reference slots `nil`. `.iseq` fills them in once its
-    /// handles have survived this call.
-    fn alloc(mem: *Heap, kind: Kind, func: usize, arity: i32, original_id: SymbolId) !*RMethodDef {
+    /// The cell. `.iseq` passes `none` and fills `code` in once its handles have
+    /// survived this call.
+    fn alloc(mem: *Heap, kind: Kind, code: Code, arity: i32, original_id: SymbolId) !*RMethodDef {
         const words = try mem.allocCell(@sizeOf(RMethodDef));
         const d: *RMethodDef = @ptrCast(words.ptr);
         d.* = .{
             .header = .{ .bits = .{ .layout = .method_def } },
-            .iseq = Value.qnil,
+            .code = code,
             .cref = Value.qnil,
-            .func = func,
             .arity = arity,
             .original_id = original_id,
             .kind = kind,
@@ -227,7 +240,7 @@ pub const RBlock = struct {
 /// directly, since a block has no slot to be installed in.
 pub fn codeIseq(v: Value) Value {
     return switch (v.header().bits.layout) {
-        .method => v.cast(RMethod).body().iseq,
+        .method => v.cast(RMethod).body().iseq(),
         .block => v.cast(RBlock).iseq,
         else => unreachable,
     };

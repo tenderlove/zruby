@@ -482,13 +482,14 @@ pub fn forEachReference(
             if (m.def.isHeapObject()) visit(ctx, &m.def);
             if (m.owner.isHeapObject()) visit(ctx, &m.owner);
         },
-        // `iseq` here is the only thing keeping a method's bytecode alive once the
-        // program that defined it has returned. `func` is a text-segment address and
-        // deliberately not a `Value` — see the field comment.
-        .method_def => {
-            const d = v.cast(RMethodDef);
-            if (d.iseq.isHeapObject()) visit(ctx, &d.iseq);
-            if (d.cref.isHeapObject()) visit(ctx, &d.cref);
+        .method_def => switch (v.cast(RMethodDef).kind) {
+            .iseq => {
+                const d = v.cast(RMethodDef);
+                if (d.code.iseq.isHeapObject()) visit(ctx, &d.code.iseq);
+                if (d.cref.isHeapObject()) visit(ctx, &d.cref);
+            },
+            // A code address, or no body at all; none of the three has a cref.
+            .native, .block_given, .zsuper => {},
         },
         // Both of a cref's fields. Tracing `next` is what keeps a whole lexical chain
         // alive from its innermost scope, which is the only thing that holds one: an
@@ -601,13 +602,20 @@ test "a method entry reports its body and its owner; the body reports its code" 
     try testing.expectEqual(iseq, seen[0]);
     try testing.expectEqual(cref, seen[1]);
 
-    // A native body reports nothing at all: `func` is a text-segment address, and the
-    // reason it is not unioned with `iseq` is that the walk above never consults
-    // `kind` — a code pointer in that slot would pass `isHeapObject` and be traced.
+    // The point of the switch above: a native body's `code` would pass
+    // `isHeapObject` about half the time and be followed.
     const native = try RMethodDef.initNative(&heap, @intFromPtr(&gc), 1, @fromBackingInt(0));
     count = 0;
     forEachReference(native, &ctx, walk);
     try testing.expectEqual(0, count);
+
+    const zsuper = try RMethodDef.initZSuper(&heap, @fromBackingInt(0));
+    count = 0;
+    forEachReference(zsuper, &ctx, walk);
+    try testing.expectEqual(0, count);
+
+    try testing.expectEqual(@sizeOf(RMethodDef), sizeOf(zsuper));
+    try testing.expectEqual(@sizeOf(u64), @sizeOf(RMethodDef.Code));
 }
 
 test "a cref reports the class it names and the scope outside it" {

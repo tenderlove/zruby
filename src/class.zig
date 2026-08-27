@@ -223,9 +223,7 @@ pub const RClass = struct {
 
         for (args) |a| {
             const id = try rt.nameArgToId(a);
-            const mv = rt.findInstanceMethod(cls.get(), id) orelse
-                return rt.raisef(rt.eNameError, "undefined method '{s}' for class '{s}'", .{ rt.symbols.nameOf(id), cls.get().cast(RClass).class2name() });
-            mv.cast(RMethod).visibility = visi;
+            try rt.exportMethod(cls.get(), id, visi);
         }
 
         if (args.len == 1) return args[0];
