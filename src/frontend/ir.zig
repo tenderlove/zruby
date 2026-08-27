@@ -10,6 +10,7 @@ pub const OriginId = source.OriginId;
 pub const InstructionList = std.DoublyLinkedList;
 
 pub const InstructionName = enum {
+    alias,
     aset,
     call,
     define_method,
@@ -107,6 +108,11 @@ pub const InputIter = struct {
 };
 
 pub const Instruction = union(InstructionName) {
+    alias: struct {
+        cref: *Insn,
+        new_name: *Insn,
+        old_name: *Insn,
+    },
     aset: struct {
         recv: *Insn,
         key: *Insn,
@@ -475,6 +481,7 @@ pub const Instruction = union(InstructionName) {
             .definesmethod,
             .define_class,
             .define_module,
+            .alias,
             => .Any,
         };
     }

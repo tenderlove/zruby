@@ -287,6 +287,19 @@ pub const VM = struct {
         const cursor: Cursor = .{ .fp = &fp, .pc = &pc, .base = &base, .sp = &sp, .v = &v };
 
         return vm: switch (v.opAt(0)) {
+            .alias => {
+                const x: Alias = @bitCast(v.words[pc]);
+                self.sp = sp;
+                // Through `intoHandler`: a frozen class or an undefined original
+                // raises, and a raise that skips the rescue table is uncatchable.
+                self.rt.aliasMethod(regs[x.cref], regs[x.new_name], regs[x.old_name]) catch |err| {
+                    try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.opAt(pc);
+                };
+                v.reload();
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
             .aset => {
                 const x: Aset = @bitCast(v.words[pc]);
                 // Setting a key can grow the table, which allocates: publish `sp`,
@@ -1235,6 +1248,7 @@ pub const InvokeBuiltin = packed struct(u64) { op: Op, argc: u8, index: u16, _pa
 pub const PushArg = packed struct(u64) { op: Op, src: u8, _pad: u48 = 0 };
 pub const LoadIncoming = packed struct(u64) { op: Op, dst: u8, back: u16, _pad: u32 = 0 };
 pub const DropArgs = packed struct(u64) { op: Op, _pad0: u8 = 0, count: u16, _pad: u32 = 0 };
+pub const Alias = packed struct(u64) { op: Op, cref: u8, new_name: u8, old_name: u8, _pad: u32 = 0 };
 
 pub const Encoded = union(Op) {
     mov: Mov,
@@ -1276,6 +1290,7 @@ pub const Encoded = union(Op) {
     newhash: NewHash,
     newarray: NewArray,
     aset: Aset,
+    alias: Alias,
     strivar: SetIvar,
     ldrivar: GetIvar,
     invokebuiltin: InvokeBuiltin,
@@ -1335,6 +1350,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .newhash => .{ .newhash = @bitCast(word) },
         .newarray => .{ .newarray = @bitCast(word) },
         .aset => .{ .aset = @bitCast(word) },
+        .alias => .{ .alias = @bitCast(word) },
         .strivar => .{ .strivar = @bitCast(word) },
         .ldrivar => .{ .ldrivar = @bitCast(word) },
         .invokebuiltin => .{ .invokebuiltin = @bitCast(word) },
@@ -1661,6 +1677,12 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
             .key = try p.reg(x.key),
             .value = try p.reg(x.value),
         }),
+        .alias => |x| @bitCast(Alias{
+            .op = .alias,
+            .cref = try p.reg(x.cref),
+            .new_name = try p.reg(x.new_name),
+            .old_name = try p.reg(x.old_name),
+        }),
         .invokebuiltin => |x| @bitCast(InvokeBuiltin{
             .op = .invokebuiltin,
             .argc = x.argc,
@@ -1929,6 +1951,7 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
         .newhash => |x| .{ .newhash = .{ .dst = x.dst, .size = x.size } },
         .newarray => |x| .{ .newarray = .{ .dst = x.dst, .size = x.size } },
         .aset => |x| .{ .aset = .{ .recv = x.recv, .key = x.key, .value = x.value } },
+        .alias => |x| .{ .alias = .{ .cref = x.cref, .new_name = x.new_name, .old_name = x.old_name } },
         .strivar => |x| .{ .strivar = .{
             .recv = x.recv,
             .name = try symbolAt(rt, iseq, x.sym),

@@ -187,6 +187,7 @@ fn storeAddress(insn: *Insn) ?Address {
         .phi,
         .tst,
         .isstring,
+        .alias,
         => null,
     };
 }

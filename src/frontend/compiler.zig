@@ -125,6 +125,7 @@ pub const Compiler = struct {
         if (scope.origins != null) scope.current_origin = try cc.originOf(node);
 
         const opnd = switch (node.*.type) {
+            c.PM_ALIAS_METHOD_NODE => try cc.compileAliasMethodNode(scope, @ptrCast(node)),
             c.PM_AND_NODE => try cc.compileAndNode(scope, @ptrCast(node)),
             c.PM_ARRAY_NODE => try cc.compileArrayNode(scope, @ptrCast(node)),
             c.PM_BEGIN_NODE => try cc.compileBeginNode(scope, @ptrCast(node)),
@@ -1022,6 +1023,16 @@ pub const Compiler = struct {
             try phi_params.appendSlice(cc.allocator, &.{ body_val, else_val });
             return try scope.pushPhi(phi_params);
         }
+    }
+
+    fn compileAliasMethodNode(self: *Compiler, scope: *Scope, node: *const c.pm_alias_method_node_t) !*Insn {
+        const cref = try scope.readVariable("%cref", scope.currentBlock());
+        const new_name = try self.compileNode(scope, node.*.new_name);
+        const old_name = try self.compileNode(scope, node.*.old_name);
+        try scope.pushAliasMethod(cref, new_name, old_name);
+        // The LIR op writes no register, so returning the insn would leave `leave`
+        // reading a slot nothing defines. CRuby's `set_method_alias` returns nil too.
+        return scope.pushLoadNil();
     }
 
     fn compileAndNode(cc: *Compiler, scope: *Scope, node: *const c.pm_and_node_t) !*Insn {

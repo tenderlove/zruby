@@ -713,6 +713,7 @@ pub const Runtime = struct {
         iseq: struct { iseq: Value, cref: Value, arity: i32 },
         frame_special: struct { kind: RMethodDef.Kind, arity: i32 },
         zsuper,
+        existing: Value,
     };
 
     /// Build a body and the entry that names it, and install the entry on `class`.
@@ -729,6 +730,7 @@ pub const Runtime = struct {
             .iseq => |i| try RMethodDef.initISeq(&self.heap, i.iseq, i.cref, i.arity, id),
             .frame_special => |f| try RMethodDef.initFrameSpecial(&self.heap, f.kind, f.arity, id),
             .zsuper => try RMethodDef.initZSuper(&self.heap, id),
+            .existing => |d| d,
         });
         const entry = scope.holdRef(try RMethod.init(&self.heap, def.get(), cls.get(), id, visibility, self.booting));
 
@@ -744,6 +746,41 @@ pub const Runtime = struct {
         const cr = scope.holdRef(cref);
         const def = scope.holdRef(try RMethodDef.initISeq(&self.heap, iseq, cr.get(), 0, RMethod.no_name));
         return RMethod.init(&self.heap, def.get(), cr.get().cast(RCRef).crefClass(), RMethod.no_name, .public, self.booting);
+    }
+
+    pub fn aliasMethod(self: *Runtime, cref: Value, new_name: Value, old_name: Value) !void {
+        const scope = self.heap.scope();
+        defer scope.release();
+        // Interning a String name allocates, so none of the three can stay a bare copy.
+        const cr = scope.holdRef(cref);
+        const new_v = scope.holdRef(new_name);
+        const old_v = scope.holdRef(old_name);
+
+        const alias_id = try self.nameArgToId(new_v.get());
+        const original_id = try self.nameArgToId(old_v.get());
+        return self.aliasMethodId(cr.get().cast(RCRef).crefClass(), alias_id, original_id);
+    }
+
+    /// CRuby's `rb_alias` (`../ruby/vm_method.c:2857`): a second entry over the same
+    /// def, carrying its own name while the def keeps the original's `original_id`.
+    pub fn aliasMethodId(self: *Runtime, class: Value, alias_id: SymbolId, original_id: SymbolId) !void {
+        if (class.isFrozen()) return self.raiseFrozen(class);
+
+        const found = self.findInstanceMethod(class, original_id) orelse
+            return self.raiseUndefinedMethod(class, original_id);
+
+        // The last delegating entry on the way up decides visibility, matching CRuby:
+        // a `public :foo` below a `private :foo` does not carry into the alias.
+        var visi: ?RMethod.Visibility = null;
+        const orig = self.resolveZSuperVisi(found, &visi) orelse
+            return self.raiseUndefinedMethod(class, original_id);
+
+        return self.defineEntry(
+            class,
+            alias_id,
+            .{ .existing = orig.cast(RMethod).def },
+            visi orelse orig.cast(RMethod).visibility,
+        );
     }
 
     pub fn defineISeqMethod(self: *Runtime, cref: Value, id: SymbolId, iseq: Value, arity: i32) !void {
@@ -991,9 +1028,16 @@ pub const Runtime = struct {
     }
 
     pub fn resolveZSuper(self: *Runtime, entry: Value) ?Value {
+        var ignored: ?RMethod.Visibility = null;
+        return self.resolveZSuperVisi(entry, &ignored);
+    }
+
+    /// `resolveZSuper`, also reporting the last delegating entry's visibility.
+    pub fn resolveZSuperVisi(self: *Runtime, entry: Value, visi: *?RMethod.Visibility) ?Value {
         var v = entry;
         while (v.cast(RMethod).body().kind == .zsuper) {
             const e = v.cast(RMethod);
+            visi.* = e.visibility;
             v = self.findInstanceMethod(e.owner.cast(RClass).super, e.body().original_id) orelse
                 return null;
         }
@@ -1027,12 +1071,17 @@ pub const Runtime = struct {
         }
     }
 
-    pub fn exportMethod(self: *Runtime, class: Value, id: SymbolId, visi: RMethod.Visibility) !void {
-        const found = self.findInstanceMethod(class, id) orelse return self.raisef(
+    fn raiseUndefinedMethod(self: *Runtime, class: Value, id: SymbolId) Error {
+        return self.raisef(
             self.eNameError,
             "undefined method '{s}' for class '{s}'",
             .{ self.symbols.nameOf(id), class.cast(RClass).class2name() },
         );
+    }
+
+    pub fn exportMethod(self: *Runtime, class: Value, id: SymbolId, visi: RMethod.Visibility) !void {
+        const found = self.findInstanceMethod(class, id) orelse
+            return self.raiseUndefinedMethod(class, id);
 
         // What makes `private :foo` idempotent instead of stacking an entry per call.
         if (found.cast(RMethod).visibility == visi) return;

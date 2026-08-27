@@ -312,6 +312,227 @@ test "Object#method raises for a name nothing defines, and Method has no allocat
     try expectRaised(vm.rt, &vm.rt.eTypeError, "allocator undefined for Method", vm.evalString(mem, "Method.new"));
 }
 
+test "alias installs a second entry over the original's body" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    const rt = vm.rt;
+
+    const id_foo = try rt.intern("foo");
+    const id_bar = try rt.intern("bar");
+    const id_a = try rt.intern("A");
+
+    _ = try vm.evalString(mem,
+        \\class A
+        \\  def foo
+        \\    1
+        \\  end
+        \\  alias bar foo
+        \\end
+    );
+
+    const cls_a = rt.constGet(id_a).?;
+    const foo = rt.findInstanceMethod(cls_a, id_foo).?;
+    const bar = rt.findInstanceMethod(cls_a, id_bar).?;
+
+    // Two entries, one def.
+    try testing.expect(foo != bar);
+    try testing.expectEqual(foo.cast(RMethod).def, bar.cast(RMethod).def);
+    try testing.expectEqual(id_bar, bar.cast(RMethod).name);
+    try testing.expectEqual(cls_a, bar.cast(RMethod).owner);
+    try testing.expectEqual(id_foo, bar.cast(RMethod).body().original_id);
+    try testing.expectEqual(1, (try vm.evalString(mem, "A.new.bar")).toInt());
+}
+
+test "an alias keeps the body it was made from when the original is redefined" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    _ = try vm.evalString(mem,
+        \\class A
+        \\  def foo
+        \\    1
+        \\  end
+        \\  alias bar foo
+        \\end
+        \\class A
+        \\  def foo
+        \\    2
+        \\  end
+        \\end
+    );
+
+    // Every redefinition installs a fresh entry, so the alias still names its own def.
+    try testing.expectEqual(2, (try vm.evalString(mem, "A.new.foo")).toInt());
+    try testing.expectEqual(1, (try vm.evalString(mem, "A.new.bar")).toInt());
+}
+
+test "an alias chain flattens onto one def, and an alias of an inherited method lands on the subclass" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    const rt = vm.rt;
+
+    const id_foo = try rt.intern("foo");
+    const id_b2 = try rt.intern("b2");
+    const id_bar = try rt.intern("bar");
+    const id_a = try rt.intern("A");
+    const id_c = try rt.intern("C");
+
+    _ = try vm.evalString(mem,
+        \\class A
+        \\  def foo
+        \\    3
+        \\  end
+        \\  alias b1 foo
+        \\  alias b2 b1
+        \\end
+        \\class C < A
+        \\  alias bar foo
+        \\end
+    );
+
+    const cls_a = rt.constGet(id_a).?;
+    const cls_c = rt.constGet(id_c).?;
+
+    // Aliasing an alias shares the one body; there is nothing to unwrap.
+    const b2 = rt.findInstanceMethod(cls_a, id_b2).?;
+    try testing.expectEqual(rt.findInstanceMethod(cls_a, id_foo).?.cast(RMethod).def, b2.cast(RMethod).def);
+    try testing.expectEqual(id_foo, b2.cast(RMethod).body().original_id);
+    try testing.expectEqual(3, (try vm.evalString(mem, "A.new.b2")).toInt());
+
+    // The entry goes in the aliasing class, so the parent never sees the new name.
+    const bar = rt.findInstanceMethod(cls_c, id_bar).?;
+    try testing.expectEqual(cls_c, bar.cast(RMethod).owner);
+    try testing.expect(rt.findInstanceMethod(cls_a, id_bar) == null);
+    try testing.expectEqual(3, (try vm.evalString(mem, "C.new.bar")).toInt());
+}
+
+test "an alias of a private method is private, and the last delegating entry decides" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    const rt = vm.rt;
+
+    const id_bar = try rt.intern("bar");
+    const id_a = try rt.intern("A");
+    const id_d = try rt.intern("D");
+
+    _ = try vm.evalString(mem,
+        \\class A
+        \\  def foo
+        \\    1
+        \\  end
+        \\  private :foo
+        \\  alias bar foo
+        \\end
+    );
+    try testing.expectEqual(
+        RMethod.Visibility.private,
+        rt.findInstanceMethod(rt.constGet(id_a).?, id_bar).?.cast(RMethod).visibility,
+    );
+
+    // The last delegating entry up the chain wins: `Q`'s `private` sits above `R`'s
+    // `public`. `A` above cannot show this — its `private` mutated in place, so there
+    // is no delegating entry at all.
+    _ = try vm.evalString(mem,
+        \\class P
+        \\  def foo
+        \\    1
+        \\  end
+        \\end
+        \\class Q < P
+        \\  private :foo
+        \\end
+        \\class R < Q
+        \\  public :foo
+        \\end
+        \\class D < R
+        \\  alias bar foo
+        \\end
+    );
+    try testing.expectEqual(
+        RMethod.Visibility.private,
+        rt.findInstanceMethod(rt.constGet(id_d).?, id_bar).?.cast(RMethod).visibility,
+    );
+}
+
+test "an alias written in a module is owned by the module and found by every includer" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    const rt = vm.rt;
+
+    const id_hello = try rt.intern("hello");
+    const id_m = try rt.intern("M");
+
+    _ = try vm.evalString(mem,
+        \\module M
+        \\  def hi
+        \\    5
+        \\  end
+        \\  alias hello hi
+        \\end
+        \\class A
+        \\  include M
+        \\end
+        \\class B
+        \\  include M
+        \\end
+    );
+
+    const mod_m = rt.constGet(id_m).?;
+    try testing.expectEqual(mod_m, rt.findInstanceMethod(mod_m, id_hello).?.cast(RMethod).owner);
+    try testing.expectEqual(5, (try vm.evalString(mem, "A.new.hello")).toInt());
+    try testing.expectEqual(5, (try vm.evalString(mem, "B.new.hello")).toInt());
+    try testing.expectEqualStrings("M", (try vm.evalString(mem, "A.new.method(:hello).owner.name")).cast(RString).slice());
+}
+
+test "alias raises for a name nothing defines and for a frozen class" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    _ = try vm.evalString(mem, "class A\n  def foo\n    1\n  end\nend\n");
+    try expectRaised(vm.rt, &vm.rt.eNameError, "undefined method 'nope' for class 'A'", vm.evalString(mem, "class A\n  alias bar nope\nend\n"));
+
+    _ = try vm.evalString(mem, "A.freeze");
+    try expectRaised(vm.rt, &vm.rt.eFrozenError, "can't modify frozen Class: A", vm.evalString(mem, "class A\n  alias bar foo\nend\n"));
+}
+
+test "an aliased body stays alive after the original name is redefined" {
+    if (@import("build_options").gc_backend != .zig) return error.SkipZigTest;
+
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    vm.rt.gc.gc_stress = true;
+    vm.rt.gc.gc_compact = true;
+    defer {
+        vm.rt.gc.gc_stress = false;
+        vm.rt.gc.gc_compact = false;
+    }
+
+    // Under stress everything `aliasMethod` was handed moves underneath it, and
+    // afterwards the alias entry is all that names the first `foo`'s def.
+    _ = try vm.evalString(mem,
+        \\class A
+        \\  def foo
+        \\    4
+        \\  end
+        \\  alias bar foo
+        \\end
+        \\class A
+        \\  def foo
+        \\    9
+        \\  end
+        \\end
+    );
+    try testing.expectEqual(9, (try vm.evalString(mem, "A.new.foo")).toInt());
+    try testing.expectEqual(4, (try vm.evalString(mem, "A.new.bar")).toInt());
+}
 
 test "a method records whether it was defined during boot" {
     const mem = testing.allocator;

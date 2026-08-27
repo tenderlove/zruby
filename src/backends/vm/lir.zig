@@ -147,6 +147,7 @@ pub const LirInsn = union(enum) {
     newhash: struct { dst: Reg, size: Reg },
     newarray: struct { dst: Reg, size: Reg },
     aset: struct { recv: Reg, key: Reg, value: Reg },
+    alias: struct { cref: Reg, new_name: Reg, old_name: Reg },
     strivar: struct { recv: Reg, name: []const u8, src: Reg },
     ldrivar: struct { dst: Reg, recv: Reg, name: []const u8 },
     invokebuiltin: struct { index: u16, argc: u8 },
@@ -346,6 +347,12 @@ const Op = struct {
 
         switch (insn) {
             // Reads only.
+            .alias => |l| {
+                const h = node.data.alias;
+                op.addRead(l.cref, h.cref);
+                op.addRead(l.new_name, h.new_name);
+                op.addRead(l.old_name, h.old_name);
+            },
             .aset => |l| {
                 const h = node.data.aset;
                 op.addRead(l.recv, h.recv);
@@ -620,6 +627,11 @@ const LirAssembler = struct {
             // parameters into the entry copies.
             .phi, .getparam => {},
 
+            .alias => |x| try self.append(mem, insn, .{ .alias = .{
+                .cref = try site.read(x.cref),
+                .new_name = try site.read(x.new_name),
+                .old_name = try site.read(x.old_name),
+            } }),
             .aset => |x| try self.append(mem, insn, .{ .aset = .{
                 .recv = try site.read(x.recv),
                 .key = try site.read(x.key),
@@ -2363,6 +2375,13 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try writeReg(x.key, w);
             try w.print(", ", .{});
             try writeReg(x.value, w);
+        },
+        .alias => |x| {
+            try writeReg(x.cref, w);
+            try w.print(", ", .{});
+            try writeReg(x.new_name, w);
+            try w.print(", ", .{});
+            try writeReg(x.old_name, w);
         },
         .strivar => |x| {
             try writeReg(x.recv, w);

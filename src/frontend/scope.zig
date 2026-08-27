@@ -299,6 +299,14 @@ pub const Scope = struct {
         return node;
     }
 
+    pub fn pushAliasMethod(self: *Scope, cref: *Insn, new_name: *Insn, old_name: *Insn) !void {
+        _ = try self.pushInsn(.{ .alias = .{
+            .cref = cref,
+            .new_name = new_name,
+            .old_name = old_name,
+        } });
+    }
+
     fn pushVoidInsn(self: *Scope, insn: ir.Instruction) !void {
         const node = try self.makeInsn(insn);
         try self.recordMemoryEffect(node);

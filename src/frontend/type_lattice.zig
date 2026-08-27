@@ -133,6 +133,7 @@ fn transfer(insn: *Insn, types: []const TypeSet) TypeSet {
         .set_constant,
         .get_cbase,
         .getexception,
+        .alias,
         => .top,
     };
 }
