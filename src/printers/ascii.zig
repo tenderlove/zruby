@@ -4,6 +4,10 @@ const Function = function_mod.Function;
 const BasicBlock = @import("../frontend/basic_block.zig").BasicBlock;
 const ir = @import("../frontend/ir.zig");
 const source = @import("../source.zig");
+const memory_ssa = @import("../frontend/memory_ssa.zig");
+const MemoryAccess = memory_ssa.MemoryAccess;
+const effect = @import("../frontend/effect.zig");
+const AbstractHeap = effect.AbstractHeap;
 
 /// Dumps a CFG in Cranelift-ish `.clif` shape:
 ///
@@ -22,35 +26,57 @@ const source = @import("../source.zig");
 /// part you opened the dump to read. Same order `vm_interp.dumpISeq` walks in, so
 /// `--hir` and `--lir` list functions alike.
 pub fn print(cfg: *Function, w: *std.Io.Writer) !void {
-    try printWith(cfg, .{}, w);
+    try printTree(cfg, null, .{}, w);
 }
 
 /// `print` plus a `; path:line:column` column per instruction, from the
 /// function's origin table. Off by default: the coordinates are noise when you
 /// are reading the IR itself, and every existing dump would grow a column.
 pub fn printOrigins(cfg: *Function, w: *std.Io.Writer) !void {
-    try printWith(cfg, .{ .origins = true }, w);
+    try printTree(cfg, null, .{ .origins = true }, w);
+}
+
+/// The `--hir` entry point: honors every modifier. `--memory-ssa` needs an
+/// allocator to index the memory phis (which hang off no instruction), so this
+/// takes one; with that modifier off it allocates nothing and matches `print`.
+pub fn printHir(cfg: *Function, gpa: std.mem.Allocator, opts: Options, w: *std.Io.Writer) !void {
+    if (!opts.memory_ssa) return printTree(cfg, null, opts, w);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    try printTree(cfg, arena.allocator(), opts, w);
 }
 
 pub const Options = struct {
     origins: bool = false,
+    /// Annotate each instruction with its MemorySSA access, in the style of
+    /// LLVM's `-print-memoryssa`. See `printAccess` for the notation.
+    memory_ssa: bool = false,
 };
 
-fn printWith(cfg: *Function, opts: Options, w: *std.Io.Writer) !void {
-    try printOne(cfg, opts, w);
+/// Memory phis are keyed to no instruction — they sit at a block's header — so
+/// they are indexed by block. Empty (and never consulted) when `--memory-ssa`
+/// is off, in which case `a` is null.
+const PhiIndex = std.AutoHashMapUnmanaged(*BasicBlock, std.ArrayList(*MemoryAccess));
+
+fn printTree(cfg: *Function, a: ?std.mem.Allocator, opts: Options, w: *std.Io.Writer) !void {
+    // The phi index is per-function: each child carries its own memory table.
+    var phis: PhiIndex = .empty;
+    if (opts.memory_ssa) phis = try collectPhis(cfg, a.?);
+
+    try printOne(cfg, &phis, opts, w);
 
     for (cfg.children) |child| {
         try w.print("\n", .{});
-        try printWith(child, opts, w);
+        try printTree(child, a, opts, w);
     }
 }
 
-fn printOne(cfg: *Function, opts: Options, w: *std.Io.Writer) !void {
+fn printOne(cfg: *Function, phis: *const PhiIndex, opts: Options, w: *std.Io.Writer) !void {
     try w.print("function %{s}() {{\n", .{cfg.getName()});
 
     for (cfg.blocks, 0..) |bb, i| {
         if (i > 0) try w.print("\n", .{});
-        try printBlock(bb, cfg.origins, opts, w);
+        try printBlock(cfg, bb, phis, opts, w);
     }
 
     try w.print("}}\n", .{});
@@ -60,11 +86,36 @@ fn printOne(cfg: *Function, opts: Options, w: *std.Io.Writer) !void {
 /// space before the comment rather than a wrapped line.
 const origin_column = 48;
 
-fn printBlock(bb: *BasicBlock, origins: ?*const source.OriginTable, opts: Options, w: *std.Io.Writer) !void {
+fn printBlock(cfg: *Function, bb: *BasicBlock, phis: *const PhiIndex, opts: Options, w: *std.Io.Writer) !void {
+    const origins = cfg.origins;
     try w.print("block{d}:\n", .{bb.name});
+
+    // A block's memory phis lead its body, above the first instruction — they
+    // are the memory versions flowing in from the predecessors.
+    if (opts.memory_ssa) {
+        if (phis.get(bb)) |list| {
+            for (list.items) |phi| {
+                try w.print("; ", .{});
+                try printAccess(phi, w);
+                try w.print("\n", .{});
+            }
+        }
+    }
+
     var iter = bb.instructionIter(.{});
     while (iter.next()) |insn| {
         if (insn.alias != null) continue; // dead trivial phi, forwarded elsewhere
+
+        // The instruction's own access rides above it, LLVM-style, so it reads
+        // cleanly alongside an `--origins` column on the instruction line.
+        if (opts.memory_ssa) {
+            if (cfg.getMemoryAccess(insn)) |acc| {
+                try w.print("; ", .{});
+                try printAccess(acc, w);
+                try w.print("\n", .{});
+            }
+        }
+
         try w.print("    ", .{});
 
         if (opts.origins) {
@@ -96,6 +147,99 @@ fn printOrigin(id: source.OriginId, origins: ?*const source.OriginTable, w: *std
     const table = origins orelse return w.print("; -", .{});
     const loc = table.locate(id) orelse return w.print("; -", .{});
     try w.print("; {f}", .{loc});
+}
+
+// -------------------------------------------------------------------------
+// MemorySSA annotations (`--memory-ssa`)
+// -------------------------------------------------------------------------
+
+/// Memory phis appear in no per-instruction table, so gather them by walking
+/// the access graph out from every table entry (through `incoming` and phi
+/// inputs) and bucket them by the block they head.
+fn collectPhis(cfg: *Function, a: std.mem.Allocator) !PhiIndex {
+    var seen: std.AutoHashMapUnmanaged(*MemoryAccess, void) = .empty;
+    var work: std.ArrayList(*MemoryAccess) = .empty;
+
+    var it = cfg.memory_table.valueIterator();
+    while (it.next()) |acc| try work.append(a, acc.*);
+
+    var phis: PhiIndex = .empty;
+    while (work.pop()) |raw| {
+        const acc = raw.resolve();
+        if (try seen.fetchPut(a, acc, {}) != null) continue;
+
+        if (acc.incoming) |in| try work.append(a, in);
+        for (acc.phi_inputs.items) |in| try work.append(a, in);
+
+        if (acc.isPhi()) {
+            const gop = try phis.getOrPut(a, acc.block);
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            try gop.value_ptr.append(a, acc);
+        }
+    }
+    return phis;
+}
+
+/// Renders one memory access, LLVM `-print-memoryssa` style:
+///   * `1 = liveOnEntry`               — the memory state on function entry
+///   * `3 = MemoryDef(1) [Heap]`       — version 3 clobbers version 1 (on Heap)
+///   * `MemoryUse(3) [Heap]`           — a load reading version 3
+///   * `5 = MemoryPhi({block2,3},{block1,4}) [Heap]` — a merge of preds' versions
+/// The `[...]` names the abstract-heap leaves the access touches.
+fn printAccess(acc: *MemoryAccess, w: *std.Io.Writer) !void {
+    switch (acc.kind) {
+        .live_on_entry => try w.print("{d} = liveOnEntry", .{acc.id}),
+        .def => {
+            try w.print("{d} = MemoryDef(", .{acc.id});
+            try printIncoming(acc.incoming, w);
+            try w.print(") ", .{});
+            try printHeap(acc.heap, w);
+        },
+        .use => {
+            try w.print("MemoryUse(", .{});
+            try printIncoming(acc.incoming, w);
+            try w.print(") ", .{});
+            try printHeap(acc.heap, w);
+        },
+        .phi => {
+            try w.print("{d} = MemoryPhi(", .{acc.id});
+            for (acc.phi_inputs.items, 0..) |in, i| {
+                const r = in.resolve();
+                if (i > 0) try w.print(",", .{});
+                try w.print("{{block{d},{d}}}", .{ r.block.name, r.id });
+            }
+            try w.print(") ", .{});
+            try printHeap(acc.heap, w);
+        },
+    }
+}
+
+fn printIncoming(incoming: ?*MemoryAccess, w: *std.Io.Writer) !void {
+    const in = incoming orelse return w.print("?", .{});
+    const r = in.resolve();
+    if (r.kind == .live_on_entry) return w.print("liveOnEntry", .{});
+    try w.print("{d}", .{r.id});
+}
+
+/// The abstract-heap leaves this access touches, e.g. `[Locals]` or
+/// `[Locals|Heap]`.
+fn printHeap(heap: AbstractHeap, w: *std.Io.Writer) !void {
+    const leaves = [_]struct { h: AbstractHeap, name: []const u8 }{
+        .{ .h = .Locals, .name = "Locals" },
+        .{ .h = .Constant, .name = "Constant" },
+        .{ .h = .Heap, .name = "Heap" },
+        .{ .h = .Control, .name = "Control" },
+        .{ .h = .Allocator, .name = "Allocator" },
+    };
+    try w.print("[", .{});
+    var first = true;
+    for (leaves) |leaf| {
+        if (!heap.overlaps(leaf.h)) continue;
+        if (!first) try w.print("|", .{});
+        first = false;
+        try w.print("{s}", .{leaf.name});
+    }
+    try w.print("]", .{});
 }
 
 fn printOpnd(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
