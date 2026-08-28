@@ -6,6 +6,7 @@ const Value = @import("value.zig").Value;
 const RArray = @import("array.zig").RArray;
 const method = @import("method.zig");
 const io = @import("io.zig");
+const load = @import("load.zig");
 
 pub const PrimitiveFn = *const fn (*Runtime, []const Value) Error!Value;
 
@@ -28,6 +29,7 @@ pub const table = [_]Builtin{
     .{ .name = "rb_getiv", .func = &ivarGet, .arity = 2 },
     .{ .name = "rb_method_klass", .func = &methodKlass, .arity = 1 },
     .{ .name = "rb_method_body_owner", .func = &methodBodyOwner, .arity = 1 },
+    .{ .name = "rb_load_file", .func = &load.builtinLoadFile, .arity = 1 },
 };
 
 pub const Inlined = enum {
