@@ -132,6 +132,13 @@ pub const RArray = struct {
         arr.ptr().buffer().push(heap, hv.get());
     }
 
+    /// Append without growing: the caller sized the array with `init`. Allocates
+    /// nothing — unlike `push`, which may reallocate the buffer — so a walk over some
+    /// other object's storage stays valid across a run of these.
+    pub fn pushPresized(self: *const RArray, heap: *Heap, v: Value) void {
+        self.buffer().push(heap, v);
+    }
+
     pub fn len(self: *const RArray) usize {
         return self.buffer().len;
     }

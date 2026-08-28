@@ -1,0 +1,23 @@
+class Set
+  # `to_a` snapshots in insertion order, so this yields in insertion order too and a
+  # `delete` from inside the block cannot disturb the walk.
+  def each
+    to_a.each do |item|
+      yield item
+    end
+    self
+  end
+
+  def inspect
+    out = "Set["
+    first = true
+    each do |item|
+      out = out + ", " unless first
+      out = out + item.inspect
+      first = false
+    end
+    out + "]"
+  end
+
+  alias to_s inspect
+end

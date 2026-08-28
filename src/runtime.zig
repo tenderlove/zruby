@@ -18,6 +18,7 @@ const SymbolId = symbol.SymbolId;
 const SymbolTable = symbol.SymbolTable;
 const hash = @import("hash.zig");
 const RHash = hash.RHash;
+const RSet = hash.RSet;
 const RNumeric = @import("numeric.zig").RNumeric;
 const Sprintf = @import("sprintf.zig");
 const IO = @import("io.zig");
@@ -122,6 +123,7 @@ pub const Runtime = struct {
     cString: Value = Value.absent,
     cArray: Value = Value.absent,
     cHash: Value = Value.absent,
+    cSet: Value = Value.absent,
     cNumeric: Value = Value.absent,
     cInteger: Value = Value.absent,
     cFloat: Value = Value.absent,
@@ -224,6 +226,7 @@ pub const Runtime = struct {
         self.cRefinement = try self.defineClass("Refinement", self.cModule);
         self.cArray = try self.defineClass("Array", self.cObject);
         self.cHash = try self.defineClass("Hash", self.cObject);
+        self.cSet = try self.defineClass("Set", self.cObject);
         self.cNumeric = try self.defineClass("Numeric", self.cObject);
         self.cInteger = try self.defineClass("Integer", self.cNumeric);
         self.cFloat = try self.defineClass("Float", self.cNumeric);
@@ -272,6 +275,7 @@ pub const Runtime = struct {
         try Sprintf.initialize(self);
         try RArray.initialize(self);
         try RHash.initialize(self);
+        try RSet.initialize(self);
         try RClass.initialize(self);
         try RISeq.initialize(self);
         try RMethod.initialize(self);

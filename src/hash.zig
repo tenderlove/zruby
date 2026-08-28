@@ -7,6 +7,7 @@ const Heap = @import("heap.zig").Heap;
 const handle = @import("handle.zig");
 const SymbolId = @import("symbol.zig").SymbolId;
 const RString = @import("string.zig").RString;
+const RArray = @import("array.zig").RArray;
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const Error = runtime.Error;
@@ -218,6 +219,11 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         /// Whether `KeyOps` runs Ruby code.
         const dispatches = @hasDecl(KeyOps, "dispatches") and KeyOps.dispatches;
 
+        /// A record-less table: `Set`'s store. Membership is "the key landed an entry",
+        /// so there is nothing for `V` to be. Also picks the cell's layout tag, which
+        /// is what keeps `Value.isHash()` false for a set.
+        const is_set = V == void;
+
         /// What the key policy is handed. Nothing, unless it dispatches — then it is
         /// the runtime plus this hash's `compare_by_identity` mode (see `KeyCtx`).
         const Ctx = if (dispatches) KeyCtx else void;
@@ -317,7 +323,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
 
             const cell = try mem.allocCell(@sizeOf(Self));
             const self: *Self = @ptrCast(cell.ptr);
-            self.* = .{ .header = .{ .bits = .{ .layout = .hash }, .class = cls.get() } };
+            self.* = .{ .header = .{ .bits = .{ .layout = if (is_set) .set else .hash }, .class = cls.get() } };
             mem.writeRef(Value.fromHeapPtr(self), &self.table, table.get());
             return Value.fromHeapPtr(self);
         }
@@ -588,6 +594,8 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         /// The Zig bootstrap hook, unrelated to `hashInitialize` despite the word —
         /// the same collision `object.zig` has.
         pub fn initialize(rt: *Runtime) !void {
+            if (comptime is_set) return initializeSet(rt);
+
             // `RHash` only — the generic also backs classless tables like `SymbolIdHash`.
             comptime std.debug.assert(Self == RHash);
             try rt.defineAllocFunc(rt.cHash, hashAlloc);
@@ -603,6 +611,152 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             try rt.defineMethod(rt.cHash, "has_key?", hashIncludes);
             try rt.defineMethod(rt.cHash, "compare_by_identity", hashCompareById);
             try rt.defineMethod(rt.cHash, "compare_by_identity?", hashComparesById);
+        }
+
+        /// `initialize`'s `Set` half. `Set#each`, `#to_s` and `#inspect` need a block or
+        /// a loop, so they are in `builtin/set.rb` instead.
+        fn initializeSet(rt: *Runtime) !void {
+            comptime std.debug.assert(Self == RSet);
+            try rt.defineAllocFunc(rt.cSet, hashAlloc);
+            try rt.defineMethod(rt.cSet, "initialize", setInitialize);
+            try rt.defineMethod(rt.cSet, "add", setAdd);
+            try rt.defineMethod(rt.cSet, "<<", setAdd);
+            try rt.defineMethod(rt.cSet, "add?", setAddP);
+            try rt.defineMethod(rt.cSet, "include?", hashIncludes);
+            try rt.defineMethod(rt.cSet, "member?", hashIncludes);
+            try rt.defineMethod(rt.cSet, "===", hashIncludes);
+            try rt.defineMethod(rt.cSet, "delete", setDelete);
+            try rt.defineMethod(rt.cSet, "delete?", setDeleteP);
+            try rt.defineMethod(rt.cSet, "size", hashSize);
+            try rt.defineMethod(rt.cSet, "length", hashSize);
+            try rt.defineMethod(rt.cSet, "empty?", setEmpty);
+            try rt.defineMethod(rt.cSet, "clear", setClear);
+            try rt.defineMethod(rt.cSet, "to_a", setToA);
+            try rt.defineMethod(rt.cSet, "compare_by_identity", hashCompareById);
+            try rt.defineMethod(rt.cSet, "compare_by_identity?", hashComparesById);
+        }
+
+        /// `Set#initialize`: `Set.new` is empty, `Set.new(ary)` adds each element.
+        /// Ruby takes any enumerable; walking one needs a block, which a `NativeFn`
+        /// cannot see, so this takes an Array.
+        fn setInitialize(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+            comptime std.debug.assert(is_set);
+            if (args.len > 1) {
+                return rt.raisef(
+                    rt.eArgumentError,
+                    "wrong number of arguments (given {d}, expected 0..1)",
+                    .{args.len},
+                );
+            }
+            if (args.len == 0 or args[0].isNil()) return Value.qnil;
+            if (!args[0].isArray()) {
+                return rt.raisef(
+                    rt.eArgumentError,
+                    "value must be enumerable ({s} given)",
+                    .{rt.nameOfClassOf(args[0])},
+                );
+            }
+            if (recv.isFrozen()) return rt.raiseFrozen(recv);
+
+            const scope = rt.heap.scope();
+            defer scope.release();
+            const s = scope.hold(Self, recv);
+            const src = scope.hold(RArray, args[0]);
+
+            // Index-based, re-reading the length each round: `put` dispatches `hash`
+            // and `eql?`, so both objects move and the source may even be resized.
+            var i: usize = 0;
+            while (i < src.ptr().len()) : (i += 1) {
+                const elem = scope.holdRef(src.ptr().slice()[i]);
+                try s.ptr().put(rt, elem.get(), {});
+            }
+            return Value.qnil;
+        }
+
+        /// `Set#add`/`Set#<<`, answering with the set so calls chain.
+        fn setAdd(rt: *Runtime, recv: Value, item: Value) Error!Value {
+            comptime std.debug.assert(is_set);
+            if (recv.isFrozen()) return rt.raiseFrozen(recv);
+            const scope = rt.heap.scope();
+            defer scope.release();
+            const s = scope.hold(Self, recv);
+            try s.ptr().put(rt, item, {});
+            return s.get();
+        }
+
+        /// `Set#add?`: the set, or `nil` when the element was already a member.
+        fn setAddP(rt: *Runtime, recv: Value, item: Value) Error!Value {
+            comptime std.debug.assert(is_set);
+            if (recv.isFrozen()) return rt.raiseFrozen(recv);
+            const scope = rt.heap.scope();
+            defer scope.release();
+            const s = scope.hold(Self, recv);
+            const it = scope.holdRef(item);
+
+            // Two dispatching calls, so `s` is re-derived for the second.
+            if (try s.ptr().includes(rt, it.get())) return Value.qnil;
+            try s.ptr().put(rt, it.get(), {});
+            return s.get();
+        }
+
+        /// `Set#delete`, answering with the set whether or not anything went. Frozen is
+        /// checked up front, on a miss too, the way `Hash#delete` does.
+        fn setDelete(rt: *Runtime, recv: Value, item: Value) Error!Value {
+            comptime std.debug.assert(is_set);
+            if (recv.isFrozen()) return rt.raiseFrozen(recv);
+            const scope = rt.heap.scope();
+            defer scope.release();
+            const s = scope.hold(Self, recv);
+            _ = try s.ptr().delete(rt, item);
+            return s.get();
+        }
+
+        /// `Set#delete?`: the set, or `nil` when the element was not a member.
+        fn setDeleteP(rt: *Runtime, recv: Value, item: Value) Error!Value {
+            comptime std.debug.assert(is_set);
+            if (recv.isFrozen()) return rt.raiseFrozen(recv);
+            const scope = rt.heap.scope();
+            defer scope.release();
+            const s = scope.hold(Self, recv);
+            if ((try s.ptr().delete(rt, item)) == null) return Value.qnil;
+            return s.get();
+        }
+
+        /// `Set#empty?`
+        fn setEmpty(_: *Runtime, recv: Value) Error!Value {
+            comptime std.debug.assert(is_set);
+            return if (recv.cast(Self).size() == 0) Value.qtrue else Value.qfalse;
+        }
+
+        /// `Set#clear`
+        fn setClear(rt: *Runtime, recv: Value) Error!Value {
+            comptime std.debug.assert(is_set);
+            if (recv.isFrozen()) return rt.raiseFrozen(recv);
+            const scope = rt.heap.scope();
+            defer scope.release();
+            const s = scope.hold(Self, recv);
+            try s.ptr().clear(&rt.heap);
+            return s.get();
+        }
+
+        /// `Set#to_a`, in insertion order — which is also what `Set#each` yields, since
+        /// `builtin/set.rb` walks this.
+        fn setToA(rt: *Runtime, recv: Value) Error!Value {
+            comptime std.debug.assert(is_set);
+            const scope = rt.heap.scope();
+            defer scope.release();
+            const s = scope.hold(Self, recv);
+            // Sized to the whole set, so the fill below pushes into spare capacity.
+            // Nothing in the loop allocates — `ArrayBuffer.push` only stores, through a
+            // barrier that cannot collect — which is what lets the iterator's raw
+            // pointer survive the walk.
+            const arr = scope.hold(RArray, try RArray.init(&rt.heap, s.ptr().size(), rt.cArray));
+
+            var it = s.ptr().iterator();
+            while (it.next() catch unreachable) |pair| {
+                arr.ptr().pushPresized(&rt.heap, pair.key);
+            }
+            return arr.get();
         }
 
         // --- typed access over the monomorphic store ---
@@ -946,7 +1100,7 @@ pub const IdentityHash = Hash(Value, Value, DefaultKeyOps(Value));
 /// Classless — pass `Value.absent` as the class.
 pub const SymbolIdHash = Hash(SymbolId, Value, DefaultKeyOps(SymbolId));
 
-pub const SetTable = Hash(Value, void, ObjectKeyOps);
+pub const RSet = Hash(Value, void, ObjectKeyOps);
 
 test "a frozen hash raises FrozenError from every mutator" {
     const rt = try runtime.bootedRuntime(testing.allocator);
@@ -972,7 +1126,7 @@ test "SetTable: value-less, and toggles compare_by_identity like a hash" {
 
     const scope = rt.heap.scope();
     defer scope.release();
-    const s = scope.hold(SetTable, try SetTable.init(&rt.heap, 0, Value.absent));
+    const s = scope.hold(RSet, try RSet.init(&rt.heap, 0, Value.absent));
     const a = scope.holdRef(try rt.newString("x"));
     const b = scope.holdRef(try rt.newString("x"));
 
@@ -1207,6 +1361,8 @@ fn getPower2(hint: usize) usize {
 
 const testing = std.testing;
 const RClass = @import("class.zig").RClass;
+const vm_interp = @import("backends/vm/interpreter.zig");
+const VM = vm_interp.VM;
 
 /// How the bins of `t` are divided up. A reused bin and a fresh one look the same to
 /// a caller, so bin reuse can only be checked by looking.
@@ -2499,4 +2655,162 @@ test "Hash#compare_by_identity: immediate keys are unaffected" {
     try testing.expectEqual(Value.fromInt(70), (try h.ptr().get(rt, Value.fromInt(7))).?);
     try h.ptr().put(rt, Value.fromInt(7), Value.fromInt(77));
     try testing.expectEqual(1, h.ptr().size()); // a rebind, not a second key
+}
+
+test "Set: we can make one" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.fromInt(0), try vm.evalString(mem, "s = Set.new; s.length"));
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "Set.new.empty?"));
+}
+
+test "Set: adding dedupes, and answers with the set so calls chain" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.fromInt(2), try vm.evalString(mem,
+        \\s = Set.new
+        \\s << 1
+        \\s.add 2
+        \\s.add 1
+        \\s.length
+    ));
+    // `add` chains; `add?` is the same but answers nil on a member already there.
+    try testing.expectEqual(Value.fromInt(3), try vm.evalString(mem, "Set.new.add(1).add(2).add(3).size"));
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "s = Set.new; s << 1; s.add?(1).nil?"));
+    try testing.expectEqual(Value.fromInt(2), try vm.evalString(mem, "s = Set.new; s << 1; s.add?(2).length"));
+}
+
+test "Set: membership goes through hash and eql?, and compare_by_identity switches to identity" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "s = Set.new; s << 1; s.include?(1)"));
+    try testing.expectEqual(Value.qfalse, try vm.evalString(mem, "s = Set.new; s << 1; s.member?(9)"));
+    // `Set#===` is membership, not `Object#===`'s equality.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "s = Set.new; s << 1; s === 1"));
+
+    // Two equal strings are one member...
+    try testing.expectEqual(Value.fromInt(1), try vm.evalString(mem,
+        \\s = Set.new
+        \\s << "x"
+        \\s << "x"
+        \\s.length
+    ));
+    // ...until the set compares by identity, where they are two.
+    try testing.expectEqual(Value.fromInt(2), try vm.evalString(mem,
+        \\s = Set.new
+        \\s.compare_by_identity
+        \\s << "x".to_s
+        \\s << "x".to_s
+        \\s.length
+    ));
+    try testing.expectEqual(Value.qfalse, try vm.evalString(mem, "Set.new.compare_by_identity?"));
+}
+
+test "Set: deleting answers with the set, delete? with nil on a miss" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // `delete` answers with the set whether or not anything went.
+    try testing.expectEqual(Value.fromInt(1), try vm.evalString(mem, "s = Set.new; s << 1; s << 2; s.delete(1).length"));
+    try testing.expectEqual(Value.fromInt(2), try vm.evalString(mem, "s = Set.new; s << 1; s << 2; s.delete(9).length"));
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "s = Set.new; s << 1; s.delete?(9).nil?"));
+    try testing.expectEqual(Value.fromInt(0), try vm.evalString(mem, "s = Set.new; s << 1; s.delete?(1).length"));
+    try testing.expectEqual(Value.fromInt(0), try vm.evalString(mem, "s = Set.new; s << 1; s << 2; s.clear.size"));
+}
+
+test "Set: Set.new takes an array, dedupes it, and to_a gives insertion order back" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.fromInt(3), try vm.evalString(mem, "Set.new([1, 2, 2, 3]).length"));
+    try testing.expectEqual(Value.fromInt(0), try vm.evalString(mem, "Set.new(nil).length"));
+    try testing.expectEqual(Value.fromInt(3), try vm.evalString(mem, "Set.new([1, 2, 3]).to_a.length"));
+
+    // Insertion order, with a re-added element keeping its original place.
+    const order = try vm.evalString(mem,
+        \\s = Set.new([3, 1, 2])
+        \\s << 3
+        \\out = ""
+        \\s.to_a.each { |x| out = out + x.inspect }
+        \\out
+    );
+    try testing.expectEqualStrings("312", order.cast(RString).slice());
+
+    // Not an array, and too many arguments, are both ArgumentError.
+    try testing.expectEqual(Value.fromInt(1), try vm.evalString(mem,
+        \\begin
+        \\  Set.new(5)
+        \\rescue ArgumentError
+        \\  1
+        \\end
+    ));
+    try testing.expectEqual(Value.fromInt(1), try vm.evalString(mem,
+        \\begin
+        \\  Set.new(1, 2)
+        \\rescue ArgumentError
+        \\  1
+        \\end
+    ));
+}
+
+test "Set: each yields every member once, in insertion order" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.fromInt(6), try vm.evalString(mem,
+        \\n = 0
+        \\Set.new([1, 2, 3, 2]).each { |x| n = n + x }
+        \\n
+    ));
+    // `each` answers with the set.
+    try testing.expectEqual(Value.fromInt(3), try vm.evalString(mem, "Set.new([1, 2, 3]).each { |x| x }.length"));
+
+    const seen = try vm.evalString(mem,
+        \\out = ""
+        \\Set.new([3, 1, 2]).each { |x| out = out + x.inspect }
+        \\out
+    );
+    try testing.expectEqualStrings("312", seen.cast(RString).slice());
+}
+
+test "Set: inspect and to_s read Set[...]" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const empty = try vm.evalString(mem, "Set.new.inspect");
+    try testing.expectEqualStrings("Set[]", empty.cast(RString).slice());
+
+    const ints = try vm.evalString(mem, "Set.new([1, 2, 3]).inspect");
+    try testing.expectEqualStrings("Set[1, 2, 3]", ints.cast(RString).slice());
+
+    // Members are inspected, not to_s'd, so strings keep their quotes.
+    const strs = try vm.evalString(mem, "Set.new([\"a\", \"b\"]).to_s");
+    try testing.expectEqualStrings("Set[\"a\", \"b\"]", strs.cast(RString).slice());
+}
+
+test "Set: a set is not a hash, so the aset fast path cannot write into its store" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // The store holds no records, so `.aset`'s `isHash()` fast path writing one would
+    // corrupt the heap. The dedicated `.set` layout tag is what sends this to dispatch
+    // instead, where it lands on a missing method.
+    try testing.expectEqual(Value.fromInt(1), try vm.evalString(mem,
+        \\begin
+        \\  Set.new[1] = 2
+        \\rescue NoMethodError
+        \\  1
+        \\end
+    ));
 }

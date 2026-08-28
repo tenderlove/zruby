@@ -37,6 +37,7 @@ pub const Layout = enum(u8) {
     module,
     const_table,
     hash,
+    set,
     st_hash,
     method,
     method_def,
@@ -400,6 +401,7 @@ fn baseSizeOf(v: Value) usize {
         ),
         // The hash handle is fixed-size; its entries/bins live in the store below.
         .hash => @sizeOf(hash.RHash),
+        .set => @sizeOf(hash.RSet),
         // Variable-length: header + entries array + packed bins (see `hash.zig`).
         .st_hash => hash.stHashCellSize(v),
     };
@@ -469,7 +471,8 @@ pub fn forEachReference(
         },
         // Besides its class, a hash references its table and its default value. The
         // entries are scanned when the collector traces the table.
-        .hash => {
+        // A set's handle cell has the same shape, so `RHash` reads the same two slots.
+        .hash, .set => {
             const h = v.cast(hash.RHash);
             if (h.table.isHeapObject()) visit(ctx, &h.table);
             if (h.ifnone.isHeapObject()) visit(ctx, &h.ifnone);
@@ -534,7 +537,7 @@ pub fn forEachReference(
 
 pub fn finalize(v: Value) void {
     switch (v.header().bits.layout) {
-        .string, .array, .array_buffer, .class, .module, .iclass, .const_table, .hash, .st_hash, .method, .method_def, .bound_method, .iseq, .cref, .block, .object, .fields, .exception => {},
+        .string, .array, .array_buffer, .class, .module, .iclass, .const_table, .hash, .set, .st_hash, .method, .method_def, .bound_method, .iseq, .cref, .block, .object, .fields, .exception => {},
         .io => io.finalizeIO(v),
         .data => RData.runFree(v),
     }

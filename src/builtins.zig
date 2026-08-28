@@ -30,6 +30,7 @@ const features = [_]Feature{
     .{ .name = "method", .source = @embedFile("builtin/method.rb") },
     .{ .name = "nilclass", .source = @embedFile("builtin/nilclass.rb") },
     .{ .name = "array", .source = @embedFile("builtin/array.rb") },
+    .{ .name = "set", .source = @embedFile("builtin/set.rb") },
     .{ .name = "io", .source = @embedFile("builtin/io.rb") },
     .{ .name = "file", .source = @embedFile("builtin/file.rb") },
     .{ .name = "require", .source = @embedFile("builtin/require.rb") },
