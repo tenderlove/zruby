@@ -335,8 +335,7 @@ pub const VM = struct {
 
                 // Through `intoHandler`: a frozen class or an undefined original
                 // raises, and a raise that skips the rescue table is uncatchable.
-                self.rt.aliasMethod(cr.get().cast(RCRef).crefClass(),
-                    new_v.get().toSymbolId(), old_v.get().toSymbolId()) catch |err| {
+                self.rt.aliasMethod(cr.get().cast(RCRef).crefClass(), new_v.get().toSymbolId(), old_v.get().toSymbolId()) catch |err| {
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.opAt(pc);
                 };
