@@ -91,6 +91,7 @@ const method_mod = @import("../../method.zig");
 const object = @import("../../object.zig");
 const FieldLayout = @import("../../shape.zig").FieldLayout;
 const Gc = @import("../../gc.zig").Gc;
+const runtime_mod = @import("../../runtime.zig");
 const Runtime = @import("../../runtime.zig").Runtime;
 const NativeFn = @import("../../runtime.zig").NativeFn;
 const primitive = @import("../../primitive.zig");
@@ -511,15 +512,37 @@ pub const VM = struct {
                 // of that reads `self.sp`.
                 self.sp = sp;
 
-                // `findMethod` allocates nothing, so the entry and def pointers below
-                // are good until the first allocating step of whichever arm runs.
-                const mv = self.rt.findMethod(regs[0], info.name) orelse {
+                // `findMethod`, `superStart` and `findInstanceMethod` all allocate
+                // nothing, so the entry and def pointers below are good until the first
+                // allocating step of whichever arm runs.
+                const mv = if (info.flags.is_super) sup: {
+                    // The compiler rejects `super` in a block, so this slot is a method
+                    // entry; a block frame's holds an `RBlock`, which has none to read.
+                    const running = self.stack[fp + frame_method];
+                    std.debug.assert(running.header().bits.layout == .method);
+
+                    const start = self.rt.superStart(regs[0], running) orelse {
+                        const err = self.rt.raiseSuperOutsideMethod();
+                        try self.intoHandler(err, cursor, entry_sp);
+                        continue :vm v.opAt(pc);
+                    };
+                    // The name is the def's, not the call site's: an aliased method
+                    // resumes under the name it was originally defined as.
+                    const id = running.cast(RMethod).body().original_id;
+                    break :sup self.rt.findInstanceMethod(start, id) orelse {
+                        const err = self.rt.raiseNoSuperMethod(regs[0], id);
+                        try self.intoHandler(err, cursor, entry_sp);
+                        continue :vm v.opAt(pc);
+                    };
+                } else self.rt.findMethod(regs[0], info.name) orelse {
                     const err = self.rt.raiseNoMethod(regs[0], info.name);
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.opAt(pc);
                 };
                 // Before arity: a delegating entry has no arity of its own, and this
-                // is the order that answers NoMethodError when both are wrong.
+                // is the order that answers NoMethodError when both are wrong. A `super`
+                // site is a self call, so this skips it — `super` may target a private
+                // method, which is the whole point of `private` plus `super`.
                 if (!info.flags.self_call and mv.cast(RMethod).visibility == .private) {
                     const err = self.rt.raisePrivateMethod(regs[0], info.name);
                     try self.intoHandler(err, cursor, entry_sp);
@@ -4008,6 +4031,215 @@ test "a raise the table does not cover leaves eval" {
     try testing.expectError(error.RubyException, vm.eval(iseq));
     // Still in flight on the way out, which is what lets the caller report it.
     try testing.expectEqual(vm.rt.eRuntimeError, vm.rt.classOf(vm.rt.errinfo));
+}
+
+/// Turn every call site named `name`, at any nesting depth, into a `super` site.
+/// The compiler cannot emit one yet, and this exercises the interpreter's arm without
+/// waiting for it: `super` reads its target from the frame's entry, so the site's name
+/// stops mattering the moment the flag is set. Returns how many it flipped.
+///
+/// Allocates nothing, so no handle is needed for the recursion.
+fn flipToSuper(rt: *Runtime, iseq: *RISeq, name: SymbolId) usize {
+    var flipped: usize = 0;
+    for (iseq.callInfoSlice()) |*slot| {
+        var info = CallInfo.fromValue(slot.*);
+        if (info.name != name) continue;
+        info.flags.is_super = true;
+        slot.* = info.toValue();
+        flipped += 1;
+    }
+    for (iseq.childSlice()) |child| flipped += flipToSuper(rt, child.cast(RISeq), name);
+    return flipped;
+}
+
+test "a super call site resumes above the running entry's owner" {
+    const mem = testing.allocator;
+    const cfg = try function_mod.compileScope(mem,
+        \\ class A
+        \\   def foo
+        \\     10
+        \\   end
+        \\ end
+        \\ class B < A
+        \\   def foo
+        \\     placeholder
+        \\   end
+        \\ end
+        \\ B.new.foo
+    );
+    defer cfg.deinit();
+
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const scope = vm.rt.heap.scope();
+    defer scope.release();
+    const iseq = scope.hold(RISeq, try encode(mem, vm.rt, cfg));
+
+    // Without the flip this raises NoMethodError for `placeholder`, so a flip that
+    // silently found nothing cannot pass.
+    try testing.expectEqual(1, flipToSuper(vm.rt, iseq.ptr(), try vm.rt.intern("placeholder")));
+    try testing.expectEqual(Value.fromInt(10), try vm.eval(iseq.get()));
+}
+
+test "one module's super site resumes differently for two includers" {
+    const mem = testing.allocator;
+    const cfg = try function_mod.compileScope(mem,
+        \\ module M
+        \\   def foo
+        \\     placeholder
+        \\   end
+        \\ end
+        \\ class A
+        \\   def foo
+        \\     1
+        \\   end
+        \\ end
+        \\ class B
+        \\   def foo
+        \\     2
+        \\   end
+        \\ end
+        \\ class C < A
+        \\   include M
+        \\ end
+        \\ class D < B
+        \\   include M
+        \\ end
+        \\ C.new.foo + D.new.foo * 10
+    );
+    defer cfg.deinit();
+
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const scope = vm.rt.heap.scope();
+    defer scope.release();
+    const iseq = scope.hold(RISeq, try encode(mem, vm.rt, cfg));
+    try testing.expectEqual(1, flipToSuper(vm.rt, iseq.ptr(), try vm.rt.intern("placeholder")));
+
+    // One entry cell in `M`'s table, reached from two chains, resuming at `A` for one
+    // receiver and `B` for the other. 1 + 2*10. Anything that derived the resume point
+    // from the entry alone would answer the same class twice.
+    try testing.expectEqual(Value.fromInt(21), try vm.eval(iseq.get()));
+}
+
+test "a super call site forwards the arguments at its own site" {
+    const mem = testing.allocator;
+    const cfg = try function_mod.compileScope(mem,
+        \\ class A
+        \\   def foo x
+        \\     x + 1
+        \\   end
+        \\ end
+        \\ class B < A
+        \\   def foo x
+        \\     placeholder(x * 10)
+        \\   end
+        \\ end
+        \\ B.new.foo 2
+    );
+    defer cfg.deinit();
+
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const scope = vm.rt.heap.scope();
+    defer scope.release();
+    const iseq = scope.hold(RISeq, try encode(mem, vm.rt, cfg));
+    try testing.expectEqual(1, flipToSuper(vm.rt, iseq.ptr(), try vm.rt.intern("placeholder")));
+
+    // The arity check runs against `A#foo`'s def, so a `super` whose argc did not
+    // survive the flag would raise ArgumentError rather than return 21.
+    try testing.expectEqual(Value.fromInt(21), try vm.eval(iseq.get()));
+}
+
+test "a super call site reaches a private method above it" {
+    const mem = testing.allocator;
+    const cfg = try function_mod.compileScope(mem,
+        \\ class A
+        \\   def foo
+        \\     7
+        \\   end
+        \\   private :foo
+        \\ end
+        \\ class B < A
+        \\   def foo
+        \\     placeholder
+        \\   end
+        \\ end
+        \\ B.new.foo
+    );
+    defer cfg.deinit();
+
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const scope = vm.rt.heap.scope();
+    defer scope.release();
+    const iseq = scope.hold(RISeq, try encode(mem, vm.rt, cfg));
+    try testing.expectEqual(1, flipToSuper(vm.rt, iseq.ptr(), try vm.rt.intern("placeholder")));
+
+    // `private` plus `super` is the ordinary way to wrap an inherited private method,
+    // so the visibility check must not apply here. It is skipped because a `super`
+    // site is a self call, not because the arm tests the flag a second time.
+    try testing.expectEqual(Value.fromInt(7), try vm.eval(iseq.get()));
+}
+
+test "a super call site with no method above it raises NoMethodError" {
+    const mem = testing.allocator;
+    const cfg = try function_mod.compileScope(mem,
+        \\ class A
+        \\   def foo
+        \\     placeholder
+        \\   end
+        \\ end
+        \\ A.new.foo
+    );
+    defer cfg.deinit();
+
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const scope = vm.rt.heap.scope();
+    defer scope.release();
+    const iseq = scope.hold(RISeq, try encode(mem, vm.rt, cfg));
+    try testing.expectEqual(1, flipToSuper(vm.rt, iseq.ptr(), try vm.rt.intern("placeholder")));
+
+    // Named for `foo`, the running entry's name — not `placeholder`, the site's.
+    try runtime_mod.expectRaised(
+        vm.rt,
+        &vm.rt.eNoMethodError,
+        "super: no superclass method 'foo' for an instance of A",
+        vm.eval(iseq.get()),
+    );
+}
+
+test "a super call site in a class body raises NoMethodError" {
+    const mem = testing.allocator;
+    const cfg = try function_mod.compileScope(mem,
+        \\ class A
+        \\   placeholder
+        \\ end
+    );
+    defer cfg.deinit();
+
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const scope = vm.rt.heap.scope();
+    defer scope.release();
+    const iseq = scope.hold(RISeq, try encode(mem, vm.rt, cfg));
+    try testing.expectEqual(1, flipToSuper(vm.rt, iseq.ptr(), try vm.rt.intern("placeholder")));
+
+    // A class body's frame entry carries `RMethod.no_name`, which is what makes this
+    // detectable without the compiler checking anything.
+    try runtime_mod.expectRaised(
+        vm.rt,
+        &vm.rt.eNoMethodError,
+        "super called outside of method",
+        vm.eval(iseq.get()),
+    );
 }
 
 test "eval balances the value stack across a frame" {

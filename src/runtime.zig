@@ -1183,22 +1183,38 @@ pub const Runtime = struct {
         return self.raiseWith(class, msg);
     }
 
-    /// `NoMethodError`, worded as CRuby words it: the receiver is named by what it is
-    /// when that reads better than naming its class.
-    pub fn raiseNoMethod(self: *Runtime, recv: Value, id: SymbolId) Error {
+    /// `NoMethodError` worded as CRuby words it, `prefix` naming the kind of miss. The
+    /// receiver half is CRuby's `%3$s%4$s` (`rb_make_no_method_exception`): named by what
+    /// it is where that reads better than naming its class.
+    fn raiseNoMethodAs(self: *Runtime, comptime prefix: []const u8, recv: Value, id: SymbolId) Error {
         const name = self.symbols.nameOf(id);
         const e = self.eNoMethodError;
-        if (recv == Value.qnil) return self.raisef(e, "undefined method '{s}' for nil", .{name});
-        if (recv == Value.qtrue) return self.raisef(e, "undefined method '{s}' for true", .{name});
-        if (recv == Value.qfalse) return self.raisef(e, "undefined method '{s}' for false", .{name});
+        if (recv == Value.qnil) return self.raisef(e, prefix ++ " '{s}' for nil", .{name});
+        if (recv == Value.qtrue) return self.raisef(e, prefix ++ " '{s}' for true", .{name});
+        if (recv == Value.qfalse) return self.raisef(e, prefix ++ " '{s}' for false", .{name});
         if (recv.isClass()) {
-            return self.raisef(e, "undefined method '{s}' for class {s}", .{ name, recv.cast(RClass).class2name() });
+            return self.raisef(e, prefix ++ " '{s}' for class {s}", .{ name, recv.cast(RClass).class2name() });
         }
         if (recv.isModule()) {
-            return self.raisef(e, "undefined method '{s}' for module {s}", .{ name, recv.cast(RClass).class2name() });
+            return self.raisef(e, prefix ++ " '{s}' for module {s}", .{ name, recv.cast(RClass).class2name() });
         }
-        if (recv == self.top_self) return self.raisef(e, "undefined method '{s}' for main", .{name});
-        return self.raisef(e, "undefined method '{s}' for an instance of {s}", .{ name, self.nameOfClassOf(recv) });
+        if (recv == self.top_self) return self.raisef(e, prefix ++ " '{s}' for main", .{name});
+        return self.raisef(e, prefix ++ " '{s}' for an instance of {s}", .{ name, self.nameOfClassOf(recv) });
+    }
+
+    pub fn raiseNoMethod(self: *Runtime, recv: Value, id: SymbolId) Error {
+        return self.raiseNoMethodAs("undefined method", recv, id);
+    }
+
+    /// `super` found no method above the running entry (`../ruby/vm_eval.c:995`).
+    pub fn raiseNoSuperMethod(self: *Runtime, recv: Value, id: SymbolId) Error {
+        return self.raiseNoMethodAs("super: no superclass method", recv, id);
+    }
+
+    /// `super` in a class body, a module body, or `eval` — the frame's entry carries
+    /// `RMethod.no_name` (`../ruby/vm_insnhelper.c:5086`).
+    pub fn raiseSuperOutsideMethod(self: *Runtime) Error {
+        return self.raiseWith(self.eNoMethodError, "super called outside of method");
     }
 
     /// `NoMethodError` for a private method reached through a non-`self` receiver,
