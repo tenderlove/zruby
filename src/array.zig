@@ -46,12 +46,58 @@ pub const RArray = struct {
         return recv.cast(Self).put(&rt.heap, index, v);
     }
 
+    /// `Array#delete`
+    fn arrayDelete(rt: *Runtime, recv: Value, item: Value) Error!Value {
+        const scope = rt.heap.scope();
+        defer scope.release();
+        const arr = scope.hold(Self, recv);
+        const target = scope.holdRef(item);
+        const last = scope.holdRef(Value.qnil);
+        var found = false;
+
+        var src: usize = 0;
+        var dst: usize = 0;
+        while (src < arr.ptr().len()) : (src += 1) {
+            const elem = scope.holdRef(arr.ptr().buffer().get(src));
+            if (try rt.equal(elem.get(), target.get())) {
+                // Checked here, not up front: a miss on a frozen array is legal.
+                if (arr.get().isFrozen()) return rt.raiseFrozen(arr.get());
+                last.set(elem.get());
+                found = true;
+                continue;
+            }
+            if (dst != src) arr.ptr().buffer().put(&rt.heap, dst, elem.get());
+            dst += 1;
+        }
+
+        if (!found) return Value.qnil;
+        arr.ptr().buffer().truncate(dst);
+        return last.get();
+    }
+
+    /// `Array#include?`
+    fn arrayIncludes(rt: *Runtime, recv: Value, item: Value) Error!Value {
+        const scope = rt.heap.scope();
+        defer scope.release();
+        const arr = scope.hold(Self, recv);
+        const target = scope.holdRef(item);
+
+        var i: usize = 0;
+        while (i < arr.ptr().len()) : (i += 1) {
+            const elem = scope.holdRef(arr.ptr().buffer().get(i));
+            if (try rt.equal(elem.get(), target.get())) return Value.qtrue;
+        }
+        return Value.qfalse;
+    }
+
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineAllocFunc(rt.cArray, arrayAlloc);
         try rt.defineMethod(rt.cArray, "length", arrayLength);
         try rt.defineMethod(rt.cArray, "[]", arrayGet);
         try rt.defineMethod(rt.cArray, "[]=", arraySet);
         try rt.defineMethod(rt.cArray, "<<", arrayPush);
+        try rt.defineMethod(rt.cArray, "delete", arrayDelete);
+        try rt.defineMethod(rt.cArray, "include?", arrayIncludes);
     }
 
     pub fn init(mem: *Heap, cap: usize, class: Value) !Value {
@@ -203,6 +249,14 @@ pub const ArrayBuffer = struct {
         self.len += 1;
     }
 
+    pub fn truncate(self: *ArrayBuffer, new_len: usize) void {
+        std.debug.assert(new_len <= self.len);
+        const slots = self.items();
+        var i = new_len;
+        while (i < self.len) : (i += 1) slots[i] = Value.qnil;
+        self.len = new_len;
+    }
+
     pub fn get(self: *ArrayBuffer, idx: usize) Value {
         std.debug.assert(idx < self.len); // bounds-checking is the caller's job
         return self.items()[idx];
@@ -226,6 +280,84 @@ const RClass = @import("class.zig").RClass;
 const RString = @import("string.zig").RString;
 const vm_interp = @import("backends/vm/interpreter.zig");
 const VM = vm_interp.VM;
+
+test "Array#delete removes every match and answers with the last one removed" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\x = [1, 2, 1, 3, 1]
+        \\removed = x.delete(1)
+        \\[removed, x.length, x[0], x[1]]
+    );
+    const arr = v.cast(RArray);
+    try testing.expectEqual(Value.fromInt(1), try arr.get(0));
+    try testing.expectEqual(Value.fromInt(2), try arr.get(1));
+    try testing.expectEqual(Value.fromInt(2), try arr.get(2));
+    try testing.expectEqual(Value.fromInt(3), try arr.get(3));
+}
+
+test "Array#delete compares with == , not identity" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // Two distinct String objects with equal contents: identity would miss.
+    const v = try vm.evalString(mem,
+        \\x = ["ab"]
+        \\removed = x.delete("a" + "b")
+        \\[x.length, removed == "ab"]
+    );
+    const arr = v.cast(RArray);
+    try testing.expectEqual(Value.fromInt(0), try arr.get(0));
+    try testing.expectEqual(Value.qtrue, try arr.get(1));
+}
+
+test "Array#delete answers nil on a miss, leaving the array alone" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\x = [1, 2]
+        \\[x.delete(9), x.length]
+    );
+    const arr = v.cast(RArray);
+    try testing.expectEqual(Value.qnil, try arr.get(0));
+    try testing.expectEqual(Value.fromInt(2), try arr.get(1));
+}
+
+test "Array#delete raises on a frozen array only when it would remove something" {
+    const rt = try runtime.bootedRuntime(testing.allocator);
+    defer rt.deinit();
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+    const arr = scope.holdRef(try rt.newArray(2));
+    _ = try rt.callRuby(arr.get(), "<<", &.{Value.fromInt(1)});
+    arr.get().freeze();
+
+    // A miss changes nothing, so it is not a modification.
+    try testing.expectEqual(Value.qnil, try rt.callRuby(arr.get(), "delete", &.{Value.fromInt(2)}));
+    try runtime.expectRaised(rt, &rt.eFrozenError, "can't modify frozen Array", rt.callRuby(arr.get(), "delete", &.{Value.fromInt(1)}));
+    try testing.expectEqual(Value.fromInt(1), try rt.callRuby(arr.get(), "length", &.{}));
+}
+
+test "Array#include? searches by ==" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\x = [1, "ab", 3]
+        \\[x.include?("a" + "b"), x.include?(2), [].include?(nil)]
+    );
+    const arr = v.cast(RArray);
+    try testing.expectEqual(Value.qtrue, try arr.get(0));
+    try testing.expectEqual(Value.qfalse, try arr.get(1));
+    try testing.expectEqual(Value.qfalse, try arr.get(2));
+}
 
 test "a frozen array raises FrozenError from every mutator" {
     const rt = try runtime.bootedRuntime(testing.allocator);

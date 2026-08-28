@@ -523,6 +523,15 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             return if (try recv.cast(Self).includes(rt, key)) Value.qtrue else Value.qfalse;
         }
 
+        /// `Hash#delete`
+        fn hashDelete(rt: *Runtime, recv: Value, key: Value) Error!Value {
+            if (recv.isFrozen()) return rt.raiseFrozen(recv);
+            const scope = rt.heap.scope();
+            defer scope.release();
+            const h = scope.hold(Self, recv);
+            return (try h.ptr().delete(rt, key)) orelse Value.qnil;
+        }
+
         /// `Hash#[]`: the value for `key`, or the default on a miss.
         fn hashAref(rt: *Runtime, recv: Value, key: Value) Error!Value {
             const scope = rt.heap.scope();
@@ -587,6 +596,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             try rt.defineMethod(rt.cHash, "size", hashSize);
             try rt.defineMethod(rt.cHash, "[]", hashAref);
             try rt.defineMethod(rt.cHash, "[]=", hashAset);
+            try rt.defineMethod(rt.cHash, "delete", hashDelete);
             try rt.defineMethod(rt.cHash, "include?", hashIncludes);
             try rt.defineMethod(rt.cHash, "member?", hashIncludes);
             try rt.defineMethod(rt.cHash, "key?", hashIncludes);
@@ -2389,6 +2399,35 @@ test "Hash#include? reports key presence, not value truthiness" {
         try testing.expectEqual(Value.qtrue, try rt.dispatch(m, h.get(), &.{Value.fromInt(1)}));
         try testing.expectEqual(Value.qfalse, try rt.dispatch(m, h.get(), &.{Value.fromInt(2)}));
     }
+}
+
+test "Hash#delete answers with the removed value, or nil when there was no entry" {
+    const rt = try runtime.bootedRuntime(testing.allocator);
+    defer rt.deinit();
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+    const h = scope.hold(RHash, try rt.newHash(0));
+    const id_delete = try rt.intern("delete");
+
+    try h.ptr().put(rt, Value.fromInt(1), Value.fromInt(42));
+    try testing.expectEqual(Value.qnil, try rt.dispatch(id_delete, h.get(), &.{Value.fromInt(2)}));
+    try testing.expectEqual(Value.fromInt(42), try rt.dispatch(id_delete, h.get(), &.{Value.fromInt(1)}));
+    try testing.expectEqual(@as(usize, 0), h.ptr().size());
+    // Gone for good: a second delete is a miss.
+    try testing.expectEqual(Value.qnil, try rt.dispatch(id_delete, h.get(), &.{Value.fromInt(1)}));
+}
+
+test "Hash#delete raises on a frozen hash even when the key is absent" {
+    const rt = try runtime.bootedRuntime(testing.allocator);
+    defer rt.deinit();
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+    const h = scope.hold(RHash, try rt.newHash(0));
+    h.get().freeze();
+
+    try runtime.expectRaised(rt, &rt.eFrozenError, "can't modify frozen Hash", rt.callRuby(h.get(), "delete", &.{Value.fromInt(1)}));
 }
 
 test "Hash#compare_by_identity: content-equal strings become distinct keys, and it rehashes" {
