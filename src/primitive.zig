@@ -30,6 +30,7 @@ pub const table = [_]Builtin{
     .{ .name = "rb_method_klass", .func = &methodKlass, .arity = 1 },
     .{ .name = "rb_method_body_owner", .func = &methodBodyOwner, .arity = 1 },
     .{ .name = "rb_load_file", .func = &load.builtinLoadFile, .arity = 1 },
+    .{ .name = "rb_find_feature", .func = &load.builtinFindFeature, .arity = 1 },
 };
 
 pub const Inlined = enum {

@@ -5,6 +5,7 @@ const Error = runtime.Error;
 const Value = @import("value.zig").Value;
 const RString = @import("string.zig").RString;
 const Compiler = @import("frontend/compiler.zig").Compiler;
+const RArray = @import("array.zig").RArray;
 
 /// `Primitive.rb_load_file(path)`
 pub fn builtinLoadFile(rt: *Runtime, args: []const Value) Error!Value {
@@ -38,6 +39,78 @@ pub fn builtinLoadFile(rt: *Runtime, args: []const Value) Error!Value {
 
     _ = try vm.callISeqMethod(method.get(), rt.top_self, &.{});
     return .qtrue;
+}
+
+/// `Primitive.rb_find_feature(feature)` — canonical absolute path, or nil.
+///
+/// A feature with a directory part resolves against the cwd; a bare one is looked up
+/// in `$LOAD_PATH`. Each candidate is tried as given, then with `.rb` appended.
+pub fn builtinFindFeature(rt: *Runtime, args: []const Value) Error!Value {
+    if (!args[0].isString()) {
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(args[0])});
+    }
+
+    // Copied out first: resolving allocates the result string, which can move this.
+    var featbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const feature_in = args[0].cast(RString).slice();
+    if (feature_in.len >= featbuf.len) return .qnil;
+    @memcpy(featbuf[0..feature_in.len], feature_in);
+    const feature = featbuf[0..feature_in.len];
+
+    if (isPathish(feature)) return resolve(rt, feature);
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+    const load_path = scope.holdRef(rt.globalGet(try rt.intern("$LOAD_PATH")));
+    if (!load_path.get().isArray()) return .qnil;
+
+    var i: usize = 0;
+    while (i < load_path.get().cast(RArray).len()) : (i += 1) {
+        const entry = try load_path.get().cast(RArray).get(@intCast(i));
+        if (!entry.isString()) continue;
+
+        // Joined into a buffer, not a Ruby String: allocating here would move the array.
+        var joined: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = entry.cast(RString).slice();
+        if (dir.len + 1 + feature.len >= joined.len) continue;
+        @memcpy(joined[0..dir.len], dir);
+        joined[dir.len] = '/';
+        @memcpy(joined[dir.len + 1 ..][0..feature.len], feature);
+
+        const found = try resolve(rt, joined[0 .. dir.len + 1 + feature.len]);
+        if (!found.isNil()) return found;
+    }
+    return .qnil;
+}
+
+fn resolve(rt: *Runtime, candidate: []const u8) Error!Value {
+    if (try canonicalize(rt, candidate)) |v| return v;
+
+    var with_ext: [std.fs.max_path_bytes]u8 = undefined;
+    if (candidate.len + 3 >= with_ext.len) return .qnil;
+    @memcpy(with_ext[0..candidate.len], candidate);
+    @memcpy(with_ext[candidate.len..][0..3], ".rb");
+
+    return (try canonicalize(rt, with_ext[0 .. candidate.len + 3])) orelse .qnil;
+}
+
+/// `realpath` answers existence and canonical form in one call; null if it does not resolve.
+fn canonicalize(rt: *Runtime, path: []const u8) Error!?Value {
+    var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
+    if (path.len >= pathbuf.len) return null;
+    @memcpy(pathbuf[0..path.len], path);
+    pathbuf[path.len] = 0;
+
+    var out: [std.fs.max_path_bytes]u8 = undefined;
+    const resolved = std.c.realpath(@ptrCast(&pathbuf), &out) orelse return null;
+    return try rt.newString(std.mem.span(resolved));
+}
+
+/// A path to resolve against the cwd rather than search for. `~` is not expanded yet.
+fn isPathish(feature: []const u8) bool {
+    return std.mem.startsWith(u8, feature, "/") or
+        std.mem.startsWith(u8, feature, "./") or
+        std.mem.startsWith(u8, feature, "../");
 }
 
 fn readFile(rt: *Runtime, path_z: [*:0]const u8, path: []const u8) Error![]u8 {
@@ -83,6 +156,11 @@ const Fixture = struct {
     /// A Ruby string literal naming `name` inside the fixture dir.
     fn pathLiteral(self: Fixture, mem: std.mem.Allocator, name: []const u8) ![]u8 {
         return std.fmt.allocPrint(mem, "\"{s}/{s}\"", .{ self.dir, name });
+    }
+
+    /// `program` with `{[dir]s}` filled in, prefixed by a `$LOAD_PATH` push.
+    fn script(self: Fixture, mem: std.mem.Allocator, comptime program: []const u8) ![]u8 {
+        return std.fmt.allocPrint(mem, "$LOAD_PATH << \"{[dir]s}\"\n" ++ program, .{ .dir = self.dir });
     }
 
     fn deinit(self: *Fixture, mem: std.mem.Allocator) void {
@@ -191,4 +269,185 @@ test "loading a missing file raises LoadError" {
         \\end
     );
     try testing.expectEqual(2, caught.toInt());
+}
+
+test "require runs a feature once, then answers false" {
+    const mem = testing.allocator;
+
+    var fx = try Fixture.init(mem);
+    defer fx.deinit(mem);
+    try fx.write("dep.rb", "$dep_runs = ($dep_runs || 0) + 1\n");
+
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const src = try fx.script(mem,
+        \\first = require("dep")
+        \\again = require("dep")
+        \\[first, again, $dep_runs]
+    );
+    defer mem.free(src);
+
+    const out = try vm.evalString(mem, src);
+    try testing.expectEqual(Value.qtrue, try out.cast(RArray).get(0));
+    try testing.expectEqual(Value.qfalse, try out.cast(RArray).get(1));
+    try testing.expectEqual(1, (try out.cast(RArray).get(2)).toInt());
+}
+
+test "one file reached by two names loads once" {
+    const mem = testing.allocator;
+
+    var fx = try Fixture.init(mem);
+    defer fx.deinit(mem);
+    try fx.write("dep.rb", "$dep_runs = ($dep_runs || 0) + 1\n");
+
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // The bare feature, the same feature spelled with its suffix, and a
+    // cwd-relative path: canonicalizing before the index lookup collapses all three.
+    const src = try fx.script(mem,
+        \\require("dep")
+        \\require("dep.rb")
+        \\require("./{[dir]s}/dep.rb")
+        \\[$dep_runs, $LOADED_FEATURES.length]
+    );
+    defer mem.free(src);
+
+    const out = try vm.evalString(mem, src);
+    try testing.expectEqual(1, (try out.cast(RArray).get(0)).toInt());
+    try testing.expectEqual(1, (try out.cast(RArray).get(1)).toInt());
+}
+
+test "a circular require answers false instead of looping" {
+    const mem = testing.allocator;
+
+    var fx = try Fixture.init(mem);
+    defer fx.deinit(mem);
+    try fx.write("a.rb",
+        \\$a_runs = ($a_runs || 0) + 1
+        \\require "b"
+        \\$a_done = true
+        \\
+    );
+    try fx.write("b.rb",
+        \\$b_saw_a = require("a")
+        \\$b_saw_features = $LOADED_FEATURES.length
+        \\
+    );
+
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // `a` goes into `LOADING` before its body runs, so `b`'s require of `a` sees it.
+    const src = try fx.script(mem,
+        \\require "a"
+        \\[$a_runs, $b_saw_a, $a_done, $b_saw_features]
+    );
+    defer mem.free(src);
+
+    const out = try vm.evalString(mem, src);
+    try testing.expectEqual(1, (try out.cast(RArray).get(0)).toInt());
+    try testing.expectEqual(Value.qfalse, try out.cast(RArray).get(1));
+    try testing.expectEqual(Value.qtrue, try out.cast(RArray).get(2));
+    // Nothing has finished loading yet, so neither file is in the array — the
+    // in-progress marker lives in `LOADING`, as MRI's does in `loading_tbl`.
+    try testing.expectEqual(0, (try out.cast(RArray).get(3)).toInt());
+}
+
+test "a require that raises is not remembered as loaded" {
+    const mem = testing.allocator;
+
+    var fx = try Fixture.init(mem);
+    defer fx.deinit(mem);
+    try fx.write("flaky.rb",
+        \\$flaky_runs = ($flaky_runs || 0) + 1
+        \\raise ArgumentError, "flaky" if $flaky_runs == 1
+        \\
+    );
+
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const src = try fx.script(mem,
+        \\begin
+        \\  require "flaky"
+        \\rescue ArgumentError
+        \\  $rescued = true
+        \\end
+        \\[$rescued, require("flaky"), $flaky_runs, $LOADED_FEATURES.length]
+    );
+    defer mem.free(src);
+
+    const out = try vm.evalString(mem, src);
+    try testing.expectEqual(Value.qtrue, try out.cast(RArray).get(0));
+    // The retry runs the body again and succeeds this time.
+    try testing.expectEqual(Value.qtrue, try out.cast(RArray).get(1));
+    try testing.expectEqual(2, (try out.cast(RArray).get(2)).toInt());
+    // Only the successful load is recorded.
+    try testing.expectEqual(1, (try out.cast(RArray).get(3)).toInt());
+}
+
+test "requiring a feature that is not on the load path raises LoadError" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const caught = try vm.evalString(mem,
+        \\begin
+        \\  require "no_such_feature"
+        \\  1
+        \\rescue LoadError
+        \\  2
+        \\end
+    );
+    try testing.expectEqual(2, caught.toInt());
+}
+
+test "$LOADED_FEATURES records a canonical absolute path" {
+    const mem = testing.allocator;
+
+    var fx = try Fixture.init(mem);
+    defer fx.deinit(mem);
+    try fx.write("dep.rb", "1\n");
+
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const src = try fx.script(mem,
+        \\require "dep"
+        \\$LOADED_FEATURES[0]
+    );
+    defer mem.free(src);
+
+    const entry = try vm.evalString(mem, src);
+    const path = entry.cast(RString).slice();
+    try testing.expect(std.mem.startsWith(u8, path, "/"));
+    try testing.expect(std.mem.endsWith(u8, path, "/dep.rb"));
+}
+
+test "deleting a $LOADED_FEATURES entry makes the next require re-run the file" {
+    const mem = testing.allocator;
+
+    var fx = try Fixture.init(mem);
+    defer fx.deinit(mem);
+    try fx.write("dep.rb", "$dep_runs = ($dep_runs || 0) + 1\n");
+
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // The array is the authority, not a cache of one, so dropping the entry is
+    // enough to make the feature loadable again — as in MRI.
+    const src = try fx.script(mem,
+        \\require "dep"
+        \\$LOADED_FEATURES.delete($LOADED_FEATURES[0])
+        \\again = require("dep")
+        \\[again, $dep_runs, $LOADED_FEATURES.length]
+    );
+    defer mem.free(src);
+
+    const out = try vm.evalString(mem, src);
+    try testing.expectEqual(Value.qtrue, try out.cast(RArray).get(0));
+    try testing.expectEqual(2, (try out.cast(RArray).get(1)).toInt());
+    try testing.expectEqual(1, (try out.cast(RArray).get(2)).toInt());
 }

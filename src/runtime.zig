@@ -172,10 +172,9 @@ pub const Runtime = struct {
     global_variables: Value = Value.absent,
 
     id_initialize: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
-    /// `hash` and `eql?`, interned up front because `ObjectKeyOps` dispatches them
-    /// once per probe step and interning allocates.
     id_hash: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
     id_eql: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
+    id_eq: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
 
     /// The VM that executes `.iseq` methods, set by `VM.init`. `null` for test
     /// runtimes, where `dispatch` reports `error.NotImplemented` instead.
@@ -257,6 +256,7 @@ pub const Runtime = struct {
         self.id_initialize = try self.intern("initialize");
         self.id_hash = try self.intern("hash");
         self.id_eql = try self.intern("eql?");
+        self.id_eq = try self.intern("==");
 
         // Before `RObject.initialize`, which defines methods on it. `Object` includes
         // it, so everything inherits from `Object` finds them.
@@ -1082,6 +1082,11 @@ pub const Runtime = struct {
                 return null;
         }
         return v;
+    }
+
+    pub fn equal(self: *Runtime, a: Value, b: Value) Error!bool {
+        if (a.raw() == b.raw()) return true;
+        return (try self.dispatch(self.id_eq, a, &.{b})).isTruthy();
     }
 
     pub fn dispatch(self: *Runtime, id: SymbolId, recv: Value, args: []const Value) Error!Value {
