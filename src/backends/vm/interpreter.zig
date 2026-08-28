@@ -495,6 +495,7 @@ pub const VM = struct {
             .invokebuiltin => {
                 const x: InvokeBuiltin = @bitCast(v.words[pc]);
                 self.sp = sp;
+                self.fp = fp;
                 const result = primitive.table[x.index].func(self.rt, regs[0..x.argc]) catch |err| {
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.opAt(pc);

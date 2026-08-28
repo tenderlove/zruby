@@ -145,6 +145,8 @@ pub const Runtime = struct {
     eLocalJumpError: Value = Value.absent,
     eSystemStackError: Value = Value.absent,
     eIOError: Value = Value.absent,
+    eScriptError: Value = Value.absent,
+    eLoadError: Value = Value.absent,
 
     /// The in flight exception or `nil`
     errinfo: Value = Value.qnil,
@@ -246,6 +248,8 @@ pub const Runtime = struct {
         self.eLocalJumpError = try self.defineClass("LocalJumpError", self.eStandardError);
         self.eSystemStackError = try self.defineClass("SystemStackError", self.cException);
         self.eIOError = try self.defineClass("IOError", self.eStandardError);
+        self.eScriptError = try self.defineClass("ScriptError", self.cException);
+        self.eLoadError = try self.defineClass("LoadError", self.eScriptError);
 
         // The outermost lexical scope, now that there is an `Object` for it to name.
         self.top_cref = try RCRef.init(&self.heap, self.cObject, Value.qnil, .public);

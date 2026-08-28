@@ -73,6 +73,37 @@ pub const RException = struct {
 };
 
 const testing = std.testing;
+const VM = @import("backends/vm/interpreter.zig").VM;
+
+test "LoadError is under ScriptError, out of reach of a bare rescue" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // The whole point of the placement: a program that rescues StandardError, or
+    // rescues bare, must not absorb a failed require.
+    const caught = try vm.evalString(mem,
+        \\begin
+        \\  raise LoadError, "no such file"
+        \\rescue StandardError
+        \\  1
+        \\rescue ScriptError
+        \\  2
+        \\end
+    );
+    try testing.expectEqual(2, caught.toInt());
+
+    const bare = try vm.evalString(mem,
+        \\begin
+        \\  raise LoadError, "no such file"
+        \\rescue
+        \\  1
+        \\rescue Exception
+        \\  2
+        \\end
+    );
+    try testing.expectEqual(2, bare.toInt());
+}
 
 test "an exception holds its class and message, and both are traced" {
     const rt = try runtime.bootedRuntime(testing.allocator);
