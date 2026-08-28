@@ -323,9 +323,20 @@ pub const VM = struct {
             .alias => {
                 const x: Alias = @bitCast(v.words[pc]);
                 self.sp = sp;
+                const scope = self.rt.heap.scope();
+                defer scope.release();
+
+                const cr = scope.holdRef(regs[x.cref]);
+                const new_v = scope.holdRef(regs[x.new_name]);
+                const old_v = scope.holdRef(regs[x.old_name]);
+
+                std.debug.assert(new_v.get().isSymbol());
+                std.debug.assert(old_v.get().isSymbol());
+
                 // Through `intoHandler`: a frozen class or an undefined original
                 // raises, and a raise that skips the rescue table is uncatchable.
-                self.rt.aliasMethod(regs[x.cref], regs[x.new_name], regs[x.old_name]) catch |err| {
+                self.rt.aliasMethod(cr.get().cast(RCRef).crefClass(),
+                    new_v.get().toSymbolId(), old_v.get().toSymbolId()) catch |err| {
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.opAt(pc);
                 };

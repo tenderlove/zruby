@@ -761,22 +761,7 @@ pub const Runtime = struct {
         return RMethod.init(&self.heap, def.get(), cr.get().cast(RCRef).crefClass(), RMethod.no_name, .public, self.booting);
     }
 
-    pub fn aliasMethod(self: *Runtime, cref: Value, new_name: Value, old_name: Value) !void {
-        const scope = self.heap.scope();
-        defer scope.release();
-        // Interning a String name allocates, so none of the three can stay a bare copy.
-        const cr = scope.holdRef(cref);
-        const new_v = scope.holdRef(new_name);
-        const old_v = scope.holdRef(old_name);
-
-        const alias_id = try self.nameArgToId(new_v.get());
-        const original_id = try self.nameArgToId(old_v.get());
-        return self.aliasMethodId(cr.get().cast(RCRef).crefClass(), alias_id, original_id);
-    }
-
-    /// CRuby's `rb_alias` (`../ruby/vm_method.c:2857`): a second entry over the same
-    /// def, carrying its own name while the def keeps the original's `original_id`.
-    pub fn aliasMethodId(self: *Runtime, class: Value, alias_id: SymbolId, original_id: SymbolId) !void {
+    pub fn aliasMethod(self: *Runtime, class: Value, alias_id: SymbolId, original_id: SymbolId) !void {
         if (class.isFrozen()) return self.raiseFrozen(class);
 
         const found = self.findInstanceMethod(class, original_id) orelse
@@ -2503,7 +2488,7 @@ test "superStart on an alias resumes past the definition, not past the aliasing 
 
     const foo = try rt.intern("foo");
     const bar = try rt.intern("bar");
-    try rt.aliasMethodId(d.get(), bar, foo);
+    try rt.aliasMethod(d.get(), bar, foo);
 
     // The alias entry's owner is `D` — where the alias was written, not where the
     // definition lives. Resuming past `D` would find `M#foo` again and run it twice.
@@ -2533,7 +2518,7 @@ test "superStart on an alias of an inherited method resumes above the definer" {
 
     const foo = try rt.intern("foo");
     const bar = try rt.intern("bar");
-    try rt.aliasMethodId(d.get(), bar, foo);
+    try rt.aliasMethod(d.get(), bar, foo);
 
     const alias = rt.findInstanceMethod(d.get(), bar).?;
     try testing.expectEqual(top.get(), rt.superStartInChain(d.get(), alias).?);
