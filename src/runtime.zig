@@ -23,6 +23,7 @@ const RSet = hash.RSet;
 const RNumeric = @import("numeric.zig").RNumeric;
 const Sprintf = @import("sprintf.zig");
 const IO = @import("io.zig");
+const REncoding = @import("encoding.zig").REncoding;
 const version = @import("version.zig");
 const interp = @import("backends/vm/interpreter.zig");
 const VM = interp.VM;
@@ -136,11 +137,16 @@ pub const Runtime = struct {
     cFalseClass: Value = Value.absent,
     cSymbol: Value = Value.absent,
     cMethod: Value = Value.absent,
+    cEncoding: Value = Value.absent,
     mKernel: Value = Value.absent,
     mRubyVM: Value = Value.absent,
     cISeq: Value = Value.absent,
     cFrozenCore: Value = Value.absent,
     frozen_core: Value = Value.absent,
+
+    /// The 103 immortal `Encoding` objects, indexed by `encoding.Index`. A
+    /// `Value` field, so `forEachRoot` keeps them alive by reflection.
+    encodings: Value = Value.absent,
 
     cException: Value = Value.absent,
     eStandardError: Value = Value.absent,
@@ -287,6 +293,7 @@ pub const Runtime = struct {
         try RClass.initialize(self);
         try RISeq.initialize(self);
         try RMethod.initialize(self);
+        try REncoding.initialize(self);
 
         self.mRubyVM = try self.defineModule("RubyVM");
         self.cFrozenCore = try self.defineClassUnder(self.mRubyVM, "FrozenCore", self.cBasicObject);
@@ -1905,6 +1912,12 @@ test "method dispatch: definition, inheritance, and miss" {
     );
 }
 
+fn nonSingletonClassOf(v: Value) Value {
+    var c = v.header().class;
+    while (c.isHeapObject() and c.cast(RClass).attached != Value.absent) c = c.header().class;
+    return c;
+}
+
 test "the bootstrap classes including the knot Class.class == Class" {
     const mem = testing.allocator;
     const rt = try bootedRuntime(mem);
@@ -1929,7 +1942,7 @@ test "the bootstrap classes including the knot Class.class == Class" {
         // `superclassOf`, not the raw `super`: `Object` includes `Kernel`, so its own
         // `super` is that iclass and `BasicObject` is one link further up.
         try testing.expectEqual(c.super, c.class.superclassOf());
-        try testing.expectEqual(rt.cClass, c.class.cast(RClass).header.class);
+        try testing.expectEqual(rt.cClass, nonSingletonClassOf(c.class));
         try testing.expectEqualStrings(c.name, c.class.cast(RClass).class2name());
     }
 

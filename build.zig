@@ -232,6 +232,27 @@ pub fn build(b: *std.Build) void {
     exe.root_module.addImport("clap", clap.module("clap"));
     exe_test_mod.addImport("clap", clap.module("clap"));
 
+    // Encoding tables. Deliberately not on the default step: the output is
+    // committed, so an ordinary build never runs this, and CI checks the table
+    // rather than regenerating it. See `docs/encodings.md`.
+    const genenc = b.addExecutable(.{
+        .name = "genenc",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tool/genenc/main.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    const run_genenc = b.addRunArtifact(genenc);
+    run_genenc.addFileArg(b.path("tool/genenc/encodings.txt"));
+    const genenc_out = run_genenc.addOutputFileArg("table.zig");
+
+    const write_enc = b.addUpdateSourceFiles();
+    write_enc.addCopyFileToSource(genenc_out, "src/encoding/table.zig");
+
+    const genenc_step = b.step("gen-encodings", "Regenerate src/encoding/table.zig");
+    genenc_step.dependOn(&write_enc.step);
+
     // Under `-Dgc=mmtk`, build the Rust binding staticlib and link it (plus the
     // macOS system libs MMTk pulls in) into both the executable and the test
     // binary. cargo runs synchronously here, before the link step is scheduled,
