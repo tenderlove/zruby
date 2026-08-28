@@ -155,6 +155,7 @@ fn storeAddress(insn: *Insn) ?Address {
         .set_constant,
         .get_constant,
         .getexception,
+        .setexception,
         .makeblock,
         .checkblock,
         .blockself,

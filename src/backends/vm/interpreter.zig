@@ -279,6 +279,8 @@ pub const VM = struct {
     pub fn eval(self: *VM, iseq_val: Value) Error!Value {
         if (iseq_val.cast(RISeq).insn_len == 0) return error.EmptyISeq;
 
+        self.rt.errinfo = .qnil;
+
         const entry_sp = self.sp;
         const entry_fp = self.fp;
         defer {
@@ -952,11 +954,16 @@ pub const VM = struct {
             },
             .ldrexc => {
                 const x: GetException = @bitCast(v.words[pc]);
+                // A peek: `errinfo` stays set for as long as the handler runs, which
+                // is what makes a bare `raise` in there re-raise. `strexc` on the
+                // handler's way out puts back whatever was in flight before.
                 regs[x.dst] = self.rt.errinfo;
-                // Cleared here rather than at the end of the handler: the object is
-                // now in a register the root scan covers, and leaving `errinfo` set
-                // would let a later unwind re-deliver an exception already caught.
-                self.rt.errinfo = .qnil;
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
+            .strexc => {
+                const x: SetException = @bitCast(v.words[pc]);
+                self.rt.errinfo = regs[x.src];
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
@@ -1308,6 +1315,7 @@ pub const GetEp = packed struct(u64) { op: Op, dst: u8, depth: u16, _pad: u32 = 
 pub const GetLocal = packed struct(u64) { op: Op, dst: u8, ep: u8, offset: u16, _pad: u24 = 0 };
 pub const SetLocal = packed struct(u64) { op: Op, ep: u8, src: u8, offset: u16, _pad: u24 = 0 };
 pub const GetException = packed struct(u64) { op: Op, dst: u8, _pad: u48 = 0 };
+pub const SetException = packed struct(u64) { op: Op, src: u8, _pad: u48 = 0 };
 pub const NewHash = packed struct(u64) { op: Op, dst: u8, size: u8, _pad: u40 = 0 };
 pub const NewArray = packed struct(u64) { op: Op, dst: u8, size: u8, _pad: u40 = 0 };
 pub const Aset = packed struct(u64) { op: Op, recv: u8, key: u8, value: u8, _pad: u32 = 0 };
@@ -1360,6 +1368,7 @@ pub const Encoded = union(Op) {
     ldrlocal: GetLocal,
     strlocal: SetLocal,
     ldrexc: GetException,
+    strexc: SetException,
     newhash: NewHash,
     newarray: NewArray,
     aset: Aset,
@@ -1420,6 +1429,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .ldrlocal => .{ .ldrlocal = @bitCast(word) },
         .strlocal => .{ .strlocal = @bitCast(word) },
         .ldrexc => .{ .ldrexc = @bitCast(word) },
+        .strexc => .{ .strexc = @bitCast(word) },
         .newhash => .{ .newhash = @bitCast(word) },
         .newarray => .{ .newarray = @bitCast(word) },
         .aset => .{ .aset = @bitCast(word) },
@@ -1734,6 +1744,10 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
             .op = .ldrexc,
             .dst = try p.reg(x.dst),
         }),
+        .strexc => |x| @bitCast(SetException{
+            .op = .strexc,
+            .src = try p.reg(x.src),
+        }),
         .newhash => |x| @bitCast(NewHash{
             .op = .newhash,
             .dst = try p.reg(x.dst),
@@ -2039,6 +2053,7 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
         .invokebuiltin => |x| .{ .invokebuiltin = .{ .index = x.index, .argc = x.argc } },
         .strlocal => |x| .{ .strlocal = .{ .ep = x.ep, .offset = x.offset, .src = x.src } },
         .ldrexc => |x| .{ .ldrexc = .{ .dst = x.dst } },
+        .strexc => |x| .{ .strexc = .{ .src = x.src } },
         .ldrglobal => |x| .{ .ldrglobal = .{ .dst = x.dst, .name = try symbolAt(rt, iseq, x.sym) } },
         .strglobal => |x| .{ .strglobal = .{ .name = try symbolAt(rt, iseq, x.sym), .src = x.src } },
         .pusharg => |x| .{ .pusharg = .{ .src = x.src } },
@@ -2377,6 +2392,10 @@ test "every opcode round-trips its own fields" {
         .{
             .insn = .{ .ldrexc = .{ .dst = 8 } },
             .want = .{ .ldrexc = .{ .op = .ldrexc, .dst = 8 } },
+        },
+        .{
+            .insn = .{ .strexc = .{ .src = 3 } },
+            .want = .{ .strexc = .{ .op = .strexc, .src = 3 } },
         },
     };
 
@@ -3948,9 +3967,10 @@ test "a raise lands on a handler in the frame that raised" {
     const result = try vm.eval(iseq);
     try testing.expectEqualStrings("RuntimeError", result.cast(RString).slice());
 
-    // Consumed, not left in flight. A stale `errinfo` would be delivered again by
-    // the next unwind, to a handler for an exception that was already caught.
-    try testing.expectEqual(Value.qnil, vm.rt.errinfo);
+    // Still in flight: `ldrexc` is a peek, which is what lets a bare `raise` inside
+    // the handler re-raise. Putting it back is the compiler's job, on the handler's
+    // way out, and this hand-built pad has no `strexc`.
+    try testing.expectEqual(vm.rt.eRuntimeError, vm.rt.classOf(vm.rt.errinfo));
 }
 
 test "a raise crosses frames to the nearest enclosing handler" {
@@ -4005,7 +4025,7 @@ test "a raise crosses frames to the nearest enclosing handler" {
 
     const result = try vm.eval(top.get());
     try testing.expectEqualStrings("RuntimeError", result.cast(RString).slice());
-    try testing.expectEqual(Value.qnil, vm.rt.errinfo);
+    try testing.expectEqual(vm.rt.eRuntimeError, vm.rt.classOf(vm.rt.errinfo));
 }
 
 test "a handler resumes above the frame's slots, not on top of them" {

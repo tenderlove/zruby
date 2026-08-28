@@ -144,6 +144,7 @@ pub const LirInsn = union(enum) {
     ldrlocal: struct { dst: Reg, ep: Reg, offset: u16 },
     strlocal: struct { ep: Reg, offset: u16, src: Reg },
     ldrexc: struct { dst: Reg },
+    strexc: struct { src: Reg },
     newhash: struct { dst: Reg, size: Reg },
     newarray: struct { dst: Reg, size: Reg },
     aset: struct { recv: Reg, key: Reg, value: Reg },
@@ -387,6 +388,7 @@ const Op = struct {
             },
             .brif => |l| op.addRead(l.cond, node.data.cond.condition),
             .leave => |l| op.addRead(l.src, node.data.leave.in),
+            .strexc => |l| op.addRead(l.src, node.data.setexception.in),
             // The `*Insn` handed to `append` is the argument itself, not an
             // instruction that has one: this is the last point the value is checked
             // before the callee reads it off the stack.
@@ -665,6 +667,9 @@ const LirAssembler = struct {
             } }),
             .getexception => try self.append(mem, insn, .{ .ldrexc = .{
                 .dst = site.write(insn),
+            } }),
+            .setexception => |x| try self.append(mem, insn, .{ .strexc = .{
+                .src = try site.read(x.in),
             } }),
             .loadtrue => try self.append(mem, insn, .{ .ldrimm = .{
                 .dst = site.write(insn),
@@ -2357,6 +2362,7 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try writeReg(x.src, w);
         },
         .ldrexc => |x| try writeReg(x.dst, w),
+        .strexc => |x| try writeReg(x.src, w),
         .newhash => |x| {
             try writeReg(x.dst, w);
             try w.print(", ", .{});

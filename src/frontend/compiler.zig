@@ -262,6 +262,13 @@ pub const Compiler = struct {
         }
     }
 
+    /// Put back the `errinfo` that was in flight before the region at `floor`, for a
+    /// jump that leaves every region from there up without passing their normal exits.
+    fn restoreErrinfo(_: *Compiler, scope: *Scope, floor: usize) !void {
+        if (scope.rescue_saved.items.len <= floor) return;
+        try scope.pushSetException(scope.rescue_saved.items[floor]);
+    }
+
     const RescueArm = struct {
         block: *BasicBlock,
         clause: *const c.pm_rescue_node_t,
@@ -291,6 +298,14 @@ pub const Compiler = struct {
 
         // Nil fill any variables that haven't been defined yet
         try cc.seedEnv(scope);
+
+        // What a bare `raise` re-raises once this handler is done: nil, unless this
+        // `rescue` sits inside an enclosing one. Read at run time rather than tracked
+        // at compile time, so it is right however the region was entered — including
+        // a block whose caller is midway through a handler.
+        const saved = try scope.pushGetException();
+        try scope.rescue_saved.append(cc.allocator, saved);
+        defer _ = scope.rescue_saved.pop();
 
         const region = try cc.openRegion(scope);
         const pad = region.pad;
@@ -360,6 +375,9 @@ pub const Compiler = struct {
                 try scope.pushLoadNil();
 
             if (!scope.currentBlock().isTerminated()) {
+                // Leaving the handler puts back what was in flight before it, so the
+                // caught exception stops being what a later bare `raise` would raise.
+                try scope.pushSetException(saved);
                 try scope.pushJump(exit);
                 try phi_params.append(cc.allocator, val);
             }
@@ -419,8 +437,9 @@ pub const Compiler = struct {
         scope.ensure_depth = outer_depth;
         scope.ensure_loop_floor = outer_floor;
 
-        // Throw path. `getexception` clears `errinfo` before E runs, so a raise
-        // inside E replaces this exception rather than fighting with it.
+        // Throw path. The exception stays in flight while E runs, so a bare `raise`
+        // in there re-raises it and a fresh raise simply replaces it. Nothing restores
+        // afterwards: this path always re-raises, so there is no way out of it.
         scope.setCurrentBlock(region.pad);
         const exc = try scope.pushGetException();
         try cc.reloadLocalsInPad(scope, region.pad);
@@ -1387,10 +1406,12 @@ pub const Compiler = struct {
                 return error.NotImplementedError;
             } else {
                 const inreg = try cc.compileNode(scope, args[0]);
+                try cc.restoreErrinfo(scope, 0);
                 return try scope.pushLeaveFrom(inreg, depth);
             }
         } else {
             const nil = try scope.pushLoadNil();
+            try cc.restoreErrinfo(scope, 0);
             return try scope.pushLeaveFrom(nil, depth);
         }
     }
@@ -1415,6 +1436,8 @@ pub const Compiler = struct {
             frame.value_break = true;
             break :val_blk try cc.compileNode(scope, arg);
         } else try scope.pushLoadNil();
+
+        try cc.restoreErrinfo(scope, frame.rescue_floor);
 
         // Route the value into break_target's phi via Braun.
         try scope.writeVariable(frame.break_var, scope.currentBlock(), val);
@@ -1498,6 +1521,8 @@ pub const Compiler = struct {
                 _ = try cc.compileNode(scope, arg);
             }
         }
+
+        try cc.restoreErrinfo(scope, frame.rescue_floor);
 
         // pushJump fills the block, so any sentinel to hand back must be
         // pushed BEFORE the jump.

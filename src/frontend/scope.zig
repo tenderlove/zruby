@@ -35,6 +35,10 @@ pub const Scope = struct {
         break_target: *BasicBlock,
         break_var: []const u8,
         value_break: bool = false,
+        /// The height of `rescue_saved` when this loop opened. A `break` or `next`
+        /// leaves every `rescue` region opened above it, so it has to put back the
+        /// exception those regions' normal exits would have restored.
+        rescue_floor: usize,
     };
 
     insn_id: usize = 0,
@@ -73,6 +77,7 @@ pub const Scope = struct {
     currentDef: DefMap,
     incomplete_phis: std.AutoHashMapUnmanaged(*BasicBlock, std.StringHashMapUnmanaged(*Insn)) = .empty,
     loop_stack: std.ArrayList(LoopFrame) = .empty,
+    rescue_saved: std.ArrayList(*Insn) = .empty,
 
     next_mem_id: usize = 0,
     entry_mem: [TrackedHeap.count]*MemoryAccess = undefined,
@@ -704,6 +709,10 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .getexception = .{} });
     }
 
+    pub fn pushSetException(self: *Scope, in: *Insn) !void {
+        _ = try self.pushInsn(.{ .setexception = .{ .in = in } });
+    }
+
     pub fn newBlock(self: *Scope) !*BasicBlock {
         defer self.block_name += 1;
         const bb = try BasicBlock.initBlock(self.allocator, self.block_name, false);
@@ -733,6 +742,7 @@ pub const Scope = struct {
             .next_target = next_target,
             .break_target = break_target,
             .break_var = name,
+            .rescue_floor = self.rescue_saved.items.len,
         });
         return name;
     }
@@ -837,6 +847,8 @@ pub const Scope = struct {
         // the scope tears down.
         std.debug.assert(self.loop_stack.items.len == 0);
         self.loop_stack.deinit(self.allocator);
+        std.debug.assert(self.rescue_saved.items.len == 0);
+        self.rescue_saved.deinit(self.allocator);
 
         // Blocks and children are typically owned by a CFG at this point
         // (both moved out via toOwnedSlice in `cfg()`), leaving empty

@@ -54,6 +54,7 @@ pub const InstructionName = enum {
     new_hash,
     new_array,
     getexception,
+    setexception,
     phi,
     tst,
     isstring,
@@ -330,6 +331,10 @@ pub const Instruction = union(InstructionName) {
 
     getexception: struct {},
 
+    setexception: struct {
+        in: *Insn,
+    },
+
     phi: struct {
         params: std.ArrayList(*Insn),
     },
@@ -403,6 +408,7 @@ pub const Instruction = union(InstructionName) {
             .loadcref => "cref",
             .loadblock => "block",
             .getexception => "getexc",
+            .setexception => "setexc",
             .getparam => "param",
             .get_constant => "getconst",
             .set_constant => "setconst",
@@ -466,8 +472,10 @@ pub const Instruction = union(InstructionName) {
             .aset, .setiv => Effect.promote(.Heap),
             .getiv => Effect.readOnly(.Heap),
 
-            // Reads and clears `errinfo`
+            // Reads `errinfo`
             .getexception => Effect.promote(.Control),
+            // Writes `errinfo`
+            .setexception => Effect.writeOnly(.Control),
 
             // Terminators write `Control`
             .jump, .cond, .leave => Effect.writeOnly(.Control),
