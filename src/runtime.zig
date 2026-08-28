@@ -468,14 +468,21 @@ pub const Runtime = struct {
         }
     }
 
+    /// The node in `klass`'s ancestry that stands for `owner` — `owner` itself for a
+    /// class or module, or the iclass proxying it. `includeModule`'s duplicate check
+    /// keeps that node unique per chain, so the first hit is the only one.
+    fn chainNodeFor(klass: Value, owner: Value) ?Value {
+        var c = klass;
+        while (c.isHeapObject()) : (c = c.cast(RClass).super) {
+            if (c.resolveIClass() == owner) return c;
+        }
+        return null;
+    }
+
     /// Is `owner` already somewhere in `klass`'s ancestry? Compared through
     /// `resolveIClass`, so a module reached through an iclass counts as present.
     fn chainHas(klass: Value, owner: Value) bool {
-        var c = klass;
-        while (c.isHeapObject()) : (c = c.cast(RClass).super) {
-            if (c.resolveIClass() == owner) return true;
-        }
-        return false;
+        return chainNodeFor(klass, owner) != null;
     }
 
     pub fn includeModule(self: *Runtime, klass: Value, mod: Value) !void {
@@ -772,7 +779,7 @@ pub const Runtime = struct {
         // The last delegating entry on the way up decides visibility, matching CRuby:
         // a `public :foo` below a `private :foo` does not carry into the alias.
         var visi: ?RMethod.Visibility = null;
-        const orig = self.resolveZSuperVisi(found, &visi) orelse
+        const orig = self.resolveZSuperVisi(class, found, &visi) orelse
             return self.raiseUndefinedMethod(class, original_id);
 
         return self.defineEntry(
@@ -1020,25 +1027,46 @@ pub const Runtime = struct {
 
     /// Is `mod` in the receiver's ancestry?
     pub fn isKindOf(self: *const Runtime, recv: Value, mod: Value) bool {
-        var klass = self.classOf(recv);
-        while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
-            if (klass.resolveIClass() == mod) return true;
-        }
-        return false;
+        return chainNodeFor(self.classOf(recv), mod) != null;
     }
 
-    pub fn resolveZSuper(self: *Runtime, entry: Value) ?Value {
+    /// Where a `super` from `entry` resumes: the chain node one past the one `entry`
+    /// was found in. `chain` is the ancestry the finding lookup walked — `classOf(recv)`
+    /// for `findMethod`, the class itself for `findInstanceMethod`. `null` means there is
+    /// no enclosing method, which is `eval` and class and module bodies.
+    pub fn superStartInChain(self: *const Runtime, chain: Value, entry: Value) ?Value {
+        _ = self;
+        const e = entry.cast(RMethod);
+        if (e.name == RMethod.no_name) return null;
+        // A class or singleton owner names its own position: `includeModule` splices
+        // iclasses into `C.super`, so `owner.super` is already past them.
+        if (!e.owner.isModule()) return e.owner.cast(RClass).super;
+        // A module's entry is shared by every iclass proxying it, so the position has to
+        // come from this lookup's chain rather than the entry.
+        if (chainNodeFor(chain, e.owner)) |k| return k.cast(RClass).super;
+        // Only reachable if the module left the chain since the lookup — a frame whose
+        // method was redefined out from under it. Degrade rather than crash.
+        return e.owner.cast(RClass).super;
+    }
+
+    /// `superStartInChain` for an entry reached through `findMethod`.
+    pub fn superStart(self: *const Runtime, recv: Value, entry: Value) ?Value {
+        return self.superStartInChain(self.classOf(recv), entry);
+    }
+
+    pub fn resolveZSuper(self: *Runtime, chain: Value, entry: Value) ?Value {
         var ignored: ?RMethod.Visibility = null;
-        return self.resolveZSuperVisi(entry, &ignored);
+        return self.resolveZSuperVisi(chain, entry, &ignored);
     }
 
     /// `resolveZSuper`, also reporting the last delegating entry's visibility.
-    pub fn resolveZSuperVisi(self: *Runtime, entry: Value, visi: *?RMethod.Visibility) ?Value {
+    /// Terminates because every hop starts strictly further down `chain`.
+    pub fn resolveZSuperVisi(self: *Runtime, chain: Value, entry: Value, visi: *?RMethod.Visibility) ?Value {
         var v = entry;
         while (v.cast(RMethod).body().kind == .zsuper) {
-            const e = v.cast(RMethod);
-            visi.* = e.visibility;
-            v = self.findInstanceMethod(e.owner.cast(RClass).super, e.body().original_id) orelse
+            visi.* = v.cast(RMethod).visibility;
+            const start = self.superStartInChain(chain, v) orelse return null;
+            v = self.findInstanceMethod(start, v.cast(RMethod).body().original_id) orelse
                 return null;
         }
         return v;
@@ -1050,7 +1078,7 @@ pub const Runtime = struct {
     }
 
     pub fn dispatchEntry(self: *Runtime, entry: Value, id: SymbolId, recv: Value, args: []const Value) Error!Value {
-        const mv = self.resolveZSuper(entry) orelse return self.raiseNoMethod(recv, id);
+        const mv = self.resolveZSuper(self.classOf(recv), entry) orelse return self.raiseNoMethod(recv, id);
         const def = mv.cast(RMethod).body();
         if (def.arity >= 0 and @as(usize, @intCast(def.arity)) != args.len) {
             return self.raiseArity(args.len, def.arity);
@@ -2299,6 +2327,205 @@ test "the last include wins when two modules define the same method" {
 
     const obj = scope.holdRef(try rt.dispatch(try rt.intern("allocate"), cls.get(), &.{}));
     try testing.expectEqual(2, (try rt.dispatch(try rt.intern("foo"), obj.get(), &.{})).toInt());
+}
+
+fn superOf(n: Value) Value {
+    return n.cast(RClass).super;
+}
+
+test "superStart on a class-owned entry is the owner's own super" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+
+    const a = scope.holdRef(try rt.defineClass("A", rt.cObject));
+    try rt.defineMethod(a.get(), "foo", answers1);
+    const b = scope.holdRef(try rt.defineClass("B", a.get()));
+    try rt.defineMethod(b.get(), "foo", answers2);
+
+    const id = try rt.intern("foo");
+    const in_a = rt.findInstanceMethod(a.get(), id).?;
+    const in_b = rt.findInstanceMethod(b.get(), id).?;
+
+    // Reached from a `B` chain, `B`'s own entry still resumes at `A` — the owner names
+    // the position, so no walk happens.
+    try testing.expectEqual(a.get(), rt.superStartInChain(b.get(), in_b).?);
+    try testing.expectEqual(rt.cObject, rt.superStartInChain(b.get(), in_a).?);
+}
+
+test "superStart on a module-owned entry resumes past the includer's iclass" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+
+    const m = scope.holdRef(try rt.defineModule("M"));
+    try rt.defineMethod(m.get(), "foo", answers1);
+
+    const base = scope.holdRef(try rt.defineClass("Base", rt.cObject));
+    const c = scope.holdRef(try rt.defineClass("C", base.get()));
+    try rt.includeModule(c.get(), m.get());
+
+    const entry = rt.findInstanceMethod(c.get(), try rt.intern("foo")).?;
+    // The entry lives in `M`'s table, so `owner.super` would be `M`'s own chain — nil.
+    // The answer has to come from `C`'s chain: `C -> iclass(M) -> Base`.
+    try testing.expectEqual(m.get(), entry.cast(RMethod).owner);
+    try testing.expectEqual(base.get(), rt.superStartInChain(c.get(), entry).?);
+}
+
+test "one module's entry resumes differently for two includers" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+
+    const m = scope.holdRef(try rt.defineModule("M"));
+    try rt.defineMethod(m.get(), "foo", answers1);
+
+    const a = scope.holdRef(try rt.defineClass("A", rt.cObject));
+    const b = scope.holdRef(try rt.defineClass("B", rt.cObject));
+    const c = scope.holdRef(try rt.defineClass("C", a.get()));
+    const d = scope.holdRef(try rt.defineClass("D", b.get()));
+    try rt.includeModule(c.get(), m.get());
+    try rt.includeModule(d.get(), m.get());
+
+    const id = try rt.intern("foo");
+    const via_c = rt.findInstanceMethod(c.get(), id).?;
+    const via_d = rt.findInstanceMethod(d.get(), id).?;
+
+    // One cell, two resume points. This is why the position cannot be a field on the
+    // entry as things stand, and why a cache keyed on the entry pointer alone would be
+    // wrong: the answer is a property of the chain the lookup walked.
+    try testing.expectEqual(via_c, via_d);
+    try testing.expectEqual(a.get(), rt.superStartInChain(c.get(), via_c).?);
+    try testing.expectEqual(b.get(), rt.superStartInChain(d.get(), via_d).?);
+}
+
+test "superStart through two nested modules lands below both iclasses" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+
+    const inner = scope.holdRef(try rt.defineModule("Inner"));
+    try rt.defineMethod(inner.get(), "foo", answers1);
+    const outer = scope.holdRef(try rt.defineModule("Outer"));
+    try rt.includeModule(outer.get(), inner.get());
+
+    const base = scope.holdRef(try rt.defineClass("Base", rt.cObject));
+    try rt.defineMethod(base.get(), "foo", answers2);
+    const c = scope.holdRef(try rt.defineClass("C", base.get()));
+    try rt.includeModule(c.get(), outer.get());
+
+    // `C -> iclass(Outer) -> iclass(Inner) -> Base`. `Inner`'s entry resumes at `Base`,
+    // which `Inner`'s own chain does not reach.
+    const entry = rt.findInstanceMethod(c.get(), try rt.intern("foo")).?;
+    try testing.expectEqual(inner.get(), entry.cast(RMethod).owner);
+    try testing.expectEqual(base.get(), rt.superStartInChain(c.get(), entry).?);
+    try testing.expectEqual(Value.qnil, superOf(inner.get()));
+}
+
+test "superStart on a singleton-owned entry is the metaclass's super" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+
+    const a = scope.holdRef(try rt.defineClass("A", rt.cObject));
+    const meta = scope.holdRef(try rt.singletonClassOf(a.get()));
+    try rt.defineMethod(meta.get(), "make", answers1);
+
+    // A metaclass has layout `.class`, so this takes the one-field-read branch.
+    const entry = rt.findMethod(a.get(), try rt.intern("make")).?;
+    try testing.expectEqual(meta.get(), entry.cast(RMethod).owner);
+    try testing.expectEqual(superOf(meta.get()), rt.superStart(a.get(), entry).?);
+}
+
+test "superStart on an alias across a module boundary resumes at the includer" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+
+    const m = scope.holdRef(try rt.defineModule("M"));
+    try rt.defineMethod(m.get(), "foo", answers1);
+    const base = scope.holdRef(try rt.defineClass("Base", rt.cObject));
+    const d = scope.holdRef(try rt.defineClass("D", base.get()));
+    try rt.includeModule(d.get(), m.get());
+
+    const foo = try rt.intern("foo");
+    const bar = try rt.intern("bar");
+    try rt.aliasMethodId(d.get(), bar, foo);
+
+    // The alias entry's owner is `D`, a class, so it resumes at `iclass(M)` and finds
+    // `M#foo` again. That is CRuby's extra hop, not a loop: the `M#foo` frame it lands
+    // in resumes at `Base`, one step further down.
+    const alias = rt.findInstanceMethod(d.get(), bar).?;
+    try testing.expectEqual(d.get(), alias.cast(RMethod).owner);
+    const start = rt.superStartInChain(d.get(), alias).?;
+    try testing.expectEqual(m.get(), start.resolveIClass());
+    const reached = rt.findInstanceMethod(start, foo).?;
+    try testing.expectEqual(base.get(), rt.superStartInChain(d.get(), reached).?);
+}
+
+test "a zsuper entry on a module delegates through the receiver's chain" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+
+    const inner = scope.holdRef(try rt.defineModule("Inner"));
+    try rt.defineMethod(inner.get(), "foo", answers1);
+    const outer = scope.holdRef(try rt.defineModule("Outer"));
+    try rt.includeModule(outer.get(), inner.get());
+
+    const foo = try rt.intern("foo");
+    try rt.exportMethod(outer.get(), foo, .private);
+
+    const base = scope.holdRef(try rt.defineClass("Base", rt.cObject));
+    try rt.defineMethod(base.get(), "foo", answers2);
+    const c = scope.holdRef(try rt.defineClass("C", base.get()));
+    try rt.includeModule(c.get(), outer.get());
+
+    // The delegating entry sits on `Outer`; the body it resolves to is `Inner`'s, not
+    // `Base`'s, and its private tag is what the last hop reports.
+    const found = rt.findInstanceMethod(c.get(), foo).?;
+    try testing.expectEqual(outer.get(), found.cast(RMethod).owner);
+    try testing.expectEqual(RMethodDef.Kind.zsuper, found.cast(RMethod).body().kind);
+
+    var visi: ?RMethod.Visibility = null;
+    const target = rt.resolveZSuperVisi(c.get(), found, &visi).?;
+    try testing.expectEqual(inner.get(), target.cast(RMethod).owner);
+    try testing.expectEqual(RMethod.Visibility.private, visi.?);
+}
+
+test "superStart reports no enclosing method for a frame entry" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+
+    // What `eval`, `.defclass`, and `.defmodule` put in a frame's method slot. The
+    // `no_name` sentinel is how `super` outside a method is detected.
+    const entry = scope.holdRef(try rt.newFrameEntry(Value.qnil, rt.top_cref));
+    try testing.expectEqual(null, rt.superStartInChain(rt.cObject, entry.get()));
 }
 
 test "Module#include rejects an argument that is not a module" {

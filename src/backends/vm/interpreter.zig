@@ -525,7 +525,7 @@ pub const VM = struct {
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.opAt(pc);
                 }
-                const target = self.rt.resolveZSuper(mv) orelse {
+                const target = self.rt.resolveZSuper(self.rt.classOf(regs[0]), mv) orelse {
                     const err = self.rt.raiseNoMethod(regs[0], info.name);
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.opAt(pc);

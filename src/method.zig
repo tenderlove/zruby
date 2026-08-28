@@ -192,7 +192,7 @@ pub const RMethod = struct {
         // stands, so redefining what a `.zsuper` entry points at afterwards does not show
         // through. `owner` still comes from the slot the lookup landed in.
         const found = rt.findMethod(obj.get(), id);
-        const entry = if (found) |f| rt.resolveZSuper(f) else null;
+        const entry = if (found) |f| rt.resolveZSuper(rt.classOf(obj.get()), f) else null;
         if (entry == null) return rt.raisef(
             rt.eNameError,
             "undefined method '{s}' for class '{s}'",

@@ -122,7 +122,7 @@ test "retagging visibility installs a delegating entry and leaves the parent's a
     try testing.expectEqual(RMethodDef.Kind.zsuper, in_b.cast(RMethod).body().kind);
     try testing.expectEqual(id_foo, in_b.cast(RMethod).body().original_id);
 
-    try testing.expectEqual(in_a, rt.resolveZSuper(in_b).?);
+    try testing.expectEqual(in_a, rt.resolveZSuper(cls_b, in_b).?);
 }
 
 test "a bound method calls, and reports its name, owner, receiver, and arity" {
