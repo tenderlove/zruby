@@ -14,12 +14,14 @@ const SymbolId = symbol.SymbolId;
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 
+pub const CatchKind = enum(u16) { rescue, ensure };
+
 /// One protected range and where a raise inside it goes. `end_pc` is exclusive.
 pub const CatchEntry = packed struct(u64) {
     start_pc: u16,
     end_pc: u16,
     handler_pc: u16,
-    _pad: u16 = 0,
+    kind: CatchKind = .rescue,
 };
 
 /// Where the pcs of a sequence came from: a `line_program` covering the whole
@@ -168,6 +170,13 @@ pub const RISeq = struct {
         return null;
     }
 
+    pub fn ensureCovers(self: *RISeq, pc: usize) bool {
+        for (self.catchTable()) |row| {
+            if (row.kind == .ensure and pc >= row.start_pc and pc < row.end_pc) return true;
+        }
+        return false;
+    }
+
     pub fn symbolIds(self: *RISeq) []SymbolId {
         const bytes: [*]u8 = @ptrCast(self);
         const off = @sizeOf(RISeq) +
@@ -280,6 +289,19 @@ test "an ISeq's four inline regions size independently" {
     // `end_pc` is exclusive, and a pc past every row has no handler here.
     try testing.expectEqual(@as(?usize, null), with_rows.cast(RISeq).handlerFor(4));
     try testing.expectEqual(@as(?usize, null), small.cast(RISeq).handlerFor(0));
+
+    // `ensureCovers` reads the same rows but only answers for `ensure` ones. Both rows
+    // above are `rescue`, and a return may cross those freely.
+    try testing.expect(!with_rows.cast(RISeq).ensureCovers(1));
+    const mixed = [_]CatchEntry{
+        .{ .start_pc = 1, .end_pc = 2, .handler_pc = 3, .kind = .rescue },
+        .{ .start_pc = 2, .end_pc = 4, .handler_pc = 5, .kind = .ensure },
+    };
+    const with_mixed = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, syms[0..1], mixed[0..2], none, .{});
+    try testing.expect(!with_mixed.cast(RISeq).ensureCovers(1));
+    try testing.expect(with_mixed.cast(RISeq).ensureCovers(3));
+    // Exclusive `end_pc` here too.
+    try testing.expect(!with_mixed.cast(RISeq).ensureCovers(4));
 
     // A pc with its own row answers with it; a pc between two rows answers with the one
     // before it, because a row is where the position changed.

@@ -132,7 +132,7 @@ pub const LirInsn = union(enum) {
     /// Emit `popframe` immediately before each of these rather than
     /// folding it in: one function can return from several places, and an
     /// explicit teardown per return is what makes a missing one visible.
-    leave: struct { src: Reg },
+    leave: struct { src: Reg, depth: u16 = 0 },
 
     /// Get the ep at `depth` and write it to `dst`.
     /// `depth == 0` is this frame's own env
@@ -800,7 +800,7 @@ const LirAssembler = struct {
                 // so reads the slot while the frame still owns it.
                 const src = try site.read(x.in);
                 try self.append(mem, insn, .{ .popframe = self.frame });
-                try self.append(mem, insn, .{ .leave = .{ .src = src } });
+                try self.append(mem, insn, .{ .leave = .{ .src = src, .depth = x.depth } });
             },
 
             // Terminators: copies for a single-successor edge go here,
@@ -1343,6 +1343,7 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, built: Function.Intervals
             .start_pc = std.math.cast(u16, start) orelse return error.TargetOutOfRange,
             .end_pc = std.math.cast(u16, end) orelse return error.TargetOutOfRange,
             .handler_pc = handler_pc,
+            .kind = if (pad.is_ensure_pad) .ensure else .rescue,
         });
     }
 
@@ -2336,7 +2337,10 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try writeReg(x.cond, w);
             try w.print(", @{d}, @{d}", .{ x.truthy, x.falsy });
         },
-        .leave => |x| try writeReg(x.src, w),
+        .leave => |x| {
+            try writeReg(x.src, w);
+            if (x.depth > 0) try w.print(", depth={d}", .{x.depth});
+        },
         .ldrep => |x| {
             try writeReg(x.dst, w);
             try w.print(", depth={d}", .{x.depth});

@@ -214,6 +214,36 @@ pub const VM = struct {
         }
     }
 
+    /// Whether leaving straight from `from_fp` to `target_fp` would jump past an
+    /// `ensure` body that has to run, or past this `eval` entirely.
+    ///
+    /// Skipping a `rescue` is fine: it has nothing to run on the way out. An `ensure`
+    /// does, and running those needs CRuby's `throw`/`TAG_RETURN` machinery, so this
+    /// refuses instead of silently skipping. `target_fp` below `entry_sp` means the
+    /// creating frame sits outside the loop this return is running in, reached through
+    /// a native method that re-entered the VM.
+    fn mustEnsure(self: *VM, from_fp: usize, from_pc: usize, target_fp: usize, entry_sp: usize) ?Error {
+        if (target_fp < entry_sp) return error.NotImplemented;
+
+        var fp = from_fp;
+        var pc = from_pc;
+        while (fp != target_fp) {
+            if (method_mod.codeIseq(self.stack[fp + frame_method]).cast(RISeq).ensureCovers(pc)) {
+                return self.rt.raisef(self.rt.eNotImplementedError, "return from a block past an ensure", .{});
+            }
+            if (fp == entry_sp) return error.NotImplemented; // never reached target
+            pc = @as(usize, @intCast(self.stack[fp + frame_ret_pc].toInt())) - 1;
+            fp = @intCast(self.stack[fp + frame_prev_fp].toInt());
+        }
+        // The target frame's own `ensure`, if any, is the one `compileReturnNode`
+        // already refuses at compile time for a plain return; here the return crosses
+        // into it from outside, so check it too.
+        return if (method_mod.codeIseq(self.stack[fp + frame_method]).cast(RISeq).ensureCovers(pc))
+            self.rt.raisef(self.rt.eNotImplementedError, "return from a block past an ensure", .{})
+        else
+            null;
+    }
+
     const Cursor = struct {
         fp: *usize,
         pc: *usize,
@@ -859,7 +889,25 @@ pub const VM = struct {
                 const x: Leave = @bitCast(v.words[pc]);
                 const result = regs[x.src];
 
-                const done = fp;
+                // `depth` 0 is this frame. Non-zero is `return` from inside a block:
+                // walk out to the frame that created it, the same chain `.ldrep`
+                // follows, and leave from there instead.
+                const done = if (x.depth == 0) fp else blk: {
+                    var env = base;
+                    var out_levels = x.depth;
+                    while (out_levels > 0) : (out_levels -= 1) {
+                        const owner = env - frame_header_len;
+                        env = @intCast(self.stack[owner + frame_method].cast(RBlock).ep.toInt());
+                    }
+                    const target = env - frame_header_len;
+
+                    self.sp = sp;
+                    if (self.mustEnsure(fp, pc, target, entry_sp)) |err| {
+                        try self.intoHandler(err, cursor, entry_sp);
+                        continue :vm v.opAt(pc);
+                    }
+                    break :blk target;
+                };
                 sp = done;
 
                 // Back to where this `eval` came in: the value is the caller's, not a
@@ -1220,7 +1268,8 @@ pub const FixnumAddImm = packed struct(u64) { op: Op, dst: u8, src: u8, imm: i16
 /// operands rather than a destination and a source, and a use site that reads
 /// `x.dst` off one of these has a bug the names should be able to catch.
 pub const Pair = packed struct(u64) { op: Op, a: u8, b: u8, _pad: u40 = 0 };
-pub const Leave = packed struct(u64) { op: Op, src: u8, _pad: u48 = 0 };
+/// `depth` is how many lexical frames out to leave from; see `ir.Instruction.leave`.
+pub const Leave = packed struct(u64) { op: Op, src: u8, depth: u16 = 0, _pad: u32 = 0 };
 pub const Load = packed struct(u64) { op: Op, dst: u8, slot: u16, _pad: u32 = 0 };
 pub const Store = packed struct(u64) { op: Op, src: u8, slot: u16, _pad: u32 = 0 };
 pub const CrefLoad = packed struct(u64) { op: Op, dst: u8, _pad: u48 = 0 };
@@ -1667,7 +1716,7 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
             .truthy = try p.target(x.truthy),
             .falsy = try p.target(x.falsy),
         }),
-        .leave => |x| @bitCast(Leave{ .op = .leave, .src = try p.reg(x.src) }),
+        .leave => |x| @bitCast(Leave{ .op = .leave, .src = try p.reg(x.src), .depth = x.depth }),
         .ldrep => |x| @bitCast(GetEp{ .op = .ldrep, .dst = try p.reg(x.dst), .depth = x.depth }),
         .ldrlocal => |x| @bitCast(GetLocal{
             .op = .ldrlocal,
@@ -1970,7 +2019,7 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
         .popframe => |x| .{ .popframe = .{ .slots = x.slots, .preserved = &.{} } },
         .jump => |x| .{ .jump = .{ .target = x.target } },
         .brif => |x| .{ .brif = .{ .cond = x.cond, .truthy = x.truthy, .falsy = x.falsy } },
-        .leave => |x| .{ .leave = .{ .src = x.src } },
+        .leave => |x| .{ .leave = .{ .src = x.src, .depth = x.depth } },
         .ldrep => |x| .{ .ldrep = .{ .dst = x.dst, .depth = x.depth } },
         .ldrlocal => |x| .{ .ldrlocal = .{ .dst = x.dst, .ep = x.ep, .offset = x.offset } },
         .newhash => |x| .{ .newhash = .{ .dst = x.dst, .size = x.size } },
@@ -2318,6 +2367,12 @@ test "every opcode round-trips its own fields" {
         .{
             .insn = .{ .leave = .{ .src = 5 } },
             .want = .{ .leave = .{ .op = .leave, .src = 5 } },
+        },
+        .{
+            // A block's `return`: the depth has to survive encoding, or the value goes
+            // to the block's caller instead of the method that owns it.
+            .insn = .{ .leave = .{ .src = 5, .depth = 2 } },
+            .want = .{ .leave = .{ .op = .leave, .src = 5, .depth = 2 } },
         },
         .{
             .insn = .{ .ldrexc = .{ .dst = 8 } },
@@ -4433,6 +4488,107 @@ test "super reaches a private method and a singleton method" {
         \\ end
         \\ B.foo
     ));
+}
+
+test "return inside a block returns from the method that created it" {
+    const mem = testing.allocator;
+
+    // The block's own `leave` would hand 11 to `each` and let the method run on to
+    // `3`. The value belongs to `f`.
+    try testing.expectEqual(Value.fromInt(11), try evalSource(mem,
+        \\ def f
+        \\   [1, 2, 3].each { |x| return x + 10 }
+        \\   3
+        \\ end
+        \\ f
+    ));
+
+    // No return taken: `each` finishes and the method's own value stands.
+    try testing.expectEqual(Value.fromInt(3), try evalSource(mem,
+        \\ def f
+        \\   [1, 2, 3].each { |x| x }
+        \\   3
+        \\ end
+        \\ f
+    ));
+}
+
+test "return inside a nested block still returns from the enclosing method" {
+    const mem = testing.allocator;
+
+    // Two blocks deep, and the value reads a local from each level — so the frame the
+    // return lands on is the same one the locals resolve against.
+    try testing.expectEqual(Value.fromInt(3), try evalSource(mem,
+        \\ def f
+        \\   [1].each { |x| [2].each { |y| return x + y } }
+        \\   9
+        \\ end
+        \\ f
+    ));
+}
+
+test "a return from a block unwinds every frame between it and its method" {
+    const mem = testing.allocator;
+
+    // `g`'s return crosses `each`'s frame on the way out, and `f` sees `g`'s value —
+    // not the block's, and not `8`.
+    try testing.expectEqual(Value.fromInt(8), try evalSource(mem,
+        \\ def g
+        \\   [1].each { |x| return 7 }
+        \\   8
+        \\ end
+        \\ def f
+        \\   g + 1
+        \\ end
+        \\ f
+    ));
+
+    // Reached through `yield` rather than a block parameter: `h` never gets to double
+    // anything, because the return leaves `f` outright.
+    try testing.expectEqual(Value.fromInt(3), try evalSource(mem,
+        \\ def h
+        \\   y = yield
+        \\   y * 2
+        \\ end
+        \\ def f
+        \\   h { return 3 }
+        \\   9
+        \\ end
+        \\ f
+    ));
+}
+
+test "a return from a block may cross a rescue but not an ensure" {
+    const mem = testing.allocator;
+
+    // Crossing a `rescue` is safe: it has nothing to run on the way out.
+    try testing.expectEqual(Value.fromInt(7), try evalSource(mem,
+        \\ def g
+        \\   begin
+        \\     [1].each { |x| return 7 }
+        \\   rescue StandardError
+        \\     0
+        \\   end
+        \\ end
+        \\ g
+    ));
+
+    // An `ensure` body has to run, and running it needs machinery we do not have, so
+    // this refuses rather than skipping it. The catch table's `kind` is what separates
+    // this case from the one above.
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try testing.expectError(error.RubyException, vm.evalString(mem,
+        \\ def g
+        \\   begin
+        \\     [1].each { |x| return 7 }
+        \\   ensure
+        \\     0
+        \\   end
+        \\ end
+        \\ g
+    ));
+    try testing.expectEqual(vm.rt.eNotImplementedError, vm.rt.classOf(vm.rt.errinfo));
 }
 
 test "super forwards a literal block and an implicit one" {

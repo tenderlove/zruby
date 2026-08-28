@@ -260,6 +260,7 @@ pub const Instruction = union(InstructionName) {
 
     leave: struct {
         in: *Insn,
+        depth: u16 = 0, // How many lexical frames out to leave from
     },
 
     get_constant: struct {

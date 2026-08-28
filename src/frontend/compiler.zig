@@ -402,6 +402,7 @@ pub const Compiler = struct {
         scope.ensure_depth += 1;
         scope.ensure_loop_floor = scope.loop_stack.items.len;
 
+        region.pad.is_ensure_pad = true;
         scope.handler = region.pad;
         region.body_entry.handler = region.pad;
         scope.setCurrentBlock(region.body_entry);
@@ -1360,9 +1361,20 @@ pub const Compiler = struct {
     }
 
     fn compileReturnNode(cc: *Compiler, scope: *Scope, node: *const c.pm_return_node_t) !*Insn {
-        // `leave` walks straight out of the frame, past any `ensure` body owing a
-        // run. Rejected until returns go through the pads on the way.
+        // `leave` walks straight out of the frame, past any `ensure` body that still
+        // has to run. Rejected until returns go through the pads on the way.
         if (scope.ensure_depth > 0) return error.NotImplementedError;
+
+        // Inside a block, `return` belongs to the method that created it, however many
+        // blocks out that is. `leave` carries the count and walks there at run time.
+        const depth = blk: {
+            var levels: u16 = 0;
+            var s: *Scope = scope;
+            while (s.is_block) : (levels += 1) s = s.parent orelse
+                // A block with no enclosing scope: nothing to return from.
+                return error.NotImplementedError;
+            break :blk levels;
+        };
 
         const arguments = node.*.arguments;
 
@@ -1375,11 +1387,11 @@ pub const Compiler = struct {
                 return error.NotImplementedError;
             } else {
                 const inreg = try cc.compileNode(scope, args[0]);
-                return try scope.pushLeave(inreg);
+                return try scope.pushLeaveFrom(inreg, depth);
             }
         } else {
             const nil = try scope.pushLoadNil();
-            return try scope.pushLeave(nil);
+            return try scope.pushLeaveFrom(nil, depth);
         }
     }
 

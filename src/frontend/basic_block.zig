@@ -15,6 +15,7 @@ pub const BasicBlock = struct {
     from: ir.InstructionId = 0,
     to: ir.InstructionId = 0,
     handler: ?*BasicBlock = null,
+    is_ensure_pad: bool = false,
 
     pub const DepthFirstIterator = struct {
         seen: std.AutoHashMap(u64, *BasicBlock),
