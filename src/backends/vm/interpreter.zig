@@ -1438,11 +1438,11 @@ const Pools = struct {
     /// Intern the call's name, pack its static metadata into one `CallInfo`, and return
     /// its index — deduped by content, since two call sites that agree on name, argc, and
     /// flags can share one entry (and, later, one call cache).
-    fn callInfoIndex(self: *Pools, name: []const u8, argc: u8, has_block: bool, self_call: bool) !u16 {
+    fn callInfoIndex(self: *Pools, name: []const u8, argc: u8, has_block: bool, self_call: bool, is_super: bool) !u16 {
         const info: CallInfo = .{
             .name = try self.rt.intern(name),
             .argc = argc,
-            .flags = .{ .has_block = has_block, .self_call = self_call },
+            .flags = .{ .has_block = has_block, .self_call = self_call, .is_super = is_super },
         };
         for (self.call_infos.items, 0..) |ci, i| {
             if (@as(u56, @bitCast(ci)) == @as(u56, @bitCast(info))) return @intCast(i);
@@ -1611,7 +1611,7 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
         }),
         .call => |x| @bitCast(Call{
             .op = .call,
-            .ci = try p.callInfoIndex(x.name, x.argc, x.has_block, x.self_call),
+            .ci = try p.callInfoIndex(x.name, x.argc, x.has_block, x.self_call, x.super),
         }),
         .ldrlayout => |x| @bitCast(ParamLayout{ .op = .ldrlayout, .dst = try p.reg(x.dst) }),
         .gather_rest => |x| @bitCast(GatherRest{
@@ -1937,6 +1937,7 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
                 .argc = @intCast(info.argc),
                 .has_block = info.flags.has_block,
                 .self_call = info.flags.self_call,
+                .super = info.flags.is_super,
             } };
         },
         .push2 => |x| .{ .push2 = .{ .a = x.a, .b = x.b } },
@@ -2478,6 +2479,36 @@ test "call round-trips its has_block bit" {
 
     // The flag is part of the call-info identity, so the two sites cannot share an entry.
     try testing.expect(with.ci != without.ci);
+}
+
+test "call round-trips its is_super bit, and the flag keys the call-info pool" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    var pools: Pools = .{ .mem = mem, .rt = vm.rt, .children = &.{} };
+    defer pools.deinit();
+
+    const sup = (try decode(try encodeInsn(&pools, .{
+        .call = .{ .name = "foo", .argc = 1, .self_call = true, .super = true },
+    }))).call;
+    try testing.expect(pools.call_infos.items[sup.ci].flags.is_super);
+
+    const plain = (try decode(try encodeInsn(&pools, .{
+        .call = .{ .name = "foo", .argc = 1, .self_call = true },
+    }))).call;
+    try testing.expect(!pools.call_infos.items[plain.ci].flags.is_super);
+
+    // Same name, same argc, same self_call: only the flag separates them, so the dedup
+    // must not collapse a `super` site onto the ordinary call it shadows.
+    try testing.expect(sup.ci != plain.ci);
+
+    // And it survives the packed-immediate trip, which is how a call site's flags reach
+    // the interpreter: `callInfoSlice()` holds `Value`s, not `CallInfo`s. `toLir`'s read
+    // back out is covered end to end by the `--lir` dump once the compiler emits `super`.
+    const packed_back = CallInfo.fromValue(pools.call_infos.items[sup.ci].toValue());
+    try testing.expect(packed_back.flags.is_super);
+    try testing.expectEqual(pools.call_infos.items[sup.ci], packed_back);
 }
 
 test "the pools dedup" {

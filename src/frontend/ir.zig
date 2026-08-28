@@ -126,6 +126,7 @@ pub const Instruction = union(InstructionName) {
         /// Defaulted so the many block-less construction sites stay untouched.
         block: ?*Insn = null,
         self_call: bool = true,
+        super: bool = false,
     },
 
     define_method: struct {

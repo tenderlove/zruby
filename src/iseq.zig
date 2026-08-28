@@ -49,7 +49,8 @@ pub const CallInfo = packed struct(u56) {
     pub const Flags = packed struct(u8) {
         has_block: bool = false,
         self_call: bool = false,
-        _pad: u6 = 0,
+        is_super: bool = false,
+        _pad: u5 = 0,
     };
 
     /// As a packed immediate `Value`, for a call site that fits one (all of them, today).
