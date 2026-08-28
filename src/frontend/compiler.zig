@@ -140,6 +140,7 @@ pub const Compiler = struct {
             c.PM_ELSE_NODE => try cc.compileElseNode(scope, @ptrCast(node)),
             c.PM_FALSE_NODE => try cc.compileFalseNode(scope, @ptrCast(node)),
             c.PM_FLOAT_NODE => try cc.compileFloatNode(scope, @ptrCast(node)),
+            c.PM_FORWARDING_SUPER_NODE => try cc.compileForwardingSuperNode(scope, @ptrCast(node)),
             c.PM_GLOBAL_VARIABLE_READ_NODE => try cc.compileGlobalVariableReadNode(scope, @ptrCast(node)),
             c.PM_GLOBAL_VARIABLE_WRITE_NODE => try cc.compileGlobalVariableWriteNode(scope, @ptrCast(node)),
             c.PM_HASH_NODE => try cc.compileHashNode(scope, @ptrCast(node)),
@@ -163,6 +164,7 @@ pub const Compiler = struct {
             c.PM_SELF_NODE => try scope.readVariable("self", scope.currentBlock()),
             c.PM_STATEMENTS_NODE => try cc.compileStatementsNode(scope, @ptrCast(node)),
             c.PM_STRING_NODE => try cc.compileStringNode(scope, @ptrCast(node)),
+            c.PM_SUPER_NODE => try cc.compileSuperNode(scope, @ptrCast(node)),
             c.PM_SYMBOL_NODE => try cc.compileSymbolNode(scope, @ptrCast(node)),
             c.PM_TRUE_NODE => try cc.compileTrueNode(scope, @ptrCast(node)),
             c.PM_UNLESS_NODE => try cc.compileUnlessNode(scope, @ptrCast(node)),
@@ -484,6 +486,84 @@ pub const Compiler = struct {
         return try scope.pushLoadNil();
     }
 
+    fn compileBlockOperand(cc: *Compiler, scope: *Scope, blk_node: *c.pm_node_t, literal: *bool) !*Insn {
+        return switch (c.PM_NODE_TYPE(blk_node)) {
+            c.PM_BLOCK_NODE => blk: {
+                literal.* = true;
+                const bn: *const c.pm_block_node_t = @ptrCast(blk_node);
+                const requireds: usize = if (bn.*.parameters) |bp| req: {
+                    if (c.PM_NODE_TYPE(bp) != c.PM_BLOCK_PARAMETERS_NODE) return error.NotImplementedError;
+                    const cast: *const c.pm_block_parameters_node_t = @ptrCast(bp);
+                    const inner: ?*const c.pm_parameters_node_t = @ptrCast(cast.*.parameters);
+                    break :req if (inner) |p| p.*.requireds.size else 0;
+                } else 0;
+                if (requireds > std.math.maxInt(u8)) return error.NotImplementedError;
+
+                const scope_node = try prism.pmNewScopeNode(@ptrCast(blk_node));
+                const block_scope = try cc.compileScopeNode(scope, &scope_node);
+                const block_cfg = try block_scope.cfg(cc.allocator);
+
+                const self_op = try scope.readVariable("self", scope.currentBlock());
+                const cref = try scope.readVariable("%cref", scope.currentBlock());
+                const cur_blk = try scope.pushLoadBlock();
+                break :blk try scope.pushMakeBlock(self_op, cref, cur_blk, block_cfg, @intCast(requireds));
+            },
+            c.PM_BLOCK_ARGUMENT_NODE => blk: {
+                const ban: *const c.pm_block_argument_node_t = @ptrCast(blk_node);
+                // Bare `&` forwarding has no expression.
+                const expr = ban.*.expression orelse return error.NotImplementedError;
+                break :blk try cc.compileNode(scope, expr);
+            },
+            else => error.NotImplementedError,
+        };
+    }
+
+    fn compileSuperNode(self: *Compiler, scope: *Scope, node: *const c.pm_super_node_t) !*Insn {
+        var params: std.ArrayList(*Insn) = .empty;
+        if (node.*.arguments) |argnode| {
+            const args = argnode.*.arguments.nodes[0..argnode.*.arguments.size];
+            for (args) |arg| try params.append(self.allocator, try self.compileNode(scope, arg));
+        }
+        return self.emitSuper(scope, params, node.*.block);
+    }
+
+    fn compileForwardingSuperNode(cc: *Compiler, scope: *Scope, node: *const c.pm_forwarding_super_node_t) !*Insn {
+        // Passing a rest Array back apart needs a caller-side splat the IR has no
+        // operand for. `super(...)` in such a method still works.
+        if (scope.arity.has_rest) return error.NotImplementedError;
+
+        var params: std.ArrayList(*Insn) = .empty;
+        for (scope.required_names) |name| {
+            try params.append(cc.allocator, try scope.readVariable(name, scope.currentBlock()));
+        }
+        return cc.emitSuper(scope, params, @ptrCast(node.*.block));
+    }
+
+    fn emitSuper(cc: *Compiler, scope: *Scope, params: std.ArrayList(*Insn), block_node: ?*c.pm_node_t) !*Insn {
+        // A block frame's method slot holds an `RBlock`, which carries no entry.
+        if (scope.is_block) return error.NotImplementedError;
+
+        const recv = try scope.readVariable("self", scope.currentBlock());
+
+        var literal_block = false;
+        const block_op: *Insn = if (block_node) |bn|
+            try cc.compileBlockOperand(scope, bn, &literal_block)
+        else
+            // Both forms forward this frame's block when none is written at the site.
+            try scope.pushLoadBlock();
+
+        const call = if (literal_block) blk: {
+            try cc.spillLocals(scope);
+            const call = try scope.pushCallWithBlock(recv, scope.name, params, block_op);
+            try cc.reloadLocals(scope);
+            break :blk call;
+        } else try scope.pushCallWithBlock(recv, scope.name, params, block_op);
+
+        call.data.call.self_call = true;
+        call.data.call.super = true;
+        return call;
+    }
+
     fn compileCallNode(cc: *Compiler, scope: *Scope, node: *const c.pm_call_node_t) !*Insn {
         const method_name = cc.stringFromId(node.*.name);
 
@@ -526,40 +606,10 @@ pub const Compiler = struct {
         }
 
         var literal_block = false;
-
-        // A literal block is materialized here (an RBlock capturing self, the
-        // cref, and *this* frame's block — the last is what routes a `yield`
-        // written inside the block to the enclosing method's block); a `&blk`
-        // argument is just an expression whose value travels the same operand.
-        const block_op: ?*Insn = if (node.*.block) |blk_node| switch (c.PM_NODE_TYPE(blk_node)) {
-            c.PM_BLOCK_NODE => blk: {
-                literal_block = true;
-                const bn: *const c.pm_block_node_t = @ptrCast(blk_node);
-                const requireds: usize = if (bn.*.parameters) |bp| req: {
-                    if (c.PM_NODE_TYPE(bp) != c.PM_BLOCK_PARAMETERS_NODE) return error.NotImplementedError;
-                    const cast: *const c.pm_block_parameters_node_t = @ptrCast(bp);
-                    const inner: ?*const c.pm_parameters_node_t = @ptrCast(cast.*.parameters);
-                    break :req if (inner) |p| p.*.requireds.size else 0;
-                } else 0;
-                if (requireds > std.math.maxInt(u8)) return error.NotImplementedError;
-
-                const scope_node = try prism.pmNewScopeNode(@ptrCast(blk_node));
-                const block_scope = try cc.compileScopeNode(scope, &scope_node);
-                const block_cfg = try block_scope.cfg(cc.allocator);
-
-                const self_op = try scope.readVariable("self", scope.currentBlock());
-                const cref = try scope.readVariable("%cref", scope.currentBlock());
-                const cur_blk = try scope.pushLoadBlock();
-                break :blk try scope.pushMakeBlock(self_op, cref, cur_blk, block_cfg, @intCast(requireds));
-            },
-            c.PM_BLOCK_ARGUMENT_NODE => blk: {
-                const ban: *const c.pm_block_argument_node_t = @ptrCast(blk_node);
-                // Bare `&` forwarding has no expression.
-                const expr = ban.*.expression orelse return error.NotImplementedError;
-                break :blk try cc.compileNode(scope, expr);
-            },
-            else => return error.NotImplementedError,
-        } else null;
+        const block_op: ?*Insn = if (node.*.block) |blk_node|
+            try cc.compileBlockOperand(scope, blk_node, &literal_block)
+        else
+            null;
 
         // Get a pooled string that's owned by the VM
         const name = method_name;
@@ -734,6 +784,7 @@ pub const Compiler = struct {
         defer if (names.len > 0) cc.allocator.free(names);
 
         const scope = try Scope.init(cc.allocator, cc.scope_ids, scope_name, parent, names);
+        scope.is_block = c.PM_NODE_TYPE(ast_node) == c.PM_BLOCK_NODE;
         try scope.sealBlock(scope.currentBlock());
         cc.scope_ids += 1;
 
@@ -761,15 +812,18 @@ pub const Compiler = struct {
             if (requireds_list) |listptr| {
                 if (listptr.*.size > 0) {
                     const list = listptr.*.nodes[0..listptr.*.size];
+                    const req_names = try scope.arena.allocator().alloc([]const u8, list.len);
                     for (list, 0..) |param, i| {
                         // We only expect required parameter nodes here.
                         std.debug.assert(c.PM_NODE_TYPE(param) == c.PM_REQUIRED_PARAMETER_NODE);
                         const p: *const c.pm_required_parameter_node_t = @ptrCast(param);
 
                         const name = cc.stringFromId(p.*.name);
+                        req_names[i] = name;
                         const value = try scope.pushGetParam(i + param_base);
                         try scope.writeVariable(name, scope.currentBlock(), value);
                     }
+                    scope.required_names = req_names;
                 }
             }
 

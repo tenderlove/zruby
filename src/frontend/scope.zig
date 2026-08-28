@@ -45,6 +45,9 @@ pub const Scope = struct {
     /// This scope's Ruby locals, in the order Prism lists them
     locals: []const []const u8 = &.{},
     arity: function.Arity = .{},
+    /// Track locals so we can forward all to a bare super
+    required_names: []const []const u8 = &.{},
+    is_block: bool = false,
 
     /// Blocks and "rescue" force env to exist. We have to read / write locals
     /// in memory for those cases.

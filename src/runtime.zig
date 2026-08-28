@@ -1038,14 +1038,22 @@ pub const Runtime = struct {
         _ = self;
         const e = entry.cast(RMethod);
         if (e.name == RMethod.no_name) return null;
-        // A class or singleton owner names its own position: `includeModule` splices
-        // iclasses into `C.super`, so `owner.super` is already past them.
-        if (!e.owner.isModule()) return e.owner.cast(RClass).super;
-        // A module's entry is shared by every iclass proxying it, so the position has to
-        // come from this lookup's chain rather than the entry.
-        if (chainNodeFor(chain, e.owner)) |k| return k.cast(RClass).super;
-        // Only reachable if the module left the chain since the lookup — a frame whose
-        // method was redefined out from under it. Degrade rather than crash.
+        const id = e.body().original_id;
+        // `owner` names the position only when the entry sits where its definition
+        // does: the entry is the definition's own, and no iclass proxies it.
+        if (e.name == id and !e.owner.isModule()) return e.owner.cast(RClass).super;
+        // Otherwise the position is wherever this chain maps `original_id` to this same
+        // definition — the includer's iclass for a module method, and the original
+        // owner's node for an alias, whose own `owner` is the aliasing class.
+        var k = chain;
+        while (k.isHeapObject()) : (k = k.cast(RClass).super) {
+            const mt = k.resolveIClass().cast(RClass).method_table;
+            if (!mt.isHeapObject()) continue;
+            const found = mt.cast(hash.SymbolIdHash).get(id) orelse continue;
+            if (found.cast(RMethod).def == e.def) return k.cast(RClass).super;
+        }
+        // Only reachable if the definition left the chain since the lookup — a frame
+        // whose method was redefined out from under it. Degrade rather than crash.
         return e.owner.cast(RClass).super;
     }
 
@@ -2468,7 +2476,7 @@ test "superStart on a singleton-owned entry is the metaclass's super" {
     try testing.expectEqual(superOf(meta.get()), rt.superStart(a.get(), entry).?);
 }
 
-test "superStart on an alias across a module boundary resumes at the includer" {
+test "superStart on an alias resumes past the definition, not past the aliasing class" {
     const mem = testing.allocator;
     const rt = try bootedRuntime(mem);
     defer rt.deinit();
@@ -2486,15 +2494,55 @@ test "superStart on an alias across a module boundary resumes at the includer" {
     const bar = try rt.intern("bar");
     try rt.aliasMethodId(d.get(), bar, foo);
 
-    // The alias entry's owner is `D`, a class, so it resumes at `iclass(M)` and finds
-    // `M#foo` again. That is CRuby's extra hop, not a loop: the `M#foo` frame it lands
-    // in resumes at `Base`, one step further down.
+    // The alias entry's owner is `D` — where the alias was written, not where the
+    // definition lives. Resuming past `D` would find `M#foo` again and run it twice.
     const alias = rt.findInstanceMethod(d.get(), bar).?;
     try testing.expectEqual(d.get(), alias.cast(RMethod).owner);
-    const start = rt.superStartInChain(d.get(), alias).?;
-    try testing.expectEqual(m.get(), start.resolveIClass());
-    const reached = rt.findInstanceMethod(start, foo).?;
-    try testing.expectEqual(base.get(), rt.superStartInChain(d.get(), reached).?);
+    try testing.expectEqual(base.get(), rt.superStartInChain(d.get(), alias).?);
+
+    // Reached under its own name, the same definition resumes at the same place.
+    const direct = rt.findInstanceMethod(d.get(), foo).?;
+    try testing.expectEqual(alias.cast(RMethod).def, direct.cast(RMethod).def);
+    try testing.expectEqual(base.get(), rt.superStartInChain(d.get(), direct).?);
+}
+
+test "superStart on an alias of an inherited method resumes above the definer" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+
+    const top = scope.holdRef(try rt.defineClass("Top", rt.cObject));
+    try rt.defineMethod(top.get(), "foo", answers1);
+    const base = scope.holdRef(try rt.defineClass("Base", top.get()));
+    try rt.defineMethod(base.get(), "foo", answers2);
+    const d = scope.holdRef(try rt.defineClass("D", base.get()));
+
+    const foo = try rt.intern("foo");
+    const bar = try rt.intern("bar");
+    try rt.aliasMethodId(d.get(), bar, foo);
+
+    const alias = rt.findInstanceMethod(d.get(), bar).?;
+    try testing.expectEqual(top.get(), rt.superStartInChain(d.get(), alias).?);
+}
+
+test "a module's metaclass chain reaches Class, not Module" {
+    const mem = testing.allocator;
+    const rt = try bootedRuntime(mem);
+    defer rt.deinit();
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+
+    // Pre-existing and pinned here because `super` is what exposes it: `def self.foo`
+    // in a module resumes above `metaclass(M)`, and Ruby puts `Module` there where
+    // `singletonClassOf` puts `Class`. Both raise NoMethodError today, so the
+    // divergence is not yet observable from Ruby.
+    const m = scope.holdRef(try rt.defineModule("M"));
+    const meta = try rt.singletonClassOf(m.get());
+    try testing.expectEqual(rt.cClass, meta.cast(RClass).super);
 }
 
 test "a zsuper entry on a module delegates through the receiver's chain" {

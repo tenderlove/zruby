@@ -4242,6 +4242,334 @@ test "a super call site in a class body raises NoMethodError" {
     );
 }
 
+/// Compile and run `src`, expecting `class` with `message`. Kept separate from
+/// `evalSource` because the VM has to outlive the raise for `errinfo` to be readable.
+fn expectSourceRaises(
+    mem: std.mem.Allocator,
+    src: []const u8,
+    comptime field: []const u8,
+    message: []const u8,
+) !void {
+    const cfg = try function_mod.compileScope(mem, src);
+    defer cfg.deinit();
+
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const class = &@field(vm.rt, field);
+    try runtime_mod.expectRaised(vm.rt, class, message, vm.eval(try encode(mem, vm.rt, cfg)));
+}
+
+test "super compiles and resumes in the superclass" {
+    const mem = testing.allocator;
+
+    try testing.expectEqual(Value.fromInt(15), try evalSource(mem,
+        \\ class A
+        \\   def foo
+        \\     10
+        \\   end
+        \\ end
+        \\ class B < A
+        \\   def foo
+        \\     super + 5
+        \\   end
+        \\ end
+        \\ B.new.foo
+    ));
+
+    // `super(args)`, whose arguments are the site's own and in the site's order.
+    try testing.expectEqual(Value.fromInt(103), try evalSource(mem,
+        \\ class A
+        \\   def foo(x, y)
+        \\     x + y
+        \\   end
+        \\ end
+        \\ class B < A
+        \\   def foo(x, y)
+        \\     super(y, x) + 100
+        \\   end
+        \\ end
+        \\ B.new.foo(1, 2)
+    ));
+
+    // Bare `super` forwards this frame's parameters by re-reading the locals they were
+    // bound to, so the prologue is untouched and no fresh `getparam` is emitted.
+    try testing.expectEqual(Value.fromInt(34), try evalSource(mem,
+        \\ class A
+        \\   def foo(x, y)
+        \\     x * 10 + y
+        \\   end
+        \\ end
+        \\ class B < A
+        \\   def foo(x, y)
+        \\     super
+        \\   end
+        \\ end
+        \\ B.new.foo(3, 4)
+    ));
+
+    // `super()` forwards nothing, which is the whole difference from bare `super`.
+    try testing.expectEqual(Value.fromInt(8), try evalSource(mem,
+        \\ class A
+        \\   def foo
+        \\     7
+        \\   end
+        \\ end
+        \\ class B < A
+        \\   def foo(x)
+        \\     super() + x
+        \\   end
+        \\ end
+        \\ B.new.foo(1)
+    ));
+}
+
+test "super from a module method resumes below the includer's iclass" {
+    const mem = testing.allocator;
+
+    try testing.expectEqual(Value.fromInt(11), try evalSource(mem,
+        \\ module M
+        \\   def foo
+        \\     super + 1
+        \\   end
+        \\ end
+        \\ class A
+        \\   def foo
+        \\     10
+        \\   end
+        \\ end
+        \\ class C < A
+        \\   include M
+        \\ end
+        \\ C.new.foo
+    ));
+
+    // Two iclasses deep: `Inner#foo` resumes at `Base`, which is nowhere in `Inner`'s
+    // own chain, so the resume point can only come from the receiver's.
+    try testing.expectEqual(Value.fromInt(101), try evalSource(mem,
+        \\ module Inner
+        \\   def foo
+        \\     super + 1
+        \\   end
+        \\ end
+        \\ module Outer
+        \\   include Inner
+        \\ end
+        \\ class Base
+        \\   def foo
+        \\     100
+        \\   end
+        \\ end
+        \\ class C < Base
+        \\   include Outer
+        \\ end
+        \\ C.new.foo
+    ));
+}
+
+test "one module's super resumes differently for each includer" {
+    // The load-bearing case for the whole design: `M#foo` is one entry, one def, one
+    // call site, and it has to resume at `A` for one receiver and `B` for the other.
+    // A super cache keyed on the frame entry's pointer would answer one of these wrong.
+    try testing.expectEqual(Value.fromInt(42), try evalSource(testing.allocator,
+        \\ module M
+        \\   def foo
+        \\     super * 2
+        \\   end
+        \\ end
+        \\ class A
+        \\   def foo
+        \\     1
+        \\   end
+        \\ end
+        \\ class B
+        \\   def foo
+        \\     2
+        \\   end
+        \\ end
+        \\ class C < A
+        \\   include M
+        \\ end
+        \\ class D < B
+        \\   include M
+        \\ end
+        \\ C.new.foo + D.new.foo * 10
+    ));
+}
+
+test "super reaches a private method and a singleton method" {
+    const mem = testing.allocator;
+
+    // `private` plus `super` is the point of skipping the visibility check: the site is
+    // a self call, so the existing guard already lets it through.
+    try testing.expectEqual(Value.fromInt(6), try evalSource(mem,
+        \\ class A
+        \\   def foo
+        \\     5
+        \\   end
+        \\   private :foo
+        \\ end
+        \\ class B < A
+        \\   def foo
+        \\     super + 1
+        \\   end
+        \\ end
+        \\ B.new.foo
+    ));
+
+    // A singleton method's owner is the metaclass, whose `super` is the parent's
+    // metaclass — one field read, no chain walk.
+    try testing.expectEqual(Value.fromInt(4), try evalSource(mem,
+        \\ class A
+        \\   def self.foo
+        \\     3
+        \\   end
+        \\ end
+        \\ class B < A
+        \\   def self.foo
+        \\     super + 1
+        \\   end
+        \\ end
+        \\ B.foo
+    ));
+}
+
+test "super forwards a literal block and an implicit one" {
+    const mem = testing.allocator;
+
+    try testing.expectEqual(Value.fromInt(31), try evalSource(mem,
+        \\ class A
+        \\   def foo
+        \\     yield(3) + 1
+        \\   end
+        \\ end
+        \\ class B < A
+        \\   def foo
+        \\     super { |x| x * 10 }
+        \\   end
+        \\ end
+        \\ B.new.foo
+    ));
+
+    // No block written at the site, so the frame's own block travels on — CRuby
+    // forwards through `super` and `super(args)` alike.
+    try testing.expectEqual(Value.fromInt(301), try evalSource(mem,
+        \\ class A
+        \\   def foo
+        \\     yield(3) + 1
+        \\   end
+        \\ end
+        \\ class B < A
+        \\   def foo
+        \\     super
+        \\   end
+        \\ end
+        \\ B.new.foo { |x| x * 100 }
+    ));
+}
+
+test "super from an aliased body runs the definition once" {
+    const mem = testing.allocator;
+
+    // The alias entry's owner is `D`, where the alias is written; the definition is in
+    // `M`. Resuming past `D` would re-find `M#foo` and double the `+ 10`.
+    try testing.expectEqual(Value.fromInt(11), try evalSource(mem,
+        \\ class Base
+        \\   def foo
+        \\     1
+        \\   end
+        \\ end
+        \\ module M
+        \\   def foo
+        \\     super + 10
+        \\   end
+        \\ end
+        \\ class D < Base
+        \\   include M
+        \\   alias bar foo
+        \\ end
+        \\ D.new.bar
+    ));
+
+    // Same shape without a module: the alias in `D` names a definition in `Base`.
+    try testing.expectEqual(Value.fromInt(11), try evalSource(mem,
+        \\ class Top
+        \\   def foo
+        \\     1
+        \\   end
+        \\ end
+        \\ class Base < Top
+        \\   def foo
+        \\     super + 10
+        \\   end
+        \\ end
+        \\ class D < Base
+        \\   alias bar foo
+        \\ end
+        \\ D.new.bar
+    ));
+}
+
+test "super raises when there is no method above it and no method at all" {
+    const mem = testing.allocator;
+
+    try expectSourceRaises(mem,
+        \\ class A
+        \\   def foo
+        \\     super
+        \\   end
+        \\ end
+        \\ A.new.foo
+    , "eNoMethodError", "super: no superclass method 'foo' for an instance of A");
+
+    // A class body's frame entry carries `RMethod.no_name`, so the compiler needs no
+    // check of its own here.
+    try expectSourceRaises(mem,
+        \\ class A
+        \\   super
+        \\ end
+    , "eNoMethodError", "super called outside of method");
+}
+
+test "super rejects the two forms the IR cannot express" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // Bare `super` forwards by re-reading parameter locals, and there is no caller-side
+    // splat in the IR to pass a rest Array back apart. `super(a, b)` still compiles.
+    try testing.expectError(error.NotImplementedError, vm.evalString(mem,
+        \\ class A
+        \\   def foo(a, *rest)
+        \\     a
+        \\   end
+        \\ end
+        \\ class B < A
+        \\   def foo(a, *rest)
+        \\     super
+        \\   end
+        \\ end
+        \\ B.new.foo(1, 2)
+    ));
+
+    // A block frame's method slot holds an `RBlock`, which carries no entry to resume
+    // from.
+    try testing.expectError(error.NotImplementedError, vm.evalString(mem,
+        \\ class A
+        \\   def foo
+        \\     9
+        \\   end
+        \\ end
+        \\ class B < A
+        \\   def foo
+        \\     [1].each { super }
+        \\     0
+        \\   end
+        \\ end
+        \\ B.new.foo
+    ));
+}
+
 test "eval balances the value stack across a frame" {
     const mem = testing.allocator;
 
