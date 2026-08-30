@@ -394,10 +394,10 @@ pub const Function = struct {
                 // If the block is empty (a single jump insn), splice it out:
                 // point each of its predecessors at the jump target. Don't touch
                 // the entry block — it's held by Function.head and can't be freed.
-                if (b.isEmpty() and !b.entry and canThreadEmptyBlock(b, target)) {
-                    // Are self loops even possible?
-                    std.debug.assert(b != target);
-
+                // A block that jumps to itself is an empty infinite loop
+                // (`while true; end`) — it can't be spliced into its own
+                // predecessors, so leave it intact rather than thread it.
+                if (b.isEmpty() and !b.entry and b != target and canThreadEmptyBlock(b, target)) {
                     const preds = b.predecessors.items;
                     const idx = target.predIndexOf(b);
 
@@ -479,7 +479,7 @@ pub const Function = struct {
 
             const stores_removed = try heap_ssa.eliminateDeadStores(mem, rpo);
 
-            const mem_stores_removed = try memory_ssa.eliminateDeadStores(mem, rpo);
+            const mem_stores_removed = try memory_ssa.DSE.run(mem, rpo);
 
             const folded = try foldTypeTests(mem, rpo);
 

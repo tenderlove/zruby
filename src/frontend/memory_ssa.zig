@@ -94,6 +94,11 @@ pub const Address = union(enum) {
         };
     }
 
+    // This seems like a hack
+    pub fn isPrecise(self: Address) bool {
+        return self != .element;
+    }
+
     fn hashInto(self: Address, h: *std.hash.Wyhash) void {
         h.update(std.mem.asBytes(&@backingInt(self)));
         switch (self) {
@@ -236,31 +241,40 @@ const Available = struct {
     const Map = std.HashMapUnmanaged(Key, Entry, Key.Context, std.hash_map.default_max_load_percentage);
 };
 
-pub fn eliminateDeadStores(mem: std.mem.Allocator, blocks: []const *BasicBlock) !usize {
-    var killed: std.ArrayListUnmanaged(Address) = .empty;
-    defer killed.deinit(mem);
+pub const DSE = struct {
+    const AddrSet = std.ArrayListUnmanaged(Address);
 
-    var removed: usize = 0;
+    fn containsEql(set: []const Address, a: Address) bool {
+        for (set) |x| if (x.eql(a)) return true;
+        return false;
+    }
 
-    for (blocks) |bb| {
-        killed.clearRetainingCapacity();
+    fn transfer(mem: std.mem.Allocator, bb: *BasicBlock, seed: []const Address, commit: bool, removed: *usize) !AddrSet {
+        var killed: AddrSet = .empty;
+
+        try killed.appendSlice(mem, seed);
         var it = bb.instructionIter(.{ .direction = .reverse });
         while (it.next()) |insn| {
             if (insn.alias != null) continue;
 
             var dead = false;
 
-            // Get the storage address for this insn
             if (storeAddress(insn)) |s_addr| {
-                for (killed.items) |k| {
-                    if (k.eql(s_addr)) { dead = true; break; }
+                // FIXME: I think we should remove this if statement
+                if (s_addr.isPrecise()) {
+                    for (killed.items) |k| {
+                        if (k.eql(s_addr)) { dead = true; break; }
+                    }
+                    if (dead and commit) {
+                        bb.removeInstruction(mem, insn);
+                        removed.* += 1;
+                    }
+                    // Keep the killed set duplicate-free so `setEql` (length +
+                    // membership) is a valid set comparison for the fixpoint.
+                    if (!containsEql(killed.items, s_addr))
+                        try killed.append(mem, s_addr);
+                    continue;
                 }
-                if (dead) {
-                    bb.removeInstruction(mem, insn);
-                    removed += 1;
-                }
-                try killed.append(mem, s_addr);
-                continue;
             }
 
             // Loads will observe values, so we need to remove them from the
@@ -271,6 +285,7 @@ pub fn eliminateDeadStores(mem: std.mem.Allocator, blocks: []const *BasicBlock) 
                     i -= 1;
                     if (killed.items[i].mayAlias(l_addr)) _ = killed.swapRemove(i);
                 }
+                continue;
             }
 
             // If the instruction impacts all memory, then bail
@@ -279,10 +294,97 @@ pub fn eliminateDeadStores(mem: std.mem.Allocator, blocks: []const *BasicBlock) 
                 killed.clearRetainingCapacity();
             }
         }
+
+        return killed;
     }
 
-    return removed;
-}
+    // Get intersection of all killed variables from successor blocks
+    fn killedOut(mem: std.mem.Allocator, bb: *BasicBlock, in_sets: []AddrSet) !AddrSet {
+        var result: AddrSet = .empty;
+        errdefer result.deinit(mem);
+
+        var seeded = false;
+        for (bb.allSuccessors()) |edge| {
+            const succ = edge.block orelse continue;
+            const succ_in = in_sets[succ.name];
+
+            if (!seeded) {
+                try result.appendSlice(mem, succ_in.items);
+                seeded = true;
+            } else {
+                // Intersection: drop anything not also in this successor
+                // Sucks bc n^2 loop, but hopefully small?
+                var i = result.items.len;
+                while (i > 0) {
+                    i -= 1;
+                    if (!containsEql(succ_in.items, result.items[i]))
+                        _ = result.swapRemove(i);
+                }
+            }
+        }
+
+        return result;
+    }
+
+    fn setEql(l: []const Address, r: []const Address) bool {
+        if (l.len != r.len) return false;
+        for (l) |item| {
+            if (!containsEql(r, item)) return false;
+        }
+        return true;
+    }
+
+    pub fn run(mem: std.mem.Allocator, rpo: []const *BasicBlock) !usize {
+        var max_block: u64 = 0;
+        for (rpo) |bb| {
+            max_block = @max(max_block, bb.name);
+        }
+
+        const in_sets = try mem.alloc(AddrSet, max_block + 1);
+        @memset(in_sets, .empty);
+        defer {
+            for (in_sets) |*s| s.deinit(mem);
+            mem.free(in_sets);
+        }
+
+        var removed: usize = 0;
+        var changed = true;
+
+        while (changed) {
+            changed = false;
+
+            // We need to do backward analysis, so reverse RPO
+            var bi = rpo.len;
+            while (bi > 0) {
+                bi -= 1;
+                const bb = rpo[bi];
+                var ignored: usize = 0;
+
+                var out = try killedOut(mem, bb, in_sets);
+                defer out.deinit(mem);
+
+                var new_in = try transfer(mem, bb, out.items, false, &ignored);
+                defer new_in.deinit(mem);
+
+                // If the set changed, then changed is true and we keep going
+                if (!setEql(new_in.items, in_sets[bb.name].items)) {
+                    changed = true;
+                    std.mem.swap(AddrSet, &in_sets[bb.name], &new_in);
+                }
+            }
+        }
+
+        // Now that we've hit fixpoint, commit any removals
+        for (rpo) |bb| {
+            var out = try killedOut(mem, bb, in_sets);
+            defer out.deinit(mem);
+            var top = try transfer(mem, bb, out.items, true, &removed);
+            defer top.deinit(mem);
+        }
+
+        return removed;
+    }
+};
 
 /// Forwarding pass over loads: `getlocal`, `getiv`, and `get_global`.
 pub fn eliminateRedundantLoads(
