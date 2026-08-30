@@ -4,6 +4,7 @@ const ir = @import("ir.zig");
 const Insn = ir.InstructionListNode;
 const function = @import("function.zig");
 const BasicBlock = @import("basic_block.zig").BasicBlock;
+const heap_ssa = @import("heap_ssa.zig");
 const Scope = @import("scope.zig").Scope;
 const Value = @import("../value.zig").Value;
 const vm_interp = @import("../backends/vm/interpreter.zig");
@@ -925,7 +926,16 @@ pub const Compiler = struct {
                         const assoc: *const c.pm_assoc_node_t = @ptrCast(element);
                         const key = try cc.compileNode(scope, assoc.key);
                         const value = try cc.compileNode(scope, assoc.value);
-                        try scope.pushAset(hash, key, value);
+                        if (heap_ssa.isSafeHashKey(key)) {
+                            try scope.pushAset(hash, key, value);
+                        } else {
+                            // The key's hash/eql may run user code, so the
+                            // insertion is an opaque call
+                            var params: std.ArrayList(*Insn) = .empty;
+                            try params.append(cc.allocator, key);
+                            try params.append(cc.allocator, value);
+                            _ = try scope.pushCall(hash, "[]=", params);
+                        }
                     },
                     else => {
                         return error.NotImplementedError;

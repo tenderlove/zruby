@@ -173,17 +173,19 @@ test "per-site: a dead hash and an escaping hash in one scope are distinguished"
     try std.testing.expectEqual(1, countInsn(cfg, .aset));
 }
 
-test "a dead hash with a non-literal key is kept (key hash may run user code)" {
+test "a hash with a non-literal key is built via an opaque call, not aset" {
     const alloc = std.testing.allocator;
 
     // The key is a call result, not a literal, so inserting it might run a
-    // user-defined `hash`/`eql?`. The store must survive.
+    // user-defined `hash`/`eql?`. The compiler emits `[]=` (an opaque call)
+    // rather than a pure `aset`, so there is no dead store to eliminate — and
+    // the hash escapes into the call, so the allocation survives too.
     const cfg = try function_mod.compileScope(alloc,
         \\ {1 + 2 => 123}
         \\ nil
     );
     defer cfg.deinit();
 
+    try std.testing.expectEqual(0, countInsn(cfg, .aset));
     try std.testing.expectEqual(1, countInsn(cfg, .new_hash));
-    try std.testing.expectEqual(1, countInsn(cfg, .aset));
 }

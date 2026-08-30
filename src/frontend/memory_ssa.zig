@@ -62,9 +62,6 @@ pub const Address = union(enum) {
     local: struct { ep: *Insn, offset: u16 },
     ivar: struct { recv: *Insn, name: []const u8 },
     global: struct { name: []const u8 },
-    /// A hash or array element. Nothing loads one yet (`[]` is a `call`), so this
-    /// exists to be recognized and stepped over rather than forwarded.
-    element,
 
     /// Whether these two might name the same storage. Note what is *not* provable:
     /// the same ivar name on two different SSA receivers may well be one object, so
@@ -75,7 +72,6 @@ pub const Address = union(enum) {
             .local => |a| other == .local and a.offset == other.local.offset,
             .ivar => |a| other == .ivar and std.mem.eql(u8, a.name, other.ivar.name),
             .global => |a| other == .global and std.mem.eql(u8, a.name, other.global.name),
-            .element => other == .element,
         };
     }
 
@@ -90,13 +86,7 @@ pub const Address = union(enum) {
                 a.recv.resolve() == other.ivar.recv.resolve() and
                 std.mem.eql(u8, a.name, other.ivar.name),
             .global => |a| other == .global and std.mem.eql(u8, a.name, other.global.name),
-            .element => false,
         };
-    }
-
-    // This seems like a hack
-    pub fn isPrecise(self: Address) bool {
-        return self != .element;
     }
 
     fn hashInto(self: Address, h: *std.hash.Wyhash) void {
@@ -113,7 +103,6 @@ pub const Address = union(enum) {
                 h.update(a.name);
             },
             .global => |a| h.update(a.name),
-            .element => {},
         }
     }
 };
@@ -129,12 +118,20 @@ fn loadAddress(insn: *Insn) ?Address {
     };
 }
 
-/// The address this instruction writes, or null when we cannot name it.
-fn storeAddress(insn: *Insn) ?Address {
+/// What a store instruction writes.
+const StoreTarget = union(enum) {
+    slot: Address,
+    element,
+};
+
+/// What this instruction stores, or null when it is not a store we model. The
+/// arms are exhaustive on purpose: a new store-like opcode should force a
+/// conscious classification here rather than silently read as "not a store".
+fn storeTarget(insn: *Insn) ?StoreTarget {
     return switch (insn.data) {
-        .setlocal => |x| .{ .local = .{ .ep = x.ep, .offset = x.offset } },
-        .setiv => |x| .{ .ivar = .{ .recv = x.recv, .name = x.name } },
-        .set_global => |x| .{ .global = .{ .name = x.name } },
+        .setlocal => |x| .{ .slot = .{ .local = .{ .ep = x.ep, .offset = x.offset } } },
+        .setiv => |x| .{ .slot = .{ .ivar = .{ .recv = x.recv, .name = x.name } } },
+        .set_global => |x| .{ .slot = .{ .global = .{ .name = x.name } } },
         .aset => .element,
 
         .call,
@@ -202,12 +199,16 @@ fn forwardableStore(access: *MemoryAccess, addr: Address) ?*Insn {
 
     while (cur.isDef()) {
         const insn = cur.insn orelse return null;
-        const written = storeAddress(insn) orelse return null;
-
-        if (written.mayAlias(addr)) {
-            // Either it is the store we want, or it might be and we cannot tell.
-            if (!written.eql(addr)) return null;
-            return storedValue(insn);
+        switch (storeTarget(insn) orelse return null) {
+            .slot => |written| {
+                if (written.mayAlias(addr)) {
+                    // The store we want, or one that might be and we cannot tell.
+                    if (!written.eql(addr)) return null;
+                    return storedValue(insn);
+                }
+            },
+            // A pure element write is disjoint from any named load — step over it.
+            .element => {},
         }
 
         cur = (cur.incoming orelse return null).resolve();
@@ -257,11 +258,10 @@ pub const DSE = struct {
         while (it.next()) |insn| {
             if (insn.alias != null) continue;
 
-            var dead = false;
-
-            if (storeAddress(insn)) |s_addr| {
-                // FIXME: I think we should remove this if statement
-                if (s_addr.isPrecise()) {
+            // .element is disjoint from .slot, so we can ignore it
+            if (storeTarget(insn)) |target| switch (target) {
+                .slot => |s_addr| {
+                    var dead = false;
                     for (killed.items) |k| {
                         if (k.eql(s_addr)) { dead = true; break; }
                     }
@@ -274,8 +274,9 @@ pub const DSE = struct {
                     if (!containsEql(killed.items, s_addr))
                         try killed.append(mem, s_addr);
                     continue;
-                }
-            }
+                },
+                .element => continue,
+            };
 
             // Loads will observe values, so we need to remove them from the
             // killed set.
