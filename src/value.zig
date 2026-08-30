@@ -3,7 +3,10 @@ const SymbolId = @import("symbol.zig").SymbolId;
 const ObjectHeader = @import("object.zig").ObjectHeader;
 const Layout = @import("object.zig").Layout;
 const encoding = @import("encoding.zig");
+const coderange_mod = @import("encoding/coderange.zig");
+const CodeRange = coderange_mod.CodeRange;
 const RClass = @import("class.zig").RClass;
+const RString = @import("string.zig").RString;
 
 /// A Ruby value packed into a single machine word (a tagged pointer).
 ///
@@ -179,13 +182,62 @@ pub const Value = enum(u64) {
         return self.raw() == 0;
     }
 
-    pub inline fn encodingOf(self: Value) encoding.Index {
+    pub inline fn encodingIndex(self: Value) encoding.Index {
         return @fromBackingInt(@intCast(self.header().bits.payload.string.encoding));
     }
 
-    /// Tag `self` with encoding `idx`. A flag-word write, not a reference, so no barrier.
-    pub inline fn setEncoding(self: Value, idx: encoding.Index) void {
-        self.header().bits.payload.string.encoding = @backingInt(idx);
+    pub inline fn setEncodingIndex(self: Value, idx: encoding.Index) void {
+        const p = &self.header().bits.payload.string;
+        p.encoding = @backingInt(idx);
+        p.coderange = .unknown;
+    }
+
+    pub inline fn cachedCoderange(self: Value) CodeRange {
+        return self.header().bits.payload.string.coderange;
+    }
+
+    pub inline fn setCoderange(self: Value, cr: CodeRange) void {
+        self.header().bits.payload.string.coderange = cr;
+    }
+
+    /// The code range, scanning and caching on the first call
+    pub fn coderange(self: Value) CodeRange {
+        const cached = self.cachedCoderange();
+        if (cached != .unknown) return cached;
+        const cr = self.scanCoderange() orelse return .valid;
+        self.setCoderange(cr);
+        return cr;
+    }
+
+    pub fn scanCoderange(self: Value) ?CodeRange {
+        return coderange_mod.scan(self.cast(RString).slice(), self.encodingIndex());
+    }
+
+    pub fn asciiOnly(self: Value) bool {
+        return self.coderange() == .seven_bit;
+    }
+
+    pub fn forceEncoding(self: Value, idx: encoding.Index) void {
+        if (self.encodingIndex() == idx) return;
+        const keep = self.asciiOnly() and encoding.get(idx).asciiCompatible();
+        self.setEncodingIndex(idx);
+        if (keep) self.setCoderange(.seven_bit);
+    }
+
+    pub fn comparableTo(self: Value, other: Value) bool {
+        if (self.cast(RString).len == 0 or other.cast(RString).len == 0) return true;
+        const ia = self.encodingIndex();
+        const ib = other.encodingIndex();
+        if (ia == ib) return true;
+
+        const ca = self.coderange();
+        const cb = other.coderange();
+        if (ca == .seven_bit) {
+            if (cb == .seven_bit) return true;
+            if (encoding.get(ib).asciiCompatible()) return true;
+        }
+        if (cb == .seven_bit and encoding.get(ia).asciiCompatible()) return true;
+        return false;
     }
 
     pub inline fn resolveIClass(self: Value) Value {

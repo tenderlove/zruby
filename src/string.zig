@@ -19,15 +19,32 @@ pub const RString = struct {
     }
 
     fn strHash(_: *Runtime, recv: Value) Error!Value {
-        return object.hashToFixnum(object.stringHash(recv.cast(RString).slice()));
+        return object.hashToFixnum(hashOf(recv));
+    }
+
+    pub fn hashOf(v: Value) u64 {
+        const h = object.stringHash(v.cast(RString).slice());
+        const idx = v.encodingIndex();
+        if (v.cast(RString).len == 0 or idx == .ascii_8bit or v.asciiOnly()) return h;
+        return object.mix64(h ^ @as(u64, @backingInt(idx)));
     }
 
     /// `String#eql?`, and `String#==`
     fn strEql(_: *Runtime, recv: Value, other: Value) Error!Value {
         if (!other.isString()) return Value.qfalse;
-        const l = recv.cast(RString).slice();
-        const r = other.cast(RString).slice();
-        return if (std.mem.eql(u8, l, r)) Value.qtrue else Value.qfalse;
+        return Value.fromBool(eqlBytes(recv, other));
+    }
+
+    /// `rb_str_eql_internal`: same length, comparable encodings, same bytes.
+    /// The encoding check is what makes `"\xff".b != "\xff".force_encoding("UTF-8")`
+    /// — two strings with identical bytes that do not mean the same thing.
+    pub fn eqlBytes(a: Value, b: Value) bool {
+        if (a.raw() == b.raw()) return true;
+        const l = a.cast(RString).slice();
+        const r = b.cast(RString).slice();
+        if (l.len != r.len) return false;
+        if (!a.comparableTo(b)) return false;
+        return std.mem.eql(u8, l, r);
     }
 
     /// `String#+` — a new string with `other`'s bytes appended. The operand must
@@ -40,9 +57,11 @@ pub const RString = struct {
     }
 
     pub fn concat(rt: *Runtime, recv: Value, other: Value) Error!Value {
-        // Callers check: `String#+` raises TypeError, `concatstring`'s operands come
-        // from literals and `anytostring`. Nothing here can raise, only fail to allocate.
         std.debug.assert(recv.isString() and other.isString());
+
+        const enc = try encoding.check(rt, recv, other);
+        // Both operands' ranges, read before the allocation below can move them.
+        const cr = encoding.coderange.mix(recv.coderange(), other.coderange());
 
         const scope = rt.heap.scope();
         defer scope.release();
@@ -63,6 +82,8 @@ pub const RString = struct {
         @memcpy(dst[0..l.len], l);
         @memcpy(dst[l.len..][0..r.len], r);
         str.cast(RString).len = total;
+        str.setEncodingIndex(enc);
+        str.setCoderange(cr);
 
         return str;
     }
@@ -146,7 +167,8 @@ pub const RString = struct {
         const cls = scope.holdRef(class);
 
         const len = from.ptr().len;
-        const enc = src.encodingOf();
+        const enc = src.encodingIndex();
+        const cr = src.cachedCoderange();
         const words = try mem.allocCell(RString.cellSize(len));
         const obj: *RString = @ptrCast(words.ptr);
         obj.* = .{
@@ -156,6 +178,8 @@ pub const RString = struct {
         };
         const dst: [*]u8 = @ptrFromInt(@intFromPtr(obj) + @sizeOf(RString));
         @memcpy(dst[0..len], from.ptr().slice());
+        // Same bytes, same encoding, so the source's answer still holds.
+        obj.header.bits.payload.string.coderange = cr;
         return Value.fromHeapPtr(obj);
     }
 
@@ -173,6 +197,70 @@ pub const RString = struct {
 
 const testing = std.testing;
 const RClass = @import("class.zig").RClass;
+
+test "== and hash agree about which encodings make two strings different" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const tag = struct {
+        fn f(h: *Heap, bytes: []const u8, idx: encoding.Index) !Value {
+            const v = try RString.init(h, bytes, Value.absent);
+            v.setEncodingIndex(idx);
+            return v;
+        }
+    }.f;
+
+    // Identical bytes, both ASCII: equal whatever they are tagged, and so they
+    // must hash alike or a `Hash` keyed on one would miss the other.
+    const a = try tag(&heap, "a", .utf_8);
+    const a_bin = try tag(&heap, "a", .ascii_8bit);
+    try testing.expect(RString.eqlBytes(a, a_bin));
+    try testing.expectEqual(RString.hashOf(a), RString.hashOf(a_bin));
+
+    // Identical bytes, neither ASCII: two different strings, and the hash has
+    // to separate them or the `Hash` collapses two live keys into one.
+    const hi = try tag(&heap, "\xff", .ascii_8bit);
+    const hi_latin = try tag(&heap, "\xff", .iso_8859_1);
+    try testing.expect(!RString.eqlBytes(hi, hi_latin));
+    try testing.expect(RString.hashOf(hi) != RString.hashOf(hi_latin));
+
+    // ASCII-8BIT is index 0, CRuby's "do not mix" sentinel, so a binary string
+    // hashes on bytes alone however high they go.
+    try testing.expectEqual(object.stringHash("\xff"), RString.hashOf(hi));
+}
+
+test "String#+ derives the result encoding and range from its operands" {
+    const mem = testing.allocator;
+    const rt = try runtime.bootedRuntime(mem);
+    defer rt.deinit();
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+    const ascii = scope.holdRef(try rt.newString("abc"));
+    const utf8 = scope.holdRef(try rt.newString("caf\xc3\xa9"));
+    const bin = scope.holdRef(try rt.newString("\xff"));
+    bin.get().setEncodingIndex(.ascii_8bit);
+
+    // 7-bit yields, so the result is binary rather than the UTF-8 the old
+    // `initSizedBuffer` used to stamp on everything.
+    const mixed = try RString.concat(rt, ascii.get(), bin.get());
+    try testing.expectEqual(encoding.Index.ascii_8bit, mixed.encodingIndex());
+    try testing.expectEqual(encoding.CodeRange.valid, mixed.cachedCoderange());
+
+    // Two 7-bit operands stay 7-bit, computed rather than rescanned.
+    const both = try RString.concat(rt, ascii.get(), ascii.get());
+    try testing.expectEqual(encoding.CodeRange.seven_bit, both.cachedCoderange());
+
+    // Two non-ASCII strings in different encodings have no result to give.
+    try runtime.expectRaised(
+        rt,
+        &rt.eCompatibilityError,
+        "incompatible character encodings: UTF-8 and BINARY (ASCII-8BIT)",
+        RString.concat(rt, utf8.get(), bin.get()),
+    );
+}
 
 test "a string is a heap object the header can identify and size" {
     var gc = Gc.init(testing.allocator);
@@ -200,12 +288,12 @@ test "a new string is tagged UTF-8, and a dup inherits the tag" {
     defer heap.deinit();
 
     const v = try RString.init(&heap, "hi", Value.absent);
-    try testing.expectEqual(encoding.Index.utf_8, v.encodingOf());
+    try testing.expectEqual(encoding.Index.utf_8, v.encodingIndex());
 
     // Re-tag, then dup: the copy carries the source's encoding, not the default.
-    v.setEncoding(.us_ascii);
+    v.setEncodingIndex(.us_ascii);
     const dup = try RString.initFrom(&heap, v, Value.absent);
-    try testing.expectEqual(encoding.Index.us_ascii, dup.encodingOf());
+    try testing.expectEqual(encoding.Index.us_ascii, dup.encodingIndex());
 }
 
 test "string chars are inline: cell size grows with length" {

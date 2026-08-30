@@ -4,6 +4,7 @@ const Gc = @import("gc.zig").Gc;
 const Heap = @import("heap.zig").Heap;
 const hash = @import("hash.zig");
 const encoding = @import("encoding.zig");
+const CodeRange = @import("encoding/coderange.zig").CodeRange;
 const class = @import("class.zig");
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
@@ -74,7 +75,7 @@ pub const ObjectHeader = extern struct {
 
     pub const Payload = packed union {
         raw: u16,
-        string: packed struct(u16) { encoding: u8, _rest: u8 = 0 },
+        string: packed struct(u16) { encoding: u8, coderange: CodeRange = .unknown, _rest: u6 = 0 },
         fields: packed struct(u16) { cap: u8, _rest: u8 = 0 },
     };
 

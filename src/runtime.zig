@@ -162,6 +162,10 @@ pub const Runtime = struct {
     eScriptError: Value = Value.absent,
     eLoadError: Value = Value.absent,
     eNotImplementedError: Value = Value.absent,
+    eEncodingError: Value = Value.absent,
+    /// `Encoding::CompatibilityError` — nested, so it is defined in `encoding.zig`
+    /// alongside the class it lives under.
+    eCompatibilityError: Value = Value.absent,
 
     /// The in flight exception or `nil`
     errinfo: Value = Value.qnil,
@@ -473,7 +477,14 @@ pub const Runtime = struct {
             const sup = scope.holdRef(super);
             const under = scope.holdRef(outer);
 
-            const classpath = try self.newString(name);
+            const classpath = if (outer == self.cObject)
+                try self.newString(name)
+            else blk: {
+                var buf: [256]u8 = undefined;
+                const outer_name = under.get().cast(RClass).class2name();
+                const path = std.fmt.bufPrint(&buf, "{s}::{s}", .{ outer_name, name }) catch name;
+                break :blk try self.newString(path);
+            };
             const cls = scope.holdRef(try self.classBoot(classpath, sup.get()));
             try self.constSet(under.get(), n, cls.get());
             return cls.get();

@@ -10,6 +10,8 @@ const Runtime = runtime.Runtime;
 const Error = runtime.Error;
 
 pub const table = @import("encoding/table.zig");
+pub const coderange = @import("encoding/coderange.zig");
+pub const CodeRange = coderange.CodeRange;
 pub const Index = table.Index;
 pub const Entry = table.Entry;
 pub const Kind = table.Kind;
@@ -29,6 +31,10 @@ pub fn get(idx: Index) *const Entry {
 
 pub fn name(idx: Index) []const u8 {
     return get(idx).name;
+}
+
+pub fn inspectName(idx: Index) []const u8 {
+    return if (idx == .ascii_8bit) "BINARY (ASCII-8BIT)" else name(idx);
 }
 
 fn orderIgnoreCase(a: []const u8, b: []const u8) std.math.Order {
@@ -54,6 +60,39 @@ pub fn fromName(n: []const u8) ?Index {
         }
     }
     return null;
+}
+
+pub fn compatible(a: Value, b: Value) ?Index {
+    const ia = a.encodingIndex();
+    const ib = b.encodingIndex();
+    if (ia == ib) return ia;
+
+    if (b.cast(RString).len == 0) return ia;
+    if (a.cast(RString).len == 0) {
+        return if (get(ia).asciiCompatible() and b.asciiOnly()) ia else ib;
+    }
+    if (!get(ia).asciiCompatible() or !get(ib).asciiCompatible()) return null;
+
+    // Whichever side is pure ASCII yields to the other; if neither is, two
+    // different encodings have no common reading.
+    const ca = a.coderange();
+    const cb = b.coderange();
+    if (ca != cb) {
+        if (ca == .seven_bit) return ib;
+        if (cb == .seven_bit) return ia;
+    }
+    if (cb == .seven_bit) return ia;
+    if (ca == .seven_bit) return ib;
+    return null;
+}
+
+/// `compatible`, raising `Encoding::CompatibilityError` instead of answering null.
+pub fn check(rt: *Runtime, a: Value, b: Value) Error!Index {
+    return compatible(a, b) orelse rt.raisef(
+        rt.eCompatibilityError,
+        "incompatible character encodings: {s} and {s}",
+        .{ inspectName(a.encodingIndex()), inspectName(b.encodingIndex()) },
+    );
 }
 
 /// One cell per encoding, so an `Encoding` object can carry its index in
@@ -156,7 +195,7 @@ pub const REncoding = struct {
         const idx = try indexOrRaise(rt, recv);
         var buf: [128]u8 = undefined;
         const s = std.fmt.bufPrint(&buf, "#<Encoding:{s}{s}>", .{
-            name(idx),
+            inspectName(idx),
             if (get(idx).kind == .dummy) " (dummy)" else "",
         }) catch unreachable;
         return rt.newString(s);
@@ -172,7 +211,7 @@ pub const REncoding = struct {
 
     /// `String#encoding`.
     fn strEncoding(rt: *Runtime, recv: Value) Error!Value {
-        return of(rt, recv.encodingOf());
+        return of(rt, recv.encodingIndex());
     }
 
     /// `String#force_encoding`
@@ -180,13 +219,30 @@ pub const REncoding = struct {
         if (recv.isFrozen()) {
             return rt.raisef(rt.eFrozenError, "can't modify frozen String: {s}", .{recv.cast(RString).slice()});
         }
-        recv.setEncoding(try coerce(rt, arg));
+        recv.forceEncoding(try coerce(rt, arg));
         return recv;
+    }
+
+    /// `String#valid_encoding?`
+    fn strValidEncoding(rt: *Runtime, recv: Value) Error!Value {
+        const cr = recv.scanCoderange() orelse return rt.raisef(
+            rt.eNotImplementedError,
+            "scanning {s} needs the encoding layer - see docs/encodings.md step 3",
+            .{name(recv.encodingIndex())},
+        );
+        return Value.fromBool(cr != .broken);
+    }
+
+    /// `String#ascii_only?`
+    fn strAsciiOnly(_: *Runtime, recv: Value) Error!Value {
+        return Value.fromBool(recv.asciiOnly());
     }
 
     pub fn initialize(rt: *Runtime) !void {
         rt.cEncoding = try rt.defineClass("Encoding", rt.cObject);
         try rt.undefAllocFunc(rt.cEncoding);
+        rt.eEncodingError = try rt.defineClass("EncodingError", rt.eStandardError);
+        rt.eCompatibilityError = try rt.defineClassUnder(rt.cEncoding, "CompatibilityError", rt.eEncodingError);
 
         const scope = rt.heap.scope();
         defer scope.release();
@@ -195,7 +251,7 @@ pub const REncoding = struct {
         // allocations below finds the array reachable from a root.
         rt.encodings = objs.get();
         for (0..count) |i| {
-            const cell: *anyopaque = @constCast(@ptrCast(&index_cells[i]));
+            const cell: *anyopaque = @ptrCast(@constCast(&index_cells[i]));
             try objs.get().cast(RArray).push(&rt.heap, try RData.init(&rt.heap, rt.cEncoding, &encoding_data_type, cell));
         }
         rt.encodings = objs.get();
@@ -219,10 +275,109 @@ pub const REncoding = struct {
 
         try rt.defineMethod(rt.cString, "encoding", strEncoding);
         try rt.defineMethod(rt.cString, "force_encoding", strForceEncoding);
+        try rt.defineMethod(rt.cString, "valid_encoding?", strValidEncoding);
+        try rt.defineMethod(rt.cString, "ascii_only?", strAsciiOnly);
     }
 };
 
 const testing = std.testing;
+
+const Gc = @import("gc.zig").Gc;
+const Heap = @import("heap.zig").Heap;
+
+/// A string on a bare heap, tagged `idx`. No runtime: nothing below `check`
+/// needs one, and these are pure functions of two `Value`s.
+fn str(heap: *Heap, bytes: []const u8, idx: Index) !Value {
+    const v = try RString.init(heap, bytes, Value.absent);
+    v.setEncodingIndex(idx);
+    return v;
+}
+
+test "the code range is scanned once and cached in the header" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const v = try str(&heap, "caf\xc3\xa9", .utf_8);
+    try testing.expectEqual(CodeRange.unknown, v.cachedCoderange());
+    try testing.expectEqual(CodeRange.valid, v.coderange());
+    try testing.expectEqual(CodeRange.valid, v.cachedCoderange());
+
+    // Retagging invalidates it: the same bytes mean something else now.
+    v.forceEncoding(.ascii_8bit);
+    try testing.expectEqual(CodeRange.unknown, v.cachedCoderange());
+
+    // Except when the string is ASCII-only, which no ASCII-compatible encoding
+    // can change — `rb_enc_associate_index` keeps that one answer.
+    const a = try str(&heap, "abc", .utf_8);
+    try testing.expectEqual(CodeRange.seven_bit, a.coderange());
+    a.forceEncoding(.iso_8859_1);
+    try testing.expectEqual(CodeRange.seven_bit, a.cachedCoderange());
+}
+
+test "an unscannable string reads as valid without caching the guess" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const v = try str(&heap, "\xa4\xa2", .euc_jp);
+    try testing.expectEqual(@as(?CodeRange, null), v.scanCoderange());
+    try testing.expectEqual(CodeRange.valid, v.coderange());
+    // Still unknown, so step 3's scanner gets to answer for real.
+    try testing.expectEqual(CodeRange.unknown, v.cachedCoderange());
+}
+
+test "compatible: whichever side is pure ASCII yields to the other" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const ascii = try str(&heap, "abc", .utf_8);
+    const utf8 = try str(&heap, "caf\xc3\xa9", .utf_8);
+    const bin = try str(&heap, "\xff\xfe", .ascii_8bit);
+    const empty = try str(&heap, "", .ascii_8bit);
+    const latin = try str(&heap, "\xe9", .iso_8859_1);
+
+    try testing.expectEqual(Index.utf_8, compatible(ascii, utf8).?);
+    // 7-bit on the left, so the binary side wins even though it is the operand.
+    try testing.expectEqual(Index.ascii_8bit, compatible(ascii, bin).?);
+    try testing.expectEqual(Index.ascii_8bit, compatible(bin, ascii).?);
+    // An empty right operand never forces anything...
+    try testing.expectEqual(Index.utf_8, compatible(utf8, empty).?);
+    // ...but an empty *left* one still wins when the right side is ASCII-only,
+    // which is the asymmetry in `enc_compatible_latter`, not a slip here.
+    try testing.expectEqual(Index.ascii_8bit, compatible(empty, ascii).?);
+    // Two non-ASCII strings in different encodings have no common reading.
+    try testing.expectEqual(@as(?Index, null), compatible(utf8, bin));
+    try testing.expectEqual(@as(?Index, null), compatible(utf8, latin));
+    // Neither does anything at all with a non-ASCII-compatible encoding.
+    const be = try str(&heap, "\x00a", .utf_16be);
+    try testing.expectEqual(@as(?Index, null), compatible(ascii, be));
+}
+
+test "comparable is weaker than compatible" {
+    var gc = Gc.init(testing.allocator);
+    defer gc.deinit();
+    var heap = Heap.init(&gc);
+    defer heap.deinit();
+
+    const bin = try str(&heap, "\xff", .ascii_8bit);
+    const latin = try str(&heap, "\xff", .iso_8859_1);
+    const ascii = try str(&heap, "a", .utf_8);
+    const binascii = try str(&heap, "a", .ascii_8bit);
+
+    // Same bytes, two encodings, neither 7-bit: not the same string.
+    try testing.expect(!bin.comparableTo(latin));
+    // Same bytes, one of them 7-bit and both encodings ASCII-compatible: equal,
+    // even though `compatible` would still have to pick a side.
+    try testing.expect(ascii.comparableTo(binascii));
+    // An empty operand compares with anything, including an incompatible encoding.
+    const be = try str(&heap, "", .utf_16be);
+    try testing.expect(be.comparableTo(bin));
+}
 
 test "built-in indices match CRuby and round-trip through names" {
     try testing.expectEqual(@as(u8, 0), @backingInt(Index.ascii_8bit));

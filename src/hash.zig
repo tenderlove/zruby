@@ -153,7 +153,7 @@ pub const ObjectKeyOps = struct {
         // check: a `String` subclass overriding `hash` is ignored here. `eql` below
         // does look at the class, so an overridden `eql?` is not — CRuby's asymmetry.
         if (key.isString()) {
-            return hashBits(object.hashToFixnum(object.stringHash(key.cast(RString).slice())));
+            return hashBits(object.hashToFixnum(RString.hashOf(key)));
         }
 
         const scope = ctx.rt.heap.scope();
@@ -178,7 +178,7 @@ pub const ObjectKeyOps = struct {
         if (ctx.by_identity) return false;
 
         if (isDirectString(ctx.rt, a) and isDirectString(ctx.rt, b)) {
-            return std.mem.eql(u8, a.cast(RString).slice(), b.cast(RString).slice());
+            return RString.eqlBytes(a, b);
         }
 
         const scope = ctx.rt.heap.scope();
