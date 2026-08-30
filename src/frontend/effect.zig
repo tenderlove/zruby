@@ -7,12 +7,15 @@ pub const bits = struct {
 
     // Leaves
     pub const Allocator: Bits = 1 << 0; // fresh allocation (GC/OOM), otherwise pure
-    pub const Control: Bits = 1 << 1; // branches, exceptions, traps, errinfo
-    pub const Locals: Bits = 1 << 2; // env frame slots (getlocal/setlocal)
-    pub const Constant: Bits = 1 << 3; // constant table (get/set_constant, cbase)
-    pub const Heap: Bits = 1 << 4; // object heap: ivars, array/hash elements
+    pub const Branch: Bits = 1 << 1; // structured control transfer (terminators, jmp, brif, ret)
+    pub const Raise: Bits = 1 << 2; // may unwind the frame (exceptions, traps)
+    pub const Errinfo: Bits = 1 << 3; // pending-exception register ($! / errinfo)
+    pub const Locals: Bits = 1 << 4; // env frame slots (getlocal/setlocal)
+    pub const Constant: Bits = 1 << 5; // constant table (get/set_constant, cbase)
+    pub const Heap: Bits = 1 << 6; // object heap: ivars, array/hash elements
 
     // Interior
+    pub const Control: Bits = Branch | Raise | Errinfo;
     pub const Memory: Bits = Locals | Constant | Heap;
     pub const Any: Bits = Allocator | Control | Memory;
 
@@ -26,6 +29,9 @@ pub const AbstractHeap = struct {
 
     pub const Empty: AbstractHeap = .{ .b = bits.Empty };
     pub const Allocator: AbstractHeap = .{ .b = bits.Allocator };
+    pub const Branch: AbstractHeap = .{ .b = bits.Branch };
+    pub const Raise: AbstractHeap = .{ .b = bits.Raise };
+    pub const Errinfo: AbstractHeap = .{ .b = bits.Errinfo };
     pub const Control: AbstractHeap = .{ .b = bits.Control };
     pub const Locals: AbstractHeap = .{ .b = bits.Locals };
     pub const Constant: AbstractHeap = .{ .b = bits.Constant };
@@ -127,6 +133,27 @@ test "observable excludes Allocator: a fresh allocation is not critical" {
     try expect(Effect.writeOnly(.Heap).writesObservable());
     try expect(Effect.writeOnly(.Control).writesObservable());
     try expect(!Effect.Empty.writesObservable());
+}
+
+test "Control splits into disjoint Branch/Raise/Errinfo leaves, all observable" {
+    // The three former-Control halves are distinct leaves that do not alias...
+    try expect(!AbstractHeap.Branch.overlaps(.Raise));
+    try expect(!AbstractHeap.Branch.overlaps(.Errinfo));
+    try expect(!AbstractHeap.Raise.overlaps(.Errinfo));
+
+    // ...but all roll up under the Control interior node...
+    try expect(AbstractHeap.Control.includes(.Branch));
+    try expect(AbstractHeap.Control.includes(.Raise));
+    try expect(AbstractHeap.Control.includes(.Errinfo));
+
+    // ...and each is observable, so DCE keeps writers of any of them (unchanged
+    // from when Control was a single leaf).
+    try expect(Effect.writeOnly(.Branch).writesObservable());
+    try expect(Effect.writeOnly(.Raise).writesObservable());
+    try expect(Effect.writeOnly(.Errinfo).writesObservable());
+
+    // A must-execute pass keys on Raise alone: a plain Branch is not an unwind.
+    try expect(!AbstractHeap.Branch.overlaps(.Raise));
 }
 
 test "interior heap includes and interferes with its leaves" {
