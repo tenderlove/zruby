@@ -11,34 +11,21 @@ const AbstractHeap = effect.AbstractHeap;
 pub const Table = std.AutoHashMapUnmanaged(*Insn, *MemoryAccess);
 
 pub const MemoryAccessKind = enum {
-    /// Root memory state at function entry
     live_on_entry,
-    /// An instruction that modifies memory / produces a new memory version
     def,
-    /// An instruction that reads memory / consumes an existing memory version
     use,
-    /// A join point merging memory versions from predecessor basic blocks
     phi,
 };
 
 pub const MemoryAccess = struct {
     id: usize,
     kind: MemoryAccessKind,
-    /// The abstract heap this access reads or writes. For a `def` this is the
-    /// instruction's (tracked) write heap and may span several leaves; for a
-    /// `use` it is the read heap; for a `phi` it is the single leaf being
-    /// merged.
     heap: AbstractHeap,
     block: *BasicBlock,
     insn: ?*Insn = null,
 
-    /// Dependency link:
-    /// - For `use`: points to the `def`, `phi`, or `live_on_entry` it reads from
-    /// - For `def`: points to the previous memory version it clobbers (in the
-    ///   first leaf of its write heap; the remaining leaves are updated in place)
     incoming: ?*MemoryAccess = null,
 
-    /// For `phi`: predecessor memory versions in predecessor order
     phi_inputs: std.ArrayList(*MemoryAccess) = .empty,
 
     /// Forwarding alias (if a phi is simplified to a single version)
@@ -248,6 +235,54 @@ const Available = struct {
 
     const Map = std.HashMapUnmanaged(Key, Entry, Key.Context, std.hash_map.default_max_load_percentage);
 };
+
+pub fn eliminateDeadStores(mem: std.mem.Allocator, blocks: []const *BasicBlock) !usize {
+    var killed: std.ArrayListUnmanaged(Address) = .empty;
+    defer killed.deinit(mem);
+
+    var removed: usize = 0;
+
+    for (blocks) |bb| {
+        killed.clearRetainingCapacity();
+        var it = bb.instructionIter(.{ .direction = .reverse });
+        while (it.next()) |insn| {
+            if (insn.alias != null) continue;
+
+            var dead = false;
+
+            // Get the storage address for this insn
+            if (storeAddress(insn)) |s_addr| {
+                for (killed.items) |k| {
+                    if (k.eql(s_addr)) { dead = true; break; }
+                }
+                if (dead) {
+                    bb.removeInstruction(mem, insn);
+                    removed += 1;
+                }
+                try killed.append(mem, s_addr);
+                continue;
+            }
+
+            // Loads will observe values, so we need to remove them from the
+            // killed set.
+            if (loadAddress(insn)) |l_addr| {
+                var i = killed.items.len;
+                while (i > 0) {
+                    i -= 1;
+                    if (killed.items[i].mayAlias(l_addr)) _ = killed.swapRemove(i);
+                }
+            }
+
+            // If the instruction impacts all memory, then bail
+            const e = insn.data.effectsOf();
+            if (e.read.overlaps(.Memory) or e.write.overlaps(.Memory)) {
+                killed.clearRetainingCapacity();
+            }
+        }
+    }
+
+    return removed;
+}
 
 /// Forwarding pass over loads: `getlocal`, `getiv`, and `get_global`.
 pub fn eliminateRedundantLoads(

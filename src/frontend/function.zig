@@ -479,10 +479,12 @@ pub const Function = struct {
 
             const stores_removed = try heap_ssa.eliminateDeadStores(mem, rpo);
 
+            const mem_stores_removed = try memory_ssa.eliminateDeadStores(mem, rpo);
+
             const folded = try foldTypeTests(mem, rpo);
 
             const changed = try cleanPass(mem, rpo);
-            if (!changed and forwarded == 0 and stores_removed == 0 and folded == 0) {
+            if (!changed and forwarded == 0 and stores_removed == 0 and folded == 0 and mem_stores_removed == 0) {
                 for (rpo, 0..) |b, i| b.name = i;
                 if (std.debug.runtime_safety) assertNoEmptyPhis(rpo);
                 return rpo;

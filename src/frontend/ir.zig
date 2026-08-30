@@ -464,30 +464,40 @@ pub const Instruction = union(InstructionName) {
             .set_global => Effect.writeOnly(.Heap),
 
             // Constant table. `get_constant` can raise NameError, so it writes
-            // `Control` (which is what keeps it critical); `get_cbase` cannot.
-            .get_constant => Effect.readWrite(.Constant, .Control),
+            // `Raise` (which is what keeps it critical); `get_cbase` cannot.
+            .get_constant => Effect.readWrite(.Constant, .Raise),
             .set_constant => Effect.writeOnly(.Constant),
             .get_cbase => Effect.readOnly(.Constant),
 
             .aset, .setiv => Effect.promote(.Heap),
             .getiv => Effect.readOnly(.Heap),
 
-            // Reads `errinfo`
-            .getexception => Effect.promote(.Control),
+            // Reads and writes `errinfo` (the fiction of a write keeps a dead one
+            // from being dropped, matching the pre-split behavior).
+            .getexception => Effect.promote(.Errinfo),
             // Writes `errinfo`
-            .setexception => Effect.writeOnly(.Control),
+            .setexception => Effect.writeOnly(.Errinfo),
 
-            // Terminators write `Control`
-            .jump, .cond, .leave => Effect.writeOnly(.Control),
+            // Terminators transfer control but never unwind.
+            .jump, .cond, .leave => Effect.writeOnly(.Branch),
 
             // Raises `LocalJumpError`, which is what keeps it critical.
-            .checkblock => Effect.writeOnly(.Control),
+            .checkblock => Effect.writeOnly(.Raise),
+
+            // Defining a method allocates the entry and can `Raise` — FrozenError
+            // on a frozen class, and the `method_added` hook is arbitrary Ruby, so
+            // it can also touch `Constant`/`Heap`. What it *cannot* reach is this
+            // frame's `Locals` (no binding leak, TracePoint aside), so a getlocal
+            // may forward across it; and it does not `Branch`.
+            .define_method => .{
+                .read = .{ .b = effect.bits.Constant | effect.bits.Heap },
+                .write = .{ .b = effect.bits.Allocator | effect.bits.Raise | effect.bits.Constant | effect.bits.Heap },
+            },
 
             // Arbitrary user code: assume it touches everything.
             .call,
             .invokeblock,
             .invokebuiltin,
-            .define_method,
             .definesmethod,
             .define_class,
             .define_module,
@@ -719,6 +729,40 @@ test "inputIter: empty phi and empty call params yield only the head" {
     var cit = call.inputIter();
     try std.testing.expectEqual(&recv, cit.next().?);
     try std.testing.expectEqual(null, cit.next());
+}
+
+test "effectsOf: def_method spares Locals but stays critical and may raise" {
+    var cref = dummyNode(0);
+    const insn: Instruction = .{ .define_method = .{
+        .name = "m",
+        .cref = &cref,
+        .func = undefined,
+        .arity = 0,
+    } };
+    const eff = insn.effectsOf();
+
+    // Still observable — the method table mutation must survive DCE.
+    try std.testing.expect(eff.writesObservable());
+    // The refinement: a `method_added` hook can raise and can touch constants and
+    // the object heap, but it cannot reach this frame's locals and does not branch.
+    try std.testing.expect(eff.write.overlaps(.Raise));
+    try std.testing.expect(eff.write.overlaps(.Heap));
+    try std.testing.expect(eff.write.overlaps(.Constant));
+    try std.testing.expect(!eff.write.overlaps(.Locals));
+    try std.testing.expect(!eff.write.overlaps(.Branch));
+    try std.testing.expect(!eff.read.overlaps(.Locals));
+}
+
+test "effectsOf: only unwinding ops write Raise; terminators write Branch" {
+    // A must-execute pass keys on Raise alone, so the split has to land each op on
+    // the right leaf: a NameError-y constant load and checkblock unwind; a
+    // terminator only transfers control.
+    try std.testing.expect((Instruction{ .get_constant = .{ .owner = undefined, .name = "X" } }).effectsOf().write.overlaps(.Raise));
+    try std.testing.expect((Instruction{ .checkblock = .{ .block = undefined } }).effectsOf().write.overlaps(.Raise));
+
+    const leave = (Instruction{ .leave = .{ .in = undefined } }).effectsOf();
+    try std.testing.expect(leave.write.overlaps(.Branch));
+    try std.testing.expect(!leave.write.overlaps(.Raise));
 }
 
 test "inputIter: operandless instructions yield nothing" {
