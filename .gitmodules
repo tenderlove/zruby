@@ -4,3 +4,9 @@
 [submodule "mmtk-core"]
 	path = mmtk-core
 	url = https://github.com/mmtk/mmtk-core.git
+[submodule "spec/mspec"]
+	path = spec/mspec
+	url = https://github.com/ruby/mspec
+[submodule "spec/ruby"]
+	path = spec/ruby
+	url = https://github.com/ruby/spec
