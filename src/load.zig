@@ -41,6 +41,38 @@ pub fn builtinLoadFile(rt: *Runtime, args: []const Value) Error!Value {
     return .qtrue;
 }
 
+// FIXME: I think we can implement this in Ruby eventually
+pub fn builtinExpandRelative(rt: *Runtime, args: []const Value) Error!Value {
+    if (!args[0].isString()) {
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(args[0])});
+    }
+    const vm = rt.vm orelse return error.NotImplemented;
+    const iseq = vm.callerIseq() orelse
+        return rt.raiseWith(rt.eLoadError, "cannot infer basepath of caller file");
+
+    // Absolutize the calling file so the join below starts with '/' (pathish),
+    // letting `require`'s resolver canonicalize the `..` away. realpath succeeds
+    // because the caller file is, by definition, one we are executing.
+    var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const caller = rt.symbols.nameOf(iseq.origin_path);
+    if (caller.len >= pathbuf.len) return rt.raiseWith(rt.eLoadError, "path too long");
+    @memcpy(pathbuf[0..caller.len], caller);
+    pathbuf[caller.len] = 0;
+
+    var real: [std.fs.max_path_bytes]u8 = undefined;
+    const resolved = std.c.realpath(@ptrCast(&pathbuf), &real) orelse
+        return rt.raiseWith(rt.eLoadError, "cannot infer basepath of caller file");
+    const dir = std.fs.path.dirname(std.mem.span(resolved)) orelse "/";
+
+    const feature = args[0].cast(RString).slice();
+    var joined: [std.fs.max_path_bytes]u8 = undefined;
+    if (dir.len + 1 + feature.len >= joined.len) return rt.raiseWith(rt.eLoadError, "path too long");
+    @memcpy(joined[0..dir.len], dir);
+    joined[dir.len] = '/';
+    @memcpy(joined[dir.len + 1 ..][0..feature.len], feature);
+    return try rt.newString(joined[0 .. dir.len + 1 + feature.len]);
+}
+
 /// `Primitive.rb_find_feature(feature)` — canonical absolute path, or nil.
 ///
 /// A feature with a directory part resolves against the cwd; a bare one is looked up

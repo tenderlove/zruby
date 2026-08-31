@@ -52,4 +52,8 @@ module Kernel
   def load(path)
     Primitive.rb_load_file(path)
   end
+
+  def require_relative feature
+    require Primitive.rb_expand_relative(feature)
+  end
 end

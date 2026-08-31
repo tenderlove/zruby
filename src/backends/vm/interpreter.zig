@@ -307,6 +307,14 @@ pub const VM = struct {
         return self.run(entry_sp);
     }
 
+    pub fn callerIseq(self: *VM) ?*RISeq {
+        const fp = self.fp orelse return null;
+        const prev = self.stack[fp + frame_prev_fp];
+        if (prev.isNil()) return null;
+        const prev_fp: usize = @intCast(prev.toInt());
+        return method_mod.codeIseq(self.stack[prev_fp + frame_method]).cast(RISeq);
+    }
+
     /// The dispatch loop, shared by `eval` and `callISeqMethod`. Callers push the
     /// entry frame and publish `self.sp`/`self.fp`; this runs until a `leave`
     /// unwinds back to `entry_sp`.
