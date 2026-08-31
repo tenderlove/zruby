@@ -247,6 +247,17 @@ pub const RObject = struct {
         return recv;
     }
 
+    /// `respond_to?(name)`
+    fn objRespondTo(rt: *Runtime, recv: Value, name: Value) Error!Value {
+        const id = if (name.isSymbol())
+            name.toSymbolId()
+        else if (name.isString())
+            try rt.intern(name.cast(RString).slice())
+        else
+            return rt.raisef(rt.eTypeError, "{s} is not a symbol nor a string", .{rt.nameOfClassOf(name)});
+        return if (rt.findMethod(recv, id) != null) Value.qtrue else Value.qfalse;
+    }
+
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineMethod(rt.mKernel, "class", objClass);
         try rt.defineMethod(rt.mKernel, "hash", objHash);
@@ -255,6 +266,7 @@ pub const RObject = struct {
         try rt.defineMethod(rt.mKernel, "kind_of?", objIsA);
         try rt.defineMethod(rt.mKernel, "frozen?", objFrozenP);
         try rt.defineMethod(rt.mKernel, "freeze", objFreeze);
+        try rt.defineMethod(rt.mKernel, "respond_to?", objRespondTo);
         try rt.defineFrameSpecialMethod(rt.mKernel, "block_given?", .block_given, 0);
         try rt.defineMethod(rt.cBasicObject, "initialize", objInitialize);
         try rt.defineMethod(rt.cBasicObject, "==", objEqual);

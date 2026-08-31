@@ -5822,6 +5822,20 @@ test "the frozen_string_literal comment reaches the objects a program hands out"
     try expectStringEval(mem, "# frozen_string_literal: true\ns = \"q\"\n\"#{s}\".equal?(s).to_s", "false");
 }
 
+test "respond_to? reflects whether a method resolves on the receiver" {
+    const mem = testing.allocator;
+
+    // A method that exists, one that does not, and a String name rather than a Symbol.
+    try expectStringEval(mem, "1.respond_to?(:+).to_s", "true");
+    try expectStringEval(mem, "1.respond_to?(:no_such_method).to_s", "false");
+    try expectStringEval(mem, "1.respond_to?(\"+\").to_s", "true");
+
+    // Inherited (Kernel) and self-defined methods both resolve.
+    try expectStringEval(mem, "\"x\".respond_to?(:frozen?).to_s", "true");
+    try expectStringEval(mem, "class C; def foo; end; end\nC.new.respond_to?(:foo).to_s", "true");
+    try expectStringEval(mem, "class C; def foo; end; end\nC.new.respond_to?(:bar).to_s", "false");
+}
+
 test "interpolating a String does not consult to_s, whatever the program redefined" {
     const mem = testing.allocator;
 
