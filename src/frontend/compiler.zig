@@ -964,7 +964,11 @@ pub const Compiler = struct {
 
         // Compile the true branch and get a return value
         scope.setCurrentBlock(then_entry);
-        const truthy = try cc.compileNode(scope, @ptrCast(node.*.statements));
+        const truthy = if (node.*.statements) |then|
+            try cc.compileNode(scope, @ptrCast(then))
+        else
+            try scope.pushLoadNil();
+
         const then_terminated = scope.currentBlock().isTerminated();
 
         // Check if someone put "return" in the if statement. If they did,
