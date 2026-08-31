@@ -1041,7 +1041,7 @@ pub const Compiler = struct {
             try cc.checkPrimitiveArity(name, params.items.len, inl.arity());
             return switch (inl) {
                 .rb_builtin_fixnum_inc => try scope.pushFixnumAddImm(params.items[0], 1),
-                .rb_builtin_is_string => try scope.pushIsString(params.items[0]),
+                .rb_builtin_is_string => try scope.pushIsLayout(params.items[0], .string),
             };
         }
 
@@ -1279,7 +1279,7 @@ pub const Compiler = struct {
     }
 
     fn compileObjToString(cc: *Compiler, scope: *Scope, val: *Insn) !*Insn {
-        const is_str = try scope.pushIsString(val);
+        const is_str = try scope.pushIsLayout(val, .string);
 
         const do_call = try scope.newBlock();
         const already_str = try scope.newBlock();
@@ -1849,7 +1849,7 @@ test "an interpolated part tests for a String before it dispatches to_s" {
         \\"a#{x}b"
     );
     defer cfg.deinit();
-    try testing.expectEqual(1, countInsn(cfg, .isstring));
+    try testing.expectEqual(1, countInsn(cfg, .islayout));
     try testing.expectEqual(1, countInsn(cfg, .cond));
     try testing.expectEqual(1, countInsn(cfg, .phi));
     // Both halves of CRuby's pair survive: the dispatch on the not-a-String side, and
@@ -1863,12 +1863,12 @@ test "an interpolated part tests for a String before it dispatches to_s" {
         \\"a#{x}b#{x}c"
     );
     defer two.deinit();
-    try testing.expectEqual(2, countInsn(two, .isstring));
+    try testing.expectEqual(2, countInsn(two, .islayout));
 
     // Literal parts are Strings by construction, so they never get the test.
     const literal = try compileString(testing.allocator, "\"a\" \"b\"");
     defer literal.deinit();
-    try testing.expectEqual(0, countInsn(literal, .isstring));
+    try testing.expectEqual(0, countInsn(literal, .islayout));
 }
 
 test "the type lattice folds a type test it can decide" {
@@ -1880,7 +1880,7 @@ test "the type lattice folds a type test it can decide" {
         \\"hello #{x} world"
     );
     defer known.deinit();
-    for ([_]ir.InstructionName{ .isstring, .cond, .phi, .call, .anytostring }) |name| {
+    for ([_]ir.InstructionName{ .islayout, .cond, .phi, .call, .anytostring }) |name| {
         try testing.expectEqual(0, countInsn(known, name));
     }
     // What is left is the concatenation itself.
@@ -1891,7 +1891,7 @@ test "the type lattice folds a type test it can decide" {
     // it was guarding stays.
     const refuted = try compileString(testing.allocator, "\"a#{1}b\"");
     defer refuted.deinit();
-    try testing.expectEqual(0, countInsn(refuted, .isstring));
+    try testing.expectEqual(0, countInsn(refuted, .islayout));
     try testing.expectEqual(0, countInsn(refuted, .cond));
     try testing.expectEqual(0, countInsn(refuted, .phi));
     try testing.expectEqual(1, countInsn(refuted, .call));
@@ -1967,7 +1967,7 @@ test "the type lattice folds nothing it cannot prove" {
         \\"v#{x}"
     );
     defer loop.deinit();
-    try testing.expectEqual(1, countInsn(loop, .isstring));
+    try testing.expectEqual(1, countInsn(loop, .islayout));
     try testing.expectEqual(1, countInsn(loop, .anytostring));
 
     // Same loop with both paths agreeing folds, which is what makes the case above a
@@ -1982,7 +1982,7 @@ test "the type lattice folds nothing it cannot prove" {
         \\"v#{x}"
     );
     defer agreeing.deinit();
-    try testing.expectEqual(0, countInsn(agreeing, .isstring));
+    try testing.expectEqual(0, countInsn(agreeing, .islayout));
     try testing.expectEqual(0, countInsn(agreeing, .anytostring));
 }
 

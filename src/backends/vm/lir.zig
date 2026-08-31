@@ -11,6 +11,7 @@ const UnionFind = @import("../../utils/union_find.zig").UnionFind;
 const regalloc = @import("../regalloc.zig");
 const CatchEntry = @import("../../iseq.zig").CatchEntry;
 const source = @import("../../source.zig");
+const object = @import("../../object.zig");
 const OriginId = source.OriginId;
 
 pub const Reg = u16;
@@ -102,7 +103,7 @@ pub const LirInsn = union(enum) {
     strconst: struct { owner: Reg, name: []const u8, src: Reg },
     ldrcbase: struct { dst: Reg, cref: Reg },
     tst: struct { dst: Reg, src: Reg },
-    isstring: struct { dst: Reg, src: Reg },
+    islayout: struct { dst: Reg, src: Reg, layout: object.Layout },
     fixaddi: struct { dst: Reg, src: Reg, imm: i16 },
     defmethod: struct { cref: Reg, name: []const u8, func: *Function, arity: i8 },
     defsmethod: struct { recv: Reg, cref: Reg, name: []const u8, func: *Function, arity: i8 },
@@ -409,8 +410,8 @@ const Op = struct {
                 op.addRead(l.src, node.data.tst.in);
                 op.setWrite(l.dst, node);
             },
-            .isstring => |l| {
-                op.addRead(l.src, node.data.isstring.in);
+            .islayout => |l| {
+                op.addRead(l.src, node.data.islayout.in);
                 op.setWrite(l.dst, node);
             },
             .fixaddi => |l| {
@@ -756,9 +757,10 @@ const LirAssembler = struct {
                 .dst = site.write(insn),
                 .src = try site.read(x.in),
             } }),
-            .isstring => |x| try self.append(mem, insn, .{ .isstring = .{
+            .islayout => |x| try self.append(mem, insn, .{ .islayout = .{
                 .dst = site.write(insn),
                 .src = try site.read(x.in),
+                .layout = x.layout,
             } }),
             .fixnum_add_imm => |x| try self.append(mem, insn, .{ .fixaddi = .{
                 .dst = site.write(insn),
@@ -2297,10 +2299,11 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try w.print(", ", .{});
             try writeReg(x.src, w);
         },
-        .isstring => |x| {
+        .islayout => |x| {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
             try writeReg(x.src, w);
+            try w.print(", {s}", .{@tagName(x.layout)});
         },
         .fixaddi => |x| {
             try writeReg(x.dst, w);

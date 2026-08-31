@@ -387,9 +387,9 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .isstring => {
-                const x: Mov = @bitCast(v.words[pc]);
-                regs[x.dst] = Value.fromBool(regs[x.src].isString());
+            .islayout => {
+                const x: IsLayout = @bitCast(v.words[pc]);
+                regs[x.dst] = Value.fromBool(regs[x.src].isLayout(x.layout));
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
@@ -1324,6 +1324,7 @@ pub const Op = opEnum: {
 const op_count = @typeInfo(Op).@"enum".field_names.len;
 
 pub const Mov = packed struct(u64) { op: Op, dst: u8, src: u8, _pad: u40 = 0 };
+pub const IsLayout = packed struct(u64) { op: Op, dst: u8, src: u8, layout: object.Layout, _pad: u32 = 0 };
 pub const FixnumAddImm = packed struct(u64) { op: Op, dst: u8, src: u8, imm: i16, _pad: u24 = 0 };
 /// Same bits as `Mov`, deliberately a different type: a push names two stack
 /// operands rather than a destination and a source, and a use site that reads
@@ -1402,7 +1403,7 @@ pub const Encoded = union(Op) {
     strconst: SetConstant,
     ldrcbase: CbaseGet,
     tst: Mov,
-    isstring: Mov,
+    islayout: IsLayout,
     fixaddi: FixnumAddImm,
     defmethod: Def,
     defsmethod: DefS,
@@ -1465,7 +1466,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .strconst => .{ .strconst = @bitCast(word) },
         .ldrcbase => .{ .ldrcbase = @bitCast(word) },
         .tst => .{ .tst = @bitCast(word) },
-        .isstring => .{ .isstring = @bitCast(word) },
+        .islayout => .{ .islayout = @bitCast(word) },
         .fixaddi => .{ .fixaddi = @bitCast(word) },
         .defmethod => .{ .defmethod = @bitCast(word) },
         .defsmethod => .{ .defsmethod = @bitCast(word) },
@@ -1626,7 +1627,7 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
     return switch (insn) {
         .mov => |x| @bitCast(Mov{ .op = .mov, .dst = try p.reg(x.dst), .src = try p.reg(x.src) }),
         .tst => |x| @bitCast(Mov{ .op = .tst, .dst = try p.reg(x.dst), .src = try p.reg(x.src) }),
-        .isstring => |x| @bitCast(Mov{ .op = .isstring, .dst = try p.reg(x.dst), .src = try p.reg(x.src) }),
+        .islayout => |x| @bitCast(IsLayout{ .op = .islayout, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .layout = x.layout }),
         .fixaddi => |x| @bitCast(FixnumAddImm{
             .op = .fixaddi,
             .dst = try p.reg(x.dst),
@@ -2036,7 +2037,7 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
             .src = x.src,
         } },
         .tst => |x| .{ .tst = .{ .dst = x.dst, .src = x.src } },
-        .isstring => |x| .{ .isstring = .{ .dst = x.dst, .src = x.src } },
+        .islayout => |x| .{ .islayout = .{ .dst = x.dst, .src = x.src, .layout = x.layout } },
         .fixaddi => |x| .{ .fixaddi = .{ .dst = x.dst, .src = x.src, .imm = x.imm } },
         .ldrcbase => |x| .{ .ldrcbase = .{ .dst = x.dst, .cref = x.cref } },
         .defmethod => |x| .{ .defmethod = .{
@@ -2377,8 +2378,8 @@ test "every opcode round-trips its own fields" {
             .want = .{ .tst = .{ .op = .tst, .dst = 2, .src = 7 } },
         },
         .{
-            .insn = .{ .isstring = .{ .dst = 2, .src = 7 } },
-            .want = .{ .isstring = .{ .op = .isstring, .dst = 2, .src = 7 } },
+            .insn = .{ .islayout = .{ .dst = 2, .src = 7, .layout = .string } },
+            .want = .{ .islayout = .{ .op = .islayout, .dst = 2, .src = 7, .layout = .string } },
         },
         .{
             .insn = .{ .ldrslot = .{ .dst = 1, .slot = 300 } },

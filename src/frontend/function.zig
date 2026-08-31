@@ -1972,7 +1972,7 @@ fn expectFullySimplified(cfg: *Function) !void {
     // And the whole thing is a fixpoint. Both of these renumber ids as a side
     // effect, so run them last — the caller deinits the cfg right after.
     //
-    // Nothing the type lattice can still decide: a surviving `tst`, `isstring`, or
+    // Nothing the type lattice can still decide: a surviving `tst`, `islayout`, or
     // `cond` on a determined operand means the fold missed a round.
     try std.testing.expectEqual(0, try Function.foldTypeTests(cfg.mem, cfg.blocks));
     try std.testing.expect(!try Function.cleanPass(cfg.mem, cfg.blocks));

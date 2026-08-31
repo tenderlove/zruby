@@ -178,7 +178,7 @@ fn storeTarget(insn: *Insn) ?StoreTarget {
         .newrange,
         .phi,
         .tst,
-        .isstring,
+        .islayout,
         .alias,
         => null,
     };

@@ -2,6 +2,7 @@ const std = @import("std");
 const ir = @import("ir.zig");
 const Insn = ir.InstructionListNode;
 const BasicBlock = @import("basic_block.zig").BasicBlock;
+const Layout = @import("../object.zig").Layout;
 
 pub const Atom = enum {
     fixnum,
@@ -22,6 +23,25 @@ pub const Atom = enum {
     cref,
     block,
 };
+
+/// The `Atom` a runtime `Layout` maps to, or `null` when the lattice has no
+/// element for it. Only heap layouts the lattice can prove or refute appear here.
+fn atomForLayout(layout: Layout) ?Atom {
+    return switch (layout) {
+        .string => .string,
+        .array => .array,
+        .hash => .hash,
+        .class => .class,
+        .module => .module,
+        .object => .object,
+        .exception => .exception,
+        .data => .data,
+        .io => .io,
+        .cref => .cref,
+        .block => .block,
+        else => null,
+    };
+}
 
 const Atoms = std.EnumSet(Atom);
 
@@ -91,7 +111,7 @@ fn transfer(insn: *Insn, types: []const TypeSet) TypeSet {
         .loadtrue => .initOne(.true_),
         .loadfalse => .initOne(.false_),
         // Both go through `Value.fromBool`.
-        .tst, .isstring => .initMany(&.{ .true_, .false_ }),
+        .tst, .islayout => .initMany(&.{ .true_, .false_ }),
         .new_array, .gather_rest => .initOne(.array),
         .new_hash => .initOne(.hash),
         .makeblock => .initOne(.block),
@@ -170,13 +190,17 @@ pub fn fold(rpo: []const *BasicBlock, types: []const TypeSet) usize {
         var it = block.instructionIter(.{});
         while (it.next()) |insn| {
             switch (insn.data) {
-                .isstring => |x| {
+                .islayout => |x| {
+                    // The lattice reasons over `Atom`, not `Layout`; a layout with no
+                    // corresponding atom (e.g. `.range`) is one the lattice can't decide,
+                    // so leave the test in place.
+                    const atom = atomForLayout(x.layout) orelse continue;
                     const set = types[x.in.resolve().id];
-                    // Both directions are useful: `"#{1}"` proves the test false
-                    // and keeps its dispatch.
-                    if (set.isOnly(.string)) {
+                    // Both directions are useful: `"#{1}"` proves an `islayout .string`
+                    // false and keeps its dispatch.
+                    if (set.isOnly(atom)) {
                         insn.data = .{ .loadtrue = .{} };
-                    } else if (set.cannotBe(.string)) {
+                    } else if (set.cannotBe(atom)) {
                         insn.data = .{ .loadfalse = .{} };
                     } else continue;
                     folded += 1;

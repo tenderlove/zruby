@@ -4,6 +4,7 @@ const BasicBlock = @import("basic_block.zig").BasicBlock;
 const Insn = @import("ir.zig").InstructionListNode;
 const effect = @import("effect.zig");
 const source = @import("../source.zig");
+const Layout = @import("../object.zig").Layout;
 pub const Effect = effect.Effect;
 pub const OriginId = source.OriginId;
 
@@ -59,7 +60,7 @@ pub const InstructionName = enum {
     setexception,
     phi,
     tst,
-    isstring,
+    islayout,
 };
 
 /// Forward iterator over an instruction's value inputs. Up to three fixed
@@ -360,8 +361,9 @@ pub const Instruction = union(InstructionName) {
         in: *Insn,
     },
 
-    isstring: struct {
+    islayout: struct {
         in: *Insn,
+        layout: Layout,
     },
 
     pub fn inputIter(self: Instruction) InputIter {
@@ -465,7 +467,7 @@ pub const Instruction = union(InstructionName) {
             .get_ep,
             .phi,
             .tst,
-            .isstring,
+            .islayout,
             .fixnum_add_imm,
             .loadstr,
             => .Empty,

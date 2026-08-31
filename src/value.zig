@@ -1,6 +1,7 @@
 const std = @import("std");
 const SymbolId = @import("symbol.zig").SymbolId;
 const ObjectHeader = @import("object.zig").ObjectHeader;
+const Layout = @import("object.zig").Layout;
 const encoding = @import("encoding.zig");
 const RClass = @import("class.zig").RClass;
 
@@ -134,6 +135,10 @@ pub const Value = enum(u64) {
 
     pub inline fn isString(self: Value) bool {
         return self.isHeapObject() and self.header().bits.layout == .string;
+    }
+
+    pub inline fn isLayout(self: Value, layout: Layout) bool {
+        return self.isHeapObject() and self.header().bits.layout == layout;
     }
 
     pub inline fn isData(self: Value) bool {
