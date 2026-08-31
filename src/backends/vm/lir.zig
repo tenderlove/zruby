@@ -108,6 +108,7 @@ pub const LirInsn = union(enum) {
     defsmethod: struct { recv: Reg, cref: Reg, name: []const u8, func: *Function, arity: i8 },
     defmodule: struct { cbase: Reg, cref: Reg, name: []const u8, func: *Function },
     defclass: struct { cbase: Reg, cref: Reg, super: Reg, name: []const u8, func: *Function },
+    defsclass: struct { recv: Reg, cref: Reg, func: *Function },
 
     makeblock: struct { dst: Reg, self: Reg, cref: Reg, blk: Reg, arity: u8, func: *Function },
     checkblock: BlockOp,
@@ -457,6 +458,12 @@ const Op = struct {
                 op.addRead(l.super, h.superclass);
                 op.setWrite(ret, node);
             },
+            .defsclass => |l| {
+                const h = node.data.define_sclass;
+                op.addRead(l.recv, h.recv);
+                op.addRead(l.cref, h.cref);
+                op.setWrite(ret, node);
+            },
 
             // A write only: the value comes from somewhere the checker cannot see,
             // which is exactly what makes it a definition.
@@ -760,6 +767,7 @@ const LirAssembler = struct {
                 .arity = x.arity,
             } }),
             .define_class => |x| try self.emitDefineClass(mem, &site, insn, x),
+            .define_sclass => |x| try self.emitDefineSingletonClass(mem, &site, insn, x),
             .define_module => |x| try self.emitDefineModule(mem, &site, insn, x),
             .makeblock => |x| try self.append(mem, insn, .{ .makeblock = .{
                 .dst = site.write(insn),
@@ -969,6 +977,30 @@ const LirAssembler = struct {
         // Not `site.write`: the result arrives in `ret` after the body returns rather
         // than being written by the instruction, so `emitResultTail` owns getting it
         // home and `site.flush` must find nothing pending.
+        try out.emitResultTail(mem, insn, saved);
+    }
+
+    fn emitDefineSingletonClass(
+        out: *LirAssembler,
+        mem: std.mem.Allocator,
+        site: *Site,
+        insn: *Insn,
+        ds: @FieldType(ir.Instruction, "define_sclass"),
+    ) !void {
+        const pos = insn.resolve().id;
+
+        const recv = try site.read(ds.recv);
+        const cref = try site.read(ds.cref);
+
+        const saved = out.save_sets.get(pos);
+        try out.emitPushRun(mem, saved);
+
+        try out.append(mem, insn, .{ .defsclass = .{
+            .recv = recv,
+            .cref = cref,
+            .func = ds.func,
+        } });
+
         try out.emitResultTail(mem, insn, saved);
     }
 
@@ -1882,6 +1914,7 @@ const Checker = struct {
                     .invokeblock,
                     .invokebuiltin,
                     .defclass,
+                    .defsclass,
                     .defmodule,
                     => @memset(regs, .unknown),
                     else => {},
@@ -2279,6 +2312,11 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try writeReg(x.cref, w);
             try w.print(", ", .{});
             try writeReg(x.super, w);
+        },
+        .defsclass => |x| {
+            try writeReg(x.recv, w);
+            try w.print(", ", .{});
+            try writeReg(x.cref, w);
         },
         .defmodule => |x| {
             try writeReg(x.cbase, w);

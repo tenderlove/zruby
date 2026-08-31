@@ -904,6 +904,19 @@ pub const Runtime = struct {
         return try self.newFrameEntry(seq.get(), cref.get());
     }
 
+    pub fn defineSingletonClassISeq(self: *Runtime, recv: Value, outer_cref: Value, iseq: Value) !Value {
+        const scope = self.heap.scope();
+        defer scope.release();
+        const r = scope.holdRef(recv);
+        const outer = scope.holdRef(outer_cref);
+        const seq = scope.holdRef(iseq);
+
+        const sclass = scope.holdRef(try self.singletonClassOf(r.get()));
+
+        const cref = scope.holdRef(try RCRef.init(&self.heap, sclass.get(), outer.get(), .public));
+        return try self.newFrameEntry(seq.get(), cref.get());
+    }
+
     fn methodTableSet(self: *Runtime, class: Value, id: SymbolId, m: Value) !void {
         const scope = self.heap.scope();
         defer scope.release();

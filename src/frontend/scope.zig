@@ -373,6 +373,11 @@ pub const Scope = struct {
             assert(block.filled);
         }
 
+        assert(self.incomplete_phis.count() == 0);
+        assert(self.incomplete_mem_phis.count() == 0);
+        assert(self.loop_stack.items.len == 0);
+        assert(self.rescue_saved.items.len == 0);
+
         // Drop blocks unreachable from the entry and renumber the survivors
         // densely, so the CFG only ever points at live blocks (block.name ==
         // its index in `blocks`). The sweep also detaches each dead block from
@@ -449,6 +454,15 @@ pub const Scope = struct {
             .name = name,
             .cref = cref,
             .superclass = superclass,
+            .func = func,
+        } });
+    }
+
+    pub fn pushDefineSingletonClass(self: *Scope, recv: *Insn, cref: *Insn, func: *Function) !*Insn {
+        try self.children.append(self.allocator, func);
+        return try self.pushInsn(.{ .define_sclass = .{
+            .recv = recv,
+            .cref = cref,
             .func = func,
         } });
     }
@@ -828,14 +842,13 @@ pub const Scope = struct {
         while (cd_it.next()) |entry| entry.value_ptr.deinit(self.allocator);
         self.currentDef.deinit(self.allocator);
 
-        // Braun's invariant: every block must be sealed by end of compilation,
-        // which means sealBlock has drained every entry from incomplete_phis.
-        // A non-empty map here is a bug in the surrounding compiler flow.
-        std.debug.assert(self.incomplete_phis.count() == 0);
+        // On the success path sealBlock has drained these, and `cfg()` asserts
+        // as much. On an error path they may still hold entries, so drain the
+        // owned inner maps rather than assuming they are empty.
+        var ip_it = self.incomplete_phis.iterator();
+        while (ip_it.next()) |entry| entry.value_ptr.deinit(self.allocator);
         self.incomplete_phis.deinit(self.allocator);
 
-        // Same invariant for the memory phis: sealBlock drains them per block.
-        std.debug.assert(self.incomplete_mem_phis.count() == 0);
         self.incomplete_mem_phis.deinit(self.allocator);
         inline for (0..TrackedHeap.count) |i| {
             self.currentMem[i].deinit(self.allocator);
@@ -843,17 +856,15 @@ pub const Scope = struct {
         // Emptied by cfg() when a CFG is produced; still owned here otherwise.
         self.memory_table.deinit(self.allocator);
 
-        // Every pushLoopFrame must have a matching popLoopFrame by the time
-        // the scope tears down.
-        std.debug.assert(self.loop_stack.items.len == 0);
         self.loop_stack.deinit(self.allocator);
-        std.debug.assert(self.rescue_saved.items.len == 0);
         self.rescue_saved.deinit(self.allocator);
 
         // Blocks and children are typically owned by a CFG at this point
         // (both moved out via toOwnedSlice in `cfg()`), leaving empty
-        // ArrayLists here. If cfg() never ran (e.g., a pre-CFG unit test),
-        // the scope still owns them and these loops free them.
+        // ArrayLists here. If cfg() never ran (a pre-CFG unit test, or a compile
+        // error) the scope still owns them: any child Functions already built
+        // into `children` are standalone trees, so free them too.
+        for (self.children.items) |child| child.deinit();
         for (self.blocks.items) |block| {
             block.deinit(self.allocator);
         }

@@ -163,6 +163,7 @@ pub const Compiler = struct {
             c.PM_RETURN_NODE => try cc.compileReturnNode(scope, @ptrCast(node)),
             c.PM_SCOPE_NODE => return error.NotImplementedError,
             c.PM_SELF_NODE => try scope.readVariable("self", scope.currentBlock()),
+            c.PM_SINGLETON_CLASS_NODE => try cc.compileSingletonClassNode(scope, @ptrCast(node)),
             c.PM_STATEMENTS_NODE => try cc.compileStatementsNode(scope, @ptrCast(node)),
             c.PM_STRING_NODE => try cc.compileStringNode(scope, @ptrCast(node)),
             c.PM_SUPER_NODE => try cc.compileSuperNode(scope, @ptrCast(node)),
@@ -788,6 +789,7 @@ pub const Compiler = struct {
                 break :blk cc.stringFromId(cast.*.name);
             },
             c.PM_BLOCK_NODE => "block",
+            c.PM_SINGLETON_CLASS_NODE => "singletonclass",
             else => {
                 std.debug.print("can't get name for {s}\n", .{c.pm_node_type_to_str(ast_node.*.type)});
                 return error.NotImplementedError;
@@ -805,6 +807,7 @@ pub const Compiler = struct {
         defer if (names.len > 0) cc.allocator.free(names);
 
         const scope = try Scope.init(cc.allocator, cc.scope_ids, scope_name, parent, names);
+        errdefer scope.deinit();
         scope.is_block = c.PM_NODE_TYPE(ast_node) == c.PM_BLOCK_NODE;
         try scope.sealBlock(scope.currentBlock());
         cc.scope_ids += 1;
@@ -1546,6 +1549,17 @@ pub const Compiler = struct {
         _ = scope;
         _ = node;
         @panic("FIXME");
+    }
+
+    fn compileSingletonClassNode(self: *Compiler, scope: *Scope, node: *const c.pm_singleton_class_node_t) !*Insn {
+        const singleton_of = try self.compileNode(scope, @ptrCast(node.*.expression));
+        const cref = try scope.readVariable("%cref", scope.currentBlock());
+
+        const scope_node = try prism.pmNewScopeNode(@ptrCast(node));
+        const class_scope = try self.compileScopeNode(scope, &scope_node);
+        const body_cfg = try class_scope.cfg(self.allocator);
+
+        return try scope.pushDefineSingletonClass(singleton_of, cref, body_cfg);
     }
 
     fn compileStatementsNode(cc: *Compiler, scope: *Scope, node: *const c.pm_statements_node_t) !*Insn {

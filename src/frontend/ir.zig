@@ -17,6 +17,7 @@ pub const InstructionName = enum {
     definesmethod,
     define_module,
     define_class,
+    define_sclass,
     makeblock,
     checkblock,
     blockself,
@@ -162,6 +163,12 @@ pub const Instruction = union(InstructionName) {
         /// `nil` means Object. Always an operand rather than an optional so the
         /// encoded word has one shape.
         superclass: *Insn,
+        func: *Function,
+    },
+
+    define_sclass: struct {
+        recv: *Insn,
+        cref: *Insn,
         func: *Function,
     },
 
@@ -417,6 +424,7 @@ pub const Instruction = union(InstructionName) {
             .define_method => "def_method",
             .definesmethod => "def_smethod",
             .define_class => "def_class",
+            .define_sclass => "def_sclass",
             .define_module => "def_module",
             .makeblock => "mkblock",
             .checkblock => "ckblock",
@@ -500,6 +508,7 @@ pub const Instruction = union(InstructionName) {
             .invokebuiltin,
             .definesmethod,
             .define_class,
+            .define_sclass,
             .define_module,
             .alias,
             => .Any,
@@ -530,7 +539,7 @@ pub const Instruction = union(InstructionName) {
     /// Do we need to save live regs across this instruction?
     pub fn clobbersRegisters(self: Instruction) bool {
         return switch (self) {
-            .call, .invokebuiltin, .invokeblock, .define_class, .define_module => true,
+            .call, .invokebuiltin, .invokeblock, .define_class, .define_sclass, .define_module => true,
             else => false,
         };
     }

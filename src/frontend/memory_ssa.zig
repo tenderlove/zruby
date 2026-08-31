@@ -141,6 +141,7 @@ fn storeTarget(insn: *Insn) ?StoreTarget {
         .definesmethod,
         .define_module,
         .define_class,
+        .define_sclass,
         .set_constant,
         .get_constant,
         .getexception,

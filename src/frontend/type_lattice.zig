@@ -114,6 +114,7 @@ fn transfer(insn: *Insn, types: []const TypeSet) TypeSet {
         .definesmethod,
         .define_module,
         .define_class,
+        .define_sclass,
         .checkblock,
         .blockself,
         .invokeblock,

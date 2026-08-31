@@ -746,10 +746,6 @@ pub const VM = struct {
                 const x: DefClass = @bitCast(v.words[pc]);
                 self.sp = sp;
 
-                // defineClassISeq allocates a method entry that we push on the
-                // stack.  When we evaluate the class body, it'll use that entry
-                // to look up the cref which will point at the newly allocated
-                // class
                 const mv = self.rt.defineClassISeq(
                     regs[x.cbase],
                     v.syms[x.sym],
@@ -761,11 +757,6 @@ pub const VM = struct {
                     continue :vm v.opAt(pc);
                 };
 
-                // Entered like an iseq call, not defined-and-moved-on like a
-                // method: the body runs now, with the class as `self` and the
-                // frame's method slot carrying the body's cref for `ldrcref`.
-                // Its `leave` puts the body's value in `ret`, which is where the
-                // lowering's tail expects the result of `defclass`.
                 if (sp + frame_header_len > self.stack.len) {
                     self.sp = sp;
                     try self.intoHandler(self.overflow(), cursor, entry_sp);
@@ -778,6 +769,40 @@ pub const VM = struct {
                 self.stack[sp + frame_block] = .qnil;
                 // Nothing allocates between `defineClassISeq` returning and this
                 // read, so the by-value `mv` is still good.
+                regs[lir.arg(0)] = method_mod.codeCref(mv).cast(RCRef).crefClass();
+                fp = sp;
+                sp += frame_header_len;
+                base = fp + frame_header_len;
+                self.sp = sp;
+                self.fp = fp;
+                v.method = &self.stack[fp + frame_method];
+                v.reload();
+                pc = 0;
+                continue :vm v.opAt(pc);
+            },
+            .defsclass => {
+                const x: DefSClass = @bitCast(v.words[pc]);
+                self.sp = sp;
+
+                const mv = self.rt.defineSingletonClassISeq(
+                    regs[x.recv],
+                    regs[x.cref],
+                    v.children[x.child],
+                ) catch |err| {
+                    try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.opAt(pc);
+                };
+
+                if (sp + frame_header_len > self.stack.len) {
+                    self.sp = sp;
+                    try self.intoHandler(self.overflow(), cursor, entry_sp);
+                    continue :vm v.opAt(pc);
+                }
+                self.stack[sp + frame_prev_fp] = Value.fromInt(@intCast(fp));
+                self.stack[sp + frame_ret_pc] = Value.fromInt(@intCast(pc + 1));
+                self.stack[sp + frame_method] = mv;
+                // Singleton-class bodies take no block
+                self.stack[sp + frame_block] = .qnil;
                 regs[lir.arg(0)] = method_mod.codeCref(mv).cast(RCRef).crefClass();
                 fp = sp;
                 sp += frame_header_len;
@@ -1315,6 +1340,7 @@ pub const ParamLayout = packed struct(u64) { op: Op, dst: u8, _pad: u48 = 0 };
 pub const GatherRest = packed struct(u64) { op: Op, dst: u8, layout: u8, first: u16, _pad: u24 = 0 };
 pub const DefModule = packed struct(u64) { op: Op, cbase: u8, cref: u8, sym: u16, child: u16, _pad: u8 = 0 };
 pub const DefClass = packed struct(u64) { op: Op, cbase: u8, cref: u8, super: u8, sym: u16, child: u16 };
+pub const DefSClass = packed struct(u64) { op: Op, recv: u8, cref: u8, child: u16, _pad: u24 = 0 };
 pub const MakeBlock = packed struct(u64) { op: Op, dst: u8, self: u8, cref: u8, blk: u8, child: u16, arity: u8 };
 pub const InvokeBlock = packed struct(u64) { op: Op, argc: u8, _pad: u48 = 0 };
 pub const Call = packed struct(u64) { op: Op, ci: u16, _pad: u40 = 0 };
@@ -1362,6 +1388,7 @@ pub const Encoded = union(Op) {
     defsmethod: DefS,
     defmodule: DefModule,
     defclass: DefClass,
+    defsclass: DefSClass,
     makeblock: MakeBlock,
     checkblock: Mov,
     ldrblockself: Mov,
@@ -1423,6 +1450,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .defsmethod => .{ .defsmethod = @bitCast(word) },
         .defmodule => .{ .defmodule = @bitCast(word) },
         .defclass => .{ .defclass = @bitCast(word) },
+        .defsclass => .{ .defsclass = @bitCast(word) },
         .makeblock => .{ .makeblock = @bitCast(word) },
         .checkblock => .{ .checkblock = @bitCast(word) },
         .ldrblockself => .{ .ldrblockself = @bitCast(word) },
@@ -1670,6 +1698,12 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
             .cref = try p.reg(x.cref),
             .super = try p.reg(x.super),
             .sym = try p.symbolIndex(x.name),
+            .child = try p.childIndex(x.func),
+        }),
+        .defsclass => |x| @bitCast(DefSClass{
+            .op = .defsclass,
+            .recv = try p.reg(x.recv),
+            .cref = try p.reg(x.cref),
             .child = try p.childIndex(x.func),
         }),
         .defmodule => |x| @bitCast(DefModule{
@@ -1999,6 +2033,14 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
             .cref = x.cref,
             .super = x.super,
             .name = try symbolAt(rt, iseq, x.sym),
+            .func = if (x.child < func.children.len)
+                func.children[x.child]
+            else
+                return error.ChildIndexOutOfRange,
+        } },
+        .defsclass => |x| .{ .defsclass = .{
+            .recv = x.recv,
+            .cref = x.cref,
             .func = if (x.child < func.children.len)
                 func.children[x.child]
             else
@@ -2444,13 +2486,13 @@ test "the widest layout occupies the bits it claims to" {
     // `Op` is derived from `LirInsn`'s field order, so inserting an opcode above
     // `brif` shifts this literal — expected maintenance, not a regression.
     //
-    //   falsy 22 ─┐    truthy 11 ─┐   cond 3 ─┐  ┌─ op .brif = 30
-    const want: u64 = 0x0000_0016_000b_031e;
+    //   falsy 22 ─┐    truthy 11 ─┐   cond 3 ─┐  ┌─ op .brif = 31
+    const want: u64 = 0x0000_0016_000b_031f;
     const word = try encodeInsn(&pools, .{
         .brif = .{ .cond = 3, .truthy = 11, .falsy = 22 },
     });
     try testing.expectEqual(want, word);
-    try testing.expectEqual(30, @backingInt(Op.brif));
+    try testing.expectEqual(31, @backingInt(Op.brif));
 }
 
 test "defmethod encodes a child index and a pooled name" {
