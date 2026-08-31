@@ -29,6 +29,7 @@ pub const RRange = struct {
         const rv = Value.fromHeapPtr(r);
         mem.writeRef(rv, &r.begin, b.get());
         mem.writeRef(rv, &r.end, e.get());
+        rv.freeze();
         return rv;
     }
 
