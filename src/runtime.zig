@@ -139,6 +139,8 @@ pub const Runtime = struct {
     mKernel: Value = Value.absent,
     mRubyVM: Value = Value.absent,
     cISeq: Value = Value.absent,
+    cFrozenCore: Value = Value.absent,
+    frozen_core: Value = Value.absent,
 
     cException: Value = Value.absent,
     eStandardError: Value = Value.absent,
@@ -285,6 +287,13 @@ pub const Runtime = struct {
         try RClass.initialize(self);
         try RISeq.initialize(self);
         try RMethod.initialize(self);
+
+        self.mRubyVM = try self.defineModule("RubyVM");
+        self.cFrozenCore = try self.defineClassUnder(self.mRubyVM, "FrozenCore", self.cBasicObject);
+        self.frozen_core = try RObject.init(&self.heap, self.cFrozenCore);
+        self.frozen_core.freeze();
+        try self.undefAllocFunc(self.cFrozenCore);
+        try self.defineMethod(self.cFrozenCore, "raise", RException.kernelRaise);
 
         try self.undefAllocFunc(self.cInteger);
         try self.undefAllocFunc(self.cFloat);

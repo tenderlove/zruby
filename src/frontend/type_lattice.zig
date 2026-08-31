@@ -116,6 +116,7 @@ fn transfer(insn: *Insn, types: []const TypeSet) TypeSet {
         .new_hash => .initOne(.hash),
         .makeblock => .initOne(.block),
         .loadcref => .initOne(.cref),
+        .loadfrozencore => .initOne(.object),
 
         .phi => |p| {
             var set: TypeSet = .bottom;
@@ -130,6 +131,7 @@ fn transfer(insn: *Insn, types: []const TypeSet) TypeSet {
         .param_layout,
         .newrange,
         .aset,
+        .aref,
         .call,
         .define_method,
         .definesmethod,

@@ -13,6 +13,7 @@ pub const InstructionList = std.DoublyLinkedList;
 pub const InstructionName = enum {
     alias,
     aset,
+    aref,
     call,
     define_method,
     definesmethod,
@@ -52,6 +53,7 @@ pub const InstructionName = enum {
     loadtrue,
     loadfalse,
     loadcref,
+    loadfrozencore,
     loadblock,
     new_hash,
     new_array,
@@ -121,6 +123,13 @@ pub const Instruction = union(InstructionName) {
         recv: *Insn,
         key: *Insn,
         value: *Insn,
+    },
+    /// Direct `recv[key]` element read — no method dispatch. Sound only when
+    /// `recv` is known to be an Array (guard with `islayout` first). `Array#[]`
+    /// semantics: nil for an in-bounds miss / past the end.
+    aref: struct {
+        recv: *Insn,
+        key: *Insn,
     },
     call: struct {
         recv: *Insn,
@@ -328,6 +337,8 @@ pub const Instruction = union(InstructionName) {
 
     loadcref: struct {},
 
+    loadfrozencore: struct {},
+
     loadblock: struct {},
 
     new_hash: struct {
@@ -425,6 +436,7 @@ pub const Instruction = union(InstructionName) {
             .loadtrue => "true",
             .loadfalse => "false",
             .loadcref => "cref",
+            .loadfrozencore => "frozencore",
             .loadblock => "block",
             .getexception => "getexc",
             .setexception => "setexc",
@@ -458,6 +470,7 @@ pub const Instruction = union(InstructionName) {
             .loadtrue,
             .loadfalse,
             .loadcref,
+            .loadfrozencore,
             .loadblock,
             .blockself,
             .getparam,
@@ -491,6 +504,7 @@ pub const Instruction = union(InstructionName) {
 
             .aset, .setiv => Effect.promote(.Heap),
             .getiv => Effect.readOnly(.Heap),
+            .aref => Effect.readOnly(.Heap),
 
             // Reads and writes `errinfo` (the fiction of a write keeps a dead one
             // from being dropped, matching the pre-split behavior).
@@ -796,6 +810,7 @@ test "inputIter: operandless instructions yield nothing" {
         .{ .loadtrue = .{} },
         .{ .loadfalse = .{} },
         .{ .loadcref = .{} },
+        .{ .loadfrozencore = .{} },
         .{ .loadblock = .{} },
         .{ .getexception = .{} },
     };

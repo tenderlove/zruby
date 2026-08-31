@@ -375,6 +375,19 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
+            .aref => {
+                const x: Aref = @bitCast(v.words[pc]);
+                const ary = regs[x.recv];
+                std.debug.assert(ary.isArray());
+
+                regs[x.dst] = ary.cast(RArray).get(regs[x.key].toInt()) catch |err| {
+                    self.sp = sp;
+                    try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.opAt(pc);
+                };
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
             .mov => {
                 const x: Mov = @bitCast(v.words[pc]);
                 regs[x.dst] = regs[x.src];
@@ -451,6 +464,12 @@ pub const VM = struct {
             .ldrcref => {
                 const x: CrefLoad = @bitCast(v.words[pc]);
                 regs[x.dst] = method_mod.codeCref(self.stack[fp + frame_method]);
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
+            .ldrfrozencore => {
+                const x: CrefLoad = @bitCast(v.words[pc]);
+                regs[x.dst] = self.rt.frozen_core;
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
@@ -1376,6 +1395,7 @@ pub const NewHash = packed struct(u64) { op: Op, dst: u8, size: u8, _pad: u40 = 
 pub const NewArray = packed struct(u64) { op: Op, dst: u8, size: u8, _pad: u40 = 0 };
 pub const NewRange = packed struct(u64) { op: Op, dst: u8, begin: u8, end: u8, exclude: u1, _pad: u31 = 0 };
 pub const Aset = packed struct(u64) { op: Op, recv: u8, key: u8, value: u8, _pad: u32 = 0 };
+pub const Aref = packed struct(u64) { op: Op, dst: u8, recv: u8, key: u8, _pad: u32 = 0 };
 pub const SetIvar = packed struct(u64) { op: Op, recv: u8, src: u8, sym: u16, _pad: u24 = 0 };
 /// `sym` indexes the symbol pool, the same as `SetIvar`: `Runtime.ivarGet` looks the
 /// name up in the shape tree.
@@ -1393,6 +1413,7 @@ pub const Encoded = union(Op) {
     ldrslot: Load,
     strslot: Store,
     ldrcref: CrefLoad,
+    ldrfrozencore: CrefLoad,
     ldrblock: BlockLoad,
     ldrimm: Const,
     dupstr: Mov,
@@ -1431,6 +1452,7 @@ pub const Encoded = union(Op) {
     newarray: NewArray,
     newrange: NewRange,
     aset: Aset,
+    aref: Aref,
     alias: Alias,
     strivar: SetIvar,
     ldrivar: GetIvar,
@@ -1456,6 +1478,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .ldrslot => .{ .ldrslot = @bitCast(word) },
         .strslot => .{ .strslot = @bitCast(word) },
         .ldrcref => .{ .ldrcref = @bitCast(word) },
+        .ldrfrozencore => .{ .ldrfrozencore = @bitCast(word) },
         .ldrblock => .{ .ldrblock = @bitCast(word) },
         .ldrimm => .{ .ldrimm = @bitCast(word) },
         .dupstr => .{ .dupstr = @bitCast(word) },
@@ -1494,6 +1517,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .newarray => .{ .newarray = @bitCast(word) },
         .newrange => .{ .newrange = @bitCast(word) },
         .aset => .{ .aset = @bitCast(word) },
+        .aref => .{ .aref = @bitCast(word) },
         .alias => .{ .alias = @bitCast(word) },
         .strivar => .{ .strivar = @bitCast(word) },
         .ldrivar => .{ .ldrivar = @bitCast(word) },
@@ -1637,6 +1661,7 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
         .ldrslot => |x| @bitCast(Load{ .op = .ldrslot, .dst = try p.reg(x.dst), .slot = x.slot }),
         .strslot => |x| @bitCast(Store{ .op = .strslot, .src = try p.reg(x.src), .slot = x.slot }),
         .ldrcref => |x| @bitCast(CrefLoad{ .op = .ldrcref, .dst = try p.reg(x.dst) }),
+        .ldrfrozencore => |x| @bitCast(CrefLoad{ .op = .ldrfrozencore, .dst = try p.reg(x.dst) }),
         .ldrblock => |x| @bitCast(BlockLoad{ .op = .ldrblock, .dst = try p.reg(x.dst) }),
         .ldrimm => |x| @bitCast(Const{
             .op = .ldrimm,
@@ -1838,6 +1863,12 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
             .key = try p.reg(x.key),
             .value = try p.reg(x.value),
         }),
+        .aref => |x| @bitCast(Aref{
+            .op = .aref,
+            .dst = try p.reg(x.dst),
+            .recv = try p.reg(x.recv),
+            .key = try p.reg(x.key),
+        }),
         .alias => |x| @bitCast(Alias{
             .op = .alias,
             .cref = try p.reg(x.cref),
@@ -2020,6 +2051,7 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
         .ldrslot => |x| .{ .ldrslot = .{ .dst = x.dst, .slot = x.slot } },
         .strslot => |x| .{ .strslot = .{ .slot = x.slot, .src = x.src } },
         .ldrcref => |x| .{ .ldrcref = .{ .dst = x.dst } },
+        .ldrfrozencore => |x| .{ .ldrfrozencore = .{ .dst = x.dst } },
         .ldrblock => |x| .{ .ldrblock = .{ .dst = x.dst } },
         .ldrimm => |x| .{ .ldrimm = .{ .dst = x.dst, .val = try immediateAt(iseq, x.k) } },
         .dupstr => |x| .{ .dupstr = .{ .dst = x.dst, .src = x.src } },
@@ -2123,6 +2155,7 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
         .newarray => |x| .{ .newarray = .{ .dst = x.dst, .size = x.size } },
         .newrange => |x| .{ .newrange = .{ .dst = x.dst, .begin = x.begin, .end = x.end, .exclude = x.exclude != 0 } },
         .aset => |x| .{ .aset = .{ .recv = x.recv, .key = x.key, .value = x.value } },
+        .aref => |x| .{ .aref = .{ .dst = x.dst, .recv = x.recv, .key = x.key } },
         .alias => |x| .{ .alias = .{ .cref = x.cref, .new_name = x.new_name, .old_name = x.old_name } },
         .strivar => |x| .{ .strivar = .{
             .recv = x.recv,
@@ -2519,13 +2552,13 @@ test "the widest layout occupies the bits it claims to" {
     // `Op` is derived from `LirInsn`'s field order, so inserting an opcode above
     // `brif` shifts this literal — expected maintenance, not a regression.
     //
-    //   falsy 22 ─┐    truthy 11 ─┐   cond 3 ─┐  ┌─ op .brif = 31
-    const want: u64 = 0x0000_0016_000b_031f;
+    //   falsy 22 ─┐    truthy 11 ─┐   cond 3 ─┐  ┌─ op .brif = 32
+    const want: u64 = 0x0000_0016_000b_0320;
     const word = try encodeInsn(&pools, .{
         .brif = .{ .cond = 3, .truthy = 11, .falsy = 22 },
     });
     try testing.expectEqual(want, word);
-    try testing.expectEqual(31, @backingInt(Op.brif));
+    try testing.expectEqual(32, @backingInt(Op.brif));
 }
 
 test "defmethod encodes a child index and a pooled name" {
@@ -5847,6 +5880,18 @@ test "File.dirname strips the last path component" {
     try expectStringEval(mem, "File.dirname(\"a/b\")", "a");
 }
 
+test "multiple assignment distributes a static right-hand side" {
+    const mem = testing.allocator;
+    try expectStringEval(mem, "a, b = 1, 2\n\"#{a} #{b}\"", "1 2");
+    // The whole RHS is evaluated before any target is written, so this swaps.
+    try expectStringEval(mem, "a, b = 1, 2\na, b = b, a\n\"#{a} #{b}\"", "2 1");
+    // Fewer values than targets pads with nil; more values are discarded.
+    try expectStringEval(mem, "a, b, c = 1, 2\nc.inspect", "nil");
+    try expectStringEval(mem, "a, b = 1, 2, 3\n\"#{a} #{b}\"", "1 2");
+    // The expression's value is the RHS array.
+    try expectStringEval(mem, "x = (a, b = 7, 8)\nx.length.to_s", "2");
+}
+
 test "interpolating a String does not consult to_s, whatever the program redefined" {
     const mem = testing.allocator;
 
@@ -5903,6 +5948,48 @@ test "a frozen literal is the object in the ISeq's pool, and a mutable one is no
     try testing.expect(result.isFrozen());
     try testing.expectEqualStrings("pooled", result.cast(RString).slice());
     try testing.expectEqual(vm.rt.cString, vm.rt.classOf(result));
+}
+
+test "we can expand arrays" {
+    const mem = testing.allocator;
+
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const result = try vm.evalString(mem, "a = [1, 2, 3]; b, c, d = a; b + c + d");
+    try testing.expectEqual(Value.fromInt(6), result);
+}
+
+test "FrozenCore is frozen and cannot be allocated" {
+    const mem = testing.allocator;
+
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expect(vm.rt.frozen_core.isFrozen());
+    try testing.expectEqual(vm.rt.cFrozenCore, vm.rt.classOf(vm.rt.frozen_core));
+
+    try testing.expectError(error.RubyException, vm.evalString(mem, "RubyVM::FrozenCore.new"));
+    try testing.expectError(error.RubyException, vm.evalString(mem, "RubyVM::FrozenCore.allocate"));
+}
+
+test "multiple assignment coerces non-arrays via FrozenCore#__coerce_to_ary" {
+    const mem = testing.allocator;
+
+    // Scalars wrapped into 1-element array, targets beyond length get nil
+    try expectStringEval(mem, "x = 1; a, b = x; \"#{a} #{b.nil?}\"", "1 true");
+    try expectStringEval(mem, "x = \"hi\"; a, b = x; \"#{a} #{b.nil?}\"", "hi true");
+
+    // Custom object with to_ary returning an Array
+    try expectStringEval(mem, "class C; def to_ary; [10, 20]; end; end; a, b = C.new; \"#{a} #{b}\"", "10 20");
+
+    // Custom object with to_ary returning nil falls back to wrapping
+    try expectStringEval(mem, "class C; def to_ary; nil; end; end; a, b = C.new; \"#{a.class} #{b.nil?}\"", "C true");
+
+    // Custom object with to_ary returning a non-Array raises TypeError
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try testing.expectError(error.RubyException, vm.evalString(mem, "class C; def to_ary; 123; end; end; a, b = C.new"));
 }
 
 fn expectStringEval(mem: std.mem.Allocator, src: []const u8, want: []const u8) !void {

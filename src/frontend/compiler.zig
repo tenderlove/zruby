@@ -139,6 +139,7 @@ pub const Compiler = struct {
             c.PM_CONSTANT_WRITE_NODE => try cc.compileConstantWriteNode(scope, @ptrCast(node)),
             c.PM_DEF_NODE => try cc.compileDefNode(scope, @ptrCast(node)),
             c.PM_ELSE_NODE => try cc.compileElseNode(scope, @ptrCast(node)),
+            c.PM_EMBEDDED_STATEMENTS_NODE => try cc.compileEmbeddedStatementsNode(scope, @ptrCast(node)),
             c.PM_FALSE_NODE => try cc.compileFalseNode(scope, @ptrCast(node)),
             c.PM_FLOAT_NODE => try cc.compileFloatNode(scope, @ptrCast(node)),
             c.PM_FORWARDING_SUPER_NODE => try cc.compileForwardingSuperNode(scope, @ptrCast(node)),
@@ -149,12 +150,12 @@ pub const Compiler = struct {
             c.PM_INSTANCE_VARIABLE_READ_NODE => try cc.compileInstanceVariableReadNode(scope, @ptrCast(node)),
             c.PM_INSTANCE_VARIABLE_WRITE_NODE => try cc.compileInstanceVariableWriteNode(scope, @ptrCast(node)),
             c.PM_INTEGER_NODE => try cc.compileIntegerNode(scope, @ptrCast(node)),
-            c.PM_EMBEDDED_STATEMENTS_NODE => try cc.compileEmbeddedStatementsNode(scope, @ptrCast(node)),
             c.PM_INTERPOLATED_STRING_NODE => try cc.compileInterpolatedStringNode(scope, @ptrCast(node)),
             c.PM_LOCAL_VARIABLE_OPERATOR_WRITE_NODE => try cc.compileLocalVariableOperatorWriteNode(scope, @ptrCast(node)),
             c.PM_LOCAL_VARIABLE_READ_NODE => try cc.compileLocalVariableReadNode(scope, @ptrCast(node)),
             c.PM_LOCAL_VARIABLE_WRITE_NODE => try cc.compileLocalVariableWriteNode(scope, @ptrCast(node)),
             c.PM_MODULE_NODE => try cc.compileModuleNode(scope, @ptrCast(node)),
+            c.PM_MULTI_WRITE_NODE => try cc.compileMultiWriteNode(scope, @ptrCast(node)),
             c.PM_NEXT_NODE => try cc.compileNextNode(scope, @ptrCast(node)),
             c.PM_NIL_NODE => try scope.pushLoadNil(),
             c.PM_OR_NODE => try cc.compileOrNode(scope, @ptrCast(node)),
@@ -1042,6 +1043,7 @@ pub const Compiler = struct {
             return switch (inl) {
                 .rb_builtin_fixnum_inc => try scope.pushFixnumAddImm(params.items[0], 1),
                 .rb_builtin_is_string => try scope.pushIsLayout(params.items[0], .string),
+                .rb_builtin_is_array => try scope.pushIsLayout(params.items[0], .array),
             };
         }
 
@@ -1531,6 +1533,102 @@ pub const Compiler = struct {
         const body_cfg = try module_scope.cfg(cc.allocator);
 
         return try scope.pushDefineModule(cbase, module_name, cref, body_cfg);
+    }
+
+    fn assignTarget(cc: *Compiler, scope: *Scope, target: *const c.pm_node_t, value: *Insn) !void {
+        switch (c.PM_NODE_TYPE(target)) {
+            c.PM_LOCAL_VARIABLE_TARGET_NODE => {
+                const t: *const c.pm_local_variable_target_node_t = @ptrCast(target);
+                if (t.*.depth != 0) return error.NotImplementedError;
+                const name = cc.stringFromId(t.*.name);
+                try scope.writeVariable(name, scope.currentBlock(), value);
+                try cc.writeThrough(scope, name, value);
+            },
+            else => return error.NotImplementedError,
+        }
+    }
+
+    fn arrayHasSplat(value: *const c.pm_node_t) bool {
+        const arr: *const c.pm_array_node_t = @ptrCast(value);
+        for (arr.*.elements.nodes[0..arr.*.elements.size]) |elem| {
+            if (c.PM_NODE_TYPE(elem) == c.PM_SPLAT_NODE) return true;
+        }
+        return false;
+    }
+
+    fn compileMultiWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_multi_write_node_t) !*Insn {
+        // A splat target (`a, *b = ...`) and targets after it are deferred; an
+        // `ImplicitRestNode` (trailing comma, `a, = x`) just discards, so allow it.
+        if (node.*.rest) |rest| {
+            if (c.PM_NODE_TYPE(rest) != c.PM_IMPLICIT_REST_NODE) return error.NotImplementedError;
+        }
+        if (node.*.rights.size != 0) return error.NotImplementedError;
+
+        const lefts = node.*.lefts.nodes[0..node.*.lefts.size];
+
+        // Static: an explicit array literal with no splat has a value count
+        // known at compile time, so each value goes straight to its target — no
+        // array for distribution. The array is still built as the expression's
+        // value (`x = (a, b = 1, 2)` is `[1, 2]`); DCE drops it when unused.
+        if (c.PM_NODE_TYPE(node.*.value) == c.PM_ARRAY_NODE and !arrayHasSplat(node.*.value)) {
+            const rhs: *const c.pm_array_node_t = @ptrCast(node.*.value);
+            const elements = rhs.*.elements.nodes[0..rhs.*.elements.size];
+
+            // Evaluate the whole RHS first — that is what makes `a, b = b, a` swap.
+            var temps: std.ArrayList(*Insn) = .empty;
+            defer temps.deinit(cc.allocator);
+            for (elements) |elem| try temps.append(cc.allocator, try cc.compileNode(scope, elem));
+
+            for (lefts, 0..) |target, i| {
+                const v = if (i < temps.items.len) temps.items[i] else try scope.pushLoadNil();
+                try cc.assignTarget(scope, target, v);
+            }
+
+            const array = try scope.pushNewArray(try scope.pushLoadi(temps.items.len));
+            for (temps.items, 0..) |t, i| {
+                try scope.pushAset(array, try scope.pushLoadi(i), t);
+            }
+            return array;
+        }
+
+        // Dynamic: a single-expression RHS (`b, c, d = a`). Coerce it to an
+        // Array — `islayout` skips the dispatch when it already is one — then
+        // pull each target out with a direct `aref` (no method call). `aref` is
+        // sound only because the guard proves `arr` is an Array.
+        const value = try cc.compileNode(scope, node.*.value);
+
+        const already = try scope.newBlock();
+        const coerce = try scope.newBlock();
+        const merge = try scope.newBlock();
+        try scope.pushCond(try scope.pushIsLayout(value, .array), already, coerce);
+        try scope.sealBlock(already);
+        try scope.sealBlock(coerce);
+
+        // Already an Array: `value` flows straight through.
+        scope.setCurrentBlock(already);
+        try scope.pushJump(merge);
+
+        scope.setCurrentBlock(coerce);
+        const fcore = try scope.pushLoadFrozenCore();
+        var call_params: std.ArrayList(*Insn) = .empty;
+        try call_params.append(cc.allocator, value);
+        const coerced = try scope.pushCall(fcore, "coerce_to_ary", call_params);
+        try scope.pushJump(merge);
+
+        try scope.sealBlock(merge);
+        scope.setCurrentBlock(merge);
+        // Phi operands follow predecessor order: `already` (value), then `coerce`.
+        var arr_params: std.ArrayList(*Insn) = .empty;
+        try arr_params.appendSlice(cc.allocator, &.{ value, coerced });
+        const arr = try scope.pushPhi(arr_params);
+
+        for (lefts, 0..) |target, i| {
+            const vi = try scope.pushAref(arr, try scope.pushLoadi(i));
+            try cc.assignTarget(scope, target, vi);
+        }
+
+        // The masgn's value is the RHS as written, not the coerced array.
+        return value;
     }
 
     fn compileNextNode(cc: *Compiler, scope: *Scope, node: *const c.pm_next_node_t) !*Insn {

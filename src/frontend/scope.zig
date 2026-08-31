@@ -633,6 +633,10 @@ pub const Scope = struct {
         _ = try self.pushInsn(.{ .aset = .{ .recv = obj, .key = key, .value = value } });
     }
 
+    pub fn pushAref(self: *Scope, obj: *Insn, key: *Insn) !*Insn {
+        return try self.pushInsn(.{ .aref = .{ .recv = obj, .key = key } });
+    }
+
     pub fn pushGetConstant(self: *Scope, cref: *Insn, name: []const u8) !*Insn {
         return try self.pushInsn(.{ .get_constant = .{ .owner = cref, .name = name } });
     }
@@ -710,6 +714,10 @@ pub const Scope = struct {
 
     pub fn pushLoadCref(self: *Scope) !*Insn {
         return try self.pushInsn(.{ .loadcref = .{} });
+    }
+
+    pub fn pushLoadFrozenCore(self: *Scope) !*Insn {
+        return try self.pushInsn(.{ .loadfrozencore = .{} });
     }
 
     pub fn pushLoadBlock(self: *Scope) !*Insn {

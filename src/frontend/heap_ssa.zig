@@ -14,7 +14,7 @@ pub const world: HeapId = 0;
 /// Instructions that allocate a fresh, mutable container we can reason about.
 /// (Strings/blocks also allocate but have no modeled stores to elide.)
 pub fn isAllocationSite(insn: *Insn) bool {
-    return insn.data == .new_hash;
+    return insn.data == .new_hash or insn.data == .new_array;
 }
 
 /// A hash key whose insertion cannot run user code.

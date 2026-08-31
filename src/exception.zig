@@ -47,7 +47,7 @@ pub const RException = struct {
     }
 
     /// `Kernel#raise`. Sets `errinfo` and reports `error.RubyException`; the
-    fn kernelRaise(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+    pub fn kernelRaise(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
         _ = recv;
         const exc = switch (args.len) {
             // A bare `raise` re-raises whatever is in flight. Only a handler has

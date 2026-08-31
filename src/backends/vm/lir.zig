@@ -92,6 +92,7 @@ pub const LirInsn = union(enum) {
     ldrslot: struct { dst: Reg, slot: Slot },
     strslot: struct { slot: Slot, src: Reg },
     ldrcref: struct { dst: Reg },
+    ldrfrozencore: struct { dst: Reg },
     ldrblock: struct { dst: Reg },
 
     ldrimm: struct { dst: Reg, val: Immediate },
@@ -151,6 +152,7 @@ pub const LirInsn = union(enum) {
     newarray: struct { dst: Reg, size: Reg },
     newrange: struct { dst: Reg, begin: Reg, end: Reg, exclude: bool },
     aset: struct { recv: Reg, key: Reg, value: Reg },
+    aref: struct { dst: Reg, recv: Reg, key: Reg },
     alias: struct { cref: Reg, new_name: Reg, old_name: Reg },
     strivar: struct { recv: Reg, name: []const u8, src: Reg },
     ldrivar: struct { dst: Reg, recv: Reg, name: []const u8 },
@@ -363,6 +365,12 @@ const Op = struct {
                 op.addRead(l.key, h.key);
                 op.addRead(l.value, h.value);
             },
+            .aref => |l| {
+                const h = node.data.aref;
+                op.addRead(l.recv, h.recv);
+                op.addRead(l.key, h.key);
+                op.setWrite(l.dst, node);
+            },
             .strconst => |l| {
                 const h = node.data.set_constant;
                 op.addRead(l.owner, h.owner);
@@ -493,6 +501,7 @@ const Op = struct {
             },
             .ldrsym => |l| op.setWrite(l.dst, node),
             .ldrcref => |l| op.setWrite(l.dst, node),
+            .ldrfrozencore => |l| op.setWrite(l.dst, node),
             .ldrblock => |l| op.setWrite(l.dst, node),
             .ldrexc => |l| op.setWrite(l.dst, node),
             .ldrglobal => |l| op.setWrite(l.dst, node),
@@ -653,6 +662,11 @@ const LirAssembler = struct {
                 .key = try site.read(x.key),
                 .value = try site.read(x.value),
             } }),
+            .aref => |x| try self.append(mem, insn, .{ .aref = .{
+                .dst = site.write(insn),
+                .recv = try site.read(x.recv),
+                .key = try site.read(x.key),
+            } }),
             .loadi => |x| try self.append(mem, insn, .{ .ldrimm = .{
                 .dst = site.write(insn),
                 .val = .{ .imm = try fixnum(x.val) },
@@ -666,6 +680,9 @@ const LirAssembler = struct {
                 .val = .{ .imm = .qnil },
             } }),
             .loadcref => try self.append(mem, insn, .{ .ldrcref = .{
+                .dst = site.write(insn),
+            } }),
+            .loadfrozencore => try self.append(mem, insn, .{ .ldrfrozencore = .{
                 .dst = site.write(insn),
             } }),
             .loadblock => try self.append(mem, insn, .{ .ldrblock = .{
@@ -2251,6 +2268,7 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try writeReg(x.src, w);
         },
         .ldrcref => |x| try writeReg(x.dst, w),
+        .ldrfrozencore => |x| try writeReg(x.dst, w),
         .ldrblock => |x| try writeReg(x.dst, w),
         .ldrimm => |x| {
             try writeReg(x.dst, w);
@@ -2447,6 +2465,13 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try writeReg(x.key, w);
             try w.print(", ", .{});
             try writeReg(x.value, w);
+        },
+        .aref => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", ", .{});
+            try writeReg(x.recv, w);
+            try w.print(", ", .{});
+            try writeReg(x.key, w);
         },
         .alias => |x| {
             try writeReg(x.cref, w);

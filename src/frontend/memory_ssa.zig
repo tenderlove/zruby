@@ -134,6 +134,7 @@ fn storeTarget(insn: *Insn) ?StoreTarget {
         .set_global => |x| .{ .slot = .{ .global = .{ .name = x.name } } },
         .aset => .element,
 
+        .aref,
         .call,
         .invokeblock,
         .invokebuiltin,
@@ -172,6 +173,7 @@ fn storeTarget(insn: *Insn) ?StoreTarget {
         .loadtrue,
         .loadfalse,
         .loadcref,
+        .loadfrozencore,
         .loadblock,
         .new_hash,
         .new_array,

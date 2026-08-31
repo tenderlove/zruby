@@ -248,7 +248,7 @@ pub const RObject = struct {
     }
 
     /// `respond_to?(name)`
-    fn objRespondTo(rt: *Runtime, recv: Value, name: Value) Error!Value {
+    pub fn objRespondTo(rt: *Runtime, recv: Value, name: Value) Error!Value {
         const id = if (name.isSymbol())
             name.toSymbolId()
         else if (name.isString())

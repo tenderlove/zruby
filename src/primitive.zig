@@ -4,6 +4,7 @@ const Runtime = runtime.Runtime;
 const Error = runtime.Error;
 const Value = @import("value.zig").Value;
 const RArray = @import("array.zig").RArray;
+const RObject = @import("object.zig").RObject;
 const method = @import("method.zig");
 const io = @import("io.zig");
 const load = @import("load.zig");
@@ -34,6 +35,8 @@ pub const table = [_]Builtin{
     .{ .name = "rb_expand_relative", .func = &load.builtinExpandRelative, .arity = 1 },
     .{ .name = "rb_caller_iseq", .func = &getCallerISeq, .arity = 0 },
     .{ .name = "rb_file_dirname", .func = &load.builtinFileDirname, .arity = 1 },
+    .{ .name = "rb_respond_to", .func = &respondTo, .arity = 2 },
+    .{ .name = "rb_is_nil", .func = &isNil, .arity = 1 },
 };
 
 pub const Inlined = enum {
@@ -45,6 +48,9 @@ pub const Inlined = enum {
     /// for because `is_a?` is redefinable and CRuby's check is not.
     rb_builtin_is_string,
 
+    /// `Primitive.rb_builtin_is_array(x)` -> whether `x` is an Array.
+    rb_builtin_is_array,
+
     pub fn lookup(name: []const u8) ?Inlined {
         return std.meta.stringToEnum(Inlined, name);
     }
@@ -52,10 +58,18 @@ pub const Inlined = enum {
     /// Argument count, counting an explicit `self` if the primitive takes one.
     pub fn arity(self: Inlined) u8 {
         return switch (self) {
-            .rb_builtin_fixnum_inc, .rb_builtin_is_string => 1,
+            .rb_builtin_fixnum_inc, .rb_builtin_is_string, .rb_builtin_is_array => 1,
         };
     }
 };
+
+fn isNil(_: *Runtime, args: []const Value) Error!Value {
+    return Value.fromBool(Value.qnil == args[0]);
+}
+
+fn respondTo(rt: *Runtime, args: []const Value) Error!Value {
+    return try RObject.objRespondTo(rt, args[0], args[1]);
+}
 
 fn getCallerISeq(rt: *Runtime, _: []const Value) Error!Value {
     if (rt.vm.?.callerIseq()) |iseq| {
