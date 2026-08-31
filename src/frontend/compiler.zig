@@ -165,6 +165,7 @@ pub const Compiler = struct {
             c.PM_SCOPE_NODE => return error.NotImplementedError,
             c.PM_SELF_NODE => try scope.readVariable("self", scope.currentBlock()),
             c.PM_SINGLETON_CLASS_NODE => try cc.compileSingletonClassNode(scope, @ptrCast(node)),
+            c.PM_SOURCE_FILE_NODE => try cc.compileSourceFileNode(scope),
             c.PM_STATEMENTS_NODE => try cc.compileStatementsNode(scope, @ptrCast(node)),
             c.PM_STRING_NODE => try cc.compileStringNode(scope, @ptrCast(node)),
             c.PM_SUPER_NODE => try cc.compileSuperNode(scope, @ptrCast(node)),
@@ -1565,6 +1566,11 @@ pub const Compiler = struct {
         _ = scope;
         _ = node;
         @panic("FIXME");
+    }
+
+    fn compileSourceFileNode(cc: *Compiler, scope: *Scope) !*Insn {
+        const path = cc.origins.sources.file(cc.file).path;
+        return try scope.pushLoadString(path);
     }
 
     fn compileSingletonClassNode(self: *Compiler, scope: *Scope, node: *const c.pm_singleton_class_node_t) !*Insn {
