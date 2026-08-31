@@ -38,4 +38,18 @@ class Object
     end
     nil
   end
+
+  def p *args
+    args.each do |arg|
+      $stdout.write(arg.inspect)
+      $stdout.write("\n")
+    end
+    if args.length == 0
+      nil
+    elsif args.length == 1
+      args[0]
+    else
+      args
+    end
+  end
 end
