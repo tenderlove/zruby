@@ -1949,6 +1949,7 @@ pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, reg
         compiled.catches,
         call_infos_ref.get(),
         origins.regions(),
+        rt.cISeq,
     );
 }
 

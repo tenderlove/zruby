@@ -137,6 +137,8 @@ pub const Runtime = struct {
     cSymbol: Value = Value.absent,
     cMethod: Value = Value.absent,
     mKernel: Value = Value.absent,
+    mRubyVM: Value = Value.absent,
+    cISeq: Value = Value.absent,
 
     cException: Value = Value.absent,
     eStandardError: Value = Value.absent,

@@ -32,6 +32,7 @@ pub const table = [_]Builtin{
     .{ .name = "rb_load_file", .func = &load.builtinLoadFile, .arity = 1 },
     .{ .name = "rb_find_feature", .func = &load.builtinFindFeature, .arity = 1 },
     .{ .name = "rb_expand_relative", .func = &load.builtinExpandRelative, .arity = 1 },
+    .{ .name = "rb_caller_iseq", .func = &getCallerISeq, .arity = 0 },
 };
 
 pub const Inlined = enum {
@@ -54,6 +55,14 @@ pub const Inlined = enum {
         };
     }
 };
+
+fn getCallerISeq(rt: *Runtime, _: []const Value) Error!Value {
+    if (rt.vm.?.callerIseq()) |iseq| {
+        return Value.fromHeapPtr(iseq);
+    } else {
+        return Value.qnil;
+    }
+}
 
 fn ivarGet(rt: *Runtime, args: []const Value) Error!Value {
     return rt.ivarGet(args[0], try rt.nameArgToId(args[1]));

@@ -83,6 +83,8 @@ pub const RISeq = struct {
     origin_len: u32,
     insn_len: usize,
 
+    const Self = @This();
+
     pub fn init(
         mem: *Heap,
         name: SymbolId,
@@ -93,12 +95,14 @@ pub const RISeq = struct {
         catches: []const CatchEntry,
         call_infos: Value,
         origins: Origins,
+        class: Value,
     ) !Value {
         const scope = mem.scope();
         defer scope.release();
         const k = scope.holdRef(consts);
         const c = scope.holdRef(children);
         const ci = scope.holdRef(call_infos);
+        const cls = scope.holdRef(class);
 
         const cell = try mem.allocCell(RISeq.cellSize(
             words.len,
@@ -110,7 +114,7 @@ pub const RISeq = struct {
         // The three reference slots default to `absent`, so the cell is traceable
         // from here on even though the stores below have not happened yet.
         obj.* = .{
-            .header = .{ .bits = .{ .layout = .iseq } },
+            .header = .{ .bits = .{ .layout = .iseq }, .class = cls.get() },
             .name = name,
             .origin_path = origins.path,
             .sym_len = @intCast(symbols.len),
@@ -219,9 +223,15 @@ pub const RISeq = struct {
         return buf.cast(ArrayBuffer).slice();
     }
 
+    fn originPath(rt: *Runtime, recv: Value) !Value {
+        const name = rt.symbols.nameOf(recv.cast(Self).origin_path);
+        return try rt.newFrozenString(name);
+    }
+
     pub fn initialize(rt: *Runtime) !void {
-        const mRubyVM = try rt.defineModule("RubyVM");
-        _ = try rt.defineClassUnder(mRubyVM, "InstructionSequence", rt.cObject);
+        rt.mRubyVM = try rt.defineModule("RubyVM");
+        rt.cISeq = try rt.defineClassUnder(rt.mRubyVM, "InstructionSequence", rt.cObject);
+        try rt.defineMethod(rt.cISeq, "path", originPath);
     }
 };
 
