@@ -262,14 +262,14 @@ test "an ISeq's four inline regions size independently" {
     try program.row(testing.allocator, .{ .pc = 3, .line = 9, .column = 0 });
     const none = Value.absent;
 
-    const small = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, syms[0..1], &.{}, none, .{});
-    const more_words = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..4], none, none, syms[0..1], &.{}, none, .{});
-    const more_syms = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, syms[0..3], &.{}, none, .{});
-    const with_rows = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, syms[0..1], rows[0..2], none, .{});
+    const small = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, syms[0..1], &.{}, none, .{}, none);
+    const more_words = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..4], none, none, syms[0..1], &.{}, none, .{}, none);
+    const more_syms = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, syms[0..3], &.{}, none, .{}, none);
+    const with_rows = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, syms[0..1], rows[0..2], none, .{}, none);
     const with_origins = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..4], none, none, syms[0..1], rows[0..2], none, .{
         .path = @fromBackingInt(@intCast(7)),
         .program = program.bytes.items,
-    });
+    }, none);
 
     // Every region has to be in `cellSize`, and each has to be multiplied by its own
     // element width. Growing one at a time is what distinguishes that from a formula
@@ -307,7 +307,7 @@ test "an ISeq's four inline regions size independently" {
         .{ .start_pc = 1, .end_pc = 2, .handler_pc = 3, .kind = .rescue },
         .{ .start_pc = 2, .end_pc = 4, .handler_pc = 5, .kind = .ensure },
     };
-    const with_mixed = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, syms[0..1], mixed[0..2], none, .{});
+    const with_mixed = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, syms[0..1], mixed[0..2], none, .{}, none);
     try testing.expect(!with_mixed.cast(RISeq).ensureCovers(1));
     try testing.expect(with_mixed.cast(RISeq).ensureCovers(3));
     // Exclusive `end_pc` here too.

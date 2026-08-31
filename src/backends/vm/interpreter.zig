@@ -2349,6 +2349,7 @@ fn handEncode(
         catches,
         ci.get(),
         .{},
+        rt.cISeq,
     );
 }
 
@@ -5835,6 +5836,14 @@ test "respond_to? reflects whether a method resolves on the receiver" {
     try expectStringEval(mem, "\"x\".respond_to?(:frozen?).to_s", "true");
     try expectStringEval(mem, "class C; def foo; end; end\nC.new.respond_to?(:foo).to_s", "true");
     try expectStringEval(mem, "class C; def foo; end; end\nC.new.respond_to?(:bar).to_s", "false");
+}
+
+test "File.dirname strips the last path component" {
+    const mem = testing.allocator;
+    try expectStringEval(mem, "File.dirname(\"/a/b/c.rb\")", "/a/b");
+    try expectStringEval(mem, "File.dirname(\"foo.rb\")", ".");
+    try expectStringEval(mem, "File.dirname(\"/x\")", "/");
+    try expectStringEval(mem, "File.dirname(\"a/b\")", "a");
 }
 
 test "interpolating a String does not consult to_s, whatever the program redefined" {

@@ -19,4 +19,8 @@ class File < IO
       f.close
     end
   end
+
+  def self.dirname(path)
+    Primitive.rb_file_dirname(path)
+  end
 end

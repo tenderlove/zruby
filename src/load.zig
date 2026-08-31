@@ -73,6 +73,21 @@ pub fn builtinExpandRelative(rt: *Runtime, args: []const Value) Error!Value {
     return try rt.newString(joined[0 .. dir.len + 1 + feature.len]);
 }
 
+/// `Primitive.rb_file_dirname(path)` — `File.dirname`, a pure string operation.
+pub fn builtinFileDirname(rt: *Runtime, args: []const Value) Error!Value {
+    if (!args[0].isString()) {
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(args[0])});
+    }
+    // `dir` slices into the argument, so copy it out before `newString` can move
+    // the heap. A directory part over the path limit is not a real path.
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = args[0].cast(RString).slice();
+    const dir = std.fs.path.dirname(path) orelse ".";
+    if (dir.len >= buf.len) return rt.raiseWith(rt.eArgumentError, "path too long");
+    @memcpy(buf[0..dir.len], dir);
+    return try rt.newString(buf[0..dir.len]);
+}
+
 /// `Primitive.rb_find_feature(feature)` — canonical absolute path, or nil.
 ///
 /// A feature with a directory part resolves against the cwd; a bare one is looked up

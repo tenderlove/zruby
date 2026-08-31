@@ -33,6 +33,7 @@ pub const table = [_]Builtin{
     .{ .name = "rb_find_feature", .func = &load.builtinFindFeature, .arity = 1 },
     .{ .name = "rb_expand_relative", .func = &load.builtinExpandRelative, .arity = 1 },
     .{ .name = "rb_caller_iseq", .func = &getCallerISeq, .arity = 0 },
+    .{ .name = "rb_file_dirname", .func = &load.builtinFileDirname, .arity = 1 },
 };
 
 pub const Inlined = enum {

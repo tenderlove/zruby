@@ -56,4 +56,8 @@ module Kernel
   def require_relative feature
     require Primitive.rb_expand_relative(feature)
   end
+
+  def __dir__
+    File.dirname(Primitive.rb_caller_iseq.path)
+  end
 end
