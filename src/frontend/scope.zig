@@ -620,6 +620,10 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .new_hash = .{ .size = size } });
     }
 
+    pub fn pushNewRange(self: *Scope, begin: *Insn, end: *Insn, exclude: bool) !*Insn {
+        return try self.pushInsn(.{ .newrange = .{ .begin = begin, .end = end, .exclude = exclude } });
+    }
+
     pub fn pushNewArray(self: *Scope, size: *Insn) !*Insn {
         return try self.pushInsn(.{ .new_array = .{ .size = size } });
     }

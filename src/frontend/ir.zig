@@ -54,6 +54,7 @@ pub const InstructionName = enum {
     loadblock,
     new_hash,
     new_array,
+    newrange,
     getexception,
     setexception,
     phi,
@@ -336,6 +337,15 @@ pub const Instruction = union(InstructionName) {
         size: *Insn,
     },
 
+    /// `begin..end` (or `begin...end` when `exclude`). Runtime construction, for
+    /// when a bound is dynamic; constant-bound ranges could later be a pooled
+    /// literal load instead.
+    newrange: struct {
+        begin: *Insn,
+        end: *Insn,
+        exclude: bool,
+    },
+
     getexception: struct {},
 
     setexception: struct {
@@ -463,7 +473,7 @@ pub const Instruction = union(InstructionName) {
             // Fresh allocations: `Allocator` only, so an unused one is dead. `gather_rest`
             // reads only incoming argument registers (not the heap) and allocates the
             // rest Array.
-            .dupstr, .makeblock, .new_hash, .new_array, .gather_rest, .concatstring, .anytostring => Effect.writeOnly(.Allocator),
+            .dupstr, .makeblock, .new_hash, .new_array, .newrange, .gather_rest, .concatstring, .anytostring => Effect.writeOnly(.Allocator),
 
             // Env frame slots.
             .getlocal => Effect.readOnly(.Locals),

@@ -108,6 +108,7 @@ fn transfer(insn: *Insn, types: []const TypeSet) TypeSet {
         // packed CallInfo, and nothing asks it for a type.
         .loadblock,
         .param_layout,
+        .newrange,
         .aset,
         .call,
         .define_method,

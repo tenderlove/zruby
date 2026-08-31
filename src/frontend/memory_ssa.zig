@@ -175,6 +175,7 @@ fn storeTarget(insn: *Insn) ?StoreTarget {
         .loadblock,
         .new_hash,
         .new_array,
+        .newrange,
         .phi,
         .tst,
         .isstring,

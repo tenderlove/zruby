@@ -425,6 +425,17 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
+            .newrange => {
+                const x: NewRange = @bitCast(v.words[pc]);
+                // Operands read before the allocation, which can move the heap.
+                self.sp = sp;
+                const begin = regs[x.begin];
+                const end = regs[x.end];
+                regs[x.dst] = try self.rt.newRange(begin, end, x.exclude != 0);
+                v.reload();
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
             .ldrslot => {
                 const x: Load = @bitCast(v.words[pc]);
                 regs[x.dst] = self.stack[base + x.slot];
@@ -1362,6 +1373,7 @@ pub const GetException = packed struct(u64) { op: Op, dst: u8, _pad: u48 = 0 };
 pub const SetException = packed struct(u64) { op: Op, src: u8, _pad: u48 = 0 };
 pub const NewHash = packed struct(u64) { op: Op, dst: u8, size: u8, _pad: u40 = 0 };
 pub const NewArray = packed struct(u64) { op: Op, dst: u8, size: u8, _pad: u40 = 0 };
+pub const NewRange = packed struct(u64) { op: Op, dst: u8, begin: u8, end: u8, exclude: u1, _pad: u31 = 0 };
 pub const Aset = packed struct(u64) { op: Op, recv: u8, key: u8, value: u8, _pad: u32 = 0 };
 pub const SetIvar = packed struct(u64) { op: Op, recv: u8, src: u8, sym: u16, _pad: u24 = 0 };
 /// `sym` indexes the symbol pool, the same as `SetIvar`: `Runtime.ivarGet` looks the
@@ -1416,6 +1428,7 @@ pub const Encoded = union(Op) {
     strexc: SetException,
     newhash: NewHash,
     newarray: NewArray,
+    newrange: NewRange,
     aset: Aset,
     alias: Alias,
     strivar: SetIvar,
@@ -1478,6 +1491,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .strexc => .{ .strexc = @bitCast(word) },
         .newhash => .{ .newhash = @bitCast(word) },
         .newarray => .{ .newarray = @bitCast(word) },
+        .newrange => .{ .newrange = @bitCast(word) },
         .aset => .{ .aset = @bitCast(word) },
         .alias => .{ .alias = @bitCast(word) },
         .strivar => .{ .strivar = @bitCast(word) },
@@ -1810,6 +1824,13 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
             .dst = try p.reg(x.dst),
             .size = try p.reg(x.size),
         }),
+        .newrange => |x| @bitCast(NewRange{
+            .op = .newrange,
+            .dst = try p.reg(x.dst),
+            .begin = try p.reg(x.begin),
+            .end = try p.reg(x.end),
+            .exclude = @intFromBool(x.exclude),
+        }),
         .aset => |x| @bitCast(Aset{
             .op = .aset,
             .recv = try p.reg(x.recv),
@@ -2098,6 +2119,7 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
         .ldrlocal => |x| .{ .ldrlocal = .{ .dst = x.dst, .ep = x.ep, .offset = x.offset } },
         .newhash => |x| .{ .newhash = .{ .dst = x.dst, .size = x.size } },
         .newarray => |x| .{ .newarray = .{ .dst = x.dst, .size = x.size } },
+        .newrange => |x| .{ .newrange = .{ .dst = x.dst, .begin = x.begin, .end = x.end, .exclude = x.exclude != 0 } },
         .aset => |x| .{ .aset = .{ .recv = x.recv, .key = x.key, .value = x.value } },
         .alias => |x| .{ .alias = .{ .cref = x.cref, .new_name = x.new_name, .old_name = x.old_name } },
         .strivar => |x| .{ .strivar = .{

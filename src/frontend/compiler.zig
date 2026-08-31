@@ -159,6 +159,7 @@ pub const Compiler = struct {
             c.PM_NIL_NODE => try scope.pushLoadNil(),
             c.PM_OR_NODE => try cc.compileOrNode(scope, @ptrCast(node)),
             c.PM_PARENTHESES_NODE => try cc.compileParenthesesNode(scope, @ptrCast(node)),
+            c.PM_RANGE_NODE => try cc.compileRangeNode(scope, @ptrCast(node)),
             c.PM_REQUIRED_PARAMETER_NODE => try cc.compileRequiredParameterNode(scope, @ptrCast(node)),
             c.PM_RETURN_NODE => try cc.compileReturnNode(scope, @ptrCast(node)),
             c.PM_SCOPE_NODE => return error.NotImplementedError,
@@ -1142,6 +1143,17 @@ pub const Compiler = struct {
             }
         }
         return array;
+    }
+
+    fn compileRangeNode(cc: *Compiler, scope: *Scope, node: *const c.pm_range_node_t) !*Insn {
+        // Bounded ranges only for now — both endpoints present. Beginless
+        // (`..x`) and endless (`x..`) ranges (a nil bound) come later.
+        const left = node.*.left orelse return error.NotImplementedError;
+        const right = node.*.right orelse return error.NotImplementedError;
+        const begin = try cc.compileNode(scope, left);
+        const end = try cc.compileNode(scope, right);
+        const exclude = (node.*.base.flags & c.PM_RANGE_FLAGS_EXCLUDE_END) != 0;
+        return try scope.pushNewRange(begin, end, exclude);
     }
 
     fn compileOrNode(cc: *Compiler, scope: *Scope, node: *const c.pm_or_node_t) !*Insn {

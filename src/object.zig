@@ -16,6 +16,7 @@ const io = @import("io.zig");
 const RIO = io.RIO;
 const RClass = class.RClass;
 const RArray = @import("array.zig").RArray;
+const RRange = @import("range.zig").RRange;
 const ArrayBuffer = @import("array.zig").ArrayBuffer;
 const RMethod = @import("method.zig").RMethod;
 const RMethodDef = @import("method.zig").RMethodDef;
@@ -51,6 +52,7 @@ pub const Layout = enum(u8) {
     exception,
     data,
     io,
+    range,
     // bignum, ... (later)
 };
 
@@ -376,6 +378,7 @@ fn baseSizeOf(v: Value) usize {
         // The array handle is a fixed two-word cell; its elements live in the
         // separately-sized buffer above.
         .array => @sizeOf(RArray),
+        .range => @sizeOf(RRange),
         // Note that this reads only `bits.layout`, never `class`: a classless cell
         // (mid-bootstrap, or an `ArrayBuffer`) sizes correctly, and no moving plan
         // can hand us a stale class here because we never look.
@@ -449,6 +452,10 @@ pub fn forEachReference(
             // collector traces it. Handed out as a `*Value` slot so a moving
             // collector can repoint it after relocating the buffer.
             visit(ctx, &v.cast(RArray).buf);
+        },
+        .range => {
+            visit(ctx, &v.cast(RRange).begin);
+            visit(ctx, &v.cast(RRange).end);
         },
         .array_buffer => {
             for (v.cast(ArrayBuffer).slice()) |*slot| {
@@ -537,7 +544,7 @@ pub fn forEachReference(
 
 pub fn finalize(v: Value) void {
     switch (v.header().bits.layout) {
-        .string, .array, .array_buffer, .class, .module, .iclass, .const_table, .hash, .set, .st_hash, .method, .method_def, .bound_method, .iseq, .cref, .block, .object, .fields, .exception => {},
+        .string, .array, .range, .array_buffer, .class, .module, .iclass, .const_table, .hash, .set, .st_hash, .method, .method_def, .bound_method, .iseq, .cref, .block, .object, .fields, .exception => {},
         .io => io.finalizeIO(v),
         .data => RData.runFree(v),
     }

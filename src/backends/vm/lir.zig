@@ -148,6 +148,7 @@ pub const LirInsn = union(enum) {
     strexc: struct { src: Reg },
     newhash: struct { dst: Reg, size: Reg },
     newarray: struct { dst: Reg, size: Reg },
+    newrange: struct { dst: Reg, begin: Reg, end: Reg, exclude: bool },
     aset: struct { recv: Reg, key: Reg, value: Reg },
     alias: struct { cref: Reg, new_name: Reg, old_name: Reg },
     strivar: struct { recv: Reg, name: []const u8, src: Reg },
@@ -424,6 +425,11 @@ const Op = struct {
                 op.addRead(l.size, node.data.new_array.size);
                 op.setWrite(l.dst, node);
             },
+            .newrange => |l| {
+                op.addRead(l.begin, node.data.newrange.begin);
+                op.addRead(l.end, node.data.newrange.end);
+                op.setWrite(l.dst, node);
+            },
             .ldrlocal => |l| {
                 op.addRead(l.ep, node.data.getlocal.ep);
                 op.setWrite(l.dst, node);
@@ -671,6 +677,12 @@ const LirAssembler = struct {
             .new_array => |x| try self.append(mem, insn, .{ .newarray = .{
                 .dst = site.write(insn),
                 .size = try site.read(x.size),
+            } }),
+            .newrange => |x| try self.append(mem, insn, .{ .newrange = .{
+                .dst = site.write(insn),
+                .begin = try site.read(x.begin),
+                .end = try site.read(x.end),
+                .exclude = x.exclude,
             } }),
             .getexception => try self.append(mem, insn, .{ .ldrexc = .{
                 .dst = site.write(insn),
@@ -2410,6 +2422,13 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
             try writeReg(x.size, w);
+        },
+        .newrange => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", ", .{});
+            try writeReg(x.begin, w);
+            try w.print(", ", .{});
+            try writeReg(x.end, w);
         },
         .ldrglobal => |x| {
             try writeReg(x.dst, w);

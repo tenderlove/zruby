@@ -4,6 +4,7 @@ const Value = @import("value.zig").Value;
 const RString = @import("string.zig").RString;
 const RClass = @import("class.zig").RClass;
 const RArray = @import("array.zig").RArray;
+const RRange = @import("range.zig").RRange;
 const RMethod = @import("method.zig").RMethod;
 const RMethodDef = @import("method.zig").RMethodDef;
 const RCRef = @import("method.zig").RCRef;
@@ -122,6 +123,7 @@ pub const Runtime = struct {
     cRefinement: Value = Value.absent,
     cString: Value = Value.absent,
     cArray: Value = Value.absent,
+    cRange: Value = Value.absent,
     cHash: Value = Value.absent,
     cSet: Value = Value.absent,
     cNumeric: Value = Value.absent,
@@ -225,6 +227,7 @@ pub const Runtime = struct {
         // which is all it takes to be a root — see `forEachRoot`.
         self.cRefinement = try self.defineClass("Refinement", self.cModule);
         self.cArray = try self.defineClass("Array", self.cObject);
+        self.cRange = try self.defineClass("Range", self.cObject);
         self.cHash = try self.defineClass("Hash", self.cObject);
         self.cSet = try self.defineClass("Set", self.cObject);
         self.cNumeric = try self.defineClass("Numeric", self.cObject);
@@ -274,6 +277,7 @@ pub const Runtime = struct {
         try RString.initialize(self);
         try Sprintf.initialize(self);
         try RArray.initialize(self);
+        try RRange.initialize(self);
         try RHash.initialize(self);
         try RSet.initialize(self);
         try RClass.initialize(self);
@@ -1301,6 +1305,10 @@ pub const Runtime = struct {
 
     pub fn newArray(self: *Runtime, cap: usize) !Value {
         return RArray.init(&self.heap, cap, self.cArray);
+    }
+
+    pub fn newRange(self: *Runtime, begin: Value, end: Value, exclude_end: bool) !Value {
+        return RRange.init(&self.heap, self.cRange, begin, end, exclude_end);
     }
 
     pub fn newHash(self: *Runtime, cap: usize) !Value {
