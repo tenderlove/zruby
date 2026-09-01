@@ -525,7 +525,7 @@ pub const Compiler = struct {
                 const self_op = try scope.readVariable("self", scope.currentBlock());
                 const cref = try scope.readVariable("%cref", scope.currentBlock());
                 const cur_blk = try scope.pushLoadBlock();
-                break :blk try scope.pushMakeBlock(self_op, cref, cur_blk, block_cfg, @intCast(requireds));
+                break :blk try scope.pushMakeBlock(self_op, cref, cur_blk, block_cfg);
             },
             c.PM_BLOCK_ARGUMENT_NODE => blk: {
                 const ban: *const c.pm_block_argument_node_t = @ptrCast(blk_node);

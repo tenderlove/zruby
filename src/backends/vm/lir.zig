@@ -113,7 +113,7 @@ pub const LirInsn = union(enum) {
     defclass: struct { cbase: Reg, cref: Reg, super: Reg, name: []const u8, func: *Function },
     defsclass: struct { recv: Reg, cref: Reg, func: *Function },
 
-    makeblock: struct { dst: Reg, self: Reg, cref: Reg, blk: Reg, arity: u8, func: *Function },
+    makeblock: struct { dst: Reg, self: Reg, cref: Reg, blk: Reg, func: *Function },
     checkblock: BlockOp,
     ldrblockself: BlockOp,
     invokeblock: struct { argc: u8 },
@@ -813,7 +813,6 @@ const LirAssembler = struct {
                 .self = try site.read(x.self),
                 .cref = try site.read(x.cref),
                 .blk = try site.read(x.block),
-                .arity = x.arity,
                 .func = x.func,
             } }),
             .checkblock => |x| try self.append(mem, insn, .{ .checkblock = .{
@@ -2384,7 +2383,6 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try writeReg(x.cref, w);
             try w.print(", ", .{});
             try writeReg(x.blk, w);
-            try w.print(", arity={d}", .{x.arity});
         },
         .checkblock, .ldrblockself => |x| {
             try writeReg(x.dst, w);

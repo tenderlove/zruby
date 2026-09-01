@@ -189,7 +189,6 @@ pub const Instruction = union(InstructionName) {
         cref: *Insn,
         block: *Insn,
         func: *Function,
-        arity: u8,
     },
 
     checkblock: struct {

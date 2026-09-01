@@ -371,7 +371,6 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             try printOpnd(i.cref, w);
             try w.print(", ", .{});
             try printOpnd(i.block, w);
-            try w.print(", arity={d}", .{i.arity});
         },
         .invokebuiltin => |i| {
             try printOpnd(insn, w);

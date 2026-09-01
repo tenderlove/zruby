@@ -886,7 +886,6 @@ pub const VM = struct {
                     regs[x.cref],
                     regs[x.self],
                     regs[x.blk],
-                    x.arity,
                     Value.fromInt(@intCast(base)),
                 );
                 v.reload();
@@ -924,8 +923,8 @@ pub const VM = struct {
                 const b = regs[lir.blk_transfer].cast(RBlock);
 
                 // Strict for now
-                if (@as(usize, @intCast(b.arity)) != x.argc - 1) {
-                    const err = self.rt.raiseArity(x.argc - 1, b.arity);
+                if (@as(usize, @intCast(b.arity())) != x.argc - 1) {
+                    const err = self.rt.raiseArity(x.argc - 1, b.arity());
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.opAt(pc);
                 }
@@ -1404,7 +1403,7 @@ pub const GatherRest = packed struct(u64) { op: Op, dst: u8, layout: u8, first: 
 pub const DefModule = packed struct(u64) { op: Op, cbase: u8, cref: u8, sym: u16, child: u16, _pad: u8 = 0 };
 pub const DefClass = packed struct(u64) { op: Op, cbase: u8, cref: u8, super: u8, sym: u16, child: u16 };
 pub const DefSClass = packed struct(u64) { op: Op, recv: u8, cref: u8, child: u16, _pad: u24 = 0 };
-pub const MakeBlock = packed struct(u64) { op: Op, dst: u8, self: u8, cref: u8, blk: u8, child: u16, arity: u8 };
+pub const MakeBlock = packed struct(u64) { op: Op, dst: u8, self: u8, cref: u8, blk: u8, child: u16, _pad: u8 = 0 };
 pub const InvokeBlock = packed struct(u64) { op: Op, argc: u8, _pad: u48 = 0 };
 pub const Call = packed struct(u64) { op: Op, ci: u16, _pad: u40 = 0 };
 pub const FrameOp = packed struct(u64) { op: Op, _pad0: u8 = 0, slots: u16, _pad: u32 = 0 };
@@ -1793,7 +1792,6 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
             .cref = try p.reg(x.cref),
             .blk = try p.reg(x.blk),
             .child = try p.childIndex(x.func),
-            .arity = x.arity,
         }),
         .checkblock => |x| @bitCast(Mov{
             .op = .checkblock,
@@ -2148,7 +2146,6 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
             .self = x.self,
             .cref = x.cref,
             .blk = x.blk,
-            .arity = x.arity,
             .func = if (x.child < func.children.len)
                 func.children[x.child]
             else
@@ -2689,7 +2686,7 @@ test "makeblock encodes a child index, three registers, and an arity" {
 
     // The second child, so a hardcoded 0 fails.
     const word = try encodeInsn(&pools, .{
-        .makeblock = .{ .dst = 2, .self = 3, .cref = 4, .blk = 5, .arity = 1, .func = cfg.children[1] },
+        .makeblock = .{ .dst = 2, .self = 3, .cref = 4, .blk = 5, .func = cfg.children[1] },
     });
     const mb = (try decode(word)).makeblock;
     try testing.expectEqual(1, mb.child);
@@ -2697,7 +2694,6 @@ test "makeblock encodes a child index, three registers, and an arity" {
     try testing.expectEqual(3, mb.self);
     try testing.expectEqual(4, mb.cref);
     try testing.expectEqual(5, mb.blk);
-    try testing.expectEqual(1, mb.arity);
 }
 
 test "call round-trips its has_block bit" {

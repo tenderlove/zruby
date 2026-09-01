@@ -4,6 +4,7 @@ const object = @import("object.zig");
 const ObjectHeader = object.ObjectHeader;
 const Heap = @import("heap.zig").Heap;
 const SymbolId = @import("symbol.zig").SymbolId;
+const RISeq = @import("iseq.zig").RISeq;
 
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
@@ -294,15 +295,12 @@ pub const RBlock = struct {
     self: Value,
     /// The block of the frame this block was created in, or qnil.
     block: Value,
-    /// Required parameter count, checked strictly at invocation. Real procs
-    /// are lenient; revisit when Proc exists.
-    arity: i32,
     ep: Value,
 
     /// All four references are the caller's by-value copies, invisible to the
     /// collector — held, then read back, the same shape as `RMethod.initISeq`.
     /// `ep` is an immediate (a fixnum offset or qnil), so it needs no holding.
-    pub fn init(mem: *Heap, iseq: Value, cref: Value, self_v: Value, block: Value, arity: i32, ep: Value) !Value {
+    pub fn init(mem: *Heap, iseq: Value, cref: Value, self_v: Value, block: Value, ep: Value) !Value {
         const scope = mem.scope();
         defer scope.release();
         const seq = scope.holdRef(iseq);
@@ -318,10 +316,13 @@ pub const RBlock = struct {
             .cref = cr.get(),
             .self = slf.get(),
             .block = blk.get(),
-            .arity = arity,
             .ep = ep,
         };
         return Value.fromHeapPtr(b);
+    }
+
+    pub fn arity(self: *RBlock) i32 {
+        return self.iseq.cast(RISeq).arity.dispatchArity();
     }
 };
 

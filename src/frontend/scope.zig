@@ -484,7 +484,7 @@ pub const Scope = struct {
         } });
     }
 
-    pub fn pushMakeBlock(self: *Scope, self_op: *Insn, cref: *Insn, block: *Insn, func: *Function, arity: u8) !*Insn {
+    pub fn pushMakeBlock(self: *Scope, self_op: *Insn, cref: *Insn, block: *Insn, func: *Function) !*Insn {
         self.has_blocks = true;
         try self.children.append(self.allocator, func);
         return try self.pushInsn(.{ .makeblock = .{
@@ -492,7 +492,6 @@ pub const Scope = struct {
             .cref = cref,
             .block = block,
             .func = func,
-            .arity = arity,
         } });
     }
 
