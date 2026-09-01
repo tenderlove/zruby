@@ -742,7 +742,7 @@ pub const Runtime = struct {
     /// allocations where there used to be one — lives in exactly one place.
     pub const DefSpec = union(enum) {
         native: struct { func: usize, arity: i32 },
-        iseq: struct { iseq: Value, cref: Value, arity: i32 },
+        iseq: struct { iseq: Value, cref: Value },
         frame_special: struct { kind: RMethodDef.Kind, arity: i32 },
         zsuper,
         existing: Value,
@@ -759,7 +759,7 @@ pub const Runtime = struct {
 
         const def = scope.holdRef(switch (spec) {
             .native => |n| try RMethodDef.initNative(&self.heap, n.func, n.arity, id),
-            .iseq => |i| try RMethodDef.initISeq(&self.heap, i.iseq, i.cref, i.arity, id),
+            .iseq => |i| try RMethodDef.initISeq(&self.heap, i.iseq, i.cref, id),
             .frame_special => |f| try RMethodDef.initFrameSpecial(&self.heap, f.kind, f.arity, id),
             .zsuper => try RMethodDef.initZSuper(&self.heap, id),
             .existing => |d| d,
@@ -776,7 +776,7 @@ pub const Runtime = struct {
         const scope = self.heap.scope();
         defer scope.release();
         const cr = scope.holdRef(cref);
-        const def = scope.holdRef(try RMethodDef.initISeq(&self.heap, iseq, cr.get(), 0, RMethod.no_name));
+        const def = scope.holdRef(try RMethodDef.initISeq(&self.heap, iseq, cr.get(), RMethod.no_name));
         return RMethod.init(&self.heap, def.get(), cr.get().cast(RCRef).crefClass(), RMethod.no_name, .public, self.booting);
     }
 
@@ -802,7 +802,6 @@ pub const Runtime = struct {
 
     pub fn defineISeqMethod(self: *Runtime, cref: Value, id: SymbolId, is: Value) !void {
         const target = cref.cast(RCRef).crefClass();
-        const iseq = is.cast(RISeq);
 
         if (target.isFrozen()) return self.raiseFrozen(target);
 
@@ -812,7 +811,7 @@ pub const Runtime = struct {
         return self.defineEntry(
             target,
             id,
-            .{ .iseq = .{ .iseq = is, .cref = cref, .arity = iseq.arity.dispatchArity() } },
+            .{ .iseq = .{ .iseq = is, .cref = cref } },
             cref.cast(RCRef).visibility,
         );
     }
@@ -820,7 +819,6 @@ pub const Runtime = struct {
     pub fn defineSingletonISeqMethod(self: *Runtime, recv: Value, id: SymbolId, cref: Value, is: Value) !void {
         if (recv.isHeapObject() and recv.isFrozen()) return self.raiseFrozen(recv);
 
-        const arity = is.cast(RISeq).arity.dispatchArity();
         const scope = self.heap.scope();
         defer scope.release();
         const rec = scope.holdRef(recv);
@@ -833,7 +831,7 @@ pub const Runtime = struct {
         return self.defineEntry(
             meta.get(),
             id,
-            .{ .iseq = .{ .iseq = seq.get(), .cref = cr.get(), .arity = arity } },
+            .{ .iseq = .{ .iseq = seq.get(), .cref = cr.get() } },
             visibility,
         );
     }
@@ -1119,8 +1117,8 @@ pub const Runtime = struct {
     pub fn dispatchEntry(self: *Runtime, entry: Value, id: SymbolId, recv: Value, args: []const Value) Error!Value {
         const mv = self.resolveZSuper(self.classOf(recv), entry) orelse return self.raiseNoMethod(recv, id);
         const def = mv.cast(RMethod).body();
-        if (def.arity >= 0 and @as(usize, @intCast(def.arity)) != args.len) {
-            return self.raiseArity(args.len, def.arity);
+        if (def.arity() >= 0 and @as(usize, @intCast(def.arity())) != args.len) {
+            return self.raiseArity(args.len, def.arity());
         }
         switch (def.kind) {
             .native => {

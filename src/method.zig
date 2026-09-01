@@ -40,7 +40,7 @@ pub const RMethodDef = struct {
     /// method's cref is fixed at definition time and its body has to resolve constants
     /// through it on every later call. `qnil` for every other kind.
     cref: Value,
-    arity: i32,
+    _arity: i32,
     original_id: SymbolId,
     kind: Kind,
 
@@ -56,14 +56,14 @@ pub const RMethodDef = struct {
 
     /// A frame-special method (see `Kind`). Holds no references and no code of
     /// its own — the kind byte is the entire payload.
-    pub fn initFrameSpecial(mem: *Heap, kind: Kind, arity: i32, original_id: SymbolId) !Value {
+    pub fn initFrameSpecial(mem: *Heap, kind: Kind, arty: i32, original_id: SymbolId) !Value {
         std.debug.assert(kind == .block_given);
-        return Value.fromHeapPtr(try alloc(mem, kind, .{ .none = 0 }, arity, original_id));
+        return Value.fromHeapPtr(try alloc(mem, kind, .{ .none = 0 }, arty, original_id));
     }
 
     /// A native method. Holds no references, so nothing to root across the allocation.
-    pub fn initNative(mem: *Heap, fn_addr: usize, arity: i32, original_id: SymbolId) !Value {
-        return Value.fromHeapPtr(try alloc(mem, .native, .{ .func = fn_addr }, arity, original_id));
+    pub fn initNative(mem: *Heap, fn_addr: usize, arty: i32, original_id: SymbolId) !Value {
+        return Value.fromHeapPtr(try alloc(mem, .native, .{ .func = fn_addr }, arty, original_id));
     }
 
     pub fn initZSuper(mem: *Heap, original_id: SymbolId) !Value {
@@ -73,13 +73,13 @@ pub const RMethodDef = struct {
     /// A Ruby method. Both references are the caller's by-value copies, invisible to
     /// the collector, and `alloc` below may move what they point at — held, then
     /// read back, the same shape as `RCRef.init`.
-    pub fn initISeq(mem: *Heap, seq_v: Value, cref: Value, arity: i32, original_id: SymbolId) !Value {
+    pub fn initISeq(mem: *Heap, seq_v: Value, cref: Value, original_id: SymbolId) !Value {
         const scope = mem.scope();
         defer scope.release();
         const seq = scope.holdRef(seq_v);
         const cr = scope.holdRef(cref);
 
-        const d = try alloc(mem, .iseq, .{ .none = 0 }, arity, original_id);
+        const d = try alloc(mem, .iseq, .{ .none = 0 }, -1, original_id);
         // Read back *after* the allocation, which is the whole reason the two
         // reference fields are filled here rather than passed in.
         d.code = .{ .iseq = seq.get() };
@@ -89,18 +89,25 @@ pub const RMethodDef = struct {
 
     /// The cell. `.iseq` passes `none` and fills `code` in once its handles have
     /// survived this call.
-    fn alloc(mem: *Heap, kind: Kind, code: Code, arity: i32, original_id: SymbolId) !*RMethodDef {
+    fn alloc(mem: *Heap, kind: Kind, code: Code, arty: i32, original_id: SymbolId) !*RMethodDef {
         const words = try mem.allocCell(@sizeOf(RMethodDef));
         const d: *RMethodDef = @ptrCast(words.ptr);
         d.* = .{
             .header = .{ .bits = .{ .layout = .method_def } },
             .code = code,
             .cref = Value.qnil,
-            .arity = arity,
+            ._arity = arty,
             .original_id = original_id,
             .kind = kind,
         };
         return d;
+    }
+
+    pub fn arity(self: RMethodDef) i32 {
+        return switch(self.kind) {
+            .iseq => self.code.iseq.cast(RISeq).arity.dispatchArity(),
+            else => self._arity
+        };
     }
 };
 
@@ -168,7 +175,7 @@ pub const RMethod = struct {
     }
 
     fn getArity(_: *Runtime, recv: Value) runtime.Error!Value {
-        return Value.fromInt(recv.cast(RMethodObj).entry.cast(RMethod).body().arity);
+        return Value.fromInt(recv.cast(RMethodObj).entry.cast(RMethod).body().arity());
     }
 
     fn getName(_: *Runtime, recv: Value) runtime.Error!Value {

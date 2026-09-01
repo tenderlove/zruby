@@ -659,14 +659,14 @@ pub const VM = struct {
                     for (0..n) |i| regs[splat_slot + i] = arr.get(@intCast(i)) catch unreachable;
                     given = @intCast(splat_slot - 1 + n);
                 }
-                if (def.arity >= 0) {
-                    if (@as(usize, @intCast(def.arity)) != given) {
-                        const err = self.rt.raiseArity(given, def.arity);
+                if (def.arity() >= 0) {
+                    if (@as(usize, @intCast(def.arity())) != given) {
+                        const err = self.rt.raiseArity(given, def.arity());
                         try self.intoHandler(err, cursor, entry_sp);
                         continue :vm v.opAt(pc);
                     }
                 } else {
-                    const min: usize = @intCast(-def.arity - 1);
+                    const min: usize = @intCast(-def.arity() - 1);
                     if (given < min) {
                         const err = self.rt.raiseArityAtLeast(given, min);
                         try self.intoHandler(err, cursor, entry_sp);

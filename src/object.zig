@@ -607,7 +607,7 @@ test "a method entry reports its body and its owner; the body reports its code" 
     // A fake ISeq stands in for real bytecode: nothing here runs the method, and the
     // tracer answers from `bits.layout` alone, so a class is a reference like any other.
     const iseq = try RClass.init(&heap, Value.qnil, Value.absent, Value.absent);
-    const def = try RMethodDef.initISeq(&heap, iseq, cref, 0, @fromBackingInt(0));
+    const def = try RMethodDef.initISeq(&heap, iseq, cref, @fromBackingInt(0));
     const entry = try RMethod.init(&heap, def, owner, @fromBackingInt(0), .public, false);
 
     var seen: [4]Value = @splat(Value.absent);
