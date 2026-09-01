@@ -491,20 +491,14 @@ pub const Compiler = struct {
         const cref = try scope.readVariable("%cref", scope.currentBlock());
 
         const requireds: usize = if (node.*.parameters) |params| params.*.requireds.size else 0;
-        const has_rest = if (node.*.parameters) |params| params.*.rest != null else false;
         // `dispatchArity` is a signed i8, so `required` has to leave room for the
         // `-(required+1)` variadic encoding.
         if (requireds >= std.math.maxInt(i8)) return error.NotImplementedError;
 
-        const arity = (function.Arity{
-            .required = @intCast(requireds),
-            .has_rest = has_rest,
-        }).dispatchArity();
-
         if (recv_op) |recv| {
-            _ = try scope.pushDefinesMethod(recv, method_name, cref, method_cfg, arity);
+            _ = try scope.pushDefinesMethod(recv, method_name, cref, method_cfg);
         } else {
-            _ = try scope.pushDefineMethod(method_name, cref, method_cfg, arity);
+            _ = try scope.pushDefineMethod(method_name, cref, method_cfg);
         }
 
         // FIXME: We need to return a symbol here

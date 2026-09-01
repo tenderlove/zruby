@@ -148,9 +148,6 @@ pub const Instruction = union(InstructionName) {
         name: []const u8,
         cref: *Insn,
         func: *Function,
-        /// Dispatch arity, CRuby-signed: `required` when exact, `-(required+1)` when
-        /// the method has a `*rest` parameter. See `function.Arity.dispatchArity`.
-        arity: i8,
     },
 
     definesmethod: struct {
@@ -158,8 +155,6 @@ pub const Instruction = union(InstructionName) {
         name: []const u8,
         cref: *Insn,
         func: *Function,
-        /// Dispatch arity, CRuby-signed. See `define_method`.
-        arity: i8,
     },
 
     define_module: struct {
@@ -707,7 +702,6 @@ test "inputIter: define_method yields only its cref" {
         .name = "foo",
         .cref = &cref,
         .func = undefined,
-        .arity = 0,
     } };
 
     // The cref is a real operand the allocator has to keep live to the definition,
@@ -780,7 +774,6 @@ test "effectsOf: def_method spares Locals but stays critical and may raise" {
         .name = "m",
         .cref = &cref,
         .func = undefined,
-        .arity = 0,
     } };
     const eff = insn.effectsOf();
 

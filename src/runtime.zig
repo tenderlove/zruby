@@ -800,8 +800,10 @@ pub const Runtime = struct {
         );
     }
 
-    pub fn defineISeqMethod(self: *Runtime, cref: Value, id: SymbolId, iseq: Value, arity: i32) !void {
+    pub fn defineISeqMethod(self: *Runtime, cref: Value, id: SymbolId, is: Value) !void {
         const target = cref.cast(RCRef).crefClass();
+        const iseq = is.cast(RISeq);
+
         if (target.isFrozen()) return self.raiseFrozen(target);
 
         // All three are the caller's by-value copies — for the VM prong, registers and
@@ -810,19 +812,20 @@ pub const Runtime = struct {
         return self.defineEntry(
             target,
             id,
-            .{ .iseq = .{ .iseq = iseq, .cref = cref, .arity = arity } },
+            .{ .iseq = .{ .iseq = is, .cref = cref, .arity = iseq.arity.dispatchArity() } },
             cref.cast(RCRef).visibility,
         );
     }
 
-    pub fn defineSingletonISeqMethod(self: *Runtime, recv: Value, id: SymbolId, cref: Value, iseq: Value, arity: i32) !void {
+    pub fn defineSingletonISeqMethod(self: *Runtime, recv: Value, id: SymbolId, cref: Value, is: Value) !void {
         if (recv.isHeapObject() and recv.isFrozen()) return self.raiseFrozen(recv);
 
+        const arity = is.cast(RISeq).arity.dispatchArity();
         const scope = self.heap.scope();
         defer scope.release();
         const rec = scope.holdRef(recv);
         const cr = scope.holdRef(cref);
-        const seq = scope.holdRef(iseq);
+        const seq = scope.holdRef(is);
         // An enum value, immune to the relocations `singletonClassOf` can cause.
         const visibility = cref.cast(RCRef).visibility;
 

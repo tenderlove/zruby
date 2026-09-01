@@ -745,7 +745,7 @@ pub const VM = struct {
                 // stale on the way in, and `defineISeqMethod` holds what it is handed.
                 // Through `intoHandler`, not a bare `try`: defining on a frozen class
                 // raises, and a raise that skips the rescue table is uncatchable.
-                self.rt.defineISeqMethod(regs[x.cref], v.syms[x.sym], v.children[x.child], x.arity) catch |err| {
+                self.rt.defineISeqMethod(regs[x.cref], v.syms[x.sym], v.children[x.child]) catch |err| {
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.opAt(pc);
                 };
@@ -758,7 +758,7 @@ pub const VM = struct {
                 self.sp = sp;
                 // Defines on `recv`'s singleton class; `cref` is the method body's
                 // lexical scope. Both read before the allocating call.
-                self.rt.defineSingletonISeqMethod(regs[x.recv], v.syms[x.sym], regs[x.cref], v.children[x.child], x.arity) catch |err| {
+                self.rt.defineSingletonISeqMethod(regs[x.recv], v.syms[x.sym], regs[x.cref], v.children[x.child]) catch |err| {
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.opAt(pc);
                 };
@@ -1397,8 +1397,8 @@ pub const SetConstant = packed struct(u64) { op: Op, owner: u8, src: u8, sym: u1
 pub const CbaseGet = packed struct(u64) { op: Op, dst: u8, cref: u8, _pad: u40 = 0 };
 /// `sym`, here and in `Call`, indexes the ISeq's symbol pool: a method name is an id,
 /// resolved once at encode time rather than looked up per call.
-pub const Def = packed struct(u64) { op: Op, cref: u8, sym: u16, child: u16, arity: i8, _pad: u8 = 0 };
-pub const DefS = packed struct(u64) { op: Op, recv: u8, cref: u8, sym: u16, child: u16, arity: i8 };
+pub const Def = packed struct(u64) { op: Op, cref: u8, sym: u16, child: u16, _pad: u16 = 0 };
+pub const DefS = packed struct(u64) { op: Op, recv: u8, cref: u8, sym: u16, child: u16, _pad: u8 = 0 };
 pub const ParamLayout = packed struct(u64) { op: Op, dst: u8, _pad: u48 = 0 };
 pub const GatherRest = packed struct(u64) { op: Op, dst: u8, layout: u8, first: u16, _pad: u24 = 0 };
 pub const DefModule = packed struct(u64) { op: Op, cbase: u8, cref: u8, sym: u16, child: u16, _pad: u8 = 0 };
@@ -1757,7 +1757,6 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
             .cref = try p.reg(x.cref),
             .sym = try p.symbolIndex(x.name),
             .child = try p.childIndex(x.func),
-            .arity = x.arity,
         }),
         .defsmethod => |x| @bitCast(DefS{
             .op = .defsmethod,
@@ -1765,7 +1764,6 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
             .cref = try p.reg(x.cref),
             .sym = try p.symbolIndex(x.name),
             .child = try p.childIndex(x.func),
-            .arity = x.arity,
         }),
         .defclass => |x| @bitCast(DefClass{
             .op = .defclass,
@@ -2008,6 +2006,7 @@ pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, reg
         compiled.catches,
         call_infos_ref.get(),
         origins.regions(),
+        func.arity,
         rt.cISeq,
     );
 }
@@ -2107,7 +2106,6 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
                 func.children[x.child]
             else
                 return error.ChildIndexOutOfRange,
-            .arity = x.arity,
         } },
         .defsmethod => |x| .{ .defsmethod = .{
             .recv = x.recv,
@@ -2117,7 +2115,6 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
                 func.children[x.child]
             else
                 return error.ChildIndexOutOfRange,
-            .arity = x.arity,
         } },
         .defclass => |x| .{ .defclass = .{
             .cbase = x.cbase,
@@ -2411,6 +2408,7 @@ fn handEncode(
         catches,
         ci.get(),
         .{},
+        .{},
         rt.cISeq,
     );
 }
@@ -2605,7 +2603,7 @@ test "defmethod encodes a child index and a pooled name" {
 
     // The second child, so a hardcoded 0 fails.
     const word = try encodeInsn(&pools, .{
-        .defmethod = .{ .cref = 5, .name = "bar", .func = cfg.children[1], .arity = 2 },
+        .defmethod = .{ .cref = 5, .name = "bar", .func = cfg.children[1] },
     });
     const def = (try decode(word)).defmethod;
     try testing.expectEqual(1, def.child);
@@ -2613,12 +2611,11 @@ test "defmethod encodes a child index and a pooled name" {
     // The two operands sharing the word with `sym` and `child`: a layout that
     // overlapped them would still read the child index back correctly.
     try testing.expectEqual(5, def.cref);
-    try testing.expectEqual(2, def.arity);
 
     // A function that is not a child of this one cannot be named by an index into a
     // list it is absent from, and silently encoding 0 would call the wrong method.
     try testing.expectError(error.ChildNotFound, encodeInsn(&pools, .{
-        .defmethod = .{ .cref = 0, .name = "nope", .func = cfg, .arity = 0 },
+        .defmethod = .{ .cref = 0, .name = "nope", .func = cfg },
     }));
 }
 
@@ -4143,7 +4140,7 @@ test "a raise crosses frames to the nearest enclosing handler" {
         &.{},
         &.{.{ .name = "raise", .argc = 1 }},
     ));
-    try vm.rt.defineISeqMethod(vm.rt.top_cref, try vm.rt.intern("inner"), inner.get(), 0);
+    try vm.rt.defineISeqMethod(vm.rt.top_cref, try vm.rt.intern("inner"), inner.get());
 
     const mid_words = forwardingBody(0);
     const mid = scope.holdRef(try handEncode(
@@ -4155,7 +4152,7 @@ test "a raise crosses frames to the nearest enclosing handler" {
         &.{},
         &.{.{ .name = "inner", .argc = 1 }},
     ));
-    try vm.rt.defineISeqMethod(vm.rt.top_cref, try vm.rt.intern("mid"), mid.get(), 0);
+    try vm.rt.defineISeqMethod(vm.rt.top_cref, try vm.rt.intern("mid"), mid.get());
 
     const top_words = protectedBody(0, 1);
     const rows = [_]CatchEntry{.{ .start_pc = 1, .end_pc = 2, .handler_pc = 4 }};

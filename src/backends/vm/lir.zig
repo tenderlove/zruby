@@ -107,8 +107,8 @@ pub const LirInsn = union(enum) {
     islayout: struct { dst: Reg, src: Reg, layout: object.Layout },
     guardlayout: struct { dst: Reg, src: Reg, layout: object.Layout },
     fixaddi: struct { dst: Reg, src: Reg, imm: i16 },
-    defmethod: struct { cref: Reg, name: []const u8, func: *Function, arity: i8 },
-    defsmethod: struct { recv: Reg, cref: Reg, name: []const u8, func: *Function, arity: i8 },
+    defmethod: struct { cref: Reg, name: []const u8, func: *Function },
+    defsmethod: struct { recv: Reg, cref: Reg, name: []const u8, func: *Function },
     defmodule: struct { cbase: Reg, cref: Reg, name: []const u8, func: *Function },
     defclass: struct { cbase: Reg, cref: Reg, super: Reg, name: []const u8, func: *Function },
     defsclass: struct { recv: Reg, cref: Reg, func: *Function },
@@ -798,14 +798,12 @@ const LirAssembler = struct {
                 .cref = try site.read(x.cref),
                 .name = x.name,
                 .func = x.func,
-                .arity = x.arity,
             } }),
             .definesmethod => |x| try self.append(mem, insn, .{ .defsmethod = .{
                 .recv = try site.read(x.recv),
                 .cref = try site.read(x.cref),
                 .name = x.name,
                 .func = x.func,
-                .arity = x.arity,
             } }),
             .define_class => |x| try self.emitDefineClass(mem, &site, insn, x),
             .define_sclass => |x| try self.emitDefineSingletonClass(mem, &site, insn, x),
@@ -2348,13 +2346,13 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
         },
         .defmethod => |x| {
             try writeReg(x.cref, w);
-            try w.print(", %{s}, arity={d}", .{ x.name, x.arity });
+            try w.print(", %{s}", .{ x.name });
         },
         .defsmethod => |x| {
             try writeReg(x.recv, w);
             try w.print(", ", .{});
             try writeReg(x.cref, w);
-            try w.print(", %{s}, arity={d}", .{ x.name, x.arity });
+            try w.print(", %{s}", .{ x.name });
         },
         .defclass => |x| {
             try writeReg(x.cbase, w);
