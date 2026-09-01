@@ -181,6 +181,7 @@ fn storeTarget(insn: *Insn) ?StoreTarget {
         .phi,
         .tst,
         .islayout,
+        .guardlayout,
         .alias,
         => null,
     };

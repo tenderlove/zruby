@@ -406,6 +406,13 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
+            .guardlayout => {
+                const x: GuardLayout = @bitCast(v.words[pc]);
+                std.debug.assert(regs[x.src].isLayout(x.layout));
+                regs[x.dst] = regs[x.src];
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
             .fixaddi => {
                 const x: FixnumAddImm = @bitCast(v.words[pc]);
                 const src = regs[x.src];
@@ -635,7 +642,23 @@ pub const VM = struct {
                     continue :vm v.opAt(pc);
                 };
                 const def = target.cast(RMethod).body();
-                const given = info.argc - 1;
+
+                var given = info.argc - 1;
+                if (info.flags.has_splat) {
+                    // The last argument register holds a coerced Array (see the
+                    // compiler's `coerceToArray`). Splice its elements into the
+                    // following argument registers so the callee sees one flat
+                    // argument list. First cut: it must fit the register window —
+                    // stack spill for an overflowing splat is not built yet.
+                    const splat_slot: usize = info.argc - 1;
+                    const arr = regs[splat_slot].cast(RArray);
+                    const n = arr.len();
+                    std.debug.assert(splat_slot + n <= lir.max_args);
+                    // `arr` is a heap pointer held in a local, so overwriting the
+                    // register it came from as we go is safe.
+                    for (0..n) |i| regs[splat_slot + i] = arr.get(@intCast(i)) catch unreachable;
+                    given = @intCast(splat_slot - 1 + n);
+                }
                 if (def.arity >= 0) {
                     if (@as(usize, @intCast(def.arity)) != given) {
                         const err = self.rt.raiseArity(given, def.arity);
@@ -659,7 +682,7 @@ pub const VM = struct {
                         // `self.fp`, which `leave` does not otherwise keep current.
                         self.fp = fp;
                         const func: NativeFn = @ptrFromInt(def.func());
-                        const result = func(self.rt, regs[0], regs[1..info.argc]) catch |err| {
+                        const result = func(self.rt, regs[0], regs[1 .. given + 1]) catch |err| {
                             try self.intoHandler(err, cursor, entry_sp);
                             continue :vm v.opAt(pc);
                         };
@@ -1344,6 +1367,7 @@ const op_count = @typeInfo(Op).@"enum".field_names.len;
 
 pub const Mov = packed struct(u64) { op: Op, dst: u8, src: u8, _pad: u40 = 0 };
 pub const IsLayout = packed struct(u64) { op: Op, dst: u8, src: u8, layout: object.Layout, _pad: u32 = 0 };
+pub const GuardLayout = packed struct(u64) { op: Op, dst: u8, src: u8, layout: object.Layout, _pad: u32 = 0 };
 pub const FixnumAddImm = packed struct(u64) { op: Op, dst: u8, src: u8, imm: i16, _pad: u24 = 0 };
 /// Same bits as `Mov`, deliberately a different type: a push names two stack
 /// operands rather than a destination and a source, and a use site that reads
@@ -1425,6 +1449,7 @@ pub const Encoded = union(Op) {
     ldrcbase: CbaseGet,
     tst: Mov,
     islayout: IsLayout,
+    guardlayout: GuardLayout,
     fixaddi: FixnumAddImm,
     defmethod: Def,
     defsmethod: DefS,
@@ -1490,6 +1515,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .ldrcbase => .{ .ldrcbase = @bitCast(word) },
         .tst => .{ .tst = @bitCast(word) },
         .islayout => .{ .islayout = @bitCast(word) },
+        .guardlayout => .{ .guardlayout = @bitCast(word) },
         .fixaddi => .{ .fixaddi = @bitCast(word) },
         .defmethod => .{ .defmethod = @bitCast(word) },
         .defsmethod => .{ .defsmethod = @bitCast(word) },
@@ -1606,11 +1632,11 @@ const Pools = struct {
     /// Intern the call's name, pack its static metadata into one `CallInfo`, and return
     /// its index — deduped by content, since two call sites that agree on name, argc, and
     /// flags can share one entry (and, later, one call cache).
-    fn callInfoIndex(self: *Pools, name: []const u8, argc: u8, has_block: bool, self_call: bool, is_super: bool) !u16 {
+    fn callInfoIndex(self: *Pools, name: []const u8, argc: u8, has_block: bool, self_call: bool, is_super: bool, has_splat: bool) !u16 {
         const info: CallInfo = .{
             .name = try self.rt.intern(name),
             .argc = argc,
-            .flags = .{ .has_block = has_block, .self_call = self_call, .is_super = is_super },
+            .flags = .{ .has_block = has_block, .self_call = self_call, .is_super = is_super, .has_splat = has_splat },
         };
         for (self.call_infos.items, 0..) |ci, i| {
             if (@as(u56, @bitCast(ci)) == @as(u56, @bitCast(info))) return @intCast(i);
@@ -1652,6 +1678,7 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
         .mov => |x| @bitCast(Mov{ .op = .mov, .dst = try p.reg(x.dst), .src = try p.reg(x.src) }),
         .tst => |x| @bitCast(Mov{ .op = .tst, .dst = try p.reg(x.dst), .src = try p.reg(x.src) }),
         .islayout => |x| @bitCast(IsLayout{ .op = .islayout, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .layout = x.layout }),
+        .guardlayout => |x| @bitCast(GuardLayout{ .op = .guardlayout, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .layout = x.layout }),
         .fixaddi => |x| @bitCast(FixnumAddImm{
             .op = .fixaddi,
             .dst = try p.reg(x.dst),
@@ -1786,7 +1813,7 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
         }),
         .call => |x| @bitCast(Call{
             .op = .call,
-            .ci = try p.callInfoIndex(x.name, x.argc, x.has_block, x.self_call, x.super),
+            .ci = try p.callInfoIndex(x.name, x.argc, x.has_block, x.self_call, x.super, x.has_splat),
         }),
         .ldrlayout => |x| @bitCast(ParamLayout{ .op = .ldrlayout, .dst = try p.reg(x.dst) }),
         .gather_rest => |x| @bitCast(GatherRest{
@@ -2070,6 +2097,7 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
         } },
         .tst => |x| .{ .tst = .{ .dst = x.dst, .src = x.src } },
         .islayout => |x| .{ .islayout = .{ .dst = x.dst, .src = x.src, .layout = x.layout } },
+        .guardlayout => |x| .{ .guardlayout = .{ .dst = x.dst, .src = x.src, .layout = x.layout } },
         .fixaddi => |x| .{ .fixaddi = .{ .dst = x.dst, .src = x.src, .imm = x.imm } },
         .ldrcbase => |x| .{ .ldrcbase = .{ .dst = x.dst, .cref = x.cref } },
         .defmethod => |x| .{ .defmethod = .{
@@ -2552,13 +2580,13 @@ test "the widest layout occupies the bits it claims to" {
     // `Op` is derived from `LirInsn`'s field order, so inserting an opcode above
     // `brif` shifts this literal — expected maintenance, not a regression.
     //
-    //   falsy 22 ─┐    truthy 11 ─┐   cond 3 ─┐  ┌─ op .brif = 32
-    const want: u64 = 0x0000_0016_000b_0320;
+    //   falsy 22 ─┐    truthy 11 ─┐   cond 3 ─┐  ┌─ op .brif = 33
+    const want: u64 = 0x0000_0016_000b_0321;
     const word = try encodeInsn(&pools, .{
         .brif = .{ .cond = 3, .truthy = 11, .falsy = 22 },
     });
     try testing.expectEqual(want, word);
-    try testing.expectEqual(32, @backingInt(Op.brif));
+    try testing.expectEqual(33, @backingInt(Op.brif));
 }
 
 test "defmethod encodes a child index and a pooled name" {

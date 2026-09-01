@@ -124,6 +124,11 @@ fn transfer(insn: *Insn, types: []const TypeSet) TypeSet {
             return set;
         },
 
+        .guardlayout => |x| {
+            const atom = atomForLayout(x.layout) orelse return types[x.in.resolve().id];
+            return .initOne(atom);
+        },
+
         // `loadblock` reads the frame's block slot, which is nil when the caller
         // passed no block. `param_layout` is not a Ruby value at all — it is a
         // packed CallInfo, and nothing asks it for a type.

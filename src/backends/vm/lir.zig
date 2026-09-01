@@ -105,6 +105,7 @@ pub const LirInsn = union(enum) {
     ldrcbase: struct { dst: Reg, cref: Reg },
     tst: struct { dst: Reg, src: Reg },
     islayout: struct { dst: Reg, src: Reg, layout: object.Layout },
+    guardlayout: struct { dst: Reg, src: Reg, layout: object.Layout },
     fixaddi: struct { dst: Reg, src: Reg, imm: i16 },
     defmethod: struct { cref: Reg, name: []const u8, func: *Function, arity: i8 },
     defsmethod: struct { recv: Reg, cref: Reg, name: []const u8, func: *Function, arity: i8 },
@@ -122,7 +123,7 @@ pub const LirInsn = union(enum) {
     /// here names a register. `argc` counts the receiver. When `has_block`, the
     /// block value was staged in `blk_transfer` by the same copies; the callee's
     /// frame push moves it into the frame's block slot.
-    call: struct { name: []const u8, argc: u8, has_block: bool = false, self_call: bool = true, super: bool = false },
+    call: struct { name: []const u8, argc: u8, has_block: bool = false, self_call: bool = true, super: bool = false, has_splat: bool = false },
 
     push2: struct { a: Reg, b: Reg },
     pop2: struct { a: Reg, b: Reg },
@@ -420,6 +421,10 @@ const Op = struct {
             },
             .islayout => |l| {
                 op.addRead(l.src, node.data.islayout.in);
+                op.setWrite(l.dst, node);
+            },
+            .guardlayout => |l| {
+                op.addRead(l.src, node.data.guardlayout.in);
                 op.setWrite(l.dst, node);
             },
             .fixaddi => |l| {
@@ -775,6 +780,11 @@ const LirAssembler = struct {
                 .src = try site.read(x.in),
             } }),
             .islayout => |x| try self.append(mem, insn, .{ .islayout = .{
+                .dst = site.write(insn),
+                .src = try site.read(x.in),
+                .layout = x.layout,
+            } }),
+            .guardlayout => |x| try self.append(mem, insn, .{ .guardlayout = .{
                 .dst = site.write(insn),
                 .src = try site.read(x.in),
                 .layout = x.layout,
@@ -1151,6 +1161,7 @@ const LirAssembler = struct {
             .has_block = call.block != null,
             .self_call = call.self_call,
             .super = call.super,
+            .has_splat = call.has_splat,
         } });
 
         // Caller-cleanup: drop the overflow arguments now that the call has returned
@@ -2318,6 +2329,12 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try writeReg(x.src, w);
         },
         .islayout => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", ", .{});
+            try writeReg(x.src, w);
+            try w.print(", {s}", .{@tagName(x.layout)});
+        },
+        .guardlayout => |x| {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
             try writeReg(x.src, w);

@@ -661,6 +661,10 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .tst = .{ .in = in } });
     }
 
+    pub fn pushGuardLayout(self: *Scope, in: *Insn, layout: Layout) !*Insn {
+        return try self.pushInsn(.{ .guardlayout = .{ .in = in, .layout = layout } });
+    }
+
     pub fn pushIsLayout(self: *Scope, in: *Insn, layout: Layout) !*Insn {
         return try self.pushInsn(.{ .islayout = .{ .in = in, .layout = layout } });
     }

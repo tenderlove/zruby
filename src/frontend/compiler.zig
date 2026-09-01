@@ -620,13 +620,27 @@ pub const Compiler = struct {
             true;
 
         var params: std.ArrayList(*Insn) = .empty;
+        var has_splat = false;
 
         if (node.*.arguments) |argnode| {
             const arg_size = argnode.*.arguments.size;
             const args = argnode.*.arguments.nodes[0..arg_size];
 
-            for (args) |arg| {
-                try params.append(cc.allocator, (try cc.compileNode(scope, arg)));
+            for (args, 0..) |arg, i| {
+                if (c.PM_NODE_TYPE(arg) == c.PM_SPLAT_NODE) {
+                    // First cut: a single splat that is the last argument. The
+                    // callee-side unpack assumes the splat Array occupies the
+                    // final argument register.
+                    if (has_splat or i != args.len - 1) return error.NotImplementedError;
+                    const splat: *const c.pm_splat_node_t = @ptrCast(arg);
+                    // Bare `*` forwarding has no expression.
+                    const expr = splat.*.expression orelse return error.NotImplementedError;
+                    const val = try cc.compileNode(scope, expr);
+                    try params.append(cc.allocator, try cc.coerceToArray(scope, val));
+                    has_splat = true;
+                } else {
+                    try params.append(cc.allocator, (try cc.compileNode(scope, arg)));
+                }
             }
         }
 
@@ -657,7 +671,37 @@ pub const Compiler = struct {
         } else try scope.pushCall(recv_op, name, params);
 
         call.data.call.self_call = is_self_call;
+        call.data.call.has_splat = has_splat;
         return call;
+    }
+
+    fn coerceToArray(cc: *Compiler, scope: *Scope, value: *Insn) !*Insn {
+        const already = try scope.newBlock();
+        const coerce = try scope.newBlock();
+        const merge = try scope.newBlock();
+        try scope.pushCond(try scope.pushIsLayout(value, .array), already, coerce);
+        try scope.sealBlock(already);
+        try scope.sealBlock(coerce);
+
+        // Already an Array: `value` flows straight through.
+        scope.setCurrentBlock(already);
+        try scope.pushJump(merge);
+
+        scope.setCurrentBlock(coerce);
+        const fcore = try scope.pushLoadFrozenCore();
+        var call_params: std.ArrayList(*Insn) = .empty;
+        try call_params.append(cc.allocator, value);
+        const coerced = try scope.pushCall(fcore, "coerce_to_a", call_params);
+        try scope.pushJump(merge);
+
+        try scope.sealBlock(merge);
+        scope.setCurrentBlock(merge);
+        // Phi operands follow predecessor order: `already` (value), then `coerce`.
+        var arr_params: std.ArrayList(*Insn) = .empty;
+        try arr_params.appendSlice(cc.allocator, &.{ value, coerced });
+        // Both arms yield an Array, but the lattice only sees the phi as `top`
+        // (the coerce arm is an opaque call). Assert the result back to Array.
+        return try scope.pushGuardLayout(try scope.pushPhi(arr_params), .array);
     }
 
     /// Store each defined local into this frame's env area ahead of a
@@ -1642,7 +1686,7 @@ pub const Compiler = struct {
         // Phi operands follow predecessor order: `already` (value), then `coerce`.
         var arr_params: std.ArrayList(*Insn) = .empty;
         try arr_params.appendSlice(cc.allocator, &.{ value, coerced });
-        const arr = try scope.pushPhi(arr_params);
+        const arr = try scope.pushGuardLayout(try scope.pushPhi(arr_params), .array);
 
         for (lefts, 0..) |target, i| {
             const vi = try scope.pushAref(arr, try scope.pushLoadi(i));
