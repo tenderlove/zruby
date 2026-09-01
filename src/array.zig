@@ -40,6 +40,16 @@ pub const RArray = struct {
         return recv;
     }
 
+    /// `Array#pop`: remove and return the last element, or nil when empty.
+    fn arrayPop(rt: *Runtime, recv: Value) Error!Value {
+        if (recv.isFrozen()) return rt.raiseFrozen(recv);
+        const buf = recv.cast(Self).buffer();
+        if (buf.len == 0) return Value.qnil;
+        const last = buf.get(buf.len - 1);
+        buf.len -= 1;
+        return last;
+    }
+
     /// `Array#[]=`
     fn arraySet(rt: *Runtime, recv: Value, index: Value, v: Value) Error!Value {
         if (recv.isFrozen()) return rt.raiseFrozen(recv);
@@ -96,6 +106,7 @@ pub const RArray = struct {
         try rt.defineMethod(rt.cArray, "[]", arrayGet);
         try rt.defineMethod(rt.cArray, "[]=", arraySet);
         try rt.defineMethod(rt.cArray, "<<", arrayPush);
+        try rt.defineMethod(rt.cArray, "pop", arrayPop);
         try rt.defineMethod(rt.cArray, "delete", arrayDelete);
         try rt.defineMethod(rt.cArray, "include?", arrayIncludes);
     }
