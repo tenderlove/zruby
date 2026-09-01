@@ -178,7 +178,7 @@ pub const Compiler = struct {
             c.PM_YIELD_NODE => try cc.compileYieldNode(scope, @ptrCast(node)),
             else => {
                 std.debug.print("unknown type {s}\n", .{c.pm_node_type_to_str(node.*.type)});
-                return error.NotImplementedError;
+                return try cc.notImplemented(node);
             },
         };
         // std.debug.print("<-- compiling type {s}\n", .{c.pm_node_type_to_str(node.*.type)});
@@ -1535,16 +1535,38 @@ pub const Compiler = struct {
         return try scope.pushDefineModule(cbase, module_name, cref, body_cfg);
     }
 
-    fn assignTarget(cc: *Compiler, scope: *Scope, target: *const c.pm_node_t, value: *Insn) !void {
+    fn notImplemented(self: *Compiler, node: *const c.pm_node_t) !*Insn {
+        const src = self.origins.sources.file(self.file);
+        const lc = src.lineColumn(@intCast(node.location.start - self.parser.start));
+
+        std.debug.print("{s}:{d}:{d}: unimplemented node {s}\n", .{
+            src.path,
+            lc.line,
+            lc.column,
+            c.pm_node_type_to_str(node.*.type),
+            //src.lineColumn();
+        });
+        return error.NotImplementedError;
+    }
+
+    fn assignTarget(self: *Compiler, scope: *Scope, target: *const c.pm_node_t, value: *Insn) !void {
         switch (c.PM_NODE_TYPE(target)) {
             c.PM_LOCAL_VARIABLE_TARGET_NODE => {
                 const t: *const c.pm_local_variable_target_node_t = @ptrCast(target);
                 if (t.*.depth != 0) return error.NotImplementedError;
-                const name = cc.stringFromId(t.*.name);
+                const name = self.stringFromId(t.*.name);
                 try scope.writeVariable(name, scope.currentBlock(), value);
-                try cc.writeThrough(scope, name, value);
+                try self.writeThrough(scope, name, value);
             },
-            else => return error.NotImplementedError,
+            c.PM_INSTANCE_VARIABLE_TARGET_NODE => {
+                const t: *const c.pm_instance_variable_target_node_t = @ptrCast(target);
+                const name = self.stringFromId(t.*.name);
+                const obj = try scope.readVariable("self", scope.currentBlock());
+                _ = try scope.pushInstanceVariableWrite(obj, name, value);
+            },
+            else => {
+                _ = try self.notImplemented(target);
+            }
         }
     }
 
@@ -1666,8 +1688,8 @@ pub const Compiler = struct {
         @panic("FIXME");
     }
 
-    fn compileSourceFileNode(cc: *Compiler, scope: *Scope) !*Insn {
-        const path = cc.origins.sources.file(cc.file).path;
+    fn compileSourceFileNode(self: *Compiler, scope: *Scope) !*Insn {
+        const path = self.origins.sources.file(self.file).path;
         return try scope.pushLoadString(path);
     }
 
