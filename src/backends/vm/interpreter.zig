@@ -27,6 +27,14 @@
 //!                     | survivor 1                          |  |  saved by push2 before
 //!                 ... | ...                                 |  |  a call, popped after;
 //!                     |                                     |  /  also the GC root set.
+//!                     +- - - - - - - - - - - - - - - - - - -+
+//!                     | overflow arg   (callee back = 2..)  |  \  a call's args past the
+//!                 ... | ...                                 |  |  register window, pushed
+//!                     | overflow arg   (callee back = 2)    |  |  below the callee's fp with
+//!                     | overflow count (callee back = 1)    |  |  the count on top. The
+//!                     |                                     |  |  callee reads them via
+//!                     |                                     |  /  ldrarg, drops them (and
+//!                     |                                     |     the count) via dropargs.
 //!             sp ---> +-------------------------------------+
 //!                     | (a callee's fp lands here)          |
 //!                     +-------------------------------------+
@@ -131,6 +139,9 @@ pub const VM = struct {
     reentry_depth: usize = 0,
     // call_info staging area for when we do Zig -> Ruby calls
     pending_call_info: Value = Value.absent,
+    // The rest Array a splat call built for a `*rest` callee (array-consuming path);
+    // its `gather_rest` prologue takes it instead of gathering off the stack.
+    pending_rest: Value = Value.absent,
 
     pub fn init(mem: std.mem.Allocator) !*VM {
         const vm = try mem.create(VM);
@@ -183,6 +194,8 @@ pub const VM = struct {
         for (self.stack[0..self.sp]) |*slot| {
             if (slot.isHeapObject()) visit(ctx, slot);
         }
+        // Live between a splat call's setup and the callee's `gather_rest`.
+        if (self.pending_rest.isHeapObject()) visit(ctx, &self.pending_rest);
         self.rt.forEachRoot(ctx, visit);
     }
 
@@ -644,20 +657,101 @@ pub const VM = struct {
                 const def = target.cast(RMethod).body();
 
                 var given = info.argc - 1;
+                // Caller has a splat: `foo(*args)`
                 if (info.flags.has_splat) {
-                    // The last argument register holds a coerced Array (see the
-                    // compiler's `coerceToArray`). Splice its elements into the
-                    // following argument registers so the callee sees one flat
-                    // argument list. First cut: it must fit the register window —
-                    // stack spill for an overflowing splat is not built yet.
+                    // def foo(a, b, *c, d)
+                    //            |   ^  <- splat_slot
+                    //            argc?
                     const splat_slot: usize = info.argc - 1;
-                    const arr = regs[splat_slot].cast(RArray);
-                    const n = arr.len();
-                    std.debug.assert(splat_slot + n <= lir.max_args);
-                    // `arr` is a heap pointer held in a local, so overwriting the
-                    // register it came from as we go is safe.
-                    for (0..n) |i| regs[splat_slot + i] = arr.get(@intCast(i)) catch unreachable;
-                    given = @intCast(splat_slot - 1 + n);
+                    const a = def.arity();
+
+                    // Callee has a rest: def foo(bar, *baz)
+                    if (def.kind == .iseq and a.has_rest) {
+                        // Array-consuming rest path: a `*rest` callee reads the tail as
+                        // an Array, so rather than splatting the whole Array onto the
+                        // stack and regathering it, build the rest (plus posts) Array
+                        // directly and fill only the `required` lead slots. Never spills
+                        // the (maybe huge) splat to the stack. The callee's prologue pops
+                        // the trailing `post` args off the Array it gets back.
+                        const lead: usize = a.required;
+                        const post: usize = a.post;
+                        if (lead >= lir.max_args) {
+                            self.sp = sp;
+                            const err = self.rt.raisef(self.rt.eNotImplementedError, "more than {d} required parameters before a splat is not supported yet", .{lir.max_args - 1});
+                            try self.intoHandler(err, cursor, entry_sp);
+                            continue :vm v.opAt(pc);
+                        }
+                        // def foo(bar, *baz)
+                        //         ^
+                        const prefix = splat_slot - 1; // positional args before the splat
+                        self.sp = sp;
+                        const scope = self.rt.heap.scope();
+                        defer scope.release();
+                        const held = scope.hold(RArray, regs[splat_slot]);
+                        const total = prefix + held.ptr().len();
+                        if (total < lead + post) {
+                            const err = self.rt.raiseArityAtLeast(total, lead + post);
+                            try self.intoHandler(err, cursor, entry_sp);
+                            continue :vm v.opAt(pc);
+                        }
+                        // The rest is every argument from `lead` on: the leftover
+                        // positional prefix (params lead+1..prefix), then the splat tail.
+                        const rest = scope.holdRef(try RArray.init(&self.rt.heap, total - lead, self.rt.cArray));
+                        var i = lead + 1;
+                        while (i <= prefix) : (i += 1) try rest.get().cast(RArray).push(&self.rt.heap, regs[lir.arg(@intCast(i))]);
+                        const splat_start: usize = if (lead > prefix) lead - prefix else 0;
+                        var j = splat_start;
+                        while (j < held.ptr().len()) : (j += 1) try rest.get().cast(RArray).push(&self.rt.heap, held.ptr().get(@intCast(j)) catch unreachable);
+                        // Fill the positional lead slots the splat provides (lead > prefix).
+                        // Clobbers the splat Array's register, but `held` keeps it alive.
+                        var k = prefix;
+                        while (k < lead) : (k += 1) regs[lir.arg(@intCast(k + 1))] = held.ptr().get(@intCast(k - prefix)) catch unreachable;
+
+                        self.pending_rest = rest.get();
+                        self.pending_call_info = (CallInfo{ .name = info.name, .argc = @intCast(lead + 1), .flags = info.flags }).toValue();
+                        // The generic arity check below wants the real total (≥ min).
+                        given = @intCast(total);
+                        // Nothing spilled, but the caller still emits a dynamic
+                        // `dropargs`; give it a zero-count slot to drop.
+                        if (sp + 1 > self.stack.len) {
+                            try self.intoHandler(self.overflow(), cursor, entry_sp);
+                            continue :vm v.opAt(pc);
+                        }
+                        self.stack[sp] = Value.fromInt(0);
+                        sp += 1;
+                        v.reload();
+                    } else {
+                        // Full expansion (fixed callee, or a variadic native): splice the
+                        // Array into the arg registers; any beyond the window spill to the
+                        // stack below the callee's fp, in argument order with the count on
+                        // top — the same layout a static overflow uses, read via the same
+                        // `ldrarg` and dropped by the caller's dynamic `dropargs`. The
+                        // count is a fixnum, so the conservative GC scan skips it.
+                        const arr = regs[splat_slot].cast(RArray);
+                        const n = arr.len();
+                        const window = @min(n, lir.max_args - splat_slot);
+                        for (0..window) |ix| regs[splat_slot + ix] = arr.get(@intCast(ix)) catch unreachable;
+
+                        const over = n - window;
+                        if (sp + over + 1 > self.stack.len) {
+                            self.sp = sp;
+                            try self.intoHandler(self.overflow(), cursor, entry_sp);
+                            continue :vm v.opAt(pc);
+                        }
+                        for (window..n) |ix| {
+                            self.stack[sp] = arr.get(@intCast(ix)) catch unreachable;
+                            sp += 1;
+                        }
+                        self.stack[sp] = Value.fromInt(@intCast(over));
+                        sp += 1;
+
+                        given = @intCast(splat_slot - 1 + n);
+                        self.pending_call_info = (CallInfo{
+                            .name = info.name,
+                            .argc = @intCast(given + 1),
+                            .flags = info.flags,
+                        }).toValue();
+                    }
                 }
 
                 const arity = def.arity().dispatchArity();
@@ -1112,6 +1206,19 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
+            .pushcount => {
+                const x: PushCount = @bitCast(v.words[pc]);
+                if (sp + 1 > self.stack.len) {
+                    self.sp = sp;
+                    try self.intoHandler(self.overflow(), cursor, entry_sp);
+                    continue :vm v.opAt(pc);
+                }
+                // A fixnum on top of the overflow args; `dropargs` reads it back.
+                self.stack[sp] = Value.fromInt(x.count);
+                sp += 1;
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
             // Read an incoming argument the caller spilled just below this frame's `fp`.
             .ldrarg => {
                 const x: LoadIncoming = @bitCast(v.words[pc]);
@@ -1128,7 +1235,14 @@ pub const VM = struct {
                     const caller_fp: usize = @intCast(self.stack[fp + frame_prev_fp].toInt());
                     const caller_iseq = method_mod.codeIseq(self.stack[caller_fp + frame_method]).cast(RISeq);
                     const call: Call = @bitCast(caller_iseq.insns()[ret_pc - 1]);
-                    regs[x.dst] = caller_iseq.callInfoSlice()[call.ci];
+                    const static_ci = caller_iseq.callInfoSlice()[call.ci];
+                    // A splat call's real argument count is only known once the VM
+                    // unpacks the array, which it stashed in `pending_call_info`. The
+                    // static call-site `argc` counts the splat Array as one argument.
+                    regs[x.dst] = if (CallInfo.fromValue(static_ci).flags.has_splat)
+                        self.pending_call_info
+                    else
+                        static_ci;
                 }
                 pc += 1;
                 continue :vm v.opAt(pc);
@@ -1141,6 +1255,14 @@ pub const VM = struct {
             .gather_rest => {
                 const x: GatherRest = @bitCast(v.words[pc]);
                 const info = CallInfo.fromValue(regs[x.layout]);
+                // A splat call already built the rest Array (array-consuming path);
+                // the positional lead was filled into registers, so just take it.
+                if (info.flags.has_splat) {
+                    regs[x.dst] = self.pending_rest;
+                    self.pending_rest = Value.absent;
+                    pc += 1;
+                    continue :vm v.opAt(pc);
+                }
                 const argc: usize = info.argc;
                 self.sp = sp;
 
@@ -1153,7 +1275,8 @@ pub const VM = struct {
                     const val = if (i < lir.max_args)
                         regs[lir.arg(@intCast(i))]
                     else
-                        self.stack[fp - (argc - i)];
+                        // `+ 1` skips the overflow count slot sitting at `fp - 1`.
+                        self.stack[fp - (argc - i + 1)];
                     try arr.get().cast(RArray).push(&self.rt.heap, val);
                 }
                 regs[x.dst] = arr.get();
@@ -1162,8 +1285,11 @@ pub const VM = struct {
                 continue :vm v.opAt(pc);
             },
             .dropargs => {
-                const x: DropArgs = @bitCast(v.words[pc]);
-                sp -= x.count;
+                // The call pushed its overflow args with the count on top (a
+                // fixnum). Drop the count slot and the args it counts. Reading
+                // the count back is what lets a splat's runtime arg count work.
+                const count: usize = @intCast(self.stack[sp - 1].toInt());
+                sp -= count + 1;
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
@@ -1432,6 +1558,7 @@ pub const GetIvar = packed struct(u64) { op: Op, dst: u8, recv: u8, sym: u16, _p
 /// No symbol-pool entry — the index is the resolution.
 pub const InvokeBuiltin = packed struct(u64) { op: Op, argc: u8, index: u16, _pad: u32 = 0 };
 pub const PushArg = packed struct(u64) { op: Op, src: u8, _pad: u48 = 0 };
+pub const PushCount = packed struct(u64) { op: Op, _pad0: u8 = 0, count: u16, _pad: u32 = 0 };
 pub const LoadIncoming = packed struct(u64) { op: Op, dst: u8, back: u16, _pad: u32 = 0 };
 pub const DropArgs = packed struct(u64) { op: Op, _pad0: u8 = 0, count: u16, _pad: u32 = 0 };
 pub const Alias = packed struct(u64) { op: Op, cref: u8, new_name: u8, old_name: u8, _pad: u32 = 0 };
@@ -1489,6 +1616,7 @@ pub const Encoded = union(Op) {
     strglobal: SetGlobal,
     ldrglobal: GetGlobal,
     pusharg: PushArg,
+    pushcount: PushCount,
     ldrarg: LoadIncoming,
     dropargs: DropArgs,
     ldrlayout: ParamLayout,
@@ -1555,6 +1683,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .strglobal => .{ .strglobal = @bitCast(word) },
         .ldrglobal => .{ .ldrglobal = @bitCast(word) },
         .pusharg => .{ .pusharg = @bitCast(word) },
+        .pushcount => .{ .pushcount = @bitCast(word) },
         .ldrarg => .{ .ldrarg = @bitCast(word) },
         .dropargs => .{ .dropargs = @bitCast(word) },
         .ldrlayout => .{ .ldrlayout = @bitCast(word) },
@@ -1909,6 +2038,7 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
             .index = x.index,
         }),
         .pusharg => |x| @bitCast(PushArg{ .op = .pusharg, .src = try p.reg(x.src) }),
+        .pushcount => |x| @bitCast(PushCount{ .op = .pushcount, .count = x.count }),
         .ldrarg => |x| @bitCast(LoadIncoming{
             .op = .ldrarg,
             .dst = try p.reg(x.dst),
@@ -2201,6 +2331,7 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
         .ldrglobal => |x| .{ .ldrglobal = .{ .dst = x.dst, .name = try symbolAt(rt, iseq, x.sym) } },
         .strglobal => |x| .{ .strglobal = .{ .name = try symbolAt(rt, iseq, x.sym), .src = x.src } },
         .pusharg => |x| .{ .pusharg = .{ .src = x.src } },
+        .pushcount => |x| .{ .pushcount = .{ .count = x.count } },
         .ldrarg => |x| .{ .ldrarg = .{ .dst = x.dst, .back = x.back } },
         .dropargs => |x| .{ .dropargs = .{ .count = x.count } },
         .ldrlayout => |x| .{ .ldrlayout = .{ .dst = x.dst } },
@@ -5157,6 +5288,99 @@ test "a *rest parameter gathers the trailing arguments into an Array" {
         // back off the stack, so the count still comes out right.
         .{ .src = "def f(*r); r.length; end; f(1,2,3,4,5,6,7,8,9,10,11,12)", .want = 12 },
         .{ .src = "def f(a, *r); r[8]; end; f(0,1,2,3,4,5,6,7,8,9,10)", .want = 9 },
+    };
+    for (cases) |c| {
+        const vm = try VM.init(mem);
+        defer vm.deinit(mem);
+        const result = try evalInVM(vm, mem, c.src);
+        try testing.expectEqual(Value.fromInt(c.want), result);
+    }
+}
+
+test "a splat call into a wide fixed method spills to the stack with a dynamic dropargs" {
+    const mem = testing.allocator;
+    const cases = [_]struct { src: []const u8, want: i64 }{
+        // Splat into a fixed method whose arity exceeds the register window: the VM
+        // expands the Array into the arg registers, spills the rest to the stack with
+        // a runtime count, and the caller's dynamic `dropargs` reads that count back.
+        .{ .src = "def w(a,b,c,d,e,f,g,h,i); a + i; end; w(*[1,2,3,4,5,6,7,8,9])", .want = 10 },
+        .{ .src = "def w(a,b,c,d,e,f,g,h,i,j); a + j; end; w(1, *[2,3,4,5,6,7,8,9,10])", .want = 11 },
+        // The stack args land in the right slots, not just the endpoints.
+        .{ .src = "def w(a,b,c,d,e,f,g,h,i,j); h + i + j; end; w(*[1,2,3,4,5,6,7,8,9,10])", .want = 27 },
+    };
+    for (cases) |c| {
+        const vm = try VM.init(mem);
+        defer vm.deinit(mem);
+        const result = try evalInVM(vm, mem, c.src);
+        try testing.expectEqual(Value.fromInt(c.want), result);
+    }
+}
+
+test "a *rest with trailing posts binds the posts off the end" {
+    const mem = testing.allocator;
+    const cases = [_]struct { src: []const u8, want: i64 }{
+        // `def f(a, *b, c)`: a leads, c is the post, b is the middle.
+        .{ .src = "def f(a, *b, c); a; end; f(1, 2, 3, 4)", .want = 1 },
+        .{ .src = "def f(a, *b, c); c; end; f(1, 2, 3, 4)", .want = 4 },
+        .{ .src = "def f(a, *b, c); b.length; end; f(1, 2, 3, 4)", .want = 2 },
+        .{ .src = "def f(a, *b, c); b[0]; end; f(1, 2, 3, 4)", .want = 2 },
+        // Just enough for the requireds — empty rest between them.
+        .{ .src = "def f(a, *b, c); b.length; end; f(1, 2)", .want = 0 },
+        .{ .src = "def f(a, *b, c); c; end; f(1, 2)", .want = 2 },
+        // Two posts, bound in order off the end.
+        .{ .src = "def f(a, *b, c, d); c + d; end; f(1, 2, 3, 4, 5)", .want = 9 },
+        .{ .src = "def f(a, *b, c, d); b.length; end; f(1, 2, 3, 4, 5)", .want = 2 },
+        // No leading required: just rest + post.
+        .{ .src = "def f(*b, c); c; end; f(1, 2, 3)", .want = 3 },
+        .{ .src = "def f(*b, c); b.length; end; f(1, 2, 3)", .want = 2 },
+        // Splat callers hit the array-consuming path — same bindings.
+        .{ .src = "def f(a, *b, c); c; end; f(*[1,2,3,4])", .want = 4 },
+        .{ .src = "def f(a, *b, c); b.length; end; f(*[1,2,3,4])", .want = 2 },
+        .{ .src = "def f(a, *b, c); a; end; f(*[10,20])", .want = 10 },
+        .{ .src = "def f(a, *b, c, d); d; end; f(*[1,2,3,4,5])", .want = 5 },
+        .{ .src = "def f(a, *b, c); c; end; f(1, *[2,3,4])", .want = 4 },
+        // Splat wide enough to overflow, into a rest+post method: still just the Array.
+        .{ .src = "def f(a, *b, c); b.length; end; f(*[1,2,3,4,5,6,7,8,9,10,11,12])", .want = 10 },
+    };
+    for (cases) |c| {
+        const vm = try VM.init(mem);
+        defer vm.deinit(mem);
+        const result = try evalInVM(vm, mem, c.src);
+        try testing.expectEqual(Value.fromInt(c.want), result);
+    }
+    // Fewer arguments than lead + post is an ArgumentError.
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try testing.expectError(error.RubyException, evalInVM(vm, mem, "def f(a, *b, c); c; end; f(1)"));
+}
+
+test "a splat call into a *rest method consumes the Array" {
+    const mem = testing.allocator;
+    const cases = [_]struct { src: []const u8, want: i64 }{
+        // Bare rest, splat is the whole rest.
+        .{ .src = "def f(*r); r.length; end; f(*[1,2,3])", .want = 3 },
+        .{ .src = "def f(*r); r[0]; end; f(*[10,20])", .want = 10 },
+        .{ .src = "def f(*r); r.length; end; f(*[])", .want = 0 },
+        // The splat fills the positional lead, the tail becomes the rest.
+        .{ .src = "def f(a, *r); a; end; f(*[10,20,30])", .want = 10 },
+        .{ .src = "def f(a, *r); r.length; end; f(*[10,20,30])", .want = 2 },
+        // Two leading requireds, all filled from the splat.
+        .{ .src = "def f(a, b, *r); a + b; end; f(*[1,2,3,4])", .want = 3 },
+        .{ .src = "def f(a, b, *r); r.length; end; f(*[1,2,3,4])", .want = 2 },
+        .{ .src = "def f(a, b, *r); b; end; f(*[10,20,30])", .want = 20 },
+        // Exactly enough to fill the leads, empty rest.
+        .{ .src = "def f(a, b, *r); r.length; end; f(*[1,2])", .want = 0 },
+        // A positional prefix plus a splat: leads from the prefix, rest = prefix tail ++ splat.
+        .{ .src = "def f(a, b, *r); r[0]; end; f(1, 2, *[3,4,5])", .want = 3 },
+        .{ .src = "def f(a, b, *r); r.length; end; f(1, 2, *[3,4,5])", .want = 3 },
+        // Prefix fills a, splat fills b and the rest.
+        .{ .src = "def f(a, b, *r); b + r.length; end; f(1, *[2,3,4])", .want = 4 },
+        .{ .src = "def f(a, b, *r); r[1]; end; f(1, *[2,3,4,5])", .want = 4 },
+        // Prefix longer than the leads: the extra prefix args land in the rest, ahead of the splat.
+        .{ .src = "def f(a, *r); r[0]; end; f(1, 2, 3, *[4,5])", .want = 2 },
+        // Splat wider than the register window still just becomes the Array — no spill.
+        .{ .src = "def f(*r); r.length; end; f(*[1,2,3,4,5,6,7,8,9,10,11,12])", .want = 12 },
+        .{ .src = "def f(a, b, *r); r[7]; end; f(*[1,2,3,4,5,6,7,8,9,10,11,12])", .want = 10 },
     };
     for (cases) |c| {
         const vm = try VM.init(mem);

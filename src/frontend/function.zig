@@ -156,25 +156,31 @@ pub const Interval = struct {
 /// rest, post, keyword, and block counts join it as the calling convention grows. The
 /// backend reads it to place and bind arguments — never re-deriving it from the IR.
 pub const Arity = struct {
-    /// Required positional parameters, receiver excluded.
+    /// Leading required positional parameters (`a` in `def foo(a, *b, c)`),
+    /// receiver excluded.
     required: u16 = 0,
 
+    /// Trailing required positional parameters after a `*rest` (`c` in
+    /// `def foo(a, *b, c)`). Only meaningful with `has_rest`.
+    post: u16 = 0,
+
     /// A trailing `*rest` parameter gathers the excess positionals into an Array,
-    /// so the callee accepts `required` or more arguments rather than exactly
-    /// `required`. Optional/post/keyword counts join this as the convention grows.
+    /// so the callee accepts `required + post` or more arguments rather than exactly
+    /// `required`. Optional/keyword counts join this as the convention grows.
     has_rest: bool = false,
 
     /// Minimum incoming argument count with the receiver — what a fixed-arity
     /// caller passes and the prologue distributes across parameters. With `has_rest`
     /// the real count can be larger; the rest gather reads the actual argc at runtime.
     pub fn argc(self: Arity) u16 {
-        return self.required + 1;
+        return self.required + self.post + 1;
     }
 
-    /// The dispatch arity in CRuby's signed convention: `required` when exact,
-    /// `-(required + 1)` when variadic (a lower bound). Stored in `RMethodDef.arity`.
+    /// The dispatch arity in CRuby's signed convention: `required + post` when
+    /// exact, `-(required + post + 1)` when variadic (a lower bound). Stored in
+    /// `RMethodDef.arity`.
     pub fn dispatchArity(self: Arity) i8 {
-        const req: i8 = @intCast(self.required);
+        const req: i8 = @intCast(self.required + self.post);
         return if (self.has_rest) -(req + 1) else req;
     }
 };

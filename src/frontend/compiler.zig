@@ -869,8 +869,10 @@ pub const Compiler = struct {
 
             scope.arity = .{
                 .required = @intCast(params.*.requireds.size),
+                .post = @intCast(params.*.posts.size),
                 .has_rest = params.*.rest != null,
             };
+            if (params.*.posts.size > 0 and params.*.rest == null) return error.NotImplementedError;
 
             // `nodes` is null when the list is empty (`def foo(&b)`), and
             // slicing a null [*c] pointer traps even at length zero.
@@ -892,14 +894,13 @@ pub const Compiler = struct {
                 }
             }
 
-            // `def foo(a, *rest)`: gather the arguments past the requireds into an Array.
-            // `param_layout` recovers the caller's argument count; `gather_rest` reads the
-            // register-resident rest arguments (`getparam(first..max_args-1)`, listed so
-            // the allocator keeps those arg registers live) plus any stack overflow. Only
-            // leading requireds + rest is handled — optionals/posts alongside a rest
-            // parameter shift where the rest begins and are not supported yet.
+            // `def foo(a, *rest, z)`: gather every argument past the leading requireds
+            // into one Array, then peel the trailing posts off its end; what remains is
+            // the rest. `param_layout` recovers the caller's argument count; `gather_rest`
+            // reads the register-resident arguments (`getparam(first..max_args-1)`, listed
+            // so the allocator keeps those arg registers live) plus any stack overflow.
             if (params.*.rest) |rest_node| {
-                if (params.*.optionals.size > 0 or params.*.posts.size > 0) return error.NotImplementedError;
+                if (params.*.optionals.size > 0) return error.NotImplementedError;
                 if (c.PM_NODE_TYPE(rest_node) != c.PM_REST_PARAMETER_NODE) return error.NotImplementedError;
                 const rp: *const c.pm_rest_parameter_node_t = @ptrCast(rest_node);
                 if (rp.*.name == 0) return error.NotImplementedError; // anonymous `*`
@@ -915,8 +916,23 @@ pub const Compiler = struct {
                 }
 
                 const layout = try scope.pushParamLayout();
-                const rest = try scope.pushGatherRest(layout, @intCast(first), slots);
-                try scope.writeVariable(cc.stringFromId(rp.*.name), scope.currentBlock(), rest);
+                const gathered = try scope.pushGatherRest(layout, @intCast(first), slots);
+
+                // Posts are the last `post` gathered arguments, bound back-to-front by
+                // popping off the end. What's left over is the rest Array.
+                if (params.*.posts.size > 0) {
+                    const posts = params.*.posts.nodes[0..params.*.posts.size];
+                    var pi = posts.len;
+                    while (pi > 0) {
+                        pi -= 1;
+                        std.debug.assert(c.PM_NODE_TYPE(posts[pi]) == c.PM_REQUIRED_PARAMETER_NODE);
+                        const pp: *const c.pm_required_parameter_node_t = @ptrCast(posts[pi]);
+                        const popped = try scope.pushCall(gathered, "pop", .empty);
+                        try scope.writeVariable(cc.stringFromId(pp.*.name), scope.currentBlock(), popped);
+                    }
+                }
+
+                try scope.writeVariable(cc.stringFromId(rp.*.name), scope.currentBlock(), gathered);
             }
 
             // `def foo(&b)`: an RBlock is first-class, so reifying the block

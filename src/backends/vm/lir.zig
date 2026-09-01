@@ -161,8 +161,12 @@ pub const LirInsn = union(enum) {
     strglobal: struct { name: []const u8, src: Reg },
     ldrglobal: struct { dst: Reg, name: []const u8 },
     pusharg: struct { src: Reg },
+    pushcount: struct { count: u16 },
     ldrarg: struct { dst: Reg, back: u16 },
-    dropargs: struct { count: u16 },
+    // `dynamic` means the args + count were pushed by the VM at a splat call, not
+    // by this LIR, so the compile-time verifier/checker leave their stack model
+    // untouched. Either way the runtime reads the count off the stack.
+    dropargs: struct { count: u16, dynamic: bool = false },
     ldrlayout: struct { dst: Reg },
     gather_rest: struct { dst: Reg, first: u16, layout: Reg },
 };
@@ -255,11 +259,12 @@ const Layout = struct {
     fn homeOf(self: Layout, insn: *Insn) Home {
         const target = insn.resolve();
         // An overflow parameter has no allocated home: it stays in its incoming slot
-        // and is loaded at each use. `back = argc - index` (the last argument is at
-        // `fp - 1`), the same offset `ldrarg` reads.
+        // and is loaded at each use. The overflow count sits at `fp - 1` (topmost,
+        // for `dropargs`), so the args are one slot deeper — the last is at `fp - 2`,
+        // hence `back = argc - index + 1`. Same offset `ldrarg` reads.
         if (target.data == .getparam) {
             const idx = target.data.getparam.index;
-            if (idx >= max_args) return .{ .incoming = @intCast(@as(usize, self.argc) - idx) };
+            if (idx >= max_args) return .{ .incoming = @intCast(@as(usize, self.argc) - idx + 1) };
         }
         const iv = self.intervals[target.id];
         if (iv.assigned) |reg| return .{ .reg = @intCast(reg) };
@@ -513,9 +518,7 @@ const Op = struct {
             .ldrep => |l| op.setWrite(l.dst, node),
             .ldrlayout => |l| op.setWrite(l.dst, node),
 
-            // Neither: `popframe` is appended against the `leave` it precedes,
-            // and `jump` against the terminator it came from.
-            .pushframe, .popframe, .jump, .dropargs => {},
+            .pushframe, .popframe, .jump, .dropargs, .pushcount => {},
 
             .call,
             .invokeblock,
@@ -1113,10 +1116,12 @@ const LirAssembler = struct {
         // Arguments past the register window spill to the stack, pushed after the
         // survivors so they land just below the callee's `fp` (see `ldrarg`).
         // Param `i` takes argument register `arg(i + 1)`, so it overflows once
-        // `i + 1 >= max_args`. Pushed in index order, the last one ends up topmost —
-        // the `back == 1` slot the callee reads first. Emitted before the argument
-        // parcopy so a value still sitting in an argument register is read intact.
+        // `i + 1 >= max_args`. Pushed in index order, then the count is pushed on
+        // top, so the last argument is at `back == 2` and the count at `back == 1`
+        // (see `homeOf`). Emitted before the argument parcopy so a value still
+        // sitting in an argument register is read intact.
         const reg_params = @min(call.params.items.len, max_args - 1);
+        const overflow = call.params.items.len - reg_params;
         for (call.params.items[reg_params..]) |param| {
             switch (out.layout.homeOf(param)) {
                 .reg => |r| try out.append(mem, param, .{ .pusharg = .{ .src = r } }),
@@ -1130,6 +1135,10 @@ const LirAssembler = struct {
                 },
             }
         }
+        // The count rides on top as a fixnum, so `dropargs` recovers it at runtime
+        // (which is what a dynamic splat count will need) and the GC — which scans
+        // the stack conservatively — sees an integer, not a stray pointer.
+        if (overflow > 0) try out.append(mem, null, .{ .pushcount = .{ .count = @intCast(overflow) } });
 
         // Read every operand's home *before* emitting any copy: they are all sources
         // of one parallel copy, so an argument still in an argument register reads as
@@ -1161,9 +1170,19 @@ const LirAssembler = struct {
             .has_splat = call.has_splat,
         } });
 
-        // Caller-cleanup: drop the overflow arguments now that the call has returned
-        const overflow = call.params.items.len - reg_params;
+        // Caller-cleanup: drop the overflow arguments (and their count slot) now
+        // that the call has returned.
         if (overflow > 0) try out.append(mem, null, .{ .dropargs = .{ .count = @intCast(overflow) } });
+
+        // A splat call's arg count is only known at run time: the VM unpacks the
+        // Array into the arg registers and spills the rest (with a count) at the
+        // boundary, so the caller always cleans up dynamically after the call. The
+        // splat Array must itself land in a register — a large fixed prefix that
+        // pushes it to the stack is not handled.
+        if (call.has_splat) {
+            if (overflow > 0) return error.TooManyArguments;
+            try out.append(mem, null, .{ .dropargs = .{ .count = 0, .dynamic = true } });
+        }
 
         try out.emitResultTail(mem, insn, saved);
     }
@@ -1625,9 +1644,13 @@ fn verify(insns: []const LirInsn) !void {
                 depth -= 2;
             },
             .pusharg => arg_depth += 1,
-            .dropargs => |x| {
-                if (arg_depth < x.count) return error.DropWithoutPush;
-                arg_depth -= x.count;
+            .pushcount => arg_depth += 1,
+            // A dynamic (splat) drop closes a run the VM pushed, not this LIR, so
+            // there is nothing in the model to balance. A static one is `count`
+            // args plus the count slot pushed on top of them.
+            .dropargs => |x| if (!x.dynamic) {
+                if (arg_depth < x.count + 1) return error.DropWithoutPush;
+                arg_depth -= x.count + 1;
             },
             else => {},
         }
@@ -1841,8 +1864,9 @@ const Checker = struct {
             if (param.index < max_args) {
                 regsOf(self.stateOf(0))[arg(@intCast(param.index))] = value;
             } else {
-                // `back = argc - index`, the offset `homeOf` gives it.
-                self.incoming[layout.argc - param.index - 1] = value;
+                // `back = argc - index + 1` (the count slot sits at `back == 1`),
+                // the offset `homeOf` gives it. `incoming[0]` holds that count.
+                self.incoming[layout.argc - param.index] = value;
             }
         }
     }
@@ -1944,9 +1968,14 @@ const Checker = struct {
 
                 switch (insn) {
                     .pusharg => |x| try stack.append(mem, regs[x.src]),
-                    .dropargs => |x| {
-                        if (stack.items.len < x.count) return error.DropWithoutPush;
-                        stack.items.len -= x.count;
+                    // No SSA value behind it — never matched by a `pop2`, only dropped.
+                    .pushcount => try stack.append(mem, .unknown),
+                    .dropargs => |x| if (!x.dynamic) {
+                        // Static: `count` args plus the count slot on top of them.
+                        // A dynamic (splat) drop closes a VM-pushed run this model
+                        // never saw, so it leaves the stack untouched.
+                        if (stack.items.len < x.count + 1) return error.DropWithoutPush;
+                        stack.items.len -= x.count + 1;
                     },
                     // Everything that re-enters the interpreter destroys all regs
                     .call,
@@ -2506,6 +2535,7 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try w.print(" (\"{s}\")", .{x.name});
         },
         .pusharg => |x| try writeReg(x.src, w),
+        .pushcount => |x| try w.print("{d}", .{x.count}),
         .ldrarg => |x| {
             try writeReg(x.dst, w);
             try w.print(", fp-{d}", .{x.back});
