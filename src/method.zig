@@ -5,6 +5,7 @@ const ObjectHeader = object.ObjectHeader;
 const Heap = @import("heap.zig").Heap;
 const SymbolId = @import("symbol.zig").SymbolId;
 const RISeq = @import("iseq.zig").RISeq;
+const Arity = @import("frontend/function.zig").Arity;
 
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
@@ -79,7 +80,7 @@ pub const RMethodDef = struct {
         const seq = scope.holdRef(seq_v);
         const cr = scope.holdRef(cref);
 
-        const d = try alloc(mem, .iseq, .{ .none = 0 }, -1, original_id);
+        const d = try alloc(mem, .iseq, .{ .none = 0 }, 0, original_id);
         // Read back *after* the allocation, which is the whole reason the two
         // reference fields are filled here rather than passed in.
         d.code = .{ .iseq = seq.get() };
@@ -103,10 +104,15 @@ pub const RMethodDef = struct {
         return d;
     }
 
-    pub fn arity(self: RMethodDef) i32 {
+    pub fn arity(self: RMethodDef) Arity {
         return switch(self.kind) {
-            .iseq => self.code.iseq.cast(RISeq).arity.dispatchArity(),
-            else => self._arity
+            .iseq => self.code.iseq.cast(RISeq).arity,
+            else => if (self._arity < 0) .{
+                .required = @intCast(-self._arity - 1),
+                .has_rest = true,
+            } else .{
+                .required = @intCast(self._arity),
+            },
         };
     }
 };
@@ -175,7 +181,7 @@ pub const RMethod = struct {
     }
 
     fn getArity(_: *Runtime, recv: Value) runtime.Error!Value {
-        return Value.fromInt(recv.cast(RMethodObj).entry.cast(RMethod).body().arity());
+        return Value.fromInt(recv.cast(RMethodObj).entry.cast(RMethod).body().arity().dispatchArity());
     }
 
     fn getName(_: *Runtime, recv: Value) runtime.Error!Value {
@@ -328,8 +334,8 @@ pub const RBlock = struct {
         return Value.fromHeapPtr(b);
     }
 
-    pub fn arity(self: *RBlock) i32 {
-        return self.iseq.cast(RISeq).arity.dispatchArity();
+    pub fn arity(self: *RBlock) Arity {
+        return self.iseq.cast(RISeq).arity;
     }
 };
 

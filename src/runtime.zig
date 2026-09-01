@@ -1117,8 +1117,11 @@ pub const Runtime = struct {
     pub fn dispatchEntry(self: *Runtime, entry: Value, id: SymbolId, recv: Value, args: []const Value) Error!Value {
         const mv = self.resolveZSuper(self.classOf(recv), entry) orelse return self.raiseNoMethod(recv, id);
         const def = mv.cast(RMethod).body();
-        if (def.arity() >= 0 and @as(usize, @intCast(def.arity())) != args.len) {
-            return self.raiseArity(args.len, def.arity());
+        const ar = def.arity();
+        if (ar.has_rest) {
+            if (args.len < ar.required) return self.raiseArityAtLeast(args.len, ar.required);
+        } else if (args.len != ar.required) {
+            return self.raiseArity(args.len, ar.required);
         }
         switch (def.kind) {
             .native => {
