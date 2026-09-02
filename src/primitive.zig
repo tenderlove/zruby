@@ -37,6 +37,7 @@ pub const table = [_]Builtin{
     .{ .name = "rb_expand_relative", .func = &load.builtinExpandRelative, .arity = 1 },
     .{ .name = "rb_caller_iseq", .func = &getCallerISeq, .arity = 0 },
     .{ .name = "rb_file_dirname", .func = &load.builtinFileDirname, .arity = 1 },
+    .{ .name = "rb_file_expand_path", .func = &load.builtinFileExpandPath, .arity = 2 },
     .{ .name = "rb_respond_to", .func = &respondTo, .arity = 2 },
     .{ .name = "rb_is_nil", .func = &isNil, .arity = 1 },
 };

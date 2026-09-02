@@ -88,6 +88,57 @@ pub fn builtinFileDirname(rt: *Runtime, args: []const Value) Error!Value {
     return try rt.newString(buf[0..dir.len]);
 }
 
+pub fn builtinFileExpandPath(rt: *Runtime, args: []const Value) Error!Value {
+    if (!args[0].isString()) {
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(args[0])});
+    }
+
+    // Copy the path out before any allocation below can move the heap.
+    var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const path_in = args[0].cast(RString).slice();
+    if (path_in.len >= pathbuf.len) return rt.raiseWith(rt.eArgumentError, "path too long");
+    @memcpy(pathbuf[0..path_in.len], path_in);
+    var path: []const u8 = pathbuf[0..path_in.len];
+
+    // `~` / `~/...` expand to the current user's home. `~user` isn't supported.
+    var homebuf: [std.fs.max_path_bytes]u8 = undefined;
+    if (path.len >= 1 and path[0] == '~' and (path.len == 1 or path[1] == '/')) {
+        const home = std.mem.span(std.c.getenv("HOME") orelse
+            return rt.raiseWith(rt.eArgumentError, "couldn't find HOME environment -- expanding `~'"));
+        const rest = path[1..];
+        if (home.len + rest.len >= homebuf.len) return rt.raiseWith(rt.eArgumentError, "path too long");
+        @memcpy(homebuf[0..home.len], home);
+        @memcpy(homebuf[home.len..][0..rest.len], rest);
+        path = homebuf[0 .. home.len + rest.len];
+    }
+
+    // The base for a relative path: `dir` when it is a String, else the cwd (which
+    // `std.fs.path.resolve` supplies for an all-relative set).
+    var dirbuf: [std.fs.max_path_bytes]u8 = undefined;
+    var dir: ?[]const u8 = null;
+    if (args.len >= 2 and args[1].isString()) {
+        const d = args[1].cast(RString).slice();
+        if (d.len >= dirbuf.len) return rt.raiseWith(rt.eArgumentError, "path too long");
+        @memcpy(dirbuf[0..d.len], d);
+        dir = dirbuf[0..d.len];
+    }
+
+    // The base for a relative `path`: `dir` if given, otherwise the cwd. `resolve`
+    // makes the whole thing absolute; an absolute `path` just ignores the base.
+    var cwdbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const base: []const u8 = dir orelse b: {
+        _ = std.c.getcwd(&cwdbuf, cwdbuf.len) orelse
+            return rt.raiseWith(rt.eArgumentError, "cannot determine current directory");
+        break :b std.mem.sliceTo(&cwdbuf, 0);
+    };
+
+    var resbuf: [std.fs.max_path_bytes * 2]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&resbuf);
+    const abs = std.fs.path.resolve(fba.allocator(), &.{ base, path }) catch
+        return rt.raiseWith(rt.eArgumentError, "path too long");
+    return try rt.newString(abs);
+}
+
 /// `Primitive.rb_find_feature(feature)` — canonical absolute path, or nil.
 ///
 /// A feature with a directory part resolves against the cwd; a bare one is looked up

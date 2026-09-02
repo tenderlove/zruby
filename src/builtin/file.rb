@@ -23,4 +23,8 @@ class File < IO
   def self.dirname(path)
     Primitive.rb_file_dirname(path)
   end
+
+  def self.expand_path(path, *rest)
+    Primitive.rb_file_expand_path(path, rest[0])
+  end
 end
