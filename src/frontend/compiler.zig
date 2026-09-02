@@ -147,6 +147,7 @@ pub const Compiler = struct {
             c.PM_GLOBAL_VARIABLE_WRITE_NODE => try cc.compileGlobalVariableWriteNode(scope, @ptrCast(node)),
             c.PM_HASH_NODE => try cc.compileHashNode(scope, @ptrCast(node)),
             c.PM_IF_NODE => try cc.compileIfNode(scope, @ptrCast(node)),
+            c.PM_INDEX_OPERATOR_WRITE_NODE => try cc.compileIndexOperatorWriteNode(scope, @ptrCast(node)),
             c.PM_INDEX_OR_WRITE_NODE => try cc.compileIndexOrWriteNode(scope, @ptrCast(node)),
             c.PM_INSTANCE_VARIABLE_OPERATOR_WRITE_NODE => try cc.compileInstanceVariableOperatorWriteNode(scope, @ptrCast(node)),
             c.PM_INSTANCE_VARIABLE_READ_NODE => try cc.compileInstanceVariableReadNode(scope, @ptrCast(node)),
@@ -1160,6 +1161,37 @@ pub const Compiler = struct {
                 return try scope.pushPhi(phi_params);
             }
         }
+    }
+
+    fn compileIndexOperatorWriteNode(self: *Compiler, scope: *Scope, node: *const c.pm_index_operator_write_node_t) !*Insn {
+        // Safe navigation is unhandled (see `compileIndexOrWriteNode`); a block on
+        // the index (`a[&blk] += v`) isn't supported either.
+        if ((node.*.base.flags & c.PM_CALL_NODE_FLAGS_SAFE_NAVIGATION) != 0 or node.*.block != null)
+            return try self.notImplemented(@ptrCast(node));
+
+        const recv = try self.compileNode(scope, node.*.receiver);
+        var flags: ir.CallFlags = .{ .self_call = false };
+        const params: std.ArrayList(*Insn) = if (node.*.arguments) |argnode|
+            try self.compileArguments(scope, argnode, &flags)
+        else
+            .empty;
+
+        // `a[k] op= v` is straight-line, not short-circuit: read the element once,
+        // apply the operator, and store the result back with the same receiver and
+        // index arguments. The expression's value is the operator's result.
+        const current = try scope.pushCall(recv, "[]", params);
+
+        const op = self.stringFromId(node.*.binary_operator);
+        var op_params: std.ArrayList(*Insn) = .empty;
+        try op_params.append(self.allocator, try self.compileNode(scope, node.*.value));
+        const updated = try scope.pushCall(current, op, op_params);
+
+        var write_params: std.ArrayList(*Insn) = .empty;
+        try write_params.appendSlice(self.allocator, params.items);
+        try write_params.append(self.allocator, updated);
+        _ = try scope.pushCall(recv, "[]=", write_params);
+
+        return updated;
     }
 
     fn compileIndexOrWriteNode(self: *Compiler, scope: *Scope, node: *const c.pm_index_or_write_node_t) !*Insn {
