@@ -282,10 +282,8 @@ pub const Compiler = struct {
         clause: *const c.pm_rescue_node_t,
     };
 
-    fn emitRescueTest(cc: *Compiler, scope: *Scope, klass: *Insn, exc: *Insn, arm: *BasicBlock) !void {
-        var params: std.ArrayList(*Insn) = .empty;
-        try params.append(cc.allocator, exc);
-        const matched = try scope.pushCall(klass, "===", params);
+    fn emitRescueTest(_: *Compiler, scope: *Scope, klass: *Insn, exc: *Insn, arm: *BasicBlock) !void {
+        const matched = try scope.pushCall(klass, "===", &.{exc});
 
         const next = try scope.newBlock();
         try scope.pushCond(try scope.pushTest(matched), arm, next);
@@ -362,9 +360,7 @@ pub const Compiler = struct {
         // it goes, from a block the pad does not protect, and `leave` only marks the
         // block terminated — `raise` has already left by then.
         const self_val = try scope.readVariable("self", scope.currentBlock());
-        var raise_params: std.ArrayList(*Insn) = .empty;
-        try raise_params.append(cc.allocator, exc);
-        _ = try scope.pushLeave(try scope.pushCall(self_val, "raise", raise_params));
+        _ = try scope.pushLeave(try scope.pushCall(self_val, "raise", &.{exc}));
 
         // One value per path that reaches `exit`, in the order those paths jump to
         // it, which is the order `exit` recorded its predecessors in.
@@ -453,9 +449,7 @@ pub const Compiler = struct {
         try cc.reloadLocalsInPad(scope, region.pad);
         if (ensure.*.statements) |stmt| _ = try cc.compileNode(scope, @ptrCast(stmt));
         const self_val = try scope.readVariable("self", scope.currentBlock());
-        var raise_params: std.ArrayList(*Insn) = .empty;
-        try raise_params.append(cc.allocator, exc);
-        _ = try scope.pushLeave(try scope.pushCall(self_val, "raise", raise_params));
+        _ = try scope.pushLeave(try scope.pushCall(self_val, "raise", &.{exc}));
 
         // Normal path. Nothing reaches `exit` when the body left by itself, and
         // then there is no normal path for E to run on.
@@ -561,9 +555,12 @@ pub const Compiler = struct {
         return cc.emitSuper(scope, params, @ptrCast(node.*.block));
     }
 
-    fn emitSuper(cc: *Compiler, scope: *Scope, params: std.ArrayList(*Insn), block_node: ?*c.pm_node_t) !*Insn {
+    fn emitSuper(cc: *Compiler, scope: *Scope, params_in: std.ArrayList(*Insn), block_node: ?*c.pm_node_t) !*Insn {
         // A block frame's method slot holds an `RBlock`, which carries no entry.
         if (scope.is_block) return error.NotImplementedError;
+
+        var params = params_in;
+        defer params.deinit(cc.allocator);
 
         const recv = try scope.readVariable("self", scope.currentBlock());
 
@@ -578,11 +575,11 @@ pub const Compiler = struct {
 
         if (literal_block) {
             try cc.spillLocals(scope);
-            const call = try scope.pushCallWithBlock(recv, scope.name, params, block_op, flags);
+            const call = try scope.pushCallWithBlock(recv, scope.name, params.items, block_op, flags);
             try cc.reloadLocals(scope);
             return call;
         }
-        return try scope.pushCallWithBlock(recv, scope.name, params, block_op, flags);
+        return try scope.pushCallWithBlock(recv, scope.name, params.items, block_op, flags);
     }
 
     fn compileCallNode(cc: *Compiler, scope: *Scope, node: *const c.pm_call_node_t) !*Insn {
@@ -617,10 +614,11 @@ pub const Compiler = struct {
 
         var flags: ir.CallFlags = .{ .self_call = is_self_call };
 
-        const params: std.ArrayList(*Insn) = if (node.*.arguments) |argnode|
+        var params: std.ArrayList(*Insn) = if (node.*.arguments) |argnode|
             try cc.compileArguments(scope, argnode, &flags)
         else
             .empty;
+        defer params.deinit(cc.allocator);
 
         var literal_block = false;
         const block_op: ?*Insn = if (node.*.block) |blk_node|
@@ -638,28 +636,15 @@ pub const Compiler = struct {
             // sum = 0
             // list.each { sum += 1 }
             try cc.spillLocals(scope);
-            const call = try scope.pushCallWithBlock(recv_op, name, params, block_op, flags);
+            const call = try scope.pushCallWithBlock(recv_op, name, params.items, block_op, flags);
             try cc.reloadLocals(scope);
             return call;
         }
 
         // Blockless calls, plus `list.each(&foo)` where the block is already a value.
-        return try scope.pushCallWithBlock(recv_op, name, params, block_op, flags);
+        return try scope.pushCallWithBlock(recv_op, name, params.items, block_op, flags);
     }
 
-    /// Compile a call's positional/splat/keyword arguments into their operand
-    /// list, recording splat/keyword shape in `flags` as it goes.
-    /// Compile a call's positional/splat/keyword arguments into their operand
-    /// list, recording splat/keyword shape in `flags` as it goes.
-    ///
-    /// Splats follow CRuby's `setup_args_core` (`../ruby/compile.c`): args before
-    /// the splat stay individual operands on the fast register path, but the splat
-    /// and everything after it fold into ONE Array — `splatarray true` (our
-    /// `splatToNewArray`, a fresh mutable dup) then `pushtoarray` (the direct
-    /// `rb_builtin_ary_push` primitive, NOT `Array#<<`, so a monkeypatched `<<`
-    /// cannot corrupt argument passing) for each trailing arg. So the splat Array
-    /// is always the final operand and the VM unpack never needs a post-splat
-    /// count. A second splat (`foo(*a, *b)`) would need a runtime concat, not yet.
     fn compileArguments(self: *Compiler, scope: *Scope, argnode: *const c.pm_arguments_node_t, flags: *ir.CallFlags) !std.ArrayList(*Insn) {
         var params: std.ArrayList(*Insn) = .empty;
         // The splat Array trailing args fold onto, valid once `flags.has_splat`.
@@ -691,14 +676,9 @@ pub const Compiler = struct {
                 if (flags.has_splat or i != args.len - 1) return error.NotImplementedError;
                 flags.kw_names = try self.compileKeywordArguments(scope, @ptrCast(arg), &params);
             } else if (flags.has_splat) {
-                // A positional arg after the splat: append it onto the splat Array
-                // (CRuby's `pushtoarray`) via a direct primitive rather than passing
-                // it as its own operand.
-                var push_params: std.ArrayList(*Insn) = .empty;
-                try push_params.append(self.allocator, splat_param);
-                try push_params.append(self.allocator, try self.compileNode(scope, arg));
+                const val = try self.compileNode(scope, arg);
                 const idx = comptime primitive.indexOf(&primitive.table, "rb_builtin_ary_push").?;
-                _ = try scope.pushInvokeBuiltin(idx, "rb_builtin_ary_push", push_params);
+                _ = try scope.pushInvokeBuiltin(idx, "rb_builtin_ary_push", &.{ splat_param, val });
             } else {
                 try params.append(self.allocator, (try self.compileNode(scope, arg)));
             }
@@ -761,9 +741,7 @@ pub const Compiler = struct {
 
         scope.setCurrentBlock(coerce);
         const fcore = try scope.pushLoadFrozenCore();
-        var call_params: std.ArrayList(*Insn) = .empty;
-        try call_params.append(cc.allocator, value);
-        const coerced = try scope.pushCall(fcore, "coerce_to_a", call_params);
+        const coerced = try scope.pushCall(fcore, "coerce_to_a", &.{value});
         try scope.pushJump(merge);
 
         try scope.sealBlock(merge);
@@ -796,9 +774,7 @@ pub const Compiler = struct {
 
         scope.setCurrentBlock(coerce);
         const fcore = try scope.pushLoadFrozenCore();
-        var call_params: std.ArrayList(*Insn) = .empty;
-        try call_params.append(cc.allocator, value);
-        const coerced = try scope.pushCall(fcore, "coerce_to_a", call_params);
+        const coerced = try scope.pushCall(fcore, "coerce_to_a", &.{value});
         try scope.pushJump(merge);
 
         try scope.sealBlock(merge);
@@ -849,6 +825,7 @@ pub const Compiler = struct {
 
     fn compileYieldNode(cc: *Compiler, scope: *Scope, node: *const c.pm_yield_node_t) !*Insn {
         var params: std.ArrayList(*Insn) = .empty;
+        defer params.deinit(cc.allocator);
 
         if (node.*.arguments) |argnode| {
             const arg_size = argnode.*.arguments.size;
@@ -861,7 +838,7 @@ pub const Compiler = struct {
 
         const blk = try scope.pushCheckBlock(try scope.pushLoadBlock());
         const blk_self = try scope.pushBlockSelf(blk);
-        return try scope.pushInvokeBlock(blk, blk_self, params);
+        return try scope.pushInvokeBlock(blk, blk_self, params.items);
     }
 
     fn compileClassNode(cc: *Compiler, scope: *Scope, node: *const c.pm_class_node_t) !*Insn {
@@ -1061,13 +1038,14 @@ pub const Compiler = struct {
                 // The register-resident rest arguments, emitted first: every `getparam`
                 // has to sit in the entry prologue, ahead of `param_layout`.
                 var slots: std.ArrayList(*Insn) = .empty;
+                defer slots.deinit(cc.allocator);
                 var idx = first;
                 while (idx < lir.max_args) : (idx += 1) {
                     try slots.append(cc.allocator, try scope.pushGetParam(idx));
                 }
 
                 const layout = try scope.pushParamLayout();
-                const gathered = try scope.pushGatherRest(layout, @intCast(first), slots);
+                const gathered = try scope.pushGatherRest(layout, @intCast(first), slots.items);
 
                 // Posts are the last `post` gathered arguments, bound back-to-front by
                 // popping off the end. What's left over is the rest Array.
@@ -1078,7 +1056,7 @@ pub const Compiler = struct {
                         pi -= 1;
                         std.debug.assert(c.PM_NODE_TYPE(posts[pi]) == c.PM_REQUIRED_PARAMETER_NODE);
                         const pp: *const c.pm_required_parameter_node_t = @ptrCast(posts[pi]);
-                        const popped = try scope.pushCall(gathered, "pop", .empty);
+                        const popped = try scope.pushCall(gathered, "pop", &.{});
                         try scope.writeVariable(cc.stringFromId(pp.*.name), scope.currentBlock(), popped);
                     }
                 }
@@ -1142,10 +1120,7 @@ pub const Compiler = struct {
                         } else {
                             // The key's hash/eql may run user code, so the
                             // insertion is an opaque call
-                            var params: std.ArrayList(*Insn) = .empty;
-                            try params.append(cc.allocator, key);
-                            try params.append(cc.allocator, value);
-                            _ = try scope.pushCall(hash, "[]=", params);
+                            _ = try scope.pushCall(hash, "[]=", &.{ key, value });
                         }
                     },
                     else => {
@@ -1231,25 +1206,25 @@ pub const Compiler = struct {
 
         const recv = try self.compileNode(scope, node.*.receiver);
         var flags: ir.CallFlags = .{ .self_call = false };
-        const params: std.ArrayList(*Insn) = if (node.*.arguments) |argnode|
+        var params: std.ArrayList(*Insn) = if (node.*.arguments) |argnode|
             try self.compileArguments(scope, argnode, &flags)
         else
             .empty;
+        defer params.deinit(self.allocator);
 
         // `a[k] op= v` is straight-line, not short-circuit: read the element once,
         // apply the operator, and store the result back with the same receiver and
         // index arguments. The expression's value is the operator's result.
-        const current = try scope.pushCall(recv, "[]", params);
+        const current = try scope.pushCall(recv, "[]", params.items);
 
         const op = self.stringFromId(node.*.binary_operator);
-        var op_params: std.ArrayList(*Insn) = .empty;
-        try op_params.append(self.allocator, try self.compileNode(scope, node.*.value));
-        const updated = try scope.pushCall(current, op, op_params);
+        const updated = try scope.pushCall(current, op, &.{try self.compileNode(scope, node.*.value)});
 
         var write_params: std.ArrayList(*Insn) = .empty;
+        defer write_params.deinit(self.allocator);
         try write_params.appendSlice(self.allocator, params.items);
         try write_params.append(self.allocator, updated);
-        _ = try scope.pushCall(recv, "[]=", write_params);
+        _ = try scope.pushCall(recv, "[]=", write_params.items);
 
         return updated;
     }
@@ -1266,12 +1241,13 @@ pub const Compiler = struct {
 
         var flags: ir.CallFlags = .{ .self_call = false };
         const recv = try self.compileNode(scope, node.*.receiver);
-        const params: std.ArrayList(*Insn) = if (node.*.arguments) |argnode|
+        var params: std.ArrayList(*Insn) = if (node.*.arguments) |argnode|
             try self.compileArguments(scope, argnode, &flags)
         else
             .empty;
+        defer params.deinit(self.allocator);
 
-        const value = try scope.pushCall(recv, "[]", params);
+        const value = try scope.pushCall(recv, "[]", params.items);
         const cmp = try scope.pushTest(value);
 
         const on_true = try scope.newBlock();
@@ -1291,9 +1267,10 @@ pub const Compiler = struct {
         scope.setCurrentBlock(on_false);
         const rhs = try self.compileNode(scope, node.*.value);
         var write_params: std.ArrayList(*Insn) = .empty;
+        defer write_params.deinit(self.allocator);
         try write_params.appendSlice(self.allocator, params.items);
         try write_params.append(self.allocator, rhs);
-        _ = try scope.pushCall(recv, "[]=", write_params);
+        _ = try scope.pushCall(recv, "[]=", write_params.items);
         try scope.pushJump(merge);
 
         // Truthy: the existing element carries straight through.
@@ -1313,10 +1290,7 @@ pub const Compiler = struct {
         const current_value = try scope.pushInstanceVariableRead(target, self.stringFromId(node.*.name));
         const op = self.stringFromId(node.*.binary_operator);
 
-        var params: std.ArrayList(*Insn) = .empty;
-        try params.append(self.allocator, (try self.compileNode(scope, node.*.value)));
-
-        const new_value = try scope.pushCall(current_value, op, params);
+        const new_value = try scope.pushCall(current_value, op, &.{try self.compileNode(scope, node.*.value)});
         _ = try scope.pushInstanceVariableWrite(target, self.stringFromId(node.*.name), new_value);
         return new_value;
     }
@@ -1335,13 +1309,13 @@ pub const Compiler = struct {
 
     fn compilePrimitiveCall(cc: *Compiler, scope: *Scope, node: *const c.pm_call_node_t, name: []const u8, tbl: []const primitive.Builtin) !*Insn {
         var params: std.ArrayList(*Insn) = .empty;
+        defer params.deinit(cc.allocator);
         if (node.*.arguments) |argnode| {
             const args = argnode.*.arguments.nodes[0..argnode.*.arguments.size];
             for (args) |arg| try params.append(cc.allocator, try cc.compileNode(scope, arg));
         }
 
         if (primitive.Inlined.lookup(name)) |inl| {
-            defer params.deinit(cc.allocator);
             try cc.checkPrimitiveArity(name, params.items.len, inl.arity());
             return switch (inl) {
                 .rb_builtin_fixnum_inc => try scope.pushFixnumAddImm(params.items[0], 1),
@@ -1351,13 +1325,12 @@ pub const Compiler = struct {
         }
 
         const index = primitive.indexOf(tbl, name) orelse {
-            params.deinit(cc.allocator);
             std.debug.print("unknown Primitive.{s}\n", .{name});
             return error.NotImplementedError;
         };
         try cc.checkPrimitiveArity(name, params.items.len, tbl[index].arity);
 
-        return try scope.pushInvokeBuiltin(index, name, params);
+        return try scope.pushInvokeBuiltin(index, name, params.items);
     }
 
     fn checkPrimitiveArity(_: *Compiler, name: []const u8, given: usize, want: u8) !void {
@@ -1608,7 +1581,7 @@ pub const Compiler = struct {
         // This arm jumps to merge first, so it is merge's predecessor 0 — the phi lists
         // its value first to match.
         scope.setCurrentBlock(do_call);
-        const tos = try scope.pushCall(val, "to_s", .empty);
+        const tos = try scope.pushCall(val, "to_s", &.{});
         const converted = try scope.pushAnyToString(val, tos);
         try scope.pushJump(merge);
 
@@ -1677,10 +1650,7 @@ pub const Compiler = struct {
             try scope.pushGetLocal(try scope.pushGetEp(depth), offset);
 
         const op = cc.stringFromId(node.*.binary_operator);
-        var params: std.ArrayList(*Insn) = .empty;
-        try params.append(cc.allocator, (try cc.compileNode(scope, node.*.value)));
-
-        const result = try scope.pushCall(recv, op, params);
+        const result = try scope.pushCall(recv, op, &.{try cc.compileNode(scope, node.*.value)});
 
         if (depth == 0) {
             try scope.writeVariable(name, scope.currentBlock(), result);
@@ -1944,9 +1914,7 @@ pub const Compiler = struct {
 
         scope.setCurrentBlock(coerce);
         const fcore = try scope.pushLoadFrozenCore();
-        var call_params: std.ArrayList(*Insn) = .empty;
-        try call_params.append(cc.allocator, value);
-        const coerced = try scope.pushCall(fcore, "coerce_to_ary", call_params);
+        const coerced = try scope.pushCall(fcore, "coerce_to_ary", &.{value});
         try scope.pushJump(merge);
 
         try scope.sealBlock(merge);
@@ -2555,7 +2523,7 @@ test "an instruction carries the position of the expression it came from" {
 
     // The second literal, on the next line: `22` starts at column 4 there too, so
     // the line is what separates them.
-    const second = findInsn(cfg, .call).?.data.call.params.items[0];
+    const second = findInsn(cfg, .call).?.data.call.params[0];
     try testing.expectEqual(source.LineColumn{ .line = 2, .column = 4 }, table.locate(second.origin).?.pos);
     try testing.expectEqualStrings("22", table.snippet(second.origin));
 }

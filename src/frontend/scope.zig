@@ -478,8 +478,8 @@ pub const Scope = struct {
         } });
     }
 
-    pub fn pushCall(self: *Scope, recv: *Insn, name: []const u8, params: std.ArrayList(*Insn)) !*Insn {
-        return try self.pushCallWithBlock(recv, name, params, null, .{});
+    pub fn pushCall(self: *Scope, recv: *Insn, name: []const u8, args: []const *Insn) !*Insn {
+        return try self.pushCallWithBlock(recv, name, args, null, .{});
     }
 
     pub fn pushMakeBlock(self: *Scope, self_op: *Insn, cref: *Insn, block: *Insn, func: *Function) !*Insn {
@@ -509,19 +509,19 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .setiv = .{ .recv = recv, .name = name, .value = value } });
     }
 
-    pub fn pushInvokeBlock(self: *Scope, block: *Insn, self_op: *Insn, params: std.ArrayList(*Insn)) !*Insn {
+    pub fn pushInvokeBlock(self: *Scope, block: *Insn, self_op: *Insn, args: []const *Insn) !*Insn {
         return try self.pushInsn(.{ .invokeblock = .{
             .block = block,
             .self = self_op,
-            .params = params,
+            .params = try self.allocator.dupe(*Insn, args),
         } });
     }
 
-    pub fn pushInvokeBuiltin(self: *Scope, index: u16, name: []const u8, params: std.ArrayList(*Insn)) !*Insn {
+    pub fn pushInvokeBuiltin(self: *Scope, index: u16, name: []const u8, args: []const *Insn) !*Insn {
         return try self.pushInsn(.{ .invokebuiltin = .{
             .index = index,
             .name = name,
-            .params = params,
+            .params = try self.allocator.dupe(*Insn, args),
         } });
     }
 
@@ -529,20 +529,20 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .fixnum_add_imm = .{ .src = src, .imm = imm } });
     }
 
-    pub fn pushCallWithBlock(self: *Scope, recv: *Insn, name: []const u8, params: std.ArrayList(*Insn), block: ?*Insn, flags: ir.CallFlags) !*Insn {
+    pub fn pushCallWithBlock(self: *Scope, recv: *Insn, name: []const u8, args: []const *Insn, block: ?*Insn, flags: ir.CallFlags) !*Insn {
         return try self.pushInsn(.{ .call = .{
             .recv = recv,
             .name = name,
-            .params = params,
+            .params = try self.allocator.dupe(*Insn, args),
             .block = block,
             .flags = flags,
         } });
     }
 
     pub fn pushPhi(self: *Scope, params: std.ArrayList(*Insn)) !*Insn {
-        return try self.pushInsn(.{ .phi = .{
-            .params = params,
-        } });
+        // Phi keeps its ArrayList: Braun appends operands during sealing, and the
+        // explicit-phi builders hand over a list they own.
+        return try self.pushInsn(.{ .phi = .{ .params = params } });
     }
 
     pub fn pushGetParam(self: *Scope, index: usize) !*Insn {
@@ -553,11 +553,11 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .param_layout = .{} });
     }
 
-    pub fn pushGatherRest(self: *Scope, layout: *Insn, first: u16, slots: std.ArrayList(*Insn)) !*Insn {
+    pub fn pushGatherRest(self: *Scope, layout: *Insn, first: u16, slots: []const *Insn) !*Insn {
         return try self.pushInsn(.{ .gather_rest = .{
             .layout = layout,
             .first = first,
-            .slots = slots,
+            .slots = try self.allocator.dupe(*Insn, slots),
         } });
     }
 

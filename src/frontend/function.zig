@@ -2233,11 +2233,6 @@ fn compileScopeInner(allocator: std.mem.Allocator, code: []const u8, builtin_tab
 
 // Build a call-arg list the way compiler.zig does: the ArrayList is handed to
 // the instruction, which owns it and frees it (with the same allocator) later.
-fn argList(mem: std.mem.Allocator, items: []const *Insn) !std.ArrayList(*Insn) {
-    var list: std.ArrayList(*Insn) = .empty;
-    try list.appendSlice(mem, items);
-    return list;
-}
 
 /// The CFG plus handles to the SSA defs the liveness test asserts against.
 /// Captured during construction (the only time the scope is live) so the test
@@ -2287,7 +2282,7 @@ fn buildFunc(mem: std.mem.Allocator) !BuiltFunc {
     // isn't otherwise used until the body; n is used by the condition below.
     const acc_h = try scope.readVariable("acc", header);
     const n_h = try scope.readVariable("n", header);
-    const lt = try scope.pushCall(n_h, "<", try argList(mem, &.{try scope.pushLoadi(1)}));
+    const lt = try scope.pushCall(n_h, "<", &.{try scope.pushLoadi(1)});
     const pred = try scope.pushTest(lt);
     try scope.pushCond(pred, exit, body); // n<1 → exit, else → body
 
@@ -2296,9 +2291,9 @@ fn buildFunc(mem: std.mem.Allocator) !BuiltFunc {
     scope.setCurrentBlock(body);
     const acc_b = try scope.readVariable("acc", body);
     const n_b = try scope.readVariable("n", body);
-    const acc_next = try scope.pushCall(acc_b, "*", try argList(mem, &.{n_b})); // r14
+    const acc_next = try scope.pushCall(acc_b, "*", &.{n_b}); // r14
     try scope.writeVariable("acc", body, acc_next);
-    const n_next = try scope.pushCall(n_b, "-", try argList(mem, &.{try scope.pushLoadi(1)})); // r15
+    const n_next = try scope.pushCall(n_b, "-", &.{try scope.pushLoadi(1)}); // r15
     try scope.writeVariable("n", body, n_next);
     try scope.pushJump(header); // back edge: header's 2nd predecessor
 
@@ -2310,7 +2305,7 @@ fn buildFunc(mem: std.mem.Allocator) !BuiltFunc {
     scope.setCurrentBlock(exit);
     const acc_x = try scope.readVariable("acc", exit);
     const a_x = try scope.readVariable("a", exit);
-    _ = try scope.pushLeave(try scope.pushCall(a_x, "+", try argList(mem, &.{acc_x})));
+    _ = try scope.pushLeave(try scope.pushCall(a_x, "+", &.{acc_x}));
 
     return .{
         .cfg = try scope.cfg(mem),

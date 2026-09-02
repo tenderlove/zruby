@@ -587,7 +587,7 @@ test "Scope: a call clobbers the env chain so loads do not forward across it" {
 
     // An opaque call (effect Any) clobbers Locals among other heaps.
     const recv = try scope.pushLoadi(0);
-    _ = try scope.pushCall(recv, "foo", .empty);
+    _ = try scope.pushCall(recv, "foo", &.{});
 
     const read = try scope.pushGetLocal(ep, 0);
     _ = try scope.pushLeave(read);
@@ -658,7 +658,7 @@ test "forwarding: a call between the store and the load stops the walk" {
     _ = try scope.pushInstanceVariableWrite(recv, "@x", val);
 
     // Arbitrary user code: it could assign `@x` itself.
-    _ = try scope.pushCall(recv, "foo", .empty);
+    _ = try scope.pushCall(recv, "foo", &.{});
 
     const read = try scope.pushInstanceVariableRead(recv, "@x");
     _ = try scope.pushLeave(read);
@@ -700,7 +700,7 @@ test "forwarding: a second load of the same ivar reuses the first" {
     const recv = try scope.pushLoadi(0);
     const first = try scope.pushInstanceVariableRead(recv, "@x");
     const second = try scope.pushInstanceVariableRead(recv, "@x");
-    _ = try scope.pushCall(first, "+", .empty);
+    _ = try scope.pushCall(first, "+", &.{});
     _ = try scope.pushLeave(second);
     try scope.sealBlock(scope.currentBlock());
 
@@ -729,13 +729,13 @@ test "forwarding: loads in opposite arms of a branch do not feed each other" {
 
     scope.setCurrentBlock(b_then);
     const then_read = try scope.pushInstanceVariableRead(recv, "@x");
-    _ = try scope.pushCall(then_read, "puts", .empty);
+    _ = try scope.pushCall(then_read, "puts", &.{});
     try scope.pushJump(b_exit);
     try scope.sealBlock(b_then);
 
     scope.setCurrentBlock(b_else);
     const else_read = try scope.pushInstanceVariableRead(recv, "@x");
-    _ = try scope.pushCall(else_read, "puts", .empty);
+    _ = try scope.pushCall(else_read, "puts", &.{});
     try scope.pushJump(b_exit);
     try scope.sealBlock(b_else);
 

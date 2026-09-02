@@ -907,7 +907,7 @@ const LirAssembler = struct {
     ) !void {
         const pos = insn.resolve().id;
 
-        const argc = ib.params.items.len; // no implicit receiver
+        const argc = ib.params.len; // no implicit receiver
         if (argc > max_args) return error.TooManyArguments;
 
         const saved = out.save_sets.get(pos);
@@ -916,7 +916,7 @@ const LirAssembler = struct {
         var parallel: std.ArrayList(Move) = .empty;
         defer parallel.deinit(out.arena);
         var op: Op = .{};
-        for (ib.params.items, 0..) |param, i| {
+        for (ib.params, 0..) |param, i| {
             try passArg(out.arena, &parallel, &op, out.layout, param, arg(@intCast(i)));
         }
         try out.emitParallel(mem, parallel.items);
@@ -942,7 +942,7 @@ const LirAssembler = struct {
         var parallel: std.ArrayList(Move) = .empty;
         defer parallel.deinit(out.arena);
         var op: Op = .{};
-        for (gr.slots.items, 0..) |slot, j| {
+        for (gr.slots, 0..) |slot, j| {
             try passArg(out.arena, &parallel, &op, out.layout, slot, arg(@intCast(gr.first + j)));
         }
         try out.emitParallel(mem, parallel.items);
@@ -1079,7 +1079,7 @@ const LirAssembler = struct {
     ) !void {
         const pos = insn.resolve().id;
 
-        const argc = ib.params.items.len + 1; // +1 for the self slot
+        const argc = ib.params.len + 1; // +1 for the self slot
         if (argc > max_args) return error.TooManyArguments;
 
         const saved = out.save_sets.get(pos);
@@ -1089,7 +1089,7 @@ const LirAssembler = struct {
         defer parallel.deinit(out.arena);
         var op: Op = .{};
         try passArg(out.arena, &parallel, &op, out.layout, ib.self, arg(0));
-        for (ib.params.items, 0..) |param, i| {
+        for (ib.params, 0..) |param, i| {
             try passArg(out.arena, &parallel, &op, out.layout, param, arg(@intCast(i + 1)));
         }
         try passArg(out.arena, &parallel, &op, out.layout, ib.block, blk_transfer);
@@ -1109,7 +1109,7 @@ const LirAssembler = struct {
     ) !void {
         const pos = insn.resolve().id;
 
-        const argc = call.params.items.len + 1; // +1 for the receiver
+        const argc = call.params.len + 1; // +1 for the receiver
 
         const saved = out.save_sets.get(pos);
         try out.emitPushRun(mem, saved);
@@ -1121,9 +1121,9 @@ const LirAssembler = struct {
         // top, so the last argument is at `back == 2` and the count at `back == 1`
         // (see `homeOf`). Emitted before the argument parcopy so a value still
         // sitting in an argument register is read intact.
-        const reg_params = @min(call.params.items.len, max_args - 1);
-        const overflow = call.params.items.len - reg_params;
-        for (call.params.items[reg_params..]) |param| {
+        const reg_params = @min(call.params.len, max_args - 1);
+        const overflow = call.params.len - reg_params;
+        for (call.params[reg_params..]) |param| {
             switch (out.layout.homeOf(param)) {
                 .reg => |r| try out.append(mem, param, .{ .pusharg = .{ .src = r } }),
                 .slot => |s| {
@@ -1150,7 +1150,7 @@ const LirAssembler = struct {
         defer parallel.deinit(out.arena);
         var op: Op = .{};
         try passArg(out.arena, &parallel, &op, out.layout, call.recv, arg(0));
-        for (call.params.items[0..reg_params], 0..) |param, i| {
+        for (call.params[0..reg_params], 0..) |param, i| {
             try passArg(out.arena, &parallel, &op, out.layout, param, arg(@intCast(i + 1)));
         }
         // The block rides the same parallel copy into its staging register: its

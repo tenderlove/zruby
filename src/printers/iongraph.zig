@@ -343,7 +343,7 @@ pub const IonGraph = struct {
                 try w.print(" ", .{});
                 try writeRef(w, i.recv);
                 try w.print(", %{s}", .{i.name});
-                for (i.params.items) |p| {
+                for (i.params) |p| {
                     try w.print(", ", .{});
                     try writeRef(w, p);
                 }
@@ -359,7 +359,7 @@ pub const IonGraph = struct {
             .define_module => |i| try w.print(" %{s}", .{i.name}),
             .invokebuiltin => |i| {
                 try w.print(" %{s}", .{i.name});
-                for (i.params.items) |p| {
+                for (i.params) |p| {
                     try w.print(", ", .{});
                     try writeRef(w, p);
                 }

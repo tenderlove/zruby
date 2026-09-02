@@ -319,7 +319,7 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             try w.print(" = call ", .{});
             try printOpnd(i.recv, w);
             try w.print(", %{s}", .{i.name});
-            for (i.params.items) |p| {
+            for (i.params) |p| {
                 try w.print(", ", .{});
                 try printOpnd(p, w);
             }
@@ -375,7 +375,7 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
         .invokebuiltin => |i| {
             try printOpnd(insn, w);
             try w.print(" = invokebuiltin %{s}", .{i.name});
-            for (i.params.items) |p| {
+            for (i.params) |p| {
                 try w.print(", ", .{});
                 try printOpnd(p, w);
             }

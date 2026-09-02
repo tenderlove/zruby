@@ -149,7 +149,7 @@ pub const Instruction = union(InstructionName) {
     call: struct {
         recv: *Insn,
         name: []const u8,
-        params: std.ArrayList(*Insn),
+        params: []*Insn,
         block: ?*Insn = null,
         flags: CallFlags = .{},
     },
@@ -212,13 +212,13 @@ pub const Instruction = union(InstructionName) {
     invokeblock: struct {
         block: *Insn,
         self: *Insn,
-        params: std.ArrayList(*Insn),
+        params: []*Insn,
     },
 
     invokebuiltin: struct {
         index: u16,
         name: []const u8,
-        params: std.ArrayList(*Insn),
+        params: []*Insn,
     },
 
     fixnum_add_imm: struct {
@@ -235,7 +235,7 @@ pub const Instruction = union(InstructionName) {
     gather_rest: struct {
         layout: *Insn,
         first: u16,
-        slots: std.ArrayList(*Insn),
+        slots: []*Insn,
     },
 
     get_ep: struct {
@@ -372,6 +372,9 @@ pub const Instruction = union(InstructionName) {
     },
 
     phi: struct {
+        // The one genuinely dynamic operand list: Braun SSA appends phi operands
+        // incrementally as predecessors are discovered/sealed, so this stays an
+        // ArrayList while the call family carries plain slices.
         params: std.ArrayList(*Insn),
     },
 
@@ -404,6 +407,8 @@ pub const Instruction = union(InstructionName) {
                         // the optional operand is actually present (a blockless call).
                         if (@field(payload, name)) |p| iter.setFixed(fixed, p);
                         fixed += 1;
+                    } else if (F == []*Insn) {
+                        iter.rest = @field(payload, name);
                     } else if (F == std.ArrayList(*Insn)) {
                         iter.rest = @field(payload, name).items;
                     }
@@ -426,6 +431,8 @@ pub const Instruction = union(InstructionName) {
                         slot.* = f(ctx, slot.*);
                     } else if (F == ?*Insn) {
                         if (@field(payload, name)) |p| @field(payload, name) = f(ctx, p);
+                    } else if (F == []*Insn) {
+                        for (@field(payload, name)) |*p| p.* = f(ctx, p.*);
                     } else if (F == std.ArrayList(*Insn)) {
                         for (@field(payload, name).items) |*p| p.* = f(ctx, p.*);
                     }
@@ -592,11 +599,11 @@ pub const Instruction = union(InstructionName) {
 
     pub fn deinit(self: *Instruction, alloc: std.mem.Allocator) void {
         switch (self.*) {
-            .call => |*x| x.params.deinit(alloc),
+            .call => |*x| alloc.free(x.params),
             .phi => |*x| x.params.deinit(alloc),
-            .invokeblock => |*x| x.params.deinit(alloc),
-            .invokebuiltin => |*x| x.params.deinit(alloc),
-            .gather_rest => |*x| x.slots.deinit(alloc),
+            .invokeblock => |*x| alloc.free(x.params),
+            .invokebuiltin => |*x| alloc.free(x.params),
+            .gather_rest => |*x| alloc.free(x.slots),
             else => {},
         }
     }
@@ -664,7 +671,7 @@ test "inputIter: call yields recv then params in order" {
     try params.append(alloc, &arg0);
     try params.append(alloc, &arg1);
 
-    const insn: Instruction = .{ .call = .{ .recv = &recv, .name = "+", .params = params } };
+    const insn: Instruction = .{ .call = .{ .recv = &recv, .name = "+", .params = params.items } };
 
     var it = insn.inputIter();
     try std.testing.expectEqual(&recv, it.next().?);
@@ -772,7 +779,7 @@ test "inputIter: empty phi and empty call params yield only the head" {
 
     // A call with no args still yields its receiver.
     var recv = dummyNode(0);
-    const call: Instruction = .{ .call = .{ .recv = &recv, .name = "foo", .params = .empty } };
+    const call: Instruction = .{ .call = .{ .recv = &recv, .name = "foo", .params = &.{} } };
     var cit = call.inputIter();
     try std.testing.expectEqual(&recv, cit.next().?);
     try std.testing.expectEqual(null, cit.next());
@@ -843,7 +850,7 @@ test "inputIter: a call with a block yields recv, block, then params" {
     defer params.deinit(alloc);
     try params.append(alloc, &arg0);
 
-    const insn: Instruction = .{ .call = .{ .recv = &recv, .name = "each", .params = params, .block = &blk } };
+    const insn: Instruction = .{ .call = .{ .recv = &recv, .name = "each", .params = params.items, .block = &blk } };
 
     // The block is a real operand the register allocator must keep live to the
     // call — the staging copy reads it there.
