@@ -6347,6 +6347,16 @@ test "constant target node" {
     try testing.expectEqual(Value.fromInt(3), result);
 }
 
+test "array target" {
+    const mem = testing.allocator;
+
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const result = try vm.evalString(mem, "foo = []; foo[0] ||= 123; foo[0]");
+    try testing.expectEqual(Value.fromInt(123), result);
+}
+
 test "multiple assignment coerces non-arrays via FrozenCore#__coerce_to_ary" {
     const mem = testing.allocator;
 

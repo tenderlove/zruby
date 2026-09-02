@@ -147,6 +147,7 @@ pub const Compiler = struct {
             c.PM_GLOBAL_VARIABLE_WRITE_NODE => try cc.compileGlobalVariableWriteNode(scope, @ptrCast(node)),
             c.PM_HASH_NODE => try cc.compileHashNode(scope, @ptrCast(node)),
             c.PM_IF_NODE => try cc.compileIfNode(scope, @ptrCast(node)),
+            c.PM_INDEX_OR_WRITE_NODE => try cc.compileIndexOrWriteNode(scope, @ptrCast(node)),
             c.PM_INSTANCE_VARIABLE_OPERATOR_WRITE_NODE => try cc.compileInstanceVariableOperatorWriteNode(scope, @ptrCast(node)),
             c.PM_INSTANCE_VARIABLE_READ_NODE => try cc.compileInstanceVariableReadNode(scope, @ptrCast(node)),
             c.PM_INSTANCE_VARIABLE_WRITE_NODE => try cc.compileInstanceVariableWriteNode(scope, @ptrCast(node)),
@@ -1159,6 +1160,60 @@ pub const Compiler = struct {
                 return try scope.pushPhi(phi_params);
             }
         }
+    }
+
+    fn compileIndexOrWriteNode(self: *Compiler, scope: *Scope, node: *const c.pm_index_or_write_node_t) !*Insn {
+        // `base.flags` here holds `pm_call_node_flags`. Of the four that can appear,
+        // only SAFE_NAVIGATION (`a&.[k] ||= v`, which must no-op when `a` is nil)
+        // changes the lowering, and we don't handle it yet. VARIABLE_CALL never
+        // applies to an index, and ATTRIBUTE_WRITE / IGNORE_VISIBILITY don't affect
+        // the `[]` / `[]=` dispatch we emit — so we mask for SAFE_NAVIGATION alone
+        // rather than bailing on any nonzero flag (the field also carries the common
+        // NEWLINE bit and prism internals).
+        if ((node.*.base.flags & c.PM_CALL_NODE_FLAGS_SAFE_NAVIGATION) != 0) return try self.notImplemented(@ptrCast(node));
+
+        var flags: ir.CallFlags = .{ .self_call = false };
+        const recv = try self.compileNode(scope, node.*.receiver);
+        const params: std.ArrayList(*Insn) = if (node.*.arguments) |argnode|
+            try self.compileArguments(scope, argnode, &flags)
+        else
+            .empty;
+
+        const value = try scope.pushCall(recv, "[]", params);
+        const cmp = try scope.pushTest(value);
+
+        const on_true = try scope.newBlock();
+        const on_false = try scope.newBlock();
+        const merge = try scope.newBlock();
+
+        try scope.pushCond(cmp, on_true, on_false);
+
+        // nobody else can jump to these blocks, so seal them
+        try scope.sealBlock(on_true);
+        try scope.sealBlock(on_false);
+
+        // Falsy: evaluate the RHS and store it with `[]=`, reusing the receiver
+        // and index arguments already computed above. The assignment expression's
+        // value is the RHS itself, not whatever `[]=` returns. This arm jumps to
+        // merge first, so it is merge's predecessor 0 — the phi lists it first.
+        scope.setCurrentBlock(on_false);
+        const rhs = try self.compileNode(scope, node.*.value);
+        var write_params: std.ArrayList(*Insn) = .empty;
+        try write_params.appendSlice(self.allocator, params.items);
+        try write_params.append(self.allocator, rhs);
+        _ = try scope.pushCall(recv, "[]=", write_params);
+        try scope.pushJump(merge);
+
+        // Truthy: the existing element carries straight through.
+        scope.setCurrentBlock(on_true);
+        try scope.pushJump(merge);
+
+        try scope.sealBlock(merge);
+        scope.setCurrentBlock(merge);
+
+        var phi_params: std.ArrayList(*Insn) = .empty;
+        try phi_params.appendSlice(self.allocator, &.{ rhs, value });
+        return try scope.pushPhi(phi_params);
     }
 
     fn compileInstanceVariableOperatorWriteNode(self: *Compiler, scope: *Scope, node: *const c.pm_instance_variable_operator_write_node_t) !*Insn {
