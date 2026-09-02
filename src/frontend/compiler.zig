@@ -130,6 +130,7 @@ pub const Compiler = struct {
             c.PM_AND_NODE => try cc.compileAndNode(scope, @ptrCast(node)),
             c.PM_ARRAY_NODE => try cc.compileArrayNode(scope, @ptrCast(node)),
             c.PM_BEGIN_NODE => try cc.compileBeginNode(scope, @ptrCast(node)),
+            c.PM_RETRY_NODE => try cc.compileRetryNode(scope, @ptrCast(node)),
             c.PM_BREAK_NODE => try cc.compileBreakNode(scope, @ptrCast(node)),
             c.PM_CALL_NODE => try cc.compileCallNode(scope, @ptrCast(node)),
             c.PM_CLASS_NODE => try cc.compileClassNode(scope, @ptrCast(node)),
@@ -211,6 +212,15 @@ pub const Compiler = struct {
         }
     }
 
+    fn compileRetryNode(cc: *Compiler, scope: *Scope, node: *const c.pm_retry_node_t) !*Insn {
+        if (scope.retry_stack.items.len == 0) return try cc.notImplemented(@ptrCast(node));
+        const target = scope.retry_stack.items[scope.retry_stack.items.len - 1];
+        try scope.pushSetException(target.saved);
+        const sentinel = try scope.pushLoadNil();
+        try scope.pushJump(target.body);
+        return sentinel;
+    }
+
     /// Spill every local into its env slot, so the pad can reload them after a
     /// raise. Entry seeding means each one already has an SSA definition.
     fn seedEnv(cc: *Compiler, scope: *Scope) !void {
@@ -239,7 +249,9 @@ pub const Compiler = struct {
         const exit = try scope.newBlock();
 
         try scope.pushJump(body_entry);
-        try scope.sealBlock(body_entry);
+        // `body_entry` is left unsealed: `retry` can add a back-edge to it, so the
+        // caller seals it once its predecessors are all known (after the rescue
+        // arms). A region with no `retry` just seals it right away.
         // Nothing jumps to the pad. Sealing it now is what tells the phi
         // construction not to wait for predecessors that never arrive.
         try scope.sealBlock(pad);
@@ -362,6 +374,8 @@ pub const Compiler = struct {
         const self_val = try scope.readVariable("self", scope.currentBlock());
         _ = try scope.pushLeave(try scope.pushCall(self_val, "raise", &.{exc}));
 
+        try scope.retry_stack.append(cc.allocator, .{ .body = region.body_entry, .saved = saved });
+
         // One value per path that reaches `exit`, in the order those paths jump to
         // it, which is the order `exit` recorded its predecessors in.
         var phi_params: std.ArrayList(*Insn) = .empty;
@@ -386,6 +400,10 @@ pub const Compiler = struct {
                 try phi_params.append(cc.allocator, val);
             }
         }
+
+        // All `retry` back-edges have been emitted; `body_entry` can seal now.
+        _ = scope.retry_stack.pop();
+        try scope.sealBlock(region.body_entry);
 
         try scope.sealBlock(exit);
         scope.setCurrentBlock(exit);
@@ -418,6 +436,7 @@ pub const Compiler = struct {
         try cc.seedEnv(scope);
 
         const region = try cc.openRegion(scope);
+        try scope.sealBlock(region.body_entry);
 
         const outer_depth = scope.ensure_depth;
         const outer_floor = scope.ensure_loop_floor;

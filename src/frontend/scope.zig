@@ -42,6 +42,11 @@ pub const Scope = struct {
         rescue_floor: usize,
     };
 
+    pub const RetryTarget = struct {
+        body: *BasicBlock,
+        saved: *Insn,
+    };
+
     insn_id: usize = 0,
     block_name: usize = 0,
     loop_var_seq: u32 = 0,
@@ -80,6 +85,7 @@ pub const Scope = struct {
     incomplete_phis: std.AutoHashMapUnmanaged(*BasicBlock, std.StringHashMapUnmanaged(*Insn)) = .empty,
     loop_stack: std.ArrayList(LoopFrame) = .empty,
     rescue_saved: std.ArrayList(*Insn) = .empty,
+    retry_stack: std.ArrayList(RetryTarget) = .empty,
 
     next_mem_id: usize = 0,
     entry_mem: [TrackedHeap.count]*MemoryAccess = undefined,
@@ -871,6 +877,7 @@ pub const Scope = struct {
 
         self.loop_stack.deinit(self.allocator);
         self.rescue_saved.deinit(self.allocator);
+        self.retry_stack.deinit(self.allocator);
 
         // Blocks and children are typically owned by a CFG at this point
         // (both moved out via toOwnedSlice in `cfg()`), leaving empty
