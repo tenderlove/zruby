@@ -749,6 +749,39 @@ pub const Compiler = struct {
         return try scope.pushGuardLayout(try scope.pushPhi(arr_params), .array);
     }
 
+    /// Coerce a splat source to a *fresh, mutable* Array — CRuby's `splatarray true`,
+    /// for `[*foo]` (and multiple assignment). The difference from `coerceToArray`
+    /// is the Array arm: `Array#to_a` returns self, so an existing Array (frozen or
+    /// not) must be duped, otherwise the new literal would alias — and mutate — its
+    /// source. A non-Array goes through `coerce_to_a`, which fabricates a new Array.
+    fn splatToNewArray(cc: *Compiler, scope: *Scope, value: *Insn) !*Insn {
+        const already = try scope.newBlock();
+        const coerce = try scope.newBlock();
+        const merge = try scope.newBlock();
+        try scope.pushCond(try scope.pushIsLayout(value, .array), already, coerce);
+        try scope.sealBlock(already);
+        try scope.sealBlock(coerce);
+
+        // Already an Array: dup it so the literal owns a distinct, mutable copy.
+        scope.setCurrentBlock(already);
+        const duped = try scope.pushDup(value, .array);
+        try scope.pushJump(merge);
+
+        scope.setCurrentBlock(coerce);
+        const fcore = try scope.pushLoadFrozenCore();
+        var call_params: std.ArrayList(*Insn) = .empty;
+        try call_params.append(cc.allocator, value);
+        const coerced = try scope.pushCall(fcore, "coerce_to_a", call_params);
+        try scope.pushJump(merge);
+
+        try scope.sealBlock(merge);
+        scope.setCurrentBlock(merge);
+        // Predecessor order: `already` (duped) first, then `coerce`.
+        var arr_params: std.ArrayList(*Insn) = .empty;
+        try arr_params.appendSlice(cc.allocator, &.{ duped, coerced });
+        return try scope.pushGuardLayout(try scope.pushPhi(arr_params), .array);
+    }
+
     /// Store each defined local into this frame's env area ahead of a
     /// call-with-block: `get_ep 0` resolves our own env, and each local writes to
     /// the slot at its local-table index via `setlocal`.
@@ -1378,11 +1411,20 @@ pub const Compiler = struct {
     }
 
     fn compileArrayNode(self: *Compiler, scope: *Scope, node: *const c.pm_array_node_t) !*Insn {
-        const size = try scope.pushLoadi(node.elements.size);
+        const n = node.*.elements.size;
+
+        if (n == 1 and c.PM_NODE_TYPE(node.*.elements.nodes[0]) == c.PM_SPLAT_NODE) {
+            const splat: *const c.pm_splat_node_t = @ptrCast(node.*.elements.nodes[0]);
+            const expr = splat.*.expression orelse return error.NotImplementedError;
+            return try self.splatToNewArray(scope, try self.compileNode(scope, expr));
+        }
+
+        const size = try scope.pushLoadi(n);
         const array = try scope.pushNewArray(size);
-        if (node.elements.size > 0) {
-            const elements = node.*.elements.nodes[0..node.elements.size];
+        if (n > 0) {
+            const elements = node.*.elements.nodes[0..n];
             for (elements, 0..) |element, i| {
+                if (c.PM_NODE_TYPE(element) == c.PM_SPLAT_NODE) return error.NotImplementedError;
                 const val = try self.compileNode(scope, element);
                 const key = try scope.pushLoadi(i);
                 try scope.pushAset(array, key, val);
