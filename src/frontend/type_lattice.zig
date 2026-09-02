@@ -105,7 +105,7 @@ fn transfer(insn: *Insn, types: []const TypeSet) TypeSet {
         .loadi, .fixnum_add_imm => .initOne(.fixnum),
         .loadfloat => .initOne(.flonum),
         // `anytostring` is `rb_obj_as_string_result`: a String or nothing.
-        .loadstr, .dupstr, .anytostring, .concatstring => .initOne(.string),
+        .loadstr, .anytostring, .concatstring => .initOne(.string),
         .loadsym => .initOne(.symbol),
         .loadnil => .initOne(.nil),
         .loadtrue => .initOne(.true_),
@@ -124,7 +124,7 @@ fn transfer(insn: *Insn, types: []const TypeSet) TypeSet {
             return set;
         },
 
-        .guardlayout => |x| {
+        inline .dup, .guardlayout => |x| {
             const atom = atomForLayout(x.layout) orelse return types[x.in.resolve().id];
             return .initOne(atom);
         },

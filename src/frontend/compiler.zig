@@ -1501,7 +1501,7 @@ pub const Compiler = struct {
             }
             const joined = try scope.pushLoadString(bytes.items);
             if ((node.*.base.flags & c.PM_INTERPOLATED_STRING_NODE_FLAGS_FROZEN) != 0) return joined;
-            return try scope.pushDupStr(joined);
+            return try scope.pushDup(joined, .string);
         }
 
         var acc: ?*Insn = null;
@@ -1520,7 +1520,7 @@ pub const Compiler = struct {
         const result = acc orelse try scope.pushLoadString("");
 
         if (result.data == .concatstring) return result;
-        return try scope.pushDupStr(result);
+        return try scope.pushDup(result, .string);
     }
 
     fn compileObjToString(cc: *Compiler, scope: *Scope, val: *Insn) !*Insn {
@@ -1576,7 +1576,7 @@ pub const Compiler = struct {
         // Prism stamps this from the file's `frozen_string_literal` comment, so a
         // literal that stays mutable needs its own copy on every evaluation.
         if ((node.*.base.flags & c.PM_STRING_FLAGS_FROZEN) != 0) return str;
-        return try scope.pushDupStr(str);
+        return try scope.pushDup(str, .string);
     }
 
     fn compileSymbolNode(_: *Compiler, scope: *Scope, node: *const c.pm_symbol_node_t) !*Insn {
@@ -2141,12 +2141,12 @@ test "the frozen_string_literal comment decides whether a literal is copied" {
     );
     defer frozen.deinit();
     try testing.expectEqual(1, countInsn(frozen, .loadstr));
-    try testing.expectEqual(0, countInsn(frozen, .dupstr));
+    try testing.expectEqual(0, countInsn(frozen, .dup));
 
     const mutable = try compileString(testing.allocator, "\"x\"");
     defer mutable.deinit();
     try testing.expectEqual(1, countInsn(mutable, .loadstr));
-    try testing.expectEqual(1, countInsn(mutable, .dupstr));
+    try testing.expectEqual(1, countInsn(mutable, .dup));
 
     // Spelled out rather than left to the default, since the two are separate values
     // in prism and only one of them is the absence of the comment.
@@ -2155,7 +2155,7 @@ test "the frozen_string_literal comment decides whether a literal is copied" {
         \\"x"
     );
     defer disabled.deinit();
-    try testing.expectEqual(1, countInsn(disabled, .dupstr));
+    try testing.expectEqual(1, countInsn(disabled, .dup));
 }
 
 test "adjacent literals are joined at compile time, so the frozen one is shareable" {
@@ -2169,13 +2169,13 @@ test "adjacent literals are joined at compile time, so the frozen one is shareab
     );
     defer frozen.deinit();
     try testing.expectEqual(0, countInsn(frozen, .concatstring));
-    try testing.expectEqual(0, countInsn(frozen, .dupstr));
+    try testing.expectEqual(0, countInsn(frozen, .dup));
     try testing.expectEqualStrings("ab", findInsn(frozen, .loadstr).?.data.loadstr.val);
 
     const mutable = try compileString(testing.allocator, "\"a\" \"b\"");
     defer mutable.deinit();
     try testing.expectEqual(0, countInsn(mutable, .concatstring));
-    try testing.expectEqual(1, countInsn(mutable, .dupstr));
+    try testing.expectEqual(1, countInsn(mutable, .dup));
     try testing.expectEqualStrings("ab", findInsn(mutable, .loadstr).?.data.loadstr.val);
 }
 
@@ -2196,7 +2196,7 @@ test "an interpolation allocates whatever the comment says" {
     );
     defer cfg.deinit();
     try testing.expectEqual(0, countInsn(cfg, .anytostring));
-    try testing.expectEqual(1, countInsn(cfg, .dupstr));
+    try testing.expectEqual(1, countInsn(cfg, .dup));
 }
 
 test "an interpolated part tests for a String before it dispatches to_s" {

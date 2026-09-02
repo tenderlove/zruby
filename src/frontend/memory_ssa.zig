@@ -165,7 +165,7 @@ fn storeTarget(insn: *Insn) ?StoreTarget {
         .loadi,
         .loadfloat,
         .loadstr,
-        .dupstr,
+        .dup,
         .anytostring,
         .concatstring,
         .loadsym,

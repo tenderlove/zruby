@@ -59,7 +59,7 @@ pub const InstructionName = enum {
     loadi,
     loadfloat,
     loadstr,
-    dupstr,
+    dup,
     anytostring,
     concatstring,
     loadsym,
@@ -312,13 +312,14 @@ pub const Instruction = union(InstructionName) {
     },
 
     /// The frozen literal itself, straight out of the ISeq's constant pool. Does
-    /// not allocate; `dupstr` is what makes a mutable copy.
+    /// not allocate; `dup` is what makes a mutable copy.
     loadstr: struct {
         val: []const u8,
     },
 
-    dupstr: struct {
-        val: *Insn,
+    dup: struct {
+        in: *Insn,
+        layout: Layout,
     },
 
     anytostring: struct {
@@ -439,7 +440,7 @@ pub const Instruction = union(InstructionName) {
             .loadi => "iconst",
             .loadfloat => "fconst",
             .loadstr => "sconst",
-            .dupstr => "dupstr",
+            .dup => "dup",
             .anytostring => "anytostring",
             .concatstring => "concatstring",
             .loadsym => "symconst",
@@ -500,7 +501,7 @@ pub const Instruction = union(InstructionName) {
             // Fresh allocations: `Allocator` only, so an unused one is dead. `gather_rest`
             // reads only incoming argument registers (not the heap) and allocates the
             // rest Array.
-            .dupstr, .makeblock, .new_hash, .new_array, .newrange, .gather_rest, .concatstring, .anytostring => Effect.writeOnly(.Allocator),
+            .dup, .makeblock, .new_hash, .new_array, .newrange, .gather_rest, .concatstring, .anytostring => Effect.writeOnly(.Allocator),
 
             // Env frame slots.
             .getlocal => Effect.readOnly(.Locals),

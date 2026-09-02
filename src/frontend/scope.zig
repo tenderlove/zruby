@@ -698,8 +698,8 @@ pub const Scope = struct {
         } });
     }
 
-    pub fn pushDupStr(self: *Scope, val: *Insn) !*Insn {
-        return try self.pushInsn(.{ .dupstr = .{ .val = val } });
+    pub fn pushDup(self: *Scope, val: *Insn, layout: Layout) !*Insn {
+        return try self.pushInsn(.{ .dup = .{ .in = val, .layout = layout } });
     }
 
     pub fn pushLoadSymbol(self: *Scope, name: []const u8) !*Insn {

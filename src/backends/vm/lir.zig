@@ -494,7 +494,7 @@ const Op = struct {
             // which is exactly what makes it a definition.
             .ldrimm => |l| op.setWrite(l.dst, node),
             .dupstr => |l| {
-                op.addRead(l.src, node.data.dupstr.val);
+                op.addRead(l.src, node.data.dup.in);
                 op.setWrite(l.dst, node);
             },
             .anytostring => |l| {
@@ -728,10 +728,12 @@ const LirAssembler = struct {
                 .dst = site.write(insn),
                 .val = .{ .str = x.val },
             } }),
-            .dupstr => |x| try self.append(mem, insn, .{ .dupstr = .{
-                .dst = site.write(insn),
-                .src = try site.read(x.val),
-            } }),
+            .dup => |x| {
+                try self.append(mem, insn, .{ .dupstr = .{
+                    .dst = site.write(insn),
+                    .src = try site.read(x.in),
+                } });
+            },
             .anytostring => |x| try self.append(mem, insn, .{ .anytostring = .{
                 .dst = site.write(insn),
                 .recv = try site.read(x.recv),
