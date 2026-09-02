@@ -12,6 +12,7 @@ pub const RException = struct {
     header: ObjectHeader,
     /// A `String`, or `nil` when raised without one.
     message: Value,
+    path: Value = Value.qnil,
 
     pub fn init(mem: *Heap, class: Value, message: Value) !Value {
         const scope = mem.scope();
@@ -29,9 +30,37 @@ pub const RException = struct {
         return Value.fromHeapPtr(exc);
     }
 
+    /// A `LoadError` carrying both its message and the path that failed to load.
+    pub fn initWithPath(mem: *Heap, class: Value, message: Value, path: Value) !Value {
+        const scope = mem.scope();
+        defer scope.release();
+        const cls = scope.holdRef(class);
+        const msg = scope.holdRef(message);
+        const pth = scope.holdRef(path);
+
+        const words = try mem.allocCell(@sizeOf(RException));
+        const exc: *RException = @ptrCast(words.ptr);
+        exc.* = .{
+            .header = .{ .bits = .{ .layout = .exception }, .class = cls.get() },
+            .message = msg.get(),
+            .path = pth.get(),
+        };
+        return Value.fromHeapPtr(exc);
+    }
+
+    /// `LoadError#path`.
+    pub fn loadErrorPath(_: *Runtime, recv: Value) Error!Value {
+        return recv.cast(RException).path;
+    }
+
+    pub fn newLoadErrorPrimitive(rt: *Runtime, args: []const Value) Error!Value {
+        return initWithPath(&rt.heap, rt.eLoadError, args[0], args[1]);
+    }
+
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineAllocFunc(rt.cException, exceptionAlloc);
         try rt.defineMethod(rt.cException, "message", excMessage);
+        try rt.defineMethod(rt.eLoadError, "path", loadErrorPath);
         try rt.defineMethod(rt.mKernel, "raise", kernelRaise);
     }
 

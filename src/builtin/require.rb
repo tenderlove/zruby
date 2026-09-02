@@ -34,7 +34,7 @@ module Kernel
   def require feature
     path = RubyVM::FeatureLoader.find_feature_or_file(feature)
     if path.nil?
-      raise LoadError, "cannot load such file -- #{feature}"
+      raise Primitive.rb_new_load_error("cannot load such file -- #{feature}", feature)
     end
     return false if RubyVM::FeatureLoader.loaded?(path)
 
