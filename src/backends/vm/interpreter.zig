@@ -506,11 +506,14 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .dupstr => {
-                const x: Mov = @bitCast(v.words[pc]);
-                std.debug.assert(regs[x.src].isString());
+            .dup => {
+                const x: Dup = @bitCast(v.words[pc]);
                 self.sp = sp;
-                regs[x.dst] = try self.rt.dupString(regs[x.src]);
+                regs[x.dst] = switch (x.layout) {
+                    .string => try self.rt.dupString(regs[x.src]),
+                    .array => try self.rt.dupArray(regs[x.src]),
+                    else => unreachable,
+                };
                 v.reload();
                 pc += 1;
                 continue :vm v.opAt(pc);
@@ -1525,6 +1528,7 @@ const op_count = @typeInfo(Op).@"enum".field_names.len;
 pub const Mov = packed struct(u64) { op: Op, dst: u8, src: u8, _pad: u40 = 0 };
 pub const IsLayout = packed struct(u64) { op: Op, dst: u8, src: u8, layout: object.Layout, _pad: u32 = 0 };
 pub const GuardLayout = packed struct(u64) { op: Op, dst: u8, src: u8, layout: object.Layout, _pad: u32 = 0 };
+pub const Dup = packed struct(u64) { op: Op, dst: u8, src: u8, layout: object.Layout, _pad: u32 = 0 };
 pub const FixnumAddImm = packed struct(u64) { op: Op, dst: u8, src: u8, imm: i16, _pad: u24 = 0 };
 /// Same bits as `Mov`, deliberately a different type: a push names two stack
 /// operands rather than a destination and a source, and a use site that reads
@@ -1598,7 +1602,7 @@ pub const Encoded = union(Op) {
     ldrfrozencore: CrefLoad,
     ldrblock: BlockLoad,
     ldrimm: Const,
-    dupstr: Mov,
+    dup: Dup,
     anytostring: AnyToString,
     concatstring: ConcatString,
     ldrsym: Sym,
@@ -1665,7 +1669,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .ldrfrozencore => .{ .ldrfrozencore = @bitCast(word) },
         .ldrblock => .{ .ldrblock = @bitCast(word) },
         .ldrimm => .{ .ldrimm = @bitCast(word) },
-        .dupstr => .{ .dupstr = @bitCast(word) },
+        .dup => .{ .dup = @bitCast(word) },
         .anytostring => .{ .anytostring = @bitCast(word) },
         .concatstring => .{ .concatstring = @bitCast(word) },
         .ldrsym => .{ .ldrsym = @bitCast(word) },
@@ -1892,7 +1896,7 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
             .lhs = try p.reg(x.lhs),
             .rhs = try p.reg(x.rhs),
         }),
-        .dupstr => |x| @bitCast(Mov{ .op = .dupstr, .dst = try p.reg(x.dst), .src = try p.reg(x.src) }),
+        .dup => |x| @bitCast(Dup{ .op = .dup, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .layout = x.layout }),
         .ldrsym => |x| @bitCast(Sym{
             .op = .ldrsym,
             .dst = try p.reg(x.dst),
@@ -2281,7 +2285,7 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
         .ldrfrozencore => |x| .{ .ldrfrozencore = .{ .dst = x.dst } },
         .ldrblock => |x| .{ .ldrblock = .{ .dst = x.dst } },
         .ldrimm => |x| .{ .ldrimm = .{ .dst = x.dst, .val = try immediateAt(iseq, x.k) } },
-        .dupstr => |x| .{ .dupstr = .{ .dst = x.dst, .src = x.src } },
+        .dup => |x| .{ .dup = .{ .dst = x.dst, .src = x.src, .layout = x.layout } },
         .anytostring => |x| .{ .anytostring = .{ .dst = x.dst, .recv = x.recv, .str = x.str } },
         .concatstring => |x| .{ .concatstring = .{ .dst = x.dst, .lhs = x.lhs, .rhs = x.rhs } },
         .ldrsym => |x| .{ .ldrsym = .{ .dst = x.dst, .name = try symbolAt(rt, iseq, x.sym) } },
@@ -2659,8 +2663,8 @@ test "every opcode round-trips its own fields" {
             .want = .{ .ldrimm = .{ .op = .ldrimm, .dst = 5, .k = 0 } },
         },
         .{
-            .insn = .{ .dupstr = .{ .dst = 6, .src = 7 } },
-            .want = .{ .dupstr = .{ .op = .dupstr, .dst = 6, .src = 7 } },
+            .insn = .{ .dup = .{ .dst = 6, .src = 7, .layout = .string } },
+            .want = .{ .dup = .{ .op = .dup, .dst = 6, .src = 7, .layout = .string } },
         },
         .{
             // Distinct dst and size registers so a field copied from the wrong one shows.
@@ -3974,8 +3978,8 @@ test "a constant store survives the collection its own table growth can trigger"
 /// ```
 ///   0  pushframe slots=0
 ///   1  ldrimm    r3, k0
-///   2  dupstr    r1, r3
-///   3  dupstr    r2, r3
+///   2  dup       r1, r3, string
+///   3  dup       r2, r3, string
 ///   4  popframe  slots=0
 ///   5  leave     r1
 /// ```
@@ -3987,8 +3991,8 @@ fn twoStrings() [6]u64 {
     return .{
         @bitCast(FrameOp{ .op = .pushframe, .slots = 0 }),
         @bitCast(Const{ .op = .ldrimm, .dst = 3, .k = 0 }),
-        @bitCast(Mov{ .op = .dupstr, .dst = 1, .src = 3 }),
-        @bitCast(Mov{ .op = .dupstr, .dst = 2, .src = 3 }),
+        @bitCast(Dup{ .op = .dup, .dst = 1, .src = 3, .layout = .string }),
+        @bitCast(Dup{ .op = .dup, .dst = 2, .src = 3, .layout = .string }),
         @bitCast(FrameOp{ .op = .popframe, .slots = 0 }),
         @bitCast(Leave{ .op = .leave, .src = 1 }),
     };
@@ -6355,6 +6359,16 @@ test "array target" {
 
     const result = try vm.evalString(mem, "foo = []; foo[0] ||= 123; foo[0]");
     try testing.expectEqual(Value.fromInt(123), result);
+}
+
+test "array with splat" {
+    const mem = testing.allocator;
+
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const result = try vm.evalString(mem, "foo = [1,2].freeze; bar = [*foo]; bar << 3; bar[0] + bar[1] + bar[2]");
+    try testing.expectEqual(Value.fromInt(6), result);
 }
 
 test "index operator write node" {

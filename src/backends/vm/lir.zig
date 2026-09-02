@@ -96,7 +96,7 @@ pub const LirInsn = union(enum) {
     ldrblock: struct { dst: Reg },
 
     ldrimm: struct { dst: Reg, val: Immediate },
-    dupstr: struct { dst: Reg, src: Reg },
+    dup: struct { dst: Reg, src: Reg, layout: object.Layout },
     anytostring: struct { dst: Reg, recv: Reg, str: Reg },
     concatstring: struct { dst: Reg, lhs: Reg, rhs: Reg },
     ldrsym: struct { dst: Reg, name: []const u8 },
@@ -493,7 +493,7 @@ const Op = struct {
             // A write only: the value comes from somewhere the checker cannot see,
             // which is exactly what makes it a definition.
             .ldrimm => |l| op.setWrite(l.dst, node),
-            .dupstr => |l| {
+            .dup => |l| {
                 op.addRead(l.src, node.data.dup.in);
                 op.setWrite(l.dst, node);
             },
@@ -728,12 +728,11 @@ const LirAssembler = struct {
                 .dst = site.write(insn),
                 .val = .{ .str = x.val },
             } }),
-            .dup => |x| {
-                try self.append(mem, insn, .{ .dupstr = .{
-                    .dst = site.write(insn),
-                    .src = try site.read(x.in),
-                } });
-            },
+            .dup => |x| try self.append(mem, insn, .{ .dup = .{
+                .dst = site.write(insn),
+                .src = try site.read(x.in),
+                .layout = x.layout,
+            } }),
             .anytostring => |x| try self.append(mem, insn, .{ .anytostring = .{
                 .dst = site.write(insn),
                 .recv = try site.read(x.recv),
@@ -2318,10 +2317,11 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
                 .str => |b| try w.print("\"{s}\"", .{b}),
             }
         },
-        .dupstr => |x| {
+        .dup => |x| {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
             try writeReg(x.src, w);
+            try w.print(", {s}", .{@tagName(x.layout)});
         },
         .anytostring => |x| {
             try writeReg(x.dst, w);

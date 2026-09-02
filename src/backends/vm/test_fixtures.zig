@@ -44,10 +44,10 @@ const lir = @import("lir.zig");
 /// ```
 ///    0  pushframe slots=0
 ///    1  ldrimm    r4, "survivor"  ; the pool's frozen literal
-///    2  dupstr    r4, r4          ; the mutable copy, in place
+///    2  dup       r4, r4, string  ; the mutable copy, in place
 ///    3  ldrimm    r3, 0
 /// >  4  ldrimm    r5, filler      ; reloaded each iteration, which costs nothing and
-/// >  5  dupstr    r5, r5          ; keeps r5 off the list the calls have to save
+/// >  5  dup       r5, r5, string  ; keeps r5 off the list the calls have to save
 ///    6  push2     r3, r4          ; save i and the survivor across the call
 ///    7  mov       r0, r3
 ///    8  ldrimm    r1, iters
@@ -83,10 +83,10 @@ pub const AllocLoop = struct {
             .insns = .{
                 @bitCast(interpreter.FrameOp{ .op = .pushframe, .slots = 0 }),
                 @bitCast(interpreter.Const{ .op = .ldrimm, .dst = 4, .k = 3 }),
-                @bitCast(interpreter.Mov{ .op = .dupstr, .dst = 4, .src = 4 }),
+                @bitCast(interpreter.Dup{ .op = .dup, .dst = 4, .src = 4, .layout = .string }),
                 @bitCast(interpreter.Const{ .op = .ldrimm, .dst = 3, .k = 0 }),
                 @bitCast(interpreter.Const{ .op = .ldrimm, .dst = 5, .k = 4 }),
-                @bitCast(interpreter.Mov{ .op = .dupstr, .dst = 5, .src = 5 }),
+                @bitCast(interpreter.Dup{ .op = .dup, .dst = 5, .src = 5, .layout = .string }),
                 @bitCast(interpreter.Pair{ .op = .push2, .a = 3, .b = 4 }),
                 @bitCast(interpreter.Mov{ .op = .mov, .dst = 0, .src = 3 }),
                 @bitCast(interpreter.Const{ .op = .ldrimm, .dst = 1, .k = 1 }),
