@@ -1464,7 +1464,7 @@ pub const Compiler = struct {
 
         var phi_params: std.ArrayList(*Insn) = .empty;
         try phi_params.appendSlice(cc.allocator, &.{ converted, val });
-        return try scope.pushPhi(phi_params);
+        return try scope.pushGuardLayout(try scope.pushPhi(phi_params), .string);
     }
 
     /// Whether every part is a plain string literal, which is what separates
