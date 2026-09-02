@@ -1318,6 +1318,10 @@ pub const Runtime = struct {
         return RString.initFrom(&self.heap, src, self.cString);
     }
 
+    pub fn dupArray(self: *Runtime, src: Value) !Value {
+        return RArray.dup(&self.heap, src);
+    }
+
     pub fn newArray(self: *Runtime, cap: usize) !Value {
         return RArray.init(&self.heap, cap, self.cArray);
     }

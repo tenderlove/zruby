@@ -40,6 +40,11 @@ pub const RArray = struct {
         return recv;
     }
 
+    /// `Array#dup`: a shallow, mutable copy.
+    fn arrayDup(rt: *Runtime, recv: Value) Error!Value {
+        return RArray.dup(&rt.heap, recv);
+    }
+
     /// `Array#pop`: remove and return the last element, or nil when empty.
     fn arrayPop(rt: *Runtime, recv: Value) Error!Value {
         if (recv.isFrozen()) return rt.raiseFrozen(recv);
@@ -106,6 +111,7 @@ pub const RArray = struct {
         try rt.defineMethod(rt.cArray, "[]", arrayGet);
         try rt.defineMethod(rt.cArray, "[]=", arraySet);
         try rt.defineMethod(rt.cArray, "<<", arrayPush);
+        try rt.defineMethod(rt.cArray, "dup", arrayDup);
         try rt.defineMethod(rt.cArray, "pop", arrayPop);
         try rt.defineMethod(rt.cArray, "delete", arrayDelete);
         try rt.defineMethod(rt.cArray, "include?", arrayIncludes);
@@ -123,6 +129,22 @@ pub const RArray = struct {
         arr.header = .{ .bits = .{ .layout = .array }, .class = cls.get() };
         mem.writeRef(Value.fromHeapPtr(arr), &arr.buf, buf_ref.get());
         return Value.fromHeapPtr(arr);
+    }
+
+    pub fn dup(mem: *Heap, src: Value) !Value {
+        const scope = mem.scope();
+        defer scope.release();
+        const from = scope.hold(Self, src);
+        const n = from.ptr().len();
+
+        // Presize to exactly `n` so copying the elements never reallocates the
+        // destination buffer — the run of `pushPresized`s stays allocation-free.
+        const out = scope.hold(Self, try RArray.init(mem, n, from.ptr().header.class));
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            out.ptr().pushPresized(mem, from.ptr().buffer().get(i));
+        }
+        return out.get();
     }
 
     fn buffer(self: *const RArray) *ArrayBuffer {
