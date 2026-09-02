@@ -479,11 +479,7 @@ pub const Scope = struct {
     }
 
     pub fn pushCall(self: *Scope, recv: *Insn, name: []const u8, params: std.ArrayList(*Insn)) !*Insn {
-        return try self.pushInsn(.{ .call = .{
-            .recv = recv,
-            .name = name,
-            .params = params,
-        } });
+        return try self.pushCallWithBlock(recv, name, params, null, .{});
     }
 
     pub fn pushMakeBlock(self: *Scope, self_op: *Insn, cref: *Insn, block: *Insn, func: *Function) !*Insn {
@@ -533,12 +529,13 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .fixnum_add_imm = .{ .src = src, .imm = imm } });
     }
 
-    pub fn pushCallWithBlock(self: *Scope, recv: *Insn, name: []const u8, params: std.ArrayList(*Insn), block: *Insn) !*Insn {
+    pub fn pushCallWithBlock(self: *Scope, recv: *Insn, name: []const u8, params: std.ArrayList(*Insn), block: ?*Insn, flags: ir.CallFlags) !*Insn {
         return try self.pushInsn(.{ .call = .{
             .recv = recv,
             .name = name,
             .params = params,
             .block = block,
+            .flags = flags,
         } });
     }
 

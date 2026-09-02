@@ -572,16 +572,15 @@ pub const Compiler = struct {
             // Both forms forward this frame's block when none is written at the site.
             try scope.pushLoadBlock();
 
-        const call = if (literal_block) blk: {
-            try cc.spillLocals(scope);
-            const call = try scope.pushCallWithBlock(recv, scope.name, params, block_op);
-            try cc.reloadLocals(scope);
-            break :blk call;
-        } else try scope.pushCallWithBlock(recv, scope.name, params, block_op);
+        const flags: ir.CallFlags = .{ .self_call = true, .super = true };
 
-        call.data.call.self_call = true;
-        call.data.call.super = true;
-        return call;
+        if (literal_block) {
+            try cc.spillLocals(scope);
+            const call = try scope.pushCallWithBlock(recv, scope.name, params, block_op, flags);
+            try cc.reloadLocals(scope);
+            return call;
+        }
+        return try scope.pushCallWithBlock(recv, scope.name, params, block_op, flags);
     }
 
     fn compileCallNode(cc: *Compiler, scope: *Scope, node: *const c.pm_call_node_t) !*Insn {
@@ -614,36 +613,12 @@ pub const Compiler = struct {
         else
             true;
 
-        var params: std.ArrayList(*Insn) = .empty;
-        var has_splat = false;
-        var kw_names: []const []const u8 = &.{};
+        var flags: ir.CallFlags = .{ .self_call = is_self_call };
 
-        if (node.*.arguments) |argnode| {
-            const arg_size = argnode.*.arguments.size;
-            const args = argnode.*.arguments.nodes[0..arg_size];
-
-            for (args, 0..) |arg, i| {
-                if (c.PM_NODE_TYPE(arg) == c.PM_SPLAT_NODE) {
-                    // First cut: a single splat that is the last argument. The
-                    // callee-side unpack assumes the splat Array occupies the
-                    // final argument register.
-                    if (has_splat or i != args.len - 1) return error.NotImplementedError;
-                    const splat: *const c.pm_splat_node_t = @ptrCast(arg);
-                    // Bare `*` forwarding has no expression.
-                    const expr = splat.*.expression orelse return error.NotImplementedError;
-                    const val = try cc.compileNode(scope, expr);
-                    try params.append(cc.allocator, try cc.coerceToArray(scope, val));
-                    has_splat = true;
-                } else if (c.PM_NODE_TYPE(arg) == c.PM_KEYWORD_HASH_NODE) {
-                    // `foo(a: 1, b: 2)`: a trailing keyword hash. Prism only ever emits
-                    // it last, and combining it with a splat isn't supported yet.
-                    if (has_splat or i != args.len - 1) return error.NotImplementedError;
-                    kw_names = try cc.compileKeywordArguments(scope, @ptrCast(arg), &params);
-                } else {
-                    try params.append(cc.allocator, (try cc.compileNode(scope, arg)));
-                }
-            }
-        }
+        const params: std.ArrayList(*Insn) = if (node.*.arguments) |argnode|
+            try cc.compileArguments(scope, argnode, &flags)
+        else
+            .empty;
 
         var literal_block = false;
         const block_op: ?*Insn = if (node.*.block) |blk_node|
@@ -654,27 +629,53 @@ pub const Compiler = struct {
         // Get a pooled string that's owned by the VM
         const name = method_name;
 
-        const call = if (block_op) |b| blk: {
-            // We need to spill locals because the callee could refer to them
-            if (literal_block) {
-                // This branch is for code that's like:
-                //
-                // sum = 0
-                // list.each { sum += 1 }
-                try cc.spillLocals(scope);
-                const call = try scope.pushCallWithBlock(recv_op, name, params, b);
-                try cc.reloadLocals(scope);
-                break :blk call;
-            } else {
-                // This is for `list.each(&foo)`
-                break :blk try scope.pushCallWithBlock(recv_op, name, params, b);
-            }
-        } else try scope.pushCall(recv_op, name, params);
+        if (block_op != null and literal_block) {
+            // We need to spill locals because the callee could refer to them.
+            // This branch is for code that's like:
+            //
+            // sum = 0
+            // list.each { sum += 1 }
+            try cc.spillLocals(scope);
+            const call = try scope.pushCallWithBlock(recv_op, name, params, block_op, flags);
+            try cc.reloadLocals(scope);
+            return call;
+        }
 
-        call.data.call.self_call = is_self_call;
-        call.data.call.has_splat = has_splat;
-        call.data.call.kw_names = kw_names;
-        return call;
+        // Blockless calls, plus `list.each(&foo)` where the block is already a value.
+        return try scope.pushCallWithBlock(recv_op, name, params, block_op, flags);
+    }
+
+    /// Compile a call's positional/splat/keyword arguments into their operand
+    /// list, recording splat/keyword shape in `flags` as it goes.
+    fn compileArguments(self: *Compiler, scope: *Scope, argnode: *const c.pm_arguments_node_t, flags: *ir.CallFlags) !std.ArrayList(*Insn) {
+        var params: std.ArrayList(*Insn) = .empty;
+
+        const arg_size = argnode.*.arguments.size;
+        const args = argnode.*.arguments.nodes[0..arg_size];
+
+        for (args, 0..) |arg, i| {
+            if (c.PM_NODE_TYPE(arg) == c.PM_SPLAT_NODE) {
+                // First cut: a single splat that is the last argument. The
+                // callee-side unpack assumes the splat Array occupies the
+                // final argument register.
+                if (flags.has_splat or i != args.len - 1) return error.NotImplementedError;
+                const splat: *const c.pm_splat_node_t = @ptrCast(arg);
+                // Bare `*` forwarding has no expression.
+                const expr = splat.*.expression orelse return error.NotImplementedError;
+                const val = try self.compileNode(scope, expr);
+                try params.append(self.allocator, try self.coerceToArray(scope, val));
+                flags.has_splat = true;
+            } else if (c.PM_NODE_TYPE(arg) == c.PM_KEYWORD_HASH_NODE) {
+                // `foo(a: 1, b: 2)`: a trailing keyword hash. Prism only ever emits
+                // it last, and combining it with a splat isn't supported yet.
+                if (flags.has_splat or i != args.len - 1) return error.NotImplementedError;
+                flags.kw_names = try self.compileKeywordArguments(scope, @ptrCast(arg), &params);
+            } else {
+                try params.append(self.allocator, (try self.compileNode(scope, arg)));
+            }
+        }
+
+        return params;
     }
 
     fn compileKeywordArguments(

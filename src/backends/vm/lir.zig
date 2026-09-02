@@ -1165,10 +1165,10 @@ const LirAssembler = struct {
             .name = call.name,
             .argc = @intCast(argc),
             .has_block = call.block != null,
-            .self_call = call.self_call,
-            .super = call.super,
-            .has_splat = call.has_splat,
-            .kw_names = call.kw_names,
+            .self_call = call.flags.self_call,
+            .super = call.flags.super,
+            .has_splat = call.flags.has_splat,
+            .kw_names = call.flags.kw_names,
         } });
 
         // Caller-cleanup: drop the overflow arguments (and their count slot) now
@@ -1180,7 +1180,7 @@ const LirAssembler = struct {
         // boundary, so the caller always cleans up dynamically after the call. The
         // splat Array must itself land in a register — a large fixed prefix that
         // pushes it to the stack is not handled.
-        if (call.has_splat) {
+        if (call.flags.has_splat) {
             if (overflow > 0) return error.TooManyArguments;
             try out.append(mem, null, .{ .dropargs = .{ .count = 0, .dynamic = true } });
         }

@@ -10,6 +10,20 @@ pub const OriginId = source.OriginId;
 
 pub const InstructionList = std.DoublyLinkedList;
 
+/// Dispatch metadata for a `call` instruction. Built once at the call site and
+/// handed to the constructor — never patched in after the fact.
+pub const CallFlags = struct {
+    /// The call's receiver is `self` (implicit receiver or an explicit
+    /// `self.foo`), so it may reach a private method.
+    self_call: bool = true,
+    /// A `super` call.
+    super: bool = false,
+    /// The final argument is a splat Array unpacked at the boundary.
+    has_splat: bool = false,
+    /// Names of the trailing keyword arguments, in call order.
+    kw_names: []const []const u8 = &.{},
+};
+
 pub const InstructionName = enum {
     alias,
     aset,
@@ -136,13 +150,8 @@ pub const Instruction = union(InstructionName) {
         recv: *Insn,
         name: []const u8,
         params: std.ArrayList(*Insn),
-        /// The block the call passes, or null for the ordinary blockless call.
-        /// Defaulted so the many block-less construction sites stay untouched.
         block: ?*Insn = null,
-        self_call: bool = true,
-        super: bool = false,
-        has_splat: bool = false,
-        kw_names: []const []const u8 = &.{},
+        flags: CallFlags = .{},
     },
 
     define_method: struct {
