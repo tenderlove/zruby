@@ -253,6 +253,18 @@ pub const RArray = struct {
         const index = args[1];
         return recv.cast(Self).get(index.toInt());
     }
+
+    /// `Primitive.rb_builtin_ary_push(ary, v)` — append without method dispatch,
+    /// so a monkeypatched `Array#<<` can't corrupt it. The compiler emits this to
+    /// fold trailing args onto a splat Array (`foo(1, *a, 2)`), always on a fresh
+    /// dup, so no frozen check is needed.
+    pub fn builtinAryPush(rt: *Runtime, args: []const Value) Error!Value {
+        const scope = rt.heap.scope();
+        defer scope.release();
+        const arr = scope.hold(Self, args[0]);
+        try arr.ptr().push(&rt.heap, args[1]);
+        return arr.get();
+    }
 };
 
 pub const ArrayBuffer = struct {

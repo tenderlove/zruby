@@ -649,29 +649,56 @@ pub const Compiler = struct {
 
     /// Compile a call's positional/splat/keyword arguments into their operand
     /// list, recording splat/keyword shape in `flags` as it goes.
+    /// Compile a call's positional/splat/keyword arguments into their operand
+    /// list, recording splat/keyword shape in `flags` as it goes.
+    ///
+    /// Splats follow CRuby's `setup_args_core` (`../ruby/compile.c`): args before
+    /// the splat stay individual operands on the fast register path, but the splat
+    /// and everything after it fold into ONE Array — `splatarray true` (our
+    /// `splatToNewArray`, a fresh mutable dup) then `pushtoarray` (the direct
+    /// `rb_builtin_ary_push` primitive, NOT `Array#<<`, so a monkeypatched `<<`
+    /// cannot corrupt argument passing) for each trailing arg. So the splat Array
+    /// is always the final operand and the VM unpack never needs a post-splat
+    /// count. A second splat (`foo(*a, *b)`) would need a runtime concat, not yet.
     fn compileArguments(self: *Compiler, scope: *Scope, argnode: *const c.pm_arguments_node_t, flags: *ir.CallFlags) !std.ArrayList(*Insn) {
         var params: std.ArrayList(*Insn) = .empty;
+        // The splat Array trailing args fold onto, valid once `flags.has_splat`.
+        var splat_param: *Insn = undefined;
 
         const arg_size = argnode.*.arguments.size;
         const args = argnode.*.arguments.nodes[0..arg_size];
 
         for (args, 0..) |arg, i| {
             if (c.PM_NODE_TYPE(arg) == c.PM_SPLAT_NODE) {
-                // First cut: a single splat that is the last argument. The
-                // callee-side unpack assumes the splat Array occupies the
-                // final argument register.
-                if (flags.has_splat or i != args.len - 1) return error.NotImplementedError;
+                // A second splat would need a runtime array concat; not yet.
+                if (flags.has_splat) _ = try self.notImplemented(@ptrCast(arg));
                 const splat: *const c.pm_splat_node_t = @ptrCast(arg);
                 // Bare `*` forwarding has no expression.
                 const expr = splat.*.expression orelse return error.NotImplementedError;
                 const val = try self.compileNode(scope, expr);
-                try params.append(self.allocator, try self.coerceToArray(scope, val));
+                // When the splat is last, the coerced Array can flow straight through
+                // (no mutation follows). When args trail it, fold them onto a fresh
+                // mutable dup, so `splatToNewArray` (not `coerceToArray`) is required.
+                splat_param = if (i == args.len - 1)
+                    try self.coerceToArray(scope, val)
+                else
+                    try self.splatToNewArray(scope, val);
+                try params.append(self.allocator, splat_param);
                 flags.has_splat = true;
             } else if (c.PM_NODE_TYPE(arg) == c.PM_KEYWORD_HASH_NODE) {
                 // `foo(a: 1, b: 2)`: a trailing keyword hash. Prism only ever emits
                 // it last, and combining it with a splat isn't supported yet.
                 if (flags.has_splat or i != args.len - 1) return error.NotImplementedError;
                 flags.kw_names = try self.compileKeywordArguments(scope, @ptrCast(arg), &params);
+            } else if (flags.has_splat) {
+                // A positional arg after the splat: append it onto the splat Array
+                // (CRuby's `pushtoarray`) via a direct primitive rather than passing
+                // it as its own operand.
+                var push_params: std.ArrayList(*Insn) = .empty;
+                try push_params.append(self.allocator, splat_param);
+                try push_params.append(self.allocator, try self.compileNode(scope, arg));
+                const idx = comptime primitive.indexOf(&primitive.table, "rb_builtin_ary_push").?;
+                _ = try scope.pushInvokeBuiltin(idx, "rb_builtin_ary_push", push_params);
             } else {
                 try params.append(self.allocator, (try self.compileNode(scope, arg)));
             }

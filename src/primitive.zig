@@ -21,6 +21,7 @@ pub const table = [_]Builtin{
     .{ .name = "address_of", .func = &addressOf, .arity = 1 },
     .{ .name = "rb_builtin_ary_at_end", .func = &RArray.builtinAryAtEnd, .arity = 2 },
     .{ .name = "rb_builtin_ary_at", .func = &RArray.builtinAryAt, .arity = 2 },
+    .{ .name = "rb_builtin_ary_push", .func = &RArray.builtinAryPush, .arity = 2 },
     .{ .name = "rb_builtin_io_write", .func = &io.builtinIoWrite, .arity = 2 },
     .{ .name = "rb_builtin_io_read", .func = &io.builtinIoRead, .arity = 1 },
     .{ .name = "rb_builtin_io_close", .func = &io.builtinIoClose, .arity = 1 },
