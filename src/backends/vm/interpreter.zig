@@ -6337,6 +6337,16 @@ test "FrozenCore is frozen and cannot be allocated" {
     try testing.expectError(error.RubyException, vm.evalString(mem, "RubyVM::FrozenCore.allocate"));
 }
 
+test "constant target node" {
+    const mem = testing.allocator;
+
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const result = try vm.evalString(mem, "A, B = 1, 2; A + B");
+    try testing.expectEqual(Value.fromInt(3), result);
+}
+
 test "multiple assignment coerces non-arrays via FrozenCore#__coerce_to_ary" {
     const mem = testing.allocator;
 

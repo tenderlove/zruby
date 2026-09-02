@@ -1713,6 +1713,12 @@ pub const Compiler = struct {
                 const obj = try scope.readVariable("self", scope.currentBlock());
                 _ = try scope.pushInstanceVariableWrite(obj, name, value);
             },
+            c.PM_CONSTANT_TARGET_NODE => {
+                const t: *const c.pm_constant_target_node_t = @ptrCast(target);
+                const cref = try scope.readVariable("%cref", scope.currentBlock());
+                const constant_name = self.stringFromId(t.*.name);
+                _ = try scope.pushSetConstant(cref, constant_name, value);
+            },
             else => {
                 _ = try self.notImplemented(target);
             }
