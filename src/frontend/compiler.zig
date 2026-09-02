@@ -1523,21 +1523,15 @@ pub const Compiler = struct {
         var params: std.ArrayList(*Insn) = .empty;
         try params.append(cc.allocator, (try cc.compileNode(scope, node.*.value)));
 
-        if (op.len == 1) {
-            const result = switch (op[0]) {
-                '+', '-', '*', '/' => try scope.pushCall(recv, op, params),
-                else => return error.NotImplementedError,
-            };
-            if (depth == 0) {
-                try scope.writeVariable(name, scope.currentBlock(), result);
-                try cc.writeThrough(scope, name, result);
-            } else {
-                try scope.pushSetLocal(try scope.pushGetEp(depth), offset, result);
-            }
-            return result;
+        const result = try scope.pushCall(recv, op, params);
+
+        if (depth == 0) {
+            try scope.writeVariable(name, scope.currentBlock(), result);
+            try cc.writeThrough(scope, name, result);
         } else {
-            return error.NotImplementedError;
+            try scope.pushSetLocal(try scope.pushGetEp(depth), offset, result);
         }
+        return result;
     }
 
     /// Mirror a depth-0 assignment into the env area when a landing pad could
