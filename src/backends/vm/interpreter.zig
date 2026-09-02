@@ -88,6 +88,7 @@ const ArrayBuffer = @import("../../array.zig").ArrayBuffer;
 const RISeq = @import("../../iseq.zig").RISeq;
 const CatchEntry = @import("../../iseq.zig").CatchEntry;
 const CallInfo = @import("../../iseq.zig").CallInfo;
+const RCallInfo = @import("../../iseq.zig").RCallInfo;
 const Origins = @import("../../iseq.zig").Origins;
 const line_program = @import("../../line_program.zig");
 const source = @import("../../source.zig");
@@ -751,6 +752,32 @@ pub const VM = struct {
                             .argc = @intCast(given + 1),
                             .flags = info.flags,
                         }).toValue();
+                    }
+                }
+
+                // Keyword arguments. The caller placed its values in sorted-by-name
+                // argument slots and the callee reads them from the same sorted slots,
+                // so this only confirms the two sorted name lists agree — then the
+                // values are already in place and the generic arity check below counts
+                // them like positionals. Stage 1: required keywords only, so a length
+                // or name mismatch is an ArgumentError (missing or unknown keyword).
+                const callee_kw: []Value = if (def.kind == .iseq) def.iseq().cast(RISeq).kwNameSlice() else &.{};
+                if (info.flags.has_kw or callee_kw.len > 0) {
+                    const caller_kw = CallInfo.kwNamesOf(v.call_infos[x.ci]);
+                    var ok = caller_kw.len == callee_kw.len;
+                    if (ok) {
+                        for (caller_kw, callee_kw) |a, b| {
+                            if (a != b.toSymbolId()) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (!ok) {
+                        self.sp = sp;
+                        const err = self.rt.raisef(self.rt.eArgumentError, "unexpected keyword arguments for {s}", .{self.rt.symbols.nameOf(info.name)});
+                        try self.intoHandler(err, cursor, entry_sp);
+                        continue :vm v.opAt(pc);
                     }
                 }
 
@@ -1712,6 +1739,14 @@ inline fn opOf(word: u64) Op {
 /// allocation. `consts` therefore stores a *description* of each entry — an immediate,
 /// or the borrowed bytes of a string literal — and publishing is where the strings
 /// become cells.
+/// A pooled call site: the packed fields plus, for a keyword site, the interned
+/// sorted keyword names. `kw_names` is allocated from the pools' allocator and freed
+/// with the pool; publish copies the names into a heap `RCallInfo`.
+const CallInfoEntry = struct {
+    info: CallInfo,
+    kw_names: []const SymbolId = &.{},
+};
+
 const Pools = struct {
     mem: std.mem.Allocator,
     /// Interns method names, and supplies the heap and string class at publish time.
@@ -1725,8 +1760,10 @@ const Pools = struct {
     consts: std.ArrayList(lir.Immediate) = .empty,
     /// `call` and `defmethod` names, interned.
     symbols: std.ArrayList(SymbolId) = .empty,
-    /// One packed `CallInfo` per distinct call site, addressed by a `call`'s `ci` field.
-    call_infos: std.ArrayList(CallInfo) = .empty,
+    /// One entry per distinct call site, addressed by a `call`'s `ci` field. A plain
+    /// call packs into an immediate at publish time; a keyword site keeps its sorted
+    /// keyword names here so publish can build a heap `RCallInfo`.
+    call_infos: std.ArrayList(CallInfoEntry) = .empty,
     /// For `defmethod`, whose LIR operand is a `*Function` that has to become an
     /// index into the ISeq's children.
     children: []const *Function,
@@ -1734,6 +1771,9 @@ const Pools = struct {
     fn deinit(self: *Pools) void {
         self.consts.deinit(self.mem);
         self.symbols.deinit(self.mem);
+        for (self.call_infos.items) |entry| {
+            if (entry.kw_names.len > 0) self.mem.free(entry.kw_names);
+        }
         self.call_infos.deinit(self.mem);
     }
 
@@ -1765,17 +1805,29 @@ const Pools = struct {
     /// Intern the call's name, pack its static metadata into one `CallInfo`, and return
     /// its index — deduped by content, since two call sites that agree on name, argc, and
     /// flags can share one entry (and, later, one call cache).
-    fn callInfoIndex(self: *Pools, name: []const u8, argc: u8, has_block: bool, self_call: bool, is_super: bool, has_splat: bool) !u16 {
+    fn callInfoIndex(self: *Pools, name: []const u8, argc: u8, has_block: bool, self_call: bool, is_super: bool, has_splat: bool, kw_names: []const []const u8) !u16 {
+        // Intern the keyword names into `SymbolId`s once; they are already sorted by the
+        // compiler, so the boundary can compare them against the callee's list directly.
+        const kw_ids: []const SymbolId = if (kw_names.len == 0) &.{} else blk: {
+            const ids = try self.mem.alloc(SymbolId, kw_names.len);
+            for (kw_names, ids) |n, *slot| slot.* = try self.rt.intern(n);
+            break :blk ids;
+        };
         const info: CallInfo = .{
             .name = try self.rt.intern(name),
             .argc = argc,
-            .flags = .{ .has_block = has_block, .self_call = self_call, .is_super = is_super, .has_splat = has_splat },
+            .flags = .{ .has_block = has_block, .self_call = self_call, .is_super = is_super, .has_splat = has_splat, .has_kw = kw_names.len > 0 },
         };
-        for (self.call_infos.items, 0..) |ci, i| {
-            if (@as(u56, @bitCast(ci)) == @as(u56, @bitCast(info))) return @intCast(i);
+        for (self.call_infos.items, 0..) |entry, i| {
+            if (@as(u56, @bitCast(entry.info)) == @as(u56, @bitCast(info)) and
+                std.mem.eql(SymbolId, entry.kw_names, kw_ids))
+            {
+                if (kw_ids.len > 0) self.mem.free(kw_ids);
+                return @intCast(i);
+            }
         }
         if (self.call_infos.items.len == std.math.maxInt(u16)) return error.TooManyCallInfos;
-        try self.call_infos.append(self.mem, info);
+        try self.call_infos.append(self.mem, .{ .info = info, .kw_names = kw_ids });
         return @intCast(self.call_infos.items.len - 1);
     }
 
@@ -1943,7 +1995,7 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
         }),
         .call => |x| @bitCast(Call{
             .op = .call,
-            .ci = try p.callInfoIndex(x.name, x.argc, x.has_block, x.self_call, x.super, x.has_splat),
+            .ci = try p.callInfoIndex(x.name, x.argc, x.has_block, x.self_call, x.super, x.has_splat, x.kw_names),
         }),
         .ldrlayout => |x| @bitCast(ParamLayout{ .op = .ldrlayout, .dst = try p.reg(x.dst) }),
         .gather_rest => |x| @bitCast(GatherRest{
@@ -2118,15 +2170,30 @@ pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, reg
         consts_ref.get().cast(ArrayBuffer).push(&rt.heap, val);
     }
 
-    // Every entry packs into an immediate today, so this fills in one pass; when a kwarg
-    // site needs a heap call-info object, its cell gets allocated here (into the rooted
-    // buffer) the way `consts` allocates its `RString`s.
+    // A plain site packs into an immediate; a keyword site's names don't fit one, so it
+    // gets a heap `RCallInfo` allocated here (into the rooted buffer) the way `consts`
+    // allocates its `RString`s. The buffer is preallocated to the exact length, so each
+    // `push` is a pure store — no allocation can move `RCallInfo` between build and push.
     const call_infos_ref = scope.holdRef(if (pools.call_infos.items.len == 0)
         Value.absent
     else
         try ArrayBuffer.init(&rt.heap, pools.call_infos.items.len));
-    for (pools.call_infos.items) |ci| {
-        call_infos_ref.get().cast(ArrayBuffer).push(&rt.heap, ci.toValue());
+    for (pools.call_infos.items) |entry| {
+        const val = if (entry.kw_names.len == 0)
+            entry.info.toValue()
+        else
+            try RCallInfo.init(&rt.heap, entry.info, entry.kw_names);
+        call_infos_ref.get().cast(ArrayBuffer).push(&rt.heap, val);
+    }
+
+    // The callee side of keywords: this method's own declared keyword names, sorted, as
+    // a pool of symbol `Value`s the boundary reads to match a caller's keywords.
+    const kw_names_ref = scope.holdRef(if (func.kw_names.len == 0)
+        Value.absent
+    else
+        try ArrayBuffer.init(&rt.heap, func.kw_names.len));
+    for (func.kw_names) |n| {
+        kw_names_ref.get().cast(ArrayBuffer).push(&rt.heap, Value.fromSymbolId(try rt.intern(n)));
     }
 
     return RISeq.init(
@@ -2138,6 +2205,7 @@ pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, reg
         pools.symbols.items,
         compiled.catches,
         call_infos_ref.get(),
+        kw_names_ref.get(),
         origins.regions(),
         func.arity,
         rt.cISeq,
@@ -2540,6 +2608,7 @@ fn handEncode(
         ids.items,
         catches,
         ci.get(),
+        Value.absent,
         .{},
         .{},
         rt.cISeq,
@@ -2843,12 +2912,12 @@ test "call round-trips its has_block bit" {
     const with = (try decode(try encodeInsn(&pools, .{
         .call = .{ .name = "each", .argc = 1, .has_block = true },
     }))).call;
-    try testing.expect(pools.call_infos.items[with.ci].flags.has_block);
+    try testing.expect(pools.call_infos.items[with.ci].info.flags.has_block);
 
     const without = (try decode(try encodeInsn(&pools, .{
         .call = .{ .name = "each", .argc = 1 },
     }))).call;
-    try testing.expect(!pools.call_infos.items[without.ci].flags.has_block);
+    try testing.expect(!pools.call_infos.items[without.ci].info.flags.has_block);
 
     // The flag is part of the call-info identity, so the two sites cannot share an entry.
     try testing.expect(with.ci != without.ci);
@@ -2865,12 +2934,12 @@ test "call round-trips its is_super bit, and the flag keys the call-info pool" {
     const sup = (try decode(try encodeInsn(&pools, .{
         .call = .{ .name = "foo", .argc = 1, .self_call = true, .super = true },
     }))).call;
-    try testing.expect(pools.call_infos.items[sup.ci].flags.is_super);
+    try testing.expect(pools.call_infos.items[sup.ci].info.flags.is_super);
 
     const plain = (try decode(try encodeInsn(&pools, .{
         .call = .{ .name = "foo", .argc = 1, .self_call = true },
     }))).call;
-    try testing.expect(!pools.call_infos.items[plain.ci].flags.is_super);
+    try testing.expect(!pools.call_infos.items[plain.ci].info.flags.is_super);
 
     // Same name, same argc, same self_call: only the flag separates them, so the dedup
     // must not collapse a `super` site onto the ordinary call it shadows.
@@ -2879,9 +2948,9 @@ test "call round-trips its is_super bit, and the flag keys the call-info pool" {
     // And it survives the packed-immediate trip, which is how a call site's flags reach
     // the interpreter: `callInfoSlice()` holds `Value`s, not `CallInfo`s. `toLir`'s read
     // back out is covered end to end by the `--lir` dump once the compiler emits `super`.
-    const packed_back = CallInfo.fromValue(pools.call_infos.items[sup.ci].toValue());
+    const packed_back = CallInfo.fromValue(pools.call_infos.items[sup.ci].info.toValue());
     try testing.expect(packed_back.flags.is_super);
-    try testing.expectEqual(pools.call_infos.items[sup.ci], packed_back);
+    try testing.expectEqual(pools.call_infos.items[sup.ci].info, packed_back);
 }
 
 test "the pools dedup" {
@@ -5397,6 +5466,51 @@ test "a *rest method still rejects too few arguments" {
     // `def f(a, b, *r)` needs at least two arguments.
     try testing.expectError(error.RubyException, evalInVM(vm, mem, "def f(a, b, *r); r; end; f(1)"));
     try testing.expectEqual(vm.rt.eArgumentError, vm.rt.classOf(vm.rt.errinfo));
+}
+
+test "required keyword arguments bind by name regardless of call order" {
+    const mem = testing.allocator;
+
+    // Call order matches declaration order: the fast path, no reordering.
+    try testing.expectEqual(Value.fromInt(3), try evalSource(mem,
+        \\ def foo(a:, b:)
+        \\   a + b
+        \\ end
+        \\ foo(a: 1, b: 2)
+    ));
+    // Call order reversed from declaration: both sides sort by name, so the values
+    // still land on the right parameters. `a - b` catches a swap the sum would hide.
+    try testing.expectEqual(Value.fromInt(8), try evalSource(mem,
+        \\ def foo(a:, b:)
+        \\   a - b
+        \\ end
+        \\ foo(b: 2, a: 10)
+    ));
+    // Positional arguments before keywords: the keyword slots sit after the positionals.
+    try testing.expectEqual(Value.fromInt(6), try evalSource(mem,
+        \\ def foo(x, a:, b:)
+        \\   x + a + b
+        \\ end
+        \\ foo(1, b: 2, a: 3)
+    ));
+}
+
+test "keyword arguments raise on a missing or unknown keyword" {
+    const mem = testing.allocator;
+    // An unknown keyword the callee never declared.
+    try expectRaise(mem,
+        \\ def foo(a:, b:)
+        \\   a + b
+        \\ end
+        \\ foo(a: 1, c: 2)
+    , "eArgumentError", "unexpected keyword arguments for foo");
+    // A required keyword left out entirely.
+    try expectRaise(mem,
+        \\ def foo(a:, b:)
+        \\   a + b
+        \\ end
+        \\ foo(a: 1)
+    , "eArgumentError", "unexpected keyword arguments for foo");
 }
 
 test "an initialize full of ivar writes leaves them on the instance" {

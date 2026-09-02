@@ -615,6 +615,7 @@ pub const Compiler = struct {
 
         var params: std.ArrayList(*Insn) = .empty;
         var has_splat = false;
+        var kw_names: []const []const u8 = &.{};
 
         if (node.*.arguments) |argnode| {
             const arg_size = argnode.*.arguments.size;
@@ -632,6 +633,11 @@ pub const Compiler = struct {
                     const val = try cc.compileNode(scope, expr);
                     try params.append(cc.allocator, try cc.coerceToArray(scope, val));
                     has_splat = true;
+                } else if (c.PM_NODE_TYPE(arg) == c.PM_KEYWORD_HASH_NODE) {
+                    // `foo(a: 1, b: 2)`: a trailing keyword hash. Prism only ever emits
+                    // it last, and combining it with a splat isn't supported yet.
+                    if (has_splat or i != args.len - 1) return error.NotImplementedError;
+                    kw_names = try cc.compileKeywordArguments(scope, @ptrCast(arg), &params);
                 } else {
                     try params.append(cc.allocator, (try cc.compileNode(scope, arg)));
                 }
@@ -666,7 +672,48 @@ pub const Compiler = struct {
 
         call.data.call.self_call = is_self_call;
         call.data.call.has_splat = has_splat;
+        call.data.call.kw_names = kw_names;
         return call;
+    }
+
+    fn compileKeywordArguments(
+        cc: *Compiler,
+        scope: *Scope,
+        node: *const c.pm_keyword_hash_node_t,
+        params: *std.ArrayList(*Insn),
+    ) ![]const []const u8 {
+        const elements = node.*.elements.nodes[0..node.*.elements.size];
+
+        const Pair = struct { name: []const u8, value: *Insn };
+        const pairs = try cc.allocator.alloc(Pair, elements.len);
+        defer cc.allocator.free(pairs);
+
+        for (elements, pairs) |elem, *pair| {
+            // `**h` is a PM_ASSOC_SPLAT_NODE, and a non-symbol key (`"x" => 1`) is not
+            // a keyword argument — both are later stages.
+            if (c.PM_NODE_TYPE(elem) != c.PM_ASSOC_NODE) return error.NotImplementedError;
+            const assoc: *const c.pm_assoc_node_t = @ptrCast(elem);
+            if (c.PM_NODE_TYPE(assoc.*.key) != c.PM_SYMBOL_NODE) return error.NotImplementedError;
+            const key: *const c.pm_symbol_node_t = @ptrCast(assoc.*.key);
+            pair.* = .{
+                .name = prism.Prism.unwrapSymbol(key),
+                .value = try cc.compileNode(scope, assoc.*.value),
+            };
+        }
+
+        const Ctx = struct {
+            fn lessThan(_: void, a: Pair, b: Pair) bool {
+                return std.mem.lessThan(u8, a.name, b.name);
+            }
+        };
+        std.mem.sort(Pair, pairs, {}, Ctx.lessThan);
+
+        const names = try scope.arena.allocator().alloc([]const u8, pairs.len);
+        for (pairs, names) |pair, *slot| {
+            slot.* = pair.name;
+            try params.append(cc.allocator, pair.value);
+        }
+        return names;
     }
 
     fn coerceToArray(cc: *Compiler, scope: *Scope, value: *Insn) !*Insn {
@@ -790,6 +837,14 @@ pub const Compiler = struct {
         }
     }
 
+    /// Sort keyword parameters by name. Both the caller and the callee sort with this
+    /// key, so a keyword ends up in the same argument slot on each side.
+    fn keywordParamLessThan(cc: *Compiler, a: [*c]c.pm_node_t, b: [*c]c.pm_node_t) bool {
+        const ka: *const c.pm_required_keyword_parameter_node_t = @ptrCast(a);
+        const kb: *const c.pm_required_keyword_parameter_node_t = @ptrCast(b);
+        return std.mem.lessThan(u8, cc.stringFromId(ka.*.name), cc.stringFromId(kb.*.name));
+    }
+
     fn compileScopeNode(cc: *Compiler, parent: ?*Scope, node: *const prism.pm_scope_node_t) !*Scope {
         var optionals_list: ?*const c.pm_node_list_t = null;
         var requireds_list: ?*const c.pm_node_list_t = null;
@@ -892,6 +947,38 @@ pub const Compiler = struct {
                     }
                     scope.required_names = req_names;
                 }
+            }
+
+            // Required keyword parameters (`def foo(a:, b:)`).
+            if (params.*.keywords.size > 0) {
+                const kws = params.*.keywords.nodes[0..params.*.keywords.size];
+                if (params.*.rest != null or params.*.posts.size > 0 or
+                    params.*.optionals.size > 0 or params.*.keyword_rest != null)
+                    return error.NotImplementedError;
+                for (kws) |knode| {
+                    if (c.PM_NODE_TYPE(knode) != c.PM_REQUIRED_KEYWORD_PARAMETER_NODE) {
+                        _ = try cc.notImplemented(knode);
+                        return error.NotImplementedError;
+                    }
+                }
+
+                const KwNode = @typeInfo(@TypeOf(kws)).pointer.child;
+                const sorted = try cc.allocator.alloc(KwNode, kws.len);
+                defer cc.allocator.free(sorted);
+                @memcpy(sorted, kws);
+                std.mem.sort(KwNode, sorted, cc, keywordParamLessThan);
+
+                const kw_names = try scope.arena.allocator().alloc([]const u8, kws.len);
+                const first = param_base + params.*.requireds.size;
+                for (sorted, 0..) |knode, i| {
+                    const kp: *const c.pm_required_keyword_parameter_node_t = @ptrCast(knode);
+                    const name = cc.stringFromId(kp.*.name);
+                    kw_names[i] = name;
+                    const value = try scope.pushGetParam(first + i);
+                    try scope.writeVariable(name, scope.currentBlock(), value);
+                }
+                scope.arity.kw_required = @intCast(kws.len);
+                scope.kw_names = kw_names;
             }
 
             // `def foo(a, *rest, z)`: gather every argument past the leading requireds

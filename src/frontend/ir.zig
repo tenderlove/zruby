@@ -142,6 +142,7 @@ pub const Instruction = union(InstructionName) {
         self_call: bool = true,
         super: bool = false,
         has_splat: bool = false,
+        kw_names: []const []const u8 = &.{},
     },
 
     define_method: struct {

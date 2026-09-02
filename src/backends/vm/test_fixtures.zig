@@ -155,6 +155,7 @@ pub const AllocLoop = struct {
             &.{},
             &.{},
             cis.get(),
+            Value.absent,
             .{},
             .{},
             rt.cISeq,

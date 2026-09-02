@@ -24,6 +24,7 @@ const RMethodObj = @import("method.zig").RMethodObj;
 const RCRef = @import("method.zig").RCRef;
 const RBlock = @import("method.zig").RBlock;
 const RISeq = @import("iseq.zig").RISeq;
+const RCallInfo = @import("iseq.zig").RCallInfo;
 const RException = @import("exception.zig").RException;
 const RData = @import("data.zig").RData;
 const ShapeWord = @import("shape.zig").ShapeWord;
@@ -44,6 +45,7 @@ pub const Layout = enum(u8) {
     method_def,
     bound_method,
     iseq,
+    call_info,
     cref,
     block,
     object,
@@ -414,6 +416,7 @@ fn baseSizeOf(v: Value) usize {
             v.cast(RISeq).sym_len,
             v.cast(RISeq).origin_len,
         ),
+        .call_info => RCallInfo.cellSize(v.cast(RCallInfo).kw_len),
         // The hash handle is fixed-size; its entries/bins live in the store below.
         .hash => @sizeOf(hash.RHash),
         .set => @sizeOf(hash.RSet),
@@ -550,13 +553,15 @@ pub fn forEachReference(
             if (iseq.consts.isHeapObject()) visit(ctx, &iseq.consts);
             if (iseq.children.isHeapObject()) visit(ctx, &iseq.children);
             if (iseq.call_infos.isHeapObject()) visit(ctx, &iseq.call_infos);
+            if (iseq.kw_names.isHeapObject()) visit(ctx, &iseq.kw_names);
         },
+        .call_info => {},
     }
 }
 
 pub fn finalize(v: Value) void {
     switch (v.header().bits.layout) {
-        .string, .array, .range, .array_buffer, .class, .module, .iclass, .const_table, .hash, .set, .st_hash, .method, .method_def, .bound_method, .iseq, .cref, .block, .object, .fields, .exception => {},
+        .string, .array, .range, .array_buffer, .class, .module, .iclass, .const_table, .hash, .set, .st_hash, .method, .method_def, .bound_method, .iseq, .call_info, .cref, .block, .object, .fields, .exception => {},
         .io => io.finalizeIO(v),
         .data => RData.runFree(v),
     }

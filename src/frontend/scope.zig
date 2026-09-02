@@ -52,6 +52,7 @@ pub const Scope = struct {
     arity: function.Arity = .{},
     /// Track locals so we can forward all to a bare super
     required_names: []const []const u8 = &.{},
+    kw_names: []const []const u8 = &.{},
     is_block: bool = false,
 
     /// Blocks and "rescue" force env to exist. We have to read / write locals
@@ -422,6 +423,7 @@ pub const Scope = struct {
         );
 
         cfg_ptr.origins = self.origins;
+        cfg_ptr.kw_names = self.kw_names;
 
         self.deinit();
         return cfg_ptr;

@@ -169,19 +169,28 @@ pub const Arity = struct {
     /// `required`. Optional/keyword counts join this as the convention grows.
     has_rest: bool = false,
 
+    /// Required keyword parameters (`a:` in `def foo(a:, b:)`). They occupy argument
+    /// registers right after the positional `required` block, in sorted-by-name order;
+    /// the caller places its keyword values into the same sorted slots, so the boundary
+    /// only has to confirm the two sorted name lists agree. The names themselves live
+    /// on the `RISeq` (`kwNameSlice`), not here, because they are variable length.
+    kw_required: u16 = 0,
+
     /// Minimum incoming argument count with the receiver — what a fixed-arity
     /// caller passes and the prologue distributes across parameters. With `has_rest`
     /// the real count can be larger; the rest gather reads the actual argc at runtime.
     pub fn argc(self: Arity) u16 {
-        return self.required + self.post + 1;
+        return self.required + self.post + self.kw_required + 1;
     }
 
-    /// The dispatch arity in CRuby's signed convention: `required + post` when
+    /// The dispatch arity in CRuby's signed convention: `required + post (+ kw)` when
     /// exact, `-(required + post + 1)` when variadic (a lower bound). Stored in
-    /// `RMethodDef.arity`.
+    /// `RMethodDef.arity`. Keywords fold into the exact count: a required keyword is
+    /// mandatory, so it raises the number of arguments the callee demands. (Keywords
+    /// mixed with `*rest` are not yet supported.)
     pub fn dispatchArity(self: Arity) i8 {
-        const req: i8 = @intCast(self.required + self.post);
-        return if (self.has_rest) -(req + 1) else req;
+        const req: i8 = @intCast(self.required + self.post + self.kw_required);
+        return if (self.has_rest) -(@as(i8, @intCast(self.required + self.post)) + 1) else req;
     }
 };
 
@@ -195,6 +204,10 @@ pub const Function = struct {
     insn_count: u64,
     env_size: u16,
     arity: Arity = .{},
+    /// This method's declared keyword-parameter names, sorted by name. Borrowed from
+    /// the scope arena this function owns, so they outlive compilation into an ISeq,
+    /// where `encode` interns them into the `RISeq`'s keyword-name pool.
+    kw_names: []const []const u8 = &.{},
     memory_table: std.AutoHashMapUnmanaged(*Insn, *memory_ssa.MemoryAccess) = .empty,
 
     origins: ?*source.OriginTable = null,

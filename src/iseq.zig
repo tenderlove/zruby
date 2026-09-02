@@ -54,18 +54,62 @@ pub const CallInfo = packed struct(u56) {
         self_call: bool = false,
         is_super: bool = false,
         has_splat: bool = false,
-        _pad: u4 = 0,
+        has_kw: bool = false,
+        _pad: u3 = 0,
     };
 
-    /// As a packed immediate `Value`, for a call site that fits one (all of them, today).
     pub fn toValue(self: CallInfo) Value {
         return Value.fromCallInfoBits(@bitCast(self));
     }
 
-    /// The inverse of `toValue`. Asserts the slot is a packed immediate; the heap-object
-    /// fallback (kwargs) is not built yet, so a non-immediate here is a bug, not a case.
     pub fn fromValue(v: Value) CallInfo {
+        if (v.isHeapObject()) return v.cast(RCallInfo).info();
         return @bitCast(v.toCallInfoBits());
+    }
+
+    pub fn kwNamesOf(v: Value) []const SymbolId {
+        if (v.isHeapObject()) return v.cast(RCallInfo).kwNames();
+        return &.{};
+    }
+};
+
+pub const RCallInfo = struct {
+    header: ObjectHeader,
+    name: SymbolId,
+    argc: u16,
+    flags: CallInfo.Flags,
+    kw_len: u16,
+
+    pub fn init(mem: *Heap, ci: CallInfo, kw_names: []const SymbolId) !Value {
+        const cell = try mem.allocCell(RCallInfo.cellSize(kw_names.len));
+        const obj: *RCallInfo = @ptrCast(cell.ptr);
+        obj.* = .{
+            .header = .{ .bits = .{ .layout = .call_info } },
+            .name = ci.name,
+            .argc = ci.argc,
+            .flags = ci.flags,
+            .kw_len = @intCast(kw_names.len),
+        };
+        @memcpy(obj.kwNames(), kw_names);
+        return Value.fromHeapPtr(obj);
+    }
+
+    pub fn cellSize(kw_len: usize) usize {
+        return std.mem.alignForward(
+            usize,
+            @sizeOf(RCallInfo) + kw_len * @sizeOf(SymbolId),
+            @alignOf(RCallInfo),
+        );
+    }
+
+    pub fn kwNames(self: *RCallInfo) []SymbolId {
+        const bytes: [*]u8 = @ptrCast(self);
+        const items: [*]SymbolId = @ptrCast(@alignCast(bytes + @sizeOf(RCallInfo)));
+        return items[0..self.kw_len];
+    }
+
+    pub fn info(self: *RCallInfo) CallInfo {
+        return .{ .name = self.name, .argc = self.argc, .flags = self.flags };
     }
 };
 
@@ -78,6 +122,7 @@ pub const RISeq = struct {
     /// `ArrayBuffer` of child `RISeq` references, or `absent`. Traced.
     children: Value = Value.absent,
     call_infos: Value = Value.absent,
+    kw_names: Value = Value.absent,
     name: SymbolId,
     origin_path: SymbolId,
     sym_len: u32,
@@ -97,6 +142,7 @@ pub const RISeq = struct {
         symbols: []const SymbolId,
         catches: []const CatchEntry,
         call_infos: Value,
+        kw_names: Value,
         origins: Origins,
         arity: Arity,
         class: Value,
@@ -106,6 +152,7 @@ pub const RISeq = struct {
         const k = scope.holdRef(consts);
         const c = scope.holdRef(children);
         const ci = scope.holdRef(call_infos);
+        const kw = scope.holdRef(kw_names);
         const cls = scope.holdRef(class);
 
         const cell = try mem.allocCell(RISeq.cellSize(
@@ -134,6 +181,7 @@ pub const RISeq = struct {
         mem.writeRef(Value.fromHeapPtr(obj), &obj.consts, k.get());
         mem.writeRef(Value.fromHeapPtr(obj), &obj.children, c.get());
         mem.writeRef(Value.fromHeapPtr(obj), &obj.call_infos, ci.get());
+        mem.writeRef(Value.fromHeapPtr(obj), &obj.kw_names, kw.get());
         return Value.fromHeapPtr(obj);
     }
 
@@ -223,6 +271,12 @@ pub const RISeq = struct {
         return bufferSlice(self.call_infos);
     }
 
+    /// This method's declared keyword names, sorted by name, each a symbol `Value`.
+    /// Empty for a method with no keyword parameters.
+    pub fn kwNameSlice(self: *RISeq) []Value {
+        return bufferSlice(self.kw_names);
+    }
+
     fn bufferSlice(buf: Value) []Value {
         if (!buf.isHeapObject()) return &.{};
         return buf.cast(ArrayBuffer).slice();
@@ -267,11 +321,11 @@ test "an ISeq's four inline regions size independently" {
     try program.row(testing.allocator, .{ .pc = 3, .line = 9, .column = 0 });
     const none = Value.absent;
 
-    const small = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, syms[0..1], &.{}, none, .{}, .{}, none);
-    const more_words = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..4], none, none, syms[0..1], &.{}, none, .{}, .{}, none);
-    const more_syms = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, syms[0..3], &.{}, none, .{}, .{}, none);
-    const with_rows = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, syms[0..1], rows[0..2], none, .{}, .{}, none);
-    const with_origins = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..4], none, none, syms[0..1], rows[0..2], none, .{
+    const small = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, syms[0..1], &.{}, none, none, .{}, .{}, none);
+    const more_words = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..4], none, none, syms[0..1], &.{}, none, none, .{}, .{}, none);
+    const more_syms = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, syms[0..3], &.{}, none, none, .{}, .{}, none);
+    const with_rows = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, syms[0..1], rows[0..2], none, none, .{}, .{}, none);
+    const with_origins = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..4], none, none, syms[0..1], rows[0..2], none, none, .{
         .path = @fromBackingInt(@intCast(7)),
         .program = program.bytes.items,
     }, .{}, none);
@@ -312,7 +366,7 @@ test "an ISeq's four inline regions size independently" {
         .{ .start_pc = 1, .end_pc = 2, .handler_pc = 3, .kind = .rescue },
         .{ .start_pc = 2, .end_pc = 4, .handler_pc = 5, .kind = .ensure },
     };
-    const with_mixed = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, syms[0..1], mixed[0..2], none, .{}, .{}, none);
+    const with_mixed = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, syms[0..1], mixed[0..2], none, none, .{}, .{}, none);
     try testing.expect(!with_mixed.cast(RISeq).ensureCovers(1));
     try testing.expect(with_mixed.cast(RISeq).ensureCovers(3));
     // Exclusive `end_pc` here too.
