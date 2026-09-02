@@ -147,6 +147,7 @@ pub const Compiler = struct {
             c.PM_GLOBAL_VARIABLE_WRITE_NODE => try cc.compileGlobalVariableWriteNode(scope, @ptrCast(node)),
             c.PM_HASH_NODE => try cc.compileHashNode(scope, @ptrCast(node)),
             c.PM_IF_NODE => try cc.compileIfNode(scope, @ptrCast(node)),
+            c.PM_INSTANCE_VARIABLE_OPERATOR_WRITE_NODE => try cc.compileInstanceVariableOperatorWriteNode(scope, @ptrCast(node)),
             c.PM_INSTANCE_VARIABLE_READ_NODE => try cc.compileInstanceVariableReadNode(scope, @ptrCast(node)),
             c.PM_INSTANCE_VARIABLE_WRITE_NODE => try cc.compileInstanceVariableWriteNode(scope, @ptrCast(node)),
             c.PM_INTEGER_NODE => try cc.compileIntegerNode(scope, @ptrCast(node)),
@@ -1157,6 +1158,19 @@ pub const Compiler = struct {
                 return try scope.pushPhi(phi_params);
             }
         }
+    }
+
+    fn compileInstanceVariableOperatorWriteNode(self: *Compiler, scope: *Scope, node: *const c.pm_instance_variable_operator_write_node_t) !*Insn {
+        const target = try scope.readVariable("self", scope.currentBlock());
+        const current_value = try scope.pushInstanceVariableRead(target, self.stringFromId(node.*.name));
+        const op = self.stringFromId(node.*.binary_operator);
+
+        var params: std.ArrayList(*Insn) = .empty;
+        try params.append(self.allocator, (try self.compileNode(scope, node.*.value)));
+
+        const new_value = try scope.pushCall(current_value, op, params);
+        _ = try scope.pushInstanceVariableWrite(target, self.stringFromId(node.*.name), new_value);
+        return new_value;
     }
 
     fn compileInstanceVariableReadNode(cc: *Compiler, scope: *Scope, node: *const c.pm_instance_variable_read_node_t) !*Insn {
