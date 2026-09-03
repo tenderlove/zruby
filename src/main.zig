@@ -20,6 +20,7 @@ const Value = @import("value.zig").Value;
 const Runtime = @import("runtime.zig").Runtime;
 const version = @import("version.zig");
 const build_options = @import("build_options");
+const load = @import("load.zig");
 
 const SubCommands = enum {
     run,
@@ -212,6 +213,7 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterator)
         \\-h, --help       Display this help and exit.
         \\-v, --verbose    Print the version banner and run with $VERBOSE set to true.
         \\-e, --eval <str>... Execute the given Ruby code instead of a file; may be repeated.
+        \\-I <str>...      Add directories to $LOAD_PATH; colon-delimited, may be repeated.
         \\--print-last     Print the value of the last evaluated expression (off by default).
         \\<str>            Ruby file to run (omit when using -e).
         \\
@@ -253,6 +255,9 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterator)
 
     const vm = try VM.init(gpa);
     defer vm.deinit(gpa);
+
+    // In the order given, before the program can read `$LOAD_PATH` or require anything.
+    for (res.args.I) |spec| try load.pushIncludePath(vm.rt, spec);
 
     // `-v` with a program, like `ruby -v file.rb`: print the banner first, then run
     // with `$VERBOSE` true (its boot default is false). Ordered before `eval` so the

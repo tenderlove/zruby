@@ -139,6 +139,49 @@ pub fn builtinFileExpandPath(rt: *Runtime, args: []const Value) Error!Value {
     return try rt.newString(abs);
 }
 
+pub fn pushIncludePath(rt: *Runtime, spec: []const u8) !void {
+    var it = std.mem.splitScalar(u8, spec, ':');
+    while (it.next()) |entry| {
+        if (entry.len == 0) continue;
+
+        // Doubled, like `builtinFileExpandPath`'s: `resolve` needs room for cwd plus
+        // the entry before it collapses the result.
+        var buf: [std.fs.max_path_bytes * 2]u8 = undefined;
+        const dir = expandIncludePath(&buf, entry) orelse continue;
+
+        const scope = rt.heap.scope();
+        defer scope.release();
+        const load_path = scope.holdRef(rt.globalGet(try rt.intern("$LOAD_PATH")));
+        if (!load_path.get().isArray()) return;
+        try load_path.get().cast(RArray).push(&rt.heap, try rt.newString(dir));
+    }
+}
+
+fn expandIncludePath(out: []u8, entry: []const u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, entry, "./")) {
+        if (entry.len > out.len) return null;
+        @memcpy(out[0..entry.len], entry);
+        return out[0..entry.len];
+    }
+
+    var homebuf: [std.fs.max_path_bytes]u8 = undefined;
+    var path: []const u8 = entry;
+    if (entry[0] == '~' and (entry.len == 1 or entry[1] == '/')) {
+        const home = std.mem.span(std.c.getenv("HOME") orelse return null);
+        const rest = entry[1..];
+        if (home.len + rest.len > homebuf.len) return null;
+        @memcpy(homebuf[0..home.len], home);
+        @memcpy(homebuf[home.len..][0..rest.len], rest);
+        path = homebuf[0 .. home.len + rest.len];
+    }
+
+    var cwdbuf: [std.fs.max_path_bytes]u8 = undefined;
+    _ = std.c.getcwd(&cwdbuf, cwdbuf.len) orelse return null;
+
+    var fba = std.heap.FixedBufferAllocator.init(out);
+    return std.fs.path.resolve(fba.allocator(), &.{ std.mem.sliceTo(&cwdbuf, 0), path }) catch null;
+}
+
 /// `Primitive.rb_find_feature(feature)` — canonical absolute path, or nil.
 ///
 /// A feature with a directory part resolves against the cwd; a bare one is looked up
@@ -548,4 +591,59 @@ test "deleting a $LOADED_FEATURES entry makes the next require re-run the file" 
     try testing.expectEqual(Value.qtrue, try out.cast(RArray).get(0));
     try testing.expectEqual(2, (try out.cast(RArray).get(1)).toInt());
     try testing.expectEqual(1, (try out.cast(RArray).get(2)).toInt());
+}
+
+test "-I splits on colons, drops empty segments, and require finds each directory" {
+    const mem = testing.allocator;
+
+    var fx = try Fixture.init(mem);
+    defer fx.deinit(mem);
+    try fx.write("one.rb", "$one = 1\n");
+
+    var fx2 = try Fixture.init(mem);
+    defer fx2.deinit(mem);
+    try fx2.write("two.rb", "$two = 2\n");
+
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // Doubled and trailing separators are the interesting part: Ruby drops them
+    // rather than putting "" on the path.
+    const spec = try std.fmt.allocPrint(mem, "{s}::{s}:", .{ fx.dir, fx2.dir });
+    defer mem.free(spec);
+    try pushIncludePath(vm.rt, spec);
+
+    const load_path = vm.rt.globalGet(try vm.rt.intern("$LOAD_PATH"));
+    try testing.expectEqual(2, load_path.cast(RArray).len());
+
+    // The fixture dirs are relative, so this also pins that they were expanded —
+    // which is what makes a `-I` entry survive the program changing directory.
+    for (0..2) |i| {
+        const entry = (try load_path.cast(RArray).get(@intCast(i))).cast(RString).slice();
+        try testing.expect(std.fs.path.isAbsolute(entry));
+    }
+
+    try testing.expectEqual(3, (try vm.evalString(mem,
+        \\require "one"
+        \\require "two"
+        \\$one + $two
+    )).toInt());
+}
+
+test "-I keeps a ./ entry exactly as written, and only that" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // `expand_include_path` short-circuits on a `./` prefix and normalizes nothing,
+    // so the `..` stays in. Anything else resolves against the cwd.
+    try pushIncludePath(vm.rt, "./a/../b:c/../d");
+
+    const load_path = vm.rt.globalGet(try vm.rt.intern("$LOAD_PATH"));
+    try testing.expectEqual(2, load_path.cast(RArray).len());
+    try testing.expectEqualStrings("./a/../b", (try load_path.cast(RArray).get(0)).cast(RString).slice());
+
+    const resolved = (try load_path.cast(RArray).get(1)).cast(RString).slice();
+    try testing.expect(std.fs.path.isAbsolute(resolved));
+    try testing.expect(std.mem.endsWith(u8, resolved, "/d"));
 }
