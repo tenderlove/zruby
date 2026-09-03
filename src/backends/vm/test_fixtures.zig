@@ -3,7 +3,7 @@
 //! Only `AllocLoop` lives here so far, and it exists because of DCE. A test that wants
 //! the interpreter to *make garbage* needs a loop body whose allocation nothing reads —
 //! which is precisely what the HIR simplify pass deletes. `s = "filler"` inside a loop
-//! with `s` never read emits no `dupstr` at all (`--hir` on such a program shows no
+//! with `s` never read emits no `dup` at all (`--hir` on such a program shows no
 //! `sconst`), so a Ruby fixture would give you a loop that allocates nothing and a test
 //! that passes without a single collection.
 //!
@@ -22,6 +22,8 @@ const CallInfo = @import("../../iseq.zig").CallInfo;
 const Runtime = @import("../../runtime.zig").Runtime;
 const interpreter = @import("interpreter.zig");
 const lir = @import("lir.zig");
+const encoding = @import("../../encoding.zig");
+const RRegexp = @import("../../regexp.zig").RRegexp;
 
 /// A loop that keeps one string live in a register while allocating a fresh throwaway
 /// string every iteration:
@@ -109,8 +111,8 @@ pub const AllocLoop = struct {
                 .{ .imm = Value.fromInt(0) },
                 .{ .imm = Value.fromInt(iters) },
                 .{ .imm = Value.fromInt(1) },
-                .{ .str = survivor },
-                .{ .str = filler },
+                .{ .str = .{ .bytes = survivor, .enc = .utf_8 } },
+                .{ .str = .{ .bytes = filler, .enc = .utf_8 } },
             },
             .calls = .{ "<", "+" },
         };
@@ -132,7 +134,9 @@ pub const AllocLoop = struct {
         for (self.consts) |k| {
             const val = switch (k) {
                 .imm => |v| v,
-                .str => |bytes| try rt.newFrozenString(bytes),
+                .str => |x| try rt.newFrozenStringIn(x.bytes, x.enc),
+                .encoding => |e| encoding.REncoding.of(rt, e),
+                .regexp => |x| try RRegexp.init(rt, try rt.newFrozenStringIn(x.bytes, x.enc), x.options),
             };
             consts.get().cast(ArrayBuffer).push(&rt.heap, val);
         }

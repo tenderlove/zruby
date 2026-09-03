@@ -1,4 +1,6 @@
 const std = @import("std");
+const encoding = @import("../encoding.zig");
+const regexp = @import("../regexp.zig");
 const Function = @import("function.zig").Function;
 const BasicBlock = @import("basic_block.zig").BasicBlock;
 const Insn = @import("ir.zig").InstructionListNode;
@@ -59,6 +61,10 @@ pub const InstructionName = enum {
     loadi,
     loadfloat,
     loadstr,
+    loadencoding,
+    loadregexp,
+    toregexp,
+    getbackref,
     dup,
     anytostring,
     concatstring,
@@ -312,9 +318,40 @@ pub const Instruction = union(InstructionName) {
     },
 
     /// The frozen literal itself, straight out of the ISeq's constant pool. Does
-    /// not allocate; `dup` is what makes a mutable copy.
+    /// not allocate; `dup` is what makes a mutable copy. `enc` is the source
+    /// file's encoding, or what a `FORCED_*_ENCODING` flag made of it.
     loadstr: struct {
         val: []const u8,
+        enc: encoding.Index,
+    },
+
+    /// `__ENCODING__`. The shared `Encoding` object, which the runtime already
+    /// keeps rooted, so it costs a constant pool slot and no allocation.
+    loadencoding: struct {
+        enc: encoding.Index,
+    },
+
+    /// A regexp literal. Compiled by Onigmo once, when the ISeq's constant pool
+    /// is materialized, and shared from there — the same object every time the
+    /// literal is evaluated, as in CRuby.
+    loadregexp: struct {
+        val: []const u8,
+        enc: encoding.Index,
+        options: regexp.Options,
+    },
+
+    /// `/#{x}/` — build a `Regexp` from a String computed at run time. Unlike
+    /// `loadregexp` this compiles the pattern on every evaluation, and can raise
+    /// `RegexpError` when the interpolated text is not a valid pattern.
+    toregexp: struct {
+        val: *Insn,
+        options: regexp.Options,
+    },
+
+    /// `$1`, `$&`, `` $` ``, `$'`, `$+` — a piece of the last match. Reads `$~`,
+    /// so it is not a constant even though it takes no operand.
+    getbackref: struct {
+        which: regexp.Backref,
     },
 
     dup: struct {
@@ -448,6 +485,10 @@ pub const Instruction = union(InstructionName) {
             .loadfloat => "fconst",
             .loadstr => "sconst",
             .dup => "dup",
+            .loadencoding => "encconst",
+            .loadregexp => "reconst",
+            .toregexp => "toregexp",
+            .getbackref => "getbackref",
             .anytostring => "anytostring",
             .concatstring => "concatstring",
             .loadsym => "symconst",
@@ -503,12 +544,19 @@ pub const Instruction = union(InstructionName) {
             .guardlayout,
             .fixnum_add_imm,
             .loadstr,
+            .loadencoding,
+            .loadregexp,
             => .Empty,
 
             // Fresh allocations: `Allocator` only, so an unused one is dead. `gather_rest`
             // reads only incoming argument registers (not the heap) and allocates the
             // rest Array.
             .dup, .makeblock, .new_hash, .new_array, .newrange, .gather_rest, .concatstring, .anytostring => Effect.writeOnly(.Allocator),
+
+            // Allocates, and raises `RegexpError` on a pattern Onigmo rejects.
+            // Allocates the substring, and reads the `$~` global.
+            .getbackref => Effect.readWrite(.Heap, effect.AbstractHeap.Allocator),
+            .toregexp => Effect.readWrite(.Empty, effect.AbstractHeap.Allocator.unionWith(.Control)),
 
             // Env frame slots.
             .getlocal => Effect.readOnly(.Locals),
@@ -823,7 +871,7 @@ test "inputIter: operandless instructions yield nothing" {
         .{ .jump = .{ .target = undefined } },
         .{ .getparam = .{ .index = 0 } },
         .{ .loadi = .{ .val = 7 } },
-        .{ .loadstr = .{ .val = "x" } },
+        .{ .loadstr = .{ .val = "x", .enc = .utf_8 } },
         .{ .loadnil = .{} },
         .{ .loadtrue = .{} },
         .{ .loadfalse = .{} },

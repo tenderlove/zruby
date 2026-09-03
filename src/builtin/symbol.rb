@@ -1,6 +1,7 @@
+# encoding: us-ascii
 class Symbol
   def to_s
-    sprintf("%s", self)
+    Primitive.rb_builtin_sym_to_s(self)
   end
 
   def inspect

@@ -15,6 +15,8 @@ const Error = runtime.Error;
 const RString = @import("string.zig").RString;
 const io = @import("io.zig");
 const RIO = io.RIO;
+const RRegexp = @import("regexp.zig").RRegexp;
+const RMatchData = @import("regexp.zig").RMatchData;
 const RClass = class.RClass;
 const RArray = @import("array.zig").RArray;
 const RRange = @import("range.zig").RRange;
@@ -56,6 +58,8 @@ pub const Layout = enum(u8) {
     data,
     io,
     range,
+    regexp,
+    match_data,
     // bignum, ... (later)
 };
 
@@ -77,6 +81,9 @@ pub const ObjectHeader = extern struct {
         raw: u16,
         string: packed struct(u16) { encoding: u8, coderange: CodeRange = .unknown, _rest: u6 = 0 },
         fields: packed struct(u16) { cap: u8, _rest: u8 = 0 },
+        /// `enc` is what the compiled pattern was built for, which `prepare` can
+        /// change; the source string keeps the literal's own encoding.
+        regexp: packed struct(u16) { options: u8, enc: u8 },
     };
 
     comptime {
@@ -408,6 +415,8 @@ fn baseSizeOf(v: Value) usize {
         .exception => @sizeOf(RException),
         .data => @sizeOf(RData),
         .io => @sizeOf(RIO),
+        .regexp => @sizeOf(RRegexp),
+        .match_data => RMatchData.cellSize(v.cast(RMatchData).num_regs),
         // Variable-length like the buffers above: header + inline constant entries.
         // The type is private to `class.zig`, so the size comes from there.
         .const_table => class.constTableCellSize(v),
@@ -441,6 +450,17 @@ pub fn forEachReference(
     switch (header.bits.layout) {
         .string => {}, // raw bytes — nothing to trace
         .io => {}, // just an fd — no Ruby references
+        // The pattern source; the compiled `regex_t` is malloc'd, not a cell.
+        .regexp => {
+            const re = v.cast(RRegexp);
+            if (re.src.isHeapObject()) visit(ctx, &re.src);
+        },
+        // Both fields are cells; the group offsets are plain ints inline.
+        .match_data => {
+            const md = v.cast(RMatchData);
+            if (md.str.isHeapObject()) visit(ctx, &md.str);
+            if (md.regexp.isHeapObject()) visit(ctx, &md.regexp);
+        },
         .data => RData.forEachReference(v, ctx, visit),
         // The message is the only field, and it is a `String` or `nil`.
         .exception => {
@@ -563,8 +583,9 @@ pub fn forEachReference(
 
 pub fn finalize(v: Value) void {
     switch (v.header().bits.layout) {
-        .string, .array, .range, .array_buffer, .class, .module, .iclass, .const_table, .hash, .set, .st_hash, .method, .method_def, .bound_method, .iseq, .call_info, .cref, .block, .object, .fields, .exception => {},
+        .string, .array, .range, .array_buffer, .class, .module, .iclass, .const_table, .hash, .set, .st_hash, .method, .method_def, .bound_method, .iseq, .call_info, .cref, .block, .object, .fields, .exception, .match_data => {},
         .io => io.finalizeIO(v),
+        .regexp => RRegexp.finalize(v),
         .data => RData.runFree(v),
     }
 }

@@ -15,6 +15,8 @@ const c = @import("prism_c");
 
 const primitive = @import("../primitive.zig");
 const source = @import("../source.zig");
+const encoding = @import("../encoding.zig");
+const regexp = @import("../regexp.zig");
 
 pub const Compiler = struct {
     parser: *c.pm_parser_t,
@@ -144,6 +146,8 @@ pub const Compiler = struct {
             c.PM_FALSE_NODE => try cc.compileFalseNode(scope, @ptrCast(node)),
             c.PM_FLOAT_NODE => try cc.compileFloatNode(scope, @ptrCast(node)),
             c.PM_FORWARDING_SUPER_NODE => try cc.compileForwardingSuperNode(scope, @ptrCast(node)),
+            c.PM_BACK_REFERENCE_READ_NODE => try cc.compileBackReferenceReadNode(scope, @ptrCast(node)),
+            c.PM_NUMBERED_REFERENCE_READ_NODE => try cc.compileNumberedReferenceReadNode(scope, @ptrCast(node)),
             c.PM_GLOBAL_VARIABLE_READ_NODE => try cc.compileGlobalVariableReadNode(scope, @ptrCast(node)),
             c.PM_GLOBAL_VARIABLE_WRITE_NODE => try cc.compileGlobalVariableWriteNode(scope, @ptrCast(node)),
             c.PM_HASH_NODE => try cc.compileHashNode(scope, @ptrCast(node)),
@@ -155,6 +159,7 @@ pub const Compiler = struct {
             c.PM_INSTANCE_VARIABLE_WRITE_NODE => try cc.compileInstanceVariableWriteNode(scope, @ptrCast(node)),
             c.PM_INTEGER_NODE => try cc.compileIntegerNode(scope, @ptrCast(node)),
             c.PM_INTERPOLATED_STRING_NODE => try cc.compileInterpolatedStringNode(scope, @ptrCast(node)),
+            c.PM_INTERPOLATED_REGULAR_EXPRESSION_NODE => try cc.compileInterpolatedRegularExpressionNode(scope, @ptrCast(node)),
             c.PM_LOCAL_VARIABLE_OPERATOR_WRITE_NODE => try cc.compileLocalVariableOperatorWriteNode(scope, @ptrCast(node)),
             c.PM_LOCAL_VARIABLE_READ_NODE => try cc.compileLocalVariableReadNode(scope, @ptrCast(node)),
             c.PM_LOCAL_VARIABLE_WRITE_NODE => try cc.compileLocalVariableWriteNode(scope, @ptrCast(node)),
@@ -166,10 +171,12 @@ pub const Compiler = struct {
             c.PM_PARENTHESES_NODE => try cc.compileParenthesesNode(scope, @ptrCast(node)),
             c.PM_RANGE_NODE => try cc.compileRangeNode(scope, @ptrCast(node)),
             c.PM_REQUIRED_PARAMETER_NODE => try cc.compileRequiredParameterNode(scope, @ptrCast(node)),
+            c.PM_REGULAR_EXPRESSION_NODE => try cc.compileRegularExpressionNode(scope, @ptrCast(node)),
             c.PM_RETURN_NODE => try cc.compileReturnNode(scope, @ptrCast(node)),
             c.PM_SCOPE_NODE => return error.NotImplementedError,
             c.PM_SELF_NODE => try scope.readVariable("self", scope.currentBlock()),
             c.PM_SINGLETON_CLASS_NODE => try cc.compileSingletonClassNode(scope, @ptrCast(node)),
+            c.PM_SOURCE_ENCODING_NODE => try scope.pushLoadEncoding(prism.encodingIndexOf(cc.parser)),
             c.PM_SOURCE_FILE_NODE => try cc.compileSourceFileNode(scope),
             c.PM_STATEMENTS_NODE => try cc.compileStatementsNode(scope, @ptrCast(node)),
             c.PM_STRING_NODE => try cc.compileStringNode(scope, @ptrCast(node)),
@@ -1111,6 +1118,29 @@ pub const Compiler = struct {
         return scope;
     }
 
+    /// `$&`, `` $` ``, `$'`, `$+`. `$~` itself is a plain global and does not
+    /// come through here.
+    fn compileBackReferenceReadNode(cc: *Compiler, scope: *Scope, node: *const c.pm_back_reference_read_node_t) !*Insn {
+        const name = cc.stringFromId(node.*.name);
+        const which: regexp.Backref = if (name.len == 2) switch (name[1]) {
+            '&' => .{ .kind = .group, .n = 0 },
+            '`' => .{ .kind = .pre },
+            '\'' => .{ .kind = .post },
+            '+' => .{ .kind = .last },
+            else => return error.NotImplementedError,
+        } else return error.NotImplementedError;
+        return try scope.pushGetBackref(which);
+    }
+
+    /// `$1`..`$9` and beyond. Prism reports a number too large for a capture
+    /// group as zero, which reads as nil.
+    fn compileNumberedReferenceReadNode(cc: *Compiler, scope: *Scope, node: *const c.pm_numbered_reference_read_node_t) !*Insn {
+        _ = cc;
+        const n = node.*.number;
+        if (n == 0 or n > std.math.maxInt(u8)) return try scope.pushLoadNil();
+        return try scope.pushGetBackref(.{ .kind = .group, .n = @intCast(n) });
+    }
+
     fn compileGlobalVariableReadNode(cc: *Compiler, scope: *Scope, node: *const c.pm_global_variable_read_node_t) !*Insn {
         const name = cc.stringFromId(node.*.name);
         return try scope.pushGetGlobalVariable(name);
@@ -1560,7 +1590,9 @@ pub const Compiler = struct {
             for (parts) |part| {
                 try bytes.appendSlice(scope.arena.allocator(), prism.Prism.unwrapString(@ptrCast(part)));
             }
-            const joined = try scope.pushLoadString(bytes.items);
+            var flags: c.pm_node_flags_t = 0;
+            for (parts) |part| flags |= part.*.flags;
+            const joined = try scope.pushLoadString(bytes.items, cc.literalEncoding(flags));
             if ((node.*.base.flags & c.PM_INTERPOLATED_STRING_NODE_FLAGS_FROZEN) != 0) return joined;
             return try scope.pushDup(joined, .string);
         }
@@ -1578,7 +1610,7 @@ pub const Compiler = struct {
 
         // `""` parses as a plain string node, so an empty parts list only turns up
         // for shapes the parser builds oddly; an empty String is still the answer.
-        const result = acc orelse try scope.pushLoadString("");
+        const result = acc orelse try scope.pushLoadString("", prism.encodingIndexOf(cc.parser));
 
         if (result.data == .concatstring) return result;
         return try scope.pushDup(result, .string);
@@ -1632,12 +1664,139 @@ pub const Compiler = struct {
         return try cc.compileNode(scope, @ptrCast(statements));
     }
 
-    fn compileStringNode(_: *Compiler, scope: *Scope, node: *const c.pm_string_node_t) !*Insn {
-        const str = try scope.pushLoadString(prism.Prism.unwrapString(node));
+    /// What a string literal is written in: the file's encoding, unless an
+    /// escape in it forced another. `\u` forces UTF-8; a high `\x` byte forces
+    /// binary, but only where the source could not hold the byte itself.
+    fn literalEncoding(cc: *Compiler, flags: c.pm_node_flags_t) encoding.Index {
+        if (flags & c.PM_STRING_FLAGS_FORCED_UTF8_ENCODING != 0) return .utf_8;
+        if (flags & c.PM_STRING_FLAGS_FORCED_BINARY_ENCODING != 0) return .ascii_8bit;
+        return prism.encodingIndexOf(cc.parser);
+    }
+
+    fn compileStringNode(cc: *Compiler, scope: *Scope, node: *const c.pm_string_node_t) !*Insn {
+        const str = try scope.pushLoadString(prism.Prism.unwrapString(node), cc.literalEncoding(node.*.base.flags));
         // Prism stamps this from the file's `frozen_string_literal` comment, so a
         // literal that stays mutable needs its own copy on every evaluation.
         if ((node.*.base.flags & c.PM_STRING_FLAGS_FROZEN) != 0) return str;
         return try scope.pushDup(str, .string);
+    }
+
+    /// A regexp literal's encoding. Unlike a string's, the source file's encoding
+    /// is only the fallback: `/.../u` and friends name one outright, and prism
+    /// reports a `FORCED_*` flag when the literal's own bytes settle it.
+    /// A regexp literal's encoding, and whether it is pinned to it
+    /// (`Regexp#fixed_encoding?`). An unpinned regexp re-reads itself in the
+    /// subject's encoding at match time; a pinned one refuses.
+    fn regexpEncoding(cc: *Compiler, flags: c.pm_node_flags_t, src: []const u8) struct { encoding.Index, bool } {
+        // `/u /e /s` name an encoding outright and pin the regexp to it.
+        if (flags & c.PM_REGULAR_EXPRESSION_FLAGS_UTF_8 != 0) return .{ .utf_8, true };
+        if (flags & c.PM_REGULAR_EXPRESSION_FLAGS_EUC_JP != 0) return .{ .euc_jp, true };
+        if (flags & c.PM_REGULAR_EXPRESSION_FLAGS_WINDOWS_31J != 0) return .{ .windows_31j, true };
+        // `/n` reads as ASCII-8BIT but is only pinned if the pattern itself pins it.
+        if (flags & c.PM_REGULAR_EXPRESSION_FLAGS_ASCII_8BIT != 0) return .{ .ascii_8bit, pinsEncoding(src) };
+        if (flags & c.PM_REGULAR_EXPRESSION_FLAGS_FORCED_BINARY_ENCODING != 0) return .{ .ascii_8bit, true };
+        if (flags & c.PM_REGULAR_EXPRESSION_FLAGS_FORCED_UTF8_ENCODING != 0) return .{ .utf_8, true };
+        // Whatever the flags say, a pattern that names a character above ASCII
+        // has settled its own encoding.
+        if (pinsEncoding(src)) return .{ prism.encodingIndexOf(cc.parser), true };
+        if (flags & c.PM_REGULAR_EXPRESSION_FLAGS_FORCED_US_ASCII_ENCODING != 0) return .{ .us_ascii, false };
+        return .{ prism.encodingIndexOf(cc.parser), false };
+    }
+
+    /// Whether the pattern names anything outside ASCII: a raw byte, an escape
+    /// that decodes above 0x7f, or `\p{...}`, which reads the source encoding's
+    /// property tables. Escapes are walked so that `\\p` — a literal backslash
+    /// then a `p` — does not count.
+    fn pinsEncoding(src: []const u8) bool {
+        var i: usize = 0;
+        while (i < src.len) : (i += 1) {
+            if (src[i] >= 0x80) return true;
+            if (src[i] != '\\' or i + 1 == src.len) continue;
+            i += 1;
+            switch (src[i]) {
+                'p', 'P', 'u' => return true,
+                'x' => {
+                    // `\xHH`: only the high half of the range pins.
+                    if (i + 1 == src.len) continue;
+                    const hi = std.fmt.charToDigit(src[i + 1], 16) catch continue;
+                    if (hi >= 8) return true;
+                },
+                '2'...'7' => {
+                    // Octal `\200` and up. `\0`/`\1` are NUL and a backreference.
+                    if (i + 2 < src.len and std.ascii.isDigit(src[i + 1]) and std.ascii.isDigit(src[i + 2])) return true;
+                },
+                else => {},
+            }
+        }
+        return false;
+    }
+
+    fn compileRegularExpressionNode(cc: *Compiler, scope: *Scope, node: *const c.pm_regular_expression_node_t) !*Insn {
+        const flags = node.*.base.flags;
+        const src = prism.Prism.unwrapString(@ptrCast(node));
+        const enc, const fixed = cc.regexpEncoding(flags, src);
+        return scope.pushLoadRegexp(src, enc, .{
+            .ignorecase = flags & c.PM_REGULAR_EXPRESSION_FLAGS_IGNORE_CASE != 0,
+            .extended = flags & c.PM_REGULAR_EXPRESSION_FLAGS_EXTENDED != 0,
+            .multiline = flags & c.PM_REGULAR_EXPRESSION_FLAGS_MULTI_LINE != 0,
+            .fixed_encoding = fixed,
+            .encoding_none = flags & c.PM_REGULAR_EXPRESSION_FLAGS_ASCII_8BIT != 0,
+        });
+    }
+
+    fn compileInterpolatedRegularExpressionNode(
+        cc: *Compiler,
+        scope: *Scope,
+        node: *const c.pm_interpolated_regular_expression_node_t,
+    ) !*Insn {
+        const flags = node.*.base.flags;
+        const parts = node.*.parts.nodes[0..node.*.parts.size];
+
+        // The literal halves, which is what settles `fixed_encoding?` at compile
+        // time; the interpolated halves bring their own encoding at run time.
+        var literal: std.ArrayList(u8) = .empty;
+        for (parts) |part| {
+            if (c.PM_NODE_TYPE(part) == c.PM_STRING_NODE) {
+                try literal.appendSlice(scope.arena.allocator(), prism.Prism.unwrapString(@ptrCast(part)));
+            }
+        }
+
+        const enc, const fixed = cc.regexpEncoding(flags, literal.items);
+        var options: regexp.Options = .{
+            .ignorecase = flags & c.PM_REGULAR_EXPRESSION_FLAGS_IGNORE_CASE != 0,
+            .extended = flags & c.PM_REGULAR_EXPRESSION_FLAGS_EXTENDED != 0,
+            .multiline = flags & c.PM_REGULAR_EXPRESSION_FLAGS_MULTI_LINE != 0,
+            .fixed_encoding = fixed,
+            .encoding_none = flags & c.PM_REGULAR_EXPRESSION_FLAGS_ASCII_8BIT != 0,
+        };
+
+        // Nothing to interpolate — `"a" "b"`-style adjacency, or a heredoc body.
+        // Same object every evaluation, as for a plain literal.
+        if (parts.len > 0 and allStringNodes(parts)) {
+            return scope.pushLoadRegexp(literal.items, enc, options);
+        }
+
+        // `/#{x}/u` has to associate the encoding with the joined string before
+        // compiling it, which `toregexp` has no way to say.
+        const forces_encoding = c.PM_REGULAR_EXPRESSION_FLAGS_UTF_8 |
+            c.PM_REGULAR_EXPRESSION_FLAGS_EUC_JP |
+            c.PM_REGULAR_EXPRESSION_FLAGS_WINDOWS_31J |
+            c.PM_REGULAR_EXPRESSION_FLAGS_ASCII_8BIT;
+        if (flags & forces_encoding != 0) return error.NotImplementedError;
+        // The joined string's own encoding decides, so the compile-time guess is
+        // only good for the pinning bit.
+        options.fixed_encoding = fixed and (flags & c.PM_REGULAR_EXPRESSION_FLAGS_FORCED_US_ASCII_ENCODING == 0);
+
+        var acc: ?*Insn = null;
+        for (parts) |part| {
+            const str = if (c.PM_NODE_TYPE(part) == c.PM_STRING_NODE)
+                try cc.compileNode(scope, part)
+            else
+                try cc.compileObjToString(scope, try cc.compileNode(scope, part));
+            acc = if (acc) |a| try scope.pushConcatString(a, str) else str;
+        }
+        const joined = acc orelse try scope.pushLoadString("", prism.encodingIndexOf(cc.parser));
+        return scope.pushToRegexp(joined, options);
     }
 
     fn compileSymbolNode(_: *Compiler, scope: *Scope, node: *const c.pm_symbol_node_t) !*Insn {
@@ -1867,7 +2026,7 @@ pub const Compiler = struct {
             },
             else => {
                 _ = try self.notImplemented(target);
-            }
+            },
         }
     }
 
@@ -1989,7 +2148,9 @@ pub const Compiler = struct {
 
     fn compileSourceFileNode(self: *Compiler, scope: *Scope) !*Insn {
         const path = self.origins.sources.file(self.file).path;
-        return try scope.pushLoadString(path);
+        // The filesystem encoding, not the script's — `__FILE__` is UTF-8 even under
+        // a `# encoding: us-ascii` magic comment.
+        return try scope.pushLoadString(path, .utf_8);
     }
 
     fn compileSingletonClassNode(self: *Compiler, scope: *Scope, node: *const c.pm_singleton_class_node_t) !*Insn {
@@ -2189,7 +2350,7 @@ fn countInsn(cfg: *function.Function, name: ir.InstructionName) usize {
 
 test "the frozen_string_literal comment decides whether a literal is copied" {
     // `loadstr` hands back the ISeq's own frozen object, so a mutable literal is that
-    // load *plus* a `dupstr`. Which shape the compiler picks is the whole feature:
+    // load *plus* a `dup`. Which shape the compiler picks is the whole feature:
     // under the comment a literal costs a load, without it a load and an allocation.
     const frozen = try compileString(testing.allocator,
         \\# frozen_string_literal: true
@@ -2235,15 +2396,77 @@ test "adjacent literals are joined at compile time, so the frozen one is shareab
     try testing.expectEqualStrings("ab", findInsn(mutable, .loadstr).?.data.loadstr.val);
 }
 
+test "a literal is written in the encoding its source file was read in" {
+    const latin = try compileString(testing.allocator,
+        \\# encoding: iso-8859-1
+        \\"abc"
+    );
+    defer latin.deinit();
+    try testing.expectEqual(encoding.Index.iso_8859_1, findInsn(latin, .loadstr).?.data.loadstr.enc);
+
+    // No magic comment is UTF-8, which prism settles rather than us.
+    const default = try compileString(testing.allocator, "\"abc\"");
+    defer default.deinit();
+    try testing.expectEqual(encoding.Index.utf_8, findInsn(default, .loadstr).?.data.loadstr.enc);
+}
+
+test "an escape can force a literal out of its source's encoding" {
+    // `\u` is UTF-8 whatever the file is.
+    const forced_utf8 = try compileString(testing.allocator,
+        \\# encoding: us-ascii
+        \\"\u00e9"
+    );
+    defer forced_utf8.deinit();
+    try testing.expectEqual(encoding.Index.utf_8, findInsn(forced_utf8, .loadstr).?.data.loadstr.enc);
+
+    // A high `\x` byte forces binary only where the source could not have held the
+    // byte itself; in Latin-1 it is just a character, so the literal stays Latin-1.
+    const forced_binary = try compileString(testing.allocator,
+        \\# encoding: us-ascii
+        \\"\xff"
+    );
+    defer forced_binary.deinit();
+    try testing.expectEqual(encoding.Index.ascii_8bit, findInsn(forced_binary, .loadstr).?.data.loadstr.enc);
+
+    const kept = try compileString(testing.allocator,
+        \\# encoding: iso-8859-1
+        \\"\xff"
+    );
+    defer kept.deinit();
+    try testing.expectEqual(encoding.Index.iso_8859_1, findInsn(kept, .loadstr).?.data.loadstr.enc);
+}
+
+test "a joined literal takes the encoding either half was forced into" {
+    // The parts are folded into one `loadstr` here, so the flags have to be folded too
+    // — the escape is on the second half and the result is still UTF-8.
+    const cfg = try compileString(testing.allocator,
+        \\# encoding: us-ascii
+        \\"a" "\u00e9"
+    );
+    defer cfg.deinit();
+    const insn = findInsn(cfg, .loadstr).?;
+    try testing.expectEqual(encoding.Index.utf_8, insn.data.loadstr.enc);
+    try testing.expectEqualStrings("a\u{00e9}", insn.data.loadstr.val);
+}
+
+test "__ENCODING__ is the source's encoding, resolved at compile time" {
+    const cfg = try compileString(testing.allocator,
+        \\# encoding: koi8-r
+        \\__ENCODING__
+    );
+    defer cfg.deinit();
+    try testing.expectEqual(encoding.Index.koi8_r, findInsn(cfg, .loadencoding).?.data.loadencoding.enc);
+}
+
 test "an interpolation allocates whatever the comment says" {
     // Ruby's `"#{x}"` is always a fresh mutable String. The single-part case is the one
-    // that needs saying so: nothing on the String path copies, so without the `dupstr`
+    // that needs saying so: nothing on the String path copies, so without the `dup`
     // this would hand back `s` itself — and under the comment, hand back the frozen
     // literal `s` is bound to.
     //
     // Proving the type makes that the *only* thing standing in the way: the lattice
     // folds the test, the branch, and `anytostring` out, so the copy is load-bearing on
-    // its own. Under the comment `s = "q"` needs no copy of its own, so the one `dupstr`
+    // its own. Under the comment `s = "q"` needs no copy of its own, so the one `dup`
     // left is the interpolation's.
     const cfg = try compileString(testing.allocator,
         \\# frozen_string_literal: true

@@ -204,13 +204,9 @@ pub const Value = enum(u64) {
     pub fn coderange(self: Value) CodeRange {
         const cached = self.cachedCoderange();
         if (cached != .unknown) return cached;
-        const cr = self.scanCoderange() orelse return .valid;
+        const cr = coderange_mod.scan(self.cast(RString).slice(), self.encodingIndex());
         self.setCoderange(cr);
         return cr;
-    }
-
-    pub fn scanCoderange(self: Value) ?CodeRange {
-        return coderange_mod.scan(self.cast(RString).slice(), self.encodingIndex());
     }
 
     pub fn asciiOnly(self: Value) bool {

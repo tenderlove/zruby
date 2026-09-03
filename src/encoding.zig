@@ -11,6 +11,8 @@ const Error = runtime.Error;
 
 pub const table = @import("encoding/table.zig");
 pub const coderange = @import("encoding/coderange.zig");
+pub const chars = @import("encoding/chars.zig");
+pub const onig = @import("encoding/onig.zig");
 pub const CodeRange = coderange.CodeRange;
 pub const Index = table.Index;
 pub const Entry = table.Entry;
@@ -224,13 +226,8 @@ pub const REncoding = struct {
     }
 
     /// `String#valid_encoding?`
-    fn strValidEncoding(rt: *Runtime, recv: Value) Error!Value {
-        const cr = recv.scanCoderange() orelse return rt.raisef(
-            rt.eNotImplementedError,
-            "scanning {s} needs the encoding layer - see docs/encodings.md step 3",
-            .{name(recv.encodingIndex())},
-        );
-        return Value.fromBool(cr != .broken);
+    fn strValidEncoding(_: *Runtime, recv: Value) Error!Value {
+        return Value.fromBool(recv.coderange() != .broken);
     }
 
     /// `String#ascii_only?`
@@ -309,24 +306,25 @@ test "the code range is scanned once and cached in the header" {
     try testing.expectEqual(CodeRange.unknown, v.cachedCoderange());
 
     // Except when the string is ASCII-only, which no ASCII-compatible encoding
-    // can change — `rb_enc_associate_index` keeps that one answer.
+    // can change, so that one answer survives.
     const a = try str(&heap, "abc", .utf_8);
     try testing.expectEqual(CodeRange.seven_bit, a.coderange());
     a.forceEncoding(.iso_8859_1);
     try testing.expectEqual(CodeRange.seven_bit, a.cachedCoderange());
 }
 
-test "an unscannable string reads as valid without caching the guess" {
+test "a multi-byte encoding scans and caches like any other" {
     var gc = Gc.init(testing.allocator);
     defer gc.deinit();
     var heap = Heap.init(&gc);
     defer heap.deinit();
 
     const v = try str(&heap, "\xa4\xa2", .euc_jp);
-    try testing.expectEqual(@as(?CodeRange, null), v.scanCoderange());
     try testing.expectEqual(CodeRange.valid, v.coderange());
-    // Still unknown, so step 3's scanner gets to answer for real.
-    try testing.expectEqual(CodeRange.unknown, v.cachedCoderange());
+    try testing.expectEqual(CodeRange.valid, v.cachedCoderange());
+
+    const bad = try str(&heap, "\xa4\x20", .euc_jp);
+    try testing.expectEqual(CodeRange.broken, bad.coderange());
 }
 
 test "compatible: whichever side is pure ASCII yields to the other" {
@@ -413,8 +411,8 @@ test "every generated name resolves, and to an in-range index" {
     try testing.expectEqual(@as(usize, 171), table.names.len);
 }
 
-test "ascii compatibility follows CRuby's rule, not a stored flag" {
-    // `min_len == 1 && !dummy` — see `rb_enc_asciicompat_inline`.
+test "ascii compatibility is derived, not a stored flag" {
+    // `min_len == 1 and not dummy`.
     try testing.expect(get(.utf_8).asciiCompatible());
     try testing.expect(get(.shift_jis).asciiCompatible());
     try testing.expect(!get(.utf_16be).asciiCompatible()); // min_len 2

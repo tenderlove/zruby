@@ -76,6 +76,9 @@
 
 const std = @import("std");
 const lir = @import("lir.zig");
+const encoding = @import("../../encoding.zig");
+const regexp = @import("../../regexp.zig");
+const RRegexp = regexp.RRegexp;
 const Value = @import("../../value.zig").Value;
 const function_mod = @import("../../frontend/function.zig");
 const Function = function_mod.Function;
@@ -514,6 +517,28 @@ pub const VM = struct {
                     .array => try self.rt.dupArray(regs[x.src]),
                     else => unreachable,
                 };
+                v.reload();
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
+            .toregexp => {
+                const x: ToRegexp = @bitCast(v.words[pc]);
+                self.sp = sp;
+                // Through `intoHandler`: a pattern Onigmo rejects is a `RegexpError`
+                // a `rescue` around the literal can catch.
+                regs[x.dst] = buildRegexp(self.rt, regs[x.src], x.options) catch |err| {
+                    try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.opAt(pc);
+                };
+                v.reload();
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
+            .getbackref => {
+                const x: GetBackref = @bitCast(v.words[pc]);
+                self.sp = sp;
+                // Allocates the substring, so the views are stale afterwards.
+                regs[x.dst] = try regexp.readBackref(self.rt, x.which);
                 v.reload();
                 pc += 1;
                 continue :vm v.opAt(pc);
@@ -1520,6 +1545,15 @@ pub const Op = opEnum: {
     break :opEnum @Enum(u8, .nonexhaustive, &nm, &values);
 };
 
+/// `/#{...}/` at run time. The source is copied and frozen because the `Regexp`
+/// keeps it, and the register holds whatever `concatstring` just built.
+fn buildRegexp(rt: *Runtime, joined: Value, options: regexp.Options) RtError!Value {
+    const scope = rt.heap.scope();
+    defer scope.release();
+    const held = scope.holdRef(joined);
+    return RRegexp.init(rt, try rt.dupFrozenString(held.get()), options);
+}
+
 /// Opcodes are dense from 0, so this is also the first *invalid* op byte, which is
 /// what the rejection test needs. `field_names` excludes `_`, so this stays a count of
 /// the real opcodes.
@@ -1545,6 +1579,9 @@ pub const Const = packed struct(u64) { op: Op, dst: u8, k: u16, _pad: u32 = 0 };
 /// came from, needed only for the fallback.
 pub const AnyToString = packed struct(u64) { op: Op, dst: u8, recv: u8, str: u8, _pad: u32 = 0 };
 pub const ConcatString = packed struct(u64) { op: Op, dst: u8, lhs: u8, rhs: u8, _pad: u32 = 0 };
+pub const GetBackref = packed struct(u64) { op: Op, dst: u8, which: regexp.Backref, _pad: u32 = 0 };
+
+pub const ToRegexp = packed struct(u64) { op: Op, dst: u8, src: u8, options: regexp.Options, _pad: u32 = 0 };
 /// Same widths as `Str` and deliberately a different type: `sym` indexes the *symbol*
 /// pool, and a site that fed one of these to the literal pool would be a bug.
 pub const Sym = packed struct(u64) { op: Op, dst: u8, sym: u16, _pad: u32 = 0 };
@@ -1603,6 +1640,8 @@ pub const Encoded = union(Op) {
     ldrblock: BlockLoad,
     ldrimm: Const,
     dup: Dup,
+    toregexp: ToRegexp,
+    getbackref: GetBackref,
     anytostring: AnyToString,
     concatstring: ConcatString,
     ldrsym: Sym,
@@ -1670,6 +1709,8 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .ldrblock => .{ .ldrblock = @bitCast(word) },
         .ldrimm => .{ .ldrimm = @bitCast(word) },
         .dup => .{ .dup = @bitCast(word) },
+        .toregexp => .{ .toregexp = @bitCast(word) },
+        .getbackref => .{ .getbackref = @bitCast(word) },
         .anytostring => .{ .anytostring = @bitCast(word) },
         .concatstring => .{ .concatstring = @bitCast(word) },
         .ldrsym => .{ .ldrsym = @bitCast(word) },
@@ -1785,7 +1826,7 @@ const Pools = struct {
     /// times — and the tables are small enough that a hash map is more code and more
     /// allocation than the scan it replaces.
     fn constIndex(self: *Pools, val: lir.Immediate) !u16 {
-        std.debug.assert(val == .str or !val.imm.isHeapObject());
+        std.debug.assert(val != .imm or !val.imm.isHeapObject());
         for (self.consts.items, 0..) |k, i| {
             if (k.eql(val)) return @intCast(i);
         }
@@ -1897,6 +1938,8 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
             .rhs = try p.reg(x.rhs),
         }),
         .dup => |x| @bitCast(Dup{ .op = .dup, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .layout = x.layout }),
+        .toregexp => |x| @bitCast(ToRegexp{ .op = .toregexp, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .options = x.options }),
+        .getbackref => |x| @bitCast(GetBackref{ .op = .getbackref, .dst = try p.reg(x.dst), .which = x.which }),
         .ldrsym => |x| @bitCast(Sym{
             .op = .ldrsym,
             .dst = try p.reg(x.dst),
@@ -2169,7 +2212,11 @@ pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, reg
     for (pools.consts.items) |k| {
         const val = switch (k) {
             .imm => |v| v,
-            .str => |bytes| try rt.newFrozenString(bytes),
+            .str => |x| try rt.newFrozenStringIn(x.bytes, x.enc),
+            .encoding => |e| encoding.REncoding.of(rt, e),
+            // Compiled here, once: a literal is the same `Regexp` object on
+            // every evaluation, and a pattern Onigmo rejects raises now.
+            .regexp => |x| try RRegexp.init(rt, try rt.newFrozenStringIn(x.bytes, x.enc), x.options),
         };
         consts_ref.get().cast(ArrayBuffer).push(&rt.heap, val);
     }
@@ -2286,6 +2333,8 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
         .ldrblock => |x| .{ .ldrblock = .{ .dst = x.dst } },
         .ldrimm => |x| .{ .ldrimm = .{ .dst = x.dst, .val = try immediateAt(iseq, x.k) } },
         .dup => |x| .{ .dup = .{ .dst = x.dst, .src = x.src, .layout = x.layout } },
+        .toregexp => |x| .{ .toregexp = .{ .dst = x.dst, .src = x.src, .options = x.options } },
+        .getbackref => |x| .{ .getbackref = .{ .dst = x.dst, .which = x.which } },
         .anytostring => |x| .{ .anytostring = .{ .dst = x.dst, .recv = x.recv, .str = x.str } },
         .concatstring => |x| .{ .concatstring = .{ .dst = x.dst, .lhs = x.lhs, .rhs = x.rhs } },
         .ldrsym => |x| .{ .ldrsym = .{ .dst = x.dst, .name = try symbolAt(rt, iseq, x.sym) } },
@@ -2423,7 +2472,8 @@ fn constAt(iseq: *RISeq, k: u16) !Value {
 /// discards.
 fn immediateAt(iseq: *RISeq, k: u16) !lir.Immediate {
     const val = try constAt(iseq, k);
-    if (val.isString()) return .{ .str = val.cast(RString).slice() };
+    if (val.isString()) return .{ .str = .{ .bytes = val.cast(RString).slice(), .enc = val.encodingIndex() } };
+    if (encoding.REncoding.indexOf(val)) |e| return .{ .encoding = e };
     return .{ .imm = val };
 }
 
@@ -2581,7 +2631,11 @@ fn handEncode(
     for (consts) |c| {
         const val = switch (c) {
             .imm => |v| v,
-            .str => |bytes| try rt.newFrozenString(bytes),
+            .str => |x| try rt.newFrozenStringIn(x.bytes, x.enc),
+            .encoding => |e| encoding.REncoding.of(rt, e),
+            // Compiled here, once: a literal is the same `Regexp` object on
+            // every evaluation, and a pattern Onigmo rejects raises now.
+            .regexp => |x| try RRegexp.init(rt, try rt.newFrozenStringIn(x.bytes, x.enc), x.options),
         };
         k.get().cast(ArrayBuffer).push(&rt.heap, val);
     }
@@ -2784,13 +2838,13 @@ test "the widest layout occupies the bits it claims to" {
     // `Op` is derived from `LirInsn`'s field order, so inserting an opcode above
     // `brif` shifts this literal — expected maintenance, not a regression.
     //
-    //   falsy 22 ─┐    truthy 11 ─┐   cond 3 ─┐  ┌─ op .brif = 33
-    const want: u64 = 0x0000_0016_000b_0321;
+    //   falsy 22 ─┐    truthy 11 ─┐   cond 3 ─┐  ┌─ op .brif = 35
+    const want: u64 = 0x0000_0016_000b_0323;
     const word = try encodeInsn(&pools, .{
         .brif = .{ .cond = 3, .truthy = 11, .falsy = 22 },
     });
     try testing.expectEqual(want, word);
-    try testing.expectEqual(33, @backingInt(Op.brif));
+    try testing.expectEqual(35, @backingInt(Op.brif));
 }
 
 test "defmethod encodes a child index and a pooled name" {
@@ -4006,20 +4060,20 @@ test "the executing frame is the only thing rooting its ISeq" {
     defer vm.deinit(mem);
 
     // Every allocation below services a collection that relocates and poisons every
-    // survivor — so the two `dupstr`s are two chances to lose the sequence being
+    // survivor — so the two `dup`s are two chances to lose the sequence being
     // executed.
     vm.rt.gc.gc_stress = true;
     vm.rt.gc.gc_compact = true;
 
     var insns = twoStrings();
 
-    const iseq = try handEncode(vm.rt, "unrooted", &insns, &.{.{ .str = "survivor" }}, &.{}, &.{}, &.{});
+    const iseq = try handEncode(vm.rt, "unrooted", &insns, &.{.{ .str = .{ .bytes = "survivor", .enc = .utf_8 } }}, &.{}, &.{}, &.{});
     const result = try vm.eval(iseq);
 
     try testing.expectEqualStrings("survivor", result.cast(RString).slice());
 }
 
-test "dupstr hands out a copy, not the frozen literal in the ISeq's own pool" {
+test "dup hands out a copy, not the frozen literal in the ISeq's own pool" {
     const mem = testing.allocator;
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
@@ -4031,7 +4085,7 @@ test "dupstr hands out a copy, not the frozen literal in the ISeq's own pool" {
     // three addresses compared below have to stay put.
     const scope = vm.rt.heap.scope();
     defer scope.release();
-    const iseq = scope.holdRef(try handEncode(vm.rt, "two_strings", &insns, &.{.{ .str = "hello" }}, &.{}, &.{}, &.{}));
+    const iseq = scope.holdRef(try handEncode(vm.rt, "two_strings", &insns, &.{.{ .str = .{ .bytes = "hello", .enc = .utf_8 } }}, &.{}, &.{}, &.{}));
 
     _ = try vm.eval(iseq.get());
 
@@ -4185,8 +4239,8 @@ test "a frame entered over a used stack region exposes none of the previous fram
         &insns,
         &.{
             .{ .imm = Value.fromInt(0) },
-            .{ .str = "left behind" },
-            .{ .str = "also left behind" },
+            .{ .str = .{ .bytes = "left behind", .enc = .utf_8 } },
+            .{ .str = .{ .bytes = "also left behind", .enc = .utf_8 } },
         },
         &.{},
         &.{},
@@ -4202,7 +4256,7 @@ test "a frame entered over a used stack region exposes none of the previous fram
     try testing.expectEqual(Value.qundef, vm.stack[frame_header_len + 1]);
 
     // Which is what keeps the contract with the collector. `sp` here is what a frame
-    // publishes before it allocates — `dupstr`, `call` — and `stack[0..sp]` spans its slots
+    // publishes before it allocates — `dup`, `call` — and `stack[0..sp]` spans its slots
     // whether or not anything has stored to them yet, so anything left in them is a root.
     // Without the clear those are two addresses the collector is told hold references, and
     // a collection between the teardown and the setup would already have reclaimed both:
@@ -4418,7 +4472,7 @@ test "a handler resumes above the frame's slots, not on top of them" {
         vm.rt,
         "pad_sp",
         &words,
-        &.{ .{ .imm = Value.fromInt(99) }, .{ .str = "spilled" } },
+        &.{ .{ .imm = Value.fromInt(99) }, .{ .str = .{ .bytes = "spilled", .enc = .utf_8 } } },
         &.{},
         &rows,
         &.{.{ .name = "raise", .argc = 1 }},
@@ -6260,6 +6314,47 @@ test "multiple assignment distributes a static right-hand side" {
     try expectStringEval(mem, "x = (a, b = 7, 8)\nx.length.to_s", "2");
 }
 
+test "a regexp literal is one shared object; an interpolated one is fresh each time" {
+    const mem = testing.allocator;
+
+    // Compiled once when the constant pool is materialized, so every evaluation
+    // hands back the same `Regexp` — which is what makes `/x/` cheap in a loop.
+    try expectStringEval(mem, "def f\n  /a(b)c/\nend\nf.equal?(f).to_s", "true");
+
+    // `/#{...}/` compiles its pattern on every evaluation, so it cannot be.
+    try expectStringEval(mem, "x = \"a\"\ndef f(x)\n  /#{x}/\nend\nf(x).equal?(f(x)).to_s", "false");
+}
+
+test "the backref globals read the last match" {
+    const mem = testing.allocator;
+
+    // `$~` is a plain global; the rest are `getbackref`, which reads it.
+    try expectStringEval(mem, "\"hello world\" =~ /(\\w+)\\s(\\w+)/\n$2", "world");
+    try expectStringEval(mem, "\"hello\" =~ /e(l+)/\n$&", "ell");
+    try expectStringEval(mem, "\"hello\" =~ /e(l+)/\n$`", "h");
+    try expectStringEval(mem, "\"hello\" =~ /e(l+)/\n$'", "o");
+    try expectStringEval(mem, "\"hello\" =~ /e(l+)/\n$+", "ll");
+    // No match at all, and a group that did not take part, are both nil.
+    try expectStringEval(mem, "\"hello\" =~ /q/\n$1.inspect", "nil");
+    try expectStringEval(mem, "\"a\" =~ /(a)(z)?/\n$2.inspect", "nil");
+    // Numbers past the last group read as nil rather than raising.
+    try expectStringEval(mem, "\"a\" =~ /(a)/\n$9.inspect", "nil");
+}
+
+test "an interpolated regexp matches, and reports a bad pattern as RegexpError" {
+    const mem = testing.allocator;
+
+    try expectStringEval(mem, "x = \"b\"\n/a#{x}c/.match?(\"xabcx\").to_s", "true");
+    try expectStringEval(mem, "x = \"b\"\n/a#{x}c/.source", "abc");
+    // Adjacent literals with nothing to interpolate still fold to one literal.
+    try expectStringEval(mem, "/a#{\"b\"}c/.source", "abc");
+
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    try testing.expectError(error.RubyException, evalInVM(vm, mem, "x = \"(\"\n/#{x}/"));
+    try testing.expectEqual(vm.rt.eRegexpError, vm.rt.errinfo.header().class);
+}
+
 test "interpolating a String does not consult to_s, whatever the program redefined" {
     const mem = testing.allocator;
 
@@ -6286,7 +6381,7 @@ test "interpolating a String does not consult to_s, whatever the program redefin
     try expectStringEval(mem, "class NilClass\n  def to_s\n    \"NIL\"\n  end\nend\n\"a#{nil}b\"", "aNILb");
 
     // A String still comes back as a fresh mutable copy — the phi hands `val` itself to
-    // the tail, so the `dupstr` after the fold is what keeps `"#{s}"` from being `s`.
+    // the tail, so the `dup` after the fold is what keeps `"#{s}"` from being `s`.
     try expectStringEval(mem, redefined ++ "s = \"q\"\n\"#{s}\".equal?(s).to_s", "false");
     try expectStringEval(mem, "# frozen_string_literal: true\n" ++ redefined ++ "s = \"q\"\n\"#{s}\".frozen?.to_s", "false");
 }

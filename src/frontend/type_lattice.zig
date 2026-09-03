@@ -107,6 +107,7 @@ fn transfer(insn: *Insn, types: []const TypeSet) TypeSet {
         // `anytostring` is `rb_obj_as_string_result`: a String or nothing.
         .loadstr, .anytostring, .concatstring => .initOne(.string),
         .loadsym => .initOne(.symbol),
+        .loadencoding, .loadregexp, .toregexp, .getbackref => .top,
         .loadnil => .initOne(.nil),
         .loadtrue => .initOne(.true_),
         .loadfalse => .initOne(.false_),

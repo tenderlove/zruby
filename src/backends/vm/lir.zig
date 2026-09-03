@@ -1,4 +1,6 @@
 const std = @import("std");
+const encoding = @import("../../encoding.zig");
+const regexp = @import("../../regexp.zig");
 pub const Value = @import("../../value.zig").Value;
 const function_mod = @import("../../frontend/function.zig");
 const Function = function_mod.Function;
@@ -77,12 +79,21 @@ pub const BlockOp = struct {
 
 pub const Immediate = union(enum) {
     imm: Value,
-    str: []const u8,
+    str: Str,
+    encoding: encoding.Index,
+    regexp: Re,
+
+    pub const Str = struct { bytes: []const u8, enc: encoding.Index };
+    pub const Re = struct { bytes: []const u8, enc: encoding.Index, options: regexp.Options };
 
     pub fn eql(self: Immediate, other: Immediate) bool {
         return switch (self) {
             .imm => |v| other == .imm and other.imm == v,
-            .str => |b| other == .str and std.mem.eql(u8, other.str, b),
+            .str => |b| other == .str and other.str.enc == b.enc and std.mem.eql(u8, other.str.bytes, b.bytes),
+            .encoding => |e| other == .encoding and other.encoding == e,
+            .regexp => |r| other == .regexp and other.regexp.enc == r.enc and
+                std.meta.eql(other.regexp.options, r.options) and
+                std.mem.eql(u8, other.regexp.bytes, r.bytes),
         };
     }
 };
@@ -97,6 +108,8 @@ pub const LirInsn = union(enum) {
 
     ldrimm: struct { dst: Reg, val: Immediate },
     dup: struct { dst: Reg, src: Reg, layout: object.Layout },
+    toregexp: struct { dst: Reg, src: Reg, options: regexp.Options },
+    getbackref: struct { dst: Reg, which: regexp.Backref },
     anytostring: struct { dst: Reg, recv: Reg, str: Reg },
     concatstring: struct { dst: Reg, lhs: Reg, rhs: Reg },
     ldrsym: struct { dst: Reg, name: []const u8 },
@@ -497,6 +510,11 @@ const Op = struct {
                 op.addRead(l.src, node.data.dup.in);
                 op.setWrite(l.dst, node);
             },
+            .toregexp => |l| {
+                op.addRead(l.src, node.data.toregexp.val);
+                op.setWrite(l.dst, node);
+            },
+            .getbackref => |l| op.setWrite(l.dst, node),
             .anytostring => |l| {
                 const h = node.data.anytostring;
                 op.addRead(l.recv, h.recv);
@@ -726,12 +744,29 @@ const LirAssembler = struct {
             } }),
             .loadstr => |x| try self.append(mem, insn, .{ .ldrimm = .{
                 .dst = site.write(insn),
-                .val = .{ .str = x.val },
+                .val = .{ .str = .{ .bytes = x.val, .enc = x.enc } },
             } }),
             .dup => |x| try self.append(mem, insn, .{ .dup = .{
                 .dst = site.write(insn),
                 .src = try site.read(x.in),
                 .layout = x.layout,
+            } }),
+            .loadencoding => |x| try self.append(mem, insn, .{ .ldrimm = .{
+                .dst = site.write(insn),
+                .val = .{ .encoding = x.enc },
+            } }),
+            .loadregexp => |x| try self.append(mem, insn, .{ .ldrimm = .{
+                .dst = site.write(insn),
+                .val = .{ .regexp = .{ .bytes = x.val, .enc = x.enc, .options = x.options } },
+            } }),
+            .toregexp => |x| try self.append(mem, insn, .{ .toregexp = .{
+                .dst = site.write(insn),
+                .src = try site.read(x.val),
+                .options = x.options,
+            } }),
+            .getbackref => |x| try self.append(mem, insn, .{ .getbackref = .{
+                .dst = site.write(insn),
+                .which = x.which,
             } }),
             .anytostring => |x| try self.append(mem, insn, .{ .anytostring = .{
                 .dst = site.write(insn),
@@ -2314,7 +2349,14 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try w.print(", ", .{});
             switch (x.val) {
                 .imm => |v| try writeValue(v, w),
-                .str => |b| try w.print("\"{s}\"", .{b}),
+                .str => |b| try w.print("\"{s}\"", .{b.bytes}),
+                .encoding => |e| try w.print("{s}", .{encoding.name(e)}),
+                .regexp => |r| try w.print("/{s}/{s}{s}{s}", .{
+                    r.bytes,
+                    if (r.options.multiline) "m" else "",
+                    if (r.options.ignorecase) "i" else "",
+                    if (r.options.extended) "x" else "",
+                }),
             }
         },
         .dup => |x| {
@@ -2322,6 +2364,17 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try w.print(", ", .{});
             try writeReg(x.src, w);
             try w.print(", {s}", .{@tagName(x.layout)});
+        },
+        .toregexp => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", ", .{});
+            try writeReg(x.src, w);
+            try w.print(", {d}", .{@as(u8, @bitCast(x.options))});
+        },
+        .getbackref => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", {s}", .{@tagName(x.which.kind)});
+            if (x.which.kind == .group) try w.print(" {d}", .{x.which.n});
         },
         .anytostring => |x| {
             try writeReg(x.dst, w);
@@ -2377,13 +2430,13 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
         },
         .defmethod => |x| {
             try writeReg(x.cref, w);
-            try w.print(", %{s}", .{ x.name });
+            try w.print(", %{s}", .{x.name});
         },
         .defsmethod => |x| {
             try writeReg(x.recv, w);
             try w.print(", ", .{});
             try writeReg(x.cref, w);
-            try w.print(", %{s}", .{ x.name });
+            try w.print(", %{s}", .{x.name});
         },
         .defclass => |x| {
             try writeReg(x.cbase, w);

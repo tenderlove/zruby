@@ -5,9 +5,12 @@ const Error = runtime.Error;
 const Value = @import("value.zig").Value;
 const RArray = @import("array.zig").RArray;
 const RObject = @import("object.zig").RObject;
+const RString = @import("string.zig").RString;
 const method = @import("method.zig");
 const io = @import("io.zig");
 const load = @import("load.zig");
+const encoding = @import("encoding.zig");
+const coderange = @import("encoding/coderange.zig");
 
 pub const PrimitiveFn = *const fn (*Runtime, []const Value) Error!Value;
 
@@ -28,6 +31,8 @@ pub const table = [_]Builtin{
     .{ .name = "rb_builtin_io_closed", .func = &io.builtinIoClosed, .arity = 1 },
     .{ .name = "rb_builtin_file_open", .func = &io.builtinFileOpen, .arity = 2 },
     .{ .name = "rb_builtin_str_ends_with_nl", .func = &io.builtinStrEndsWithNl, .arity = 1 },
+    .{ .name = "rb_builtin_str_char_at_byte", .func = &RString.builtinStrCharAtByte, .arity = 2 },
+    .{ .name = "rb_builtin_sym_to_s", .func = &symToS, .arity = 1 },
     .{ .name = "rb_getiv", .func = &ivarGet, .arity = 2 },
     .{ .name = "rb_method_klass", .func = &methodKlass, .arity = 1 },
     .{ .name = "rb_method_body_owner", .func = &methodBodyOwner, .arity = 1 },
@@ -80,6 +85,12 @@ fn getCallerISeq(rt: *Runtime, _: []const Value) Error!Value {
     } else {
         return Value.qnil;
     }
+}
+
+fn symToS(rt: *Runtime, args: []const Value) Error!Value {
+    const bytes = rt.symbols.nameOf(args[0].toSymbolId());
+    const enc: encoding.Index = if (coderange.searchNonAscii(bytes) == null) .us_ascii else .utf_8;
+    return rt.newStringIn(bytes, enc);
 }
 
 fn ivarGet(rt: *Runtime, args: []const Value) Error!Value {

@@ -10,10 +10,7 @@ fn gitLine(b: *std.Build, argv: []const []const u8) []const u8 {
     };
 }
 
-pub fn addPrismSource(b: *std.Build,
-    mod: *std.Build.Module,
-    prism_path: []const u8) void
-{
+pub fn addPrismSource(b: *std.Build, mod: *std.Build.Module, prism_path: []const u8) void {
     const io = b.graph.io;
     var iter_dir = std.Io.Dir.cwd().openDir(
         io,
@@ -27,10 +24,7 @@ pub fn addPrismSource(b: *std.Build,
     var it = iter_dir.iterate();
     while (it.next(io) catch return) |file| {
         if (file.kind == .directory) {
-            const dirname = std.fs.path.join(b.allocator, &.{
-                prism_path,
-                file.name
-            }) catch return;
+            const dirname = std.fs.path.join(b.allocator, &.{ prism_path, file.name }) catch return;
             addPrismSource(b, mod, dirname);
         }
 
@@ -38,14 +32,81 @@ pub fn addPrismSource(b: *std.Build,
             continue;
         }
 
-        const fname = std.fs.path.join(b.allocator, &.{
-            prism_path,
-            file.name
-        }) catch return;
+        const fname = std.fs.path.join(b.allocator, &.{ prism_path, file.name }) catch return;
 
         mod.addCSourceFile(.{ .file = .{ .cwd_relative = fname } });
     }
 }
+
+/// The vendored Onigmo sources: every `.c` sitting directly in `onigmo/` and
+/// `onigmo/enc/`. Scanned rather than listed, so re-vendoring is a copy and no
+/// build edit; `onigmo/PATCHES.md` is the record of what was copied. The scan
+/// stops at one level and filters on the extension because
+/// `onigmo/enc/unicode/17.0.0/` holds two generated headers and no sources.
+///
+/// Every `enc/*.c` CRuby ships is vendored except `encdb.c` (its own registry,
+/// and the only one that calls `rb_*`) and `mktable.c` (a generator, not a
+/// library). That is what lets the Zig side hand case mapping and character
+/// walking to the vtables rather than keeping a second copy of the Unicode
+/// tables.
+///
+/// `-fno-sanitize=undefined` is not optional. `PLATFORM_GET_INC` (regint.h:333)
+/// reads the compiled bytecode's operands through unaligned pointer casts, which
+/// is how CRuby builds it on every platform with `UNALIGNED_WORD_ACCESS`.
+pub fn addOnigmoSource(b: *std.Build, mod: *std.Build.Module) void {
+    mod.addIncludePath(b.path("onigmo"));
+    mod.addIncludePath(b.path("onigmo/enc/unicode/17.0.0"));
+    addOnigmoDir(b, mod, "onigmo");
+    addOnigmoDir(b, mod, "onigmo/enc");
+}
+
+/// Every `.c` directly in `dir`, in name order so the link inputs do not
+/// shuffle between configures.
+fn addOnigmoDir(b: *std.Build, mod: *std.Build.Module, dir: []const u8) void {
+    const io = b.graph.io;
+    var d = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch |err|
+        std.debug.panic("cannot read {s}: {t}", .{ dir, err });
+    defer d.close(io);
+
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = d.iterate();
+    while (it.next(io) catch |err|
+        std.debug.panic("cannot walk {s}: {t}", .{ dir, err })) |e|
+    {
+        if (e.kind != .file or !std.mem.endsWith(u8, e.name, ".c")) continue;
+        names.append(b.allocator, b.dupe(e.name)) catch @panic("OOM");
+    }
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, c: []const u8) bool {
+            return std.mem.lessThan(u8, a, c);
+        }
+    }.lessThan);
+
+    for (names.items) |name| {
+        mod.addCSourceFile(.{
+            .file = b.path(b.pathJoin(&.{ dir, name })),
+            .flags = &onigmo_cflags,
+        });
+    }
+}
+
+/// Both escapes are mandatory, for the C and for translate-c alike: without them
+/// `onigmo.h` defines a bare `UChar` macro and typedefs `regex_t`, either of
+/// which collides once the header comes into Zig.
+const onigmo_defines = [_][]const u8{
+    "ONIG_ESCAPE_UCHAR_COLLISION",
+    "ONIG_ESCAPE_REGEX_T_COLLISION",
+    // `regint.h` turns this on for the C, and it adds a field to `OnigRegion`.
+    // translate-c only reads `onigmo.h`, so without it here the Zig-side struct
+    // is a pointer short and `onig_region_init` writes past the end of it.
+    "USE_CAPTURE_HISTORY",
+};
+
+const onigmo_cflags = [_][]const u8{
+    "-DONIG_ESCAPE_UCHAR_COLLISION",
+    "-DONIG_ESCAPE_REGEX_T_COLLISION",
+    "-fno-sanitize=undefined",
+};
 
 // Although this function looks imperative, note that its job is to
 // declaratively construct a build graph that will be executed by an external
@@ -149,6 +210,14 @@ pub fn build(b: *std.Build) void {
     translate_prism.step.dependOn(&rake.step);
     const prism_c = translate_prism.addModule("prism_c");
 
+    const translate_onigmo = b.addTranslateC(.{
+        .root_source_file = b.path("onigmo/onigmo.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    for (onigmo_defines) |d| translate_onigmo.defineCMacro(d, null);
+    const onigmo_c = translate_onigmo.addModule("onigmo_c");
+
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -157,11 +226,13 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "zigtest", .module = mod },
             .{ .name = "prism_c", .module = prism_c },
+            .{ .name = "onigmo_c", .module = onigmo_c },
             .{ .name = "build_options", .module = build_options_mod },
         },
     });
     exe_mod.addIncludePath(b.path("prism/include"));
     addPrismSource(b, exe_mod, prism_src);
+    addOnigmoSource(b, exe_mod);
 
     const exe = b.addExecutable(.{
         .name = "zruby",
@@ -207,11 +278,13 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "zigtest", .module = mod },
             .{ .name = "prism_c", .module = prism_c },
+            .{ .name = "onigmo_c", .module = onigmo_c },
             .{ .name = "build_options", .module = build_options_mod },
         },
     });
     exe_test_mod.addIncludePath(b.path("prism/include"));
     addPrismSource(b, exe_test_mod, prism_src);
+    addOnigmoSource(b, exe_test_mod);
 
     const exe_unit_tests = b.addTest(.{
         .root_module = exe_test_mod,
@@ -234,7 +307,7 @@ pub fn build(b: *std.Build) void {
 
     // Encoding tables. Deliberately not on the default step: the output is
     // committed, so an ordinary build never runs this, and CI checks the table
-    // rather than regenerating it. See `docs/encodings.md`.
+    // rather than regenerating it.
     const genenc = b.addExecutable(.{
         .name = "genenc",
         .root_module = b.createModule(.{
@@ -252,6 +325,28 @@ pub fn build(b: *std.Build) void {
 
     const genenc_step = b.step("gen-encodings", "Regenerate src/encoding/table.zig");
     genenc_step.dependOn(&write_enc.step);
+
+    // The encoding differential check. Also off the default step: running it
+    // needs a CRuby on `PATH` for the other half. See `tool/encdiff/dump.zig`.
+    const encdiff_enc = b.createModule(.{
+        .root_source_file = b.path("src/encoding/onig.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "onigmo_c", .module = onigmo_c }},
+    });
+    const encdiff_mod = b.createModule(.{
+        .root_source_file = b.path("tool/encdiff/dump.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "enc", .module = encdiff_enc }},
+    });
+    addOnigmoSource(b, encdiff_mod);
+    const encdiff = b.addExecutable(.{ .name = "encdiff", .root_module = encdiff_mod });
+
+    const encdiff_step = b.step("encdiff", "Build tool/encdiff (see its header comment)");
+    encdiff_step.dependOn(&b.addInstallArtifact(encdiff, .{}).step);
 
     // Under `-Dgc=mmtk`, build the Rust binding staticlib and link it (plus the
     // macOS system libs MMTk pulls in) into both the executable and the test

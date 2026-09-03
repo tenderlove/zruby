@@ -1,5 +1,6 @@
 const std = @import("std");
 const c = @import("prism_c");
+const encoding = @import("../encoding.zig");
 
 pub const pm_scope_node_t = extern struct {
     base: c.pm_node_t,
@@ -81,6 +82,10 @@ pub const Prism = struct {
         return c.pm_parse(self.parser);
     }
 
+    pub fn encodingIndex(self: *Prism) encoding.Index {
+        return encodingIndexOf(self.parser);
+    }
+
     pub fn deinit(self: *Prism) void {
         if (self.initialized) {
             c.pm_parser_free(self.parser);
@@ -94,13 +99,22 @@ pub const Prism = struct {
     }
 
     pub fn unwrapString(node: *const c.pm_string_node_t) []const u8 {
-        return c.pm_string_source(&node.unescaped)[0..(c.pm_string_length(&node.unescaped))];
+        // An empty literal such as `//` has no source pointer at all.
+        const src = c.pm_string_source(&node.unescaped) orelse return &.{};
+        return src[0..(c.pm_string_length(&node.unescaped))];
     }
 
     pub fn unwrapSymbol(node: *const c.pm_symbol_node_t) []const u8 {
         return c.pm_string_source(&node.unescaped)[0..(c.pm_string_length(&node.unescaped))];
     }
 };
+
+/// The encoding a parsed source was read in, settled by the time `parse`
+/// returns. Prism names its encodings the way `Encoding.find` does, so the
+/// registry answers without a second mapping to keep in step.
+pub fn encodingIndexOf(parser: *const c.pm_parser_t) encoding.Index {
+    return encoding.fromName(std.mem.span(parser.encoding.*.name)) orelse .utf_8;
+}
 
 pub fn pmNewScopeNode(node: *const c.pm_node_t) !pm_scope_node_t {
     var scope_node: pm_scope_node_t = .{ .base = .{
@@ -124,4 +138,34 @@ test "parse something" {
     const root = parser.parse();
     defer parser.nodeDestroy(root);
     try std.testing.expectEqual(root.type, c.PM_PROGRAM_NODE);
+}
+
+test "every encoding prism can parse in is one we know" {
+    for (0..@as(usize, c.PM_ENCODING_MAXIMUM)) |i| {
+        const name = std.mem.span(c.pm_encodings[i].name);
+        std.testing.expect(encoding.fromName(name) != null) catch |e| {
+            std.debug.print("prism encoding {d} '{s}' is not in the registry\n", .{ i, name });
+            return e;
+        };
+    }
+}
+
+test "a magic comment sets the source encoding" {
+    const parser = try Prism.newParserCtx(std.testing.allocator);
+    defer parser.deinit();
+    const code = "# encoding: iso-8859-1\nx = 1\n";
+    parser.init(code, code.len, null);
+    const root = parser.parse();
+    defer parser.nodeDestroy(root);
+    try std.testing.expectEqual(encoding.Index.iso_8859_1, parser.encodingIndex());
+}
+
+test "a source with no magic comment is UTF-8" {
+    const parser = try Prism.newParserCtx(std.testing.allocator);
+    defer parser.deinit();
+    const code = "x = 1\n";
+    parser.init(code, code.len, null);
+    const root = parser.parse();
+    defer parser.nodeDestroy(root);
+    try std.testing.expectEqual(encoding.Index.utf_8, parser.encodingIndex());
 }

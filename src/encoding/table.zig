@@ -3,9 +3,9 @@
 //! Source: tool/genenc/encodings.txt
 //!
 //! Indices are assigned by declaration order and are baked into this file.
-//! 0, 1 and 2 match CRuby (`encindex.h`); the rest deliberately do not —
-//! CRuby reserves 3..11 to solve a bootstrap ordering problem we do not have,
-//! and the numbering is not observable from Ruby. See `docs/encodings.md`.
+//! 0, 1 and 2 match CRuby's; the rest deliberately do not — CRuby
+//! reserves 3..11 for a bootstrap ordering problem we do not have,
+//! and the numbering is not observable from Ruby.
 
 /// Every encoding, by index. Open: `@fromBackingInt` on an out-of-range
 /// value is caught by `encoding.get`, not by the type.
@@ -133,8 +133,7 @@ pub const Entry = struct {
     min_len: u8,
     max_len: u8,
 
-    /// CRuby derives this rather than storing it
-    /// (`rb_enc_asciicompat_inline`), so we do too.
+    /// Derived rather than stored, as Ruby does it.
     pub fn asciiCompatible(self: Entry) bool {
         return self.min_len == 1 and self.kind != .dummy;
     }
@@ -224,9 +223,9 @@ pub const entries = [_]Entry{
     .{ .name = "GB2312", .kind = .replica, .base = .euc_kr, .min_len = 1, .max_len = 2 },
     .{ .name = "GB12345", .kind = .replica, .base = .gb2312, .min_len = 1, .max_len = 2 },
     .{ .name = "ISO-2022-JP", .kind = .dummy, .base = .ascii_8bit, .min_len = 1, .max_len = 1 },
-    .{ .name = "ISO-2022-JP-2", .kind = .replica, .base = .iso_2022_jp, .min_len = 1, .max_len = 1 },
-    .{ .name = "CP50220", .kind = .replica, .base = .iso_2022_jp, .min_len = 1, .max_len = 1 },
-    .{ .name = "CP50221", .kind = .replica, .base = .iso_2022_jp, .min_len = 1, .max_len = 1 },
+    .{ .name = "ISO-2022-JP-2", .kind = .dummy, .base = .iso_2022_jp, .min_len = 1, .max_len = 1 },
+    .{ .name = "CP50220", .kind = .dummy, .base = .iso_2022_jp, .min_len = 1, .max_len = 1 },
+    .{ .name = "CP50221", .kind = .dummy, .base = .iso_2022_jp, .min_len = 1, .max_len = 1 },
     .{ .name = "Windows-1256", .kind = .replica, .base = .iso_8859_6, .min_len = 1, .max_len = 1 },
     .{ .name = "Windows-1255", .kind = .replica, .base = .iso_8859_8, .min_len = 1, .max_len = 1 },
     .{ .name = "TIS-620", .kind = .replica, .base = .iso_8859_11, .min_len = 1, .max_len = 1 },
@@ -240,7 +239,7 @@ pub const entries = [_]Entry{
     .{ .name = "SJIS-DoCoMo", .kind = .replica, .base = .windows_31j, .min_len = 1, .max_len = 2 },
     .{ .name = "UTF8-KDDI", .kind = .replica, .base = .utf_8, .min_len = 1, .max_len = 4 },
     .{ .name = "SJIS-KDDI", .kind = .replica, .base = .windows_31j, .min_len = 1, .max_len = 2 },
-    .{ .name = "ISO-2022-JP-KDDI", .kind = .replica, .base = .iso_2022_jp, .min_len = 1, .max_len = 1 },
+    .{ .name = "ISO-2022-JP-KDDI", .kind = .dummy, .base = .iso_2022_jp, .min_len = 1, .max_len = 1 },
     .{ .name = "stateless-ISO-2022-JP-KDDI", .kind = .replica, .base = .stateless_iso_2022_jp, .min_len = 1, .max_len = 4 },
     .{ .name = "UTF8-SoftBank", .kind = .replica, .base = .utf_8, .min_len = 1, .max_len = 4 },
     .{ .name = "SJIS-SoftBank", .kind = .replica, .base = .windows_31j, .min_len = 1, .max_len = 2 },
@@ -499,9 +498,9 @@ pub const aliases = [_]Name{
     .{ .name = "CP1257", .index = .windows_1257 },
 };
 
-/// `Encoding::UTF_8` and friends. Produced by CRuby's `set_encoding_const`
-/// rule, which can give one name two constants (`Shift_JIS`, `SHIFT_JIS`)
-/// and a name beginning with a digit none at all.
+/// `Encoding::UTF_8` and friends. Ruby's naming rule gives one name two
+/// constants (`Shift_JIS`, `SHIFT_JIS`) and a name beginning with a
+/// digit none at all.
 pub const consts = [_]Name{
     .{ .name = "ANSI_X3_4_1968", .index = .us_ascii },
     .{ .name = "ASCII", .index = .us_ascii },
@@ -716,8 +715,8 @@ pub const consts = [_]Name{
     .{ .name = "WINDOWS_874", .index = .windows_874 },
 };
 
-// Indices 0, 1 and 2 cannot move: `RString` tags new strings with them and
-// `docs/encodings.md` pins them to CRuby's numbering.
+// Indices 0, 1 and 2 cannot move: `RString` tags new strings with them, and
+// they are the three CRuby fixes too.
 comptime {
     if (entries.len != 103) @compileError("entry count changed");
     if (!@import("std").mem.eql(u8, entries[0].name, "ASCII-8BIT")) @compileError("index 0 moved");

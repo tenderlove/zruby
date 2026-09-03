@@ -1,6 +1,8 @@
 const ir = @import("ir.zig");
 const Insn = ir.InstructionListNode;
 const std = @import("std");
+const encoding = @import("../encoding.zig");
+const regexp = @import("../regexp.zig");
 const function = @import("function.zig");
 const Function = function.Function;
 const BasicBlock = @import("basic_block.zig").BasicBlock;
@@ -698,14 +700,35 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .concatstring = .{ .lhs = lhs, .rhs = rhs } });
     }
 
-    pub fn pushLoadString(self: *Scope, val: []const u8) !*Insn {
+    pub fn pushLoadString(self: *Scope, val: []const u8, enc: encoding.Index) !*Insn {
         return try self.pushInsn(.{ .loadstr = .{
             .val = try self.arena.allocator().dupe(u8, val),
+            .enc = enc,
         } });
     }
 
     pub fn pushDup(self: *Scope, val: *Insn, layout: Layout) !*Insn {
         return try self.pushInsn(.{ .dup = .{ .in = val, .layout = layout } });
+    }
+
+    pub fn pushLoadEncoding(self: *Scope, enc: encoding.Index) !*Insn {
+        return try self.pushInsn(.{ .loadencoding = .{ .enc = enc } });
+    }
+
+    pub fn pushLoadRegexp(self: *Scope, val: []const u8, enc: encoding.Index, options: regexp.Options) !*Insn {
+        return try self.pushInsn(.{ .loadregexp = .{
+            .val = try self.arena.allocator().dupe(u8, val),
+            .enc = enc,
+            .options = options,
+        } });
+    }
+
+    pub fn pushGetBackref(self: *Scope, which: regexp.Backref) !*Insn {
+        return try self.pushInsn(.{ .getbackref = .{ .which = which } });
+    }
+
+    pub fn pushToRegexp(self: *Scope, val: *Insn, options: regexp.Options) !*Insn {
+        return try self.pushInsn(.{ .toregexp = .{ .val = val, .options = options } });
     }
 
     pub fn pushLoadSymbol(self: *Scope, name: []const u8) !*Insn {

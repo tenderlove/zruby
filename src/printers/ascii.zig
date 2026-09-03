@@ -1,4 +1,5 @@
 const std = @import("std");
+const encoding = @import("../encoding.zig");
 const function_mod = @import("../frontend/function.zig");
 const Function = function_mod.Function;
 const BasicBlock = @import("../frontend/basic_block.zig").BasicBlock;
@@ -272,6 +273,7 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
         .loadstr => |i| {
             try printOpnd(insn, w);
             try w.print(" = sconst \"{s}\"", .{i.val});
+            if (i.enc != .utf_8) try w.print(" ({s})", .{encoding.name(i.enc)});
         },
         .dup => |i| {
             try printOpnd(insn, w);

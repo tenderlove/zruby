@@ -24,6 +24,10 @@ const RNumeric = @import("numeric.zig").RNumeric;
 const Sprintf = @import("sprintf.zig");
 const IO = @import("io.zig");
 const REncoding = @import("encoding.zig").REncoding;
+const encoding = @import("encoding.zig");
+const regexp = @import("regexp.zig");
+const RRegexp = regexp.RRegexp;
+const RMatchData = regexp.RMatchData;
 const version = @import("version.zig");
 const interp = @import("backends/vm/interpreter.zig");
 const VM = interp.VM;
@@ -138,6 +142,8 @@ pub const Runtime = struct {
     cSymbol: Value = Value.absent,
     cMethod: Value = Value.absent,
     cEncoding: Value = Value.absent,
+    cRegexp: Value = Value.absent,
+    cMatchData: Value = Value.absent,
     mKernel: Value = Value.absent,
     mRubyVM: Value = Value.absent,
     cISeq: Value = Value.absent,
@@ -163,6 +169,8 @@ pub const Runtime = struct {
     eLoadError: Value = Value.absent,
     eNotImplementedError: Value = Value.absent,
     eEncodingError: Value = Value.absent,
+    eRegexpError: Value = Value.absent,
+    eIndexError: Value = Value.absent,
     /// `Encoding::CompatibilityError` — nested, so it is defined in `encoding.zig`
     /// alongside the class it lives under.
     eCompatibilityError: Value = Value.absent,
@@ -194,6 +202,7 @@ pub const Runtime = struct {
     id_hash: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
     id_eql: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
     id_eq: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
+    id_backref: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
 
     /// The VM that executes `.iseq` methods, set by `VM.init`. `null` for test
     /// runtimes, where `dispatch` reports `error.NotImplemented` instead.
@@ -212,6 +221,10 @@ pub const Runtime = struct {
 
     /// Define enough of the class graph to start using the main API.
     pub fn bootstrap(self: *Runtime) !void {
+        // Onigmo's encoding registry is process-wide, so this is a no-op after
+        // the first `Runtime`. See `regexp.init`.
+        regexp.init();
+
         // Define enough stuff that we can start using the main API
         self.cBasicObject = try self.bootClass(null, "BasicObject", Value.qnil);
         self.cObject = try self.bootClass(null, "Object", self.cBasicObject);
@@ -271,6 +284,8 @@ pub const Runtime = struct {
         self.eScriptError = try self.defineClass("ScriptError", self.cException);
         self.eLoadError = try self.defineClass("LoadError", self.eScriptError);
         self.eNotImplementedError = try self.defineClass("NotImplementedError", self.eScriptError);
+        self.eIndexError = try self.defineClass("IndexError", self.eStandardError);
+        self.eRegexpError = try self.defineClass("RegexpError", self.eStandardError);
 
         // The outermost lexical scope, now that there is an `Object` for it to name.
         self.top_cref = try RCRef.init(&self.heap, self.cObject, Value.qnil, .public);
@@ -279,6 +294,7 @@ pub const Runtime = struct {
         self.id_hash = try self.intern("hash");
         self.id_eql = try self.intern("eql?");
         self.id_eq = try self.intern("==");
+        self.id_backref = try self.intern("$~");
 
         // Before `RObject.initialize`, which defines methods on it. `Object` includes
         // it, so everything inherits from `Object` finds them.
@@ -298,6 +314,8 @@ pub const Runtime = struct {
         try RISeq.initialize(self);
         try RMethod.initialize(self);
         try REncoding.initialize(self);
+        try RRegexp.initialize(self);
+        try RMatchData.initialize(self);
 
         self.mRubyVM = try self.defineModule("RubyVM");
         self.cFrozenCore = try self.defineClassUnder(self.mRubyVM, "FrozenCore", self.cBasicObject);
@@ -578,6 +596,19 @@ pub const Runtime = struct {
         // against `Object`'s table — the counterpart to `defineConst`/`constSet` binding
         // there. `null` when no constant by that name is bound.
         return self.cObject.cast(RClass).constGet(id);
+    }
+
+    /// Set `$~` and hand the match back, so a match method can `return
+    /// rt.setBackref(...)`. A plain global for now: CRuby scopes the backref to
+    /// the calling frame, which means a match inside a method is visible to its
+    /// caller here and is not in CRuby.
+    pub fn setBackref(self: *Runtime, m: Value) Error!Value {
+        try self.globalSet(self.id_backref, m);
+        return m;
+    }
+
+    pub fn backref(self: *const Runtime) Value {
+        return self.globalGet(self.id_backref);
     }
 
     pub fn globalGet(self: *const Runtime, id: SymbolId) Value {
@@ -1196,9 +1227,17 @@ pub const Runtime = struct {
         return RString.init(&self.heap, bytes, self.cString);
     }
 
+    pub fn newStringIn(self: *Runtime, bytes: []const u8, enc: encoding.Index) !Value {
+        return RString.initIn(&self.heap, bytes, self.cString, enc);
+    }
+
     /// A frozen string literal, for an ISeq's constant pool.
     pub fn newFrozenString(self: *Runtime, bytes: []const u8) !Value {
         return RString.initFrozen(&self.heap, bytes, self.cString);
+    }
+
+    pub fn newFrozenStringIn(self: *Runtime, bytes: []const u8, enc: encoding.Index) !Value {
+        return RString.initFrozenIn(&self.heap, bytes, self.cString, enc);
     }
 
     /// Build an exception of `class` with `message`, for a raise from Zig. `class` is
@@ -1338,6 +1377,10 @@ pub const Runtime = struct {
 
     pub fn dupArray(self: *Runtime, src: Value) !Value {
         return RArray.dup(&self.heap, src);
+    }
+
+    pub fn dupFrozenString(self: *Runtime, src: Value) !Value {
+        return RString.initFrozenFrom(&self.heap, src, self.cString);
     }
 
     pub fn newArray(self: *Runtime, cap: usize) !Value {
@@ -1618,7 +1661,7 @@ test "a receiver with no field storage refuses the write rather than dropping it
 
     const at_a = try rt.intern("@a");
 
-    // A String is the side table from docs/instance-variables.md §2, which is not
+    // A String's ivars would need the generic-object side table, which is not
     // built. Silently discarding the store would be the bad failure, so this is
     // `NotImplemented` rather than a no-op. Distinct from a frozen receiver, which
     // has a permanent answer and raises.

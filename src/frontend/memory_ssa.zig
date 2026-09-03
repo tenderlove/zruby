@@ -166,6 +166,10 @@ fn storeTarget(insn: *Insn) ?StoreTarget {
         .loadfloat,
         .loadstr,
         .dup,
+        .loadencoding,
+        .loadregexp,
+        .toregexp,
+        .getbackref,
         .anytostring,
         .concatstring,
         .loadsym,
@@ -268,7 +272,10 @@ pub const DSE = struct {
                 .slot => |s_addr| {
                     var dead = false;
                     for (killed.items) |k| {
-                        if (k.eql(s_addr)) { dead = true; break; }
+                        if (k.eql(s_addr)) {
+                            dead = true;
+                            break;
+                        }
                     }
                     if (dead and commit) {
                         bb.removeInstruction(mem, insn);
