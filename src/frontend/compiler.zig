@@ -145,6 +145,7 @@ pub const Compiler = struct {
             c.PM_ELSE_NODE => try cc.compileElseNode(scope, @ptrCast(node)),
             c.PM_EMBEDDED_STATEMENTS_NODE => try cc.compileEmbeddedStatementsNode(scope, @ptrCast(node)),
             c.PM_FALSE_NODE => try cc.compileFalseNode(scope, @ptrCast(node)),
+            c.PM_FLIP_FLOP_NODE => try cc.compileFlipFlopNode(scope, @ptrCast(node)),
             c.PM_FLOAT_NODE => try cc.compileFloatNode(scope, @ptrCast(node)),
             c.PM_FORWARDING_SUPER_NODE => try cc.compileForwardingSuperNode(scope, @ptrCast(node)),
             c.PM_BACK_REFERENCE_READ_NODE => try cc.compileBackReferenceReadNode(scope, @ptrCast(node)),
@@ -1507,6 +1508,101 @@ pub const Compiler = struct {
         return try scope.pushNewRange(begin, end, exclude);
     }
 
+    fn compileFlipFlopNode(cc: *Compiler, scope: *Scope, node: *const c.pm_flip_flop_node_t) !*Insn {
+        const cond_l = node.*.left orelse return error.NotImplementedError;
+        const cond_r = node.*.right orelse return error.NotImplementedError;
+        // `..` (inclusive) re-tests the end side the same pass it turns on; `...`
+        // (exclusive-end flag) waits at least one more pass.
+        const two_dot = (node.*.base.flags & c.PM_RANGE_FLAGS_EXCLUDE_END) == 0;
+
+        // The owning non-block scope and the env depth out to it.
+        var owning = scope;
+        var depth: u16 = 0;
+        while (owning.is_block) : (depth += 1) owning = owning.parent orelse return error.NotImplementedError;
+
+        const name = try owning.reserveHiddenLocal();
+        try owning.seedHiddenLocalFalse(name);
+
+        // A synthetic SSA variable carries the boolean out of the machine's arms;
+        // Braun's phi construction joins them at `done`.
+        const result_var = try std.fmt.allocPrint(scope.arena.allocator(), "%ffres_{d}_{s}", .{ owning.id, name });
+
+        const on = try scope.newBlock();
+        const off = try scope.newBlock();
+        const done = try scope.newBlock();
+
+        // Dispatch on the current state.
+        const state = try cc.readLocalAt(scope, name, depth);
+        try scope.pushCond(state, on, off);
+        try scope.sealBlock(on);
+        try scope.sealBlock(off);
+
+        // ON: test the end side only. The pass that turns off is still `true`.
+        scope.setCurrentBlock(on);
+        {
+            const r = try cc.compileNode(scope, cond_r);
+            const stay = try scope.newBlock();
+            const turn_off = try scope.newBlock();
+            try scope.pushCond(r, turn_off, stay);
+            try scope.sealBlock(stay);
+            try scope.sealBlock(turn_off);
+
+            scope.setCurrentBlock(turn_off);
+            try cc.writeLocalAt(scope, name, depth, try scope.pushLoadFalse());
+            try scope.writeVariable(result_var, scope.currentBlock(), try scope.pushLoadTrue());
+            try scope.pushJump(done);
+
+            scope.setCurrentBlock(stay);
+            try scope.writeVariable(result_var, scope.currentBlock(), try scope.pushLoadTrue());
+            try scope.pushJump(done);
+        }
+
+        // OFF: test the start side only.
+        scope.setCurrentBlock(off);
+        {
+            const l = try cc.compileNode(scope, cond_l);
+            const rising = try scope.newBlock();
+            const stay_off = try scope.newBlock();
+            try scope.pushCond(l, rising, stay_off);
+            try scope.sealBlock(rising);
+            try scope.sealBlock(stay_off);
+
+            // Still off: the whole flip-flop is `false` this pass.
+            scope.setCurrentBlock(stay_off);
+            try scope.writeVariable(result_var, scope.currentBlock(), try scope.pushLoadFalse());
+            try scope.pushJump(done);
+
+            // Rising edge: turn on. The rising pass is `true`; `..` re-tests the end
+            // side the same pass, `...` does not.
+            scope.setCurrentBlock(rising);
+            try cc.writeLocalAt(scope, name, depth, try scope.pushLoadTrue());
+            if (two_dot) {
+                const r = try cc.compileNode(scope, cond_r);
+                const re_off = try scope.newBlock();
+                const re_on = try scope.newBlock();
+                try scope.pushCond(r, re_off, re_on);
+                try scope.sealBlock(re_off);
+                try scope.sealBlock(re_on);
+
+                scope.setCurrentBlock(re_off);
+                try cc.writeLocalAt(scope, name, depth, try scope.pushLoadFalse());
+                try scope.writeVariable(result_var, scope.currentBlock(), try scope.pushLoadTrue());
+                try scope.pushJump(done);
+
+                scope.setCurrentBlock(re_on);
+                try scope.writeVariable(result_var, scope.currentBlock(), try scope.pushLoadTrue());
+                try scope.pushJump(done);
+            } else {
+                try scope.writeVariable(result_var, scope.currentBlock(), try scope.pushLoadTrue());
+                try scope.pushJump(done);
+            }
+        }
+
+        try scope.sealBlock(done);
+        scope.setCurrentBlock(done);
+        return try scope.readVariable(result_var, done);
+    }
+
     fn compileOrNode(cc: *Compiler, scope: *Scope, node: *const c.pm_or_node_t) !*Insn {
         return cc.compileShortCircuit(scope, node.*.left, node.*.right, false);
     }
@@ -1817,14 +1913,24 @@ pub const Compiler = struct {
         return try scope.pushLoadSymbol(prism.Prism.unwrapSymbol(node));
     }
 
-    fn compileLocalVariableReadNode(cc: *Compiler, scope: *Scope, node: *const c.pm_local_variable_write_node_t) !*Insn {
-        const name = cc.stringFromId(node.*.name);
-        // Own frame: an ordinary SSA read.
-        if (node.*.depth == 0) return try scope.readVariable(name, scope.currentBlock());
-        const depth: u16 = @intCast(node.*.depth);
+    fn readLocalAt(_: *Compiler, scope: *Scope, name: []const u8, depth: u16) !*Insn {
+        if (depth == 0) return try scope.readVariable(name, scope.currentBlock());
         const offset = scope.localIndexAtDepth(name, depth) orelse return error.NotImplementedError;
-        const ep = try scope.pushGetEp(depth);
-        return try scope.pushGetLocal(ep, offset);
+        return try scope.pushGetLocal(try scope.pushGetEp(depth), offset);
+    }
+
+    fn writeLocalAt(cc: *Compiler, scope: *Scope, name: []const u8, depth: u16, val: *Insn) !void {
+        if (depth == 0) {
+            try scope.writeVariable(name, scope.currentBlock(), val);
+            try cc.writeThrough(scope, name, val);
+            return;
+        }
+        const offset = scope.localIndexAtDepth(name, depth) orelse return error.NotImplementedError;
+        try scope.pushSetLocal(try scope.pushGetEp(depth), offset, val);
+    }
+
+    fn compileLocalVariableReadNode(cc: *Compiler, scope: *Scope, node: *const c.pm_local_variable_write_node_t) !*Insn {
+        return try cc.readLocalAt(scope, cc.stringFromId(node.*.name), @intCast(node.*.depth));
     }
 
     fn compileLocalVariableOperatorWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_local_variable_operator_write_node_t) !*Insn {
@@ -1865,17 +1971,7 @@ pub const Compiler = struct {
 
     fn compileLocalVariableWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_local_variable_write_node_t) !*Insn {
         const out = try cc.compileNode(scope, node.*.value);
-        if (node.*.depth == 0) {
-            const name = cc.stringFromId(node.*.name);
-            try scope.writeVariable(name, scope.currentBlock(), out);
-            try cc.writeThrough(scope, name, out);
-            return out;
-        }
-        const name = cc.stringFromId(node.*.name);
-        const depth: u16 = @intCast(node.*.depth);
-        const offset = scope.localIndexAtDepth(name, depth) orelse return error.NotImplementedError;
-        const ep = try scope.pushGetEp(depth);
-        try scope.pushSetLocal(ep, offset, out);
+        try cc.writeLocalAt(scope, cc.stringFromId(node.*.name), @intCast(node.*.depth), out);
         return out;
     }
 

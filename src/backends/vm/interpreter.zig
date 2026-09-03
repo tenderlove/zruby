@@ -6528,6 +6528,56 @@ test "constant defined" {
     try testing.expectEqual(Value.qnil, result);
 }
 
+test "flip-flop selects an inclusive run and persists state across block invocations" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // On at i==4, off after i==7, so it sums 4+5+6+7. That the state survives the
+    // ten separate block calls (rather than re-firing each time cond_l is true) is
+    // the whole point — it lives in the escaping env slot.
+    const result = try vm.evalString(mem, "s = 0; 10.times { |i| s += i if (i == 4)..(i == 7) }; s");
+    try testing.expectEqual(Value.fromInt(22), result);
+}
+
+test "flip-flop two-dot vs three-dot differ when start and end coincide" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // `..` re-tests the end side the same pass it turns on, so a single-element
+    // range is on for exactly one pass (i==3).
+    const two_dot = try vm.evalString(mem, "c = 0; 6.times { |i| c += 1 if (i == 3)..(i == 3) }; c");
+    try testing.expectEqual(Value.fromInt(1), two_dot);
+
+    // `...` waits a pass before re-testing, so it never turns off (i==3,4,5).
+    const three_dot = try vm.evalString(mem, "c = 0; 6.times { |i| c += 1 if (i == 3)...(i == 3) }; c");
+    try testing.expectEqual(Value.fromInt(3), three_dot);
+}
+
+test "flip-flop in a bare loop persists across iterations of its own frame" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // Depth 0: the state has no block to escape into, so it lives in this frame's
+    // env and is seeded once at frame entry — not re-seeded each loop pass, which
+    // would reset it. Sums 4+5+6+7.
+    const result = try vm.evalString(mem, "s = 0; i = 0; while i < 10; s += i if (i == 4)..(i == 7); i += 1; end; s");
+    try testing.expectEqual(Value.fromInt(22), result);
+}
+
+test "two flip-flops in one scope keep independent state" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // Per-occurrence slots: the two ranges must not share a state cell, or the
+    // `or` would smear them together. Fires on 4,5 then 7,8 → sum 24.
+    const result = try vm.evalString(mem, "s = 0; 10.times { |i| s += i if (i == 4)...(i == 5) or (i == 7)...(i == 8) }; s");
+    try testing.expectEqual(Value.fromInt(24), result);
+}
+
 test "multiple assignment coerces non-arrays via FrozenCore#__coerce_to_ary" {
     const mem = testing.allocator;
 

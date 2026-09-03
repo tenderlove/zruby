@@ -590,6 +590,28 @@ pub const Scope = struct {
         return if (self.has_blocks or self.has_rescue) @intCast(self.locals.len) else 0;
     }
 
+    // For hidden flip flop locals
+    pub fn seedHiddenLocalFalse(self: *Scope, name: []const u8) !void {
+        const val = try self.makeInsn(.{ .loadfalse = .{} });
+        const eb = self.entry_block;
+        if (eb.isTerminated()) {
+            eb.insns.insertBefore(&eb.finishInsn().?.node, &val.node);
+        } else {
+            eb.insns.append(&val.node);
+        }
+        try self.writeVariable(name, eb, val);
+    }
+
+    pub fn reserveHiddenLocal(self: *Scope) ![]const u8 {
+        const name = try std.fmt.allocPrint(self.arena.allocator(), "%ff{d}", .{self.locals.len});
+        const grown = try self.arena.allocator().alloc([]const u8, self.locals.len + 1);
+        @memcpy(grown[0..self.locals.len], self.locals);
+        grown[self.locals.len] = name;
+        self.locals = grown;
+        self.has_blocks = true;
+        return name;
+    }
+
     /// This local's env-slot index, or null if it is not in this scope's table.
     pub fn localIndex(self: *Scope, name: []const u8) ?u16 {
         for (self.locals, 0..) |l, i| {
