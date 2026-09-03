@@ -862,30 +862,33 @@ pub const VM = struct {
                         pc += 1;
                         continue :vm v.opAt(pc);
                     },
-                    .zsuper => unreachable, // `resolveZSuper` returns no such entry
-                    // A Ruby method is *entered*, not called: the loop retargets at the
-                    // callee's words rather than recursing into Zig, so depth costs a
-                    // frame here instead of a C stack frame and overflowing raises.
-                    // Only on this path: `callISeqMethod` does add Zig frames, so it
-                    // carries its own depth limit.
-                    //
-                    // Nothing moves: the receiver and arguments are already in
-                    // `arg(0..argc-1)` from the copies the lowering emitted, and the
-                    // caller's other live registers are on the value stack from the
-                    // `push2` run just above. `sp` stays put — the callee's own
-                    // `pushframe` carves its slots off the top of that push run.
-                    .iseq => {
+                    .block_call => {
+                        const blk = regs[lir.arg(0)];
+                        const b = blk.cast(RBlock);
+                        const bar = b.arity();
+                        if (bar.has_rest) {
+                            if (given < bar.required) {
+                                const err = self.rt.raiseArityAtLeast(given, bar.required);
+                                try self.intoHandler(err, cursor, entry_sp);
+                                continue :vm v.opAt(pc);
+                            }
+                        } else if (given != bar.required) {
+                            const err = self.rt.raiseArity(given, bar.required);
+                            try self.intoHandler(err, cursor, entry_sp);
+                            continue :vm v.opAt(pc);
+                        }
+
                         if (sp + frame_header_len > self.stack.len) {
                             self.sp = sp;
                             try self.intoHandler(self.overflow(), cursor, entry_sp);
                             continue :vm v.opAt(pc);
                         }
+
+                        regs[lir.arg(0)] = b.self;
                         self.stack[sp + frame_prev_fp] = Value.fromInt(@intCast(fp));
                         self.stack[sp + frame_ret_pc] = Value.fromInt(@intCast(pc + 1));
-                        // The resolved entry: `Views.reload` reads the body through it.
-                        self.stack[sp + frame_method] = target;
-                        self.stack[sp + frame_block] =
-                            if (info.flags.has_block) regs[lir.blk_transfer] else .qnil;
+                        self.stack[sp + frame_method] = blk;
+                        self.stack[sp + frame_block] = b.block;
                         fp = sp;
                         sp += frame_header_len;
                         base = fp + frame_header_len;
@@ -896,6 +899,27 @@ pub const VM = struct {
                         pc = 0;
                         continue :vm v.opAt(pc);
                     },
+                    .iseq => {
+                        if (sp + frame_header_len > self.stack.len) {
+                            self.sp = sp;
+                            try self.intoHandler(self.overflow(), cursor, entry_sp);
+                            continue :vm v.opAt(pc);
+                        }
+                        self.stack[sp + frame_prev_fp] = Value.fromInt(@intCast(fp));
+                        self.stack[sp + frame_ret_pc] = Value.fromInt(@intCast(pc + 1));
+                        self.stack[sp + frame_method] = target;
+                        self.stack[sp + frame_block] = if (info.flags.has_block) regs[lir.blk_transfer] else .qnil;
+                        fp = sp;
+                        sp += frame_header_len;
+                        base = fp + frame_header_len;
+                        self.sp = sp;
+                        self.fp = fp;
+                        v.method = &self.stack[fp + frame_method];
+                        v.reload();
+                        pc = 0;
+                        continue :vm v.opAt(pc);
+                    },
+                    .zsuper => unreachable, // `resolveZSuper` returns no such entry
                 }
             },
             .defmethod => {
@@ -1043,6 +1067,7 @@ pub const VM = struct {
                 // the registers point at and stale `v.children`.
                 regs[x.dst] = try RBlock.init(
                     &self.rt.heap,
+                    self.rt.cProc,
                     v.children[x.child],
                     regs[x.cref],
                     regs[x.self],
@@ -6526,6 +6551,41 @@ test "constant defined" {
     // `defined?` yields the type-name string or `nil`, never a boolean.
     const result = try vm.evalString(mem, "defined?(RubyVM::YJIT)");
     try testing.expectEqual(Value.qnil, result);
+}
+
+test "lambda is a callable Proc closing over its frame" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // Created, stored, and called; `call`/`[]` both dispatch to the block body.
+    try testing.expectEqual(Value.fromInt(4), try vm.evalString(mem, "f = ->(x) { x + 1 }; f.call(3)"));
+    try testing.expectEqual(Value.fromInt(10), try vm.evalString(mem, "f = ->(x) { x * 2 }; f[5]"));
+
+    // Captures a local from the enclosing frame.
+    try testing.expectEqual(Value.fromInt(15), try vm.evalString(mem, "n = 10; f = ->(x) { x + n }; f.call(5)"));
+
+    // A lambda is a Proc.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "(->{}).is_a?(Proc)"));
+}
+
+test "lambda enforces its arity" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectError(error.RubyException, vm.evalString(mem, "f = ->(x, y) { x + y }; f.call(1)"));
+}
+
+test "lambda gathers a rest parameter from the re-entrant argument count" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // The `*rest` count is only known from `pending_call_info` on a native re-entry.
+    try testing.expectEqual(Value.fromInt(12), try vm.evalString(mem, "f = ->(a, *b) { a + b.length }; f.call(10, 1, 2)"));
+    // A rest lambda still enforces its required lower bound.
+    try testing.expectError(error.RubyException, vm.evalString(mem, "f = ->(a, *b) { a }; f.call"));
 }
 
 test "flip-flop selects an inclusive run and persists state across block invocations" {

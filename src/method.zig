@@ -22,10 +22,14 @@ const Runtime = runtime.Runtime;
 pub const RMethodDef = struct {
     /// Which member of `code` is the live one.
     /// The .block_given? one is so we can implement block_given?
+    /// `.block_call` is `Proc#call`: the `.call` opcode enters the receiver block's
+    /// iseq directly, the same in-loop frame setup an `.iseq` call gets, so a lambda
+    /// call costs no native re-entry.
     pub const Kind = enum(u8) {
         native,
         iseq,
         block_given,
+        block_call,
         zsuper,
     };
 
@@ -58,7 +62,7 @@ pub const RMethodDef = struct {
     /// A frame-special method (see `Kind`). Holds no references and no code of
     /// its own — the kind byte is the entire payload.
     pub fn initFrameSpecial(mem: *Heap, kind: Kind, arty: i32, original_id: SymbolId) !Value {
-        std.debug.assert(kind == .block_given);
+        std.debug.assert(kind == .block_given or kind == .block_call);
         return Value.fromHeapPtr(try alloc(mem, kind, .{ .none = 0 }, arty, original_id));
     }
 
@@ -313,9 +317,12 @@ pub const RBlock = struct {
     /// All four references are the caller's by-value copies, invisible to the
     /// collector — held, then read back, the same shape as `RMethod.initISeq`.
     /// `ep` is an immediate (a fixnum offset or qnil), so it needs no holding.
-    pub fn init(mem: *Heap, iseq: Value, cref: Value, self_v: Value, block: Value, ep: Value) !Value {
+    /// `class` is `Proc` so a block that escapes as a value dispatches `#call`;
+    /// blocks that only serve `yield` never read it.
+    pub fn init(mem: *Heap, class: Value, iseq: Value, cref: Value, self_v: Value, block: Value, ep: Value) !Value {
         const scope = mem.scope();
         defer scope.release();
+        const cls = scope.holdRef(class);
         const seq = scope.holdRef(iseq);
         const cr = scope.holdRef(cref);
         const slf = scope.holdRef(self_v);
@@ -324,7 +331,7 @@ pub const RBlock = struct {
         const words = try mem.allocCell(@sizeOf(RBlock));
         const b: *RBlock = @ptrCast(words.ptr);
         b.* = .{
-            .header = .{ .bits = .{ .layout = .block } },
+            .header = .{ .bits = .{ .layout = .block }, .class = cls.get() },
             .iseq = seq.get(),
             .cref = cr.get(),
             .self = slf.get(),
@@ -336,6 +343,18 @@ pub const RBlock = struct {
 
     pub fn arity(self: *RBlock) Arity {
         return self.iseq.cast(RISeq).arity;
+    }
+
+    pub fn initialize(rt: *Runtime) !void {
+        rt.cProc = try rt.defineClass("Proc", rt.cObject);
+        try rt.undefAllocFunc(rt.cProc);
+        // Frame-special, public, variadic (the receiver block's own arity governs;
+        // see the `.block_call` arm of the `.call` opcode). Public because a call
+        // always names an explicit receiver (`f.call`), never `self`.
+        for ([_][]const u8{ "call", "()", "[]", "yield" }) |name| {
+            const id = try rt.intern(name);
+            try rt.defineEntry(rt.cProc, id, .{ .frame_special = .{ .kind = .block_call, .arity = -1 } }, .public);
+        }
     }
 };
 

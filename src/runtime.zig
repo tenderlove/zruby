@@ -8,6 +8,7 @@ const RRange = @import("range.zig").RRange;
 const RMethod = @import("method.zig").RMethod;
 const RMethodDef = @import("method.zig").RMethodDef;
 const RCRef = @import("method.zig").RCRef;
+const RBlock = @import("method.zig").RBlock;
 const RISeq = @import("iseq.zig").RISeq;
 const object = @import("object.zig");
 const Gc = @import("gc.zig").Gc;
@@ -141,6 +142,7 @@ pub const Runtime = struct {
     cFalseClass: Value = Value.absent,
     cSymbol: Value = Value.absent,
     cMethod: Value = Value.absent,
+    cProc: Value = Value.absent,
     cEncoding: Value = Value.absent,
     cRegexp: Value = Value.absent,
     cMatchData: Value = Value.absent,
@@ -313,6 +315,7 @@ pub const Runtime = struct {
         try RClass.initialize(self);
         try RISeq.initialize(self);
         try RMethod.initialize(self);
+        try RBlock.initialize(self);
         try REncoding.initialize(self);
         try RRegexp.initialize(self);
         try RMatchData.initialize(self);
@@ -1182,8 +1185,9 @@ pub const Runtime = struct {
                 return vm.callISeqMethod(mv, recv, args);
             },
             // Answered from the caller's Ruby frame, which a Zig-side dispatch
-            // does not have.
-            .block_given => return error.NotImplemented,
+            // does not have. `.block_call` is entered inline by the `.call` opcode,
+            // so a native-side `Proc#call` has no path here yet.
+            .block_given, .block_call => return error.NotImplemented,
             .zsuper => unreachable, // `resolveZSuper` returns no such entry
         }
     }

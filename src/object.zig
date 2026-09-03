@@ -538,8 +538,8 @@ pub fn forEachReference(
                 if (d.code.iseq.isHeapObject()) visit(ctx, &d.code.iseq);
                 if (d.cref.isHeapObject()) visit(ctx, &d.cref);
             },
-            // A code address, or no body at all; none of the three has a cref.
-            .native, .block_given, .zsuper => {},
+            // A code address, or no body at all; none has a cref.
+            .native, .block_given, .block_call, .zsuper => {},
         },
         // `entry` is the one that fails silently: unvisited, a live `Method` has its
         // def and bytecode swept from under it.

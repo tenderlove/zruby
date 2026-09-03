@@ -162,6 +162,7 @@ pub const Compiler = struct {
             c.PM_INTEGER_NODE => try cc.compileIntegerNode(scope, @ptrCast(node)),
             c.PM_INTERPOLATED_STRING_NODE => try cc.compileInterpolatedStringNode(scope, @ptrCast(node)),
             c.PM_INTERPOLATED_REGULAR_EXPRESSION_NODE => try cc.compileInterpolatedRegularExpressionNode(scope, @ptrCast(node)),
+            c.PM_LAMBDA_NODE => try cc.compileLambdaNode(scope, @ptrCast(node)),
             c.PM_LOCAL_VARIABLE_OPERATOR_WRITE_NODE => try cc.compileLocalVariableOperatorWriteNode(scope, @ptrCast(node)),
             c.PM_LOCAL_VARIABLE_READ_NODE => try cc.compileLocalVariableReadNode(scope, @ptrCast(node)),
             c.PM_LOCAL_VARIABLE_WRITE_NODE => try cc.compileLocalVariableWriteNode(scope, @ptrCast(node)),
@@ -560,6 +561,21 @@ pub const Compiler = struct {
             },
             else => error.NotImplementedError,
         };
+    }
+
+    fn compileLambdaNode(cc: *Compiler, scope: *Scope, node: *const c.pm_lambda_node_t) !*Insn {
+        const scope_node = try prism.pmNewScopeNode(@ptrCast(node));
+        const lambda_scope = try cc.compileScopeNode(scope, &scope_node);
+        const lambda_cfg = try lambda_scope.cfg(cc.allocator);
+
+        // The lambda reads captured locals from the enclosing frame's env, so spill
+        // them first
+        try cc.spillLocals(scope);
+
+        const self_op = try scope.readVariable("self", scope.currentBlock());
+        const cref = try scope.readVariable("%cref", scope.currentBlock());
+        const cur_blk = try scope.pushLoadBlock();
+        return try scope.pushMakeBlock(self_op, cref, cur_blk, lambda_cfg);
     }
 
     fn compileSuperNode(self: *Compiler, scope: *Scope, node: *const c.pm_super_node_t) !*Insn {
@@ -967,6 +983,7 @@ pub const Compiler = struct {
                 break :blk cc.stringFromId(cast.*.name);
             },
             c.PM_BLOCK_NODE => "block",
+            c.PM_LAMBDA_NODE => "lambda",
             c.PM_SINGLETON_CLASS_NODE => "singletonclass",
             else => {
                 std.debug.print("can't get name for {s}\n", .{c.pm_node_type_to_str(ast_node.*.type)});
@@ -986,7 +1003,8 @@ pub const Compiler = struct {
 
         const scope = try Scope.init(cc.allocator, cc.scope_ids, scope_name, parent, names);
         errdefer scope.deinit();
-        scope.is_block = c.PM_NODE_TYPE(ast_node) == c.PM_BLOCK_NODE;
+        scope.is_block = c.PM_NODE_TYPE(ast_node) == c.PM_BLOCK_NODE or
+            c.PM_NODE_TYPE(ast_node) == c.PM_LAMBDA_NODE;
         try scope.sealBlock(scope.currentBlock());
         cc.scope_ids += 1;
 
