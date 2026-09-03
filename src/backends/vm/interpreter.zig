@@ -76,6 +76,7 @@
 
 const std = @import("std");
 const lir = @import("lir.zig");
+const ir = @import("../../frontend/ir.zig");
 const encoding = @import("../../encoding.zig");
 const regexp = @import("../../regexp.zig");
 const RRegexp = regexp.RRegexp;
@@ -596,6 +597,14 @@ pub const VM = struct {
             .ldrcbase => {
                 const x: CbaseGet = @bitCast(v.words[pc]);
                 regs[x.dst] = regs[x.cref].cast(RCRef).crefClass();
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
+            .defined => {
+                const x: Defined = @bitCast(v.words[pc]);
+                self.sp = sp;
+                regs[x.dst] = try definedValue(self.rt, x.kind, regs[x.on], v.syms[x.sym]);
+                v.reload();
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
@@ -1545,6 +1554,19 @@ pub const Op = opEnum: {
     break :opEnum @Enum(u8, .nonexhaustive, &nm, &values);
 };
 
+fn definedValue(rt: *Runtime, kind: ir.DefinedKind, on: Value, id: SymbolId) !Value {
+    const present = switch (kind) {
+        // A `::` path: `on` must be a class/module and the name a constant on it.
+        .constant => (on.isClass() or on.isModule()) and rt.scopedConstGet(on, id) != null,
+        else => unreachable,
+    };
+    if (!present) return Value.qnil;
+    return rt.newFrozenString(switch (kind) {
+        .constant => "constant",
+        else => unreachable,
+    });
+}
+
 /// `/#{...}/` at run time. The source is copied and frozen because the `Regexp`
 /// keeps it, and the register holds whatever `concatstring` just built.
 fn buildRegexp(rt: *Runtime, joined: Value, options: regexp.Options) RtError!Value {
@@ -1588,6 +1610,7 @@ pub const Sym = packed struct(u64) { op: Op, dst: u8, sym: u16, _pad: u32 = 0 };
 pub const GetGlobal = packed struct(u64) { op: Op, dst: u8, sym: u16, _pad: u32 = 0 };
 pub const SetGlobal = packed struct(u64) { op: Op, src: u8, sym: u16, _pad: u32 = 0 };
 pub const GetConstant = packed struct(u64) { op: Op, dst: u8, owner: u8, sym: u16, _pad: u24 = 0 };
+pub const Defined = packed struct(u64) { op: Op, dst: u8, on: u8, sym: u16, kind: ir.DefinedKind, _pad: u16 = 0 };
 /// Same three operand widths as `GetConstant` and deliberately a different type: the
 /// register here is read, not written, and a site that reads `x.dst` off one of these
 /// is a bug the names should catch.
@@ -1646,6 +1669,7 @@ pub const Encoded = union(Op) {
     concatstring: ConcatString,
     ldrsym: Sym,
     ldrconst: GetConstant,
+    defined: Defined,
     strconst: SetConstant,
     ldrcbase: CbaseGet,
     tst: Mov,
@@ -1715,6 +1739,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .concatstring => .{ .concatstring = @bitCast(word) },
         .ldrsym => .{ .ldrsym = @bitCast(word) },
         .ldrconst => .{ .ldrconst = @bitCast(word) },
+        .defined => .{ .defined = @bitCast(word) },
         .strconst => .{ .strconst = @bitCast(word) },
         .ldrcbase => .{ .ldrcbase = @bitCast(word) },
         .tst => .{ .tst = @bitCast(word) },
@@ -1972,6 +1997,13 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
             .dst = try p.reg(x.dst),
             .owner = try p.reg(x.owner),
             .sym = try p.symbolIndex(x.name),
+        }),
+        .defined => |x| @bitCast(Defined{
+            .op = .defined,
+            .dst = try p.reg(x.dst),
+            .on = try p.reg(x.on),
+            .sym = try p.symbolIndex(x.what),
+            .kind = x.kind,
         }),
         .strconst => |x| @bitCast(SetConstant{
             .op = .strconst,
@@ -2342,6 +2374,12 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
             .dst = x.dst,
             .owner = x.owner,
             .name = try symbolAt(rt, iseq, x.sym),
+        } },
+        .defined => |x| .{ .defined = .{
+            .dst = x.dst,
+            .on = x.on,
+            .what = try symbolAt(rt, iseq, x.sym),
+            .kind = x.kind,
         } },
         .strconst => |x| .{ .strconst = .{
             .owner = x.owner,
@@ -2835,16 +2873,18 @@ test "the widest layout occupies the bits it claims to" {
     // only raw bits can see. `brif` because it is the widest: three operands and a
     // pad, so a field at the wrong offset moves a value somewhere visible here.
     //
-    // `Op` is derived from `LirInsn`'s field order, so inserting an opcode above
-    // `brif` shifts this literal — expected maintenance, not a regression.
+    // The field offsets are pinned by the shifts below; the opcode byte is computed,
+    // not hardcoded, so inserting an opcode above `brif` no longer shifts this
+    // literal. `Op.brif`'s value is just `LirInsn`'s field order and nothing persists
+    // it across runs, so there is nothing to pin there — only the offsets matter, and
+    // a field (including `op`) at the wrong offset still fails here.
     //
-    //   falsy 22 ─┐    truthy 11 ─┐   cond 3 ─┐  ┌─ op .brif = 35
-    const want: u64 = 0x0000_0016_000b_0323;
+    //   falsy 22 ───────────┐        truthy 11 ─┐   cond 3 ─┐  ┌─ op .brif
+    const want: u64 = (@as(u64, 22) << 32) | (11 << 16) | (3 << 8) | @backingInt(Op.brif);
     const word = try encodeInsn(&pools, .{
         .brif = .{ .cond = 3, .truthy = 11, .falsy = 22 },
     });
     try testing.expectEqual(want, word);
-    try testing.expectEqual(35, @backingInt(Op.brif));
 }
 
 test "defmethod encodes a child index and a pooled name" {
@@ -6474,6 +6514,18 @@ test "index operator write node" {
 
     const result = try vm.evalString(mem, "foo = [1]; foo[0] += 123; foo[0]");
     try testing.expectEqual(Value.fromInt(124), result);
+}
+
+test "constant defined" {
+    const mem = testing.allocator;
+
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // `YJIT` is not a constant under `RubyVM`, so this is `nil` (not `false`):
+    // `defined?` yields the type-name string or `nil`, never a boolean.
+    const result = try vm.evalString(mem, "defined?(RubyVM::YJIT)");
+    try testing.expectEqual(Value.qnil, result);
 }
 
 test "multiple assignment coerces non-arrays via FrozenCore#__coerce_to_ary" {

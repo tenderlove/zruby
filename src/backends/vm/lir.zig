@@ -114,6 +114,7 @@ pub const LirInsn = union(enum) {
     concatstring: struct { dst: Reg, lhs: Reg, rhs: Reg },
     ldrsym: struct { dst: Reg, name: []const u8 },
     ldrconst: struct { dst: Reg, owner: Reg, name: []const u8 },
+    defined: struct { dst: Reg, on: Reg, what: []const u8, kind: ir.DefinedKind },
     strconst: struct { owner: Reg, name: []const u8, src: Reg },
     ldrcbase: struct { dst: Reg, cref: Reg },
     tst: struct { dst: Reg, src: Reg },
@@ -427,6 +428,10 @@ const Op = struct {
             // A read and a write.
             .ldrconst => |l| {
                 op.addRead(l.owner, node.data.get_constant.owner);
+                op.setWrite(l.dst, node);
+            },
+            .defined => |l| {
+                op.addRead(l.on, node.data.defined.on);
                 op.setWrite(l.dst, node);
             },
             .ldrcbase => |l| {
@@ -786,6 +791,12 @@ const LirAssembler = struct {
                 .dst = site.write(insn),
                 .owner = try site.read(x.owner),
                 .name = x.name,
+            } }),
+            .defined => |x| try self.append(mem, insn, .{ .defined = .{
+                .dst = site.write(insn),
+                .on = try site.read(x.on),
+                .what = x.what,
+                .kind = x.kind,
             } }),
             .set_constant => |x| try self.append(mem, insn, .{ .strconst = .{
                 .owner = try site.read(x.owner),
@@ -2399,6 +2410,12 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try w.print(", ", .{});
             try writeReg(x.owner, w);
             try w.print(", %{s}", .{x.name});
+        },
+        .defined => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", ", .{});
+            try writeReg(x.on, w);
+            try w.print(", %{s} ({s})", .{ x.what, @tagName(x.kind) });
         },
         .strconst => |x| {
             try writeReg(x.owner, w);

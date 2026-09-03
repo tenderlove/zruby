@@ -26,11 +26,18 @@ pub const CallFlags = struct {
     kw_names: []const []const u8 = &.{},
 };
 
+pub const DefinedKind = enum(u8) {
+    constant,
+    gvar,
+    cvar,
+};
+
 pub const InstructionName = enum {
     alias,
     aset,
     aref,
     call,
+    defined,
     define_method,
     definesmethod,
     define_module,
@@ -158,6 +165,15 @@ pub const Instruction = union(InstructionName) {
         params: []*Insn,
         block: ?*Insn = null,
         flags: CallFlags = .{},
+    },
+
+    defined: struct {
+        // The thing definedness is tested *on* — the pre-evaluated receiver or
+        // constant-path parent. `what` is the statically-known name we look for on
+        // it (always a compile-time symbol in Ruby; never a runtime value).
+        on: *Insn,
+        what: []const u8,
+        kind: DefinedKind,
     },
 
     define_method: struct {
@@ -569,6 +585,11 @@ pub const Instruction = union(InstructionName) {
             .get_constant => Effect.readWrite(.Constant, .Raise),
             .set_constant => Effect.writeOnly(.Constant),
             .get_cbase => Effect.readOnly(.Constant),
+
+            .defined => |x| switch (x.kind) {
+                .constant => Effect.readOnly(.Constant),
+                else => unreachable,
+            },
 
             .aset, .setiv => Effect.promote(.Heap),
             .getiv => Effect.readOnly(.Heap),

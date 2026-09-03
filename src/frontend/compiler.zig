@@ -141,6 +141,7 @@ pub const Compiler = struct {
             c.PM_CONSTANT_READ_NODE => try cc.compileConstantReadNode(scope, @ptrCast(node)),
             c.PM_CONSTANT_WRITE_NODE => try cc.compileConstantWriteNode(scope, @ptrCast(node)),
             c.PM_DEF_NODE => try cc.compileDefNode(scope, @ptrCast(node)),
+            c.PM_DEFINED_NODE => try cc.compileDefinedNode(scope, @ptrCast(node)),
             c.PM_ELSE_NODE => try cc.compileElseNode(scope, @ptrCast(node)),
             c.PM_EMBEDDED_STATEMENTS_NODE => try cc.compileEmbeddedStatementsNode(scope, @ptrCast(node)),
             c.PM_FALSE_NODE => try cc.compileFalseNode(scope, @ptrCast(node)),
@@ -894,6 +895,19 @@ pub const Compiler = struct {
         const body_cfg = try class_scope.cfg(cc.allocator);
 
         return try scope.pushDefineClass(cbase, class_name, cref, superclass, body_cfg);
+    }
+
+    fn compileDefinedNode(self: *Compiler, scope: *Scope, node: *const c.pm_defined_node_t) !*Insn {
+        const value = node.*.value;
+
+        return switch (value.*.type) {
+            c.PM_CONSTANT_PATH_NODE => blk: {
+                const read: *const c.pm_constant_path_node_t = @ptrCast(value);
+                const parent = try self.compileNode(scope, read.*.parent);
+                break :blk try scope.pushDefinedNode(parent, self.stringFromId(read.*.name), .constant);
+            },
+            else => try self.notImplemented(@ptrCast(node)),
+        };
     }
 
     fn compileElseNode(cc: *Compiler, scope: *Scope, node: *const c.pm_else_node_t) !*Insn {

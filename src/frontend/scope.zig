@@ -1,5 +1,6 @@
 const ir = @import("ir.zig");
 const Insn = ir.InstructionListNode;
+const DefinedKind = ir.DefinedKind;
 const std = @import("std");
 const encoding = @import("../encoding.zig");
 const regexp = @import("../regexp.zig");
@@ -444,6 +445,10 @@ pub const Scope = struct {
             .cref = cref,
             .func = func,
         } });
+    }
+
+    pub fn pushDefinedNode(self: *Scope, on: *Insn, what: []const u8, kind: DefinedKind) !*Insn {
+        return try self.pushInsn(.{ .defined = .{ .on = on, .what = what, .kind = kind } });
     }
 
     pub fn pushDefinesMethod(self: *Scope, recv: *Insn, name: []const u8, cref: *Insn, func: *Function) !*Insn {

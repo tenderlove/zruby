@@ -135,6 +135,7 @@ fn storeTarget(insn: *Insn) ?StoreTarget {
         .aset => .element,
 
         .aref,
+        .defined,
         .call,
         .invokeblock,
         .invokebuiltin,
