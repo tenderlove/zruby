@@ -163,6 +163,7 @@ pub const Compiler = struct {
             c.PM_INTERPOLATED_STRING_NODE => try cc.compileInterpolatedStringNode(scope, @ptrCast(node)),
             c.PM_INTERPOLATED_REGULAR_EXPRESSION_NODE => try cc.compileInterpolatedRegularExpressionNode(scope, @ptrCast(node)),
             c.PM_LAMBDA_NODE => try cc.compileLambdaNode(scope, @ptrCast(node)),
+            c.PM_LOCAL_VARIABLE_AND_WRITE_NODE => try cc.compileLocalVariableAndWriteNode(scope, @ptrCast(node)),
             c.PM_LOCAL_VARIABLE_OPERATOR_WRITE_NODE => try cc.compileLocalVariableOperatorWriteNode(scope, @ptrCast(node)),
             c.PM_LOCAL_VARIABLE_OR_WRITE_NODE => try cc.compileLocalVariableOrWriteNode(scope, @ptrCast(node)),
             c.PM_LOCAL_VARIABLE_READ_NODE => try cc.compileLocalVariableReadNode(scope, @ptrCast(node)),
@@ -1984,6 +1985,38 @@ pub const Compiler = struct {
 
     fn compileLocalVariableReadNode(cc: *Compiler, scope: *Scope, node: *const c.pm_local_variable_write_node_t) !*Insn {
         return try cc.readLocalAt(scope, cc.stringFromId(node.*.name), @intCast(node.*.depth));
+    }
+
+    fn compileLocalVariableAndWriteNode(self: *Compiler, scope: *Scope, node: *const c.pm_local_variable_and_write_node_t) !*Insn {
+        // Read the local
+        const local = try self.readLocalAt(scope, self.stringFromId(node.*.name), @intCast(node.*.depth));
+
+        const on_true = try scope.newBlock();
+        const on_false = try scope.newBlock();
+        const merge = try scope.newBlock();
+
+        // Test if the local is true
+        const cmp = try scope.pushTest(local);
+        try scope.pushCond(cmp, on_true, on_false);
+
+        // nobody else can jump to these blocks, so seal them
+        try scope.sealBlock(on_true);
+        try scope.sealBlock(on_false);
+
+        scope.setCurrentBlock(on_true);
+        const rhs = try self.compileNode(scope, node.*.value);
+        try self.writeLocalAt(scope, self.stringFromId(node.*.name), @intCast(node.*.depth), rhs);
+        try scope.pushJump(merge);
+
+        scope.setCurrentBlock(on_false);
+        try scope.pushJump(merge);
+
+        try scope.sealBlock(merge);
+        scope.setCurrentBlock(merge);
+
+        var phi_params: std.ArrayList(*Insn) = .empty;
+        try phi_params.appendSlice(self.allocator, &.{ rhs, local });
+        return try scope.pushPhi(phi_params);
     }
 
     fn compileLocalVariableOperatorWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_local_variable_operator_write_node_t) !*Insn {
