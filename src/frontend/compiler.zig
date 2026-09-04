@@ -181,6 +181,7 @@ pub const Compiler = struct {
             c.PM_SINGLETON_CLASS_NODE => try cc.compileSingletonClassNode(scope, @ptrCast(node)),
             c.PM_SOURCE_ENCODING_NODE => try scope.pushLoadEncoding(prism.encodingIndexOf(cc.parser)),
             c.PM_SOURCE_FILE_NODE => try cc.compileSourceFileNode(scope),
+            c.PM_SOURCE_LINE_NODE => try cc.compileSourceLineNode(scope, @ptrCast(node)),
             c.PM_STATEMENTS_NODE => try cc.compileStatementsNode(scope, @ptrCast(node)),
             c.PM_STRING_NODE => try cc.compileStringNode(scope, @ptrCast(node)),
             c.PM_SUPER_NODE => try cc.compileSuperNode(scope, @ptrCast(node)),
@@ -2279,6 +2280,12 @@ pub const Compiler = struct {
         // The filesystem encoding, not the script's — `__FILE__` is UTF-8 even under
         // a `# encoding: us-ascii` magic comment.
         return try scope.pushLoadString(path, .utf_8);
+    }
+
+    fn compileSourceLineNode(self: *Compiler, scope: *Scope, node: *const c.pm_source_line_node_t) !*Insn {
+        const src = self.origins.sources.file(self.file);
+        const lc = src.lineColumn(@intCast(node.base.location.start - self.parser.start));
+        return try scope.pushLoadi(lc.line);
     }
 
     fn compileSingletonClassNode(self: *Compiler, scope: *Scope, node: *const c.pm_singleton_class_node_t) !*Insn {
