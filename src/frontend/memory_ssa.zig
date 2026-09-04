@@ -149,6 +149,7 @@ fn storeTarget(insn: *Insn) ?StoreTarget {
         .getexception,
         .setexception,
         .makeblock,
+        .escape_env,
         .checkblock,
         .blockself,
         .fixnum_add_imm,

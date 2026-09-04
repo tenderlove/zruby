@@ -117,6 +117,7 @@ fn transfer(insn: *Insn, types: []const TypeSet) TypeSet {
         .new_array, .gather_rest => .initOne(.array),
         .new_hash => .initOne(.hash),
         .makeblock => .initOne(.block),
+        .escape_env => .top,
         .loadcref => .initOne(.cref),
         .loadfrozencore => .initOne(.object),
 

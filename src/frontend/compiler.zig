@@ -553,8 +553,8 @@ pub const Compiler = struct {
 
                 const self_op = try scope.readVariable("self", scope.currentBlock());
                 const cref = try scope.readVariable("%cref", scope.currentBlock());
-                const cur_blk = try scope.pushLoadBlock();
-                break :blk try scope.pushMakeBlock(self_op, cref, cur_blk, block_cfg);
+                const ep = try scope.readVariable("%ep", scope.currentBlock());
+                break :blk try scope.pushMakeBlock(self_op, cref, ep, block_cfg);
             },
             c.PM_BLOCK_ARGUMENT_NODE => blk: {
                 const ban: *const c.pm_block_argument_node_t = @ptrCast(blk_node);
@@ -572,13 +572,15 @@ pub const Compiler = struct {
         const lambda_cfg = try lambda_scope.cfg(cc.allocator);
 
         // The lambda reads captured locals from the enclosing frame's env, so spill
-        // them first
+        // the SSA ones into it first (env-resident captured locals are already there).
         try cc.spillLocals(scope);
 
         const self_op = try scope.readVariable("self", scope.currentBlock());
         const cref = try scope.readVariable("%cref", scope.currentBlock());
-        const cur_blk = try scope.pushLoadBlock();
-        return try scope.pushMakeBlock(self_op, cref, cur_blk, lambda_cfg);
+        const cur = try scope.readVariable("%ep", scope.currentBlock());
+        const ep = try scope.pushEscapeEnv(cur);
+        try scope.writeVariable("%ep", scope.currentBlock(), ep);
+        return try scope.pushMakeBlock(self_op, cref, ep, lambda_cfg);
     }
 
     fn compileSuperNode(self: *Compiler, scope: *Scope, node: *const c.pm_super_node_t) !*Insn {
@@ -1137,6 +1139,9 @@ pub const Compiler = struct {
         }
 
         try scope.writeVariable("%cref", scope.currentBlock(), try scope.pushLoadCref());
+
+        // `%ep` is this frame's env handle
+        try scope.writeVariable("%ep", scope.currentBlock(), try scope.pushGetEp(0));
 
         // Define all locals as nil up front
         for (scope.locals) |lname| {
@@ -1935,17 +1940,33 @@ pub const Compiler = struct {
     }
 
     fn readLocalAt(_: *Compiler, scope: *Scope, name: []const u8, depth: u16) !*Insn {
-        if (depth == 0) return try scope.readVariable(name, scope.currentBlock());
+        if (depth == 0) {
+            // A captured local lives in the env — read it through this frame's `%ep`
+            // so the owner sees the same storage the closure writes. Otherwise SSA.
+            if (scope.isCaptured(name)) {
+                const off = scope.localIndex(name) orelse return error.NotImplementedError;
+                return try scope.pushGetLocal(try scope.readVariable("%ep", scope.currentBlock()), off);
+            }
+            return try scope.readVariable(name, scope.currentBlock());
+        }
+        // Reaching a local from a nested scope captures it in its owner.
+        try scope.markCapturedAtDepth(name, depth);
         const offset = scope.localIndexAtDepth(name, depth) orelse return error.NotImplementedError;
         return try scope.pushGetLocal(try scope.pushGetEp(depth), offset);
     }
 
     fn writeLocalAt(cc: *Compiler, scope: *Scope, name: []const u8, depth: u16, val: *Insn) !void {
         if (depth == 0) {
+            if (scope.isCaptured(name)) {
+                const off = scope.localIndex(name) orelse return error.NotImplementedError;
+                try scope.pushSetLocal(try scope.readVariable("%ep", scope.currentBlock()), off, val);
+                return;
+            }
             try scope.writeVariable(name, scope.currentBlock(), val);
             try cc.writeThrough(scope, name, val);
             return;
         }
+        try scope.markCapturedAtDepth(name, depth);
         const offset = scope.localIndexAtDepth(name, depth) orelse return error.NotImplementedError;
         try scope.pushSetLocal(try scope.pushGetEp(depth), offset, val);
     }
@@ -2023,25 +2044,12 @@ pub const Compiler = struct {
         const name = cc.stringFromId(node.*.name);
         const depth: u16 = @intCast(node.*.depth);
 
-        // For an enclosing frame, the slot is fixed; resolve it once for both the
-        // read and the write-back.
-        const offset = if (depth == 0) 0 else (scope.localIndexAtDepth(name, depth) orelse return error.NotImplementedError);
-
-        // Read the current value: SSA at depth 0, through `ep` otherwise.
-        const recv = if (depth == 0)
-            try scope.readVariable(name, scope.currentBlock())
-        else
-            try scope.pushGetLocal(try scope.pushGetEp(depth), offset);
-
+        // Through `readLocalAt`/`writeLocalAt` so a captured local is marked and kept
+        // env-resident, same as a plain read or write.
+        const recv = try cc.readLocalAt(scope, name, depth);
         const op = cc.stringFromId(node.*.binary_operator);
         const result = try scope.pushCall(recv, op, &.{try cc.compileNode(scope, node.*.value)});
-
-        if (depth == 0) {
-            try scope.writeVariable(name, scope.currentBlock(), result);
-            try cc.writeThrough(scope, name, result);
-        } else {
-            try scope.pushSetLocal(try scope.pushGetEp(depth), offset, result);
-        }
+        try cc.writeLocalAt(scope, name, depth, result);
         return result;
     }
 

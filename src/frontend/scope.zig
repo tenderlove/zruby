@@ -57,6 +57,7 @@ pub const Scope = struct {
     name: []const u8,
     /// This scope's Ruby locals, in the order Prism lists them
     locals: []const []const u8 = &.{},
+    captured: std.StringHashMapUnmanaged(void) = .empty,
     arity: function.Arity = .{},
     /// Track locals so we can forward all to a bare super
     required_names: []const []const u8 = &.{},
@@ -495,15 +496,19 @@ pub const Scope = struct {
         return try self.pushCallWithBlock(recv, name, args, null, .{});
     }
 
-    pub fn pushMakeBlock(self: *Scope, self_op: *Insn, cref: *Insn, block: *Insn, func: *Function) !*Insn {
+    pub fn pushMakeBlock(self: *Scope, self_op: *Insn, cref: *Insn, ep: *Insn, func: *Function) !*Insn {
         self.has_blocks = true;
         try self.children.append(self.allocator, func);
         return try self.pushInsn(.{ .makeblock = .{
             .self = self_op,
             .cref = cref,
-            .block = block,
+            .ep = ep,
             .func = func,
         } });
+    }
+
+    pub fn pushEscapeEnv(self: *Scope, cur: *Insn) !*Insn {
+        return try self.pushInsn(.{ .escape_env = .{ .cur = cur } });
     }
 
     pub fn pushCheckBlock(self: *Scope, block: *Insn) !*Insn {
@@ -629,6 +634,19 @@ pub const Scope = struct {
             s = s.parent orelse return null;
         }
         return s.localIndex(name);
+    }
+
+    /// A nested scope reaching `name` at `depth` means the scope `depth` levels out
+    /// owns a captured local — mark it there so its owner keeps it env-resident.
+    pub fn markCapturedAtDepth(self: *Scope, name: []const u8, depth: u16) !void {
+        var s: *Scope = self;
+        var d: u16 = depth;
+        while (d > 0) : (d -= 1) s = s.parent orelse return;
+        try s.captured.put(s.allocator, name, {});
+    }
+
+    pub fn isCaptured(self: *Scope, name: []const u8) bool {
+        return self.captured.contains(name);
     }
 
     pub fn hasDef(self: *Scope, name: []const u8) bool {
@@ -928,6 +946,7 @@ pub const Scope = struct {
         self.loop_stack.deinit(self.allocator);
         self.rescue_saved.deinit(self.allocator);
         self.retry_stack.deinit(self.allocator);
+        self.captured.deinit(self.allocator);
 
         // Blocks and children are typically owned by a CFG at this point
         // (both moved out via toOwnedSlice in `cfg()`), leaving empty

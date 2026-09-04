@@ -1063,6 +1063,7 @@ pub const VM = struct {
             .makeblock => {
                 const x: MakeBlock = @bitCast(v.words[pc]);
                 self.sp = sp;
+                const captured_block = self.stack[fp + frame_block];
                 // Operands read out before the allocation, which can move anything
                 // the registers point at and stale `v.children`.
                 regs[x.dst] = try RBlock.init(
@@ -1071,10 +1072,39 @@ pub const VM = struct {
                     v.children[x.child],
                     regs[x.cref],
                     regs[x.self],
-                    regs[x.blk],
-                    Value.fromInt(@intCast(base)),
+                    captured_block,
+                    regs[x.ep],
                 );
                 v.reload();
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
+            .escape_env => {
+                const x: EscapeEnv = @bitCast(v.words[pc]);
+                const cur = regs[x.cur];
+                // Idempotent: an already-escaped env (a heap buffer) is returned as is,
+                // so a second lambda in the frame shares the one env.
+                if (cur.isHeapObject()) {
+                    regs[x.dst] = cur;
+                } else {
+                    // Lift the frame onto the heap, keeping its layout so the chain
+                    // walk still finds the outer env at `frame_method`. Copying the
+                    // whole frame — `frameSlots` is env + spills — rather than just the
+                    // env area saves storing an env size: closures only index env
+                    // offsets, which are in range either way; the extra spill slots
+                    // ride along dead.
+                    self.sp = sp;
+                    const len: usize = frame_header_len + @as(usize, frameSlots(self.stack[fp + frame_method]));
+                    const buf = try ArrayBuffer.init(&self.rt.heap, len);
+                    buf.cast(ArrayBuffer).len = len;
+                    v.reload();
+                    // The stack is a GC root, so its slots already reflect anything the
+                    // alloc moved. Slot-by-slot through the write barrier, since the
+                    // copied header/locals are references the collector must track.
+                    const slots = buf.cast(ArrayBuffer).slice();
+                    for (0..len) |i| self.rt.heap.writeRef(buf, &slots[i], self.stack[fp + i]);
+                    regs[x.dst] = buf;
+                }
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
@@ -1210,28 +1240,46 @@ pub const VM = struct {
             },
             .ldrep => {
                 const x: GetEp = @bitCast(v.words[pc]);
-                var env = base;
+                // Depth 0 is this running frame — always its stack base. Deeper
+                // levels hop the chain and may cross onto the heap (an escaped env
+                // `ArrayBuffer`), which is why the walk below is polymorphic.
+                var env = Value.fromInt(@intCast(base));
                 var out_levels = x.depth;
                 while (out_levels > 0) : (out_levels -= 1) {
-                    const owner = env - frame_header_len;
-                    env = @intCast(self.stack[owner + frame_method].cast(RBlock).ep.toInt());
+                    if (env.isHeapObject()) {
+                        // Escaped: the copy keeps the frame layout, so the outer env
+                        // is the `RBlock.ep` at `frame_method`, same as on the stack.
+                        env = env.cast(ArrayBuffer).slice()[frame_method].cast(RBlock).ep;
+                    } else {
+                        const owner: usize = @as(usize, @intCast(env.toInt())) - frame_header_len;
+                        env = self.stack[owner + frame_method].cast(RBlock).ep;
+                    }
                 }
-                regs[x.dst] = Value.fromInt(@intCast(env));
+                regs[x.dst] = env;
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
             .ldrlocal => {
                 const x: GetLocal = @bitCast(v.words[pc]);
-                // `ep` is an env pointer: a stack index resolved by `ldrep`.
-                const at: usize = @intCast(regs[x.ep].toInt());
-                regs[x.dst] = self.stack[at + x.offset];
+                // `ep` is the env handle `ldrep` resolved: a stack base, or an escaped
+                // frame copy whose env area starts past the mirrored header.
+                const ep = regs[x.ep];
+                regs[x.dst] = if (ep.isHeapObject())
+                    ep.cast(ArrayBuffer).slice()[frame_header_len + x.offset]
+                else
+                    self.stack[@as(usize, @intCast(ep.toInt())) + x.offset];
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
             .strlocal => {
                 const x: SetLocal = @bitCast(v.words[pc]);
-                const at: usize = @intCast(regs[x.ep].toInt());
-                self.stack[at + x.offset] = regs[x.src];
+                const ep = regs[x.ep];
+                if (ep.isHeapObject()) {
+                    const slots = ep.cast(ArrayBuffer).slice();
+                    self.rt.heap.writeRef(ep, &slots[frame_header_len + x.offset], regs[x.src]);
+                } else {
+                    self.stack[@as(usize, @intCast(ep.toInt())) + x.offset] = regs[x.src];
+                }
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
@@ -1425,8 +1473,7 @@ pub const VM = struct {
             self.regs[lir.arg(@intCast(i))] = val;
         }
 
-        self.stack[frame_at + frame_prev_fp] =
-            if (entry_fp) |prev| Value.fromInt(@intCast(prev)) else .qnil;
+        self.stack[frame_at + frame_prev_fp] = if (entry_fp) |prev| Value.fromInt(@intCast(prev)) else .qnil;
         self.stack[frame_at + frame_ret_pc] = Value.fromInt(0);
         self.stack[frame_at + frame_method] = method;
         self.stack[frame_at + frame_block] = .qnil;
@@ -1650,7 +1697,8 @@ pub const GatherRest = packed struct(u64) { op: Op, dst: u8, layout: u8, first: 
 pub const DefModule = packed struct(u64) { op: Op, cbase: u8, cref: u8, sym: u16, child: u16, _pad: u8 = 0 };
 pub const DefClass = packed struct(u64) { op: Op, cbase: u8, cref: u8, super: u8, sym: u16, child: u16 };
 pub const DefSClass = packed struct(u64) { op: Op, recv: u8, cref: u8, child: u16, _pad: u24 = 0 };
-pub const MakeBlock = packed struct(u64) { op: Op, dst: u8, self: u8, cref: u8, blk: u8, child: u16, _pad: u8 = 0 };
+pub const MakeBlock = packed struct(u64) { op: Op, dst: u8, self: u8, cref: u8, ep: u8, child: u16, _pad: u8 = 0 };
+pub const EscapeEnv = packed struct(u64) { op: Op, dst: u8, cur: u8, _pad: u40 = 0 };
 pub const InvokeBlock = packed struct(u64) { op: Op, argc: u8, _pad: u48 = 0 };
 pub const Call = packed struct(u64) { op: Op, ci: u16, _pad: u40 = 0 };
 pub const FrameOp = packed struct(u64) { op: Op, _pad0: u8 = 0, slots: u16, _pad: u32 = 0 };
@@ -1707,6 +1755,7 @@ pub const Encoded = union(Op) {
     defclass: DefClass,
     defsclass: DefSClass,
     makeblock: MakeBlock,
+    escape_env: EscapeEnv,
     checkblock: Mov,
     ldrblockself: Mov,
     invokeblock: InvokeBlock,
@@ -1777,6 +1826,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .defclass => .{ .defclass = @bitCast(word) },
         .defsclass => .{ .defsclass = @bitCast(word) },
         .makeblock => .{ .makeblock = @bitCast(word) },
+        .escape_env => .{ .escape_env = @bitCast(word) },
         .checkblock => .{ .checkblock = @bitCast(word) },
         .ldrblockself => .{ .ldrblockself = @bitCast(word) },
         .invokeblock => .{ .invokeblock = @bitCast(word) },
@@ -2080,8 +2130,13 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
             .dst = try p.reg(x.dst),
             .self = try p.reg(x.self),
             .cref = try p.reg(x.cref),
-            .blk = try p.reg(x.blk),
+            .ep = try p.reg(x.ep),
             .child = try p.childIndex(x.func),
+        }),
+        .escape_env => |x| @bitCast(EscapeEnv{
+            .op = .escape_env,
+            .dst = try p.reg(x.dst),
+            .cur = try p.reg(x.cur),
         }),
         .checkblock => |x| @bitCast(Mov{
             .op = .checkblock,
@@ -2304,7 +2359,7 @@ pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, reg
         kw_names_ref.get().cast(ArrayBuffer).push(&rt.heap, Value.fromSymbolId(try rt.intern(n)));
     }
 
-    return RISeq.init(
+    const iseq = try RISeq.init(
         &rt.heap,
         try rt.intern(func.getName()),
         words.items,
@@ -2318,6 +2373,7 @@ pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, reg
         func.arity,
         rt.cISeq,
     );
+    return iseq;
 }
 
 /// Builds an `RISeq`'s line program: one row per pc whose source position differs from
@@ -2464,12 +2520,13 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
             .dst = x.dst,
             .self = x.self,
             .cref = x.cref,
-            .blk = x.blk,
+            .ep = x.ep,
             .func = if (x.child < func.children.len)
                 func.children[x.child]
             else
                 return error.ChildIndexOutOfRange,
         } },
+        .escape_env => |x| .{ .escape_env = .{ .dst = x.dst, .cur = x.cur } },
         .checkblock => |x| .{ .checkblock = .{ .dst = x.dst, .src = x.src } },
         .ldrblockself => |x| .{ .ldrblockself = .{ .dst = x.dst, .src = x.src } },
         .invokeblock => |x| .{ .invokeblock = .{ .argc = x.argc } },
@@ -3014,14 +3071,14 @@ test "makeblock encodes a child index, three registers, and an arity" {
 
     // The second child, so a hardcoded 0 fails.
     const word = try encodeInsn(&pools, .{
-        .makeblock = .{ .dst = 2, .self = 3, .cref = 4, .blk = 5, .func = cfg.children[1] },
+        .makeblock = .{ .dst = 2, .self = 3, .cref = 4, .ep = 5, .func = cfg.children[1] },
     });
     const mb = (try decode(word)).makeblock;
     try testing.expectEqual(1, mb.child);
     try testing.expectEqual(2, mb.dst);
     try testing.expectEqual(3, mb.self);
     try testing.expectEqual(4, mb.cref);
-    try testing.expectEqual(5, mb.blk);
+    try testing.expectEqual(5, mb.ep);
 }
 
 test "call round-trips its has_block bit" {
@@ -6575,6 +6632,65 @@ test "lambda enforces its arity" {
     defer vm.deinit(mem);
 
     try testing.expectError(error.RubyException, vm.evalString(mem, "f = ->(x, y) { x + y }; f.call(1)"));
+}
+
+test "a lambda and its enclosing scope share captured locals" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // The lambda's writes to `counter` are visible to the outer scope and vice
+    // versa — one shared cell, not a snapshot. This is the sharing the escape copy
+    // would break without env-residence + the `%ep` redirect.
+    try testing.expectEqual(Value.fromInt(2), try vm.evalString(mem,
+        \\ counter = 0
+        \\ inc = ->{ counter += 1 }
+        \\ inc.call
+        \\ inc.call
+        \\ counter
+    ));
+
+    // Two lambdas over one local see each other's writes.
+    try testing.expectEqual(Value.fromInt(2), try vm.evalString(mem,
+        \\ c = 0
+        \\ inc = ->{ c += 1 }
+        \\ get = ->{ c }
+        \\ inc.call
+        \\ inc.call
+        \\ get.call
+    ));
+
+    // A reassignment after capture is seen by the lambda.
+    try testing.expectEqual(Value.fromInt(100), try vm.evalString(mem,
+        \\ n = 41
+        \\ f = ->{ n }
+        \\ n = 100
+        \\ f.call
+    ));
+}
+
+test "a lambda outlives the frame it closed over" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // `make` returns after building the lambda, so its stack env is gone by the time
+    // `f.call` runs — the captured `n` must have escaped to the heap. Allocating in
+    // between would clobber the old stack slots if it hadn't.
+    try testing.expectEqual(Value.fromInt(42), try vm.evalString(mem,
+        \\ def make; n = 41; ->{ n + 1 }; end
+        \\ f = make
+        \\ 50.times { |i| [i, i] }
+        \\ f.call
+    ));
+
+    // The escaped env is still writable and re-callable.
+    try testing.expectEqual(Value.fromInt(111), try vm.evalString(mem,
+        \\ def adder(n); ->(x){ x + n }; end
+        \\ a = adder(100)
+        \\ a.call(5)
+        \\ a.call(11)
+    ));
 }
 
 test "lambda gathers a rest parameter from the re-entrant argument count" {

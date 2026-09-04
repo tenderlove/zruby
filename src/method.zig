@@ -310,7 +310,6 @@ pub const RBlock = struct {
     iseq: Value,
     cref: Value,
     self: Value,
-    /// The block of the frame this block was created in, or qnil.
     block: Value,
     ep: Value,
 

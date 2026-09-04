@@ -127,7 +127,8 @@ pub const LirInsn = union(enum) {
     defclass: struct { cbase: Reg, cref: Reg, super: Reg, name: []const u8, func: *Function },
     defsclass: struct { recv: Reg, cref: Reg, func: *Function },
 
-    makeblock: struct { dst: Reg, self: Reg, cref: Reg, blk: Reg, func: *Function },
+    makeblock: struct { dst: Reg, self: Reg, cref: Reg, ep: Reg, func: *Function },
+    escape_env: struct { dst: Reg, cur: Reg },
     checkblock: BlockOp,
     ldrblockself: BlockOp,
     invokeblock: struct { argc: u8 },
@@ -483,7 +484,11 @@ const Op = struct {
                 const h = node.data.makeblock;
                 op.addRead(l.self, h.self);
                 op.addRead(l.cref, h.cref);
-                op.addRead(l.blk, h.block);
+                op.addRead(l.ep, h.ep);
+                op.setWrite(l.dst, node);
+            },
+            .escape_env => |l| {
+                op.addRead(l.cur, node.data.escape_env.cur);
                 op.setWrite(l.dst, node);
             },
             // These re-enter the interpreter and so clobber everything, which the
@@ -862,8 +867,12 @@ const LirAssembler = struct {
                 .dst = site.write(insn),
                 .self = try site.read(x.self),
                 .cref = try site.read(x.cref),
-                .blk = try site.read(x.block),
+                .ep = try site.read(x.ep),
                 .func = x.func,
+            } }),
+            .escape_env => |x| try self.append(mem, insn, .{ .escape_env = .{
+                .dst = site.write(insn),
+                .cur = try site.read(x.cur),
             } }),
             .checkblock => |x| try self.append(mem, insn, .{ .checkblock = .{
                 .dst = site.write(insn),
@@ -2484,7 +2493,12 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try w.print(", ", .{});
             try writeReg(x.cref, w);
             try w.print(", ", .{});
-            try writeReg(x.blk, w);
+            try writeReg(x.ep, w);
+        },
+        .escape_env => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", ", .{});
+            try writeReg(x.cur, w);
         },
         .checkblock, .ldrblockself => |x| {
             try writeReg(x.dst, w);

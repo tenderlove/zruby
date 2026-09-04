@@ -44,6 +44,7 @@ pub const InstructionName = enum {
     define_class,
     define_sclass,
     makeblock,
+    escape_env,
     checkblock,
     blockself,
     invokeblock,
@@ -219,8 +220,12 @@ pub const Instruction = union(InstructionName) {
     makeblock: struct {
         self: *Insn,
         cref: *Insn,
-        block: *Insn,
+        ep: *Insn, // The env this block captures
         func: *Function,
+    },
+
+    escape_env: struct {
+        cur: *Insn,
     },
 
     checkblock: struct {
@@ -568,6 +573,8 @@ pub const Instruction = union(InstructionName) {
             // reads only incoming argument registers (not the heap) and allocates the
             // rest Array.
             .dup, .makeblock, .new_hash, .new_array, .newrange, .gather_rest, .concatstring, .anytostring => Effect.writeOnly(.Allocator),
+
+            .escape_env => Effect.readWrite(.Locals, effect.AbstractHeap.Allocator),
 
             // Allocates, and raises `RegexpError` on a pattern Onigmo rejects.
             // Allocates the substring, and reads the `$~` global.
