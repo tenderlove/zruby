@@ -6638,6 +6638,15 @@ test "two flip-flops in one scope keep independent state" {
     try testing.expectEqual(Value.fromInt(24), result);
 }
 
+test "local variable ||=" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const result = try vm.evalString(mem, "def foo(x); x ||= 123; end; foo(nil)");
+    try testing.expectEqual(Value.fromInt(123), result);
+}
+
 test "multiple assignment coerces non-arrays via FrozenCore#__coerce_to_ary" {
     const mem = testing.allocator;
 
