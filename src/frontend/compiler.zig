@@ -1008,8 +1008,8 @@ pub const Compiler = struct {
 
         const scope = try Scope.init(cc.allocator, cc.scope_ids, scope_name, parent, names);
         errdefer scope.deinit();
-        scope.is_block = c.PM_NODE_TYPE(ast_node) == c.PM_BLOCK_NODE or
-            c.PM_NODE_TYPE(ast_node) == c.PM_LAMBDA_NODE;
+        scope.is_lambda = c.PM_NODE_TYPE(ast_node) == c.PM_LAMBDA_NODE;
+        scope.is_block = c.PM_NODE_TYPE(ast_node) == c.PM_BLOCK_NODE or scope.is_lambda;
         try scope.sealBlock(scope.currentBlock());
         cc.scope_ids += 1;
 
@@ -2074,12 +2074,13 @@ pub const Compiler = struct {
         // has to run. Rejected until returns go through the pads on the way.
         if (scope.ensure_depth > 0) return error.NotImplementedError;
 
-        // Inside a block, `return` belongs to the method that created it, however many
-        // blocks out that is. `leave` carries the count and walks there at run time.
+        // Inside a block, `return` belongs to the method (or lambda) that created it,
+        // however many blocks out that is — a lambda returns from itself, so the walk
+        // stops there. `leave` carries the count and walks there at run time.
         const depth = blk: {
             var levels: u16 = 0;
             var s: *Scope = scope;
-            while (s.is_block) : (levels += 1) s = s.parent orelse
+            while (s.is_block and !s.is_lambda) : (levels += 1) s = s.parent orelse
                 // A block with no enclosing scope: nothing to return from.
                 return error.NotImplementedError;
             break :blk levels;

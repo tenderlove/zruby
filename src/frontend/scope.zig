@@ -63,6 +63,7 @@ pub const Scope = struct {
     required_names: []const []const u8 = &.{},
     kw_names: []const []const u8 = &.{},
     is_block: bool = false,
+    is_lambda: bool = false,
 
     /// Blocks and "rescue" force env to exist. We have to read / write locals
     /// in memory for those cases.

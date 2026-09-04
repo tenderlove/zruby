@@ -6634,6 +6634,24 @@ test "lambda enforces its arity" {
     try testing.expectError(error.RubyException, vm.evalString(mem, "f = ->(x, y) { x + y }; f.call(1)"));
 }
 
+test "return in a lambda returns from the lambda, not the enclosing method" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // `return` leaves the lambda with the value; the caller keeps going.
+    try testing.expectEqual(Value.fromInt(42), try vm.evalString(mem, "d = ->(x){ return x * 2 }; d.call(21)"));
+
+    // Crucially, it does NOT unwind the enclosing method — `m` still returns 2.
+    try testing.expectEqual(Value.fromInt(2), try vm.evalString(mem, "def m; f = ->{ return 1 }; f.call; 2; end; m"));
+
+    // A block nested in a lambda returns from the lambda (one level out), not the method.
+    try testing.expectEqual(Value.fromInt(7), try vm.evalString(mem,
+        \\ def m; f = ->{ [1].each { return 7 }; 88 }; f.call; end
+        \\ m
+    ));
+}
+
 test "a lambda and its enclosing scope share captured locals" {
     const mem = testing.allocator;
     const vm = try VM.init(mem);
