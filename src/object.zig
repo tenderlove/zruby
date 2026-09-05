@@ -467,6 +467,7 @@ pub fn forEachReference(
             const exc = v.cast(RException);
             if (exc.message.isHeapObject()) visit(ctx, &exc.message);
             if (exc.path.isHeapObject()) visit(ctx, &exc.path);
+            if (exc.backtrace.isHeapObject()) visit(ctx, &exc.backtrace);
         },
         .class, .module, .iclass => {
             const cls = v.cast(RClass);

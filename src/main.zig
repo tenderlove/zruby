@@ -16,6 +16,8 @@ const RString = @import("string.zig").RString;
 const RClass = @import("class.zig").RClass;
 const object = @import("object.zig");
 const RException = @import("exception.zig").RException;
+const RISeq = @import("iseq.zig").RISeq;
+const ArrayBuffer = @import("array.zig").ArrayBuffer;
 const Value = @import("value.zig").Value;
 const Runtime = @import("runtime.zig").Runtime;
 const version = @import("version.zig");
@@ -331,10 +333,41 @@ fn showUncaught(w: *std.Io.Writer, rt: *const Runtime, path: []const u8) !void {
     }
     const name = exc.header().class.cast(RClass).class2name();
     const msg = exc.cast(RException).message;
-    if (msg.isHeapObject()) {
-        return w.print("{s}: {s} ({s})\n", .{ path, msg.cast(RString).slice(), name });
+    // CRuby form: the top frame prefixes the message line, the rest follow as
+    // `from` lines. With no captured frames, fall back to the script path.
+    const bt = exc.cast(RException).backtrace;
+    const frames: []Value = if (bt.isHeapObject()) bt.cast(ArrayBuffer).slice() else &.{};
+
+    if (frames.len >= 2) {
+        try writeFrame(w, rt, frames[0], frames[1]);
+        try w.print(": ", .{});
+    } else {
+        try w.print("{s}: ", .{path});
     }
-    return w.print("{s}: {s} ({s})\n", .{ path, name, name });
+    if (msg.isHeapObject()) {
+        try w.print("{s} ({s})\n", .{ msg.cast(RString).slice(), name });
+    } else {
+        try w.print("{s} ({s})\n", .{ name, name });
+    }
+
+    var i: usize = 2;
+    while (i + 1 < frames.len) : (i += 2) {
+        try w.print("\tfrom ", .{});
+        try writeFrame(w, rt, frames[i], frames[i + 1]);
+        try w.print("\n", .{});
+    }
+}
+
+/// One backtrace frame, CRuby-style: `file:line:in 'name'`. `iseq_v`/`pc_v` are a
+/// pair from the exception's captured snapshot.
+fn writeFrame(w: *std.Io.Writer, rt: *const Runtime, iseq_v: Value, pc_v: Value) !void {
+    const iseq = iseq_v.cast(RISeq);
+    const mname = rt.symbols.nameOf(iseq.name);
+    if (iseq.positionAt(@intCast(pc_v.toInt()))) |pos| {
+        try w.print("{s}:{d}:in '{s}'", .{ rt.symbols.nameOf(pos.path), pos.line, mname });
+    } else {
+        try w.print("?:in '{s}'", .{mname});
+    }
 }
 
 /// One sentence per way `VM.eval` can give up, so hitting a limit of the VM reads as a

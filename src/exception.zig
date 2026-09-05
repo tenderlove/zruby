@@ -13,6 +13,8 @@ pub const RException = struct {
     /// A `String`, or `nil` when raised without one.
     message: Value,
     path: Value = Value.qnil,
+    /// `ArrayBuffer` of interleaved /// `[iseq, pc, iseq, pc]`, or `nil`
+    backtrace: Value = Value.qnil,
 
     pub fn init(mem: *Heap, class: Value, message: Value) !Value {
         const scope = mem.scope();

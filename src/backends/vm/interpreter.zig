@@ -275,6 +275,7 @@ pub const VM = struct {
     /// this `eval` claims, is passed on to the caller.
     inline fn intoHandler(self: *VM, err: Error, at: Cursor, entry_sp: usize) Error!void {
         if (err != error.RubyException) return err;
+        self.captureBacktrace(at.fp.*, at.pc.*) catch {};
         const landing = self.unwind(at.fp.*, at.pc.*, entry_sp) orelse return error.RubyException;
         at.fp.* = landing.fp;
         at.pc.* = landing.pc;
@@ -287,6 +288,51 @@ pub const VM = struct {
         self.fp = landing.fp;
         at.v.method = &self.stack[landing.fp + frame_method];
         at.v.reload();
+    }
+
+    fn captureBacktrace(self: *VM, fp0: usize, pc0: usize) !void {
+        if (!self.rt.isExceptionInstance(self.rt.errinfo)) return;
+        if (!self.rt.errinfo.cast(RException).backtrace.isNil()) return;
+
+        // Count frames
+        var count: usize = 0;
+        var f = fp0;
+        while (true) {
+            count += 1;
+            const prev = self.stack[f + frame_prev_fp];
+            if (!prev.isFixnum()) break;
+            // Same stop as the fill loop below: a native/entry boundary (`ret_pc` 0)
+            // ends the trace, so the two walks agree on the frame count.
+            if (self.stack[f + frame_ret_pc].toInt() == 0) break;
+            f = @intCast(prev.toInt());
+        }
+
+        // We're recording iseq + pc, so 2x frame count
+        const buf = try ArrayBuffer.init(&self.rt.heap, 2 * count);
+        buf.cast(ArrayBuffer).len = 2 * count;
+        const slots = buf.cast(ArrayBuffer).slice();
+
+        // Then fill in the backtrace
+        var i: usize = 0;
+        f = fp0;
+        var pc = pc0;
+        while (true) {
+            const iseq = method_mod.codeIseq(self.stack[f + frame_method]);
+            self.rt.heap.writeRef(buf, &slots[i], iseq);
+            self.rt.heap.writeRef(buf, &slots[i + 1], Value.fromInt(@intCast(pc)));
+            i += 2;
+            const prev = self.stack[f + frame_prev_fp];
+            if (!prev.isFixnum()) break;
+            const ret: usize = @intCast(self.stack[f + frame_ret_pc].toInt());
+            if (ret == 0) break;
+            pc = ret - 1;
+            f = @intCast(prev.toInt());
+        }
+
+        // The alloc above may have moved the exception; re-read it, and store through
+        // the barrier since it is not a fresh cell.
+        const exc = self.rt.errinfo;
+        self.rt.heap.writeRef(exc, &exc.cast(RException).backtrace, buf);
     }
 
     /// `SystemStackError`
