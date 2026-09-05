@@ -150,6 +150,11 @@ pub const VM = struct {
     pending_rest: Value = Value.absent,
 
     pub fn init(mem: std.mem.Allocator) !*VM {
+        if (!@import("builtin").is_test) @compileError("use initWithEnviron outside tests");
+        return initWithEnviron(mem, std.testing.environ);
+    }
+
+    pub fn initWithEnviron(mem: std.mem.Allocator, environ: std.process.Environ) !*VM {
         const vm = try mem.create(VM);
         errdefer mem.destroy(vm);
 
@@ -173,7 +178,7 @@ pub const VM = struct {
         // `sp` is 0, so the stack walk is empty regardless.
         @memset(std.mem.sliceAsBytes(&vm.regs), Value.undef_fill_byte);
         rt.gc.register(vm);
-        try rt.bootstrap();
+        try rt.bootstrap(environ);
 
         // Lets `dispatch` re-enter this VM, so native code can call `.iseq` methods.
         rt.vm = vm;
@@ -2699,13 +2704,13 @@ fn callInfoAt(iseq: *RISeq, i: u16) !CallInfo {
 /// encoding one needs a runtime — where this used to need only an allocator. `zruby
 /// compile` has no VM, so one is stood up here and torn down on the way out; that keeps
 /// the cost inside the one caller that pays it rather than in `main`.
-pub fn dump(mem: std.mem.Allocator, func: *Function, w: *std.Io.Writer) !void {
+pub fn dump(mem: std.mem.Allocator, environ: std.process.Environ, func: *Function, w: *std.Io.Writer) !void {
     const rt = try Runtime.init(mem, Gc.init(mem));
     defer rt.deinit();
     // Registered as the root source before bootstrap allocates anything, exactly as
     // `VM.init` does it.
     rt.gc.register(rt);
-    try rt.bootstrap();
+    try rt.bootstrap(environ);
 
     // No handle here: `dumpISeq` takes the sequence by value and roots it itself, and
     // nothing allocates between `encode` returning and that happening.
@@ -2715,11 +2720,11 @@ pub fn dump(mem: std.mem.Allocator, func: *Function, w: *std.Io.Writer) !void {
 /// `dump` plus each instruction's source position, read back out of the encoded
 /// sequence rather than out of the compile — so what it prints is exactly what a
 /// backtrace would have to work with.
-pub fn dumpOrigins(mem: std.mem.Allocator, func: *Function, w: *std.Io.Writer) !void {
+pub fn dumpOrigins(mem: std.mem.Allocator, environ: std.process.Environ, func: *Function, w: *std.Io.Writer) !void {
     const rt = try Runtime.init(mem, Gc.init(mem));
     defer rt.deinit();
     rt.gc.register(rt);
-    try rt.bootstrap();
+    try rt.bootstrap(environ);
     try dumpISeq(mem, rt, try encode(mem, rt, func), func, true, w);
 }
 

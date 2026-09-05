@@ -83,14 +83,14 @@ pub fn main(init: std.process.Init) !void {
 
     const command = res.positionals[0] orelse return error.MissingCommand;
     switch (command) {
-        .run => try runMain(init.io, init.gpa, &iter),
-        .compile => try runCompile(init.io, init.gpa, &iter),
+        .run => try runMain(init.io, init.gpa, init.minimal.environ, &iter),
+        .compile => try runCompile(init.io, init.gpa, init.minimal.environ, &iter),
     }
 }
 
 const CfgFormat = enum { iongraph, ascii };
 
-fn runCompile(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterator) !void {
+fn runCompile(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, iter: *std.process.Args.Iterator) !void {
     const params = comptime clap.parseParamsComptime(
         \\-h, --help        Display this help and exit.
         \\--hir             Show the high-level IR (HIR).
@@ -177,7 +177,7 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterat
     if (res.args.@"live-ranges" != 0) try emit(io, live_ranges_printer.print, .{ cfg, gpa });
     if (res.args.regalloc) |num_regs| try emit(io, allocation_printer.print, .{ cfg, gpa, num_regs });
     if (res.args.lir != 0) {
-        if (origins) try emit(io, vm_interp.dumpOrigins, .{ gpa, cfg }) else try emit(io, vm_interp.dump, .{ gpa, cfg });
+        if (origins) try emit(io, vm_interp.dumpOrigins, .{ gpa, environ, cfg }) else try emit(io, vm_interp.dump, .{ gpa, environ, cfg });
     }
     if (res.args.cfg) |format| switch (format) {
         .iongraph => try emit(io, IonGraph.print, .{ cfg, gpa }),
@@ -210,7 +210,7 @@ fn printVersion(io: std.Io) !void {
     try w.flush();
 }
 
-fn runMain(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterator) !void {
+fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, iter: *std.process.Args.Iterator) !void {
     const params = comptime clap.parseParamsComptime(
         \\-h, --help       Display this help and exit.
         \\-v, --verbose    Print the version banner and run with $VERBOSE set to true.
@@ -255,7 +255,7 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterator)
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
 
-    const vm = try VM.init(gpa);
+    const vm = try VM.initWithEnviron(gpa, environ);
     defer vm.deinit(gpa);
 
     // In the order given, before the program can read `$LOAD_PATH` or require anything.

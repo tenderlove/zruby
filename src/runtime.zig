@@ -11,6 +11,7 @@ const RCRef = @import("method.zig").RCRef;
 const RBlock = @import("method.zig").RBlock;
 const RISeq = @import("iseq.zig").RISeq;
 const object = @import("object.zig");
+const env = @import("env.zig");
 const Gc = @import("gc.zig").Gc;
 const Heap = @import("heap.zig").Heap;
 const symbol = @import("symbol.zig");
@@ -115,6 +116,10 @@ pub const Runtime = struct {
     current_thread: Value = Value.absent,
     main_thread: Value = Value.absent,
 
+    /// A copy of the environment captured at boot and exposed through `ENV`.
+    environ_map: std.process.Environ.Map = undefined,
+    environ_initialized: bool = false,
+
     cArray: Value = Value.absent,
     cBasicObject: Value = Value.absent,
     cClass: Value = Value.absent,
@@ -216,7 +221,14 @@ pub const Runtime = struct {
     }
 
     /// Define enough of the class graph to start using the main API.
-    pub fn bootstrap(self: *Runtime) !void {
+    pub fn bootstrap(self: *Runtime, environ: std.process.Environ) !void {
+        self.environ_map = try environ.createMap(self.mem);
+        self.environ_initialized = true;
+        errdefer {
+            self.environ_map.deinit();
+            self.environ_initialized = false;
+        }
+
         // Onigmo's encoding registry is process-wide, so this is a no-op after
         // the first `Runtime`. See `regexp.init`.
         regexp.init();
@@ -316,6 +328,7 @@ pub const Runtime = struct {
         try RRegexp.initialize(self);
         try RMatchData.initialize(self);
         try RThread.initialize(self);
+        try env.initialize(self);
 
         self.mRubyVM = try self.defineModule("RubyVM");
         self.cFrozenCore = try self.defineClassUnder(self.mRubyVM, "FrozenCore", self.cBasicObject);
@@ -1467,6 +1480,7 @@ pub const Runtime = struct {
     /// the heap and collector.
     fn deinitRoots(self: *Runtime) void {
         self.gc.unregister();
+        if (self.environ_initialized) self.environ_map.deinit();
         self.symbols.deinit(self.mem);
         self.shapes.deinit(self.mem);
     }
@@ -1504,7 +1518,7 @@ pub fn expectRaised(rt: *Runtime, class: *const Value, message: []const u8, resu
 pub fn bootedRuntime(mem: std.mem.Allocator) !*Runtime {
     const rt = try Runtime.init(mem, Gc.init(mem));
     rt.gc.register(rt);
-    try rt.bootstrap();
+    try rt.bootstrap(testing.environ);
     return rt;
 }
 
