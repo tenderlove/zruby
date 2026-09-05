@@ -823,8 +823,13 @@ pub const Runtime = struct {
     }
 
     fn defineMethodRaw(self: *Runtime, class: Value, name: []const u8, func: NativeFn, arity: i32) !void {
+        const scope = self.heap.scope();
+        defer scope.release();
+        // Interning may allocate. Keep the receiver current before it does: callers
+        // commonly obtain `class` from an allocation such as `singletonClassOf`.
+        const cls = scope.holdRef(class);
         const id = try self.intern(name);
-        try self.defineEntry(class, id, .{ .native = .{ .func = @intFromPtr(func), .arity = arity } }, .public);
+        try self.defineEntry(cls.get(), id, .{ .native = .{ .func = @intFromPtr(func), .arity = arity } }, .public);
     }
 
     /// Register a frame-special method (`RMethodDef.initFrameSpecial`) on `class`.

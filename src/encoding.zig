@@ -249,7 +249,11 @@ pub const REncoding = struct {
         rt.encodings = objs.get();
         for (0..count) |i| {
             const cell: *anyopaque = @ptrCast(@constCast(&index_cells[i]));
-            try objs.get().cast(RArray).push(&rt.heap, try RData.init(&rt.heap, rt.cEncoding, &encoding_data_type, cell));
+            // `RData.init` allocates. Root its result before forming the array
+            // receiver: a compacting collection moves `objs`, invalidating any
+            // `RArray` pointer obtained before that allocation.
+            const encoding = scope.holdRef(try RData.init(&rt.heap, rt.cEncoding, &encoding_data_type, cell));
+            try objs.get().cast(RArray).push(&rt.heap, encoding.get());
         }
         rt.encodings = objs.get();
 
@@ -257,11 +261,11 @@ pub const REncoding = struct {
             _ = try rt.constSet(rt.cEncoding, try rt.intern(c.name), of(rt, c.index));
         }
 
-        const meta = try rt.singletonClassOf(rt.cEncoding);
-        try rt.defineMethod(meta, "find", find);
-        try rt.defineMethod(meta, "list", list);
-        try rt.defineMethod(meta, "name_list", nameList);
-        try rt.defineMethod(meta, "aliases", aliasHash);
+        const meta = scope.holdRef(try rt.singletonClassOf(rt.cEncoding));
+        try rt.defineMethod(meta.get(), "find", find);
+        try rt.defineMethod(meta.get(), "list", list);
+        try rt.defineMethod(meta.get(), "name_list", nameList);
+        try rt.defineMethod(meta.get(), "aliases", aliasHash);
 
         try rt.defineMethod(rt.cEncoding, "name", encName);
         try rt.defineMethod(rt.cEncoding, "to_s", encName);
