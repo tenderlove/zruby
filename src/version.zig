@@ -25,9 +25,13 @@ const os_name = switch (builtin.os.tag) {
     else => @tagName(builtin.os.tag),
 };
 
+/// The Zig toolchain this binary was built with.
+pub const zig_version = builtin.zig_version_string;
+
 /// The full one-line banner, matching CRuby's `ruby -v` / `RUBY_DESCRIPTION`
-/// shape: `<engine> <version> (<date> <branch> <rev>) [<platform>]`.
+/// shape: `<engine> <version> (<date> <branch> <rev>) [<platform>]`, with the
+/// building Zig version appended (ZRuby-specific, no CRuby counterpart).
 pub const description = std.fmt.comptimePrint(
-    "{s} {s} ({s} {s} {s}) [{s}]",
-    .{ engine, version, build_options.git_date, build_options.git_branch, revision, platform },
+    "{s} {s} ({s} {s} {s}) [{s}] +zig {s}",
+    .{ engine, version, build_options.git_date, build_options.git_branch, revision, platform, zig_version },
 );
