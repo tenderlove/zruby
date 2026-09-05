@@ -53,6 +53,16 @@ pub fn write(fd: i32, bytes: []const u8) !void {
     }
 }
 
+pub fn read(fd: i32, buf: []u8) !usize {
+    const n = std.c.read(fd, buf.ptr, buf.len);
+    if (n < 0) return error.ReadFailed;
+    return @intCast(n);
+}
+
+pub fn open(path_z: [*:0]const u8, oflag: std.c.O, mode: c_uint) i32 {
+    return std.c.open(path_z, oflag, mode);
+}
+
 pub fn builtinIoWrite(rt: *Runtime, args: []const Value) Error!Value {
     const rio = try castIO(rt, args[0]);
     if (!args[1].isString()) {
@@ -78,10 +88,9 @@ pub fn builtinIoRead(rt: *Runtime, args: []const Value) Error!Value {
             cap *= 2;
             buf = try rt.mem.realloc(buf, cap);
         }
-        const n = std.c.read(rio.fd, buf.ptr + len, cap - len);
-        if (n < 0) return rt.raiseWith(rt.eIOError, "IO read failed");
+        const n = read(rio.fd, buf[len..cap]) catch return rt.raiseWith(rt.eIOError, "IO read failed");
         if (n == 0) break;
-        len += @intCast(n);
+        len += n;
     }
     return try rt.newString(buf[0..len]);
 }
@@ -110,7 +119,7 @@ pub fn builtinFileOpen(rt: *Runtime, args: []const Value) Error!Value {
 
     var attempt: u8 = 0;
     while (true) {
-        const fd = std.c.open(@ptrCast(&pathbuf), oflag, @as(c_uint, 0o644));
+        const fd = open(@ptrCast(&pathbuf), oflag, @as(c_uint, 0o644));
         if (fd >= 0) return RIO.init(&rt.heap, rt.cFile, fd, true);
 
         const e = std.c.errno(fd);
