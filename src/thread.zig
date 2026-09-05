@@ -34,11 +34,11 @@ pub const RThread = struct {
             .header = .{
                 .bits = .{
                     .layout = .thread,
-                    .shape = .{ .id = .root, .layout = .spilled, .capacity = 0 },
+                    .shape = .{ .id = .root, .layout = .embedded, .capacity = 1 },
                 },
                 .class = cls.get(),
             },
-            .fields = Value.absent,
+            .fields = Value.qundef,
         };
         return Value.fromHeapPtr(thread);
     }

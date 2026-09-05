@@ -10,6 +10,9 @@ const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const Error = runtime.Error;
 
+const interp = @import("backends/vm/interpreter.zig");
+const VM = interp.VM;
+
 // For the switches below only, and deliberately not re-exported: callers reach each
 // type through its own file, the way `hash.RHash` already does.
 const RString = @import("string.zig").RString;
@@ -270,6 +273,29 @@ pub const RObject = struct {
         return if (rt.findMethod(recv, id) != null) Value.qtrue else Value.qfalse;
     }
 
+    pub fn objInstanceVariableSet(rt: *Runtime, recv: Value, name: Value, value: Value) Error!Value {
+        const id = if (name.isSymbol())
+            name.toSymbolId()
+        else if (name.isString())
+            try rt.intern(name.cast(RString).slice())
+        else
+            return rt.raisef(rt.eTypeError, "{s} is not a symbol nor a string", .{rt.nameOfClassOf(name)});
+
+        try rt.ivarSet(recv, id, value);
+        return value;
+    }
+
+    pub fn objInstanceVariableGet(rt: *Runtime, recv: Value, name: Value) Error!Value {
+        const id = if (name.isSymbol())
+            name.toSymbolId()
+        else if (name.isString())
+            try rt.intern(name.cast(RString).slice())
+        else
+            return rt.raisef(rt.eTypeError, "{s} is not a symbol nor a string", .{rt.nameOfClassOf(name)});
+
+        return rt.ivarGet(recv, id);
+    }
+
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineMethod(rt.mKernel, "class", objClass);
         try rt.defineMethod(rt.mKernel, "hash", objHash);
@@ -279,6 +305,8 @@ pub const RObject = struct {
         try rt.defineMethod(rt.mKernel, "frozen?", objFrozenP);
         try rt.defineMethod(rt.mKernel, "freeze", objFreeze);
         try rt.defineMethod(rt.mKernel, "respond_to?", objRespondTo);
+        try rt.defineMethod(rt.mKernel, "instance_variable_set", objInstanceVariableSet);
+        try rt.defineMethod(rt.mKernel, "instance_variable_get", objInstanceVariableGet);
         try rt.defineFrameSpecialMethod(rt.mKernel, "block_given?", .block_given, 0);
         try rt.defineMethod(rt.cBasicObject, "initialize", objInitialize);
         try rt.defineMethod(rt.cBasicObject, "==", objEqual);
@@ -933,4 +961,13 @@ test "a string's only reference is its class" {
         }
     }.f);
     try testing.expectEqual(1, count);
+}
+
+test "we can set and get instance variables" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const result = try vm.evalString(mem, "o = Object.new; o.instance_variable_set(:@foo, 123); o.instance_variable_get(:@foo)");
+    try testing.expectEqual(Value.fromInt(123), result);
 }
