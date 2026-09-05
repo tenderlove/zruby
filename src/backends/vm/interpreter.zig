@@ -1190,14 +1190,19 @@ pub const VM = struct {
                 // invocation, so this is a block.
                 const b = regs[lir.blk_transfer].cast(RBlock);
 
-                const arity = b.arity().dispatchArity();
+                const bar = b.arity();
 
-                // Strict for now
-                if (@as(usize, @intCast(arity)) != x.argc - 1) {
-                    const err = self.rt.raiseArity(x.argc - 1, arity);
+                const given: usize = x.argc - 1;
+                if (bar.has_rest) {
+                    const err = self.rt.raiseWith(self.rt.eNotImplementedError, "yield to a block with a rest parameter is not implemented");
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.opAt(pc);
                 }
+
+                // Nil fill missing params
+                const fill_to = @min(bar.required, lir.max_args - 1);
+                var missing = given;
+                while (missing < fill_to) : (missing += 1) regs[lir.arg(@intCast(missing + 1))] = .qnil;
 
                 // Entered like an iseq call. The frame's method slot carries the
                 // RBlock itself (Views and ldrcref read through `codeIseq`/
