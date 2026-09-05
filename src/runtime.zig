@@ -24,6 +24,7 @@ const RSet = hash.RSet;
 const RNumeric = @import("numeric.zig").RNumeric;
 const Sprintf = @import("sprintf.zig");
 const IO = @import("io.zig");
+const RThread = @import("thread.zig").RThread;
 const REncoding = @import("encoding.zig").REncoding;
 const encoding = @import("encoding.zig");
 const regexp = @import("regexp.zig");
@@ -111,45 +112,38 @@ pub const Runtime = struct {
     /// it reserves address space and can fail.
     shapes: ShapeTree,
 
-    // `absent`, not `undefined`. These are roots (see `forEachRoot`), and
-    // `bootstrap` allocates — so a collection can walk them while the ones below
-    // the current line are still unassigned. `undefined` there is stack garbage
-    // that `isHeapObject` will sometimes accept, and the mark phase then traces a
-    // bogus pointer and trips the layout switch. `absent` is the sentinel that
-    // exists for exactly this ("not yet written", and never a heap object), which
-    // is also why `ObjectHeader.class` defaults to it.
-    //
-    // The same reasoning covers `classBoot` passing `self.cClass` as the class of
-    // the first few cells: absent until the knot is tied at the top of
-    // `bootstrap`, and skipped by the tracer until then.
-    cBasicObject: Value = Value.absent,
-    cObject: Value = Value.absent,
-    cClass: Value = Value.absent,
-    cModule: Value = Value.absent,
-    cRefinement: Value = Value.absent,
-    cString: Value = Value.absent,
+    current_thread: Value = Value.absent,
+    main_thread: Value = Value.absent,
+
     cArray: Value = Value.absent,
-    cRange: Value = Value.absent,
-    cHash: Value = Value.absent,
-    cSet: Value = Value.absent,
-    cNumeric: Value = Value.absent,
-    cInteger: Value = Value.absent,
-    cFloat: Value = Value.absent,
-    cIO: Value = Value.absent,
-    cFile: Value = Value.absent,
-    cNilClass: Value = Value.absent,
-    cTrueClass: Value = Value.absent,
-    cFalseClass: Value = Value.absent,
-    cSymbol: Value = Value.absent,
-    cMethod: Value = Value.absent,
-    cProc: Value = Value.absent,
+    cBasicObject: Value = Value.absent,
+    cClass: Value = Value.absent,
     cEncoding: Value = Value.absent,
-    cRegexp: Value = Value.absent,
+    cFalseClass: Value = Value.absent,
+    cFile: Value = Value.absent,
+    cFloat: Value = Value.absent,
+    cFrozenCore: Value = Value.absent,
+    cHash: Value = Value.absent,
+    cInteger: Value = Value.absent,
+    cIO: Value = Value.absent,
+    cISeq: Value = Value.absent,
     cMatchData: Value = Value.absent,
+    cMethod: Value = Value.absent,
+    cModule: Value = Value.absent,
+    cNilClass: Value = Value.absent,
+    cNumeric: Value = Value.absent,
+    cObject: Value = Value.absent,
+    cProc: Value = Value.absent,
+    cRange: Value = Value.absent,
+    cRefinement: Value = Value.absent,
+    cRegexp: Value = Value.absent,
+    cSet: Value = Value.absent,
+    cString: Value = Value.absent,
+    cSymbol: Value = Value.absent,
+    cThread: Value = Value.absent,
+    cTrueClass: Value = Value.absent,
     mKernel: Value = Value.absent,
     mRubyVM: Value = Value.absent,
-    cISeq: Value = Value.absent,
-    cFrozenCore: Value = Value.absent,
     frozen_core: Value = Value.absent,
 
     /// The 103 immortal `Encoding` objects, indexed by `encoding.Index`. A
@@ -267,6 +261,8 @@ pub const Runtime = struct {
         self.cFalseClass = try self.defineClassUnder(self.cObject, "FalseClass", self.cObject);
         self.cSymbol = try self.defineClass("Symbol", self.cObject);
         self.cIO = try self.defineClass("IO", self.cObject);
+        self.cThread = try self.defineClass("Thread", self.cObject);
+
         // File is IO with a class of its own — same `.io` layout, but its instances
         // own their descriptor (`autoclose`). The Ruby side (builtin/file.rb) reopens
         // this to hang `File.open`/`File.read` on it.
@@ -319,6 +315,7 @@ pub const Runtime = struct {
         try REncoding.initialize(self);
         try RRegexp.initialize(self);
         try RMatchData.initialize(self);
+        try RThread.initialize(self);
 
         self.mRubyVM = try self.defineModule("RubyVM");
         self.cFrozenCore = try self.defineClassUnder(self.mRubyVM, "FrozenCore", self.cBasicObject);
@@ -719,6 +716,23 @@ pub const Runtime = struct {
         return null;
     }
 
+    pub fn crefConstDefined(self: *const Runtime, cref: Value, id: SymbolId) bool {
+        _ = self;
+        const innermost = cref.cast(RCRef);
+
+        var scope: ?*RCRef = innermost;
+        while (scope) |s| : (scope = s.outer()) {
+            if (s.crefClass().cast(RClass).constDefined(id)) return true;
+        }
+
+        var klass = innermost.crefClass().cast(RClass).super;
+        while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
+            if (klass.resolveIClass().cast(RClass).constDefined(id)) return true;
+        }
+
+        return false;
+    }
+
     pub fn scopedConstGet(self: *const Runtime, owner: Value, id: SymbolId) ?Value {
         _ = self;
         if (owner.resolveIClass().cast(RClass).constGet(id)) |found| return found;
@@ -729,6 +743,18 @@ pub const Runtime = struct {
         }
 
         return null;
+    }
+
+    pub fn scopedConstDefined(self: *const Runtime, owner: Value, id: SymbolId) bool {
+        _ = self;
+        if (owner.resolveIClass().cast(RClass).constDefined(id)) return true;
+
+        var klass = owner.superclassOf();
+        while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
+            if (klass.resolveIClass().cast(RClass).constDefined(id)) return true;
+        }
+
+        return false;
     }
 
     pub fn constLookup(self: *Runtime, owner: Value, id: SymbolId) Error!Value {
@@ -776,6 +802,11 @@ pub const Runtime = struct {
     pub fn defineMethod(self: *Runtime, class: Value, name: []const u8, comptime f: anytype) !void {
         const w = comptime nativeWrap(f);
         return self.defineMethodRaw(class, name, w.func, w.arity);
+    }
+
+    pub fn defineSingletonMethod(self: *Runtime, class: Value, name: []const u8, comptime f: anytype) !void {
+        const meta = try self.singletonClassOf(class);
+        return try self.defineMethod(meta, name, f);
     }
 
     fn defineMethodRaw(self: *Runtime, class: Value, name: []const u8, func: NativeFn, arity: i32) !void {

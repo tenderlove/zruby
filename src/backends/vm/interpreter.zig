@@ -1685,8 +1685,14 @@ pub const Op = opEnum: {
 
 fn definedValue(rt: *Runtime, kind: ir.DefinedKind, on: Value, id: SymbolId) !Value {
     const present = switch (kind) {
-        // A `::` path: `on` must be a class/module and the name a constant on it.
-        .constant => (on.isClass() or on.isModule()) and rt.scopedConstGet(on, id) != null,
+        // Mirror `get_constant`'s lookup (see `Runtime.constLookup`): a bare constant
+        // arrives with `on` = the cref and walks the lexical scope + ancestors, while a
+        // `::` path arrives with `on` = the class/module and walks from there. Unlike
+        // `constLookup`, a non-class `::` receiver is just "not defined" here, not a raise.
+        .constant => if (on.isCref())
+            rt.crefConstDefined(on, id)
+        else
+            (on.isClass() or on.isModule()) and rt.scopedConstDefined(on, id),
         else => unreachable,
     };
     if (!present) return Value.qnil;

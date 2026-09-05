@@ -33,6 +33,7 @@ const RData = @import("data.zig").RData;
 const ShapeWord = @import("shape.zig").ShapeWord;
 const ShapeId = @import("shape.zig").ShapeId;
 const FieldLayout = @import("shape.zig").FieldLayout;
+const RThread = @import("thread.zig").RThread;
 
 pub const Layout = enum(u8) {
     string,
@@ -60,6 +61,7 @@ pub const Layout = enum(u8) {
     range,
     regexp,
     match_data,
+    thread,
     // bignum, ... (later)
 };
 
@@ -415,6 +417,7 @@ fn baseSizeOf(v: Value) usize {
         .exception => @sizeOf(RException),
         .data => @sizeOf(RData),
         .io => @sizeOf(RIO),
+        .thread => @sizeOf(RThread),
         .regexp => @sizeOf(RRegexp),
         .match_data => RMatchData.cellSize(v.cast(RMatchData).num_regs),
         // Variable-length like the buffers above: header + inline constant entries.
@@ -481,6 +484,10 @@ pub fn forEachReference(
             if (cls.method_table.isHeapObject()) visit(ctx, &cls.method_table);
             if (cls.attached.isHeapObject()) visit(ctx, &cls.attached);
             if (cls.fields.isHeapObject()) visit(ctx, &cls.fields);
+        },
+        .thread => {
+            const th = v.cast(RThread);
+            if (th.fields.isHeapObject()) visit(ctx, &th.fields);
         },
         // Each entry's value is a reference; the names are `SymbolId`s, not objects.
         // `class.zig` owns the entry layout and walks it.
@@ -585,7 +592,7 @@ pub fn forEachReference(
 
 pub fn finalize(v: Value) void {
     switch (v.header().bits.layout) {
-        .string, .array, .range, .array_buffer, .class, .module, .iclass, .const_table, .hash, .set, .st_hash, .method, .method_def, .bound_method, .iseq, .call_info, .cref, .block, .object, .fields, .exception, .match_data => {},
+        .string, .array, .range, .array_buffer, .class, .module, .iclass, .const_table, .hash, .set, .st_hash, .method, .method_def, .bound_method, .iseq, .call_info, .cref, .block, .object, .fields, .exception, .match_data, .thread => {},
         .io => io.finalizeIO(v),
         .regexp => RRegexp.finalize(v),
         .data => RData.runFree(v),

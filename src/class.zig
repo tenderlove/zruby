@@ -115,6 +115,12 @@ pub const RClass = struct {
         return self.constants.cast(ConstTable).get(name);
     }
 
+    /// True if const is defined on _this_ class, otherwise false
+    pub fn constDefined(self: *RClass, name: SymbolId) bool {
+        if (!self.constants.isHeapObject()) return false;
+        return self.constants.cast(ConstTable).includes(name);
+    }
+
     pub fn constSet(self: *RClass, heap: *Heap, name: SymbolId, value: Value) !void {
         // Hold self.  We're going to allocate stuff, and that could cause self to
         // move.  Every read below goes through the handle, so each one re-derives
@@ -301,6 +307,13 @@ const ConstTable = struct {
         const idx = self.insertionPoint(name);
         if (idx < items.len and items[idx].name == name) return items[idx].value;
         return null;
+    }
+
+    fn includes(self: *ConstTable, name: SymbolId) bool {
+        const items = self.slice();
+        const idx = self.insertionPoint(name);
+        if (idx < items.len and items[idx].name == name) return true;
+        return false;
     }
 
     /// Insert or rebind `name`. Returns `error.FullTable` when there is no

@@ -934,7 +934,12 @@ pub const Compiler = struct {
                 const parent = try self.compileNode(scope, read.*.parent);
                 break :blk try scope.pushDefinedNode(parent, self.stringFromId(read.*.name), .constant);
             },
-            else => try self.notImplemented(@ptrCast(node)),
+            c.PM_CONSTANT_READ_NODE => blk: {
+                const read: *const c.pm_constant_read_node_t = @ptrCast(value);
+                const cref = try scope.readVariable("%cref", scope.currentBlock());
+                break :blk try scope.pushDefinedNode(cref, self.stringFromId(read.*.name), .constant);
+            },
+            else => try self.notImplemented(@ptrCast(value)),
         };
     }
 
