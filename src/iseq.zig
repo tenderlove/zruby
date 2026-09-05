@@ -8,6 +8,7 @@ const Heap = @import("heap.zig").Heap;
 const Arity = @import("frontend/function.zig").Arity;
 
 const line_program = @import("line_program.zig");
+const node_program = @import("node_program.zig");
 
 const symbol = @import("symbol.zig");
 const SymbolId = symbol.SymbolId;
@@ -31,6 +32,7 @@ pub const Origins = struct {
     /// Meaningless when `program` is empty; `positionAt` checks that before reading it.
     path: SymbolId = @fromBackingInt(0),
     program: []const u8 = &.{},
+    node_program: []const u8 = &.{},
 };
 
 /// A resolved source position, which is what a backtrace line and an ISeq dump both
@@ -128,6 +130,7 @@ pub const RISeq = struct {
     sym_len: u32,
     catch_len: u32,
     origin_len: u32,
+    node_len: u32,
     insn_len: usize,
     arity: Arity,
 
@@ -160,6 +163,7 @@ pub const RISeq = struct {
             catches.len,
             symbols.len,
             origins.program.len,
+            origins.node_program.len,
         ));
         const obj: *RISeq = @ptrCast(cell.ptr);
         // The three reference slots default to `absent`, so the cell is traceable
@@ -171,6 +175,7 @@ pub const RISeq = struct {
             .sym_len = @intCast(symbols.len),
             .catch_len = @intCast(catches.len),
             .origin_len = @intCast(origins.program.len),
+            .node_len = @intCast(origins.node_program.len),
             .arity = arity,
             .insn_len = words.len,
         };
@@ -178,6 +183,7 @@ pub const RISeq = struct {
         @memcpy(obj.catchTable(), catches);
         @memcpy(obj.symbolIds(), symbols);
         @memcpy(obj.originProgram(), origins.program);
+        @memcpy(obj.nodeProgram(), origins.node_program);
         mem.writeRef(Value.fromHeapPtr(obj), &obj.consts, k.get());
         mem.writeRef(Value.fromHeapPtr(obj), &obj.children, c.get());
         mem.writeRef(Value.fromHeapPtr(obj), &obj.call_infos, ci.get());
@@ -185,14 +191,15 @@ pub const RISeq = struct {
         return Value.fromHeapPtr(obj);
     }
 
-    /// Total cell size for the four inline regions, aligned for the next object.
-    /// Widest first: the word-wide regions, then the 4-byte table, then the line
-    /// program, which is bytes and so can align nothing after it.
+    /// Total cell size for the five inline regions, aligned for the next object.
+    /// Widest first: the word-wide regions, then the 4-byte table, then the two byte
+    /// programs, which align nothing after them.
     pub fn cellSize(
         insn_len: usize,
         catch_len: usize,
         sym_len: usize,
         origin_len: usize,
+        node_len: usize,
     ) usize {
         return std.mem.alignForward(
             usize,
@@ -200,7 +207,8 @@ pub const RISeq = struct {
                 insn_len * @sizeOf(u64) +
                 catch_len * @sizeOf(CatchEntry) +
                 sym_len * @sizeOf(SymbolId) +
-                origin_len,
+                origin_len +
+                node_len,
             @alignOf(RISeq),
         );
     }
@@ -257,6 +265,27 @@ pub const RISeq = struct {
         const key: u32 = @intCast(@min(pc, std.math.maxInt(u32)));
         const row = line_program.lookup(self.originProgram(), key) orelse return null;
         return .{ .path = self.origin_path, .line = row.line, .column = row.column };
+    }
+
+    /// The node program sits after the line program, the last of the byte regions.
+    pub fn nodeProgram(self: *RISeq) []u8 {
+        const bytes: [*]u8 = @ptrCast(self);
+        const off = @sizeOf(RISeq) +
+            self.insn_len * @sizeOf(u64) +
+            self.catch_len * @sizeOf(CatchEntry) +
+            self.sym_len * @sizeOf(SymbolId) +
+            self.origin_len;
+        return bytes[off..][0..self.node_len];
+    }
+
+    /// The Prism `node_id` `pc` came from, or null when this sequence carries no node
+    /// program or nothing covers `pc`. A 0 result means the covering row was interned
+    /// from a bare location rather than a whole node.
+    pub fn nodeAt(self: *RISeq, pc: usize) ?u32 {
+        if (self.node_len == 0) return null;
+        const key: u32 = @intCast(@min(pc, std.math.maxInt(u32)));
+        const row = node_program.lookup(self.nodeProgram(), key) orelse return null;
+        return row.node_id;
     }
 
     pub fn constSlice(self: *RISeq) []Value {
@@ -337,7 +366,7 @@ test "an ISeq's four inline regions size independently" {
     try testing.expect(object.sizeOf(more_words) > object.sizeOf(small));
     try testing.expect(object.sizeOf(more_syms) > object.sizeOf(small));
     try testing.expect(object.sizeOf(with_rows) > object.sizeOf(small));
-    try testing.expectEqual(RISeq.cellSize(1, 0, 1, 0), object.sizeOf(small));
+    try testing.expectEqual(RISeq.cellSize(1, 0, 1, 0, 0), object.sizeOf(small));
     try testing.expectEqual(object.sizeOf(small) + 3 * @sizeOf(u64), object.sizeOf(more_words));
 
     // And each region has to start after the one before it, not overlap it: reading the

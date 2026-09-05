@@ -92,6 +92,7 @@ pub const Origin = struct {
     start: u32,
     end: u32,
     caller: OriginId = .none,
+    node_id: u32 = 0,
 };
 
 /// Interned `Origin`s for one compilation.

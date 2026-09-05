@@ -97,7 +97,13 @@ pub const Compiler = struct {
     }
 
     fn originOf(cc: *Compiler, node: *const c.pm_node_t) !source.OriginId {
-        return try cc.originOfLocation(node.*.location);
+        const base = @intFromPtr(cc.parser.start);
+        return try cc.origins.intern(cc.allocator, .{
+            .file = cc.file,
+            .start = @intCast(@intFromPtr(node.*.location.start) - base),
+            .end = @intCast(@intFromPtr(node.*.location.end) - base),
+            .node_id = node.*.node_id,
+        });
     }
 
     fn originOfLocation(cc: *Compiler, loc: c.pm_location_t) !source.OriginId {
@@ -2993,23 +2999,32 @@ test "a parent's origin is restored once its children are compiled" {
 }
 
 test "instructions sharing an expression share one interned origin" {
-    const cfg = try compileString(testing.allocator, "1 + 2 + 3\n");
+    // `x += 2` is one operator-write node that emits several instructions, so it is
+    // where sharing shows up: they all resolve to its one interned origin.
+    const cfg = try compileString(testing.allocator, "x = 1\nx += 2\nputs(x)\n");
     defer cfg.deinit();
 
-    const table = cfg.origins.?;
-
     // The point of the side table: an `OriginId` on an instruction stays 4 bytes
-    // because rows are per source range, not per instruction. A table that grew
-    // one row per instruction would still resolve correctly, so counting rows is
-    // the only thing that checks the interning.
+    // because origins are interned per Prism node, not per instruction. Counting the
+    // distinct origins the instructions carry is what checks that — more instructions
+    // than distinct origins means several of them shared one node's row.
+    //
+    // (The table itself holds a few more rows than that: interning is keyed on the
+    // node, so wrapper nodes like the program and its statements get their own rows
+    // even when no surviving instruction points at them.)
     var insns: usize = 0;
+    var seen = std.AutoHashMap(source.OriginId, void).init(testing.allocator);
+    defer seen.deinit();
     for (cfg.blocks) |bb| {
         var it = bb.instructionIter(.{});
         while (it.next()) |insn| {
-            if (insn.alias == null and !insn.origin.isNone()) insns += 1;
+            if (insn.alias == null and !insn.origin.isNone()) {
+                insns += 1;
+                try seen.put(insn.origin, {});
+            }
         }
     }
-    try testing.expect(insns > table.origins.items.len);
+    try testing.expect(insns > seen.count());
 }
 
 test "a method body resolves through the same table as its caller" {

@@ -338,8 +338,8 @@ fn showUncaught(w: *std.Io.Writer, rt: *const Runtime, path: []const u8) !void {
     const bt = exc.cast(RException).backtrace;
     const frames: []Value = if (bt.isHeapObject()) bt.cast(ArrayBuffer).slice() else &.{};
 
-    if (frames.len >= 2) {
-        try writeFrame(w, rt, frames[0], frames[1]);
+    if (frames.len >= 3) {
+        try writeFrame(w, rt, frames[0], frames[1], frames[2]);
         try w.print(": ", .{});
     } else {
         try w.print("{s}: ", .{path});
@@ -350,17 +350,20 @@ fn showUncaught(w: *std.Io.Writer, rt: *const Runtime, path: []const u8) !void {
         try w.print("{s} ({s})\n", .{ name, name });
     }
 
-    var i: usize = 2;
-    while (i + 1 < frames.len) : (i += 2) {
+    // Frames are (iseq, pc, node_id) triples.
+    var i: usize = 3;
+    while (i + 2 < frames.len) : (i += 3) {
         try w.print("\tfrom ", .{});
-        try writeFrame(w, rt, frames[i], frames[i + 1]);
+        try writeFrame(w, rt, frames[i], frames[i + 1], frames[i + 2]);
         try w.print("\n", .{});
     }
 }
 
-/// One backtrace frame, CRuby-style: `file:line:in 'name'`. `iseq_v`/`pc_v` are a
-/// pair from the exception's captured snapshot.
-fn writeFrame(w: *std.Io.Writer, rt: *const Runtime, iseq_v: Value, pc_v: Value) !void {
+/// One backtrace frame, CRuby-style: `file:line:in 'name'`. `iseq_v`/`pc_v`/`node_v`
+/// are a triple from the exception's captured snapshot; `node_v` is the Prism node id
+/// the pc came from (0 for none), kept for a future column-accurate error diagram.
+fn writeFrame(w: *std.Io.Writer, rt: *const Runtime, iseq_v: Value, pc_v: Value, node_v: Value) !void {
+    _ = node_v;
     const iseq = iseq_v.cast(RISeq);
     const mname = rt.symbols.nameOf(iseq.name);
     if (iseq.positionAt(@intCast(pc_v.toInt()))) |pos| {
@@ -421,6 +424,7 @@ test {
     _ = @import("method.zig");
     _ = @import("iseq.zig");
     _ = @import("line_program.zig");
+    _ = @import("node_program.zig");
     _ = @import("symbol.zig");
     _ = @import("hash.zig");
     _ = @import("utils/parcopy.zig");

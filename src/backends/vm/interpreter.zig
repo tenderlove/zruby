@@ -95,6 +95,7 @@ const CallInfo = @import("../../iseq.zig").CallInfo;
 const RCallInfo = @import("../../iseq.zig").RCallInfo;
 const Origins = @import("../../iseq.zig").Origins;
 const line_program = @import("../../line_program.zig");
+const node_program = @import("../../node_program.zig");
 const source = @import("../../source.zig");
 const RMethod = @import("../../method.zig").RMethod;
 const RMethodDef = @import("../../method.zig").RMethodDef;
@@ -307,9 +308,9 @@ pub const VM = struct {
             f = @intCast(prev.toInt());
         }
 
-        // We're recording iseq + pc, so 2x frame count
-        const buf = try ArrayBuffer.init(&self.rt.heap, 2 * count);
-        buf.cast(ArrayBuffer).len = 2 * count;
+        // We're recording iseq + pc + node id, so 3x frame count.
+        const buf = try ArrayBuffer.init(&self.rt.heap, 3 * count);
+        buf.cast(ArrayBuffer).len = 3 * count;
         const slots = buf.cast(ArrayBuffer).slice();
 
         // Then fill in the backtrace
@@ -318,9 +319,14 @@ pub const VM = struct {
         var pc = pc0;
         while (true) {
             const iseq = method_mod.codeIseq(self.stack[f + frame_method]);
+            const node_id: u32 = if (iseq.isHeapObject())
+                iseq.cast(RISeq).nodeAt(pc) orelse 0
+            else
+                0;
             self.rt.heap.writeRef(buf, &slots[i], iseq);
             self.rt.heap.writeRef(buf, &slots[i + 1], Value.fromInt(@intCast(pc)));
-            i += 2;
+            self.rt.heap.writeRef(buf, &slots[i + 2], Value.fromInt(@intCast(node_id)));
+            i += 3;
             const prev = self.stack[f + frame_prev_fp];
             if (!prev.isFixnum()) break;
             const ret: usize = @intCast(self.stack[f + frame_ret_pc].toInt());
@@ -2436,13 +2442,15 @@ const OriginBuilder = struct {
     table: ?*const source.OriginTable,
 
     program: line_program.Encoder = .{},
+    nodes: node_program.Encoder = .{}, // Prism Node IDs
     /// The file the rows so far are lines in, or null before the first row.
     path: ?SymbolId = null,
-    /// The position the last row carried, so an unchanged one costs nothing.
     last: ?source.LineColumn = null,
+    last_node: ?u32 = null,
 
     pub fn deinit(self: *OriginBuilder) void {
         self.program.deinit(self.mem);
+        self.nodes.deinit(self.mem);
     }
 
     /// Record that `pc` came from `origin`. Pcs must arrive in order.
@@ -2456,6 +2464,11 @@ const OriginBuilder = struct {
             // in every row.
             if (already != path) return error.OriginPathMismatch;
         } else self.path = path;
+
+        if (self.last_node == null or self.last_node.? != loc.origin.node_id) {
+            self.last_node = loc.origin.node_id;
+            try self.nodes.row(self.mem, .{ .pc = pc, .node_id = loc.origin.node_id });
+        }
 
         if (self.last) |prev| {
             if (prev.line == loc.pos.line and prev.column == loc.pos.column) return;
@@ -2472,6 +2485,7 @@ const OriginBuilder = struct {
         return .{
             .path = self.path orelse @fromBackingInt(0),
             .program = self.program.bytes.items,
+            .node_program = self.nodes.bytes.items,
         };
     }
 };
@@ -4677,6 +4691,42 @@ test "a raise the table does not cover leaves eval" {
     try testing.expectError(error.RubyException, vm.eval(iseq));
     // Still in flight on the way out, which is what lets the caller report it.
     try testing.expectEqual(vm.rt.eRuntimeError, vm.rt.classOf(vm.rt.errinfo));
+}
+
+test "a captured backtrace records a resolvable node id per frame" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // `a` raises, `b` calls it, top level calls `b`: three Ruby frames whose trace
+    // is captured before the unwind reaches the top.
+    try testing.expectError(error.RubyException, vm.evalString(mem,
+        \\def a; raise "boom"; end
+        \\def b; a; end
+        \\b
+    ));
+
+    const bt = vm.rt.errinfo.cast(RException).backtrace;
+    try testing.expect(bt.isHeapObject());
+    const slots = bt.cast(ArrayBuffer).slice();
+
+    // (iseq, pc, node_id) triples, innermost first, one per Ruby frame.
+    try testing.expectEqual(@as(usize, 0), slots.len % 3);
+    try testing.expect(slots.len >= 3 * 3);
+
+    // The snapshot's node id must be exactly what the iseq resolves for that pc now:
+    // it is derived from iseq+pc, not independent state that could drift.
+    var i: usize = 0;
+    while (i < slots.len) : (i += 3) {
+        const iseq = slots[i].cast(RISeq);
+        const pc: usize = @intCast(slots[i + 1].toInt());
+        const node_id: u32 = @intCast(slots[i + 2].toInt());
+        try testing.expectEqual(iseq.nodeAt(pc) orelse 0, node_id);
+    }
+
+    // The frame that actually raised knows its node — a real Prism id, not the 0
+    // sentinel — so a reparse has a node to locate for a column-accurate diagram.
+    try testing.expect(@as(u32, @intCast(slots[2].toInt())) != 0);
 }
 
 /// Turn every call site named `name`, at any nesting depth, into a `super` site.

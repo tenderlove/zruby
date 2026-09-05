@@ -425,6 +425,7 @@ fn baseSizeOf(v: Value) usize {
             v.cast(RISeq).catch_len,
             v.cast(RISeq).sym_len,
             v.cast(RISeq).origin_len,
+            v.cast(RISeq).node_len,
         ),
         .call_info => RCallInfo.cellSize(v.cast(RCallInfo).kw_len),
         // The hash handle is fixed-size; its entries/bins live in the store below.
