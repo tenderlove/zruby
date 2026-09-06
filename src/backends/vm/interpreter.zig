@@ -125,6 +125,7 @@ pub const ExecutionContext = struct {
     reentry_depth: usize = 0,
     pending_call_info: Value = Value.absent,
     pending_rest: Value = Value.absent,
+    passed_block: Value = .qnil,
 };
 
 pub const VM = struct {
@@ -210,6 +211,8 @@ pub const VM = struct {
         }
         // Live between a splat call's setup and the callee's `gather_rest`.
         if (self.ec.pending_rest.isHeapObject()) visit(ctx, &self.ec.pending_rest);
+        // Live for the duration of a native call that inspects its passed block.
+        if (self.ec.passed_block.isHeapObject()) visit(ctx, &self.ec.passed_block);
         self.rt.forEachRoot(ctx, visit);
     }
 
@@ -383,6 +386,11 @@ pub const VM = struct {
         self.ec.fp = entry_sp;
 
         return self.run(entry_sp);
+    }
+
+    /// The block passed to the native method currently running, or `qnil`
+    pub fn block(self: *VM) Value {
+        return self.ec.passed_block;
     }
 
     pub fn callerIseq(self: *VM) ?*RISeq {
@@ -902,6 +910,10 @@ pub const VM = struct {
                         // `private` reading the class body's cref) reads it through
                         // `self.ec.fp`, which `leave` does not otherwise keep current.
                         self.ec.fp = fp;
+                        // Stage the block for `VM.block()`: a native gets no frame,
+                        // so this EC slot is the only place it can read the block it
+                        // was passed (e.g. `Class#new` forwarding it to `initialize`).
+                        self.ec.passed_block = if (info.flags.has_block) regs[lir.blk_transfer] else .qnil;
                         const func: NativeFn = @ptrFromInt(def.func());
                         const result = func(self.rt, regs[0], regs[1 .. given + 1]) catch |err| {
                             try self.intoHandler(err, cursor, entry_sp);
@@ -1503,6 +1515,10 @@ pub const VM = struct {
     }
 
     pub fn callISeqMethod(self: *VM, method: Value, recv: Value, args: []const Value) RtError!Value {
+        return self.callISeqMethodWithBlock(method, recv, args, .qnil);
+    }
+
+    pub fn callISeqMethodWithBlock(self: *VM, method: Value, recv: Value, args: []const Value, blk: Value) RtError!Value {
         // `arg(0)` is the receiver, so args get one slot fewer. The compiler
         // rejects a method this wide, but a variadic native caller never saw it.
         if (args.len + 1 > lir.max_args) {
@@ -1541,7 +1557,7 @@ pub const VM = struct {
         self.ec.stack[frame_at + frame_prev_fp] = if (entry_fp) |prev| Value.fromInt(@intCast(prev)) else .qnil;
         self.ec.stack[frame_at + frame_ret_pc] = Value.fromInt(0);
         self.ec.stack[frame_at + frame_method] = method;
-        self.ec.stack[frame_at + frame_block] = .qnil;
+        self.ec.stack[frame_at + frame_block] = blk;
 
         self.ec.pending_call_info = (CallInfo{
             .name = @fromBackingInt(@intCast(0)),

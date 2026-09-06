@@ -170,7 +170,8 @@ pub const RClass = struct {
         const scope = rt.heap.scope();
         defer scope.release();
         const obj = scope.holdRef(try classAllocate(rt, recv));
-        _ = try rt.dispatch(rt.id_initialize, obj.get(), args);
+        const blk = if (rt.vm) |vm| vm.block() else .qnil;
+        _ = try rt.dispatchWithBlock(rt.id_initialize, obj.get(), args, blk);
         return obj.get();
     }
 

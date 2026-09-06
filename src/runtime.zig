@@ -1211,11 +1211,19 @@ pub const Runtime = struct {
     }
 
     pub fn dispatch(self: *Runtime, id: SymbolId, recv: Value, args: []const Value) Error!Value {
+        return self.dispatchWithBlock(id, recv, args, .qnil);
+    }
+
+    pub fn dispatchWithBlock(self: *Runtime, id: SymbolId, recv: Value, args: []const Value, blk: Value) Error!Value {
         const mv = self.findMethod(recv, id) orelse return self.raiseNoMethod(recv, id);
-        return self.dispatchEntry(mv, id, recv, args);
+        return self.dispatchEntryWithBlock(mv, id, recv, args, blk);
     }
 
     pub fn dispatchEntry(self: *Runtime, entry: Value, id: SymbolId, recv: Value, args: []const Value) Error!Value {
+        return self.dispatchEntryWithBlock(entry, id, recv, args, .qnil);
+    }
+
+    pub fn dispatchEntryWithBlock(self: *Runtime, entry: Value, id: SymbolId, recv: Value, args: []const Value, blk: Value) Error!Value {
         const mv = self.resolveZSuper(self.classOf(recv), entry) orelse return self.raiseNoMethod(recv, id);
         const def = mv.cast(RMethod).body();
         const ar = def.arity();
@@ -1231,7 +1239,7 @@ pub const Runtime = struct {
             },
             .iseq => {
                 const vm = self.vm orelse return error.NotImplemented;
-                return vm.callISeqMethod(mv, recv, args);
+                return vm.callISeqMethodWithBlock(mv, recv, args, blk);
             },
             // Answered from the caller's Ruby frame, which a Zig-side dispatch
             // does not have. `.block_call` is entered inline by the `.call` opcode,
