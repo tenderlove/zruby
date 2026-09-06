@@ -20,8 +20,13 @@ fn envGet(rt: *Runtime, _: Value, key: Value) Error!Value {
 pub fn initialize(rt: *Runtime) !void {
 
     const env = try RObject.init(&rt.heap, rt.cObject);
+    const scope = rt.heap.scope();
+    defer scope.release();
+
+    const handle = scope.holdRef(env);
+
     try rt.defineSingletonMethod(env, "[]", envGet);
-    _ = try rt.defineConst("ENV", env);
+    _ = try rt.defineConst("ENV", handle.get());
 }
 
 const testing = std.testing;
