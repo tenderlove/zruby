@@ -153,7 +153,10 @@ pub fn pushIncludePath(rt: *Runtime, spec: []const u8) !void {
         defer scope.release();
         const load_path = scope.holdRef(rt.globalGet(try rt.intern("$LOAD_PATH")));
         if (!load_path.get().isArray()) return;
-        try load_path.get().cast(RArray).push(&rt.heap, try rt.newString(dir));
+        // newString allocates and can move $LOAD_PATH, so materialize the string
+        // (rooted via the scope) before taking the array pointer for push.
+        const str = scope.holdRef(try rt.newString(dir));
+        try load_path.get().cast(RArray).push(&rt.heap, str.get());
     }
 }
 
