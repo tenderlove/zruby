@@ -1018,8 +1018,8 @@ test "a raise crosses frames on its way out" {
     // Two Ruby frames deep. Nothing unwinds them one at a time yet — that is stage
     // 2 — but the Zig error has to survive the trip and `eval`'s `defer` has to put
     // `sp` and `fp` back, or the next snippet on this VM runs on a corrupt stack.
-    const entry_sp = vm.sp;
-    const entry_fp = vm.fp;
+    const entry_sp = vm.ec.sp;
+    const entry_fp = vm.ec.fp;
     try testing.expectError(error.RubyException, vm.evalString(mem,
         \\def inner
         \\  raise "deep"
@@ -1030,8 +1030,8 @@ test "a raise crosses frames on its way out" {
         \\outer
     ));
     try testing.expectEqualStrings("deep", messageOf(vm.rt.errinfo).?);
-    try testing.expectEqual(entry_sp, vm.sp);
-    try testing.expectEqual(entry_fp, vm.fp);
+    try testing.expectEqual(entry_sp, vm.ec.sp);
+    try testing.expectEqual(entry_fp, vm.ec.fp);
 
     // And the VM still works afterwards.
     try testing.expectEqual(3, (try vm.evalString(mem, "1 + 2")).toInt());
@@ -2477,7 +2477,7 @@ test "re-entry past the depth limit raises SystemStackError instead of exhaustin
     ));
 
     // The counter came back down with the unwind, so the VM is still usable.
-    try testing.expectEqual(0, vm.reentry_depth);
+    try testing.expectEqual(0, vm.ec.reentry_depth);
     try testing.expectEqual(Value.fromInt(3), try vm.evalString(mem, "1 + 2"));
 }
 
