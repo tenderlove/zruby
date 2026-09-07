@@ -438,6 +438,7 @@ test {
     _ = @import("frontend/dominators.zig");
     _ = @import("sprintf.zig");
     _ = @import("io.zig");
+    _ = @import("coroutine.zig");
     _ = @import("regexp.zig");
     // The Zig collector's own tests assert reclamation against its sweep list and
     // cell count, neither of which MMTk has. `gc.zig` selects the backend, so under
