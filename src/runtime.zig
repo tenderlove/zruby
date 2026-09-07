@@ -1246,10 +1246,11 @@ pub const Runtime = struct {
                 const vm = self.vm orelse return error.NotImplemented;
                 return vm.callISeqMethodWithBlock(mv, recv, args, blk);
             },
-            // Answered from the caller's Ruby frame, which a Zig-side dispatch
-            // does not have. `.block_call` is entered inline by the `.call` opcode,
-            // so a native-side `Proc#call` has no path here yet.
-            .block_given, .block_call => return error.NotImplemented,
+            .block_given => return error.NotImplemented,
+            .block_call => {
+                const vm = self.vm orelse return error.NotImplemented;
+                return vm.callBlock(recv, args);
+            },
             .zsuper => unreachable, // `resolveZSuper` returns no such entry
         }
     }

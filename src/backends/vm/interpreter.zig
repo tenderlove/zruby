@@ -1604,6 +1604,12 @@ pub const VM = struct {
         return self.callISeqMethodWithBlock(method, recv, args, .qnil);
     }
 
+    /// Invoke a block/`Proc` from native code
+    pub fn callBlock(self: *VM, blk: Value, args: []const Value) RtError!Value {
+        const b = blk.cast(RBlock);
+        return self.callISeqMethodWithBlock(blk, b.self, args, b.block);
+    }
+
     pub fn callISeqMethodWithBlock(self: *VM, method: Value, recv: Value, args: []const Value, blk: Value) RtError!Value {
         // `arg(0)` is the receiver, so args get one slot fewer. The compiler
         // rejects a method this wide, but a variadic native caller never saw it.
@@ -7026,6 +7032,19 @@ test "multiple assignment coerces non-arrays via FrozenCore#__coerce_to_ary" {
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
     try testing.expectError(error.RubyException, vm.evalString(mem, "class C; def to_ary; 123; end; end; a, b = C.new"));
+}
+
+test "callBlock invokes a Proc from native code" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // A Proc that closes over a local, returned to native code as a value. Nothing
+    // allocates between here and the call, so the unrooted `proc` local cannot move.
+    const proc = try vm.evalString(mem, "x = 40; ->(y) { x + y }");
+    // The path `dispatch` now routes `Proc#call` through.
+    const result = try vm.rt.callRuby(proc, "call", &.{Value.fromInt(2)});
+    try testing.expectEqual(@as(i64, 42), result.toInt());
 }
 
 fn expectStringEval(mem: std.mem.Allocator, src: []const u8, want: []const u8) !void {
