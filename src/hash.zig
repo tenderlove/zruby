@@ -2256,8 +2256,9 @@ test "Hash is bound as a top-level constant naming the class RHash allocates" {
 }
 
 test "Hash.new makes a working empty hash" {
-    const rt = try runtime.bootedRuntime(testing.allocator);
-    defer rt.deinit();
+    const vm = try VM.init(testing.allocator);
+    defer vm.deinit(testing.allocator);
+    const rt = vm.rt;
 
     const scope = rt.heap.scope();
     defer scope.release();
@@ -2275,8 +2276,9 @@ test "Hash.new makes a working empty hash" {
 }
 
 test "Hash#initialize keeps the default value it is given" {
-    const rt = try runtime.bootedRuntime(testing.allocator);
-    defer rt.deinit();
+    const vm = try VM.init(testing.allocator);
+    defer vm.deinit(testing.allocator);
+    const rt = vm.rt;
 
     const id_new = try rt.intern("new");
     const id_default = try rt.intern("default");
@@ -2302,8 +2304,9 @@ test "Hash#initialize keeps the default value it is given" {
 }
 
 test "Hash#initialize rejects more arguments than it takes" {
-    const rt = try runtime.bootedRuntime(testing.allocator);
-    defer rt.deinit();
+    const vm = try VM.init(testing.allocator);
+    defer vm.deinit(testing.allocator);
+    const rt = vm.rt;
 
     // Arity -1, so `dispatch` waves it through and the method counts for itself.
     try runtime.expectRaised(rt, &rt.eArgumentError, "wrong number of arguments (given 2, expected 0..1)", rt.dispatch(
@@ -2517,8 +2520,9 @@ test "RHash: immediate keys round-trip" {
 }
 
 test "Hash#[] and #[]= reach the key policy, and a miss answers with the default" {
-    const rt = try runtime.bootedRuntime(testing.allocator);
-    defer rt.deinit();
+    const vm = try VM.init(testing.allocator);
+    defer vm.deinit(testing.allocator);
+    const rt = vm.rt;
 
     const id_aref = try rt.intern("[]");
     const id_aset = try rt.intern("[]=");
