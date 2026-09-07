@@ -13,8 +13,8 @@ const Runtime = @import("../runtime.zig").Runtime;
 
 const c = @import("prism_c");
 
-/// Synthetic locals a `...` forwarding parameter binds
-const fwd_rest_local = "%fwd_rest";
+/// Synthetic local holding the `...` block (positional args ride `forward_slots`).
+/// `%`-prefixed so it can't collide with a Ruby identifier, like `%cref`/`%ep`.
 const fwd_block_local = "%fwd_block";
 
 const primitive = @import("../primitive.zig");
@@ -712,26 +712,38 @@ pub const Compiler = struct {
     }
 
     fn compileArguments(self: *Compiler, scope: *Scope, argnode: *const c.pm_arguments_node_t, flags: *ir.CallFlags) !std.ArrayList(*Insn) {
+        return self.compileArgumentsFrom(scope, argnode, flags, 0);
+    }
+
+    fn compileArgumentsFrom(self: *Compiler, scope: *Scope, argnode: *const c.pm_arguments_node_t, flags: *ir.CallFlags, start: usize) !std.ArrayList(*Insn) {
         var params: std.ArrayList(*Insn) = .empty;
         // The splat Array trailing args fold onto, valid once `flags.has_splat`.
         var splat_param: *Insn = undefined;
 
         const arg_size = argnode.*.arguments.size;
-        const args = argnode.*.arguments.nodes[0..arg_size];
+        const args = argnode.*.arguments.nodes[start..arg_size];
 
         for (args, 0..) |arg, i| {
             if (c.PM_NODE_TYPE(arg) == c.PM_FORWARDING_ARGUMENTS_NODE) {
-                // `bar(...)`: splat the positionals the prologue gathered into
-                // `%fwd_rest`. It is always the sole argument (prism only ever emits
-                // it alone), so no other arg can precede or follow. The block half is
-                // forwarded by `compileCallNode`, which sees the same node flag.
-                if (i != 0 or args.len != 1) return error.NotImplementedError;
-                const rest = try scope.readVariable(fwd_rest_local, scope.currentBlock());
-                // Already an Array from the gather; `coerceToArray` is a proven-layout
-                // pass-through that also re-asserts it for the splat machinery.
-                splat_param = try self.coerceToArray(scope, rest);
-                try params.append(self.allocator, splat_param);
-                flags.has_splat = true;
+                // `bar(...)` / `bar(a, ...)`, always last. `...` outside a forwarding
+                // method (or captured into a block) has nothing to forward.
+                if (flags.has_splat) return error.NotImplementedError;
+                if (!scope.is_forwarding) return error.NotImplementedError;
+                if (params.items.len == 0) {
+                    // Pure `bar(...)`: pass the unreified frame args; the VM repacks
+                    // them, no Array. `has_splat` brings the dynamic-arg plumbing,
+                    // `has_forward` selects the repack.
+                    try params.appendSlice(self.allocator, scope.forward_slots);
+                    flags.has_splat = true;
+                    flags.has_forward = true;
+                } else {
+                    // `bar(x, ...)`: a leading arg breaks the frame alignment, so reify
+                    // the tail into an Array and splat as usual.
+                    const gathered = try scope.pushGatherRest(scope.forward_ci.?, scope.forward_first, scope.forward_slots);
+                    splat_param = try self.coerceToArray(scope, gathered);
+                    try params.append(self.allocator, splat_param);
+                    flags.has_splat = true;
+                }
             } else if (c.PM_NODE_TYPE(arg) == c.PM_SPLAT_NODE) {
                 // A second splat would need a runtime array concat; not yet.
                 if (flags.has_splat) _ = try self.notImplemented(@ptrCast(arg));
@@ -1130,48 +1142,50 @@ pub const Compiler = struct {
             // the rest. `param_layout` recovers the caller's argument count; `gather_rest`
             // reads the register-resident arguments (`getparam(first..max_args-1)`, listed
             // so the allocator keeps those arg registers live) plus any stack overflow.
-            // The local the gathered rest binds to: a named `*rest`, or the synthetic
-            // `%fwd_rest` a `...` forwarding parameter reads back at the call site.
-            const rest_name: ?[]const u8 = if (params.*.rest) |rest_node| blk: {
-                if (params.*.optionals.size > 0) return error.NotImplementedError;
-                if (c.PM_NODE_TYPE(rest_node) != c.PM_REST_PARAMETER_NODE) return error.NotImplementedError;
-                const rp: *const c.pm_rest_parameter_node_t = @ptrCast(rest_node);
-                if (rp.*.name == 0) return error.NotImplementedError; // anonymous `*`
-                break :blk cc.stringFromId(rp.*.name);
-            } else if (forwarding) fwd_rest_local else null;
+            const first = param_base + params.*.requireds.size;
 
-            if (rest_name) |bind_name| {
+            // The register-resident rest/forward arguments, emitted first: every
+            // `getparam` has to sit in the entry prologue, ahead of `param_layout`,
+            // so the allocator keeps those arg registers live.
+            if (params.*.rest != null or forwarding) {
                 if (params.*.optionals.size > 0) return error.NotImplementedError;
 
-                const first = param_base + params.*.requireds.size;
-
-                // The register-resident rest arguments, emitted first: every `getparam`
-                // has to sit in the entry prologue, ahead of `param_layout`.
-                var slots: std.ArrayList(*Insn) = .empty;
-                defer slots.deinit(cc.allocator);
-                var idx = first;
-                while (idx < lir.max_args) : (idx += 1) {
-                    try slots.append(cc.allocator, try scope.pushGetParam(idx));
-                }
+                const slots = try scope.arena.allocator().alloc(*Insn, lir.max_args - first);
+                for (slots, first..) |*slot, idx| slot.* = try scope.pushGetParam(idx);
 
                 const layout = try scope.pushParamLayout();
-                const gathered = try scope.pushGatherRest(layout, @intCast(first), slots.items);
 
-                // Posts are the last `post` gathered arguments, bound back-to-front by
-                // popping off the end. What's left over is the rest Array.
-                if (params.*.posts.size > 0) {
-                    const posts = params.*.posts.nodes[0..params.*.posts.size];
-                    var pi = posts.len;
-                    while (pi > 0) {
-                        pi -= 1;
-                        std.debug.assert(c.PM_NODE_TYPE(posts[pi]) == c.PM_REQUIRED_PARAMETER_NODE);
-                        const pp: *const c.pm_required_parameter_node_t = @ptrCast(posts[pi]);
-                        const popped = try scope.pushCall(gathered, "pop", &.{});
-                        try scope.writeVariable(cc.stringFromId(pp.*.name), scope.currentBlock(), popped);
+                if (forwarding) {
+                    // `def foo(...)`: keep the args unreified for a forwarding call
+                    // (repacked from the frame, no Array; reified on demand if needed).
+                    scope.forward_slots = slots;
+                    scope.forward_ci = layout;
+                    scope.is_forwarding = true;
+                    scope.forward_first = @intCast(first);
+                } else {
+                    // `def foo(a, *rest, z)`: gather all args past the leading requireds
+                    // into one Array, then peel the trailing posts off its end.
+                    const rest_node = params.*.rest.?;
+                    if (c.PM_NODE_TYPE(rest_node) != c.PM_REST_PARAMETER_NODE) return error.NotImplementedError;
+                    const rp: *const c.pm_rest_parameter_node_t = @ptrCast(rest_node);
+                    if (rp.*.name == 0) return error.NotImplementedError; // anonymous `*`
+
+                    const gathered = try scope.pushGatherRest(layout, @intCast(first), slots);
+
+                    if (params.*.posts.size > 0) {
+                        const posts = params.*.posts.nodes[0..params.*.posts.size];
+                        var pi = posts.len;
+                        while (pi > 0) {
+                            pi -= 1;
+                            std.debug.assert(c.PM_NODE_TYPE(posts[pi]) == c.PM_REQUIRED_PARAMETER_NODE);
+                            const pp: *const c.pm_required_parameter_node_t = @ptrCast(posts[pi]);
+                            const popped = try scope.pushCall(gathered, "pop", &.{});
+                            try scope.writeVariable(cc.stringFromId(pp.*.name), scope.currentBlock(), popped);
+                        }
                     }
-                }
 
-                try scope.writeVariable(bind_name, scope.currentBlock(), gathered);
+                    try scope.writeVariable(cc.stringFromId(rp.*.name), scope.currentBlock(), gathered);
+                }
             }
 
             // `def foo(&b)`: an RBlock is first-class, so reifying the block
@@ -1183,6 +1197,7 @@ pub const Compiler = struct {
                 try scope.writeVariable(name, scope.currentBlock(), try scope.pushLoadBlock());
             }
 
+            // `...` forwards the block too.
             if (forwarding) {
                 try scope.writeVariable(fwd_block_local, scope.currentBlock(), try scope.pushLoadBlock());
             }
@@ -1448,6 +1463,10 @@ pub const Compiler = struct {
     }
 
     fn compilePrimitiveCall(cc: *Compiler, scope: *Scope, node: *const c.pm_call_node_t, name: []const u8, tbl: []const primitive.Builtin) !*Insn {
+        // `Primitive.send(recv, :sel, args...)` is a funcall: a direct call that
+        // ignores visibility (how `Class#new` reaches the private `initialize`).
+        if (std.mem.eql(u8, name, "send")) return cc.compilePrimitiveSend(scope, node);
+
         var params: std.ArrayList(*Insn) = .empty;
         defer params.deinit(cc.allocator);
         if (node.*.arguments) |argnode| {
@@ -1471,6 +1490,33 @@ pub const Compiler = struct {
         try cc.checkPrimitiveArity(name, params.items.len, tbl[index].arity);
 
         return try scope.pushInvokeBuiltin(index, name, params.items);
+    }
+
+    /// `Primitive.send(recv, :selector, args...)`
+    /// Make a call but ignore the visibility of the receiving method.
+    fn compilePrimitiveSend(cc: *Compiler, scope: *Scope, node: *const c.pm_call_node_t) !*Insn {
+        const argnode = node.*.arguments orelse return error.NotImplementedError;
+        const args = argnode.*.arguments.nodes[0..argnode.*.arguments.size];
+        if (args.len < 2) return error.NotImplementedError;
+
+        const recv = try cc.compileNode(scope, args[0]);
+
+        if (c.PM_NODE_TYPE(args[1]) != c.PM_SYMBOL_NODE) return error.NotImplementedError;
+        const selector = prism.Prism.unwrapSymbol(@ptrCast(args[1]));
+
+        // `self_call` is the funcall flag: it skips the private-visibility check.
+        var flags: ir.CallFlags = .{ .self_call = true };
+        var params = try cc.compileArgumentsFrom(scope, argnode, &flags, 2);
+        defer params.deinit(cc.allocator);
+
+        // Forward this frame's block when the tail is `...`.
+        const forwards = (argnode.*.base.flags & c.PM_ARGUMENTS_NODE_FLAGS_CONTAINS_FORWARDING) != 0;
+        const block_op: ?*Insn = if (forwards)
+            try scope.readVariable(fwd_block_local, scope.currentBlock())
+        else
+            null;
+
+        return try scope.pushCallWithBlock(recv, selector, params.items, block_op, flags);
     }
 
     fn checkPrimitiveArity(_: *Compiler, name: []const u8, given: usize, want: u8) !void {

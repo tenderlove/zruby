@@ -309,6 +309,7 @@ pub const RObject = struct {
         try rt.defineMethod(rt.mKernel, "instance_variable_get", objInstanceVariableGet);
         try rt.defineFrameSpecialMethod(rt.mKernel, "block_given?", .block_given, 0);
         try rt.defineMethod(rt.cBasicObject, "initialize", objInitialize);
+        try rt.exportMethod(rt.cBasicObject, rt.id_initialize, .private);
         try rt.defineMethod(rt.cBasicObject, "==", objEqual);
         try rt.defineMethod(rt.cBasicObject, "equal?", objEqual);
         try rt.defineAllocFunc(rt.cBasicObject, objectAlloc);

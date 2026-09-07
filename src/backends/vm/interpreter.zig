@@ -401,6 +401,16 @@ pub const VM = struct {
         return method_mod.codeIseq(self.ec.stack[prev_fp + frame_method]).cast(RISeq);
     }
 
+    // Get the CallInfo at frame `fp`.
+    fn incomingCallInfo(self: *VM, fp: usize) Value {
+        const ret_pc: usize = @intCast(self.ec.stack[fp + frame_ret_pc].toInt());
+        if (ret_pc == 0) return self.ec.pending_call_info;
+        const caller_fp: usize = @intCast(self.ec.stack[fp + frame_prev_fp].toInt());
+        const caller_iseq = method_mod.codeIseq(self.ec.stack[caller_fp + frame_method]).cast(RISeq);
+        const call: Call = @bitCast(caller_iseq.insns()[ret_pc - 1]);
+        return caller_iseq.callInfoSlice()[call.ci];
+    }
+
     /// The dispatch loop, shared by `eval` and `callISeqMethod`. Callers push the
     /// entry frame and publish `self.ec.sp`/`self.ec.fp`; this runs until a `leave`
     /// unwinds back to `entry_sp`.
@@ -763,8 +773,106 @@ pub const VM = struct {
                 const def = target.cast(RMethod).body();
 
                 var given = info.argc - 1;
+                // `bar(...)`: forward this frame's args past its leading requireds
+                // (`first = required + 1`), shifted down by `s` to the callee's slots.
+                // The compiler already parallel-copied the register window; the VM
+                // handles the stack-overflow tail (and a `*rest` callee's Array).
+                if (info.flags.has_forward) {
+                    const fwd_method = self.ec.stack[fp + frame_method];
+                    std.debug.assert(fwd_method.header().bits.layout == .method);
+                    const first: usize = @as(usize, @intCast(fwd_method.cast(RMethod).body().arity().required)) + 1;
+                    const s = first - 1;
+                    const fwd_argc: usize = CallInfo.fromValue(self.incomingCallInfo(fp)).argc;
+                    const fwd_count = fwd_argc - first;
+                    const a = def.arity();
+
+                    // Forwarded arg `i`: register-window ones are at the callee's
+                    // `arg(1 + i)` (compiler-placed); overflow sits below `fp` (the `+ 1`
+                    // skips the count slot). Recomputed per read to survive a collection.
+                    const Fwd = struct {
+                        fn at(vm: *VM, frame: usize, argc: usize, base_first: usize, i: usize) Value {
+                            const p = base_first + i;
+                            return if (p < lir.max_args)
+                                vm.ec.regs[lir.arg(@intCast(1 + i))]
+                            else
+                                vm.ec.stack[frame - (argc - p + 1)];
+                        }
+                    };
+
+                    if (def.kind == .iseq and a.has_rest) {
+                        // `*rest` callee: build its Array here from the forwarded args
+                        // (like the splat array-consuming path).
+                        const lead: usize = a.required;
+                        const post: usize = a.post;
+                        if (lead >= lir.max_args) {
+                            self.ec.sp = sp;
+                            const err = self.rt.raisef(self.rt.eNotImplementedError, "more than {d} required parameters before a splat is not supported yet", .{lir.max_args - 1});
+                            try self.intoHandler(err, cursor, entry_sp);
+                            continue :vm v.opAt(pc);
+                        }
+                        self.ec.sp = sp;
+                        if (fwd_count < lead + post) {
+                            const err = self.rt.raiseArityAtLeast(fwd_count, lead + post);
+                            try self.intoHandler(err, cursor, entry_sp);
+                            continue :vm v.opAt(pc);
+                        }
+                        const scope = self.rt.heap.scope();
+                        defer scope.release();
+                        // Rest is everything from `lead` on; the callee's prologue pops
+                        // the trailing `post` off the end.
+                        const rest = scope.holdRef(try RArray.init(&self.rt.heap, fwd_count - lead, self.rt.cArray));
+                        var i = lead;
+                        while (i < fwd_count) : (i += 1) {
+                            try rest.get().cast(RArray).push(&self.rt.heap, Fwd.at(self, fp, fwd_argc, first, i));
+                        }
+                        // Fill lead registers; only overflow→register cases need a move.
+                        var k: usize = 0;
+                        while (k < lead) : (k += 1) {
+                            if (first + k >= lir.max_args) regs[lir.arg(@intCast(1 + k))] = Fwd.at(self, fp, fwd_argc, first, k);
+                        }
+                        self.ec.pending_rest = rest.get();
+                        given = @intCast(fwd_count);
+                        // Nothing spilled, but the dynamic `dropargs` still wants a slot.
+                        if (sp + 1 > self.ec.stack.len) {
+                            try self.intoHandler(self.overflow(), cursor, entry_sp);
+                            continue :vm v.opAt(pc);
+                        }
+                        self.ec.stack[sp] = Value.fromInt(0);
+                        sp += 1;
+                        v.reload();
+                    } else {
+                        // Fixed / native callee: relocate the overflow tail into arg regs
+                        // + stack. `given` drives arity; no runtime count is carried.
+                        self.ec.sp = sp;
+                        var pushed: usize = 0;
+                        var p: usize = lir.max_args;
+                        while (p < fwd_argc) : (p += 1) {
+                            const val = self.ec.stack[fp - (fwd_argc - p + 1)];
+                            const dst = p - s;
+                            if (dst < lir.max_args) {
+                                regs[lir.arg(@intCast(dst))] = val;
+                            } else {
+                                if (sp + 1 > self.ec.stack.len) {
+                                    try self.intoHandler(self.overflow(), cursor, entry_sp);
+                                    continue :vm v.opAt(pc);
+                                }
+                                self.ec.stack[sp] = val;
+                                sp += 1;
+                                pushed += 1;
+                            }
+                        }
+                        if (sp + 1 > self.ec.stack.len) {
+                            try self.intoHandler(self.overflow(), cursor, entry_sp);
+                            continue :vm v.opAt(pc);
+                        }
+                        self.ec.stack[sp] = Value.fromInt(@intCast(pushed));
+                        sp += 1;
+                        given = @intCast(fwd_count);
+                        v.reload();
+                    }
+                }
                 // Caller has a splat: `foo(*args)`
-                if (info.flags.has_splat) {
+                else if (info.flags.has_splat) {
                     // def foo(a, b, *c, d)
                     //            |   ^  <- splat_slot
                     //            argc?
@@ -814,7 +922,6 @@ pub const VM = struct {
                         while (k < lead) : (k += 1) regs[lir.arg(@intCast(k + 1))] = held.ptr().get(@intCast(k - prefix)) catch unreachable;
 
                         self.ec.pending_rest = rest.get();
-                        self.ec.pending_call_info = (CallInfo{ .name = info.name, .argc = @intCast(lead + 1), .flags = info.flags }).toValue();
                         // The generic arity check below wants the real total (≥ min).
                         given = @intCast(total);
                         // Nothing spilled, but the caller still emits a dynamic
@@ -852,11 +959,6 @@ pub const VM = struct {
                         sp += 1;
 
                         given = @intCast(splat_slot - 1 + n);
-                        self.ec.pending_call_info = (CallInfo{
-                            .name = info.name,
-                            .argc = @intCast(given + 1),
-                            .flags = info.flags,
-                        }).toValue();
                     }
                 }
 
@@ -910,9 +1012,7 @@ pub const VM = struct {
                         // `private` reading the class body's cref) reads it through
                         // `self.ec.fp`, which `leave` does not otherwise keep current.
                         self.ec.fp = fp;
-                        // Stage the block for `VM.block()`: a native gets no frame,
-                        // so this EC slot is the only place it can read the block it
-                        // was passed (e.g. `Class#new` forwarding it to `initialize`).
+                        // A native gets no frame, so `VM.block()` reads its block here.
                         self.ec.passed_block = if (info.flags.has_block) regs[lir.blk_transfer] else .qnil;
                         const func: NativeFn = @ptrFromInt(def.func());
                         const result = func(self.rt, regs[0], regs[1 .. given + 1]) catch |err| {
@@ -1442,22 +1542,7 @@ pub const VM = struct {
             },
             .ldrlayout => {
                 const x: ParamLayout = @bitCast(v.words[pc]);
-                const ret_pc: usize = @intCast(self.ec.stack[fp + frame_ret_pc].toInt());
-                if (ret_pc == 0) { // Caller is a Zig frame
-                    regs[x.dst] = self.ec.pending_call_info;
-                } else {
-                    const caller_fp: usize = @intCast(self.ec.stack[fp + frame_prev_fp].toInt());
-                    const caller_iseq = method_mod.codeIseq(self.ec.stack[caller_fp + frame_method]).cast(RISeq);
-                    const call: Call = @bitCast(caller_iseq.insns()[ret_pc - 1]);
-                    const static_ci = caller_iseq.callInfoSlice()[call.ci];
-                    // A splat call's real argument count is only known once the VM
-                    // unpacks the array, which it stashed in `pending_call_info`. The
-                    // static call-site `argc` counts the splat Array as one argument.
-                    regs[x.dst] = if (CallInfo.fromValue(static_ci).flags.has_splat)
-                        self.ec.pending_call_info
-                    else
-                        static_ci;
-                }
+                regs[x.dst] = self.incomingCallInfo(fp);
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
@@ -1469,8 +1554,9 @@ pub const VM = struct {
             .gather_rest => {
                 const x: GatherRest = @bitCast(v.words[pc]);
                 const info = CallInfo.fromValue(regs[x.layout]);
-                // A splat call already built the rest Array (array-consuming path);
-                // the positional lead was filled into registers, so just take it.
+                // A splat or `...` forward call already built the rest Array at the
+                // boundary (array-consuming path) and left it in `pending_rest`; the
+                // positional lead was filled into registers, so just take it.
                 if (info.flags.has_splat) {
                     regs[x.dst] = self.ec.pending_rest;
                     self.ec.pending_rest = Value.absent;
@@ -2037,7 +2123,7 @@ const Pools = struct {
     /// Intern the call's name, pack its static metadata into one `CallInfo`, and return
     /// its index — deduped by content, since two call sites that agree on name, argc, and
     /// flags can share one entry (and, later, one call cache).
-    fn callInfoIndex(self: *Pools, name: []const u8, argc: u8, has_block: bool, self_call: bool, is_super: bool, has_splat: bool, kw_names: []const []const u8) !u16 {
+    fn callInfoIndex(self: *Pools, name: []const u8, argc: u8, has_block: bool, self_call: bool, is_super: bool, has_splat: bool, has_forward: bool, kw_names: []const []const u8) !u16 {
         // Intern the keyword names into `SymbolId`s once; they are already sorted by the
         // compiler, so the boundary can compare them against the callee's list directly.
         const kw_ids: []const SymbolId = if (kw_names.len == 0) &.{} else blk: {
@@ -2048,7 +2134,7 @@ const Pools = struct {
         const info: CallInfo = .{
             .name = try self.rt.intern(name),
             .argc = argc,
-            .flags = .{ .has_block = has_block, .self_call = self_call, .is_super = is_super, .has_splat = has_splat, .has_kw = kw_names.len > 0 },
+            .flags = .{ .has_block = has_block, .self_call = self_call, .is_super = is_super, .has_splat = has_splat, .has_forward = has_forward, .has_kw = kw_names.len > 0 },
         };
         for (self.call_infos.items, 0..) |entry, i| {
             if (@as(u56, @bitCast(entry.info)) == @as(u56, @bitCast(info)) and
@@ -2241,7 +2327,7 @@ fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
         }),
         .call => |x| @bitCast(Call{
             .op = .call,
-            .ci = try p.callInfoIndex(x.name, x.argc, x.has_block, x.self_call, x.super, x.has_splat, x.kw_names),
+            .ci = try p.callInfoIndex(x.name, x.argc, x.has_block, x.self_call, x.super, x.has_splat, x.has_forward, x.kw_names),
         }),
         .ldrlayout => |x| @bitCast(ParamLayout{ .op = .ldrlayout, .dst = try p.reg(x.dst) }),
         .gather_rest => |x| @bitCast(GatherRest{
@@ -2633,6 +2719,8 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
                 .has_block = info.flags.has_block,
                 .self_call = info.flags.self_call,
                 .super = info.flags.is_super,
+                .has_splat = info.flags.has_splat,
+                .has_forward = info.flags.has_forward,
             } };
         },
         .push2 => |x| .{ .push2 = .{ .a = x.a, .b = x.b } },

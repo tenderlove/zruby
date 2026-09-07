@@ -906,6 +906,11 @@ pub const Runtime = struct {
 
         if (target.isFrozen()) return self.raiseFrozen(target);
 
+        const visibility = if (id == self.id_initialize)
+            .private
+        else
+            cref.cast(RCRef).visibility;
+
         // All three are the caller's by-value copies — for the VM prong, registers and
         // a pool slot it read before this call. `defineEntry` holds each of them
         // across the two allocations and the table insert.
@@ -913,7 +918,7 @@ pub const Runtime = struct {
             target,
             id,
             .{ .iseq = .{ .iseq = is, .cref = cref } },
-            cref.cast(RCRef).visibility,
+            visibility,
         );
     }
 

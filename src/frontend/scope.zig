@@ -64,6 +64,17 @@ pub const Scope = struct {
     kw_names: []const []const u8 = &.{},
     is_block: bool = false,
     is_lambda: bool = false,
+    /// This scope is `def foo(...)`: its `...` args stay unreified (bound to the
+    /// `%fwd_arg_*`/`%fwd_ci`/`%fwd_block` synthetic locals) so a forwarding call
+    /// can pass them on without building an Array. `forward_first` is the first
+    /// forwarded parameter index (`required + 1`), matching `gather_rest`'s `first`.
+    is_forwarding: bool = false,
+    forward_first: u16 = 0,
+    /// The register-window incoming args of a `def foo(...)`, kept live so a
+    /// forwarding call can pass them on. `forward_ci` is the `param_layout` value
+    /// (the caller's CallInfo), used only when a call site has to reify them.
+    forward_slots: []const *Insn = &.{},
+    forward_ci: ?*Insn = null,
 
     /// Blocks and "rescue" force env to exist. We have to read / write locals
     /// in memory for those cases.
