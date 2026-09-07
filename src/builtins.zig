@@ -37,6 +37,7 @@ const features = [_]Feature{
     .{ .name = "io", .source = @embedFile("builtin/io.rb") },
     .{ .name = "file", .source = @embedFile("builtin/file.rb") },
     .{ .name = "require", .source = @embedFile("builtin/require.rb") },
+    .{ .name = "thread", .source = @embedFile("builtin/thread.rb") },
 };
 
 /// Compile and evaluate every builtin feature, in order. Called once per VM,

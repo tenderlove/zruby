@@ -116,6 +116,8 @@ pub const Runtime = struct {
     current_thread: Value = Value.absent,
     main_thread: Value = Value.absent,
 
+    scheduler: @import("scheduler.zig").Scheduler = .{},
+
     /// A copy of the environment captured at boot and exposed through `ENV`.
     environ_map: std.process.Environ.Map = undefined,
     environ_initialized: bool = false,
@@ -1506,6 +1508,9 @@ pub const Runtime = struct {
 
     pub fn deinit(self: *Runtime) void {
         self.deinitRoots();
+        // Frees the registry array only; the ECs it points at are owned by the VM
+        // (main_ec) and by their fibers.
+        self.scheduler.deinit(self.mem);
         self.heap.deinit();
         self.gc.deinit();
         self.mem.destroy(self);

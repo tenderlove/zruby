@@ -45,6 +45,9 @@ pub const table = [_]Builtin{
     .{ .name = "rb_file_expand_path", .func = &load.builtinFileExpandPath, .arity = 2 },
     .{ .name = "rb_respond_to", .func = &respondTo, .arity = 2 },
     .{ .name = "rb_is_nil", .func = &isNil, .arity = 1 },
+    .{ .name = "rb_thread_spawn", .func = &@import("thread.zig").RThread.spawnPrimitive, .arity = 2 },
+    .{ .name = "rb_thread_join", .func = &@import("thread.zig").RThread.joinPrimitive, .arity = 1 },
+    .{ .name = "rb_thread_pass", .func = &@import("thread.zig").RThread.passPrimitive, .arity = 0 },
 };
 
 pub const Inlined = enum {

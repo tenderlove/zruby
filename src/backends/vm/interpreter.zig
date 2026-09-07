@@ -151,7 +151,10 @@ pub const VM = struct {
     /// in `init`, torn down in `deinit`) but conceptually separate: everything that is
     /// not register/stack/frame execution state lives on it. See `runtime.zig`.
     rt: *Runtime,
-    ec: ExecutionContext,
+    /// The main thread's execution context
+    main_ec: ExecutionContext,
+    /// The execution context this VM is currently running against
+    ec: *ExecutionContext,
 
     pub fn init(mem: std.mem.Allocator) !*VM {
         if (!@import("builtin").is_test) @compileError("use initWithEnviron outside tests");
@@ -176,11 +179,15 @@ pub const VM = struct {
         // heap, collector and tables.
         errdefer rt.deinit();
 
-        vm.* = .{ .rt = rt, .ec = .{ .stack = stack } };
+        vm.* = .{ .rt = rt, .main_ec = .{ .stack = stack }, .ec = undefined };
+        vm.ec = &vm.main_ec;
         // Before the registration below, not after: a registered VM can have its
         // registers walked by a collection, and an unwritten one holds stray bytes.
         // `sp` is 0, so the stack walk is empty regardless.
-        @memset(std.mem.sliceAsBytes(&vm.ec.regs), Value.undef_fill_byte);
+        @memset(std.mem.sliceAsBytes(&vm.main_ec.regs), Value.undef_fill_byte);
+        // The main thread joins the scheduler (and thus the root set) before any
+        // allocation can collect. Its `Thread` object is wired in during bootstrap.
+        try rt.scheduler.setMain(mem, vm, &vm.main_ec);
         rt.gc.register(vm);
         try rt.bootstrap(environ);
 
@@ -203,16 +210,7 @@ pub const VM = struct {
     }
 
     pub fn forEachRoot(self: *VM, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *Value) void) void {
-        for (&self.ec.regs) |*slot| {
-            if (slot.isHeapObject()) visit(ctx, slot);
-        }
-        for (self.ec.stack[0..self.ec.sp]) |*slot| {
-            if (slot.isHeapObject()) visit(ctx, slot);
-        }
-        // Live between a splat call's setup and the callee's `gather_rest`.
-        if (self.ec.pending_rest.isHeapObject()) visit(ctx, &self.ec.pending_rest);
-        // Live for the duration of a native call that inspects its passed block.
-        if (self.ec.passed_block.isHeapObject()) visit(ctx, &self.ec.passed_block);
+        for (self.rt.scheduler.threads.items) |t| t.scanRoots(ctx, visit);
         self.rt.forEachRoot(ctx, visit);
     }
 
@@ -220,7 +218,7 @@ pub const VM = struct {
         // Withdraws the root registration and takes the heap, collector and tables down
         // with it — before the stack, since a heap result is a pointer into it.
         self.rt.deinit();
-        mem.free(self.ec.stack);
+        mem.free(self.main_ec.stack);
         mem.destroy(self);
     }
 

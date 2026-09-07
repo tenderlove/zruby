@@ -6,12 +6,17 @@ const Runtime = runtime.Runtime;
 const Error = runtime.Error;
 const interp = @import("backends/vm/interpreter.zig");
 const VM = interp.VM;
+const ExecutionContext = interp.ExecutionContext;
+const coroutine = @import("coroutine.zig");
 const Value = @import("value.zig").Value;
 const Heap = @import("heap.zig").Heap;
+const RString = @import("string.zig").RString;
 
 pub const RThread = struct {
     header: ObjectHeader,
     fields: Value,
+    /// The native scheduler state backing this Ruby `Thread`
+    state: ?*ThreadState = null,
 
     pub fn threadCurrent(rt: *Runtime, _: Value) Error!Value {
         return rt.current_thread;
@@ -43,12 +48,100 @@ pub const RThread = struct {
         return Value.fromHeapPtr(thread);
     }
 
+    fn threadAlloc(rt: *Runtime, class: Value) Error!Value {
+        return Self.init(&rt.heap, class);
+    }
+
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineSingletonMethod(rt.cThread, "current", threadCurrent);
         try rt.defineSingletonMethod(rt.cThread, "main", threadMain);
+        // `Thread.new` allocates a `.thread`-layout cell, then runs `Thread#initialize`
+        // (in builtin/thread.rb), which spawns the native thread via a Primitive.
+        try rt.defineAllocFunc(rt.cThread, threadAlloc);
 
         rt.main_thread = try Self.init(&rt.heap, rt.cThread);
         rt.current_thread = rt.main_thread;
+
+        // Wire the main `Thread` object to the scheduler's thread 0 (created in `VM.init`
+        // before bootstrap), so `Thread.current`/roots and the native state agree. A bare
+        // `bootedRuntime` (no VM) never called `setMain`, so there is no scheduler to link.
+        if (rt.scheduler.initialized) {
+            rt.scheduler.main.rthread = rt.main_thread;
+            rt.main_thread.cast(Self).state = rt.scheduler.main;
+        }
+    }
+
+    fn castThread(rt: *Runtime, v: Value) Error!*Self {
+        if (v.header().bits.layout != .thread) {
+            return rt.raisef(rt.eTypeError, "not a Thread: {s}", .{rt.nameOfClassOf(v)});
+        }
+        return v.cast(Self);
+    }
+
+    /// `Thread.new`'s Primitive (`args = { thread, body }`): create the native thread
+    /// state for the freshly allocated `Thread` running `body` (the block, as a `Proc`).
+    /// Enqueues it runnable; it runs when the current thread next yields (`join`/`pass`).
+    pub fn spawnPrimitive(rt: *Runtime, args: []const Value) Error!Value {
+        const th = try castThread(rt, args[0]);
+        const ts = rt.scheduler.spawn(rt.mem, args[0], args[1]) catch return error.OutOfMemory;
+        th.state = ts;
+        return Value.qnil;
+    }
+
+    /// `Thread#join`'s Primitive (`args = { thread }`): block until the thread finishes,
+    /// then return its value (or re-raise the exception it died of).
+    pub fn joinPrimitive(rt: *Runtime, args: []const Value) Error!Value {
+        const th = try castThread(rt, args[0]);
+        const ts = th.state orelse return rt.raiseWith(rt.eRuntimeError, "uninitialized thread");
+        return rt.scheduler.join(ts);
+    }
+
+    /// `Thread.pass`'s Primitive: yield to another runnable thread.
+    pub fn passPrimitive(rt: *Runtime, _: []const Value) Error!Value {
+        rt.scheduler.pass();
+        return Value.qnil;
+    }
+};
+
+/// A green thread's full state
+pub const ThreadState = struct {
+    vm: *VM,
+    ec: *ExecutionContext,
+    owns_ec: bool = false,
+    value_stack: ?[]Value = null,
+    cstack: ?coroutine.MappedStack = null,
+    context: coroutine.Context = .{},
+
+    /// Ruby values, all roots (scanned by `scanRoots`): the `Thread` object, the block it
+    /// runs, its result, and any exception it raised.
+    rthread: Value = Value.absent,
+    body: Value = Value.absent,
+    result: Value = Value.qnil,
+    exception: Value = Value.qnil,
+
+    status: Status = .runnable,
+    waiting_on: ?*ThreadState = null,
+    /// A non-Ruby error
+    escaped: ?Error = null,
+
+    pub const Status = enum { runnable, running, blocked, finished };
+
+    /// Visit every root this thread holds: its execution context (registers, live value
+    /// stack, pending rest/block) and its Ruby values. Called by `VM.forEachRoot` for
+    /// every live thread.
+    pub fn scanRoots(self: *ThreadState, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *Value) void) void {
+        for (&self.ec.regs) |*slot| {
+            if (slot.isHeapObject()) visit(ctx, slot);
+        }
+        for (self.ec.stack[0..self.ec.sp]) |*slot| {
+            if (slot.isHeapObject()) visit(ctx, slot);
+        }
+        if (self.ec.pending_rest.isHeapObject()) visit(ctx, &self.ec.pending_rest);
+        // Live for the duration of a native call that inspects its passed block.
+        if (self.ec.passed_block.isHeapObject()) visit(ctx, &self.ec.passed_block);
+        inline for (.{ &self.rthread, &self.body, &self.result, &self.exception }) |slot| {
+            if (slot.isHeapObject()) visit(ctx, slot);
+        }
     }
 };
 
@@ -79,4 +172,109 @@ test "Thread.current == Thread.main" {
 
     const result = try vm.evalString(mem, "Thread.current == Thread.main");
     try testing.expectEqual(Value.qtrue, result);
+}
+
+test "Thread.new runs its block on a green thread; #value returns the result" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // The body runs on its own fiber stack when `#value` (via `join`) drives the scheduler.
+    try testing.expectEqual(@as(i64, 42), (try vm.evalString(mem, "Thread.new { 40 + 2 }.value")).toInt());
+    // `#join` returns the thread itself.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\t = Thread.new { 1 }
+        \\t.join.equal?(t)
+    ));
+}
+
+test "several threads run and join, sharing state through a global" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // Five threads each bump a global. The blocks passed to `while`/`each` run
+    // synchronously on the main stack, so capturing `ts` there is fine; only the *thread*
+    // bodies must avoid enclosing-local capture, and these touch only the global.
+    const counter = try vm.evalString(mem,
+        \\$counter = 0
+        \\ts = []
+        \\i = 0
+        \\while i < 5
+        \\  ts << Thread.new { $counter = $counter + 1 }
+        \\  i = i + 1
+        \\end
+        \\ts.each { |t| t.join }
+        \\$counter
+    );
+    try testing.expectEqual(@as(i64, 5), counter.toInt());
+}
+
+test "Thread.pass cooperatively interleaves runnable threads round-robin" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // Two threads each append, yield, then append again. Shared state is a global (block
+    // capture of enclosing locals is not yet supported). Round-robin ordering is exact:
+    // a1 runs and yields, b1 runs and yields, then a2, then b2.
+    const order = try vm.evalString(mem,
+        \\$log = []
+        \\a = Thread.new { $log << "a1"; Thread.pass; $log << "a2" }
+        \\b = Thread.new { $log << "b1"; Thread.pass; $log << "b2" }
+        \\a.join
+        \\b.join
+        \\$log.inspect
+    );
+    try testing.expectEqualStrings("[\"a1\", \"b1\", \"a2\", \"b2\"]", order.cast(RString).slice());
+}
+
+test "an exception raised in a thread re-raises when it is joined" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    try runtime.expectRaised(vm.rt, &vm.rt.eArgumentError, "boom", vm.evalString(mem,
+        \\Thread.new { raise ArgumentError, "boom" }.join
+    ));
+}
+
+test "Thread.current inside a spawned thread is that thread, not main" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.qfalse, try vm.evalString(mem, "Thread.new { Thread.current == Thread.main }.value"));
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "Thread.new { Thread.current.is_a?(Thread) }.value"));
+}
+
+test "a thread allocating heavily keeps its EC rooted across collections" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // Builds "0,1,...,49" by repeated concat entirely on the thread's stack. The growing
+    // string survives only because `forEachRoot` scans every thread's EC — and under a
+    // moving collector it stays correct only if the parked main's slots are rewritten in
+    // place while the thread runs. (Run under `-Dgc=mmtk` for the moving-GC proof.)
+    const result = try vm.evalString(mem,
+        \\Thread.new {
+        \\  s = ""
+        \\  i = 0
+        \\  while i < 50
+        \\    s = s + i.to_s
+        \\    i = i + 1
+        \\    s = s + "," if i < 50
+        \\  end
+        \\  s
+        \\}.value
+    );
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(mem);
+    var tmp: [8]u8 = undefined;
+    for (0..50) |n| {
+        if (n != 0) try buf.append(mem, ',');
+        try buf.appendSlice(mem, std.fmt.bufPrint(&tmp, "{d}", .{n}) catch unreachable);
+    }
+    try testing.expectEqualStrings(buf.items, result.cast(RString).slice());
 }
