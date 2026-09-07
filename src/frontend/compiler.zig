@@ -13,6 +13,10 @@ const Runtime = @import("../runtime.zig").Runtime;
 
 const c = @import("prism_c");
 
+/// Synthetic locals a `...` forwarding parameter binds
+const fwd_rest_local = "%fwd_rest";
+const fwd_block_local = "%fwd_block";
+
 const primitive = @import("../primitive.zig");
 const source = @import("../source.zig");
 const encoding = @import("../encoding.zig");
@@ -675,9 +679,16 @@ pub const Compiler = struct {
             .empty;
         defer params.deinit(cc.allocator);
 
+        const forwards = if (node.*.arguments) |an|
+            (an.*.base.flags & c.PM_ARGUMENTS_NODE_FLAGS_CONTAINS_FORWARDING) != 0
+        else
+            false;
+
         var literal_block = false;
         const block_op: ?*Insn = if (node.*.block) |blk_node|
             try cc.compileBlockOperand(scope, blk_node, &literal_block)
+        else if (forwards)
+            try scope.readVariable(fwd_block_local, scope.currentBlock())
         else
             null;
 
@@ -709,7 +720,19 @@ pub const Compiler = struct {
         const args = argnode.*.arguments.nodes[0..arg_size];
 
         for (args, 0..) |arg, i| {
-            if (c.PM_NODE_TYPE(arg) == c.PM_SPLAT_NODE) {
+            if (c.PM_NODE_TYPE(arg) == c.PM_FORWARDING_ARGUMENTS_NODE) {
+                // `bar(...)`: splat the positionals the prologue gathered into
+                // `%fwd_rest`. It is always the sole argument (prism only ever emits
+                // it alone), so no other arg can precede or follow. The block half is
+                // forwarded by `compileCallNode`, which sees the same node flag.
+                if (i != 0 or args.len != 1) return error.NotImplementedError;
+                const rest = try scope.readVariable(fwd_rest_local, scope.currentBlock());
+                // Already an Array from the gather; `coerceToArray` is a proven-layout
+                // pass-through that also re-asserts it for the splat machinery.
+                splat_param = try self.coerceToArray(scope, rest);
+                try params.append(self.allocator, splat_param);
+                flags.has_splat = true;
+            } else if (c.PM_NODE_TYPE(arg) == c.PM_SPLAT_NODE) {
                 // A second splat would need a runtime array concat; not yet.
                 if (flags.has_splat) _ = try self.notImplemented(@ptrCast(arg));
                 const splat: *const c.pm_splat_node_t = @ptrCast(arg);
@@ -1038,10 +1061,15 @@ pub const Compiler = struct {
             keywords_list = &params.*.keywords;
             posts_list = &params.*.posts;
 
+            const forwarding = if (params.*.keyword_rest) |kr|
+                c.PM_NODE_TYPE(kr) == c.PM_FORWARDING_PARAMETER_NODE
+            else
+                false;
+
             scope.arity = .{
                 .required = @intCast(params.*.requireds.size),
                 .post = @intCast(params.*.posts.size),
-                .has_rest = params.*.rest != null,
+                .has_rest = params.*.rest != null or forwarding,
             };
             if (params.*.posts.size > 0 and params.*.rest == null) return error.NotImplementedError;
 
@@ -1102,11 +1130,18 @@ pub const Compiler = struct {
             // the rest. `param_layout` recovers the caller's argument count; `gather_rest`
             // reads the register-resident arguments (`getparam(first..max_args-1)`, listed
             // so the allocator keeps those arg registers live) plus any stack overflow.
-            if (params.*.rest) |rest_node| {
+            // The local the gathered rest binds to: a named `*rest`, or the synthetic
+            // `%fwd_rest` a `...` forwarding parameter reads back at the call site.
+            const rest_name: ?[]const u8 = if (params.*.rest) |rest_node| blk: {
                 if (params.*.optionals.size > 0) return error.NotImplementedError;
                 if (c.PM_NODE_TYPE(rest_node) != c.PM_REST_PARAMETER_NODE) return error.NotImplementedError;
                 const rp: *const c.pm_rest_parameter_node_t = @ptrCast(rest_node);
                 if (rp.*.name == 0) return error.NotImplementedError; // anonymous `*`
+                break :blk cc.stringFromId(rp.*.name);
+            } else if (forwarding) fwd_rest_local else null;
+
+            if (rest_name) |bind_name| {
+                if (params.*.optionals.size > 0) return error.NotImplementedError;
 
                 const first = param_base + params.*.requireds.size;
 
@@ -1136,7 +1171,7 @@ pub const Compiler = struct {
                     }
                 }
 
-                try scope.writeVariable(cc.stringFromId(rp.*.name), scope.currentBlock(), gathered);
+                try scope.writeVariable(bind_name, scope.currentBlock(), gathered);
             }
 
             // `def foo(&b)`: an RBlock is first-class, so reifying the block
@@ -1146,6 +1181,10 @@ pub const Compiler = struct {
                 if (blk_param.*.name == 0) return error.NotImplementedError; // anonymous `&`
                 const name = cc.stringFromId(blk_param.*.name);
                 try scope.writeVariable(name, scope.currentBlock(), try scope.pushLoadBlock());
+            }
+
+            if (forwarding) {
+                try scope.writeVariable(fwd_block_local, scope.currentBlock(), try scope.pushLoadBlock());
             }
         }
 
