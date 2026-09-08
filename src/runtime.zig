@@ -1478,7 +1478,9 @@ pub const Runtime = struct {
                 if (slot.isHeapObject()) visit(ctx, slot);
             }
         }
-        for (self.heap.handles[0..self.heap.handle_len]) |*slot| {
+        // The per-thread handle stacks are scanned via each thread's `scanRoots`; this is
+        // only the default stack, used before a VM boots and for a bare heap.
+        for (self.heap.default_handles.handles[0..self.heap.default_handles.len]) |*slot| {
             if (slot.isHeapObject()) visit(ctx, slot);
         }
     }

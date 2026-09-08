@@ -126,6 +126,10 @@ pub const ExecutionContext = struct {
     pending_call_info: Value = Value.absent,
     pending_rest: Value = Value.absent,
     passed_block: Value = .qnil,
+    /// This thread's handle stack: the roots native code holds across allocations/parks.
+    /// Per-thread so it survives a park without interleaving with other threads. The Heap
+    /// points `active` here while this thread runs; `scanRoots` walks it every collection.
+    handle_stack: Heap.HandleStack = .{},
 };
 
 pub const VM = struct {
@@ -181,6 +185,7 @@ pub const VM = struct {
 
         vm.* = .{ .rt = rt, .main_ec = .{ .stack = stack }, .ec = undefined };
         vm.ec = &vm.main_ec;
+        rt.heap.active = &vm.main_ec.handle_stack;
         // Before the registration below, not after: a registered VM can have its
         // registers walked by a collection, and an unwritten one holds stray bytes.
         // `sp` is 0, so the stack walk is empty regardless.

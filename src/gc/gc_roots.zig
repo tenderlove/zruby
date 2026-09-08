@@ -70,7 +70,7 @@ export fn zruby_scan_roots(visit_ctx: *anyopaque, visit: CVisit) callconv(.c) vo
     // The handle stack is a second, equally-precise root source: the address of
     // each live slot, handed to MMTk exactly like a frame slot.
     if (heap_root_source) |h| {
-        for (h.handles[0..h.handle_len]) |*slot| {
+        for (h.default_handles.handles[0..h.default_handles.len]) |*slot| {
             // Filtered like every other root source: a caller hands whatever it has
             // to `holdRef` without testing it, so a handle naming an immediate is
             // ordinary and must not reach MMTk as an `ObjectReference`.

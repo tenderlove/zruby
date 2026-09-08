@@ -6,19 +6,25 @@ const handle = @import("handle.zig");
 pub const Heap = struct {
     pub const handle_cap: u32 = 256;
 
+    pub const HandleStack = struct {
+        handles: [handle_cap]Value = undefined,
+        len: u32 = 0,
+    };
+
     gc: *Gc,
 
-    /// The handle stack: the object model's root slots for values that must
-    /// survive an allocation. Walked in full by every collection — see
-    /// `Runtime.forEachRoot` and `gc_roots.zruby_scan_roots`. Contiguous
-    /// `Value`s, so a walk reads eight roots per cache line and hands out
-    /// `&handles[i]` for a moving plan to rewrite.
-    handles: [handle_cap]Value = undefined,
-    handle_len: u32 = 0,
+    /// The handle stack of the currently running thread.
+    active: ?*HandleStack = null,
+    default_handles: HandleStack = .{},
     allocation_count: u64 = 0,
 
     pub fn init(gc: *Gc) Heap {
         return .{ .gc = gc };
+    }
+
+    /// The stack `scope`/`Local` operate on: the running thread's, or the default.
+    pub inline fn handleStack(self: *Heap) *HandleStack {
+        return self.active orelse &self.default_handles;
     }
 
     /// Open a handle scope. Everything held through the returned scope is released
@@ -30,16 +36,17 @@ pub const Heap = struct {
     /// const cls = scope.holdRef(class);
     /// ```
     pub fn scope(self: *Heap) handle.Scope {
-        return .{ .heap = self, .mark = self.handle_len };
+        return .{ .heap = self, .mark = self.handleStack().len };
     }
 
     /// Push `v` onto the handle stack and return its index. Called by
     /// `handle.Scope.hold`; the index is what a `Local` carries.
     pub fn pushHandle(self: *Heap, v: Value) u32 {
-        std.debug.assert(self.handle_len < handle_cap);
-        const index = self.handle_len;
-        self.handles[index] = v;
-        self.handle_len = index + 1;
+        const stack = self.handleStack();
+        std.debug.assert(stack.len < handle_cap);
+        const index = stack.len;
+        stack.handles[index] = v;
+        stack.len = index + 1;
         return index;
     }
 

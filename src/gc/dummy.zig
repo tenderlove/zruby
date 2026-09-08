@@ -510,7 +510,7 @@ pub const Gc = struct {
         // empty, so it is a no-op in practice today; it keeps the two collectors'
         // root sets identical and stays correct if this one ever becomes
         // alloc-triggered.
-        for (heap.handles[0..heap.handle_len]) |*slot| {
+        for (heap.default_handles.handles[0..heap.default_handles.len]) |*slot| {
             // Immediates are skipped, not rejected: a caller hands whatever it has
             // to `holdRef` without testing it, so a handle naming a non-object is
             // ordinary.
@@ -641,7 +641,7 @@ pub const Gc = struct {
         }.f;
 
         roots.forEachRoot(self, forward);
-        for (heap.handles[0..heap.handle_len]) |*slot| forward(self, slot);
+        for (heap.default_handles.handles[0..heap.default_handles.len]) |*slot| forward(self, slot);
         // Walking the *new* copies. Their reference slots still hold old
         // addresses at this point, but nothing here dereferences a reference —
         // `forEachReference` switches on the layout byte and reads lengths, all of

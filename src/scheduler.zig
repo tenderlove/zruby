@@ -140,6 +140,7 @@ pub const Scheduler = struct {
             self.current = t;
             t.status = .running;
             self.vm.ec = t.ec;
+            self.vm.rt.heap.active = &t.ec.handle_stack;
             self.vm.rt.current_thread = t.rthread;
             // Runs `t` until it yields back here (pass/join/finish).
             coroutine.transfer(&self.sched_context, &t.context);
