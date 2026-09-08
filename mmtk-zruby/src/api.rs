@@ -88,10 +88,19 @@ pub extern "C" fn mmtk_zruby_init(heap_size: usize) {
 #[no_mangle]
 pub extern "C" fn mmtk_zruby_alloc(size: usize, align: usize) -> *mut u8 {
     let mutator = global_mutator();
-    let addr = memory_manager::alloc::<ZRubyVM>(mutator, size, align, 0, AllocationSemantics::Default);
+    // An object larger than the plan's max non-LOS size cannot fit in an Immix block, so
+    // it must go to the large-object space. Without this the Immix allocator loops trying
+    // to acquire a block big enough and overflows the C stack — the failure mode for a
+    // deep backtrace or any other large allocation.
+    let semantics = if size > mmtk_instance().get_plan().constraints().max_non_los_default_alloc_bytes {
+        AllocationSemantics::Los
+    } else {
+        AllocationSemantics::Default
+    };
+    let addr = memory_manager::alloc::<ZRubyVM>(mutator, size, align, 0, semantics);
     // Nominate the start as the object reference and record allocation metadata.
     let object = unsafe { ObjectReference::from_raw_address_unchecked(addr) };
-    memory_manager::post_alloc::<ZRubyVM>(mutator, object, size, AllocationSemantics::Default);
+    memory_manager::post_alloc::<ZRubyVM>(mutator, object, size, semantics);
     addr.to_mut_ptr::<u8>()
 }
 
