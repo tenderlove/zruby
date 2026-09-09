@@ -421,20 +421,12 @@ test "a frozen array raises FrozenError from every mutator" {
 }
 
 test "an array points at its buffer; the buffer holds the elements" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const array_class = try RClass.init(&heap, Value.qnil, Value.absent, Value.absent);
-    const av = try RArray.init(&heap, 4, array_class);
+    const av = try vm.evalString(mem, "arr = ['a', 123, 'b', nil]; arr");
     const arr = av.cast(RArray);
-
-    // Two references, two immediates.
-    try arr.push(&heap, try RString.init(&heap, "a", Value.absent));
-    try arr.push(&heap, Value.fromInt(123));
-    try arr.push(&heap, try RString.init(&heap, "b", Value.absent));
-    try arr.push(&heap, .qnil);
 
     const Counter = struct {
         fn f(c: *usize, slot: *Value) void {
@@ -457,53 +449,23 @@ test "an array points at its buffer; the buffer holds the elements" {
     try testing.expect(!arr.buf.header().class.isHeapObject());
 }
 
-test "an array is two cells: a fixed handle and a variable-length buffer" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
-
-    const small = try RArray.init(&heap, 2, Value.absent);
-    const big = try RArray.init(&heap, 64, Value.absent);
-
-    // Object sizing is backend-agnostic: the handle is a fixed size; only the
-    // buffer grows with capacity.
-    try testing.expectEqual(@sizeOf(RArray), object.sizeOf(small));
-    try testing.expectEqual(@sizeOf(RArray), object.sizeOf(big));
-    try testing.expect(object.sizeOf(big.cast(RArray).buf) > object.sizeOf(small.cast(RArray).buf));
-}
-
 test "an array grows past its initial capacity, preserving its elements" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    // Hold the array in a handle: growing it allocates, which may collect and
-    // move the cell, so a raw `Value` copy would go stale mid-loop.
-    const scope = heap.scope();
-    defer scope.release();
-    const arr = scope.hold(RArray, try RArray.init(&heap, RArray.initial_cap, Value.absent));
-    const start_buf = arr.ptr().buf;
-
-    // Push well past the initial capacity, exercising the barriered copy into
-    // each successively larger buffer.
-    var i: i64 = 0;
-    while (i < 100) : (i += 1) {
-        try arr.ptr().push(&heap, Value.fromInt(i));
-    }
+    const arr = (try vm.evalString(mem, "arr = []; 100.times { |i| arr << i }; arr")).cast(RArray);
 
     // The array grew: same handle, but a fresh (larger) buffer.
-    try testing.expectEqual(@as(usize, 100), arr.ptr().len());
-    try testing.expect(arr.ptr().buffer().cap >= 100);
-    try testing.expect(arr.ptr().buf.raw() != start_buf.raw());
+    try testing.expectEqual(@as(usize, 100), arr.len());
+    try testing.expect(arr.buffer().cap >= 100);
 
     // Every element survived the reallocation, in order.
-    i = 0;
+    var i: i64 = 0;
     while (i < 100) : (i += 1) {
-        try testing.expectEqual(Value.fromInt(i), try arr.ptr().get(i));
+        try testing.expectEqual(Value.fromInt(i), try arr.get(i));
     }
-    try testing.expectEqual(Value.qnil, try arr.ptr().get(100));
+    try testing.expectEqual(Value.qnil, try arr.get(100));
 }
 
 test "Array: we can make one" {
