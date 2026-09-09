@@ -596,17 +596,13 @@ pub fn forEachReference(
             if (cref.class_or_self.isHeapObject()) visit(ctx, &cref.class_or_self);
             if (cref.next.isHeapObject()) visit(ctx, &cref.next);
         },
-        // Four of the five fields: a block keeps its bytecode, lexical scope,
-        // receiver, and its creator's block alive for as long as it is itself
-        // reachable. `ep` is deliberately absent — it is a fixnum stack offset,
-        // not a heap reference, and the frame it points into is kept alive by the
-        // value stack root scan, not by the block.
         .block => {
             const blk = v.cast(RBlock);
             if (blk.iseq.isHeapObject()) visit(ctx, &blk.iseq);
             if (blk.cref.isHeapObject()) visit(ctx, &blk.cref);
             if (blk.self.isHeapObject()) visit(ctx, &blk.self);
             if (blk.block.isHeapObject()) visit(ctx, &blk.block);
+            if (blk.ep.isHeapObject()) visit(ctx, &blk.ep);
         },
         .iseq => {
             const iseq = v.cast(RISeq);

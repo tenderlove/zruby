@@ -36,8 +36,11 @@ pub const RArray = struct {
     /// `Array#<<`
     fn arrayPush(rt: *Runtime, recv: Value, v: Value) Error!Value {
         if (recv.isFrozen()) return rt.raiseFrozen(recv);
-        try recv.cast(Self).push(&rt.heap, v);
-        return recv;
+        const scope = rt.heap.scope();
+        defer scope.release();
+        const held = scope.holdRef(recv);
+        try held.get().cast(Self).push(&rt.heap, v);
+        return held.get();
     }
 
     /// `Array#dup`: a shallow, mutable copy.

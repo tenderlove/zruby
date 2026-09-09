@@ -313,9 +313,11 @@ pub const RBlock = struct {
     block: Value,
     ep: Value,
 
-    /// All four references are the caller's by-value copies, invisible to the
+    /// All references are the caller's by-value copies, invisible to the
     /// collector — held, then read back, the same shape as `RMethod.initISeq`.
-    /// `ep` is an immediate (a fixnum offset or qnil), so it needs no holding.
+    /// `ep` is usually an immediate (a fixnum stack offset or qnil), but for a
+    /// block over an escaped frame it is the env `ArrayBuffer` — a heap reference,
+    /// so it is held like the rest (`holdRef` passes immediates through untouched).
     /// `class` is `Proc` so a block that escapes as a value dispatches `#call`;
     /// blocks that only serve `yield` never read it.
     pub fn init(mem: *Heap, class: Value, iseq: Value, cref: Value, self_v: Value, block: Value, ep: Value) !Value {
@@ -326,6 +328,7 @@ pub const RBlock = struct {
         const cr = scope.holdRef(cref);
         const slf = scope.holdRef(self_v);
         const blk = scope.holdRef(block);
+        const en = scope.holdRef(ep);
 
         const words = try mem.allocCell(@sizeOf(RBlock));
         const b: *RBlock = @ptrCast(words.ptr);
@@ -335,7 +338,7 @@ pub const RBlock = struct {
             .cref = cr.get(),
             .self = slf.get(),
             .block = blk.get(),
-            .ep = ep,
+            .ep = en.get(),
         };
         return Value.fromHeapPtr(b);
     }

@@ -40,9 +40,11 @@ test "ENV#[] returns the value for a present key" {
     const scope = rt.heap.scope();
     defer scope.release();
 
-    const env = rt.constGet(try rt.intern("ENV")).?;
+    // Root `env` too: the `newString` below can compact and move the ENV object,
+    // and a bare local copy would be left dangling before `callRuby` reads it.
+    const env = scope.holdRef(rt.constGet(try rt.intern("ENV")).?);
     const key = scope.holdRef(try rt.newString("ZRUBY_ENV_TEST"));
-    const result = try rt.callRuby(env, "[]", &.{key.get()});
+    const result = try rt.callRuby(env.get(), "[]", &.{key.get()});
     try testing.expect(result.isString());
     try testing.expectEqualStrings("hello", result.cast(RString).slice());
 }
@@ -54,9 +56,9 @@ test "ENV#[] returns nil for a missing key" {
     const scope = rt.heap.scope();
     defer scope.release();
 
-    const env = rt.constGet(try rt.intern("ENV")).?;
+    const env = scope.holdRef(rt.constGet(try rt.intern("ENV")).?);
     const key = scope.holdRef(try rt.newString("ZRUBY_ENV_DEFINITELY_UNSET_KEY"));
-    try testing.expectEqual(Value.qnil, try rt.callRuby(env, "[]", &.{key.get()}));
+    try testing.expectEqual(Value.qnil, try rt.callRuby(env.get(), "[]", &.{key.get()}));
 }
 
 test "ENV#[] raises TypeError for a non-string key" {

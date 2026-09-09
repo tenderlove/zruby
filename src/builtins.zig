@@ -888,13 +888,21 @@ test "a literal reaches the runtime in its source file's encoding" {
     );
     try testing.expectEqual(encoding.Index.ascii_8bit, forced_binary.encodingIndex());
 
-    // `__ENCODING__` is the same shared object `Encoding.find` hands back.
-    const enc = try vm.evalString(mem,
+    // `__ENCODING__` is the same shared object `Encoding.find` hands back. Root it:
+    // the `Encoding.find` eval below allocates and can relocate the shared object, so
+    // a bare local copy would compare a stale address against the forwarded one.
+    const scope = vm.rt.heap.scope();
+    defer scope.release();
+    const enc = scope.holdRef(try vm.evalString(mem,
         \\# encoding: koi8-r
         \\__ENCODING__
-    );
-    try testing.expectEqual(encoding.Index.koi8_r, encoding.REncoding.indexOf(enc).?);
-    try testing.expectEqual(enc, try vm.evalString(mem, "Encoding.find(\"KOI8-R\")"));
+    ));
+    try testing.expectEqual(encoding.Index.koi8_r, encoding.REncoding.indexOf(enc.get()).?);
+    // Run the allocating eval *before* reading the handle: it can relocate the shared
+    // encoding object, and `enc.get()` must be re-read afterwards so both name the
+    // forwarded address rather than a snapshot taken before the move.
+    const found = try vm.evalString(mem, "Encoding.find(\"KOI8-R\")");
+    try testing.expectEqual(enc.get(), found);
 }
 
 test "a symbol's string is US-ASCII when its name is" {

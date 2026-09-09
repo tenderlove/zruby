@@ -768,12 +768,17 @@ pub const VM = struct {
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.opAt(pc);
                 }
-                const target = self.rt.resolveZSuper(self.rt.classOf(regs[0]), mv) orelse {
+                // `var`: the arg-gathering allocations below (a `*rest` callee's Array)
+                // can compact the heap and relocate the `RMethod`/`RMethodDef` cells.
+                // Neither `target` nor `def` is a GC root yet — the callee's method is
+                // only rooted once stored in its frame — so those paths hold `target`
+                // and reload both from the handle afterward.
+                var target = self.rt.resolveZSuper(self.rt.classOf(regs[0]), mv) orelse {
                     const err = self.rt.raiseNoMethod(regs[0], info.name);
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.opAt(pc);
                 };
-                const def = target.cast(RMethod).body();
+                var def = target.cast(RMethod).body();
 
                 var given = info.argc - 1;
                 // `bar(...)`: forward this frame's args past its leading requireds
@@ -821,6 +826,13 @@ pub const VM = struct {
                         }
                         const scope = self.rt.heap.scope();
                         defer scope.release();
+                        // Building the Array can collect and move the callee's method;
+                        // hold it and reload `def`/`target` before this block releases.
+                        const held_target = scope.holdRef(target);
+                        defer {
+                            target = held_target.get();
+                            def = target.cast(RMethod).body();
+                        }
                         // Rest is everything from `lead` on; the callee's prologue pops
                         // the trailing `post` off the end.
                         const rest = scope.holdRef(try RArray.init(&self.rt.heap, fwd_count - lead, self.rt.cArray));
@@ -904,6 +916,13 @@ pub const VM = struct {
                         self.ec.sp = sp;
                         const scope = self.rt.heap.scope();
                         defer scope.release();
+                        // Building the rest Array can collect and move the callee's
+                        // method; hold it and reload `def`/`target` before release.
+                        const held_target = scope.holdRef(target);
+                        defer {
+                            target = held_target.get();
+                            def = target.cast(RMethod).body();
+                        }
                         const held = scope.hold(RArray, regs[splat_slot]);
                         const total = prefix + held.ptr().len();
                         if (total < lead + post) {
