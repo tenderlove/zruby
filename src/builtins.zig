@@ -13,6 +13,7 @@ const RMethodObj = @import("method.zig").RMethodObj;
 const RtError = @import("runtime.zig").Error;
 const expectRaised = @import("runtime.zig").expectRaised;
 const encoding = @import("encoding.zig");
+const primitive = @import("primitive.zig");
 
 /// One builtin feature: a name for failure reports and the embedded source.
 const Feature = struct {
@@ -38,7 +39,12 @@ const features = [_]Feature{
     .{ .name = "file", .source = @embedFile("builtin/file.rb") },
     .{ .name = "require", .source = @embedFile("builtin/require.rb") },
     .{ .name = "thread", .source = @embedFile("builtin/thread.rb") },
-};
+} ++ test_features;
+
+/// Loaded only where the primitives behind it exist. See `primitive.test_builtins`.
+const test_features = if (primitive.test_builtins) [_]Feature{
+    .{ .name = "ruby_vm/test_support", .source = @embedFile("builtin/ruby_vm/test_support.rb") },
+} else [_]Feature{};
 
 /// Compile and evaluate every builtin feature, in order. Called once per VM,
 /// after `Runtime.bootstrap` (the class graph and native methods must exist)

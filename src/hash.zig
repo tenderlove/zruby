@@ -1253,6 +1253,47 @@ pub const SymbolIdHash = Hash(SymbolId, Value, SymbolKeyOps);
 
 pub const RSet = Hash(Value, void, ObjectKeyOps);
 
+pub fn primCollidingKeys(rt: *Runtime, args: []const Value) Error!Value {
+    const scope = rt.heap.scope();
+    defer scope.release();
+    const h = scope.hold(RHash, try expectHash(rt, args[0]));
+
+    var first_in_bin: std.AutoHashMapUnmanaged(usize, Value) = .empty;
+    defer first_in_bin.deinit(rt.mem);
+
+    const bins: i64 = @intCast(@as(usize, 1) << @intCast(h.ptr().table.cast(StHash).bin_power));
+    var i: i64 = 0;
+    const pair = while (i <= bins) : (i += 1) {
+        const key = Value.fromInt(i);
+        // Re-read the table every round: hashing dispatches unless the hash compares
+        // by identity, and dispatching allocates.
+        const bin = h.ptr().table.cast(StHash).hashBin(try RHash.doHash(h.ptr().keyCtxOf(rt), key));
+        const gop = try first_in_bin.getOrPut(rt.mem, bin);
+        if (gop.found_existing) break [2]Value{ gop.value_ptr.*, key };
+        gop.value_ptr.* = key;
+    } else unreachable; // more candidates than bins
+
+    // Both are Fixnums, so there is nothing for the allocation below to move.
+    const arr = try RArray.init(&rt.heap, 2, rt.cArray);
+    arr.cast(RArray).pushPresized(&rt.heap, pair[0]);
+    arr.cast(RArray).pushPresized(&rt.heap, pair[1]);
+    return arr;
+}
+
+pub fn primHomeBin(rt: *Runtime, args: []const Value) Error!Value {
+    const scope = rt.heap.scope();
+    defer scope.release();
+    const h = scope.hold(RHash, try expectHash(rt, args[0]));
+    const k = scope.holdRef(args[1]);
+    const bits = try RHash.doHash(h.ptr().keyCtxOf(rt), k.get());
+    return Value.fromInt(@intCast(h.ptr().table.cast(StHash).hashBin(bits)));
+}
+
+fn expectHash(rt: *Runtime, v: Value) Error!Value {
+    if (!v.isHash()) return rt.raisef(rt.eTypeError, "expected a Hash, got {s}", .{rt.nameOfClassOf(v)});
+    return v;
+}
+
 test "a frozen hash raises FrozenError from every mutator" {
     const mem = testing.allocator;
     const vm = try VM.init(mem);
@@ -1559,23 +1600,6 @@ fn censusBins(t: *StHash) BinCensus {
     return c;
 }
 
-/// Two fixnum keys whose probes start in the same bin of `t`, so a test can build a
-/// real collision chain rather than hope for one.
-fn collidingKeys(t: *StHash) ![2]Value {
-    var a: i64 = 0;
-    while (a < 4096) : (a += 1) {
-        var b: i64 = a + 1;
-        while (b < 4096) : (b += 1) {
-            if (t.hashBin(IdentityHash.doHash(Value.fromInt(a))) ==
-                t.hashBin(IdentityHash.doHash(Value.fromInt(b))))
-            {
-                return .{ Value.fromInt(a), Value.fromInt(b) };
-            }
-        }
-    }
-    return error.NoCollisionFound;
-}
-
 test "hash: the default value is a slot the collector follows" {
     var gc = Gc.init(testing.allocator);
     defer gc.deinit();
@@ -1681,55 +1705,76 @@ test "hash delete: removes the key, reports the old value, and misses after" {
 }
 
 test "hash delete: a tombstone does not cut a probe chain short" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
-
-    const v = try IdentityHash.init(&heap, 0, Value.qnil);
-    const h = v.cast(IdentityHash);
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
     // Both keys probe to the same bin, so the second sits one step past the first.
     // Deleting the first has to leave a "keep going" marker; a bin that read as empty
     // would make the second unreachable.
-    const keys = try collidingKeys(h.table.cast(StHash));
-    try h.put(&heap, keys[0], Value.fromInt(10));
-    try h.put(&heap, keys[1], Value.fromInt(20));
+    const out = (try vm.evalString(mem,
+        \\ h = {}
+        \\ keys = RubyVM::TestSupport.colliding_keys(h)
+        \\ a = keys[0]
+        \\ b = keys[1]
+        \\ bins = [RubyVM::TestSupport.home_bin(h, a), RubyVM::TestSupport.home_bin(h, b)]
+        \\ h[a] = 10
+        \\ h[b] = 20
+        \\ gone = h.delete(a)
+        \\ # Deletion still works from the middle of a chain it has already holed.
+        \\ [bins[0], bins[1], gone, h[b], h[a], h.delete(b), h.size]
+    )).cast(RArray);
 
-    try testing.expectEqual(Value.fromInt(10), h.delete(keys[0]).?);
-    try testing.expectEqual(Value.fromInt(20), h.get(keys[1]).?);
-    try testing.expect(h.get(keys[0]) == null);
+    // The premise, checked rather than assumed: with no collision there is no chain
+    // here, and nothing below ever probes over the tombstone.
+    try testing.expectEqual(try out.get(0), try out.get(1));
 
-    // And deletion still works from the middle of a chain it has already holed.
-    try testing.expectEqual(Value.fromInt(20), h.delete(keys[1]).?);
-    try testing.expectEqual(0, h.size());
+    try testing.expectEqual(Value.fromInt(10), try out.get(2));
+    try testing.expectEqual(Value.fromInt(20), try out.get(3));
+    try testing.expectEqual(Value.qnil, try out.get(4));
+    try testing.expectEqual(Value.fromInt(20), try out.get(5));
+    try testing.expectEqual(Value.fromInt(0), try out.get(6));
 }
 
 test "hash delete: an insert reclaims the tombstoned bin instead of a fresh one" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    const rt = vm.rt;
 
-    const v = try IdentityHash.init(&heap, 0, Value.qnil);
-    const h = v.cast(IdentityHash);
-    const keys = try collidingKeys(h.table.cast(StHash));
+    // Built in Ruby, then driven from here: the census between steps is the whole
+    // point of the test and has no Ruby spelling.
+    const scope = rt.heap.scope();
+    defer scope.release();
+    const out = scope.hold(RArray, try vm.evalString(mem,
+        \\ h = {}
+        \\ keys = RubyVM::TestSupport.colliding_keys(h)
+        \\ h[keys[0]] = 10
+        \\ h[keys[1]] = 20
+        \\ [h, keys[0], keys[1], RubyVM::TestSupport.home_bin(h, keys[0]), RubyVM::TestSupport.home_bin(h, keys[1])]
+    ));
+    const h = scope.hold(RHash, try out.ptr().get(0));
+    // Fixnums, so there is nothing here for a later allocation to move.
+    const keys = [2]Value{ try out.ptr().get(1), try out.ptr().get(2) };
+    // The premise: with no collision there is no chain, and the reinsert below has a
+    // free bin waiting for it whether or not tombstones are reused.
+    try testing.expectEqual(try out.ptr().get(3), try out.ptr().get(4));
 
-    try h.put(&heap, keys[0], Value.fromInt(10));
-    try h.put(&heap, keys[1], Value.fromInt(20));
-    try testing.expectEqual(BinCensus{ .live = 2, .deleted = 0 }, censusBins(h.table.cast(StHash)));
+    try testing.expectEqual(BinCensus{ .live = 2, .deleted = 0 }, censusBins(h.ptr().table.cast(StHash)));
 
     // Delete the head of the chain, leaving a tombstone every later probe walks over.
-    _ = h.delete(keys[0]);
-    try testing.expectEqual(BinCensus{ .live = 1, .deleted = 1 }, censusBins(h.table.cast(StHash)));
+    _ = try rt.dispatch(try rt.intern("delete"), h.get(), &.{keys[0]});
+    try testing.expectEqual(BinCensus{ .live = 1, .deleted = 1 }, censusBins(h.ptr().table.cast(StHash)));
 
     // Reinserting probes to the end of the chain, then comes back for the tombstone.
     // Without reuse this reads `{ .live = 2, .deleted = 1 }` — the chain permanently
     // one longer, and every future probe of it paying for the delete.
-    try h.put(&heap, keys[0], Value.fromInt(11));
-    try testing.expectEqual(BinCensus{ .live = 2, .deleted = 0 }, censusBins(h.table.cast(StHash)));
-    try testing.expectEqual(Value.fromInt(11), h.get(keys[0]).?);
-    try testing.expectEqual(Value.fromInt(20), h.get(keys[1]).?);
+    _ = try rt.dispatch(try rt.intern("[]="), h.get(), &.{ keys[0], Value.fromInt(11) });
+    try testing.expectEqual(BinCensus{ .live = 2, .deleted = 0 }, censusBins(h.ptr().table.cast(StHash)));
+
+    const aref = try rt.intern("[]");
+    try testing.expectEqual(Value.fromInt(11), try rt.dispatch(aref, h.get(), &.{keys[0]}));
+    try testing.expectEqual(Value.fromInt(20), try rt.dispatch(aref, h.get(), &.{keys[1]}));
 }
 
 test "hash delete: entries_start walks off the dead prefix, entries_bound holds still" {
@@ -2544,23 +2589,21 @@ test "hash shift: finds the bin of an entry that is not in its home bin" {
     defer vm.deinit(mem);
     const rt = vm.rt;
 
-    // `compare_by_identity` is what puts this within reach of Ruby: it swaps the key
-    // policy over to the identity one, so a Fixnum hashes to exactly what
-    // `collidingKeys` computes and the pair it picks really does share a bin here.
     const scope = rt.heap.scope();
     defer scope.release();
-    const h = scope.hold(RHash, try vm.evalString(mem, "({}).compare_by_identity"));
-    const keys = try collidingKeys(h.ptr().table.cast(StHash));
+    const out = scope.hold(RArray, try vm.evalString(mem,
+        \\ h = {}
+        \\ keys = RubyVM::TestSupport.colliding_keys(h)
+        \\ [h, keys[0], keys[1], RubyVM::TestSupport.home_bin(h, keys[0]), RubyVM::TestSupport.home_bin(h, keys[1])]
+    ));
+    const h = scope.hold(RHash, try out.ptr().get(0));
+    // Fixnums, so there is nothing here for a later allocation to move.
+    const keys = [2]Value{ try out.ptr().get(1), try out.ptr().get(2) };
 
-    // What that claim rests on, checked rather than assumed: this hash really is in
-    // identity mode, and under its own policy the pair really does share a bin here.
-    // Without both, the setup below degrades into an ordinary shift and the re-probe
-    // never runs.
-    try testing.expect(h.ptr().by_identity);
-    const ctx: KeyCtx = .{ .rt = rt, .by_identity = h.ptr().by_identity };
-    const t0 = h.ptr().table.cast(StHash);
-    const home = t0.hashBin(try RHash.doHash(ctx, keys[0]));
-    try testing.expectEqual(home, t0.hashBin(try RHash.doHash(ctx, keys[1])));
+    // The premise, checked rather than assumed: without a shared bin the setup below
+    // degrades into an ordinary shift and the re-probe never runs.
+    try testing.expectEqual(try out.ptr().get(3), try out.ptr().get(4));
+    const home: usize = @intCast((try out.ptr().get(3)).toInt());
 
     // Set up the case the re-probe exists for. Both keys share a home bin, so `b`
     // lands one step down the chain. Deleting and reinserting `a` then parks entry 2

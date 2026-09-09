@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const Error = runtime.Error;
@@ -48,7 +49,16 @@ pub const table = [_]Builtin{
     .{ .name = "rb_thread_spawn", .func = &@import("thread.zig").RThread.spawnPrimitive, .arity = 2 },
     .{ .name = "rb_thread_join", .func = &@import("thread.zig").RThread.joinPrimitive, .arity = 1 },
     .{ .name = "rb_thread_pass", .func = &@import("thread.zig").RThread.passPrimitive, .arity = 0 },
-};
+} ++ test_table;
+
+pub const test_builtins = builtin.is_test or builtin.mode == .debug;
+
+const hash = @import("hash.zig");
+
+const test_table = if (test_builtins) [_]Builtin{
+    .{ .name = "rb_test_colliding_keys", .func = &hash.primCollidingKeys, .arity = 1 },
+    .{ .name = "rb_test_home_bin", .func = &hash.primHomeBin, .arity = 2 },
+} else [_]Builtin{};
 
 pub const Inlined = enum {
     /// `Primitive.rb_builtin_fixnum_inc(i)` -> `i + 1`, no dispatch.

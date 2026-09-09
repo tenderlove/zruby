@@ -528,8 +528,7 @@ pub const Runtime = struct {
         return try self.defineClassUnder(self.cObject, name, super);
     }
 
-    /// Define (or reopen) a top-level module. The mirror of `defineClass`: if the
-    /// constant already exists it must itself be a module, else `error.NotAModule`.
+    /// Define (or reopen) a top-level module
     pub fn defineModule(self: *Runtime, name: []const u8) !Value {
         const n = try self.symbols.intern(self.mem, name);
 
@@ -538,10 +537,13 @@ pub const Runtime = struct {
                 return self.raisef(self.eTypeError, "{s} is not a module", .{name});
             }
             return constant;
-        } else {
-            const mod = try self.moduleBoot(try self.newString(name));
-            return try self.defineConst(name, mod);
         }
+
+        const scope = self.heap.scope();
+        defer scope.release();
+        const mod = scope.holdRef(try self.moduleBoot(try self.newString(name)));
+        try self.constSet(self.cObject, n, mod.get());
+        return mod.get();
     }
 
     /// The node in `klass`'s ancestry that stands for `owner` — `owner` itself for a
