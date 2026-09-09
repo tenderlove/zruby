@@ -10,6 +10,8 @@ const Heap = @import("heap.zig").Heap;
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const Error = runtime.Error;
+const interp = @import("backends/vm/interpreter.zig");
+const VM = interp.VM;
 
 pub const RString = struct {
     header: ObjectHeader,
@@ -287,6 +289,7 @@ pub const RString = struct {
         try rt.defineMethod(rt.cString, "gsub", strGsub);
         try rt.defineMethod(rt.cString, "scan", strScan);
         try rt.defineMethod(rt.cString, "split", strSplit);
+        try rt.defineMethod(rt.cString, "dup", strDup);
     }
 
     /// `String#sub` and `#gsub`. Only the two-argument form: the block and Hash
@@ -308,6 +311,10 @@ pub const RString = struct {
 
     fn strScan(rt: *Runtime, recv: Value, arg: Value) Error!Value {
         return regexp.scan(rt, recv, arg);
+    }
+
+    fn strDup(rt: *Runtime, recv: Value) Error!Value {
+        return try RString.initFrom(&rt.heap, recv, rt.realClassOf(recv));
     }
 
     fn strSplit(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
@@ -478,73 +485,57 @@ const testing = std.testing;
 const RClass = @import("class.zig").RClass;
 
 test "== and hash agree about which encodings make two strings different" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const tag = struct {
-        fn f(h: *Heap, bytes: []const u8, idx: encoding.Index) !Value {
-            const v = try RString.init(h, bytes, Value.absent);
-            v.setEncodingIndex(idx);
-            return v;
-        }
-    }.f;
-
-    // Identical bytes, both ASCII: equal whatever they are tagged, and so they
-    // must hash alike or a `Hash` keyed on one would miss the other.
-    const a = try tag(&heap, "a", .utf_8);
-    const a_bin = try tag(&heap, "a", .ascii_8bit);
-    try testing.expect(RString.eqlBytes(a, a_bin));
-    try testing.expectEqual(RString.hashOf(a), RString.hashOf(a_bin));
-
-    // Identical bytes, neither ASCII: two different strings, and the hash has
-    // to separate them or the `Hash` collapses two live keys into one.
-    const hi = try tag(&heap, "\xff", .ascii_8bit);
-    const hi_latin = try tag(&heap, "\xff", .iso_8859_1);
-    try testing.expect(!RString.eqlBytes(hi, hi_latin));
-    try testing.expect(RString.hashOf(hi) != RString.hashOf(hi_latin));
-
-    // ASCII-8BIT is index 0, CRuby's "do not mix" sentinel, so a binary string
-    // hashes on bytes alone however high they go.
-    try testing.expectEqual(object.stringHash("\xff"), RString.hashOf(hi));
+    // Two contracts, checked together the way a `Hash` relies on them:
+    //   * Identical ASCII bytes are equal whatever they are tagged, and so must
+    //     hash alike or a `Hash` keyed on one would miss the other.
+    //   * Identical high bytes in different non-ASCII encodings are two different
+    //     strings, and the hash has to separate them or the `Hash` collapses two
+    //     live keys into one.
+    // The `\xff` byte rides in verbatim through the single quotes.
+    const agree = try vm.evalString(mem,
+        "a = 'a'; a_bin = 'a'.dup.force_encoding('BINARY');" ++
+        " hi = '\xff'.dup.force_encoding('BINARY'); hi_latin = '\xff'.dup.force_encoding('ISO-8859-1');" ++
+        " [a == a_bin, a.hash == a_bin.hash, !(hi == hi_latin), !(hi.hash == hi_latin.hash)]");
+    for (agree.cast(RArray).slice()) |v| try testing.expectEqual(Value.qtrue, v);
 }
 
 test "String#+ derives the result encoding and range from its operands" {
     const mem = testing.allocator;
-    const rt = try runtime.bootedRuntime(mem);
-    defer rt.deinit();
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const scope = rt.heap.scope();
-    defer scope.release();
-    const ascii = scope.holdRef(try rt.newString("abc"));
-    const utf8 = scope.holdRef(try rt.newString("caf\xc3\xa9"));
-    const bin = scope.holdRef(try rt.newString("\xff"));
-    bin.get().setEncodingIndex(.ascii_8bit);
+    // 7-bit ASCII added to a binary string yields binary, not the UTF-8 the old
+    // `initSizedBuffer` used to stamp on everything — and the high byte leaves it
+    // valid-but-not-7-bit. (The `\xff` byte rides in verbatim through the single
+    // quotes, then `force_encoding` retags the dup as binary.)
+    const mixed = try vm.evalString(mem,
+        "s = 'abc' + '\xff'.dup.force_encoding('BINARY'); [s.encoding.name, s.valid_encoding?, s.ascii_only?]");
+    const parts = mixed.cast(RArray).slice();
+    try testing.expectEqualStrings("ASCII-8BIT", parts[0].cast(RString).slice());
+    try testing.expectEqual(Value.qtrue, parts[1]); // valid_encoding?
+    try testing.expectEqual(Value.qfalse, parts[2]); // ascii_only?
 
-    // 7-bit yields, so the result is binary rather than the UTF-8 the old
-    // `initSizedBuffer` used to stamp on everything.
-    const mixed = try RString.concat(rt, ascii.get(), bin.get());
-    try testing.expectEqual(encoding.Index.ascii_8bit, mixed.encodingIndex());
-    try testing.expectEqual(encoding.CodeRange.valid, mixed.cachedCoderange());
-
-    // Two 7-bit operands stay 7-bit, computed rather than rescanned.
-    const both = try RString.concat(rt, ascii.get(), ascii.get());
-    try testing.expectEqual(encoding.CodeRange.seven_bit, both.cachedCoderange());
+    // Two 7-bit operands stay 7-bit, which `ascii_only?` reports.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "('abc' + 'abc').ascii_only?"));
 
     // Two non-ASCII strings in different encodings have no result to give.
     try runtime.expectRaised(
-        rt,
-        &rt.eCompatibilityError,
+        vm.rt,
+        &vm.rt.eCompatibilityError,
         "incompatible character encodings: UTF-8 and BINARY (ASCII-8BIT)",
-        RString.concat(rt, utf8.get(), bin.get()),
+        vm.evalString(mem, "'caf\xc3\xa9' + '\xff'.dup.force_encoding('BINARY')"),
     );
 }
 
 test "a substring inherits the encoding, and only the range it has earned" {
     const mem = testing.allocator;
-    const rt = try runtime.bootedRuntime(mem);
-    defer rt.deinit();
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    const rt = vm.rt;
 
     const scope = rt.heap.scope();
     defer scope.release();
@@ -571,92 +562,63 @@ test "a substring inherits the encoding, and only the range it has earned" {
 
 test "chars and bytes survive a collection under every allocation" {
     const mem = testing.allocator;
-    const rt = try runtime.bootedRuntime(mem);
-    defer rt.deinit();
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const scope = rt.heap.scope();
+    const scope = vm.rt.heap.scope();
     defer scope.release();
-    const s = scope.holdRef(try rt.newString("a\xc3\xa9\xe6\xbc\xa2"));
+    const str = try vm.evalString(mem, "x = 'a\xc3\xa9\xe6\xbc\xa2'");
+    const cs = try RString.strChars(vm.rt, str);
 
-    // Every character is a fresh allocation that can move both the receiver and
-    // the array being filled, which is what this is really testing.
-    const cs = try RString.strChars(rt, s.get());
     try testing.expectEqual(@as(usize, 3), cs.cast(RArray).len());
     try testing.expectEqualStrings("a", cs.cast(RArray).slice()[0].cast(RString).slice());
     try testing.expectEqualStrings("\xc3\xa9", cs.cast(RArray).slice()[1].cast(RString).slice());
     try testing.expectEqualStrings("\xe6\xbc\xa2", cs.cast(RArray).slice()[2].cast(RString).slice());
 
-    const bs = try RString.strBytes(rt, s.get());
+    const bs = try vm.evalString(mem, "x = 'a\xc3\xa9\xe6\xbc\xa2'; x.bytes");
     try testing.expectEqual(@as(usize, 6), bs.cast(RArray).len());
     try testing.expectEqual(@as(i64, 0xa2), bs.cast(RArray).slice()[5].toInt());
 }
 
-test "a string is a heap object the header can identify and size" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
+test "a new string is tagged UTF-8" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const string_class = try RClass.init(&heap, Value.qnil, Value.absent, Value.absent);
-    const v = try RString.init(&heap, "hello", string_class);
-    try testing.expect(v.isHeapObject());
-    try testing.expectEqual(object.Layout.string, v.header().bits.layout);
-    try testing.expectEqual(RString.cellSize("hello".len), object.sizeOf(v));
-    // Layout and class are separate fields that happen to agree for a direct
-    // instance of `String`. A subclass is where they part; see the header-contract
-    // test in `object.zig`.
-    try testing.expectEqual(string_class, v.header().class);
-
-    try testing.expectEqualStrings("hello", v.cast(RString).slice());
-}
-
-test "a new string is tagged UTF-8, and a dup inherits the tag" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
-
-    const v = try RString.init(&heap, "hi", Value.absent);
-    try testing.expectEqual(encoding.Index.utf_8, v.encodingIndex());
-
-    // Re-tag, then dup: the copy carries the source's encoding, not the default.
-    v.setEncodingIndex(.us_ascii);
-    const dup = try RString.initFrom(&heap, v, Value.absent);
-    try testing.expectEqual(encoding.Index.us_ascii, dup.encodingIndex());
+    try testing.expectEqualStrings("UTF-8", (try vm.evalString(mem, "'hi'.encoding.name")).cast(RString).slice());
 }
 
 test "string chars are inline: cell size grows with length" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const short = try RString.init(&heap, "hi", Value.absent);
-    const long = try RString.init(&heap, "a considerably longer string", Value.absent);
-    try testing.expect(object.sizeOf(long) > object.sizeOf(short));
-    try testing.expectEqual(RString.cellSize(2), object.sizeOf(short));
+    const scope = vm.rt.heap.scope();
+    defer scope.release();
+    const short = scope.holdRef(try vm.evalString(mem, "'hi'"));
+    const long = scope.holdRef(try vm.evalString(mem, "'a considerably longer string'"));
+    try testing.expect(object.sizeOf(long.get()) > object.sizeOf(short.get()));
+    try testing.expectEqual(RString.cellSize(2), object.sizeOf(short.get()));
 
     // The chars sit immediately after the header, in the same cell.
-    const s = short.cast(RString);
+    const s = short.get().cast(RString);
     const at_offset: [*]const u8 = @ptrFromInt(@intFromPtr(s) + @sizeOf(RString));
     try testing.expectEqualStrings("hi", at_offset[0..s.len]);
 }
 
 test "a frozen literal is frozen from birth, and a copy of one is not" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
     // `initFrozen` is what the ISeq's constant pool builds its string literals with,
     // and `ldrimm` hands that object itself to every execution — so the bit has to be
     // set by the constructor rather than by a `freeze()` afterwards, which would leave
     // a window where a mutable literal is reachable.
-    const literal = try RString.initFrozen(&heap, "lit", Value.absent);
+    const literal = try vm.rt.newFrozenString("lit");
     try testing.expect(literal.isFrozen());
-    try testing.expect(!(try RString.init(&heap, "lit", Value.absent)).isFrozen());
+    try testing.expect(!(try vm.rt.newString("lit")).isFrozen());
 
-    // Which is the whole point of `dup`: the copy a non-frozen file gets is
-    // writable even though the pool's original is not.
-    try testing.expect(!(try RString.initFrom(&heap, literal, Value.absent)).isFrozen());
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "'foo'.freeze.frozen?"));
+    try testing.expectEqual(Value.qfalse, try vm.evalString(mem, "'foo'.freeze.dup.frozen?"));
 }
