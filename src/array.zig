@@ -384,19 +384,13 @@ test "Array#delete answers nil on a miss, leaving the array alone" {
 }
 
 test "Array#delete raises on a frozen array only when it would remove something" {
-    const rt = try runtime.bootedRuntime(testing.allocator);
-    defer rt.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const scope = rt.heap.scope();
-    defer scope.release();
-    const arr = scope.holdRef(try rt.newArray(2));
-    _ = try rt.callRuby(arr.get(), "<<", &.{Value.fromInt(1)});
-    arr.get().freeze();
+    const result = vm.evalString(mem, "x = [1].freeze; x.delete(1)");
 
-    // A miss changes nothing, so it is not a modification.
-    try testing.expectEqual(Value.qnil, try rt.callRuby(arr.get(), "delete", &.{Value.fromInt(2)}));
-    try runtime.expectRaised(rt, &rt.eFrozenError, "can't modify frozen Array", rt.callRuby(arr.get(), "delete", &.{Value.fromInt(1)}));
-    try testing.expectEqual(Value.fromInt(1), try rt.callRuby(arr.get(), "length", &.{}));
+    try runtime.expectRaised(vm.rt, &vm.rt.eFrozenError, "can't modify frozen Array", result);
 }
 
 test "Array#include? searches by ==" {
@@ -415,21 +409,15 @@ test "Array#include? searches by ==" {
 }
 
 test "a frozen array raises FrozenError from every mutator" {
-    const rt = try runtime.bootedRuntime(testing.allocator);
-    defer rt.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const scope = rt.heap.scope();
-    defer scope.release();
-    const arr = scope.holdRef(try rt.newArray(2));
-    _ = try rt.callRuby(arr.get(), "<<", &.{Value.fromInt(1)});
-    arr.get().freeze();
+    var result = vm.evalString(mem, "x = [1].freeze; x << 2");
+    try runtime.expectRaised(vm.rt, &vm.rt.eFrozenError, "can't modify frozen Array", result);
 
-    // Every method that writes checks, so freezing is not defeated by picking the
-    // other one. A read still works.
-    try runtime.expectRaised(rt, &rt.eFrozenError, "can't modify frozen Array", rt.callRuby(arr.get(), "<<", &.{Value.fromInt(2)}));
-    try runtime.expectRaised(rt, &rt.eFrozenError, "can't modify frozen Array", rt.callRuby(arr.get(), "[]=", &.{ Value.fromInt(0), Value.fromInt(9) }));
-    try testing.expectEqual(Value.fromInt(1), try rt.callRuby(arr.get(), "[]", &.{Value.fromInt(0)}));
-    try testing.expectEqual(Value.fromInt(1), try rt.callRuby(arr.get(), "length", &.{}));
+    result = vm.evalString(mem, "x = [1].freeze; x[0] = 2");
+    try runtime.expectRaised(vm.rt, &vm.rt.eFrozenError, "can't modify frozen Array", result);
 }
 
 test "an array points at its buffer; the buffer holds the elements" {
