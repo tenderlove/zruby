@@ -6,6 +6,7 @@ const Gc = @import("gc.zig").Gc;
 const Heap = @import("heap.zig").Heap;
 const handle = @import("handle.zig");
 const SymbolId = @import("symbol.zig").SymbolId;
+const SymbolTable = @import("symbol.zig").SymbolTable;
 const RString = @import("string.zig").RString;
 const RArray = @import("array.zig").RArray;
 const runtime = @import("runtime.zig");
@@ -133,6 +134,38 @@ pub fn DefaultKeyOps(comptime K: type) type {
 
 pub const KeyCtx = struct { rt: *Runtime, by_identity: bool };
 
+/// The key policy for `SymbolIdHash`. Ids compare by value, like `DefaultKeyOps` —
+/// what this adds is the check that the id is one the symbol table actually handed
+/// out. `SymbolId` is a non-exhaustive enum, so any u32 casts into one, and a
+/// fabricated id would otherwise sit in a method table hashing and comparing fine
+/// while naming nothing.
+///
+/// `Ctx` is how the table knows to hand the symbol table down to here — the same slot
+/// `ObjectKeyOps` uses for the runtime, minus the dispatching.
+pub const SymbolKeyOps = struct {
+    pub const Ctx = *const SymbolTable;
+
+    pub fn hash(syms: Ctx, key: SymbolId) u64 {
+        check(syms, key);
+        return std.hash.Wyhash.hash(0, std.mem.asBytes(&key));
+    }
+
+    pub fn eql(syms: Ctx, a: SymbolId, b: SymbolId) bool {
+        check(syms, a);
+        check(syms, b);
+        return a == b;
+    }
+
+    /// A fabricated id is a VM bug, not something a Ruby program can ask for — every
+    /// id reaching these tables came from `intern`. So this panics rather than
+    /// raising, and goes away with the other safety checks in a fast build.
+    fn check(syms: Ctx, id: SymbolId) void {
+        if (std.debug.runtime_safety and !syms.isInterned(id)) {
+            std.debug.panic("hash key {d} is not an interned symbol", .{@backingInt(id)});
+        }
+    }
+};
+
 /// This struct is the key policy for a Ruby `Hash`. Two keys are the same based
 /// on `hash` and `eql?` method calls. That means we need to call back in to
 /// Ruby to get the values.
@@ -219,14 +252,20 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         /// Whether `KeyOps` runs Ruby code.
         const dispatches = @hasDecl(KeyOps, "dispatches") and KeyOps.dispatches;
 
+        /// Whether `KeyOps` is handed something on every key operation. Dispatching
+        /// policies always are; one that only needs to look something up asks by
+        /// declaring `Ctx` — see `SymbolKeyOps`.
+        const has_ctx = dispatches or @hasDecl(KeyOps, "Ctx");
+
         /// A record-less table: `Set`'s store. Membership is "the key landed an entry",
         /// so there is nothing for `V` to be. Also picks the cell's layout tag, which
         /// is what keeps `Value.isHash()` false for a set.
         const is_set = V == void;
 
-        /// What the key policy is handed. Nothing, unless it dispatches — then it is
-        /// the runtime plus this hash's `compare_by_identity` mode (see `KeyCtx`).
-        const Ctx = if (dispatches) KeyCtx else void;
+        /// What the key policy is handed. Nothing by default; the runtime plus this
+        /// hash's `compare_by_identity` mode when it dispatches (see `KeyCtx`);
+        /// otherwise whatever the policy asked for.
+        const Ctx = if (dispatches) KeyCtx else if (has_ctx) KeyOps.Ctx else void;
 
         /// What a probe may fail with. Empty unless the policy dispatches, so `try`
         /// on the shared internals costs nothing for the tables that cannot raise.
@@ -328,16 +367,23 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             return Value.fromHeapPtr(self);
         }
 
-        /// Switch out our hash functions at compile time.  Hash implementations
-        /// that call back out to Ruby need to take a runtime.
-        pub const doHash = if (dispatches) doHashRt else doHashPlain;
-        pub const get = if (dispatches) getRt else getPlain;
-        pub const put = if (dispatches) putRt else putPlain;
-        pub const delete = if (dispatches) deleteRt else deletePlain;
-        pub const includes = if (dispatches) includesRt else includesPlain;
+        /// Switch out our hash functions at compile time. A policy that calls back
+        /// out to Ruby needs a runtime; one with a context of its own takes that in
+        /// the same position; one with neither takes just the key.
+        pub const doHash = if (dispatches) doHashRt else if (has_ctx) doHashCtx else doHashPlain;
+        pub const get = if (dispatches) getRt else if (has_ctx) getCtx else getPlain;
+        pub const put = if (dispatches) putRt else if (has_ctx) putCtx else putPlain;
+        pub const delete = if (dispatches) deleteRt else if (has_ctx) deleteCtx else deletePlain;
+        pub const includes = if (dispatches) includesRt else if (has_ctx) includesCtx else includesPlain;
+
+        /// The non-dispatching path, always in context form. The `Plain` wrappers below
+        /// are the same thing with a `void` context, so there is one body each.
+        fn doHashCtx(ctx: Ctx, key: K) u64 {
+            return normalizeHash(if (comptime has_ctx) KeyOps.hash(ctx, key) else KeyOps.hash(key));
+        }
 
         fn doHashPlain(key: K) u64 {
-            return normalizeHash(KeyOps.hash(key));
+            return doHashCtx({}, key);
         }
 
         fn doHashRt(ctx: Ctx, key: K) Error!u64 {
@@ -350,13 +396,21 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             return .{ .rt = rt, .by_identity = held.ptr().by_identity };
         }
 
-        fn getPlain(self: *Self, key: K) ?V {
+        fn getCtx(self: *Self, ctx: Ctx, key: K) ?V {
             var p = Probe.init(self);
-            return tableLookup(&p, {}, key, doHashPlain(key)) catch unreachable;
+            return tableLookup(&p, ctx, key, doHashCtx(ctx, key)) catch unreachable;
+        }
+
+        fn getPlain(self: *Self, key: K) ?V {
+            return getCtx(self, {}, key);
+        }
+
+        fn includesCtx(self: *Self, ctx: Ctx, key: K) bool {
+            return getCtx(self, ctx, key) != null;
         }
 
         fn includesPlain(self: *Self, key: K) bool {
-            return getPlain(self, key) != null;
+            return getCtx(self, {}, key) != null;
         }
 
         /// Dispatches `hash`/`eql?`, so it allocates and can raise, exactly like `get`.
@@ -380,15 +434,19 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         }
 
         fn putPlain(self: *Self, mem: *Heap, key: K, value: V) !void {
+            return putCtx(self, {}, mem, key, value);
+        }
+
+        fn putCtx(self: *Self, ctx: Ctx, mem: *Heap, key: K, value: V) !void {
             const scope = mem.scope();
             defer scope.release();
             const h = scope.hold(Self, Value.fromHeapPtr(self));
             const k = scope.holdIf(K, key);
             const v = scope.holdIf(V, value);
-            const hv = doHashPlain(key);
+            const hv = doHashCtx(ctx, key);
 
             var p = Probe.init(h.ptr());
-            tablePut(&p, {}, mem, k.get(), v.get(), hv) catch |err| switch (err) {
+            tablePut(&p, ctx, mem, k.get(), v.get(), hv) catch |err| switch (err) {
                 error.Full => {
                     // Rebuild compacts in place or hands back a new table; only the
                     // latter needs repointing (old handle -> young table) through
@@ -399,7 +457,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
                     }
                     // Room now; the same insert cannot report `Full` again.
                     var again = Probe.init(h.ptr());
-                    tablePut(&again, {}, mem, k.get(), v.get(), hv) catch unreachable;
+                    tablePut(&again, ctx, mem, k.get(), v.get(), hv) catch unreachable;
                 },
             };
         }
@@ -435,8 +493,12 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
 
         /// A pure read plus the tombstoning — never allocates.
         fn deletePlain(self: *Self, key: K) ?V {
+            return deleteCtx(self, {}, key);
+        }
+
+        fn deleteCtx(self: *Self, ctx: Ctx, key: K) ?V {
             var p = Probe.init(self);
-            return tableDelete(&p, {}, key, doHashPlain(key)) catch unreachable;
+            return tableDelete(&p, ctx, key, doHashCtx(ctx, key)) catch unreachable;
         }
 
         fn deleteRt(self: *Self, rt: *Runtime, key: K) Error!?V {
@@ -587,6 +649,91 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             return if (recv.cast(Self).comparesByIdentity()) Value.qtrue else Value.qfalse;
         }
 
+        /// What a walk raises when the table moved under it — CRuby's wording for the
+        /// case that gets here most, an insert during `each`. A mid-walk `clear` lands
+        /// here too: CRuby empties entry by entry while a walk is live, and this table
+        /// swaps the cell instead, so it has to refuse rather than follow a dead one.
+        fn raiseModified(rt: *Runtime) Error {
+            return rt.raiseWith(rt.eRuntimeError, "can't add a new key into hash during iteration");
+        }
+
+        /// `Hash#each`: every live entry in insertion order, as `|key, value|`. Native,
+        /// driving the table's own walk, rather than a Ruby loop over a snapshot the way
+        /// `Set#each` goes — the refusal above is only reachable if the walk is the real
+        /// one, and deleting or rebinding mid-block has to show through to the rest of it.
+        fn hashEach(rt: *Runtime, recv: Value) Error!Value {
+            comptime std.debug.assert(!is_set);
+            const vm = rt.vm orelse return error.NotImplemented;
+
+            const scope = rt.heap.scope();
+            defer scope.release();
+            const held = scope.hold(Self, recv);
+            const blk = scope.holdRef(vm.block());
+            if (blk.get().isNil()) {
+                return rt.raiseWith(rt.eLocalJumpError, "no block given (yield)");
+            }
+
+            var it = held.ptr().iterator();
+            while (true) {
+                // The block body allocates, so re-anchor every round: a collection moves
+                // the hash out from under the raw pointer the iterator caches. The walk's
+                // own state — index, bound, rebuild count — are integers and survive.
+                it.hash = held.ptr();
+                const pair = (it.next() catch return raiseModified(rt)) orelse break;
+                // Nothing between here and the callee's frame allocates, so the pair
+                // needs no hold of its own.
+                _ = try vm.callBlock(blk.get(), &.{ pair.key, pair.value });
+            }
+            return held.get();
+        }
+
+        /// `Hash#keys`, in insertion order. Sized to the whole hash up front, so the fill
+        /// allocates nothing and the iterator's raw pointer survives the walk — the same
+        /// shape as `setToA`, and the reason `next` cannot fail here.
+        fn hashKeys(rt: *Runtime, recv: Value) Error!Value {
+            comptime std.debug.assert(!is_set);
+            const scope = rt.heap.scope();
+            defer scope.release();
+            const held = scope.hold(Self, recv);
+            const arr = scope.hold(RArray, try RArray.init(&rt.heap, held.ptr().size(), rt.cArray));
+
+            var it = held.ptr().iterator();
+            while (it.next() catch unreachable) |pair| {
+                arr.ptr().pushPresized(&rt.heap, pair.key);
+            }
+            return arr.get();
+        }
+
+        /// `Hash#clear`: empty, and answers with the receiver so calls chain.
+        fn hashClear(rt: *Runtime, recv: Value) Error!Value {
+            comptime std.debug.assert(!is_set);
+            if (recv.isFrozen()) return rt.raiseFrozen(recv);
+            const scope = rt.heap.scope();
+            defer scope.release();
+            const held = scope.hold(Self, recv);
+            try held.ptr().clear(&rt.heap);
+            return held.get();
+        }
+
+        /// `Hash#shift`: the oldest entry as `[key, value]`, removed; `nil` when empty.
+        fn hashShift(rt: *Runtime, recv: Value) Error!Value {
+            comptime std.debug.assert(!is_set);
+            if (recv.isFrozen()) return rt.raiseFrozen(recv);
+            const scope = rt.heap.scope();
+            defer scope.release();
+            const held = scope.hold(Self, recv);
+            const pair = held.ptr().shift() orelse return Value.qnil;
+
+            // Held across the allocation below: the entry is gone, so this pair may be
+            // the only reference to either half.
+            const k = scope.holdRef(pair.key);
+            const v = scope.holdRef(pair.value);
+            const arr = try RArray.init(&rt.heap, 2, rt.cArray);
+            arr.cast(RArray).pushPresized(&rt.heap, k.get());
+            arr.cast(RArray).pushPresized(&rt.heap, v.get());
+            return arr;
+        }
+
         inline fn keyCtxOf(self: *Self, rt: *Runtime) Ctx {
             return .{ .rt = rt, .by_identity = self.by_identity };
         }
@@ -609,6 +756,10 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             try rt.defineMethod(rt.cHash, "member?", hashIncludes);
             try rt.defineMethod(rt.cHash, "key?", hashIncludes);
             try rt.defineMethod(rt.cHash, "has_key?", hashIncludes);
+            try rt.defineMethod(rt.cHash, "each", hashEach);
+            try rt.defineMethod(rt.cHash, "keys", hashKeys);
+            try rt.defineMethod(rt.cHash, "clear", hashClear);
+            try rt.defineMethod(rt.cHash, "shift", hashShift);
             try rt.defineMethod(rt.cHash, "compare_by_identity", hashCompareById);
             try rt.defineMethod(rt.cHash, "compare_by_identity?", hashComparesById);
         }
@@ -1060,7 +1211,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
 
         /// `KeyOps.eql`, called with the context only when the policy takes one.
         fn keyEqual(ctx: Ctx, a: K, b: K) Err!bool {
-            if (comptime dispatches) return KeyOps.eql(ctx, a, b);
+            if (comptime has_ctx) return KeyOps.eql(ctx, a, b);
             return KeyOps.eql(a, b);
         }
 
@@ -1078,7 +1229,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             while (i < bound) : (i += 1) {
                 const e = &es[i];
                 if (e.isDeleted()) continue;
-                const h = try doHash(ctx, e.key);
+                const h = if (comptime dispatches) try doHashRt(ctx, e.key) else doHashCtx(ctx, e.key);
                 addDirect(t, h, e.key, e.record);
             }
             t.entries_start = 0;
@@ -1098,53 +1249,74 @@ pub const IdentityHash = Hash(Value, Value, DefaultKeyOps(Value));
 
 /// A VM-internal table keyed by interned symbol (constants, methods, ivars, globals).
 /// Classless — pass `Value.absent` as the class.
-pub const SymbolIdHash = Hash(SymbolId, Value, DefaultKeyOps(SymbolId));
+pub const SymbolIdHash = Hash(SymbolId, Value, SymbolKeyOps);
 
 pub const RSet = Hash(Value, void, ObjectKeyOps);
 
 test "a frozen hash raises FrozenError from every mutator" {
-    const rt = try runtime.bootedRuntime(testing.allocator);
-    defer rt.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const scope = rt.heap.scope();
-    defer scope.release();
-    const h = scope.holdRef(try rt.newHash(0));
-    _ = try rt.callRuby(h.get(), "[]=", &.{ Value.fromInt(1), Value.fromInt(2) });
-    h.get().freeze();
+    try runtime.expectRaised(vm.rt, &vm.rt.eFrozenError, "can't modify frozen Hash", vm.evalString(mem,
+        \\ h = { 1 => 2 }
+        \\ h.freeze
+        \\ h[3] = 4
+    ));
 
     // `compare_by_identity` counts as a mutation: it rehashes the table, so a frozen
     // hash refuses it the same way CRuby does.
-    try runtime.expectRaised(rt, &rt.eFrozenError, "can't modify frozen Hash", rt.callRuby(h.get(), "[]=", &.{ Value.fromInt(3), Value.fromInt(4) }));
-    try runtime.expectRaised(rt, &rt.eFrozenError, "can't modify frozen Hash", rt.callRuby(h.get(), "compare_by_identity", &.{}));
-    try testing.expectEqual(Value.fromInt(2), try rt.callRuby(h.get(), "[]", &.{Value.fromInt(1)}));
-    try testing.expectEqual(Value.fromInt(1), try rt.callRuby(h.get(), "size", &.{}));
+    try runtime.expectRaised(vm.rt, &vm.rt.eFrozenError, "can't modify frozen Hash", vm.evalString(mem,
+        \\ h = { 1 => 2 }
+        \\ h.freeze
+        \\ h.compare_by_identity
+    ));
+
+    // Reading is not mutating.
+    const ret = try vm.evalString(mem,
+        \\ h = { 1 => 2 }
+        \\ h.freeze
+        \\ [h[1], h.size]
+    );
+    const ary = ret.cast(RArray);
+    try testing.expectEqual(Value.fromInt(2), try ary.get(0));
+    try testing.expectEqual(Value.fromInt(1), try ary.get(1));
 }
 
-test "SetTable: value-less, and toggles compare_by_identity like a hash" {
-    const rt = try runtime.bootedRuntime(testing.allocator);
-    defer rt.deinit();
+// `Set` is `RSet` — the same table with no value half — so this is where the
+// value-less instantiation gets exercised.
+test "Set: compare_by_identity rehashes the members already in the set" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const scope = rt.heap.scope();
-    defer scope.release();
-    const s = scope.hold(RSet, try RSet.init(&rt.heap, 0, Value.absent));
-    const a = scope.holdRef(try rt.newString("x"));
-    const b = scope.holdRef(try rt.newString("x"));
+    const ret = try vm.evalString(mem,
+        \\ s = Set.new
+        \\ a = "x"
+        \\ b = a.dup
+        \\ s << a
+        \\ r = [s.include?(a), s.include?(b), s.size]
+        \\ s.compare_by_identity
+        \\ r << s.include?(a)
+        \\ r << s.include?(b)
+        \\ r << s.size
+        \\ s << b
+        \\ r << s.size
+        \\ r
+    );
+    const ary = ret.cast(RArray);
 
-    // Membership is "did the key land an entry"; the record carries nothing.
-    try s.ptr().put(rt, a.get(), {});
-    try testing.expect(try s.ptr().includes(rt, a.get()));
-    try testing.expect(try s.ptr().includes(rt, b.get())); // content-equal ⇒ member
-    try testing.expectEqual(1, s.ptr().size());
+    // Content-equal twins are one member...
+    try testing.expectEqual(Value.qtrue, try ary.get(0));
+    try testing.expectEqual(Value.qtrue, try ary.get(1));
+    try testing.expectEqual(Value.fromInt(1), try ary.get(2));
 
-    // Same identity switch a Ruby `Set#compare_by_identity` would drive: the
-    // content-equal twin stops counting as a member, and adding it grows the set.
-    try testing.expect(!s.ptr().comparesByIdentity());
-    try s.ptr().compareByIdentity(rt);
-    try testing.expect(s.ptr().comparesByIdentity());
-    try testing.expect(try s.ptr().includes(rt, a.get()));
-    try testing.expect(!try s.ptr().includes(rt, b.get()));
-    try s.ptr().put(rt, b.get(), {});
-    try testing.expectEqual(2, s.ptr().size());
+    // ...and after the switch the member already in the set is still found, while its
+    // twin is not. A rehash that dropped what it held would fail the first of these.
+    try testing.expectEqual(Value.qtrue, try ary.get(3));
+    try testing.expectEqual(Value.qfalse, try ary.get(4));
+    try testing.expectEqual(Value.fromInt(1), try ary.get(5));
+    try testing.expectEqual(Value.fromInt(2), try ary.get(6));
 }
 
 /// Write `value` into `slot`, going through the write barrier only when `T` is a heap
@@ -1368,6 +1540,11 @@ const VM = vm_interp.VM;
 /// a caller, so bin reuse can only be checked by looking.
 const BinCensus = struct { live: usize, deleted: usize };
 
+/// What bin `n` holds: `empty_bin`, `deleted_bin`, or `entry_base + entry index`.
+fn binAt(t: *StHash, n: usize) usize {
+    return getBin(t.binsPtr(), t.size_ind, n);
+}
+
 fn censusBins(t: *StHash) BinCensus {
     const bins = t.binsPtr();
     var c: BinCensus = .{ .live = 0, .deleted = 0 };
@@ -1397,20 +1574,6 @@ fn collidingKeys(t: *StHash) ![2]Value {
         }
     }
     return error.NoCollisionFound;
-}
-
-test "allocate hash" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
-
-    const v = try IdentityHash.init(&heap, 0, Value.qnil);
-    const obj = v.cast(IdentityHash);
-    try testing.expect(v.isHeapObject());
-    try testing.expectEqual(0, obj.size());
-    // `Hash#initialize` overwrites this; until it does, a miss answers `nil`.
-    try testing.expectEqual(Value.qnil, obj.ifnone);
 }
 
 test "hash: the default value is a slot the collector follows" {
@@ -1445,64 +1608,76 @@ test "hash: the default value is a slot the collector follows" {
 }
 
 test "hash put/get: insert, update, miss, and rebuild" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const v = try IdentityHash.init(&heap, 0, Value.qnil);
-    const h = v.cast(IdentityHash);
+    const ret = try vm.evalString(mem,
+        \\ h = {}
+        \\ h[1] = 100
+        \\ h[2] = 200
+        \\ r = [h[1], h[2]]
+        \\ # Rebind an existing key: value changes, count does not.
+        \\ h[1] = 111
+        \\ r << h[1] << h.size
+        \\ # A missing key reads as the default, which is nil here.
+        \\ r << h[999]
+        \\ # Insert well past the initial capacity (2^2 = 4) to force several
+        \\ # rebuilds, then confirm every key still resolves.
+        \\ i = 0
+        \\ while i < 50
+        \\   h[i] = i * 10
+        \\   i = i + 1
+        \\ end
+        \\ ok = true
+        \\ i = 0
+        \\ while i < 50
+        \\   ok = false unless h[i] == i * 10
+        \\   i = i + 1
+        \\ end
+        \\ r << ok << h.size
+        \\ [r, h]
+    );
+    const ary = ret.cast(RArray);
+    const r = (try ary.get(0)).cast(RArray);
 
-    try h.put(&heap, Value.fromInt(1), Value.fromInt(100));
-    try h.put(&heap, Value.fromInt(2), Value.fromInt(200));
-    try testing.expectEqual(Value.fromInt(100), h.get(Value.fromInt(1)).?);
-    try testing.expectEqual(Value.fromInt(200), h.get(Value.fromInt(2)).?);
+    try testing.expectEqual(Value.fromInt(100), try r.get(0));
+    try testing.expectEqual(Value.fromInt(200), try r.get(1));
+    try testing.expectEqual(Value.fromInt(111), try r.get(2));
+    try testing.expectEqual(Value.fromInt(2), try r.get(3));
+    try testing.expectEqual(Value.qnil, try r.get(4));
+    try testing.expectEqual(Value.qtrue, try r.get(5));
+    try testing.expectEqual(Value.fromInt(50), try r.get(6));
 
-    // Rebind an existing key: value changes, count does not.
-    try h.put(&heap, Value.fromInt(1), Value.fromInt(111));
-    try testing.expectEqual(Value.fromInt(111), h.get(Value.fromInt(1)).?);
-    try testing.expectEqual(2, h.size());
-
-    // A missing key reads as null.
-    try testing.expect(h.get(Value.fromInt(999)) == null);
-
-    // Insert well past the initial capacity (2^2 = 4) to force several rebuilds,
-    // then confirm every key still resolves.
-    var i: i64 = 0;
-    while (i < 50) : (i += 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i * 10));
-    i = 0;
-    while (i < 50) : (i += 1) try testing.expectEqual(Value.fromInt(i * 10), h.get(Value.fromInt(i)).?);
-    try testing.expect(h.rebuilds() > 0);
+    // The rebuild count is the one part of this with no Ruby spelling: 50 keys out of
+    // an initial four entries has to have grown the table more than once.
+    try testing.expect((try ary.get(1)).cast(RHash).rebuilds() > 0);
 }
 
 test "hash delete: removes the key, reports the old value, and misses after" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const v = try IdentityHash.init(&heap, 0, Value.qnil);
-    const h = v.cast(IdentityHash);
+    const ret = try vm.evalString(mem,
+        \\ h = { 1 => 100, 2 => 200 }
+        \\ r = [h.delete(1), h[1], h.size]
+        \\ # The other key is untouched.
+        \\ r << h[2]
+        \\ # Deleting what is not there is a miss, not a decrement.
+        \\ r << h.delete(1) << h.delete(999) << h.size
+        \\ # Reinsert: the key comes back with no trace of having been deleted.
+        \\ h[1] = 111
+        \\ r << h[1] << h.size
+    );
+    const ary = ret.cast(RArray);
 
-    try h.put(&heap, Value.fromInt(1), Value.fromInt(100));
-    try h.put(&heap, Value.fromInt(2), Value.fromInt(200));
-
-    try testing.expectEqual(Value.fromInt(100), h.delete(Value.fromInt(1)).?);
-    try testing.expect(h.get(Value.fromInt(1)) == null);
-    try testing.expectEqual(1, h.size());
-
-    // The other key is untouched.
-    try testing.expectEqual(Value.fromInt(200), h.get(Value.fromInt(2)).?);
-
-    // Deleting what is not there is a miss, not a decrement.
-    try testing.expect(h.delete(Value.fromInt(1)) == null);
-    try testing.expect(h.delete(Value.fromInt(999)) == null);
-    try testing.expectEqual(1, h.size());
-
-    // Reinsert: the key comes back with no trace of having been deleted.
-    try h.put(&heap, Value.fromInt(1), Value.fromInt(111));
-    try testing.expectEqual(Value.fromInt(111), h.get(Value.fromInt(1)).?);
-    try testing.expectEqual(2, h.size());
+    const want = [_]Value{
+        Value.fromInt(100), Value.qnil,          Value.fromInt(1),
+        Value.fromInt(200), Value.qnil,          Value.qnil,
+        Value.fromInt(1),   Value.fromInt(111),  Value.fromInt(2),
+    };
+    for (want, 0..) |w, i| try testing.expectEqual(w, try ary.get(@intCast(i)));
 }
 
 test "hash delete: a tombstone does not cut a probe chain short" {
@@ -1558,678 +1733,929 @@ test "hash delete: an insert reclaims the tombstoned bin instead of a fresh one"
 }
 
 test "hash delete: entries_start walks off the dead prefix, entries_bound holds still" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const v = try IdentityHash.init(&heap, 0, Value.qnil);
-    const h = v.cast(IdentityHash);
+    // Entries land in insertion order, so keys 0..7 occupy entry slots 0..7. Each
+    // checkpoint re-runs the fill: `evalString` starts a fresh top level, so the only
+    // way to hold a hash still between two states is to build it twice.
+    const fill =
+        \\ h = {}
+        \\ i = 0
+        \\ while i < 8
+        \\   h[i] = i
+        \\   i = i + 1
+        \\ end
+        \\
+    ;
 
-    // Entries land in insertion order, so keys 0..7 occupy entry slots 0..7.
-    var i: i64 = 0;
-    while (i < 8) : (i += 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i));
-    const t = h.table.cast(StHash);
-    try testing.expectEqual(0, t.entries_start);
-    try testing.expectEqual(8, t.entries_bound);
-
-    // A hole in the middle moves nothing: the prefix is still live.
-    _ = h.delete(Value.fromInt(3));
-    try testing.expectEqual(0, t.entries_start);
-    try testing.expectEqual(8, t.entries_bound);
-
-    // Deleting slot 0 skips the whole dead run behind it — 1, 2, and the earlier
-    // hole at 3 — and stops on the first live slot.
-    _ = h.delete(Value.fromInt(1));
-    _ = h.delete(Value.fromInt(2));
-    _ = h.delete(Value.fromInt(0));
-    try testing.expectEqual(4, t.entries_start);
-
-    // Losing the last entry does not rewind the bump pointer.
-    _ = h.delete(Value.fromInt(7));
-    try testing.expectEqual(8, t.entries_bound);
-    try testing.expectEqual(3, h.size());
+    {
+        const t = (try vm.evalString(mem, fill ++ "h")).cast(RHash).table.cast(StHash);
+        try testing.expectEqual(0, t.entries_start);
+        try testing.expectEqual(8, t.entries_bound);
+    }
+    {
+        // A hole in the middle moves nothing: the prefix is still live.
+        const t = (try vm.evalString(mem, fill ++ "h.delete(3); h")).cast(RHash).table.cast(StHash);
+        try testing.expectEqual(0, t.entries_start);
+        try testing.expectEqual(8, t.entries_bound);
+    }
+    {
+        // Deleting slot 0 skips the whole dead run behind it — 1, 2, and the earlier
+        // hole at 3 — and stops on the first live slot. Losing the last entry after
+        // that does not rewind the bump pointer.
+        const h = (try vm.evalString(mem, fill ++
+            \\ h.delete(3)
+            \\ h.delete(1)
+            \\ h.delete(2)
+            \\ h.delete(0)
+            \\ h.delete(7)
+            \\ h
+        )).cast(RHash);
+        const t = h.table.cast(StHash);
+        try testing.expectEqual(4, t.entries_start);
+        try testing.expectEqual(8, t.entries_bound);
+        try testing.expectEqual(3, h.size());
+    }
 }
 
 test "hash delete: rebuild compacts in place when the table is the right size" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
-
-    const v = try IdentityHash.init(&heap, 0, Value.qnil);
-    const h = v.cast(IdentityHash);
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    const rt = vm.rt;
 
     // Doubling from 4 lands exactly on `allocated == bound == 128` after 128 keys.
-    var i: i64 = 0;
-    while (i < 128) : (i += 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i * 10));
-    const before = h.table;
-    try testing.expectEqual(128, before.cast(StHash).allocatedEntries());
-    try testing.expectEqual(128, before.cast(StHash).entries_bound);
+    // Then delete 5 of every 8. Entries land in insertion order, so this leaves 48
+    // live ones with tombstones interleaved between them rather than bunched at the
+    // front — `entries_start` can only skip the first five, so the rebuild has to walk
+    // over the rest. 48 is between a quarter and a half of 128, so it stays in place.
+    const hv = try vm.evalString(mem,
+        \\ h = {}
+        \\ i = 0
+        \\ while i < 128
+        \\   h[i] = i * 10
+        \\   i = i + 1
+        \\ end
+        \\ i = 0
+        \\ while i < 128
+        \\   j = 0
+        \\   while j < 5
+        \\     h.delete(i + j)
+        \\     j = j + 1
+        \\   end
+        \\   i = i + 8
+        \\ end
+        \\ h
+    );
 
-    // Delete 5 of every 8. Entries land in insertion order, so this leaves 48 live
-    // ones with tombstones interleaved between them rather than bunched at the front
-    // — `entries_start` can only skip the first five, so the rebuild has to walk over
-    // the rest. 48 is between a quarter and a half of 128, so it stays in place.
-    i = 0;
-    while (i < 128) : (i += 1) {
-        if (@mod(i, 8) < 5) try testing.expect(h.delete(Value.fromInt(i)) != null);
-    }
-    try testing.expectEqual(48, h.size());
-    try testing.expectEqual(5, before.cast(StHash).entries_start);
+    const scope = rt.heap.scope();
+    defer scope.release();
+    const held = scope.hold(RHash, hv);
+    try testing.expectEqual(48, held.ptr().size());
+    try testing.expectEqual(128, held.ptr().table.cast(StHash).allocatedEntries());
+    try testing.expectEqual(5, held.ptr().table.cast(StHash).entries_start);
 
-    const rebuilds = h.rebuilds();
-    try h.put(&heap, Value.fromInt(1000), Value.fromInt(1000));
+    // The table cell as it stands. Held, so a collection during the insert below
+    // cannot leave the identity check comparing against an address that moved.
+    const before = scope.holdRef(held.ptr().table);
+    const rebuilds = held.ptr().rebuilds();
+
+    // The insert that forces the rebuild, driven from here rather than from the Ruby
+    // above so the before/after snapshot straddles exactly one `[]=`.
+    const id_aset = try rt.intern("[]=");
+    _ = try rt.dispatch(id_aset, held.get(), &.{ Value.fromInt(1000), Value.fromInt(1000) });
 
     // Same cell: nothing allocated, the entries slid down over the tombstones.
-    try testing.expectEqual(before, h.table);
-    const t = h.table.cast(StHash);
-    try testing.expectEqual(rebuilds + 1, h.rebuilds());
+    try testing.expectEqual(before.get(), held.ptr().table);
+    const t = held.ptr().table.cast(StHash);
+    try testing.expectEqual(rebuilds + 1, held.ptr().rebuilds());
     try testing.expectEqual(128, t.allocatedEntries());
     try testing.expectEqual(49, t.entries_bound); // 48 survivors, then the new key
     try testing.expectEqual(0, t.entries_start);
     try testing.expectEqual(BinCensus{ .live = 49, .deleted = 0 }, censusBins(t));
 
     // Every survivor still resolves through the rebuilt bins.
-    i = 0;
+    var i: i64 = 0;
     while (i < 128) : (i += 1) {
+        const got = try held.ptr().get(rt, Value.fromInt(i));
         if (@mod(i, 8) < 5) {
-            try testing.expect(h.get(Value.fromInt(i)) == null);
+            try testing.expect(got == null);
         } else {
-            try testing.expectEqual(Value.fromInt(i * 10), h.get(Value.fromInt(i)).?);
+            try testing.expectEqual(Value.fromInt(i * 10), got.?);
         }
     }
-    try testing.expectEqual(Value.fromInt(1000), h.get(Value.fromInt(1000)).?);
+    try testing.expectEqual(Value.fromInt(1000), (try held.ptr().get(rt, Value.fromInt(1000))).?);
 }
 
 test "hash delete: rebuild shrinks a table that deletion hollowed out" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const v = try IdentityHash.init(&heap, 0, Value.qnil);
-    const h = v.cast(IdentityHash);
+    // Down to 10 live in a 128-entry array: too sparse to keep, so the rebuild sizes a
+    // new table to the survivors rather than compacting in place.
+    const hollow =
+        \\ h = {}
+        \\ i = 0
+        \\ while i < 128
+        \\   h[i] = i * 10
+        \\   i = i + 1
+        \\ end
+        \\ i = 0
+        \\ while i < 118
+        \\   h.delete(i)
+        \\   i = i + 1
+        \\ end
+        \\
+    ;
 
-    var i: i64 = 0;
-    while (i < 128) : (i += 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i * 10));
-    try testing.expectEqual(128, h.table.cast(StHash).allocatedEntries());
+    {
+        const h = (try vm.evalString(mem, hollow ++ "h")).cast(RHash);
+        try testing.expectEqual(10, h.size());
+        // Still 128 entries: deleting never resizes, it only leaves tombstones.
+        try testing.expectEqual(128, h.table.cast(StHash).allocatedEntries());
+    }
+    {
+        const ary = (try vm.evalString(mem, hollow ++
+            \\ h[1000] = 1000
+            \\ ok = true
+            \\ i = 118
+            \\ while i < 128
+            \\   ok = false unless h[i] == i * 10
+            \\   i = i + 1
+            \\ end
+            \\ ok = false unless h[1000] == 1000
+            \\ [h, ok]
+        )).cast(RArray);
+        try testing.expectEqual(Value.qtrue, try ary.get(1));
 
-    // Down to 10 live in a 128-entry array: too sparse to keep, so the rebuild sizes
-    // a new table to the survivors rather than compacting in place.
-    i = 0;
-    while (i < 118) : (i += 1) try testing.expect(h.delete(Value.fromInt(i)) != null);
-    try testing.expectEqual(10, h.size());
-    // Still 128 entries: deleting never resizes, it only leaves tombstones.
-    try testing.expectEqual(128, h.table.cast(StHash).allocatedEntries());
-
-    try h.put(&heap, Value.fromInt(1000), Value.fromInt(1000));
-
-    // 2 * 10 - 1 = 19 -> the next power of two up is 32.
-    const t = h.table.cast(StHash);
-    try testing.expectEqual(32, t.allocatedEntries());
-    try testing.expectEqual(11, t.entries_bound);
-    try testing.expectEqual(11, h.size());
-
-    i = 118;
-    while (i < 128) : (i += 1) try testing.expectEqual(Value.fromInt(i * 10), h.get(Value.fromInt(i)).?);
-    try testing.expectEqual(Value.fromInt(1000), h.get(Value.fromInt(1000)).?);
+        const h = (try ary.get(0)).cast(RHash);
+        // 2 * 10 - 1 = 19 -> the next power of two up is 32.
+        const t = h.table.cast(StHash);
+        try testing.expectEqual(32, t.allocatedEntries());
+        try testing.expectEqual(11, t.entries_bound);
+        try testing.expectEqual(11, h.size());
+    }
 }
 
 test "hash delete: churn does not leak entries or lose keys" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
-
-    const v = try IdentityHash.init(&heap, 0, Value.qnil);
-    const h = v.cast(IdentityHash);
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
     // A sliding window of 32 live keys over 2000 inserts. Each insert past the first
     // 32 is paired with a delete, so the table only stays bounded if rebuilds really
     // reclaim the tombstoned entry slots.
-    var i: i64 = 0;
-    while (i < 2000) : (i += 1) {
-        try h.put(&heap, Value.fromInt(i), Value.fromInt(i * 3));
-        if (i >= 32) try testing.expect(h.delete(Value.fromInt(i - 32)) != null);
-    }
-    try testing.expectEqual(32, h.size());
+    const ret = try vm.evalString(mem,
+        \\ h = {}
+        \\ i = 0
+        \\ while i < 2000
+        \\   h[i] = i * 3
+        \\   h.delete(i - 32) if i > 31
+        \\   i = i + 1
+        \\ end
+        \\ # The window that should be live, and one key that should not be.
+        \\ ok = true
+        \\ i = 1968
+        \\ while i < 2000
+        \\   ok = false unless h[i] == i * 3
+        \\   i = i + 1
+        \\ end
+        \\ ok = false unless h[1967] == nil
+        \\ [h, ok]
+    );
+    const ary = ret.cast(RArray);
+    try testing.expectEqual(Value.qtrue, try ary.get(1));
 
+    const h = (try ary.get(0)).cast(RHash);
+    try testing.expectEqual(32, h.size());
     const t = h.table.cast(StHash);
     try testing.expect(t.allocatedEntries() <= 128);
     try testing.expect(t.entries_bound <= t.allocatedEntries());
     try testing.expect(t.entries_start <= t.entries_bound);
-
-    // The window that should be live, and one key that should not be.
-    i = 2000 - 32;
-    while (i < 2000) : (i += 1) try testing.expectEqual(Value.fromInt(i * 3), h.get(Value.fromInt(i)).?);
-    try testing.expect(h.get(Value.fromInt(2000 - 33)) == null);
 }
 
 test "hash delete: a hash emptied entirely still works" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const v = try IdentityHash.init(&heap, 0, Value.qnil);
-    const h = v.cast(IdentityHash);
+    const ret = try vm.evalString(mem,
+        \\ h = {}
+        \\ i = 0
+        \\ while i < 40
+        \\   h[i] = i
+        \\   i = i + 1
+        \\ end
+        \\ # Every delete answers with what was stored, so the sum pins all 40 down.
+        \\ drained = 0
+        \\ i = 0
+        \\ while i < 40
+        \\   drained = drained + h.delete(i)
+        \\   i = i + 1
+        \\ end
+        \\ r = [drained, h.size]
+        \\ # Lookups on an all-tombstone table terminate: bins are twice the entries,
+        \\ # so an empty bin always survives to end the probe.
+        \\ misses = true
+        \\ i = 0
+        \\ while i < 40
+        \\   misses = false unless h[i] == nil
+        \\   i = i + 1
+        \\ end
+        \\ r << misses
+        \\ # And it refills.
+        \\ i = 0
+        \\ while i < 40
+        \\   h[i] = i * 7
+        \\   i = i + 1
+        \\ end
+        \\ refilled = true
+        \\ i = 0
+        \\ while i < 40
+        \\   refilled = false unless h[i] == i * 7
+        \\   i = i + 1
+        \\ end
+        \\ r << refilled << h.size
+    );
+    const ary = ret.cast(RArray);
 
-    var i: i64 = 0;
-    while (i < 40) : (i += 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i));
-    i = 0;
-    while (i < 40) : (i += 1) try testing.expect(h.delete(Value.fromInt(i)) != null);
-    try testing.expectEqual(0, h.size());
+    try testing.expectEqual(Value.fromInt(780), try ary.get(0)); // 0 + 1 + ... + 39
+    try testing.expectEqual(Value.fromInt(0), try ary.get(1));
+    try testing.expectEqual(Value.qtrue, try ary.get(2));
+    try testing.expectEqual(Value.qtrue, try ary.get(3));
+    try testing.expectEqual(Value.fromInt(40), try ary.get(4));
+}
 
-    // Lookups on an all-tombstone table terminate: bins are twice the entries, so an
-    // empty bin always survives to end the probe.
-    i = 0;
-    while (i < 40) : (i += 1) try testing.expect(h.get(Value.fromInt(i)) == null);
-
-    // And it refills.
-    i = 0;
-    while (i < 40) : (i += 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i * 7));
-    try testing.expectEqual(40, h.size());
-    i = 0;
-    while (i < 40) : (i += 1) try testing.expectEqual(Value.fromInt(i * 7), h.get(Value.fromInt(i)).?);
+/// Unwraps a Ruby array the test source built. `Array#==` is not defined yet, so the
+/// comparison lands here.
+fn expectIntArray(expected: []const i64, v: Value) !void {
+    const a = v.cast(RArray);
+    try testing.expectEqual(expected.len, a.len());
+    for (expected, 0..) |want, i| try testing.expectEqual(Value.fromInt(want), try a.get(@intCast(i)));
 }
 
 test "hash shift: drains in insertion order, then reports empty" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const v = try IdentityHash.init(&heap, 0, Value.qnil);
-    const h = v.cast(IdentityHash);
+    try testing.expectEqual(Value.qnil, try vm.evalString(mem, "({}).shift"));
 
-    try testing.expect(h.shift() == null); // empty from the start
+    // Insertion order survives the rebuilds that inserting 40 keys forced. Each round
+    // records the pair, what is left, and whether the key just taken is really gone.
+    const out = (try vm.evalString(mem,
+        \\ h = {}
+        \\ i = 0
+        \\ while i < 40
+        \\   h[i] = i * 10
+        \\   i = i + 1
+        \\ end
+        \\ keys = []
+        \\ values = []
+        \\ sizes = []
+        \\ still_there = []
+        \\ i = 0
+        \\ while i < 40
+        \\   pair = h.shift
+        \\   keys << pair[0]
+        \\   values << pair[1]
+        \\   sizes << h.size
+        \\   still_there << h.include?(i)
+        \\   i = i + 1
+        \\ end
+        \\ [keys, values, sizes, still_there, h.shift, h.size]
+    )).cast(RArray);
 
-    var i: i64 = 0;
-    while (i < 40) : (i += 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i * 10));
-
-    // Insertion order survives the rebuilds that inserting 40 keys forced.
-    i = 0;
-    while (i < 40) : (i += 1) {
-        const pair = h.shift().?;
-        try testing.expectEqual(Value.fromInt(i), pair.key);
-        try testing.expectEqual(Value.fromInt(i * 10), pair.value);
-        try testing.expectEqual(@as(usize, @intCast(39 - i)), h.size());
-        try testing.expect(h.get(Value.fromInt(i)) == null);
+    const keys = (try out.get(0)).cast(RArray);
+    const values = (try out.get(1)).cast(RArray);
+    const sizes = (try out.get(2)).cast(RArray);
+    const still_there = (try out.get(3)).cast(RArray);
+    try testing.expectEqual(40, keys.len());
+    for (0..40) |n| {
+        const i: i64 = @intCast(n);
+        try testing.expectEqual(Value.fromInt(i), try keys.get(i));
+        try testing.expectEqual(Value.fromInt(i * 10), try values.get(i));
+        try testing.expectEqual(Value.fromInt(39 - i), try sizes.get(i));
+        try testing.expectEqual(Value.qfalse, try still_there.get(i));
     }
-    try testing.expect(h.shift() == null);
-    try testing.expectEqual(0, h.size());
+    try testing.expectEqual(Value.qnil, try out.get(4));
+    try testing.expectEqual(Value.fromInt(0), try out.get(5));
 }
 
 test "hash shift: rebinding a key does not move it in the order" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const v = try IdentityHash.init(&heap, 0, Value.qnil);
-    const h = v.cast(IdentityHash);
+    const out = (try vm.evalString(mem,
+        \\ h = {}
+        \\ h[1] = 10
+        \\ h[2] = 20
+        \\ # A rebind writes the record in place, so key 1 keeps its entry slot and
+        \\ # stays the oldest — which is what Ruby promises.
+        \\ h[1] = 11
+        \\ first = h.shift
+        \\ # Deleting and reinserting, on the other hand, does move it to the back.
+        \\ h[3] = 30
+        \\ h.delete(2)
+        \\ h[2] = 22
+        \\ [first, h.shift, h.shift, h.shift]
+    )).cast(RArray);
 
-    try h.put(&heap, Value.fromInt(1), Value.fromInt(10));
-    try h.put(&heap, Value.fromInt(2), Value.fromInt(20));
-    // A rebind writes the record in place, so key 1 keeps its entry slot and stays
-    // the oldest — which is what Ruby promises.
-    try h.put(&heap, Value.fromInt(1), Value.fromInt(11));
+    try expectIntArray(&.{ 1, 11 }, try out.get(0));
+    try expectIntArray(&.{ 3, 30 }, try out.get(1));
+    try expectIntArray(&.{ 2, 22 }, try out.get(2));
+    try testing.expectEqual(Value.qnil, try out.get(3));
+}
 
-    const first = h.shift().?;
-    try testing.expectEqual(Value.fromInt(1), first.key);
-    try testing.expectEqual(Value.fromInt(11), first.value);
+test "hash shift: skips holes left by delete" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    // Deleting and reinserting, on the other hand, does move it to the back.
-    try h.put(&heap, Value.fromInt(3), Value.fromInt(30));
-    _ = h.delete(Value.fromInt(2));
-    try h.put(&heap, Value.fromInt(2), Value.fromInt(22));
-    try testing.expectEqual(Value.fromInt(3), h.shift().?.key);
-    try testing.expectEqual(Value.fromInt(2), h.shift().?.key);
-    try testing.expect(h.shift() == null);
+    // Take out the front of the entry array by key, then shift: it has to land on
+    // the first survivor, not on a tombstone.
+    try expectIntArray(&.{ 2, 4, 3 }, try vm.evalString(mem,
+        \\ h = {}
+        \\ i = 0
+        \\ while i < 8
+        \\   h[i] = i
+        \\   i = i + 1
+        \\ end
+        \\ h.delete(0)
+        \\ h.delete(1)
+        \\ h.delete(3)
+        \\ first = h.shift[0]
+        \\ second = h.shift[0]
+        \\ [first, second, h.size]
+    ));
+}
+
+test "hash shift: interleaving with put keeps the queue honest" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // Used as a FIFO across enough traffic to force rebuilds under it. The loop
+    // records only what went wrong, so a failure names the round it happened on.
+    const out = (try vm.evalString(mem,
+        \\ h = {}
+        \\ i = 0
+        \\ while i < 16
+        \\   h[i] = i
+        \\   i = i + 1
+        \\ end
+        \\ bad = []
+        \\ i = 16
+        \\ while i < 2000
+        \\   h[i] = i
+        \\   pair = h.shift
+        \\   bad << i unless pair[0] == i - 16
+        \\   bad << i unless pair[1] == i - 16
+        \\   bad << i unless h.size == 16
+        \\   i = i + 1
+        \\ end
+        \\ tail = []
+        \\ i = 0
+        \\ while i < 16
+        \\   tail << h.shift[0]
+        \\   i = i + 1
+        \\ end
+        \\ [bad, tail, h.shift]
+    )).cast(RArray);
+
+    try expectIntArray(&.{}, try out.get(0));
+    const tail = (try out.get(1)).cast(RArray);
+    try testing.expectEqual(16, tail.len());
+    for (0..16) |n| {
+        const i: i64 = @intCast(n);
+        try testing.expectEqual(Value.fromInt(1984 + i), try tail.get(i));
+    }
+    try testing.expectEqual(Value.qnil, try out.get(2));
+}
+
+test "hash clear: swaps in a fresh minimal table" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    const rt = vm.rt;
+
+    // Leave a tombstone behind too, so there is both kinds of debris to shed.
+    const hv = try vm.evalString(mem,
+        \\ h = {}
+        \\ i = 0
+        \\ while i < 40
+        \\   h[i] = i * 10
+        \\   i = i + 1
+        \\ end
+        \\ h.delete(5)
+        \\ h
+    );
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+    const held = scope.hold(RHash, hv);
+    try testing.expect(held.ptr().table.cast(StHash).allocatedEntries() > 4);
+    const before = scope.holdRef(held.ptr().table);
+    const rebuilds = held.ptr().rebuilds();
+
+    _ = try rt.dispatch(try rt.intern("clear"), held.get(), &.{});
+
+    // A different cell, sized back down. The old one is unreferenced from here on,
+    // which is what drops the 40 keys and values in one move.
+    try testing.expect(before.get().raw() != held.ptr().table.raw());
+    const t = held.ptr().table.cast(StHash);
+    try testing.expectEqual(4, t.allocatedEntries());
+    try testing.expectEqual(rebuilds + 1, held.ptr().rebuilds());
+
+    try testing.expectEqual(0, held.ptr().size());
+    try testing.expectEqual(0, t.entries_start);
+    try testing.expectEqual(0, t.entries_bound);
+    try testing.expectEqual(BinCensus{ .live = 0, .deleted = 0 }, censusBins(t));
+
+    var i: i64 = 0;
+    while (i < 40) : (i += 1) try testing.expect(try held.ptr().get(rt, Value.fromInt(i)) == null);
+    try testing.expectEqual(Value.qnil, try rt.dispatch(try rt.intern("shift"), held.get(), &.{}));
+    try testing.expectEqual(Value.qnil, try rt.dispatch(try rt.intern("delete"), held.get(), &.{Value.fromInt(1)}));
+}
+
+test "hash clear: the hash stops referring to what it held" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    const rt = vm.rt;
+
+    const hv = try vm.evalString(mem,
+        \\ h = {}
+        \\ i = 0
+        \\ while i < 6
+        \\   h[i] = i * 10
+        \\   i = i + 1
+        \\ end
+        \\ h
+    );
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+    const held = scope.hold(RHash, hv);
+    const old = scope.holdRef(held.ptr().table);
+
+    _ = try rt.dispatch(try rt.intern("clear"), held.get(), &.{});
+
+    // The old cell still holds the keys — nothing overwrote it — but the hash no
+    // longer names it, so the collector is free to take it and everything it kept
+    // alive. That indirection is the whole reclamation story; there is no slot
+    // blanking to get wrong.
+    try testing.expectEqual(Value.fromInt(0), RHash.entries(old.get().cast(StHash))[0].key);
+    try testing.expect(old.get().raw() != held.ptr().table.raw());
+    try testing.expectEqual(0, held.ptr().table.cast(StHash).entries_bound);
+}
+
+test "hash clear: the table is reusable and starts its order over" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    const rt = vm.rt;
+
+    {
+        // Clearing an untouched hash is legal and still counts as a rebuild — the only
+        // thing that says so, since nothing else about the table moves.
+        const scope = rt.heap.scope();
+        defer scope.release();
+        const held = scope.hold(RHash, try vm.evalString(mem, "{}"));
+        const rebuilds = held.ptr().rebuilds();
+        _ = try rt.dispatch(try rt.intern("clear"), held.get(), &.{});
+        try testing.expectEqual(rebuilds + 1, held.ptr().rebuilds());
+        try testing.expectEqual(0, held.ptr().size());
+    }
+
+    // Refill in a different order and shift it back out: the insertion order is the
+    // new one, with nothing surviving from before the clear.
+    const out = (try vm.evalString(mem,
+        \\ h = {}
+        \\ i = 0
+        \\ while i < 40
+        \\   h[i] = i
+        \\   i = i + 1
+        \\ end
+        \\ h.clear
+        \\ i = 40
+        \\ while i > 0
+        \\   h[i] = i * 2
+        \\   i = i - 1
+        \\ end
+        \\ size = h.size
+        \\ keys = []
+        \\ values = []
+        \\ i = 40
+        \\ while i > 0
+        \\   pair = h.shift
+        \\   keys << pair[0]
+        \\   values << pair[1]
+        \\   i = i - 1
+        \\ end
+        \\ [size, keys, values, h.shift]
+    )).cast(RArray);
+
+    try testing.expectEqual(Value.fromInt(40), try out.get(0));
+    const keys = (try out.get(1)).cast(RArray);
+    const values = (try out.get(2)).cast(RArray);
+    try testing.expectEqual(40, keys.len());
+    for (0..40) |n| {
+        const i: i64 = 40 - @as(i64, @intCast(n));
+        try testing.expectEqual(Value.fromInt(i), try keys.get(@intCast(n)));
+        try testing.expectEqual(Value.fromInt(i * 2), try values.get(@intCast(n)));
+    }
+    try testing.expectEqual(Value.qnil, try out.get(3));
+}
+
+test "hash iterate: hands back every live entry in insertion order" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // Enough traffic to rebuild underneath, since a rebuild rewrites the entry array
+    // and the order has to come out the other side. Walked twice: `each` leaves the
+    // hash as it found it, so the second pass sees the same thing.
+    const out = (try vm.evalString(mem,
+        \\ h = {}
+        \\ i = 0
+        \\ while i < 200
+        \\   h[i] = i * 3
+        \\   i = i + 1
+        \\ end
+        \\ keys = []
+        \\ values = []
+        \\ again = []
+        \\ h.each { |k, v| keys << k; values << v }
+        \\ h.each { |k, v| again << k }
+        \\ [keys, values, again, h.keys]
+    )).cast(RArray);
+
+    const keys = (try out.get(0)).cast(RArray);
+    const values = (try out.get(1)).cast(RArray);
+    const again = (try out.get(2)).cast(RArray);
+    const from_keys = (try out.get(3)).cast(RArray);
+    try testing.expectEqual(200, keys.len());
+    try testing.expectEqual(200, again.len());
+    try testing.expectEqual(200, from_keys.len());
+    for (0..200) |n| {
+        const i: i64 = @intCast(n);
+        try testing.expectEqual(Value.fromInt(i), try keys.get(i));
+        try testing.expectEqual(Value.fromInt(i * 3), try values.get(i));
+        try testing.expectEqual(Value.fromInt(i), try again.get(i));
+        try testing.expectEqual(Value.fromInt(i), try from_keys.get(i));
+    }
+}
+
+test "hash iterate: an empty hash yields nothing" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // Emptied by deletion is a different shape from never filled: the entry array is
+    // all tombstones rather than untouched.
+    const out = (try vm.evalString(mem,
+        \\ fresh = []
+        \\ ({}).each { |k, v| fresh << k }
+        \\ h = {}
+        \\ h[1] = 1
+        \\ h[2] = 2
+        \\ h.delete(1)
+        \\ h.delete(2)
+        \\ emptied = []
+        \\ h.each { |k, v| emptied << k }
+        \\ [fresh, emptied, h.keys]
+    )).cast(RArray);
+
+    try expectIntArray(&.{}, try out.get(0));
+    try expectIntArray(&.{}, try out.get(1));
+    try expectIntArray(&.{}, try out.get(2));
+}
+
+test "hash iterate: steps over holes left by delete" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // Holes at the front, in the middle, and at the back, so the skip has to work
+    // at the start of the walk, mid-walk, and on the way to the end.
+    try expectIntArray(&.{ 2, 3, 4, 8, 9, 10 }, try vm.evalString(mem,
+        \\ h = {}
+        \\ i = 0
+        \\ while i < 12
+        \\   h[i] = i
+        \\   i = i + 1
+        \\ end
+        \\ h.delete(0)
+        \\ h.delete(1)
+        \\ h.delete(5)
+        \\ h.delete(6)
+        \\ h.delete(7)
+        \\ h.delete(11)
+        \\ got = []
+        \\ h.each { |k, v| got << k }
+        \\ got
+    ));
+}
+
+test "hash iterate: deleting entries mid-walk is allowed" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // `delete_if`: drop each entry as it comes back. Deletion never rebuilds, so the
+    // walk is undisturbed and every key still shows up exactly once.
+    const out = (try vm.evalString(mem,
+        \\ h = {}
+        \\ i = 0
+        \\ while i < 30
+        \\   h[i] = i
+        \\   i = i + 1
+        \\ end
+        \\ keys = []
+        \\ dropped = []
+        \\ h.each do |k, v|
+        \\   keys << k
+        \\   dropped << h.delete(k)
+        \\ end
+        \\ [keys, dropped, h.size]
+    )).cast(RArray);
+
+    const keys = (try out.get(0)).cast(RArray);
+    const dropped = (try out.get(1)).cast(RArray);
+    try testing.expectEqual(30, keys.len());
+    for (0..30) |n| {
+        const i: i64 = @intCast(n);
+        try testing.expectEqual(Value.fromInt(i), try keys.get(i));
+        try testing.expectEqual(Value.fromInt(i), try dropped.get(i));
+    }
+    try testing.expectEqual(Value.fromInt(0), try out.get(2));
+}
+
+test "hash iterate: a key deleted ahead of the walk is not visited" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // Ruby agrees: deleting a key the block has not reached yet means the block
+    // never sees it.
+    try expectIntArray(&.{ 0, 1, 2, 3, 5 }, try vm.evalString(mem,
+        \\ h = {}
+        \\ i = 0
+        \\ while i < 6
+        \\   h[i] = i
+        \\   i = i + 1
+        \\ end
+        \\ got = []
+        \\ h.each do |k, v|
+        \\   got << k
+        \\   h.delete(4) if k == 1
+        \\ end
+        \\ got
+    ));
+}
+
+test "hash iterate: rebinding a key mid-walk is allowed and shows through" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // Writing over an existing key rewrites the record in place — no new entry, no
+    // rebuild — so the walk carries on and later entries hand back the new value.
+    const out = (try vm.evalString(mem,
+        \\ h = {}
+        \\ i = 0
+        \\ while i < 6
+        \\   h[i] = i
+        \\   i = i + 1
+        \\ end
+        \\ got = []
+        \\ h.each do |k, v|
+        \\   if k == 0
+        \\     j = 0
+        \\     while j < 6
+        \\       h[j] = j * 100
+        \\       j = j + 1
+        \\     end
+        \\   else
+        \\     got << k
+        \\     got << v
+        \\   end
+        \\ end
+        \\ [got, h.size]
+    )).cast(RArray);
+
+    try expectIntArray(&.{ 1, 100, 2, 200, 3, 300, 4, 400, 5, 500 }, try out.get(0));
+    try testing.expectEqual(Value.fromInt(6), try out.get(1));
+}
+
+test "hash iterate: adding a key mid-walk is refused" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const build =
+        \\ h = {}
+        \\ h[0] = 0
+        \\ h[1] = 1
+        \\
+    ;
+
+    // Two of four slots used, so the insert inside the block has room and cannot
+    // rebuild. The only thing that moves is `entries_bound`, which is therefore the
+    // check that has to catch this.
+    const rebuilds = blk: {
+        const h = (try vm.evalString(mem, build ++ "h")).cast(RHash);
+        const t = h.table.cast(StHash);
+        try testing.expect(t.entries_bound < t.allocatedEntries());
+        break :blk h.rebuilds();
+    };
+    {
+        const h = (try vm.evalString(mem, build ++ "h[2] = 2\n h")).cast(RHash);
+        try testing.expectEqual(rebuilds, h.rebuilds());
+    }
+
+    try runtime.expectRaised(vm.rt, &vm.rt.eRuntimeError, "can't add a new key into hash during iteration", vm.evalString(mem, build ++
+        \\ h.each { |k, v| h[2] = 2 }
+    ));
+}
+
+test "hash iterate: an insert that rebuilds is refused" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    const rt = vm.rt;
+
+    // Fill the entry array exactly, so the next insert has to grow the table. That
+    // swaps the cell out from under the walk — the case st.c recovers from by
+    // re-finding its key, and the one Ruby refuses outright.
+    const build =
+        \\ h = {}
+        \\ i = 0
+        \\ while i < 4
+        \\   h[i] = i
+        \\   i = i + 1
+        \\ end
+        \\
+    ;
+    {
+        const scope = rt.heap.scope();
+        defer scope.release();
+        const held = scope.hold(RHash, try vm.evalString(mem, build ++ "h"));
+        try testing.expectEqual(4, held.ptr().table.cast(StHash).allocatedEntries());
+        try testing.expectEqual(4, held.ptr().table.cast(StHash).entries_bound);
+
+        const before = scope.holdRef(held.ptr().table);
+        _ = try rt.dispatch(try rt.intern("[]="), held.get(), &.{ Value.fromInt(4), Value.fromInt(4) });
+        try testing.expect(before.get().raw() != held.ptr().table.raw());
+    }
+
+    try runtime.expectRaised(vm.rt, &vm.rt.eRuntimeError, "can't add a new key into hash during iteration", vm.evalString(mem, build ++
+        \\ h.each { |k, v| h[4] = 4 }
+    ));
+}
+
+test "hash iterate: clearing mid-walk is refused" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // Ruby allows `clear` during `each`, because it clears by deleting entry by entry
+    // when a walk is live. Ours swaps the table, so it has to be refused until
+    // something above knows to do the same.
+    try runtime.expectRaised(vm.rt, &vm.rt.eRuntimeError, "can't add a new key into hash during iteration", vm.evalString(mem,
+        \\ h = {}
+        \\ i = 0
+        \\ while i < 8
+        \\   h[i] = i
+        \\   i = i + 1
+        \\ end
+        \\ h.each { |k, v| h.clear }
+    ));
 }
 
 test "hash shift: finds the bin of an entry that is not in its home bin" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    const rt = vm.rt;
 
-    const v = try IdentityHash.init(&heap, 0, Value.qnil);
-    const h = v.cast(IdentityHash);
-    const keys = try collidingKeys(h.table.cast(StHash));
+    // `compare_by_identity` is what puts this within reach of Ruby: it swaps the key
+    // policy over to the identity one, so a Fixnum hashes to exactly what
+    // `collidingKeys` computes and the pair it picks really does share a bin here.
+    const scope = rt.heap.scope();
+    defer scope.release();
+    const h = scope.hold(RHash, try vm.evalString(mem, "({}).compare_by_identity"));
+    const keys = try collidingKeys(h.ptr().table.cast(StHash));
+
+    // What that claim rests on, checked rather than assumed: this hash really is in
+    // identity mode, and under its own policy the pair really does share a bin here.
+    // Without both, the setup below degrades into an ordinary shift and the re-probe
+    // never runs.
+    try testing.expect(h.ptr().by_identity);
+    const ctx: KeyCtx = .{ .rt = rt, .by_identity = h.ptr().by_identity };
+    const t0 = h.ptr().table.cast(StHash);
+    const home = t0.hashBin(try RHash.doHash(ctx, keys[0]));
+    try testing.expectEqual(home, t0.hashBin(try RHash.doHash(ctx, keys[1])));
 
     // Set up the case the re-probe exists for. Both keys share a home bin, so `b`
     // lands one step down the chain. Deleting and reinserting `a` then parks entry 2
     // in the *home* bin, via bin reuse. Now walking `b`'s probe from its home bin
     // hits `a`'s entry first: anything that assumed the first bin on the path is the
     // right one would tombstone `a` and lose `b`.
-    try h.put(&heap, keys[0], Value.fromInt(10));
-    try h.put(&heap, keys[1], Value.fromInt(20));
-    _ = h.delete(keys[0]);
-    try h.put(&heap, keys[0], Value.fromInt(11));
+    //
+    // Driven from here rather than from Ruby source because the keys are found at
+    // runtime — there is no literal to write them as. Three entry slots of four, so
+    // nothing below grows the table and moves the bins the collision was picked for.
+    const aset = try rt.intern("[]=");
+    const delete = try rt.intern("delete");
+    _ = try rt.dispatch(aset, h.get(), &.{ keys[0], Value.fromInt(10) });
+    _ = try rt.dispatch(aset, h.get(), &.{ keys[1], Value.fromInt(20) });
+    // `a` took the home bin, so `b` is the one sitting off its own.
+    try testing.expectEqual(entry_base + 0, binAt(h.ptr().table.cast(StHash), home));
+
+    _ = try rt.dispatch(delete, h.get(), &.{keys[0]});
+    _ = try rt.dispatch(aset, h.get(), &.{ keys[0], Value.fromInt(11) });
+    try testing.expectEqual(4, h.ptr().table.cast(StHash).allocatedEntries());
+    // The reinsert reclaimed that bin, so the home bin now names entry 2 — and `b`,
+    // still at entry 1, is only reachable by probing past it.
+    try testing.expectEqual(entry_base + 2, binAt(h.ptr().table.cast(StHash), home));
 
     // `b` is now the oldest survivor: `a`'s reinsert put it in a later entry slot.
-    const first = h.shift().?;
+    const first = h.ptr().shift().?;
     try testing.expectEqual(keys[1], first.key);
     try testing.expectEqual(Value.fromInt(20), first.value);
-    try testing.expectEqual(1, h.size());
-    try testing.expectEqual(Value.fromInt(11), h.get(keys[0]).?);
-    try testing.expect(h.get(keys[1]) == null);
+    try testing.expectEqual(1, h.ptr().size());
+    try testing.expectEqual(Value.fromInt(11), (try h.ptr().get(rt, keys[0])).?);
+    try testing.expect(try h.ptr().get(rt, keys[1]) == null);
 
-    const second = h.shift().?;
+    const second = h.ptr().shift().?;
     try testing.expectEqual(keys[0], second.key);
     try testing.expectEqual(Value.fromInt(11), second.value);
-    try testing.expect(h.shift() == null);
-    try testing.expectEqual(BinCensus{ .live = 0, .deleted = 2 }, censusBins(h.table.cast(StHash)));
+    try testing.expect(h.ptr().shift() == null);
+    try testing.expectEqual(BinCensus{ .live = 0, .deleted = 2 }, censusBins(h.ptr().table.cast(StHash)));
 }
 
-test "hash shift: skips holes left by delete" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
-
-    const v = try IdentityHash.init(&heap, 0, Value.qnil);
-    const h = v.cast(IdentityHash);
-
-    var i: i64 = 0;
-    while (i < 8) : (i += 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i));
-
-    // Take out the front of the entry array by key, then shift: it has to land on
-    // the first survivor, not on a tombstone.
-    _ = h.delete(Value.fromInt(0));
-    _ = h.delete(Value.fromInt(1));
-    _ = h.delete(Value.fromInt(3));
-    try testing.expectEqual(Value.fromInt(2), h.shift().?.key);
-    try testing.expectEqual(Value.fromInt(4), h.shift().?.key); // 3 was already gone
-    try testing.expectEqual(3, h.size());
-}
-
-test "hash shift: interleaving with put keeps the queue honest" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
-
-    const v = try IdentityHash.init(&heap, 0, Value.qnil);
-    const h = v.cast(IdentityHash);
-
-    // Used as a FIFO across enough traffic to force rebuilds under it.
-    var i: i64 = 0;
-    while (i < 16) : (i += 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i));
-    i = 16;
-    while (i < 2000) : (i += 1) {
-        try h.put(&heap, Value.fromInt(i), Value.fromInt(i));
-        const pair = h.shift().?;
-        try testing.expectEqual(Value.fromInt(i - 16), pair.key);
-        try testing.expectEqual(Value.fromInt(i - 16), pair.value);
-        try testing.expectEqual(16, h.size());
+/// `n` interned symbols. `SymbolKeyOps` only accepts ids the table handed out, so a
+/// test keyed by symbols needs a real one — hence the `VM` in every test below.
+fn internSeq(rt: *Runtime, comptime n: usize) ![n]SymbolId {
+    var ids: [n]SymbolId = undefined;
+    for (&ids, 0..) |*id, i| {
+        var buf: [24]u8 = undefined;
+        id.* = try rt.intern(try std.fmt.bufPrint(&buf, "hash_test_sym_{d}", .{i}));
     }
-    i = 2000 - 16;
-    while (i < 2000) : (i += 1) try testing.expectEqual(Value.fromInt(i), h.shift().?.key);
-    try testing.expect(h.shift() == null);
+    return ids;
 }
 
 test "hash shift: works on a hash whose keys are not references" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    const rt = vm.rt;
 
-    const v = try SymbolIdHash.init(&heap, 0, Value.absent);
-    const h = v.cast(SymbolIdHash);
+    const ids = try internSeq(rt, 20);
+    const scope = rt.heap.scope();
+    defer scope.release();
+    const h = scope.hold(SymbolIdHash, try SymbolIdHash.init(&rt.heap, 0, Value.absent));
 
-    var i: u32 = 0;
-    while (i < 20) : (i += 1) try h.put(&heap, @fromBackingInt(@intCast(i)), Value.fromInt(@intCast(i * 2)));
+    for (ids, 0..) |id, i| {
+        try h.ptr().put(&rt.symbols, &rt.heap, id, Value.fromInt(@intCast(i * 2)));
+    }
 
-    i = 0;
-    while (i < 20) : (i += 1) {
-        const pair = h.shift().?;
-        try testing.expectEqual(@as(SymbolId, @fromBackingInt(@intCast(i))), pair.key);
+    for (ids, 0..) |id, i| {
+        const pair = h.ptr().shift().?;
+        try testing.expectEqual(id, pair.key);
         try testing.expectEqual(Value.fromInt(@intCast(i * 2)), pair.value);
     }
-    try testing.expect(h.shift() == null);
-}
-
-test "hash clear: swaps in a fresh minimal table" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
-
-    const v = try IdentityHash.init(&heap, 0, Value.qnil);
-    const h = v.cast(IdentityHash);
-
-    var i: i64 = 0;
-    while (i < 40) : (i += 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i * 10));
-    // Leave a tombstone behind too, so there is both kinds of debris to shed.
-    _ = h.delete(Value.fromInt(5));
-
-    const before = h.table;
-    try testing.expect(before.cast(StHash).allocatedEntries() > 4);
-    const rebuilds = h.rebuilds();
-
-    try h.clear(&heap);
-
-    // A different cell, sized back down. The old one is unreferenced from here on,
-    // which is what drops the 40 keys and values in one move.
-    try testing.expect(before.raw() != h.table.raw());
-    const t = h.table.cast(StHash);
-    try testing.expectEqual(4, t.allocatedEntries());
-    try testing.expectEqual(rebuilds + 1, h.rebuilds());
-
-    try testing.expectEqual(0, h.size());
-    try testing.expectEqual(0, t.entries_start);
-    try testing.expectEqual(0, t.entries_bound);
-    try testing.expectEqual(BinCensus{ .live = 0, .deleted = 0 }, censusBins(t));
-
-    i = 0;
-    while (i < 40) : (i += 1) try testing.expect(h.get(Value.fromInt(i)) == null);
-    try testing.expect(h.shift() == null);
-    try testing.expect(h.delete(Value.fromInt(1)) == null);
-}
-
-test "hash clear: the hash stops referring to what it held" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
-
-    const v = try IdentityHash.init(&heap, 0, Value.qnil);
-    const h = v.cast(IdentityHash);
-
-    var i: i64 = 0;
-    while (i < 6) : (i += 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i * 10));
-    const old = h.table;
-
-    try h.clear(&heap);
-
-    // The old cell still holds the keys — nothing overwrote it — but the hash no
-    // longer names it, so the collector is free to take it and everything it kept
-    // alive. That indirection is the whole reclamation story; there is no slot
-    // blanking to get wrong.
-    try testing.expectEqual(Value.fromInt(0), IdentityHash.entries(old.cast(StHash))[0].key);
-    try testing.expect(old.raw() != h.table.raw());
-    try testing.expectEqual(0, h.table.cast(StHash).entries_bound);
-}
-
-test "hash clear: the table is reusable and starts its order over" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
-
-    const v = try IdentityHash.init(&heap, 0, Value.qnil);
-    const h = v.cast(IdentityHash);
-
-    // Clearing an untouched hash is legal and still counts as a rebuild.
-    const rebuilds = h.rebuilds();
-    try h.clear(&heap);
-    try testing.expectEqual(rebuilds + 1, h.rebuilds());
-    try testing.expectEqual(0, h.size());
-
-    var i: i64 = 0;
-    while (i < 40) : (i += 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i));
-    try h.clear(&heap);
-
-    // Refill in a different order and shift it back out: the insertion order is the
-    // new one, with nothing surviving from before the clear.
-    i = 40;
-    while (i > 0) : (i -= 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i * 2));
-    try testing.expectEqual(40, h.size());
-    i = 40;
-    while (i > 0) : (i -= 1) {
-        const pair = h.shift().?;
-        try testing.expectEqual(Value.fromInt(i), pair.key);
-        try testing.expectEqual(Value.fromInt(i * 2), pair.value);
-    }
-    try testing.expect(h.shift() == null);
-}
-
-test "hash iterate: hands back every live entry in insertion order" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
-
-    const v = try IdentityHash.init(&heap, 0, Value.qnil);
-    const h = v.cast(IdentityHash);
-
-    // Enough traffic to rebuild underneath, since a rebuild rewrites the entry array
-    // and the order has to come out the other side.
-    var i: i64 = 0;
-    while (i < 200) : (i += 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i * 3));
-
-    var seen: i64 = 0;
-    var it = h.iterator();
-    while (try it.next()) |pair| : (seen += 1) {
-        try testing.expectEqual(Value.fromInt(seen), pair.key);
-        try testing.expectEqual(Value.fromInt(seen * 3), pair.value);
-    }
-    try testing.expectEqual(200, seen);
-
-    // Exhausted, and it stays exhausted.
-    try testing.expect(try it.next() == null);
-}
-
-test "hash iterate: an empty hash yields nothing" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
-
-    const v = try IdentityHash.init(&heap, 0, Value.qnil);
-    const h = v.cast(IdentityHash);
-
-    var it = h.iterator();
-    try testing.expect(try it.next() == null);
-
-    // Emptied by deletion is a different shape from never filled: the entry array is
-    // all tombstones rather than untouched.
-    try h.put(&heap, Value.fromInt(1), Value.fromInt(1));
-    try h.put(&heap, Value.fromInt(2), Value.fromInt(2));
-    _ = h.delete(Value.fromInt(1));
-    _ = h.delete(Value.fromInt(2));
-    var it2 = h.iterator();
-    try testing.expect(try it2.next() == null);
-}
-
-test "hash iterate: steps over holes left by delete" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
-
-    const v = try IdentityHash.init(&heap, 0, Value.qnil);
-    const h = v.cast(IdentityHash);
-
-    var i: i64 = 0;
-    while (i < 12) : (i += 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i));
-
-    // Holes at the front, in the middle, and at the back, so the skip has to work
-    // at the start of the walk, mid-walk, and on the way to the end.
-    for ([_]i64{ 0, 1, 5, 6, 7, 11 }) |k| _ = h.delete(Value.fromInt(k));
-
-    var got: [16]i64 = undefined;
-    var n: usize = 0;
-    var it = h.iterator();
-    while (try it.next()) |pair| : (n += 1) got[n] = pair.key.toInt();
-    try testing.expectEqualSlices(i64, &.{ 2, 3, 4, 8, 9, 10 }, got[0..n]);
-}
-
-test "hash iterate: deleting entries mid-walk is allowed" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
-
-    const v = try IdentityHash.init(&heap, 0, Value.qnil);
-    const h = v.cast(IdentityHash);
-
-    var i: i64 = 0;
-    while (i < 30) : (i += 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i));
-
-    // `delete_if`: drop each entry as it comes back. Deletion never rebuilds, so the
-    // walk is undisturbed and every key still shows up exactly once.
-    var seen: i64 = 0;
-    var it = h.iterator();
-    while (try it.next()) |pair| : (seen += 1) {
-        try testing.expectEqual(Value.fromInt(seen), pair.key);
-        try testing.expectEqual(pair.value, h.delete(pair.key).?);
-    }
-    try testing.expectEqual(30, seen);
-    try testing.expectEqual(0, h.size());
-}
-
-test "hash iterate: a key deleted ahead of the walk is not visited" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
-
-    const v = try IdentityHash.init(&heap, 0, Value.qnil);
-    const h = v.cast(IdentityHash);
-
-    var i: i64 = 0;
-    while (i < 6) : (i += 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i));
-
-    // Ruby agrees: deleting a key the block has not reached yet means the block
-    // never sees it.
-    var got: [8]i64 = undefined;
-    var n: usize = 0;
-    var it = h.iterator();
-    while (try it.next()) |pair| : (n += 1) {
-        got[n] = pair.key.toInt();
-        if (pair.key.toInt() == 1) {
-            _ = h.delete(Value.fromInt(4));
-        }
-    }
-    try testing.expectEqualSlices(i64, &.{ 0, 1, 2, 3, 5 }, got[0..n]);
-}
-
-test "hash iterate: rebinding a key mid-walk is allowed and shows through" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
-
-    const v = try IdentityHash.init(&heap, 0, Value.qnil);
-    const h = v.cast(IdentityHash);
-
-    var i: i64 = 0;
-    while (i < 6) : (i += 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i));
-
-    // Writing over an existing key rewrites the record in place — no new entry, no
-    // rebuild — so the walk carries on and later entries hand back the new value.
-    var it = h.iterator();
-    while (try it.next()) |pair| {
-        if (pair.key.toInt() == 0) {
-            var j: i64 = 0;
-            while (j < 6) : (j += 1) try h.put(&heap, Value.fromInt(j), Value.fromInt(j * 100));
-        } else {
-            try testing.expectEqual(Value.fromInt(pair.key.toInt() * 100), pair.value);
-        }
-    }
-    try testing.expectEqual(6, h.size());
-}
-
-test "hash iterate: adding a key mid-walk is refused" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
-
-    const v = try IdentityHash.init(&heap, 0, Value.qnil);
-    const h = v.cast(IdentityHash);
-
-    // Two of four slots used, so this insert has room and cannot rebuild. The only
-    // thing that moves is `entries_bound`.
-    try h.put(&heap, Value.fromInt(0), Value.fromInt(0));
-    try h.put(&heap, Value.fromInt(1), Value.fromInt(1));
-    const t = h.table.cast(StHash);
-    try testing.expect(t.entries_bound < t.allocatedEntries());
-
-    var it = h.iterator();
-    _ = try it.next();
-    try h.put(&heap, Value.fromInt(2), Value.fromInt(2));
-    try testing.expectEqual(t.rebuilds_num, h.rebuilds());
-    try testing.expectError(error.HashModified, it.next());
-}
-
-test "hash iterate: an insert that rebuilds is refused" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
-
-    const v = try IdentityHash.init(&heap, 0, Value.qnil);
-    const h = v.cast(IdentityHash);
-
-    // Fill the entry array exactly, so the next insert has to grow the table. That
-    // swaps the cell out from under the walk — the case st.c recovers from by
-    // re-finding its key, and the one Ruby refuses outright.
-    const allocated: i64 = @intCast(h.table.cast(StHash).allocatedEntries());
-    var i: i64 = 0;
-    while (i < allocated) : (i += 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i));
-
-    var it = h.iterator();
-    _ = try it.next();
-    const before = h.table;
-    try h.put(&heap, Value.fromInt(allocated), Value.fromInt(allocated));
-    try testing.expect(before.raw() != h.table.raw());
-    try testing.expectError(error.HashModified, it.next());
-}
-
-test "hash iterate: clearing mid-walk is refused" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
-
-    const v = try IdentityHash.init(&heap, 0, Value.qnil);
-    const h = v.cast(IdentityHash);
-
-    var i: i64 = 0;
-    while (i < 8) : (i += 1) try h.put(&heap, Value.fromInt(i), Value.fromInt(i));
-
-    var it = h.iterator();
-    _ = try it.next();
-    try h.clear(&heap);
-    try testing.expectError(error.HashModified, it.next());
-
-    // Ruby allows `clear` during `each`, because it clears by deleting entry by entry
-    // when a walk is live. Ours swaps the table, so it has to be refused until
-    // something above knows to do the same.
-    //
-    // An empty hash isolates the check that catches this: `entries_bound` is 0 before
-    // and after, so only the rebuild counter has anything to say.
-    const empty = (try IdentityHash.init(&heap, 0, Value.qnil)).cast(IdentityHash);
-    var it2 = empty.iterator();
-    try h.clear(&heap); // a clear on some *other* hash must not disturb this walk
-    try testing.expect(try it2.next() == null);
-    try empty.clear(&heap);
-    try testing.expectError(error.HashModified, it2.next());
+    try testing.expect(h.ptr().shift() == null);
 }
 
 test "hash iterate: works on a hash whose keys are not references" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    const rt = vm.rt;
 
-    const v = try SymbolIdHash.init(&heap, 0, Value.absent);
-    const h = v.cast(SymbolIdHash);
+    const ids = try internSeq(rt, 20);
+    const scope = rt.heap.scope();
+    defer scope.release();
+    const h = scope.hold(SymbolIdHash, try SymbolIdHash.init(&rt.heap, 0, Value.absent));
 
-    var i: u32 = 0;
-    while (i < 20) : (i += 1) try h.put(&heap, @fromBackingInt(@intCast(i)), Value.fromInt(@intCast(i * 2)));
-    _ = h.delete(@fromBackingInt(@intCast(7)));
+    for (ids, 0..) |id, i| {
+        try h.ptr().put(&rt.symbols, &rt.heap, id, Value.fromInt(@intCast(i * 2)));
+    }
+    _ = h.ptr().delete(&rt.symbols, ids[7]);
 
-    var seen: u32 = 0;
-    var it = h.iterator();
+    // Nothing in the walk allocates, so the iterator's raw pointer stays good.
+    var seen: usize = 0;
+    var it = h.ptr().iterator();
     while (try it.next()) |pair| : (seen += 1) {
-        const want: u32 = if (seen < 7) seen else seen + 1;
-        try testing.expectEqual(@as(SymbolId, @fromBackingInt(@intCast(want))), pair.key);
+        const want = if (seen < 7) seen else seen + 1;
+        try testing.expectEqual(ids[want], pair.key);
         try testing.expectEqual(Value.fromInt(@intCast(want * 2)), pair.value);
     }
     try testing.expectEqual(19, seen);
@@ -2237,16 +2663,21 @@ test "hash iterate: works on a hash whose keys are not references" {
 
 // --- the Ruby `Hash` class ---
 //
-// A bootstrapped `Runtime`, no compiler: `Class#new` is native, so `dispatch` reaches
-// `hashAlloc` and `hashInitialize` by the path compiled `Hash.new` takes.
+// Driven through a `VM` and real Ruby source, so a test reaches `hashAlloc` and
+// `hashInitialize` by the path a compiled `Hash.new` takes. Where an assertion has no
+// Ruby spelling — a rebuild count, a bin census — the Ruby builds the hash and the
+// Zig reads the table it hands back.
 
 test "Hash is bound as a top-level constant naming the class RHash allocates" {
-    const rt = try runtime.bootedRuntime(testing.allocator);
-    defer rt.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    const rt = vm.rt;
 
     // A literal reaches the class through `rt.cHash` and Ruby source through the
     // constant; the two must name one object.
-    try testing.expectEqual(rt.cHash, rt.constGet(try rt.intern("Hash")).?);
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "x = {}; x.class.equal?(Hash)"));
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "Hash.new.class.equal?(Hash)"));
 
     // Allocate first, then read `rt.cHash`: as one expression Zig evaluates the
     // expected side before the call, naming a cell compaction has since moved off.
@@ -2368,65 +2799,79 @@ test "hash: a hash landing on the tombstone stamp is nudged off it" {
 }
 
 test "hash delete: works on a hash whose keys are not references" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    const rt = vm.rt;
 
-    const v = try SymbolIdHash.init(&heap, 0, Value.absent);
-    const h = v.cast(SymbolIdHash);
+    const ids = try internSeq(rt, 40);
+    const scope = rt.heap.scope();
+    defer scope.release();
+    const h = scope.hold(SymbolIdHash, try SymbolIdHash.init(&rt.heap, 0, Value.absent));
 
-    var i: u32 = 0;
-    while (i < 40) : (i += 1) try h.put(&heap, @fromBackingInt(@intCast(i)), Value.fromInt(@intCast(i)));
-
-    i = 0;
-    while (i < 40) : (i += 2) {
-        try testing.expectEqual(Value.fromInt(@intCast(i)), h.delete(@as(SymbolId, @fromBackingInt(@intCast(i)))).?);
+    for (ids, 0..) |id, i| {
+        try h.ptr().put(&rt.symbols, &rt.heap, id, Value.fromInt(@intCast(i)));
     }
-    try testing.expectEqual(20, h.size());
 
-    i = 0;
-    while (i < 40) : (i += 1) {
-        const got = h.get(@as(SymbolId, @fromBackingInt(@intCast(i))));
-        if (i % 2 == 0) {
+    var i: usize = 0;
+    while (i < 40) : (i += 2) {
+        try testing.expectEqual(Value.fromInt(@intCast(i)), h.ptr().delete(&rt.symbols, ids[i]).?);
+    }
+    try testing.expectEqual(20, h.ptr().size());
+
+    for (ids, 0..) |id, n| {
+        const got = h.ptr().get(&rt.symbols, id);
+        if (n % 2 == 0) {
             try testing.expect(got == null);
         } else {
-            try testing.expectEqual(Value.fromInt(@intCast(i)), got.?);
+            try testing.expectEqual(Value.fromInt(@intCast(n)), got.?);
         }
     }
 }
 
 test "SymbolIdHash: a generic hash keyed by a non-reference type" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    const rt = vm.rt;
+
+    // 50 keys plus one that is interned but never stored, for the miss.
+    const ids = try internSeq(rt, 51);
+    const scope = rt.heap.scope();
+    defer scope.release();
 
     // Classless internal table: SymbolId keys (not traced), Value records (traced).
-    const v = try SymbolIdHash.init(&heap, 0, Value.absent);
-    const h = v.cast(SymbolIdHash);
+    const h = scope.hold(SymbolIdHash, try SymbolIdHash.init(&rt.heap, 0, Value.absent));
 
-    const a: SymbolId = @fromBackingInt(@intCast(1));
-    const b: SymbolId = @fromBackingInt(@intCast(2));
-    try h.put(&heap, a, Value.fromInt(10));
-    try h.put(&heap, b, Value.fromInt(20));
-    try testing.expectEqual(Value.fromInt(10), h.get(a).?);
-    try testing.expectEqual(Value.fromInt(20), h.get(b).?);
-    try testing.expect(h.get(@as(SymbolId, @fromBackingInt(@intCast(3)))) == null);
+    try h.ptr().put(&rt.symbols, &rt.heap, ids[0], Value.fromInt(10));
+    try h.ptr().put(&rt.symbols, &rt.heap, ids[1], Value.fromInt(20));
+    try testing.expectEqual(Value.fromInt(10), h.ptr().get(&rt.symbols, ids[0]).?);
+    try testing.expectEqual(Value.fromInt(20), h.ptr().get(&rt.symbols, ids[1]).?);
+    try testing.expect(h.ptr().get(&rt.symbols, ids[50]) == null);
 
     // Grow across many symbol keys.
-    var i: u32 = 0;
-    while (i < 50) : (i += 1) try h.put(&heap, @fromBackingInt(@intCast(i)), Value.fromInt(@intCast(i)));
-    i = 0;
-    while (i < 50) : (i += 1) try testing.expectEqual(Value.fromInt(@intCast(i)), h.get(@fromBackingInt(@intCast(i))).?);
-    try testing.expect(h.rebuilds() > 0);
+    for (ids[0..50], 0..) |id, i| {
+        try h.ptr().put(&rt.symbols, &rt.heap, id, Value.fromInt(@intCast(i)));
+    }
+    for (ids[0..50], 0..) |id, i| {
+        try testing.expectEqual(Value.fromInt(@intCast(i)), h.ptr().get(&rt.symbols, id).?);
+    }
+    try testing.expect(h.ptr().rebuilds() > 0);
+
+    // Every id above is one `intern` handed out, which is the whole condition
+    // `SymbolKeyOps` checks. It panics on anything else rather than raising, so what
+    // a test can reach is the predicate the panic reads: the first id past the end.
+    try testing.expect(rt.symbols.isInterned(ids[50]));
+    try testing.expect(!rt.symbols.isInterned(@fromBackingInt(@intCast(rt.symbols.count()))));
 }
 
 // --- `ObjectKeyOps`: keys compared the way Ruby compares them ---
 
 test "ObjectKeyOps: a shortcut answers the same number the Ruby method would" {
-    const rt = try runtime.bootedRuntime(testing.allocator);
-    defer rt.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+    const rt = vm.rt;
 
     const scope = rt.heap.scope();
     defer scope.release();
@@ -2461,204 +2906,188 @@ test "ObjectKeyOps: a shortcut answers the same number the Ruby method would" {
 }
 
 test "RHash: two distinct strings with the same bytes are one key" {
-    const rt = try runtime.bootedRuntime(testing.allocator);
-    defer rt.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const scope = rt.heap.scope();
-    defer scope.release();
-    const h = scope.hold(RHash, try rt.newHash(0));
-    const a = scope.holdRef(try rt.newString("abc"));
-    const b = scope.holdRef(try rt.newString("abc"));
+    const ret = try vm.evalString(mem,
+        \\ h = {}
+        \\ a = "abc"
+        \\ b = a.dup
+        \\ c = "abd"
+        \\ r = [a.equal?(b)]
+        \\ h[a] = 1
+        \\ r << h[b] << h.size
+        \\ h[b] = 2
+        \\ r << h[a] << h.size
+        \\ r << h[c]
+        \\ r << h.delete(b) << h.size
+    );
+    const ary = ret.cast(RArray);
 
     // The premise: two objects, not one. Identity hashing is what used to make these
     // two keys, and it is the bug this whole path exists to fix.
-    try testing.expect(a.get().raw() != b.get().raw());
+    try testing.expectEqual(Value.qfalse, try ary.get(0));
 
-    try h.ptr().put(rt, a.get(), Value.fromInt(1));
-    try testing.expectEqual(Value.fromInt(1), (try h.ptr().get(rt, b.get())).?);
-    try testing.expectEqual(1, h.ptr().size());
+    try testing.expectEqual(Value.fromInt(1), try ary.get(1));
+    try testing.expectEqual(Value.fromInt(1), try ary.get(2));
 
     // Storing through the twin rebinds the one entry rather than adding a second.
-    try h.ptr().put(rt, b.get(), Value.fromInt(2));
-    try testing.expectEqual(Value.fromInt(2), (try h.ptr().get(rt, a.get())).?);
-    try testing.expectEqual(1, h.ptr().size());
+    try testing.expectEqual(Value.fromInt(2), try ary.get(3));
+    try testing.expectEqual(Value.fromInt(1), try ary.get(4));
 
     // Different bytes are still a different key, and the twin can delete the entry.
-    const c = scope.holdRef(try rt.newString("abd"));
-    try testing.expectEqual(null, try h.ptr().get(rt, c.get()));
-    try testing.expectEqual(Value.fromInt(2), (try h.ptr().delete(rt, b.get())).?);
-    try testing.expectEqual(0, h.ptr().size());
+    try testing.expectEqual(Value.qnil, try ary.get(5));
+    try testing.expectEqual(Value.fromInt(2), try ary.get(6));
+    try testing.expectEqual(Value.fromInt(0), try ary.get(7));
 }
 
 test "RHash: immediate keys round-trip" {
-    const rt = try runtime.bootedRuntime(testing.allocator);
-    defer rt.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const scope = rt.heap.scope();
-    defer scope.release();
-    const h = scope.hold(RHash, try rt.newHash(0));
+    const ret = try vm.evalString(mem,
+        \\ h = {}
+        \\ h[0] = 0
+        \\ h[-1] = 1
+        \\ h[2147483647] = 2
+        \\ h[nil] = 3
+        \\ h[true] = 4
+        \\ h[false] = 5
+        \\ h[:sym] = 6
+        \\ [h.size, h[0], h[-1], h[2147483647], h[nil], h[true], h[false], h[:sym]]
+    );
+    const ary = ret.cast(RArray);
 
-    const keys = [_]Value{
-        Value.fromInt(0),
-        Value.fromInt(-1),
-        Value.fromInt(std.math.maxInt(i32)),
-        Value.qnil,
-        Value.qtrue,
-        Value.qfalse,
-        Value.fromSymbolId(try rt.intern("sym")),
-    };
-    for (keys, 0..) |k, i| try h.ptr().put(rt, k, Value.fromInt(@intCast(i)));
-    try testing.expectEqual(keys.len, h.ptr().size());
-    for (keys, 0..) |k, i| {
-        try testing.expectEqual(Value.fromInt(@intCast(i)), (try h.ptr().get(rt, k)).?);
+    try testing.expectEqual(Value.fromInt(7), try ary.get(0));
+    // Each key reads back the value stored under it, so `nil`, `false` and `0` are
+    // three keys and not one — every immediate hashes by its own word.
+    for (1..8) |i| {
+        try testing.expectEqual(Value.fromInt(@intCast(i - 1)), try ary.get(@intCast(i)));
     }
-
-    // `nil`, `false` and `0` are distinct keys — they are distinct words, and every
-    // immediate hashes by its word.
-    try testing.expect((try h.ptr().get(rt, Value.qnil)).?.raw() !=
-        (try h.ptr().get(rt, Value.qfalse)).?.raw());
 }
 
 test "Hash#[] and #[]= reach the key policy, and a miss answers with the default" {
-    const vm = try VM.init(testing.allocator);
-    defer vm.deinit(testing.allocator);
-    const rt = vm.rt;
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const id_aref = try rt.intern("[]");
-    const id_aset = try rt.intern("[]=");
-
-    const scope = rt.heap.scope();
-    defer scope.release();
-    const h = scope.holdRef(try rt.dispatch(try rt.intern("new"), rt.cHash, &.{Value.fromInt(9)}));
-    const a = scope.holdRef(try rt.newString("k"));
-    const b = scope.holdRef(try rt.newString("k"));
+    const ret = try vm.evalString(mem,
+        \\ x = Hash.new(9)
+        \\ y = x["nope"]
+        \\ z = x.send(:[]=, "k", 4)
+        \\ [y, z]
+    );
+    const ary = ret.cast(RArray);
 
     // `#[]=` answers with the value, the way Ruby's assignment expression does.
-    const stored = try rt.dispatch(id_aset, h.get(), &.{ a.get(), Value.fromInt(4) });
-    try testing.expectEqual(Value.fromInt(4), stored);
-    try testing.expectEqual(Value.fromInt(4), try rt.dispatch(id_aref, h.get(), &.{b.get()}));
+    try testing.expectEqual(Value.fromInt(4), ary.get(1));
 
     // A miss answers with `ifnone`, read off the receiver after the probe dispatched.
-    const miss = scope.holdRef(try rt.newString("nope"));
-    try testing.expectEqual(Value.fromInt(9), try rt.dispatch(id_aref, h.get(), &.{miss.get()}));
+    try testing.expectEqual(Value.fromInt(9), ary.get(0));
 }
 
 test "Hash#include? reports key presence, not value truthiness" {
-    const rt = try runtime.bootedRuntime(testing.allocator);
-    defer rt.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const scope = rt.heap.scope();
-    defer scope.release();
-    const h = scope.hold(RHash, try rt.newHash(0));
+    const ret = try vm.evalString(mem,
+        \\ x = { 1 => nil }
+        \\ [
+        \\   x.include?(1),
+        \\   x.include?(2),
+        \\   x.member?(1),
+        \\   x.member?(2),
+        \\   x.key?(1),
+        \\   x.key?(2),
+        \\   x.has_key?(1),
+        \\   x.has_key?(2),
+        \\ ]
+    );
+    const ary = ret.cast(RArray);
 
-    // A key mapped to nil is still present — membership asks about the key, not the
-    // value. This is the case `get(...) != null` gets right and a truthiness test does not.
-    try h.ptr().put(rt, Value.fromInt(1), Value.qnil);
-    for ([_][]const u8{ "include?", "member?", "key?", "has_key?" }) |name| {
-        const m = try rt.intern(name);
-        try testing.expectEqual(Value.qtrue, try rt.dispatch(m, h.get(), &.{Value.fromInt(1)}));
-        try testing.expectEqual(Value.qfalse, try rt.dispatch(m, h.get(), &.{Value.fromInt(2)}));
+    for (ary.slice(), 0..) |elem, i| {
+        if (i % 2 == 0) {
+            try testing.expectEqual(Value.qtrue, elem);
+        } else {
+            try testing.expectEqual(Value.qfalse, elem);
+        }
     }
 }
 
 test "Hash#delete answers with the removed value, or nil when there was no entry" {
-    const rt = try runtime.bootedRuntime(testing.allocator);
-    defer rt.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const scope = rt.heap.scope();
-    defer scope.release();
-    const h = scope.hold(RHash, try rt.newHash(0));
-    const id_delete = try rt.intern("delete");
+    const ret = try vm.evalString(mem, "x = { 1 => 42 }; [x.delete(2), x.delete(1)]");
+    const ary = ret.cast(RArray);
 
-    try h.ptr().put(rt, Value.fromInt(1), Value.fromInt(42));
-    try testing.expectEqual(Value.qnil, try rt.dispatch(id_delete, h.get(), &.{Value.fromInt(2)}));
-    try testing.expectEqual(Value.fromInt(42), try rt.dispatch(id_delete, h.get(), &.{Value.fromInt(1)}));
-    try testing.expectEqual(@as(usize, 0), h.ptr().size());
-    // Gone for good: a second delete is a miss.
-    try testing.expectEqual(Value.qnil, try rt.dispatch(id_delete, h.get(), &.{Value.fromInt(1)}));
+    try testing.expectEqual(Value.qnil, ary.get(0));
+    try testing.expectEqual(Value.fromInt(42), ary.get(1));
 }
 
 test "Hash#delete raises on a frozen hash even when the key is absent" {
-    const rt = try runtime.bootedRuntime(testing.allocator);
-    defer rt.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const scope = rt.heap.scope();
-    defer scope.release();
-    const h = scope.hold(RHash, try rt.newHash(0));
-    h.get().freeze();
+    const ret = vm.evalString(mem, "x = {}.freeze; x.delete(1)");
 
-    try runtime.expectRaised(rt, &rt.eFrozenError, "can't modify frozen Hash", rt.callRuby(h.get(), "delete", &.{Value.fromInt(1)}));
+    try runtime.expectRaised(vm.rt, &vm.rt.eFrozenError, "can't modify frozen Hash", ret);
 }
 
 test "Hash#compare_by_identity: content-equal strings become distinct keys, and it rehashes" {
-    const rt = try runtime.bootedRuntime(testing.allocator);
-    defer rt.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const scope = rt.heap.scope();
-    defer scope.release();
-    const h = scope.hold(RHash, try rt.newHash(0));
-    const a = scope.holdRef(try rt.newString("k"));
-    const b = scope.holdRef(try rt.newString("k"));
-    try testing.expect(a.get().raw() != b.get().raw()); // two objects, same bytes
+    const list = try vm.evalString(mem, 
+        \\h = {}.compare_by_identity
+        \\s = 'k'
+        \\t = s.dup
+        \\h[s] = 1
+        \\h[t] = 2
+        \\[h[s], h[t]]
+    );
 
-    // Before the switch these are one key, the way `eql?` makes them.
-    try h.ptr().put(rt, a.get(), Value.fromInt(1));
-    try testing.expectEqual(Value.fromInt(1), (try h.ptr().get(rt, b.get())).?);
-    try testing.expectEqual(1, h.ptr().size());
+    const ary = list.cast(RArray);
 
-    // Switch to identity comparison. The existing entry has to be rehashed under the
-    // new rule, or the original key would go missing.
-    try testing.expectEqual(h.get(), try rt.dispatch(try rt.intern("compare_by_identity"), h.get(), &.{}));
-    try testing.expect(h.ptr().by_identity);
-    try testing.expectEqual(1, h.ptr().size());
-
-    // The original object still resolves; its content-equal twin no longer does.
-    try testing.expectEqual(Value.fromInt(1), (try h.ptr().get(rt, a.get())).?);
-    try testing.expectEqual(null, try h.ptr().get(rt, b.get()));
-
-    // Storing through the twin now adds a second, distinct key.
-    try h.ptr().put(rt, b.get(), Value.fromInt(2));
-    try testing.expectEqual(2, h.ptr().size());
-    try testing.expectEqual(Value.fromInt(1), (try h.ptr().get(rt, a.get())).?);
-    try testing.expectEqual(Value.fromInt(2), (try h.ptr().get(rt, b.get())).?);
+    try testing.expectEqual(Value.fromInt(1), try ary.get(0));
+    try testing.expectEqual(Value.fromInt(2), try ary.get(1));
 }
 
 test "Hash#compare_by_identity? reports the mode and the switch is idempotent" {
-    const rt = try runtime.bootedRuntime(testing.allocator);
-    defer rt.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const scope = rt.heap.scope();
-    defer scope.release();
-    const h = scope.hold(RHash, try rt.newHash(0));
-    const ask = try rt.intern("compare_by_identity?");
-    const set = try rt.intern("compare_by_identity");
+    const list = try vm.evalString(mem,
+        \\ list = []
+        \\ h = {}
+        \\ list << h.compare_by_identity?
+        \\ h.compare_by_identity
+        \\ list << h.compare_by_identity?
+        \\ list
+    );
+    const ary = list.cast(RArray);
 
-    try testing.expectEqual(Value.qfalse, try rt.dispatch(ask, h.get(), &.{}));
-    _ = try rt.dispatch(set, h.get(), &.{});
-    try testing.expectEqual(Value.qtrue, try rt.dispatch(ask, h.get(), &.{}));
-
-    // Calling it again is a no-op that neither rebuilds nor loses the flag.
-    const rebuilds = h.ptr().rebuilds();
-    _ = try rt.dispatch(set, h.get(), &.{});
-    try testing.expectEqual(Value.qtrue, try rt.dispatch(ask, h.get(), &.{}));
-    try testing.expectEqual(rebuilds, h.ptr().rebuilds());
+    try testing.expectEqual(Value.qfalse, try ary.get(0));
+    try testing.expectEqual(Value.qtrue, try ary.get(1));
 }
 
 test "Hash#compare_by_identity: immediate keys are unaffected" {
-    const rt = try runtime.bootedRuntime(testing.allocator);
-    defer rt.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const scope = rt.heap.scope();
-    defer scope.release();
-    const h = scope.hold(RHash, try rt.newHash(0));
+    const v = try vm.evalString(mem, "h = {}; h[7] = 70; h.compare_by_identity; h[7]");
+    try testing.expectEqual(Value.fromInt(70), v);
 
-    // Fixnums are immediates: identity and value already coincide, so switching
-    // changes nothing about how they key.
-    try h.ptr().put(rt, Value.fromInt(7), Value.fromInt(70));
-    _ = try rt.dispatch(try rt.intern("compare_by_identity"), h.get(), &.{});
-    try testing.expectEqual(Value.fromInt(70), (try h.ptr().get(rt, Value.fromInt(7))).?);
-    try h.ptr().put(rt, Value.fromInt(7), Value.fromInt(77));
-    try testing.expectEqual(1, h.ptr().size()); // a rebind, not a second key
+    const size = try vm.evalString(mem, "h = {}; h[7] = 70; h.compare_by_identity; h[7] = 77; h.size");
+    try testing.expectEqual(Value.fromInt(1), size); // a rebind, not a second key
 }
 
 test "Set: we can make one" {

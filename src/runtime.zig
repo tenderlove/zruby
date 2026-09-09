@@ -628,7 +628,7 @@ pub const Runtime = struct {
 
     pub fn globalGet(self: *const Runtime, id: SymbolId) Value {
         if (!self.global_variables.isHeapObject()) return Value.qnil;
-        return self.global_variables.cast(hash.SymbolIdHash).get(id) orelse Value.qnil;
+        return self.global_variables.cast(hash.SymbolIdHash).get(&self.symbols, id) orelse Value.qnil;
     }
 
     pub fn globalSet(self: *Runtime, id: SymbolId, val: Value) !void {
@@ -639,7 +639,7 @@ pub const Runtime = struct {
         if (!self.global_variables.isHeapObject()) {
             self.global_variables = try hash.SymbolIdHash.init(&self.heap, 4, Value.absent);
         }
-        try self.global_variables.cast(hash.SymbolIdHash).put(&self.heap, id, held.get());
+        try self.global_variables.cast(hash.SymbolIdHash).put(&self.symbols, &self.heap, id, held.get());
     }
 
     pub fn ivarGet(self: *const Runtime, recv: Value, name: SymbolId) Value {
@@ -1059,7 +1059,7 @@ pub const Runtime = struct {
             const mt = try hash.SymbolIdHash.init(&self.heap, 4, Value.absent);
             self.heap.writeRef(cls.get(), &cls.ptr().method_table, mt);
         }
-        try cls.ptr().method_table.cast(hash.SymbolIdHash).put(&self.heap, id, meth.get());
+        try cls.ptr().method_table.cast(hash.SymbolIdHash).put(&self.symbols, &self.heap, id, meth.get());
 
         if (id == self.id_initialize) self.recomputeIvarEstimate(cls.get());
     }
@@ -1072,7 +1072,7 @@ pub const Runtime = struct {
             // `initialize` counts, and the iclass is a view onto the module's table.
             const mt = klass.resolveIClass().cast(RClass).method_table;
             if (!mt.isHeapObject()) continue;
-            const m = mt.cast(hash.SymbolIdHash).get(self.id_initialize) orelse continue;
+            const m = mt.cast(hash.SymbolIdHash).get(&self.symbols, self.id_initialize) orelse continue;
             const def = m.cast(RMethod).body();
             if (def.kind != .iseq) continue;
             total += ivarsAssignedBy(def.iseq());
@@ -1129,7 +1129,7 @@ pub const Runtime = struct {
         while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
             const mt = klass.resolveIClass().cast(RClass).method_table;
             if (mt.isHeapObject()) {
-                if (mt.cast(hash.SymbolIdHash).get(id)) |mv| return mv;
+                if (mt.cast(hash.SymbolIdHash).get(&self.symbols, id)) |mv| return mv;
             }
         }
         return null;
@@ -1139,12 +1139,11 @@ pub const Runtime = struct {
     /// metaclass) and walking `super`. This is the table `def` writes into and the one
     /// `private :foo` re-tags — distinct from `findMethod`, which starts at `classOf`.
     pub fn findInstanceMethod(self: *Runtime, class: Value, id: SymbolId) ?Value {
-        _ = self;
         var klass = class;
         while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
             const mt = klass.resolveIClass().cast(RClass).method_table;
             if (mt.isHeapObject()) {
-                if (mt.cast(hash.SymbolIdHash).get(id)) |mv| return mv;
+                if (mt.cast(hash.SymbolIdHash).get(&self.symbols, id)) |mv| return mv;
             }
         }
         return null;
@@ -1167,7 +1166,6 @@ pub const Runtime = struct {
     /// for `findMethod`, the class itself for `findInstanceMethod`. `null` means there is
     /// no enclosing method, which is `eval` and class and module bodies.
     pub fn superStartInChain(self: *const Runtime, chain: Value, entry: Value) ?Value {
-        _ = self;
         const e = entry.cast(RMethod);
         if (e.name == RMethod.no_name) return null;
         const id = e.body().original_id;
@@ -1181,7 +1179,7 @@ pub const Runtime = struct {
         while (k.isHeapObject()) : (k = k.cast(RClass).super) {
             const mt = k.resolveIClass().cast(RClass).method_table;
             if (!mt.isHeapObject()) continue;
-            const found = mt.cast(hash.SymbolIdHash).get(id) orelse continue;
+            const found = mt.cast(hash.SymbolIdHash).get(&self.symbols, id) orelse continue;
             if (found.cast(RMethod).def == e.def) return k.cast(RClass).super;
         }
         // Only reachable if the definition left the chain since the lookup — a frame
@@ -2804,10 +2802,10 @@ test "Kernel owns hash, class and block_given?, and Object finds them through it
     for ([_][]const u8{ "hash", "class", "block_given?" }) |name| {
         const id = try rt.intern(name);
         const kernel_mt = rt.mKernel.cast(RClass).method_table;
-        try testing.expect(kernel_mt.cast(hash.SymbolIdHash).get(id) != null);
+        try testing.expect(kernel_mt.cast(hash.SymbolIdHash).get(&rt.symbols, id) != null);
         const obj_mt = rt.cObject.cast(RClass).method_table;
         if (obj_mt.isHeapObject()) {
-            try testing.expect(obj_mt.cast(hash.SymbolIdHash).get(id) == null);
+            try testing.expect(obj_mt.cast(hash.SymbolIdHash).get(&rt.symbols, id) == null);
         }
         try testing.expect(rt.findMethod(rt.cObject, id) != null);
     }

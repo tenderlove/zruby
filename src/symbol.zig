@@ -31,8 +31,12 @@ pub const SymbolTable = struct {
     }
 
     pub fn nameOf(self: *const SymbolTable, id: SymbolId) []const u8 {
-        std.debug.assert(@backingInt(id) < self.names.items.len);
+        std.debug.assert(self.isInterned(id));
         return self.names.items[@backingInt(id)];
+    }
+
+    pub fn isInterned(self: *const SymbolTable, id: SymbolId) bool {
+        return @backingInt(id) < self.names.items.len;
     }
 
     pub fn lookup(self: *const SymbolTable, name: []const u8) ?SymbolId {
@@ -103,4 +107,25 @@ test "looking up a name that was never interned finds nothing and creates nothin
     _ = try syms.intern(mem, "Object");
     try testing.expectEqual(@as(?SymbolId, null), syms.lookup("Nonesuch"));
     try testing.expectEqual(1, syms.count());
+}
+
+test "isInterned tells a real id from one cast out of thin air" {
+    const mem = testing.allocator;
+    var syms: SymbolTable = .{};
+    defer syms.deinit(mem);
+
+    const a = try syms.intern(mem, "a");
+    const b = try syms.intern(mem, "b");
+    try testing.expect(syms.isInterned(a));
+    try testing.expect(syms.isInterned(b));
+
+    // One past the end, and a wild one. Ids are dense, so the first id this table
+    // has never handed out is exactly `count`.
+    try testing.expect(!syms.isInterned(@fromBackingInt(@intCast(syms.count()))));
+    try testing.expect(!syms.isInterned(@fromBackingInt(9999)));
+
+    // Nothing is interned in a fresh table, not even id 0.
+    var empty: SymbolTable = .{};
+    defer empty.deinit(mem);
+    try testing.expect(!empty.isInterned(@fromBackingInt(0)));
 }
