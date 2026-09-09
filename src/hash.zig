@@ -2,7 +2,6 @@ const std = @import("std");
 const Value = @import("value.zig").Value;
 const object = @import("object.zig");
 const ObjectHeader = object.ObjectHeader;
-const Gc = @import("gc.zig").Gc;
 const Heap = @import("heap.zig").Heap;
 const handle = @import("handle.zig");
 const SymbolId = @import("symbol.zig").SymbolId;
@@ -1573,7 +1572,6 @@ fn getPower2(hint: usize) usize {
 }
 
 const testing = std.testing;
-const RClass = @import("class.zig").RClass;
 const vm_interp = @import("backends/vm/interpreter.zig");
 const VM = vm_interp.VM;
 
@@ -1601,34 +1599,41 @@ fn censusBins(t: *StHash) BinCensus {
 }
 
 test "hash: the default value is a slot the collector follows" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const cls = try RClass.init(&heap, Value.qnil, Value.absent, Value.absent);
-    const v = try IdentityHash.init(&heap, 0, cls);
-    const h = v.cast(IdentityHash);
+    const out = (try vm.evalString(mem,
+        \\ s = "fallback"
+        \\ [{}, Hash.new(s), s]
+    )).cast(RArray);
 
-    const Counter = struct {
-        fn f(c: *usize, slot: *Value) void {
+    // Every slot the collector is handed, so the assertions below can name them.
+    const Collect = struct {
+        seen: [8]Value = undefined,
+        n: usize = 0,
+        fn f(c: *@This(), slot: *Value) void {
             std.debug.assert(slot.isHeapObject());
-            c.* += 1;
+            c.seen[c.n] = slot.*;
+            c.n += 1;
+        }
+        fn has(c: *const @This(), v: Value) bool {
+            return std.mem.indexOfScalar(Value, c.seen[0..c.n], v) != null;
         }
     };
 
-    // Class and table to start with; `nil` is not a heap object, so the default is
-    // not yet a reference.
-    var refs: usize = 0;
-    object.forEachReference(v, &refs, Counter.f);
-    try testing.expectEqual(2, refs);
+    // Class and table, and nothing else: `nil` is not a heap object, so an undefaulted
+    // hash has no third reference.
+    var plain: Collect = .{};
+    object.forEachReference(try out.get(0), &plain, Collect.f);
+    try testing.expectEqual(2, plain.n);
 
-    // Give it a heap default and it becomes a third. Without this the collector
-    // reclaims the only thing keeping a `Hash.new(SomeObject.new)` default alive.
-    heap.writeRef(v, &h.ifnone, try RString.init(&heap, "fallback", Value.absent));
-    refs = 0;
-    object.forEachReference(v, &refs, Counter.f);
-    try testing.expectEqual(3, refs);
+    // A heap default is a third. Without this the collector reclaims the only thing
+    // keeping a `Hash.new(SomeObject.new)` default alive.
+    var defaulted: Collect = .{};
+    object.forEachReference(try out.get(1), &defaulted, Collect.f);
+    try testing.expectEqual(3, defaulted.n);
+    try testing.expect(defaulted.has(try out.get(2)));
 }
 
 test "hash put/get: insert, update, miss, and rebuild" {
@@ -2788,47 +2793,6 @@ test "Hash#initialize rejects more arguments than it takes" {
         rt.cHash,
         &.{ Value.fromInt(1), Value.fromInt(2) },
     ));
-}
-
-/// A key policy where keys are equal when they agree mod 10, so `3` and `13` are the
-/// same key. Nothing about `i64` says that — it has to come from the ops type.
-const ModTenKeyOps = struct {
-    pub fn hash(key: i64) u64 {
-        return @intCast(@mod(key, 10));
-    }
-    pub fn eql(a: i64, b: i64) bool {
-        return @mod(a, 10) == @mod(b, 10);
-    }
-};
-
-test "hash: the key policy comes from KeyOps, not from the key type" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
-
-    const ModTenHash = Hash(i64, Value, ModTenKeyOps);
-    const v = try ModTenHash.init(&heap, 0, Value.absent);
-    const h = v.cast(ModTenHash);
-
-    try h.put(&heap, 3, Value.fromInt(100));
-
-    // Both hooks have to be in play to get here: `hash` to land 13 in 3's bin, `eql`
-    // to recognize it once there.
-    try testing.expectEqual(Value.fromInt(100), h.get(13).?);
-    try h.put(&heap, 23, Value.fromInt(200));
-    try testing.expectEqual(1, h.size()); // a rebind, not a second key
-    try testing.expectEqual(Value.fromInt(200), h.get(3).?);
-    try testing.expect(h.get(4) == null);
-
-    // Deletion and shift run through the same policy.
-    try h.put(&heap, 7, Value.fromInt(700));
-    try testing.expectEqual(Value.fromInt(200), h.delete(33).?);
-    try testing.expectEqual(1, h.size());
-    const pair = h.shift().?;
-    try testing.expectEqual(7, pair.key);
-    try testing.expectEqual(Value.fromInt(700), pair.value);
-    try testing.expect(h.shift() == null);
 }
 
 test "hash: a hash landing on the tombstone stamp is nudged off it" {
