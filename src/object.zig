@@ -285,6 +285,18 @@ pub const RObject = struct {
         return value;
     }
 
+    pub fn objSend(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        if (args.len == 0) return rt.raiseArityAtLeast(args.len, 1);
+        const scope = rt.heap.scope();
+        defer scope.release();
+        // A String name interns, which allocates and can move the receiver. The
+        // remaining arguments live in `regs`, which the collector updates in place.
+        const obj = scope.holdRef(recv);
+        const id = try rt.nameArgToId(args[0]);
+        const blk = if (rt.vm) |vm| vm.block() else Value.qnil;
+        return rt.dispatchWithBlock(id, obj.get(), args[1..], blk);
+    }
+
     pub fn objInstanceVariableGet(rt: *Runtime, recv: Value, name: Value) Error!Value {
         const id = if (name.isSymbol())
             name.toSymbolId()
@@ -307,11 +319,13 @@ pub const RObject = struct {
         try rt.defineMethod(rt.mKernel, "respond_to?", objRespondTo);
         try rt.defineMethod(rt.mKernel, "instance_variable_set", objInstanceVariableSet);
         try rt.defineMethod(rt.mKernel, "instance_variable_get", objInstanceVariableGet);
+        try rt.defineMethod(rt.mKernel, "send", objSend);
         try rt.defineFrameSpecialMethod(rt.mKernel, "block_given?", .block_given, 0);
         try rt.defineMethod(rt.cBasicObject, "initialize", objInitialize);
         try rt.exportMethod(rt.cBasicObject, rt.id_initialize, .private);
         try rt.defineMethod(rt.cBasicObject, "==", objEqual);
         try rt.defineMethod(rt.cBasicObject, "equal?", objEqual);
+        try rt.defineMethod(rt.cBasicObject, "__send__", objSend);
         try rt.defineAllocFunc(rt.cBasicObject, objectAlloc);
     }
 };
@@ -967,4 +981,59 @@ test "we can set and get instance variables" {
 
     const result = try vm.evalString(mem, "o = Object.new; o.instance_variable_set(:@foo, 123); o.instance_variable_get(:@foo)");
     try testing.expectEqual(Value.fromInt(123), result);
+}
+
+test "send dispatches by name, forwards its arguments and its block, and reaches a private method" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const ret = try vm.evalString(mem,
+        \\ class A
+        \\   def pub(a, b)
+        \\     a + b
+        \\   end
+        \\   def blocky
+        \\     yield 7
+        \\   end
+        \\   private
+        \\   def secret
+        \\     42
+        \\   end
+        \\ end
+        \\ a = A.new
+        \\ [
+        \\   a.send(:pub, 1, 2),
+        \\   a.send("pub", 3, 4),
+        \\   a.__send__(:pub, 5, 6),
+        \\   a.send(:secret),
+        \\   a.send(:blocky) { |x| x * 2 },
+        \\ ]
+    );
+    const ary = ret.cast(RArray);
+    try testing.expectEqual(Value.fromInt(3), try ary.get(0));
+    try testing.expectEqual(Value.fromInt(7), try ary.get(1));
+    try testing.expectEqual(Value.fromInt(11), try ary.get(2));
+    // `send` names the method but is not a call site, so `private` does not apply.
+    try testing.expectEqual(Value.fromInt(42), try ary.get(3));
+    try testing.expectEqual(Value.fromInt(14), try ary.get(4));
+}
+
+test "send needs a name, and the name has to be one" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const ret = try vm.evalString(mem,
+        \\ o = Object.new
+        \\ [
+        \\   (begin; o.send; rescue ArgumentError => e; e.class.name; end),
+        \\   (begin; o.send(1); rescue TypeError => e; e.class.name; end),
+        \\   (begin; o.send(:nope); rescue NoMethodError => e; e.class.name; end),
+        \\ ]
+    );
+    const ary = ret.cast(RArray);
+    try testing.expectEqualStrings("ArgumentError", (try ary.get(0)).cast(RString).slice());
+    try testing.expectEqualStrings("TypeError", (try ary.get(1)).cast(RString).slice());
+    try testing.expectEqualStrings("NoMethodError", (try ary.get(2)).cast(RString).slice());
 }
