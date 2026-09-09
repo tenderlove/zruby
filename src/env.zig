@@ -30,41 +30,36 @@ pub fn initialize(rt: *Runtime) !void {
 }
 
 const testing = std.testing;
+const interp = @import("backends/vm/interpreter.zig");
+const VM = interp.VM;
 
 test "ENV#[] returns the value for a present key" {
-    const rt = try runtime.bootedRuntime(testing.allocator);
-    defer rt.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    try rt.environ_map.put("ZRUBY_ENV_TEST", "hello");
+    try vm.rt.environ_map.put("ZRUBY_ENV_TEST", "hello");
 
-    const scope = rt.heap.scope();
-    defer scope.release();
+    const result = try vm.evalString(mem, "ENV['ZRUBY_ENV_TEST']");
 
-    // Root `env` too: the `newString` below can compact and move the ENV object,
-    // and a bare local copy would be left dangling before `callRuby` reads it.
-    const env = scope.holdRef(rt.constGet(try rt.intern("ENV")).?);
-    const key = scope.holdRef(try rt.newString("ZRUBY_ENV_TEST"));
-    const result = try rt.callRuby(env.get(), "[]", &.{key.get()});
     try testing.expect(result.isString());
     try testing.expectEqualStrings("hello", result.cast(RString).slice());
 }
 
 test "ENV#[] returns nil for a missing key" {
-    const rt = try runtime.bootedRuntime(testing.allocator);
-    defer rt.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const scope = rt.heap.scope();
-    defer scope.release();
-
-    const env = scope.holdRef(rt.constGet(try rt.intern("ENV")).?);
-    const key = scope.holdRef(try rt.newString("ZRUBY_ENV_DEFINITELY_UNSET_KEY"));
-    try testing.expectEqual(Value.qnil, try rt.callRuby(env.get(), "[]", &.{key.get()}));
+    const result = try vm.evalString(mem, "ENV['ZRUBY_ENV_DEFINITELY_UNSET_KEY']");
+    try testing.expectEqual(Value.qnil, result);
 }
 
 test "ENV#[] raises TypeError for a non-string key" {
-    const rt = try runtime.bootedRuntime(testing.allocator);
-    defer rt.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const env = rt.constGet(try rt.intern("ENV")).?;
-    try runtime.expectRaised(rt, &rt.eTypeError, "Integer is not a string", rt.callRuby(env, "[]", &.{Value.fromInt(1)}));
+    const result = vm.evalString(mem, "ENV[1]");
+    try runtime.expectRaised(vm.rt, &vm.rt.eTypeError, "Integer is not a string", result);
 }
