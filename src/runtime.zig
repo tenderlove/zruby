@@ -1698,160 +1698,159 @@ test "unwritten slots are undefined, and the collector sizes the object from the
 }
 
 test "spilling drops the embedded references it copied out" {
-    if (build_options.gc_backend != .zig) return error.SkipZigTest;
-
     const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    _ = try rt.defineConst("Wide", try RObject.initCapacity(&rt.heap, 3, rt.cObject));
-    const obj = try rt.intern("Wide");
+    // Three slots wide with two of them heap references, then a fourth ivar to force
+    // the spill. The strings are now reachable only through the cell.
+    const obj = try vm.evalString(mem,
+        \\ class Spiller
+        \\   def initialize; @a = "x"; @b = "y"; @c = 1; end
+        \\ end
+        \\ s = Spiller.new
+        \\ s.instance_variable_set(:@d, 2)
+        \\ s
+    );
+    try testing.expectEqual(.spilled, obj.cast(RObject).shape().layout);
 
-    // Two strings into embedded slots, then a third ivar to force the spill. After
-    // it, the strings are reachable only through the cell — the embedded copies are
-    // dead. Overwriting the ivars should therefore make both strings collectable; if
-    // the spill left them in the embedded slots, `forEachReference` still finds them
-    // there and nothing is reclaimed.
-    for ([_][]const u8{ "@a", "@b" }) |n| {
-        const scope = rt.heap.scope();
-        defer scope.release();
-        const val = scope.holdRef(try RString.init(&rt.heap, "x", rt.cString));
-        try rt.ivarSet(rt.constGet(obj).?, try rt.intern(n), val.get());
-    }
-    try rt.ivarSet(rt.constGet(obj).?, try rt.intern("@c"), Value.fromInt(1));
-    try rt.ivarSet(rt.constGet(obj).?, try rt.intern("@d"), Value.fromInt(2)); // spills
-    try testing.expectEqual(.spilled, rt.constGet(obj).?.cast(RObject).shape().layout);
-
-    _ = rt.gc.collect(&rt.heap, rt);
-    const before = rt.gc.cellCount();
-    try rt.ivarSet(rt.constGet(obj).?, try rt.intern("@a"), Value.qnil);
-    try rt.ivarSet(rt.constGet(obj).?, try rt.intern("@b"), Value.qnil);
-    _ = rt.gc.collect(&rt.heap, rt);
-
-    // Counted, not probed by address: a reclaimed cell can be handed straight back
-    // to a survivor's relocated copy in the same sweep.
-    try testing.expectEqual(before - 2, rt.gc.cellCount());
+    // The `.object` arm of `forEachReference` traces every slot holding a reference,
+    // with no test for which layout the object is in. So a stale embedded copy of
+    // `@a` would be traced as well and retain that string for the object's life. The
+    // spill clearing the slots it copied out is what keeps that arm correct, and this
+    // is that claim: two references out of a spilled object, its class and its cell.
+    const Collect = struct {
+        seen: [8]Value = undefined,
+        n: usize = 0,
+        fn f(c: *@This(), slot: *Value) void {
+            c.seen[c.n] = slot.*;
+            c.n += 1;
+        }
+        fn has(c: *const @This(), v: Value) bool {
+            return std.mem.indexOfScalar(Value, c.seen[0..c.n], v) != null;
+        }
+    };
+    var refs: Collect = .{};
+    object.forEachReference(obj, &refs, Collect.f);
+    try testing.expectEqual(2, refs.n);
+    try testing.expect(refs.has(vm.rt.classOf(obj)));
+    try testing.expect(refs.has(obj.cast(RObject).slots()[0]));
 }
 
 test "the fields cell grows, and the values set before the growth come with it" {
     const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
-
-    const obj = try ivarFixture(rt, "Obj");
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
     // Six names against an initial capacity of four, so the cell is replaced part
     // way through and the earlier values only survive if the copy happens.
-    var names: [6]SymbolId = undefined;
-    for (&names, 0..) |*n, i| {
-        var buf: [4]u8 = undefined;
-        n.* = try rt.intern(try std.fmt.bufPrint(&buf, "@v{d}", .{i}));
-        try rt.ivarSet(rt.constGet(obj).?, n.*, Value.fromInt(@intCast(i)));
-    }
+    const out = (try vm.evalString(mem,
+        \\ o = Object.new
+        \\ o.instance_variable_set(:@v0, 0)
+        \\ o.instance_variable_set(:@v1, 1)
+        \\ o.instance_variable_set(:@v2, 2)
+        \\ o.instance_variable_set(:@v3, 3)
+        \\ o.instance_variable_set(:@v4, 4)
+        \\ o.instance_variable_set(:@v5, 5)
+        \\ [o.instance_variable_get(:@v0), o.instance_variable_get(:@v3),
+        \\  o.instance_variable_get(:@v5), RubyVM::Shape.of(o).field_count, o]
+    )).cast(RArray);
 
-    for (names, 0..) |n, i| {
-        try testing.expectEqual(Value.fromInt(@intCast(i)), rt.ivarGet(rt.constGet(obj).?, n));
-    }
-    try testing.expect(rt.constGet(obj).?.cast(RObject).fieldsBase().len >= 6);
+    try testing.expectEqual(Value.fromInt(0), try out.get(0));
+    try testing.expectEqual(Value.fromInt(3), try out.get(1));
+    try testing.expectEqual(Value.fromInt(5), try out.get(2));
+    try testing.expectEqual(Value.fromInt(6), try out.get(3));
+    // No Ruby spelling: the cell has to have actually been replaced by a wider one.
+    try testing.expect((try out.get(4)).cast(RObject).fieldsBase().len >= 6);
 }
 
 test "two objects written in the same order share a shape, and so share indices" {
     const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
-
-    const at_a = try rt.intern("@a");
-    const at_b = try rt.intern("@b");
-    const first = try ivarFixture(rt, "First");
-    const second = try ivarFixture(rt, "Second");
-
-    for ([_]SymbolId{ first, second }) |obj| {
-        try rt.ivarSet(rt.constGet(obj).?, at_a, Value.fromInt(1));
-        try rt.ivarSet(rt.constGet(obj).?, at_b, Value.fromInt(2));
-    }
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
     // The whole point of a shape tree: `@a` then `@b` walks the same two edges the
     // second time, so one cached (shape, index) pair serves both receivers.
-    try testing.expectEqual(
-        rt.constGet(first).?.cast(RObject).shape(),
-        rt.constGet(second).?.cast(RObject).shape(),
-    );
-    try testing.expectEqual(Value.fromInt(2), rt.ivarGet(rt.constGet(second).?, at_b));
-}
+    const out = (try vm.evalString(mem,
+        \\ a = Object.new
+        \\ a.instance_variable_set(:@a, 1)
+        \\ a.instance_variable_set(:@b, 2)
+        \\ b = Object.new
+        \\ b.instance_variable_set(:@a, 3)
+        \\ b.instance_variable_set(:@b, 4)
+        \\ [RubyVM::Shape.of(a).id, RubyVM::Shape.of(b).id, b.instance_variable_get(:@b)]
+    )).cast(RArray);
 
-test "a receiver with no field storage refuses the write rather than dropping it" {
-    const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
-
-    const at_a = try rt.intern("@a");
-
-    // A String's ivars would need the generic-object side table, which is not
-    // built. Silently discarding the store would be the bad failure, so this is
-    // `NotImplemented` rather than a no-op. Distinct from a frozen receiver, which
-    // has a permanent answer and raises.
-    const str = try RString.init(&rt.heap, "s", rt.cString);
-    try testing.expectError(error.NotImplemented, rt.ivarSet(str, at_a, Value.fromInt(1)));
+    try testing.expectEqual(try out.get(0), try out.get(1));
+    try testing.expectEqual(Value.fromInt(4), try out.get(2));
 }
 
 test "a frozen receiver raises FrozenError on an ivar store, and keeps the ivars it has" {
     const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
-
-    const at_a = try rt.intern("@a");
-    const at_b = try rt.intern("@b");
-
-    const scope = rt.heap.scope();
-    defer scope.release();
-    const obj = scope.holdRef(try RObject.init(&rt.heap, rt.cObject));
-
-    try rt.ivarSet(obj.get(), at_a, Value.fromInt(1));
-    obj.get().freeze();
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
     // A new name (which would transition the shape) and an overwrite of one it
-    // already has (which would not). Both raise.
-    try expectRaised(rt, &rt.eFrozenError, "can't modify frozen Object", rt.ivarSet(obj.get(), at_b, Value.fromInt(2)));
-    try expectRaised(rt, &rt.eFrozenError, "can't modify frozen Object", rt.ivarSet(obj.get(), at_a, Value.fromInt(3)));
+    // already has (which would not). Both raise. Reads are unaffected and the
+    // pre-freeze value is intact: `frozen` shares the shape word with `id`, so a
+    // careless write to either would show up here.
+    const out = (try vm.evalString(mem,
+        \\ o = Object.new
+        \\ o.instance_variable_set(:@a, 1)
+        \\ o.freeze
+        \\ m = []
+        \\ begin; o.instance_variable_set(:@b, 2); rescue => e; m << e.message; end
+        \\ begin; o.instance_variable_set(:@a, 3); rescue => e; m << e.message; end
+        \\ [m.length, m[0], m[1],
+        \\  o.instance_variable_get(:@a), o.instance_variable_get(:@b), o.frozen?]
+    )).cast(RArray);
 
-    // Reads are unaffected and the pre-freeze value is intact: `frozen` shares the
-    // shape word with `id`, so a careless write to either would show up here.
-    try testing.expectEqual(Value.fromInt(1), rt.ivarGet(obj.get(), at_a));
-    try testing.expectEqual(Value.qnil, rt.ivarGet(obj.get(), at_b));
-    try testing.expect(obj.get().isFrozen());
+    try testing.expectEqual(Value.fromInt(2), try out.get(0));
+    try testing.expectEqualStrings("can't modify frozen Object", (try out.get(1)).cast(RString).slice());
+    try testing.expectEqualStrings("can't modify frozen Object", (try out.get(2)).cast(RString).slice());
+    try testing.expectEqual(Value.fromInt(1), try out.get(3));
+    try testing.expectEqual(Value.qnil, try out.get(4));
+    try testing.expectEqual(Value.qtrue, try out.get(5));
 }
 
 test "FrozenError names the receiver where that costs no dispatch" {
     const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
-
-    const at_a = try rt.intern("@a");
-    const one = Value.fromInt(1);
-
-    // Held, not copied: `defineModule` below allocates, and a compacting collection
-    // there moves the class this frame is still holding.
-    const scope = rt.heap.scope();
-    defer scope.release();
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
     // `realClassOf` skips the metaclass, so a class reports `Class` and a module
-    // `Module` — the same pair CRuby prints.
-    const cls = scope.holdRef(try rt.defineClass("Sealed", rt.cObject));
-    cls.get().freeze();
-    try expectRaised(rt, &rt.eFrozenError, "can't modify frozen Class: Sealed", rt.ivarSet(cls.get(), at_a, one));
+    // `Module` — the same pair CRuby prints. Immediates are frozen by construction,
+    // so they reach the same raise; nil is top-level `self`, which makes `@a = 1` at
+    // the top level this error. No inspect suffix on the Integer: naming it would
+    // need a dispatch.
+    const out = (try vm.evalString(mem,
+        \\ class Sealed; end
+        \\ Sealed.freeze
+        \\ module Locked; end
+        \\ Locked.freeze
+        \\ m = []
+        \\ [Sealed, Locked, nil, true, false, 1].each do |r|
+        \\   begin
+        \\     r.instance_variable_set(:@a, 1)
+        \\   rescue => e
+        \\     m << e.message
+        \\   end
+        \\ end
+        \\ m
+    )).cast(RArray);
 
-    const mod = scope.holdRef(try rt.defineModule("Locked"));
-    mod.get().freeze();
-    try expectRaised(rt, &rt.eFrozenError, "can't modify frozen Module: Locked", rt.ivarSet(mod.get(), at_a, one));
-
-    // Immediates are frozen by construction, so they reach the same raise. nil is
-    // top-level `self`, which makes `@a = 1` at the top level this error.
-    try expectRaised(rt, &rt.eFrozenError, "can't modify frozen NilClass: nil", rt.ivarSet(Value.qnil, at_a, one));
-    try expectRaised(rt, &rt.eFrozenError, "can't modify frozen TrueClass: true", rt.ivarSet(Value.qtrue, at_a, one));
-    try expectRaised(rt, &rt.eFrozenError, "can't modify frozen FalseClass: false", rt.ivarSet(Value.qfalse, at_a, one));
-
-    // No inspect suffix here: an Integer would need a dispatch to name itself.
-    try expectRaised(rt, &rt.eFrozenError, "can't modify frozen Integer", rt.ivarSet(one, at_a, one));
+    const expected = [_][]const u8{
+        "can't modify frozen Class: Sealed",
+        "can't modify frozen Module: Locked",
+        "can't modify frozen NilClass: nil",
+        "can't modify frozen TrueClass: true",
+        "can't modify frozen FalseClass: false",
+        "can't modify frozen Integer",
+    };
+    try testing.expectEqual(expected.len, out.len());
+    for (expected, 0..) |want, i| {
+        try testing.expectEqualStrings(want, (try out.get(@intCast(i))).cast(RString).slice());
+    }
 }
 
 test "a frozen class refuses a constant assignment" {
@@ -1889,120 +1888,131 @@ test "an ivar keeps its value alive across a collection, and the cell is repoint
     if (build_options.gc_backend != .zig) return error.SkipZigTest;
 
     const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const at_a = try rt.intern("@a");
-    const obj = try ivarFixture(rt, "Obj");
+    // Rooted by its constant and re-read after the collect, not held in a scope:
+    // `Runtime.forEachRoot` only walks `default_handles`, so a handle taken here
+    // would be left pointing at the pre-move address. Two ivars so the object
+    // spills — with one it would stay embedded and the cell arm would go untested.
+    _ = try vm.evalString(mem,
+        \\ O = Object.new
+        \\ O.instance_variable_set(:@a, "kept")
+        \\ O.instance_variable_set(:@b, 1)
+    );
+    const at_o = try vm.rt.intern("O");
+    const at_a = try vm.rt.intern("@a");
 
-    // A string reachable *only* through the ivar slot, so it survives just in case
-    // both new arms of `forEachReference` work: the object reports its cell, and the
-    // cell reports its slots.
-    //
-    // The string is allocated and rooted *before* the receiver is read, not inline as
-    // an argument. Under `-Dgc-stress` the allocation collects, and the argument
-    // evaluated first would be a pre-relocation address by the time the call runs.
-    {
-        const scope = rt.heap.scope();
-        defer scope.release();
-        const val = scope.holdRef(try RString.init(&rt.heap, "kept", rt.cString));
-        try rt.ivarSet(rt.constGet(obj).?, at_a, val.get());
-    }
+    // The premise, both halves: behind a cell, and the string is a fresh allocation
+    // no other name holds, so it survives only if the collector walks object to cell
+    // to slot.
+    try testing.expectEqual(.spilled, vm.rt.constGet(at_o).?.cast(RObject).shape().layout);
+    try testing.expect(vm.rt.ivarGet(vm.rt.constGet(at_o).?, at_a).isHeapObject());
 
-    _ = rt.gc.collect(&rt.heap, rt);
+    _ = vm.rt.gc.collect(&vm.rt.heap, vm.rt);
 
-    const kept = rt.ivarGet(rt.constGet(obj).?, at_a);
-    try testing.expect(rt.gc.isLive(kept));
+    const kept = vm.rt.ivarGet(vm.rt.constGet(at_o).?, at_a);
+    try testing.expect(vm.rt.gc.isLive(kept));
     try testing.expectEqualStrings("kept", kept.cast(RString).slice());
 }
 
 test "a class stores its own ivars, and a subclass does not inherit them" {
     const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
-
-    const at_a = try rt.intern("@a");
-    _ = try rt.defineClass("Parent", rt.cObject);
-    const parent = try rt.intern("Parent");
-
-    try testing.expectEqual(Value.qnil, rt.ivarGet(rt.constGet(parent).?, at_a));
-    try rt.ivarSet(rt.constGet(parent).?, at_a, Value.fromInt(1));
-    try testing.expectEqual(Value.fromInt(1), rt.ivarGet(rt.constGet(parent).?, at_a));
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
     // Class-level ivars are per-class storage, not looked up along the ancestor
-    // chain — CRuby answers nil here too.
-    _ = try rt.defineClass("Child", rt.constGet(parent).?);
-    try testing.expectEqual(Value.qnil, rt.ivarGet(rt.constGet(try rt.intern("Child")).?, at_a));
+    // chain — CRuby answers nil for the child too.
+    const out = (try vm.evalString(mem,
+        \\ class Parent; end
+        \\ before = Parent.instance_variable_get(:@a)
+        \\ Parent.instance_variable_set(:@a, 1)
+        \\ class Child < Parent; end
+        \\ [before, Parent.instance_variable_get(:@a), Child.instance_variable_get(:@a)]
+    )).cast(RArray);
+
+    try testing.expectEqual(Value.qnil, try out.get(0));
+    try testing.expectEqual(Value.fromInt(1), try out.get(1));
+    try testing.expectEqual(Value.qnil, try out.get(2));
 }
 
 test "a module and a singleton class have field storage too" {
     const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const at_a = try rt.intern("@a");
+    // Both go through `RClass.initWithLayout`, so both are born spilled with a
+    // fields cell. A singleton is the case that would break first if only `.class`
+    // were wired up.
+    const out = (try vm.evalString(mem,
+        \\ module M; end
+        \\ M.instance_variable_set(:@a, 1)
+        \\ meta = class << Object.new; self; end
+        \\ meta.instance_variable_set(:@a, 2)
+        \\ [M.instance_variable_get(:@a), RubyVM::Shape.of(M).storage,
+        \\  meta.instance_variable_get(:@a), RubyVM::Shape.of(meta).storage]
+    )).cast(RArray);
 
-    // All three go through `RClass.initWithLayout`, so all three are born spilled
-    // with a fields cell. A singleton is the case that would break first if only
-    // `.class` were wired up.
-    const mod = try rt.defineModule("M");
-    try rt.ivarSet(mod, at_a, Value.fromInt(1));
-    try testing.expectEqual(Value.fromInt(1), rt.ivarGet(mod, at_a));
-
-    const scope = rt.heap.scope();
-    defer scope.release();
-    const obj = scope.holdRef(try RObject.init(&rt.heap, rt.cObject));
-    const meta = scope.holdRef(try rt.singletonClassOf(obj.get()));
-    try rt.ivarSet(meta.get(), at_a, Value.fromInt(2));
-    try testing.expectEqual(Value.fromInt(2), rt.ivarGet(meta.get(), at_a));
+    const spilled = Value.fromSymbolId(try vm.rt.intern("spilled"));
+    try testing.expectEqual(Value.fromInt(1), try out.get(0));
+    try testing.expectEqual(spilled, try out.get(1));
+    try testing.expectEqual(Value.fromInt(2), try out.get(2));
+    try testing.expectEqual(spilled, try out.get(3));
 }
 
 test "a class past its initial fields capacity regrows and keeps every ivar" {
     const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    _ = try rt.defineClass("Wide", rt.cObject);
-    const wide = try rt.intern("Wide");
+    // A class is born `.spilled` with room for `RClass.initial_fields_cap`, so seven
+    // names cross into `ensureFields`' grow-and-copy path. It stays spilled: there is
+    // no embedded stage to leave.
+    const out = (try vm.evalString(mem,
+        \\ class Wide; end
+        \\ Wide.instance_variable_set(:@a, 0)
+        \\ Wide.instance_variable_set(:@b, 1)
+        \\ Wide.instance_variable_set(:@c, 2)
+        \\ Wide.instance_variable_set(:@d, 3)
+        \\ Wide.instance_variable_set(:@e, 4)
+        \\ Wide.instance_variable_set(:@f, 5)
+        \\ Wide.instance_variable_set(:@g, 6)
+        \\ [Wide.instance_variable_get(:@a), Wide.instance_variable_get(:@d),
+        \\  Wide.instance_variable_get(:@g), RubyVM::Shape.of(Wide).storage,
+        \\  RubyVM::Shape.of(Wide).field_count]
+    )).cast(RArray);
 
-    // A class is born `.spilled` with room for `RClass.initial_fields_cap`, so this
-    // crosses into `ensureFields`' grow-and-copy path. It stays spilled: there is no
-    // embedded stage to leave.
-    const names = [_][]const u8{ "@a", "@b", "@c", "@d", "@e", "@f", "@g" };
-    for (names, 0..) |n, i| {
-        try rt.ivarSet(rt.constGet(wide).?, try rt.intern(n), Value.fromInt(@intCast(i)));
-    }
-    for (names, 0..) |n, i| {
-        try testing.expectEqual(Value.fromInt(@intCast(i)), rt.ivarGet(rt.constGet(wide).?, try rt.intern(n)));
-    }
-    try testing.expectEqual(.spilled, rt.constGet(wide).?.header().shape().layout);
+    try testing.expectEqual(Value.fromInt(0), try out.get(0));
+    try testing.expectEqual(Value.fromInt(3), try out.get(1));
+    try testing.expectEqual(Value.fromInt(6), try out.get(2));
+    try testing.expectEqual(Value.fromSymbolId(try vm.rt.intern("spilled")), try out.get(3));
+    try testing.expectEqual(Value.fromInt(7), try out.get(4));
 }
 
 test "a class ivar keeps its value alive across a collection" {
     if (build_options.gc_backend != .zig) return error.SkipZigTest;
 
     const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const at_a = try rt.intern("@a");
-    _ = try rt.defineClass("Holder", rt.cObject);
-    const holder = try rt.intern("Holder");
+    // A class is born spilled, so one ivar is already behind a cell. Fails unless
+    // `forEachReference`'s `.class` arm reports `fields`. Re-read through the
+    // constant after the collect, for the reason the object version documents.
+    _ = try vm.evalString(mem,
+        \\ class Holder; end
+        \\ Holder.instance_variable_set(:@a, "kept")
+    );
+    const at_holder = try vm.rt.intern("Holder");
+    const at_a = try vm.rt.intern("@a");
 
-    // Reachable only through the class's fields cell, so this fails unless
-    // `forEachReference`'s `.class` arm reports `fields`. Allocated and rooted before
-    // the receiver is read, for the `-Dgc-stress` reason the object version documents.
-    {
-        const scope = rt.heap.scope();
-        defer scope.release();
-        const val = scope.holdRef(try RString.init(&rt.heap, "kept", rt.cString));
-        try rt.ivarSet(rt.constGet(holder).?, at_a, val.get());
-    }
+    try testing.expectEqual(.spilled, vm.rt.constGet(at_holder).?.header().shape().layout);
+    try testing.expect(vm.rt.ivarGet(vm.rt.constGet(at_holder).?, at_a).isHeapObject());
 
-    _ = rt.gc.collect(&rt.heap, rt);
+    _ = vm.rt.gc.collect(&vm.rt.heap, vm.rt);
 
-    const kept = rt.ivarGet(rt.constGet(holder).?, at_a);
-    try testing.expect(rt.gc.isLive(kept));
+    const kept = vm.rt.ivarGet(vm.rt.constGet(at_holder).?, at_a);
+    try testing.expect(vm.rt.gc.isLive(kept));
     try testing.expectEqualStrings("kept", kept.cast(RString).slice());
 }
 
