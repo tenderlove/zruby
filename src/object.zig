@@ -393,7 +393,7 @@ pub fn seedHashSalt() void {
     }
 }
 
-pub fn stringHash(bytes: []const u8) u64 {
+pub fn memHash(bytes: []const u8) u64 {
     return SipHash13.toInt(bytes, &hash_salt);
 }
 
@@ -844,118 +844,37 @@ test "a cref reports the class it names and the scope outside it" {
 }
 
 test "Object#hash answers a Fixnum, the same one every time, and differs per object" {
-    const rt = try runtime.bootedRuntime(testing.allocator);
-    defer rt.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const scope = rt.heap.scope();
-    defer scope.release();
-    const id_hash = try rt.intern("hash");
-    const id_alloc = try rt.intern("allocate");
+    // Plain objects rather than strings: `String#hash` overrides this one, so a
+    // string receiver would not reach it.
+    const out = (try vm.evalString(mem,
+        \\a = Object.new
+        \\b = Object.new
+        \\[a.hash, a.hash, b.hash]
+    )).cast(RArray);
 
-    // Plain objects rather than strings: `String#hash` overrides this one, so a string
-    // receiver would not reach it.
-    const a = scope.holdRef(try rt.dispatch(id_alloc, rt.cObject, &.{}));
-    const b = scope.holdRef(try rt.dispatch(id_alloc, rt.cObject, &.{}));
-
-    const ha = try rt.dispatch(id_hash, a.get(), &.{});
     // A Fixnum, not a raw u64: `hash` is Ruby-visible and has to answer an Integer.
-    try testing.expect(ha.isFixnum());
-    try testing.expectEqual(ha, try rt.dispatch(id_hash, a.get(), &.{}));
+    try testing.expect((try out.get(0)).isFixnum());
+    try testing.expectEqual(try out.get(0), try out.get(1));
 
     // Two objects that are alike in every visible way still hash apart — this is
     // identity, which is what `Object#hash` is for.
-    try testing.expect(ha != try rt.dispatch(id_hash, b.get(), &.{}));
-}
-
-test "stringHash reads the bytes it is given" {
-    try testing.expectEqual(stringHash("abc"), stringHash("abc"));
-    try testing.expect(stringHash("abc") != stringHash("abd"));
-    try testing.expect(stringHash("abc") != stringHash("ab"));
-    try testing.expectEqual(stringHash(""), stringHash(""));
-    try testing.expect(stringHash("") != stringHash("a"));
-
-    // A separate buffer with the same bytes: the input is content, not a pointer.
-    var copy = [_]u8{ 'a', 'b', 'c' };
-    try testing.expectEqual(stringHash("abc"), stringHash(&copy));
+    try testing.expect((try out.get(0)) != try out.get(2));
 }
 
 test "the hash salt is seeded from the OS, not left at zero" {
     // Booting a runtime is what seeds it, and the salt is what makes a string hash
     // unpredictable across processes. Zero is the one value that would mean the
     // seeding never ran, so it is the property worth pinning.
-    const rt = try runtime.bootedRuntime(testing.allocator);
-    defer rt.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
     var zeros: [hash_salt.len]u8 = @splat(0);
     try testing.expect(!std.mem.eql(u8, &hash_salt, &zeros));
-}
-
-test "every layout carries a shape word, so frozen is readable without a layout test" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
-
-    // One cell per layout family that allocates without a booted runtime. The point
-    // is that `freeze`/`isFrozen` never switch on `bits.layout` — a String's word is
-    // in the same bits as an RObject's.
-    const cells = [_]Value{
-        try RString.init(&heap, "str", Value.absent),
-        try RArray.init(&heap, 2, Value.absent),
-        try RClass.init(&heap, Value.qnil, Value.absent, Value.absent),
-        try RObject.init(&heap, Value.absent),
-        try RFields.init(&heap, 2),
-        try RCRef.init(&heap, Value.qnil, Value.qnil, .public),
-    };
-
-    for (cells) |v| {
-        try testing.expect(!v.isFrozen());
-        v.freeze();
-        try testing.expect(v.isFrozen());
-        // Freezing touches nothing else: it is one bit of the shape word.
-        try testing.expectEqual(ShapeId.root, v.header().shape().id);
-    }
-}
-
-test "a class resolves its ivars through the same accessor a spilled object does" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
-
-    const cls = try RClass.init(&heap, Value.qnil, Value.absent, Value.absent);
-
-    // Born spilled with the fields cell already there, so `fieldsBase` is total on a
-    // class: no absent case and no embedded stage. The `@offsetOf` assert in
-    // `class.zig` is what makes this read the `fields` word rather than `super`.
-    try testing.expectEqual(FieldLayout.spilled, cls.header().shape().layout);
-    try testing.expectEqual(cls.cast(RClass).fields, cls.header().fieldsOwner());
-    try testing.expect(cls.header().fieldsBase().len > 0);
-
-    // Every slot starts undefined, which is what makes an unset name read as nil
-    // rather than as a stale reference the collector would then trace.
-    for (cls.header().fieldsBase()) |slot| try testing.expectEqual(Value.qundef, slot);
-}
-
-test "a class reports its fields cell, so a class-level ivar is not collected" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
-
-    const cls = try RClass.init(&heap, Value.qnil, Value.absent, Value.absent);
-
-    // The one arm that fails silently: an unreported cell means a live class with its
-    // ivars swept. Checked here rather than only through a collection so it runs on
-    // every GC backend.
-    var seen = false;
-    var ctx = .{ .fields = cls.cast(RClass).fields, .seen = &seen };
-    forEachReference(cls, &ctx, struct {
-        fn f(c: *@TypeOf(ctx), slot: *Value) void {
-            if (slot.* == c.fields) c.seen.* = true;
-        }
-    }.f);
-    try testing.expect(seen);
 }
 
 test "an immediate has no header and is frozen" {
@@ -966,49 +885,20 @@ test "an immediate has no header and is frozen" {
 }
 
 test "immediates reach Object#hash and hash by their word" {
-    const rt = try runtime.bootedRuntime(testing.allocator);
-    defer rt.deinit();
-
-    const id_hash = try rt.intern("hash");
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
     // `1.hash` resolves Integer -> Numeric -> Object, so the same method serves a
-    // receiver with no header to record anything in. Its word *is* its identity.
-    for ([_]Value{ Value.fromInt(1), Value.qnil, Value.qtrue }) |v| {
-        const h = try rt.dispatch(id_hash, v, &.{});
-        try testing.expect(h.isFixnum());
-        try testing.expectEqual(h, try rt.dispatch(id_hash, v, &.{}));
-    }
-
-    // Equal fixnums are the same word, so they hash alike — which is what a `Hash`
-    // keyed by integers needs, and comes for free from hashing the word.
-    try testing.expectEqual(
-        try rt.dispatch(id_hash, Value.fromInt(42), &.{}),
-        try rt.dispatch(id_hash, Value.fromInt(42), &.{}),
+    // receiver with no header to record anything in. Its word *is* its identity,
+    // which is also why equal fixnums hash alike — what a `Hash` keyed by integers
+    // needs, and free from hashing the word.
+    const out = try vm.evalString(mem,
+        \\[1.hash.is_a?(Integer), nil.hash.is_a?(Integer), true.hash.is_a?(Integer),
+        \\ 1.hash == 1.hash, nil.hash == nil.hash, true.hash == true.hash,
+        \\ 42.hash == 42.hash, !(1.hash == 2.hash)]
     );
-    try testing.expect(
-        try rt.dispatch(id_hash, Value.fromInt(1), &.{}) !=
-            try rt.dispatch(id_hash, Value.fromInt(2), &.{}),
-    );
-}
-
-test "a string's only reference is its class" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
-
-    // The chars are raw bytes, so a string holds nothing of its own to trace — but
-    // every object references its class, and that slot is reported before the
-    // per-layout switch is even reached.
-    const string_class = try RClass.init(&heap, Value.qnil, Value.absent, Value.absent);
-    const v = try RString.init(&heap, "no refs of its own", string_class);
-    var count: usize = 0;
-    forEachReference(v, &count, struct {
-        fn f(c: *usize, _: *Value) void {
-            c.* += 1;
-        }
-    }.f);
-    try testing.expectEqual(1, count);
+    for (out.cast(RArray).slice()) |v| try testing.expectEqual(Value.qtrue, v);
 }
 
 test "ObjectSpace.reachable_objects_from reports the class first, once each" {

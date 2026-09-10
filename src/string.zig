@@ -27,7 +27,7 @@ pub const RString = struct {
     }
 
     pub fn hashOf(v: Value) u64 {
-        const h = object.stringHash(v.cast(RString).slice());
+        const h = object.memHash(v.cast(RString).slice());
         const idx = v.encodingIndex();
         if (v.cast(RString).len == 0 or idx == .ascii_8bit or v.asciiOnly()) return h;
         return object.mix64(h ^ @as(u64, @backingInt(idx)));
@@ -501,6 +501,26 @@ test "== and hash agree about which encodings make two strings different" {
         " hi = '\xff'.dup.force_encoding('BINARY'); hi_latin = '\xff'.dup.force_encoding('ISO-8859-1');" ++
         " [a == a_bin, a.hash == a_bin.hash, !(hi == hi_latin), !(hi.hash == hi_latin.hash)]");
     for (agree.cast(RArray).slice()) |v| try testing.expectEqual(Value.qtrue, v);
+}
+
+test "String#hash reads the bytes it is given" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // Content, not identity: two separate strings with the same bytes hash alike, and
+    // a difference in any byte — or in how many there are — separates them.
+    const bytes = try vm.evalString(mem,
+        \\a = "abc"
+        \\b = "abc"
+        \\[!a.equal?(b), a.hash == b.hash,
+        \\ !("abc".hash == "abd".hash),
+        \\ !("abc".hash == "ab".hash),
+        \\ "".hash == "".hash,
+        \\ !("".hash == "a".hash),
+        \\ "abc".hash.is_a?(Integer)]
+    );
+    for (bytes.cast(RArray).slice()) |v| try testing.expectEqual(Value.qtrue, v);
 }
 
 test "String#+ derives the result encoding and range from its operands" {

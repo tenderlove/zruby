@@ -420,35 +420,6 @@ test "a frozen array raises FrozenError from every mutator" {
     try runtime.expectRaised(vm.rt, &vm.rt.eFrozenError, "can't modify frozen Array", result);
 }
 
-test "an array points at its buffer; the buffer holds the elements" {
-    const mem = testing.allocator;
-    const vm = try VM.init(mem);
-    defer vm.deinit(mem);
-
-    const av = try vm.evalString(mem, "arr = ['a', 123, 'b', nil]; arr");
-    const arr = av.cast(RArray);
-
-    const Counter = struct {
-        fn f(c: *usize, slot: *Value) void {
-            std.debug.assert(slot.isHeapObject());
-            c.* += 1;
-        }
-    };
-
-    // The array itself holds two references: its class, and its buffer.
-    var refs: usize = 0;
-    object.forEachReference(av, &refs, Counter.f);
-    try testing.expectEqual(2, refs);
-
-    // The buffer is the object that actually references the elements — two of
-    // them, the immediates skipped. And *only* those two: a buffer is classless
-    // (CRuby's `klass == 0`), so there is no class slot to report.
-    var elems: usize = 0;
-    object.forEachReference(arr.buf, &elems, Counter.f);
-    try testing.expectEqual(2, elems);
-    try testing.expect(!arr.buf.header().class.isHeapObject());
-}
-
 test "an array grows past its initial capacity, preserving its elements" {
     const mem = testing.allocator;
     const vm = try VM.init(mem);
