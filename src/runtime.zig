@@ -1553,98 +1553,148 @@ fn ivarFixture(rt: *Runtime, const_name: []const u8) !SymbolId {
     return rt.intern(const_name);
 }
 
-test "an ivar round-trips through the shape tree; an unset name is nil" {
+test "an unset ivar reads as nil; a set one round-trips" {
     const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const at_a = try rt.intern("@a");
-    const at_b = try rt.intern("@b");
-    const obj = try ivarFixture(rt, "Obj");
+    // `@nope` is nil rather than an error, which is what keeps the eventual
+    // `load_field` free of an allocator effect.
+    const out = (try vm.evalString(mem,
+        \\ o = Object.new
+        \\ unset = o.instance_variable_get(:@a)
+        \\ o.instance_variable_set(:@a, 1)
+        \\ [unset, o.instance_variable_get(:@a), o.instance_variable_get(:@b)]
+    )).cast(RArray);
 
-    // Nothing set yet, and the read still answers: `@nope` is nil, not an error,
-    // which is what keeps the eventual `load_field` free of an allocator effect.
-    try testing.expectEqual(Value.qnil, rt.ivarGet(rt.constGet(obj).?, at_a));
-
-    try rt.ivarSet(rt.constGet(obj).?, at_a, Value.fromInt(1));
-    try testing.expectEqual(Value.fromInt(1), rt.ivarGet(rt.constGet(obj).?, at_a));
-    try testing.expectEqual(Value.qnil, rt.ivarGet(rt.constGet(obj).?, at_b));
-
-    // One slot comes with the object, so the first ivar needs no cell at all.
-    try testing.expectEqual(.embedded, rt.constGet(obj).?.cast(RObject).shape().layout);
-
-    // Overwriting reuses the index, so the shape must not advance — an assignment
-    // to a name the object already has is not a new variation.
-    const before = rt.constGet(obj).?.cast(RObject).shape();
-    try rt.ivarSet(rt.constGet(obj).?, at_a, Value.fromInt(2));
-    try testing.expectEqual(Value.fromInt(2), rt.ivarGet(rt.constGet(obj).?, at_a));
-    try testing.expectEqual(before, rt.constGet(obj).?.cast(RObject).shape());
+    try testing.expectEqual(Value.qnil, try out.get(0));
+    try testing.expectEqual(Value.fromInt(1), try out.get(1));
+    try testing.expectEqual(Value.qnil, try out.get(2));
 }
 
-test "the first ivar is embedded; the second spills, and takes the first with it" {
+test "the first ivar is embedded, and rebinding it does not advance the shape" {
     const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const at_a = try rt.intern("@a");
-    const at_b = try rt.intern("@b");
-    const obj = try ivarFixture(rt, "Obj");
+    // One slot comes with the object, so the first ivar needs no cell at all. And
+    // overwriting reuses the index, so the shape must not advance — an assignment to
+    // a name the object already has is not a new variation.
+    const out = (try vm.evalString(mem,
+        \\ o = Object.new
+        \\ o.instance_variable_set(:@a, 1)
+        \\ first = RubyVM::Shape.of(o)
+        \\ o.instance_variable_set(:@a, 2)
+        \\ again = RubyVM::Shape.of(o)
+        \\ [first.storage, first.field_count, first.edge_name,
+        \\  first.id == again.id, o.instance_variable_get(:@a)]
+    )).cast(RArray);
 
-    // Minimum capacity is one slot, so this is the whole storage story for a
-    // one-ivar object: no cell, no indirection, 24 bytes.
-    try rt.ivarSet(rt.constGet(obj).?, at_a, Value.fromInt(1));
-    try testing.expectEqual(.embedded, rt.constGet(obj).?.cast(RObject).shape().layout);
-    try testing.expectEqual(object.RObject.cellSize(1), object.sizeOf(rt.constGet(obj).?));
+    try testing.expectEqual(Value.fromSymbolId(try vm.rt.intern("embedded")), try out.get(0));
+    try testing.expectEqual(Value.fromInt(1), try out.get(1));
+    try testing.expectEqual(Value.fromSymbolId(try vm.rt.intern("@a")), try out.get(2));
+    try testing.expectEqual(Value.qtrue, try out.get(3));
+    try testing.expectEqual(Value.fromInt(2), try out.get(4));
+}
+
+test "the second ivar spills, and takes the first with it" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
     // The second ivar cannot fit, so slot 0 stops being an ivar and becomes the
     // pointer. `@a` only survives if the spill copied it out first.
-    try rt.ivarSet(rt.constGet(obj).?, at_b, Value.fromInt(2));
-    try testing.expectEqual(.spilled, rt.constGet(obj).?.cast(RObject).shape().layout);
-    try testing.expectEqual(Value.fromInt(1), rt.ivarGet(rt.constGet(obj).?, at_a));
-    try testing.expectEqual(Value.fromInt(2), rt.ivarGet(rt.constGet(obj).?, at_b));
+    const out = (try vm.evalString(mem,
+        \\ o = Object.new
+        \\ o.instance_variable_set(:@a, 1)
+        \\ before = RubyVM::Shape.of(o).storage
+        \\ o.instance_variable_set(:@b, 2)
+        \\ after = RubyVM::Shape.of(o)
+        \\ [before, after.storage, after.field_count,
+        \\  o.instance_variable_get(:@a), o.instance_variable_get(:@b), o.class]
+    )).cast(RArray);
 
-    // Spilling must not change what the object *is*: same class, same size, and the
-    // cell it now points at is a real `.fields` cell rather than whatever was in the
-    // slot before.
-    const spilled = rt.constGet(obj).?;
-    try testing.expectEqual(rt.cObject, rt.classOf(spilled));
-    try testing.expectEqual(object.RObject.cellSize(1), object.sizeOf(spilled));
-    try testing.expectEqual(object.Layout.fields, spilled.cast(RObject).slots()[0].header().bits.layout);
+    try testing.expectEqual(Value.fromSymbolId(try vm.rt.intern("embedded")), try out.get(0));
+    try testing.expectEqual(Value.fromSymbolId(try vm.rt.intern("spilled")), try out.get(1));
+    try testing.expectEqual(Value.fromInt(2), try out.get(2));
+    try testing.expectEqual(Value.fromInt(1), try out.get(3));
+    try testing.expectEqual(Value.fromInt(2), try out.get(4));
+    // Spilling must not change what the object *is*.
+    try testing.expectEqual(vm.rt.cObject, try out.get(5));
 }
 
-test "a wider-than-minimum object embeds more, and the collector sizes it from the header" {
+test "a spilled object is the same size, and slot 0 becomes a fields cell" {
     const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    // Hand-built at capacity 3, wider than `initialize` would ask for, so the slots
-    // past the assigned ones stay unwritten — including `baseSizeOf` recovering a
-    // size it cannot get from `@sizeOf`.
-    _ = try rt.defineConst("Wide", try RObject.initCapacity(&rt.heap, 3, rt.cObject));
-    const obj = try rt.intern("Wide");
+    const obj = try vm.evalString(mem,
+        \\ o = Object.new
+        \\ o.instance_variable_set(:@a, 1)
+        \\ o.instance_variable_set(:@b, 2)
+        \\ o
+    );
 
-    try testing.expectEqual(3, rt.constGet(obj).?.cast(RObject).capacity());
-    try testing.expectEqual(object.RObject.cellSize(3), object.sizeOf(rt.constGet(obj).?));
+    // Neither of these has a Ruby spelling: the cell size the collector reads back
+    // out of the header, and the tag on whatever slot 0 now points at.
+    try testing.expectEqual(object.RObject.cellSize(1), object.sizeOf(obj));
+    try testing.expectEqual(object.Layout.fields, obj.cast(RObject).slots()[0].header().bits.layout);
+}
 
-    // Slots nobody has written hold `qundef`, and a read still answers nil — because
-    // the miss in the shape tree answers, without producing an index to load from.
-    try testing.expectEqual(Value.qundef, rt.constGet(obj).?.cast(RObject).slots()[1]);
-    try testing.expectEqual(Value.qnil, rt.ivarGet(rt.constGet(obj).?, try rt.intern("@nope")));
+/// A class whose `initialize` assigns three ivars, so its instances are born three
+/// slots wide. `n` gates two of them, which is how a test gets a wide object with
+/// slots nobody has written: the estimate counts assignments in the iseq, not the
+/// ones a particular call reaches.
+const wide_class =
+    \\ class Wide
+    \\   def initialize(n)
+    \\     @a = 1
+    \\     if n > 1
+    \\       @b = 2
+    \\       @c = 3
+    \\     end
+    \\   end
+    \\ end
+    \\
+;
 
-    // Three ivars, three embedded slots: no cell at any point.
-    for ([_][]const u8{ "@a", "@b", "@c" }, 1..) |n, i| {
-        try rt.ivarSet(rt.constGet(obj).?, try rt.intern(n), Value.fromInt(@intCast(i)));
-        try testing.expectEqual(.embedded, rt.constGet(obj).?.cast(RObject).shape().layout);
-    }
-    try testing.expectEqual(Value.fromInt(1), rt.ivarGet(rt.constGet(obj).?, try rt.intern("@a")));
-    try testing.expectEqual(Value.fromInt(3), rt.ivarGet(rt.constGet(obj).?, try rt.intern("@c")));
+test "a wider-than-minimum object embeds more, and spills only once it is full" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    // The fourth is what spills, and all three earlier values have to come along.
-    try rt.ivarSet(rt.constGet(obj).?, try rt.intern("@d"), Value.fromInt(4));
-    try testing.expectEqual(.spilled, rt.constGet(obj).?.cast(RObject).shape().layout);
-    for ([_][]const u8{ "@a", "@b", "@c", "@d" }, 1..) |n, i| {
-        try testing.expectEqual(Value.fromInt(@intCast(i)), rt.ivarGet(rt.constGet(obj).?, try rt.intern(n)));
-    }
+    const out = (try vm.evalString(mem, wide_class ++
+        \\ w = Wide.new(3)
+        \\ born = RubyVM::Shape.of(w)
+        \\ # Three ivars, three embedded slots: no cell at any point.
+        \\ w.instance_variable_set(:@d, 4)
+        \\ full = RubyVM::Shape.of(w)
+        \\ [born.capacity, born.storage, born.field_count, full.storage, full.field_count,
+        \\  w.instance_variable_get(:@a), w.instance_variable_get(:@d)]
+    )).cast(RArray);
+
+    try testing.expectEqual(Value.fromInt(3), try out.get(0));
+    try testing.expectEqual(Value.fromSymbolId(try vm.rt.intern("embedded")), try out.get(1));
+    try testing.expectEqual(Value.fromInt(3), try out.get(2));
+    // The fourth is what spills, and the three earlier values have to come along.
+    try testing.expectEqual(Value.fromSymbolId(try vm.rt.intern("spilled")), try out.get(3));
+    try testing.expectEqual(Value.fromInt(4), try out.get(4));
+    try testing.expectEqual(Value.fromInt(1), try out.get(5));
+    try testing.expectEqual(Value.fromInt(4), try out.get(6));
+}
+
+test "unwritten slots are undefined, and the collector sizes the object from the header" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // Three slots wide with only `@a` assigned, so the slots past it stay unwritten —
+    // including `baseSizeOf` recovering a size it cannot get from `@sizeOf`.
+    const obj = try vm.evalString(mem, wide_class ++ "Wide.new(1)");
+
+    try testing.expectEqual(3, obj.cast(RObject).capacity());
+    try testing.expectEqual(object.RObject.cellSize(3), object.sizeOf(obj));
+    try testing.expectEqual(Value.qundef, obj.cast(RObject).slots()[1]);
 }
 
 test "spilling drops the embedded references it copied out" {

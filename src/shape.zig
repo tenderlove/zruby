@@ -1,6 +1,10 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const SymbolId = @import("symbol.zig").SymbolId;
+const Runtime = @import("runtime.zig").Runtime;
+const RtError = @import("runtime.zig").Error;
+const Value = @import("value.zig").Value;
+const RArray = @import("array.zig").RArray;
 
 pub const id_bits = 19;
 
@@ -193,7 +197,6 @@ pub const ShapeTree = struct {
 const testing = std.testing;
 
 test "the arena holds no heap references, so the collector never has to see it" {
-    const Value = @import("value.zig").Value;
     inline for (@typeInfo(Shape).@"struct".field_types) |F| {
         comptime std.debug.assert(F != Value);
         comptime std.debug.assert(std.meta.activeTag(@typeInfo(F)) != .pointer);
@@ -438,4 +441,60 @@ test "a transition carries every flag and swaps only the id" {
     try testing.expect(after.frozen);
     try testing.expectEqual(FieldLayout.side_table, after.layout);
     try testing.expectEqual(7, after.capacity);
+}
+
+// -- Test-only Ruby surface: `RubyVM::Shape`. See `builtin/ruby_vm/shape.rb`. --
+
+fn boolValue(b: bool) Value {
+    return if (b) Value.qtrue else Value.qfalse;
+}
+
+/// Builds `[a, b, c]`. Every caller here passes immediates, so nothing needs holding.
+fn tuple(rt: *Runtime, items: []const Value) RtError!Value {
+    const arr = try RArray.init(&rt.heap, items.len, rt.cArray);
+    for (items) |v| arr.cast(RArray).pushPresized(&rt.heap, v);
+    return arr;
+}
+
+/// `Primitive.rb_shape_word_of(obj)` -> `[id, storage, capacity, frozen, complex,
+/// has_object_id]`. These live in the object header rather than the tree, so they are
+/// the fields only `Shape.of` can answer — `find_by_id` leaves them nil.
+pub fn primShapeWordOf(rt: *Runtime, args: []const Value) RtError!Value {
+    if (!args[0].isHeapObject()) {
+        return rt.raisef(rt.eTypeError, "{s} has no shape", .{rt.nameOfClassOf(args[0])});
+    }
+    const w = args[0].header().shape();
+    // `@tagName` so the symbol cannot drift away from `FieldLayout`.
+    const storage = Value.fromSymbolId(try rt.intern(@tagName(w.layout)));
+    return tuple(rt, &.{
+        Value.fromInt(@backingInt(w.id)),
+        storage,
+        Value.fromInt(w.capacity),
+        boolValue(w.frozen),
+        boolValue(w.complex),
+        boolValue(w.has_object_id),
+    });
+}
+
+/// `Primitive.rb_shape_node(id)` -> `[edge_name, parent_id, field_count]`, the tree
+/// node `id` names. The root has no edge and no parent, so both read as nil there.
+pub fn primShapeNode(rt: *Runtime, args: []const Value) RtError!Value {
+    const raw = args[0].toInt();
+    if (raw < 0 or raw >= rt.shapes.count()) {
+        return rt.raisef(rt.eIndexError, "no shape with id {d}", .{raw});
+    }
+    const node = rt.shapes.at(@fromBackingInt(@intCast(raw)));
+    const is_root = node.parent == .none;
+    return tuple(rt, &.{
+        if (is_root) Value.qnil else Value.fromSymbolId(node.edge_name),
+        if (is_root) Value.qnil else Value.fromInt(@backingInt(node.parent)),
+        Value.fromInt(node.field_count),
+    });
+}
+
+/// `Primitive.rb_shape_tree_info` -> `[used, limit]`. `Shape.shapes_available` is the
+/// difference; a test that wants to reach the limit needs to know both.
+pub fn primShapeTreeInfo(rt: *Runtime, args: []const Value) RtError!Value {
+    _ = args;
+    return tuple(rt, &.{ Value.fromInt(rt.shapes.count()), Value.fromInt(rt.shapes.limit) });
 }

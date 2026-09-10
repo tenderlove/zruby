@@ -43,6 +43,7 @@ const features = [_]Feature{
 
 /// Loaded only where the primitives behind it exist. See `primitive.test_builtins`.
 const test_features = if (primitive.test_builtins) [_]Feature{
+    .{ .name = "ruby_vm/shape", .source = @embedFile("builtin/ruby_vm/shape.rb") },
     .{ .name = "ruby_vm/test_support", .source = @embedFile("builtin/ruby_vm/test_support.rb") },
 } else [_]Feature{};
 
