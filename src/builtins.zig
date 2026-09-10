@@ -45,6 +45,7 @@ const features = [_]Feature{
 const test_features = if (primitive.test_builtins) [_]Feature{
     .{ .name = "ruby_vm/shape", .source = @embedFile("builtin/ruby_vm/shape.rb") },
     .{ .name = "ruby_vm/test_support", .source = @embedFile("builtin/ruby_vm/test_support.rb") },
+    .{ .name = "objspace", .source = @embedFile("builtin/objspace.rb") },
 } else [_]Feature{};
 
 /// Compile and evaluate every builtin feature, in order. Called once per VM,

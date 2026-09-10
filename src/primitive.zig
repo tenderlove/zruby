@@ -62,6 +62,7 @@ const test_table = if (test_builtins) [_]Builtin{
     .{ .name = "rb_shape_word_of", .func = &shape.primShapeWordOf, .arity = 1 },
     .{ .name = "rb_shape_node", .func = &shape.primShapeNode, .arity = 1 },
     .{ .name = "rb_shape_tree_info", .func = &shape.primShapeTreeInfo, .arity = 0 },
+    .{ .name = "rb_reachable_objects_from", .func = &@import("object.zig").primReachableObjectsFrom, .arity = 1 },
 } else [_]Builtin{};
 
 pub const Inlined = enum {

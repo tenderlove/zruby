@@ -509,7 +509,7 @@ pub fn forEachReference(
             if (md.regexp.isHeapObject()) visit(ctx, &md.regexp);
         },
         .data => RData.forEachReference(v, ctx, visit),
-        // The message is the only field, and it is a `String` or `nil`.
+        // Message and path are `String` or nil; the backtrace is an `ArrayBuffer`.
         .exception => {
             const exc = v.cast(RException);
             if (exc.message.isHeapObject()) visit(ctx, &exc.message);
@@ -627,6 +627,43 @@ pub fn forEachReference(
         },
         .call_info => {},
     }
+}
+
+/// `Primitive.rb_reachable_objects_from(obj)` -> what the tracer visits from `obj`,
+/// class first, duplicates dropped; `nil` for an immediate. Two passes because
+/// allocating mid-walk would move `obj` and stale the slots the visitor is handed.
+pub fn primReachableObjectsFrom(rt: *Runtime, args: []const Value) Error!Value {
+    if (!args[0].isHeapObject()) return Value.qnil;
+
+    const scope = rt.heap.scope();
+    defer scope.release();
+    const obj = scope.holdRef(args[0]);
+
+    var count: usize = 0;
+    forEachReference(obj.get(), &count, struct {
+        fn visit(n: *usize, _: *Value) void {
+            n.* += 1;
+        }
+    }.visit);
+
+    // Skips what is already there by scanning it: these are short, and an identity
+    // `Hash` would allocate.
+    const Collect = struct {
+        heap: *Heap,
+        arr: *RArray,
+
+        fn f(c: *@This(), slot: *Value) void {
+            for (c.arr.buf.cast(ArrayBuffer).slice()) |v| {
+                if (v == slot.*) return;
+            }
+            c.arr.pushPresized(c.heap, slot.*);
+        }
+    };
+
+    const out = scope.hold(RArray, try RArray.init(&rt.heap, count, rt.cArray));
+    var refs: Collect = .{ .heap = &rt.heap, .arr = out.ptr() };
+    forEachReference(obj.get(), &refs, Collect.f);
+    return out.get();
 }
 
 pub fn finalize(v: Value) void {
@@ -972,6 +1009,35 @@ test "a string's only reference is its class" {
         }
     }.f);
     try testing.expectEqual(1, count);
+}
+
+test "ObjectSpace.reachable_objects_from reports the class first, once each" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // One level of the tracer, not a transitive walk — so an Array reports its
+    // buffer rather than its elements, unlike CRuby, where there is no buffer cell.
+    const out = (try vm.evalString(mem,
+        \\class Holder
+        \\  def initialize(v)
+        \\    @a = v
+        \\    @b = v
+        \\    @c = 7
+        \\  end
+        \\end
+        \\s = "shared"
+        \\[ObjectSpace.reachable_objects_from(Holder.new(s)), Holder, s,
+        \\ ObjectSpace.reachable_objects_from(:sym)]
+    )).cast(RArray);
+
+    // `@a` and `@b` name the same string, and `@c` is an immediate.
+    const seen = (try out.get(0)).cast(RArray);
+    try testing.expectEqual(@as(usize, 2), seen.len());
+    try testing.expectEqual(try out.get(1), try seen.get(0));
+    try testing.expectEqual(try out.get(2), try seen.get(1));
+
+    try testing.expectEqual(Value.qnil, try out.get(3));
 }
 
 test "we can set and get instance variables" {

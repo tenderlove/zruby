@@ -110,6 +110,7 @@ pub const RException = struct {
 
 const testing = std.testing;
 const VM = @import("backends/vm/interpreter.zig").VM;
+const RArray = @import("array.zig").RArray;
 
 test "LoadError is under ScriptError, out of reach of a bare rescue" {
     const mem = testing.allocator;
@@ -392,27 +393,44 @@ test "an ensure body sees the exception in flight" {
     try testing.expectEqual(3, normal.toInt());
 }
 
-test "an exception holds its class and message, and both are traced" {
-    const rt = try runtime.bootedRuntime(testing.allocator);
-    defer rt.deinit();
+test "everything an exception holds is traced" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const scope = rt.heap.scope();
-    defer scope.release();
+    // Whatever the walk misses gets swept out from under a live exception. Count and
+    // order below come straight from the `.exception` arm of `forEachReference`.
+    const out = (try vm.evalString(mem,
+        \\begin
+        \\  raise "boom"
+        \\rescue => e
+        \\  runtime_err = e
+        \\end
+        \\begin
+        \\  require "definitely_not_a_real_feature"
+        \\rescue LoadError => e
+        \\  load_err = e
+        \\end
+        \\[ObjectSpace.reachable_objects_from(runtime_err), runtime_err.class, runtime_err.message,
+        \\ ObjectSpace.reachable_objects_from(load_err), load_err.class, load_err.message, load_err.path,
+        \\ ObjectSpace.reachable_objects_from(1)]
+    )).cast(RArray);
 
-    const msg = scope.holdRef(try rt.newString("boom"));
-    const exc = scope.holdRef(try RException.init(&rt.heap, rt.eRuntimeError, msg.get()));
+    // Class, message, backtrace. No `path`: only a LoadError sets one.
+    const from_runtime = (try out.get(0)).cast(RArray);
+    try testing.expectEqual(@as(usize, 3), from_runtime.len());
+    try testing.expectEqual(try out.get(1), try from_runtime.get(0));
+    try testing.expectEqual(try out.get(2), try from_runtime.get(1));
+    try testing.expectEqual(object.Layout.array_buffer, (try from_runtime.get(2)).header().bits.layout);
 
-    try testing.expectEqual(rt.eRuntimeError, rt.classOf(exc.get()));
-    try testing.expectEqual(msg.get(), exc.get().cast(RException).message);
+    // And with the path, in the order the arm visits them.
+    const from_load = (try out.get(3)).cast(RArray);
+    try testing.expectEqual(@as(usize, 4), from_load.len());
+    try testing.expectEqual(try out.get(4), try from_load.get(0));
+    try testing.expectEqual(try out.get(5), try from_load.get(1));
+    try testing.expectEqual(try out.get(6), try from_load.get(2));
+    try testing.expectEqual(object.Layout.array_buffer, (try from_load.get(3)).header().bits.layout);
 
-    // Both fields reachable from the reference walk, or a collection reclaims the
-    // message out from under a live exception.
-    var seen: usize = 0;
-    object.forEachReference(exc.get(), &seen, struct {
-        fn visit(n: *usize, _: *Value) void {
-            n.* += 1;
-        }
-    }.visit);
-    // The class and the message.
-    try testing.expectEqual(@as(usize, 2), seen);
+    // An immediate references nothing, and has no header to ask.
+    try testing.expectEqual(Value.qnil, try out.get(7));
 }
