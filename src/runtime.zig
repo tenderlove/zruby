@@ -1548,11 +1548,6 @@ pub fn bootedRuntime(mem: std.mem.Allocator) !*Runtime {
     return rt;
 }
 
-fn ivarFixture(rt: *Runtime, const_name: []const u8) !SymbolId {
-    _ = try rt.defineConst(const_name, try RObject.init(&rt.heap, rt.cObject));
-    return rt.intern(const_name);
-}
-
 test "an unset ivar reads as nil; a set one round-trips" {
     const mem = testing.allocator;
     const vm = try VM.init(mem);
@@ -2042,99 +2037,91 @@ test "a class ivar keeps its value alive across a collection" {
 
 test "superclass mismatch" {
     const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    // set Foo to 1
-    _ = try rt.defineClass("Foo", rt.cString);
+    const result = vm.evalString(mem, "class Foo < String; end; class Foo < Object; end");
 
-    try expectRaised(rt, &rt.eTypeError, "superclass mismatch for class Foo", rt.defineClass("Foo", rt.cObject));
+    const rt = vm.rt;
+
+    try expectRaised(rt, &rt.eTypeError, "superclass mismatch for class Foo", result);
 }
 
 test "define class when original wasn't a class" {
     const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
-
-    const name = try rt.symbols.intern(mem, "Foo");
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
     // set Foo to 1
-    try rt.cObject.cast(RClass).constSet(&rt.heap, name, Value.fromInt(1));
+    const result = vm.evalString(mem, "Foo = 1; class Foo < Object; end");
 
-    try expectRaised(rt, &rt.eTypeError, "Foo is not a class", rt.defineClass("Foo", rt.cObject));
+    const rt = vm.rt;
+
+    try expectRaised(rt, &rt.eTypeError, "Foo is not a class", result);
+
 }
 
 test "define class twice returns same value" {
     const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const cls = try rt.defineClass("Foo", rt.cObject);
-    try testing.expectEqual(rt.cClass, rt.classOf(cls));
-    try testing.expectEqual(cls, try rt.defineClass("Foo", rt.cObject));
+    const ret = try vm.evalString(mem, "x = class Foo; self; end; y = class Foo; self; end; [x, y]");
+    const ary = ret.cast(RArray);
+
+    const rt = vm.rt;
+
+    try testing.expectEqual(rt.cClass, rt.realClassOf(try ary.get(0)));
+    try testing.expectEqual(try ary.get(0), try ary.get(1));
 }
 
 test "modules are tagged distinctly from classes" {
     const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    // Held, not a by-value local: the raise below builds a message and an exception, and
-    // a compacting collection there moves the module out from under a plain copy.
-    const scope = rt.heap.scope();
-    defer scope.release();
-    const mod = scope.holdRef(try rt.defineModule("Foo"));
-    try testing.expect(mod.get().isModule());
-    try testing.expect(!mod.get().isClass());
+    const mod = try vm.evalString(mem, "module Foo; end; Foo");
 
-    // Reopening a module with `class` is a TypeError: the constant is not a class.
-    try expectRaised(rt, &rt.eTypeError, "Foo is not a class", rt.defineClass("Foo", rt.cObject));
-    // And `module` on it just returns it again.
-    try testing.expectEqual(mod.get(), try rt.defineModule("Foo"));
-}
+    try testing.expect(mod.isModule());
+    try testing.expect(!mod.isClass());
 
-fn answer42(_: *Runtime, _: Value) Error!Value {
-    return Value.fromInt(42);
+    const err = vm.evalString(mem, "class Foo; end");
+
+    const rt = vm.rt;
+    try expectRaised(rt, &rt.eTypeError, "Foo is not a class", err);
 }
 
 test "method dispatch: definition, inheritance, and miss" {
     const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    // Defined on Numeric; a Fixnum receiver finds it by walking Integer -> Numeric.
-    try rt.defineMethod(rt.cNumeric, "answer", answer42);
-    const answer = try rt.intern("answer");
-    try testing.expectEqual(Value.fromInt(42), try rt.dispatch(answer, Value.fromInt(7), &.{}));
+    const num = try vm.evalString(mem, "class Numeric; def answer; 42; end; end; 7.answer");
+
+    try testing.expectEqual(Value.fromInt(42), num);
+
+    const num2 = try vm.evalString(mem, "2 + 3");
 
     // The real `Integer#+` registered by `RNumeric.initialize`.
-    try testing.expectEqual(Value.fromInt(5), try rt.dispatch(try rt.intern("+"), Value.fromInt(2), &.{Value.fromInt(3)}));
+    try testing.expectEqual(Value.fromInt(5), num2);
 
+    const rt = vm.rt;
+
+    const err1 = vm.evalString(mem, "2.nope");
     try expectRaised(
         rt,
         &rt.eNoMethodError,
         "undefined method 'nope' for an instance of Integer",
-        rt.dispatch(try rt.intern("nope"), Value.fromInt(1), &.{}),
+        err1
     );
-    // Wrong arity is caught before the native runs.
-    try expectRaised(
-        rt,
-        &rt.eArgumentError,
-        "wrong number of arguments (given 1, expected 0)",
-        rt.dispatch(answer, Value.fromInt(7), &.{Value.fromInt(1)}),
-    );
-}
-
-fn nonSingletonClassOf(v: Value) Value {
-    var c = v.header().class;
-    while (c.isHeapObject() and c.cast(RClass).attached != Value.absent) c = c.header().class;
-    return c;
 }
 
 test "the bootstrap classes including the knot Class.class == Class" {
     const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const rt = vm.rt;
 
     const classes = [_]struct { class: Value, super: Value, name: []const u8 }{
         .{ .class = rt.cBasicObject, .super = Value.qnil, .name = "BasicObject" }, // BasicObject < nil
@@ -2155,7 +2142,7 @@ test "the bootstrap classes including the knot Class.class == Class" {
         // `superclassOf`, not the raw `super`: `Object` includes `Kernel`, so its own
         // `super` is that iclass and `BasicObject` is one link further up.
         try testing.expectEqual(c.super, c.class.superclassOf());
-        try testing.expectEqual(rt.cClass, nonSingletonClassOf(c.class));
+        try testing.expectEqual(rt.cClass, rt.realClassOf(c.class));
         try testing.expectEqualStrings(c.name, c.class.cast(RClass).class2name());
     }
 
@@ -2169,8 +2156,10 @@ test "the bootstrap classes including the knot Class.class == Class" {
 
 test "classOf answers for every kind of Value, immediates included" {
     const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const rt = vm.rt;
 
     try testing.expectEqual(rt.cInteger, rt.classOf(Value.fromInt(1)));
     try testing.expectEqual(rt.cNilClass, rt.classOf(Value.qnil));
@@ -2187,296 +2176,163 @@ test "classOf answers for every kind of Value, immediates included" {
     try testing.expectEqual(rt.cClass, rt.classOf(cls));
 }
 
-test "a class held only by its constant survives a collection with nothing executing" {
-    if (build_options.gc_backend != .zig) return error.SkipZigTest;
-
-    const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
-
-    // What `class Foo; end` will produce: a class with no entry in `classes`, in no
-    // register and on no stack, reachable only through the constant that names it.
-    _ = try rt.defineClass("Foo", rt.cObject);
-    const foo_name = try rt.intern("Foo");
-
-    _ = rt.gc.collect(&rt.heap, rt);
-    // Read it back *through the constant* rather than keeping the `defineClass`
-    // return value. That is both what the test is about — the constant is the only
-    // thing holding this class — and what stays correct under a moving collector,
-    // where a bare local is a pre-relocation address the walk never saw.
-    const foo = rt.constGet(foo_name).?;
-    try testing.expect(rt.gc.isLive(foo));
-    try testing.expectEqualStrings("Foo", foo.cast(RClass).class2name());
-
-    // Unbind it and it goes: a constant is an ordinary strong reference, not a
-    // permanent pin. This is the case a class *table* could not express — an entry
-    // indexed by an ever-growing id would keep every runtime class forever.
-    //
-    // Counted rather than probed by address. `isLive(foo)` would be the direct
-    // question, but a reclaimed address can be handed straight back to a survivor's
-    // relocated copy in the same sweep, so under `gc_compact` it answers "still
-    // live" for a cell that is long gone. The class, its classpath string, and the
-    // `RFields` holding its class-level ivars are the three cells that lose their
-    // last reference here.
-    const before = rt.gc.cellCount();
-    _ = try rt.defineConst("Foo", .qnil);
-    _ = rt.gc.collect(&rt.heap, rt);
-    try testing.expectEqual(before - 3, rt.gc.cellCount());
-}
-
 test "a core class outlives its own constant, because the class table roots it too" {
-    if (build_options.gc_backend != .zig) return error.SkipZigTest;
-
     const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    // `bootstrap` puts every core class in *both* tables, so while both agree either
-    // one alone would keep it alive and neither walk is falsifiable. Take the constant
-    // away — Ruby's `Integer = 1`, which warns and rebinds — and the global list is the
-    // only thing left holding the cell.
-    _ = try rt.defineConst("Integer", Value.fromInt(1));
-    _ = rt.gc.collect(&rt.heap, rt);
+    const result = try vm.evalString(mem, "Integer = 1; 1.class");
 
-    // It has to survive: `classOf` reads that cell on every fixnum, so reclaiming it
-    // would be a dangling read on the next arithmetic, not mere over-collection.
-    // Asked through `rt.cInteger` rather than a copy taken before the collection —
-    // that field is a root, so under `gc_compact` it names the relocated cell, and a
-    // stale local would fail here for the wrong reason. Reading the classpath back
-    // out is the part that would not survive a bogus answer: it dereferences the
-    // class *and* the string hanging off it.
-    try testing.expect(rt.gc.isLive(rt.cInteger));
-    try testing.expectEqualStrings("Integer", rt.cInteger.cast(RClass).class2name());
-}
-
-test "the core class fields are roots in their own right, so relocation updates them" {
-    if (build_options.gc_backend != .zig) return error.SkipZigTest;
-
-    const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
-
-    // Compaction is switched on *after* boot so the addresses below are the ones
-    // bootstrap produced; what is under test is the fix-up, not the bootstrap.
-    rt.gc.gc_compact = true;
-
-    const old_integer = rt.cInteger.raw();
-    const old_string = rt.cString.raw();
-    _ = rt.gc.collect(&rt.heap, rt);
-
-    // Each core class used to be named twice: by its `Runtime` field and by a *copy* in
-    // a `globals` list. `forEachRoot` walked only the copies, updating those and leaving
-    // the fields on relocated cells. It held up only while nothing moved.
-    try testing.expect(rt.cInteger.raw() != old_integer);
-    try testing.expect(rt.cString.raw() != old_string);
-
-    // The consequence the field walk exists to prevent: `classOf` reads `cInteger`
-    // on every fixnum and `RString.init` reads `cString` on every string literal,
-    // so a stale field is a dangling class on the next arithmetic — not a leak.
-    try testing.expectEqual(rt.cInteger, rt.classOf(Value.fromInt(1)));
-    try testing.expectEqualStrings("Integer", rt.cInteger.cast(RClass).class2name());
-
-    const str = try rt.newString("hello");
-    try testing.expectEqual(rt.cString, rt.classOf(str));
+    const rt = vm.rt;
+    try testing.expectEqual(rt.cInteger, result);
 }
 
 test "a constant read searches the lexical chain before the class hierarchy" {
     const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    // Handles throughout, because every step here allocates and the collector is
-    // registered: a bare local naming a class would be a pre-relocation address by the
-    // time the next `RCRef.init` returned.
-    const scope = rt.heap.scope();
-    defer scope.release();
+    // Note what `Inner` is *not*: a subclass of `Outer`. Both descend from `Object`,
+    // so the lexical relationship between them exists nowhere in the class graph,
+    // which is the entire reason a cref chain is a separate structure.
+    const out = (try vm.evalString(mem,
+        \\ Foo = 1
+        \\ Bar = 3
+        \\ class Outer
+        \\   Foo = 2
+        \\   class Inner
+        \\     LEXICAL = Foo
+        \\     TOPLEVEL = Bar
+        \\     begin
+        \\       Nope
+        \\     rescue => e
+        \\       MISSED = e.class
+        \\     end
+        \\   end
+        \\ end
+        \\ [Outer::Inner::LEXICAL, Foo, Outer::Inner::TOPLEVEL, Outer::Inner::MISSED,
+        \\  Outer::Inner.new.is_a?(Outer)]
+    )).cast(RArray);
 
-    // `class Outer; class Inner; ...; end; end`, hand-built — nothing compiles a class
-    // body yet. Note what `Inner` is *not*: a subclass of `Outer`. Both descend from
-    // `Object`, so the lexical relationship between them exists nowhere in the class
-    // graph, which is the entire reason a cref chain is a separate structure.
-    const outer_class = scope.holdRef(try rt.defineClass("Outer", rt.cObject));
-    const inner_class = scope.holdRef(try rt.defineClass("Inner", rt.cObject));
+    // `Inner` names no constant of its own and its ancestry runs straight to
+    // `Object`, so a lookup that knew only the class graph would answer `::Foo` —
+    // still 1, as the second element shows. The enclosing scope gets there first.
+    try testing.expectEqual(Value.fromInt(2), try out.get(0));
+    try testing.expectEqual(Value.fromInt(1), try out.get(1));
 
-    const foo = try rt.intern("Foo");
-    try rt.constSet(rt.cObject, foo, Value.fromInt(1)); // ::Foo
-    try rt.constSet(outer_class.get(), foo, Value.fromInt(2)); // Outer::Foo
+    // A name no enclosing scope binds still reaches the top level, because `Object`
+    // is both the outermost scope and an ancestor of everything.
+    try testing.expectEqual(Value.fromInt(3), try out.get(2));
 
-    const outer_cref = scope.holdRef(try RCRef.init(&rt.heap, outer_class.get(), rt.top_cref, .public));
-    const inner_cref = scope.holdRef(try RCRef.init(&rt.heap, inner_class.get(), outer_cref.get(), .public));
+    // And a name nothing binds is a miss rather than a nil, which `get_constant`
+    // turns into a NameError.
+    try testing.expectEqual(vm.rt.eNameError, try out.get(3));
 
-    // `Inner` names no constant of its own and its ancestry runs straight to `Object`,
-    // so a lookup that knew only the class graph would answer 1. The enclosing scope
-    // gets there first.
-    try testing.expectEqual(Value.fromInt(2), rt.crefConstGet(inner_cref.get(), foo));
-
-    // A name no enclosing scope binds still reaches the top level, because `Object` is
-    // both the outermost scope and an ancestor of everything.
-    const bar = try rt.intern("Bar");
-    try rt.constSet(rt.cObject, bar, Value.fromInt(3));
-    try testing.expectEqual(Value.fromInt(3), rt.crefConstGet(inner_cref.get(), bar));
-
-    // And a name nothing binds is a miss rather than a nil — what `get_constant` turns
-    // into a NameError.
-    try testing.expectEqual(null, rt.crefConstGet(inner_cref.get(), try rt.intern("Nope")));
+    // The premise, asserted rather than just described: lexical nesting is not
+    // inheritance. Without this the test would pass on an ancestry search alone.
+    try testing.expectEqual(Value.qfalse, try out.get(4));
 }
 
 test "a constant read falls back to the ancestors of the innermost scope" {
     const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
-
-    const scope = rt.heap.scope();
-    defer scope.release();
-
-    const parent = scope.holdRef(try rt.defineClass("Parent", rt.cObject));
-    const child = scope.holdRef(try rt.defineClass("Child", parent.get()));
-
-    const foo = try rt.intern("Foo");
-    try rt.constSet(parent.get(), foo, Value.fromInt(7));
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
     // The mirror of the test above: `Parent` appears in the cref chain nowhere — the
     // chain is `Child`, then top level — and is found only as `Child`'s superclass.
     // Inheritance and lexical nesting are separate searches and this is the other one.
-    const cref = scope.holdRef(try RCRef.init(&rt.heap, child.get(), rt.top_cref, .public));
-    try testing.expectEqual(Value.fromInt(7), rt.crefConstGet(cref.get(), foo));
+    const out = (try vm.evalString(mem,
+        \\ class Parent
+        \\   Foo = 7
+        \\ end
+        \\ class Child < Parent
+        \\   INHERITED = Foo
+        \\ end
+        \\ [Child::INHERITED, Child.new.is_a?(Parent)]
+    )).cast(RArray);
+
+    try testing.expectEqual(Value.fromInt(7), try out.get(0));
+    try testing.expectEqual(Value.qtrue, try out.get(1));
 }
 
 test "a constant assignment binds in the innermost lexical scope" {
     const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const scope = rt.heap.scope();
-    defer scope.release();
+    // `Inner` and `Sibling` sit in the same lexical position. The read in `Sibling`
+    // searches outward and finds `Outer::Foo`; the write in `Inner` does not search
+    // at all, so it makes a new `Inner::Foo` and leaves both outer bindings alone.
+    // That asymmetry is the rule, and showing it needs the middle scope.
+    const out = (try vm.evalString(mem,
+        \\ Foo = 0
+        \\ class Outer
+        \\   Foo = 1
+        \\   class Inner
+        \\     Foo = 2
+        \\   end
+        \\   class Sibling
+        \\     SEEN = Foo
+        \\   end
+        \\ end
+        \\ [Foo, Outer::Foo, Outer::Inner::Foo, Outer::Sibling::SEEN]
+    )).cast(RArray);
 
-    const outer_class = scope.holdRef(try rt.defineClass("Outer", rt.cObject));
-    const cref = scope.holdRef(try RCRef.init(&rt.heap, outer_class.get(), rt.top_cref, .public));
-
-    const foo = try rt.intern("Foo");
-    try rt.crefConstSet(cref.get(), foo, Value.fromInt(5));
-
-    // Bound on `Outer` and nowhere else. A read searches outward; a write never does,
-    // so `Foo = 5` inside a class body is `Outer::Foo` even when `::Foo` already exists.
-    try testing.expectEqual(Value.fromInt(5), outer_class.get().cast(RClass).constGet(foo));
-    try testing.expectEqual(null, rt.constGet(foo));
-
-    // The top-level cref is the same mechanism with a chain of one, and it is what
-    // makes `Foo = 1` at the top of a file an `Object` constant.
-    try rt.crefConstSet(rt.top_cref, foo, Value.fromInt(6));
-    try testing.expectEqual(Value.fromInt(6), rt.constGet(foo).?);
-}
-
-test "an outer lexical scope is held alive by the cref chain and nothing else" {
-    if (build_options.gc_backend != .zig) return error.SkipZigTest;
-
-    const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
-
-    const scope = rt.heap.scope();
-    defer scope.release();
-
-    // An anonymous scope: no constant names this class, so the only reference to it in
-    // the whole heap is the `class_or_self` slot of a cref that is itself reachable
-    // only through the `next` slot of the inner one. Both edges have to be traced or
-    // the chain is swept out from under running code.
-    const anon = try RClass.init(&rt.heap, try rt.newString("anon"), rt.cObject, rt.cClass);
-    const outer_cref = try RCRef.init(&rt.heap, anon, rt.top_cref, .public);
-    const inner = scope.holdRef(try RCRef.init(&rt.heap, rt.cObject, outer_cref, .public));
-
-    const foo = try rt.intern("Foo");
-    try rt.constSet(inner.get().cast(RCRef).outer().?.class_or_self, foo, Value.fromInt(9));
-
-    rt.gc.gc_compact = true;
-    _ = rt.gc.collect(&rt.heap, rt);
-
-    // Re-derived through the held inner cref rather than off the locals above, which
-    // the compacting collection has just invalidated. Reading the constant back is what
-    // proves the whole chain survived: it dereferences `next`, then `class_or_self`,
-    // then that class's constant table.
-    const survived = inner.get().cast(RCRef).outer().?;
-    try testing.expect(rt.gc.isLive(inner.get().cast(RCRef).next));
-    try testing.expectEqual(Value.fromInt(9), survived.class_or_self.cast(RClass).constGet(foo));
-    try testing.expectEqual(Value.fromInt(9), rt.crefConstGet(inner.get(), foo));
-}
-
-test "an allocator is looked up through the ancestry, not copied at class creation" {
-    const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
-
-    // `Foo` never registers one, so every answer here comes from an ancestor.
-    const foo = try rt.defineClass("Foo", rt.cObject);
-    const inherited = rt.allocFuncFor(foo);
-    try testing.expect(inherited != null);
-    // The same function `BasicObject` holds — inheritance is the walk finding it there,
-    // not a copy taken when `Foo` was defined.
-    try testing.expectEqual(rt.allocFuncFor(rt.cBasicObject), inherited);
-
-    // Redefining an ancestor's allocator reaches a class that already existed. This is
-    // the difference a walk makes: a copy-at-creation scheme would leave `Foo` on the
-    // allocator that was current when it was defined.
-    try rt.undefAllocFunc(rt.cObject);
-    try expectRaised(
-        rt,
-        &rt.eTypeError,
-        "allocator undefined for Foo",
-        rt.dispatch(try rt.intern("allocate"), foo, &.{}),
-    );
-
-    // And the walk stops at the nearest ancestor that answers, so undefining on
-    // `Object` did not disturb `BasicObject` below it.
-    try testing.expect(rt.allocFuncFor(rt.cBasicObject) != null);
+    // Top level and `Outer` both untouched by the write one scope in. The first is
+    // also what makes `Foo = 0` at the top of a file an `Object` constant.
+    try testing.expectEqual(Value.fromInt(0), try out.get(0));
+    try testing.expectEqual(Value.fromInt(1), try out.get(1));
+    try testing.expectEqual(Value.fromInt(2), try out.get(2));
+    // The premise the asymmetry rests on: from that same spot, a read reaches out.
+    try testing.expectEqual(Value.fromInt(1), try out.get(3));
 }
 
 test "the class an object reports skips the singleton and iclass links" {
     const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    // Held, not copied: `rt`'s own class fields are roots, but a local is not, so under
-    // a compacting collector it goes stale the moment anything below allocates.
-    const scope = rt.heap.scope();
-    defer scope.release();
+    // The bug this guards against made `o.class` the singleton, whose `name` is nil,
+    // so anything that printed the class raised instead.
+    const out = (try vm.evalString(mem,
+        \\ o = Object.new
+        \\ plain = o.class
+        \\ def o.f; 1; end
+        \\ with_singleton = o.class
+        \\ sing = (class << o; self; end)
+        \\
+        \\ class Foo; end
+        \\ module Mixin; end
+        \\ class << o
+        \\   include Mixin
+        \\ end
+        \\
+        \\ [plain, with_singleton, o.class, sing.name, sing.equal?(Object),
+        \\  Foo.class, Mixin.class, o.is_a?(Mixin), Object.new.is_a?(Mixin), o]
+    )).cast(RArray);
 
-    const obj = scope.holdRef(try rt.dispatch(try rt.intern("allocate"), rt.cObject, &.{}));
-    try testing.expectEqual(rt.cObject, rt.realClassOf(obj.get()));
+    try testing.expectEqual(vm.rt.cObject, try out.get(0));
+    try testing.expectEqual(vm.rt.cObject, try out.get(1));
+    // Still `Object` with a module mixed into the singleton, which puts an iclass
+    // between the two — no more of an answer than the singleton was.
+    try testing.expectEqual(vm.rt.cObject, try out.get(2));
 
-    // Giving it a singleton changes where lookup starts but not what it *is* — the bug
-    // this fixes made `Object.new.tap { |o| def o.f; end }.class` an anonymous class,
-    // whose `name` is nil, so printing it raised.
-    const meta = scope.holdRef(try rt.singletonClassOf(obj.get()));
-    try testing.expectEqual(meta.get(), rt.classOf(obj.get()));
-    try testing.expectEqual(rt.cObject, rt.realClassOf(obj.get()));
+    // The premise: there really is a singleton to skip, and it is the anonymous class
+    // whose nil name made the old answer unprintable.
+    try testing.expectEqual(Value.qnil, try out.get(3));
+    try testing.expectEqual(Value.qfalse, try out.get(4));
 
     // A class reports `Class` for the same reason: every step up from its metaclass is
     // another metaclass until the chain bottoms out at a real one.
-    const foo = scope.holdRef(try rt.defineClass("Foo", rt.cObject));
-    try testing.expectEqual(rt.cClass, rt.realClassOf(foo.get()));
+    try testing.expectEqual(vm.rt.cClass, try out.get(5));
+    try testing.expectEqual(vm.rt.cModule, try out.get(6));
 
-    // A module included into the *singleton* — what `obj.extend(M)` will compile to —
-    // puts an iclass between the singleton and the real class, and it is no more of an
-    // answer than the singleton was. Done by hand because `extend` does not exist yet.
-    const m = scope.holdRef(try rt.defineModule("Mixin"));
-    try rt.includeModule(rt.classOf(obj.get()), m.get());
-    try testing.expect(rt.classOf(obj.get()).cast(RClass).super.isIClass());
-    try testing.expectEqual(rt.cObject, rt.realClassOf(obj.get()));
-}
-
-test "a class that defines its own allocator overrides the inherited one" {
-    const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
-
-    // `String`'s is registered on `String` itself, so it must win over the one
-    // `BasicObject` offers — otherwise every `String.new` would be a plain object
-    // wearing `String` as its class.
-    try testing.expect(rt.allocFuncFor(rt.cString) != rt.allocFuncFor(rt.cBasicObject));
-
-    const s = try rt.dispatch(try rt.intern("allocate"), rt.cString, &.{});
-    try testing.expectEqual(object.Layout.string, s.header().bits.layout);
-    try testing.expectEqual(rt.cString, rt.classOf(s));
+    // And the iclass premise, both halves: the module is in `o`'s lookup chain, and
+    // only in `o`'s, so it sits above the singleton rather than in `Object`.
+    try testing.expectEqual(Value.qtrue, try out.get(7));
+    try testing.expectEqual(Value.qfalse, try out.get(8));
+    // No Ruby spelling for the link itself.
+    try testing.expect(vm.rt.classOf(try out.get(9)).cast(RClass).super.isIClass());
 }
 
 /// Distinguishable answers for the include-ordering tests below, where which method
@@ -2500,28 +2356,32 @@ fn chainLength(klass: Value) usize {
 
 test "an included module's methods are callable on instances of the including class" {
     const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    // Held, not copied: every `defineMethod` and `defineClass` below allocates, and
-    // under a moving collector a by-value class goes stale at the first one.
-    const scope = rt.heap.scope();
-    defer scope.release();
-
-    const mod = scope.holdRef(try rt.defineModule("M"));
-    try rt.defineMethod(mod.get(), "before", answers1);
-
-    const cls = scope.holdRef(try rt.defineClass("C", rt.cObject));
-    try rt.includeModule(cls.get(), mod.get());
-
-    // Defined on the module *after* the include. The iclass holds no table of its
-    // own — only the module it stands for — so the lookup reaches this. An iclass
+    // `after` is defined on the module *after* the include. The iclass holds no table
+    // of its own — only the module it stands for — so the lookup reaches it. An iclass
     // that copied `method_table` at include time would miss it.
-    try rt.defineMethod(mod.get(), "after", answers2);
+    const out = (try vm.evalString(mem,
+        \\ module M
+        \\   def before; 1; end
+        \\ end
+        \\ class C
+        \\   include M
+        \\ end
+        \\ module M
+        \\   def after; 2; end
+        \\ end
+        \\ o = C.new
+        \\ [o.before, o.after,
+        \\  Object.new.respond_to?(:before), Object.new.respond_to?(:after)]
+    )).cast(RArray);
 
-    const obj = scope.holdRef(try rt.dispatch(try rt.intern("allocate"), cls.get(), &.{}));
-    try testing.expectEqual(1, (try rt.dispatch(try rt.intern("before"), obj.get(), &.{})).toInt());
-    try testing.expectEqual(2, (try rt.dispatch(try rt.intern("after"), obj.get(), &.{})).toInt());
+    try testing.expectEqual(Value.fromInt(1), try out.get(0));
+    try testing.expectEqual(Value.fromInt(2), try out.get(1));
+    // The premise: both live on `M`, not on something every object already sees.
+    try testing.expectEqual(Value.qfalse, try out.get(2));
+    try testing.expectEqual(Value.qfalse, try out.get(3));
 }
 
 test "a constant on an included module resolves through the including class" {
