@@ -477,6 +477,7 @@ pub const Runtime = struct {
 
         var super_meta: Value = self.cClass;
         if (obj.get().isClass() or obj.get().isModule()) {
+            if (obj.get().isModule()) super_meta = self.cModule;
             const s = obj.get().cast(RClass).super;
             if (s.isClass()) super_meta = try self.singletonClassOf(s);
         } else {
@@ -2495,21 +2496,40 @@ test "the last include wins when two modules define the same method" {
     try class_mod.expectAncestry(&.{ "C", "B", "A", "Object", "Kernel", "BasicObject" }, try out.get(1));
 }
 
-test "a module's metaclass chain reaches Class, not Module" {
+test "a module's metaclass chain reaches Module, not Class" {
     const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const scope = rt.heap.scope();
-    defer scope.release();
+    const out = (try vm.evalString(mem,
+        \\ module M
+        \\   def self.foo; 1; end
+        \\ end
+        \\ class K; end
+        \\ begin
+        \\   M.new
+        \\ rescue => e
+        \\   klass = e.class
+        \\   msg = e.message
+        \\ end
+        \\ [M.foo, M.respond_to?(:allocate), K.respond_to?(:allocate), klass, msg, M]
+    )).cast(RArray);
 
-    // Pre-existing and pinned here because `super` is what exposes it: `def self.foo`
-    // in a module resumes above `metaclass(M)`, and Ruby puts `Module` there where
-    // `singletonClassOf` puts `Class`. Both raise NoMethodError today, so the
-    // divergence is not yet observable from Ruby.
-    const m = scope.holdRef(try rt.defineModule("M"));
-    const meta = try rt.singletonClassOf(m.get());
-    try testing.expectEqual(rt.cClass, meta.cast(RClass).super);
+    // The premise: `M` has a metaclass at all, so there is a chain to ask about.
+    try testing.expectEqual(Value.fromInt(1), try out.get(0));
+
+    // `Class`'s own instance methods hang off a *class*'s metaclass. A module is not
+    // a class, so putting `Class` above its metaclass would hand it `new`.
+    try testing.expectEqual(Value.qfalse, try out.get(1));
+    try testing.expectEqual(Value.qtrue, try out.get(2));
+    try testing.expectEqual(vm.rt.eNoMethodError, try out.get(3));
+    try testing.expectEqualStrings(
+        "undefined method 'new' for module M",
+        (try out.get(4)).cast(RString).slice(),
+    );
+
+    // No Ruby spelling for the link: neither `singleton_class` nor `superclass` exists.
+    try testing.expectEqual(vm.rt.cModule, vm.rt.classOf(try out.get(5)).cast(RClass).super);
 }
 
 test "a zsuper entry on a module delegates through the receiver's chain" {
@@ -2595,28 +2615,43 @@ test "Module#include rejects an argument that is not a module" {
 
 test "Kernel owns hash, class and block_given?, and Object finds them through it" {
     const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    // Not on `Object` itself — the whole point of the move — but reachable from any
-    // object, because `Object` includes `Kernel`.
-    for ([_][]const u8{ "hash", "class", "block_given?" }) |name| {
-        const id = try rt.intern(name);
-        const kernel_mt = rt.mKernel.cast(RClass).method_table;
-        try testing.expect(kernel_mt.cast(hash.SymbolIdHash).get(&rt.symbols, id) != null);
-        const obj_mt = rt.cObject.cast(RClass).method_table;
-        if (obj_mt.isHeapObject()) {
-            try testing.expect(obj_mt.cast(hash.SymbolIdHash).get(&rt.symbols, id) == null);
-        }
-        try testing.expect(rt.findMethod(rt.cObject, id) != null);
-    }
+    // `Probe` is included into `Object` itself, which puts it *below* `Object`'s own
+    // method table and *above* `Kernel`'s iclass. So it wins exactly for the names
+    // `Object` does not define — which is how "owned by `Kernel`, not `Object`" gets
+    // said without `instance_method` or `instance_methods`.
+    const out = (try vm.evalString(mem,
+        \\ o = Object.new
+        \\ def f; block_given?; end
+        \\ found = [o.class, o.hash.is_a?(Integer), f, f { 1 }, Object.ancestors]
+        \\
+        \\ module Probe
+        \\   def hash; 42; end
+        \\   def class; 43; end
+        \\   def block_given?; 44; end
+        \\ end
+        \\ class Object
+        \\   include Probe
+        \\ end
+        \\
+        \\ p = Object.new
+        \\ [found[0], found[1], found[2], found[3], found[4],
+        \\  p.hash, p.class, p.send(:block_given?)]
+    )).cast(RArray);
 
-    const scope = rt.heap.scope();
-    defer scope.release();
-    const obj = scope.holdRef(try rt.dispatch(try rt.intern("allocate"), rt.cObject, &.{}));
-    try testing.expectEqual(rt.cObject, try rt.dispatch(try rt.intern("class"), obj.get(), &.{}));
-    try testing.expectEqual(
-        object.hashToFixnum(object.identityHash(obj.get())),
-        try rt.dispatch(try rt.intern("hash"), obj.get(), &.{}),
-    );
+    // Reachable from any object, which is the half that has to keep working.
+    try testing.expectEqual(vm.rt.cObject, try out.get(0));
+    try testing.expectEqual(Value.qtrue, try out.get(1));
+    try testing.expectEqual(Value.qfalse, try out.get(2));
+    try testing.expectEqual(Value.qtrue, try out.get(3));
+    // Through `Kernel`, not off `Object` directly.
+    try class_mod.expectAncestry(&.{ "Object", "Kernel", "BasicObject" }, try out.get(4));
+
+    // And not on `Object` itself — the whole point of the move. Any of these coming
+    // back as the real answer would mean `Object` shadows the module below it.
+    try testing.expectEqual(Value.fromInt(42), try out.get(5));
+    try testing.expectEqual(Value.fromInt(43), try out.get(6));
+    try testing.expectEqual(Value.fromInt(44), try out.get(7));
 }
