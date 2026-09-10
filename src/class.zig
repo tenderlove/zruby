@@ -197,6 +197,28 @@ pub const RClass = struct {
         return self.cast(RClass).classpath;
     }
 
+    /// `Module#ancestors`: the receiver, then everything method lookup walks above
+    /// it, with each iclass reported as the module it stands for.
+    fn modAncestors(rt: *Runtime, recv: Value) Error!Value {
+        const scope = rt.heap.scope();
+        defer scope.release();
+        const cls = scope.holdRef(recv);
+
+        var n: usize = 0;
+        var c = recv;
+        while (c.isHeapObject()) : (c = c.cast(RClass).super) n += 1;
+
+        // Sized to the walk so the fill is allocation-free: iclasses and singletons on
+        // the chain are named by nothing else, and a growing push would move them
+        // out from under the cursor.
+        const out = scope.hold(RArray, try RArray.init(&rt.heap, n, rt.cArray));
+        c = cls.get();
+        while (c.isHeapObject()) : (c = c.cast(RClass).super) {
+            out.ptr().pushPresized(&rt.heap, c.resolveIClass());
+        }
+        return out.get();
+    }
+
     fn setVisibility(rt: *Runtime, recv: Value, args: []const Value, visi: RMethod.Visibility) Error!Value {
         if (args.len == 0) {
             // The class body's cref is the caller's frame cref.
@@ -241,6 +263,7 @@ pub const RClass = struct {
         try rt.defineMethod(rt.cModule, "include", modInclude);
         try rt.defineMethod(rt.cModule, "===", modEqq);
         try rt.defineMethod(rt.cModule, "name", modName);
+        try rt.defineMethod(rt.cModule, "ancestors", modAncestors);
         try rt.defineMethod(rt.cModule, "to_s", modName);
         try rt.defineMethod(rt.cModule, "private", modPrivate);
         try rt.defineMethod(rt.cModule, "public", modPublic);
@@ -356,6 +379,7 @@ pub fn constTableForEachRef(v: Value, ctx: anytype, comptime visit: fn (@TypeOf(
 }
 
 const testing = std.testing;
+const VM = @import("backends/vm/interpreter.zig").VM;
 
 test "class constants: sorted insert and binary-search lookup" {
     var gc = Gc.init(testing.allocator);
@@ -405,4 +429,59 @@ test "class constants: sorted insert and binary-search lookup" {
     // A still-undefined name is a miss, now that there is a table to miss in.
     const unknown = try symbols.intern(testing.allocator, "Z");
     try testing.expectEqual(null, rclass.constGet(unknown));
+}
+
+fn expectAncestry(expected: []const []const u8, got: Value) !void {
+    const arr = got.cast(RArray);
+    try testing.expectEqual(expected.len, arr.len());
+    for (expected, 0..) |want, i| {
+        try testing.expectEqualStrings(want, (try arr.get(@intCast(i))).cast(RClass).class2name());
+    }
+}
+
+test "Module#ancestors lists the lookup chain in order" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    const out = (try vm.evalString(mem,
+        \\ module M; end
+        \\ module N; end
+        \\ class C
+        \\   include M
+        \\ end
+        \\ class D < C
+        \\   include N
+        \\ end
+        \\ [D.ancestors, C.ancestors, Object.ancestors, M.ancestors, Class.ancestors]
+    )).cast(RArray);
+
+    // A module lands directly above the class that included it, and below anything
+    // that class inherits — the order method lookup actually takes.
+    try expectAncestry(&.{ "D", "N", "C", "M", "Object", "Kernel", "BasicObject" }, try out.get(0));
+    try expectAncestry(&.{ "C", "M", "Object", "Kernel", "BasicObject" }, try out.get(1));
+    try expectAncestry(&.{ "Object", "Kernel", "BasicObject" }, try out.get(2));
+    // A module that includes nothing is its own whole chain.
+    try expectAncestry(&.{"M"}, try out.get(3));
+    try expectAncestry(&.{ "Class", "Module", "Object", "Kernel", "BasicObject" }, try out.get(4));
+}
+
+test "Module#ancestors reports an included module, not the iclass standing for it" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
+
+    // The entry has to be `M` itself: an iclass is an internal node with no name and
+    // no identity a program can match against.
+    const out = (try vm.evalString(mem,
+        \\ module M; end
+        \\ class C
+        \\   include M
+        \\ end
+        \\ [C.ancestors[1].equal?(M), C.ancestors[0].equal?(C), C.ancestors[2].equal?(Object)]
+    )).cast(RArray);
+
+    try testing.expectEqual(Value.qtrue, try out.get(0));
+    try testing.expectEqual(Value.qtrue, try out.get(1));
+    try testing.expectEqual(Value.qtrue, try out.get(2));
 }
