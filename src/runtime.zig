@@ -106,7 +106,6 @@ pub const Runtime = struct {
     gc: Gc,
     heap: Heap,
     booting: bool = true,
-    class_count: usize = 0,
     symbols: SymbolTable = .{},
     /// Ivar layouts. Per-`Runtime` because its edges are keyed by `SymbolId`,
     /// which `symbols` above interns per-`Runtime`. Set in `init`, not defaulted:
