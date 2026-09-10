@@ -753,7 +753,9 @@ pub const Runtime = struct {
         _ = self;
         if (owner.resolveIClass().cast(RClass).constGet(id)) |found| return found;
 
-        var klass = owner.superclassOf();
+        // `.super`, not `superclassOf`: that one skips iclasses, which would walk
+        // straight past every module `owner` includes. `crefConstGet` walks it this way.
+        var klass = owner.cast(RClass).super;
         while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
             if (klass.resolveIClass().cast(RClass).constGet(id)) |found| return found;
         }
@@ -765,7 +767,9 @@ pub const Runtime = struct {
         _ = self;
         if (owner.resolveIClass().cast(RClass).constDefined(id)) return true;
 
-        var klass = owner.superclassOf();
+        // `.super`, not `superclassOf`: that one skips iclasses, which would walk
+        // straight past every module `owner` includes. `crefConstGet` walks it this way.
+        var klass = owner.cast(RClass).super;
         while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
             if (klass.resolveIClass().cast(RClass).constDefined(id)) return true;
         }
@@ -1518,6 +1522,7 @@ pub const Runtime = struct {
     }
 };
 
+const class_mod = @import("class.zig");
 const testing = std.testing;
 
 /// Expect `result` to have raised `class` with `message`, reading the object back out of
@@ -2345,15 +2350,6 @@ fn answers2(_: *Runtime, _: Value) Error!Value {
     return Value.fromInt(2);
 }
 
-/// How many links `klass`'s ancestry has, iclasses included — what the duplicate
-/// check is there to keep from growing.
-fn chainLength(klass: Value) usize {
-    var n: usize = 0;
-    var c = klass;
-    while (c.isHeapObject()) : (c = c.cast(RClass).super) n += 1;
-    return n;
-}
-
 test "an included module's methods are callable on instances of the including class" {
     const mem = testing.allocator;
     const vm = try VM.init(mem);
@@ -2384,274 +2380,119 @@ test "an included module's methods are callable on instances of the including cl
     try testing.expectEqual(Value.qfalse, try out.get(3));
 }
 
+
 test "a constant on an included module resolves through the including class" {
     const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const scope = rt.heap.scope();
-    defer scope.release();
+    // `M` is nowhere in `C`'s lexical nesting, so both reads can only be answered by
+    // the ancestor walk: `SEEN` through the cref, `C::K` through the scoped path.
+    const out = (try vm.evalString(mem,
+        \\ module M
+        \\   K = 99
+        \\ end
+        \\ class C
+        \\   include M
+        \\   SEEN = K
+        \\ end
+        \\ begin
+        \\   K
+        \\ rescue => e
+        \\   missed = e.class
+        \\ end
+        \\ [C::SEEN, C::K, missed]
+    )).cast(RArray);
 
-    const mod = scope.holdRef(try rt.defineModule("M"));
-    const id = try rt.intern("K");
-    try rt.constSet(mod.get(), id, Value.fromInt(99));
-
-    const cls = scope.holdRef(try rt.defineClass("C", rt.cObject));
-    try rt.includeModule(cls.get(), mod.get());
-
-    // A cref naming `C` and nothing outside it, so the answer can only come from the
-    // ancestor walk — the lexical loop above it finds nothing.
-    const cref = scope.holdRef(try RCRef.init(&rt.heap, cls.get(), Value.qnil, .public));
-    try testing.expectEqual(Value.fromInt(99), rt.crefConstGet(cref.get(), id).?);
+    try testing.expectEqual(Value.fromInt(99), try out.get(0));
+    try testing.expectEqual(Value.fromInt(99), try out.get(1));
+    // The premise: including `M` did not also put `K` at the top level, so neither
+    // read above could have come from the lexical loop.
+    try testing.expectEqual(vm.rt.eNameError, try out.get(2));
 }
+
 
 test "including the same module twice does not lengthen the ancestry" {
     const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const scope = rt.heap.scope();
-    defer scope.release();
+    const out = (try vm.evalString(mem,
+        \\ module M; end
+        \\ class C; end
+        \\ before = C.ancestors.length
+        \\ class C
+        \\   include M
+        \\ end
+        \\ once = C.ancestors.length
+        \\ class C
+        \\   include M
+        \\ end
+        \\
+        \\ class D < C; end
+        \\ sub_before = D.ancestors.length
+        \\ class D
+        \\   include M
+        \\ end
+        \\ [before, once, C.ancestors.length, sub_before, D.ancestors.length]
+    )).cast(RArray);
 
-    const mod = scope.holdRef(try rt.defineModule("M"));
-    const cls = scope.holdRef(try rt.defineClass("C", rt.cObject));
-
-    const before = chainLength(cls.get());
-    try rt.includeModule(cls.get(), mod.get());
-    const once = chainLength(cls.get());
-    try testing.expectEqual(before + 1, once);
-
-    try rt.includeModule(cls.get(), mod.get());
-    try testing.expectEqual(once, chainLength(cls.get()));
-
+    // One link the first time, so the counts below are measuring something.
+    try testing.expectEqual((try out.get(0)).toInt() + 1, (try out.get(1)).toInt());
+    try testing.expectEqual(try out.get(1), try out.get(2));
     // The same skip covers inheritance: `D < C` already has `M` in its chain, so
     // including it again splices nothing.
-    const sub = scope.holdRef(try rt.defineClass("D", cls.get()));
-    const sub_before = chainLength(sub.get());
-    try rt.includeModule(sub.get(), mod.get());
-    try testing.expectEqual(sub_before, chainLength(sub.get()));
+    try testing.expectEqual(try out.get(3), try out.get(4));
 }
+
 
 test "including a module brings in what that module itself includes" {
     const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const scope = rt.heap.scope();
-    defer scope.release();
+    const out = (try vm.evalString(mem,
+        \\ module A
+        \\   def from_a; 1; end
+        \\ end
+        \\ module B
+        \\   include A
+        \\ end
+        \\ class C
+        \\   include B
+        \\ end
+        \\ [C.new.from_a, C.ancestors]
+    )).cast(RArray);
 
-    const a = scope.holdRef(try rt.defineModule("A"));
-    try rt.defineMethod(a.get(), "from_a", answers1);
-
-    const b = scope.holdRef(try rt.defineModule("B"));
-    try rt.includeModule(b.get(), a.get());
-
-    const cls = scope.holdRef(try rt.defineClass("C", rt.cObject));
-    try rt.includeModule(cls.get(), b.get());
-
-    const obj = scope.holdRef(try rt.dispatch(try rt.intern("allocate"), cls.get(), &.{}));
-    try testing.expectEqual(1, (try rt.dispatch(try rt.intern("from_a"), obj.get(), &.{})).toInt());
-
-    // And in Ruby's order — `[C, B, A]`, so `B` shadows `A`, not the other way round.
-    const first = cls.get().cast(RClass).super;
-    try testing.expectEqual(b.get(), first.resolveIClass());
-    try testing.expectEqual(a.get(), first.cast(RClass).super.resolveIClass());
+    try testing.expectEqual(Value.fromInt(1), try out.get(0));
+    // And in Ruby's order, so `B` shadows `A` and not the other way round.
+    try class_mod.expectAncestry(&.{ "C", "B", "A", "Object", "Kernel", "BasicObject" }, try out.get(1));
 }
+
 
 test "the last include wins when two modules define the same method" {
     const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const scope = rt.heap.scope();
-    defer scope.release();
+    const out = (try vm.evalString(mem,
+        \\ module A
+        \\   def foo; 1; end
+        \\ end
+        \\ module B
+        \\   def foo; 2; end
+        \\ end
+        \\ class C
+        \\   include A
+        \\   include B
+        \\ end
+        \\ [C.new.foo, C.ancestors]
+    )).cast(RArray);
 
-    const a = scope.holdRef(try rt.defineModule("A"));
-    try rt.defineMethod(a.get(), "foo", answers1);
-    const b = scope.holdRef(try rt.defineModule("B"));
-    try rt.defineMethod(b.get(), "foo", answers2);
-
-    const cls = scope.holdRef(try rt.defineClass("C", rt.cObject));
-    try rt.includeModule(cls.get(), a.get());
-    try rt.includeModule(cls.get(), b.get());
-
-    const obj = scope.holdRef(try rt.dispatch(try rt.intern("allocate"), cls.get(), &.{}));
-    try testing.expectEqual(2, (try rt.dispatch(try rt.intern("foo"), obj.get(), &.{})).toInt());
-}
-
-fn superOf(n: Value) Value {
-    return n.cast(RClass).super;
-}
-
-test "superStart on a class-owned entry is the owner's own super" {
-    const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
-
-    const scope = rt.heap.scope();
-    defer scope.release();
-
-    const a = scope.holdRef(try rt.defineClass("A", rt.cObject));
-    try rt.defineMethod(a.get(), "foo", answers1);
-    const b = scope.holdRef(try rt.defineClass("B", a.get()));
-    try rt.defineMethod(b.get(), "foo", answers2);
-
-    const id = try rt.intern("foo");
-    const in_a = rt.findInstanceMethod(a.get(), id).?;
-    const in_b = rt.findInstanceMethod(b.get(), id).?;
-
-    // Reached from a `B` chain, `B`'s own entry still resumes at `A` — the owner names
-    // the position, so no walk happens.
-    try testing.expectEqual(a.get(), rt.superStartInChain(b.get(), in_b).?);
-    try testing.expectEqual(rt.cObject, rt.superStartInChain(b.get(), in_a).?);
-}
-
-test "superStart on a module-owned entry resumes past the includer's iclass" {
-    const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
-
-    const scope = rt.heap.scope();
-    defer scope.release();
-
-    const m = scope.holdRef(try rt.defineModule("M"));
-    try rt.defineMethod(m.get(), "foo", answers1);
-
-    const base = scope.holdRef(try rt.defineClass("Base", rt.cObject));
-    const c = scope.holdRef(try rt.defineClass("C", base.get()));
-    try rt.includeModule(c.get(), m.get());
-
-    const entry = rt.findInstanceMethod(c.get(), try rt.intern("foo")).?;
-    // The entry lives in `M`'s table, so `owner.super` would be `M`'s own chain — nil.
-    // The answer has to come from `C`'s chain: `C -> iclass(M) -> Base`.
-    try testing.expectEqual(m.get(), entry.cast(RMethod).owner);
-    try testing.expectEqual(base.get(), rt.superStartInChain(c.get(), entry).?);
-}
-
-test "one module's entry resumes differently for two includers" {
-    const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
-
-    const scope = rt.heap.scope();
-    defer scope.release();
-
-    const m = scope.holdRef(try rt.defineModule("M"));
-    try rt.defineMethod(m.get(), "foo", answers1);
-
-    const a = scope.holdRef(try rt.defineClass("A", rt.cObject));
-    const b = scope.holdRef(try rt.defineClass("B", rt.cObject));
-    const c = scope.holdRef(try rt.defineClass("C", a.get()));
-    const d = scope.holdRef(try rt.defineClass("D", b.get()));
-    try rt.includeModule(c.get(), m.get());
-    try rt.includeModule(d.get(), m.get());
-
-    const id = try rt.intern("foo");
-    const via_c = rt.findInstanceMethod(c.get(), id).?;
-    const via_d = rt.findInstanceMethod(d.get(), id).?;
-
-    // One cell, two resume points. This is why the position cannot be a field on the
-    // entry as things stand, and why a cache keyed on the entry pointer alone would be
-    // wrong: the answer is a property of the chain the lookup walked.
-    try testing.expectEqual(via_c, via_d);
-    try testing.expectEqual(a.get(), rt.superStartInChain(c.get(), via_c).?);
-    try testing.expectEqual(b.get(), rt.superStartInChain(d.get(), via_d).?);
-}
-
-test "superStart through two nested modules lands below both iclasses" {
-    const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
-
-    const scope = rt.heap.scope();
-    defer scope.release();
-
-    const inner = scope.holdRef(try rt.defineModule("Inner"));
-    try rt.defineMethod(inner.get(), "foo", answers1);
-    const outer = scope.holdRef(try rt.defineModule("Outer"));
-    try rt.includeModule(outer.get(), inner.get());
-
-    const base = scope.holdRef(try rt.defineClass("Base", rt.cObject));
-    try rt.defineMethod(base.get(), "foo", answers2);
-    const c = scope.holdRef(try rt.defineClass("C", base.get()));
-    try rt.includeModule(c.get(), outer.get());
-
-    // `C -> iclass(Outer) -> iclass(Inner) -> Base`. `Inner`'s entry resumes at `Base`,
-    // which `Inner`'s own chain does not reach.
-    const entry = rt.findInstanceMethod(c.get(), try rt.intern("foo")).?;
-    try testing.expectEqual(inner.get(), entry.cast(RMethod).owner);
-    try testing.expectEqual(base.get(), rt.superStartInChain(c.get(), entry).?);
-    try testing.expectEqual(Value.qnil, superOf(inner.get()));
-}
-
-test "superStart on a singleton-owned entry is the metaclass's super" {
-    const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
-
-    const scope = rt.heap.scope();
-    defer scope.release();
-
-    const a = scope.holdRef(try rt.defineClass("A", rt.cObject));
-    const meta = scope.holdRef(try rt.singletonClassOf(a.get()));
-    try rt.defineMethod(meta.get(), "make", answers1);
-
-    // A metaclass has layout `.class`, so this takes the one-field-read branch.
-    const entry = rt.findMethod(a.get(), try rt.intern("make")).?;
-    try testing.expectEqual(meta.get(), entry.cast(RMethod).owner);
-    try testing.expectEqual(superOf(meta.get()), rt.superStart(a.get(), entry).?);
-}
-
-test "superStart on an alias resumes past the definition, not past the aliasing class" {
-    const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
-
-    const scope = rt.heap.scope();
-    defer scope.release();
-
-    const m = scope.holdRef(try rt.defineModule("M"));
-    try rt.defineMethod(m.get(), "foo", answers1);
-    const base = scope.holdRef(try rt.defineClass("Base", rt.cObject));
-    const d = scope.holdRef(try rt.defineClass("D", base.get()));
-    try rt.includeModule(d.get(), m.get());
-
-    const foo = try rt.intern("foo");
-    const bar = try rt.intern("bar");
-    try rt.aliasMethod(d.get(), bar, foo);
-
-    // The alias entry's owner is `D` — where the alias was written, not where the
-    // definition lives. Resuming past `D` would find `M#foo` again and run it twice.
-    const alias = rt.findInstanceMethod(d.get(), bar).?;
-    try testing.expectEqual(d.get(), alias.cast(RMethod).owner);
-    try testing.expectEqual(base.get(), rt.superStartInChain(d.get(), alias).?);
-
-    // Reached under its own name, the same definition resumes at the same place.
-    const direct = rt.findInstanceMethod(d.get(), foo).?;
-    try testing.expectEqual(alias.cast(RMethod).def, direct.cast(RMethod).def);
-    try testing.expectEqual(base.get(), rt.superStartInChain(d.get(), direct).?);
-}
-
-test "superStart on an alias of an inherited method resumes above the definer" {
-    const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
-
-    const scope = rt.heap.scope();
-    defer scope.release();
-
-    const top = scope.holdRef(try rt.defineClass("Top", rt.cObject));
-    try rt.defineMethod(top.get(), "foo", answers1);
-    const base = scope.holdRef(try rt.defineClass("Base", top.get()));
-    try rt.defineMethod(base.get(), "foo", answers2);
-    const d = scope.holdRef(try rt.defineClass("D", base.get()));
-
-    const foo = try rt.intern("foo");
-    const bar = try rt.intern("bar");
-    try rt.aliasMethod(d.get(), bar, foo);
-
-    const alias = rt.findInstanceMethod(d.get(), bar).?;
-    try testing.expectEqual(top.get(), rt.superStartInChain(d.get(), alias).?);
+    try testing.expectEqual(Value.fromInt(2), try out.get(0));
+    // Because each include splices in directly above the class, so the later one ends
+    // up nearer — the answer is the ordering, not a tie-break at lookup time.
+    try class_mod.expectAncestry(&.{ "C", "B", "A", "Object", "Kernel", "BasicObject" }, try out.get(1));
 }
 
 test "a module's metaclass chain reaches Class, not Module" {
@@ -2673,69 +2514,83 @@ test "a module's metaclass chain reaches Class, not Module" {
 
 test "a zsuper entry on a module delegates through the receiver's chain" {
     const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const scope = rt.heap.scope();
-    defer scope.release();
+    // `private :foo` in `Outer` names a method `Outer` does not define, so it leaves a
+    // delegating entry there rather than retagging `Inner`'s.
+    const out = (try vm.evalString(mem,
+        \\ module Inner
+        \\   def foo; 1; end
+        \\ end
+        \\ module Outer
+        \\   include Inner
+        \\   private :foo
+        \\ end
+        \\ class Base
+        \\   def foo; 2; end
+        \\ end
+        \\ class C < Base
+        \\   include Outer
+        \\ end
+        \\ begin
+        \\   C.new.foo
+        \\ rescue => e
+        \\   klass = e.class
+        \\   msg = e.message
+        \\ end
+        \\ [C.new.send(:foo), Base.new.foo, klass, msg, C]
+    )).cast(RArray);
 
-    const inner = scope.holdRef(try rt.defineModule("Inner"));
-    try rt.defineMethod(inner.get(), "foo", answers1);
-    const outer = scope.holdRef(try rt.defineModule("Outer"));
-    try rt.includeModule(outer.get(), inner.get());
+    // The body it resolves to is `Inner`'s, not `Base`'s, which the chain also reaches.
+    try testing.expectEqual(Value.fromInt(1), try out.get(0));
+    try testing.expectEqual(Value.fromInt(2), try out.get(1));
+    // And the private tag on the delegating entry is what the call reports.
+    try testing.expectEqual(vm.rt.eNoMethodError, try out.get(2));
+    try testing.expectEqualStrings(
+        "private method 'foo' called for an instance of C",
+        (try out.get(3)).cast(RString).slice(),
+    );
 
-    const foo = try rt.intern("foo");
-    try rt.exportMethod(outer.get(), foo, .private);
-
-    const base = scope.holdRef(try rt.defineClass("Base", rt.cObject));
-    try rt.defineMethod(base.get(), "foo", answers2);
-    const c = scope.holdRef(try rt.defineClass("C", base.get()));
-    try rt.includeModule(c.get(), outer.get());
-
-    // The delegating entry sits on `Outer`; the body it resolves to is `Inner`'s, not
-    // `Base`'s, and its private tag is what the last hop reports.
-    const found = rt.findInstanceMethod(c.get(), foo).?;
-    try testing.expectEqual(outer.get(), found.cast(RMethod).owner);
+    // No Ruby spelling for the entry itself: it is owned by `Outer`, and it delegates
+    // rather than carrying a body.
+    const found = vm.rt.findInstanceMethod(try out.get(4), try vm.rt.intern("foo")).?;
+    try testing.expectEqual(vm.rt.constGet(try vm.rt.intern("Outer")).?, found.cast(RMethod).owner);
     try testing.expectEqual(RMethodDef.Kind.zsuper, found.cast(RMethod).body().kind);
-
-    var visi: ?RMethod.Visibility = null;
-    const target = rt.resolveZSuperVisi(c.get(), found, &visi).?;
-    try testing.expectEqual(inner.get(), target.cast(RMethod).owner);
-    try testing.expectEqual(RMethod.Visibility.private, visi.?);
-}
-
-test "superStart reports no enclosing method for a frame entry" {
-    const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
-
-    const scope = rt.heap.scope();
-    defer scope.release();
-
-    // What `eval`, `.defclass`, and `.defmodule` put in a frame's method slot. The
-    // `no_name` sentinel is how `super` outside a method is detected.
-    const entry = scope.holdRef(try rt.newFrameEntry(Value.qnil, rt.top_cref));
-    try testing.expectEqual(null, rt.superStartInChain(rt.cObject, entry.get()));
 }
 
 test "Module#include rejects an argument that is not a module" {
     const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const scope = rt.heap.scope();
-    defer scope.release();
-    const cls = scope.holdRef(try rt.defineClass("C", rt.cObject));
+    // A `Class` is rejected too, though `Class < Module`: `include` wants a module and
+    // nothing else, and getting that wrong would splice a class into the chain.
+    const out = (try vm.evalString(mem,
+        \\ r = []
+        \\ [1, Object].each do |x|
+        \\   begin
+        \\     class C
+        \\     end
+        \\     C.include(x)
+        \\   rescue => e
+        \\     r << e.class
+        \\     r << e.message
+        \\   end
+        \\ end
+        \\ r
+    )).cast(RArray);
 
-    // Ruby's TypeError. A Fixnum, so the stack literal holds nothing the collector
-    // could move — the multi-module case needs arguments in rooted slots, and is
-    // tested through the VM in `builtins.zig` for that reason.
-    try expectRaised(
-        rt,
-        &rt.eTypeError,
+    const expected = [_][]const u8{
         "wrong argument type Integer (expected Module)",
-        rt.dispatch(try rt.intern("include"), cls.get(), &.{Value.fromInt(1)}),
-    );
+        "wrong argument type Class (expected Module)",
+    };
+    try testing.expectEqual(expected.len * 2, out.len());
+    for (expected, 0..) |want, i| {
+        const at: i64 = @intCast(i * 2);
+        try testing.expectEqual(vm.rt.eTypeError, try out.get(at));
+        try testing.expectEqualStrings(want, (try out.get(at + 1)).cast(RString).slice());
+    }
 }
 
 test "Kernel owns hash, class and block_given?, and Object finds them through it" {

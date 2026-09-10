@@ -431,7 +431,7 @@ test "class constants: sorted insert and binary-search lookup" {
     try testing.expectEqual(null, rclass.constGet(unknown));
 }
 
-fn expectAncestry(expected: []const []const u8, got: Value) !void {
+pub fn expectAncestry(expected: []const []const u8, got: Value) !void {
     const arr = got.cast(RArray);
     try testing.expectEqual(expected.len, arr.len());
     for (expected, 0..) |want, i| {
