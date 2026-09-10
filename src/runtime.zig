@@ -1528,6 +1528,7 @@ const testing = std.testing;
 /// may have collected, so a `Value` argument would be the pre-collection address of a
 /// class the compaction has since moved.
 pub fn expectRaised(rt: *Runtime, class: *const Value, message: []const u8, result: anytype) !void {
+    try testing.expect(class.isHeapObject());
     try testing.expectError(error.RubyException, result);
     try testing.expectEqual(class.*, rt.classOf(rt.errinfo));
     try testing.expectEqualStrings(message, rt.errinfo.cast(RException).message.cast(RString).slice());
@@ -1798,19 +1799,24 @@ test "a frozen receiver raises FrozenError on an ivar store, and keeps the ivars
         \\ o = Object.new
         \\ o.instance_variable_set(:@a, 1)
         \\ o.freeze
+        \\ c = []
         \\ m = []
-        \\ begin; o.instance_variable_set(:@b, 2); rescue => e; m << e.message; end
-        \\ begin; o.instance_variable_set(:@a, 3); rescue => e; m << e.message; end
-        \\ [m.length, m[0], m[1],
+        \\ begin; o.instance_variable_set(:@b, 2); rescue => e; c << e.class; m << e.message; end
+        \\ begin; o.instance_variable_set(:@a, 3); rescue => e; c << e.class; m << e.message; end
+        \\ [c.length, c[0], m[0], c[1], m[1],
         \\  o.instance_variable_get(:@a), o.instance_variable_get(:@b), o.frozen?]
     )).cast(RArray);
 
+    // The class by identity, not by name: `expectRaised` checks it that way, and the
+    // ported test would otherwise pass for any exception carrying the right message.
     try testing.expectEqual(Value.fromInt(2), try out.get(0));
-    try testing.expectEqualStrings("can't modify frozen Object", (try out.get(1)).cast(RString).slice());
+    try testing.expectEqual(vm.rt.eFrozenError, try out.get(1));
     try testing.expectEqualStrings("can't modify frozen Object", (try out.get(2)).cast(RString).slice());
-    try testing.expectEqual(Value.fromInt(1), try out.get(3));
-    try testing.expectEqual(Value.qnil, try out.get(4));
-    try testing.expectEqual(Value.qtrue, try out.get(5));
+    try testing.expectEqual(vm.rt.eFrozenError, try out.get(3));
+    try testing.expectEqualStrings("can't modify frozen Object", (try out.get(4)).cast(RString).slice());
+    try testing.expectEqual(Value.fromInt(1), try out.get(5));
+    try testing.expectEqual(Value.qnil, try out.get(6));
+    try testing.expectEqual(Value.qtrue, try out.get(7));
 }
 
 test "FrozenError names the receiver where that costs no dispatch" {
@@ -1828,15 +1834,16 @@ test "FrozenError names the receiver where that costs no dispatch" {
         \\ Sealed.freeze
         \\ module Locked; end
         \\ Locked.freeze
-        \\ m = []
-        \\ [Sealed, Locked, nil, true, false, 1].each do |r|
+        \\ r = []
+        \\ [Sealed, Locked, nil, true, false, 1].each do |x|
         \\   begin
-        \\     r.instance_variable_set(:@a, 1)
+        \\     x.instance_variable_set(:@a, 1)
         \\   rescue => e
-        \\     m << e.message
+        \\     r << e.class
+        \\     r << e.message
         \\   end
         \\ end
-        \\ m
+        \\ r
     )).cast(RArray);
 
     const expected = [_][]const u8{
@@ -1847,41 +1854,59 @@ test "FrozenError names the receiver where that costs no dispatch" {
         "can't modify frozen FalseClass: false",
         "can't modify frozen Integer",
     };
-    try testing.expectEqual(expected.len, out.len());
+    try testing.expectEqual(expected.len * 2, out.len());
     for (expected, 0..) |want, i| {
-        try testing.expectEqualStrings(want, (try out.get(@intCast(i))).cast(RString).slice());
+        const at: i64 = @intCast(i * 2);
+        try testing.expectEqual(vm.rt.eFrozenError, try out.get(at));
+        try testing.expectEqualStrings(want, (try out.get(at + 1)).cast(RString).slice());
     }
 }
 
 test "a frozen class refuses a constant assignment" {
     const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const k = try rt.intern("K");
+    // The raise, and the constant genuinely not landing: a check that fired after
+    // the store would still pass on the message alone.
+    const out = (try vm.evalString(mem,
+        \\ class Shut; end
+        \\ Shut.freeze
+        \\ c = nil
+        \\ m = nil
+        \\ begin; Shut::K = 1; rescue => e; c = e.class; m = e.message; end
+        \\ after = nil
+        \\ begin; Shut::K; rescue => e; after = e.class; end
+        \\ [c, m, after]
+    )).cast(RArray);
 
-    // Held, not copied: the raise allocates its message and exception, and both calls
-    // below allocate a constant table.
-    const scope = rt.heap.scope();
-    defer scope.release();
-    const cls = scope.holdRef(try rt.defineClass("Shut", rt.cObject));
-    cls.get().freeze();
-
-    // `constAssign` is the Ruby-visible path and is where the check lives; `constSet`
-    // stays open because bootstrap builds the class graph through it.
-    try expectRaised(rt, &rt.eFrozenError, "can't modify frozen Class: Shut", rt.constAssign(cls.get(), k, Value.fromInt(1)));
-    try rt.constSet(cls.get(), k, Value.fromInt(1));
+    try testing.expectEqual(vm.rt.eFrozenError, try out.get(0));
+    try testing.expectEqualStrings("can't modify frozen Class: Shut", (try out.get(1)).cast(RString).slice());
+    try testing.expectEqual(vm.rt.eNameError, try out.get(2));
 }
 
 test "FrozenError is a RuntimeError, so a bare rescue catches it" {
     const mem = testing.allocator;
-    const rt = try bootedRuntime(mem);
-    defer rt.deinit();
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    // The reason the parent matters: `rescue => e` binds `StandardError`, and code
-    // that means to catch a frozen-object write writes `rescue RuntimeError` or less.
-    try testing.expectEqual(rt.eRuntimeError, rt.eFrozenError.cast(RClass).super);
-    try testing.expectEqual(rt.eStandardError, rt.eRuntimeError.cast(RClass).super);
+    // The ancestry stated as the behavior that depends on it: code meaning to catch
+    // a frozen-object write writes `rescue RuntimeError` or less. An arm that failed
+    // to match would let the exception out and fail the eval outright.
+    const out = (try vm.evalString(mem,
+        \\ o = Object.new
+        \\ o.freeze
+        \\ r = []
+        \\ begin; o.instance_variable_set(:@a, 1); rescue RuntimeError => e; r << e.class.name; end
+        \\ begin; o.instance_variable_set(:@a, 1); rescue StandardError => e; r << e.class.name; end
+        \\ begin; o.instance_variable_set(:@a, 1); rescue => e; r << e.class.name; end
+        \\ r
+    )).cast(RArray);
+
+    try testing.expectEqual(3, out.len());
+    for (0..3) |i| {
+        try testing.expectEqualStrings("FrozenError", (try out.get(@intCast(i))).cast(RString).slice());
+    }
 }
 
 test "an ivar keeps its value alive across a collection, and the cell is repointed" {
