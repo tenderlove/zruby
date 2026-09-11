@@ -2797,15 +2797,19 @@ fn constAt(iseq: *RISeq, k: u16) !Value {
     return pool[k];
 }
 
-/// The pool entry as `ldrimm`'s operand, so a decoded dump prints what the pre-encode
-/// one printed. A string literal's bytes are borrowed out of its `RString` and stay
-/// valid only until the next allocation — fine for `dumpISeq`, which formats and
-/// discards.
 fn immediateAt(iseq: *RISeq, k: u16) !lir.Immediate {
     const val = try constAt(iseq, k);
-    if (val.isString()) return .{ .str = .{ .bytes = val.cast(RString).slice(), .enc = val.encodingIndex() } };
-    if (encoding.REncoding.indexOf(val)) |e| return .{ .encoding = e };
-    return .{ .imm = val };
+    if (!val.isHeapObject()) return .{ .imm = val };
+    return switch (val.header().bits.layout) {
+        .string => .{ .str = .{ .bytes = val.cast(RString).slice(), .enc = val.encodingIndex() } },
+        .regexp => blk: {
+            const re = val.cast(RRegexp);
+            break :blk .{ .regexp = .{ .bytes = re.src.cast(RString).slice(), .enc = re.src.encodingIndex(), .options = re.options() } };
+        },
+        // Encodings are the only `RData` a pool ever holds.
+        .data => .{ .encoding = encoding.REncoding.indexOf(val).? },
+        else => |l| std.debug.panic("immediateAt: no reconstruction for pooled {s}", .{@tagName(l)}),
+    };
 }
 
 fn symbolAt(rt: *Runtime, iseq: *RISeq, i: u16) ![]const u8 {

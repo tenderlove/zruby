@@ -275,6 +275,11 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             try w.print(" = sconst \"{s}\"", .{i.val});
             if (i.enc != .utf_8) try w.print(" ({s})", .{encoding.name(i.enc)});
         },
+        .loadregexp => |i| {
+            try printOpnd(insn, w);
+            try w.print(" = reconst \"{s}\"", .{i.val});
+            if (i.enc != .utf_8) try w.print(" ({s})", .{encoding.name(i.enc)});
+        },
         .dup => |i| {
             try printOpnd(insn, w);
             try w.print(" = dup {s} ", .{@tagName(i.layout)});

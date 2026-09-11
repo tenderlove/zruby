@@ -1539,6 +1539,12 @@ pub fn expectRaised(rt: *Runtime, class: *const Value, message: []const u8, resu
     try testing.expectEqualStrings(message, rt.errinfo.cast(RException).message.cast(RString).slice());
 }
 
+pub fn expectRaised2(rt: *Runtime, class: Value, result: anytype) !void {
+    try testing.expect(class.isHeapObject());
+    try testing.expectError(error.RubyException, result);
+    try testing.expectEqual(class, rt.classOf(rt.errinfo));
+}
+
 /// A bootstrapped runtime with no execution context: the collector registered as the
 /// runtime's own root source — so its permanent roots (the class graph and the
 /// constants) are the whole precise root set — and `bootstrap` run. This is what

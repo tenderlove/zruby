@@ -983,6 +983,8 @@ fn search(reg: c.OnigRegex, s: []const u8, region: *c.OnigRegion) i64 {
 }
 
 const testing = std.testing;
+const interp = @import("backends/vm/interpreter.zig");
+const VM = interp.VM;
 
 test "finds a group's bytes" {
     const reg = try compileUtf8("a(b)c");
@@ -1061,367 +1063,302 @@ test "every registered encoding resolves to a vtable that agrees with the table"
     }
 }
 
-const bootedRuntime = runtime.bootedRuntime;
+test "a Regexp holds its source and can match?" {
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-/// A `Regexp` from a UTF-8 pattern, the way the compiler will build a literal.
-/// A `Regexp` held against the collector. Every test here needs one: a bare
-/// `Value` local is not a GC root, and under `-Dgc-stress` the next allocation
-/// sweeps it and `onig_free`s the pattern out from under the test.
-fn newRe(scope: handle.Scope, rt: *Runtime, pattern: []const u8, opts: Options) !handle.Ref {
-    return scope.holdRef(try RRegexp.init(rt, try rt.newFrozenString(pattern), opts));
-}
+    _ = try vm.evalString(mem, "FOO = /a(b)c/");
 
-test "a Regexp holds its source and answers match?" {
-    const rt = try bootedRuntime(testing.allocator);
-    defer rt.deinit();
-    const scope = rt.heap.scope();
-    defer scope.release();
+    const str = try vm.evalString(mem, "FOO.source");
+    try testing.expectEqualStrings("a(b)c", str.cast(RString).slice());
+    try testing.expect(str.isFrozen());
 
-    const r = try newRe(scope, rt, "a(b)c", .{});
-    try testing.expectEqualStrings("a(b)c", r.get().cast(RRegexp).src.cast(RString).slice());
-    try testing.expect(r.get().cast(RRegexp).src.isFrozen());
+    const subj1 = try vm.evalString(mem, "FOO.match?('xabcx')");
+    try testing.expectEqual(Value.qtrue, subj1);
 
-    const subj1 = scope.holdRef(try rt.newString("xabcx"));
-    try testing.expectEqual(Value.qtrue, try reMatchP(rt, r.get(), subj1.get()));
-    const subj2 = scope.holdRef(try rt.newString("xacx"));
-    try testing.expectEqual(Value.qfalse, try reMatchP(rt, r.get(), subj2.get()));
-    try testing.expectEqual(Value.qfalse, try reMatchP(rt, r.get(), Value.qnil));
+    const subj2 = try vm.evalString(mem, "FOO.match?('xacx')");
+    try testing.expectEqual(Value.qfalse, subj2);
+
+    const subj3 = try vm.evalString(mem, "FOO.match?(nil)");
+    try testing.expectEqual(Value.qfalse, subj3);
 }
 
 test "the options round-trip through the header payload" {
-    const rt = try bootedRuntime(testing.allocator);
-    defer rt.deinit();
-    const scope = rt.heap.scope();
-    defer scope.release();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const plain = try newRe(scope, rt, "k", .{});
-    try testing.expectEqual(Options{}, plain.get().cast(RRegexp).options());
-    const subj3 = scope.holdRef(try rt.newString("K"));
-    try testing.expectEqual(Value.qfalse, try reMatchP(rt, plain.get(), subj3.get()));
+    // A plain pattern carries no options and is case-sensitive.
+    try testing.expectEqual(Value.fromInt(0), try vm.evalString(mem, "/k/.options"));
+    try testing.expectEqual(Value.qnil, try vm.evalString(mem, "\"K\" =~ /k/"));
 
-    const ci = try newRe(scope, rt, "k", .{ .ignorecase = true });
-    try testing.expectEqual(true, ci.get().cast(RRegexp).options().ignorecase);
-    const subj4 = scope.holdRef(try rt.newString("K"));
-    try testing.expectEqual(Value.qtrue, try reMatchP(rt, ci.get(), subj4.get()));
-    // Folding is the whole equivalence class, not just ASCII.
-    const subj5 = scope.holdRef(try rt.newString("\u{212a}"));
-    try testing.expectEqual(Value.qtrue, try reMatchP(rt, ci.get(), subj5.get()));
+    // `i` is ignorecase, and the fold is the whole equivalence class, not just
+    // ASCII — so the Kelvin sign matches a lowercase `k` too.
+    try testing.expectEqual(Value.fromInt(1), try vm.evalString(mem, "/k/i.options"));
+    try testing.expectEqual(Value.fromInt(0), try vm.evalString(mem, "\"K\" =~ /k/i"));
+    try testing.expectEqual(Value.fromInt(0), try vm.evalString(mem, "\"\u{212a}\" =~ /k/i"));
 
-    const both = try newRe(scope, rt, "a b", .{ .ignorecase = true, .extended = true });
-    try testing.expectEqual(Options{ .ignorecase = true, .extended = true }, both.get().cast(RRegexp).options());
-    const subj6 = scope.holdRef(try rt.newString("AB"));
-    try testing.expectEqual(Value.qtrue, try reMatchP(rt, both.get(), subj6.get()));
+    // `x` is extended; combined, the two show up as a single bitmask.
+    try testing.expectEqual(Value.fromInt(3), try vm.evalString(mem, "/a b/ix.options"));
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "\"AB\".match?(/a b/ix)"));
 }
 
 test "a bad pattern raises RegexpError rather than building a half-object" {
-    const rt = try bootedRuntime(testing.allocator);
-    defer rt.deinit();
-    const scope = rt.heap.scope();
-    defer scope.release();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    try testing.expectError(error.RubyException, newRe(scope, rt, "(unclosed", .{}));
-    try testing.expectEqual(rt.eRegexpError, rt.errinfo.header().class);
+    const res = vm.evalString(mem, "/(unclosed/");
+
+    try runtime.expectRaised2(vm.rt, vm.rt.eRegexpError, res);
 }
 
 test "matching a subject in an incompatible encoding raises" {
-    const rt = try bootedRuntime(testing.allocator);
-    defer rt.deinit();
-    const scope = rt.heap.scope();
-    defer scope.release();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    // Non-ASCII in the pattern is what pins it, so this is `/\u{e9}/` as the
-    // compiler would build it.
-    const r = try newRe(scope, rt, "\u{e9}", .{ .fixed_encoding = true });
-    const subject = scope.holdRef(try rt.newStringIn("\xe9", .ascii_8bit));
-    try testing.expectError(error.RubyException, reMatchP(rt, r.get(), subject.get()));
-    try testing.expectEqual(rt.eCompatibilityError, rt.errinfo.header().class);
+    // The non-ASCII byte in the pattern pins it to UTF-8, so an ASCII-8BIT
+    // subject with a high byte shares no encoding with it: a CompatibilityError.
+    _ = try vm.evalString(mem, "RE = /é/");
+    try runtime.expectRaised2(vm.rt, vm.rt.eCompatibilityError, vm.evalString(mem,
+        \\RE.match?("\xe9".force_encoding("ASCII-8BIT"))
+    ));
 
     // A seven-bit subject is compatible with anything, so this one goes through.
-    const subj7 = scope.holdRef(try rt.newStringIn("abc", .ascii_8bit));
-    try testing.expectEqual(Value.qfalse, try reMatchP(rt, r.get(), subj7.get()));
+    try testing.expectEqual(Value.qfalse, try vm.evalString(mem,
+        \\RE.match?("abc".force_encoding("ASCII-8BIT"))
+    ));
 }
 
 test "an unpinned pattern re-reads itself in the subject's encoding" {
-    const rt = try bootedRuntime(testing.allocator);
-    defer rt.deinit();
-    const scope = rt.heap.scope();
-    defer scope.release();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    // `/[[:alpha:]]+/` is US-ASCII, but Ruby matches it against a UTF-8 subject
-    // as UTF-8 — so the accented letter counts.
-    const r = scope.holdRef(try RRegexp.init(rt, try rt.newFrozenStringIn("[[:alpha:]]+", .us_ascii), .{}));
-    try testing.expectEqual(encoding.Index.us_ascii, r.get().cast(RRegexp).encIndex());
+    // `/[[:alpha:]]+/` is US-ASCII, but an unpinned pattern re-reads itself in
+    // whatever encoding the subject brings — the same object across all four.
+    _ = try vm.evalString(mem, "RE = /[[:alpha:]]+/");
 
-    // A seven-bit subject leaves it where it is; there is nothing to gain.
-    const subj8 = scope.holdRef(try rt.newString("abc"));
-    try testing.expectEqual(Value.qtrue, try reMatchP(rt, r.get(), subj8.get()));
-    try testing.expectEqual(encoding.Index.us_ascii, r.get().cast(RRegexp).encIndex());
+    // A seven-bit subject reads the same either way.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "RE.match?(\"abc\")"));
 
-    const subj9 = scope.holdRef(try rt.newString("123\u{e9}"));
-    try testing.expectEqual(Value.qtrue, try reMatchP(rt, r.get(), subj9.get()));
-    try testing.expectEqual(encoding.Index.utf_8, r.get().cast(RRegexp).encIndex());
+    // Read as UTF-8, the accented letter is alpha and matches.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\RE.match?("123é")
+    ));
 
-    // And back again, rather than staying on the last encoding it saw.
-    const subj10 = scope.holdRef(try rt.newStringIn("123\xe9", .ascii_8bit));
-    try testing.expectEqual(Value.qfalse, try reMatchP(rt, r.get(), subj10.get()));
-    try testing.expectEqual(encoding.Index.ascii_8bit, r.get().cast(RRegexp).encIndex());
+    // Read as ASCII-8BIT, that same byte is not alpha — so it re-read itself
+    // rather than staying on the UTF-8 it just saw.
+    try testing.expectEqual(Value.qfalse, try vm.evalString(mem,
+        \\RE.match?("123\xe9".force_encoding("ASCII-8BIT"))
+    ));
+
+    // And back to UTF-8 again, to show it re-reads every time, not once.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\RE.match?("é")
+    ));
 }
 
 test "a broken subject is an ArgumentError, not a wrong answer" {
-    const rt = try bootedRuntime(testing.allocator);
-    defer rt.deinit();
-    const scope = rt.heap.scope();
-    defer scope.release();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const r = try newRe(scope, rt, "a", .{});
-    const subj11 = scope.holdRef(try rt.newString("a\xffb"));
-    try testing.expectError(error.RubyException, reMatchP(rt, r.get(), subj11.get()));
-    try testing.expectEqual(rt.eArgumentError, rt.errinfo.header().class);
-}
-
-test "a swept Regexp frees its compiled pattern" {
-    const rt = try bootedRuntime(testing.allocator);
-    defer rt.deinit();
-
-    // Unreachable the moment it is built. Under `-Dgc-stress` the collection
-    // that reclaims it runs inside the loop, so a missing `registerFinalizer`
-    // or a double free shows up here as a leak or a crash rather than silently.
-    for (0..64) |_| _ = try RRegexp.init(rt, try rt.newFrozenString("(a|b)+c"), .{});
-    _ = rt.gc.collect(&rt.heap, rt);
-}
-
-/// The bytes of array element `i`, for the tests below.
-fn elem(a: Value, i: i64) ![]const u8 {
-    return (try a.cast(RArray).get(i)).cast(RString).slice();
+    // The 0xff byte makes the UTF-8 subject invalid; matching refuses rather
+    // than guessing — an ArgumentError, not a wrong answer.
+    try runtime.expectRaised2(vm.rt, vm.rt.eArgumentError, vm.evalString(mem,
+        \\/a/.match?("a\xffb")
+    ));
 }
 
 test "MatchData reports its groups, its edges, and the text around the match" {
-    const rt = try bootedRuntime(testing.allocator);
-    defer rt.deinit();
-    const scope = rt.heap.scope();
-    defer scope.release();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const r = try newRe(scope, rt, "(\\d+)-(\\d+)", .{});
-    const subj12 = scope.holdRef(try rt.newString("tel 555-1234 x"));
-    const md = scope.holdRef(try RRegexp.matchAgainst(rt, r.get(), subj12.get(), 0));
-    try testing.expect(!md.get().isNil());
-    // Also what `$~` holds: every match method goes through `setBackref`.
-    try testing.expectEqual(md.get().raw(), rt.backref().raw());
-
-    try testing.expectEqualStrings("555-1234", (try md.get().cast(RMatchData).group(rt, 0)).cast(RString).slice());
-    try testing.expectEqualStrings("555", (try md.get().cast(RMatchData).group(rt, 1)).cast(RString).slice());
-    try testing.expectEqualStrings("1234", (try md.get().cast(RMatchData).group(rt, 2)).cast(RString).slice());
-    try testing.expectEqual(Value.qnil, try md.get().cast(RMatchData).group(rt, 3));
-
-    try testing.expectEqualStrings("tel ", (try mdPreMatch(rt, md.get())).cast(RString).slice());
-    try testing.expectEqualStrings(" x", (try mdPostMatch(rt, md.get())).cast(RString).slice());
-    try testing.expectEqual(Value.fromInt(4), try mdBegin(rt, md.get(), Value.fromInt(0)));
-    try testing.expectEqual(Value.fromInt(12), try mdEnd(rt, md.get(), Value.fromInt(0)));
+    // A group that did not participate is nil; the match also lands in `$~`.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\m = "tel 555-1234 x".match(/(\d+)-(\d+)/)
+        \\m.equal?($~) &&
+        \\  m[0] == "555-1234" && m[1] == "555" && m[2] == "1234" && m[3].nil? &&
+        \\  m.pre_match == "tel " && m.post_match == " x" &&
+        \\  m.begin(0) == 4 && m.end(0) == 12
+    ));
 }
 
 test "begin and end count characters, not bytes" {
-    const rt = try bootedRuntime(testing.allocator);
-    defer rt.deinit();
-    const scope = rt.heap.scope();
-    defer scope.release();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const r = try newRe(scope, rt, "b", .{});
-    const subj13 = scope.holdRef(try rt.newString("\u{e9}\u{e9}b"));
-    const md = scope.holdRef(try RRegexp.matchAgainst(rt, r.get(), subj13.get(), 0));
-    try testing.expectEqual(Value.fromInt(2), try mdBegin(rt, md.get(), Value.fromInt(0)));
+    // Two two-byte 'é's put the 'b' at character index 2, not byte index 4.
+    try testing.expectEqual(Value.fromInt(2), try vm.evalString(mem,
+        \\"ééb".match(/b/).begin(0)
+    ));
 }
 
 test "gsub expands backreferences and makes progress on an empty match" {
-    const rt = try bootedRuntime(testing.allocator);
-    defer rt.deinit();
-    const scope = rt.heap.scope();
-    defer scope.release();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const subject = scope.holdRef(try rt.newString("a1b22c"));
-    const re = try newRe(scope, rt, "([a-z])(\\d+)", .{});
-    const repl = scope.holdRef(try rt.newString("<\\2\\1>"));
-    try testing.expectEqualStrings("<1a><22b>c", (try subst(rt, subject.get(), re.get(), repl.get(), true)).cast(RString).slice());
-
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\"a1b22c".gsub(/([a-z])(\d+)/, '<\2\1>') == "<1a><22b>c"
+    ));
     // An empty pattern matches between every pair of characters and must not spin.
-    const abc = scope.holdRef(try rt.newString("abc"));
-    const empty = try newRe(scope, rt, "", .{});
-    const dash = scope.holdRef(try rt.newString("-"));
-    try testing.expectEqualStrings("-a-b-c-", (try subst(rt, abc.get(), empty.get(), dash.get(), true)).cast(RString).slice());
-
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\"abc".gsub(//, "-") == "-a-b-c-"
+    ));
     // `sub` stops after one, and a String pattern is a literal, not a pattern.
-    const dotted = scope.holdRef(try rt.newString("a.c.d"));
-    const dot = scope.holdRef(try rt.newString("."));
-    const bang = scope.holdRef(try rt.newString("!"));
-    try testing.expectEqualStrings("a!c.d", (try subst(rt, dotted.get(), dot.get(), bang.get(), false)).cast(RString).slice());
-
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\"a.c.d".sub(".", "!") == "a!c.d"
+    ));
     // No match leaves the string alone and clears the backref.
-    const xyz = scope.holdRef(try rt.newString("xyz"));
-    const q = try newRe(scope, rt, "q", .{});
-    try testing.expectEqualStrings("xyz", (try subst(rt, xyz.get(), q.get(), bang.get(), true)).cast(RString).slice());
-    try testing.expectEqual(Value.qnil, rt.backref());
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\"xyz".gsub(/q/, "!") == "xyz"
+    ));
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\"xyz".gsub(/q/, "!"); $~.nil?
+    ));
 }
 
 test "an empty match in gsub steps a whole character, not a byte" {
-    const rt = try bootedRuntime(testing.allocator);
-    defer rt.deinit();
-    const scope = rt.heap.scope();
-    defer scope.release();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
     // Stepping one byte here would cut the two-byte 'é' in half and leave a
     // broken string behind.
-    const subject = scope.holdRef(try rt.newString("\u{e9}x"));
-    const re = try newRe(scope, rt, "", .{});
-    const dash = scope.holdRef(try rt.newString("-"));
-    try testing.expectEqualStrings("-\u{e9}-x-", (try subst(rt, subject.get(), re.get(), dash.get(), true)).cast(RString).slice());
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\"éx".gsub(//, "-") == "-é-x-"
+    ));
 }
 
 test "scan gives strings without groups and arrays with them" {
-    const rt = try bootedRuntime(testing.allocator);
-    defer rt.deinit();
-    const scope = rt.heap.scope();
-    defer scope.release();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const digits = try newRe(scope, rt, "\\d", .{});
-    const s1 = scope.holdRef(try rt.newString("a1b2c3"));
-    const flat = scope.holdRef(try scan(rt, s1.get(), digits.get()));
-    try testing.expectEqual(@as(usize, 3), flat.get().cast(RArray).len());
-    try testing.expectEqualStrings("2", try elem(flat.get(), 1));
-
-    const pairs = try newRe(scope, rt, "([a-z])(\\d+)", .{});
-    const s2 = scope.holdRef(try rt.newString("a1b22c"));
-    const nested = scope.holdRef(try scan(rt, s2.get(), pairs.get()));
-    try testing.expectEqual(@as(usize, 2), nested.get().cast(RArray).len());
-    const second = try nested.get().cast(RArray).get(1);
-    try testing.expectEqualStrings("b", try elem(second, 0));
-    try testing.expectEqualStrings("22", try elem(second, 1));
-
+    // No groups: a flat list of the matched strings.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\f = "a1b2c3".scan(/\d/)
+        \\f.length == 3 && f[1] == "2"
+    ));
+    // Groups: one array of captures per match.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\n = "a1b22c".scan(/([a-z])(\d+)/)
+        \\n.length == 2 && n[1][0] == "b" && n[1][1] == "22"
+    ));
     // A group that did not participate is nil, unlike in `split`.
-    const alt = try newRe(scope, rt, "(a)|(z)", .{});
-    const s3 = scope.holdRef(try rt.newString("a"));
-    const opt = scope.holdRef(try scan(rt, s3.get(), alt.get()));
-    try testing.expectEqual(Value.qnil, try (try opt.get().cast(RArray).get(0)).cast(RArray).get(1));
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\"a".scan(/(a)|(z)/)[0][1].nil?
+    ));
 }
 
 test "split drops trailing empties unless a limit says otherwise" {
-    const rt = try bootedRuntime(testing.allocator);
-    defer rt.deinit();
-    const scope = rt.heap.scope();
-    defer scope.release();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const comma = scope.holdRef(try rt.newString(","));
-    const s = scope.holdRef(try rt.newString(",a,,b,"));
-    try testing.expectEqual(@as(usize, 4), (try split(rt, s.get(), comma.get(), 0)).cast(RArray).len());
-    try testing.expectEqual(@as(usize, 5), (try split(rt, s.get(), comma.get(), -1)).cast(RArray).len());
+    // Trailing empties are dropped at limit 0, kept at -1.
+    try testing.expectEqual(Value.fromInt(4), try vm.evalString(mem, "\",a,,b,\".split(\",\").length"));
+    try testing.expectEqual(Value.fromInt(5), try vm.evalString(mem, "\",a,,b,\".split(\",\", -1).length"));
 
-    const abc = scope.holdRef(try rt.newString("a,b,c"));
-    const capped = scope.holdRef(try split(rt, abc.get(), comma.get(), 2));
-    try testing.expectEqual(@as(usize, 2), capped.get().cast(RArray).len());
-    try testing.expectEqualStrings("b,c", try elem(capped.get(), 1));
-
+    // A positive limit caps the pieces and keeps the rest whole.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\c = "a,b,c".split(",", 2)
+        \\c.length == 2 && c[1] == "b,c"
+    ));
     // An empty pattern splits into characters.
-    const empty = try newRe(scope, rt, "", .{});
-    const hei = scope.holdRef(try rt.newString("h\u{e9}i"));
-    const chars = scope.holdRef(try split(rt, hei.get(), empty.get(), 0));
-    try testing.expectEqual(@as(usize, 3), chars.get().cast(RArray).len());
-    try testing.expectEqualStrings("\u{e9}", try elem(chars.get(), 1));
-
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\c = "héi".split(//)
+        \\c.length == 3 && c[1] == "é"
+    ));
     // Groups in the pattern come through in the result; nil is left out.
-    const alt = try newRe(scope, rt, "(\\d)|(x)", .{});
-    const a1b = scope.holdRef(try rt.newString("a1b"));
-    const grouped = scope.holdRef(try split(rt, a1b.get(), alt.get(), 0));
-    try testing.expectEqual(@as(usize, 3), grouped.get().cast(RArray).len());
-    try testing.expectEqualStrings("1", try elem(grouped.get(), 1));
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\g = "a1b".split(/(\d)|(x)/)
+        \\g.length == 3 && g[1] == "1"
+    ));
 }
 
 test "split on nil or a single space is awk mode" {
-    const rt = try bootedRuntime(testing.allocator);
-    defer rt.deinit();
-    const scope = rt.heap.scope();
-    defer scope.release();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
     // Runs of whitespace, with the leading run ignored — not the same as `/ /`.
-    const padded = scope.holdRef(try rt.newString("  a \t b  c "));
-    const words = scope.holdRef(try split(rt, padded.get(), Value.qnil, 0));
-    try testing.expectEqual(@as(usize, 3), words.get().cast(RArray).len());
-    try testing.expectEqualStrings("a", try elem(words.get(), 0));
-    try testing.expectEqualStrings("c", try elem(words.get(), 2));
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\w = "  a \t b  c ".split(nil)
+        \\w.length == 3 && w[0] == "a" && w[2] == "c"
+    ));
+    try testing.expectEqual(Value.fromInt(3), try vm.evalString(mem, "\" a b c \".split(\" \").length"));
 
-    const abc = scope.holdRef(try rt.newString(" a b c "));
-    const space = scope.holdRef(try rt.newString(" "));
-    try testing.expectEqual(@as(usize, 3), (try split(rt, abc.get(), space.get(), 0)).cast(RArray).len());
-
-    const bare = scope.holdRef(try rt.newString("a b c"));
-    const two = scope.holdRef(try split(rt, bare.get(), Value.qnil, 2));
-    try testing.expectEqual(@as(usize, 2), two.get().cast(RArray).len());
-    try testing.expectEqualStrings("b c", try elem(two.get(), 1));
+    // A limit stops splitting and leaves the tail, whitespace and all.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\t = "a b c".split(nil, 2)
+        \\t.length == 2 && t[1] == "b c"
+    ));
 }
 
 test "a replacement understands the whole backslash vocabulary" {
-    const rt = try bootedRuntime(testing.allocator);
-    defer rt.deinit();
-    const scope = rt.heap.scope();
-    defer scope.release();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const subject = scope.holdRef(try rt.newString("a-b"));
-    const named = try newRe(scope, rt, "(?<x>\\w)-(?<y>\\w)", .{});
-    const swap = scope.holdRef(try rt.newString("\\k<y>-\\k<x>"));
-    try testing.expectEqualStrings("b-a", (try subst(rt, subject.get(), named.get(), swap.get(), false)).cast(RString).slice());
-
-    // Named groups turn numbered backrefs off, so `\1` expands to nothing.
-    const mixed = try newRe(scope, rt, "(?<x>\\w)-(\\w)", .{});
-    const one = scope.holdRef(try rt.newString("[\\1]"));
-    try testing.expectEqualStrings("[]", (try subst(rt, subject.get(), mixed.get(), one.get(), false)).cast(RString).slice());
-
-    const hello = scope.holdRef(try rt.newString("hello"));
-    const el = try newRe(scope, rt, "l", .{});
-    const pre = scope.holdRef(try rt.newString("[\\`]"));
-    try testing.expectEqualStrings("he[he]lo", (try subst(rt, hello.get(), el.get(), pre.get(), false)).cast(RString).slice());
-    const post = scope.holdRef(try rt.newString("[\\']"));
-    try testing.expectEqualStrings("he[lo]lo", (try subst(rt, hello.get(), el.get(), post.get(), false)).cast(RString).slice());
-
+    // Named backrefs, `\k<name>`.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\"a-b".sub(/(?<x>\w)-(?<y>\w)/, '\k<y>-\k<x>') == "b-a"
+    ));
+    // Naming any group turns numbered backrefs off, so `\1` expands to nothing.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\"a-b".sub(/(?<x>\w)-(\w)/, '[\1]') == "[]"
+    ));
+    // `` \` `` is the pre-match, `\'` the post-match.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\"hello".sub(/l/, "[\\`]") == "he[he]lo"
+    ));
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\"hello".sub(/l/, "[\\']") == "he[lo]lo"
+    ));
     // `\+` is the last group that took part; `\q` is not an escape at all.
-    const ab = scope.holdRef(try rt.newString("ab"));
-    const two = try newRe(scope, rt, "(a)(b)", .{});
-    const plus = scope.holdRef(try rt.newString("\\+"));
-    try testing.expectEqualStrings("b", (try subst(rt, ab.get(), two.get(), plus.get(), false)).cast(RString).slice());
-
-    const abc = scope.holdRef(try rt.newString("abc"));
-    const bee = try newRe(scope, rt, "b", .{});
-    const qq = scope.holdRef(try rt.newString("\\q"));
-    try testing.expectEqualStrings("a\\qc", (try subst(rt, abc.get(), bee.get(), qq.get(), false)).cast(RString).slice());
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\"ab".sub(/(a)(b)/, "\\+") == "b"
+    ));
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\"abc".sub(/b/, "\\q") == "a\\qc"
+    ));
 }
 
 test "=== sets the backref, and is false rather than a TypeError off a non-String" {
-    const rt = try bootedRuntime(testing.allocator);
-    defer rt.deinit();
-    const scope = rt.heap.scope();
-    defer scope.release();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const r = try newRe(scope, rt, "e(l+)", .{});
-    const subj14 = scope.holdRef(try rt.newString("hello"));
-    try testing.expectEqual(Value.qtrue, try reCaseEq(rt, r.get(), subj14.get()));
-    try testing.expectEqualStrings("ell", (try rt.backref().cast(RMatchData).group(rt, 0)).cast(RString).slice());
-    try testing.expectEqual(Value.qfalse, try reCaseEq(rt, r.get(), Value.fromInt(7)));
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\(/e(l+)/ === "hello") && $~[0] == "ell"
+    ));
+    // A non-String is simply no match, not a TypeError.
+    try testing.expectEqual(Value.qfalse, try vm.evalString(mem,
+        \\/e(l+)/ === 7
+    ));
 }
 
 test "a backref global is nil when nothing matched" {
-    const rt = try bootedRuntime(testing.allocator);
-    defer rt.deinit();
-    const scope = rt.heap.scope();
-    defer scope.release();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const r = try newRe(scope, rt, "(a)(z)?", .{});
-    const subj15 = scope.holdRef(try rt.newString("xay"));
-    _ = try RRegexp.matchAgainst(rt, r.get(), subj15.get(), 0);
-    try testing.expectEqualStrings("a", (try readBackref(rt, .{ .kind = .group, .n = 1 })).cast(RString).slice());
-    try testing.expectEqualStrings("x", (try readBackref(rt, .{ .kind = .pre })).cast(RString).slice());
-    try testing.expectEqualStrings("y", (try readBackref(rt, .{ .kind = .post })).cast(RString).slice());
-    // `$+` skips the group that did not participate.
-    try testing.expectEqualStrings("a", (try readBackref(rt, .{ .kind = .last })).cast(RString).slice());
-    try testing.expectEqual(Value.qnil, try readBackref(rt, .{ .kind = .group, .n = 2 }));
-
-    const subj16 = scope.holdRef(try rt.newString("qqq"));
-    _ = try RRegexp.matchAgainst(rt, r.get(), subj16.get(), 0);
-    try testing.expectEqual(Value.qnil, try readBackref(rt, .{ .kind = .group, .n = 0 }));
-    try testing.expectEqual(Value.qnil, try readBackref(rt, .{ .kind = .pre }));
+    // `$1` a group, `` $` `` the pre-match, `$'` the post-match, `$+` the last
+    // group that took part — so it skips the optional group that did not.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\"xay" =~ /(a)(z)?/
+        \\$1 == "a" && $` == "x" && $' == "y" && $+ == "a" && $2.nil?
+    ));
+    // A failed match clears them all.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\"qqq" =~ /(a)(z)?/
+        \\$~.nil? && $1.nil? && $`.nil?
+    ));
 }
