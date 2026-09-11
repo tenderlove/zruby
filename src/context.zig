@@ -27,6 +27,10 @@ pub const Context = struct {
         return self.vm.rt.eCompatibilityError;
     }
 
+    pub fn eRegexpError(self: *Context) Value {
+        return self.vm.rt.eRegexpError;
+    }
+
     pub fn evalString(self: *Context, allocator: std.mem.Allocator, code: []const u8) !Value {
         return try self.vm.evalString(allocator, code);
     }
