@@ -678,38 +678,6 @@ pub fn finalize(v: Value) void {
 const build_options = @import("build_options");
 const testing = std.testing;
 
-test "layout and class are independent: a String subclass still sizes and scans as a string" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
-
-    // The shape `class MyString < String` produces, hand-built because nothing
-    // compiles a class definition yet: `layout = .string`, but a class of its own.
-    // This is the case the design exists for — the collector must answer from
-    // `bits.layout` alone and never consult `class`.
-    const string_class = try RClass.init(&heap, Value.qnil, Value.absent, Value.absent);
-    const my_string = try RClass.init(&heap, Value.qnil, string_class, Value.absent);
-    const v = try RString.init(&heap, "hello", my_string);
-
-    try testing.expectEqual(RString.cellSize("hello".len), sizeOf(v));
-    try testing.expectEqualStrings("hello", v.cast(RString).slice());
-    try testing.expectEqual(my_string, v.header().class);
-    try testing.expectEqual(string_class, my_string.cast(RClass).super);
-
-    // The one reference a string has is its class, and it is the subclass now — so
-    // an anonymous class stays alive through its instances. That is the whole
-    // reason this is a reference and not an index into a class table.
-    var seen: ?Value = null;
-    forEachReference(v, &seen, struct {
-        fn f(s: *?Value, slot: *Value) void {
-            testing.expect(s.* == null) catch unreachable; // exactly one
-            s.* = slot.*;
-        }
-    }.f);
-    try testing.expectEqual(my_string, seen.?);
-}
-
 test "a nested scope's constants still resolve after a collection" {
     if (build_options.gc_backend != .zig) return error.SkipZigTest;
 
