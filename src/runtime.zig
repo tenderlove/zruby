@@ -1545,21 +1545,6 @@ pub fn expectRaised2(rt: *Runtime, class: Value, result: anytype) !void {
     try testing.expectEqual(class, rt.classOf(rt.errinfo));
 }
 
-/// A bootstrapped runtime with no execution context: the collector registered as the
-/// runtime's own root source — so its permanent roots (the class graph and the
-/// constants) are the whole precise root set — and `bootstrap` run. This is what
-/// `VM.init` does minus the interpreter, which is exactly what these tests want: they
-/// exercise the object model, and "with nothing executing" is literally true here.
-/// A registered, bootstrapped runtime — the harness for any test that needs the class
-/// graph but not the compiler. `pub` so the files that own a core class (`hash.zig`,
-/// and whatever follows) can test their own `initialize` without going through the VM.
-pub fn bootedRuntime(mem: std.mem.Allocator) !*Runtime {
-    const rt = try Runtime.init(mem, Gc.init(mem));
-    rt.gc.register(rt);
-    try rt.bootstrap(testing.environ);
-    return rt;
-}
-
 test "an unset ivar reads as nil; a set one round-trips" {
     const mem = testing.allocator;
     const vm = try VM.init(mem);

@@ -222,40 +222,45 @@ fn appendChar(rt: *Runtime, out: *Out, v: Value) Error!void {
 // ---- tests ----
 
 const testing = std.testing;
+const VM = @import("backends/vm/interpreter.zig").VM;
 
-fn expectFmt(rt: *Runtime, expected: []const u8, fmt: []const u8, args: []const Value) !void {
-    const v = try format(rt, fmt, args);
+/// Evaluate `code` and assert it produced `expected` as a String.
+fn expectFmt(vm: *VM, mem: std.mem.Allocator, expected: []const u8, code: []const u8) !void {
+    const v = try vm.evalString(mem, code);
     try testing.expectEqualStrings(expected, v.cast(RString).slice());
 }
 
 test "sprintf: integer, hex, flags, width, precision" {
-    const rt = try runtime.bootedRuntime(testing.allocator);
-    defer rt.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    const n255 = Value.fromInt(255);
-    try expectFmt(rt, "ff", "%x", &.{n255});
-    try expectFmt(rt, "FF", "%X", &.{n255});
-    try expectFmt(rt, "0xff", "%#x", &.{n255});
-    try expectFmt(rt, "000000ff", "%08x", &.{n255});
-    try expectFmt(rt, "0b1010", "%#b", &.{Value.fromInt(10)});
-    try expectFmt(rt, "100", "%o", &.{Value.fromInt(64)});
+    try expectFmt(vm, mem, "ff", "sprintf('%x', 255)");
+    try expectFmt(vm, mem, "FF", "sprintf('%X', 255)");
+    try expectFmt(vm, mem, "0xff", "sprintf('%#x', 255)");
+    try expectFmt(vm, mem, "000000ff", "sprintf('%08x', 255)");
+    try expectFmt(vm, mem, "0b1010", "sprintf('%#b', 10)");
+    try expectFmt(vm, mem, "100", "sprintf('%o', 64)");
 
-    try expectFmt(rt, "   42", "%5d", &.{Value.fromInt(42)});
-    try expectFmt(rt, "42   |", "%-5d|", &.{Value.fromInt(42)});
-    try expectFmt(rt, "+42", "%+d", &.{Value.fromInt(42)});
-    try expectFmt(rt, " 42", "% d", &.{Value.fromInt(42)});
+    try expectFmt(vm, mem, "   42", "sprintf('%5d', 42)");
+    try expectFmt(vm, mem, "42   |", "sprintf('%-5d|', 42)");
+    try expectFmt(vm, mem, "+42", "sprintf('%+d', 42)");
+    try expectFmt(vm, mem, " 42", "sprintf('% d', 42)");
     // The `0` flag yields to a precision, which sets the minimum digit count.
-    try expectFmt(rt, "  007", "%05.3d", &.{Value.fromInt(7)});
-    try expectFmt(rt, "-7", "%d", &.{Value.fromInt(-7)});
+    try expectFmt(vm, mem, "  007", "sprintf('%05.3d', 7)");
+    try expectFmt(vm, mem, "-7", "sprintf('%d', -7)");
 }
 
 test "sprintf: strings, literals, and multiple arguments" {
-    const rt = try runtime.bootedRuntime(testing.allocator);
-    defer rt.deinit();
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    try expectFmt(rt, "hi!", "%s!", &.{try rt.newString("hi")});
-    try expectFmt(rt, "50%", "%d%%", &.{Value.fromInt(50)});
-    try expectFmt(rt, "hex=ff dec=255", "hex=%x dec=%d", &.{ Value.fromInt(255), Value.fromInt(255) });
+    try expectFmt(vm, mem, "hi!", "sprintf('%s!', 'hi')");
+    try expectFmt(vm, mem, "50%", "sprintf('%d%%', 50)");
+    try expectFmt(vm, mem, "hex=ff dec=255", "sprintf('hex=%x dec=%d', 255, 255)");
+    // `String#%` is the same machinery, reached the other way.
+    try expectFmt(vm, mem, "ff", "'%x' % 255");
     // A missing argument is an ArgumentError.
-    try testing.expectError(error.RubyException, format(rt, "%d %d", &.{Value.fromInt(1)}));
+    try runtime.expectRaised2(vm.rt, vm.rt.eArgumentError, vm.evalString(mem, "sprintf('%d %d', 1)"));
 }
