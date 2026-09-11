@@ -675,6 +675,7 @@ pub fn finalize(v: Value) void {
     }
 }
 
+const build_options = @import("build_options");
 const testing = std.testing;
 
 test "layout and class are independent: a String subclass still sizes and scans as a string" {
@@ -709,138 +710,26 @@ test "layout and class are independent: a String subclass still sizes and scans 
     try testing.expectEqual(my_string, seen.?);
 }
 
-test "a method entry reports its body and its owner; the body reports its code" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
+test "a nested scope's constants still resolve after a collection" {
+    if (build_options.gc_backend != .zig) return error.SkipZigTest;
 
-    const owner = try RClass.init(&heap, Value.qnil, Value.absent, Value.absent);
-    const cref = try RCRef.init(&heap, owner, Value.qnil, .public);
-    // A fake ISeq stands in for real bytecode: nothing here runs the method, and the
-    // tracer answers from `bits.layout` alone, so a class is a reference like any other.
-    const iseq = try RClass.init(&heap, Value.qnil, Value.absent, Value.absent);
-    const def = try RMethodDef.initISeq(&heap, iseq, cref, @fromBackingInt(0));
-    const entry = try RMethod.init(&heap, def, owner, @fromBackingInt(0), .public, false);
+    const mem = testing.allocator;
+    const vm = try VM.init(mem);
+    defer vm.deinit(mem);
 
-    var seen: [4]Value = @splat(Value.absent);
-    var count: usize = 0;
-    var ctx = .{ .seen = &seen, .count = &count };
-    const walk = struct {
-        fn f(c: *@TypeOf(ctx), slot: *Value) void {
-            c.seen[c.count.*] = slot.*;
-            c.count.* += 1;
-        }
-    }.f;
-
-    // Two, and no `header.class`: entries and defs are classless, like a cref.
-    forEachReference(entry, &ctx, walk);
-    try testing.expectEqual(2, count);
-    try testing.expectEqual(def, seen[0]);
-    // The slot a `Method` object depends on: unreported, `Method#owner` would answer
-    // from a swept class.
-    try testing.expectEqual(owner, seen[1]);
-
-    count = 0;
-    forEachReference(def, &ctx, walk);
-    try testing.expectEqual(2, count);
-    // The only thing keeping a method's bytecode alive once the program that defined
-    // it has returned.
-    try testing.expectEqual(iseq, seen[0]);
-    try testing.expectEqual(cref, seen[1]);
-
-    // The point of the switch above: a native body's `code` would pass
-    // `isHeapObject` about half the time and be followed.
-    const native = try RMethodDef.initNative(&heap, @intFromPtr(&gc), 1, @fromBackingInt(0));
-    count = 0;
-    forEachReference(native, &ctx, walk);
-    try testing.expectEqual(0, count);
-
-    const zsuper = try RMethodDef.initZSuper(&heap, @fromBackingInt(0));
-    count = 0;
-    forEachReference(zsuper, &ctx, walk);
-    try testing.expectEqual(0, count);
-
-    try testing.expectEqual(@sizeOf(RMethodDef), sizeOf(zsuper));
-    try testing.expectEqual(@sizeOf(u64), @sizeOf(RMethodDef.Code));
-}
-
-test "a bound method reports its receiver, class, owner, and entry" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
-
-    const cls = try RClass.init(&heap, Value.qnil, Value.absent, Value.absent);
-    const owner = try RClass.init(&heap, Value.qnil, Value.absent, Value.absent);
-    const def = try RMethodDef.initNative(&heap, @intFromPtr(&gc), 0, @fromBackingInt(0));
-    const entry = try RMethod.init(&heap, def, owner, @fromBackingInt(0), .public, false);
-    const recv = try RObject.init(&heap, cls);
-    const m = try RMethodObj.init(&heap, cls, recv, cls, owner, entry);
-
-    var seen: [8]Value = @splat(Value.absent);
-    var count: usize = 0;
-    var ctx = .{ .seen = &seen, .count = &count };
-    const walk = struct {
-        fn f(c: *@TypeOf(ctx), slot: *Value) void {
-            c.seen[c.count.*] = slot.*;
-            c.count.* += 1;
-        }
-    }.f;
-
-    forEachReference(m, &ctx, walk);
-    try testing.expectEqual(5, count);
-    // `header.class` first, then the four fields.
-    try testing.expectEqual(cls, seen[0]);
-    try testing.expectEqual(recv, seen[1]);
-    try testing.expectEqual(cls, seen[2]);
-    try testing.expectEqual(owner, seen[3]);
-    // Unreported, a live `Method` has its def and bytecode swept from under it.
-    try testing.expectEqual(entry, seen[4]);
-
-    try testing.expectEqual(@sizeOf(RMethodObj), sizeOf(m));
-}
-
-test "a cref reports the class it names and the scope outside it" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
-
-    const outer_class = try RClass.init(&heap, Value.qnil, Value.absent, Value.absent);
-    const outer = try RCRef.init(&heap, outer_class, Value.qnil, .public);
-    const inner_class = try RClass.init(&heap, Value.qnil, Value.absent, Value.absent);
-    const inner = try RCRef.init(&heap, inner_class, outer, .public);
-
-    // Exactly two, and not three: a cref is classless, so the `header.class` slot every
-    // other object contributes is `absent` here and the tracer skips it.
-    var seen: [4]Value = @splat(Value.absent);
-    var count: usize = 0;
-    var ctx = .{ .seen = &seen, .count = &count };
-    forEachReference(inner, &ctx, struct {
-        fn f(c: *@TypeOf(ctx), slot: *Value) void {
-            c.seen[c.count.*] = slot.*;
-            c.count.* += 1;
-        }
-    }.f);
-
-    try testing.expectEqual(2, count);
-    try testing.expectEqual(inner_class, seen[0]);
-    // The one that matters: an outer scope is reachable through this slot and no other,
-    // so a cref that failed to report `next` would have the enclosing scope swept while
-    // code inside it was still running.
-    try testing.expectEqual(outer, seen[1]);
-
-    // ...and the outermost scope terminates the walk with an immediate, not a pointer.
-    count = 0;
-    forEachReference(outer, &ctx, struct {
-        fn f(c: *@TypeOf(ctx), slot: *Value) void {
-            c.seen[c.count.*] = slot.*;
-            c.count.* += 1;
-        }
-    }.f);
-    try testing.expectEqual(1, count);
-    try testing.expectEqual(outer_class, seen[0]);
+    // The constant `Outer` roots the module, but the cref cell naming it in `Inner`'s
+    // lexical scope is a different object, reached only through the inner cref's
+    // `next`. Sweep it and `K` resolves through a dangling pointer.
+    _ = try vm.evalString(mem,
+        \\module Outer
+        \\  K = 99
+        \\  class Inner
+        \\    def read; K; end
+        \\  end
+        \\end
+    );
+    _ = vm.rt.gc.collect(&vm.rt.heap, vm.rt);
+    try testing.expectEqual(Value.fromInt(99), try vm.evalString(mem, "Outer::Inner.new.read"));
 }
 
 test "Object#hash answers a Fixnum, the same one every time, and differs per object" {

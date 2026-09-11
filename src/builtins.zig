@@ -280,13 +280,15 @@ test "Method#inspect names the receiver's class, and the body's owner when it di
     try testing.expectEqualStrings("#<Method: Array#length>", (try vm.evalString(mem, "[].method(:length).inspect")).cast(RString).slice());
 }
 
-test "a bound method keeps its receiver and its body alive across collections" {
+test "a bound method keeps its receiver, class, owner and body alive across collections" {
     if (@import("build_options").gc_backend != .zig) return error.SkipZigTest;
 
     const mem = testing.allocator;
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
 
+    // `B` for the lookup class and `A` for the owner, so the two are distinct objects
+    // and `to_s` has to have both right.
     _ = try vm.evalString(mem,
         \\class A
         \\  def initialize
@@ -296,12 +298,13 @@ test "a bound method keeps its receiver and its body alive across collections" {
         \\    @n + 1
         \\  end
         \\end
+        \\class B < A; end
     );
 
     const scope = vm.rt.heap.scope();
     defer scope.release();
     // Nothing else reaches this receiver, or the def its entry names.
-    const m = scope.holdRef(try vm.evalString(mem, "A.new.method(:bump)"));
+    const m = scope.holdRef(try vm.evalString(mem, "B.new.method(:bump)"));
 
     vm.rt.gc.gc_stress = true;
     vm.rt.gc.gc_compact = true;
@@ -312,6 +315,13 @@ test "a bound method keeps its receiver and its body alive across collections" {
 
     _ = try vm.evalString(mem, "x = 0\nwhile x < 20\n  x = x + 1\nend\n");
     try testing.expectEqual(42, (try vm.rt.dispatch(try vm.rt.intern("call"), m.get(), &.{})).toInt());
+
+    const str = try vm.rt.dispatch(try vm.rt.intern("to_s"), m.get(), &.{});
+    try testing.expectEqualStrings("#<Method: B(A)#bump>", str.cast(RString).slice());
+    try testing.expectEqual(
+        vm.rt.constGet(try vm.rt.intern("A")).?,
+        try vm.rt.dispatch(try vm.rt.intern("owner"), m.get(), &.{}),
+    );
 }
 
 test "Object#method raises for a name nothing defines, and Method has no allocator" {
