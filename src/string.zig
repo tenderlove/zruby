@@ -523,9 +523,11 @@ test "String#hash reads the bytes it is given" {
     for (bytes.cast(RArray).slice()) |v| try testing.expectEqual(Value.qtrue, v);
 }
 
+const Context = @import("context.zig").Context;
+
 test "String#+ derives the result encoding and range from its operands" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // 7-bit ASCII added to a binary string yields binary, not the UTF-8 the old
@@ -543,12 +545,13 @@ test "String#+ derives the result encoding and range from its operands" {
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "('abc' + 'abc').ascii_only?"));
 
     // Two non-ASCII strings in different encodings have no result to give.
-    try runtime.expectRaised(
-        vm.rt,
-        &vm.rt.eCompatibilityError,
-        "incompatible character encodings: UTF-8 and BINARY (ASCII-8BIT)",
-        vm.evalString(mem, "'caf\xc3\xa9' + '\xff'.dup.force_encoding('BINARY')"),
+    const ex = try vm.expectRaises(
+        mem,
+        vm.eCompatibilityError(),
+        "'caf\xc3\xa9' + '\xff'.dup.force_encoding('BINARY')"
     );
+    try testing.expectEqualStrings("incompatible character encodings: UTF-8 and BINARY (ASCII-8BIT)",
+        ex.getMessage().?.slice());
 }
 
 test "a substring inherits the encoding, and only the range it has earned" {

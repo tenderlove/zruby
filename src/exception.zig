@@ -7,6 +7,7 @@ const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const Error = runtime.Error;
 const RClass = @import("class.zig").RClass;
+const RString = @import("string.zig").RString;
 
 pub const RException = struct {
     header: ObjectHeader,
@@ -75,6 +76,14 @@ pub const RException = struct {
         const exc = recv.cast(RException);
         if (exc.message.isHeapObject()) return exc.message;
         return rt.classOf(recv).cast(RClass).classpath;
+    }
+
+    pub fn getMessage(self: *RException) ?*RString {
+        if (self.message == Value.qnil) {
+            return null;
+        } else {
+            return self.message.cast(RString);
+        }
     }
 
     /// `Kernel#raise`. Sets `errinfo` and reports `error.RubyException`; the

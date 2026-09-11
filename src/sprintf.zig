@@ -222,17 +222,17 @@ fn appendChar(rt: *Runtime, out: *Out, v: Value) Error!void {
 // ---- tests ----
 
 const testing = std.testing;
-const VM = @import("backends/vm/interpreter.zig").VM;
+const Context = @import("context.zig").Context;
 
 /// Evaluate `code` and assert it produced `expected` as a String.
-fn expectFmt(vm: *VM, mem: std.mem.Allocator, expected: []const u8, code: []const u8) !void {
+fn expectFmt(vm: *Context, mem: std.mem.Allocator, expected: []const u8, code: []const u8) !void {
     const v = try vm.evalString(mem, code);
     try testing.expectEqualStrings(expected, v.cast(RString).slice());
 }
 
 test "sprintf: integer, hex, flags, width, precision" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     try expectFmt(vm, mem, "ff", "sprintf('%x', 255)");
@@ -253,7 +253,7 @@ test "sprintf: integer, hex, flags, width, precision" {
 
 test "sprintf: strings, literals, and multiple arguments" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     try expectFmt(vm, mem, "hi!", "sprintf('%s!', 'hi')");
@@ -262,5 +262,5 @@ test "sprintf: strings, literals, and multiple arguments" {
     // `String#%` is the same machinery, reached the other way.
     try expectFmt(vm, mem, "ff", "'%x' % 255");
     // A missing argument is an ArgumentError.
-    try runtime.expectRaised2(vm.rt, vm.rt.eArgumentError, vm.evalString(mem, "sprintf('%d %d', 1)"));
+    _ = try vm.expectRaises(mem, vm.eArgumentError(), "sprintf('%d %d', 1)");
 }
