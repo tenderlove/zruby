@@ -259,7 +259,7 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
     defer vm.deinit(gpa);
 
     // In the order given, before the program can read `$LOAD_PATH` or require anything.
-    for (res.args.I) |spec| try load.pushIncludePath(vm.rt, spec);
+    for (res.args.I) |spec| try vm.rt.pushIncludePath(spec);
 
     // `-v` with a program, like `ruby -v file.rb`: print the banner first, then run
     // with `$VERBOSE` true (its boot default is false). Ordered before `eval` so the

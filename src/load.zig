@@ -139,52 +139,6 @@ pub fn builtinFileExpandPath(rt: *Runtime, args: []const Value) Error!Value {
     return try rt.newString(abs);
 }
 
-pub fn pushIncludePath(rt: *Runtime, spec: []const u8) !void {
-    var it = std.mem.splitScalar(u8, spec, ':');
-    while (it.next()) |entry| {
-        if (entry.len == 0) continue;
-
-        // Doubled, like `builtinFileExpandPath`'s: `resolve` needs room for cwd plus
-        // the entry before it collapses the result.
-        var buf: [std.fs.max_path_bytes * 2]u8 = undefined;
-        const dir = expandIncludePath(&buf, entry) orelse continue;
-
-        const scope = rt.heap.scope();
-        defer scope.release();
-        const load_path = scope.holdRef(rt.globalGet(try rt.intern("$LOAD_PATH")));
-        if (!load_path.get().isArray()) return;
-        // newString allocates and can move $LOAD_PATH, so materialize the string
-        // (rooted via the scope) before taking the array pointer for push.
-        const str = scope.holdRef(try rt.newString(dir));
-        try load_path.get().cast(RArray).push(&rt.heap, str.get());
-    }
-}
-
-fn expandIncludePath(out: []u8, entry: []const u8) ?[]const u8 {
-    if (std.mem.startsWith(u8, entry, "./")) {
-        if (entry.len > out.len) return null;
-        @memcpy(out[0..entry.len], entry);
-        return out[0..entry.len];
-    }
-
-    var homebuf: [std.fs.max_path_bytes]u8 = undefined;
-    var path: []const u8 = entry;
-    if (entry[0] == '~' and (entry.len == 1 or entry[1] == '/')) {
-        const home = std.mem.span(std.c.getenv("HOME") orelse return null);
-        const rest = entry[1..];
-        if (home.len + rest.len > homebuf.len) return null;
-        @memcpy(homebuf[0..home.len], home);
-        @memcpy(homebuf[home.len..][0..rest.len], rest);
-        path = homebuf[0 .. home.len + rest.len];
-    }
-
-    var cwdbuf: [std.fs.max_path_bytes]u8 = undefined;
-    _ = std.c.getcwd(&cwdbuf, cwdbuf.len) orelse return null;
-
-    var fba = std.heap.FixedBufferAllocator.init(out);
-    return std.fs.path.resolve(fba.allocator(), &.{ std.mem.sliceTo(&cwdbuf, 0), path }) catch null;
-}
-
 /// `Primitive.rb_find_feature(feature)` — canonical absolute path, or nil.
 ///
 /// A feature with a directory part resolves against the cwd; a bare one is looked up
@@ -279,7 +233,7 @@ fn readFile(rt: *Runtime, path_z: [*:0]const u8, path: []const u8) Error![]u8 {
 }
 
 const testing = std.testing;
-const VM = @import("backends/vm/interpreter.zig").VM;
+const Context = @import("context.zig").Context;
 
 // This is just for managing temporary files for test.
 const Fixture = struct {
@@ -328,7 +282,7 @@ test "load runs a file's body, and its definitions outlive the load" {
         \\
     );
 
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     const lib = try fx.pathLiteral(mem, "lib.rb");
@@ -362,7 +316,7 @@ test "the loading frame's locals survive the re-entry" {
         \\
     );
 
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     const busy = try fx.pathLiteral(mem, "busy.rb");
@@ -383,7 +337,7 @@ test "an exception from a loaded file unwinds to the loading frame" {
     defer fx.deinit(mem);
     try fx.write("boom.rb", "raise ArgumentError, \"boom\"\n");
 
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     const boom = try fx.pathLiteral(mem, "boom.rb");
@@ -401,7 +355,7 @@ test "an exception from a loaded file unwinds to the loading frame" {
 
 test "loading a missing file raises LoadError" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     const caught = try vm.evalString(mem,
@@ -422,7 +376,7 @@ test "require runs a feature once, then answers false" {
     defer fx.deinit(mem);
     try fx.write("dep.rb", "$dep_runs = ($dep_runs || 0) + 1\n");
 
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     const src = try fx.script(mem,
@@ -445,7 +399,7 @@ test "one file reached by two names loads once" {
     defer fx.deinit(mem);
     try fx.write("dep.rb", "$dep_runs = ($dep_runs || 0) + 1\n");
 
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // The bare feature, the same feature spelled with its suffix, and a
@@ -480,7 +434,7 @@ test "a circular require answers false instead of looping" {
         \\
     );
 
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // `a` goes into `LOADING` before its body runs, so `b`'s require of `a` sees it.
@@ -510,7 +464,7 @@ test "a require that raises is not remembered as loaded" {
         \\
     );
 
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     const src = try fx.script(mem,
@@ -534,7 +488,7 @@ test "a require that raises is not remembered as loaded" {
 
 test "requiring a feature that is not on the load path raises LoadError" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     const caught = try vm.evalString(mem,
@@ -555,7 +509,7 @@ test "$LOADED_FEATURES records a canonical absolute path" {
     defer fx.deinit(mem);
     try fx.write("dep.rb", "1\n");
 
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     const src = try fx.script(mem,
@@ -577,7 +531,7 @@ test "deleting a $LOADED_FEATURES entry makes the next require re-run the file" 
     defer fx.deinit(mem);
     try fx.write("dep.rb", "$dep_runs = ($dep_runs || 0) + 1\n");
 
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // The array is the authority, not a cache of one, so dropping the entry is
@@ -607,16 +561,16 @@ test "-I splits on colons, drops empty segments, and require finds each director
     defer fx2.deinit(mem);
     try fx2.write("two.rb", "$two = 2\n");
 
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // Doubled and trailing separators are the interesting part: Ruby drops them
     // rather than putting "" on the path.
     const spec = try std.fmt.allocPrint(mem, "{s}::{s}:", .{ fx.dir, fx2.dir });
     defer mem.free(spec);
-    try pushIncludePath(vm.rt, spec);
+    try vm.pushIncludePath(spec);
 
-    const load_path = vm.rt.globalGet(try vm.rt.intern("$LOAD_PATH"));
+    const load_path = try vm.globalGet("$LOAD_PATH");
     try testing.expectEqual(2, load_path.cast(RArray).len());
 
     // The fixture dirs are relative, so this also pins that they were expanded —
@@ -635,14 +589,14 @@ test "-I splits on colons, drops empty segments, and require finds each director
 
 test "-I keeps a ./ entry exactly as written, and only that" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // `expand_include_path` short-circuits on a `./` prefix and normalizes nothing,
     // so the `..` stays in. Anything else resolves against the cwd.
-    try pushIncludePath(vm.rt, "./a/../b:c/../d");
+    try vm.pushIncludePath("./a/../b:c/../d");
 
-    const load_path = vm.rt.globalGet(try vm.rt.intern("$LOAD_PATH"));
+    const load_path = try vm.globalGet("$LOAD_PATH");
     try testing.expectEqual(2, load_path.cast(RArray).len());
     try testing.expectEqualStrings("./a/../b", (try load_path.cast(RArray).get(0)).cast(RString).slice());
 

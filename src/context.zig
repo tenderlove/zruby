@@ -39,6 +39,14 @@ pub const Context = struct {
         try self.vm.rt.environ_map.put(name, value);
     }
 
+    pub fn globalGet(self: *Context, name: []const u8) !Value {
+        return self.vm.rt.globalGet(try self.vm.rt.intern(name));
+    }
+
+    pub fn pushIncludePath(self: *Context, spec: []const u8) !void {
+        return self.vm.rt.pushIncludePath(spec);
+    }
+
     pub fn evalString(self: *Context, allocator: std.mem.Allocator, code: []const u8) !Value {
         return try self.vm.evalString(allocator, code);
     }

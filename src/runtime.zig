@@ -644,6 +644,55 @@ pub const Runtime = struct {
         try self.global_variables.cast(hash.SymbolIdHash).put(&self.symbols, &self.heap, id, held.get());
     }
 
+    /// Apply a `-I` path spec: split it on `:`, expand each entry, and push the
+    /// result onto `$LOAD_PATH`. A `./`-prefixed entry is kept verbatim; anything
+    /// else resolves against the cwd (with a leading `~` against `$HOME`).
+    pub fn pushIncludePath(self: *Runtime, spec: []const u8) !void {
+        var it = std.mem.splitScalar(u8, spec, ':');
+        while (it.next()) |entry| {
+            if (entry.len == 0) continue;
+
+            // Doubled, like `builtinFileExpandPath`'s: `resolve` needs room for cwd plus
+            // the entry before it collapses the result.
+            var buf: [std.fs.max_path_bytes * 2]u8 = undefined;
+            const dir = expandIncludePath(&buf, entry) orelse continue;
+
+            const scope = self.heap.scope();
+            defer scope.release();
+            const load_path = scope.holdRef(self.globalGet(try self.intern("$LOAD_PATH")));
+            if (!load_path.get().isArray()) return;
+            // newString allocates and can move $LOAD_PATH, so materialize the string
+            // (rooted via the scope) before taking the array pointer for push.
+            const str = scope.holdRef(try self.newString(dir));
+            try load_path.get().cast(RArray).push(&self.heap, str.get());
+        }
+    }
+
+    fn expandIncludePath(out: []u8, entry: []const u8) ?[]const u8 {
+        if (std.mem.startsWith(u8, entry, "./")) {
+            if (entry.len > out.len) return null;
+            @memcpy(out[0..entry.len], entry);
+            return out[0..entry.len];
+        }
+
+        var homebuf: [std.fs.max_path_bytes]u8 = undefined;
+        var path: []const u8 = entry;
+        if (entry[0] == '~' and (entry.len == 1 or entry[1] == '/')) {
+            const home = std.mem.span(std.c.getenv("HOME") orelse return null);
+            const rest = entry[1..];
+            if (home.len + rest.len > homebuf.len) return null;
+            @memcpy(homebuf[0..home.len], home);
+            @memcpy(homebuf[home.len..][0..rest.len], rest);
+            path = homebuf[0 .. home.len + rest.len];
+        }
+
+        var cwdbuf: [std.fs.max_path_bytes]u8 = undefined;
+        _ = std.c.getcwd(&cwdbuf, cwdbuf.len) orelse return null;
+
+        var fba = std.heap.FixedBufferAllocator.init(out);
+        return std.fs.path.resolve(fba.allocator(), &.{ std.mem.sliceTo(&cwdbuf, 0), path }) catch null;
+    }
+
     pub fn ivarGet(self: *const Runtime, recv: Value, name: SymbolId) Value {
         if (!recv.isHeapObject()) return Value.qnil;
         const header = recv.header();
