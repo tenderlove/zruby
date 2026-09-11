@@ -35,6 +35,10 @@ pub const Context = struct {
         return self.vm.rt.eTypeError;
     }
 
+    pub fn eFrozenError(self: *Context) Value {
+        return self.vm.rt.eFrozenError;
+    }
+
     pub fn setEnv(self: *Context, name: []const u8, value: []const u8) !void {
         try self.vm.rt.environ_map.put(name, value);
     }
