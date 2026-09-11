@@ -10,8 +10,7 @@ const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const Error = runtime.Error;
 
-const interp = @import("backends/vm/interpreter.zig");
-const VM = interp.VM;
+const Context = @import("context.zig").Context;
 
 // For the switches below only, and deliberately not re-exported: callers reach each
 // type through its own file, the way `hash.RHash` already does.
@@ -682,12 +681,13 @@ test "a nested scope's constants still resolve after a collection" {
     if (build_options.gc_backend != .zig) return error.SkipZigTest;
 
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // The constant `Outer` roots the module, but the cref cell naming it in `Inner`'s
     // lexical scope is a different object, reached only through the inner cref's
-    // `next`. Sweep it and `K` resolves through a dangling pointer.
+    // `next`. If a collection sweeps it, `K` resolves through a dangling pointer — so
+    // this test earns its keep under `-Dgc-stress`, which collects on every alloc.
     _ = try vm.evalString(mem,
         \\module Outer
         \\  K = 99
@@ -696,13 +696,12 @@ test "a nested scope's constants still resolve after a collection" {
         \\  end
         \\end
     );
-    _ = vm.rt.gc.collect(&vm.rt.heap, vm.rt);
     try testing.expectEqual(Value.fromInt(99), try vm.evalString(mem, "Outer::Inner.new.read"));
 }
 
 test "Object#hash answers a Fixnum, the same one every time, and differs per object" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // Plain objects rather than strings: `String#hash` overrides this one, so a
@@ -727,7 +726,7 @@ test "the hash salt is seeded from the OS, not left at zero" {
     // unpredictable across processes. Zero is the one value that would mean the
     // seeding never ran, so it is the property worth pinning.
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     var zeros: [hash_salt.len]u8 = @splat(0);
@@ -743,7 +742,7 @@ test "an immediate has no header and is frozen" {
 
 test "immediates reach Object#hash and hash by their word" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // `1.hash` resolves Integer -> Numeric -> Object, so the same method serves a
@@ -760,7 +759,7 @@ test "immediates reach Object#hash and hash by their word" {
 
 test "ObjectSpace.reachable_objects_from reports the class first, once each" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // One level of the tracer, not a transitive walk — so an Array reports its
@@ -789,7 +788,7 @@ test "ObjectSpace.reachable_objects_from reports the class first, once each" {
 
 test "we can set and get instance variables" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     const result = try vm.evalString(mem, "o = Object.new; o.instance_variable_set(:@foo, 123); o.instance_variable_get(:@foo)");
@@ -798,7 +797,7 @@ test "we can set and get instance variables" {
 
 test "send dispatches by name, forwards its arguments and its block, and reaches a private method" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     const ret = try vm.evalString(mem,
@@ -834,7 +833,7 @@ test "send dispatches by name, forwards its arguments and its block, and reaches
 
 test "send needs a name, and the name has to be one" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     const ret = try vm.evalString(mem,
