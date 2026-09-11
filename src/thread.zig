@@ -150,10 +150,11 @@ pub const ThreadState = struct {
 };
 
 const testing = std.testing;
+const Context = @import("context.zig").Context;
 
 test "defined?(Thread)" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     const result = try vm.evalString(mem, "!!defined?(Thread)");
@@ -162,7 +163,7 @@ test "defined?(Thread)" {
 
 test "Thread.current" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     const result = try vm.evalString(mem, "Thread.current.is_a?(Thread)");
@@ -171,7 +172,7 @@ test "Thread.current" {
 
 test "Thread.current == Thread.main" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     const result = try vm.evalString(mem, "Thread.current == Thread.main");
@@ -180,7 +181,7 @@ test "Thread.current == Thread.main" {
 
 test "Thread.new runs its block on a green thread; #value returns the result" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // The body runs on its own fiber stack when `#value` (via `join`) drives the scheduler.
@@ -194,7 +195,7 @@ test "Thread.new runs its block on a green thread; #value returns the result" {
 
 test "several threads run and join, sharing state through a global" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // Five threads each bump a global. The blocks passed to `while`/`each` run
@@ -216,7 +217,7 @@ test "several threads run and join, sharing state through a global" {
 
 test "Thread.pass cooperatively interleaves runnable threads round-robin" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // Two threads each append, yield, then append again. Shared state is a global (block
@@ -235,17 +236,18 @@ test "Thread.pass cooperatively interleaves runnable threads round-robin" {
 
 test "an exception raised in a thread re-raises when it is joined" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
-    try runtime.expectRaised(vm.rt, &vm.rt.eArgumentError, "boom", vm.evalString(mem,
+    const ex = try vm.expectRaises(mem, vm.eArgumentError(),
         \\Thread.new { raise ArgumentError, "boom" }.join
-    ));
+    );
+    try testing.expectEqualStrings("boom", ex.getMessage().?.slice());
 }
 
 test "Thread.current inside a spawned thread is that thread, not main" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     try testing.expectEqual(Value.qfalse, try vm.evalString(mem, "Thread.new { Thread.current == Thread.main }.value"));
@@ -254,7 +256,7 @@ test "Thread.current inside a spawned thread is that thread, not main" {
 
 test "a thread allocating heavily keeps its EC rooted across collections" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // Builds "0,1,...,49" by repeated concat entirely on the thread's stack. The growing
