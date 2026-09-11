@@ -30,15 +30,14 @@ pub fn initialize(rt: *Runtime) !void {
 }
 
 const testing = std.testing;
-const interp = @import("backends/vm/interpreter.zig");
-const VM = interp.VM;
+const Context = @import("context.zig").Context;
 
 test "ENV#[] returns the value for a present key" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
-    try vm.rt.environ_map.put("ZRUBY_ENV_TEST", "hello");
+    try vm.setEnv("ZRUBY_ENV_TEST", "hello");
 
     const result = try vm.evalString(mem, "ENV['ZRUBY_ENV_TEST']");
 
@@ -48,7 +47,7 @@ test "ENV#[] returns the value for a present key" {
 
 test "ENV#[] returns nil for a missing key" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     const result = try vm.evalString(mem, "ENV['ZRUBY_ENV_DEFINITELY_UNSET_KEY']");
@@ -57,9 +56,9 @@ test "ENV#[] returns nil for a missing key" {
 
 test "ENV#[] raises TypeError for a non-string key" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
-    const result = vm.evalString(mem, "ENV[1]");
-    try runtime.expectRaised(vm.rt, &vm.rt.eTypeError, "Integer is not a string", result);
+    const ex = try vm.expectRaises(mem, vm.eTypeError(), "ENV[1]");
+    try testing.expectEqualStrings("Integer is not a string", ex.getMessage().?.slice());
 }

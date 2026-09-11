@@ -31,6 +31,14 @@ pub const Context = struct {
         return self.vm.rt.eRegexpError;
     }
 
+    pub fn eTypeError(self: *Context) Value {
+        return self.vm.rt.eTypeError;
+    }
+
+    pub fn setEnv(self: *Context, name: []const u8, value: []const u8) !void {
+        try self.vm.rt.environ_map.put(name, value);
+    }
+
     pub fn evalString(self: *Context, allocator: std.mem.Allocator, code: []const u8) !Value {
         return try self.vm.evalString(allocator, code);
     }
