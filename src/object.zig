@@ -284,18 +284,6 @@ pub const RObject = struct {
         return value;
     }
 
-    pub fn objSend(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
-        if (args.len == 0) return rt.raiseArityAtLeast(args.len, 1);
-        const scope = rt.heap.scope();
-        defer scope.release();
-        // A String name interns, which allocates and can move the receiver. The
-        // remaining arguments live in `regs`, which the collector updates in place.
-        const obj = scope.holdRef(recv);
-        const id = try rt.nameArgToId(args[0]);
-        const blk = if (rt.vm) |vm| vm.block() else Value.qnil;
-        return rt.dispatchWithBlock(id, obj.get(), args[1..], blk);
-    }
-
     pub fn objInstanceVariableGet(rt: *Runtime, recv: Value, name: Value) Error!Value {
         const id = if (name.isSymbol())
             name.toSymbolId()
@@ -318,13 +306,13 @@ pub const RObject = struct {
         try rt.defineMethod(rt.mKernel, "respond_to?", objRespondTo);
         try rt.defineMethod(rt.mKernel, "instance_variable_set", objInstanceVariableSet);
         try rt.defineMethod(rt.mKernel, "instance_variable_get", objInstanceVariableGet);
-        try rt.defineMethod(rt.mKernel, "send", objSend);
+        try rt.defineEntry(rt.mKernel, try rt.intern("send"), .{ .frame_special = .{ .kind = .send, .arity = -1 } }, .public);
         try rt.defineFrameSpecialMethod(rt.mKernel, "block_given?", .block_given, 0);
         try rt.defineMethod(rt.cBasicObject, "initialize", objInitialize);
         try rt.exportMethod(rt.cBasicObject, rt.id_initialize, .private);
         try rt.defineMethod(rt.cBasicObject, "==", objEqual);
         try rt.defineMethod(rt.cBasicObject, "equal?", objEqual);
-        try rt.defineMethod(rt.cBasicObject, "__send__", objSend);
+        try rt.defineEntry(rt.cBasicObject, try rt.intern("__send__"), .{ .frame_special = .{ .kind = .send, .arity = -1 } }, .public);
         try rt.defineAllocFunc(rt.cBasicObject, objectAlloc);
     }
 };
@@ -590,7 +578,7 @@ pub fn forEachReference(
                 if (d.cref.isHeapObject()) visit(ctx, &d.cref);
             },
             // A code address, or no body at all; none has a cref.
-            .native, .block_given, .block_call, .zsuper => {},
+            .native, .block_given, .block_call, .zsuper, .send => {},
         },
         // `entry` is the one that fails silently: unvisited, a live `Method` has its
         // def and bytecode swept from under it.

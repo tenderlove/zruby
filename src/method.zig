@@ -25,12 +25,16 @@ pub const RMethodDef = struct {
     /// `.block_call` is `Proc#call`: the `.call` opcode enters the receiver block's
     /// iseq directly, the same in-loop frame setup an `.iseq` call gets, so a lambda
     /// call costs no native re-entry.
+    /// `.send` is `Kernel#send`/`__send__`: pure delegation, so the `.call` opcode drops
+    /// the leading method-name argument and re-dispatches to the named method inline,
+    /// with no native call.
     pub const Kind = enum(u8) {
         native,
         iseq,
         block_given,
         block_call,
         zsuper,
+        send,
     };
 
     pub const Code = packed union {
@@ -62,7 +66,7 @@ pub const RMethodDef = struct {
     /// A frame-special method (see `Kind`). Holds no references and no code of
     /// its own — the kind byte is the entire payload.
     pub fn initFrameSpecial(mem: *Heap, kind: Kind, arty: i32, original_id: SymbolId) !Value {
-        std.debug.assert(kind == .block_given or kind == .block_call);
+        std.debug.assert(kind == .block_given or kind == .block_call or kind == .send);
         return Value.fromHeapPtr(try alloc(mem, kind, .{ .none = 0 }, arty, original_id));
     }
 

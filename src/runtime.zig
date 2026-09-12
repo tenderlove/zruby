@@ -1299,6 +1299,13 @@ pub const Runtime = struct {
                 const vm = self.vm orelse return error.NotImplemented;
                 return vm.callBlock(recv, args);
             },
+            // `send`/`__send__` reached re-entrantly (native → funcall/dispatch). Args are
+            // contiguous here, so delegation is a plain slice — no window/spill re-pack.
+            .send => {
+                if (args.len == 0) return self.raiseArityAtLeast(0, 1);
+                const target = try self.nameArgToId(args[0]);
+                return self.dispatchWithBlock(target, recv, args[1..], blk);
+            },
             .zsuper => unreachable, // `resolveZSuper` returns no such entry
         }
     }

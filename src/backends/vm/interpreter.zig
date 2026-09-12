@@ -1008,6 +1008,47 @@ pub const VM = struct {
                     }
                 }
 
+                // `send`/`__send__`: pure delegation. The symbol at `arg(1)` names the
+                // real method; drop it, shift the forwarded args down one slot, re-resolve,
+                // and dispatch that — bypassing visibility, the way `send` does. A loop, so
+                // `send(:send, :foo, ...)` unwraps in one place. Args are already
+                // materialized (splat/forward handled above), so this is a straight re-pack:
+                // window slots shift left, and a spilled arg already sits where the shorter
+                // call wants it (`sp - (given - j)` for both old index `j+1` and new `j`),
+                // so those writes are self-assignments.
+                while (def.kind == .send) {
+                    if (given == 0) {
+                        self.ec.sp = sp;
+                        const err = self.rt.raiseArityAtLeast(0, 1);
+                        try self.intoHandler(err, cursor, entry_sp);
+                        continue :vm v.opAt(pc);
+                    }
+                    const target_id = self.rt.nameArgToId(regs[lir.arg(1)]) catch |err| {
+                        self.ec.sp = sp;
+                        try self.intoHandler(err, cursor, entry_sp);
+                        continue :vm v.opAt(pc);
+                    };
+                    var j: usize = 0;
+                    while (j + 1 < given) : (j += 1) {
+                        const src = if (j + 2 < lir.max_args) regs[j + 2] else self.ec.stack[sp - (given - j)];
+                        if (j + 1 < lir.max_args) regs[j + 1] = src else self.ec.stack[sp - (given - j)] = src;
+                    }
+                    given -= 1;
+                    const entry = self.rt.findMethod(regs[0], target_id) orelse {
+                        self.ec.sp = sp;
+                        const err = self.rt.raiseNoMethod(regs[0], target_id);
+                        try self.intoHandler(err, cursor, entry_sp);
+                        continue :vm v.opAt(pc);
+                    };
+                    target = self.rt.resolveZSuper(self.rt.classOf(regs[0]), entry) orelse {
+                        self.ec.sp = sp;
+                        const err = self.rt.raiseNoMethod(regs[0], target_id);
+                        try self.intoHandler(err, cursor, entry_sp);
+                        continue :vm v.opAt(pc);
+                    };
+                    def = target.cast(RMethod).body();
+                }
+
                 // Keyword arguments. The caller placed its values in sorted-by-name
                 // argument slots and the callee reads them from the same sorted slots,
                 // so this only confirms the two sorted name lists agree — then the
@@ -1181,6 +1222,7 @@ pub const VM = struct {
                         continue :vm v.opAt(pc);
                     },
                     .zsuper => unreachable, // `resolveZSuper` returns no such entry
+                    .send => unreachable, // the `while (def.kind == .send)` loop above consumed it
                 }
             },
             .defmethod => {
