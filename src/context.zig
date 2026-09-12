@@ -35,6 +35,10 @@ pub const Context = struct {
         return self.vm.rt.eTypeError;
     }
 
+    pub fn eNameError(self: *Context) Value {
+        return self.vm.rt.eNameError;
+    }
+
     pub fn eFrozenError(self: *Context) Value {
         return self.vm.rt.eFrozenError;
     }

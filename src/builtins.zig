@@ -2,6 +2,7 @@ const std = @import("std");
 const function_mod = @import("frontend/function.zig");
 const vm_interp = @import("backends/vm/interpreter.zig");
 const VM = vm_interp.VM;
+const Context = @import("context.zig").Context;
 const Value = @import("value.zig").Value;
 const RException = @import("exception.zig").RException;
 const RString = @import("string.zig").RString;
@@ -11,7 +12,6 @@ const RMethod = @import("method.zig").RMethod;
 const RMethodDef = @import("method.zig").RMethodDef;
 const RMethodObj = @import("method.zig").RMethodObj;
 const RtError = @import("runtime.zig").Error;
-const expectRaised = @import("runtime.zig").expectRaised;
 const encoding = @import("encoding.zig");
 const primitive = @import("primitive.zig");
 
@@ -82,7 +82,7 @@ const testing = std.testing;
 
 test "builtins load and their methods dispatch" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // Integer#abs, defined in Ruby in builtin/numeric.rb.
@@ -141,7 +141,7 @@ test "retagging visibility installs a delegating entry and leaves the parent's a
 
 test "a bound method calls, and reports its name, owner, receiver, and arity" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     _ = try vm.evalString(mem,
@@ -213,7 +213,7 @@ test "a bound method for a retagged entry runs the inherited body" {
 
 test "a bound method keeps the body it was bound to when the class is reopened" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // CRuby binds the entry, and a redefinition installs a fresh one, so every one of
@@ -247,7 +247,7 @@ test "a bound method keeps the body it was bound to when the class is reopened" 
 
 test "Method#inspect names the receiver's class, and the body's owner when it differs" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     _ = try vm.evalString(mem,
@@ -326,14 +326,16 @@ test "a bound method keeps its receiver, class, owner and body alive across coll
 
 test "Object#method raises for a name nothing defines, and Method has no allocator" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     _ = try vm.evalString(mem, "class A\nend\n");
-    try expectRaised(vm.rt, &vm.rt.eNameError, "undefined method 'nope' for class 'A'", vm.evalString(mem, "A.new.method(:nope)"));
+    const no_method = try vm.expectRaises(mem, vm.eNameError(), "A.new.method(:nope)");
+    try testing.expectEqualStrings("undefined method 'nope' for class 'A'", no_method.getMessage().?.slice());
     // CRuby says `undefined method 'new' for class Method`; prizm reports every
     // undefined allocator this way, `Integer.new` included.
-    try expectRaised(vm.rt, &vm.rt.eTypeError, "allocator undefined for Method", vm.evalString(mem, "Method.new"));
+    const no_alloc = try vm.expectRaises(mem, vm.eTypeError(), "Method.new");
+    try testing.expectEqualStrings("allocator undefined for Method", no_alloc.getMessage().?.slice());
 }
 
 test "alias installs a second entry over the original's body" {
@@ -370,7 +372,7 @@ test "alias installs a second entry over the original's body" {
 
 test "an alias keeps the body it was made from when the original is redefined" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     _ = try vm.evalString(mem,
@@ -519,14 +521,16 @@ test "an alias written in a module is owned by the module and found by every inc
 
 test "alias raises for a name nothing defines and for a frozen class" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     _ = try vm.evalString(mem, "class A\n  def foo\n    1\n  end\nend\n");
-    try expectRaised(vm.rt, &vm.rt.eNameError, "undefined method 'nope' for class 'A'", vm.evalString(mem, "class A\n  alias bar nope\nend\n"));
+    const bad_alias = try vm.expectRaises(mem, vm.eNameError(), "class A\n  alias bar nope\nend\n");
+    try testing.expectEqualStrings("undefined method 'nope' for class 'A'", bad_alias.getMessage().?.slice());
 
     _ = try vm.evalString(mem, "A.freeze");
-    try expectRaised(vm.rt, &vm.rt.eFrozenError, "can't modify frozen Class: A", vm.evalString(mem, "class A\n  alias bar foo\nend\n"));
+    const frozen = try vm.expectRaises(mem, vm.eFrozenError(), "class A\n  alias bar foo\nend\n");
+    try testing.expectEqualStrings("can't modify frozen Class: A", frozen.getMessage().?.slice());
 }
 
 test "an aliased body stays alive after the original name is redefined" {
@@ -601,7 +605,7 @@ test "Array#each survives redefinition of the methods it used to depend on" {
         "class Integer\n  def ==(o)\n    true\n  end\nend\n",
         "class Object\n  def !\n    false\n  end\nend\n",
     }) |patch| {
-        const vm = try VM.init(mem);
+        const vm = try Context.init(mem);
         defer vm.deinit(mem);
 
         const src = try std.mem.concat(mem, u8, &.{
@@ -616,7 +620,7 @@ test "Array#each survives redefinition of the methods it used to depend on" {
 
 test "an escaped literal in the prelude survives the parse tree it came from" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // `String#inspect` is `"\"" + self + "\""`, and that `"\""` is the only escaped
@@ -648,7 +652,7 @@ test "an escaped literal in the prelude survives the parse tree it came from" {
 
 test "the Primitive escape hatch backs a builtin, but is inert in user code" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // `Object#inspect` (builtin/object.rb) reaches native code through
@@ -664,7 +668,7 @@ test "the Primitive escape hatch backs a builtin, but is inert in user code" {
 
 test "$stdout is an IO and puts/write reach it through the object model" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     try testing.expectEqual(0, (try vm.evalString(mem, "$stdout.write(\"\")")).toInt());
@@ -673,7 +677,7 @@ test "$stdout is an IO and puts/write reach it through the object model" {
 
 test "File writes, reads back, and is an IO through the class graph" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // A real file (never fd 1: raw bytes on the test runner's stdout deadlock the
@@ -720,7 +724,7 @@ test "File writes, reads back, and is an IO through the class graph" {
 
 test "puts and print use a String argument as-is, without calling to_s" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // Pid-unique, and never fd 1: raw bytes on the test runner's stdout deadlock the
@@ -755,7 +759,7 @@ test "puts and print use a String argument as-is, without calling to_s" {
 
 test "block_given? is a real method, so redefinition shadows it" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // Own VM: this pollutes Object's method table on purpose.
@@ -773,7 +777,7 @@ test "block_given? is a real method, so redefinition shadows it" {
 
 test "Integer#times is a Ruby-implemented iterator" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // No local capture yet, so the block can't accumulate into a local —
@@ -792,7 +796,7 @@ test "Integer#times is a Ruby-implemented iterator" {
 
 test "a module defined in Ruby can be included, and its methods dispatch" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     const v = try vm.evalString(mem,
@@ -925,7 +929,7 @@ test "a literal reaches the runtime in its source file's encoding" {
 
 test "a symbol's string is US-ASCII when its name is" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // CRuby gives a 7-bit symbol US-ASCII whatever the file was written in, so this
@@ -946,7 +950,7 @@ test "a symbol's string is US-ASCII when its name is" {
 
 test "case mapping keeps the receiver's encoding and leaves it alone" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     const up = try vm.evalString(mem,
@@ -1143,7 +1147,7 @@ test "rescue catches a raise and the begin yields the handler's value" {
 
 test "a landing pad reads the last assignment made inside the region" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // The pad has no predecessors, so this value cannot arrive through a phi. It
@@ -1271,7 +1275,7 @@ test "rescue nests, and a rescue body is protected only by the outer handler" {
 
 test "an unused begin still compiles and still catches" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // Nothing reads the value, so DCE takes the join phi and both arms with it.
@@ -1343,7 +1347,7 @@ test "is_a? and kind_of? answer for the whole ancestry" {
 
 test "is_a? follows user-defined classes and includes" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
@@ -1385,7 +1389,7 @@ test "is_a? follows user-defined classes and includes" {
 
 test "Module#=== asks about the argument's ancestry" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "Integer === 5"));
@@ -1425,7 +1429,7 @@ test "Module#=== asks about the argument's ancestry" {
 
 test "Module#=== does not go through the argument's is_a?" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // Own VM: this redefines `is_a?` on a class, and the point is what that does
@@ -1455,7 +1459,7 @@ test "Module#=== does not go through the argument's is_a?" {
 
 test "Object#=== is ==, and Module#=== still wins where both apply" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "5 === 5"));
@@ -1511,7 +1515,7 @@ test "Object#=== is ==, and Module#=== still wins where both apply" {
 
 test "equal? is identity and ignores ==" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
@@ -1573,7 +1577,7 @@ test "String#hash is over the bytes, not the address" {
 
 test "String equality is by content, and only against a String" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "\"abc\".eql?(\"abc\")"));
@@ -1609,7 +1613,7 @@ test "String equality is by content, and only against a String" {
 
 test "a rescue clause matches on the exception's class" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // The exact class, and each ancestor above it.
@@ -1723,7 +1727,7 @@ test "a bare rescue is rescue StandardError" {
 
 test "rescue clauses are tried in source order" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // The second clause runs only because the first one declined.
@@ -1773,7 +1777,7 @@ test "rescue clauses are tried in source order" {
 
 test "rescue => e binds the exception that was caught" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     try testing.expectEqualStrings("boom", messageOf(try vm.evalString(mem,
@@ -1885,7 +1889,7 @@ test "an exception no clause claims is re-raised unchanged" {
 
 test "a rescue whose body cannot raise still compiles" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // Nothing in the body can raise, so cleanup empties the protected block. It
@@ -1934,7 +1938,7 @@ test "a rescue whose body cannot raise still compiles" {
 
 test "ensure runs on the way out and contributes no value" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // The `begin` is worth what the body is worth; the ensure body is evaluated
@@ -1961,7 +1965,7 @@ test "ensure runs on the way out and contributes no value" {
 
 test "ensure runs on the throw path, then the exception carries on" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // Class and message both come through, so it is the same exception being
@@ -2004,7 +2008,7 @@ test "ensure runs on the throw path, then the exception carries on" {
 
 test "ensure and rescue on one begin: the ensure covers the clauses too" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // Rescued path: the clause supplies the value, the ensure still runs.
@@ -2061,7 +2065,7 @@ test "ensure and rescue on one begin: the ensure covers the clauses too" {
 
 test "ensure nests, innermost first, and a raising ensure wins" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // 1 then +10: the inner ensure runs before the outer one sees the exception.
@@ -2099,7 +2103,7 @@ test "ensure nests, innermost first, and a raising ensure wins" {
 
 test "a jump that would skip an ensure body is rejected" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // `leave` walks out of the frame without passing the pad.
@@ -2156,13 +2160,13 @@ test "a jump that would skip an ensure body is rejected" {
 /// The message a snippet's `rescue` arm produced. The arm names one exception class, so
 /// a wrong class does not match and the exception escapes as `error.RubyException` —
 /// which is why these cases assert only the message and still pin the class.
-fn rescuedMessage(vm: *VM, code: []const u8) ![]const u8 {
+fn rescuedMessage(vm: anytype, code: []const u8) ![]const u8 {
     return (try vm.evalString(testing.allocator, code)).cast(RString).slice();
 }
 
 test "a failure the VM used to report as a Zig error is a rescuable exception" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // Top-level `self` is `main`, and CRuby names an object that has a singleton by
@@ -2263,7 +2267,7 @@ test "a failure the VM used to report as a Zig error is a rescuable exception" {
 
 test "a class or module definition that cannot stand raises TypeError" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // Raised from `defineClassISeq`, which the dispatch loop calls directly rather than
@@ -2651,7 +2655,7 @@ test "a method call wider than the register window spills arguments to the stack
 
 test "Hash: strings with the same bytes are one key" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // The bug that motivated all of this: `a` and `b` are two objects, so an
@@ -2674,7 +2678,7 @@ test "Hash: strings with the same bytes are one key" {
 
 test "Hash: a Ruby class's own hash and eql? decide what one key is" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     _ = try vm.evalString(mem,
@@ -2778,7 +2782,7 @@ test "Hash: String's hash shortcut goes on the layout and eql? on the exact clas
 
 test "Hash: a raising or non-Integer hash surfaces as an exception at the call site" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     _ = try vm.evalString(mem,
@@ -2815,7 +2819,7 @@ test "Hash: a raising or non-Integer hash surfaces as an exception at the call s
 
 test "Hash: an eql? that stores into the same hash restarts the probe" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // `Anchor` and `Meddler` share bin 7, so looking up a `Meddler` compares against
