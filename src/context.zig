@@ -39,6 +39,14 @@ pub const Context = struct {
         return self.vm.rt.eFrozenError;
     }
 
+    pub fn eRuntimeError(self: *Context) Value {
+        return self.vm.rt.eRuntimeError;
+    }
+
+    pub fn cHash(self: *Context) Value {
+        return self.vm.rt.cHash;
+    }
+
     pub fn setEnv(self: *Context, name: []const u8, value: []const u8) !void {
         try self.vm.rt.environ_map.put(name, value);
     }
@@ -53,6 +61,10 @@ pub const Context = struct {
 
     pub fn evalString(self: *Context, allocator: std.mem.Allocator, code: []const u8) !Value {
         return try self.vm.evalString(allocator, code);
+    }
+
+    pub fn newHash(self: *Context, cap: usize) !Value {
+        return try self.vm.rt.newHash(cap);
     }
 
     pub fn expectRaises(self: *Context, mem: std.mem.Allocator, class: Value, code: []const u8) !*RException {

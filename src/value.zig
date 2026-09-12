@@ -247,6 +247,12 @@ pub const Value = enum(u64) {
         return s;
     }
 
+    pub inline fn classOf(self: Value) Value {
+        const cls = self.header().class;
+        std.debug.assert(cls.isHeapObject());
+        return cls;
+    }
+
     // ---- Fixnum ----
 
     pub const FIXNUM_MIN: i64 = std.math.minInt(i64) >> 1; // -2^62

@@ -59,6 +59,8 @@ const shape = @import("shape.zig");
 const test_table = if (test_builtins) [_]Builtin{
     .{ .name = "rb_test_colliding_keys", .func = &hash.primCollidingKeys, .arity = 1 },
     .{ .name = "rb_test_home_bin", .func = &hash.primHomeBin, .arity = 2 },
+    .{ .name = "rb_test_bin_counts", .func = &hash.primBinCounts, .arity = 1 },
+    .{ .name = "rb_test_hash_shortcut", .func = &hash.primHashShortcut, .arity = 1 },
     .{ .name = "rb_shape_word_of", .func = &shape.primShapeWordOf, .arity = 1 },
     .{ .name = "rb_shape_node", .func = &shape.primShapeNode, .arity = 1 },
     .{ .name = "rb_shape_tree_info", .func = &shape.primShapeTreeInfo, .arity = 0 },

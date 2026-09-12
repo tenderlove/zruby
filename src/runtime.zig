@@ -444,11 +444,7 @@ pub const Runtime = struct {
         if (v.isFlonum()) return self.cFloat;
         if (v.isSymbol()) return self.cSymbol;
         if (v.isHeapObject()) {
-            const cls = v.header().class;
-            // Only `ArrayBuffer` and a mid-bootstrap class cell are classless, and
-            // neither is reachable from Ruby.
-            std.debug.assert(cls.isHeapObject());
-            return cls;
+            return v.classOf();
         }
 
         return switch (v) {
