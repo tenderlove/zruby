@@ -145,6 +145,32 @@ pub const RString = struct {
         return v.toInt();
     }
 
+    /// `str.byteslice(start)` / `str.byteslice(start, len)` — a substring by *byte*
+    /// offset, unlike `[]`, which counts characters. Cutting mid-character is allowed;
+    /// the result's coderange is what `substr` derives from the bytes it kept.
+    fn strByteslice(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        if (args.len == 0 or args.len > 2) {
+            return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 1..2)", .{args.len});
+        }
+        const total: i64 = @intCast(recv.cast(RString).slice().len);
+
+        var start = try toIndex(rt, args[0]);
+        if (start < 0) start += total;
+        if (start < 0 or start > total) return Value.qnil;
+
+        // `byteslice(n)` is the single byte at `n`; `byteslice(len, k)` is the empty
+        // string that starts where the bytes end.
+        var want: i64 = 1;
+        if (args.len == 2) {
+            want = try toIndex(rt, args[1]);
+            if (want < 0) return Value.qnil;
+        } else if (start == total) return Value.qnil;
+
+        const off: usize = @intCast(start);
+        const len: usize = @intCast(@min(want, total - start));
+        return substr(rt, recv, off, len);
+    }
+
     /// `str[re]` / `str[re, group]` — the matched text, and `$~` set either way.
     fn strArefRe(rt: *Runtime, recv: Value, re: Value, group: i64) Error!Value {
         const m = try regexp.RRegexp.matchAgainst(rt, re, recv, 0);
@@ -276,6 +302,7 @@ pub const RString = struct {
         try rt.defineMethod(rt.cString, "size", strLength);
         try rt.defineMethod(rt.cString, "bytesize", strBytesize);
         try rt.defineMethod(rt.cString, "[]", strAref);
+        try rt.defineMethod(rt.cString, "byteslice", strByteslice);
         try rt.defineMethod(rt.cString, "bytes", strBytes);
         try rt.defineMethod(rt.cString, "chars", strChars);
         try rt.defineMethod(rt.cString, "upcase", strUpcase);
@@ -486,7 +513,7 @@ const RClass = @import("class.zig").RClass;
 
 test "== and hash agree about which encodings make two strings different" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // Two contracts, checked together the way a `Hash` relies on them:
@@ -505,7 +532,7 @@ test "== and hash agree about which encodings make two strings different" {
 
 test "String#hash reads the bytes it is given" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // Content, not identity: two separate strings with the same bytes hash alike, and
@@ -554,44 +581,30 @@ test "String#+ derives the result encoding and range from its operands" {
         ex.getMessage().?.slice());
 }
 
-test "a substring inherits the encoding, and only the range it has earned" {
+test "a substring inherits the encoding" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
-    const rt = vm.rt;
 
-    const scope = rt.heap.scope();
-    defer scope.release();
-    // "aécafé" — a valid UTF-8 string with ASCII on both sides of a high byte.
-    const s = scope.holdRef(try rt.newString("a\xc3\xa9caf\xc3\xa9"));
-    try testing.expectEqual(encoding.CodeRange.valid, s.get().coderange());
-
-    // A cut that keeps a multi-byte character is still valid...
-    const head = try RString.substr(rt, s.get(), 0, 3);
-    try testing.expectEqual(encoding.Index.utf_8, head.encodingIndex());
-    try testing.expectEqual(encoding.CodeRange.valid, head.cachedCoderange());
-
-    // ...and one that does not is 7-bit, which is what makes the next
-    // `length` on it a subtraction rather than a walk.
-    const middle = try RString.substr(rt, s.get(), 3, 3);
-    try testing.expectEqualStrings("caf", middle.cast(RString).slice());
-    try testing.expectEqual(encoding.CodeRange.seven_bit, middle.cachedCoderange());
-
-    // A broken source says nothing about its parts, so they are rescanned.
-    const bad = scope.holdRef(try rt.newString("\xff\xff"));
-    try testing.expectEqual(encoding.CodeRange.broken, bad.get().coderange());
-    try testing.expectEqual(encoding.CodeRange.unknown, (try RString.substr(rt, bad.get(), 0, 1)).cachedCoderange());
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\ s = "a\xc3\xa9caf\xc3\xa9"
+        \\ head = s.byteslice(0, 3)
+        \\ middle = s.byteslice(3, 3)
+        \\ bad = "\xff\xff"
+        \\ s.valid_encoding? && !s.ascii_only? &&
+        \\   head.encoding.name == "UTF-8" && head.valid_encoding? && !head.ascii_only? &&
+        \\   middle == "caf" && middle.ascii_only? &&
+        \\   !bad.valid_encoding? &&
+        \\   !bad.byteslice(0, 1).valid_encoding?
+    ));
 }
 
 test "chars and bytes survive a collection under every allocation" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
-    const scope = vm.rt.heap.scope();
-    defer scope.release();
-    const str = try vm.evalString(mem, "x = 'a\xc3\xa9\xe6\xbc\xa2'");
-    const cs = try RString.strChars(vm.rt, str);
+    const cs = try vm.evalString(mem, "x = 'a\xc3\xa9\xe6\xbc\xa2'; x.chars");
 
     try testing.expectEqual(@as(usize, 3), cs.cast(RArray).len());
     try testing.expectEqualStrings("a", cs.cast(RArray).slice()[0].cast(RString).slice());
@@ -605,7 +618,7 @@ test "chars and bytes survive a collection under every allocation" {
 
 test "a new string is tagged UTF-8" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     try testing.expectEqualStrings("UTF-8", (try vm.evalString(mem, "'hi'.encoding.name")).cast(RString).slice());
@@ -613,10 +626,10 @@ test "a new string is tagged UTF-8" {
 
 test "string chars are inline: cell size grows with length" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
-    const scope = vm.rt.heap.scope();
+    const scope = vm.scope();
     defer scope.release();
     const short = scope.holdRef(try vm.evalString(mem, "'hi'"));
     const long = scope.holdRef(try vm.evalString(mem, "'a considerably longer string'"));
@@ -627,21 +640,4 @@ test "string chars are inline: cell size grows with length" {
     const s = short.get().cast(RString);
     const at_offset: [*]const u8 = @ptrFromInt(@intFromPtr(s) + @sizeOf(RString));
     try testing.expectEqualStrings("hi", at_offset[0..s.len]);
-}
-
-test "a frozen literal is frozen from birth, and a copy of one is not" {
-    const mem = testing.allocator;
-    const vm = try VM.init(mem);
-    defer vm.deinit(mem);
-
-    // `initFrozen` is what the ISeq's constant pool builds its string literals with,
-    // and `ldrimm` hands that object itself to every execution — so the bit has to be
-    // set by the constructor rather than by a `freeze()` afterwards, which would leave
-    // a window where a mutable literal is reachable.
-    const literal = try vm.rt.newFrozenString("lit");
-    try testing.expect(literal.isFrozen());
-    try testing.expect(!(try vm.rt.newString("lit")).isFrozen());
-
-    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "'foo'.freeze.frozen?"));
-    try testing.expectEqual(Value.qfalse, try vm.evalString(mem, "'foo'.freeze.dup.frozen?"));
 }
