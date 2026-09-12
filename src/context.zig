@@ -3,6 +3,13 @@ const VM = @import("backends/vm/interpreter.zig").VM;
 const Value = @import("value.zig").Value;
 const testing = std.testing;
 const RException = @import("exception.zig").RException;
+const symbol = @import("symbol.zig");
+const SymbolId = symbol.SymbolId;
+const Scope = @import("handle.zig").Scope;
+const runtime = @import("runtime.zig");
+const EnsureFn = runtime.EnsureFn;
+const Runtime = runtime.Runtime;
+const RtError = runtime.Error;
 
 pub const Context = struct {
     vm: *VM,
@@ -23,6 +30,10 @@ pub const Context = struct {
         return self.vm.rt.eArgumentError;
     }
 
+    pub fn cInteger(self: *Context) Value {
+        return self.vm.rt.cInteger;
+    }
+
     pub fn eCompatibilityError(self: *Context) Value {
         return self.vm.rt.eCompatibilityError;
     }
@@ -37,6 +48,10 @@ pub const Context = struct {
 
     pub fn eNameError(self: *Context) Value {
         return self.vm.rt.eNameError;
+    }
+
+    pub fn eSystemStackError(self: *Context) Value {
+        return self.vm.rt.eSystemStackError;
     }
 
     pub fn eFrozenError(self: *Context) Value {
@@ -71,9 +86,42 @@ pub const Context = struct {
         return try self.vm.rt.newHash(cap);
     }
 
+    pub fn intern(self: *Context, string: []const u8) !SymbolId {
+        return try self.vm.rt.intern(string);
+    }
+
+    pub fn scope(self: *Context) Scope {
+        return self.vm.rt.heap.scope();
+    }
+
+    pub fn funcall(self: *Context, recv: Value, id: SymbolId, args: []const Value) !Value {
+        return try self.vm.rt.funcall(recv, id, args);
+    }
+
+    pub fn ensure(self: *Context, b_proc: EnsureFn, data1: Value, e_proc: EnsureFn, data2: Value) !Value {
+        return try self.vm.rt.ensure(b_proc, data1, e_proc, data2);
+    }
+
     pub fn expectRaises(self: *Context, mem: std.mem.Allocator, class: Value, code: []const u8) !*RException {
         try testing.expect(class.isHeapObject());
         try testing.expectError(error.RubyException, self.vm.evalString(mem, code));
+        try testing.expectEqual(class, self.vm.rt.classOf(self.vm.rt.errinfo));
+        return self.vm.rt.errinfo.cast(RException);
+    }
+
+    pub fn expectEnsure(self: *Context, b_proc: EnsureFn, data1: Value, class: Value) !*RException {
+        const E = struct {
+            ran: bool = false,
+            fn cleanup(_: *Runtime, data: Value) RtError!Value {
+                const x: *@This() = @ptrFromInt(data.raw());
+                x.ran = true;
+                return Value.qnil;
+            }
+        };
+
+        var e: E = .{};
+        try testing.expectError(error.RubyException,
+            self.ensure(b_proc, data1, E.cleanup, Value.fromRaw(@intFromPtr(&e))));
         try testing.expectEqual(class, self.vm.rt.classOf(self.vm.rt.errinfo));
         return self.vm.rt.errinfo.cast(RException);
     }

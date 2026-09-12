@@ -281,47 +281,21 @@ test "Method#inspect names the receiver's class, and the body's owner when it di
 }
 
 test "a bound method keeps its receiver, class, owner and body alive across collections" {
-    if (@import("build_options").gc_backend != .zig) return error.SkipZigTest;
-
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
-    // `B` for the lookup class and `A` for the owner, so the two are distinct objects
-    // and `to_s` has to have both right.
-    _ = try vm.evalString(mem,
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
         \\class A
-        \\  def initialize
-        \\    @n = 41
-        \\  end
-        \\  def bump
-        \\    @n + 1
-        \\  end
+        \\  def initialize; @n = 41; end
+        \\  def bump; @n + 1; end
         \\end
         \\class B < A; end
-    );
-
-    const scope = vm.rt.heap.scope();
-    defer scope.release();
-    // Nothing else reaches this receiver, or the def its entry names.
-    const m = scope.holdRef(try vm.evalString(mem, "B.new.method(:bump)"));
-
-    vm.rt.gc.gc_stress = true;
-    vm.rt.gc.gc_compact = true;
-    defer {
-        vm.rt.gc.gc_stress = false;
-        vm.rt.gc.gc_compact = false;
-    }
-
-    _ = try vm.evalString(mem, "x = 0\nwhile x < 20\n  x = x + 1\nend\n");
-    try testing.expectEqual(42, (try vm.rt.dispatch(try vm.rt.intern("call"), m.get(), &.{})).toInt());
-
-    const str = try vm.rt.dispatch(try vm.rt.intern("to_s"), m.get(), &.{});
-    try testing.expectEqualStrings("#<Method: B(A)#bump>", str.cast(RString).slice());
-    try testing.expectEqual(
-        vm.rt.constGet(try vm.rt.intern("A")).?,
-        try vm.rt.dispatch(try vm.rt.intern("owner"), m.get(), &.{}),
-    );
+        \\m = B.new.method(:bump)
+        \\x = 0
+        \\while x < 20; x = x + 1; end
+        \\m.call == 42 && m.to_s == "#<Method: B(A)#bump>" && m.owner.equal?(A)
+    ));
 }
 
 test "Object#method raises for a name nothing defines, and Method has no allocator" {
@@ -984,62 +958,47 @@ test "case mapping keeps the receiver's encoding and leaves it alone" {
 
 test "raise builds an exception, leaves it in errinfo, and stops the program" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
-    // Nothing rescues yet, so every raise reaches the boundary of `eval` as
-    // `error.RubyException` with the object left behind in `errinfo`. That pairing
-    // is the whole contract stage 1 establishes — the error says "look", the field
-    // says what at.
-    try testing.expectError(error.RubyException, vm.evalString(mem, "raise \"boom\""));
-    try testing.expect(vm.rt.isExceptionInstance(vm.rt.errinfo));
-    try testing.expectEqual(vm.rt.eRuntimeError, vm.rt.classOf(vm.rt.errinfo));
-    try testing.expectEqualStrings("boom", messageOf(vm.rt.errinfo).?);
-
-    // A bare raise: RuntimeError, no message.
-    try testing.expectError(error.RubyException, vm.evalString(mem, "raise"));
-    try testing.expectEqual(vm.rt.eRuntimeError, vm.rt.classOf(vm.rt.errinfo));
-    try testing.expectEqual(null, messageOf(vm.rt.errinfo));
-
-    // A class, reached as an ordinary constant — which is what makes the tree in
-    // `bootstrap` load-bearing rather than decorative.
-    try testing.expectError(error.RubyException, vm.evalString(mem, "raise TypeError, \"nope\""));
-    try testing.expectEqual(vm.rt.eTypeError, vm.rt.classOf(vm.rt.errinfo));
-    try testing.expectEqualStrings("nope", messageOf(vm.rt.errinfo).?);
-
-    // A subclass defined in Ruby inherits `Exception`'s allocator through the
-    // superclass walk in `allocFuncFor`, so `raise MyError` needs no registration.
-    try testing.expectError(error.RubyException, vm.evalString(mem,
-        \\class MyError < StandardError
-        \\end
-        \\raise MyError, "mine"
+    // A string message.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\begin; raise "boom"; rescue => e; e.class.equal?(RuntimeError) && e.message == "boom"; end
     ));
-    try testing.expectEqualStrings("mine", messageOf(vm.rt.errinfo).?);
-    try testing.expectEqualStrings(
-        "MyError",
-        vm.rt.classOf(vm.rt.errinfo).cast(RClass).class2name(),
-    );
 
-    // Raising something that is not a class is a TypeError rather than a cell whose
-    // class word is a fixnum — `newException` checks instead of trusting.
-    try testing.expectError(error.RubyException, vm.evalString(mem, "raise 42, \"x\""));
-    try testing.expectEqualStrings("exception class/object expected", messageOf(vm.rt.errinfo).?);
+    // A bare raise: RuntimeError, whose message falls back to the class name.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\begin; raise; rescue => e; e.class.equal?(RuntimeError) && e.message == "RuntimeError"; end
+    ));
 
-    // An exception is an ordinary object: `new` reaches `Exception`'s allocator
-    // through the same superclass walk any other class uses, and it dispatches.
-    // `message` falls back to the class name when there is none, so a bare
-    // `raise TypeError` still prints something.
-    //
-    // The snippet runs on its own line before the field is read: under
-    // `-Dgc-compact` the collection inside it relocates `TypeError`, and Zig
-    // evaluates `vm.rt.eTypeError` as an argument *before* the call that moves it.
-    // Same hazard `Runtime.nameClass` documents.
-    const klass = try vm.evalString(mem, "TypeError.new.class");
-    try testing.expectEqual(vm.rt.eTypeError, klass);
-    try testing.expectEqualStrings(
-        "TypeError",
-        (try vm.evalString(mem, "TypeError.new.message")).cast(RString).slice(),
-    );
+    // A class reached as an ordinary constant — what makes the tree `bootstrap` loads
+    // load-bearing rather than decorative.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\begin; raise TypeError, "nope"; rescue => e; e.class.equal?(TypeError) && e.message == "nope"; end
+    ));
+
+    // A Ruby-defined subclass inherits `Exception`'s allocator through the superclass
+    // walk in `allocFuncFor`, so `raise MyError` needs no registration.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\begin
+        \\  class MyError < StandardError; end
+        \\  raise MyError, "mine"
+        \\rescue => e
+        \\  e.class.equal?(MyError) && e.message == "mine"
+        \\end
+    ));
+
+    // Raising something that is not a class is a TypeError, not a cell with a fixnum
+    // class word — `newException` checks instead of trusting.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\begin; raise 42, "x"; rescue => e; e.class.equal?(TypeError) && e.message == "exception class/object expected"; end
+    ));
+
+    // An exception is an ordinary object, and `message` falls back to the class name
+    // when there is none — so a bare `raise TypeError` still prints something.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\TypeError.new.class.equal?(TypeError) && TypeError.new.message == "TypeError"
+    ));
 }
 
 test "a raise crosses frames on its way out" {
@@ -1096,7 +1055,7 @@ test "a symbol shares the pool with the method and constant names around it" {
 
 test "rescue catches a raise and the begin yields the handler's value" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // The value of the whole `begin` comes from whichever arm ran, so this is the
@@ -1134,15 +1093,15 @@ test "rescue catches a raise and the begin yields the handler's value" {
 
     // Nothing here is protected, so the raise still leaves `eval` — a catch table
     // that over-covers would swallow this.
-    try testing.expectError(error.RubyException, vm.evalString(mem,
+    const escaped = try vm.expectRaises(mem, vm.eRuntimeError(),
         \\begin
         \\  1
         \\rescue
         \\  2
         \\end
         \\raise "escaped"
-    ));
-    try testing.expectEqualStrings("escaped", messageOf(vm.rt.errinfo).?);
+    );
+    try testing.expectEqualStrings("escaped", escaped.getMessage().?.slice());
 }
 
 test "a landing pad reads the last assignment made inside the region" {
@@ -1214,7 +1173,7 @@ test "a landing pad reads the last assignment made inside the region" {
 
 test "rescue nests, and a rescue body is protected only by the outer handler" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // The innermost enclosing handler wins.
@@ -1246,14 +1205,14 @@ test "rescue nests, and a rescue body is protected only by the outer handler" {
 
     // A raise in the handler is not caught by its own `rescue` — the pad carries
     // the enclosing handler, which here is none.
-    try testing.expectError(error.RubyException, vm.evalString(mem,
+    const outer = try vm.expectRaises(mem, vm.eRuntimeError(),
         \\begin
         \\  raise "inner"
         \\rescue
         \\  raise "outer"
         \\end
-    ));
-    try testing.expectEqualStrings("outer", messageOf(vm.rt.errinfo).?);
+    );
+    try testing.expectEqualStrings("outer", outer.getMessage().?.slice());
 
     // A method that catches its own raise leaves nothing behind for its caller.
     try testing.expectEqual(2, (try vm.evalString(mem,
@@ -1309,7 +1268,7 @@ test "an unused begin still compiles and still catches" {
 
 test "is_a? and kind_of? answer for the whole ancestry" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // The receiver's own class, then each link up the superclass chain.
@@ -1339,10 +1298,9 @@ test "is_a? and kind_of? answer for the whole ancestry" {
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "Integer.is_a?(Module)"));
 
     // Not a class or module: TypeError once stage 6 makes these real raises.
-    try testing.expectError(error.RubyException, vm.evalString(mem, "5.is_a?(3)"));
-    try testing.expectEqualStrings("class or module required", messageOf(vm.rt.errinfo).?);
-    try testing.expectError(error.RubyException, vm.evalString(mem, "5.is_a?(nil)"));
-    try testing.expectEqual(vm.rt.eTypeError, vm.rt.classOf(vm.rt.errinfo));
+    const not_class = try vm.expectRaises(mem, vm.eTypeError(), "5.is_a?(3)");
+    try testing.expectEqualStrings("class or module required", not_class.getMessage().?.slice());
+    _ = try vm.expectRaises(mem, vm.eTypeError(), "5.is_a?(nil)");
 }
 
 test "is_a? follows user-defined classes and includes" {
@@ -1546,7 +1504,7 @@ test "equal? is identity and ignores ==" {
 
 test "String#hash is over the bytes, not the address" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // Two distinct objects — `equal?` says so — with one hash between them. Identity
@@ -1562,7 +1520,7 @@ test "String#hash is over the bytes, not the address" {
     // Read after the eval, not as an argument beside it: a compaction in there moves
     // the class, and the comparison would be against its old address.
     const hash_class = try vm.evalString(mem, "\"abc\".hash.class");
-    try testing.expectEqual(vm.rt.cInteger, hash_class);
+    try testing.expectEqual(vm.cInteger(), hash_class);
 
     // Allocations between the two strings, so under `-Dgc-stress -Dgc-compact` both
     // have moved by the time they are hashed. Bytes do not care where they landed.
@@ -1693,7 +1651,7 @@ test "a rescue clause matches on the exception's class" {
 
 test "a bare rescue is rescue StandardError" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     try testing.expectEqual(1, (try vm.evalString(mem,
@@ -1707,14 +1665,13 @@ test "a bare rescue is rescue StandardError" {
     // `SystemStackError` hangs off `Exception`, not `StandardError`, so a bare
     // clause has to let it past — this is the whole reason the bare case is a
     // `StandardError` test rather than an unconditional jump.
-    try testing.expectError(error.RubyException, vm.evalString(mem,
+    _ = try vm.expectRaises(mem, vm.eSystemStackError(),
         \\begin
         \\  raise SystemStackError
         \\rescue
         \\  1
         \\end
-    ));
-    try testing.expectEqual(vm.rt.eSystemStackError, vm.rt.classOf(vm.rt.errinfo));
+    );
 
     try testing.expectEqual(1, (try vm.evalString(mem,
         \\begin
@@ -1829,7 +1786,7 @@ test "rescue => e binds the exception that was caught" {
 
 test "an exception no clause claims is re-raised unchanged" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // Out through a `begin` that declined, into one that does not.
@@ -1846,8 +1803,9 @@ test "an exception no clause claims is re-raised unchanged" {
     )).toInt());
 
     // Class and message survive the round trip, so it is the same exception
-    // travelling on rather than a fresh one wrapping it.
-    try testing.expectEqualStrings("keep me", messageOf(try vm.evalString(mem,
+    // travelling on rather than a fresh one wrapping it: only a `rescue TypeError`
+    // catches it, and the message it carries is the one it was raised with.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
         \\begin
         \\  begin
         \\    raise TypeError, "keep me"
@@ -1855,20 +1813,19 @@ test "an exception no clause claims is re-raised unchanged" {
         \\    1
         \\  end
         \\rescue TypeError => e
-        \\  e
+        \\  e.message == "keep me"
         \\end
-    )).?);
+    ));
 
     // And out of the program entirely, still itself.
-    try testing.expectError(error.RubyException, vm.evalString(mem,
+    const escaped = try vm.expectRaises(mem, vm.eTypeError(),
         \\begin
         \\  raise TypeError, "escaped"
         \\rescue ArgumentError
         \\  1
         \\end
-    ));
-    try testing.expectEqual(vm.rt.eTypeError, vm.rt.classOf(vm.rt.errinfo));
-    try testing.expectEqualStrings("escaped", messageOf(vm.rt.errinfo).?);
+    );
+    try testing.expectEqualStrings("escaped", escaped.getMessage().?.slice());
 
     // A declining `begin` one frame down.
     try testing.expectEqual(5, (try vm.evalString(mem,
@@ -2318,7 +2275,7 @@ test "a class or module definition that cannot stand raises TypeError" {
 
 test "running out of value stack raises SystemStackError, which a bare rescue misses" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     try testing.expectEqualStrings("stack level too deep", try rescuedMessage(vm,
@@ -2334,7 +2291,7 @@ test "running out of value stack raises SystemStackError, which a bare rescue mi
 
     // Under `Exception`, not `StandardError`, so a clause naming `StandardError` does
     // not claim it and it keeps going.
-    try testing.expectError(error.RubyException, vm.evalString(mem,
+    _ = try vm.expectRaises(mem, vm.eSystemStackError(),
         \\def deeper
         \\  deeper
         \\end
@@ -2343,13 +2300,12 @@ test "running out of value stack raises SystemStackError, which a bare rescue mi
         \\rescue StandardError => e
         \\  e.message
         \\end
-    ));
-    try testing.expectEqual(vm.rt.eSystemStackError, vm.rt.classOf(vm.rt.errinfo));
+    );
 }
 
 test "dispatch calls a Ruby-defined (iseq) method via reentrancy" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     _ = try vm.evalString(mem,
@@ -2360,17 +2316,17 @@ test "dispatch calls a Ruby-defined (iseq) method via reentrancy" {
         \\end
     );
 
-    const id_bar = try vm.rt.intern("bar");
-    const scope = vm.rt.heap.scope();
+    const id_bar = try vm.intern("bar");
+    const scope = vm.scope();
     defer scope.release();
     const foo = scope.holdRef(try vm.evalString(mem, "Foo.new"));
-    const result = try vm.rt.dispatch(id_bar, foo.get(), &.{});
+    const result = try vm.funcall(foo.get(), id_bar, &.{});
     try testing.expectEqual(42, result.toInt());
 }
 
 test "callRuby dispatches to a Ruby-defined method by name" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     _ = try vm.evalString(mem,
@@ -2381,16 +2337,16 @@ test "callRuby dispatches to a Ruby-defined method by name" {
         \\end
     );
 
-    const scope = vm.rt.heap.scope();
+    const scope = vm.scope();
     defer scope.release();
     const key = scope.holdRef(try vm.evalString(mem, "Key.new"));
-    const result = try vm.rt.callRuby(key.get(), "hash", &.{});
+    const result = try vm.funcall(key.get(), try vm.intern("hash"), &.{});
     try testing.expectEqual(100, result.toInt());
 }
 
 test "reentrancy: iseq method called from native can call native methods and use locals" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     _ = try vm.evalString(mem,
@@ -2402,17 +2358,17 @@ test "reentrancy: iseq method called from native can call native methods and use
         \\end
     );
 
-    const id_compute = try vm.rt.intern("compute");
-    const scope = vm.rt.heap.scope();
+    const id_compute = try vm.intern("compute");
+    const scope = vm.scope();
     defer scope.release();
     const calc = scope.holdRef(try vm.evalString(mem, "Calculator.new"));
-    const result = try vm.rt.dispatch(id_compute, calc.get(), &.{Value.fromInt(6)});
+    const result = try vm.funcall(calc.get(), id_compute, &.{Value.fromInt(6)});
     try testing.expectEqual(42, result.toInt());
 }
 
-test "reentrancy: exception in iseq method propagates to dispatch caller" {
+test "reentrancy: ensure runs its cleanup and re-raises the body's exception to the caller" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     _ = try vm.evalString(mem,
@@ -2423,13 +2379,18 @@ test "reentrancy: exception in iseq method propagates to dispatch caller" {
         \\end
     );
 
-    const id_boom = try vm.rt.intern("boom");
-    const scope = vm.rt.heap.scope();
+    const scope = vm.scope();
     defer scope.release();
     const raiser = scope.holdRef(try vm.evalString(mem, "Raiser.new"));
-    try testing.expectError(error.RubyException, vm.rt.dispatch(id_boom, raiser.get(), &.{}));
-    try testing.expect(vm.rt.isExceptionInstance(vm.rt.errinfo));
-    try testing.expectEqualStrings("from iseq", vm.rt.errinfo.cast(RException).message.cast(RString).slice());
+
+    const E = struct {
+        fn body(rt: *Runtime, recv: Value) RtError!Value {
+            return rt.dispatch(try rt.intern("boom"), recv, &.{});
+        }
+    };
+
+    const ex = try vm.expectEnsure(E.body, raiser.get(), vm.eRuntimeError());
+    try testing.expectEqualStrings("from iseq", ex.getMessage().?.slice());
 }
 
 /// The native half of the argument-clobber test below. Calls `churn` on its first

@@ -7069,7 +7069,7 @@ test "callBlock invokes a Proc from native code" {
     // allocates between here and the call, so the unrooted `proc` local cannot move.
     const proc = try vm.evalString(mem, "x = 40; ->(y) { x + y }");
     // The path `dispatch` now routes `Proc#call` through.
-    const result = try vm.rt.callRuby(proc, "call", &.{Value.fromInt(2)});
+    const result = try vm.rt.dispatch(try vm.rt.intern("call"), proc, &.{Value.fromInt(2)});
     try testing.expectEqual(@as(i64, 42), result.toInt());
 }
 

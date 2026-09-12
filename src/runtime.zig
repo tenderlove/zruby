@@ -52,9 +52,8 @@ pub const Error = error{
     RubyException,
 };
 
-/// A native (Zig-implemented) method: `(runtime, receiver, args) -> value`. `args`
-/// excludes the receiver. Stored type-erased in an `RMethodDef`; `dispatch` casts back.
 pub const NativeFn = *const fn (*Runtime, Value, []const Value) Error!Value;
+pub const EnsureFn = *const fn (*Runtime, Value) Error!Value;
 
 /// Compile-time bridge from a natural-signature method to the uniform `NativeFn`.
 /// Returns the wrapped function pointer and the arity inferred from the signature
@@ -1266,8 +1265,12 @@ pub const Runtime = struct {
         return (try self.dispatch(self.id_eq, a, &.{b})).isTruthy();
     }
 
-    pub fn dispatch(self: *Runtime, id: SymbolId, recv: Value, args: []const Value) Error!Value {
+    pub fn funcall(self: *Runtime, recv: Value, id: SymbolId, args: []const Value) Error!Value {
         return self.dispatchWithBlock(id, recv, args, .qnil);
+    }
+
+    pub fn dispatch(self: *Runtime, id: SymbolId, recv: Value, args: []const Value) Error!Value {
+        return self.funcall(recv, id, args);
     }
 
     pub fn dispatchWithBlock(self: *Runtime, id: SymbolId, recv: Value, args: []const Value, blk: Value) Error!Value {
@@ -1339,6 +1342,24 @@ pub const Runtime = struct {
     pub fn callRuby(self: *Runtime, recv: Value, name: []const u8, args: []const Value) Error!Value {
         const id = try self.intern(name);
         return self.dispatch(id, recv, args);
+    }
+
+    pub fn ensure(self: *Runtime, b_proc: EnsureFn, data1: Value, e_proc: EnsureFn, data2: Value) Error!Value {
+        if (b_proc(self, data1)) |result| {
+            _ = try e_proc(self, data2);
+            return result;
+        } else |err| {
+            // Hold the in-flight exception across the ensure proc. `errinfo` is a GC
+            // root, but `e_proc` can allocate and relocate the exception object, so a
+            // by-value copy would go stale; a handle re-reads the moved slot. `e_proc`
+            // may also clobber `errinfo` itself (e.g. by rescuing), so we restore it.
+            const scope = self.heap.scope();
+            defer scope.release();
+            const saved = scope.holdRef(self.errinfo);
+            _ = try e_proc(self, data2);
+            self.errinfo = saved.get();
+            return err;
+        }
     }
 
     pub fn newString(self: *Runtime, bytes: []const u8) !Value {
