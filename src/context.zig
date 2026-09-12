@@ -86,12 +86,24 @@ pub const Context = struct {
         return try self.vm.rt.newHash(cap);
     }
 
+    pub fn newString(self: *Context, bytes: []const u8) !Value {
+        return try self.vm.rt.newString(bytes);
+    }
+
     pub fn intern(self: *Context, string: []const u8) !SymbolId {
         return try self.vm.rt.intern(string);
     }
 
+    pub fn defineMethod(self: *Context, class: Value, name: []const u8, comptime f: anytype) !void {
+        return try self.vm.rt.defineMethod(class, name, f);
+    }
+
     pub fn scope(self: *Context) Scope {
         return self.vm.rt.heap.scope();
+    }
+
+    pub fn symbolCount(self: *Context) usize {
+        return self.vm.rt.symbolCount();
     }
 
     pub fn funcall(self: *Context, recv: Value, id: SymbolId, args: []const Value) !Value {

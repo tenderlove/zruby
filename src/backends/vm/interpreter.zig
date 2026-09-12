@@ -1037,10 +1037,39 @@ pub const VM = struct {
                         // A native gets no frame, so `VM.block()` reads its block here.
                         self.ec.passed_block = if (info.flags.has_block) regs[lir.blk_transfer] else .qnil;
                         const func: NativeFn = @ptrFromInt(def.func());
-                        const result = func(self.rt, regs[0], regs[1 .. given + 1]) catch |err| {
+
+                        // Args that fit the register window are contiguous at `arg(1..)`.
+                        // Anything past it the caller spilled just below the frame it set
+                        // up (count at `fp - 1`, last arg at `fp - 2`; a native gets no
+                        // frame, so that is below `sp`). Those two runs are not adjacent,
+                        // so on the overflow path gather them into one contiguous slice at
+                        // the stack top — and root it by bumping `ec.sp`, so the native
+                        // sees a single slice that survives any collection it triggers.
+                        const g: usize = @intCast(given);
+                        const spilled = g + 1 > lir.max_args;
+                        const native_args = if (!spilled) regs[1 .. g + 1] else nb: {
+                            if (sp + g > self.ec.stack.len) {
+                                self.ec.sp = sp;
+                                try self.intoHandler(self.overflow(), cursor, entry_sp);
+                                continue :vm v.opAt(pc);
+                            }
+                            var i: usize = 0;
+                            while (i < g) : (i += 1) {
+                                self.ec.stack[sp + i] = if (i + 1 < lir.max_args)
+                                    regs[i + 1]
+                                else
+                                    self.ec.stack[sp - (g - i + 1)];
+                            }
+                            self.ec.sp = sp + g;
+                            break :nb self.ec.stack[sp .. sp + g];
+                        };
+
+                        const result = func(self.rt, regs[0], native_args) catch |err| {
+                            if (spilled) self.ec.sp = sp;
                             try self.intoHandler(err, cursor, entry_sp);
                             continue :vm v.opAt(pc);
                         };
+                        if (spilled) self.ec.sp = sp;
                         regs[lir.ret] = result;
                         v.reload();
                         pc += 1;
@@ -1633,8 +1662,12 @@ pub const VM = struct {
     }
 
     pub fn callISeqMethodWithBlock(self: *VM, method: Value, recv: Value, args: []const Value, blk: Value) RtError!Value {
-        // `arg(0)` is the receiver, so args get one slot fewer. The compiler
-        // rejects a method this wide, but a variadic native caller never saw it.
+        // `arg(0)` is the receiver, so args get one slot fewer. This re-entrant entry
+        // stages straight into the register window and does not spill, so it caps at
+        // `max_args`. A Ruby call never reaches here — those go through the interpreter's
+        // Call opcode, which spills a wide call to the stack — so only a native caller
+        // can arrive over-wide, and this turns that into a raise rather than an
+        // out-of-bounds write.
         if (args.len + 1 > lir.max_args) {
             return self.rt.raiseWith(self.rt.eArgumentError, "too many arguments for a re-entrant call");
         }

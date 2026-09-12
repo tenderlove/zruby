@@ -858,12 +858,6 @@ pub const Runtime = struct {
         try self.constSet(target, id, val);
     }
 
-    /// Register a native method written with a *natural* Zig signature:
-    /// `fn(*Runtime, recv)`, `fn(*Runtime, recv, a)`, `fn(*Runtime, recv, a, b)`,
-    /// … each extra parameter a `Value`; or `fn(*Runtime, recv, []const Value)`
-    /// for a variadic method. The arity is inferred and a wrapper with the
-    /// uniform `NativeFn` shape is generated at comptime, so method bodies read
-    /// their arguments by name instead of indexing an `args` slice.
     pub fn defineMethod(self: *Runtime, class: Value, name: []const u8, comptime f: anytype) !void {
         const w = comptime nativeWrap(f);
         return self.defineMethodRaw(class, name, w.func, w.arity);
@@ -1360,6 +1354,10 @@ pub const Runtime = struct {
             self.errinfo = saved.get();
             return err;
         }
+    }
+
+    pub fn symbolCount(self: *Runtime) usize {
+        return self.symbols.count();
     }
 
     pub fn newString(self: *Runtime, bytes: []const u8) !Value {
