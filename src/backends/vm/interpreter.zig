@@ -396,12 +396,36 @@ pub const VM = struct {
         return self.ec.passed_block;
     }
 
+    /// True if `fp`'s pushed method is a native — the frames `callerCref`/`callerIseq`
+    /// walk past. Block and iseq-method frames are real Ruby frames and stop the walk.
+    fn nativeFrame(self: *VM, fp: usize) bool {
+        const m = self.ec.stack[fp + frame_method];
+        if (!m.isHeapObject() or m.header().bits.layout != .method) return false;
+        return m.cast(RMethod).body().kind == .native;
+    }
+
+    /// The nearest frame at or above `from` that runs Ruby code (an iseq method or a
+    /// block), skipping native frames. Null once the walk runs off the stack.
+    fn rubyFrameAt(self: *VM, from: usize) ?usize {
+        var fp = from;
+        while (self.nativeFrame(fp)) {
+            const prev = self.ec.stack[fp + frame_prev_fp];
+            if (prev.isNil()) return null;
+            fp = @intCast(prev.toInt());
+        }
+        return fp;
+    }
+
     pub fn callerIseq(self: *VM) ?*RISeq {
-        const fp = self.ec.fp orelse return null;
-        const prev = self.ec.stack[fp + frame_prev_fp];
+        // From a native, `self.ec.fp` is the native's own frame. The Ruby method that
+        // invoked it is the nearest Ruby frame; this reports *that method's* caller — the
+        // frame (and file) it was called from — which is what `require_relative`/`__dir__`
+        // want.
+        const method_fp = self.rubyFrameAt(self.ec.fp orelse return null) orelse return null;
+        const prev = self.ec.stack[method_fp + frame_prev_fp];
         if (prev.isNil()) return null;
-        const prev_fp: usize = @intCast(prev.toInt());
-        return method_mod.codeIseq(self.ec.stack[prev_fp + frame_method]).cast(RISeq);
+        const caller_fp = self.rubyFrameAt(@intCast(prev.toInt())) orelse return null;
+        return method_mod.codeIseq(self.ec.stack[caller_fp + frame_method]).cast(RISeq);
     }
 
     // Get the CallInfo at frame `fp`.
@@ -1029,47 +1053,61 @@ pub const VM = struct {
 
                 switch (def.kind) {
                     .native => {
-                        // Publish `fp`: no frame is pushed for a native call, so a
-                        // native method that inspects its caller's frame (e.g.
-                        // `private` reading the class body's cref) reads it through
-                        // `self.ec.fp`, which `leave` does not otherwise keep current.
-                        self.ec.fp = fp;
-                        // A native gets no frame, so `VM.block()` reads its block here.
-                        self.ec.passed_block = if (info.flags.has_block) regs[lir.blk_transfer] else .qnil;
-                        const func: NativeFn = @ptrFromInt(def.func());
-
-                        // Args that fit the register window are contiguous at `arg(1..)`.
-                        // Anything past it the caller spilled just below the frame it set
-                        // up (count at `fp - 1`, last arg at `fp - 2`; a native gets no
-                        // frame, so that is below `sp`). Those two runs are not adjacent,
-                        // so on the overflow path gather them into one contiguous slice at
-                        // the stack top — and root it by bumping `ec.sp`, so the native
-                        // sees a single slice that survives any collection it triggers.
+                        // A native gets a real frame, so it sits on the stack like any
+                        // callee: a re-entrant call from inside it pushes above it, and
+                        // `callerCref`/`callerIseq` reach the calling Ruby frame through
+                        // `prev_fp`. `ret_pc == 0` marks it (there is no bytecode to
+                        // resume).
                         const g: usize = @intCast(given);
+                        // A spilled call needs its args gathered; a plain one does not, so
+                        // it only needs the header.
                         const spilled = g + 1 > lir.max_args;
-                        const native_args = if (!spilled) regs[1 .. g + 1] else nb: {
-                            if (sp + g > self.ec.stack.len) {
-                                self.ec.sp = sp;
-                                try self.intoHandler(self.overflow(), cursor, entry_sp);
-                                continue :vm v.opAt(pc);
-                            }
+                        const need = frame_header_len + if (spilled) g else 0;
+                        if (sp + need > self.ec.stack.len) {
+                            self.ec.sp = sp;
+                            try self.intoHandler(self.overflow(), cursor, entry_sp);
+                            continue :vm v.opAt(pc);
+                        }
+                        self.ec.stack[sp + frame_prev_fp] = Value.fromInt(@intCast(fp));
+                        self.ec.stack[sp + frame_ret_pc] = Value.fromInt(0);
+                        self.ec.stack[sp + frame_method] = target;
+                        self.ec.stack[sp + frame_block] = if (info.flags.has_block) regs[lir.blk_transfer] else .qnil;
+                        const nfp = sp;
+                        self.ec.fp = nfp;
+                        self.ec.passed_block = self.ec.stack[nfp + frame_block];
+
+                        // The native needs one contiguous, GC-scanned slice of its args.
+                        // When they all fit the register window they already are that — a
+                        // slice of `regs`, which the collector scans — so pass it as-is,
+                        // no copy. Only a spilled call has its args split between the window
+                        // and the caller's overflow below the frame; gather those onto the
+                        // stack (also scanned), not a local buffer, because a native can
+                        // collect while still reading its args (e.g. `sprintf`).
+                        const native_args = if (!spilled) na: {
+                            self.ec.sp = nfp + frame_header_len;
+                            break :na regs[1 .. g + 1];
+                        } else na: {
+                            const nbase = nfp + frame_header_len;
                             var i: usize = 0;
                             while (i < g) : (i += 1) {
-                                self.ec.stack[sp + i] = if (i + 1 < lir.max_args)
+                                self.ec.stack[nbase + i] = if (i + 1 < lir.max_args)
                                     regs[i + 1]
                                 else
-                                    self.ec.stack[sp - (g - i + 1)];
+                                    self.ec.stack[nfp - (g - i + 1)];
                             }
-                            self.ec.sp = sp + g;
-                            break :nb self.ec.stack[sp .. sp + g];
+                            self.ec.sp = nbase + g;
+                            break :na self.ec.stack[nbase .. nbase + g];
                         };
 
+                        const func: NativeFn = @ptrFromInt(def.func());
                         const result = func(self.rt, regs[0], native_args) catch |err| {
-                            if (spilled) self.ec.sp = sp;
+                            self.ec.fp = fp;
+                            self.ec.sp = sp;
                             try self.intoHandler(err, cursor, entry_sp);
                             continue :vm v.opAt(pc);
                         };
-                        if (spilled) self.ec.sp = sp;
+                        self.ec.fp = fp;
+                        self.ec.sp = sp;
                         regs[lir.ret] = result;
                         v.reload();
                         pc += 1;
@@ -1729,10 +1767,11 @@ pub const VM = struct {
 
     /// The cref of the frame that made the currently-running native call — the
     /// lexical scope `private`/`public`/`protected` mutate when called bare. Valid
-    /// only from inside a native method, where `self.ec.fp` was published by the
-    /// `.call` arm before the call and no frame was pushed on top of the caller's.
+    /// only from inside a native method: `self.ec.fp` is the native's own frame, so
+    /// this walks up to the Ruby frame that invoked it.
     pub fn callerCref(self: *VM) Value {
-        return method_mod.codeCref(self.ec.stack[self.ec.fp.? + frame_method]);
+        const caller_fp = self.rubyFrameAt(self.ec.fp.?).?;
+        return method_mod.codeCref(self.ec.stack[caller_fp + frame_method]);
     }
 };
 
