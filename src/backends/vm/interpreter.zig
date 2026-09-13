@@ -3044,6 +3044,7 @@ fn readPositions(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq) ![]const ?l
 
 const testing = std.testing;
 const Context = @import("../../context.zig").Context;
+const RMethodObj = @import("../../method.zig").RMethodObj;
 
 /// Publish hand-written words as an `RISeq`, for the tests whose programs the compiler
 /// will not emit. Takes the pools the way a reader thinks of them — constants as
@@ -3627,39 +3628,31 @@ test "an encoded sequence reports the line of each call it contains" {
 
 test "an encoded sequence has a position for every one of its pcs" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
-    const cfg = try function_mod.compileScope(mem,
-        \\ a = 1
-        \\ b = 2
-        \\ if a > b
-        \\   puts a
-        \\ else
-        \\   puts b
+    const iseq = (try vm.evalString(mem,
+        \\ def fun
+        \\   a = 1
+        \\   b = 2
+        \\   if a > b
+        \\     puts a
+        \\   else
+        \\     puts b
+        \\   end
         \\ end
-    );
-    defer cfg.deinit();
+        \\ method(:fun)
+    )).cast(RMethodObj).entry.cast(RMethod).body().iseq().cast(RISeq);
 
-    const scope = vm.rt.heap.scope();
-    defer scope.release();
-    const iseq = scope.hold(RISeq, try encode(mem, vm.rt, cfg));
-
-    // Total coverage is the whole point of the line program: there is no pc a
-    // backtrace can land on that the sequence cannot answer for, including the ones
-    // that only move registers around.
-    for (0..iseq.ptr().insn_len) |pc| {
-        const pos = iseq.ptr().positionAt(pc) orelse {
+    for (0..iseq.insn_len) |pc| {
+        const pos = iseq.positionAt(pc) orelse {
             std.debug.print("no position for pc {d}\n", .{pc});
             return error.MissingPosition;
         };
-        // The fixture is seven lines and every line of it compiles to something.
         try testing.expect(pos.line >= 1 and pos.line <= 7);
     }
 
-    // And it is cheaper than the words it describes, which is the reason for the
-    // deltas: a fixed-size row per position would be several times this.
-    try testing.expect(iseq.ptr().origin_len < iseq.ptr().insn_len * @sizeOf(u64));
+    try testing.expect(iseq.origin_len < iseq.insn_len * @sizeOf(u64));
 }
 
 test "consecutive pcs from one expression cost one row" {
