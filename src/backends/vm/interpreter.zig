@@ -4830,7 +4830,10 @@ fn flipToSuper(iseq: *RISeq, name: SymbolId) usize {
 
 test "a super call site resumes above the running entry's owner" {
     const mem = testing.allocator;
-    const cfg = try function_mod.compileScope(mem,
+    const vm = try Context.init(mem);
+    defer vm.deinit(mem);
+
+    const iseq = (try vm.compileString(mem,
         \\ class A
         \\   def foo
         \\     10
@@ -4842,25 +4845,20 @@ test "a super call site resumes above the running entry's owner" {
         \\   end
         \\ end
         \\ B.new.foo
-    );
-    defer cfg.deinit();
-
-    const vm = try VM.init(mem);
-    defer vm.deinit(mem);
-
-    const scope = vm.rt.heap.scope();
-    defer scope.release();
-    const iseq = scope.hold(RISeq, try encode(mem, vm.rt, cfg));
+    )).cast(RISeq);
 
     // Without the flip this raises NoMethodError for `placeholder`, so a flip that
     // silently found nothing cannot pass.
-    try testing.expectEqual(1, flipToSuper(iseq.ptr(), try vm.rt.intern("placeholder")));
-    try testing.expectEqual(Value.fromInt(10), try vm.eval(iseq.get()));
+    try testing.expectEqual(1, flipToSuper(iseq, try vm.intern("placeholder")));
+    try testing.expectEqual(Value.fromInt(10), try vm.eval(iseq.toValue()));
 }
 
 test "one module's super site resumes differently for two includers" {
     const mem = testing.allocator;
-    const cfg = try function_mod.compileScope(mem,
+    const vm = try Context.init(mem);
+    defer vm.deinit(mem);
+
+    const iseq = (try vm.compileString(mem,
         \\ module M
         \\   def foo
         \\     placeholder
@@ -4883,26 +4881,22 @@ test "one module's super site resumes differently for two includers" {
         \\   include M
         \\ end
         \\ C.new.foo + D.new.foo * 10
-    );
-    defer cfg.deinit();
+    )).cast(RISeq);
 
-    const vm = try VM.init(mem);
-    defer vm.deinit(mem);
-
-    const scope = vm.rt.heap.scope();
-    defer scope.release();
-    const iseq = scope.hold(RISeq, try encode(mem, vm.rt, cfg));
-    try testing.expectEqual(1, flipToSuper(iseq.ptr(), try vm.rt.intern("placeholder")));
+    try testing.expectEqual(1, flipToSuper(iseq, try vm.intern("placeholder")));
 
     // One entry cell in `M`'s table, reached from two chains, resuming at `A` for one
     // receiver and `B` for the other. 1 + 2*10. Anything that derived the resume point
     // from the entry alone would answer the same class twice.
-    try testing.expectEqual(Value.fromInt(21), try vm.eval(iseq.get()));
+    try testing.expectEqual(Value.fromInt(21), try vm.eval(iseq.toValue()));
 }
 
 test "a super call site forwards the arguments at its own site" {
     const mem = testing.allocator;
-    const cfg = try function_mod.compileScope(mem,
+    const vm = try Context.init(mem);
+    defer vm.deinit(mem);
+
+    const iseq = (try vm.compileString(mem,
         \\ class A
         \\   def foo x
         \\     x + 1
@@ -4914,25 +4908,21 @@ test "a super call site forwards the arguments at its own site" {
         \\   end
         \\ end
         \\ B.new.foo 2
-    );
-    defer cfg.deinit();
+    )).cast(RISeq);
 
-    const vm = try VM.init(mem);
-    defer vm.deinit(mem);
-
-    const scope = vm.rt.heap.scope();
-    defer scope.release();
-    const iseq = scope.hold(RISeq, try encode(mem, vm.rt, cfg));
-    try testing.expectEqual(1, flipToSuper(iseq.ptr(), try vm.rt.intern("placeholder")));
+    try testing.expectEqual(1, flipToSuper(iseq, try vm.intern("placeholder")));
 
     // The arity check runs against `A#foo`'s def, so a `super` whose argc did not
     // survive the flag would raise ArgumentError rather than return 21.
-    try testing.expectEqual(Value.fromInt(21), try vm.eval(iseq.get()));
+    try testing.expectEqual(Value.fromInt(21), try vm.eval(iseq.toValue()));
 }
 
 test "a super call site reaches a private method above it" {
     const mem = testing.allocator;
-    const cfg = try function_mod.compileScope(mem,
+    const vm = try Context.init(mem);
+    defer vm.deinit(mem);
+
+    const iseq = (try vm.compileString(mem,
         \\ class A
         \\   def foo
         \\     7
@@ -4945,21 +4935,14 @@ test "a super call site reaches a private method above it" {
         \\   end
         \\ end
         \\ B.new.foo
-    );
-    defer cfg.deinit();
+    )).cast(RISeq);
 
-    const vm = try VM.init(mem);
-    defer vm.deinit(mem);
-
-    const scope = vm.rt.heap.scope();
-    defer scope.release();
-    const iseq = scope.hold(RISeq, try encode(mem, vm.rt, cfg));
-    try testing.expectEqual(1, flipToSuper(iseq.ptr(), try vm.rt.intern("placeholder")));
+    try testing.expectEqual(1, flipToSuper(iseq, try vm.intern("placeholder")));
 
     // `private` plus `super` is the ordinary way to wrap an inherited private method,
     // so the visibility check must not apply here. It is skipped because a `super`
     // site is a self call, not because the arm tests the flag a second time.
-    try testing.expectEqual(Value.fromInt(7), try vm.eval(iseq.get()));
+    try testing.expectEqual(Value.fromInt(7), try vm.eval(iseq.toValue()));
 }
 
 test "a super call site with no method above it raises NoMethodError" {

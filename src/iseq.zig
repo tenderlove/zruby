@@ -301,6 +301,10 @@ pub const RISeq = struct {
         return bufferSlice(self.call_infos);
     }
 
+    pub fn toValue(self: *RISeq) Value {
+        return Value.fromHeapPtr(self);
+    }
+
     /// This method's declared keyword names, sorted by name, each a symbol `Value`.
     /// Empty for a method with no keyword parameters.
     pub fn kwNameSlice(self: *RISeq) []Value {
