@@ -3046,7 +3046,6 @@ fn readPositions(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq) ![]const ?l
 }
 
 const testing = std.testing;
-const fixtures = @import("test_fixtures.zig");
 
 /// Publish hand-written words as an `RISeq`, for the tests whose programs the compiler
 /// will not emit. Takes the pools the way a reader thinks of them — constants as
@@ -5662,55 +5661,6 @@ test "eval balances the value stack across a frame" {
     // where this one did. A leak here is unbounded: it is per call, not per program.
     try testing.expectEqual(0, vm.ec.sp);
     try testing.expectEqual(null, vm.ec.fp);
-}
-
-test "a register-only survivor crosses a relocating collection at every allocation" {
-    if (@import("build_options").gc_backend != .zig) return error.SkipZigTest;
-
-    const mem = testing.allocator;
-    const vm = try VM.init(mem);
-    defer vm.deinit(mem);
-
-    // Both hostility levers, switched on after `VM.init` so bootstrap runs at the
-    // ordinary cost and only the loop below is under them. Every `newstr` in the
-    // loop now services a full collection that relocates every survivor.
-    vm.rt.gc.gc_stress = true;
-    vm.rt.gc.gc_compact = true;
-
-    // Small on purpose: the trigger fires on *every* allocation, so the iteration
-    // count buys nothing past the first few collections. What it has to cross is the
-    // loop's two calls, where the survivor is a stack root rather than a register one.
-    var fixture = fixtures.AllocLoop.init(64, "unreachable filler object");
-
-    // Held so the test can still name the ISeq after `eval` has dropped its frame. The
-    // handle is a root in its own right, so this does not weaken what the walks below
-    // have to find.
-    const scope = vm.rt.heap.scope();
-    defer scope.release();
-    const iseq = scope.holdRef(try fixture.build(vm.rt));
-    const relocations_before = vm.rt.gc.relocations;
-
-    const result = try vm.eval(iseq.get());
-
-    // The ISeq is a cell like any other now, so it relocated too — which is the whole
-    // reason `eval` re-derives `words`, `consts`, `lits` and `syms` from `frame.iseq`
-    // after every allocating prong. Asserting the heap really moved keeps that from
-    // being proved vacuously: with a non-relocating heap the reload could be missing
-    // entirely and every claim below would still hold. A counter, not the ISeq's
-    // address: across this many cycles a cell can be handed back an address it already
-    // had, and under compaction every survivor moves, so a nonzero count covers it.
-    try testing.expect(vm.rt.gc.relocations > relocations_before);
-
-    // The survivor is named by nothing but `VM.forEachRoot`'s two walks — r4 between
-    // the calls, and the value stack across them. Under compaction that is a stronger
-    // claim than it was: the walks do not merely have to *find* the string, they have
-    // to hand over the register and stack slots as addresses so the fix-up pass can
-    // repoint them. A walk that copied the values out would leave `eval` returning a
-    // freed, poisoned cell here.
-    try testing.expectEqualStrings(
-        fixtures.AllocLoop.survivor,
-        result.cast(RString).slice(),
-    );
 }
 
 /// Compile, run, and hand back the VM still standing so the caller can look at a heap

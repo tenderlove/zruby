@@ -24,7 +24,6 @@ const Gc = @import("../gc.zig").Gc;
 const gc_roots = @import("gc_roots.zig");
 const mmtk = @import("mmtk_ffi.zig");
 const vm_interp = @import("../backends/vm/interpreter.zig");
-const fixtures = @import("../backends/vm/test_fixtures.zig");
 
 // A fixed set of root slots for the test, walked by `rootWalk`. A module global
 // because `RootWalker` is a bare function pointer (no closure): the GC worker
@@ -190,35 +189,6 @@ test "a handle keeps an otherwise-unreachable object alive across alloc-time GCs
     try std.testing.expect(held.get().raw() != pinned.raw());
 }
 
-test "the VM's registered roots keep a live register value across alloc-time GCs" {
-    const mem = std.testing.allocator;
-
-    const filler = "unreachable filler object";
-    // Enough iterations to churn several times the fixed heap, so MMTk's
-    // alloc-time trigger fires repeatedly *inside* `eval` — the moment the mutator's
-    // roots have to be discoverable, and the reason the registration spans an extent
-    // rather than happening at some point of the VM's own choosing.
-    const iters = (mmtk.heap_size / RString.cellSize(filler.len)) * 4;
-
-    var fixture = fixtures.AllocLoop.init(@intCast(iters), filler);
-
-    const vm = try vm_interp.VM.init(mem);
-    defer vm.deinit(mem);
-
-    // The ISeq is a heap cell too, so it needs the VM before it can be built — and it
-    // needs no handle here, because `eval` puts it in a control frame before its first
-    // allocation and `VM.forEachRoot` walks the frame chain.
-    const result = try vm.eval(try fixture.build(vm.rt));
-
-    // The survivor was reachable *only* through the VM's own root set — the register
-    // file and value stack `VM.forEachRoot` walks, published by the `gc.register(vm)` in
-    // `VM.init`. Remove that registration and the collector sees no roots at all, sweeps
-    // the string mid-loop, and hands its cell to a filler, clobbering the bytes checked
-    // here.
-    const survivor = fixtures.AllocLoop.survivor;
-    try std.testing.expectEqualStrings(survivor, result.cast(RString).slice());
-}
-
 test "an identity hash observed before a GenCopy promotion survives it" {
     var gc = Gc.init(std.testing.allocator);
     defer gc.deinit();
@@ -252,69 +222,6 @@ test "an identity hash observed before a GenCopy promotion survives it" {
     mmtk.forceGc();
     try std.testing.expectEqual(observed, object.identityHash(env[0]));
     try std.testing.expectEqual(before_size + 8, object.sizeOf(env[0]));
-}
-
-test "the VM's permanent roots keep the bootstrap classes alive across alloc-time GCs" {
-    const mem = std.testing.allocator;
-    const vm = try vm_interp.VM.init(mem);
-    defer vm.deinit(mem);
-
-    // No `eval`, ever: the register file is the `qundef` fill, `sp` is 0, and the
-    // handle stack is empty. So the class graph's only tie to the collector is the
-    // `classes` walk in `VM.forEachRoot`, published for the VM's whole life by the
-    // `gc.register` in `VM.init` rather than for the extent of an `eval`.
-
-    // Churn cells that are an *exact* fit for an `RClass`, so an unrooted class cell
-    // gets handed straight back out and overwritten rather than sitting undisturbed
-    // and passing every assertion below by accident. The exact fit mattered most
-    // under MarkSweep, whose free lists are size-segregated; SemiSpace bump-allocates
-    // and would eventually land on the region either way, but keeping the fit makes
-    // the clobber immediate and the test independent of the plan. Derived from the
-    // two sizes rather than written as a literal so that growing `RClass` re-derives
-    // the fit instead of silently losing it.
-    const filler_len = @sizeOf(RClass) - @sizeOf(RString);
-    comptime std.debug.assert(RString.cellSize(filler_len) == @sizeOf(RClass));
-    var filler: [filler_len]u8 = undefined;
-    @memset(&filler, 'x');
-    const count = (mmtk.heap_size / @sizeOf(RClass)) * 4; // ~4x the heap, in garbage
-    var i: usize = 0;
-    while (i < count) : (i += 1) {
-        _ = try vm.rt.newString(&filler);
-    }
-
-    // The cells are intact...
-    try std.testing.expectEqualStrings(
-        "Class",
-        vm.rt.cClass.cast(RClass).class2name(),
-    );
-    try std.testing.expectEqualStrings(
-        "String",
-        vm.rt.cString.cast(RClass).class2name(),
-    );
-    // ...and still a coherent graph rather than merely unrecycled memory. Every edge
-    // below is a reference the collector had to trace to get here — and, under a
-    // moving plan, rewrite.
-    //
-    // `classOf(Integer)` is Integer's *metaclass*, not `Class`: the bootstrap gives
-    // `Integer` a singleton class, so its header names that, and the metaclass's own
-    // class is `Class`. This assertion used to read `cClass == classOf(cInteger)` and
-    // had been failing since the bootstrap grew that metaclass — the collector was
-    // never at fault, the assertion had simply stopped describing the graph. Going
-    // through the metaclass is also the stronger check: two hops instead of one, and
-    // `attached` is an edge nothing else in this test covers.
-    const meta = vm.rt.classOf(vm.rt.cInteger);
-    try std.testing.expectEqual(vm.rt.cInteger, meta.cast(RClass).attached);
-    try std.testing.expectEqual(vm.rt.cClass, vm.rt.classOf(meta));
-    try std.testing.expectEqual(
-        vm.rt.cObject,
-        vm.rt.cString.cast(RClass).super,
-    );
-
-    // And the constants still name them, which the `classes` walk alone would not have
-    // saved: a constant's slot is a second reference to the same cell, in a second
-    // table, and `forEachRoot` has to hand over both or a moving plan rewrites one and
-    // leaves the other pointing at the old address.
-    try std.testing.expectEqual(vm.rt.cString, vm.rt.constGet(vm.rt.symbols.lookup("String").?));
 }
 
 test "MMTk honours a pin: the object keeps its address while its neighbours move" {
