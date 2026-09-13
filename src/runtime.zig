@@ -1319,6 +1319,10 @@ pub const Runtime = struct {
         );
     }
 
+    pub fn id2name(self: *Runtime, id: SymbolId) []const u8 {
+        return self.symbols.nameOf(id);
+    }
+
     pub fn exportMethod(self: *Runtime, class: Value, id: SymbolId, visi: RMethod.Visibility) !void {
         const found = self.findInstanceMethod(class, id) orelse
             return self.raiseUndefinedMethod(class, id);

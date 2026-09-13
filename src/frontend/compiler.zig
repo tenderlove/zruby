@@ -46,6 +46,10 @@ pub const Compiler = struct {
         return try Compiler.compileStringNamed(allocator, rt, code, "-e");
     }
 
+    pub fn compileStringWithPath(allocator: std.mem.Allocator, rt: *Runtime, path: []const u8, code: []const u8) !Value {
+        return try Compiler.compileStringNamed(allocator, rt, code, path);
+    }
+
     pub fn compileStringNamed(allocator: std.mem.Allocator, rt: *Runtime, code: []const u8, path: []const u8) !Value {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();

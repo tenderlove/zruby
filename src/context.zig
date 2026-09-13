@@ -129,6 +129,10 @@ pub const Context = struct {
         return self.vm.rt.cHash;
     }
 
+    pub fn constGet(self: *Context, id: SymbolId) ?Value {
+        return self.vm.rt.constGet(id);
+    }
+
     pub fn compileString(self: *Context, mem: std.mem.Allocator, code: []const u8) !Value {
         return try Compiler.compileString(mem, self.vm.rt, code);
     }
@@ -161,6 +165,10 @@ pub const Context = struct {
         return try self.vm.evalString(allocator, code);
     }
 
+    pub fn evalStringWithPath(self: *Context, allocator: std.mem.Allocator, path: []const u8, code: []const u8) !Value {
+        return try self.vm.evalStringWithPath(allocator, path, code);
+    }
+
     pub fn newHash(self: *Context, cap: usize) !Value {
         return try self.vm.rt.newHash(cap);
     }
@@ -183,6 +191,10 @@ pub const Context = struct {
 
     pub fn symbolCount(self: *Context) usize {
         return self.vm.rt.symbolCount();
+    }
+
+    pub fn id2name(self: *Context, id: SymbolId) []const u8 {
+        return self.vm.rt.id2name(id);
     }
 
     pub fn funcall(self: *Context, recv: Value, id: SymbolId, args: []const Value) !Value {

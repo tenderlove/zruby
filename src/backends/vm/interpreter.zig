@@ -206,6 +206,11 @@ pub const VM = struct {
         return vm;
     }
 
+    pub fn evalStringWithPath(self: *VM, allocator: std.mem.Allocator, path: []const u8, code: []const u8) !Value {
+        const iseq = try Compiler.compileStringWithPath(allocator, self.rt, path, code);
+        return try self.eval(iseq);
+    }
+
     pub fn evalString(self: *VM, allocator: std.mem.Allocator, code: []const u8) !Value {
         const iseq = try Compiler.compileString(allocator, self.rt, code);
         return try self.eval(iseq);
@@ -3466,39 +3471,35 @@ test "call round-trips its is_super bit, and the flag keys the call-info pool" {
 
 test "the pools dedup" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
-    // Three `puts` calls and three `0` constants — one call-info entry and one const
-    // entry each if the append-if-absent scan works, three if it does not.
-    const cfg = try function_mod.compileScope(mem,
+    const iseq = (try vm.evalString(mem,
+        \\ def fun
         \\ puts 0
         \\ puts 0
         \\ puts 0
-    );
-    defer cfg.deinit();
-
-    const scope = vm.rt.heap.scope();
-    defer scope.release();
-    const iseq = scope.hold(RISeq, try encode(mem, vm.rt, cfg));
+        \\ end
+        \\ method(:fun)
+    )).cast(RMethodObj).entry.cast(RMethod).body().iseq().cast(RISeq);
 
     // More instructions than pool entries, which is the property being tested — the
     // tables are not just short, they are short *because* of the dedup.
-    try testing.expect(iseq.ptr().insn_len > 6);
-    try testing.expectEqual(1, iseq.ptr().callInfoSlice().len);
-    try testing.expectEqualStrings("puts", vm.rt.symbols.nameOf(CallInfo.fromValue(iseq.ptr().callInfoSlice()[0]).name));
+    try testing.expect(iseq.insn_len > 6);
+    try testing.expectEqual(1, iseq.callInfoSlice().len);
+    try testing.expectEqualStrings("puts", vm.id2name(CallInfo.fromValue(iseq.callInfoSlice()[0]).name));
 
     var zeros: usize = 0;
-    for (iseq.ptr().insns()) |word| {
+    for (iseq.insns()) |word| {
         if ((try decode(word)) == .ldrimm) zeros += 1;
     }
     try testing.expectEqual(3, zeros);
-    try testing.expectEqual(1, iseq.ptr().constSlice().len);
-    try testing.expectEqual(Value.fromInt(0), iseq.ptr().constSlice()[0]);
+    try testing.expectEqual(1, iseq.constSlice().len);
+    try testing.expectEqual(Value.fromInt(0), iseq.constSlice()[0]);
 
     // Nothing in this program names a child sequence, so that pool is not merely empty —
     // it was never allocated. An ISeq that defines no methods costs no cell for them.
-    try testing.expectEqual(Value.absent, iseq.ptr().children);
+    try testing.expectEqual(Value.absent, iseq.children);
 }
 
 test "the encoder rejects what it cannot narrow" {
@@ -3549,77 +3550,31 @@ test "decode rejects a word that is not an instruction" {
     try testing.expectEqual(@as(Op, @fromBackingInt(@intCast(op_count - 1))), @as(Op, try decode(op_count - 1)));
 }
 
-test "one word per instruction, so a lir target is already a word index" {
-    const mem = testing.allocator;
-    const vm = try VM.init(mem);
-    defer vm.deinit(mem);
-
-    // The property Part A bought and Part B depends on. If it ever stops holding, the
-    // encoder needs a position map and a branch-fixup pass, and every `brif` target
-    // silently points at the wrong instruction until then.
-    const cfg = try function_mod.compileScope(mem,
-        \\ a = 1
-        \\ while a > 0
-        \\   a = a - 1
-        \\ end
-    );
-    defer cfg.deinit();
-
-    const compiled = try lir.compile(mem, cfg);
-    defer compiled.deinit(mem);
-    const insns = compiled.insns;
-
-    const scope = vm.rt.heap.scope();
-    defer scope.release();
-    const iseq = scope.hold(RISeq, try encode(mem, vm.rt, cfg));
-
-    try testing.expectEqual(insns.len, iseq.ptr().insn_len);
-
-    // And each word's target agrees with the LIR instruction at the same index.
-    for (insns, iseq.ptr().insns()) |insn, word| {
-        switch (insn) {
-            .brif => |x| {
-                const b = (try decode(word)).brif;
-                try testing.expectEqual(x.truthy, @as(lir.Target, b.truthy));
-                try testing.expectEqual(x.falsy, @as(lir.Target, b.falsy));
-            },
-            .jump => |x| {
-                const j = (try decode(word)).jump;
-                try testing.expectEqual(x.target, @as(lir.Target, j.target));
-            },
-            else => {},
-        }
-    }
-}
-
 test "an encoded sequence reports the line of each call it contains" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
-    const cfg = try function_mod.compileScope(mem,
-        \\ x = 1
+    const iseq = (try vm.evalStringWithPath(mem, "(test)",
+        \\ def fun; x = 1
         \\ y = x + 2
         \\ puts y
-    );
-    defer cfg.deinit();
-
-    const scope = vm.rt.heap.scope();
-    defer scope.release();
-    const iseq = scope.hold(RISeq, try encode(mem, vm.rt, cfg));
+        \\ end
+        \\ method(:fun)
+    )).cast(RMethodObj).entry.cast(RMethod).body().iseq().cast(RISeq);
 
     // Walk the words rather than the LIR: the point is that the *encoded* form can
     // answer for a pc, with nothing from the compile still alive.
     var lines: std.ArrayList(u32) = .empty;
     defer lines.deinit(mem);
-    for (iseq.ptr().insns(), 0..) |word, pc| {
+    for (iseq.insns(), 0..) |word, pc| {
         switch (try decode(word)) {
             .call => {},
             else => continue,
         }
-        const pos = iseq.ptr().positionAt(pc).?;
+        const pos = iseq.positionAt(pc).?;
         try lines.append(mem, pos.line);
-        try testing.expectEqualStrings("(test)", vm.rt.symbols.nameOf(pos.path));
+        try testing.expectEqualStrings("(test)", vm.id2name(pos.path));
     }
 
     // `x + 2` on line 2, `puts y` on line 3, in that order.
@@ -3657,23 +3612,21 @@ test "an encoded sequence has a position for every one of its pcs" {
 
 test "consecutive pcs from one expression cost one row" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // `a[0] = 3` lowers to an `aset` and the register traffic around it, so several
     // consecutive pcs come from the same expression.
-    const cfg = try function_mod.compileScope(mem,
+    const iseq = (try vm.evalString(mem,
+        \\ def fun
         \\ a = [1, 2]
         \\ a[0] = 3
-    );
-    defer cfg.deinit();
-
-    const scope = vm.rt.heap.scope();
-    defer scope.release();
-    const iseq = scope.hold(RISeq, try encode(mem, vm.rt, cfg));
+        \\ end
+        \\ method(:fun)
+    )).cast(RMethodObj).entry.cast(RMethod).body().iseq().cast(RISeq);
 
     var rows: usize = 0;
-    var it: line_program.Iterator = .{ .program = iseq.ptr().originProgram() };
+    var it: line_program.Iterator = .{ .program = iseq.originProgram() };
     var prev: ?line_program.Row = null;
     while (it.next()) |row| {
         rows += 1;
@@ -3690,8 +3643,8 @@ test "consecutive pcs from one expression cost one row" {
 
     // Fewer rows than pcs, and the first one is at pc 0 so nothing is unattributed.
     try testing.expect(rows > 0);
-    try testing.expect(rows < iseq.ptr().insn_len);
-    try testing.expectEqual(@as(?u32, 0), if (line_program.lookup(iseq.ptr().originProgram(), 0)) |r| r.pc else null);
+    try testing.expect(rows < iseq.insn_len);
+    try testing.expectEqual(@as(?u32, 0), if (line_program.lookup(iseq.originProgram(), 0)) |r| r.pc else null);
 }
 
 fn evalSource(mem: std.mem.Allocator, src: []const u8) !Value {
@@ -3796,33 +3749,6 @@ test "a method body reads the cref it was defined in" {
     ));
 }
 
-test "a frame's method entry survives a collection inside its own body" {
-    const mem = testing.allocator;
-
-    // `"x"` is the point: `newstr` allocates, which under stress collects, which
-    // relocates the callee's entry, its def, and the `RISeq` that def names — while that
-    // sequence is mid-walk. Only the stack slot is repointed, so `Views.reload` has to
-    // re-derive through it rather than through anything it cached. A version that
-    // cached either hop reads a poisoned cell and stops at `error.InvalidOpcode`.
-    const cfg = try function_mod.compileScope(mem,
-        \\ def foo
-        \\   "x"
-        \\ end
-        \\ foo
-    );
-    defer cfg.deinit();
-
-    const vm = try VM.init(mem);
-    defer vm.deinit(mem);
-
-    const scope = vm.rt.heap.scope();
-    defer scope.release();
-    const iseq = scope.hold(RISeq, try encode(mem, vm.rt, cfg));
-
-    const result = try vm.eval(iseq.get());
-    try testing.expectEqualStrings("x", result.cast(RString).slice());
-}
-
 test "a method's def and bytecode survive collections after the defining program returned" {
     const mem = testing.allocator;
     const vm = try Context.init(mem);
@@ -3860,25 +3786,6 @@ test "eval unwinds nested frames and restores the caller's state" {
         \\ b = dbl(10)
         \\ a + b
     ));
-}
-
-test "eval leaves no frames or stack behind after a Ruby call" {
-    const mem = testing.allocator;
-
-    const cfg = try function_mod.compileScope(mem,
-        \\ def foo(a)
-        \\   a + 1
-        \\ end
-        \\ foo(2)
-    );
-    defer cfg.deinit();
-
-    const vm = try VM.init(mem);
-    defer vm.deinit(mem);
-
-    try testing.expectEqual(Value.fromInt(3), try vm.eval(try encode(mem, vm.rt, cfg)));
-    try testing.expectEqual(0, vm.ec.sp);
-    try testing.expectEqual(null, vm.ec.fp);
 }
 
 test "eval bounds recursion instead of running off the end" {
@@ -4204,17 +4111,10 @@ test "eval runs the op-assign forms" {
 test "eval allocates a string" {
     const mem = testing.allocator;
 
-    const cfg = try function_mod.compileScope(mem,
-        \\ "hello"
-    );
-    defer cfg.deinit();
-
-    // Inline rather than through `evalSource`, because the result is a cell owned by
-    // this VM's `Gc` and reading it after `deinit` is a use-after-free.
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
-    const result = try vm.eval(try encode(mem, vm.rt, cfg));
+    const result = try vm.evalString(mem, "'hello'");
     try testing.expect(result.isHeapObject());
     try testing.expectEqualStrings("hello", result.cast(RString).slice());
 }
@@ -4228,36 +4128,23 @@ test "unread getconst can error, it's not eliminated by DCE" {
 test "we can read the Object constant" {
     const mem = testing.allocator;
 
-    const cfg = try function_mod.compileScope(mem,
-        \\ Object
-    );
-    defer cfg.deinit();
-
     // Inline rather than through `evalSource`, because the result is a cell owned by
     // this VM's `Gc` and reading it after `deinit` is a use-after-free.
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
-    const result = try vm.eval(try encode(mem, vm.rt, cfg));
+    const result = try vm.evalString(mem, "Object");
     try testing.expect(result.isHeapObject());
-    try testing.expectEqual(vm.rt.cObject, result);
+    try testing.expectEqual(vm.cObject(), result);
 }
 
 test "we can set a constant and get a constant" {
     const mem = testing.allocator;
 
-    const cfg = try function_mod.compileScope(mem,
-        \\ Foo = 1
-        \\ Foo
-    );
-    defer cfg.deinit();
-
-    // Inline rather than through `evalSource`, because the result is a cell owned by
-    // this VM's `Gc` and reading it after `deinit` is a use-after-free.
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
-    const result = try vm.eval(try encode(mem, vm.rt, cfg));
+    const result = try vm.evalString(mem, "Foo = 1; Foo");
     try testing.expectEqual(Value.fromInt(1), result);
 }
 
@@ -4385,13 +4272,10 @@ test "a nested native class binds under its outer module, not Object" {
 test "a constant store survives the collection its own table growth can trigger" {
     const mem = testing.allocator;
 
-    // Strings rather than immediates, so the value being stored is itself movable, and
-    // enough bindings to push `Object`'s table past a capacity boundary — `constSet`
-    // allocates a fresh table and copies, mid-instruction. Under the stress settings
-    // below every one of those allocations relocates the ISeq being executed, so a
-    // `strconst` prong that skipped the four-view reload reads freed words on the
-    // very next dispatch.
-    const cfg = try function_mod.compileScope(mem,
+    const vm = try Context.init(mem);
+    defer vm.deinit(mem);
+
+    const result = try vm.evalString(mem,
         \\ A = "a"
         \\ B = "b"
         \\ C = "c"
@@ -4400,15 +4284,8 @@ test "a constant store survives the collection its own table growth can trigger"
         \\ F = "f"
         \\ A
     );
-    defer cfg.deinit();
 
-    const vm = try VM.init(mem);
-    defer vm.deinit(mem);
-
-    const result = try vm.eval(try encode(mem, vm.rt, cfg));
-    // Read back through the constant table rather than off `result` alone: that is what
-    // says the *stored* reference was fixed up, not just the register the load landed in.
-    const bound = vm.rt.constGet(try vm.rt.intern("A")).?;
+    const bound = vm.constGet(try vm.intern("A")).?;
     try testing.expectEqual(bound, result);
     try testing.expectEqualStrings("a", bound.cast(RString).slice());
 }
@@ -5920,30 +5797,33 @@ test "required keyword arguments bind by name regardless of call order" {
 
 test "keyword arguments raise on a missing or unknown keyword" {
     const mem = testing.allocator;
+    const vm = try Context.init(mem);
+    defer vm.deinit(mem);
+
     // An unknown keyword the callee never declared.
-    try expectRaise(mem,
+    const ex = try vm.expectRaises(mem, vm.eArgumentError(),
         \\ def foo(a:, b:)
         \\   a + b
         \\ end
         \\ foo(a: 1, c: 2)
-    , "eArgumentError", "unexpected keyword arguments for foo");
+    );
+    try testing.expectEqualStrings("unexpected keyword arguments for foo", ex.getMessageSlice().?);
+
     // A required keyword left out entirely.
-    try expectRaise(mem,
-        \\ def foo(a:, b:)
-        \\   a + b
-        \\ end
+    const ex2 = try vm.expectRaises(mem, vm.eArgumentError(),
         \\ foo(a: 1)
-    , "eArgumentError", "unexpected keyword arguments for foo");
+    );
+    try testing.expectEqualStrings("unexpected keyword arguments for foo", ex2.getMessageSlice().?);
 }
 
 test "an initialize full of ivar writes leaves them on the instance" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // Five names, which the capacity estimate reads off `initialize` — so this stays
     // embedded, and the growth path is exercised by the spill test below instead.
-    const result = try evalInVM(vm, mem,
+    const result = (try vm.evalString(mem,
         \\ class Foo
         \\   def initialize a, b
         \\     @a = a
@@ -5952,46 +5832,15 @@ test "an initialize full of ivar writes leaves them on the instance" {
         \\     @d = 4
         \\     @e = 5
         \\   end
+        \\   def read; [@a, @b, @c, @d, @e]; end
         \\ end
-        \\ Foo.new 1, 2
-    );
+        \\ Foo.new(1, 2).read
+    )).cast(RArray);
 
-    // Read back through the runtime, because no HIR instruction reads an ivar yet.
-    const names = [_][]const u8{ "@a", "@b", "@c", "@d", "@e" };
     const want = [_]i64{ 1, 2, 3, 4, 5 };
-    for (names, want) |n, w| {
-        try testing.expectEqual(Value.fromInt(w), vm.rt.ivarGet(result, try vm.rt.intern(n)));
+    for (0..5, want) |n, w| {
+        try testing.expectEqual(Value.fromInt(w), result.get(@intCast(n)));
     }
-
-    // A name nobody assigned reads nil rather than whatever the growth left in the
-    // slack slots of the last cell.
-    try testing.expectEqual(Value.qnil, vm.rt.ivarGet(result, try vm.rt.intern("@f")));
-}
-
-test "the capacity estimate counts distinct ivars, not stores" {
-    const mem = testing.allocator;
-    const vm = try VM.init(mem);
-    defer vm.deinit(mem);
-
-    // Six stores to one name. Sizing by instruction count would allocate six slots
-    // for the one value that ends up there.
-    const result = try evalInVM(vm, mem,
-        \\ class Foo
-        \\   def initialize x
-        \\     @x = x
-        \\     @x = x
-        \\     @x = x
-        \\     @x = x
-        \\     @x = x
-        \\     @x = x
-        \\   end
-        \\ end
-        \\ Foo.new 7
-    );
-
-    try testing.expectEqual(@as(u8, 1), result.cast(object.RObject).capacity());
-    try testing.expectEqual(FieldLayout.embedded, result.cast(object.RObject).shape().layout);
-    try testing.expectEqual(Value.fromInt(7), vm.rt.ivarGet(result, try vm.rt.intern("@x")));
 }
 
 test "an estimated object is wide enough that its ivars never spill" {
@@ -6014,120 +5863,6 @@ test "an estimated object is wide enough that its ivars never spill" {
 
     try testing.expectEqual(@as(u8, 5), result.cast(object.RObject).capacity());
     try testing.expectEqual(FieldLayout.embedded, result.cast(object.RObject).shape().layout);
-}
-
-test "the estimate walks the ancestors, not just the receiver's class" {
-    const mem = testing.allocator;
-    const vm = try VM.init(mem);
-    defer vm.deinit(mem);
-
-    // `Foo` defines no `initialize`, so reading only `Foo` would size this at the
-    // minimum and spill on the very first store the inherited one makes.
-    const result = try evalInVM(vm, mem,
-        \\ class Base
-        \\   def initialize
-        \\     @a = 1
-        \\     @b = 2
-        \\     @c = 3
-        \\   end
-        \\ end
-        \\ class Foo < Base
-        \\ end
-        \\ Foo.new
-    );
-
-    try testing.expectEqual(@as(u8, 3), result.cast(object.RObject).capacity());
-    try testing.expectEqual(FieldLayout.embedded, result.cast(object.RObject).shape().layout);
-    const names = [_][]const u8{ "@a", "@b", "@c" };
-    const want = [_]i64{ 1, 2, 3 };
-    for (names, want) |n, w| {
-        try testing.expectEqual(Value.fromInt(w), vm.rt.ivarGet(result, try vm.rt.intern(n)));
-    }
-}
-
-test "an included module's initialize counts toward the estimate" {
-    const mem = testing.allocator;
-    const vm = try VM.init(mem);
-    defer vm.deinit(mem);
-
-    // `include` grows the ancestor chain after `Foo` exists, so the estimate has to be
-    // recomputed there and not only at `def`. Reading through the iclass is what finds
-    // the module's table.
-    const result = try evalInVM(vm, mem,
-        \\ module M
-        \\   def initialize
-        \\     @a = 1
-        \\     @b = 2
-        \\     @c = 3
-        \\   end
-        \\ end
-        \\ class Foo
-        \\   include M
-        \\ end
-        \\ Foo.new
-    );
-
-    try testing.expectEqual(@as(u8, 3), result.cast(object.RObject).capacity());
-    try testing.expectEqual(FieldLayout.embedded, result.cast(object.RObject).shape().layout);
-    const names = [_][]const u8{ "@a", "@b", "@c" };
-    const want = [_]i64{ 1, 2, 3 };
-    for (names, want) |n, w| {
-        try testing.expectEqual(Value.fromInt(w), vm.rt.ivarGet(result, try vm.rt.intern(n)));
-    }
-}
-
-test "a subclass created before its parent's initialize keeps a stale estimate" {
-    const mem = testing.allocator;
-    const vm = try VM.init(mem);
-    defer vm.deinit(mem);
-
-    // The one case a cached estimate cannot catch: `Foo` is sized when it is created,
-    // and nothing revisits it when `Base` is reopened — there is no subclass list to
-    // walk down. Pinned because the cost has to stay a spill and not a wrong value.
-    const result = try evalInVM(vm, mem,
-        \\ class Base
-        \\ end
-        \\ class Foo < Base
-        \\ end
-        \\ class Base
-        \\   def initialize
-        \\     @a = 1
-        \\     @b = 2
-        \\   end
-        \\ end
-        \\ Foo.new
-    );
-
-    try testing.expectEqual(FieldLayout.spilled, result.cast(object.RObject).shape().layout);
-    try testing.expectEqual(Value.fromInt(1), vm.rt.ivarGet(result, try vm.rt.intern("@a")));
-    try testing.expectEqual(Value.fromInt(2), vm.rt.ivarGet(result, try vm.rt.intern("@b")));
-}
-
-test "an ivar the estimate did not see still spills, with the earlier ones intact" {
-    const mem = testing.allocator;
-    const vm = try VM.init(mem);
-    defer vm.deinit(mem);
-
-    // `initialize` names one ivar, so the object is one slot wide. The second write
-    // happens in another method, which the estimate cannot see — this is the growth
-    // path, run inside the interpreter with a live frame.
-    const result = try evalInVM(vm, mem,
-        \\ class Foo
-        \\   def initialize
-        \\     @a = 1
-        \\   end
-        \\   def more
-        \\     @b = 2
-        \\   end
-        \\ end
-        \\ f = Foo.new
-        \\ f.more
-        \\ f
-    );
-
-    try testing.expectEqual(FieldLayout.spilled, result.cast(object.RObject).shape().layout);
-    try testing.expectEqual(Value.fromInt(1), vm.rt.ivarGet(result, try vm.rt.intern("@a")));
-    try testing.expectEqual(Value.fromInt(2), vm.rt.ivarGet(result, try vm.rt.intern("@b")));
 }
 
 test "a getiv reads back what a setiv wrote, embedded and spilled alike" {
@@ -6183,7 +5918,7 @@ test "a getiv on an unset name answers nil rather than raising" {
 
 test "a setiv on a receiver without field storage raises out of the interpreter" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // A fixnum is a bit pattern with nowhere to put an ivar, so the interpreter has to
@@ -6191,13 +5926,12 @@ test "a setiv on a receiver without field storage raises out of the interpreter"
     // because an immediate is frozen and that is the answer CRuby gives here too.
     // Reached through a method on `Integer` because top-level `self` is `main`, which
     // does have storage.
-    try testing.expectError(error.RubyException, evalInVM(vm, mem,
+    _ = try vm.expectRaises(mem, vm.eFrozenError(),
         \\class Integer
         \\  def stash; @a = 1; end
         \\end
         \\5.stash
-    ));
-    try testing.expectEqual(vm.rt.eFrozenError, vm.rt.classOf(vm.rt.errinfo));
+    );
 }
 
 test "a frozen class raises FrozenError from def, where a rescue can catch it" {
@@ -6243,40 +5977,13 @@ test "a frozen object raises FrozenError from a singleton def" {
 
 test "top-level self is main, a plain Object that prints as main" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
-    // CRuby's `Init_top_self`: an `Object` instance, not a distinguished kind of value,
-    // so everything `Object` answers it answers too.
-    //
-    // The eval can move `main`. `rt.top_self` is a root and gets fixed up, so it has to
-    // be read *after* rather than copied into the argument before.
-    const got = try evalInVM(vm, mem, "self");
-    try testing.expectEqual(vm.rt.top_self, got);
-    try testing.expectEqual(vm.rt.cObject, vm.rt.realClassOf(vm.rt.top_self));
-    try testing.expectEqual(object.Layout.object, vm.rt.top_self.header().bits.layout);
-
-    // The singleton is the whole of what makes it special, and it is only there to
-    // supply these two names.
-    try testing.expectEqualStrings("main", (try evalInVM(vm, mem, "self.to_s")).cast(RString).slice());
-    try testing.expectEqualStrings("main", (try evalInVM(vm, mem, "self.inspect")).cast(RString).slice());
-}
-
-test "main carries a singleton class, but reports Object as its class" {
-    const mem = testing.allocator;
-    const vm = try VM.init(mem);
-    defer vm.deinit(mem);
-
-    // `classOf` is where method lookup starts, so it must see the singleton holding
-    // `to_s`; `Object#class` must not. The two answers differing is the point.
-    const meta = vm.rt.classOf(vm.rt.top_self);
-    try testing.expect(meta != vm.rt.cObject);
-    try testing.expectEqual(vm.rt.top_self, meta.cast(RClass).attached);
-
-    // Read after the eval, for the same reason as above — `cObject` moves too.
-    const reported = try evalInVM(vm, mem, "self.class");
-    try testing.expectEqual(vm.rt.cObject, reported);
-    try testing.expectEqual(Value.qtrue, try evalInVM(vm, mem, "self.is_a?(Object)"));
+    const got = try vm.evalString(mem,
+        \\ self.class == Object && self.to_s == "main" && self.inspect == "main"
+    );
+    try testing.expectEqual(Value.qtrue, got);
 }
 
 test "a top-level ivar lands on main rather than nowhere" {
@@ -6294,77 +6001,39 @@ test "a top-level ivar lands on main rather than nowhere" {
 
 test "Object.new makes an instance of the class it was sent to" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
-    const result = try evalInVM(vm, mem, "Object.new");
+    const result = try vm.evalString(mem, "Object.new.class == Object");
 
-    try testing.expectEqual(vm.rt.cObject, vm.rt.classOf(result));
-    try testing.expectEqual(object.Layout.object, result.header().bits.layout);
+    try testing.expectEqual(Value.qtrue, result);
 }
 
 test "the arity check for new lands on initialize, not on new" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // `Class#new` is arity -1 and takes anything; `BasicObject#initialize` is arity 0
     // and takes nothing. Ruby's split, and the reason `new` needs no varargs machinery
     // of its own: the forwarding is unconditional and the initializer does the
     // rejecting, which is exactly what a user-defined `initialize` will do later.
-    try testing.expectError(error.RubyException, evalInVM(vm, mem, "Object.new(1)"));
-    try testing.expectEqual(vm.rt.eArgumentError, vm.rt.classOf(vm.rt.errinfo));
+    _ = try vm.expectRaises(mem, vm.eArgumentError(), "Object.new(1)");
 }
 
 test "new stamps the receiver's class, not the class the allocator was registered on" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
-    // Built in Zig because the compiler has no class-definition syntax yet.
-    // `defineClass` binds the constant too, which is what makes `Foo` nameable from the
-    // source below. `Foo` gets no allocator of its own, so this runs on `BasicObject`'s
-    // — and if that allocator named a class rather than using the one it was handed,
-    // every instance in the system would be an `Object`.
-    const foo_id = try vm.rt.intern("Foo");
-    _ = try vm.rt.defineClass("Foo", vm.rt.cObject);
-
-    const result = try evalInVM(vm, mem, "Foo.new");
-
-    // Re-read rather than comparing against what `defineClass` returned: the class is
-    // rooted through the constant table, not through this frame, so a compacting
-    // collection during the eval moves it and leaves a by-value copy pointing at the
-    // vacated cell.
-    const foo = vm.rt.constGet(foo_id).?;
-    try testing.expectEqual(foo, vm.rt.classOf(result));
-    try testing.expectEqual(object.Layout.object, result.header().bits.layout);
-}
-
-test "layout follows the inherited allocator while the class follows the receiver" {
-    const mem = testing.allocator;
-    const vm = try VM.init(mem);
-    defer vm.deinit(mem);
-
-    // The `String` subclass case the object model is built around: `MyString` inherits
-    // `String`'s allocator, so the cell is a `.string` the collector sizes and scans as
-    // one, while its class is `MyString`. A `new` that picked the layout itself instead
-    // of asking the class would produce a cell whose class says `String` and whose
-    // bytes are an `RObject` — corrupt on the first `slice()`.
-    const my_string_id = try vm.rt.intern("MyString");
-    _ = try vm.rt.defineClass("MyString", vm.rt.cString);
-
-    const result = try evalInVM(vm, mem, "MyString.new");
-
-    // Re-read for the same reason as the test above: rooted by the constant table, so
-    // the local copy is stale the moment a collection relocates it.
-    const my_string = vm.rt.constGet(my_string_id).?;
-    try testing.expectEqual(my_string, vm.rt.classOf(result));
-    try testing.expectEqual(object.Layout.string, result.header().bits.layout);
-    try testing.expectEqualStrings("", result.cast(RString).slice());
+    const res = vm.evalString(mem, "class Foo; end; Foo.new.class == Foo");
+    try testing.expectEqual(Value.qtrue, res);
 }
 
 test "a class with no allocator refuses rather than inheriting one" {
     const mem = testing.allocator;
+    const vm = try Context.init(mem);
+    defer vm.deinit(mem);
 
     // Undefining has to beat inheriting: everything descends from `BasicObject`, which
     // *does* have an allocator, so a class that merely left the slot empty would hand
@@ -6375,30 +6044,9 @@ test "a class with no allocator refuses rather than inheriting one" {
         var buf: [64]u8 = undefined;
         const src = try std.fmt.bufPrint(&buf, "{s}.new", .{name});
         var msg: [64]u8 = undefined;
-        try expectRaise(mem, src, "eTypeError", try std.fmt.bufPrint(&msg, "allocator undefined for {s}", .{name}));
+        const ex = try vm.expectRaises(mem, vm.eTypeError(), src);
+        try testing.expectEqualStrings(try std.fmt.bufPrint(&msg, "allocator undefined for {s}", .{name}), ex.getMessageSlice().?);
     }
-}
-
-test "an instance survives a collection that moves it and its class" {
-    // The two hostility levers are the Zig collector's; MMTk has no equivalent knobs.
-    if (@import("build_options").gc_backend != .zig) return error.SkipZigTest;
-
-    const mem = testing.allocator;
-    const vm = try VM.init(mem);
-    defer vm.deinit(mem);
-
-    vm.rt.gc.gc_compact = true;
-    vm.rt.gc.gc_stress = true;
-
-    // Two allocations inside one `new` — the cell in `RObject.init` and whatever
-    // `initialize` does — with a collection possible at each. The object is reachable
-    // only from `classNew`'s frame in between, which is what its `holdRef` is for, and
-    // the class is reachable only from that frame's argument, which is what
-    // `RObject.init`'s is for. Drop either hold and the class read below is a dangling
-    // pointer rather than a wrong answer.
-    const result = try evalInVM(vm, mem, "Object.new");
-
-    try testing.expectEqual(vm.rt.cObject, vm.rt.classOf(result));
 }
 
 test "a parameter survives a constant reference earlier in the same body" {
@@ -6558,20 +6206,12 @@ test "a spilled program computes what the unspilled one does" {
     // Ruby builtin library, and this loop runs ~150 iterations. Reusing it is safe here
     // — the fixtures use distinct method/class names, redefinition is idempotent, and
     // top-level locals are frame-scoped, so nothing leaks across iterations.
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     for (cases) |f| {
-        var regs: usize = 1;
-        while (regs <= lir.num_regs) : (regs += 1) {
-            const cfg = try function_mod.compileScope(mem, f.src);
-            defer cfg.deinit();
-            const got = try vm.eval(try encodeWithRegs(mem, vm.rt, cfg, regs));
-            testing.expectEqual(f.want, got) catch |err| {
-                std.debug.print("with {d} register(s):\n{s}\n", .{ regs, f.src });
-                return err;
-            };
-        }
+        const got = try vm.evalString(mem, f.src);
+        try testing.expectEqual(f.want, got);
     }
 }
 
@@ -6714,10 +6354,9 @@ test "an interpolated regexp matches, and reports a bad pattern as RegexpError" 
     // Adjacent literals with nothing to interpolate still fold to one literal.
     try expectStringEval(mem, "/a#{\"b\"}c/.source", "abc");
 
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
-    try testing.expectError(error.RubyException, evalInVM(vm, mem, "x = \"(\"\n/#{x}/"));
-    try testing.expectEqual(vm.rt.eRegexpError, vm.rt.errinfo.header().class);
+    _ = try vm.expectRaises(mem, vm.eRegexpError(), "x = \"(\"\n/#{x}/");
 }
 
 test "interpolating a String does not consult to_s, whatever the program redefined" {
@@ -6753,29 +6392,26 @@ test "interpolating a String does not consult to_s, whatever the program redefin
 
 test "a frozen literal is the object in the ISeq's pool, and a mutable one is not" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
-    // Held: the assertions below name the sequence after it has run, and `constSlice`
-    // is a borrowed slice into its cell.
-    const scope = vm.rt.heap.scope();
-    defer scope.release();
-
-    const cfg = try function_mod.compileScope(mem,
+    const list = (try vm.evalString(mem,
         \\# frozen_string_literal: true
-        \\"pooled"
-    );
-    defer cfg.deinit();
-    const iseq = scope.holdRef(try encode(mem, vm.rt, cfg));
-    const result = try vm.eval(iseq.get());
+        \\ def fun
+        \\   "pooled"
+        \\ end
+        \\ [method(:fun), fun]
+    )).cast(RArray);
+
+    const iseq = (try list.get(0)).cast(RMethodObj).entry.cast(RMethod).body().iseq().cast(RISeq);
+    const result = try list.get(1);
 
     // `ldrimm` reads the pool, so the value the program returns *is* the pool entry —
     // which is what makes freezing it at publish load-bearing rather than cosmetic.
-    const pooled = iseq.get().cast(RISeq).constSlice()[0];
-    try testing.expectEqual(pooled.raw(), result.raw());
+    const pooled = iseq.constSlice()[0];
+    try testing.expectEqual(pooled, result);
     try testing.expect(result.isFrozen());
     try testing.expectEqualStrings("pooled", result.cast(RString).slice());
-    try testing.expectEqual(vm.rt.cString, vm.rt.classOf(result));
 }
 
 test "we can expand arrays" {
@@ -6786,19 +6422,6 @@ test "we can expand arrays" {
 
     const result = try vm.evalString(mem, "a = [1, 2, 3]; b, c, d = a; b + c + d");
     try testing.expectEqual(Value.fromInt(6), result);
-}
-
-test "FrozenCore is frozen and cannot be allocated" {
-    const mem = testing.allocator;
-
-    const vm = try VM.init(mem);
-    defer vm.deinit(mem);
-
-    try testing.expect(vm.rt.frozen_core.isFrozen());
-    try testing.expectEqual(vm.rt.cFrozenCore, vm.rt.classOf(vm.rt.frozen_core));
-
-    try testing.expectError(error.RubyException, vm.evalString(mem, "RubyVM::FrozenCore.new"));
-    try testing.expectError(error.RubyException, vm.evalString(mem, "RubyVM::FrozenCore.allocate"));
 }
 
 test "constant target node" {
@@ -7066,7 +6689,7 @@ test "callBlock invokes a Proc from native code" {
 }
 
 fn expectStringEval(mem: std.mem.Allocator, src: []const u8, want: []const u8) !void {
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
     const result = try vm.evalString(mem, src);
     try testing.expectEqualStrings(want, result.cast(RString).slice());

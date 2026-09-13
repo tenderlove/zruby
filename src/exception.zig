@@ -86,6 +86,14 @@ pub const RException = struct {
         }
     }
 
+    pub fn getMessageSlice(self: *RException) ?[]const u8 {
+        if (self.getMessage()) |m| {
+            return m.slice();
+        } else {
+            return null;
+        }
+    }
+
     /// `Kernel#raise`. Sets `errinfo` and reports `error.RubyException`; the
     pub fn kernelRaise(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
         _ = recv;
