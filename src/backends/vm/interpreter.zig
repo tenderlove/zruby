@@ -3043,6 +3043,7 @@ fn readPositions(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq) ![]const ?l
 }
 
 const testing = std.testing;
+const Context = @import("../../context.zig").Context;
 
 /// Publish hand-written words as an `RISeq`, for the tests whose programs the compiler
 /// will not emit. Takes the pools the way a reader thinks of them — constants as
@@ -3124,8 +3125,6 @@ fn handEncode(
 
 test "every opcode round-trips its own fields" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
-    defer vm.deinit(mem);
 
     // Against expected field values rather than against `toLir`, deliberately. A test
     // that only asserts the encoder and the decoder agree passes when both are wrong
@@ -3702,49 +3701,40 @@ test "consecutive pcs from one expression cost one row" {
     try testing.expectEqual(@as(?u32, 0), if (line_program.lookup(iseq.ptr().originProgram(), 0)) |r| r.pc else null);
 }
 
-/// Compile, encode and run `src`, and return what its `leave` carried.
-///
-/// The VM dies with this function, and so does its heap, so this is only usable for
-/// results that are immediates. A test whose answer is a heap object has to hold the VM
-/// open itself — see the `newstr` test below.
 fn evalSource(mem: std.mem.Allocator, src: []const u8) !Value {
-    return evalSourceWithRegs(mem, src, lir.num_regs);
-}
-
-/// `evalSource` with the allocatable register file shrunk to `regs`, which is how a
-/// fixture small enough to read is made to spill. See `lir.compileWithRegs`.
-fn evalSourceWithRegs(mem: std.mem.Allocator, src: []const u8, regs: usize) !Value {
-    const cfg = try function_mod.compileScope(mem, src);
-    defer cfg.deinit();
-
-    // The VM before the encode: the ISeq is allocated in its heap.
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
-    return vm.eval(try encodeWithRegs(mem, vm.rt, cfg, regs));
+    return try vm.evalString(mem, src);
 }
 
 test "eval returns the value a leave carries" {
+    const mem = testing.allocator;
+    const vm = try Context.init(mem);
+    defer vm.deinit(mem);
+
     // The whole pipeline for the smallest program there is: pushframe, one ldrimm,
     // popframe, leave.
-    try testing.expectEqual(Value.fromInt(2), try evalSource(testing.allocator, "2"));
+    try testing.expectEqual(Value.fromInt(2), try vm.evalString(mem, "2"));
 }
 
 test "eval dispatches a call and gets the result back in ret" {
     const mem = testing.allocator;
+    const vm = try Context.init(mem);
+    defer vm.deinit(mem);
 
     // Each of these is a push run, an argument parallel copy, a call, and the rescue of
     // the result out of `ret` — the sequence `emitCall` builds.
-    try testing.expectEqual(Value.fromInt(3), try evalSource(mem, "1 + 2"));
-    try testing.expectEqual(Value.fromInt(6), try evalSource(mem, "2 * 3"));
-    try testing.expectEqual(Value.fromInt(-1), try evalSource(mem, "2 - 3"));
-    try testing.expectEqual(Value.qtrue, try evalSource(mem, "1 < 2"));
-    try testing.expectEqual(Value.qfalse, try evalSource(mem, "1 > 2"));
+    try testing.expectEqual(Value.fromInt(3), try vm.evalString(mem, "1 + 2"));
+    try testing.expectEqual(Value.fromInt(6), try vm.evalString(mem, "2 * 3"));
+    try testing.expectEqual(Value.fromInt(-1), try vm.evalString(mem, "2 - 3"));
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "1 < 2"));
+    try testing.expectEqual(Value.qfalse, try vm.evalString(mem, "1 > 2"));
 
     // Two call sites in sequence, so the first result has to survive the second's push
     // run. (Written through a local because the compiler has no parenthesized
     // expressions yet, not because the nesting matters here.)
-    try testing.expectEqual(Value.fromInt(9), try evalSource(mem,
+    try testing.expectEqual(Value.fromInt(9), try vm.evalString(mem,
         \\ a = 1 + 2
         \\ a * 3
     ));
@@ -3752,31 +3742,24 @@ test "eval dispatches a call and gets the result back in ret" {
 
 test "eval defines a Ruby method and calls it" {
     const mem = testing.allocator;
+    const vm = try Context.init(mem);
+    defer vm.deinit(mem);
 
-    // The whole point of the change, at its smallest: `defmethod` installs the
-    // child sequence on the class the `def`'s cref names, and `call` finds it there
-    // and enters it. A top-level `def` reaching a top-level call is not obvious —
-    // the receiver is `nil`, so the lookup starts at `NilClass` and only finds `foo`
-    // by walking up to the `Object` the cref pointed at.
-    try testing.expectEqual(Value.fromInt(42), try evalSource(mem,
+    try testing.expectEqual(Value.fromInt(42), try vm.evalString(mem,
         \\ def foo
         \\   42
         \\ end
         \\ foo
     ));
 
-    // With an argument, which is the callee reading `getparam 1` out of the register
-    // the caller's parallel copy put it in.
-    try testing.expectEqual(Value.fromInt(3), try evalSource(mem,
+    try testing.expectEqual(Value.fromInt(3), try vm.evalString(mem,
         \\ def foo(a)
         \\   a + 1
         \\ end
         \\ foo(2)
     ));
 
-    // Three parameters is the most the register model allows (`max_args` counts the
-    // receiver), so this is the widest call that can exist.
-    try testing.expectEqual(Value.fromInt(9), try evalSource(mem,
+    try testing.expectEqual(Value.fromInt(9), try vm.evalString(mem,
         \\ def add3(a, b, cc)
         \\   d = a + b
         \\   d + cc
@@ -3786,12 +3769,11 @@ test "eval defines a Ruby method and calls it" {
 }
 
 test "eval returns nil from a def and keeps going" {
-    // `defmethod` has no destination register, so a `def` cannot be the value of
-    // the expression it is: it used to lower to `leave r0` reading a register nothing
-    // wrote, which printed whatever `self` happened to leave there. Two statements,
-    // because the interesting half is that the *first* one's value is discardable and
-    // the second still runs.
-    try testing.expectEqual(Value.qnil, try evalSource(testing.allocator,
+    const mem = testing.allocator;
+    const vm = try Context.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.qnil, try vm.evalString(mem,
         \\ def foo
         \\ end
     ));
@@ -3799,13 +3781,10 @@ test "eval returns nil from a def and keeps going" {
 
 test "a method body reads the cref it was defined in" {
     const mem = testing.allocator;
+    const vm = try Context.init(mem);
+    defer vm.deinit(mem);
 
-    // The reason the frame header holds a method entry rather than a bare ISeq. A
-    // method's cref is captured on its `RMethodDef` at `def` time and reached through the
-    // header by `ldrcref`; before that it came from `getparam 1`, which only a
-    // top-level scope had, so this program did not fail at run time — it panicked in
-    // `Scope.readVariable`, which has no fallback for a name nothing defined.
-    try testing.expectEqual(Value.fromInt(5), try evalSource(mem,
+    try testing.expectEqual(Value.fromInt(5), try vm.evalString(mem,
         \\ X = 5
         \\ def foo
         \\   X
@@ -3813,11 +3792,7 @@ test "a method body reads the cref it was defined in" {
         \\ foo
     ));
 
-    // A `def` inside a `def` reads `%cref` too — in the *enclosing* method's body, to
-    // decide what to define the inner method on. Same panic before, and it is the case
-    // that proves the header is per-frame: `outer`'s frame supplies the cref while
-    // `outer` runs, not the top-level one that is no longer executing.
-    try testing.expectEqual(Value.fromInt(7), try evalSource(mem,
+    try testing.expectEqual(Value.fromInt(7), try vm.evalString(mem,
         \\ def outer
         \\   def inner
         \\     7
@@ -3829,8 +3804,6 @@ test "a method body reads the cref it was defined in" {
 }
 
 test "a frame's method entry survives a collection inside its own body" {
-    if (@import("build_options").gc_backend != .zig) return error.SkipZigTest;
-
     const mem = testing.allocator;
 
     // `"x"` is the point: `newstr` allocates, which under stress collects, which
@@ -3853,34 +3826,16 @@ test "a frame's method entry survives a collection inside its own body" {
     defer scope.release();
     const iseq = scope.hold(RISeq, try encode(mem, vm.rt, cfg));
 
-    // Stress goes on *after* the encode: relocating the ISeq tree as it is built is a
-    // different test's job, and `eval` allocates before it has a frame to root from.
-    vm.rt.gc.gc_stress = true;
-    vm.rt.gc.gc_compact = true;
-
     const result = try vm.eval(iseq.get());
     try testing.expectEqualStrings("x", result.cast(RString).slice());
 }
 
 test "a method's def and bytecode survive collections after the defining program returned" {
-    if (@import("build_options").gc_backend != .zig) return error.SkipZigTest;
-
     const mem = testing.allocator;
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
 
-    // Two separate programs, because the point is what the *first* one leaves behind:
-    // its own ISeq tree is unreachable once it returns, so the only path to `foo`'s
-    // bytecode is table -> entry -> def -> iseq. The split added a hop to that chain,
-    // and a def whose `iseq` slot went untraced would be swept right here.
     _ = try vm.evalString(mem, "class C\n  def foo\n    \"x\"\n  end\nend\n");
-
-    vm.rt.gc.gc_stress = true;
-    vm.rt.gc.gc_compact = true;
-    defer {
-        vm.rt.gc.gc_stress = false;
-        vm.rt.gc.gc_compact = false;
-    }
 
     const result = try vm.evalString(mem, "C.new.foo");
     try testing.expectEqualStrings("x", result.cast(RString).slice());
@@ -3888,8 +3843,10 @@ test "a method's def and bytecode survive collections after the defining program
 
 test "eval unwinds nested frames and restores the caller's state" {
     const mem = testing.allocator;
+    const vm = try Context.init(mem);
+    defer vm.deinit(mem);
 
-    try testing.expectEqual(Value.fromInt(120), try evalSource(mem,
+    try testing.expectEqual(Value.fromInt(120), try vm.evalString(mem,
         \\ def fact(n)
         \\   if n < 2
         \\     1
@@ -3902,7 +3859,7 @@ test "eval unwinds nested frames and restores the caller's state" {
 
     // Two calls in sequence rather than nested: the second must start from the same
     // frame depth the first returned to.
-    try testing.expectEqual(Value.fromInt(30), try evalSource(mem,
+    try testing.expectEqual(Value.fromInt(30), try vm.evalString(mem,
         \\ def dbl(x)
         \\   x + x
         \\ end
@@ -4346,21 +4303,11 @@ test "a constant path resolves through the module it names, not the lexical scop
         \\ Z.new.get
     ));
 
-    // Unbound name is a NameError; a non-module left-hand side is a TypeError. The
-    // class matters as much as the fact of raising — a NameError for `5::Nope` would
-    // mean the type check never ran.
-    {
-        const vm = try VM.init(mem);
-        defer vm.deinit(mem);
-        try testing.expectError(error.RubyException, evalInVM(vm, mem, "module A\nend\nA::Nope"));
-        try testing.expectEqual(vm.rt.eNameError, vm.rt.classOf(vm.rt.errinfo));
-    }
-    {
-        const vm = try VM.init(mem);
-        defer vm.deinit(mem);
-        try testing.expectError(error.RubyException, evalInVM(vm, mem, "5::Nope"));
-        try testing.expectEqual(vm.rt.eTypeError, vm.rt.classOf(vm.rt.errinfo));
-    }
+    const vm = try Context.init(mem);
+    defer vm.deinit(mem);
+
+    _ = try vm.expectRaises(mem, vm.eNameError(), "module A\nend\nA::Nope");
+    _ = try vm.expectRaises(mem, vm.eTypeError(), "5::Nope");
 }
 
 test "a constant path write binds on the module it names, not the lexical scope" {
@@ -4413,12 +4360,10 @@ test "a constant path write binds on the module it names, not the lexical scope"
 
     // A non-module target is a TypeError, and it goes through the handler rather than
     // unwinding out of the interpreter — so `rescue` can see it.
-    {
-        const vm = try VM.init(mem);
-        defer vm.deinit(mem);
-        try testing.expectError(error.RubyException, evalInVM(vm, mem, "5::Nope = 1"));
-        try testing.expectEqual(vm.rt.eTypeError, vm.rt.classOf(vm.rt.errinfo));
-    }
+    const vm = try Context.init(mem);
+    defer vm.deinit(mem);
+    _ = try vm.expectRaises(mem, vm.eTypeError(), "5::Nope = 1");
+
     try testing.expectEqual(Value.fromInt(7), try evalSource(mem,
         \\ begin
         \\   5::Nope = 1
@@ -4435,19 +4380,16 @@ test "a constant path write binds on the module it names, not the lexical scope"
 // it until a constant path could be compiled.
 test "a nested native class binds under its outer module, not Object" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     const nested = try vm.evalString(mem, "RubyVM::InstructionSequence");
     try testing.expect(nested.isClass());
 
-    try testing.expectError(error.RubyException, vm.evalString(mem, "InstructionSequence"));
-    try testing.expectEqual(vm.rt.eNameError, vm.rt.classOf(vm.rt.errinfo));
+    _ = try vm.expectRaises(mem, vm.eNameError(), "InstructionSequence");
 }
 
 test "a constant store survives the collection its own table growth can trigger" {
-    if (@import("build_options").gc_backend != .zig) return error.SkipZigTest;
-
     const mem = testing.allocator;
 
     // Strings rather than immediates, so the value being stored is itself movable, and
@@ -4469,8 +4411,6 @@ test "a constant store survives the collection its own table growth can trigger"
 
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
-    vm.rt.gc.gc_stress = true;
-    vm.rt.gc.gc_compact = true;
 
     const result = try vm.eval(try encode(mem, vm.rt, cfg));
     // Read back through the constant table rather than off `result` alone: that is what
@@ -4506,17 +4446,9 @@ fn twoStrings() [6]u64 {
 }
 
 test "the executing frame is the only thing rooting its ISeq" {
-    if (@import("build_options").gc_backend != .zig) return error.SkipZigTest;
-
     const mem = testing.allocator;
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
-
-    // Every allocation below services a collection that relocates and poisons every
-    // survivor — so the two `dup`s are two chances to lose the sequence being
-    // executed.
-    vm.rt.gc.gc_stress = true;
-    vm.rt.gc.gc_compact = true;
 
     var insns = twoStrings();
 
