@@ -184,8 +184,7 @@ pub const Context = struct {
         };
 
         var e: E = .{};
-        try testing.expectError(error.RubyException,
-            self.ensure(b_proc, data1, E.cleanup, Value.fromRaw(@intFromPtr(&e))));
+        try testing.expectError(error.RubyException, self.ensure(b_proc, data1, E.cleanup, Value.fromRaw(@intFromPtr(&e))));
         try testing.expectEqual(class, self.vm.rt.classOf(self.vm.rt.errinfo));
         return self.vm.rt.errinfo.cast(RException);
     }

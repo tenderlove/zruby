@@ -2,7 +2,7 @@ const std = @import("std");
 
 pub const Row = struct {
     pc: u32,
-    node_id: u32, // 0 means "no node" 
+    node_id: u32, // 0 means "no node"
 };
 
 /// Builds a program from rows in ascending pc order.

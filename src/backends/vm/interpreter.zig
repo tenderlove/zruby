@@ -111,7 +111,9 @@ const NativeFn = @import("../../runtime.zig").NativeFn;
 const primitive = @import("../../primitive.zig");
 const RtError = @import("../../runtime.zig").Error;
 const Heap = @import("../../heap.zig").Heap;
-const SymbolId = @import("../../symbol.zig").SymbolId;
+const symbol = @import("../../symbol.zig");
+const SymbolId = symbol.SymbolId;
+const SymbolTable = symbol.SymbolTable;
 const builtins = @import("../../builtins.zig");
 const Compiler = @import("../../frontend/compiler.zig").Compiler;
 
@@ -2209,24 +2211,19 @@ const CallInfoEntry = struct {
 
 const Pools = struct {
     mem: std.mem.Allocator,
-    /// Interns method names, and supplies the heap and string class at publish time.
-    /// A `*Runtime` and not an allocator because the symbol table's copies have to come
-    /// from `rt.mem` — they outlive these pools, which is exactly what makes a
-    /// `SymbolId` safe to store in an ISeq untraced. See `Runtime.intern`.
-    rt: *Runtime,
-    /// `ldrimm` operands. One pooled opcode rather than a specialized one per
-    /// Value shape: any width fits, and the constants are immediates plus string
-    /// literals, so specializing is a measurement to make once something executes these.
+    syms: *SymbolTable,
     consts: std.ArrayList(lir.Immediate) = .empty,
-    /// `call` and `defmethod` names, interned.
     symbols: std.ArrayList(SymbolId) = .empty,
-    /// One entry per distinct call site, addressed by a `call`'s `ci` field. A plain
-    /// call packs into an immediate at publish time; a keyword site keeps its sorted
-    /// keyword names here so publish can build a heap `RCallInfo`.
     call_infos: std.ArrayList(CallInfoEntry) = .empty,
-    /// For `defmethod`, whose LIR operand is a `*Function` that has to become an
-    /// index into the ISeq's children.
     children: []const *Function,
+
+    fn init(mem: std.mem.Allocator, syms: *SymbolTable, children: []const *Function) Pools {
+        return .{
+            .mem = mem,
+            .syms = syms,
+            .children = children
+        };
+    }
 
     fn deinit(self: *Pools) void {
         self.consts.deinit(self.mem);
@@ -2318,265 +2315,265 @@ const Pools = struct {
     }
 
     fn intern(self: *Pools, string: []const u8) !SymbolId {
-        return self.rt.intern(string);
+        return self.syms.intern(self.mem, string);
+    }
+
+    fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
+        return switch (insn) {
+            .mov => |x| @bitCast(Mov{ .op = .mov, .dst = try p.reg(x.dst), .src = try p.reg(x.src) }),
+            .tst => |x| @bitCast(Mov{ .op = .tst, .dst = try p.reg(x.dst), .src = try p.reg(x.src) }),
+            .islayout => |x| @bitCast(IsLayout{ .op = .islayout, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .layout = x.layout }),
+            .guardlayout => |x| @bitCast(GuardLayout{ .op = .guardlayout, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .layout = x.layout }),
+            .fixaddi => |x| @bitCast(FixnumAddImm{
+                .op = .fixaddi,
+                .dst = try p.reg(x.dst),
+                .src = try p.reg(x.src),
+                .imm = x.imm,
+            }),
+            .ldrslot => |x| @bitCast(Load{ .op = .ldrslot, .dst = try p.reg(x.dst), .slot = x.slot }),
+            .strslot => |x| @bitCast(Store{ .op = .strslot, .src = try p.reg(x.src), .slot = x.slot }),
+            .ldrcref => |x| @bitCast(CrefLoad{ .op = .ldrcref, .dst = try p.reg(x.dst) }),
+            .ldrfrozencore => |x| @bitCast(CrefLoad{ .op = .ldrfrozencore, .dst = try p.reg(x.dst) }),
+            .ldrblock => |x| @bitCast(BlockLoad{ .op = .ldrblock, .dst = try p.reg(x.dst) }),
+            .ldrimm => |x| @bitCast(Const{
+                .op = .ldrimm,
+                .dst = try p.reg(x.dst),
+                .k = try p.constIndex(x.val),
+            }),
+            .anytostring => |x| @bitCast(AnyToString{
+                .op = .anytostring,
+                .dst = try p.reg(x.dst),
+                .recv = try p.reg(x.recv),
+                .str = try p.reg(x.str),
+            }),
+            .concatstring => |x| @bitCast(ConcatString{
+                .op = .concatstring,
+                .dst = try p.reg(x.dst),
+                .lhs = try p.reg(x.lhs),
+                .rhs = try p.reg(x.rhs),
+            }),
+            .dup => |x| @bitCast(Dup{ .op = .dup, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .layout = x.layout }),
+            .toregexp => |x| @bitCast(ToRegexp{ .op = .toregexp, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .options = x.options }),
+            .getbackref => |x| @bitCast(GetBackref{ .op = .getbackref, .dst = try p.reg(x.dst), .which = x.which }),
+            .ldrsym => |x| @bitCast(Sym{
+                .op = .ldrsym,
+                .dst = try p.reg(x.dst),
+                .sym = try p.symbolIndex(x.name),
+            }),
+            .ldrglobal => |x| @bitCast(GetGlobal{
+                .op = .ldrglobal,
+                .dst = try p.reg(x.dst),
+                .sym = try p.symbolIndex(x.name),
+            }),
+            .strivar => |x| @bitCast(SetIvar{
+                .op = .strivar,
+                .recv = try p.reg(x.recv),
+                .src = try p.reg(x.src),
+                .sym = try p.symbolIndex(x.name),
+            }),
+            .ldrivar => |x| @bitCast(GetIvar{
+                .op = .ldrivar,
+                .dst = try p.reg(x.dst),
+                .recv = try p.reg(x.recv),
+                .sym = try p.symbolIndex(x.name),
+            }),
+            .strglobal => |x| @bitCast(SetGlobal{
+                .op = .strglobal,
+                .src = try p.reg(x.src),
+                .sym = try p.symbolIndex(x.name),
+            }),
+            .ldrconst => |x| @bitCast(GetConstant{
+                .op = .ldrconst,
+                .dst = try p.reg(x.dst),
+                .owner = try p.reg(x.owner),
+                .sym = try p.symbolIndex(x.name),
+            }),
+            .defined => |x| @bitCast(Defined{
+                .op = .defined,
+                .dst = try p.reg(x.dst),
+                .on = try p.reg(x.on),
+                .sym = try p.symbolIndex(x.what),
+                .kind = x.kind,
+            }),
+            .strconst => |x| @bitCast(SetConstant{
+                .op = .strconst,
+                .owner = try p.reg(x.owner),
+                .src = try p.reg(x.src),
+                .sym = try p.symbolIndex(x.name),
+            }),
+            .ldrcbase => |x| @bitCast(CbaseGet{
+                .op = .ldrcbase,
+                .dst = try p.reg(x.dst),
+                .cref = try p.reg(x.cref),
+            }),
+            .defmethod => |x| @bitCast(Def{
+                .op = .defmethod,
+                .cref = try p.reg(x.cref),
+                .sym = try p.symbolIndex(x.name),
+                .child = try p.childIndex(x.func),
+            }),
+            .defsmethod => |x| @bitCast(DefS{
+                .op = .defsmethod,
+                .recv = try p.reg(x.recv),
+                .cref = try p.reg(x.cref),
+                .sym = try p.symbolIndex(x.name),
+                .child = try p.childIndex(x.func),
+            }),
+            .defclass => |x| @bitCast(DefClass{
+                .op = .defclass,
+                .cbase = try p.reg(x.cbase),
+                .cref = try p.reg(x.cref),
+                .super = try p.reg(x.super),
+                .sym = try p.symbolIndex(x.name),
+                .child = try p.childIndex(x.func),
+            }),
+            .defsclass => |x| @bitCast(DefSClass{
+                .op = .defsclass,
+                .recv = try p.reg(x.recv),
+                .cref = try p.reg(x.cref),
+                .child = try p.childIndex(x.func),
+            }),
+            .defmodule => |x| @bitCast(DefModule{
+                .op = .defmodule,
+                .cbase = try p.reg(x.cbase),
+                .cref = try p.reg(x.cref),
+                .sym = try p.symbolIndex(x.name),
+                .child = try p.childIndex(x.func),
+            }),
+            .makeblock => |x| @bitCast(MakeBlock{
+                .op = .makeblock,
+                .dst = try p.reg(x.dst),
+                .self = try p.reg(x.self),
+                .cref = try p.reg(x.cref),
+                .ep = try p.reg(x.ep),
+                .child = try p.childIndex(x.func),
+            }),
+            .escape_env => |x| @bitCast(EscapeEnv{
+                .op = .escape_env,
+                .dst = try p.reg(x.dst),
+                .cur = try p.reg(x.cur),
+            }),
+            .checkblock => |x| @bitCast(Mov{
+                .op = .checkblock,
+                .dst = try p.reg(x.dst),
+                .src = try p.reg(x.src),
+            }),
+            .ldrblockself => |x| @bitCast(Mov{
+                .op = .ldrblockself,
+                .dst = try p.reg(x.dst),
+                .src = try p.reg(x.src),
+            }),
+            .invokeblock => |x| @bitCast(InvokeBlock{
+                .op = .invokeblock,
+                .argc = x.argc,
+            }),
+            .call => |x| @bitCast(Call{
+                .op = .call,
+                .ci = try p.callInfoIndex(x.name, x.argc, x.has_block, x.self_call, x.super, x.has_splat, x.has_forward, x.kw_names),
+            }),
+            .ldrlayout => |x| @bitCast(ParamLayout{ .op = .ldrlayout, .dst = try p.reg(x.dst) }),
+            .gather_rest => |x| @bitCast(GatherRest{
+                .op = .gather_rest,
+                .dst = try p.reg(x.dst),
+                .layout = try p.reg(x.layout),
+                .first = x.first,
+            }),
+            .push2 => |x| @bitCast(Pair{ .op = .push2, .a = try p.reg(x.a), .b = try p.reg(x.b) }),
+            .pop2 => |x| @bitCast(Pair{ .op = .pop2, .a = try p.reg(x.a), .b = try p.reg(x.b) }),
+            // `preserved` is empty because nothing is callee-saved: every register is
+            // caller-saved and each call site pushes exactly what spans it, so there is
+            // nothing left for a prologue to preserve. Rather
+            // than carry a permanently-zero register mask in the word, error if it ever
+            // stops being empty. A vestigial field nobody sets is how a format grows a
+            // hole; an error is how the next person finds out the convention changed.
+            .pushframe => |x| if (x.preserved.len > 0)
+                error.PreservedRegistersUnsupported
+            else
+                @bitCast(FrameOp{ .op = .pushframe, .slots = x.slots }),
+            .popframe => |x| if (x.preserved.len > 0)
+                error.PreservedRegistersUnsupported
+            else
+                @bitCast(FrameOp{ .op = .popframe, .slots = x.slots }),
+            .jump => |x| @bitCast(Jump{ .op = .jump, .target = try p.target(x.target) }),
+            .brif => |x| @bitCast(Brif{
+                .op = .brif,
+                .cond = try p.reg(x.cond),
+                .truthy = try p.target(x.truthy),
+                .falsy = try p.target(x.falsy),
+            }),
+            .leave => |x| @bitCast(Leave{ .op = .leave, .src = try p.reg(x.src), .depth = x.depth }),
+            .ldrep => |x| @bitCast(GetEp{ .op = .ldrep, .dst = try p.reg(x.dst), .depth = x.depth }),
+            .ldrlocal => |x| @bitCast(GetLocal{
+                .op = .ldrlocal,
+                .dst = try p.reg(x.dst),
+                .ep = try p.reg(x.ep),
+                .offset = x.offset,
+            }),
+            .strlocal => |x| @bitCast(SetLocal{
+                .op = .strlocal,
+                .ep = try p.reg(x.ep),
+                .src = try p.reg(x.src),
+                .offset = x.offset,
+            }),
+            .ldrexc => |x| @bitCast(GetException{
+                .op = .ldrexc,
+                .dst = try p.reg(x.dst),
+            }),
+            .strexc => |x| @bitCast(SetException{
+                .op = .strexc,
+                .src = try p.reg(x.src),
+            }),
+            .newhash => |x| @bitCast(NewHash{
+                .op = .newhash,
+                .dst = try p.reg(x.dst),
+                .size = try p.reg(x.size),
+            }),
+            .newarray => |x| @bitCast(NewArray{
+                .op = .newarray,
+                .dst = try p.reg(x.dst),
+                .size = try p.reg(x.size),
+            }),
+            .newrange => |x| @bitCast(NewRange{
+                .op = .newrange,
+                .dst = try p.reg(x.dst),
+                .begin = try p.reg(x.begin),
+                .end = try p.reg(x.end),
+                .exclude = @intFromBool(x.exclude),
+            }),
+            .aset => |x| @bitCast(Aset{
+                .op = .aset,
+                .recv = try p.reg(x.recv),
+                .key = try p.reg(x.key),
+                .value = try p.reg(x.value),
+            }),
+            .aref => |x| @bitCast(Aref{
+                .op = .aref,
+                .dst = try p.reg(x.dst),
+                .recv = try p.reg(x.recv),
+                .key = try p.reg(x.key),
+            }),
+            .alias => |x| @bitCast(Alias{
+                .op = .alias,
+                .cref = try p.reg(x.cref),
+                .new_name = try p.reg(x.new_name),
+                .old_name = try p.reg(x.old_name),
+            }),
+            .invokebuiltin => |x| @bitCast(InvokeBuiltin{
+                .op = .invokebuiltin,
+                .argc = x.argc,
+                .index = x.index,
+            }),
+            .pusharg => |x| @bitCast(PushArg{ .op = .pusharg, .src = try p.reg(x.src) }),
+            .pushcount => |x| @bitCast(PushCount{ .op = .pushcount, .count = x.count }),
+            .ldrarg => |x| @bitCast(LoadIncoming{
+                .op = .ldrarg,
+                .dst = try p.reg(x.dst),
+                .back = x.back,
+            }),
+            .dropargs => |x| @bitCast(DropArgs{ .op = .dropargs, .count = x.count }),
+        };
     }
 };
-
-fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
-    return switch (insn) {
-        .mov => |x| @bitCast(Mov{ .op = .mov, .dst = try p.reg(x.dst), .src = try p.reg(x.src) }),
-        .tst => |x| @bitCast(Mov{ .op = .tst, .dst = try p.reg(x.dst), .src = try p.reg(x.src) }),
-        .islayout => |x| @bitCast(IsLayout{ .op = .islayout, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .layout = x.layout }),
-        .guardlayout => |x| @bitCast(GuardLayout{ .op = .guardlayout, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .layout = x.layout }),
-        .fixaddi => |x| @bitCast(FixnumAddImm{
-            .op = .fixaddi,
-            .dst = try p.reg(x.dst),
-            .src = try p.reg(x.src),
-            .imm = x.imm,
-        }),
-        .ldrslot => |x| @bitCast(Load{ .op = .ldrslot, .dst = try p.reg(x.dst), .slot = x.slot }),
-        .strslot => |x| @bitCast(Store{ .op = .strslot, .src = try p.reg(x.src), .slot = x.slot }),
-        .ldrcref => |x| @bitCast(CrefLoad{ .op = .ldrcref, .dst = try p.reg(x.dst) }),
-        .ldrfrozencore => |x| @bitCast(CrefLoad{ .op = .ldrfrozencore, .dst = try p.reg(x.dst) }),
-        .ldrblock => |x| @bitCast(BlockLoad{ .op = .ldrblock, .dst = try p.reg(x.dst) }),
-        .ldrimm => |x| @bitCast(Const{
-            .op = .ldrimm,
-            .dst = try p.reg(x.dst),
-            .k = try p.constIndex(x.val),
-        }),
-        .anytostring => |x| @bitCast(AnyToString{
-            .op = .anytostring,
-            .dst = try p.reg(x.dst),
-            .recv = try p.reg(x.recv),
-            .str = try p.reg(x.str),
-        }),
-        .concatstring => |x| @bitCast(ConcatString{
-            .op = .concatstring,
-            .dst = try p.reg(x.dst),
-            .lhs = try p.reg(x.lhs),
-            .rhs = try p.reg(x.rhs),
-        }),
-        .dup => |x| @bitCast(Dup{ .op = .dup, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .layout = x.layout }),
-        .toregexp => |x| @bitCast(ToRegexp{ .op = .toregexp, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .options = x.options }),
-        .getbackref => |x| @bitCast(GetBackref{ .op = .getbackref, .dst = try p.reg(x.dst), .which = x.which }),
-        .ldrsym => |x| @bitCast(Sym{
-            .op = .ldrsym,
-            .dst = try p.reg(x.dst),
-            .sym = try p.symbolIndex(x.name),
-        }),
-        .ldrglobal => |x| @bitCast(GetGlobal{
-            .op = .ldrglobal,
-            .dst = try p.reg(x.dst),
-            .sym = try p.symbolIndex(x.name),
-        }),
-        .strivar => |x| @bitCast(SetIvar{
-            .op = .strivar,
-            .recv = try p.reg(x.recv),
-            .src = try p.reg(x.src),
-            .sym = try p.symbolIndex(x.name),
-        }),
-        .ldrivar => |x| @bitCast(GetIvar{
-            .op = .ldrivar,
-            .dst = try p.reg(x.dst),
-            .recv = try p.reg(x.recv),
-            .sym = try p.symbolIndex(x.name),
-        }),
-        .strglobal => |x| @bitCast(SetGlobal{
-            .op = .strglobal,
-            .src = try p.reg(x.src),
-            .sym = try p.symbolIndex(x.name),
-        }),
-        .ldrconst => |x| @bitCast(GetConstant{
-            .op = .ldrconst,
-            .dst = try p.reg(x.dst),
-            .owner = try p.reg(x.owner),
-            .sym = try p.symbolIndex(x.name),
-        }),
-        .defined => |x| @bitCast(Defined{
-            .op = .defined,
-            .dst = try p.reg(x.dst),
-            .on = try p.reg(x.on),
-            .sym = try p.symbolIndex(x.what),
-            .kind = x.kind,
-        }),
-        .strconst => |x| @bitCast(SetConstant{
-            .op = .strconst,
-            .owner = try p.reg(x.owner),
-            .src = try p.reg(x.src),
-            .sym = try p.symbolIndex(x.name),
-        }),
-        .ldrcbase => |x| @bitCast(CbaseGet{
-            .op = .ldrcbase,
-            .dst = try p.reg(x.dst),
-            .cref = try p.reg(x.cref),
-        }),
-        .defmethod => |x| @bitCast(Def{
-            .op = .defmethod,
-            .cref = try p.reg(x.cref),
-            .sym = try p.symbolIndex(x.name),
-            .child = try p.childIndex(x.func),
-        }),
-        .defsmethod => |x| @bitCast(DefS{
-            .op = .defsmethod,
-            .recv = try p.reg(x.recv),
-            .cref = try p.reg(x.cref),
-            .sym = try p.symbolIndex(x.name),
-            .child = try p.childIndex(x.func),
-        }),
-        .defclass => |x| @bitCast(DefClass{
-            .op = .defclass,
-            .cbase = try p.reg(x.cbase),
-            .cref = try p.reg(x.cref),
-            .super = try p.reg(x.super),
-            .sym = try p.symbolIndex(x.name),
-            .child = try p.childIndex(x.func),
-        }),
-        .defsclass => |x| @bitCast(DefSClass{
-            .op = .defsclass,
-            .recv = try p.reg(x.recv),
-            .cref = try p.reg(x.cref),
-            .child = try p.childIndex(x.func),
-        }),
-        .defmodule => |x| @bitCast(DefModule{
-            .op = .defmodule,
-            .cbase = try p.reg(x.cbase),
-            .cref = try p.reg(x.cref),
-            .sym = try p.symbolIndex(x.name),
-            .child = try p.childIndex(x.func),
-        }),
-        .makeblock => |x| @bitCast(MakeBlock{
-            .op = .makeblock,
-            .dst = try p.reg(x.dst),
-            .self = try p.reg(x.self),
-            .cref = try p.reg(x.cref),
-            .ep = try p.reg(x.ep),
-            .child = try p.childIndex(x.func),
-        }),
-        .escape_env => |x| @bitCast(EscapeEnv{
-            .op = .escape_env,
-            .dst = try p.reg(x.dst),
-            .cur = try p.reg(x.cur),
-        }),
-        .checkblock => |x| @bitCast(Mov{
-            .op = .checkblock,
-            .dst = try p.reg(x.dst),
-            .src = try p.reg(x.src),
-        }),
-        .ldrblockself => |x| @bitCast(Mov{
-            .op = .ldrblockself,
-            .dst = try p.reg(x.dst),
-            .src = try p.reg(x.src),
-        }),
-        .invokeblock => |x| @bitCast(InvokeBlock{
-            .op = .invokeblock,
-            .argc = x.argc,
-        }),
-        .call => |x| @bitCast(Call{
-            .op = .call,
-            .ci = try p.callInfoIndex(x.name, x.argc, x.has_block, x.self_call, x.super, x.has_splat, x.has_forward, x.kw_names),
-        }),
-        .ldrlayout => |x| @bitCast(ParamLayout{ .op = .ldrlayout, .dst = try p.reg(x.dst) }),
-        .gather_rest => |x| @bitCast(GatherRest{
-            .op = .gather_rest,
-            .dst = try p.reg(x.dst),
-            .layout = try p.reg(x.layout),
-            .first = x.first,
-        }),
-        .push2 => |x| @bitCast(Pair{ .op = .push2, .a = try p.reg(x.a), .b = try p.reg(x.b) }),
-        .pop2 => |x| @bitCast(Pair{ .op = .pop2, .a = try p.reg(x.a), .b = try p.reg(x.b) }),
-        // `preserved` is empty because nothing is callee-saved: every register is
-        // caller-saved and each call site pushes exactly what spans it, so there is
-        // nothing left for a prologue to preserve. Rather
-        // than carry a permanently-zero register mask in the word, error if it ever
-        // stops being empty. A vestigial field nobody sets is how a format grows a
-        // hole; an error is how the next person finds out the convention changed.
-        .pushframe => |x| if (x.preserved.len > 0)
-            error.PreservedRegistersUnsupported
-        else
-            @bitCast(FrameOp{ .op = .pushframe, .slots = x.slots }),
-        .popframe => |x| if (x.preserved.len > 0)
-            error.PreservedRegistersUnsupported
-        else
-            @bitCast(FrameOp{ .op = .popframe, .slots = x.slots }),
-        .jump => |x| @bitCast(Jump{ .op = .jump, .target = try p.target(x.target) }),
-        .brif => |x| @bitCast(Brif{
-            .op = .brif,
-            .cond = try p.reg(x.cond),
-            .truthy = try p.target(x.truthy),
-            .falsy = try p.target(x.falsy),
-        }),
-        .leave => |x| @bitCast(Leave{ .op = .leave, .src = try p.reg(x.src), .depth = x.depth }),
-        .ldrep => |x| @bitCast(GetEp{ .op = .ldrep, .dst = try p.reg(x.dst), .depth = x.depth }),
-        .ldrlocal => |x| @bitCast(GetLocal{
-            .op = .ldrlocal,
-            .dst = try p.reg(x.dst),
-            .ep = try p.reg(x.ep),
-            .offset = x.offset,
-        }),
-        .strlocal => |x| @bitCast(SetLocal{
-            .op = .strlocal,
-            .ep = try p.reg(x.ep),
-            .src = try p.reg(x.src),
-            .offset = x.offset,
-        }),
-        .ldrexc => |x| @bitCast(GetException{
-            .op = .ldrexc,
-            .dst = try p.reg(x.dst),
-        }),
-        .strexc => |x| @bitCast(SetException{
-            .op = .strexc,
-            .src = try p.reg(x.src),
-        }),
-        .newhash => |x| @bitCast(NewHash{
-            .op = .newhash,
-            .dst = try p.reg(x.dst),
-            .size = try p.reg(x.size),
-        }),
-        .newarray => |x| @bitCast(NewArray{
-            .op = .newarray,
-            .dst = try p.reg(x.dst),
-            .size = try p.reg(x.size),
-        }),
-        .newrange => |x| @bitCast(NewRange{
-            .op = .newrange,
-            .dst = try p.reg(x.dst),
-            .begin = try p.reg(x.begin),
-            .end = try p.reg(x.end),
-            .exclude = @intFromBool(x.exclude),
-        }),
-        .aset => |x| @bitCast(Aset{
-            .op = .aset,
-            .recv = try p.reg(x.recv),
-            .key = try p.reg(x.key),
-            .value = try p.reg(x.value),
-        }),
-        .aref => |x| @bitCast(Aref{
-            .op = .aref,
-            .dst = try p.reg(x.dst),
-            .recv = try p.reg(x.recv),
-            .key = try p.reg(x.key),
-        }),
-        .alias => |x| @bitCast(Alias{
-            .op = .alias,
-            .cref = try p.reg(x.cref),
-            .new_name = try p.reg(x.new_name),
-            .old_name = try p.reg(x.old_name),
-        }),
-        .invokebuiltin => |x| @bitCast(InvokeBuiltin{
-            .op = .invokebuiltin,
-            .argc = x.argc,
-            .index = x.index,
-        }),
-        .pusharg => |x| @bitCast(PushArg{ .op = .pusharg, .src = try p.reg(x.src) }),
-        .pushcount => |x| @bitCast(PushCount{ .op = .pushcount, .count = x.count }),
-        .ldrarg => |x| @bitCast(LoadIncoming{
-            .op = .ldrarg,
-            .dst = try p.reg(x.dst),
-            .back = x.back,
-        }),
-        .dropargs => |x| @bitCast(DropArgs{ .op = .dropargs, .count = x.count }),
-    };
-}
 
 /// Lower `func` and every function nested in it, and encode the result as an
 /// `RISeq`. Returns the sequence as a `Value`; the caller must root it before
@@ -2622,7 +2619,7 @@ pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, reg
         try origins.record(@intCast(pc), origin);
     }
 
-    var pools: Pools = .{ .mem = mem, .rt = rt, .children = func.children };
+    var pools = Pools.init(mem, &rt.symbols, func.children);
     defer pools.deinit();
 
     var words: std.ArrayList(u64) = .empty;
@@ -2630,7 +2627,7 @@ pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, reg
     try words.ensureTotalCapacityPrecise(mem, insns.len);
     // Interning is the only allocation in here and it comes from `rt.mem`, not the GC
     // heap, so nothing in this loop needs rooting.
-    for (insns) |insn| words.appendAssumeCapacity(try encodeInsn(&pools, insn));
+    for (insns) |insn| words.appendAssumeCapacity(try pools.encodeInsn(insn));
 
     // A string literal becomes its `RString` only once there is a rooted buffer to put
     // it in, so a fresh string is never left unrooted across the following allocation.
@@ -3255,11 +3252,13 @@ test "every opcode round-trips its own fields" {
         },
     };
 
-    var pools: Pools = .{ .mem = mem, .rt = vm.rt, .children = &.{} };
+    var syms: SymbolTable = .{};
+    defer syms.deinit(mem);
+    var pools = Pools.init(mem, &syms, &.{});
     defer pools.deinit();
 
     for (cases) |c| {
-        const word = try encodeInsn(&pools, c.insn);
+        const word = try pools.encodeInsn(c.insn);
         try testing.expectEqual(c.want, try decode(word));
 
         // The one claim the layouts make about *bits* rather than fields: the opcode
@@ -3275,10 +3274,10 @@ test "every opcode round-trips its own fields" {
 
 test "the widest layout occupies the bits it claims to" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
-    defer vm.deinit(mem);
 
-    var pools: Pools = .{ .mem = mem, .rt = vm.rt, .children = &.{} };
+    var syms: SymbolTable = .{};
+    defer syms.deinit(mem);
+    var pools = Pools.init(mem, &syms, &.{});
     defer pools.deinit();
 
     // Against a literal word, which is the only thing that pins the *layout*. Every
@@ -3295,7 +3294,7 @@ test "the widest layout occupies the bits it claims to" {
     //
     //   falsy 22 ───────────┐        truthy 11 ─┐   cond 3 ─┐  ┌─ op .brif
     const want: u64 = (@as(u64, 22) << 32) | (11 << 16) | (3 << 8) | @backingInt(Op.brif);
-    const word = try encodeInsn(&pools, .{
+    const word = try pools.encodeInsn(.{
         .brif = .{ .cond = 3, .truthy = 11, .falsy = 22 },
     });
     try testing.expectEqual(want, word);
@@ -3303,8 +3302,6 @@ test "the widest layout occupies the bits it claims to" {
 
 test "defmethod encodes a child index and a pooled name" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
-    defer vm.deinit(mem);
 
     const cfg = try function_mod.compileScope(mem,
         \\ def foo; end
@@ -3312,31 +3309,31 @@ test "defmethod encodes a child index and a pooled name" {
     );
     defer cfg.deinit();
 
-    var pools: Pools = .{ .mem = mem, .rt = vm.rt, .children = cfg.children };
+    var syms: SymbolTable = .{};
+    defer syms.deinit(mem);
+    var pools = Pools.init(mem, &syms, cfg.children);
     defer pools.deinit();
 
     // The second child, so a hardcoded 0 fails.
-    const word = try encodeInsn(&pools, .{
+    const word = try pools.encodeInsn(.{
         .defmethod = .{ .cref = 5, .name = "bar", .func = cfg.children[1] },
     });
     const def = (try decode(word)).defmethod;
     try testing.expectEqual(1, def.child);
-    try testing.expectEqualStrings("bar", vm.rt.symbols.nameOf(pools.symbols.items[def.sym]));
+    try testing.expectEqualStrings("bar", syms.nameOf(pools.symbols.items[def.sym]));
     // The two operands sharing the word with `sym` and `child`: a layout that
     // overlapped them would still read the child index back correctly.
     try testing.expectEqual(5, def.cref);
 
     // A function that is not a child of this one cannot be named by an index into a
     // list it is absent from, and silently encoding 0 would call the wrong method.
-    try testing.expectError(error.ChildNotFound, encodeInsn(&pools, .{
+    try testing.expectError(error.ChildNotFound, pools.encodeInsn(.{
         .defmethod = .{ .cref = 0, .name = "nope", .func = cfg },
     }));
 }
 
 test "defclass encodes a child index and a pooled name" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
-    defer vm.deinit(mem);
 
     const cfg = try function_mod.compileScope(mem,
         \\ def foo; end
@@ -3344,16 +3341,18 @@ test "defclass encodes a child index and a pooled name" {
     );
     defer cfg.deinit();
 
-    var pools: Pools = .{ .mem = mem, .rt = vm.rt, .children = cfg.children };
+    var syms: SymbolTable = .{};
+    defer syms.deinit(mem);
+    var pools = Pools.init(mem, &syms, cfg.children);
     defer pools.deinit();
 
     // The second child, so a hardcoded 0 fails.
-    const word = try encodeInsn(&pools, .{
+    const word = try pools.encodeInsn(.{
         .defclass = .{ .cbase = 3, .cref = 5, .super = 7, .name = "Bar", .func = cfg.children[1] },
     });
     const dc = (try decode(word)).defclass;
     try testing.expectEqual(1, dc.child);
-    try testing.expectEqualStrings("Bar", vm.rt.symbols.nameOf(pools.symbols.items[dc.sym]));
+    try testing.expectEqualStrings("Bar", syms.nameOf(pools.symbols.items[dc.sym]));
     // The three register operands sharing the word with `sym` and `child`.
     try testing.expectEqual(3, dc.cbase);
     try testing.expectEqual(5, dc.cref);
@@ -3362,8 +3361,6 @@ test "defclass encodes a child index and a pooled name" {
 
 test "defmodule encodes a child index and a pooled name" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
-    defer vm.deinit(mem);
 
     const cfg = try function_mod.compileScope(mem,
         \\ def foo; end
@@ -3371,16 +3368,18 @@ test "defmodule encodes a child index and a pooled name" {
     );
     defer cfg.deinit();
 
-    var pools: Pools = .{ .mem = mem, .rt = vm.rt, .children = cfg.children };
+    var syms: SymbolTable = .{};
+    defer syms.deinit(mem);
+    var pools = Pools.init(mem, &syms, cfg.children);
     defer pools.deinit();
 
     // The second child, so a hardcoded 0 fails.
-    const word = try encodeInsn(&pools, .{
+    const word = try pools.encodeInsn(.{
         .defmodule = .{ .cbase = 3, .cref = 5, .name = "Bar", .func = cfg.children[1] },
     });
     const dm = (try decode(word)).defmodule;
     try testing.expectEqual(1, dm.child);
-    try testing.expectEqualStrings("Bar", vm.rt.symbols.nameOf(pools.symbols.items[dm.sym]));
+    try testing.expectEqualStrings("Bar", syms.nameOf(pools.symbols.items[dm.sym]));
     // `DefModule` has no `super`, so `sym` and `child` sit where `defclass` puts
     // `super` and `sym`. Decoding through the wrong struct reads these as garbage.
     try testing.expectEqual(3, dm.cbase);
@@ -3389,8 +3388,6 @@ test "defmodule encodes a child index and a pooled name" {
 
 test "makeblock encodes a child index, three registers, and an arity" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
-    defer vm.deinit(mem);
 
     const cfg = try function_mod.compileScope(mem,
         \\ def foo; end
@@ -3398,11 +3395,13 @@ test "makeblock encodes a child index, three registers, and an arity" {
     );
     defer cfg.deinit();
 
-    var pools: Pools = .{ .mem = mem, .rt = vm.rt, .children = cfg.children };
+    var syms: SymbolTable = .{};
+    defer syms.deinit(mem);
+    var pools = Pools.init(mem, &syms, cfg.children);
     defer pools.deinit();
 
     // The second child, so a hardcoded 0 fails.
-    const word = try encodeInsn(&pools, .{
+    const word = try pools.encodeInsn(.{
         .makeblock = .{ .dst = 2, .self = 3, .cref = 4, .ep = 5, .func = cfg.children[1] },
     });
     const mb = (try decode(word)).makeblock;
@@ -3415,18 +3414,18 @@ test "makeblock encodes a child index, three registers, and an arity" {
 
 test "call round-trips its has_block bit" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
-    defer vm.deinit(mem);
 
-    var pools: Pools = .{ .mem = mem, .rt = vm.rt, .children = &.{} };
+    var syms: SymbolTable = .{};
+    defer syms.deinit(mem);
+    var pools = Pools.init(mem, &syms, &.{});
     defer pools.deinit();
 
-    const with = (try decode(try encodeInsn(&pools, .{
+    const with = (try decode(try pools.encodeInsn(.{
         .call = .{ .name = "each", .argc = 1, .has_block = true },
     }))).call;
     try testing.expect(pools.call_infos.items[with.ci].info.flags.has_block);
 
-    const without = (try decode(try encodeInsn(&pools, .{
+    const without = (try decode(try pools.encodeInsn(.{
         .call = .{ .name = "each", .argc = 1 },
     }))).call;
     try testing.expect(!pools.call_infos.items[without.ci].info.flags.has_block);
@@ -3437,18 +3436,18 @@ test "call round-trips its has_block bit" {
 
 test "call round-trips its is_super bit, and the flag keys the call-info pool" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
-    defer vm.deinit(mem);
 
-    var pools: Pools = .{ .mem = mem, .rt = vm.rt, .children = &.{} };
+    var syms: SymbolTable = .{};
+    defer syms.deinit(mem);
+    var pools = Pools.init(mem, &syms, &.{});
     defer pools.deinit();
 
-    const sup = (try decode(try encodeInsn(&pools, .{
+    const sup = (try decode(try pools.encodeInsn(.{
         .call = .{ .name = "foo", .argc = 1, .self_call = true, .super = true },
     }))).call;
     try testing.expect(pools.call_infos.items[sup.ci].info.flags.is_super);
 
-    const plain = (try decode(try encodeInsn(&pools, .{
+    const plain = (try decode(try pools.encodeInsn(.{
         .call = .{ .name = "foo", .argc = 1, .self_call = true },
     }))).call;
     try testing.expect(!pools.call_infos.items[plain.ci].info.flags.is_super);
@@ -3504,8 +3503,6 @@ test "the pools dedup" {
 
 test "the encoder rejects what it cannot narrow" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
-    defer vm.deinit(mem);
 
     // Hand-built, because `lir.compile` cannot produce any of these — which is
     // exactly why they are worth a test. Each one truncated instead of rejected is a
@@ -3532,10 +3529,12 @@ test "the encoder rejects what it cannot narrow" {
         },
     };
 
-    var pools: Pools = .{ .mem = mem, .rt = vm.rt, .children = &.{} };
+    var syms: SymbolTable = .{};
+    defer syms.deinit(mem);
+    var pools = Pools.init(mem, &syms, &.{});
     defer pools.deinit();
 
-    for (cases) |c| try testing.expectError(c.want, encodeInsn(&pools, c.insn));
+    for (cases) |c| try testing.expectError(c.want, pools.encodeInsn(c.insn));
 }
 
 test "decode rejects a word that is not an instruction" {

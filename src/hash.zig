@@ -1714,9 +1714,9 @@ test "hash delete: removes the key, reports the old value, and misses after" {
     const ary = ret.cast(RArray);
 
     const want = [_]Value{
-        Value.fromInt(100), Value.qnil,          Value.fromInt(1),
-        Value.fromInt(200), Value.qnil,          Value.qnil,
-        Value.fromInt(1),   Value.fromInt(111),  Value.fromInt(2),
+        Value.fromInt(100), Value.qnil,         Value.fromInt(1),
+        Value.fromInt(200), Value.qnil,         Value.qnil,
+        Value.fromInt(1),   Value.fromInt(111), Value.fromInt(2),
     };
     for (want, 0..) |w, i| try testing.expectEqual(w, try ary.get(@intCast(i)));
 }
@@ -2576,7 +2576,6 @@ test "SymbolKeyOps: ids hash and compare by value, off a bare symbol table" {
     try testing.expect(!SymbolKeyOps.eql(&syms, a, b));
 }
 
-
 // --- `ObjectKeyOps`: keys compared the way Ruby compares them ---
 
 test "ObjectKeyOps: a shortcut answers the same number the Ruby method would" {
@@ -2739,7 +2738,7 @@ test "Hash#compare_by_identity: content-equal strings become distinct keys, and 
     const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
-    const list = try vm.evalString(mem, 
+    const list = try vm.evalString(mem,
         \\h = {}.compare_by_identity
         \\s = 'k'
         \\t = s.dup

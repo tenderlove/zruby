@@ -2064,7 +2064,6 @@ test "define class when original wasn't a class" {
     const result = try vm.expectRaises(mem, vm.eTypeError(), "Foo = 1; class Foo < Object; end");
 
     try testing.expectEqualStrings("Foo is not a class", result.getMessage().?.slice());
-
 }
 
 test "define class twice returns same value" {
@@ -2363,7 +2362,6 @@ test "an included module's methods are callable on instances of the including cl
     try testing.expectEqual(Value.qfalse, try out.get(3));
 }
 
-
 test "a constant on an included module resolves through the including class" {
     const mem = testing.allocator;
     const vm = try Context.init(mem);
@@ -2393,7 +2391,6 @@ test "a constant on an included module resolves through the including class" {
     // read above could have come from the lexical loop.
     try testing.expectEqual(Value.qtrue, try out.get(2));
 }
-
 
 test "including the same module twice does not lengthen the ancestry" {
     const mem = testing.allocator;
@@ -2428,7 +2425,6 @@ test "including the same module twice does not lengthen the ancestry" {
     try testing.expectEqual(try out.get(3), try out.get(4));
 }
 
-
 test "including a module brings in what that module itself includes" {
     const mem = testing.allocator;
     const vm = try Context.init(mem);
@@ -2451,7 +2447,6 @@ test "including a module brings in what that module itself includes" {
     // And in Ruby's order, so `B` shadows `A` and not the other way round.
     try class_mod.expectAncestry(&.{ "C", "B", "A", "Object", "Kernel", "BasicObject" }, try out.get(1));
 }
-
 
 test "the last include wins when two modules define the same method" {
     const mem = testing.allocator;
