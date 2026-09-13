@@ -3789,40 +3789,43 @@ test "eval unwinds nested frames and restores the caller's state" {
 }
 
 test "eval bounds recursion instead of running off the end" {
+    const mem = testing.allocator;
+    const vm = try Context.init(mem);
+    defer vm.deinit(mem);
+
     // Unbounded recursion has to *raise*. Before frames were an explicit array this
     // was native `eval` recursion, where the failure mode is the process stack, which
     // is to say a segfault with no error to report.
-    try expectRaise(testing.allocator,
+    try expectRaise(testing.allocator, vm,
         \\ def foo
         \\   foo
         \\ end
         \\ foo
-    , "eSystemStackError", "stack level too deep");
+    , vm.eSystemStackError(), "stack level too deep");
 }
 
 test "eval checks a Ruby method's arity at the call site" {
     const mem = testing.allocator;
+    const vm = try Context.init(mem);
+    defer vm.deinit(mem);
 
     // The arity travels from the `def`'s parameter list through the encoded word to
     // the def, and `argc` counts the receiver where `arity` does not — an
     // off-by-one either way turns one of these two into a pass.
-    try expectRaise(mem,
+    try expectRaise(mem, vm,
         \\ def one(a)
         \\   a
         \\ end
         \\ one(1, 2)
-    , "eArgumentError", "wrong number of arguments (given 2, expected 1)");
-    try expectRaise(mem,
+    , vm.eArgumentError(), "wrong number of arguments (given 2, expected 1)");
+    try expectRaise(mem, vm,
         \\ def two(a, b)
         \\   a + b
         \\ end
         \\ two(1)
-    , "eArgumentError", "wrong number of arguments (given 1, expected 2)");
+    , vm.eArgumentError(), "wrong number of arguments (given 1, expected 2)");
     // And the arity that is right still runs, so the check is not simply rejecting.
-    try testing.expectEqual(Value.fromInt(1), try evalSource(mem,
-        \\ def one(a)
-        \\   a
-        \\ end
+    try testing.expectEqual(Value.fromInt(1), try vm.evalString(mem,
         \\ one(1)
     ));
 }
@@ -4121,8 +4124,10 @@ test "eval allocates a string" {
 
 test "unread getconst can error, it's not eliminated by DCE" {
     const mem = testing.allocator;
+    const vm = try Context.init(mem);
+    defer vm.deinit(mem);
 
-    try expectRaise(mem, "Foo; 1", "eNameError", "uninitialized constant Foo");
+    try expectRaise(mem, vm, "Foo; 1", vm.eNameError(), "uninitialized constant Foo");
 }
 
 test "we can read the Object constant" {
@@ -4530,15 +4535,17 @@ test "a frame entered over a used stack region exposes none of the previous fram
 
 test "eval reports a method it cannot dispatch" {
     const mem = testing.allocator;
+    const vm = try Context.init(mem);
+    defer vm.deinit(mem);
 
     // `main` is the receiver, since a bare call at the top level is a call on `self`.
-    try expectRaise(mem, "no_such_method 1", "eNoMethodError", "undefined method 'no_such_method' for main");
+    try expectRaise(mem, vm, "no_such_method 1", vm.eNoMethodError(), "undefined method 'no_such_method' for main");
     // A defined operator on operands it does not accept. Via a local because the
     // compiler cannot pass a literal `nil` or `true` as an argument yet.
-    try expectRaise(mem,
+    try expectRaise(mem, vm,
         \\ x = true
         \\ 1 + x
-    , "eTypeError", "TrueClass can't be coerced into Integer");
+    , vm.eTypeError(), "TrueClass can't be coerced into Integer");
 }
 
 test "eval rejects a word that is not an instruction" {
@@ -5480,16 +5487,13 @@ fn evalInVM(vm: *VM, mem: std.mem.Allocator, src: []const u8) !Value {
 /// test could read it.
 fn expectRaise(
     mem: std.mem.Allocator,
+    vm: *Context,
     src: []const u8,
-    comptime class_field: []const u8,
+    class: Value,
     message: []const u8,
 ) !void {
-    const vm = try VM.init(mem);
-    defer vm.deinit(mem);
-    try testing.expectError(error.RubyException, evalInVM(vm, mem, src));
-    const exc = vm.rt.errinfo;
-    try testing.expectEqual(@field(vm.rt.*, class_field), vm.rt.classOf(exc));
-    try testing.expectEqualStrings(message, exc.cast(RException).message.cast(RString).slice());
+    const ex = try vm.expectRaises(mem, class, src);
+    try testing.expectEqualStrings(message, ex.getMessageSlice().?);
 }
 
 test "private in a subclass retags only the subclass's own slot" {
@@ -5509,15 +5513,25 @@ test "private in a subclass retags only the subclass's own slot" {
         \\ A.new.foo
     ));
 
-    // Still private through `B`, and still callable — via a wrapper, since there is
-    // no `send`.
-    try expectRaise(
-        mem,
-        "class A\n def foo\n 1\n end\nend\nclass B < A\n private :foo\nend\nB.new.foo",
-        "eNoMethodError",
-        "private method 'foo' called for an instance of B",
-    );
-    try testing.expectEqual(Value.fromInt(1), try evalSource(mem,
+    {
+        const vm = try Context.init(mem);
+        defer vm.deinit(mem);
+
+        // Still private through `B`, and still callable — via a wrapper, since there is
+        // no `send`.
+        try expectRaise(
+            mem,
+            vm,
+            "class A\n def foo\n 1\n end\nend\nclass B < A\n private :foo\nend\nB.new.foo",
+            vm.eNoMethodError(),
+            "private method 'foo' called for an instance of B",
+        );
+    }
+
+    const vm = try Context.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.fromInt(1), try vm.evalString(mem,
         \\ class A
         \\   def foo
         \\     1
@@ -5533,7 +5547,7 @@ test "private in a subclass retags only the subclass's own slot" {
     ));
 
     // Worse before the fix: a module's cell is shared, so `D` privatized `C` too.
-    try testing.expectEqual(Value.fromInt(7), try evalSource(mem,
+    try testing.expectEqual(Value.fromInt(7), try vm.evalString(mem,
         \\ module M
         \\   def hello
         \\     7
@@ -5632,12 +5646,15 @@ test "retagging visibility is idempotent and reversible" {
 
 test "visibility is checked before arity" {
     const mem = testing.allocator;
+    const vm = try Context.init(mem);
+    defer vm.deinit(mem);
 
     // Both wrong at once; CRuby answers NoMethodError.
     try expectRaise(
         mem,
+        vm,
         "class A\n def foo(a)\n a\n end\n private :foo\nend\nA.new.foo(1, 2)",
-        "eNoMethodError",
+        vm.eNoMethodError(),
         "private method 'foo' called for an instance of A",
     );
 }
