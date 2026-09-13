@@ -4775,18 +4775,18 @@ test "a raise the table does not cover leaves eval" {
 
 test "a captured backtrace records a resolvable node id per frame" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // `a` raises, `b` calls it, top level calls `b`: three Ruby frames whose trace
     // is captured before the unwind reaches the top.
-    try testing.expectError(error.RubyException, vm.evalString(mem,
+    const err = try vm.expectRaises(mem, vm.eRuntimeError(),
         \\def a; raise "boom"; end
         \\def b; a; end
         \\b
-    ));
+    );
 
-    const bt = vm.rt.errinfo.cast(RException).backtrace;
+    const bt = err.backtrace;
     try testing.expect(bt.isHeapObject());
     const slots = bt.cast(ArrayBuffer).slice();
 
@@ -4815,7 +4815,7 @@ test "a captured backtrace records a resolvable node id per frame" {
 /// stops mattering the moment the flag is set. Returns how many it flipped.
 ///
 /// Allocates nothing, so no handle is needed for the recursion.
-fn flipToSuper(rt: *Runtime, iseq: *RISeq, name: SymbolId) usize {
+fn flipToSuper(iseq: *RISeq, name: SymbolId) usize {
     var flipped: usize = 0;
     for (iseq.callInfoSlice()) |*slot| {
         var info = CallInfo.fromValue(slot.*);
@@ -4824,7 +4824,7 @@ fn flipToSuper(rt: *Runtime, iseq: *RISeq, name: SymbolId) usize {
         slot.* = info.toValue();
         flipped += 1;
     }
-    for (iseq.childSlice()) |child| flipped += flipToSuper(rt, child.cast(RISeq), name);
+    for (iseq.childSlice()) |child| flipped += flipToSuper(child.cast(RISeq), name);
     return flipped;
 }
 
@@ -4854,7 +4854,7 @@ test "a super call site resumes above the running entry's owner" {
 
     // Without the flip this raises NoMethodError for `placeholder`, so a flip that
     // silently found nothing cannot pass.
-    try testing.expectEqual(1, flipToSuper(vm.rt, iseq.ptr(), try vm.rt.intern("placeholder")));
+    try testing.expectEqual(1, flipToSuper(iseq.ptr(), try vm.rt.intern("placeholder")));
     try testing.expectEqual(Value.fromInt(10), try vm.eval(iseq.get()));
 }
 
@@ -4892,7 +4892,7 @@ test "one module's super site resumes differently for two includers" {
     const scope = vm.rt.heap.scope();
     defer scope.release();
     const iseq = scope.hold(RISeq, try encode(mem, vm.rt, cfg));
-    try testing.expectEqual(1, flipToSuper(vm.rt, iseq.ptr(), try vm.rt.intern("placeholder")));
+    try testing.expectEqual(1, flipToSuper(iseq.ptr(), try vm.rt.intern("placeholder")));
 
     // One entry cell in `M`'s table, reached from two chains, resuming at `A` for one
     // receiver and `B` for the other. 1 + 2*10. Anything that derived the resume point
@@ -4923,7 +4923,7 @@ test "a super call site forwards the arguments at its own site" {
     const scope = vm.rt.heap.scope();
     defer scope.release();
     const iseq = scope.hold(RISeq, try encode(mem, vm.rt, cfg));
-    try testing.expectEqual(1, flipToSuper(vm.rt, iseq.ptr(), try vm.rt.intern("placeholder")));
+    try testing.expectEqual(1, flipToSuper(iseq.ptr(), try vm.rt.intern("placeholder")));
 
     // The arity check runs against `A#foo`'s def, so a `super` whose argc did not
     // survive the flag would raise ArgumentError rather than return 21.
@@ -4954,7 +4954,7 @@ test "a super call site reaches a private method above it" {
     const scope = vm.rt.heap.scope();
     defer scope.release();
     const iseq = scope.hold(RISeq, try encode(mem, vm.rt, cfg));
-    try testing.expectEqual(1, flipToSuper(vm.rt, iseq.ptr(), try vm.rt.intern("placeholder")));
+    try testing.expectEqual(1, flipToSuper(iseq.ptr(), try vm.rt.intern("placeholder")));
 
     // `private` plus `super` is the ordinary way to wrap an inherited private method,
     // so the visibility check must not apply here. It is skipped because a `super`
@@ -4980,7 +4980,7 @@ test "a super call site with no method above it raises NoMethodError" {
     const scope = vm.rt.heap.scope();
     defer scope.release();
     const iseq = scope.hold(RISeq, try encode(mem, vm.rt, cfg));
-    try testing.expectEqual(1, flipToSuper(vm.rt, iseq.ptr(), try vm.rt.intern("placeholder")));
+    try testing.expectEqual(1, flipToSuper(iseq.ptr(), try vm.rt.intern("placeholder")));
 
     // Named for `foo`, the running entry's name — not `placeholder`, the site's.
     try runtime_mod.expectRaised(
@@ -5006,7 +5006,7 @@ test "a super call site in a class body raises NoMethodError" {
     const scope = vm.rt.heap.scope();
     defer scope.release();
     const iseq = scope.hold(RISeq, try encode(mem, vm.rt, cfg));
-    try testing.expectEqual(1, flipToSuper(vm.rt, iseq.ptr(), try vm.rt.intern("placeholder")));
+    try testing.expectEqual(1, flipToSuper(iseq.ptr(), try vm.rt.intern("placeholder")));
 
     // A class body's frame entry carries `RMethod.no_name`, which is what makes this
     // detectable without the compiler checking anything.
