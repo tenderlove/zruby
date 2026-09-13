@@ -3825,7 +3825,7 @@ test "a frame's method entry survives a collection inside its own body" {
 
 test "a method's def and bytecode survive collections after the defining program returned" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     _ = try vm.evalString(mem, "class C\n  def foo\n    \"x\"\n  end\nend\n");
@@ -5526,7 +5526,7 @@ test "super raises when there is no method above it and no method at all" {
 
 test "super rejects the two forms the IR cannot express" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // Bare `super` forwards by re-reading parameter locals, and there is no caller-side
@@ -5782,9 +5782,9 @@ test "a *rest parameter gathers the trailing arguments into an Array" {
         .{ .src = "def f(a, *r); r[8]; end; f(0,1,2,3,4,5,6,7,8,9,10)", .want = 9 },
     };
     for (cases) |c| {
-        const vm = try VM.init(mem);
+        const vm = try Context.init(mem);
         defer vm.deinit(mem);
-        const result = try evalInVM(vm, mem, c.src);
+        const result = try vm.evalString(mem, c.src);
         try testing.expectEqual(Value.fromInt(c.want), result);
     }
 }
@@ -5801,9 +5801,9 @@ test "a splat call into a wide fixed method spills to the stack with a dynamic d
         .{ .src = "def w(a,b,c,d,e,f,g,h,i,j); h + i + j; end; w(*[1,2,3,4,5,6,7,8,9,10])", .want = 27 },
     };
     for (cases) |c| {
-        const vm = try VM.init(mem);
+        const vm = try Context.init(mem);
         defer vm.deinit(mem);
-        const result = try evalInVM(vm, mem, c.src);
+        const result = try vm.evalString(mem, c.src);
         try testing.expectEqual(Value.fromInt(c.want), result);
     }
 }
@@ -5835,15 +5835,15 @@ test "a *rest with trailing posts binds the posts off the end" {
         .{ .src = "def f(a, *b, c); b.length; end; f(*[1,2,3,4,5,6,7,8,9,10,11,12])", .want = 10 },
     };
     for (cases) |c| {
-        const vm = try VM.init(mem);
+        const vm = try Context.init(mem);
         defer vm.deinit(mem);
-        const result = try evalInVM(vm, mem, c.src);
+        const result = try vm.evalString(mem, c.src);
         try testing.expectEqual(Value.fromInt(c.want), result);
     }
     // Fewer arguments than lead + post is an ArgumentError.
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
-    try testing.expectError(error.RubyException, evalInVM(vm, mem, "def f(a, *b, c); c; end; f(1)"));
+    try testing.expectError(error.RubyException, vm.evalString(mem, "def f(a, *b, c); c; end; f(1)"));
 }
 
 test "a splat call into a *rest method consumes the Array" {
@@ -5875,9 +5875,9 @@ test "a splat call into a *rest method consumes the Array" {
         .{ .src = "def f(a, b, *r); r[7]; end; f(*[1,2,3,4,5,6,7,8,9,10,11,12])", .want = 10 },
     };
     for (cases) |c| {
-        const vm = try VM.init(mem);
+        const vm = try Context.init(mem);
         defer vm.deinit(mem);
-        const result = try evalInVM(vm, mem, c.src);
+        const result = try vm.evalString(mem, c.src);
         try testing.expectEqual(Value.fromInt(c.want), result);
     }
 }
@@ -5996,10 +5996,10 @@ test "the capacity estimate counts distinct ivars, not stores" {
 
 test "an estimated object is wide enough that its ivars never spill" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
-    const result = try evalInVM(vm, mem,
+    const result = try vm.evalString(mem,
         \\ class Foo
         \\   def initialize
         \\     @a = 1
@@ -6132,12 +6132,12 @@ test "an ivar the estimate did not see still spills, with the earlier ones intac
 
 test "a getiv reads back what a setiv wrote, embedded and spilled alike" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // `Foo` is estimated at two slots, so `@c` spills — and the reader has to find all
     // three through whichever layout the object ended up in.
-    const result = try evalInVM(vm, mem,
+    const result = try vm.evalString(mem,
         \\ class Foo
         \\   def initialize
         \\     @a = 1
@@ -6160,13 +6160,13 @@ test "a getiv reads back what a setiv wrote, embedded and spilled alike" {
 
 test "a getiv on an unset name answers nil rather than raising" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // Two receivers with nothing in common: an object that has field storage but not
     // this name, and top-level `self`, which is nil and has no storage at all. The
     // read cannot raise for either — the shape-tree miss is what answers.
-    try testing.expectEqual(Value.qnil, try evalInVM(vm, mem,
+    try testing.expectEqual(Value.qnil, try vm.evalString(mem,
         \\ class Foo
         \\   def initialize
         \\     @a = 1
@@ -6178,7 +6178,7 @@ test "a getiv on an unset name answers nil rather than raising" {
         \\ Foo.new.nope
     ));
 
-    try testing.expectEqual(Value.qnil, try evalInVM(vm, mem, "@never_set"));
+    try testing.expectEqual(Value.qnil, try vm.evalString(mem, "@never_set"));
 }
 
 test "a setiv on a receiver without field storage raises out of the interpreter" {
@@ -6202,12 +6202,12 @@ test "a setiv on a receiver without field storage raises out of the interpreter"
 
 test "a frozen class raises FrozenError from def, where a rescue can catch it" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // The raise has to reach the rescue table. A bare `try` out of the opcode would
     // leave the VM entirely, and no `rescue` in the program could ever see it.
-    const caught = try evalInVM(vm, mem,
+    const caught = try vm.evalString(mem,
         \\class Sealed
         \\end
         \\Sealed.freeze
@@ -6225,10 +6225,10 @@ test "a frozen class raises FrozenError from def, where a rescue can catch it" {
 
 test "a frozen object raises FrozenError from a singleton def" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
-    const caught = try evalInVM(vm, mem,
+    const caught = try vm.evalString(mem,
         \\o = Object.new
         \\o.freeze
         \\begin
@@ -6281,12 +6281,12 @@ test "main carries a singleton class, but reports Object as its class" {
 
 test "a top-level ivar lands on main rather than nowhere" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // With `self` nil there was nothing to store into and `@x` read back nil forever.
     // `main` has field storage like any other object, so the top level does too.
-    try testing.expectEqual(Value.fromInt(7), try evalInVM(vm, mem,
+    try testing.expectEqual(Value.fromInt(7), try vm.evalString(mem,
         \\@x = 7
         \\@x
     ));
@@ -6578,7 +6578,7 @@ test "a spilled program computes what the unspilled one does" {
 test "we can use interpolated strings" {
     const mem = testing.allocator;
 
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     const result = try vm.evalString(mem, "bar = \"hello\"; \"foo #{bar} baz\"");
@@ -6603,7 +6603,7 @@ test "interpolation stringifies every part, whatever position it is in" {
 
 test "interpolation survives a to_s that does not return a String" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // `anytostring`'s reason to exist: `to_s` is user-definable, so the value it
@@ -6781,7 +6781,7 @@ test "a frozen literal is the object in the ISeq's pool, and a mutable one is no
 test "we can expand arrays" {
     const mem = testing.allocator;
 
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     const result = try vm.evalString(mem, "a = [1, 2, 3]; b, c, d = a; b + c + d");
@@ -6804,7 +6804,7 @@ test "FrozenCore is frozen and cannot be allocated" {
 test "constant target node" {
     const mem = testing.allocator;
 
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     const result = try vm.evalString(mem, "A, B = 1, 2; A + B");
@@ -6814,7 +6814,7 @@ test "constant target node" {
 test "array target" {
     const mem = testing.allocator;
 
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     const result = try vm.evalString(mem, "foo = []; foo[0] ||= 123; foo[0]");
@@ -6824,7 +6824,7 @@ test "array target" {
 test "array with splat" {
     const mem = testing.allocator;
 
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     const result = try vm.evalString(mem, "foo = [1,2].freeze; bar = [*foo]; bar << 3; bar[0] + bar[1] + bar[2]");
@@ -6834,7 +6834,7 @@ test "array with splat" {
 test "index operator write node" {
     const mem = testing.allocator;
 
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     const result = try vm.evalString(mem, "foo = [1]; foo[0] += 123; foo[0]");
@@ -6844,7 +6844,7 @@ test "index operator write node" {
 test "constant defined" {
     const mem = testing.allocator;
 
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // `YJIT` is not a constant under `RubyVM`, so this is `nil` (not `false`):
@@ -6855,7 +6855,7 @@ test "constant defined" {
 
 test "lambda is a callable Proc closing over its frame" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // Created, stored, and called; `call`/`[]` both dispatch to the block body.
@@ -6871,7 +6871,7 @@ test "lambda is a callable Proc closing over its frame" {
 
 test "lambda enforces its arity" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     try testing.expectError(error.RubyException, vm.evalString(mem, "f = ->(x, y) { x + y }; f.call(1)"));
@@ -6879,7 +6879,7 @@ test "lambda enforces its arity" {
 
 test "return in a lambda returns from the lambda, not the enclosing method" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // `return` leaves the lambda with the value; the caller keeps going.
@@ -6897,7 +6897,7 @@ test "return in a lambda returns from the lambda, not the enclosing method" {
 
 test "a lambda and its enclosing scope share captured locals" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // The lambda's writes to `counter` are visible to the outer scope and vice
@@ -6932,7 +6932,7 @@ test "a lambda and its enclosing scope share captured locals" {
 
 test "a lambda outlives the frame it closed over" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // `make` returns after building the lambda, so its stack env is gone by the time
@@ -6956,7 +6956,7 @@ test "a lambda outlives the frame it closed over" {
 
 test "lambda gathers a rest parameter from the re-entrant argument count" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // The `*rest` count is only known from `pending_call_info` on a native re-entry.
@@ -6967,7 +6967,7 @@ test "lambda gathers a rest parameter from the re-entrant argument count" {
 
 test "flip-flop selects an inclusive run and persists state across block invocations" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // On at i==4, off after i==7, so it sums 4+5+6+7. That the state survives the
@@ -6979,7 +6979,7 @@ test "flip-flop selects an inclusive run and persists state across block invocat
 
 test "flip-flop two-dot vs three-dot differ when start and end coincide" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // `..` re-tests the end side the same pass it turns on, so a single-element
@@ -6994,7 +6994,7 @@ test "flip-flop two-dot vs three-dot differ when start and end coincide" {
 
 test "flip-flop in a bare loop persists across iterations of its own frame" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // Depth 0: the state has no block to escape into, so it lives in this frame's
@@ -7006,7 +7006,7 @@ test "flip-flop in a bare loop persists across iterations of its own frame" {
 
 test "two flip-flops in one scope keep independent state" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     // Per-occurrence slots: the two ranges must not share a state cell, or the
@@ -7017,7 +7017,7 @@ test "two flip-flops in one scope keep independent state" {
 
 test "local variable ||=" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     const result = try vm.evalString(mem, "def foo(x); x ||= 123; end; foo(nil)");
@@ -7026,7 +7026,7 @@ test "local variable ||=" {
 
 test "local variable &&=" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
     const result = try vm.evalString(mem, "def foo(x); x &&= 123; x; end; foo(456)");
@@ -7047,7 +7047,7 @@ test "multiple assignment coerces non-arrays via FrozenCore#__coerce_to_ary" {
     try expectStringEval(mem, "class C; def to_ary; nil; end; end; a, b = C.new; \"#{a.class} #{b.nil?}\"", "C true");
 
     // Custom object with to_ary returning a non-Array raises TypeError
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
     try testing.expectError(error.RubyException, vm.evalString(mem, "class C; def to_ary; 123; end; end; a, b = C.new"));
 }
