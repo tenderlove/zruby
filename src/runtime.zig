@@ -206,8 +206,6 @@ pub const Runtime = struct {
     id_eq: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
     id_backref: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
 
-    /// The VM that executes `.iseq` methods, set by `VM.init`. `null` for test
-    /// runtimes, where `dispatch` reports `error.NotImplemented` instead.
     vm: ?*VM = null,
 
     pub fn init(mem: std.mem.Allocator, gc: Gc) !*Runtime {

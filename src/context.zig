@@ -125,6 +125,10 @@ pub const Context = struct {
         return self.vm.rt.eNoMethodError;
     }
 
+    pub fn eNotImplementedError(self: *Context) Value {
+        return self.vm.rt.eNotImplementedError;
+    }
+
     pub fn cHash(self: *Context) Value {
         return self.vm.rt.cHash;
     }
@@ -212,6 +216,13 @@ pub const Context = struct {
             self.vm.rt.errinfo = Value.qnil;
             return e_proc(self.vm.rt, exception, data2);
         };
+    }
+
+    pub fn expectISeqRaises(self: *Context, class: Value, code: Value) !*RException {
+        try testing.expect(class.isHeapObject());
+        try testing.expectError(error.RubyException, self.vm.eval(code));
+        try testing.expectEqual(class, self.vm.rt.classOf(self.vm.rt.errinfo));
+        return self.vm.rt.errinfo.cast(RException);
     }
 
     pub fn expectRaises(self: *Context, mem: std.mem.Allocator, class: Value, code: []const u8) !*RException {

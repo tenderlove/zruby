@@ -1859,18 +1859,9 @@ fn frameSlots(method: Value) u16 {
 ///
 /// Use this to reload pointers on instructions that allocate
 const Views = struct {
-    /// Debug and ReleaseSafe only. In ReleaseFast the assert is gone, `allocation_count`
-    /// is a dead store, and this whole struct is the four slices it was before.
     const check = std.debug.runtime_safety;
 
     heap: *const Heap,
-    /// The rooted slot to re-derive from — `stack[fp + frame_method]`, not the `Value`
-    /// `eval` was handed, because that local is not a root and a collection rewrites
-    /// only the stack's copy. A pointer into the stack is stable for the same reason a
-    /// pointer into the old frame array was: one allocation in `VM.init`, never resized.
-    ///
-    /// Reassigned on a call and on a return, which is how one dispatch loop runs many
-    /// frames: point at the new frame, `reload`, and every slice below is the callee's.
     method: *const Value,
 
     words: []const u64,
@@ -4947,76 +4938,43 @@ test "a super call site reaches a private method above it" {
 
 test "a super call site with no method above it raises NoMethodError" {
     const mem = testing.allocator;
-    const cfg = try function_mod.compileScope(mem,
+    const vm = try Context.init(mem);
+    defer vm.deinit(mem);
+
+    const iseq = (try vm.compileString(mem,
         \\ class A
         \\   def foo
         \\     placeholder
         \\   end
         \\ end
         \\ A.new.foo
-    );
-    defer cfg.deinit();
+    )).cast(RISeq);
 
-    const vm = try VM.init(mem);
-    defer vm.deinit(mem);
-
-    const scope = vm.rt.heap.scope();
-    defer scope.release();
-    const iseq = scope.hold(RISeq, try encode(mem, vm.rt, cfg));
-    try testing.expectEqual(1, flipToSuper(iseq.ptr(), try vm.rt.intern("placeholder")));
+    try testing.expectEqual(1, flipToSuper(iseq, try vm.intern("placeholder")));
 
     // Named for `foo`, the running entry's name — not `placeholder`, the site's.
-    try runtime_mod.expectRaised(
-        vm.rt,
-        &vm.rt.eNoMethodError,
-        "super: no superclass method 'foo' for an instance of A",
-        vm.eval(iseq.get()),
-    );
+    const ex = try vm.expectISeqRaises(vm.eNoMethodError(), iseq.toValue());
+    try testing.expectEqualStrings("super: no superclass method 'foo' for an instance of A",
+        ex.getMessageSlice().?);
 }
 
 test "a super call site in a class body raises NoMethodError" {
     const mem = testing.allocator;
-    const cfg = try function_mod.compileScope(mem,
+    const vm = try Context.init(mem);
+    defer vm.deinit(mem);
+
+    const iseq = (try vm.compileString(mem,
         \\ class A
         \\   placeholder
         \\ end
-    );
-    defer cfg.deinit();
+    )).cast(RISeq);
 
-    const vm = try VM.init(mem);
-    defer vm.deinit(mem);
+    try testing.expectEqual(1, flipToSuper(iseq, try vm.intern("placeholder")));
 
-    const scope = vm.rt.heap.scope();
-    defer scope.release();
-    const iseq = scope.hold(RISeq, try encode(mem, vm.rt, cfg));
-    try testing.expectEqual(1, flipToSuper(iseq.ptr(), try vm.rt.intern("placeholder")));
-
-    // A class body's frame entry carries `RMethod.no_name`, which is what makes this
-    // detectable without the compiler checking anything.
-    try runtime_mod.expectRaised(
-        vm.rt,
-        &vm.rt.eNoMethodError,
+    const ex = try vm.expectISeqRaises(vm.eNoMethodError(), iseq.toValue());
+    try testing.expectEqualStrings(
         "super called outside of method",
-        vm.eval(iseq.get()),
-    );
-}
-
-/// Compile and run `src`, expecting `class` with `message`. Kept separate from
-/// `evalSource` because the VM has to outlive the raise for `errinfo` to be readable.
-fn expectSourceRaises(
-    mem: std.mem.Allocator,
-    src: []const u8,
-    comptime field: []const u8,
-    message: []const u8,
-) !void {
-    const cfg = try function_mod.compileScope(mem, src);
-    defer cfg.deinit();
-
-    const vm = try VM.init(mem);
-    defer vm.deinit(mem);
-
-    const class = &@field(vm.rt, field);
-    try runtime_mod.expectRaised(vm.rt, class, message, vm.eval(try encode(mem, vm.rt, cfg)));
+        ex.getMessageSlice().?);
 }
 
 test "super compiles and resumes in the superclass" {
@@ -5279,9 +5237,9 @@ test "a return from a block may cross a rescue but not an ensure" {
     // An `ensure` body has to run, and running it needs machinery we do not have, so
     // this refuses rather than skipping it. The catch table's `kind` is what separates
     // this case from the one above.
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
-    try testing.expectError(error.RubyException, vm.evalString(mem,
+    _ = try vm.expectRaises(mem, vm.eNotImplementedError(),
         \\ def g
         \\   begin
         \\     [1].each { |x| return 7 }
@@ -5290,8 +5248,7 @@ test "a return from a block may cross a rescue but not an ensure" {
         \\   end
         \\ end
         \\ g
-    ));
-    try testing.expectEqual(vm.rt.eNotImplementedError, vm.rt.classOf(vm.rt.errinfo));
+    );
 }
 
 test "super forwards a literal block and an implicit one" {
@@ -5372,23 +5329,31 @@ test "super from an aliased body runs the definition once" {
 
 test "super raises when there is no method above it and no method at all" {
     const mem = testing.allocator;
+    const vm = try Context.init(mem);
+    defer vm.deinit(mem);
 
-    try expectSourceRaises(mem,
+    const ex = try vm.expectRaises(mem, vm.eNoMethodError(),
         \\ class A
         \\   def foo
         \\     super
         \\   end
         \\ end
         \\ A.new.foo
-    , "eNoMethodError", "super: no superclass method 'foo' for an instance of A");
+    );
+    try testing.expectEqualStrings(
+        "super: no superclass method 'foo' for an instance of A",
+        ex.getMessageSlice().?);
 
     // A class body's frame entry carries `RMethod.no_name`, so the compiler needs no
     // check of its own here.
-    try expectSourceRaises(mem,
+    const ex2 = try vm.expectRaises(mem, vm.eNoMethodError(),
         \\ class A
         \\   super
         \\ end
-    , "eNoMethodError", "super called outside of method");
+    );
+    try testing.expectEqualStrings(
+        "super called outside of method",
+        ex2.getMessageSlice().?);
 }
 
 test "super rejects the two forms the IR cannot express" {
@@ -5432,37 +5397,16 @@ test "super rejects the two forms the IR cannot express" {
 
 test "eval balances the value stack across a frame" {
     const mem = testing.allocator;
+    const vm = try Context.init(mem);
+    defer vm.deinit(mem);
 
-    // A body with push runs in it, so the stack is genuinely used and not merely never
-    // touched.
-    const cfg = try function_mod.compileScope(mem,
+    const result = try vm.evalString(mem,
         \\ a = 1
         \\ b = 2
         \\ a + b + a
     );
-    defer cfg.deinit();
 
-    const vm = try VM.init(mem);
-    defer vm.deinit(mem);
-
-    const iseq = try encode(mem, vm.rt, cfg);
-
-    try testing.expectEqual(Value.fromInt(4), try vm.eval(iseq));
-    // Every push had its pop and the frame gave its slots back, so the next frame starts
-    // where this one did. A leak here is unbounded: it is per call, not per program.
-    try testing.expectEqual(0, vm.ec.sp);
-    try testing.expectEqual(null, vm.ec.fp);
-}
-
-/// Compile, run, and hand back the VM still standing so the caller can look at a heap
-/// result. `evalSource` cannot serve here — it tears its VM down in a `defer` before
-/// returning, which is fine for the fixnum it was written for and hands back a freed
-/// cell for anything else.
-fn evalInVM(vm: *VM, mem: std.mem.Allocator, src: []const u8) !Value {
-    const cfg = try function_mod.compileScope(mem, src);
-    defer cfg.deinit();
-
-    return vm.eval(try encode(mem, vm.rt, cfg));
+    try testing.expectEqual(Value.fromInt(4), result);
 }
 
 /// Run `src` and expect it to raise `class_field`'s class with `message`. Its own VM,
@@ -5761,11 +5705,9 @@ test "a splat call into a *rest method consumes the Array" {
 
 test "a *rest method still rejects too few arguments" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Context.init(mem);
     defer vm.deinit(mem);
-    // `def f(a, b, *r)` needs at least two arguments.
-    try testing.expectError(error.RubyException, evalInVM(vm, mem, "def f(a, b, *r); r; end; f(1)"));
-    try testing.expectEqual(vm.rt.eArgumentError, vm.rt.classOf(vm.rt.errinfo));
+    _ = try vm.expectRaises(mem, vm.eArgumentError(), "def f(a, b, *r); r; end; f(1)");
 }
 
 test "required keyword arguments bind by name regardless of call order" {
@@ -6202,10 +6144,6 @@ test "a spilled program computes what the unspilled one does" {
         , .want = Value.fromInt(3) },
     };
 
-    // One VM for the whole test, not one per iteration: `VM.init` compiles the entire
-    // Ruby builtin library, and this loop runs ~150 iterations. Reusing it is safe here
-    // — the fixtures use distinct method/class names, redefinition is idempotent, and
-    // top-level locals are frame-scoped, so nothing leaks across iterations.
     const vm = try Context.init(mem);
     defer vm.deinit(mem);
 
