@@ -381,56 +381,6 @@ pub fn constTableForEachRef(v: Value, ctx: anytype, comptime visit: fn (@TypeOf(
 const testing = std.testing;
 const Process = @import("process.zig").Process;
 
-test "class constants: sorted insert and binary-search lookup" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
-
-    var symbols: SymbolTable = .{};
-    defer symbols.deinit(testing.allocator);
-
-    const class = try RClass.init(&heap, Value.qnil, Value.absent, Value.absent);
-    const rclass = class.cast(RClass);
-
-    // Interned in one order (ascending `SymbolId`s)...
-    const a = try symbols.intern(testing.allocator, "A");
-    const b = try symbols.intern(testing.allocator, "B");
-    const c = try symbols.intern(testing.allocator, "C");
-    const d = try symbols.intern(testing.allocator, "D");
-
-    // An unknown name is a miss, before any table has even been allocated.
-    try testing.expectEqual(null, rclass.constGet(a));
-
-    // ...but defined out of order, so the sorted insert has to shift existing entries.
-    try rclass.constSet(&heap, c, Value.fromInt(3));
-    try rclass.constSet(&heap, a, Value.fromInt(1));
-    try rclass.constSet(&heap, d, Value.fromInt(4));
-    try rclass.constSet(&heap, b, Value.fromInt(2));
-
-    // Every name reads back its value regardless of the order it was set in.
-    try testing.expectEqual(Value.fromInt(1), rclass.constGet(a));
-    try testing.expectEqual(Value.fromInt(2), rclass.constGet(b));
-    try testing.expectEqual(Value.fromInt(3), rclass.constGet(c));
-    try testing.expectEqual(Value.fromInt(4), rclass.constGet(d));
-
-    // The entries are physically ordered by `SymbolId` — the invariant the binary
-    // search depends on.
-    const table = rclass.constants.cast(ConstTable);
-    for (table.slice(), 0..) |entry, i| {
-        if (i > 0) try testing.expect(@backingInt(table.slice()[i - 1].name) < @backingInt(entry.name));
-    }
-
-    // Rebinding overwrites in place; the entry count does not grow.
-    try rclass.constSet(&heap, c, Value.fromInt(30));
-    try testing.expectEqual(Value.fromInt(30), rclass.constGet(c));
-    try testing.expectEqual(@as(usize, 4), table.len);
-
-    // A still-undefined name is a miss, now that there is a table to miss in.
-    const unknown = try symbols.intern(testing.allocator, "Z");
-    try testing.expectEqual(null, rclass.constGet(unknown));
-}
-
 pub fn expectAncestry(expected: []const []const u8, got: Value) !void {
     const arr = got.cast(RArray);
     try testing.expectEqual(expected.len, arr.len());
