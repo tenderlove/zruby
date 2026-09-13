@@ -233,7 +233,7 @@ fn readFile(rt: *Runtime, path_z: [*:0]const u8, path: []const u8) Error![]u8 {
 }
 
 const testing = std.testing;
-const Process = @import("context.zig").Process;
+const Process = @import("process.zig").Process;
 
 // This is just for managing temporary files for test.
 const Fixture = struct {

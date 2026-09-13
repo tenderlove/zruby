@@ -222,7 +222,7 @@ fn appendChar(rt: *Runtime, out: *Out, v: Value) Error!void {
 // ---- tests ----
 
 const testing = std.testing;
-const Process = @import("context.zig").Process;
+const Process = @import("process.zig").Process;
 
 /// Evaluate `code` and assert it produced `expected` as a String.
 fn expectFmt(vm: *Process, mem: std.mem.Allocator, expected: []const u8, code: []const u8) !void {

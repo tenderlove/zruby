@@ -1608,7 +1608,7 @@ fn getPower2(hint: usize) usize {
 }
 
 const testing = std.testing;
-const Process = @import("context.zig").Process;
+const Process = @import("process.zig").Process;
 
 test "hash: the default value is a slot the collector follows" {
     const mem = testing.allocator;

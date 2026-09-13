@@ -150,7 +150,7 @@ pub const ThreadState = struct {
 };
 
 const testing = std.testing;
-const Process = @import("context.zig").Process;
+const Process = @import("process.zig").Process;
 
 test "defined?(Thread)" {
     const mem = testing.allocator;

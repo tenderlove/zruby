@@ -126,7 +126,7 @@ pub const RException = struct {
 };
 
 const testing = std.testing;
-const Process = @import("context.zig").Process;
+const Process = @import("process.zig").Process;
 const RArray = @import("array.zig").RArray;
 
 test "LoadError is under ScriptError, out of reach of a bare rescue" {

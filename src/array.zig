@@ -333,7 +333,7 @@ pub const ArrayBuffer = struct {
 const testing = std.testing;
 const RClass = @import("class.zig").RClass;
 const RString = @import("string.zig").RString;
-const Process = @import("context.zig").Process;
+const Process = @import("process.zig").Process;
 
 test "Array#delete removes every match and answers with the last one removed" {
     const mem = testing.allocator;

@@ -29,7 +29,7 @@ pub fn initialize(rt: *Runtime) !void {
 }
 
 const testing = std.testing;
-const Process = @import("context.zig").Process;
+const Process = @import("process.zig").Process;
 
 test "ENV#[] returns the value for a present key" {
     const mem = testing.allocator;

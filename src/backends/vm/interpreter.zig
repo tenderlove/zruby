@@ -3039,7 +3039,7 @@ fn readPositions(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq) ![]const ?l
 }
 
 const testing = std.testing;
-const Process = @import("../../context.zig").Process;
+const Process = @import("../../process.zig").Process;
 const RMethodObj = @import("../../method.zig").RMethodObj;
 
 /// Publish hand-written words as an `RISeq`, for the tests whose programs the compiler

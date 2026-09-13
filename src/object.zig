@@ -10,7 +10,7 @@ const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const Error = runtime.Error;
 
-const Process = @import("context.zig").Process;
+const Process = @import("process.zig").Process;
 
 // For the switches below only, and deliberately not re-exported: callers reach each
 // type through its own file, the way `hash.RHash` already does.

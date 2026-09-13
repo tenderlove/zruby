@@ -983,7 +983,7 @@ fn search(reg: c.OnigRegex, s: []const u8, region: *c.OnigRegion) i64 {
 }
 
 const testing = std.testing;
-const Process = @import("context.zig").Process;
+const Process = @import("process.zig").Process;
 
 test "finds a group's bytes" {
     const reg = try compileUtf8("a(b)c");

@@ -379,7 +379,7 @@ pub fn constTableForEachRef(v: Value, ctx: anytype, comptime visit: fn (@TypeOf(
 }
 
 const testing = std.testing;
-const Process = @import("context.zig").Process;
+const Process = @import("process.zig").Process;
 
 test "class constants: sorted insert and binary-search lookup" {
     var gc = Gc.init(testing.allocator);

@@ -1599,7 +1599,7 @@ pub const Runtime = struct {
 
 const class_mod = @import("class.zig");
 const testing = std.testing;
-const Process = @import("context.zig").Process;
+const Process = @import("process.zig").Process;
 
 /// Expect `result` to have raised `class` with `message`, reading the object back out of
 /// `errinfo` where a raise leaves it.

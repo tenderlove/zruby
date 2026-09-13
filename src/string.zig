@@ -547,7 +547,7 @@ test "String#hash reads the bytes it is given" {
     for (bytes.cast(RArray).slice()) |v| try testing.expectEqual(Value.qtrue, v);
 }
 
-const Process = @import("context.zig").Process;
+const Process = @import("process.zig").Process;
 
 test "String#+ derives the result encoding and range from its operands" {
     const mem = testing.allocator;
