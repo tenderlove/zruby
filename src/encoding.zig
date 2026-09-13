@@ -284,23 +284,22 @@ pub const REncoding = struct {
 const testing = std.testing;
 
 const Gc = @import("gc.zig").Gc;
-const Heap = @import("heap.zig").Heap;
+const Process = @import("process.zig").Process;
 
 /// A string on a bare heap, tagged `idx`. No runtime: nothing below `check`
 /// needs one, and these are pure functions of two `Value`s.
-fn str(heap: *Heap, bytes: []const u8, idx: Index) !Value {
-    const v = try RString.init(heap, bytes, Value.absent);
+fn str(vm: *Process, bytes: []const u8, idx: Index) !Value {
+    const v = try vm.newString(bytes);
     v.setEncodingIndex(idx);
     return v;
 }
 
 test "the code range is scanned once and cached in the header" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
 
-    const v = try str(&heap, "caf\xc3\xa9", .utf_8);
+    const v = try str(vm, "caf\xc3\xa9", .utf_8);
     try testing.expectEqual(CodeRange.unknown, v.cachedCoderange());
     try testing.expectEqual(CodeRange.valid, v.coderange());
     try testing.expectEqual(CodeRange.valid, v.cachedCoderange());
@@ -311,37 +310,35 @@ test "the code range is scanned once and cached in the header" {
 
     // Except when the string is ASCII-only, which no ASCII-compatible encoding
     // can change, so that one answer survives.
-    const a = try str(&heap, "abc", .utf_8);
+    const a = try str(vm, "abc", .utf_8);
     try testing.expectEqual(CodeRange.seven_bit, a.coderange());
     a.forceEncoding(.iso_8859_1);
     try testing.expectEqual(CodeRange.seven_bit, a.cachedCoderange());
 }
 
 test "a multi-byte encoding scans and caches like any other" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
 
-    const v = try str(&heap, "\xa4\xa2", .euc_jp);
+    const v = try str(vm, "\xa4\xa2", .euc_jp);
     try testing.expectEqual(CodeRange.valid, v.coderange());
     try testing.expectEqual(CodeRange.valid, v.cachedCoderange());
 
-    const bad = try str(&heap, "\xa4\x20", .euc_jp);
+    const bad = try str(vm, "\xa4\x20", .euc_jp);
     try testing.expectEqual(CodeRange.broken, bad.coderange());
 }
 
 test "compatible: whichever side is pure ASCII yields to the other" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
 
-    const ascii = try str(&heap, "abc", .utf_8);
-    const utf8 = try str(&heap, "caf\xc3\xa9", .utf_8);
-    const bin = try str(&heap, "\xff\xfe", .ascii_8bit);
-    const empty = try str(&heap, "", .ascii_8bit);
-    const latin = try str(&heap, "\xe9", .iso_8859_1);
+    const ascii = try str(vm, "abc", .utf_8);
+    const utf8 = try str(vm, "caf\xc3\xa9", .utf_8);
+    const bin = try str(vm, "\xff\xfe", .ascii_8bit);
+    const empty = try str(vm, "", .ascii_8bit);
+    const latin = try str(vm, "\xe9", .iso_8859_1);
 
     try testing.expectEqual(Index.utf_8, compatible(ascii, utf8).?);
     // 7-bit on the left, so the binary side wins even though it is the operand.
@@ -356,20 +353,19 @@ test "compatible: whichever side is pure ASCII yields to the other" {
     try testing.expectEqual(@as(?Index, null), compatible(utf8, bin));
     try testing.expectEqual(@as(?Index, null), compatible(utf8, latin));
     // Neither does anything at all with a non-ASCII-compatible encoding.
-    const be = try str(&heap, "\x00a", .utf_16be);
+    const be = try str(vm, "\x00a", .utf_16be);
     try testing.expectEqual(@as(?Index, null), compatible(ascii, be));
 }
 
 test "comparable is weaker than compatible" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
-    defer heap.deinit();
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
 
-    const bin = try str(&heap, "\xff", .ascii_8bit);
-    const latin = try str(&heap, "\xff", .iso_8859_1);
-    const ascii = try str(&heap, "a", .utf_8);
-    const binascii = try str(&heap, "a", .ascii_8bit);
+    const bin = try str(vm, "\xff", .ascii_8bit);
+    const latin = try str(vm, "\xff", .iso_8859_1);
+    const ascii = try str(vm, "a", .utf_8);
+    const binascii = try str(vm, "a", .ascii_8bit);
 
     // Same bytes, two encodings, neither 7-bit: not the same string.
     try testing.expect(!bin.comparableTo(latin));
@@ -377,7 +373,7 @@ test "comparable is weaker than compatible" {
     // even though `compatible` would still have to pick a side.
     try testing.expect(ascii.comparableTo(binascii));
     // An empty operand compares with anything, including an incompatible encoding.
-    const be = try str(&heap, "", .utf_16be);
+    const be = try str(vm, "", .utf_16be);
     try testing.expect(be.comparableTo(bin));
 }
 
