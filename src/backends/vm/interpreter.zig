@@ -2612,7 +2612,7 @@ pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, reg
     const insns = compiled.insns;
     defer compiled.deinit(mem);
 
-    var origins: OriginBuilder = .{ .mem = mem, .rt = rt, .table = func.origins };
+    var origins: OriginBuilder = .{ .mem = mem, .syms = &rt.symbols, .table = func.origins };
     defer origins.deinit();
 
     for (compiled.origins, 0..) |origin, pc| {
@@ -2702,7 +2702,7 @@ pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, reg
 /// instruction it belongs to came from somewhere.
 const OriginBuilder = struct {
     mem: std.mem.Allocator,
-    rt: *Runtime,
+    syms: *SymbolTable,
     table: ?*const source.OriginTable,
 
     program: line_program.Encoder = .{},
@@ -2722,7 +2722,7 @@ const OriginBuilder = struct {
         const table = self.table orelse return;
         const loc = table.locate(origin) orelse return;
 
-        const path = try self.rt.intern(loc.path);
+        const path = try self.syms.intern(self.mem, loc.path);
         if (self.path) |already| {
             // One file per sequence is what lets the path live on the `RISeq` instead of
             // in every row.
