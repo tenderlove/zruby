@@ -333,11 +333,11 @@ pub const ArrayBuffer = struct {
 const testing = std.testing;
 const RClass = @import("class.zig").RClass;
 const RString = @import("string.zig").RString;
-const Context = @import("context.zig").Context;
+const Process = @import("context.zig").Process;
 
 test "Array#delete removes every match and answers with the last one removed" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const v = try vm.evalString(mem,
@@ -354,7 +354,7 @@ test "Array#delete removes every match and answers with the last one removed" {
 
 test "Array#delete compares with == , not identity" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // Two distinct String objects with equal contents: identity would miss.
@@ -370,7 +370,7 @@ test "Array#delete compares with == , not identity" {
 
 test "Array#delete answers nil on a miss, leaving the array alone" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const v = try vm.evalString(mem,
@@ -384,7 +384,7 @@ test "Array#delete answers nil on a miss, leaving the array alone" {
 
 test "Array#delete raises on a frozen array only when it would remove something" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const ex = try vm.expectRaises(mem, vm.eFrozenError(), "x = [1].freeze; x.delete(1)");
@@ -393,7 +393,7 @@ test "Array#delete raises on a frozen array only when it would remove something"
 
 test "Array#include? searches by ==" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const v = try vm.evalString(mem,
@@ -408,7 +408,7 @@ test "Array#include? searches by ==" {
 
 test "a frozen array raises FrozenError from every mutator" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const push = try vm.expectRaises(mem, vm.eFrozenError(), "x = [1].freeze; x << 2");
@@ -420,7 +420,7 @@ test "a frozen array raises FrozenError from every mutator" {
 
 test "an array grows past its initial capacity, preserving its elements" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const arr = (try vm.evalString(mem, "arr = []; 100.times { |i| arr << i }; arr")).cast(RArray);
@@ -439,7 +439,7 @@ test "an array grows past its initial capacity, preserving its elements" {
 
 test "Array: we can make one" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const v = try vm.evalString(mem, "[].length");
@@ -449,7 +449,7 @@ test "Array: we can make one" {
 
 test "array with literals" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const v = try vm.evalString(mem, "[1, 2, 3][1]");
@@ -459,7 +459,7 @@ test "array with literals" {
 
 test "array get last" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const v = try vm.evalString(mem, "[1, 2, 3][-1]");
@@ -469,7 +469,7 @@ test "array get last" {
 
 test "array returns nil on oob" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const v = try vm.evalString(mem, "[][1]");
@@ -479,7 +479,7 @@ test "array returns nil on oob" {
 
 test "array push works" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const v = try vm.evalString(mem, "x = []; x << 1; x[0] + x.length");
@@ -489,7 +489,7 @@ test "array push works" {
 
 test "array index assignment returns the assigned value" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const v = try vm.evalString(mem, "x = []; x[0] = 42");
@@ -499,7 +499,7 @@ test "array index assignment returns the assigned value" {
 
 test "array index assignment grows the array, filling the gap with nil" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // Assigning past the end grows well beyond the initial capacity of 4.

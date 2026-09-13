@@ -126,12 +126,12 @@ pub const RException = struct {
 };
 
 const testing = std.testing;
-const Context = @import("context.zig").Context;
+const Process = @import("context.zig").Process;
 const RArray = @import("array.zig").RArray;
 
 test "LoadError is under ScriptError, out of reach of a bare rescue" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // The whole point of the placement: a program that rescues StandardError, or
@@ -161,7 +161,7 @@ test "LoadError is under ScriptError, out of reach of a bare rescue" {
 
 test "a bare raise re-raises what is in flight" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // The class travels, so the outer `rescue ArgumentError` is what catches it. A
@@ -201,7 +201,7 @@ test "a bare raise re-raises what is in flight" {
 
 test "a bare raise re-raises across a call and into a block" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // `errinfo` is VM state, not something the handler's own frame holds, so a
@@ -242,7 +242,7 @@ test "a bare raise re-raises across a call and into a block" {
 
 test "a handler puts back the exception that was in flight before it" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // A whole `begin`/`rescue` inside a handler must not leave its own exception in
@@ -288,7 +288,7 @@ test "a handler puts back the exception that was in flight before it" {
 
 test "return, break and next out of a handler put back what was in flight" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // Each of these jumps past the arm's normal exit, where the restore usually sits.
@@ -354,7 +354,7 @@ test "return, break and next out of a handler put back what was in flight" {
 
 test "an ensure body sees the exception in flight" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // A bare raise in `ensure` re-raises, so the class survives to the outer arm.
@@ -412,7 +412,7 @@ test "an ensure body sees the exception in flight" {
 
 test "everything an exception holds is traced" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // Whatever the walk misses gets swept out from under a live exception. Count and

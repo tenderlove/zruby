@@ -983,7 +983,7 @@ fn search(reg: c.OnigRegex, s: []const u8, region: *c.OnigRegion) i64 {
 }
 
 const testing = std.testing;
-const Context = @import("context.zig").Context;
+const Process = @import("context.zig").Process;
 
 test "finds a group's bytes" {
     const reg = try compileUtf8("a(b)c");
@@ -1064,7 +1064,7 @@ test "every registered encoding resolves to a vtable that agrees with the table"
 
 test "a Regexp holds its source and can match?" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     _ = try vm.evalString(mem, "FOO = /a(b)c/");
@@ -1085,7 +1085,7 @@ test "a Regexp holds its source and can match?" {
 
 test "the options round-trip through the header payload" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // A plain pattern carries no options and is case-sensitive.
@@ -1105,7 +1105,7 @@ test "the options round-trip through the header payload" {
 
 test "a bad pattern raises RegexpError rather than building a half-object" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     _ = try vm.expectRaises(mem, vm.eRegexpError(), "/(unclosed/");
@@ -1113,7 +1113,7 @@ test "a bad pattern raises RegexpError rather than building a half-object" {
 
 test "matching a subject in an incompatible encoding raises" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // The non-ASCII byte in the pattern pins it to UTF-8, so an ASCII-8BIT
@@ -1131,7 +1131,7 @@ test "matching a subject in an incompatible encoding raises" {
 
 test "an unpinned pattern re-reads itself in the subject's encoding" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // `/[[:alpha:]]+/` is US-ASCII, but an unpinned pattern re-reads itself in
@@ -1160,7 +1160,7 @@ test "an unpinned pattern re-reads itself in the subject's encoding" {
 
 test "a broken subject is an ArgumentError, not a wrong answer" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // The 0xff byte makes the UTF-8 subject invalid; matching refuses rather
@@ -1172,7 +1172,7 @@ test "a broken subject is an ArgumentError, not a wrong answer" {
 
 test "MatchData reports its groups, its edges, and the text around the match" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // A group that did not participate is nil; the match also lands in `$~`.
@@ -1187,7 +1187,7 @@ test "MatchData reports its groups, its edges, and the text around the match" {
 
 test "begin and end count characters, not bytes" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // Two two-byte 'é's put the 'b' at character index 2, not byte index 4.
@@ -1198,7 +1198,7 @@ test "begin and end count characters, not bytes" {
 
 test "gsub expands backreferences and makes progress on an empty match" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
@@ -1223,7 +1223,7 @@ test "gsub expands backreferences and makes progress on an empty match" {
 
 test "an empty match in gsub steps a whole character, not a byte" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // Stepping one byte here would cut the two-byte 'é' in half and leave a
@@ -1235,7 +1235,7 @@ test "an empty match in gsub steps a whole character, not a byte" {
 
 test "scan gives strings without groups and arrays with them" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // No groups: a flat list of the matched strings.
@@ -1256,7 +1256,7 @@ test "scan gives strings without groups and arrays with them" {
 
 test "split drops trailing empties unless a limit says otherwise" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // Trailing empties are dropped at limit 0, kept at -1.
@@ -1282,7 +1282,7 @@ test "split drops trailing empties unless a limit says otherwise" {
 
 test "split on nil or a single space is awk mode" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // Runs of whitespace, with the leading run ignored — not the same as `/ /`.
@@ -1301,7 +1301,7 @@ test "split on nil or a single space is awk mode" {
 
 test "a replacement understands the whole backslash vocabulary" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // Named backrefs, `\k<name>`.
@@ -1330,7 +1330,7 @@ test "a replacement understands the whole backslash vocabulary" {
 
 test "=== sets the backref, and is false rather than a TypeError off a non-String" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
@@ -1344,7 +1344,7 @@ test "=== sets the backref, and is false rather than a TypeError off a non-Strin
 
 test "a backref global is nil when nothing matched" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // `$1` a group, `` $` `` the pre-match, `$'` the post-match, `$+` the last

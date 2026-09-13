@@ -29,11 +29,11 @@ pub fn initialize(rt: *Runtime) !void {
 }
 
 const testing = std.testing;
-const Context = @import("context.zig").Context;
+const Process = @import("context.zig").Process;
 
 test "ENV#[] returns the value for a present key" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     try vm.setEnv("ZRUBY_ENV_TEST", "hello");
@@ -46,7 +46,7 @@ test "ENV#[] returns the value for a present key" {
 
 test "ENV#[] returns nil for a missing key" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const result = try vm.evalString(mem, "ENV['ZRUBY_ENV_DEFINITELY_UNSET_KEY']");
@@ -55,7 +55,7 @@ test "ENV#[] returns nil for a missing key" {
 
 test "ENV#[] raises TypeError for a non-string key" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const ex = try vm.expectRaises(mem, vm.eTypeError(), "ENV[1]");

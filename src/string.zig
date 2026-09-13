@@ -511,7 +511,7 @@ const RClass = @import("class.zig").RClass;
 
 test "== and hash agree about which encodings make two strings different" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // Two contracts, checked together the way a `Hash` relies on them:
@@ -529,7 +529,7 @@ test "== and hash agree about which encodings make two strings different" {
 
 test "String#hash reads the bytes it is given" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // Content, not identity: two separate strings with the same bytes hash alike, and
@@ -547,11 +547,11 @@ test "String#hash reads the bytes it is given" {
     for (bytes.cast(RArray).slice()) |v| try testing.expectEqual(Value.qtrue, v);
 }
 
-const Context = @import("context.zig").Context;
+const Process = @import("context.zig").Process;
 
 test "String#+ derives the result encoding and range from its operands" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // 7-bit ASCII added to a binary string yields binary, not the UTF-8 the old
@@ -574,7 +574,7 @@ test "String#+ derives the result encoding and range from its operands" {
 
 test "a substring inherits the encoding" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
@@ -592,7 +592,7 @@ test "a substring inherits the encoding" {
 
 test "chars and bytes survive a collection under every allocation" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const cs = try vm.evalString(mem, "x = 'a\xc3\xa9\xe6\xbc\xa2'; x.chars");
@@ -609,7 +609,7 @@ test "chars and bytes survive a collection under every allocation" {
 
 test "a new string is tagged UTF-8" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     try testing.expectEqualStrings("UTF-8", (try vm.evalString(mem, "'hi'.encoding.name")).cast(RString).slice());
@@ -617,7 +617,7 @@ test "a new string is tagged UTF-8" {
 
 test "string chars are inline: cell size grows with length" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const scope = vm.scope();

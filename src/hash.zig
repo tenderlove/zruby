@@ -1329,7 +1329,7 @@ pub fn primHashShortcut(rt: *Runtime, args: []const Value) Error!Value {
 
 test "a frozen hash raises FrozenError from every mutator" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const aset = try vm.expectRaises(mem, vm.eFrozenError(),
@@ -1363,7 +1363,7 @@ test "a frozen hash raises FrozenError from every mutator" {
 // value-less instantiation gets exercised.
 test "Set: compare_by_identity rehashes the members already in the set" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const ret = try vm.evalString(mem,
@@ -1608,11 +1608,11 @@ fn getPower2(hint: usize) usize {
 }
 
 const testing = std.testing;
-const Context = @import("context.zig").Context;
+const Process = @import("context.zig").Process;
 
 test "hash: the default value is a slot the collector follows" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const out = (try vm.evalString(mem,
@@ -1650,7 +1650,7 @@ test "hash: the default value is a slot the collector follows" {
 
 test "hash put/get: insert, update, miss, and rebuild" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const ret = try vm.evalString(mem,
@@ -1697,7 +1697,7 @@ test "hash put/get: insert, update, miss, and rebuild" {
 
 test "hash delete: removes the key, reports the old value, and misses after" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const ret = try vm.evalString(mem,
@@ -1723,7 +1723,7 @@ test "hash delete: removes the key, reports the old value, and misses after" {
 
 test "hash delete: a tombstone does not cut a probe chain short" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // Both keys probe to the same bin, so the second sits one step past the first.
@@ -1755,7 +1755,7 @@ test "hash delete: a tombstone does not cut a probe chain short" {
 
 test "hash delete: an insert reclaims the tombstoned bin instead of a fresh one" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // Two keys sharing a home bin, so `b` chains off `a`. Deleting `a` leaves a
@@ -1784,7 +1784,7 @@ test "hash delete: an insert reclaims the tombstoned bin instead of a fresh one"
 
 test "hash delete: entries_start walks off the dead prefix, entries_bound holds still" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // Entries land in insertion order, so keys 0..7 occupy entry slots 0..7. Each
@@ -1832,7 +1832,7 @@ test "hash delete: entries_start walks off the dead prefix, entries_bound holds 
 
 test "hash delete: rebuild shrinks a table that deletion hollowed out" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // Down to 10 live in a 128-entry array: too sparse to keep, so the rebuild sizes a
@@ -1883,7 +1883,7 @@ test "hash delete: rebuild shrinks a table that deletion hollowed out" {
 
 test "hash delete: churn does not leak entries or lose keys" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // A sliding window of 32 live keys over 2000 inserts. Each insert past the first
@@ -1920,7 +1920,7 @@ test "hash delete: churn does not leak entries or lose keys" {
 
 test "hash delete: a hash emptied entirely still works" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const ret = try vm.evalString(mem,
@@ -1980,7 +1980,7 @@ fn expectIntArray(expected: []const i64, v: Value) !void {
 
 test "hash shift: drains in insertion order, then reports empty" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     try testing.expectEqual(Value.qnil, try vm.evalString(mem, "({}).shift"));
@@ -2028,7 +2028,7 @@ test "hash shift: drains in insertion order, then reports empty" {
 
 test "hash shift: rebinding a key does not move it in the order" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const out = (try vm.evalString(mem,
@@ -2054,7 +2054,7 @@ test "hash shift: rebinding a key does not move it in the order" {
 
 test "hash shift: skips holes left by delete" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // Take out the front of the entry array by key, then shift: it has to land on
@@ -2077,7 +2077,7 @@ test "hash shift: skips holes left by delete" {
 
 test "hash shift: interleaving with put keeps the queue honest" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // Used as a FIFO across enough traffic to force rebuilds under it. The loop
@@ -2120,7 +2120,7 @@ test "hash shift: interleaving with put keeps the queue honest" {
 
 test "hash clear: empties the hash, debris and all, and it still works" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // A grown table with a tombstone left in it is the interesting input: `clear` has
@@ -2141,7 +2141,7 @@ test "hash clear: empties the hash, debris and all, and it still works" {
 
 test "hash clear: the hash stops referring to what it held" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // From the outside, dropping everything it held just looks like an empty hash; the
@@ -2160,7 +2160,7 @@ test "hash clear: the hash stops referring to what it held" {
 
 test "hash clear: the table is reusable and starts its order over" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // Refill in a different order and shift it back out: the insertion order is the
@@ -2205,7 +2205,7 @@ test "hash clear: the table is reusable and starts its order over" {
 
 test "hash iterate: hands back every live entry in insertion order" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // Enough traffic to rebuild underneath, since a rebuild rewrites the entry array
@@ -2244,7 +2244,7 @@ test "hash iterate: hands back every live entry in insertion order" {
 
 test "hash iterate: an empty hash yields nothing" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // Emptied by deletion is a different shape from never filled: the entry array is
@@ -2269,7 +2269,7 @@ test "hash iterate: an empty hash yields nothing" {
 
 test "hash iterate: steps over holes left by delete" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // Holes at the front, in the middle, and at the back, so the skip has to work
@@ -2295,7 +2295,7 @@ test "hash iterate: steps over holes left by delete" {
 
 test "hash iterate: deleting entries mid-walk is allowed" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // `delete_if`: drop each entry as it comes back. Deletion never rebuilds, so the
@@ -2329,7 +2329,7 @@ test "hash iterate: deleting entries mid-walk is allowed" {
 
 test "hash iterate: a key deleted ahead of the walk is not visited" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // Ruby agrees: deleting a key the block has not reached yet means the block
@@ -2352,7 +2352,7 @@ test "hash iterate: a key deleted ahead of the walk is not visited" {
 
 test "hash iterate: rebinding a key mid-walk is allowed and shows through" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // Writing over an existing key rewrites the record in place — no new entry, no
@@ -2386,7 +2386,7 @@ test "hash iterate: rebinding a key mid-walk is allowed and shows through" {
 
 test "hash iterate: adding a key mid-walk is refused" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const build =
@@ -2418,7 +2418,7 @@ test "hash iterate: adding a key mid-walk is refused" {
 
 test "hash iterate: an insert that rebuilds is refused" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // Filling the table to exactly four means the insert inside `each` has to grow it,
@@ -2438,7 +2438,7 @@ test "hash iterate: an insert that rebuilds is refused" {
 
 test "hash iterate: clearing mid-walk is refused" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // Ruby allows `clear` during `each`, because it clears by deleting entry by entry
@@ -2458,7 +2458,7 @@ test "hash iterate: clearing mid-walk is refused" {
 
 test "hash shift: finds the bin of an entry that is not in its home bin" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // Both keys share a home bin, so `b` lands one step down the chain. Deleting and
@@ -2498,7 +2498,7 @@ test "hash shift: finds the bin of an entry that is not in its home bin" {
 
 test "Hash is bound as a top-level constant naming the class RHash allocates" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // A literal reaches the class through `rt.cHash` and Ruby source through the
@@ -2512,7 +2512,7 @@ test "Hash is bound as a top-level constant naming the class RHash allocates" {
 
 test "Hash.new makes a working empty hash" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // A `Hash`, empty out of the allocator, and usable straight away — it already has
@@ -2527,7 +2527,7 @@ test "Hash.new makes a working empty hash" {
 
 test "Hash#initialize keeps the default value it is given" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // No argument leaves the default nil, which is what a miss answers with in Ruby.
@@ -2541,7 +2541,7 @@ test "Hash#initialize keeps the default value it is given" {
 
 test "Hash#initialize rejects more arguments than it takes" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // Arity -1, so `dispatch` waves it through and the method counts for itself.
@@ -2580,7 +2580,7 @@ test "SymbolKeyOps: ids hash and compare by value, off a bare symbol table" {
 
 test "ObjectKeyOps: a shortcut answers the same number the Ruby method would" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // The invariant behind every shortcut: which path a key takes must not change the
@@ -2602,7 +2602,7 @@ test "ObjectKeyOps: a shortcut answers the same number the Ruby method would" {
 
 test "RHash: two distinct strings with the same bytes are one key" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const ret = try vm.evalString(mem,
@@ -2639,7 +2639,7 @@ test "RHash: two distinct strings with the same bytes are one key" {
 
 test "RHash: immediate keys round-trip" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const ret = try vm.evalString(mem,
@@ -2665,7 +2665,7 @@ test "RHash: immediate keys round-trip" {
 
 test "Hash#[] and #[]= reach the key policy, and a miss answers with the default" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const ret = try vm.evalString(mem,
@@ -2685,7 +2685,7 @@ test "Hash#[] and #[]= reach the key policy, and a miss answers with the default
 
 test "Hash#include? reports key presence, not value truthiness" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const ret = try vm.evalString(mem,
@@ -2714,7 +2714,7 @@ test "Hash#include? reports key presence, not value truthiness" {
 
 test "Hash#delete answers with the removed value, or nil when there was no entry" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const ret = try vm.evalString(mem, "x = { 1 => 42 }; [x.delete(2), x.delete(1)]");
@@ -2726,7 +2726,7 @@ test "Hash#delete answers with the removed value, or nil when there was no entry
 
 test "Hash#delete raises on a frozen hash even when the key is absent" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const ex = try vm.expectRaises(mem, vm.eFrozenError(), "x = {}.freeze; x.delete(1)");
@@ -2735,7 +2735,7 @@ test "Hash#delete raises on a frozen hash even when the key is absent" {
 
 test "Hash#compare_by_identity: content-equal strings become distinct keys, and it rehashes" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const list = try vm.evalString(mem,
@@ -2755,7 +2755,7 @@ test "Hash#compare_by_identity: content-equal strings become distinct keys, and 
 
 test "Hash#compare_by_identity? reports the mode and the switch is idempotent" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const list = try vm.evalString(mem,
@@ -2774,7 +2774,7 @@ test "Hash#compare_by_identity? reports the mode and the switch is idempotent" {
 
 test "Hash#compare_by_identity: immediate keys are unaffected" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const v = try vm.evalString(mem, "h = {}; h[7] = 70; h.compare_by_identity; h[7]");
@@ -2786,7 +2786,7 @@ test "Hash#compare_by_identity: immediate keys are unaffected" {
 
 test "Set: we can make one" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     try testing.expectEqual(Value.fromInt(0), try vm.evalString(mem, "s = Set.new; s.length"));
@@ -2795,7 +2795,7 @@ test "Set: we can make one" {
 
 test "Set: adding dedupes, and answers with the set so calls chain" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     try testing.expectEqual(Value.fromInt(2), try vm.evalString(mem,
@@ -2813,7 +2813,7 @@ test "Set: adding dedupes, and answers with the set so calls chain" {
 
 test "Set: membership goes through hash and eql?, and compare_by_identity switches to identity" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "s = Set.new; s << 1; s.include?(1)"));
@@ -2841,7 +2841,7 @@ test "Set: membership goes through hash and eql?, and compare_by_identity switch
 
 test "Set: deleting answers with the set, delete? with nil on a miss" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // `delete` answers with the set whether or not anything went.
@@ -2854,7 +2854,7 @@ test "Set: deleting answers with the set, delete? with nil on a miss" {
 
 test "Set: Set.new takes an array, dedupes it, and to_a gives insertion order back" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     try testing.expectEqual(Value.fromInt(3), try vm.evalString(mem, "Set.new([1, 2, 2, 3]).length"));
@@ -2890,7 +2890,7 @@ test "Set: Set.new takes an array, dedupes it, and to_a gives insertion order ba
 
 test "Set: each yields every member once, in insertion order" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     try testing.expectEqual(Value.fromInt(6), try vm.evalString(mem,
@@ -2911,7 +2911,7 @@ test "Set: each yields every member once, in insertion order" {
 
 test "Set: inspect and to_s read Set[...]" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const empty = try vm.evalString(mem, "Set.new.inspect");
@@ -2927,7 +2927,7 @@ test "Set: inspect and to_s read Set[...]" {
 
 test "Set: a set is not a hash, so the aset fast path cannot write into its store" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // The store holds no records, so `.aset`'s `isHash()` fast path writing one would

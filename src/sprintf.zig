@@ -222,17 +222,17 @@ fn appendChar(rt: *Runtime, out: *Out, v: Value) Error!void {
 // ---- tests ----
 
 const testing = std.testing;
-const Context = @import("context.zig").Context;
+const Process = @import("context.zig").Process;
 
 /// Evaluate `code` and assert it produced `expected` as a String.
-fn expectFmt(vm: *Context, mem: std.mem.Allocator, expected: []const u8, code: []const u8) !void {
+fn expectFmt(vm: *Process, mem: std.mem.Allocator, expected: []const u8, code: []const u8) !void {
     const v = try vm.evalString(mem, code);
     try testing.expectEqualStrings(expected, v.cast(RString).slice());
 }
 
 test "sprintf: integer, hex, flags, width, precision" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     try expectFmt(vm, mem, "ff", "sprintf('%x', 255)");
@@ -253,7 +253,7 @@ test "sprintf: integer, hex, flags, width, precision" {
 
 test "sprintf: strings, literals, and multiple arguments" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     try expectFmt(vm, mem, "hi!", "sprintf('%s!', 'hi')");

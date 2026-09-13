@@ -233,7 +233,7 @@ fn readFile(rt: *Runtime, path_z: [*:0]const u8, path: []const u8) Error![]u8 {
 }
 
 const testing = std.testing;
-const Context = @import("context.zig").Context;
+const Process = @import("context.zig").Process;
 
 // This is just for managing temporary files for test.
 const Fixture = struct {
@@ -282,7 +282,7 @@ test "load runs a file's body, and its definitions outlive the load" {
         \\
     );
 
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const lib = try fx.pathLiteral(mem, "lib.rb");
@@ -316,7 +316,7 @@ test "the loading frame's locals survive the re-entry" {
         \\
     );
 
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const busy = try fx.pathLiteral(mem, "busy.rb");
@@ -337,7 +337,7 @@ test "an exception from a loaded file unwinds to the loading frame" {
     defer fx.deinit(mem);
     try fx.write("boom.rb", "raise ArgumentError, \"boom\"\n");
 
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const boom = try fx.pathLiteral(mem, "boom.rb");
@@ -355,7 +355,7 @@ test "an exception from a loaded file unwinds to the loading frame" {
 
 test "loading a missing file raises LoadError" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const caught = try vm.evalString(mem,
@@ -376,7 +376,7 @@ test "require runs a feature once, then answers false" {
     defer fx.deinit(mem);
     try fx.write("dep.rb", "$dep_runs = ($dep_runs || 0) + 1\n");
 
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const src = try fx.script(mem,
@@ -399,7 +399,7 @@ test "one file reached by two names loads once" {
     defer fx.deinit(mem);
     try fx.write("dep.rb", "$dep_runs = ($dep_runs || 0) + 1\n");
 
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // The bare feature, the same feature spelled with its suffix, and a
@@ -434,7 +434,7 @@ test "a circular require answers false instead of looping" {
         \\
     );
 
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // `a` goes into `LOADING` before its body runs, so `b`'s require of `a` sees it.
@@ -464,7 +464,7 @@ test "a require that raises is not remembered as loaded" {
         \\
     );
 
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const src = try fx.script(mem,
@@ -488,7 +488,7 @@ test "a require that raises is not remembered as loaded" {
 
 test "requiring a feature that is not on the load path raises LoadError" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const caught = try vm.evalString(mem,
@@ -509,7 +509,7 @@ test "$LOADED_FEATURES records a canonical absolute path" {
     defer fx.deinit(mem);
     try fx.write("dep.rb", "1\n");
 
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const src = try fx.script(mem,
@@ -531,7 +531,7 @@ test "deleting a $LOADED_FEATURES entry makes the next require re-run the file" 
     defer fx.deinit(mem);
     try fx.write("dep.rb", "$dep_runs = ($dep_runs || 0) + 1\n");
 
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // The array is the authority, not a cache of one, so dropping the entry is
@@ -561,7 +561,7 @@ test "-I splits on colons, drops empty segments, and require finds each director
     defer fx2.deinit(mem);
     try fx2.write("two.rb", "$two = 2\n");
 
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // Doubled and trailing separators are the interesting part: Ruby drops them
@@ -589,7 +589,7 @@ test "-I splits on colons, drops empty segments, and require finds each director
 
 test "-I keeps a ./ entry exactly as written, and only that" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // `expand_include_path` short-circuits on a `./` prefix and normalizes nothing,

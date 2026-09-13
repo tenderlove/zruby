@@ -379,7 +379,7 @@ pub fn constTableForEachRef(v: Value, ctx: anytype, comptime visit: fn (@TypeOf(
 }
 
 const testing = std.testing;
-const Context = @import("context.zig").Context;
+const Process = @import("context.zig").Process;
 
 test "class constants: sorted insert and binary-search lookup" {
     var gc = Gc.init(testing.allocator);
@@ -441,7 +441,7 @@ pub fn expectAncestry(expected: []const []const u8, got: Value) !void {
 
 test "Module#ancestors lists the lookup chain in order" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const out = (try vm.evalString(mem,
@@ -468,7 +468,7 @@ test "Module#ancestors lists the lookup chain in order" {
 
 test "Module#ancestors reports an included module, not the iclass standing for it" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // The entry has to be `M` itself: an iclass is an internal node with no name and

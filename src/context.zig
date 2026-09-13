@@ -14,202 +14,202 @@ const RtError = runtime.Error;
 const Compiler = @import("frontend/compiler.zig").Compiler;
 const Function = @import("frontend/function.zig").Function;
 
-pub const Context = struct {
+pub const Process = struct {
     vm: *VM,
 
-    pub fn init(mem: std.mem.Allocator) !*Context {
+    pub fn init(mem: std.mem.Allocator) !*Process {
         if (!@import("builtin").is_test) @compileError("use initWithEnviron outside tests");
-        const self = try mem.create(Context);
+        const self = try mem.create(Process);
         errdefer mem.destroy(self);
         self.* = .{ .vm = try VM.init(mem) };
         return self;
     }
 
-    pub fn initWithEnviron(mem: std.mem.Allocator, environ: std.process.Environ) !*Context {
-        const self = try mem.create(Context);
+    pub fn initWithEnviron(mem: std.mem.Allocator, environ: std.process.Environ) !*Process {
+        const self = try mem.create(Process);
         errdefer mem.destroy(self);
         self.* = .{ .vm = try VM.initWithEnviron(mem, environ) };
         return self;
     }
 
-    pub fn deinit(self: *Context, mem: std.mem.Allocator) void {
+    pub fn deinit(self: *Process, mem: std.mem.Allocator) void {
         self.vm.deinit(mem);
         mem.destroy(self);
     }
 
-    pub fn eArgumentError(self: *Context) Value {
+    pub fn eArgumentError(self: *Process) Value {
         return self.vm.rt.eArgumentError;
     }
 
-    pub fn cInteger(self: *Context) Value {
+    pub fn cInteger(self: *Process) Value {
         return self.vm.rt.cInteger;
     }
 
-    pub fn cObject(self: *Context) Value {
+    pub fn cObject(self: *Process) Value {
         return self.vm.rt.cObject;
     }
 
-    pub fn mKernel(self: *Context) Value {
+    pub fn mKernel(self: *Process) Value {
         return self.vm.rt.mKernel;
     }
 
-    pub fn cModule(self: *Context) Value {
+    pub fn cModule(self: *Process) Value {
         return self.vm.rt.cModule;
     }
 
-    pub fn cRefinement(self: *Context) Value {
+    pub fn cRefinement(self: *Process) Value {
         return self.vm.rt.cRefinement;
     }
 
-    pub fn cArray(self: *Context) Value {
+    pub fn cArray(self: *Process) Value {
         return self.vm.rt.cArray;
     }
 
-    pub fn cNumeric(self: *Context) Value {
+    pub fn cNumeric(self: *Process) Value {
         return self.vm.rt.cNumeric;
     }
 
-    pub fn cNilClass(self: *Context) Value {
+    pub fn cNilClass(self: *Process) Value {
         return self.vm.rt.cNilClass;
     }
 
-    pub fn cTrueClass(self: *Context) Value {
+    pub fn cTrueClass(self: *Process) Value {
         return self.vm.rt.cTrueClass;
     }
 
-    pub fn cFalseClass(self: *Context) Value {
+    pub fn cFalseClass(self: *Process) Value {
         return self.vm.rt.cFalseClass;
     }
 
-    pub fn cClass(self: *Context) Value {
+    pub fn cClass(self: *Process) Value {
         return self.vm.rt.cClass;
     }
 
-    pub fn cBasicObject(self: *Context) Value {
+    pub fn cBasicObject(self: *Process) Value {
         return self.vm.rt.cBasicObject;
     }
 
-    pub fn cString(self: *Context) Value {
+    pub fn cString(self: *Process) Value {
         return self.vm.rt.cString;
     }
 
-    pub fn eCompatibilityError(self: *Context) Value {
+    pub fn eCompatibilityError(self: *Process) Value {
         return self.vm.rt.eCompatibilityError;
     }
 
-    pub fn eRegexpError(self: *Context) Value {
+    pub fn eRegexpError(self: *Process) Value {
         return self.vm.rt.eRegexpError;
     }
 
-    pub fn eTypeError(self: *Context) Value {
+    pub fn eTypeError(self: *Process) Value {
         return self.vm.rt.eTypeError;
     }
 
-    pub fn eNameError(self: *Context) Value {
+    pub fn eNameError(self: *Process) Value {
         return self.vm.rt.eNameError;
     }
 
-    pub fn eSystemStackError(self: *Context) Value {
+    pub fn eSystemStackError(self: *Process) Value {
         return self.vm.rt.eSystemStackError;
     }
 
-    pub fn eFrozenError(self: *Context) Value {
+    pub fn eFrozenError(self: *Process) Value {
         return self.vm.rt.eFrozenError;
     }
 
-    pub fn eRuntimeError(self: *Context) Value {
+    pub fn eRuntimeError(self: *Process) Value {
         return self.vm.rt.eRuntimeError;
     }
 
-    pub fn eNoMethodError(self: *Context) Value {
+    pub fn eNoMethodError(self: *Process) Value {
         return self.vm.rt.eNoMethodError;
     }
 
-    pub fn eNotImplementedError(self: *Context) Value {
+    pub fn eNotImplementedError(self: *Process) Value {
         return self.vm.rt.eNotImplementedError;
     }
 
-    pub fn cHash(self: *Context) Value {
+    pub fn cHash(self: *Process) Value {
         return self.vm.rt.cHash;
     }
 
-    pub fn constGet(self: *Context, id: SymbolId) ?Value {
+    pub fn constGet(self: *Process, id: SymbolId) ?Value {
         return self.vm.rt.constGet(id);
     }
 
-    pub fn compileString(self: *Context, mem: std.mem.Allocator, code: []const u8) !Value {
+    pub fn compileString(self: *Process, mem: std.mem.Allocator, code: []const u8) !Value {
         return try Compiler.compileString(mem, self.vm.rt, code);
     }
 
-    pub fn compileFile(self: *Context, mem: std.mem.Allocator, io: std.Io, path: []const u8) !Value {
+    pub fn compileFile(self: *Process, mem: std.mem.Allocator, io: std.Io, path: []const u8) !Value {
         return try Compiler.compileFile(mem, self.vm.rt, io, path);
     }
 
-    pub fn eval(self: *Context, iseq: Value) !Value {
+    pub fn eval(self: *Process, iseq: Value) !Value {
         return try self.vm.eval(iseq);
     }
 
-    pub fn setEnv(self: *Context, name: []const u8, value: []const u8) !void {
+    pub fn setEnv(self: *Process, name: []const u8, value: []const u8) !void {
         try self.vm.rt.environ_map.put(name, value);
     }
 
-    pub fn globalGet(self: *Context, name: []const u8) !Value {
+    pub fn globalGet(self: *Process, name: []const u8) !Value {
         return self.vm.rt.globalGet(try self.vm.rt.intern(name));
     }
 
-    pub fn globalSet(self: *Context, name: SymbolId, value: Value) !void {
+    pub fn globalSet(self: *Process, name: SymbolId, value: Value) !void {
         return self.vm.rt.globalSet(name, value);
     }
 
-    pub fn pushIncludePath(self: *Context, spec: []const u8) !void {
+    pub fn pushIncludePath(self: *Process, spec: []const u8) !void {
         return self.vm.rt.pushIncludePath(spec);
     }
 
-    pub fn evalString(self: *Context, allocator: std.mem.Allocator, code: []const u8) !Value {
+    pub fn evalString(self: *Process, allocator: std.mem.Allocator, code: []const u8) !Value {
         return try self.vm.evalString(allocator, code);
     }
 
-    pub fn evalStringWithPath(self: *Context, allocator: std.mem.Allocator, path: []const u8, code: []const u8) !Value {
+    pub fn evalStringWithPath(self: *Process, allocator: std.mem.Allocator, path: []const u8, code: []const u8) !Value {
         return try self.vm.evalStringWithPath(allocator, path, code);
     }
 
-    pub fn newHash(self: *Context, cap: usize) !Value {
+    pub fn newHash(self: *Process, cap: usize) !Value {
         return try self.vm.rt.newHash(cap);
     }
 
-    pub fn newString(self: *Context, bytes: []const u8) !Value {
+    pub fn newString(self: *Process, bytes: []const u8) !Value {
         return try self.vm.rt.newString(bytes);
     }
 
-    pub fn intern(self: *Context, string: []const u8) !SymbolId {
+    pub fn intern(self: *Process, string: []const u8) !SymbolId {
         return try self.vm.rt.intern(string);
     }
 
-    pub fn defineMethod(self: *Context, class: Value, name: []const u8, comptime f: anytype) !void {
+    pub fn defineMethod(self: *Process, class: Value, name: []const u8, comptime f: anytype) !void {
         return try self.vm.rt.defineMethod(class, name, f);
     }
 
-    pub fn scope(self: *Context) Scope {
+    pub fn scope(self: *Process) Scope {
         return self.vm.rt.heap.scope();
     }
 
-    pub fn symbolCount(self: *Context) usize {
+    pub fn symbolCount(self: *Process) usize {
         return self.vm.rt.symbolCount();
     }
 
-    pub fn id2name(self: *Context, id: SymbolId) []const u8 {
+    pub fn id2name(self: *Process, id: SymbolId) []const u8 {
         return self.vm.rt.id2name(id);
     }
 
-    pub fn funcall(self: *Context, recv: Value, id: SymbolId, args: []const Value) !Value {
+    pub fn funcall(self: *Process, recv: Value, id: SymbolId, args: []const Value) !Value {
         return try self.vm.rt.funcall(recv, id, args);
     }
 
-    pub fn ensure(self: *Context, b_proc: EnsureFn, data1: Value, e_proc: EnsureFn, data2: Value) !Value {
+    pub fn ensure(self: *Process, b_proc: EnsureFn, data1: Value, e_proc: EnsureFn, data2: Value) !Value {
         return try self.vm.rt.ensure(b_proc, data1, e_proc, data2);
     }
 
-    pub fn rescueISeq(self: *Context, iseq: Value, e_proc: RescueFn, data2: Value) !Value {
+    pub fn rescueISeq(self: *Process, iseq: Value, e_proc: RescueFn, data2: Value) !Value {
         return self.vm.eval(iseq) catch |err| {
             if (err != error.RubyException) return err;
             const exception = self.vm.rt.errinfo;
@@ -218,21 +218,21 @@ pub const Context = struct {
         };
     }
 
-    pub fn expectISeqRaises(self: *Context, class: Value, code: Value) !*RException {
+    pub fn expectISeqRaises(self: *Process, class: Value, code: Value) !*RException {
         try testing.expect(class.isHeapObject());
         try testing.expectError(error.RubyException, self.vm.eval(code));
         try testing.expectEqual(class, self.vm.rt.classOf(self.vm.rt.errinfo));
         return self.vm.rt.errinfo.cast(RException);
     }
 
-    pub fn expectRaises(self: *Context, mem: std.mem.Allocator, class: Value, code: []const u8) !*RException {
+    pub fn expectRaises(self: *Process, mem: std.mem.Allocator, class: Value, code: []const u8) !*RException {
         try testing.expect(class.isHeapObject());
         try testing.expectError(error.RubyException, self.vm.evalString(mem, code));
         try testing.expectEqual(class, self.vm.rt.classOf(self.vm.rt.errinfo));
         return self.vm.rt.errinfo.cast(RException);
     }
 
-    pub fn expectEnsure(self: *Context, b_proc: EnsureFn, data1: Value, class: Value) !*RException {
+    pub fn expectEnsure(self: *Process, b_proc: EnsureFn, data1: Value, class: Value) !*RException {
         const E = struct {
             ran: bool = false,
             fn cleanup(_: *Runtime, data: Value) RtError!Value {

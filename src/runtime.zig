@@ -1599,7 +1599,7 @@ pub const Runtime = struct {
 
 const class_mod = @import("class.zig");
 const testing = std.testing;
-const Context = @import("context.zig").Context;
+const Process = @import("context.zig").Process;
 
 /// Expect `result` to have raised `class` with `message`, reading the object back out of
 /// `errinfo` where a raise leaves it.
@@ -1622,7 +1622,7 @@ pub fn expectRaised2(rt: *Runtime, class: Value, result: anytype) !void {
 
 test "an unset ivar reads as nil; a set one round-trips" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // `@nope` is nil rather than an error, which is what keeps the eventual
@@ -1641,7 +1641,7 @@ test "an unset ivar reads as nil; a set one round-trips" {
 
 test "the first ivar is embedded, and rebinding it does not advance the shape" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // One slot comes with the object, so the first ivar needs no cell at all. And
@@ -1666,7 +1666,7 @@ test "the first ivar is embedded, and rebinding it does not advance the shape" {
 
 test "the second ivar spills, and takes the first with it" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // The second ivar cannot fit, so slot 0 stops being an ivar and becomes the
@@ -1692,7 +1692,7 @@ test "the second ivar spills, and takes the first with it" {
 
 test "a spilled object is the same size, and slot 0 becomes a fields cell" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const obj = try vm.evalString(mem,
@@ -1727,7 +1727,7 @@ const wide_class =
 
 test "a wider-than-minimum object embeds more, and spills only once it is full" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const out = (try vm.evalString(mem, wide_class ++
@@ -1752,7 +1752,7 @@ test "a wider-than-minimum object embeds more, and spills only once it is full" 
 
 test "unwritten slots are undefined, and the collector sizes the object from the header" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // Three slots wide with only `@a` assigned, so the slots past it stay unwritten —
@@ -1766,7 +1766,7 @@ test "unwritten slots are undefined, and the collector sizes the object from the
 
 test "spilling drops the embedded references it copied out" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // Three slots wide with two of them heap references, then a fourth ivar to force
@@ -1806,7 +1806,7 @@ test "spilling drops the embedded references it copied out" {
 
 test "the fields cell grows, and the values set before the growth come with it" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // Six names against an initial capacity of four, so the cell is replaced part
@@ -1833,7 +1833,7 @@ test "the fields cell grows, and the values set before the growth come with it" 
 
 test "two objects written in the same order share a shape, and so share indices" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // The whole point of a shape tree: `@a` then `@b` walks the same two edges the
@@ -1854,7 +1854,7 @@ test "two objects written in the same order share a shape, and so share indices"
 
 test "a frozen receiver raises FrozenError on an ivar store, and keeps the ivars it has" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // A new name (which would transition the shape) and an overwrite of one it
@@ -1887,7 +1887,7 @@ test "a frozen receiver raises FrozenError on an ivar store, and keeps the ivars
 
 test "FrozenError names the receiver where that costs no dispatch" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // `realClassOf` skips the metaclass, so a class reports `Class` and a module
@@ -1930,7 +1930,7 @@ test "FrozenError names the receiver where that costs no dispatch" {
 
 test "a frozen class refuses a constant assignment" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // The raise, and the constant genuinely not landing: a check that fired after
@@ -1953,7 +1953,7 @@ test "a frozen class refuses a constant assignment" {
 
 test "FrozenError is a RuntimeError, so a bare rescue catches it" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // The ancestry stated as the behavior that depends on it: code meaning to catch
@@ -1977,7 +1977,7 @@ test "FrozenError is a RuntimeError, so a bare rescue catches it" {
 
 test "a class stores its own ivars, and a subclass does not inherit them" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // Class-level ivars are per-class storage, not looked up along the ancestor
@@ -1997,7 +1997,7 @@ test "a class stores its own ivars, and a subclass does not inherit them" {
 
 test "a module and a singleton class have field storage too" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // Both go through `RClass.initWithLayout`, so both are born spilled with a
@@ -2021,7 +2021,7 @@ test "a module and a singleton class have field storage too" {
 
 test "a class past its initial fields capacity regrows and keeps every ivar" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // A class is born `.spilled` with room for `RClass.initial_fields_cap`, so seven
@@ -2050,7 +2050,7 @@ test "a class past its initial fields capacity regrows and keeps every ivar" {
 
 test "superclass mismatch" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const result = try vm.expectRaises(mem, vm.eTypeError(), "class Foo < String; end; class Foo < Object; end");
@@ -2060,7 +2060,7 @@ test "superclass mismatch" {
 
 test "define class when original wasn't a class" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // set Foo to 1
@@ -2071,7 +2071,7 @@ test "define class when original wasn't a class" {
 
 test "define class twice returns same value" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // Reopening `Foo` yields the same class object, and it is a `Class`.
@@ -2084,7 +2084,7 @@ test "define class twice returns same value" {
 
 test "modules are tagged distinctly from classes" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // A module is a `Module` but not a `Class`...
@@ -2097,7 +2097,7 @@ test "modules are tagged distinctly from classes" {
 
 test "method dispatch: definition, inheritance, and miss" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // A method defined on a superclass is found on the subclass instance.
@@ -2113,7 +2113,7 @@ test "method dispatch: definition, inheritance, and miss" {
 
 test "the bootstrap classes including the knot Class.class == Class" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const classes = [_]struct { class: Value, super: Value, name: []const u8 }{
@@ -2149,7 +2149,7 @@ test "the bootstrap classes including the knot Class.class == Class" {
 
 test "classOf answers for every kind of Value, immediates included" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // Immediates (fixnum, nil, true, false), a heap object (String), and a class itself.
@@ -2165,7 +2165,7 @@ test "classOf answers for every kind of Value, immediates included" {
 
 test "a core class outlives its own constant, because the class table roots it too" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // Rebinding the `Integer` constant to `1` does not lose the class: `1.class` still
@@ -2179,7 +2179,7 @@ test "a core class outlives its own constant, because the class table roots it t
 
 test "a constant read searches the lexical chain before the class hierarchy" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // Note what `Inner` is *not*: a subclass of `Outer`. Both descend from `Object`,
@@ -2225,7 +2225,7 @@ test "a constant read searches the lexical chain before the class hierarchy" {
 
 test "a constant read falls back to the ancestors of the innermost scope" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // The mirror of the test above: `Parent` appears in the cref chain nowhere — the
@@ -2247,7 +2247,7 @@ test "a constant read falls back to the ancestors of the innermost scope" {
 
 test "a constant assignment binds in the innermost lexical scope" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // `Inner` and `Sibling` sit in the same lexical position. The read in `Sibling`
@@ -2279,7 +2279,7 @@ test "a constant assignment binds in the innermost lexical scope" {
 
 test "the class an object reports skips the singleton and iclass links" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // The bug this guards against made `o.class` the singleton, whose `name` is nil,
@@ -2337,7 +2337,7 @@ fn answers2(_: *Runtime, _: Value) Error!Value {
 
 test "an included module's methods are callable on instances of the including class" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // `after` is defined on the module *after* the include. The iclass holds no table
@@ -2367,7 +2367,7 @@ test "an included module's methods are callable on instances of the including cl
 
 test "a constant on an included module resolves through the including class" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // `M` is nowhere in `C`'s lexical nesting, so both reads can only be answered by
@@ -2397,7 +2397,7 @@ test "a constant on an included module resolves through the including class" {
 
 test "including the same module twice does not lengthen the ancestry" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const out = (try vm.evalString(mem,
@@ -2430,7 +2430,7 @@ test "including the same module twice does not lengthen the ancestry" {
 
 test "including a module brings in what that module itself includes" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const out = (try vm.evalString(mem,
@@ -2453,7 +2453,7 @@ test "including a module brings in what that module itself includes" {
 
 test "the last include wins when two modules define the same method" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const out = (try vm.evalString(mem,
@@ -2478,7 +2478,7 @@ test "the last include wins when two modules define the same method" {
 
 test "a module's metaclass chain reaches Module, not Class" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const out = (try vm.evalString(mem,
@@ -2511,7 +2511,7 @@ test "a module's metaclass chain reaches Module, not Class" {
 
 test "a zsuper entry on a module delegates through the receiver's chain" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // `private :foo` in `Outer` names a method `Outer` does not define, so it leaves a
@@ -2552,7 +2552,7 @@ test "a zsuper entry on a module delegates through the receiver's chain" {
 
 test "Module#include rejects an argument that is not a module" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // A `Class` is rejected too, though `Class < Module`: `include` wants a module and
@@ -2586,7 +2586,7 @@ test "Module#include rejects an argument that is not a module" {
 
 test "Kernel owns hash, class and block_given?, and Object finds them through it" {
     const mem = testing.allocator;
-    const vm = try Context.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // `Probe` is included into `Object` itself, which puts it *below* `Object`'s own
