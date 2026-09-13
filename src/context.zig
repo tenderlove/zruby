@@ -8,16 +8,27 @@ const SymbolId = symbol.SymbolId;
 const Scope = @import("handle.zig").Scope;
 const runtime = @import("runtime.zig");
 const EnsureFn = runtime.EnsureFn;
+const RescueFn = runtime.RescueFn;
 const Runtime = runtime.Runtime;
 const RtError = runtime.Error;
+const Compiler = @import("frontend/compiler.zig").Compiler;
+const Function = @import("frontend/function.zig").Function;
 
 pub const Context = struct {
     vm: *VM,
 
     pub fn init(mem: std.mem.Allocator) !*Context {
+        if (!@import("builtin").is_test) @compileError("use initWithEnviron outside tests");
         const self = try mem.create(Context);
         errdefer mem.destroy(self);
         self.* = .{ .vm = try VM.init(mem) };
+        return self;
+    }
+
+    pub fn initWithEnviron(mem: std.mem.Allocator, environ: std.process.Environ) !*Context {
+        const self = try mem.create(Context);
+        errdefer mem.destroy(self);
+        self.* = .{ .vm = try VM.initWithEnviron(mem, environ) };
         return self;
     }
 
@@ -118,12 +129,28 @@ pub const Context = struct {
         return self.vm.rt.cHash;
     }
 
+    pub fn compileString(self: *Context, mem: std.mem.Allocator, code: []const u8) !Value {
+        return try Compiler.compileString(mem, self.vm.rt, code);
+    }
+
+    pub fn compileFile(self: *Context, mem: std.mem.Allocator, io: std.Io, path: []const u8) !Value {
+        return try Compiler.compileFile(mem, self.vm.rt, io, path);
+    }
+
+    pub fn eval(self: *Context, iseq: Value) !Value {
+        return try self.vm.eval(iseq);
+    }
+
     pub fn setEnv(self: *Context, name: []const u8, value: []const u8) !void {
         try self.vm.rt.environ_map.put(name, value);
     }
 
     pub fn globalGet(self: *Context, name: []const u8) !Value {
         return self.vm.rt.globalGet(try self.vm.rt.intern(name));
+    }
+
+    pub fn globalSet(self: *Context, name: SymbolId, value: Value) !void {
+        return self.vm.rt.globalSet(name, value);
     }
 
     pub fn pushIncludePath(self: *Context, spec: []const u8) !void {
@@ -164,6 +191,15 @@ pub const Context = struct {
 
     pub fn ensure(self: *Context, b_proc: EnsureFn, data1: Value, e_proc: EnsureFn, data2: Value) !Value {
         return try self.vm.rt.ensure(b_proc, data1, e_proc, data2);
+    }
+
+    pub fn rescueISeq(self: *Context, iseq: Value, e_proc: RescueFn, data2: Value) !Value {
+        return self.vm.eval(iseq) catch |err| {
+            if (err != error.RubyException) return err;
+            const exception = self.vm.rt.errinfo;
+            self.vm.rt.errinfo = Value.qnil;
+            return e_proc(self.vm.rt, exception, data2);
+        };
     }
 
     pub fn expectRaises(self: *Context, mem: std.mem.Allocator, class: Value, code: []const u8) !*RException {

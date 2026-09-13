@@ -2,6 +2,7 @@ const std = @import("std");
 const prism = @import("frontend/prism.zig");
 const Compiler = @import("frontend/compiler.zig").Compiler;
 const VM = @import("backends/vm/interpreter.zig").VM;
+const Process = @import("context.zig").Context;
 const function_mod = @import("frontend/function.zig");
 const IonGraph = @import("printers/iongraph.zig").IonGraph;
 const ascii_printer = @import("printers/ascii.zig");
@@ -19,10 +20,14 @@ const RException = @import("exception.zig").RException;
 const RISeq = @import("iseq.zig").RISeq;
 const ArrayBuffer = @import("array.zig").ArrayBuffer;
 const Value = @import("value.zig").Value;
-const Runtime = @import("runtime.zig").Runtime;
+const runtime = @import("runtime.zig");
+const Runtime = runtime.Runtime;
+const Error = runtime.Error;
 const version = @import("version.zig");
 const build_options = @import("build_options");
 const load = @import("load.zig");
+const symbol = @import("symbol.zig");
+const SymbolTable = symbol.SymbolTable;
 
 const SubCommands = enum {
     run,
@@ -216,7 +221,6 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
         \\-v, --verbose    Print the version banner and run with $VERBOSE set to true.
         \\-e, --eval <str>... Execute the given Ruby code instead of a file; may be repeated.
         \\-I <str>...      Add directories to $LOAD_PATH; colon-delimited, may be repeated.
-        \\--print-last     Print the value of the last evaluated expression (off by default).
         \\<str>            Ruby file to run (omit when using -e).
         \\
     );
@@ -255,69 +259,42 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
 
-    const vm = try VM.initWithEnviron(gpa, environ);
+    const vm = try Process.initWithEnviron(gpa, environ);
     defer vm.deinit(gpa);
 
     // In the order given, before the program can read `$LOAD_PATH` or require anything.
-    for (res.args.I) |spec| try vm.rt.pushIncludePath(spec);
+    for (res.args.I) |spec| try vm.pushIncludePath(spec);
 
     // `-v` with a program, like `ruby -v file.rb`: print the banner first, then run
     // with `$VERBOSE` true (its boot default is false). Ordered before `eval` so the
     // banner precedes any output the program itself produces.
     if (res.args.verbose != 0) {
         try printVersion(io);
-        try vm.rt.globalSet(try vm.rt.intern("$VERBOSE"), Value.qtrue);
+        try vm.globalSet(try vm.intern("$VERBOSE"), Value.qtrue);
     }
 
     const iseq = if (eval.len != 0)
-        try Compiler.compileString(gpa, vm.rt, try std.mem.join(arena.allocator(), "\n", eval))
+        try vm.compileString(gpa, try std.mem.join(arena.allocator(), "\n", eval))
     else
-        try Compiler.compileFile(gpa, vm.rt, io, label);
+        try vm.compileFile(gpa, io, label);
 
-    const result = vm.eval(iseq) catch |err| {
-        var ebuf: [512]u8 = undefined;
-        var efw = std.Io.File.stderr().writerStreaming(io, &ebuf);
-        const ew = &efw.interface;
-        // An uncaught exception is the program running correctly and raising, not
-        // ZRuby failing to run it, so it gets Ruby's report rather than "cannot run".
-        if (err == error.RubyException) {
-            try showUncaught(ew, vm.rt, label);
-        } else {
-            try ew.print("zruby: cannot run {s}: {s}\n", .{ label, whyEvalStopped(err) });
+    const E = struct {
+        io: std.Io,
+        label: []const u8,
+
+        fn rescue(rt: *Runtime, this: Value, err: Value) Error!Value {
+            const self: *@This() = @ptrFromInt(this.raw());
+            var ebuf: [512]u8 = undefined;
+            var efw = std.Io.File.stderr().writerStreaming(self.io, &ebuf);
+            const ew = &efw.interface;
+            showUncaught(ew, err, &rt.symbols, self.label) catch {};
+            ew.flush() catch {};
+            std.process.exit(1);
         }
-        try ew.flush();
-        // Exit rather than return the error: propagating it out of `main` prints a Zig
-        // stack trace through the VM's dispatch loop, which describes ZRuby's internals
-        // to someone who asked about their Ruby program. The status is still nonzero.
-        std.process.exit(1);
     };
 
-    // Off by default so a plain `zruby run file.rb` matches `ruby file.rb`, which
-    // prints nothing on its own — the program's output is whatever it wrote itself
-    // (via `puts` etc.). `--print-last` opts into echoing the final value the way a
-    // REPL does; it is a ZRuby-only flag, deliberately not one of Ruby's.
-    if (res.args.@"print-last" != 0) {
-        // `writerStreaming`, not `writer`: the latter prefers *positional* writes, which for a
-        // stdout redirected to a regular file means writing at offset 0 and ignoring the file
-        // offset the shell set up — two zruby runs appending to one file overwrite each other.
-        var buf: [4096]u8 = undefined;
-        var fw = std.Io.File.stdout().writerStreaming(io, &buf);
-        const w = &fw.interface;
-        // Before `vm.deinit`, which takes the collector and every cell in it down with it —
-        // a heap result is a pointer into that heap and printing it afterwards reads freed memory.
-        showResult(w, vm.rt, result) catch |err| {
-            // Rendering runs Ruby (`inspect`), which can itself raise; report that like
-            // any other uncaught exception rather than as a ZRuby failure.
-            if (err != error.RubyException) return err;
-            var ebuf: [512]u8 = undefined;
-            var efw = std.Io.File.stderr().writerStreaming(io, &ebuf);
-            const ew = &efw.interface;
-            try showUncaught(ew, vm.rt, label);
-            try ew.flush();
-            std.process.exit(1);
-        };
-        try w.flush();
-    }
+    const e: E = .{ .io = io, .label = label };
+    _ = try vm.rescueISeq(iseq, E.rescue, Value.fromRaw(@intFromPtr(&e)));
 }
 
 /// Report an exception that reached the top of the program: CRuby's
@@ -326,11 +303,7 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
 /// Reads `rt.errinfo`, which is where a raise leaves the object and where it stays
 /// until something clears it. Defensive about the shape only because `errinfo` is a
 /// plain field: nothing but a raise writes it, but nothing enforces that either.
-fn showUncaught(w: *std.Io.Writer, rt: *const Runtime, path: []const u8) !void {
-    const exc = rt.errinfo;
-    if (!rt.isExceptionInstance(exc)) {
-        return w.print("zruby: cannot run {s}: it raised, but left no exception behind\n", .{path});
-    }
+fn showUncaught(w: *std.Io.Writer, exc: Value, syms: *SymbolTable, path: []const u8) !void {
     const name = exc.header().class.cast(RClass).class2name();
     const msg = exc.cast(RException).message;
     // CRuby form: the top frame prefixes the message line, the rest follow as
@@ -339,7 +312,7 @@ fn showUncaught(w: *std.Io.Writer, rt: *const Runtime, path: []const u8) !void {
     const frames: []Value = if (bt.isHeapObject()) bt.cast(ArrayBuffer).slice() else &.{};
 
     if (frames.len >= 3) {
-        try writeFrame(w, rt, frames[0], frames[1], frames[2]);
+        try writeFrame(w, syms, frames[0], frames[1], frames[2]);
         try w.print(": ", .{});
     } else {
         try w.print("{s}: ", .{path});
@@ -354,7 +327,7 @@ fn showUncaught(w: *std.Io.Writer, rt: *const Runtime, path: []const u8) !void {
     var i: usize = 3;
     while (i + 2 < frames.len) : (i += 3) {
         try w.print("\tfrom ", .{});
-        try writeFrame(w, rt, frames[i], frames[i + 1], frames[i + 2]);
+        try writeFrame(w, syms, frames[i], frames[i + 1], frames[i + 2]);
         try w.print("\n", .{});
     }
 }
@@ -362,12 +335,12 @@ fn showUncaught(w: *std.Io.Writer, rt: *const Runtime, path: []const u8) !void {
 /// One backtrace frame, CRuby-style: `file:line:in 'name'`. `iseq_v`/`pc_v`/`node_v`
 /// are a triple from the exception's captured snapshot; `node_v` is the Prism node id
 /// the pc came from (0 for none), kept for a future column-accurate error diagram.
-fn writeFrame(w: *std.Io.Writer, rt: *const Runtime, iseq_v: Value, pc_v: Value, node_v: Value) !void {
+fn writeFrame(w: *std.Io.Writer, syms: *const SymbolTable, iseq_v: Value, pc_v: Value, node_v: Value) !void {
     _ = node_v;
     const iseq = iseq_v.cast(RISeq);
-    const mname = rt.symbols.nameOf(iseq.name);
+    const mname = syms.nameOf(iseq.name);
     if (iseq.positionAt(@intCast(pc_v.toInt()))) |pos| {
-        try w.print("{s}:{d}:in '{s}'", .{ rt.symbols.nameOf(pos.path), pos.line, mname });
+        try w.print("{s}:{d}:in '{s}'", .{ syms.nameOf(pos.path), pos.line, mname });
     } else {
         try w.print("?:in '{s}'", .{mname});
     }
@@ -384,34 +357,6 @@ fn whyEvalStopped(err: vm_interp.VM.Error) []const u8 {
         error.OutOfMemory => "the process ran out of memory",
         error.RubyException => "it raised an exception nothing rescued",
     };
-}
-
-/// Render the value a program evaluated to, on a line of its own — the way a REPL
-/// does, by dispatching `inspect` through the object model and printing the String
-/// it returns. (Superseded the old ad-hoc `showValue` window into a `Value`.)
-fn showResult(w: *std.Io.Writer, rt: *Runtime, value: Value) !void {
-    assertReturnable(value);
-    const shown = try rt.callRuby(value, "inspect", &.{});
-    // `inspect` is expected to hand back a String.
-    std.debug.assert(shown.isString());
-    try w.writeAll(shown.cast(RString).slice());
-    try w.writeAll("\n");
-}
-
-/// The value a program evaluates to must be a real Ruby object — never one of the
-/// VM's own internals: the `absent`/`qundef` sentinels, or a heap layout that only
-/// exists inside the machinery (an iclass in a superclass chain, an array's backing
-/// buffer, an ISeq, a CRef, …). No Ruby expression names any of these, so one
-/// reaching here is a VM bug rather than something to render — hence the assert.
-fn assertReturnable(value: Value) void {
-    std.debug.assert(!value.isAbsent());
-    std.debug.assert(value != Value.qundef);
-    if (value.isHeapObject()) {
-        std.debug.assert(switch (value.header().bits.layout) {
-            .string, .class, .module, .array, .range, .exception, .hash, .set, .object, .block, .data, .io, .regexp, .match_data, .bound_method, .thread => true,
-            .iclass, .array_buffer, .fields, .const_table, .st_hash, .method, .method_def, .iseq, .call_info, .cref => false,
-        });
-    }
 }
 
 test {

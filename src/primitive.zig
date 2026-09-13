@@ -37,6 +37,7 @@ pub const table = [_]Builtin{
     .{ .name = "rb_getiv", .func = &ivarGet, .arity = 2 },
     .{ .name = "rb_method_klass", .func = &methodKlass, .arity = 1 },
     .{ .name = "rb_method_body_owner", .func = &methodBodyOwner, .arity = 1 },
+    .{ .name = "rb_class_superclass", .func = &classSuperclass, .arity = 1 },
     .{ .name = "rb_new_load_error", .func = &@import("exception.zig").RException.newLoadErrorPrimitive, .arity = 2 },
     .{ .name = "rb_load_file", .func = &load.builtinLoadFile, .arity = 1 },
     .{ .name = "rb_find_feature", .func = &load.builtinFindFeature, .arity = 1 },
@@ -123,6 +124,12 @@ fn methodKlass(_: *Runtime, args: []const Value) Error!Value {
 
 fn methodBodyOwner(_: *Runtime, args: []const Value) Error!Value {
     return args[0].cast(method.RMethodObj).entry.cast(method.RMethod).owner;
+}
+
+/// `Primitive.rb_class_superclass(cls)` — the next *real* class up, skipping the
+/// iclasses spliced in by `include`. `BasicObject`'s super is nil.
+fn classSuperclass(_: *Runtime, args: []const Value) Error!Value {
+    return args[0].superclassOf();
 }
 
 /// Resolve a `Primitive.<name>` call to its table index, or null if unknown.

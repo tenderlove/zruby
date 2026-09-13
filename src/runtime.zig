@@ -54,6 +54,7 @@ pub const Error = error{
 
 pub const NativeFn = *const fn (*Runtime, Value, []const Value) Error!Value;
 pub const EnsureFn = *const fn (*Runtime, Value) Error!Value;
+pub const RescueFn = *const fn (*Runtime, Value, Value) Error!Value;
 
 /// Compile-time bridge from a natural-signature method to the uniform `NativeFn`.
 /// Returns the wrapped function pointer and the arity inferred from the signature
