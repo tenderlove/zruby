@@ -253,6 +253,13 @@ pub const Value = enum(u64) {
         return cls;
     }
 
+    pub inline fn realClassOf(self: Value) Value {
+        std.debug.assert(self.isHeapObject());
+        var cls = self.classOf();
+        while (cls.isHeapObject() and cls.isFakeClass()) cls = cls.cast(RClass).super;
+        return cls;
+    }
+
     // ---- Fixnum ----
 
     pub const FIXNUM_MIN: i64 = std.math.minInt(i64) >> 1; // -2^62

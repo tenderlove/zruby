@@ -10,8 +10,6 @@ const Heap = @import("heap.zig").Heap;
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const Error = runtime.Error;
-const interp = @import("backends/vm/interpreter.zig");
-const VM = interp.VM;
 
 pub const RString = struct {
     header: ObjectHeader,

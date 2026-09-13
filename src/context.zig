@@ -34,6 +34,54 @@ pub const Context = struct {
         return self.vm.rt.cInteger;
     }
 
+    pub fn cObject(self: *Context) Value {
+        return self.vm.rt.cObject;
+    }
+
+    pub fn mKernel(self: *Context) Value {
+        return self.vm.rt.mKernel;
+    }
+
+    pub fn cModule(self: *Context) Value {
+        return self.vm.rt.cModule;
+    }
+
+    pub fn cRefinement(self: *Context) Value {
+        return self.vm.rt.cRefinement;
+    }
+
+    pub fn cArray(self: *Context) Value {
+        return self.vm.rt.cArray;
+    }
+
+    pub fn cNumeric(self: *Context) Value {
+        return self.vm.rt.cNumeric;
+    }
+
+    pub fn cNilClass(self: *Context) Value {
+        return self.vm.rt.cNilClass;
+    }
+
+    pub fn cTrueClass(self: *Context) Value {
+        return self.vm.rt.cTrueClass;
+    }
+
+    pub fn cFalseClass(self: *Context) Value {
+        return self.vm.rt.cFalseClass;
+    }
+
+    pub fn cClass(self: *Context) Value {
+        return self.vm.rt.cClass;
+    }
+
+    pub fn cBasicObject(self: *Context) Value {
+        return self.vm.rt.cBasicObject;
+    }
+
+    pub fn cString(self: *Context) Value {
+        return self.vm.rt.cString;
+    }
+
     pub fn eCompatibilityError(self: *Context) Value {
         return self.vm.rt.eCompatibilityError;
     }
@@ -60,6 +108,10 @@ pub const Context = struct {
 
     pub fn eRuntimeError(self: *Context) Value {
         return self.vm.rt.eRuntimeError;
+    }
+
+    pub fn eNoMethodError(self: *Context) Value {
+        return self.vm.rt.eNoMethodError;
     }
 
     pub fn cHash(self: *Context) Value {

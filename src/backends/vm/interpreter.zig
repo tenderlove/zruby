@@ -2253,7 +2253,7 @@ const Pools = struct {
     /// Deduped by id, not by bytes: interning already collapsed the names, so two
     /// spellings of the same method cannot reach this list as different entries.
     fn symbolIndex(self: *Pools, name: []const u8) !u16 {
-        const id = try self.rt.intern(name);
+        const id = try self.intern(name);
         for (self.symbols.items, 0..) |s, i| {
             if (s == id) return @intCast(i);
         }
@@ -2270,11 +2270,11 @@ const Pools = struct {
         // compiler, so the boundary can compare them against the callee's list directly.
         const kw_ids: []const SymbolId = if (kw_names.len == 0) &.{} else blk: {
             const ids = try self.mem.alloc(SymbolId, kw_names.len);
-            for (kw_names, ids) |n, *slot| slot.* = try self.rt.intern(n);
+            for (kw_names, ids) |n, *slot| slot.* = try self.intern(n);
             break :blk ids;
         };
         const info: CallInfo = .{
-            .name = try self.rt.intern(name),
+            .name = try self.intern(name),
             .argc = argc,
             .flags = .{ .has_block = has_block, .self_call = self_call, .is_super = is_super, .has_splat = has_splat, .has_forward = has_forward, .has_kw = kw_names.len > 0 },
         };
@@ -2315,6 +2315,10 @@ const Pools = struct {
         if (t == lir.unresolved) return error.InvalidTarget;
         if (t > std.math.maxInt(u16)) return error.TargetOutOfRange;
         return @intCast(t);
+    }
+
+    fn intern(self: *Pools, string: []const u8) !SymbolId {
+        return self.rt.intern(string);
     }
 };
 
