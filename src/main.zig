@@ -134,7 +134,6 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, 
 
     const alloc = arena.allocator();
 
-
     // Each flag is one view of the same compiled function; they are independent,
     // so passing several prints several. `emit` owns the writer plumbing.
     //

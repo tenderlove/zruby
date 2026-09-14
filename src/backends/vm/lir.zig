@@ -121,13 +121,13 @@ pub const LirInsn = union(enum) {
     islayout: struct { dst: Reg, src: Reg, layout: object.Layout },
     guardlayout: struct { dst: Reg, src: Reg, layout: object.Layout },
     fixaddi: struct { dst: Reg, src: Reg, imm: i16 },
-    defmethod: struct { cref: Reg, name: []const u8, func: *Function },
-    defsmethod: struct { recv: Reg, cref: Reg, name: []const u8, func: *Function },
-    defmodule: struct { cbase: Reg, cref: Reg, name: []const u8, func: *Function },
-    defclass: struct { cbase: Reg, cref: Reg, super: Reg, name: []const u8, func: *Function },
-    defsclass: struct { recv: Reg, cref: Reg, func: *Function },
+    defmethod: struct { cref: Reg, name: []const u8, child: u16 },
+    defsmethod: struct { recv: Reg, cref: Reg, name: []const u8, child: u16 },
+    defmodule: struct { cbase: Reg, cref: Reg, name: []const u8, child: u16 },
+    defclass: struct { cbase: Reg, cref: Reg, super: Reg, name: []const u8, child: u16 },
+    defsclass: struct { recv: Reg, cref: Reg, child: u16 },
 
-    makeblock: struct { dst: Reg, self: Reg, cref: Reg, ep: Reg, func: *Function },
+    makeblock: struct { dst: Reg, self: Reg, cref: Reg, ep: Reg, child: u16 },
     escape_env: struct { dst: Reg, cur: Reg },
     checkblock: BlockOp,
     ldrblockself: BlockOp,
@@ -604,10 +604,19 @@ const LirAssembler = struct {
     arena: std.mem.Allocator,
     stubs: []const Stub,
 
+    children: []const *Function,
+
     save_sets: regalloc.SaveSets,
 
-    pub fn init(layout: Layout, frame: Frame, arena: std.mem.Allocator, stubs: []const Stub, save_sets: regalloc.SaveSets) LirAssembler {
-        return .{ .layout = layout, .frame = frame, .arena = arena, .stubs = stubs, .save_sets = save_sets };
+    fn childIndexOf(self: *const LirAssembler, f: *Function) !u16 {
+        const i = std.mem.indexOfScalar(*Function, self.children, f) orelse
+            return error.ChildNotFound;
+        if (i > std.math.maxInt(u16)) return error.TooManyChildren;
+        return @intCast(i);
+    }
+
+    pub fn init(layout: Layout, frame: Frame, arena: std.mem.Allocator, stubs: []const Stub, save_sets: regalloc.SaveSets, children: []const *Function) LirAssembler {
+        return .{ .layout = layout, .frame = frame, .arena = arena, .stubs = stubs, .save_sets = save_sets, .children = children };
     }
 
     pub fn deinit(self: *LirAssembler, mem: std.mem.Allocator) void {
@@ -852,13 +861,13 @@ const LirAssembler = struct {
             .define_method => |x| try self.append(mem, insn, .{ .defmethod = .{
                 .cref = try site.read(x.cref),
                 .name = x.name,
-                .func = x.func,
+                .child = try self.childIndexOf(x.func),
             } }),
             .definesmethod => |x| try self.append(mem, insn, .{ .defsmethod = .{
                 .recv = try site.read(x.recv),
                 .cref = try site.read(x.cref),
                 .name = x.name,
-                .func = x.func,
+                .child = try self.childIndexOf(x.func),
             } }),
             .define_class => |x| try self.emitDefineClass(mem, &site, insn, x),
             .define_sclass => |x| try self.emitDefineSingletonClass(mem, &site, insn, x),
@@ -868,7 +877,7 @@ const LirAssembler = struct {
                 .self = try site.read(x.self),
                 .cref = try site.read(x.cref),
                 .ep = try site.read(x.ep),
-                .func = x.func,
+                .child = try self.childIndexOf(x.func),
             } }),
             .escape_env => |x| try self.append(mem, insn, .{ .escape_env = .{
                 .dst = site.write(insn),
@@ -1068,7 +1077,7 @@ const LirAssembler = struct {
             .cref = cref,
             .super = super,
             .name = dc.name,
-            .func = dc.func,
+            .child = try out.childIndexOf(dc.func),
         } });
 
         // Not `site.write`: the result arrives in `ret` after the body returns rather
@@ -1095,7 +1104,7 @@ const LirAssembler = struct {
         try out.append(mem, insn, .{ .defsclass = .{
             .recv = recv,
             .cref = cref,
-            .func = ds.func,
+            .child = try out.childIndexOf(ds.func),
         } });
 
         try out.emitResultTail(mem, insn, saved);
@@ -1120,7 +1129,7 @@ const LirAssembler = struct {
             .cbase = cbase,
             .cref = cref,
             .name = dc.name,
-            .func = dc.func,
+            .child = try out.childIndexOf(dc.func),
         } });
 
         try out.emitResultTail(mem, insn, saved);
@@ -1429,7 +1438,7 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, built: Function.Intervals
 
     // Everything the assembler needs is now settled, which is the point it can be
     // built at all.
-    var out = LirAssembler.init(layout, frame, arena, stubs.items, save_sets);
+    var out = LirAssembler.init(layout, frame, arena, stubs.items, save_sets, func.children);
     defer out.deinit(mem);
 
     // Where each block ended, so a protected block's pc range is known once the
@@ -3610,6 +3619,7 @@ test "Site hands out one scratch per distinct spilled operand and runs out loudl
         allocator,
         &.{},
         regalloc.SaveSets.empty,
+        &.{},
     );
     defer out.deinit(allocator);
 
@@ -3701,6 +3711,33 @@ fn branchingScope(mem: std.mem.Allocator) !*Function {
         \\ puts a
         \\ puts b
     );
+}
+
+test "lowering resolves each define_method to its child index" {
+    const allocator = std.testing.allocator;
+
+    // Two methods, so the second must resolve to a nonzero index: a lowering that
+    // always emitted 0 would still pass on `foo` alone. The index is the child's
+    // slot in `func.children`, which `encode` walks in the same order — so what is
+    // stored here is exactly what the ISeq word carries.
+    const cfg = try function_mod.compileScope(allocator,
+        \\ def foo; end
+        \\ def bar; end
+    );
+    defer cfg.deinit();
+
+    const compiled = try compileWithRegs(allocator, cfg, num_regs);
+    defer compiled.deinit(allocator);
+
+    var seen = [_]bool{ false, false };
+    for (compiled.insns) |insn| switch (insn) {
+        .defmethod => |d| {
+            try std.testing.expect(d.child < seen.len);
+            seen[d.child] = true;
+        },
+        else => {},
+    };
+    try std.testing.expect(seen[0] and seen[1]);
 }
 
 test "a protected block gets a catch row, and neighbours sharing a handler share the row" {

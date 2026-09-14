@@ -116,7 +116,9 @@ const RString = @import("string.zig").RString;
 test "a handle reads through its slot, so a relocation is visible to the holder" {
     const gc = try Gc.init(testing.allocator);
     var heap = try Heap.init(testing.allocator, gc);
-    defer heap.deinit(testing.allocator, );
+    defer heap.deinit(
+        testing.allocator,
+    );
 
     const v = try RString.init(heap, "held", Value.absent);
 

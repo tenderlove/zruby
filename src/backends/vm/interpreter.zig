@@ -2213,13 +2213,11 @@ const Pools = struct {
     consts: std.ArrayList(lir.Immediate) = .empty,
     symbols: std.ArrayList(SymbolId) = .empty,
     call_infos: std.ArrayList(CallInfoEntry) = .empty,
-    children: []const *Function,
 
-    fn init(mem: std.mem.Allocator, syms: *SymbolTable, children: []const *Function) Pools {
+    fn init(mem: std.mem.Allocator, syms: *SymbolTable) Pools {
         return .{
             .mem = mem,
             .syms = syms,
-            .children = children
         };
     }
 
@@ -2284,16 +2282,6 @@ const Pools = struct {
         if (self.call_infos.items.len == std.math.maxInt(u16)) return error.TooManyCallInfos;
         try self.call_infos.append(self.mem, .{ .info = info, .kw_names = kw_ids });
         return @intCast(self.call_infos.items.len - 1);
-    }
-
-    fn childIndex(self: *Pools, func: *Function) !u16 {
-        for (self.children, 0..) |child, i| {
-            if (child == func) {
-                if (i >= std.math.maxInt(u16)) return error.TooManyChildren;
-                return @intCast(i);
-            }
-        }
-        return error.ChildNotFound;
     }
 
     /// `lir.Reg` is a `u16`, but only `0..total_regs-1` exist — the eight allocatable
@@ -2408,14 +2396,14 @@ const Pools = struct {
                 .op = .defmethod,
                 .cref = try p.reg(x.cref),
                 .sym = try p.symbolIndex(x.name),
-                .child = try p.childIndex(x.func),
+                .child = x.child,
             }),
             .defsmethod => |x| @bitCast(DefS{
                 .op = .defsmethod,
                 .recv = try p.reg(x.recv),
                 .cref = try p.reg(x.cref),
                 .sym = try p.symbolIndex(x.name),
-                .child = try p.childIndex(x.func),
+                .child = x.child,
             }),
             .defclass => |x| @bitCast(DefClass{
                 .op = .defclass,
@@ -2423,20 +2411,20 @@ const Pools = struct {
                 .cref = try p.reg(x.cref),
                 .super = try p.reg(x.super),
                 .sym = try p.symbolIndex(x.name),
-                .child = try p.childIndex(x.func),
+                .child = x.child,
             }),
             .defsclass => |x| @bitCast(DefSClass{
                 .op = .defsclass,
                 .recv = try p.reg(x.recv),
                 .cref = try p.reg(x.cref),
-                .child = try p.childIndex(x.func),
+                .child = x.child,
             }),
             .defmodule => |x| @bitCast(DefModule{
                 .op = .defmodule,
                 .cbase = try p.reg(x.cbase),
                 .cref = try p.reg(x.cref),
                 .sym = try p.symbolIndex(x.name),
-                .child = try p.childIndex(x.func),
+                .child = x.child,
             }),
             .makeblock => |x| @bitCast(MakeBlock{
                 .op = .makeblock,
@@ -2444,7 +2432,7 @@ const Pools = struct {
                 .self = try p.reg(x.self),
                 .cref = try p.reg(x.cref),
                 .ep = try p.reg(x.ep),
-                .child = try p.childIndex(x.func),
+                .child = x.child,
             }),
             .escape_env => |x| @bitCast(EscapeEnv{
                 .op = .escape_env,
@@ -2617,7 +2605,7 @@ pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, reg
         try origins.record(@intCast(pc), origin);
     }
 
-    var pools = Pools.init(mem, &rt.symbols, func.children);
+    var pools = Pools.init(mem, &rt.symbols);
     defer pools.deinit();
 
     var words: std.ArrayList(u64) = .empty;
@@ -2755,10 +2743,10 @@ const OriginBuilder = struct {
 /// One encoded instruction back as a `LirInsn`, pools resolved.
 ///
 /// This exists so `dump` can hand words to `lir.printFunction` instead of carrying a
-/// second copy of the formatter. `func` supplies `defmethod`'s target: the ISeq
-/// stores a child *index*, and the LIR wants the `*Function`, so the two trees are
-/// walked in step.
-fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
+/// second copy of the formatter. `defmethod`'s child index rides straight through:
+/// the LIR now carries the same index the ISeq stores, so nothing here has to resolve
+/// it back to a `*Function` — the disassembler never touches the frontend tree.
+fn toLir(rt: *Runtime, iseq: *RISeq, word: u64) !lir.LirInsn {
     return switch (try decode(word)) {
         .mov => |x| .{ .mov = .{ .dst = x.dst, .src = x.src } },
         .ldrslot => |x| .{ .ldrslot = .{ .dst = x.dst, .slot = x.slot } },
@@ -2797,56 +2785,38 @@ fn toLir(rt: *Runtime, iseq: *RISeq, func: *Function, word: u64) !lir.LirInsn {
         .defmethod => |x| .{ .defmethod = .{
             .cref = x.cref,
             .name = try symbolAt(rt, iseq, x.sym),
-            .func = if (x.child < func.children.len)
-                func.children[x.child]
-            else
-                return error.ChildIndexOutOfRange,
+            .child = x.child,
         } },
         .defsmethod => |x| .{ .defsmethod = .{
             .recv = x.recv,
             .cref = x.cref,
             .name = try symbolAt(rt, iseq, x.sym),
-            .func = if (x.child < func.children.len)
-                func.children[x.child]
-            else
-                return error.ChildIndexOutOfRange,
+            .child = x.child,
         } },
         .defclass => |x| .{ .defclass = .{
             .cbase = x.cbase,
             .cref = x.cref,
             .super = x.super,
             .name = try symbolAt(rt, iseq, x.sym),
-            .func = if (x.child < func.children.len)
-                func.children[x.child]
-            else
-                return error.ChildIndexOutOfRange,
+            .child = x.child,
         } },
         .defsclass => |x| .{ .defsclass = .{
             .recv = x.recv,
             .cref = x.cref,
-            .func = if (x.child < func.children.len)
-                func.children[x.child]
-            else
-                return error.ChildIndexOutOfRange,
+            .child = x.child,
         } },
         .defmodule => |x| .{ .defmodule = .{
             .cbase = x.cbase,
             .cref = x.cref,
             .name = try symbolAt(rt, iseq, x.sym),
-            .func = if (x.child < func.children.len)
-                func.children[x.child]
-            else
-                return error.ChildIndexOutOfRange,
+            .child = x.child,
         } },
         .makeblock => |x| .{ .makeblock = .{
             .dst = x.dst,
             .self = x.self,
             .cref = x.cref,
             .ep = x.ep,
-            .func = if (x.child < func.children.len)
-                func.children[x.child]
-            else
-                return error.ChildIndexOutOfRange,
+            .child = x.child,
         } },
         .escape_env => |x| .{ .escape_env = .{ .dst = x.dst, .cur = x.cur } },
         .checkblock => |x| .{ .checkblock = .{ .dst = x.dst, .src = x.src } },
@@ -2968,7 +2938,7 @@ pub fn dump(mem: std.mem.Allocator, environ: std.process.Environ, func: *Functio
 
     // No handle here: `dumpISeq` takes the sequence by value and roots it itself, and
     // nothing allocates between `encode` returning and that happening.
-    try dumpISeq(mem, rt, try encode(mem, rt, func), func, false, w);
+    try dumpISeq(mem, rt, try encode(mem, rt, func), false, w);
 }
 
 /// `dump` plus each instruction's source position, read back out of the encoded
@@ -2981,14 +2951,13 @@ pub fn dumpOrigins(mem: std.mem.Allocator, environ: std.process.Environ, func: *
     defer rt.deinit();
     gc.register(rt);
     try rt.bootstrap(environ);
-    try dumpISeq(mem, rt, try encode(mem, rt, func), func, true, w);
+    try dumpISeq(mem, rt, try encode(mem, rt, func), true, w);
 }
 
 fn dumpISeq(
     mem: std.mem.Allocator,
     rt: *Runtime,
     iseq_val: Value,
-    func: *Function,
     origins: bool,
     w: *std.Io.Writer,
 ) !void {
@@ -3007,18 +2976,19 @@ fn dumpISeq(
     // Nothing may allocate from the heap between here and `printFunction`: `toLir`
     // leaves borrowed literal bytes in `insns` (see `literalAt`), and a relocation would
     // leave every one of them pointing into a vacated cell.
-    for (held.ptr().insns(), insns) |word, *slot| slot.* = try toLir(rt, held.ptr(), func, word);
+    for (held.ptr().insns(), insns) |word, *slot| slot.* = try toLir(rt, held.ptr(), word);
 
     const positions: ?[]const ?lir.Position = if (origins) try readPositions(mem, rt, held.ptr()) else null;
     defer if (positions) |p| mem.free(p);
 
     try lir.printFunctionWith(mem, rt.symbols.nameOf(held.ptr().name), insns, positions, w);
 
-    // In step: `encode` builds `children` by walking `func.children` in order, so
-    // index *i* is the same function in both trees. `defmethod`'s operand is that
-    // same index, which is what lets `toLir` resolve it above.
-    for (func.children, 0..) |child_func, i| {
-        try dumpISeq(mem, rt, held.ptr().childSlice()[i], child_func, origins, w);
+    // Each child ISeq in turn, in the order `encode` built them — the same order a
+    // `defmethod`'s child index counts in. `held` is re-read every iteration because a
+    // child's recursion may allocate and move the buffer `childSlice` borrows from.
+    var i: usize = 0;
+    while (i < held.ptr().childSlice().len) : (i += 1) {
+        try dumpISeq(mem, rt, held.ptr().childSlice()[i], origins, w);
     }
 }
 
@@ -3256,7 +3226,7 @@ test "every opcode round-trips its own fields" {
 
     var syms: SymbolTable = .{};
     defer syms.deinit(mem);
-    var pools = Pools.init(mem, &syms, &.{});
+    var pools = Pools.init(mem, &syms);
     defer pools.deinit();
 
     for (cases) |c| {
@@ -3279,7 +3249,7 @@ test "the widest layout occupies the bits it claims to" {
 
     var syms: SymbolTable = .{};
     defer syms.deinit(mem);
-    var pools = Pools.init(mem, &syms, &.{});
+    var pools = Pools.init(mem, &syms);
     defer pools.deinit();
 
     // Against a literal word, which is the only thing that pins the *layout*. Every
@@ -3305,52 +3275,36 @@ test "the widest layout occupies the bits it claims to" {
 test "defmethod encodes a child index and a pooled name" {
     const mem = testing.allocator;
 
-    const cfg = try function_mod.compileScope(mem,
-        \\ def foo; end
-        \\ def bar; end
-    );
-    defer cfg.deinit();
-
     var syms: SymbolTable = .{};
     defer syms.deinit(mem);
-    var pools = Pools.init(mem, &syms, cfg.children);
+    var pools = Pools.init(mem, &syms);
     defer pools.deinit();
 
-    // The second child, so a hardcoded 0 fails.
+    // A nonzero index (`lir` resolves the child before this point), so a layout that
+    // dropped the child bits would decode 0 and fail.
     const word = try pools.encodeInsn(.{
-        .defmethod = .{ .cref = 5, .name = "bar", .func = cfg.children[1] },
+        .defmethod = .{ .cref = 5, .name = "bar", .child = 1 },
     });
     const def = (try decode(word)).defmethod;
     try testing.expectEqual(1, def.child);
     try testing.expectEqualStrings("bar", syms.nameOf(pools.symbols.items[def.sym]));
-    // The two operands sharing the word with `sym` and `child`: a layout that
-    // overlapped them would still read the child index back correctly.
+    // The operand sharing the word with `sym` and `child`: a layout that overlapped
+    // them would still read the child index back correctly.
     try testing.expectEqual(5, def.cref);
-
-    // A function that is not a child of this one cannot be named by an index into a
-    // list it is absent from, and silently encoding 0 would call the wrong method.
-    try testing.expectError(error.ChildNotFound, pools.encodeInsn(.{
-        .defmethod = .{ .cref = 0, .name = "nope", .func = cfg },
-    }));
 }
 
 test "defclass encodes a child index and a pooled name" {
     const mem = testing.allocator;
 
-    const cfg = try function_mod.compileScope(mem,
-        \\ def foo; end
-        \\ class Bar; end
-    );
-    defer cfg.deinit();
-
     var syms: SymbolTable = .{};
     defer syms.deinit(mem);
-    var pools = Pools.init(mem, &syms, cfg.children);
+    var pools = Pools.init(mem, &syms);
     defer pools.deinit();
 
-    // The second child, so a hardcoded 0 fails.
+    // A nonzero index (`lir` resolves the child before this point), so a layout that
+    // dropped the child bits would decode 0 and fail.
     const word = try pools.encodeInsn(.{
-        .defclass = .{ .cbase = 3, .cref = 5, .super = 7, .name = "Bar", .func = cfg.children[1] },
+        .defclass = .{ .cbase = 3, .cref = 5, .super = 7, .name = "Bar", .child = 1 },
     });
     const dc = (try decode(word)).defclass;
     try testing.expectEqual(1, dc.child);
@@ -3364,20 +3318,15 @@ test "defclass encodes a child index and a pooled name" {
 test "defmodule encodes a child index and a pooled name" {
     const mem = testing.allocator;
 
-    const cfg = try function_mod.compileScope(mem,
-        \\ def foo; end
-        \\ module Bar; end
-    );
-    defer cfg.deinit();
-
     var syms: SymbolTable = .{};
     defer syms.deinit(mem);
-    var pools = Pools.init(mem, &syms, cfg.children);
+    var pools = Pools.init(mem, &syms);
     defer pools.deinit();
 
-    // The second child, so a hardcoded 0 fails.
+    // A nonzero index (`lir` resolves the child before this point), so a layout that
+    // dropped the child bits would decode 0 and fail.
     const word = try pools.encodeInsn(.{
-        .defmodule = .{ .cbase = 3, .cref = 5, .name = "Bar", .func = cfg.children[1] },
+        .defmodule = .{ .cbase = 3, .cref = 5, .name = "Bar", .child = 1 },
     });
     const dm = (try decode(word)).defmodule;
     try testing.expectEqual(1, dm.child);
@@ -3391,20 +3340,15 @@ test "defmodule encodes a child index and a pooled name" {
 test "makeblock encodes a child index, three registers, and an arity" {
     const mem = testing.allocator;
 
-    const cfg = try function_mod.compileScope(mem,
-        \\ def foo; end
-        \\ def bar; end
-    );
-    defer cfg.deinit();
-
     var syms: SymbolTable = .{};
     defer syms.deinit(mem);
-    var pools = Pools.init(mem, &syms, cfg.children);
+    var pools = Pools.init(mem, &syms);
     defer pools.deinit();
 
-    // The second child, so a hardcoded 0 fails.
+    // A nonzero index (`lir` resolves the child before this point), so a layout that
+    // dropped the child bits would decode 0 and fail.
     const word = try pools.encodeInsn(.{
-        .makeblock = .{ .dst = 2, .self = 3, .cref = 4, .ep = 5, .func = cfg.children[1] },
+        .makeblock = .{ .dst = 2, .self = 3, .cref = 4, .ep = 5, .child = 1 },
     });
     const mb = (try decode(word)).makeblock;
     try testing.expectEqual(1, mb.child);
@@ -3419,7 +3363,7 @@ test "call round-trips its has_block bit" {
 
     var syms: SymbolTable = .{};
     defer syms.deinit(mem);
-    var pools = Pools.init(mem, &syms, &.{});
+    var pools = Pools.init(mem, &syms);
     defer pools.deinit();
 
     const with = (try decode(try pools.encodeInsn(.{
@@ -3441,7 +3385,7 @@ test "call round-trips its is_super bit, and the flag keys the call-info pool" {
 
     var syms: SymbolTable = .{};
     defer syms.deinit(mem);
-    var pools = Pools.init(mem, &syms, &.{});
+    var pools = Pools.init(mem, &syms);
     defer pools.deinit();
 
     const sup = (try decode(try pools.encodeInsn(.{
@@ -3529,7 +3473,7 @@ test "the encoder rejects what it cannot narrow" {
 
     var syms: SymbolTable = .{};
     defer syms.deinit(mem);
-    var pools = Pools.init(mem, &syms, &.{});
+    var pools = Pools.init(mem, &syms);
     defer pools.deinit();
 
     for (cases) |c| try testing.expectError(c.want, pools.encodeInsn(c.insn));
@@ -4960,8 +4904,7 @@ test "a super call site with no method above it raises NoMethodError" {
 
     // Named for `foo`, the running entry's name — not `placeholder`, the site's.
     const ex = try vm.expectISeqRaises(vm.eNoMethodError(), iseq.toValue());
-    try testing.expectEqualStrings("super: no superclass method 'foo' for an instance of A",
-        ex.getMessageSlice().?);
+    try testing.expectEqualStrings("super: no superclass method 'foo' for an instance of A", ex.getMessageSlice().?);
 }
 
 test "a super call site in a class body raises NoMethodError" {
@@ -4978,9 +4921,7 @@ test "a super call site in a class body raises NoMethodError" {
     try testing.expectEqual(1, flipToSuper(iseq, try vm.intern("placeholder")));
 
     const ex = try vm.expectISeqRaises(vm.eNoMethodError(), iseq.toValue());
-    try testing.expectEqualStrings(
-        "super called outside of method",
-        ex.getMessageSlice().?);
+    try testing.expectEqualStrings("super called outside of method", ex.getMessageSlice().?);
 }
 
 test "super compiles and resumes in the superclass" {
@@ -5346,9 +5287,7 @@ test "super raises when there is no method above it and no method at all" {
         \\ end
         \\ A.new.foo
     );
-    try testing.expectEqualStrings(
-        "super: no superclass method 'foo' for an instance of A",
-        ex.getMessageSlice().?);
+    try testing.expectEqualStrings("super: no superclass method 'foo' for an instance of A", ex.getMessageSlice().?);
 
     // A class body's frame entry carries `RMethod.no_name`, so the compiler needs no
     // check of its own here.
@@ -5357,9 +5296,7 @@ test "super raises when there is no method above it and no method at all" {
         \\   super
         \\ end
     );
-    try testing.expectEqualStrings(
-        "super called outside of method",
-        ex2.getMessageSlice().?);
+    try testing.expectEqualStrings("super called outside of method", ex2.getMessageSlice().?);
 }
 
 test "super rejects the two forms the IR cannot express" {
