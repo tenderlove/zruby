@@ -60,6 +60,7 @@ pub const Heap = struct {
         // `VM.forEachRoot` walks these handles itself. Identity-checked on the way
         // out, so a heap going away cannot unroot one that registered after it.
         self.gc.unregisterHeap(self);
+        self.gc.deinit(mem);
         mem.destroy(self);
     }
 

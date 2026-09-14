@@ -103,7 +103,6 @@ pub const Runtime = struct {
     pub const Constant = struct { name: SymbolId, value: Value };
 
     mem: std.mem.Allocator,
-    gc: *Gc,
     heap: *Heap,
     booting: bool = true,
     symbols: SymbolTable = .{},
@@ -208,13 +207,10 @@ pub const Runtime = struct {
 
     vm: ?*VM = null,
 
-    pub fn init(mem: std.mem.Allocator, gc: *Gc) !*Runtime {
+    pub fn init(mem: std.mem.Allocator, thegc: *Gc) !*Runtime {
         const rt = try mem.create(Runtime);
         errdefer mem.destroy(rt);
-        rt.* = .{ .mem = mem, .gc = gc, .heap = undefined, .shapes = undefined };
-        rt.shapes = try ShapeTree.init();
-        // `heap` holds `&rt.gc`, which is stable because `rt` is heap-allocated.
-        rt.heap = try Heap.init(mem, rt.gc);
+        rt.* = .{ .mem = mem, .heap = try Heap.init(mem, thegc), .shapes = try ShapeTree.init() };
         object.seedHashSalt();
         return rt;
     }
@@ -1563,11 +1559,15 @@ pub const Runtime = struct {
         }
     }
 
+    pub fn gc(self: *Runtime) *Gc {
+        return self.heap.gc;
+    }
+
     pub fn gcForFd(self: *Runtime) void {
         if (build_options.gc_backend == .zig) {
-            if (self.gc.root_walk != null) {
-                const stats = self.gc.collectRegistered(self.heap);
-                self.gc.afterCollect(stats.live);
+            if (self.gc().root_walk != null) {
+                const stats = self.gc().collectRegistered(self.heap);
+                self.gc().afterCollect(stats.live);
             }
         } else {
             // MMTk finalization resurrects, so a single cycle may not have run the
@@ -1580,7 +1580,7 @@ pub const Runtime = struct {
     /// `VM.init`'s `errdefer` can unwind a failed bootstrap without also tearing down
     /// the heap and collector.
     fn deinitRoots(self: *Runtime) void {
-        self.gc.unregister();
+        self.gc().unregister();
         if (self.environ_initialized) self.environ_map.deinit();
         self.symbols.deinit(self.mem);
         self.shapes.deinit(self.mem);
@@ -1592,7 +1592,6 @@ pub const Runtime = struct {
         // (main_ec) and by their fibers.
         self.scheduler.deinit(self.mem);
         self.heap.deinit(self.mem);
-        self.gc.deinit(self.mem);
         self.mem.destroy(self);
     }
 };

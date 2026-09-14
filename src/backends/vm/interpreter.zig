@@ -180,7 +180,8 @@ pub const VM = struct {
         // Construct the collector here and hand it to the runtime, which owns it from
         // then on. The seam a parameterized collector would use: a caller wanting a
         // stress-tuned `Gc` builds it and passes it through instead.
-        const rt = try Runtime.init(mem, try Gc.init(mem));
+        const gc = try Gc.init(mem);
+        const rt = try Runtime.init(mem, gc);
         // Unwinds a failed bootstrap: withdraws the registration below and frees the
         // heap, collector and tables.
         errdefer rt.deinit();
@@ -195,7 +196,7 @@ pub const VM = struct {
         // The main thread joins the scheduler (and thus the root set) before any
         // allocation can collect. Its `Thread` object is wired in during bootstrap.
         try rt.scheduler.setMain(mem, vm, &vm.main_ec);
-        rt.gc.register(vm);
+        gc.register(vm);
         try rt.bootstrap(environ);
 
         // Lets `dispatch` re-enter this VM, so native code can call `.iseq` methods.
@@ -2955,11 +2956,12 @@ fn callInfoAt(iseq: *RISeq, i: u16) !CallInfo {
 /// compile` has no VM, so one is stood up here and torn down on the way out; that keeps
 /// the cost inside the one caller that pays it rather than in `main`.
 pub fn dump(mem: std.mem.Allocator, environ: std.process.Environ, func: *Function, w: *std.Io.Writer) !void {
-    const rt = try Runtime.init(mem, try Gc.init(mem));
+    const gc = try Gc.init(mem);
+    const rt = try Runtime.init(mem, gc);
     defer rt.deinit();
     // Registered as the root source before bootstrap allocates anything, exactly as
     // `VM.init` does it.
-    rt.gc.register(rt);
+    gc.register(rt);
     try rt.bootstrap(environ);
 
     // No handle here: `dumpISeq` takes the sequence by value and roots it itself, and
@@ -2971,9 +2973,10 @@ pub fn dump(mem: std.mem.Allocator, environ: std.process.Environ, func: *Functio
 /// sequence rather than out of the compile — so what it prints is exactly what a
 /// backtrace would have to work with.
 pub fn dumpOrigins(mem: std.mem.Allocator, environ: std.process.Environ, func: *Function, w: *std.Io.Writer) !void {
-    const rt = try Runtime.init(mem, try Gc.init(mem));
+    const gc = try Gc.init(mem);
+    const rt = try Runtime.init(mem, gc);
     defer rt.deinit();
-    rt.gc.register(rt);
+    gc.register(rt);
     try rt.bootstrap(environ);
     try dumpISeq(mem, rt, try encode(mem, rt, func), func, true, w);
 }

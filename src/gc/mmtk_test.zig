@@ -39,8 +39,7 @@ fn rootWalk(visit_ctx: *anyopaque, visit: gc_roots.CVisit) void {
 const testing = std.testing;
 
 test "MMTk collects at allocation, reclaiming garbage without a forced GC" {
-    var gc = try Gc.init(std.testing.allocator);
-    defer gc.deinit(testing.allocator);
+    const gc = try Gc.init(std.testing.allocator);
     var heap = try Heap.init(testing.allocator, gc);
     defer heap.deinit(testing.allocator);
 
@@ -80,8 +79,7 @@ test "MMTk collects at allocation, reclaiming garbage without a forced GC" {
 }
 
 test "an old object's reference to a young object survives a nursery collection" {
-    var gc = try Gc.init(std.testing.allocator);
-    defer gc.deinit(testing.allocator);
+    const gc = try Gc.init(std.testing.allocator);
     var heap = try Heap.init(testing.allocator, gc);
     defer heap.deinit(testing.allocator); // withdraws the `registerHeap` below
 
@@ -145,8 +143,7 @@ test "a handle keeps an otherwise-unreachable object alive across alloc-time GCs
     const filler = "xxxxxxxxxxxxxxxxxxxx";
     comptime std.debug.assert(kept.len == filler.len);
 
-    var gc = try Gc.init(std.testing.allocator);
-    defer gc.deinit(testing.allocator);
+    const gc = try Gc.init(std.testing.allocator);
     var heap = try Heap.init(testing.allocator, gc);
     defer heap.deinit(testing.allocator); // withdraws the `registerHeap` below
 
@@ -192,8 +189,7 @@ test "a handle keeps an otherwise-unreachable object alive across alloc-time GCs
 }
 
 test "an identity hash observed before a GenCopy promotion survives it" {
-    var gc = try Gc.init(std.testing.allocator);
-    defer gc.deinit(testing.allocator);
+    const gc = try Gc.init(std.testing.allocator);
     var heap = try Heap.init(testing.allocator, gc);
     defer heap.deinit(testing.allocator);
 
@@ -227,8 +223,7 @@ test "an identity hash observed before a GenCopy promotion survives it" {
 }
 
 test "MMTk honours a pin: the object keeps its address while its neighbours move" {
-    var gc = try Gc.init(std.testing.allocator);
-    defer gc.deinit(testing.allocator);
+    const gc = try Gc.init(std.testing.allocator);
     var heap = try Heap.init(testing.allocator, gc);
     defer heap.deinit(testing.allocator);
     gc.registerHeap(heap);
@@ -285,8 +280,7 @@ fn countingFree(_: *anyopaque) callconv(.c) void {
 const counting_type: data.DataType = .{ .name = "Counting", .free = countingFree };
 
 test "MMTk runs a data object's free once it dies, and never for a live one" {
-    var gc = try Gc.init(std.testing.allocator);
-    defer gc.deinit(testing.allocator);
+    const gc = try Gc.init(std.testing.allocator);
     var heap = try Heap.init(testing.allocator, gc);
     defer heap.deinit(testing.allocator);
     gc.registerHeap(heap);
