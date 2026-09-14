@@ -180,7 +180,7 @@ pub const VM = struct {
         // Construct the collector here and hand it to the runtime, which owns it from
         // then on. The seam a parameterized collector would use: a caller wanting a
         // stress-tuned `Gc` builds it and passes it through instead.
-        const rt = try Runtime.init(mem, Gc.init(mem));
+        const rt = try Runtime.init(mem, try Gc.init(mem));
         // Unwinds a failed bootstrap: withdraws the registration below and frees the
         // heap, collector and tables.
         errdefer rt.deinit();
@@ -2955,7 +2955,7 @@ fn callInfoAt(iseq: *RISeq, i: u16) !CallInfo {
 /// compile` has no VM, so one is stood up here and torn down on the way out; that keeps
 /// the cost inside the one caller that pays it rather than in `main`.
 pub fn dump(mem: std.mem.Allocator, environ: std.process.Environ, func: *Function, w: *std.Io.Writer) !void {
-    const rt = try Runtime.init(mem, Gc.init(mem));
+    const rt = try Runtime.init(mem, try Gc.init(mem));
     defer rt.deinit();
     // Registered as the root source before bootstrap allocates anything, exactly as
     // `VM.init` does it.
@@ -2971,7 +2971,7 @@ pub fn dump(mem: std.mem.Allocator, environ: std.process.Environ, func: *Functio
 /// sequence rather than out of the compile — so what it prints is exactly what a
 /// backtrace would have to work with.
 pub fn dumpOrigins(mem: std.mem.Allocator, environ: std.process.Environ, func: *Function, w: *std.Io.Writer) !void {
-    const rt = try Runtime.init(mem, Gc.init(mem));
+    const rt = try Runtime.init(mem, try Gc.init(mem));
     defer rt.deinit();
     rt.gc.register(rt);
     try rt.bootstrap(environ);

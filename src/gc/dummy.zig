@@ -203,8 +203,10 @@ pub const Gc = struct {
         live: usize,
     };
 
-    pub fn init(backing: std.mem.Allocator) Gc {
-        return .{ .backing = backing };
+    pub fn init(mem: std.mem.Allocator) !*Gc {
+        const gc = try mem.create(Gc);
+        gc.* = .{ .backing = mem };
+        return gc;
     }
 
     /// Register the mutator's root source for the VM's whole life — mutator and
@@ -388,7 +390,7 @@ pub const Gc = struct {
         self.next_gc_cells = @max(self.min_gc_cells, live * heap_growth);
     }
 
-    pub fn deinit(self: *Gc) void {
+    pub fn deinit(self: *Gc, mem: std.mem.Allocator) void {
         // The Gc owns every object cell, so shutdown finalizes and frees them all
         // here — no collection required to avoid leaks at teardown.
         for (self.cells.items) |words| {
@@ -405,6 +407,7 @@ pub const Gc = struct {
         self.forwards.deinit(self.backing);
         self.old_blocks.deinit(self.backing);
         self.sanctioned.deinit(self.backing);
+        mem.destroy(self);
     }
 
     fn mark(self: *Gc, backing: std.mem.Allocator, slot: *Value) void {
@@ -690,8 +693,8 @@ const testing = std.testing;
 /// mechanics, and are the oracle the hostile modes have to agree with. The
 /// hostile paths get their own tests at the bottom of this file, plus the rest of
 /// the suite run under `-Dgc-stress -Dgc-compact`.
-fn plainGc() Gc {
-    var gc = Gc.init(testing.allocator);
+fn plainGc() !*Gc {
+    var gc = try Gc.init(testing.allocator);
     gc.gc_stress = false;
     gc.gc_compact = false;
     gc.gc_verify_barriers = false;
@@ -711,9 +714,9 @@ const Roots = struct {
 };
 
 test "sweep reclaims objects no root points at, keeps the rooted ones" {
-    var gc = plainGc();
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
+    var gc = try plainGc();
+    defer gc.deinit(testing.allocator);
+    var heap = Heap.init(gc);
     defer heap.deinit();
 
     // Classless cells throughout these tests (`Value.absent`, CRuby's `klass == 0`):
@@ -736,9 +739,9 @@ test "sweep reclaims objects no root points at, keeps the rooted ones" {
 }
 
 test "tracing keeps objects reachable only transitively through an array" {
-    var gc = plainGc();
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
+    var gc = try plainGc();
+    defer gc.deinit(testing.allocator);
+    var heap = Heap.init(gc);
     defer heap.deinit();
 
     const arr_v = try RArray.init(&heap, 2, Value.absent);
@@ -761,9 +764,9 @@ test "tracing keeps objects reachable only transitively through an array" {
 }
 
 test "a reference cycle does not wedge the mark phase" {
-    var gc = plainGc();
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
+    var gc = try plainGc();
+    defer gc.deinit(testing.allocator);
+    var heap = Heap.init(gc);
     defer heap.deinit();
 
     // a <-> b, both reachable from a root; plus one piece of garbage. Each
@@ -783,9 +786,9 @@ test "a reference cycle does not wedge the mark phase" {
 }
 
 test "collecting with no live roots reclaims everything" {
-    var gc = plainGc();
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
+    var gc = try plainGc();
+    defer gc.deinit(testing.allocator);
+    var heap = Heap.init(gc);
     defer heap.deinit();
 
     _ = try RString.init(&heap, "x", Value.absent);
@@ -800,9 +803,9 @@ test "collecting with no live roots reclaims everything" {
 }
 
 test "a requested collection is armed, then retired by afterCollect" {
-    var gc = plainGc();
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
+    var gc = try plainGc();
+    defer gc.deinit(testing.allocator);
+    var heap = Heap.init(gc);
     defer heap.deinit();
 
     const keep = try RString.init(&heap, "survivor", Value.absent);
@@ -845,9 +848,9 @@ test "a requested collection is armed, then retired by afterCollect" {
 }
 
 test "a class with no name in the table lives and dies with its instances" {
-    var gc = plainGc();
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
+    var gc = try plainGc();
+    defer gc.deinit(testing.allocator);
+    var heap = Heap.init(gc);
     defer heap.deinit();
 
     // What `Class.new` produces: a class the runtime has no name for and does not
@@ -876,9 +879,9 @@ test "a class with no name in the table lives and dies with its instances" {
 }
 
 test "a class traces its constant table, so a constant-only value survives" {
-    var gc = plainGc();
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
+    var gc = try plainGc();
+    defer gc.deinit(testing.allocator);
+    var heap = Heap.init(gc);
     defer heap.deinit();
 
     // A value reachable *only* as one of a class's constants: in no register, on no
@@ -902,9 +905,9 @@ test "a class traces its constant table, so a constant-only value survives" {
 }
 
 test "an ISeq's operand pools are traced, so a heap constant in one is not garbage" {
-    var gc = plainGc();
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
+    var gc = try plainGc();
+    defer gc.deinit(testing.allocator);
+    var heap = Heap.init(gc);
     defer heap.deinit();
 
     // The bug this exists to prevent. Until an ISeq was a cell, `consts` was a plain
@@ -961,9 +964,9 @@ test "an ISeq's operand pools are traced, so a heap constant in one is not garba
 }
 
 test "a child ISeq is reachable only through its parent, and dies with it" {
-    var gc = plainGc();
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
+    var gc = try plainGc();
+    defer gc.deinit(testing.allocator);
+    var heap = Heap.init(gc);
     defer heap.deinit();
 
     // The shape `def` produces: a nested method body the outer sequence names by index
@@ -995,9 +998,9 @@ test "a child ISeq is reachable only through its parent, and dies with it" {
 }
 
 test "a second collection with the same roots frees nothing more" {
-    var gc = plainGc();
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
+    var gc = try plainGc();
+    defer gc.deinit(testing.allocator);
+    var heap = Heap.init(gc);
     defer heap.deinit();
 
     const keep = try RString.init(&heap, "survivor", Value.absent);
@@ -1020,8 +1023,8 @@ test "a second collection with the same roots frees nothing more" {
 /// service a collection and the addresses recorded before `collect` would already
 /// be one relocation out of date. The interaction of the two modes is covered by
 /// running the rest of the suite under `-Dgc-stress -Dgc-compact`.
-fn compactingGc() Gc {
-    var gc = Gc.init(testing.allocator);
+fn compactingGc() !*Gc {
+    var gc = try Gc.init(testing.allocator);
     gc.gc_stress = false;
     gc.gc_compact = true;
     gc.gc_verify_barriers = false;
@@ -1029,9 +1032,9 @@ fn compactingGc() Gc {
 }
 
 test "compaction relocates every survivor and rewrites every slot naming one" {
-    var gc = compactingGc();
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
+    var gc = try compactingGc();
+    defer gc.deinit(testing.allocator);
+    var heap = Heap.init(gc);
     defer heap.deinit();
 
     // Three cells and two interior edges: root -> array -> buffer -> string. The
@@ -1074,9 +1077,9 @@ test "compaction relocates every survivor and rewrites every slot naming one" {
 }
 
 test "a Value held across a compacting collection goes stale, and isLive says so" {
-    var gc = compactingGc();
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
+    var gc = try compactingGc();
+    defer gc.deinit(testing.allocator);
+    var heap = Heap.init(gc);
     defer heap.deinit();
 
     const before = try RString.init(&heap, "survivor", Value.absent);
@@ -1096,9 +1099,9 @@ test "a Value held across a compacting collection goes stale, and isLive says so
 }
 
 test "an identity hash observed before a relocation survives it" {
-    var gc = compactingGc();
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
+    var gc = try compactingGc();
+    defer gc.deinit(testing.allocator);
+    var heap = Heap.init(gc);
     defer heap.deinit();
 
     const v = try RString.init(&heap, "hashed", Value.absent);
@@ -1127,9 +1130,9 @@ test "an identity hash observed before a relocation survives it" {
 }
 
 test "an object whose hash was never observed does not grow when it moves" {
-    var gc = compactingGc();
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
+    var gc = try compactingGc();
+    defer gc.deinit(testing.allocator);
+    var heap = Heap.init(gc);
     defer heap.deinit();
 
     // The reason to derive the hash from the address rather than assign it from a
@@ -1152,9 +1155,9 @@ test "an object whose hash was never observed does not grow when it moves" {
 }
 
 test "an object key stays findable in a hash across a compacting collection" {
-    var gc = compactingGc();
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
+    var gc = try compactingGc();
+    defer gc.deinit(testing.allocator);
+    var heap = Heap.init(gc);
     defer heap.deinit();
 
     const hash_v = try IdentityHash.init(&heap, 0, Value.qnil);
@@ -1177,8 +1180,8 @@ test "an object key stays findable in a hash across a compacting collection" {
 /// test cannot catch a panic, so the only way to assert that the verifier fires is to
 /// have it count. Production keeps `strict` on — a bypassed store is a bug, and the
 /// point of the check is to stop at the collection that noticed it.
-fn verifyingGc() Gc {
-    var gc = Gc.init(testing.allocator);
+fn verifyingGc() !*Gc {
+    var gc = try Gc.init(testing.allocator);
     gc.gc_stress = false;
     gc.gc_compact = false;
     gc.gc_verify_barriers = true;
@@ -1187,9 +1190,9 @@ fn verifyingGc() Gc {
 }
 
 test "a raw store that bypasses the write barrier is caught at the next collection" {
-    var gc = verifyingGc();
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
+    var gc = try verifyingGc();
+    defer gc.deinit(testing.allocator);
+    var heap = Heap.init(gc);
     defer heap.deinit();
 
     // `RArray.push` stores through `Heap.writeRef`; `RArray.slice()` hands out the
@@ -1217,9 +1220,9 @@ test "a raw store that bypasses the write barrier is caught at the next collecti
 }
 
 test "a stable edge validates without the barrier firing again" {
-    var gc = verifyingGc();
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
+    var gc = try verifyingGc();
+    defer gc.deinit(testing.allocator);
+    var heap = Heap.init(gc);
     defer heap.deinit();
 
     const arr_v = try RArray.init(&heap, 2, Value.absent);
@@ -1246,9 +1249,9 @@ test "a stable edge validates without the barrier firing again" {
 }
 
 test "a module reachable only through an iclass survives compaction, splice and all" {
-    var gc = compactingGc();
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
+    var gc = try compactingGc();
+    defer gc.deinit(testing.allocator);
+    var heap = Heap.init(gc);
     defer heap.deinit();
 
     // What `class C < B; include M; end` builds: `C -> iclass(M) -> B`. Nothing names
@@ -1288,9 +1291,9 @@ test "a module reachable only through an iclass survives compaction, splice and 
 }
 
 test "a pinned object keeps its address through a collection that moves everything else" {
-    var gc = compactingGc();
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
+    var gc = try compactingGc();
+    defer gc.deinit(testing.allocator);
+    var heap = Heap.init(gc);
     defer heap.deinit();
 
     // Two survivors reachable the same way, differing only in the pin. The
@@ -1327,9 +1330,9 @@ test "a pinned object keeps its address through a collection that moves everythi
 }
 
 test "pinning is a bit, not a count, and is not rooting" {
-    var gc = compactingGc();
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
+    var gc = try compactingGc();
+    defer gc.deinit(testing.allocator);
+    var heap = Heap.init(gc);
     defer heap.deinit();
 
     const v = try RString.init(&heap, "pinned", Value.absent);
@@ -1358,9 +1361,9 @@ test "reclaiming a pinned cell retires its pin, so a recycled address is not pin
     // cell, an entry keyed on the address does not. `backing` hands the same block
     // straight back for a same-sized allocation, so a leaked entry would pin an
     // unrelated new object — silently, and only under compaction.
-    var gc = compactingGc();
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
+    var gc = try compactingGc();
+    defer gc.deinit(testing.allocator);
+    var heap = Heap.init(gc);
     defer heap.deinit();
 
     const doomed = try RString.init(&heap, "doomed", Value.absent);
@@ -1390,9 +1393,9 @@ test "reclaiming a pinned cell retires its pin, so a recycled address is not pin
 }
 
 test "an identity hash observed on a pinned object stays derived from its address" {
-    var gc = compactingGc();
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
+    var gc = try compactingGc();
+    defer gc.deinit(testing.allocator);
+    var heap = Heap.init(gc);
     defer heap.deinit();
 
     const v = try RString.init(&heap, "hashed and pinned", Value.absent);

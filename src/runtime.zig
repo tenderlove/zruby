@@ -103,7 +103,7 @@ pub const Runtime = struct {
     pub const Constant = struct { name: SymbolId, value: Value };
 
     mem: std.mem.Allocator,
-    gc: Gc,
+    gc: *Gc,
     heap: Heap,
     booting: bool = true,
     symbols: SymbolTable = .{},
@@ -208,13 +208,13 @@ pub const Runtime = struct {
 
     vm: ?*VM = null,
 
-    pub fn init(mem: std.mem.Allocator, gc: Gc) !*Runtime {
+    pub fn init(mem: std.mem.Allocator, gc: *Gc) !*Runtime {
         const rt = try mem.create(Runtime);
         errdefer mem.destroy(rt);
         rt.* = .{ .mem = mem, .gc = gc, .heap = undefined, .shapes = undefined };
         rt.shapes = try ShapeTree.init();
         // `heap` holds `&rt.gc`, which is stable because `rt` is heap-allocated.
-        rt.heap = Heap.init(&rt.gc);
+        rt.heap = Heap.init(rt.gc);
         object.seedHashSalt();
         return rt;
     }
@@ -1592,7 +1592,7 @@ pub const Runtime = struct {
         // (main_ec) and by their fibers.
         self.scheduler.deinit(self.mem);
         self.heap.deinit();
-        self.gc.deinit();
+        self.gc.deinit(self.mem);
         self.mem.destroy(self);
     }
 };

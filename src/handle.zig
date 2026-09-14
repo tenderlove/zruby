@@ -114,9 +114,9 @@ const Gc = @import("gc.zig").Gc;
 const RString = @import("string.zig").RString;
 
 test "a handle reads through its slot, so a relocation is visible to the holder" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
+    var gc = try Gc.init(testing.allocator);
+    defer gc.deinit(testing.allocator);
+    var heap = Heap.init(gc);
     defer heap.deinit();
 
     const v = try RString.init(&heap, "held", Value.absent);
@@ -137,9 +137,9 @@ test "a handle reads through its slot, so a relocation is visible to the holder"
 }
 
 test "release restores the mark, so nesting drops the inner scope only" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
+    var gc = try Gc.init(testing.allocator);
+    defer gc.deinit(testing.allocator);
+    var heap = Heap.init(gc);
     defer heap.deinit();
 
     const outer = heap.scope();
@@ -163,9 +163,9 @@ test "release restores the mark, so nesting drops the inner scope only" {
 }
 
 test "holdIf roots a Value and passes a non-reference through" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
+    var gc = try Gc.init(testing.allocator);
+    defer gc.deinit(testing.allocator);
+    var heap = Heap.init(gc);
     defer heap.deinit();
 
     const scope = heap.scope();
@@ -183,9 +183,9 @@ test "holdIf roots a Value and passes a non-reference through" {
 }
 
 test "the handle stack is what the root walk sees" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
+    var gc = try Gc.init(testing.allocator);
+    defer gc.deinit(testing.allocator);
+    var heap = Heap.init(gc);
     defer heap.deinit();
 
     const scope = heap.scope();

@@ -148,9 +148,9 @@ fn newWrapped(freed_flag: *bool) !*Wrapped {
 }
 
 test "a data object reports its payload's reference slots, and only the references" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
+    var gc = try Gc.init(testing.allocator);
+    defer gc.deinit(testing.allocator);
+    var heap = Heap.init(gc);
     defer heap.deinit();
     gc.registerHeap(&heap);
 
@@ -209,10 +209,10 @@ test "a data object reports its payload's reference slots, and only the referenc
 test "a payload's references keep their objects alive, and follow them when they move" {
     if (@import("build_options").gc_backend != .zig) return error.SkipZigTest;
 
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
+    var gc = try Gc.init(testing.allocator);
+    defer gc.deinit(testing.allocator);
     gc.gc_compact = true; // relocate every survivor, so a stale slot is fatal
-    var heap = Heap.init(&gc);
+    var heap = Heap.init(gc);
     defer heap.deinit();
 
     var freed = false;
@@ -239,9 +239,9 @@ test "a payload's references keep their objects alive, and follow them when they
 test "free runs when the object dies, exactly once, and never for a live one" {
     if (@import("build_options").gc_backend != .zig) return error.SkipZigTest;
 
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
+    var gc = try Gc.init(testing.allocator);
+    defer gc.deinit(testing.allocator);
+    var heap = Heap.init(gc);
     defer heap.deinit();
 
     const before = Wrapped.frees;
@@ -277,8 +277,8 @@ test "teardown frees what is still live, and a finalized object is inert" {
 
     var freed = false;
     {
-        var gc = Gc.init(testing.allocator);
-        var heap = Heap.init(&gc);
+        var gc = try Gc.init(testing.allocator);
+        var heap = Heap.init(gc);
         const obj = try RData.init(&heap, Value.qnil, &Wrapped.dtype, try newWrapped(&freed));
 
         // Freeing by hand leaves the object safe to keep using: no payload, so no
@@ -298,25 +298,25 @@ test "teardown frees what is still live, and a finalized object is inert" {
         try testing.expectEqual(@as(usize, 0), count); // classless, payload gone
 
         heap.deinit();
-        gc.deinit(); // must not double-free the payload
+        gc.deinit(testing.allocator); // must not double-free the payload
     }
 
     // A second object, never freed by hand, released by `Gc.deinit` instead.
     var teardown_freed = false;
     {
-        var gc = Gc.init(testing.allocator);
-        var heap = Heap.init(&gc);
+        var gc = try Gc.init(testing.allocator);
+        var heap = Heap.init(gc);
         _ = try RData.init(&heap, Value.qnil, &Wrapped.dtype, try newWrapped(&teardown_freed));
         heap.deinit();
-        gc.deinit();
+        gc.deinit(testing.allocator);
     }
     try testing.expect(teardown_freed);
 }
 
 test "a type with no vtable traces nothing, sizes as zero, and needs no finalizer" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
+    var gc = try Gc.init(testing.allocator);
+    defer gc.deinit(testing.allocator);
+    var heap = Heap.init(gc);
     defer heap.deinit();
     gc.registerHeap(&heap);
 

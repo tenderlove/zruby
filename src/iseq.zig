@@ -337,9 +337,9 @@ fn lineAt(iseq: Value, pc: usize) ?u32 {
 }
 
 test "an ISeq's four inline regions size independently" {
-    var gc = Gc.init(testing.allocator);
-    defer gc.deinit();
-    var heap = Heap.init(&gc);
+    var gc = try Gc.init(testing.allocator);
+    defer gc.deinit(testing.allocator);
+    var heap = Heap.init(gc);
     defer heap.deinit();
 
     const words = [_]u64{ 0, 0, 0, 0 };

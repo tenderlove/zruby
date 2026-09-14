@@ -26,11 +26,13 @@ pub const Gc = struct {
 
     /// Takes the backing allocator for interface parity with the Zig collector;
     /// MMTk owns its own heap, so it's ignored.
-    pub fn init(_: std.mem.Allocator) Gc {
-        return .{};
+    pub fn init(mem: std.mem.Allocator) !*Gc {
+        return try mem.create(Gc);
     }
 
-    pub fn deinit(_: *Gc) void {}
+    pub fn deinit(self: *Gc, mem: std.mem.Allocator) void {
+        mem.destroy(self);
+    }
 
     /// Allocate one object cell from MMTk's mutator and hand back a `[]u64` view.
     /// MMTk tracks the heap itself (no sweep list) and collects here when the
