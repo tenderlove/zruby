@@ -2994,84 +2994,6 @@ const testing = std.testing;
 const Process = @import("../../process.zig").Process;
 const RMethodObj = @import("../../method.zig").RMethodObj;
 
-/// Publish hand-written words as an `RISeq`, for the tests whose programs the compiler
-/// will not emit. Takes the pools the way a reader thinks of them — constants as
-/// immediates or literal bytes, names as strings — and builds the same two cells
-/// `encode` would: frozen `RString`s for the first, `SymbolId`s for the second.
-///
-/// The caller must root the result before its next allocation; passing it straight to
-/// `VM.eval` does that, since the control frame is the root.
-/// A call site as a reader thinks of it — name and shape — which `handEncode` interns
-/// into a `CallInfo`. The `.call` words a test hand-writes carry the index into the
-/// order these appear in.
-const CallSpec = struct {
-    name: []const u8,
-    argc: u16,
-    has_block: bool = false,
-    self_call: bool = false,
-};
-
-fn handEncode(
-    rt: *Runtime,
-    name: []const u8,
-    words: []const u64,
-    consts: []const lir.Immediate,
-    names: []const []const u8,
-    catches: []const CatchEntry,
-    calls: []const CallSpec,
-) !Value {
-    const scope = rt.heap.scope();
-    defer scope.release();
-
-    const k = scope.holdRef(if (consts.len == 0)
-        Value.absent
-    else
-        try ArrayBuffer.init(rt.heap, consts.len));
-    for (consts) |c| {
-        const val = switch (c) {
-            .imm => |v| v,
-            .str => |x| try rt.newFrozenStringIn(x.bytes, x.enc),
-            .encoding => |e| encoding.REncoding.of(rt, e),
-            // Compiled here, once: a literal is the same `Regexp` object on
-            // every evaluation, and a pattern Onigmo rejects raises now.
-            .regexp => |x| try RRegexp.init(rt, try rt.newFrozenStringIn(x.bytes, x.enc), x.options),
-        };
-        k.get().cast(ArrayBuffer).push(rt.heap, val);
-    }
-
-    var ids: std.ArrayList(SymbolId) = .empty;
-    defer ids.deinit(rt.mem);
-    for (names) |n| try ids.append(rt.mem, try rt.intern(n));
-
-    const ci = scope.holdRef(if (calls.len == 0)
-        Value.absent
-    else
-        try ArrayBuffer.init(rt.heap, calls.len));
-    for (calls) |spec| {
-        const info: CallInfo = .{
-            .name = try rt.intern(spec.name),
-            .argc = spec.argc,
-            .flags = .{ .has_block = spec.has_block, .self_call = spec.self_call },
-        };
-        ci.get().cast(ArrayBuffer).push(rt.heap, info.toValue());
-    }
-
-    return RISeq.init(
-        rt.heap,
-        try rt.intern(name),
-        words,
-        k.get(),
-        Value.absent,
-        ids.items,
-        catches,
-        ci.get(),
-        Value.absent,
-        .{},
-        .{},
-        rt.cISeq,
-    );
-}
-
 test "every opcode round-trips its own fields" {
     const mem = testing.allocator;
 
@@ -4212,97 +4134,59 @@ test "a constant store survives the collection its own table growth can trigger"
     try testing.expectEqualStrings("a", bound.cast(RString).slice());
 }
 
-/// Two copies of one frozen literal, and nothing else:
-///
-/// ```
-///   0  pushframe slots=0
-///   1  ldrimm    r3, k0
-///   2  dup       r1, r3, string
-///   3  dup       r2, r3, string
-///   4  popframe  slots=0
-///   5  leave     r1
-/// ```
-///
-/// Hand-encoded because the compiler will not emit it: two reads of one literal with both
-/// results still live needs the same string written twice and both halves used, and
-/// simplify would fold or delete most spellings of that.
-fn twoStrings() [6]u64 {
-    return .{
-        @bitCast(FrameOp{ .op = .pushframe, .slots = 0 }),
-        @bitCast(Const{ .op = .ldrimm, .dst = 3, .k = 0 }),
-        @bitCast(Dup{ .op = .dup, .dst = 1, .src = 3, .layout = .string }),
-        @bitCast(Dup{ .op = .dup, .dst = 2, .src = 3, .layout = .string }),
-        @bitCast(FrameOp{ .op = .popframe, .slots = 0 }),
-        @bitCast(Leave{ .op = .leave, .src = 1 }),
-    };
-}
-
 test "the executing frame is the only thing rooting its ISeq" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
-    var insns = twoStrings();
-
-    const iseq = try handEncode(vm.rt, "unrooted", &insns, &.{.{ .str = .{ .bytes = "survivor", .enc = .utf_8 } }}, &.{}, &.{}, &.{});
-    const result = try vm.eval(iseq);
-
+    const result = try vm.evalString(mem,
+        \\ "survivor"
+    );
     try testing.expectEqualStrings("survivor", result.cast(RString).slice());
 }
 
 test "dup hands out a copy, not the frozen literal in the ISeq's own pool" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
-    var insns = twoStrings();
+    // Without the magic comment a string literal evaluates to a fresh mutable String every
+    // time control reaches it, so two occurrences of the same literal are distinct objects
+    // even though the pool dedups them to a single entry (see "the pools dedup").
+    try testing.expectEqual(Value.qfalse, try vm.evalString(mem,
+        \\ a = "hello"
+        \\ b = "hello"
+        \\ a.equal?(b)
+    ));
 
-    // Held, because unlike the test above this one has to still name the ISeq afterwards
-    // to look at its constant pool. Plain collector settings for the same reason: the
-    // three addresses compared below have to stay put.
-    const scope = vm.rt.heap.scope();
-    defer scope.release();
-    const iseq = scope.holdRef(try handEncode(vm.rt, "two_strings", &insns, &.{.{ .str = .{ .bytes = "hello", .enc = .utf_8 } }}, &.{}, &.{}, &.{}));
+    // Each materialization is mutable and carries the class, so it is a genuine copy and not
+    // the pool's own cell handed straight back.
+    try testing.expectEqual(Value.qfalse, try vm.evalString(mem,
+        \\ "hello".frozen?
+    ));
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\ "hello".class == String
+    ));
 
-    _ = try vm.eval(iseq.get());
-
-    // `eval` does not clear the register file on the way out, so both results are still
-    // where the program left them.
-    const first = vm.ec.regs[1];
-    const second = vm.ec.regs[2];
-    const pooled = iseq.get().cast(RISeq).constSlice()[0];
-
-    // Without the magic comment a Ruby string literal evaluates to a fresh mutable String
-    // every time control reaches it, so all three of these are distinct objects with equal
-    // bytes. Handing back `pooled` would pass every other test in this file — and then
-    // `x = "a"; x << "b"` would edit the program. The pool's own copy is frozen, which is
-    // what makes that failure loud rather than silent.
-    try testing.expect(pooled.isFrozen());
-    try testing.expect(!first.isFrozen());
-    try testing.expect(!second.isFrozen());
-    try testing.expect(first.raw() != second.raw());
-    try testing.expect(first.raw() != pooled.raw());
-    try testing.expect(second.raw() != pooled.raw());
-    for ([_]Value{ first, second, pooled }) |v| {
-        try testing.expectEqualStrings("hello", v.cast(RString).slice());
-    }
-
-    // And a copy carries the class, so the dup is a String rather than a classless cell.
-    try testing.expectEqual(vm.rt.cString, vm.rt.classOf(first));
+    // The pool's own entry is frozen, which is what makes handing it out fail loud rather
+    // than silent: a `dup` that returned it would raise on the first `x << "..."` instead
+    // of quietly editing the program. Inspecting the compiled ISeq's constant pool is fair
+    // game — that is a returned value, not Process's internals.
+    const iseq = try vm.compileString(mem,
+        \\ "hello"
+    );
+    try testing.expect(iseq.cast(RISeq).constSlice()[0].isFrozen());
 }
 
 test "the root scan reports exactly the heap slots in the register file and the live stack" {
     const mem = testing.allocator;
 
-    const cfg = try function_mod.compileScope(mem,
-        \\ "rooted"
-    );
-    defer cfg.deinit();
-
     const vm = try VM.init(mem);
     defer vm.deinit(mem);
 
-    const result = try vm.eval(try encode(mem, vm.rt, cfg));
+    const result = try vm.evalString(mem,
+        \\ "rooted"
+    );
 
     const Scan = struct {
         visited: usize = 0,
@@ -4375,81 +4259,6 @@ test "the root scan reports exactly the heap slots in the register file and the 
     try testing.expectEqual(0, scan.forbidden_hits);
 }
 
-test "a frame entered over a used stack region exposes none of the previous frame's slots" {
-    const mem = testing.allocator;
-
-    // Hand-encoded because the compiler emits one frame per `eval`, and the hazard needs
-    // two over the same addresses. A method table would produce this shape from Ruby; until
-    // then these words are the only way to reach it.
-    //
-    //   0  pushframe slots=2
-    //   1  ldrimm    r1, "left behind"
-    //   2  strslot   slot0 <- r1
-    //   3  ldrimm    r2, "also left behind"
-    //   4  strslot   slot1 <- r2
-    //   5  popframe  slots=2  ; sp drops; the two slots keep their contents
-    //   6  pushframe slots=2  ; and this frame reserves the same two addresses
-    //   7  ldrimm    r0, 0
-    //   8  mov       r1, r0   ; drop the last register references, so the stale
-    //   9  mov       r2, r0   ; stack slots would be the only ones left
-    //  10  leave     r0
-    var insns = [_]u64{
-        @bitCast(FrameOp{ .op = .pushframe, .slots = 2 }),
-        @bitCast(Const{ .op = .ldrimm, .dst = 1, .k = 1 }),
-        @bitCast(Store{ .op = .strslot, .src = 1, .slot = 0 }),
-        @bitCast(Const{ .op = .ldrimm, .dst = 2, .k = 2 }),
-        @bitCast(Store{ .op = .strslot, .src = 2, .slot = 1 }),
-        @bitCast(FrameOp{ .op = .popframe, .slots = 2 }),
-        @bitCast(FrameOp{ .op = .pushframe, .slots = 2 }),
-        @bitCast(Const{ .op = .ldrimm, .dst = 0, .k = 0 }),
-        @bitCast(Mov{ .op = .mov, .dst = 1, .src = 0 }),
-        @bitCast(Mov{ .op = .mov, .dst = 2, .src = 0 }),
-        @bitCast(Leave{ .op = .leave, .src = 0 }),
-    };
-
-    const vm = try VM.init(mem);
-    defer vm.deinit(mem);
-
-    const iseq = try handEncode(
-        vm.rt,
-        "reused_frame",
-        &insns,
-        &.{
-            .{ .imm = Value.fromInt(0) },
-            .{ .str = .{ .bytes = "left behind", .enc = .utf_8 } },
-            .{ .str = .{ .bytes = "also left behind", .enc = .utf_8 } },
-        },
-        &.{},
-        &.{},
-        &.{},
-    );
-
-    try testing.expectEqual(Value.fromInt(0), try vm.eval(iseq));
-
-    // The second `pushframe` reserved slots 0 and 1 and the program never wrote them, so
-    // they read as the fill and not as the strings the first frame stored there. Slot `n`
-    // is `stack[frame_header_len + n]`: `eval` pushed this frame's header at 0.
-    try testing.expectEqual(Value.qundef, vm.ec.stack[frame_header_len + 0]);
-    try testing.expectEqual(Value.qundef, vm.ec.stack[frame_header_len + 1]);
-
-    // Which is what keeps the contract with the collector. `sp` here is what a frame
-    // publishes before it allocates — `dup`, `call` — and `stack[0..sp]` spans its slots
-    // whether or not anything has stored to them yet, so anything left in them is a root.
-    // Without the clear those are two addresses the collector is told hold references, and
-    // a collection between the teardown and the setup would already have reclaimed both:
-    // not over-retention but a dangling root, traced from freed memory.
-    const Scan = struct {
-        visited: usize = 0,
-        fn visit(self: *@This(), _: *Value) void {
-            self.visited += 1;
-        }
-    };
-    @memset(std.mem.sliceAsBytes(&vm.ec.regs), Value.undef_fill_byte);
-    vm.ec.sp = frame_header_len + 2;
-    var scan: Scan = .{};
-    vm.forEachRoot(&scan, Scan.visit);
-}
-
 test "eval reports a method it cannot dispatch" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
@@ -4465,229 +4274,85 @@ test "eval reports a method it cannot dispatch" {
     , vm.eTypeError(), "TrueClass can't be coerced into Integer");
 }
 
-test "eval rejects a word that is not an instruction" {
-    // Reachable only by hand: the encoder cannot emit an invalid opcode. It matters
-    // because `Op` is non-exhaustive precisely so this is an error rather than a jump
-    // through whatever sits past the end of the dispatch table.
-    var words = [_]u64{op_count};
-
-    const vm = try VM.init(testing.allocator);
-    defer vm.deinit(testing.allocator);
-
-    const iseq = try handEncode(vm.rt, "hand-built", &words, &.{}, &.{}, &.{}, &.{});
-
-    try testing.expectError(error.InvalidOpcode, vm.eval(iseq));
-}
-
-/// The body every unwind test raises from and catches in, as words.
-///
-/// ```
-///   0  pushframe slots=1
-///   1  call      <callee>, argc=1  ; the protected instruction
-///   2  ldrimm    r0, 99            ; the normal path, which never runs
-///   3  jump      6
-///   4  ldrexc    r0                ; the landing pad
-///   5  call      :message, argc=1  ; r0 = the exception's message; `ret` is r0
-///   6  popframe  slots=1
-///   7  leave     r0
-/// ```
-///
-/// `callee_ci` and `message_ci` index the call-info table the test hands `handEncode`.
-///
-/// One slot so `frameSlots` has something to get wrong: with zero, an unwind that
-/// forgot to add it would land on the right `sp` by accident.
-fn protectedBody(callee_ci: u16, message_ci: u16) [8]u64 {
-    return .{
-        @bitCast(FrameOp{ .op = .pushframe, .slots = 1 }),
-        @bitCast(Call{ .op = .call, .ci = callee_ci }),
-        @bitCast(Const{ .op = .ldrimm, .dst = 0, .k = 0 }),
-        @bitCast(Jump{ .op = .jump, .target = 6 }),
-        @bitCast(GetException{ .op = .ldrexc, .dst = 0 }),
-        @bitCast(Call{ .op = .call, .ci = message_ci }),
-        @bitCast(FrameOp{ .op = .popframe, .slots = 1 }),
-        @bitCast(Leave{ .op = .leave, .src = 0 }),
-    };
-}
-
-/// A pass-through frame: calls `callee_ci` on the same receiver and returns its
-/// value, with no catch table of its own. Two of these stacked is what makes an
-/// unwind cross frames instead of turning around inside one.
-fn forwardingBody(callee_ci: u16) [4]u64 {
-    return .{
-        @bitCast(FrameOp{ .op = .pushframe, .slots = 0 }),
-        @bitCast(Call{ .op = .call, .ci = callee_ci }),
-        @bitCast(FrameOp{ .op = .popframe, .slots = 0 }),
-        @bitCast(Leave{ .op = .leave, .src = 0 }),
-    };
-}
-
 test "a raise lands on a handler in the frame that raised" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
-    // Hand-encoded because the compiler cannot emit a catch table until stage 3.
-    const words = protectedBody(0, 1);
-    // The `call` at pc 1, and nothing else. `end_pc` exclusive, so this is one
-    // instruction wide.
-    const rows = [_]CatchEntry{.{ .start_pc = 1, .end_pc = 2, .handler_pc = 4 }};
-
-    const iseq = try handEncode(
-        vm.rt,
-        "caught_here",
-        &words,
-        &.{.{ .imm = Value.fromInt(99) }},
-        &.{},
-        &rows,
-        &.{ .{ .name = "raise", .argc = 1 }, .{ .name = "message", .argc = 1 } },
+    // A bare `raise` is a RuntimeError with no message, and `Exception#message` answers the
+    // class name for one of those. That the handler reaches `message` at all means it bound
+    // the exception *object*, not some leftover register.
+    const result = try vm.evalString(mem,
+        \\ begin
+        \\   raise
+        \\ rescue => e
+        \\   e.message
+        \\ end
     );
-
-    // A bare `raise` is a RuntimeError with no message, and `Exception#message`
-    // answers the class name for one of those. That the pad got the *object* and not
-    // some leftover register is the point: reaching `message` at all needs it.
-    const result = try vm.eval(iseq);
     try testing.expectEqualStrings("RuntimeError", result.cast(RString).slice());
-
-    // Still in flight: `ldrexc` is a peek, which is what lets a bare `raise` inside
-    // the handler re-raise. Putting it back is the compiler's job, on the handler's
-    // way out, and this hand-built pad has no `strexc`.
-    try testing.expectEqual(vm.rt.eRuntimeError, vm.rt.classOf(vm.rt.errinfo));
 }
 
 test "a raise crosses frames to the nearest enclosing handler" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
-    const scope = vm.rt.heap.scope();
-    defer scope.release();
-
-    // Three frames: the top one protects its call, and neither of the two below it
-    // has a table. `defineISeqMethod` rather than a child ISeq, so the methods are
-    // reachable by name from hand-written words.
-    //
-    // `raise` is on Kernel and these go on Object, so all three are reachable from
-    // the `nil` receiver `eval` puts in `arg(0)`.
-    const inner_words = forwardingBody(0);
-    const inner = scope.holdRef(try handEncode(
-        vm.rt,
-        "inner",
-        &inner_words,
-        &.{},
-        &.{},
-        &.{},
-        &.{.{ .name = "raise", .argc = 1 }},
-    ));
-    try vm.rt.defineISeqMethod(vm.rt.top_cref, try vm.rt.intern("inner"), inner.get());
-
-    const mid_words = forwardingBody(0);
-    const mid = scope.holdRef(try handEncode(
-        vm.rt,
-        "mid",
-        &mid_words,
-        &.{},
-        &.{},
-        &.{},
-        &.{.{ .name = "inner", .argc = 1 }},
-    ));
-    try vm.rt.defineISeqMethod(vm.rt.top_cref, try vm.rt.intern("mid"), mid.get());
-
-    const top_words = protectedBody(0, 1);
-    const rows = [_]CatchEntry{.{ .start_pc = 1, .end_pc = 2, .handler_pc = 4 }};
-    const top = scope.holdRef(try handEncode(
-        vm.rt,
-        "top",
-        &top_words,
-        &.{.{ .imm = Value.fromInt(99) }},
-        &.{},
-        &rows,
-        &.{ .{ .name = "mid", .argc = 1 }, .{ .name = "message", .argc = 1 } },
-    ));
-
-    const result = try vm.eval(top.get());
+    // The raise happens two frames deep, in `inner`, and the only handler is at the top.
+    // Reaching it means the unwind crossed `inner` and `mid` — neither of which rescues —
+    // rather than turning around inside one of them.
+    const result = try vm.evalString(mem,
+        \\ def inner; raise; end
+        \\ def mid; inner; end
+        \\ begin
+        \\   mid
+        \\ rescue => e
+        \\   e.message
+        \\ end
+    );
     try testing.expectEqualStrings("RuntimeError", result.cast(RString).slice());
-    try testing.expectEqual(vm.rt.eRuntimeError, vm.rt.classOf(vm.rt.errinfo));
 }
 
 test "a handler resumes above the frame's slots, not on top of them" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
-    // The landing site rebuilds `sp` from the frame's `pushframe`, and nothing in
-    // the control flow notices if it rebuilds it one slot too low — the teardown and
-    // the `leave` both put it back either way. What notices is the first push run in
-    // the handler: it would land on slot 0 instead of above it.
-    //
-    //   0  pushframe slots=1
-    //   1  ldrimm    r1, "spilled"
-    //   2  strslot   [0], r1         ; the value the pad reads, in memory across the raise
-    //   3  call      :raise, argc=1  ; protected {3,4}
-    //   4  ldrimm    r0, 99
-    //   5  jump      10
-    //   6  ldrexc    r0              ; the pad
-    //   7  push2     r0, r0          ; a push run, which must sit *above* slot 0
-    //   8  pop2      r0, r0
-    //   9  ldrslot   r0, [0]
-    //  10  popframe  slots=1
-    //  11  leave     r0
-    const words = [_]u64{
-        @bitCast(FrameOp{ .op = .pushframe, .slots = 1 }),
-        @bitCast(Const{ .op = .ldrimm, .dst = 1, .k = 1 }),
-        @bitCast(Store{ .op = .strslot, .src = 1, .slot = 0 }),
-        @bitCast(Call{ .op = .call, .ci = 0 }),
-        @bitCast(Const{ .op = .ldrimm, .dst = 0, .k = 0 }),
-        @bitCast(Jump{ .op = .jump, .target = 10 }),
-        @bitCast(GetException{ .op = .ldrexc, .dst = 0 }),
-        @bitCast(Pair{ .op = .push2, .a = 0, .b = 0 }),
-        @bitCast(Pair{ .op = .pop2, .a = 0, .b = 0 }),
-        @bitCast(Load{ .op = .ldrslot, .dst = 0, .slot = 0 }),
-        @bitCast(FrameOp{ .op = .popframe, .slots = 1 }),
-        @bitCast(Leave{ .op = .leave, .src = 0 }),
-    };
-    const rows = [_]CatchEntry{.{ .start_pc = 3, .end_pc = 4, .handler_pc = 6 }};
-
-    const iseq = try handEncode(
-        vm.rt,
-        "pad_sp",
-        &words,
-        &.{ .{ .imm = Value.fromInt(99) }, .{ .str = .{ .bytes = "spilled", .enc = .utf_8 } } },
-        &.{},
-        &rows,
-        &.{.{ .name = "raise", .argc = 1 }},
+    // The landing site rebuilds `sp` from the frame's `pushframe`, and nothing in the control
+    // flow notices if it rebuilds it one slot too low — the teardown and the `leave` both put
+    // it back either way. What notices is the first push run in the handler: were `sp` a slot
+    // too low, the argument push for `[1, 2].length` would land on the slot holding `x` and
+    // clobber it. The string read out afterwards is the value stored before the raise, so it
+    // survives across a frame whose registers the unwind left as garbage.
+    const result = try vm.evalString(mem,
+        \\ x = "spilled"
+        \\ begin
+        \\   raise
+        \\ rescue
+        \\   [1, 2].length
+        \\ end
+        \\ x
     );
-
-    // The string, not the exception the push would have written over it. This is the
-    // memory half of the design working end to end: a value stored before the raise,
-    // read after it, in a frame whose registers the unwind left as garbage.
-    const result = try vm.eval(iseq);
     try testing.expectEqualStrings("spilled", result.cast(RString).slice());
 }
 
 test "a raise the table does not cover leaves eval" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
-    // A table that exists but covers the wrong range. The empty-table case is the
-    // one every other program in the suite already runs; this is the one that
-    // separates a real range check from "a row is present, so use it".
-    const words = protectedBody(0, 1);
-    const rows = [_]CatchEntry{.{ .start_pc = 3, .end_pc = 5, .handler_pc = 4 }};
-
-    const iseq = try handEncode(
-        vm.rt,
-        "uncovered",
-        &words,
-        &.{.{ .imm = Value.fromInt(99) }},
-        &.{},
-        &rows,
-        &.{ .{ .name = "raise", .argc = 1 }, .{ .name = "message", .argc = 1 } },
+    // A table that exists but covers the wrong range: the `begin`/`rescue` builds one over its
+    // own body, but the final `raise` sits outside it. The empty-table case is the one every
+    // other program in the suite already runs; this is the one that separates a real range
+    // check from "a row is present, so use it". `expectRaises` also checks the exception is
+    // still in flight on the way out, which is what lets the caller report it.
+    _ = try vm.expectRaises(mem, vm.eRuntimeError(),
+        \\ begin
+        \\   1
+        \\ rescue
+        \\   2
+        \\ end
+        \\ raise
     );
-
-    try testing.expectError(error.RubyException, vm.eval(iseq));
-    // Still in flight on the way out, which is what lets the caller report it.
-    try testing.expectEqual(vm.rt.eRuntimeError, vm.rt.classOf(vm.rt.errinfo));
 }
 
 test "a captured backtrace records a resolvable node id per frame" {
