@@ -2944,12 +2944,11 @@ fn dumpISeq(
     origins: bool,
     w: *std.Io.Writer,
 ) !void {
+    const allocs = proc.allocationCount();
     const iseq = iseq_val.cast(RISeq);
     const insns = try mem.alloc(lir.LirInsn, iseq.insn_len);
     defer mem.free(insns);
-    // Nothing may allocate from the heap between here and `printFunction`: `toLir`
-    // leaves borrowed literal bytes in `insns` (see `literalAt`), and a relocation would
-    // leave every one of them pointing into a vacated cell.
+
     for (iseq.insns(), insns) |word, *slot| slot.* = try toLir(proc, iseq, word);
 
     const positions: ?[]const ?lir.Position = if (origins) try readPositions(mem, proc, iseq) else null;
@@ -2964,6 +2963,9 @@ fn dumpISeq(
     while (i < iseq.childSlice().len) : (i += 1) {
         try dumpISeq(mem, proc, iseq.childSlice()[i], origins, w);
     }
+
+    // We expect no GC allocations in this function
+    std.debug.assert(allocs == proc.allocationCount());
 }
 
 fn readPositions(mem: std.mem.Allocator, proc: *Process, iseq: *RISeq) ![]const ?lir.Position {

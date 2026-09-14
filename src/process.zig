@@ -257,4 +257,8 @@ pub const Process = struct {
         try testing.expectEqual(class, self.vm.rt.classOf(self.vm.rt.errinfo));
         return self.vm.rt.errinfo.cast(RException);
     }
+
+    pub fn allocationCount(self: *Process) u64 {
+        return self.vm.rt.heap.allocation_count;
+    }
 };
