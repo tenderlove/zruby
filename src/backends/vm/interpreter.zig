@@ -2746,7 +2746,7 @@ const OriginBuilder = struct {
 /// second copy of the formatter. `defmethod`'s child index rides straight through:
 /// the LIR now carries the same index the ISeq stores, so nothing here has to resolve
 /// it back to a `*Function` — the disassembler never touches the frontend tree.
-fn toLir(rt: *Runtime, iseq: *RISeq, word: u64) !lir.LirInsn {
+fn toLir(proc: *Process, iseq: *RISeq, word: u64) !lir.LirInsn {
     return switch (try decode(word)) {
         .mov => |x| .{ .mov = .{ .dst = x.dst, .src = x.src } },
         .ldrslot => |x| .{ .ldrslot = .{ .dst = x.dst, .slot = x.slot } },
@@ -2760,21 +2760,21 @@ fn toLir(rt: *Runtime, iseq: *RISeq, word: u64) !lir.LirInsn {
         .getbackref => |x| .{ .getbackref = .{ .dst = x.dst, .which = x.which } },
         .anytostring => |x| .{ .anytostring = .{ .dst = x.dst, .recv = x.recv, .str = x.str } },
         .concatstring => |x| .{ .concatstring = .{ .dst = x.dst, .lhs = x.lhs, .rhs = x.rhs } },
-        .ldrsym => |x| .{ .ldrsym = .{ .dst = x.dst, .name = try symbolAt(rt, iseq, x.sym) } },
+        .ldrsym => |x| .{ .ldrsym = .{ .dst = x.dst, .name = try symbolAt(proc, iseq, x.sym) } },
         .ldrconst => |x| .{ .ldrconst = .{
             .dst = x.dst,
             .owner = x.owner,
-            .name = try symbolAt(rt, iseq, x.sym),
+            .name = try symbolAt(proc, iseq, x.sym),
         } },
         .defined => |x| .{ .defined = .{
             .dst = x.dst,
             .on = x.on,
-            .what = try symbolAt(rt, iseq, x.sym),
+            .what = try symbolAt(proc, iseq, x.sym),
             .kind = x.kind,
         } },
         .strconst => |x| .{ .strconst = .{
             .owner = x.owner,
-            .name = try symbolAt(rt, iseq, x.sym),
+            .name = try symbolAt(proc, iseq, x.sym),
             .src = x.src,
         } },
         .tst => |x| .{ .tst = .{ .dst = x.dst, .src = x.src } },
@@ -2784,20 +2784,20 @@ fn toLir(rt: *Runtime, iseq: *RISeq, word: u64) !lir.LirInsn {
         .ldrcbase => |x| .{ .ldrcbase = .{ .dst = x.dst, .cref = x.cref } },
         .defmethod => |x| .{ .defmethod = .{
             .cref = x.cref,
-            .name = try symbolAt(rt, iseq, x.sym),
+            .name = try symbolAt(proc, iseq, x.sym),
             .child = x.child,
         } },
         .defsmethod => |x| .{ .defsmethod = .{
             .recv = x.recv,
             .cref = x.cref,
-            .name = try symbolAt(rt, iseq, x.sym),
+            .name = try symbolAt(proc, iseq, x.sym),
             .child = x.child,
         } },
         .defclass => |x| .{ .defclass = .{
             .cbase = x.cbase,
             .cref = x.cref,
             .super = x.super,
-            .name = try symbolAt(rt, iseq, x.sym),
+            .name = try symbolAt(proc, iseq, x.sym),
             .child = x.child,
         } },
         .defsclass => |x| .{ .defsclass = .{
@@ -2808,7 +2808,7 @@ fn toLir(rt: *Runtime, iseq: *RISeq, word: u64) !lir.LirInsn {
         .defmodule => |x| .{ .defmodule = .{
             .cbase = x.cbase,
             .cref = x.cref,
-            .name = try symbolAt(rt, iseq, x.sym),
+            .name = try symbolAt(proc, iseq, x.sym),
             .child = x.child,
         } },
         .makeblock => |x| .{ .makeblock = .{
@@ -2825,7 +2825,7 @@ fn toLir(rt: *Runtime, iseq: *RISeq, word: u64) !lir.LirInsn {
         .call => |x| blk: {
             const info = try callInfoAt(iseq, x.ci);
             break :blk .{ .call = .{
-                .name = rt.symbols.nameOf(info.name),
+                .name = proc.id2name(info.name),
                 .argc = @intCast(info.argc),
                 .has_block = info.flags.has_block,
                 .self_call = info.flags.self_call,
@@ -2851,20 +2851,20 @@ fn toLir(rt: *Runtime, iseq: *RISeq, word: u64) !lir.LirInsn {
         .alias => |x| .{ .alias = .{ .cref = x.cref, .new_name = x.new_name, .old_name = x.old_name } },
         .strivar => |x| .{ .strivar = .{
             .recv = x.recv,
-            .name = try symbolAt(rt, iseq, x.sym),
+            .name = try symbolAt(proc, iseq, x.sym),
             .src = x.src,
         } },
         .ldrivar => |x| .{ .ldrivar = .{
             .dst = x.dst,
             .recv = x.recv,
-            .name = try symbolAt(rt, iseq, x.sym),
+            .name = try symbolAt(proc, iseq, x.sym),
         } },
         .invokebuiltin => |x| .{ .invokebuiltin = .{ .index = x.index, .argc = x.argc } },
         .strlocal => |x| .{ .strlocal = .{ .ep = x.ep, .offset = x.offset, .src = x.src } },
         .ldrexc => |x| .{ .ldrexc = .{ .dst = x.dst } },
         .strexc => |x| .{ .strexc = .{ .src = x.src } },
-        .ldrglobal => |x| .{ .ldrglobal = .{ .dst = x.dst, .name = try symbolAt(rt, iseq, x.sym) } },
-        .strglobal => |x| .{ .strglobal = .{ .name = try symbolAt(rt, iseq, x.sym), .src = x.src } },
+        .ldrglobal => |x| .{ .ldrglobal = .{ .dst = x.dst, .name = try symbolAt(proc, iseq, x.sym) } },
+        .strglobal => |x| .{ .strglobal = .{ .name = try symbolAt(proc, iseq, x.sym), .src = x.src } },
         .pusharg => |x| .{ .pusharg = .{ .src = x.src } },
         .pushcount => |x| .{ .pushcount = .{ .count = x.count } },
         .ldrarg => |x| .{ .ldrarg = .{ .dst = x.dst, .back = x.back } },
@@ -2895,10 +2895,10 @@ fn immediateAt(iseq: *RISeq, k: u16) !lir.Immediate {
     };
 }
 
-fn symbolAt(rt: *Runtime, iseq: *RISeq, i: u16) ![]const u8 {
+fn symbolAt(proc: *Process, iseq: *RISeq, i: u16) ![]const u8 {
     const pool = iseq.symbolIds();
     if (i >= pool.len) return error.StringIndexOutOfRange;
-    return rt.symbols.nameOf(pool[i]);
+    return proc.id2name(pool[i]);
 }
 
 fn callInfoAt(iseq: *RISeq, i: u16) !CallInfo {
@@ -2926,80 +2926,54 @@ fn callInfoAt(iseq: *RISeq, i: u16) !CallInfo {
 /// encoding one needs a runtime — where this used to need only an allocator. `zruby
 /// compile` has no VM, so one is stood up here and torn down on the way out; that keeps
 /// the cost inside the one caller that pays it rather than in `main`.
-pub fn dump(mem: std.mem.Allocator, environ: std.process.Environ, func: *Function, w: *std.Io.Writer) !void {
-    const gc = try Gc.init(mem);
-    const heap = try Heap.init(mem, gc);
-    const rt = try Runtime.init(mem, heap);
-    defer rt.deinit();
-    // Registered as the root source before bootstrap allocates anything, exactly as
-    // `VM.init` does it.
-    gc.register(rt);
-    try rt.bootstrap(environ);
-
-    // No handle here: `dumpISeq` takes the sequence by value and roots it itself, and
-    // nothing allocates between `encode` returning and that happening.
-    try dumpISeq(mem, rt, try encode(mem, rt, func), false, w);
+pub fn dump(mem: std.mem.Allocator, proc: *Process, iseq: Value, w: *std.Io.Writer) !void {
+    try dumpISeq(mem, proc, iseq, false, w);
 }
 
 /// `dump` plus each instruction's source position, read back out of the encoded
 /// sequence rather than out of the compile — so what it prints is exactly what a
 /// backtrace would have to work with.
-pub fn dumpOrigins(mem: std.mem.Allocator, environ: std.process.Environ, func: *Function, w: *std.Io.Writer) !void {
-    const gc = try Gc.init(mem);
-    const heap = try Heap.init(mem, gc);
-    const rt = try Runtime.init(mem, heap);
-    defer rt.deinit();
-    gc.register(rt);
-    try rt.bootstrap(environ);
-    try dumpISeq(mem, rt, try encode(mem, rt, func), true, w);
+pub fn dumpOrigins(mem: std.mem.Allocator, proc: *Process, iseq: Value, w: *std.Io.Writer) !void {
+    try dumpISeq(mem, proc, iseq, true, w);
 }
 
 fn dumpISeq(
     mem: std.mem.Allocator,
-    rt: *Runtime,
+    proc: *Process,
     iseq_val: Value,
     origins: bool,
     w: *std.Io.Writer,
 ) !void {
-    // Rooted for the extent of this function, which is what the recursion below needs:
-    // a child's `dumpISeq` may allocate, and after it returns the parent still has to
-    // find child *i + 1*. A `Value` parameter cannot survive that — it is a copy the
-    // collector never sees — so `held` is read through on both sides of the loop.
-    //
-    // One handle per level of nesting, the same bound `encode` has.
-    const scope = rt.heap.scope();
-    defer scope.release();
-    const held = scope.hold(RISeq, iseq_val);
-
-    const insns = try mem.alloc(lir.LirInsn, held.ptr().insn_len);
+    const iseq = iseq_val.cast(RISeq);
+    const insns = try mem.alloc(lir.LirInsn, iseq.insn_len);
     defer mem.free(insns);
     // Nothing may allocate from the heap between here and `printFunction`: `toLir`
     // leaves borrowed literal bytes in `insns` (see `literalAt`), and a relocation would
     // leave every one of them pointing into a vacated cell.
-    for (held.ptr().insns(), insns) |word, *slot| slot.* = try toLir(rt, held.ptr(), word);
+    for (iseq.insns(), insns) |word, *slot| slot.* = try toLir(proc, iseq, word);
 
-    const positions: ?[]const ?lir.Position = if (origins) try readPositions(mem, rt, held.ptr()) else null;
+    const positions: ?[]const ?lir.Position = if (origins) try readPositions(mem, proc, iseq) else null;
     defer if (positions) |p| mem.free(p);
 
-    try lir.printFunctionWith(mem, rt.symbols.nameOf(held.ptr().name), insns, positions, w);
+    try lir.printFunctionWith(mem, proc.id2name(iseq.name), insns, positions, w);
 
     // Each child ISeq in turn, in the order `encode` built them — the same order a
     // `defmethod`'s child index counts in. `held` is re-read every iteration because a
     // child's recursion may allocate and move the buffer `childSlice` borrows from.
     var i: usize = 0;
-    while (i < held.ptr().childSlice().len) : (i += 1) {
-        try dumpISeq(mem, rt, held.ptr().childSlice()[i], origins, w);
+    while (i < iseq.childSlice().len) : (i += 1) {
+        try dumpISeq(mem, proc, iseq.childSlice()[i], origins, w);
     }
 }
 
-fn readPositions(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq) ![]const ?lir.Position {
+fn readPositions(mem: std.mem.Allocator, proc: *Process, iseq: *RISeq) ![]const ?lir.Position {
     const out = try mem.alloc(?lir.Position, iseq.insn_len);
     @memset(out, null);
     if (iseq.origin_len == 0) return out;
 
     // Filled forward from each row to the next, because that is what a row means: the
     // dump shows the position of every pc, not only of the pcs that got a row.
-    const path = rt.symbols.nameOf(iseq.origin_path);
+    const path = proc.id2name(iseq.origin_path);
     var it: line_program.Iterator = .{ .program = iseq.originProgram() };
     var row = it.next();
     while (row) |r| {

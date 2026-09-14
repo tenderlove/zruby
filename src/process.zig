@@ -141,6 +141,10 @@ pub const Process = struct {
         return try Compiler.compileCFG(mem, code, path);
     }
 
+    pub fn compileStringWithPath(self: *Process, mem: std.mem.Allocator, path: []const u8, code: []const u8) !Value {
+        return try Compiler.compileStringWithPath(mem, self.vm.rt, path, code);
+    }
+
     // Compile string to ISeq
     pub fn compileString(self: *Process, mem: std.mem.Allocator, code: []const u8) !Value {
         return try Compiler.compileString(mem, self.vm.rt, code);

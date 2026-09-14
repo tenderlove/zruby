@@ -172,11 +172,11 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, 
         if (res.args.regalloc) |num_regs| try emit(io, allocation_printer.print, .{ cfg, gpa, num_regs });
     }
     if (res.args.lir != 0) {
-        const cfg = try proc.compileCFG(alloc, src, path);
+        const iseq = try proc.compileStringWithPath(alloc, path, src);
         if (origins) {
-            try emit(io, vm_interp.dumpOrigins, .{ gpa, environ, cfg });
+            try emit(io, vm_interp.dumpOrigins, .{ gpa, proc, iseq });
         } else {
-            try emit(io, vm_interp.dump, .{ gpa, environ, cfg });
+            try emit(io, vm_interp.dump, .{ gpa, proc, iseq });
         }
     }
 
