@@ -181,7 +181,8 @@ pub const VM = struct {
         // then on. The seam a parameterized collector would use: a caller wanting a
         // stress-tuned `Gc` builds it and passes it through instead.
         const gc = try Gc.init(mem);
-        const rt = try Runtime.init(mem, gc);
+        const heap = try Heap.init(mem, gc);
+        const rt = try Runtime.init(mem, heap);
         // Unwinds a failed bootstrap: withdraws the registration below and frees the
         // heap, collector and tables.
         errdefer rt.deinit();
@@ -2957,7 +2958,8 @@ fn callInfoAt(iseq: *RISeq, i: u16) !CallInfo {
 /// the cost inside the one caller that pays it rather than in `main`.
 pub fn dump(mem: std.mem.Allocator, environ: std.process.Environ, func: *Function, w: *std.Io.Writer) !void {
     const gc = try Gc.init(mem);
-    const rt = try Runtime.init(mem, gc);
+    const heap = try Heap.init(mem, gc);
+    const rt = try Runtime.init(mem, heap);
     defer rt.deinit();
     // Registered as the root source before bootstrap allocates anything, exactly as
     // `VM.init` does it.
@@ -2974,7 +2976,8 @@ pub fn dump(mem: std.mem.Allocator, environ: std.process.Environ, func: *Functio
 /// backtrace would have to work with.
 pub fn dumpOrigins(mem: std.mem.Allocator, environ: std.process.Environ, func: *Function, w: *std.Io.Writer) !void {
     const gc = try Gc.init(mem);
-    const rt = try Runtime.init(mem, gc);
+    const heap = try Heap.init(mem, gc);
+    const rt = try Runtime.init(mem, heap);
     defer rt.deinit();
     gc.register(rt);
     try rt.bootstrap(environ);

@@ -132,22 +132,8 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, 
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
 
-    // Parse the file
-    const parser = try prism.Prism.newParserCtx(arena.allocator());
-    parser.init(src, src.len, null);
-    defer parser.deinit();
+    const alloc = arena.allocator();
 
-    const root_node = parser.parse();
-    defer parser.nodeDestroy(root_node);
-
-    var scope_node = try prism.pmNewScopeNode(root_node);
-
-    // Compile the parse tree
-    const cc = try Compiler.init(gpa, parser, path);
-    defer cc.deinit(gpa);
-
-    const cfg = try cc.compile(&scope_node);
-    defer cfg.deinit();
 
     // Each flag is one view of the same compiled function; they are independent,
     // so passing several prints several. `emit` owns the writer plumbing.
@@ -176,19 +162,33 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, 
         std.process.exit(1);
     }
 
+    const proc = try Process.initWithEnviron(alloc, environ);
     const ascii_opts = ascii_printer.Options{ .origins = origins, .memory_ssa = memory_ssa };
 
-    if (res.args.hir != 0) try emit(io, ascii_printer.printHir, .{ cfg, gpa, ascii_opts });
-    if (res.args.@"live-ranges" != 0) try emit(io, live_ranges_printer.print, .{ cfg, gpa });
-    if (res.args.regalloc) |num_regs| try emit(io, allocation_printer.print, .{ cfg, gpa, num_regs });
-    if (res.args.lir != 0) {
-        if (origins) try emit(io, vm_interp.dumpOrigins, .{ gpa, environ, cfg }) else try emit(io, vm_interp.dump, .{ gpa, environ, cfg });
+    if (res.args.hir != 0 or res.args.@"live-ranges" != 0 or res.args.regalloc != 0) {
+        const cfg = try proc.compileCFG(alloc, src, path);
+
+        if (res.args.hir != 0) try emit(io, ascii_printer.printHir, .{ cfg, gpa, ascii_opts });
+        if (res.args.@"live-ranges" != 0) try emit(io, live_ranges_printer.print, .{ cfg, gpa });
+        if (res.args.regalloc) |num_regs| try emit(io, allocation_printer.print, .{ cfg, gpa, num_regs });
     }
-    if (res.args.cfg) |format| switch (format) {
-        .iongraph => try emit(io, IonGraph.print, .{ cfg, gpa }),
-        // The same printer `--hir` uses, so it takes the same modifiers.
-        .ascii => try emit(io, ascii_printer.printHir, .{ cfg, gpa, ascii_opts }),
-    };
+    if (res.args.lir != 0) {
+        const cfg = try proc.compileCFG(alloc, src, path);
+        if (origins) {
+            try emit(io, vm_interp.dumpOrigins, .{ gpa, environ, cfg });
+        } else {
+            try emit(io, vm_interp.dump, .{ gpa, environ, cfg });
+        }
+    }
+
+    if (res.args.cfg) |format| {
+        const cfg = try proc.compileCFG(alloc, src, path);
+        switch (format) {
+            .iongraph => try emit(io, IonGraph.print, .{ cfg, gpa }),
+            // The same printer `--hir` uses, so it takes the same modifiers.
+            .ascii => try emit(io, ascii_printer.printHir, .{ cfg, gpa, ascii_opts }),
+        }
+    }
 }
 
 /// Run one printer against stdout: set up a buffered writer, call `print_fn`

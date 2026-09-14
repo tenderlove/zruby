@@ -137,10 +137,16 @@ pub const Process = struct {
         return self.vm.rt.constGet(id);
     }
 
+    pub fn compileCFG(_: *Process, mem: std.mem.Allocator, code: []const u8, path: []const u8) !*Function {
+        return try Compiler.compileCFG(mem, code, path);
+    }
+
+    // Compile string to ISeq
     pub fn compileString(self: *Process, mem: std.mem.Allocator, code: []const u8) !Value {
         return try Compiler.compileString(mem, self.vm.rt, code);
     }
 
+    // Compile file to ISeq
     pub fn compileFile(self: *Process, mem: std.mem.Allocator, io: std.Io, path: []const u8) !Value {
         return try Compiler.compileFile(mem, self.vm.rt, io, path);
     }

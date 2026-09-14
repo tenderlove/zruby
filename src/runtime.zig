@@ -207,10 +207,10 @@ pub const Runtime = struct {
 
     vm: ?*VM = null,
 
-    pub fn init(mem: std.mem.Allocator, thegc: *Gc) !*Runtime {
+    pub fn init(mem: std.mem.Allocator, heap: *Heap) !*Runtime {
         const rt = try mem.create(Runtime);
         errdefer mem.destroy(rt);
-        rt.* = .{ .mem = mem, .heap = try Heap.init(mem, thegc), .shapes = try ShapeTree.init() };
+        rt.* = .{ .mem = mem, .heap = heap, .shapes = try ShapeTree.init() };
         object.seedHashSalt();
         return rt;
     }

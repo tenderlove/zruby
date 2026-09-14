@@ -10,6 +10,7 @@ const Value = @import("../value.zig").Value;
 const vm_interp = @import("../backends/vm/interpreter.zig");
 const lir = @import("../backends/vm/lir.zig");
 const Runtime = @import("../runtime.zig").Runtime;
+const Function = function.Function;
 
 const c = @import("prism_c");
 
@@ -55,6 +56,13 @@ pub const Compiler = struct {
         defer arena.deinit();
         const alloc = arena.allocator();
 
+        const cfg = try compileCFG(alloc, code, path);
+        defer cfg.deinit();
+
+        return try vm_interp.encode(allocator, rt, cfg);
+    }
+
+    pub fn compileCFG(alloc: std.mem.Allocator, code: []const u8, path: []const u8) !*Function {
         const parser = try prism.Prism.newParserCtx(alloc);
         parser.init(code, code.len, null);
         defer parser.deinit();
@@ -66,10 +74,7 @@ pub const Compiler = struct {
         const cc = try Compiler.init(alloc, parser, path);
         defer cc.deinit(alloc);
 
-        const cfg = try cc.compile(&scope_node);
-        defer cfg.deinit();
-
-        return try vm_interp.encode(allocator, rt, cfg);
+        return try cc.compile(&scope_node);
     }
 
     pub fn init(allocator: std.mem.Allocator, parser: *prism.Prism, path: []const u8) !*Compiler {
