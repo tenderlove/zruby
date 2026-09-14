@@ -339,8 +339,8 @@ fn lineAt(iseq: Value, pc: usize) ?u32 {
 test "an ISeq's four inline regions size independently" {
     var gc = try Gc.init(testing.allocator);
     defer gc.deinit(testing.allocator);
-    var heap = Heap.init(gc);
-    defer heap.deinit();
+    var heap = try Heap.init(testing.allocator, gc);
+    defer heap.deinit(testing.allocator);
 
     const words = [_]u64{ 0, 0, 0, 0 };
     const syms = [_]SymbolId{ @fromBackingInt(@intCast(1)), @fromBackingInt(@intCast(2)), @fromBackingInt(@intCast(3)) };
@@ -355,11 +355,11 @@ test "an ISeq's four inline regions size independently" {
     try program.row(testing.allocator, .{ .pc = 3, .line = 9, .column = 0 });
     const none = Value.absent;
 
-    const small = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, syms[0..1], &.{}, none, none, .{}, .{}, none);
-    const more_words = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..4], none, none, syms[0..1], &.{}, none, none, .{}, .{}, none);
-    const more_syms = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, syms[0..3], &.{}, none, none, .{}, .{}, none);
-    const with_rows = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, syms[0..1], rows[0..2], none, none, .{}, .{}, none);
-    const with_origins = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..4], none, none, syms[0..1], rows[0..2], none, none, .{
+    const small = try RISeq.init(heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, syms[0..1], &.{}, none, none, .{}, .{}, none);
+    const more_words = try RISeq.init(heap, @fromBackingInt(@intCast(0)), words[0..4], none, none, syms[0..1], &.{}, none, none, .{}, .{}, none);
+    const more_syms = try RISeq.init(heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, syms[0..3], &.{}, none, none, .{}, .{}, none);
+    const with_rows = try RISeq.init(heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, syms[0..1], rows[0..2], none, none, .{}, .{}, none);
+    const with_origins = try RISeq.init(heap, @fromBackingInt(@intCast(0)), words[0..4], none, none, syms[0..1], rows[0..2], none, none, .{
         .path = @fromBackingInt(@intCast(7)),
         .program = program.bytes.items,
     }, .{}, none);
@@ -400,7 +400,7 @@ test "an ISeq's four inline regions size independently" {
         .{ .start_pc = 1, .end_pc = 2, .handler_pc = 3, .kind = .rescue },
         .{ .start_pc = 2, .end_pc = 4, .handler_pc = 5, .kind = .ensure },
     };
-    const with_mixed = try RISeq.init(&heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, syms[0..1], mixed[0..2], none, none, .{}, .{}, none);
+    const with_mixed = try RISeq.init(heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, syms[0..1], mixed[0..2], none, none, .{}, .{}, none);
     try testing.expect(!with_mixed.cast(RISeq).ensureCovers(1));
     try testing.expect(with_mixed.cast(RISeq).ensureCovers(3));
     // Exclusive `end_pc` here too.

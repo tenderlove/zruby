@@ -116,10 +116,10 @@ const RString = @import("string.zig").RString;
 test "a handle reads through its slot, so a relocation is visible to the holder" {
     var gc = try Gc.init(testing.allocator);
     defer gc.deinit(testing.allocator);
-    var heap = Heap.init(gc);
-    defer heap.deinit();
+    var heap = try Heap.init(testing.allocator, gc);
+    defer heap.deinit(testing.allocator, );
 
-    const v = try RString.init(&heap, "held", Value.absent);
+    const v = try RString.init(heap, "held", Value.absent);
 
     const scope = heap.scope();
     defer scope.release();
@@ -130,7 +130,7 @@ test "a handle reads through its slot, so a relocation is visible to the holder"
     // the slot it was handed, and the handle — which re-reads it — follows. A
     // by-value copy like `v` is what cannot follow, which is the whole reason
     // this indirection exists.
-    const moved = try RString.init(&heap, "moved", Value.absent);
+    const moved = try RString.init(heap, "moved", Value.absent);
     held.set(moved);
     try testing.expectEqual(moved, held.get());
     try testing.expect(held.get() != v);
@@ -139,8 +139,8 @@ test "a handle reads through its slot, so a relocation is visible to the holder"
 test "release restores the mark, so nesting drops the inner scope only" {
     var gc = try Gc.init(testing.allocator);
     defer gc.deinit(testing.allocator);
-    var heap = Heap.init(gc);
-    defer heap.deinit();
+    var heap = try Heap.init(testing.allocator, gc);
+    defer heap.deinit(testing.allocator);
 
     const outer = heap.scope();
     defer outer.release();
@@ -165,8 +165,8 @@ test "release restores the mark, so nesting drops the inner scope only" {
 test "holdIf roots a Value and passes a non-reference through" {
     var gc = try Gc.init(testing.allocator);
     defer gc.deinit(testing.allocator);
-    var heap = Heap.init(gc);
-    defer heap.deinit();
+    var heap = try Heap.init(testing.allocator, gc);
+    defer heap.deinit(testing.allocator);
 
     const scope = heap.scope();
     defer scope.release();
@@ -185,8 +185,8 @@ test "holdIf roots a Value and passes a non-reference through" {
 test "the handle stack is what the root walk sees" {
     var gc = try Gc.init(testing.allocator);
     defer gc.deinit(testing.allocator);
-    var heap = Heap.init(gc);
-    defer heap.deinit();
+    var heap = try Heap.init(testing.allocator, gc);
+    defer heap.deinit(testing.allocator);
 
     const scope = heap.scope();
     defer scope.release();
@@ -194,9 +194,9 @@ test "the handle stack is what the root walk sees" {
     // Two references and an immediate. A constructor holds whatever it was
     // handed without testing it, so an immediate in a slot is ordinary — the
     // walkers filter, the callers do not.
-    _ = scope.holdRef(try RString.init(&heap, "a", Value.absent));
+    _ = scope.holdRef(try RString.init(heap, "a", Value.absent));
     _ = scope.holdRef(Value.fromInt(41));
-    _ = scope.holdRef(try RString.init(&heap, "b", Value.absent));
+    _ = scope.holdRef(try RString.init(heap, "b", Value.absent));
 
     var refs: usize = 0;
     for (heap.handleStack().handles[0..heap.handleStack().len]) |*slot| {

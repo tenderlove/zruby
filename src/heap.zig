@@ -18,8 +18,10 @@ pub const Heap = struct {
     default_handles: HandleStack = .{},
     allocation_count: u64 = 0,
 
-    pub fn init(gc: *Gc) Heap {
-        return .{ .gc = gc };
+    pub fn init(mem: std.mem.Allocator, gc: *Gc) !*Heap {
+        const heap = try mem.create(Heap);
+        heap.* = .{ .gc = gc };
+        return heap;
     }
 
     /// The stack `scope`/`Local` operate on: the running thread's, or the default.
@@ -53,11 +55,12 @@ pub const Heap = struct {
     /// Teardown. The `Gc` owns every object cell and frees them in its own `deinit`,
     /// and the handle stack is inline, so there is no memory to release here — only a
     /// registration to withdraw.
-    pub fn deinit(self: *Heap) void {
+    pub fn deinit(self: *Heap, mem: std.mem.Allocator) void {
         // Paired with a `Gc.registerHeap`, if the caller made one. A VM doesn't:
         // `VM.forEachRoot` walks these handles itself. Identity-checked on the way
         // out, so a heap going away cannot unroot one that registered after it.
         self.gc.unregisterHeap(self);
+        mem.destroy(self);
     }
 
     /// Allocate one raw object cell of `size` bytes from the collector — the

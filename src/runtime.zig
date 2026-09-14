@@ -104,7 +104,7 @@ pub const Runtime = struct {
 
     mem: std.mem.Allocator,
     gc: *Gc,
-    heap: Heap,
+    heap: *Heap,
     booting: bool = true,
     symbols: SymbolTable = .{},
     /// Ivar layouts. Per-`Runtime` because its edges are keyed by `SymbolId`,
@@ -214,7 +214,7 @@ pub const Runtime = struct {
         rt.* = .{ .mem = mem, .gc = gc, .heap = undefined, .shapes = undefined };
         rt.shapes = try ShapeTree.init();
         // `heap` holds `&rt.gc`, which is stable because `rt` is heap-allocated.
-        rt.heap = Heap.init(rt.gc);
+        rt.heap = try Heap.init(mem, rt.gc);
         object.seedHashSalt();
         return rt;
     }
@@ -239,11 +239,11 @@ pub const Runtime = struct {
         self.cClass = try self.bootClass(self.cObject, "Object", self.cModule);
         self.cString = try self.bootClass(self.cObject, "String", self.cObject);
 
-        self.cBasicObject.cast(ObjectHeader).setClass(&self.heap, self.cClass);
-        self.cObject.cast(ObjectHeader).setClass(&self.heap, self.cClass);
-        self.cModule.cast(ObjectHeader).setClass(&self.heap, self.cClass);
-        self.cClass.cast(ObjectHeader).setClass(&self.heap, self.cClass);
-        self.cString.cast(ObjectHeader).setClass(&self.heap, self.cClass);
+        self.cBasicObject.cast(ObjectHeader).setClass(self.heap, self.cClass);
+        self.cObject.cast(ObjectHeader).setClass(self.heap, self.cClass);
+        self.cModule.cast(ObjectHeader).setClass(self.heap, self.cClass);
+        self.cClass.cast(ObjectHeader).setClass(self.heap, self.cClass);
+        self.cString.cast(ObjectHeader).setClass(self.heap, self.cClass);
 
         try self.nameClass(&self.cBasicObject, "BasicObject");
         try self.nameClass(&self.cObject, "Object");
@@ -297,7 +297,7 @@ pub const Runtime = struct {
         self.eRegexpError = try self.defineClass("RegexpError", self.eStandardError);
 
         // The outermost lexical scope, now that there is an `Object` for it to name.
-        self.top_cref = try RCRef.init(&self.heap, self.cObject, Value.qnil, .public);
+        self.top_cref = try RCRef.init(self.heap, self.cObject, Value.qnil, .public);
 
         self.id_initialize = try self.intern("initialize");
         self.id_hash = try self.intern("hash");
@@ -331,7 +331,7 @@ pub const Runtime = struct {
 
         self.mRubyVM = try self.defineModule("RubyVM");
         self.cFrozenCore = try self.defineClassUnder(self.mRubyVM, "FrozenCore", self.cBasicObject);
-        self.frozen_core = try RObject.init(&self.heap, self.cFrozenCore);
+        self.frozen_core = try RObject.init(self.heap, self.cFrozenCore);
         self.frozen_core.freeze();
         try self.undefAllocFunc(self.cFrozenCore);
         try self.defineMethod(self.cFrozenCore, "raise", RException.kernelRaise);
@@ -343,8 +343,8 @@ pub const Runtime = struct {
 
         // `$stdout` / `$stderr`: IO objects over fds 1 and 2, so builtin `puts`
         // and `print` can write through the object model.
-        try self.globalSet(try self.intern("$stdout"), try IO.RIO.init(&self.heap, self.cIO, 1, false));
-        try self.globalSet(try self.intern("$stderr"), try IO.RIO.init(&self.heap, self.cIO, 2, false));
+        try self.globalSet(try self.intern("$stdout"), try IO.RIO.init(self.heap, self.cIO, 1, false));
+        try self.globalSet(try self.intern("$stderr"), try IO.RIO.init(self.heap, self.cIO, 2, false));
         try self.globalSet(try self.intern("$VERBOSE"), Value.qfalse);
         try self.undefAllocFunc(self.cNilClass);
         try self.undefAllocFunc(self.cTrueClass);
@@ -405,11 +405,11 @@ pub const Runtime = struct {
     /// so a collection there relocates the class and the store lands in a freed cell.
     fn nameClass(self: *Runtime, slot: *Value, name: []const u8) !void {
         const path = try self.newString(name);
-        slot.*.cast(RClass).setClasspath(&self.heap, path);
+        slot.*.cast(RClass).setClasspath(self.heap, path);
     }
 
     fn classBoot(self: *Runtime, name: Value, super: Value) !Value {
-        const cls = try RClass.init(&self.heap, name, super, self.cClass);
+        const cls = try RClass.init(self.heap, name, super, self.cClass);
         // A class with no `initialize` of its own still allocates for the inherited
         // one, and `methodTableSet` will never run for it.
         self.recomputeIvarEstimate(cls);
@@ -417,7 +417,7 @@ pub const Runtime = struct {
     }
 
     fn moduleBoot(self: *Runtime, name: Value) !Value {
-        return try RClass.initModule(&self.heap, name, self.cModule);
+        return try RClass.initModule(self.heap, name, self.cModule);
     }
 
     pub fn intern(self: *Runtime, string: []const u8) !SymbolId {
@@ -479,9 +479,9 @@ pub const Runtime = struct {
         }
 
         const sm = scope.holdRef(super_meta);
-        const meta = try RClass.initSingleton(&self.heap, sm.get(), self.cClass, obj.get());
+        const meta = try RClass.initSingleton(self.heap, sm.get(), self.cClass, obj.get());
         // The allocation above may have moved `obj`; re-read before writing it.
-        obj.get().cast(ObjectHeader).setClass(&self.heap, meta);
+        obj.get().cast(ObjectHeader).setClass(self.heap, meta);
         return meta;
     }
 
@@ -580,8 +580,8 @@ pub const Runtime = struct {
 
             // `initIClass` holds both arguments, so reading them here is safe; `insert`
             // is re-read after it returns.
-            const ic = try RClass.initIClass(&self.heap, owner, insert.get().cast(RClass).super);
-            insert.get().cast(RClass).setSuper(&self.heap, ic);
+            const ic = try RClass.initIClass(self.heap, owner, insert.get().cast(RClass).super);
+            insert.get().cast(RClass).setSuper(self.heap, ic);
             insert.set(ic);
         }
 
@@ -590,7 +590,7 @@ pub const Runtime = struct {
     }
 
     pub fn constSet(self: *Runtime, class: Value, id: SymbolId, val: Value) !void {
-        try class.cast(RClass).constSet(&self.heap, id, val);
+        try class.cast(RClass).constSet(self.heap, id, val);
     }
 
     pub fn defineConst(self: *Runtime, name: []const u8, value: Value) !Value {
@@ -633,9 +633,9 @@ pub const Runtime = struct {
         defer scope.release();
         const held = scope.holdRef(val);
         if (!self.global_variables.isHeapObject()) {
-            self.global_variables = try hash.SymbolIdHash.init(&self.heap, 4, Value.absent);
+            self.global_variables = try hash.SymbolIdHash.init(self.heap, 4, Value.absent);
         }
-        try self.global_variables.cast(hash.SymbolIdHash).put(&self.symbols, &self.heap, id, held.get());
+        try self.global_variables.cast(hash.SymbolIdHash).put(&self.symbols, self.heap, id, held.get());
     }
 
     /// Apply a `-I` path spec: split it on `:`, expand each entry, and push the
@@ -658,7 +658,7 @@ pub const Runtime = struct {
             // newString allocates and can move $LOAD_PATH, so materialize the string
             // (rooted via the scope) before taking the array pointer for push.
             const str = scope.holdRef(try self.newString(dir));
-            try load_path.get().cast(RArray).push(&self.heap, str.get());
+            try load_path.get().cast(RArray).push(self.heap, str.get());
         }
     }
 
@@ -735,7 +735,7 @@ pub const Runtime = struct {
         // Doubling, floored at 4: a constructor setting three ivars should allocate
         // once. Capped at 255 because a shape's `field_count` is a u8.
         const want: u8 = @intCast(@min(255, @max(4, @as(u16, index) + 1, have * 2)));
-        const fresh = scope.holdRef(try RFields.init(&self.heap, want));
+        const fresh = scope.holdRef(try RFields.init(self.heap, want));
 
         {
             // Copy through the barrier one slot at a time: values moving into a fresh
@@ -904,13 +904,13 @@ pub const Runtime = struct {
         const cls = scope.holdRef(class);
 
         const def = scope.holdRef(switch (spec) {
-            .native => |n| try RMethodDef.initNative(&self.heap, n.func, n.arity, id),
-            .iseq => |i| try RMethodDef.initISeq(&self.heap, i.iseq, i.cref, id),
-            .frame_special => |f| try RMethodDef.initFrameSpecial(&self.heap, f.kind, f.arity, id),
-            .zsuper => try RMethodDef.initZSuper(&self.heap, id),
+            .native => |n| try RMethodDef.initNative(self.heap, n.func, n.arity, id),
+            .iseq => |i| try RMethodDef.initISeq(self.heap, i.iseq, i.cref, id),
+            .frame_special => |f| try RMethodDef.initFrameSpecial(self.heap, f.kind, f.arity, id),
+            .zsuper => try RMethodDef.initZSuper(self.heap, id),
             .existing => |d| d,
         });
-        const entry = scope.holdRef(try RMethod.init(&self.heap, def.get(), cls.get(), id, visibility, self.booting));
+        const entry = scope.holdRef(try RMethod.init(self.heap, def.get(), cls.get(), id, visibility, self.booting));
 
         try self.methodTableSet(cls.get(), id, entry.get());
     }
@@ -922,8 +922,8 @@ pub const Runtime = struct {
         const scope = self.heap.scope();
         defer scope.release();
         const cr = scope.holdRef(cref);
-        const def = scope.holdRef(try RMethodDef.initISeq(&self.heap, iseq, cr.get(), RMethod.no_name));
-        return RMethod.init(&self.heap, def.get(), cr.get().cast(RCRef).crefClass(), RMethod.no_name, .public, self.booting);
+        const def = scope.holdRef(try RMethodDef.initISeq(self.heap, iseq, cr.get(), RMethod.no_name));
+        return RMethod.init(self.heap, def.get(), cr.get().cast(RCRef).crefClass(), RMethod.no_name, .public, self.booting);
     }
 
     pub fn aliasMethod(self: *Runtime, class: Value, alias_id: SymbolId, original_id: SymbolId) !void {
@@ -1014,7 +1014,7 @@ pub const Runtime = struct {
             break :create created;
         };
 
-        const cref = scope.holdRef(try RCRef.init(&self.heap, cls.get(), outer.get(), .public));
+        const cref = scope.holdRef(try RCRef.init(self.heap, cls.get(), outer.get(), .public));
         return try self.newFrameEntry(seq.get(), cref.get());
     }
 
@@ -1067,7 +1067,7 @@ pub const Runtime = struct {
         // Give the class its metaclass now.
         _ = try self.singletonClassOf(cls.get());
 
-        const cref = scope.holdRef(try RCRef.init(&self.heap, cls.get(), outer.get(), .public));
+        const cref = scope.holdRef(try RCRef.init(self.heap, cls.get(), outer.get(), .public));
         return try self.newFrameEntry(seq.get(), cref.get());
     }
 
@@ -1080,7 +1080,7 @@ pub const Runtime = struct {
 
         const sclass = scope.holdRef(try self.singletonClassOf(r.get()));
 
-        const cref = scope.holdRef(try RCRef.init(&self.heap, sclass.get(), outer.get(), .public));
+        const cref = scope.holdRef(try RCRef.init(self.heap, sclass.get(), outer.get(), .public));
         return try self.newFrameEntry(seq.get(), cref.get());
     }
 
@@ -1099,10 +1099,10 @@ pub const Runtime = struct {
         // The method table is a stable `SymbolIdHash` handle — its own backing grows
         // internally on `put`, so unlike `constSet` we never repoint `method_table`.
         if (!cls.ptr().method_table.isHeapObject()) {
-            const mt = try hash.SymbolIdHash.init(&self.heap, 4, Value.absent);
+            const mt = try hash.SymbolIdHash.init(self.heap, 4, Value.absent);
             self.heap.writeRef(cls.get(), &cls.ptr().method_table, mt);
         }
-        try cls.ptr().method_table.cast(hash.SymbolIdHash).put(&self.symbols, &self.heap, id, meth.get());
+        try cls.ptr().method_table.cast(hash.SymbolIdHash).put(&self.symbols, self.heap, id, meth.get());
 
         if (id == self.id_initialize) self.recomputeIvarEstimate(cls.get());
     }
@@ -1371,27 +1371,27 @@ pub const Runtime = struct {
     }
 
     pub fn newString(self: *Runtime, bytes: []const u8) !Value {
-        return RString.init(&self.heap, bytes, self.cString);
+        return RString.init(self.heap, bytes, self.cString);
     }
 
     pub fn newStringIn(self: *Runtime, bytes: []const u8, enc: encoding.Index) !Value {
-        return RString.initIn(&self.heap, bytes, self.cString, enc);
+        return RString.initIn(self.heap, bytes, self.cString, enc);
     }
 
     /// A frozen string literal, for an ISeq's constant pool.
     pub fn newFrozenString(self: *Runtime, bytes: []const u8) !Value {
-        return RString.initFrozen(&self.heap, bytes, self.cString);
+        return RString.initFrozen(self.heap, bytes, self.cString);
     }
 
     pub fn newFrozenStringIn(self: *Runtime, bytes: []const u8, enc: encoding.Index) !Value {
-        return RString.initFrozenIn(&self.heap, bytes, self.cString, enc);
+        return RString.initFrozenIn(self.heap, bytes, self.cString, enc);
     }
 
     /// Build an exception of `class` with `message`, for a raise from Zig. `class` is
     /// whatever `raise` was handed, so it is checked here rather than trusted.
     pub fn newException(self: *Runtime, class: Value, message: Value) !Value {
         if (!class.isClass()) return self.raiseWith(self.eTypeError, "exception class/object expected");
-        return RException.init(&self.heap, class, message);
+        return RException.init(self.heap, class, message);
     }
 
     pub fn isExceptionInstance(self: *const Runtime, v: Value) bool {
@@ -1416,7 +1416,7 @@ pub const Runtime = struct {
         // report than the allocation failure itself, so let it propagate: an
         // out-of-memory during a raise is not a Ruby-level condition.
         const msg = self.newString(message) catch |err| return err;
-        self.errinfo = RException.init(&self.heap, cls.get(), msg) catch |err| return err;
+        self.errinfo = RException.init(self.heap, cls.get(), msg) catch |err| return err;
         return error.RubyException;
     }
 
@@ -1519,27 +1519,27 @@ pub const Runtime = struct {
     }
 
     pub fn dupString(self: *Runtime, src: Value) !Value {
-        return RString.initFrom(&self.heap, src, self.cString);
+        return RString.initFrom(self.heap, src, self.cString);
     }
 
     pub fn dupArray(self: *Runtime, src: Value) !Value {
-        return RArray.dup(&self.heap, src);
+        return RArray.dup(self.heap, src);
     }
 
     pub fn dupFrozenString(self: *Runtime, src: Value) !Value {
-        return RString.initFrozenFrom(&self.heap, src, self.cString);
+        return RString.initFrozenFrom(self.heap, src, self.cString);
     }
 
     pub fn newArray(self: *Runtime, cap: usize) !Value {
-        return RArray.init(&self.heap, cap, self.cArray);
+        return RArray.init(self.heap, cap, self.cArray);
     }
 
     pub fn newRange(self: *Runtime, begin: Value, end: Value, exclude_end: bool) !Value {
-        return RRange.init(&self.heap, self.cRange, begin, end, exclude_end);
+        return RRange.init(self.heap, self.cRange, begin, end, exclude_end);
     }
 
     pub fn newHash(self: *Runtime, cap: usize) !Value {
-        return RHash.init(&self.heap, cap, self.cHash);
+        return RHash.init(self.heap, cap, self.cHash);
     }
 
     pub fn forEachRoot(self: *Runtime, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *Value) void) void {
@@ -1566,7 +1566,7 @@ pub const Runtime = struct {
     pub fn gcForFd(self: *Runtime) void {
         if (build_options.gc_backend == .zig) {
             if (self.gc.root_walk != null) {
-                const stats = self.gc.collectRegistered(&self.heap);
+                const stats = self.gc.collectRegistered(self.heap);
                 self.gc.afterCollect(stats.live);
             }
         } else {
@@ -1591,7 +1591,7 @@ pub const Runtime = struct {
         // Frees the registry array only; the ECs it points at are owned by the VM
         // (main_ec) and by their fibers.
         self.scheduler.deinit(self.mem);
-        self.heap.deinit();
+        self.heap.deinit(self.mem);
         self.gc.deinit(self.mem);
         self.mem.destroy(self);
     }

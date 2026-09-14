@@ -675,11 +675,11 @@ pub fn scan(rt: *Runtime, recv: Value, pattern: Value) Error!Value {
             const inner = scope.holdRef(try rt.newArray(ngroups - 1));
             for (groups.items[i * (ngroups - 1) ..][0 .. ngroups - 1]) |g| {
                 const v = if (g[0] > g[1]) Value.qnil else try RString.substr(rt, subject.get(), g[0], g[1] - g[0]);
-                try inner.get().cast(RArray).push(&rt.heap, v);
+                try inner.get().cast(RArray).push(rt.heap, v);
             }
             break :blk inner.get();
         };
-        try arr.get().cast(RArray).push(&rt.heap, item);
+        try arr.get().cast(RArray).push(rt.heap, item);
     }
     return arr.get();
 }
@@ -713,7 +713,7 @@ pub fn split(rt: *Runtime, recv: Value, pattern: Value, limit: i64) Error!Value 
     const arr = scope.holdRef(try rt.newArray(found.items.len));
     for (found.items) |r| {
         const v = if (r[0] > r[1]) Value.qnil else try RString.substr(rt, subject.get(), r[0], r[1] - r[0]);
-        try arr.get().cast(RArray).push(&rt.heap, v);
+        try arr.get().cast(RArray).push(rt.heap, v);
     }
     return arr.get();
 }
@@ -899,7 +899,7 @@ fn groupArray(rt: *Runtime, md: *RMatchData, first: usize) Error!Value {
     var i = first;
     while (i < n) : (i += 1) {
         const s = try held_md.get().cast(RMatchData).group(rt, i);
-        try out.get().cast(RArray).push(&rt.heap, s);
+        try out.get().cast(RArray).push(rt.heap, s);
     }
     return out.get();
 }

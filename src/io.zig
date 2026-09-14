@@ -120,7 +120,7 @@ pub fn builtinFileOpen(rt: *Runtime, args: []const Value) Error!Value {
     var attempt: u8 = 0;
     while (true) {
         const fd = open(@ptrCast(&pathbuf), oflag, @as(c_uint, 0o644));
-        if (fd >= 0) return RIO.init(&rt.heap, rt.cFile, fd, true);
+        if (fd >= 0) return RIO.init(rt.heap, rt.cFile, fd, true);
 
         const e = std.c.errno(fd);
         if ((e == .MFILE or e == .NFILE) and attempt < 3) {

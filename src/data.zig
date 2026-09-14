@@ -150,9 +150,9 @@ fn newWrapped(freed_flag: *bool) !*Wrapped {
 test "a data object reports its payload's reference slots, and only the references" {
     var gc = try Gc.init(testing.allocator);
     defer gc.deinit(testing.allocator);
-    var heap = Heap.init(gc);
-    defer heap.deinit();
-    gc.registerHeap(&heap);
+    var heap = try Heap.init(testing.allocator, gc);
+    defer heap.deinit(testing.allocator);
+    gc.registerHeap(heap);
 
     var freed = false;
     const w = try newWrapped(&freed);
@@ -160,16 +160,16 @@ test "a data object reports its payload's reference slots, and only the referenc
     const scope = heap.scope();
     defer scope.release();
 
-    const klass = scope.holdRef(try RClass.init(&heap, Value.qnil, Value.absent, Value.absent));
-    const obj = scope.holdRef(try RData.init(&heap, klass.get(), &Wrapped.dtype, w));
+    const klass = scope.holdRef(try RClass.init(heap, Value.qnil, Value.absent, Value.absent));
+    const obj = scope.holdRef(try RData.init(heap, klass.get(), &Wrapped.dtype, w));
 
     // Through `Heap.writeRef`, exactly like a field inside a cell. A payload slot
     // is off-heap, but the *edge* is owned by the data object, and a generational
     // plan reaches it by re-scanning that object out of its remembered set. A raw
     // `w.refs[0] =` here is the bug `-Dgc-verify-barriers` exists to catch.
-    heap.writeRef(obj.get(), &w.refs[0], try RString.init(&heap, "a", Value.absent));
+    heap.writeRef(obj.get(), &w.refs[0], try RString.init(heap, "a", Value.absent));
     heap.writeRef(obj.get(), &w.refs[1], Value.fromInt(7)); // an immediate, deliberately
-    heap.writeRef(obj.get(), &w.refs[2], try RString.init(&heap, "b", Value.absent));
+    heap.writeRef(obj.get(), &w.refs[2], try RString.init(heap, "b", Value.absent));
 
     var slots: [8]*Value = undefined;
     var count: usize = 0;
@@ -212,23 +212,23 @@ test "a payload's references keep their objects alive, and follow them when they
     var gc = try Gc.init(testing.allocator);
     defer gc.deinit(testing.allocator);
     gc.gc_compact = true; // relocate every survivor, so a stale slot is fatal
-    var heap = Heap.init(gc);
-    defer heap.deinit();
+    var heap = try Heap.init(testing.allocator, gc);
+    defer heap.deinit(testing.allocator);
 
     var freed = false;
     const w = try newWrapped(&freed);
 
     const scope = heap.scope();
     defer scope.release();
-    const obj = scope.holdRef(try RData.init(&heap, Value.qnil, &Wrapped.dtype, w));
-    heap.writeRef(obj.get(), &w.refs[0], try RString.init(&heap, "payload", Value.absent));
+    const obj = scope.holdRef(try RData.init(heap, Value.qnil, &Wrapped.dtype, w));
+    heap.writeRef(obj.get(), &w.refs[0], try RString.init(heap, "payload", Value.absent));
 
     // Nothing but the payload names this string. If `mark` were not traced it
     // would be swept here; if it reported a copy rather than a slot, the
     // relocation below would leave `refs[0]` naming a poisoned cell.
     const before = w.refs[0];
     var roots = SlotRoots{ .slots = &.{} };
-    _ = gc.collect(&heap, &roots);
+    _ = gc.collect(heap, &roots);
 
     const after = obj.get().cast(RData).data.?;
     const moved: *Wrapped = @ptrCast(@alignCast(after));
@@ -241,8 +241,8 @@ test "free runs when the object dies, exactly once, and never for a live one" {
 
     var gc = try Gc.init(testing.allocator);
     defer gc.deinit(testing.allocator);
-    var heap = Heap.init(gc);
-    defer heap.deinit();
+    var heap = try Heap.init(testing.allocator, gc);
+    defer heap.deinit(testing.allocator);
 
     const before = Wrapped.frees;
     var live_freed = false;
@@ -250,12 +250,12 @@ test "free runs when the object dies, exactly once, and never for a live one" {
 
     const scope = heap.scope();
     defer scope.release();
-    const live = scope.holdRef(try RData.init(&heap, Value.qnil, &Wrapped.dtype, try newWrapped(&live_freed)));
+    const live = scope.holdRef(try RData.init(heap, Value.qnil, &Wrapped.dtype, try newWrapped(&live_freed)));
     // Held by nothing: unreachable the moment it is returned.
-    _ = try RData.init(&heap, Value.qnil, &Wrapped.dtype, try newWrapped(&dead_freed));
+    _ = try RData.init(heap, Value.qnil, &Wrapped.dtype, try newWrapped(&dead_freed));
 
     var roots = SlotRoots{ .slots = &.{} };
-    _ = gc.collect(&heap, &roots);
+    _ = gc.collect(heap, &roots);
 
     try testing.expect(dead_freed);
     try testing.expect(!live_freed);
@@ -263,7 +263,7 @@ test "free runs when the object dies, exactly once, and never for a live one" {
 
     // A second collection must not re-free the one already gone, nor free the
     // survivor, which the handle still roots.
-    _ = gc.collect(&heap, &roots);
+    _ = gc.collect(heap, &roots);
     try testing.expectEqual(before + 1, Wrapped.frees);
     try testing.expect(!live_freed);
 
@@ -278,8 +278,8 @@ test "teardown frees what is still live, and a finalized object is inert" {
     var freed = false;
     {
         var gc = try Gc.init(testing.allocator);
-        var heap = Heap.init(gc);
-        const obj = try RData.init(&heap, Value.qnil, &Wrapped.dtype, try newWrapped(&freed));
+        var heap = try Heap.init(testing.allocator, gc);
+        const obj = try RData.init(heap, Value.qnil, &Wrapped.dtype, try newWrapped(&freed));
 
         // Freeing by hand leaves the object safe to keep using: no payload, so no
         // references and no size, and a second free is a no-op.
@@ -297,7 +297,7 @@ test "teardown frees what is still live, and a finalized object is inert" {
         }.f);
         try testing.expectEqual(@as(usize, 0), count); // classless, payload gone
 
-        heap.deinit();
+        heap.deinit(testing.allocator);
         gc.deinit(testing.allocator); // must not double-free the payload
     }
 
@@ -305,9 +305,9 @@ test "teardown frees what is still live, and a finalized object is inert" {
     var teardown_freed = false;
     {
         var gc = try Gc.init(testing.allocator);
-        var heap = Heap.init(gc);
-        _ = try RData.init(&heap, Value.qnil, &Wrapped.dtype, try newWrapped(&teardown_freed));
-        heap.deinit();
+        var heap = try Heap.init(testing.allocator, gc);
+        _ = try RData.init(heap, Value.qnil, &Wrapped.dtype, try newWrapped(&teardown_freed));
+        heap.deinit(testing.allocator);
         gc.deinit(testing.allocator);
     }
     try testing.expect(teardown_freed);
@@ -316,15 +316,15 @@ test "teardown frees what is still live, and a finalized object is inert" {
 test "a type with no vtable traces nothing, sizes as zero, and needs no finalizer" {
     var gc = try Gc.init(testing.allocator);
     defer gc.deinit(testing.allocator);
-    var heap = Heap.init(gc);
-    defer heap.deinit();
-    gc.registerHeap(&heap);
+    var heap = try Heap.init(testing.allocator, gc);
+    defer heap.deinit(testing.allocator);
+    gc.registerHeap(heap);
 
     const scope = heap.scope();
     defer scope.release();
 
     var borrowed: u64 = 0xfeed;
-    const obj = scope.holdRef(try RData.init(&heap, Value.qnil, &Inert.dtype, &borrowed));
+    const obj = scope.holdRef(try RData.init(heap, Value.qnil, &Inert.dtype, &borrowed));
 
     try testing.expectEqual(@sizeOf(RData), object.sizeOf(obj.get()));
     try testing.expectEqual(@as(usize, 0), RData.memsize(obj.get()));

@@ -476,9 +476,9 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             // insert is something Ruby permits.
             while (true) {
                 var p = Probe.init(hself);
-                tablePut(&p, ctx, &rt.heap, hkey, hval, h) catch |err| switch (err) {
+                tablePut(&p, ctx, rt.heap, hkey, hval, h) catch |err| switch (err) {
                     error.Full => {
-                        const rebuilt = try rebuild(hself.ptr().table.cast(StHash), &rt.heap);
+                        const rebuilt = try rebuild(hself.ptr().table.cast(StHash), rt.heap);
                         if (rebuilt.raw() != hself.ptr().table.raw()) {
                             rt.heap.writeRef(hself.get(), &hself.ptr().table, rebuilt);
                         }
@@ -554,7 +554,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
 
         /// `Hash.allocate`: an empty hash belonging to the class it was handed.
         fn hashAlloc(rt: *Runtime, class: Value) Error!Value {
-            return Self.init(&rt.heap, 0, class);
+            return Self.init(rt.heap, 0, class);
         }
 
         /// `Hash#initialize`: `Hash.new` leaves the default `nil`, `Hash.new(obj)`
@@ -694,11 +694,11 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             const scope = rt.heap.scope();
             defer scope.release();
             const held = scope.hold(Self, recv);
-            const arr = scope.hold(RArray, try RArray.init(&rt.heap, held.ptr().size(), rt.cArray));
+            const arr = scope.hold(RArray, try RArray.init(rt.heap, held.ptr().size(), rt.cArray));
 
             var it = held.ptr().iterator();
             while (it.next() catch unreachable) |pair| {
-                arr.ptr().pushPresized(&rt.heap, pair.key);
+                arr.ptr().pushPresized(rt.heap, pair.key);
             }
             return arr.get();
         }
@@ -710,7 +710,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             const scope = rt.heap.scope();
             defer scope.release();
             const held = scope.hold(Self, recv);
-            try held.ptr().clear(&rt.heap);
+            try held.ptr().clear(rt.heap);
             return held.get();
         }
 
@@ -727,9 +727,9 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             // the only reference to either half.
             const k = scope.holdRef(pair.key);
             const v = scope.holdRef(pair.value);
-            const arr = try RArray.init(&rt.heap, 2, rt.cArray);
-            arr.cast(RArray).pushPresized(&rt.heap, k.get());
-            arr.cast(RArray).pushPresized(&rt.heap, v.get());
+            const arr = try RArray.init(rt.heap, 2, rt.cArray);
+            arr.cast(RArray).pushPresized(rt.heap, k.get());
+            arr.cast(RArray).pushPresized(rt.heap, v.get());
             return arr;
         }
 
@@ -885,7 +885,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             const scope = rt.heap.scope();
             defer scope.release();
             const s = scope.hold(Self, recv);
-            try s.ptr().clear(&rt.heap);
+            try s.ptr().clear(rt.heap);
             return s.get();
         }
 
@@ -900,11 +900,11 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             // Nothing in the loop allocates — `ArrayBuffer.push` only stores, through a
             // barrier that cannot collect — which is what lets the iterator's raw
             // pointer survive the walk.
-            const arr = scope.hold(RArray, try RArray.init(&rt.heap, s.ptr().size(), rt.cArray));
+            const arr = scope.hold(RArray, try RArray.init(rt.heap, s.ptr().size(), rt.cArray));
 
             var it = s.ptr().iterator();
             while (it.next() catch unreachable) |pair| {
-                arr.ptr().pushPresized(&rt.heap, pair.key);
+                arr.ptr().pushPresized(rt.heap, pair.key);
             }
             return arr.get();
         }
@@ -1273,9 +1273,9 @@ pub fn primCollidingKeys(rt: *Runtime, args: []const Value) Error!Value {
     } else unreachable; // more candidates than bins
 
     // Both are Fixnums, so there is nothing for the allocation below to move.
-    const arr = try RArray.init(&rt.heap, 2, rt.cArray);
-    arr.cast(RArray).pushPresized(&rt.heap, pair[0]);
-    arr.cast(RArray).pushPresized(&rt.heap, pair[1]);
+    const arr = try RArray.init(rt.heap, 2, rt.cArray);
+    arr.cast(RArray).pushPresized(rt.heap, pair[0]);
+    arr.cast(RArray).pushPresized(rt.heap, pair[1]);
     return arr;
 }
 
@@ -1314,9 +1314,9 @@ pub fn primBinCounts(rt: *Runtime, args: []const Value) Error!Value {
         }
     }
 
-    const arr = try RArray.init(&rt.heap, 2, rt.cArray);
-    arr.cast(RArray).pushPresized(&rt.heap, Value.fromInt(live));
-    arr.cast(RArray).pushPresized(&rt.heap, Value.fromInt(deleted));
+    const arr = try RArray.init(rt.heap, 2, rt.cArray);
+    arr.cast(RArray).pushPresized(rt.heap, Value.fromInt(live));
+    arr.cast(RArray).pushPresized(rt.heap, Value.fromInt(deleted));
     return arr;
 }
 

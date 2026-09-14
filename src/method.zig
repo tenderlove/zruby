@@ -222,7 +222,7 @@ pub const RMethod = struct {
         );
 
         return RMethodObj.init(
-            &rt.heap,
+            rt.heap,
             rt.cMethod,
             obj.get(),
             rt.realClassOf(obj.get()),

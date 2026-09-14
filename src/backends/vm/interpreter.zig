@@ -330,7 +330,7 @@ pub const VM = struct {
         }
 
         // We're recording iseq + pc + node id, so 3x frame count.
-        const buf = try ArrayBuffer.init(&self.rt.heap, 3 * count);
+        const buf = try ArrayBuffer.init(self.rt.heap, 3 * count);
         buf.cast(ArrayBuffer).len = 3 * count;
         const slots = buf.cast(ArrayBuffer).slice();
 
@@ -453,7 +453,7 @@ pub const VM = struct {
         var fp = self.ec.fp.?;
         var sp = self.ec.sp;
         var base = fp + frame_header_len;
-        var v = Views.init(&self.rt.heap, &self.ec.stack[fp + frame_method]);
+        var v = Views.init(self.rt.heap, &self.ec.stack[fp + frame_method]);
         var pc: usize = 0;
         const cursor: Cursor = .{ .fp = &fp, .pc = &pc, .base = &base, .sp = &sp, .v = &v };
 
@@ -497,7 +497,7 @@ pub const VM = struct {
                 } else if (obj.isArray()) {
                     const h = scope.hold(RArray, regs[x.recv]);
                     const val = scope.holdRef(regs[x.value]);
-                    _ = try h.ptr().put(&self.rt.heap, regs[x.key], val.get());
+                    _ = try h.ptr().put(self.rt.heap, regs[x.key], val.get());
                 } else {
                     return error.NotImplemented;
                 }
@@ -866,10 +866,10 @@ pub const VM = struct {
                         }
                         // Rest is everything from `lead` on; the callee's prologue pops
                         // the trailing `post` off the end.
-                        const rest = scope.holdRef(try RArray.init(&self.rt.heap, fwd_count - lead, self.rt.cArray));
+                        const rest = scope.holdRef(try RArray.init(self.rt.heap, fwd_count - lead, self.rt.cArray));
                         var i = lead;
                         while (i < fwd_count) : (i += 1) {
-                            try rest.get().cast(RArray).push(&self.rt.heap, Fwd.at(self, fp, fwd_argc, first, i));
+                            try rest.get().cast(RArray).push(self.rt.heap, Fwd.at(self, fp, fwd_argc, first, i));
                         }
                         // Fill lead registers; only overflow→register cases need a move.
                         var k: usize = 0;
@@ -963,12 +963,12 @@ pub const VM = struct {
                         }
                         // The rest is every argument from `lead` on: the leftover
                         // positional prefix (params lead+1..prefix), then the splat tail.
-                        const rest = scope.holdRef(try RArray.init(&self.rt.heap, total - lead, self.rt.cArray));
+                        const rest = scope.holdRef(try RArray.init(self.rt.heap, total - lead, self.rt.cArray));
                         var i = lead + 1;
-                        while (i <= prefix) : (i += 1) try rest.get().cast(RArray).push(&self.rt.heap, regs[lir.arg(@intCast(i))]);
+                        while (i <= prefix) : (i += 1) try rest.get().cast(RArray).push(self.rt.heap, regs[lir.arg(@intCast(i))]);
                         const splat_start: usize = if (lead > prefix) lead - prefix else 0;
                         var j = splat_start;
-                        while (j < held.ptr().len()) : (j += 1) try rest.get().cast(RArray).push(&self.rt.heap, held.ptr().get(@intCast(j)) catch unreachable);
+                        while (j < held.ptr().len()) : (j += 1) try rest.get().cast(RArray).push(self.rt.heap, held.ptr().get(@intCast(j)) catch unreachable);
                         // Fill the positional lead slots the splat provides (lead > prefix).
                         // Clobbers the splat Array's register, but `held` keeps it alive.
                         var k = prefix;
@@ -1377,7 +1377,7 @@ pub const VM = struct {
                 // Operands read out before the allocation, which can move anything
                 // the registers point at and stale `v.children`.
                 regs[x.dst] = try RBlock.init(
-                    &self.rt.heap,
+                    self.rt.heap,
                     self.rt.cProc,
                     v.children[x.child],
                     regs[x.cref],
@@ -1405,7 +1405,7 @@ pub const VM = struct {
                     // ride along dead.
                     self.ec.sp = sp;
                     const len: usize = frame_header_len + @as(usize, frameSlots(self.ec.stack[fp + frame_method]));
-                    const buf = try ArrayBuffer.init(&self.rt.heap, len);
+                    const buf = try ArrayBuffer.init(self.rt.heap, len);
                     buf.cast(ArrayBuffer).len = len;
                     v.reload();
                     // The stack is a GC root, so its slots already reflect anything the
@@ -1707,7 +1707,7 @@ pub const VM = struct {
                 const n = if (argc > x.first) argc - x.first else 0;
                 const scope = self.rt.heap.scope();
                 defer scope.release();
-                const arr = scope.holdRef(try RArray.init(&self.rt.heap, n, self.rt.cArray));
+                const arr = scope.holdRef(try RArray.init(self.rt.heap, n, self.rt.cArray));
                 var i: usize = x.first;
                 while (i < argc) : (i += 1) {
                     const val = if (i < lir.max_args)
@@ -1715,7 +1715,7 @@ pub const VM = struct {
                     else
                         // `+ 1` skips the overflow count slot sitting at `fp - 1`.
                         self.ec.stack[fp - (argc - i + 1)];
-                    try arr.get().cast(RArray).push(&self.rt.heap, val);
+                    try arr.get().cast(RArray).push(self.rt.heap, val);
                 }
                 regs[x.dst] = arr.get();
                 v.reload();
@@ -2597,11 +2597,11 @@ pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, reg
     const children_ref = scope.holdRef(if (func.children.len == 0)
         Value.absent
     else
-        try ArrayBuffer.init(&rt.heap, func.children.len));
+        try ArrayBuffer.init(rt.heap, func.children.len));
     for (func.children) |child| {
         const child_iseq = try encodeWithRegs(mem, rt, child, regs);
         // `.get()` re-derives the buffer, which the recursion above may have moved.
-        children_ref.get().cast(ArrayBuffer).push(&rt.heap, child_iseq);
+        children_ref.get().cast(ArrayBuffer).push(rt.heap, child_iseq);
     }
 
     const compiled = try lir.compileWithRegs(mem, func, regs);
@@ -2632,7 +2632,7 @@ pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, reg
     const consts_ref = scope.holdRef(if (pools.consts.items.len == 0)
         Value.absent
     else
-        try ArrayBuffer.init(&rt.heap, pools.consts.items.len));
+        try ArrayBuffer.init(rt.heap, pools.consts.items.len));
     for (pools.consts.items) |k| {
         const val = switch (k) {
             .imm => |v| v,
@@ -2642,7 +2642,7 @@ pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, reg
             // every evaluation, and a pattern Onigmo rejects raises now.
             .regexp => |x| try RRegexp.init(rt, try rt.newFrozenStringIn(x.bytes, x.enc), x.options),
         };
-        consts_ref.get().cast(ArrayBuffer).push(&rt.heap, val);
+        consts_ref.get().cast(ArrayBuffer).push(rt.heap, val);
     }
 
     // A plain site packs into an immediate; a keyword site's names don't fit one, so it
@@ -2652,13 +2652,13 @@ pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, reg
     const call_infos_ref = scope.holdRef(if (pools.call_infos.items.len == 0)
         Value.absent
     else
-        try ArrayBuffer.init(&rt.heap, pools.call_infos.items.len));
+        try ArrayBuffer.init(rt.heap, pools.call_infos.items.len));
     for (pools.call_infos.items) |entry| {
         const val = if (entry.kw_names.len == 0)
             entry.info.toValue()
         else
-            try RCallInfo.init(&rt.heap, entry.info, entry.kw_names);
-        call_infos_ref.get().cast(ArrayBuffer).push(&rt.heap, val);
+            try RCallInfo.init(rt.heap, entry.info, entry.kw_names);
+        call_infos_ref.get().cast(ArrayBuffer).push(rt.heap, val);
     }
 
     // The callee side of keywords: this method's own declared keyword names, sorted, as
@@ -2666,13 +2666,13 @@ pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, reg
     const kw_names_ref = scope.holdRef(if (func.kw_names.len == 0)
         Value.absent
     else
-        try ArrayBuffer.init(&rt.heap, func.kw_names.len));
+        try ArrayBuffer.init(rt.heap, func.kw_names.len));
     for (func.kw_names) |n| {
-        kw_names_ref.get().cast(ArrayBuffer).push(&rt.heap, Value.fromSymbolId(try rt.intern(n)));
+        kw_names_ref.get().cast(ArrayBuffer).push(rt.heap, Value.fromSymbolId(try rt.intern(n)));
     }
 
     const iseq = try RISeq.init(
-        &rt.heap,
+        rt.heap,
         try rt.intern(func.getName()),
         words.items,
         consts_ref.get(),
@@ -3074,7 +3074,7 @@ fn handEncode(
     const k = scope.holdRef(if (consts.len == 0)
         Value.absent
     else
-        try ArrayBuffer.init(&rt.heap, consts.len));
+        try ArrayBuffer.init(rt.heap, consts.len));
     for (consts) |c| {
         const val = switch (c) {
             .imm => |v| v,
@@ -3084,7 +3084,7 @@ fn handEncode(
             // every evaluation, and a pattern Onigmo rejects raises now.
             .regexp => |x| try RRegexp.init(rt, try rt.newFrozenStringIn(x.bytes, x.enc), x.options),
         };
-        k.get().cast(ArrayBuffer).push(&rt.heap, val);
+        k.get().cast(ArrayBuffer).push(rt.heap, val);
     }
 
     var ids: std.ArrayList(SymbolId) = .empty;
@@ -3094,18 +3094,18 @@ fn handEncode(
     const ci = scope.holdRef(if (calls.len == 0)
         Value.absent
     else
-        try ArrayBuffer.init(&rt.heap, calls.len));
+        try ArrayBuffer.init(rt.heap, calls.len));
     for (calls) |spec| {
         const info: CallInfo = .{
             .name = try rt.intern(spec.name),
             .argc = spec.argc,
             .flags = .{ .has_block = spec.has_block, .self_call = spec.self_call },
         };
-        ci.get().cast(ArrayBuffer).push(&rt.heap, info.toValue());
+        ci.get().cast(ArrayBuffer).push(rt.heap, info.toValue());
     }
 
     return RISeq.init(
-        &rt.heap,
+        rt.heap,
         try rt.intern(name),
         words,
         k.get(),

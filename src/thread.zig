@@ -49,7 +49,7 @@ pub const RThread = struct {
     }
 
     fn threadAlloc(rt: *Runtime, class: Value) Error!Value {
-        return Self.init(&rt.heap, class);
+        return Self.init(rt.heap, class);
     }
 
     pub fn initialize(rt: *Runtime) !void {
@@ -59,7 +59,7 @@ pub const RThread = struct {
         // (in builtin/thread.rb), which spawns the native thread via a Primitive.
         try rt.defineAllocFunc(rt.cThread, threadAlloc);
 
-        rt.main_thread = try Self.init(&rt.heap, rt.cThread);
+        rt.main_thread = try Self.init(rt.heap, rt.cThread);
         rt.current_thread = rt.main_thread;
 
         // Wire the main `Thread` object to the scheduler's thread 0 (created in `VM.init`

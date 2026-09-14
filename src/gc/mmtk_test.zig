@@ -41,13 +41,13 @@ const testing = std.testing;
 test "MMTk collects at allocation, reclaiming garbage without a forced GC" {
     var gc = try Gc.init(std.testing.allocator);
     defer gc.deinit(testing.allocator);
-    var heap = Heap.init(gc);
-    defer heap.deinit();
+    var heap = try Heap.init(testing.allocator, gc);
+    defer heap.deinit(testing.allocator);
 
     // Classless cells (`Value.absent`): the class table is the VM's, and nothing MMTk
     // does with a cell — sizing it, tracing it, sweeping it — reads one.
     // One object we keep reachable for the whole run...
-    const keep = try RString.init(&heap, "survivor", Value.absent);
+    const keep = try RString.init(heap, "survivor", Value.absent);
 
     // ...published as the sole root *before* allocating, so collections that
     // fire *during* the loop below keep it alive.
@@ -67,7 +67,7 @@ test "MMTk collects at allocation, reclaiming garbage without a forced GC" {
     const count = (mmtk.heap_size / cell) * 4; // ~4x the heap, in garbage
     var i: usize = 0;
     while (i < count) : (i += 1) {
-        _ = try RString.init(&heap, filler, Value.absent);
+        _ = try RString.init(heap, filler, Value.absent);
     }
 
     // The live set stayed bounded — garbage was reclaimed, not accumulated...
@@ -82,15 +82,15 @@ test "MMTk collects at allocation, reclaiming garbage without a forced GC" {
 test "an old object's reference to a young object survives a nursery collection" {
     var gc = try Gc.init(std.testing.allocator);
     defer gc.deinit(testing.allocator);
-    var heap = Heap.init(gc);
-    defer heap.deinit(); // withdraws the `registerHeap` below
+    var heap = try Heap.init(testing.allocator, gc);
+    defer heap.deinit(testing.allocator); // withdraws the `registerHeap` below
 
     // Both root sources published *before* the first allocation. MMTk's heap is
     // process-global and the tests above have already filled it, so a collection can
     // fire inside `RArray.init` — which allocates twice (buffer, then array) and holds
     // the buffer across the second one. Without `registerHeap` the handle stack is
     // invisible to a bare heap.
-    gc.registerHeap(&heap);
+    gc.registerHeap(heap);
     var env = [_]Value{Value.absent}; // `rootWalk` skips immediates, so this is empty for now
     root_slots = &env;
     gc_roots.setRootWalker(rootWalk);
@@ -98,7 +98,7 @@ test "an old object's reference to a young object survives a nursery collection"
 
     // Capacity 1: the single element slot written below is the entire point, and spare
     // capacity would just be buffer padding nothing traces.
-    env[0] = try RArray.init(&heap, 1, Value.absent);
+    env[0] = try RArray.init(heap, 1, Value.absent);
 
     // Promote the array and its buffer out of the nursery, so the store below is
     // genuinely old->young rather than a nursery-internal edge a nursery collection
@@ -112,8 +112,8 @@ test "an old object's reference to a young object survives a nursery collection"
     // through `Heap.writeRef`. A nursery collection traces the nursery and the
     // remembered set and nothing else, so this edge is reachable *only* via the barrier
     // that `push` just ran.
-    const young = try RString.init(&heap, "young", Value.absent);
-    try env[0].cast(RArray).push(&heap, young);
+    const young = try RString.init(heap, "young", Value.absent);
+    try env[0].cast(RArray).push(heap, young);
 
     // Churn several heaps' worth of garbage to drive nursery collections. `young` is now
     // the one thing in the nursery that has to survive them, and the only reason it can
@@ -122,7 +122,7 @@ test "an old object's reference to a young object survives a nursery collection"
     const count = (mmtk.heap_size / RString.cellSize(filler.len)) * 4;
     var i: usize = 0;
     while (i < count) : (i += 1) {
-        _ = try RString.init(&heap, filler, Value.absent);
+        _ = try RString.init(heap, filler, Value.absent);
     }
 
     // Read the element back through the container rather than through the `young`
@@ -147,13 +147,13 @@ test "a handle keeps an otherwise-unreachable object alive across alloc-time GCs
 
     var gc = try Gc.init(std.testing.allocator);
     defer gc.deinit(testing.allocator);
-    var heap = Heap.init(gc);
-    defer heap.deinit(); // withdraws the `registerHeap` below
+    var heap = try Heap.init(testing.allocator, gc);
+    defer heap.deinit(testing.allocator); // withdraws the `registerHeap` below
 
     // An object reachable from NO frame root — only from the handle stack. This is
     // exactly `RArray.init`'s situation: a freshly-allocated cell held while a
     // second allocation (which may collect) runs.
-    const pinned = try RString.init(&heap, kept, Value.absent);
+    const pinned = try RString.init(heap, kept, Value.absent);
     const scope = heap.scope();
     defer scope.release();
     const held = scope.holdRef(pinned);
@@ -161,7 +161,7 @@ test "a handle keeps an otherwise-unreachable object alive across alloc-time GCs
     // Expose the heap's handles to the collector. A real run has a VM, which walks
     // them itself in `forEachRoot`; a bare heap has to publish them on its own. Then an
     // *empty* mutator walker, so the handle is the ONLY thing keeping `pinned` alive.
-    gc.registerHeap(&heap);
+    gc.registerHeap(heap);
     root_slots = &.{};
     gc_roots.setRootWalker(rootWalk);
     defer gc_roots.setRootWalker(null);
@@ -175,7 +175,7 @@ test "a handle keeps an otherwise-unreachable object alive across alloc-time GCs
     const count = (mmtk.heap_size / cell) * 4;
     var i: usize = 0;
     while (i < count) : (i += 1) {
-        _ = try RString.init(&heap, filler, Value.absent);
+        _ = try RString.init(heap, filler, Value.absent);
     }
 
     // Survived only because `zruby_scan_roots` walks the handle stack. Remove that
@@ -194,16 +194,16 @@ test "a handle keeps an otherwise-unreachable object alive across alloc-time GCs
 test "an identity hash observed before a GenCopy promotion survives it" {
     var gc = try Gc.init(std.testing.allocator);
     defer gc.deinit(testing.allocator);
-    var heap = Heap.init(gc);
-    defer heap.deinit();
+    var heap = try Heap.init(testing.allocator, gc);
+    defer heap.deinit(testing.allocator);
 
-    gc.registerHeap(&heap);
+    gc.registerHeap(heap);
     var env = [_]Value{Value.absent};
     root_slots = &env;
     gc_roots.setRootWalker(rootWalk);
     defer gc_roots.setRootWalker(null);
 
-    env[0] = try RString.init(&heap, "hashed", Value.absent);
+    env[0] = try RString.init(heap, "hashed", Value.absent);
 
     // Observed in the nursery, where the value is still derived from an address the
     // next collection will abandon. `VMObjectModel::copy` has to reserve the extra
@@ -229,17 +229,17 @@ test "an identity hash observed before a GenCopy promotion survives it" {
 test "MMTk honours a pin: the object keeps its address while its neighbours move" {
     var gc = try Gc.init(std.testing.allocator);
     defer gc.deinit(testing.allocator);
-    var heap = Heap.init(gc);
-    defer heap.deinit();
-    gc.registerHeap(&heap);
+    var heap = try Heap.init(testing.allocator, gc);
+    defer heap.deinit(testing.allocator);
+    gc.registerHeap(heap);
 
     var env = [_]Value{ Value.absent, Value.absent };
     root_slots = &env;
     gc_roots.setRootWalker(rootWalk);
     defer gc_roots.setRootWalker(null);
 
-    env[0] = try RString.init(&heap, "pinned for native code", Value.absent);
-    env[1] = try RString.init(&heap, "ordinary", Value.absent);
+    env[0] = try RString.init(heap, "pinned for native code", Value.absent);
+    env[1] = try RString.init(heap, "ordinary", Value.absent);
     try std.testing.expect(heap.pin(env[0]));
     try std.testing.expect(heap.isPinned(env[0]));
 
@@ -252,7 +252,7 @@ test "MMTk honours a pin: the object keeps its address while its neighbours move
     const count = (mmtk.heap_size / RString.cellSize(filler.len)) * 2;
     var i: usize = 0;
     while (i < count) : (i += 1) {
-        _ = try RString.init(&heap, filler, Value.absent);
+        _ = try RString.init(heap, filler, Value.absent);
     }
     mmtk.forceGc();
     mmtk.forceGc();
@@ -287,9 +287,9 @@ const counting_type: data.DataType = .{ .name = "Counting", .free = countingFree
 test "MMTk runs a data object's free once it dies, and never for a live one" {
     var gc = try Gc.init(std.testing.allocator);
     defer gc.deinit(testing.allocator);
-    var heap = Heap.init(gc);
-    defer heap.deinit();
-    gc.registerHeap(&heap);
+    var heap = try Heap.init(testing.allocator, gc);
+    defer heap.deinit(testing.allocator);
+    gc.registerHeap(heap);
 
     var env = [_]Value{Value.absent};
     root_slots = &env;
@@ -298,13 +298,13 @@ test "MMTk runs a data object's free once it dies, and never for a live one" {
 
     // Rooted for the whole test, so its finalizer must never run...
     var live_payload: u64 = 1;
-    env[0] = try data.RData.init(&heap, Value.absent, &counting_type, &live_payload);
+    env[0] = try data.RData.init(heap, Value.absent, &counting_type, &live_payload);
 
     const before = data_frees;
 
     // ...and one that is unreachable the instant it is returned.
     var dead_payload: u64 = 2;
-    _ = try data.RData.init(&heap, Value.absent, &counting_type, &dead_payload);
+    _ = try data.RData.init(heap, Value.absent, &counting_type, &dead_payload);
 
     // Three collections, not one. MMTk's finalizer processing resurrects: the first
     // collection discovers the death and queues the object, `resume_mutators` runs

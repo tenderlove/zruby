@@ -211,10 +211,10 @@ pub const RClass = struct {
         // Sized to the walk so the fill is allocation-free: iclasses and singletons on
         // the chain are named by nothing else, and a growing push would move them
         // out from under the cursor.
-        const out = scope.hold(RArray, try RArray.init(&rt.heap, n, rt.cArray));
+        const out = scope.hold(RArray, try RArray.init(rt.heap, n, rt.cArray));
         c = cls.get();
         while (c.isHeapObject()) : (c = c.cast(RClass).super) {
-            out.ptr().pushPresized(&rt.heap, c.resolveIClass());
+            out.ptr().pushPresized(rt.heap, c.resolveIClass());
         }
         return out.get();
     }
@@ -241,8 +241,8 @@ pub const RClass = struct {
 
         if (args.len == 1) return args[0];
 
-        const arr = scope.holdRef(try RArray.init(&rt.heap, args.len, rt.cArray));
-        for (args) |a| try arr.get().cast(RArray).push(&rt.heap, a);
+        const arr = scope.holdRef(try RArray.init(rt.heap, args.len, rt.cArray));
+        for (args) |a| try arr.get().cast(RArray).push(rt.heap, a);
         return arr.get();
     }
 

@@ -226,7 +226,7 @@ pub const RObject = struct {
 
     fn objectAlloc(rt: *Runtime, klass: Value) Error!Value {
         const size = klass.cast(RClass).size_estimate;
-        return RObject.initCapacity(&rt.heap, @intCast(size), klass);
+        return RObject.initCapacity(rt.heap, @intCast(size), klass);
     }
 
     /// `Object#class`: the receiver's class. Universal, so it is defined on `Object`.
@@ -647,8 +647,8 @@ pub fn primReachableObjectsFrom(rt: *Runtime, args: []const Value) Error!Value {
         }
     };
 
-    const out = scope.hold(RArray, try RArray.init(&rt.heap, count, rt.cArray));
-    var refs: Collect = .{ .heap = &rt.heap, .arr = out.ptr() };
+    const out = scope.hold(RArray, try RArray.init(rt.heap, count, rt.cArray));
+    var refs: Collect = .{ .heap = rt.heap, .arr = out.ptr() };
     forEachReference(obj.get(), &refs, Collect.f);
     return out.get();
 }

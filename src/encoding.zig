@@ -146,7 +146,7 @@ pub const REncoding = struct {
         defer scope.release();
         const out = scope.holdRef(try rt.newArray(count));
         for (0..count) |i| {
-            out.get().cast(RArray).pushPresized(&rt.heap, rt.encodings.cast(RArray).slice()[i]);
+            out.get().cast(RArray).pushPresized(rt.heap, rt.encodings.cast(RArray).slice()[i]);
         }
         return out.get();
     }
@@ -157,7 +157,7 @@ pub const REncoding = struct {
         defer scope.release();
         const out = scope.holdRef(try rt.newArray(table.names.len));
         for (table.names) |n| {
-            try out.get().cast(RArray).push(&rt.heap, try rt.newString(n.name));
+            try out.get().cast(RArray).push(rt.heap, try rt.newString(n.name));
         }
         return out.get();
     }
@@ -166,7 +166,7 @@ pub const REncoding = struct {
     fn aliasHash(rt: *Runtime, _: Value) Error!Value {
         const scope = rt.heap.scope();
         defer scope.release();
-        const h = scope.holdRef(try RHash.init(&rt.heap, table.aliases.len, rt.cHash));
+        const h = scope.holdRef(try RHash.init(rt.heap, table.aliases.len, rt.cHash));
         for (table.aliases) |a| {
             const k = scope.holdRef(try rt.newString(a.name));
             const v = try rt.newString(name(a.index));
@@ -185,10 +185,10 @@ pub const REncoding = struct {
         const scope = rt.heap.scope();
         defer scope.release();
         const out = scope.holdRef(try rt.newArray(4));
-        try out.get().cast(RArray).push(&rt.heap, try rt.newString(name(idx)));
+        try out.get().cast(RArray).push(rt.heap, try rt.newString(name(idx)));
         for (table.aliases) |a| {
             if (a.index != idx) continue;
-            try out.get().cast(RArray).push(&rt.heap, try rt.newString(a.name));
+            try out.get().cast(RArray).push(rt.heap, try rt.newString(a.name));
         }
         return out.get();
     }
@@ -252,8 +252,8 @@ pub const REncoding = struct {
             // `RData.init` allocates. Root its result before forming the array
             // receiver: a compacting collection moves `objs`, invalidating any
             // `RArray` pointer obtained before that allocation.
-            const encoding = scope.holdRef(try RData.init(&rt.heap, rt.cEncoding, &encoding_data_type, cell));
-            try objs.get().cast(RArray).push(&rt.heap, encoding.get());
+            const encoding = scope.holdRef(try RData.init(rt.heap, rt.cEncoding, &encoding_data_type, cell));
+            try objs.get().cast(RArray).push(rt.heap, encoding.get());
         }
         rt.encodings = objs.get();
 

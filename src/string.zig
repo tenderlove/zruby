@@ -17,7 +17,7 @@ pub const RString = struct {
     len: usize,
 
     fn stringAlloc(rt: *Runtime, class: Value) Error!Value {
-        return RString.init(&rt.heap, "", class);
+        return RString.init(rt.heap, "", class);
     }
 
     fn strHash(_: *Runtime, recv: Value) Error!Value {
@@ -74,7 +74,7 @@ pub const RString = struct {
         const rhs = scope.hold(RString, other);
 
         const total = lhs.ptr().len + rhs.ptr().len;
-        const str = try RString.initSizedBuffer(&rt.heap, total, rt.cString);
+        const str = try RString.initSizedBuffer(rt.heap, total, rt.cString);
 
         // Derive the slices only now, from the (possibly-moved) handles. Nothing
         // allocates after this, so `str` itself needs no handle.
@@ -193,7 +193,7 @@ pub const RString = struct {
         var i: usize = 0;
         while (i + pin.len <= hay.len) {
             if (std.mem.eql(u8, hay[i..][0..pin.len], pin)) {
-                return RString.initFrom(&rt.heap, needle, rt.cString);
+                return RString.initFrom(rt.heap, needle, rt.cString);
             }
             i += w.charLen(hay[i..]);
         }
@@ -206,9 +206,9 @@ pub const RString = struct {
         defer scope.release();
         const src = scope.hold(RString, recv);
 
-        const arr = try RArray.init(&rt.heap, src.ptr().len, rt.cArray);
+        const arr = try RArray.init(rt.heap, src.ptr().len, rt.cArray);
         // Nothing below allocates, so neither `arr` nor the slice can move.
-        for (src.ptr().slice()) |b| arr.cast(RArray).pushPresized(&rt.heap, Value.fromInt(b));
+        for (src.ptr().slice()) |b| arr.cast(RArray).pushPresized(rt.heap, Value.fromInt(b));
         return arr;
     }
 
@@ -220,7 +220,7 @@ pub const RString = struct {
 
         const w = encoding.chars.Walker.init(recv.encodingIndex(), recv.coderange());
         const n = w.count(src.ptr().slice());
-        const arr = scope.holdRef(try RArray.init(&rt.heap, n, rt.cArray));
+        const arr = scope.holdRef(try RArray.init(rt.heap, n, rt.cArray));
 
         var off: usize = 0;
         for (0..n) |_| {
@@ -228,7 +228,7 @@ pub const RString = struct {
             // allocation, so the slice is re-derived every time round.
             const len = w.charLen(src.ptr().slice()[off..]);
             const piece = try substr(rt, src.get(), off, len);
-            arr.get().cast(RArray).pushPresized(&rt.heap, piece);
+            arr.get().cast(RArray).pushPresized(rt.heap, piece);
             off += len;
         }
         return arr.get();
@@ -255,7 +255,7 @@ pub const RString = struct {
 
         const idx = src.encodingIndex();
         const cr = src.cachedCoderange();
-        const out = try RString.initSizedBuffer(&rt.heap, len, rt.cString);
+        const out = try RString.initSizedBuffer(rt.heap, len, rt.cString);
 
         // Derived only now, from the handle: the allocation above can move `src`.
         const bytes = from.ptr().slice()[off..][0..len];
@@ -286,7 +286,7 @@ pub const RString = struct {
         // this still wants *some* representation.
         const text = std.fmt.bufPrint(&buf, "#<{s}:0x{x:0>16}>", .{ name, v.raw() }) catch
             std.fmt.bufPrint(&buf, "#<{s}>", .{name[0..@min(name.len, 200)]}) catch unreachable;
-        return RString.init(&rt.heap, text, rt.cString);
+        return RString.init(rt.heap, text, rt.cString);
     }
 
     pub fn initialize(rt: *Runtime) !void {
@@ -339,7 +339,7 @@ pub const RString = struct {
     }
 
     fn strDup(rt: *Runtime, recv: Value) Error!Value {
-        return try RString.initFrom(&rt.heap, recv, rt.realClassOf(recv));
+        return try RString.initFrom(rt.heap, recv, rt.realClassOf(recv));
     }
 
     fn strSplit(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
@@ -395,7 +395,7 @@ pub const RString = struct {
             error.UnknownEncoding => return rt.raisef(rt.eArgumentError, "unknown encoding", .{}),
             else => |e| return e,
         };
-        if (!changed) return initFrom(&rt.heap, recv, rt.cString);
+        if (!changed) return initFrom(rt.heap, recv, rt.cString);
         return rt.newStringIn(out.items, idx);
     }
 

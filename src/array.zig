@@ -19,7 +19,7 @@ pub const RArray = struct {
 
     /// `Array.allocate`: an empty array belonging to the class it was handed.
     fn arrayAlloc(rt: *Runtime, class: Value) Error!Value {
-        return RArray.init(&rt.heap, initial_cap, class);
+        return RArray.init(rt.heap, initial_cap, class);
     }
 
     /// `Array#length`
@@ -39,13 +39,13 @@ pub const RArray = struct {
         const scope = rt.heap.scope();
         defer scope.release();
         const held = scope.holdRef(recv);
-        try held.get().cast(Self).push(&rt.heap, v);
+        try held.get().cast(Self).push(rt.heap, v);
         return held.get();
     }
 
     /// `Array#dup`: a shallow, mutable copy.
     fn arrayDup(rt: *Runtime, recv: Value) Error!Value {
-        return RArray.dup(&rt.heap, recv);
+        return RArray.dup(rt.heap, recv);
     }
 
     /// `Array#pop`: remove and return the last element, or nil when empty.
@@ -61,7 +61,7 @@ pub const RArray = struct {
     /// `Array#[]=`
     fn arraySet(rt: *Runtime, recv: Value, index: Value, v: Value) Error!Value {
         if (recv.isFrozen()) return rt.raiseFrozen(recv);
-        return recv.cast(Self).put(&rt.heap, index, v);
+        return recv.cast(Self).put(rt.heap, index, v);
     }
 
     /// `Array#delete`
@@ -84,7 +84,7 @@ pub const RArray = struct {
                 found = true;
                 continue;
             }
-            if (dst != src) arr.ptr().buffer().put(&rt.heap, dst, elem.get());
+            if (dst != src) arr.ptr().buffer().put(rt.heap, dst, elem.get());
             dst += 1;
         }
 
@@ -265,7 +265,7 @@ pub const RArray = struct {
         const scope = rt.heap.scope();
         defer scope.release();
         const arr = scope.hold(Self, args[0]);
-        try arr.ptr().push(&rt.heap, args[1]);
+        try arr.ptr().push(rt.heap, args[1]);
         return arr.get();
     }
 };
