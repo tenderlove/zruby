@@ -196,7 +196,7 @@ pub const VM = struct {
         @memset(std.mem.sliceAsBytes(&vm.main_ec.regs), Value.undef_fill_byte);
         // The main thread joins the scheduler (and thus the root set) before any
         // allocation can collect. Its `Thread` object is wired in during bootstrap.
-        try rt.scheduler.setMain(mem, vm, &vm.main_ec);
+        try rt.scheduler.setMain(mem, rt, vm, &vm.main_ec);
         gc.register(vm);
         try rt.bootstrap(environ);
 

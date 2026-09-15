@@ -83,7 +83,7 @@ pub const RThread = struct {
     /// Enqueues it runnable; it runs when the current thread next yields (`join`/`pass`).
     pub fn spawnPrimitive(rt: *Runtime, args: []const Value) Error!Value {
         const th = try castThread(rt, args[0]);
-        const ts = rt.scheduler.spawn(rt.mem, args[0], args[1]) catch return error.OutOfMemory;
+        const ts = rt.scheduler.spawn(rt.mem, rt, rt.vm.?, args[0], args[1]) catch return error.OutOfMemory;
         th.state = ts;
         return Value.qnil;
     }
@@ -106,6 +106,7 @@ pub const RThread = struct {
 /// A green thread's full state
 pub const ThreadState = struct {
     vm: *VM,
+    rt: *Runtime,
     ec: *ExecutionContext,
     owns_ec: bool = false,
     value_stack: ?[]Value = null,

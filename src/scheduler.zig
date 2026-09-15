@@ -5,12 +5,13 @@ const VM = interp.VM;
 const ExecutionContext = interp.ExecutionContext;
 const ThreadState = @import("thread.zig").ThreadState;
 const Value = @import("value.zig").Value;
-const Error = @import("runtime.zig").Error;
+const runtime = @import("runtime.zig");
+const Error = runtime.Error;
+const Runtime = runtime.Runtime;
 
 /// Cooperative on a single OS thread: threads run until they finish or yield
 pub const Scheduler = struct {
     initialized: bool = false,
-    vm: *VM = undefined,
     threads: std.ArrayList(*ThreadState) = .empty,
     main: *ThreadState = undefined,
     current: *ThreadState = undefined,
@@ -23,10 +24,9 @@ pub const Scheduler = struct {
 
     /// Register the main thread as thread 0. Called at VM init, before bootstrap, so the
     /// main EC is a root from the first allocation. Its `Thread` object is wired later.
-    pub fn setMain(self: *Scheduler, mem: std.mem.Allocator, vm: *VM, ec: *ExecutionContext) !void {
-        self.vm = vm;
+    pub fn setMain(self: *Scheduler, mem: std.mem.Allocator, rt: *Runtime, vm: *VM, ec: *ExecutionContext) !void {
         const main = try mem.create(ThreadState);
-        main.* = .{ .vm = vm, .ec = ec, .status = .running };
+        main.* = .{ .vm = vm, .rt = rt, .ec = ec, .status = .running };
         try self.threads.append(mem, main);
         self.main = main;
         self.current = main;
@@ -35,7 +35,7 @@ pub const Scheduler = struct {
 
     /// Create a runnable thread that will run `body` (a `Proc`) when first scheduled.
     /// `rthread` is the Ruby `Thread` object it belongs to. Does not switch to it.
-    pub fn spawn(self: *Scheduler, mem: std.mem.Allocator, rthread: Value, body: Value) !*ThreadState {
+    pub fn spawn(self: *Scheduler, mem: std.mem.Allocator, rt: *Runtime, vm: *VM, rthread: Value, body: Value) !*ThreadState {
         const value_stack = try mem.alloc(Value, VM.stack_size);
         errdefer mem.free(value_stack);
         @memset(std.mem.sliceAsBytes(value_stack), Value.undef_fill_byte);
@@ -51,7 +51,8 @@ pub const Scheduler = struct {
         const ts = try mem.create(ThreadState);
         errdefer mem.destroy(ts);
         ts.* = .{
-            .vm = self.vm,
+            .rt = rt,
+            .vm = vm,
             .ec = ec,
             .owns_ec = true,
             .value_stack = value_stack,
@@ -75,7 +76,7 @@ pub const Scheduler = struct {
         }
         if (target.escaped) |e| {
             if (e == error.RubyException) {
-                self.vm.rt.errinfo = target.exception;
+                target.rt.errinfo = target.exception;
                 return error.RubyException;
             }
             return e;
@@ -139,9 +140,9 @@ pub const Scheduler = struct {
                 @panic("green threads: deadlock — no runnable thread");
             self.current = t;
             t.status = .running;
-            self.vm.ec = t.ec;
-            self.vm.rt.heap.active = &t.ec.handle_stack;
-            self.vm.rt.current_thread = t.rthread;
+            t.vm.ec = t.ec;
+            t.rt.heap.active = &t.ec.handle_stack;
+            t.rt.current_thread = t.rthread;
             // Runs `t` until it yields back here (pass/join/finish).
             coroutine.transfer(&self.sched_context, &t.context);
         }
