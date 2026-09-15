@@ -152,14 +152,7 @@ pub const VM = struct {
     /// `stack_size` does not.
     pub const max_reentry_depth: usize = 256;
 
-    /// The object model and global state this interpreter runs against — the heap and
-    /// collector, the class graph, the symbol and constant tables. Owned here (created
-    /// in `init`, torn down in `deinit`) but conceptually separate: everything that is
-    /// not register/stack/frame execution state lives on it. See `runtime.zig`.
     rt: *Runtime,
-    /// The main thread's execution context
-    main_ec: ExecutionContext,
-    /// The execution context this VM is currently running against
     ec: *ExecutionContext,
 
     pub fn init(mem: std.mem.Allocator) !*VM {
@@ -171,37 +164,23 @@ pub const VM = struct {
         const vm = try mem.create(VM);
         errdefer mem.destroy(vm);
 
-        const stack = try mem.alloc(Value, stack_size);
-        errdefer mem.free(stack);
-        // An unwritten stack slot reads as a recognizable immediate rather than a stray
-        // pointer, so the root scan skips it instead of tracing from garbage.
-        @memset(std.mem.sliceAsBytes(stack), Value.undef_fill_byte);
-
-        // Construct the collector here and hand it to the runtime, which owns it from
-        // then on. The seam a parameterized collector would use: a caller wanting a
-        // stress-tuned `Gc` builds it and passes it through instead.
         const gc = try Gc.init(mem);
+        errdefer gc.deinit(mem);
+
         const heap = try Heap.init(mem, gc);
-        const rt = try Runtime.init(mem, heap);
-        // Unwinds a failed bootstrap: withdraws the registration below and frees the
-        // heap, collector and tables.
+        errdefer heap.deinit(mem);
+
+        const rt = try Runtime.init(mem, heap, vm);
         errdefer rt.deinit();
 
-        vm.* = .{ .rt = rt, .main_ec = .{ .stack = stack }, .ec = undefined };
-        vm.ec = &vm.main_ec;
-        rt.heap.active = &vm.main_ec.handle_stack;
-        // Before the registration below, not after: a registered VM can have its
-        // registers walked by a collection, and an unwritten one holds stray bytes.
-        // `sp` is 0, so the stack walk is empty regardless.
-        @memset(std.mem.sliceAsBytes(&vm.main_ec.regs), Value.undef_fill_byte);
-        // The main thread joins the scheduler (and thus the root set) before any
-        // allocation can collect. Its `Thread` object is wired in during bootstrap.
-        try rt.scheduler.setMain(mem, rt, vm, &vm.main_ec);
-        gc.register(vm);
         try rt.bootstrap(environ);
 
-        // Lets `dispatch` re-enter this VM, so native code can call `.iseq` methods.
-        rt.vm = vm;
+        const ts = try rt.makeMainThread(mem, vm);
+
+        vm.* = .{ .rt = rt, .ec = ts.ec };
+        rt.heap.active = &vm.ec.handle_stack;
+
+        gc.register(vm);
 
         try builtins.load(mem, vm);
         rt.booting = false;
@@ -232,7 +211,6 @@ pub const VM = struct {
         // Withdraws the root registration and takes the heap, collector and tables down
         // with it — before the stack, since a heap result is a pointer into it.
         self.rt.deinit();
-        mem.free(self.main_ec.stack);
         mem.destroy(self);
     }
 

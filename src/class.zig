@@ -222,7 +222,7 @@ pub const RClass = struct {
     fn setVisibility(rt: *Runtime, recv: Value, args: []const Value, visi: RMethod.Visibility) Error!Value {
         if (args.len == 0) {
             // The class body's cref is the caller's frame cref.
-            const vm = rt.vm orelse return error.NotImplemented;
+            const vm = rt.vm;
             vm.callerCref().cast(RCRef).visibility = visi;
             return Value.qnil;
         }

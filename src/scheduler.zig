@@ -24,18 +24,13 @@ pub const Scheduler = struct {
 
     /// Register the main thread as thread 0. Called at VM init, before bootstrap, so the
     /// main EC is a root from the first allocation. Its `Thread` object is wired later.
-    pub fn setMain(self: *Scheduler, mem: std.mem.Allocator, rt: *Runtime, vm: *VM, ec: *ExecutionContext) !void {
-        const main = try mem.create(ThreadState);
-        main.* = .{ .vm = vm, .rt = rt, .ec = ec, .status = .running };
-        try self.threads.append(mem, main);
+    pub fn setMain(self: *Scheduler, main: *ThreadState) void {
         self.main = main;
         self.current = main;
         self.initialized = true;
     }
 
-    /// Create a runnable thread that will run `body` (a `Proc`) when first scheduled.
-    /// `rthread` is the Ruby `Thread` object it belongs to. Does not switch to it.
-    pub fn spawn(self: *Scheduler, mem: std.mem.Allocator, rt: *Runtime, vm: *VM, rthread: Value, body: Value) !*ThreadState {
+    pub fn makeThread(self: *Scheduler, mem: std.mem.Allocator, rt: *Runtime, vm: *VM, rthread: Value) !*ThreadState {
         const value_stack = try mem.alloc(Value, VM.stack_size);
         errdefer mem.free(value_stack);
         @memset(std.mem.sliceAsBytes(value_stack), Value.undef_fill_byte);
@@ -54,14 +49,21 @@ pub const Scheduler = struct {
             .rt = rt,
             .vm = vm,
             .ec = ec,
-            .owns_ec = true,
             .value_stack = value_stack,
             .cstack = cstack,
             .rthread = rthread,
-            .body = body,
+            .body = Value.absent,
         };
         coroutine.initialize(&ts.context, threadEntry, cstack.usable);
         try self.threads.append(mem, ts);
+        return ts;
+    }
+
+    /// Create a runnable thread that will run `body` (a `Proc`) when first scheduled.
+    /// `rthread` is the Ruby `Thread` object it belongs to. Does not switch to it.
+    pub fn spawn(self: *Scheduler, mem: std.mem.Allocator, rt: *Runtime, vm: *VM, rthread: Value, body: Value) !*ThreadState {
+        const ts = try self.makeThread(mem, rt, vm, rthread);
+        ts.body = body;
         return ts;
     }
 
@@ -163,7 +165,7 @@ pub const Scheduler = struct {
         for (self.threads.items) |t| {
             if (t.value_stack) |vs| mem.free(vs);
             if (t.cstack) |cs| cs.unmap();
-            if (t.owns_ec) mem.destroy(t.ec);
+            mem.destroy(t.ec);
             mem.destroy(t);
         }
         self.threads.deinit(mem);

@@ -58,17 +58,6 @@ pub const RThread = struct {
         // `Thread.new` allocates a `.thread`-layout cell, then runs `Thread#initialize`
         // (in builtin/thread.rb), which spawns the native thread via a Primitive.
         try rt.defineAllocFunc(rt.cThread, threadAlloc);
-
-        rt.main_thread = try Self.init(rt.heap, rt.cThread);
-        rt.current_thread = rt.main_thread;
-
-        // Wire the main `Thread` object to the scheduler's thread 0 (created in `VM.init`
-        // before bootstrap), so `Thread.current`/roots and the native state agree. A bare
-        // `bootedRuntime` (no VM) never called `setMain`, so there is no scheduler to link.
-        if (rt.scheduler.initialized) {
-            rt.scheduler.main.rthread = rt.main_thread;
-            rt.main_thread.cast(Self).state = rt.scheduler.main;
-        }
     }
 
     fn castThread(rt: *Runtime, v: Value) Error!*Self {
@@ -83,7 +72,7 @@ pub const RThread = struct {
     /// Enqueues it runnable; it runs when the current thread next yields (`join`/`pass`).
     pub fn spawnPrimitive(rt: *Runtime, args: []const Value) Error!Value {
         const th = try castThread(rt, args[0]);
-        const ts = rt.scheduler.spawn(rt.mem, rt, rt.vm.?, args[0], args[1]) catch return error.OutOfMemory;
+        const ts = rt.scheduler.spawn(rt.mem, rt, rt.vm, args[0], args[1]) catch return error.OutOfMemory;
         th.state = ts;
         return Value.qnil;
     }
@@ -108,7 +97,6 @@ pub const ThreadState = struct {
     vm: *VM,
     rt: *Runtime,
     ec: *ExecutionContext,
-    owns_ec: bool = false,
     value_stack: ?[]Value = null,
     cstack: ?coroutine.MappedStack = null,
     context: coroutine.Context = .{},

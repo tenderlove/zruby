@@ -662,7 +662,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         /// one, and deleting or rebinding mid-block has to show through to the rest of it.
         fn hashEach(rt: *Runtime, recv: Value) Error!Value {
             comptime std.debug.assert(!is_set);
-            const vm = rt.vm orelse return error.NotImplemented;
+            const vm = rt.vm;
 
             const scope = rt.heap.scope();
             defer scope.release();

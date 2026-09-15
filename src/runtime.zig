@@ -25,7 +25,9 @@ const RSet = hash.RSet;
 const RNumeric = @import("numeric.zig").RNumeric;
 const Sprintf = @import("sprintf.zig");
 const IO = @import("io.zig");
-const RThread = @import("thread.zig").RThread;
+const thread = @import("thread.zig");
+const RThread = thread.RThread;
+const ThreadState = thread.ThreadState;
 const REncoding = @import("encoding.zig").REncoding;
 const encoding = @import("encoding.zig");
 const regexp = @import("regexp.zig");
@@ -39,6 +41,7 @@ const RFields = object.RFields;
 const handle = @import("handle.zig");
 const RException = @import("exception.zig").RException;
 const ObjectHeader = object.ObjectHeader;
+const Scheduler = @import("scheduler.zig").Scheduler;
 
 /// Errors a method call can surface. Kept here (not on the interpreter) so native
 /// methods and `dispatch` share one set; `VM.Error` is a superset of it.
@@ -114,7 +117,7 @@ pub const Runtime = struct {
     current_thread: Value = Value.absent,
     main_thread: Value = Value.absent,
 
-    scheduler: @import("scheduler.zig").Scheduler = .{},
+    scheduler: Scheduler = .{},
 
     /// A copy of the environment captured at boot and exposed through `ENV`.
     environ_map: std.process.Environ.Map = undefined,
@@ -205,12 +208,12 @@ pub const Runtime = struct {
     id_eq: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
     id_backref: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
 
-    vm: ?*VM = null,
+    vm: *VM,
 
-    pub fn init(mem: std.mem.Allocator, heap: *Heap) !*Runtime {
+    pub fn init(mem: std.mem.Allocator, heap: *Heap, vm: *VM) !*Runtime {
         const rt = try mem.create(Runtime);
         errdefer mem.destroy(rt);
-        rt.* = .{ .mem = mem, .heap = heap, .shapes = try ShapeTree.init() };
+        rt.* = .{ .mem = mem, .heap = heap, .shapes = try ShapeTree.init(), .vm = vm };
         object.seedHashSalt();
         return rt;
     }
@@ -359,13 +362,19 @@ pub const Runtime = struct {
         try self.initTopSelf();
     }
 
-    /// CRuby's `Init_top_self`: build `main`.
-    ///
-    /// It is deliberately unremarkable — a plain `Object` instance, allocated through
-    /// `Object`'s own allocator the way `Object.new` would, with two singleton methods
-    /// so it prints as "main" instead of `#<Object:0x...>`. Everything else that makes
-    /// top-level code behave the way it does lives elsewhere: `top_cref` is what puts
-    /// constants and `def`s on `Object`, not this object.
+    pub fn makeMainThread(self: *Runtime, mem: std.mem.Allocator, vm: *VM) !*ThreadState {
+        self.main_thread = try RThread.init(self.heap, self.cThread);
+        self.current_thread = self.main_thread;
+
+        const ts = try self.scheduler.makeThread(mem, self, vm, self.main_thread);
+        const th = self.main_thread.cast(RThread);
+        th.state = ts;
+
+        self.scheduler.setMain(ts);
+
+        return ts;
+    }
+
     fn initTopSelf(self: *Runtime) !void {
         const scope = self.heap.scope();
         defer scope.release();
@@ -1286,12 +1295,12 @@ pub const Runtime = struct {
                 return func(self, recv, args);
             },
             .iseq => {
-                const vm = self.vm orelse return error.NotImplemented;
+                const vm = self.vm;
                 return vm.callISeqMethodWithBlock(mv, recv, args, blk);
             },
             .block_given => return error.NotImplemented,
             .block_call => {
-                const vm = self.vm orelse return error.NotImplemented;
+                const vm = self.vm;
                 return vm.callBlock(recv, args);
             },
             // `send`/`__send__` reached re-entrantly (native → funcall/dispatch). Args are

@@ -26,7 +26,7 @@ pub fn builtinLoadFile(rt: *Runtime, args: []const Value) Error!Value {
     const src = try readFile(rt, path_z, path);
     defer rt.mem.free(src);
 
-    const vm = rt.vm orelse return error.NotImplemented;
+    const vm = rt.vm;
 
     const scope = rt.heap.scope();
     defer scope.release();
@@ -46,7 +46,7 @@ pub fn builtinExpandRelative(rt: *Runtime, args: []const Value) Error!Value {
     if (!args[0].isString()) {
         return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(args[0])});
     }
-    const vm = rt.vm orelse return error.NotImplemented;
+    const vm = rt.vm;
     const iseq = vm.callerIseq() orelse
         return rt.raiseWith(rt.eLoadError, "cannot infer basepath of caller file");
 

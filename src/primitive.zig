@@ -101,7 +101,7 @@ fn respondTo(rt: *Runtime, args: []const Value) Error!Value {
 }
 
 fn getCallerISeq(rt: *Runtime, _: []const Value) Error!Value {
-    if (rt.vm.?.callerIseq()) |iseq| {
+    if (rt.vm.callerIseq()) |iseq| {
         return Value.fromHeapPtr(iseq);
     } else {
         return Value.qnil;
