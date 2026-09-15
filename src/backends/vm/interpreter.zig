@@ -173,9 +173,9 @@ pub const VM = struct {
         const rt = try Runtime.init(mem, heap, vm);
         errdefer rt.deinit();
 
-        try rt.bootstrap(environ);
-
         const ts = try rt.makeMainThread(mem, vm);
+
+        try rt.bootstrap(environ);
 
         vm.* = .{ .rt = rt, .ec = ts.ec };
         rt.heap.active = &vm.ec.handle_stack;

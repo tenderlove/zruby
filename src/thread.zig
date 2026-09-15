@@ -29,23 +29,40 @@ pub const RThread = struct {
     const Self = @This();
 
     pub fn init(mem: *Heap, class: Value) !Value {
-        const scope = mem.scope();
-        defer scope.release();
-        const cls = scope.holdRef(class);
-
-        const words = try mem.allocCell(@sizeOf(Self));
-        const thread: *Self = @ptrCast(words.ptr);
-        thread.* = .{
-            .header = .{
-                .bits = .{
-                    .layout = .thread,
-                    .shape = .{ .id = .root, .layout = .embedded, .capacity = 1 },
+        if (class == Value.absent) {
+            // We're booting the main thread, we don't have classes yet
+            const words = try mem.allocCell(@sizeOf(Self));
+            const thread: *Self = @ptrCast(words.ptr);
+            thread.* = .{
+                .header = .{
+                    .bits = .{
+                        .layout = .thread,
+                        .shape = .{ .id = .root, .layout = .embedded, .capacity = 1 },
+                    },
+                    .class = class,
                 },
-                .class = cls.get(),
-            },
-            .fields = Value.qundef,
-        };
-        return Value.fromHeapPtr(thread);
+                .fields = Value.qundef,
+            };
+            return Value.fromHeapPtr(thread);
+        } else {
+            const scope = mem.scope();
+            defer scope.release();
+            const cls = scope.holdRef(class);
+
+            const words = try mem.allocCell(@sizeOf(Self));
+            const thread: *Self = @ptrCast(words.ptr);
+            thread.* = .{
+                .header = .{
+                    .bits = .{
+                        .layout = .thread,
+                        .shape = .{ .id = .root, .layout = .embedded, .capacity = 1 },
+                    },
+                    .class = cls.get(),
+                },
+                .fields = Value.qundef,
+            };
+            return Value.fromHeapPtr(thread);
+        }
     }
 
     fn threadAlloc(rt: *Runtime, class: Value) Error!Value {

@@ -220,6 +220,9 @@ pub const Runtime = struct {
 
     /// Define enough of the class graph to start using the main API.
     pub fn bootstrap(self: *Runtime, environ: std.process.Environ) !void {
+        std.debug.assert(self.main_thread != Value.absent);
+        std.debug.assert(self.current_thread != Value.absent);
+
         self.environ_map = try environ.createMap(self.mem);
         self.environ_initialized = true;
         errdefer {
@@ -272,6 +275,7 @@ pub const Runtime = struct {
         self.cSymbol = try self.defineClass("Symbol", self.cObject);
         self.cIO = try self.defineClass("IO", self.cObject);
         self.cThread = try self.defineClass("Thread", self.cObject);
+        self.main_thread.cast(ObjectHeader).setClass(self.heap, self.cThread);
 
         // File is IO with a class of its own — same `.io` layout, but its instances
         // own their descriptor (`autoclose`). The Ruby side (builtin/file.rb) reopens
@@ -363,7 +367,7 @@ pub const Runtime = struct {
     }
 
     pub fn makeMainThread(self: *Runtime, mem: std.mem.Allocator, vm: *VM) !*ThreadState {
-        self.main_thread = try RThread.init(self.heap, self.cThread);
+        self.main_thread = try RThread.init(self.heap, Value.absent);
         self.current_thread = self.main_thread;
 
         const ts = try self.scheduler.makeThread(mem, self, vm, self.main_thread);
