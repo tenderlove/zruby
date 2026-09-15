@@ -6199,14 +6199,14 @@ test "multiple assignment coerces non-arrays via FrozenCore#__coerce_to_ary" {
 
 test "callBlock invokes a Proc from native code" {
     const mem = testing.allocator;
-    const vm = try VM.init(mem);
+    const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     // A Proc that closes over a local, returned to native code as a value. Nothing
     // allocates between here and the call, so the unrooted `proc` local cannot move.
     const proc = try vm.evalString(mem, "x = 40; ->(y) { x + y }");
     // The path `dispatch` now routes `Proc#call` through.
-    const result = try vm.rt.dispatch(try vm.rt.intern("call"), proc, &.{Value.fromInt(2)});
+    const result = try vm.funcall(proc, try vm.intern("call"), &.{Value.fromInt(2)});
     try testing.expectEqual(42, result.toInt());
 }
 
