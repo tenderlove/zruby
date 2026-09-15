@@ -185,7 +185,7 @@ test "Thread.new runs its block on a green thread; #value returns the result" {
     defer vm.deinit(mem);
 
     // The body runs on its own fiber stack when `#value` (via `join`) drives the scheduler.
-    try testing.expectEqual(@as(i64, 42), (try vm.evalString(mem, "Thread.new { 40 + 2 }.value")).toInt());
+    try testing.expectEqual(42, (try vm.evalString(mem, "Thread.new { 40 + 2 }.value")).toInt());
     // `#join` returns the thread itself.
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
         \\t = Thread.new { 1 }
@@ -212,7 +212,7 @@ test "several threads run and join, sharing state through a global" {
         \\ts.each { |t| t.join }
         \\$counter
     );
-    try testing.expectEqual(@as(i64, 5), counter.toInt());
+    try testing.expectEqual(5, counter.toInt());
 }
 
 test "Thread.pass cooperatively interleaves runnable threads round-robin" {

@@ -145,20 +145,20 @@ test "release restores the mark, so nesting drops the inner scope only" {
     const outer = heap.scope();
     defer outer.release();
     const a = outer.holdRef(Value.fromInt(1));
-    try testing.expectEqual(@as(u32, 1), heap.handleStack().len);
+    try testing.expectEqual(1, heap.handleStack().len);
 
     {
         const inner = heap.scope();
         defer inner.release();
         _ = inner.holdRef(Value.fromInt(2));
         _ = inner.holdRef(Value.fromInt(3));
-        try testing.expectEqual(@as(u32, 3), heap.handleStack().len);
+        try testing.expectEqual(3, heap.handleStack().len);
     }
 
     // The inner scope's two handles are gone; the outer scope's one is not, and
     // still reads back what it held. One release regardless of how many handles
     // the scope made is the property that makes a `comptime`-varying count safe.
-    try testing.expectEqual(@as(u32, 1), heap.handleStack().len);
+    try testing.expectEqual(1, heap.handleStack().len);
     try testing.expectEqual(Value.fromInt(1), a.get());
 }
 
@@ -172,13 +172,13 @@ test "holdIf roots a Value and passes a non-reference through" {
 
     // A `Value` takes a slot...
     const v = scope.holdIf(Value, Value.fromInt(7));
-    try testing.expectEqual(@as(u32, 1), heap.handleStack().len);
+    try testing.expectEqual(1, heap.handleStack().len);
     try testing.expectEqual(Value.fromInt(7), v.get());
 
     // ...and anything else does not, while presenting the same `get()`.
     const n = scope.holdIf(u32, 9);
-    try testing.expectEqual(@as(u32, 1), heap.handleStack().len);
-    try testing.expectEqual(@as(u32, 9), n.get());
+    try testing.expectEqual(1, heap.handleStack().len);
+    try testing.expectEqual(9, n.get());
 }
 
 test "the handle stack is what the root walk sees" {
@@ -200,5 +200,5 @@ test "the handle stack is what the root walk sees" {
     for (heap.handleStack().handles[0..heap.handleStack().len]) |*slot| {
         if (slot.isHeapObject()) refs += 1;
     }
-    try testing.expectEqual(@as(usize, 2), refs);
+    try testing.expectEqual(2, refs);
 }

@@ -386,11 +386,11 @@ test "an ISeq's four inline regions size independently" {
     try testing.expectEqualSlices(u8, program.bytes.items, with_origins.cast(RISeq).originProgram());
 
     // Innermost first, so the narrower row wins on a pc both cover.
-    try testing.expectEqual(@as(?usize, 3), with_rows.cast(RISeq).handlerFor(1));
-    try testing.expectEqual(@as(?usize, 5), with_rows.cast(RISeq).handlerFor(2));
+    try testing.expectEqual(3, with_rows.cast(RISeq).handlerFor(1));
+    try testing.expectEqual(5, with_rows.cast(RISeq).handlerFor(2));
     // `end_pc` is exclusive, and a pc past every row has no handler here.
-    try testing.expectEqual(@as(?usize, null), with_rows.cast(RISeq).handlerFor(4));
-    try testing.expectEqual(@as(?usize, null), small.cast(RISeq).handlerFor(0));
+    try testing.expectEqual(null, with_rows.cast(RISeq).handlerFor(4));
+    try testing.expectEqual(null, small.cast(RISeq).handlerFor(0));
 
     // `ensureCovers` reads the same rows but only answers for `ensure` ones. Both rows
     // above are `rescue`, and a return may cross those freely.
@@ -407,18 +407,18 @@ test "an ISeq's four inline regions size independently" {
 
     // A pc with its own row answers with it; a pc between two rows answers with the one
     // before it, because a row is where the position changed.
-    try testing.expectEqual(@as(?u32, 3), lineAt(with_origins, 1));
-    try testing.expectEqual(@as(?u32, 3), lineAt(with_origins, 2));
-    try testing.expectEqual(@as(?u32, 9), lineAt(with_origins, 3));
+    try testing.expectEqual(3, lineAt(with_origins, 1));
+    try testing.expectEqual(3, lineAt(with_origins, 2));
+    try testing.expectEqual(9, lineAt(with_origins, 3));
     // Past every row, and past the `u32` a row's pc is stored in.
-    try testing.expectEqual(@as(?u32, 9), lineAt(with_origins, 4));
-    try testing.expectEqual(@as(?u32, 9), lineAt(with_origins, 1 << 40));
+    try testing.expectEqual(9, lineAt(with_origins, 4));
+    try testing.expectEqual(9, lineAt(with_origins, 1 << 40));
     // Before the first row, and in a sequence that carries no program at all.
-    try testing.expectEqual(@as(?u32, null), lineAt(with_origins, 0));
-    try testing.expectEqual(@as(?u32, null), lineAt(small, 0));
+    try testing.expectEqual(null, lineAt(with_origins, 0));
+    try testing.expectEqual(null, lineAt(small, 0));
     // The path is on the sequence, not in the row.
     try testing.expectEqual(@as(SymbolId, @fromBackingInt(@intCast(7))), with_origins.cast(RISeq).positionAt(3).?.path);
-    try testing.expectEqual(@as(u32, 0), with_origins.cast(RISeq).positionAt(3).?.column);
+    try testing.expectEqual(0, with_origins.cast(RISeq).positionAt(3).?.column);
 
     // Empty pools cost no cell at all, which is why they are `absent` rather than
     // zero-capacity buffers.

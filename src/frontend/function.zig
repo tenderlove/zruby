@@ -1128,9 +1128,9 @@ test "build intervals records use positions" {
     }
 
     // r13's uses straddle r12's hole, so this walks past the first entry.
-    try std.testing.expectEqual(@as(u64, 42), intervals[f.n.resolve().id].nextUseAfter(35));
+    try std.testing.expectEqual(42, intervals[f.n.resolve().id].nextUseAfter(35));
     // A use sitting exactly on the query position counts as "next".
-    try std.testing.expectEqual(@as(u64, 42), intervals[f.n.resolve().id].nextUseAfter(42));
+    try std.testing.expectEqual(42, intervals[f.n.resolve().id].nextUseAfter(42));
 }
 
 test "loop header detection and loopEnd (Wimmer CFG)" {
@@ -1656,7 +1656,7 @@ test "an inlined Primitive lowers to fixnum_add_imm with no dispatch left" {
             switch (insn.data) {
                 .fixnum_add_imm => |x| {
                     adds += 1;
-                    try std.testing.expectEqual(@as(i16, 1), x.imm);
+                    try std.testing.expectEqual(1, x.imm);
                 },
                 // A `getconst %Primitive` would mean the receiver was compiled as a
                 // real constant read, which is the shape that precedes a real send.
@@ -1665,7 +1665,7 @@ test "an inlined Primitive lowers to fixnum_add_imm with no dispatch left" {
             }
         }
     }
-    try std.testing.expectEqual(@as(usize, 1), adds);
+    try std.testing.expectEqual(1, adds);
 
     // Nothing to save across it: that is what `Effect.Empty` buys.
     try std.testing.expect(!(ir.Instruction{ .fixnum_add_imm = .{
@@ -1780,7 +1780,7 @@ test "trivial phi from same-value branches is aliased away" {
 
     // No phi survives anywhere.
     var phis = block.phiIter();
-    try std.testing.expectEqual(@as(?*Insn, null), phis.next());
+    try std.testing.expectEqual(null, phis.next());
 
     // The scope-final `leave` references gp1 (Ruby's `x` parameter — self is
     // param 0, so `x` is index 1) directly, NOT a phi.
@@ -1837,7 +1837,7 @@ test "a local assigned only in a rescue reads back as the entry seed" {
 
     for (cfg.blockList()) |block| {
         var phis = block.phiIter();
-        try std.testing.expectEqual(@as(?*Insn, null), phis.next());
+        try std.testing.expectEqual(null, phis.next());
     }
 
     const leave_insn = cfg.blockList()[cfg.blockList().len - 1].finishInsn().?;

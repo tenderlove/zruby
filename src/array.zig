@@ -426,7 +426,7 @@ test "an array grows past its initial capacity, preserving its elements" {
     const arr = (try vm.evalString(mem, "arr = []; 100.times { |i| arr << i }; arr")).cast(RArray);
 
     // The array grew: same handle, but a fresh (larger) buffer.
-    try testing.expectEqual(@as(usize, 100), arr.len());
+    try testing.expectEqual(100, arr.len());
     try testing.expect(arr.buffer().cap >= 100);
 
     // Every element survived the reallocation, in order.

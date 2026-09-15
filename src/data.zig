@@ -182,7 +182,7 @@ test "a data object reports its payload's reference slots, and only the referenc
 
     // The class, plus the payload's two references. Not the fixnum: an address
     // handed to MMTk must hold a real reference, so the bridge filters.
-    try testing.expectEqual(@as(usize, 3), count);
+    try testing.expectEqual(3, count);
     try testing.expectEqual(&obj.get().header().class, slots[0]);
     try testing.expectEqual(&w.refs[0], slots[1]);
     try testing.expectEqual(&w.refs[2], slots[2]);
@@ -283,7 +283,7 @@ test "teardown frees what is still live, and a finalized object is inert" {
         RData.runFree(obj);
         try testing.expect(freed);
         try testing.expect(RData.unwrap(obj, &Wrapped.dtype) == null);
-        try testing.expectEqual(@as(usize, 0), RData.memsize(obj));
+        try testing.expectEqual(0, RData.memsize(obj));
         RData.runFree(obj);
 
         var count: usize = 0;
@@ -292,7 +292,7 @@ test "teardown frees what is still live, and a finalized object is inert" {
                 c.* += 1;
             }
         }.f);
-        try testing.expectEqual(@as(usize, 0), count); // classless, payload gone
+        try testing.expectEqual(0, count); // classless, payload gone
 
         heap.deinit(testing.allocator);
     }
@@ -321,7 +321,7 @@ test "a type with no vtable traces nothing, sizes as zero, and needs no finalize
     const obj = scope.holdRef(try RData.init(heap, Value.qnil, &Inert.dtype, &borrowed));
 
     try testing.expectEqual(@sizeOf(RData), object.sizeOf(obj.get()));
-    try testing.expectEqual(@as(usize, 0), RData.memsize(obj.get()));
+    try testing.expectEqual(0, RData.memsize(obj.get()));
     try testing.expectEqual(@as(?*anyopaque, &borrowed), RData.unwrap(obj.get(), &Inert.dtype));
     // Wrong type: the descriptor's address is the identity, so a same-shaped
     // payload under another type does not unwrap.
@@ -333,7 +333,7 @@ test "a type with no vtable traces nothing, sizes as zero, and needs no finalize
             c.* += 1;
         }
     }.f);
-    try testing.expectEqual(@as(usize, 0), count); // classless and no `mark`
+    try testing.expectEqual(0, count); // classless and no `mark`
 
     // `runFree` on a type with no `free` clears the payload and calls nothing.
     RData.runFree(obj.get());

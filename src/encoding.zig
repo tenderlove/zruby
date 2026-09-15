@@ -350,11 +350,11 @@ test "compatible: whichever side is pure ASCII yields to the other" {
     // which is the asymmetry in `enc_compatible_latter`, not a slip here.
     try testing.expectEqual(Index.ascii_8bit, compatible(empty, ascii).?);
     // Two non-ASCII strings in different encodings have no common reading.
-    try testing.expectEqual(@as(?Index, null), compatible(utf8, bin));
-    try testing.expectEqual(@as(?Index, null), compatible(utf8, latin));
+    try testing.expectEqual(null, compatible(utf8, bin));
+    try testing.expectEqual(null, compatible(utf8, latin));
     // Neither does anything at all with a non-ASCII-compatible encoding.
     const be = try str(vm, "\x00a", .utf_16be);
-    try testing.expectEqual(@as(?Index, null), compatible(ascii, be));
+    try testing.expectEqual(null, compatible(ascii, be));
 }
 
 test "comparable is weaker than compatible" {
@@ -378,14 +378,14 @@ test "comparable is weaker than compatible" {
 }
 
 test "built-in indices match CRuby and round-trip through names" {
-    try testing.expectEqual(@as(u8, 0), @backingInt(Index.ascii_8bit));
-    try testing.expectEqual(@as(u8, 1), @backingInt(Index.utf_8));
-    try testing.expectEqual(@as(u8, 2), @backingInt(Index.us_ascii));
+    try testing.expectEqual(0, @backingInt(Index.ascii_8bit));
+    try testing.expectEqual(1, @backingInt(Index.utf_8));
+    try testing.expectEqual(2, @backingInt(Index.us_ascii));
 
     try testing.expectEqualStrings("UTF-8", name(.utf_8));
     try testing.expectEqual(Index.utf_8, fromName("UTF-8").?);
     try testing.expectEqual(Index.euc_jp, fromName("EUC-JP").?);
-    try testing.expectEqual(@as(?Index, null), fromName("No-Such-Encoding"));
+    try testing.expectEqual(null, fromName("No-Such-Encoding"));
 }
 
 test "name lookup is case-insensitive and resolves aliases" {
@@ -407,8 +407,8 @@ test "every generated name resolves, and to an in-range index" {
         try testing.expectEqual(n.index, idx);
         try testing.expect(isValid(idx));
     }
-    try testing.expectEqual(@as(usize, 103), count);
-    try testing.expectEqual(@as(usize, 171), table.names.len);
+    try testing.expectEqual(103, count);
+    try testing.expectEqual(171, table.names.len);
 }
 
 test "ascii compatibility is derived, not a stored flag" {

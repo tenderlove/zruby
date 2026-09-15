@@ -74,13 +74,13 @@ pub fn scan(bytes: []const u8, idx: Index) CodeRange {
 const testing = std.testing;
 
 test "searchNonAscii finds the first high byte across the word boundary" {
-    try testing.expectEqual(@as(?usize, null), searchNonAscii(""));
-    try testing.expectEqual(@as(?usize, null), searchNonAscii("plain ascii, rather a lot of it"));
-    try testing.expectEqual(@as(?usize, 0), searchNonAscii("\x80abc"));
+    try testing.expectEqual(null, searchNonAscii(""));
+    try testing.expectEqual(null, searchNonAscii("plain ascii, rather a lot of it"));
+    try testing.expectEqual(0, searchNonAscii("\x80abc"));
     // Past the first whole word, so the word loop has to break and hand off.
-    try testing.expectEqual(@as(?usize, 20), searchNonAscii("aaaaaaaaaaaaaaaaaaaa\xffbbbb"));
+    try testing.expectEqual(20, searchNonAscii("aaaaaaaaaaaaaaaaaaaa\xffbbbb"));
     // In the tail the word loop never reaches.
-    try testing.expectEqual(@as(?usize, 2), searchNonAscii("ab\xc3"));
+    try testing.expectEqual(2, searchNonAscii("ab\xc3"));
 }
 
 test "UTF-8 rejects what Table 3-7 rejects" {

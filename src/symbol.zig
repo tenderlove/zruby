@@ -96,7 +96,7 @@ test "the table owns its names, so a caller's buffer can go away" {
     @memset(&buf, '!');
     try testing.expectEqualStrings("MyClass", syms.nameOf(id));
     try testing.expectEqual(id, syms.lookup("MyClass"));
-    try testing.expectEqual(@as(?SymbolId, null), syms.lookup("!!!!!!!"));
+    try testing.expectEqual(null, syms.lookup("!!!!!!!"));
 }
 
 test "looking up a name that was never interned finds nothing and creates nothing" {
@@ -105,7 +105,7 @@ test "looking up a name that was never interned finds nothing and creates nothin
     defer syms.deinit(mem);
 
     _ = try syms.intern(mem, "Object");
-    try testing.expectEqual(@as(?SymbolId, null), syms.lookup("Nonesuch"));
+    try testing.expectEqual(null, syms.lookup("Nonesuch"));
     try testing.expectEqual(1, syms.count());
 }
 

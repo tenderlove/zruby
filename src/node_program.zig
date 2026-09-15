@@ -94,7 +94,7 @@ fn roundTrip(rows: []const Row) ![]u8 {
         const got = it.next() orelse return error.ProgramEndedEarly;
         try testing.expectEqual(want, got);
     }
-    try testing.expectEqual(@as(?Row, null), it.next());
+    try testing.expectEqual(null, it.next());
 
     return enc.bytes.toOwnedSlice(mem);
 }
@@ -123,19 +123,19 @@ test "lookup answers for a pc between rows and refuses one before the first" {
     try enc.row(mem, .{ .pc = 8, .node_id = 11 });
     const program = enc.bytes.items;
 
-    try testing.expectEqual(@as(?Row, null), lookup(program, 0));
-    try testing.expectEqual(@as(?Row, null), lookup(program, 2));
+    try testing.expectEqual(null, lookup(program, 0));
+    try testing.expectEqual(null, lookup(program, 2));
     // Every pc from a row up to the next belongs to that row.
-    try testing.expectEqual(@as(u32, 10), lookup(program, 3).?.node_id);
-    try testing.expectEqual(@as(u32, 10), lookup(program, 7).?.node_id);
-    try testing.expectEqual(@as(u32, 11), lookup(program, 8).?.node_id);
+    try testing.expectEqual(10, lookup(program, 3).?.node_id);
+    try testing.expectEqual(10, lookup(program, 7).?.node_id);
+    try testing.expectEqual(11, lookup(program, 8).?.node_id);
     // Past the last row, which is the pc a `leave` sits at.
-    try testing.expectEqual(@as(u32, 11), lookup(program, 900).?.node_id);
+    try testing.expectEqual(11, lookup(program, 900).?.node_id);
 }
 
 test "an empty program has no node for anything" {
-    try testing.expectEqual(@as(?Row, null), lookup(&.{}, 0));
-    try testing.expectEqual(@as(?Row, null), lookup(&.{}, 42));
+    try testing.expectEqual(null, lookup(&.{}, 0));
+    try testing.expectEqual(null, lookup(&.{}, 42));
 }
 
 test "a truncated program stops instead of running off the end" {

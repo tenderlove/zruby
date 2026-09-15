@@ -3587,7 +3587,7 @@ test "a spilled call argument is reloaded straight into its argument register" {
         try std.testing.expect(dst < max_args);
     }
     try std.testing.expectEqual(max_args, staged);
-    try std.testing.expectEqual(@as(usize, max_args - 1), loads);
+    try std.testing.expectEqual(max_args - 1, loads);
 }
 
 test "Site hands out one scratch per distinct spilled operand and runs out loudly" {
@@ -3754,7 +3754,7 @@ test "a protected block gets a catch row, and neighbours sharing a handler share
         const compiled = try compileWithRegs(allocator, cfg, num_regs);
         defer compiled.deinit(allocator);
 
-        try std.testing.expectEqual(@as(usize, 1), compiled.catches.len);
+        try std.testing.expectEqual(1, compiled.catches.len);
         const row = compiled.catches[0];
         try std.testing.expect(row.start_pc < row.end_pc);
         // The row covers the arm and stops at its terminator, exclusive end.
@@ -3774,7 +3774,7 @@ test "a protected block gets a catch row, and neighbours sharing a handler share
         defer compiled.deinit(allocator);
 
         // Two blocks, one row: they are adjacent in pc and go to the same pad.
-        try std.testing.expectEqual(@as(usize, 1), compiled.catches.len);
+        try std.testing.expectEqual(1, compiled.catches.len);
         try std.testing.expectEqual(compiled.catches[0].end_pc, compiled.catches[0].handler_pc);
     }
 }
@@ -3793,7 +3793,7 @@ test "a value a landing pad reads is spilled even with registers to spare" {
 
         const uses = try slotUses(allocator, compiled.insns);
         defer allocator.free(uses);
-        try std.testing.expectEqual(@as(usize, 0), uses.len);
+        try std.testing.expectEqual(0, uses.len);
     }
 
     const cfg = try branchingScope(allocator);
@@ -3937,7 +3937,7 @@ test "a lowered call reports the position of the call it came from" {
         if (!std.mem.eql(u8, call.name, "+")) continue;
         found = true;
         const loc = table.locate(id).?;
-        try std.testing.expectEqual(@as(u32, 2), loc.pos.line);
+        try std.testing.expectEqual(2, loc.pos.line);
         try std.testing.expectEqualStrings("x + 22", table.snippet(id));
     }
     try std.testing.expect(found);

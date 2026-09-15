@@ -987,7 +987,7 @@ test "instructions are numbered at push time" {
     const c = try scope.pushLoadi(789);
 
     // Each push should assign the next sequential id.
-    try std.testing.expectEqual(@as(usize, 0), a.id);
-    try std.testing.expectEqual(@as(usize, 1), b.id);
-    try std.testing.expectEqual(@as(usize, 2), c.id);
+    try std.testing.expectEqual(0, a.id);
+    try std.testing.expectEqual(1, b.id);
+    try std.testing.expectEqual(2, c.id);
 }

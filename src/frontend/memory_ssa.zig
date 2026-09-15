@@ -537,7 +537,7 @@ test "Scope: memory phi constructed on-the-fly for diamond branches" {
     try std.testing.expect(read_access != null);
     const phi = read_access.?.incoming.?.resolve();
     try std.testing.expectEqual(MemoryAccessKind.phi, phi.kind);
-    try std.testing.expectEqual(@as(usize, 2), phi.phi_inputs.items.len);
+    try std.testing.expectEqual(2, phi.phi_inputs.items.len);
 }
 
 test "Scope: loop header phi captures pre-loop and back-edge memory versions" {
@@ -582,7 +582,7 @@ test "Scope: loop header phi captures pre-loop and back-edge memory versions" {
     try std.testing.expect(read_access != null);
     const exit_mem = read_access.?.incoming.?.resolve();
     try std.testing.expectEqual(MemoryAccessKind.phi, exit_mem.kind);
-    try std.testing.expectEqual(@as(usize, 2), exit_mem.phi_inputs.items.len);
+    try std.testing.expectEqual(2, exit_mem.phi_inputs.items.len);
 }
 
 test "Scope: a call clobbers the env chain so loads do not forward across it" {

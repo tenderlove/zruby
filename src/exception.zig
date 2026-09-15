@@ -435,14 +435,14 @@ test "everything an exception holds is traced" {
 
     // Class, message, backtrace. No `path`: only a LoadError sets one.
     const from_runtime = (try out.get(0)).cast(RArray);
-    try testing.expectEqual(@as(usize, 3), from_runtime.len());
+    try testing.expectEqual(3, from_runtime.len());
     try testing.expectEqual(try out.get(1), try from_runtime.get(0));
     try testing.expectEqual(try out.get(2), try from_runtime.get(1));
     try testing.expectEqual(object.Layout.array_buffer, (try from_runtime.get(2)).header().bits.layout);
 
     // And with the path, in the order the arm visits them.
     const from_load = (try out.get(3)).cast(RArray);
-    try testing.expectEqual(@as(usize, 4), from_load.len());
+    try testing.expectEqual(4, from_load.len());
     try testing.expectEqual(try out.get(4), try from_load.get(0));
     try testing.expectEqual(try out.get(5), try from_load.get(1));
     try testing.expectEqual(try out.get(6), try from_load.get(2));

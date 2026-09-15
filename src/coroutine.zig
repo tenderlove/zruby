@@ -188,8 +188,8 @@ test "transfer ping-pongs control between main and a coroutine, preserving each 
 
     // Three round trips: the coroutine ran its body three times and control came back to
     // main each time. That only holds if both stacks were preserved across every switch.
-    try testing.expectEqual(@as(usize, 3), Rendezvous.steps);
-    try testing.expectEqual(@as(usize, 3), pings);
+    try testing.expectEqual(3, Rendezvous.steps);
+    try testing.expectEqual(3, pings);
 }
 
 test "a coroutine's callee-saved registers survive a round trip" {
@@ -224,7 +224,7 @@ test "a coroutine's callee-saved registers survive a round trip" {
     var i: usize = 0;
     while (i < 11) : (i += 1) transfer(&Summer.main_ctx, &Summer.co_ctx);
 
-    try testing.expectEqual(@as(usize, 55), Summer.result);
+    try testing.expectEqual(55, Summer.result);
 }
 
 test "a coroutine runs on an mmap'd, guard-paged stack" {
@@ -253,7 +253,7 @@ test "a coroutine runs on an mmap'd, guard-paged stack" {
     var i: usize = 0;
     while (i < 5) : (i += 1) transfer(&Counter.main_ctx, &Counter.co_ctx);
 
-    try testing.expectEqual(@as(usize, 10), Counter.sum);
+    try testing.expectEqual(10, Counter.sum);
 }
 
 test "a deep recursion runs on the coroutine's own large stack" {
@@ -283,5 +283,5 @@ test "a deep recursion runs on the coroutine's own large stack" {
     initialize(&Recur.co_ctx, Recur.entry, stack.usable);
     transfer(&Recur.main_ctx, &Recur.co_ctx);
 
-    try testing.expectEqual(@as(usize, 2_001_000), Recur.result);
+    try testing.expectEqual(2_001_000, Recur.result);
 }

@@ -252,7 +252,7 @@ test "a second child spills to the edge map and both stay findable" {
     // lookup has to find either.
     try testing.expectEqual(sx, tree.find(.root, x).?);
     try testing.expectEqual(sy, tree.find(.root, y).?);
-    try testing.expectEqual(@as(?ShapeId, null), tree.find(.root, @fromBackingInt(@intCast(3))));
+    try testing.expectEqual(null, tree.find(.root, @fromBackingInt(@intCast(3))));
 
     // Both are one field deep: they are siblings, not a chain.
     try testing.expectEqual(1, tree.at(sx).field_count);
@@ -285,7 +285,7 @@ test "order of definition produces distinct shapes and distinct indices" {
     try testing.expectEqual(1, tree.indexOf(yx, x).?);
 
     // An ivar the shape does not define reads as absent, not as index 0.
-    try testing.expectEqual(@as(?u8, null), tree.indexOf(xy, @fromBackingInt(@intCast(3))));
+    try testing.expectEqual(null, tree.indexOf(xy, @fromBackingInt(@intCast(3))));
 }
 
 test "running out of shapes answers null instead of failing" {
@@ -304,7 +304,7 @@ test "running out of shapes answers null instead of failing" {
     // Full. This is not an error: the caller's answer is to stop tracking a
     // layout and put the object's ivars in a hash instead, the way CRuby falls
     // back to COMPLEX when `shape_get_next` returns NULL.
-    try testing.expectEqual(@as(?ShapeId, null), try tree.transition(mem, cur, @fromBackingInt(@intCast(99))));
+    try testing.expectEqual(null, try tree.transition(mem, cur, @fromBackingInt(@intCast(99))));
     try testing.expectEqual(4, tree.count());
 
     // And an existing edge still resolves after the arena is full, so a cache

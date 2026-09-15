@@ -952,7 +952,7 @@ test "an ISeq's operand pools are traced, so a heap constant in one is not garba
     // The symbol region is inline `u32`s and deliberately *not* traced: the names those
     // ids index live in the `SymbolTable`'s own immovable allocation, which outlives
     // every ISeq. Reading one back after a collection is the claim.
-    try testing.expectEqual(@as(u32, 2), @backingInt(iseq.cast(RISeq).symbolIds()[0]));
+    try testing.expectEqual(2, @backingInt(iseq.cast(RISeq).symbolIds()[0]));
 }
 
 test "a child ISeq is reachable only through its parent, and dies with it" {
@@ -1353,7 +1353,7 @@ test "reclaiming a pinned cell retires its pin, so a recycled address is not pin
     var none = [_]Value{};
     var no_roots = Roots{ .slots = &none };
     try testing.expectEqual(1, gc.collect(heap, &no_roots).freed);
-    try testing.expectEqual(@as(usize, 0), gc.pins.count());
+    try testing.expectEqual(0, gc.pins.count());
 
     // Same byte size, so the allocator is free to reuse the block. Whether it
     // actually does is its business — the assertion is about the pin state, which

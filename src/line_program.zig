@@ -201,7 +201,7 @@ fn roundTrip(rows: []const Row) ![]u8 {
         const got = it.next() orelse return error.ProgramEndedEarly;
         try testing.expectEqual(want, got);
     }
-    try testing.expectEqual(@as(?Row, null), it.next());
+    try testing.expectEqual(null, it.next());
 
     return enc.bytes.toOwnedSlice(mem);
 }
@@ -260,7 +260,7 @@ test "a column is carried until something changes it" {
     // Four rows at one special byte each, plus a `set_column` and its ULEB for each
     // of the three columns that differ from the one before — and 200 is the one that
     // needs two ULEB bytes.
-    try testing.expectEqual(@as(usize, 4 + (1 + 1) + (1 + 2) + (1 + 1)), program.len);
+    try testing.expectEqual(4 + (1 + 1) + (1 + 2) + (1 + 1), program.len);
 }
 
 test "lookup answers for a pc between rows and refuses one before the first" {
@@ -272,21 +272,21 @@ test "lookup answers for a pc between rows and refuses one before the first" {
     try enc.row(mem, .{ .pc = 8, .line = 11, .column = 5 });
     const program = enc.bytes.items;
 
-    try testing.expectEqual(@as(?Row, null), lookup(program, 0));
-    try testing.expectEqual(@as(?Row, null), lookup(program, 2));
+    try testing.expectEqual(null, lookup(program, 0));
+    try testing.expectEqual(null, lookup(program, 2));
     // Every pc from a row up to the next one belongs to that row: this is what makes
     // the coverage total without a row per pc.
-    try testing.expectEqual(@as(u32, 10), lookup(program, 3).?.line);
-    try testing.expectEqual(@as(u32, 10), lookup(program, 7).?.line);
-    try testing.expectEqual(@as(u32, 11), lookup(program, 8).?.line);
-    try testing.expectEqual(@as(u32, 5), lookup(program, 8).?.column);
+    try testing.expectEqual(10, lookup(program, 3).?.line);
+    try testing.expectEqual(10, lookup(program, 7).?.line);
+    try testing.expectEqual(11, lookup(program, 8).?.line);
+    try testing.expectEqual(5, lookup(program, 8).?.column);
     // Past the last row, which is the pc a `leave` sits at.
-    try testing.expectEqual(@as(u32, 11), lookup(program, 900).?.line);
+    try testing.expectEqual(11, lookup(program, 900).?.line);
 }
 
 test "an empty program has no position for anything" {
-    try testing.expectEqual(@as(?Row, null), lookup(&.{}, 0));
-    try testing.expectEqual(@as(?Row, null), lookup(&.{}, 42));
+    try testing.expectEqual(null, lookup(&.{}, 0));
+    try testing.expectEqual(null, lookup(&.{}, 42));
 }
 
 test "a truncated program stops instead of running off the end" {
@@ -317,5 +317,5 @@ test "an unknown opcode ends the program rather than being skipped" {
     const program = [_]u8{ opcode_base, 0, opcode_base };
     var it: Iterator = .{ .program = &program };
     try testing.expect(it.next() != null);
-    try testing.expectEqual(@as(?Row, null), it.next());
+    try testing.expectEqual(null, it.next());
 }

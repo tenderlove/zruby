@@ -3483,7 +3483,7 @@ test "consecutive pcs from one expression cost one row" {
     // Fewer rows than pcs, and the first one is at pc 0 so nothing is unattributed.
     try testing.expect(rows > 0);
     try testing.expect(rows < iseq.insn_len);
-    try testing.expectEqual(@as(?u32, 0), if (line_program.lookup(iseq.originProgram(), 0)) |r| r.pc else null);
+    try testing.expectEqual(0, if (line_program.lookup(iseq.originProgram(), 0)) |r| r.pc else null);
 }
 
 fn evalSource(mem: std.mem.Allocator, src: []const u8) !Value {
@@ -4373,7 +4373,7 @@ test "a captured backtrace records a resolvable node id per frame" {
     const slots = bt.cast(ArrayBuffer).slice();
 
     // (iseq, pc, node_id) triples, innermost first, one per Ruby frame.
-    try testing.expectEqual(@as(usize, 0), slots.len % 3);
+    try testing.expectEqual(0, slots.len % 3);
     try testing.expect(slots.len >= 3 * 3);
 
     // The snapshot's node id must be exactly what the iseq resolves for that pc now:
@@ -5387,7 +5387,7 @@ test "an estimated object is wide enough that its ivars never spill" {
         \\ Foo.new
     );
 
-    try testing.expectEqual(@as(u8, 5), result.cast(object.RObject).capacity());
+    try testing.expectEqual(5, result.cast(object.RObject).capacity());
     try testing.expectEqual(FieldLayout.embedded, result.cast(object.RObject).shape().layout);
 }
 
@@ -6207,7 +6207,7 @@ test "callBlock invokes a Proc from native code" {
     const proc = try vm.evalString(mem, "x = 40; ->(y) { x + y }");
     // The path `dispatch` now routes `Proc#call` through.
     const result = try vm.rt.dispatch(try vm.rt.intern("call"), proc, &.{Value.fromInt(2)});
-    try testing.expectEqual(@as(i64, 42), result.toInt());
+    try testing.expectEqual(42, result.toInt());
 }
 
 fn expectStringEval(mem: std.mem.Allocator, src: []const u8, want: []const u8) !void {

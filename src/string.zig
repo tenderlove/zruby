@@ -597,14 +597,14 @@ test "chars and bytes survive a collection under every allocation" {
 
     const cs = try vm.evalString(mem, "x = 'a\xc3\xa9\xe6\xbc\xa2'; x.chars");
 
-    try testing.expectEqual(@as(usize, 3), cs.cast(RArray).len());
+    try testing.expectEqual(3, cs.cast(RArray).len());
     try testing.expectEqualStrings("a", cs.cast(RArray).slice()[0].cast(RString).slice());
     try testing.expectEqualStrings("\xc3\xa9", cs.cast(RArray).slice()[1].cast(RString).slice());
     try testing.expectEqualStrings("\xe6\xbc\xa2", cs.cast(RArray).slice()[2].cast(RString).slice());
 
     const bs = try vm.evalString(mem, "x = 'a\xc3\xa9\xe6\xbc\xa2'; x.bytes");
-    try testing.expectEqual(@as(usize, 6), bs.cast(RArray).len());
-    try testing.expectEqual(@as(i64, 0xa2), bs.cast(RArray).slice()[5].toInt());
+    try testing.expectEqual(6, bs.cast(RArray).len());
+    try testing.expectEqual(0xa2, bs.cast(RArray).slice()[5].toInt());
 }
 
 test "a new string is tagged UTF-8" {

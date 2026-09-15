@@ -91,22 +91,22 @@ fn walk(idx: Index, cr: CodeRange) Walker {
 
 test "a 7-bit string is one byte per character" {
     const w = walk(.utf_8, .seven_bit);
-    try testing.expectEqual(@as(usize, 5), w.count("hello"));
-    try testing.expectEqual(@as(usize, 3), w.offsetOf("hello", 3));
-    try testing.expectEqual(@as(usize, 5), w.offsetOf("hello", 99));
+    try testing.expectEqual(5, w.count("hello"));
+    try testing.expectEqual(3, w.offsetOf("hello", 3));
+    try testing.expectEqual(5, w.offsetOf("hello", 99));
 }
 
 test "a multi-byte string counts characters, not bytes" {
     const w = walk(.utf_8, .valid);
     // "aé漢" — one, two and three bytes.
     const s = "a\xc3\xa9\xe6\xbc\xa2";
-    try testing.expectEqual(@as(usize, 6), s.len);
-    try testing.expectEqual(@as(usize, 3), w.count(s));
-    try testing.expectEqual(@as(usize, 0), w.offsetOf(s, 0));
-    try testing.expectEqual(@as(usize, 1), w.offsetOf(s, 1));
-    try testing.expectEqual(@as(usize, 3), w.offsetOf(s, 2));
-    try testing.expectEqual(@as(usize, 6), w.offsetOf(s, 3));
-    try testing.expectEqual(@as(usize, 6), w.offsetOf(s, 4));
+    try testing.expectEqual(6, s.len);
+    try testing.expectEqual(3, w.count(s));
+    try testing.expectEqual(0, w.offsetOf(s, 0));
+    try testing.expectEqual(1, w.offsetOf(s, 1));
+    try testing.expectEqual(3, w.offsetOf(s, 2));
+    try testing.expectEqual(6, w.offsetOf(s, 3));
+    try testing.expectEqual(6, w.offsetOf(s, 4));
 }
 
 test "the ASCII shortcut lands on the same offsets as a character walk" {
@@ -114,7 +114,7 @@ test "the ASCII shortcut lands on the same offsets as a character walk" {
     // Long enough that the word-at-a-time search runs, with a multi-byte
     // character on either side of it.
     const s = "\xc3\xa9" ++ "abcdefghijklmnopqrstuvwxyz" ++ "\xc3\xa9" ++ "tail";
-    try testing.expectEqual(@as(usize, 32), w.count(s));
+    try testing.expectEqual(32, w.count(s));
     var off: usize = 0;
     for (0..w.count(s)) |i| {
         try testing.expectEqual(off, w.offsetOf(s, i));
@@ -126,25 +126,25 @@ test "the ASCII shortcut lands on the same offsets as a character walk" {
 test "a broken string counts each bad byte as a character" {
     const w = walk(.utf_8, .broken);
     // A stray continuation byte, then a truncated two-byte character.
-    try testing.expectEqual(@as(usize, 3), w.count("a\x80\xc3"));
-    try testing.expectEqual(@as(usize, 1), w.offsetOf("a\x80\xc3", 1));
-    try testing.expectEqual(@as(usize, 2), w.offsetOf("a\x80\xc3", 2));
+    try testing.expectEqual(3, w.count("a\x80\xc3"));
+    try testing.expectEqual(1, w.offsetOf("a\x80\xc3", 1));
+    try testing.expectEqual(2, w.offsetOf("a\x80\xc3", 2));
 }
 
 test "a fixed-width encoding is arithmetic, and rounds a partial unit up" {
     const w = walk(.utf_32be, .valid);
-    try testing.expectEqual(@as(usize, 2), w.count("\x00\x00\x00a\x00\x00\x00b"));
-    try testing.expectEqual(@as(usize, 4), w.offsetOf("\x00\x00\x00a\x00\x00\x00b", 1));
+    try testing.expectEqual(2, w.count("\x00\x00\x00a\x00\x00\x00b"));
+    try testing.expectEqual(4, w.offsetOf("\x00\x00\x00a\x00\x00\x00b", 1));
     // Three bytes is still one character, the way `String#length` reports it.
-    try testing.expectEqual(@as(usize, 1), w.count("\x00\x00\x00"));
+    try testing.expectEqual(1, w.count("\x00\x00\x00"));
 
     // UTF-16 is not fixed width: a surrogate pair is one character of four bytes.
     const u = walk(.utf_16be, .valid);
-    try testing.expectEqual(@as(usize, 1), u.count("\xd8\x00\xdc\x00"));
-    try testing.expectEqual(@as(usize, 2), u.count("\x00a\x00b"));
+    try testing.expectEqual(1, u.count("\xd8\x00\xdc\x00"));
+    try testing.expectEqual(2, u.count("\x00a\x00b"));
 }
 
 test "a dummy encoding is single-byte, however wide its base looks" {
     const w = walk(.iso_2022_jp, .valid);
-    try testing.expectEqual(@as(usize, 5), w.count("\x1b$B$\""));
+    try testing.expectEqual(5, w.count("\x1b$B$\""));
 }

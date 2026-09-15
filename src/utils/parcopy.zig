@@ -220,7 +220,7 @@ const Expected = struct { u32, u32 };
 fn expectValues(actual: *const RegisterValues, expected: []const Expected) !void {
     try testing.expectEqual(expected.len, actual.count());
     for (expected) |pair| {
-        try testing.expectEqual(@as(?u32, pair[1]), actual.get(reg(pair[0])));
+        try testing.expectEqual(pair[1], actual.get(reg(pair[0])));
     }
 }
 
@@ -228,7 +228,7 @@ fn expectValuesEqual(expected: *const RegisterValues, actual: *const RegisterVal
     try testing.expectEqual(expected.count(), actual.count());
     var it = expected.iterator();
     while (it.next()) |entry| {
-        try testing.expectEqual(@as(?u32, entry.value_ptr.*), actual.get(entry.key_ptr.*));
+        try testing.expectEqual(entry.value_ptr.*, actual.get(entry.key_ptr.*));
     }
 }
 
