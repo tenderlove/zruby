@@ -210,10 +210,10 @@ pub const Runtime = struct {
 
     vm: *VM,
 
-    pub fn init(mem: std.mem.Allocator, heap: *Heap, vm: *VM) !*Runtime {
+    pub fn init(mem: std.mem.Allocator, heap: *Heap) !*Runtime {
         const rt = try mem.create(Runtime);
         errdefer mem.destroy(rt);
-        rt.* = .{ .mem = mem, .heap = heap, .shapes = try ShapeTree.init(), .vm = vm };
+        rt.* = .{ .mem = mem, .heap = heap, .shapes = try ShapeTree.init(), .vm = undefined };
         object.seedHashSalt();
         return rt;
     }

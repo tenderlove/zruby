@@ -104,7 +104,6 @@ const RBlock = @import("../../method.zig").RBlock;
 const method_mod = @import("../../method.zig");
 const object = @import("../../object.zig");
 const FieldLayout = @import("../../shape.zig").FieldLayout;
-const Gc = @import("../../gc.zig").Gc;
 const runtime_mod = @import("../../runtime.zig");
 const Runtime = @import("../../runtime.zig").Runtime;
 const NativeFn = @import("../../runtime.zig").NativeFn;
@@ -114,7 +113,6 @@ const Heap = @import("../../heap.zig").Heap;
 const symbol = @import("../../symbol.zig");
 const SymbolId = symbol.SymbolId;
 const SymbolTable = symbol.SymbolTable;
-const builtins = @import("../../builtins.zig");
 const Compiler = @import("../../frontend/compiler.zig").Compiler;
 
 /// `errinfo` (currently on `Runtime`) and the handle-scope chain head (currently on
@@ -155,35 +153,15 @@ pub const VM = struct {
     rt: *Runtime,
     ec: *ExecutionContext,
 
-    pub fn init(mem: std.mem.Allocator) !*VM {
-        if (!@import("builtin").is_test) @compileError("use initWithEnviron outside tests");
-        return initWithEnviron(mem, std.testing.environ);
-    }
-
-    pub fn initWithEnviron(mem: std.mem.Allocator, environ: std.process.Environ) !*VM {
+    pub fn initWithEnviron(mem: std.mem.Allocator, rt: *Runtime) !*VM {
         const vm = try mem.create(VM);
         errdefer mem.destroy(vm);
 
-        const gc = try Gc.init(mem);
-        errdefer gc.deinit(mem);
-
-        const heap = try Heap.init(mem, gc);
-        errdefer heap.deinit(mem);
-
-        const rt = try Runtime.init(mem, heap, vm);
-        errdefer rt.deinit();
-
         const ts = try rt.makeMainThread(mem, vm);
-
-        try rt.bootstrap(environ);
 
         vm.* = .{ .rt = rt, .ec = ts.ec };
         rt.heap.active = &vm.ec.handle_stack;
 
-        gc.register(vm);
-
-        try builtins.load(mem, vm);
-        rt.booting = false;
         return vm;
     }
 

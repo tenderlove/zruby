@@ -13,22 +13,41 @@ const Runtime = runtime.Runtime;
 const RtError = runtime.Error;
 const Compiler = @import("frontend/compiler.zig").Compiler;
 const Function = @import("frontend/function.zig").Function;
+const builtins = @import("builtins.zig");
+const Gc = @import("gc.zig").Gc;
+const Heap = @import("heap.zig").Heap;
 
 pub const Process = struct {
     vm: *VM,
 
     pub fn init(mem: std.mem.Allocator) !*Process {
         if (!@import("builtin").is_test) @compileError("use initWithEnviron outside tests");
-        const self = try mem.create(Process);
-        errdefer mem.destroy(self);
-        self.* = .{ .vm = try VM.init(mem) };
-        return self;
+        return initWithEnviron(mem, std.testing.environ);
     }
 
     pub fn initWithEnviron(mem: std.mem.Allocator, environ: std.process.Environ) !*Process {
         const self = try mem.create(Process);
         errdefer mem.destroy(self);
-        self.* = .{ .vm = try VM.initWithEnviron(mem, environ) };
+
+        const gc = try Gc.init(mem);
+        errdefer gc.deinit(mem);
+
+        const heap = try Heap.init(mem, gc);
+        errdefer heap.deinit(mem);
+
+        const rt = try Runtime.init(mem, heap);
+        errdefer rt.deinit();
+
+        const vm = try VM.initWithEnviron(mem, rt);
+        self.* = .{ .vm = vm };
+        rt.vm = vm;
+
+        try rt.bootstrap(environ);
+
+        gc.register(vm);
+
+        try builtins.load(mem, vm);
+        vm.rt.booting = false;
         return self;
     }
 
