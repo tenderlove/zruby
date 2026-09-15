@@ -4181,8 +4181,10 @@ test "dup hands out a copy, not the frozen literal in the ISeq's own pool" {
 test "the root scan reports exactly the heap slots in the register file and the live stack" {
     const mem = testing.allocator;
 
-    const vm = try VM.init(mem);
-    defer vm.deinit(mem);
+    const proc = try Process.init(mem);
+    defer proc.deinit(mem);
+
+    const vm = proc.getVm();
 
     const result = try vm.evalString(mem,
         \\ "rooted"

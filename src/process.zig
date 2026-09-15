@@ -37,6 +37,10 @@ pub const Process = struct {
         mem.destroy(self);
     }
 
+    pub fn getVm(self: *Process) *VM {
+        return self.vm;
+    }
+
     pub fn eArgumentError(self: *Process) Value {
         return self.vm.rt.eArgumentError;
     }
