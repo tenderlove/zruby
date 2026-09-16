@@ -5,15 +5,18 @@
 //! callee-saved registers, and `ret`s to wherever `target` last left off.
 //!
 //! The `transfer` assembly, the `Context` layout, and
-//! `initialize`/`initializeMain` are a direct port of Samuel Williams' arm64
-//! coroutine (the one CRuby vendors in `coroutine/arm64/`)
+//! `initialize`/`initializeMain` are a direct port of Samuel Williams'
+//! coroutines (the ones CRuby vendors in `coroutine/arm64/` and
+//! `coroutine/amd64/`). aarch64 and x86_64 are supported.
 
 const std = @import("std");
 const builtin = @import("builtin");
 
+const arch = builtin.cpu.arch;
+
 comptime {
-    if (builtin.cpu.arch != .aarch64)
-        @compileError("coroutine context switch is only implemented for aarch64; see docs/green-threads-io.md");
+    if (arch != .aarch64 and arch != .x86_64)
+        @compileError("coroutine context switch is only implemented for aarch64 and x86_64; see docs/green-threads-io.md");
 }
 
 /// A saved execution context. `stack_pointer` must be the first field: the
@@ -23,31 +26,29 @@ pub const Context = extern struct {
     argument: ?*anyopaque = null,
 };
 
-/// A coroutine's entry point.  It receives the context it was transferred
-/// *from* and its own context.
+/// A coroutine's entry point. It receives the context it was transferred
+/// *from* and its own context. The two arguments arrive in the first two
+/// argument registers (x0/x1, rdi/rsi), which `transfer` leaves untouched, so a
+/// fresh context's first `ret` lands in `start` with them still holding
+/// `transfer`'s `current`/`target`.
 pub const EntryFn = *const fn (from: *Context, self: *Context) callconv(.c) noreturn;
 
-/// Bytes of callee-saved state `transfer` spills per switch: d8–d15, x19–x28,
-/// x29(fp), x30(lr) — twenty 8-byte slots. Matches the `sub sp, sp, #0xa0`
-/// below.
-const frame_bytes: usize = 0xa0;
-const frame_slots: usize = frame_bytes / 8; // 20
-
-/// Byte offset of the saved x30 (link register) within the frame — the slot
-/// the first `transfer` into a fresh context returns through. x29/x30 are the
-/// last pair, at 0x90.
-const lr_offset: usize = 0x98;
+/// The C symbol backing `transfer`. Mach-O prefixes globals with an underscore;
+/// ELF does not.
+const transfer_sym = if (builtin.object_format == .macho) "_zruby_coroutine_transfer" else "zruby_coroutine_transfer";
 
 extern fn zruby_coroutine_transfer(current: *Context, target: *Context) callconv(.c) void;
 
 comptime {
-    // Global assembly: one leaf function, no prologue/epilogue of its own. On mach-o the
-    // C symbol `zruby_coroutine_transfer` is `_zruby_coroutine_transfer` at the asm level.
-    asm (
-        \\.text
-        \\.p2align 2
-        \\.globl _zruby_coroutine_transfer
-        \\_zruby_coroutine_transfer:
+    // Global assembly: one leaf function, no prologue/epilogue of its own. It spills the
+    // callee-saved registers, swaps `sp` between the two contexts, reloads the target's
+    // registers, and `ret`s to wherever the target last left off.
+    const header = ".text\n.p2align " ++ (if (arch == .x86_64) "4" else "2") ++
+        "\n.globl " ++ transfer_sym ++ "\n" ++ transfer_sym ++ ":\n";
+
+    const body = switch (arch) {
+        // Spills d8–d15, x19–x28, x29(fp), x30(lr) — twenty 8-byte slots (0xa0).
+        .aarch64 =>
         \\  sub sp, sp, #0xa0
         \\  stp d8,  d9,  [sp, #0x00]
         \\  stp d10, d11, [sp, #0x10]
@@ -75,8 +76,54 @@ comptime {
         \\  ldp x29, x30, [sp, #0x90]
         \\  add sp, sp, #0xa0
         \\  ret
-    );
+        ,
+        // SysV AMD64: spills rbp, rbx, r12–r15 — six 8-byte slots (0x30). `current`
+        // arrives in rdi, `target` in rsi.
+        .x86_64 =>
+        \\  subq $48, %rsp
+        \\  movq %rbp, 40(%rsp)
+        \\  movq %rbx, 32(%rsp)
+        \\  movq %r12, 24(%rsp)
+        \\  movq %r13, 16(%rsp)
+        \\  movq %r14, 8(%rsp)
+        \\  movq %r15, (%rsp)
+        \\  movq %rsp, (%rdi)   // current.stack_pointer = rsp
+        \\  movq (%rsi), %rsp   // rsp = target.stack_pointer
+        \\  movq 40(%rsp), %rbp
+        \\  movq 32(%rsp), %rbx
+        \\  movq 24(%rsp), %r12
+        \\  movq 16(%rsp), %r13
+        \\  movq 8(%rsp), %r14
+        \\  movq (%rsp), %r15
+        \\  addq $48, %rsp
+        \\  movq %rdi, %rax     // return `current`, as the C signature does
+        \\  ret
+        ,
+        else => unreachable,
+    };
+
+    // Mark the stack non-executable on ELF, or the linker defaults to an executable
+    // stack for any object carrying hand-written assembly.
+    const footer = if (arch == .x86_64 and builtin.object_format == .elf)
+        "\n.section .note.GNU-stack,\"\",@progbits\n"
+    else
+        "";
+
+    asm (header ++ body ++ footer);
 }
+
+/// Callee-saved state `transfer` spills per switch, in bytes.
+const frame_bytes: usize = switch (arch) {
+    .aarch64 => 0xa0, // d8–d15, x19–x28, fp, lr
+    .x86_64 => 0x30, // rbp, rbx, r12–r15
+    else => unreachable,
+};
+const frame_slots: usize = frame_bytes / 8;
+
+/// Byte offset of the saved x30 (link register) within the aarch64 frame — the
+/// slot the first `transfer` into a fresh context returns through. x29/x30 are
+/// the last pair, at 0x90.
+const lr_offset: usize = 0x98;
 
 /// Prepare `ctx` for the *currently running* context (the main thread). It has
 /// a real stack already; the first `transfer` away from it fills in
@@ -89,18 +136,36 @@ pub fn initializeMain(ctx: *Context) void {
 /// `stack`.  `stack` is the coroutine's C stack; it grows down from the
 /// (16-byte-aligned) top.
 pub fn initialize(ctx: *Context, start: EntryFn, stack: []u8) void {
-    std.debug.assert(stack.len >= frame_bytes + 16);
+    std.debug.assert(stack.len >= frame_bytes + 32);
 
-    // Stack grows down; force 16-byte alignment of the top, then carve a spill frame.
+    // Stack grows down; force 16-byte alignment of the top.
     const top = (@intFromPtr(stack.ptr) + stack.len) & ~@as(usize, 0xF);
-    const sp: [*]usize = @ptrFromInt(top - frame_bytes);
 
-    // Everything zero except the return address: the reloads in `transfer` restore
-    // x19–x28/fp and the SIMD regs as 0, then `ret` jumps to `start`.
-    @memset(sp[0..frame_slots], 0);
-    sp[lr_offset / 8] = @intFromPtr(start);
-
-    ctx.stack_pointer = sp;
+    switch (arch) {
+        .aarch64 => {
+            // Everything zero except the return address: the reloads in `transfer`
+            // restore x19–x28/fp and the SIMD regs as 0, then `ret` jumps to `start`.
+            const sp: [*]usize = @ptrFromInt(top - frame_bytes);
+            @memset(sp[0..frame_slots], 0);
+            sp[lr_offset / 8] = @intFromPtr(start);
+            ctx.stack_pointer = sp;
+        },
+        .x86_64 => {
+            // Above the six register slots sit two words: `start` (the address `ret`
+            // pops into `rip`) and, above it, a NULL. The NULL both aligns the stack so
+            // `start` sees `rsp % 16 == 8` (as a `call` would leave it) and is a fake
+            // return address should `start` ever return.
+            var sp: [*]usize = @ptrFromInt(top);
+            sp -= 1;
+            sp[0] = 0;
+            sp -= 1;
+            sp[0] = @intFromPtr(start);
+            sp -= frame_slots;
+            @memset(sp[0..frame_slots], 0);
+            ctx.stack_pointer = sp;
+        },
+        else => unreachable,
+    }
 }
 
 /// Save the running context into `current`, switch to `target`, and resume it. Returns

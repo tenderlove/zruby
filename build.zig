@@ -207,6 +207,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     translate_prism.addIncludePath(b.path("prism/include"));
+    // glibc's `_FORTIFY_SOURCE` inline wrappers (`open`/`openat` in `bits/fcntl2.h`) use
+    // `__attribute__((__error__))`, which `translate-c` cannot lower — it eagerly
+    // translates every reachable inline function, guards included. Fortify only adds
+    // runtime arg-count checks, so turning it off for header translation is harmless.
+    // A no-op on libcs that ship no fortify wrappers (e.g. macOS).
+    translate_prism.defineCMacro("_FORTIFY_SOURCE", "0");
     translate_prism.step.dependOn(&rake.step);
     const prism_c = translate_prism.addModule("prism_c");
 
@@ -215,6 +221,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    translate_onigmo.defineCMacro("_FORTIFY_SOURCE", "0");
     for (onigmo_defines) |d| translate_onigmo.defineCMacro(d, null);
     const onigmo_c = translate_onigmo.addModule("onigmo_c");
 
