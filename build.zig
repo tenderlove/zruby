@@ -10,6 +10,51 @@ fn gitLine(b: *std.Build, argv: []const []const u8) []const u8 {
     };
 }
 
+/// The generated headers ZRuby needs. `prism.c` includes both.
+const prism_generated_headers = [_][]const u8{
+    "include/prism/ast.h",
+    "include/prism/diagnostic.h",
+};
+
+const prism_generated_sources = [_][]const u8{
+    "src/diagnostic.c",
+    "src/node.c",
+    "src/prettyprint.c",
+    "src/serialize.c",
+    "src/token_type.c",
+};
+
+fn prismGeneratedTree(b: *std.Build) std.Build.LazyPath {
+    const wf = b.addWriteFiles();
+
+    for (prism_generated_headers ++ prism_generated_sources) |name| {
+        const run = b.addSystemCommand(&.{"ruby"});
+        run.addFileArg(b.path("prism/templates/template.rb"));
+        run.addArg(name);
+        const rendered = run.addOutputFileArg(std.fs.path.basename(name));
+        run.addFileInput(b.path("prism/config.yml"));
+        run.addFileInput(b.path(b.fmt("prism/templates/{s}.erb", .{name})));
+
+        _ = wf.addCopyFile(rendered, name);
+    }
+
+    return wf.getDirectory();
+}
+
+fn addPrismGenerated(b: *std.Build, mod: *std.Build.Module, tree: std.Build.LazyPath) void {
+    mod.addIncludePath(tree.path(b, "include"));
+    for (prism_generated_sources) |name| {
+        mod.addCSourceFile(.{ .file = tree.path(b, name) });
+    }
+}
+
+fn isPrismGenerated(name: []const u8) bool {
+    for (prism_generated_sources) |gen| {
+        if (std.mem.eql(u8, std.fs.path.basename(gen), name)) return true;
+    }
+    return false;
+}
+
 pub fn addPrismSource(b: *std.Build, mod: *std.Build.Module, prism_path: []const u8) void {
     const io = b.graph.io;
     var iter_dir = std.Io.Dir.cwd().openDir(
@@ -29,6 +74,10 @@ pub fn addPrismSource(b: *std.Build, mod: *std.Build.Module, prism_path: []const
         }
 
         if (file.kind != .file) {
+            continue;
+        }
+
+        if (isPrismGenerated(file.name)) {
             continue;
         }
 
@@ -112,25 +161,11 @@ const onigmo_cflags = [_][]const u8{
 // declaratively construct a build graph that will be executed by an external
 // runner.
 pub fn build(b: *std.Build) void {
-    // Prism generates several C sources (node.c, serialize.c, diagnostic.c,
-    // token_type.c, prettyprint.c) and headers via `rake templates`. These must
-    // exist before addPrismSource() scans prism/src below, since that scan runs
-    // at configure time. If they are missing, they are silently skipped and the
-    // link fails with undefined pm_* symbols. Generate them synchronously here,
-    // before the scan, so a clean checkout builds on the first invocation.
-    //
-    // Both paths below are built from `b.root` rather than resolved against the process
-    // working directory, so that `zig build` works from a subdirectory (`mmtk-zruby/`,
-    // say). It previously did not: this cwd died with a bare `failed to spawn rake
-    // templates: FileNotFound`, and the scan below failed worse — see there.
-    switch (b.runFallible(&.{ "rake", "templates" }, .{
-        .cwd = .{ .path = b.root.joinString(b.allocator, "prism") catch @panic("OOM") },
-    })) {
-        .success => {},
-        .spawn_failed => |err| std.debug.panic("failed to spawn `rake templates`: {t}", .{err}),
-        .bad_exit_code => |code| std.debug.panic("`rake templates` exited with code {d}", .{code}),
-        .crashed => @panic("`rake templates` crashed"),
-    }
+    // Prism generates C sources and headers from `config.yml` through ERB. Every
+    // consumer below takes them as a `LazyPath` into this step's output, so the
+    // dependency is the graph's to order rather than something to get right by hand.
+    // Missing, they link as undefined `pm_*`.
+    const prism_gen = prismGeneratedTree(b);
 
     // `addPrismSource` scans with `Io.Dir.cwd().openDir(...) catch return`, so a
     // cwd-relative path finds nothing at all from a subdirectory — and finds it
@@ -139,10 +174,6 @@ pub fn build(b: *std.Build) void {
     // nowhere near the cause, and a cache entry recording "no C sources" that broke the
     // next build from the root too.
     const prism_src = b.root.joinString(b.allocator, "prism/src") catch @panic("OOM");
-
-    const rake = b.addSystemCommand(&.{"rake"});
-    rake.setCwd(b.path("prism"));
-    rake.addArg("templates");
 
     // GC backend selection. The default is the in-Zig mark-sweep collector, so
     // the ordinary `zig build test` loop needs no Rust/cargo toolchain and the
@@ -206,6 +237,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    translate_prism.addIncludePath(prism_gen.path(b, "include"));
     translate_prism.addIncludePath(b.path("prism/include"));
     // glibc's `_FORTIFY_SOURCE` inline wrappers (`open`/`openat` in `bits/fcntl2.h`) use
     // `__attribute__((__error__))`, which `translate-c` cannot lower — it eagerly
@@ -213,7 +245,6 @@ pub fn build(b: *std.Build) void {
     // runtime arg-count checks, so turning it off for header translation is harmless.
     // A no-op on libcs that ship no fortify wrappers (e.g. macOS).
     translate_prism.defineCMacro("_FORTIFY_SOURCE", "0");
-    translate_prism.step.dependOn(&rake.step);
     const prism_c = translate_prism.addModule("prism_c");
 
     const translate_onigmo = b.addTranslateC(.{
@@ -237,6 +268,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "build_options", .module = build_options_mod },
         },
     });
+    addPrismGenerated(b, exe_mod, prism_gen);
     exe_mod.addIncludePath(b.path("prism/include"));
     addPrismSource(b, exe_mod, prism_src);
     addOnigmoSource(b, exe_mod);
@@ -289,6 +321,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "build_options", .module = build_options_mod },
         },
     });
+    addPrismGenerated(b, exe_test_mod, prism_gen);
     exe_test_mod.addIncludePath(b.path("prism/include"));
     addPrismSource(b, exe_test_mod, prism_src);
     addOnigmoSource(b, exe_test_mod);
@@ -297,8 +330,6 @@ pub fn build(b: *std.Build) void {
         .root_module = exe_test_mod,
         .filters = test_filters,
     });
-
-    exe_unit_tests.step.dependOn(&rake.step);
 
     const run_exe_unit_tests = b.addRunArtifact(exe_unit_tests);
 

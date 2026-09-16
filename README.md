@@ -12,3 +12,63 @@ The virtual machine uses registers and a register transfer language.
 The compiler is an optimizing compiler, so it takes more liberties with Ruby than CRuby's YARV compiler.
 
 I pretty much wrote this so I could mess around with compiler techniques before implementing them in ZJIT.
+
+## Compiling and Running Tests
+
+ZRuby depends on Ruby to generate Prism templates, so you need a Ruby installation.
+MMtk uses Rust, so you need cargo if you want to use the mmtk GC.
+
+I recommend running tests like this:
+
+```
+$ zig build test -Doptimize=ReleaseSafe
+```
+
+The interpreter boot process will use a Zig allocator when allocating a Ruby object, and since the boot process allocates tons of Ruby objects, running without `-Doptimize=ReleaseSafe` will make the tests extremely slow.
+
+## Running Code
+
+You can run code with the "run" command like this:
+
+```
+$ zig build run -- run -e'puts :hi'
+```
+
+ZRuby also has a "compile" command that will output HIR, LIR, and control flow graphs in ASCII or IONGraph (which you can graph [here](https://mozilla-spidermonkey.github.io/iongraph/)).
+
+## Architecture
+
+### Interpreter
+
+ZRuby has a bytecode interpreter that uses a stack and registers with an RTL representation for instructions.
+When possible, the interpreter tries to emulate a real CPU, so registers are reused between frames (unlike Lua).
+
+Instructions are fixed width, 64 bit integers.
+
+### Compiler
+
+ZRuby uses Prism to build an AST.
+The compiler converts the AST to a high level IR (HIR) in a CFG.
+The compiler uses techniques from [the Braun SSA paper](https://c9x.me/compile/bib/braun13cc.pdf) to convert the AST to simplified SSA CFG with a high-level IR.
+Optimizations are applied to the high level IR.
+
+Register allocation is an implementation of Wimmer linear scan with lifetime holes and is performed over the HIR.
+After registers are allocated, the HIR is converted to LIR and finally encoded for the interpreter.
+
+### GC
+
+As mentioned above, there is a dummy GC but also an MMTk integration too.
+To build with MMTk, do `zig build -Dgc=mmtk`.
+
+### Regular Expressions
+
+I didn't want to build my own regular expression engine, so ZRuby embeds Onigmo from CRuby.
+
+## Getting started
+
+First, clone this repo, then
+
+```
+$ git submodule update --recursive --init
+$ zig build test -Doptimize=ReleaseSafe
+```
