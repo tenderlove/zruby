@@ -2411,7 +2411,9 @@ pub const Compiler = struct {
     }
 
     fn compileBreakNode(cc: *Compiler, scope: *Scope, node: *const c.pm_break_node_t) !*Insn {
-        const frame = scope.currentLoopFrame() orelse @panic("`break` outside of a loop");
+        // A `break` in a block exits the method that yielded, which needs a non-local
+        // exit; refused rather than crashed until there is one.
+        const frame = scope.currentLoopFrame() orelse return error.NotImplementedError;
 
         // The loop this jumps to opened before the innermost `ensure` did, so the
         // jump would leave the region without running its body.
@@ -2619,8 +2621,30 @@ pub const Compiler = struct {
         return value;
     }
 
+    /// `next` with no loop around it. Inside a block it ends this call of the block,
+    /// which is what the block's natural end does, so it is the same `leave`.
+    fn compileBlockNext(cc: *Compiler, scope: *Scope, node: *const c.pm_next_node_t) !*Insn {
+        // Outside a block too, this is Ruby's "Invalid next" syntax error.
+        if (!scope.is_block) return error.NotImplementedError;
+
+        // `leave` walks straight out of the frame, past any `ensure` body that still
+        // has to run. Same restriction `return` carries.
+        if (scope.ensure_depth > 0) return error.NotImplementedError;
+
+        // `next` == nil, `next EXPR` == EXPR, and that is the block's value here.
+        const val = if (node.*.arguments) |args_ptr| val_blk: {
+            const arg_size = args_ptr.*.arguments.size;
+            // `next a, b` would be array-wrapped; not yet handled.
+            if (arg_size > 1) return error.NotImplementedError;
+            break :val_blk try cc.compileNode(scope, args_ptr.*.arguments.nodes[0..arg_size][0]);
+        } else try scope.pushLoadNil();
+
+        try cc.restoreErrinfo(scope, 0);
+        return try scope.pushLeave(val);
+    }
+
     fn compileNextNode(cc: *Compiler, scope: *Scope, node: *const c.pm_next_node_t) !*Insn {
-        const frame = scope.currentLoopFrame() orelse @panic("`next` outside of a loop");
+        const frame = scope.currentLoopFrame() orelse return cc.compileBlockNext(scope, node);
 
         // The loop this jumps to opened before the innermost `ensure` did, so the
         // jump would leave the region without running its body.

@@ -5004,6 +5004,89 @@ test "super reaches a private method and a singleton method" {
     ));
 }
 
+test "next inside a block ends that call of the block" {
+    const mem = testing.allocator;
+
+    const each3 =
+        \\ def each3
+        \\   i = 0
+        \\   t = 0
+        \\   while i < 3
+        \\     t += yield(i)
+        \\     i += 1
+        \\   end
+        \\   t
+        \\ end
+        \\
+    ;
+
+    // `next` is the block's own `leave`: the yielding method keeps looping, and the
+    // value is what that one yield answered. 0 + 100 + 2.
+    try testing.expectEqual(Value.fromInt(102), try evalSource(mem, each3 ++
+        \\ each3 { |x| next 100 if x == 1; x }
+    ));
+
+    try testing.expectEqual(Value.fromInt(6), try evalSource(mem, each3 ++
+        \\ each3 { |x| next x + 1 }
+    ));
+
+    // A bare `next` answers nil, same as a block that ends on nil.
+    try testing.expectEqual(Value.qnil, try evalSource(mem,
+        \\ def one; yield 5; end
+        \\ one { next }
+    ));
+
+    // A `while` inside the block keeps its own `next`: 1 + 3 + 4, skipping 2.
+    try testing.expectEqual(Value.fromInt(8), try evalSource(mem,
+        \\ def one; yield 5; end
+        \\ one { |x| y = 0; c = 0; while y < 4; y += 1; next if y == 2; c += y; end; c }
+    ));
+
+    // Two blocks deep, the inner `next` ends only the inner one.
+    try testing.expectEqual(Value.fromInt(7), try evalSource(mem,
+        \\ def one; yield 5; end
+        \\ one { |x| one { |y| next 7 } }
+    ));
+
+    // `next` leaves the block; the `return` beside it still leaves the method.
+    try testing.expectEqual(Value.fromInt(1), try evalSource(mem,
+        \\ def one; yield 5; end
+        \\ def f
+        \\   one { |x| next 9 if x == 5; return 2 }
+        \\   1
+        \\ end
+        \\ f
+    ));
+
+    // A lambda is a block that returns from itself, so `next` and its end agree.
+    try testing.expectEqual(Value.fromInt(2), try evalSource(mem,
+        \\ ->(x) { next x + 1 }.call(1)
+    ));
+
+    // Crossing a `rescue` puts back the exception that region's normal exit would.
+    try testing.expectEqual(Value.fromInt(4), try evalSource(mem,
+        \\ def one; yield 5; end
+        \\ one { |x| begin; next 4; rescue; 0; end }
+    ));
+}
+
+test "a block `next` this compiler cannot place yet is refused" {
+    const mem = testing.allocator;
+
+    for ([_][]const u8{
+        // `next a, b` has to build the Array the block answers.
+        "def one; yield 1; end; one { |x| next 1, 2 }",
+        // `leave` walks out past an `ensure` body that still has to run.
+        "def one; yield 1; end; one { |x| begin; next 1; ensure; x; end }",
+        // Ruby's "Invalid next": no block and no loop to end.
+        "next",
+        // A `break` here exits the method that yielded, which needs a non-local exit.
+        "def one; yield 1; end; one { |x| break 5 }",
+    }) |src| {
+        try testing.expectError(error.NotImplementedError, evalSource(mem, src));
+    }
+}
+
 test "return inside a block returns from the method that created it" {
     const mem = testing.allocator;
 
