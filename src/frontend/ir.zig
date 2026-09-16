@@ -54,6 +54,7 @@ pub const InstructionName = enum {
     getparam,
     param_layout,
     param_given,
+    kw_given,
     gather_rest,
     get_ep,
     getlocal,
@@ -264,6 +265,11 @@ pub const Instruction = union(InstructionName) {
     param_given: struct {
         layout: *Insn,
         index: u16,
+    },
+
+    kw_given: struct {
+        layout: *Insn,
+        name: []const u8,
     },
 
     gather_rest: struct {
@@ -563,10 +569,11 @@ pub const Instruction = union(InstructionName) {
             .blockself,
             .getparam,
             // Recovers the caller's `CallInfo` from immutable frame/ISeq state — a pure
-            // read, so an unused one is dead. `param_given` just interrogates that
-            // value, so it is pure too.
+            // read, so an unused one is dead. `param_given` and `kw_given` just
+            // interrogate that value, so they are pure too.
             .param_layout,
             .param_given,
+            .kw_given,
             .get_ep,
             .phi,
             .tst,

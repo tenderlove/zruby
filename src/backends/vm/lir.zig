@@ -184,6 +184,7 @@ pub const LirInsn = union(enum) {
     dropargs: struct { count: u16, dynamic: bool = false },
     ldrlayout: struct { dst: Reg },
     paramgiven: struct { dst: Reg, layout: Reg, index: u16 },
+    kwgiven: struct { dst: Reg, layout: Reg, name: []const u8 },
     gather_rest: struct { dst: Reg, first: u16, layout: Reg },
 };
 
@@ -450,6 +451,10 @@ const Op = struct {
             },
             .paramgiven => |l| {
                 op.addRead(l.layout, node.data.param_given.layout);
+                op.setWrite(l.dst, node);
+            },
+            .kwgiven => |l| {
+                op.addRead(l.layout, node.data.kw_given.layout);
                 op.setWrite(l.dst, node);
             },
             .guardlayout => |l| {
@@ -906,6 +911,11 @@ const LirAssembler = struct {
                 .dst = site.write(insn),
                 .layout = try site.read(x.layout),
                 .index = x.index,
+            } }),
+            .kw_given => |x| try self.append(mem, insn, .{ .kwgiven = .{
+                .dst = site.write(insn),
+                .layout = try site.read(x.layout),
+                .name = x.name,
             } }),
             .gather_rest => |x| try self.emitGatherRest(mem, &site, insn, x),
 
@@ -2654,6 +2664,12 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try w.print(", layout=", .{});
             try writeReg(x.layout, w);
             try w.print(", index={d}", .{x.index});
+        },
+        .kwgiven => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", layout=", .{});
+            try writeReg(x.layout, w);
+            try w.print(", :{s}", .{x.name});
         },
         .gather_rest => |x| {
             try writeReg(x.dst, w);

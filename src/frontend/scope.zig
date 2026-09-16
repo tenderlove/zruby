@@ -588,6 +588,10 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .param_given = .{ .layout = layout, .index = index } });
     }
 
+    pub fn pushKwGiven(self: *Scope, layout: *Insn, name: []const u8) !*Insn {
+        return try self.pushInsn(.{ .kw_given = .{ .layout = layout, .name = name } });
+    }
+
     pub fn pushGatherRest(self: *Scope, layout: *Insn, first: u16, slots: []const *Insn) !*Insn {
         return try self.pushInsn(.{ .gather_rest = .{
             .layout = layout,

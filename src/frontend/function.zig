@@ -160,41 +160,61 @@ pub const Arity = struct {
     post: u16 = 0,
     optional: u16 = 0,
     has_rest: bool = false,
+    forwards: bool = false,
     kw_required: u16 = 0,
+    kw_optional: u16 = 0,
+    kw_req_mask: u64 = 0,
 
+    /// Every declared keyword, required and optional.
+    pub fn keywords(self: Arity) u16 {
+        return self.kw_required + self.kw_optional;
+    }
+
+    /// Whether the `j`'th name in this method's sorted `kw_names` is one the callee
+    /// demands. With no optional keyword every declared name is required and the mask
+    /// is not consulted at all, which is what keeps its width from capping a
+    /// required-only method's keyword count.
+    pub fn kwRequiredAt(self: Arity, j: usize) bool {
+        if (self.kw_optional == 0) return true;
+        return j < 64 and self.kw_req_mask & (@as(u64, 1) << @intCast(j)) != 0;
+    }
+
+    /// Widest incoming argument count with the receiver — every parameter slot the
+    /// prologue can read, which is what bounds the argument-register window.
     pub fn argc(self: Arity) u16 {
-        return self.required + self.optional + self.post + self.kw_required + 1;
+        return self.required + self.optional + self.post + self.keywords() + 1;
     }
 
-    /// Fewest arguments the callee accepts, receiver excluded.
-    pub fn minArgs(self: Arity) u16 {
-        return self.required + self.post + self.kw_required;
+    /// Fewest positional arguments the callee accepts, receiver excluded. Keywords
+    /// are counted by name instead: once one may be absent, a total that folded them
+    /// in could no longer say which side was short.
+    pub fn minPositional(self: Arity) u16 {
+        return self.required + self.post;
     }
 
-    /// Most arguments the callee accepts, receiver excluded, or null for a `*rest`
-    /// method, which has no upper bound.
-    pub fn maxArgs(self: Arity) ?u16 {
-        return if (self.has_rest) null else self.minArgs() + self.optional;
+    /// Most positional arguments the callee accepts, or null for a `*rest` method,
+    /// which has no upper bound.
+    pub fn maxPositional(self: Arity) ?u16 {
+        return if (self.has_rest) null else self.minPositional() + self.optional;
     }
 
-    /// Whether a call passing `given` arguments (receiver excluded) can bind. Every
-    /// dispatch path funnels its check through here so they cannot drift apart.
-    pub fn accepts(self: Arity, given: usize) bool {
-        if (given < self.minArgs()) return false;
-        return if (self.maxArgs()) |max| given <= max else true;
+    /// Whether a call passing `given` positional arguments can bind. Every dispatch
+    /// path funnels its check through here so they cannot drift apart.
+    pub fn acceptsPositional(self: Arity, given: usize) bool {
+        if (given < self.minPositional()) return false;
+        return if (self.maxPositional()) |max| given <= max else true;
     }
 
-    /// The dispatch arity in CRuby's signed convention: `required + post (+ kw)` when
-    /// exact, `-(required + post + 1)` when the count is a range (a lower bound).
-    /// Stored in `RMethodDef.arity`. Keywords fold into the exact count: a required
-    /// keyword is mandatory, so it raises the number of arguments the callee demands.
-    /// (Keywords mixed with `*rest` are not yet supported.)
+    /// The dispatch arity in CRuby's signed convention, stored in `RMethodDef.arity`:
+    /// the count the callee demands, negated as `-(n + 1)` when the real count is a
+    /// range. Every keyword folds into one, the way a keyword hash counts once —
+    /// `def f(a:, b:)` is 1 — and keywords that are all optional make the count a
+    /// range, while one required keyword pins it.
     pub fn dispatchArity(self: Arity) i8 {
-        const req: i8 = @intCast(self.minArgs());
-        if (self.has_rest or self.optional > 0) {
-            return -(@as(i8, @intCast(self.required + self.post)) + 1);
-        }
-        return req;
+        const demanded: i8 = @intCast(self.minPositional() + @as(u16, if (self.kw_required > 0) 1 else 0));
+        const ranged = self.has_rest or self.optional > 0 or
+            (self.keywords() > 0 and self.kw_required == 0);
+        return if (ranged) -(demanded + 1) else demanded;
     }
 };
 
@@ -980,6 +1000,26 @@ pub const CompileError = error{
 
 fn buildCFG(mem: std.mem.Allocator, scope: *Scope) !*Function {
     return try scope.cfg(mem);
+}
+
+test "dispatchArity follows CRuby's signed convention" {
+    // Shapes the compiler cannot place yet are here too: `Arity` is the single source
+    // of truth for the number, so the convention is worth pinning on its own.
+    const cases = [_]struct { ar: Arity, want: i8 }{
+        .{ .ar = .{}, .want = 0 },
+        .{ .ar = .{ .required = 2 }, .want = 2 },
+        .{ .ar = .{ .required = 1, .optional = 1 }, .want = -2 },
+        .{ .ar = .{ .has_rest = true }, .want = -1 },
+        // Every keyword counts as the one hash CRuby counts it as.
+        .{ .ar = .{ .kw_required = 2 }, .want = 1 },
+        .{ .ar = .{ .kw_required = 1, .kw_optional = 1 }, .want = 1 },
+        // No keyword is demanded, so the hash itself is optional and the count a range.
+        .{ .ar = .{ .kw_optional = 1 }, .want = -1 },
+        .{ .ar = .{ .required = 1, .kw_optional = 1 }, .want = -2 },
+        // `def z(x, y = 1, a:)`: the range's lower bound counts the keyword hash too.
+        .{ .ar = .{ .required = 1, .optional = 1, .kw_required = 1 }, .want = -3 },
+    };
+    for (cases) |k| try std.testing.expectEqual(k.want, k.ar.dispatchArity());
 }
 
 test "basic block one instruction" {

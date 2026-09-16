@@ -83,6 +83,7 @@ const RRegexp = regexp.RRegexp;
 const Value = @import("../../value.zig").Value;
 const function_mod = @import("../../frontend/function.zig");
 const Function = function_mod.Function;
+const Arity = function_mod.Arity;
 const RString = @import("../../string.zig").RString;
 const RClass = @import("../../class.zig").RClass;
 const RHash = @import("../../hash.zig").RHash;
@@ -347,6 +348,78 @@ pub const VM = struct {
         return self.rt.raiseWith(self.rt.eSystemStackError, "stack level too deep");
     }
 
+    fn declaredKeyword(callee_kw: []const Value, name: SymbolId) ?usize {
+        for (callee_kw, 0..) |n, j| {
+            if (n.toSymbolId() == name) return j;
+        }
+        return null;
+    }
+
+    /// Reconcile a call's keywords with the callee's declared ones.
+    fn bindKeywords(self: *VM, regs: []Value, ar: Arity, caller_kw: []const SymbolId, callee_kw: []const Value,) RtError!void {
+        // The lists agree name for name: every value already sits where the callee
+        // reads it. The common case, and the only one a method without optional
+        // keywords ever sees.
+        if (caller_kw.len == callee_kw.len) {
+            var same = true;
+            for (caller_kw, callee_kw) |a, b| {
+                if (a != b.toSymbolId()) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) return;
+        }
+
+        // Which declared keywords arrived, and the slot each one landed in. The scans
+        // below are quadratic, but only a differing list reaches them: succeeding there
+        // means an optional keyword, whose window the compiler caps at the argument
+        // registers, so it is at most seven names against seven.
+        var matched: u64 = 0;
+        var slot_of: [lir.max_args]u8 = undefined;
+        for (caller_kw, 0..) |name, k| {
+            const j = declaredKeyword(callee_kw, name) orelse {
+                var unknown: std.ArrayList(SymbolId) = .empty;
+                defer unknown.deinit(self.rt.mem);
+                for (caller_kw) |n| {
+                    if (declaredKeyword(callee_kw, n) == null) try unknown.append(self.rt.mem, n);
+                }
+                return self.rt.raiseUnknownKeywords(unknown.items);
+            };
+            if (j < slot_of.len) slot_of[j] = @intCast(k);
+            if (j < 64) matched |= @as(u64, 1) << @intCast(j);
+        }
+
+        // Every keyword the callee demands and the call did not name. By name rather
+        // than through `matched`, so it stays right for a keyword window wider than
+        // the mask (only a required-only method can have one) and for a call that
+        // names the same keyword twice.
+        var missing: std.ArrayList(SymbolId) = .empty;
+        defer missing.deinit(self.rt.mem);
+        for (callee_kw, 0..) |n, j| {
+            if (!ar.kwRequiredAt(j)) continue;
+            if (std.mem.indexOfScalar(SymbolId, caller_kw, n.toSymbolId()) == null) {
+                try missing.append(self.rt.mem, n.toSymbolId());
+            }
+        }
+        if (missing.items.len > 0) return self.rt.raiseMissingKeywords(missing.items);
+
+        // Align, descending. A supplied keyword's landing slot is never above its
+        // declared slot, so writing the highest slot first leaves every remaining
+        // source untouched. Only reached when a keyword was absent, which the compiler
+        // allows only for a keyword window that fits the argument registers.
+        const first = 1 + ar.required;
+        var j = callee_kw.len;
+        while (j > 0) {
+            j -= 1;
+            if (matched & (@as(u64, 1) << @intCast(j)) == 0) continue;
+            const from = slot_of[j];
+            if (from == j) continue;
+            std.debug.assert(first + j < lir.max_args);
+            regs[lir.arg(@intCast(first + j))] = regs[lir.arg(@intCast(first + from))];
+        }
+    }
+
     pub fn eval(self: *VM, iseq_val: Value) Error!Value {
         if (iseq_val.cast(RISeq).insn_len == 0) return error.EmptyISeq;
 
@@ -423,6 +496,22 @@ pub const VM = struct {
         const caller_iseq = method_mod.codeIseq(self.ec.stack[caller_fp + frame_method]).cast(RISeq);
         const call: Call = @bitCast(caller_iseq.insns()[ret_pc - 1]);
         return caller_iseq.callInfoSlice()[call.ci];
+    }
+
+    fn forwardedCall(self: *VM, fp: usize) struct { info: Value, argc: usize } {
+        var f = fp;
+        var info = self.incomingCallInfo(f);
+        var shift: usize = 0;
+        while (CallInfo.fromValue(info).flags.has_forward) {
+            const caller_fp: usize = @intCast(self.ec.stack[f + frame_prev_fp].toInt());
+            const caller_method = self.ec.stack[caller_fp + frame_method];
+            // Only a method can carry `...`, so the frame that forwarded is one.
+            std.debug.assert(caller_method.header().bits.layout == .method);
+            shift += caller_method.cast(RMethod).body().arity().required;
+            f = caller_fp;
+            info = self.incomingCallInfo(f);
+        }
+        return .{ .info = info, .argc = CallInfo.fromValue(info).argc - shift };
     }
 
     /// The dispatch loop, shared by `eval` and `callISeqMethod`. Callers push the
@@ -801,7 +890,7 @@ pub const VM = struct {
                     std.debug.assert(fwd_method.header().bits.layout == .method);
                     const first: usize = @as(usize, @intCast(fwd_method.cast(RMethod).body().arity().required)) + 1;
                     const s = first - 1;
-                    const fwd_argc: usize = CallInfo.fromValue(self.incomingCallInfo(fp)).argc;
+                    const fwd_argc: usize = self.forwardedCall(fp).argc;
                     const fwd_count = fwd_argc - first;
                     const a = def.arity();
 
@@ -1038,35 +1127,35 @@ pub const VM = struct {
                     def = target.cast(RMethod).body();
                 }
 
-                // Keyword arguments. The caller placed its values in sorted-by-name
-                // argument slots and the callee reads them from the same sorted slots,
-                // so this only confirms the two sorted name lists agree — then the
-                // values are already in place and the generic arity check below counts
-                // them like positionals. Stage 1: required keywords only, so a length
-                // or name mismatch is an ArgumentError (missing or unknown keyword).
+                const ar = def.arity();
+
+                // Keyword arguments: reconcile the caller's sorted names with the
+                // callee's declared ones, which both validates them and puts each
+                // value in the slot the callee reads it from. A `...` forward names no
+                // keywords at its own call site, so the names come from the frame's
+                // own incoming call, which is where the original caller wrote them.
                 const callee_kw: []Value = if (def.kind == .iseq) def.iseq().cast(RISeq).kwNameSlice() else &.{};
-                if (info.flags.has_kw or callee_kw.len > 0) {
-                    const caller_kw = CallInfo.kwNamesOf(v.call_infos[x.ci]);
-                    var ok = caller_kw.len == callee_kw.len;
-                    if (ok) {
-                        for (caller_kw, callee_kw) |a, b| {
-                            if (a != b.toSymbolId()) {
-                                ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    if (!ok) {
-                        self.ec.sp = sp;
-                        const err = self.rt.raisef(self.rt.eArgumentError, "unexpected keyword arguments for {s}", .{self.rt.symbols.nameOf(info.name)});
+                var kw_count: usize = 0;
+                // A `...` callee declares no keywords of its own: whatever the call
+                // named rides the forwarded tail, to be reconciled at the site that
+                // forwards it on.
+                if ((info.flags.has_kw or callee_kw.len > 0) and !ar.forwards) {
+                    self.ec.sp = sp;
+                    const caller_kw = CallInfo.kwNamesOf(if (info.flags.has_forward)
+                        self.forwardedCall(fp).info
+                    else
+                        v.call_infos[x.ci]);
+                    kw_count = caller_kw.len;
+                    self.bindKeywords(regs, ar, caller_kw, callee_kw) catch |err| {
                         try self.intoHandler(err, cursor, entry_sp);
                         continue :vm v.opAt(pc);
-                    }
+                    };
                 }
 
-                const ar = def.arity();
-                if (!ar.accepts(given)) {
-                    const err = self.rt.raiseArityFor(ar, given);
+                // Keywords are bound by name, so they are not part of the count: what
+                // is left after them is what the positional parameters have to take.
+                if (!ar.acceptsPositional(given - kw_count)) {
+                    const err = self.rt.raiseArityFor(ar, given - kw_count);
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.opAt(pc);
                 }
@@ -1675,6 +1764,16 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
+            .kwgiven => {
+                const x: KwGiven = @bitCast(v.words[pc]);
+                const layout = if (CallInfo.fromValue(regs[x.layout]).flags.has_forward)
+                    self.forwardedCall(fp).info
+                else
+                    regs[x.layout];
+                regs[x.dst] = Value.fromBool(CallInfo.hasKeyword(layout, v.syms[x.sym]));
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
             // Build the `*rest` Array from the incoming arguments at `[first, argc)`.
             // Those in the register window are read out of `arg(first..)`; any past it
             // sit below `fp` where the caller pushed them, the same slots `ldrarg`
@@ -1998,6 +2097,7 @@ pub const Def = packed struct(u64) { op: Op, cref: u8, sym: u16, child: u16, _pa
 pub const DefS = packed struct(u64) { op: Op, recv: u8, cref: u8, sym: u16, child: u16, _pad: u8 = 0 };
 pub const ParamLayout = packed struct(u64) { op: Op, dst: u8, _pad: u48 = 0 };
 pub const ParamGiven = packed struct(u64) { op: Op, dst: u8, layout: u8, index: u16, _pad: u24 = 0 };
+pub const KwGiven = packed struct(u64) { op: Op, dst: u8, layout: u8, sym: u16, _pad: u24 = 0 };
 pub const GatherRest = packed struct(u64) { op: Op, dst: u8, layout: u8, first: u16, _pad: u24 = 0 };
 pub const DefModule = packed struct(u64) { op: Op, cbase: u8, cref: u8, sym: u16, child: u16, _pad: u8 = 0 };
 pub const DefClass = packed struct(u64) { op: Op, cbase: u8, cref: u8, super: u8, sym: u16, child: u16 };
@@ -2094,6 +2194,7 @@ pub const Encoded = union(Op) {
     dropargs: DropArgs,
     ldrlayout: ParamLayout,
     paramgiven: ParamGiven,
+    kwgiven: KwGiven,
     gather_rest: GatherRest,
 };
 
@@ -2166,6 +2267,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .dropargs => .{ .dropargs = @bitCast(word) },
         .ldrlayout => .{ .ldrlayout = @bitCast(word) },
         .paramgiven => .{ .paramgiven = @bitCast(word) },
+        .kwgiven => .{ .kwgiven = @bitCast(word) },
         .gather_rest => .{ .gather_rest = @bitCast(word) },
         _ => error.InvalidOpcode,
     };
@@ -2455,6 +2557,12 @@ const Pools = struct {
                 .dst = try p.reg(x.dst),
                 .layout = try p.reg(x.layout),
                 .index = x.index,
+            }),
+            .kwgiven => |x| @bitCast(KwGiven{
+                .op = .kwgiven,
+                .dst = try p.reg(x.dst),
+                .layout = try p.reg(x.layout),
+                .sym = try p.symbolIndex(x.name),
             }),
             .gather_rest => |x| @bitCast(GatherRest{
                 .op = .gather_rest,
@@ -2869,6 +2977,7 @@ fn toLir(proc: *Process, iseq: *RISeq, word: u64) !lir.LirInsn {
         .dropargs => |x| .{ .dropargs = .{ .count = x.count } },
         .ldrlayout => |x| .{ .ldrlayout = .{ .dst = x.dst } },
         .paramgiven => |x| .{ .paramgiven = .{ .dst = x.dst, .layout = x.layout, .index = x.index } },
+        .kwgiven => |x| .{ .kwgiven = .{ .dst = x.dst, .layout = x.layout, .name = try symbolAt(proc, iseq, x.sym) } },
         .gather_rest => |x| .{ .gather_rest = .{ .dst = x.dst, .first = x.first, .layout = x.layout } },
     };
 }
@@ -3122,6 +3231,12 @@ test "every opcode round-trips its own fields" {
         .{
             .insn = .{ .strexc = .{ .src = 3 } },
             .want = .{ .strexc = .{ .op = .strexc, .src = 3 } },
+        },
+        .{
+            // Symbol 2, so this case stays *last*: a name interned ahead of `:sym` or
+            // `Object` would shift their hardcoded indices.
+            .insn = .{ .kwgiven = .{ .dst = 5, .layout = 6, .name = "kw" } },
+            .want = .{ .kwgiven = .{ .op = .kwgiven, .dst = 5, .layout = 6, .sym = 2 } },
         },
     };
 
@@ -5338,13 +5453,212 @@ test "keyword arguments raise on a missing or unknown keyword" {
         \\ end
         \\ foo(a: 1, c: 2)
     );
-    try testing.expectEqualStrings("unexpected keyword arguments for foo", ex.getMessageSlice().?);
+    try testing.expectEqualStrings("unknown keyword: :c", ex.getMessageSlice().?);
 
     // A required keyword left out entirely.
     const ex2 = try vm.expectRaises(mem, vm.eArgumentError(),
         \\ foo(a: 1)
     );
-    try testing.expectEqualStrings("unexpected keyword arguments for foo", ex2.getMessageSlice().?);
+    try testing.expectEqualStrings("missing keyword: :b", ex2.getMessageSlice().?);
+
+    // Every offender is named, and the word agrees in number.
+    const ex3 = try vm.expectRaises(mem, vm.eArgumentError(), " foo");
+    try testing.expectEqualStrings("missing keywords: :a, :b", ex3.getMessageSlice().?);
+}
+
+test "an optional keyword takes its default when the call leaves it out" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const def = "def foo(a: 1); a; end; ";
+    try testing.expectEqual(Value.fromInt(1), try vm.evalString(mem, def ++ "foo"));
+    try testing.expectEqual(Value.fromInt(2), try vm.evalString(mem, def ++ "foo(a: 2)"));
+    // An explicit nil is a supplied argument, not an absent one: `kw_given` asks the
+    // caller's name list, so nil never reads as "left out".
+    try testing.expectEqual(Value.qnil, try vm.evalString(mem, def ++ "foo(a: nil)"));
+
+    // A required and an optional keyword share the window, sorted across both.
+    try testing.expectEqual(Value.fromInt(3), try vm.evalString(mem, "def bar(a:, b: 2); a - b; end; bar(a: 5)"));
+    // Positionals come first, keywords after them.
+    try testing.expectEqual(Value.fromInt(6), try vm.evalString(mem, "def baz(x, a: 1); x + a; end; baz(5)"));
+    try testing.expectEqual(Value.fromInt(7), try vm.evalString(mem, "def qux(x, a: 1); x + a; end; qux(5, a: 2)"));
+}
+
+test "a keyword the call omits slides the later ones onto their own slots" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // The callee reads fixed, sorted slots, so a caller that skips a keyword leaves
+    // every later value one slot low until dispatch aligns them. Each digit is one
+    // parameter, so a slide shows up as the wrong digit rather than the wrong sum.
+    const def = "def foo(a: 1, b: 2, c: 3); a * 100 + b * 10 + c; end; ";
+    try testing.expectEqual(Value.fromInt(123), try vm.evalString(mem, def ++ "foo"));
+    try testing.expectEqual(Value.fromInt(129), try vm.evalString(mem, def ++ "foo(c: 9)"));
+    try testing.expectEqual(Value.fromInt(183), try vm.evalString(mem, def ++ "foo(b: 8)"));
+    try testing.expectEqual(Value.fromInt(189), try vm.evalString(mem, def ++ "foo(c: 9, b: 8)"));
+    try testing.expectEqual(Value.fromInt(789), try vm.evalString(mem, def ++ "foo(c: 9, a: 7, b: 8)"));
+    // `send` shifts its arguments down a slot but carries the caller's keyword names
+    // through untouched, so the alignment still has what it needs.
+    try testing.expectEqual(Value.fromInt(183), try vm.evalString(mem, def ++ "send(:foo, b: 8)"));
+}
+
+test "optional keyword defaults run in source order, not slot order" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Slots are sorted by name, but Ruby evaluates the defaults left to right as
+    // written: `b` has to be bound before `a`'s default reads it.
+    const def = "def foo(b: 1, a: b + 1); a * 100 + b; end; ";
+    try testing.expectEqual(Value.fromInt(201), try vm.evalString(mem, def ++ "foo"));
+    try testing.expectEqual(Value.fromInt(1110), try vm.evalString(mem, def ++ "foo(b: 10)"));
+
+    // The default is skipped entirely when the call supplies the keyword.
+    try testing.expectEqual(Value.fromInt(1), try vm.evalString(mem,
+        \\$n = 0
+        \\def foo(a: ($n = $n + 1)); a; end
+        \\foo(a: 5)
+        \\foo
+        \\$n
+    ));
+
+    // Matches CRuby: the local is nil for the whole scope before its default runs.
+    try testing.expectEqual(Value.qnil, try vm.evalString(mem, "def foo(a: a); a; end; foo"));
+}
+
+test "an unknown keyword is an error even when every declared one is optional" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const ex = try vm.expectRaises(mem, vm.eArgumentError(), "def foo(a: 1); end; foo(c: 1)");
+    try testing.expectEqualStrings("unknown keyword: :c", ex.getMessageSlice().?);
+
+    // Keywords are bound by name, so they are not part of the positional count: the
+    // extra positional here is the error, not the keyword.
+    const ex2 = try vm.expectRaises(mem, vm.eArgumentError(), "def foo(x, a: 1); end; foo(1, 2)");
+    try testing.expectEqualStrings("wrong number of arguments (given 2, expected 1)", ex2.getMessageSlice().?);
+}
+
+test "a bare super forwards an optional keyword's current value" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // The override's own default reaches `A#foo`, rather than `A#foo` falling back to
+    // its own — a bare `super` forwards what the locals hold.
+    const defs =
+        \\class A; def foo(a: 1); a; end; end
+        \\class B < A; def foo(a: 9); super; end; end
+        \\
+    ;
+    try testing.expectEqual(Value.fromInt(9), try vm.evalString(mem, defs ++ "B.new.foo"));
+    try testing.expectEqual(Value.fromInt(3), try vm.evalString(mem, defs ++ "B.new.foo(a: 3)"));
+}
+
+test "keyword parameters report CRuby's arity" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // All the keywords count as the one hash CRuby counts them as, and a method that
+    // demands none of them reports the negated form.
+    try testing.expectEqual(Value.fromInt(1), try vm.evalString(mem, "def foo(a:, b:); end; method(:foo).arity"));
+    try testing.expectEqual(Value.fromInt(1), try vm.evalString(mem, "def foo(a:, b: 1); end; method(:foo).arity"));
+    try testing.expectEqual(Value.fromInt(-1), try vm.evalString(mem, "def foo(a: 1); end; method(:foo).arity"));
+    try testing.expectEqual(Value.fromInt(-2), try vm.evalString(mem, "def foo(x, a: 1); end; method(:foo).arity"));
+}
+
+test "optional keywords the calling convention cannot place yet are rejected" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    for ([_][]const u8{
+        "def foo(a: 1, **r); end", // a kwrest would have to collect the leftovers
+        "def foo(a, b = 1, c: 2); end", // positional optionals move the keyword window
+        "def foo(a, *r, b: 1); end", // so does a rest
+        "[1].each { |x, a: 1| }", // a block's arity is checked against `required`
+        "->(a: 1) { a }.call", // same frame shape as a block
+        "def foo(a, b, c, d, e, f, g, h: 1); end", // past the argument-register window
+    }) |src| {
+        try testing.expectError(error.NotImplementedError, vm.evalString(mem, src));
+    }
+
+}
+
+test "keywords ride through a `...` forward onto the callee's own slots" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // The forwarding site names no keywords itself, so the names come from the
+    // frame's own incoming call. Digits again, so a misplaced value is visible.
+    const defs =
+        \\def foo(a: 1, b: 2, c: 3); a * 100 + b * 10 + c; end
+        \\def fwd(...); foo(...); end
+        \\def twice(...); fwd(...); end
+        \\
+    ;
+    try testing.expectEqual(Value.fromInt(123), try vm.evalString(mem, defs ++ "fwd"));
+    try testing.expectEqual(Value.fromInt(183), try vm.evalString(mem, defs ++ "fwd(b: 8)"));
+    try testing.expectEqual(Value.fromInt(987), try vm.evalString(mem, defs ++ "fwd(c: 7, a: 9, b: 8)"));
+    // Two hops: each forward's names are recovered by walking out of them all.
+    try testing.expectEqual(Value.fromInt(183), try vm.evalString(mem, defs ++ "twice(b: 8)"));
+
+    // Required keywords and positionals travel the same way.
+    try testing.expectEqual(Value.fromInt(6), try vm.evalString(mem,
+        \\def req(a:, b:); a - b; end
+        \\def fwd(...); req(...); end
+        \\fwd(b: 4, a: 10)
+    ));
+    try testing.expectEqual(Value.fromInt(15), try vm.evalString(mem,
+        \\def pos(x, y, a: 1); (x + y) * a; end
+        \\def fwd(...); pos(...); end
+        \\fwd(1, 2, a: 5)
+    ));
+
+    // `Class#new` is `def new(...)`, so this is the case that made keyword
+    // `initialize` unreachable.
+    try testing.expectEqual(Value.fromInt(15), try vm.evalString(mem,
+        \\class Point
+        \\  def initialize(x: 1, y: 2); @x = x; @y = y; end
+        \\  def key; @x * 10 + @y; end
+        \\end
+        \\Point.new(y: 5).key
+    ));
+
+    // The errors are the callee's, reported as CRuby words them.
+    const ex = try vm.expectRaises(mem, vm.eArgumentError(),
+        \\def foo(a:, b: 1); end
+        \\def fwd(...); foo(...); end
+        \\fwd
+    );
+    try testing.expectEqualStrings("missing keyword: :a", ex.getMessageSlice().?);
+
+    const ex2 = try vm.expectRaises(mem, vm.eArgumentError(),
+        \\def foo(a: 1); end
+        \\def fwd(...); foo(...); end
+        \\fwd(c: 1)
+    );
+    try testing.expectEqualStrings("unknown keyword: :c", ex2.getMessageSlice().?);
+}
+
+test "a forward with a leading argument refuses a keyword-taking callee" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // `foo(0, ...)` reifies the tail into an Array and splats it, which leaves the
+    // keyword names behind. The value then counts as a positional, so the call
+    // raises instead of quietly handing the callee its defaults.
+    try testing.expectError(error.RubyException, vm.evalString(mem,
+        \\def foo(x, a: 1); [x, a]; end
+        \\def fwd(...); foo(0, ...); end
+        \\fwd(a: 5)
+    ));
 }
 
 test "an initialize full of ivar writes leaves them on the instance" {
@@ -6125,6 +6439,28 @@ test "a call whose argument count outruns its CallInfo refuses an optional calle
     }) |src| {
         try testing.expectError(error.RubyException, vm.evalString(mem, src));
     }
+}
+
+test "a forwarded call counts the arguments that landed, not the ones written" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // A forwarding site is written with the whole register window, so the count a
+    // nested forward has to work from is the one its own caller passed.
+    try testing.expectEqual(Value.fromInt(12), try vm.evalString(mem,
+        \\def foo(a, b); a * 10 + b; end
+        \\def one(...); foo(...); end
+        \\def two(...); one(...); end
+        \\two(1, 2)
+    ));
+    // The requireds a forwarding method keeps for itself shift what it passes on.
+    try testing.expectEqual(Value.fromInt(23), try vm.evalString(mem,
+        \\def foo(a, b); a * 10 + b; end
+        \\def lead(x, ...); foo(...); end
+        \\def two(...); lead(...); end
+        \\two(1, 2, 3)
+    ));
 }
 
 test "optional parameters the calling convention cannot place yet are rejected" {

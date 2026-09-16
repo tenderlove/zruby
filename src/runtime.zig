@@ -1293,7 +1293,19 @@ pub const Runtime = struct {
         const mv = self.resolveZSuper(self.classOf(recv), entry) orelse return self.raiseNoMethod(recv, id);
         const def = mv.cast(RMethod).body();
         const ar = def.arity();
-        if (!ar.accepts(args.len)) return self.raiseArityFor(ar, args.len);
+        if (!ar.acceptsPositional(args.len)) return self.raiseArityFor(ar, args.len);
+        // This path hands the callee a flat positional list and publishes a
+        // `pending_call_info` with no keyword names, so every declared keyword is
+        // absent. The optional ones take their defaults; a required one is missing.
+        if (ar.kw_required > 0 and def.kind == .iseq) {
+            const names = def.iseq().cast(RISeq).kwNameSlice();
+            var missing: std.ArrayList(SymbolId) = .empty;
+            defer missing.deinit(self.mem);
+            for (names, 0..) |n, j| {
+                if (ar.kwRequiredAt(j)) try missing.append(self.mem, n.toSymbolId());
+            }
+            return self.raiseMissingKeywords(missing.items);
+        }
         switch (def.kind) {
             .native => {
                 const func: NativeFn = @ptrFromInt(def.func());
@@ -1525,10 +1537,39 @@ pub const Runtime = struct {
     }
 
     pub fn raiseArityFor(self: *Runtime, arity: Arity, given: usize) Error {
-        const min = arity.minArgs();
-        const max = arity.maxArgs() orelse return self.raiseArityAtLeast(given, min);
+        const min = arity.minPositional();
+        const max = arity.maxPositional() orelse return self.raiseArityAtLeast(given, min);
         if (max == min) return self.raiseArity(given, @intCast(min));
         return self.raiseArityRange(given, min, max);
+    }
+
+    /// A keyword list as CRuby's messages write it: `:a, :b`.
+    const KeywordList = struct {
+        rt: *const Runtime,
+        ids: []const SymbolId,
+
+        pub fn format(self: KeywordList, w: *std.Io.Writer) std.Io.Writer.Error!void {
+            for (self.ids, 0..) |id, i| {
+                if (i > 0) try w.print(", ", .{});
+                try w.print(":{s}", .{self.rt.symbols.nameOf(id)});
+            }
+        }
+    };
+
+    /// Keywords the callee declares without a default that the call left out.
+    pub fn raiseMissingKeywords(self: *Runtime, ids: []const SymbolId) Error {
+        return self.raisef(self.eArgumentError, "missing keyword{s}: {f}", .{
+            if (ids.len == 1) "" else "s",
+            KeywordList{ .rt = self, .ids = ids },
+        });
+    }
+
+    /// Keywords the call named that the callee never declared.
+    pub fn raiseUnknownKeywords(self: *Runtime, ids: []const SymbolId) Error {
+        return self.raisef(self.eArgumentError, "unknown keyword{s}: {f}", .{
+            if (ids.len == 1) "" else "s",
+            KeywordList{ .rt = self, .ids = ids },
+        });
     }
 
     /// Use this for anything user facing that wants to look at the class

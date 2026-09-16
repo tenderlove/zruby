@@ -611,7 +611,7 @@ pub const Compiler = struct {
             const args = argnode.*.arguments.nodes[0..argnode.*.arguments.size];
             for (args) |arg| try params.append(self.allocator, try self.compileNode(scope, arg));
         }
-        return self.emitSuper(scope, params, node.*.block);
+        return self.emitSuper(scope, params, node.*.block, &.{});
     }
 
     fn compileForwardingSuperNode(cc: *Compiler, scope: *Scope, node: *const c.pm_forwarding_super_node_t) !*Insn {
@@ -627,10 +627,23 @@ pub const Compiler = struct {
         for (scope.optional_names) |name| {
             try params.append(cc.allocator, try scope.readVariable(name, scope.currentBlock()));
         }
-        return cc.emitSuper(scope, params, @ptrCast(node.*.block));
+
+        // A bare `super` forwards this frame's keywords as the values their locals hold
+        // now, under the sorted names the parent declares them by. Forwarding none
+        // would quietly hand the parent its own defaults instead.
+        for (scope.kw_names) |name| {
+            try params.append(cc.allocator, try scope.readVariable(name, scope.currentBlock()));
+        }
+        return cc.emitSuper(scope, params, @ptrCast(node.*.block), scope.kw_names);
     }
 
-    fn emitSuper(cc: *Compiler, scope: *Scope, params_in: std.ArrayList(*Insn), block_node: ?*c.pm_node_t) !*Insn {
+    fn emitSuper(
+        cc: *Compiler,
+        scope: *Scope,
+        params_in: std.ArrayList(*Insn),
+        block_node: ?*c.pm_node_t,
+        kw_names: []const []const u8,
+    ) !*Insn {
         // A block frame's method slot holds an `RBlock`, which carries no entry.
         if (scope.is_block) return error.NotImplementedError;
 
@@ -646,7 +659,7 @@ pub const Compiler = struct {
             // Both forms forward this frame's block when none is written at the site.
             try scope.pushLoadBlock();
 
-        const flags: ir.CallFlags = .{ .self_call = true, .super = true };
+        const flags: ir.CallFlags = .{ .self_call = true, .super = true, .kw_names = kw_names };
 
         if (literal_block) {
             try cc.spillLocals(scope);
@@ -1010,8 +1023,51 @@ pub const Compiler = struct {
         return std.mem.lessThan(u8, cc.stringFromId(ka.*.name), cc.stringFromId(kb.*.name));
     }
 
+    /// One optional parameter's branch: bind the caller's value when `passed` says the
+    /// argument arrived, otherwise run `default`. Leaves the scope on the merge block,
+    /// so a chain of these threads straight through. Shared by the positional and the
+    /// keyword chain.
+    fn compileOptionalBranch(
+        cc: *Compiler,
+        scope: *Scope,
+        name: []const u8,
+        raw: *Insn,
+        passed: *Insn,
+        default: [*c]c.pm_node_t,
+    ) !void {
+        const given_entry = try scope.newBlock();
+        const default_entry = try scope.newBlock();
+        const merge = try scope.newBlock();
+
+        try scope.pushCond(passed, given_entry, default_entry);
+        try scope.sealBlock(given_entry);
+        try scope.sealBlock(default_entry);
+
+        scope.setCurrentBlock(given_entry);
+        try scope.writeVariable(name, given_entry, raw);
+        try scope.pushJump(merge);
+
+        scope.setCurrentBlock(default_entry);
+        const value = try cc.compileNode(scope, default);
+        // A default can terminate its own block (`b = return 1`), in which case it has
+        // already filled it — same check `compileIfNode` makes.
+        if (!scope.currentBlock().isTerminated()) {
+            try scope.writeVariable(name, scope.currentBlock(), value);
+            try scope.pushJump(merge);
+        }
+
+        // Nobody else can jump to the merge, so the phi reading `name` back has both
+        // arms in hand.
+        try scope.sealBlock(merge);
+        scope.setCurrentBlock(merge);
+    }
+
     fn compileScopeNode(cc: *Compiler, parent: ?*Scope, node: *const prism.pm_scope_node_t) !*Scope {
         var opt_slots: []const *Insn = &.{};
+        // `def foo(b: 1)`'s optional keywords, in source order with the slot each one
+        // was sorted into: the defaults run left to right as written, the slots do not.
+        const KwOptional = struct { node: *const c.pm_optional_keyword_parameter_node_t, raw: *Insn };
+        var opt_kws: []const KwOptional = &.{};
         var requireds_list: ?*const c.pm_node_list_t = null;
         var keywords_list: ?*const c.pm_node_list_t = null;
         var posts_list: ?*const c.pm_node_list_t = null;
@@ -1098,6 +1154,7 @@ pub const Compiler = struct {
                 .post = @intCast(params.*.posts.size),
                 .optional = @intCast(params.*.optionals.size),
                 .has_rest = params.*.rest != null or forwarding,
+                .forwards = forwarding,
             };
             if (params.*.posts.size > 0 and params.*.rest == null) return error.NotImplementedError;
 
@@ -1148,18 +1205,34 @@ pub const Compiler = struct {
                 opt_slots = slots;
             }
 
-            // Required keyword parameters (`def foo(a:, b:)`).
+            // Keyword parameters (`def foo(a:, b: 1)`), required and optional alike:
+            // both sides sort the whole set by name, so a keyword's slot is its index
+            // in that sorted list.
             if (params.*.keywords.size > 0) {
                 const kws = params.*.keywords.nodes[0..params.*.keywords.size];
                 if (params.*.rest != null or params.*.posts.size > 0 or
                     params.*.optionals.size > 0 or params.*.keyword_rest != null)
                     return error.NotImplementedError;
+
+                var kw_optional: u16 = 0;
                 for (kws) |knode| {
-                    if (c.PM_NODE_TYPE(knode) != c.PM_REQUIRED_KEYWORD_PARAMETER_NODE) {
-                        _ = try cc.notImplemented(knode);
-                        return error.NotImplementedError;
+                    switch (c.PM_NODE_TYPE(knode)) {
+                        c.PM_REQUIRED_KEYWORD_PARAMETER_NODE => {},
+                        c.PM_OPTIONAL_KEYWORD_PARAMETER_NODE => kw_optional += 1,
+                        else => {
+                            _ = try cc.notImplemented(knode);
+                            return error.NotImplementedError;
+                        },
                     }
                 }
+
+                const first = param_base + params.*.requireds.size;
+                // A caller may leave an optional keyword out, and dispatch puts the
+                // shortened list back on the callee's slots by moving argument
+                // registers, so the whole keyword window has to live in them. A block
+                // is out because its arity is checked against `required` alone.
+                if (kw_optional > 0 and (scope.is_block or first + kws.len > lir.max_args))
+                    return error.NotImplementedError;
 
                 const KwNode = @typeInfo(@TypeOf(kws)).pointer.child;
                 const sorted = try cc.allocator.alloc(KwNode, kws.len);
@@ -1167,16 +1240,42 @@ pub const Compiler = struct {
                 @memcpy(sorted, kws);
                 std.mem.sort(KwNode, sorted, cc, keywordParamLessThan);
 
+                // Every declared keyword reads its slot here in the prologue. A
+                // required one binds its local right away; an optional one leaves the
+                // raw value for the chain below, which is what makes `def foo(a: a)`
+                // read the nil-filled local rather than an unfilled argument register.
                 const kw_names = try scope.arena.allocator().alloc([]const u8, kws.len);
-                const first = param_base + params.*.requireds.size;
-                for (sorted, 0..) |knode, i| {
+                const raws = try cc.allocator.alloc(*Insn, kws.len);
+                defer cc.allocator.free(raws);
+                var mask: u64 = 0;
+                for (sorted, kw_names, raws, 0..) |knode, *nm, *raw, i| {
+                    // `name` sits at the same offset in both keyword node types, which
+                    // is also what lets `keywordParamLessThan` sort them together.
                     const kp: *const c.pm_required_keyword_parameter_node_t = @ptrCast(knode);
-                    const name = cc.stringFromId(kp.*.name);
-                    kw_names[i] = name;
-                    const value = try scope.pushGetParam(first + i);
-                    try scope.writeVariable(name, scope.currentBlock(), value);
+                    nm.* = cc.stringFromId(kp.*.name);
+                    raw.* = try scope.pushGetParam(first + i);
+                    if (c.PM_NODE_TYPE(knode) == c.PM_REQUIRED_KEYWORD_PARAMETER_NODE) {
+                        if (i < 64) mask |= @as(u64, 1) << @intCast(i);
+                        try scope.writeVariable(nm.*, scope.currentBlock(), raw.*);
+                    }
                 }
-                scope.arity.kw_required = @intCast(kws.len);
+
+                if (kw_optional > 0) {
+                    const buf = try scope.arena.allocator().alloc(KwOptional, kw_optional);
+                    var n: usize = 0;
+                    for (kws) |knode| {
+                        if (c.PM_NODE_TYPE(knode) != c.PM_OPTIONAL_KEYWORD_PARAMETER_NODE) continue;
+                        var j: usize = 0;
+                        while (sorted[j] != knode) j += 1;
+                        buf[n] = .{ .node = @ptrCast(knode), .raw = raws[j] };
+                        n += 1;
+                    }
+                    opt_kws = buf;
+                }
+
+                scope.arity.kw_required = @intCast(kws.len - kw_optional);
+                scope.arity.kw_optional = kw_optional;
+                scope.arity.kw_req_mask = mask;
                 scope.kw_names = kw_names;
             }
 
@@ -1262,41 +1361,27 @@ pub const Compiler = struct {
         // free to be any expression — read an earlier parameter, open a block, raise.
         // One `param_layout` serves every optional; it has no prologue requirement of
         // its own (unlike `getparam`), so it sits here where its live range starts.
-        if (opt_slots.len > 0) {
-            const params = parameters_node.?;
-            const list = params.*.optionals.nodes[0..params.*.optionals.size];
-            const first_opt = param_base + params.*.requireds.size;
+        if (opt_slots.len > 0 or opt_kws.len > 0) {
             const layout = try scope.pushParamLayout();
 
-            for (list, opt_slots, scope.optional_names, first_opt..) |onode, raw, name, idx| {
-                const op: *const c.pm_optional_parameter_node_t = @ptrCast(onode);
+            if (opt_slots.len > 0) {
+                const params = parameters_node.?;
+                const list = params.*.optionals.nodes[0..params.*.optionals.size];
+                const first_opt = param_base + params.*.requireds.size;
 
-                const given_entry = try scope.newBlock();
-                const default_entry = try scope.newBlock();
-                const merge = try scope.newBlock();
-
-                const passed = try scope.pushParamGiven(layout, @intCast(idx));
-                try scope.pushCond(passed, given_entry, default_entry);
-                try scope.sealBlock(given_entry);
-                try scope.sealBlock(default_entry);
-
-                scope.setCurrentBlock(given_entry);
-                try scope.writeVariable(name, given_entry, raw);
-                try scope.pushJump(merge);
-
-                scope.setCurrentBlock(default_entry);
-                const value = try cc.compileNode(scope, op.*.value);
-                // A default can terminate its own block (`b = return 1`), in which case
-                // it has already filled it — same check `compileIfNode` makes.
-                if (!scope.currentBlock().isTerminated()) {
-                    try scope.writeVariable(name, scope.currentBlock(), value);
-                    try scope.pushJump(merge);
+                for (list, opt_slots, scope.optional_names, first_opt..) |onode, raw, name, idx| {
+                    const op: *const c.pm_optional_parameter_node_t = @ptrCast(onode);
+                    const passed = try scope.pushParamGiven(layout, @intCast(idx));
+                    try cc.compileOptionalBranch(scope, name, raw, passed, op.*.value);
                 }
+            }
 
-                // Nobody else can jump to the merge, so the phi reading `name` back has
-                // both arms in hand.
-                try scope.sealBlock(merge);
-                scope.setCurrentBlock(merge);
+            // Keyword defaults run in source order, which is not slot order: the slots
+            // are sorted by name, but `def foo(b: 1, a: b + 1)` gives `a == 2`.
+            for (opt_kws) |ok| {
+                const name = cc.stringFromId(ok.node.*.name);
+                const passed = try scope.pushKwGiven(layout, name);
+                try cc.compileOptionalBranch(scope, name, ok.raw, passed, ok.node.*.value);
             }
         }
 
