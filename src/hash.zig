@@ -1252,6 +1252,34 @@ pub const SymbolIdHash = Hash(SymbolId, Value, SymbolKeyOps);
 
 pub const RSet = Hash(Value, void, ObjectKeyOps);
 
+pub fn primKwsplatMerge(rt: *Runtime, args: []const Value) Error!Value {
+    if (!args[1].isHash()) {
+        return rt.raiseWith(rt.eNotImplementedError, "`**` on a non-Hash is not supported yet");
+    }
+    const scope = rt.newScope();
+    defer scope.release();
+    const dst = scope.hold(RHash, args[0]);
+    const src = scope.hold(RHash, args[1]);
+
+    // Sized for both sides before either is walked, so no insert below can grow the
+    // table and move the entries a walk is reading.
+    const out = scope.hold(RHash, try RHash.init(rt, dst.ptr().size() + src.ptr().size(), rt.cHash));
+    const sized = out.ptr().rebuilds();
+    for ([_]*RHash{ dst.ptr(), src.ptr() }) |from| {
+        var it = from.iterator();
+        // Neither side is modified here, so the walk cannot see a modification.
+        while (it.next() catch unreachable) |pair| {
+            if (!pair.key.isSymbol()) {
+                return rt.raiseWith(rt.eNotImplementedError, "a non-Symbol key in `**` is not supported yet");
+            }
+            try out.ptr().put(rt, pair.key, pair.value);
+        }
+    }
+    // A rebuild here would have moved `from` out from under the walk above.
+    std.debug.assert(out.ptr().rebuilds() == sized);
+    return out.get();
+}
+
 pub fn primCollidingKeys(rt: *Runtime, args: []const Value) Error!Value {
     const scope = rt.newScope();
     defer scope.release();

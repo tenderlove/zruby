@@ -5744,6 +5744,47 @@ test "a `**` call raises for a missing or unknown keyword" {
     }
 }
 
+test "a mixed `**` call merges its keywords at the site" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // `foo(a: 1, **h)` and `foo(**h, **g)` build one Hash at the call site, so the
+    // callee sees the shape a lone `**h` gives it.
+    const defs =
+        \\def foo(a: 1, b: 2, c: 3); a * 100 + b * 10 + c; end
+        \\def fwd(...); foo(...); end
+        \\def lead(x, a: 1, b: 2); x * 1000 + a * 100 + b * 10; end
+        \\
+    ;
+    for ([_]struct { src: []const u8, want: i64 }{
+        .{ .src = defs ++ "h = {b: 5}; foo(a: 4, **h)", .want = 453 },
+        .{ .src = defs ++ "foo(**{a: 4}, **{b: 5, c: 6})", .want = 456 },
+        // Written order decides, so the later key wins whichever side it came from.
+        .{ .src = defs ++ "foo(**{a: 4}, a: 7)", .want = 723 },
+        .{ .src = defs ++ "foo(a: 7, **{a: 4})", .want = 423 },
+        .{ .src = defs ++ "foo(**{a: 4}, **{a: 7})", .want = 723 },
+        // An empty side contributes nothing.
+        .{ .src = defs ++ "foo(**{}, b: 5)", .want = 153 },
+        .{ .src = defs ++ "lead(7, a: 4, **{b: 5})", .want = 7450 },
+        .{ .src = defs ++ "fwd(a: 4, **{c: 6})", .want = 426 },
+    }) |c| {
+        try testing.expectEqual(Value.fromInt(c.want), try vm.evalString(mem, c.src));
+    }
+
+    // Both the literal writes and the merge are primitives, so redefining what a
+    // Ruby-level merge would call cannot change what the call passes.
+    const patched =
+        \\class Hash
+        \\  def []=(k, v); raise "patched"; end
+        \\  def each; raise "patched"; end
+        \\  def merge(o); raise "patched"; end
+        \\end
+        \\
+    ;
+    try testing.expectEqual(Value.fromInt(456), try vm.evalString(mem, defs ++ patched ++ "foo(a: 4, **{b: 5, c: 6})"));
+}
+
 test "the `**` shapes the calling convention cannot place yet are rejected" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
@@ -5757,6 +5798,8 @@ test "the `**` shapes the calling convention cannot place yet are rejected" {
         // `inspect`. Both dispatch, which would run Ruby on the staged arguments.
         "def foo(a:); a; end; foo(**5)",
         "def foo(a: 1); a; end; foo(**{'x' => 1})",
+        "def foo(a:, b:); end; foo(a: 1, **5)",
+        "def foo(a:, b:); end; foo(a: 1, **{'x' => 2})",
         // Keyword slots past the argument-register window, which a `**` call does not
         // build the spill layout for.
         "def foo(a:, b:, c:, d:, e:, f:, g:, h:); a; end; foo(**{a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8})",
@@ -5764,12 +5807,12 @@ test "the `**` shapes the calling convention cannot place yet are rejected" {
         _ = try vm.expectRaises(mem, vm.eNotImplementedError(), src);
     }
 
-    // Refused at compile time: each would need the pieces merged into one Hash at the
-    // call site, which needs a merge the compiler has no primitive for.
+    // Refused at compile time: the splat expansion places the Array's elements at the
+    // boundary and takes the last argument as the Array, so a keyword Hash after it has
+    // nowhere to go yet.
     for ([_][]const u8{
-        "def foo(a:, b:); end; foo(a: 1, **{b: 2})",
-        "def foo(a:, b:); end; foo(**{a: 1}, **{b: 2})",
         "def foo(x, a:); end; foo(*[1], **{a: 1})",
+        "def foo(x, a:); end; foo(*[1], a: 1, **{})",
     }) |src| {
         try testing.expectError(error.NotImplementedError, vm.evalString(mem, src));
     }

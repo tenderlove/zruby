@@ -815,14 +815,47 @@ pub const Compiler = struct {
     ) ![]const []const u8 {
         const elements = node.*.elements.nodes[0..node.*.elements.size];
 
-        // `foo(**h)`
-        if (elements.len > 0 and c.PM_NODE_TYPE(elements[0]) == c.PM_ASSOC_SPLAT_NODE) {
-            if (elements.len > 1) return error.NotImplementedError;
+        // `foo(**h)`: the Hash goes straight through, no copy per call.
+        if (elements.len == 1 and c.PM_NODE_TYPE(elements[0]) == c.PM_ASSOC_SPLAT_NODE) {
             const splat: *const c.pm_assoc_splat_node_t = @ptrCast(elements[0]);
             // Bare `**` forwards the caller's own keyword rest, which needs a `**kw`
             // parameter to forward from.
             const value = splat.*.value orelse return error.NotImplementedError;
             try params.append(cc.allocator, try cc.compileNode(scope, value));
+            flags.has_kwsplat = true;
+            return &.{};
+        }
+
+        // `foo(a: 1, **h)` / `foo(**h, **g)`: one Hash built here instead, in written
+        // order so later keys win. `aset` and the merge primitive are both unredefinable,
+        // so a monkey patch cannot change what the call passes.
+        const mixed = for (elements) |elem| {
+            if (c.PM_NODE_TYPE(elem) == c.PM_ASSOC_SPLAT_NODE) break true;
+        } else false;
+        if (mixed) {
+            const size = try scope.pushLoadi(elements.len);
+            var built = try scope.pushNewHash(size);
+            for (elements) |e| {
+                switch (c.PM_NODE_TYPE(e)) {
+                    c.PM_ASSOC_NODE => {
+                        const assoc: *const c.pm_assoc_node_t = @ptrCast(e);
+                        const key = try cc.compileNode(scope, assoc.*.key);
+                        // A key whose `hash`/`eql?` runs Ruby cannot be a keyword here.
+                        if (!heap_ssa.isSafeHashKey(key)) return error.NotImplementedError;
+                        const value = try cc.compileNode(scope, assoc.*.value);
+                        try scope.pushAset(built, key, value);
+                    },
+                    c.PM_ASSOC_SPLAT_NODE => {
+                        const splat: *const c.pm_assoc_splat_node_t = @ptrCast(e);
+                        const value = splat.*.value orelse return error.NotImplementedError;
+                        const other = try cc.compileNode(scope, value);
+                        const idx = comptime primitive.indexOf(&primitive.table, "rb_builtin_kwsplat_merge").?;
+                        built = try scope.pushInvokeBuiltin(idx, "rb_builtin_kwsplat_merge", &.{ built, other });
+                    },
+                    else => return error.NotImplementedError,
+                }
+            }
+            try params.append(cc.allocator, built);
             flags.has_kwsplat = true;
             return &.{};
         }

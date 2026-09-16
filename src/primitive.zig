@@ -34,6 +34,7 @@ pub const table = [_]Builtin{
     .{ .name = "rb_builtin_str_ends_with_nl", .func = &io.builtinStrEndsWithNl, .arity = 1 },
     .{ .name = "rb_builtin_str_char_at_byte", .func = &RString.builtinStrCharAtByte, .arity = 2 },
     .{ .name = "rb_builtin_sym_to_s", .func = &symToS, .arity = 1 },
+    .{ .name = "rb_builtin_kwsplat_merge", .func = &hash.primKwsplatMerge, .arity = 2 },
     .{ .name = "rb_getiv", .func = &ivarGet, .arity = 2 },
     .{ .name = "rb_method_klass", .func = &methodKlass, .arity = 1 },
     .{ .name = "rb_method_body_owner", .func = &methodBodyOwner, .arity = 1 },
