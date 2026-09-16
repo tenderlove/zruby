@@ -54,7 +54,6 @@ pub const InstructionName = enum {
     getparam,
     param_layout,
     param_given,
-    kw_given,
     gather_rest,
     get_ep,
     getlocal,
@@ -262,14 +261,11 @@ pub const Instruction = union(InstructionName) {
 
     param_layout: struct {},
 
+    /// Did the call fill this parameter's slot? `raw` is the slot's `getparam`: every
+    /// producer writes `absent` into a declared slot nothing arrived for, so the test is
+    /// the whole question. An explicit `nil` is a supplied argument and reads as given.
     param_given: struct {
-        layout: *Insn,
-        index: u16,
-    },
-
-    kw_given: struct {
-        layout: *Insn,
-        name: []const u8,
+        raw: *Insn,
     },
 
     gather_rest: struct {
@@ -569,11 +565,10 @@ pub const Instruction = union(InstructionName) {
             .blockself,
             .getparam,
             // Recovers the caller's `CallInfo` from immutable frame/ISeq state — a pure
-            // read, so an unused one is dead. `param_given` and `kw_given` just
-            // interrogate that value, so they are pure too.
+            // read, so an unused one is dead. `param_given` reads an argument slot,
+            // which nothing writes after the frame is entered, so it is pure too.
             .param_layout,
             .param_given,
-            .kw_given,
             .get_ep,
             .phi,
             .tst,

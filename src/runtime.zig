@@ -1294,18 +1294,6 @@ pub const Runtime = struct {
         const def = mv.cast(RMethod).body();
         const ar = def.arity();
         if (!ar.acceptsPositional(args.len)) return self.raiseArityFor(ar, args.len);
-        // This path hands the callee a flat positional list and publishes a
-        // `pending_call_info` with no keyword names, so every declared keyword is
-        // absent. The optional ones take their defaults; a required one is missing.
-        if (ar.kw_required > 0 and def.kind == .iseq) {
-            const names = def.iseq().cast(RISeq).kwNameSlice();
-            var missing: std.ArrayList(SymbolId) = .empty;
-            defer missing.deinit(self.mem);
-            for (names, 0..) |n, j| {
-                if (ar.kwRequiredAt(j)) try missing.append(self.mem, n.toSymbolId());
-            }
-            return self.raiseMissingKeywords(missing.items);
-        }
         switch (def.kind) {
             .native => {
                 const func: NativeFn = @ptrFromInt(def.func());

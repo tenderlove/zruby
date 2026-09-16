@@ -355,7 +355,9 @@ pub const VM = struct {
         return null;
     }
 
-    /// Reconcile a call's keywords with the callee's declared ones.
+    /// Reconcile a call's keywords with the callee's declared ones: validate the names,
+    /// slide each supplied value onto the slot the callee reads it from, and leave
+    /// `absent` in the slots nothing named.
     fn bindKeywords(self: *VM, regs: []Value, ar: Arity, caller_kw: []const SymbolId, callee_kw: []const Value,) RtError!void {
         // The lists agree name for name: every value already sits where the callee
         // reads it. The common case, and the only one a method without optional
@@ -404,19 +406,35 @@ pub const VM = struct {
         }
         if (missing.items.len > 0) return self.rt.raiseMissingKeywords(missing.items);
 
-        // Align, descending. A supplied keyword's landing slot is never above its
-        // declared slot, so writing the highest slot first leaves every remaining
-        // source untouched. Only reached when a keyword was absent, which the compiler
-        // allows only for a keyword window that fits the argument registers.
         const first = 1 + ar.required;
         var j = callee_kw.len;
         while (j > 0) {
             j -= 1;
-            if (matched & (@as(u64, 1) << @intCast(j)) == 0) continue;
+            if (matched & (@as(u64, 1) << @intCast(j)) == 0) {
+                regs[lir.arg(@intCast(first + j))] = Value.absent;
+                continue;
+            }
             const from = slot_of[j];
             if (from == j) continue;
             std.debug.assert(first + j < lir.max_args);
             regs[lir.arg(@intCast(first + j))] = regs[lir.arg(@intCast(first + from))];
+        }
+    }
+
+    fn fillAbsentParams(regs: []Value, ar: Arity, positional: usize) void {
+        const end: usize = 1 + ar.required + ar.optional;
+        std.debug.assert(ar.optional == 0 or end <= lir.max_args);
+        var i: usize = 1 + positional;
+        while (i < end) : (i += 1) regs[lir.arg(@intCast(i))] = Value.absent;
+
+        // A producer that forgot to fill leaves the register file's cold `qundef` in a
+        // declared slot, which would bind as a value. Catching that needs a stale
+        // *valid* register to not look the same, so this only trips on a cold file —
+        // the real guarantee is a test per producer path.
+        if (std.debug.runtime_safety) {
+            const declared = @min(@as(usize, ar.argc()), lir.max_args);
+            var k: usize = 1;
+            while (k < declared) : (k += 1) std.debug.assert(regs[lir.arg(@intCast(k))] != Value.qundef);
         }
     }
 
@@ -1092,9 +1110,7 @@ pub const VM = struct {
                 // window slots shift left, and a spilled arg already sits where the shorter
                 // call wants it (`sp - (given - j)` for both old index `j+1` and new `j`),
                 // so those writes are self-assignments.
-                var via_send = false;
                 while (def.kind == .send) {
-                    via_send = true;
                     if (given == 0) {
                         self.ec.sp = sp;
                         const err = self.rt.raiseArityAtLeast(0, 1);
@@ -1160,18 +1176,11 @@ pub const VM = struct {
                     continue :vm v.opAt(pc);
                 }
 
-                // An optional parameter asks the caller's `CallInfo` whether its slot
-                // was filled, and on these three paths that `CallInfo`'s `argc` is the
-                // count the call site was *written* with, not the count that landed:
-                // a splat expands, `...` forwards a different width, and `send` shifts
-                // its args down. Until the callee is handed the effective count, the
-                // answer would be wrong — so refuse rather than bind the wrong value.
-                if (ar.optional > 0 and (info.flags.has_splat or info.flags.has_forward or via_send)) {
-                    self.ec.sp = sp;
-                    const err = self.rt.raisef(self.rt.eNotImplementedError, "a splat, `...` or send call into a method with optional parameters is not supported yet", .{});
-                    try self.intoHandler(err, cursor, entry_sp);
-                    continue :vm v.opAt(pc);
-                }
+                // Declared slots nothing arrived for read `absent`, which is how an
+                // optional parameter knows to run its default. `given` is the count that
+                // landed, not the one the site was written with, so this is right for a
+                // splat's expansion, a `...` forward's width and `send`'s shift alike.
+                if (def.kind == .iseq) fillAbsentParams(regs, ar, given - kw_count);
 
                 switch (def.kind) {
                     .native => {
@@ -1760,17 +1769,7 @@ pub const VM = struct {
             },
             .paramgiven => {
                 const x: ParamGiven = @bitCast(v.words[pc]);
-                regs[x.dst] = Value.fromBool(CallInfo.fromValue(regs[x.layout]).hasParam(x.index));
-                pc += 1;
-                continue :vm v.opAt(pc);
-            },
-            .kwgiven => {
-                const x: KwGiven = @bitCast(v.words[pc]);
-                const layout = if (CallInfo.fromValue(regs[x.layout]).flags.has_forward)
-                    self.forwardedCall(fp).info
-                else
-                    regs[x.layout];
-                regs[x.dst] = Value.fromBool(CallInfo.hasKeyword(layout, v.syms[x.sym]));
+                regs[x.dst] = Value.fromBool(regs[x.src] != Value.absent);
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
@@ -1893,6 +1892,12 @@ pub const VM = struct {
         // Published before `run` so the saved file and the header are both inside
         // the region `forEachRoot` scans.
         self.ec.sp = frame_at + frame_header_len;
+
+        const iseq = method_mod.codeIseq(method).cast(RISeq);
+        const ar = iseq.arity;
+        const callee_kw = iseq.kwNameSlice();
+        fillAbsentParams(&self.ec.regs, ar, args.len);
+        if (callee_kw.len > 0) try self.bindKeywords(&self.ec.regs, ar, &.{}, callee_kw);
 
         return self.run(frame_at) catch |err| switch (err) {
             error.RubyException => error.RubyException,
@@ -2096,8 +2101,7 @@ pub const CbaseGet = packed struct(u64) { op: Op, dst: u8, cref: u8, _pad: u40 =
 pub const Def = packed struct(u64) { op: Op, cref: u8, sym: u16, child: u16, _pad: u16 = 0 };
 pub const DefS = packed struct(u64) { op: Op, recv: u8, cref: u8, sym: u16, child: u16, _pad: u8 = 0 };
 pub const ParamLayout = packed struct(u64) { op: Op, dst: u8, _pad: u48 = 0 };
-pub const ParamGiven = packed struct(u64) { op: Op, dst: u8, layout: u8, index: u16, _pad: u24 = 0 };
-pub const KwGiven = packed struct(u64) { op: Op, dst: u8, layout: u8, sym: u16, _pad: u24 = 0 };
+pub const ParamGiven = packed struct(u64) { op: Op, dst: u8, src: u8, _pad: u40 = 0 };
 pub const GatherRest = packed struct(u64) { op: Op, dst: u8, layout: u8, first: u16, _pad: u24 = 0 };
 pub const DefModule = packed struct(u64) { op: Op, cbase: u8, cref: u8, sym: u16, child: u16, _pad: u8 = 0 };
 pub const DefClass = packed struct(u64) { op: Op, cbase: u8, cref: u8, super: u8, sym: u16, child: u16 };
@@ -2194,7 +2198,6 @@ pub const Encoded = union(Op) {
     dropargs: DropArgs,
     ldrlayout: ParamLayout,
     paramgiven: ParamGiven,
-    kwgiven: KwGiven,
     gather_rest: GatherRest,
 };
 
@@ -2267,7 +2270,6 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .dropargs => .{ .dropargs = @bitCast(word) },
         .ldrlayout => .{ .ldrlayout = @bitCast(word) },
         .paramgiven => .{ .paramgiven = @bitCast(word) },
-        .kwgiven => .{ .kwgiven = @bitCast(word) },
         .gather_rest => .{ .gather_rest = @bitCast(word) },
         _ => error.InvalidOpcode,
     };
@@ -2555,14 +2557,7 @@ const Pools = struct {
             .paramgiven => |x| @bitCast(ParamGiven{
                 .op = .paramgiven,
                 .dst = try p.reg(x.dst),
-                .layout = try p.reg(x.layout),
-                .index = x.index,
-            }),
-            .kwgiven => |x| @bitCast(KwGiven{
-                .op = .kwgiven,
-                .dst = try p.reg(x.dst),
-                .layout = try p.reg(x.layout),
-                .sym = try p.symbolIndex(x.name),
+                .src = try p.reg(x.src),
             }),
             .gather_rest => |x| @bitCast(GatherRest{
                 .op = .gather_rest,
@@ -2976,8 +2971,7 @@ fn toLir(proc: *Process, iseq: *RISeq, word: u64) !lir.LirInsn {
         .ldrarg => |x| .{ .ldrarg = .{ .dst = x.dst, .back = x.back } },
         .dropargs => |x| .{ .dropargs = .{ .count = x.count } },
         .ldrlayout => |x| .{ .ldrlayout = .{ .dst = x.dst } },
-        .paramgiven => |x| .{ .paramgiven = .{ .dst = x.dst, .layout = x.layout, .index = x.index } },
-        .kwgiven => |x| .{ .kwgiven = .{ .dst = x.dst, .layout = x.layout, .name = try symbolAt(proc, iseq, x.sym) } },
+        .paramgiven => |x| .{ .paramgiven = .{ .dst = x.dst, .src = x.src } },
         .gather_rest => |x| .{ .gather_rest = .{ .dst = x.dst, .first = x.first, .layout = x.layout } },
     };
 }
@@ -3124,8 +3118,8 @@ test "every opcode round-trips its own fields" {
             .want = .{ .tst = .{ .op = .tst, .dst = 2, .src = 7 } },
         },
         .{
-            .insn = .{ .paramgiven = .{ .dst = 4, .layout = 6, .index = 3 } },
-            .want = .{ .paramgiven = .{ .op = .paramgiven, .dst = 4, .layout = 6, .index = 3 } },
+            .insn = .{ .paramgiven = .{ .dst = 4, .src = 6 } },
+            .want = .{ .paramgiven = .{ .op = .paramgiven, .dst = 4, .src = 6 } },
         },
         .{
             .insn = .{ .islayout = .{ .dst = 2, .src = 7, .layout = .string } },
@@ -3231,12 +3225,6 @@ test "every opcode round-trips its own fields" {
         .{
             .insn = .{ .strexc = .{ .src = 3 } },
             .want = .{ .strexc = .{ .op = .strexc, .src = 3 } },
-        },
-        .{
-            // Symbol 2, so this case stays *last*: a name interned ahead of `:sym` or
-            // `Object` would shift their hardcoded indices.
-            .insn = .{ .kwgiven = .{ .dst = 5, .layout = 6, .name = "kw" } },
-            .want = .{ .kwgiven = .{ .op = .kwgiven, .dst = 5, .layout = 6, .sym = 2 } },
         },
     };
 
@@ -5474,8 +5462,8 @@ test "an optional keyword takes its default when the call leaves it out" {
     const def = "def foo(a: 1); a; end; ";
     try testing.expectEqual(Value.fromInt(1), try vm.evalString(mem, def ++ "foo"));
     try testing.expectEqual(Value.fromInt(2), try vm.evalString(mem, def ++ "foo(a: 2)"));
-    // An explicit nil is a supplied argument, not an absent one: `kw_given` asks the
-    // caller's name list, so nil never reads as "left out".
+    // An explicit nil is a supplied argument, not an absent one: the slot holds `nil`,
+    // which is not `absent`, so it never reads as "left out".
     try testing.expectEqual(Value.qnil, try vm.evalString(mem, def ++ "foo(a: nil)"));
 
     // A required and an optional keyword share the window, sorted across both.
@@ -6424,20 +6412,34 @@ test "a bare super forwards an optional's current value" {
     try testing.expectEqual(Value.fromInt(12), try vm.evalString(mem, defs ++ "B.new.foo(1, 2)"));
 }
 
-test "a call whose argument count outruns its CallInfo refuses an optional callee" {
+test "an optional binds from the count that landed, not the one the site was written with" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
-    // A splat expands and `send` shifts, so the caller's `CallInfo.argc` no longer
-    // describes what landed and `param_given` would answer about the wrong slot.
-    // Refused at dispatch rather than binding the wrong value.
-    for ([_][]const u8{
-        "def foo(a, b = 1); [a, b]; end; foo(*[1, 2])",
-        "def foo(a, b = 1); [a, b]; end; send(:foo, 1)",
-        "def foo(a, b = 1); [a, b]; end; def bar(...); foo(...); end; bar(1, 2)",
-    }) |src| {
-        try testing.expectError(error.RubyException, vm.evalString(mem, src));
+    // A splat expands, `...` forwards a different width and `send` shifts its args
+    // down, so the site's `CallInfo.argc` describes none of them. Each path fills
+    // `absent` into the slots it left alone, and the default runs off that. Digits, so
+    // a value bound to the wrong slot is visible.
+    const def = "def foo(a, b = 1); a * 10 + b; end; ";
+    const opt = "def foo(a: 1, b: 2); a * 10 + b; end; ";
+    const fwd = "def bar(...); foo(...); end; ";
+    for ([_]struct { src: []const u8, want: i64 }{
+        .{ .src = def ++ "foo(*[1, 2])", .want = 12 },
+        .{ .src = def ++ "foo(*[1])", .want = 11 },
+        .{ .src = def ++ "send(:foo, 1)", .want = 11 },
+        .{ .src = def ++ "send(:foo, 1, 2)", .want = 12 },
+        .{ .src = def ++ fwd ++ "bar(1)", .want = 11 },
+        .{ .src = def ++ fwd ++ "bar(1, 2)", .want = 12 },
+        .{ .src = opt ++ fwd ++ "bar", .want = 12 },
+        .{ .src = opt ++ fwd ++ "bar(b: 9)", .want = 19 },
+        // The re-entrant path stages args itself, so it keeps the contract itself.
+        .{ .src = def ++ "method(:foo).call(1)", .want = 11 },
+        // A wide call followed by a narrow one: the slot the wide call filled has to
+        // read absent the second time round, or the default is skipped.
+        .{ .src = def ++ "r = 0; [[1, 2], [1]].each { |a| r = r * 100 + foo(*a) }; r", .want = 1211 },
+    }) |case| {
+        try testing.expectEqual(Value.fromInt(case.want), try vm.evalString(mem, case.src));
     }
 }
 

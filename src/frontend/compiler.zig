@@ -1359,30 +1359,25 @@ pub const Compiler = struct {
         // One branch per optional: bind the caller's value if the slot was filled,
         // otherwise run the default. Late enough that `%ep` exists, so a default is
         // free to be any expression — read an earlier parameter, open a block, raise.
-        // One `param_layout` serves every optional; it has no prologue requirement of
-        // its own (unlike `getparam`), so it sits here where its live range starts.
-        if (opt_slots.len > 0 or opt_kws.len > 0) {
-            const layout = try scope.pushParamLayout();
+        // A positional slot and a keyword slot are asked the same question, because
+        // dispatch leaves `absent` in whichever it did not fill.
+        if (opt_slots.len > 0) {
+            const params = parameters_node.?;
+            const list = params.*.optionals.nodes[0..params.*.optionals.size];
 
-            if (opt_slots.len > 0) {
-                const params = parameters_node.?;
-                const list = params.*.optionals.nodes[0..params.*.optionals.size];
-                const first_opt = param_base + params.*.requireds.size;
-
-                for (list, opt_slots, scope.optional_names, first_opt..) |onode, raw, name, idx| {
-                    const op: *const c.pm_optional_parameter_node_t = @ptrCast(onode);
-                    const passed = try scope.pushParamGiven(layout, @intCast(idx));
-                    try cc.compileOptionalBranch(scope, name, raw, passed, op.*.value);
-                }
+            for (list, opt_slots, scope.optional_names) |onode, raw, name| {
+                const op: *const c.pm_optional_parameter_node_t = @ptrCast(onode);
+                const passed = try scope.pushParamGiven(raw);
+                try cc.compileOptionalBranch(scope, name, raw, passed, op.*.value);
             }
+        }
 
-            // Keyword defaults run in source order, which is not slot order: the slots
-            // are sorted by name, but `def foo(b: 1, a: b + 1)` gives `a == 2`.
-            for (opt_kws) |ok| {
-                const name = cc.stringFromId(ok.node.*.name);
-                const passed = try scope.pushKwGiven(layout, name);
-                try cc.compileOptionalBranch(scope, name, ok.raw, passed, ok.node.*.value);
-            }
+        // Keyword defaults run in source order, which is not slot order: the slots
+        // are sorted by name, but `def foo(b: 1, a: b + 1)` gives `a == 2`.
+        for (opt_kws) |ok| {
+            const name = cc.stringFromId(ok.node.*.name);
+            const passed = try scope.pushParamGiven(ok.raw);
+            try cc.compileOptionalBranch(scope, name, ok.raw, passed, ok.node.*.value);
         }
 
         const last_op = if (node.*.body) |body|

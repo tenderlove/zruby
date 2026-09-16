@@ -296,14 +296,7 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
         .param_given => |i| {
             try printOpnd(insn, w);
             try w.print(" = param_given ", .{});
-            try printOpnd(i.layout, w);
-            try w.print(", {d}", .{i.index});
-        },
-        .kw_given => |i| {
-            try printOpnd(insn, w);
-            try w.print(" = kw_given ", .{});
-            try printOpnd(i.layout, w);
-            try w.print(", :{s}", .{i.name});
+            try printOpnd(i.raw, w);
         },
         .get_constant => |i| {
             try printOpnd(insn, w);

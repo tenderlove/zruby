@@ -71,20 +71,9 @@ pub const CallInfo = packed struct(u56) {
         return @bitCast(v.toCallInfoBits());
     }
 
-    pub fn hasParam(self: CallInfo, index: u16) bool {
-        return self.argc > index;
-    }
-
     pub fn kwNamesOf(v: Value) []const SymbolId {
         if (v.isHeapObject()) return v.cast(RCallInfo).kwNames();
         return &.{};
-    }
-
-    pub fn hasKeyword(v: Value, name: SymbolId) bool {
-        for (kwNamesOf(v)) |n| {
-            if (n == name) return true;
-        }
-        return false;
     }
 };
 
