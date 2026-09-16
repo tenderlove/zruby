@@ -395,7 +395,7 @@ pub const VM = struct {
                 return self.rt.raiseUnknownKeywords(unknown.items);
             };
             if (j < slot_of.len) slot_of[j] = @intCast(k);
-            if (j < 64) matched |= @as(u64, 1) << @intCast(j);
+            if (j < 64) matched |= bit(j);
         }
 
         // Every keyword the callee demands and the call did not name. By name rather
@@ -416,7 +416,7 @@ pub const VM = struct {
         var j = callee_kw.len;
         while (j > 0) {
             j -= 1;
-            if (matched & (@as(u64, 1) << @intCast(j)) == 0) {
+            if (matched & bit(j) == 0) {
                 regs[lir.arg(@intCast(first + j))] = Value.absent;
                 continue;
             }
@@ -425,6 +425,83 @@ pub const VM = struct {
             std.debug.assert(first + j < lir.max_args);
             regs[lir.arg(@intCast(first + j))] = regs[lir.arg(@intCast(first + from))];
         }
+    }
+
+    fn bindKeywordHash(self: *VM, regs: []Value, ar: Arity, callee_kw: []const Value, hash: Value) RtError!void {
+        // A non-Hash needs `to_hash`, which would dispatch.
+        if (!hash.isHash()) {
+            return self.rt.raiseWith(self.rt.eNotImplementedError, "`**` on a non-Hash is not supported yet");
+        }
+        const h = hash.cast(RHash);
+
+        // A callee that declares no keywords takes the Hash as a positional argument,
+        if (callee_kw.len == 0) {
+            if (h.size() == 0) return;
+            return self.rt.raiseWith(self.rt.eNotImplementedError, "`**` into a method declaring no keywords is not supported yet");
+        }
+
+        if (1 + ar.required + callee_kw.len > lir.max_args) {
+            return self.rt.raiseWith(self.rt.eNotImplementedError, "`**` into a method with this many keywords is not supported yet");
+        }
+
+        // Collected before anything is written, so a raise leaves the arguments alone.
+        var vals: [lir.max_args]Value = undefined;
+        var found: u64 = 0;
+        var n_found: usize = 0;
+        var it = h.iterator();
+        while (it.next() catch unreachable) |pair| {
+            const j = declaredKeywordValue(callee_kw, pair.key) orelse continue;
+            if (found & bit(j) == 0) n_found += 1;
+            found |= bit(j);
+            vals[j] = pair.value;
+        }
+
+        // Missing before unknown, which is the order CRuby reports them in.
+        var missing: std.ArrayList(SymbolId) = .empty;
+        defer missing.deinit(self.rt.mem);
+        for (callee_kw, 0..) |n, j| {
+            if (found & bit(j) == 0 and ar.kwRequiredAt(j)) try missing.append(self.rt.mem, n.toSymbolId());
+        }
+        if (missing.items.len > 0) return self.rt.raiseMissingKeywords(missing.items);
+
+        if (n_found != h.size()) {
+            var unknown: std.ArrayList(SymbolId) = .empty;
+            defer unknown.deinit(self.rt.mem);
+            var extra = h.iterator();
+            while (extra.next() catch unreachable) |pair| {
+                if (declaredKeywordValue(callee_kw, pair.key) != null) continue;
+                // A non-Symbol key is only a keyword to a `**kw` parameter, and naming
+                // it in the error needs `inspect`, which dispatches.
+                if (!pair.key.isSymbol()) {
+                    return self.rt.raiseWith(self.rt.eNotImplementedError, "a non-Symbol key in `**` is not supported yet");
+                }
+                try unknown.append(self.rt.mem, pair.key.toSymbolId());
+            }
+            return self.rt.raiseUnknownKeywords(unknown.items);
+        }
+
+        const first = 1 + ar.required;
+        for (callee_kw, 0..) |_, j| {
+            regs[lir.arg(@intCast(first + j))] = if (found & bit(j) != 0) vals[j] else Value.absent;
+        }
+    }
+
+    inline fn bit(j: usize) u64 {
+        return @as(u64, 1) << @intCast(j);
+    }
+
+    fn declaredKeywordValue(callee_kw: []const Value, key: Value) ?usize {
+        for (callee_kw, 0..) |n, j| {
+            if (n == key) return j;
+        }
+        return null;
+    }
+
+    inline fn stagedArg(self: *VM, regs: []Value, sp: usize, given: u16, index: usize) Value {
+        return if (index < lir.max_args)
+            regs[lir.arg(@intCast(index))]
+        else
+            self.ec.stack[sp - (@as(usize, given) + 2 - index)];
     }
 
     fn fillAbsentParams(regs: []Value, ar: Arity, positional: usize) void {
@@ -1167,18 +1244,31 @@ pub const VM = struct {
                 var kw_count: usize = 0;
                 // A `...` callee declares no keywords of its own: whatever the call
                 // named rides the forwarded tail, to be reconciled at the site that
-                // forwards it on.
-                if ((info.flags.has_kw or callee_kw.len > 0) and !ar.forwards) {
-                    self.ec.sp = sp;
-                    const caller_kw = CallInfo.kwNamesOf(if (info.flags.has_forward)
-                        self.forwardedCall(fp)
-                    else
-                        v.call_infos[x.ci]);
-                    kw_count = caller_kw.len;
-                    self.bindKeywords(regs, ar, caller_kw, callee_kw) catch |err| {
-                        try self.intoHandler(err, cursor, entry_sp);
-                        continue :vm v.opAt(pc);
-                    };
+                // forwards it on. A `...` site names none either, so both the names and
+                // the `**h` flag come from the frame's own incoming call.
+                if (!ar.forwards and (info.flags.has_kw or info.flags.has_kwsplat or
+                    info.flags.has_forward or callee_kw.len > 0))
+                {
+                    const site = if (info.flags.has_forward) self.forwardedCall(fp) else v.call_infos[x.ci];
+                    if (CallInfo.fromValue(site).flags.has_kwsplat) {
+                        // The Hash is the last argument, and its slot is the first
+                        // keyword slot the binding writes, so it comes out first.
+                        const hash = self.stagedArg(regs, sp, given, given);
+                        self.ec.sp = sp;
+                        kw_count = 1;
+                        self.bindKeywordHash(regs, ar, callee_kw, hash) catch |err| {
+                            try self.intoHandler(err, cursor, entry_sp);
+                            continue :vm v.opAt(pc);
+                        };
+                    } else if (info.flags.has_kw or callee_kw.len > 0) {
+                        self.ec.sp = sp;
+                        const caller_kw = CallInfo.kwNamesOf(site);
+                        kw_count = caller_kw.len;
+                        self.bindKeywords(regs, ar, caller_kw, callee_kw) catch |err| {
+                            try self.intoHandler(err, cursor, entry_sp);
+                            continue :vm v.opAt(pc);
+                        };
+                    }
                 }
 
                 // Keywords are bound by name, so they are not part of the count: what
@@ -2412,7 +2502,8 @@ const Pools = struct {
     /// Intern the call's name, pack its static metadata into one `CallInfo`, and return
     /// its index — deduped by content, since two call sites that agree on name, argc, and
     /// flags can share one entry (and, later, one call cache).
-    fn callInfoIndex(self: *Pools, name: []const u8, argc: u8, has_block: bool, self_call: bool, is_super: bool, has_splat: bool, has_forward: bool, kw_names: []const []const u8) !u16 {
+    fn callInfoIndex(self: *Pools, call: @FieldType(lir.LirInsn, "call")) !u16 {
+        const kw_names = call.kw_names;
         // Intern the keyword names into `SymbolId`s once; they are already sorted by the
         // compiler, so the boundary can compare them against the callee's list directly.
         const kw_ids: []const SymbolId = if (kw_names.len == 0) &.{} else blk: {
@@ -2421,9 +2512,17 @@ const Pools = struct {
             break :blk ids;
         };
         const info: CallInfo = .{
-            .name = try self.intern(name),
-            .argc = argc,
-            .flags = .{ .has_block = has_block, .self_call = self_call, .is_super = is_super, .has_splat = has_splat, .has_forward = has_forward, .has_kw = kw_names.len > 0 },
+            .name = try self.intern(call.name),
+            .argc = call.argc,
+            .flags = .{
+                .has_block = call.has_block,
+                .self_call = call.self_call,
+                .is_super = call.super,
+                .has_splat = call.has_splat,
+                .has_forward = call.has_forward,
+                .has_kwsplat = call.has_kwsplat,
+                .has_kw = kw_names.len > 0,
+            },
         };
         for (self.call_infos.items, 0..) |entry, i| {
             if (@as(u56, @bitCast(entry.info)) == @as(u56, @bitCast(info)) and
@@ -2609,7 +2708,7 @@ const Pools = struct {
             }),
             .call => |x| @bitCast(Call{
                 .op = .call,
-                .ci = try p.callInfoIndex(x.name, x.argc, x.has_block, x.self_call, x.super, x.has_splat, x.has_forward, x.kw_names),
+                .ci = try p.callInfoIndex(x),
             }),
             .ldrlayout => |x| @bitCast(ParamLayout{ .op = .ldrlayout, .dst = try p.reg(x.dst) }),
             .paramgiven => |x| @bitCast(ParamGiven{
@@ -5586,6 +5685,94 @@ test "an unknown keyword is an error even when every declared one is optional" {
     // extra positional here is the error, not the keyword.
     const ex2 = try vm.expectRaises(mem, vm.eArgumentError(), "def foo(x, a: 1); end; foo(1, 2)");
     try testing.expectEqualStrings("wrong number of arguments (given 2, expected 1)", ex2.getMessageSlice().?);
+}
+
+test "a `**` call takes its keyword names from the Hash's keys" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // `foo(**h)` names no keywords at the site, so the callee's declared ones are
+    // matched against the Hash's keys at the boundary. Digits again, so a value in the
+    // wrong slot shows.
+    const defs =
+        \\def foo(a: 1, b: 2, c: 3); a * 100 + b * 10 + c; end
+        \\def fwd(...); foo(...); end
+        \\def lead(x, a: 1, b: 2); x * 1000 + a * 100 + b * 10; end
+        \\class K
+        \\  def initialize(a: 1, b: 2); @v = a * 10 + b; end
+        \\  def v; @v; end
+        \\end
+        \\
+    ;
+    for ([_]struct { src: []const u8, want: i64 }{
+        .{ .src = defs ++ "foo(**{a: 4, b: 5, c: 6})", .want = 456 },
+        .{ .src = defs ++ "h = {a: 4, b: 5, c: 6}; foo(**h)", .want = 456 },
+        // Matched by name, so the Hash's order is its own business.
+        .{ .src = defs ++ "foo(**{c: 6, a: 4})", .want = 426 },
+        // An empty `**` supplies nothing and every default stands.
+        .{ .src = defs ++ "foo(**{})", .want = 123 },
+        // Positionals keep their slots ahead of the keyword ones.
+        .{ .src = defs ++ "lead(7, **{b: 5})", .want = 7150 },
+        // Through a `...` forward, whose site names no keywords either: the `**` flag
+        // rides in the frame's incoming call, the same place the names come from.
+        .{ .src = defs ++ "fwd(**{a: 7, c: 9})", .want = 729 },
+        // `Class#new` is one of those forwards.
+        .{ .src = defs ++ "K.new(**{a: 3, b: 4}).v", .want = 34 },
+        // And through `send`, which shifts every argument down one first.
+        .{ .src = defs ++ "send(:foo, **{b: 5})", .want = 153 },
+    }) |c| {
+        try testing.expectEqual(Value.fromInt(c.want), try vm.evalString(mem, c.src));
+    }
+}
+
+test "a `**` call raises for a missing or unknown keyword" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const defs = "def foo(a:, b:); a + b; end; ";
+    for ([_]struct { src: []const u8, want: []const u8 }{
+        .{ .src = defs ++ "foo(**{a: 1})", .want = "missing keyword: :b" },
+        .{ .src = defs ++ "foo(**{})", .want = "missing keywords: :a, :b" },
+        .{ .src = defs ++ "foo(**{a: 1, b: 2, c: 3})", .want = "unknown keyword: :c" },
+        // Missing before unknown, which is the order CRuby reports them in.
+        .{ .src = defs ++ "foo(**{a: 1, c: 3})", .want = "missing keyword: :b" },
+    }) |c| {
+        const ex = try vm.expectRaises(mem, vm.eArgumentError(), c.src);
+        try testing.expectEqualStrings(c.want, ex.getMessageSlice().?);
+    }
+}
+
+test "the `**` shapes the calling convention cannot place yet are rejected" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Refused at the boundary, where the callee is known.
+    for ([_][]const u8{
+        // CRuby passes the Hash positionally here, and not the caller's own: it copies.
+        "def foo(a); a; end; foo(**{x: 1})",
+        // A non-Hash needs `to_hash`, and naming a non-Symbol key in the error needs
+        // `inspect`. Both dispatch, which would run Ruby on the staged arguments.
+        "def foo(a:); a; end; foo(**5)",
+        "def foo(a: 1); a; end; foo(**{'x' => 1})",
+        // Keyword slots past the argument-register window, which a `**` call does not
+        // build the spill layout for.
+        "def foo(a:, b:, c:, d:, e:, f:, g:, h:); a; end; foo(**{a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8})",
+    }) |src| {
+        _ = try vm.expectRaises(mem, vm.eNotImplementedError(), src);
+    }
+
+    // Refused at compile time: each would need the pieces merged into one Hash at the
+    // call site, which needs a merge the compiler has no primitive for.
+    for ([_][]const u8{
+        "def foo(a:, b:); end; foo(a: 1, **{b: 2})",
+        "def foo(a:, b:); end; foo(**{a: 1}, **{b: 2})",
+        "def foo(x, a:); end; foo(*[1], **{a: 1})",
+    }) |src| {
+        try testing.expectError(error.NotImplementedError, vm.evalString(mem, src));
+    }
 }
 
 test "a bare super forwards an optional keyword's current value" {

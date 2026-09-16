@@ -59,7 +59,8 @@ pub const CallInfo = packed struct(u56) {
         has_splat: bool = false,
         has_kw: bool = false,
         has_forward: bool = false,
-        _pad: u2 = 0,
+        has_kwsplat: bool = false,
+        _pad: u1 = 0,
     };
 
     pub fn toValue(self: CallInfo) Value {

@@ -23,6 +23,7 @@ pub const CallFlags = struct {
     /// The final argument is a splat Array unpacked at the boundary.
     has_splat: bool = false,
     has_forward: bool = false,
+    has_kwsplat: bool = false,
     /// Names of the trailing keyword arguments, in call order.
     kw_names: []const []const u8 = &.{},
 };

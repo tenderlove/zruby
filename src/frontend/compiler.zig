@@ -793,7 +793,7 @@ pub const Compiler = struct {
                 // `foo(a: 1, b: 2)`: a trailing keyword hash. Prism only ever emits
                 // it last, and combining it with a splat isn't supported yet.
                 if (flags.has_splat or i != args.len - 1) return error.NotImplementedError;
-                flags.kw_names = try self.compileKeywordArguments(scope, @ptrCast(arg), &params);
+                flags.kw_names = try self.compileKeywordArguments(scope, @ptrCast(arg), &params, flags);
             } else if (flags.has_splat) {
                 const val = try self.compileNode(scope, arg);
                 const idx = comptime primitive.indexOf(&primitive.table, "rb_builtin_ary_push").?;
@@ -811,16 +811,27 @@ pub const Compiler = struct {
         scope: *Scope,
         node: *const c.pm_keyword_hash_node_t,
         params: *std.ArrayList(*Insn),
+        flags: *ir.CallFlags,
     ) ![]const []const u8 {
         const elements = node.*.elements.nodes[0..node.*.elements.size];
+
+        // `foo(**h)`
+        if (elements.len > 0 and c.PM_NODE_TYPE(elements[0]) == c.PM_ASSOC_SPLAT_NODE) {
+            if (elements.len > 1) return error.NotImplementedError;
+            const splat: *const c.pm_assoc_splat_node_t = @ptrCast(elements[0]);
+            // Bare `**` forwards the caller's own keyword rest, which needs a `**kw`
+            // parameter to forward from.
+            const value = splat.*.value orelse return error.NotImplementedError;
+            try params.append(cc.allocator, try cc.compileNode(scope, value));
+            flags.has_kwsplat = true;
+            return &.{};
+        }
 
         const Pair = struct { name: []const u8, value: *Insn };
         const pairs = try cc.allocator.alloc(Pair, elements.len);
         defer cc.allocator.free(pairs);
 
         for (elements, pairs) |elem, *pair| {
-            // `**h` is a PM_ASSOC_SPLAT_NODE, and a non-symbol key (`"x" => 1`) is not
-            // a keyword argument — both are later stages.
             if (c.PM_NODE_TYPE(elem) != c.PM_ASSOC_NODE) return error.NotImplementedError;
             const assoc: *const c.pm_assoc_node_t = @ptrCast(elem);
             if (c.PM_NODE_TYPE(assoc.*.key) != c.PM_SYMBOL_NODE) return error.NotImplementedError;
