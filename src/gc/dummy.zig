@@ -7,6 +7,7 @@ const RClass = @import("../class.zig").RClass;
 const RArray = @import("../array.zig").RArray;
 const ArrayBuffer = @import("../array.zig").ArrayBuffer;
 const RISeq = @import("../iseq.zig").RISeq;
+const RRange = @import("../range.zig").RRange;
 const object = @import("../object.zig");
 const IdentityHash = @import("../hash.zig").IdentityHash;
 const Heap = @import("../heap.zig").Heap;
@@ -771,6 +772,32 @@ test "a reference cycle does not wedge the mark phase" {
     try testing.expect(gc.isLive(a.get()));
     try testing.expect(gc.isLive(b.get()));
     try testing.expect(!gc.isLive(garbage));
+}
+
+test "tracing a range visits a heap bound and steps over an immediate one" {
+    const proc = try Process.initWithGc(testing.allocator, try plainGc());
+    defer proc.deinit(testing.allocator);
+    const rt = proc.runtime();
+    const heap = rt.heap;
+    const gc = heap.gc;
+
+    const scope = proc.newScope();
+    defer scope.release();
+
+    // A String bound is an edge to follow; an Integer bound and the nil of an open
+    // range (`(1..)`) are not references, and handing either to the marker trips its
+    // rooting assert.
+    const lo = scope.holdRef(try proc.newString("a"));
+    const hi = scope.holdRef(try proc.newString("z"));
+    const strs = scope.holdRef(try RRange.init(rt, rt.cRange, lo.get(), hi.get(), false));
+    const open = scope.holdRef(try RRange.init(rt, rt.cRange, Value.fromInt(1), Value.qnil, false));
+
+    _ = gc.collect(heap, proc.getVm());
+
+    try testing.expect(gc.isLive(strs.get().cast(RRange).begin));
+    try testing.expectEqualStrings("a", strs.get().cast(RRange).begin.cast(RString).slice());
+    try testing.expectEqual(Value.fromInt(1), open.get().cast(RRange).begin);
+    try testing.expectEqual(Value.qnil, open.get().cast(RRange).end);
 }
 
 test "collecting reclaims every object no root points at" {

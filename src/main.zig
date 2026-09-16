@@ -281,7 +281,7 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
         io: std.Io,
         label: []const u8,
 
-        fn rescue(rt: *Runtime, this: Value, err: Value) Error!Value {
+        fn rescue(rt: *Runtime, err: Value, this: Value) Error!Value {
             const self: *@This() = @ptrFromInt(this.raw());
             var ebuf: [512]u8 = undefined;
             var efw = std.Io.File.stderr().writerStreaming(self.io, &ebuf);
@@ -365,6 +365,7 @@ test {
     _ = @import("string.zig");
     _ = @import("class.zig");
     _ = @import("array.zig");
+    _ = @import("range.zig");
     _ = @import("method.zig");
     _ = @import("iseq.zig");
     _ = @import("line_program.zig");

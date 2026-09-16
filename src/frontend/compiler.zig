@@ -1830,12 +1830,9 @@ pub const Compiler = struct {
     }
 
     fn compileRangeNode(cc: *Compiler, scope: *Scope, node: *const c.pm_range_node_t) !*Insn {
-        // Bounded ranges only for now — both endpoints present. Beginless
-        // (`..x`) and endless (`x..`) ranges (a nil bound) come later.
-        const left = node.*.left orelse return error.NotImplementedError;
-        const right = node.*.right orelse return error.NotImplementedError;
-        const begin = try cc.compileNode(scope, left);
-        const end = try cc.compileNode(scope, right);
+        // An absent bound is nil, which is what `(1..).end` answers.
+        const begin = if (node.*.left) |l| try cc.compileNode(scope, l) else try scope.pushLoadNil();
+        const end = if (node.*.right) |r| try cc.compileNode(scope, r) else try scope.pushLoadNil();
         const exclude = (node.*.base.flags & c.PM_RANGE_FLAGS_EXCLUDE_END) != 0;
         return try scope.pushNewRange(begin, end, exclude);
     }

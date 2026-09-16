@@ -530,8 +530,9 @@ pub fn forEachReference(
             visit(ctx, &v.cast(RArray).buf);
         },
         .range => {
-            visit(ctx, &v.cast(RRange).begin);
-            visit(ctx, &v.cast(RRange).end);
+            const r = v.cast(RRange);
+            if (r.begin.isHeapObject()) visit(ctx, &r.begin);
+            if (r.end.isHeapObject()) visit(ctx, &r.end);
         },
         .array_buffer => {
             for (v.cast(ArrayBuffer).slice()) |*slot| {

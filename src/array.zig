@@ -7,6 +7,7 @@ const Heap = @import("heap.zig").Heap;
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const Error = runtime.Error;
+const RRange = @import("range.zig").RRange;
 
 pub const RArray = struct {
     header: ObjectHeader,
@@ -28,9 +29,48 @@ pub const RArray = struct {
     }
 
     /// `Array#[]`
-    fn arrayGet(_: *Runtime, recv: Value, index: Value) Error!Value {
+    fn arrayGet(rt: *Runtime, recv: Value, index: Value) Error!Value {
+        if (index.isLayout(.range)) return sliceRange(rt, recv, index.cast(RRange));
         if (!index.isFixnum()) return error.NotImplemented;
         return recv.cast(Self).get(index.toInt());
+    }
+
+    /// `a[b..e]`: a new Array of the elements the range covers, or nil when it starts
+    /// past the end. A nil bound is open — `a[1..]` runs to the end, `a[..2]` from 0.
+    fn sliceRange(rt: *Runtime, recv: Value, range: *RRange) Error!Value {
+        const n: i64 = @intCast(recv.cast(Self).len());
+
+        var first: i64 = if (range.begin.isNil()) 0 else try indexArg(rt, range.begin);
+        if (first < 0) first += n;
+        // One past the end is the empty slice; further out is nil, not an error.
+        if (first < 0 or first > n) return Value.qnil;
+
+        var last: i64 = n;
+        if (!range.end.isNil()) {
+            last = try indexArg(rt, range.end);
+            if (last < 0) last += n;
+            if (!range.exclude_end) last += 1;
+            last = @min(last, n);
+        }
+        const count: usize = if (last > first) @intCast(last - first) else 0;
+
+        const scope = rt.newScope();
+        defer scope.release();
+        const src = scope.hold(Self, recv);
+        // Presized, so the copy below cannot allocate and move `src`.
+        const out = scope.hold(Self, try RArray.init(rt, count, rt.cArray));
+        var i: usize = 0;
+        while (i < count) : (i += 1) {
+            out.ptr().pushPresized(rt.heap, src.ptr().buffer().get(@as(usize, @intCast(first)) + i));
+        }
+        return out.get();
+    }
+
+    fn indexArg(rt: *Runtime, v: Value) Error!i64 {
+        if (!v.isFixnum()) {
+            return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(v)});
+        }
+        return v.toInt();
     }
 
     /// `Array#<<`
@@ -389,6 +429,52 @@ test "Array#delete raises on a frozen array only when it would remove something"
 
     const ex = try vm.expectRaises(mem, vm.eFrozenError(), "x = [1].freeze; x.delete(1)");
     try testing.expectEqualStrings("can't modify frozen Array", ex.getMessage().?.slice());
+}
+
+test "Array#[] with a range answers the slice it covers" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // An omitted bound is open: `[1..]` runs to the end, `[..n]` starts at the front.
+    for ([_]struct { src: []const u8, want: i64 }{
+        .{ .src = "[1, 2, 3, 4][1..].length", .want = 3 },
+        .{ .src = "[1, 2, 3, 4][1..][0]", .want = 2 },
+        .{ .src = "[1, 2, 3, 4][..1].length", .want = 2 },
+        .{ .src = "[1, 2, 3, 4][..1][0]", .want = 1 },
+        // A negative bound counts back from the end, as an integer index does.
+        .{ .src = "[1, 2, 3, 4][-2..].length", .want = 2 },
+        .{ .src = "[1, 2, 3, 4][1..-2].length", .want = 2 },
+        // The end clamps to the length; an exclusive end drops the last one.
+        .{ .src = "[1, 2, 3, 4][1..10].length", .want = 3 },
+        .{ .src = "[1, 2, 3, 4][1...3].length", .want = 2 },
+        // Starting at the length is the empty slice, and so is a backwards range.
+        .{ .src = "[1, 2, 3, 4][4..].length", .want = 0 },
+        .{ .src = "[1, 2, 3, 4][2..1].length", .want = 0 },
+        .{ .src = "[][0..].length", .want = 0 },
+    }) |c| {
+        try testing.expectEqual(Value.fromInt(c.want), try vm.evalString(mem, c.src));
+    }
+
+    // Starting past the length is nil rather than an empty slice or an error.
+    for ([_][]const u8{
+        "[1, 2, 3, 4][5..].nil?",
+        "[1, 2, 3, 4][-5..].nil?",
+        "[][1..].nil?",
+    }) |src| {
+        try testing.expectEqual(Value.qtrue, try vm.evalString(mem, src));
+    }
+
+    // The slice is a new Array, so writing to it leaves the original alone.
+    try testing.expectEqual(Value.fromInt(1), try vm.evalString(mem,
+        \\a = [1, 2, 3]
+        \\b = a[0..]
+        \\b[0] = 9
+        \\a[0]
+    ));
+
+    const ex = try vm.expectRaises(mem, vm.eTypeError(), "[1, 2, 3]['x'..]");
+    try testing.expectEqualStrings("no implicit conversion of String into Integer", ex.getMessageSlice().?);
 }
 
 test "Array#include? searches by ==" {

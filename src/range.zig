@@ -56,3 +56,26 @@ pub const RRange = struct {
         try rt.defineMethod(rt.cRange, "exclude_end?", rangeExcludeEnd);
     }
 };
+
+test "an omitted range bound is nil" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // `(1..)` and `(..5)` have no node on the open side, and nil is what CRuby
+    // reports there. The `...` form keeps its exclusive flag either way.
+    for ([_]struct { src: []const u8, want: Value }{
+        .{ .src = "(1..).begin", .want = Value.fromInt(1) },
+        .{ .src = "(1..).end", .want = Value.qnil },
+        .{ .src = "(1..).exclude_end?", .want = Value.qfalse },
+        .{ .src = "(..5).begin", .want = Value.qnil },
+        .{ .src = "(..5).end", .want = Value.fromInt(5) },
+        .{ .src = "(1...).exclude_end?", .want = Value.qtrue },
+        .{ .src = "(1...5).end", .want = Value.fromInt(5) },
+    }) |c| {
+        try testing.expectEqual(c.want, try vm.evalString(mem, c.src));
+    }
+}
+
+const testing = std.testing;
+const Process = @import("process.zig").Process;
