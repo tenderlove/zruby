@@ -17,7 +17,7 @@ pub const RString = struct {
     len: usize,
 
     fn stringAlloc(rt: *Runtime, class: Value) Error!Value {
-        return RString.init(rt.heap, "", class);
+        return RString.init(rt, "", class);
     }
 
     fn strHash(_: *Runtime, recv: Value) Error!Value {
@@ -65,7 +65,7 @@ pub const RString = struct {
         // Both operands' ranges, read before the allocation below can move them.
         const cr = encoding.coderange.mix(recv.coderange(), other.coderange());
 
-        const scope = rt.heap.scope();
+        const scope = rt.newScope();
         defer scope.release();
         // Held across the allocation below: `initSizedBuffer` can trigger a
         // compacting collection that relocates the operands, which would dangle
@@ -74,7 +74,7 @@ pub const RString = struct {
         const rhs = scope.hold(RString, other);
 
         const total = lhs.ptr().len + rhs.ptr().len;
-        const str = try RString.initSizedBuffer(rt.heap, total, rt.cString);
+        const str = try RString.initSizedBuffer(rt, total, rt.cString);
 
         // Derive the slices only now, from the (possibly-moved) handles. Nothing
         // allocates after this, so `str` itself needs no handle.
@@ -193,7 +193,7 @@ pub const RString = struct {
         var i: usize = 0;
         while (i + pin.len <= hay.len) {
             if (std.mem.eql(u8, hay[i..][0..pin.len], pin)) {
-                return RString.initFrom(rt.heap, needle, rt.cString);
+                return RString.initFrom(rt, needle, rt.cString);
             }
             i += w.charLen(hay[i..]);
         }
@@ -202,11 +202,11 @@ pub const RString = struct {
 
     /// `String#bytes`
     pub fn strBytes(rt: *Runtime, recv: Value) Error!Value {
-        const scope = rt.heap.scope();
+        const scope = rt.newScope();
         defer scope.release();
         const src = scope.hold(RString, recv);
 
-        const arr = try RArray.init(rt.heap, src.ptr().len, rt.cArray);
+        const arr = try RArray.init(rt, src.ptr().len, rt.cArray);
         // Nothing below allocates, so neither `arr` nor the slice can move.
         for (src.ptr().slice()) |b| arr.cast(RArray).pushPresized(rt.heap, Value.fromInt(b));
         return arr;
@@ -214,13 +214,13 @@ pub const RString = struct {
 
     /// `String#chars`
     pub fn strChars(rt: *Runtime, recv: Value) Error!Value {
-        const scope = rt.heap.scope();
+        const scope = rt.newScope();
         defer scope.release();
         const src = scope.hold(RString, recv);
 
         const w = encoding.chars.Walker.init(recv.encodingIndex(), recv.coderange());
         const n = w.count(src.ptr().slice());
-        const arr = scope.holdRef(try RArray.init(rt.heap, n, rt.cArray));
+        const arr = scope.holdRef(try RArray.init(rt, n, rt.cArray));
 
         var off: usize = 0;
         for (0..n) |_| {
@@ -249,13 +249,13 @@ pub const RString = struct {
     /// A new String over `src`'s bytes `[off, off + len)`, which must be
     /// character boundaries.
     pub fn substr(rt: *Runtime, src: Value, off: usize, len: usize) Error!Value {
-        const scope = rt.heap.scope();
+        const scope = rt.newScope();
         defer scope.release();
         const from = scope.hold(RString, src);
 
         const idx = src.encodingIndex();
         const cr = src.cachedCoderange();
-        const out = try RString.initSizedBuffer(rt.heap, len, rt.cString);
+        const out = try RString.initSizedBuffer(rt, len, rt.cString);
 
         // Derived only now, from the handle: the allocation above can move `src`.
         const bytes = from.ptr().slice()[off..][0..len];
@@ -286,7 +286,7 @@ pub const RString = struct {
         // this still wants *some* representation.
         const text = std.fmt.bufPrint(&buf, "#<{s}:0x{x:0>16}>", .{ name, v.raw() }) catch
             std.fmt.bufPrint(&buf, "#<{s}>", .{name[0..@min(name.len, 200)]}) catch unreachable;
-        return RString.init(rt.heap, text, rt.cString);
+        return RString.init(rt, text, rt.cString);
     }
 
     pub fn initialize(rt: *Runtime) !void {
@@ -339,7 +339,7 @@ pub const RString = struct {
     }
 
     fn strDup(rt: *Runtime, recv: Value) Error!Value {
-        return try RString.initFrom(rt.heap, recv, rt.realClassOf(recv));
+        return try RString.initFrom(rt, recv, rt.realClassOf(recv));
     }
 
     fn strSplit(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
@@ -395,7 +395,7 @@ pub const RString = struct {
             error.UnknownEncoding => return rt.raisef(rt.eArgumentError, "unknown encoding", .{}),
             else => |e| return e,
         };
-        if (!changed) return initFrom(rt.heap, recv, rt.cString);
+        if (!changed) return initFrom(rt, recv, rt.cString);
         return rt.newStringIn(out.items, idx);
     }
 
@@ -403,30 +403,30 @@ pub const RString = struct {
         return @import("sprintf.zig").format(rt, recv.cast(RString).slice(), &.{arg});
     }
 
-    pub fn init(mem: *Heap, bytes: []const u8, class: Value) !Value {
-        return initWith(mem, bytes, class, false, .utf_8);
+    pub fn init(rt: *Runtime, bytes: []const u8, class: Value) !Value {
+        return initWith(rt, bytes, class, false, .utf_8);
     }
 
-    pub fn initFrozen(mem: *Heap, bytes: []const u8, class: Value) !Value {
-        return initWith(mem, bytes, class, true, .utf_8);
+    pub fn initFrozen(rt: *Runtime, bytes: []const u8, class: Value) !Value {
+        return initWith(rt, bytes, class, true, .utf_8);
     }
 
-    pub fn initIn(mem: *Heap, bytes: []const u8, class: Value, enc: encoding.Index) !Value {
-        return initWith(mem, bytes, class, false, enc);
+    pub fn initIn(rt: *Runtime, bytes: []const u8, class: Value, enc: encoding.Index) !Value {
+        return initWith(rt, bytes, class, false, enc);
     }
 
     /// A frozen literal in the encoding its source file was written in.
-    pub fn initFrozenIn(mem: *Heap, bytes: []const u8, class: Value, enc: encoding.Index) !Value {
-        return initWith(mem, bytes, class, true, enc);
+    pub fn initFrozenIn(rt: *Runtime, bytes: []const u8, class: Value, enc: encoding.Index) !Value {
+        return initWith(rt, bytes, class, true, enc);
     }
 
-    fn initWith(mem: *Heap, bytes: []const u8, class: Value, frozen: bool, enc: encoding.Index) !Value {
-        const scope = mem.scope();
+    fn initWith(rt: *Runtime, bytes: []const u8, class: Value, frozen: bool, enc: encoding.Index) !Value {
+        const scope = rt.newScope();
         defer scope.release();
         const cls = scope.holdRef(class);
 
         // One cell holds the whole string: header + inline chars.
-        const words = try mem.allocCell(RString.cellSize(bytes.len));
+        const words = try rt.heap.allocCell(RString.cellSize(bytes.len));
         const obj: *RString = @ptrCast(words.ptr);
         obj.* = .{
             .header = .{ .bits = .{ .layout = .string, .payload = .{ .string = .{ .encoding = @backingInt(enc) } } }, .class = cls.get() },
@@ -439,13 +439,13 @@ pub const RString = struct {
         return Value.fromHeapPtr(obj);
     }
 
-    pub fn initSizedBuffer(mem: *Heap, size: usize, class: Value) !Value {
-        const scope = mem.scope();
+    pub fn initSizedBuffer(rt: *Runtime, size: usize, class: Value) !Value {
+        const scope = rt.newScope();
         defer scope.release();
         const cls = scope.holdRef(class);
 
         // One cell holds the whole string: header + inline chars.
-        const words = try mem.allocCell(RString.cellSize(size));
+        const words = try rt.heap.allocCell(RString.cellSize(size));
         const obj: *RString = @ptrCast(words.ptr);
         obj.* = .{
             .header = .{ .bits = .{ .layout = .string, .payload = .{ .string = .{ .encoding = @backingInt(encoding.Index.utf_8) } } }, .class = cls.get() },
@@ -461,17 +461,17 @@ pub const RString = struct {
     /// serviced inside `allocCell` can move it. `src` is therefore held and
     /// re-derived after the allocation, and the length is read out first as a
     /// `usize` copy that no relocation can invalidate.
-    pub fn initFrom(mem: *Heap, src: Value, class: Value) !Value {
-        return copyOf(mem, src, class, false);
+    pub fn initFrom(rt: *Runtime, src: Value, class: Value) !Value {
+        return copyOf(rt, src, class, false);
     }
 
     /// `initFrom`, frozen — what a `Regexp` keeps as its source.
-    pub fn initFrozenFrom(mem: *Heap, src: Value, class: Value) !Value {
-        return copyOf(mem, src, class, true);
+    pub fn initFrozenFrom(rt: *Runtime, src: Value, class: Value) !Value {
+        return copyOf(rt, src, class, true);
     }
 
-    fn copyOf(mem: *Heap, src: Value, class: Value, frozen: bool) !Value {
-        const scope = mem.scope();
+    fn copyOf(rt: *Runtime, src: Value, class: Value, frozen: bool) !Value {
+        const scope = rt.newScope();
         defer scope.release();
         const from = scope.hold(RString, src);
         const cls = scope.holdRef(class);
@@ -479,7 +479,7 @@ pub const RString = struct {
         const len = from.ptr().len;
         const enc = src.encodingIndex();
         const cr = src.cachedCoderange();
-        const words = try mem.allocCell(RString.cellSize(len));
+        const words = try rt.heap.allocCell(RString.cellSize(len));
         const obj: *RString = @ptrCast(words.ptr);
         obj.* = .{
             .header = .{ .bits = .{ .layout = .string, .payload = .{ .string = .{ .encoding = @backingInt(enc) } } }, .class = cls.get() },

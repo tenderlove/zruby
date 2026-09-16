@@ -50,35 +50,35 @@ pub const RClass = struct {
     /// constants, and the table grows (spills to a bigger cell) once that lands.
     const initial_const_cap: usize = 4;
 
-    pub fn init(mem: *Heap, classpath: Value, super: Value, class: Value) !Value {
-        return initWithLayout(mem, .class, classpath, super, class, Value.absent);
+    pub fn init(rt: *Runtime, classpath: Value, super: Value, class: Value) !Value {
+        return initWithLayout(rt, .class, classpath, super, class, Value.absent);
     }
 
-    pub fn initModule(mem: *Heap, classpath: Value, class: Value) !Value {
-        return initWithLayout(mem, .module, classpath, Value.qnil, class, Value.absent);
+    pub fn initModule(rt: *Runtime, classpath: Value, class: Value) !Value {
+        return initWithLayout(rt, .module, classpath, Value.qnil, class, Value.absent);
     }
 
-    pub fn initIClass(mem: *Heap, module: Value, super: Value) !Value {
-        return initWithLayout(mem, .iclass, Value.absent, super, module, Value.absent);
+    pub fn initIClass(rt: *Runtime, module: Value, super: Value) !Value {
+        return initWithLayout(rt, .iclass, Value.absent, super, module, Value.absent);
     }
 
     /// A singleton class (metaclass) of `attached`: anonymous, layout `.class`,
     /// with `super` the (already-resolved) metaclass of `attached`'s super.
-    pub fn initSingleton(mem: *Heap, super: Value, class: Value, attached: Value) !Value {
-        return initWithLayout(mem, .class, Value.qnil, super, class, attached);
+    pub fn initSingleton(rt: *Runtime, super: Value, class: Value, attached: Value) !Value {
+        return initWithLayout(rt, .class, Value.qnil, super, class, attached);
     }
 
-    fn initWithLayout(mem: *Heap, layout: Layout, classpath: Value, super: Value, class: Value, attached: Value) !Value {
-        const scope = mem.scope();
+    fn initWithLayout(rt: *Runtime, layout: Layout, classpath: Value, super: Value, class: Value, attached: Value) !Value {
+        const scope = rt.newScope();
         defer scope.release();
         const path = scope.holdRef(classpath);
         const sup = scope.holdRef(super);
         const meta = scope.holdRef(class);
         const att = scope.holdRef(attached);
 
-        const flds = scope.holdRef(try RFields.init(mem, initial_fields_cap));
+        const flds = scope.holdRef(try RFields.init(rt, initial_fields_cap));
 
-        const words = try mem.allocCell(@sizeOf(RClass));
+        const words = try rt.heap.allocCell(@sizeOf(RClass));
         const cls: *RClass = @ptrCast(words.ptr);
         cls.* = .{
             // Born `.spilled`: the fields cell is the storage, so there is no
@@ -121,29 +121,29 @@ pub const RClass = struct {
         return self.constants.cast(ConstTable).includes(name);
     }
 
-    pub fn constSet(self: *RClass, heap: *Heap, name: SymbolId, value: Value) !void {
+    pub fn constSet(self: *RClass, rt: *Runtime, name: SymbolId, value: Value) !void {
         // Hold self.  We're going to allocate stuff, and that could cause self to
         // move.  Every read below goes through the handle, so each one re-derives
         // against wherever the class ended up.
-        const scope = heap.scope();
+        const scope = rt.newScope();
         defer scope.release();
         const cls = scope.hold(RClass, Value.fromHeapPtr(self));
         const val = scope.holdRef(value);
 
         if (!cls.ptr().constants.isHeapObject()) {
-            const table = try ConstTable.init(heap, initial_const_cap);
+            const table = try ConstTable.init(rt, initial_const_cap);
             // `cls.ptr()` re-derives after the allocation; repoint through the barrier.
-            heap.writeRef(cls.get(), &cls.ptr().constants, table);
+            rt.heap.writeRef(cls.get(), &cls.ptr().constants, table);
         }
 
-        cls.ptr().constants.cast(ConstTable).put(heap, name, val.get()) catch |err| switch (err) {
+        cls.ptr().constants.cast(ConstTable).put(rt.heap, name, val.get()) catch |err| switch (err) {
             error.FullTable => {
-                const grown = try cls.ptr().constants.cast(ConstTable).grow(heap);
+                const grown = try cls.ptr().constants.cast(ConstTable).grow(rt);
                 // Re-derived after the allocation, then repointed (old class -> young
                 // table) through the barrier.
-                heap.writeRef(cls.get(), &cls.ptr().constants, grown);
+                rt.heap.writeRef(cls.get(), &cls.ptr().constants, grown);
                 // Room now; the same insert cannot report `FullTable` again.
-                cls.ptr().constants.cast(ConstTable).put(heap, name, val.get()) catch unreachable;
+                cls.ptr().constants.cast(ConstTable).put(rt.heap, name, val.get()) catch unreachable;
             },
         };
     }
@@ -168,7 +168,7 @@ pub const RClass = struct {
         // Each `includeModule` allocates, so the receiver is held: the by-value copy
         // would be stale by the second argument. `args` needs no handle — it is the
         // caller's to root, and the VM's register file is walked as slots.
-        const scope = rt.heap.scope();
+        const scope = rt.newScope();
         defer scope.release();
         const cls = scope.holdRef(recv);
 
@@ -200,7 +200,7 @@ pub const RClass = struct {
     /// `Module#ancestors`: the receiver, then everything method lookup walks above
     /// it, with each iclass reported as the module it stands for.
     fn modAncestors(rt: *Runtime, recv: Value) Error!Value {
-        const scope = rt.heap.scope();
+        const scope = rt.newScope();
         defer scope.release();
         const cls = scope.holdRef(recv);
 
@@ -211,7 +211,7 @@ pub const RClass = struct {
         // Sized to the walk so the fill is allocation-free: iclasses and singletons on
         // the chain are named by nothing else, and a growing push would move them
         // out from under the cursor.
-        const out = scope.hold(RArray, try RArray.init(rt.heap, n, rt.cArray));
+        const out = scope.hold(RArray, try RArray.init(rt, n, rt.cArray));
         c = cls.get();
         while (c.isHeapObject()) : (c = c.cast(RClass).super) {
             out.ptr().pushPresized(rt.heap, c.resolveIClass());
@@ -230,7 +230,7 @@ pub const RClass = struct {
         // `recv` is held: `nameArgToId` interns string arguments, and that allocation
         // could move the class out from under the by-value copy. The `args` values live
         // in the caller's register file, which the collector walks, so they need no hold.
-        const scope = rt.heap.scope();
+        const scope = rt.newScope();
         defer scope.release();
         const cls = scope.holdRef(recv);
 
@@ -241,8 +241,8 @@ pub const RClass = struct {
 
         if (args.len == 1) return args[0];
 
-        const arr = scope.holdRef(try RArray.init(rt.heap, args.len, rt.cArray));
-        for (args) |a| try arr.get().cast(RArray).push(rt.heap, a);
+        const arr = scope.holdRef(try RArray.init(rt, args.len, rt.cArray));
+        for (args) |a| try arr.get().cast(RArray).push(rt, a);
         return arr.get();
     }
 
@@ -277,8 +277,8 @@ const ConstTable = struct {
     cap: usize,
     // `cap` inline `RClass.Constant` entries follow the header, addressed by offset.
 
-    pub fn init(mem: *Heap, cap: usize) !Value {
-        const words = try mem.allocCell(ConstTable.cellSize(cap));
+    pub fn init(rt: *Runtime, cap: usize) !Value {
+        const words = try rt.heap.allocCell(ConstTable.cellSize(cap));
         const tbl: *ConstTable = @ptrCast(words.ptr);
         tbl.* = .{
             .header = .{ .bits = .{ .layout = .const_table } },
@@ -350,12 +350,12 @@ const ConstTable = struct {
         self.len += 1;
     }
 
-    fn grow(self: *ConstTable, heap: *Heap) !Value {
-        const scope = heap.scope();
+    fn grow(self: *ConstTable, rt: *Runtime) !Value {
+        const scope = rt.newScope();
         defer scope.release();
         const held = scope.hold(ConstTable, Value.fromHeapPtr(self));
 
-        const new_val = try ConstTable.init(heap, held.ptr().cap * 2);
+        const new_val = try ConstTable.init(rt, held.ptr().cap * 2);
         // Re-derived once after the allocation; nothing allocates from here on, so a
         // raw pointer is stable for the rest of the function.
         const old = held.ptr();

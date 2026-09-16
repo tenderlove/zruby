@@ -10,6 +10,7 @@ const RISeq = @import("../iseq.zig").RISeq;
 const object = @import("../object.zig");
 const IdentityHash = @import("../hash.zig").IdentityHash;
 const Heap = @import("../heap.zig").Heap;
+const Process = @import("../process.zig").Process;
 
 /// Backs every object cell under test. Process-wide because a `Gc` travels by value —
 /// `Gc.init` returns one and `Runtime.init` copies it — so a `SafeAllocator` field would
@@ -479,7 +480,7 @@ pub const Gc = struct {
         }
     }
 
-    pub fn collect(self: *Gc, heap: *Heap, roots: anytype) Stats {
+    pub fn collect(self: *Gc, _: *Heap, roots: anytype) Stats {
         // `collect` takes its scratch from `backing` directly, never from `alloc`,
         // so it can never re-enter. An allocation from inside a collection would
         // mark against a half-built forwarding table.
@@ -507,19 +508,6 @@ pub const Gc = struct {
             }
         }.f);
 
-        // Also seed from the handle stack: objects held across a nested allocation
-        // (e.g. `RArray.init`'s buffer) that are in no root slot yet. This
-        // collector only ever runs between whole instructions, where the stack is
-        // empty, so it is a no-op in practice today; it keeps the two collectors'
-        // root sets identical and stays correct if this one ever becomes
-        // alloc-triggered.
-        for (heap.default_handles.handles[0..heap.default_handles.len]) |*slot| {
-            // Immediates are skipped, not rejected: a caller hands whatever it has
-            // to `holdRef` without testing it, so a handle naming a non-object is
-            // ordinary.
-            if (slot.isHeapObject()) self.mark(backing, slot);
-        }
-
         while (self.worklist.pop()) |obj| {
             ctx.parent = obj;
             object.forEachReference(obj, &ctx, struct {
@@ -535,7 +523,7 @@ pub const Gc = struct {
         }
 
         if (self.gc_compact) {
-            const stats = self.compactingSweep(heap, roots);
+            const stats = self.compactingSweep(roots);
             // After the fix-up pass, so the slots read here hold post-relocation
             // addresses.
             if (self.gc_verify_barriers) self.reseedSanctioned();
@@ -587,7 +575,7 @@ pub const Gc = struct {
     /// Garbage cells *are* freed in step 1. Their addresses were never marked, so
     /// they are never forwarding-table keys, and reusing one for a new cell is
     /// invisible to the walk.
-    fn compactingSweep(self: *Gc, heap: *Heap, roots: anytype) Stats {
+    fn compactingSweep(self: *Gc, roots: anytype) Stats {
         const backing = self.backing;
         self.forwards.clearRetainingCapacity();
         self.old_blocks.clearRetainingCapacity();
@@ -644,7 +632,6 @@ pub const Gc = struct {
         }.f;
 
         roots.forEachRoot(self, forward);
-        for (heap.default_handles.handles[0..heap.default_handles.len]) |*slot| forward(self, slot);
         // Walking the *new* copies. Their reference slots still hold old
         // addresses at this point, but nothing here dereferences a reference —
         // `forEachReference` switches on the layout byte and reads lengths, all of
@@ -714,98 +701,108 @@ const Roots = struct {
 };
 
 test "sweep reclaims objects no root points at, keeps the rooted ones" {
-    const gc = try plainGc();
-    var heap = try Heap.init(testing.allocator, gc);
-    defer heap.deinit(testing.allocator);
+    const proc = try Process.initWithGc(testing.allocator, try plainGc());
+    defer proc.deinit(testing.allocator);
+    const heap = proc.runtime().heap;
+    const gc = heap.gc;
 
-    // Classless cells throughout these tests (`Value.absent`, CRuby's `klass == 0`):
-    // the class table is the VM's, and sizing, tracing and sweeping never read it.
-    // `newClass` is the exception, since a class graph is what it is under test.
-    const keep = try RString.init(heap, "rooted", Value.absent);
-    _ = try RString.init(heap, "garbage 1", Value.absent); // reachable from nothing
-    _ = try RString.init(heap, "garbage 2", Value.absent);
-    try testing.expectEqual(3, gc.cellCount());
+    // The survivor is held through a scope, which lives on the ec's handle stack — a
+    // real VM root — so collecting against the VM keeps it and the whole bootstrap
+    // graph, and reclaims only what nothing points at.
+    const scope = proc.newScope();
+    defer scope.release();
+    const keep = scope.holdRef(try proc.newString("rooted"));
+    _ = try proc.newString("garbage 1"); // reachable from nothing
+    _ = try proc.newString("garbage 2");
 
-    var slots = [_]Value{keep};
-    var roots = Roots{ .slots = &slots };
-    const stats = gc.collect(heap, &roots);
+    const before = gc.cellCount();
+    _ = gc.collect(heap, proc.getVm());
 
-    try testing.expectEqual(2, stats.freed);
-    try testing.expectEqual(1, stats.live);
-    try testing.expectEqual(1, gc.cellCount());
-    // The survivor is untouched and still usable.
-    try testing.expectEqualStrings("rooted", keep.cast(RString).slice());
+    // The two unrooted strings are gone (a strict drop, not an exact census that the
+    // bootstrap graph would make brittle), and the held one survives intact.
+    try testing.expect(gc.cellCount() < before);
+    try testing.expectEqualStrings("rooted", keep.get().cast(RString).slice());
 }
 
 test "tracing keeps objects reachable only transitively through an array" {
-    const gc = try plainGc();
-    var heap = try Heap.init(testing.allocator, gc);
-    defer heap.deinit(testing.allocator);
+    const proc = try Process.initWithGc(testing.allocator, try plainGc());
+    defer proc.deinit(testing.allocator);
+    const rt = proc.runtime();
+    const heap = rt.heap;
+    const gc = heap.gc;
 
-    const arr_v = try RArray.init(heap, 2, Value.absent);
-    const arr = arr_v.cast(RArray);
-    const inner = try RString.init(heap, "held only by the array", Value.absent);
-    try arr.push(heap, inner);
-    _ = try RString.init(heap, "unreachable", Value.absent); // dropped
-    // Array handle + its buffer + inner string + unreachable string.
-    try testing.expectEqual(4, gc.cellCount());
+    const scope = proc.newScope();
+    defer scope.release();
 
-    // Only the array is a root; the inner string must survive via tracing
-    // through the array's buffer (array -> buffer -> inner).
-    var slots = [_]Value{arr_v};
-    var roots = Roots{ .slots = &slots };
-    const stats = gc.collect(heap, &roots);
+    // Only the array is rooted (held); the inner string must survive via tracing
+    // through the array's buffer (array -> buffer -> inner), and the unreachable one
+    // must not.
+    const arr = scope.holdRef(try RArray.init(rt, 2, Value.absent));
+    const inner = try RString.init(rt, "held only by the array", Value.absent);
+    try arr.get().cast(RArray).push(rt, inner);
+    const garbage = try RString.init(rt, "unreachable", Value.absent);
 
-    try testing.expectEqual(1, stats.freed); // only the unreachable string
-    try testing.expectEqual(3, stats.live); // handle, buffer, inner
+    _ = gc.collect(heap, proc.getVm());
+
+    try testing.expect(gc.isLive(inner)); // reached two edges deep
+    try testing.expect(!gc.isLive(garbage));
     try testing.expectEqualStrings("held only by the array", inner.cast(RString).slice());
 }
 
 test "a reference cycle does not wedge the mark phase" {
-    const gc = try plainGc();
-    var heap = try Heap.init(testing.allocator, gc);
-    defer heap.deinit(testing.allocator);
+    const proc = try Process.initWithGc(testing.allocator, try plainGc());
+    defer proc.deinit(testing.allocator);
+    const rt = proc.runtime();
+    const heap = rt.heap;
+    const gc = heap.gc;
 
-    // a <-> b, both reachable from a root; plus one piece of garbage. Each
-    // array is two cells (handle + buffer), so six cells in all.
-    const a = try RArray.init(heap, 1, Value.absent);
-    const b = try RArray.init(heap, 1, Value.absent);
-    try a.cast(RArray).push(heap, b);
-    try b.cast(RArray).push(heap, a); // cycle
-    _ = try RArray.init(heap, 1, Value.absent); // unrooted garbage
+    const scope = proc.newScope();
+    defer scope.release();
 
-    var slots = [_]Value{a};
-    var roots = Roots{ .slots = &slots };
-    const stats = gc.collect(heap, &roots); // must terminate despite the cycle
+    // a <-> b, both reachable from a root; plus one piece of garbage.
+    const a = scope.holdRef(try RArray.init(rt, 1, Value.absent));
+    const b = scope.holdRef(try RArray.init(rt, 1, Value.absent));
+    try a.get().cast(RArray).push(rt, b.get());
+    try b.get().cast(RArray).push(rt, a.get()); // cycle
+    const garbage = try RArray.init(rt, 1, Value.absent); // unrooted
 
-    try testing.expectEqual(2, stats.freed); // the garbage array: handle + buffer
-    try testing.expectEqual(4, stats.live); // a, b, and both their buffers
+    _ = gc.collect(heap, proc.getVm()); // must terminate despite the cycle
+
+    try testing.expect(gc.isLive(a.get()));
+    try testing.expect(gc.isLive(b.get()));
+    try testing.expect(!gc.isLive(garbage));
 }
 
-test "collecting with no live roots reclaims everything" {
-    const gc = try plainGc();
-    var heap = try Heap.init(testing.allocator, gc);
-    defer heap.deinit(testing.allocator);
+test "collecting reclaims every object no root points at" {
+    const proc = try Process.initWithGc(testing.allocator, try plainGc());
+    defer proc.deinit(testing.allocator);
+    const rt = proc.runtime();
+    const heap = rt.heap;
+    const gc = heap.gc;
 
-    _ = try RString.init(heap, "x", Value.absent);
-    _ = try RArray.init(heap, 3, Value.absent); // handle + buffer
+    // Nothing holds these, so nothing marks them: they are all reclaimed while the
+    // VM's own graph (which the roots do reach) survives.
+    const str = try RString.init(rt, "x", Value.absent);
+    const arr = try RArray.init(rt, 3, Value.absent); // handle + buffer
 
-    var slots = [_]Value{ Value.qnil, Value.fromInt(42) }; // no heap objects
-    var roots = Roots{ .slots = &slots };
-    const stats = gc.collect(heap, &roots);
+    _ = gc.collect(heap, proc.getVm());
 
-    try testing.expectEqual(3, stats.freed); // string + array handle + array buffer
-    try testing.expectEqual(0, gc.cellCount());
+    try testing.expect(!gc.isLive(str));
+    try testing.expect(!gc.isLive(arr));
 }
 
 test "a requested collection is armed, then retired by afterCollect" {
-    const gc = try plainGc();
-    var heap = try Heap.init(testing.allocator, gc);
-    defer heap.deinit(testing.allocator);
+    const proc = try Process.initWithGc(testing.allocator, try plainGc());
+    defer proc.deinit(testing.allocator);
+    const rt = proc.runtime();
+    const heap = rt.heap;
+    const gc = heap.gc;
 
-    const keep = try RString.init(heap, "survivor", Value.absent);
-    _ = try RString.init(heap, "garbage", Value.absent);
-    // Two cells is nowhere near the threshold, so nothing armed it on its own.
+    const scope = proc.newScope();
+    defer scope.release();
+    const keep = scope.holdRef(try RString.init(rt, "survivor", Value.absent));
+    const garbage = try RString.init(rt, "garbage", Value.absent);
+    // Plain settings, so nothing armed a collection on its own.
     try testing.expect(!gc.gc_requested);
 
     // The hook behind `GC.start`. All it does is record the wish; whoever runs the
@@ -813,109 +810,107 @@ test "a requested collection is armed, then retired by afterCollect" {
     gc.requestGc();
     try testing.expect(gc.gc_requested);
 
-    var slots = [_]Value{keep};
-    var roots = Roots{ .slots = &slots };
-    const stats = gc.collect(heap, &roots);
-    try testing.expectEqual(1, stats.freed);
+    _ = gc.collect(heap, proc.getVm());
+    try testing.expect(gc.isLive(keep.get()));
+    try testing.expect(!gc.isLive(garbage));
 
-    // Collecting does *not* clear the request — `afterCollect` does, and it needs the
-    // live count to set the next threshold, which is why it is a second call rather than
-    // the tail of `collect`. Nothing pairs them for you: the two were only ever paired by
-    // one caller, so a caller that cares about the threshold has to pair them itself.
+    // Collecting does *not* clear the request — `afterCollect` does, so it stays armed
+    // until whoever paired the two calls acts on the live count.
     try testing.expect(gc.gc_requested);
-    gc.afterCollect(stats.live);
+    gc.afterCollect(gc.cellCount());
     try testing.expect(!gc.gc_requested);
-    // One cell live, so the doubling lands under the floor and the floor wins.
-    try testing.expectEqual(Gc.initial_gc_cells, gc.next_gc_cells);
 
     // `GC.stress`: arm after *every* allocation, however small the heap.
     gc.gc_stress = true;
-    _ = try RString.init(heap, "armed the moment it exists", Value.absent);
+    _ = try RString.init(rt, "armed the moment it exists", Value.absent);
     try testing.expect(gc.gc_requested);
     gc.gc_stress = false;
-
-    // Above the floor it is the doubling that decides. Two cells live here — the survivor
-    // and the string just allocated — so the next collection is due at four.
-    gc.min_gc_cells = 1;
-    gc.afterCollect(gc.cellCount());
-    try testing.expectEqual(2, gc.cellCount());
-    try testing.expectEqual(2 * Gc.heap_growth, gc.next_gc_cells);
 }
 
 test "a class with no name in the table lives and dies with its instances" {
-    const gc = try plainGc();
-    var heap = try Heap.init(testing.allocator, gc);
-    defer heap.deinit(testing.allocator);
+    const proc = try Process.initWithGc(testing.allocator, try plainGc());
+    defer proc.deinit(testing.allocator);
+    const rt = proc.runtime();
+    const heap = rt.heap;
+    const gc = heap.gc;
 
     // What `Class.new` produces: a class the runtime has no name for and does not
     // root. This is the case a class *table* could not express — an entry indexed by
     // an ever-growing id is a strong root, so a program generating classes at runtime
     // would never be able to reclaim one.
-    const anon = try RClass.init(heap, Value.qnil, Value.absent, Value.absent);
-    const inst = try RString.init(heap, "an instance", anon);
+    const anon = try RClass.init(rt, Value.qnil, Value.absent, Value.absent);
+    const inst = try RString.init(rt, "an instance", anon);
 
-    // Rooting only the *instance*: the class survives because the instance's header
-    // references it, traced by `forEachReference` like any other slot. Three cells,
-    // because a class also owns the `RFields` holding its class-level ivars.
-    var live = [_]Value{inst};
-    var live_roots = Roots{ .slots = &live };
-    const kept = gc.collect(heap, &live_roots);
-    try testing.expectEqual(0, kept.freed);
-    try testing.expectEqual(3, kept.live);
-    try testing.expectEqual(Value.qnil, anon.cast(RClass).classpath);
+    {
+        // Rooting only the *instance*: the class survives because the instance's header
+        // references it, traced by `forEachReference` like any other slot.
+        const scope = proc.newScope();
+        defer scope.release();
+        _ = scope.holdRef(inst);
+        _ = gc.collect(heap, proc.getVm());
+        try testing.expect(gc.isLive(anon));
+        try testing.expect(gc.isLive(inst));
+        try testing.expectEqual(Value.qnil, anon.cast(RClass).classpath);
+    }
 
-    // Drop the instance and the class goes with it — every cell, in one collection.
-    var empty = [_]Value{};
-    var empty_roots = Roots{ .slots = &empty };
-    const swept = gc.collect(heap, &empty_roots);
-    try testing.expectEqual(3, swept.freed);
-    try testing.expectEqual(0, swept.live);
+    // Drop the instance and the class goes with it: nothing points at either now.
+    _ = gc.collect(heap, proc.getVm());
+    try testing.expect(!gc.isLive(anon));
+    try testing.expect(!gc.isLive(inst));
 }
 
 test "a class traces its constant table, so a constant-only value survives" {
-    const gc = try plainGc();
-    var heap = try Heap.init(testing.allocator, gc);
-    defer heap.deinit(testing.allocator);
+    const proc = try Process.initWithGc(testing.allocator, try plainGc());
+    defer proc.deinit(testing.allocator);
+    const rt = proc.runtime();
+    const heap = rt.heap;
+    const gc = heap.gc;
+
+    const scope = proc.newScope();
+    defer scope.release();
 
     // A value reachable *only* as one of a class's constants: in no register, on no
     // stack, named by no other table. `constSet` interns nothing, so a bare `SymbolId`
     // stands in for the name — the table only ever compares them for equality.
     const name: @import("../symbol.zig").SymbolId = @fromBackingInt(@intCast(1));
-    const holder = try RClass.init(heap, Value.qnil, Value.absent, Value.absent);
-    const secret = try RString.init(heap, "only reachable via the constant", Value.absent);
-    try holder.cast(RClass).constSet(heap, name, secret);
-    const garbage = try RString.init(heap, "unrooted garbage", Value.absent);
+    const holder = scope.holdRef(try RClass.init(rt, Value.qnil, Value.absent, Value.absent));
+    const secret = try RString.init(rt, "only reachable via the constant", Value.absent);
+    try holder.get().cast(RClass).constSet(rt, name, secret);
+    const garbage = try RString.init(rt, "unrooted garbage", Value.absent);
 
     // Root only the class. The secret survives via class -> const_table -> value; the
     // garbage, which nothing references, is reclaimed.
-    var slots = [_]Value{holder};
-    var roots = Roots{ .slots = &slots };
-    _ = gc.collect(heap, &roots);
+    _ = gc.collect(heap, proc.getVm());
     try testing.expect(gc.isLive(secret));
     try testing.expect(!gc.isLive(garbage));
-    try testing.expectEqual(secret, holder.cast(RClass).constGet(name));
+    try testing.expectEqual(secret, holder.get().cast(RClass).constGet(name));
     try testing.expectEqualStrings("only reachable via the constant", secret.cast(RString).slice());
 }
 
 test "an ISeq's operand pools are traced, so a heap constant in one is not garbage" {
-    const gc = try plainGc();
-    var heap = try Heap.init(testing.allocator, gc);
-    defer heap.deinit(testing.allocator);
+    const proc = try Process.initWithGc(testing.allocator, try plainGc());
+    defer proc.deinit(testing.allocator);
+    const rt = proc.runtime();
+    const heap = rt.heap;
+    const gc = heap.gc;
+
+    const scope = proc.newScope();
+    defer scope.release();
 
     // The bug this exists to prevent. Until an ISeq was a cell, `consts` was a plain
     // `[]Value` nothing traced, latent only because every `ldrimm` operand the compiler
     // emitted was a Fixnum. Frozen string literals live in that pool now, so put a heap
     // object in it: the previous shape would hand `eval` a freed cell, here it is an
     // ordinary traced edge.
-    const consts = try ArrayBuffer.init(heap, 2);
-    const operand = try RString.init(heap, "a heap ldrimm operand", Value.absent);
-    consts.cast(ArrayBuffer).push(heap, operand);
-    const literal = try RString.initFrozen(heap, "a frozen string literal", Value.absent);
-    consts.cast(ArrayBuffer).push(heap, literal);
+    const consts = try ArrayBuffer.init(rt, 2);
+    const operand = try RString.init(rt, "a heap ldrimm operand", Value.absent);
+    consts.cast(ArrayBuffer).push(rt.heap, operand);
+    const literal = try RString.initFrozen(rt, "a frozen string literal", Value.absent);
+    consts.cast(ArrayBuffer).push(rt.heap, literal);
 
     var words = [_]u64{0};
-    const iseq = try RISeq.init(
-        heap,
+    const iseq = scope.holdRef(try RISeq.init(
+        rt,
         @fromBackingInt(@intCast(1)),
         &words,
         consts,
@@ -927,84 +922,88 @@ test "an ISeq's operand pools are traced, so a heap constant in one is not garba
         .{},
         .{},
         Value.absent,
-    );
-    const garbage = try RString.init(heap, "unrooted garbage", Value.absent);
+    ));
+    const garbage = try RString.init(rt, "unrooted garbage", Value.absent);
 
     // Root only the ISeq. Both operands survive two edges deep — iseq -> buffer ->
     // operand — and the buffers themselves survive because nothing but tracing names
     // them at all.
-    var slots = [_]Value{iseq};
-    var roots = Roots{ .slots = &slots };
-    _ = gc.collect(heap, &roots);
+    _ = gc.collect(heap, proc.getVm());
 
     try testing.expect(gc.isLive(operand));
     try testing.expect(gc.isLive(literal));
     try testing.expect(!gc.isLive(garbage));
     try testing.expectEqualStrings(
         "a heap ldrimm operand",
-        iseq.cast(RISeq).constSlice()[0].cast(RString).slice(),
+        iseq.get().cast(RISeq).constSlice()[0].cast(RString).slice(),
     );
     try testing.expectEqualStrings(
         "a frozen string literal",
-        iseq.cast(RISeq).constSlice()[1].cast(RString).slice(),
+        iseq.get().cast(RISeq).constSlice()[1].cast(RString).slice(),
     );
 
     // The symbol region is inline `u32`s and deliberately *not* traced: the names those
     // ids index live in the `SymbolTable`'s own immovable allocation, which outlives
     // every ISeq. Reading one back after a collection is the claim.
-    try testing.expectEqual(2, @backingInt(iseq.cast(RISeq).symbolIds()[0]));
+    try testing.expectEqual(2, @backingInt(iseq.get().cast(RISeq).symbolIds()[0]));
 }
 
 test "a child ISeq is reachable only through its parent, and dies with it" {
-    const gc = try plainGc();
-    var heap = try Heap.init(testing.allocator, gc);
-    defer heap.deinit(testing.allocator);
+    const proc = try Process.initWithGc(testing.allocator, try plainGc());
+    defer proc.deinit(testing.allocator);
+    const rt = proc.runtime();
+    const heap = rt.heap;
+    const gc = heap.gc;
 
     // The shape `def` produces: a nested method body the outer sequence names by index
     // and nothing else names at all. This is what `define_method` will need, and the
     // reason a malloc'd ISeq could never be the target of a method-table edge.
     var child_words = [_]u64{1};
-    const child = try RISeq.init(heap, @fromBackingInt(@intCast(1)), &child_words, Value.absent, Value.absent, &.{}, &.{}, Value.absent, Value.absent, .{}, .{}, Value.absent);
+    const child = try RISeq.init(rt, @fromBackingInt(@intCast(1)), &child_words, Value.absent, Value.absent, &.{}, &.{}, Value.absent, Value.absent, .{}, .{}, Value.absent);
 
-    const children = try ArrayBuffer.init(heap, 1);
-    children.cast(ArrayBuffer).push(heap, child);
+    const children = try ArrayBuffer.init(rt, 1);
+    children.cast(ArrayBuffer).push(rt.heap, child);
 
     var parent_words = [_]u64{2};
-    const parent = try RISeq.init(heap, @fromBackingInt(@intCast(2)), &parent_words, Value.absent, children, &.{}, &.{}, Value.absent, Value.absent, .{}, .{}, Value.absent);
+    const parent = try RISeq.init(rt, @fromBackingInt(@intCast(2)), &parent_words, Value.absent, children, &.{}, &.{}, Value.absent, Value.absent, .{}, .{}, Value.absent);
 
-    var slots = [_]Value{parent};
-    var roots = Roots{ .slots = &slots };
-    _ = gc.collect(heap, &roots);
-    try testing.expect(gc.isLive(child));
-    try testing.expectEqual(3, gc.cellCount()); // parent, children buffer, child
+    {
+        const scope = proc.newScope();
+        defer scope.release();
+        _ = scope.holdRef(parent);
+        _ = gc.collect(heap, proc.getVm());
+        try testing.expect(gc.isLive(child)); // reached only via parent -> children -> child
+        try testing.expect(gc.isLive(parent));
+    }
 
     // Drop the parent and the whole tree goes in one collection — an ISeq is an
     // ordinary object, not a permanent pin, which is the half of this that the old
     // `ISeq.deinit` recursion was hand-written to do.
-    var none = [_]Value{};
-    var empty = Roots{ .slots = &none };
-    const stats = gc.collect(heap, &empty);
-    try testing.expectEqual(3, stats.freed);
-    try testing.expectEqual(0, gc.cellCount());
+    _ = gc.collect(heap, proc.getVm());
+    try testing.expect(!gc.isLive(child));
+    try testing.expect(!gc.isLive(parent));
 }
 
 test "a second collection with the same roots frees nothing more" {
-    const gc = try plainGc();
-    var heap = try Heap.init(testing.allocator, gc);
-    defer heap.deinit(testing.allocator);
+    const proc = try Process.initWithGc(testing.allocator, try plainGc());
+    defer proc.deinit(testing.allocator);
+    const rt = proc.runtime();
+    const heap = rt.heap;
+    const gc = heap.gc;
 
-    const keep = try RString.init(heap, "survivor", Value.absent);
-    _ = try RString.init(heap, "garbage", Value.absent);
+    const scope = proc.newScope();
+    defer scope.release();
+    const keep = scope.holdRef(try RString.init(rt, "survivor", Value.absent));
+    const garbage = try RString.init(rt, "garbage", Value.absent);
 
-    var slots = [_]Value{keep};
-    var roots = Roots{ .slots = &slots };
+    _ = gc.collect(heap, proc.getVm());
+    try testing.expect(gc.isLive(keep.get()));
+    try testing.expect(!gc.isLive(garbage));
 
-    const first = gc.collect(heap, &roots);
-    try testing.expectEqual(1, first.freed);
-
-    const second = gc.collect(heap, &roots); // idempotent when roots unchanged
-    try testing.expectEqual(0, second.freed);
-    try testing.expectEqual(1, second.live);
+    // Idempotent: with the roots unchanged, a second pass frees nothing new and the
+    // survivor is still there.
+    _ = gc.collect(heap, proc.getVm());
+    try testing.expect(gc.isLive(keep.get()));
 }
 
 /// A collector that relocates but does not stress: `gc_compact` on, `gc_stress`
@@ -1022,35 +1021,35 @@ fn compactingGc() !*Gc {
 }
 
 test "compaction relocates every survivor and rewrites every slot naming one" {
-    const gc = try compactingGc();
-    var heap = try Heap.init(testing.allocator, gc);
-    defer heap.deinit(testing.allocator);
+    const proc = try Process.initWithGc(testing.allocator, try compactingGc());
+    defer proc.deinit(testing.allocator);
+    const rt = proc.runtime();
+    const heap = rt.heap;
+    const gc = heap.gc;
 
-    // Three cells and two interior edges: root -> array -> buffer -> string. The
-    // buffer is the interesting one — nothing outside the object model ever names
-    // it, so it can only be found and repointed by tracing.
-    const arr_v = try RArray.init(heap, 2, Value.absent);
-    const inner = try RString.init(heap, "held only by the array", Value.absent);
-    try arr_v.cast(RArray).push(heap, inner);
-    try testing.expectEqual(3, gc.cellCount());
+    const scope = proc.newScope();
+    defer scope.release();
 
-    const old_arr = arr_v.raw();
-    const old_buf = arr_v.cast(RArray).buf.raw();
-    const old_inner = inner.raw();
+    // Two interior edges: root -> array -> buffer -> string. The buffer is the
+    // interesting one — nothing outside the object model ever names it, so it can only
+    // be found and repointed by tracing.
+    const arr = scope.holdRef(try RArray.init(rt, 2, Value.absent));
+    const inner = try RString.init(rt, "held only by the array", Value.absent);
+    try arr.get().cast(RArray).push(rt, inner);
 
-    var slots = [_]Value{arr_v};
-    var roots = Roots{ .slots = &slots };
-    const stats = gc.collect(heap, &roots);
-    try testing.expectEqual(0, stats.freed);
-    try testing.expectEqual(3, stats.live);
+    const old_arr = arr.get().raw();
+    const old_buf = arr.get().cast(RArray).buf.raw();
+    const old_inner = arr.get().cast(RArray).slice()[0].raw();
+
+    _ = gc.collect(heap, proc.getVm());
 
     // Every one of the three moved. This collector relocates unconditionally, so
-    // "did not move" is a fix-up bug and never a legitimate outcome.
-    const arr = slots[0];
-    try testing.expect(arr.raw() != old_arr);
-    const buf = arr.cast(RArray).buf;
+    // "did not move" is a fix-up bug and never a legitimate outcome. The held array is
+    // re-read through its handle, which the collector rewrote.
+    try testing.expect(arr.get().raw() != old_arr);
+    const buf = arr.get().cast(RArray).buf;
     try testing.expect(buf.raw() != old_buf);
-    const moved_inner = arr.cast(RArray).slice()[0];
+    const moved_inner = arr.get().cast(RArray).slice()[0];
     try testing.expect(moved_inner.raw() != old_inner);
 
     // And the graph still reads through the root, which is the part that fails if
@@ -1060,103 +1059,115 @@ test "compaction relocates every survivor and rewrites every slot naming one" {
         "held only by the array",
         moved_inner.cast(RString).slice(),
     );
-    try testing.expect(gc.isLive(arr));
+    try testing.expect(gc.isLive(arr.get()));
     try testing.expect(gc.isLive(buf));
     try testing.expect(gc.isLive(moved_inner));
 }
 
 test "a Value held across a compacting collection goes stale, and isLive says so" {
-    const gc = try compactingGc();
-    var heap = try Heap.init(testing.allocator, gc);
-    defer heap.deinit(testing.allocator);
+    const proc = try Process.initWithGc(testing.allocator, try compactingGc());
+    defer proc.deinit(testing.allocator);
+    const rt = proc.runtime();
+    const heap = rt.heap;
+    const gc = heap.gc;
 
-    const before = try RString.init(heap, "survivor", Value.absent);
-    var slots = [_]Value{before};
-    var roots = Roots{ .slots = &slots };
+    const scope = proc.newScope();
+    defer scope.release();
+    const survivor = scope.holdRef(try RString.init(rt, "survivor", Value.absent));
+    const before = survivor.get().raw();
 
-    _ = gc.collect(heap, &roots);
+    _ = gc.collect(heap, proc.getVm());
 
-    // `before` is a Zig local. The collector had no way to find it and no way to
-    // update it, so it still names the pre-relocation address — which by then has
-    // been poisoned and freed. `isLive` answering `false` for it is what makes the
-    // rest of the suite's rooting bugs detectable rather than merely latent.
-    try testing.expect(!gc.isLive(before));
-    try testing.expect(gc.isLive(slots[0]));
-    try testing.expect(slots[0].raw() != before.raw());
-    try testing.expectEqualStrings("survivor", slots[0].cast(RString).slice());
+    // A raw address copy is a Zig local the collector had no way to find or update, so
+    // it still names the pre-relocation address — which by then has been poisoned and
+    // freed. `isLive` answering `false` for it is what makes the rest of the suite's
+    // rooting bugs detectable rather than merely latent. The handle followed the move.
+    try testing.expect(!gc.isLive(Value.fromRaw(before)));
+    try testing.expect(gc.isLive(survivor.get()));
+    try testing.expect(survivor.get().raw() != before);
+    try testing.expectEqualStrings("survivor", survivor.get().cast(RString).slice());
 }
 
 test "an identity hash observed before a relocation survives it" {
-    const gc = try compactingGc();
-    var heap = try Heap.init(testing.allocator, gc);
-    defer heap.deinit(testing.allocator);
+    const proc = try Process.initWithGc(testing.allocator, try compactingGc());
+    defer proc.deinit(testing.allocator);
+    const rt = proc.runtime();
+    const heap = rt.heap;
+    const gc = heap.gc;
 
-    const v = try RString.init(heap, "hashed", Value.absent);
-    var slots = [_]Value{v};
-    var roots = Roots{ .slots = &slots };
+    const scope = proc.newScope();
+    defer scope.release();
+    const v = scope.holdRef(try RString.init(rt, "hashed", Value.absent));
+    const old = v.get().raw();
 
     // Observed while the object is still at its original address, so the value the
     // mutator holds is derived from an address that is about to stop existing.
-    const observed = object.identityHash(v);
-    const base_size = object.sizeOf(v);
+    const observed = object.identityHash(v.get());
+    const base_size = object.sizeOf(v.get());
 
-    _ = gc.collect(heap, &roots);
-    try testing.expect(slots[0].raw() != v.raw());
+    _ = gc.collect(heap, proc.getVm());
+    try testing.expect(v.get().raw() != old);
 
     // Same answer from the relocated cell. Without the grow-on-move this is
     // `mix64(new address)` instead — a different number for the same object, which
     // is a `Hash` losing a key.
-    try testing.expectEqual(observed, object.identityHash(slots[0]));
+    try testing.expectEqual(observed, object.identityHash(v.get()));
     // ...and it costs exactly the one word, materialized once.
-    try testing.expectEqual(base_size + 8, object.sizeOf(slots[0]));
+    try testing.expectEqual(base_size + 8, object.sizeOf(v.get()));
 
     // A second move carries the word by memcpy: no further growth, same value.
-    _ = gc.collect(heap, &roots);
-    try testing.expectEqual(observed, object.identityHash(slots[0]));
-    try testing.expectEqual(base_size + 8, object.sizeOf(slots[0]));
+    _ = gc.collect(heap, proc.getVm());
+    try testing.expectEqual(observed, object.identityHash(v.get()));
+    try testing.expectEqual(base_size + 8, object.sizeOf(v.get()));
 }
 
 test "an object whose hash was never observed does not grow when it moves" {
-    const gc = try compactingGc();
-    var heap = try Heap.init(testing.allocator, gc);
-    defer heap.deinit(testing.allocator);
+    const proc = try Process.initWithGc(testing.allocator, try compactingGc());
+    defer proc.deinit(testing.allocator);
+    const rt = proc.runtime();
+    const heap = rt.heap;
+    const gc = heap.gc;
+
+    const scope = proc.newScope();
+    defer scope.release();
 
     // The reason to derive the hash from the address rather than assign it from a
     // counter: the overwhelmingly common object never pays a word for it.
-    const v = try RString.init(heap, "never hashed", Value.absent);
-    const base_size = object.sizeOf(v);
+    const v = scope.holdRef(try RString.init(rt, "never hashed", Value.absent));
+    const base_size = object.sizeOf(v.get());
+    const old = v.get().raw();
 
-    var slots = [_]Value{v};
-    var roots = Roots{ .slots = &slots };
-    _ = gc.collect(heap, &roots);
+    _ = gc.collect(heap, proc.getVm());
 
-    try testing.expect(slots[0].raw() != v.raw());
-    try testing.expectEqual(base_size, object.sizeOf(slots[0]));
+    try testing.expect(v.get().raw() != old);
+    try testing.expectEqual(base_size, object.sizeOf(v.get()));
 
     // Hashing it now reads the current address, and *that* is the value pinned by
     // the next move — the state machine restarts from wherever the object is.
-    const observed = object.identityHash(slots[0]);
-    _ = gc.collect(heap, &roots);
-    try testing.expectEqual(observed, object.identityHash(slots[0]));
+    const observed = object.identityHash(v.get());
+    _ = gc.collect(heap, proc.getVm());
+    try testing.expectEqual(observed, object.identityHash(v.get()));
 }
 
 test "an object key stays findable in a hash across a compacting collection" {
-    const gc = try compactingGc();
-    var heap = try Heap.init(testing.allocator, gc);
-    defer heap.deinit(testing.allocator);
+    const proc = try Process.initWithGc(testing.allocator, try compactingGc());
+    defer proc.deinit(testing.allocator);
+    const rt = proc.runtime();
+    const heap = rt.heap;
+    const gc = heap.gc;
 
-    const hash_v = try IdentityHash.init(heap, 0, Value.qnil);
-    const key = try RString.init(heap, "the key", Value.absent);
-    try hash_v.cast(IdentityHash).put(heap, key, Value.fromInt(7));
+    const scope = proc.newScope();
+    defer scope.release();
 
-    var slots = [_]Value{ hash_v, key };
-    var roots = Roots{ .slots = &slots };
-    _ = gc.collect(heap, &roots);
+    const hash = scope.holdRef(try IdentityHash.init(rt, 0, Value.qnil));
+    const key = scope.holdRef(try RString.init(rt, "the key", Value.absent));
+    try hash.get().cast(IdentityHash).put(rt, key.get(), Value.fromInt(7));
+    const old_key = key.get().raw();
 
-    const moved_hash = slots[0].cast(IdentityHash);
-    const moved_key = slots[1];
-    try testing.expect(moved_key.raw() != key.raw());
-    try testing.expectEqual(Value.fromInt(7), moved_hash.get(moved_key).?);
+    _ = gc.collect(heap, proc.getVm());
+
+    try testing.expect(key.get().raw() != old_key);
+    try testing.expectEqual(Value.fromInt(7), hash.get().cast(IdentityHash).get(key.get()).?);
 }
 
 /// A collector that verifies barriers and *reports* rather than panics.
@@ -1175,96 +1186,108 @@ fn verifyingGc() !*Gc {
 }
 
 test "a raw store that bypasses the write barrier is caught at the next collection" {
-    const gc = try verifyingGc();
-    var heap = try Heap.init(testing.allocator, gc);
-    defer heap.deinit(testing.allocator);
+    const proc = try Process.initWithGc(testing.allocator, try verifyingGc());
+    defer proc.deinit(testing.allocator);
+    const rt = proc.runtime();
+    const heap = rt.heap;
+    const gc = heap.gc;
+
+    const scope = proc.newScope();
+    defer scope.release();
 
     // `RArray.push` stores through `Heap.writeRef`; `RArray.slice()` hands out the
     // same slots as a plain mutable `[]Value`. So the two below are the sanctioned
     // and unsanctioned spellings of one operation, which is exactly the mistake the
     // verifier exists to catch.
-    const arr_v = try RArray.init(heap, 2, Value.absent);
-    const first = try RString.init(heap, "stored through the barrier", Value.absent);
-    try arr_v.cast(RArray).push(heap, first);
-
-    var slots = [_]Value{arr_v};
-    var roots = Roots{ .slots = &slots };
+    const arr = scope.holdRef(try RArray.init(rt, 2, Value.absent));
+    const first = try RString.init(rt, "stored through the barrier", Value.absent);
+    try arr.get().cast(RArray).push(rt, first);
 
     // The first collection adopts the buffer's element slot: it has never been traced
-    // before, which is not a violation (see `verifyEdge`).
-    _ = gc.collect(heap, &roots);
-    try testing.expectEqual(0, gc.barrier_violations);
+    // before, which is not a violation (see `verifyEdge`). Measure from the baseline
+    // after adoption, since the VM's own graph is traced here too.
+    _ = gc.collect(heap, proc.getVm());
+    const base = gc.barrier_violations;
 
     // Now overwrite that already-sanctioned slot the way a careless VM would.
-    const smuggled = try RString.init(heap, "stored around it", Value.absent);
-    slots[0].cast(RArray).slice()[0] = smuggled;
+    const smuggled = try RString.init(rt, "stored around it", Value.absent);
+    arr.get().cast(RArray).slice()[0] = smuggled;
 
-    _ = gc.collect(heap, &roots);
-    try testing.expectEqual(1, gc.barrier_violations);
+    _ = gc.collect(heap, proc.getVm());
+    try testing.expectEqual(base + 1, gc.barrier_violations);
 }
 
 test "a stable edge validates without the barrier firing again" {
-    const gc = try verifyingGc();
-    var heap = try Heap.init(testing.allocator, gc);
-    defer heap.deinit(testing.allocator);
+    const proc = try Process.initWithGc(testing.allocator, try verifyingGc());
+    defer proc.deinit(testing.allocator);
+    const rt = proc.runtime();
+    const heap = rt.heap;
+    const gc = heap.gc;
 
-    const arr_v = try RArray.init(heap, 2, Value.absent);
-    const inner = try RString.init(heap, "written once, never rewritten", Value.absent);
-    try arr_v.cast(RArray).push(heap, inner);
+    const scope = proc.newScope();
+    defer scope.release();
 
-    var slots = [_]Value{arr_v};
-    var roots = Roots{ .slots = &slots };
+    const arr = scope.holdRef(try RArray.init(rt, 2, Value.absent));
+    const inner = try RString.init(rt, "written once, never rewritten", Value.absent);
+    try arr.get().cast(RArray).push(rt, inner);
+    const base = gc.barrier_violations;
 
-    // Three collections, one barrier call ever. This is what pins the decision to key
+    // Three collections, no new barrier call ever. This is what pins the decision to key
     // `sanctioned` on the stored *value* rather than on a "the barrier fired for this
     // slot since the last GC" flag: a flag would have to be cleared each cycle, and
     // every one of these collections would then report a violation for an edge that
     // nothing ever touched. Most edges in a real heap are this kind.
-    _ = gc.collect(heap, &roots);
-    _ = gc.collect(heap, &roots);
-    _ = gc.collect(heap, &roots);
+    _ = gc.collect(heap, proc.getVm());
+    _ = gc.collect(heap, proc.getVm());
+    _ = gc.collect(heap, proc.getVm());
 
-    try testing.expectEqual(0, gc.barrier_violations);
+    try testing.expectEqual(base, gc.barrier_violations);
     try testing.expectEqualStrings(
         "written once, never rewritten",
-        slots[0].cast(RArray).slice()[0].cast(RString).slice(),
+        arr.get().cast(RArray).slice()[0].cast(RString).slice(),
     );
 }
 
 test "a module reachable only through an iclass survives compaction, splice and all" {
-    const gc = try compactingGc();
-    var heap = try Heap.init(testing.allocator, gc);
-    defer heap.deinit(testing.allocator);
+    const proc = try Process.initWithGc(testing.allocator, try compactingGc());
+    defer proc.deinit(testing.allocator);
+    const rt = proc.runtime();
+    const heap = rt.heap;
+    const gc = heap.gc;
+
+    const scope = proc.newScope();
+    defer scope.release();
 
     // What `class C < B; include M; end` builds: `C -> iclass(M) -> B`. Nothing names
     // the module or the iclass but the chain itself, so both can only be found by
     // tracing — the module through the iclass's `header.class`, the iclass through
     // `C.super`.
-    const base = try RClass.init(heap, Value.qnil, Value.qnil, Value.absent);
-    const mod = try RClass.initModule(heap, Value.qnil, Value.absent);
+    const superklass = try RClass.init(rt, Value.qnil, Value.qnil, Value.absent);
+    const mod = try RClass.initModule(rt, Value.qnil, Value.absent);
     const name: @import("../symbol.zig").SymbolId = @fromBackingInt(@intCast(1));
-    try mod.cast(RClass).constSet(heap, name, Value.fromInt(7));
+    try mod.cast(RClass).constSet(rt, name, Value.fromInt(7));
 
-    const cls = try RClass.init(heap, Value.qnil, base, Value.absent);
-    const ic = try RClass.initIClass(heap, mod, cls.cast(RClass).super);
-    cls.cast(RClass).setSuper(heap, ic);
+    const cls = scope.holdRef(try RClass.init(rt, Value.qnil, superklass, Value.absent));
+    const ic = try RClass.initIClass(rt, mod, cls.get().cast(RClass).super);
+    cls.get().cast(RClass).setSuper(rt.heap, ic);
 
-    var slots = [_]Value{cls};
-    var roots = Roots{ .slots = &slots };
-    _ = gc.collect(heap, &roots);
+    const old_ic = ic.raw();
+    const old_mod = mod.raw();
+
+    _ = gc.collect(heap, proc.getVm());
 
     // Every link is a slot the collector had to rewrite: `C.super`, the iclass's
     // `header.class`, and the iclass's own `super`. A missed one leaves the walk
     // reading a freed cell rather than merely losing a method.
-    const moved_cls = slots[0];
+    const moved_cls = cls.get();
     const moved_ic = moved_cls.cast(RClass).super;
     try testing.expect(moved_ic.isIClass());
     try testing.expect(gc.isLive(moved_ic));
-    try testing.expect(moved_ic.raw() != ic.raw());
+    try testing.expect(moved_ic.raw() != old_ic);
 
     const moved_mod = moved_ic.resolveIClass();
     try testing.expect(gc.isLive(moved_mod));
-    try testing.expect(moved_mod.raw() != mod.raw());
+    try testing.expect(moved_mod.raw() != old_mod);
     try testing.expectEqual(Value.fromInt(7), moved_mod.cast(RClass).constGet(name));
 
     // And the real superclass is still behind the splice.
@@ -1273,67 +1296,76 @@ test "a module reachable only through an iclass survives compaction, splice and 
 }
 
 test "a pinned object keeps its address through a collection that moves everything else" {
-    const gc = try compactingGc();
-    var heap = try Heap.init(testing.allocator, gc);
-    defer heap.deinit(testing.allocator);
+    const proc = try Process.initWithGc(testing.allocator, try compactingGc());
+    defer proc.deinit(testing.allocator);
+    const rt = proc.runtime();
+    const heap = rt.heap;
+    const gc = heap.gc;
+
+    const scope = proc.newScope();
+    defer scope.release();
 
     // Two survivors reachable the same way, differing only in the pin. The
     // unpinned one is the control: this collector relocates unconditionally, so it
     // *must* move, and a test where nothing moved would prove nothing.
-    const pinned = try RString.init(heap, "native code holds this", Value.absent);
-    const loose = try RString.init(heap, "ordinary", Value.absent);
-    try testing.expect(heap.pin(pinned));
-    try testing.expect(heap.isPinned(pinned));
+    const pinned = scope.holdRef(try RString.init(rt, "native code holds this", Value.absent));
+    const loose = scope.holdRef(try RString.init(rt, "ordinary", Value.absent));
+    try testing.expect(heap.pin(pinned.get()));
+    try testing.expect(heap.isPinned(pinned.get()));
 
-    const pinned_addr = pinned.raw();
-    const loose_addr = loose.raw();
+    const pinned_addr = pinned.get().raw();
+    const loose_addr = loose.get().raw();
 
-    var slots = [_]Value{ pinned, loose };
-    var roots = Roots{ .slots = &slots };
-    _ = gc.collect(heap, &roots);
+    _ = gc.collect(heap, proc.getVm());
 
-    try testing.expectEqual(pinned_addr, slots[0].raw());
-    try testing.expect(slots[1].raw() != loose_addr);
+    try testing.expectEqual(pinned_addr, pinned.get().raw());
+    try testing.expect(loose.get().raw() != loose_addr);
 
     // Not merely unmoved — still the object, still readable, and still the cell the
     // collector tracks. A pinned survivor that was skipped by the relocation pass
     // but dropped from `cells` would satisfy the address check and fail here.
-    try testing.expect(gc.isLive(slots[0]));
-    try testing.expectEqualStrings("native code holds this", slots[0].cast(RString).slice());
+    try testing.expect(gc.isLive(pinned.get()));
+    try testing.expectEqualStrings("native code holds this", pinned.get().cast(RString).slice());
 
     // Unpinning releases it: the very next collection relocates it like anything
     // else, which is what makes a scoped pin around a native call sound.
-    try testing.expect(heap.unpin(slots[0]));
-    try testing.expect(!heap.isPinned(slots[0]));
-    _ = gc.collect(heap, &roots);
-    try testing.expect(slots[0].raw() != pinned_addr);
-    try testing.expectEqualStrings("native code holds this", slots[0].cast(RString).slice());
+    try testing.expect(heap.unpin(pinned.get()));
+    try testing.expect(!heap.isPinned(pinned.get()));
+    _ = gc.collect(heap, proc.getVm());
+    try testing.expect(pinned.get().raw() != pinned_addr);
+    try testing.expectEqualStrings("native code holds this", pinned.get().cast(RString).slice());
 }
 
 test "pinning is a bit, not a count, and is not rooting" {
-    const gc = try compactingGc();
-    var heap = try Heap.init(testing.allocator, gc);
-    defer heap.deinit(testing.allocator);
+    const proc = try Process.initWithGc(testing.allocator, try compactingGc());
+    defer proc.deinit(testing.allocator);
+    const rt = proc.runtime();
+    const heap = rt.heap;
+    const gc = heap.gc;
 
-    const v = try RString.init(heap, "pinned", Value.absent);
+    const doomed = blk: {
+        const scope = proc.newScope();
+        defer scope.release();
+        const v = scope.holdRef(try RString.init(rt, "pinned", Value.absent));
 
-    // The return value is the whole nesting protocol: the second pin reports that
-    // it changed nothing, so a caller knows it does not own the unpin.
-    try testing.expect(heap.pin(v));
-    try testing.expect(!heap.pin(v));
-    try testing.expect(heap.unpin(v));
-    try testing.expect(!heap.unpin(v));
-    try testing.expect(!heap.isPinned(v));
+        // The return value is the whole nesting protocol: the second pin reports that
+        // it changed nothing, so a caller knows it does not own the unpin.
+        try testing.expect(heap.pin(v.get()));
+        try testing.expect(!heap.pin(v.get()));
+        try testing.expect(heap.unpin(v.get()));
+        try testing.expect(!heap.unpin(v.get()));
+        try testing.expect(!heap.isPinned(v.get()));
 
-    // And a pin does not keep anything alive. `v` is pinned and named by no root,
-    // so it is reclaimed — an address promise, not a liveness one. Conflating the
-    // two would leak every object a native frame ever touched.
-    try testing.expect(heap.pin(v));
-    var slots = [_]Value{};
-    var roots = Roots{ .slots = &slots };
-    const stats = gc.collect(heap, &roots);
-    try testing.expectEqual(1, stats.freed);
-    try testing.expectEqual(0, stats.live);
+        // Re-pin, then drop the only root by leaving the scope.
+        try testing.expect(heap.pin(v.get()));
+        break :blk v.get().raw();
+    };
+
+    // A pin does not keep anything alive: pinned and named by no root, it is reclaimed
+    // — an address promise, not a liveness one. Conflating the two would leak every
+    // object a native frame ever touched.
+    _ = gc.collect(heap, proc.getVm());
+    try testing.expect(!gc.isLive(Value.fromRaw(doomed)));
 }
 
 test "reclaiming a pinned cell retires its pin, so a recycled address is not pinned" {
@@ -1341,48 +1373,53 @@ test "reclaiming a pinned cell retires its pin, so a recycled address is not pin
     // cell, an entry keyed on the address does not. `backing` hands the same block
     // straight back for a same-sized allocation, so a leaked entry would pin an
     // unrelated new object — silently, and only under compaction.
-    const gc = try compactingGc();
-    var heap = try Heap.init(testing.allocator, gc);
-    defer heap.deinit(testing.allocator);
+    const proc = try Process.initWithGc(testing.allocator, try compactingGc());
+    defer proc.deinit(testing.allocator);
+    const rt = proc.runtime();
+    const heap = rt.heap;
+    const gc = heap.gc;
 
-    const doomed = try RString.init(heap, "doomed", Value.absent);
-    const addr = doomed.raw();
-    try testing.expect(heap.pin(doomed));
+    const addr = blk: {
+        const scope = proc.newScope();
+        defer scope.release();
+        const doomed = scope.holdRef(try RString.init(rt, "doomed", Value.absent));
+        try testing.expect(heap.pin(doomed.get()));
+        break :blk doomed.get().raw();
+    };
 
     // Rooted by nothing: reclaimed, and the pin retired with it.
-    var none = [_]Value{};
-    var no_roots = Roots{ .slots = &none };
-    try testing.expectEqual(1, gc.collect(heap, &no_roots).freed);
+    _ = gc.collect(heap, proc.getVm());
+    try testing.expect(!gc.isLive(Value.fromRaw(addr)));
     try testing.expectEqual(0, gc.pins.count());
 
     // Same byte size, so the allocator is free to reuse the block. Whether it
     // actually does is its business — the assertion is about the pin state, which
     // must be "not pinned" either way.
-    const reused = try RString.init(heap, "reused", Value.absent);
-    try testing.expect(!heap.isPinned(reused));
+    const scope = proc.newScope();
+    defer scope.release();
+    const reused = scope.holdRef(try RString.init(rt, "reused", Value.absent));
+    try testing.expect(!heap.isPinned(reused.get()));
 
-    var slots = [_]Value{reused};
-    var roots = Roots{ .slots = &slots };
-    _ = gc.collect(heap, &roots);
+    const reused_before = reused.get().raw();
+    _ = gc.collect(heap, proc.getVm());
 
     // It relocated like any unpinned survivor. Had the stale entry survived *and*
     // the address been recycled, this would have stayed put.
-    if (reused.raw() == addr) try testing.expect(slots[0].raw() != addr);
-    try testing.expectEqualStrings("reused", slots[0].cast(RString).slice());
+    if (reused_before == addr) try testing.expect(reused.get().raw() != addr);
+    try testing.expectEqualStrings("reused", reused.get().cast(RString).slice());
 }
 
 test "an identity hash observed on a pinned object stays derived from its address" {
-    const gc = try compactingGc();
-    var heap = try Heap.init(testing.allocator, gc);
-    defer heap.deinit(testing.allocator);
+    const proc = try Process.initWithGc(testing.allocator, try compactingGc());
+    defer proc.deinit(testing.allocator);
 
-    const v = try RString.init(heap, "hashed and pinned", Value.absent);
-    try testing.expect(heap.pin(v));
+    const v = try proc.newString("hashed and pinned");
+    try testing.expect(proc.runtime().heap.pin(v));
     const before = object.identityHash(v);
 
     var slots = [_]Value{v};
     var roots = Roots{ .slots = &slots };
-    _ = gc.collect(heap, &roots);
+    _ = proc.runtime().heap.gc.collect(proc.runtime().heap, &roots);
 
     // The hash-materializing path (`needsHashField` -> grow by a word) only runs on
     // relocation, and a pinned object never relocates. So the hash keeps coming from

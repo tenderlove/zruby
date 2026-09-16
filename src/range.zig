@@ -15,20 +15,20 @@ pub const RRange = struct {
 
     const Self = @This();
 
-    pub fn init(mem: *Heap, class: Value, begin: Value, end: Value, exclude_end: bool) !Value {
-        const scope = mem.scope();
+    pub fn init(rt: *Runtime, class: Value, begin: Value, end: Value, exclude_end: bool) !Value {
+        const scope = rt.newScope();
         defer scope.release();
         const cls = scope.holdRef(class);
         const b = scope.holdRef(begin);
         const e = scope.holdRef(end);
 
-        const words = try mem.allocCell(@sizeOf(RRange));
+        const words = try rt.heap.allocCell(@sizeOf(RRange));
         const r: *RRange = @ptrCast(words.ptr);
         r.header = .{ .bits = .{ .layout = .range }, .class = cls.get() };
         r.exclude_end = exclude_end;
         const rv = Value.fromHeapPtr(r);
-        mem.writeRef(rv, &r.begin, b.get());
-        mem.writeRef(rv, &r.end, e.get());
+        rt.heap.writeRef(rv, &r.begin, b.get());
+        rt.heap.writeRef(rv, &r.end, e.get());
         rv.freeze();
         return rv;
     }

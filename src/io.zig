@@ -13,12 +13,12 @@ pub const RIO = struct {
     fd: i32,
     autoclose: bool,
 
-    pub fn init(mem: *Heap, class: Value, fd: i32, autoclose: bool) !Value {
-        const scope = mem.scope();
+    pub fn init(rt: *Runtime, class: Value, fd: i32, autoclose: bool) !Value {
+        const scope = rt.newScope();
         defer scope.release();
         const cls = scope.holdRef(class);
 
-        const words = try mem.allocCell(@sizeOf(RIO));
+        const words = try rt.heap.allocCell(@sizeOf(RIO));
         const obj: *RIO = @ptrCast(words.ptr);
         obj.* = .{
             .header = .{ .bits = .{ .layout = .io }, .class = cls.get() },
@@ -26,7 +26,7 @@ pub const RIO = struct {
             .autoclose = autoclose,
         };
         const v = Value.fromHeapPtr(obj);
-        if (autoclose) mem.registerFinalizer(v);
+        if (autoclose) rt.heap.registerFinalizer(v);
         return v;
     }
 
@@ -120,7 +120,7 @@ pub fn builtinFileOpen(rt: *Runtime, args: []const Value) Error!Value {
     var attempt: u8 = 0;
     while (true) {
         const fd = open(@ptrCast(&pathbuf), oflag, @as(c_uint, 0o644));
-        if (fd >= 0) return RIO.init(rt.heap, rt.cFile, fd, true);
+        if (fd >= 0) return RIO.init(rt, rt.cFile, fd, true);
 
         const e = std.c.errno(fd);
         if ((e == .MFILE or e == .NFILE) and attempt < 3) {

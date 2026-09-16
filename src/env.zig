@@ -18,8 +18,8 @@ fn envGet(rt: *Runtime, _: Value, key: Value) Error!Value {
 }
 
 pub fn initialize(rt: *Runtime) !void {
-    const env = try RObject.init(rt.heap, rt.cObject);
-    const scope = rt.heap.scope();
+    const env = try RObject.init(rt, rt.cObject);
+    const scope = rt.newScope();
     defer scope.release();
 
     const handle = scope.holdRef(env);

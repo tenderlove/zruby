@@ -17,14 +17,14 @@ pub const RException = struct {
     /// `ArrayBuffer` of interleaved `[iseq, pc, node_id]` triples, or `nil`
     backtrace: Value = Value.qnil,
 
-    pub fn init(mem: *Heap, class: Value, message: Value) !Value {
-        const scope = mem.scope();
+    pub fn init(rt: *Runtime, class: Value, message: Value) !Value {
+        const scope = rt.newScope();
         defer scope.release();
         // Track cls and msg pointers
         const cls = scope.holdRef(class);
         const msg = scope.holdRef(message);
 
-        const words = try mem.allocCell(@sizeOf(RException));
+        const words = try rt.heap.allocCell(@sizeOf(RException));
         const exc: *RException = @ptrCast(words.ptr);
         exc.* = .{
             .header = .{ .bits = .{ .layout = .exception }, .class = cls.get() },
@@ -34,14 +34,14 @@ pub const RException = struct {
     }
 
     /// A `LoadError` carrying both its message and the path that failed to load.
-    pub fn initWithPath(mem: *Heap, class: Value, message: Value, path: Value) !Value {
-        const scope = mem.scope();
+    pub fn initWithPath(rt: *Runtime, class: Value, message: Value, path: Value) !Value {
+        const scope = rt.newScope();
         defer scope.release();
         const cls = scope.holdRef(class);
         const msg = scope.holdRef(message);
         const pth = scope.holdRef(path);
 
-        const words = try mem.allocCell(@sizeOf(RException));
+        const words = try rt.heap.allocCell(@sizeOf(RException));
         const exc: *RException = @ptrCast(words.ptr);
         exc.* = .{
             .header = .{ .bits = .{ .layout = .exception }, .class = cls.get() },
@@ -57,7 +57,7 @@ pub const RException = struct {
     }
 
     pub fn newLoadErrorPrimitive(rt: *Runtime, args: []const Value) Error!Value {
-        return initWithPath(rt.heap, rt.eLoadError, args[0], args[1]);
+        return initWithPath(rt, rt.eLoadError, args[0], args[1]);
     }
 
     pub fn initialize(rt: *Runtime) !void {
@@ -68,7 +68,7 @@ pub const RException = struct {
     }
 
     fn exceptionAlloc(rt: *Runtime, class: Value) Error!Value {
-        return RException.init(rt.heap, class, .qnil);
+        return RException.init(rt, class, .qnil);
     }
 
     /// `Exception#message`.
@@ -103,7 +103,7 @@ pub const RException = struct {
             0 => if (rt.errinfo.isHeapObject())
                 rt.errinfo
             else
-                try RException.init(rt.heap, rt.eRuntimeError, .qnil),
+                try RException.init(rt, rt.eRuntimeError, .qnil),
             1 => blk: {
                 const arg = args[0];
                 if (arg.isClass()) break :blk try rt.newException(arg, .qnil);
@@ -111,7 +111,7 @@ pub const RException = struct {
                 // latter is what a `rescue`'s fall-through uses, so it has to
                 // pass the object through rather than wrap it.
                 if (rt.isExceptionInstance(arg)) break :blk arg;
-                break :blk try RException.init(rt.heap, rt.eRuntimeError, arg);
+                break :blk try RException.init(rt, rt.eRuntimeError, arg);
             },
             2 => try rt.newException(args[0], args[1]),
             else => return rt.raisef(

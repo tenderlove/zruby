@@ -114,6 +114,7 @@ const symbol = @import("../../symbol.zig");
 const SymbolId = symbol.SymbolId;
 const SymbolTable = symbol.SymbolTable;
 const Compiler = @import("../../frontend/compiler.zig").Compiler;
+const handle = @import("../../handle.zig");
 
 /// `errinfo` (currently on `Runtime`) and the handle-scope chain head (currently on
 /// `Heap`) belong here
@@ -126,10 +127,32 @@ pub const ExecutionContext = struct {
     pending_call_info: Value = Value.absent,
     pending_rest: Value = Value.absent,
     passed_block: Value = .qnil,
-    /// This thread's handle stack: the roots native code holds across allocations/parks.
-    /// Per-thread so it survives a park without interleaving with other threads. The Heap
-    /// points `active` here while this thread runs; `scanRoots` walks it every collection.
-    handle_stack: Heap.HandleStack = .{},
+    handle_stack: HandleStack = .{},
+
+    pub const handle_cap: u32 = 256;
+
+    pub const HandleStack = struct {
+        handles: [handle_cap]Value = undefined,
+        len: u32 = 0,
+    };
+
+    pub fn pushHandle(self: *ExecutionContext, v: Value) u32 {
+        const stack = self.handleStack();
+        std.debug.assert(stack.len < handle_cap);
+        const index = stack.len;
+        stack.handles[index] = v;
+        stack.len = index + 1;
+        return index;
+    }
+
+    pub fn scope(self: *ExecutionContext) handle.Scope {
+        return .{ .ec = self, .mark = self.handleStack().len };
+    }
+
+    /// The stack `scope`/`Local` operate on: this context's own, inline handle stack.
+    pub inline fn handleStack(self: *ExecutionContext) *HandleStack {
+        return &self.handle_stack;
+    }
 };
 
 pub const VM = struct {
@@ -160,7 +183,6 @@ pub const VM = struct {
         const ts = try rt.makeMainThread(mem, vm);
 
         vm.* = .{ .rt = rt, .ec = ts.ec };
-        rt.heap.active = &vm.ec.handle_stack;
 
         return vm;
     }
@@ -288,7 +310,7 @@ pub const VM = struct {
         }
 
         // We're recording iseq + pc + node id, so 3x frame count.
-        const buf = try ArrayBuffer.init(self.rt.heap, 3 * count);
+        const buf = try ArrayBuffer.init(self.rt, 3 * count);
         buf.cast(ArrayBuffer).len = 3 * count;
         const slots = buf.cast(ArrayBuffer).slice();
 
@@ -419,7 +441,7 @@ pub const VM = struct {
             .alias => {
                 const x: Alias = @bitCast(v.words[pc]);
                 self.ec.sp = sp;
-                const scope = self.rt.heap.scope();
+                const scope = self.rt.newScope();
                 defer scope.release();
 
                 const cr = scope.holdRef(regs[x.cref]);
@@ -445,7 +467,7 @@ pub const VM = struct {
                 // and hold the hash and value across it (they may move) the same way
                 // `Hash#[]=` does. Void — no result register. Hashes only for now.
                 self.ec.sp = sp;
-                const scope = self.rt.heap.scope();
+                const scope = self.rt.newScope();
                 defer scope.release();
                 const obj = regs[x.recv];
                 if (obj.isHash()) {
@@ -455,7 +477,7 @@ pub const VM = struct {
                 } else if (obj.isArray()) {
                     const h = scope.hold(RArray, regs[x.recv]);
                     const val = scope.holdRef(regs[x.value]);
-                    _ = try h.ptr().put(self.rt.heap, regs[x.key], val.get());
+                    _ = try h.ptr().put(self.rt, regs[x.key], val.get());
                 } else {
                     return error.NotImplemented;
                 }
@@ -813,7 +835,7 @@ pub const VM = struct {
                             try self.intoHandler(err, cursor, entry_sp);
                             continue :vm v.opAt(pc);
                         }
-                        const scope = self.rt.heap.scope();
+                        const scope = self.rt.newScope();
                         defer scope.release();
                         // Building the Array can collect and move the callee's method;
                         // hold it and reload `def`/`target` before this block releases.
@@ -824,10 +846,10 @@ pub const VM = struct {
                         }
                         // Rest is everything from `lead` on; the callee's prologue pops
                         // the trailing `post` off the end.
-                        const rest = scope.holdRef(try RArray.init(self.rt.heap, fwd_count - lead, self.rt.cArray));
+                        const rest = scope.holdRef(try RArray.init(self.rt, fwd_count - lead, self.rt.cArray));
                         var i = lead;
                         while (i < fwd_count) : (i += 1) {
-                            try rest.get().cast(RArray).push(self.rt.heap, Fwd.at(self, fp, fwd_argc, first, i));
+                            try rest.get().cast(RArray).push(self.rt, Fwd.at(self, fp, fwd_argc, first, i));
                         }
                         // Fill lead registers; only overflow→register cases need a move.
                         var k: usize = 0;
@@ -903,7 +925,7 @@ pub const VM = struct {
                         //         ^
                         const prefix = splat_slot - 1; // positional args before the splat
                         self.ec.sp = sp;
-                        const scope = self.rt.heap.scope();
+                        const scope = self.rt.newScope();
                         defer scope.release();
                         // Building the rest Array can collect and move the callee's
                         // method; hold it and reload `def`/`target` before release.
@@ -921,12 +943,12 @@ pub const VM = struct {
                         }
                         // The rest is every argument from `lead` on: the leftover
                         // positional prefix (params lead+1..prefix), then the splat tail.
-                        const rest = scope.holdRef(try RArray.init(self.rt.heap, total - lead, self.rt.cArray));
+                        const rest = scope.holdRef(try RArray.init(self.rt, total - lead, self.rt.cArray));
                         var i = lead + 1;
-                        while (i <= prefix) : (i += 1) try rest.get().cast(RArray).push(self.rt.heap, regs[lir.arg(@intCast(i))]);
+                        while (i <= prefix) : (i += 1) try rest.get().cast(RArray).push(self.rt, regs[lir.arg(@intCast(i))]);
                         const splat_start: usize = if (lead > prefix) lead - prefix else 0;
                         var j = splat_start;
-                        while (j < held.ptr().len()) : (j += 1) try rest.get().cast(RArray).push(self.rt.heap, held.ptr().get(@intCast(j)) catch unreachable);
+                        while (j < held.ptr().len()) : (j += 1) try rest.get().cast(RArray).push(self.rt, held.ptr().get(@intCast(j)) catch unreachable);
                         // Fill the positional lead slots the splat provides (lead > prefix).
                         // Clobbers the splat Array's register, but `held` keeps it alive.
                         var k = prefix;
@@ -1335,7 +1357,7 @@ pub const VM = struct {
                 // Operands read out before the allocation, which can move anything
                 // the registers point at and stale `v.children`.
                 regs[x.dst] = try RBlock.init(
-                    self.rt.heap,
+                    self.rt,
                     self.rt.cProc,
                     v.children[x.child],
                     regs[x.cref],
@@ -1363,7 +1385,7 @@ pub const VM = struct {
                     // ride along dead.
                     self.ec.sp = sp;
                     const len: usize = frame_header_len + @as(usize, frameSlots(self.ec.stack[fp + frame_method]));
-                    const buf = try ArrayBuffer.init(self.rt.heap, len);
+                    const buf = try ArrayBuffer.init(self.rt, len);
                     buf.cast(ArrayBuffer).len = len;
                     v.reload();
                     // The stack is a GC root, so its slots already reflect anything the
@@ -1663,9 +1685,9 @@ pub const VM = struct {
                 self.ec.sp = sp;
 
                 const n = if (argc > x.first) argc - x.first else 0;
-                const scope = self.rt.heap.scope();
+                const scope = self.rt.newScope();
                 defer scope.release();
-                const arr = scope.holdRef(try RArray.init(self.rt.heap, n, self.rt.cArray));
+                const arr = scope.holdRef(try RArray.init(self.rt, n, self.rt.cArray));
                 var i: usize = x.first;
                 while (i < argc) : (i += 1) {
                     const val = if (i < lir.max_args)
@@ -1673,7 +1695,7 @@ pub const VM = struct {
                     else
                         // `+ 1` skips the overflow count slot sitting at `fp - 1`.
                         self.ec.stack[fp - (argc - i + 1)];
-                    try arr.get().cast(RArray).push(self.rt.heap, val);
+                    try arr.get().cast(RArray).push(self.rt, val);
                 }
                 regs[x.dst] = arr.get();
                 v.reload();
@@ -1913,7 +1935,7 @@ fn definedValue(rt: *Runtime, kind: ir.DefinedKind, on: Value, id: SymbolId) !Va
 /// `/#{...}/` at run time. The source is copied and frozen because the `Regexp`
 /// keeps it, and the register holds whatever `concatstring` just built.
 fn buildRegexp(rt: *Runtime, joined: Value, options: regexp.Options) RtError!Value {
-    const scope = rt.heap.scope();
+    const scope = rt.newScope();
     defer scope.release();
     const held = scope.holdRef(joined);
     return RRegexp.init(rt, try rt.dupFrozenString(held.get()), options);
@@ -2533,7 +2555,7 @@ pub fn encode(mem: std.mem.Allocator, rt: *Runtime, func: *Function) !Value {
 /// passed down to nested functions too, so a method body spills on the same terms
 /// as its caller.
 pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, regs: usize) !Value {
-    const scope = rt.heap.scope();
+    const scope = rt.newScope();
     defer scope.release();
 
     // Children first, and held for the rest of this call. Each recursion allocates, so a
@@ -2543,7 +2565,7 @@ pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, reg
     const children_ref = scope.holdRef(if (func.children.len == 0)
         Value.absent
     else
-        try ArrayBuffer.init(rt.heap, func.children.len));
+        try ArrayBuffer.init(rt, func.children.len));
     for (func.children) |child| {
         const child_iseq = try encodeWithRegs(mem, rt, child, regs);
         // `.get()` re-derives the buffer, which the recursion above may have moved.
@@ -2578,7 +2600,7 @@ pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, reg
     const consts_ref = scope.holdRef(if (pools.consts.items.len == 0)
         Value.absent
     else
-        try ArrayBuffer.init(rt.heap, pools.consts.items.len));
+        try ArrayBuffer.init(rt, pools.consts.items.len));
     for (pools.consts.items) |k| {
         const val = switch (k) {
             .imm => |v| v,
@@ -2598,7 +2620,7 @@ pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, reg
     const call_infos_ref = scope.holdRef(if (pools.call_infos.items.len == 0)
         Value.absent
     else
-        try ArrayBuffer.init(rt.heap, pools.call_infos.items.len));
+        try ArrayBuffer.init(rt, pools.call_infos.items.len));
     for (pools.call_infos.items) |entry| {
         const val = if (entry.kw_names.len == 0)
             entry.info.toValue()
@@ -2612,13 +2634,13 @@ pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, reg
     const kw_names_ref = scope.holdRef(if (func.kw_names.len == 0)
         Value.absent
     else
-        try ArrayBuffer.init(rt.heap, func.kw_names.len));
+        try ArrayBuffer.init(rt, func.kw_names.len));
     for (func.kw_names) |n| {
         kw_names_ref.get().cast(ArrayBuffer).push(rt.heap, Value.fromSymbolId(try rt.intern(n)));
     }
 
     const iseq = try RISeq.init(
-        rt.heap,
+        rt,
         try rt.intern(func.getName()),
         words.items,
         consts_ref.get(),

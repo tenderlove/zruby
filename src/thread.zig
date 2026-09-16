@@ -11,6 +11,7 @@ const coroutine = @import("coroutine.zig");
 const Value = @import("value.zig").Value;
 const Heap = @import("heap.zig").Heap;
 const RString = @import("string.zig").RString;
+const handle = @import("handle.zig");
 
 pub const RThread = struct {
     header: ObjectHeader,
@@ -28,10 +29,10 @@ pub const RThread = struct {
 
     const Self = @This();
 
-    pub fn init(mem: *Heap, class: Value) !Value {
+    pub fn init(rt: *Runtime, class: Value) !Value {
         if (class == Value.absent) {
             // We're booting the main thread, we don't have classes yet
-            const words = try mem.allocCell(@sizeOf(Self));
+            const words = try rt.heap.allocCell(@sizeOf(Self));
             const thread: *Self = @ptrCast(words.ptr);
             thread.* = .{
                 .header = .{
@@ -45,11 +46,11 @@ pub const RThread = struct {
             };
             return Value.fromHeapPtr(thread);
         } else {
-            const scope = mem.scope();
+            const scope = rt.newScope();
             defer scope.release();
             const cls = scope.holdRef(class);
 
-            const words = try mem.allocCell(@sizeOf(Self));
+            const words = try rt.heap.allocCell(@sizeOf(Self));
             const thread: *Self = @ptrCast(words.ptr);
             thread.* = .{
                 .header = .{
@@ -66,7 +67,7 @@ pub const RThread = struct {
     }
 
     fn threadAlloc(rt: *Runtime, class: Value) Error!Value {
-        return Self.init(rt.heap, class);
+        return Self.init(rt, class);
     }
 
     pub fn initialize(rt: *Runtime) !void {
@@ -75,6 +76,10 @@ pub const RThread = struct {
         // `Thread.new` allocates a `.thread`-layout cell, then runs `Thread#initialize`
         // (in builtin/thread.rb), which spawns the native thread via a Primitive.
         try rt.defineAllocFunc(rt.cThread, threadAlloc);
+    }
+
+    pub fn newScope(self: *RThread) handle.Scope {
+        return self.state.?.ec.scope();
     }
 
     fn castThread(rt: *Runtime, v: Value) Error!*Self {

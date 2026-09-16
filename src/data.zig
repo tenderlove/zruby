@@ -1,6 +1,7 @@
 const std = @import("std");
 const Value = @import("value.zig").Value;
 const Heap = @import("heap.zig").Heap;
+const Runtime = @import("runtime.zig").Runtime;
 const object = @import("object.zig");
 const ObjectHeader = object.ObjectHeader;
 
@@ -33,12 +34,12 @@ pub const RData = extern struct {
     data: ?*anyopaque,
 
     /// Wrap `data` as an instance of `class`.
-    pub fn init(mem: *Heap, class: Value, dtype: *const DataType, data: ?*anyopaque) !Value {
-        const scope = mem.scope();
+    pub fn init(rt: *Runtime, class: Value, dtype: *const DataType, data: ?*anyopaque) !Value {
+        const scope = rt.newScope();
         defer scope.release();
         const cls = scope.holdRef(class);
 
-        const words = try mem.allocCell(@sizeOf(RData));
+        const words = try rt.heap.allocCell(@sizeOf(RData));
         const d: *RData = @ptrCast(words.ptr);
         d.* = .{
             .header = .{ .bits = .{ .layout = .data }, .class = cls.get() },
@@ -46,7 +47,7 @@ pub const RData = extern struct {
             .data = data,
         };
         const v = Value.fromHeapPtr(d);
-        if (dtype.free != null) mem.registerFinalizer(v);
+        if (dtype.free != null) rt.heap.registerFinalizer(v);
         return v;
     }
 
@@ -147,28 +148,28 @@ fn newWrapped(freed_flag: *bool) !*Wrapped {
     return w;
 }
 
+const Process = @import("process.zig").Process;
+
 test "a data object reports its payload's reference slots, and only the references" {
-    const gc = try Gc.init(testing.allocator);
-    var heap = try Heap.init(testing.allocator, gc);
-    defer heap.deinit(testing.allocator);
-    gc.registerHeap(heap);
+    const proc = try Process.init(testing.allocator);
+    defer proc.deinit(testing.allocator);
 
     var freed = false;
     const w = try newWrapped(&freed);
 
-    const scope = heap.scope();
+    const scope = proc.newScope();
     defer scope.release();
 
-    const klass = scope.holdRef(try RClass.init(heap, Value.qnil, Value.absent, Value.absent));
-    const obj = scope.holdRef(try RData.init(heap, klass.get(), &Wrapped.dtype, w));
+    const klass = scope.holdRef(try RClass.init(proc.runtime(), Value.qnil, Value.absent, Value.absent));
+    const obj = scope.holdRef(try RData.init(proc.runtime(), klass.get(), &Wrapped.dtype, w));
 
     // Through `Heap.writeRef`, exactly like a field inside a cell. A payload slot
     // is off-heap, but the *edge* is owned by the data object, and a generational
     // plan reaches it by re-scanning that object out of its remembered set. A raw
     // `w.refs[0] =` here is the bug `-Dgc-verify-barriers` exists to catch.
-    heap.writeRef(obj.get(), &w.refs[0], try RString.init(heap, "a", Value.absent));
-    heap.writeRef(obj.get(), &w.refs[1], Value.fromInt(7)); // an immediate, deliberately
-    heap.writeRef(obj.get(), &w.refs[2], try RString.init(heap, "b", Value.absent));
+    proc.runtime().heap.writeRef(obj.get(), &w.refs[0], try RString.init(proc.runtime(), "a", Value.absent));
+    proc.runtime().heap.writeRef(obj.get(), &w.refs[1], Value.fromInt(7)); // an immediate, deliberately
+    proc.runtime().heap.writeRef(obj.get(), &w.refs[2], try RString.init(proc.runtime(), "b", Value.absent));
 
     var slots: [8]*Value = undefined;
     var count: usize = 0;
@@ -210,23 +211,24 @@ test "a payload's references keep their objects alive, and follow them when they
 
     const gc = try Gc.init(testing.allocator);
     gc.gc_compact = true; // relocate every survivor, so a stale slot is fatal
-    var heap = try Heap.init(testing.allocator, gc);
-    defer heap.deinit(testing.allocator);
+    const proc = try Process.initWithGc(testing.allocator, gc);
+    defer proc.deinit(testing.allocator);
+    const rt = proc.runtime();
+    const heap = rt.heap;
 
     var freed = false;
     const w = try newWrapped(&freed);
 
-    const scope = heap.scope();
+    const scope = proc.newScope();
     defer scope.release();
-    const obj = scope.holdRef(try RData.init(heap, Value.qnil, &Wrapped.dtype, w));
-    heap.writeRef(obj.get(), &w.refs[0], try RString.init(heap, "payload", Value.absent));
+    const obj = scope.holdRef(try RData.init(rt, Value.qnil, &Wrapped.dtype, w));
+    heap.writeRef(obj.get(), &w.refs[0], try RString.init(rt, "payload", Value.absent));
 
     // Nothing but the payload names this string. If `mark` were not traced it
     // would be swept here; if it reported a copy rather than a slot, the
     // relocation below would leave `refs[0]` naming a poisoned cell.
     const before = w.refs[0];
-    var roots = SlotRoots{ .slots = &.{} };
-    _ = gc.collect(heap, &roots);
+    _ = gc.collect(heap, proc.getVm());
 
     const after = obj.get().cast(RData).data.?;
     const moved: *Wrapped = @ptrCast(@alignCast(after));
@@ -238,21 +240,22 @@ test "free runs when the object dies, exactly once, and never for a live one" {
     if (@import("build_options").gc_backend != .zig) return error.SkipZigTest;
 
     const gc = try Gc.init(testing.allocator);
-    var heap = try Heap.init(testing.allocator, gc);
-    defer heap.deinit(testing.allocator);
+    const proc = try Process.initWithGc(testing.allocator, gc);
+    defer proc.deinit(testing.allocator);
+    const rt = proc.runtime();
+    const heap = rt.heap;
 
     const before = Wrapped.frees;
     var live_freed = false;
     var dead_freed = false;
 
-    const scope = heap.scope();
+    const scope = proc.newScope();
     defer scope.release();
-    const live = scope.holdRef(try RData.init(heap, Value.qnil, &Wrapped.dtype, try newWrapped(&live_freed)));
+    const live = scope.holdRef(try RData.init(rt, Value.qnil, &Wrapped.dtype, try newWrapped(&live_freed)));
     // Held by nothing: unreachable the moment it is returned.
-    _ = try RData.init(heap, Value.qnil, &Wrapped.dtype, try newWrapped(&dead_freed));
+    _ = try RData.init(rt, Value.qnil, &Wrapped.dtype, try newWrapped(&dead_freed));
 
-    var roots = SlotRoots{ .slots = &.{} };
-    _ = gc.collect(heap, &roots);
+    _ = gc.collect(heap, proc.getVm());
 
     try testing.expect(dead_freed);
     try testing.expect(!live_freed);
@@ -260,12 +263,11 @@ test "free runs when the object dies, exactly once, and never for a live one" {
 
     // A second collection must not re-free the one already gone, nor free the
     // survivor, which the handle still roots.
-    _ = gc.collect(heap, &roots);
+    _ = gc.collect(heap, proc.getVm());
     try testing.expectEqual(before + 1, Wrapped.frees);
     try testing.expect(!live_freed);
 
-    // ...and the survivor is released at teardown rather than leaked.
-    scope.release();
+    // The survivor is released at scope exit and finalized at teardown rather than leaked.
     _ = live;
 }
 
@@ -274,9 +276,8 @@ test "teardown frees what is still live, and a finalized object is inert" {
 
     var freed = false;
     {
-        const gc = try Gc.init(testing.allocator);
-        var heap = try Heap.init(testing.allocator, gc);
-        const obj = try RData.init(heap, Value.qnil, &Wrapped.dtype, try newWrapped(&freed));
+        const proc = try Process.init(testing.allocator);
+        const obj = try RData.init(proc.runtime(), Value.qnil, &Wrapped.dtype, try newWrapped(&freed));
 
         // Freeing by hand leaves the object safe to keep using: no payload, so no
         // references and no size, and a second free is a no-op.
@@ -293,32 +294,28 @@ test "teardown frees what is still live, and a finalized object is inert" {
             }
         }.f);
         try testing.expectEqual(0, count); // classless, payload gone
-
-        heap.deinit(testing.allocator);
+        proc.deinit(testing.allocator);
     }
 
     // A second object, never freed by hand, released by `Gc.deinit` instead.
     var teardown_freed = false;
     {
-        const gc = try Gc.init(testing.allocator);
-        var heap = try Heap.init(testing.allocator, gc);
-        _ = try RData.init(heap, Value.qnil, &Wrapped.dtype, try newWrapped(&teardown_freed));
-        heap.deinit(testing.allocator);
+        const proc = try Process.init(testing.allocator);
+        defer proc.deinit(testing.allocator);
+        _ = try RData.init(proc.runtime(), Value.qnil, &Wrapped.dtype, try newWrapped(&teardown_freed));
     }
     try testing.expect(teardown_freed);
 }
 
 test "a type with no vtable traces nothing, sizes as zero, and needs no finalizer" {
-    const gc = try Gc.init(testing.allocator);
-    var heap = try Heap.init(testing.allocator, gc);
-    defer heap.deinit(testing.allocator);
-    gc.registerHeap(heap);
+    const proc = try Process.init(testing.allocator);
+    defer proc.deinit(testing.allocator);
 
-    const scope = heap.scope();
+    const scope = proc.newScope();
     defer scope.release();
 
     var borrowed: u64 = 0xfeed;
-    const obj = scope.holdRef(try RData.init(heap, Value.qnil, &Inert.dtype, &borrowed));
+    const obj = scope.holdRef(try RData.init(proc.runtime(), Value.qnil, &Inert.dtype, &borrowed));
 
     try testing.expectEqual(@sizeOf(RData), object.sizeOf(obj.get()));
     try testing.expectEqual(0, RData.memsize(obj.get()));

@@ -451,7 +451,7 @@ fn boolValue(b: bool) Value {
 
 /// Builds `[a, b, c]`. Every caller here passes immediates, so nothing needs holding.
 fn tuple(rt: *Runtime, items: []const Value) RtError!Value {
-    const arr = try RArray.init(rt.heap, items.len, rt.cArray);
+    const arr = try RArray.init(rt, items.len, rt.cArray);
     for (items) |v| arr.cast(RArray).pushPresized(rt.heap, v);
     return arr;
 }

@@ -142,7 +142,7 @@ pub const REncoding = struct {
 
     /// `Encoding.list`
     fn list(rt: *Runtime, _: Value) Error!Value {
-        const scope = rt.heap.scope();
+        const scope = rt.newScope();
         defer scope.release();
         const out = scope.holdRef(try rt.newArray(count));
         for (0..count) |i| {
@@ -153,20 +153,20 @@ pub const REncoding = struct {
 
     /// `Encoding.name_list`
     fn nameList(rt: *Runtime, _: Value) Error!Value {
-        const scope = rt.heap.scope();
+        const scope = rt.newScope();
         defer scope.release();
         const out = scope.holdRef(try rt.newArray(table.names.len));
         for (table.names) |n| {
-            try out.get().cast(RArray).push(rt.heap, try rt.newString(n.name));
+            try out.get().cast(RArray).push(rt, try rt.newString(n.name));
         }
         return out.get();
     }
 
     /// `Encoding.aliases` — alias name => the name it resolves to.
     fn aliasHash(rt: *Runtime, _: Value) Error!Value {
-        const scope = rt.heap.scope();
+        const scope = rt.newScope();
         defer scope.release();
-        const h = scope.holdRef(try RHash.init(rt.heap, table.aliases.len, rt.cHash));
+        const h = scope.holdRef(try RHash.init(rt, table.aliases.len, rt.cHash));
         for (table.aliases) |a| {
             const k = scope.holdRef(try rt.newString(a.name));
             const v = try rt.newString(name(a.index));
@@ -182,13 +182,13 @@ pub const REncoding = struct {
     /// `#names`
     fn encNames(rt: *Runtime, recv: Value) Error!Value {
         const idx = try indexOrRaise(rt, recv);
-        const scope = rt.heap.scope();
+        const scope = rt.newScope();
         defer scope.release();
         const out = scope.holdRef(try rt.newArray(4));
-        try out.get().cast(RArray).push(rt.heap, try rt.newString(name(idx)));
+        try out.get().cast(RArray).push(rt, try rt.newString(name(idx)));
         for (table.aliases) |a| {
             if (a.index != idx) continue;
-            try out.get().cast(RArray).push(rt.heap, try rt.newString(a.name));
+            try out.get().cast(RArray).push(rt, try rt.newString(a.name));
         }
         return out.get();
     }
@@ -241,7 +241,7 @@ pub const REncoding = struct {
         rt.eEncodingError = try rt.defineClass("EncodingError", rt.eStandardError);
         rt.eCompatibilityError = try rt.defineClassUnder(rt.cEncoding, "CompatibilityError", rt.eEncodingError);
 
-        const scope = rt.heap.scope();
+        const scope = rt.newScope();
         defer scope.release();
         const objs = scope.holdRef(try rt.newArray(count));
         // Published before the loop so a collection triggered by one of the
@@ -252,8 +252,8 @@ pub const REncoding = struct {
             // `RData.init` allocates. Root its result before forming the array
             // receiver: a compacting collection moves `objs`, invalidating any
             // `RArray` pointer obtained before that allocation.
-            const encoding = scope.holdRef(try RData.init(rt.heap, rt.cEncoding, &encoding_data_type, cell));
-            try objs.get().cast(RArray).push(rt.heap, encoding.get());
+            const encoding = scope.holdRef(try RData.init(rt, rt.cEncoding, &encoding_data_type, cell));
+            try objs.get().cast(RArray).push(rt, encoding.get());
         }
         rt.encodings = objs.get();
 
@@ -334,27 +334,32 @@ test "compatible: whichever side is pure ASCII yields to the other" {
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
-    const ascii = try str(vm, "abc", .utf_8);
-    const utf8 = try str(vm, "caf\xc3\xa9", .utf_8);
-    const bin = try str(vm, "\xff\xfe", .ascii_8bit);
-    const empty = try str(vm, "", .ascii_8bit);
-    const latin = try str(vm, "\xe9", .iso_8859_1);
+    // Held: every `str` after the first allocates, and a moving collector relocates (or,
+    // for an unrooted value, reclaims) the ones made before it.
+    const scope = vm.newScope();
+    defer scope.release();
 
-    try testing.expectEqual(Index.utf_8, compatible(ascii, utf8).?);
+    const ascii = scope.holdRef(try str(vm, "abc", .utf_8));
+    const utf8 = scope.holdRef(try str(vm, "caf\xc3\xa9", .utf_8));
+    const bin = scope.holdRef(try str(vm, "\xff\xfe", .ascii_8bit));
+    const empty = scope.holdRef(try str(vm, "", .ascii_8bit));
+    const latin = scope.holdRef(try str(vm, "\xe9", .iso_8859_1));
+
+    try testing.expectEqual(Index.utf_8, compatible(ascii.get(), utf8.get()).?);
     // 7-bit on the left, so the binary side wins even though it is the operand.
-    try testing.expectEqual(Index.ascii_8bit, compatible(ascii, bin).?);
-    try testing.expectEqual(Index.ascii_8bit, compatible(bin, ascii).?);
+    try testing.expectEqual(Index.ascii_8bit, compatible(ascii.get(), bin.get()).?);
+    try testing.expectEqual(Index.ascii_8bit, compatible(bin.get(), ascii.get()).?);
     // An empty right operand never forces anything...
-    try testing.expectEqual(Index.utf_8, compatible(utf8, empty).?);
+    try testing.expectEqual(Index.utf_8, compatible(utf8.get(), empty.get()).?);
     // ...but an empty *left* one still wins when the right side is ASCII-only,
     // which is the asymmetry in `enc_compatible_latter`, not a slip here.
-    try testing.expectEqual(Index.ascii_8bit, compatible(empty, ascii).?);
+    try testing.expectEqual(Index.ascii_8bit, compatible(empty.get(), ascii.get()).?);
     // Two non-ASCII strings in different encodings have no common reading.
-    try testing.expectEqual(null, compatible(utf8, bin));
-    try testing.expectEqual(null, compatible(utf8, latin));
+    try testing.expectEqual(null, compatible(utf8.get(), bin.get()));
+    try testing.expectEqual(null, compatible(utf8.get(), latin.get()));
     // Neither does anything at all with a non-ASCII-compatible encoding.
-    const be = try str(vm, "\x00a", .utf_16be);
-    try testing.expectEqual(null, compatible(ascii, be));
+    const be = scope.holdRef(try str(vm, "\x00a", .utf_16be));
+    try testing.expectEqual(null, compatible(ascii.get(), be.get()));
 }
 
 test "comparable is weaker than compatible" {
@@ -362,19 +367,24 @@ test "comparable is weaker than compatible" {
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
-    const bin = try str(vm, "\xff", .ascii_8bit);
-    const latin = try str(vm, "\xff", .iso_8859_1);
-    const ascii = try str(vm, "a", .utf_8);
-    const binascii = try str(vm, "a", .ascii_8bit);
+    // Held: each `str` allocates, and under a moving collector that relocates (or, for
+    // an unrooted value, reclaims) the strings made before it. The handles follow.
+    const scope = vm.newScope();
+    defer scope.release();
+
+    const bin = scope.holdRef(try str(vm, "\xff", .ascii_8bit));
+    const latin = scope.holdRef(try str(vm, "\xff", .iso_8859_1));
+    const ascii = scope.holdRef(try str(vm, "a", .utf_8));
+    const binascii = scope.holdRef(try str(vm, "a", .ascii_8bit));
 
     // Same bytes, two encodings, neither 7-bit: not the same string.
-    try testing.expect(!bin.comparableTo(latin));
+    try testing.expect(!bin.get().comparableTo(latin.get()));
     // Same bytes, one of them 7-bit and both encodings ASCII-compatible: equal,
     // even though `compatible` would still have to pick a side.
-    try testing.expect(ascii.comparableTo(binascii));
+    try testing.expect(ascii.get().comparableTo(binascii.get()));
     // An empty operand compares with anything, including an incompatible encoding.
-    const be = try str(vm, "", .utf_16be);
-    try testing.expect(be.comparableTo(bin));
+    const be = scope.holdRef(try str(vm, "", .utf_16be));
+    try testing.expect(be.get().comparableTo(bin.get()));
 }
 
 test "built-in indices match CRuby and round-trip through names" {

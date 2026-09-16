@@ -28,7 +28,7 @@ pub fn builtinLoadFile(rt: *Runtime, args: []const Value) Error!Value {
 
     const vm = rt.vm;
 
-    const scope = rt.heap.scope();
+    const scope = rt.newScope();
     defer scope.release();
     // Held across `newFrameEntry`, which allocates.
     const iseq = scope.holdRef(Compiler.compileStringNamed(rt.mem, rt, src, path) catch |err| switch (err) {
@@ -157,7 +157,7 @@ pub fn builtinFindFeature(rt: *Runtime, args: []const Value) Error!Value {
 
     if (isPathish(feature)) return resolve(rt, feature);
 
-    const scope = rt.heap.scope();
+    const scope = rt.newScope();
     defer scope.release();
     const load_path = scope.holdRef(rt.globalGet(try rt.intern("$LOAD_PATH")));
     if (!load_path.get().isArray()) return .qnil;

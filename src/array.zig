@@ -19,7 +19,7 @@ pub const RArray = struct {
 
     /// `Array.allocate`: an empty array belonging to the class it was handed.
     fn arrayAlloc(rt: *Runtime, class: Value) Error!Value {
-        return RArray.init(rt.heap, initial_cap, class);
+        return RArray.init(rt, initial_cap, class);
     }
 
     /// `Array#length`
@@ -36,16 +36,16 @@ pub const RArray = struct {
     /// `Array#<<`
     fn arrayPush(rt: *Runtime, recv: Value, v: Value) Error!Value {
         if (recv.isFrozen()) return rt.raiseFrozen(recv);
-        const scope = rt.heap.scope();
+        const scope = rt.newScope();
         defer scope.release();
         const held = scope.holdRef(recv);
-        try held.get().cast(Self).push(rt.heap, v);
+        try held.get().cast(Self).push(rt, v);
         return held.get();
     }
 
     /// `Array#dup`: a shallow, mutable copy.
     fn arrayDup(rt: *Runtime, recv: Value) Error!Value {
-        return RArray.dup(rt.heap, recv);
+        return RArray.dup(rt, recv);
     }
 
     /// `Array#pop`: remove and return the last element, or nil when empty.
@@ -61,12 +61,12 @@ pub const RArray = struct {
     /// `Array#[]=`
     fn arraySet(rt: *Runtime, recv: Value, index: Value, v: Value) Error!Value {
         if (recv.isFrozen()) return rt.raiseFrozen(recv);
-        return recv.cast(Self).put(rt.heap, index, v);
+        return recv.cast(Self).put(rt, index, v);
     }
 
     /// `Array#delete`
     fn arrayDelete(rt: *Runtime, recv: Value, item: Value) Error!Value {
-        const scope = rt.heap.scope();
+        const scope = rt.newScope();
         defer scope.release();
         const arr = scope.hold(Self, recv);
         const target = scope.holdRef(item);
@@ -95,7 +95,7 @@ pub const RArray = struct {
 
     /// `Array#include?`
     fn arrayIncludes(rt: *Runtime, recv: Value, item: Value) Error!Value {
-        const scope = rt.heap.scope();
+        const scope = rt.newScope();
         defer scope.release();
         const arr = scope.hold(Self, recv);
         const target = scope.holdRef(item);
@@ -120,32 +120,32 @@ pub const RArray = struct {
         try rt.defineMethod(rt.cArray, "include?", arrayIncludes);
     }
 
-    pub fn init(mem: *Heap, cap: usize, class: Value) !Value {
-        const scope = mem.scope();
+    pub fn init(rt: *Runtime, cap: usize, class: Value) !Value {
+        const scope = rt.newScope();
         defer scope.release();
         const cls = scope.holdRef(class);
 
-        const buf_ref = scope.holdRef(try ArrayBuffer.init(mem, cap));
+        const buf_ref = scope.holdRef(try ArrayBuffer.init(rt, cap));
 
-        const arr_words = try mem.allocCell(@sizeOf(RArray));
+        const arr_words = try rt.heap.allocCell(@sizeOf(RArray));
         const arr: *RArray = @ptrCast(arr_words.ptr);
         arr.header = .{ .bits = .{ .layout = .array }, .class = cls.get() };
-        mem.writeRef(Value.fromHeapPtr(arr), &arr.buf, buf_ref.get());
+        rt.heap.writeRef(Value.fromHeapPtr(arr), &arr.buf, buf_ref.get());
         return Value.fromHeapPtr(arr);
     }
 
-    pub fn dup(mem: *Heap, src: Value) !Value {
-        const scope = mem.scope();
+    pub fn dup(rt: *Runtime, src: Value) !Value {
+        const scope = rt.newScope();
         defer scope.release();
         const from = scope.hold(Self, src);
         const n = from.ptr().len();
 
         // Presize to exactly `n` so copying the elements never reallocates the
         // destination buffer — the run of `pushPresized`s stays allocation-free.
-        const out = scope.hold(Self, try RArray.init(mem, n, from.ptr().header.class));
+        const out = scope.hold(Self, try RArray.init(rt, n, from.ptr().header.class));
         var i: usize = 0;
         while (i < n) : (i += 1) {
-            out.ptr().pushPresized(mem, from.ptr().buffer().get(i));
+            out.ptr().pushPresized(rt.heap, from.ptr().buffer().get(i));
         }
         return out.get();
     }
@@ -158,14 +158,14 @@ pub const RArray = struct {
         return self.buffer().slice();
     }
 
-    pub fn push(self: *const RArray, heap: *Heap, v: Value) !void {
-        const scope = heap.scope();
+    pub fn push(self: *const RArray, rt: *Runtime, v: Value) !void {
+        const scope = rt.newScope();
         defer scope.release();
         const arr = scope.hold(RArray, Value.fromHeapPtr(@constCast(self)));
         const hv = scope.holdRef(v);
 
-        try arr.ptr().ensureCapacity(heap, arr.ptr().len() + 1);
-        arr.ptr().buffer().push(heap, hv.get());
+        try arr.ptr().ensureCapacity(rt, arr.ptr().len() + 1);
+        arr.ptr().buffer().push(rt.heap, hv.get());
     }
 
     /// Append without growing: the caller sized the array with `init`. Allocates
@@ -195,7 +195,7 @@ pub const RArray = struct {
         }
     }
 
-    pub fn put(self: *const RArray, heap: *Heap, idx: Value, v: Value) Error!Value {
+    pub fn put(self: *const RArray, rt: *Runtime, idx: Value, v: Value) Error!Value {
         // Only integer indices for now; a Float or Range index is a later feature.
         if (!idx.isFixnum()) return error.NotImplemented;
 
@@ -206,22 +206,22 @@ pub const RArray = struct {
 
         const i: usize = @intCast(signed);
 
-        const scope = heap.scope();
+        const scope = rt.newScope();
         defer scope.release();
         const arr = scope.hold(RArray, Value.fromHeapPtr(@constCast(self)));
         const hv = scope.holdRef(v);
 
         // Room for `i + 1` elements: index `i` needs slot `i` to exist.
-        try arr.ptr().ensureCapacity(heap, i + 1);
+        try arr.ptr().ensureCapacity(rt, i + 1);
         // Re-derive: growth (and rooting `v`) may have collected and moved cells.
-        arr.ptr().buffer().put(heap, i, hv.get());
+        arr.ptr().buffer().put(rt.heap, i, hv.get());
         return hv.get();
     }
 
-    fn ensureCapacity(self: *const RArray, heap: *Heap, min_cap: usize) !void {
+    fn ensureCapacity(self: *const RArray, rt: *Runtime, min_cap: usize) !void {
         if (self.buffer().cap >= min_cap) return;
 
-        const scope = heap.scope();
+        const scope = rt.newScope();
         defer scope.release();
         const arr = scope.hold(RArray, Value.fromHeapPtr(@constCast(self)));
 
@@ -230,15 +230,15 @@ pub const RArray = struct {
 
         // Allocating the fresh buffer may collect and move `arr`, so read the old
         // buffer's contents only after re-deriving through the handle.
-        const fresh = scope.holdRef(try ArrayBuffer.init(heap, new_cap));
+        const fresh = scope.holdRef(try ArrayBuffer.init(rt, new_cap));
         const src = arr.ptr().buffer();
         const dst = fresh.get().cast(ArrayBuffer);
         for (src.slice(), 0..) |elem, i| {
-            heap.writeRef(fresh.get(), &dst.items()[i], elem);
+            rt.heap.writeRef(fresh.get(), &dst.items()[i], elem);
         }
         dst.len = src.len;
 
-        heap.writeRef(arr.get(), &arr.ptr().buf, fresh.get());
+        rt.heap.writeRef(arr.get(), &arr.ptr().buf, fresh.get());
     }
 
     pub fn builtinAryAtEnd(_: *Runtime, args: []const Value) Error!Value {
@@ -262,10 +262,10 @@ pub const RArray = struct {
     /// fold trailing args onto a splat Array (`foo(1, *a, 2)`), always on a fresh
     /// dup, so no frozen check is needed.
     pub fn builtinAryPush(rt: *Runtime, args: []const Value) Error!Value {
-        const scope = rt.heap.scope();
+        const scope = rt.newScope();
         defer scope.release();
         const arr = scope.hold(Self, args[0]);
-        try arr.ptr().push(rt.heap, args[1]);
+        try arr.ptr().push(rt, args[1]);
         return arr.get();
     }
 };
@@ -277,8 +277,8 @@ pub const ArrayBuffer = struct {
 
     /// Allocate an empty buffer with room for `cap` slots. The caller is
     /// responsible for rooting the result before its next allocation
-    pub fn init(mem: *Heap, cap: usize) !Value {
-        const words = try mem.allocCell(ArrayBuffer.cellSize(cap));
+    pub fn init(rt: *Runtime, cap: usize) !Value {
+        const words = try rt.heap.allocCell(ArrayBuffer.cellSize(cap));
         const buf: *ArrayBuffer = @ptrCast(words.ptr);
         buf.* = .{ .header = .{ .bits = .{ .layout = .array_buffer } }, .len = 0, .cap = cap };
         return Value.fromHeapPtr(buf);

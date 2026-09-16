@@ -106,7 +106,7 @@ pub const RRegexp = struct {
         if (msg.len != 0) return raiseBadPattern(rt, msg, src, opts);
         const reg = compiled;
 
-        const scope = rt.heap.scope();
+        const scope = rt.newScope();
         defer scope.release();
         const held = scope.holdRef(src);
 
@@ -272,7 +272,7 @@ pub const RMatchData = struct {
     pub fn init(rt: *Runtime, re: Value, subject: Value, region: *const c.OnigRegion) Error!Value {
         const n: usize = @intCast(region.num_regs);
 
-        const scope = rt.heap.scope();
+        const scope = rt.newScope();
         defer scope.release();
         const held_re = scope.holdRef(re);
         // Frozen up front, so the cell below is the only one that has to be held
@@ -366,7 +366,7 @@ pub fn reverseMatch(rt: *Runtime, pattern: Value, subject: Value, want: MatchWan
         if (!pattern.isString()) {
             return rt.raisef(rt.eTypeError, "wrong argument type {s} (expected Regexp)", .{rt.nameOfClassOf(pattern)});
         }
-        const scope = rt.heap.scope();
+        const scope = rt.newScope();
         defer scope.release();
         const held = scope.holdRef(subject);
         const src = try rt.dupFrozenString(pattern);
@@ -663,7 +663,7 @@ pub fn scan(rt: *Runtime, recv: Value, pattern: Value) Error!Value {
         pos = if (end == beg) end + stepOver(hay, end, idx, cr) else end;
     }
 
-    const scope = rt.heap.scope();
+    const scope = rt.newScope();
     defer scope.release();
     const subject = scope.holdRef(recv);
     const arr = scope.holdRef(try rt.newArray(found.items.len));
@@ -675,11 +675,11 @@ pub fn scan(rt: *Runtime, recv: Value, pattern: Value) Error!Value {
             const inner = scope.holdRef(try rt.newArray(ngroups - 1));
             for (groups.items[i * (ngroups - 1) ..][0 .. ngroups - 1]) |g| {
                 const v = if (g[0] > g[1]) Value.qnil else try RString.substr(rt, subject.get(), g[0], g[1] - g[0]);
-                try inner.get().cast(RArray).push(rt.heap, v);
+                try inner.get().cast(RArray).push(rt, v);
             }
             break :blk inner.get();
         };
-        try arr.get().cast(RArray).push(rt.heap, item);
+        try arr.get().cast(RArray).push(rt, item);
     }
     return arr.get();
 }
@@ -707,13 +707,13 @@ pub fn split(rt: *Runtime, recv: Value, pattern: Value, limit: i64) Error!Value 
             _ = found.pop();
         }
     }
-    const scope = rt.heap.scope();
+    const scope = rt.newScope();
     defer scope.release();
     const subject = scope.holdRef(recv);
     const arr = scope.holdRef(try rt.newArray(found.items.len));
     for (found.items) |r| {
         const v = if (r[0] > r[1]) Value.qnil else try RString.substr(rt, subject.get(), r[0], r[1] - r[0]);
-        try arr.get().cast(RArray).push(rt.heap, v);
+        try arr.get().cast(RArray).push(rt, v);
     }
     return arr.get();
 }
@@ -891,7 +891,7 @@ fn mdCaptures(rt: *Runtime, recv: Value) Error!Value {
 /// Groups `first..` as an Array. Held across each `substr`, which allocates.
 fn groupArray(rt: *Runtime, md: *RMatchData, first: usize) Error!Value {
     const n = md.num_regs;
-    const scope = rt.heap.scope();
+    const scope = rt.newScope();
     defer scope.release();
     const held_md = scope.holdRef(Value.fromHeapPtr(md));
     const out = scope.holdRef(try rt.newArray(n - @min(n, first)));
@@ -899,7 +899,7 @@ fn groupArray(rt: *Runtime, md: *RMatchData, first: usize) Error!Value {
     var i = first;
     while (i < n) : (i += 1) {
         const s = try held_md.get().cast(RMatchData).group(rt, i);
-        try out.get().cast(RArray).push(rt.heap, s);
+        try out.get().cast(RArray).push(rt, s);
     }
     return out.get();
 }

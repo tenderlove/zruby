@@ -65,30 +65,30 @@ pub const RMethodDef = struct {
 
     /// A frame-special method (see `Kind`). Holds no references and no code of
     /// its own — the kind byte is the entire payload.
-    pub fn initFrameSpecial(mem: *Heap, kind: Kind, arty: i32, original_id: SymbolId) !Value {
+    pub fn initFrameSpecial(rt: *Runtime, kind: Kind, arty: i32, original_id: SymbolId) !Value {
         std.debug.assert(kind == .block_given or kind == .block_call or kind == .send);
-        return Value.fromHeapPtr(try alloc(mem, kind, .{ .none = 0 }, arty, original_id));
+        return Value.fromHeapPtr(try alloc(rt, kind, .{ .none = 0 }, arty, original_id));
     }
 
     /// A native method. Holds no references, so nothing to root across the allocation.
-    pub fn initNative(mem: *Heap, fn_addr: usize, arty: i32, original_id: SymbolId) !Value {
-        return Value.fromHeapPtr(try alloc(mem, .native, .{ .func = fn_addr }, arty, original_id));
+    pub fn initNative(rt: *Runtime, fn_addr: usize, arty: i32, original_id: SymbolId) !Value {
+        return Value.fromHeapPtr(try alloc(rt, .native, .{ .func = fn_addr }, arty, original_id));
     }
 
-    pub fn initZSuper(mem: *Heap, original_id: SymbolId) !Value {
-        return Value.fromHeapPtr(try alloc(mem, .zsuper, .{ .none = 0 }, 0, original_id));
+    pub fn initZSuper(rt: *Runtime, original_id: SymbolId) !Value {
+        return Value.fromHeapPtr(try alloc(rt, .zsuper, .{ .none = 0 }, 0, original_id));
     }
 
     /// A Ruby method. Both references are the caller's by-value copies, invisible to
     /// the collector, and `alloc` below may move what they point at — held, then
     /// read back, the same shape as `RCRef.init`.
-    pub fn initISeq(mem: *Heap, seq_v: Value, cref: Value, original_id: SymbolId) !Value {
-        const scope = mem.scope();
+    pub fn initISeq(rt: *Runtime, seq_v: Value, cref: Value, original_id: SymbolId) !Value {
+        const scope = rt.newScope();
         defer scope.release();
         const seq = scope.holdRef(seq_v);
         const cr = scope.holdRef(cref);
 
-        const d = try alloc(mem, .iseq, .{ .none = 0 }, 0, original_id);
+        const d = try alloc(rt, .iseq, .{ .none = 0 }, 0, original_id);
         // Read back *after* the allocation, which is the whole reason the two
         // reference fields are filled here rather than passed in.
         d.code = .{ .iseq = seq.get() };
@@ -98,8 +98,8 @@ pub const RMethodDef = struct {
 
     /// The cell. `.iseq` passes `none` and fills `code` in once its handles have
     /// survived this call.
-    fn alloc(mem: *Heap, kind: Kind, code: Code, arty: i32, original_id: SymbolId) !*RMethodDef {
-        const words = try mem.allocCell(@sizeOf(RMethodDef));
+    fn alloc(rt: *Runtime, kind: Kind, code: Code, arty: i32, original_id: SymbolId) !*RMethodDef {
+        const words = try rt.heap.allocCell(@sizeOf(RMethodDef));
         const d: *RMethodDef = @ptrCast(words.ptr);
         d.* = .{
             .header = .{ .bits = .{ .layout = .method_def } },
@@ -143,13 +143,13 @@ pub const RMethod = struct {
 
     /// Both references are the caller's by-value copies, invisible to the collector,
     /// and `allocCell` below may move what they point at — held, then read back.
-    pub fn init(mem: *Heap, def: Value, owner: Value, name: SymbolId, visibility: Visibility, builtin: bool) !Value {
-        const scope = mem.scope();
+    pub fn init(rt: *Runtime, def: Value, owner: Value, name: SymbolId, visibility: Visibility, builtin: bool) !Value {
+        const scope = rt.newScope();
         defer scope.release();
         const d = scope.holdRef(def);
         const own = scope.holdRef(owner);
 
-        const words = try mem.allocCell(@sizeOf(RMethod));
+        const words = try rt.heap.allocCell(@sizeOf(RMethod));
         const m: *RMethod = @ptrCast(words.ptr);
         m.* = .{
             .header = .{ .bits = .{ .layout = .method } },
@@ -180,7 +180,7 @@ pub const RMethod = struct {
     /// Both are read out of the cell and held: the body can collect, and the bound
     /// receiver may be reachable through this cell and nowhere else.
     fn doCall(rt: *Runtime, recv: Value, args: []const Value) runtime.Error!Value {
-        const scope = rt.heap.scope();
+        const scope = rt.newScope();
         defer scope.release();
         const target = scope.holdRef(recv.cast(RMethodObj).recv);
         const entry = scope.holdRef(recv.cast(RMethodObj).entry);
@@ -205,7 +205,7 @@ pub const RMethod = struct {
     }
 
     fn objMethod(rt: *Runtime, recv: Value, name: Value) runtime.Error!Value {
-        const scope = rt.heap.scope();
+        const scope = rt.newScope();
         defer scope.release();
         const obj = scope.holdRef(recv);
         const id = try rt.nameArgToId(name);
@@ -222,7 +222,7 @@ pub const RMethod = struct {
         );
 
         return RMethodObj.init(
-            rt.heap,
+            rt,
             rt.cMethod,
             obj.get(),
             rt.realClassOf(obj.get()),
@@ -243,8 +243,8 @@ pub const RMethodObj = struct {
     owner: Value,
     entry: Value,
 
-    pub fn init(mem: *Heap, class: Value, recv: Value, klass: Value, owner: Value, entry: Value) !Value {
-        const scope = mem.scope();
+    pub fn init(rt: *Runtime, class: Value, recv: Value, klass: Value, owner: Value, entry: Value) !Value {
+        const scope = rt.newScope();
         defer scope.release();
         const cls = scope.holdRef(class);
         const rc = scope.holdRef(recv);
@@ -252,7 +252,7 @@ pub const RMethodObj = struct {
         const ow = scope.holdRef(owner);
         const en = scope.holdRef(entry);
 
-        const words = try mem.allocCell(@sizeOf(RMethodObj));
+        const words = try rt.heap.allocCell(@sizeOf(RMethodObj));
         const m: *RMethodObj = @ptrCast(words.ptr);
         m.* = .{
             .header = .{ .bits = .{ .layout = .bound_method }, .class = cls.get() },
@@ -278,15 +278,15 @@ pub const RCRef = struct {
     next: Value,
     visibility: RMethod.Visibility,
 
-    pub fn init(mem: *Heap, class_or_self: Value, next: Value, visibility: RMethod.Visibility) !Value {
+    pub fn init(rt: *Runtime, class_or_self: Value, next: Value, visibility: RMethod.Visibility) !Value {
         // Both arguments are the caller's by-value copies, invisible to the collector,
         // and `allocCell` below may move what they point at. Held, then read back.
-        const scope = mem.scope();
+        const scope = rt.newScope();
         defer scope.release();
         const cos = scope.holdRef(class_or_self);
         const nxt = scope.holdRef(next);
 
-        const words = try mem.allocCell(@sizeOf(RCRef));
+        const words = try rt.heap.allocCell(@sizeOf(RCRef));
         const cref: *RCRef = @ptrCast(words.ptr);
         cref.* = .{
             .header = .{ .bits = .{ .layout = .cref } },
@@ -324,8 +324,8 @@ pub const RBlock = struct {
     /// so it is held like the rest (`holdRef` passes immediates through untouched).
     /// `class` is `Proc` so a block that escapes as a value dispatches `#call`;
     /// blocks that only serve `yield` never read it.
-    pub fn init(mem: *Heap, class: Value, iseq: Value, cref: Value, self_v: Value, block: Value, ep: Value) !Value {
-        const scope = mem.scope();
+    pub fn init(rt: *Runtime, class: Value, iseq: Value, cref: Value, self_v: Value, block: Value, ep: Value) !Value {
+        const scope = rt.newScope();
         defer scope.release();
         const cls = scope.holdRef(class);
         const seq = scope.holdRef(iseq);
@@ -334,7 +334,7 @@ pub const RBlock = struct {
         const blk = scope.holdRef(block);
         const en = scope.holdRef(ep);
 
-        const words = try mem.allocCell(@sizeOf(RBlock));
+        const words = try rt.heap.allocCell(@sizeOf(RBlock));
         const b: *RBlock = @ptrCast(words.ptr);
         b.* = .{
             .header = .{ .bits = .{ .layout = .block }, .class = cls.get() },

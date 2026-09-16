@@ -15,6 +15,7 @@ const SymbolId = symbol.SymbolId;
 
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
+const Process = @import("process.zig").Process;
 
 pub const CatchKind = enum(u16) { rescue, ensure };
 
@@ -138,7 +139,7 @@ pub const RISeq = struct {
     const Self = @This();
 
     pub fn init(
-        mem: *Heap,
+        rt: *Runtime,
         name: SymbolId,
         words: []const u64,
         consts: Value,
@@ -151,7 +152,7 @@ pub const RISeq = struct {
         arity: Arity,
         class: Value,
     ) !Value {
-        const scope = mem.scope();
+        const scope = rt.newScope();
         defer scope.release();
         const k = scope.holdRef(consts);
         const c = scope.holdRef(children);
@@ -159,7 +160,7 @@ pub const RISeq = struct {
         const kw = scope.holdRef(kw_names);
         const cls = scope.holdRef(class);
 
-        const cell = try mem.allocCell(RISeq.cellSize(
+        const cell = try rt.heap.allocCell(RISeq.cellSize(
             words.len,
             catches.len,
             symbols.len,
@@ -185,10 +186,10 @@ pub const RISeq = struct {
         @memcpy(obj.symbolIds(), symbols);
         @memcpy(obj.originProgram(), origins.program);
         @memcpy(obj.nodeProgram(), origins.node_program);
-        mem.writeRef(Value.fromHeapPtr(obj), &obj.consts, k.get());
-        mem.writeRef(Value.fromHeapPtr(obj), &obj.children, c.get());
-        mem.writeRef(Value.fromHeapPtr(obj), &obj.call_infos, ci.get());
-        mem.writeRef(Value.fromHeapPtr(obj), &obj.kw_names, kw.get());
+        rt.heap.writeRef(Value.fromHeapPtr(obj), &obj.consts, k.get());
+        rt.heap.writeRef(Value.fromHeapPtr(obj), &obj.children, c.get());
+        rt.heap.writeRef(Value.fromHeapPtr(obj), &obj.call_infos, ci.get());
+        rt.heap.writeRef(Value.fromHeapPtr(obj), &obj.kw_names, kw.get());
         return Value.fromHeapPtr(obj);
     }
 
@@ -337,9 +338,8 @@ fn lineAt(iseq: Value, pc: usize) ?u32 {
 }
 
 test "an ISeq's four inline regions size independently" {
-    const gc = try Gc.init(testing.allocator);
-    var heap = try Heap.init(testing.allocator, gc);
-    defer heap.deinit(testing.allocator);
+    const proc = try Process.init(testing.allocator);
+    defer proc.deinit(testing.allocator);
 
     const words = [_]u64{ 0, 0, 0, 0 };
     const syms = [_]SymbolId{ @fromBackingInt(@intCast(1)), @fromBackingInt(@intCast(2)), @fromBackingInt(@intCast(3)) };
@@ -354,52 +354,58 @@ test "an ISeq's four inline regions size independently" {
     try program.row(testing.allocator, .{ .pc = 3, .line = 9, .column = 0 });
     const none = Value.absent;
 
-    const small = try RISeq.init(heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, syms[0..1], &.{}, none, none, .{}, .{}, none);
-    const more_words = try RISeq.init(heap, @fromBackingInt(@intCast(0)), words[0..4], none, none, syms[0..1], &.{}, none, none, .{}, .{}, none);
-    const more_syms = try RISeq.init(heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, syms[0..3], &.{}, none, none, .{}, .{}, none);
-    const with_rows = try RISeq.init(heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, syms[0..1], rows[0..2], none, none, .{}, .{}, none);
-    const with_origins = try RISeq.init(heap, @fromBackingInt(@intCast(0)), words[0..4], none, none, syms[0..1], rows[0..2], none, none, .{
+    // Held: each `RISeq.init` allocates, and under a moving collector that relocates (or,
+    // for an unrooted value, reclaims) every ISeq made before it — and they are all read
+    // back after the last one is built.
+    const scope = proc.newScope();
+    defer scope.release();
+
+    const small = scope.holdRef(try RISeq.init(proc.runtime(), @fromBackingInt(@intCast(0)), words[0..1], none, none, syms[0..1], &.{}, none, none, .{}, .{}, none));
+    const more_words = scope.holdRef(try RISeq.init(proc.runtime(), @fromBackingInt(@intCast(0)), words[0..4], none, none, syms[0..1], &.{}, none, none, .{}, .{}, none));
+    const more_syms = scope.holdRef(try RISeq.init(proc.runtime(), @fromBackingInt(@intCast(0)), words[0..1], none, none, syms[0..3], &.{}, none, none, .{}, .{}, none));
+    const with_rows = scope.holdRef(try RISeq.init(proc.runtime(), @fromBackingInt(@intCast(0)), words[0..1], none, none, syms[0..1], rows[0..2], none, none, .{}, .{}, none));
+    const with_origins = scope.holdRef(try RISeq.init(proc.runtime(), @fromBackingInt(@intCast(0)), words[0..4], none, none, syms[0..1], rows[0..2], none, none, .{
         .path = @fromBackingInt(@intCast(7)),
         .program = program.bytes.items,
-    }, .{}, none);
+    }, .{}, none));
 
     // Every region has to be in `cellSize`, and each has to be multiplied by its own
     // element width. Growing one at a time is what distinguishes that from a formula
     // that happens to be big enough — a `sym_len * 8` would pass a test that only ever
     // grew the words.
-    try testing.expect(object.sizeOf(more_words) > object.sizeOf(small));
-    try testing.expect(object.sizeOf(more_syms) > object.sizeOf(small));
-    try testing.expect(object.sizeOf(with_rows) > object.sizeOf(small));
-    try testing.expectEqual(RISeq.cellSize(1, 0, 1, 0, 0), object.sizeOf(small));
-    try testing.expectEqual(object.sizeOf(small) + 3 * @sizeOf(u64), object.sizeOf(more_words));
+    try testing.expect(object.sizeOf(more_words.get()) > object.sizeOf(small.get()));
+    try testing.expect(object.sizeOf(more_syms.get()) > object.sizeOf(small.get()));
+    try testing.expect(object.sizeOf(with_rows.get()) > object.sizeOf(small.get()));
+    try testing.expectEqual(RISeq.cellSize(1, 0, 1, 0, 0), object.sizeOf(small.get()));
+    try testing.expectEqual(object.sizeOf(small.get()) + 3 * @sizeOf(u64), object.sizeOf(more_words.get()));
 
     // And each region has to start after the one before it, not overlap it: reading the
     // contents back is the only thing that catches an offset computed from
     // `@sizeOf(RISeq)` alone. The catch table sits between the words and the ids, so
     // `with_rows` is what catches a `symbolIds` that forgot to skip it.
-    try testing.expectEqualSlices(u64, words[0..4], more_words.cast(RISeq).insns());
-    try testing.expectEqualSlices(SymbolId, syms[0..3], more_syms.cast(RISeq).symbolIds());
-    try testing.expectEqualSlices(CatchEntry, rows[0..2], with_rows.cast(RISeq).catchTable());
-    try testing.expectEqualSlices(SymbolId, syms[0..1], with_rows.cast(RISeq).symbolIds());
+    try testing.expectEqualSlices(u64, words[0..4], more_words.get().cast(RISeq).insns());
+    try testing.expectEqualSlices(SymbolId, syms[0..3], more_syms.get().cast(RISeq).symbolIds());
+    try testing.expectEqualSlices(CatchEntry, rows[0..2], with_rows.get().cast(RISeq).catchTable());
+    try testing.expectEqualSlices(SymbolId, syms[0..1], with_rows.get().cast(RISeq).symbolIds());
     // The program comes after all three of those, so reading it back is what catches an
     // offset that forgot one of the tables in front of it.
-    try testing.expectEqualSlices(u8, program.bytes.items, with_origins.cast(RISeq).originProgram());
+    try testing.expectEqualSlices(u8, program.bytes.items, with_origins.get().cast(RISeq).originProgram());
 
     // Innermost first, so the narrower row wins on a pc both cover.
-    try testing.expectEqual(3, with_rows.cast(RISeq).handlerFor(1));
-    try testing.expectEqual(5, with_rows.cast(RISeq).handlerFor(2));
+    try testing.expectEqual(3, with_rows.get().cast(RISeq).handlerFor(1));
+    try testing.expectEqual(5, with_rows.get().cast(RISeq).handlerFor(2));
     // `end_pc` is exclusive, and a pc past every row has no handler here.
-    try testing.expectEqual(null, with_rows.cast(RISeq).handlerFor(4));
-    try testing.expectEqual(null, small.cast(RISeq).handlerFor(0));
+    try testing.expectEqual(null, with_rows.get().cast(RISeq).handlerFor(4));
+    try testing.expectEqual(null, small.get().cast(RISeq).handlerFor(0));
 
     // `ensureCovers` reads the same rows but only answers for `ensure` ones. Both rows
     // above are `rescue`, and a return may cross those freely.
-    try testing.expect(!with_rows.cast(RISeq).ensureCovers(1));
+    try testing.expect(!with_rows.get().cast(RISeq).ensureCovers(1));
     const mixed = [_]CatchEntry{
         .{ .start_pc = 1, .end_pc = 2, .handler_pc = 3, .kind = .rescue },
         .{ .start_pc = 2, .end_pc = 4, .handler_pc = 5, .kind = .ensure },
     };
-    const with_mixed = try RISeq.init(heap, @fromBackingInt(@intCast(0)), words[0..1], none, none, syms[0..1], mixed[0..2], none, none, .{}, .{}, none);
+    const with_mixed = try RISeq.init(proc.runtime(), @fromBackingInt(@intCast(0)), words[0..1], none, none, syms[0..1], mixed[0..2], none, none, .{}, .{}, none);
     try testing.expect(!with_mixed.cast(RISeq).ensureCovers(1));
     try testing.expect(with_mixed.cast(RISeq).ensureCovers(3));
     // Exclusive `end_pc` here too.
@@ -407,25 +413,25 @@ test "an ISeq's four inline regions size independently" {
 
     // A pc with its own row answers with it; a pc between two rows answers with the one
     // before it, because a row is where the position changed.
-    try testing.expectEqual(3, lineAt(with_origins, 1));
-    try testing.expectEqual(3, lineAt(with_origins, 2));
-    try testing.expectEqual(9, lineAt(with_origins, 3));
+    try testing.expectEqual(3, lineAt(with_origins.get(), 1));
+    try testing.expectEqual(3, lineAt(with_origins.get(), 2));
+    try testing.expectEqual(9, lineAt(with_origins.get(), 3));
     // Past every row, and past the `u32` a row's pc is stored in.
-    try testing.expectEqual(9, lineAt(with_origins, 4));
-    try testing.expectEqual(9, lineAt(with_origins, 1 << 40));
+    try testing.expectEqual(9, lineAt(with_origins.get(), 4));
+    try testing.expectEqual(9, lineAt(with_origins.get(), 1 << 40));
     // Before the first row, and in a sequence that carries no program at all.
-    try testing.expectEqual(null, lineAt(with_origins, 0));
-    try testing.expectEqual(null, lineAt(small, 0));
+    try testing.expectEqual(null, lineAt(with_origins.get(), 0));
+    try testing.expectEqual(null, lineAt(small.get(), 0));
     // The path is on the sequence, not in the row.
-    try testing.expectEqual(@as(SymbolId, @fromBackingInt(@intCast(7))), with_origins.cast(RISeq).positionAt(3).?.path);
-    try testing.expectEqual(0, with_origins.cast(RISeq).positionAt(3).?.column);
+    try testing.expectEqual(@as(SymbolId, @fromBackingInt(@intCast(7))), with_origins.get().cast(RISeq).positionAt(3).?.path);
+    try testing.expectEqual(0, with_origins.get().cast(RISeq).positionAt(3).?.column);
 
     // Empty pools cost no cell at all, which is why they are `absent` rather than
     // zero-capacity buffers.
-    try testing.expectEqual(Value.absent, small.cast(RISeq).consts);
-    try testing.expectEqual(0, small.cast(RISeq).constSlice().len);
-    try testing.expectEqual(Value.absent, small.cast(RISeq).call_infos);
-    try testing.expectEqual(0, small.cast(RISeq).callInfoSlice().len);
+    try testing.expectEqual(Value.absent, small.get().cast(RISeq).consts);
+    try testing.expectEqual(0, small.get().cast(RISeq).constSlice().len);
+    try testing.expectEqual(Value.absent, small.get().cast(RISeq).call_infos);
+    try testing.expectEqual(0, small.get().cast(RISeq).callInfoSlice().len);
 }
 
 test "a CallInfo round-trips through its packed immediate Value" {

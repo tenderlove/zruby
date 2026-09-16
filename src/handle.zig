@@ -6,14 +6,14 @@
 
 const std = @import("std");
 const Value = @import("value.zig").Value;
-const Heap = @import("heap.zig").Heap;
+const ExecutionContext = @import("backends/vm/interpreter.zig").ExecutionContext;
 
 /// A rooted reference to a `T`. Copyable and register-sized: every call site
 /// that has a handle already has the `*Heap` in a register, so reaching the slot
 /// is an add and a load.
 pub fn Local(comptime T: type) type {
     return struct {
-        heap: *Heap,
+        ec: *ExecutionContext,
         index: u32,
 
         const Self = @This();
@@ -22,7 +22,7 @@ pub fn Local(comptime T: type) type {
             // Reading a handle after its scope released names a slot that a later
             // scope is free to reuse. The released slot sits above the live length,
             // so this catches the common shape of that bug.
-            const stack = self.heap.handleStack();
+            const stack = self.ec.handleStack();
             std.debug.assert(self.index < stack.len);
             return &stack.handles[self.index];
         }
@@ -79,12 +79,12 @@ pub fn Held(comptime T: type) type {
 /// header.class = cls.get();               // reads what the collector left behind
 /// ```
 pub const Scope = struct {
-    heap: *Heap,
+    ec: *ExecutionContext,
     mark: u32,
 
     /// Hold `v` with typed access, for a value this scope will dereference.
     pub fn hold(self: Scope, comptime T: type, v: Value) Local(T) {
-        return .{ .heap = self.heap, .index = self.heap.pushHandle(v) };
+        return .{ .ec = self.ec, .index = self.ec.pushHandle(v) };
     }
 
     /// Hold `v` only to keep it alive across an allocation.
@@ -103,26 +103,23 @@ pub const Scope = struct {
     }
 
     pub fn release(self: Scope) void {
-        const stack = self.heap.handleStack();
+        const stack = self.ec.handleStack();
         std.debug.assert(stack.len >= self.mark);
         stack.len = self.mark;
     }
 };
 
 const testing = std.testing;
-const Gc = @import("gc.zig").Gc;
 const RString = @import("string.zig").RString;
+const Process = @import("process.zig").Process;
 
 test "a handle reads through its slot, so a relocation is visible to the holder" {
-    const gc = try Gc.init(testing.allocator);
-    var heap = try Heap.init(testing.allocator, gc);
-    defer heap.deinit(
-        testing.allocator,
-    );
+    const proc = try Process.init(testing.allocator);
+    defer proc.deinit(testing.allocator);
 
-    const v = try RString.init(heap, "held", Value.absent);
+    const v = try proc.newString("held");
 
-    const scope = heap.scope();
+    const scope = proc.newScope();
     defer scope.release();
     const held = scope.holdRef(v);
     try testing.expectEqual(v, held.get());
@@ -131,73 +128,72 @@ test "a handle reads through its slot, so a relocation is visible to the holder"
     // the slot it was handed, and the handle — which re-reads it — follows. A
     // by-value copy like `v` is what cannot follow, which is the whole reason
     // this indirection exists.
-    const moved = try RString.init(heap, "moved", Value.absent);
+    const moved = try proc.newString("moved");
     held.set(moved);
     try testing.expectEqual(moved, held.get());
     try testing.expect(held.get() != v);
 }
 
 test "release restores the mark, so nesting drops the inner scope only" {
-    const gc = try Gc.init(testing.allocator);
-    var heap = try Heap.init(testing.allocator, gc);
-    defer heap.deinit(testing.allocator);
+    const proc = try Process.init(testing.allocator);
+    defer proc.deinit(testing.allocator);
 
-    const outer = heap.scope();
+    const outer = proc.newScope();
     defer outer.release();
     const a = outer.holdRef(Value.fromInt(1));
-    try testing.expectEqual(1, heap.handleStack().len);
+    try testing.expectEqual(1, proc.handleStack().len);
 
     {
-        const inner = heap.scope();
+        const inner = proc.newScope();
         defer inner.release();
         _ = inner.holdRef(Value.fromInt(2));
         _ = inner.holdRef(Value.fromInt(3));
-        try testing.expectEqual(3, heap.handleStack().len);
+        try testing.expectEqual(3, proc.handleStack().len);
     }
 
     // The inner scope's two handles are gone; the outer scope's one is not, and
     // still reads back what it held. One release regardless of how many handles
     // the scope made is the property that makes a `comptime`-varying count safe.
-    try testing.expectEqual(1, heap.handleStack().len);
+    try testing.expectEqual(1, proc.handleStack().len);
     try testing.expectEqual(Value.fromInt(1), a.get());
 }
 
 test "holdIf roots a Value and passes a non-reference through" {
-    const gc = try Gc.init(testing.allocator);
-    var heap = try Heap.init(testing.allocator, gc);
-    defer heap.deinit(testing.allocator);
+    const proc = try Process.init(testing.allocator);
+    defer proc.deinit(testing.allocator);
 
-    const scope = heap.scope();
+    const scope = proc.newScope();
     defer scope.release();
 
     // A `Value` takes a slot...
     const v = scope.holdIf(Value, Value.fromInt(7));
-    try testing.expectEqual(1, heap.handleStack().len);
+    try testing.expectEqual(1, proc.handleStack().len);
     try testing.expectEqual(Value.fromInt(7), v.get());
 
     // ...and anything else does not, while presenting the same `get()`.
     const n = scope.holdIf(u32, 9);
-    try testing.expectEqual(1, heap.handleStack().len);
+    try testing.expectEqual(1, proc.handleStack().len);
     try testing.expectEqual(9, n.get());
 }
 
 test "the handle stack is what the root walk sees" {
-    const gc = try Gc.init(testing.allocator);
-    var heap = try Heap.init(testing.allocator, gc);
-    defer heap.deinit(testing.allocator);
+    const proc = try Process.init(testing.allocator);
+    defer proc.deinit(testing.allocator);
 
-    const scope = heap.scope();
+    const scope = proc.newScope();
     defer scope.release();
+    const base = proc.handleStack().len;
 
     // Two references and an immediate. A constructor holds whatever it was
     // handed without testing it, so an immediate in a slot is ordinary — the
     // walkers filter, the callers do not.
-    _ = scope.holdRef(try RString.init(heap, "a", Value.absent));
+    _ = scope.holdRef(try proc.newString("a"));
     _ = scope.holdRef(Value.fromInt(41));
-    _ = scope.holdRef(try RString.init(heap, "b", Value.absent));
+    _ = scope.holdRef(try proc.newString("b"));
 
     var refs: usize = 0;
-    for (heap.handleStack().handles[0..heap.handleStack().len]) |*slot| {
+    const stack = proc.handleStack();
+    for (stack.handles[base..stack.len]) |*slot| {
         if (slot.isHeapObject()) refs += 1;
     }
     try testing.expectEqual(2, refs);

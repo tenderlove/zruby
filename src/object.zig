@@ -133,8 +133,8 @@ pub const ObjectHeader = extern struct {
 pub const RFields = struct {
     header: ObjectHeader,
 
-    pub fn init(mem: *Heap, cap: u8) !Value {
-        const words = try mem.allocCell(RFields.cellSize(cap));
+    pub fn init(rt: *Runtime, cap: u8) !Value {
+        const words = try rt.heap.allocCell(RFields.cellSize(cap));
         const buf: *RFields = @ptrCast(words.ptr);
         buf.header = .{ .bits = .{ .layout = .fields, .payload = .{ .fields = .{ .cap = cap } } } };
         @memset(buf.slots(), Value.qundef);
@@ -201,20 +201,20 @@ pub const RObject = struct {
         return self.header.fieldsBase();
     }
 
-    pub fn init(mem: *Heap, klass: Value) !Value {
-        return initCapacity(mem, min_capacity, klass);
+    pub fn init(rt: *Runtime, klass: Value) !Value {
+        return initCapacity(rt, min_capacity, klass);
     }
 
     /// `cap` is a hint about how many ivars this object will take, clamped up to
     /// `min_capacity`. `Runtime.ivarEstimateOf` is where the hint comes from for
     /// `Class#new`
-    pub fn initCapacity(mem: *Heap, cap: u8, klass: Value) !Value {
-        const scope = mem.scope();
+    pub fn initCapacity(rt: *Runtime, cap: u8, klass: Value) !Value {
+        const scope = rt.newScope();
         defer scope.release();
         const cls = scope.holdRef(klass);
 
         const room = @max(cap, min_capacity);
-        const words = try mem.allocCell(RObject.cellSize(room));
+        const words = try rt.heap.allocCell(RObject.cellSize(room));
         const obj: *RObject = @ptrCast(words.ptr);
         obj.* = .{ .header = .{ .bits = .{
             .layout = .object,
@@ -226,7 +226,7 @@ pub const RObject = struct {
 
     fn objectAlloc(rt: *Runtime, klass: Value) Error!Value {
         const size = klass.cast(RClass).size_estimate;
-        return RObject.initCapacity(rt.heap, @intCast(size), klass);
+        return RObject.initCapacity(rt, @intCast(size), klass);
     }
 
     /// `Object#class`: the receiver's class. Universal, so it is defined on `Object`.
@@ -622,7 +622,7 @@ pub fn forEachReference(
 pub fn primReachableObjectsFrom(rt: *Runtime, args: []const Value) Error!Value {
     if (!args[0].isHeapObject()) return Value.qnil;
 
-    const scope = rt.heap.scope();
+    const scope = rt.newScope();
     defer scope.release();
     const obj = scope.holdRef(args[0]);
 
@@ -647,7 +647,7 @@ pub fn primReachableObjectsFrom(rt: *Runtime, args: []const Value) Error!Value {
         }
     };
 
-    const out = scope.hold(RArray, try RArray.init(rt.heap, count, rt.cArray));
+    const out = scope.hold(RArray, try RArray.init(rt, count, rt.cArray));
     var refs: Collect = .{ .heap = rt.heap, .arr = out.ptr() };
     forEachReference(obj.get(), &refs, Collect.f);
     return out.get();

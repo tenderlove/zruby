@@ -40,25 +40,6 @@ pub fn setRootWalker(w: ?RootWalker) void {
     root_walker = w;
 }
 
-var heap_root_source: ?*Heap = null;
-
-/// Register (or clear, with `null`) a bare `Heap` whose handle stack should be
-/// scanned — freshly-allocated intermediates held across a nested allocation (see
-/// `Heap.scope`), which a GC triggered inside that allocation must treat as live or
-/// it reclaims a half-constructed object.
-///
-/// Only a heap with no VM needs this: `VM.forEachRoot` walks its own heap's
-/// handles, so a real run publishes them through `setRootWalker` above.
-pub fn setHeapRootSource(h: ?*Heap) void {
-    heap_root_source = h;
-}
-
-/// Clear the registration, but only if `h` is the heap that holds it — so a heap
-/// going away cannot silently unroot a different one that registered after it.
-pub fn clearHeapRootSource(h: *Heap) void {
-    if (heap_root_source == h) heap_root_source = null;
-}
-
 // ---- C ABI exported to the Rust binding (resolved at final link) ----
 
 /// Enumerate the mutator's root slots. Called by MMTk's
@@ -66,17 +47,10 @@ pub fn clearHeapRootSource(h: *Heap) void {
 /// parked. If no root source is registered (e.g. a GC forced with nothing
 /// executing), there are simply no roots and everything is reclaimable.
 export fn zruby_scan_roots(visit_ctx: *anyopaque, visit: CVisit) callconv(.c) void {
+    // The handle stack is not a separate root source any more: it lives on each
+    // thread's `ExecutionContext`, which `VM.forEachRoot` (the registered walker)
+    // scans alongside the register file and value stack.
     if (root_walker) |w| w(visit_ctx, visit);
-    // The handle stack is a second, equally-precise root source: the address of
-    // each live slot, handed to MMTk exactly like a frame slot.
-    if (heap_root_source) |h| {
-        for (h.default_handles.handles[0..h.default_handles.len]) |*slot| {
-            // Filtered like every other root source: a caller hands whatever it has
-            // to `holdRef` without testing it, so a handle naming an immediate is
-            // ordinary and must not reach MMTk as an `ObjectReference`.
-            if (slot.isHeapObject()) visit(visit_ctx, @intFromPtr(slot));
-        }
-    }
 }
 
 /// Enumerate the reference slots held by `object_addr`, in the same order the

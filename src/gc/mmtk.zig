@@ -101,16 +101,12 @@ pub const Gc = struct {
         mmtk_roots.unregister();
     }
 
-    /// Publish a bare `Heap`'s handle stack. Only a heap with no VM needs this — a
-    /// VM walks its own heap's handles in `forEachRoot`, so `register` above covers
-    /// them. See `gc_roots.setHeapRootSource`.
-    pub fn registerHeap(_: *Gc, heap: *Heap) void {
-        mmtk_roots.gc_roots.setHeapRootSource(heap);
-    }
+    /// No-op: the handle stack lives on each thread's `ExecutionContext` now, which
+    /// `VM.forEachRoot` (the registered root walker) scans. Kept so `Heap.deinit`'s
+    /// `unregisterHeap` pairing has something to call on either backend.
+    pub fn registerHeap(_: *Gc, _: *Heap) void {}
 
-    pub fn unregisterHeap(_: *Gc, heap: *Heap) void {
-        mmtk_roots.gc_roots.clearHeapRootSource(heap);
-    }
+    pub fn unregisterHeap(_: *Gc, _: *Heap) void {}
 
     /// Join MMTk's finalizer table. Unlike the Zig collector, MMTk exposes no sweep
     /// the VM can hook, so an object that owns native state has to say so up front.

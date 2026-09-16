@@ -1,5 +1,6 @@
 const std = @import("std");
 const VM = @import("backends/vm/interpreter.zig").VM;
+const ExecutionContext = @import("backends/vm/interpreter.zig").ExecutionContext;
 const Value = @import("value.zig").Value;
 const testing = std.testing;
 const RException = @import("exception.zig").RException;
@@ -16,6 +17,7 @@ const Function = @import("frontend/function.zig").Function;
 const builtins = @import("builtins.zig");
 const Gc = @import("gc.zig").Gc;
 const Heap = @import("heap.zig").Heap;
+const handle = @import("handle.zig");
 
 pub const Process = struct {
     vm: *VM,
@@ -25,12 +27,21 @@ pub const Process = struct {
         return initWithEnviron(mem, std.testing.environ);
     }
 
-    pub fn initWithEnviron(mem: std.mem.Allocator, environ: std.process.Environ) !*Process {
-        const self = try mem.create(Process);
-        errdefer mem.destroy(self);
+    pub fn initWithGc(mem: std.mem.Allocator, gc: *Gc) !*Process {
+        if (!@import("builtin").is_test) @compileError("use initWithEnviron outside tests");
+        return initWithEnvironAndGc(mem, std.testing.environ, gc);
+    }
 
+    pub fn initWithEnviron(mem: std.mem.Allocator, environ: std.process.Environ) !*Process {
         const gc = try Gc.init(mem);
         errdefer gc.deinit(mem);
+
+        return initWithEnvironAndGc(mem, environ, gc);
+    }
+
+    fn initWithEnvironAndGc(mem: std.mem.Allocator, environ: std.process.Environ, gc: *Gc) !*Process {
+        const self = try mem.create(Process);
+        errdefer mem.destroy(self);
 
         const heap = try Heap.init(mem, gc);
         errdefer heap.deinit(mem);
@@ -214,6 +225,21 @@ pub const Process = struct {
         return try self.vm.rt.newString(bytes);
     }
 
+    pub fn newScope(self: *Process) handle.Scope {
+        return self.vm.rt.newScope();
+    }
+
+    // TODO: nobody should use this...
+    pub fn runtime(self: *Process) *Runtime {
+        return self.vm.rt;
+    }
+
+    /// Test-support: the running thread's handle stack, for asserting on the
+    /// scope/mark behavior that `Local`/`Scope` build on.
+    pub fn handleStack(self: *Process) *ExecutionContext.HandleStack {
+        return self.vm.ec.handleStack();
+    }
+
     pub fn intern(self: *Process, string: []const u8) !SymbolId {
         return try self.vm.rt.intern(string);
     }
@@ -223,7 +249,7 @@ pub const Process = struct {
     }
 
     pub fn scope(self: *Process) Scope {
-        return self.vm.rt.heap.scope();
+        return self.vm.rt.newScope();
     }
 
     pub fn symbolCount(self: *Process) usize {
@@ -253,15 +279,24 @@ pub const Process = struct {
 
     pub fn expectISeqRaises(self: *Process, class: Value, code: Value) !*RException {
         try testing.expect(class.isHeapObject());
+        // Held across `eval`: a by-value copy would go stale if the program relocates the
+        // class (compaction), leaving this comparing a pre-move address against the live one.
+        const sc = self.vm.rt.newScope();
+        defer sc.release();
+        const cls = sc.holdRef(class);
         try testing.expectError(error.RubyException, self.vm.eval(code));
-        try testing.expectEqual(class, self.vm.rt.classOf(self.vm.rt.errinfo));
+        try testing.expectEqual(cls.get(), self.vm.rt.classOf(self.vm.rt.errinfo));
         return self.vm.rt.errinfo.cast(RException);
     }
 
     pub fn expectRaises(self: *Process, mem: std.mem.Allocator, class: Value, code: []const u8) !*RException {
         try testing.expect(class.isHeapObject());
+        // Held across `evalString`: see `expectISeqRaises`.
+        const sc = self.vm.rt.newScope();
+        defer sc.release();
+        const cls = sc.holdRef(class);
         try testing.expectError(error.RubyException, self.vm.evalString(mem, code));
-        try testing.expectEqual(class, self.vm.rt.classOf(self.vm.rt.errinfo));
+        try testing.expectEqual(cls.get(), self.vm.rt.classOf(self.vm.rt.errinfo));
         return self.vm.rt.errinfo.cast(RException);
     }
 
@@ -276,8 +311,12 @@ pub const Process = struct {
         };
 
         var e: E = .{};
+        // Held across `ensure` (which runs Ruby): see `expectISeqRaises`.
+        const sc = self.vm.rt.newScope();
+        defer sc.release();
+        const cls = sc.holdRef(class);
         try testing.expectError(error.RubyException, self.ensure(b_proc, data1, E.cleanup, Value.fromRaw(@intFromPtr(&e))));
-        try testing.expectEqual(class, self.vm.rt.classOf(self.vm.rt.errinfo));
+        try testing.expectEqual(cls.get(), self.vm.rt.classOf(self.vm.rt.errinfo));
         return self.vm.rt.errinfo.cast(RException);
     }
 

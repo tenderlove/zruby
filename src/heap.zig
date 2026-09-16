@@ -4,52 +4,14 @@ const Gc = @import("gc.zig").Gc;
 const handle = @import("handle.zig");
 
 pub const Heap = struct {
-    pub const handle_cap: u32 = 256;
-
-    pub const HandleStack = struct {
-        handles: [handle_cap]Value = undefined,
-        len: u32 = 0,
-    };
-
     gc: *Gc,
 
-    /// The handle stack of the currently running thread.
-    active: ?*HandleStack = null,
-    default_handles: HandleStack = .{},
     allocation_count: u64 = 0,
 
     pub fn init(mem: std.mem.Allocator, gc: *Gc) !*Heap {
         const heap = try mem.create(Heap);
         heap.* = .{ .gc = gc };
         return heap;
-    }
-
-    /// The stack `scope`/`Local` operate on: the running thread's, or the default.
-    pub inline fn handleStack(self: *Heap) *HandleStack {
-        return self.active orelse &self.default_handles;
-    }
-
-    /// Open a handle scope. Everything held through the returned scope is released
-    /// by its `release`, which restores the mark taken here:
-    ///
-    /// ```zig
-    /// const scope = mem.scope();
-    /// defer scope.release();
-    /// const cls = scope.holdRef(class);
-    /// ```
-    pub fn scope(self: *Heap) handle.Scope {
-        return .{ .heap = self, .mark = self.handleStack().len };
-    }
-
-    /// Push `v` onto the handle stack and return its index. Called by
-    /// `handle.Scope.hold`; the index is what a `Local` carries.
-    pub fn pushHandle(self: *Heap, v: Value) u32 {
-        const stack = self.handleStack();
-        std.debug.assert(stack.len < handle_cap);
-        const index = stack.len;
-        stack.handles[index] = v;
-        stack.len = index + 1;
-        return index;
     }
 
     /// Teardown. The `Gc` owns every object cell and frees them in its own `deinit`,

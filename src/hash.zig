@@ -188,7 +188,7 @@ pub const ObjectKeyOps = struct {
             return hashBits(object.hashToFixnum(RString.hashOf(key)));
         }
 
-        const scope = ctx.rt.heap.scope();
+        const scope = ctx.rt.newScope();
         defer scope.release();
         const k = scope.holdRef(key);
 
@@ -213,7 +213,7 @@ pub const ObjectKeyOps = struct {
             return RString.eqlBytes(a, b);
         }
 
-        const scope = ctx.rt.heap.scope();
+        const scope = ctx.rt.newScope();
         defer scope.release();
         const ha = scope.holdRef(a);
         const hb = scope.holdRef(b);
@@ -351,18 +351,18 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
 
         /// Allocate an empty hash sized to hold at least `capacity` entries without a
         /// rebuild.
-        pub fn init(mem: *Heap, capacity: usize, class: Value) !Value {
-            const scope = mem.scope();
+        pub fn init(rt: *Runtime, capacity: usize, class: Value) !Value {
+            const scope = rt.newScope();
             defer scope.release();
             // Class is held bc allocCell could fire a GC, which could possibly
             // move the class ref
             const cls = scope.holdRef(class);
-            const table = scope.holdRef(try StHash.init(mem, getPower2(capacity), meta));
+            const table = scope.holdRef(try StHash.init(rt, getPower2(capacity), meta));
 
-            const cell = try mem.allocCell(@sizeOf(Self));
+            const cell = try rt.heap.allocCell(@sizeOf(Self));
             const self: *Self = @ptrCast(cell.ptr);
             self.* = .{ .header = .{ .bits = .{ .layout = if (is_set) .set else .hash }, .class = cls.get() } };
-            mem.writeRef(Value.fromHeapPtr(self), &self.table, table.get());
+            rt.heap.writeRef(Value.fromHeapPtr(self), &self.table, table.get());
             return Value.fromHeapPtr(self);
         }
 
@@ -420,7 +420,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         /// Hashing and comparing are Ruby method calls, so this allocates, can collect,
         /// and can raise. The caller must hold `self` and `key` if it needs them after.
         fn getRt(self: *Self, rt: *Runtime, key: K) Error!?V {
-            const scope = rt.heap.scope();
+            const scope = rt.newScope();
             defer scope.release();
             const hself = scope.hold(Self, Value.fromHeapPtr(self));
             const hkey = scope.holdIf(K, key);
@@ -432,12 +432,12 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             return tableLookup(&p, ctx, hkey, h);
         }
 
-        fn putPlain(self: *Self, mem: *Heap, key: K, value: V) !void {
-            return putCtx(self, {}, mem, key, value);
+        fn putPlain(self: *Self, rt: *Runtime, key: K, value: V) !void {
+            return putCtx(self, {}, rt, key, value);
         }
 
-        fn putCtx(self: *Self, ctx: Ctx, mem: *Heap, key: K, value: V) !void {
-            const scope = mem.scope();
+        fn putCtx(self: *Self, ctx: Ctx, rt: *Runtime, key: K, value: V) !void {
+            const scope = rt.newScope();
             defer scope.release();
             const h = scope.hold(Self, Value.fromHeapPtr(self));
             const k = scope.holdIf(K, key);
@@ -445,24 +445,24 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             const hv = doHashCtx(ctx, key);
 
             var p = Probe.init(h.ptr());
-            tablePut(&p, ctx, mem, k.get(), v.get(), hv) catch |err| switch (err) {
+            tablePut(&p, ctx, rt, k.get(), v.get(), hv) catch |err| switch (err) {
                 error.Full => {
                     // Rebuild compacts in place or hands back a new table; only the
                     // latter needs repointing (old handle -> young table) through
                     // the barrier.
-                    const rebuilt = try rebuild(h.ptr().table.cast(StHash), mem);
+                    const rebuilt = try rebuild(h.ptr().table.cast(StHash), rt);
                     if (rebuilt.raw() != h.ptr().table.raw()) {
-                        mem.writeRef(h.get(), &h.ptr().table, rebuilt);
+                        rt.heap.writeRef(h.get(), &h.ptr().table, rebuilt);
                     }
                     // Room now; the same insert cannot report `Full` again.
                     var again = Probe.init(h.ptr());
-                    tablePut(&again, ctx, mem, k.get(), v.get(), hv) catch unreachable;
+                    tablePut(&again, ctx, rt, k.get(), v.get(), hv) catch unreachable;
                 },
             };
         }
 
         fn putRt(self: *Self, rt: *Runtime, key: K, value: V) Error!void {
-            const scope = rt.heap.scope();
+            const scope = rt.newScope();
             defer scope.release();
             const hself = scope.hold(Self, Value.fromHeapPtr(self));
             const hkey = scope.holdIf(K, key);
@@ -476,9 +476,9 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             // insert is something Ruby permits.
             while (true) {
                 var p = Probe.init(hself);
-                tablePut(&p, ctx, rt.heap, hkey, hval, h) catch |err| switch (err) {
+                tablePut(&p, ctx, rt, hkey, hval, h) catch |err| switch (err) {
                     error.Full => {
-                        const rebuilt = try rebuild(hself.ptr().table.cast(StHash), rt.heap);
+                        const rebuilt = try rebuild(hself.ptr().table.cast(StHash), rt);
                         if (rebuilt.raw() != hself.ptr().table.raw()) {
                             rt.heap.writeRef(hself.get(), &hself.ptr().table, rebuilt);
                         }
@@ -501,7 +501,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         }
 
         fn deleteRt(self: *Self, rt: *Runtime, key: K) Error!?V {
-            const scope = rt.heap.scope();
+            const scope = rt.newScope();
             defer scope.release();
             const hself = scope.hold(Self, Value.fromHeapPtr(self));
             const hkey = scope.holdIf(K, key);
@@ -530,16 +530,16 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         /// The old cell is garbage the moment the handle stops pointing at it.
         ///
         /// The cost is that clearing allocates, so it can collect and can fail.
-        pub fn clear(self: *Self, mem: *Heap) !void {
-            const scope = mem.scope();
+        pub fn clear(self: *Self, rt: *Runtime) !void {
+            const scope = rt.newScope();
             defer scope.release();
             const h = scope.hold(Self, Value.fromHeapPtr(self));
 
-            const fresh = try StHash.init(mem, minimal_power2, meta);
+            const fresh = try StHash.init(rt, minimal_power2, meta);
             // Carried over, not restarted: this counter answers "has the table changed
             // under you", and it has.
             fresh.cast(StHash).rebuilds_num = h.ptr().table.cast(StHash).rebuilds_num + 1;
-            mem.writeRef(h.get(), &h.ptr().table, fresh);
+            rt.heap.writeRef(h.get(), &h.ptr().table, fresh);
         }
 
         /// Number of live entries.
@@ -554,7 +554,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
 
         /// `Hash.allocate`: an empty hash belonging to the class it was handed.
         fn hashAlloc(rt: *Runtime, class: Value) Error!Value {
-            return Self.init(rt.heap, 0, class);
+            return Self.init(rt, 0, class);
         }
 
         /// `Hash#initialize`: `Hash.new` leaves the default `nil`, `Hash.new(obj)`
@@ -593,7 +593,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         /// `Hash#delete`
         fn hashDelete(rt: *Runtime, recv: Value, key: Value) Error!Value {
             if (recv.isFrozen()) return rt.raiseFrozen(recv);
-            const scope = rt.heap.scope();
+            const scope = rt.newScope();
             defer scope.release();
             const h = scope.hold(Self, recv);
             return (try h.ptr().delete(rt, key)) orelse Value.qnil;
@@ -601,7 +601,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
 
         /// `Hash#[]`: the value for `key`, or the default on a miss.
         fn hashAref(rt: *Runtime, recv: Value, key: Value) Error!Value {
-            const scope = rt.heap.scope();
+            const scope = rt.newScope();
             defer scope.release();
             const h = scope.hold(Self, recv);
 
@@ -613,7 +613,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         /// `Hash#[]=`, answering with the stored value the way Ruby's assignment does.
         fn hashAset(rt: *Runtime, recv: Value, key: Value, value: Value) Error!Value {
             if (recv.isFrozen()) return rt.raiseFrozen(recv);
-            const scope = rt.heap.scope();
+            const scope = rt.newScope();
             defer scope.release();
             const h = scope.hold(Self, recv);
             const v = scope.holdRef(value);
@@ -664,7 +664,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             comptime std.debug.assert(!is_set);
             const vm = rt.vm;
 
-            const scope = rt.heap.scope();
+            const scope = rt.newScope();
             defer scope.release();
             const held = scope.hold(Self, recv);
             const blk = scope.holdRef(vm.block());
@@ -691,10 +691,10 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         /// shape as `setToA`, and the reason `next` cannot fail here.
         fn hashKeys(rt: *Runtime, recv: Value) Error!Value {
             comptime std.debug.assert(!is_set);
-            const scope = rt.heap.scope();
+            const scope = rt.newScope();
             defer scope.release();
             const held = scope.hold(Self, recv);
-            const arr = scope.hold(RArray, try RArray.init(rt.heap, held.ptr().size(), rt.cArray));
+            const arr = scope.hold(RArray, try RArray.init(rt, held.ptr().size(), rt.cArray));
 
             var it = held.ptr().iterator();
             while (it.next() catch unreachable) |pair| {
@@ -707,10 +707,10 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         fn hashClear(rt: *Runtime, recv: Value) Error!Value {
             comptime std.debug.assert(!is_set);
             if (recv.isFrozen()) return rt.raiseFrozen(recv);
-            const scope = rt.heap.scope();
+            const scope = rt.newScope();
             defer scope.release();
             const held = scope.hold(Self, recv);
-            try held.ptr().clear(rt.heap);
+            try held.ptr().clear(rt);
             return held.get();
         }
 
@@ -718,7 +718,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         fn hashShift(rt: *Runtime, recv: Value) Error!Value {
             comptime std.debug.assert(!is_set);
             if (recv.isFrozen()) return rt.raiseFrozen(recv);
-            const scope = rt.heap.scope();
+            const scope = rt.newScope();
             defer scope.release();
             const held = scope.hold(Self, recv);
             const pair = held.ptr().shift() orelse return Value.qnil;
@@ -727,7 +727,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             // the only reference to either half.
             const k = scope.holdRef(pair.key);
             const v = scope.holdRef(pair.value);
-            const arr = try RArray.init(rt.heap, 2, rt.cArray);
+            const arr = try RArray.init(rt, 2, rt.cArray);
             arr.cast(RArray).pushPresized(rt.heap, k.get());
             arr.cast(RArray).pushPresized(rt.heap, v.get());
             return arr;
@@ -808,7 +808,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             }
             if (recv.isFrozen()) return rt.raiseFrozen(recv);
 
-            const scope = rt.heap.scope();
+            const scope = rt.newScope();
             defer scope.release();
             const s = scope.hold(Self, recv);
             const src = scope.hold(RArray, args[0]);
@@ -827,7 +827,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         fn setAdd(rt: *Runtime, recv: Value, item: Value) Error!Value {
             comptime std.debug.assert(is_set);
             if (recv.isFrozen()) return rt.raiseFrozen(recv);
-            const scope = rt.heap.scope();
+            const scope = rt.newScope();
             defer scope.release();
             const s = scope.hold(Self, recv);
             try s.ptr().put(rt, item, {});
@@ -838,7 +838,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         fn setAddP(rt: *Runtime, recv: Value, item: Value) Error!Value {
             comptime std.debug.assert(is_set);
             if (recv.isFrozen()) return rt.raiseFrozen(recv);
-            const scope = rt.heap.scope();
+            const scope = rt.newScope();
             defer scope.release();
             const s = scope.hold(Self, recv);
             const it = scope.holdRef(item);
@@ -854,7 +854,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         fn setDelete(rt: *Runtime, recv: Value, item: Value) Error!Value {
             comptime std.debug.assert(is_set);
             if (recv.isFrozen()) return rt.raiseFrozen(recv);
-            const scope = rt.heap.scope();
+            const scope = rt.newScope();
             defer scope.release();
             const s = scope.hold(Self, recv);
             _ = try s.ptr().delete(rt, item);
@@ -865,7 +865,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         fn setDeleteP(rt: *Runtime, recv: Value, item: Value) Error!Value {
             comptime std.debug.assert(is_set);
             if (recv.isFrozen()) return rt.raiseFrozen(recv);
-            const scope = rt.heap.scope();
+            const scope = rt.newScope();
             defer scope.release();
             const s = scope.hold(Self, recv);
             if ((try s.ptr().delete(rt, item)) == null) return Value.qnil;
@@ -882,10 +882,10 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         fn setClear(rt: *Runtime, recv: Value) Error!Value {
             comptime std.debug.assert(is_set);
             if (recv.isFrozen()) return rt.raiseFrozen(recv);
-            const scope = rt.heap.scope();
+            const scope = rt.newScope();
             defer scope.release();
             const s = scope.hold(Self, recv);
-            try s.ptr().clear(rt.heap);
+            try s.ptr().clear(rt);
             return s.get();
         }
 
@@ -893,14 +893,14 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         /// `builtin/set.rb` walks this.
         fn setToA(rt: *Runtime, recv: Value) Error!Value {
             comptime std.debug.assert(is_set);
-            const scope = rt.heap.scope();
+            const scope = rt.newScope();
             defer scope.release();
             const s = scope.hold(Self, recv);
             // Sized to the whole set, so the fill below pushes into spare capacity.
             // Nothing in the loop allocates — `ArrayBuffer.push` only stores, through a
             // barrier that cannot collect — which is what lets the iterator's raw
             // pointer survive the walk.
-            const arr = scope.hold(RArray, try RArray.init(rt.heap, s.ptr().size(), rt.cArray));
+            const arr = scope.hold(RArray, try RArray.init(rt, s.ptr().size(), rt.cArray));
 
             var it = s.ptr().iterator();
             while (it.next() catch unreachable) |pair| {
@@ -995,7 +995,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         /// find_table_bin_ptr_and_reserve). Returns `error.Full` when a new key needs
         /// an entry slot but the array is full — the caller rebuilds and retries.
         /// Allocates only inside a compare, and `p` is re-derived after each one.
-        fn tablePut(p: *Probe, ctx: Ctx, mem: *Heap, key: KeyArg, value: ValArg, h: u64) PutErr!void {
+        fn tablePut(p: *Probe, ctx: Ctx, rt: *Runtime, key: KeyArg, value: ValArg, h: u64) PutErr!void {
             restart: while (true) {
                 var ind = p.t.hashBin(h);
                 var perturb: usize = @intCast(h);
@@ -1020,8 +1020,8 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
                         std.debug.assert(h != reserved_hash);
                         e.hash = h;
                         const table = Value.fromHeapPtr(p.t);
-                        storeSlot(K, mem, table, &e.key, keyOf(key));
-                        storeSlot(V, mem, table, &e.record, valOf(value));
+                        storeSlot(K, rt, table, &e.key, keyOf(key));
+                        storeSlot(V, rt, table, &e.record, valOf(value));
                         p.t.entries_bound = ei + 1; // publish only after the fields are written
                         setBin(p.bins, p.t.size_ind, reuse orelse ind, ei + entry_base);
                         p.t.num_entries += 1;
@@ -1035,7 +1035,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
                                 .eq => {
                                     // Rebind in place. Re-derived, so this is the live cell.
                                     const table = Value.fromHeapPtr(p.t);
-                                    storeSlot(V, mem, table, &p.es[ei].record, valOf(value));
+                                    storeSlot(V, rt, table, &p.es[ei].record, valOf(value));
                                     return;
                                 },
                                 .ne => {},
@@ -1144,7 +1144,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         /// (a quarter to a half of the array), or when there are too few for a smaller
         /// one to exist. Otherwise size for `2 * num_entries - 1`, which grows a full
         /// table and shrinks one that deletion has hollowed out.
-        fn rebuild(t: *StHash, mem: *Heap) !Value {
+        fn rebuild(t: *StHash, rt: *Runtime) !Value {
             const live = t.num_entries;
             const allocated = t.allocatedEntries();
 
@@ -1165,11 +1165,11 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
                 return Value.fromHeapPtr(t);
             }
 
-            const scope = mem.scope();
+            const scope = rt.newScope();
             defer scope.release();
             const held = scope.hold(StHash, Value.fromHeapPtr(t));
 
-            const new_val = try StHash.init(mem, getPower2((2 * live) -| 1), meta);
+            const new_val = try StHash.init(rt, getPower2((2 * live) -| 1), meta);
             // Re-derived once after the allocation; nothing allocates from here on, so
             // raw pointers are stable for the rest of the function.
             const old = held.ptr();
@@ -1253,7 +1253,7 @@ pub const SymbolIdHash = Hash(SymbolId, Value, SymbolKeyOps);
 pub const RSet = Hash(Value, void, ObjectKeyOps);
 
 pub fn primCollidingKeys(rt: *Runtime, args: []const Value) Error!Value {
-    const scope = rt.heap.scope();
+    const scope = rt.newScope();
     defer scope.release();
     const h = scope.hold(RHash, try expectHash(rt, args[0]));
 
@@ -1273,14 +1273,14 @@ pub fn primCollidingKeys(rt: *Runtime, args: []const Value) Error!Value {
     } else unreachable; // more candidates than bins
 
     // Both are Fixnums, so there is nothing for the allocation below to move.
-    const arr = try RArray.init(rt.heap, 2, rt.cArray);
+    const arr = try RArray.init(rt, 2, rt.cArray);
     arr.cast(RArray).pushPresized(rt.heap, pair[0]);
     arr.cast(RArray).pushPresized(rt.heap, pair[1]);
     return arr;
 }
 
 pub fn primHomeBin(rt: *Runtime, args: []const Value) Error!Value {
-    const scope = rt.heap.scope();
+    const scope = rt.newScope();
     defer scope.release();
     const h = scope.hold(RHash, try expectHash(rt, args[0]));
     const k = scope.holdRef(args[1]);
@@ -1297,7 +1297,7 @@ fn expectHash(rt: *Runtime, v: Value) Error!Value {
 /// fresh one look identical to a caller, so bin reuse (rather than a lengthening probe
 /// chain) can only be checked by counting.
 pub fn primBinCounts(rt: *Runtime, args: []const Value) Error!Value {
-    const scope = rt.heap.scope();
+    const scope = rt.newScope();
     defer scope.release();
     const h = scope.hold(RHash, try expectHash(rt, args[0]));
 
@@ -1314,7 +1314,7 @@ pub fn primBinCounts(rt: *Runtime, args: []const Value) Error!Value {
         }
     }
 
-    const arr = try RArray.init(rt.heap, 2, rt.cArray);
+    const arr = try RArray.init(rt, 2, rt.cArray);
     arr.cast(RArray).pushPresized(rt.heap, Value.fromInt(live));
     arr.cast(RArray).pushPresized(rt.heap, Value.fromInt(deleted));
     return arr;
@@ -1397,9 +1397,9 @@ test "Set: compare_by_identity rehashes the members already in the set" {
 
 /// Write `value` into `slot`, going through the write barrier only when `T` is a heap
 /// `Value` (the barrier records old→young edges; a plain `SymbolId`/int needs none).
-inline fn storeSlot(comptime T: type, mem: *Heap, owner: Value, slot: *T, value: T) void {
+inline fn storeSlot(comptime T: type, rt: *Runtime, owner: Value, slot: *T, value: T) void {
     if (comptime T == Value) {
-        mem.writeRef(owner, slot, value);
+        rt.heap.writeRef(owner, slot, value);
     } else {
         slot.* = value;
     }
@@ -1447,9 +1447,9 @@ const StHash = struct {
     /// Allocate a zeroed table for `2^power` entries with the given entry metadata.
     /// Bins are set to `empty_bin` (0); entries need no init because only the
     /// `[start, bound)` range is ever read/scanned.
-    fn init(mem: *Heap, power: usize, meta: Meta) !Value {
+    fn init(rt: *Runtime, power: usize, meta: Meta) !Value {
         const f = features[power];
-        const cell = try mem.allocCell(cellSizeFor(power, meta.entry_size));
+        const cell = try rt.heap.allocCell(cellSizeFor(power, meta.entry_size));
         const t: *StHash = @ptrCast(cell.ptr);
         t.* = .{
             .header = .{ .bits = .{ .layout = .st_hash } },
