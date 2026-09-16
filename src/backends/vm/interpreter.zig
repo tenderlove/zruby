@@ -9,7 +9,7 @@
 //!
 //!                     +-------------------------------------+
 //!         fp + 0 ---> | prev_fp   caller's fp, or qnil      |  \
-//!              fp + 1 | ret_pc    where the caller resumes  |  |  frame_header_len = 4
+//!              fp + 1 | ret_pc    the call that got here    |  |  frame_header_len = 4
 //!              fp + 2 | method    the entry running here    |  |  VM-owned; no Slot
 //!              fp + 3 | block     block passed in, or qnil  |  /  can address it
 //!                     +=====================================+
@@ -230,7 +230,7 @@ pub const VM = struct {
             // sentinel is never decoded as an offset — the same order `leave` uses.
             if (fp == entry_sp) return null;
 
-            pc = @as(usize, @intCast(self.ec.stack[fp + frame_ret_pc].toInt())) - 1;
+            pc = self.frameCall(fp).pc - 1;
             fp = @intCast(self.ec.stack[fp + frame_prev_fp].toInt());
         }
     }
@@ -253,7 +253,7 @@ pub const VM = struct {
                 return self.rt.raisef(self.rt.eNotImplementedError, "return from a block past an ensure", .{});
             }
             if (fp == entry_sp) return error.NotImplemented; // never reached target
-            pc = @as(usize, @intCast(self.ec.stack[fp + frame_ret_pc].toInt())) - 1;
+            pc = self.frameCall(fp).pc - 1;
             fp = @intCast(self.ec.stack[fp + frame_prev_fp].toInt());
         }
         // The target frame's own `ensure`, if any, is the one `compileReturnNode`
@@ -306,7 +306,7 @@ pub const VM = struct {
             if (!prev.isFixnum()) break;
             // Same stop as the fill loop below: a native/entry boundary (`ret_pc` 0)
             // ends the trace, so the two walks agree on the frame count.
-            if (self.ec.stack[f + frame_ret_pc].toInt() == 0) break;
+            if (self.frameCall(f).pc == 0) break;
             f = @intCast(prev.toInt());
         }
 
@@ -331,7 +331,7 @@ pub const VM = struct {
             i += 3;
             const prev = self.ec.stack[f + frame_prev_fp];
             if (!prev.isFixnum()) break;
-            const ret: usize = @intCast(self.ec.stack[f + frame_ret_pc].toInt());
+            const ret: usize = self.frameCall(f).pc;
             if (ret == 0) break;
             pc = ret - 1;
             f = @intCast(prev.toInt());
@@ -358,7 +358,13 @@ pub const VM = struct {
     /// Reconcile a call's keywords with the callee's declared ones: validate the names,
     /// slide each supplied value onto the slot the callee reads it from, and leave
     /// `absent` in the slots nothing named.
-    fn bindKeywords(self: *VM, regs: []Value, ar: Arity, caller_kw: []const SymbolId, callee_kw: []const Value,) RtError!void {
+    fn bindKeywords(
+        self: *VM,
+        regs: []Value,
+        ar: Arity,
+        caller_kw: []const SymbolId,
+        callee_kw: []const Value,
+    ) RtError!void {
         // The lists agree name for name: every value already sits where the callee
         // reads it. The common case, and the only one a method without optional
         // keywords ever sees.
@@ -459,7 +465,7 @@ pub const VM = struct {
 
         self.ec.stack[entry_sp + frame_prev_fp] =
             if (entry_fp) |prev| Value.fromInt(@intCast(prev)) else .qnil;
-        self.ec.stack[entry_sp + frame_ret_pc] = Value.fromInt(0);
+        self.ec.stack[entry_sp + frame_ret_pc] = (FrameCall{}).toValue();
         self.ec.stack[entry_sp + frame_method] = top_method;
         self.ec.stack[entry_sp + frame_block] = .qnil;
 
@@ -508,7 +514,7 @@ pub const VM = struct {
 
     // Get the CallInfo at frame `fp`.
     fn incomingCallInfo(self: *VM, fp: usize) Value {
-        const ret_pc: usize = @intCast(self.ec.stack[fp + frame_ret_pc].toInt());
+        const ret_pc: usize = self.frameCall(fp).pc;
         if (ret_pc == 0) return self.ec.pending_call_info;
         const caller_fp: usize = @intCast(self.ec.stack[fp + frame_prev_fp].toInt());
         const caller_iseq = method_mod.codeIseq(self.ec.stack[caller_fp + frame_method]).cast(RISeq);
@@ -516,20 +522,21 @@ pub const VM = struct {
         return caller_iseq.callInfoSlice()[call.ci];
     }
 
-    fn forwardedCall(self: *VM, fp: usize) struct { info: Value, argc: usize } {
+    /// Frame `fp`'s header word: the call that pushed it.
+    inline fn frameCall(self: *VM, fp: usize) FrameCall {
+        return FrameCall.fromValue(self.ec.stack[fp + frame_ret_pc]);
+    }
+
+    /// Whose keyword names a forwarded call reconciles against: a `...` site names
+    /// none of its own. Names only — the width comes from each frame's own header.
+    fn forwardedCall(self: *VM, fp: usize) Value {
         var f = fp;
         var info = self.incomingCallInfo(f);
-        var shift: usize = 0;
         while (CallInfo.fromValue(info).flags.has_forward) {
-            const caller_fp: usize = @intCast(self.ec.stack[f + frame_prev_fp].toInt());
-            const caller_method = self.ec.stack[caller_fp + frame_method];
-            // Only a method can carry `...`, so the frame that forwarded is one.
-            std.debug.assert(caller_method.header().bits.layout == .method);
-            shift += caller_method.cast(RMethod).body().arity().required;
-            f = caller_fp;
+            f = @intCast(self.ec.stack[f + frame_prev_fp].toInt());
             info = self.incomingCallInfo(f);
         }
-        return .{ .info = info, .argc = CallInfo.fromValue(info).argc - shift };
+        return info;
     }
 
     /// The dispatch loop, shared by `eval` and `callISeqMethod`. Callers push the
@@ -899,6 +906,7 @@ pub const VM = struct {
                 var def = target.cast(RMethod).body();
 
                 var given = info.argc - 1;
+                var rest_prebuilt = false;
                 // `bar(...)`: forward this frame's args past its leading requireds
                 // (`first = required + 1`), shifted down by `s` to the callee's slots.
                 // The compiler already parallel-copied the register window; the VM
@@ -908,7 +916,7 @@ pub const VM = struct {
                     std.debug.assert(fwd_method.header().bits.layout == .method);
                     const first: usize = @as(usize, @intCast(fwd_method.cast(RMethod).body().arity().required)) + 1;
                     const s = first - 1;
-                    const fwd_argc: usize = self.forwardedCall(fp).argc;
+                    const fwd_argc: usize = self.frameCall(fp).argc;
                     const fwd_count = fwd_argc - first;
                     const a = def.arity();
 
@@ -925,9 +933,10 @@ pub const VM = struct {
                         }
                     };
 
-                    if (def.kind == .iseq and a.has_rest) {
+                    if (def.kind == .iseq and a.has_rest and !a.forwards) {
                         // `*rest` callee: build its Array here from the forwarded args
-                        // (like the splat array-consuming path).
+                        // (like the splat array-consuming path). `!forwards` because a
+                        // `...` callee reports `has_rest` but gathers nothing.
                         const lead: usize = a.required;
                         const post: usize = a.post;
                         if (lead >= lir.max_args) {
@@ -965,6 +974,7 @@ pub const VM = struct {
                         }
                         self.ec.pending_rest = rest.get();
                         given = @intCast(fwd_count);
+                        rest_prebuilt = true;
                         // Nothing spilled, but the dynamic `dropargs` still wants a slot.
                         if (sp + 1 > self.ec.stack.len) {
                             try self.intoHandler(self.overflow(), cursor, entry_sp);
@@ -974,8 +984,8 @@ pub const VM = struct {
                         sp += 1;
                         v.reload();
                     } else {
-                        // Fixed / native callee: relocate the overflow tail into arg regs
-                        // + stack. `given` drives arity; no runtime count is carried.
+                        // Fixed, native or `...` callee: relocate the overflow tail into
+                        // arg regs + stack. `given` drives arity; no Array is built.
                         self.ec.sp = sp;
                         var pushed: usize = 0;
                         var p: usize = lir.max_args;
@@ -1012,8 +1022,9 @@ pub const VM = struct {
                     const splat_slot: usize = info.argc - 1;
                     const a = def.arity();
 
-                    // Callee has a rest: def foo(bar, *baz)
-                    if (def.kind == .iseq and a.has_rest) {
+                    // Callee gathers its own rest: `def foo(bar, *baz)`. A `...` callee
+                    // reports `has_rest` too but gathers nothing, so it expands below.
+                    if (def.kind == .iseq and a.has_rest and !a.forwards) {
                         // Array-consuming rest path: a `*rest` callee reads the tail as
                         // an Array, so rather than splatting the whole Array onto the
                         // stack and regathering it, build the rest (plus posts) Array
@@ -1064,6 +1075,7 @@ pub const VM = struct {
                         self.ec.pending_rest = rest.get();
                         // The generic arity check below wants the real total (≥ min).
                         given = @intCast(total);
+                        rest_prebuilt = true;
                         // Nothing spilled, but the caller still emits a dynamic
                         // `dropargs`; give it a zero-count slot to drop.
                         if (sp + 1 > self.ec.stack.len) {
@@ -1074,19 +1086,20 @@ pub const VM = struct {
                         sp += 1;
                         v.reload();
                     } else {
-                        // Full expansion (fixed callee, or a variadic native): splice the
-                        // Array into the arg registers; any beyond the window spill to the
-                        // stack below the callee's fp, in argument order with the count on
-                        // top — the same layout a static overflow uses, read via the same
-                        // `ldrarg` and dropped by the caller's dynamic `dropargs`. The
-                        // count is a fixnum, so the conservative GC scan skips it.
+                        // Full expansion (fixed callee, variadic native, or `...`, which
+                        // reads its args where they land): splice the Array into the arg
+                        // registers; any beyond the window spill to the stack below the
+                        // callee's fp, in argument order with the count on top — the same
+                        // layout a static overflow uses, read via the same `ldrarg` and
+                        // dropped by the caller's dynamic `dropargs`. The count is a
+                        // fixnum, so the conservative GC scan skips it.
                         const arr = regs[splat_slot].cast(RArray);
                         const n = arr.len();
                         const window = @min(n, lir.max_args - splat_slot);
                         for (0..window) |ix| regs[splat_slot + ix] = arr.get(@intCast(ix)) catch unreachable;
 
                         const over = n - window;
-                        if (sp + over + 1 > self.ec.stack.len) {
+                        if (sp + over + 1 > self.ec.stack.len or splat_slot + n > FrameCall.max_argc) {
                             self.ec.sp = sp;
                             try self.intoHandler(self.overflow(), cursor, entry_sp);
                             continue :vm v.opAt(pc);
@@ -1158,7 +1171,7 @@ pub const VM = struct {
                 if ((info.flags.has_kw or callee_kw.len > 0) and !ar.forwards) {
                     self.ec.sp = sp;
                     const caller_kw = CallInfo.kwNamesOf(if (info.flags.has_forward)
-                        self.forwardedCall(fp).info
+                        self.forwardedCall(fp)
                     else
                         v.call_infos[x.ci]);
                     kw_count = caller_kw.len;
@@ -1200,7 +1213,7 @@ pub const VM = struct {
                             continue :vm v.opAt(pc);
                         }
                         self.ec.stack[sp + frame_prev_fp] = Value.fromInt(@intCast(fp));
-                        self.ec.stack[sp + frame_ret_pc] = Value.fromInt(0);
+                        self.ec.stack[sp + frame_ret_pc] = (FrameCall{ .argc = given + 1 }).toValue();
                         self.ec.stack[sp + frame_method] = target;
                         self.ec.stack[sp + frame_block] = if (info.flags.has_block) regs[lir.blk_transfer] else .qnil;
                         const nfp = sp;
@@ -1278,7 +1291,10 @@ pub const VM = struct {
 
                         regs[lir.arg(0)] = b.self;
                         self.ec.stack[sp + frame_prev_fp] = Value.fromInt(@intCast(fp));
-                        self.ec.stack[sp + frame_ret_pc] = Value.fromInt(@intCast(pc + 1));
+                        self.ec.stack[sp + frame_ret_pc] = (FrameCall{
+                            .pc = @intCast(pc + 1),
+                            .argc = given + 1,
+                        }).toValue();
                         self.ec.stack[sp + frame_method] = blk;
                         self.ec.stack[sp + frame_block] = b.block;
                         fp = sp;
@@ -1298,7 +1314,11 @@ pub const VM = struct {
                             continue :vm v.opAt(pc);
                         }
                         self.ec.stack[sp + frame_prev_fp] = Value.fromInt(@intCast(fp));
-                        self.ec.stack[sp + frame_ret_pc] = Value.fromInt(@intCast(pc + 1));
+                        self.ec.stack[sp + frame_ret_pc] = (FrameCall{
+                            .pc = @intCast(pc + 1),
+                            .argc = given + 1,
+                            .flags = .{ .rest_prebuilt = rest_prebuilt },
+                        }).toValue();
                         self.ec.stack[sp + frame_method] = target;
                         self.ec.stack[sp + frame_block] = if (info.flags.has_block) regs[lir.blk_transfer] else .qnil;
                         fp = sp;
@@ -1364,7 +1384,7 @@ pub const VM = struct {
                     continue :vm v.opAt(pc);
                 }
                 self.ec.stack[sp + frame_prev_fp] = Value.fromInt(@intCast(fp));
-                self.ec.stack[sp + frame_ret_pc] = Value.fromInt(@intCast(pc + 1));
+                self.ec.stack[sp + frame_ret_pc] = (FrameCall{ .pc = @intCast(pc + 1) }).toValue();
                 self.ec.stack[sp + frame_method] = mv;
                 // Class bodies take no block
                 self.ec.stack[sp + frame_block] = .qnil;
@@ -1402,7 +1422,7 @@ pub const VM = struct {
                     continue :vm v.opAt(pc);
                 }
                 self.ec.stack[sp + frame_prev_fp] = Value.fromInt(@intCast(fp));
-                self.ec.stack[sp + frame_ret_pc] = Value.fromInt(@intCast(pc + 1));
+                self.ec.stack[sp + frame_ret_pc] = (FrameCall{ .pc = @intCast(pc + 1) }).toValue();
                 self.ec.stack[sp + frame_method] = mv;
                 // Class bodies take no block
                 self.ec.stack[sp + frame_block] = .qnil;
@@ -1438,7 +1458,7 @@ pub const VM = struct {
                     continue :vm v.opAt(pc);
                 }
                 self.ec.stack[sp + frame_prev_fp] = Value.fromInt(@intCast(fp));
-                self.ec.stack[sp + frame_ret_pc] = Value.fromInt(@intCast(pc + 1));
+                self.ec.stack[sp + frame_ret_pc] = (FrameCall{ .pc = @intCast(pc + 1) }).toValue();
                 self.ec.stack[sp + frame_method] = mv;
                 // Singleton-class bodies take no block
                 self.ec.stack[sp + frame_block] = .qnil;
@@ -1555,7 +1575,10 @@ pub const VM = struct {
                     continue :vm v.opAt(pc);
                 }
                 self.ec.stack[sp + frame_prev_fp] = Value.fromInt(@intCast(fp));
-                self.ec.stack[sp + frame_ret_pc] = Value.fromInt(@intCast(pc + 1));
+                self.ec.stack[sp + frame_ret_pc] = (FrameCall{
+                    .pc = @intCast(pc + 1),
+                    .argc = x.argc,
+                }).toValue();
                 self.ec.stack[sp + frame_method] = regs[lir.blk_transfer];
                 self.ec.stack[sp + frame_block] = b.block;
                 fp = sp;
@@ -1629,7 +1652,7 @@ pub const VM = struct {
                 if (done == entry_sp) break :vm result;
 
                 fp = @intCast(self.ec.stack[done + frame_prev_fp].toInt());
-                pc = @intCast(self.ec.stack[done + frame_ret_pc].toInt());
+                pc = self.frameCall(done).pc;
                 base = fp + frame_header_len;
                 regs[lir.ret] = result;
                 v.method = &self.ec.stack[fp + frame_method];
@@ -1780,17 +1803,18 @@ pub const VM = struct {
             // across the loop, so a collection here is safe.
             .gather_rest => {
                 const x: GatherRest = @bitCast(v.words[pc]);
-                const info = CallInfo.fromValue(regs[x.layout]);
-                // A splat or `...` forward call already built the rest Array at the
-                // boundary (array-consuming path) and left it in `pending_rest`; the
-                // positional lead was filled into registers, so just take it.
-                if (info.flags.has_splat) {
+                const fc = self.frameCall(fp);
+                // A splat or `...` forward already built the rest Array and left it in
+                // `pending_rest`; the header says whether that actually happened.
+                if (fc.flags.rest_prebuilt) {
                     regs[x.dst] = self.ec.pending_rest;
                     self.ec.pending_rest = Value.absent;
                     pc += 1;
                     continue :vm v.opAt(pc);
                 }
-                const argc: usize = info.argc;
+                // The width that landed, not the one the site (`x.layout`) was written
+                // with: a `send` shifts down one, a splat expands.
+                const argc: usize = fc.argc;
                 self.ec.sp = sp;
 
                 const n = if (argc > x.first) argc - x.first else 0;
@@ -1878,7 +1902,7 @@ pub const VM = struct {
         }
 
         self.ec.stack[frame_at + frame_prev_fp] = if (entry_fp) |prev| Value.fromInt(@intCast(prev)) else .qnil;
-        self.ec.stack[frame_at + frame_ret_pc] = Value.fromInt(0);
+        self.ec.stack[frame_at + frame_ret_pc] = (FrameCall{ .argc = @intCast(args.len + 1) }).toValue();
         self.ec.stack[frame_at + frame_method] = method;
         self.ec.stack[frame_at + frame_block] = blk;
 
@@ -1921,7 +1945,7 @@ pub const VM = struct {
 
 /// ```
 /// stack[fp + 0]  prev_fp   fixnum, or qnil on the outermost frame
-/// stack[fp + 1]  ret_pc    fixnum: where the caller resumes
+/// stack[fp + 1]  ret_pc    fixnum: the call that pushed this frame (`FrameCall`)
 /// stack[fp + 2]  method    RMethod: the entry for the running code
 /// stack[fp + 3]  block     the block this invocation was passed, or qnil
 /// stack[fp + 4]  `base`: the frame's first slot, which is `env[0]` when the
@@ -1929,6 +1953,40 @@ pub const VM = struct {
 /// ```
 ///
 /// What sits above `base` is the diagram at the top of this file.
+/// The `ret_pc` header word: the call that pushed the frame, not just where to resume.
+/// The one place a callee can always find it — a non-spilling call leaves no word below
+/// `fp`, and `leave` restores `sp` to `fp`, so none can be grown for it.
+const FrameCall = packed struct(u64) {
+    /// Where the caller resumes, plus one: `0` means no bytecode caller (native or
+    /// re-entrant), the test every frame walk stops on.
+    pc: u32 = 0,
+    /// The width that actually arrived, receiver included; a splat, `...` or `send`
+    /// all diverge from the site's static `argc`. Zero when the frame has no params.
+    argc: u16 = 0,
+    flags: Flags = .{},
+    _pad: u8 = 0,
+
+    const Flags = packed struct(u8) {
+        /// The `*rest` Array was built at the call boundary and left in
+        /// `ec.pending_rest`. What the dispatch did, not what the site says.
+        rest_prebuilt: bool = false,
+        _pad: u7 = 0,
+    };
+
+    /// The widest call `argc` can hold; the splat expansion checks it and raises the
+    /// stack-overflow error rather than truncating.
+    const max_argc: usize = std.math.maxInt(u16);
+
+    /// A fixnum, so the conservative stack scan reads an integer, not a pointer.
+    inline fn toValue(self: FrameCall) Value {
+        return Value.fromInt(@intCast(@as(u64, @bitCast(self))));
+    }
+
+    inline fn fromValue(v: Value) FrameCall {
+        return @bitCast(@as(u64, @intCast(v.toInt())));
+    }
+};
+
 const frame_prev_fp = 0;
 const frame_ret_pc = 1;
 const frame_method = 2;
@@ -5574,7 +5632,6 @@ test "optional keywords the calling convention cannot place yet are rejected" {
     }) |src| {
         try testing.expectError(error.NotImplementedError, vm.evalString(mem, src));
     }
-
 }
 
 test "keywords ride through a `...` forward onto the callee's own slots" {
@@ -6443,6 +6500,87 @@ test "an optional binds from the count that landed, not the one the site was wri
     }
 }
 
+test "a rest parameter gathers the width that landed, not the one the site was written with" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // `*rest` reads past its declared slots, so it needs the width that landed rather
+    // than the site's. Folded to digits, so the count and the order both show.
+    const fold = "n = 0; r.each { |x| n = n * 10 + x }; n";
+    const r0 = "def r0(*r); " ++ fold ++ "; end; ";
+    const r1 = "def r1(a, *r); a * 1000 + (" ++ fold ++ "); end; ";
+    const r2 = "def r2(a, *r, z); a * 10000 + (" ++ fold ++ ") * 10 + z; end; ";
+    for ([_]struct { src: []const u8, want: i64 }{
+        .{ .src = r0 ++ "r0(1, 2, 3)", .want = 123 },
+        .{ .src = r0 ++ "send(:r0, 1, 2, 3)", .want = 123 },
+        .{ .src = r0 ++ "send(:send, :r0, 1, 2, 3)", .want = 123 },
+        .{ .src = r0 ++ "send(:r0)", .want = 0 },
+        // A splat builds the Array at the boundary, but a splat into `send` resolves a
+        // different callee and builds nothing — which is what the header flag is for.
+        .{ .src = r0 ++ "r0(*[1, 2, 3])", .want = 123 },
+        .{ .src = r0 ++ "send(:r0, *[1, 2, 3])", .want = 123 },
+        .{ .src = r0 ++ "send(:r0, *[])", .want = 0 },
+        // Wide enough to spill, so the gather reads the tail from the overflow slots.
+        .{ .src = r0 ++ "r0(1, 2, 3, 4, 5, 6, 7, 8)", .want = 12345678 },
+        .{ .src = r0 ++ "send(:r0, 1, 2, 3, 4, 5, 6, 7, 8)", .want = 12345678 },
+        .{ .src = r0 ++ "send(:r0, *[1, 2, 3, 4, 5, 6, 7, 8])", .want = 12345678 },
+        // A lead parameter, and a post the prologue pops back off the gathered Array.
+        .{ .src = r1 ++ "r1(9, 1, 2)", .want = 9012 },
+        .{ .src = r1 ++ "send(:r1, 9, 1, 2)", .want = 9012 },
+        .{ .src = r1 ++ "send(:r1, 9)", .want = 9000 },
+        .{ .src = r2 ++ "r2(9, 1, 2, 8)", .want = 90128 },
+        .{ .src = r2 ++ "send(:r2, 9, 1, 2, 8)", .want = 90128 },
+        .{ .src = r2 ++ "send(:r2, 9, 8)", .want = 90008 },
+        // `...` forwards its own width, which each hop records for the next.
+        .{ .src = r0 ++ "def b(...); r0(...); end; b(1, 2, 3)", .want = 123 },
+        .{ .src = r0 ++ "def b(a, ...); r0(...); end; b(9, 1, 2)", .want = 12 },
+        .{ .src = r0 ++ "def b(...); r0(...); end; def c(...); b(...); end; c(1, 2, 3)", .want = 123 },
+        // A `send` into a forwarding method: the shift is at the boundary, the forward
+        // much later in the body, so the width has to survive the whole frame.
+        .{ .src = r0 ++ "def b(...); r0(...); end; send(:b, 1, 2, 3)", .want = 123 },
+        .{ .src = r0 ++ "def b(a, ...); r0(...); end; send(:b, 9, 1, 2)", .want = 12 },
+        .{ .src = r0 ++ "def b(...); r0(...); end; def c(...); b(...); end; send(:c, 1, 2, 3)", .want = 123 },
+        .{ .src = r0 ++ "def b(...); r0(...); end; send(:b, *[1, 2, 3])", .want = 123 },
+        .{ .src = r0 ++ "def b(...); r0(...); end; send(:b, 1, 2, 3, 4, 5, 6, 7, 8)", .want = 12345678 },
+        // A splat into a `...` callee has to land in the slots its forwarding site
+        // reads, not in an Array nothing will take.
+        .{ .src = r0 ++ "def b(...); r0(...); end; b(1, *[2, 3])", .want = 123 },
+        .{ .src = r0 ++ "def b(...); r0(...); end; b(*[1, 2, 3])", .want = 123 },
+        .{ .src = r0 ++ "def b(...); r0(...); end; b(*[1, 2, 3, 4, 5, 6, 7, 8])", .want = 12345678 },
+        .{ .src = r0 ++ "def b(a, ...); r0(...); end; b(9, *[1, 2])", .want = 12 },
+        .{ .src = r0 ++ "def b(...); r0(...); end; send(:b, 1, *[2, 3])", .want = 123 },
+    }) |case| {
+        try testing.expectEqual(Value.fromInt(case.want), try vm.evalString(mem, case.src));
+    }
+}
+
+test "a splat through `Class#new` reaches the constructor expanded" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // `Class#new` is `def new(...)`, so every `new` is a forwarding call. The rest has
+    // to hold the expanded arguments, not the Array they came in.
+    const k =
+        \\class K
+        \\  def initialize(a, *r); n = 0; r.each { |x| n = n * 10 + x }; @v = a * 1000 + n; end
+        \\  def v; @v; end
+        \\end
+        \\
+    ;
+    for ([_]struct { src: []const u8, want: i64 }{
+        .{ .src = k ++ "K.new(1, 2, 3).v", .want = 1023 },
+        .{ .src = k ++ "K.new(1, *[2, 3]).v", .want = 1023 },
+        .{ .src = k ++ "K.new(*[1, 2, 3]).v", .want = 1023 },
+        .{ .src = k ++ "K.new(*[1]).v", .want = 1000 },
+        // Wide enough to spill below the frame on the way through `new`.
+        .{ .src = k ++ "K.new(*[1, 2, 3, 4, 5, 6, 7, 8]).v", .want = 2346678 },
+    }) |case| {
+        try testing.expectEqual(Value.fromInt(case.want), try vm.evalString(mem, case.src));
+    }
+}
+
 test "a forwarded call counts the arguments that landed, not the ones written" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
@@ -6462,6 +6600,14 @@ test "a forwarded call counts the arguments that landed, not the ones written" {
         \\def lead(x, ...); foo(...); end
         \\def two(...); lead(...); end
         \\two(1, 2, 3)
+    ));
+    // A `send` shifts every argument down one before the frame is pushed, so the width
+    // the forward works from is the frame's own.
+    try testing.expectEqual(Value.fromInt(12), try vm.evalString(mem,
+        \\def foo(a, b); a * 10 + b; end
+        \\def one(...); foo(...); end
+        \\def two(...); one(...); end
+        \\send(:two, 1, 2)
     ));
 }
 
