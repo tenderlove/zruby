@@ -183,6 +183,7 @@ pub const LirInsn = union(enum) {
     // untouched. Either way the runtime reads the count off the stack.
     dropargs: struct { count: u16, dynamic: bool = false },
     ldrlayout: struct { dst: Reg },
+    paramgiven: struct { dst: Reg, layout: Reg, index: u16 },
     gather_rest: struct { dst: Reg, first: u16, layout: Reg },
 };
 
@@ -445,6 +446,10 @@ const Op = struct {
             },
             .islayout => |l| {
                 op.addRead(l.src, node.data.islayout.in);
+                op.setWrite(l.dst, node);
+            },
+            .paramgiven => |l| {
+                op.addRead(l.layout, node.data.param_given.layout);
                 op.setWrite(l.dst, node);
             },
             .guardlayout => |l| {
@@ -896,6 +901,11 @@ const LirAssembler = struct {
             .call => |x| try self.emitCall(mem, insn, x),
             .param_layout => try self.append(mem, insn, .{ .ldrlayout = .{
                 .dst = site.write(insn),
+            } }),
+            .param_given => |x| try self.append(mem, insn, .{ .paramgiven = .{
+                .dst = site.write(insn),
+                .layout = try site.read(x.layout),
+                .index = x.index,
             } }),
             .gather_rest => |x| try self.emitGatherRest(mem, &site, insn, x),
 
@@ -2639,6 +2649,12 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
         },
         .dropargs => |x| try w.print("{d}", .{x.count}),
         .ldrlayout => |x| try writeReg(x.dst, w),
+        .paramgiven => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", layout=", .{});
+            try writeReg(x.layout, w);
+            try w.print(", index={d}", .{x.index});
+        },
         .gather_rest => |x| {
             try writeReg(x.dst, w);
             try w.print(", first={d}, layout=", .{x.first});

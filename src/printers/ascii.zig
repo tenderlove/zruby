@@ -293,6 +293,12 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             try printOpnd(insn, w);
             try w.print(" = param {d}", .{i.index});
         },
+        .param_given => |i| {
+            try printOpnd(insn, w);
+            try w.print(" = param_given ", .{});
+            try printOpnd(i.layout, w);
+            try w.print(", {d}", .{i.index});
+        },
         .get_constant => |i| {
             try printOpnd(insn, w);
             try w.print(" = getconst ", .{});

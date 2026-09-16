@@ -112,7 +112,7 @@ fn transfer(insn: *Insn, types: []const TypeSet) TypeSet {
         .loadtrue => .initOne(.true_),
         .loadfalse => .initOne(.false_),
         // Both go through `Value.fromBool`.
-        .tst, .islayout => .initMany(&.{ .true_, .false_ }),
+        .tst, .islayout, .param_given => .initMany(&.{ .true_, .false_ }),
         .defined => .initMany(&.{ .string, .nil }),
         .new_array, .gather_rest => .initOne(.array),
         .new_hash => .initOne(.hash),

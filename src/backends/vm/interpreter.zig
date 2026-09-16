@@ -1003,7 +1003,9 @@ pub const VM = struct {
                 // window slots shift left, and a spilled arg already sits where the shorter
                 // call wants it (`sp - (given - j)` for both old index `j+1` and new `j`),
                 // so those writes are self-assignments.
+                var via_send = false;
                 while (def.kind == .send) {
+                    via_send = true;
                     if (given == 0) {
                         self.ec.sp = sp;
                         const err = self.rt.raiseArityAtLeast(0, 1);
@@ -1062,21 +1064,24 @@ pub const VM = struct {
                     }
                 }
 
-                const arity = def.arity().dispatchArity();
+                const ar = def.arity();
+                if (!ar.accepts(given)) {
+                    const err = self.rt.raiseArityFor(ar, given);
+                    try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.opAt(pc);
+                }
 
-                if (arity >= 0) {
-                    if (@as(usize, @intCast(arity)) != given) {
-                        const err = self.rt.raiseArity(given, arity);
-                        try self.intoHandler(err, cursor, entry_sp);
-                        continue :vm v.opAt(pc);
-                    }
-                } else {
-                    const min: usize = @intCast(-arity - 1);
-                    if (given < min) {
-                        const err = self.rt.raiseArityAtLeast(given, min);
-                        try self.intoHandler(err, cursor, entry_sp);
-                        continue :vm v.opAt(pc);
-                    }
+                // An optional parameter asks the caller's `CallInfo` whether its slot
+                // was filled, and on these three paths that `CallInfo`'s `argc` is the
+                // count the call site was *written* with, not the count that landed:
+                // a splat expands, `...` forwards a different width, and `send` shifts
+                // its args down. Until the callee is handed the effective count, the
+                // answer would be wrong — so refuse rather than bind the wrong value.
+                if (ar.optional > 0 and (info.flags.has_splat or info.flags.has_forward or via_send)) {
+                    self.ec.sp = sp;
+                    const err = self.rt.raisef(self.rt.eNotImplementedError, "a splat, `...` or send call into a method with optional parameters is not supported yet", .{});
+                    try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.opAt(pc);
                 }
 
                 switch (def.kind) {
@@ -1664,6 +1669,12 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
+            .paramgiven => {
+                const x: ParamGiven = @bitCast(v.words[pc]);
+                regs[x.dst] = Value.fromBool(CallInfo.fromValue(regs[x.layout]).hasParam(x.index));
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
             // Build the `*rest` Array from the incoming arguments at `[first, argc)`.
             // Those in the register window are read out of `arg(first..)`; any past it
             // sit below `fp` where the caller pushed them, the same slots `ldrarg`
@@ -1986,6 +1997,7 @@ pub const CbaseGet = packed struct(u64) { op: Op, dst: u8, cref: u8, _pad: u40 =
 pub const Def = packed struct(u64) { op: Op, cref: u8, sym: u16, child: u16, _pad: u16 = 0 };
 pub const DefS = packed struct(u64) { op: Op, recv: u8, cref: u8, sym: u16, child: u16, _pad: u8 = 0 };
 pub const ParamLayout = packed struct(u64) { op: Op, dst: u8, _pad: u48 = 0 };
+pub const ParamGiven = packed struct(u64) { op: Op, dst: u8, layout: u8, index: u16, _pad: u24 = 0 };
 pub const GatherRest = packed struct(u64) { op: Op, dst: u8, layout: u8, first: u16, _pad: u24 = 0 };
 pub const DefModule = packed struct(u64) { op: Op, cbase: u8, cref: u8, sym: u16, child: u16, _pad: u8 = 0 };
 pub const DefClass = packed struct(u64) { op: Op, cbase: u8, cref: u8, super: u8, sym: u16, child: u16 };
@@ -2081,6 +2093,7 @@ pub const Encoded = union(Op) {
     ldrarg: LoadIncoming,
     dropargs: DropArgs,
     ldrlayout: ParamLayout,
+    paramgiven: ParamGiven,
     gather_rest: GatherRest,
 };
 
@@ -2152,6 +2165,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .ldrarg => .{ .ldrarg = @bitCast(word) },
         .dropargs => .{ .dropargs = @bitCast(word) },
         .ldrlayout => .{ .ldrlayout = @bitCast(word) },
+        .paramgiven => .{ .paramgiven = @bitCast(word) },
         .gather_rest => .{ .gather_rest = @bitCast(word) },
         _ => error.InvalidOpcode,
     };
@@ -2436,6 +2450,12 @@ const Pools = struct {
                 .ci = try p.callInfoIndex(x.name, x.argc, x.has_block, x.self_call, x.super, x.has_splat, x.has_forward, x.kw_names),
             }),
             .ldrlayout => |x| @bitCast(ParamLayout{ .op = .ldrlayout, .dst = try p.reg(x.dst) }),
+            .paramgiven => |x| @bitCast(ParamGiven{
+                .op = .paramgiven,
+                .dst = try p.reg(x.dst),
+                .layout = try p.reg(x.layout),
+                .index = x.index,
+            }),
             .gather_rest => |x| @bitCast(GatherRest{
                 .op = .gather_rest,
                 .dst = try p.reg(x.dst),
@@ -2848,6 +2868,7 @@ fn toLir(proc: *Process, iseq: *RISeq, word: u64) !lir.LirInsn {
         .ldrarg => |x| .{ .ldrarg = .{ .dst = x.dst, .back = x.back } },
         .dropargs => |x| .{ .dropargs = .{ .count = x.count } },
         .ldrlayout => |x| .{ .ldrlayout = .{ .dst = x.dst } },
+        .paramgiven => |x| .{ .paramgiven = .{ .dst = x.dst, .layout = x.layout, .index = x.index } },
         .gather_rest => |x| .{ .gather_rest = .{ .dst = x.dst, .first = x.first, .layout = x.layout } },
     };
 }
@@ -2992,6 +3013,10 @@ test "every opcode round-trips its own fields" {
         .{
             .insn = .{ .tst = .{ .dst = 2, .src = 7 } },
             .want = .{ .tst = .{ .op = .tst, .dst = 2, .src = 7 } },
+        },
+        .{
+            .insn = .{ .paramgiven = .{ .dst = 4, .layout = 6, .index = 3 } },
+            .want = .{ .paramgiven = .{ .op = .paramgiven, .dst = 4, .layout = 6, .index = 3 } },
         },
         .{
             .insn = .{ .islayout = .{ .dst = 2, .src = 7, .layout = .string } },
@@ -5992,6 +6017,129 @@ test "lambda is a callable Proc closing over its frame" {
 
     // A lambda is a Proc.
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "(->{}).is_a?(Proc)"));
+}
+
+test "an optional parameter takes the caller's value when the call supplies one" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.fromInt(3), try vm.evalString(mem, "def foo(a, b = 1); a + b; end; foo(1, 2)"));
+    try testing.expectEqual(Value.fromInt(2), try vm.evalString(mem, "def foo(a, b = 1); a + b; end; foo(1)"));
+}
+
+test "each missing optional runs its own default, in declaration order" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // A default sees the parameters to its left, and sees an earlier optional's merged
+    // value rather than its raw argument slot: `c` is `7 + 1` when only `a` is passed.
+    const def = "def foo(a, b = 1, c = a + b); a * 100 + b * 10 + c; end; ";
+    try testing.expectEqual(Value.fromInt(718), try vm.evalString(mem, def ++ "foo(7)"));
+    try testing.expectEqual(Value.fromInt(729), try vm.evalString(mem, def ++ "foo(7, 2)"));
+    try testing.expectEqual(Value.fromInt(723), try vm.evalString(mem, def ++ "foo(7, 2, 3)"));
+}
+
+test "an optional's default is not evaluated when the call supplies the argument" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // The default has a side effect, so the count says whether it ran.
+    try testing.expectEqual(Value.fromInt(1), try vm.evalString(mem,
+        \\$n = 0
+        \\def foo(a = ($n = $n + 1)); a; end
+        \\foo(5)
+        \\foo
+        \\$n
+    ));
+}
+
+test "an optional parameter reads nil before its own default runs" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Matches CRuby: the local is declared for the whole scope, so `b` in `b`'s own
+    // default is the nil-filled local, not the unfilled argument slot.
+    try testing.expectEqual(Value.qnil, try vm.evalString(mem, "def foo(b = b); b; end; foo"));
+}
+
+test "an optional's accepted argument count is a range" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectError(error.RubyException, vm.evalString(mem, "def foo(a, b = 1); end; foo"));
+    try testing.expectError(error.RubyException, vm.evalString(mem, "def foo(a, b = 1); end; foo(1, 2, 3)"));
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\def foo(a, b = 1); end
+        \\begin; foo(1, 2, 3); rescue ArgumentError => e
+        \\  e.message == "wrong number of arguments (given 3, expected 1..2)"
+        \\end
+    ));
+    // CRuby's signed convention: a range reports the lower bound as `-(min + 1)`.
+    try testing.expectEqual(Value.fromInt(-2), try vm.evalString(mem, "def foo(a, b = 1); end; method(:foo).arity"));
+}
+
+test "a default expression may open a block, which closes over an earlier parameter" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // The chain is emitted after the frame's env handle is established, which is what
+    // lets a default contain a block at all.
+    const def = "def foo(a, b = (n = 0; [1, 2].each { |x| n = n + x * a }; n)); b; end; ";
+    try testing.expectEqual(Value.fromInt(9), try vm.evalString(mem, def ++ "foo(3)"));
+    try testing.expectEqual(Value.fromInt(100), try vm.evalString(mem, def ++ "foo(3, 100)"));
+}
+
+test "a bare super forwards an optional's current value" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // `b` forwards whatever it holds, so the override's own default reaches `A#foo`.
+    const defs =
+        \\class A; def foo(a, b = 1); a * 10 + b; end; end
+        \\class B < A; def foo(a, b = 9); super; end; end
+        \\
+    ;
+    try testing.expectEqual(Value.fromInt(19), try vm.evalString(mem, defs ++ "B.new.foo(1)"));
+    try testing.expectEqual(Value.fromInt(12), try vm.evalString(mem, defs ++ "B.new.foo(1, 2)"));
+}
+
+test "a call whose argument count outruns its CallInfo refuses an optional callee" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // A splat expands and `send` shifts, so the caller's `CallInfo.argc` no longer
+    // describes what landed and `param_given` would answer about the wrong slot.
+    // Refused at dispatch rather than binding the wrong value.
+    for ([_][]const u8{
+        "def foo(a, b = 1); [a, b]; end; foo(*[1, 2])",
+        "def foo(a, b = 1); [a, b]; end; send(:foo, 1)",
+        "def foo(a, b = 1); [a, b]; end; def bar(...); foo(...); end; bar(1, 2)",
+    }) |src| {
+        try testing.expectError(error.RubyException, vm.evalString(mem, src));
+    }
+}
+
+test "optional parameters the calling convention cannot place yet are rejected" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    for ([_][]const u8{
+        "def foo(a, b = 1, *r); end", // rest moves the optionals' slots
+        "def foo(a, b = 1, c:); end", // collides with the sorted keyword block
+        "[1].each { |x, y = 5| x }", // a block's arity is checked against `required`
+        "def foo(a, b, c, d, e, f, g, h = 1); end", // past the argument-register window
+    }) |src| {
+        try testing.expectError(error.NotImplementedError, vm.evalString(mem, src));
+    }
 }
 
 test "lambda enforces its arity" {

@@ -152,45 +152,49 @@ pub const Interval = struct {
 };
 
 /// The shape of a function's parameters, built once at compile time from the parse
-/// tree and carried on the `Function`. Only required positionals exist today; optional,
-/// rest, post, keyword, and block counts join it as the calling convention grows. The
-/// backend reads it to place and bind arguments — never re-deriving it from the IR.
+/// tree and carried on the `Function`. Rest, post, keyword and block counts join it
+/// as the calling convention grows. The backend reads it to place and bind
+/// arguments — never re-deriving it from the IR.
 pub const Arity = struct {
-    /// Leading required positional parameters (`a` in `def foo(a, *b, c)`),
-    /// receiver excluded.
     required: u16 = 0,
-
-    /// Trailing required positional parameters after a `*rest` (`c` in
-    /// `def foo(a, *b, c)`). Only meaningful with `has_rest`.
     post: u16 = 0,
-
-    /// A trailing `*rest` parameter gathers the excess positionals into an Array,
-    /// so the callee accepts `required + post` or more arguments rather than exactly
-    /// `required`. Optional/keyword counts join this as the convention grows.
+    optional: u16 = 0,
     has_rest: bool = false,
-
-    /// Required keyword parameters (`a:` in `def foo(a:, b:)`). They occupy argument
-    /// registers right after the positional `required` block, in sorted-by-name order;
-    /// the caller places its keyword values into the same sorted slots, so the boundary
-    /// only has to confirm the two sorted name lists agree. The names themselves live
-    /// on the `RISeq` (`kwNameSlice`), not here, because they are variable length.
     kw_required: u16 = 0,
 
-    /// Minimum incoming argument count with the receiver — what a fixed-arity
-    /// caller passes and the prologue distributes across parameters. With `has_rest`
-    /// the real count can be larger; the rest gather reads the actual argc at runtime.
     pub fn argc(self: Arity) u16 {
-        return self.required + self.post + self.kw_required + 1;
+        return self.required + self.optional + self.post + self.kw_required + 1;
+    }
+
+    /// Fewest arguments the callee accepts, receiver excluded.
+    pub fn minArgs(self: Arity) u16 {
+        return self.required + self.post + self.kw_required;
+    }
+
+    /// Most arguments the callee accepts, receiver excluded, or null for a `*rest`
+    /// method, which has no upper bound.
+    pub fn maxArgs(self: Arity) ?u16 {
+        return if (self.has_rest) null else self.minArgs() + self.optional;
+    }
+
+    /// Whether a call passing `given` arguments (receiver excluded) can bind. Every
+    /// dispatch path funnels its check through here so they cannot drift apart.
+    pub fn accepts(self: Arity, given: usize) bool {
+        if (given < self.minArgs()) return false;
+        return if (self.maxArgs()) |max| given <= max else true;
     }
 
     /// The dispatch arity in CRuby's signed convention: `required + post (+ kw)` when
-    /// exact, `-(required + post + 1)` when variadic (a lower bound). Stored in
-    /// `RMethodDef.arity`. Keywords fold into the exact count: a required keyword is
-    /// mandatory, so it raises the number of arguments the callee demands. (Keywords
-    /// mixed with `*rest` are not yet supported.)
+    /// exact, `-(required + post + 1)` when the count is a range (a lower bound).
+    /// Stored in `RMethodDef.arity`. Keywords fold into the exact count: a required
+    /// keyword is mandatory, so it raises the number of arguments the callee demands.
+    /// (Keywords mixed with `*rest` are not yet supported.)
     pub fn dispatchArity(self: Arity) i8 {
-        const req: i8 = @intCast(self.required + self.post + self.kw_required);
-        return if (self.has_rest) -(@as(i8, @intCast(self.required + self.post)) + 1) else req;
+        const req: i8 = @intCast(self.minArgs());
+        if (self.has_rest or self.optional > 0) {
+            return -(@as(i8, @intCast(self.required + self.post)) + 1);
+        }
+        return req;
     }
 };
 

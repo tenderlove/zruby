@@ -538,10 +538,13 @@ pub const Compiler = struct {
         const method_cfg = try method_scope.cfg(cc.allocator);
         const cref = try scope.readVariable("%cref", scope.currentBlock());
 
-        const requireds: usize = if (node.*.parameters) |params| params.*.requireds.size else 0;
-        // `dispatchArity` is a signed i8, so `required` has to leave room for the
-        // `-(required+1)` variadic encoding.
-        if (requireds >= std.math.maxInt(i8)) return error.NotImplementedError;
+        const positionals: usize = if (node.*.parameters) |params|
+            params.*.requireds.size + params.*.optionals.size
+        else
+            0;
+        // `dispatchArity` is a signed i8, so the positionals have to leave room for the
+        // `-(required+1)` range encoding.
+        if (positionals >= std.math.maxInt(i8)) return error.NotImplementedError;
 
         if (recv_op) |recv| {
             _ = try scope.pushDefinesMethod(recv, method_name, cref, method_cfg);
@@ -618,6 +621,10 @@ pub const Compiler = struct {
 
         var params: std.ArrayList(*Insn) = .empty;
         for (scope.required_names) |name| {
+            try params.append(cc.allocator, try scope.readVariable(name, scope.currentBlock()));
+        }
+
+        for (scope.optional_names) |name| {
             try params.append(cc.allocator, try scope.readVariable(name, scope.currentBlock()));
         }
         return cc.emitSuper(scope, params, @ptrCast(node.*.block));
@@ -1004,7 +1011,7 @@ pub const Compiler = struct {
     }
 
     fn compileScopeNode(cc: *Compiler, parent: ?*Scope, node: *const prism.pm_scope_node_t) !*Scope {
-        var optionals_list: ?*const c.pm_node_list_t = null;
+        var opt_slots: []const *Insn = &.{};
         var requireds_list: ?*const c.pm_node_list_t = null;
         var keywords_list: ?*const c.pm_node_list_t = null;
         var posts_list: ?*const c.pm_node_list_t = null;
@@ -1078,7 +1085,6 @@ pub const Compiler = struct {
 
         if (parameters_node) |params| {
             requireds_list = &params.*.requireds;
-            optionals_list = &params.*.optionals;
             keywords_list = &params.*.keywords;
             posts_list = &params.*.posts;
 
@@ -1090,6 +1096,7 @@ pub const Compiler = struct {
             scope.arity = .{
                 .required = @intCast(params.*.requireds.size),
                 .post = @intCast(params.*.posts.size),
+                .optional = @intCast(params.*.optionals.size),
                 .has_rest = params.*.rest != null or forwarding,
             };
             if (params.*.posts.size > 0 and params.*.rest == null) return error.NotImplementedError;
@@ -1112,6 +1119,33 @@ pub const Compiler = struct {
                     }
                     scope.required_names = req_names;
                 }
+            }
+
+            // `def foo(a, b = 1)`: read every optional's argument slot
+            if (params.*.optionals.size > 0) {
+                if (params.*.rest != null or forwarding or
+                    params.*.keywords.size > 0 or params.*.keyword_rest != null or
+                    scope.is_block) return error.NotImplementedError;
+
+                const list = params.*.optionals.nodes[0..params.*.optionals.size];
+                const first_opt = param_base + params.*.requireds.size;
+                // Past the register window an optional would be read with `ldrarg`, whose
+                // offsets count back from an argc the caller never pushed.
+                if (first_opt + list.len > lir.max_args) return error.NotImplementedError;
+
+                const opt_names = try scope.arena.allocator().alloc([]const u8, list.len);
+                const slots = try scope.arena.allocator().alloc(*Insn, list.len);
+                for (list, opt_names, slots, first_opt..) |onode, *name, *slot, idx| {
+                    if (c.PM_NODE_TYPE(onode) != c.PM_OPTIONAL_PARAMETER_NODE) {
+                        _ = try cc.notImplemented(onode);
+                        return error.NotImplementedError;
+                    }
+                    const op: *const c.pm_optional_parameter_node_t = @ptrCast(onode);
+                    name.* = cc.stringFromId(op.*.name);
+                    slot.* = try scope.pushGetParam(idx);
+                }
+                scope.optional_names = opt_names;
+                opt_slots = slots;
             }
 
             // Required keyword parameters (`def foo(a:, b:)`).
@@ -1221,6 +1255,49 @@ pub const Compiler = struct {
         for (scope.locals) |lname| {
             if (scope.hasDef(lname)) continue;
             try scope.writeVariable(lname, scope.currentBlock(), try scope.pushLoadNil());
+        }
+
+        // One branch per optional: bind the caller's value if the slot was filled,
+        // otherwise run the default. Late enough that `%ep` exists, so a default is
+        // free to be any expression — read an earlier parameter, open a block, raise.
+        // One `param_layout` serves every optional; it has no prologue requirement of
+        // its own (unlike `getparam`), so it sits here where its live range starts.
+        if (opt_slots.len > 0) {
+            const params = parameters_node.?;
+            const list = params.*.optionals.nodes[0..params.*.optionals.size];
+            const first_opt = param_base + params.*.requireds.size;
+            const layout = try scope.pushParamLayout();
+
+            for (list, opt_slots, scope.optional_names, first_opt..) |onode, raw, name, idx| {
+                const op: *const c.pm_optional_parameter_node_t = @ptrCast(onode);
+
+                const given_entry = try scope.newBlock();
+                const default_entry = try scope.newBlock();
+                const merge = try scope.newBlock();
+
+                const passed = try scope.pushParamGiven(layout, @intCast(idx));
+                try scope.pushCond(passed, given_entry, default_entry);
+                try scope.sealBlock(given_entry);
+                try scope.sealBlock(default_entry);
+
+                scope.setCurrentBlock(given_entry);
+                try scope.writeVariable(name, given_entry, raw);
+                try scope.pushJump(merge);
+
+                scope.setCurrentBlock(default_entry);
+                const value = try cc.compileNode(scope, op.*.value);
+                // A default can terminate its own block (`b = return 1`), in which case
+                // it has already filled it — same check `compileIfNode` makes.
+                if (!scope.currentBlock().isTerminated()) {
+                    try scope.writeVariable(name, scope.currentBlock(), value);
+                    try scope.pushJump(merge);
+                }
+
+                // Nobody else can jump to the merge, so the phi reading `name` back has
+                // both arms in hand.
+                try scope.sealBlock(merge);
+                scope.setCurrentBlock(merge);
+            }
         }
 
         const last_op = if (node.*.body) |body|

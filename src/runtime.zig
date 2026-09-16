@@ -10,6 +10,7 @@ const RMethodDef = @import("method.zig").RMethodDef;
 const RCRef = @import("method.zig").RCRef;
 const RBlock = @import("method.zig").RBlock;
 const RISeq = @import("iseq.zig").RISeq;
+const Arity = @import("frontend/function.zig").Arity;
 const object = @import("object.zig");
 const env = @import("env.zig");
 const Gc = @import("gc.zig").Gc;
@@ -1292,11 +1293,7 @@ pub const Runtime = struct {
         const mv = self.resolveZSuper(self.classOf(recv), entry) orelse return self.raiseNoMethod(recv, id);
         const def = mv.cast(RMethod).body();
         const ar = def.arity();
-        if (ar.has_rest) {
-            if (args.len < ar.required) return self.raiseArityAtLeast(args.len, ar.required);
-        } else if (args.len != ar.required) {
-            return self.raiseArity(args.len, ar.required);
-        }
+        if (!ar.accepts(args.len)) return self.raiseArityFor(ar, args.len);
         switch (def.kind) {
             .native => {
                 const func: NativeFn = @ptrFromInt(def.func());
@@ -1517,6 +1514,21 @@ pub const Runtime = struct {
             "wrong number of arguments (given {d}, expected {d}+)",
             .{ given, min },
         );
+    }
+
+    pub fn raiseArityRange(self: *Runtime, given: usize, min: usize, max: usize) Error {
+        return self.raisef(
+            self.eArgumentError,
+            "wrong number of arguments (given {d}, expected {d}..{d})",
+            .{ given, min, max },
+        );
+    }
+
+    pub fn raiseArityFor(self: *Runtime, arity: Arity, given: usize) Error {
+        const min = arity.minArgs();
+        const max = arity.maxArgs() orelse return self.raiseArityAtLeast(given, min);
+        if (max == min) return self.raiseArity(given, @intCast(min));
+        return self.raiseArityRange(given, min, max);
     }
 
     /// Use this for anything user facing that wants to look at the class

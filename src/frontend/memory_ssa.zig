@@ -155,6 +155,7 @@ fn storeTarget(insn: *Insn) ?StoreTarget {
         .fixnum_add_imm,
         .getparam,
         .param_layout,
+        .param_given,
         .gather_rest,
         .get_ep,
         .getlocal,

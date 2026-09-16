@@ -61,6 +61,7 @@ pub const Scope = struct {
     arity: function.Arity = .{},
     /// Track locals so we can forward all to a bare super
     required_names: []const []const u8 = &.{},
+    optional_names: []const []const u8 = &.{},
     kw_names: []const []const u8 = &.{},
     is_block: bool = false,
     is_lambda: bool = false,
@@ -581,6 +582,10 @@ pub const Scope = struct {
 
     pub fn pushParamLayout(self: *Scope) !*Insn {
         return try self.pushInsn(.{ .param_layout = .{} });
+    }
+
+    pub fn pushParamGiven(self: *Scope, layout: *Insn, index: u16) !*Insn {
+        return try self.pushInsn(.{ .param_given = .{ .layout = layout, .index = index } });
     }
 
     pub fn pushGatherRest(self: *Scope, layout: *Insn, first: u16, slots: []const *Insn) !*Insn {
