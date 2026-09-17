@@ -900,6 +900,7 @@ pub const Runtime = struct {
         native: struct { func: usize, arity: i32 },
         iseq: struct { iseq: Value, cref: Value },
         frame_special: struct { kind: RMethodDef.Kind, arity: i32 },
+        ivar_access: struct { kind: RMethodDef.Kind, ivar: SymbolId },
         zsuper,
         existing: Value,
     };
@@ -917,6 +918,7 @@ pub const Runtime = struct {
             .native => |n| try RMethodDef.initNative(self, n.func, n.arity, id),
             .iseq => |i| try RMethodDef.initISeq(self, i.iseq, i.cref, id),
             .frame_special => |f| try RMethodDef.initFrameSpecial(self, f.kind, f.arity, id),
+            .ivar_access => |a| try RMethodDef.initIvarAccess(self, a.kind, a.ivar, id),
             .zsuper => try RMethodDef.initZSuper(self, id),
             .existing => |d| d,
         });
@@ -1304,6 +1306,11 @@ pub const Runtime = struct {
                 return vm.callISeqMethodWithBlock(mv, recv, args, blk);
             },
             .block_given => return error.NotImplemented,
+            .ivar_get => return self.ivarGet(recv, def.ivar()),
+            .ivar_set => {
+                try self.ivarSet(recv, def.ivar(), args[0]);
+                return args[0];
+            },
             .block_call => {
                 const vm = self.vm;
                 return vm.callBlock(recv, args);

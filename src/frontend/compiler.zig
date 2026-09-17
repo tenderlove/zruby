@@ -36,6 +36,9 @@ pub const Compiler = struct {
     /// The file being compiled
     file: source.FileId,
 
+    names: std.AutoHashMapUnmanaged(c.pm_constant_id_t, []const u8) = .empty,
+    names_owned: bool = true,
+
     pub fn compileFile(allocator: std.mem.Allocator, rt: *Runtime, io: std.Io, path: []const u8) !Value {
         // Read the file source
         const src = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .unlimited);
@@ -106,6 +109,11 @@ pub const Compiler = struct {
             self.origins.deinit(allocator);
             allocator.destroy(self.origins);
         }
+        if (self.names_owned) {
+            var it = self.names.valueIterator();
+            while (it.next()) |name| allocator.free(name.*);
+        }
+        self.names.deinit(allocator);
         allocator.destroy(self);
     }
 
@@ -137,6 +145,14 @@ pub const Compiler = struct {
         // children are gone.
         root.owns_origins = true;
         cc.origins_owned = false;
+
+        // Same for the pooled names, which outlive the compiler for the same reason.
+        const names = try cc.allocator.alloc([]const u8, cc.names.count());
+        var it = cc.names.valueIterator();
+        var i: usize = 0;
+        while (it.next()) |name| : (i += 1) names[i] = name.*;
+        root.pooled_names = names;
+        cc.names_owned = false;
         return root;
     }
 
@@ -2827,12 +2843,17 @@ pub const Compiler = struct {
         return try scope.pushLoadNil();
     }
 
-    /// The slice is valid only while the parser is alive `Function` must be
-    /// encoded before its parser is torn down because the IR holds these
-    /// pointers rather than owning copies.
+    /// A copy of the name, owned by the compiled function. The parser's own copy is
+    /// only good while the parser is alive, and a name it synthesized — `x=` for
+    /// `o.x = 1` — is freed with it, well before the backend interns the name.
     fn stringFromId(cc: *Compiler, id: c.pm_constant_id_t) []const u8 {
+        if (cc.names.get(id)) |name| return name;
+
         const constant = c.pm_constant_pool_id_to_constant(&cc.parser.*.constant_pool, id);
-        return constant.*.start[0..(constant.*.length)];
+        const name = constant.*.start[0..(constant.*.length)];
+        const owned = cc.allocator.dupe(u8, name) catch return name;
+        cc.names.put(cc.allocator, id, owned) catch {};
+        return owned;
     }
 };
 

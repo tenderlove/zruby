@@ -1421,6 +1421,23 @@ pub const VM = struct {
                         pc = 0;
                         continue :vm v.opAt(pc);
                     },
+                    .ivar_get => {
+                        regs[lir.ret] = self.rt.ivarGet(regs[lir.arg(0)], def.ivar());
+                        pc += 1;
+                        continue :vm v.opAt(pc);
+                    },
+                    .ivar_set => {
+                        const name = def.ivar();
+                        self.ec.sp = sp;
+                        self.rt.ivarSet(regs[lir.arg(0)], name, regs[lir.arg(1)]) catch |err| {
+                            try self.intoHandler(err, cursor, entry_sp);
+                            continue :vm v.opAt(pc);
+                        };
+                        v.reload();
+                        regs[lir.ret] = regs[lir.arg(1)];
+                        pc += 1;
+                        continue :vm v.opAt(pc);
+                    },
                     .zsuper => unreachable, // `resolveZSuper` returns no such entry
                     .send => unreachable, // the `while (def.kind == .send)` loop above consumed it
                 }

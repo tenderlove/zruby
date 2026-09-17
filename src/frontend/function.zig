@@ -237,6 +237,8 @@ pub const Function = struct {
     origins: ?*source.OriginTable = null,
     owns_origins: bool = false,
 
+    pooled_names: []const []const u8 = &.{},
+
     pub fn getMemoryAccess(self: *const Function, insn: *Insn) ?*memory_ssa.MemoryAccess {
         const acc = self.memory_table.get(insn) orelse return null;
         return acc.resolve();
@@ -983,6 +985,9 @@ pub const Function = struct {
                 self.mem.destroy(table);
             }
         }
+
+        for (self.pooled_names) |name| self.mem.free(name);
+        self.mem.free(self.pooled_names);
 
         for (self.blocks) |blk| {
             blk.deinit(self.mem);

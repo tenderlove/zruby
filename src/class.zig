@@ -246,6 +246,71 @@ pub const RClass = struct {
         return arr.get();
     }
 
+    /// `Module#attr_reader`, `#attr_writer` and `#attr_accessor`. Each name gets an
+    /// `.ivar_get` or `.ivar_set` entry, whose whole body is the `@`-prefixed slot — so
+    /// the call site touches the slot instead of entering a method.
+    fn defineAttrs(rt: *Runtime, recv: Value, args: []const Value, read: bool, write: bool) Error!Value {
+        if (recv.isFrozen()) return rt.raiseFrozen(recv);
+
+        // `recv` is held: interning each name allocates, which can move the class out
+        // from under this by-value copy. The arguments live in the caller's register
+        // file, which the collector walks, so they need no hold.
+        const scope = rt.newScope();
+        defer scope.release();
+        const cls = scope.holdRef(recv);
+        const out = scope.holdRef(try RArray.init(rt, args.len, rt.cArray));
+
+        for (args) |a| {
+            const id = try rt.nameArgToId(a);
+            const name = rt.id2name(id);
+            if (!isAttrName(name)) {
+                return rt.raisef(rt.eNameError, "invalid attribute name '{s}'", .{name});
+            }
+
+            // One buffer holds `@x=`, because `id2name` points into the symbol table and
+            // the first `intern` below can move it. `@x` and `x=` are slices of it.
+            var buf: [256]u8 = undefined;
+            if (name.len + 2 > buf.len) return rt.raisef(rt.eNameError, "invalid attribute name '{s}'", .{name});
+            buf[0] = '@';
+            @memcpy(buf[1..][0..name.len], name);
+            buf[name.len + 1] = '=';
+            const ivar = try rt.intern(buf[0 .. name.len + 1]);
+
+            if (read) {
+                try rt.defineEntry(cls.get(), id, .{ .ivar_access = .{ .kind = .ivar_get, .ivar = ivar } }, .public);
+                try out.get().cast(RArray).push(rt, Value.fromSymbolId(id));
+            }
+            if (write) {
+                const setter = try rt.intern(buf[1 .. name.len + 2]);
+                try rt.defineEntry(cls.get(), setter, .{ .ivar_access = .{ .kind = .ivar_set, .ivar = ivar } }, .public);
+                try out.get().cast(RArray).push(rt, Value.fromSymbolId(setter));
+            }
+        }
+        return out.get();
+    }
+
+    fn modAttrReader(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        return defineAttrs(rt, recv, args, true, false);
+    }
+
+    fn modAttrWriter(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        return defineAttrs(rt, recv, args, false, true);
+    }
+
+    fn modAttrAccessor(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        return defineAttrs(rt, recv, args, true, true);
+    }
+
+    /// A name `@` can be put in front of: what Ruby would accept as a local variable.
+    fn isAttrName(name: []const u8) bool {
+        if (name.len == 0) return false;
+        if (std.ascii.isDigit(name[0])) return false;
+        for (name) |ch| {
+            if (!std.ascii.isAlphanumeric(ch) and ch != '_' and ch < 0x80) return false;
+        }
+        return true;
+    }
+
     fn modPrivate(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
         return setVisibility(rt, recv, args, .private);
     }
@@ -265,6 +330,9 @@ pub const RClass = struct {
         try rt.defineMethod(rt.cModule, "name", modName);
         try rt.defineMethod(rt.cModule, "ancestors", modAncestors);
         try rt.defineMethod(rt.cModule, "to_s", modName);
+        try rt.defineMethod(rt.cModule, "attr_reader", modAttrReader);
+        try rt.defineMethod(rt.cModule, "attr_writer", modAttrWriter);
+        try rt.defineMethod(rt.cModule, "attr_accessor", modAttrAccessor);
         try rt.defineMethod(rt.cModule, "private", modPrivate);
         try rt.defineMethod(rt.cModule, "public", modPublic);
         try rt.defineMethod(rt.cModule, "protected", modProtected);
@@ -434,4 +502,215 @@ test "Module#ancestors reports an included module, not the iclass standing for i
     try testing.expectEqual(Value.qtrue, try out.get(0));
     try testing.expectEqual(Value.qtrue, try out.get(1));
     try testing.expectEqual(Value.qtrue, try out.get(2));
+}
+
+test "attr_reader defines a method that reads the slot" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // An unset slot reads nil, the same answer `@z` would give in a method body.
+    const out = (try vm.evalString(mem,
+        \\ class Point
+        \\   def initialize(x, y)
+        \\     @x = x
+        \\     @y = y
+        \\   end
+        \\   attr_reader :x, :y
+        \\   attr_reader "z"
+        \\ end
+        \\ p = Point.new(3, 4)
+        \\ [p.x, p.y, p.z, p.method(:x).call, p.method(:x).arity, p.send(:y)]
+    )).cast(RArray);
+
+    try testing.expectEqual(Value.fromInt(3), try out.get(0));
+    try testing.expectEqual(Value.fromInt(4), try out.get(1));
+    try testing.expectEqual(Value.qnil, try out.get(2));
+    // The re-entrant path answers the same slot as the call opcode's.
+    try testing.expectEqual(Value.fromInt(3), try out.get(3));
+    try testing.expectEqual(Value.fromInt(0), try out.get(4));
+    try testing.expectEqual(Value.fromInt(4), try out.get(5));
+}
+
+test "an attr_reader is an ordinary entry in the method table" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Nothing about the kind changes lookup: a subclass, a singleton and a later
+    // `def` all override it the way they override any other method.
+    const out = (try vm.evalString(mem,
+        \\ class Base
+        \\   def initialize; @v = 1; end
+        \\   attr_reader :v
+        \\ end
+        \\ class Sub < Base
+        \\   def v; 2; end
+        \\ end
+        \\ one = Base.new
+        \\ def one.v; 3; end
+        \\ [Base.new.v, Sub.new.v, one.v]
+    )).cast(RArray);
+
+    try testing.expectEqual(Value.fromInt(1), try out.get(0));
+    try testing.expectEqual(Value.fromInt(2), try out.get(1));
+    try testing.expectEqual(Value.fromInt(3), try out.get(2));
+}
+
+test "attr_reader answers the names it defined, and refuses what it cannot" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = (try vm.evalString(mem,
+        \\ class C
+        \\   $names = attr_reader(:a, :b)
+        \\ end
+        \\ arity = begin
+        \\   C.new.a(1)
+        \\ rescue ArgumentError => e
+        \\   e.message
+        \\ end
+        \\ bad = begin
+        \\   C.attr_reader(:"a b")
+        \\ rescue NameError => e
+        \\   e.message
+        \\ end
+        \\ class F; end
+        \\ F.freeze
+        \\ frozen = begin
+        \\   F.attr_reader(:q)
+        \\ rescue FrozenError => e
+        \\   e.message
+        \\ end
+        \\ [$names, arity, bad, frozen]
+    )).cast(RArray);
+
+    const names = (try out.get(0)).cast(RArray);
+    try testing.expectEqual(2, names.len());
+    try testing.expectEqualStrings("a", vm.id2name((try names.get(0)).toSymbolId()));
+    try testing.expectEqualStrings("b", vm.id2name((try names.get(1)).toSymbolId()));
+    try testing.expectEqualStrings("wrong number of arguments (given 1, expected 0)", (try out.get(1)).cast(RString).slice());
+    try testing.expectEqualStrings("invalid attribute name 'a b'", (try out.get(2)).cast(RString).slice());
+    try testing.expectEqualStrings("can't modify frozen Class: F", (try out.get(3)).cast(RString).slice());
+}
+
+test "attr_writer defines a method that writes the slot" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // `p.x = 3` is the call opcode's path, `send` and `method(...).call` the
+    // re-entrant one. All three answer the value written, as Ruby's setters do.
+    const out = (try vm.evalString(mem,
+        \\ class Point
+        \\   attr_writer :x
+        \\   attr_writer "y"
+        \\   attr_reader :x, :y
+        \\ end
+        \\ p = Point.new
+        \\ a = (p.x = 3)
+        \\ b = p.send(:y=, 4)
+        \\ c = p.method(:x=).call(5)
+        \\ [a, b, c, p.x, p.y, p.method(:x=).arity]
+    )).cast(RArray);
+
+    try testing.expectEqual(Value.fromInt(3), try out.get(0));
+    try testing.expectEqual(Value.fromInt(4), try out.get(1));
+    try testing.expectEqual(Value.fromInt(5), try out.get(2));
+    try testing.expectEqual(Value.fromInt(5), try out.get(3));
+    try testing.expectEqual(Value.fromInt(4), try out.get(4));
+    try testing.expectEqual(Value.fromInt(1), try out.get(5));
+}
+
+test "a write through attr_accessor survives the collections it causes" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Each iteration allocates a receiver, a String and an Array, and the writes
+    // transition the receiver's shape. Nothing here holds the receiver or the value
+    // across `ivarSet`, so a moved object would show up as a wrong sum.
+    const out = try vm.evalString(mem,
+        \\ class C
+        \\   attr_accessor :a, :b
+        \\ end
+        \\ sum = 0
+        \\ i = 0
+        \\ while i < 5000
+        \\   o = C.new
+        \\   o.a = "str#{i}"
+        \\   o.b = [i, i + 1]
+        \\   sum += o.b[1] if o.a == "str#{i}"
+        \\   i += 1
+        \\ end
+        \\ sum
+    );
+
+    try testing.expectEqual(Value.fromInt(12502500), out);
+}
+
+test "a frozen receiver raises from the call site, with no setter frame" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // `.ivar_set` pushes no frame, so the raise has to reach the caller's handler
+    // directly — which is also where CRuby's backtrace starts for an `attr_writer`.
+    const out = (try vm.evalString(mem,
+        \\ class C
+        \\   attr_accessor :x
+        \\ end
+        \\ o = C.new
+        \\ o.x = 1
+        \\ o.freeze
+        \\ msg = begin
+        \\   o.x = 2
+        \\ rescue FrozenError => e
+        \\   e.message
+        \\ end
+        \\ [msg, o.x]
+    )).cast(RArray);
+
+    try testing.expectEqualStrings("can't modify frozen C", (try out.get(0)).cast(RString).slice());
+    try testing.expectEqual(Value.fromInt(1), try out.get(1));
+}
+
+test "attr_writer and attr_accessor answer the names they defined" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = (try vm.evalString(mem,
+        \\ class C
+        \\   $w = attr_writer(:a)
+        \\   $rw = attr_accessor(:b, :c)
+        \\ end
+        \\ arity = begin
+        \\   C.new.send(:a=, 1, 2)
+        \\ rescue ArgumentError => e
+        \\   e.message
+        \\ end
+        \\ bad = begin
+        \\   C.attr_accessor(:"a b")
+        \\ rescue NameError => e
+        \\   e.message
+        \\ end
+        \\ [$w, $rw, arity, bad]
+    )).cast(RArray);
+
+    // A reader comes before its writer, one pair per name given.
+    const w = (try out.get(0)).cast(RArray);
+    try testing.expectEqual(1, w.len());
+    try testing.expectEqualStrings("a=", vm.id2name((try w.get(0)).toSymbolId()));
+
+    const rw = (try out.get(1)).cast(RArray);
+    try testing.expectEqual(4, rw.len());
+    try testing.expectEqualStrings("b", vm.id2name((try rw.get(0)).toSymbolId()));
+    try testing.expectEqualStrings("b=", vm.id2name((try rw.get(1)).toSymbolId()));
+    try testing.expectEqualStrings("c", vm.id2name((try rw.get(2)).toSymbolId()));
+    try testing.expectEqualStrings("c=", vm.id2name((try rw.get(3)).toSymbolId()));
+
+    try testing.expectEqualStrings("wrong number of arguments (given 2, expected 1)", (try out.get(2)).cast(RString).slice());
+    try testing.expectEqualStrings("invalid attribute name 'a b'", (try out.get(3)).cast(RString).slice());
 }

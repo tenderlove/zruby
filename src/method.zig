@@ -28,6 +28,11 @@ pub const RMethodDef = struct {
     /// `.send` is `Kernel#send`/`__send__`: pure delegation, so the `.call` opcode drops
     /// the leading method-name argument and re-dispatches to the named method inline,
     /// with no native call.
+    /// `.ivar_get` is an `attr_reader`: the body is the ivar's name, and the `.call`
+    /// opcode reads the slot out of the receiver rather than entering anything.
+    /// `.ivar_set` is an `attr_writer`, the same in reverse. It pushes no frame either,
+    /// so a frozen receiver raises into the calling frame — which is where CRuby's
+    /// backtrace puts it too.
     pub const Kind = enum(u8) {
         native,
         iseq,
@@ -35,11 +40,14 @@ pub const RMethodDef = struct {
         block_call,
         zsuper,
         send,
+        ivar_get,
+        ivar_set,
     };
 
     pub const Code = packed union {
         iseq: Value,
         func: usize,
+        ivar: packed struct(u64) { id: SymbolId, _pad: u32 = 0 },
         none: u64,
     };
 
@@ -63,11 +71,22 @@ pub const RMethodDef = struct {
         return self.code.func;
     }
 
+    pub fn ivar(self: *const RMethodDef) SymbolId {
+        std.debug.assert(self.kind == .ivar_get or self.kind == .ivar_set);
+        return self.code.ivar.id;
+    }
+
     /// A frame-special method (see `Kind`). Holds no references and no code of
     /// its own — the kind byte is the entire payload.
     pub fn initFrameSpecial(rt: *Runtime, kind: Kind, arty: i32, original_id: SymbolId) !Value {
         std.debug.assert(kind == .block_given or kind == .block_call or kind == .send);
         return Value.fromHeapPtr(try alloc(rt, kind, .{ .none = 0 }, arty, original_id));
+    }
+
+    pub fn initIvarAccess(rt: *Runtime, kind: Kind, ivar_id: SymbolId, original_id: SymbolId) !Value {
+        std.debug.assert(kind == .ivar_get or kind == .ivar_set);
+        const arty: i32 = if (kind == .ivar_get) 0 else 1;
+        return Value.fromHeapPtr(try alloc(rt, kind, .{ .ivar = .{ .id = ivar_id } }, arty, original_id));
     }
 
     /// A native method. Holds no references, so nothing to root across the allocation.
