@@ -291,10 +291,6 @@ pub const RArray = struct {
             return Value.qfalse;
         }
     }
-
-    pub fn builtinAryAt(_: *Runtime, recv: Value, index: Value) Error!Value {
-        return recv.cast(Self).get(index.toInt());
-    }
 };
 
 pub const ArrayBuffer = struct {
