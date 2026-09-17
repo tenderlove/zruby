@@ -303,7 +303,8 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
 /// until something clears it. Defensive about the shape only because `errinfo` is a
 /// plain field: nothing but a raise writes it, but nothing enforces that either.
 fn showUncaught(w: *std.Io.Writer, exc: Value, syms: *SymbolTable, path: []const u8) !void {
-    const name = exc.header().class.cast(RClass).class2name();
+    var name_buf: [128]u8 = undefined;
+    const name = exc.header().class.cast(RClass).class2name(&name_buf);
     const msg = exc.cast(RException).message;
     // CRuby form: the top frame prefixes the message line, the rest follow as
     // `from` lines. With no captured frames, fall back to the script path.

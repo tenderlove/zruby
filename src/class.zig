@@ -96,8 +96,31 @@ pub const RClass = struct {
         return Value.fromHeapPtr(cls);
     }
 
-    pub fn class2name(self: *RClass) []const u8 {
-        return self.classpath.cast(RString).slice();
+    pub fn class2name(self: *RClass, buf: []u8) []const u8 {
+        if (self.classpath.isHeapObject()) return self.classpath.cast(RString).slice();
+
+        // A singleton class is named after what it is attached to, so `class << self`
+        // in module `IPS` reads `#<Class:IPS>`.
+        if (self.attached != Value.absent) {
+            var inner: [96]u8 = undefined;
+            return std.fmt.bufPrint(buf, "#<Class:{s}>", .{attachedName(self.attached, &inner)}) catch "#<Class>";
+        }
+
+        if (Value.fromHeapPtr(self).isModule()) {
+            return std.fmt.bufPrint(buf, "#<Module:0x{x:0>16}>", .{@intFromPtr(self)}) catch "#<Module>";
+        }
+        return std.fmt.bufPrint(buf, "#<Class:0x{x:0>16}>", .{@intFromPtr(self)}) catch "#<Class>";
+    }
+
+    fn attachedName(v: Value, buf: []u8) []const u8 {
+        if (v.isClass() or v.isModule()) return v.cast(RClass).class2name(buf);
+        if (!v.isHeapObject()) return "#<Object>";
+
+        var cls = v.header().class;
+        while (cls.isHeapObject() and cls.isFakeClass()) cls = cls.cast(RClass).super;
+        var inner: [64]u8 = undefined;
+        const cname = if (cls.isHeapObject()) cls.cast(RClass).class2name(&inner) else "Object";
+        return std.fmt.bufPrint(buf, "#<{s}:0x{x:0>16}>", .{ cname, v.raw() }) catch "#<Object>";
     }
 
     pub fn setClasspath(self: *RClass, heap: *Heap, classpath: Value) void {
@@ -154,8 +177,9 @@ pub const RClass = struct {
         if (!recv.isClass()) {
             return rt.raisef(rt.eTypeError, "allocator undefined for {s}", .{rt.nameOfClassOf(recv)});
         }
+        var buf: [128]u8 = undefined;
         const alloc = rt.allocFuncFor(recv) orelse
-            return rt.raisef(rt.eTypeError, "allocator undefined for {s}", .{recv.cast(RClass).class2name()});
+            return rt.raisef(rt.eTypeError, "allocator undefined for {s}", .{recv.cast(RClass).class2name(&buf)});
         return alloc(rt, recv);
     }
 
@@ -453,7 +477,8 @@ pub fn expectAncestry(expected: []const []const u8, got: Value) !void {
     const arr = got.cast(RArray);
     try testing.expectEqual(expected.len, arr.len());
     for (expected, 0..) |want, i| {
-        try testing.expectEqualStrings(want, (try arr.get(@intCast(i))).cast(RClass).class2name());
+        var buf: [128]u8 = undefined;
+        try testing.expectEqualStrings(want, (try arr.get(@intCast(i))).cast(RClass).class2name(&buf));
     }
 }
 

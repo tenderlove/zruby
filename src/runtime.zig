@@ -518,7 +518,8 @@ pub const Runtime = struct {
                 try self.newString(name)
             else blk: {
                 var buf: [256]u8 = undefined;
-                const outer_name = under.get().cast(RClass).class2name();
+                var name_buf: [128]u8 = undefined;
+                const outer_name = under.get().cast(RClass).class2name(&name_buf);
                 const path = std.fmt.bufPrint(&buf, "{s}::{s}", .{ outer_name, name }) catch name;
                 break :blk try self.newString(path);
             };
@@ -1167,7 +1168,8 @@ pub const Runtime = struct {
     }
 
     fn undefinedAlloc(rt: *Runtime, class: Value) Error!Value {
-        return rt.raisef(rt.eTypeError, "allocator undefined for {s}", .{class.cast(RClass).class2name()});
+        var buf: [128]u8 = undefined;
+        return rt.raisef(rt.eTypeError, "allocator undefined for {s}", .{class.cast(RClass).class2name(&buf)});
     }
 
     pub fn allocFuncFor(self: *const Runtime, class: Value) ?AllocFn {
@@ -1327,10 +1329,11 @@ pub const Runtime = struct {
     }
 
     fn raiseUndefinedMethod(self: *Runtime, class: Value, id: SymbolId) Error {
+        var buf: [128]u8 = undefined;
         return self.raisef(
             self.eNameError,
             "undefined method '{s}' for class '{s}'",
-            .{ self.symbols.nameOf(id), class.cast(RClass).class2name() },
+            .{ self.symbols.nameOf(id), class.cast(RClass).class2name(&buf) },
         );
     }
 
@@ -1450,14 +1453,15 @@ pub const Runtime = struct {
     fn raiseNoMethodAs(self: *Runtime, comptime prefix: []const u8, recv: Value, id: SymbolId) Error {
         const name = self.symbols.nameOf(id);
         const e = self.eNoMethodError;
+        var buf: [128]u8 = undefined;
         if (recv == Value.qnil) return self.raisef(e, prefix ++ " '{s}' for nil", .{name});
         if (recv == Value.qtrue) return self.raisef(e, prefix ++ " '{s}' for true", .{name});
         if (recv == Value.qfalse) return self.raisef(e, prefix ++ " '{s}' for false", .{name});
         if (recv.isClass()) {
-            return self.raisef(e, prefix ++ " '{s}' for class {s}", .{ name, recv.cast(RClass).class2name() });
+            return self.raisef(e, prefix ++ " '{s}' for class {s}", .{ name, recv.cast(RClass).class2name(&buf) });
         }
         if (recv.isModule()) {
-            return self.raisef(e, prefix ++ " '{s}' for module {s}", .{ name, recv.cast(RClass).class2name() });
+            return self.raisef(e, prefix ++ " '{s}' for module {s}", .{ name, recv.cast(RClass).class2name(&buf) });
         }
         if (recv == self.top_self) return self.raisef(e, prefix ++ " '{s}' for main", .{name});
         return self.raisef(e, prefix ++ " '{s}' for an instance of {s}", .{ name, self.nameOfClassOf(recv) });
@@ -1483,11 +1487,12 @@ pub const Runtime = struct {
     pub fn raisePrivateMethod(self: *Runtime, recv: Value, id: SymbolId) Error {
         const name = self.symbols.nameOf(id);
         const e = self.eNoMethodError;
+        var buf: [128]u8 = undefined;
         if (recv.isClass()) {
-            return self.raisef(e, "private method '{s}' called for class {s}", .{ name, recv.cast(RClass).class2name() });
+            return self.raisef(e, "private method '{s}' called for class {s}", .{ name, recv.cast(RClass).class2name(&buf) });
         }
         if (recv.isModule()) {
-            return self.raisef(e, "private method '{s}' called for module {s}", .{ name, recv.cast(RClass).class2name() });
+            return self.raisef(e, "private method '{s}' called for module {s}", .{ name, recv.cast(RClass).class2name(&buf) });
         }
         return self.raisef(e, "private method '{s}' called for an instance of {s}", .{ name, self.nameOfClassOf(recv) });
     }
@@ -1497,7 +1502,8 @@ pub const Runtime = struct {
     pub fn raiseFrozen(self: *Runtime, recv: Value) Error {
         const e = self.eFrozenError;
         if (recv.isClass() or recv.isModule()) {
-            return self.raisef(e, "can't modify frozen {s}: {s}", .{ self.nameOfClassOf(recv), recv.cast(RClass).class2name() });
+            var buf: [128]u8 = undefined;
+            return self.raisef(e, "can't modify frozen {s}: {s}", .{ self.nameOfClassOf(recv), recv.cast(RClass).class2name(&buf) });
         }
         if (recv == Value.qnil) return self.raiseWith(e, "can't modify frozen NilClass: nil");
         if (recv == Value.qtrue) return self.raiseWith(e, "can't modify frozen TrueClass: true");
@@ -1576,7 +1582,7 @@ pub const Runtime = struct {
 
     /// The name of `v`'s class, for a message that has to say what something is.
     pub fn nameOfClassOf(self: *const Runtime, v: Value) []const u8 {
-        return self.realClassOf(v).cast(RClass).class2name();
+        return self.realClassOf(v).cast(RClass).class2name(&.{});
     }
 
     pub fn dupString(self: *Runtime, src: Value) !Value {
@@ -2197,7 +2203,8 @@ test "the bootstrap classes including the knot Class.class == Class" {
         // `super` is that iclass and `BasicObject` is one link further up.
         try testing.expectEqual(c.super, c.class.superclassOf());
         try testing.expectEqual(vm.cClass(), c.class.realClassOf());
-        try testing.expectEqualStrings(c.name, c.class.cast(RClass).class2name());
+        var buf: [128]u8 = undefined;
+        try testing.expectEqualStrings(c.name, c.class.cast(RClass).class2name(&buf));
     }
 
     // And that link is really there, rather than the walk having been made lenient:

@@ -4604,6 +4604,20 @@ test "eval reports a method it cannot dispatch" {
     , vm.eTypeError(), "TrueClass can't be coerced into Integer");
 }
 
+test "a message names a singleton class after what it is attached to" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try expectRaise(mem, vm,
+        \\ module M
+        \\   class << self
+        \\     self.nope
+        \\   end
+        \\ end
+    , vm.eNoMethodError(), "undefined method 'nope' for class #<Class:M>");
+}
+
 test "a raise lands on a handler in the frame that raised" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
