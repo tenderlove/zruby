@@ -174,9 +174,9 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, 
     if (res.args.lir != 0) {
         const iseq = try proc.compileStringWithPath(alloc, path, src);
         if (origins) {
-            try emit(io, vm_interp.dumpOrigins, .{ gpa, proc, iseq });
+            try emit(io, vm_interp.dumpOrigins, .{ gpa, proc.runtime(), iseq });
         } else {
-            try emit(io, vm_interp.dump, .{ gpa, proc, iseq });
+            try emit(io, vm_interp.dump, .{ gpa, proc.runtime(), iseq });
         }
     }
 

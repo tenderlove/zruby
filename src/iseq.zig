@@ -16,6 +16,7 @@ const SymbolId = symbol.SymbolId;
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const Process = @import("process.zig").Process;
+const interpreter = @import("backends/vm/interpreter.zig");
 const method_mod = @import("method.zig");
 const RMethodObj = method_mod.RMethodObj;
 const RMethod = method_mod.RMethod;
@@ -343,10 +344,21 @@ pub const RISeq = struct {
         return Value.qnil;
     }
 
+    fn iseqDisasm(rt: *Runtime, self: Value) !Value {
+        var out: std.Io.Writer.Allocating = .init(rt.mem);
+        defer out.deinit();
+        interpreter.dump(rt.mem, rt, self, &out.writer) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return rt.raisef(rt.eRuntimeError, "cannot disassemble ISeq: {t}", .{err}),
+        };
+        return try rt.newString(out.writer.buffered());
+    }
+
     pub fn initialize(rt: *Runtime) !void {
         rt.mRubyVM = try rt.defineModule("RubyVM");
         rt.cISeq = try rt.defineClassUnder(rt.mRubyVM, "InstructionSequence", rt.cObject);
         try rt.defineMethod(rt.cISeq, "path", originPath);
+        try rt.defineMethod(rt.cISeq, "disasm", iseqDisasm);
         try rt.defineSingletonMethod(rt.cISeq, "of", iseqOf);
     }
 };
