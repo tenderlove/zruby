@@ -176,6 +176,52 @@ pub const RArray = struct {
         return d.get();
     }
 
+    /// The middle of a multiple assignment with a splat target (`a, *b, c = x`), as
+    /// a new Array: `pre` targets take from the front, `post` from the back, and this
+    /// is what lies between them — empty when the two sections meet or overlap.
+    pub fn fcoreAryRest(rt: *Runtime, _: Value, arr: Value, pre: Value, post: Value) Error!Value {
+        if (!arr.isLayout(.array) or !pre.isFixnum() or !post.isFixnum()) return error.NotImplemented;
+        const lo: usize = @intCast(pre.toInt());
+        const n_post: usize = @intCast(post.toInt());
+
+        const scope = rt.newScope();
+        defer scope.release();
+        const a = scope.hold(Self, arr);
+
+        const hi = a.ptr().len() -| n_post;
+        const count = hi -| lo;
+        // Allocating the result may move `a`, so it is re-derived through the handle
+        // on each read, and `pushPresized` adds nothing that could move it again.
+        const out = scope.hold(Self, try Self.init(rt, count, rt.cArray));
+        var i: usize = 0;
+        while (i < count) : (i += 1) {
+            out.ptr().pushPresized(rt.heap, a.ptr().buffer().get(lo + i));
+        }
+        return out.get();
+    }
+
+    /// The tail of the same assignment: exactly `post` elements, starting where the
+    /// front section ends. Short of that many, the rest come out nil — `a, *b, c = [1]`
+    /// leaves `c` nil rather than handing it the element `a` already took.
+    pub fn fcoreAryPost(rt: *Runtime, _: Value, arr: Value, pre: Value, post: Value) Error!Value {
+        if (!arr.isLayout(.array) or !pre.isFixnum() or !post.isFixnum()) return error.NotImplemented;
+        const lo: usize = @intCast(pre.toInt());
+        const n_post: usize = @intCast(post.toInt());
+
+        const scope = rt.newScope();
+        defer scope.release();
+        const a = scope.hold(Self, arr);
+
+        const start = @max(a.ptr().len() -| n_post, lo);
+        const out = scope.hold(Self, try Self.init(rt, n_post, rt.cArray));
+        var i: usize = 0;
+        while (i < n_post) : (i += 1) {
+            // `get` answers nil past the end, which is the padding this needs.
+            out.ptr().pushPresized(rt.heap, try a.ptr().get(@intCast(start + i)));
+        }
+        return out.get();
+    }
+
     /// The same step for a single element (`[*a, b]`). Past a splat the compiler no
     /// longer knows an element's index, so it appends rather than storing.
     pub fn fcoreAryPush(rt: *Runtime, _: Value, dst: Value, v: Value) Error!Value {

@@ -341,6 +341,8 @@ pub const Runtime = struct {
         try self.defineMethod(self.cFrozenCore, "raise", RException.kernelRaise);
         try self.defineMethod(self.cFrozenCore, "ary_concat", RArray.fcoreAryConcat);
         try self.defineMethod(self.cFrozenCore, "ary_push", RArray.fcoreAryPush);
+        try self.defineMethod(self.cFrozenCore, "ary_rest", RArray.fcoreAryRest);
+        try self.defineMethod(self.cFrozenCore, "ary_post", RArray.fcoreAryPost);
 
         try self.undefAllocFunc(self.cInteger);
         try self.undefAllocFunc(self.cFloat);

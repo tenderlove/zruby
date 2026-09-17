@@ -813,9 +813,24 @@ pub const Compiler = struct {
                 flags.has_splat = true;
             } else if (c.PM_NODE_TYPE(arg) == c.PM_KEYWORD_HASH_NODE) {
                 // `foo(a: 1, b: 2)`: a trailing keyword hash. Prism only ever emits
-                // it last, and combining it with a splat isn't supported yet.
-                if (flags.has_splat or i != args.len - 1) return error.NotImplementedError;
-                flags.kw_names = try self.compileKeywordArguments(scope, @ptrCast(arg), &params, flags);
+                // it last.
+                if (i != args.len - 1) return error.NotImplementedError;
+                if (flags.has_splat) {
+                    // `foo(*a, **h)`: the keyword values fold onto the end of the splat
+                    // Array instead of riding as arguments of their own. The VM expands
+                    // that Array into the argument slots and the callee reads keywords
+                    // off the end of what landed, so the convention is unchanged — only
+                    // where the values are staged is.
+                    var kw_params: std.ArrayList(*Insn) = .empty;
+                    defer kw_params.deinit(self.allocator);
+                    flags.kw_names = try self.compileKeywordArguments(scope, @ptrCast(arg), &kw_params, flags);
+                    const idx = comptime primitive.indexOf(&primitive.table, "rb_builtin_ary_push").?;
+                    for (kw_params.items) |kv| {
+                        _ = try scope.pushInvokeBuiltin(idx, "rb_builtin_ary_push", &.{ splat_param, kv });
+                    }
+                } else {
+                    flags.kw_names = try self.compileKeywordArguments(scope, @ptrCast(arg), &params, flags);
+                }
             } else if (flags.has_splat) {
                 const val = try self.compileNode(scope, arg);
                 const idx = comptime primitive.indexOf(&primitive.table, "rb_builtin_ary_push").?;
@@ -2747,6 +2762,7 @@ pub const Compiler = struct {
 
     fn arrayHasSplat(value: *const c.pm_node_t) bool {
         const arr: *const c.pm_array_node_t = @ptrCast(value);
+        if (arr.*.elements.size == 0) return false; // null `nodes`, not sliceable
         for (arr.*.elements.nodes[0..arr.*.elements.size]) |elem| {
             if (c.PM_NODE_TYPE(elem) == c.PM_SPLAT_NODE) return true;
         }
@@ -2754,22 +2770,28 @@ pub const Compiler = struct {
     }
 
     fn compileMultiWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_multi_write_node_t) !*Insn {
-        // A splat target (`a, *b = ...`) and targets after it are deferred; an
-        // `ImplicitRestNode` (trailing comma, `a, = x`) just discards, so allow it.
-        if (node.*.rest) |rest| {
-            if (c.PM_NODE_TYPE(rest) != c.PM_IMPLICIT_REST_NODE) return error.NotImplementedError;
-        }
-        if (node.*.rights.size != 0) return error.NotImplementedError;
+        // An empty list leaves `nodes` null, and slicing a null [*c] pointer traps
+        // even at length zero. `*b = x` has no lefts at all.
+        const lefts = if (node.*.lefts.size > 0) node.*.lefts.nodes[0..node.*.lefts.size] else &.{};
+        const rights = if (node.*.rights.size > 0) node.*.rights.nodes[0..node.*.rights.size] else &.{};
 
-        const lefts = node.*.lefts.nodes[0..node.*.lefts.size];
+        // A real splat target (`a, *b = x`) needs the length at run time, so the
+        // static path below cannot serve it. An `ImplicitRestNode` (trailing comma,
+        // `a, = x`) only discards, and does not count.
+        const splat_target = if (node.*.rest) |rest|
+            c.PM_NODE_TYPE(rest) != c.PM_IMPLICIT_REST_NODE
+        else
+            false;
 
         // Static: an explicit array literal with no splat has a value count
         // known at compile time, so each value goes straight to its target — no
         // array for distribution. The array is still built as the expression's
         // value (`x = (a, b = 1, 2)` is `[1, 2]`); DCE drops it when unused.
-        if (c.PM_NODE_TYPE(node.*.value) == c.PM_ARRAY_NODE and !arrayHasSplat(node.*.value)) {
+        if (!splat_target and rights.len == 0 and
+            c.PM_NODE_TYPE(node.*.value) == c.PM_ARRAY_NODE and !arrayHasSplat(node.*.value))
+        {
             const rhs: *const c.pm_array_node_t = @ptrCast(node.*.value);
-            const elements = rhs.*.elements.nodes[0..rhs.*.elements.size];
+            const elements = if (rhs.*.elements.size > 0) rhs.*.elements.nodes[0..rhs.*.elements.size] else &.{};
 
             // Evaluate the whole RHS first — that is what makes `a, b = b, a` swap.
             var temps: std.ArrayList(*Insn) = .empty;
@@ -2788,14 +2810,22 @@ pub const Compiler = struct {
             return array;
         }
 
-        // Dynamic: a single-expression RHS (`b, c, d = a`).
+        // Dynamic: a single-expression RHS (`b, c, d = a`), or anything with a splat
+        // target, whose section boundaries only the run-time length settles.
         const value = try cc.compileNode(scope, node.*.value);
-        try cc.distribute(scope, lefts, value);
+        try cc.distribute(scope, lefts, if (splat_target) node.*.rest else null, rights, value);
         // The masgn's value is the RHS as written, not the coerced array.
         return value;
     }
 
-    fn distribute(cc: *Compiler, scope: *Scope, targets: []const [*c]c.pm_node_t, value: *Insn) !void {
+    fn distribute(
+        cc: *Compiler,
+        scope: *Scope,
+        lefts: []const [*c]c.pm_node_t,
+        rest: ?*c.pm_node_t,
+        rights: []const [*c]c.pm_node_t,
+        value: *Insn,
+    ) !void {
         const already = try scope.newBlock();
         const coerce = try scope.newBlock();
         const merge = try scope.newBlock();
@@ -2819,10 +2849,54 @@ pub const Compiler = struct {
         try arr_params.appendSlice(cc.allocator, &.{ value, coerced });
         const arr = try scope.pushGuardLayout(try scope.pushPhi(arr_params), .array);
 
-        for (targets, 0..) |target, i| {
+        // The front section counts up from 0, and `aref` answers nil past the end,
+        // which is the padding `a, b = [1]` wants.
+        for (lefts, 0..) |target, i| {
             const vi = try scope.pushAref(arr, try scope.pushLoadi(i));
             try cc.assignTarget(scope, target, vi);
         }
+
+        if (rest == null and rights.len == 0) return;
+
+        // Where the two fixed sections land is a constant; where the middle starts
+        // and stops is not, so both remaining sections are cut at run time.
+        const fcore2 = try scope.pushLoadFrozenCore();
+        const pre = try scope.pushLoadi(lefts.len);
+        const post = try scope.pushLoadi(rights.len);
+
+        if (rest) |rest_node| {
+            // A nameless `*` (`a, * = x`) has a section but nothing to assign it to.
+            if (try restTarget(rest_node)) |target| {
+                const mid = try scope.pushCall(fcore2, "ary_rest", &.{ arr, pre, post });
+                try cc.assignTarget(scope, target, mid);
+            }
+        }
+
+        if (rights.len > 0) {
+            // `ary_post` returns exactly `rights.len` elements, so each target reads
+            // a constant index out of it rather than one measured from the end.
+            const tail = try scope.pushGuardLayout(
+                try scope.pushCall(fcore2, "ary_post", &.{ arr, pre, post }),
+                .array,
+            );
+            for (rights, 0..) |target, j| {
+                const vj = try scope.pushAref(tail, try scope.pushLoadi(j));
+                try cc.assignTarget(scope, target, vj);
+            }
+        }
+    }
+
+    /// What a splat target assigns to, or null for a nameless `*`. A `SplatNode`
+    /// either way — `a, *b = x` and `do |(a, *b)|` agree on the spelling.
+    fn restTarget(rest: *c.pm_node_t) !?*c.pm_node_t {
+        return switch (c.PM_NODE_TYPE(rest)) {
+            c.PM_SPLAT_NODE => blk: {
+                const splat: *const c.pm_splat_node_t = @ptrCast(rest);
+                break :blk splat.*.expression;
+            },
+            c.PM_IMPLICIT_REST_NODE => null,
+            else => error.NotImplementedError,
+        };
     }
 
     /// A destructuring parameter (`do |(a, b), i|`): one argument slot holding an
@@ -2836,14 +2910,9 @@ pub const Compiler = struct {
         node: *const c.pm_multi_target_node_t,
         value: *Insn,
     ) error{ NotImplementedError, OutOfMemory }!void {
-        // Same two deferrals as `a, *b = x`: a real splat target, and targets
-        // sitting after it.
-        if (node.*.rest) |rest| {
-            if (c.PM_NODE_TYPE(rest) != c.PM_IMPLICIT_REST_NODE) _ = try cc.notImplemented(rest);
-        }
-        if (node.*.rights.size != 0) _ = try cc.notImplemented(@ptrCast(node));
-        if (node.*.lefts.size == 0) return;
-        try cc.distribute(scope, node.*.lefts.nodes[0..node.*.lefts.size], value);
+        const lefts = if (node.*.lefts.size > 0) node.*.lefts.nodes[0..node.*.lefts.size] else &.{};
+        const rights = if (node.*.rights.size > 0) node.*.rights.nodes[0..node.*.rights.size] else &.{};
+        try cc.distribute(scope, lefts, node.*.rest, rights, value);
     }
 
     /// `next` with no loop around it. Inside a block it ends this call of the block,

@@ -1107,7 +1107,11 @@ pub const VM = struct {
 
                     // Callee gathers its own rest: `def foo(bar, *baz)`. A `...` callee
                     // reports `has_rest` too but gathers nothing, so it expands below.
-                    if (def.kind == .iseq and a.has_rest and !a.forwards) {
+                    // A call that also passes keywords stages their values at the end of
+                    // the splat Array, and this path would sweep them into the rest
+                    // Array, so it expands below too.
+                    const kw_at_end = info.flags.has_kw or info.flags.has_kwsplat;
+                    if (def.kind == .iseq and a.has_rest and !a.forwards and !kw_at_end) {
                         // Array-consuming rest path: a `*rest` callee reads the tail as
                         // an Array, so rather than splatting the whole Array onto the
                         // stack and regathering it, build the rest (plus posts) Array
@@ -4342,6 +4346,83 @@ test "an array literal does not alias its splat source" {
     ));
 }
 
+test "multiple assignment can have a splat target" {
+    const mem = testing.allocator;
+
+    // Where the middle section starts and stops is a run-time question: the front
+    // targets count up from 0, the trailing ones back from the end, and what is left
+    // between them is the splat's.
+    try testing.expectEqual(Value.fromInt(23), try evalSource(mem,
+        \\ a, *b = [1, 2, 3]
+        \\ b[0] * 10 + b[1]
+    ));
+    try testing.expectEqual(Value.fromInt(0), try evalSource(mem,
+        \\ a, *b = [1]
+        \\ b.length
+    ));
+    // The two sections meeting leaves the middle empty, and a trailing target that
+    // the front already consumed comes out nil rather than repeating an element.
+    try testing.expectEqual(Value.qnil, try evalSource(mem,
+        \\ a, *b, c = [1]
+        \\ c
+    ));
+    try testing.expectEqual(Value.fromInt(2), try evalSource(mem,
+        \\ a, *b, c = [1, 2]
+        \\ c
+    ));
+    try testing.expectEqual(Value.fromInt(4), try evalSource(mem,
+        \\ a, *b, c = [1, 2, 3, 4]
+        \\ c
+    ));
+    // No front targets at all, which leaves the list of them null rather than empty.
+    try testing.expectEqual(Value.fromInt(1), try evalSource(mem,
+        \\ *b, c = [1, 2]
+        \\ b.length
+    ));
+    // A parameter list spells a splat target the same way, so it distributes the same.
+    try testing.expectEqual(Value.fromInt(2), try evalSource(mem,
+        \\ def f
+        \\   yield [1, 2, 3]
+        \\ end
+        \\ f { |(a, *b)| b.length }
+    ));
+}
+
+test "a call can pass a splat and keywords together" {
+    const mem = testing.allocator;
+
+    // The keyword values stage at the end of the splat Array, because that Array is
+    // what the boundary expands into the argument slots. The callee still reads them
+    // as keywords, and in its own slot order rather than the order written.
+    try testing.expectEqual(Value.fromInt(3), try evalSource(mem,
+        \\ def f(x, a:)
+        \\   x + a
+        \\ end
+        \\ f(*[1], a: 2)
+    ));
+    try testing.expectEqual(Value.fromInt(3), try evalSource(mem,
+        \\ def f(x, a:)
+        \\   x + a
+        \\ end
+        \\ h = { a: 2 }
+        \\ f(*[1], **h)
+    ));
+    // Two keywords, written out of slot order, with a positional before the splat.
+    try testing.expectEqual(Value.fromInt(1234), try evalSource(mem,
+        \\ def f(x, y, b:, a:)
+        \\   x * 1000 + y * 100 + a * 10 + b
+        \\ end
+        \\ f(1, *[2], b: 4, a: 3)
+    ));
+    // An unfilled keyword still falls back to its default.
+    try testing.expectEqual(Value.fromInt(7), try evalSource(mem,
+        \\ def f(x, a: 6)
+        \\   x + a
+        \\ end
+        \\ f(*[1], a: 6)
+    ));
+}
+
 test "a destructuring parameter takes one argument apart" {
     const mem = testing.allocator;
 
@@ -6220,15 +6301,6 @@ test "the `**` shapes the calling convention cannot place yet are rejected" {
         _ = try vm.expectRaises(mem, vm.eNotImplementedError(), src);
     }
 
-    // Refused at compile time: the splat expansion places the Array's elements at the
-    // boundary and takes the last argument as the Array, so a keyword Hash after it has
-    // nowhere to go yet.
-    for ([_][]const u8{
-        "def foo(x, a:); end; foo(*[1], **{a: 1})",
-        "def foo(x, a:); end; foo(*[1], a: 1, **{})",
-    }) |src| {
-        try testing.expectError(error.NotImplementedError, vm.evalString(mem, src));
-    }
 }
 
 test "a bare super forwards an optional keyword's current value" {
