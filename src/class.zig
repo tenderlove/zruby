@@ -325,6 +325,13 @@ pub const RClass = struct {
         return defineAttrs(rt, recv, args, true, true);
     }
 
+    fn modAliasMethod(rt: *Runtime, recv: Value, new_name: Value, old_name: Value) Error!Value {
+        const old_id = try rt.nameArgToId(old_name);
+        const new_id = try rt.nameArgToId(new_name);
+        try rt.aliasMethod(recv, new_id, old_id);
+        return Value.fromSymbolId(new_id);
+    }
+
     /// A name `@` can be put in front of: what Ruby would accept as a local variable.
     fn isAttrName(name: []const u8) bool {
         if (name.len == 0) return false;
@@ -357,6 +364,7 @@ pub const RClass = struct {
         try rt.defineMethod(rt.cModule, "attr_reader", modAttrReader);
         try rt.defineMethod(rt.cModule, "attr_writer", modAttrWriter);
         try rt.defineMethod(rt.cModule, "attr_accessor", modAttrAccessor);
+        try rt.defineMethod(rt.cModule, "alias_method", modAliasMethod);
         try rt.defineMethod(rt.cModule, "private", modPrivate);
         try rt.defineMethod(rt.cModule, "public", modPublic);
         try rt.defineMethod(rt.cModule, "protected", modProtected);
@@ -738,4 +746,123 @@ test "attr_writer and attr_accessor answer the names they defined" {
 
     try testing.expectEqualStrings("wrong number of arguments (given 2, expected 1)", (try out.get(2)).cast(RString).slice());
     try testing.expectEqualStrings("invalid attribute name 'a b'", (try out.get(3)).cast(RString).slice());
+}
+
+test "alias_method copies the definition it finds, and answers the new name" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // The keyword's target is the cref; this form's is the receiver, so the cases
+    // that matter are the ones where those differ: an explicit receiver, a singleton
+    // class, and a name that is only a value at run time.
+    const out = (try vm.evalString(mem,
+        \\ class A
+        \\   def foo; :foo; end
+        \\   $answer = alias_method(:bar, :foo)
+        \\   def foo; :redefined; end
+        \\ end
+        \\ class B; def a; :a; end; end
+        \\ B.alias_method("s", "a")
+        \\ module M
+        \\   def self.run; :run; end
+        \\   class << self
+        \\     alias_method :ips, :run
+        \\   end
+        \\ end
+        \\ class T
+        \\   def a; :a; end
+        \\   ["x", "y"].each { |n| alias_method n, :a }
+        \\ end
+        \\ [$answer, A.new.bar, A.new.foo, B.new.s, M.ips, T.new.x, T.new.y]
+    )).cast(RArray);
+
+    try testing.expectEqualStrings("bar", vm.id2name((try out.get(0)).toSymbolId()));
+    // A snapshot, not a forward: `foo` was redefined after the alias was taken.
+    try testing.expectEqualStrings("foo", vm.id2name((try out.get(1)).toSymbolId()));
+    try testing.expectEqualStrings("redefined", vm.id2name((try out.get(2)).toSymbolId()));
+    try testing.expectEqualStrings("a", vm.id2name((try out.get(3)).toSymbolId()));
+    try testing.expectEqualStrings("run", vm.id2name((try out.get(4)).toSymbolId()));
+    try testing.expectEqualStrings("a", vm.id2name((try out.get(5)).toSymbolId()));
+    try testing.expectEqualStrings("a", vm.id2name((try out.get(6)).toSymbolId()));
+}
+
+test "alias_method keeps the original's visibility, owner and place in the chain" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = (try vm.evalString(mem,
+        \\ class D
+        \\   def priv; :priv; end
+        \\   private :priv
+        \\   alias_method :m_priv, :priv
+        \\   def reach; m_priv; end
+        \\ end
+        \\ blocked = begin
+        \\   D.new.m_priv
+        \\ rescue NoMethodError => e
+        \\   e.message
+        \\ end
+        \\ class P; def a; :p; end; end
+        \\ class Q < P; alias_method :b, :a; end
+        \\ untouched = begin
+        \\   P.new.b
+        \\ rescue NoMethodError => e
+        \\   e.message
+        \\ end
+        \\ class R; def a; 1; end; end
+        \\ class S < R
+        \\   def a; super + 10; end
+        \\   alias_method :b, :a
+        \\ end
+        \\ [D.new.reach, blocked, Q.new.b, untouched, S.new.b]
+    )).cast(RArray);
+
+    try testing.expectEqualStrings("priv", vm.id2name((try out.get(0)).toSymbolId()));
+    try testing.expectEqualStrings("private method 'm_priv' called for an instance of D", (try out.get(1)).cast(RString).slice());
+    // The alias lands on the subclass alone, and `super` from it still finds `R#a`.
+    try testing.expectEqualStrings("p", vm.id2name((try out.get(2)).toSymbolId()));
+    try testing.expectEqualStrings("undefined method 'b' for an instance of P", (try out.get(3)).cast(RString).slice());
+    try testing.expectEqual(Value.fromInt(11), try out.get(4));
+}
+
+test "alias_method refuses what it cannot alias" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = (try vm.evalString(mem,
+        \\ class F; end
+        \\ missing = begin
+        \\   F.alias_method(:x, :nope)
+        \\ rescue NameError => e
+        \\   e.message
+        \\ end
+        \\ bad_old = begin
+        \\   F.alias_method(:x, 1)
+        \\ rescue TypeError => e
+        \\   e.message
+        \\ end
+        \\ arity = begin
+        \\   F.alias_method(:x)
+        \\ rescue ArgumentError => e
+        \\   e.message
+        \\ end
+        \\ class G; def a; end; end
+        \\ G.freeze
+        \\ frozen = begin
+        \\   G.alias_method(:b, :a)
+        \\ rescue FrozenError => e
+        \\   e.message
+        \\ end
+        \\ [missing, bad_old, arity, frozen]
+    )).cast(RArray);
+
+    try testing.expectEqualStrings("undefined method 'nope' for class 'F'", (try out.get(0)).cast(RString).slice());
+    // CRuby names the value here (`1 is not ...`); this message names its class,
+    // which is what `nameArgToId` does for `attr_accessor` and `private` too.
+    try testing.expectEqualStrings("Integer is not a symbol nor a string", (try out.get(1)).cast(RString).slice());
+    try testing.expectEqualStrings("wrong number of arguments (given 1, expected 2)", (try out.get(2)).cast(RString).slice());
+    try testing.expectEqualStrings("can't modify frozen Class: G", (try out.get(3)).cast(RString).slice());
 }
