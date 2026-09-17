@@ -1723,6 +1723,39 @@ test "an inlined Primitive lowers to fixnum_add_imm with no dispatch left" {
     } }).clobbersRegisters());
 }
 
+// Same property as the `fixnum_add_imm` test above, for the two-operand case: what
+// `eql` buys over a call to `eql?` is that no dispatch survives compilation, so no
+// redefinition can reach it.
+test "Primitive.rb_builtin_eql lowers to an eql with no dispatch left" {
+    const allocator = std.testing.allocator;
+
+    const cfg = try compileBuiltinScope(allocator,
+        \\ a = 1
+        \\ b = 2
+        \\ Primitive.rb_builtin_eql(a, b)
+    );
+    defer cfg.deinit();
+
+    var eqls: usize = 0;
+    for (cfg.blockList()) |b| {
+        var iter = b.instructionIter(.{});
+        while (iter.next()) |insn| {
+            switch (insn.data) {
+                .eql => eqls += 1,
+                .call, .invokebuiltin, .get_constant => return error.UnexpectedDispatch,
+                else => {},
+            }
+        }
+    }
+    try std.testing.expectEqual(1, eqls);
+
+    // Pure, so nothing has to be saved across it.
+    try std.testing.expect(!(ir.Instruction{ .eql = .{
+        .lhs = undefined,
+        .rhs = undefined,
+    } }).clobbersRegisters());
+}
+
 test "break with value flows into the loop exit via a phi" {
     const allocator = std.testing.allocator;
 

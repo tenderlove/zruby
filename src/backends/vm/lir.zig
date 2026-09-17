@@ -118,6 +118,7 @@ pub const LirInsn = union(enum) {
     strconst: struct { owner: Reg, name: []const u8, src: Reg },
     ldrcbase: struct { dst: Reg, cref: Reg },
     tst: struct { dst: Reg, src: Reg },
+    eql: struct { dst: Reg, lhs: Reg, rhs: Reg },
     islayout: struct { dst: Reg, src: Reg, layout: object.Layout },
     guardlayout: struct { dst: Reg, src: Reg, layout: object.Layout },
     fixaddi: struct { dst: Reg, src: Reg, imm: i16 },
@@ -442,6 +443,12 @@ const Op = struct {
             },
             .tst => |l| {
                 op.addRead(l.src, node.data.tst.in);
+                op.setWrite(l.dst, node);
+            },
+            .eql => |l| {
+                const h = node.data.eql;
+                op.addRead(l.lhs, h.lhs);
+                op.addRead(l.rhs, h.rhs);
                 op.setWrite(l.dst, node);
             },
             .islayout => |l| {
@@ -847,6 +854,11 @@ const LirAssembler = struct {
             .tst => |x| try self.append(mem, insn, .{ .tst = .{
                 .dst = site.write(insn),
                 .src = try site.read(x.in),
+            } }),
+            .eql => |x| try self.append(mem, insn, .{ .eql = .{
+                .dst = site.write(insn),
+                .lhs = try site.read(x.lhs),
+                .rhs = try site.read(x.rhs),
             } }),
             .islayout => |x| try self.append(mem, insn, .{ .islayout = .{
                 .dst = site.write(insn),
@@ -2455,6 +2467,13 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
             try writeReg(x.src, w);
+        },
+        .eql => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", ", .{});
+            try writeReg(x.lhs, w);
+            try w.print(", ", .{});
+            try writeReg(x.rhs, w);
         },
         .islayout => |x| {
             try writeReg(x.dst, w);

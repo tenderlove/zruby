@@ -320,6 +320,13 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             try w.print(", ", .{});
             try printOpnd(i.rhs, w);
         },
+        .eql => |i| {
+            try printOpnd(insn, w);
+            try w.print(" = eql ", .{});
+            try printOpnd(i.lhs, w);
+            try w.print(", ", .{});
+            try printOpnd(i.rhs, w);
+        },
         .set_constant => |i| {
             try w.print("setconst ", .{});
             try printOpnd(i.owner, w);

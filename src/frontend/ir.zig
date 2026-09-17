@@ -45,6 +45,7 @@ pub const InstructionName = enum {
     define_module,
     define_class,
     define_sclass,
+    eql,
     makeblock,
     escape_env,
     checkblock,
@@ -214,6 +215,11 @@ pub const Instruction = union(InstructionName) {
         recv: *Insn,
         cref: *Insn,
         func: *Function,
+    },
+
+    eql: struct {
+        lhs: *Insn,
+        rhs: *Insn,
     },
 
     /// Materialize an RBlock: the compiled body plus the three values its
@@ -554,6 +560,7 @@ pub const Instruction = union(InstructionName) {
     pub fn effectsOf(self: Instruction) Effect {
         return switch (self) {
             // Pure: no reads or writes of any heap.
+            .eql,
             .loadi,
             .loadfloat,
             .loadsym,

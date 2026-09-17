@@ -701,6 +701,12 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
+            .eql => {
+                const x: Eql = @bitCast(v.words[pc]);
+                regs[x.dst] = Value.fromBool(regs[x.lhs] == regs[x.rhs]);
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
             .islayout => {
                 const x: IsLayout = @bitCast(v.words[pc]);
                 regs[x.dst] = Value.fromBool(regs[x.src].isLayout(x.layout));
@@ -2246,6 +2252,7 @@ pub const Const = packed struct(u64) { op: Op, dst: u8, k: u16, _pad: u32 = 0 };
 /// came from, needed only for the fallback.
 pub const AnyToString = packed struct(u64) { op: Op, dst: u8, recv: u8, str: u8, _pad: u32 = 0 };
 pub const ConcatString = packed struct(u64) { op: Op, dst: u8, lhs: u8, rhs: u8, _pad: u32 = 0 };
+pub const Eql = packed struct(u64) { op: Op, dst: u8, lhs: u8, rhs: u8, _pad: u32 = 0 };
 pub const GetBackref = packed struct(u64) { op: Op, dst: u8, which: regexp.Backref, _pad: u32 = 0 };
 
 pub const ToRegexp = packed struct(u64) { op: Op, dst: u8, src: u8, options: regexp.Options, _pad: u32 = 0 };
@@ -2320,6 +2327,7 @@ pub const Encoded = union(Op) {
     strconst: SetConstant,
     ldrcbase: CbaseGet,
     tst: Mov,
+    eql: Eql,
     islayout: IsLayout,
     guardlayout: GuardLayout,
     fixaddi: FixnumAddImm,
@@ -2392,6 +2400,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .strconst => .{ .strconst = @bitCast(word) },
         .ldrcbase => .{ .ldrcbase = @bitCast(word) },
         .tst => .{ .tst = @bitCast(word) },
+        .eql => .{ .eql = @bitCast(word) },
         .islayout => .{ .islayout = @bitCast(word) },
         .guardlayout => .{ .guardlayout = @bitCast(word) },
         .fixaddi => .{ .fixaddi = @bitCast(word) },
@@ -2578,6 +2587,12 @@ const Pools = struct {
         return switch (insn) {
             .mov => |x| @bitCast(Mov{ .op = .mov, .dst = try p.reg(x.dst), .src = try p.reg(x.src) }),
             .tst => |x| @bitCast(Mov{ .op = .tst, .dst = try p.reg(x.dst), .src = try p.reg(x.src) }),
+            .eql => |x| @bitCast(Eql{
+                .op = .eql,
+                .dst = try p.reg(x.dst),
+                .lhs = try p.reg(x.lhs),
+                .rhs = try p.reg(x.rhs),
+            }),
             .islayout => |x| @bitCast(IsLayout{ .op = .islayout, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .layout = x.layout }),
             .guardlayout => |x| @bitCast(GuardLayout{ .op = .guardlayout, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .layout = x.layout }),
             .fixaddi => |x| @bitCast(FixnumAddImm{
@@ -3053,6 +3068,7 @@ fn toLir(proc: *Process, iseq: *RISeq, word: u64) !lir.LirInsn {
             .src = x.src,
         } },
         .tst => |x| .{ .tst = .{ .dst = x.dst, .src = x.src } },
+        .eql => |x| .{ .eql = .{ .dst = x.dst, .lhs = x.lhs, .rhs = x.rhs } },
         .islayout => |x| .{ .islayout = .{ .dst = x.dst, .src = x.src, .layout = x.layout } },
         .guardlayout => |x| .{ .guardlayout = .{ .dst = x.dst, .src = x.src, .layout = x.layout } },
         .fixaddi => |x| .{ .fixaddi = .{ .dst = x.dst, .src = x.src, .imm = x.imm } },
@@ -3290,6 +3306,10 @@ test "every opcode round-trips its own fields" {
         .{
             .insn = .{ .tst = .{ .dst = 2, .src = 7 } },
             .want = .{ .tst = .{ .op = .tst, .dst = 2, .src = 7 } },
+        },
+        .{
+            .insn = .{ .eql = .{ .dst = 2, .lhs = 7, .rhs = 9 } },
+            .want = .{ .eql = .{ .op = .eql, .dst = 2, .lhs = 7, .rhs = 9 } },
         },
         .{
             .insn = .{ .paramgiven = .{ .dst = 4, .src = 6 } },
@@ -7249,6 +7269,35 @@ test "multiple assignment coerces non-arrays via FrozenCore#__coerce_to_ary" {
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
     try testing.expectError(error.RubyException, vm.evalString(mem, "class C; def to_ary; 123; end; end; a, b = C.new"));
+}
+
+test "eql answers raw identity, and no Ruby method can move it" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Immediates: the same bits are the same object.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "RubyVM::TestSupport.eql(5, 5)"));
+    try testing.expectEqual(Value.qfalse, try vm.evalString(mem, "RubyVM::TestSupport.eql(5, 6)"));
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "RubyVM::TestSupport.eql(:a, :a)"));
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "RubyVM::TestSupport.eql(nil, nil)"));
+    // Distinct immediates that are all falsy — a truthiness test would say they match.
+    try testing.expectEqual(Value.qfalse, try vm.evalString(mem, "RubyVM::TestSupport.eql(nil, false)"));
+
+    // Heap objects compare by pointer, not by contents, which is where this parts ways
+    // from `String#eql?`.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "s = \"a\"; RubyVM::TestSupport.eql(s, s)"));
+    try testing.expectEqual(Value.qfalse, try vm.evalString(mem, "RubyVM::TestSupport.eql(\"a\", \"a\")"));
+
+    // Nothing dispatches, so redefining every method that means equality cannot reach it.
+    try testing.expectEqual(Value.qfalse, try vm.evalString(mem,
+        \\class Z
+        \\  def ==(o); true; end
+        \\  def eql?(o); true; end
+        \\  def equal?(o); true; end
+        \\end
+        \\RubyVM::TestSupport.eql(Z.new, Z.new)
+    ));
 }
 
 test "callBlock invokes a Proc from native code" {

@@ -187,6 +187,7 @@ fn storeTarget(insn: *Insn) ?StoreTarget {
         .newrange,
         .phi,
         .tst,
+        .eql,
         .islayout,
         .guardlayout,
         .alias,

@@ -70,7 +70,6 @@ pub const table = [_]Builtin{
     Builtin.of("rb_file_dirname", load.builtinFileDirname),
     Builtin.of("rb_file_expand_path", load.builtinFileExpandPath),
     Builtin.of("rb_respond_to", respondTo),
-    Builtin.of("rb_is_nil", isNil),
     Builtin.of("rb_thread_spawn", @import("thread.zig").RThread.spawnPrimitive),
     Builtin.of("rb_thread_join", @import("thread.zig").RThread.joinPrimitive),
     Builtin.of("rb_thread_pass", @import("thread.zig").RThread.passPrimitive),
@@ -104,6 +103,8 @@ pub const Inlined = enum {
     /// `Primitive.rb_builtin_is_array(x)` -> whether `x` is an Array.
     rb_builtin_is_array,
 
+    rb_builtin_eql,
+
     pub fn lookup(name: []const u8) ?Inlined {
         return std.meta.stringToEnum(Inlined, name);
     }
@@ -112,13 +113,10 @@ pub const Inlined = enum {
     pub fn arity(self: Inlined) u8 {
         return switch (self) {
             .rb_builtin_fixnum_inc, .rb_builtin_is_string, .rb_builtin_is_array => 1,
+            .rb_builtin_eql => 2,
         };
     }
 };
-
-fn isNil(_: *Runtime, v: Value) Error!Value {
-    return Value.fromBool(Value.qnil == v);
-}
 
 fn respondTo(rt: *Runtime, obj: Value, name: Value) Error!Value {
     return try RObject.objRespondTo(rt, obj, name);

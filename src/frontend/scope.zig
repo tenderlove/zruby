@@ -762,6 +762,10 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .concatstring = .{ .lhs = lhs, .rhs = rhs } });
     }
 
+    pub fn pushEql(self: *Scope, lhs: *Insn, rhs: *Insn) !*Insn {
+        return try self.pushInsn(.{ .eql = .{ .lhs = lhs, .rhs = rhs } });
+    }
+
     pub fn pushLoadString(self: *Scope, val: []const u8, enc: encoding.Index) !*Insn {
         return try self.pushInsn(.{ .loadstr = .{
             .val = try self.arena.allocator().dupe(u8, val),
