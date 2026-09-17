@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const Error = runtime.Error;
@@ -224,9 +225,30 @@ fn loadable(path_z: [*:0]const u8) bool {
     if (fd < 0) return false;
     defer _ = std.c.close(fd);
 
-    var st: std.c.Stat = undefined;
-    if (std.c.fstat(fd, &st) < 0) return false;
-    return std.c.S.ISREG(st.mode) or std.c.S.ISFIFO(st.mode) or std.c.S.ISCHR(st.mode);
+    const mode = fstatMode(fd) orelse return false;
+    return std.c.S.ISREG(mode) or std.c.S.ISFIFO(mode) or std.c.S.ISCHR(mode);
+}
+
+/// `fstat`'s `st_mode` for an open fd, or null on error. Zig's `std.c.fstat` is
+/// `void` on Linux (glibc inlines `fstat` over `__fxstat`, so there is no symbol
+/// to bind), and `std.posix`/`std.fs.File` no longer expose a libc-free fd-stat
+/// outside the `Io` object model. So branch: `std.c.fstat` on Darwin/BSD, the
+/// `statx` syscall (the only fd-stat `std.os.linux` wraps) on Linux.
+fn fstatMode(fd: c_int) ?std.c.mode_t {
+    switch (builtin.os.tag) {
+        .linux => {
+            const linux = std.os.linux;
+            var stx: linux.Statx = undefined;
+            const rc = linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &stx);
+            if (linux.errno(rc) != .SUCCESS) return null;
+            return stx.mode;
+        },
+        else => {
+            var st: std.c.Stat = undefined;
+            if (std.c.fstat(fd, &st) < 0) return null;
+            return st.mode;
+        },
+    }
 }
 
 /// A path to resolve against the cwd rather than search for. `~` is not expanded yet.

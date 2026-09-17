@@ -276,6 +276,12 @@ pub fn build(b: *std.Build) void {
     const exe = b.addExecutable(.{
         .name = "zruby",
         .root_module = exe_mod,
+        // src/coroutine.zig defines its context-switch routine as module-level
+        // global assembly, which Zig's self-hosted x86_64 backend (the default
+        // for x86_64 Debug builds) drops — link fails with an undefined
+        // `zruby_coroutine_transfer`. The LLVM backend emits it. macOS/aarch64
+        // already defaults to LLVM, so pinning it here just makes x86_64 match.
+        .use_llvm = true,
     });
 
     // This declares intent for the executable to be installed into the
@@ -329,6 +335,8 @@ pub fn build(b: *std.Build) void {
     const exe_unit_tests = b.addTest(.{
         .root_module = exe_test_mod,
         .filters = test_filters,
+        // See the exe above: coroutine.zig's global assembly needs the LLVM backend.
+        .use_llvm = true,
     });
 
     const run_exe_unit_tests = b.addRunArtifact(exe_unit_tests);
