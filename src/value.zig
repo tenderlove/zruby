@@ -156,6 +156,18 @@ pub const Value = enum(u64) {
         return self.isHeapObject() and self.header().bits.layout == .object;
     }
 
+    pub inline fn isMethod(self: Value) bool {
+        return self.isHeapObject() and self.header().bits.layout == .method;
+    }
+
+    pub inline fn isMethodDef(self: Value) bool {
+        return self.isHeapObject() and self.header().bits.layout == .method_def;
+    }
+
+    pub inline fn isBoundMethod(self: Value) bool {
+        return self.isHeapObject() and self.header().bits.layout == .bound_method;
+    }
+
     pub inline fn isNil(self: Value) bool {
         return self == Value.qnil;
     }

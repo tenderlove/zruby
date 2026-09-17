@@ -2758,7 +2758,7 @@ test "verify rejects a teardown that disagrees with its setup" {
 test "compile lowers to a flat LIR with resolved targets" {
     const allocator = std.testing.allocator;
 
-    const outer_cfg = try function_mod.compileScope(allocator,
+    const outer_cfg = try function_mod.compileScope(allocator, "test",
         \\ def foo x
         \\   if x
         \\     1
@@ -2800,7 +2800,7 @@ test "compile sequentializes a phi swap through parcopy_spare" {
     // phi copies a genuine permutation rather than a set of identities. The
     // assignments themselves lower to nothing — they are pure SSA renaming — so
     // every instruction in the body block below comes from deconstruction.
-    const cfg = try function_mod.compileScope(allocator,
+    const cfg = try function_mod.compileScope(allocator, "test",
         \\ a = 1
         \\ b = 2
         \\ while a > 0
@@ -2856,7 +2856,7 @@ test "compile splits a critical edge into a stub" {
     // copies. There is nowhere to put them: before the `brif` they would also run
     // on the fall-through path, and the header's other predecessor needs
     // different copies. Only a stub works.
-    const cfg = try function_mod.compileScope(allocator,
+    const cfg = try function_mod.compileScope(allocator, "test",
         \\ a = 1
         \\ b = 2
         \\ while a > 0
@@ -3010,7 +3010,7 @@ test "compile saves exactly the registers a call site would destroy" {
     // `x` is defined before the first call and read after it, so it spans the
     // call; the literal `2` is defined before the call and consumed *by* it, so
     // it does not. One fixture, both directions.
-    const cfg = try function_mod.compileScope(allocator,
+    const cfg = try function_mod.compileScope(allocator, "test",
         \\ x = 1
         \\ puts 2
         \\ puts x
@@ -3097,7 +3097,7 @@ test "compile mirrors every push run with reversed pairs and reversed operands" 
     var seen_odd = false;
 
     for (sources) |src| {
-        const cfg = try function_mod.compileScope(allocator, src);
+        const cfg = try function_mod.compileScope(allocator, "test", src);
         defer cfg.deinit();
 
         const compiled = try compile(allocator, cfg);
@@ -3152,7 +3152,7 @@ test "compile leaves a parameter in the register it arrived in" {
     // in register 0, because that is the register with the widest free window at
     // entry. The incoming value is nowhere near register 0: indices count the
     // receiver, so `c` arrives in `arg(3)`.
-    const outer_cfg = try function_mod.compileScope(allocator,
+    const outer_cfg = try function_mod.compileScope(allocator, "test",
         \\ def foo a, b, c
         \\   c
         \\ end
@@ -3176,7 +3176,7 @@ test "compile leaves a parameter in the register it arrived in" {
 test "entryCopies moves a parameter that did not get its argument register" {
     const allocator = std.testing.allocator;
 
-    const outer_cfg = try function_mod.compileScope(allocator,
+    const outer_cfg = try function_mod.compileScope(allocator, "test",
         \\ def foo a, b, c
         \\   c
         \\ end
@@ -3219,7 +3219,7 @@ test "compile sequentializes an argument cycle through parcopy_spare" {
     // the call wants `b` in `arg(1)` and `a` in `arg(2)`, a two-cycle in argument
     // position rather than on a block edge. (Passing them in order would only shift
     // each one down a register, which sequentializes into a chain and needs no spare.)
-    const outer_cfg = try function_mod.compileScope(allocator,
+    const outer_cfg = try function_mod.compileScope(allocator, "test",
         \\ def foo a, b, c
         \\   c.bar b, a
         \\ end
@@ -3256,7 +3256,7 @@ test "compile handles two arguments reading one register" {
     // in `arg(0)`. Passing `c` twice rather than `a` twice is what keeps both reads
     // real: an argument passed in the slot it already occupies copies to itself, and
     // `sequentialize` drops that.
-    const outer_cfg = try function_mod.compileScope(allocator,
+    const outer_cfg = try function_mod.compileScope(allocator, "test",
         \\ def foo a, b, c
         \\   a.bar c, c
         \\ end
@@ -3288,7 +3288,7 @@ test "compile gets a call result out of ret before restoring over it" {
     // ordering matter: `x` spans the call, and `ret` is `arg(0)` is register 0,
     // so a survivor can be sitting in the very register the result comes back in.
     // Restoring first would overwrite the result with the saved value.
-    const cfg = try function_mod.compileScope(allocator,
+    const cfg = try function_mod.compileScope(allocator, "test",
         \\ x = 1
         \\ y = x.foo
         \\ puts x
@@ -3338,7 +3338,7 @@ test "dump renders scratch registers, register sets, and branch targets" {
     // things at once: a sequentialized permutation (scratch register), a call
     // with survivors (register set), and a loop (a branch target that is not the
     // next instruction).
-    const cfg = try function_mod.compileScope(allocator,
+    const cfg = try function_mod.compileScope(allocator, "test",
         \\ a = 1
         \\ b = 2
         \\ while a > 0
@@ -3417,7 +3417,7 @@ test "a spilled value is stored where it is defined and reloaded where it is rea
     // meaningful assertion: with no interval splitting an SSA value is defined
     // once, so a second store to the same slot is either a def-store emitted twice
     // or two intervals handed the same slot.
-    const cfg = try function_mod.compileScope(allocator,
+    const cfg = try function_mod.compileScope(allocator, "test",
         \\ a = 1
         \\ b = 2
         \\ c = a + b
@@ -3472,7 +3472,7 @@ test "a spilled call result reaches its slot before the restores overwrite ret" 
     // spills — so its call site has both a live survivor set and a result that has
     // to go to memory. `ret` is `arg(0)` is register 0, so the pops are restoring
     // over the very register the result came back in.
-    const cfg = try function_mod.compileScope(allocator,
+    const cfg = try function_mod.compileScope(allocator, "test",
         \\ a = 1
         \\ b = 2
         \\ c = a + b
@@ -3524,7 +3524,7 @@ test "spill slots start above the env area" {
     // compiler stores every local into it around the call so the block body can
     // reach them. Two locals, so `env_size` is 2 and a spill landing on slot 0 or 1
     // would silently corrupt one of them rather than fail.
-    const cfg = try function_mod.compileScope(allocator,
+    const cfg = try function_mod.compileScope(allocator, "test",
         \\ def twice
         \\   yield
         \\   yield
@@ -3574,7 +3574,7 @@ test "spill slots start above the env area" {
 test "a spilled call argument is reloaded straight into its argument register" {
     const allocator = std.testing.allocator;
 
-    const cfg = try function_mod.compileScope(allocator,
+    const cfg = try function_mod.compileScope(allocator, "test",
         \\ def seven a, b, c, d, e, f, g
         \\   a + b + c + d + e + f + g
         \\ end
@@ -3688,7 +3688,7 @@ test "a parallel copy that swaps a register with a slot goes through the spare" 
     // two orderable halves. Store-then-load with no spare reads back what it just
     // wrote and leaves both locals holding the same value, which is a wrong answer
     // and not a crash.
-    const cfg = try function_mod.compileScope(allocator,
+    const cfg = try function_mod.compileScope(allocator, "test",
         \\ x = 1
         \\ y = 2
         \\ n = 5
@@ -3735,7 +3735,7 @@ test "a parallel copy that swaps a register with a slot goes through the spare" 
 /// The condition is a global read rather than a literal so the type lattice cannot
 /// decide it: a literal would fold the branch away and leave one block.
 fn branchingScope(mem: std.mem.Allocator) !*Function {
-    return function_mod.compileScope(mem,
+    return function_mod.compileScope(mem, "test",
         \\ a = $a
         \\ if a
         \\   b = 2
@@ -3754,7 +3754,7 @@ test "lowering resolves each define_method to its child index" {
     // always emitted 0 would still pass on `foo` alone. The index is the child's
     // slot in `func.children`, which `encode` walks in the same order — so what is
     // stored here is exactly what the ISeq word carries.
-    const cfg = try function_mod.compileScope(allocator,
+    const cfg = try function_mod.compileScope(allocator, "test",
         \\ def foo; end
         \\ def bar; end
     );
@@ -3868,7 +3868,7 @@ test "the checker covers overflow arguments, blocks and handler edges" {
     // The two paths the rest of the suite barely reaches — a call wider than the
     // argument window, and a protected region — plus a block, so the argument
     // convention gets checked through all three of its emitters.
-    const cfg = try function_mod.compileScope(allocator,
+    const cfg = try function_mod.compileScope(allocator, "test",
         \\ def wide(a, b, c, d, e, f, g, h, i)
         \\   a + i
         \\ end
@@ -3923,7 +3923,7 @@ test "the checker covers overflow arguments, blocks and handler edges" {
 
 test "every lowered instruction carries the origin it was emitted for" {
     const allocator = std.testing.allocator;
-    const cfg = try function_mod.compileScope(allocator,
+    const cfg = try function_mod.compileScope(allocator, "test",
         \\ x = 1
         \\ if x > 0
         \\   x = x + 22
@@ -3952,7 +3952,7 @@ test "every lowered instruction carries the origin it was emitted for" {
 
 test "a lowered call reports the position of the call it came from" {
     const allocator = std.testing.allocator;
-    const cfg = try function_mod.compileScope(allocator,
+    const cfg = try function_mod.compileScope(allocator, "test",
         \\ x = 1
         \\ x + 22
     );
@@ -3981,7 +3981,7 @@ test "a spill and its reload inherit the origin of the instruction they serve" {
     const allocator = std.testing.allocator;
     // Enough live values to run out of registers, so the allocator has to spill
     // around the calls rather than keeping everything in registers.
-    const cfg = try function_mod.compileScope(allocator,
+    const cfg = try function_mod.compileScope(allocator, "test",
         \\ a = 1
         \\ b = 2
         \\ c = 3

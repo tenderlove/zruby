@@ -16,6 +16,10 @@ const SymbolId = symbol.SymbolId;
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const Process = @import("process.zig").Process;
+const method_mod = @import("method.zig");
+const RMethodObj = method_mod.RMethodObj;
+const RMethod = method_mod.RMethod;
+const RMethodDef = method_mod.RMethodDef;
 
 pub const CatchKind = enum(u16) { rescue, ensure };
 
@@ -323,10 +327,27 @@ pub const RISeq = struct {
         return try rt.newFrozenString(name);
     }
 
+    fn iseqOf(_: *Runtime, _: Value, method: Value) !Value {
+        if (method.isBoundMethod()) {
+            const bound = method.cast(RMethodObj);
+            std.debug.assert(bound.entry.isMethod());
+            const meth = bound.entry.cast(RMethod);
+            std.debug.assert(meth.def.isMethodDef());
+            const definition = meth.def.cast(RMethodDef);
+            if (definition.kind == .iseq) {
+                return definition.code.iseq;
+            } else {
+                return Value.qnil;
+            }
+        }
+        return Value.qnil;
+    }
+
     pub fn initialize(rt: *Runtime) !void {
         rt.mRubyVM = try rt.defineModule("RubyVM");
         rt.cISeq = try rt.defineClassUnder(rt.mRubyVM, "InstructionSequence", rt.cObject);
         try rt.defineMethod(rt.cISeq, "path", originPath);
+        try rt.defineSingletonMethod(rt.cISeq, "of", iseqOf);
     }
 };
 

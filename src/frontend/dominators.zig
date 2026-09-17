@@ -133,7 +133,7 @@ const function_mod = @import("function.zig");
 
 test "dominators: a straight line is a chain" {
     const alloc = std.testing.allocator;
-    const cfg = try function_mod.compileScope(alloc, "a = 1\nb = 2\na + b");
+    const cfg = try function_mod.compileScope(alloc, "test", "a = 1\nb = 2\na + b");
     defer cfg.deinit();
 
     var dom = try build(alloc, cfg.blocks);
@@ -147,7 +147,7 @@ test "dominators: a straight line is a chain" {
 test "dominators: neither arm of a diamond dominates the merge" {
     const alloc = std.testing.allocator;
     // A global read keeps the lattice from folding the branch away.
-    const cfg = try function_mod.compileScope(alloc, "x = if $c then 1 else 2 end\nx");
+    const cfg = try function_mod.compileScope(alloc, "test", "x = if $c then 1 else 2 end\nx");
     defer cfg.deinit();
 
     var dom = try build(alloc, cfg.blocks);
@@ -174,7 +174,7 @@ test "dominators: neither arm of a diamond dominates the merge" {
 
 test "dominators: a loop header dominates its body but the latch does not dominate the header" {
     const alloc = std.testing.allocator;
-    const cfg = try function_mod.compileScope(alloc, "x = 0\nwhile $c\n  x = x + 1\nend\nx");
+    const cfg = try function_mod.compileScope(alloc, "test", "x = 0\nwhile $c\n  x = x + 1\nend\nx");
     defer cfg.deinit();
 
     var dom = try build(alloc, cfg.blocks);
@@ -200,7 +200,7 @@ test "dominators: a loop header dominates its body but the latch does not domina
 
 test "dominators: an exception handler is dominated by the block it protects" {
     const alloc = std.testing.allocator;
-    const cfg = try function_mod.compileScope(alloc,
+    const cfg = try function_mod.compileScope(alloc, "test",
         \\ begin
         \\   x = 1
         \\ rescue

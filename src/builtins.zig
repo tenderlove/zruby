@@ -18,6 +18,7 @@ const primitive = @import("primitive.zig");
 /// One builtin feature: a name for failure reports and the embedded source.
 const Feature = struct {
     name: []const u8,
+    file: []const u8,
     source: []const u8,
 };
 
@@ -25,27 +26,27 @@ const Feature = struct {
 /// an earlier one defined — so this is an ordered list, not a directory scan.
 /// CRuby's `rb_call_builtin_inits` is the same hand-maintained list.
 const features = [_]Feature{
-    .{ .name = "object", .source = @embedFile("builtin/object.rb") },
-    .{ .name = "class", .source = @embedFile("builtin/class.rb") },
-    .{ .name = "numeric", .source = @embedFile("builtin/numeric.rb") },
-    .{ .name = "string", .source = @embedFile("builtin/string.rb") },
-    .{ .name = "symbol", .source = @embedFile("builtin/symbol.rb") },
-    .{ .name = "method", .source = @embedFile("builtin/method.rb") },
-    .{ .name = "nilclass", .source = @embedFile("builtin/nilclass.rb") },
-    .{ .name = "array", .source = @embedFile("builtin/array.rb") },
-    .{ .name = "frozencore", .source = @embedFile("builtin/frozencore.rb") },
-    .{ .name = "set", .source = @embedFile("builtin/set.rb") },
-    .{ .name = "io", .source = @embedFile("builtin/io.rb") },
-    .{ .name = "file", .source = @embedFile("builtin/file.rb") },
-    .{ .name = "require", .source = @embedFile("builtin/require.rb") },
-    .{ .name = "thread", .source = @embedFile("builtin/thread.rb") },
+    .{ .name = "object", .file = "<internal:object>", .source = @embedFile("builtin/object.rb") },
+    .{ .name = "class", .file = "<internal:class>", .source = @embedFile("builtin/class.rb") },
+    .{ .name = "numeric", .file = "<internal:numeric>", .source = @embedFile("builtin/numeric.rb") },
+    .{ .name = "string", .file = "<internal:string>", .source = @embedFile("builtin/string.rb") },
+    .{ .name = "symbol", .file = "<internal:symbol>", .source = @embedFile("builtin/symbol.rb") },
+    .{ .name = "method", .file = "<internal:method>", .source = @embedFile("builtin/method.rb") },
+    .{ .name = "nilclass", .file = "<internal:nilclass>", .source = @embedFile("builtin/nilclass.rb") },
+    .{ .name = "array", .file = "<internal:array>", .source = @embedFile("builtin/array.rb") },
+    .{ .name = "frozencore", .file = "<internal:frozencore>", .source = @embedFile("builtin/frozencore.rb") },
+    .{ .name = "set", .file = "<internal:set>", .source = @embedFile("builtin/set.rb") },
+    .{ .name = "io", .file = "<internal:io>", .source = @embedFile("builtin/io.rb") },
+    .{ .name = "file", .file = "<internal:file>", .source = @embedFile("builtin/file.rb") },
+    .{ .name = "require", .file = "<internal:require>", .source = @embedFile("builtin/require.rb") },
+    .{ .name = "thread", .file = "<internal:thread>", .source = @embedFile("builtin/thread.rb") },
 } ++ test_features;
 
 /// Loaded only where the primitives behind it exist. See `primitive.test_builtins`.
 const test_features = if (primitive.test_builtins) [_]Feature{
-    .{ .name = "ruby_vm/shape", .source = @embedFile("builtin/ruby_vm/shape.rb") },
-    .{ .name = "ruby_vm/test_support", .source = @embedFile("builtin/ruby_vm/test_support.rb") },
-    .{ .name = "objspace", .source = @embedFile("builtin/objspace.rb") },
+    .{ .name = "ruby_vm/shape", .file = "<internal:ruby_vm>", .source = @embedFile("builtin/ruby_vm/shape.rb") },
+    .{ .name = "ruby_vm/test_support", .file = "<internal:ruby_vm>", .source = @embedFile("builtin/ruby_vm/test_support.rb") },
+    .{ .name = "objspace", .file = "<internal:objspace>", .source = @embedFile("builtin/objspace.rb") },
 } else [_]Feature{};
 
 /// Compile and evaluate every builtin feature, in order. Called once per VM,
@@ -70,7 +71,7 @@ fn loadFeature(gpa: std.mem.Allocator, vm: *VM, feature: Feature) !void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
 
-    const cfg = try function_mod.compileBuiltinScope(arena.allocator(), feature.source);
+    const cfg = try function_mod.compileBuiltinScope(arena.allocator(), feature.file, feature.source);
     defer cfg.deinit();
 
     const iseq = try vm_interp.encode(gpa, vm.rt, cfg);

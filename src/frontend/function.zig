@@ -1049,7 +1049,7 @@ test "basic block one instruction" {
 test "CFG from compiler" {
     const allocator = std.testing.allocator;
 
-    const cfg = try compileScope(allocator, "5 + 7");
+    const cfg = try compileScope(allocator, "test", "5 + 7");
     defer cfg.deinit();
 
     const bb = cfg.head;
@@ -1203,7 +1203,7 @@ test "loop header detection and loopEnd (Wimmer CFG)" {
 test "loop header detection with next" {
     const allocator = std.testing.allocator;
 
-    const cfg = try compileScope(allocator,
+    const cfg = try compileScope(allocator, "test",
         \\ i = 10
         \\ while i > 0
         \\   i -= 1
@@ -1247,7 +1247,7 @@ test "loop header detection with next" {
 test "no loop headers in an acyclic CFG" {
     const allocator = std.testing.allocator;
 
-    const cfg = try compileScope(allocator,
+    const cfg = try compileScope(allocator, "test",
         \\ def foo y
         \\   if y < 3
         \\     y + 1
@@ -1288,7 +1288,7 @@ test "complex loop with if" {
         \\   y
         \\ end
     ;
-    const cfg = try compileScope(allocator, code);
+    const cfg = try compileScope(allocator, "test", code);
     defer cfg.deinit();
 
     const insn = (try findInsn(cfg, ir.InstructionName.define_method)).?;
@@ -1307,7 +1307,7 @@ test "jumps targets get predecessors" {
         \\   end
         \\ end
     ;
-    const cfg = try compileScope(allocator, code);
+    const cfg = try compileScope(allocator, "test", code);
     defer cfg.deinit();
 
     const insn = (try findInsn(cfg, ir.InstructionName.define_method)).?;
@@ -1346,7 +1346,7 @@ test "if without else evaluates to nil on false path" {
     // A global read for the condition: this test is about the shape an
     // if-without-else builds, and a literal condition would let the type lattice
     // fold the diamond away before it could be looked at.
-    const cfg = try compileScope(allocator,
+    const cfg = try compileScope(allocator, "test",
         \\ x = if $c then 1 end
     );
     defer cfg.deinit();
@@ -1381,7 +1381,7 @@ test "if without else evaluates to nil on false path" {
 test "return in a branch doesn't emit a jump after leave" {
     const allocator = std.testing.allocator;
 
-    const outer_cfg = try compileScope(allocator,
+    const outer_cfg = try compileScope(allocator, "test",
         \\ def foo x
         \\   if x
         \\     return 42
@@ -1440,7 +1440,7 @@ test "return in a branch doesn't emit a jump after leave" {
 test "if with return in both branches doesn't double-terminate else" {
     const allocator = std.testing.allocator;
 
-    const outer_cfg = try compileScope(allocator,
+    const outer_cfg = try compileScope(allocator, "test",
         \\ def foo x
         \\   if x
         \\     return 1
@@ -1500,7 +1500,7 @@ test "if with return in both branches doesn't double-terminate else" {
 test "dead code after both-branch-return if is swept" {
     const allocator = std.testing.allocator;
 
-    const outer_cfg = try compileScope(allocator,
+    const outer_cfg = try compileScope(allocator, "test",
         \\ def foo x
         \\   if x
         \\     return 1
@@ -1547,7 +1547,7 @@ test "dead code after both-branch-return if is swept" {
 test "nested if with both-branch returns: dead inner merge and its edge are swept" {
     const allocator = std.testing.allocator;
 
-    const outer_cfg = try compileScope(allocator,
+    const outer_cfg = try compileScope(allocator, "test",
         \\ def foo x, y
         \\   if x
         \\     if y
@@ -1615,7 +1615,7 @@ test "nested if with both-branch returns: dead inner merge and its edge are swep
 test "next jumps to the loop header" {
     const allocator = std.testing.allocator;
 
-    const cfg = try compileScope(allocator,
+    const cfg = try compileScope(allocator, "test",
         \\ i = 10
         \\ while i > 0
         \\   i -= 1
@@ -1692,7 +1692,7 @@ test "next jumps to the loop header" {
 test "an inlined Primitive lowers to fixnum_add_imm with no dispatch left" {
     const allocator = std.testing.allocator;
 
-    const cfg = try compileBuiltinScope(allocator,
+    const cfg = try compileBuiltinScope(allocator, "<primitive:test>",
         \\ i = 0
         \\ Primitive.rb_builtin_fixnum_inc(i)
     );
@@ -1729,7 +1729,7 @@ test "an inlined Primitive lowers to fixnum_add_imm with no dispatch left" {
 test "Primitive.rb_builtin_eql lowers to an eql with no dispatch left" {
     const allocator = std.testing.allocator;
 
-    const cfg = try compileBuiltinScope(allocator,
+    const cfg = try compileBuiltinScope(allocator, "<primitive:test>",
         \\ a = 1
         \\ b = 2
         \\ Primitive.rb_builtin_eql(a, b)
@@ -1759,7 +1759,7 @@ test "Primitive.rb_builtin_eql lowers to an eql with no dispatch left" {
 test "break with value flows into the loop exit via a phi" {
     const allocator = std.testing.allocator;
 
-    const cfg = try compileScope(allocator,
+    const cfg = try compileScope(allocator, "test",
         \\ i = 0
         \\ result = while i < 10
         \\   break 42 if i == 5
@@ -1794,7 +1794,7 @@ test "break with value flows into the loop exit via a phi" {
 test "bare break yields a single nil at the exit, no phi" {
     const allocator = std.testing.allocator;
 
-    const cfg = try compileScope(allocator,
+    const cfg = try compileScope(allocator, "test",
         \\ i = 0
         \\ while i < 10
         \\   break if i == 5
@@ -1841,7 +1841,7 @@ test "bare break yields a single nil at the exit, no phi" {
 test "trivial phi from same-value branches is aliased away" {
     const allocator = std.testing.allocator;
 
-    const outer_cfg = try compileScope(allocator,
+    const outer_cfg = try compileScope(allocator, "test",
         \\ def foo x
         \\   y = x
         \\   if x
@@ -1907,7 +1907,7 @@ fn countInsnsOf(cfg: *Function, name: ir.InstructionName) usize {
 test "a local assigned only in a rescue reads back as the entry seed" {
     const allocator = std.testing.allocator;
 
-    const cfg = try compileScope(allocator,
+    const cfg = try compileScope(allocator, "test",
         \\ begin
         \\   1
         \\ rescue
@@ -1939,7 +1939,7 @@ test "an arm that skips an assignment feeds the entry seed into the merge phi" {
     const allocator = std.testing.allocator;
 
     // Opaque condition, so the lattice leaves the phi in place to be inspected.
-    const cfg = try compileScope(allocator,
+    const cfg = try compileScope(allocator, "test",
         \\ y = 5 if $c
         \\ y
     );
@@ -1976,7 +1976,7 @@ test "an arm that skips an assignment feeds the entry seed into the merge phi" {
 test "entry seeds for locals cost nothing once DCE runs" {
     const allocator = std.testing.allocator;
 
-    const with_locals = try compileScope(allocator,
+    const with_locals = try compileScope(allocator, "test",
         \\ def foo
         \\   a = 1
         \\   b = 2
@@ -1986,7 +1986,7 @@ test "entry seeds for locals cost nothing once DCE runs" {
     );
     defer with_locals.deinit();
 
-    const without_locals = try compileScope(allocator,
+    const without_locals = try compileScope(allocator, "test",
         \\ def foo
         \\   1 + 2 + 3
         \\ end
@@ -2115,7 +2115,7 @@ test "simplify pass: finished CFGs are fixpoints with no removable control flow"
     };
 
     for (sources) |src| {
-        const top = try compileScope(allocator, src);
+        const top = try compileScope(allocator, "test", src);
         defer top.deinit();
 
         try expectFullySimplified(top);
@@ -2126,7 +2126,7 @@ test "simplify pass: finished CFGs are fixpoints with no removable control flow"
 test "reversePostOrder on the if-diamond: entry first, merge last" {
     const allocator = std.testing.allocator;
 
-    const outer_cfg = try compileScope(allocator,
+    const outer_cfg = try compileScope(allocator, "test",
         \\ def foo y
         \\   if y < 3
         \\     y + 1
@@ -2166,7 +2166,7 @@ test "reversePostOrder on the if-diamond: entry first, merge last" {
 test "reversePostOrder on a loop: single back-edge, no duplicates" {
     const allocator = std.testing.allocator;
 
-    const cfg = try compileScope(allocator,
+    const cfg = try compileScope(allocator, "test",
         \\ i = 0
         \\ while i < 10
         \\   i += 1
@@ -2203,7 +2203,7 @@ test "finished CFG has no unreachable blocks" {
     // Both inner arms return, orphaning the inner merge block. The Scope's
     // finishing sweep drops it from cfg.blocks, so every surviving block is
     // reachable from head and RPO visits all of them.
-    const outer_cfg = try compileScope(allocator,
+    const outer_cfg = try compileScope(allocator, "test",
         \\ def foo x, y
         \\   if x
         \\     if y
@@ -2234,7 +2234,7 @@ test "finished CFG has no unreachable blocks" {
 test "linearize" {
     const allocator = std.testing.allocator;
 
-    const outer_cfg = try compileScope(allocator,
+    const outer_cfg = try compileScope(allocator, "test",
         \\ def foo x, y
         \\   if x
         \\     if y < 3
@@ -2290,16 +2290,16 @@ fn findInsn(cfg: *Function, name: ir.InstructionName) !?*ir.InstructionListNode 
     return null;
 }
 
-pub fn compileScope(allocator: std.mem.Allocator, code: []const u8) !*Function {
-    return compileScopeInner(allocator, code, null);
+pub fn compileScope(allocator: std.mem.Allocator, file: []const u8, code: []const u8) !*Function {
+    return compileScopeInner(allocator, file, code, null);
 }
 
 /// Like `compileScope`, but enables the `Primitive` escape hatch
-pub fn compileBuiltinScope(allocator: std.mem.Allocator, code: []const u8) !*Function {
-    return compileScopeInner(allocator, code, &primitive.table);
+pub fn compileBuiltinScope(allocator: std.mem.Allocator, file: []const u8, code: []const u8) !*Function {
+    return compileScopeInner(allocator, file, code, &primitive.table);
 }
 
-fn compileScopeInner(allocator: std.mem.Allocator, code: []const u8, builtin_table: ?[]const primitive.Builtin) !*Function {
+fn compileScopeInner(allocator: std.mem.Allocator, file: []const u8, code: []const u8, builtin_table: ?[]const primitive.Builtin) !*Function {
     const parser = try prism.Prism.newParserCtx(allocator);
     defer parser.deinit();
     parser.init(code, code.len, null);
@@ -2307,7 +2307,7 @@ fn compileScopeInner(allocator: std.mem.Allocator, code: []const u8, builtin_tab
     defer parser.nodeDestroy(root);
 
     var scope_node = try prism.pmNewScopeNode(root);
-    const cc = try Compiler.init(allocator, parser, "(test)");
+    const cc = try Compiler.init(allocator, parser, file);
     defer cc.deinit(allocator);
     cc.builtin_table = builtin_table;
     return try cc.compile(&scope_node);

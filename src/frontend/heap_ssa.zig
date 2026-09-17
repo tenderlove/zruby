@@ -132,7 +132,7 @@ fn countInsn(cfg: *function_mod.Function, name: ir.InstructionName) usize {
 test "a dead hash literal with literal keys is eliminated entirely" {
     const alloc = std.testing.allocator;
 
-    const cfg = try function_mod.compileScope(alloc,
+    const cfg = try function_mod.compileScope(alloc, "test",
         \\ {"foo" => 123}
         \\ nil
     );
@@ -149,7 +149,7 @@ test "an escaping hash keeps its store" {
 
     // The hash is the scope's result, so it flows out through `leave` — it must
     // survive.
-    const cfg = try function_mod.compileScope(alloc,
+    const cfg = try function_mod.compileScope(alloc, "test",
         \\ {"foo" => 123}
     );
     defer cfg.deinit();
@@ -163,7 +163,7 @@ test "per-site: a dead hash and an escaping hash in one scope are distinguished"
 
     // First hash is discarded (dead); second is the scope result (escapes). Only
     // the second survives — the two allocations own distinct heaps.
-    const cfg = try function_mod.compileScope(alloc,
+    const cfg = try function_mod.compileScope(alloc, "test",
         \\ {"a" => 1}
         \\ {"b" => 2}
     );
@@ -180,7 +180,7 @@ test "a hash with a non-literal key is built via an opaque call, not aset" {
     // user-defined `hash`/`eql?`. The compiler emits `[]=` (an opaque call)
     // rather than a pure `aset`, so there is no dead store to eliminate — and
     // the hash escapes into the call, so the allocation survives too.
-    const cfg = try function_mod.compileScope(alloc,
+    const cfg = try function_mod.compileScope(alloc, "test",
         \\ {1 + 2 => 123}
         \\ nil
     );
