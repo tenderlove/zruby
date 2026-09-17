@@ -192,6 +192,7 @@ pub const Compiler = struct {
             c.PM_INDEX_OPERATOR_WRITE_NODE => try cc.compileIndexOperatorWriteNode(scope, @ptrCast(node)),
             c.PM_INDEX_OR_WRITE_NODE => try cc.compileIndexOrWriteNode(scope, @ptrCast(node)),
             c.PM_INSTANCE_VARIABLE_OPERATOR_WRITE_NODE => try cc.compileInstanceVariableOperatorWriteNode(scope, @ptrCast(node)),
+            c.PM_INSTANCE_VARIABLE_OR_WRITE_NODE => try cc.compileInstanceVariableOrWriteNode(scope, @ptrCast(node)),
             c.PM_INSTANCE_VARIABLE_READ_NODE => try cc.compileInstanceVariableReadNode(scope, @ptrCast(node)),
             c.PM_INSTANCE_VARIABLE_WRITE_NODE => try cc.compileInstanceVariableWriteNode(scope, @ptrCast(node)),
             c.PM_INTEGER_NODE => try cc.compileIntegerNode(scope, @ptrCast(node)),
@@ -1674,6 +1675,41 @@ pub const Compiler = struct {
         const new_value = try scope.pushCall(current_value, op, &.{try self.compileNode(scope, node.*.value)});
         _ = try scope.pushInstanceVariableWrite(target, self.stringFromId(node.*.name), new_value);
         return new_value;
+    }
+
+    fn compileInstanceVariableOrWriteNode(self: *Compiler, scope: *Scope, node: *const c.pm_instance_variable_or_write_node_t) !*Insn {
+        const name = self.stringFromId(node.*.name);
+        const target = try scope.readVariable("self", scope.currentBlock());
+        const current = try scope.pushInstanceVariableRead(target, name);
+
+        const on_true = try scope.newBlock();
+        const on_false = try scope.newBlock();
+        const merge = try scope.newBlock();
+
+        const cmp = try scope.pushTest(current);
+        try scope.pushCond(cmp, on_true, on_false);
+
+        // nobody else can jump to these blocks, so seal them
+        try scope.sealBlock(on_true);
+        try scope.sealBlock(on_false);
+
+        // Falsy: the RHS is stored and is the expression's value. This arm jumps to
+        // merge first, so it is merge's predecessor 0 — the phi lists it first.
+        scope.setCurrentBlock(on_false);
+        const rhs = try self.compileNode(scope, node.*.value);
+        _ = try scope.pushInstanceVariableWrite(target, name, rhs);
+        try scope.pushJump(merge);
+
+        // Truthy: the slot keeps what it had, and nothing is written.
+        scope.setCurrentBlock(on_true);
+        try scope.pushJump(merge);
+
+        try scope.sealBlock(merge);
+        scope.setCurrentBlock(merge);
+
+        var phi_params: std.ArrayList(*Insn) = .empty;
+        try phi_params.appendSlice(self.allocator, &.{ rhs, current });
+        return try scope.pushPhi(phi_params);
     }
 
     fn compileInstanceVariableReadNode(cc: *Compiler, scope: *Scope, node: *const c.pm_instance_variable_read_node_t) !*Insn {

@@ -15,6 +15,7 @@ pub const RNumeric = struct {
         try rt.defineMethod(rt.cInteger, "/", intDiv);
         try rt.defineMethod(rt.cInteger, "<", intLt);
         try rt.defineMethod(rt.cInteger, ">", intGt);
+        try rt.defineMethod(rt.cInteger, "<<", intLShift);
 
         try rt.defineMethod(rt.cFloat, "+", floatPlus);
         try rt.defineMethod(rt.cFloat, "-", floatMinus);
@@ -70,6 +71,56 @@ pub const RNumeric = struct {
         if (a.isFixnum()) return Value.fromBool(recv.toInt() > a.toInt());
         if (a.isFlonum()) return Value.fromBool(intToF64(recv) > a.flonumToDouble());
         return coerceError(rt, a, "Integer");
+    }
+
+    fn intLShift(rt: *Runtime, recv: Value, a: Value) Error!Value {
+        const width = try shiftWidth(rt, a);
+        const val = recv.toInt();
+
+        // Zero shifts to zero at any width, including ones no result could hold.
+        if (val == 0) return Value.fromInt(0);
+
+        if (width < 0) {
+            // A Fixnum is 63 bits, so a wider right shift is all sign bit by then.
+            // Written as a comparison rather than a negation: `-width` overflows.
+            if (width <= -63) return Value.fromInt(if (val < 0) -1 else 0);
+            return Value.fromInt(val >> @intCast(-width));
+        }
+
+        // Past here the result needs more than 63 bits, which is where Bignum
+        // starts — the same seam `boxInt` stops at. `val` is under 2^62 and the
+        // width under 63, so the shift itself stays inside the i128.
+        if (width >= 63) return error.NotImplemented;
+        return boxInt(@as(i128, val) << @intCast(width));
+    }
+
+    /// A shift width. CRuby converts with `rb_to_int`, so a Float truncates toward
+    /// zero; `to_int` on any other object is not honored here yet.
+    fn shiftWidth(rt: *Runtime, a: Value) Error!i64 {
+        if (a.isFixnum()) return a.toInt();
+        if (a.isFlonum()) {
+            // A flonum is always finite, and every width past 63 gets the same
+            // answer whatever its exact value, so clamping keeps the cast in range.
+            const d = @trunc(a.flonumToDouble());
+            if (d >= 63) return 63;
+            if (d <= -63) return -63;
+            return @intFromFloat(d);
+        }
+        return conversionError(rt, a);
+    }
+
+    /// The `rb_to_int` failure, which names `nil`, `true` and `false` by value
+    /// rather than by class.
+    fn conversionError(rt: *Runtime, arg: Value) Error {
+        const name = if (arg.isNil())
+            "nil"
+        else if (arg.isTrue())
+            "true"
+        else if (arg.isFalse())
+            "false"
+        else
+            rt.nameOfClassOf(arg);
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{name});
     }
 
     // ---- Float ----

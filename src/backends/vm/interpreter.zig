@@ -4167,6 +4167,54 @@ test "eval honors negative integer literals and floor division" {
     try testing.expectEqual(Value.fromInt(3), try evalSource(mem, "7 / 2"));
 }
 
+test "Integer#<< shifts the other way for a negative width" {
+    const mem = testing.allocator;
+
+    try testing.expectEqual(Value.fromInt(8), try evalSource(mem, "1 << 3"));
+    try testing.expectEqual(Value.fromInt(-8), try evalSource(mem, "-1 << 3"));
+    try testing.expectEqual(Value.fromInt(5), try evalSource(mem, "5 << 0"));
+
+    // CRuby's `rb_fix_lshift` hands a negative width straight to `fix_rshift`,
+    // which floors, so `-9 >> 2` is -3 rather than -2.
+    try testing.expectEqual(Value.fromInt(0), try evalSource(mem, "1 << -1"));
+    try testing.expectEqual(Value.fromInt(2), try evalSource(mem, "8 << -2"));
+    try testing.expectEqual(Value.fromInt(-3), try evalSource(mem, "-9 << -2"));
+
+    // Past the width of a Fixnum a right shift is all sign bit.
+    try testing.expectEqual(Value.fromInt(0), try evalSource(mem, "8 << -100"));
+    try testing.expectEqual(Value.fromInt(-1), try evalSource(mem, "-8 << -100"));
+
+    // Zero shifts to zero at any width, including ones no result could hold.
+    try testing.expectEqual(Value.fromInt(0), try evalSource(mem, "0 << 100"));
+    try testing.expectEqual(Value.fromInt(0), try evalSource(mem, "0 << -100"));
+
+    // A Float width truncates toward zero, the way `rb_to_int` does.
+    try testing.expectEqual(Value.fromInt(2), try evalSource(mem, "1 << 1.9"));
+    try testing.expectEqual(Value.fromInt(4), try evalSource(mem, "8 << -1.9"));
+}
+
+test "Integer#<< refuses a width it cannot convert" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = (try vm.evalString(mem,
+        \\ def t
+        \\   yield
+        \\ rescue TypeError => e
+        \\   e.message
+        \\ end
+        \\ [t { 1 << nil }, t { 1 << true }, t { 1 << "3" }, t { 0 << nil }]
+    )).cast(RArray);
+
+    // `nil`, `true` and `false` are named by value here, not by class — and the
+    // width is converted before the receiver is looked at, so `0 <<` raises too.
+    try testing.expectEqualStrings("no implicit conversion of nil into Integer", (try out.get(0)).cast(RString).slice());
+    try testing.expectEqualStrings("no implicit conversion of true into Integer", (try out.get(1)).cast(RString).slice());
+    try testing.expectEqualStrings("no implicit conversion of String into Integer", (try out.get(2)).cast(RString).slice());
+    try testing.expectEqualStrings("no implicit conversion of nil into Integer", (try out.get(3)).cast(RString).slice());
+}
+
 test "eval groups with parentheses" {
     const mem = testing.allocator;
 
@@ -7109,6 +7157,56 @@ test "local variable ||=" {
 
     const result = try vm.evalString(mem, "def foo(x); x ||= 123; end; foo(nil)");
     try testing.expectEqual(Value.fromInt(123), result);
+}
+
+test "instance variable ||=" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // An unset slot reads nil, so no `defined?` guard is needed — which is why
+    // CRuby's `compile_op_log` skips one for an ivar too.
+    const out = (try vm.evalString(mem,
+        \\ class C
+        \\   def initialize(v); @v = v; end
+        \\   def v; @v ||= "set"; end
+        \\   def unset; @missing ||= "fresh"; end
+        \\ end
+        \\ [C.new(nil).v, C.new(false).v, C.new(1).v, C.new(1).unset]
+    )).cast(RArray);
+
+    try testing.expectEqualStrings("set", (try out.get(0)).cast(RString).slice());
+    try testing.expectEqualStrings("set", (try out.get(1)).cast(RString).slice());
+    try testing.expectEqual(Value.fromInt(1), try out.get(2));
+    try testing.expectEqualStrings("fresh", (try out.get(3)).cast(RString).slice());
+}
+
+test "an instance variable ||= evaluates its right side once, and only when it has to" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // The memo case: the body runs on the first call and never again. `hits`
+    // counts it, so a re-run or a skipped store would both show up.
+    const out = (try vm.evalString(mem,
+        \\ class C
+        \\   def initialize; @hits = 0; end
+        \\   def memo
+        \\     @memo ||= begin
+        \\       @hits = @hits + 1
+        \\       "computed"
+        \\     end
+        \\   end
+        \\   def hits; @hits; end
+        \\ end
+        \\ c = C.new
+        \\ first = c.memo
+        \\ [first, c.memo, c.hits]
+    )).cast(RArray);
+
+    try testing.expectEqualStrings("computed", (try out.get(0)).cast(RString).slice());
+    try testing.expectEqualStrings("computed", (try out.get(1)).cast(RString).slice());
+    try testing.expectEqual(Value.fromInt(1), try out.get(2));
 }
 
 test "local variable &&=" {
