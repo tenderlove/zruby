@@ -243,6 +243,14 @@ pub fn fold(rpo: []const *BasicBlock, types: []const TypeSet, trusted: bool) usi
                         insn.data = .{ .eql = .{ .lhs = call.recv, .rhs = call.params[0] } };
                         folded += 1;
                     }
+                    else if (call.params.len == 1 and
+                        std.mem.eql(u8, call.name, "[]") and
+                        types[call.recv.resolve().id].isOnly(.array) and
+                        types[call.params[0].resolve().id].isOnly(.fixnum))
+                    {
+                        insn.data = .{ .aref = .{ .recv = call.recv, .key = call.params[0] } };
+                        folded += 1;
+                    }
                 },
                 .cond => |c| {
                     // Identical targets are `cleanPass`'s job; this only handles a

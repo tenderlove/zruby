@@ -103,8 +103,6 @@ pub const Inlined = enum {
 
     rb_builtin_eql,
 
-    rb_builtin_ary_at,
-
     rb_builtin_alen,
 
     pub fn lookup(name: []const u8) ?Inlined {
@@ -115,7 +113,7 @@ pub const Inlined = enum {
     pub fn arity(self: Inlined) u8 {
         return switch (self) {
             .rb_builtin_alen, .rb_builtin_fixnum_inc, .rb_builtin_is_string, .rb_builtin_is_array => 1,
-            .rb_builtin_ary_at, .rb_builtin_eql => 2,
+            .rb_builtin_eql => 2,
         };
     }
 };

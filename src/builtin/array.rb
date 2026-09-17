@@ -3,7 +3,7 @@ class Array
   def each
     i = 0
     until length == i
-      yield Primitive.rb_builtin_ary_at(self, i)
+      yield self[i]
       i = Primitive.rb_builtin_fixnum_inc(i)
     end
     self

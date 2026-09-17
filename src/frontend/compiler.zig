@@ -1904,7 +1904,6 @@ pub const Compiler = struct {
                 .rb_builtin_is_string => try scope.pushIsLayout(params.items[0], .string),
                 .rb_builtin_is_array => try scope.pushIsLayout(params.items[0], .array),
                 .rb_builtin_eql => try scope.pushEql(params.items[0], params.items[1]),
-                .rb_builtin_ary_at => try scope.pushAref(params.items[0], params.items[1]),
                 .rb_builtin_alen => try scope.pushAlen(params.items[0]),
             };
         }
