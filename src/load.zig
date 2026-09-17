@@ -142,7 +142,8 @@ pub fn builtinFileExpandPath(rt: *Runtime, args: []const Value) Error!Value {
 /// `Primitive.rb_find_feature(feature)` — canonical absolute path, or nil.
 ///
 /// A feature with a directory part resolves against the cwd; a bare one is looked up
-/// in `$LOAD_PATH`. Each candidate is tried as given, then with `.rb` appended.
+/// in `$LOAD_PATH`. A feature naming a `.rb` file is looked for under that name; any
+/// other gets `.rb` appended. A candidate the file system cannot load is skipped.
 pub fn builtinFindFeature(rt: *Runtime, args: []const Value) Error!Value {
     if (!args[0].isString()) {
         return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(args[0])});
@@ -155,7 +156,8 @@ pub fn builtinFindFeature(rt: *Runtime, args: []const Value) Error!Value {
     @memcpy(featbuf[0..feature_in.len], feature_in);
     const feature = featbuf[0..feature_in.len];
 
-    if (isPathish(feature)) return resolve(rt, feature);
+    const named_rb = namesRubyFile(feature);
+    if (isPathish(feature)) return resolve(rt, feature, named_rb);
 
     const scope = rt.newScope();
     defer scope.release();
@@ -175,14 +177,21 @@ pub fn builtinFindFeature(rt: *Runtime, args: []const Value) Error!Value {
         joined[dir.len] = '/';
         @memcpy(joined[dir.len + 1 ..][0..feature.len], feature);
 
-        const found = try resolve(rt, joined[0 .. dir.len + 1 + feature.len]);
+        const found = try resolve(rt, joined[0 .. dir.len + 1 + feature.len], named_rb);
         if (!found.isNil()) return found;
     }
     return .qnil;
 }
 
-fn resolve(rt: *Runtime, candidate: []const u8) Error!Value {
-    if (try canonicalize(rt, candidate)) |v| return v;
+fn namesRubyFile(feature: []const u8) bool {
+    // The dot has to be in the last segment: `a.rb/c` names no extension.
+    const base = feature[if (std.mem.lastIndexOfScalar(u8, feature, '/')) |i| i + 1 else 0..];
+    return std.mem.endsWith(u8, base, ".rb");
+}
+
+fn resolve(rt: *Runtime, candidate: []const u8, named_rb: bool) Error!Value {
+    // Named outright, so there is no second candidate to fall back to.
+    if (named_rb) return (try canonicalize(rt, candidate)) orelse .qnil;
 
     var with_ext: [std.fs.max_path_bytes]u8 = undefined;
     if (candidate.len + 3 >= with_ext.len) return .qnil;
@@ -192,16 +201,32 @@ fn resolve(rt: *Runtime, candidate: []const u8) Error!Value {
     return (try canonicalize(rt, with_ext[0 .. candidate.len + 3])) orelse .qnil;
 }
 
-/// `realpath` answers existence and canonical form in one call; null if it does not resolve.
+/// The canonical form of a path `require` may load, or null. Both halves matter: a
+/// name that resolves but cannot be loaded — a directory, or a file this process
+/// cannot open — is not a hit, and the search moves on to the next candidate.
 fn canonicalize(rt: *Runtime, path: []const u8) Error!?Value {
     var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
     if (path.len >= pathbuf.len) return null;
     @memcpy(pathbuf[0..path.len], path);
     pathbuf[path.len] = 0;
+    if (!loadable(@ptrCast(&pathbuf))) return null;
 
     var out: [std.fs.max_path_bytes]u8 = undefined;
     const resolved = std.c.realpath(@ptrCast(&pathbuf), &out) orelse return null;
     return try rt.newString(std.mem.span(resolved));
+}
+
+/// CRuby's `rb_file_load_ok`: open the candidate and keep it only if it is a regular
+/// file, a FIFO or a character device. `O_NONBLOCK` because opening an empty FIFO
+/// otherwise waits for a writer.
+fn loadable(path_z: [*:0]const u8) bool {
+    const fd = std.c.open(path_z, .{ .ACCMODE = .RDONLY, .NONBLOCK = true }, @as(c_uint, 0));
+    if (fd < 0) return false;
+    defer _ = std.c.close(fd);
+
+    var st: std.c.Stat = undefined;
+    if (std.c.fstat(fd, &st) < 0) return false;
+    return std.c.S.ISREG(st.mode) or std.c.S.ISFIFO(st.mode) or std.c.S.ISCHR(st.mode);
 }
 
 /// A path to resolve against the cwd rather than search for. `~` is not expanded yet.
@@ -249,6 +274,16 @@ const Fixture = struct {
 
     fn write(self: *Fixture, name: []const u8, body: []const u8) !void {
         try self.tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = body });
+    }
+
+    fn mkdir(self: *Fixture, name: []const u8) !void {
+        try self.tmp.dir.createDirPath(testing.io, name);
+    }
+
+    fn unreadable(self: *Fixture, name: []const u8) !void {
+        const f = try self.tmp.dir.openFile(testing.io, name, .{});
+        defer f.close(testing.io);
+        try f.setPermissions(testing.io, @fromBackingInt(@intCast(0)));
     }
 
     /// A Ruby string literal naming `name` inside the fixture dir.
@@ -500,6 +535,125 @@ test "requiring a feature that is not on the load path raises LoadError" {
         \\end
     );
     try testing.expectEqual(2, caught.toInt());
+}
+
+test "a require candidate the file system cannot load is skipped" {
+    const mem = testing.allocator;
+
+    var fx = try Fixture.init(mem);
+    defer fx.deinit(mem);
+    // A directory with the feature's name, sitting where the file would be looked for.
+    try fx.mkdir("pkg/dep");
+    try fx.write("pkg/dep.rb", "$from = :rb\n");
+
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // `pkg/dep` resolves as a name and opens as a directory. Answering it would both
+    // load nothing and hide the file beside it.
+    const src = try fx.script(mem,
+        \\require "pkg/dep"
+        \\$from
+    );
+    defer mem.free(src);
+    try testing.expectEqual(try vm.evalString(mem, ":rb"), try vm.evalString(mem, src));
+}
+
+test "a directory earlier on the load path does not end the search" {
+    const mem = testing.allocator;
+
+    var fx = try Fixture.init(mem);
+    defer fx.deinit(mem);
+    try fx.mkdir("dep");
+
+    var fx2 = try Fixture.init(mem);
+    defer fx2.deinit(mem);
+    try fx2.write("dep.rb", "$from = :second\n");
+
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const src = try std.fmt.allocPrint(mem,
+        \\$LOAD_PATH << "{s}"
+        \\$LOAD_PATH << "{s}"
+        \\require "dep"
+        \\$from
+    , .{ fx.dir, fx2.dir });
+    defer mem.free(src);
+    try testing.expectEqual(try vm.evalString(mem, ":second"), try vm.evalString(mem, src));
+}
+
+test "an unreadable candidate is skipped too" {
+    // Root opens it anyway, so there is nothing to observe.
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+
+    const mem = testing.allocator;
+
+    var fx = try Fixture.init(mem);
+    defer fx.deinit(mem);
+    try fx.write("dep.rb", "$from = :unreadable\n");
+    try fx.unreadable("dep.rb");
+
+    var fx2 = try Fixture.init(mem);
+    defer fx2.deinit(mem);
+    try fx2.write("dep.rb", "$from = :second\n");
+
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Whether a name resolves and whether this process can read it are different
+    // questions, and `require` asks the second one.
+    const src = try std.fmt.allocPrint(mem,
+        \\$LOAD_PATH << "{s}"
+        \\$LOAD_PATH << "{s}"
+        \\require "dep"
+        \\$from
+    , .{ fx.dir, fx2.dir });
+    defer mem.free(src);
+    try testing.expectEqual(try vm.evalString(mem, ":second"), try vm.evalString(mem, src));
+}
+
+test "the feature's extension picks the file to look for" {
+    const mem = testing.allocator;
+
+    var fx = try Fixture.init(mem);
+    defer fx.deinit(mem);
+    try fx.write("plain", "$from = :extensionless\n");
+    try fx.write("conf.json", "$from = :bare\n");
+    try fx.write("conf.json.rb", "$from = :json_rb\n");
+    try fx.write("dep.rb", "$from = :rb\n");
+
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Only `.rb` names a file outright. Every other feature — no extension, or one
+    // Ruby does not know — is a name to append `.rb` to, so a file sitting under the
+    // bare name is not what `require` answers.
+    for ([_]struct { feature: []const u8, want: []const u8 }{
+        .{ .feature = "dep", .want = ":rb" },
+        .{ .feature = "dep.rb", .want = ":rb" },
+        .{ .feature = "conf.json", .want = ":json_rb" },
+    }) |c| {
+        const src = try std.fmt.allocPrint(mem,
+            \\$LOAD_PATH << "{s}"
+            \\require "{s}"
+            \\$from
+        , .{ fx.dir, c.feature });
+        defer mem.free(src);
+        try testing.expectEqual(try vm.evalString(mem, c.want), try vm.evalString(mem, src));
+    }
+
+    // A file named `plain` is not a feature at all.
+    const src = try fx.script(mem,
+        \\begin
+        \\  require "plain"
+        \\rescue LoadError => e
+        \\  e.message
+        \\end
+    );
+    defer mem.free(src);
+    const msg = try vm.evalString(mem, src);
+    try testing.expectEqualStrings("cannot load such file -- plain", msg.cast(RString).slice());
 }
 
 test "$LOADED_FEATURES records a canonical absolute path" {
