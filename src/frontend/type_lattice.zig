@@ -102,7 +102,7 @@ fn transfer(insn: *Insn, types: []const TypeSet) TypeSet {
     return switch (insn.data) {
         // `loadi` lowers through `fixnum()`, and `fixaddi` asserts the sum still
         // fits — prizm has no bignum to fall out to.
-        .loadi, .fixnum_add_imm => .initOne(.fixnum),
+        .alen, .loadi, .fixnum_add_imm => .initOne(.fixnum),
         .loadfloat => .initOne(.flonum),
         // `anytostring` is `rb_obj_as_string_result`: a String or nothing.
         .loadstr, .anytostring, .concatstring => .initOne(.string),

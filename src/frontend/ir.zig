@@ -35,6 +35,7 @@ pub const DefinedKind = enum(u8) {
 };
 
 pub const InstructionName = enum {
+    alen,
     alias,
     aset,
     aref,
@@ -147,6 +148,9 @@ pub const InputIter = struct {
 };
 
 pub const Instruction = union(InstructionName) {
+    alen: struct {
+        ary: *Insn,
+    },
     alias: struct {
         cref: *Insn,
         new_name: *Insn,
@@ -620,6 +624,7 @@ pub const Instruction = union(InstructionName) {
             .aset, .setiv => Effect.promote(.Heap),
             .getiv => Effect.readOnly(.Heap),
             .aref => Effect.readOnly(.Heap),
+            .alen => Effect.readOnly(.Heap),
 
             // Reads and writes `errinfo` (the fiction of a write keeps a dead one
             // from being dropped, matching the pre-split behavior).

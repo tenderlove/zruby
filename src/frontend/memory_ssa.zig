@@ -134,6 +134,7 @@ fn storeTarget(insn: *Insn) ?StoreTarget {
         .set_global => |x| .{ .slot = .{ .global = .{ .name = x.name } } },
         .aset => .element,
 
+        .alen,
         .aref,
         .defined,
         .call,

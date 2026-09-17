@@ -46,7 +46,6 @@ pub const Builtin = struct {
 
 pub const table = [_]Builtin{
     Builtin.of("address_of", addressOf),
-    Builtin.of("rb_builtin_ary_at_end", RArray.builtinAryAtEnd),
     Builtin.of("rb_builtin_ary_push", RArray.arrayPush),
     Builtin.of("rb_builtin_io_write", io.builtinIoWrite),
     Builtin.of("rb_builtin_io_read", io.builtinIoRead),
@@ -106,6 +105,8 @@ pub const Inlined = enum {
 
     rb_builtin_ary_at,
 
+    rb_builtin_alen,
+
     pub fn lookup(name: []const u8) ?Inlined {
         return std.meta.stringToEnum(Inlined, name);
     }
@@ -113,7 +114,7 @@ pub const Inlined = enum {
     /// Argument count, counting an explicit `self` if the primitive takes one.
     pub fn arity(self: Inlined) u8 {
         return switch (self) {
-            .rb_builtin_fixnum_inc, .rb_builtin_is_string, .rb_builtin_is_array => 1,
+            .rb_builtin_alen, .rb_builtin_fixnum_inc, .rb_builtin_is_string, .rb_builtin_is_array => 1,
             .rb_builtin_ary_at, .rb_builtin_eql => 2,
         };
     }

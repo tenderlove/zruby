@@ -99,6 +99,7 @@ pub const Immediate = union(enum) {
 };
 
 pub const LirInsn = union(enum) {
+    alen: struct { dst: Reg, src: Reg },
     mov: struct { dst: Reg, src: Reg },
     ldrslot: struct { dst: Reg, slot: Slot },
     strslot: struct { slot: Slot, src: Reg },
@@ -376,6 +377,11 @@ const Op = struct {
 
         switch (insn) {
             // Reads only.
+            .alen => |l| {
+                const h = node.data.alen;
+                op.addRead(l.src, h.ary);
+                op.setWrite(l.dst, node);
+            },
             .alias => |l| {
                 const h = node.data.alias;
                 op.addRead(l.cref, h.cref);
@@ -709,6 +715,10 @@ const LirAssembler = struct {
             // parameters into the entry copies.
             .phi, .getparam => {},
 
+            .alen => |x| try self.append(mem, insn, .{ .alen = .{
+                .dst = site.write(insn),
+                .src = try site.read(x.ary),
+            } }),
             .alias => |x| try self.append(mem, insn, .{ .alias = .{
                 .cref = try site.read(x.cref),
                 .new_name = try site.read(x.new_name),
@@ -2380,6 +2390,11 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
     try mnemonic(w, @tagName(insn));
 
     switch (insn) {
+        .alen => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", ", .{});
+            try writeReg(x.src, w);
+        },
         .mov => |x| {
             try writeReg(x.dst, w);
             try w.print(", ", .{});

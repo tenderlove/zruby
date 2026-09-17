@@ -24,7 +24,7 @@ pub const RArray = struct {
     }
 
     /// `Array#length`
-    fn arrayLength(_: *Runtime, recv: Value) Error!Value {
+    pub fn arrayLength(_: *Runtime, recv: Value) Error!Value {
         return Value.fromInt(@intCast(recv.cast(Self).len()));
     }
 
@@ -362,13 +362,6 @@ pub const RArray = struct {
         rt.heap.writeRef(arr.get(), &arr.ptr().buf, fresh.get());
     }
 
-    pub fn builtinAryAtEnd(_: *Runtime, recv: Value, index: Value) Error!Value {
-        if (recv.cast(Self).len() == index.toInt()) {
-            return Value.qtrue;
-        } else {
-            return Value.qfalse;
-        }
-    }
 };
 
 pub const ArrayBuffer = struct {

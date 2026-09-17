@@ -629,6 +629,15 @@ pub const VM = struct {
         const cursor: Cursor = .{ .fp = &fp, .pc = &pc, .base = &base, .sp = &sp, .v = &v };
 
         return vm: switch (v.opAt(0)) {
+            .alen => {
+                const x: Mov = @bitCast(v.words[pc]);
+                const ary = regs[x.src];
+                std.debug.assert(ary.isArray());
+
+                regs[x.dst] = try RArray.arrayLength(self.rt, ary);
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
             .alias => {
                 const x: Alias = @bitCast(v.words[pc]);
                 self.ec.sp = sp;
@@ -2313,6 +2322,7 @@ pub const DropArgs = packed struct(u64) { op: Op, _pad0: u8 = 0, count: u16, _pa
 pub const Alias = packed struct(u64) { op: Op, cref: u8, new_name: u8, old_name: u8, _pad: u32 = 0 };
 
 pub const Encoded = union(Op) {
+    alen: Mov,
     mov: Mov,
     ldrslot: Load,
     strslot: Store,
@@ -2386,6 +2396,7 @@ pub const Encoded = union(Op) {
 /// what it skips is building an `Encoded`, not the range check.
 pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
     return switch (opOf(word)) {
+        .alen => .{ .alen = @bitCast(word) },
         .mov => .{ .mov = @bitCast(word) },
         .ldrslot => .{ .ldrslot = @bitCast(word) },
         .strslot => .{ .strslot = @bitCast(word) },
@@ -2589,6 +2600,7 @@ const Pools = struct {
 
     fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
         return switch (insn) {
+            .alen => |x| @bitCast(Mov{ .op = .alen, .dst = try p.reg(x.dst), .src = try p.reg(x.src) }),
             .mov => |x| @bitCast(Mov{ .op = .mov, .dst = try p.reg(x.dst), .src = try p.reg(x.src) }),
             .tst => |x| @bitCast(Mov{ .op = .tst, .dst = try p.reg(x.dst), .src = try p.reg(x.src) }),
             .eql => |x| @bitCast(Eql{
@@ -3042,6 +3054,7 @@ const OriginBuilder = struct {
 /// it back to a `*Function` — the disassembler never touches the frontend tree.
 fn toLir(rt: *Runtime, iseq: *RISeq, word: u64) !lir.LirInsn {
     return switch (try decode(word)) {
+        .alen => |x| .{ .alen = .{ .dst = x.dst, .src = x.src } },
         .mov => |x| .{ .mov = .{ .dst = x.dst, .src = x.src } },
         .ldrslot => |x| .{ .ldrslot = .{ .dst = x.dst, .slot = x.slot } },
         .strslot => |x| .{ .strslot = .{ .slot = x.slot, .src = x.src } },
