@@ -1207,6 +1207,9 @@ pub const Compiler = struct {
 
         const param_base: usize = 1;
 
+        var destructures: std.ArrayList(struct { node: *const c.pm_multi_target_node_t, value: *Insn }) = .empty;
+        defer destructures.deinit(cc.allocator);
+
         if (parameters_node) |params| {
             requireds_list = &params.*.requireds;
             keywords_list = &params.*.keywords;
@@ -1233,14 +1236,26 @@ pub const Compiler = struct {
                     const list = listptr.*.nodes[0..listptr.*.size];
                     const req_names = try scope.arena.allocator().alloc([]const u8, list.len);
                     for (list, 0..) |param, i| {
-                        // We only expect required parameter nodes here.
-                        std.debug.assert(c.PM_NODE_TYPE(param) == c.PM_REQUIRED_PARAMETER_NODE);
-                        const p: *const c.pm_required_parameter_node_t = @ptrCast(param);
-
-                        const name = cc.stringFromId(p.*.name);
-                        req_names[i] = name;
                         const value = try scope.pushGetParam(i + param_base);
-                        try scope.writeVariable(name, scope.currentBlock(), value);
+                        switch (c.PM_NODE_TYPE(param)) {
+                            c.PM_REQUIRED_PARAMETER_NODE => {
+                                const p: *const c.pm_required_parameter_node_t = @ptrCast(param);
+                                const name = cc.stringFromId(p.*.name);
+                                req_names[i] = name;
+                                try scope.writeVariable(name, scope.currentBlock(), value);
+                            },
+                            // `do |(a, b), i|`: the slot itself gets a hidden name, so a
+                            // bare `super` forwards the argument as it was passed rather
+                            // than the pieces. Taking it apart needs branches, so it
+                            // waits until the prologue is done reading argument slots.
+                            c.PM_MULTI_TARGET_NODE => {
+                                const name = try std.fmt.allocPrint(scope.arena.allocator(), "%destructured{d}", .{i});
+                                req_names[i] = name;
+                                try scope.writeVariable(name, scope.currentBlock(), value);
+                                try destructures.append(cc.allocator, .{ .node = @ptrCast(param), .value = value });
+                            },
+                            else => _ = try cc.notImplemented(param),
+                        }
                     }
                     scope.required_names = req_names;
                 }
@@ -1423,6 +1438,10 @@ pub const Compiler = struct {
             if (scope.hasDef(lname)) continue;
             try scope.writeVariable(lname, scope.currentBlock(), try scope.pushLoadNil());
         }
+
+        // Now that every local exists, take each destructuring parameter apart —
+        // before the optional defaults, so a default may read what it bound.
+        for (destructures.items) |d| try cc.destructureParam(scope, d.node, d.value);
 
         // One branch per optional: bind the caller's value if the slot was filled,
         // otherwise run the default. Late enough that `%ep` exists, so a default is
@@ -1959,22 +1978,46 @@ pub const Compiler = struct {
 
     fn compileArrayNode(self: *Compiler, scope: *Scope, node: *const c.pm_array_node_t) !*Insn {
         const n = node.*.elements.size;
+        // `[]` leaves `nodes` null, which is not a slice-able pointer.
+        if (n == 0) return try scope.pushNewArray(try scope.pushLoadi(0));
+        const elements = node.*.elements.nodes[0..n];
 
-        if (n == 1 and c.PM_NODE_TYPE(node.*.elements.nodes[0]) == c.PM_SPLAT_NODE) {
-            const splat: *const c.pm_splat_node_t = @ptrCast(node.*.elements.nodes[0]);
+        if (n == 1 and c.PM_NODE_TYPE(elements[0]) == c.PM_SPLAT_NODE) {
+            const splat: *const c.pm_splat_node_t = @ptrCast(elements[0]);
             const expr = splat.*.expression orelse return error.NotImplementedError;
             return try self.splatToNewArray(scope, try self.compileNode(scope, expr));
         }
 
-        const size = try scope.pushLoadi(n);
-        const array = try scope.pushNewArray(size);
-        if (n > 0) {
-            const elements = node.*.elements.nodes[0..n];
-            for (elements, 0..) |element, i| {
-                if (c.PM_NODE_TYPE(element) == c.PM_SPLAT_NODE) return error.NotImplementedError;
+        var splats: usize = 0;
+        for (elements) |element| {
+            if (c.PM_NODE_TYPE(element) == c.PM_SPLAT_NODE) splats += 1;
+        }
+
+        // Capacity, not length: room for the elements we can count here. Each splat
+        // grows the array past this, which is `ary_concat`'s problem.
+        const array = try scope.pushNewArray(try scope.pushLoadi(n - splats));
+        // Hoisted, so a literal with several splats loads the receiver once. This
+        // block dominates every block the elements below go on to create.
+        const fcore = if (splats > 0) try scope.pushLoadFrozenCore() else null;
+
+        var splatted = false;
+        for (elements, 0..) |element, i| {
+            if (c.PM_NODE_TYPE(element) == c.PM_SPLAT_NODE) {
+                const splat: *const c.pm_splat_node_t = @ptrCast(element);
+                // A bare `*` is legal only as a multiple-assignment target.
+                const expr = splat.*.expression orelse return self.notImplemented(element);
+                const src = try self.splatToNewArray(scope, try self.compileNode(scope, expr));
+                _ = try scope.pushCall(fcore.?, "ary_concat", &.{ array, src });
+                splatted = true;
+            } else {
                 const val = try self.compileNode(scope, element);
-                const key = try scope.pushLoadi(i);
-                try scope.pushAset(array, key, val);
+                if (splatted) {
+                    // Past a splat the length is a runtime fact, so the element has
+                    // no index to store at and appends instead.
+                    _ = try scope.pushCall(fcore.?, "ary_push", &.{ array, val });
+                } else {
+                    try scope.pushAset(array, try scope.pushLoadi(i), val);
+                }
             }
         }
         return array;
@@ -2685,6 +2728,17 @@ pub const Compiler = struct {
                 const constant_name = self.stringFromId(t.*.name);
                 _ = try scope.pushSetConstant(cref, constant_name, value);
             },
+            // Inside a destructuring parameter the names are parameters, not local
+            // targets: `do |(a, b)|` has `a` as a RequiredParameterNode. Binding one
+            // is the same write either way.
+            c.PM_REQUIRED_PARAMETER_NODE => {
+                const t: *const c.pm_required_parameter_node_t = @ptrCast(target);
+                const name = self.stringFromId(t.*.name);
+                try scope.writeVariable(name, scope.currentBlock(), value);
+                try self.writeThrough(scope, name, value);
+            },
+            // A nested destructure: `do |((a, b), c)|`, or `x, (y, z) = ...`.
+            c.PM_MULTI_TARGET_NODE => try self.destructureParam(scope, @ptrCast(target), value),
             else => {
                 _ = try self.notImplemented(target);
             },
@@ -2734,12 +2788,14 @@ pub const Compiler = struct {
             return array;
         }
 
-        // Dynamic: a single-expression RHS (`b, c, d = a`). Coerce it to an
-        // Array — `islayout` skips the dispatch when it already is one — then
-        // pull each target out with a direct `aref` (no method call). `aref` is
-        // sound only because the guard proves `arr` is an Array.
+        // Dynamic: a single-expression RHS (`b, c, d = a`).
         const value = try cc.compileNode(scope, node.*.value);
+        try cc.distribute(scope, lefts, value);
+        // The masgn's value is the RHS as written, not the coerced array.
+        return value;
+    }
 
+    fn distribute(cc: *Compiler, scope: *Scope, targets: []const [*c]c.pm_node_t, value: *Insn) !void {
         const already = try scope.newBlock();
         const coerce = try scope.newBlock();
         const merge = try scope.newBlock();
@@ -2763,13 +2819,31 @@ pub const Compiler = struct {
         try arr_params.appendSlice(cc.allocator, &.{ value, coerced });
         const arr = try scope.pushGuardLayout(try scope.pushPhi(arr_params), .array);
 
-        for (lefts, 0..) |target, i| {
+        for (targets, 0..) |target, i| {
             const vi = try scope.pushAref(arr, try scope.pushLoadi(i));
             try cc.assignTarget(scope, target, vi);
         }
+    }
 
-        // The masgn's value is the RHS as written, not the coerced array.
-        return value;
+    /// A destructuring parameter (`do |(a, b), i|`): one argument slot holding an
+    /// Array, taken apart into the names inside the parentheses. The parentheses
+    /// mean multiple assignment, so that is what this is.
+    /// The error set is spelled out because `assignTarget` calls back here for a
+    /// nested destructure, and inferring around that cycle is not possible.
+    fn destructureParam(
+        cc: *Compiler,
+        scope: *Scope,
+        node: *const c.pm_multi_target_node_t,
+        value: *Insn,
+    ) error{ NotImplementedError, OutOfMemory }!void {
+        // Same two deferrals as `a, *b = x`: a real splat target, and targets
+        // sitting after it.
+        if (node.*.rest) |rest| {
+            if (c.PM_NODE_TYPE(rest) != c.PM_IMPLICIT_REST_NODE) _ = try cc.notImplemented(rest);
+        }
+        if (node.*.rights.size != 0) _ = try cc.notImplemented(@ptrCast(node));
+        if (node.*.lefts.size == 0) return;
+        try cc.distribute(scope, node.*.lefts.nodes[0..node.*.lefts.size], value);
     }
 
     /// `next` with no loop around it. Inside a block it ends this call of the block,

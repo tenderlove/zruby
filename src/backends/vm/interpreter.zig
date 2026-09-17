@@ -4304,6 +4304,83 @@ test "a case/when arm that returns contributes no phi operand" {
     ));
 }
 
+test "a splat in an array literal widens it at runtime" {
+    const mem = testing.allocator;
+
+    // An element before the splat stores at a constant index. The splat's own
+    // elements, and anything after it, can only be appended: past a splat the
+    // length is no longer something the compiler knows.
+    try testing.expectEqual(Value.fromInt(5), try evalSource(mem,
+        \\ a = [1, 2]
+        \\ [0, *a, 3, 4].length
+    ));
+    try testing.expectEqual(Value.fromInt(2), try evalSource(mem,
+        \\ a = [1, 2]
+        \\ [0, *a, 3][2]
+    ));
+    try testing.expectEqual(Value.fromInt(3), try evalSource(mem,
+        \\ a = [1, 2]
+        \\ [0, *a, 3][3]
+    ));
+    // Several splats in one literal, one of them contributing nothing.
+    try testing.expectEqual(Value.fromInt(4), try evalSource(mem,
+        \\ a = [1, 2]
+        \\ [*a, *[], *a].length
+    ));
+}
+
+test "an array literal does not alias its splat source" {
+    const mem = testing.allocator;
+
+    // The concat reads the source array, so the source has to be a copy nothing
+    // else holds. Appending to the literal afterwards must not reach `a`.
+    try testing.expectEqual(Value.fromInt(2), try evalSource(mem,
+        \\ a = [1, 2]
+        \\ b = [0, *a]
+        \\ b << 9
+        \\ a.length
+    ));
+}
+
+test "a destructuring parameter takes one argument apart" {
+    const mem = testing.allocator;
+
+    // The parentheses mean multiple assignment; the parameters beside them keep
+    // their own argument slots.
+    try testing.expectEqual(Value.fromInt(123), try evalSource(mem,
+        \\ def f
+        \\   yield [1, 2], 3
+        \\ end
+        \\ f { |(a, b), c| a * 100 + b * 10 + c }
+    ));
+    // Nested, and on a method rather than a block.
+    try testing.expectEqual(Value.fromInt(123), try evalSource(mem,
+        \\ def f((a, (b, c)))
+        \\   a * 100 + b * 10 + c
+        \\ end
+        \\ f([1, [2, 3]])
+    ));
+}
+
+test "a destructuring parameter pads and coerces" {
+    const mem = testing.allocator;
+
+    // Too few elements leaves the remaining names nil...
+    try testing.expectEqual(Value.qnil, try evalSource(mem,
+        \\ def f
+        \\   yield [1]
+        \\ end
+        \\ f { |(a, b)| b }
+    ));
+    // ...and a value that is no kind of Array stands in for a one-element one.
+    try testing.expectEqual(Value.fromInt(7), try evalSource(mem,
+        \\ def f
+        \\   yield 7
+        \\ end
+        \\ f { |(a, b)| a }
+    ));
+}
+
 test "eval produces an immediate flonum for a float literal" {
     const mem = testing.allocator;
 

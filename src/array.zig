@@ -151,6 +151,38 @@ pub const RArray = struct {
         return Value.qfalse;
     }
 
+    /// The append step of an array literal with a splat in it (`[a, *b]`): every
+    /// element of `src` onto the end of `dst`.
+    ///
+    /// Lives on `RubyVM::FrozenCore` rather than as `Array#concat` so what an array
+    /// literal means cannot change under a program that redefines a method.
+    pub fn fcoreAryConcat(rt: *Runtime, _: Value, dst: Value, src: Value) Error!Value {
+        if (!dst.isLayout(.array) or !src.isLayout(.array)) return error.NotImplemented;
+        if (dst.isFrozen()) return rt.raiseFrozen(dst);
+
+        const scope = rt.newScope();
+        defer scope.release();
+        const d = scope.hold(Self, dst);
+        const s = scope.hold(Self, src);
+
+        // Grow once, then append without allocating: a per-element `push` could move
+        // `src`'s buffer out from under the walk.
+        const extra = s.ptr().len();
+        try d.ptr().ensureCapacity(rt, d.ptr().len() + extra);
+        var i: usize = 0;
+        while (i < extra) : (i += 1) {
+            d.ptr().pushPresized(rt.heap, s.ptr().buffer().get(i));
+        }
+        return d.get();
+    }
+
+    /// The same step for a single element (`[*a, b]`). Past a splat the compiler no
+    /// longer knows an element's index, so it appends rather than storing.
+    pub fn fcoreAryPush(rt: *Runtime, _: Value, dst: Value, v: Value) Error!Value {
+        if (!dst.isLayout(.array)) return error.NotImplemented;
+        return arrayPush(rt, dst, v);
+    }
+
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineAllocFunc(rt.cArray, arrayAlloc);
         try rt.defineMethod(rt.cArray, "length", arrayLength);
