@@ -225,7 +225,14 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
     );
 
     var diag = clap.Diagnostic{};
-    var res = clap.parseEx(clap.Help, &params, clap.parsers.default, iter, .{ .diagnostic = &diag, .allocator = gpa }) catch |err| {
+    // Parsing stops at the first positional, so a flag after the script name belongs
+    // to the script and not to us — `zruby run foo.rb -v` is `ruby foo.rb -v`. What
+    // is left sits in `iter`, and becomes `ARGV` below.
+    var res = clap.parseEx(clap.Help, &params, clap.parsers.default, iter, .{
+        .diagnostic = &diag,
+        .allocator = gpa,
+        .terminating_positional = 0,
+    }) catch |err| {
         try diag.reportToFile(io, .stderr(), err);
         return err;
     };
@@ -263,6 +270,13 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
 
     // In the order given, before the program can read `$LOAD_PATH` or require anything.
     for (res.args.I) |spec| try vm.pushIncludePath(spec);
+
+    // `ARGV` is everything past the program source. Under `-e` the program is the
+    // option's own text, so the positional that stopped parsing is an argument too.
+    if (eval.len != 0) {
+        if (res.positionals[0]) |first| try vm.pushArgv(first);
+    }
+    while (iter.next()) |arg| try vm.pushArgv(arg);
 
     // `-v` with a program, like `ruby -v file.rb`: print the banner first, then run
     // with `$VERBOSE` true (its boot default is false). Ordered before `eval` so the

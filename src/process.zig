@@ -209,6 +209,10 @@ pub const Process = struct {
         return self.vm.rt.pushIncludePath(spec);
     }
 
+    pub fn pushArgv(self: *Process, arg: []const u8) !void {
+        return self.vm.rt.pushArgv(arg);
+    }
+
     pub fn evalString(self: *Process, allocator: std.mem.Allocator, code: []const u8) !Value {
         return try self.vm.evalString(allocator, code);
     }

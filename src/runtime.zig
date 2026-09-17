@@ -361,6 +361,11 @@ pub const Runtime = struct {
         try self.undefAllocFunc(self.cClass);
         try self.undefAllocFunc(self.cModule);
 
+        // `ARGV`: empty here, because the command line is the caller's to know. An
+        // embedder that has one fills it in with `pushArgv`, the way `ruby -e ''`
+        // still leaves the program an empty Array to read.
+        _ = try self.defineConst("ARGV", try RArray.init(self, 0, self.cArray));
+
         try self.defineStringConst("RUBY_ENGINE", version.engine);
         try self.defineStringConst("RUBY_VERSION", version.version);
         try self.defineStringConst("RUBY_PLATFORM", version.platform);
@@ -651,6 +656,19 @@ pub const Runtime = struct {
             self.global_variables = try hash.SymbolIdHash.init(self, 4, Value.absent);
         }
         try self.global_variables.cast(hash.SymbolIdHash).put(&self.symbols, self, id, held.get());
+    }
+
+    /// Append one command-line argument to `ARGV`, as a String the program is free
+    /// to mutate — `ARGV.shift` is how most scripts read it.
+    pub fn pushArgv(self: *Runtime, arg: []const u8) !void {
+        const scope = self.newScope();
+        defer scope.release();
+        const argv = scope.holdRef(self.constGet(try self.intern("ARGV")) orelse return);
+        if (!argv.get().isArray()) return;
+        // `newString` allocates and can move `ARGV`, so the String is materialized
+        // and rooted before the array pointer for the push is taken.
+        const str = scope.holdRef(try self.newString(arg));
+        try argv.get().cast(RArray).push(self, str.get());
     }
 
     /// Apply a `-I` path spec: split it on `:`, expand each entry, and push the
