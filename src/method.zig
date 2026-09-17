@@ -376,7 +376,10 @@ pub const RBlock = struct {
         // Frame-special, public, variadic (the receiver block's own arity governs;
         // see the `.block_call` arm of the `.call` opcode). Public because a call
         // always names an explicit receiver (`f.call`), never `self`.
-        for ([_][]const u8{ "call", "()", "[]", "yield" }) |name| {
+        //
+        // `===` is one of them because `Proc#===` *is* a call: it exists so a proc
+        // can be a `when` condition, and `case/when` calls `===` on the condition.
+        for ([_][]const u8{ "call", "()", "[]", "yield", "===" }) |name| {
             const id = try rt.intern(name);
             try rt.defineEntry(rt.cProc, id, .{ .frame_special = .{ .kind = .block_call, .arity = -1 } }, .public);
         }

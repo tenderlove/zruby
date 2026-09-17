@@ -4150,6 +4150,160 @@ test "eval takes both arms of an if" {
     ));
 }
 
+test "case/when dispatches on the first matching arm" {
+    const mem = testing.allocator;
+
+    // Source order decides, and a `when` past the match is never reached.
+    try testing.expectEqual(Value.fromInt(10), try evalSource(mem,
+        \\ case 1
+        \\ when 1 then 10
+        \\ when 1 then 20
+        \\ end
+    ));
+    // Nothing matched, so the `else` body is the value...
+    try testing.expectEqual(Value.fromInt(30), try evalSource(mem,
+        \\ case 9
+        \\ when 1 then 10
+        \\ else 30
+        \\ end
+    ));
+    // ...and with no `else`, nil is.
+    try testing.expectEqual(Value.qnil, try evalSource(mem,
+        \\ case 9
+        \\ when 1 then 10
+        \\ end
+    ));
+}
+
+test "case/when calls === on the when value, not on the predicate" {
+    const mem = testing.allocator;
+
+    // `Integer === 1` is true; `1 === Integer` is false. An implementation that
+    // swapped the two would fall through to the `else` here, and would still pass
+    // every test whose condition is a plain literal.
+    try testing.expectEqual(Value.fromInt(10), try evalSource(mem,
+        \\ case 1
+        \\ when Integer then 10
+        \\ else 20
+        \\ end
+    ));
+}
+
+test "one case/when arm can be reached from several conditions" {
+    const mem = testing.allocator;
+
+    // `when 1, 2, 3` branches to one arm from three blocks, so the arm cannot be
+    // sealed until the whole chain is emitted. Sealing it early loses predecessors
+    // and the phi for `y` comes out short.
+    try testing.expectEqual(Value.fromInt(2), try evalSource(mem,
+        \\ y = case 2
+        \\     when 1, 2, 3 then 2
+        \\     else 7
+        \\     end
+        \\ y
+    ));
+    try testing.expectEqual(Value.fromInt(7), try evalSource(mem,
+        \\ case 4
+        \\ when 1, 2, 3 then 2
+        \\ else 7
+        \\ end
+    ));
+}
+
+test "a case/when condition past the matching arm is never evaluated" {
+    const mem = testing.allocator;
+
+    // Each `when` value is compiled into its own test block, so reaching it at all
+    // takes a failed test before it. Hoisting them into the entry block would give
+    // the same answers and the wrong side effects — which is what `$n` catches.
+    try testing.expectEqual(Value.fromInt(0), try evalSource(mem,
+        \\ $n = 0
+        \\ def bump
+        \\   $n = $n + 1
+        \\   9
+        \\ end
+        \\ case 1
+        \\ when 1 then 10
+        \\ when bump then 20
+        \\ end
+        \\ $n
+    ));
+    // The same program with a predicate that forces the second test through.
+    try testing.expectEqual(Value.fromInt(1), try evalSource(mem,
+        \\ $n = 0
+        \\ def bump
+        \\   $n = $n + 1
+        \\   9
+        \\ end
+        \\ case 9
+        \\ when 1 then 10
+        \\ when bump then 20
+        \\ end
+        \\ $n
+    ));
+}
+
+test "a predicate-less case tests each condition's own truthiness" {
+    const mem = testing.allocator;
+
+    // Prism hands this over as a CaseNode with a null predicate, and there is no
+    // `===` send in it at all.
+    try testing.expectEqual(Value.fromInt(20), try evalSource(mem,
+        \\ n = 5
+        \\ case
+        \\ when n > 9 then 10
+        \\ when n > 1 then 20
+        \\ else 30
+        \\ end
+    ));
+    try testing.expectEqual(Value.fromInt(30), try evalSource(mem,
+        \\ n = 0
+        \\ case
+        \\ when n > 9 then 10
+        \\ when n > 1 then 20
+        \\ else 30
+        \\ end
+    ));
+}
+
+test "a case/when arm that returns contributes no phi operand" {
+    const mem = testing.allocator;
+
+    // The arm fills its own block with a leave, so it reaches the merge by no path.
+    // Counting it anyway gives the merge more phi operands than it has predecessors.
+    try testing.expectEqual(Value.fromInt(1), try evalSource(mem,
+        \\ def f(x)
+        \\   y = case x
+        \\       when 1 then return 1
+        \\       else 2
+        \\       end
+        \\   y + 10
+        \\ end
+        \\ f(1)
+    ));
+    try testing.expectEqual(Value.fromInt(12), try evalSource(mem,
+        \\ def f(x)
+        \\   y = case x
+        \\       when 1 then return 1
+        \\       else 2
+        \\       end
+        \\   y + 10
+        \\ end
+        \\ f(9)
+    ));
+
+    // Every arm returns, so the merge is unreachable and gets dropped.
+    try testing.expectEqual(Value.fromInt(5), try evalSource(mem,
+        \\ def f(x)
+        \\   case x
+        \\   when 1 then return 5
+        \\   else return 6
+        \\   end
+        \\ end
+        \\ f(1)
+    ));
+}
+
 test "eval produces an immediate flonum for a float literal" {
     const mem = testing.allocator;
 

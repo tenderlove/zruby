@@ -170,6 +170,7 @@ pub const Compiler = struct {
             c.PM_RETRY_NODE => try cc.compileRetryNode(scope, @ptrCast(node)),
             c.PM_BREAK_NODE => try cc.compileBreakNode(scope, @ptrCast(node)),
             c.PM_CALL_NODE => try cc.compileCallNode(scope, @ptrCast(node)),
+            c.PM_CASE_NODE => try cc.compileCaseNode(scope, @ptrCast(node)),
             c.PM_CLASS_NODE => try cc.compileClassNode(scope, @ptrCast(node)),
             c.PM_CONSTANT_PATH_NODE => try cc.compileConstantPathNode(scope, @ptrCast(node)),
             c.PM_CONSTANT_PATH_WRITE_NODE => try cc.compileConstantPathWriteNode(scope, @ptrCast(node)),
@@ -343,8 +344,12 @@ pub const Compiler = struct {
         clause: *const c.pm_rescue_node_t,
     };
 
-    fn emitRescueTest(_: *Compiler, scope: *Scope, klass: *Insn, exc: *Insn, arm: *BasicBlock) !void {
-        const matched = try scope.pushCall(klass, "===", &.{exc});
+    /// One `recv === arg` test: branch to `arm` when it matches, otherwise fall into
+    /// a fresh block for the next test. Shared by `rescue`'s class list and `case`'s
+    /// `when` conditions, which are the same dispatch chain and differ only in what
+    /// the fallthrough past the last test does.
+    fn emitEqqTest(_: *Compiler, scope: *Scope, recv: *Insn, arg: *Insn, arm: *BasicBlock) !void {
+        const matched = try scope.pushCall(recv, "===", &.{arg});
 
         const next = try scope.newBlock();
         try scope.pushCond(try scope.pushTest(matched), arm, next);
@@ -408,11 +413,11 @@ pub const Compiler = struct {
                 // something outside that hierarchy passes through it.
                 const cref = try scope.readVariable("%cref", scope.currentBlock());
                 const klass = try scope.pushGetConstant(cref, "StandardError");
-                try cc.emitRescueTest(scope, klass, exc, arm);
+                try cc.emitEqqTest(scope, klass, exc, arm);
             } else {
                 for (rc.*.exceptions.nodes[0..rc.*.exceptions.size]) |exc_node| {
                     const klass = try cc.compileNode(scope, exc_node);
-                    try cc.emitRescueTest(scope, klass, exc, arm);
+                    try cc.emitEqqTest(scope, klass, exc, arm);
                 }
             }
         }
@@ -1514,6 +1519,96 @@ pub const Compiler = struct {
             }
         }
         return hash;
+    }
+
+    const CaseArm = struct {
+        block: *BasicBlock,
+        clause: *const c.pm_when_node_t,
+    };
+
+    fn compileCaseNode(cc: *Compiler, scope: *Scope, node: *const c.pm_case_node_t) !*Insn {
+        const pred = if (node.*.predicate) |p| try cc.compileNode(scope, p) else null;
+
+        const exit = try scope.newBlock();
+
+        // The chain first, then the bodies. Two passes because an arm's predecessors
+        // are not all known until every condition that can reach it has been tested —
+        // `when A, B` branches to one arm from two blocks.
+        var arms: std.ArrayList(CaseArm) = .empty;
+        defer arms.deinit(cc.allocator);
+
+        for (node.*.conditions.nodes[0..node.*.conditions.size]) |cond_node| {
+            // `case/in` parses as a CaseMatchNode, so every condition here is a `when`.
+            std.debug.assert(cond_node.*.type == c.PM_WHEN_NODE);
+            const when: *const c.pm_when_node_t = @ptrCast(cond_node);
+
+            const arm = try scope.newBlock();
+            try arms.append(cc.allocator, .{ .block = arm, .clause = when });
+
+            for (when.*.conditions.nodes[0..when.*.conditions.size]) |test_node| {
+                // `when *arr` tests each element in turn, which needs a run-time loop
+                // over the splat — CRuby hides one inside `checkmatch`. This desugar
+                // has no loop to put it in.
+                if (test_node.*.type == c.PM_SPLAT_NODE) return try cc.notImplemented(test_node);
+
+                const val = try cc.compileNode(scope, test_node);
+                if (pred) |p| {
+                    try cc.emitEqqTest(scope, val, p, arm);
+                } else {
+                    const next = try scope.newBlock();
+                    try scope.pushCond(try scope.pushTest(val), arm, next);
+                    try scope.sealBlock(next);
+                    scope.setCurrentBlock(next);
+                }
+            }
+        }
+
+        // One value per path that reaches `exit`, in the order those paths jump to it,
+        // which is the order `exit` recorded its predecessors in. The chain falls
+        // through to the `else` body, so that path jumps first and comes first here.
+        var phi_params: std.ArrayList(*Insn) = .empty;
+        errdefer phi_params.deinit(cc.allocator);
+
+        const else_val = if (node.*.else_clause) |els|
+            try cc.compileNode(scope, @ptrCast(els))
+        else
+            try scope.pushLoadNil();
+        if (!scope.currentBlock().isTerminated()) {
+            try scope.pushJump(exit);
+            try phi_params.append(cc.allocator, else_val);
+        }
+
+        for (arms.items) |arm| {
+            try scope.sealBlock(arm.block);
+            scope.setCurrentBlock(arm.block);
+
+            const val = if (arm.clause.*.statements) |stmt|
+                try cc.compileNode(scope, @ptrCast(stmt))
+            else
+                try scope.pushLoadNil();
+
+            // An arm ending in `return` has already filled its block, so it reaches
+            // `exit` by no path and contributes no phi operand.
+            if (!scope.currentBlock().isTerminated()) {
+                try scope.pushJump(exit);
+                try phi_params.append(cc.allocator, val);
+            }
+        }
+
+        try scope.sealBlock(exit);
+        scope.setCurrentBlock(exit);
+
+        // Every arm returned, so `exit` is unreachable and cleanup drops it.
+        if (phi_params.items.len == 0) {
+            phi_params.deinit(cc.allocator);
+            return try scope.pushLoadNil();
+        }
+        if (phi_params.items.len == 1) {
+            const only = phi_params.items[0];
+            phi_params.deinit(cc.allocator);
+            return only;
+        }
+        return try scope.pushPhi(phi_params);
     }
 
     fn compileIfNode(cc: *Compiler, scope: *Scope, node: *const c.pm_if_node_t) !*Insn {
