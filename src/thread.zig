@@ -92,23 +92,23 @@ pub const RThread = struct {
     /// `Thread.new`'s Primitive (`args = { thread, body }`): create the native thread
     /// state for the freshly allocated `Thread` running `body` (the block, as a `Proc`).
     /// Enqueues it runnable; it runs when the current thread next yields (`join`/`pass`).
-    pub fn spawnPrimitive(rt: *Runtime, args: []const Value) Error!Value {
-        const th = try castThread(rt, args[0]);
-        const ts = rt.scheduler.spawn(rt.mem, rt, rt.vm, args[0], args[1]) catch return error.OutOfMemory;
+    pub fn spawnPrimitive(rt: *Runtime, recv: Value, body: Value) Error!Value {
+        const th = try castThread(rt, recv);
+        const ts = rt.scheduler.spawn(rt.mem, rt, rt.vm, recv, body) catch return error.OutOfMemory;
         th.state = ts;
         return Value.qnil;
     }
 
     /// `Thread#join`'s Primitive (`args = { thread }`): block until the thread finishes,
     /// then return its value (or re-raise the exception it died of).
-    pub fn joinPrimitive(rt: *Runtime, args: []const Value) Error!Value {
-        const th = try castThread(rt, args[0]);
+    pub fn joinPrimitive(rt: *Runtime, recv: Value) Error!Value {
+        const th = try castThread(rt, recv);
         const ts = th.state orelse return rt.raiseWith(rt.eRuntimeError, "uninitialized thread");
         return rt.scheduler.join(ts);
     }
 
     /// `Thread.pass`'s Primitive: yield to another runnable thread.
-    pub fn passPrimitive(rt: *Runtime, _: []const Value) Error!Value {
+    pub fn passPrimitive(rt: *Runtime) Error!Value {
         rt.scheduler.pass();
         return Value.qnil;
     }

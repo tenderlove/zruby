@@ -19,38 +19,61 @@ pub const Builtin = struct {
     name: []const u8,
     func: PrimitiveFn,
     arity: u8,
+
+    /// The only way to build a table entry. `f` takes `*Runtime` and one `Value` per
+    /// argument, and its parameter count *is* the arity — so the number a call site is
+    /// checked against cannot drift from what the body reads, and an argument the
+    /// primitive does not declare is a compile error rather than a slice overrun.
+    ///
+    /// A `Value` parameter is a copy the collector does not update, the same as a
+    /// native method's: hold it in a scope before allocating, or read what you need
+    /// out of it first.
+    pub fn of(name: []const u8, comptime f: anytype) Builtin {
+        const Fn = @TypeOf(f);
+        const n = @typeInfo(Fn).@"fn".param_types.len - 1;
+        const W = struct {
+            fn call(rt: *Runtime, args: []const Value) Error!Value {
+                std.debug.assert(args.len == n);
+                var tuple: std.meta.ArgsTuple(Fn) = undefined;
+                tuple[0] = rt;
+                inline for (0..n) |i| tuple[i + 1] = args[i];
+                return @call(.auto, f, tuple);
+            }
+        };
+        return .{ .name = name, .func = &W.call, .arity = n };
+    }
 };
 
 pub const table = [_]Builtin{
-    .{ .name = "address_of", .func = &addressOf, .arity = 1 },
-    .{ .name = "rb_builtin_ary_at_end", .func = &RArray.builtinAryAtEnd, .arity = 2 },
-    .{ .name = "rb_builtin_ary_at", .func = &RArray.builtinAryAt, .arity = 2 },
-    .{ .name = "rb_builtin_ary_push", .func = &RArray.builtinAryPush, .arity = 2 },
-    .{ .name = "rb_builtin_io_write", .func = &io.builtinIoWrite, .arity = 2 },
-    .{ .name = "rb_builtin_io_read", .func = &io.builtinIoRead, .arity = 1 },
-    .{ .name = "rb_builtin_io_close", .func = &io.builtinIoClose, .arity = 1 },
-    .{ .name = "rb_builtin_io_closed", .func = &io.builtinIoClosed, .arity = 1 },
-    .{ .name = "rb_builtin_file_open", .func = &io.builtinFileOpen, .arity = 2 },
-    .{ .name = "rb_builtin_str_ends_with_nl", .func = &io.builtinStrEndsWithNl, .arity = 1 },
-    .{ .name = "rb_builtin_str_char_at_byte", .func = &RString.builtinStrCharAtByte, .arity = 2 },
-    .{ .name = "rb_builtin_sym_to_s", .func = &symToS, .arity = 1 },
-    .{ .name = "rb_builtin_kwsplat_merge", .func = &hash.primKwsplatMerge, .arity = 2 },
-    .{ .name = "rb_getiv", .func = &ivarGet, .arity = 2 },
-    .{ .name = "rb_method_klass", .func = &methodKlass, .arity = 1 },
-    .{ .name = "rb_method_body_owner", .func = &methodBodyOwner, .arity = 1 },
-    .{ .name = "rb_class_superclass", .func = &classSuperclass, .arity = 1 },
-    .{ .name = "rb_new_load_error", .func = &@import("exception.zig").RException.newLoadErrorPrimitive, .arity = 2 },
-    .{ .name = "rb_load_file", .func = &load.builtinLoadFile, .arity = 1 },
-    .{ .name = "rb_find_feature", .func = &load.builtinFindFeature, .arity = 1 },
-    .{ .name = "rb_expand_relative", .func = &load.builtinExpandRelative, .arity = 1 },
-    .{ .name = "rb_caller_iseq", .func = &getCallerISeq, .arity = 0 },
-    .{ .name = "rb_file_dirname", .func = &load.builtinFileDirname, .arity = 1 },
-    .{ .name = "rb_file_expand_path", .func = &load.builtinFileExpandPath, .arity = 2 },
-    .{ .name = "rb_respond_to", .func = &respondTo, .arity = 2 },
-    .{ .name = "rb_is_nil", .func = &isNil, .arity = 1 },
-    .{ .name = "rb_thread_spawn", .func = &@import("thread.zig").RThread.spawnPrimitive, .arity = 2 },
-    .{ .name = "rb_thread_join", .func = &@import("thread.zig").RThread.joinPrimitive, .arity = 1 },
-    .{ .name = "rb_thread_pass", .func = &@import("thread.zig").RThread.passPrimitive, .arity = 0 },
+    Builtin.of("address_of", addressOf),
+    Builtin.of("rb_builtin_ary_at_end", RArray.builtinAryAtEnd),
+    Builtin.of("rb_builtin_ary_at", RArray.builtinAryAt),
+    Builtin.of("rb_builtin_ary_push", RArray.builtinAryPush),
+    Builtin.of("rb_builtin_io_write", io.builtinIoWrite),
+    Builtin.of("rb_builtin_io_read", io.builtinIoRead),
+    Builtin.of("rb_builtin_io_close", io.builtinIoClose),
+    Builtin.of("rb_builtin_io_closed", io.builtinIoClosed),
+    Builtin.of("rb_builtin_file_open", io.builtinFileOpen),
+    Builtin.of("rb_builtin_str_ends_with_nl", io.builtinStrEndsWithNl),
+    Builtin.of("rb_builtin_str_char_at_byte", RString.builtinStrCharAtByte),
+    Builtin.of("rb_builtin_sym_to_s", symToS),
+    Builtin.of("rb_builtin_kwsplat_merge", hash.primKwsplatMerge),
+    Builtin.of("rb_getiv", ivarGet),
+    Builtin.of("rb_method_klass", methodKlass),
+    Builtin.of("rb_method_body_owner", methodBodyOwner),
+    Builtin.of("rb_class_superclass", classSuperclass),
+    Builtin.of("rb_new_load_error", @import("exception.zig").RException.newLoadErrorPrimitive),
+    Builtin.of("rb_load_file", load.builtinLoadFile),
+    Builtin.of("rb_find_feature", load.builtinFindFeature),
+    Builtin.of("rb_expand_relative", load.builtinExpandRelative),
+    Builtin.of("rb_caller_iseq", getCallerISeq),
+    Builtin.of("rb_file_dirname", load.builtinFileDirname),
+    Builtin.of("rb_file_expand_path", load.builtinFileExpandPath),
+    Builtin.of("rb_respond_to", respondTo),
+    Builtin.of("rb_is_nil", isNil),
+    Builtin.of("rb_thread_spawn", @import("thread.zig").RThread.spawnPrimitive),
+    Builtin.of("rb_thread_join", @import("thread.zig").RThread.joinPrimitive),
+    Builtin.of("rb_thread_pass", @import("thread.zig").RThread.passPrimitive),
 } ++ test_table;
 
 pub const test_builtins = builtin.is_test or builtin.mode == .debug;
@@ -59,14 +82,14 @@ const hash = @import("hash.zig");
 const shape = @import("shape.zig");
 
 const test_table = if (test_builtins) [_]Builtin{
-    .{ .name = "rb_test_colliding_keys", .func = &hash.primCollidingKeys, .arity = 1 },
-    .{ .name = "rb_test_home_bin", .func = &hash.primHomeBin, .arity = 2 },
-    .{ .name = "rb_test_bin_counts", .func = &hash.primBinCounts, .arity = 1 },
-    .{ .name = "rb_test_hash_shortcut", .func = &hash.primHashShortcut, .arity = 1 },
-    .{ .name = "rb_shape_word_of", .func = &shape.primShapeWordOf, .arity = 1 },
-    .{ .name = "rb_shape_node", .func = &shape.primShapeNode, .arity = 1 },
-    .{ .name = "rb_shape_tree_info", .func = &shape.primShapeTreeInfo, .arity = 0 },
-    .{ .name = "rb_reachable_objects_from", .func = &@import("object.zig").primReachableObjectsFrom, .arity = 1 },
+    Builtin.of("rb_test_colliding_keys", hash.primCollidingKeys),
+    Builtin.of("rb_test_home_bin", hash.primHomeBin),
+    Builtin.of("rb_test_bin_counts", hash.primBinCounts),
+    Builtin.of("rb_test_hash_shortcut", hash.primHashShortcut),
+    Builtin.of("rb_shape_word_of", shape.primShapeWordOf),
+    Builtin.of("rb_shape_node", shape.primShapeNode),
+    Builtin.of("rb_shape_tree_info", shape.primShapeTreeInfo),
+    Builtin.of("rb_reachable_objects_from", @import("object.zig").primReachableObjectsFrom),
 } else [_]Builtin{};
 
 pub const Inlined = enum {
@@ -93,15 +116,15 @@ pub const Inlined = enum {
     }
 };
 
-fn isNil(_: *Runtime, args: []const Value) Error!Value {
-    return Value.fromBool(Value.qnil == args[0]);
+fn isNil(_: *Runtime, v: Value) Error!Value {
+    return Value.fromBool(Value.qnil == v);
 }
 
-fn respondTo(rt: *Runtime, args: []const Value) Error!Value {
-    return try RObject.objRespondTo(rt, args[0], args[1]);
+fn respondTo(rt: *Runtime, obj: Value, name: Value) Error!Value {
+    return try RObject.objRespondTo(rt, obj, name);
 }
 
-fn getCallerISeq(rt: *Runtime, _: []const Value) Error!Value {
+fn getCallerISeq(rt: *Runtime) Error!Value {
     if (rt.vm.callerIseq()) |iseq| {
         return Value.fromHeapPtr(iseq);
     } else {
@@ -109,28 +132,28 @@ fn getCallerISeq(rt: *Runtime, _: []const Value) Error!Value {
     }
 }
 
-fn symToS(rt: *Runtime, args: []const Value) Error!Value {
-    const bytes = rt.symbols.nameOf(args[0].toSymbolId());
+fn symToS(rt: *Runtime, sym: Value) Error!Value {
+    const bytes = rt.symbols.nameOf(sym.toSymbolId());
     const enc: encoding.Index = if (coderange.searchNonAscii(bytes) == null) .us_ascii else .utf_8;
     return rt.newStringIn(bytes, enc);
 }
 
-fn ivarGet(rt: *Runtime, args: []const Value) Error!Value {
-    return rt.ivarGet(args[0], try rt.nameArgToId(args[1]));
+fn ivarGet(rt: *Runtime, obj: Value, name: Value) Error!Value {
+    return rt.ivarGet(obj, try rt.nameArgToId(name));
 }
 
-fn methodKlass(_: *Runtime, args: []const Value) Error!Value {
-    return args[0].cast(method.RMethodObj).klass;
+fn methodKlass(_: *Runtime, m: Value) Error!Value {
+    return m.cast(method.RMethodObj).klass;
 }
 
-fn methodBodyOwner(_: *Runtime, args: []const Value) Error!Value {
-    return args[0].cast(method.RMethodObj).entry.cast(method.RMethod).owner;
+fn methodBodyOwner(_: *Runtime, m: Value) Error!Value {
+    return m.cast(method.RMethodObj).entry.cast(method.RMethod).owner;
 }
 
 /// `Primitive.rb_class_superclass(cls)` — the next *real* class up, skipping the
 /// iclasses spliced in by `include`. `BasicObject`'s super is nil.
-fn classSuperclass(_: *Runtime, args: []const Value) Error!Value {
-    return args[0].superclassOf();
+fn classSuperclass(_: *Runtime, cls: Value) Error!Value {
+    return cls.superclassOf();
 }
 
 /// Resolve a `Primitive.<name>` call to its table index, or null if unknown.
@@ -144,7 +167,7 @@ pub fn indexOf(tbl: []const Builtin, name: []const u8) ?u16 {
 /// `Primitive.address_of(obj)` — `obj`'s current heap address as an Integer, for
 /// `Object#inspect`'s `#<Class:0xADDR>`. Under a moving collector this changes
 /// across collections, exactly like CRuby's inspect address.
-fn addressOf(_: *Runtime, args: []const Value) Error!Value {
-    const addr: i64 = @bitCast(args[0].raw());
+fn addressOf(_: *Runtime, obj: Value) Error!Value {
+    const addr: i64 = @bitCast(obj.raw());
     return Value.fromIntChecked(addr) orelse Value.fromInt(0);
 }

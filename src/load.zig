@@ -8,15 +8,15 @@ const Compiler = @import("frontend/compiler.zig").Compiler;
 const RArray = @import("array.zig").RArray;
 
 /// `Primitive.rb_load_file(path)`
-pub fn builtinLoadFile(rt: *Runtime, args: []const Value) Error!Value {
-    if (!args[0].isString()) {
-        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(args[0])});
+pub fn builtinLoadFile(rt: *Runtime, path_arg: Value) Error!Value {
+    if (!path_arg.isString()) {
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(path_arg)});
     }
 
     // Copied out before anything allocates: compiling moves the heap, and both the
     // path and the source outlive that.
     var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
-    const path_in = args[0].cast(RString).slice();
+    const path_in = path_arg.cast(RString).slice();
     if (path_in.len >= pathbuf.len) return rt.raiseWith(rt.eLoadError, "path too long");
     @memcpy(pathbuf[0..path_in.len], path_in);
     pathbuf[path_in.len] = 0;
@@ -42,9 +42,9 @@ pub fn builtinLoadFile(rt: *Runtime, args: []const Value) Error!Value {
 }
 
 // FIXME: I think we can implement this in Ruby eventually
-pub fn builtinExpandRelative(rt: *Runtime, args: []const Value) Error!Value {
-    if (!args[0].isString()) {
-        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(args[0])});
+pub fn builtinExpandRelative(rt: *Runtime, feature_arg: Value) Error!Value {
+    if (!feature_arg.isString()) {
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(feature_arg)});
     }
     const vm = rt.vm;
     const iseq = vm.callerIseq() orelse
@@ -64,7 +64,7 @@ pub fn builtinExpandRelative(rt: *Runtime, args: []const Value) Error!Value {
         return rt.raiseWith(rt.eLoadError, "cannot infer basepath of caller file");
     const dir = std.fs.path.dirname(std.mem.span(resolved)) orelse "/";
 
-    const feature = args[0].cast(RString).slice();
+    const feature = feature_arg.cast(RString).slice();
     var joined: [std.fs.max_path_bytes]u8 = undefined;
     if (dir.len + 1 + feature.len >= joined.len) return rt.raiseWith(rt.eLoadError, "path too long");
     @memcpy(joined[0..dir.len], dir);
@@ -74,28 +74,28 @@ pub fn builtinExpandRelative(rt: *Runtime, args: []const Value) Error!Value {
 }
 
 /// `Primitive.rb_file_dirname(path)` — `File.dirname`, a pure string operation.
-pub fn builtinFileDirname(rt: *Runtime, args: []const Value) Error!Value {
-    if (!args[0].isString()) {
-        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(args[0])});
+pub fn builtinFileDirname(rt: *Runtime, path_arg: Value) Error!Value {
+    if (!path_arg.isString()) {
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(path_arg)});
     }
     // `dir` slices into the argument, so copy it out before `newString` can move
     // the heap. A directory part over the path limit is not a real path.
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = args[0].cast(RString).slice();
+    const path = path_arg.cast(RString).slice();
     const dir = std.fs.path.dirname(path) orelse ".";
     if (dir.len >= buf.len) return rt.raiseWith(rt.eArgumentError, "path too long");
     @memcpy(buf[0..dir.len], dir);
     return try rt.newString(buf[0..dir.len]);
 }
 
-pub fn builtinFileExpandPath(rt: *Runtime, args: []const Value) Error!Value {
-    if (!args[0].isString()) {
-        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(args[0])});
+pub fn builtinFileExpandPath(rt: *Runtime, path_arg: Value, dir_arg: Value) Error!Value {
+    if (!path_arg.isString()) {
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(path_arg)});
     }
 
     // Copy the path out before any allocation below can move the heap.
     var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
-    const path_in = args[0].cast(RString).slice();
+    const path_in = path_arg.cast(RString).slice();
     if (path_in.len >= pathbuf.len) return rt.raiseWith(rt.eArgumentError, "path too long");
     @memcpy(pathbuf[0..path_in.len], path_in);
     var path: []const u8 = pathbuf[0..path_in.len];
@@ -116,8 +116,8 @@ pub fn builtinFileExpandPath(rt: *Runtime, args: []const Value) Error!Value {
     // `std.fs.path.resolve` supplies for an all-relative set).
     var dirbuf: [std.fs.max_path_bytes]u8 = undefined;
     var dir: ?[]const u8 = null;
-    if (args.len >= 2 and args[1].isString()) {
-        const d = args[1].cast(RString).slice();
+    if (dir_arg.isString()) {
+        const d = dir_arg.cast(RString).slice();
         if (d.len >= dirbuf.len) return rt.raiseWith(rt.eArgumentError, "path too long");
         @memcpy(dirbuf[0..d.len], d);
         dir = dirbuf[0..d.len];
@@ -144,14 +144,14 @@ pub fn builtinFileExpandPath(rt: *Runtime, args: []const Value) Error!Value {
 /// A feature with a directory part resolves against the cwd; a bare one is looked up
 /// in `$LOAD_PATH`. A feature naming a `.rb` file is looked for under that name; any
 /// other gets `.rb` appended. A candidate the file system cannot load is skipped.
-pub fn builtinFindFeature(rt: *Runtime, args: []const Value) Error!Value {
-    if (!args[0].isString()) {
-        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(args[0])});
+pub fn builtinFindFeature(rt: *Runtime, feature_arg: Value) Error!Value {
+    if (!feature_arg.isString()) {
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(feature_arg)});
     }
 
     // Copied out first: resolving allocates the result string, which can move this.
     var featbuf: [std.fs.max_path_bytes]u8 = undefined;
-    const feature_in = args[0].cast(RString).slice();
+    const feature_in = feature_arg.cast(RString).slice();
     if (feature_in.len >= featbuf.len) return .qnil;
     @memcpy(featbuf[0..feature_in.len], feature_in);
     const feature = featbuf[0..feature_in.len];

@@ -1252,14 +1252,14 @@ pub const SymbolIdHash = Hash(SymbolId, Value, SymbolKeyOps);
 
 pub const RSet = Hash(Value, void, ObjectKeyOps);
 
-pub fn primKwsplatMerge(rt: *Runtime, args: []const Value) Error!Value {
-    if (!args[1].isHash()) {
+pub fn primKwsplatMerge(rt: *Runtime, dst_arg: Value, src_arg: Value) Error!Value {
+    if (!src_arg.isHash()) {
         return rt.raiseWith(rt.eNotImplementedError, "`**` on a non-Hash is not supported yet");
     }
     const scope = rt.newScope();
     defer scope.release();
-    const dst = scope.hold(RHash, args[0]);
-    const src = scope.hold(RHash, args[1]);
+    const dst = scope.hold(RHash, dst_arg);
+    const src = scope.hold(RHash, src_arg);
 
     // Sized for both sides before either is walked, so no insert below can grow the
     // table and move the entries a walk is reading.
@@ -1280,10 +1280,10 @@ pub fn primKwsplatMerge(rt: *Runtime, args: []const Value) Error!Value {
     return out.get();
 }
 
-pub fn primCollidingKeys(rt: *Runtime, args: []const Value) Error!Value {
+pub fn primCollidingKeys(rt: *Runtime, hash_arg: Value) Error!Value {
     const scope = rt.newScope();
     defer scope.release();
-    const h = scope.hold(RHash, try expectHash(rt, args[0]));
+    const h = scope.hold(RHash, try expectHash(rt, hash_arg));
 
     var first_in_bin: std.AutoHashMapUnmanaged(usize, Value) = .empty;
     defer first_in_bin.deinit(rt.mem);
@@ -1307,11 +1307,11 @@ pub fn primCollidingKeys(rt: *Runtime, args: []const Value) Error!Value {
     return arr;
 }
 
-pub fn primHomeBin(rt: *Runtime, args: []const Value) Error!Value {
+pub fn primHomeBin(rt: *Runtime, hash_arg: Value, key: Value) Error!Value {
     const scope = rt.newScope();
     defer scope.release();
-    const h = scope.hold(RHash, try expectHash(rt, args[0]));
-    const k = scope.holdRef(args[1]);
+    const h = scope.hold(RHash, try expectHash(rt, hash_arg));
+    const k = scope.holdRef(key);
     const bits = try RHash.doHash(h.ptr().keyCtxOf(rt), k.get());
     return Value.fromInt(@intCast(h.ptr().table.cast(StHash).hashBin(bits)));
 }
@@ -1324,10 +1324,10 @@ fn expectHash(rt: *Runtime, v: Value) Error!Value {
 /// `[live, deleted]` — how many bins hold an entry vs a tombstone. A reused bin and a
 /// fresh one look identical to a caller, so bin reuse (rather than a lengthening probe
 /// chain) can only be checked by counting.
-pub fn primBinCounts(rt: *Runtime, args: []const Value) Error!Value {
+pub fn primBinCounts(rt: *Runtime, hash_arg: Value) Error!Value {
     const scope = rt.newScope();
     defer scope.release();
-    const h = scope.hold(RHash, try expectHash(rt, args[0]));
+    const h = scope.hold(RHash, try expectHash(rt, hash_arg));
 
     // Counted before the allocation below, off the raw table pointer.
     const t = h.ptr().table.cast(StHash);
@@ -1350,8 +1350,8 @@ pub fn primBinCounts(rt: *Runtime, args: []const Value) Error!Value {
 
 /// The bin hash `ObjectKeyOps` computes on its fast path for `key`, as the Integer that
 /// `key.hash` returns — so a test can check the shortcut has not drifted from the method.
-pub fn primHashShortcut(rt: *Runtime, args: []const Value) Error!Value {
-    const bits = try ObjectKeyOps.hash(.{ .rt = rt, .by_identity = false }, args[0]);
+pub fn primHashShortcut(rt: *Runtime, key: Value) Error!Value {
+    const bits = try ObjectKeyOps.hash(.{ .rt = rt, .by_identity = false }, key);
     return Value.fromInt(@bitCast(bits));
 }
 

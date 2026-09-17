@@ -281,9 +281,7 @@ pub const RArray = struct {
         rt.heap.writeRef(arr.get(), &arr.ptr().buf, fresh.get());
     }
 
-    pub fn builtinAryAtEnd(_: *Runtime, args: []const Value) Error!Value {
-        const recv = args[0];
-        const index = args[1];
+    pub fn builtinAryAtEnd(_: *Runtime, recv: Value, index: Value) Error!Value {
         if (recv.cast(Self).len() == index.toInt()) {
             return Value.qtrue;
         } else {
@@ -291,9 +289,7 @@ pub const RArray = struct {
         }
     }
 
-    pub fn builtinAryAt(_: *Runtime, args: []const Value) Error!Value {
-        const recv = args[0];
-        const index = args[1];
+    pub fn builtinAryAt(_: *Runtime, recv: Value, index: Value) Error!Value {
         return recv.cast(Self).get(index.toInt());
     }
 
@@ -301,11 +297,11 @@ pub const RArray = struct {
     /// so a monkeypatched `Array#<<` can't corrupt it. The compiler emits this to
     /// fold trailing args onto a splat Array (`foo(1, *a, 2)`), always on a fresh
     /// dup, so no frozen check is needed.
-    pub fn builtinAryPush(rt: *Runtime, args: []const Value) Error!Value {
+    pub fn builtinAryPush(rt: *Runtime, recv: Value, v: Value) Error!Value {
         const scope = rt.newScope();
         defer scope.release();
-        const arr = scope.hold(Self, args[0]);
-        try arr.ptr().push(rt, args[1]);
+        const arr = scope.hold(Self, recv);
+        try arr.ptr().push(rt, v);
         return arr.get();
     }
 };

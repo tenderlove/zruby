@@ -56,8 +56,8 @@ pub const RException = struct {
         return recv.cast(RException).path;
     }
 
-    pub fn newLoadErrorPrimitive(rt: *Runtime, args: []const Value) Error!Value {
-        return initWithPath(rt, rt.eLoadError, args[0], args[1]);
+    pub fn newLoadErrorPrimitive(rt: *Runtime, message: Value, path: Value) Error!Value {
+        return initWithPath(rt, rt.eLoadError, message, path);
     }
 
     pub fn initialize(rt: *Runtime) !void {

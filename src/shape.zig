@@ -459,11 +459,11 @@ fn tuple(rt: *Runtime, items: []const Value) RtError!Value {
 /// `Primitive.rb_shape_word_of(obj)` -> `[id, storage, capacity, frozen, complex,
 /// has_object_id]`. These live in the object header rather than the tree, so they are
 /// the fields only `Shape.of` can answer — `find_by_id` leaves them nil.
-pub fn primShapeWordOf(rt: *Runtime, args: []const Value) RtError!Value {
-    if (!args[0].isHeapObject()) {
-        return rt.raisef(rt.eTypeError, "{s} has no shape", .{rt.nameOfClassOf(args[0])});
+pub fn primShapeWordOf(rt: *Runtime, obj: Value) RtError!Value {
+    if (!obj.isHeapObject()) {
+        return rt.raisef(rt.eTypeError, "{s} has no shape", .{rt.nameOfClassOf(obj)});
     }
-    const w = args[0].header().shape();
+    const w = obj.header().shape();
     // `@tagName` so the symbol cannot drift away from `FieldLayout`.
     const storage = Value.fromSymbolId(try rt.intern(@tagName(w.layout)));
     return tuple(rt, &.{
@@ -478,8 +478,8 @@ pub fn primShapeWordOf(rt: *Runtime, args: []const Value) RtError!Value {
 
 /// `Primitive.rb_shape_node(id)` -> `[edge_name, parent_id, field_count]`, the tree
 /// node `id` names. The root has no edge and no parent, so both read as nil there.
-pub fn primShapeNode(rt: *Runtime, args: []const Value) RtError!Value {
-    const raw = args[0].toInt();
+pub fn primShapeNode(rt: *Runtime, id: Value) RtError!Value {
+    const raw = id.toInt();
     if (raw < 0 or raw >= rt.shapes.count()) {
         return rt.raisef(rt.eIndexError, "no shape with id {d}", .{raw});
     }
@@ -494,7 +494,6 @@ pub fn primShapeNode(rt: *Runtime, args: []const Value) RtError!Value {
 
 /// `Primitive.rb_shape_tree_info` -> `[used, limit]`. `Shape.shapes_available` is the
 /// difference; a test that wants to reach the limit needs to know both.
-pub fn primShapeTreeInfo(rt: *Runtime, args: []const Value) RtError!Value {
-    _ = args;
+pub fn primShapeTreeInfo(rt: *Runtime) RtError!Value {
     return tuple(rt, &.{ Value.fromInt(rt.shapes.count()), Value.fromInt(rt.shapes.limit) });
 }

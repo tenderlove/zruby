@@ -63,20 +63,20 @@ pub fn open(path_z: [*:0]const u8, oflag: std.c.O, mode: c_uint) i32 {
     return std.c.open(path_z, oflag, mode);
 }
 
-pub fn builtinIoWrite(rt: *Runtime, args: []const Value) Error!Value {
-    const rio = try castIO(rt, args[0]);
-    if (!args[1].isString()) {
-        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(args[1])});
+pub fn builtinIoWrite(rt: *Runtime, recv: Value, str: Value) Error!Value {
+    const rio = try castIO(rt, recv);
+    if (!str.isString()) {
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(str)});
     }
     if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
 
-    const bytes = args[1].cast(RString).slice();
+    const bytes = str.cast(RString).slice();
     write(rio.fd, bytes) catch return rt.raiseWith(rt.eIOError, "IO write failed");
     return Value.fromInt(@intCast(bytes.len));
 }
 
-pub fn builtinIoRead(rt: *Runtime, args: []const Value) Error!Value {
-    const rio = try castIO(rt, args[0]);
+pub fn builtinIoRead(rt: *Runtime, recv: Value) Error!Value {
+    const rio = try castIO(rt, recv);
     if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
 
     var cap: usize = 4096;
@@ -95,22 +95,22 @@ pub fn builtinIoRead(rt: *Runtime, args: []const Value) Error!Value {
     return try rt.newString(buf[0..len]);
 }
 
-pub fn builtinIoClose(rt: *Runtime, args: []const Value) Error!Value {
-    (try castIO(rt, args[0])).closeFd();
+pub fn builtinIoClose(rt: *Runtime, recv: Value) Error!Value {
+    (try castIO(rt, recv)).closeFd();
     return Value.qnil;
 }
 
-pub fn builtinIoClosed(rt: *Runtime, args: []const Value) Error!Value {
-    return Value.fromBool((try castIO(rt, args[0])).fd < 0);
+pub fn builtinIoClosed(rt: *Runtime, recv: Value) Error!Value {
+    return Value.fromBool((try castIO(rt, recv)).fd < 0);
 }
 
-pub fn builtinFileOpen(rt: *Runtime, args: []const Value) Error!Value {
-    if (!args[0].isString()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(args[0])});
-    if (!args[1].isString()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(args[1])});
-    const mode = args[1].cast(RString).slice();
+pub fn builtinFileOpen(rt: *Runtime, path_arg: Value, mode_arg: Value) Error!Value {
+    if (!path_arg.isString()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(path_arg)});
+    if (!mode_arg.isString()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(mode_arg)});
+    const mode = mode_arg.cast(RString).slice();
     const oflag = parseMode(mode) orelse return rt.raisef(rt.eArgumentError, "invalid access mode {s}", .{mode});
 
-    const path = args[0].cast(RString).slice();
+    const path = path_arg.cast(RString).slice();
     var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
     if (path.len >= pathbuf.len) return rt.raiseWith(rt.eArgumentError, "path too long");
     @memcpy(pathbuf[0..path.len], path);
@@ -152,7 +152,7 @@ fn parseMode(mode: []const u8) ?std.c.O {
     return null;
 }
 
-pub fn builtinStrEndsWithNl(_: *Runtime, args: []const Value) Error!Value {
-    const s = args[0].cast(RString).slice();
+pub fn builtinStrEndsWithNl(_: *Runtime, str: Value) Error!Value {
+    const s = str.cast(RString).slice();
     return Value.fromBool(s.len > 0 and s[s.len - 1] == '\n');
 }

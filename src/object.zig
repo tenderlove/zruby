@@ -620,12 +620,12 @@ pub fn forEachReference(
 /// `Primitive.rb_reachable_objects_from(obj)` -> what the tracer visits from `obj`,
 /// class first, duplicates dropped; `nil` for an immediate. Two passes because
 /// allocating mid-walk would move `obj` and stale the slots the visitor is handed.
-pub fn primReachableObjectsFrom(rt: *Runtime, args: []const Value) Error!Value {
-    if (!args[0].isHeapObject()) return Value.qnil;
+pub fn primReachableObjectsFrom(rt: *Runtime, from: Value) Error!Value {
+    if (!from.isHeapObject()) return Value.qnil;
 
     const scope = rt.newScope();
     defer scope.release();
-    const obj = scope.holdRef(args[0]);
+    const obj = scope.holdRef(from);
 
     var count: usize = 0;
     forEachReference(obj.get(), &count, struct {

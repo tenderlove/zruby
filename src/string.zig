@@ -237,9 +237,8 @@ pub const RString = struct {
     /// `Primitive.rb_builtin_str_char_at_byte(str, off)` — the character
     /// starting at byte `off`, or nil once `off` reaches the end. `each_char`
     /// walks with this so it costs one pass rather than one per character.
-    pub fn builtinStrCharAtByte(rt: *Runtime, args: []const Value) Error!Value {
-        const recv = args[0];
-        const off: usize = @intCast(args[1].toInt());
+    pub fn builtinStrCharAtByte(rt: *Runtime, recv: Value, offset: Value) Error!Value {
+        const off: usize = @intCast(offset.toInt());
         const bytes = recv.cast(RString).slice();
         if (off >= bytes.len) return Value.qnil;
         const w = encoding.chars.Walker.init(recv.encodingIndex(), recv.coderange());
