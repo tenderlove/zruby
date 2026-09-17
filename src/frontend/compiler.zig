@@ -936,9 +936,11 @@ pub const Compiler = struct {
 
     /// Coerce a splat source to a *fresh, mutable* Array — CRuby's `splatarray true`,
     /// for `[*foo]` (and multiple assignment). The difference from `coerceToArray`
-    /// is the Array arm: `Array#to_a` returns self, so an existing Array (frozen or
-    /// not) must be duped, otherwise the new literal would alias — and mutate — its
-    /// source. A non-Array goes through `coerce_to_a`, which fabricates a new Array.
+    /// is that *both* arms have to produce an Array nothing else holds. `Array#to_a`
+    /// returns self, so an existing Array (frozen or not) must be duped; and a `to_a`
+    /// on any other object may hand back an Array it keeps — `coerce_to_a` fabricates
+    /// one only for an object with no `to_a` at all. Either way the new literal would
+    /// otherwise alias, and mutate, its source.
     fn splatToNewArray(cc: *Compiler, scope: *Scope, value: *Insn) !*Insn {
         const already = try scope.newBlock();
         const coerce = try scope.newBlock();
@@ -954,7 +956,7 @@ pub const Compiler = struct {
 
         scope.setCurrentBlock(coerce);
         const fcore = try scope.pushLoadFrozenCore();
-        const coerced = try scope.pushCall(fcore, "coerce_to_a", &.{value});
+        const coerced = try scope.pushDup(try scope.pushCall(fcore, "coerce_to_a", &.{value}), .array);
         try scope.pushJump(merge);
 
         try scope.sealBlock(merge);

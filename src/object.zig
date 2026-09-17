@@ -261,36 +261,23 @@ pub const RObject = struct {
         return recv;
     }
 
-    /// `respond_to?(name)`
+    /// `respond_to?(name)`, and `Primitive.rb_respond_to(obj, name)`.
     pub fn objRespondTo(rt: *Runtime, recv: Value, name: Value) Error!Value {
-        const id = if (name.isSymbol())
-            name.toSymbolId()
-        else if (name.isString())
-            try rt.intern(name.cast(RString).slice())
-        else
-            return rt.raisef(rt.eTypeError, "{s} is not a symbol nor a string", .{rt.nameOfClassOf(name)});
+        const id = try rt.nameArgToId(name);
         return if (rt.findMethod(recv, id) != null) Value.qtrue else Value.qfalse;
     }
 
+    /// `instance_variable_set(name, value)`
     pub fn objInstanceVariableSet(rt: *Runtime, recv: Value, name: Value, value: Value) Error!Value {
-        const id = if (name.isSymbol())
-            name.toSymbolId()
-        else if (name.isString())
-            try rt.intern(name.cast(RString).slice())
-        else
-            return rt.raisef(rt.eTypeError, "{s} is not a symbol nor a string", .{rt.nameOfClassOf(name)});
+        const id = try rt.nameArgToId(name);
 
         try rt.ivarSet(recv, id, value);
         return value;
     }
 
+    /// `instance_variable_get(name)`, and `Primitive.rb_getiv(obj, name)`.
     pub fn objInstanceVariableGet(rt: *Runtime, recv: Value, name: Value) Error!Value {
-        const id = if (name.isSymbol())
-            name.toSymbolId()
-        else if (name.isString())
-            try rt.intern(name.cast(RString).slice())
-        else
-            return rt.raisef(rt.eTypeError, "{s} is not a symbol nor a string", .{rt.nameOfClassOf(name)});
+        const id = try rt.nameArgToId(name);
 
         return rt.ivarGet(recv, id);
     }

@@ -48,7 +48,7 @@ pub const table = [_]Builtin{
     Builtin.of("address_of", addressOf),
     Builtin.of("rb_builtin_ary_at_end", RArray.builtinAryAtEnd),
     Builtin.of("rb_builtin_ary_at", RArray.builtinAryAt),
-    Builtin.of("rb_builtin_ary_push", RArray.builtinAryPush),
+    Builtin.of("rb_builtin_ary_push", RArray.arrayPush),
     Builtin.of("rb_builtin_io_write", io.builtinIoWrite),
     Builtin.of("rb_builtin_io_read", io.builtinIoRead),
     Builtin.of("rb_builtin_io_close", io.builtinIoClose),
@@ -58,7 +58,7 @@ pub const table = [_]Builtin{
     Builtin.of("rb_builtin_str_char_at_byte", RString.builtinStrCharAtByte),
     Builtin.of("rb_builtin_sym_to_s", symToS),
     Builtin.of("rb_builtin_kwsplat_merge", hash.primKwsplatMerge),
-    Builtin.of("rb_getiv", ivarGet),
+    Builtin.of("rb_getiv", RObject.objInstanceVariableGet),
     Builtin.of("rb_method_klass", methodKlass),
     Builtin.of("rb_method_body_owner", methodBodyOwner),
     Builtin.of("rb_class_superclass", classSuperclass),
@@ -69,7 +69,7 @@ pub const table = [_]Builtin{
     Builtin.of("rb_caller_iseq", getCallerISeq),
     Builtin.of("rb_file_dirname", load.builtinFileDirname),
     Builtin.of("rb_file_expand_path", load.builtinFileExpandPath),
-    Builtin.of("rb_respond_to", respondTo),
+    Builtin.of("rb_respond_to", RObject.objRespondTo),
     Builtin.of("rb_thread_spawn", @import("thread.zig").RThread.spawnPrimitive),
     Builtin.of("rb_thread_join", @import("thread.zig").RThread.joinPrimitive),
     Builtin.of("rb_thread_pass", @import("thread.zig").RThread.passPrimitive),
@@ -118,10 +118,6 @@ pub const Inlined = enum {
     }
 };
 
-fn respondTo(rt: *Runtime, obj: Value, name: Value) Error!Value {
-    return try RObject.objRespondTo(rt, obj, name);
-}
-
 fn getCallerISeq(rt: *Runtime) Error!Value {
     if (rt.vm.callerIseq()) |iseq| {
         return Value.fromHeapPtr(iseq);
@@ -134,10 +130,6 @@ fn symToS(rt: *Runtime, sym: Value) Error!Value {
     const bytes = rt.symbols.nameOf(sym.toSymbolId());
     const enc: encoding.Index = if (coderange.searchNonAscii(bytes) == null) .us_ascii else .utf_8;
     return rt.newStringIn(bytes, enc);
-}
-
-fn ivarGet(rt: *Runtime, obj: Value, name: Value) Error!Value {
-    return rt.ivarGet(obj, try rt.nameArgToId(name));
 }
 
 fn methodKlass(_: *Runtime, m: Value) Error!Value {

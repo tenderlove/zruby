@@ -73,8 +73,11 @@ pub const RArray = struct {
         return v.toInt();
     }
 
-    /// `Array#<<`
-    fn arrayPush(rt: *Runtime, recv: Value, v: Value) Error!Value {
+    /// `Array#<<`, and `Primitive.rb_builtin_ary_push(ary, v)` — the compiler emits
+    /// the primitive to fold trailing args onto a splat Array (`foo(1, *a, 2)`). Both
+    /// reach this same body, but only the method reaches it through dispatch, so a
+    /// monkeypatched `<<` cannot change what a splat call appends with.
+    pub fn arrayPush(rt: *Runtime, recv: Value, v: Value) Error!Value {
         if (recv.isFrozen()) return rt.raiseFrozen(recv);
         const scope = rt.newScope();
         defer scope.release();
@@ -291,18 +294,6 @@ pub const RArray = struct {
 
     pub fn builtinAryAt(_: *Runtime, recv: Value, index: Value) Error!Value {
         return recv.cast(Self).get(index.toInt());
-    }
-
-    /// `Primitive.rb_builtin_ary_push(ary, v)` — append without method dispatch,
-    /// so a monkeypatched `Array#<<` can't corrupt it. The compiler emits this to
-    /// fold trailing args onto a splat Array (`foo(1, *a, 2)`), always on a fresh
-    /// dup, so no frozen check is needed.
-    pub fn builtinAryPush(rt: *Runtime, recv: Value, v: Value) Error!Value {
-        const scope = rt.newScope();
-        defer scope.release();
-        const arr = scope.hold(Self, recv);
-        try arr.ptr().push(rt, v);
-        return arr.get();
     }
 };
 

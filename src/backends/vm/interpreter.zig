@@ -6752,6 +6752,57 @@ test "array with splat" {
     try testing.expectEqual(Value.fromInt(6), result);
 }
 
+test "a splat of a non-Array does not alias the Array its to_a returned" {
+    const mem = testing.allocator;
+
+    // The test above covers the Array arm, which dups. This is the other arm:
+    // `coerce_to_a` hands `to_a`'s result straight back, and an object is free to
+    // return an Array it keeps, so the dup has to happen here too. Without it the
+    // literal *is* the source — CRuby's `splatarray true` copies for the same reason.
+    try expectStringEval(mem,
+        \\SRC = [1, 2]
+        \\o = Object.new
+        \\def o.to_a; SRC; end
+        \\lit = [*o]
+        \\lit << 9
+        \\"#{lit.inspect} #{SRC.inspect} #{lit.equal?(SRC)}"
+    , "[1, 2, 9] [1, 2] false");
+
+    // Same source, reached instead through the args that trail a splat, which the
+    // compiler folds on with `Primitive.rb_builtin_ary_push`.
+    try expectStringEval(mem,
+        \\SRC = [1, 2]
+        \\o = Object.new
+        \\def o.to_a; SRC; end
+        \\def foo(*a); a; end
+        \\"#{foo(0, *o, 9).inspect} #{SRC.inspect}"
+    , "[0, 1, 2, 9] [1, 2]");
+
+    // And a frozen source, which that fold used to mutate in place without raising.
+    try expectStringEval(mem,
+        \\SRC = [1, 2].freeze
+        \\o = Object.new
+        \\def o.to_a; SRC; end
+        \\def foo(*a); a; end
+        \\"#{foo(0, *o, 9).inspect} #{SRC.inspect}"
+    , "[0, 1, 2, 9] [1, 2]");
+}
+
+test "a monkeypatched Array#<< cannot reach the splat fold" {
+    const mem = testing.allocator;
+
+    // `Array#<<` and `Primitive.rb_builtin_ary_push` are one function, but only the
+    // method arrives through dispatch: the primitive is resolved at compile time, so
+    // redefining `<<` cannot change what a splat call appends with.
+    try expectStringEval(mem,
+        \\class Array
+        \\  def <<(x); raise "nope"; end
+        \\end
+        \\def foo(*a); a; end
+        \\foo(0, *[1, 2], 9).inspect
+    , "[0, 1, 2, 9]");
+}
+
 test "index operator write node" {
     const mem = testing.allocator;
 
