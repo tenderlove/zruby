@@ -503,14 +503,14 @@ pub const Function = struct {
         }
     }
 
-    fn foldTypeTests(mem: std.mem.Allocator, rpo: []const *BasicBlock) !usize {
+    fn foldTypeTests(mem: std.mem.Allocator, rpo: []const *BasicBlock, trusted: bool) !usize {
         const insn_count = try numberInsns(rpo);
         const types = try type_lattice.analyze(mem, rpo, insn_count);
         defer mem.free(types);
-        return type_lattice.fold(rpo, types);
+        return type_lattice.fold(rpo, types, trusted);
     }
 
-    fn simplify(mem: std.mem.Allocator, head: *BasicBlock, memory_table: *const memory_ssa.Table) ![]const *BasicBlock {
+    fn simplify(mem: std.mem.Allocator, head: *BasicBlock, memory_table: *const memory_ssa.Table, trusted: bool) ![]const *BasicBlock {
         while (true) {
             const rpo = try reversePostOrder(mem, head);
 
@@ -526,7 +526,7 @@ pub const Function = struct {
 
             const mem_stores_removed = try memory_ssa.DSE.run(mem, rpo);
 
-            const folded = try foldTypeTests(mem, rpo);
+            const folded = try foldTypeTests(mem, rpo, trusted);
 
             const changed = try cleanPass(mem, rpo);
             if (!changed and forwarded == 0 and stores_removed == 0 and folded == 0 and mem_stores_removed == 0) {
@@ -548,10 +548,11 @@ pub const Function = struct {
         env_size: u16,
         arity: Arity,
         memory_table: std.AutoHashMapUnmanaged(*Insn, *memory_ssa.MemoryAccess),
+        trusted: bool,
     ) !*Function {
         const cfg = try mem.create(Function);
 
-        const rpo = try simplify(mem, head, &memory_table);
+        const rpo = try simplify(mem, head, &memory_table, trusted);
 
         cfg.* = Function{
             .mem = mem,
@@ -2075,7 +2076,7 @@ fn expectFullySimplified(cfg: *Function) !void {
     //
     // Nothing the type lattice can still decide: a surviving `tst`, `islayout`, or
     // `cond` on a determined operand means the fold missed a round.
-    try std.testing.expectEqual(0, try Function.foldTypeTests(cfg.mem, cfg.blocks));
+    try std.testing.expectEqual(0, try Function.foldTypeTests(cfg.mem, cfg.blocks, false));
     try std.testing.expect(!try Function.cleanPass(cfg.mem, cfg.blocks));
 }
 

@@ -6313,7 +6313,6 @@ test "the `**` shapes the calling convention cannot place yet are rejected" {
     }) |src| {
         _ = try vm.expectRaises(mem, vm.eNotImplementedError(), src);
     }
-
 }
 
 test "a bare super forwards an optional keyword's current value" {

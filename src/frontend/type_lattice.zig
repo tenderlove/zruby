@@ -193,7 +193,7 @@ pub fn analyze(mem: std.mem.Allocator, rpo: []const *BasicBlock, insn_count: u64
     return types;
 }
 
-pub fn fold(rpo: []const *BasicBlock, types: []const TypeSet) usize {
+pub fn fold(rpo: []const *BasicBlock, types: []const TypeSet, trusted: bool) usize {
     var folded: usize = 0;
 
     for (rpo) |block| {
@@ -223,6 +223,26 @@ pub fn fold(rpo: []const *BasicBlock, types: []const TypeSet) usize {
                         insn.data = .{ .loadfalse = .{} };
                     } else continue;
                     folded += 1;
+                },
+                .call => |call| {
+                    // Only do call folding on trusted code (code that ignores monkey patches)
+                    if (!trusted or call.block != null) continue;
+
+                    if (call.params.len == 0 and
+                        std.mem.eql(u8, call.name, "length") and
+                        types[call.recv.resolve().id].isOnly(.array))
+                    {
+                        insn.data = .{ .alen = .{ .ary = call.recv } };
+                        folded += 1;
+                    }
+                    else if (call.params.len == 1 and
+                        std.mem.eql(u8, call.name, "==") and
+                        types[call.recv.resolve().id].isOnly(.fixnum) and
+                        types[call.params[0].resolve().id].isOnly(.fixnum))
+                    {
+                        insn.data = .{ .eql = .{ .lhs = call.recv, .rhs = call.params[0] } };
+                        folded += 1;
+                    }
                 },
                 .cond => |c| {
                     // Identical targets are `cleanPass`'s job; this only handles a

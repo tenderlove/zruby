@@ -11,8 +11,15 @@ const vm_interp = @import("../backends/vm/interpreter.zig");
 const lir = @import("../backends/vm/lir.zig");
 const Runtime = @import("../runtime.zig").Runtime;
 const Function = function.Function;
+const Layout = @import("../object.zig").Layout;
 
 const c = @import("prism_c");
+
+const rb_class_layout = std.StaticStringMap(Layout).initComptime(.{
+    .{ "Array", .array },
+    .{ "String", .string },
+    .{ "Hash", .hash },
+});
 
 /// Synthetic local holding the `...` block (positional args ride `forward_slots`).
 /// `%`-prefixed so it can't collide with a Ruby identifier, like `%cref`/`%ep`.
@@ -1197,6 +1204,23 @@ pub const Compiler = struct {
             },
         };
 
+        const self_layout: ?Layout = if (cc.builtin_table) |_|
+            switch (c.PM_NODE_TYPE(ast_node)) {
+                c.PM_PROGRAM_NODE => .object,
+                c.PM_DEF_NODE => blk: {
+                    const self_type = prism.annotatedSelfType(cc.parser, ast_node) orelse break :blk null;
+                    break :blk rb_class_layout.get(self_type);
+                },
+                c.PM_CLASS_NODE => .class,
+                c.PM_MODULE_NODE => .module,
+                c.PM_BLOCK_NODE => null,
+                c.PM_LAMBDA_NODE => null,
+                c.PM_SINGLETON_CLASS_NODE => .class,
+                else => null,
+            }
+        else
+            null;
+
         // Copy the local names
         var names: []const []const u8 = &.{};
         if (node.*.locals.size > 0) {
@@ -1211,6 +1235,7 @@ pub const Compiler = struct {
         errdefer scope.deinit();
         scope.is_lambda = c.PM_NODE_TYPE(ast_node) == c.PM_LAMBDA_NODE;
         scope.is_block = c.PM_NODE_TYPE(ast_node) == c.PM_BLOCK_NODE or scope.is_lambda;
+        scope.trusted = cc.builtin_table != null;
         try scope.sealBlock(scope.currentBlock());
         cc.scope_ids += 1;
 
@@ -1218,7 +1243,12 @@ pub const Compiler = struct {
         scope.current_origin = try cc.originOf(ast_node);
 
         // Every scope gets a "self" as a parameter
-        try scope.writeVariable("self", scope.currentBlock(), try scope.pushGetParam(0));
+        if (self_layout) |l| {
+            const grd = try scope.pushGuardLayout(try scope.pushGetParam(0), l);
+            try scope.writeVariable("self", scope.currentBlock(), grd);
+        } else {
+            try scope.writeVariable("self", scope.currentBlock(), try scope.pushGetParam(0));
+        }
 
         const param_base: usize = 1;
 

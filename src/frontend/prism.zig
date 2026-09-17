@@ -175,3 +175,109 @@ test "a source with no magic comment is UTF-8" {
     defer parser.nodeDestroy(root);
     try std.testing.expectEqual(encoding.Index.utf_8, parser.encodingIndex());
 }
+
+/// The source text of a location (into the parser's buffer).
+fn locText(loc: c.pm_location_t) []const u8 {
+    const s: [*]const u8 = @ptrCast(loc.start);
+    return s[0..(@intFromPtr(loc.end) - @intFromPtr(s))];
+}
+
+/// The first `def NAME` reachable from `node`, descending program/class/module
+/// bodies. Enough to find a method in a builtin; not a general visitor.
+fn findDefNamed(node: ?*const c.pm_node_t, name: []const u8) ?*const c.pm_def_node_t {
+    const n = node orelse return null;
+    switch (n.type) {
+        c.PM_DEF_NODE => {
+            const d: *const c.pm_def_node_t = @ptrCast(@alignCast(n));
+            return if (std.mem.eql(u8, locText(d.name_loc), name)) d else null;
+        },
+        c.PM_PROGRAM_NODE => {
+            const p: *const c.pm_program_node_t = @ptrCast(@alignCast(n));
+            return findDefNamed(@ptrCast(p.statements), name);
+        },
+        c.PM_CLASS_NODE => {
+            const cl: *const c.pm_class_node_t = @ptrCast(@alignCast(n));
+            return findDefNamed(@ptrCast(cl.body), name);
+        },
+        c.PM_MODULE_NODE => {
+            const m: *const c.pm_module_node_t = @ptrCast(@alignCast(n));
+            return findDefNamed(@ptrCast(m.body), name);
+        },
+        c.PM_STATEMENTS_NODE => {
+            const s: *const c.pm_statements_node_t = @ptrCast(@alignCast(n));
+            var i: usize = 0;
+            while (i < s.body.size) : (i += 1) {
+                if (findDefNamed(@ptrCast(s.body.nodes[i]), name)) |d| return d;
+            }
+            return null;
+        },
+        else => return null,
+    }
+}
+
+/// A comment prism collected while parsing. `text` (and the bounds) point into
+/// the same source buffer as every node's `location`, so a comment can be joined
+/// to a node by comparing offsets — see `precedingComment`.
+pub const Comment = struct {
+    text: []const u8, // includes the leading `#` (or the whole `=begin`..`=end`)
+    start: [*]const u8,
+    end: [*]const u8,
+    kind: c.pm_comment_type_t, // PM_COMMENT_INLINE | PM_COMMENT_EMBDOC
+};
+
+pub fn precedingComment(parser: *const c.pm_parser_t, node: *const c.pm_node_t) ?Comment {
+    const node_start = @intFromPtr(node.location.start);
+
+    // Nearest comment ending at or before the node.
+    var best: ?Comment = null;
+    var it: ?*c.pm_list_node_t = parser.comment_list.head;
+    while (it) |ln| : (it = ln.next) {
+        const cm: *c.pm_comment_t = @ptrCast(ln); // the list node is the first field
+        const end = @intFromPtr(cm.location.end);
+        if (end <= node_start and (best == null or end > @intFromPtr(best.?.end))) {
+            const s: [*]const u8 = @ptrCast(cm.location.start);
+            const e: [*]const u8 = @ptrCast(cm.location.end);
+            best = .{ .text = s[0..(end - @intFromPtr(s))], .start = s, .end = e, .kind = cm.type };
+        }
+    }
+
+    // Only count it as leading if nothing but whitespace separates it from the node.
+    const b = best orelse return null;
+    const gap = b.end[0..(node_start - @intFromPtr(b.end))];
+    for (gap) |ch| switch (ch) {
+        ' ', '\t', '\r', '\n' => {},
+        else => return null,
+    };
+    return b;
+}
+
+/// Pull the type out of an rbs-inline self annotation: `# @rbs self: <Type>`.
+pub fn rbsSelfType(comment_text: []const u8) ?[]const u8 {
+    if (comment_text.len == 0 or comment_text[0] != '#') return null;
+    const body = std.mem.trim(u8, comment_text[1..], " \t");
+    const marker = "@rbs self:";
+    if (!std.mem.startsWith(u8, body, marker)) return null;
+    return std.mem.trim(u8, body[marker.len..], " \t");
+}
+
+/// The one-call convenience the compiler wants: the `# @rbs self: <Type>` type
+/// declared on `node`'s leading comment, or null. `node` is typically a def.
+pub fn annotatedSelfType(parser: *const c.pm_parser_t, node: *const c.pm_node_t) ?[]const u8 {
+    const cm = precedingComment(parser, node) orelse return null;
+    return rbsSelfType(cm.text);
+}
+
+test "extract the rbs-inline self type on Array#each" {
+    const src = @embedFile("../builtin/array.rb");
+
+    const parser = try Prism.newParserCtx(std.testing.allocator);
+    defer parser.deinit();
+    parser.init(src, src.len, null);
+    const root = parser.parse();
+    defer parser.nodeDestroy(root);
+
+    const each = findDefNamed(root, "each") orelse return error.DefNotFound;
+
+    const self_type = annotatedSelfType(parser.parser, &each.base) orelse return error.NoRbsSelf;
+    try std.testing.expectEqualStrings("Array", self_type);
+}

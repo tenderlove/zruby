@@ -1,7 +1,8 @@
 class Array
+  # @rbs self: Array
   def each
     i = 0
-    until Primitive.rb_builtin_eql(Primitive.rb_builtin_alen(self), i)
+    until length == i
       yield Primitive.rb_builtin_ary_at(self, i)
       i = Primitive.rb_builtin_fixnum_inc(i)
     end

@@ -361,7 +361,6 @@ pub const RArray = struct {
 
         rt.heap.writeRef(arr.get(), &arr.ptr().buf, fresh.get());
     }
-
 };
 
 pub const ArrayBuffer = struct {

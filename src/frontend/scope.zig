@@ -64,6 +64,7 @@ pub const Scope = struct {
     optional_names: []const []const u8 = &.{},
     kw_names: []const []const u8 = &.{},
     is_block: bool = false,
+    trusted: bool = false,
     is_lambda: bool = false,
     /// This scope is `def foo(...)`: its `...` args stay unreified (bound to the
     /// `%fwd_arg_*`/`%fwd_ci`/`%fwd_block` synthetic locals) so a forwarding call
@@ -443,6 +444,7 @@ pub const Scope = struct {
             self.envSize(),
             self.arity,
             mem_table_out,
+            self.trusted,
         );
 
         cfg_ptr.origins = self.origins;
