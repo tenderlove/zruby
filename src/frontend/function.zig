@@ -1838,6 +1838,48 @@ test "Primitive.rb_builtin_eql lowers to an eql with no dispatch left" {
     } }).clobbersRegisters());
 }
 
+// The point of `coerce_to`: it narrows its result in the lattice (like a
+// `guardtype`) but raises `TypeError` rather than crashing on a miss, so the
+// dispatches after it can fold even though the argument arrived untyped.
+test "coerce_to narrows its result so the comparison folds" {
+    const allocator = std.testing.allocator;
+
+    const cfg = try compileBuiltinScope(allocator, "<rbs:test>",
+        \\ # @rbs self: Integer
+        \\ def le other
+        \\   other = Primitive.coerce_to(other, :int)
+        \\   self < other
+        \\ end
+    );
+    defer cfg.deinit();
+
+    const body = cfg.children[0];
+
+    var coerces: usize = 0;
+    var lts: usize = 0;
+    var calls: usize = 0;
+    for (body.blockList()) |b| {
+        var iter = b.instructionIter(.{});
+        while (iter.next()) |insn| {
+            switch (insn.data) {
+                .coerce_to => |x| {
+                    coerces += 1;
+                    try std.testing.expect(x.types.isOnly(.fixnum));
+                },
+                .lt => lts += 1,
+                .call => calls += 1,
+                else => {},
+            }
+        }
+    }
+
+    try std.testing.expectEqual(1, coerces);
+    // `self < other` folded to `.lt`: without the coerce, `other` is ⊤ and it
+    // would stay a dispatch, which is what the surviving-call count guards.
+    try std.testing.expectEqual(1, lts);
+    try std.testing.expectEqual(0, calls);
+}
+
 test "break with value flows into the loop exit via a phi" {
     const allocator = std.testing.allocator;
 

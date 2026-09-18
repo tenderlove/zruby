@@ -192,6 +192,7 @@ fn transfer(insn: *Insn, types: []const TypeSet, trusted: bool, returns: ReturnT
         },
 
         .guardtype => |x| return types[x.in.resolve().id].intersect(x.types),
+        .coerce_to => |x| return types[x.in.resolve().id].intersect(x.types),
 
         // `loadblock` reads the frame's block slot, which is nil when the caller
         // passed no block. `param_layout` is not a Ruby value at all — it is a

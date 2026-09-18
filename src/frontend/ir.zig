@@ -100,6 +100,7 @@ pub const InstructionName = enum {
     tst,
     islayout,
     guardtype,
+    coerce_to,
     gte,
     gt,
     lte,
@@ -486,6 +487,11 @@ pub const Instruction = union(InstructionName) {
         types: TypeSet,
     },
 
+    coerce_to: struct {
+        in: *Insn,
+        types: TypeSet,
+    },
+
     gte: struct {
         lhs: *Insn,
         rhs: *Insn,
@@ -685,6 +691,10 @@ pub const Instruction = union(InstructionName) {
 
             // Raises `LocalJumpError`, which is what keeps it critical.
             .checkblock => Effect.writeOnly(.Raise),
+
+            // Raises `TypeError` on a value outside the coerced set, which is what
+            // keeps a coercion whose result goes unused from being dropped.
+            .coerce_to => Effect.writeOnly(.Raise),
 
             // Defining a method allocates the entry and can `Raise` — FrozenError
             // on a frozen class, and the `method_added` hook is arbitrary Ruby, so

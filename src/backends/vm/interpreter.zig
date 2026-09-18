@@ -780,6 +780,22 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
+            .coerce_to => {
+                const x: GuardType = @bitCast(v.words[pc]);
+                const src = regs[x.src];
+                if (!guardTypeHolds(src, x.types)) {
+                    self.ec.sp = sp;
+                    const err = self.rt.raisef(self.rt.eTypeError, "no implicit conversion of {s} into {s}", .{
+                        self.rt.nameOfClassOf(src),
+                        coerceTargetName(x.types),
+                    });
+                    try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.opAt(pc);
+                }
+                regs[x.dst] = src;
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
             .fixadd => {
                 const x: Eql = @bitCast(v.words[pc]);
                 const lhs = regs[x.lhs];
@@ -2323,6 +2339,15 @@ noinline fn guardTypeHolds(v: Value, bits: object.TypeSet.Bits) bool {
     const atom = v.atomOf() orelse return false;
     return object.TypeSet.fromBits(bits).contains(atom);
 }
+
+/// A human name for a `coerce_to` target set, for its `TypeError` message. Only
+/// the sets the `coerce_to` primitive can name reach here; anything else is the
+/// compiler emitting a target it never should.
+fn coerceTargetName(bits: object.TypeSet.Bits) []const u8 {
+    const set = object.TypeSet.fromBits(bits);
+    if (set.isOnly(.fixnum)) return "Integer";
+    return "the expected type";
+}
 pub const Dup = packed struct(u64) { op: Op, dst: u8, src: u8, layout: object.Layout, _pad: u32 = 0 };
 pub const FixnumAddImm = packed struct(u64) { op: Op, dst: u8, src: u8, imm: i16, _pad: u24 = 0 };
 /// Same bits as `Mov`, deliberately a different type: a push names two stack
@@ -2424,6 +2449,7 @@ pub const Encoded = union(Op) {
     eql: Eql,
     islayout: IsLayout,
     guardtype: GuardType,
+    coerce_to: GuardType,
     fixadd: Eql,
     fixaddi: FixnumAddImm,
     defmethod: Def,
@@ -2504,6 +2530,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .not => .{ .not = @bitCast(word) },
         .islayout => .{ .islayout = @bitCast(word) },
         .guardtype => .{ .guardtype = @bitCast(word) },
+        .coerce_to => .{ .coerce_to = @bitCast(word) },
         .fixadd => .{ .fixadd = @bitCast(word) },
         .fixaddi => .{ .fixaddi = @bitCast(word) },
         .defmethod => .{ .defmethod = @bitCast(word) },
@@ -2723,6 +2750,7 @@ const Pools = struct {
             }),
             .islayout => |x| @bitCast(IsLayout{ .op = .islayout, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .layout = x.layout }),
             .guardtype => |x| @bitCast(GuardType{ .op = .guardtype, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .types = x.types.toBits() }),
+            .coerce_to => |x| @bitCast(GuardType{ .op = .coerce_to, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .types = x.types.toBits() }),
             .fixadd => |x| @bitCast(Eql{
                 .op = .fixadd,
                 .dst = try p.reg(x.dst),
@@ -3211,6 +3239,7 @@ fn toLir(rt: *Runtime, iseq: *RISeq, word: u64) !lir.LirInsn {
         .not => |x| .{ .not = .{ .dst = x.dst, .src = x.src } },
         .islayout => |x| .{ .islayout = .{ .dst = x.dst, .src = x.src, .layout = x.layout } },
         .guardtype => |x| .{ .guardtype = .{ .dst = x.dst, .src = x.src, .types = .fromBits(x.types) } },
+        .coerce_to => |x| .{ .coerce_to = .{ .dst = x.dst, .src = x.src, .types = .fromBits(x.types) } },
         .fixadd => |x| .{ .fixadd = .{ .dst = x.dst, .lhs = x.lhs, .rhs = x.rhs } },
         .fixaddi => |x| .{ .fixaddi = .{ .dst = x.dst, .src = x.src, .imm = x.imm } },
         .ldrcbase => |x| .{ .ldrcbase = .{ .dst = x.dst, .cref = x.cref } },

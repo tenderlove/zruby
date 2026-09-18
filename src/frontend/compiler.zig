@@ -1903,6 +1903,8 @@ pub const Compiler = struct {
         // ignores visibility (how `Class#new` reaches the private `initialize`).
         if (std.mem.eql(u8, name, "send")) return cc.compilePrimitiveSend(scope, node);
 
+        if (std.mem.eql(u8, name, "coerce_to")) return cc.compilePrimitiveCoerceTo(scope, node);
+
         var params: std.ArrayList(*Insn) = .empty;
         defer params.deinit(cc.allocator);
         if (node.*.arguments) |argnode| {
@@ -1955,6 +1957,34 @@ pub const Compiler = struct {
             null;
 
         return try scope.pushCallWithBlock(recv, selector, params.items, block_op, flags);
+    }
+
+    /// The type tags `Primitive.coerce_to(x, :tag)` accepts, and the `TypeSet` each
+    /// names. Kept small and explicit rather than routed through the RBS class-name
+    /// map: a coercion target is a deliberate choice at a call site, not every class.
+    fn coerceTagTypes(tag: []const u8) ?TypeSet {
+        const tags = std.StaticStringMap(TypeSet).initComptime(.{
+            .{ "int", TypeSet.initOne(.fixnum) },
+        });
+        return tags.get(tag);
+    }
+
+    /// `Primitive.coerce_to(x, :int)` — check `x` against the tag's type at run time,
+    /// raising `TypeError` on a miss, and narrow the lattice to it on success.
+    fn compilePrimitiveCoerceTo(cc: *Compiler, scope: *Scope, node: *const c.pm_call_node_t) !*Insn {
+        const argnode = node.*.arguments orelse return error.NotImplementedError;
+        const args = argnode.*.arguments.nodes[0..argnode.*.arguments.size];
+        try cc.checkPrimitiveArity("coerce_to", args.len, 2);
+
+        if (c.PM_NODE_TYPE(args[1]) != c.PM_SYMBOL_NODE) return error.NotImplementedError;
+        const tag = prism.Prism.unwrapSymbol(@ptrCast(args[1]));
+        const types = coerceTagTypes(tag) orelse {
+            std.debug.print("unknown Primitive.coerce_to tag :{s}\n", .{tag});
+            return error.NotImplementedError;
+        };
+
+        const in = try cc.compileNode(scope, args[0]);
+        return try scope.pushCoerceTo(in, types);
     }
 
     fn checkPrimitiveArity(_: *Compiler, name: []const u8, given: usize, want: u8) !void {

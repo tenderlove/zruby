@@ -734,6 +734,10 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .guardtype = .{ .in = in, .types = types } });
     }
 
+    pub fn pushCoerceTo(self: *Scope, in: *Insn, types: TypeSet) !*Insn {
+        return try self.pushInsn(.{ .coerce_to = .{ .in = in, .types = types } });
+    }
+
     pub fn pushIsLayout(self: *Scope, in: *Insn, layout: Layout) !*Insn {
         return try self.pushInsn(.{ .islayout = .{ .in = in, .layout = layout } });
     }

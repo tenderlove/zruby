@@ -127,6 +127,7 @@ pub const LirInsn = union(enum) {
     eql: struct { dst: Reg, lhs: Reg, rhs: Reg },
     islayout: struct { dst: Reg, src: Reg, layout: object.Layout },
     guardtype: struct { dst: Reg, src: Reg, types: object.TypeSet },
+    coerce_to: struct { dst: Reg, src: Reg, types: object.TypeSet },
     fixadd: struct { dst: Reg, lhs: Reg, rhs: Reg },
     fixaddi: struct { dst: Reg, src: Reg, imm: i16 },
     defmethod: struct { cref: Reg, name: []const u8, child: u16 },
@@ -501,6 +502,10 @@ const Op = struct {
             },
             .guardtype => |l| {
                 op.addRead(l.src, node.data.guardtype.in);
+                op.setWrite(l.dst, node);
+            },
+            .coerce_to => |l| {
+                op.addRead(l.src, node.data.coerce_to.in);
                 op.setWrite(l.dst, node);
             },
             .fixadd => |l| {
@@ -948,6 +953,11 @@ const LirAssembler = struct {
                 .layout = x.layout,
             } }),
             .guardtype => |x| try self.append(mem, insn, .{ .guardtype = .{
+                .dst = site.write(insn),
+                .src = try site.read(x.in),
+                .types = x.types,
+            } }),
+            .coerce_to => |x| try self.append(mem, insn, .{ .coerce_to = .{
                 .dst = site.write(insn),
                 .src = try site.read(x.in),
                 .types = x.types,
@@ -2607,6 +2617,12 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try w.print(", {s}", .{@tagName(x.layout)});
         },
         .guardtype => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", ", .{});
+            try writeReg(x.src, w);
+            try w.print(", {f}", .{x.types});
+        },
+        .coerce_to => |x| {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
             try writeReg(x.src, w);

@@ -60,6 +60,7 @@ class Integer
 
   #: (Integer) -> bool
   def <= other
+    other = Primitive.coerce_to(other, :int)
     self < other || self.equal?(other)
   end
 
