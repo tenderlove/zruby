@@ -27,6 +27,11 @@ class Array
     self[0]
   end
 
+  #: () -> bool
+  def empty?
+    length.equal? 0
+  end
+
   #: () -> String
   def inspect
     seen = Set.new
