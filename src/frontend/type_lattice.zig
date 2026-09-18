@@ -85,6 +85,19 @@ pub fn atomForClassName(name: []const u8) ?Atom {
     return classes.get(name);
 }
 
+/// The heap `Layout` a class name maps to, or `null` for a name the lattice
+/// knows only as an immediate (Integer, Float, ...). Immediates have no object
+/// header to carry a layout, so `islayout` cannot test them — only the heap
+/// classes fold to a layout tag.
+fn layoutForClassName(name: []const u8) ?Layout {
+    return switch (atomForClassName(name) orelse return null) {
+        .string => .string,
+        .array => .array,
+        .hash => .hash,
+        else => null,
+    };
+}
+
 pub fn typeSetForRbsName(name: []const u8) ?TypeSet {
     // `bool` is not one class, and RBS writes `nil` for NilClass's one instance.
     if (std.mem.eql(u8, name, "bool")) return .initMany(&.{ .true_, .false_ });
@@ -241,7 +254,7 @@ pub fn analyze(mem: std.mem.Allocator, rpo: []const *BasicBlock, insn_count: u64
     return types;
 }
 
-pub fn fold(rpo: []const *BasicBlock, types: []const TypeSet, trusted: bool) usize {
+pub fn fold(mem: std.mem.Allocator, rpo: []const *BasicBlock, types: []const TypeSet, trusted: bool) usize {
     var folded: usize = 0;
 
     for (rpo) |block| {
@@ -276,6 +289,13 @@ pub fn fold(rpo: []const *BasicBlock, types: []const TypeSet, trusted: bool) usi
                     // Only do call folding on trusted code (code that ignores monkey patches)
                     if (!trusted or call.block != null) continue;
 
+                    // Every rewrite below replaces the call with an op that does not own
+                    // a params slice, so the one the `.call` held would leak. `call` is a
+                    // copy of the payload, so `call.params` stays valid after the overwrite;
+                    // free it if — and only if — a rewrite fired.
+                    const folded_before = folded;
+                    defer if (folded != folded_before) mem.free(call.params);
+
                     if (call.params.len == 0 and
                         std.mem.eql(u8, call.name, "length") and
                         types[call.recv.resolve().id].isOnly(.array))
@@ -303,6 +323,25 @@ pub fn fold(rpo: []const *BasicBlock, types: []const TypeSet, trusted: bool) usi
                     {
                         insn.data = .{ .fixnum_add_imm = .{ .src = call.recv, .imm = 1 } };
                         folded += 1;
+                    }
+                    else if (call.params.len == 1 and
+                        std.mem.eql(u8, call.name, "+") and
+                        types[call.recv.resolve().id].isOnly(.string) and
+                        types[call.params[0].resolve().id].isOnly(.string))
+                    {
+                        insn.data = .{ .concatstring = .{ .lhs = call.recv, .rhs = call.params[0] } };
+                        folded += 1;
+                    }
+                    else if (call.params.len == 1 and
+                        (std.mem.eql(u8, call.name, "is_a?") or std.mem.eql(u8, call.name, "kind_of?")))
+                    {
+                        const arg = call.params[0].resolve();
+                        if (arg.data == .get_constant) {
+                            if (layoutForClassName(arg.data.get_constant.name)) |layout| {
+                                insn.data = .{ .islayout = .{ .in = call.recv, .layout = layout } };
+                                folded += 1;
+                            }
+                        }
                     }
                 },
                 .cond => |c| {

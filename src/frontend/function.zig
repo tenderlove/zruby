@@ -507,7 +507,7 @@ pub const Function = struct {
         const insn_count = try numberInsns(rpo);
         const types = try type_lattice.analyze(mem, rpo, insn_count, trusted, type_lattice.builtin_return_types);
         defer mem.free(types);
-        return type_lattice.fold(rpo, types, trusted);
+        return type_lattice.fold(mem, rpo, types, trusted);
     }
 
     fn simplify(mem: std.mem.Allocator, head: *BasicBlock, memory_table: *const memory_ssa.Table, trusted: bool) ![]const *BasicBlock {
@@ -1980,6 +1980,66 @@ fn countInsnsOf(cfg: *Function, name: ir.InstructionName) usize {
         }
     }
     return total;
+}
+
+test "is_a? on a known heap class folds to a layout test in trusted code" {
+    const allocator = std.testing.allocator;
+
+    // An opaque parameter keeps the lattice from deciding the test, so the
+    // `islayout` survives to be counted rather than collapsing to a constant.
+    // What matters is the redefinable `is_a?` dispatch became a non-dispatching
+    // layout tag test.
+    const cfg = try compileBuiltinScope(allocator, "<test>",
+        \\ def check(x)
+        \\   x.is_a?(Array)
+        \\ end
+    );
+    defer cfg.deinit();
+    const body = cfg.children[0];
+    try std.testing.expectEqual(1, countInsnsOf(body, .islayout));
+    try std.testing.expectEqual(0, countInsnsOf(body, .call));
+
+    // `kind_of?` is the same method and folds the same way.
+    const alias = try compileBuiltinScope(allocator, "<test>",
+        \\ def check(x)
+        \\   x.kind_of?(Hash)
+        \\ end
+    );
+    defer alias.deinit();
+    try std.testing.expectEqual(1, countInsnsOf(alias.children[0], .islayout));
+    try std.testing.expectEqual(0, countInsnsOf(alias.children[0], .call));
+}
+
+test "is_a? on an immediate class keeps its dispatch" {
+    const allocator = std.testing.allocator;
+
+    // Integer has no layout to test — that is the whole reason `guardtype` is
+    // keyed on `TypeSet` — so the fold declines and the `is_a?` call stands.
+    const cfg = try compileBuiltinScope(allocator, "<test>",
+        \\ def check(x)
+        \\   x.is_a?(Integer)
+        \\ end
+    );
+    defer cfg.deinit();
+    const body = cfg.children[0];
+    try std.testing.expectEqual(0, countInsnsOf(body, .islayout));
+    try std.testing.expectEqual(1, countInsnsOf(body, .call));
+}
+
+test "is_a? is left alone in untrusted code" {
+    const allocator = std.testing.allocator;
+
+    // Outside the builtins `is_a?` may be redefined, so the layout test would be
+    // unsound — the dispatch has to stay.
+    const cfg = try compileScope(allocator, "<test>",
+        \\ def check(x)
+        \\   x.is_a?(Array)
+        \\ end
+    );
+    defer cfg.deinit();
+    const body = cfg.children[0];
+    try std.testing.expectEqual(0, countInsnsOf(body, .islayout));
+    try std.testing.expectEqual(1, countInsnsOf(body, .call));
 }
 
 // `y` is assigned only inside the rescue, and nothing in the body can raise, so

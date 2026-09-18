@@ -1,3 +1,4 @@
+# frozen_string_literal: true
 class Array
   # The natives in `src/array.zig`, plus the `to_s` alias below. `[]`, `pop` and
   # `delete` answer with an element, so they are `untyped` and contribute no row.
