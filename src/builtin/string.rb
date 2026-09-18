@@ -17,6 +17,7 @@ class String
   #   def capitalize: () -> String
   #   def swapcase: () -> String
   #   def dup: () -> String
+  #   def +@: () -> String
   #   def chars: () -> Array
   #   def bytes: () -> Array
 

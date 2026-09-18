@@ -32,6 +32,49 @@ class Array
     length.equal? 0
   end
 
+  #: () -> Integer
+  def size
+    length
+  end
+
+  #: (?untyped) -> String
+  def join sep = nil
+    if sep.nil?
+      sep = ""
+    elsif !sep.is_a?(String)
+      raise TypeError, "no implicit conversion of #{sep.class} into String"
+    end
+
+    # The same walk as `inspect`: an explicit stack, so a nested array joins in
+    # place, and a `seen` set each frame leaves on its way out — the same array
+    # twice over is fine, a cycle is not.
+    seen = Set.new
+    seen.add(self)
+    stack = [[self, 0]]
+    out = +""
+    until stack.length.equal? 0
+      frame = stack[stack.length.pred]
+      ary = frame[0]
+      idx = frame[1]
+      if idx < ary.length
+        frame[1] = idx.succ
+        out << sep if idx > 0
+        item = ary[idx]
+        if item.is_a?(Array)
+          raise ArgumentError, "recursive array join" if seen.include?(item)
+          seen.add(item)
+          stack << [item, 0]
+        else
+          out << item.to_s
+        end
+      else
+        seen.delete(ary)
+        stack.pop
+      end
+    end
+    out
+  end
+
   #: () -> String
   def inspect
     seen = Set.new

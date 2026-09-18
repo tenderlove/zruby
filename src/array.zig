@@ -483,6 +483,41 @@ const RClass = @import("class.zig").RClass;
 const RString = @import("string.zig").RString;
 const Process = @import("process.zig").Process;
 
+test "Array#join concatenates with the separator, flattening nested arrays" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    for ([_]struct { src: []const u8, want: []const u8 }{
+        .{ .src = "[].join", .want = "" },
+        .{ .src = "[1, 2, 3].join", .want = "123" },
+        .{ .src = "[1, 2].join(\"-\")", .want = "1-2" },
+        // A nested array joins in place, with the separator running through it.
+        .{ .src = "[1, [2, [3]]].join(\"-\")", .want = "1-2-3" },
+        // An empty one contributes nothing but still sits between two separators.
+        .{ .src = "[1, [], 2].join(\"-\")", .want = "1--2" },
+        // Elements go through `to_s`, and a nil separator means none at all.
+        .{ .src = "[nil, 1].join(\"-\")", .want = "-1" },
+        .{ .src = "[1, 2].join(nil)", .want = "12" },
+        // The same array twice over is not a cycle.
+        .{ .src = "b = [1, 2]; [b, b].join(\"-\")", .want = "1-2-1-2" },
+    }) |c| {
+        try testing.expectEqualStrings(c.want, (try vm.evalString(mem, c.src)).cast(RString).slice());
+    }
+}
+
+test "Array#join raises on a cycle and on a separator that is not a String" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const cycle = try vm.expectRaises(mem, vm.eArgumentError(), "a = [1]; a << a; a.join(\"-\")");
+    try testing.expectEqualStrings("recursive array join", cycle.getMessage().?.slice());
+
+    const sep = try vm.expectRaises(mem, vm.eTypeError(), "[1, 2].join(5)");
+    try testing.expectEqualStrings("no implicit conversion of Integer into String", sep.getMessage().?.slice());
+}
+
 test "Array#shift removes and answers with the first element" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);

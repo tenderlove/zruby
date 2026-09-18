@@ -415,6 +415,7 @@ pub const RString = struct {
         try rt.defineMethod(rt.cString, "==", strEql);
         try rt.defineMethod(rt.cString, "%", strFormat);
         try rt.defineMethod(rt.cString, "+", strPlus);
+        try rt.defineMethod(rt.cString, "+@", strUplus);
         try rt.defineMethod(rt.cString, "<<", strConcatBang);
         try rt.defineMethod(rt.cString, "concat", strConcatBang);
         try rt.defineMethod(rt.cString, "length", strLength);
@@ -461,6 +462,15 @@ pub const RString = struct {
 
     fn strDup(rt: *Runtime, recv: Value) Error!Value {
         return try RString.initFrom(rt, recv, rt.realClassOf(recv));
+    }
+
+    /// `String#+@`: a mutable version of the string — a copy when it is frozen, and
+    /// otherwise the string itself, uncopied. Not the same as `dup`, which copies
+    /// either way. CRuby's `str_uplus` also copies a "chilled" string, a state with
+    /// no analogue here.
+    fn strUplus(rt: *Runtime, recv: Value) Error!Value {
+        if (!recv.isFrozen()) return recv;
+        return strDup(rt, recv);
     }
 
     fn strSplit(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
@@ -773,4 +783,25 @@ test "string chars are inline: cell size grows with length" {
     const s = short.get().cast(RString);
     const at_offset: [*]const u8 = @ptrFromInt(@intFromPtr(s) + @sizeOf(RString));
     try testing.expectEqualStrings("hi", at_offset[0..s.len]);
+}
+
+test "String#+@ copies a frozen string and answers a mutable one, or hands back the string itself" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = (try vm.evalString(mem,
+        \\frozen = "abc".freeze
+        \\thawed = +frozen
+        \\thawed << "d"
+        \\mutable = "xyz"
+        \\[thawed, thawed.frozen?, thawed.equal?(frozen), (+mutable).equal?(mutable)]
+    )).cast(RArray);
+
+    // The copy is mutable, which is the whole point of the method.
+    try testing.expectEqualStrings("abcd", (try v.get(0)).cast(RString).slice());
+    try testing.expectEqual(Value.qfalse, try v.get(1));
+    try testing.expectEqual(Value.qfalse, try v.get(2));
+    // Already mutable: answers `self`, where `dup` would have made a copy.
+    try testing.expectEqual(Value.qtrue, try v.get(3));
 }
