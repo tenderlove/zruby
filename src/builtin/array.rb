@@ -9,6 +9,7 @@ class Array
   #   def <<: (untyped) -> Array
   #   def dup: () -> Array
   #   def include?: (untyped) -> bool
+  #   def unshift: (*untyped) -> Array
   #   def to_s: () -> String
 
   # @rbs self: Array
@@ -35,6 +36,54 @@ class Array
   #: () -> Integer
   def size
     length
+  end
+
+  #: () ?{ (untyped) -> boolish } -> bool
+  def any?
+    i = 0
+    if block_given?
+      until i >= length
+        return true if yield self[i]
+        i = i.succ
+      end
+    else
+      until i >= length
+        return true if self[i]
+        i = i.succ
+      end
+    end
+    false
+  end
+
+  #: () ?{ (untyped, Integer) -> void } -> Array
+  def each_with_index
+    i = 0
+    until i >= length
+      yield self[i], i
+      i = i.succ
+    end
+    self
+  end
+
+  #: () ?{ (untyped) -> untyped } -> Array
+  def map
+    out = []
+    i = 0
+    until i >= length
+      out << yield(self[i])
+      i = i.succ
+    end
+    out
+  end
+
+  #: (*untyped) -> Array
+  def push *items
+    i = 0
+    until i >= items.length
+      self << items[i]
+      i = i.succ
+    end
+    self
   end
 
   #: (?untyped) -> String

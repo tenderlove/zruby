@@ -113,6 +113,21 @@ pub const RArray = struct {
         return front;
     }
 
+    fn arrayUnshift(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        if (recv.isFrozen()) return rt.raiseFrozen(recv);
+        if (args.len == 0) return recv;
+
+        const scope = rt.newScope();
+        defer scope.release();
+        const arr = scope.hold(Self, recv);
+
+        try arr.ptr().ensureFrontRoom(rt, args.len);
+        // `args` names GC-scanned slots, so making room may have moved what it points
+        // to but not lost it. Re-derive the buffer and read the args now.
+        arr.ptr().buffer().prepend(rt.heap, args);
+        return arr.get();
+    }
+
     /// `Array#[]=`
     fn arraySet(rt: *Runtime, recv: Value, index: Value, v: Value) Error!Value {
         if (recv.isFrozen()) return rt.raiseFrozen(recv);
@@ -250,6 +265,7 @@ pub const RArray = struct {
         try rt.defineMethod(rt.cArray, "dup", arrayDup);
         try rt.defineMethod(rt.cArray, "pop", arrayPop);
         try rt.defineMethod(rt.cArray, "shift", arrayShift);
+        try rt.defineMethod(rt.cArray, "unshift", arrayUnshift);
         try rt.defineMethod(rt.cArray, "delete", arrayDelete);
         try rt.defineMethod(rt.cArray, "include?", arrayIncludes);
     }
@@ -366,6 +382,33 @@ pub const RArray = struct {
             return;
         }
 
+        return self.reallocBuffer(rt, min_cap, 0);
+    }
+
+    /// Make room for `n` elements in front of the live range, so `unshift` can write
+    /// them without disturbing what is already there.
+    fn ensureFrontRoom(self: *const RArray, rt: *Runtime, n: usize) !void {
+        const buf = self.buffer();
+        if (buf.start >= n) return;
+
+        // Repositioning beats allocating while it leaves room to unshift into again,
+        // or a full array would move on every call. Nearly all the free space goes in
+        // front, a sixteenth stays behind for `push`: both splits are CRuby's, in
+        // `make_room_for_unshift` and `ary_modify_for_unshift`.
+        const needed = buf.len + n;
+        if (needed < buf.cap - (buf.cap >> 6)) {
+            var slack = buf.cap - needed;
+            slack -= slack >> 4;
+            buf.slideTo(n + slack);
+            return;
+        }
+
+        return self.reallocBuffer(rt, needed, n);
+    }
+
+    /// Move onto a fresh buffer with room for `min_cap` elements, the live range
+    /// placed to start at `new_start`.
+    fn reallocBuffer(self: *const RArray, rt: *Runtime, min_cap: usize, new_start: usize) !void {
         const scope = rt.newScope();
         defer scope.release();
         const arr = scope.hold(RArray, Value.fromHeapPtr(@constCast(self)));
@@ -375,13 +418,13 @@ pub const RArray = struct {
 
         // Allocating the fresh buffer may collect and move `arr`, so read the old
         // buffer's contents only after re-deriving through the handle.
-        // Copying `slice()` also puts the live range back at index 0, normalizing `start`.
         const fresh = scope.holdRef(try ArrayBuffer.init(rt, new_cap));
         const src = arr.ptr().buffer();
         const dst = fresh.get().cast(ArrayBuffer);
         for (src.slice(), 0..) |elem, i| {
-            rt.heap.writeRef(fresh.get(), &dst.items()[i], elem);
+            rt.heap.writeRef(fresh.get(), &dst.items()[new_start + i], elem);
         }
+        dst.start = new_start;
         dst.len = src.len;
         // The ivars ride along: they belong to the array, not this particular buffer.
         if (src.fields.isHeapObject()) rt.heap.writeRef(fresh.get(), &dst.fields, src.fields);
@@ -446,10 +489,38 @@ pub const ArrayBuffer = struct {
     }
 
     fn slideToFront(self: *ArrayBuffer) void {
-        if (self.start == 0) return;
+        self.slideTo(0);
+    }
+
+    /// Move the live range so it begins at `new_start`, freeing the space on the side
+    /// it moved away from. Moves references without creating any, so no write barrier.
+    fn slideTo(self: *ArrayBuffer, new_start: usize) void {
+        std.debug.assert(new_start + self.len <= self.cap);
+        if (new_start == self.start) return;
         const slots = self.items();
-        std.mem.copyForwards(Value, slots[0..self.len], slots[self.start..][0..self.len]);
-        self.start = 0;
+        const dst = slots[new_start..][0..self.len];
+        const src = slots[self.start..][0..self.len];
+        // Overlapping ranges: copy away from the direction of travel.
+        if (new_start < self.start) {
+            std.mem.copyForwards(Value, dst, src);
+        } else {
+            std.mem.copyBackwards(Value, dst, src);
+        }
+        self.start = new_start;
+    }
+
+    /// Write `vals` in front of the live range. `RArray.ensureFrontRoom` is the
+    /// caller's job. Fills the slots before claiming them, so a collection during the
+    /// walk never traces one that is still uninitialized.
+    pub fn prepend(self: *ArrayBuffer, heap: *Heap, vals: []const Value) void {
+        std.debug.assert(self.start >= vals.len);
+        const new_start = self.start - vals.len;
+        const slots = self.items();
+        for (vals, 0..) |v, i| {
+            heap.writeRef(Value.fromHeapPtr(self), &slots[new_start + i], v);
+        }
+        self.start = new_start;
+        self.len += vals.len;
     }
 
     pub fn truncate(self: *ArrayBuffer, new_len: usize) void {
@@ -482,6 +553,49 @@ const testing = std.testing;
 const RClass = @import("class.zig").RClass;
 const RString = @import("string.zig").RString;
 const Process = @import("process.zig").Process;
+
+test "the Array builtins that walk with a block answer in order" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = (try vm.evalString(mem,
+        \\pairs = []
+        \\[10, 20].each_with_index { |x, i| pairs << [x, i] }
+        \\cmd = [1]
+        \\cmd.push(2, 3)
+        \\cmd.unshift(0)
+        \\[[nil, false].any?, [nil, 1].any?, [1, 2, 3].any? { |x| x > 2 },
+        \\ [1, 2, 3].any? { |x| x > 5 }, [1, 2].map { |x| x + 1 }, pairs, cmd]
+    )).cast(RArray);
+
+    // `any?` without a block tests truthiness, and with one tests what it answered.
+    try testing.expectEqual(Value.qfalse, try v.get(0));
+    try testing.expectEqual(Value.qtrue, try v.get(1));
+    try testing.expectEqual(Value.qtrue, try v.get(2));
+    try testing.expectEqual(Value.qfalse, try v.get(3));
+
+    const mapped = (try v.get(4)).cast(RArray);
+    try testing.expectEqual(Value.fromInt(2), try mapped.get(0));
+    try testing.expectEqual(Value.fromInt(3), try mapped.get(1));
+
+    // `each_with_index` yields the element and its index, in order.
+    const pairs = (try v.get(5)).cast(RArray);
+    try testing.expectEqual(2, pairs.len());
+    try testing.expectEqual(Value.fromInt(10), try (try pairs.get(0)).cast(RArray).get(0));
+    try testing.expectEqual(Value.fromInt(0), try (try pairs.get(0)).cast(RArray).get(1));
+    try testing.expectEqual(Value.fromInt(20), try (try pairs.get(1)).cast(RArray).get(0));
+    try testing.expectEqual(Value.fromInt(1), try (try pairs.get(1)).cast(RArray).get(1));
+
+    // `push` takes several at once and `unshift` puts one at the front; both
+    // answer the receiver, so these landed on the same array.
+    const cmd = (try v.get(6)).cast(RArray);
+    try testing.expectEqual(4, cmd.len());
+    var i: i64 = 0;
+    while (i < 4) : (i += 1) {
+        try testing.expectEqual(Value.fromInt(i), try cmd.get(i));
+    }
+}
 
 test "Array#join concatenates with the separator, flattening nested arrays" {
     const mem = testing.allocator;
@@ -605,6 +719,75 @@ test "a push/shift queue reuses the space the shifts freed" {
     try testing.expectEqual(Value.fromInt(998), try arr.get(1));
     try testing.expectEqual(Value.fromInt(999), try arr.get(2));
     // Bounded: without the slide-back the buffer would have doubled past 1000.
+    try testing.expect(arr.buffer().cap < 64);
+}
+
+test "unshift prepends, in argument order, and answers self" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const arr = (try vm.evalString(mem,
+        \\a = [3]
+        \\a.unshift(2)
+        \\a.unshift(0, 1).equal?(a) ? a : :not_self
+    )).cast(RArray);
+
+    try testing.expectEqual(4, arr.len());
+    for (0..4) |i| try testing.expectEqual(Value.fromInt(@intCast(i)), try arr.get(@intCast(i)));
+}
+
+test "unshift with no arguments is a no-op" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const arr = (try vm.evalString(mem, "a = [1, 2]; a.unshift; a")).cast(RArray);
+    try testing.expectEqual(2, arr.len());
+    try testing.expectEqual(Value.fromInt(1), try arr.get(0));
+}
+
+test "unshift takes the room a shift left, without reallocating" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // 20 elements puts `behead` on its `start`-bumping path, so the shifts leave a
+    // gap in front. The unshifts must land in that gap rather than grow the buffer.
+    const arr = (try vm.evalString(mem,
+        \\x = []
+        \\20.times { |i| x << i }
+        \\5.times { x.shift }
+        \\5.times { |i| x.unshift(100 + i) }
+        \\x
+    )).cast(RArray);
+
+    try testing.expectEqual(20, arr.len());
+    try testing.expectEqual(Value.fromInt(104), try arr.get(0));
+    try testing.expectEqual(Value.fromInt(100), try arr.get(4));
+    try testing.expectEqual(Value.fromInt(5), try arr.get(5));
+    try testing.expectEqual(Value.fromInt(19), try arr.get(19));
+    // The gap held all five: no doubling past the 32 the 20 pushes reached.
+    try testing.expect(arr.buffer().cap <= 32);
+}
+
+test "a shift/unshift deque stays bounded" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // The mirror of the push/shift queue: repeated unshifts exhaust the front slack,
+    // and each reposition leaves most of the free space in front again.
+    const arr = (try vm.evalString(mem,
+        \\q = [1, 2, 3]
+        \\1000.times { |i| q.unshift(i); q.pop }
+        \\q
+    )).cast(RArray);
+
+    try testing.expectEqual(3, arr.len());
+    try testing.expectEqual(Value.fromInt(999), try arr.get(0));
+    try testing.expectEqual(Value.fromInt(998), try arr.get(1));
+    try testing.expectEqual(Value.fromInt(997), try arr.get(2));
     try testing.expect(arr.buffer().cap < 64);
 }
 
@@ -788,6 +971,10 @@ test "a frozen array raises FrozenError from every mutator" {
 
     const assign = try vm.expectRaises(mem, vm.eFrozenError(), "x = [1].freeze; x[0] = 2");
     try testing.expectEqualStrings("can't modify frozen Array", assign.getMessage().?.slice());
+
+    // Frozen is checked ahead of the no-argument shortcut, so this raises too.
+    const unshift = try vm.expectRaises(mem, vm.eFrozenError(), "x = [1].freeze; x.unshift");
+    try testing.expectEqualStrings("can't modify frozen Array", unshift.getMessage().?.slice());
 }
 
 test "an array grows past its initial capacity, preserving its elements" {
