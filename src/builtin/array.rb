@@ -2,7 +2,7 @@ class Array
   # @rbs self: Array
   def each
     i = 0
-    until length == i
+    until length.equal? i
       yield self[i]
       i = i.succ
     end

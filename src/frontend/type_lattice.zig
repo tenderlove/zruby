@@ -294,9 +294,7 @@ pub fn fold(rpo: []const *BasicBlock, types: []const TypeSet, trusted: bool) usi
                         folded += 1;
                     }
                     else if (call.params.len == 1 and
-                        std.mem.eql(u8, call.name, "==") and
-                        types[call.recv.resolve().id].isOnly(.fixnum) and
-                        types[call.params[0].resolve().id].isOnly(.fixnum))
+                        std.mem.eql(u8, call.name, "equal?"))
                     {
                         insn.data = .{ .eql = .{ .lhs = call.recv, .rhs = call.params[0] } };
                         folded += 1;
