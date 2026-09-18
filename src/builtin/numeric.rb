@@ -38,7 +38,7 @@ class Integer
 
   #: () -> bool
   def zero?
-    self == 0
+    self.equal? 0
   end
 
   #: () ?{ (Integer) -> void } -> Integer
