@@ -55,13 +55,22 @@ class Integer
 
   #: (Integer) -> bool
   def >= other
-    self > other || self.equal?(other)
+    if other.is_a?(Integer)
+      self >= Primitive.coerce_to(other, :int)
+    else
+      # A Float (or a bad value) rides native `>`, which promotes floats and
+      # raises TypeError for anything non-numeric.
+      self > other || self.equal?(other)
+    end
   end
 
   #: (Integer) -> bool
   def <= other
-    other = Primitive.coerce_to(other, :int)
-    self < other || self.equal?(other)
+    if other.is_a?(Integer)
+      self <= Primitive.coerce_to(other, :int)
+    else
+      self < other || self.equal?(other)
+    end
   end
 
   #: () -> Integer

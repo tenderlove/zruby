@@ -192,6 +192,7 @@ fn storeTarget(insn: *Insn) ?StoreTarget {
         .tst,
         .eql,
         .islayout,
+        .istype,
         .guardtype,
         .coerce_to,
         .alias,

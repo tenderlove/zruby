@@ -99,6 +99,7 @@ pub const InstructionName = enum {
     phi,
     tst,
     islayout,
+    istype,
     guardtype,
     coerce_to,
     gte,
@@ -481,6 +482,11 @@ pub const Instruction = union(InstructionName) {
         layout: Layout,
     },
 
+    istype: struct {
+        in: *Insn,
+        types: TypeSet,
+    },
+
     /// Asserts `in` is one of `types`
     guardtype: struct {
         in: *Insn,
@@ -638,6 +644,7 @@ pub const Instruction = union(InstructionName) {
             .lt,
             .not,
             .islayout,
+            .istype,
             .guardtype,
             .fixnum_add,
             .fixnum_add_imm,

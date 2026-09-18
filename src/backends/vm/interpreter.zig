@@ -773,6 +773,12 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
+            .istype => {
+                const x: GuardType = @bitCast(v.words[pc]);
+                regs[x.dst] = Value.fromBool(guardTypeHolds(regs[x.src], x.types));
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
             .guardtype => {
                 const x: GuardType = @bitCast(v.words[pc]);
                 std.debug.assert(guardTypeHolds(regs[x.src], x.types));
@@ -2448,6 +2454,7 @@ pub const Encoded = union(Op) {
     not: Mov,
     eql: Eql,
     islayout: IsLayout,
+    istype: GuardType,
     guardtype: GuardType,
     coerce_to: GuardType,
     fixadd: Eql,
@@ -2529,6 +2536,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .lt => .{ .lt = @bitCast(word) },
         .not => .{ .not = @bitCast(word) },
         .islayout => .{ .islayout = @bitCast(word) },
+        .istype => .{ .istype = @bitCast(word) },
         .guardtype => .{ .guardtype = @bitCast(word) },
         .coerce_to => .{ .coerce_to = @bitCast(word) },
         .fixadd => .{ .fixadd = @bitCast(word) },
@@ -2749,6 +2757,7 @@ const Pools = struct {
                 .rhs = try p.reg(x.rhs),
             }),
             .islayout => |x| @bitCast(IsLayout{ .op = .islayout, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .layout = x.layout }),
+            .istype => |x| @bitCast(GuardType{ .op = .istype, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .types = x.types.toBits() }),
             .guardtype => |x| @bitCast(GuardType{ .op = .guardtype, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .types = x.types.toBits() }),
             .coerce_to => |x| @bitCast(GuardType{ .op = .coerce_to, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .types = x.types.toBits() }),
             .fixadd => |x| @bitCast(Eql{
@@ -3238,6 +3247,7 @@ fn toLir(rt: *Runtime, iseq: *RISeq, word: u64) !lir.LirInsn {
         .lt => |x| .{ .lt = .{ .dst = x.dst, .lhs = x.lhs, .rhs = x.rhs } },
         .not => |x| .{ .not = .{ .dst = x.dst, .src = x.src } },
         .islayout => |x| .{ .islayout = .{ .dst = x.dst, .src = x.src, .layout = x.layout } },
+        .istype => |x| .{ .istype = .{ .dst = x.dst, .src = x.src, .types = .fromBits(x.types) } },
         .guardtype => |x| .{ .guardtype = .{ .dst = x.dst, .src = x.src, .types = .fromBits(x.types) } },
         .coerce_to => |x| .{ .coerce_to = .{ .dst = x.dst, .src = x.src, .types = .fromBits(x.types) } },
         .fixadd => |x| .{ .fixadd = .{ .dst = x.dst, .lhs = x.lhs, .rhs = x.rhs } },

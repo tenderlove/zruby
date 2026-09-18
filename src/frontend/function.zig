@@ -1880,6 +1880,37 @@ test "coerce_to narrows its result so the comparison folds" {
     try std.testing.expectEqual(0, calls);
 }
 
+// The shape `Integer#<=` uses: `is_a?(Integer)` folds to an `istype` guard, and
+// coercing in the taken branch narrows the argument so the fast comparison folds,
+// while the other branch keeps a real dispatch for the Float/non-numeric path.
+test "an is_a? guard plus a coerce folds the fixnum arm and leaves the fallback" {
+    const allocator = std.testing.allocator;
+
+    const cfg = try compileBuiltinScope(allocator, "<rbs:test>",
+        \\ # @rbs self: Integer
+        \\ def le other
+        \\   if other.is_a?(Integer)
+        \\     other = Primitive.coerce_to(other, :int)
+        \\     self <= other
+        \\   else
+        \\     self < other
+        \\   end
+        \\ end
+    );
+    defer cfg.deinit();
+
+    const body = cfg.children[0];
+
+    // `is_a?(Integer)` lowered to `istype`, the coerce narrowed `other`, and
+    // `self <= other` folded to `.lte`.
+    try std.testing.expectEqual(1, countInsnsOf(body, .istype));
+    try std.testing.expectEqual(1, countInsnsOf(body, .coerce_to));
+    try std.testing.expectEqual(1, countInsnsOf(body, .lte));
+    // The else arm's `self < other` sees an untyped `other`, so it stays a
+    // dispatch — exactly the polymorphic path that handles Floats.
+    try std.testing.expectEqual(1, countInsnsOf(body, .call));
+}
+
 test "break with value flows into the loop exit via a phi" {
     const allocator = std.testing.allocator;
 
@@ -2052,11 +2083,12 @@ test "is_a? on a known heap class folds to a layout test in trusted code" {
     try std.testing.expectEqual(0, countInsnsOf(alias.children[0], .call));
 }
 
-test "is_a? on an immediate class keeps its dispatch" {
+test "is_a? on an immediate class folds to an atom test in trusted code" {
     const allocator = std.testing.allocator;
 
-    // Integer has no layout to test — that is the whole reason `guardtype` is
-    // keyed on `TypeSet` — so the fold declines and the `is_a?` call stands.
+    // Integer has no layout to test, but it is an atom, so the fold lowers the
+    // redefinable `is_a?` dispatch to an `istype` — the immediate-aware sibling of
+    // `islayout`. An opaque parameter keeps the lattice from deciding it outright.
     const cfg = try compileBuiltinScope(allocator, "<test>",
         \\ def check(x)
         \\   x.is_a?(Integer)
@@ -2064,8 +2096,9 @@ test "is_a? on an immediate class keeps its dispatch" {
     );
     defer cfg.deinit();
     const body = cfg.children[0];
+    try std.testing.expectEqual(1, countInsnsOf(body, .istype));
     try std.testing.expectEqual(0, countInsnsOf(body, .islayout));
-    try std.testing.expectEqual(1, countInsnsOf(body, .call));
+    try std.testing.expectEqual(0, countInsnsOf(body, .call));
 }
 
 test "is_a? is left alone in untrusted code" {

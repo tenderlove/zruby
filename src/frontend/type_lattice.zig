@@ -171,7 +171,7 @@ fn transfer(insn: *Insn, types: []const TypeSet, trusted: bool, returns: ReturnT
         .loadtrue => .initOne(.true_),
         .loadfalse => .initOne(.false_),
         // Both go through `Value.fromBool`.
-        .not, .lt, .lte, .gt, .gte, .tst, .eql, .islayout, .param_given, .block_given => .initMany(&.{ .true_, .false_ }),
+        .not, .lt, .lte, .gt, .gte, .tst, .eql, .islayout, .istype, .param_given, .block_given => .initMany(&.{ .true_, .false_ }),
         .defined => .initMany(&.{ .string, .nil }),
         .new_array, .gather_rest => .initOne(.array),
         .new_hash => .initOne(.hash),
@@ -294,6 +294,17 @@ pub fn fold(rpo: []const *BasicBlock, types: []const TypeSet, trusted: bool) usi
                     } else continue;
                     folded += 1;
                 },
+                .istype => |x| {
+                    const set = types[x.in.resolve().id];
+                    if (set.isBottom()) continue;
+                    const overlap = set.intersect(x.types);
+                    if (overlap.eql(set)) {
+                        insn.data = .{ .loadtrue = .{} };
+                    } else if (overlap.isBottom()) {
+                        insn.data = .{ .loadfalse = .{} };
+                    } else continue;
+                    folded += 1;
+                },
                 .tst => |x| {
                     const set = types[x.in.resolve().id];
                     if (set.definitelyTruthy()) {
@@ -377,8 +388,12 @@ pub fn fold(rpo: []const *BasicBlock, types: []const TypeSet, trusted: bool) usi
                         .is_a => if (call.params.len == 1) {
                             const arg = call.params[0].resolve();
                             if (arg.data == .get_constant) {
-                                if (layoutForClassName(arg.data.get_constant.name)) |layout| {
+                                const cname = arg.data.get_constant.name;
+                                if (layoutForClassName(cname)) |layout| {
                                     insn.data = .{ .islayout = .{ .in = call.recv, .layout = layout } };
+                                    folded += 1;
+                                } else if (atomForClassName(cname)) |atom| {
+                                    insn.data = .{ .istype = .{ .in = call.recv, .types = .initOne(atom) } };
                                     folded += 1;
                                 }
                             }
