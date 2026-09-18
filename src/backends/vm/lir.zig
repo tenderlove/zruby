@@ -127,6 +127,7 @@ pub const LirInsn = union(enum) {
     eql: struct { dst: Reg, lhs: Reg, rhs: Reg },
     islayout: struct { dst: Reg, src: Reg, layout: object.Layout },
     guardtype: struct { dst: Reg, src: Reg, types: object.TypeSet },
+    fixadd: struct { dst: Reg, lhs: Reg, rhs: Reg },
     fixaddi: struct { dst: Reg, src: Reg, imm: i16 },
     defmethod: struct { cref: Reg, name: []const u8, child: u16 },
     defsmethod: struct { recv: Reg, cref: Reg, name: []const u8, child: u16 },
@@ -500,6 +501,12 @@ const Op = struct {
             },
             .guardtype => |l| {
                 op.addRead(l.src, node.data.guardtype.in);
+                op.setWrite(l.dst, node);
+            },
+            .fixadd => |l| {
+                const h = node.data.fixnum_add;
+                op.addRead(l.lhs, h.lhs);
+                op.addRead(l.rhs, h.rhs);
                 op.setWrite(l.dst, node);
             },
             .fixaddi => |l| {
@@ -944,6 +951,11 @@ const LirAssembler = struct {
                 .dst = site.write(insn),
                 .src = try site.read(x.in),
                 .types = x.types,
+            } }),
+            .fixnum_add => |x| try self.append(mem, insn, .{ .fixadd = .{
+                .dst = site.write(insn),
+                .lhs = try site.read(x.lhs),
+                .rhs = try site.read(x.rhs),
             } }),
             .fixnum_add_imm => |x| try self.append(mem, insn, .{ .fixaddi = .{
                 .dst = site.write(insn),
@@ -2599,6 +2611,13 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try w.print(", ", .{});
             try writeReg(x.src, w);
             try w.print(", {f}", .{x.types});
+        },
+        .fixadd => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", ", .{});
+            try writeReg(x.lhs, w);
+            try w.print(", ", .{});
+            try writeReg(x.rhs, w);
         },
         .fixaddi => |x| {
             try writeReg(x.dst, w);

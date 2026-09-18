@@ -153,6 +153,7 @@ fn storeTarget(insn: *Insn) ?StoreTarget {
         .escape_env,
         .checkblock,
         .blockself,
+        .fixnum_add,
         .fixnum_add_imm,
         .getparam,
         .param_layout,

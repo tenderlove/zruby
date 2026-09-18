@@ -58,6 +58,11 @@ class Integer
     self > other || self.equal?(other)
   end
 
+  #: (Integer) -> bool
+  def <= other
+    self < other || self.equal?(other)
+  end
+
   #: () -> Integer
   def succ
     self + 1

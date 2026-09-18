@@ -161,7 +161,7 @@ fn transfer(insn: *Insn, types: []const TypeSet, trusted: bool, returns: ReturnT
     return switch (insn.data) {
         // `loadi` lowers through `fixnum()`, and `fixaddi` asserts the sum still
         // fits — prizm has no bignum to fall out to.
-        .alen, .loadi, .fixnum_add_imm => .initOne(.fixnum),
+        .alen, .loadi, .fixnum_add, .fixnum_add_imm => .initOne(.fixnum),
         .loadfloat => .initOne(.flonum),
         // `anytostring` is `rb_obj_as_string_result`: a String or nothing.
         .loadstr, .anytostring, .concatstring => .initOne(.string),
@@ -334,12 +334,16 @@ pub fn fold(rpo: []const *BasicBlock, types: []const TypeSet, trusted: bool) usi
                             insn.data = .{ .fixnum_add_imm = .{ .src = call.recv, .imm = 1 } };
                             folded += 1;
                         },
-                        .add => if (call.params.len == 1 and
-                            types[call.recv.resolve().id].isOnly(.string) and
-                            types[call.params[0].resolve().id].isOnly(.string))
-                        {
-                            insn.data = .{ .concatstring = .{ .lhs = call.recv, .rhs = call.params[0] } };
-                            folded += 1;
+                        .add => if (call.params.len == 1) {
+                            const lhs = types[call.recv.resolve().id];
+                            const rhs = types[call.params[0].resolve().id];
+                            if (lhs.isOnly(.string) and rhs.isOnly(.string)) {
+                                insn.data = .{ .concatstring = .{ .lhs = call.recv, .rhs = call.params[0] } };
+                                folded += 1;
+                            } else if (lhs.isOnly(.fixnum) and rhs.isOnly(.fixnum)) {
+                                insn.data = .{ .fixnum_add = .{ .lhs = call.recv, .rhs = call.params[0] } };
+                                folded += 1;
+                            }
                         },
                         .gte => if (call.params.len == 1 and
                             types[call.recv.resolve().id].isOnly(.fixnum) and

@@ -54,6 +54,7 @@ pub const InstructionName = enum {
     blockself,
     invokeblock,
     invokebuiltin,
+    fixnum_add,
     fixnum_add_imm,
     getparam,
     param_layout,
@@ -266,6 +267,11 @@ pub const Instruction = union(InstructionName) {
         index: u16,
         name: []const u8,
         params: []*Insn,
+    },
+
+    fixnum_add: struct {
+        lhs: *Insn,
+        rhs: *Insn,
     },
 
     fixnum_add_imm: struct {
@@ -627,6 +633,7 @@ pub const Instruction = union(InstructionName) {
             .not,
             .islayout,
             .guardtype,
+            .fixnum_add,
             .fixnum_add_imm,
             .loadstr,
             .loadencoding,

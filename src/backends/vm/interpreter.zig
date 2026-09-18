@@ -780,6 +780,19 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
+            .fixadd => {
+                const x: Eql = @bitCast(v.words[pc]);
+                const lhs = regs[x.lhs];
+                const rhs = regs[x.rhs];
+                // FIXME: we need to support bignum
+                std.debug.assert(lhs.isFixnum());
+                std.debug.assert(rhs.isFixnum());
+                const sum = lhs.toInt() + rhs.toInt();
+                std.debug.assert(Value.fixnumFits(sum));
+                regs[x.dst] = Value.fromInt(sum);
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
             .fixaddi => {
                 const x: FixnumAddImm = @bitCast(v.words[pc]);
                 const src = regs[x.src];
@@ -2411,6 +2424,7 @@ pub const Encoded = union(Op) {
     eql: Eql,
     islayout: IsLayout,
     guardtype: GuardType,
+    fixadd: Eql,
     fixaddi: FixnumAddImm,
     defmethod: Def,
     defsmethod: DefS,
@@ -2490,6 +2504,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .not => .{ .not = @bitCast(word) },
         .islayout => .{ .islayout = @bitCast(word) },
         .guardtype => .{ .guardtype = @bitCast(word) },
+        .fixadd => .{ .fixadd = @bitCast(word) },
         .fixaddi => .{ .fixaddi = @bitCast(word) },
         .defmethod => .{ .defmethod = @bitCast(word) },
         .defsmethod => .{ .defsmethod = @bitCast(word) },
@@ -2708,6 +2723,12 @@ const Pools = struct {
             }),
             .islayout => |x| @bitCast(IsLayout{ .op = .islayout, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .layout = x.layout }),
             .guardtype => |x| @bitCast(GuardType{ .op = .guardtype, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .types = x.types.toBits() }),
+            .fixadd => |x| @bitCast(Eql{
+                .op = .fixadd,
+                .dst = try p.reg(x.dst),
+                .lhs = try p.reg(x.lhs),
+                .rhs = try p.reg(x.rhs),
+            }),
             .fixaddi => |x| @bitCast(FixnumAddImm{
                 .op = .fixaddi,
                 .dst = try p.reg(x.dst),
@@ -3190,6 +3211,7 @@ fn toLir(rt: *Runtime, iseq: *RISeq, word: u64) !lir.LirInsn {
         .not => |x| .{ .not = .{ .dst = x.dst, .src = x.src } },
         .islayout => |x| .{ .islayout = .{ .dst = x.dst, .src = x.src, .layout = x.layout } },
         .guardtype => |x| .{ .guardtype = .{ .dst = x.dst, .src = x.src, .types = .fromBits(x.types) } },
+        .fixadd => |x| .{ .fixadd = .{ .dst = x.dst, .lhs = x.lhs, .rhs = x.rhs } },
         .fixaddi => |x| .{ .fixaddi = .{ .dst = x.dst, .src = x.src, .imm = x.imm } },
         .ldrcbase => |x| .{ .ldrcbase = .{ .dst = x.dst, .cref = x.cref } },
         .defmethod => |x| .{ .defmethod = .{
