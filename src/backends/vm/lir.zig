@@ -788,6 +788,14 @@ const LirAssembler = struct {
             .loadblock => try self.append(mem, insn, .{ .ldrblock = .{
                 .dst = site.write(insn),
             } }),
+            .block_given => {
+                const dst = site.write(insn);
+                try self.append(mem, insn, .{ .ldrblock = .{ .dst = dst } });
+                var op: Op = .{};
+                op.addRead(dst, insn);
+                op.setWrite(dst, insn);
+                try self.appendOp(mem, op, .{ .tst = .{ .dst = dst, .src = dst } });
+            },
             .new_hash => |x| try self.append(mem, insn, .{ .newhash = .{
                 .dst = site.write(insn),
                 .size = try site.read(x.size),

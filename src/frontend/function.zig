@@ -507,7 +507,7 @@ pub const Function = struct {
         const insn_count = try numberInsns(rpo);
         const types = try type_lattice.analyze(mem, rpo, insn_count, trusted, type_lattice.builtin_return_types);
         defer mem.free(types);
-        return type_lattice.fold(mem, rpo, types, trusted);
+        return type_lattice.fold(rpo, types, trusted);
     }
 
     fn simplify(mem: std.mem.Allocator, head: *BasicBlock, memory_table: *const memory_ssa.Table, trusted: bool) ![]const *BasicBlock {

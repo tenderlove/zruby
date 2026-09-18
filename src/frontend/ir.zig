@@ -89,6 +89,7 @@ pub const InstructionName = enum {
     loadcref,
     loadfrozencore,
     loadblock,
+    block_given,
     new_hash,
     new_array,
     newrange,
@@ -432,6 +433,8 @@ pub const Instruction = union(InstructionName) {
 
     loadblock: struct {},
 
+    block_given: struct {},
+
     new_hash: struct {
         size: *Insn,
     },
@@ -570,6 +573,7 @@ pub const Instruction = union(InstructionName) {
             .loadcref => "cref",
             .loadfrozencore => "frozencore",
             .loadblock => "block",
+            .block_given => "block_given",
             .getexception => "getexc",
             .setexception => "setexc",
             .getparam => "param",
@@ -605,6 +609,7 @@ pub const Instruction = union(InstructionName) {
             .loadcref,
             .loadfrozencore,
             .loadblock,
+            .block_given,
             .blockself,
             .getparam,
             // Recovers the caller's `CallInfo` from immutable frame/ISeq state — a pure
@@ -735,11 +740,11 @@ pub const Instruction = union(InstructionName) {
 
     pub fn deinit(self: *Instruction, alloc: std.mem.Allocator) void {
         switch (self.*) {
-            .call => |*x| alloc.free(x.params),
+            // `.call`/`.invokeblock`/`.invokebuiltin` param slices and
+            // `.gather_rest` slots live in the function arena (bulk-freed with the
+            // rest of the IR), so nothing frees them here. `.phi` params are a
+            // growing ArrayList on `alloc`, so they still deinit individually.
             .phi => |*x| x.params.deinit(alloc),
-            .invokeblock => |*x| alloc.free(x.params),
-            .invokebuiltin => |*x| alloc.free(x.params),
-            .gather_rest => |*x| alloc.free(x.slots),
             else => {},
         }
     }

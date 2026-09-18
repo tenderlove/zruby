@@ -171,7 +171,7 @@ fn transfer(insn: *Insn, types: []const TypeSet, trusted: bool, returns: ReturnT
         .loadtrue => .initOne(.true_),
         .loadfalse => .initOne(.false_),
         // Both go through `Value.fromBool`.
-        .not, .lt, .lte, .gt, .gte, .tst, .eql, .islayout, .param_given => .initMany(&.{ .true_, .false_ }),
+        .not, .lt, .lte, .gt, .gte, .tst, .eql, .islayout, .param_given, .block_given => .initMany(&.{ .true_, .false_ }),
         .defined => .initMany(&.{ .string, .nil }),
         .new_array, .gather_rest => .initOne(.array),
         .new_hash => .initOne(.hash),
@@ -254,7 +254,7 @@ pub fn analyze(mem: std.mem.Allocator, rpo: []const *BasicBlock, insn_count: u64
     return types;
 }
 
-const CallFold = enum { length, equal, index, succ, add, gte, gt, lte, lt, is_a };
+const CallFold = enum { length, equal, index, succ, add, gte, gt, lte, lt, is_a, block_given };
 
 const call_folds = std.StaticStringMap(CallFold).initComptime(.{
     .{ "length", .length },
@@ -268,9 +268,10 @@ const call_folds = std.StaticStringMap(CallFold).initComptime(.{
     .{ "<", .lt },
     .{ "is_a?", .is_a },
     .{ "kind_of?", .is_a },
+    .{ "block_given?", .block_given },
 });
 
-pub fn fold(mem: std.mem.Allocator, rpo: []const *BasicBlock, types: []const TypeSet, trusted: bool) usize {
+pub fn fold(rpo: []const *BasicBlock, types: []const TypeSet, trusted: bool) usize {
     var folded: usize = 0;
 
     for (rpo) |block| {
@@ -306,13 +307,9 @@ pub fn fold(mem: std.mem.Allocator, rpo: []const *BasicBlock, types: []const Typ
                     if (!trusted or call.block != null) continue;
                     const kind = call_folds.get(call.name) orelse continue;
 
-                    // Every rewrite below replaces the call with an op that does not own
-                    // a params slice, so the one the `.call` held would leak. `call` is a
-                    // copy of the payload, so `call.params` stays valid after the overwrite;
-                    // free it if — and only if — a rewrite fired.
-                    const folded_before = folded;
-                    defer if (folded != folded_before) mem.free(call.params);
-
+                    // Each rewrite overwrites the `.call` with an op that doesn't own a
+                    // params slice; the discarded slice lives in the function arena, so
+                    // it is reclaimed at teardown and nothing has to free it here.
                     switch (kind) {
                         .length => if (call.params.len == 0 and
                             types[call.recv.resolve().id].isOnly(.array))
@@ -380,6 +377,10 @@ pub fn fold(mem: std.mem.Allocator, rpo: []const *BasicBlock, types: []const Typ
                                     folded += 1;
                                 }
                             }
+                        },
+                        .block_given => if (call.params.len == 0) {
+                            insn.data = .{ .block_given = .{} };
+                            folded += 1;
                         },
                     }
                 },

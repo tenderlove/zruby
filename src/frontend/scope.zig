@@ -547,7 +547,7 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .invokeblock = .{
             .block = block,
             .self = self_op,
-            .params = try self.allocator.dupe(*Insn, args),
+            .params = try self.arena.allocator().dupe(*Insn, args),
         } });
     }
 
@@ -555,7 +555,7 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .invokebuiltin = .{
             .index = index,
             .name = name,
-            .params = try self.allocator.dupe(*Insn, args),
+            .params = try self.arena.allocator().dupe(*Insn, args),
         } });
     }
 
@@ -567,7 +567,7 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .call = .{
             .recv = recv,
             .name = name,
-            .params = try self.allocator.dupe(*Insn, args),
+            .params = try self.arena.allocator().dupe(*Insn, args),
             .block = block,
             .flags = flags,
         } });
@@ -595,7 +595,7 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .gather_rest = .{
             .layout = layout,
             .first = first,
-            .slots = try self.allocator.dupe(*Insn, slots),
+            .slots = try self.arena.allocator().dupe(*Insn, slots),
         } });
     }
 
