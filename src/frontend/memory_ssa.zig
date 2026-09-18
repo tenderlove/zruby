@@ -190,7 +190,7 @@ fn storeTarget(insn: *Insn) ?StoreTarget {
         .tst,
         .eql,
         .islayout,
-        .guardlayout,
+        .guardtype,
         .alias,
         => null,
     };

@@ -121,7 +121,7 @@ pub const LirInsn = union(enum) {
     tst: struct { dst: Reg, src: Reg },
     eql: struct { dst: Reg, lhs: Reg, rhs: Reg },
     islayout: struct { dst: Reg, src: Reg, layout: object.Layout },
-    guardlayout: struct { dst: Reg, src: Reg, layout: object.Layout },
+    guardtype: struct { dst: Reg, src: Reg, types: object.TypeSet },
     fixaddi: struct { dst: Reg, src: Reg, imm: i16 },
     defmethod: struct { cref: Reg, name: []const u8, child: u16 },
     defsmethod: struct { recv: Reg, cref: Reg, name: []const u8, child: u16 },
@@ -465,8 +465,8 @@ const Op = struct {
                 op.addRead(l.src, node.data.param_given.raw);
                 op.setWrite(l.dst, node);
             },
-            .guardlayout => |l| {
-                op.addRead(l.src, node.data.guardlayout.in);
+            .guardtype => |l| {
+                op.addRead(l.src, node.data.guardtype.in);
                 op.setWrite(l.dst, node);
             },
             .fixaddi => |l| {
@@ -875,10 +875,10 @@ const LirAssembler = struct {
                 .src = try site.read(x.in),
                 .layout = x.layout,
             } }),
-            .guardlayout => |x| try self.append(mem, insn, .{ .guardlayout = .{
+            .guardtype => |x| try self.append(mem, insn, .{ .guardtype = .{
                 .dst = site.write(insn),
                 .src = try site.read(x.in),
-                .layout = x.layout,
+                .types = x.types,
             } }),
             .fixnum_add_imm => |x| try self.append(mem, insn, .{ .fixaddi = .{
                 .dst = site.write(insn),
@@ -2496,11 +2496,11 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try writeReg(x.src, w);
             try w.print(", {s}", .{@tagName(x.layout)});
         },
-        .guardlayout => |x| {
+        .guardtype => |x| {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
             try writeReg(x.src, w);
-            try w.print(", {s}", .{@tagName(x.layout)});
+            try w.print(", {f}", .{x.types});
         },
         .fixaddi => |x| {
             try writeReg(x.dst, w);

@@ -7,6 +7,7 @@ const Insn = @import("ir.zig").InstructionListNode;
 const effect = @import("effect.zig");
 const source = @import("../source.zig");
 const Layout = @import("../object.zig").Layout;
+const TypeSet = @import("../object.zig").TypeSet;
 pub const Effect = effect.Effect;
 pub const OriginId = source.OriginId;
 
@@ -96,7 +97,7 @@ pub const InstructionName = enum {
     phi,
     tst,
     islayout,
-    guardlayout,
+    guardtype,
 };
 
 /// Forward iterator over an instruction's value inputs. Up to three fixed
@@ -465,9 +466,10 @@ pub const Instruction = union(InstructionName) {
         layout: Layout,
     },
 
-    guardlayout: struct {
+    /// Asserts `in` is one of `types`
+    guardtype: struct {
         in: *Insn,
-        layout: Layout,
+        types: TypeSet,
     },
 
     pub fn inputIter(self: Instruction) InputIter {
@@ -585,7 +587,7 @@ pub const Instruction = union(InstructionName) {
             .phi,
             .tst,
             .islayout,
-            .guardlayout,
+            .guardtype,
             .fixnum_add_imm,
             .loadstr,
             .loadencoding,

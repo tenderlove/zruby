@@ -67,6 +67,118 @@ pub const Layout = enum(u8) {
     // bignum, ... (later)
 };
 
+pub const Atom = enum {
+    fixnum,
+    flonum,
+    symbol,
+    nil,
+    true_,
+    false_,
+    string,
+    array,
+    hash,
+    class,
+    module,
+    object,
+    exception,
+    data,
+    io,
+    cref,
+    block,
+};
+
+pub const Atoms = std.EnumSet(Atom);
+
+const falsy: Atoms = .initMany(&.{ .nil, .false_ });
+
+pub const TypeSet = struct {
+    atoms: Atoms,
+
+    /// Nothing reaches this value.
+    pub const bottom: TypeSet = .{ .atoms = .empty };
+
+    /// Could be anything.
+    pub const top: TypeSet = .{ .atoms = .full };
+
+    /// The set packed as a bit mask, so an instruction word can carry one.
+    pub const Bits = @FieldType(@FieldType(Atoms, "bits"), "mask");
+
+    pub fn initOne(atom: Atom) TypeSet {
+        return .{ .atoms = .initOne(atom) };
+    }
+
+    pub fn initMany(atoms: []const Atom) TypeSet {
+        return .{ .atoms = .initMany(atoms) };
+    }
+
+    pub fn fromBits(bits: Bits) TypeSet {
+        return .{ .atoms = .{ .bits = .{ .mask = bits } } };
+    }
+
+    pub fn toBits(self: TypeSet) Bits {
+        return self.atoms.bits.mask;
+    }
+
+    /// Widening: the dataflow join, used where two paths merge.
+    pub fn meet(self: TypeSet, other: TypeSet) TypeSet {
+        return .{ .atoms = self.atoms.unionWith(other.atoms) };
+    }
+
+    /// Narrowing, used where a guard proves something. Disjoint sets give
+    /// `bottom`, which is the honest answer: the guard cannot be reached.
+    pub fn intersect(self: TypeSet, other: TypeSet) TypeSet {
+        return .{ .atoms = self.atoms.intersectWith(other.atoms) };
+    }
+
+    pub fn eql(self: TypeSet, other: TypeSet) bool {
+        return self.atoms.eql(other.atoms);
+    }
+
+    pub fn contains(self: TypeSet, atom: Atom) bool {
+        return self.atoms.contains(atom);
+    }
+
+    pub fn isBottom(self: TypeSet) bool {
+        return self.atoms.count() == 0;
+    }
+
+    pub fn isOnly(self: TypeSet, atom: Atom) bool {
+        return self.atoms.count() == 1 and self.contains(atom);
+    }
+
+    /// The single `Atom` this set contains, or null when it holds zero or more
+    /// than one. Lets a caller key a table on a value's proven type.
+    pub fn singleAtom(self: TypeSet) ?Atom {
+        if (self.atoms.count() != 1) return null;
+        var it = self.atoms.iterator();
+        return it.next().?;
+    }
+
+    pub fn cannotBe(self: TypeSet, atom: Atom) bool {
+        return !self.isBottom() and !self.contains(atom);
+    }
+
+    pub fn definitelyTruthy(self: TypeSet) bool {
+        return !self.isBottom() and self.atoms.intersectWith(falsy).count() == 0;
+    }
+
+    pub fn definitelyFalsy(self: TypeSet) bool {
+        return !self.isBottom() and self.atoms.subsetOf(falsy);
+    }
+
+    pub fn format(self: TypeSet, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("{{", .{});
+        var it = self.atoms.iterator();
+        var first = true;
+        while (it.next()) |atom| {
+            if (!first) try w.print(", ", .{});
+            try w.print("{s}", .{@tagName(atom)});
+            first = false;
+        }
+        try w.print("}}", .{});
+    }
+};
+
 pub const ObjectHeader = extern struct {
     /// Everything that fits in a word and is not a reference.
     bits: Bits,

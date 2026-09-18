@@ -12,14 +12,12 @@ const lir = @import("../backends/vm/lir.zig");
 const Runtime = @import("../runtime.zig").Runtime;
 const Function = function.Function;
 const Layout = @import("../object.zig").Layout;
+const TypeSet = @import("../object.zig").TypeSet;
+const type_lattice = @import("type_lattice.zig");
 
 const c = @import("prism_c");
 
-const rb_class_layout = std.StaticStringMap(Layout).initComptime(.{
-    .{ "Array", .array },
-    .{ "String", .string },
-    .{ "Hash", .hash },
-});
+
 
 /// Synthetic local holding the `...` block (positional args ride `forward_slots`).
 /// `%`-prefixed so it can't collide with a Ruby identifier, like `%cref`/`%ep`.
@@ -958,7 +956,7 @@ pub const Compiler = struct {
         try arr_params.appendSlice(cc.allocator, &.{ value, coerced });
         // Both arms yield an Array, but the lattice only sees the phi as `top`
         // (the coerce arm is an opaque call). Assert the result back to Array.
-        return try scope.pushGuardLayout(try scope.pushPhi(arr_params), .array);
+        return try scope.pushGuardType(try scope.pushPhi(arr_params), .initOne(.array));
     }
 
     /// Coerce a splat source to a *fresh, mutable* Array — CRuby's `splatarray true`,
@@ -991,7 +989,7 @@ pub const Compiler = struct {
         // Predecessor order: `already` (duped) first, then `coerce`.
         var arr_params: std.ArrayList(*Insn) = .empty;
         try arr_params.appendSlice(cc.allocator, &.{ duped, coerced });
-        return try scope.pushGuardLayout(try scope.pushPhi(arr_params), .array);
+        return try scope.pushGuardType(try scope.pushPhi(arr_params), .initOne(.array));
     }
 
     /// Store each defined local into this frame's env area ahead of a
@@ -1204,18 +1202,20 @@ pub const Compiler = struct {
             },
         };
 
-        const self_layout: ?Layout = if (cc.builtin_table) |_|
+        // A `TypeSet` rather than a `Layout`: `@rbs self: Integer` has no layout
+        // to name, and `Integer` becomes more than one atom once bignum lands.
+        const self_types: ?TypeSet = if (cc.builtin_table) |_|
             switch (c.PM_NODE_TYPE(ast_node)) {
-                c.PM_PROGRAM_NODE => .object,
+                c.PM_PROGRAM_NODE => .initOne(.object),
                 c.PM_DEF_NODE => blk: {
                     const self_type = prism.annotatedSelfType(cc.parser, ast_node) orelse break :blk null;
-                    break :blk rb_class_layout.get(self_type);
+                    break :blk type_lattice.typeSetForRbsName(self_type);
                 },
-                c.PM_CLASS_NODE => .class,
-                c.PM_MODULE_NODE => .module,
+                c.PM_CLASS_NODE => .initOne(.class),
+                c.PM_MODULE_NODE => .initOne(.module),
                 c.PM_BLOCK_NODE => null,
                 c.PM_LAMBDA_NODE => null,
-                c.PM_SINGLETON_CLASS_NODE => .class,
+                c.PM_SINGLETON_CLASS_NODE => .initOne(.class),
                 else => null,
             }
         else
@@ -1243,8 +1243,8 @@ pub const Compiler = struct {
         scope.current_origin = try cc.originOf(ast_node);
 
         // Every scope gets a "self" as a parameter
-        if (self_layout) |l| {
-            const grd = try scope.pushGuardLayout(try scope.pushGetParam(0), l);
+        if (self_types) |t| {
+            const grd = try scope.pushGuardType(try scope.pushGetParam(0), t);
             try scope.writeVariable("self", scope.currentBlock(), grd);
         } else {
             try scope.writeVariable("self", scope.currentBlock(), try scope.pushGetParam(0));
@@ -2322,7 +2322,7 @@ pub const Compiler = struct {
 
         var phi_params: std.ArrayList(*Insn) = .empty;
         try phi_params.appendSlice(cc.allocator, &.{ converted, val });
-        return try scope.pushGuardLayout(try scope.pushPhi(phi_params), .string);
+        return try scope.pushGuardType(try scope.pushPhi(phi_params), .initOne(.string));
     }
 
     /// Whether every part is a plain string literal, which is what separates
@@ -2877,7 +2877,7 @@ pub const Compiler = struct {
         // Phi operands follow predecessor order: `already` (value), then `coerce`.
         var arr_params: std.ArrayList(*Insn) = .empty;
         try arr_params.appendSlice(cc.allocator, &.{ value, coerced });
-        const arr = try scope.pushGuardLayout(try scope.pushPhi(arr_params), .array);
+        const arr = try scope.pushGuardType(try scope.pushPhi(arr_params), .initOne(.array));
 
         // The front section counts up from 0, and `aref` answers nil past the end,
         // which is the padding `a, b = [1]` wants.
@@ -2905,9 +2905,9 @@ pub const Compiler = struct {
         if (rights.len > 0) {
             // `ary_post` returns exactly `rights.len` elements, so each target reads
             // a constant index out of it rather than one measured from the end.
-            const tail = try scope.pushGuardLayout(
+            const tail = try scope.pushGuardType(
                 try scope.pushCall(fcore2, "ary_post", &.{ arr, pre, post }),
-                .array,
+                .initOne(.array),
             );
             for (rights, 0..) |target, j| {
                 const vj = try scope.pushAref(tail, try scope.pushLoadi(j));

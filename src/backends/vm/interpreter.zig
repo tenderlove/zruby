@@ -722,9 +722,9 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .guardlayout => {
-                const x: GuardLayout = @bitCast(v.words[pc]);
-                std.debug.assert(regs[x.src].isLayout(x.layout));
+            .guardtype => {
+                const x: GuardType = @bitCast(v.words[pc]);
+                std.debug.assert(guardTypeHolds(regs[x.src], x.types));
                 regs[x.dst] = regs[x.src];
                 pc += 1;
                 continue :vm v.opAt(pc);
@@ -2247,7 +2247,18 @@ const op_count = @typeInfo(Op).@"enum".field_names.len;
 
 pub const Mov = packed struct(u64) { op: Op, dst: u8, src: u8, _pad: u40 = 0 };
 pub const IsLayout = packed struct(u64) { op: Op, dst: u8, src: u8, layout: object.Layout, _pad: u32 = 0 };
-pub const GuardLayout = packed struct(u64) { op: Op, dst: u8, src: u8, layout: object.Layout, _pad: u32 = 0 };
+pub const GuardType = packed struct(u64) { op: Op, dst: u8, src: u8, types: object.TypeSet.Bits, _pad: @Int(.unsigned, 40 - @bitSizeOf(object.TypeSet.Bits)) = 0 };
+
+/// Whether a `guardtype` holds. Deliberately `noinline`: `run` is one huge
+/// function whose Debug stack frame already sits near what `max_reentry_depth`
+/// allows, and inlining this check's locals into it exhausts the C stack before
+/// the depth limit can trip.
+noinline fn guardTypeHolds(v: Value, bits: object.TypeSet.Bits) bool {
+    // A value whose layout has no atom (`.range`, ...) can never be in the
+    // guarded set, so `null` fails either way.
+    const atom = v.atomOf() orelse return false;
+    return object.TypeSet.fromBits(bits).contains(atom);
+}
 pub const Dup = packed struct(u64) { op: Op, dst: u8, src: u8, layout: object.Layout, _pad: u32 = 0 };
 pub const FixnumAddImm = packed struct(u64) { op: Op, dst: u8, src: u8, imm: i16, _pad: u24 = 0 };
 /// Same bits as `Mov`, deliberately a different type: a push names two stack
@@ -2343,7 +2354,7 @@ pub const Encoded = union(Op) {
     tst: Mov,
     eql: Eql,
     islayout: IsLayout,
-    guardlayout: GuardLayout,
+    guardtype: GuardType,
     fixaddi: FixnumAddImm,
     defmethod: Def,
     defsmethod: DefS,
@@ -2417,7 +2428,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .tst => .{ .tst = @bitCast(word) },
         .eql => .{ .eql = @bitCast(word) },
         .islayout => .{ .islayout = @bitCast(word) },
-        .guardlayout => .{ .guardlayout = @bitCast(word) },
+        .guardtype => .{ .guardtype = @bitCast(word) },
         .fixaddi => .{ .fixaddi = @bitCast(word) },
         .defmethod => .{ .defmethod = @bitCast(word) },
         .defsmethod => .{ .defsmethod = @bitCast(word) },
@@ -2610,7 +2621,7 @@ const Pools = struct {
                 .rhs = try p.reg(x.rhs),
             }),
             .islayout => |x| @bitCast(IsLayout{ .op = .islayout, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .layout = x.layout }),
-            .guardlayout => |x| @bitCast(GuardLayout{ .op = .guardlayout, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .layout = x.layout }),
+            .guardtype => |x| @bitCast(GuardType{ .op = .guardtype, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .types = x.types.toBits() }),
             .fixaddi => |x| @bitCast(FixnumAddImm{
                 .op = .fixaddi,
                 .dst = try p.reg(x.dst),
@@ -3087,7 +3098,7 @@ fn toLir(rt: *Runtime, iseq: *RISeq, word: u64) !lir.LirInsn {
         .tst => |x| .{ .tst = .{ .dst = x.dst, .src = x.src } },
         .eql => |x| .{ .eql = .{ .dst = x.dst, .lhs = x.lhs, .rhs = x.rhs } },
         .islayout => |x| .{ .islayout = .{ .dst = x.dst, .src = x.src, .layout = x.layout } },
-        .guardlayout => |x| .{ .guardlayout = .{ .dst = x.dst, .src = x.src, .layout = x.layout } },
+        .guardtype => |x| .{ .guardtype = .{ .dst = x.dst, .src = x.src, .types = .fromBits(x.types) } },
         .fixaddi => |x| .{ .fixaddi = .{ .dst = x.dst, .src = x.src, .imm = x.imm } },
         .ldrcbase => |x| .{ .ldrcbase = .{ .dst = x.dst, .cref = x.cref } },
         .defmethod => |x| .{ .defmethod = .{

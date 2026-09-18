@@ -2,6 +2,7 @@ const std = @import("std");
 const SymbolId = @import("symbol.zig").SymbolId;
 const ObjectHeader = @import("object.zig").ObjectHeader;
 const Layout = @import("object.zig").Layout;
+const Atom = @import("object.zig").Atom;
 const encoding = @import("encoding.zig");
 const coderange_mod = @import("encoding/coderange.zig");
 const CodeRange = coderange_mod.CodeRange;
@@ -142,6 +143,31 @@ pub const Value = enum(u64) {
 
     pub inline fn isLayout(self: Value, layout: Layout) bool {
         return self.isHeapObject() and self.header().bits.layout == layout;
+    }
+
+    /// Which lattice `Atom` this value is, or null
+    pub inline fn atomOf(self: Value) ?Atom {
+        if (self.isFixnum()) return .fixnum;
+        if (self.isFlonum()) return .flonum;
+        if (self.isSymbol()) return .symbol;
+        if (self.isNil()) return .nil;
+        if (self.isTrue()) return .true_;
+        if (self.isFalse()) return .false_;
+        if (!self.isHeapObject()) return null;
+        return switch (self.header().bits.layout) {
+            .string => .string,
+            .array => .array,
+            .hash => .hash,
+            .class => .class,
+            .module => .module,
+            .object => .object,
+            .exception => .exception,
+            .data => .data,
+            .io => .io,
+            .cref => .cref,
+            .block => .block,
+            else => null,
+        };
     }
 
     pub inline fn isData(self: Value) bool {
@@ -526,4 +552,17 @@ test "heap pointers store verbatim and classify with one test" {
     try testing.expectEqual(@as(*anyopaque, @ptrCast(&obj)), v.asHeapPtr());
     // No tag bits were added: the raw word is exactly the pointer.
     try testing.expectEqual(@intFromPtr(&obj), v.raw());
+}
+
+test "atomOf classifies immediates, which have no Layout" {
+    // A `guardtype` on any of these is exactly what a `guardlayout` could not
+    // express: none of them has an object header to read a layout out of.
+    try std.testing.expectEqual(Atom.fixnum, Value.fromInt(7).atomOf());
+    try std.testing.expectEqual(Atom.nil, Value.qnil.atomOf());
+    try std.testing.expectEqual(Atom.true_, Value.qtrue.atomOf());
+    try std.testing.expectEqual(Atom.false_, Value.qfalse.atomOf());
+
+    // `undef` is not a Ruby value and has no atom, so a guard on it fails
+    // rather than passing by accident.
+    try std.testing.expectEqual(null, Value.qundef.atomOf());
 }

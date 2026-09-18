@@ -2,28 +2,15 @@ const std = @import("std");
 const ir = @import("ir.zig");
 const Insn = ir.InstructionListNode;
 const BasicBlock = @import("basic_block.zig").BasicBlock;
-const Layout = @import("../object.zig").Layout;
+const object = @import("../object.zig");
+const Layout = object.Layout;
 const rbs = @import("rbs_signatures");
 
-pub const Atom = enum {
-    fixnum,
-    flonum,
-    symbol,
-    nil,
-    true_,
-    false_,
-    string,
-    array,
-    hash,
-    class,
-    module,
-    object,
-    exception,
-    data,
-    io,
-    cref,
-    block,
-};
+/// `Atom` and `TypeSet` live in `object.zig`, beside the `Layout` they
+/// generalize: `ir.zig` carries a `TypeSet` in a `guardtype` and the
+/// interpreter checks one against `Value.atomOf`, so the runtime needs them too.
+pub const Atom = object.Atom;
+pub const TypeSet = object.TypeSet;
 
 /// The `Atom` a runtime `Layout` maps to, or `null` when the lattice has no
 /// element for it. Only heap layouts the lattice can prove or refute appear here.
@@ -44,68 +31,6 @@ fn atomForLayout(layout: Layout) ?Atom {
     };
 }
 
-const Atoms = std.EnumSet(Atom);
-
-const falsy: Atoms = .initMany(&.{ .nil, .false_ });
-
-/// An element of the lattice: every type a value might be at runtime.
-pub const TypeSet = struct {
-    atoms: Atoms,
-
-    /// Nothing reaches this value.
-    pub const bottom: TypeSet = .{ .atoms = .empty };
-
-    /// Could be anything.
-    pub const top: TypeSet = .{ .atoms = .full };
-
-    pub fn initOne(atom: Atom) TypeSet {
-        return .{ .atoms = .initOne(atom) };
-    }
-
-    pub fn initMany(atoms: []const Atom) TypeSet {
-        return .{ .atoms = .initMany(atoms) };
-    }
-
-    pub fn meet(self: TypeSet, other: TypeSet) TypeSet {
-        return .{ .atoms = self.atoms.unionWith(other.atoms) };
-    }
-
-    pub fn eql(self: TypeSet, other: TypeSet) bool {
-        return self.atoms.eql(other.atoms);
-    }
-
-    pub fn contains(self: TypeSet, atom: Atom) bool {
-        return self.atoms.contains(atom);
-    }
-
-    pub fn isBottom(self: TypeSet) bool {
-        return self.atoms.count() == 0;
-    }
-
-    pub fn isOnly(self: TypeSet, atom: Atom) bool {
-        return self.atoms.count() == 1 and self.contains(atom);
-    }
-
-    /// The single `Atom` this set contains, or null when it holds zero or more
-    /// than one. Lets a caller key a table on a value's proven type.
-    pub fn singleAtom(self: TypeSet) ?Atom {
-        if (self.atoms.count() != 1) return null;
-        var it = self.atoms.iterator();
-        return it.next().?;
-    }
-
-    pub fn cannotBe(self: TypeSet, atom: Atom) bool {
-        return !self.isBottom() and !self.contains(atom);
-    }
-
-    pub fn definitelyTruthy(self: TypeSet) bool {
-        return !self.isBottom() and self.atoms.intersectWith(falsy).count() == 0;
-    }
-
-    pub fn definitelyFalsy(self: TypeSet) bool {
-        return !self.isBottom() and self.atoms.subsetOf(falsy);
-    }
-};
 
 pub const ReturnRule = struct {
     recv: Atom,
@@ -143,7 +68,7 @@ pub const ReturnTable = struct {
     }
 };
 
-fn atomForClassName(name: []const u8) ?Atom {
+pub fn atomForClassName(name: []const u8) ?Atom {
     const classes = std.StaticStringMap(Atom).initComptime(.{
         // Immediates, and none of them subclassable. `Integer` is `fixnum` for
         // the reason `loadi` is: there is no bignum to fall out to.
@@ -160,7 +85,7 @@ fn atomForClassName(name: []const u8) ?Atom {
     return classes.get(name);
 }
 
-fn typeSetForRbsName(name: []const u8) ?TypeSet {
+pub fn typeSetForRbsName(name: []const u8) ?TypeSet {
     // `bool` is not one class, and RBS writes `nil` for NilClass's one instance.
     if (std.mem.eql(u8, name, "bool")) return .initMany(&.{ .true_, .false_ });
     if (std.mem.eql(u8, name, "nil")) return .initOne(.nil);
@@ -248,10 +173,12 @@ fn transfer(insn: *Insn, types: []const TypeSet, trusted: bool, returns: ReturnT
             return set;
         },
 
-        inline .dup, .guardlayout => |x| {
+        .dup => |x| {
             const atom = atomForLayout(x.layout) orelse return types[x.in.resolve().id];
             return .initOne(atom);
         },
+
+        .guardtype => |x| return types[x.in.resolve().id].intersect(x.types),
 
         // `loadblock` reads the frame's block slot, which is nil when the caller
         // passed no block. `param_layout` is not a Ruby value at all — it is a
@@ -544,4 +471,49 @@ test "an annotation the lattice has no element for is dropped, not widened" {
     try std.testing.expect(typeSetForRbsName("untyped") == null);
     try std.testing.expect(typeSetForRbsName("self") == null);
     try std.testing.expect(typeSetForRbsName("Integer").?.isOnly(.fixnum));
+}
+
+test "a type guard narrows by intersection rather than overwriting" {
+    const either: TypeSet = .initMany(&.{ .fixnum, .flonum });
+
+    // What the guard proves, met with what was already known.
+    try std.testing.expect(either.intersect(.initOne(.fixnum)).isOnly(.fixnum));
+    try std.testing.expect(either.intersect(.top).eql(either));
+
+    // A guard that contradicts a proven fact is unreachable, and says so. The
+    // old `Layout`-keyed arm returned the guard's own atom here, which claimed a
+    // value the lattice had already ruled out.
+    try std.testing.expect(either.intersect(.initOne(.string)).isBottom());
+    try std.testing.expect(TypeSet.bottom.intersect(.top).isBottom());
+}
+
+test "a type guard can name an immediate, which a Layout cannot" {
+    // The point of keying the guard on `TypeSet`: `Layout` has no entry for any
+    // of these, because none of them has an object header to read one out of.
+    for ([_][]const u8{ "Integer", "Float", "Symbol", "NilClass", "TrueClass", "FalseClass" }) |name| {
+        const set = typeSetForRbsName(name) orelse return error.ImmediateNotNameable;
+        try std.testing.expect(!set.isBottom());
+        const atom = set.singleAtom() orelse return error.NotOneAtom;
+        try std.testing.expect(atomForLayout(.object) != atom);
+    }
+
+    // And the heap classes still resolve, through the same one map.
+    try std.testing.expect(typeSetForRbsName("Array").?.isOnly(.array));
+
+    // `Integer` is one atom today and will be `{fixnum, bignum}` once there is a
+    // bignum; a set-keyed guard absorbs that without changing shape.
+    try std.testing.expect(typeSetForRbsName("Integer").?.isOnly(.fixnum));
+}
+
+test "a set-keyed guard round-trips through an instruction word" {
+    // `interpreter.GuardType` packs the set as a bit mask, so the encoding has
+    // to survive every set the frontend can build, not just singletons.
+    for ([_]TypeSet{
+        .initOne(.fixnum),
+        .initMany(&.{ .true_, .false_ }),
+        .top,
+        .bottom,
+    }) |set| {
+        try std.testing.expect(TypeSet.fromBits(set.toBits()).eql(set));
+    }
 }

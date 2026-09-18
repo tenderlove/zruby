@@ -1696,6 +1696,52 @@ test "next jumps to the loop header" {
 // off. Asserted through the fold it enables rather than by reading the lattice,
 // so it covers the whole path: the comment, `tool/gentypes/main.rb`, the
 // generated module, and `ReturnTable`.
+// An `@rbs self:` annotation naming an immediate. This is what the old
+// `Layout`-keyed guard could not express at all: `rb_class_layout` held only
+// Array/String/Hash, because a fixnum has no object header to carry a layout.
+test "a self annotation on an immediate proves a fold the receiver needs" {
+    const allocator = std.testing.allocator;
+
+    // `succ` folds only when the receiver is proven `.fixnum`, and the only
+    // thing that can prove it here is the annotation. This is what the old
+    // `Layout`-keyed guard could not express at all: `rb_class_layout` held
+    // Array/String/Hash, because a fixnum has no header to carry a layout.
+    const cfg = try compileBuiltinScope(allocator, "<rbs:test>",
+        \\ # @rbs self: Integer
+        \\ def next_one
+        \\   self.succ
+        \\ end
+    );
+    defer cfg.deinit();
+
+    // The annotation guards the method's own `self`, so the guard and the fold
+    // it enables live in the `def`'s scope, not the program's.
+    const body = cfg.children[0];
+
+    var guards: usize = 0;
+    var adds: usize = 0;
+    var calls: usize = 0;
+    for (body.blockList()) |b| {
+        var iter = b.instructionIter(.{});
+        while (iter.next()) |insn| {
+            switch (insn.data) {
+                .guardtype => |x| {
+                    guards += 1;
+                    try std.testing.expect(x.types.isOnly(.fixnum));
+                },
+                .fixnum_add_imm => adds += 1,
+                .call => calls += 1,
+                else => {},
+            }
+        }
+    }
+
+    try std.testing.expectEqual(1, guards);
+    try std.testing.expectEqual(1, adds);
+    // A surviving dispatch would mean the immediate never reached the lattice.
+    try std.testing.expectEqual(0, calls);
+}
+
 test "an RBS annotation types a call no instruction could" {
     const allocator = std.testing.allocator;
 

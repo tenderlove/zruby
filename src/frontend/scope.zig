@@ -12,6 +12,7 @@ const TrackedHeap = effect.TrackedHeap;
 const memory_ssa = @import("memory_ssa.zig");
 const source = @import("../source.zig");
 const Layout = @import("../object.zig").Layout;
+const TypeSet = @import("../object.zig").TypeSet;
 pub const MemoryAccessKind = memory_ssa.MemoryAccessKind;
 pub const MemoryAccess = memory_ssa.MemoryAccess;
 const assert = @import("std").debug.assert;
@@ -729,8 +730,8 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .tst = .{ .in = in } });
     }
 
-    pub fn pushGuardLayout(self: *Scope, in: *Insn, layout: Layout) !*Insn {
-        return try self.pushInsn(.{ .guardlayout = .{ .in = in, .layout = layout } });
+    pub fn pushGuardType(self: *Scope, in: *Insn, types: TypeSet) !*Insn {
+        return try self.pushInsn(.{ .guardtype = .{ .in = in, .types = types } });
     }
 
     pub fn pushIsLayout(self: *Scope, in: *Insn, layout: Layout) !*Insn {
