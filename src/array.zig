@@ -101,6 +101,18 @@ pub const RArray = struct {
         return last;
     }
 
+    /// `Array#shift`: remove and return the first element, or nil when empty. The
+    /// frozen check comes before the empty one, so `[].freeze.shift` raises rather
+    /// than answering nil — CRuby's `rb_ary_shift` checks in that order too.
+    fn arrayShift(rt: *Runtime, recv: Value) Error!Value {
+        if (recv.isFrozen()) return rt.raiseFrozen(recv);
+        const buf = recv.cast(Self).buffer();
+        if (buf.len == 0) return Value.qnil;
+        const front = buf.get(0);
+        buf.behead(1);
+        return front;
+    }
+
     /// `Array#[]=`
     fn arraySet(rt: *Runtime, recv: Value, index: Value, v: Value) Error!Value {
         if (recv.isFrozen()) return rt.raiseFrozen(recv);
@@ -237,6 +249,7 @@ pub const RArray = struct {
         try rt.defineMethod(rt.cArray, "<<", arrayPush);
         try rt.defineMethod(rt.cArray, "dup", arrayDup);
         try rt.defineMethod(rt.cArray, "pop", arrayPop);
+        try rt.defineMethod(rt.cArray, "shift", arrayShift);
         try rt.defineMethod(rt.cArray, "delete", arrayDelete);
         try rt.defineMethod(rt.cArray, "include?", arrayIncludes);
     }
@@ -340,7 +353,18 @@ pub const RArray = struct {
     }
 
     fn ensureCapacity(self: *const RArray, rt: *Runtime, min_cap: usize) !void {
-        if (self.buffer().cap >= min_cap) return;
+        const buf = self.buffer();
+        if (buf.start + min_cap <= buf.cap) return;
+
+        // A `behead` left a gap at the front, and sliding the live range back into it
+        // makes room without allocating. This is what keeps an alternating push/shift
+        // queue from doubling forever. Only worth it while it leaves headroom to push
+        // into, or a full queue would slide on every push; CRuby's rule is the same
+        // `capa >> 6` in `ary_ensure_room_for_push`.
+        if (buf.start > 0 and min_cap <= buf.cap - (buf.cap >> 6)) {
+            buf.slideToFront();
+            return;
+        }
 
         const scope = rt.newScope();
         defer scope.release();
@@ -351,6 +375,7 @@ pub const RArray = struct {
 
         // Allocating the fresh buffer may collect and move `arr`, so read the old
         // buffer's contents only after re-deriving through the handle.
+        // Copying `slice()` also puts the live range back at index 0, normalizing `start`.
         const fresh = scope.holdRef(try ArrayBuffer.init(rt, new_cap));
         const src = arr.ptr().buffer();
         const dst = fresh.get().cast(ArrayBuffer);
@@ -373,13 +398,16 @@ pub const ArrayBuffer = struct {
     /// `RFields`. It lives here rather than on the `RArray` handle, whose one
     /// non-header word is already the buffer pointer. Reallocated with the buffer.
     fields: Value,
+    start: usize,
+
+    const behead_move_max: usize = 16;
 
     /// Allocate an empty buffer with room for `cap` slots. The caller is
     /// responsible for rooting the result before its next allocation
     pub fn init(rt: *Runtime, cap: usize) !Value {
         const words = try rt.heap.allocCell(ArrayBuffer.cellSize(cap));
         const buf: *ArrayBuffer = @ptrCast(words.ptr);
-        buf.* = .{ .header = .{ .bits = .{ .layout = .array_buffer } }, .len = 0, .cap = cap, .fields = Value.qnil };
+        buf.* = .{ .header = .{ .bits = .{ .layout = .array_buffer } }, .len = 0, .cap = cap, .fields = Value.qnil, .start = 0 };
         return Value.fromHeapPtr(buf);
     }
 
@@ -394,37 +422,58 @@ pub const ArrayBuffer = struct {
     }
 
     pub fn slice(self: *ArrayBuffer) []Value {
-        return self.items()[0..self.len];
+        return self.items()[self.start..][0..self.len];
     }
 
     pub fn push(self: *ArrayBuffer, heap: *Heap, v: Value) void {
-        std.debug.assert(self.len < self.cap);
-        heap.writeRef(Value.fromHeapPtr(self), &self.items()[self.len], v);
+        std.debug.assert(self.start + self.len < self.cap);
+        heap.writeRef(Value.fromHeapPtr(self), &self.items()[self.start + self.len], v);
         self.len += 1;
+    }
+
+    pub fn behead(self: *ArrayBuffer, n: usize) void {
+        std.debug.assert(n <= self.len);
+        const survivors = self.len - n;
+        if (self.len < behead_move_max) {
+            // No write barrier: no new reference, only existing ones changing slots.
+            const slots = self.items();
+            std.mem.copyForwards(Value, slots[self.start..][0..survivors], slots[self.start + n ..][0..survivors]);
+            self.len = survivors;
+            return;
+        }
+        self.start += n;
+        self.len = survivors;
+    }
+
+    fn slideToFront(self: *ArrayBuffer) void {
+        if (self.start == 0) return;
+        const slots = self.items();
+        std.mem.copyForwards(Value, slots[0..self.len], slots[self.start..][0..self.len]);
+        self.start = 0;
     }
 
     pub fn truncate(self: *ArrayBuffer, new_len: usize) void {
         std.debug.assert(new_len <= self.len);
         const slots = self.items();
         var i = new_len;
-        while (i < self.len) : (i += 1) slots[i] = Value.qnil;
+        while (i < self.len) : (i += 1) slots[self.start + i] = Value.qnil;
         self.len = new_len;
     }
 
     pub fn get(self: *ArrayBuffer, idx: usize) Value {
         std.debug.assert(idx < self.len); // bounds-checking is the caller's job
-        return self.items()[idx];
+        return self.items()[self.start + idx];
     }
 
     pub fn put(self: *ArrayBuffer, heap: *Heap, idx: usize, v: Value) void {
-        std.debug.assert(idx < self.cap); // `RArray.ensureCapacity` is the caller's job
+        std.debug.assert(self.start + idx < self.cap); // `RArray.ensureCapacity` is the caller's job
 
         const slots = self.items();
         // Writing past the end grows the array, filling the gap with nil (Ruby
         // semantics). nil is an immediate, so those slots need no write barrier.
         var i = self.len;
-        while (i < idx) : (i += 1) slots[i] = Value.qnil;
-        heap.writeRef(Value.fromHeapPtr(self), &slots[idx], v);
+        while (i < idx) : (i += 1) slots[self.start + i] = Value.qnil;
+        heap.writeRef(Value.fromHeapPtr(self), &slots[self.start + idx], v);
         if (idx + 1 > self.len) self.len = idx + 1;
     }
 };
@@ -433,6 +482,149 @@ const testing = std.testing;
 const RClass = @import("class.zig").RClass;
 const RString = @import("string.zig").RString;
 const Process = @import("process.zig").Process;
+
+test "Array#shift removes and answers with the first element" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\x = [1, 2, 3]
+        \\front = x.shift
+        \\[front, x.length, x[0], x[1], x[2]]
+    );
+    const arr = v.cast(RArray);
+    try testing.expectEqual(Value.fromInt(1), try arr.get(0));
+    try testing.expectEqual(Value.fromInt(2), try arr.get(1));
+    try testing.expectEqual(Value.fromInt(2), try arr.get(2));
+    try testing.expectEqual(Value.fromInt(3), try arr.get(3));
+    try testing.expectEqual(Value.qnil, try arr.get(4));
+}
+
+test "Array#shift answers nil once the array is empty" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Draining and shifting again stays nil rather than running the length negative.
+    for ([_][]const u8{
+        "[].shift.nil?",
+        "x = [1]; x.shift; x.shift.nil?",
+        "x = [1]; x.shift; x.shift; x.length.equal?(0)",
+    }) |src| {
+        try testing.expectEqual(Value.qtrue, try vm.evalString(mem, src));
+    }
+}
+
+test "Array#shift raises on a frozen array, empty or not" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // The modify check comes first, so an empty frozen array raises instead of
+    // answering nil. Unlike `delete`, which only raises when it would remove one.
+    const empty = try vm.expectRaises(mem, vm.eFrozenError(), "[].freeze.shift");
+    try testing.expectEqualStrings("can't modify frozen Array", empty.getMessage().?.slice());
+
+    const full = try vm.expectRaises(mem, vm.eFrozenError(), "[1].freeze.shift");
+    try testing.expectEqualStrings("can't modify frozen Array", full.getMessage().?.slice());
+}
+
+test "Array#shift keeps its order across both of its strategies" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // 20 elements: the early shifts bump `start`, and once the length falls under
+    // `behead_move_max` the survivors move instead. Both paths run in this one walk.
+    const arr = (try vm.evalString(mem,
+        \\x = []
+        \\20.times { |i| x << i }
+        \\10.times { x.shift }
+        \\x
+    )).cast(RArray);
+
+    try testing.expectEqual(10, arr.len());
+    var i: i64 = 0;
+    while (i < 10) : (i += 1) {
+        try testing.expectEqual(Value.fromInt(i + 10), try arr.get(i));
+    }
+    try testing.expectEqual(Value.qnil, try arr.get(10));
+}
+
+test "a push/shift queue reuses the space the shifts freed" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // One in, one out, a thousand times. `start` creeps toward the end of the buffer
+    // and the live range slides back to the front when the tail runs out.
+    const arr = (try vm.evalString(mem,
+        \\q = [1, 2, 3]
+        \\1000.times { |i| q << i; q.shift }
+        \\q
+    )).cast(RArray);
+
+    try testing.expectEqual(3, arr.len());
+    try testing.expectEqual(Value.fromInt(997), try arr.get(0));
+    try testing.expectEqual(Value.fromInt(998), try arr.get(1));
+    try testing.expectEqual(Value.fromInt(999), try arr.get(2));
+    // Bounded: without the slide-back the buffer would have doubled past 1000.
+    try testing.expect(arr.buffer().cap < 64);
+}
+
+test "the offset a shift leaves behind is invisible to the rest of Array" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // One shift of a 20-element array moves `start` without moving the survivors.
+    // Everything else works in logical indices and must not notice the difference.
+    const v = try vm.evalString(mem,
+        \\x = []
+        \\20.times { |i| x << i }
+        \\x.shift
+        \\y = x.dup
+        \\x[25] = 99
+        \\[x.length, x[0], x[18], x[20].nil?, x[25], x.include?(1), x.include?(0),
+        \\ y.length, y[0], y[18], y.first]
+    );
+    const arr = v.cast(RArray);
+    try testing.expectEqual(Value.fromInt(26), try arr.get(0)); // grown by `x[25] =`
+    try testing.expectEqual(Value.fromInt(1), try arr.get(1));
+    try testing.expectEqual(Value.fromInt(19), try arr.get(2));
+    try testing.expectEqual(Value.qtrue, try arr.get(3)); // the gap the grow left
+    try testing.expectEqual(Value.fromInt(99), try arr.get(4));
+    try testing.expectEqual(Value.qtrue, try arr.get(5));
+    try testing.expectEqual(Value.qfalse, try arr.get(6)); // 0 was shifted off
+    // `dup` copies the live range, so the copy starts back at offset 0.
+    try testing.expectEqual(Value.fromInt(19), try arr.get(7));
+    try testing.expectEqual(Value.fromInt(1), try arr.get(8));
+    try testing.expectEqual(Value.fromInt(19), try arr.get(9));
+    try testing.expectEqual(Value.fromInt(1), try arr.get(10));
+}
+
+test "Array#delete compacts correctly on an array that has been shifted" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // `delete` walks and compacts in place, so it has to respect the offset.
+    const v = try vm.evalString(mem,
+        \\x = []
+        \\20.times { |i| x << i }
+        \\x.shift
+        \\removed = x.delete(5)
+        \\[removed, x.length, x[0], x[3], x[4], x.include?(5)]
+    );
+    const arr = v.cast(RArray);
+    try testing.expectEqual(Value.fromInt(5), try arr.get(0));
+    try testing.expectEqual(Value.fromInt(18), try arr.get(1));
+    try testing.expectEqual(Value.fromInt(1), try arr.get(2));
+    try testing.expectEqual(Value.fromInt(4), try arr.get(3));
+    try testing.expectEqual(Value.fromInt(6), try arr.get(4));
+    try testing.expectEqual(Value.qfalse, try arr.get(5));
+}
 
 test "Array#delete removes every match and answers with the last one removed" {
     const mem = testing.allocator;
