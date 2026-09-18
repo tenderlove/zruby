@@ -13,8 +13,82 @@ const Error = runtime.Error;
 
 pub const RString = struct {
     header: ObjectHeader,
+    // While embedded (the common case): `capa`/`len` describe the inline bytes at
+    // offset 32. After evacuation the words are repurposed — `capa` (offset 16)
+    // becomes the ivar `RFields` pointer once spilled, matching a generic object's
+    // `fieldSlots()[0]`; `len` (offset 24) becomes the byte-buffer pointer. The
+    // original embedded length moves to the first (now dead) byte word so the
+    // collector can still size the cell.
     capa: usize,
     len: usize,
+
+    /// Floor for every string cell, so the first byte word survives evacuation to
+    /// hold the original length. Below this a tiny string would have no room for it.
+    const min_cell = @sizeOf(RString) + @sizeOf(usize);
+
+    pub fn isEvacuated(self: *const RString) bool {
+        return self.header.bits.payload.string.evacuated == 1;
+    }
+
+    /// The out-of-line byte buffer of an evacuated string: an ordinary embedded
+    /// string parked in the `len` word. Only meaningful once `isEvacuated`.
+    fn ext(self: *const RString) *RString {
+        const v: Value = @enumFromInt(self.len);
+        return v.cast(RString);
+    }
+
+    /// Live byte length, wherever the bytes currently live.
+    pub fn byteLen(self: *const RString) usize {
+        return if (self.isEvacuated()) self.ext().len else self.len;
+    }
+
+    /// The byte count the cell was *allocated* for — what sizes it for the
+    /// collector. While embedded that is `capa` (== `len` for a literal, but larger
+    /// for an over-allocated backing buffer); after evacuation the handle's `capa`
+    /// word is repurposed, so the original length is read from the first dead byte
+    /// word instead.
+    pub fn allocLen(self: *const RString) usize {
+        if (!self.isEvacuated()) return self.capa;
+        const base: [*]const u8 = @ptrCast(self);
+        return @as(*const usize, @ptrCast(@alignCast(base + @sizeOf(RString)))).*;
+    }
+
+    /// Doubling growth, matching `ArrayBuffer`: the smallest capacity that holds
+    /// `need`, doubling up from `from` (the current capacity).
+    fn grownCapacity(from: usize, need: usize) usize {
+        var cap = @max(from, 1);
+        while (cap < need) cap *= 2;
+        return cap;
+    }
+
+    /// A fresh classless embedded buffer holding `src`'s bytes with `cap` bytes of
+    /// capacity (`cap >= src` length). It is storage, not a Ruby object.
+    fn initBuffer(rt: *Runtime, src: Value, cap: usize) !Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const from = scope.hold(RString, src);
+        const enc = src.encodingIndex();
+        const cr = src.cachedCoderange();
+        const len = from.ptr().byteLen();
+        std.debug.assert(cap >= len);
+
+        const words = try rt.heap.allocCell(RString.cellSize(cap));
+        const obj: *RString = @ptrCast(words.ptr);
+        obj.* = .{
+            .header = .{ .bits = .{ .layout = .string, .payload = .{ .string = .{ .encoding = @backingInt(enc) } } }, .class = Value.absent },
+            .len = len,
+            .capa = cap,
+        };
+        const dst: [*]u8 = @ptrFromInt(@intFromPtr(obj) + @sizeOf(RString));
+        @memcpy(dst[0..len], from.ptr().slice());
+        obj.header.bits.payload.string.coderange = cr;
+        return Value.fromHeapPtr(obj);
+    }
+
+    fn setOrigLen(self: *RString, n: usize) void {
+        const base: [*]u8 = @ptrCast(self);
+        @as(*usize, @ptrCast(@alignCast(base + @sizeOf(RString)))).* = n;
+    }
 
     fn stringAlloc(rt: *Runtime, class: Value) Error!Value {
         return RString.init(rt, "", class);
@@ -27,7 +101,7 @@ pub const RString = struct {
     pub fn hashOf(v: Value) u64 {
         const h = object.memHash(v.cast(RString).slice());
         const idx = v.encodingIndex();
-        if (v.cast(RString).len == 0 or idx == .ascii_8bit or v.asciiOnly()) return h;
+        if (v.cast(RString).byteLen() == 0 or idx == .ascii_8bit or v.asciiOnly()) return h;
         return object.mix64(h ^ @as(u64, @backingInt(idx)));
     }
 
@@ -73,7 +147,7 @@ pub const RString = struct {
         const lhs = scope.hold(RString, recv);
         const rhs = scope.hold(RString, other);
 
-        const total = lhs.ptr().len + rhs.ptr().len;
+        const total = lhs.ptr().byteLen() + rhs.ptr().byteLen();
         const str = try RString.initSizedBuffer(rt, total, rt.cString);
 
         // Derive the slices only now, from the (possibly-moved) handles. Nothing
@@ -102,7 +176,53 @@ pub const RString = struct {
 
     /// `String#bytesize`
     fn strBytesize(_: *Runtime, recv: Value) Error!Value {
-        return Value.fromInt(@intCast(recv.cast(RString).len));
+        return Value.fromInt(@intCast(recv.cast(RString).byteLen()));
+    }
+
+    fn strConcatBang(rt: *Runtime, recv: Value, other: Value) Error!Value {
+        if (recv.isFrozen()) return rt.raiseFrozen(recv);
+        // Integer (codepoint) and other coercions are TODO; String only for now.
+        if (!other.isString()) {
+            return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(other)});
+        }
+
+        const enc = try encoding.check(rt, recv, other);
+        const cr = encoding.coderange.mix(recv.coderange(), other.coderange());
+
+        const scope = rt.newScope();
+        defer scope.release();
+        const held = scope.hold(RString, recv);
+        const rhs = scope.hold(RString, other);
+
+        if (!held.ptr().isEvacuated()) try RString.evacuate(rt, held.get());
+
+        const buf = held.ptr().ext();
+        const used = buf.len;
+        const add = rhs.ptr().byteLen();
+        const need = used + add;
+
+        if (buf.capa >= need) {
+            // Room to spare: append in place. No allocation, so nothing moves.
+            const dst: [*]u8 = @ptrFromInt(@intFromPtr(buf) + @sizeOf(RString) + used);
+            @memcpy(dst[0..add], rhs.ptr().slice());
+            buf.len = need;
+        } else {
+            // Grow the buffer by doubling, copy both halves, and repoint the handle;
+            // the old buffer is now unreachable.
+            const fresh = scope.holdRef(try RString.initSizedBuffer(rt, grownCapacity(buf.capa, need), Value.absent));
+            const a = held.ptr().ext().slice(); // re-derived after the allocation
+            const b = rhs.ptr().slice();
+            const dst: [*]u8 = @ptrFromInt(fresh.get().raw() + @sizeOf(RString));
+            @memcpy(dst[0..a.len], a);
+            @memcpy(dst[a.len..][0..b.len], b);
+            fresh.get().cast(RString).len = need;
+            rt.heap.writeRef(held.get(), @ptrCast(&held.ptr().len), fresh.get());
+        }
+
+        // Encoding/coderange live on the handle, not the buffer.
+        held.get().setEncodingIndex(enc);
+        held.get().setCoderange(cr);
+        return held.get();
     }
 
     /// `String#[]` — `str[i]`, `str[i, len]`, and `str[other]`.
@@ -295,6 +415,8 @@ pub const RString = struct {
         try rt.defineMethod(rt.cString, "==", strEql);
         try rt.defineMethod(rt.cString, "%", strFormat);
         try rt.defineMethod(rt.cString, "+", strPlus);
+        try rt.defineMethod(rt.cString, "<<", strConcatBang);
+        try rt.defineMethod(rt.cString, "concat", strConcatBang);
         try rt.defineMethod(rt.cString, "length", strLength);
         try rt.defineMethod(rt.cString, "size", strLength);
         try rt.defineMethod(rt.cString, "bytesize", strBytesize);
@@ -475,7 +597,7 @@ pub const RString = struct {
         const from = scope.hold(RString, src);
         const cls = scope.holdRef(class);
 
-        const len = from.ptr().len;
+        const len = from.ptr().byteLen();
         const enc = src.encodingIndex();
         const cr = src.cachedCoderange();
         const words = try rt.heap.allocCell(RString.cellSize(len));
@@ -496,12 +618,33 @@ pub const RString = struct {
     /// Total heap-cell size for a string of `len` bytes, rounded up so the
     /// next object stays aligned.
     pub fn cellSize(len: usize) usize {
-        return std.mem.alignForward(usize, @sizeOf(RString) + len, @alignOf(RString));
+        return std.mem.alignForward(usize, @max(@sizeOf(RString) + len, min_cell), @alignOf(RString));
     }
 
     pub fn slice(self: *const RString) []const u8 {
+        if (self.isEvacuated()) return self.ext().slice();
         const base: [*]const u8 = @ptrCast(self);
         return (base + @sizeOf(RString))[0..self.len];
+    }
+
+    pub fn evacuate(rt: *Runtime, recv: Value) !void {
+        if (recv.cast(RString).isEvacuated()) return;
+
+        const scope = rt.newScope();
+        defer scope.release();
+        const held = scope.hold(RString, recv);
+
+        const orig_len = held.ptr().len;
+        // The backing buffer is over-allocated from birth (doubling), so the append
+        // that usually triggers evacuation, and the ones after it, land in place.
+        const buf = scope.holdRef(try RString.initBuffer(rt, held.get(), grownCapacity(1, orig_len)));
+
+        const obj = held.ptr();
+        // The bytes are dead now, so the first byte word can hold the original
+        // length; then `len` becomes the buffer pointer and the flag flips.
+        obj.setOrigLen(orig_len);
+        rt.heap.writeRef(held.get(), @ptrCast(&obj.len), buf.get());
+        obj.header.bits.payload.string.evacuated = 1;
     }
 };
 

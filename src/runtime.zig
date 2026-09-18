@@ -729,12 +729,17 @@ pub const Runtime = struct {
 
     pub fn ivarSet(self: *Runtime, recv: Value, name: SymbolId, val: Value) Error!void {
         if (recv.isFrozen()) return self.raiseFrozen(recv);
-        if (recv.header().shape().layout == .side_table) return error.NotImplemented;
 
         const scope = self.newScope();
         defer scope.release();
         const obj = scope.hold(ObjectHeader, recv);
         const held = scope.holdRef(val);
+
+        if (obj.ptr().shape().layout == .side_table) {
+            if (obj.get().isString()) {
+                try self.stringPrepareFields(obj.get());
+            } else return error.NotImplemented;
+        }
 
         // The tree allocates from `self.mem`, not the object heap, so resolving the
         // name cannot move `obj` — only `ensureFields` below can.
@@ -757,6 +762,28 @@ pub const Runtime = struct {
             word.id = id;
             obj.ptr().setShape(word);
         }
+    }
+
+    /// Ready a string to hold ivars: evacuate its bytes off the cell, then make it
+    /// a spilled object whose `fieldSlots()[0]` (the freed `capa` word) points at a
+    /// fresh `RFields`. From here `ivarSet`'s generic path takes over.
+    fn stringPrepareFields(self: *Runtime, recv: Value) !void {
+        const scope = self.newScope();
+        defer scope.release();
+        // Held before `evacuate`, which allocates and so may relocate the string.
+        const obj = scope.hold(ObjectHeader, recv);
+
+        try RString.evacuate(self, obj.get());
+
+        const fields = scope.holdRef(try RFields.init(self, 1));
+
+        // Publish the spilled shape first, so `fieldSlots()[0]` names the slot we
+        // then install the `RFields` pointer into.
+        var word = obj.ptr().shape();
+        word.layout = .spilled;
+        word.capacity = 1;
+        obj.ptr().setShape(word);
+        self.heap.writeRef(obj.get(), &obj.ptr().fieldSlots()[0], fields.get());
     }
 
     fn ensureFields(self: *Runtime, obj: handle.Local(ObjectHeader), index: u8) !void {

@@ -195,7 +195,7 @@ pub const ObjectHeader = extern struct {
 
     pub const Payload = packed union {
         raw: u16,
-        string: packed struct(u16) { encoding: u8, coderange: CodeRange = .unknown, _rest: u6 = 0 },
+        string: packed struct(u16) { encoding: u8, coderange: CodeRange = .unknown, evacuated: u1 = 0, _rest: u5 = 0 },
         fields: packed struct(u16) { cap: u8, _rest: u8 = 0 },
         /// `enc` is what the compiled pattern was built for, which `prepare` can
         /// change; the source string keeps the literal's own encoding.
@@ -526,7 +526,7 @@ fn baseSizeOf(v: Value) usize {
     return switch (v.header().bits.layout) {
         // Variable-length: header + inline chars/slots. This is why
         // `get_current_size` exists — the size isn't a compile-time constant.
-        .string => RString.cellSize(v.cast(RString).len),
+        .string => RString.cellSize(v.cast(RString).allocLen()),
         .array_buffer => ArrayBuffer.cellSize(v.cast(ArrayBuffer).cap),
         // The array handle is a fixed two-word cell; its elements live in the
         // separately-sized buffer above.
@@ -581,7 +581,13 @@ pub fn forEachReference(
     if (header.class.isHeapObject()) visit(ctx, &header.class);
 
     switch (header.bits.layout) {
-        .string => {}, // raw bytes — nothing to trace
+        .string => {
+            const s = v.cast(RString);
+            if (s.isEvacuated()) {
+                visit(ctx, @ptrCast(&s.len));
+                if (header.bits.shape.layout == .spilled) visit(ctx, @ptrCast(&s.capa));
+            }
+        },
         .io => {}, // just an fd — no Ruby references
         // The pattern source; the compiled `regex_t` is malloc'd, not a cell.
         .regexp => {

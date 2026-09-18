@@ -259,7 +259,7 @@ pub const Value = enum(u64) {
     }
 
     pub fn comparableTo(self: Value, other: Value) bool {
-        if (self.cast(RString).len == 0 or other.cast(RString).len == 0) return true;
+        if (self.cast(RString).byteLen() == 0 or other.cast(RString).byteLen() == 0) return true;
         const ia = self.encodingIndex();
         const ib = other.encodingIndex();
         if (ia == ib) return true;

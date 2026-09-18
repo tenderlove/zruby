@@ -69,8 +69,8 @@ pub fn compatible(a: Value, b: Value) ?Index {
     const ib = b.encodingIndex();
     if (ia == ib) return ia;
 
-    if (b.cast(RString).len == 0) return ia;
-    if (a.cast(RString).len == 0) {
+    if (b.cast(RString).byteLen() == 0) return ia;
+    if (a.cast(RString).byteLen() == 0) {
         return if (get(ia).asciiCompatible() and b.asciiOnly()) ia else ib;
     }
     if (!get(ia).asciiCompatible() or !get(ib).asciiCompatible()) return null;

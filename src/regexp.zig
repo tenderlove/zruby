@@ -917,7 +917,7 @@ fn mdPreMatch(rt: *Runtime, recv: Value) Error!Value {
 fn mdPostMatch(rt: *Runtime, recv: Value) Error!Value {
     const md = try castMatchData(rt, recv);
     _, const end = md.range(0).?;
-    return RString.substr(rt, md.str, end, md.str.cast(RString).len - end);
+    return RString.substr(rt, md.str, end, md.str.cast(RString).byteLen() - end);
 }
 
 fn mdBegin(rt: *Runtime, recv: Value, arg: Value) Error!Value {
