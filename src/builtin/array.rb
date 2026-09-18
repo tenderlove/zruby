@@ -21,6 +21,11 @@ class Array
     self
   end
 
+  #: () -> untyped
+  def first
+    self[0]
+  end
+
   #: () -> String
   def inspect
     seen = Set.new
