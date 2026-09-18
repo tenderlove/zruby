@@ -224,8 +224,17 @@ pub const ObjectHeader = extern struct {
         return items[0..self.shape().capacity];
     }
 
+    /// The `ArrayBuffer` an array's ivars hang off. The handle's only non-header
+    /// word is the buffer pointer, so the `RFields` lives one hop further out.
+    fn arrayBuffer(self: *ObjectHeader) *ArrayBuffer {
+        return @as(*RArray, @ptrCast(self)).buf.cast(ArrayBuffer);
+    }
+
     /// The cell this receiver's fields live in: itself, or its `RFields`.
     pub fn fieldsOwner(self: *ObjectHeader) Value {
+        // Arrays keep the `RFields` in their buffer, not at `fieldSlots()[0]`
+        // (which is the buffer pointer). Called only once the cell exists.
+        if (self.bits.layout == .array) return arrayBuffer(self).fields;
         return switch (self.shape().layout) {
             .embedded => Value.fromHeapPtr(self),
             .spilled => self.fieldSlots()[0],
@@ -235,6 +244,12 @@ pub const ObjectHeader = extern struct {
     }
 
     pub fn fieldsBase(self: *ObjectHeader) []Value {
+        if (self.bits.layout == .array) {
+            const f = arrayBuffer(self).fields;
+            // Nil before the first ivar: an empty base, so `ensureFields` grows it.
+            if (!f.isHeapObject()) return @constCast(&[_]Value{});
+            return f.cast(RFields).slots();
+        }
         return switch (self.shape().layout) {
             .embedded => self.fieldSlots(),
             .spilled => self.fieldSlots()[0].cast(RFields).slots(),
@@ -641,7 +656,10 @@ pub fn forEachReference(
             if (r.end.isHeapObject()) visit(ctx, &r.end);
         },
         .array_buffer => {
-            for (v.cast(ArrayBuffer).slice()) |*slot| {
+            const buf = v.cast(ArrayBuffer);
+            // The array's ivars hang off the buffer, so they are reached here.
+            if (buf.fields.isHeapObject()) visit(ctx, &buf.fields);
+            for (buf.slice()) |*slot| {
                 if (slot.isHeapObject()) visit(ctx, slot);
             }
         },

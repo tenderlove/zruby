@@ -358,6 +358,8 @@ pub const RArray = struct {
             rt.heap.writeRef(fresh.get(), &dst.items()[i], elem);
         }
         dst.len = src.len;
+        // The ivars ride along: they belong to the array, not this particular buffer.
+        if (src.fields.isHeapObject()) rt.heap.writeRef(fresh.get(), &dst.fields, src.fields);
 
         rt.heap.writeRef(arr.get(), &arr.ptr().buf, fresh.get());
     }
@@ -367,13 +369,17 @@ pub const ArrayBuffer = struct {
     header: ObjectHeader,
     len: usize,
     cap: usize,
+    /// The array's instance variables: nil until the first ivar is set, then an
+    /// `RFields`. It lives here rather than on the `RArray` handle, whose one
+    /// non-header word is already the buffer pointer. Reallocated with the buffer.
+    fields: Value,
 
     /// Allocate an empty buffer with room for `cap` slots. The caller is
     /// responsible for rooting the result before its next allocation
     pub fn init(rt: *Runtime, cap: usize) !Value {
         const words = try rt.heap.allocCell(ArrayBuffer.cellSize(cap));
         const buf: *ArrayBuffer = @ptrCast(words.ptr);
-        buf.* = .{ .header = .{ .bits = .{ .layout = .array_buffer } }, .len = 0, .cap = cap };
+        buf.* = .{ .header = .{ .bits = .{ .layout = .array_buffer } }, .len = 0, .cap = cap, .fields = Value.qnil };
         return Value.fromHeapPtr(buf);
     }
 

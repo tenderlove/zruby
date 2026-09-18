@@ -4,6 +4,7 @@ const Value = @import("value.zig").Value;
 const RString = @import("string.zig").RString;
 const RClass = @import("class.zig").RClass;
 const RArray = @import("array.zig").RArray;
+const ArrayBuffer = @import("array.zig").ArrayBuffer;
 const RRange = @import("range.zig").RRange;
 const RMethod = @import("method.zig").RMethod;
 const RMethodDef = @import("method.zig").RMethodDef;
@@ -739,6 +740,10 @@ pub const Runtime = struct {
             // No field storage yet.
             if (obj.get().isString()) {
                 try self.stringPrepareFields(obj.get());
+            } else if (obj.get().isArray()) {
+                var word = obj.ptr().shape();
+                word.layout = .spilled;
+                obj.ptr().setShape(word);
             } else return error.NotImplemented;
         }
 
@@ -804,6 +809,14 @@ pub const Runtime = struct {
             const src = obj.ptr().fieldsBase();
             const dst = fresh.get().cast(RFields).slots();
             for (src, dst[0..src.len]) |v, *slot| self.heap.writeRef(fresh.get(), slot, v);
+        }
+
+        // An array keeps its `RFields` in the buffer (its handle has no slot for it),
+        // so there is nothing to clear on the handle and the shape is already spilled.
+        if (obj.get().isArray()) {
+            const buf = @as(*RArray, @ptrCast(obj.ptr())).buf;
+            self.heap.writeRef(buf, &buf.cast(ArrayBuffer).fields, fresh.get());
+            return;
         }
 
         // Clear the slot region before installing the pointer. Slot 0 is about to
