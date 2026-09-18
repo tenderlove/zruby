@@ -550,6 +550,14 @@ pub const ArrayBuffer = struct {
 };
 
 const testing = std.testing;
+
+/// Assert an Array holds exactly these fixnums.
+pub fn expectInts(want: []const i64, got: Value) !void {
+    const arr = got.cast(RArray);
+    try testing.expectEqual(want.len, arr.len());
+    for (want, 0..) |n, i| try testing.expectEqual(Value.fromInt(n), try arr.get(@intCast(i)));
+}
+
 const RClass = @import("class.zig").RClass;
 const RString = @import("string.zig").RString;
 const Process = @import("process.zig").Process;
@@ -595,6 +603,96 @@ test "the Array builtins that walk with a block answer in order" {
     while (i < 4) : (i += 1) {
         try testing.expectEqual(Value.fromInt(i), try cmd.get(i));
     }
+}
+
+test "Enumerable answers from `each` alone, on a class that defines nothing else" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // No Array in sight: the module reaches the elements only by yielding through
+    // `each`. That is what makes these generic rather than Array's own.
+    const v = (try vm.evalString(mem,
+        \\class Countdown
+        \\  include Enumerable
+        \\  def initialize n
+        \\    @n = n
+        \\  end
+        \\  def each
+        \\    i = @n
+        \\    until i.equal? 0
+        \\      yield i
+        \\      i = i.pred
+        \\    end
+        \\    self
+        \\  end
+        \\end
+        \\c = Countdown.new(4)
+        \\[c.to_a, c.map { |x| x * 2 }, c.select { |x| x > 2 }, c.inject { |a, b| a + b },
+        \\ c.first, c.first(2), c.count, c.find { |x| x < 3 }, c.include?(3),
+        \\ c.any? { |x| x > 3 }, c.none? { |x| x > 9 }, c.flat_map { |x| [x, x] }]
+    )).cast(RArray);
+
+    try expectInts(&.{ 4, 3, 2, 1 }, try v.get(0));
+    try expectInts(&.{ 8, 6, 4, 2 }, try v.get(1));
+    try expectInts(&.{ 4, 3 }, try v.get(2));
+    try testing.expectEqual(Value.fromInt(10), try v.get(3));
+    try testing.expectEqual(Value.fromInt(4), try v.get(4));
+    try expectInts(&.{ 4, 3 }, try v.get(5));
+    try testing.expectEqual(Value.fromInt(4), try v.get(6));
+    try testing.expectEqual(Value.fromInt(2), try v.get(7));
+    try testing.expectEqual(Value.qtrue, try v.get(8));
+    try testing.expectEqual(Value.qtrue, try v.get(9));
+    try testing.expectEqual(Value.qtrue, try v.get(10));
+    // One level of flattening, as in CRuby.
+    try expectInts(&.{ 4, 4, 3, 3, 2, 2, 1, 1 }, try v.get(11));
+}
+
+test "Array reaches the Enumerable methods it does not specialize" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // `inject` reads its arguments four ways, and the symbol forms need no block.
+    const v = (try vm.evalString(mem,
+        \\a = [3, 1, 4, 1, 5]
+        \\slices = []
+        \\a.each_slice(2) { |g| slices << g }
+        \\windows = []
+        \\a.each_cons(4) { |w| windows << w }
+        \\[a.inject { |m, x| m + x }, a.inject(100) { |m, x| m + x }, a.inject(:+),
+        \\ a.inject(100, :+), a.reduce(:+), a.reject { |x| x > 2 }, a.partition { |x| x > 2 },
+        \\ a.filter_map { |x| x * 10 if x > 2 }, slices, windows, a.entries, a.to_a.equal?(a)]
+    )).cast(RArray);
+
+    try testing.expectEqual(Value.fromInt(14), try v.get(0));
+    try testing.expectEqual(Value.fromInt(114), try v.get(1));
+    try testing.expectEqual(Value.fromInt(14), try v.get(2));
+    try testing.expectEqual(Value.fromInt(114), try v.get(3));
+    try testing.expectEqual(Value.fromInt(14), try v.get(4));
+    try expectInts(&.{ 1, 1 }, try v.get(5));
+
+    const parts = (try v.get(6)).cast(RArray);
+    try expectInts(&.{ 3, 4, 5 }, try parts.get(0));
+    try expectInts(&.{ 1, 1 }, try parts.get(1));
+
+    try expectInts(&.{ 30, 40, 50 }, try v.get(7));
+
+    // The last slice is short; a window shorter than `n` is never yielded.
+    const slices = (try v.get(8)).cast(RArray);
+    try testing.expectEqual(3, slices.len());
+    try expectInts(&.{ 3, 1 }, try slices.get(0));
+    try expectInts(&.{ 4, 1 }, try slices.get(1));
+    try expectInts(&.{5}, try slices.get(2));
+
+    const windows = (try v.get(9)).cast(RArray);
+    try testing.expectEqual(2, windows.len());
+    try expectInts(&.{ 3, 1, 4, 1 }, try windows.get(0));
+    try expectInts(&.{ 1, 4, 1, 5 }, try windows.get(1));
+
+    try expectInts(&.{ 3, 1, 4, 1, 5 }, try v.get(10));
+    // `Array#to_a` is the specialization: self, not a copy.
+    try testing.expectEqual(Value.qtrue, try v.get(11));
 }
 
 test "Array#join concatenates with the separator, flattening nested arrays" {

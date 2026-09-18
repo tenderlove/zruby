@@ -23,9 +23,31 @@ class Array
     self
   end
 
-  #: () -> untyped
-  def first
-    self[0]
+  #: (*untyped) -> untyped
+  def first *args
+    return self[0] if args.length.equal? 0
+
+    n = args[0]
+    raise ArgumentError, "negative array size" if n < 0
+    limit = n < length ? n : length
+    out = []
+    i = 0
+    until i >= limit
+      out << self[i]
+      i = i.succ
+    end
+    out
+  end
+
+  #: () -> Array
+  def to_a
+    # CRuby's `rb_ary_to_a` answers self for a plain Array; a subclass gets a new
+    # plain one, which is what `Enumerable#to_a` builds.
+    if self.class.equal? Array
+      self
+    else
+      super
+    end
   end
 
   #: () -> bool
@@ -55,18 +77,11 @@ class Array
     false
   end
 
-  #: () ?{ (untyped, Integer) -> void } -> Array
-  def each_with_index
-    i = 0
-    until i >= length
-      yield self[i], i
-      i = i.succ
-    end
-    self
-  end
-
   #: () ?{ (untyped) -> untyped } -> Array
   def map
+    # Same answer as `Enumerable#map`, which this shadows: CRuby would hand back
+    # an Enumerator here.
+    raise NotImplementedError, "Array#map without a block needs Enumerator" unless block_given?
     out = []
     i = 0
     until i >= length

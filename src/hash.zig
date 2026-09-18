@@ -1637,6 +1637,7 @@ fn getPower2(hint: usize) usize {
 
 const testing = std.testing;
 const Process = @import("process.zig").Process;
+const expectInts = @import("array.zig").expectInts;
 
 test "hash: the default value is a slot the collector follows" {
     const mem = testing.allocator;
@@ -2865,6 +2866,37 @@ test "Set: membership goes through hash and eql?, and compare_by_identity switch
         \\s.length
     ));
     try testing.expectEqual(Value.qfalse, try vm.evalString(mem, "Set.new.compare_by_identity?"));
+}
+
+test "Set: `each` plus Enumerable is the whole contract" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // `src/builtin/set.rb` defines `each` and `inspect` and nothing else; every
+    // method below comes from the module.
+    const ret = (try vm.evalString(mem,
+        \\s = Set.new
+        \\s << 1
+        \\s << 2
+        \\s << 3
+        \\s << 2
+        \\[s.map { |x| x * 2 }, s.select { |x| x > 1 }, s.count, s.sum,
+        \\ s.inject { |a, b| a + b }, s.find { |x| x > 1 }, s.to_a, s.first,
+        \\ s.any? { |x| x > 2 }, s.all? { |x| x > 0 }]
+    )).cast(RArray);
+
+    // The duplicate `2` never reaches the block: the walk is over members.
+    try expectInts(&.{ 2, 4, 6 }, try ret.get(0));
+    try expectInts(&.{ 2, 3 }, try ret.get(1));
+    try testing.expectEqual(Value.fromInt(3), try ret.get(2));
+    try testing.expectEqual(Value.fromInt(6), try ret.get(3));
+    try testing.expectEqual(Value.fromInt(6), try ret.get(4));
+    try testing.expectEqual(Value.fromInt(2), try ret.get(5));
+    try expectInts(&.{ 1, 2, 3 }, try ret.get(6));
+    try testing.expectEqual(Value.fromInt(1), try ret.get(7));
+    try testing.expectEqual(Value.qtrue, try ret.get(8));
+    try testing.expectEqual(Value.qtrue, try ret.get(9));
 }
 
 test "Set: deleting answers with the set, delete? with nil on a miss" {
