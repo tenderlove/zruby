@@ -505,7 +505,7 @@ pub const Function = struct {
 
     fn foldTypeTests(mem: std.mem.Allocator, rpo: []const *BasicBlock, trusted: bool) !usize {
         const insn_count = try numberInsns(rpo);
-        const types = try type_lattice.analyze(mem, rpo, insn_count);
+        const types = try type_lattice.analyze(mem, rpo, insn_count, trusted, type_lattice.builtin_return_types);
         defer mem.free(types);
         return type_lattice.fold(rpo, types, trusted);
     }

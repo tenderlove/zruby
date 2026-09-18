@@ -85,6 +85,14 @@ pub const TypeSet = struct {
         return self.atoms.count() == 1 and self.contains(atom);
     }
 
+    /// The single `Atom` this set contains, or null when it holds zero or more
+    /// than one. Lets a caller key a table on a value's proven type.
+    pub fn singleAtom(self: TypeSet) ?Atom {
+        if (self.atoms.count() != 1) return null;
+        var it = self.atoms.iterator();
+        return it.next().?;
+    }
+
     pub fn cannotBe(self: TypeSet, atom: Atom) bool {
         return !self.isBottom() and !self.contains(atom);
     }
@@ -98,7 +106,57 @@ pub const TypeSet = struct {
     }
 };
 
-fn transfer(insn: *Insn, types: []const TypeSet) TypeSet {
+/// A known result type for a `(receiver type, method)` pair. The declarative
+/// stand-in for what an RBS `# @rbs () -> T` return annotation would later feed
+/// in: hard-coded here for now, but `transfer` takes the table as a parameter so
+/// the source can change without touching the analysis.
+pub const ReturnRule = struct { recv: Atom, name: []const u8, result: Atom };
+
+pub const ReturnTable = struct {
+    rules: []const ReturnRule,
+
+    pub fn get(self: ReturnTable, recv: Atom, name: []const u8) ?Atom {
+        for (self.rules) |r| {
+            if (r.recv == recv and std.mem.eql(u8, r.name, name)) return r.result;
+        }
+        return null;
+    }
+
+    pub fn hasName(self: ReturnTable, name: []const u8) bool {
+        for (self.rules) |r| {
+            if (std.mem.eql(u8, r.name, name)) return true;
+        }
+        return false;
+    }
+};
+
+pub const builtin_return_types: ReturnTable = .{ .rules = &.{
+    .{ .recv = .fixnum, .name = "succ", .result = .fixnum },
+    .{ .recv = .fixnum, .name = "pred", .result = .fixnum },
+    .{ .recv = .array, .name = "length", .result = .fixnum },
+    .{ .recv = .string, .name = "length", .result = .fixnum },
+} };
+
+fn trustedCallType(insn: *Insn, types: []const TypeSet, returns: ReturnTable) ?TypeSet {
+    const call = switch (insn.data) {
+        .call => |c| c,
+        else => return null,
+    };
+    if (call.block != null or call.params.len != 0) return null;
+    if (!returns.hasName(call.name)) return null;
+
+    const recv = types[call.recv.resolve().id];
+    if (recv.isBottom()) return .bottom;
+    if (recv.singleAtom()) |a| {
+        if (returns.get(a, call.name)) |r| return .initOne(r);
+    }
+    return .top;
+}
+
+fn transfer(insn: *Insn, types: []const TypeSet, trusted: bool, returns: ReturnTable) TypeSet {
+    if (trusted) {
+        if (trustedCallType(insn, types, returns)) |t| return t;
+    }
     return switch (insn.data) {
         // `loadi` lowers through `fixnum()`, and `fixaddi` asserts the sum still
         // fits — prizm has no bignum to fall out to.
@@ -171,7 +229,7 @@ fn transfer(insn: *Insn, types: []const TypeSet) TypeSet {
     };
 }
 
-pub fn analyze(mem: std.mem.Allocator, rpo: []const *BasicBlock, insn_count: u64) ![]TypeSet {
+pub fn analyze(mem: std.mem.Allocator, rpo: []const *BasicBlock, insn_count: u64, trusted: bool, returns: ReturnTable) ![]TypeSet {
     const types = try mem.alloc(TypeSet, insn_count);
     @memset(types, .bottom);
 
@@ -181,7 +239,7 @@ pub fn analyze(mem: std.mem.Allocator, rpo: []const *BasicBlock, insn_count: u64
         for (rpo) |block| {
             var it = block.instructionIter(.{});
             while (it.next()) |insn| {
-                const next = transfer(insn, types);
+                const next = transfer(insn, types, trusted, returns);
                 if (!next.eql(types[insn.id])) {
                     types[insn.id] = next;
                     changed = true;
@@ -249,6 +307,13 @@ pub fn fold(rpo: []const *BasicBlock, types: []const TypeSet, trusted: bool) usi
                         types[call.params[0].resolve().id].isOnly(.fixnum))
                     {
                         insn.data = .{ .aref = .{ .recv = call.recv, .key = call.params[0] } };
+                        folded += 1;
+                    }
+                    else if (call.params.len == 0 and
+                        std.mem.eql(u8, call.name, "succ") and
+                        types[call.recv.resolve().id].isOnly(.fixnum))
+                    {
+                        insn.data = .{ .fixnum_add_imm = .{ .src = call.recv, .imm = 1 } };
                         folded += 1;
                     }
                 },

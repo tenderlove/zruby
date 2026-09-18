@@ -4,7 +4,7 @@ class Array
     i = 0
     until length == i
       yield self[i]
-      i = Primitive.rb_builtin_fixnum_inc(i)
+      i = i.succ
     end
     self
   end
