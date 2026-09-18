@@ -82,6 +82,16 @@ To build with MMTk, do `zig build -Dgc=mmtk`.
 
 I didn't want to build my own regular expression engine, so ZRuby embeds Onigmo from CRuby.
 
+### Threads
+
+ZRuby doesn't have a GVL.
+Instead, it is single threaded and uses green threads.
+The plan (it's not fully implemented) is to make all IO operations non-blocking and have them call in to the thread scheduler.
+User code will look blocking (so calling `file.read` will look like a blocking operation), but should yield back to the thread scheduler.
+
+When Ractors are supported, they will be the only thing that provides true CPU parallelization.
+Until Ractors are implemented, ZRuby will be more like Node.
+
 ## Getting started
 
 First, clone this repo, then

@@ -73,8 +73,6 @@ pub const RThread = struct {
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineSingletonMethod(rt.cThread, "current", threadCurrent);
         try rt.defineSingletonMethod(rt.cThread, "main", threadMain);
-        // `Thread.new` allocates a `.thread`-layout cell, then runs `Thread#initialize`
-        // (in builtin/thread.rb), which spawns the native thread via a Primitive.
         try rt.defineAllocFunc(rt.cThread, threadAlloc);
     }
 
