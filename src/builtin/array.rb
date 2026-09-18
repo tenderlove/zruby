@@ -26,12 +26,12 @@ class Array
     seen.add(self)
     stack = [[self, 0]]
     out = "["
-    until stack.length == 0
-      frame = stack[stack.length - 1]
+    until stack.length.equal? 0
+      frame = stack[stack.length.pred]
       ary = frame[0]
       idx = frame[1]
       if idx < ary.length
-        frame[1] = idx + 1
+        frame[1] = idx.succ
         out = out + ", " if idx > 0
         item = ary[idx]
         if item.is_a?(Array)
