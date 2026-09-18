@@ -47,10 +47,15 @@ class Integer
       i = 0
       while i < self
         yield i
-        i = i + 1
+        i = i.succ
       end
     end
     self
+  end
+
+  #: (Integer) -> bool
+  def >= other
+    self > other || self.equal?(other)
   end
 
   #: () -> Integer

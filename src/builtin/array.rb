@@ -14,7 +14,7 @@ class Array
   #: () ?{ (untyped) -> void } -> Array
   def each
     i = 0
-    until length.equal? i
+    until i >= length
       yield self[i]
       i = i.succ
     end

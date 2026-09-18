@@ -192,6 +192,7 @@ fn storeTarget(insn: *Insn) ?StoreTarget {
         .islayout,
         .guardtype,
         .alias,
+        .gte,
         => null,
     };
 }

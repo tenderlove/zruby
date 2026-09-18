@@ -119,6 +119,7 @@ pub const LirInsn = union(enum) {
     strconst: struct { owner: Reg, name: []const u8, src: Reg },
     ldrcbase: struct { dst: Reg, cref: Reg },
     tst: struct { dst: Reg, src: Reg },
+    gte: struct { dst: Reg, lhs: Reg, rhs: Reg },
     eql: struct { dst: Reg, lhs: Reg, rhs: Reg },
     islayout: struct { dst: Reg, src: Reg, layout: object.Layout },
     guardtype: struct { dst: Reg, src: Reg, types: object.TypeSet },
@@ -453,6 +454,12 @@ const Op = struct {
             },
             .eql => |l| {
                 const h = node.data.eql;
+                op.addRead(l.lhs, h.lhs);
+                op.addRead(l.rhs, h.rhs);
+                op.setWrite(l.dst, node);
+            },
+            .gte => |l| {
+                const h = node.data.gte;
                 op.addRead(l.lhs, h.lhs);
                 op.addRead(l.rhs, h.rhs);
                 op.setWrite(l.dst, node);
@@ -815,6 +822,11 @@ const LirAssembler = struct {
                 .str = try site.read(x.str),
             } }),
             .concatstring => |x| try self.append(mem, insn, .{ .concatstring = .{
+                .dst = site.write(insn),
+                .lhs = try site.read(x.lhs),
+                .rhs = try site.read(x.rhs),
+            } }),
+            .gte => |x| try self.append(mem, insn, .{ .gte = .{
                 .dst = site.write(insn),
                 .lhs = try site.read(x.lhs),
                 .rhs = try site.read(x.rhs),
@@ -2484,6 +2496,13 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try writeReg(x.src, w);
         },
         .eql => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", ", .{});
+            try writeReg(x.lhs, w);
+            try w.print(", ", .{});
+            try writeReg(x.rhs, w);
+        },
+        .gte => |x| {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
             try writeReg(x.lhs, w);

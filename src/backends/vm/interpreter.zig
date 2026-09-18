@@ -716,6 +716,17 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
+            .gte => {
+                const x: Eql = @bitCast(v.words[pc]);
+                const lhs = regs[x.lhs];
+                const rhs = regs[x.rhs];
+                // FIXME: we need to support bignum
+                std.debug.assert(lhs.isFixnum());
+                std.debug.assert(rhs.isFixnum());
+                regs[x.dst] = Value.fromBool(lhs.toInt() >= rhs.toInt());
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
             .islayout => {
                 const x: IsLayout = @bitCast(v.words[pc]);
                 regs[x.dst] = Value.fromBool(regs[x.src].isLayout(x.layout));
@@ -2352,6 +2363,7 @@ pub const Encoded = union(Op) {
     strconst: SetConstant,
     ldrcbase: CbaseGet,
     tst: Mov,
+    gte: Eql,
     eql: Eql,
     islayout: IsLayout,
     guardtype: GuardType,
@@ -2427,6 +2439,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .ldrcbase => .{ .ldrcbase = @bitCast(word) },
         .tst => .{ .tst = @bitCast(word) },
         .eql => .{ .eql = @bitCast(word) },
+        .gte => .{ .gte = @bitCast(word) },
         .islayout => .{ .islayout = @bitCast(word) },
         .guardtype => .{ .guardtype = @bitCast(word) },
         .fixaddi => .{ .fixaddi = @bitCast(word) },
@@ -2616,6 +2629,12 @@ const Pools = struct {
             .tst => |x| @bitCast(Mov{ .op = .tst, .dst = try p.reg(x.dst), .src = try p.reg(x.src) }),
             .eql => |x| @bitCast(Eql{
                 .op = .eql,
+                .dst = try p.reg(x.dst),
+                .lhs = try p.reg(x.lhs),
+                .rhs = try p.reg(x.rhs),
+            }),
+            .gte => |x| @bitCast(Eql{
+                .op = .gte,
                 .dst = try p.reg(x.dst),
                 .lhs = try p.reg(x.lhs),
                 .rhs = try p.reg(x.rhs),
@@ -3097,6 +3116,7 @@ fn toLir(rt: *Runtime, iseq: *RISeq, word: u64) !lir.LirInsn {
         } },
         .tst => |x| .{ .tst = .{ .dst = x.dst, .src = x.src } },
         .eql => |x| .{ .eql = .{ .dst = x.dst, .lhs = x.lhs, .rhs = x.rhs } },
+        .gte => |x| .{ .gte = .{ .dst = x.dst, .lhs = x.lhs, .rhs = x.rhs } },
         .islayout => |x| .{ .islayout = .{ .dst = x.dst, .src = x.src, .layout = x.layout } },
         .guardtype => |x| .{ .guardtype = .{ .dst = x.dst, .src = x.src, .types = .fromBits(x.types) } },
         .fixaddi => |x| .{ .fixaddi = .{ .dst = x.dst, .src = x.src, .imm = x.imm } },

@@ -171,7 +171,7 @@ fn transfer(insn: *Insn, types: []const TypeSet, trusted: bool, returns: ReturnT
         .loadtrue => .initOne(.true_),
         .loadfalse => .initOne(.false_),
         // Both go through `Value.fromBool`.
-        .tst, .eql, .islayout, .param_given => .initMany(&.{ .true_, .false_ }),
+        .gte, .tst, .eql, .islayout, .param_given => .initMany(&.{ .true_, .false_ }),
         .defined => .initMany(&.{ .string, .nil }),
         .new_array, .gather_rest => .initOne(.array),
         .new_hash => .initOne(.hash),
@@ -330,6 +330,14 @@ pub fn fold(mem: std.mem.Allocator, rpo: []const *BasicBlock, types: []const Typ
                         types[call.params[0].resolve().id].isOnly(.string))
                     {
                         insn.data = .{ .concatstring = .{ .lhs = call.recv, .rhs = call.params[0] } };
+                        folded += 1;
+                    }
+                    else if (call.params.len == 1 and
+                        std.mem.eql(u8, call.name, ">=") and
+                        types[call.recv.resolve().id].isOnly(.fixnum) and
+                        types[call.params[0].resolve().id].isOnly(.fixnum))
+                    {
+                        insn.data = .{ .gte = .{ .lhs = call.recv, .rhs = call.params[0] } };
                         folded += 1;
                     }
                     else if (call.params.len == 1 and
