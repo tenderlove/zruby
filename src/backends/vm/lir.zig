@@ -120,6 +120,10 @@ pub const LirInsn = union(enum) {
     ldrcbase: struct { dst: Reg, cref: Reg },
     tst: struct { dst: Reg, src: Reg },
     gte: struct { dst: Reg, lhs: Reg, rhs: Reg },
+    gt: struct { dst: Reg, lhs: Reg, rhs: Reg },
+    lte: struct { dst: Reg, lhs: Reg, rhs: Reg },
+    lt: struct { dst: Reg, lhs: Reg, rhs: Reg },
+    not: struct { dst: Reg, src: Reg },
     eql: struct { dst: Reg, lhs: Reg, rhs: Reg },
     islayout: struct { dst: Reg, src: Reg, layout: object.Layout },
     guardtype: struct { dst: Reg, src: Reg, types: object.TypeSet },
@@ -460,6 +464,28 @@ const Op = struct {
             },
             .gte => |l| {
                 const h = node.data.gte;
+                op.addRead(l.lhs, h.lhs);
+                op.addRead(l.rhs, h.rhs);
+                op.setWrite(l.dst, node);
+            },
+            .gt => |l| {
+                const h = node.data.gt;
+                op.addRead(l.lhs, h.lhs);
+                op.addRead(l.rhs, h.rhs);
+                op.setWrite(l.dst, node);
+            },
+            .lte => |l| {
+                const h = node.data.lte;
+                op.addRead(l.lhs, h.lhs);
+                op.addRead(l.rhs, h.rhs);
+                op.setWrite(l.dst, node);
+            },
+            .not => |l| {
+                op.addRead(l.src, node.data.not.in);
+                op.setWrite(l.dst, node);
+            },
+            .lt => |l| {
+                const h = node.data.lt;
                 op.addRead(l.lhs, h.lhs);
                 op.addRead(l.rhs, h.rhs);
                 op.setWrite(l.dst, node);
@@ -830,6 +856,25 @@ const LirAssembler = struct {
                 .dst = site.write(insn),
                 .lhs = try site.read(x.lhs),
                 .rhs = try site.read(x.rhs),
+            } }),
+            .gt => |x| try self.append(mem, insn, .{ .gt = .{
+                .dst = site.write(insn),
+                .lhs = try site.read(x.lhs),
+                .rhs = try site.read(x.rhs),
+            } }),
+            .lte => |x| try self.append(mem, insn, .{ .lte = .{
+                .dst = site.write(insn),
+                .lhs = try site.read(x.lhs),
+                .rhs = try site.read(x.rhs),
+            } }),
+            .lt => |x| try self.append(mem, insn, .{ .lt = .{
+                .dst = site.write(insn),
+                .lhs = try site.read(x.lhs),
+                .rhs = try site.read(x.rhs),
+            } }),
+            .not => |x| try self.append(mem, insn, .{ .not = .{
+                .dst = site.write(insn),
+                .src = try site.read(x.in),
             } }),
             .loadsym => |x| try self.append(mem, insn, .{ .ldrsym = .{
                 .dst = site.write(insn),
@@ -2508,6 +2553,32 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try writeReg(x.lhs, w);
             try w.print(", ", .{});
             try writeReg(x.rhs, w);
+        },
+        .gt => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", ", .{});
+            try writeReg(x.lhs, w);
+            try w.print(", ", .{});
+            try writeReg(x.rhs, w);
+        },
+        .lte => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", ", .{});
+            try writeReg(x.lhs, w);
+            try w.print(", ", .{});
+            try writeReg(x.rhs, w);
+        },
+        .lt => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", ", .{});
+            try writeReg(x.lhs, w);
+            try w.print(", ", .{});
+            try writeReg(x.rhs, w);
+        },
+        .not => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", ", .{});
+            try writeReg(x.src, w);
         },
         .islayout => |x| {
             try writeReg(x.dst, w);

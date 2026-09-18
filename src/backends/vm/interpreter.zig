@@ -620,6 +620,7 @@ pub const VM = struct {
     /// entry frame and publish `self.ec.sp`/`self.ec.fp`; this runs until a `leave`
     /// unwinds back to `entry_sp`.
     fn run(self: *VM, entry_sp: usize) Error!Value {
+        @setEvalBranchQuota(2000);
         const regs = &self.ec.regs;
         var fp = self.ec.fp.?;
         var sp = self.ec.sp;
@@ -724,6 +725,45 @@ pub const VM = struct {
                 std.debug.assert(lhs.isFixnum());
                 std.debug.assert(rhs.isFixnum());
                 regs[x.dst] = Value.fromBool(lhs.toInt() >= rhs.toInt());
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
+            .gt => {
+                const x: Eql = @bitCast(v.words[pc]);
+                const lhs = regs[x.lhs];
+                const rhs = regs[x.rhs];
+                // FIXME: we need to support bignum
+                std.debug.assert(lhs.isFixnum());
+                std.debug.assert(rhs.isFixnum());
+                regs[x.dst] = Value.fromBool(lhs.toInt() > rhs.toInt());
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
+            .lte => {
+                const x: Eql = @bitCast(v.words[pc]);
+                const lhs = regs[x.lhs];
+                const rhs = regs[x.rhs];
+                // FIXME: we need to support bignum
+                std.debug.assert(lhs.isFixnum());
+                std.debug.assert(rhs.isFixnum());
+                regs[x.dst] = Value.fromBool(lhs.toInt() <= rhs.toInt());
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
+            .lt => {
+                const x: Eql = @bitCast(v.words[pc]);
+                const lhs = regs[x.lhs];
+                const rhs = regs[x.rhs];
+                // FIXME: we need to support bignum
+                std.debug.assert(lhs.isFixnum());
+                std.debug.assert(rhs.isFixnum());
+                regs[x.dst] = Value.fromBool(lhs.toInt() < rhs.toInt());
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
+            .not => {
+                const x: Mov = @bitCast(v.words[pc]);
+                regs[x.dst] = Value.fromBool(!regs[x.src].isTruthy());
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
@@ -2364,6 +2404,10 @@ pub const Encoded = union(Op) {
     ldrcbase: CbaseGet,
     tst: Mov,
     gte: Eql,
+    gt: Eql,
+    lte: Eql,
+    lt: Eql,
+    not: Mov,
     eql: Eql,
     islayout: IsLayout,
     guardtype: GuardType,
@@ -2440,6 +2484,10 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .tst => .{ .tst = @bitCast(word) },
         .eql => .{ .eql = @bitCast(word) },
         .gte => .{ .gte = @bitCast(word) },
+        .gt => .{ .gt = @bitCast(word) },
+        .lte => .{ .lte = @bitCast(word) },
+        .lt => .{ .lt = @bitCast(word) },
+        .not => .{ .not = @bitCast(word) },
         .islayout => .{ .islayout = @bitCast(word) },
         .guardtype => .{ .guardtype = @bitCast(word) },
         .fixaddi => .{ .fixaddi = @bitCast(word) },
@@ -2627,6 +2675,7 @@ const Pools = struct {
             .alen => |x| @bitCast(Mov{ .op = .alen, .dst = try p.reg(x.dst), .src = try p.reg(x.src) }),
             .mov => |x| @bitCast(Mov{ .op = .mov, .dst = try p.reg(x.dst), .src = try p.reg(x.src) }),
             .tst => |x| @bitCast(Mov{ .op = .tst, .dst = try p.reg(x.dst), .src = try p.reg(x.src) }),
+            .not => |x| @bitCast(Mov{ .op = .not, .dst = try p.reg(x.dst), .src = try p.reg(x.src) }),
             .eql => |x| @bitCast(Eql{
                 .op = .eql,
                 .dst = try p.reg(x.dst),
@@ -2635,6 +2684,24 @@ const Pools = struct {
             }),
             .gte => |x| @bitCast(Eql{
                 .op = .gte,
+                .dst = try p.reg(x.dst),
+                .lhs = try p.reg(x.lhs),
+                .rhs = try p.reg(x.rhs),
+            }),
+            .gt => |x| @bitCast(Eql{
+                .op = .gt,
+                .dst = try p.reg(x.dst),
+                .lhs = try p.reg(x.lhs),
+                .rhs = try p.reg(x.rhs),
+            }),
+            .lte => |x| @bitCast(Eql{
+                .op = .lte,
+                .dst = try p.reg(x.dst),
+                .lhs = try p.reg(x.lhs),
+                .rhs = try p.reg(x.rhs),
+            }),
+            .lt => |x| @bitCast(Eql{
+                .op = .lt,
                 .dst = try p.reg(x.dst),
                 .lhs = try p.reg(x.lhs),
                 .rhs = try p.reg(x.rhs),
@@ -3117,6 +3184,10 @@ fn toLir(rt: *Runtime, iseq: *RISeq, word: u64) !lir.LirInsn {
         .tst => |x| .{ .tst = .{ .dst = x.dst, .src = x.src } },
         .eql => |x| .{ .eql = .{ .dst = x.dst, .lhs = x.lhs, .rhs = x.rhs } },
         .gte => |x| .{ .gte = .{ .dst = x.dst, .lhs = x.lhs, .rhs = x.rhs } },
+        .gt => |x| .{ .gt = .{ .dst = x.dst, .lhs = x.lhs, .rhs = x.rhs } },
+        .lte => |x| .{ .lte = .{ .dst = x.dst, .lhs = x.lhs, .rhs = x.rhs } },
+        .lt => |x| .{ .lt = .{ .dst = x.dst, .lhs = x.lhs, .rhs = x.rhs } },
+        .not => |x| .{ .not = .{ .dst = x.dst, .src = x.src } },
         .islayout => |x| .{ .islayout = .{ .dst = x.dst, .src = x.src, .layout = x.layout } },
         .guardtype => |x| .{ .guardtype = .{ .dst = x.dst, .src = x.src, .types = .fromBits(x.types) } },
         .fixaddi => |x| .{ .fixaddi = .{ .dst = x.dst, .src = x.src, .imm = x.imm } },

@@ -44,6 +44,13 @@ pub const Compiler = struct {
     names: std.AutoHashMapUnmanaged(c.pm_constant_id_t, []const u8) = .empty,
     names_owned: bool = true,
 
+    /// The atom `self` has inside the lexical class currently being compiled, or
+    /// null at the top level / inside a module. A plain builtin `def` with no
+    /// explicit `@rbs self:` inherits this, so `self < 0` in `Integer#times` types
+    /// its receiver as `.fixnum` and folds. Set only for classes whose name maps to
+    /// an atom; saved and restored around each class body.
+    enclosing_self_type: ?TypeSet = null,
+
     pub fn compileFile(allocator: std.mem.Allocator, rt: *Runtime, io: std.Io, path: []const u8) !Value {
         // Read the file source
         const src = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .unlimited);
@@ -1070,6 +1077,10 @@ pub const Compiler = struct {
 
         const class_name = cc.stringFromId(node.*.name);
 
+        const saved_self_type = cc.enclosing_self_type;
+        defer cc.enclosing_self_type = saved_self_type;
+        cc.enclosing_self_type = type_lattice.typeSetForRbsName(class_name);
+
         const scope_node = try prism.pmNewScopeNode(@ptrCast(node));
         const class_scope = try cc.compileScopeNode(scope, &scope_node);
         const body_cfg = try class_scope.cfg(cc.allocator);
@@ -1208,8 +1219,10 @@ pub const Compiler = struct {
             switch (c.PM_NODE_TYPE(ast_node)) {
                 c.PM_PROGRAM_NODE => .initOne(.object),
                 c.PM_DEF_NODE => blk: {
-                    const self_type = prism.annotatedSelfType(cc.parser, ast_node) orelse break :blk null;
-                    break :blk type_lattice.typeSetForRbsName(self_type);
+                    if (prism.annotatedSelfType(cc.parser, ast_node)) |self_type|
+                        break :blk type_lattice.typeSetForRbsName(self_type);
+                    const def_node: *const c.pm_def_node_t = @ptrCast(ast_node);
+                    break :blk if (def_node.*.receiver == null) cc.enclosing_self_type else null;
                 },
                 c.PM_CLASS_NODE => .initOne(.class),
                 c.PM_MODULE_NODE => .initOne(.module),
@@ -1242,13 +1255,8 @@ pub const Compiler = struct {
         scope.origins = cc.origins;
         scope.current_origin = try cc.originOf(ast_node);
 
-        // Every scope gets a "self" as a parameter
-        if (self_types) |t| {
-            const grd = try scope.pushGuardType(try scope.pushGetParam(0), t);
-            try scope.writeVariable("self", scope.currentBlock(), grd);
-        } else {
-            try scope.writeVariable("self", scope.currentBlock(), try scope.pushGetParam(0));
-        }
+        const self_raw = try scope.pushGetParam(0);
+        try scope.writeVariable("self", scope.currentBlock(), self_raw);
 
         const param_base: usize = 1;
 
@@ -1471,6 +1479,11 @@ pub const Compiler = struct {
             if (forwarding) {
                 try scope.writeVariable(fwd_block_local, scope.currentBlock(), try scope.pushLoadBlock());
             }
+        }
+
+        if (self_types) |t| {
+            const grd = try scope.pushGuardType(self_raw, t);
+            try scope.writeVariable("self", scope.currentBlock(), grd);
         }
 
         try scope.writeVariable("%cref", scope.currentBlock(), try scope.pushLoadCref());

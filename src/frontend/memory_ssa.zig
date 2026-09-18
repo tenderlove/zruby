@@ -193,6 +193,10 @@ fn storeTarget(insn: *Insn) ?StoreTarget {
         .guardtype,
         .alias,
         .gte,
+        .gt,
+        .lte,
+        .lt,
+        .not,
         => null,
     };
 }

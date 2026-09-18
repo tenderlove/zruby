@@ -99,6 +99,10 @@ pub const InstructionName = enum {
     islayout,
     guardtype,
     gte,
+    gt,
+    lte,
+    lt,
+    not,
 };
 
 /// Forward iterator over an instruction's value inputs. Up to three fixed
@@ -478,6 +482,25 @@ pub const Instruction = union(InstructionName) {
         rhs: *Insn,
     },
 
+    gt: struct {
+        lhs: *Insn,
+        rhs: *Insn,
+    },
+
+    lte: struct {
+        lhs: *Insn,
+        rhs: *Insn,
+    },
+
+    lt: struct {
+        lhs: *Insn,
+        rhs: *Insn,
+    },
+
+    not: struct {
+        in: *Insn,
+    },
+
     pub fn inputIter(self: Instruction) InputIter {
         var iter: InputIter = .{};
         switch (self) {
@@ -593,6 +616,10 @@ pub const Instruction = union(InstructionName) {
             .phi,
             .tst,
             .gte,
+            .gt,
+            .lte,
+            .lt,
+            .not,
             .islayout,
             .guardtype,
             .fixnum_add_imm,

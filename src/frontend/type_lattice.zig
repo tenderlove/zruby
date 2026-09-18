@@ -171,7 +171,7 @@ fn transfer(insn: *Insn, types: []const TypeSet, trusted: bool, returns: ReturnT
         .loadtrue => .initOne(.true_),
         .loadfalse => .initOne(.false_),
         // Both go through `Value.fromBool`.
-        .gte, .tst, .eql, .islayout, .param_given => .initMany(&.{ .true_, .false_ }),
+        .not, .lt, .lte, .gt, .gte, .tst, .eql, .islayout, .param_given => .initMany(&.{ .true_, .false_ }),
         .defined => .initMany(&.{ .string, .nil }),
         .new_array, .gather_rest => .initOne(.array),
         .new_hash => .initOne(.hash),
@@ -254,6 +254,22 @@ pub fn analyze(mem: std.mem.Allocator, rpo: []const *BasicBlock, insn_count: u64
     return types;
 }
 
+const CallFold = enum { length, equal, index, succ, add, gte, gt, lte, lt, is_a };
+
+const call_folds = std.StaticStringMap(CallFold).initComptime(.{
+    .{ "length", .length },
+    .{ "equal?", .equal },
+    .{ "[]", .index },
+    .{ "succ", .succ },
+    .{ "+", .add },
+    .{ ">=", .gte },
+    .{ ">", .gt },
+    .{ "<=", .lte },
+    .{ "<", .lt },
+    .{ "is_a?", .is_a },
+    .{ "kind_of?", .is_a },
+});
+
 pub fn fold(mem: std.mem.Allocator, rpo: []const *BasicBlock, types: []const TypeSet, trusted: bool) usize {
     var folded: usize = 0;
 
@@ -288,6 +304,7 @@ pub fn fold(mem: std.mem.Allocator, rpo: []const *BasicBlock, types: []const Typ
                 .call => |call| {
                     // Only do call folding on trusted code (code that ignores monkey patches)
                     if (!trusted or call.block != null) continue;
+                    const kind = call_folds.get(call.name) orelse continue;
 
                     // Every rewrite below replaces the call with an op that does not own
                     // a params slice, so the one the `.call` held would leak. `call` is a
@@ -296,60 +313,74 @@ pub fn fold(mem: std.mem.Allocator, rpo: []const *BasicBlock, types: []const Typ
                     const folded_before = folded;
                     defer if (folded != folded_before) mem.free(call.params);
 
-                    if (call.params.len == 0 and
-                        std.mem.eql(u8, call.name, "length") and
-                        types[call.recv.resolve().id].isOnly(.array))
-                    {
-                        insn.data = .{ .alen = .{ .ary = call.recv } };
-                        folded += 1;
-                    }
-                    else if (call.params.len == 1 and
-                        std.mem.eql(u8, call.name, "equal?"))
-                    {
-                        insn.data = .{ .eql = .{ .lhs = call.recv, .rhs = call.params[0] } };
-                        folded += 1;
-                    }
-                    else if (call.params.len == 1 and
-                        std.mem.eql(u8, call.name, "[]") and
-                        types[call.recv.resolve().id].isOnly(.array) and
-                        types[call.params[0].resolve().id].isOnly(.fixnum))
-                    {
-                        insn.data = .{ .aref = .{ .recv = call.recv, .key = call.params[0] } };
-                        folded += 1;
-                    }
-                    else if (call.params.len == 0 and
-                        std.mem.eql(u8, call.name, "succ") and
-                        types[call.recv.resolve().id].isOnly(.fixnum))
-                    {
-                        insn.data = .{ .fixnum_add_imm = .{ .src = call.recv, .imm = 1 } };
-                        folded += 1;
-                    }
-                    else if (call.params.len == 1 and
-                        std.mem.eql(u8, call.name, "+") and
-                        types[call.recv.resolve().id].isOnly(.string) and
-                        types[call.params[0].resolve().id].isOnly(.string))
-                    {
-                        insn.data = .{ .concatstring = .{ .lhs = call.recv, .rhs = call.params[0] } };
-                        folded += 1;
-                    }
-                    else if (call.params.len == 1 and
-                        std.mem.eql(u8, call.name, ">=") and
-                        types[call.recv.resolve().id].isOnly(.fixnum) and
-                        types[call.params[0].resolve().id].isOnly(.fixnum))
-                    {
-                        insn.data = .{ .gte = .{ .lhs = call.recv, .rhs = call.params[0] } };
-                        folded += 1;
-                    }
-                    else if (call.params.len == 1 and
-                        (std.mem.eql(u8, call.name, "is_a?") or std.mem.eql(u8, call.name, "kind_of?")))
-                    {
-                        const arg = call.params[0].resolve();
-                        if (arg.data == .get_constant) {
-                            if (layoutForClassName(arg.data.get_constant.name)) |layout| {
-                                insn.data = .{ .islayout = .{ .in = call.recv, .layout = layout } };
-                                folded += 1;
+                    switch (kind) {
+                        .length => if (call.params.len == 0 and
+                            types[call.recv.resolve().id].isOnly(.array))
+                        {
+                            insn.data = .{ .alen = .{ .ary = call.recv } };
+                            folded += 1;
+                        },
+                        .equal => if (call.params.len == 1) {
+                            insn.data = .{ .eql = .{ .lhs = call.recv, .rhs = call.params[0] } };
+                            folded += 1;
+                        },
+                        .index => if (call.params.len == 1 and
+                            types[call.recv.resolve().id].isOnly(.array) and
+                            types[call.params[0].resolve().id].isOnly(.fixnum))
+                        {
+                            insn.data = .{ .aref = .{ .recv = call.recv, .key = call.params[0] } };
+                            folded += 1;
+                        },
+                        .succ => if (call.params.len == 0 and
+                            types[call.recv.resolve().id].isOnly(.fixnum))
+                        {
+                            insn.data = .{ .fixnum_add_imm = .{ .src = call.recv, .imm = 1 } };
+                            folded += 1;
+                        },
+                        .add => if (call.params.len == 1 and
+                            types[call.recv.resolve().id].isOnly(.string) and
+                            types[call.params[0].resolve().id].isOnly(.string))
+                        {
+                            insn.data = .{ .concatstring = .{ .lhs = call.recv, .rhs = call.params[0] } };
+                            folded += 1;
+                        },
+                        .gte => if (call.params.len == 1 and
+                            types[call.recv.resolve().id].isOnly(.fixnum) and
+                            types[call.params[0].resolve().id].isOnly(.fixnum))
+                        {
+                            insn.data = .{ .gte = .{ .lhs = call.recv, .rhs = call.params[0] } };
+                            folded += 1;
+                        },
+                        .gt => if (call.params.len == 1 and
+                            types[call.recv.resolve().id].isOnly(.fixnum) and
+                            types[call.params[0].resolve().id].isOnly(.fixnum))
+                        {
+                            insn.data = .{ .gt = .{ .lhs = call.recv, .rhs = call.params[0] } };
+                            folded += 1;
+                        },
+                        .lte => if (call.params.len == 1 and
+                            types[call.recv.resolve().id].isOnly(.fixnum) and
+                            types[call.params[0].resolve().id].isOnly(.fixnum))
+                        {
+                            insn.data = .{ .lte = .{ .lhs = call.recv, .rhs = call.params[0] } };
+                            folded += 1;
+                        },
+                        .lt => if (call.params.len == 1 and
+                            types[call.recv.resolve().id].isOnly(.fixnum) and
+                            types[call.params[0].resolve().id].isOnly(.fixnum))
+                        {
+                            insn.data = .{ .lt = .{ .lhs = call.recv, .rhs = call.params[0] } };
+                            folded += 1;
+                        },
+                        .is_a => if (call.params.len == 1) {
+                            const arg = call.params[0].resolve();
+                            if (arg.data == .get_constant) {
+                                if (layoutForClassName(arg.data.get_constant.name)) |layout| {
+                                    insn.data = .{ .islayout = .{ .in = call.recv, .layout = layout } };
+                                    folded += 1;
+                                }
                             }
-                        }
+                        },
                     }
                 },
                 .cond => |c| {
