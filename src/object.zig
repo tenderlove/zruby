@@ -190,7 +190,7 @@ pub const ObjectHeader = extern struct {
         /// Bit 0 `hash_from_address`, bit 1 `has_hash_field` — see `identityHash`.
         flags: u8 = 0,
         payload: Payload = .{ .raw = 0 },
-        shape: ShapeWord = .{ .id = .root, .layout = .side_table },
+        shape: ShapeWord = .{ .id = .root, .layout = .none },
     };
 
     pub const Payload = packed union {
@@ -229,7 +229,8 @@ pub const ObjectHeader = extern struct {
         return switch (self.shape().layout) {
             .embedded => Value.fromHeapPtr(self),
             .spilled => self.fieldSlots()[0],
-            .side_table => unreachable,
+            // No field storage to own: a caller must transition first.
+            .side_table, .none => unreachable,
         };
     }
 
@@ -237,7 +238,7 @@ pub const ObjectHeader = extern struct {
         return switch (self.shape().layout) {
             .embedded => self.fieldSlots(),
             .spilled => self.fieldSlots()[0].cast(RFields).slots(),
-            .side_table => unreachable,
+            .side_table, .none => unreachable,
         };
     }
 };

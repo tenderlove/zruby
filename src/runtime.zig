@@ -735,7 +735,8 @@ pub const Runtime = struct {
         const obj = scope.hold(ObjectHeader, recv);
         const held = scope.holdRef(val);
 
-        if (obj.ptr().shape().layout == .side_table) {
+        if (obj.ptr().shape().layout == .none) {
+            // No field storage yet.
             if (obj.get().isString()) {
                 try self.stringPrepareFields(obj.get());
             } else return error.NotImplemented;

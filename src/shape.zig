@@ -26,6 +26,7 @@ pub const FieldLayout = enum(u2) {
     embedded,
     spilled,
     side_table,
+    none,
 };
 
 pub const ShapeWord = packed struct(u32) {

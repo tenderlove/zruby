@@ -36,7 +36,7 @@ module RubyVM
 
     def id; @id; end
 
-    # `:embedded`, `:spilled` or `:side_table`
+    # `:embedded`, `:spilled`, `:side_table` or `:none`
     def storage; @storage; end
     def capacity; @capacity; end
 
