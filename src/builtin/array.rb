@@ -1,5 +1,16 @@
 class Array
+  # The natives in `src/array.zig`, plus the `to_s` alias below. `[]`, `pop` and
+  # `delete` answer with an element, so they are `untyped` and contribute no row.
+  #
+  # @rbs!
+  #   def length: () -> Integer
+  #   def <<: (untyped) -> Array
+  #   def dup: () -> Array
+  #   def include?: (untyped) -> bool
+  #   def to_s: () -> String
+
   # @rbs self: Array
+  #: () ?{ (untyped) -> void } -> Array
   def each
     i = 0
     until length.equal? i
@@ -9,6 +20,7 @@ class Array
     self
   end
 
+  #: () -> String
   def inspect
     seen = Set.new
     seen.add(self)

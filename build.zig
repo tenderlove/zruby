@@ -139,6 +139,63 @@ fn addOnigmoDir(b: *std.Build, mod: *std.Build.Module, dir: []const u8) void {
     }
 }
 
+/// The builtins' RBS annotations, parsed into the return-type table the type
+/// lattice keys its calls on. See `tool/gentypes/main.rb`.
+///
+/// On the default step, unlike `gen-encodings` below: the annotations sit next
+/// to the methods they describe, so nobody should have to remember to
+/// regenerate. The cost is that `zig build` needs `ruby` with the `prism` and
+/// `rbs` default gems — the same `ruby` the Prism templates already need.
+fn rbsSignatures(b: *std.Build) std.Build.LazyPath {
+    const run = b.addSystemCommand(&.{"ruby"});
+    run.addFileArg(b.path("tool/gentypes/main.rb"));
+    const out = run.addOutputFileArg("rbs_signatures.zig");
+    // `addFileArg` is both the argument and the cache dependency, so editing an
+    // annotation reruns this.
+    for (builtinRubySources(b)) |rel| run.addFileArg(b.path(rel));
+    return out;
+}
+
+/// Every builtin `.rb`, as build-root-relative paths in name order so the
+/// generator's inputs do not shuffle between configures. Scanned rather than
+/// listed because `src/builtins.zig` already keeps the one list that has to be
+/// ordered by hand, and a signature is a fact about a method whatever order it
+/// loads in.
+fn builtinRubySources(b: *std.Build) []const []const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    collectRubySources(b, &names, "src/builtin");
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, c: []const u8) bool {
+            return std.mem.lessThan(u8, a, c);
+        }
+    }.lessThan);
+    return names.items;
+}
+
+fn collectRubySources(b: *std.Build, out: *std.ArrayList([]const u8), rel: []const u8) void {
+    const io = b.graph.io;
+    // Resolved against the build root, not the cwd: a cwd-relative scan finds
+    // nothing from a subdirectory, and finds it silently. See `addPrismSource`.
+    const abs = b.root.joinString(b.allocator, rel) catch @panic("OOM");
+    var dir = std.Io.Dir.cwd().openDir(io, abs, .{ .iterate = true }) catch |err|
+        std.debug.panic("cannot read {s}: {t}", .{ rel, err });
+    defer dir.close(io);
+
+    var it = dir.iterate();
+    while (it.next(io) catch |err|
+        std.debug.panic("cannot walk {s}: {t}", .{ rel, err })) |e|
+    {
+        const child = b.pathJoin(&.{ rel, e.name });
+        switch (e.kind) {
+            .directory => collectRubySources(b, out, child),
+            .file => if (std.mem.endsWith(u8, e.name, ".rb")) {
+                out.append(b.allocator, child) catch @panic("OOM");
+            },
+            else => {},
+        }
+    }
+}
+
 /// Both escapes are mandatory, for the C and for translate-c alike: without them
 /// `onigmo.h` defines a bare `UChar` macro and typedefs `regex_t`, either of
 /// which collides once the header comes into Zig.
@@ -212,6 +269,11 @@ pub fn build(b: *std.Build) void {
 
     const build_options_mod = build_opts.createModule();
 
+    // The lattice's return types, derived from the builtins' RBS annotations.
+    // Imported by `src/frontend/type_lattice.zig`, so every module that reaches
+    // the frontend needs it.
+    const rbs_signatures_mod = b.createModule(.{ .root_source_file = rbsSignatures(b) });
+
     // Standard target options allows the person running `zig build` to choose
     // what target to build for. Here we do not override the defaults, which
     // means any target is allowed, and the default is native. Other options
@@ -229,6 +291,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "build_options", .module = build_options_mod },
+            .{ .name = "rbs_signatures", .module = rbs_signatures_mod },
         },
     });
 
@@ -266,6 +329,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "prism_c", .module = prism_c },
             .{ .name = "onigmo_c", .module = onigmo_c },
             .{ .name = "build_options", .module = build_options_mod },
+            .{ .name = "rbs_signatures", .module = rbs_signatures_mod },
         },
     });
     addPrismGenerated(b, exe_mod, prism_gen);
@@ -325,6 +389,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "prism_c", .module = prism_c },
             .{ .name = "onigmo_c", .module = onigmo_c },
             .{ .name = "build_options", .module = build_options_mod },
+            .{ .name = "rbs_signatures", .module = rbs_signatures_mod },
         },
     });
     addPrismGenerated(b, exe_test_mod, prism_gen);

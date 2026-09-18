@@ -1,8 +1,31 @@
 class String
+  # The natives in `src/string.zig`. `[]` and the match methods answer with a
+  # String *or* nil and the regexp methods with whatever the block returned, so
+  # they are left out until the lattice is asked a question they could settle.
+  #
+  # @rbs!
+  #   def length: () -> Integer
+  #   def size: () -> Integer
+  #   def bytesize: () -> Integer
+  #   def hash: () -> Integer
+  #   def ==: (untyped) -> bool
+  #   def eql?: (untyped) -> bool
+  #   def +: (String) -> String
+  #   def %: (untyped) -> String
+  #   def upcase: () -> String
+  #   def downcase: () -> String
+  #   def capitalize: () -> String
+  #   def swapcase: () -> String
+  #   def dup: () -> String
+  #   def chars: () -> Array
+  #   def bytes: () -> Array
+
+  #: () -> String
   def to_s
     self
   end
 
+  #: () ?{ (String) -> void } -> String
   def each_char
     off = 0
     n = bytesize
@@ -14,6 +37,7 @@ class String
     self
   end
 
+  #: () -> String
   def inspect
     "\"" + self + "\""
   end

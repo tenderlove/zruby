@@ -3,6 +3,7 @@ const ir = @import("ir.zig");
 const Insn = ir.InstructionListNode;
 const BasicBlock = @import("basic_block.zig").BasicBlock;
 const Layout = @import("../object.zig").Layout;
+const rbs = @import("rbs_signatures");
 
 pub const Atom = enum {
     fixnum,
@@ -106,20 +107,32 @@ pub const TypeSet = struct {
     }
 };
 
-/// A known result type for a `(receiver type, method)` pair. The declarative
-/// stand-in for what an RBS `# @rbs () -> T` return annotation would later feed
-/// in: hard-coded here for now, but `transfer` takes the table as a parameter so
-/// the source can change without touching the analysis.
-pub const ReturnRule = struct { recv: Atom, name: []const u8, result: Atom };
+pub const ReturnRule = struct {
+    recv: Atom,
+    name: []const u8,
+    /// Arguments the overload requires, and the most it accepts — null for a
+    /// `*rest` parameter.
+    min_arity: u8,
+    max_arity: ?u8,
+    result: TypeSet,
+};
 
 pub const ReturnTable = struct {
     rules: []const ReturnRule,
 
-    pub fn get(self: ReturnTable, recv: Atom, name: []const u8) ?Atom {
+    /// Every rule a call passing `argc` arguments could reach, met together.
+    /// Answering with the first match would be unsound: `Array#*` is
+    /// `(Integer) -> Array | (String) -> String`, two rules at the same arity,
+    /// and which one runs turns on an argument type this table does not record.
+    pub fn get(self: ReturnTable, recv: Atom, name: []const u8, argc: usize) ?TypeSet {
+        var result: ?TypeSet = null;
         for (self.rules) |r| {
-            if (r.recv == recv and std.mem.eql(u8, r.name, name)) return r.result;
+            if (r.recv != recv or !std.mem.eql(u8, r.name, name)) continue;
+            if (argc < r.min_arity) continue;
+            if (r.max_arity) |max| if (argc > max) continue;
+            result = (result orelse TypeSet.bottom).meet(r.result);
         }
-        return null;
+        return result;
     }
 
     pub fn hasName(self: ReturnTable, name: []const u8) bool {
@@ -130,25 +143,75 @@ pub const ReturnTable = struct {
     }
 };
 
-pub const builtin_return_types: ReturnTable = .{ .rules = &.{
-    .{ .recv = .fixnum, .name = "succ", .result = .fixnum },
-    .{ .recv = .fixnum, .name = "pred", .result = .fixnum },
-    .{ .recv = .array, .name = "length", .result = .fixnum },
-    .{ .recv = .string, .name = "length", .result = .fixnum },
-} };
+fn atomForClassName(name: []const u8) ?Atom {
+    const classes = std.StaticStringMap(Atom).initComptime(.{
+        // Immediates, and none of them subclassable. `Integer` is `fixnum` for
+        // the reason `loadi` is: there is no bignum to fall out to.
+        .{ "Integer", .fixnum },
+        .{ "Float", .flonum },
+        .{ "Symbol", .symbol },
+        .{ "NilClass", .nil },
+        .{ "TrueClass", .true_ },
+        .{ "FalseClass", .false_ },
+        .{ "String", .string },
+        .{ "Array", .array },
+        .{ "Hash", .hash },
+    });
+    return classes.get(name);
+}
+
+fn typeSetForRbsName(name: []const u8) ?TypeSet {
+    // `bool` is not one class, and RBS writes `nil` for NilClass's one instance.
+    if (std.mem.eql(u8, name, "bool")) return .initMany(&.{ .true_, .false_ });
+    if (std.mem.eql(u8, name, "nil")) return .initOne(.nil);
+    return .initOne(atomForClassName(name) orelse return null);
+}
+
+/// The rules the builtins' RBS annotations describe, dropping the rows the
+/// lattice has no element for. Dropped here and not in the generator, so that
+/// `rbs_signatures` stays a faithful record of what was actually annotated.
+const annotated_rules = rules: {
+    @setEvalBranchQuota(100_000);
+    var buf: [rbs.signatures.len]ReturnRule = undefined;
+    var len: usize = 0;
+
+    for (rbs.signatures) |sig| {
+        const recv = atomForClassName(sig.class) orelse continue;
+
+        var result: TypeSet = .bottom;
+        for (sig.returns) |name| {
+            result = result.meet(typeSetForRbsName(name) orelse break);
+        } else {
+            buf[len] = .{
+                .recv = recv,
+                .name = sig.method,
+                .min_arity = sig.min_arity,
+                .max_arity = sig.max_arity,
+                .result = result,
+            };
+            len += 1;
+        }
+    }
+
+    break :rules buf[0..len].*;
+};
+
+pub const builtin_return_types: ReturnTable = .{ .rules = &annotated_rules };
 
 fn trustedCallType(insn: *Insn, types: []const TypeSet, returns: ReturnTable) ?TypeSet {
     const call = switch (insn.data) {
         .call => |c| c,
         else => return null,
     };
-    if (call.block != null or call.params.len != 0) return null;
+    // A block is not part of the key, so a call that passes one is left to the
+    // `.call` arm rather than answered from a rule that says nothing about it.
+    if (call.block != null) return null;
     if (!returns.hasName(call.name)) return null;
 
     const recv = types[call.recv.resolve().id];
     if (recv.isBottom()) return .bottom;
     if (recv.singleAtom()) |a| {
-        if (returns.get(a, call.name)) |r| return .initOne(r);
+        if (returns.get(a, call.name, call.params.len)) |r| return r;
     }
     return .top;
 }
@@ -415,4 +478,70 @@ test "the lattice proves with isOnly and refutes with cannotBe" {
     const either: TypeSet = .initMany(&.{ .string, .symbol });
     try std.testing.expect(!either.isOnly(.string));
     try std.testing.expect(!either.cannotBe(.string));
+}
+
+test "the return table is the builtins' RBS annotations" {
+    // Not one rule below is written in this file. Each came from a `#:` or an
+    // `@rbs!` comment in `src/builtin`, through `tool/gentypes/main.rb`. An empty
+    // table would mean the generator ran and found nothing, which is a broken
+    // build rather than a lattice with no opinions.
+    const table = builtin_return_types;
+    try std.testing.expect(table.rules.len > 0);
+
+    // `Integer#succ` and `#pred` are `#:` lines above Ruby methods in
+    // `numeric.rb`. `Array#length` and `String#length` are `@rbs!` members,
+    // because both are defined in Zig and have no `def` to sit above.
+    try std.testing.expect(table.get(.fixnum, "succ", 0).?.isOnly(.fixnum));
+    try std.testing.expect(table.get(.fixnum, "pred", 0).?.isOnly(.fixnum));
+    try std.testing.expect(table.get(.array, "length", 0).?.isOnly(.fixnum));
+    try std.testing.expect(table.get(.string, "length", 0).?.isOnly(.fixnum));
+
+    // `-> bool` is two atoms, so it proves neither `true` nor `false` — and is
+    // still enough to decide truthiness, which is the question folds ask.
+    const predicate = table.get(.fixnum, "zero?", 0).?;
+    try std.testing.expect(predicate.eql(.initMany(&.{ .true_, .false_ })));
+    try std.testing.expect(!predicate.definitelyTruthy());
+
+    // `Integer#+` is two overloads at one arity — `(Integer) -> Integer` and
+    // `(Float) -> Float` — because a Float argument promotes the operation.
+    try std.testing.expect(table.get(.fixnum, "+", 1).?.eql(.initMany(&.{ .fixnum, .flonum })));
+}
+
+test "a rule answers only at the arity it was annotated at" {
+    // `String#length` is `() -> Integer`. A one-argument `length` is a different
+    // method, and a table that answered for it would be guessing.
+    try std.testing.expect(builtin_return_types.get(.string, "length", 0) != null);
+    try std.testing.expect(builtin_return_types.get(.string, "length", 1) == null);
+}
+
+test "the table answers with every overload a call could reach" {
+    // Why `get` meets instead of taking the first match. `Array#*` is
+    // `(Integer) -> Array | (String) -> String`: two rules at one arity, and
+    // nothing the table records says which one a given call runs.
+    const table: ReturnTable = .{ .rules = &.{
+        .{ .recv = .array, .name = "*", .min_arity = 1, .max_arity = 1, .result = .initOne(.array) },
+        .{ .recv = .array, .name = "*", .min_arity = 1, .max_arity = 1, .result = .initOne(.string) },
+        // A `*rest` overload: no upper bound, so no arity can miss it.
+        .{ .recv = .array, .name = "pack", .min_arity = 0, .max_arity = null, .result = .initOne(.string) },
+    } };
+
+    try std.testing.expect(table.get(.array, "*", 1).?.eql(.initMany(&.{ .array, .string })));
+    try std.testing.expect(table.get(.array, "*", 0) == null);
+    try std.testing.expect(table.get(.array, "pack", 7).?.isOnly(.string));
+    // The receiver is part of the key, not just the name.
+    try std.testing.expect(table.get(.string, "*", 1) == null);
+}
+
+test "an annotation the lattice has no element for is dropped, not widened" {
+    // `Object#nil?` is annotated in `nilclass.rb` and deliberately absent from
+    // the table: every plain object is `.object`, so the rule would also claim a
+    // subclass that overrode the method.
+    try std.testing.expect(atomForClassName("Object") == null);
+    try std.testing.expect(builtin_return_types.get(.object, "nil?", 0) == null);
+
+    // The same goes for a return type with no atom. Dropping leaves the call at
+    // ⊤, which is where `transfer`'s `.call` arm already had it.
+    try std.testing.expect(typeSetForRbsName("untyped") == null);
+    try std.testing.expect(typeSetForRbsName("self") == null);
+    try std.testing.expect(typeSetForRbsName("Integer").?.isOnly(.fixnum));
 }

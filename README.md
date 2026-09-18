@@ -15,7 +15,9 @@ I pretty much wrote this so I could mess around with compiler techniques before 
 
 ## Compiling and Running Tests
 
-ZRuby depends on Ruby to generate Prism templates, so you need a Ruby installation.
+ZRuby depends on Ruby to generate Prism templates and to read the RBS annotations on the
+builtins, so you need a Ruby installation.
+Both use default gems (`prism` and `rbs`), so a stock Ruby is enough.
 MMtk uses Rust, so you need cargo if you want to use the mmtk GC.
 
 I recommend running tests like this:
@@ -54,6 +56,22 @@ Optimizations are applied to the high level IR.
 
 Register allocation is an implementation of Wimmer linear scan with lifetime holes and is performed over the HIR.
 After registers are allocated, the HIR is converted to LIR and finally encoded for the interpreter.
+
+### Types
+
+The compiler uses a type lattice along with type information from RBS comments in the built-in classes.
+The built-in code is considered "trusted" and monkey patches are ignored, so it uses RBS types to optimize builtin functions.
+
+```ruby
+class Integer
+  #: () -> Integer
+  def succ
+    self + 1
+  end
+end
+```
+
+`tool/gentypes/main.rb` parses them at build time and emits the table the lattice uses.
 
 ### GC
 

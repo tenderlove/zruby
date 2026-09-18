@@ -1690,6 +1690,41 @@ test "next jumps to the loop header" {
 // code cannot reach in to redefine. Asserted as the absence of `call` and
 // `invokebuiltin` rather than against a golden listing, because the absence *is*
 // the property.
+// `String#length` is annotated `() -> Integer` in `string.rb` and implemented in
+// Zig, so the annotation is the only thing that can type this call — unlike
+// `Array#length`, there is no `alen` instruction to fold it into and read a type
+// off. Asserted through the fold it enables rather than by reading the lattice,
+// so it covers the whole path: the comment, `tool/gentypes/main.rb`, the
+// generated module, and `ReturnTable`.
+test "an RBS annotation types a call no instruction could" {
+    const allocator = std.testing.allocator;
+
+    const cfg = try compileBuiltinScope(allocator, "<rbs:test>",
+        \\ s = "hi"
+        \\ s.length.succ
+    );
+    defer cfg.deinit();
+
+    var adds: usize = 0;
+    var calls: usize = 0;
+    for (cfg.blockList()) |b| {
+        var iter = b.instructionIter(.{});
+        while (iter.next()) |insn| {
+            switch (insn.data) {
+                .fixnum_add_imm => adds += 1,
+                .call => calls += 1,
+                else => {},
+            }
+        }
+    }
+
+    // With `length` typed fixnum, `succ` becomes an add.
+    try std.testing.expectEqual(1, adds);
+    // The `length` dispatch itself stays: an annotation says what a method
+    // returns, not how to compute it.
+    try std.testing.expectEqual(1, calls);
+}
+
 test "an inlined Primitive lowers to fixnum_add_imm with no dispatch left" {
     const allocator = std.testing.allocator;
 

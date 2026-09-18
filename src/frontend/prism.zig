@@ -225,30 +225,59 @@ pub const Comment = struct {
     kind: c.pm_comment_type_t, // PM_COMMENT_INLINE | PM_COMMENT_EMBDOC
 };
 
-pub fn precedingComment(parser: *const c.pm_parser_t, node: *const c.pm_node_t) ?Comment {
-    const node_start = @intFromPtr(node.location.start);
-
-    // Nearest comment ending at or before the node.
+/// The nearest comment ending at or before `offset`, whatever lies between.
+fn commentEndingBefore(parser: *const c.pm_parser_t, offset: usize) ?Comment {
     var best: ?Comment = null;
     var it: ?*c.pm_list_node_t = parser.comment_list.head;
     while (it) |ln| : (it = ln.next) {
         const cm: *c.pm_comment_t = @ptrCast(ln); // the list node is the first field
         const end = @intFromPtr(cm.location.end);
-        if (end <= node_start and (best == null or end > @intFromPtr(best.?.end))) {
+        if (end <= offset and (best == null or end > @intFromPtr(best.?.end))) {
             const s: [*]const u8 = @ptrCast(cm.location.start);
             const e: [*]const u8 = @ptrCast(cm.location.end);
             best = .{ .text = s[0..(end - @intFromPtr(s))], .start = s, .end = e, .kind = cm.type };
         }
     }
+    return best;
+}
 
-    // Only count it as leading if nothing but whitespace separates it from the node.
-    const b = best orelse return null;
-    const gap = b.end[0..(node_start - @intFromPtr(b.end))];
-    for (gap) |ch| switch (ch) {
+/// Whether `from` reaches `offset` through whitespace alone — what makes a
+/// comment *leading* rather than just earlier in the file.
+fn onlyBlankUntil(from: [*]const u8, offset: usize) bool {
+    for (from[0..(offset - @intFromPtr(from))]) |ch| switch (ch) {
         ' ', '\t', '\r', '\n' => {},
-        else => return null,
+        else => return false,
     };
-    return b;
+    return true;
+}
+
+pub fn precedingComment(parser: *const c.pm_parser_t, node: *const c.pm_node_t) ?Comment {
+    const node_start = @intFromPtr(node.location.start);
+    const b = commentEndingBefore(parser, node_start) orelse return null;
+    return if (onlyBlankUntil(b.end, node_start)) b else null;
+}
+
+/// The run of comments directly above a node, nearest first.
+///
+/// An rbs-inline annotation block is several lines whose order is up to whoever
+/// wrote it — a `#:` method type, an `@rbs self:`, a sentence of prose — so a
+/// reader that looks only at the line touching the `def` finds whichever one
+/// happens to be last. That is how inserting a `#:` above `Array#each` silently
+/// took away its `self` guard, and with it every fold that guard was buying.
+pub const LeadingComments = struct {
+    parser: *const c.pm_parser_t,
+    at: usize,
+
+    pub fn next(self: *LeadingComments) ?Comment {
+        const cm = commentEndingBefore(self.parser, self.at) orelse return null;
+        if (!onlyBlankUntil(cm.end, self.at)) return null;
+        self.at = @intFromPtr(cm.start);
+        return cm;
+    }
+};
+
+pub fn leadingComments(parser: *const c.pm_parser_t, node: *const c.pm_node_t) LeadingComments {
+    return .{ .parser = parser, .at = @intFromPtr(node.location.start) };
 }
 
 /// Pull the type out of an rbs-inline self annotation: `# @rbs self: <Type>`.
@@ -263,8 +292,11 @@ pub fn rbsSelfType(comment_text: []const u8) ?[]const u8 {
 /// The one-call convenience the compiler wants: the `# @rbs self: <Type>` type
 /// declared on `node`'s leading comment, or null. `node` is typically a def.
 pub fn annotatedSelfType(parser: *const c.pm_parser_t, node: *const c.pm_node_t) ?[]const u8 {
-    const cm = precedingComment(parser, node) orelse return null;
-    return rbsSelfType(cm.text);
+    var it = leadingComments(parser, node);
+    while (it.next()) |cm| {
+        if (rbsSelfType(cm.text)) |t| return t;
+    }
+    return null;
 }
 
 test "extract the rbs-inline self type on Array#each" {
