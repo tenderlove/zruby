@@ -97,7 +97,7 @@ pub const Scheduler = struct {
         self.yieldToSched();
     }
 
-    /// Park the current thread until `fd` is ready for `interest`, running other threads
+    /// Park the current thread until `fd` is ready for `wants`, running other threads
     /// meanwhile. Returns once the reactor has woken it; the caller retries its syscall.
     ///
     /// Anything the caller holds across this call can move: parking hands control to

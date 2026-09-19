@@ -33,12 +33,12 @@ pub const Reactor = struct {
     /// `EV_ONESHOT` means the registration deletes itself on delivery, so a thread that
     /// parks, wakes and parks again re-arms each time and nothing has to be unregistered
     /// on the wake path — including when the thread dies before the fd is ever ready.
-    pub fn register(self: *Reactor, fd: i32, interest: Wants, ts: *ThreadState) !void {
+    pub fn register(self: *Reactor, fd: i32, wants: Wants, ts: *ThreadState) !void {
         try self.ensureOpen();
 
         var ev = std.c.Kevent{
             .ident = @intCast(fd),
-            .filter = interest.filter(),
+            .filter = wants.filter(),
             .flags = std.c.EV.ADD | std.c.EV.ONESHOT,
             .fflags = 0,
             .data = 0,
