@@ -504,6 +504,15 @@ pub const VM = struct {
             self.ec.stack[sp - (@as(usize, given) + 2 - index)];
     }
 
+    fn blockAutosplatLen(ar: Arity, only: Value) ?usize {
+        if (!only.isLayout(.array)) return null;
+        const wants_many = ar.minPositional() > 0 or ar.optional > 1;
+        const ambiguous = ar.required == 1 and ar.optional == 0 and
+            ar.post == 0 and !ar.has_rest and ar.keywords() == 0;
+        if (!wants_many or ambiguous) return null;
+        return only.cast(RArray).len();
+    }
+
     fn fillAbsentParams(regs: []Value, ar: Arity, positional: usize) void {
         const end: usize = 1 + ar.required + ar.optional;
         std.debug.assert(ar.optional == 0 or end <= lir.max_args);
@@ -593,6 +602,16 @@ pub const VM = struct {
     fn incomingCallInfo(self: *VM, fp: usize) Value {
         const ret_pc: usize = self.frameCall(fp).pc;
         if (ret_pc == 0) return self.ec.pending_call_info;
+        // A block frame carries an `RBlock` here, and the `invokeblock` that pushed it
+        // names no call site, so there is no `Call` word to decode at `ret_pc - 1`.
+        // Synthesize one from the header: the width that landed, forwarding nothing.
+        if (self.ec.stack[fp + frame_method].isLayout(.block)) {
+            return (CallInfo{
+                .name = @fromBackingInt(@intCast(0)),
+                .argc = @intCast(self.frameCall(fp).argc),
+                .flags = .{},
+            }).toValue();
+        }
         const caller_fp: usize = @intCast(self.ec.stack[fp + frame_prev_fp].toInt());
         const caller_iseq = method_mod.codeIseq(self.ec.stack[caller_fp + frame_method]).cast(RISeq);
         const call: Call = @bitCast(caller_iseq.insns()[ret_pc - 1]);
@@ -1765,11 +1784,22 @@ pub const VM = struct {
 
                 const bar = b.arity();
 
-                const given: usize = x.argc - 1;
-                if (bar.has_rest) {
-                    const err = self.rt.raiseWith(self.rt.eNotImplementedError, "yield to a block with a rest parameter is not implemented");
-                    try self.intoHandler(err, cursor, entry_sp);
-                    continue :vm v.opAt(pc);
+                var given: usize = x.argc - 1;
+
+                if (given == 1) {
+                    if (blockAutosplatLen(bar, regs[lir.arg(1)])) |n| {
+                        if (n + 1 > lir.max_args) {
+                            const err = self.rt.raisef(self.rt.eNotImplementedError, "a block auto-splat wider than {d} arguments is not supported yet", .{lir.max_args - 1});
+                            try self.intoHandler(err, cursor, entry_sp);
+                            continue :vm v.opAt(pc);
+                        }
+                        // The Array itself lives in `arg(1)`, the first slot written, so
+                        // read the elements out before any of them land.
+                        var staged: [lir.max_args]Value = undefined;
+                        for (regs[lir.arg(1)].cast(RArray).slice(), 0..) |elem, i| staged[i] = elem;
+                        for (staged[0..n], 0..) |elem, i| regs[lir.arg(@intCast(i + 1))] = elem;
+                        given = n;
+                    }
                 }
 
                 // Nil fill missing params
@@ -1789,7 +1819,7 @@ pub const VM = struct {
                 self.ec.stack[sp + frame_prev_fp] = Value.fromInt(@intCast(fp));
                 self.ec.stack[sp + frame_ret_pc] = (FrameCall{
                     .pc = @intCast(pc + 1),
-                    .argc = x.argc,
+                    .argc = @intCast(given + 1),
                 }).toValue();
                 self.ec.stack[sp + frame_method] = regs[lir.blk_transfer];
                 self.ec.stack[sp + frame_block] = b.block;
@@ -2098,6 +2128,24 @@ pub const VM = struct {
         staged[0] = recv;
         for (args, 0..) |a, i| staged[i + 1] = a;
 
+        const iseq = method_mod.codeIseq(method).cast(RISeq);
+        const ar = iseq.arity;
+
+        var given = args.len;
+        if (method.isLayout(.block)) {
+            if (given == 1) {
+                if (blockAutosplatLen(ar, staged[1])) |n| {
+                    if (n + 1 > lir.max_args) {
+                        return self.rt.raisef(self.rt.eNotImplementedError, "a block auto-splat wider than {d} arguments is not supported yet", .{lir.max_args - 1});
+                    }
+                    for (staged[1].cast(RArray).slice(), 0..) |elem, i| staged[i + 1] = elem;
+                    given = n;
+                }
+            }
+            const fill_to = @min(ar.required, lir.max_args - 1);
+            while (given < fill_to) : (given += 1) staged[given + 1] = .qnil;
+        }
+
         const entry_sp = self.ec.sp;
         const entry_fp = self.ec.fp;
         self.ec.reentry_depth += 1;
@@ -2109,18 +2157,20 @@ pub const VM = struct {
         }
         @memcpy(self.ec.stack[entry_sp..][0..lir.total_regs], &self.ec.regs);
 
-        for (staged[0 .. args.len + 1], 0..) |val, i| {
+        for (staged[0 .. given + 1], 0..) |val, i| {
             self.ec.regs[lir.arg(@intCast(i))] = val;
         }
 
         self.ec.stack[frame_at + frame_prev_fp] = if (entry_fp) |prev| Value.fromInt(@intCast(prev)) else .qnil;
-        self.ec.stack[frame_at + frame_ret_pc] = (FrameCall{ .argc = @intCast(args.len + 1) }).toValue();
+        // The width after binding, not the one the caller passed: `gather_rest`
+        // reads this to build a `*rest` Array.
+        self.ec.stack[frame_at + frame_ret_pc] = (FrameCall{ .argc = @intCast(given + 1) }).toValue();
         self.ec.stack[frame_at + frame_method] = method;
         self.ec.stack[frame_at + frame_block] = blk;
 
         self.ec.pending_call_info = (CallInfo{
             .name = @fromBackingInt(@intCast(0)),
-            .argc = @intCast(args.len + 1),
+            .argc = @intCast(given + 1),
             .flags = .{},
         }).toValue();
 
@@ -2129,10 +2179,8 @@ pub const VM = struct {
         // the region `forEachRoot` scans.
         self.ec.sp = frame_at + frame_header_len;
 
-        const iseq = method_mod.codeIseq(method).cast(RISeq);
-        const ar = iseq.arity;
         const callee_kw = iseq.kwNameSlice();
-        fillAbsentParams(&self.ec.regs, ar, args.len);
+        fillAbsentParams(&self.ec.regs, ar, given);
         if (callee_kw.len > 0) try self.bindKeywords(&self.ec.regs, ar, &.{}, callee_kw);
 
         return self.run(frame_at) catch |err| switch (err) {
@@ -7491,6 +7539,36 @@ test "a rest parameter gathers the width that landed, not the one the site was w
         .{ .src = r0 ++ "def b(...); r0(...); end; b(*[1, 2, 3, 4, 5, 6, 7, 8])", .want = 12345678 },
         .{ .src = r0 ++ "def b(a, ...); r0(...); end; b(9, *[1, 2])", .want = 12 },
         .{ .src = r0 ++ "def b(...); r0(...); end; send(:b, 1, *[2, 3])", .want = 123 },
+    }) |case| {
+        try testing.expectEqual(Value.fromInt(case.want), try vm.evalString(mem, case.src));
+    }
+}
+
+test "a block binds a lone Array by auto-splat" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // CRuby's `arg_setup_block`: a lone Array spreads into a block that wants more
+    // than one value. Folded to digits, so what bound and how much of it both show.
+    const y = "def y; yield [1, 2]; end; ";
+    const y2 = "def y2; yield 7; end; ";
+    for ([_]struct { src: []const u8, want: i64 }{
+        // Two parameters want more than one value, so the pair comes apart.
+        .{ .src = y ++ "y { |a, b| a * 10 + b }", .want = 12 },
+        // Bare `|a|` is CRuby's `ambiguous_param0`, and takes the Array whole.
+        .{ .src = y ++ "y { |a| a.length }", .want = 2 },
+        // `|*a|` wants no value in particular, so it gathers the one it was handed.
+        .{ .src = y ++ "y { |*a| a.length }", .want = 1 },
+        // A rest behind a required parameter does want more than one, so this splats
+        // and the rest gathers from the post-splat width in the frame header.
+        .{ .src = y ++ "y { |a, *r| a * 10 + r.length }", .want = 11 },
+        // Wider than the Array: the parameters past its end bind nil.
+        .{ .src = y ++ "y { |a, b, c| a * 100 + b * 10 + (c.nil? ? 9 : 0) }", .want = 129 },
+        // Not an Array, so nothing spreads — a block stays lenient about width.
+        .{ .src = y2 ++ "y2 { |a, b| a * 10 + (b.nil? ? 9 : 0) }", .want = 79 },
+        .{ .src = y2 ++ "y2 { |*a| a.length }", .want = 1 },
+        .{ .src = y2 ++ "y2 { |a, *r| a * 10 + r.length }", .want = 70 },
     }) |case| {
         try testing.expectEqual(Value.fromInt(case.want), try vm.evalString(mem, case.src));
     }

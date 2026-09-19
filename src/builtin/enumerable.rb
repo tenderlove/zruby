@@ -310,11 +310,8 @@ module Enumerable
 end
 
 # `each` plus this module is the whole contract, and both of these have `each`.
-# Hash is left out on purpose: `Hash#each` yields the key and the value as two
-# arguments, and CRuby packs those into one `[key, value]` for a block that wants
-# a single parameter (`rb_enum_values_pack`). Doing that here needs block rest
-# parameters and array auto-splat, neither of which is implemented, so including
-# this module in Hash would quietly hand every one-parameter block a bare key.
+# Hash could join them now that `Hash#each` packs the pair for a one-parameter
+# block; it is left out only because that widens Hash's method surface.
 class Array
   include Enumerable
 end

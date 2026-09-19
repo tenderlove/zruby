@@ -8,6 +8,7 @@ const SymbolId = @import("symbol.zig").SymbolId;
 const SymbolTable = @import("symbol.zig").SymbolTable;
 const RString = @import("string.zig").RString;
 const RArray = @import("array.zig").RArray;
+const RBlock = @import("method.zig").RBlock;
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const Error = runtime.Error;
@@ -679,9 +680,21 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
                 // own state — index, bound, rebuild count — are integers and survive.
                 it.hash = held.ptr();
                 const pair = (it.next() catch return raiseModified(rt)) orelse break;
-                // Nothing between here and the callee's frame allocates, so the pair
-                // needs no hold of its own.
-                _ = try vm.callBlock(blk.get(), &.{ pair.key, pair.value });
+                if (blk.get().cast(RBlock).arity().minPositional() > 1) {
+                    // Nothing between here and the callee's frame allocates, so the pair
+                    // needs no hold of its own.
+                    _ = try vm.callBlock(blk.get(), &.{ pair.key, pair.value });
+                } else {
+                    // A fresh scope each round: the pair holds would pile up otherwise.
+                    const inner = rt.newScope();
+                    defer inner.release();
+                    const key = inner.holdRef(pair.key);
+                    const val = inner.holdRef(pair.value);
+                    const assoc = inner.hold(RArray, try RArray.init(rt, 2, rt.cArray));
+                    assoc.ptr().pushPresized(rt.heap, key.get());
+                    assoc.ptr().pushPresized(rt.heap, val.get());
+                    _ = try vm.callBlock(blk.get(), &.{assoc.get()});
+                }
             }
             return held.get();
         }
@@ -2866,6 +2879,32 @@ test "Set: membership goes through hash and eql?, and compare_by_identity switch
         \\s.length
     ));
     try testing.expectEqual(Value.qfalse, try vm.evalString(mem, "Set.new.compare_by_identity?"));
+}
+
+test "`Hash#each` packs the pair unless the block wants both halves" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // CRuby yields one `[key, value]` unless the block wants more than one value, in
+    // which case it yields the two separately: `each_pair_i` and `each_pair_i_fast`,
+    // split on `min > 1`. Every shape below is folded to digits so both what bound
+    // and how much of it shows in one number.
+    const out = try vm.evalString(mem,
+        \\h = {1 => 2}
+        \\out = []
+        \\h.each { |k, v| out << k * 10 + v }
+        \\h.each { |x| out << x.length * 100 + x[0] * 10 + x[1] }
+        \\h.each { |*a| out << a.length * 100 + a[0][0] * 10 + a[0][1] }
+        \\h.each { |k, *r| out << k * 100 + r.length * 10 + r[0] }
+        \\h.each { |k, v, w| out << k * 100 + v * 10 + (w.nil? ? 9 : 0) }
+        \\out
+    );
+
+    // `|k, v|` takes the pair apart; `|x|` and `|*a|` get it whole, one as the pair
+    // and one as a single-element gather; `|k, *r|` comes back apart through the
+    // auto-splat, and a third parameter binds nil.
+    try expectInts(&.{ 12, 212, 112, 112, 129 }, out);
 }
 
 test "Set: `each` plus Enumerable is the whole contract" {
