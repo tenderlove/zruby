@@ -27,4 +27,199 @@ class File < IO
   def self.expand_path(path, *rest)
     Primitive.rb_file_expand_path(path, rest[0])
   end
+
+  #: (String) -> File::Stat
+  def self.stat(path)
+    Stat.new(path)
+  end
+
+  class Stat
+    S_IFMT = 0o170000
+    S_IFREG = 0o100000
+    S_IFDIR = 0o040000
+    S_IFLNK = 0o120000
+    S_IFCHR = 0o020000
+    S_IFBLK = 0o060000
+    S_IFIFO = 0o010000
+    S_IFSOCK = 0o140000
+    S_IXUGO = 0o111
+
+    #: (String) -> void
+    def initialize(path)
+      raw = Primitive.rb_file_stat(path)
+      @dev = raw[0]
+      @ino = raw[1]
+      @mode = raw[2]
+      @nlink = raw[3]
+      @uid = raw[4]
+      @gid = raw[5]
+      @rdev = raw[6]
+      @size = raw[7]
+      @blksize = raw[8]
+      @blocks = raw[9]
+      @atime_sec = raw[10]
+      @atime_nsec = raw[11]
+      @mtime_sec = raw[12]
+      @mtime_nsec = raw[13]
+      @ctime_sec = raw[14]
+      @ctime_nsec = raw[15]
+      @birthtime_sec = raw[16]
+      @birthtime_nsec = raw[17]
+    end
+
+    # `attr_reader` leaves no `def` for the annotation scanner to attach to, so the
+    # field readers declare their types here.
+    #
+    # @rbs!
+    #   def dev: () -> Integer
+    #   def ino: () -> Integer
+    #   def mode: () -> Integer
+    #   def nlink: () -> Integer
+    #   def uid: () -> Integer
+    #   def gid: () -> Integer
+    #   def rdev: () -> Integer
+    #   def size: () -> Integer
+    #   def blksize: () -> Integer
+    #   def blocks: () -> Integer
+    #   def atime_sec: () -> Integer
+    #   def atime_nsec: () -> Integer
+    #   def mtime_sec: () -> Integer
+    #   def mtime_nsec: () -> Integer
+    #   def ctime_sec: () -> Integer
+    #   def ctime_nsec: () -> Integer
+    #   def birthtime_sec: () -> Integer?
+    #   def birthtime_nsec: () -> Integer?
+    attr_reader :dev, :ino, :mode, :nlink, :uid, :gid, :rdev
+    attr_reader :size, :blksize, :blocks
+
+    # `rb_file_ftype`: the type bits of `mode`, named.
+    #: () -> String
+    def ftype
+      case @mode & S_IFMT
+      when S_IFREG then "file"
+      when S_IFDIR then "directory"
+      when S_IFLNK then "link"
+      when S_IFCHR then "characterSpecial"
+      when S_IFBLK then "blockSpecial"
+      when S_IFIFO then "fifo"
+      when S_IFSOCK then "socket"
+      else "unknown"
+      end
+    end
+
+    # The `S_IS*` macros `file.c` tests, with no string in the way.
+    #: () -> bool
+    def file?; (@mode & S_IFMT) == S_IFREG; end
+    #: () -> bool
+    def directory?; (@mode & S_IFMT) == S_IFDIR; end
+    #: () -> bool
+    def symlink?; (@mode & S_IFMT) == S_IFLNK; end
+    #: () -> bool
+    def chardev?; (@mode & S_IFMT) == S_IFCHR; end
+    #: () -> bool
+    def blockdev?; (@mode & S_IFMT) == S_IFBLK; end
+    #: () -> bool
+    def pipe?; (@mode & S_IFMT) == S_IFIFO; end
+    #: () -> bool
+    def socket?; (@mode & S_IFMT) == S_IFSOCK; end
+
+    #: () -> bool
+    def setuid?; (@mode & 0o4000) > 0; end
+    #: () -> bool
+    def setgid?; (@mode & 0o2000) > 0; end
+    #: () -> bool
+    def sticky?; (@mode & 0o1000) > 0; end
+
+    #: () -> bool
+    def zero?; @size == 0; end
+
+    # nil for an empty file, so `if stat.size?` skips one.
+    #: () -> Integer?
+    def size?; @size == 0 ? nil : @size; end
+
+    #: () -> bool
+    def owned?; @uid == Primitive.rb_process_ids[1]; end
+    #: () -> bool
+    def grpowned?; Primitive.rb_group_member(@gid); end
+
+    #: () -> bool
+    def readable?; permitted?(euid, true, 0o400, 0o40, 0o4); end
+    #: () -> bool
+    def readable_real?; permitted?(uid_real, true, 0o400, 0o40, 0o4); end
+    #: () -> bool
+    def writable?; permitted?(euid, true, 0o200, 0o20, 0o2); end
+    #: () -> bool
+    def writable_real?; permitted?(uid_real, true, 0o200, 0o20, 0o2); end
+    #: () -> bool
+    def executable?; permitted?(euid, any_x?, 0o100, 0o10, 0o1); end
+    #: () -> bool
+    def executable_real?; permitted?(uid_real, any_x?, 0o100, 0o10, 0o1); end
+
+    # The permission bits, but only when everyone can read — nil otherwise.
+    #: () -> Integer?
+    def world_readable?; (@mode & 0o4) == 0o4 ? @mode & 0o777 : nil; end
+    #: () -> Integer?
+    def world_writable?; (@mode & 0o2) == 0o2 ? @mode & 0o777 : nil; end
+
+    #: (untyped) -> Integer?
+    def <=>(other)
+      return nil unless other.is_a?(Stat)
+      a = @mtime_sec
+      b = other.mtime_sec
+      return -1 if a < b
+      return 1 if a > b
+      an = @mtime_nsec
+      bn = other.mtime_nsec
+      return -1 if an < bn
+      return 1 if an > bn
+      0
+    end
+
+    attr_reader :atime_sec, :atime_nsec, :mtime_sec, :mtime_nsec
+    attr_reader :ctime_sec, :ctime_nsec, :birthtime_sec, :birthtime_nsec
+
+    def atime; raise NotImplementedError, "File::Stat#atime needs Time"; end
+    def mtime; raise NotImplementedError, "File::Stat#mtime needs Time"; end
+    def ctime; raise NotImplementedError, "File::Stat#ctime needs Time"; end
+    def birthtime; raise NotImplementedError, "File::Stat#birthtime needs Time"; end
+
+    def dev_major; raise NotImplementedError, "File::Stat#dev_major is not implemented"; end
+    def dev_minor; raise NotImplementedError, "File::Stat#dev_minor is not implemented"; end
+    def rdev_major; raise NotImplementedError, "File::Stat#rdev_major is not implemented"; end
+    def rdev_minor; raise NotImplementedError, "File::Stat#rdev_minor is not implemented"; end
+
+    # CRuby's `rb_stat_inspect`, minus the timestamps it ends with.
+    #: () -> String
+    def inspect
+      "#<#{self.class} " +
+        "dev=" + sprintf("0x%x", @dev) +
+        ", ino=" + @ino.to_s +
+        ", mode=" + sprintf("0%o", @mode) +
+        ", nlink=" + @nlink.to_s +
+        ", uid=" + @uid.to_s +
+        ", gid=" + @gid.to_s +
+        ", rdev=" + sprintf("0x%x", @rdev) +
+        ", size=" + @size.to_s +
+        ", blksize=" + @blksize.to_s +
+        ", blocks=" + @blocks.to_s +
+        ">"
+    end
+
+    private
+
+    #: (Integer, bool, Integer, Integer, Integer) -> bool
+    def permitted?(uid, root, user, group, other)
+      return root if uid == 0
+      return (@mode & user) > 0 if @uid == uid
+      return (@mode & group) > 0 if grpowned?
+      (@mode & other) > 0
+    end
+
+    #: () -> bool
+    def any_x?; (@mode & S_IXUGO) > 0; end
+    #: () -> Integer
+    def euid; Primitive.rb_process_ids[1]; end
+    #: () -> Integer
+    def uid_real; Primitive.rb_process_ids[0]; end
+  end
 end

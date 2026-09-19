@@ -7,6 +7,7 @@ const Runtime = runtime.Runtime;
 const Error = runtime.Error;
 const Value = @import("value.zig").Value;
 const RString = @import("string.zig").RString;
+const RArray = @import("array.zig").RArray;
 
 pub const RIO = struct {
     header: ObjectHeader,
@@ -105,17 +106,12 @@ pub fn builtinIoClosed(rt: *Runtime, recv: Value) Error!Value {
 }
 
 pub fn builtinFileOpen(rt: *Runtime, path_arg: Value, mode_arg: Value) Error!Value {
-    if (!path_arg.isString()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(path_arg)});
     if (!mode_arg.isString()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(mode_arg)});
     const mode = mode_arg.cast(RString).slice();
     const oflag = parseMode(mode) orelse return rt.raisef(rt.eArgumentError, "invalid access mode {s}", .{mode});
 
-    const path = path_arg.cast(RString).slice();
     var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
-    if (path.len >= pathbuf.len) return rt.raiseWith(rt.eArgumentError, "path too long");
-    @memcpy(pathbuf[0..path.len], path);
-    pathbuf[path.len] = 0;
-    const path_len = path.len;
+    const path = try cPath(rt, path_arg, &pathbuf);
 
     var attempt: u8 = 0;
     while (true) {
@@ -131,8 +127,103 @@ pub fn builtinFileOpen(rt: *Runtime, path_arg: Value, mode_arg: Value) Error!Val
         // No `strerror` in this std.c; the errno tag (`NOENT`, `ACCES`, …) is the best
         // portable message. CRuby would raise the matching `Errno::*` — a refinement
         // for when ZRuby grows the `Errno` namespace.
-        return rt.raisef(rt.eIOError, "cannot open {s} ({s})", .{ pathbuf[0..path_len], @tagName(e) });
+        return rt.raisef(rt.eIOError, "cannot open {s} ({s})", .{ path, @tagName(e) });
     }
+}
+
+/// A path argument copied into `buf` with the NUL a syscall needs. Answers the slice
+/// for the message an error carries; the syscall takes `@ptrCast(buf)`.
+fn cPath(rt: *Runtime, v: Value, buf: *[std.fs.max_path_bytes]u8) Error![]const u8 {
+    if (!v.isString()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(v)});
+    const path = v.cast(RString).slice();
+    if (path.len >= buf.len) return rt.raiseWith(rt.eArgumentError, "path too long");
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return buf[0..path.len];
+}
+
+/// One `struct stat` field as a Fixnum. `ino`, `dev` and `size` are 64 bits wide on
+/// some platforms, so the fit is checked rather than assumed.
+fn statNum(rt: *Runtime, comptime name: []const u8, v: anytype) Error!Value {
+    const i = std.math.cast(i64, v) orelse
+        return rt.raiseWith(rt.eNotImplementedError, "stat " ++ name ++ " needs a Bignum");
+    return Value.fromIntChecked(i) orelse
+        rt.raiseWith(rt.eNotImplementedError, "stat " ++ name ++ " needs a Bignum");
+}
+
+pub fn builtinFileStat(rt: *Runtime, path_arg: Value) Error!Value {
+    var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try cPath(rt, path_arg, &pathbuf);
+
+    var st: std.c.Stat = undefined;
+    const rc = std.c.stat(@ptrCast(&pathbuf), &st);
+    if (rc != 0) {
+        // CRuby raises the matching `Errno::*`; the errno tag is the stand-in until
+        // ZRuby grows that namespace, as in `builtinFileOpen`.
+        return rt.raisef(rt.eIOError, "cannot stat {s} ({s})", .{ path, @tagName(std.c.errno(rc)) });
+    }
+
+    // `birthtime` is a BSD field; Linux answers it only through `statx`, so it reads as
+    // nil there. CRuby raises NotImplementedError on those platforms instead.
+    const birth: ?std.c.timespec = if (@hasDecl(std.c.Stat, "birthtime")) st.birthtime() else null;
+
+    return tuple(rt, &.{
+        try statNum(rt, "dev", st.dev),
+        try statNum(rt, "ino", st.ino),
+        try statNum(rt, "mode", st.mode),
+        try statNum(rt, "nlink", st.nlink),
+        try statNum(rt, "uid", st.uid),
+        try statNum(rt, "gid", st.gid),
+        try statNum(rt, "rdev", st.rdev),
+        try statNum(rt, "size", st.size),
+        try statNum(rt, "blksize", st.blksize),
+        try statNum(rt, "blocks", st.blocks),
+        try statNum(rt, "atime_sec", st.atime().sec),
+        try statNum(rt, "atime_nsec", st.atime().nsec),
+        try statNum(rt, "mtime_sec", st.mtime().sec),
+        try statNum(rt, "mtime_nsec", st.mtime().nsec),
+        try statNum(rt, "ctime_sec", st.ctime().sec),
+        try statNum(rt, "ctime_nsec", st.ctime().nsec),
+        if (birth) |b| try statNum(rt, "birthtime_sec", b.sec) else Value.qnil,
+        if (birth) |b| try statNum(rt, "birthtime_nsec", b.nsec) else Value.qnil,
+    });
+}
+
+/// `Primitive.rb_process_ids` -> `[uid, euid, gid, egid]`. The permission predicates
+/// read it at the moment they answer, the way CRuby's `rb_stat_r` calls `geteuid()`,
+/// rather than snapshotting it into the stat: a `setuid` between the two would change
+/// the answer.
+pub fn builtinProcessIds(rt: *Runtime) Error!Value {
+    return tuple(rt, &.{
+        try statNum(rt, "uid", std.c.getuid()),
+        try statNum(rt, "euid", std.c.geteuid()),
+        try statNum(rt, "gid", std.c.getgid()),
+        try statNum(rt, "egid", std.c.getegid()),
+    });
+}
+
+extern "c" fn getgroups(size: c_int, list: ?[*]std.c.gid_t) c_int;
+
+/// `Primitive.rb_group_member(gid)` -> whether the process belongs to `gid`, counting
+/// the supplementary groups. CRuby's `rb_group_member`, which `File::Stat#grpowned?`
+/// and the permission predicates go through. The syscall stays here so the Ruby side
+/// does not have to carry a group list it would rebuild on every call.
+pub fn builtinGroupMember(rt: *Runtime, gid_arg: Value) Error!Value {
+    if (!gid_arg.isFixnum()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(gid_arg)});
+    const want = std.math.cast(std.c.gid_t, gid_arg.toInt()) orelse return Value.qfalse;
+    if (std.c.getgid() == want or std.c.getegid() == want) return Value.qtrue;
+
+    var list: [64]std.c.gid_t = undefined;
+    const n = getgroups(list.len, &list);
+    if (n < 0) return Value.qfalse;
+    for (list[0..@intCast(n)]) |g| if (g == want) return Value.qtrue;
+    return Value.qfalse;
+}
+
+fn tuple(rt: *Runtime, items: []const Value) Error!Value {
+    const arr = try RArray.init(rt, items.len, rt.cArray);
+    for (items) |v| arr.cast(RArray).pushPresized(rt.heap, v);
+    return arr;
 }
 
 fn castIO(rt: *Runtime, v: Value) Error!*RIO {
@@ -155,4 +246,166 @@ fn parseMode(mode: []const u8) ?std.c.O {
 pub fn builtinStrEndsWithNl(_: *Runtime, str: Value) Error!Value {
     const s = str.cast(RString).slice();
     return Value.fromBool(s.len > 0 and s[s.len - 1] == '\n');
+}
+
+const testing = std.testing;
+const Process = @import("process.zig").Process;
+const expectInts = @import("array.zig").expectInts;
+
+/// A scratch directory to stat, and the Ruby literals for paths inside it. All of
+/// `std.fs` is `std.Io` now, so every call takes the testing `Io` instance.
+const Scratch = struct {
+    mem: std.mem.Allocator,
+    tmp: std.testing.TmpDir,
+    root: [:0]u8,
+
+    fn init(mem: std.mem.Allocator) !Scratch {
+        var tmp = testing.tmpDir(.{});
+        return .{
+            .mem = mem,
+            .tmp = tmp,
+            .root = try tmp.dir.realPathFileAlloc(testing.io, ".", mem),
+        };
+    }
+
+    fn deinit(self: *Scratch) void {
+        self.mem.free(self.root);
+        self.tmp.cleanup();
+    }
+
+    /// One path inside the directory, quoted for a Ruby source string. A cache path
+    /// holds no quotes, so nothing needs escaping.
+    fn lit(self: Scratch, name: []const u8) ![]u8 {
+        return std.fmt.allocPrint(self.mem, "\"{s}/{s}\"", .{ self.root, name });
+    }
+
+    fn write(self: *Scratch, name: []const u8, data: []const u8) !void {
+        try self.tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = data });
+    }
+
+    fn makeDir(self: *Scratch, name: []const u8) !void {
+        try self.tmp.dir.createDirPath(testing.io, name);
+    }
+};
+
+test "the mode bits `File::Stat` holds are the ones the platform reports" {
+    // `src/builtin/file.rb` writes these as literals, so a platform that disagreed
+    // would quietly answer the wrong `ftype`. POSIX fixes them; this is the pin.
+    const S = std.c.S;
+    try testing.expectEqual(@as(u32, 0o170000), S.IFMT);
+    try testing.expectEqual(@as(u32, 0o100000), S.IFREG);
+    try testing.expectEqual(@as(u32, 0o040000), S.IFDIR);
+    try testing.expectEqual(@as(u32, 0o120000), S.IFLNK);
+    try testing.expectEqual(@as(u32, 0o020000), S.IFCHR);
+    try testing.expectEqual(@as(u32, 0o060000), S.IFBLK);
+    try testing.expectEqual(@as(u32, 0o010000), S.IFIFO);
+    try testing.expectEqual(@as(u32, 0o140000), S.IFSOCK);
+    try testing.expectEqual(@as(u32, 0o4000), S.ISUID);
+    try testing.expectEqual(@as(u32, 0o2000), S.ISGID);
+    try testing.expectEqual(@as(u32, 0o1000), S.ISVTX);
+    try testing.expectEqual(@as(u32, 0o111), S.IXUSR | S.IXGRP | S.IXOTH);
+}
+
+test "File.stat answers the fields of the file it names" {
+    const mem = testing.allocator;
+    var scratch = try Scratch.init(mem);
+    defer scratch.deinit();
+    try scratch.write("f", "hello");
+
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const path = try scratch.lit("f");
+    defer mem.free(path);
+    // Each answer folded to a digit, so what a predicate said and that it said
+    // anything at all both show in one array.
+    const src = try std.fmt.allocPrint(mem,
+        \\st = File.stat({s})
+        \\out = []
+        \\out << st.size
+        \\out << st.size?
+        \\out << st.nlink
+        \\out << (st.file? ? 1 : 0)
+        \\out << (st.directory? ? 1 : 0)
+        \\out << (st.symlink? ? 1 : 0)
+        \\out << (st.pipe? ? 1 : 0)
+        \\out << (st.zero? ? 1 : 0)
+        \\out << (st.setuid? ? 1 : 0)
+        \\out << (st.readable? ? 1 : 0)
+        \\out << (st.ftype == "file" ? 1 : 0)
+        \\out << (st.mode & 0o170000)
+        \\out
+    , .{path});
+    defer mem.free(src);
+
+    try expectInts(&.{ 5, 5, 1, 1, 0, 0, 0, 0, 0, 1, 1, 0o100000 }, try vm.evalString(mem, src));
+}
+
+test "File.stat reads a directory as one, and an empty file as zero-sized" {
+    const mem = testing.allocator;
+    var scratch = try Scratch.init(mem);
+    defer scratch.deinit();
+    try scratch.makeDir("d");
+    try scratch.write("empty", "");
+
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const dir = try scratch.lit("d");
+    defer mem.free(dir);
+    const empty = try scratch.lit("empty");
+    defer mem.free(empty);
+    const src = try std.fmt.allocPrint(mem,
+        \\d = File.stat({s})
+        \\e = File.stat({s})
+        \\out = []
+        \\out << (d.directory? ? 1 : 0)
+        \\out << (d.file? ? 1 : 0)
+        \\out << (d.ftype == "directory" ? 1 : 0)
+        \\out << (e.zero? ? 1 : 0)
+        \\out << e.size
+        \\out << (e.size?.nil? ? 1 : 0)
+        \\out
+    , .{ dir, empty });
+    defer mem.free(src);
+
+    // `size?` is nil for an empty file, which is the whole reason it sits next to
+    // `size`.
+    try expectInts(&.{ 1, 0, 1, 1, 0, 1 }, try vm.evalString(mem, src));
+}
+
+test "File.stat raises for a path that is not there" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // CRuby raises `Errno::ENOENT`; ZRuby has no `Errno` namespace, so the errno tag
+    // rides in the message instead.
+    const ex = try vm.expectRaises(mem, vm.eIOError(), "File.stat(\"/nonexistent/zruby/path\")");
+    try testing.expect(std.mem.indexOf(u8, ex.message.cast(RString).slice(), "NOENT") != null);
+}
+
+test "a stat compares against a stat, and against nothing else" {
+    const mem = testing.allocator;
+    var scratch = try Scratch.init(mem);
+    defer scratch.deinit();
+    try scratch.write("f", "x");
+
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const path = try scratch.lit("f");
+    defer mem.free(path);
+    const src = try std.fmt.allocPrint(mem,
+        \\st = File.stat({s})
+        \\out = []
+        \\out << (st <=> st)
+        \\out << ((st <=> "not a stat").nil? ? 1 : 0)
+        \\out << ((st <=> File.stat({s})) == 0 ? 1 : 0)
+        \\out
+    , .{ path, path });
+    defer mem.free(src);
+
+    // `rb_stat_cmp` orders by mtime, so the same file twice over ties.
+    try expectInts(&.{ 0, 1, 1 }, try vm.evalString(mem, src));
 }

@@ -159,6 +159,10 @@ pub const Process = struct {
         return self.vm.rt.eNoMethodError;
     }
 
+    pub fn eIOError(self: *Process) Value {
+        return self.vm.rt.eIOError;
+    }
+
     pub fn eNotImplementedError(self: *Process) Value {
         return self.vm.rt.eNotImplementedError;
     }
