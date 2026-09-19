@@ -361,8 +361,148 @@ pub const RClass = struct {
         return setVisibility(rt, recv, args, .protected);
     }
 
+    fn isConstName(name: []const u8) bool {
+        if (name.len == 0 or !std.ascii.isUpper(name[0])) return false;
+        for (name[1..]) |ch| {
+            if (!std.ascii.isAlphanumeric(ch) and ch != '_') return false;
+        }
+        return true;
+    }
+
+    fn constOwnerOf(owner: Value, id: SymbolId) ?Value {
+        const own = owner.resolveIClass();
+        if (own.cast(RClass).constDefined(id)) return own;
+
+        // `.super`, not `superclassOf`: that one skips iclasses, which would walk
+        // straight past every module `owner` includes. `scopedConstGet` walks it
+        // this way.
+        var klass = owner.cast(RClass).super;
+        while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
+            const node = klass.resolveIClass();
+            if (node.cast(RClass).constDefined(id)) return node;
+        }
+        return null;
+    }
+
+    /// How far a lookup may reach. `Module#const_defined?` picks between all three,
+    /// which is why they are one enum rather than three call sites: CRuby's
+    /// `rb_const_defined_at`, `rb_const_defined` and `rb_const_defined_from`.
+    const ConstReach = enum {
+        /// This module's own table and nothing else. What `inherit: false` answers.
+        here,
+        /// The ancestry, plus `Object` for a bare module: a module has no superclass,
+        /// but a constant written at top level is still visible from inside one.
+        ancestry_or_object,
+        /// The ancestry, except that a hit landing on `Object` does not count for a
+        /// walk that started below it. This is what stops the `Bar` in `Foo::Bar`
+        /// from resolving to a top-level `Bar`.
+        ancestry_below_object,
+    };
+
+    fn constNodeFor(rt: *Runtime, mod: Value, id: SymbolId, reach: ConstReach) ?Value {
+        switch (reach) {
+            .here => {
+                const own = mod.resolveIClass();
+                return if (own.cast(RClass).constDefined(id)) own else null;
+            },
+            .ancestry_or_object => {
+                if (constOwnerOf(mod, id)) |node| return node;
+                return if (mod.isModule()) constOwnerOf(rt.cObject, id) else null;
+            },
+            .ancestry_below_object => {
+                const node = constOwnerOf(mod, id) orelse return null;
+                if (node == rt.cObject and mod != rt.cObject) return null;
+                return node;
+            },
+        }
+    }
+
+    fn wrongConstName(rt: *Runtime, name: []const u8) Error {
+        return rt.raisef(rt.eNameError, "wrong constant name {s}", .{name});
+    }
+
+    fn modConstDefined(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        if (args.len < 1 or args.len > 2) {
+            return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 1..2)", .{args.len});
+        }
+        if (!recv.isClass() and !recv.isModule()) {
+            return rt.raiseWith(rt.eTypeError, "the receiver is not a class or module");
+        }
+        const inherit = args.len < 2 or args[1].isTruthy();
+
+        const scope = rt.newScope();
+        defer scope.release();
+        // Interning allocates, so anything dereferenced across it is held: the
+        // receiver, and the name whose bytes are read segment by segment.
+        var mod = scope.holdRef(recv);
+
+        if (args[0].isSymbol()) {
+            const name = rt.symbols.nameOf(args[0].toSymbolId());
+            if (!isConstName(name)) return wrongConstName(rt, name);
+            const reach: ConstReach = if (inherit) .ancestry_or_object else .here;
+            return Value.fromBool(constNodeFor(rt, mod.get(), args[0].toSymbolId(), reach) != null);
+        }
+        if (!args[0].isString()) {
+            return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(args[0])});
+        }
+        const path = scope.hold(RString, args[0]);
+
+        const pend = path.ptr().slice().len;
+        var p: usize = 0;
+        var pbeg: usize = 0;
+        if (pend == 0) return wrongConstName(rt, "");
+
+        // A leading `::` means the path is absolute, so it restarts at `Object`. The
+        // bound is CRuby's: there has to be a segment after the separator.
+        if (pend > 2 and std.mem.startsWith(u8, path.ptr().slice(), "::")) {
+            mod = scope.holdRef(rt.cObject);
+            p = 2;
+            pbeg = 2;
+        }
+
+        while (p < pend) {
+            // Each iteration re-derives the bytes: an intern below may have collected,
+            // and the string could have moved out from under an older slice.
+            const bytes = path.ptr().slice();
+            while (p < pend and bytes[p] != ':') p += 1;
+            if (pbeg == p) return wrongConstName(rt, bytes);
+
+            const seg = bytes[pbeg..p];
+            const beglen = pbeg;
+
+            if (p < pend and bytes[p] == ':') {
+                if (p + 2 >= pend or bytes[p + 1] != ':') return wrongConstName(rt, bytes);
+                p += 2;
+                pbeg = p;
+            }
+
+            if (!isConstName(seg)) return wrongConstName(rt, seg);
+            const id = try rt.intern(seg);
+
+            // The first segment of a relative path searches the way a bare constant
+            // does; a segment under a `::` is scoped, and so does not see `Object`.
+            const reach: ConstReach = if (!inherit)
+                .here
+            else if (beglen == 0)
+                .ancestry_or_object
+            else
+                .ancestry_below_object;
+
+            const node = constNodeFor(rt, mod.get(), id, reach) orelse return Value.qfalse;
+            if (p == pend) return Value.qtrue;
+
+            // `constDefined` said the node holds it, so the read cannot come back null.
+            mod = scope.holdRef(node.cast(RClass).constGet(id).?);
+            if (!mod.get().isClass() and !mod.get().isModule()) {
+                return rt.raisef(rt.eTypeError, "{s} does not refer to class/module", .{path.ptr().slice()});
+            }
+        }
+        return Value.qtrue;
+    }
+
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineMethod(rt.cClass, "allocate", classAllocate);
+        try rt.defineMethod(rt.cModule, "const_defined?", modConstDefined);
         try rt.defineMethod(rt.cModule, "include", modInclude);
         try rt.defineMethod(rt.cModule, "===", modEqq);
         try rt.defineMethod(rt.cModule, "name", modName);
@@ -496,6 +636,102 @@ pub fn expectAncestry(expected: []const []const u8, got: Value) !void {
         var buf: [128]u8 = undefined;
         try testing.expectEqualStrings(want, (try arr.get(@intCast(i))).cast(RClass).class2name(&buf));
     }
+}
+
+test "const_defined? walks the ancestry, and inherit: false stops at the receiver" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = (try vm.evalString(mem,
+        \\ class C; X = 1; end
+        \\ class D < C; end
+        \\ module N; Y = 2; end
+        \\ class E; include N; end
+        \\ [C.const_defined?(:X), D.const_defined?(:X), D.const_defined?(:X, false),
+        \\  C.const_defined?(:X, false), E.const_defined?(:Y), C.const_defined?(:Nope)]
+    )).cast(RArray);
+
+    try testing.expectEqual(Value.qtrue, try out.get(0));
+    // Inherited through the superclass, and not seen once the walk is switched off.
+    try testing.expectEqual(Value.qtrue, try out.get(1));
+    try testing.expectEqual(Value.qfalse, try out.get(2));
+    try testing.expectEqual(Value.qtrue, try out.get(3));
+    // Through an included module, which the walk reaches by way of its iclass.
+    try testing.expectEqual(Value.qtrue, try out.get(4));
+    try testing.expectEqual(Value.qfalse, try out.get(5));
+}
+
+test "const_defined? sees Object's constants from a class but not through a scope" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = (try vm.evalString(mem,
+        \\ class C; X = 1; end
+        \\ module M; end
+        \\ [String.const_defined?(:Integer), M.const_defined?(:Integer),
+        \\  M.const_defined?(:Integer, false), Object.const_defined?("C::Integer")]
+    )).cast(RArray);
+
+    // A class reaches Object up its superclass chain; a module has no superclass at
+    // all, so the top-level fallback is what answers for it.
+    try testing.expectEqual(Value.qtrue, try out.get(0));
+    try testing.expectEqual(Value.qtrue, try out.get(1));
+    try testing.expectEqual(Value.qfalse, try out.get(2));
+    // But a scoped path does not fall back: `C::Integer` is not a thing.
+    try testing.expectEqual(Value.qfalse, try out.get(3));
+}
+
+test "const_defined? takes a path, and an absolute one restarts at Object" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = (try vm.evalString(mem,
+        \\ class C; X = 1; end
+        \\ [Object.const_defined?("C::X"), Object.const_defined?("C::Nope"),
+        \\  Object.const_defined?("::C"), C.const_defined?("::C"),
+        \\  Object.const_defined?("Nope::C")]
+    )).cast(RArray);
+
+    try testing.expectEqual(Value.qtrue, try out.get(0));
+    try testing.expectEqual(Value.qfalse, try out.get(1));
+    try testing.expectEqual(Value.qtrue, try out.get(2));
+    try testing.expectEqual(Value.qtrue, try out.get(3));
+    // A missing segment is a false, not a raise: only the *name* has to be well formed.
+    try testing.expectEqual(Value.qfalse, try out.get(4));
+}
+
+test "const_defined? refuses a name that could not be a constant" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = (try vm.evalString(mem,
+        \\ class C; X = 1; end
+        \\ def msg
+        \\   yield
+        \\   "no raise"
+        \\ rescue NameError, TypeError, ArgumentError => e
+        \\   "#{e.class}: #{e.message}"
+        \\ end
+        \\ [msg { Object.const_defined?(:foo) },
+        \\  msg { Object.const_defined?("C::") },
+        \\  msg { Object.const_defined?("C:X") },
+        \\  msg { Object.const_defined?(123) },
+        \\  msg { Object.const_defined?("C::X::Y") },
+        \\  msg { Object.const_defined? }]
+    )).cast(RArray);
+
+    try testing.expectEqualStrings("NameError: wrong constant name foo", (try out.get(0)).cast(RString).slice());
+    // A trailing or single colon leaves a segment that cannot be a name.
+    try testing.expectEqualStrings("NameError: wrong constant name C::", (try out.get(1)).cast(RString).slice());
+    try testing.expectEqualStrings("NameError: wrong constant name C:X", (try out.get(2)).cast(RString).slice());
+    try testing.expectEqualStrings("TypeError: no implicit conversion of Integer into String", (try out.get(3)).cast(RString).slice());
+    // `C::X` resolves, but it is an Integer, so there is nothing to scope into.
+    try testing.expectEqualStrings("TypeError: C::X::Y does not refer to class/module", (try out.get(4)).cast(RString).slice());
+    try testing.expectEqualStrings("ArgumentError: wrong number of arguments (given 0, expected 1..2)", (try out.get(5)).cast(RString).slice());
 }
 
 test "Module#ancestors lists the lookup chain in order" {
