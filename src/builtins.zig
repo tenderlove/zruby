@@ -603,6 +603,113 @@ test "File writes, reads back, and is an IO through the class graph" {
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem, closed_raises));
 }
 
+test "IO.pipe returns a connected pair of IOs" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Both ends are plain IOs (not Files) and the bytes make it across. Written and
+    // closed before the read, because a read on a still-open empty pipe would block
+    // the whole process — see the thread test below.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\ios = IO.pipe
+        \\ios.length == 2 && ios[0].class == IO && ios[1].class == IO
+    ));
+
+    const round_trip = try vm.evalString(mem,
+        \\ios = IO.pipe
+        \\ios[1].write("hi\nbye\n")
+        \\ios[1].close
+        \\ios[0].read
+    );
+    try testing.expectEqualStrings("hi\nbye\n", round_trip.cast(RString).slice());
+
+    // Reading a closed end raises, like any other IO.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\ios = IO.pipe
+        \\ios[0].close
+        \\ios[1].close
+        \\begin
+        \\  ios[0].read
+        \\  false
+        \\rescue IOError
+        \\  true
+        \\end
+    ));
+}
+
+test "IO.pipe's block form returns the block's value and closes both ends" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const result = try vm.evalString(mem,
+        \\IO.pipe { |r, w| w.write("in block"); w.close; r.read }
+    );
+    try testing.expectEqualStrings("in block", result.cast(RString).slice());
+
+    // Both ends are closed on the way out, however the block leaves — including the
+    // one the block already closed itself (close is idempotent).
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\$saved = nil
+        \\IO.pipe { |r, w| $saved = [r, w] }
+        \\$saved[0].closed? && $saved[1].closed?
+    ));
+
+    // An exception still closes them.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\$saved = nil
+        \\begin
+        \\  IO.pipe { |r, w| $saved = [r, w]; raise ArgumentError, "boom" }
+        \\rescue ArgumentError
+        \\end
+        \\$saved[0].closed? && $saved[1].closed?
+    ));
+}
+
+test "a green thread writes down a pipe the main thread reads" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // The pipe rides a global because thread bodies cannot capture enclosing locals
+    // yet. The `join` matters: IO is still blocking, so the writer must have finished
+    // *and closed* before main reads, or `read` would block the process with no way
+    // for the scheduler to switch. Making the read itself a park point is the reactor's
+    // job — when it lands, this test should still pass with the `join` moved after.
+    const got = try vm.evalString(mem,
+        \\$ios = IO.pipe
+        \\t = Thread.new do
+        \\  $ios[1].write("from thread")
+        \\  $ios[1].close
+        \\end
+        \\t.join
+        \\$ios[0].read
+    );
+    try testing.expectEqualStrings("from thread", got.cast(RString).slice());
+}
+
+test "dropped pipes are reclaimed by the fd finalizer" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // 400 pipes = 800 descriptors, well past a typical 256 soft limit, and none are
+    // closed by hand. Getting through proves the `autoclose` finalizer plus the
+    // `EMFILE`/`ENFILE` retry in `builtinIoPipe` actually recycle descriptors — the
+    // same `rb_gc_for_fd` trick `File.open` uses, which fd pressure alone would never
+    // trigger since it is invisible to a memory-driven collector.
+    const n = try vm.evalString(mem,
+        \\i = 0
+        \\while i < 400
+        \\  IO.pipe
+        \\  i = i + 1
+        \\end
+        \\i
+    );
+    try testing.expectEqual(400, n.toInt());
+}
+
 test "puts and print use a String argument as-is, without calling to_s" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);

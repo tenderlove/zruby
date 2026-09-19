@@ -1,7 +1,5 @@
 class File < IO
-  def self.open(path, *rest)
-    mode = rest[0]
-    mode = "r" if mode.nil?
+  def self.open(path, mode = "r")
     f = Primitive.rb_builtin_file_open(path, mode)
     return f unless block_given?
     begin

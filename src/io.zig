@@ -256,6 +256,49 @@ fn tuple(rt: *Runtime, items: []const Value) Error!Value {
     return arr;
 }
 
+pub fn builtinIoPipe(rt: *Runtime) Error!Value {
+    var fds: [2]i32 = undefined;
+    var attempt: u8 = 0;
+    while (true) {
+        const rc = std.c.pipe(&fds);
+        if (rc == 0) break;
+
+        const e = std.c.errno(rc);
+        // A pipe needs two descriptors; like `File.open`, dead IOs may be holding the
+        // ones we need, and only a collection runs their finalizers.
+        if ((e == .MFILE or e == .NFILE) and attempt < 3) {
+            attempt += 1;
+            rt.gcForFd();
+            continue;
+        }
+        return rt.raisef(rt.eIOError, "pipe failed ({s})", .{@tagName(e)});
+    }
+
+    // From here the fds are owned by this function: any failure before both ends are
+    // wrapped would leak them, since no Ruby object is around yet to be finalized.
+    var wrapped: u2 = 0;
+    errdefer {
+        if (wrapped < 1) _ = std.c.close(fds[0]);
+        if (wrapped < 2) _ = std.c.close(fds[1]);
+    }
+
+    const scope = rt.newScope();
+    defer scope.release();
+
+    // Each `init` allocates, so the earlier end has to be held across the later one.
+    const r = scope.holdRef(try RIO.init(rt, rt.cIO, fds[0], true));
+    wrapped = 1;
+    const w = scope.holdRef(try RIO.init(rt, rt.cIO, fds[1], true));
+    wrapped = 2;
+
+    const ary = try rt.newArray(2);
+    const a = ary.cast(RArray);
+    // Sized for two above, so these append without reallocating.
+    a.pushPresized(rt.heap, r.get());
+    a.pushPresized(rt.heap, w.get());
+    return ary;
+}
+
 fn castIO(rt: *Runtime, v: Value) Error!*RIO {
     if (!v.isIO()) return rt.raisef(rt.eTypeError, "not an IO: {s}", .{rt.nameOfClassOf(v)});
     return v.cast(RIO);

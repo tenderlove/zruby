@@ -1,4 +1,15 @@
 class IO
+  def self.pipe
+    ios = Primitive.rb_builtin_io_pipe
+    return ios unless block_given?
+    begin
+      yield ios[0], ios[1]
+    ensure
+      ios[0].close unless ios[0].closed?
+      ios[1].close unless ios[1].closed?
+    end
+  end
+
   def write str
     Primitive.rb_builtin_io_write(self, str)
   end
