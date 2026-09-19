@@ -586,8 +586,7 @@ pub const Compiler = struct {
             _ = try scope.pushDefineMethod(method_name, cref, method_cfg);
         }
 
-        // FIXME: We need to return a symbol here
-        return try scope.pushLoadNil();
+        return try scope.pushLoadSymbol(method_name);
     }
 
     fn compileBlockOperand(cc: *Compiler, scope: *Scope, blk_node: *c.pm_node_t, literal: *bool) !*Insn {

@@ -4191,13 +4191,30 @@ test "eval defines a Ruby method and calls it" {
     ));
 }
 
-test "eval returns nil from a def and keeps going" {
+test "a def evaluates to the name it defined" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
-    try testing.expectEqual(Value.qnil, try vm.evalString(mem,
-        \\ def foo
+    // The Symbol is what makes `private def foo` and `alias_method :bar, def foo` work:
+    // the visibility call receives the name the `def` just installed.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\ (def foo; end) == :foo
+    ));
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\ (def self.bar; end) == :bar
+    ));
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\ class C
+        \\   private def hidden; 1; end
+        \\ end
+        \\ begin
+        \\   C.new.hidden
+        \\   false
+        \\ rescue NoMethodError
+        \\   C.new.send(:hidden) == 1
         \\ end
     ));
 }

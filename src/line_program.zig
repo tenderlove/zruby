@@ -53,12 +53,18 @@ pub const Encoder = struct {
         const pc_delta = r.pc - self.pc;
         const line_delta = @as(i64, r.line) - @as(i64, self.line);
 
-        if (line_delta >= line_base and
-            line_delta < line_base + line_range and
-            pc_delta <= max_pc_advance)
-        {
-            const adjusted = (line_delta - line_base) + @as(i64, line_range) * pc_delta;
-            try self.bytes.append(mem, @intCast(adjusted + opcode_base));
+        // A special opcode folds both deltas into a single byte, so what decides the
+        // packing is whether the folded value fits one — `max_pc_advance` bounds the pc
+        // term on its own, but a line delta sitting on top of a near-maximal pc term can
+        // still carry the sum past 255. Checking the composed byte keeps the pairs that
+        // do fit (a large pc advance with a small line delta) on the one-byte path.
+        const special: ?u8 = if (line_delta >= line_base and line_delta < line_base + line_range)
+            std.math.cast(u8, (line_delta - line_base) + @as(i64, line_range) * pc_delta + opcode_base)
+        else
+            null;
+
+        if (special) |op| {
+            try self.bytes.append(mem, op);
         } else {
             if (pc_delta != 0) {
                 try self.bytes.append(mem, @backingInt(Op.advance_pc));
@@ -245,6 +251,40 @@ test "a row that moves too far to pack falls back to explicit advances" {
     const program = try roundTrip(&rows);
     defer testing.allocator.free(program);
     try testing.expect(program.len > rows.len);
+}
+
+test "a pc advance at the limit packs or spills according to its line delta" {
+    // `max_pc_advance` is the largest pc term a special opcode can hold, but the line
+    // delta is folded into the same byte: at the limit only the smallest line delta
+    // leaves room. Both rows have to round-trip, and the one that cannot pack has to
+    // fall back rather than wrap the byte.
+    const rows = [_]Row{
+        .{ .pc = 0, .line = 100, .column = 0 },
+        // Line delta `line_base`, the cheapest: this is the pair that still fits.
+        .{ .pc = max_pc_advance, .line = 100 + line_base, .column = 0 },
+        // The largest in-range line delta on top of the same pc advance overflows the
+        // byte, so this one takes the explicit advances.
+        .{ .pc = 2 * max_pc_advance, .line = 100 + line_base + (line_range - 1), .column = 0 },
+    };
+    const program = try roundTrip(&rows);
+    defer testing.allocator.free(program);
+
+    // Measured per row, since what is being claimed is which row spilled, not the size
+    // of the program as a whole.
+    const mem = testing.allocator;
+    var enc: Encoder = .{};
+    defer enc.deinit(mem);
+    var prev: usize = 0;
+    var costs: [rows.len]usize = undefined;
+    for (rows, 0..) |r, i| {
+        try enc.row(mem, r);
+        costs[i] = enc.bytes.items.len - prev;
+        prev = enc.bytes.items.len;
+    }
+    // The limit advance with the cheapest line delta still packs into one byte...
+    try testing.expectEqual(1, costs[1]);
+    // ...and the same advance with the largest in-range line delta does not.
+    try testing.expectEqual(5, costs[2]);
 }
 
 test "a column is carried until something changes it" {
