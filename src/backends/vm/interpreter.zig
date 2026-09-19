@@ -1785,20 +1785,52 @@ pub const VM = struct {
                 const bar = b.arity();
 
                 var given: usize = x.argc - 1;
+                var rest_prebuilt = false;
 
                 if (given == 1) {
                     if (blockAutosplatLen(bar, regs[lir.arg(1)])) |n| {
-                        if (n + 1 > lir.max_args) {
-                            const err = self.rt.raisef(self.rt.eNotImplementedError, "a block auto-splat wider than {d} arguments is not supported yet", .{lir.max_args - 1});
-                            try self.intoHandler(err, cursor, entry_sp);
-                            continue :vm v.opAt(pc);
+                        if (n + 1 <= lir.max_args) {
+                            // The Array itself lives in `arg(1)`, the first slot written, so
+                            // read the elements out before any of them land.
+                            var staged: [lir.max_args]Value = undefined;
+                            for (regs[lir.arg(1)].cast(RArray).slice(), 0..) |elem, i| staged[i] = elem;
+                            for (staged[0..n], 0..) |elem, i| regs[lir.arg(@intCast(i + 1))] = elem;
+                            given = n;
+                        } else if (!bar.has_rest) {
+                            // A rest-less block declares at most `max_args - 1` parameters,
+                            // and CRuby discards the tail, so nothing past the window binds.
+                            const window = lir.max_args - 1;
+                            var staged: [lir.max_args]Value = undefined;
+                            for (regs[lir.arg(1)].cast(RArray).slice()[0..window], 0..) |elem, i| staged[i] = elem;
+                            for (staged[0..window], 0..) |elem, i| regs[lir.arg(@intCast(i + 1))] = elem;
+                            given = window;
+                        } else {
+                            // Too wide to spread, but the tail has a rest to go into: build
+                            // that Array here and let `gather_rest` claim it out of
+                            // `pending_rest`, the hand-off a splat call makes to a variadic
+                            // callee. Nothing spills, so the yield site needs no cleanup.
+                            const lead: usize = bar.required;
+                            if (lead >= lir.max_args or n + 1 > FrameCall.max_argc) {
+                                self.ec.sp = sp;
+                                try self.intoHandler(self.overflow(), cursor, entry_sp);
+                                continue :vm v.opAt(pc);
+                            }
+                            self.ec.sp = sp;
+                            const scope = self.rt.newScope();
+                            defer scope.release();
+                            const held = scope.hold(RArray, regs[lir.arg(1)]);
+                            // Posts ride on the end; the prologue pops them back off.
+                            const rest = scope.hold(RArray, try RArray.init(self.rt, n - lead, self.rt.cArray));
+                            for (lead..n) |i| try rest.ptr().push(self.rt, held.ptr().get(@intCast(i)) catch unreachable);
+                            // After the allocating walk, so a collection cannot catch the
+                            // window half-claiming the Array's elements.
+                            for (0..lead) |i| regs[lir.arg(@intCast(i + 1))] = held.ptr().get(@intCast(i)) catch unreachable;
+
+                            self.ec.pending_rest = rest.get();
+                            rest_prebuilt = true;
+                            given = n;
+                            v.reload();
                         }
-                        // The Array itself lives in `arg(1)`, the first slot written, so
-                        // read the elements out before any of them land.
-                        var staged: [lir.max_args]Value = undefined;
-                        for (regs[lir.arg(1)].cast(RArray).slice(), 0..) |elem, i| staged[i] = elem;
-                        for (staged[0..n], 0..) |elem, i| regs[lir.arg(@intCast(i + 1))] = elem;
-                        given = n;
                     }
                 }
 
@@ -1820,6 +1852,7 @@ pub const VM = struct {
                 self.ec.stack[sp + frame_ret_pc] = (FrameCall{
                     .pc = @intCast(pc + 1),
                     .argc = @intCast(given + 1),
+                    .flags = .{ .rest_prebuilt = rest_prebuilt },
                 }).toValue();
                 self.ec.stack[sp + frame_method] = regs[lir.blk_transfer];
                 self.ec.stack[sp + frame_block] = b.block;
@@ -7553,6 +7586,9 @@ test "a block binds a lone Array by auto-splat" {
     // than one value. Folded to digits, so what bound and how much of it both show.
     const y = "def y; yield [1, 2]; end; ";
     const y2 = "def y2; yield 7; end; ";
+    const y9 = "def y9; yield [1, 2, 3, 4, 5, 6, 7, 8, 9]; end; ";
+    // 200 elements, built rather than written out.
+    const wide = "a = []; i = 0; until i >= 200; a << i.succ; i = i.succ; end; def w(a); yield a; end; ";
     for ([_]struct { src: []const u8, want: i64 }{
         // Two parameters want more than one value, so the pair comes apart.
         .{ .src = y ++ "y { |a, b| a * 10 + b }", .want = 12 },
@@ -7569,6 +7605,17 @@ test "a block binds a lone Array by auto-splat" {
         .{ .src = y2 ++ "y2 { |a, b| a * 10 + (b.nil? ? 9 : 0) }", .want = 79 },
         .{ .src = y2 ++ "y2 { |*a| a.length }", .want = 1 },
         .{ .src = y2 ++ "y2 { |a, *r| a * 10 + r.length }", .want = 70 },
+        // Wider than the register window: the tail goes straight into the `*rest`
+        // Array rather than through the window, so the width is not capped by it.
+        .{ .src = y9 ++ "y9 { |a, *r| a * 100 + r.length * 10 + r[r.length - 1] }", .want = 189 },
+        .{ .src = y9 ++ "y9 { |a, *r, z| a * 100 + r.length * 10 + z }", .want = 179 },
+        // No rest to hold the tail, so the parameters take what they take and the
+        // rest is discarded, which is what CRuby does.
+        .{ .src = y9 ++ "y9 { |a, b| a * 10 + b }", .want = 12 },
+        .{ .src = y9 ++ "y9 { |a| a.length }", .want = 9 },
+        .{ .src = y9 ++ "y9 { |*a| a.length }", .want = 1 },
+        // Far past the window, to show nothing about it bounds the splat.
+        .{ .src = wide ++ "w(a) { |x, *r| x * 1000 + r.length }", .want = 1199 },
     }) |case| {
         try testing.expectEqual(Value.fromInt(case.want), try vm.evalString(mem, case.src));
     }
