@@ -44,20 +44,46 @@ pub fn finalizeIO(v: Value) void {
     if (rio.autoclose) rio.closeFd();
 }
 
-/// The IO write chokepoint. Blocking today; the future park point.
-pub fn write(fd: i32, bytes: []const u8) !void {
-    var off: usize = 0;
-    while (off < bytes.len) {
-        const n = std.c.write(fd, bytes.ptr + off, bytes.len - off);
-        if (n <= 0) return error.WriteFailed;
-        off += @intCast(n);
-    }
+/// The IO chokepoints. One syscall attempt each; `null` means "this fd is non-blocking
+/// and not ready yet", which is the caller's cue to park on the reactor and retry.
+///
+/// The retry loop lives in the caller rather than here on purpose: a park lets other
+/// threads run, and therefore allocate, and therefore move objects — so the caller has
+/// to re-derive its `*RIO` and any byte slice on every pass. A loop inside these
+/// functions would be holding exactly the pointers that go stale.
+pub fn writeOnce(fd: i32, bytes: []const u8) !?usize {
+    const n = std.c.write(fd, bytes.ptr, bytes.len);
+    if (n >= 0) return @intCast(n);
+    return switch (std.c.errno(n)) {
+        .AGAIN => null,
+        // Interrupted before writing anything: no progress, but not an error either.
+        .INTR => @as(usize, 0),
+        else => error.WriteFailed,
+    };
 }
 
-pub fn read(fd: i32, buf: []u8) !usize {
+pub fn readOnce(fd: i32, buf: []u8) !?usize {
     const n = std.c.read(fd, buf.ptr, buf.len);
-    if (n < 0) return error.ReadFailed;
-    return @intCast(n);
+    if (n >= 0) return @intCast(n);
+    return switch (std.c.errno(n)) {
+        .AGAIN => null,
+        .INTR => @as(usize, 0),
+        else => error.ReadFailed,
+    };
+}
+
+/// Put `fd` in non-blocking mode, so the chokepoints above can park on it instead of
+/// blocking the one OS thread everything runs on.
+///
+/// Applied to pipes (and later sockets) at creation. Deliberately *not* applied to
+/// regular files — `O_NONBLOCK` does nothing for them, they are always "ready" — nor to
+/// the inherited fds 0/1/2, where the flag is a property of the shared file description
+/// and would leak out to whatever else holds the other end, the terminal included.
+pub fn setNonblock(fd: i32) !void {
+    const flags = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
+    if (flags < 0) return error.FcntlFailed;
+    const nonblock: c_int = @intCast(@as(u32, @bitCast(std.c.O{ .NONBLOCK = true })));
+    if (std.c.fcntl(fd, std.c.F.SETFL, flags | nonblock) < 0) return error.FcntlFailed;
 }
 
 pub fn open(path_z: [*:0]const u8, oflag: std.c.O, mode: c_uint) i32 {
@@ -65,21 +91,45 @@ pub fn open(path_z: [*:0]const u8, oflag: std.c.O, mode: c_uint) i32 {
 }
 
 pub fn builtinIoWrite(rt: *Runtime, recv: Value, str: Value) Error!Value {
-    const rio = try castIO(rt, recv);
+    _ = try castIO(rt, recv);
     if (!str.isString()) {
         return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(str)});
     }
-    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
 
-    const bytes = str.cast(RString).slice();
-    write(rio.fd, bytes) catch return rt.raiseWith(rt.eIOError, "IO write failed");
-    return Value.fromInt(@intCast(bytes.len));
+    const scope = rt.newScope();
+    defer scope.release();
+    const io_h = scope.hold(RIO, recv);
+    const str_h = scope.hold(RString, str);
+
+    var off: usize = 0;
+    while (true) {
+        // Both re-derived every pass: a park below may have let a collection move them.
+        const rio = io_h.ptr();
+        if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+        const bytes = str_h.ptr().slice();
+        if (off >= bytes.len) break;
+
+        const wrote = writeOnce(rio.fd, bytes[off..]) catch
+            return rt.raiseWith(rt.eIOError, "IO write failed");
+        if (wrote) |n| {
+            off += n;
+        } else {
+            rt.scheduler.parkOnFd(rio.fd, .write) catch
+                return rt.raiseWith(rt.eIOError, "IO write failed");
+        }
+    }
+    return Value.fromInt(@intCast(off));
 }
 
 pub fn builtinIoRead(rt: *Runtime, recv: Value) Error!Value {
-    const rio = try castIO(rt, recv);
-    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    _ = try castIO(rt, recv);
 
+    const scope = rt.newScope();
+    defer scope.release();
+    const io_h = scope.hold(RIO, recv);
+
+    // A plain allocation, not a Ruby object, so a collection during a park leaves it
+    // exactly where it is — only the `*RIO` below has to be re-derived.
     var cap: usize = 4096;
     var buf = try rt.mem.alloc(u8, cap);
     defer rt.mem.free(buf);
@@ -89,9 +139,18 @@ pub fn builtinIoRead(rt: *Runtime, recv: Value) Error!Value {
             cap *= 2;
             buf = try rt.mem.realloc(buf, cap);
         }
-        const n = read(rio.fd, buf[len..cap]) catch return rt.raiseWith(rt.eIOError, "IO read failed");
-        if (n == 0) break;
-        len += n;
+        const rio = io_h.ptr();
+        if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+
+        const got = readOnce(rio.fd, buf[len..cap]) catch
+            return rt.raiseWith(rt.eIOError, "IO read failed");
+        if (got) |n| {
+            if (n == 0) break; // EOF
+            len += n;
+        } else {
+            rt.scheduler.parkOnFd(rio.fd, .read) catch
+                return rt.raiseWith(rt.eIOError, "IO read failed");
+        }
     }
     return try rt.newString(buf[0..len]);
 }
@@ -284,6 +343,11 @@ pub fn builtinIoPipe(rt: *Runtime) Error!Value {
 
     const scope = rt.newScope();
     defer scope.release();
+
+    // Non-blocking from birth: this is the first IO in ZRuby that can actually park,
+    // so both ends go through the reactor rather than stalling the whole process.
+    setNonblock(fds[0]) catch return rt.raiseWith(rt.eIOError, "could not set O_NONBLOCK on pipe");
+    setNonblock(fds[1]) catch return rt.raiseWith(rt.eIOError, "could not set O_NONBLOCK on pipe");
 
     // Each `init` allocates, so the earlier end has to be held across the later one.
     const r = scope.holdRef(try RIO.init(rt, rt.cIO, fds[0], true));

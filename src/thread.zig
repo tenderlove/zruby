@@ -130,10 +130,15 @@ pub const ThreadState = struct {
 
     status: Status = .runnable,
     waiting_on: ?*ThreadState = null,
+    waiting_fd: i32 = -1,
     /// A non-Ruby error
     escaped: ?Error = null,
 
-    pub const Status = enum { runnable, running, blocked, finished };
+    /// `blocked` is waiting on another thread (`join`); `io_wait` is parked on an fd in
+    /// the reactor. They differ in who can wake it: a `blocked` thread needs another
+    /// thread to finish, so a run queue with only `blocked` threads is a deadlock, while
+    /// `io_wait` threads are woken by the outside world.
+    pub const Status = enum { runnable, running, blocked, io_wait, finished };
 
     /// Visit every root this thread holds: its execution context (registers, live value
     /// stack, pending rest/block) and its Ruby values. Called by `VM.forEachRoot` for

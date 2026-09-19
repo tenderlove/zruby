@@ -667,26 +667,141 @@ test "IO.pipe's block form returns the block's value and closes both ends" {
     ));
 }
 
-test "a green thread writes down a pipe the main thread reads" {
+test "a read with no writer yet parks on the reactor instead of stalling the process" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
-    // The pipe rides a global because thread bodies cannot capture enclosing locals
-    // yet. The `join` matters: IO is still blocking, so the writer must have finished
-    // *and closed* before main reads, or `read` would block the process with no way
-    // for the scheduler to switch. Making the read itself a park point is the reactor's
-    // job — when it lands, this test should still pass with the `join` moved after.
+    // The pipe rides a global because thread bodies cannot capture enclosing locals yet.
+    //
+    // Note where the `join` is: *after* the read. Main reaches `read` before the writer
+    // thread has ever been scheduled, so the pipe is empty and the fd is not ready. With
+    // a blocking chokepoint this deadlocked the whole process — nothing could preempt
+    // main to run the writer. It passes now only because the read parks on the reactor,
+    // the scheduler picks the writer, and readiness hands control back.
     const got = try vm.evalString(mem,
         \\$ios = IO.pipe
         \\t = Thread.new do
         \\  $ios[1].write("from thread")
         \\  $ios[1].close
         \\end
+        \\data = $ios[0].read
         \\t.join
-        \\$ios[0].read
+        \\data
     );
     try testing.expectEqualStrings("from thread", got.cast(RString).slice());
+}
+
+test "a parked reader resumes as the writer dribbles, and sees EOF on close" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // The log pins down the interleaving rather than just the bytes: main announces the
+    // read and then disappears until EOF, while the writer gets all three turns in
+    // between. That ordering is only possible if `read` really suspended the thread.
+    const log = try vm.evalString(mem,
+        \\$ios = IO.pipe
+        \\$log = []
+        \\t = Thread.new do
+        \\  i = 0
+        \\  while i < 3
+        \\    $log << "write"
+        \\    $ios[1].write("chunk ")
+        \\    Thread.pass
+        \\    i = i + 1
+        \\  end
+        \\  $ios[1].close
+        \\end
+        \\$log << "reading"
+        \\$data = $ios[0].read
+        \\$log << "read done"
+        \\t.join
+        \\$log.inspect + " " + $data
+    );
+    try testing.expectEqualStrings(
+        "[\"reading\", \"write\", \"write\", \"write\", \"read done\"] chunk chunk chunk ",
+        log.cast(RString).slice(),
+    );
+}
+
+test "an exception in flight survives a park inside its ensure block" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // `errinfo` lives on `Runtime`, one slot shared by every thread, and the reactor
+    // made the window where that could matter reachable: A parks *inside an ensure*,
+    // mid-unwind, with its exception in flight, and B raises and handles its own while
+    // A is suspended. A must still rescue its own.
+    //
+    // It holds because `Runtime.ensure` saves `errinfo` in a handle on the running
+    // thread's EC and restores it afterwards — per-thread by construction. Unwinding
+    // does no IO of its own, so an `ensure` body is the only place a thread can suspend
+    // mid-unwind, and each one carries its own saved copy. Should a park point ever
+    // appear elsewhere in the unwind path, this test is the one that should fail.
+    const log = try vm.evalString(mem,
+        \\$p = IO.pipe
+        \\$log = []
+        \\a = Thread.new do
+        \\  begin
+        \\    begin
+        \\      raise ArgumentError, "from A"
+        \\    ensure
+        \\      $log << "A parks"
+        \\      $p[0].read
+        \\    end
+        \\  rescue => e
+        \\    $log << "A rescued " + e.message
+        \\  end
+        \\end
+        \\b = Thread.new do
+        \\  begin
+        \\    raise RuntimeError, "from B"
+        \\  rescue => e
+        \\    $log << "B rescued " + e.message
+        \\  end
+        \\  $p[1].write("go")
+        \\  $p[1].close
+        \\end
+        \\a.join
+        \\b.join
+        \\$log.inspect
+    );
+    try testing.expectEqualStrings(
+        "[\"A parks\", \"B rescued from B\", \"A rescued from A\"]",
+        log.cast(RString).slice(),
+    );
+}
+
+test "a writer parks when the pipe buffer fills and finishes as the reader drains" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // 256KB through a buffer that holds 64KB: the write cannot complete in one syscall,
+    // so the writer parks on `EVFILT_WRITE` several times and only drains because the
+    // reader is running in between. Byte-exactness is also the moving-GC check — the
+    // payload is far too big to embed, and `builtinIoWrite` re-derives its slice after
+    // every park precisely so a collection during one cannot leave it writing from a
+    // stale address.
+    const ok = try vm.evalString(mem,
+        \\$big = "abcdefgh"
+        \\i = 0
+        \\while i < 15
+        \\  $big = $big + $big
+        \\  i = i + 1
+        \\end
+        \\$ios = IO.pipe
+        \\t = Thread.new do
+        \\  $ios[1].write($big)
+        \\  $ios[1].close
+        \\end
+        \\got = $ios[0].read
+        \\t.join
+        \\got.length == 262144 && got == $big
+    );
+    try testing.expectEqual(Value.qtrue, ok);
 }
 
 test "dropped pipes are reclaimed by the fd finalizer" {

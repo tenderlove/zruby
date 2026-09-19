@@ -4,6 +4,9 @@ const interp = @import("backends/vm/interpreter.zig");
 const VM = interp.VM;
 const ExecutionContext = interp.ExecutionContext;
 const ThreadState = @import("thread.zig").ThreadState;
+const reactor_mod = @import("reactor.zig");
+const Reactor = reactor_mod.Reactor;
+pub const Wants = reactor_mod.Wants;
 const Value = @import("value.zig").Value;
 const runtime = @import("runtime.zig");
 const Error = runtime.Error;
@@ -21,6 +24,8 @@ pub const Scheduler = struct {
     /// to. Created lazily on the first yield (many programs never spawn a thread).
     sched_context: coroutine.Context = .{},
     sched_stack: ?coroutine.MappedStack = null,
+
+    reactor: Reactor = .{},
 
     /// Register the main thread as thread 0. Called at VM init, before bootstrap, so the
     /// main EC is a root from the first allocation. Its `Thread` object is wired later.
@@ -92,6 +97,19 @@ pub const Scheduler = struct {
         self.yieldToSched();
     }
 
+    /// Park the current thread until `fd` is ready for `interest`, running other threads
+    /// meanwhile. Returns once the reactor has woken it; the caller retries its syscall.
+    ///
+    /// Anything the caller holds across this call can move: parking hands control to
+    /// threads that allocate, and a collection relocates objects. Hold Ruby values in a
+    /// scope and re-derive raw pointers and slices after this returns.
+    pub fn parkOnFd(self: *Scheduler, fd: i32, wants: Wants) !void {
+        const me = self.current;
+        try self.reactor.register(fd, wants, me);
+        me.status = .io_wait;
+        self.yieldToSched();
+    }
+
     /// The entry a spawned thread's coroutine starts at: run its block, record the
     /// outcome, wake any joiners, and hand control back to the scheduler for good.
     fn threadEntry(_: *coroutine.Context, self_ctx: *coroutine.Context) callconv(.c) noreturn {
@@ -138,8 +156,18 @@ pub const Scheduler = struct {
     fn schedLoop(_: *coroutine.Context, self_ctx: *coroutine.Context) callconv(.c) noreturn {
         const self: *Scheduler = @fieldParentPtr("sched_context", self_ctx);
         while (true) {
-            const t = self.pickRunnable() orelse
-                @panic("green threads: deadlock — no runnable thread");
+            var next = self.pickRunnable();
+            while (next == null) {
+                // Nothing to run right now. If threads are parked on fds, the outside
+                // world can still wake them, so sleep in the reactor until one is ready.
+                // If none are, nothing ever will be: every thread is waiting on another.
+                if (self.reactor.parked == 0)
+                    @panic("green threads: deadlock — no runnable thread");
+                _ = self.reactor.poll(true) catch
+                    @panic("green threads: reactor poll failed");
+                next = self.pickRunnable();
+            }
+            const t = next.?;
             self.current = t;
             t.status = .running;
             t.vm.ec = t.ec;
@@ -169,5 +197,6 @@ pub const Scheduler = struct {
         }
         self.threads.deinit(mem);
         if (self.sched_stack) |ss| ss.unmap();
+        self.reactor.deinit();
     }
 };
