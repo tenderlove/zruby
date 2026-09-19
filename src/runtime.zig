@@ -444,6 +444,10 @@ pub const Runtime = struct {
         return try self.symbols.intern(self.mem, string);
     }
 
+    pub fn checkId(self: *Runtime, string: []const u8) ?SymbolId {
+        return self.symbols.lookup(string);
+    }
+
     // Boots a class under another class. The caller stores the result in a `Value`
     // field, which is what roots it.
     fn bootClass(self: *Runtime, outer: ?Value, name: []const u8, super: Value) !Value {

@@ -384,18 +384,9 @@ pub const RClass = struct {
         return null;
     }
 
-    /// How far a lookup may reach. `Module#const_defined?` picks between all three,
-    /// which is why they are one enum rather than three call sites: CRuby's
-    /// `rb_const_defined_at`, `rb_const_defined` and `rb_const_defined_from`.
     const ConstReach = enum {
-        /// This module's own table and nothing else. What `inherit: false` answers.
         here,
-        /// The ancestry, plus `Object` for a bare module: a module has no superclass,
-        /// but a constant written at top level is still visible from inside one.
         ancestry_or_object,
-        /// The ancestry, except that a hit landing on `Object` does not count for a
-        /// walk that started below it. This is what stops the `Bar` in `Foo::Bar`
-        /// from resolving to a top-level `Bar`.
         ancestry_below_object,
     };
 
@@ -432,8 +423,7 @@ pub const RClass = struct {
 
         const scope = rt.newScope();
         defer scope.release();
-        // Interning allocates, so anything dereferenced across it is held: the
-        // receiver, and the name whose bytes are read segment by segment.
+        // Held because the walk dereferences both on every iteration.
         var mod = scope.holdRef(recv);
 
         if (args[0].isSymbol()) {
@@ -461,8 +451,6 @@ pub const RClass = struct {
         }
 
         while (p < pend) {
-            // Each iteration re-derives the bytes: an intern below may have collected,
-            // and the string could have moved out from under an older slice.
             const bytes = path.ptr().slice();
             while (p < pend and bytes[p] != ':') p += 1;
             if (pbeg == p) return wrongConstName(rt, bytes);
@@ -477,7 +465,8 @@ pub const RClass = struct {
             }
 
             if (!isConstName(seg)) return wrongConstName(rt, seg);
-            const id = try rt.intern(seg);
+
+            const id = rt.checkId(seg) orelse return Value.qfalse;
 
             // The first segment of a relative path searches the way a bare constant
             // does; a segment under a `::` is scoped, and so does not see `Object`.
@@ -701,6 +690,20 @@ test "const_defined? takes a path, and an absolute one restarts at Object" {
     try testing.expectEqual(Value.qtrue, try out.get(3));
     // A missing segment is a false, not a raise: only the *name* has to be well formed.
     try testing.expectEqual(Value.qfalse, try out.get(4));
+}
+
+test "const_defined? does not intern the name it was asked about" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Warm first: the very first call interns whatever the compiler needs.
+    _ = try vm.evalString(mem, "Object.const_defined?(\"Warm\")");
+
+    const before = vm.runtime().symbols.count();
+    try testing.expectEqual(Value.qfalse, try vm.evalString(mem, "Object.const_defined?(\"NeverSeen\")"));
+    try testing.expectEqual(Value.qfalse, try vm.evalString(mem, "Object.const_defined?(\"AlsoNeverSeen::Deeper\")"));
+    try testing.expectEqual(before, vm.runtime().symbols.count());
 }
 
 test "const_defined? refuses a name that could not be a constant" {
