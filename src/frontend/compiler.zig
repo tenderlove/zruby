@@ -1499,7 +1499,8 @@ pub const Compiler = struct {
 
         // Now that every local exists, take each destructuring parameter apart —
         // before the optional defaults, so a default may read what it bound.
-        for (destructures.items) |d| try cc.destructureParam(scope, d.node, d.value);
+        var no_preps: TargetPreps = .{};
+        for (destructures.items) |d| try cc.destructureParam(scope, d.node, d.value, &no_preps);
 
         // One branch per optional: bind the caller's value if the slot was filled,
         // otherwise run the default. Late enough that `%ep` exists, so a default is
@@ -2814,7 +2815,100 @@ pub const Compiler = struct {
         return error.NotImplementedError;
     }
 
-    fn assignTarget(self: *Compiler, scope: *Scope, target: *const c.pm_node_t, value: *Insn) !void {
+    /// An index target's receiver and index arguments. `a[i], b[j] = x, y` runs
+    /// `a`, `i`, `b`, `j` first, then the right-hand side, and only then the two
+    /// `[]=` calls — so these cannot be compiled at the point they are assigned.
+    const IndexPrep = struct {
+        recv: *Insn,
+        args: []const *Insn,
+    };
+
+    /// The index preps for one multiple assignment, in the order the targets are
+    /// walked. `prepareTargets` fills it and `assignTarget` drains it; both walks
+    /// visit the same targets in the same order, so position is the whole key.
+    const TargetPreps = struct {
+        items: std.ArrayList(IndexPrep) = .empty,
+        taken: usize = 0,
+
+        fn deinit(self: *TargetPreps, allocator: std.mem.Allocator) void {
+            for (self.items.items) |prep| allocator.free(prep.args);
+            self.items.deinit(allocator);
+        }
+
+        fn take(self: *TargetPreps) IndexPrep {
+            defer self.taken += 1;
+            return self.items.items[self.taken];
+        }
+    };
+
+    /// Evaluate each index target's receiver and index arguments, left to right,
+    /// before the right-hand side exists. Every other kind of target is a name,
+    /// with nothing to evaluate ahead of time.
+    fn prepareTargets(
+        cc: *Compiler,
+        scope: *Scope,
+        lefts: []const [*c]c.pm_node_t,
+        rest: ?*c.pm_node_t,
+        rights: []const [*c]c.pm_node_t,
+        preps: *TargetPreps,
+    ) error{ NotImplementedError, OutOfMemory }!void {
+        for (lefts) |target| try cc.prepareTarget(scope, target, preps);
+        if (rest) |rest_node| {
+            if (try restTarget(rest_node)) |target| try cc.prepareTarget(scope, target, preps);
+        }
+        for (rights) |target| try cc.prepareTarget(scope, target, preps);
+    }
+
+    fn prepareTarget(
+        cc: *Compiler,
+        scope: *Scope,
+        target: *const c.pm_node_t,
+        preps: *TargetPreps,
+    ) error{ NotImplementedError, OutOfMemory }!void {
+        switch (c.PM_NODE_TYPE(target)) {
+            c.PM_INDEX_TARGET_NODE => {
+                const t: *const c.pm_index_target_node_t = @ptrCast(target);
+                // `a&.[i] = v` must no-op when `a` is nil, and a block argument on an
+                // index has nowhere to go in the `[]=` we emit.
+                if ((t.*.base.flags & c.PM_CALL_NODE_FLAGS_SAFE_NAVIGATION) != 0 or t.*.block != null)
+                    _ = try cc.notImplemented(target);
+
+                const recv = try cc.compileNode(scope, t.*.receiver);
+                var flags: ir.CallFlags = .{ .self_call = false };
+                var args: std.ArrayList(*Insn) = if (t.*.arguments) |argnode|
+                    try cc.compileArguments(scope, argnode, &flags)
+                else
+                    .empty;
+                errdefer args.deinit(cc.allocator);
+
+                // The assigned value goes on the end of the argument list, past a
+                // splat or keywords — which is not where the boundary would put it.
+                if (flags.has_splat or flags.has_kwsplat or flags.has_forward or flags.kw_names.len > 0)
+                    _ = try cc.notImplemented(target);
+
+                try preps.items.append(cc.allocator, .{
+                    .recv = recv,
+                    .args = try args.toOwnedSlice(cc.allocator),
+                });
+            },
+            // A nested destructure holds targets of its own: `a, (b[0], c) = x`.
+            c.PM_MULTI_TARGET_NODE => {
+                const t: *const c.pm_multi_target_node_t = @ptrCast(target);
+                const lefts = if (t.*.lefts.size > 0) t.*.lefts.nodes[0..t.*.lefts.size] else &.{};
+                const rights = if (t.*.rights.size > 0) t.*.rights.nodes[0..t.*.rights.size] else &.{};
+                try cc.prepareTargets(scope, lefts, t.*.rest, rights, preps);
+            },
+            else => {},
+        }
+    }
+
+    fn assignTarget(
+        self: *Compiler,
+        scope: *Scope,
+        target: *const c.pm_node_t,
+        value: *Insn,
+        preps: *TargetPreps,
+    ) error{ NotImplementedError, OutOfMemory }!void {
         switch (c.PM_NODE_TYPE(target)) {
             c.PM_LOCAL_VARIABLE_TARGET_NODE => {
                 const t: *const c.pm_local_variable_target_node_t = @ptrCast(target);
@@ -2844,8 +2938,18 @@ pub const Compiler = struct {
                 try scope.writeVariable(name, scope.currentBlock(), value);
                 try self.writeThrough(scope, name, value);
             },
+            // `a[i] = v` as a target. The receiver and the indexes were evaluated
+            // before the right-hand side; all that is left is the store.
+            c.PM_INDEX_TARGET_NODE => {
+                const prep = preps.take();
+                var args: std.ArrayList(*Insn) = .empty;
+                defer args.deinit(self.allocator);
+                try args.appendSlice(self.allocator, prep.args);
+                try args.append(self.allocator, value);
+                _ = try scope.pushCall(prep.recv, "[]=", args.items);
+            },
             // A nested destructure: `do |((a, b), c)|`, or `x, (y, z) = ...`.
-            c.PM_MULTI_TARGET_NODE => try self.destructureParam(scope, @ptrCast(target), value),
+            c.PM_MULTI_TARGET_NODE => try self.destructureParam(scope, @ptrCast(target), value, preps),
             else => {
                 _ = try self.notImplemented(target);
             },
@@ -2875,6 +2979,12 @@ pub const Compiler = struct {
         else
             false;
 
+        // Ruby evaluates an index target's receiver and indexes before the
+        // right-hand side, so this runs ahead of both paths below.
+        var preps: TargetPreps = .{};
+        defer preps.deinit(cc.allocator);
+        try cc.prepareTargets(scope, lefts, node.*.rest, rights, &preps);
+
         // Static: an explicit array literal with no splat has a value count
         // known at compile time, so each value goes straight to its target — no
         // array for distribution. The array is still built as the expression's
@@ -2892,7 +3002,7 @@ pub const Compiler = struct {
 
             for (lefts, 0..) |target, i| {
                 const v = if (i < temps.items.len) temps.items[i] else try scope.pushLoadNil();
-                try cc.assignTarget(scope, target, v);
+                try cc.assignTarget(scope, target, v, &preps);
             }
 
             const array = try scope.pushNewArray(try scope.pushLoadi(temps.items.len));
@@ -2905,7 +3015,7 @@ pub const Compiler = struct {
         // Dynamic: a single-expression RHS (`b, c, d = a`), or anything with a splat
         // target, whose section boundaries only the run-time length settles.
         const value = try cc.compileNode(scope, node.*.value);
-        try cc.distribute(scope, lefts, if (splat_target) node.*.rest else null, rights, value);
+        try cc.distribute(scope, lefts, if (splat_target) node.*.rest else null, rights, value, &preps);
         // The masgn's value is the RHS as written, not the coerced array.
         return value;
     }
@@ -2917,7 +3027,8 @@ pub const Compiler = struct {
         rest: ?*c.pm_node_t,
         rights: []const [*c]c.pm_node_t,
         value: *Insn,
-    ) !void {
+        preps: *TargetPreps,
+    ) error{ NotImplementedError, OutOfMemory }!void {
         const already = try scope.newBlock();
         const coerce = try scope.newBlock();
         const merge = try scope.newBlock();
@@ -2945,7 +3056,7 @@ pub const Compiler = struct {
         // which is the padding `a, b = [1]` wants.
         for (lefts, 0..) |target, i| {
             const vi = try scope.pushAref(arr, try scope.pushLoadi(i));
-            try cc.assignTarget(scope, target, vi);
+            try cc.assignTarget(scope, target, vi, preps);
         }
 
         if (rest == null and rights.len == 0) return;
@@ -2960,7 +3071,7 @@ pub const Compiler = struct {
             // A nameless `*` (`a, * = x`) has a section but nothing to assign it to.
             if (try restTarget(rest_node)) |target| {
                 const mid = try scope.pushCall(fcore2, "ary_rest", &.{ arr, pre, post });
-                try cc.assignTarget(scope, target, mid);
+                try cc.assignTarget(scope, target, mid, preps);
             }
         }
 
@@ -2973,7 +3084,7 @@ pub const Compiler = struct {
             );
             for (rights, 0..) |target, j| {
                 const vj = try scope.pushAref(tail, try scope.pushLoadi(j));
-                try cc.assignTarget(scope, target, vj);
+                try cc.assignTarget(scope, target, vj, preps);
             }
         }
     }
@@ -3001,10 +3112,11 @@ pub const Compiler = struct {
         scope: *Scope,
         node: *const c.pm_multi_target_node_t,
         value: *Insn,
+        preps: *TargetPreps,
     ) error{ NotImplementedError, OutOfMemory }!void {
         const lefts = if (node.*.lefts.size > 0) node.*.lefts.nodes[0..node.*.lefts.size] else &.{};
         const rights = if (node.*.rights.size > 0) node.*.rights.nodes[0..node.*.rights.size] else &.{};
-        try cc.distribute(scope, lefts, node.*.rest, rights, value);
+        try cc.distribute(scope, lefts, node.*.rest, rights, value, preps);
     }
 
     /// `next` with no loop around it. Inside a block it ends this call of the block,

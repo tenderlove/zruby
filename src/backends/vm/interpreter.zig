@@ -7267,6 +7267,57 @@ test "multiple assignment distributes a static right-hand side" {
     try expectStringEval(mem, "x = (a, b = 7, 8)\nx.length.to_s", "2");
 }
 
+test "multiple assignment writes index targets with []=" {
+    const mem = testing.allocator;
+
+    // Both sections are written, static RHS and dynamic RHS alike.
+    try expectStringEval(mem, "a = [0, 0, 0]\na[0], a[1] = 1, 2\na.inspect", "[1, 2, 0]");
+    try expectStringEval(mem, "a = [0, 0, 0]\nb = [8, 9]\na[0], a[2] = b\na.inspect", "[8, 0, 9]");
+
+    // The indexes are arbitrary expressions, and `[]=` is a real send, so any
+    // receiver that defines it works.
+    try expectStringEval(mem, "a = [1, 2, 3]\ni = 0\nr = 2\na[i], a[r] = a[r], a[i]\na.inspect", "[3, 2, 1]");
+    try expectStringEval(mem, "h = {}\nh[:x], h[:y] = 1, 2\n\"#{h[:x]} #{h[:y]}\"", "1 2");
+
+    // Index targets mix with the other sections: a splat target between them,
+    // and a nested destructure holding one.
+    try expectStringEval(mem, "a = [0, 0, 0, 0]\na[0], *r, a[3] = 1, 2, 3, 4\n\"#{a.inspect} #{r.inspect}\"", "[1, 0, 0, 4] [2, 3]");
+    try expectStringEval(mem, "a = [0, 0]\nx, (a[0], a[1]) = 1, [2, 3]\n\"#{x} #{a.inspect}\"", "1 [2, 3]");
+
+    // Past the end of the RHS an index target stores nil, like a name would.
+    try expectStringEval(mem, "a = [0, 0]\na[0], a[1] = [5]\na.inspect", "[5, nil]");
+}
+
+test "multiple assignment evaluates index receivers and indexes before the RHS" {
+    const mem = testing.allocator;
+
+    // Ruby's order is every target's receiver and indexes left to right, then
+    // the right-hand side, then the stores.
+    const src =
+        \\class T
+        \\  def []=(i, v)
+        \\    $log << "set#{i}"
+        \\  end
+        \\end
+        \\$log = []
+        \\def recv
+        \\  $log << "recv"
+        \\  T.new
+        \\end
+        \\def idx(n)
+        \\  $log << "idx#{n}"
+        \\  n
+        \\end
+        \\def val(n)
+        \\  $log << "val#{n}"
+        \\  n
+        \\end
+        \\recv[idx(1)], recv[idx(2)] = val(1), val(2)
+        \\$log.join(" ")
+    ;
+    try expectStringEval(mem, src, "recv idx1 recv idx2 val1 val2 set1 set2");
+}
+
 test "a regexp literal is one shared object; an interpolated one is fresh each time" {
     const mem = testing.allocator;
 
