@@ -50,6 +50,7 @@ pub const InstructionName = enum {
     eql,
     makeblock,
     escape_env,
+    escape_block,
     checkblock,
     blockself,
     invokeblock,
@@ -250,6 +251,10 @@ pub const Instruction = union(InstructionName) {
 
     escape_env: struct {
         cur: *Insn,
+    },
+
+    escape_block: struct {
+        block: *Insn,
     },
 
     checkblock: struct {
@@ -663,7 +668,10 @@ pub const Instruction = union(InstructionName) {
             // rest Array.
             .dup, .makeblock, .new_hash, .new_array, .newrange, .gather_rest, .concatstring, .anytostring => Effect.writeOnly(.Allocator),
 
-            .escape_env => Effect.readWrite(.Locals, effect.AbstractHeap.Allocator),
+            // Both lift a frame's env onto the heap: they allocate, and they write
+            // locals (of an *outer* frame, in `escape_block`'s case), so neither is
+            // dead when its result is unused.
+            .escape_env, .escape_block => Effect.readWrite(.Locals, effect.AbstractHeap.Allocator),
 
             // Allocates, and raises `RegexpError` on a pattern Onigmo rejects.
             // Allocates the substring, and reads the `$~` global.

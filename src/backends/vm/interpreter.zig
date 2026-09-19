@@ -243,6 +243,37 @@ pub const VM = struct {
     /// refuses instead of silently skipping. `target_fp` below `entry_sp` means the
     /// creating frame sits outside the loop this return is running in, reached through
     /// a native method that re-entered the VM.
+    /// Resolve an env handle to the env that is live *now*.
+    ///
+    /// A handle can go stale: `%ep` is resolved once at frame entry and cached in a
+    /// register, and a block records its creator's base at `mkblock` — both before an
+    /// escape that may come later. Since an escape publishes the copy in the frame's
+    /// `frame_env` slot, reading through that slot turns a stale stack base into the
+    /// live heap env. A frame that never escaped stores its own base there, so this is
+    /// the identity for it and no caller needs to know which case it is in.
+    inline fn liveEnv(self: *VM, ep: Value) Value {
+        if (ep.isHeapObject()) return ep;
+        return self.ec.stack[@as(usize, @intCast(ep.toInt())) - frame_header_len + frame_env];
+    }
+
+    fn escapeFrame(self: *VM, frame_fp: usize) !Value {
+        const existing = self.ec.stack[frame_fp + frame_env];
+        if (existing.isHeapObject()) return existing;
+
+        const len: usize = frame_header_len + @as(usize, frameSlots(self.ec.stack[frame_fp + frame_method]));
+        const buf = try ArrayBuffer.init(self.rt, len);
+        buf.cast(ArrayBuffer).len = len;
+
+        const slots = buf.cast(ArrayBuffer).slice();
+        for (0..len) |i| self.rt.heap.writeRef(buf, &slots[i], self.ec.stack[frame_fp + i]);
+        // The copy's own env handle named the stack base it was copied from; point it at
+        // itself so the copy is self-consistent if anything resolves depth 0 through it.
+        self.rt.heap.writeRef(buf, &slots[frame_env], buf);
+        // Redirect the live frame onto the copy.
+        self.ec.stack[frame_fp + frame_env] = buf;
+        return buf;
+    }
+
     fn mustEnsure(self: *VM, from_fp: usize, from_pc: usize, target_fp: usize, entry_sp: usize) ?Error {
         if (target_fp < entry_sp) return error.NotImplemented;
 
@@ -554,6 +585,7 @@ pub const VM = struct {
         self.ec.stack[entry_sp + frame_ret_pc] = (FrameCall{}).toValue();
         self.ec.stack[entry_sp + frame_method] = top_method;
         self.ec.stack[entry_sp + frame_block] = .qnil;
+        self.ec.stack[entry_sp + frame_env] = Value.fromInt(@intCast(entry_sp + frame_header_len));
 
         self.ec.sp = entry_sp + frame_header_len;
         self.ec.fp = entry_sp;
@@ -1436,6 +1468,7 @@ pub const VM = struct {
                         self.ec.stack[sp + frame_ret_pc] = (FrameCall{ .argc = given + 1 }).toValue();
                         self.ec.stack[sp + frame_method] = target;
                         self.ec.stack[sp + frame_block] = if (info.flags.has_block) regs[lir.blk_transfer] else .qnil;
+                        self.ec.stack[sp + frame_env] = Value.fromInt(@intCast(sp + frame_header_len));
                         const nfp = sp;
                         self.ec.fp = nfp;
                         self.ec.passed_block = self.ec.stack[nfp + frame_block];
@@ -1517,6 +1550,7 @@ pub const VM = struct {
                         }).toValue();
                         self.ec.stack[sp + frame_method] = blk;
                         self.ec.stack[sp + frame_block] = b.block;
+                        self.ec.stack[sp + frame_env] = Value.fromInt(@intCast(sp + frame_header_len));
                         fp = sp;
                         sp += frame_header_len;
                         base = fp + frame_header_len;
@@ -1541,6 +1575,7 @@ pub const VM = struct {
                         }).toValue();
                         self.ec.stack[sp + frame_method] = target;
                         self.ec.stack[sp + frame_block] = if (info.flags.has_block) regs[lir.blk_transfer] else .qnil;
+                        self.ec.stack[sp + frame_env] = Value.fromInt(@intCast(sp + frame_header_len));
                         fp = sp;
                         sp += frame_header_len;
                         base = fp + frame_header_len;
@@ -1625,6 +1660,7 @@ pub const VM = struct {
                 self.ec.stack[sp + frame_method] = mv;
                 // Class bodies take no block
                 self.ec.stack[sp + frame_block] = .qnil;
+                self.ec.stack[sp + frame_env] = Value.fromInt(@intCast(sp + frame_header_len));
                 // Nothing allocates between `defineClassISeq` returning and this
                 // read, so the by-value `mv` is still good.
                 regs[lir.arg(0)] = method_mod.codeCref(mv).cast(RCRef).crefClass();
@@ -1663,6 +1699,7 @@ pub const VM = struct {
                 self.ec.stack[sp + frame_method] = mv;
                 // Class bodies take no block
                 self.ec.stack[sp + frame_block] = .qnil;
+                self.ec.stack[sp + frame_env] = Value.fromInt(@intCast(sp + frame_header_len));
                 // Nothing allocates between `defineClassISeq` returning and this
                 // read, so the by-value `mv` is still good.
                 regs[lir.arg(0)] = method_mod.codeCref(mv).cast(RCRef).crefClass();
@@ -1699,6 +1736,7 @@ pub const VM = struct {
                 self.ec.stack[sp + frame_method] = mv;
                 // Singleton-class bodies take no block
                 self.ec.stack[sp + frame_block] = .qnil;
+                self.ec.stack[sp + frame_env] = Value.fromInt(@intCast(sp + frame_header_len));
                 regs[lir.arg(0)] = method_mod.codeCref(mv).cast(RCRef).crefClass();
                 fp = sp;
                 sp += frame_header_len;
@@ -1731,29 +1769,39 @@ pub const VM = struct {
             },
             .escape_env => {
                 const x: EscapeEnv = @bitCast(v.words[pc]);
-                const cur = regs[x.cur];
-                // Idempotent: an already-escaped env (a heap buffer) is returned as is,
-                // so a second lambda in the frame shares the one env.
-                if (cur.isHeapObject()) {
-                    regs[x.dst] = cur;
-                } else {
-                    // Lift the frame onto the heap, keeping its layout so the chain
-                    // walk still finds the outer env at `frame_method`. Copying the
-                    // whole frame — `frameSlots` is env + spills — rather than just the
-                    // env area saves storing an env size: closures only index env
-                    // offsets, which are in range either way; the extra spill slots
-                    // ride along dead.
-                    self.ec.sp = sp;
-                    const len: usize = frame_header_len + @as(usize, frameSlots(self.ec.stack[fp + frame_method]));
-                    const buf = try ArrayBuffer.init(self.rt, len);
-                    buf.cast(ArrayBuffer).len = len;
-                    v.reload();
-                    // The stack is a GC root, so its slots already reflect anything the
-                    // alloc moved. Slot-by-slot through the write barrier, since the
-                    // copied header/locals are references the collector must track.
-                    const slots = buf.cast(ArrayBuffer).slice();
-                    for (0..len) |i| self.rt.heap.writeRef(buf, &slots[i], self.ec.stack[fp + i]);
-                    regs[x.dst] = buf;
+                self.ec.sp = sp;
+                const buf = try self.escapeFrame(fp);
+                v.reload();
+                regs[x.dst] = buf;
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
+            .escape_block => {
+                const x: EscapeEnv = @bitCast(v.words[pc]);
+                // Binding a block to a `&b` parameter reifies it as a value, which is
+                // the first moment it can outlive the frame that created it — so this
+                // is where its env stops being stack-resident. `yield` and
+                // `block_given?` read the block slot without coming through here, so a
+                // block that is only called back into never escapes and `each { }`
+                // stays allocation-free.
+                regs[x.dst] = regs[x.cur];
+                const blk = regs[x.cur];
+                if (blk.isHeapObject() and blk.header().bits.layout == .block) {
+                    const ep = blk.cast(RBlock).ep;
+                    // A fixnum ep is a stack base — the creating frame, which is still
+                    // below us on the stack. Already-escaped (heap) or env-less (nil)
+                    // blocks have nothing to do.
+                    if (ep.isFixnum()) {
+                        const owner_fp = @as(usize, @intCast(ep.toInt())) - frame_header_len;
+                        self.ec.sp = sp;
+                        const buf = try self.escapeFrame(owner_fp);
+                        v.reload();
+                        // Re-read the block through its register rather than reusing
+                        // `blk`: the allocation may have moved it, and registers are
+                        // roots the collector rewrites in place.
+                        const moved = regs[x.dst];
+                        self.rt.heap.writeRef(moved, &moved.cast(RBlock).ep, buf);
+                    }
                 }
                 pc += 1;
                 continue :vm v.opAt(pc);
@@ -1862,6 +1910,7 @@ pub const VM = struct {
                 }).toValue();
                 self.ec.stack[sp + frame_method] = regs[lir.blk_transfer];
                 self.ec.stack[sp + frame_block] = b.block;
+                self.ec.stack[sp + frame_env] = Value.fromInt(@intCast(sp + frame_header_len));
                 fp = sp;
                 sp += frame_header_len;
                 base = fp + frame_header_len;
@@ -1942,20 +1991,27 @@ pub const VM = struct {
             },
             .ldrep => {
                 const x: GetEp = @bitCast(v.words[pc]);
-                // Depth 0 is this running frame — always its stack base. Deeper
-                // levels hop the chain and may cross onto the heap (an escaped env
-                // `ArrayBuffer`), which is why the walk below is polymorphic.
-                var env = Value.fromInt(@intCast(base));
+                // Depth 0 is this frame's own env handle, read from the header rather
+                // than recomputed from `base`. That indirection is the whole point: an
+                // escape rewrites the slot, so a frame that is *still running* follows
+                // its env onto the heap instead of going on writing dead stack slots.
+                var env = self.ec.stack[fp + frame_env];
                 var out_levels = x.depth;
                 while (out_levels > 0) : (out_levels -= 1) {
-                    if (env.isHeapObject()) {
-                        // Escaped: the copy keeps the frame layout, so the outer env
-                        // is the `RBlock.ep` at `frame_method`, same as on the stack.
-                        env = env.cast(ArrayBuffer).slice()[frame_method].cast(RBlock).ep;
-                    } else {
-                        const owner: usize = @as(usize, @intCast(env.toInt())) - frame_header_len;
-                        env = self.ec.stack[owner + frame_method].cast(RBlock).ep;
-                    }
+                    // One level out: the creating frame's env, as the block recorded it.
+                    const outer = if (env.isHeapObject())
+                        // Escaped: the copy keeps the frame layout, so the outer env is
+                        // the `RBlock.ep` at `frame_method`, same as on the stack.
+                        env.cast(ArrayBuffer).slice()[frame_method].cast(RBlock).ep
+                    else
+                        self.ec.stack[@as(usize, @intCast(env.toInt())) - frame_header_len + frame_method].cast(RBlock).ep;
+
+                    // `outer` is what the block captured at creation. If that was a
+                    // stack base and the frame has escaped since, its `frame_env` now
+                    // names the heap copy; if it hasn't, the slot reads back as the same
+                    // base. Forwarding through it unconditionally covers both, so a
+                    // block made before its frame escaped still finds the live env.
+                    env = self.liveEnv(outer);
                 }
                 regs[x.dst] = env;
                 pc += 1;
@@ -1964,8 +2020,9 @@ pub const VM = struct {
             .ldrlocal => {
                 const x: GetLocal = @bitCast(v.words[pc]);
                 // `ep` is the env handle `ldrep` resolved: a stack base, or an escaped
-                // frame copy whose env area starts past the mirrored header.
-                const ep = regs[x.ep];
+                // frame copy whose env area starts past the mirrored header. Resolved
+                // again here because the handle in the register may predate an escape.
+                const ep = self.liveEnv(regs[x.ep]);
                 regs[x.dst] = if (ep.isHeapObject())
                     ep.cast(ArrayBuffer).slice()[frame_header_len + x.offset]
                 else
@@ -1975,7 +2032,7 @@ pub const VM = struct {
             },
             .strlocal => {
                 const x: SetLocal = @bitCast(v.words[pc]);
-                const ep = regs[x.ep];
+                const ep = self.liveEnv(regs[x.ep]);
                 if (ep.isHeapObject()) {
                     const slots = ep.cast(ArrayBuffer).slice();
                     self.rt.heap.writeRef(ep, &slots[frame_header_len + x.offset], regs[x.src]);
@@ -2206,6 +2263,7 @@ pub const VM = struct {
         self.ec.stack[frame_at + frame_ret_pc] = (FrameCall{ .argc = @intCast(given + 1) }).toValue();
         self.ec.stack[frame_at + frame_method] = method;
         self.ec.stack[frame_at + frame_block] = blk;
+        self.ec.stack[frame_at + frame_env] = Value.fromInt(@intCast(frame_at + frame_header_len));
 
         self.ec.pending_call_info = (CallInfo{
             .name = @fromBackingInt(@intCast(0)),
@@ -2290,7 +2348,8 @@ const frame_prev_fp = 0;
 const frame_ret_pc = 1;
 const frame_method = 2;
 const frame_block = 3;
-pub const frame_header_len = 4;
+const frame_env = 4;
+pub const frame_header_len = 5;
 
 /// Where an unwind resumes. `sp` and `base` follow from `fp`, so they are not here.
 const Landing = struct { fp: usize, pc: usize };
@@ -2554,6 +2613,7 @@ pub const Encoded = union(Op) {
     defsclass: DefSClass,
     makeblock: MakeBlock,
     escape_env: EscapeEnv,
+    escape_block: EscapeEnv,
     checkblock: Mov,
     ldrblockself: Mov,
     invokeblock: InvokeBlock,
@@ -2637,6 +2697,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .defsclass => .{ .defsclass = @bitCast(word) },
         .makeblock => .{ .makeblock = @bitCast(word) },
         .escape_env => .{ .escape_env = @bitCast(word) },
+        .escape_block => .{ .escape_block = @bitCast(word) },
         .checkblock => .{ .checkblock = @bitCast(word) },
         .ldrblockself => .{ .ldrblockself = @bitCast(word) },
         .invokeblock => .{ .invokeblock = @bitCast(word) },
@@ -2979,6 +3040,11 @@ const Pools = struct {
                 .cref = try p.reg(x.cref),
                 .ep = try p.reg(x.ep),
                 .child = x.child,
+            }),
+            .escape_block => |x| @bitCast(EscapeEnv{
+                .op = .escape_block,
+                .dst = try p.reg(x.dst),
+                .cur = try p.reg(x.cur),
             }),
             .escape_env => |x| @bitCast(EscapeEnv{
                 .op = .escape_env,
@@ -3381,6 +3447,7 @@ fn toLir(rt: *Runtime, iseq: *RISeq, word: u64) !lir.LirInsn {
             .child = x.child,
         } },
         .escape_env => |x| .{ .escape_env = .{ .dst = x.dst, .cur = x.cur } },
+        .escape_block => |x| .{ .escape_block = .{ .dst = x.dst, .cur = x.cur } },
         .checkblock => |x| .{ .checkblock = .{ .dst = x.dst, .src = x.src } },
         .ldrblockself => |x| .{ .ldrblockself = .{ .dst = x.dst, .src = x.src } },
         .invokeblock => |x| .{ .invokeblock = .{ .argc = x.argc } },

@@ -527,6 +527,10 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .escape_env = .{ .cur = cur } });
     }
 
+    pub fn pushEscapeBlock(self: *Scope, block: *Insn) !*Insn {
+        return try self.pushInsn(.{ .escape_block = .{ .block = block } });
+    }
+
     pub fn pushCheckBlock(self: *Scope, block: *Insn) !*Insn {
         return try self.pushInsn(.{ .checkblock = .{ .block = block } });
     }

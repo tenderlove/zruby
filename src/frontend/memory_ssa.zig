@@ -151,6 +151,7 @@ fn storeTarget(insn: *Insn) ?StoreTarget {
         .setexception,
         .makeblock,
         .escape_env,
+        .escape_block,
         .checkblock,
         .blockself,
         .fixnum_add,

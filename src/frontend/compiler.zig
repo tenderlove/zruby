@@ -1472,7 +1472,7 @@ pub const Compiler = struct {
             if (params.*.block) |blk_param| {
                 if (blk_param.*.name == 0) return error.NotImplementedError; // anonymous `&`
                 const name = cc.stringFromId(blk_param.*.name);
-                try scope.writeVariable(name, scope.currentBlock(), try scope.pushLoadBlock());
+                try scope.writeVariable(name, scope.currentBlock(), try scope.pushEscapeBlock(try scope.pushLoadBlock()));
             }
 
             // `...` forwards the block too.

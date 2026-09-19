@@ -177,6 +177,7 @@ fn transfer(insn: *Insn, types: []const TypeSet, trusted: bool, returns: ReturnT
         .new_hash => .initOne(.hash),
         .makeblock => .initOne(.block),
         .escape_env => .top,
+        .escape_block => .initOne(.block),
         .loadcref => .initOne(.cref),
         .loadfrozencore => .initOne(.object),
         .loadrootcbase => .initOne(.class),

@@ -248,6 +248,62 @@ test "Thread.pass cooperatively interleaves runnable threads round-robin" {
     try testing.expectEqualStrings("[\"a1\", \"b1\", \"a2\", \"b2\"]", order.cast(RString).slice());
 }
 
+test "a thread body captures enclosing locals, reading and writing the same binding" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Reading a captured local. Before the env escaped at `&block` binding, the block's
+    // `ep` was an index into *main's* value stack, and the body resolved it against the
+    // spawned thread's own stack — reading `qundef` out of a freshly filled slot.
+    try testing.expectEqual(42, (try vm.evalString(mem,
+        \\n = 41
+        \\Thread.new { n + 1 }.value
+    )).toInt());
+
+    // The sharing goes both ways: a write inside the thread is visible to the creating
+    // scope. `join` orders it, so this does not depend on the scheduler. A copied env
+    // would answer 41 here at every interleaving, not just some.
+    try testing.expectEqual(100, (try vm.evalString(mem,
+        \\n = 41
+        \\t = Thread.new { n = 100 }
+        \\t.join
+        \\n
+    )).toInt());
+
+    // The shape the suite used to have to write with a global, now with a plain local.
+    try testing.expectEqual(5, (try vm.evalString(mem,
+        \\count = 0
+        \\ts = []
+        \\i = 0
+        \\while i < 5
+        \\  ts << Thread.new { count = count + 1 }
+        \\  i = i + 1
+        \\end
+        \\ts.each { |t| t.join }
+        \\count
+    )).toInt());
+}
+
+test "threads over one frame share a single escaped env" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Two blocks out of the same frame must land on one env, not a copy each: the
+    // second `escape_block` has to reuse the buffer the first published rather than
+    // lifting the frame again. If they diverged, one of the writes would be lost.
+    try testing.expectEqual(3, (try vm.evalString(mem,
+        \\a = 0
+        \\b = 0
+        \\t1 = Thread.new { a = 1 }
+        \\t2 = Thread.new { b = 2 }
+        \\t1.join
+        \\t2.join
+        \\a + b
+    )).toInt());
+}
+
 test "an exception raised in a thread re-raises when it is joined" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);

@@ -140,6 +140,7 @@ pub const LirInsn = union(enum) {
 
     makeblock: struct { dst: Reg, self: Reg, cref: Reg, ep: Reg, child: u16 },
     escape_env: struct { dst: Reg, cur: Reg },
+    escape_block: struct { dst: Reg, cur: Reg },
     checkblock: BlockOp,
     ldrblockself: BlockOp,
     invokeblock: struct { argc: u8 },
@@ -558,6 +559,10 @@ const Op = struct {
             },
             .escape_env => |l| {
                 op.addRead(l.cur, node.data.escape_env.cur);
+                op.setWrite(l.dst, node);
+            },
+            .escape_block => |l| {
+                op.addRead(l.cur, node.data.escape_block.block);
                 op.setWrite(l.dst, node);
             },
             // These re-enter the interpreter and so clobber everything, which the
@@ -1011,6 +1016,10 @@ const LirAssembler = struct {
             .escape_env => |x| try self.append(mem, insn, .{ .escape_env = .{
                 .dst = site.write(insn),
                 .cur = try site.read(x.cur),
+            } }),
+            .escape_block => |x| try self.append(mem, insn, .{ .escape_block = .{
+                .dst = site.write(insn),
+                .cur = try site.read(x.block),
             } }),
             .checkblock => |x| try self.append(mem, insn, .{ .checkblock = .{
                 .dst = site.write(insn),
@@ -2705,6 +2714,11 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try writeReg(x.ep, w);
         },
         .escape_env => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", ", .{});
+            try writeReg(x.cur, w);
+        },
+        .escape_block => |x| {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
             try writeReg(x.cur, w);

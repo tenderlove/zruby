@@ -396,6 +396,11 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             try w.print(" = escape_env ", .{});
             try printOpnd(i.cur, w);
         },
+        .escape_block => |i| {
+            try printOpnd(insn, w);
+            try w.print(" = escape_block ", .{});
+            try printOpnd(i.block, w);
+        },
         .invokebuiltin => |i| {
             try printOpnd(insn, w);
             try w.print(" = invokebuiltin %{s}", .{i.name});
