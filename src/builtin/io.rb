@@ -1,3 +1,5 @@
+# frozen_string_literal: true
+
 class IO
   def self.pipe
     ios = Primitive.rb_builtin_io_pipe

@@ -8109,6 +8109,18 @@ test "callBlock invokes a Proc from native code" {
     try testing.expectEqual(42, result.toInt());
 }
 
+test "global variable ||=" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const val = try vm.evalString(mem, "$foo ||= 123");
+    try testing.expectEqual(123, val.toInt());
+
+    const val2 = try vm.evalString(mem, "$foo ||= 456");
+    try testing.expectEqual(123, val2.toInt());
+}
+
 fn expectStringEval(mem: std.mem.Allocator, src: []const u8, want: []const u8) !void {
     const vm = try Process.init(mem);
     defer vm.deinit(mem);

@@ -198,6 +198,7 @@ pub const Compiler = struct {
             c.PM_FORWARDING_SUPER_NODE => try cc.compileForwardingSuperNode(scope, @ptrCast(node)),
             c.PM_BACK_REFERENCE_READ_NODE => try cc.compileBackReferenceReadNode(scope, @ptrCast(node)),
             c.PM_NUMBERED_REFERENCE_READ_NODE => try cc.compileNumberedReferenceReadNode(scope, @ptrCast(node)),
+            c.PM_GLOBAL_VARIABLE_OR_WRITE_NODE => try cc.compileGlobalVariableOrWriteNode(scope, @ptrCast(node)),
             c.PM_GLOBAL_VARIABLE_READ_NODE => try cc.compileGlobalVariableReadNode(scope, @ptrCast(node)),
             c.PM_GLOBAL_VARIABLE_WRITE_NODE => try cc.compileGlobalVariableWriteNode(scope, @ptrCast(node)),
             c.PM_HASH_NODE => try cc.compileHashNode(scope, @ptrCast(node)),
@@ -1557,6 +1558,37 @@ pub const Compiler = struct {
         const n = node.*.number;
         if (n == 0 or n > std.math.maxInt(u8)) return try scope.pushLoadNil();
         return try scope.pushGetBackref(.{ .kind = .group, .n = @intCast(n) });
+    }
+
+    fn compileGlobalVariableOrWriteNode(self: *Compiler, scope: *Scope, node: *const c.pm_global_variable_or_write_node_t) !*Insn {
+        const name = self.stringFromId(node.*.name);
+        const current = try scope.pushGetGlobalVariable(name);
+
+        const on_true = try scope.newBlock();
+        const on_false = try scope.newBlock();
+        const merge = try scope.newBlock();
+
+        const cmp = try scope.pushTest(current);
+        try scope.pushCond(cmp, on_true, on_false);
+
+        // nobody else can jump to these blocks, so seal them
+        try scope.sealBlock(on_true);
+        try scope.sealBlock(on_false);
+
+        scope.setCurrentBlock(on_false);
+        const rhs = try self.compileNode(scope, node.*.value);
+        _ = try scope.pushSetGlobalVariable(name, rhs);
+        try scope.pushJump(merge);
+
+        scope.setCurrentBlock(on_true);
+        try scope.pushJump(merge);
+
+        try scope.sealBlock(merge);
+        scope.setCurrentBlock(merge);
+
+        var phi_params: std.ArrayList(*Insn) = .empty;
+        try phi_params.appendSlice(self.allocator, &.{ rhs, current });
+        return try scope.pushPhi(phi_params);
     }
 
     fn compileGlobalVariableReadNode(cc: *Compiler, scope: *Scope, node: *const c.pm_global_variable_read_node_t) !*Insn {
