@@ -11,8 +11,10 @@ const effect = @import("effect.zig");
 const TrackedHeap = effect.TrackedHeap;
 const memory_ssa = @import("memory_ssa.zig");
 const source = @import("../source.zig");
-const Layout = @import("../object.zig").Layout;
-const TypeSet = @import("../object.zig").TypeSet;
+const objm = @import("../object.zig");
+const Layout = objm.Layout;
+const TypeSet = objm.TypeSet;
+const Atom = objm.Atom;
 pub const MemoryAccessKind = memory_ssa.MemoryAccessKind;
 pub const MemoryAccess = memory_ssa.MemoryAccess;
 const assert = @import("std").debug.assert;
@@ -746,8 +748,8 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .coerce_to = .{ .in = in, .types = types } });
     }
 
-    pub fn pushIsLayout(self: *Scope, in: *Insn, layout: Layout) !*Insn {
-        return try self.pushInsn(.{ .islayout = .{ .in = in, .layout = layout } });
+    pub fn pushIsType(self: *Scope, in: *Insn, atom: Atom) !*Insn {
+        return try self.pushInsn(.{ .istype = .{ .in = in, .types = .initOne(atom) } });
     }
 
     pub fn pushLeave(self: *Scope, in: *Insn) !*Insn {

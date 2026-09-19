@@ -85,19 +85,6 @@ pub fn atomForClassName(name: []const u8) ?Atom {
     return classes.get(name);
 }
 
-/// The heap `Layout` a class name maps to, or `null` for a name the lattice
-/// knows only as an immediate (Integer, Float, ...). Immediates have no object
-/// header to carry a layout, so `islayout` cannot test them — only the heap
-/// classes fold to a layout tag.
-fn layoutForClassName(name: []const u8) ?Layout {
-    return switch (atomForClassName(name) orelse return null) {
-        .string => .string,
-        .array => .array,
-        .hash => .hash,
-        else => null,
-    };
-}
-
 pub fn typeSetForRbsName(name: []const u8) ?TypeSet {
     // `bool` is not one class, and RBS writes `nil` for NilClass's one instance.
     if (std.mem.eql(u8, name, "bool")) return .initMany(&.{ .true_, .false_ });
@@ -171,7 +158,7 @@ fn transfer(insn: *Insn, types: []const TypeSet, trusted: bool, returns: ReturnT
         .loadtrue => .initOne(.true_),
         .loadfalse => .initOne(.false_),
         // Both go through `Value.fromBool`.
-        .not, .lt, .lte, .gt, .gte, .tst, .eql, .islayout, .istype, .param_given, .block_given => .initMany(&.{ .true_, .false_ }),
+        .not, .lt, .lte, .gt, .gte, .tst, .eql, .istype, .param_given, .block_given => .initMany(&.{ .true_, .false_ }),
         .defined => .initMany(&.{ .string, .nil }),
         .new_array, .gather_rest => .initOne(.array),
         .new_hash => .initOne(.hash),
@@ -282,22 +269,9 @@ pub fn fold(rpo: []const *BasicBlock, types: []const TypeSet, trusted: bool) usi
         var it = block.instructionIter(.{});
         while (it.next()) |insn| {
             switch (insn.data) {
-                .islayout => |x| {
-                    // The lattice reasons over `Atom`, not `Layout`; a layout with no
-                    // corresponding atom (e.g. `.range`) is one the lattice can't decide,
-                    // so leave the test in place.
-                    const atom = atomForLayout(x.layout) orelse continue;
-                    const set = types[x.in.resolve().id];
-                    // Both directions are useful: `"#{1}"` proves an `islayout .string`
-                    // false and keeps its dispatch.
-                    if (set.isOnly(atom)) {
-                        insn.data = .{ .loadtrue = .{} };
-                    } else if (set.cannotBe(atom)) {
-                        insn.data = .{ .loadfalse = .{} };
-                    } else continue;
-                    folded += 1;
-                },
                 .istype => |x| {
+                    // Both directions are useful: `"#{1}"` proves an `istype .string`
+                    // false and keeps its dispatch.
                     const set = types[x.in.resolve().id];
                     if (set.isBottom()) continue;
                     const overlap = set.intersect(x.types);
@@ -391,11 +365,7 @@ pub fn fold(rpo: []const *BasicBlock, types: []const TypeSet, trusted: bool) usi
                         .is_a => if (call.params.len == 1) {
                             const arg = call.params[0].resolve();
                             if (arg.data == .get_constant) {
-                                const cname = arg.data.get_constant.name;
-                                if (layoutForClassName(cname)) |layout| {
-                                    insn.data = .{ .islayout = .{ .in = call.recv, .layout = layout } };
-                                    folded += 1;
-                                } else if (atomForClassName(cname)) |atom| {
+                                if (atomForClassName(arg.data.get_constant.name)) |atom| {
                                     insn.data = .{ .istype = .{ .in = call.recv, .types = .initOne(atom) } };
                                     folded += 1;
                                 }

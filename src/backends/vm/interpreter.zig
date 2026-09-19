@@ -826,12 +826,6 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .islayout => {
-                const x: IsLayout = @bitCast(v.words[pc]);
-                regs[x.dst] = Value.fromBool(regs[x.src].isLayout(x.layout));
-                pc += 1;
-                continue :vm v.opAt(pc);
-            },
             .istype => {
                 const x: GuardType = @bitCast(v.words[pc]);
                 regs[x.dst] = Value.fromBool(guardTypeHolds(regs[x.src], x.types));
@@ -2486,7 +2480,6 @@ fn buildRegexp(rt: *Runtime, joined: Value, options: regexp.Options) RtError!Val
 const op_count = @typeInfo(Op).@"enum".field_names.len;
 
 pub const Mov = packed struct(u64) { op: Op, dst: u8, src: u8, _pad: u40 = 0 };
-pub const IsLayout = packed struct(u64) { op: Op, dst: u8, src: u8, layout: object.Layout, _pad: u32 = 0 };
 pub const GuardType = packed struct(u64) { op: Op, dst: u8, src: u8, types: object.TypeSet.Bits, _pad: @Int(.unsigned, 40 - @bitSizeOf(object.TypeSet.Bits)) = 0 };
 
 /// Whether a `guardtype` holds. Deliberately `noinline`: `run` is one huge
@@ -2609,7 +2602,6 @@ pub const Encoded = union(Op) {
     not: Mov,
     intern: Mov,
     eql: Eql,
-    islayout: IsLayout,
     istype: GuardType,
     guardtype: GuardType,
     coerce_to: GuardType,
@@ -2694,7 +2686,6 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .lt => .{ .lt = @bitCast(word) },
         .not => .{ .not = @bitCast(word) },
         .intern => .{ .intern = @bitCast(word) },
-        .islayout => .{ .islayout = @bitCast(word) },
         .istype => .{ .istype = @bitCast(word) },
         .guardtype => .{ .guardtype = @bitCast(word) },
         .coerce_to => .{ .coerce_to = @bitCast(word) },
@@ -2917,7 +2908,6 @@ const Pools = struct {
                 .lhs = try p.reg(x.lhs),
                 .rhs = try p.reg(x.rhs),
             }),
-            .islayout => |x| @bitCast(IsLayout{ .op = .islayout, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .layout = x.layout }),
             .istype => |x| @bitCast(GuardType{ .op = .istype, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .types = x.types.toBits() }),
             .guardtype => |x| @bitCast(GuardType{ .op = .guardtype, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .types = x.types.toBits() }),
             .coerce_to => |x| @bitCast(GuardType{ .op = .coerce_to, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .types = x.types.toBits() }),
@@ -3415,7 +3405,6 @@ fn toLir(rt: *Runtime, iseq: *RISeq, word: u64) !lir.LirInsn {
         .lt => |x| .{ .lt = .{ .dst = x.dst, .lhs = x.lhs, .rhs = x.rhs } },
         .not => |x| .{ .not = .{ .dst = x.dst, .src = x.src } },
         .intern => |x| .{ .intern = .{ .dst = x.dst, .src = x.src } },
-        .islayout => |x| .{ .islayout = .{ .dst = x.dst, .src = x.src, .layout = x.layout } },
         .istype => |x| .{ .istype = .{ .dst = x.dst, .src = x.src, .types = .fromBits(x.types) } },
         .guardtype => |x| .{ .guardtype = .{ .dst = x.dst, .src = x.src, .types = .fromBits(x.types) } },
         .coerce_to => |x| .{ .coerce_to = .{ .dst = x.dst, .src = x.src, .types = .fromBits(x.types) } },
@@ -3664,10 +3653,6 @@ test "every opcode round-trips its own fields" {
         .{
             .insn = .{ .paramgiven = .{ .dst = 4, .src = 6 } },
             .want = .{ .paramgiven = .{ .op = .paramgiven, .dst = 4, .src = 6 } },
-        },
-        .{
-            .insn = .{ .islayout = .{ .dst = 2, .src = 7, .layout = .string } },
-            .want = .{ .islayout = .{ .op = .islayout, .dst = 2, .src = 7, .layout = .string } },
         },
         .{
             .insn = .{ .ldrslot = .{ .dst = 1, .slot = 300 } },

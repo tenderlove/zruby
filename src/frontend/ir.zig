@@ -100,7 +100,6 @@ pub const InstructionName = enum {
     setexception,
     phi,
     tst,
-    islayout,
     istype,
     guardtype,
     coerce_to,
@@ -175,7 +174,7 @@ pub const Instruction = union(InstructionName) {
         value: *Insn,
     },
     /// Direct `recv[key]` element read — no method dispatch. Sound only when
-    /// `recv` is known to be an Array (guard with `islayout` first). `Array#[]`
+    /// `recv` is known to be an Array (guard with `istype` first). `Array#[]`
     /// semantics: nil for an in-bounds miss / past the end.
     aref: struct {
         recv: *Insn,
@@ -486,11 +485,6 @@ pub const Instruction = union(InstructionName) {
         in: *Insn,
     },
 
-    islayout: struct {
-        in: *Insn,
-        layout: Layout,
-    },
-
     istype: struct {
         in: *Insn,
         types: TypeSet,
@@ -658,7 +652,6 @@ pub const Instruction = union(InstructionName) {
             .lte,
             .lt,
             .not,
-            .islayout,
             .istype,
             .guardtype,
             .fixnum_add,

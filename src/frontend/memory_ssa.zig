@@ -193,7 +193,6 @@ fn storeTarget(insn: *Insn) ?StoreTarget {
         .phi,
         .tst,
         .eql,
-        .islayout,
         .istype,
         .guardtype,
         .coerce_to,

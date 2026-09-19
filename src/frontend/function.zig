@@ -2055,13 +2055,13 @@ fn countInsnsOf(cfg: *Function, name: ir.InstructionName) usize {
     return total;
 }
 
-test "is_a? on a known heap class folds to a layout test in trusted code" {
+test "is_a? on a known heap class folds to a type test in trusted code" {
     const allocator = std.testing.allocator;
 
     // An opaque parameter keeps the lattice from deciding the test, so the
-    // `islayout` survives to be counted rather than collapsing to a constant.
+    // `istype` survives to be counted rather than collapsing to a constant.
     // What matters is the redefinable `is_a?` dispatch became a non-dispatching
-    // layout tag test.
+    // atom test.
     const cfg = try compileBuiltinScope(allocator, "<test>",
         \\ def check(x)
         \\   x.is_a?(Array)
@@ -2069,7 +2069,7 @@ test "is_a? on a known heap class folds to a layout test in trusted code" {
     );
     defer cfg.deinit();
     const body = cfg.children[0];
-    try std.testing.expectEqual(1, countInsnsOf(body, .islayout));
+    try std.testing.expectEqual(1, countInsnsOf(body, .istype));
     try std.testing.expectEqual(0, countInsnsOf(body, .call));
 
     // `kind_of?` is the same method and folds the same way.
@@ -2079,16 +2079,16 @@ test "is_a? on a known heap class folds to a layout test in trusted code" {
         \\ end
     );
     defer alias.deinit();
-    try std.testing.expectEqual(1, countInsnsOf(alias.children[0], .islayout));
+    try std.testing.expectEqual(1, countInsnsOf(alias.children[0], .istype));
     try std.testing.expectEqual(0, countInsnsOf(alias.children[0], .call));
 }
 
 test "is_a? on an immediate class folds to an atom test in trusted code" {
     const allocator = std.testing.allocator;
 
-    // Integer has no layout to test, but it is an atom, so the fold lowers the
-    // redefinable `is_a?` dispatch to an `istype` — the immediate-aware sibling of
-    // `islayout`. An opaque parameter keeps the lattice from deciding it outright.
+    // Integer has no object header to read a layout out of, but it is an atom, so
+    // the same fold reaches it — `istype` tests immediates and heap classes alike.
+    // An opaque parameter keeps the lattice from deciding it outright.
     const cfg = try compileBuiltinScope(allocator, "<test>",
         \\ def check(x)
         \\   x.is_a?(Integer)
@@ -2097,14 +2097,13 @@ test "is_a? on an immediate class folds to an atom test in trusted code" {
     defer cfg.deinit();
     const body = cfg.children[0];
     try std.testing.expectEqual(1, countInsnsOf(body, .istype));
-    try std.testing.expectEqual(0, countInsnsOf(body, .islayout));
     try std.testing.expectEqual(0, countInsnsOf(body, .call));
 }
 
 test "is_a? is left alone in untrusted code" {
     const allocator = std.testing.allocator;
 
-    // Outside the builtins `is_a?` may be redefined, so the layout test would be
+    // Outside the builtins `is_a?` may be redefined, so the type test would be
     // unsound — the dispatch has to stay.
     const cfg = try compileScope(allocator, "<test>",
         \\ def check(x)
@@ -2113,7 +2112,7 @@ test "is_a? is left alone in untrusted code" {
     );
     defer cfg.deinit();
     const body = cfg.children[0];
-    try std.testing.expectEqual(0, countInsnsOf(body, .islayout));
+    try std.testing.expectEqual(0, countInsnsOf(body, .istype));
     try std.testing.expectEqual(1, countInsnsOf(body, .call));
 }
 
@@ -2290,7 +2289,7 @@ fn expectFullySimplified(cfg: *Function) !void {
     // And the whole thing is a fixpoint. Both of these renumber ids as a side
     // effect, so run them last — the caller deinits the cfg right after.
     //
-    // Nothing the type lattice can still decide: a surviving `tst`, `islayout`, or
+    // Nothing the type lattice can still decide: a surviving `tst`, `istype`, or
     // `cond` on a determined operand means the fold missed a round.
     try std.testing.expectEqual(0, try Function.foldTypeTests(cfg.mem, cfg.blocks, false));
     try std.testing.expect(!try Function.cleanPass(cfg.mem, cfg.blocks));
