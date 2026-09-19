@@ -105,6 +105,7 @@ pub const LirInsn = union(enum) {
     strslot: struct { slot: Slot, src: Reg },
     ldrcref: struct { dst: Reg },
     ldrfrozencore: struct { dst: Reg },
+    ldrrootcbase: struct { dst: Reg },
     ldrblock: struct { dst: Reg },
 
     ldrimm: struct { dst: Reg, val: Immediate },
@@ -608,6 +609,7 @@ const Op = struct {
             .ldrsym => |l| op.setWrite(l.dst, node),
             .ldrcref => |l| op.setWrite(l.dst, node),
             .ldrfrozencore => |l| op.setWrite(l.dst, node),
+            .ldrrootcbase => |l| op.setWrite(l.dst, node),
             .ldrblock => |l| op.setWrite(l.dst, node),
             .ldrexc => |l| op.setWrite(l.dst, node),
             .ldrglobal => |l| op.setWrite(l.dst, node),
@@ -800,6 +802,9 @@ const LirAssembler = struct {
                 .dst = site.write(insn),
             } }),
             .loadfrozencore => try self.append(mem, insn, .{ .ldrfrozencore = .{
+                .dst = site.write(insn),
+            } }),
+            .loadrootcbase => try self.append(mem, insn, .{ .ldrrootcbase = .{
                 .dst = site.write(insn),
             } }),
             .loadblock => try self.append(mem, insn, .{ .ldrblock = .{
@@ -2507,6 +2512,7 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
         },
         .ldrcref => |x| try writeReg(x.dst, w),
         .ldrfrozencore => |x| try writeReg(x.dst, w),
+        .ldrrootcbase => |x| try writeReg(x.dst, w),
         .ldrblock => |x| try writeReg(x.dst, w),
         .ldrimm => |x| {
             try writeReg(x.dst, w);

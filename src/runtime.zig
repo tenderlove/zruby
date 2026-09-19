@@ -524,15 +524,7 @@ pub const Runtime = struct {
             const sup = scope.holdRef(super);
             const under = scope.holdRef(outer);
 
-            const classpath = if (outer == self.cObject)
-                try self.newString(name)
-            else blk: {
-                var buf: [256]u8 = undefined;
-                var name_buf: [128]u8 = undefined;
-                const outer_name = under.get().cast(RClass).class2name(&name_buf);
-                const path = std.fmt.bufPrint(&buf, "{s}::{s}", .{ outer_name, name }) catch name;
-                break :blk try self.newString(path);
-            };
+            const classpath = try self.classPathUnder(under.get(), name);
             const cls = scope.holdRef(try self.classBoot(classpath, sup.get()));
             try self.constSet(under.get(), n, cls.get());
             return cls.get();
@@ -541,6 +533,15 @@ pub const Runtime = struct {
 
     pub fn defineClass(self: *Runtime, name: []const u8, super: Value) !Value {
         return try self.defineClassUnder(self.cObject, name, super);
+    }
+
+    fn classPathUnder(self: *Runtime, outer: Value, name: []const u8) !Value {
+        if (outer == self.cObject) return self.newString(name);
+        var buf: [256]u8 = undefined;
+        var name_buf: [128]u8 = undefined;
+        const outer_name = outer.cast(RClass).class2name(&name_buf);
+        const path = std.fmt.bufPrint(&buf, "{s}::{s}", .{ outer_name, name }) catch name;
+        return self.newString(path);
     }
 
     /// Define (or reopen) a top-level module
@@ -1083,7 +1084,7 @@ pub const Runtime = struct {
             }
             break :reopen scope.holdRef(existing);
         } else create: {
-            const classpath = try self.newString(self.symbols.nameOf(id));
+            const classpath = try self.classPathUnder(base.get(), self.symbols.nameOf(id));
             const created = scope.holdRef(try self.moduleBoot(classpath));
             // Set the class constant before executing the class body.
             try self.constSet(base.get(), id, created.get());
@@ -1130,7 +1131,7 @@ pub const Runtime = struct {
             }
             break :reopen scope.holdRef(existing);
         } else create: {
-            const classpath = try self.newString(self.symbols.nameOf(id));
+            const classpath = try self.classPathUnder(base.get(), self.symbols.nameOf(id));
             const created = scope.holdRef(try self.classBoot(
                 classpath,
                 if (sup.get() == Value.qnil) self.cObject else sup.get(),

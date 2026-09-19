@@ -221,6 +221,13 @@ pub const RClass = struct {
         return self.cast(RClass).classpath;
     }
 
+    fn modToS(rt: *Runtime, self: Value) Error!Value {
+        const cls = self.cast(RClass);
+        if (cls.classpath.isHeapObject()) return cls.classpath;
+        var buf: [128]u8 = undefined;
+        return RString.init(rt, cls.class2name(&buf), rt.cString);
+    }
+
     /// `Module#ancestors`: the receiver, then everything method lookup walks above
     /// it, with each iclass reported as the module it stands for.
     fn modAncestors(rt: *Runtime, recv: Value) Error!Value {
@@ -360,7 +367,8 @@ pub const RClass = struct {
         try rt.defineMethod(rt.cModule, "===", modEqq);
         try rt.defineMethod(rt.cModule, "name", modName);
         try rt.defineMethod(rt.cModule, "ancestors", modAncestors);
-        try rt.defineMethod(rt.cModule, "to_s", modName);
+        try rt.defineMethod(rt.cModule, "to_s", modToS);
+        try rt.defineMethod(rt.cModule, "inspect", modToS);
         try rt.defineMethod(rt.cModule, "attr_reader", modAttrReader);
         try rt.defineMethod(rt.cModule, "attr_writer", modAttrWriter);
         try rt.defineMethod(rt.cModule, "attr_accessor", modAttrAccessor);

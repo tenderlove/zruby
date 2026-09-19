@@ -2732,8 +2732,10 @@ pub const Compiler = struct {
     }
 
     fn compileConstantPathNode(cc: *Compiler, scope: *Scope, node: *const c.pm_constant_path_node_t) !*Insn {
-        const parent = node.*.parent orelse return error.NotImplementedError;
-        const owner = try cc.compileNode(scope, parent);
+        const owner = if (node.*.parent) |parent|
+            try cc.compileNode(scope, parent)
+        else
+            try scope.pushLoadRootCbase();
         return try scope.pushGetConstant(owner, cc.stringFromId(node.*.name));
     }
 

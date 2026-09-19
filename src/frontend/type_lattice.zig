@@ -179,6 +179,7 @@ fn transfer(insn: *Insn, types: []const TypeSet, trusted: bool, returns: ReturnT
         .escape_env => .top,
         .loadcref => .initOne(.cref),
         .loadfrozencore => .initOne(.object),
+        .loadrootcbase => .initOne(.class),
 
         .phi => |p| {
             var set: TypeSet = .bottom;

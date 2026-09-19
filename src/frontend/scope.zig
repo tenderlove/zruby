@@ -826,6 +826,10 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .loadfrozencore = .{} });
     }
 
+    pub fn pushLoadRootCbase(self: *Scope) !*Insn {
+        return try self.pushInsn(.{ .loadrootcbase = .{} });
+    }
+
     pub fn pushLoadBlock(self: *Scope) !*Insn {
         return try self.pushInsn(.{ .loadblock = .{} });
     }

@@ -183,6 +183,7 @@ fn storeTarget(insn: *Insn) ?StoreTarget {
         .loadfalse,
         .loadcref,
         .loadfrozencore,
+        .loadrootcbase,
         .loadblock,
         .block_given,
         .new_hash,

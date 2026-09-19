@@ -901,6 +901,12 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
+            .ldrrootcbase => {
+                const x: CrefLoad = @bitCast(v.words[pc]);
+                regs[x.dst] = self.rt.cObject;
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
             .ldrblock => {
                 const x: BlockLoad = @bitCast(v.words[pc]);
                 regs[x.dst] = self.ec.stack[fp + frame_block];
@@ -2515,6 +2521,7 @@ pub const Encoded = union(Op) {
     strslot: Store,
     ldrcref: CrefLoad,
     ldrfrozencore: CrefLoad,
+    ldrrootcbase: CrefLoad,
     ldrblock: BlockLoad,
     ldrimm: Const,
     dup: Dup,
@@ -2597,6 +2604,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .strslot => .{ .strslot = @bitCast(word) },
         .ldrcref => .{ .ldrcref = @bitCast(word) },
         .ldrfrozencore => .{ .ldrfrozencore = @bitCast(word) },
+        .ldrrootcbase => .{ .ldrrootcbase = @bitCast(word) },
         .ldrblock => .{ .ldrblock = @bitCast(word) },
         .ldrimm => .{ .ldrimm = @bitCast(word) },
         .dup => .{ .dup = @bitCast(word) },
@@ -2857,6 +2865,7 @@ const Pools = struct {
             .strslot => |x| @bitCast(Store{ .op = .strslot, .src = try p.reg(x.src), .slot = x.slot }),
             .ldrcref => |x| @bitCast(CrefLoad{ .op = .ldrcref, .dst = try p.reg(x.dst) }),
             .ldrfrozencore => |x| @bitCast(CrefLoad{ .op = .ldrfrozencore, .dst = try p.reg(x.dst) }),
+            .ldrrootcbase => |x| @bitCast(CrefLoad{ .op = .ldrrootcbase, .dst = try p.reg(x.dst) }),
             .ldrblock => |x| @bitCast(BlockLoad{ .op = .ldrblock, .dst = try p.reg(x.dst) }),
             .ldrimm => |x| @bitCast(Const{
                 .op = .ldrimm,
@@ -3296,6 +3305,7 @@ fn toLir(rt: *Runtime, iseq: *RISeq, word: u64) !lir.LirInsn {
         .strslot => |x| .{ .strslot = .{ .slot = x.slot, .src = x.src } },
         .ldrcref => |x| .{ .ldrcref = .{ .dst = x.dst } },
         .ldrfrozencore => |x| .{ .ldrfrozencore = .{ .dst = x.dst } },
+        .ldrrootcbase => |x| .{ .ldrrootcbase = .{ .dst = x.dst } },
         .ldrblock => |x| .{ .ldrblock = .{ .dst = x.dst } },
         .ldrimm => |x| .{ .ldrimm = .{ .dst = x.dst, .val = try immediateAt(iseq, x.k) } },
         .dup => |x| .{ .dup = .{ .dst = x.dst, .src = x.src, .layout = x.layout } },

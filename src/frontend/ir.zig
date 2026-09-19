@@ -89,6 +89,7 @@ pub const InstructionName = enum {
     loadfalse,
     loadcref,
     loadfrozencore,
+    loadrootcbase,
     loadblock,
     block_given,
     new_hash,
@@ -439,6 +440,8 @@ pub const Instruction = union(InstructionName) {
 
     loadfrozencore: struct {},
 
+    loadrootcbase: struct {},
+
     loadblock: struct {},
 
     block_given: struct {},
@@ -590,6 +593,7 @@ pub const Instruction = union(InstructionName) {
             .loadfalse => "false",
             .loadcref => "cref",
             .loadfrozencore => "frozencore",
+            .loadrootcbase => "rootcbase",
             .loadblock => "block",
             .block_given => "block_given",
             .getexception => "getexc",
@@ -626,6 +630,7 @@ pub const Instruction = union(InstructionName) {
             .loadfalse,
             .loadcref,
             .loadfrozencore,
+            .loadrootcbase,
             .loadblock,
             .block_given,
             .blockself,
@@ -994,6 +999,7 @@ test "inputIter: operandless instructions yield nothing" {
         .{ .loadfalse = .{} },
         .{ .loadcref = .{} },
         .{ .loadfrozencore = .{} },
+        .{ .loadrootcbase = .{} },
         .{ .loadblock = .{} },
         .{ .getexception = .{} },
     };
