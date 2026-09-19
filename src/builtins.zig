@@ -2124,6 +2124,129 @@ test "ensure and rescue on one begin: the ensure covers the clauses too" {
     )).toInt());
 }
 
+test "begin/rescue/else: else runs, and supplies the value, only when nothing raised" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Nothing raised: the else clause runs and its value is the begin's, not the body's.
+    try testing.expectEqual(2, (try vm.evalString(mem,
+        \\begin
+        \\  1
+        \\rescue
+        \\  3
+        \\else
+        \\  2
+        \\end
+    )).toInt());
+
+    // Raised: the else clause is skipped entirely and the arm supplies the value.
+    try testing.expectEqual(3, (try vm.evalString(mem,
+        \\x = 0
+        \\y = begin
+        \\  raise "boom"
+        \\rescue
+        \\  3
+        \\else
+        \\  x = 9
+        \\end
+        \\x + y
+    )).toInt());
+
+    // The body's locals are in scope in the else clause.
+    try testing.expectEqual(42, (try vm.evalString(mem,
+        \\begin
+        \\  a = 40
+        \\rescue
+        \\  0
+        \\else
+        \\  a + 2
+        \\end
+    )).toInt());
+
+    // An empty else clause is still the value: nil.
+    try testing.expect((try vm.evalString(mem,
+        \\begin
+        \\  7
+        \\rescue
+        \\  0
+        \\else
+        \\end
+    )).isNil());
+}
+
+test "begin/rescue/else: the else clause is outside its own begin's handler" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // A raise from the else clause skips the clauses beside it and goes outward.
+    try testing.expectEqualStrings("from else", messageOf(try vm.evalString(mem,
+        \\begin
+        \\  begin
+        \\    1
+        \\  rescue
+        \\    "wrong"
+        \\  else
+        \\    raise "from else"
+        \\  end
+        \\rescue => e
+        \\  e
+        \\end
+    )).?);
+
+    // An enclosing ensure does cover it, though, and the raise survives it.
+    try testing.expectEqual(9, (try vm.evalString(mem,
+        \\x = 0
+        \\begin
+        \\  begin
+        \\    1
+        \\  rescue
+        \\    "wrong"
+        \\  else
+        \\    raise "from else"
+        \\  ensure
+        \\    x = 9
+        \\  end
+        \\rescue
+        \\  x
+        \\end
+    )).toInt());
+
+    // Normal path through an else inside an ensure: else's value, ensure still runs.
+    try testing.expectEqual(2, (try vm.evalString(mem,
+        \\begin
+        \\  1
+        \\rescue
+        \\  3
+        \\else
+        \\  2
+        \\ensure
+        \\  9
+        \\end
+    )).toInt());
+}
+
+test "begin/rescue/else: retry re-enters the body, and else sees the settled state" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // The body runs three times; the else clause runs once, after the last one.
+    try testing.expectEqual(3, (try vm.evalString(mem,
+        \\n = 0
+        \\begin
+        \\  n = n + 1
+        \\  raise "again" if n < 3
+        \\  :body
+        \\rescue
+        \\  retry
+        \\else
+        \\  n
+        \\end
+    )).toInt());
+}
+
 test "ensure nests, innermost first, and a raising ensure wins" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);

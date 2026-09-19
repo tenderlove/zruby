@@ -254,20 +254,18 @@ pub const Compiler = struct {
     }
 
     fn compileBeginNode(cc: *Compiler, scope: *Scope, node: *const c.pm_begin_node_t) !*Insn {
-        // Rejected rather than ignored: its statements are the value of the whole
-        // `begin` when nothing raises, so dropping it gives a wrong answer quietly.
-        if (node.*.else_clause) |_| {
-            return error.NotImplementedError;
-        }
-
         // Takes the rescue clause with it: `ensure` has to cover the clauses too.
         if (node.*.ensure_clause) |ensure| {
             return try cc.compileEnsure(scope, node, ensure);
         }
 
         if (node.*.rescue_clause) |rescue| {
-            return try cc.compileRescue(scope, node.*.statements, rescue);
+            return try cc.compileRescue(scope, node.*.statements, rescue, node.*.else_clause);
         }
+
+        // `else` without `rescue` is a syntax error, so the parser has already
+        // ruled it out by the time a bare `begin` gets here.
+        std.debug.assert(node.*.else_clause == null);
 
         if (node.*.statements) |stmt| {
             return try cc.compileNode(scope, @ptrCast(stmt));
@@ -371,14 +369,12 @@ pub const Compiler = struct {
         scope.setCurrentBlock(next);
     }
 
-    /// `begin BODY rescue ... end`: one landing pad for the whole `begin`, then a
-    /// dispatch chain testing each clause's classes in source order. An exception
-    /// no clause claims is re-raised, so it reaches an outer handler unchanged.
     fn compileRescue(
         cc: *Compiler,
         scope: *Scope,
         statements: ?*c.pm_statements_node_t,
         rescue: *const c.pm_rescue_node_t,
+        else_clause: ?*c.pm_else_node_t,
     ) !*Insn {
         scope.has_rescue = true;
 
@@ -404,8 +400,29 @@ pub const Compiler = struct {
             try cc.compileNode(scope, @ptrCast(stmt))
         else
             try scope.pushLoadNil();
-        const body_terminated = scope.currentBlock().isTerminated();
-        if (!body_terminated) try scope.pushJump(exit);
+
+        // What the normal path hands to `exit`: BODY's value, or ELSE's when there
+        // is an `else` clause for it to fall into.
+        var normal_val = body_val;
+        var normal_terminated = scope.currentBlock().isTerminated();
+
+        if (else_clause) |ec| {
+            if (!normal_terminated) {
+                scope.handler = region.outer;
+                const else_entry = try scope.newBlock();
+                try scope.pushJump(else_entry);
+                try scope.sealBlock(else_entry);
+                scope.setCurrentBlock(else_entry);
+
+                normal_val = if (ec.*.statements) |stmt|
+                    try cc.compileNode(scope, @ptrCast(stmt))
+                else
+                    try scope.pushLoadNil();
+                normal_terminated = scope.currentBlock().isTerminated();
+            }
+        }
+
+        if (!normal_terminated) try scope.pushJump(exit);
         scope.handler = region.outer;
 
         scope.setCurrentBlock(pad);
@@ -448,7 +465,7 @@ pub const Compiler = struct {
         // it, which is the order `exit` recorded its predecessors in.
         var phi_params: std.ArrayList(*Insn) = .empty;
         errdefer phi_params.deinit(cc.allocator);
-        if (!body_terminated) try phi_params.append(cc.allocator, body_val);
+        if (!normal_terminated) try phi_params.append(cc.allocator, normal_val);
 
         for (arms.items) |arm| {
             try scope.sealBlock(arm.block);
@@ -516,7 +533,7 @@ pub const Compiler = struct {
         region.body_entry.handler = region.pad;
         scope.setCurrentBlock(region.body_entry);
         const body_val = if (node.*.rescue_clause) |rescue|
-            try cc.compileRescue(scope, node.*.statements, rescue)
+            try cc.compileRescue(scope, node.*.statements, rescue, node.*.else_clause)
         else if (node.*.statements) |stmt|
             try cc.compileNode(scope, @ptrCast(stmt))
         else
