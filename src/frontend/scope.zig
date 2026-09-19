@@ -547,6 +547,10 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .setiv = .{ .recv = recv, .name = name, .value = value } });
     }
 
+    pub fn pushIntern(self: *Scope, recv: *Insn) !*Insn {
+        return try self.pushInsn(.{ .intern = .{ .recv = recv } });
+    }
+
     pub fn pushInvokeBlock(self: *Scope, block: *Insn, self_op: *Insn, args: []const *Insn) !*Insn {
         return try self.pushInsn(.{ .invokeblock = .{
             .block = block,

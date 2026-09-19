@@ -109,6 +109,7 @@ pub const InstructionName = enum {
     lte,
     lt,
     not,
+    intern,
 };
 
 /// Forward iterator over an instruction's value inputs. Up to three fixed
@@ -530,6 +531,10 @@ pub const Instruction = union(InstructionName) {
         in: *Insn,
     },
 
+    intern: struct {
+        recv: *Insn,
+    },
+
     pub fn inputIter(self: Instruction) InputIter {
         var iter: InputIter = .{};
         switch (self) {
@@ -666,7 +671,7 @@ pub const Instruction = union(InstructionName) {
             // Fresh allocations: `Allocator` only, so an unused one is dead. `gather_rest`
             // reads only incoming argument registers (not the heap) and allocates the
             // rest Array.
-            .dup, .makeblock, .new_hash, .new_array, .newrange, .gather_rest, .concatstring, .anytostring => Effect.writeOnly(.Allocator),
+            .intern, .dup, .makeblock, .new_hash, .new_array, .newrange, .gather_rest, .concatstring, .anytostring => Effect.writeOnly(.Allocator),
 
             // Both lift a frame's env onto the heap: they allocate, and they write
             // locals (of an *outer* frame, in `escape_block`'s case), so neither is

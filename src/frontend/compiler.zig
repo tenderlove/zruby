@@ -209,8 +209,9 @@ pub const Compiler = struct {
             c.PM_INSTANCE_VARIABLE_READ_NODE => try cc.compileInstanceVariableReadNode(scope, @ptrCast(node)),
             c.PM_INSTANCE_VARIABLE_WRITE_NODE => try cc.compileInstanceVariableWriteNode(scope, @ptrCast(node)),
             c.PM_INTEGER_NODE => try cc.compileIntegerNode(scope, @ptrCast(node)),
-            c.PM_INTERPOLATED_STRING_NODE => try cc.compileInterpolatedStringNode(scope, @ptrCast(node)),
             c.PM_INTERPOLATED_REGULAR_EXPRESSION_NODE => try cc.compileInterpolatedRegularExpressionNode(scope, @ptrCast(node)),
+            c.PM_INTERPOLATED_STRING_NODE => try cc.compileInterpolatedStringNode(scope, @ptrCast(node)),
+            c.PM_INTERPOLATED_SYMBOL_NODE => try cc.compileInterpolatedSymbolNode(scope, @ptrCast(node)),
             c.PM_LAMBDA_NODE => try cc.compileLambdaNode(scope, @ptrCast(node)),
             c.PM_LOCAL_VARIABLE_AND_WRITE_NODE => try cc.compileLocalVariableAndWriteNode(scope, @ptrCast(node)),
             c.PM_LOCAL_VARIABLE_OPERATOR_WRITE_NODE => try cc.compileLocalVariableOperatorWriteNode(scope, @ptrCast(node)),
@@ -2334,6 +2335,23 @@ pub const Compiler = struct {
 
         if (result.data == .concatstring) return result;
         return try scope.pushDup(result, .string);
+    }
+
+    fn compileInterpolatedSymbolNode(self: *Compiler, scope: *Scope, node: *const c.pm_interpolated_symbol_node_t) !*Insn {
+        const parts = node.*.parts.nodes[0..node.*.parts.size];
+
+        var acc = try self.compileNode(scope, parts[0]);
+
+        for (parts[1..]) |part| {
+             const str = if (c.PM_NODE_TYPE(part) == c.PM_STRING_NODE)
+                 try self.compileNode(scope, part)
+             else
+                 try self.compileObjToString(scope, try self.compileNode(scope, part));
+
+            acc = try scope.pushConcatString(acc, str);
+        }
+
+        return try scope.pushIntern(acc);
     }
 
     fn compileObjToString(cc: *Compiler, scope: *Scope, val: *Insn) !*Insn {

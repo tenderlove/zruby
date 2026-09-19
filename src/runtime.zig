@@ -444,7 +444,7 @@ pub const Runtime = struct {
         return try self.symbols.intern(self.mem, string);
     }
 
-    pub fn checkId(self: *Runtime, string: []const u8) ?SymbolId {
+    pub fn isInterned(self: *Runtime, string: []const u8) ?SymbolId {
         return self.symbols.lookup(string);
     }
 

@@ -1,7 +1,14 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Value = @import("value.zig").Value;
 
-pub const SymbolId = enum(u32) { _ };
+pub const SymbolId = enum(u32) {
+    _,
+
+    pub fn toValue(self: SymbolId) Value {
+        return Value.fromSymbolId(self);
+    }
+};
 
 pub const SymbolTable = struct {
     /// name -> id. Keys are the copies `names` owns, so they are freed once, there.
@@ -49,6 +56,7 @@ pub const SymbolTable = struct {
 };
 
 const testing = std.testing;
+const Process = @import("process.zig").Process;
 
 test "interning the same name twice gives the same id and does not grow the table" {
     const mem = testing.allocator;
@@ -128,4 +136,20 @@ test "isInterned tells a real id from one cast out of thin air" {
     var empty: SymbolTable = .{};
     defer empty.deinit(mem);
     try testing.expect(!empty.isInterned(@fromBackingInt(0)));
+}
+
+test "interpolated symbol" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    {
+        const sym = try vm.evalString(mem, ":\"hello world\"");
+        try testing.expect(sym.isSymbol());
+        try testing.expectEqualStrings("hello world", vm.id2name(sym.toSymbolId()));
+    }
+
+    const sym = try vm.evalString(mem, "x = 'hello'; :\"#{x} world\"");
+    try testing.expect(sym.isSymbol());
+    try testing.expectEqualStrings("hello world", vm.id2name(sym.toSymbolId()));
 }

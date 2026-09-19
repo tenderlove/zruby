@@ -203,6 +203,7 @@ fn storeTarget(insn: *Insn) ?StoreTarget {
         .lte,
         .lt,
         .not,
+        .intern,
         => null,
     };
 }

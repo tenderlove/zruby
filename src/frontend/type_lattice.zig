@@ -175,6 +175,7 @@ fn transfer(insn: *Insn, types: []const TypeSet, trusted: bool, returns: ReturnT
         .defined => .initMany(&.{ .string, .nil }),
         .new_array, .gather_rest => .initOne(.array),
         .new_hash => .initOne(.hash),
+        .intern => .initOne(.symbol),
         .makeblock => .initOne(.block),
         .escape_env => .top,
         .escape_block => .initOne(.block),

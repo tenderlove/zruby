@@ -466,7 +466,7 @@ pub const RClass = struct {
 
             if (!isConstName(seg)) return wrongConstName(rt, seg);
 
-            const id = rt.checkId(seg) orelse return Value.qfalse;
+            const id = rt.isInterned(seg) orelse return Value.qfalse;
 
             // The first segment of a relative path searches the way a bare constant
             // does; a segment under a `::` is scoped, and so does not see `Object`.
