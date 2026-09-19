@@ -189,6 +189,36 @@ pub fn builtinFileStat(rt: *Runtime, path_arg: Value) Error!Value {
     });
 }
 
+/// `Primitive.rb_file_stat_mode(file)` -> the mode of `file`, or nil when the stat
+/// fails. CRuby's `File.directory?` and its neighbors answer false for a path that is
+/// not there rather than raising, which is `rb_stat` coming back negative; they never
+/// build a `File::Stat` either, so this hands back the one field they read.
+///
+/// `file` is a path or an open IO, the two `rb_stat` takes. An arbitrary object
+/// answering `to_io` is not honored yet.
+pub fn builtinFileStatMode(rt: *Runtime, file: Value) Error!Value {
+    var st: std.c.Stat = undefined;
+
+    if (file.isIO()) {
+        const rio = file.cast(RIO);
+        if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+        if (std.c.fstat(rio.fd, &st) != 0) return Value.qnil;
+        return statNum(rt, "mode", st.mode);
+    }
+
+    // The type check is `cPath`'s, but not its length check: a path too long to hold
+    // is a path that cannot exist, so it answers false rather than raising.
+    if (!file.isString()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(file)});
+    const path = file.cast(RString).slice();
+    var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
+    if (path.len >= pathbuf.len) return Value.qnil;
+    @memcpy(pathbuf[0..path.len], path);
+    pathbuf[path.len] = 0;
+
+    if (std.c.stat(@ptrCast(&pathbuf), &st) != 0) return Value.qnil;
+    return statNum(rt, "mode", st.mode);
+}
+
 /// `Primitive.rb_process_ids` -> `[uid, euid, gid, egid]`. The permission predicates
 /// read it at the moment they answer, the way CRuby's `rb_stat_r` calls `geteuid()`,
 /// rather than snapshotting it into the stat: a `setuid` between the two would change
@@ -408,4 +438,70 @@ test "a stat compares against a stat, and against nothing else" {
 
     // `rb_stat_cmp` orders by mtime, so the same file twice over ties.
     try expectInts(&.{ 0, 1, 1 }, try vm.evalString(mem, src));
+}
+
+test "File.directory? answers false where File.stat would raise" {
+    const mem = testing.allocator;
+    var scratch = try Scratch.init(mem);
+    defer scratch.deinit();
+    try scratch.makeDir("d");
+    try scratch.write("f", "x");
+
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const dir = try scratch.lit("d");
+    defer mem.free(dir);
+    const file = try scratch.lit("f");
+    defer mem.free(file);
+    const src = try std.fmt.allocPrint(mem,
+        \\out = []
+        \\out << (File.directory?({s}) ? 1 : 0)
+        \\out << (File.directory?({s}) ? 1 : 0)
+        \\out << (File.directory?("/nonexistent/zruby/path") ? 1 : 0)
+        \\out << (File.directory?("") ? 1 : 0)
+        \\out << (File.directory?({s} + "/notadir") ? 1 : 0)
+        \\out
+    , .{ dir, file, file });
+    defer mem.free(src);
+
+    // `rb_file_directory_p` reads a failed stat as false, so a missing path, an empty
+    // one and a path that walks through a file all answer the same way.
+    try expectInts(&.{ 1, 0, 0, 0, 0 }, try vm.evalString(mem, src));
+}
+
+test "File.directory? takes an open IO, and refuses a closed one" {
+    const mem = testing.allocator;
+    var scratch = try Scratch.init(mem);
+    defer scratch.deinit();
+    try scratch.makeDir("d");
+    try scratch.write("f", "x");
+
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const dir = try scratch.lit("d");
+    defer mem.free(dir);
+    const file = try scratch.lit("f");
+    defer mem.free(file);
+    const src = try std.fmt.allocPrint(mem,
+        \\out = []
+        \\d = File.open({s})
+        \\out << (File.directory?(d) ? 1 : 0)
+        \\d.close
+        \\f = File.open({s})
+        \\out << (File.directory?(f) ? 1 : 0)
+        \\f.close
+        \\out
+    , .{ dir, file });
+    defer mem.free(src);
+
+    // CRuby's `rb_stat` fstats an IO rather than taking a path, so an open directory
+    // answers through the fd.
+    try expectInts(&.{ 1, 0 }, try vm.evalString(mem, src));
+
+    const closed = try std.fmt.allocPrint(mem, "f = File.open({s}); f.close; File.directory?(f)", .{file});
+    defer mem.free(closed);
+    _ = try vm.expectRaises(mem, vm.eIOError(), closed);
+    _ = try vm.expectRaises(mem, vm.eTypeError(), "File.directory?(42)");
 }

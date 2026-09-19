@@ -33,6 +33,13 @@ class File < IO
     Stat.new(path)
   end
 
+  #: (untyped) -> bool
+  def self.directory?(file)
+    mode = Primitive.rb_file_stat_mode(file)
+    return false if mode.nil?
+    (mode & Stat::S_IFMT) == Stat::S_IFDIR
+  end
+
   class Stat
     S_IFMT = 0o170000
     S_IFREG = 0o100000

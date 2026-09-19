@@ -53,6 +53,7 @@ pub const table = [_]Builtin{
     Builtin.of("rb_builtin_io_closed", io.builtinIoClosed),
     Builtin.of("rb_builtin_file_open", io.builtinFileOpen),
     Builtin.of("rb_file_stat", io.builtinFileStat),
+    Builtin.of("rb_file_stat_mode", io.builtinFileStatMode),
     Builtin.of("rb_process_ids", io.builtinProcessIds),
     Builtin.of("rb_group_member", io.builtinGroupMember),
     Builtin.of("rb_builtin_str_ends_with_nl", io.builtinStrEndsWithNl),
