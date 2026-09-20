@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const object = @import("object.zig");
 const ObjectHeader = object.ObjectHeader;
 const runtime = @import("runtime.zig");
@@ -160,6 +161,28 @@ pub const ThreadState = struct {
         inline for (.{ &self.rthread, &self.body, &self.result, &self.exception }) |slot| {
             if (slot.isHeapObject()) visit(ctx, slot);
         }
+    }
+};
+
+pub const RProcess = struct {
+    pub fn processPid(_: *Runtime, _: Value) Value {
+        const pid: u32 = switch (builtin.os.tag) {
+            .windows => std.os.windows.GetCurrentProcessId(),
+            .linux => @bitCast(std.os.linux.getpid()),
+            .wasi => if (builtin.link_libc) @bitCast(std.c.getpid()) else @compileError("wasi needs libc for getpid"),
+            else => @bitCast(std.c.getpid()),
+        };
+        return Value.fromInt(pid);
+    }
+
+    pub fn initialize(rt: *Runtime) !void {
+        const mProcess = try rt.defineModule("Process");
+        const scope = rt.newScope();
+        defer scope.release();
+
+        const mod = scope.holdRef(mProcess);
+
+        try rt.defineSingletonMethod(mod.get(), "pid", processPid);
     }
 };
 

@@ -29,6 +29,7 @@ const Sprintf = @import("sprintf.zig");
 const IO = @import("io.zig");
 const thread = @import("thread.zig");
 const RThread = thread.RThread;
+const RProcess = thread.RProcess;
 const ThreadState = thread.ThreadState;
 const REncoding = @import("encoding.zig").REncoding;
 const encoding = @import("encoding.zig");
@@ -332,6 +333,7 @@ pub const Runtime = struct {
         try RRegexp.initialize(self);
         try RMatchData.initialize(self);
         try RThread.initialize(self);
+        try RProcess.initialize(self);
         try env.initialize(self);
 
         self.mRubyVM = try self.defineModule("RubyVM");
