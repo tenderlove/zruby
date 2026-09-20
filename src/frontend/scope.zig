@@ -19,6 +19,8 @@ pub const MemoryAccessKind = memory_ssa.MemoryAccessKind;
 pub const MemoryAccess = memory_ssa.MemoryAccess;
 const assert = @import("std").debug.assert;
 
+const prism_c = @import("prism_c");
+
 pub const Scope = struct {
     /// Per-local defs, keyed by source name (interned upstream) then block.
     /// Outer StringHashMap handles content-based string hashing; inner
@@ -51,6 +53,20 @@ pub const Scope = struct {
     pub const RetryTarget = struct {
         body: *BasicBlock,
         saved: *Insn,
+    };
+
+    /// An `ensure` region the node being compiled sits inside. `leave`, `break` and
+    /// `next` walk out of such a region without passing its normal exit, so each one
+    /// re-compiles the bodies it skips at the jump site; that is what this records.
+    pub const EnsureFrame = struct {
+        /// The `ensure` body itself, re-compiled once per exit that skips it.
+        node: *const prism_c.pm_ensure_node_t,
+        /// The handler in force outside this region. A raise from the body belongs
+        /// there, not to this region's own pad, which the exit has already left.
+        outer_handler: ?*BasicBlock,
+        /// The height of `loop_stack` when the region opened, so a `break` or `next`
+        /// can tell which regions lie between it and the loop it jumps to.
+        loop_floor: usize,
     };
 
     insn_id: usize = 0,
@@ -87,10 +103,8 @@ pub const Scope = struct {
     has_rescue: bool = false,
     /// The innermost landing pad, while a protected region is being compiled.
     handler: ?*BasicBlock = null,
-    /// How many `ensure` regions enclose the node being compiled, and the height
-    /// of `loop_stack` when the innermost one opened.
-    ensure_depth: u32 = 0,
-    ensure_loop_floor: usize = 0,
+    /// The `ensure` regions enclosing the node being compiled, outermost first.
+    ensure_stack: std.ArrayList(EnsureFrame) = .empty,
     parent: ?*Scope,
     allocator: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
@@ -906,6 +920,19 @@ pub const Scope = struct {
         return &self.loop_stack.items[self.loop_stack.items.len - 1];
     }
 
+    /// How many `ensure` regions enclose the node being compiled.
+    pub fn ensureDepth(self: *Scope) usize {
+        return self.ensure_stack.items.len;
+    }
+
+    /// The height of `loop_stack` when the innermost enclosing `ensure` opened, or
+    /// 0 outside any. A loop that opened at or below this is outside that region.
+    pub fn ensureLoopFloor(self: *Scope) usize {
+        const items = self.ensure_stack.items;
+        if (items.len == 0) return 0;
+        return items[items.len - 1].loop_floor;
+    }
+
     pub fn sealBlock(self: *Scope, block: *BasicBlock) !void {
         if (self.incomplete_phis.getPtr(block)) |inner| {
             var it = inner.iterator();
@@ -990,6 +1017,7 @@ pub const Scope = struct {
         self.memory_table.deinit(self.allocator);
 
         self.loop_stack.deinit(self.allocator);
+        self.ensure_stack.deinit(self.allocator);
         self.rescue_saved.deinit(self.allocator);
         self.retry_stack.deinit(self.allocator);
         self.captured.deinit(self.allocator);

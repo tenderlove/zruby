@@ -2285,34 +2285,83 @@ test "ensure nests, innermost first, and a raising ensure wins" {
     )).?);
 }
 
-test "a jump that would skip an ensure body is rejected" {
+test "a jump out of an ensure region runs the bodies it skips on the way" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
-    // `leave` walks out of the frame without passing the pad.
-    try testing.expectError(error.NotImplementedError, vm.evalString(mem,
+    // `leave` walks out of the frame without passing the pad, so the body is
+    // emitted at the return site instead.
+    try testing.expectEqual(3, (try vm.evalString(mem,
+        \\def m(a)
+        \\  begin
+        \\    return 1
+        \\  ensure
+        \\    a.push 2
+        \\  end
+        \\end
+        \\a = []
+        \\a.push m(a)
+        \\a[0] + a[1]
+    )).toInt());
+
+    // The value is read before the body runs, so an assignment in there is too late
+    // to change what was returned.
+    try testing.expectEqual(1, (try vm.evalString(mem,
+        \\def m
+        \\  x = 1
+        \\  begin
+        \\    return x
+        \\  ensure
+        \\    x = 99
+        \\  end
+        \\end
+        \\m
+    )).toInt());
+
+    // Innermost region first, and each body only once.
+    try testing.expectEqual(12, (try vm.evalString(mem,
+        \\def m(a)
+        \\  begin
+        \\    begin
+        \\      return 0
+        \\    ensure
+        \\      a.push 1
+        \\    end
+        \\  ensure
+        \\    a.push 2
+        \\  end
+        \\end
+        \\a = []
+        \\m(a)
+        \\a[0] * 10 + a[1]
+    )).toInt());
+
+    // A `return` in the body itself wins, and the outer bodies still run.
+    try testing.expectEqual(2, (try vm.evalString(mem,
         \\def m
         \\  begin
         \\    return 1
         \\  ensure
-        \\    2
+        \\    return 2
         \\  end
         \\end
-    ));
+        \\m
+    )).toInt());
 
     // Same for a jump to a loop that opened outside the region.
-    try testing.expectError(error.NotImplementedError, vm.evalString(mem,
+    try testing.expectEqual(3, (try vm.evalString(mem,
         \\i = 0
         \\while i < 3
         \\  begin
         \\    break
         \\  ensure
-        \\    i = i + 1
+        \\    i = i + 3
         \\  end
         \\end
-    ));
-    try testing.expectError(error.NotImplementedError, vm.evalString(mem,
+        \\i
+    )).toInt());
+    try testing.expectEqual(11, (try vm.evalString(mem,
         \\i = 0
         \\while i < 3
         \\  i = i + 1
@@ -2322,7 +2371,56 @@ test "a jump that would skip an ensure body is rejected" {
         \\    i = i + 10
         \\  end
         \\end
-    ));
+        \\i
+    )).toInt());
+
+    // The inlined body is no longer covered by the pad the exit just left, so a
+    // raise from it goes outward instead of re-entering the body a second time.
+    try testing.expectEqualStrings("boom", messageOf(try vm.evalString(mem,
+        \\def m(a)
+        \\  begin
+        \\    return 1
+        \\  ensure
+        \\    a.push 1
+        \\    raise "boom"
+        \\  end
+        \\end
+        \\a = []
+        \\begin
+        \\  m(a)
+        \\rescue => e
+        \\  a.size == 1 ? e : "ran the body #{a.size} times"
+        \\end
+    )).?);
+
+    // That raise is the enclosing `rescue`'s to catch, not the region's own.
+    try testing.expectEqualStrings("boom", (try vm.evalString(mem,
+        \\def m
+        \\  begin
+        \\    begin
+        \\      return 1
+        \\    ensure
+        \\      raise "boom"
+        \\    end
+        \\  rescue => e
+        \\    e.message
+        \\  end
+        \\end
+        \\m
+    )).cast(RString).slice());
+
+    // A block's `next` is a `leave` too, so it owes the bodies just the same.
+    try testing.expectEqual(21, (try vm.evalString(mem,
+        \\a = []
+        \\[1, 2].each do |x|
+        \\  begin
+        \\    next
+        \\  ensure
+        \\    a.push x
+        \\  end
+        \\end
+        \\a[1] * 10 + a[0]
+    )).toInt());
 
     // A loop wholly inside the region still compiles: the jump stays put.
     try testing.expectEqual(2, (try vm.evalString(mem,

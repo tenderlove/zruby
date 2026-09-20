@@ -287,9 +287,10 @@ pub const VM = struct {
             pc = self.frameCall(fp).pc - 1;
             fp = @intCast(self.ec.stack[fp + frame_prev_fp].toInt());
         }
-        // The target frame's own `ensure`, if any, is the one `compileReturnNode`
-        // already refuses at compile time for a plain return; here the return crosses
-        // into it from outside, so check it too.
+        // The target frame's own `ensure`, if any. A plain return emits the bodies it
+        // skips at the return site, but that only reaches the ones in its own scope;
+        // a return crossing in from a block leaves this frame's pending bodies to be
+        // run while unwinding, which is what is still missing.
         return if (method_mod.codeIseq(self.ec.stack[fp + frame_method]).cast(RISeq).ensureCovers(pc))
             self.rt.raisef(self.rt.eNotImplementedError, "return from a block past an ensure", .{})
         else
@@ -5835,8 +5836,6 @@ test "a block `next` this compiler cannot place yet is refused" {
     for ([_][]const u8{
         // `next a, b` has to build the Array the block answers.
         "def one; yield 1; end; one { |x| next 1, 2 }",
-        // `leave` walks out past an `ensure` body that still has to run.
-        "def one; yield 1; end; one { |x| begin; next 1; ensure; x; end }",
         // Ruby's "Invalid next": no block and no loop to end.
         "next",
         // A `break` here exits the method that yielded, which needs a non-local exit.

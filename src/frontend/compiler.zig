@@ -422,6 +422,9 @@ pub const Compiler = struct {
             }
         }
 
+        // Where the normal path ended up. Kept because it is the block to carry on in
+        // when nothing at all reaches `exit`.
+        const normal_block = scope.currentBlock();
         if (!normal_terminated) try scope.pushJump(exit);
         scope.handler = region.outer;
 
@@ -493,10 +496,15 @@ pub const Compiler = struct {
         try scope.sealBlock(exit);
         scope.setCurrentBlock(exit);
 
-        // No path reaches `exit`; the block is unreachable and cleanup drops it.
+        // No path reaches `exit`: every arm left by itself and so did the body, so
+        // the `begin` as a whole does not fall through. `exit` is dead, but the sweep
+        // that drops it runs over blocks that are all filled, so it gets a terminator
+        // and the cursor goes back to a block that really is the end of a path.
         if (phi_params.items.len == 0) {
             phi_params.deinit(cc.allocator);
-            return try scope.pushLoadNil();
+            const nil = try scope.pushLeave(try scope.pushLoadNil());
+            scope.setCurrentBlock(normal_block);
+            return nil;
         }
         if (phi_params.items.len == 1) {
             const only = phi_params.items[0];
@@ -523,10 +531,13 @@ pub const Compiler = struct {
         const region = try cc.openRegion(scope);
         try scope.sealBlock(region.body_entry);
 
-        const outer_depth = scope.ensure_depth;
-        const outer_floor = scope.ensure_loop_floor;
-        scope.ensure_depth += 1;
-        scope.ensure_loop_floor = scope.loop_stack.items.len;
+        // Pending for the whole body: an early exit out of the region re-compiles
+        // this body at the jump site, since it will not pass the normal exit below.
+        try scope.ensure_stack.append(cc.allocator, .{
+            .node = ensure,
+            .outer_handler = region.outer,
+            .loop_floor = scope.loop_stack.items.len,
+        });
 
         region.pad.is_ensure_pad = true;
         scope.handler = region.pad;
@@ -538,12 +549,13 @@ pub const Compiler = struct {
             try cc.compileNode(scope, @ptrCast(stmt))
         else
             try scope.pushLoadNil();
-        const body_terminated = scope.currentBlock().isTerminated();
+        const body_block = scope.currentBlock();
+        const body_terminated = body_block.isTerminated();
         if (!body_terminated) try scope.pushJump(region.exit);
 
         scope.handler = region.outer;
-        scope.ensure_depth = outer_depth;
-        scope.ensure_loop_floor = outer_floor;
+        // Both copies below are outside the region, so neither owes this body.
+        _ = scope.ensure_stack.pop();
 
         // Throw path. The exception stays in flight while E runs, so a bare `raise`
         // in there re-raises it and a fresh raise simply replaces it. Nothing restores
@@ -552,16 +564,82 @@ pub const Compiler = struct {
         const exc = try scope.pushGetException();
         try cc.reloadLocalsInPad(scope, region.pad);
         if (ensure.*.statements) |stmt| _ = try cc.compileNode(scope, @ptrCast(stmt));
-        const self_val = try scope.readVariable("self", scope.currentBlock());
-        _ = try scope.pushLeave(try scope.pushCall(self_val, "raise", &.{exc}));
 
-        // Normal path. Nothing reaches `exit` when the body left by itself, and
-        // then there is no normal path for E to run on.
+        // A body that leaves by itself (`ensure; return 2; end`) wins over the
+        // exception: Ruby drops what was in flight rather than re-raising after it.
+        if (!scope.currentBlock().isTerminated()) {
+            const self_val = try scope.readVariable("self", scope.currentBlock());
+            _ = try scope.pushLeave(try scope.pushCall(self_val, "raise", &.{exc}));
+        }
+
+        // Normal path. Nothing reaches `exit` when the body left by itself, and then
+        // there is no normal path for E to run on. The cursor stays on the body's
+        // terminated block, the way a bare `return` leaves it: parking it on the
+        // unreachable `exit` instead would hand the caller a live-looking block whose
+        // lack of predecessors trips the next variable read walking back through it.
         try scope.sealBlock(region.exit);
+        if (body_terminated) {
+            // `exit` is unreachable, but the sweep that drops it runs over blocks
+            // that are all sealed and filled, so it still needs a terminator.
+            scope.setCurrentBlock(region.exit);
+            _ = try scope.pushLeave(try scope.pushLoadNil());
+            scope.setCurrentBlock(body_block);
+            return body_val;
+        }
         scope.setCurrentBlock(region.exit);
-        if (body_terminated) return try scope.pushLoadNil();
         if (ensure.*.statements) |stmt| _ = try cc.compileNode(scope, @ptrCast(stmt));
         return body_val;
+    }
+
+    fn runPendingEnsures(cc: *Compiler, scope: *Scope, floor: usize) !bool {
+        const saved_len = scope.ensure_stack.items.len;
+        if (saved_len <= floor) return false;
+
+        // Taken by value: a body of its own can push and pop the live stack (a nested
+        // `ensure` inside it), so the frames still owed are read from this copy.
+        const pending = try cc.allocator.dupe(Scope.EnsureFrame, scope.ensure_stack.items[floor..]);
+        defer cc.allocator.free(pending);
+
+        // The restore below never grows the array past where it already was, so the
+        // capacity for it is still there however the nested compiles left things.
+        const saved_handler = scope.handler;
+        defer {
+            scope.handler = saved_handler;
+            scope.ensure_stack.shrinkRetainingCapacity(floor);
+            scope.ensure_stack.appendSliceAssumeCapacity(pending);
+        }
+
+        // Truncated as we go, so an exit taken from inside body N owes only the
+        // regions outside N — re-entering N's own body is then impossible.
+        var i = saved_len;
+        while (i > floor) {
+            i -= 1;
+            const frame = pending[i - floor];
+            scope.ensure_stack.shrinkRetainingCapacity(i);
+
+            scope.handler = frame.outer_handler;
+            if (scope.currentBlock().handler != frame.outer_handler) {
+                const cont = try scope.newBlock();
+                try scope.pushJump(cont);
+                try scope.sealBlock(cont);
+                scope.setCurrentBlock(cont);
+            }
+
+            if (frame.node.*.statements) |stmt| _ = try cc.compileNode(scope, @ptrCast(stmt));
+
+            // The body left by itself, so the jump that asked for this never runs and
+            // the outer bodies are that new exit's business, not ours.
+            if (scope.currentBlock().isTerminated()) return true;
+        }
+        return false;
+    }
+
+    fn ensureFloorForLoop(_: *Compiler, scope: *Scope) usize {
+        const loop_depth = scope.loop_stack.items.len;
+        for (scope.ensure_stack.items, 0..) |frame, i| {
+            if (frame.loop_floor >= loop_depth) return i;
+        }
+        return scope.ensure_stack.items.len;
     }
 
     /// `rescue => e`: the exception is already in hand, so this is an assignment
@@ -2722,10 +2800,6 @@ pub const Compiler = struct {
     }
 
     fn compileReturnNode(cc: *Compiler, scope: *Scope, node: *const c.pm_return_node_t) !*Insn {
-        // `leave` walks straight out of the frame, past any `ensure` body that still
-        // has to run. Rejected until returns go through the pads on the way.
-        if (scope.ensure_depth > 0) return error.NotImplementedError;
-
         // Inside a block, `return` belongs to the method (or lambda) that created it,
         // however many blocks out that is — a lambda returns from itself, so the walk
         // stops there. `leave` carries the count and walks there at run time.
@@ -2738,37 +2812,31 @@ pub const Compiler = struct {
             break :blk levels;
         };
 
-        const arguments = node.*.arguments;
-
-        if (arguments) |arg| {
+        // The value is computed first, and inside every region still open: a raise
+        // from it belongs to the enclosing `rescue`, and an `ensure` that assigns to
+        // a local cannot change what was already read.
+        const val = if (node.*.arguments) |arg| val_blk: {
             const arg_size = arg.*.arguments.size;
-            const args = arg.*.arguments.nodes[0..arg_size];
+            // `return a, b` would be array-wrapped; not yet handled.
+            if (arg_size > 1) return error.NotImplementedError;
+            break :val_blk try cc.compileNode(scope, arg.*.arguments.nodes[0..arg_size][0]);
+        } else try scope.pushLoadNil();
 
-            if (arg_size > 1) {
-                // need to make a new array
-                return error.NotImplementedError;
-            } else {
-                const inreg = try cc.compileNode(scope, args[0]);
-                try cc.restoreErrinfo(scope, 0);
-                return try scope.pushLeaveFrom(inreg, depth);
-            }
-        } else {
-            const nil = try scope.pushLoadNil();
-            try cc.restoreErrinfo(scope, 0);
-            return try scope.pushLeaveFrom(nil, depth);
-        }
+        // Before the bodies run, not after: on a return out of a `rescue` arm, the
+        // caught exception is no longer in flight by the time `ensure` sees `$!`.
+        try cc.restoreErrinfo(scope, 0);
+
+        // `leave` walks straight out of the frame, so every `ensure` body between
+        // here and the top of this scope has to be emitted before it.
+        if (try cc.runPendingEnsures(scope, 0)) return val;
+
+        return try scope.pushLeaveFrom(val, depth);
     }
 
     fn compileBreakNode(cc: *Compiler, scope: *Scope, node: *const c.pm_break_node_t) !*Insn {
         // A `break` in a block exits the method that yielded, which needs a non-local
         // exit; refused rather than crashed until there is one.
         const frame = scope.currentLoopFrame() orelse return error.NotImplementedError;
-
-        // The loop this jumps to opened before the innermost `ensure` did, so the
-        // jump would leave the region without running its body.
-        if (scope.ensure_depth > 0 and scope.loop_stack.items.len <= scope.ensure_loop_floor) {
-            return error.NotImplementedError;
-        }
 
         // Value: `break` == nil, `break EXPR` == EXPR. Multi-arg `break a, b`
         // would be array-wrapped; not yet handled. A value-carrying break is
@@ -2783,6 +2851,10 @@ pub const Compiler = struct {
         } else try scope.pushLoadNil();
 
         try cc.restoreErrinfo(scope, frame.rescue_floor);
+
+        // Every `ensure` region opened inside this loop is left without passing its
+        // normal exit, so their bodies are emitted here, on the way out.
+        if (try cc.runPendingEnsures(scope, cc.ensureFloorForLoop(scope))) return val;
 
         // Route the value into break_target's phi via Braun.
         try scope.writeVariable(frame.break_var, scope.currentBlock(), val);
@@ -3174,10 +3246,6 @@ pub const Compiler = struct {
         // Outside a block too, this is Ruby's "Invalid next" syntax error.
         if (!scope.is_block) return error.NotImplementedError;
 
-        // `leave` walks straight out of the frame, past any `ensure` body that still
-        // has to run. Same restriction `return` carries.
-        if (scope.ensure_depth > 0) return error.NotImplementedError;
-
         // `next` == nil, `next EXPR` == EXPR, and that is the block's value here.
         const val = if (node.*.arguments) |args_ptr| val_blk: {
             const arg_size = args_ptr.*.arguments.size;
@@ -3187,17 +3255,15 @@ pub const Compiler = struct {
         } else try scope.pushLoadNil();
 
         try cc.restoreErrinfo(scope, 0);
+
+        // Same as `return`: `leave` skips every pending `ensure` body, so they run here.
+        if (try cc.runPendingEnsures(scope, 0)) return val;
+
         return try scope.pushLeave(val);
     }
 
     fn compileNextNode(cc: *Compiler, scope: *Scope, node: *const c.pm_next_node_t) !*Insn {
         const frame = scope.currentLoopFrame() orelse return cc.compileBlockNext(scope, node);
-
-        // The loop this jumps to opened before the innermost `ensure` did, so the
-        // jump would leave the region without running its body.
-        if (scope.ensure_depth > 0 and scope.loop_stack.items.len <= scope.ensure_loop_floor) {
-            return error.NotImplementedError;
-        }
 
         // Ruby: `next VALUE` in a `while` loop does NOT set the loop's
         // value (that's `break`'s job). Compile for side effects, discard.
@@ -3214,6 +3280,11 @@ pub const Compiler = struct {
         // pushJump fills the block, so any sentinel to hand back must be
         // pushed BEFORE the jump.
         const sentinel = try scope.pushLoadNil();
+
+        // Every `ensure` region opened inside this loop is left without passing its
+        // normal exit, so their bodies are emitted here, on the way out.
+        if (try cc.runPendingEnsures(scope, cc.ensureFloorForLoop(scope))) return sentinel;
+
         try scope.pushJump(frame.next_target);
         return sentinel;
     }
