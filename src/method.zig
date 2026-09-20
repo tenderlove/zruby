@@ -370,8 +370,13 @@ pub const RBlock = struct {
         return self.iseq.cast(RISeq).arity;
     }
 
+    fn procArity(_: *Runtime, self: Value) Value {
+        return Value.fromInt(self.cast(RBlock).arity().dispatchArity());
+    }
+
     pub fn initialize(rt: *Runtime) !void {
         rt.cProc = try rt.defineClass("Proc", rt.cObject);
+        try rt.defineMethod(rt.cProc, "arity", procArity);
         try rt.undefAllocFunc(rt.cProc);
         // Frame-special, public, variadic (the receiver block's own arity governs;
         // see the `.block_call` arm of the `.call` opcode). Public because a call
