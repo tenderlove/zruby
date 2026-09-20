@@ -41,6 +41,7 @@ const features = [_]Feature{
     .{ .name = "file", .file = "<internal:file>", .source = @embedFile("builtin/file.rb") },
     .{ .name = "require", .file = "<internal:require>", .source = @embedFile("builtin/require.rb") },
     .{ .name = "thread", .file = "<internal:thread>", .source = @embedFile("builtin/thread.rb") },
+    .{ .name = "module", .file = "<internal:module>", .source = @embedFile("builtin/module.rb") },
 } ++ test_features;
 
 /// Loaded only where the primitives behind it exist. See `primitive.test_builtins`.

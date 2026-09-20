@@ -36,6 +36,7 @@ pub const RMethodDef = struct {
     pub const Kind = enum(u8) {
         native,
         iseq,
+        bmethod,
         block_given,
         block_call,
         zsuper,
@@ -57,12 +58,13 @@ pub const RMethodDef = struct {
     /// method's cref is fixed at definition time and its body has to resolve constants
     /// through it on every later call. `qnil` for every other kind.
     cref: Value,
+    ep: Value,
     _arity: i32,
     original_id: SymbolId,
     kind: Kind,
 
     pub fn iseq(self: *const RMethodDef) Value {
-        std.debug.assert(self.kind == .iseq);
+        std.debug.assert(self.kind == .iseq or self.kind == .bmethod);
         return self.code.iseq;
     }
 
@@ -98,9 +100,6 @@ pub const RMethodDef = struct {
         return Value.fromHeapPtr(try alloc(rt, .zsuper, .{ .none = 0 }, 0, original_id));
     }
 
-    /// A Ruby method. Both references are the caller's by-value copies, invisible to
-    /// the collector, and `alloc` below may move what they point at — held, then
-    /// read back, the same shape as `RCRef.init`.
     pub fn initISeq(rt: *Runtime, seq_v: Value, cref: Value, original_id: SymbolId) !Value {
         const scope = rt.newScope();
         defer scope.release();
@@ -115,6 +114,22 @@ pub const RMethodDef = struct {
         return Value.fromHeapPtr(d);
     }
 
+    pub fn initISeqBlock(rt: *Runtime, seq_v: Value, cref: Value, epv: Value, original_id: SymbolId) !Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const seq = scope.holdRef(seq_v);
+        const cr = scope.holdRef(cref);
+        const ep = scope.holdRef(epv);
+
+        const d = try alloc(rt, .bmethod, .{ .none = 0 }, 0, original_id);
+        // Read back *after* the allocation, which is the whole reason the two
+        // reference fields are filled here rather than passed in.
+        d.code = .{ .iseq = seq.get() };
+        d.cref = cr.get();
+        d.ep = ep.get();
+        return Value.fromHeapPtr(d);
+    }
+
     /// The cell. `.iseq` passes `none` and fills `code` in once its handles have
     /// survived this call.
     fn alloc(rt: *Runtime, kind: Kind, code: Code, arty: i32, original_id: SymbolId) !*RMethodDef {
@@ -124,6 +139,7 @@ pub const RMethodDef = struct {
             .header = .{ .bits = .{ .layout = .method_def } },
             .code = code,
             .cref = Value.qnil,
+            .ep = Value.absent,
             ._arity = arty,
             .original_id = original_id,
             .kind = kind,
@@ -133,7 +149,7 @@ pub const RMethodDef = struct {
 
     pub fn arity(self: RMethodDef) Arity {
         return switch (self.kind) {
-            .iseq => self.code.iseq.cast(RISeq).arity,
+            .iseq, .bmethod => self.code.iseq.cast(RISeq).arity,
             else => if (self._arity < 0) .{
                 .required = @intCast(-self._arity - 1),
                 .has_rest = true,
@@ -391,6 +407,26 @@ pub const RBlock = struct {
     }
 };
 
+pub fn primitiveDefineMethod(rt: *Runtime, targetv: Value, name: Value, blkv: Value) !Value {
+
+    // nameArgToId could allocate, so we need to hold references
+    const scope = rt.newScope();
+    defer scope.release();
+
+    const blk = scope.hold(RBlock, blkv);
+    const target = scope.holdRef(targetv);
+
+    const id = try rt.nameArgToId(name);
+    const cref = blk.ptr().cref;
+    const iseq = blk.ptr().iseq;
+    const ep = blk.ptr().ep;
+    const visibility = cref.cast(RCRef).visibility;
+
+    try rt.defineEntry(target.get(), id, .{ .block = .{ .iseq = iseq, .cref = cref, .ep = ep } }, visibility);
+
+    return id.toValue();
+}
+
 /// A frame's method slot holds whichever code object is running — an `RMethod`
 /// for a method (or class body), an `RBlock` for a block. These two accessors
 /// are what the interpreter's frame-relative reads (`Views.reload`,
@@ -401,6 +437,17 @@ pub fn codeIseq(v: Value) Value {
     return switch (v.header().bits.layout) {
         .method => v.cast(RMethod).body().iseq(),
         .block => v.cast(RBlock).iseq,
+        else => unreachable,
+    };
+}
+
+/// The env a code object captured when it was created: an `RBlock`'s `ep`, or the
+/// same ep carried on the def of a `define_method` body, whose frame is a method
+/// frame but whose locals still nest inside the block's creator.
+pub fn codeEp(v: Value) Value {
+    return switch (v.header().bits.layout) {
+        .method => v.cast(RMethod).body().ep,
+        .block => v.cast(RBlock).ep,
         else => unreachable,
     };
 }

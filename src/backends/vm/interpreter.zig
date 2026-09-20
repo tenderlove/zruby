@@ -1589,6 +1589,31 @@ pub const VM = struct {
                         pc = 0;
                         continue :vm v.opAt(pc);
                     },
+                    .bmethod => {
+                        if (sp + frame_header_len > self.ec.stack.len) {
+                            self.ec.sp = sp;
+                            try self.intoHandler(self.overflow(), cursor, entry_sp);
+                            continue :vm v.opAt(pc);
+                        }
+                        self.ec.stack[sp + frame_prev_fp] = Value.fromInt(@intCast(fp));
+                        self.ec.stack[sp + frame_ret_pc] = (FrameCall{
+                            .pc = @intCast(pc + 1),
+                            .argc = given + 1,
+                            .flags = .{ .rest_prebuilt = rest_prebuilt },
+                        }).toValue();
+                        self.ec.stack[sp + frame_method] = target;
+                        self.ec.stack[sp + frame_block] = if (info.flags.has_block) regs[lir.blk_transfer] else .qnil;
+                        self.ec.stack[sp + frame_env] = Value.fromInt(@intCast(sp + frame_header_len));
+                        fp = sp;
+                        sp += frame_header_len;
+                        base = fp + frame_header_len;
+                        self.ec.sp = sp;
+                        self.ec.fp = fp;
+                        v.method = &self.ec.stack[fp + frame_method];
+                        v.reload();
+                        pc = 0;
+                        continue :vm v.opAt(pc);
+                    },
                     .ivar_get => {
                         regs[lir.ret] = self.rt.ivarGet(regs[lir.arg(0)], def.ivar());
                         pc += 1;
@@ -1962,13 +1987,21 @@ pub const VM = struct {
                 // walk out to the frame that created it, the same chain `.ldrep`
                 // follows, and leave from there instead.
                 const done = if (x.depth == 0) fp else blk: {
-                    var env = base;
-                    var out_levels = x.depth;
-                    while (out_levels > 0) : (out_levels -= 1) {
-                        const owner = env - frame_header_len;
-                        env = @intCast(self.ec.stack[owner + frame_method].cast(RBlock).ep.toInt());
-                    }
-                    const target = env - frame_header_len;
+                    const target = t: {
+                        var env = base;
+                        var out_levels = x.depth;
+                        while (out_levels > 0) : (out_levels -= 1) {
+                            const owner = env - frame_header_len;
+                            // A `define_method` body is compiled as a block but runs in a
+                            // method frame, so the lexical depth baked in here counts
+                            // frames this invocation never pushed. The return stops on
+                            // that frame — which is the method it returns from, the same
+                            // frame CRuby's `TAG_RETURN` throw lands on.
+                            if (self.ec.stack[owner + frame_method].isLayout(.method)) break :t owner;
+                            env = @intCast(method_mod.codeEp(self.ec.stack[owner + frame_method]).toInt());
+                        }
+                        break :t env - frame_header_len;
+                    };
 
                     self.ec.sp = sp;
                     if (self.mustEnsure(fp, pc, target, entry_sp)) |err| {
@@ -2004,10 +2037,10 @@ pub const VM = struct {
                     // One level out: the creating frame's env, as the block recorded it.
                     const outer = if (env.isHeapObject())
                         // Escaped: the copy keeps the frame layout, so the outer env is
-                        // the `RBlock.ep` at `frame_method`, same as on the stack.
-                        env.cast(ArrayBuffer).slice()[frame_method].cast(RBlock).ep
+                        // the ep of whatever `frame_method` holds, same as on the stack.
+                        method_mod.codeEp(env.cast(ArrayBuffer).slice()[frame_method])
                     else
-                        self.ec.stack[@as(usize, @intCast(env.toInt())) - frame_header_len + frame_method].cast(RBlock).ep;
+                        method_mod.codeEp(self.ec.stack[@as(usize, @intCast(env.toInt())) - frame_header_len + frame_method]);
 
                     // `outer` is what the block captured at creation. If that was a
                     // stack base and the frame has escaped since, its `frame_env` now

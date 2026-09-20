@@ -27,6 +27,7 @@ const RSet = hash.RSet;
 const RNumeric = @import("numeric.zig").RNumeric;
 const Sprintf = @import("sprintf.zig");
 const IO = @import("io.zig");
+const RIO = IO.RIO;
 const thread = @import("thread.zig");
 const RThread = thread.RThread;
 const RProcess = thread.RProcess;
@@ -129,6 +130,7 @@ pub const Runtime = struct {
     cArray: Value = Value.absent,
     cBasicObject: Value = Value.absent,
     cClass: Value = Value.absent,
+    cDir: Value = Value.absent,
     cEncoding: Value = Value.absent,
     cFalseClass: Value = Value.absent,
     cFile: Value = Value.absent,
@@ -284,6 +286,7 @@ pub const Runtime = struct {
         // own their descriptor (`autoclose`). The Ruby side (builtin/file.rb) reopens
         // this to hang `File.open`/`File.read` on it.
         self.cFile = try self.defineClass("File", self.cIO);
+        self.cDir = try self.defineClass("Dir", self.cObject);
 
         self.cException = try self.defineClass("Exception", self.cObject);
         self.eStandardError = try self.defineClass("StandardError", self.cException);
@@ -334,6 +337,7 @@ pub const Runtime = struct {
         try RMatchData.initialize(self);
         try RThread.initialize(self);
         try RProcess.initialize(self);
+        try RIO.initialize(self);
         try env.initialize(self);
 
         self.mRubyVM = try self.defineModule("RubyVM");
@@ -970,6 +974,7 @@ pub const Runtime = struct {
     pub const DefSpec = union(enum) {
         native: struct { func: usize, arity: i32 },
         iseq: struct { iseq: Value, cref: Value },
+        block: struct { iseq: Value, cref: Value, ep: Value },
         frame_special: struct { kind: RMethodDef.Kind, arity: i32 },
         ivar_access: struct { kind: RMethodDef.Kind, ivar: SymbolId },
         zsuper,
@@ -988,6 +993,7 @@ pub const Runtime = struct {
         const def = scope.holdRef(switch (spec) {
             .native => |n| try RMethodDef.initNative(self, n.func, n.arity, id),
             .iseq => |i| try RMethodDef.initISeq(self, i.iseq, i.cref, id),
+            .block => |i| try RMethodDef.initISeqBlock(self, i.iseq, i.cref, i.ep, id),
             .frame_special => |f| try RMethodDef.initFrameSpecial(self, f.kind, f.arity, id),
             .ivar_access => |a| try RMethodDef.initIvarAccess(self, a.kind, a.ivar, id),
             .zsuper => try RMethodDef.initZSuper(self, id),
@@ -1373,7 +1379,7 @@ pub const Runtime = struct {
                 const func: NativeFn = @ptrFromInt(def.func());
                 return func(self, recv, args);
             },
-            .iseq => {
+            .iseq, .bmethod => {
                 const vm = self.vm;
                 return vm.callISeqMethodWithBlock(mv, recv, args, blk);
             },

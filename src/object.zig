@@ -702,6 +702,12 @@ pub fn forEachReference(
                 if (d.code.iseq.isHeapObject()) visit(ctx, &d.code.iseq);
                 if (d.cref.isHeapObject()) visit(ctx, &d.cref);
             },
+            .bmethod => {
+                const d = v.cast(RMethodDef);
+                if (d.code.iseq.isHeapObject()) visit(ctx, &d.code.iseq);
+                if (d.cref.isHeapObject()) visit(ctx, &d.cref);
+                if (d.ep.isHeapObject()) visit(ctx, &d.ep);
+            },
             // A code address, a symbol id, or no body at all; none has a cref.
             .native, .block_given, .block_call, .zsuper, .send, .ivar_get, .ivar_set => {},
         },

@@ -37,6 +37,10 @@ pub const RIO = struct {
             self.fd = -1;
         }
     }
+
+    pub fn initialize(rt: *Runtime) !void {
+        _ = rt;
+    }
 };
 
 pub fn finalizeIO(v: Value) void {

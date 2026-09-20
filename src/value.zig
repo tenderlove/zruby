@@ -433,8 +433,6 @@ pub const Value = enum(u64) {
     }
 
     /// View this heap `Value` as a pointer to a concrete object type: `v.cast(RClass)`.
-    /// The object model's reinterpret primitive, as a value-first method so call sites
-    /// read left-to-right without an `object.` prefix.
     pub inline fn cast(self: Value, comptime T: type) *T {
         return @ptrCast(@alignCast(self.asHeapPtr()));
     }

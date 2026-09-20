@@ -228,3 +228,6 @@ class File < IO
     def uid_real; Primitive.rb_process_ids[0]; end
   end
 end
+
+class Dir
+end
