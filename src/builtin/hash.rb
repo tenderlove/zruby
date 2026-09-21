@@ -6,8 +6,33 @@ class Hash
   #   def keys: () -> Array
   #   def key?: (untyped) -> bool
   #   def clear: () -> Hash
-  #   def each: () ?{ (untyped, untyped) -> void } -> Hash
   #   def update: (*untyped) ?{ (untyped, untyped, untyped) -> untyped } -> Hash
+
+  # Every live entry in insertion order. The cursor is `RHash.Iterator` with its
+  # state — index, entry bound, rebuild count — in the three locals below, so a
+  # collection during the block moves nothing this loop is holding.
+  #
+  # `yield_pair` leaves the packing to the yield: a block binding two halves gets
+  # two values, anything else gets one `[key, value]`, decided from an arity the
+  # VM is already reading. Asking here instead would put a second copy of that
+  # rule in Ruby, and a branch an inliner would have to fold back out.
+  #: () ?{ (untyped, untyped) -> void } -> Hash
+  def each
+    # `yield` raises this on its own, with the same message — but not for an empty
+    # hash, where the loop body never runs. Native `each` refused either way.
+    raise LocalJumpError, "no block given (yield)" unless block_given?
+    bound = Primitive.rb_hash_entry_bound(self)
+    rebuilds = Primitive.rb_hash_rebuilds(self)
+    i = 0
+    while (at = Primitive.rb_hash_entry_next(self, i, bound, rebuilds))
+      i = at.succ
+      Primitive.yield_pair(
+        Primitive.rb_hash_entry_key(self, at),
+        Primitive.rb_hash_entry_value(self, at),
+      )
+    end
+    self
+  end
 
   #: (*untyped) ?{ (untyped, untyped, untyped) -> untyped } -> Hash
   def merge! *others

@@ -1869,6 +1869,20 @@ pub const VM = struct {
                 var given: usize = x.argc - 1;
                 var rest_prebuilt = false;
 
+                if (x.pair == 1 and !bar.takesPairApart()) {
+                    std.debug.assert(given == 2);
+                    const scope = self.rt.newScope();
+                    defer scope.release();
+                    const key = scope.holdRef(regs[lir.arg(1)]);
+                    const value = scope.holdRef(regs[lir.arg(2)]);
+                    const assoc = scope.hold(RArray, try RArray.init(self.rt, 2, self.rt.cArray));
+                    assoc.ptr().pushPresized(self.rt.heap, key.get());
+                    assoc.ptr().pushPresized(self.rt.heap, value.get());
+                    regs[lir.arg(1)] = assoc.get();
+                    given = 1;
+                    v.reload();
+                }
+
                 if (given == 1) {
                     if (blockAutosplatLen(bar, regs[lir.arg(1)])) |n| {
                         if (n + 1 <= lir.max_args) {
@@ -2588,7 +2602,7 @@ pub const DefClass = packed struct(u64) { op: Op, cbase: u8, cref: u8, super: u8
 pub const DefSClass = packed struct(u64) { op: Op, recv: u8, cref: u8, child: u16, _pad: u24 = 0 };
 pub const MakeBlock = packed struct(u64) { op: Op, dst: u8, self: u8, cref: u8, ep: u8, child: u16, _pad: u8 = 0 };
 pub const EscapeEnv = packed struct(u64) { op: Op, dst: u8, cur: u8, _pad: u40 = 0 };
-pub const InvokeBlock = packed struct(u64) { op: Op, argc: u8, _pad: u48 = 0 };
+pub const InvokeBlock = packed struct(u64) { op: Op, argc: u8, pair: u1, _pad: u47 = 0 };
 pub const Call = packed struct(u64) { op: Op, ci: u16, _pad: u40 = 0 };
 pub const FrameOp = packed struct(u64) { op: Op, _pad0: u8 = 0, slots: u16, _pad: u32 = 0 };
 pub const Jump = packed struct(u64) { op: Op, _pad0: u8 = 0, target: u16, _pad: u32 = 0 };
@@ -3106,6 +3120,7 @@ const Pools = struct {
             }),
             .invokeblock => |x| @bitCast(InvokeBlock{
                 .op = .invokeblock,
+                .pair = @intFromBool(x.pair),
                 .argc = x.argc,
             }),
             .call => |x| @bitCast(Call{
@@ -3493,7 +3508,7 @@ fn toLir(rt: *Runtime, iseq: *RISeq, word: u64) !lir.LirInsn {
         .escape_block => |x| .{ .escape_block = .{ .dst = x.dst, .cur = x.cur } },
         .checkblock => |x| .{ .checkblock = .{ .dst = x.dst, .src = x.src } },
         .ldrblockself => |x| .{ .ldrblockself = .{ .dst = x.dst, .src = x.src } },
-        .invokeblock => |x| .{ .invokeblock = .{ .argc = x.argc } },
+        .invokeblock => |x| .{ .invokeblock = .{ .argc = x.argc, .pair = x.pair == 1 } },
         .call => |x| blk: {
             const info = try callInfoAt(iseq, x.ci);
             break :blk .{ .call = .{
@@ -4775,6 +4790,29 @@ test "multiple assignment can have a splat target" {
         \\   yield [1, 2, 3]
         \\ end
         \\ f { |(a, *b)| b.length }
+    ));
+}
+
+test "a plain yield of two values never packs them" {
+    const mem = testing.allocator;
+
+    // The pair flag `Primitive.yield_pair` sets is per yield site, and this is the
+    // reason it has to be: an ordinary `yield a, b` hands a one-parameter block the
+    // first value and drops the second. Only a site that says it is yielding a pair
+    // may build an Array instead, which is what `Hash#each` does — see
+    // `test "`Hash#each` packs the pair unless the block wants both halves"`.
+    try testing.expectEqual(Value.fromInt(1), try evalSource(mem,
+        \\ def f
+        \\   yield 1, 2
+        \\ end
+        \\ f { |x| x }
+    ));
+    // The block that does bind both still gets them, packed or not.
+    try testing.expectEqual(Value.fromInt(12), try evalSource(mem,
+        \\ def f
+        \\   yield 1, 2
+        \\ end
+        \\ f { |a, b| a * 10 + b }
     ));
 }
 

@@ -341,6 +341,24 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             };
         }
 
+        pub fn entryBound(self: *Self) usize {
+            return self.table.cast(StHash).entries_bound;
+        }
+
+        pub fn nextLiveEntry(self: *Self, index: usize, bound: usize, snapshot: usize) error{HashModified}!?usize {
+            var it: Iterator = .{ .hash = self, .index = index, .rebuilds = snapshot, .bound = bound };
+            _ = try it.next() orelse return null;
+            return it.index - 1; // `next` left the cursor past the entry it found
+        }
+
+        pub fn entryAt(self: *Self, index: usize) ?Pair {
+            const t = self.table.cast(StHash);
+            if (index >= t.entries_bound) return null;
+            const e = &entries(t)[index];
+            if (e.isDeleted()) return null;
+            return .{ .key = e.key, .value = e.record };
+        }
+
         /// What `StHash.init` records so the collector can size/scan this typing.
         const meta: StHash.Meta = .{
             .entry_size = @sizeOf(Entry),
@@ -653,50 +671,8 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         /// case that gets here most, an insert during `each`. A mid-walk `clear` lands
         /// here too: CRuby empties entry by entry while a walk is live, and this table
         /// swaps the cell instead, so it has to refuse rather than follow a dead one.
-        fn raiseModified(rt: *Runtime) Error {
+        pub fn raiseModified(rt: *Runtime) Error {
             return rt.raiseWith(rt.eRuntimeError, "can't add a new key into hash during iteration");
-        }
-
-        /// `Hash#each`: every live entry in insertion order, as `|key, value|`. Native,
-        /// driving the table's own walk, rather than a Ruby loop over a snapshot the way
-        /// `Set#each` goes — the refusal above is only reachable if the walk is the real
-        /// one, and deleting or rebinding mid-block has to show through to the rest of it.
-        fn hashEach(rt: *Runtime, recv: Value) Error!Value {
-            comptime std.debug.assert(!is_set);
-            const vm = rt.vm;
-
-            const scope = rt.newScope();
-            defer scope.release();
-            const held = scope.hold(Self, recv);
-            const blk = scope.holdRef(vm.block());
-            if (blk.get().isNil()) {
-                return rt.raiseWith(rt.eLocalJumpError, "no block given (yield)");
-            }
-
-            var it = held.ptr().iterator();
-            while (true) {
-                // The block body allocates, so re-anchor every round: a collection moves
-                // the hash out from under the raw pointer the iterator caches. The walk's
-                // own state — index, bound, rebuild count — are integers and survive.
-                it.hash = held.ptr();
-                const pair = (it.next() catch return raiseModified(rt)) orelse break;
-                if (blk.get().cast(RBlock).arity().minPositional() > 1) {
-                    // Nothing between here and the callee's frame allocates, so the pair
-                    // needs no hold of its own.
-                    _ = try vm.callBlock(blk.get(), &.{ pair.key, pair.value });
-                } else {
-                    // A fresh scope each round: the pair holds would pile up otherwise.
-                    const inner = rt.newScope();
-                    defer inner.release();
-                    const key = inner.holdRef(pair.key);
-                    const val = inner.holdRef(pair.value);
-                    const assoc = inner.hold(RArray, try RArray.init(rt, 2, rt.cArray));
-                    assoc.ptr().pushPresized(rt.heap, key.get());
-                    assoc.ptr().pushPresized(rt.heap, val.get());
-                    _ = try vm.callBlock(blk.get(), &.{assoc.get()});
-                }
-            }
-            return held.get();
         }
 
         /// `Hash#keys`, in insertion order. Sized to the whole hash up front, so the fill
@@ -768,7 +744,6 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             try rt.defineMethod(rt.cHash, "member?", hashIncludes);
             try rt.defineMethod(rt.cHash, "key?", hashIncludes);
             try rt.defineMethod(rt.cHash, "has_key?", hashIncludes);
-            try rt.defineMethod(rt.cHash, "each", hashEach);
             try rt.defineMethod(rt.cHash, "keys", hashKeys);
             try rt.defineMethod(rt.cHash, "clear", hashClear);
             try rt.defineMethod(rt.cHash, "shift", hashShift);
@@ -1327,6 +1302,51 @@ pub fn primHomeBin(rt: *Runtime, hash_arg: Value, key: Value) Error!Value {
     const k = scope.holdRef(key);
     const bits = try RHash.doHash(h.ptr().keyCtxOf(rt), k.get());
     return Value.fromInt(@intCast(h.ptr().table.cast(StHash).hashBin(bits)));
+}
+
+pub fn primHashEntryBound(rt: *Runtime, hash_arg: Value) Error!Value {
+    const h = try expectHash(rt, hash_arg);
+    return Value.fromInt(@intCast(h.cast(RHash).entryBound()));
+}
+
+pub fn primHashRebuilds(rt: *Runtime, hash_arg: Value) Error!Value {
+    const h = try expectHash(rt, hash_arg);
+    return Value.fromInt(@intCast(h.cast(RHash).rebuilds()));
+}
+
+pub fn primHashEntryNext(rt: *Runtime, hash_arg: Value, index: Value, bound: Value, rebuilds: Value) Error!Value {
+    const h = try expectHash(rt, hash_arg);
+    const at = h.cast(RHash).nextLiveEntry(
+        try walkState(rt, index),
+        try walkState(rt, bound),
+        try walkState(rt, rebuilds),
+    ) catch return RHash.raiseModified(rt);
+    return if (at) |i| Value.fromInt(@intCast(i)) else Value.qnil;
+}
+
+pub fn primHashEntryKey(rt: *Runtime, hash_arg: Value, index: Value) Error!Value {
+    return (try liveEntry(rt, hash_arg, index)).key;
+}
+
+pub fn primHashEntryValue(rt: *Runtime, hash_arg: Value, index: Value) Error!Value {
+    return (try liveEntry(rt, hash_arg, index)).value;
+}
+
+fn liveEntry(rt: *Runtime, hash_arg: Value, index: Value) Error!RHash.Pair {
+    const h = try expectHash(rt, hash_arg);
+    const i = try walkState(rt, index);
+    // Unreachable from `each`, which asks only for an index `primHashEntryNext` just
+    // answered with and runs nothing in between. A raise rather than a read past the
+    // entry array, because the alternative to a wrong index here is heap corruption.
+    return h.cast(RHash).entryAt(i) orelse
+        rt.raisef(rt.eRuntimeError, "hash entry {d} is not live", .{i});
+}
+
+fn walkState(rt: *Runtime, v: Value) Error!usize {
+    if (!v.isFixnum() or v.toInt() < 0) {
+        return rt.raiseWith(rt.eRuntimeError, "hash walk state must be a non-negative Integer");
+    }
+    return @intCast(v.toInt());
 }
 
 fn expectHash(rt: *Runtime, v: Value) Error!Value {
@@ -2905,6 +2925,66 @@ test "`Hash#each` packs the pair unless the block wants both halves" {
     // and one as a single-element gather; `|k, *r|` comes back apart through the
     // auto-splat, and a third parameter binds nil.
     try expectInts(&.{ 12, 212, 112, 112, 129 }, out);
+}
+
+test "`Hash#each` allocates a pair only for the block shapes that need one" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // What the block-arity branch in `builtin/hash.rb` is for. Compiling the source
+    // and building the hash both allocate, so neither delta means anything on its
+    // own — only the difference between the two block shapes, which cancels
+    // everything the two runs share.
+    const S = struct {
+        fn allocsFor(p: *Process, m: std.mem.Allocator, comptime block: []const u8) !u64 {
+            const src =
+                \\h = {}
+                \\i = 0
+                \\while i <
+            ;
+            const tail = "\nh[i] = i\ni = i.succ\nend\nh.each " ++ block;
+
+            const before = p.allocationCount();
+            _ = try p.evalString(m, src ++ " 1" ++ tail);
+            const one = p.allocationCount() - before;
+
+            const before_many = p.allocationCount();
+            _ = try p.evalString(m, src ++ " 21" ++ tail);
+            return (p.allocationCount() - before_many) - one;
+        }
+    };
+
+    const both = try S.allocsFor(vm, mem, "{ |k, v| }");
+    const packed_pair = try S.allocsFor(vm, mem, "{ |x| }");
+
+    // Twenty more entries, and forty more cells: one `[key, value]` each, which is
+    // an `RArray` plus the `ArrayBuffer` holding the two halves.
+    try testing.expectEqual(@as(u64, 40), packed_pair - both);
+}
+
+test "the `Hash#each` cursor refuses an index that names no live entry" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Unreachable from `each`, which only ever asks for the index it was just handed.
+    // The guard is here because the alternative to raising is a read past the entry
+    // array — so it gets a test even though no Ruby can reach it.
+    const gone = try vm.expectRaises(mem, vm.eRuntimeError(),
+        \\h = { 1 => 2 }
+        \\RubyVM::TestSupport.hash_entry_key(h, 9)
+    );
+    try testing.expectEqualStrings("hash entry 9 is not live", gone.getMessage().?.slice());
+
+    const negative = try vm.expectRaises(mem, vm.eRuntimeError(),
+        \\h = { 1 => 2 }
+        \\RubyVM::TestSupport.hash_entry_key(h, -1)
+    );
+    try testing.expectEqualStrings(
+        "hash walk state must be a non-negative Integer",
+        negative.getMessage().?.slice(),
+    );
 }
 
 test "Hash#merge!: a present key is overwritten in place, a new one lands at the end" {

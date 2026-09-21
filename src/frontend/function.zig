@@ -192,6 +192,10 @@ pub const Arity = struct {
         return self.required + self.post;
     }
 
+    pub fn takesPairApart(self: Arity) bool {
+        return self.minPositional() > 1;
+    }
+
     /// Most positional arguments the callee accepts, or null for a `*rest` method,
     /// which has no upper bound.
     pub fn maxPositional(self: Arity) ?u16 {

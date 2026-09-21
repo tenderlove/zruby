@@ -1148,7 +1148,7 @@ pub const Compiler = struct {
 
         const blk = try scope.pushCheckBlock(try scope.pushLoadBlock());
         const blk_self = try scope.pushBlockSelf(blk);
-        return try scope.pushInvokeBlock(blk, blk_self, params.items);
+        return try scope.pushInvokeBlock(blk, blk_self, params.items, false);
     }
 
     fn compileClassNode(cc: *Compiler, scope: *Scope, node: *const c.pm_class_node_t) !*Insn {
@@ -2033,6 +2033,8 @@ pub const Compiler = struct {
 
         if (std.mem.eql(u8, name, "coerce_to")) return cc.compilePrimitiveCoerceTo(scope, node);
 
+        if (std.mem.eql(u8, name, "yield_pair")) return cc.compilePrimitiveYieldPair(scope, node);
+
         var params: std.ArrayList(*Insn) = .empty;
         defer params.deinit(cc.allocator);
         if (node.*.arguments) |argnode| {
@@ -2058,6 +2060,20 @@ pub const Compiler = struct {
         try cc.checkPrimitiveArity(name, params.items.len, tbl[index].arity);
 
         return try scope.pushInvokeBuiltin(index, name, params.items);
+    }
+
+    fn compilePrimitiveYieldPair(cc: *Compiler, scope: *Scope, node: *const c.pm_call_node_t) !*Insn {
+        var params: std.ArrayList(*Insn) = .empty;
+        defer params.deinit(cc.allocator);
+        if (node.*.arguments) |argnode| {
+            const args = argnode.*.arguments.nodes[0..argnode.*.arguments.size];
+            for (args) |arg| try params.append(cc.allocator, try cc.compileNode(scope, arg));
+        }
+        try cc.checkPrimitiveArity("yield_pair", params.items.len, 2);
+
+        const blk = try scope.pushCheckBlock(try scope.pushLoadBlock());
+        const blk_self = try scope.pushBlockSelf(blk);
+        return try scope.pushInvokeBlock(blk, blk_self, params.items, true);
     }
 
     /// `Primitive.send(recv, :selector, args...)`

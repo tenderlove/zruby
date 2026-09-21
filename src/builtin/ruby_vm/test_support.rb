@@ -16,6 +16,10 @@ module RubyVM
       Primitive.rb_test_hash_shortcut(key)
     end
 
+    def self.hash_entry_key(hash, index)
+      Primitive.rb_hash_entry_key(hash, index)
+    end
+
     # The `eql` instruction, which no user-visible method reaches: `eql?`, `==` and
     # `equal?` are all redefinable and this is not.
     def self.eql(a, b)

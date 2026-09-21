@@ -143,7 +143,7 @@ pub const LirInsn = union(enum) {
     escape_block: struct { dst: Reg, cur: Reg },
     checkblock: BlockOp,
     ldrblockself: BlockOp,
-    invokeblock: struct { argc: u8 },
+    invokeblock: struct { argc: u8, pair: bool },
 
     /// Receiver in `arg(0)`, arguments in `arg(1)`..`arg(argc-1)`, result in
     /// `ret` — all moved into place by `mov`s the lowering emits, so nothing
@@ -1301,7 +1301,7 @@ const LirAssembler = struct {
         try out.emitParallel(mem, parallel.items);
 
         op.setWrite(ret, insn);
-        try out.appendOp(mem, op, .{ .invokeblock = .{ .argc = @intCast(argc) } });
+        try out.appendOp(mem, op, .{ .invokeblock = .{ .argc = @intCast(argc), .pair = ib.pair } });
 
         try out.emitResultTail(mem, insn, saved);
     }
@@ -2728,7 +2728,7 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
         },
         // Like `call`: the block is in `blk_transfer`, `self` and arguments in
         // `arg(0)..`.
-        .invokeblock => |x| try w.print("argc={d}", .{x.argc}),
+        .invokeblock => |x| try w.print("argc={d}{s}", .{ x.argc, if (x.pair) ", pair" else "" }),
         // No registers to name: the receiver and arguments are in `arg(0)..` by
         // the time this runs, put there by the `mov`s just above it (and the
         // block, when there is one, in `blk_transfer`).
