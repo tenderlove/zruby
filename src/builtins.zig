@@ -35,6 +35,7 @@ const features = [_]Feature{
     .{ .name = "nilclass", .file = "<internal:nilclass>", .source = @embedFile("builtin/nilclass.rb") },
     .{ .name = "array", .file = "<internal:array>", .source = @embedFile("builtin/array.rb") },
     .{ .name = "frozencore", .file = "<internal:frozencore>", .source = @embedFile("builtin/frozencore.rb") },
+    .{ .name = "hash", .file = "<internal:hash>", .source = @embedFile("builtin/hash.rb") },
     .{ .name = "set", .file = "<internal:set>", .source = @embedFile("builtin/set.rb") },
     .{ .name = "enumerable", .file = "<internal:enumerable>", .source = @embedFile("builtin/enumerable.rb") },
     .{ .name = "io", .file = "<internal:io>", .source = @embedFile("builtin/io.rb") },

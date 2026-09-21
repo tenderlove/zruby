@@ -2907,6 +2907,79 @@ test "`Hash#each` packs the pair unless the block wants both halves" {
     try expectInts(&.{ 12, 212, 112, 112, 129 }, out);
 }
 
+test "Hash#merge!: a present key is overwritten in place, a new one lands at the end" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // `merge!` answers with the receiver, and `update` is the same method.
+    const ret = try vm.evalString(mem,
+        \\h = { :a => 1, :b => 2 }
+        \\same = h.merge!({ :b => 3, :c => 4 }).equal?(h)
+        \\h.update({ :a => 9 })
+        \\[h[:a], h[:b], h[:c], same ? 1 : 0]
+    );
+
+    try expectInts(&.{ 9, 3, 4, 1 }, ret);
+
+    // An overwrite keeps the key where it was; only `:c` was appended.
+    const keys = try vm.evalString(mem, "h = { 1 => 0, 2 => 0 }; h.merge!({ 1 => 0, 3 => 0 }); h.keys");
+    try expectInts(&.{ 1, 2, 3 }, keys);
+}
+
+test "Hash#merge!: the block resolves collisions only, across every hash in turn" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Each hash is folded in before the next, so `:a` reaches the block twice and
+    // sees the running total, while `:c` is new and never reaches it at all.
+    const ret = try vm.evalString(mem,
+        \\h = { :a => 1, :b => 2 }
+        \\h.merge!({ :a => 10 }, { :a => 100, :c => 5 }) { |_, old, new| old + new }
+        \\[h[:a], h[:b], h[:c]]
+    );
+
+    try expectInts(&.{ 111, 2, 5 }, ret);
+}
+
+test "Hash#merge!: a frozen receiver raises before the arguments are looked at" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Nothing is copied in here, so only the up-front check can raise.
+    const ex = try vm.expectRaises(mem, vm.eFrozenError(), "{}.freeze.merge!");
+    try testing.expectEqualStrings("can't modify frozen Hash", ex.getMessage().?.slice());
+}
+
+test "Hash#merge!: an argument that is not a hash goes through to_hash" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.fromInt(9), try vm.evalString(mem,
+        \\class Convertible
+        \\  def to_hash; { :z => 9 }; end
+        \\end
+        \\{}.merge!(Convertible.new)[:z]
+    ));
+
+    const bad = try vm.expectRaises(mem, vm.eTypeError(), "{}.merge!(1)");
+    try testing.expectEqualStrings("no implicit conversion of Integer into Hash", bad.getMessage().?.slice());
+
+    const mismatch = try vm.expectRaises(mem, vm.eTypeError(),
+        \\class Liar
+        \\  def to_hash; 42; end
+        \\end
+        \\{}.merge!(Liar.new)
+    );
+    try testing.expectEqualStrings(
+        "can't convert Liar into Hash (Liar#to_hash gives Integer)",
+        mismatch.getMessage().?.slice(),
+    );
+}
+
 test "Set: `each` plus Enumerable is the whole contract" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
