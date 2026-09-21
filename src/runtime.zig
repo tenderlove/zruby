@@ -1592,8 +1592,13 @@ pub const Runtime = struct {
 
     /// `FrozenError`. CRuby appends `: <recv.inspect>`; supplied only where it costs
     /// no dispatch, since calling `inspect` from a raise path re-enters Ruby.
-    pub fn raiseFrozen(self: *Runtime, recv: Value) Error {
+    pub fn raiseFrozen(self: *Runtime, recv_in: Value) Error {
         const e = self.eFrozenError;
+        const recv = if (recv_in.isClass() and recv_in.cast(RClass).attached != Value.absent)
+            recv_in.cast(RClass).attached
+        else
+            recv_in;
+
         if (recv.isClass() or recv.isModule()) {
             var buf: [128]u8 = undefined;
             return self.raisef(e, "can't modify frozen {s}: {s}", .{ self.nameOfClassOf(recv), recv.cast(RClass).class2name(&buf) });
