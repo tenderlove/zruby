@@ -130,6 +130,7 @@ pub const Runtime = struct {
     cArray: Value = Value.absent,
     cBasicObject: Value = Value.absent,
     cClass: Value = Value.absent,
+    cCRef: Value = Value.absent,
     cDir: Value = Value.absent,
     cEncoding: Value = Value.absent,
     cFalseClass: Value = Value.absent,
@@ -305,6 +306,9 @@ pub const Runtime = struct {
         self.eIndexError = try self.defineClass("IndexError", self.eStandardError);
         self.eRegexpError = try self.defineClass("RegexpError", self.eStandardError);
 
+        self.mRubyVM = try self.defineModule("RubyVM");
+        self.cCRef = try self.defineClassUnder(self.mRubyVM, "CRef", self.cObject);
+
         // The outermost lexical scope, now that there is an `Object` for it to name.
         self.top_cref = try RCRef.init(self, self.cObject, Value.qnil, .public);
 
@@ -331,6 +335,7 @@ pub const Runtime = struct {
         try RClass.initialize(self);
         try RISeq.initialize(self);
         try RMethod.initialize(self);
+        try RCRef.initialize(self);
         try RBlock.initialize(self);
         try REncoding.initialize(self);
         try RRegexp.initialize(self);
@@ -598,7 +603,7 @@ pub const Runtime = struct {
 
     /// Is `owner` already somewhere in `klass`'s ancestry? Compared through
     /// `resolveIClass`, so a module reached through an iclass counts as present.
-    fn chainHas(klass: Value, owner: Value) bool {
+    pub fn chainHas(klass: Value, owner: Value) bool {
         return chainNodeFor(klass, owner) != null;
     }
 

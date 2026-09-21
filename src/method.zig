@@ -5,10 +5,12 @@ const ObjectHeader = object.ObjectHeader;
 const Heap = @import("heap.zig").Heap;
 const SymbolId = @import("symbol.zig").SymbolId;
 const RISeq = @import("iseq.zig").RISeq;
+const RClass = @import("class.zig").RClass;
 const Arity = @import("frontend/function.zig").Arity;
 
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
+const Error = runtime.Error;
 
 /// A method *body*: either a native (Zig) function or a compiled `RISeq`, plus its
 /// arity. The function pointer is kept as a `usize` so this file need not name the
@@ -324,7 +326,7 @@ pub const RCRef = struct {
         const words = try rt.heap.allocCell(@sizeOf(RCRef));
         const cref: *RCRef = @ptrCast(words.ptr);
         cref.* = .{
-            .header = .{ .bits = .{ .layout = .cref } },
+            .header = .{ .bits = .{ .layout = .cref }, .class = rt.cCRef },
             .class_or_self = cos.get(),
             .next = nxt.get(),
             .visibility = visibility,
@@ -342,7 +344,33 @@ pub const RCRef = struct {
         std.debug.assert(k.isClass() or k.isModule());
         return k;
     }
+
+    fn crefVisibility(rt: *Runtime, self: Value) Error!Value {
+        return Value.fromSymbolId(try rt.intern(@tagName(self.cast(RCRef).visibility)));
+    }
+
+    /// The *lexically* enclosing scope — `class A; class B` walks B to A — not the
+    /// caller's. Nothing on a cref reaches the call stack; `rb_caller_cref` is how
+    /// you cross frames.
+    fn crefOuter(_: *Runtime, self: Value) Error!Value {
+        return self.cast(RCRef).next;
+    }
+
+    fn crefKlass(_: *Runtime, self: Value) Error!Value {
+        return self.cast(RCRef).class_or_self;
+    }
+
+    pub fn initialize(rt: *Runtime) !void {
+        try rt.undefAllocFunc(rt.cCRef);
+        try rt.defineMethod(rt.cCRef, "visibility", crefVisibility);
+        try rt.defineMethod(rt.cCRef, "outer", crefOuter);
+        try rt.defineMethod(rt.cCRef, "klass", crefKlass);
+    }
 };
+
+pub fn primitiveCallerCref(rt: *Runtime) Error!Value {
+    return rt.vm.callerScopeCref() orelse rt.top_cref;
+}
 
 pub const RBlock = struct {
     header: ObjectHeader,
@@ -407,32 +435,34 @@ pub const RBlock = struct {
     }
 };
 
-pub fn primitiveDefineMethod(rt: *Runtime, targetv: Value, name: Value, blkv: Value, vis: Value) !Value {
+/// `bodyv` is the block, or the `Proc`/`Method` passed as `define_method`'s second
+/// argument. `crefv` is the scope whose visibility applies, or nil for public —
+/// which is what `define_singleton_method` defines whatever scope it was called in.
+pub fn primitiveDefineMethod(rt: *Runtime, targetv: Value, name: Value, bodyv: Value, crefv: Value) !Value {
 
     // nameArgToId could allocate, so we need to hold references
     const scope = rt.newScope();
     defer scope.release();
 
-    const blk = scope.hold(RBlock, blkv);
+    const body = scope.holdRef(bodyv);
     const target = scope.holdRef(targetv);
 
     if (target.get().isFrozen()) return rt.raiseFrozen(target.get());
 
     const id = try rt.nameArgToId(name);
-    const visibility = if (vis == Value.qnil)
-        blk.ptr().cref.cast(RCRef).visibility
-    else
-        try visibilityArg(rt, vis);
+    const visibility = if (crefv.isCref()) crefv.cast(RCRef).visibility else .public;
 
-    return defineFromBlock(rt, target.get(), id, blk.ptr(), visibility);
-}
-
-fn visibilityArg(rt: *Runtime, vis: Value) !RMethod.Visibility {
-    const name = rt.symbols.nameOf(try rt.nameArgToId(vis));
-    if (std.mem.eql(u8, name, "public")) return .public;
-    if (std.mem.eql(u8, name, "private")) return .private;
-    if (std.mem.eql(u8, name, "protected")) return .protected;
-    return rt.raisef(rt.eArgumentError, "invalid visibility: {s}", .{name});
+    if (body.get().isLayout(.block)) {
+        return defineFromBlock(rt, target.get(), id, body.get().cast(RBlock), visibility);
+    }
+    if (body.get().isLayout(.bound_method)) {
+        return defineFromMethod(rt, target.get(), id, body.get(), visibility);
+    }
+    return rt.raisef(
+        rt.eTypeError,
+        "wrong argument type {s} (expected Proc/Method/UnboundMethod)",
+        .{rt.nameOfClassOf(body.get())},
+    );
 }
 
 fn defineFromBlock(rt: *Runtime, target: Value, id: SymbolId, blk: *RBlock, visibility: RMethod.Visibility) !Value {
@@ -442,6 +472,21 @@ fn defineFromBlock(rt: *Runtime, target: Value, id: SymbolId, blk: *RBlock, visi
         .ep = blk.ep,
     } }, visibility);
 
+    return id.toValue();
+}
+
+fn defineFromMethod(rt: *Runtime, target: Value, id: SymbolId, mobj: Value, visibility: RMethod.Visibility) !Value {
+    const owner = mobj.cast(RMethodObj).owner;
+    if (!Runtime.chainHas(target, owner)) {
+        var buf: [128]u8 = undefined;
+        return rt.raisef(
+            rt.eTypeError,
+            "bind argument must be a subclass of {s}",
+            .{owner.cast(RClass).class2name(&buf)},
+        );
+    }
+
+    try rt.defineEntry(target, id, .{ .existing = mobj.cast(RMethodObj).entry.cast(RMethod).def }, visibility);
     return id.toValue();
 }
 

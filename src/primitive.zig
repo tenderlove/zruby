@@ -77,6 +77,7 @@ pub const table = [_]Builtin{
     Builtin.of("rb_thread_join", @import("thread.zig").RThread.joinPrimitive),
     Builtin.of("rb_thread_pass", @import("thread.zig").RThread.passPrimitive),
     Builtin.of("rb_define_method", method.primitiveDefineMethod),
+    Builtin.of("rb_caller_cref", method.primitiveCallerCref),
 } ++ test_table;
 
 pub const test_builtins = builtin.is_test or builtin.mode == .debug;

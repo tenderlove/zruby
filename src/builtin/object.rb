@@ -26,10 +26,13 @@ module Kernel
   end
 
   def define_singleton_method name, method = nil, &blk
-    if block_given?
-      Primitive.rb_define_method singleton_class, name, blk, :public
-    else
-      raise NotImplementedError
+    body = method
+    if body.nil?
+      body = blk
     end
+    if body.nil?
+      raise ArgumentError, "tried to create Proc object without a block"
+    end
+    Primitive.rb_define_method singleton_class, name, body, nil
   end
 end

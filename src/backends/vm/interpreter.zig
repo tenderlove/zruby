@@ -2334,6 +2334,14 @@ pub const VM = struct {
         const caller_fp = self.rubyFrameAt(self.ec.fp.?).?;
         return method_mod.codeCref(self.ec.stack[caller_fp + frame_method]);
     }
+
+    pub fn callerScopeCref(self: *VM) ?Value {
+        const method_fp = self.rubyFrameAt(self.ec.fp orelse return null) orelse return null;
+        const prev = self.ec.stack[method_fp + frame_prev_fp];
+        if (prev.isNil()) return null;
+        const caller_fp = self.rubyFrameAt(@intCast(prev.toInt())) orelse return null;
+        return method_mod.codeCref(self.ec.stack[caller_fp + frame_method]);
+    }
 };
 
 /// ```
