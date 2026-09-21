@@ -484,10 +484,6 @@ pub const Runtime = struct {
         };
     }
 
-    pub fn canHaveSingleton(obj: Value) bool {
-        return obj.isHeapObject() or obj == .qnil or obj == .qtrue or obj == .qfalse;
-    }
-
     /// Get or lazily create `obj`'s singleton class (metaclass). CRuby model: a
     /// class's metaclass has as its super the metaclass of the class's super,
     /// created on the way up and bottoming out at `Class` (so `Foo.new` still

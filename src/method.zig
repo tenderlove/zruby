@@ -407,7 +407,7 @@ pub const RBlock = struct {
     }
 };
 
-pub fn primitiveDefineMethod(rt: *Runtime, targetv: Value, name: Value, blkv: Value) !Value {
+pub fn primitiveDefineMethod(rt: *Runtime, targetv: Value, name: Value, blkv: Value, vis: Value) !Value {
 
     // nameArgToId could allocate, so we need to hold references
     const scope = rt.newScope();
@@ -416,13 +416,31 @@ pub fn primitiveDefineMethod(rt: *Runtime, targetv: Value, name: Value, blkv: Va
     const blk = scope.hold(RBlock, blkv);
     const target = scope.holdRef(targetv);
 
-    const id = try rt.nameArgToId(name);
-    const cref = blk.ptr().cref;
-    const iseq = blk.ptr().iseq;
-    const ep = blk.ptr().ep;
-    const visibility = cref.cast(RCRef).visibility;
+    if (target.get().isFrozen()) return rt.raiseFrozen(target.get());
 
-    try rt.defineEntry(target.get(), id, .{ .block = .{ .iseq = iseq, .cref = cref, .ep = ep } }, visibility);
+    const id = try rt.nameArgToId(name);
+    const visibility = if (vis == Value.qnil)
+        blk.ptr().cref.cast(RCRef).visibility
+    else
+        try visibilityArg(rt, vis);
+
+    return defineFromBlock(rt, target.get(), id, blk.ptr(), visibility);
+}
+
+fn visibilityArg(rt: *Runtime, vis: Value) !RMethod.Visibility {
+    const name = rt.symbols.nameOf(try rt.nameArgToId(vis));
+    if (std.mem.eql(u8, name, "public")) return .public;
+    if (std.mem.eql(u8, name, "private")) return .private;
+    if (std.mem.eql(u8, name, "protected")) return .protected;
+    return rt.raisef(rt.eArgumentError, "invalid visibility: {s}", .{name});
+}
+
+fn defineFromBlock(rt: *Runtime, target: Value, id: SymbolId, blk: *RBlock, visibility: RMethod.Visibility) !Value {
+    try rt.defineEntry(target, id, .{ .block = .{
+        .iseq = blk.iseq,
+        .cref = blk.cref,
+        .ep = blk.ep,
+    } }, visibility);
 
     return id.toValue();
 }

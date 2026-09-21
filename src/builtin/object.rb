@@ -24,4 +24,12 @@ module Kernel
   def instance_variable_get name
     Primitive.rb_getiv self, name
   end
+
+  def define_singleton_method name, method = nil, &blk
+    if block_given?
+      Primitive.rb_define_method singleton_class, name, blk, :public
+    else
+      raise NotImplementedError
+    end
+  end
 end
