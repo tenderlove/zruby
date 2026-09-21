@@ -484,6 +484,10 @@ pub const Runtime = struct {
         };
     }
 
+    pub fn canHaveSingleton(obj: Value) bool {
+        return obj.isHeapObject() or obj == .qnil or obj == .qtrue or obj == .qfalse;
+    }
+
     /// Get or lazily create `obj`'s singleton class (metaclass). CRuby model: a
     /// class's metaclass has as its super the metaclass of the class's super,
     /// created on the way up and bottoming out at `Class` (so `Foo.new` still
@@ -491,13 +495,25 @@ pub const Runtime = struct {
     /// singleton has the object's own class as its super. Modules interrupting a
     /// class's super chain are not handled yet — the chain stops at `Class`.
     pub fn singletonClassOf(self: *Runtime, obj_in: Value) !Value {
+        if (!obj_in.isHeapObject()) {
+            return switch (obj_in) {
+                .qnil => self.cNilClass,
+                .qtrue => self.cTrueClass,
+                .qfalse => self.cFalseClass,
+                else => self.raiseWith(self.eTypeError, "can't define singleton"),
+            };
+        }
+
         const scope = self.newScope();
         defer scope.release();
         const obj = scope.holdRef(obj_in);
 
         // Already has one? Its class is a singleton whose `attached` is itself.
         const cur = self.classOf(obj.get());
-        if (cur.isHeapObject() and cur.cast(RClass).attached == obj.get()) return cur;
+        if (cur.isHeapObject() and cur.cast(RClass).attached == obj.get()) {
+            if (obj.get().isFrozen()) cur.freeze();
+            return cur;
+        }
 
         var super_meta: Value = self.cClass;
         if (obj.get().isClass() or obj.get().isModule()) {
@@ -512,6 +528,7 @@ pub const Runtime = struct {
         const meta = try RClass.initSingleton(self, sm.get(), self.cClass, obj.get());
         // The allocation above may have moved `obj`; re-read before writing it.
         obj.get().cast(ObjectHeader).setClass(self.heap, meta);
+        if (obj.get().isFrozen()) meta.freeze();
         return meta;
     }
 

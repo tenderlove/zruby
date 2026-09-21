@@ -362,6 +362,10 @@ pub const RObject = struct {
         return rt.realClassOf(recv);
     }
 
+    fn objSingletonClass(rt: *Runtime, recv: Value) Error!Value {
+        return rt.singletonClassOf(recv);
+    }
+
     /// `Object#is_a?`, and `#kind_of?`
     fn objIsA(rt: *Runtime, recv: Value, other: Value) Error!Value {
         return kindOf(rt, recv, other);
@@ -412,6 +416,7 @@ pub const RObject = struct {
 
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineMethod(rt.mKernel, "class", objClass);
+        try rt.defineMethod(rt.mKernel, "singleton_class", objSingletonClass);
         try rt.defineMethod(rt.mKernel, "hash", objHash);
         try rt.defineMethod(rt.mKernel, "eql?", objEqual);
         try rt.defineMethod(rt.mKernel, "is_a?", objIsA);
