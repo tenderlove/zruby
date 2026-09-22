@@ -26,6 +26,7 @@ const RHash = hash.RHash;
 const RSet = hash.RSet;
 const RNumeric = @import("numeric.zig").RNumeric;
 const Sprintf = @import("sprintf.zig");
+const Pack = @import("pack.zig");
 const IO = @import("io.zig");
 const RIO = IO.RIO;
 const thread = @import("thread.zig");
@@ -328,6 +329,7 @@ pub const Runtime = struct {
         try RNumeric.initialize(self);
         try RString.initialize(self);
         try Sprintf.initialize(self);
+        try Pack.initialize(self);
         try RArray.initialize(self);
         try RRange.initialize(self);
         try RHash.initialize(self);

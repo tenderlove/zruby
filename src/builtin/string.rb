@@ -20,6 +20,7 @@ class String
   #   def +@: () -> String
   #   def chars: () -> Array
   #   def bytes: () -> Array
+  #   def unpack: (String) -> Array
 
   #: () -> String
   def to_s
