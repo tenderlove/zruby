@@ -72,9 +72,9 @@ pub const Heap = struct {
         return self.gc.isPinned(obj);
     }
 
-    /// Ask for a collection — the hook behind `GC.start`. What that means depends on
-    /// the backend: MMTk collects then and there, the Zig collector records the
-    /// request. See `Gc.requestGc`.
+    /// Ask for a collection: MMTk collects then and there, the Zig collector records
+    /// the request for its next allocation. `Runtime.collectNow` is the one that
+    /// collects on either backend, which is what `GC.start` wants.
     pub fn requestGc(self: *Heap) void {
         self.gc.requestGc();
     }
@@ -83,6 +83,13 @@ pub const Heap = struct {
         return self.gc.totalTimeNs();
     }
 };
+
+/// CRuby takes `full_mark:` and `immediate_sweep:` keywords; neither collector here
+/// has a partial mode to ask for, so this takes none.
+pub fn primGcStart(rt: *Runtime) Error!Value {
+    rt.collectNow();
+    return Value.qnil;
+}
 
 pub fn primGcTotalTime(rt: *Runtime) Error!Value {
     return RNumeric.boxInt(rt.heap.totalGcTimeNs());
@@ -128,4 +135,58 @@ test "GC.total_time advances across a collection" {
         \\ end
         \\ GC.total_time > before
     ));
+}
+
+test "GC.start collects, and answers nil" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.qnil, try vm.evalString(mem, "GC.start"));
+
+    // It collected rather than armed a request for later: the clock moved, on
+    // either backend.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\ before = GC.total_time
+        \\ GC.start
+        \\ GC.total_time > before
+    ));
+
+    // And what is still referenced is still there afterwards.
+    try testing.expectEqual(Value.fromInt(300), try vm.evalString(mem,
+        \\ a = []
+        \\ i = 0
+        \\ while i < 300
+        \\   a << [i]
+        \\   i = i + 1
+        \\ end
+        \\ GC.start
+        \\ a.length
+    ));
+}
+
+test "GC.start reclaims what nothing references" {
+    // MMTk owns its own accounting and exposes no cell count.
+    if (build_options.gc_backend != .zig) return error.SkipZigTest;
+
+    const mem = testing.allocator;
+    const gc = try Gc.init(mem);
+    const vm = try Process.initWithGc(mem, gc);
+    defer vm.deinit(mem);
+
+    // Built in one eval and dropped with the frame, so by the next one nothing
+    // refers to it.
+    _ = try vm.evalString(mem,
+        \\ a = []
+        \\ i = 0
+        \\ while i < 500
+        \\   a << [i, i]
+        \\   i = i + 1
+        \\ end
+        \\ nil
+    );
+
+    const before = gc.cellCount();
+    _ = try vm.evalString(mem, "GC.start");
+    try testing.expect(gc.cellCount() < before);
 }

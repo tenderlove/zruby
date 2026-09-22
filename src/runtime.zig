@@ -1732,17 +1732,21 @@ pub const Runtime = struct {
         return self.heap.gc;
     }
 
-    pub fn gcForFd(self: *Runtime) void {
+    pub fn collectNow(self: *Runtime) void {
         if (build_options.gc_backend == .zig) {
             if (self.gc().root_walk != null) {
                 const stats = self.gc().collectRegistered(self.heap);
                 self.gc().afterCollect(stats.live);
             }
         } else {
-            // MMTk finalization resurrects, so a single cycle may not have run the
-            // `close` yet; the bounded retry in `File.open` calls this again.
             self.gc().requestGc();
         }
+    }
+
+    pub fn gcForFd(self: *Runtime) void {
+        // MMTk finalization resurrects, so a single cycle may not have run the
+        // `close` yet; the bounded retry in `File.open` calls this again.
+        self.collectNow();
     }
 
     /// Withdraw the root registration and release the tables. Separate from `deinit` so

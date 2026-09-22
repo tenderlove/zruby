@@ -83,6 +83,7 @@ pub const table = [_]Builtin{
     Builtin.of("rb_thread_pass", @import("thread.zig").RThread.passPrimitive),
     Builtin.of("rb_define_method", method.primitiveDefineMethod),
     Builtin.of("rb_caller_cref", method.primitiveCallerCref),
+    Builtin.of("rb_gc_start", @import("heap.zig").primGcStart),
     Builtin.of("rb_gc_total_time", @import("heap.zig").primGcTotalTime),
     Builtin.of("rb_random_urandom", @import("random.zig").builtinRandomUrandom),
 } ++ test_table;
