@@ -232,6 +232,7 @@ pub const Function = struct {
     insn_count: u64,
     env_size: u16,
     arity: Arity = .{},
+    trusted: bool = false,
     /// This method's declared keyword-parameter names, sorted by name. Borrowed from
     /// the scope arena this function owns, so they outlive compilation into an ISeq,
     /// where `encode` interns them into the `RISeq`'s keyword-name pool.
@@ -568,6 +569,7 @@ pub const Function = struct {
             .children = children,
             .env_size = env_size,
             .arity = arity,
+            .trusted = trusted,
             .memory_table = memory_table,
         };
 

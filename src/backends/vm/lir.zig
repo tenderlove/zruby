@@ -2848,7 +2848,7 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try writeReg(x.dst, w);
             try w.print(", fp-{d}", .{x.back});
         },
-        .dropargs => |x| try w.print("{d}", .{x.count}),
+        .dropargs => |x| try w.print("{d}{s}", .{ x.count, if (x.dynamic) " dynamic" else "" }),
         .ldrlayout => |x| try writeReg(x.dst, w),
         .paramgiven => |x| {
             try writeReg(x.dst, w);

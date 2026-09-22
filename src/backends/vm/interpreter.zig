@@ -95,6 +95,7 @@ const CatchEntry = @import("../../iseq.zig").CatchEntry;
 const CallInfo = @import("../../iseq.zig").CallInfo;
 const RCallInfo = @import("../../iseq.zig").RCallInfo;
 const Origins = @import("../../iseq.zig").Origins;
+const Meta = @import("../../iseq.zig").Meta;
 const line_program = @import("../../line_program.zig");
 const node_program = @import("../../node_program.zig");
 const source = @import("../../source.zig");
@@ -2625,7 +2626,7 @@ pub const InvokeBuiltin = packed struct(u64) { op: Op, argc: u8, index: u16, _pa
 pub const PushArg = packed struct(u64) { op: Op, src: u8, _pad: u48 = 0 };
 pub const PushCount = packed struct(u64) { op: Op, _pad0: u8 = 0, count: u16, _pad: u32 = 0 };
 pub const LoadIncoming = packed struct(u64) { op: Op, dst: u8, back: u16, _pad: u32 = 0 };
-pub const DropArgs = packed struct(u64) { op: Op, _pad0: u8 = 0, count: u16, _pad: u32 = 0 };
+pub const DropArgs = packed struct(u64) { op: Op, dynamic: bool, _pad0: u7 = 0, count: u16, _pad: u32 = 0 };
 pub const Alias = packed struct(u64) { op: Op, cref: u8, new_name: u8, old_name: u8, _pad: u32 = 0 };
 
 pub const Encoded = union(Op) {
@@ -3229,7 +3230,7 @@ const Pools = struct {
                 .dst = try p.reg(x.dst),
                 .back = x.back,
             }),
-            .dropargs => |x| @bitCast(DropArgs{ .op = .dropargs, .count = x.count }),
+            .dropargs => |x| @bitCast(DropArgs{ .op = .dropargs, .count = x.count, .dynamic = x.dynamic }),
         };
     }
 };
@@ -3268,13 +3269,49 @@ pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, reg
     }
 
     const compiled = try lir.compileWithRegs(mem, func, regs);
-    const insns = compiled.insns;
     defer compiled.deinit(mem);
 
-    var origins: OriginBuilder = .{ .mem = mem, .syms = &rt.symbols, .table = func.origins };
+    return assemble(mem, rt, .{
+        .name = func.getName(),
+        .insns = compiled.insns,
+        .catches = compiled.catches,
+        .origin_ids = compiled.origins,
+        .origin_table = func.origins,
+        .kw_names = func.kw_names,
+        .children = children_ref,
+        .meta = .{ .arity = func.arity, .env_size = func.env_size, .trusted = func.trusted },
+    });
+}
+
+/// Everything an `RISeq` needs that is not the instructions themselves.
+pub const Assembly = struct {
+    name: []const u8,
+    insns: []const lir.LirInsn,
+    catches: []const CatchEntry = &.{},
+    origin_ids: []const source.OriginId = &.{},
+    origin_table: ?*source.OriginTable = null,
+    kw_names: []const []const u8 = &.{},
+    children: ?handle.Ref = null,
+    meta: Meta = .{},
+};
+
+/// Encode a lowered sequence into an `RISeq`: one word per instruction, plus the
+/// pools their operands index into and the literals those pools name.
+///
+/// Split from `encodeWithRegs` so the ISeq format can be exercised without a
+/// `Function` to produce it — a handwritten table of instructions goes in and comes
+/// back out through `toLir`, which is what holds the decoder to reading every field
+/// the encoder wrote.
+pub fn assemble(mem: std.mem.Allocator, rt: *Runtime, spec: Assembly) !Value {
+    const scope = rt.newScope();
+    defer scope.release();
+
+    const insns = spec.insns;
+
+    var origins: OriginBuilder = .{ .mem = mem, .syms = &rt.symbols, .table = spec.origin_table };
     defer origins.deinit();
 
-    for (compiled.origins, 0..) |origin, pc| {
+    for (spec.origin_ids, 0..) |origin, pc| {
         try origins.record(@intCast(pc), origin);
     }
 
@@ -3326,26 +3363,26 @@ pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, reg
 
     // The callee side of keywords: this method's own declared keyword names, sorted, as
     // a pool of symbol `Value`s the boundary reads to match a caller's keywords.
-    const kw_names_ref = scope.holdRef(if (func.kw_names.len == 0)
+    const kw_names_ref = scope.holdRef(if (spec.kw_names.len == 0)
         Value.absent
     else
-        try ArrayBuffer.init(rt, func.kw_names.len));
-    for (func.kw_names) |n| {
+        try ArrayBuffer.init(rt, spec.kw_names.len));
+    for (spec.kw_names) |n| {
         kw_names_ref.get().cast(ArrayBuffer).push(rt.heap, Value.fromSymbolId(try rt.intern(n)));
     }
 
     const iseq = try RISeq.init(
         rt,
-        try rt.intern(func.getName()),
+        try rt.intern(spec.name),
         words.items,
         consts_ref.get(),
-        children_ref.get(),
+        if (spec.children) |c| c.get() else Value.absent,
         pools.symbols.items,
-        compiled.catches,
+        spec.catches,
         call_infos_ref.get(),
         kw_names_ref.get(),
         origins.regions(),
-        func.arity,
+        spec.meta,
         rt.cISeq,
     );
     return iseq;
@@ -3419,7 +3456,16 @@ const OriginBuilder = struct {
 /// second copy of the formatter. `defmethod`'s child index rides straight through:
 /// the LIR now carries the same index the ISeq stores, so nothing here has to resolve
 /// it back to a `*Function` — the disassembler never touches the frontend tree.
-fn toLir(rt: *Runtime, iseq: *RISeq, word: u64) !lir.LirInsn {
+///
+/// **Everything the word and its pools carry has to come back out here.** A field this
+/// drops is invisible to a dump diff — the printer never prints what the decoder never
+/// produced — and silently wrong to anything that reads an instruction back for a
+/// reason other than printing it. `"every instruction survives a trip through the
+/// ISeq"` is the test that holds this to it.
+///
+/// `mem` is only for the few fields that decode to a slice (a call's keyword names);
+/// it should be an arena, since nothing here tracks what it hands out.
+fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir.LirInsn {
     return switch (try decode(word)) {
         .alen => |x| .{ .alen = .{ .dst = x.dst, .src = x.src } },
         .mov => |x| .{ .mov = .{ .dst = x.dst, .src = x.src } },
@@ -3508,7 +3554,13 @@ fn toLir(rt: *Runtime, iseq: *RISeq, word: u64) !lir.LirInsn {
         .ldrblockself => |x| .{ .ldrblockself = .{ .dst = x.dst, .src = x.src } },
         .invokeblock => |x| .{ .invokeblock = .{ .argc = x.argc, .pair = x.pair == 1 } },
         .call => |x| blk: {
-            const info = try callInfoAt(iseq, x.ci);
+            const site = try callInfoValueAt(iseq, x.ci);
+            const info = CallInfo.fromValue(site);
+            // Interning is what makes the names themselves borrowable: `id2name`
+            // hands back the symbol table's copy, so only the outer slice is ours.
+            const kw_ids = CallInfo.kwNamesOf(site);
+            const kw_names = try mem.alloc([]const u8, kw_ids.len);
+            for (kw_ids, kw_names) |id, *slot| slot.* = rt.id2name(id);
             break :blk .{ .call = .{
                 .name = rt.id2name(info.name),
                 .argc = @intCast(info.argc),
@@ -3517,6 +3569,8 @@ fn toLir(rt: *Runtime, iseq: *RISeq, word: u64) !lir.LirInsn {
                 .super = info.flags.is_super,
                 .has_splat = info.flags.has_splat,
                 .has_forward = info.flags.has_forward,
+                .has_kwsplat = info.flags.has_kwsplat,
+                .kw_names = kw_names,
             } };
         },
         .push2 => |x| .{ .push2 = .{ .a = x.a, .b = x.b } },
@@ -3553,7 +3607,7 @@ fn toLir(rt: *Runtime, iseq: *RISeq, word: u64) !lir.LirInsn {
         .pusharg => |x| .{ .pusharg = .{ .src = x.src } },
         .pushcount => |x| .{ .pushcount = .{ .count = x.count } },
         .ldrarg => |x| .{ .ldrarg = .{ .dst = x.dst, .back = x.back } },
-        .dropargs => |x| .{ .dropargs = .{ .count = x.count } },
+        .dropargs => |x| .{ .dropargs = .{ .count = x.count, .dynamic = x.dynamic } },
         .ldrlayout => |x| .{ .ldrlayout = .{ .dst = x.dst } },
         .paramgiven => |x| .{ .paramgiven = .{ .dst = x.dst, .src = x.src } },
         .gather_rest => |x| .{ .gather_rest = .{ .dst = x.dst, .first = x.first, .layout = x.layout } },
@@ -3588,9 +3642,13 @@ fn symbolAt(rt: *Runtime, iseq: *RISeq, i: u16) ![]const u8 {
 }
 
 fn callInfoAt(iseq: *RISeq, i: u16) !CallInfo {
+    return CallInfo.fromValue(try callInfoValueAt(iseq, i));
+}
+
+fn callInfoValueAt(iseq: *RISeq, i: u16) !Value {
     const pool = iseq.callInfoSlice();
     if (i >= pool.len) return error.CallInfoIndexOutOfRange;
-    return CallInfo.fromValue(pool[i]);
+    return pool[i];
 }
 
 /// Disassemble `func`'s encoded form, **byte-identical to `lir.dump`**.
@@ -3632,10 +3690,14 @@ fn dumpISeq(
 ) !void {
     const allocs = rt.heap.allocation_count;
     const iseq = iseq_val.cast(RISeq);
-    const insns = try mem.alloc(lir.LirInsn, iseq.insn_len);
-    defer mem.free(insns);
 
-    for (iseq.insns(), insns) |word, *slot| slot.* = try toLir(rt, iseq, word);
+    // `toLir` allocates for the decoded fields that are slices and tracks none of it,
+    // so it gets an arena that lasts exactly as long as the instructions it decoded.
+    var decoded = std.heap.ArenaAllocator.init(mem);
+    defer decoded.deinit();
+
+    const insns = try decoded.allocator().alloc(lir.LirInsn, iseq.insn_len);
+    for (iseq.insns(), insns) |word, *slot| slot.* = try toLir(decoded.allocator(), rt, iseq, word);
 
     const positions: ?[]const ?lir.Position = if (origins) try readPositions(mem, rt, iseq) else null;
     defer if (positions) |p| mem.free(p);
@@ -3830,6 +3892,254 @@ test "every opcode round-trips its own fields" {
             @as(u64, @backingInt(@as(Op, c.want))),
             word & 0xff,
         );
+    }
+}
+
+/// Structural equality over a `LirInsn`, field by field, so a field added to an
+/// instruction is compared without this having to be told about it.
+///
+/// Mirrors `parcopy.order`: recurse through structs and slices, and let a type that
+/// defines its own `eql` answer for itself (`Immediate`, `TypeSet`).
+fn sameInsn(comptime T: type, a: T, b: T) bool {
+    switch (@typeInfo(T)) {
+        .@"struct", .@"union", .@"enum" => if (@hasDecl(T, "eql")) return a.eql(b),
+        else => {},
+    }
+    return switch (@typeInfo(T)) {
+        .pointer => |p| blk: {
+            comptime std.debug.assert(p.size == .slice);
+            if (a.len != b.len) break :blk false;
+            for (a, b) |x, y| {
+                if (!sameInsn(p.child, x, y)) break :blk false;
+            }
+            break :blk true;
+        },
+        .@"struct" => |info| blk: {
+            inline for (info.field_names, info.field_types) |name, Field| {
+                if (!sameInsn(Field, @field(a, name), @field(b, name))) break :blk false;
+            }
+            break :blk true;
+        },
+        .@"union" => blk: {
+            if (std.meta.activeTag(a) != std.meta.activeTag(b)) break :blk false;
+            switch (a) {
+                inline else => |payload, tag| break :blk sameInsn(
+                    @TypeOf(payload),
+                    payload,
+                    @field(b, @tagName(tag)),
+                ),
+            }
+        },
+        else => a == b,
+    };
+}
+
+test "an ISeq carries what its Function knows and its words do not" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // A literal block, which is what gives the frame an env area at all — two locals
+    // stored into it around the call, so `env_size` is 2 rather than 0.
+    const cfg = try function_mod.compileScope(mem, "test",
+        \\ def twice
+        \\   yield
+        \\   yield
+        \\ end
+        \\ sum = 0
+        \\ acc = 5
+        \\ twice { sum = sum + 1 }
+        \\ sum + acc
+    );
+    defer cfg.deinit();
+    try testing.expect(cfg.env_size > 0);
+
+    const scope = vm.runtime().newScope();
+    defer scope.release();
+    const iseq = scope.holdRef(try encode(mem, vm.runtime(), cfg)).get().cast(RISeq);
+
+    // Neither of these leaves a trace in the words. `env_size` is where the spill
+    // area starts, and a local nothing ever loads emits no `ldrlocal` to infer it
+    // from; `trusted` only changes how well the code optimizes. A reader that
+    // rebuilds a `Function` from a sequence needs both, and would get a plausible
+    // wrong answer for either rather than an error.
+    try testing.expectEqual(cfg.env_size, iseq.env_size);
+    try testing.expectEqual(cfg.trusted, iseq.trusted);
+    try testing.expectEqual(cfg.arity, iseq.arity);
+}
+
+test "a builtin's ISeq says it was trusted" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const cfg = try function_mod.compileBuiltinScope(mem, "<test>", "def fun; 1; end");
+    defer cfg.deinit();
+    try testing.expect(cfg.trusted);
+
+    const scope = vm.runtime().newScope();
+    defer scope.release();
+    const iseq = scope.holdRef(try encode(mem, vm.runtime(), cfg)).get().cast(RISeq);
+    try testing.expect(iseq.trusted);
+
+    // The method the file defines, not the file's own toplevel: `trusted` has to
+    // reach the children too, since those are the ones a lift would inline.
+    try testing.expect(iseq.childSlice().len > 0);
+    try testing.expect(iseq.childSlice()[0].cast(RISeq).trusted);
+}
+
+test "every instruction survives a trip through the ISeq" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+    const rt = vm.runtime();
+
+    // Each case is an instruction with *every* field set to something distinguishable
+    // — no zeros, no defaults — so a field the encoder or `toLir` forgets comes back
+    // wrong rather than coincidentally right.
+    //
+    // This is not the same claim as `"every opcode round-trips its own fields"`.
+    // That one pins the encoding *layout*, against literal `Encoded` structs, and is
+    // deliberately not a round trip. This one pins the encoding's *losslessness*: an
+    // instruction goes all the way into an `RISeq` and comes back out through the
+    // pools, which is the property anything that reads a sequence for a reason other
+    // than printing it depends on. A field that neither side carries — `dropargs`'s
+    // `dynamic` was one — is invisible to a dump diff and fails here.
+    const types: object.TypeSet = .initMany(&.{ .fixnum, .string });
+
+    const cases = [_]lir.LirInsn{
+        .{ .alen = .{ .dst = 1, .src = 2 } },
+        .{ .mov = .{ .dst = 1, .src = 2 } },
+        .{ .ldrslot = .{ .dst = 1, .slot = 7 } },
+        .{ .strslot = .{ .slot = 7, .src = 2 } },
+        .{ .ldrcref = .{ .dst = 3 } },
+        .{ .ldrfrozencore = .{ .dst = 3 } },
+        .{ .ldrrootcbase = .{ .dst = 3 } },
+        .{ .ldrblock = .{ .dst = 3 } },
+        .{ .ldrimm = .{ .dst = 4, .val = .{ .imm = Value.fromInt(42) } } },
+        .{ .ldrimm = .{ .dst = 4, .val = .{ .str = .{ .bytes = "hello", .enc = encoding.Index.utf_8 } } } },
+        .{ .ldrimm = .{ .dst = 4, .val = .{ .encoding = encoding.Index.us_ascii } } },
+        .{ .ldrimm = .{ .dst = 4, .val = .{ .regexp = .{
+            .bytes = "a+b",
+            .enc = encoding.Index.utf_8,
+            .options = .{ .ignorecase = true },
+        } } } },
+        .{ .dup = .{ .dst = 1, .src = 2, .layout = .array } },
+        .{ .toregexp = .{ .dst = 1, .src = 2, .options = .{ .extended = true } } },
+        .{ .getbackref = .{ .dst = 1, .which = .{ .kind = .group, .n = 3 } } },
+        .{ .anytostring = .{ .dst = 1, .recv = 2, .str = 3 } },
+        .{ .concatstring = .{ .dst = 1, .lhs = 2, .rhs = 3 } },
+        .{ .ldrsym = .{ .dst = 1, .name = "sym_name" } },
+        .{ .ldrconst = .{ .dst = 1, .owner = 2, .name = "Const" } },
+        .{ .defined = .{ .dst = 1, .on = 2, .what = "Thing", .kind = .cvar } },
+        .{ .strconst = .{ .owner = 1, .name = "Other", .src = 2 } },
+        .{ .ldrcbase = .{ .dst = 1, .cref = 2 } },
+        .{ .tst = .{ .dst = 1, .src = 2 } },
+        .{ .gte = .{ .dst = 1, .lhs = 2, .rhs = 3 } },
+        .{ .gt = .{ .dst = 1, .lhs = 2, .rhs = 3 } },
+        .{ .lte = .{ .dst = 1, .lhs = 2, .rhs = 3 } },
+        .{ .lt = .{ .dst = 1, .lhs = 2, .rhs = 3 } },
+        .{ .not = .{ .dst = 1, .src = 2 } },
+        .{ .intern = .{ .dst = 1, .src = 2 } },
+        .{ .eql = .{ .dst = 1, .lhs = 2, .rhs = 3 } },
+        .{ .istype = .{ .dst = 1, .src = 2, .types = types } },
+        .{ .guardtype = .{ .dst = 1, .src = 2, .types = types } },
+        .{ .coerce_to = .{ .dst = 1, .src = 2, .types = types } },
+        .{ .fixadd = .{ .dst = 1, .lhs = 2, .rhs = 3 } },
+        .{ .fixaddi = .{ .dst = 1, .src = 2, .imm = -9 } },
+        .{ .defmethod = .{ .cref = 1, .name = "meth", .child = 5 } },
+        .{ .defsmethod = .{ .recv = 1, .cref = 2, .name = "smeth", .child = 5 } },
+        .{ .defmodule = .{ .cbase = 1, .cref = 2, .name = "Mod", .child = 5 } },
+        .{ .defclass = .{ .cbase = 1, .cref = 2, .super = 3, .name = "Cls", .child = 5 } },
+        .{ .defsclass = .{ .recv = 1, .cref = 2, .child = 5 } },
+        .{ .makeblock = .{ .dst = 1, .self = 2, .cref = 3, .ep = 4, .child = 5 } },
+        .{ .escape_env = .{ .dst = 1, .cur = 2 } },
+        .{ .escape_block = .{ .dst = 1, .cur = 2 } },
+        .{ .checkblock = .{ .dst = 1, .src = 2 } },
+        .{ .ldrblockself = .{ .dst = 1, .src = 2 } },
+        .{ .invokeblock = .{ .argc = 3, .pair = true } },
+        .{ .call = .{ .name = "plain", .argc = 2 } },
+        // Every call flag on at once, and a keyword site, which is the one shape whose
+        // metadata does not fit an immediate `CallInfo` and lands on a heap one.
+        .{ .call = .{
+            .name = "kwcall",
+            .argc = 4,
+            .has_block = true,
+            .self_call = false,
+            .super = true,
+            .has_splat = true,
+            .has_forward = true,
+            .has_kwsplat = true,
+            .kw_names = &.{ "alpha", "beta" },
+        } },
+        .{ .push2 = .{ .a = 1, .b = 2 } },
+        .{ .pop2 = .{ .a = 1, .b = 2 } },
+        .{ .pushframe = .{ .slots = 9, .preserved = &.{} } },
+        .{ .popframe = .{ .slots = 9, .preserved = &.{} } },
+        .{ .jump = .{ .target = 3 } },
+        .{ .brif = .{ .cond = 1, .truthy = 2, .falsy = 3 } },
+        .{ .leave = .{ .src = 1, .depth = 2 } },
+        .{ .ldrep = .{ .dst = 1, .depth = 2 } },
+        .{ .ldrlocal = .{ .dst = 1, .ep = 2, .offset = 3 } },
+        .{ .strlocal = .{ .ep = 1, .offset = 2, .src = 3 } },
+        .{ .ldrexc = .{ .dst = 1 } },
+        .{ .strexc = .{ .src = 1 } },
+        .{ .newhash = .{ .dst = 1, .size = 2 } },
+        .{ .newarray = .{ .dst = 1, .size = 2 } },
+        .{ .newrange = .{ .dst = 1, .begin = 2, .end = 3, .exclude = true } },
+        .{ .aset = .{ .recv = 1, .key = 2, .value = 3 } },
+        .{ .aref = .{ .dst = 1, .recv = 2, .key = 3 } },
+        .{ .alias = .{ .cref = 1, .new_name = 2, .old_name = 3 } },
+        .{ .strivar = .{ .recv = 1, .name = "@ivar", .src = 2 } },
+        .{ .ldrivar = .{ .dst = 1, .recv = 2, .name = "@ivar" } },
+        .{ .invokebuiltin = .{ .index = 3, .argc = 2 } },
+        .{ .strglobal = .{ .name = "$gvar", .src = 1 } },
+        .{ .ldrglobal = .{ .dst = 1, .name = "$gvar" } },
+        .{ .pusharg = .{ .src = 1 } },
+        .{ .pushcount = .{ .count = 4 } },
+        .{ .ldrarg = .{ .dst = 1, .back = 2 } },
+        .{ .dropargs = .{ .count = 4, .dynamic = false } },
+        // The splat form. Only the flag distinguishes it, and the VM ignores both
+        // fields — it reads the real count off the stack — so nothing at run time
+        // would notice this going missing.
+        .{ .dropargs = .{ .count = 0, .dynamic = true } },
+        .{ .ldrlayout = .{ .dst = 1 } },
+        .{ .paramgiven = .{ .dst = 1, .src = 2 } },
+        .{ .gather_rest = .{ .dst = 1, .first = 2, .layout = 3 } },
+    };
+
+    // Coverage, not just correctness: an instruction added to the LIR with no case
+    // here would otherwise be silently untested by the one test whose whole job is to
+    // say the format loses nothing.
+    const names = @typeInfo(std.meta.Tag(lir.LirInsn)).@"enum".field_names;
+    var seen: [names.len]bool = @splat(false);
+    for (cases) |c| seen[@backingInt(std.meta.activeTag(c))] = true;
+    for (seen, names) |covered, name| {
+        if (!covered) {
+            std.debug.print("no round-trip case for LIR instruction '{s}'\n", .{name});
+            return error.InstructionNotCovered;
+        }
+    }
+
+    const scope = rt.newScope();
+    defer scope.release();
+
+    const held = scope.holdRef(try assemble(mem, rt, .{ .name = "round_trip", .insns = &cases }));
+
+    var decoded = std.heap.ArenaAllocator.init(mem);
+    defer decoded.deinit();
+
+    const iseq = held.get().cast(RISeq);
+    try testing.expectEqual(cases.len, iseq.insn_len);
+    for (iseq.insns(), cases) |word, want| {
+        const got = try toLir(decoded.allocator(), rt, iseq, word);
+        if (!sameInsn(lir.LirInsn, want, got)) {
+            std.debug.print(
+                "round trip lost a field of {s}:\n  want {any}\n  got  {any}\n",
+                .{ @tagName(want), want, got },
+            );
+            return error.InstructionChangedInTheISeq;
+        }
     }
 }
 

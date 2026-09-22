@@ -123,6 +123,14 @@ pub const RCallInfo = struct {
     }
 };
 
+// Function metadata.  Insns don't tell us any of this stuff, so we'll
+// store it in here.
+pub const Meta = struct {
+    arity: Arity = .{},
+    env_size: u16 = 0,
+    trusted: bool = false,
+};
+
 /// A compiled instruction sequence.
 pub const RISeq = struct {
     header: ObjectHeader,
@@ -141,6 +149,8 @@ pub const RISeq = struct {
     node_len: u32,
     insn_len: usize,
     arity: Arity,
+    env_size: u16,
+    trusted: bool,
 
     const Self = @This();
 
@@ -155,7 +165,7 @@ pub const RISeq = struct {
         call_infos: Value,
         kw_names: Value,
         origins: Origins,
-        arity: Arity,
+        meta: Meta,
         class: Value,
     ) !Value {
         const scope = rt.newScope();
@@ -184,7 +194,9 @@ pub const RISeq = struct {
             .catch_len = @intCast(catches.len),
             .origin_len = @intCast(origins.program.len),
             .node_len = @intCast(origins.node_program.len),
-            .arity = arity,
+            .arity = meta.arity,
+            .env_size = meta.env_size,
+            .trusted = meta.trusted,
             .insn_len = words.len,
         };
         @memcpy(obj.insns(), words);
