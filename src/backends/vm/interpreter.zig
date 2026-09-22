@@ -5226,6 +5226,23 @@ test "eval does float arithmetic with fixnum coercion" {
     try testing.expectEqual(Value.qfalse, try evalSource(mem, "3.0 > 5"));
 }
 
+test "Integer#to_f widens to a Float" {
+    const mem = testing.allocator;
+
+    try testing.expectEqual(3.0, (try evalSource(mem, "3.to_f")).flonumToDouble());
+    try testing.expectEqual(-3.0, (try evalSource(mem, "(-3).to_f")).flonumToDouble());
+    try testing.expectEqual(0.0, (try evalSource(mem, "0.to_f")).flonumToDouble());
+
+    // The result is a Float, so it promotes the arithmetic around it...
+    try testing.expectEqual(3.5, (try evalSource(mem, "3.to_f + 0.5")).flonumToDouble());
+    try testing.expectEqual(0.5, (try evalSource(mem, "1.to_f / 2")).flonumToDouble());
+
+    // ...and the widest Fixnum still lands inside the immediate flonum band.
+    const wide = try evalSource(mem, "(1 << 61).to_f");
+    try testing.expect(wide.isFlonum());
+    try testing.expectEqual(2305843009213693952.0, wide.flonumToDouble());
+}
+
 test "Float#to_i truncates toward zero" {
     const mem = testing.allocator;
 

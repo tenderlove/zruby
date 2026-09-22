@@ -17,6 +17,7 @@ pub const RNumeric = struct {
         try rt.defineMethod(rt.cInteger, ">", intGt);
         try rt.defineMethod(rt.cInteger, "<<", intLShift);
         try rt.defineMethod(rt.cInteger, "&", intAnd);
+        try rt.defineMethod(rt.cInteger, "to_f", intToF);
 
         try rt.defineMethod(rt.cFloat, "+", floatPlus);
         try rt.defineMethod(rt.cFloat, "-", floatMinus);
@@ -99,6 +100,10 @@ pub const RNumeric = struct {
         // width under 63, so the shift itself stays inside the i128.
         if (width >= 63) return error.NotImplemented;
         return boxInt(@as(i128, val) << @intCast(width));
+    }
+
+    fn intToF(_: *Runtime, recv: Value) Error!Value {
+        return newFloat(intToF64(recv));
     }
 
     /// A shift width. CRuby converts with `rb_to_int`, so a Float truncates toward

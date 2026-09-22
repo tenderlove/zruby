@@ -16,6 +16,7 @@ class Integer
   #   def <: (Integer | Float) -> bool
   #   def >: (Integer | Float) -> bool
   #   def <<: (Integer | Float) -> Integer
+  #   def to_f: () -> Float
 
   #: () -> Integer
   def abs
@@ -81,6 +82,11 @@ class Integer
   #: () -> Integer
   def pred
     self - 1
+  end
+
+  #: () -> Integer
+  def to_i
+    self
   end
 
   #: () -> String

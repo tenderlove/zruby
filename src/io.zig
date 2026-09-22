@@ -616,3 +616,27 @@ test "File.directory? takes an open IO, and refuses a closed one" {
     _ = try vm.expectRaises(mem, vm.eIOError(), closed);
     _ = try vm.expectRaises(mem, vm.eTypeError(), "File.directory?(42)");
 }
+
+test "IO#flush hands the stream back, and refuses a closed one" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Writes are unbuffered, so what a caller can observe of `flush` is the receiver
+    // coming back — from a pipe, from a File, and from the standard streams.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\ r, w = IO.pipe
+        \\ ok = w.flush.equal?(w) && r.flush.equal?(r) && $stdout.flush.equal?($stdout)
+        \\ w.close
+        \\ r.close
+        \\ ok
+    ));
+
+    const ex = try vm.expectRaises(mem, vm.eIOError(),
+        \\ r, w = IO.pipe
+        \\ w.close
+        \\ r.close
+        \\ w.flush
+    );
+    try testing.expectEqualStrings("closed stream", ex.getMessage().?.slice());
+}

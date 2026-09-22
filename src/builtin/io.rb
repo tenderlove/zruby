@@ -27,6 +27,12 @@ class IO
   def closed?
     Primitive.rb_builtin_io_closed(self)
   end
+
+  #: () -> IO
+  def flush
+    raise IOError, "closed stream" if closed?
+    self
+  end
 end
 
 class Object
