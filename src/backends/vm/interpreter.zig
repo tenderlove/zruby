@@ -5226,6 +5226,19 @@ test "eval does float arithmetic with fixnum coercion" {
     try testing.expectEqual(Value.qfalse, try evalSource(mem, "3.0 > 5"));
 }
 
+test "Float#to_i truncates toward zero" {
+    const mem = testing.allocator;
+
+    try testing.expectEqual(Value.fromInt(3), try evalSource(mem, "3.7.to_i"));
+    try testing.expectEqual(Value.fromInt(-3), try evalSource(mem, "-3.7.to_i"));
+    try testing.expectEqual(Value.fromInt(0), try evalSource(mem, "0.9.to_i"));
+    try testing.expectEqual(Value.fromInt(0), try evalSource(mem, "-0.9.to_i"));
+    try testing.expectEqual(Value.fromInt(5), try evalSource(mem, "5.0.to_i"));
+
+    // The result is an Integer, so it answers integer methods.
+    try testing.expectEqual(Value.fromInt(4), try evalSource(mem, "3.7.to_i + 1"));
+}
+
 test "eval honors negative integer literals and floor division" {
     const mem = testing.allocator;
 

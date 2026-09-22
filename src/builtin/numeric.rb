@@ -103,6 +103,7 @@ class Float
   #   def <: (Integer | Float) -> bool
   #   def >: (Integer | Float) -> bool
   #   def to_s: () -> String
+  #   def to_i: () -> Integer
 
   #: () -> String
   def inspect

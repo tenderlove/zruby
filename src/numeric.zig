@@ -25,6 +25,7 @@ pub const RNumeric = struct {
         try rt.defineMethod(rt.cFloat, "<", floatLt);
         try rt.defineMethod(rt.cFloat, ">", floatGt);
         try rt.defineMethod(rt.cFloat, "to_s", floatToS);
+        try rt.defineMethod(rt.cFloat, "to_i", floatToI);
     }
 
     // ---- Integer ----
@@ -170,6 +171,15 @@ pub const RNumeric = struct {
             return rt.newString(std.fmt.bufPrint(&padded, "{s}.0", .{s}) catch unreachable);
         }
         return rt.newString(s);
+    }
+
+    fn floatToI(_: *Runtime, recv: Value) Error!Value {
+        const d = @trunc(recv.flonumToDouble());
+        // 2^62 is exact as a double while `FIXNUM_MAX` (2^62 - 1) is not, so the
+        // bound is written half-open around `FIXNUM_MIN`, which is exact.
+        const limit = -@as(f64, @floatFromInt(Value.FIXNUM_MIN));
+        if (d < -limit or d >= limit) return error.NotImplemented;
+        return Value.fromInt(@intFromFloat(d));
     }
 
     // ---- shared numeric helpers ----
