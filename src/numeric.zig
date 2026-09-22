@@ -201,7 +201,7 @@ pub const RNumeric = struct {
 
     /// Box an integer result, falling back to `NotImplemented` when it outgrows
     /// the Fixnum range — the seam where Bignum will slot in.
-    fn boxInt(x: i128) Error!Value {
+    pub fn boxInt(x: i128) Error!Value {
         if (x < Value.FIXNUM_MIN or x > Value.FIXNUM_MAX) return error.NotImplemented;
         return Value.fromInt(@intCast(x));
     }
@@ -209,7 +209,7 @@ pub const RNumeric = struct {
     /// A Float result. Falls back to `NotImplemented` for magnitudes outside the
     /// immediate flonum band (very large/small, and Infinity/NaN) — the seam
     /// where a boxed `RFloat` will slot in.
-    fn newFloat(d: f64) Error!Value {
+    pub fn newFloat(d: f64) Error!Value {
         return Value.flonumFromDouble(d) orelse error.NotImplemented;
     }
 };

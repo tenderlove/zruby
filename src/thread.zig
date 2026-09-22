@@ -12,6 +12,7 @@ const coroutine = @import("coroutine.zig");
 const Value = @import("value.zig").Value;
 const Heap = @import("heap.zig").Heap;
 const RString = @import("string.zig").RString;
+const RNumeric = @import("numeric.zig").RNumeric;
 const handle = @import("handle.zig");
 
 pub const RThread = struct {
@@ -175,6 +176,87 @@ pub const RProcess = struct {
         return Value.fromInt(pid);
     }
 
+    const clock_names = [_][]const u8{
+        "REALTIME",
+        "MONOTONIC",
+        "PROCESS_CPUTIME_ID",
+        "THREAD_CPUTIME_ID",
+        "MONOTONIC_RAW",
+        "MONOTONIC_RAW_APPROX",
+        "MONOTONIC_COARSE",
+        "REALTIME_COARSE",
+        "BOOTTIME",
+        "UPTIME_RAW",
+        "UPTIME_RAW_APPROX",
+    };
+
+    const Unit = enum {
+        float_second,
+        float_millisecond,
+        float_microsecond,
+        second,
+        millisecond,
+        microsecond,
+        nanosecond,
+    };
+
+    /// `Process.clock_gettime(clock_id, unit = :float_second)`. Variadic rather than
+    /// two natives because the unit is optional, which is how CRuby declares it too.
+    fn clockGettime(rt: *Runtime, _: Value, args: []const Value) Error!Value {
+        if (args.len < 1 or args.len > 2) {
+            return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 1..2)", .{args.len});
+        }
+        const id = try clockId(rt, args[0]);
+        const unit = if (args.len == 2) try clockUnit(rt, args[1]) else Unit.float_second;
+
+        var ts: std.c.timespec = undefined;
+        const rc = std.c.clock_gettime(id, &ts);
+        if (rc != 0) {
+            // CRuby raises the matching `Errno::*`; the errno tag is the stand-in
+            // until ZRuby grows the `Errno` namespace.
+            return rt.raisef(rt.eArgumentError, "clock_gettime failed ({s})", .{@tagName(std.c.errno(rc))});
+        }
+
+        const sec: i128 = ts.sec;
+        const ns: i128 = sec * std.time.ns_per_s + ts.nsec;
+        return switch (unit) {
+            .second => RNumeric.boxInt(sec),
+            .millisecond => RNumeric.boxInt(@divFloor(ns, std.time.ns_per_ms)),
+            .microsecond => RNumeric.boxInt(@divFloor(ns, std.time.ns_per_us)),
+            .nanosecond => RNumeric.boxInt(ns),
+            .float_second => RNumeric.newFloat(@as(f64, @floatFromInt(sec)) +
+                @as(f64, @floatFromInt(ts.nsec)) / std.time.ns_per_s),
+            .float_millisecond => RNumeric.newFloat(@as(f64, @floatFromInt(ns)) / std.time.ns_per_ms),
+            .float_microsecond => RNumeric.newFloat(@as(f64, @floatFromInt(ns)) / std.time.ns_per_us),
+        };
+    }
+
+    fn clockId(rt: *Runtime, v: Value) Error!std.c.clockid_t {
+        if (!v.isFixnum()) {
+            return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(v)});
+        }
+        const want = v.toInt();
+        inline for (clock_names) |name| {
+            if (comptime @hasField(std.c.clockid_t, name)) {
+                const id = @field(std.c.clockid_t, name);
+                if (want == @as(i64, @intFromEnum(id))) return id;
+            }
+        }
+        // CRuby raises `Errno::EINVAL` for an id the OS does not know. Checking against
+        // the table rather than letting the call fail also keeps the enum cast to a
+        // value this target actually declares.
+        return rt.raisef(rt.eArgumentError, "unknown clock ID: {d}", .{want});
+    }
+
+    fn clockUnit(rt: *Runtime, v: Value) Error!Unit {
+        if (v.isSymbol()) {
+            const name = rt.id2name(v.toSymbolId());
+            if (std.meta.stringToEnum(Unit, name)) |u| return u;
+            return rt.raisef(rt.eArgumentError, "unexpected unit: {s}", .{name});
+        }
+        return rt.raisef(rt.eArgumentError, "unexpected unit: a {s}", .{rt.nameOfClassOf(v)});
+    }
+
     pub fn initialize(rt: *Runtime) !void {
         const mProcess = try rt.defineModule("Process");
         const scope = rt.newScope();
@@ -183,11 +265,20 @@ pub const RProcess = struct {
         const mod = scope.holdRef(mProcess);
 
         try rt.defineSingletonMethod(mod.get(), "pid", processPid);
+        try rt.defineSingletonMethod(mod.get(), "clock_gettime", clockGettime);
+
+        inline for (clock_names) |name| {
+            if (comptime @hasField(std.c.clockid_t, name)) {
+                const id = try rt.intern("CLOCK_" ++ name);
+                try rt.constSet(mod.get(), id, Value.fromInt(@intFromEnum(@field(std.c.clockid_t, name))));
+            }
+        }
     }
 };
 
 const testing = std.testing;
 const Process = @import("process.zig").Process;
+const RArray = @import("array.zig").RArray;
 
 test "defined?(Thread)" {
     const mem = testing.allocator;
@@ -376,4 +467,63 @@ test "a thread allocating heavily keeps its EC rooted across collections" {
         try buf.appendSlice(mem, std.fmt.bufPrint(&tmp, "{d}", .{n}) catch unreachable);
     }
     try testing.expectEqualStrings(buf.items, result.cast(RString).slice());
+}
+
+test "Process.clock_gettime answers a monotonic clock that does not go backwards" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = (try vm.evalString(mem,
+        \\ a = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
+        \\ b = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
+        \\ [a.is_a?(Integer), a > 0, b >= a,
+        \\  Process.clock_gettime(Process::CLOCK_MONOTONIC).is_a?(Float),
+        \\  Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_second).is_a?(Float),
+        \\  Process.clock_gettime(Process::CLOCK_MONOTONIC, :second).is_a?(Integer),
+        \\  # The realtime clock is the one counting from the epoch, so it is far
+        \\  # past any date this code was written on.
+        \\  Process.clock_gettime(Process::CLOCK_REALTIME, :second) > 1700000000]
+    )).cast(RArray);
+
+    for (0..7) |i| try testing.expectEqual(Value.qtrue, try out.get(@intCast(i)));
+}
+
+test "Process.clock_gettime units agree with each other" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Two calls a few microseconds apart, so the units only have to agree to well
+    // inside the one-second slack.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\ ms = Process.clock_gettime(Process::CLOCK_MONOTONIC, :millisecond)
+        \\ sec = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_second)
+        \\ (ms - (sec * 1000).to_i).abs < 1000
+    ));
+}
+
+test "Process.clock_gettime rejects an unknown clock, unit and argument count" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = (try vm.evalString(mem,
+        \\ def t
+        \\   yield
+        \\ rescue => e
+        \\   e.message
+        \\ end
+        \\ [t { Process.clock_gettime(999) },
+        \\  t { Process.clock_gettime(Process::CLOCK_MONOTONIC, :fortnight) },
+        \\  t { Process.clock_gettime(Process::CLOCK_MONOTONIC, 1) },
+        \\  t { Process.clock_gettime(:CLOCK_MONOTONIC) },
+        \\  t { Process.clock_gettime }]
+    )).cast(RArray);
+
+    try testing.expectEqualStrings("unknown clock ID: 999", (try out.get(0)).cast(RString).slice());
+    try testing.expectEqualStrings("unexpected unit: fortnight", (try out.get(1)).cast(RString).slice());
+    try testing.expectEqualStrings("unexpected unit: a Integer", (try out.get(2)).cast(RString).slice());
+    try testing.expectEqualStrings("no implicit conversion of Symbol into Integer", (try out.get(3)).cast(RString).slice());
+    try testing.expectEqualStrings("wrong number of arguments (given 0, expected 1..2)", (try out.get(4)).cast(RString).slice());
 }
