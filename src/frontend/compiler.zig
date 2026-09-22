@@ -17,8 +17,6 @@ const type_lattice = @import("type_lattice.zig");
 
 const c = @import("prism_c");
 
-
-
 /// Synthetic local holding the `...` block (positional args ride `forward_slots`).
 /// `%`-prefixed so it can't collide with a Ruby identifier, like `%cref`/`%ep`.
 const fwd_block_local = "%fwd_block";
@@ -2487,10 +2485,10 @@ pub const Compiler = struct {
         var acc = try self.compileNode(scope, parts[0]);
 
         for (parts[1..]) |part| {
-             const str = if (c.PM_NODE_TYPE(part) == c.PM_STRING_NODE)
-                 try self.compileNode(scope, part)
-             else
-                 try self.compileObjToString(scope, try self.compileNode(scope, part));
+            const str = if (c.PM_NODE_TYPE(part) == c.PM_STRING_NODE)
+                try self.compileNode(scope, part)
+            else
+                try self.compileObjToString(scope, try self.compileNode(scope, part));
 
             acc = try scope.pushConcatString(acc, str);
         }

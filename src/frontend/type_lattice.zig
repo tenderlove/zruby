@@ -31,7 +31,6 @@ fn atomForLayout(layout: Layout) ?Atom {
     };
 }
 
-
 pub const ReturnRule = struct {
     recv: Atom,
     name: []const u8,
@@ -517,12 +516,14 @@ test "the table answers with every overload a call could reach" {
     // Why `get` meets instead of taking the first match. `Array#*` is
     // `(Integer) -> Array | (String) -> String`: two rules at one arity, and
     // nothing the table records says which one a given call runs.
-    const table: ReturnTable = .{ .rules = &.{
-        .{ .recv = .array, .name = "*", .min_arity = 1, .max_arity = 1, .result = .initOne(.array) },
-        .{ .recv = .array, .name = "*", .min_arity = 1, .max_arity = 1, .result = .initOne(.string) },
-        // A `*rest` overload: no upper bound, so no arity can miss it.
-        .{ .recv = .array, .name = "pack", .min_arity = 0, .max_arity = null, .result = .initOne(.string) },
-    } };
+    const table: ReturnTable = .{
+        .rules = &.{
+            .{ .recv = .array, .name = "*", .min_arity = 1, .max_arity = 1, .result = .initOne(.array) },
+            .{ .recv = .array, .name = "*", .min_arity = 1, .max_arity = 1, .result = .initOne(.string) },
+            // A `*rest` overload: no upper bound, so no arity can miss it.
+            .{ .recv = .array, .name = "pack", .min_arity = 0, .max_arity = null, .result = .initOne(.string) },
+        },
+    };
 
     try std.testing.expect(table.get(.array, "*", 1).?.eql(.initMany(&.{ .array, .string })));
     try std.testing.expect(table.get(.array, "*", 0) == null);

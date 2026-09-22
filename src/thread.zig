@@ -239,7 +239,7 @@ pub const RProcess = struct {
         inline for (clock_names) |name| {
             if (comptime @hasField(std.c.clockid_t, name)) {
                 const id = @field(std.c.clockid_t, name);
-                if (want == @as(i64, @intFromEnum(id))) return id;
+                if (want == @as(i64, @backingInt(id))) return id;
             }
         }
         // CRuby raises `Errno::EINVAL` for an id the OS does not know. Checking against
@@ -270,7 +270,7 @@ pub const RProcess = struct {
         inline for (clock_names) |name| {
             if (comptime @hasField(std.c.clockid_t, name)) {
                 const id = try rt.intern("CLOCK_" ++ name);
-                try rt.constSet(mod.get(), id, Value.fromInt(@intFromEnum(@field(std.c.clockid_t, name))));
+                try rt.constSet(mod.get(), id, Value.fromInt(@backingInt(@field(std.c.clockid_t, name))));
             }
         }
     }

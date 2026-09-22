@@ -197,6 +197,233 @@ pub const LirInsn = union(enum) {
     ldrlayout: struct { dst: Reg },
     paramgiven: struct { dst: Reg, src: Reg },
     gather_rest: struct { dst: Reg, first: u16, layout: Reg },
+
+    // Get the regs a particular insn is working with.  If the instruction is just
+    // moving regs around (mov, spill/reload/push/pop) then it returns null
+    pub fn regOps(insn: LirInsn) ?RegOps {
+        var op: RegOps = .{};
+        switch (insn) {
+            .mov, .ldrslot, .strslot, .ldrarg, .push2, .pop2 => return null,
+
+            // No operands and no result: control flow, frame setup, and the stack
+            // bookkeeping around an argument run.
+            .pushframe, .popframe, .jump, .dropargs, .pushcount => {},
+
+            .alen => |x| {
+                op.read(x.src);
+                op.writes(x.dst);
+            },
+            .alias => |x| {
+                op.read(x.cref);
+                op.read(x.new_name);
+                op.read(x.old_name);
+            },
+            .aset => |x| {
+                op.read(x.recv);
+                op.read(x.key);
+                op.read(x.value);
+            },
+            .aref => |x| {
+                op.read(x.recv);
+                op.read(x.key);
+                op.writes(x.dst);
+            },
+            .strconst => |x| {
+                op.read(x.owner);
+                op.read(x.src);
+            },
+            .strivar => |x| {
+                op.read(x.recv);
+                op.read(x.src);
+            },
+            .ldrivar => |x| {
+                op.read(x.recv);
+                op.writes(x.dst);
+            },
+            .strglobal => |x| op.read(x.src),
+            .strlocal => |x| {
+                op.read(x.ep);
+                op.read(x.src);
+            },
+            .defmethod => |x| op.read(x.cref),
+            .defsmethod => |x| {
+                op.read(x.recv);
+                op.read(x.cref);
+            },
+            .brif => |x| op.read(x.cond),
+            .leave => |x| op.read(x.src),
+            .strexc => |x| op.read(x.src),
+            .pusharg => |x| op.read(x.src),
+            .ldrconst => |x| {
+                op.read(x.owner);
+                op.writes(x.dst);
+            },
+            .defined => |x| {
+                op.read(x.on);
+                op.writes(x.dst);
+            },
+            .ldrcbase => |x| {
+                op.read(x.cref);
+                op.writes(x.dst);
+            },
+            .tst => |x| {
+                op.read(x.src);
+                op.writes(x.dst);
+            },
+            .not => |x| {
+                op.read(x.src);
+                op.writes(x.dst);
+            },
+            .intern => |x| {
+                op.read(x.src);
+                op.writes(x.dst);
+            },
+            .istype => |x| {
+                op.read(x.src);
+                op.writes(x.dst);
+            },
+            .guardtype => |x| {
+                op.read(x.src);
+                op.writes(x.dst);
+            },
+            .coerce_to => |x| {
+                op.read(x.src);
+                op.writes(x.dst);
+            },
+            .paramgiven => |x| {
+                op.read(x.src);
+                op.writes(x.dst);
+            },
+            .fixaddi => |x| {
+                op.read(x.src);
+                op.writes(x.dst);
+            },
+            .dup => |x| {
+                op.read(x.src);
+                op.writes(x.dst);
+            },
+            .toregexp => |x| {
+                op.read(x.src);
+                op.writes(x.dst);
+            },
+            inline .checkblock, .ldrblockself => |x| {
+                op.read(x.src);
+                op.writes(x.dst);
+            },
+            inline .eql, .gte, .gt, .lte, .lt, .fixadd => |x| {
+                op.read(x.lhs);
+                op.read(x.rhs);
+                op.writes(x.dst);
+            },
+            .concatstring => |x| {
+                op.read(x.lhs);
+                op.read(x.rhs);
+                op.writes(x.dst);
+            },
+            .anytostring => |x| {
+                op.read(x.recv);
+                op.read(x.str);
+                op.writes(x.dst);
+            },
+            .newhash => |x| {
+                op.read(x.size);
+                op.writes(x.dst);
+            },
+            .newarray => |x| {
+                op.read(x.size);
+                op.writes(x.dst);
+            },
+            .newrange => |x| {
+                op.read(x.begin);
+                op.read(x.end);
+                op.writes(x.dst);
+            },
+            .ldrlocal => |x| {
+                op.read(x.ep);
+                op.writes(x.dst);
+            },
+            .makeblock => |x| {
+                op.read(x.self);
+                op.read(x.cref);
+                op.read(x.ep);
+                op.writes(x.dst);
+            },
+            .escape_env => |x| {
+                op.read(x.cur);
+                op.writes(x.dst);
+            },
+            .escape_block => |x| {
+                op.read(x.cur);
+                op.writes(x.dst);
+            },
+
+            // These re-enter the interpreter, so their result comes back in `ret` like a
+            // call's rather than in a register they name.
+            .defmodule => |x| {
+                op.read(x.cbase);
+                op.read(x.cref);
+                op.writes(ret);
+            },
+            .defclass => |x| {
+                op.read(x.cbase);
+                op.read(x.cref);
+                op.read(x.super);
+                op.writes(ret);
+            },
+            .defsclass => |x| {
+                op.read(x.recv);
+                op.read(x.cref);
+                op.writes(ret);
+            },
+
+            // Definitions with nothing to read: the value comes from a pool, from the
+            // frame, or from the VM.
+            inline .ldrimm,
+            .getbackref,
+            .ldrsym,
+            .ldrcref,
+            .ldrfrozencore,
+            .ldrrootcbase,
+            .ldrblock,
+            .ldrexc,
+            .ldrglobal,
+            .ldrep,
+            .ldrlayout,
+            => |x| op.writes(x.dst),
+
+            // The receiver in `arg(0)` and the arguments above it, as many as the window
+            // holds — the rest were pushed, and `pusharg` accounted for them one at a
+            // time. The block, when there is one, was staged in `blk_transfer`.
+            .call => |x| {
+                op.readArgs(0, @intCast(@min(x.argc, max_args)));
+                if (x.has_block) op.read(blk_transfer);
+                op.writes(ret);
+            },
+            // `argc` counts the block's `self` slot, and the block itself always rides
+            // `blk_transfer`. An overflowing `invokeblock` is rejected at lowering, so
+            // the whole window is always register-resident.
+            .invokeblock => |x| {
+                op.readArgs(0, x.argc);
+                op.read(blk_transfer);
+                op.writes(ret);
+            },
+            // No implicit receiver: `argc` is the primitive's own parameter count.
+            .invokebuiltin => |x| {
+                op.readArgs(0, x.argc);
+                op.writes(ret);
+            },
+            // Every argument register from `first` up, because that is exactly the set
+            // the prologue handed it: the frontend builds its slot list as
+            // `getparam(first)..getparam(max_args - 1)`, so the count is not stored.
+            // Then the layout, which is where the caller's real argument count is.
+            .gather_rest => |x| {
+                op.readArgs(@intCast(x.first), max_args);
+                op.read(x.layout);
+                op.writes(x.dst);
+            },
+        }
+        return op;
+    }
 };
 
 /// Allocate registers for `func` and lower it to a flat LIR.
@@ -368,6 +595,36 @@ const Site = struct {
 /// checker needs and nothing else does hangs off this.
 const check = std.debug.runtime_safety;
 
+// Which registers an instruction reads and which one it writes
+pub const RegOps = struct {
+    /// A call passes at most `max_args` arguments plus a block.
+    pub const max_reads = max_args + 1;
+
+    buf: [max_reads]Reg = undefined,
+    len: u8 = 0,
+    write: ?Reg = null,
+
+    pub fn reads(self: *const RegOps) []const Reg {
+        return self.buf[0..self.len];
+    }
+
+    fn read(self: *RegOps, reg: Reg) void {
+        std.debug.assert(self.len < max_reads);
+        self.buf[self.len] = reg;
+        self.len += 1;
+    }
+
+    /// The argument window `arg(from)..arg(to - 1)`, which is how every instruction
+    /// that takes its operands through the calling convention names them.
+    fn readArgs(self: *RegOps, from: u8, to: u8) void {
+        for (from..to) |i| self.read(arg(@intCast(i)));
+    }
+
+    fn writes(self: *RegOps, reg: Reg) void {
+        self.write = reg;
+    }
+};
+
 /// A register operand and the SSA value it is supposed to be holding.
 const Operand = struct {
     reg: Reg,
@@ -375,7 +632,8 @@ const Operand = struct {
 };
 
 const Op = struct {
-    const max_reads = max_args + 1;
+    /// One per register `regOps` can name, since that is where these come from.
+    const max_reads = RegOps.max_reads;
 
     reads: [max_reads]Operand = undefined,
     read_len: u8 = 0,
@@ -386,255 +644,33 @@ const Op = struct {
         const node = hir orelse return op;
 
         switch (insn) {
-            // Reads only.
-            .alen => |l| {
-                const h = node.data.alen;
-                op.addRead(l.src, h.ary);
-                op.setWrite(l.dst, node);
-            },
-            .alias => |l| {
-                const h = node.data.alias;
-                op.addRead(l.cref, h.cref);
-                op.addRead(l.new_name, h.new_name);
-                op.addRead(l.old_name, h.old_name);
-            },
-            .aset => |l| {
-                const h = node.data.aset;
-                op.addRead(l.recv, h.recv);
-                op.addRead(l.key, h.key);
-                op.addRead(l.value, h.value);
-            },
-            .aref => |l| {
-                const h = node.data.aref;
-                op.addRead(l.recv, h.recv);
-                op.addRead(l.key, h.key);
-                op.setWrite(l.dst, node);
-            },
-            .strconst => |l| {
-                const h = node.data.set_constant;
-                op.addRead(l.owner, h.owner);
-                op.addRead(l.src, h.value);
-            },
-            .strivar => |l| {
-                const h = node.data.setiv;
-                op.addRead(l.recv, h.recv);
-                op.addRead(l.src, h.value);
-            },
-            .ldrivar => |l| {
-                op.addRead(l.recv, node.data.getiv.recv);
-                op.setWrite(l.dst, node);
-            },
-            .strglobal => |l| op.addRead(l.src, node.data.set_global.value),
-            .strlocal => |l| {
-                const h = node.data.setlocal;
-                op.addRead(l.ep, h.ep);
-                op.addRead(l.src, h.value);
-            },
-            .defmethod => |l| op.addRead(l.cref, node.data.define_method.cref),
-            .defsmethod => |l| {
-                const h = node.data.definesmethod;
-                op.addRead(l.recv, h.recv);
-                op.addRead(l.cref, h.cref);
-            },
-            .brif => |l| op.addRead(l.cond, node.data.cond.condition),
-            .leave => |l| op.addRead(l.src, node.data.leave.in),
-            .strexc => |l| op.addRead(l.src, node.data.setexception.in),
+            // Established by the parallel copy that precedes them rather than by the
+            // instruction, so their lowering builds the `Op` itself and hands it to
+            // `appendOp`. Nothing reaches here with one.
+            .call, .invokeblock, .invokebuiltin, .gather_rest => unreachable,
             // The `*Insn` handed to `append` is the argument itself, not an
             // instruction that has one: this is the last point the value is checked
             // before the callee reads it off the stack.
-            .pusharg => |l| op.addRead(l.src, node),
-
-            // A read and a write.
-            .ldrconst => |l| {
-                op.addRead(l.owner, node.data.get_constant.owner);
-                op.setWrite(l.dst, node);
+            .pusharg => |l| {
+                op.addRead(l.src, node);
+                return op;
             },
-            .defined => |l| {
-                op.addRead(l.on, node.data.defined.on);
-                op.setWrite(l.dst, node);
-            },
-            .ldrcbase => |l| {
-                op.addRead(l.cref, node.data.get_cbase.cref);
-                op.setWrite(l.dst, node);
-            },
-            .tst => |l| {
-                op.addRead(l.src, node.data.tst.in);
-                op.setWrite(l.dst, node);
-            },
-            .eql => |l| {
-                const h = node.data.eql;
-                op.addRead(l.lhs, h.lhs);
-                op.addRead(l.rhs, h.rhs);
-                op.setWrite(l.dst, node);
-            },
-            .gte => |l| {
-                const h = node.data.gte;
-                op.addRead(l.lhs, h.lhs);
-                op.addRead(l.rhs, h.rhs);
-                op.setWrite(l.dst, node);
-            },
-            .gt => |l| {
-                const h = node.data.gt;
-                op.addRead(l.lhs, h.lhs);
-                op.addRead(l.rhs, h.rhs);
-                op.setWrite(l.dst, node);
-            },
-            .lte => |l| {
-                const h = node.data.lte;
-                op.addRead(l.lhs, h.lhs);
-                op.addRead(l.rhs, h.rhs);
-                op.setWrite(l.dst, node);
-            },
-            .not => |l| {
-                op.addRead(l.src, node.data.not.in);
-                op.setWrite(l.dst, node);
-            },
-            .intern => |l| {
-                op.addRead(l.src, node.data.intern.recv);
-                op.setWrite(l.dst, node);
-            },
-            .lt => |l| {
-                const h = node.data.lt;
-                op.addRead(l.lhs, h.lhs);
-                op.addRead(l.rhs, h.rhs);
-                op.setWrite(l.dst, node);
-            },
-            .istype => |l| {
-                op.addRead(l.src, node.data.istype.in);
-                op.setWrite(l.dst, node);
-            },
-            .paramgiven => |l| {
-                op.addRead(l.src, node.data.param_given.raw);
-                op.setWrite(l.dst, node);
-            },
-            .guardtype => |l| {
-                op.addRead(l.src, node.data.guardtype.in);
-                op.setWrite(l.dst, node);
-            },
-            .coerce_to => |l| {
-                op.addRead(l.src, node.data.coerce_to.in);
-                op.setWrite(l.dst, node);
-            },
-            .fixadd => |l| {
-                const h = node.data.fixnum_add;
-                op.addRead(l.lhs, h.lhs);
-                op.addRead(l.rhs, h.rhs);
-                op.setWrite(l.dst, node);
-            },
-            .fixaddi => |l| {
-                op.addRead(l.src, node.data.fixnum_add_imm.src);
-                op.setWrite(l.dst, node);
-            },
-            .newhash => |l| {
-                op.addRead(l.size, node.data.new_hash.size);
-                op.setWrite(l.dst, node);
-            },
-            .newarray => |l| {
-                op.addRead(l.size, node.data.new_array.size);
-                op.setWrite(l.dst, node);
-            },
-            .newrange => |l| {
-                op.addRead(l.begin, node.data.newrange.begin);
-                op.addRead(l.end, node.data.newrange.end);
-                op.setWrite(l.dst, node);
-            },
-            .ldrlocal => |l| {
-                op.addRead(l.ep, node.data.getlocal.ep);
-                op.setWrite(l.dst, node);
-            },
-            .checkblock => |l| {
-                op.addRead(l.src, node.data.checkblock.block);
-                op.setWrite(l.dst, node);
-            },
-            .ldrblockself => |l| {
-                op.addRead(l.src, node.data.blockself.block);
-                op.setWrite(l.dst, node);
-            },
-            .makeblock => |l| {
-                const h = node.data.makeblock;
-                op.addRead(l.self, h.self);
-                op.addRead(l.cref, h.cref);
-                op.addRead(l.ep, h.ep);
-                op.setWrite(l.dst, node);
-            },
-            .escape_env => |l| {
-                op.addRead(l.cur, node.data.escape_env.cur);
-                op.setWrite(l.dst, node);
-            },
-            .escape_block => |l| {
-                op.addRead(l.cur, node.data.escape_block.block);
-                op.setWrite(l.dst, node);
-            },
-            // These re-enter the interpreter and so clobber everything, which the
-            // checker handles by tag; the operands are the same shape regardless.
-            .defmodule => |l| {
-                const h = node.data.define_module;
-                op.addRead(l.cbase, h.cbase);
-                op.addRead(l.cref, h.cref);
-                op.setWrite(ret, node);
-            },
-            .defclass => |l| {
-                const h = node.data.define_class;
-                op.addRead(l.cbase, h.cbase);
-                op.addRead(l.cref, h.cref);
-                op.addRead(l.super, h.superclass);
-                op.setWrite(ret, node);
-            },
-            .defsclass => |l| {
-                const h = node.data.define_sclass;
-                op.addRead(l.recv, h.recv);
-                op.addRead(l.cref, h.cref);
-                op.setWrite(ret, node);
-            },
-
-            // A write only: the value comes from somewhere the checker cannot see,
-            // which is exactly what makes it a definition.
-            .ldrimm => |l| op.setWrite(l.dst, node),
-            .dup => |l| {
-                op.addRead(l.src, node.data.dup.in);
-                op.setWrite(l.dst, node);
-            },
-            .toregexp => |l| {
-                op.addRead(l.src, node.data.toregexp.val);
-                op.setWrite(l.dst, node);
-            },
-            .getbackref => |l| op.setWrite(l.dst, node),
-            .anytostring => |l| {
-                const h = node.data.anytostring;
-                op.addRead(l.recv, h.recv);
-                op.addRead(l.str, h.str);
-                op.setWrite(l.dst, node);
-            },
-            .concatstring => |l| {
-                const h = node.data.concatstring;
-                op.addRead(l.lhs, h.lhs);
-                op.addRead(l.rhs, h.rhs);
-                op.setWrite(l.dst, node);
-            },
-            .ldrsym => |l| op.setWrite(l.dst, node),
-            .ldrcref => |l| op.setWrite(l.dst, node),
-            .ldrfrozencore => |l| op.setWrite(l.dst, node),
-            .ldrrootcbase => |l| op.setWrite(l.dst, node),
-            .ldrblock => |l| op.setWrite(l.dst, node),
-            .ldrexc => |l| op.setWrite(l.dst, node),
-            .ldrglobal => |l| op.setWrite(l.dst, node),
-            .ldrep => |l| op.setWrite(l.dst, node),
-            .ldrlayout => |l| op.setWrite(l.dst, node),
-
-            .pushframe, .popframe, .jump, .dropargs, .pushcount => {},
-
-            .call,
-            .invokeblock,
-            .invokebuiltin,
-            .gather_rest,
-            .mov,
-            .ldrslot,
-            .strslot,
-            .ldrarg,
-            .push2,
-            .pop2,
-            => unreachable,
+            else => {},
         }
+
+        // `append` is never handed a copy together with an HIR node — a copy computes
+        // no value, so there is nothing for one to be the definition of.
+        const roles = insn.regOps() orelse unreachable;
+
+        // The pairing this whole struct exists for: `regOps` says which registers,
+        // `inputIter` says which values, and the two agree on order by construction.
+        // Only as many operands as this instruction reads, not all the node has: one
+        // HIR instruction lowers to several LIR ones and tags them all with itself,
+        // so a `leave`'s `popframe` arrives here reading nothing at all.
+        var inputs = node.data.inputIter();
+        for (roles.reads()) |reg| op.addRead(reg, inputs.next().?);
+
+        if (roles.write) |reg| op.setWrite(reg, node);
         return op;
     }
 
@@ -1875,6 +1911,124 @@ fn verify(insns: []const LirInsn) !void {
     if (arg_depth != 0) return error.PushWithoutPop;
 }
 
+// The basic-block structure of a flat LIR sequence.
+pub const BlockMap = struct {
+    pub const Id = u32;
+
+    /// A pc that does not start a block.
+    pub const none: Id = std.math.maxInt(Id);
+
+    /// Start pc of each block in ascending order, with `insns.len` as a sentinel so
+    /// block `b` runs from `starts[b]` to `starts[b + 1]`.
+    starts: []const u32,
+
+    /// Block index by pc; `none` for a pc that doesn't start one.
+    block_of: []const Id,
+
+    catches: []const CatchEntry,
+
+    /// Leaders are pc 0, every branch target, whatever follows a terminator, and every
+    /// landing pad — a pad is reached by no branch, so nothing else marks it.
+    ///
+    /// Targets are assumed in range; `verify` has already bounded them.
+    pub fn of(mem: std.mem.Allocator, insns: []const LirInsn, catches: []const CatchEntry) !BlockMap {
+        std.debug.assert(insns.len > 0);
+
+        const leader = try mem.alloc(bool, insns.len);
+        @memset(leader, false);
+        leader[0] = true;
+        for (insns, 0..) |insn, pc| {
+            const next = pc + 1;
+            switch (insn) {
+                .jump => |x| {
+                    leader[x.target] = true;
+                    if (next < insns.len) leader[next] = true;
+                },
+                .brif => |x| {
+                    leader[x.truthy] = true;
+                    leader[x.falsy] = true;
+                    if (next < insns.len) leader[next] = true;
+                },
+                .leave => if (next < insns.len) {
+                    leader[next] = true;
+                },
+                else => {},
+            }
+        }
+        for (catches) |c| leader[c.handler_pc] = true;
+
+        var starts: std.ArrayList(u32) = .empty;
+        const block_of = try mem.alloc(Id, insns.len);
+        for (leader, 0..) |is_leader, pc| {
+            block_of[pc] = none;
+            if (!is_leader) continue;
+            block_of[pc] = @intCast(starts.items.len);
+            try starts.append(mem, @intCast(pc));
+        }
+        try starts.append(mem, @intCast(insns.len));
+
+        return .{ .starts = starts.items, .block_of = block_of, .catches = catches };
+    }
+
+    pub fn count(self: *const BlockMap) usize {
+        return self.starts.len - 1;
+    }
+
+    pub fn startOf(self: *const BlockMap, b: Id) u32 {
+        return self.starts[b];
+    }
+
+    /// One past the last pc of `b`.
+    pub fn endOf(self: *const BlockMap, b: Id) u32 {
+        return self.starts[b + 1];
+    }
+
+    /// The block `pc` starts, or `none` when it starts none.
+    pub fn blockAt(self: *const BlockMap, pc: u32) Id {
+        return self.block_of[pc];
+    }
+
+    /// The handler protecting the block starting at `pc`, if any.
+    pub fn handlerOf(self: *const BlockMap, pc: u32) ?u32 {
+        for (self.catches) |c| {
+            if (pc >= c.start_pc and pc < c.end_pc) return c.handler_pc;
+        }
+        return null;
+    }
+
+    // Get successors of `b`
+    pub fn successorsOf(self: *const BlockMap, insns: []const LirInsn, b: Id) !Successors {
+        var out: Successors = .{};
+        const end = self.endOf(b);
+        switch (insns[end - 1]) {
+            .jump => |x| try out.add(self, x.target),
+            .brif => |x| {
+                try out.add(self, x.truthy);
+                try out.add(self, x.falsy);
+            },
+            .leave => {},
+            else => if (end < insns.len) try out.add(self, end),
+        }
+        return out;
+    }
+
+    pub const Successors = struct {
+        buf: [2]Id = undefined,
+        len: u8 = 0,
+
+        fn add(self: *Successors, map: *const BlockMap, pc: u32) !void {
+            const b = map.blockAt(pc);
+            if (b == none) return error.TargetNotBlockStart;
+            self.buf[self.len] = b;
+            self.len += 1;
+        }
+
+        pub fn slice(self: *const Successors) []const Id {
+            return self.buf[0..self.len];
+        }
+    };
+};
+
 const Congruence = struct {
     classes: UnionFind(ir.InstructionId),
 
@@ -1907,9 +2061,7 @@ const Congruence = struct {
 };
 
 const Checker = struct {
-    const BlockId = u32;
-
-    const no_block: BlockId = std.math.maxInt(u32);
+    const BlockId = BlockMap.Id;
 
     /// A location's symbolic contents.
     ///
@@ -1946,15 +2098,9 @@ const Checker = struct {
 
     insns: []const LirInsn,
     symbols: []const SymbolicIr,
-    catches: []const CatchEntry,
     congruence: Congruence,
 
-    /// Start pc of each block in ascending order, with `insns.len` as a sentinel
-    /// so block `b` runs from `starts[b]` to `starts[b + 1]`.
-    starts: []const u32,
-
-    /// LUT of block index. Key is PC, `no_block` for a pc that doesn't start one.
-    block_of: []const BlockId,
+    blocks: BlockMap,
 
     /// `blocks * width`: the state on entry to each block. One state is the whole
     /// register file followed by one symbol per frame slot.
@@ -1991,54 +2137,17 @@ const Checker = struct {
         std.debug.assert(insns.len == symbols.len);
         std.debug.assert(insns.len > 0);
 
-        // Leaders: pc 0, every branch target, and whatever follows a terminator.
-        // `verify` has already bounded every target, so these indexes are in range.
-        const leader = try mem.alloc(bool, insns.len);
-        @memset(leader, false);
-        leader[0] = true;
-        for (insns, 0..) |insn, pc| {
-            const next = pc + 1;
-            switch (insn) {
-                .jump => |x| {
-                    leader[x.target] = true;
-                    if (next < insns.len) leader[next] = true;
-                },
-                .brif => |x| {
-                    leader[x.truthy] = true;
-                    leader[x.falsy] = true;
-                    if (next < insns.len) leader[next] = true;
-                },
-                .leave => if (next < insns.len) {
-                    leader[next] = true;
-                },
-                else => {},
-            }
-        }
-        // A landing pad is reached by no branch, so nothing above marks it.
-        for (catches) |c| leader[c.handler_pc] = true;
-
-        var starts: std.ArrayList(u32) = .empty;
-        const block_of = try mem.alloc(u32, insns.len);
-        for (leader, 0..) |is_leader, pc| {
-            block_of[pc] = no_block;
-            if (!is_leader) continue;
-            block_of[pc] = @intCast(starts.items.len);
-            try starts.append(mem, @intCast(pc));
-        }
-        try starts.append(mem, @intCast(insns.len));
+        const blocks = try BlockMap.of(mem, insns, catches);
 
         const width = total_regs + @as(usize, slots);
-        const blocks = starts.items.len - 1;
         const self: Checker = .{
             .insns = insns,
             .symbols = symbols,
-            .catches = catches,
             .congruence = congruence,
-            .starts = starts.items,
-            .block_of = block_of,
-            .states = try mem.alloc(Sym, blocks * width),
+            .blocks = blocks,
+            .states = try mem.alloc(Sym, blocks.count() * width),
             .width = width,
-            .queued = try mem.alloc(bool, blocks),
+            .queued = try mem.alloc(bool, blocks.count()),
             .incoming = try mem.alloc(Sym, argc),
         };
         @memset(self.states, .unknown);
@@ -2094,15 +2203,6 @@ const Checker = struct {
 
     fn sym(self: *const Checker, id: ir.InstructionId) Sym {
         return Sym.of(self.congruence.classOf(id));
-    }
-
-    /// The handler protecting the block starting at `pc`, if any. Rows are built
-    /// out of whole blocks, so the start pc decides for the whole block.
-    fn handlerOf(self: *const Checker, pc: u32) ?u32 {
-        for (self.catches) |c| {
-            if (pc >= c.start_pc and pc < c.end_pc) return c.handler_pc;
-        }
-        return null;
     }
 
     fn read(self: *const Checker, pc: u32, operand: Operand, regs: []const Sym) !void {
@@ -2202,18 +2302,14 @@ const Checker = struct {
         }
     }
 
-    /// Merge `state` into the entry state of the block starting at `pc`, and queue
-    /// that block if anything moved.
+    /// Merge `state` into `b`'s entry state, and queue it if anything moved.
     fn propagate(
         self: *Checker,
         mem: std.mem.Allocator,
-        pc: u32,
+        b: BlockId,
         state: []const Sym,
         work: *std.ArrayList(u32),
     ) !void {
-        const b = self.block_of[pc];
-        if (b == no_block) return error.TargetNotBlockStart;
-
         var moved = !self.queued[b];
         for (self.stateOf(b), state) |*dst, src| {
             const merged = Sym.meet(dst.*, src);
@@ -2253,9 +2349,9 @@ const Checker = struct {
         @memset(s.raised, .unknown);
         s.stack.clearRetainingCapacity();
 
-        const start = self.starts[b];
-        const end = self.starts[b + 1];
-        const handler = self.handlerOf(start);
+        const start = self.blocks.startOf(b);
+        const end = self.blocks.endOf(b);
+        const handler = self.blocks.handlerOf(start);
 
         for (start..end) |pc| {
             if (handler != null) {
@@ -2277,20 +2373,13 @@ const Checker = struct {
             // `verifyHandlerLiveIn` has already established that everything a
             // landing pad reads is in a slot.
             @memset(regsOf(s.raised), .unknown);
-            try self.propagate(mem, pad, s.raised, w);
+            const to = self.blocks.blockAt(pad);
+            if (to == BlockMap.none) return error.TargetNotBlockStart;
+            try self.propagate(mem, to, s.raised, w);
         }
 
-        switch (self.insns[end - 1]) {
-            .jump => |x| try self.propagate(mem, x.target, s.cur, w),
-            .brif => |x| {
-                try self.propagate(mem, x.truthy, s.cur, w);
-                try self.propagate(mem, x.falsy, s.cur, w);
-            },
-            .leave => {},
-            // Every block ends in a terminator today, so this is the shape a
-            // fall-through would take rather than one that happens.
-            else => if (end < self.insns.len) try self.propagate(mem, end, s.cur, w),
-        }
+        const succs = try self.blocks.successorsOf(self.insns, b);
+        for (succs.slice()) |succ| try self.propagate(mem, succ, s.cur, w);
     }
 
     /// walk a block, merge its exit state into each successor, re-queue whatever moved
@@ -2313,7 +2402,7 @@ const Checker = struct {
         // whatever order the worklist happened to take through the CFG. Checking
         // during the fixpoint would blame whichever predecessor arrived first.
         self.checking = true;
-        for (0..self.starts.len - 1) |b| {
+        for (0..self.blocks.count()) |b| {
             // `queued` was set the first time a block was reached, so a block that
             // never got queued is unreachable and its entry state is meaningless.
             if (self.queued[b]) try self.walk(mem, @intCast(b), &s, null);
@@ -2907,6 +2996,70 @@ fn writeValue(val: Value, w: *std.Io.Writer) !void {
         // added later land here rather than failing to compile.
         else => w.print("0x{x}", .{val.raw()}),
     };
+}
+
+test "BlockMap splits a sequence at its leaders" {
+    const mem = std.testing.allocator;
+    const insns = [_]LirInsn{
+        .{ .pushframe = .{ .slots = 0, .preserved = &.{} } }, // 0
+        .{ .brif = .{ .cond = 0, .truthy = 2, .falsy = 3 } }, // 1
+        .{ .jump = .{ .target = 3 } }, // 2  — a target
+        .{ .popframe = .{ .slots = 0, .preserved = &.{} } }, // 3  — a target
+        .{ .leave = .{ .src = 0 } }, // 4
+    };
+
+    var arena = std.heap.ArenaAllocator.init(mem);
+    defer arena.deinit();
+    const map = try BlockMap.of(arena.allocator(), &insns, &.{});
+
+    // Three blocks: the entry through the branch, the `jump`, and the exit.
+    try std.testing.expectEqual(3, map.count());
+    try std.testing.expectEqual(0, map.startOf(0));
+    try std.testing.expectEqual(2, map.endOf(0));
+    try std.testing.expectEqual(2, map.startOf(1));
+    try std.testing.expectEqual(3, map.startOf(2));
+    try std.testing.expectEqual(5, map.endOf(2));
+
+    // A pc inside a block starts none of them.
+    try std.testing.expectEqual(BlockMap.none, map.blockAt(1));
+    try std.testing.expectEqual(BlockMap.none, map.blockAt(4));
+
+    const entry = try map.successorsOf(&insns, 0);
+    try std.testing.expectEqualSlices(BlockMap.Id, &.{ 1, 2 }, entry.slice());
+
+    const middle = try map.successorsOf(&insns, 1);
+    try std.testing.expectEqualSlices(BlockMap.Id, &.{2}, middle.slice());
+
+    // A `leave` leaves the function rather than another block.
+    const exit = try map.successorsOf(&insns, 2);
+    try std.testing.expectEqual(0, exit.slice().len);
+}
+
+test "BlockMap starts a block at a landing pad nothing branches to" {
+    const mem = std.testing.allocator;
+    // Straight line: nothing branches anywhere, so without the catch table the whole
+    // sequence is one block and pc 2 is in the middle of it.
+    const insns = [_]LirInsn{
+        .{ .pushframe = .{ .slots = 0, .preserved = &.{} } }, // 0
+        .{ .ldrimm = .{ .dst = 0, .val = .{ .imm = .qnil } } }, // 1
+        .{ .ldrexc = .{ .dst = 0 } }, // 2 — the pad
+        .{ .leave = .{ .src = 0 } }, // 3
+    };
+    const catches = [_]CatchEntry{.{ .start_pc = 0, .end_pc = 2, .handler_pc = 2 }};
+
+    var arena = std.heap.ArenaAllocator.init(mem);
+    defer arena.deinit();
+
+    const plain = try BlockMap.of(arena.allocator(), &insns, &.{});
+    try std.testing.expectEqual(1, plain.count());
+
+    // An unwind is the only way in, so the catch row is the only thing that marks it.
+    const map = try BlockMap.of(arena.allocator(), &insns, &catches);
+    try std.testing.expectEqual(2, map.count());
+    try std.testing.expectEqual(1, map.blockAt(2));
+    try std.testing.expectEqual(@as(?u32, 2), map.handlerOf(map.startOf(0)));
+    // The pad is outside the range it handles, so it is not its own handler.
+    try std.testing.expectEqual(@as(?u32, null), map.handlerOf(map.startOf(1)));
 }
 
 test "verify accepts resolved targets and a balanced frame" {

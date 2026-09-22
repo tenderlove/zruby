@@ -33,7 +33,7 @@ pub const RString = struct {
     /// The out-of-line byte buffer of an evacuated string: an ordinary embedded
     /// string parked in the `len` word. Only meaningful once `isEvacuated`.
     fn ext(self: *const RString) *RString {
-        const v: Value = @enumFromInt(self.len);
+        const v: Value = @fromBackingInt(@intCast(self.len));
         return v.cast(RString);
     }
 
