@@ -403,3 +403,18 @@ test "sprintf: a float directive refuses a non-numeric argument" {
     const ex = try vm.expectRaises(mem, vm.eTypeError(), "sprintf('%f', 'x')");
     try testing.expectEqualStrings("can't convert String into Float", ex.getMessage().?.slice());
 }
+
+test "sprintf: String#% spreads an Array across the directives" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try expectFmt(vm, mem, "a-b", "'%s-%s' % ['a', 'b']");
+    try expectFmt(vm, mem, "000000ff-0010", "'%08x-%04x' % [255, 16]");
+    try expectFmt(vm, mem, "3 apples, 5.50 oranges", "'%d apples, %.2f oranges' % [3, 5.5]");
+
+    // A lone non-Array argument is still one argument, and one that happens to be
+    // a String stays a String.
+    try expectFmt(vm, mem, "plain", "'%s' % 'plain'");
+    try expectFmt(vm, mem, "99.50%", "'%.2f%%' % 99.5");
+}

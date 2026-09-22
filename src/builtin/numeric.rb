@@ -16,6 +16,7 @@ class Integer
   #   def <: (Integer | Float) -> bool
   #   def >: (Integer | Float) -> bool
   #   def <<: (Integer | Float) -> Integer
+  #   def |: (Integer) -> Integer
   #   def **: (Integer) -> Integer
   #         | (Float) -> Float
   #   def to_f: () -> Float

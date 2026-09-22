@@ -17,6 +17,7 @@ pub const RNumeric = struct {
         try rt.defineMethod(rt.cInteger, ">", intGt);
         try rt.defineMethod(rt.cInteger, "<<", intLShift);
         try rt.defineMethod(rt.cInteger, "&", intAnd);
+        try rt.defineMethod(rt.cInteger, "|", intOr);
         try rt.defineMethod(rt.cInteger, "**", intPow);
         try rt.defineMethod(rt.cInteger, "to_f", intToF);
 
@@ -81,6 +82,11 @@ pub const RNumeric = struct {
     fn intAnd(rt: *Runtime, recv: Value, a: Value) Error!Value {
         if (!a.isFixnum()) return coerceError(rt, a, "Integer");
         return Value.fromInt(recv.toInt() & a.toInt());
+    }
+
+    fn intOr(rt: *Runtime, recv: Value, a: Value) Error!Value {
+        if (!a.isFixnum()) return coerceError(rt, a, "Integer");
+        return Value.fromInt(recv.toInt() | a.toInt());
     }
 
     fn intLShift(rt: *Runtime, recv: Value, a: Value) Error!Value {

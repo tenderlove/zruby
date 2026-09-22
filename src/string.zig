@@ -531,7 +531,13 @@ pub const RString = struct {
     }
 
     fn strFormat(rt: *Runtime, recv: Value, arg: Value) Error!Value {
-        return @import("sprintf.zig").format(rt, recv.cast(RString).slice(), &.{arg});
+        const fmt = recv.cast(RString).slice();
+        // CRuby's `rb_str_format_m`: an Array argument *is* the argument list, so
+        // `"%s-%s" % [a, b]` fills both directives rather than printing the Array.
+        if (arg.isArray()) {
+            return @import("sprintf.zig").format(rt, fmt, arg.cast(RArray).slice());
+        }
+        return @import("sprintf.zig").format(rt, fmt, &.{arg});
     }
 
     pub fn init(rt: *Runtime, bytes: []const u8, class: Value) !Value {

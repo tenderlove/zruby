@@ -5387,6 +5387,16 @@ test "eval honors negative integer literals and floor division" {
     try testing.expectEqual(Value.fromInt(3), try evalSource(mem, "7 / 2"));
 }
 
+test "Integer#| ors the bits" {
+    const mem = testing.allocator;
+
+    try testing.expectEqual(Value.fromInt(15), try evalSource(mem, "0b1010 | 0b0101"));
+    try testing.expectEqual(Value.fromInt(5), try evalSource(mem, "5 | 0"));
+    try testing.expectEqual(Value.fromInt(-1), try evalSource(mem, "(-1) | 7"));
+    // The shape a UUID builds with: mask, then set the version bits.
+    try testing.expectEqual(Value.fromInt(16948), try evalSource(mem, "(0x1234 & 0x0fff) | 0x4000"));
+}
+
 test "Integer#<< shifts the other way for a negative width" {
     const mem = testing.allocator;
 

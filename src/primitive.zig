@@ -84,6 +84,7 @@ pub const table = [_]Builtin{
     Builtin.of("rb_define_method", method.primitiveDefineMethod),
     Builtin.of("rb_caller_cref", method.primitiveCallerCref),
     Builtin.of("rb_gc_total_time", @import("heap.zig").primGcTotalTime),
+    Builtin.of("rb_random_urandom", @import("random.zig").builtinRandomUrandom),
 } ++ test_table;
 
 pub const test_builtins = builtin.is_test or builtin.mode == .debug;
