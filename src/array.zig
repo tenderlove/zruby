@@ -1164,3 +1164,47 @@ test "array index assignment grows the array, filling the gap with nil" {
 
     try testing.expectEqual(Value.fromInt(18), v); // 7 + length 11
 }
+
+test "Array.new fills a fresh Array" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // A size alone fills with nil; a second argument is the element; a block is
+    // asked for each index and supersedes the default.
+    try expectInts(&.{ 0, 3, 7, 7, 4 }, try vm.evalString(mem,
+        \\ [Array.new.length, Array.new(3).length,
+        \\  Array.new(3, 7)[0], Array.new(3, 7)[2],
+        \\  Array.new(3, 7) { |i| i + 2 }[2]]
+    ));
+
+    try testing.expectEqual(Value.qnil, try vm.evalString(mem, "Array.new(3)[1]"));
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "Array.new(2).is_a?(Array)"));
+
+    // The Array is the receiver `Class#new` allocated, so a subclass stays itself
+    // and the result is an ordinary mutable Array.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\ class Sized < Array; end
+        \\ a = Sized.new(2, 0)
+        \\ a[0] = 9
+        \\ a.is_a?(Sized) && a[0].equal?(9) && a.length.equal?(2)
+    ));
+}
+
+test "Array.new refuses a negative size and a size it cannot convert" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = (try vm.evalString(mem,
+        \\ def t
+        \\   yield
+        \\ rescue => e
+        \\   e.message
+        \\ end
+        \\ [t { Array.new(-1) }, t { Array.new("3") }]
+    )).cast(RArray);
+
+    try testing.expectEqualStrings("negative array size", (try out.get(0)).cast(RString).slice());
+    try testing.expectEqualStrings("no implicit conversion of String into Integer", (try out.get(1)).cast(RString).slice());
+}

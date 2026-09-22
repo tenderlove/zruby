@@ -12,6 +12,31 @@ class Array
   #   def unshift: (*untyped) -> Array
   #   def to_s: () -> String
 
+  # `Array.new(3)` -> `[nil, nil, nil]`, `Array.new(3, :x)` -> three `:x`, and
+  # `Array.new(3) { |i| ... }` -> the block's answer per index. `Class#new`
+  # allocates an empty Array and hands the arguments — and the block — here.
+  #
+  # @rbs self: Array
+  #: (?Integer, ?untyped) ?{ (Integer) -> untyped } -> Array
+  def initialize size = 0, default = nil
+    n = Primitive.coerce_to(size, :int)
+    raise ArgumentError, "negative array size" if n < 0
+
+    i = 0
+    if block_given?
+      while i < n
+        self << yield(i)
+        i = i.succ
+      end
+    else
+      while i < n
+        self << default
+        i = i.succ
+      end
+    end
+    self
+  end
+
   # @rbs self: Array
   #: () ?{ (untyped) -> void } -> Array
   def each
