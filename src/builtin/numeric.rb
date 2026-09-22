@@ -111,6 +111,19 @@ class Float
   #   def to_s: () -> String
   #   def to_i: () -> Integer
 
+  # The negation of native `<`, which already takes a Fixnum argument as a double
+  # and raises `TypeError` for anything non-numeric — so this needs no coercion of
+  # its own, and gets `2.0 >= 2` right where `>` plus an identity check cannot.
+  #
+  # Exact only because no flonum is NaN: `Value.flonumFromDouble` rejects the
+  # out-of-band magnitudes, NaN among them. A boxed `RFloat` would break this —
+  # `nan >= x` and `nan < x` are both false — and wants the three-way comparison
+  # then rather than a negation.
+  #: (Integer | Float) -> bool
+  def >= other
+    !(self < other)
+  end
+
   #: () -> String
   def inspect
     to_s

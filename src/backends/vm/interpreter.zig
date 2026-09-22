@@ -5226,6 +5226,39 @@ test "eval does float arithmetic with fixnum coercion" {
     try testing.expectEqual(Value.qfalse, try evalSource(mem, "3.0 > 5"));
 }
 
+test "Float#>= compares against Floats and Integers" {
+    const mem = testing.allocator;
+
+    try testing.expectEqual(Value.qtrue, try evalSource(mem, "2.0 >= 2.0"));
+    try testing.expectEqual(Value.qtrue, try evalSource(mem, "2.5 >= 2.0"));
+    try testing.expectEqual(Value.qfalse, try evalSource(mem, "1.5 >= 2.5"));
+    try testing.expectEqual(Value.qtrue, try evalSource(mem, "-0.5 >= -1.5"));
+
+    // A Fixnum argument is taken as a double, so an exactly-equal one holds —
+    // which `>` alone plus an identity check could not answer.
+    try testing.expectEqual(Value.qtrue, try evalSource(mem, "2.0 >= 2"));
+    try testing.expectEqual(Value.qtrue, try evalSource(mem, "2.5 >= 2"));
+    try testing.expectEqual(Value.qfalse, try evalSource(mem, "2.0 >= 3"));
+}
+
+test "Float#>= refuses an argument it cannot coerce" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = (try vm.evalString(mem,
+        \\ def t
+        \\   yield
+        \\ rescue TypeError => e
+        \\   e.message
+        \\ end
+        \\ [t { 1.5 >= "x" }, t { 1.5 >= nil }]
+    )).cast(RArray);
+
+    try testing.expectEqualStrings("String can't be coerced into Float", (try out.get(0)).cast(RString).slice());
+    try testing.expectEqualStrings("NilClass can't be coerced into Float", (try out.get(1)).cast(RString).slice());
+}
+
 test "Integer#to_f widens to a Float" {
     const mem = testing.allocator;
 
