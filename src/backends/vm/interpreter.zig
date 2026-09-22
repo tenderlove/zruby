@@ -5226,6 +5226,94 @@ test "eval does float arithmetic with fixnum coercion" {
     try testing.expectEqual(Value.qfalse, try evalSource(mem, "3.0 > 5"));
 }
 
+test "Math.sqrt is the hardware square root, through Float#**" {
+    const mem = testing.allocator;
+
+    // Bit-exact, not approximate: `std.math.pow` answers an exponent of 0.5 with
+    // `@sqrt`, so these are the same values CRuby prints.
+    try testing.expectEqual(3.0, (try evalSource(mem, "Math.sqrt(9)")).flonumToDouble());
+    try testing.expectEqual(1.4142135623730951, (try evalSource(mem, "Math.sqrt(2)")).flonumToDouble());
+    try testing.expectEqual(1.5, (try evalSource(mem, "Math.sqrt(2.25)")).flonumToDouble());
+    try testing.expectEqual(0.0, (try evalSource(mem, "Math.sqrt(0)")).flonumToDouble());
+
+    // An Integer argument comes back a Float, as it does in CRuby.
+    try testing.expectEqual(Value.qtrue, try evalSource(mem, "Math.sqrt(4).is_a?(Float)"));
+}
+
+test "Math.sqrt raises Math::DomainError below zero" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = (try vm.evalString(mem,
+        \\ def t
+        \\   yield
+        \\ rescue Math::DomainError => e
+        \\   e.message
+        \\ end
+        \\ [t { Math.sqrt(-1) }, t { Math.sqrt(-1.5) }]
+    )).cast(RArray);
+
+    // CRuby's own wording, and a StandardError so a bare `rescue` catches it.
+    try testing.expectEqualStrings("Numerical argument is out of domain - sqrt", (try out.get(0)).cast(RString).slice());
+    try testing.expectEqualStrings("Numerical argument is out of domain - sqrt", (try out.get(1)).cast(RString).slice());
+    try testing.expectEqual(Value.qtrue, try evalSource(mem, "Math::DomainError.ancestors.include?(StandardError)"));
+}
+
+test "Float#** raises to a power, promoting an Integer exponent" {
+    const mem = testing.allocator;
+
+    try testing.expectEqual(8.0, (try evalSource(mem, "2.0 ** 3")).flonumToDouble());
+    try testing.expectEqual(2.25, (try evalSource(mem, "1.5 ** 2")).flonumToDouble());
+    try testing.expectEqual(0.5, (try evalSource(mem, "2.0 ** -1")).flonumToDouble());
+    try testing.expectEqual(1.0, (try evalSource(mem, "0.0 ** 0")).flonumToDouble());
+
+    // A fractional exponent is the point of doing this in floating point.
+    try testing.expectEqual(3.0, (try evalSource(mem, "9.0 ** 0.5")).flonumToDouble());
+    try testing.expectEqual(0.25, (try evalSource(mem, "2.0 ** -2.0")).flonumToDouble());
+}
+
+test "Integer#** stays exact, and promotes a Float exponent" {
+    const mem = testing.allocator;
+
+    // Parenthesized: `-2 ** 2` is `-(2 ** 2)` in Ruby, and unary minus on a
+    // non-literal wants `Integer#-@`, which does not exist yet.
+    try testing.expectEqual(Value.fromInt(8), try evalSource(mem, "2 ** 3"));
+    try testing.expectEqual(Value.fromInt(-8), try evalSource(mem, "(-2) ** 3"));
+    try testing.expectEqual(Value.fromInt(4), try evalSource(mem, "(-2) ** 2"));
+    try testing.expectEqual(Value.fromInt(1), try evalSource(mem, "7 ** 0"));
+    try testing.expectEqual(Value.fromInt(1), try evalSource(mem, "0 ** 0"));
+    try testing.expectEqual(Value.fromInt(0), try evalSource(mem, "0 ** 5"));
+    try testing.expectEqual(Value.fromInt(1000000000000000000), try evalSource(mem, "10 ** 18"));
+
+    // A base of 1 or -1 answers without walking the exponent, which is what keeps
+    // a huge one from spinning.
+    try testing.expectEqual(Value.fromInt(1), try evalSource(mem, "1 ** (1 << 40)"));
+    try testing.expectEqual(Value.fromInt(1), try evalSource(mem, "(-1) ** (1 << 40)"));
+    try testing.expectEqual(Value.fromInt(-1), try evalSource(mem, "(-1) ** ((1 << 40) + 1)"));
+
+    // A Float exponent promotes the whole operation, as the other operators do.
+    try testing.expectEqual(3.0, (try evalSource(mem, "9 ** 0.5")).flonumToDouble());
+}
+
+test "** refuses an argument it cannot coerce" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = (try vm.evalString(mem,
+        \\ def t
+        \\   yield
+        \\ rescue TypeError => e
+        \\   e.message
+        \\ end
+        \\ [t { 1.5 ** "x" }, t { 2 ** nil }]
+    )).cast(RArray);
+
+    try testing.expectEqualStrings("String can't be coerced into Float", (try out.get(0)).cast(RString).slice());
+    try testing.expectEqualStrings("NilClass can't be coerced into Integer", (try out.get(1)).cast(RString).slice());
+}
+
 test "Float#>= compares against Floats and Integers" {
     const mem = testing.allocator;
 

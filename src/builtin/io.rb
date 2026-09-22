@@ -28,6 +28,12 @@ class IO
     Primitive.rb_builtin_io_closed(self)
   end
 
+  #: (String, *untyped) -> nil
+  def printf format, *args
+    write(sprintf(format, *args))
+    nil
+  end
+
   #: () -> IO
   def flush
     raise IOError, "closed stream" if closed?

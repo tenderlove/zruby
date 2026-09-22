@@ -17,6 +17,7 @@ pub const RNumeric = struct {
         try rt.defineMethod(rt.cInteger, ">", intGt);
         try rt.defineMethod(rt.cInteger, "<<", intLShift);
         try rt.defineMethod(rt.cInteger, "&", intAnd);
+        try rt.defineMethod(rt.cInteger, "**", intPow);
         try rt.defineMethod(rt.cInteger, "to_f", intToF);
 
         try rt.defineMethod(rt.cFloat, "+", floatPlus);
@@ -25,6 +26,7 @@ pub const RNumeric = struct {
         try rt.defineMethod(rt.cFloat, "/", floatDiv);
         try rt.defineMethod(rt.cFloat, "<", floatLt);
         try rt.defineMethod(rt.cFloat, ">", floatGt);
+        try rt.defineMethod(rt.cFloat, "**", floatPow);
         try rt.defineMethod(rt.cFloat, "to_s", floatToS);
         try rt.defineMethod(rt.cFloat, "to_i", floatToI);
     }
@@ -102,6 +104,33 @@ pub const RNumeric = struct {
         return boxInt(@as(i128, val) << @intCast(width));
     }
 
+    fn intPow(rt: *Runtime, recv: Value, a: Value) Error!Value {
+        if (a.isFlonum()) return newFloat(std.math.pow(f64, intToF64(recv), a.flonumToDouble()));
+        if (!a.isFixnum()) return coerceError(rt, a, "Integer");
+
+        const exp = a.toInt();
+        // CRuby answers a Rational here (`2 ** -1` is `(1/2)`). ZRuby has no Rational,
+        // so this is a seam like `boxInt`'s rather than an answer.
+        if (exp < 0) return error.NotImplemented;
+
+        // A magnitude of 1 or 0 never grows, so the loop below would spin through a
+        // huge exponent without ever overflowing out of it. Every other base outgrows
+        // a Fixnum within 63 multiplications.
+        const base = recv.toInt();
+        if (base == 0) return Value.fromInt(if (exp == 0) 1 else 0);
+        if (base == 1) return Value.fromInt(1);
+        if (base == -1) return Value.fromInt(if (@rem(exp, 2) == 0) 1 else -1);
+
+        var acc: i128 = 1;
+        var n = exp;
+        while (n > 0) : (n -= 1) {
+            acc *= base;
+            // Checked every step, which is also what keeps `acc` inside the i128.
+            if (acc < Value.FIXNUM_MIN or acc > Value.FIXNUM_MAX) return error.NotImplemented;
+        }
+        return boxInt(acc);
+    }
+
     fn intToF(_: *Runtime, recv: Value) Error!Value {
         return newFloat(intToF64(recv));
     }
@@ -162,6 +191,13 @@ pub const RNumeric = struct {
 
     fn floatGt(rt: *Runtime, recv: Value, a: Value) Error!Value {
         return Value.fromBool(recv.flonumToDouble() > (try argToF64(rt, a)));
+    }
+
+    /// CRuby answers a Complex for a negative base raised to a fractional power
+    /// (`(-8.0) ** (1.0/3)`); `pow` gives NaN there, which no flonum can hold, so it
+    /// arrives at `newFloat`'s seam instead.
+    fn floatPow(rt: *Runtime, recv: Value, a: Value) Error!Value {
+        return newFloat(std.math.pow(f64, recv.flonumToDouble(), try argToF64(rt, a)));
     }
 
     fn floatToS(rt: *Runtime, recv: Value) Error!Value {
