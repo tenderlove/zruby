@@ -1862,9 +1862,7 @@ pub const VM = struct {
 
                 // Guarded by the `checkblock` the lowering puts ahead of every
                 // invocation, so this is a block.
-                const b = regs[lir.blk_transfer].cast(RBlock);
-
-                const bar = b.arity();
+                const bar = regs[lir.blk_transfer].cast(RBlock).arity();
 
                 var given: usize = x.argc - 1;
                 var rest_prebuilt = false;
@@ -1951,7 +1949,7 @@ pub const VM = struct {
                     .flags = .{ .rest_prebuilt = rest_prebuilt },
                 }).toValue();
                 self.ec.stack[sp + frame_method] = regs[lir.blk_transfer];
-                self.ec.stack[sp + frame_block] = b.block;
+                self.ec.stack[sp + frame_block] = regs[lir.blk_transfer].cast(RBlock).block;
                 self.ec.stack[sp + frame_env] = Value.fromInt(@intCast(sp + frame_header_len));
                 fp = sp;
                 sp += frame_header_len;
@@ -3680,6 +3678,7 @@ fn readPositions(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq) ![]const ?l
 
 const testing = std.testing;
 const Process = @import("../../process.zig").Process;
+const Gc = @import("../../gc.zig").Gc;
 const RMethodObj = @import("../../method.zig").RMethodObj;
 
 test "every opcode round-trips its own fields" {
@@ -7836,6 +7835,25 @@ test "a block binds a lone Array by auto-splat" {
         .{ .src = y9 ++ "y9 { |*a| a.length }", .want = 1 },
         // Far past the window, to show nothing about it bounds the splat.
         .{ .src = wide ++ "w(a) { |x, *r| x * 1000 + r.length }", .want = 1199 },
+    }) |case| {
+        try testing.expectEqual(Value.fromInt(case.want), try vm.evalString(mem, case.src));
+    }
+}
+
+test "a yield survives a collection that relocates the block" {
+    if (@import("build_options").gc_backend != .zig) return error.SkipZigTest;
+
+    const mem = testing.allocator;
+    const gc = try Gc.init(mem);
+    const vm = try Process.initWithGc(mem, gc);
+    defer vm.deinit(mem);
+    gc.gc_stress = true;
+    gc.gc_compact = true;
+
+    const y9 = "def y9; yield [1, 2, 3, 4, 5, 6, 7, 8, 9]; end; ";
+    for ([_]struct { src: []const u8, want: i64 }{
+        .{ .src = "n = 0; { 1 => 2, 3 => 4 }.each { |pair| n = n + pair[0] }; n", .want = 4 },
+        .{ .src = y9 ++ "y9 { |a, *r| a * 100 + r.length * 10 + r[r.length - 1] }", .want = 189 },
     }) |case| {
         try testing.expectEqual(Value.fromInt(case.want), try vm.evalString(mem, case.src));
     }
