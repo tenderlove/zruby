@@ -1,7 +1,9 @@
 use crate::{
     block_until_gc_done, global_mutator, mark_as_gc_worker, mmtk_instance, zruby_finalize_object,
-    signal_gc_done, ZRubyVM,
+    signal_gc_done, ZRubyVM, TOTAL_GC_TIME_NS,
 };
+use std::sync::atomic::Ordering;
+use std::time::Instant;
 use mmtk::memory_manager;
 use mmtk::util::opaque_pointer::*;
 use mmtk::vm::Collection;
@@ -50,7 +52,13 @@ impl Collection<ZRubyVM> for VMCollection {
     }
 
     fn block_for_gc(_tls: VMMutatorThread) {
+        // The whole stop-the-world span, from the mutator's side: both triggers —
+        // MMTk's alloc slow path and an explicit `handle_user_collection_request`
+        // (`mmtk_zruby_gc`) — park here, so this is every collection. See
+        // `TOTAL_GC_TIME_NS` for why the binding times it instead of MMTk.
+        let started = Instant::now();
         block_until_gc_done();
+        TOTAL_GC_TIME_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
     fn spawn_gc_thread(_tls: VMThread, ctx: GCThreadContext<ZRubyVM>) {

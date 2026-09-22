@@ -70,6 +70,12 @@ pub const Gc = struct {
         return 0;
     }
 
+    /// Nanoseconds spent collecting, ever — the counter behind `GC.total_time`,
+    /// kept by the Rust binding. See `mmtk_ffi.totalGcTimeNs`.
+    pub fn totalTimeNs(_: *const Gc) u64 {
+        return mmtk.totalGcTimeNs();
+    }
+
     /// The `GC.start` hook. Nothing defers a collection under MMTk, so this runs one
     /// synchronously rather than arming `gc_requested` for someone else to service.
     pub fn requestGc(_: *Gc) void {

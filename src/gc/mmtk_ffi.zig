@@ -30,6 +30,7 @@ extern fn mmtk_zruby_init(heap_size: usize) void;
 extern fn mmtk_zruby_alloc(size: usize, alignment: usize) [*]u8;
 extern fn mmtk_zruby_gc() void;
 extern fn mmtk_zruby_used_bytes() usize;
+extern fn mmtk_zruby_total_gc_time_ns() u64;
 extern fn mmtk_zruby_write_barrier(src: usize, slot: usize, target: usize) void;
 extern fn mmtk_zruby_register_finalizer(object: usize) void;
 extern fn mmtk_zruby_pin_object(object: usize) bool;
@@ -145,4 +146,14 @@ pub fn isPinned(object: usize) bool {
 pub fn usedBytes() usize {
     ensureInit();
     return mmtk_zruby_used_bytes();
+}
+
+/// Nanoseconds spent stopped for collection, ever — the counter behind
+/// `GC.total_time`. The binding accumulates it around the mutator's park in
+/// `Collection::block_for_gc`, which every collection passes through, because
+/// MMTk's own timers are private and only run under its harness. Not guarded by
+/// `ensureInit`: with no MMTk yet there have been no collections, and the counter
+/// reads zero on its own.
+pub fn totalGcTimeNs() u64 {
+    return mmtk_zruby_total_gc_time_ns();
 }

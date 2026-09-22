@@ -23,6 +23,16 @@ var cell_checker: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{
     .stack_trace_frames = 0,
 });
 
+/// A monotonic nanosecond reading, for the collection timer behind `GC.total_time`.
+/// This Zig's `std.time` carries only constants, so it is the same `clock_gettime`
+/// call `Process.clock_gettime` makes — and the one CRuby's MMTk binding makes to
+/// time a collection. `CLOCK_MONOTONIC` with a valid pointer has no failure mode.
+fn monotonicNs() u64 {
+    var ts: std.c.timespec = undefined;
+    std.debug.assert(std.c.clock_gettime(.MONOTONIC, &ts) == 0);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
 /// A tracing mark-sweep collector — the in-Zig stand-in for an MMTk `MarkSweep`
 /// plan. It is deliberately written against the *same three VM hooks* the MMTk
 /// binding will use, so proving it correct here proves the hook surface is
@@ -101,6 +111,12 @@ pub const Gc = struct {
     /// threshold. Off in production; `-Dgc-stress` flips the default so the whole
     /// suite asks for the collector at maximum frequency.
     gc_stress: bool = build_options.gc_stress,
+
+    /// Nanoseconds spent inside `collect`, which `GC.total_time` reports. CRuby
+    /// measures the same way — its MMTk binding times the stop-the-world span in
+    /// `gc/mmtk/mmtk.c` rather than asking the collector — because a collector's
+    /// own timers are its business. See `totalTimeNs`.
+    total_time_ns: u64 = 0,
 
     /// Relocate every survivor on every collection instead of sweeping in place.
     /// `-Dgc-compact` flips the default. See the type doc: this is the falsifier
@@ -360,6 +376,11 @@ pub const Gc = struct {
 
     /// Number of live object cells currently tracked — a cheap handle for tests
     /// to observe what a collection reclaimed.
+    /// Nanoseconds spent collecting, ever. The counter behind `GC.total_time`.
+    pub fn totalTimeNs(self: *const Gc) u64 {
+        return self.total_time_ns;
+    }
+
     pub fn cellCount(self: *const Gc) usize {
         return self.cells.items.len;
     }
@@ -488,6 +509,11 @@ pub const Gc = struct {
         std.debug.assert(!self.in_collection);
         self.in_collection = true;
         defer self.in_collection = false;
+
+        // Every collection lands here — an allocation-driven one, `gc_stress`, and
+        // `collectRegistered` alike — so this is the one place the clock belongs.
+        const started = monotonicNs();
+        defer self.total_time_ns += monotonicNs() - started;
 
         const backing = self.backing;
 

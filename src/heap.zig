@@ -2,6 +2,10 @@ const std = @import("std");
 const Value = @import("value.zig").Value;
 const Gc = @import("gc.zig").Gc;
 const handle = @import("handle.zig");
+const runtime = @import("runtime.zig");
+const Runtime = runtime.Runtime;
+const Error = runtime.Error;
+const RNumeric = @import("numeric.zig").RNumeric;
 
 pub const Heap = struct {
     gc: *Gc,
@@ -74,4 +78,54 @@ pub const Heap = struct {
     pub fn requestGc(self: *Heap) void {
         self.gc.requestGc();
     }
+
+    pub fn totalGcTimeNs(self: *const Heap) u64 {
+        return self.gc.totalTimeNs();
+    }
 };
+
+pub fn primGcTotalTime(rt: *Runtime) Error!Value {
+    return RNumeric.boxInt(rt.heap.totalGcTimeNs());
+}
+
+const testing = std.testing;
+const Process = @import("process.zig").Process;
+const build_options = @import("build_options");
+
+test "GC.total_time is a nanosecond count that only moves forward" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // True on either backend, and whether or not a collection has happened yet.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\ a = GC.total_time
+        \\ b = GC.total_time
+        \\ a.is_a?(Integer) && a >= 0 && b >= a
+    ));
+}
+
+test "GC.total_time advances across a collection" {
+    // MMTk decides for itself when to collect, so only the Zig collector can be made
+    // to collect on demand. The MMTk counter is the Rust binding's, exercised by the
+    // `-Dgc=mmtk` build.
+    if (build_options.gc_backend != .zig) return error.SkipZigTest;
+
+    const mem = testing.allocator;
+    const gc = try Gc.init(mem);
+    const vm = try Process.initWithGc(mem, gc);
+    defer vm.deinit(mem);
+    // Collect on every allocation, so a handful of objects is a handful of cycles.
+    gc.gc_stress = true;
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\ before = GC.total_time
+        \\ a = []
+        \\ i = 0
+        \\ while i < 50
+        \\   a << [i]
+        \\   i = i + 1
+        \\ end
+        \\ GC.total_time > before
+    ));
+}

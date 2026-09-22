@@ -194,3 +194,11 @@ fn object_ref(object: usize) -> ObjectReference {
 pub extern "C" fn mmtk_zruby_used_bytes() -> usize {
     memory_manager::used_bytes(mmtk_instance())
 }
+
+/// Nanoseconds spent stopped for collection, ever — the counter behind
+/// `GC.total_time`. Accumulated in `Collection::block_for_gc`, which every
+/// collection passes through.
+#[no_mangle]
+pub extern "C" fn mmtk_zruby_total_gc_time_ns() -> u64 {
+    crate::total_gc_time_ns()
+}

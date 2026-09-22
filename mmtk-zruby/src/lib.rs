@@ -35,7 +35,7 @@
 
 use std::cell::Cell;
 use std::ffi::c_void;
-use std::sync::atomic::AtomicPtr;
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 use mmtk::vm::VMBinding;
@@ -134,6 +134,22 @@ pub(crate) fn block_until_gc_done() {
     while *completed == start {
         completed = GC_CVAR.wait(completed).unwrap();
     }
+}
+
+/// Nanoseconds the mutator has spent parked in `block_for_gc`, ever — which is
+/// the stop-the-world time `GC.total_time` reports.
+///
+/// Measured here, in the binding, rather than asked of MMTk. MMTk does keep a
+/// `total_time` timer (`util::statistics::stats`), but it is private, it prints
+/// in milliseconds through `print_stats` instead of returning a value, and its
+/// counters only advance between `harness_begin`/`harness_end`. CRuby's own MMTk
+/// binding reaches the same conclusion and times the same span with
+/// `clock_gettime` in `gc/mmtk/mmtk.c`.
+pub(crate) static TOTAL_GC_TIME_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Nanoseconds spent collecting, for `mmtk_zruby_total_gc_time_ns`.
+pub(crate) fn total_gc_time_ns() -> u64 {
+    TOTAL_GC_TIME_NS.load(Ordering::Relaxed)
 }
 
 /// Signal the parked mutator that the collection has finished.
