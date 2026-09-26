@@ -1603,7 +1603,7 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, built: Function.Intervals
 
     const layout: Layout = .{
         .intervals = intervals,
-        .env_base = func.env_size,
+        .env_base = func.envSize(),
         .argc = func.arity.argc(),
     };
 
@@ -1614,7 +1614,7 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, built: Function.Intervals
     try positions.appendNTimes(mem, unresolved, func.blocks.len);
 
     const frame: Frame = .{
-        .slots = std.math.cast(Slot, @as(u64, func.env_size) + spill_slots) orelse
+        .slots = std.math.cast(Slot, @as(u64, func.envSize()) + spill_slots) orelse
             return error.FrameTooLarge,
         // Nothing is callee-saved, so a prologue has nothing to preserve: the
         // survivors of each call are pushed at the call site instead.
@@ -3576,7 +3576,7 @@ test "entryCopies moves a parameter that did not get its argument register" {
 
     // One copy, from `arg(3)` and not from `arg(0)`: a lowering that read the argument
     // registers in definition order rather than by index would move `self` here.
-    const layout: Layout = .{ .intervals = intervals, .env_base = cfg.env_size, .argc = cfg.arity.argc() };
+    const layout: Layout = .{ .intervals = intervals, .env_base = cfg.envSize(), .argc = cfg.arity.argc() };
     const copies = try entryCopies(cfg.arena.allocator(), layout, cfg.head);
     try std.testing.expectEqualSlices(Move, &.{
         .{ .src = .{ .reg = arg(3) }, .dst = .{ .reg = 0 } },
@@ -3908,7 +3908,7 @@ test "spill slots start above the env area" {
     );
     defer cfg.deinit();
 
-    try std.testing.expect(cfg.env_size > 0);
+    try std.testing.expect(cfg.envSize() > 0);
 
     const compiled = try compileWithRegs(allocator, cfg, 2);
     defer compiled.deinit(allocator);
@@ -3922,7 +3922,7 @@ test "spill slots start above the env area" {
     for (uses) |u| {
         // The bias `Layout.env_base` applies. Off by one and this is the local the
         // block reads through `ep`.
-        try std.testing.expect(u.slot >= cfg.env_size);
+        try std.testing.expect(u.slot >= cfg.envSize());
         top = @max(top, u.slot + 1);
     }
 
@@ -3936,8 +3936,8 @@ test "spill slots start above the env area" {
     // base. One layout, two addressings, and the bias belongs to exactly one.
     for (insns) |insn| {
         switch (insn) {
-            .ldrlocal => |x| try std.testing.expect(x.offset < cfg.env_size),
-            .strlocal => |x| try std.testing.expect(x.offset < cfg.env_size),
+            .ldrlocal => |x| try std.testing.expect(x.offset < cfg.envSize()),
+            .strlocal => |x| try std.testing.expect(x.offset < cfg.envSize()),
             else => {},
         }
     }

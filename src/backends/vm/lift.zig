@@ -93,7 +93,7 @@ const Lifter = struct {
         const scope = try Scope.init(mem, 0, rt.id2name(iseq.name), null, &.{});
         scope.arity = iseq.arity;
         scope.trusted = iseq.trusted;
-        try seedEnvLocals(scope, iseq.env_size);
+        try restoreLocals(scope, rt, iseq);
 
         const hir_blocks = try arena.alloc(*BasicBlock, blocks.count());
         hir_blocks[0] = scope.entry_block;
@@ -454,19 +454,18 @@ const Lifter = struct {
     }
 };
 
-/// Give the scope the env the sequence was compiled with.
+/// Restore the scope's local table from the sequence's own.
 ///
-/// The names are gone — an ISeq stores the env's *size*, not what lived in it — and
-/// nothing here needs them: the locations this lift reads and writes are registers
-/// and slots, not Ruby locals. But `envSize` is `locals.len`, so the count has to
-/// arrive as that many locals, and they are allocated from the scope's own arena
-/// because the `Function` outlives the lift's.
-fn seedEnvLocals(scope: *Scope, env_size: u16) !void {
+/// Declaration order is env-slot order, so this is what makes `envSize` come out at
+/// the size the frame was built with — and what lets a lifted `getlocal` name a local
+/// rather than a slot number.
+fn restoreLocals(scope: *Scope, rt: *Runtime, iseq: *RISeq) !void {
     const arena = scope.arena.allocator();
-    const locals = try arena.alloc([]const u8, env_size);
-    for (locals, 0..) |*name, i| name.* = try std.fmt.allocPrint(arena, "%env{d}", .{i});
-    scope.locals = locals;
-    scope.locals_in_env = true;
+    const names = try arena.alloc([]const u8, iseq.local_len);
+    // `id2name` hands back the symbol table's copy, which outlives the function.
+    for (iseq.localIds(), names) |id, *name| name.* = rt.id2name(id);
+    scope.locals = names;
+    scope.locals_in_env = iseq.locals_in_env;
 }
 
 /// One name per location, in a single table: registers, then frame slots, then
@@ -555,12 +554,19 @@ fn liftRoundTrip(
     // The printed HIR says nothing about the frame, so this is the only thing
     // holding the env to its original size — and the size is what decides where
     // spill slots start, so getting it wrong corrupts a local rather than failing.
-    if (back.env_size != cfg.env_size) {
+    if (back.envSize() != cfg.envSize()) {
         std.debug.print(
-            "\nenv_size changed: compiled {d}, lifted {d}\n",
-            .{ cfg.env_size, back.env_size },
+            "\nenv size changed: compiled {d}, lifted {d}\n",
+            .{ cfg.envSize(), back.envSize() },
         );
         return error.LiftedEnvSizeDiffers;
+    }
+    if (back.locals.len != cfg.locals.len) return error.LiftedLocalTableDiffers;
+    for (cfg.locals, back.locals) |want, got| {
+        if (!std.mem.eql(u8, want, got)) {
+            std.debug.print("\nlocal name changed: {s} -> {s}\n", .{ want, got });
+            return error.LiftedLocalTableDiffers;
+        }
     }
 
     var saw: [@typeInfo(std.meta.Tag(LirInsn)).@"enum".field_names.len]bool = @splat(false);

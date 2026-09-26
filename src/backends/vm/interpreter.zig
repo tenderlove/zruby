@@ -3278,8 +3278,10 @@ pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, reg
         .origin_ids = compiled.origins,
         .origin_table = func.origins,
         .kw_names = func.kw_names,
+        .locals = func.locals,
+        .locals_in_env = func.locals_in_env,
         .children = children_ref,
-        .meta = .{ .arity = func.arity, .env_size = func.env_size, .trusted = func.trusted },
+        .meta = .{ .arity = func.arity, .trusted = func.trusted },
     });
 }
 
@@ -3291,6 +3293,9 @@ pub const Assembly = struct {
     origin_ids: []const source.OriginId = &.{},
     origin_table: ?*source.OriginTable = null,
     kw_names: []const []const u8 = &.{},
+    /// Locals in declaration order, which is env-slot order.
+    locals: []const []const u8 = &.{},
+    locals_in_env: bool = false,
     children: ?handle.Ref = null,
     meta: Meta = .{},
 };
@@ -3371,6 +3376,13 @@ pub fn assemble(mem: std.mem.Allocator, rt: *Runtime, spec: Assembly) !Value {
         kw_names_ref.get().cast(ArrayBuffer).push(rt.heap, Value.fromSymbolId(try rt.intern(n)));
     }
 
+    // Interned into the sequence's own inline table, not into the symbol pool: the
+    // pool is indexed by instruction operands, and nothing names a local — the table
+    // is there to be read back, by a lift or a debugger.
+    const local_ids = try mem.alloc(SymbolId, spec.locals.len);
+    defer mem.free(local_ids);
+    for (spec.locals, local_ids) |name, *slot| slot.* = try rt.intern(name);
+
     const iseq = try RISeq.init(
         rt,
         try rt.intern(spec.name),
@@ -3382,7 +3394,12 @@ pub fn assemble(mem: std.mem.Allocator, rt: *Runtime, spec: Assembly) !Value {
         call_infos_ref.get(),
         kw_names_ref.get(),
         origins.regions(),
-        spec.meta,
+        .{
+            .arity = spec.meta.arity,
+            .trusted = spec.meta.trusted,
+            .locals = local_ids,
+            .locals_in_env = spec.locals_in_env,
+        },
         rt.cISeq,
     );
     return iseq;
@@ -3952,20 +3969,27 @@ test "an ISeq carries what its Function knows and its words do not" {
         \\ sum + acc
     );
     defer cfg.deinit();
-    try testing.expect(cfg.env_size > 0);
+    try testing.expect(cfg.envSize() > 0);
 
     const scope = vm.runtime().newScope();
     defer scope.release();
     const iseq = scope.holdRef(try encode(mem, vm.runtime(), cfg)).get().cast(RISeq);
 
-    // Neither of these leaves a trace in the words. `env_size` is where the spill
-    // area starts, and a local nothing ever loads emits no `ldrlocal` to infer it
-    // from; `trusted` only changes how well the code optimizes. A reader that
-    // rebuilds a `Function` from a sequence needs both, and would get a plausible
-    // wrong answer for either rather than an error.
-    try testing.expectEqual(cfg.env_size, iseq.env_size);
+    // None of this leaves a trace in the words. A local nothing ever loads emits no
+    // `ldrlocal`, so neither the table nor its size is recoverable; `trusted` only
+    // changes how well the code optimizes. A reader rebuilding a `Function` from a
+    // sequence needs all of it, and would get a plausible wrong answer rather than an
+    // error for any of them.
+    try testing.expectEqual(cfg.envSize(), iseq.envSize());
     try testing.expectEqual(cfg.trusted, iseq.trusted);
     try testing.expectEqual(cfg.arity, iseq.arity);
+
+    // Declaration order is env-slot order, so the names have to come back in it.
+    try testing.expectEqual(cfg.locals.len, iseq.local_len);
+    try testing.expect(cfg.locals.len > 0);
+    for (cfg.locals, iseq.localIds()) |want, got| {
+        try testing.expectEqualStrings(want, vm.id2name(got));
+    }
 }
 
 test "a builtin's ISeq says it was trusted" {

@@ -230,7 +230,11 @@ pub const Function = struct {
     blocks: []const *BasicBlock, // in RPO order
     children: []const *Function,
     insn_count: u64,
-    env_size: u16,
+    /// This function's locals in declaration order, borrowed from the scope arena
+    /// this function owns. Declaration order is env-slot order.
+    locals: []const []const u8 = &.{},
+    /// Whether those locals live in the frame's env. See `Scope.locals_in_env`.
+    locals_in_env: bool = false,
     arity: Arity = .{},
     trusted: bool = false,
     /// This method's declared keyword-parameter names, sorted by name. Borrowed from
@@ -550,7 +554,8 @@ pub const Function = struct {
         arena: std.heap.ArenaAllocator,
         head: *BasicBlock,
         children: []const *Function,
-        env_size: u16,
+        locals: []const []const u8,
+        locals_in_env: bool,
         arity: Arity,
         memory_table: std.AutoHashMapUnmanaged(*Insn, *memory_ssa.MemoryAccess),
         trusted: bool,
@@ -567,7 +572,8 @@ pub const Function = struct {
             .blocks = rpo,
             .insn_count = try numberInsns(rpo),
             .children = children,
-            .env_size = env_size,
+            .locals = locals,
+            .locals_in_env = locals_in_env,
             .arity = arity,
             .trusted = trusted,
             .memory_table = memory_table,
@@ -688,6 +694,10 @@ pub const Function = struct {
         const po = try postOrder(mem, head);
         std.mem.reverse(*BasicBlock, @constCast(po));
         return po;
+    }
+
+    pub fn envSize(self: *const Function) u16 {
+        return if (self.locals_in_env) @intCast(self.locals.len) else 0;
     }
 
     pub fn getName(self: *Function) []const u8 {

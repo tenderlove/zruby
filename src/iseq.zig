@@ -127,7 +127,8 @@ pub const RCallInfo = struct {
 // store it in here.
 pub const Meta = struct {
     arity: Arity = .{},
-    env_size: u16 = 0,
+    locals: []const SymbolId = &.{},
+    locals_in_env: bool = false,
     trusted: bool = false,
 };
 
@@ -149,7 +150,8 @@ pub const RISeq = struct {
     node_len: u32,
     insn_len: usize,
     arity: Arity,
-    env_size: u16,
+    local_len: u32,
+    locals_in_env: bool,
     trusted: bool,
 
     const Self = @This();
@@ -180,6 +182,7 @@ pub const RISeq = struct {
             words.len,
             catches.len,
             symbols.len,
+            meta.locals.len,
             origins.program.len,
             origins.node_program.len,
         ));
@@ -195,13 +198,15 @@ pub const RISeq = struct {
             .origin_len = @intCast(origins.program.len),
             .node_len = @intCast(origins.node_program.len),
             .arity = meta.arity,
-            .env_size = meta.env_size,
+            .local_len = @intCast(meta.locals.len),
+            .locals_in_env = meta.locals_in_env,
             .trusted = meta.trusted,
             .insn_len = words.len,
         };
         @memcpy(obj.insns(), words);
         @memcpy(obj.catchTable(), catches);
         @memcpy(obj.symbolIds(), symbols);
+        @memcpy(obj.localIds(), meta.locals);
         @memcpy(obj.originProgram(), origins.program);
         @memcpy(obj.nodeProgram(), origins.node_program);
         rt.heap.writeRef(Value.fromHeapPtr(obj), &obj.consts, k.get());
@@ -218,6 +223,7 @@ pub const RISeq = struct {
         insn_len: usize,
         catch_len: usize,
         sym_len: usize,
+        local_len: usize,
         origin_len: usize,
         node_len: usize,
     ) usize {
@@ -227,6 +233,7 @@ pub const RISeq = struct {
                 insn_len * @sizeOf(u64) +
                 catch_len * @sizeOf(CatchEntry) +
                 sym_len * @sizeOf(SymbolId) +
+                local_len * @sizeOf(SymbolId) +
                 origin_len +
                 node_len,
             @alignOf(RISeq),
@@ -271,12 +278,27 @@ pub const RISeq = struct {
         return items[0..self.sym_len];
     }
 
-    pub fn originProgram(self: *RISeq) []u8 {
+    pub fn localIds(self: *RISeq) []SymbolId {
         const bytes: [*]u8 = @ptrCast(self);
         const off = @sizeOf(RISeq) +
             self.insn_len * @sizeOf(u64) +
             self.catch_len * @sizeOf(CatchEntry) +
             self.sym_len * @sizeOf(SymbolId);
+        const items: [*]SymbolId = @ptrCast(@alignCast(bytes + off));
+        return items[0..self.local_len];
+    }
+
+    pub fn envSize(self: *RISeq) u16 {
+        return if (self.locals_in_env) @intCast(self.local_len) else 0;
+    }
+
+    pub fn originProgram(self: *RISeq) []u8 {
+        const bytes: [*]u8 = @ptrCast(self);
+        const off = @sizeOf(RISeq) +
+            self.insn_len * @sizeOf(u64) +
+            self.catch_len * @sizeOf(CatchEntry) +
+            self.sym_len * @sizeOf(SymbolId) +
+            self.local_len * @sizeOf(SymbolId);
         return bytes[off..][0..self.origin_len];
     }
 
@@ -294,6 +316,7 @@ pub const RISeq = struct {
             self.insn_len * @sizeOf(u64) +
             self.catch_len * @sizeOf(CatchEntry) +
             self.sym_len * @sizeOf(SymbolId) +
+            self.local_len * @sizeOf(SymbolId) +
             self.origin_len;
         return bytes[off..][0..self.node_len];
     }
@@ -422,7 +445,7 @@ test "an ISeq's four inline regions size independently" {
     try testing.expect(object.sizeOf(more_words.get()) > object.sizeOf(small.get()));
     try testing.expect(object.sizeOf(more_syms.get()) > object.sizeOf(small.get()));
     try testing.expect(object.sizeOf(with_rows.get()) > object.sizeOf(small.get()));
-    try testing.expectEqual(RISeq.cellSize(1, 0, 1, 0, 0), object.sizeOf(small.get()));
+    try testing.expectEqual(RISeq.cellSize(1, 0, 1, 0, 0, 0), object.sizeOf(small.get()));
     try testing.expectEqual(object.sizeOf(small.get()) + 3 * @sizeOf(u64), object.sizeOf(more_words.get()));
 
     // And each region has to start after the one before it, not overlap it: reading the
