@@ -3465,7 +3465,7 @@ const OriginBuilder = struct {
 ///
 /// `mem` is only for the few fields that decode to a slice (a call's keyword names);
 /// it should be an arena, since nothing here tracks what it hands out.
-fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir.LirInsn {
+pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir.LirInsn {
     return switch (try decode(word)) {
         .alen => |x| .{ .alen = .{ .dst = x.dst, .src = x.src } },
         .mov => |x| .{ .mov = .{ .dst = x.dst, .src = x.src } },

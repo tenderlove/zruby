@@ -722,7 +722,7 @@ pub const Instruction = union(InstructionName) {
             // may forward across it; and it does not `Branch`.
             .define_method => .{
                 .read = .{ .b = effect.bits.Constant | effect.bits.Heap },
-                .write = .{ .b = effect.bits.Allocator | effect.bits.Raise | effect.bits.Constant | effect.bits.Heap },
+                .write = .{ .b = effect.bits.Allocator | effect.bits.Raise | effect.bits.Constant | effect.bits.Heap | effect.bits.Reenter },
             },
 
             // Arbitrary user code: assume it touches everything.
@@ -761,10 +761,7 @@ pub const Instruction = union(InstructionName) {
 
     /// Do we need to save live regs across this instruction?
     pub fn clobbersRegisters(self: Instruction) bool {
-        return switch (self) {
-            .call, .invokebuiltin, .invokeblock, .define_class, .define_sclass, .define_module => true,
-            else => false,
-        };
+        return self.effectsOf().write.overlaps(.Reenter);
     }
 
     pub fn isPhi(self: Instruction) bool {

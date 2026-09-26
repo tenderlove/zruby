@@ -97,10 +97,7 @@ pub const Scope = struct {
     forward_slots: []const *Insn = &.{},
     forward_ci: ?*Insn = null,
 
-    /// Blocks and "rescue" force env to exist. We have to read / write locals
-    /// in memory for those cases.
-    has_blocks: bool = false,
-    has_rescue: bool = false,
+    locals_in_env: bool = false,
     /// The innermost landing pad, while a protected region is being compiled.
     handler: ?*BasicBlock = null,
     /// The `ensure` regions enclosing the node being compiled, outermost first.
@@ -529,7 +526,6 @@ pub const Scope = struct {
     }
 
     pub fn pushMakeBlock(self: *Scope, self_op: *Insn, cref: *Insn, ep: *Insn, func: *Function) !*Insn {
-        self.has_blocks = true;
         try self.children.append(self.allocator, func);
         return try self.pushInsn(.{ .makeblock = .{
             .self = self_op,
@@ -637,7 +633,7 @@ pub const Scope = struct {
     }
 
     pub fn envSize(self: *Scope) u16 {
-        return if (self.has_blocks or self.has_rescue) @intCast(self.locals.len) else 0;
+        return if (self.locals_in_env) @intCast(self.locals.len) else 0;
     }
 
     // For hidden flip flop locals
@@ -658,7 +654,7 @@ pub const Scope = struct {
         @memcpy(grown[0..self.locals.len], self.locals);
         grown[self.locals.len] = name;
         self.locals = grown;
-        self.has_blocks = true;
+        self.locals_in_env = true;
         return name;
     }
 
@@ -761,6 +757,36 @@ pub const Scope = struct {
 
     pub fn pushCoerceTo(self: *Scope, in: *Insn, types: TypeSet) !*Insn {
         return try self.pushInsn(.{ .coerce_to = .{ .in = in, .types = types } });
+    }
+
+    /// `pushIsType` for a caller that already has the whole set — a reader
+    /// rebuilding an `istype` gets one, since that is what the instruction stores.
+    pub fn pushIsTypeSet(self: *Scope, in: *Insn, types: TypeSet) !*Insn {
+        return try self.pushInsn(.{ .istype = .{ .in = in, .types = types } });
+    }
+
+    pub fn pushNot(self: *Scope, in: *Insn) !*Insn {
+        return try self.pushInsn(.{ .not = .{ .in = in } });
+    }
+
+    pub fn pushGte(self: *Scope, lhs: *Insn, rhs: *Insn) !*Insn {
+        return try self.pushInsn(.{ .gte = .{ .lhs = lhs, .rhs = rhs } });
+    }
+
+    pub fn pushGt(self: *Scope, lhs: *Insn, rhs: *Insn) !*Insn {
+        return try self.pushInsn(.{ .gt = .{ .lhs = lhs, .rhs = rhs } });
+    }
+
+    pub fn pushLte(self: *Scope, lhs: *Insn, rhs: *Insn) !*Insn {
+        return try self.pushInsn(.{ .lte = .{ .lhs = lhs, .rhs = rhs } });
+    }
+
+    pub fn pushLt(self: *Scope, lhs: *Insn, rhs: *Insn) !*Insn {
+        return try self.pushInsn(.{ .lt = .{ .lhs = lhs, .rhs = rhs } });
+    }
+
+    pub fn pushFixnumAdd(self: *Scope, lhs: *Insn, rhs: *Insn) !*Insn {
+        return try self.pushInsn(.{ .fixnum_add = .{ .lhs = lhs, .rhs = rhs } });
     }
 
     pub fn pushIsType(self: *Scope, in: *Insn, atom: Atom) !*Insn {

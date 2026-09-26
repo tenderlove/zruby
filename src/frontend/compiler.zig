@@ -281,18 +281,6 @@ pub const Compiler = struct {
         return sentinel;
     }
 
-    /// Spill every local into its env slot, so the pad can reload them after a
-    /// raise. Entry seeding means each one already has an SSA definition.
-    fn seedEnv(cc: *Compiler, scope: *Scope) !void {
-        _ = cc;
-        if (scope.locals.len == 0) return;
-        const ep = try scope.pushGetEp(0);
-        for (scope.locals, 0..) |lname, i| {
-            const v = try scope.readVariable(lname, scope.currentBlock());
-            try scope.pushSetLocal(ep, @intCast(i), v);
-        }
-    }
-
     const Region = struct {
         outer: ?*BasicBlock,
         body_entry: *BasicBlock,
@@ -374,10 +362,8 @@ pub const Compiler = struct {
         rescue: *const c.pm_rescue_node_t,
         else_clause: ?*c.pm_else_node_t,
     ) !*Insn {
-        scope.has_rescue = true;
-
         // Nil fill any variables that haven't been defined yet
-        try cc.seedEnv(scope);
+        try cc.spillLocals(scope);
 
         // What a bare `raise` re-raises once this handler is done: nil, unless this
         // `rescue` sits inside an enclosing one. Read at run time rather than tracked
@@ -523,8 +509,7 @@ pub const Compiler = struct {
         node: *const c.pm_begin_node_t,
         ensure: *const c.pm_ensure_node_t,
     ) !*Insn {
-        scope.has_rescue = true;
-        try cc.seedEnv(scope);
+        try cc.spillLocals(scope);
 
         const region = try cc.openRegion(scope);
         try scope.sealBlock(region.body_entry);
@@ -1093,14 +1078,11 @@ pub const Compiler = struct {
         return try scope.pushGuardType(try scope.pushPhi(arr_params), .initOne(.array));
     }
 
-    /// Store each defined local into this frame's env area ahead of a
-    /// call-with-block: `get_ep 0` resolves our own env, and each local writes to
-    /// the slot at its local-table index via `setlocal`.
     fn spillLocals(cc: *Compiler, scope: *Scope) !void {
         _ = cc;
+        scope.locals_in_env = true;
         var ep: ?*Insn = null;
         for (scope.locals, 0..) |lname, i| {
-            if (!scope.hasDef(lname)) continue;
             const env = ep orelse blk: {
                 const e = try scope.pushGetEp(0);
                 ep = e;

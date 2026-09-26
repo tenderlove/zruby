@@ -13,9 +13,10 @@ pub const bits = struct {
     pub const Locals: Bits = 1 << 4; // env frame slots (getlocal/setlocal)
     pub const Constant: Bits = 1 << 5; // constant table (get/set_constant, cbase)
     pub const Heap: Bits = 1 << 6; // object heap: ivars, array/hash elements
+    pub const Reenter: Bits = 1 << 7;
 
     // Interior
-    pub const Control: Bits = Branch | Raise | Errinfo;
+    pub const Control: Bits = Branch | Raise | Errinfo | Reenter;
     pub const Memory: Bits = Locals | Constant | Heap;
     pub const Any: Bits = Allocator | Control | Memory;
 
@@ -32,6 +33,7 @@ pub const AbstractHeap = struct {
     pub const Branch: AbstractHeap = .{ .b = bits.Branch };
     pub const Raise: AbstractHeap = .{ .b = bits.Raise };
     pub const Errinfo: AbstractHeap = .{ .b = bits.Errinfo };
+    pub const Reenter: AbstractHeap = .{ .b = bits.Reenter };
     pub const Control: AbstractHeap = .{ .b = bits.Control };
     pub const Locals: AbstractHeap = .{ .b = bits.Locals };
     pub const Constant: AbstractHeap = .{ .b = bits.Constant };

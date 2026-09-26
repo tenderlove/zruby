@@ -424,6 +424,24 @@ pub const LirInsn = union(enum) {
         }
         return op;
     }
+
+    /// Must stay in step with `effect.bits.Reenter` on the HIR side, which is where
+    /// the allocator reads the same fact from.
+    pub fn reenters(self: LirInsn) bool {
+        return switch (self) {
+            .call,
+            .invokeblock,
+            .invokebuiltin,
+            .defclass,
+            .defsclass,
+            .defmodule,
+            .defmethod,
+            .defsmethod,
+            .alias,
+            => true,
+            else => false,
+        };
+    }
 };
 
 /// Allocate registers for `func` and lower it to a flat LIR.
@@ -812,11 +830,20 @@ const LirAssembler = struct {
                 .dst = site.write(insn),
                 .src = try site.read(x.ary),
             } }),
-            .alias => |x| try self.append(mem, insn, .{ .alias = .{
-                .cref = try site.read(x.cref),
-                .new_name = try site.read(x.new_name),
-                .old_name = try site.read(x.old_name),
-            } }),
+            .alias => |x| {
+                const cref = try site.read(x.cref);
+                const new_name = try site.read(x.new_name);
+                const old_name = try site.read(x.old_name);
+
+                const saved = self.save_sets.get(insn.resolve().id);
+                try self.emitPushRun(mem, saved);
+                try self.append(mem, insn, .{ .alias = .{
+                    .cref = cref,
+                    .new_name = new_name,
+                    .old_name = old_name,
+                } });
+                try self.emitResultTail(mem, insn, saved);
+            },
             .aset => |x| try self.append(mem, insn, .{ .aset = .{
                 .recv = try site.read(x.recv),
                 .key = try site.read(x.key),
@@ -1027,17 +1054,34 @@ const LirAssembler = struct {
                 .src = try site.read(x.src),
                 .imm = x.imm,
             } }),
-            .define_method => |x| try self.append(mem, insn, .{ .defmethod = .{
-                .cref = try site.read(x.cref),
-                .name = x.name,
-                .child = try self.childIndexOf(x.func),
-            } }),
-            .definesmethod => |x| try self.append(mem, insn, .{ .defsmethod = .{
-                .recv = try site.read(x.recv),
-                .cref = try site.read(x.cref),
-                .name = x.name,
-                .child = try self.childIndexOf(x.func),
-            } }),
+            .define_method => |x| {
+                const cref = try site.read(x.cref);
+                const child = try self.childIndexOf(x.func);
+
+                const saved = self.save_sets.get(insn.resolve().id);
+                try self.emitPushRun(mem, saved);
+                try self.append(mem, insn, .{ .defmethod = .{
+                    .cref = cref,
+                    .name = x.name,
+                    .child = child,
+                } });
+                try self.emitResultTail(mem, insn, saved);
+            },
+            .definesmethod => |x| {
+                const recv = try site.read(x.recv);
+                const cref = try site.read(x.cref);
+                const child = try self.childIndexOf(x.func);
+
+                const saved = self.save_sets.get(insn.resolve().id);
+                try self.emitPushRun(mem, saved);
+                try self.append(mem, insn, .{ .defsmethod = .{
+                    .recv = recv,
+                    .cref = cref,
+                    .name = x.name,
+                    .child = child,
+                } });
+                try self.emitResultTail(mem, insn, saved);
+            },
             .define_class => |x| try self.emitDefineClass(mem, &site, insn, x),
             .define_sclass => |x| try self.emitDefineSingletonClass(mem, &site, insn, x),
             .define_module => |x| try self.emitDefineModule(mem, &site, insn, x),
@@ -2287,14 +2331,7 @@ const Checker = struct {
                         stack.items.len -= x.count + 1;
                     },
                     // Everything that re-enters the interpreter destroys all regs
-                    .call,
-                    .invokeblock,
-                    .invokebuiltin,
-                    .defclass,
-                    .defsclass,
-                    .defmodule,
-                    => @memset(regs, .unknown),
-                    else => {},
+                    else => if (insn.reenters()) @memset(regs, .unknown),
                 }
 
                 if (op.write) |w| regs[w.reg] = self.sym(w.orig);

@@ -390,6 +390,7 @@ test {
     _ = @import("utils/parcopy.zig");
     _ = @import("backends/regalloc.zig");
     _ = @import("backends/vm/lir.zig");
+    _ = @import("backends/vm/lift.zig");
     _ = @import("backends/vm/interpreter.zig");
     _ = @import("builtins.zig");
     _ = @import("frontend/memory_ssa.zig");
