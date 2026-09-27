@@ -13,19 +13,28 @@ const iseq_mod = @import("../../iseq.zig");
 const RISeq = iseq_mod.RISeq;
 const Runtime = @import("../../runtime.zig").Runtime;
 const Value = @import("../../value.zig").Value;
+const primitive = @import("../../primitive.zig");
 
 const LirInsn = lir.LirInsn;
 const BlockMap = lir.BlockMap;
+
+const Frame = struct { block: BlockMap.Id, next: u8 };
 
 pub const Error = error{
     ReadClobbered,
     UnbalancedStack,
     UnsupportedInstruction,
+    BuiltinIndexOutOfRange,
+    ChildIndexOutOfRange,
+    CatchRowNotBlockStart,
+    RegionHasNoEntry,
     MissingFrame,
 } || error{OutOfMemory};
 
 /// Rebuild `iseq` as an HIR `Function`.
-pub fn lift(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq) !*Function {
+/// `anyerror` because a nested sequence is lifted by calling back into here, and an
+/// inferred error set cannot close over its own recursion.
+pub fn lift(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq) anyerror!*Function {
     var arena = std.heap.ArenaAllocator.init(mem);
     defer arena.deinit();
 
@@ -71,11 +80,23 @@ const Lifter = struct {
     preds_seen: []u32,
     sealed: []bool,
 
+    /// For a landing pad, the block whose values it inherits.
+    ///
+    /// A pad is entered by unwinding, so nothing branches to it and Braun has no
+    /// predecessor to recurse into. What it reads as a *value* is only ever defined
+    /// before the protected region — anything the region itself computes reaches it
+    /// through the env, which is why `writeThrough` exists — so the region's own
+    /// block is where those definitions are in scope.
+    inherit: []?BlockMap.Id,
+
     names: [][]const u8,
     slots: lir.Slot,
     argc: u16,
 
-    stack: std.ArrayList(*Insn),
+    /// `null` is the count slot an overflowing call pushes above its arguments: a
+    /// fixnum the VM reads back rather than an SSA value, but it takes a slot, and
+    /// the depth is what the arguments are found at.
+    stack: std.ArrayList(?*Insn),
 
     killed: [lir.total_regs]bool = @splat(false),
 
@@ -111,6 +132,23 @@ const Lifter = struct {
         const sealed = try arena.alloc(bool, blocks.count());
         @memset(sealed, false);
 
+        const inherit = try arena.alloc(?BlockMap.Id, blocks.count());
+        @memset(inherit, null);
+        for (iseq.catchTable()) |row| {
+            const pad = blocks.blockAt(row.handler_pc);
+            const region = blocks.blockAt(row.start_pc);
+            if (pad == BlockMap.none or region == BlockMap.none) return Error.CatchRowNotBlockStart;
+            inherit[pad] = region;
+        }
+
+        // What a re-lowering rebuilds the catch table from.
+        for (hir_blocks, 0..) |hir, b| {
+            const handler_pc = blocks.handlerOf(blocks.startOf(@intCast(b))) orelse continue;
+            const pad = blocks.blockAt(handler_pc);
+            if (pad == BlockMap.none) return Error.CatchRowNotBlockStart;
+            hir.handler = hir_blocks[pad];
+        }
+
         return .{
             .arena = arena,
             .rt = rt,
@@ -122,6 +160,7 @@ const Lifter = struct {
             .preds_total = preds_total,
             .preds_seen = preds_seen,
             .sealed = sealed,
+            .inherit = inherit,
             .names = try locationNames(arena, slots, argc),
             .slots = slots,
             .argc = argc,
@@ -148,7 +187,13 @@ const Lifter = struct {
     /// window — in an incoming slot below `fp`. Seeding those is what gives the rest
     /// of the walk something to read; the inverse of `Checker.seedParams`.
     fn seedParams(self: *Lifter) !void {
-        for (0..self.argc) |i| {
+        // The whole register window, not just what this signature declares: a `*rest`
+        // or `...` prologue reads `getparam(first)..getparam(max_args - 1)` so the
+        // allocator keeps those argument registers live, and those indexes are past
+        // `arity.argc()`. Seeding wide costs nothing — a parameter nothing reads is
+        // dead, and `simplify` sweeps it before anyone sees the function.
+        const window = @max(self.argc, @as(usize, lir.max_args));
+        for (0..window) |i| {
             const param = try self.scope.pushGetParam(i);
             if (i < lir.max_args) {
                 try self.write(0, lir.arg(@intCast(i)), param);
@@ -166,15 +211,44 @@ const Lifter = struct {
         const seen = try self.arena.alloc(bool, n);
         @memset(seen, false);
 
-        // Iterative post-order, so a deeply nested sequence cannot overflow the
-        // stack: each frame remembers how many successors it has already taken.
-        const Frame = struct { block: BlockMap.Id, next: u8 };
         var work: std.ArrayList(Frame) = .empty;
         defer work.deinit(self.arena);
 
         var filled: usize = n;
-        try work.append(self.arena, .{ .block = 0, .next = 0 });
-        seen[0] = true;
+        var roots: std.ArrayList(BlockMap.Id) = .empty;
+        defer roots.deinit(self.arena);
+        try roots.append(self.arena, 0);
+        // Each pad is its own root, walked after everything reachable from entry so
+        // the definitions it inherits are established by then.
+        for (self.inherit, 0..) |from, b| {
+            if (from != null) try roots.append(self.arena, @intCast(b));
+        }
+
+        // Back to front, because each sweep fills `order` from the back: the root
+        // swept last is the one that ends up first. Entry has to come first, so it
+        // goes last here, and the pads — which read what the rest of the function
+        // established — are swept before it.
+        var i = roots.items.len;
+        while (i > 0) {
+            i -= 1;
+            const root = roots.items[i];
+            if (seen[root]) continue;
+            try work.append(self.arena, .{ .block = root, .next = 0 });
+            seen[root] = true;
+            try self.postOrder(&work, seen, order, &filled);
+        }
+        return order[filled..];
+    }
+
+    /// One depth-first sweep, appending to `order` from the back so the result reads
+    /// as reverse post-order.
+    fn postOrder(
+        self: *Lifter,
+        work: *std.ArrayList(Frame),
+        seen: []bool,
+        order: []BlockMap.Id,
+        filled: *usize,
+    ) !void {
         while (work.items.len > 0) {
             const top = &work.items[work.items.len - 1];
             const succs = try self.blocks.successorsOf(self.insns, top.block);
@@ -192,14 +266,10 @@ const Lifter = struct {
                 }
                 continue;
             }
-            filled -= 1;
-            order[filled] = top.block;
+            filled.* -= 1;
+            order[filled.*] = top.block;
             _ = work.pop();
         }
-
-        // Unreachable blocks never entered the walk, so the front of `order` is still
-        // untouched; hand back only the part that was filled.
-        return order[filled..];
     }
 
     fn walk(self: *Lifter, b: BlockMap.Id) !void {
@@ -207,6 +277,8 @@ const Lifter = struct {
         // that is already true for everything but a loop header, which seals later,
         // when `walk` reaches the block holding its back edge.
         if (!self.sealed[b] and self.preds_seen[b] == self.preds_total[b]) try self.seal(b);
+
+        if (self.inherit[b]) |region| try self.seedPad(b, region);
 
         self.scope.setCurrentBlock(self.hir_blocks[b]);
         self.stack.clearRetainingCapacity();
@@ -228,6 +300,45 @@ const Lifter = struct {
                 try self.seal(succ);
             }
         }
+    }
+
+    fn seedPad(self: *Lifter, pad: BlockMap.Id, region: BlockMap.Id) !void {
+        // `openRegion` seeds from the block it was still building when it opened the
+        // region, which is the one that jumps in: the region's first predecessor. A
+        // `retry` back edge is appended after it and is not what a pad inherits.
+        const into = self.hir_blocks[region];
+        if (into.predecessors.items.len == 0) return Error.RegionHasNoEntry;
+        const from = into.predecessors.items[0];
+
+        // Slots only. An unwind restores no registers, which is why
+        // `markHandlerLiveIn` forces everything live into a pad to spill and
+        // `verifyHandlerLiveIn` checks that it did — so a register here holds
+        // whatever the pad's own code put there, and `ret_scratch` around a call
+        // inside the pad is the shape that proves it.
+        const start = self.blocks.startOf(region);
+        for (self.slotNames(), 0..) |name, slot| {
+            // Written before the region, which for a value the pad inherits is where
+            // its store has to be: the pad can be entered at the region's first
+            // instruction, so anything it reads was already in memory by then. A slot
+            // the pad spills to itself is not inherited and would dead-end here.
+            if (!self.storedBefore(@intCast(slot), start)) continue;
+            const v = try self.scope.readVariable(name, from);
+            try self.scope.writeVariable(name, self.hir_blocks[pad], v);
+        }
+    }
+
+    fn slotNames(self: *const Lifter) [][]const u8 {
+        return self.names[lir.total_regs..][0..self.slots];
+    }
+
+    fn storedBefore(self: *const Lifter, slot: lir.Slot, pc: u32) bool {
+        for (self.insns[0..pc]) |insn| {
+            switch (insn) {
+                .strslot => |x| if (x.slot == slot) return true,
+                else => {},
+            }
+        }
+        return false;
     }
 
     fn seal(self: *Lifter, b: BlockMap.Id) !void {
@@ -274,8 +385,8 @@ const Lifter = struct {
             },
             .pop2 => |x| {
                 if (self.stack.items.len < 2) return Error.UnbalancedStack;
-                try self.write(b, x.a, self.stack.pop().?);
-                try self.write(b, x.b, self.stack.pop().?);
+                try self.write(b, x.a, try self.popValue());
+                try self.write(b, x.b, try self.popValue());
             },
             else => unreachable,
         }
@@ -355,6 +466,44 @@ const Lifter = struct {
                 break :blk null;
             },
 
+            .pusharg => blk: {
+                try self.stack.append(self.arena, args[0]);
+                break :blk null;
+            },
+            .pushcount => blk: {
+                try self.stack.append(self.arena, null);
+                break :blk null;
+            },
+            .dropargs => |x| blk: {
+                if (!x.dynamic) {
+                    if (self.stack.items.len < @as(usize, x.count) + 1) return Error.UnbalancedStack;
+                    self.stack.items.len -= @as(usize, x.count) + 1;
+                }
+                break :blk null;
+            },
+
+            .escape_env => try scope.pushEscapeEnv(args[0]),
+            .escape_block => try scope.pushEscapeBlock(args[0]),
+            .checkblock => try scope.pushCheckBlock(args[0]),
+            .ldrblockself => try scope.pushBlockSelf(args[0]),
+
+            .call => |x| try self.buildCall(x, args),
+            // `argc` counts the block's `self` slot, and the block itself rode
+            // `blk_transfer` — the last register `regOps` named.
+            .invokeblock => |x| try scope.pushInvokeBlock(
+                args[args.len - 1],
+                args[0],
+                args[1..x.argc],
+                x.pair,
+            ),
+            // No implicit receiver: every argument register is a parameter. The name
+            // is not in the sequence — the index into the table is the whole
+            // reference — so it comes back from the table.
+            .invokebuiltin => |x| blk: {
+                if (x.index >= primitive.table.len) break :blk Error.BuiltinIndexOutOfRange;
+                break :blk try scope.pushInvokeBuiltin(x.index, primitive.table[x.index].name, args);
+            },
+
             .jump => |x| blk: {
                 try scope.pushJump(self.hir_blocks[self.blockAt(x.target)]);
                 break :blk null;
@@ -372,35 +521,111 @@ const Lifter = struct {
                 break :blk null;
             },
 
-            // Not yet, and each for a reason of its own: an argument list is
-            // spread across the convention rather than named here, a definition
-            // names a child sequence that has to be lifted too, and a parameter
-            // prologue past a plain signature needs the callee's arity to read.
-            .call,
-            .invokeblock,
-            .invokebuiltin,
-            .pusharg,
-            .pushcount,
-            .dropargs,
-            .gather_rest,
-            .paramgiven,
-            .ldrlayout,
-            .defmethod,
-            .defsmethod,
-            .defclass,
-            .defsclass,
-            .defmodule,
-            .makeblock,
-            // These four would be one line each, but they only ever appear beside
-            // a `makeblock`, so there is nothing to exercise them yet.
-            .escape_env,
-            .escape_block,
-            .checkblock,
-            .ldrblockself,
-            => Error.UnsupportedInstruction,
+            .ldrlayout => try scope.pushParamLayout(),
+            .paramgiven => try scope.pushParamGiven(args[0]),
+            .gather_rest => |x| try scope.pushGatherRest(
+                args[args.len - 1],
+                x.first,
+                args[0 .. args.len - 1],
+            ),
+
+            .defmethod => |x| try scope.pushDefineMethod(x.name, args[0], try self.child(x.child)),
+            .defsmethod => |x| try scope.pushDefinesMethod(
+                args[0],
+                x.name,
+                args[1],
+                try self.child(x.child),
+            ),
+            .defclass => |x| try scope.pushDefineClass(
+                args[0],
+                x.name,
+                args[1],
+                args[2],
+                try self.child(x.child),
+            ),
+            .defmodule => |x| try scope.pushDefineModule(
+                args[0],
+                x.name,
+                args[1],
+                try self.child(x.child),
+            ),
+            .defsclass => |x| try scope.pushDefineSingletonClass(
+                args[0],
+                args[1],
+                try self.child(x.child),
+            ),
+            .makeblock => |x| try scope.pushMakeBlock(
+                args[0],
+                args[1],
+                args[2],
+                try self.child(x.child),
+            ),
 
             .mov, .ldrslot, .strslot, .ldrarg, .push2, .pop2 => unreachable,
         };
+    }
+
+    /// A call's arguments, which arrive by two routes: the register window, and — for
+    /// a call too wide for it — the value stack.
+    fn buildCall(self: *Lifter, x: @FieldType(LirInsn, "call"), args: []const *Insn) !*Insn {
+        // Widths spelled out: `@min` against a comptime bound narrows its result type,
+        // and `1 + in_regs` then overflows the narrowed one.
+        const total: usize = @as(usize, x.argc) - 1; // the receiver is `args[0]`
+        const in_regs: usize = @min(total, lir.max_args - 1);
+        const overflow: usize = total - in_regs;
+
+        var params: std.ArrayList(*Insn) = .empty;
+        defer params.deinit(self.arena);
+        try params.appendSlice(self.arena, args[1 .. 1 + in_regs]);
+
+        // Still on the stack: the `dropargs` that closes the run comes *after* the
+        // call. They were pushed in index order with the count on top, so they read
+        // back in index order from underneath it.
+        if (overflow > 0) {
+            const top = self.stack.items.len;
+            if (top < overflow + 1) return Error.UnbalancedStack;
+            if (self.stack.items[top - 1] != null) return Error.UnbalancedStack;
+            for (self.stack.items[top - 1 - overflow .. top - 1]) |slot| {
+                try params.append(self.arena, slot orelse return Error.UnbalancedStack);
+            }
+        }
+
+        // `pushCallWithBlock` copies the parameters into the scope arena but takes the
+        // flags as they are, and these names were decoded into the lift's arena.
+        const kw_names = try self.scope.arena.allocator().dupe([]const u8, x.kw_names);
+
+        return try self.scope.pushCallWithBlock(
+            args[0],
+            x.name,
+            params.items,
+            if (x.has_block) args[args.len - 1] else null,
+            .{
+                .self_call = x.self_call,
+                .super = x.super,
+                .has_splat = x.has_splat,
+                .has_forward = x.has_forward,
+                .has_kwsplat = x.has_kwsplat,
+                .kw_names = kw_names,
+            },
+        );
+    }
+
+    fn child(self: *Lifter, index: u16) !*Function {
+        const scope = self.rt.newScope();
+        defer scope.release();
+
+        const kids = self.iseq.childSlice();
+        if (index >= kids.len) return Error.ChildIndexOutOfRange;
+        const held = scope.holdRef(kids[index]);
+
+        // The scope's allocator, because `Function.deinit` frees its children with
+        // the allocator they were built with and this one becomes a child.
+        return try lift(self.scope.allocator, self.rt, held.get().cast(RISeq));
+    }
+
+    fn popValue(self: *Lifter) !*Insn {
+        return (self.stack.pop() orelse return Error.UnbalancedStack) orelse
+            Error.UnbalancedStack;
     }
 
     /// A pooled immediate back as the instruction that produces it. Several HIR
@@ -689,4 +914,176 @@ test "lifting follows a value through a spill and back" {
     try testing.expect(both.sawInsn(.strslot));
     try testing.expect(both.sawInsn(.ldrslot));
     try testing.expect(both.sawInsn(.mov));
+}
+
+test "lifting a call rebuilds its receiver, arguments and flags" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try expectRoundTrip(mem, vm, "def f(a); a.foo; end", 0);
+    try expectRoundTrip(mem, vm, "def f(a, b); a.foo(b, 1, :two); end", 0);
+    // An implicit receiver, which is the flag that decides whether a private method
+    // is reachable — and is not recoverable from the register window.
+    try expectRoundTrip(mem, vm, "def f(a); bar(a); end", 0);
+    try expectRoundTrip(mem, vm, "def f(a); a < 1 ? a : 1; end", 0);
+}
+
+test "lifting a call reads its overflow arguments off the stack" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Nine arguments and a receiver: the register window holds seven of them and the
+    // rest are pushed, with a count slot on top. The `dropargs` that closes the run
+    // comes after the call, so they are still on the stack when it is rebuilt.
+    const both = try expectRoundTripWithRegs(mem, vm,
+        \\ def f(a)
+        \\   a.wide(1, 2, 3, 4, 5, 6, 7, 8, 9)
+        \\ end
+    , 0, lir.num_regs);
+    defer both.deinit(mem);
+
+    try testing.expect(both.sawInsn(.pusharg));
+    try testing.expect(both.sawInsn(.pushcount));
+    try testing.expect(both.sawInsn(.dropargs));
+}
+
+test "lifting a call saves and restores the values live across it" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Two calls with a value live across the first: the survivor run pushes it and
+    // pops it back, which the lift has to replay as plain copies.
+    const both = try expectRoundTripWithRegs(mem, vm,
+        \\ def f(a, b)
+        \\   x = a.one
+        \\   y = b.two
+        \\   [x, y]
+        \\ end
+    , 0, 4);
+    defer both.deinit(mem);
+
+    try testing.expect(both.sawInsn(.push2));
+    try testing.expect(both.sawInsn(.pop2));
+}
+
+test "lifting a keyword call keeps the names and the splat flags" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Keyword names live on the call site's `CallInfo`, not in the register window,
+    // and a site with them is the one shape that does not fit an immediate one.
+    try expectRoundTrip(mem, vm, "def f(a); a.kw(b: 1, c: 2); end", 0);
+    try expectRoundTrip(mem, vm, "def f(a, r); a.sp(*r); end", 0);
+    try expectRoundTrip(mem, vm, "def f(a, &blk); a.yielding(&blk); end", 0);
+}
+
+test "lifting a definition lifts the sequence it names" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // The toplevel this time, not a child: what is being tested is the `defmethod`
+    // itself, which carries only an index into the sequence's children.
+    try expectRoundTrip(mem, vm, "def f(a); a; end", null);
+    try expectRoundTrip(mem, vm, "def self.g(a); a; end", null);
+    try expectRoundTrip(mem, vm, "class C; def m; 1; end; end", null);
+    try expectRoundTrip(mem, vm, "module M; X = 1; end", null);
+    try expectRoundTrip(mem, vm, "class C; class << self; def m; 1; end; end; end", null);
+}
+
+test "lifting a block rebuilds the env it closes over" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // A literal block is the case that gives the frame an env at all: the locals are
+    // spilled around the call and the block reads them back through its `ep`. This is
+    // also the first test where the lifted env size is not zero.
+    const both = try expectRoundTripWithRegs(mem, vm,
+        \\ def f(list)
+        \\   sum = 0
+        \\   list.each { |i| sum = sum + i }
+        \\   sum
+        \\ end
+    , 0, lir.num_regs);
+    defer both.deinit(mem);
+
+    try testing.expect(both.sawInsn(.makeblock));
+    try testing.expect(both.sawInsn(.strlocal));
+    try testing.expect(both.sawInsn(.ldrlocal));
+}
+
+test "lifting a rest signature rebuilds its prologue" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const both = try expectRoundTripWithRegs(mem, vm, "def f(a, *rest); rest; end", 0, lir.num_regs);
+    defer both.deinit(mem);
+
+    try testing.expect(both.sawInsn(.gather_rest));
+    try testing.expect(both.sawInsn(.ldrlayout));
+}
+
+test "lifting a rescue rebuilds its landing pad" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // A pad is entered by unwinding, so nothing branches to it: it has no
+    // predecessors to build a phi from, and the values it reads come from before the
+    // protected region. Anything the region itself computed reaches it through the
+    // env — which is the case the second snippet covers.
+    const both = try expectRoundTripWithRegs(mem, vm,
+        \\ def f(a)
+        \\   x = a
+        \\   begin
+        \\     x.boom
+        \\   rescue => e
+        \\     x
+        \\   end
+        \\ end
+    , 0, lir.num_regs);
+    defer both.deinit(mem);
+    try testing.expect(both.sawInsn(.ldrexc));
+    try testing.expect(both.sawInsn(.strexc));
+
+    // Assigned inside the protected body, read in the pad: `writeThrough` mirrors it
+    // into the env and the pad reads it back with `getlocal`.
+    try expectRoundTrip(mem, vm,
+        \\ def f(a)
+        \\   begin
+        \\     y = a.boom
+        \\   rescue => e
+        \\     y
+        \\   end
+        \\ end
+    , 0);
+
+    // First assigned inside the rescue, so it is an ordinary SSA value in the pad's
+    // own block with nothing to inherit.
+    try expectRoundTrip(mem, vm,
+        \\ def f(a)
+        \\   begin
+        \\     a.boom
+        \\   rescue => e
+        \\     y = 1
+        \\     y
+        \\   end
+        \\ end
+    , 0);
+
+    try expectRoundTrip(mem, vm,
+        \\ def f(a)
+        \\   begin
+        \\     a.boom
+        \\   ensure
+        \\     a.cleanup
+        \\   end
+        \\ end
+    , 0);
 }
