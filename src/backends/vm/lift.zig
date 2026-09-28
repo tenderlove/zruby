@@ -108,6 +108,9 @@ const Lifter = struct {
     /// before the protected region — anything the region itself computes reaches it
     /// through the env, which is why `writeThrough` exists — so the region's own
     /// block is where those definitions are in scope.
+    ///
+    /// Where more than one catch row names the region, this is the earliest of them.
+    /// See `init`.
     inherit: []?BlockMap.Id,
 
     names: [][]const u8,
@@ -170,12 +173,17 @@ const Lifter = struct {
             const pad = blocks.blockAt(row.handler_pc);
             const region = blocks.blockAt(row.start_pc);
             if (pad == BlockMap.none or region == BlockMap.none) return Error.CatchRowNotBlockStart;
-            inherit[pad] = region;
+
             // Which kind of row a re-lowering writes comes off the pad, not the
             // region: `resolveSSA` reads `pad.is_ensure_pad`. A `return` crossing an
             // ensure has to run it, and crossing a rescue does not, so losing this
             // changes what the program does rather than how fast it runs.
             hir_blocks[pad].is_ensure_pad = row.kind == .ensure;
+
+            if (inherit[pad]) |prev| {
+                if (blocks.startOf(prev) <= blocks.startOf(region)) continue;
+            }
+            inherit[pad] = region;
         }
 
         // What a re-lowering rebuilds the catch table from.
@@ -250,47 +258,51 @@ const Lifter = struct {
 
     fn reversePostOrder(self: *Lifter) ![]const BlockMap.Id {
         const n = self.blocks.count();
-        const order = try self.arena.alloc(BlockMap.Id, n);
         const seen = try self.arena.alloc(bool, n);
         @memset(seen, false);
 
         var work: std.ArrayList(Frame) = .empty;
         defer work.deinit(self.arena);
 
-        var filled: usize = n;
         var roots: std.ArrayList(BlockMap.Id) = .empty;
         defer roots.deinit(self.arena);
         try roots.append(self.arena, 0);
-        // Each pad is its own root, walked after everything reachable from entry so
-        // the definitions it inherits are established by then.
+        // Each pad is its own root: nothing branches to one, so entry's sweep never
+        // reaches it. They follow entry, and among themselves keep position order,
+        // which is the order the regions were opened — so a pad for a region opened
+        // inside another pad's handler comes after that pad, whose blocks it reads.
         for (self.inherit, 0..) |from, b| {
             if (from != null) try roots.append(self.arena, @intCast(b));
         }
 
-        // Back to front, because each sweep fills `order` from the back: the root
-        // swept last is the one that ends up first. Entry has to come first, so it
-        // goes last here, and the pads — which read what the rest of the function
-        // established — are swept before it.
-        var i = roots.items.len;
-        while (i > 0) {
-            i -= 1;
-            const root = roots.items[i];
+        var order: std.ArrayList(BlockMap.Id) = .empty;
+        defer order.deinit(self.arena);
+        var post: std.ArrayList(BlockMap.Id) = .empty;
+        defer post.deinit(self.arena);
+
+        for (roots.items) |root| {
             if (seen[root]) continue;
+            post.clearRetainingCapacity();
             try work.append(self.arena, .{ .block = root, .next = 0 });
             seen[root] = true;
-            try self.postOrder(&work, seen, order, &filled);
+            try self.postOrder(&work, seen, &post);
+
+            var i = post.items.len;
+            while (i > 0) {
+                i -= 1;
+                try order.append(self.arena, post.items[i]);
+            }
         }
-        return order[filled..];
+        return try order.toOwnedSlice(self.arena);
     }
 
-    /// One depth-first sweep, appending to `order` from the back so the result reads
-    /// as reverse post-order.
+    /// One depth-first sweep, appending to `post` in post-order: the caller reverses
+    /// it into its segment of the final order.
     fn postOrder(
         self: *Lifter,
         work: *std.ArrayList(Frame),
         seen: []bool,
-        order: []BlockMap.Id,
-        filled: *usize,
+        post: *std.ArrayList(BlockMap.Id),
     ) !void {
         while (work.items.len > 0) {
             const top = &work.items[work.items.len - 1];
@@ -309,8 +321,7 @@ const Lifter = struct {
                 }
                 continue;
             }
-            filled.* -= 1;
-            order[filled.*] = top.block;
+            try post.append(self.arena, top.block);
             _ = work.pop();
         }
     }
@@ -1028,6 +1039,34 @@ fn printHir(mem: std.mem.Allocator, cfg: *Function) ![]u8 {
     return try out.toOwnedSlice();
 }
 
+/// Lift and re-encode, without holding the result to the original's text.
+///
+/// For the one shape that cannot match it: a handler leaving through `next` branches
+/// from the pad back to the loop header, and the compiler recorded that edge as it
+/// emitted the jump — before the body's own back edge, since the `begin` is the last
+/// thing in the body — where the lift records it in walk order, which puts pads last.
+/// Each function's phis agree with its own predecessor list, so the two are the same
+/// program with one loop phi's operands swapped. What is left worth pinning is that
+/// the lift resolves at all, which for these is the whole regression.
+fn expectLifts(mem: std.mem.Allocator, vm: *Process, code: []const u8, child: ?usize) !void {
+    const top = try function_mod.compileScope(mem, "test", code);
+    defer top.deinit();
+
+    const rt = vm.runtime();
+    const scope = rt.newScope();
+    defer scope.release();
+
+    const held = scope.holdRef(try interpreter.encode(mem, rt, top));
+    const iseq = if (child) |i|
+        held.get().cast(RISeq).childSlice()[i].cast(RISeq)
+    else
+        held.get().cast(RISeq);
+
+    const back = try lift(mem, rt, iseq);
+    defer back.deinit();
+    _ = scope.holdRef(try interpreter.encode(mem, rt, back));
+}
+
 fn expectRoundTrip(mem: std.mem.Allocator, vm: *Process, code: []const u8, child: ?usize) !void {
     const both = try expectRoundTripWithRegs(mem, vm, code, child, lir.num_regs);
     both.deinit(mem);
@@ -1298,6 +1337,76 @@ test "lifting a rescue rebuilds its landing pad" {
         \\   ensure
         \\     a.cleanup
         \\   end
+        \\ end
+    , 0);
+}
+
+test "lifting nested regions anchors each pad at the region that opened it" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // A whole region inside a handler splits the outer region's protected range, so
+    // the outer pad is named by several catch rows and the later ones start at blocks
+    // the outer pad's own values are not in scope at — including the inner pad. What
+    // the outer pad inherits is only in scope at the earliest row.
+    try expectRoundTrip(mem, vm,
+        \\ begin
+        \\   begin
+        \\     raise ArgumentError, "A"
+        \\   rescue
+        \\     begin
+        \\       raise TypeError, "B"
+        \\     rescue
+        \\       0
+        \\     end
+        \\     raise
+        \\   end
+        \\ rescue ArgumentError
+        \\   1
+        \\ rescue TypeError
+        \\   2
+        \\ end
+    , null);
+}
+
+test "lifting a handler that jumps back into its loop keeps the loop ahead of the pad" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // `next` out of a handler branches from the pad to the loop header, so the pad
+    // reaches nearly the whole function. It must not claim those blocks: the pad is
+    // seeded from the block that jumps into its region, which is one of them.
+    // `expectLifts` rather than the full comparison for the reason given there.
+    try expectLifts(mem, vm,
+        \\ def f(a)
+        \\   i = 0
+        \\   while i < 2
+        \\     i = i + 1
+        \\     begin
+        \\       a.boom
+        \\     rescue
+        \\       next
+        \\     end
+        \\   end
+        \\   i
+        \\ end
+    , 0);
+
+    // `break` leaves forwards instead, to a block the loop does not re-enter, so this
+    // one does come back identical.
+    try expectRoundTrip(mem, vm,
+        \\ def f(a)
+        \\   i = 0
+        \\   while i < 2
+        \\     begin
+        \\       a.boom
+        \\     rescue
+        \\       break
+        \\     end
+        \\   end
+        \\   i
         \\ end
     , 0);
 }
