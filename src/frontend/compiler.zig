@@ -131,8 +131,10 @@ pub const Compiler = struct {
         const base = @intFromPtr(cc.parser.start);
         return try cc.origins.intern(cc.allocator, .{
             .file = cc.file,
-            .start = @intCast(@intFromPtr(node.*.location.start) - base),
-            .end = @intCast(@intFromPtr(node.*.location.end) - base),
+            .pos = .{ .span = .{
+                .start = @intCast(@intFromPtr(node.*.location.start) - base),
+                .end = @intCast(@intFromPtr(node.*.location.end) - base),
+            } },
             .node_id = node.*.node_id,
         });
     }
@@ -141,8 +143,10 @@ pub const Compiler = struct {
         const base = @intFromPtr(cc.parser.start);
         return try cc.origins.intern(cc.allocator, .{
             .file = cc.file,
-            .start = @intCast(@intFromPtr(loc.start) - base),
-            .end = @intCast(@intFromPtr(loc.end) - base),
+            .pos = .{ .span = .{
+                .start = @intCast(@intFromPtr(loc.start) - base),
+                .end = @intCast(@intFromPtr(loc.end) - base),
+            } },
         });
     }
 

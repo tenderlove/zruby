@@ -54,6 +54,10 @@ pub const SourceFile = struct {
 pub const SourceMap = struct {
     files: std.ArrayListUnmanaged(SourceFile) = .empty,
 
+    pub fn addPath(self: *SourceMap, mem: std.mem.Allocator, path: []const u8) !FileId {
+        return try self.addFile(mem, path, "");
+    }
+
     /// Register `path` and `src`, copying both. Returns the id to put in an `Origin`.
     pub fn addFile(self: *SourceMap, mem: std.mem.Allocator, path: []const u8, src: []const u8) !FileId {
         var newlines: std.ArrayListUnmanaged(u32) = .empty;
@@ -89,10 +93,14 @@ pub const SourceMap = struct {
 /// A source range, plus the call site it was inlined from.
 pub const Origin = struct {
     file: FileId,
-    start: u32,
-    end: u32,
+    pos: Position,
     caller: OriginId = .none,
     node_id: u32 = 0,
+
+    pub const Position = union(enum) {
+        span: struct { start: u32, end: u32 },
+        resolved: LineColumn,
+    };
 };
 
 /// Interned `Origin`s for one compilation.
@@ -129,14 +137,26 @@ pub const OriginTable = struct {
     pub fn locate(self: *const OriginTable, id: OriginId) ?Location {
         const origin = self.get(id) orelse return null;
         const f = self.sources.file(origin.file);
-        return .{ .path = f.path, .pos = f.lineColumn(origin.start), .origin = origin };
+        return .{
+            .path = f.path,
+            .pos = switch (origin.pos) {
+                .span => |x| f.lineColumn(x.start),
+                .resolved => |pos| pos,
+            },
+            .origin = origin,
+        };
     }
 
     /// The source text the origin covers, for printers that want to show the
     /// expression rather than its coordinates. Empty for `.none`.
+    /// Empty for `.none`, and for a resolved position — there is no text behind one.
     pub fn snippet(self: *const OriginTable, id: OriginId) []const u8 {
         const origin = self.get(id) orelse return "";
-        return self.sources.file(origin.file).src[origin.start..origin.end];
+        const span = switch (origin.pos) {
+            .span => |x| x,
+            .resolved => return "",
+        };
+        return self.sources.file(origin.file).src[span.start..span.end];
     }
 };
 
@@ -230,9 +250,9 @@ test "interning collapses instructions that share a source range" {
 
     const file = try table.sources.addFile(testing.allocator, "t.rb", "1 + 2\nputs 3\n");
 
-    const a = try table.intern(testing.allocator, .{ .file = file, .start = 0, .end = 5 });
-    const b = try table.intern(testing.allocator, .{ .file = file, .start = 0, .end = 5 });
-    const c = try table.intern(testing.allocator, .{ .file = file, .start = 6, .end = 12 });
+    const a = try table.intern(testing.allocator, .{ .file = file, .pos = .{ .span = .{ .start = 0, .end = 5 } } });
+    const b = try table.intern(testing.allocator, .{ .file = file, .pos = .{ .span = .{ .start = 0, .end = 5 } } });
+    const c = try table.intern(testing.allocator, .{ .file = file, .pos = .{ .span = .{ .start = 6, .end = 12 } } });
 
     // The whole point of the side table: the many instructions one expression
     // lowers to cost one row between them.
@@ -242,7 +262,7 @@ test "interning collapses instructions that share a source range" {
 
     // A different inline chain over the same range is a different origin, which is
     // what keeps `caller` usable as a key once inlining exists.
-    const inlined = try table.intern(testing.allocator, .{ .file = file, .start = 0, .end = 5, .caller = c });
+    const inlined = try table.intern(testing.allocator, .{ .file = file, .pos = .{ .span = .{ .start = 0, .end = 5 } }, .caller = c });
     try testing.expect(inlined != a);
     try testing.expectEqual(3, table.origins.items.len);
 }
@@ -252,7 +272,7 @@ test "locate resolves an id to path, line and column" {
     defer table.deinit(testing.allocator);
 
     const file = try table.sources.addFile(testing.allocator, "t.rb", "1 + 2\nputs 3\n");
-    const id = try table.intern(testing.allocator, .{ .file = file, .start = 6, .end = 12 });
+    const id = try table.intern(testing.allocator, .{ .file = file, .pos = .{ .span = .{ .start = 6, .end = 12 } } });
 
     const loc = table.locate(id).?;
     try testing.expectEqualStrings("t.rb", loc.path);
@@ -273,4 +293,25 @@ test "an instruction with no origin resolves to nothing" {
     try testing.expectEqual(null, table.get(.none));
     try testing.expectEqual(null, table.locate(.none));
     try testing.expectEqualStrings("", table.snippet(.none));
+}
+
+test "a resolved position locates without the source text" {
+    var table: OriginTable = .{};
+    defer table.deinit(testing.allocator);
+
+    // What a lift has: the path and an already-resolved line and column, which is all
+    // an ISeq stores. There is no text, so there is no snippet either.
+    const file = try table.sources.addPath(testing.allocator, "t.rb");
+    const id = try table.intern(testing.allocator, .{
+        .file = file,
+        .pos = .{ .resolved = .{ .line = 7, .column = 3 } },
+    });
+
+    const loc = table.locate(id).?;
+    try testing.expectEqualStrings("t.rb", loc.path);
+    try testing.expectEqual(LineColumn{ .line = 7, .column = 3 }, loc.pos);
+    try testing.expectEqualStrings("", table.snippet(id));
+
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("t.rb:7:3", try std.fmt.bufPrint(&buf, "{f}", .{loc}));
 }

@@ -13,6 +13,7 @@ const iseq_mod = @import("../../iseq.zig");
 const RISeq = iseq_mod.RISeq;
 const Runtime = @import("../../runtime.zig").Runtime;
 const Value = @import("../../value.zig").Value;
+const source = @import("../../source.zig");
 const primitive = @import("../../primitive.zig");
 
 const LirInsn = lir.LirInsn;
@@ -32,16 +33,36 @@ pub const Error = error{
 } || error{OutOfMemory};
 
 /// Rebuild `iseq` as an HIR `Function`.
+pub fn lift(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq) anyerror!*Function {
+    // One table for the whole tree, owned by the root, the way a compile does it: the
+    // children borrow it, and `Function.deinit` frees them before it.
+    const origins = try mem.create(source.OriginTable);
+    origins.* = .{};
+    errdefer {
+        origins.deinit(mem);
+        mem.destroy(origins);
+    }
+
+    const func = try liftInto(mem, rt, iseq, origins);
+    func.owns_origins = true;
+    return func;
+}
+
 /// `anyerror` because a nested sequence is lifted by calling back into here, and an
 /// inferred error set cannot close over its own recursion.
-pub fn lift(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq) anyerror!*Function {
+fn liftInto(
+    mem: std.mem.Allocator,
+    rt: *Runtime,
+    iseq: *RISeq,
+    origins: *source.OriginTable,
+) anyerror!*Function {
     var arena = std.heap.ArenaAllocator.init(mem);
     defer arena.deinit();
 
     const insns = try decode(arena.allocator(), rt, iseq);
     std.debug.assert(insns.len > 0);
 
-    var l = try Lifter.init(mem, arena.allocator(), rt, iseq, insns);
+    var l = try Lifter.init(mem, arena.allocator(), rt, iseq, insns, origins);
     errdefer l.scope.deinit();
 
     try l.run();
@@ -93,6 +114,9 @@ const Lifter = struct {
     slots: lir.Slot,
     argc: u16,
 
+    /// The sequence's path, or null for one compiled with no origins at all.
+    file: ?source.FileId,
+
     /// `null` is the count slot an overflowing call pushes above its arguments: a
     /// fixnum the VM reads back rather than an SSA value, but it takes a slot, and
     /// the depth is what the arguments are found at.
@@ -106,12 +130,20 @@ const Lifter = struct {
         rt: *Runtime,
         iseq: *RISeq,
         insns: []const LirInsn,
+        origins: *source.OriginTable,
     ) !Lifter {
         const blocks = try BlockMap.of(arena, insns, iseq.catchTable());
         const slots = try frameSlots(insns);
         const argc = iseq.arity.argc();
 
         const scope = try Scope.init(mem, 0, rt.id2name(iseq.name), null, &.{});
+        scope.origins = origins;
+        // The path only. An ISeq keeps `path:line:column` per pc, not the text, so
+        // there is no source to register — and nothing asks this file for one.
+        const file: ?source.FileId = if (iseq.origin_len == 0)
+            null
+        else
+            try origins.sources.addPath(mem, rt.id2name(iseq.origin_path));
         scope.arity = iseq.arity;
         scope.trusted = iseq.trusted;
         try restoreLocals(scope, rt, iseq);
@@ -164,6 +196,7 @@ const Lifter = struct {
             .names = try locationNames(arena, slots, argc),
             .slots = slots,
             .argc = argc,
+            .file = file,
             .stack = .empty,
         };
     }
@@ -192,6 +225,11 @@ const Lifter = struct {
         // allocator keeps those argument registers live, and those indexes are past
         // `arity.argc()`. Seeding wide costs nothing — a parameter nothing reads is
         // dead, and `simplify` sweeps it before anyone sees the function.
+        // The whole prologue takes the position recorded for pc 0, which is where the
+        // original put it: a `getparam` lowers to no instruction of its own, so what
+        // its origin reaches is the entry block's edge copies, via `firstOrigin`.
+        self.scope.current_origin = try self.originAt(0);
+
         const window = @max(self.argc, @as(usize, lir.max_args));
         for (0..window) |i| {
             const param = try self.scope.pushGetParam(i);
@@ -355,6 +393,7 @@ const Lifter = struct {
 
     fn step(self: *Lifter, b: BlockMap.Id, pc: u32) !void {
         const insn = self.insns[pc];
+        self.scope.current_origin = try self.originAt(pc);
 
         // A copy computes nothing: it moves a value between two locations, and all
         // that happens here is that the destination starts naming the same value.
@@ -623,6 +662,19 @@ const Lifter = struct {
         return try lift(self.scope.allocator, self.rt, held.get().cast(RISeq));
     }
 
+    /// The position the sequence records for `pc`, as an already-resolved origin —
+    /// which is all an ISeq keeps, and all a backtrace needs.
+    fn originAt(self: *Lifter, pc: u32) !source.OriginId {
+        const file = self.file orelse return .none;
+        const table = self.scope.origins orelse return .none;
+        const pos = self.iseq.positionAt(pc) orelse return .none;
+        return try table.intern(self.scope.allocator, .{
+            .file = file,
+            .pos = .{ .resolved = .{ .line = pos.line, .column = pos.column } },
+            .node_id = self.iseq.nodeAt(pc) orelse 0,
+        });
+    }
+
     fn popValue(self: *Lifter) !*Insn {
         return (self.stack.pop() orelse return Error.UnbalancedStack) orelse
             Error.UnbalancedStack;
@@ -800,6 +852,21 @@ fn liftRoundTrip(
     for (iseq.insns()) |word| {
         const insn = try interpreter.toLir(decoded.allocator(), rt, iseq, word);
         saw[@backingInt(std.meta.activeTag(insn))] = true;
+    }
+
+    // Positions, end to end. The printed HIR says nothing about them, and what a
+    // backtrace actually reads is the line program — so the check is that re-encoding
+    // the lifted function produces the same one, byte for byte, over the same path.
+    const again = scope.holdRef(try interpreter.encodeWithRegs(mem, rt, back, regs));
+    const round = again.get().cast(RISeq);
+    if (!std.mem.eql(u8, iseq.originProgram(), round.originProgram()) or
+        iseq.origin_path != round.origin_path)
+    {
+        std.debug.print(
+            "\nline program changed: {d} rows in, {d} out\n",
+            .{ iseq.origin_len, round.origin_len },
+        );
+        return error.LiftedPositionsDiffer;
     }
 
     const original = try printHir(mem, cfg);
