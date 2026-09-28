@@ -99,6 +99,8 @@ const Meta = @import("../../iseq.zig").Meta;
 const line_program = @import("../../line_program.zig");
 const node_program = @import("../../node_program.zig");
 const source = @import("../../source.zig");
+const lift = @import("lift.zig");
+const build_options = @import("build_options");
 const RMethod = @import("../../method.zig").RMethod;
 const RMethodDef = @import("../../method.zig").RMethodDef;
 const RCRef = @import("../../method.zig").RCRef;
@@ -3251,6 +3253,23 @@ pub fn encode(mem: std.mem.Allocator, rt: *Runtime, func: *Function) !Value {
 /// passed down to nested functions too, so a method body spills on the same terms
 /// as its caller.
 pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, regs: usize) !Value {
+    const iseq = try encodeOnce(mem, rt, func, regs);
+    if (!build_options.lift_round_trip) return iseq;
+    return try roundTrip(mem, rt, iseq, regs);
+}
+
+fn roundTrip(mem: std.mem.Allocator, rt: *Runtime, iseq: Value, regs: usize) !Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const held = scope.holdRef(iseq);
+
+    const func = try lift.lift(mem, rt, held.get().cast(RISeq));
+    defer func.deinit();
+
+    return try encodeOnce(mem, rt, func, regs);
+}
+
+fn encodeOnce(mem: std.mem.Allocator, rt: *Runtime, func: *Function, regs: usize) !Value {
     const scope = rt.newScope();
     defer scope.release();
 
@@ -3263,7 +3282,7 @@ pub fn encodeWithRegs(mem: std.mem.Allocator, rt: *Runtime, func: *Function, reg
     else
         try ArrayBuffer.init(rt, func.children.len));
     for (func.children) |child| {
-        const child_iseq = try encodeWithRegs(mem, rt, child, regs);
+        const child_iseq = try encodeOnce(mem, rt, child, regs);
         // `.get()` re-derives the buffer, which the recursion above may have moved.
         children_ref.get().cast(ArrayBuffer).push(rt.heap, child_iseq);
     }

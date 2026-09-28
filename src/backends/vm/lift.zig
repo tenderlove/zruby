@@ -171,6 +171,11 @@ const Lifter = struct {
             const region = blocks.blockAt(row.start_pc);
             if (pad == BlockMap.none or region == BlockMap.none) return Error.CatchRowNotBlockStart;
             inherit[pad] = region;
+            // Which kind of row a re-lowering writes comes off the pad, not the
+            // region: `resolveSSA` reads `pad.is_ensure_pad`. A `return` crossing an
+            // ensure has to run it, and crossing a rescue does not, so losing this
+            // changes what the program does rather than how fast it runs.
+            hir_blocks[pad].is_ensure_pad = row.kind == .ensure;
         }
 
         // What a re-lowering rebuilds the catch table from.
@@ -345,20 +350,29 @@ const Lifter = struct {
         // region, which is the one that jumps in: the region's first predecessor. A
         // `retry` back edge is appended after it and is not what a pad inherits.
         const into = self.hir_blocks[region];
-        if (into.predecessors.items.len == 0) return Error.RegionHasNoEntry;
-        const from = into.predecessors.items[0];
+        const from = if (into.predecessors.items.len > 0)
+            into.predecessors.items[0]
+        else if (self.inherit[region] != null)
+            // The protected region starts at a pad of its own: an `ensure` body runs
+            // on the throw path, and a raise inside it belongs to the handler
+            // outside. Nothing branches to that pad either, but it has been seeded
+            // by the time this runs — a region starts before the handler that covers
+            // it, so its pad has the lower block id and is walked first — and its own
+            // state is what holds there.
+            into
+        else
+            return Error.RegionHasNoEntry;
 
-        // Slots only. An unwind restores no registers, which is why
-        // `markHandlerLiveIn` forces everything live into a pad to spill and
-        // `verifyHandlerLiveIn` checks that it did — so a register here holds
-        // whatever the pad's own code put there, and `ret_scratch` around a call
-        // inside the pad is the shape that proves it.
+        // Slots only. An unwind restores no registers — `markHandlerLiveIn` forces
+        // everything live into a pad to spill and `verifyHandlerLiveIn` checks that
+        // it did — so a register here holds whatever the pad's own code put there.
+        //
+        // And only slots stored before the region, which is where anything the pad
+        // inherits has to have been written: a pad can be entered at the region's
+        // first instruction. A slot the pad spills to itself is not inherited, and
+        // asking for it would ask Braun for a value that is not in scope at `from`.
         const start = self.blocks.startOf(region);
         for (self.slotNames(), 0..) |name, slot| {
-            // Written before the region, which for a value the pad inherits is where
-            // its store has to be: the pad can be entered at the region's first
-            // instruction, so anything it reads was already in memory by then. A slot
-            // the pad spills to itself is not inherited and would dead-end here.
             if (!self.storedBefore(@intCast(slot), start)) continue;
             const v = try self.scope.readVariable(name, from);
             try self.scope.writeVariable(name, self.hir_blocks[pad], v);
@@ -743,6 +757,11 @@ fn restoreLocals(scope: *Scope, rt: *Runtime, iseq: *RISeq) !void {
     for (iseq.localIds(), names) |id, *name| name.* = rt.id2name(id);
     scope.locals = names;
     scope.locals_in_env = iseq.locals_in_env;
+
+    const kws = iseq.kwNameSlice();
+    const kw_names = try arena.alloc([]const u8, kws.len);
+    for (kws, kw_names) |sym, *name| name.* = rt.id2name(sym.toSymbolId());
+    scope.kw_names = kw_names;
 }
 
 /// One name per location, in a single table: registers, then frame slots, then

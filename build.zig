@@ -252,15 +252,14 @@ pub fn build(b: *std.Build) void {
     // Pair with `-Dgc-stress` to check after every allocation. See `Gc.sanctioned`.
     const gc_verify_barriers = b.option(bool, "gc-verify-barriers", "Assert no reference slot is overwritten without the write barrier (Zig collector)") orelse false;
 
-    // Expose the choice to Zig source as `@import("build_options")`. Each of the
-    // three source modules below imports this so `object.zig` (which collector
-    // `object.Gc` is), `main.zig` and the VM (which tests run) can branch on it at
-    // comptime.
+    const lift_round_trip = b.option(bool, "lift-round-trip", "Run every compiled sequence through the lifter and back") orelse false;
+
     const build_opts = b.addOptions();
     build_opts.addOption(GcBackend, "gc_backend", gc_backend);
     build_opts.addOption(bool, "gc_stress", gc_stress);
     build_opts.addOption(bool, "gc_compact", gc_compact);
     build_opts.addOption(bool, "gc_verify_barriers", gc_verify_barriers);
+    build_opts.addOption(bool, "lift_round_trip", lift_round_trip);
 
     build_opts.addOption([]const u8, "zruby_version", @import("build.zig.zon").version);
     build_opts.addOption([]const u8, "git_rev", gitLine(b, &.{ "git", "rev-parse", "--short", "HEAD" }));
