@@ -349,48 +349,108 @@ const Lifter = struct {
         // `openRegion` seeds from the block it was still building when it opened the
         // region, which is the one that jumps in: the region's first predecessor. A
         // `retry` back edge is appended after it and is not what a pad inherits.
-        const into = self.hir_blocks[region];
-        const from = if (into.predecessors.items.len > 0)
-            into.predecessors.items[0]
-        else if (self.inherit[region] != null)
-            // The protected region starts at a pad of its own: an `ensure` body runs
-            // on the throw path, and a raise inside it belongs to the handler
-            // outside. Nothing branches to that pad either, but it has been seeded
-            // by the time this runs — a region starts before the handler that covers
-            // it, so its pad has the lower block id and is walked first — and its own
-            // state is what holds there.
-            into
-        else
-            return Error.RegionHasNoEntry;
+        // A protected region can start at a pad of its own: an `ensure` body runs on
+        // the throw path, and a raise inside it belongs to the handler outside.
+        // Nothing branches to that pad either, so follow the chain out until a block
+        // something does branch to. Reading there is right for the same reason
+        // reading at the immediate region entry is: everything a pad inherits was
+        // established before the region, so before the outermost of them too.
+        var region_block = region;
+        while (self.hir_blocks[region_block].predecessors.items.len == 0) {
+            region_block = self.inherit[region_block] orelse return Error.RegionHasNoEntry;
+        }
+        const from = self.hir_blocks[region_block].predecessors.items[0];
 
-        // Slots only. An unwind restores no registers — `markHandlerLiveIn` forces
-        // everything live into a pad to spill and `verifyHandlerLiveIn` checks that
-        // it did — so a register here holds whatever the pad's own code put there.
-        //
-        // And only slots stored before the region, which is where anything the pad
-        // inherits has to have been written: a pad can be entered at the region's
-        // first instruction. A slot the pad spills to itself is not inherited, and
-        // asking for it would ask Braun for a value that is not in scope at `from`.
-        const start = self.blocks.startOf(region);
-        for (self.slotNames(), 0..) |name, slot| {
-            if (!self.storedBefore(@intCast(slot), start)) continue;
+        const needed = try self.padNeeds(pad);
+        for (self.names, 0..) |name, loc| {
+            if (!needed[loc]) continue;
             const v = try self.scope.readVariable(name, from);
             try self.scope.writeVariable(name, self.hir_blocks[pad], v);
         }
     }
 
-    fn slotNames(self: *const Lifter) [][]const u8 {
-        return self.names[lir.total_regs..][0..self.slots];
-    }
+    /// Which locations a pad arrives needing: what its own blocks read without having
+    /// written, following through to wherever they rejoin the normal path — a join
+    /// builds one phi per location it reads and asks *every* predecessor for an
+    /// operand, including the pad side.
+    ///
+    /// This asks nothing about predecessors, which a pad has none of. It is a
+    /// backward walk over the blocks the pad reaches, which form an ordinary graph
+    /// among themselves. And it answers availability for free: a location the pad
+    /// reads before writing has to hold a value on every path into the protected
+    /// region, or the pad could read garbage — so reading it at `from` resolves.
+    fn padNeeds(self: *Lifter, pad: BlockMap.Id) ![]bool {
+        const n = self.blocks.count();
+        const width = self.names.len;
 
-    fn storedBefore(self: *const Lifter, slot: lir.Slot, pc: u32) bool {
-        for (self.insns[0..pc]) |insn| {
-            switch (insn) {
-                .strslot => |x| if (x.slot == slot) return true,
-                else => {},
+        // Closed under successors, so nothing needs a live-out from outside it.
+        const in_set = try self.arena.alloc(bool, n);
+        @memset(in_set, false);
+        var subtree: std.ArrayList(BlockMap.Id) = .empty;
+        defer subtree.deinit(self.arena);
+        try subtree.append(self.arena, pad);
+        in_set[pad] = true;
+        var i: usize = 0;
+        while (i < subtree.items.len) : (i += 1) {
+            const succs = try self.blocks.successorsOf(self.insns, subtree.items[i]);
+            for (succs.slice()) |succ| {
+                if (in_set[succ]) continue;
+                in_set[succ] = true;
+                try subtree.append(self.arena, succ);
             }
         }
-        return false;
+
+        const live = try self.arena.alloc(bool, n * width);
+        @memset(live, false);
+
+        // `live[b]` is what `b` needs on entry: read before written here, plus
+        // whatever its successors need and it does not supply.
+        var changed = true;
+        while (changed) {
+            changed = false;
+            var k = subtree.items.len;
+            while (k > 0) {
+                k -= 1;
+                const b = subtree.items[k];
+
+                var want = try self.arena.alloc(bool, width);
+                @memset(want, false);
+                const succs = try self.blocks.successorsOf(self.insns, b);
+                for (succs.slice()) |succ| {
+                    for (live[succ * width ..][0..width], 0..) |v, loc| {
+                        if (v) want[loc] = true;
+                    }
+                }
+
+                // Backwards through the block: a write kills, a read revives.
+                var pc = self.blocks.endOf(b);
+                while (pc > self.blocks.startOf(b)) {
+                    pc -= 1;
+                    const insn = self.insns[pc];
+                    var writes = locationsWritten(insn);
+                    while (writes.next()) |loc| want[self.indexOf(loc)] = false;
+                    var reads = locationsRead(insn);
+                    while (reads.next()) |loc| want[self.indexOf(loc)] = true;
+                }
+
+                for (live[b * width ..][0..width], want) |*dst, src| {
+                    if (src and !dst.*) {
+                        dst.* = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        return live[pad * width ..][0..width];
+    }
+
+    fn indexOf(self: *const Lifter, loc: Location) usize {
+        return switch (loc) {
+            .reg => |r| r,
+            .slot => |x| lir.total_regs + x,
+            .incoming => |back| lir.total_regs + self.slots + (back - 1),
+        };
     }
 
     fn seal(self: *Lifter, b: BlockMap.Id) !void {
@@ -762,6 +822,74 @@ fn restoreLocals(scope: *Scope, rt: *Runtime, iseq: *RISeq) !void {
     const kw_names = try arena.alloc([]const u8, kws.len);
     for (kws, kw_names) |sym, *name| name.* = rt.id2name(sym.toSymbolId());
     scope.kw_names = kw_names;
+}
+
+/// A machine location an instruction touches: a register, a frame slot, or an
+/// incoming argument slot below `fp`.
+const Location = union(enum) {
+    reg: lir.Reg,
+    slot: lir.Slot,
+    incoming: u16,
+};
+
+/// The locations an instruction writes. The copies name theirs directly; the rest are
+/// whatever `regOps` says. `pop2` is the one that writes two.
+fn locationsWritten(insn: LirInsn) Locations {
+    var out: Locations = .{};
+    switch (insn) {
+        .mov => |x| out.add(.{ .reg = x.dst }),
+        .ldrslot => |x| out.add(.{ .reg = x.dst }),
+        .ldrarg => |x| out.add(.{ .reg = x.dst }),
+        .strslot => |x| out.add(.{ .slot = x.slot }),
+        .pop2 => |x| {
+            out.add(.{ .reg = x.a });
+            out.add(.{ .reg = x.b });
+        },
+        else => if (insn.regOps()) |roles| {
+            if (roles.write) |reg| out.add(.{ .reg = reg });
+        },
+    }
+    return out;
+}
+
+/// A handful of locations, in no particular order.
+const Locations = struct {
+    buf: [lir.RegOps.max_reads]Location = undefined,
+    len: u8 = 0,
+    idx: u8 = 0,
+
+    fn add(self: *Locations, loc: Location) void {
+        self.buf[self.len] = loc;
+        self.len += 1;
+    }
+
+    fn next(self: *Locations) ?Location {
+        if (self.idx >= self.len) return null;
+        defer self.idx += 1;
+        return self.buf[self.idx];
+    }
+};
+
+fn locationsRead(insn: LirInsn) Locations {
+    var out: Locations = .{};
+    switch (insn) {
+        .mov => |x| out.add(.{ .reg = x.src }),
+        .strslot => |x| out.add(.{ .reg = x.src }),
+        .ldrslot => |x| out.add(.{ .slot = x.slot }),
+        .ldrarg => |x| out.add(.{ .incoming = x.back }),
+        .push2 => |x| {
+            out.add(.{ .reg = x.a });
+            out.add(.{ .reg = x.b });
+        },
+        // A pop writes both of its registers and reads neither. Nothing here models
+        // the stack: a run never escapes its block, so both of its ends are inside
+        // whichever block this walk is looking at.
+        .pop2 => {},
+        else => if (insn.regOps()) |roles| {
+            for (roles.reads()) |reg| out.add(.{ .reg = reg });
+        },
+    }
+    return out;
 }
 
 /// One name per location, in a single table: registers, then frame slots, then
