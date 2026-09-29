@@ -14,6 +14,7 @@ const RMethodObj = @import("method.zig").RMethodObj;
 const RtError = @import("runtime.zig").Error;
 const encoding = @import("encoding.zig");
 const primitive = @import("primitive.zig");
+const Function = function_mod.Function;
 
 /// One builtin feature: a name for failure reports and the embedded source.
 const Feature = struct {
@@ -55,28 +56,19 @@ const test_features = if (primitive.test_builtins) [_]Feature{
     .{ .name = "objspace", .file = "<internal:objspace>", .source = @embedFile("builtin/objspace.rb") },
 } else [_]Feature{};
 
-/// Compile and evaluate every builtin feature, in order. Called once per VM,
-/// after `Runtime.bootstrap` (the class graph and native methods must exist)
-/// and before any user code.
-///
-/// A failure here is a broken ZRuby binary, not a problem with anyone's
-/// program — the sources are compiled in — so the feature name goes to stderr
-/// before the error propagates, and the caller need not translate it.
 pub fn load(gpa: std.mem.Allocator, vm: *VM) !void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+
     for (features) |feature| {
-        loadFeature(gpa, vm, feature) catch |err| {
+        loadFeature(gpa, &arena, vm, feature) catch |err| {
             std.debug.print("zruby: builtin '{s}' failed to load: {t}\n", .{ feature.name, err });
             return err;
         };
     }
 }
 
-fn loadFeature(gpa: std.mem.Allocator, vm: *VM, feature: Feature) !void {
-    // The parse tree and HIR die together the moment the ISeq exists; the ISeq
-    // itself is a GC-managed object in the VM's heap, rooted by `eval`'s frame.
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-
+fn loadFeature(gpa: std.mem.Allocator, arena: *std.heap.ArenaAllocator, vm: *VM, feature: Feature) !void {
     const cfg = try function_mod.compileBuiltinScope(arena.allocator(), feature.file, feature.source);
     defer cfg.deinit();
 
