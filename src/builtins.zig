@@ -86,13 +86,13 @@ pub fn load(gpa: std.mem.Allocator, vm: *VM) !void {
 
     // Now that we've collected all functions, lets give them an
     // opportunity to do inlining
-    // var it = map.valueIterator();
-    // while (it.next()) |method_map| {
-    //     var methods = method_map.*.valueIterator();
-    //     while (methods.next()) |method| {
-    //         try method.*.tryInline(&map);
-    //     }
-    // }
+    var it = map.iterator();
+    while (it.next()) |class| {
+        var methods = class.value_ptr.*.valueIterator();
+        while (methods.next()) |method| {
+            try method.*.tryInline(&map, class.key_ptr.*);
+        }
+    }
 
     for (funcs.items)  |func| {
         const iseq = try vm_interp.encode(gpa, vm.rt, func);

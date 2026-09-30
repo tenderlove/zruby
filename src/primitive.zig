@@ -12,6 +12,7 @@ const io = @import("io.zig");
 const load = @import("load.zig");
 const encoding = @import("encoding.zig");
 const coderange = @import("encoding/coderange.zig");
+const TypeSet = @import("object.zig").TypeSet;
 
 pub const PrimitiveFn = *const fn (*Runtime, []const Value) Error!Value;
 
@@ -19,6 +20,7 @@ pub const Builtin = struct {
     name: []const u8,
     func: PrimitiveFn,
     arity: u8,
+    returns: TypeSet,
 
     /// The only way to build a table entry. `f` takes `*Runtime` and one `Value` per
     /// argument, and its parameter count *is* the arity — so the number a call site is
@@ -28,7 +30,7 @@ pub const Builtin = struct {
     /// A `Value` parameter is a copy the collector does not update, the same as a
     /// native method's: hold it in a scope before allocating, or read what you need
     /// out of it first.
-    pub fn of(name: []const u8, comptime f: anytype) Builtin {
+    pub fn of(name: []const u8, comptime f: anytype, returns: TypeSet) Builtin {
         const Fn = @TypeOf(f);
         const n = @typeInfo(Fn).@"fn".param_types.len - 1;
         const W = struct {
@@ -40,52 +42,52 @@ pub const Builtin = struct {
                 return @call(.auto, f, tuple);
             }
         };
-        return .{ .name = name, .func = &W.call, .arity = n };
+        return .{ .name = name, .func = &W.call, .arity = n, .returns = returns };
     }
 };
 
 pub const table = [_]Builtin{
-    Builtin.of("address_of", addressOf),
-    Builtin.of("rb_builtin_ary_push", RArray.arrayPush),
-    Builtin.of("rb_builtin_io_write", io.builtinIoWrite),
-    Builtin.of("rb_builtin_io_read", io.builtinIoRead),
-    Builtin.of("rb_builtin_io_close", io.builtinIoClose),
-    Builtin.of("rb_builtin_io_closed", io.builtinIoClosed),
-    Builtin.of("rb_builtin_file_open", io.builtinFileOpen),
-    Builtin.of("rb_builtin_io_pipe", io.builtinIoPipe),
-    Builtin.of("rb_file_stat", io.builtinFileStat),
-    Builtin.of("rb_file_stat_mode", io.builtinFileStatMode),
-    Builtin.of("rb_process_ids", io.builtinProcessIds),
-    Builtin.of("rb_group_member", io.builtinGroupMember),
-    Builtin.of("rb_builtin_str_ends_with_nl", io.builtinStrEndsWithNl),
-    Builtin.of("rb_builtin_str_char_at_byte", RString.builtinStrCharAtByte),
-    Builtin.of("rb_builtin_sym_to_s", symToS),
-    Builtin.of("rb_builtin_kwsplat_merge", hash.primKwsplatMerge),
-    Builtin.of("rb_hash_entry_bound", hash.primHashEntryBound),
-    Builtin.of("rb_hash_rebuilds", hash.primHashRebuilds),
-    Builtin.of("rb_hash_entry_next", hash.primHashEntryNext),
-    Builtin.of("rb_hash_entry_key", hash.primHashEntryKey),
-    Builtin.of("rb_hash_entry_value", hash.primHashEntryValue),
-    Builtin.of("rb_getiv", RObject.objInstanceVariableGet),
-    Builtin.of("rb_method_klass", methodKlass),
-    Builtin.of("rb_method_body_owner", methodBodyOwner),
-    Builtin.of("rb_class_superclass", classSuperclass),
-    Builtin.of("rb_new_load_error", @import("exception.zig").RException.newLoadErrorPrimitive),
-    Builtin.of("rb_load_file", load.builtinLoadFile),
-    Builtin.of("rb_find_feature", load.builtinFindFeature),
-    Builtin.of("rb_expand_relative", load.builtinExpandRelative),
-    Builtin.of("rb_caller_iseq", getCallerISeq),
-    Builtin.of("rb_file_dirname", load.builtinFileDirname),
-    Builtin.of("rb_file_expand_path", load.builtinFileExpandPath),
-    Builtin.of("rb_respond_to", RObject.objRespondTo),
-    Builtin.of("rb_thread_spawn", @import("thread.zig").RThread.spawnPrimitive),
-    Builtin.of("rb_thread_join", @import("thread.zig").RThread.joinPrimitive),
-    Builtin.of("rb_thread_pass", @import("thread.zig").RThread.passPrimitive),
-    Builtin.of("rb_define_method", method.primitiveDefineMethod),
-    Builtin.of("rb_caller_cref", method.primitiveCallerCref),
-    Builtin.of("rb_gc_start", @import("heap.zig").primGcStart),
-    Builtin.of("rb_gc_total_time", @import("heap.zig").primGcTotalTime),
-    Builtin.of("rb_random_urandom", @import("random.zig").builtinRandomUrandom),
+    Builtin.of("address_of", addressOf, .top),
+    Builtin.of("rb_builtin_ary_push", RArray.arrayPush, .top),
+    Builtin.of("rb_builtin_io_write", io.builtinIoWrite, .top),
+    Builtin.of("rb_builtin_io_read", io.builtinIoRead, .top),
+    Builtin.of("rb_builtin_io_close", io.builtinIoClose, .top),
+    Builtin.of("rb_builtin_io_closed", io.builtinIoClosed, .top),
+    Builtin.of("rb_builtin_file_open", io.builtinFileOpen, .top),
+    Builtin.of("rb_builtin_io_pipe", io.builtinIoPipe, .top),
+    Builtin.of("rb_file_stat", io.builtinFileStat, .top),
+    Builtin.of("rb_file_stat_mode", io.builtinFileStatMode, .top),
+    Builtin.of("rb_process_ids", io.builtinProcessIds, .top),
+    Builtin.of("rb_group_member", io.builtinGroupMember, .top),
+    Builtin.of("rb_builtin_str_ends_with_nl", io.builtinStrEndsWithNl, .top),
+    Builtin.of("rb_builtin_str_char_at_byte", RString.builtinStrCharAtByte, .top),
+    Builtin.of("rb_builtin_sym_to_s", symToS, .top),
+    Builtin.of("rb_builtin_kwsplat_merge", hash.primKwsplatMerge, .top),
+    Builtin.of("rb_hash_entry_bound", hash.primHashEntryBound, .initOne(.fixnum)),
+    Builtin.of("rb_hash_rebuilds", hash.primHashRebuilds, .initOne(.fixnum)),
+    Builtin.of("rb_hash_entry_next", hash.primHashEntryNext, .initMany(&.{ .fixnum, .nil })),
+    Builtin.of("rb_hash_entry_key", hash.primHashEntryKey, .top),
+    Builtin.of("rb_hash_entry_value", hash.primHashEntryValue, .top),
+    Builtin.of("rb_getiv", RObject.objInstanceVariableGet, .top),
+    Builtin.of("rb_method_klass", methodKlass, .top),
+    Builtin.of("rb_method_body_owner", methodBodyOwner, .top),
+    Builtin.of("rb_class_superclass", classSuperclass, .top),
+    Builtin.of("rb_new_load_error", @import("exception.zig").RException.newLoadErrorPrimitive, .top),
+    Builtin.of("rb_load_file", load.builtinLoadFile, .top),
+    Builtin.of("rb_find_feature", load.builtinFindFeature, .top),
+    Builtin.of("rb_expand_relative", load.builtinExpandRelative, .top),
+    Builtin.of("rb_caller_iseq", getCallerISeq, .top),
+    Builtin.of("rb_file_dirname", load.builtinFileDirname, .top),
+    Builtin.of("rb_file_expand_path", load.builtinFileExpandPath, .top),
+    Builtin.of("rb_respond_to", RObject.objRespondTo, .top),
+    Builtin.of("rb_thread_spawn", @import("thread.zig").RThread.spawnPrimitive, .top),
+    Builtin.of("rb_thread_join", @import("thread.zig").RThread.joinPrimitive, .top),
+    Builtin.of("rb_thread_pass", @import("thread.zig").RThread.passPrimitive, .top),
+    Builtin.of("rb_define_method", method.primitiveDefineMethod, .top),
+    Builtin.of("rb_caller_cref", method.primitiveCallerCref, .top),
+    Builtin.of("rb_gc_start", @import("heap.zig").primGcStart, .top),
+    Builtin.of("rb_gc_total_time", @import("heap.zig").primGcTotalTime, .top),
+    Builtin.of("rb_random_urandom", @import("random.zig").builtinRandomUrandom, .top),
 } ++ test_table;
 
 pub const test_builtins = builtin.is_test or builtin.mode == .debug;
@@ -94,14 +96,14 @@ const hash = @import("hash.zig");
 const shape = @import("shape.zig");
 
 const test_table = if (test_builtins) [_]Builtin{
-    Builtin.of("rb_test_colliding_keys", hash.primCollidingKeys),
-    Builtin.of("rb_test_home_bin", hash.primHomeBin),
-    Builtin.of("rb_test_bin_counts", hash.primBinCounts),
-    Builtin.of("rb_test_hash_shortcut", hash.primHashShortcut),
-    Builtin.of("rb_shape_word_of", shape.primShapeWordOf),
-    Builtin.of("rb_shape_node", shape.primShapeNode),
-    Builtin.of("rb_shape_tree_info", shape.primShapeTreeInfo),
-    Builtin.of("rb_reachable_objects_from", @import("object.zig").primReachableObjectsFrom),
+    Builtin.of("rb_test_colliding_keys", hash.primCollidingKeys, .top),
+    Builtin.of("rb_test_home_bin", hash.primHomeBin, .top),
+    Builtin.of("rb_test_bin_counts", hash.primBinCounts, .top),
+    Builtin.of("rb_test_hash_shortcut", hash.primHashShortcut, .top),
+    Builtin.of("rb_shape_word_of", shape.primShapeWordOf, .top),
+    Builtin.of("rb_shape_node", shape.primShapeNode, .top),
+    Builtin.of("rb_shape_tree_info", shape.primShapeTreeInfo, .top),
+    Builtin.of("rb_reachable_objects_from", @import("object.zig").primReachableObjectsFrom, .top),
 } else [_]Builtin{};
 
 pub const Inlined = enum {

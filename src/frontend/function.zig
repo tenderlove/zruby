@@ -229,6 +229,7 @@ pub const Function = struct {
     head: *BasicBlock,
     blocks: []const *BasicBlock, // in RPO order
     children: []const *Function,
+    spliced: []const *Function = &.{},
     insn_count: u64,
     /// This function's locals in declaration order, borrowed from the scope arena
     /// this function owns. Declaration order is env-slot order.
@@ -506,14 +507,18 @@ pub const Function = struct {
         }
     }
 
-    fn foldTypeTests(mem: std.mem.Allocator, rpo: []const *BasicBlock, trusted: bool) !usize {
+    fn foldTypeTests(mem: std.mem.Allocator, arena: std.mem.Allocator, rpo: []const *BasicBlock, trusted: bool, dom: *const dominators.DominatorTree) !usize {
         const insn_count = try numberInsns(rpo);
         const types = try type_lattice.analyze(mem, rpo, insn_count, trusted, type_lattice.builtin_return_types);
         defer mem.free(types);
-        return type_lattice.fold(rpo, types, trusted);
+        const folded = type_lattice.fold(rpo, types, trusted);
+        // After the fold, which reads `types` by id and would miss a new guard's.
+        const narrowed = if (trusted) try type_lattice.narrowBranches(arena, rpo, types, dom) else 0;
+        return folded + narrowed;
     }
 
-    fn simplify(mem: std.mem.Allocator, head: *BasicBlock, trusted: bool) ![]const *BasicBlock {
+    /// `arena` is the function's instruction arena, for the instructions a pass adds.
+    fn simplify(mem: std.mem.Allocator, arena: std.mem.Allocator, head: *BasicBlock, trusted: bool) ![]const *BasicBlock {
         while (true) {
             const rpo = try reversePostOrder(mem, head);
 
@@ -533,7 +538,7 @@ pub const Function = struct {
 
             const mem_stores_removed = try memory_ssa.DSE.run(mem, rpo);
 
-            const folded = try foldTypeTests(mem, rpo, trusted);
+            const folded = try foldTypeTests(mem, arena, rpo, trusted, &dom);
 
             const changed = try cleanPass(mem, rpo);
             if (!changed and forwarded == 0 and stores_removed == 0 and folded == 0 and mem_stores_removed == 0) {
@@ -549,7 +554,7 @@ pub const Function = struct {
     pub fn init(
         mem: std.mem.Allocator,
         name: []const u8,
-        arena: std.heap.ArenaAllocator,
+        arena_in: std.heap.ArenaAllocator,
         head: *BasicBlock,
         children: []const *Function,
         locals: []const []const u8,
@@ -560,7 +565,9 @@ pub const Function = struct {
         const cfg = try mem.create(Function);
         errdefer mem.destroy(cfg);
 
-        const rpo = try simplify(mem, head, trusted);
+        // Copied out after `simplify`, which may allocate from it.
+        var arena = arena_in;
+        const rpo = try simplify(mem, arena.allocator(), head, trusted);
 
         cfg.* = Function{
             .mem = mem,
@@ -695,42 +702,516 @@ pub const Function = struct {
 
     const max_inline_rounds = 8;
 
-    pub fn tryInline(self: *Function, map: *ClassTable) void {
+    // An explicit error set: an inferred one cannot close over its own recursion.
+    /// `nesting` is the `ClassTable` key this method was gathered under; its blocks share it.
+    pub fn tryInline(self: *Function, map: *const ClassTable, nesting: []const u8) error{OutOfMemory}!void {
         std.debug.assert(self.trusted);
 
-        for (self.children) |child| try child.tryInline(map);
+        for (self.children) |child| try child.tryInline(map, nesting);
 
         var rounds: usize = 0;
         while (rounds < max_inline_rounds) : (rounds += 1) {
-            if (!try self.inlineOne(map)) break;
+            if (!try self.inlineOne(map, nesting)) break;
             try self.resimplify();
+            if (try self.promoteEnv()) try self.resimplify();
         }
+        try self.pruneChildren();
     }
 
-    fn inlineOne(self: *Function, map: *const ClassTable) !bool {
+    /// Move the children no live instruction makes any more out of `children`, so they
+    /// don't get compiled.
+    fn pruneChildren(self: *Function) !void {
+        var used: std.AutoHashMapUnmanaged(*const Function, void) = .empty;
+        defer used.deinit(self.mem);
+        for (self.blocks) |bb| {
+            var it = bb.instructionIter(.{});
+            while (it.next()) |insn| {
+                if (insn.alias != null) continue;
+                switch (insn.data) {
+                    inline else => |x| {
+                        const info = @typeInfo(@TypeOf(x)).@"struct";
+                        inline for (info.field_names, info.field_types) |field, F| {
+                            if (F == *Function) try used.put(self.mem, @field(x, field), {});
+                        }
+                    },
+                }
+            }
+        }
+        for (self.children) |child| {
+            if (!used.contains(child)) break;
+        } else return;
+
+        var kept: std.ArrayList(*Function) = .empty;
+        defer kept.deinit(self.mem);
+        var gone: std.ArrayList(*Function) = .empty;
+        defer gone.deinit(self.mem);
+        try gone.appendSlice(self.mem, self.spliced);
+        for (self.children) |child| try (if (used.contains(child)) &kept else &gone).append(self.mem, child);
+
+        self.mem.free(self.children);
+        self.children = try kept.toOwnedSlice(self.mem);
+        self.mem.free(self.spliced);
+        self.spliced = try gone.toOwnedSlice(self.mem);
+    }
+
+    fn inlineOne(self: *Function, map: *const ClassTable, nesting: []const u8) !bool {
         const insn_count = try numberInsns(self.blocks);
         const types = try type_lattice.analyze(self.mem, self.blocks, insn_count, self.trusted, type_lattice.builtin_return_types);
         defer self.mem.free(types);
 
         for (self.blocks) |bb| {
+            if (bb.handler != null) continue; // TODO: site inside begin / rescue
             var it = bb.instructionIter(.{});
             while (it.next()) |insn| {
-                if (insn.data != .call) continue;
-                const callee = self.findCallee(map, insn, types) orelse continue;
-                if (bb.handler != null) continue; // TODO: call site inside begin / rescue
-                try self.inlineCall(bb, insn, callee);
+                switch (insn.data) {
+                    .call => |c| {
+                        const callee = self.findCallee(map, nesting, insn, types) orelse continue;
+                        try self.splice(bb, insn, callee, .{ .self = c.recv, .args = c.params, .block = c.block });
+                    },
+                    .invokeblock => |ib| {
+                        const made = findBlock(insn) orelse continue;
+                        const m = made.data.makeblock;
+                        try self.splice(bb, insn, m.func, .{ .self = m.self, .args = ib.params, .made = made });
+                    },
+                    else => continue,
+                }
                 return true;
             }
         }
         return false;
     }
 
-    fn findCallee(self: *Function, map: *const ClassTable, insn: *Insn, types: []const type_lattice.TypeSet) ?*Function {
-        _ = self;
-        _ = map;
-        _ = insn;
-        _ = types;
-        return null;
+    /// What a spliced body's frame reads become.
+    const SpliceFrame = struct {
+        self: *Insn,
+        args: []const *Insn,
+        /// A method's block: the call's literal one, or null for none.
+        block: ?*Insn = null,
+        /// A block's `makeblock`, whose cref and env stand in for the block frame's. Its
+        /// `loadblock` and `block_given` stay: a block sees its creator's, and we're splicing into the creator.
+        made: ?*Insn = null,
+
+        /// What `block_given` is in the body, if the splice settles it.
+        fn hasBlock(f: SpliceFrame) ?bool {
+            return if (f.made != null) null else f.block != null;
+        }
+    };
+
+    const ValueMap = std.AutoHashMapUnmanaged(*Insn, *Insn);
+
+    /// Splice `callee`, which `canInline` cleared, in place of `site`: a call, or an
+    /// `invokeblock` of one of our literal blocks. Only its live blocks are copied.
+    fn splice(self: *Function, bb: *BasicBlock, site: *Insn, callee: *Function, frame: SpliceFrame) !void {
+        const mem = self.mem;
+        const arena = self.arena.allocator();
+        const has_block = frame.hasBlock();
+        const live = liveBlocks(callee, has_block);
+
+        // Names past ours stay unique until `simplify` renumbers.
+        var name: u64 = self.blocks.len;
+        var copies: [max_inline_blocks]?*BasicBlock = @splat(null);
+        for (callee.blocks) |cb| {
+            if (!live.isSet(cb.name)) continue;
+            copies[cb.name] = try newBlock(mem, name);
+            name += 1;
+        }
+        const cont = try newBlock(mem, name);
+
+        // Callee value -> caller value.
+        var values: ValueMap = .empty;
+        defer values.deinit(mem);
+        // Each `return`'s block and value, in `cont`'s predecessor order.
+        var returns: std.ArrayList(struct { from: *BasicBlock, value: *Insn }) = .empty;
+        defer returns.deinit(mem);
+
+        for (callee.blocks) |cb| {
+            const nb = copies[cb.name] orelse continue;
+            var it = cb.instructionIter(.{});
+            while (it.next()) |insn| {
+                if (insn.alias != null) continue;
+                const same: ?*Insn = switch (insn.data) {
+                    .getparam => |p| if (p.index == 0) frame.self else frame.args[p.index - 1],
+                    .loadblock => if (frame.made == null) frame.block else null,
+                    .loadcref => if (frame.made) |m| m.data.makeblock.cref else null,
+                    .get_ep => |e| if (frame.made) |m| (if (e.depth == 1) m.data.makeblock.ep else null) else null,
+                    else => null,
+                };
+                if (same) |v| {
+                    try values.put(mem, insn, v);
+                    continue;
+                }
+                const data: ir.Instruction = switch (insn.data) {
+                    .loadblock => if (frame.made == null) .{ .loadnil = .{} } else insn.data,
+                    .block_given => if (has_block) |t| (if (t) .{ .loadtrue = .{} } else .{ .loadfalse = .{} }) else insn.data,
+                    // Our env is one nearer the block's outer ones than the block's own was.
+                    // An unused depth 0 copies as-is and dies.
+                    .get_ep => |e| if (frame.made != null and e.depth > 1) .{ .get_ep = .{ .depth = e.depth - 1 } } else insn.data,
+                    .jump => |j| .{ .jump = .{ .target = copies[j.target.name].? } },
+                    .cond => |x| if (knownTruth(x.condition, has_block)) |t|
+                        .{ .jump = .{ .target = copies[(if (t) x.truthy else x.falsy).name].? } }
+                    else
+                        .{ .cond = .{ .condition = x.condition, .truthy = copies[x.truthy.name].?, .falsy = copies[x.falsy.name].? } },
+                    // A non-local `return` from a block leaves one frame fewer from ours.
+                    .leave => |l| if (l.depth != 0) .{ .leave = .{ .in = l.in, .depth = l.depth - 1 } } else blk: {
+                        try returns.append(mem, .{ .from = nb, .value = l.in });
+                        break :blk .{ .jump = .{ .target = cont } };
+                    },
+                    else => try copyOperandLists(mem, arena, insn.data),
+                };
+                // A block comes from our own source, so its origins are ours to keep.
+                const origin = if (frame.made != null) insn.origin else site.origin;
+                try values.put(mem, insn, try appendInsn(arena, nb, data, origin));
+            }
+        }
+
+        // A settled `cond` leaves one edge where there were two, so a predecessor
+        // entry survives only while its copy still has an edge for it.
+        var kept: std.ArrayList(usize) = .empty;
+        defer kept.deinit(mem);
+        for (callee.blocks) |cb| {
+            const nb = copies[cb.name] orelse continue;
+            if (cb == callee.head) try nb.addPredecessor(mem, bb);
+            kept.clearRetainingCapacity();
+            for (cb.predecessors.items, 0..) |p, i| {
+                const np = copies[p.name] orelse continue;
+                const earlier = std.mem.count(*BasicBlock, cb.predecessors.items[0..i], &.{p});
+                if (earlier >= edgesTo(np, nb)) continue;
+                try kept.append(mem, i);
+                try nb.addPredecessor(mem, np);
+            }
+            var phis = nb.phiIter();
+            while (phis.next()) |phi| {
+                const params = &phi.data.phi.params;
+                for (kept.items, 0..) |k, j| params.items[j] = params.items[k];
+                params.shrinkRetainingCapacity(kept.items.len);
+            }
+        }
+
+        for (copies) |maybe| {
+            const nb = maybe orelse continue;
+            var it = nb.instructionIter(.{});
+            while (it.next()) |insn| insn.data.mapOperands(&values, remap);
+        }
+
+        // Everything after the site moves to `cont`, which takes over `bb`'s out-edges.
+        while (site.node.next) |n| {
+            bb.insns.remove(n);
+            cont.insns.append(n);
+        }
+        for (cont.successors()) |maybe| {
+            const succ = maybe orelse continue;
+            for (succ.predecessors.items) |*p| if (p.* == bb) {
+                p.* = cont;
+            };
+        }
+        bb.insns.remove(&site.node);
+        _ = try appendInsn(arena, bb, .{ .jump = .{ .target = copies[0].? } }, site.origin);
+
+        for (returns.items) |r| try cont.addPredecessor(mem, r.from);
+        site.alias = if (returns.items.len == 1) remap(&values, returns.items[0].value) else blk: {
+            var params: std.ArrayList(*Insn) = try .initCapacity(mem, returns.items.len);
+            for (returns.items) |r| params.appendAssumeCapacity(remap(&values, r.value));
+            const phi = try arena.create(Insn);
+            phi.* = .{ .node = .{}, .id = 0, .data = .{ .phi = .{ .params = params } }, .origin = site.origin };
+            cont.insns.prepend(&phi.node);
+            break :blk phi;
+        };
+
+        const rpo = try reversePostOrder(mem, self.head);
+        defer mem.free(rpo);
+        try Scope.simplifyPhis(rpo);
+        Scope.resolveAllOperands(rpo);
+    }
+
+    /// Turn the frame's own env slots into SSA values once nothing else can see the env:
+    /// every `get_ep depth=0` feeds only `getlocal` and `setlocal`. A handler reads the
+    /// env as it was at the raise, so a function with one keeps its env.
+    fn promoteEnv(self: *Function) !bool {
+        if (!self.locals_in_env or self.head.predecessors.items.len != 0) return false;
+        for (self.blocks) |bb| {
+            if (bb.handler != null or (bb != self.head and bb.predecessors.items.len == 0)) return false;
+            var it = bb.instructionIter(.{});
+            while (it.next()) |insn| {
+                if (insn.alias != null) continue;
+                var inputs = insn.data.inputIter();
+                while (inputs.next()) |in| {
+                    if (!isOwnEnv(in)) continue;
+                    const ok = switch (insn.data) {
+                        .getlocal => true,
+                        .setlocal => |x| !isOwnEnv(x.value),
+                        else => false,
+                    };
+                    if (!ok) return false;
+                }
+            }
+        }
+
+        var p: EnvPromotion = .{ .mem = self.mem, .arena = self.arena.allocator(), .head = self.head };
+        defer p.entry.deinit(self.mem);
+        var stores: std.ArrayList(struct { bb: *BasicBlock, insn: *Insn }) = .empty;
+        defer stores.deinit(self.mem);
+        for (self.blocks) |bb| {
+            var it = bb.instructionIter(.{});
+            while (it.next()) |insn| {
+                if (insn.alias != null) continue;
+                switch (insn.data) {
+                    .getlocal => |x| if (isOwnEnv(x.ep)) {
+                        insn.alias = try p.before(bb, insn, x.offset);
+                    },
+                    .setlocal => |x| if (isOwnEnv(x.ep)) try stores.append(self.mem, .{ .bb = bb, .insn = insn }),
+                    else => {},
+                }
+            }
+        }
+        for (stores.items) |st| st.bb.insns.remove(&st.insn.node);
+        self.locals_in_env = false;
+
+        try Scope.simplifyPhis(self.blocks);
+        Scope.resolveAllOperands(self.blocks);
+        return true;
+    }
+
+    fn isOwnEnv(insn: *Insn) bool {
+        const r = insn.resolve();
+        return r.data == .get_ep and r.data.get_ep.depth == 0;
+    }
+
+    /// The value in each own-env slot at each point, found on demand from the stores.
+    const EnvPromotion = struct {
+        mem: std.mem.Allocator,
+        arena: std.mem.Allocator,
+        head: *BasicBlock,
+        /// A slot's value on entry to a block: a phi where several edges meet.
+        entry: std.AutoHashMapUnmanaged(struct { *BasicBlock, u16 }, *Insn) = .empty,
+        /// What an unwritten slot reads as.
+        nil: ?*Insn = null,
+
+        /// The slot's value just before `at` in `bb`, or at `bb`'s end when `at` is null.
+        fn before(p: *EnvPromotion, bb: *BasicBlock, at: ?*Insn, slot: u16) error{OutOfMemory}!*Insn {
+            var node = if (at) |a| a.node.prev else bb.insns.last;
+            while (node) |n| : (node = n.prev) {
+                const insn: *Insn = @fieldParentPtr("node", n);
+                if (insn.alias != null) continue;
+                if (insn.data == .setlocal) {
+                    const x = insn.data.setlocal;
+                    if (x.offset == slot and isOwnEnv(x.ep)) return x.value;
+                }
+            }
+            return p.onEntry(bb, slot, (at orelse bb.finishInsn().?).origin);
+        }
+
+        fn onEntry(p: *EnvPromotion, bb: *BasicBlock, slot: u16, origin: source.OriginId) error{OutOfMemory}!*Insn {
+            if (bb == p.head) return p.nil orelse {
+                const nil = try p.arena.create(Insn);
+                nil.* = .{ .node = .{}, .id = 0, .data = .{ .loadnil = .{} }, .origin = origin };
+                bb.insns.prepend(&nil.node);
+                p.nil = nil;
+                return nil;
+            };
+            const preds = bb.predecessors.items;
+            if (preds.len == 1) return p.before(preds[0], null, slot);
+            if (p.entry.get(.{ bb, slot })) |phi| return phi;
+
+            // Recorded before its operands, which a loop's back edge brings back to.
+            const phi = try p.arena.create(Insn);
+            phi.* = .{ .node = .{}, .id = 0, .data = .{ .phi = .{ .params = try .initCapacity(p.mem, preds.len) } }, .origin = origin };
+            bb.insns.prepend(&phi.node);
+            try p.entry.put(p.mem, .{ bb, slot }, phi);
+            for (preds) |pred| {
+                const v = try p.before(pred, null, slot);
+                phi.data.phi.params.appendAssumeCapacity(v);
+            }
+            return phi;
+        }
+    };
+
+    fn newBlock(mem: std.mem.Allocator, name: u64) !*BasicBlock {
+        const block = try BasicBlock.initBlock(mem, name, false);
+        block.sealed = true;
+        block.filled = true;
+        return block;
+    }
+
+    fn appendInsn(arena: std.mem.Allocator, bb: *BasicBlock, data: ir.Instruction, origin: source.OriginId) !*Insn {
+        const insn = try arena.create(Insn);
+        insn.* = .{ .node = .{}, .id = 0, .data = data, .origin = origin };
+        bb.insns.append(&insn.node);
+        return insn;
+    }
+
+    fn remap(values: *const ValueMap, op: *Insn) *Insn {
+        return values.get(op.resolve()).?;
+    }
+
+    /// How many of `from`'s out-edges go to `to`.
+    fn edgesTo(from: *BasicBlock, to: *BasicBlock) usize {
+        var n: usize = 0;
+        for (from.successors()) |s| if (s == to) {
+            n += 1;
+        };
+        return n;
+    }
+
+    /// `data` with operand lists of its own, so remapping them leaves the original alone.
+    fn copyOperandLists(mem: std.mem.Allocator, arena: std.mem.Allocator, data: ir.Instruction) !ir.Instruction {
+        var copy = data;
+        switch (copy) {
+            inline else => |*payload| {
+                const info = @typeInfo(@TypeOf(payload.*)).@"struct";
+                inline for (info.field_names, info.field_types) |field, F| {
+                    if (F == []*Insn) {
+                        @field(payload, field) = try arena.dupe(*Insn, @field(payload, field));
+                    } else if (F == std.ArrayList(*Insn)) {
+                        @field(payload, field) = try @field(payload, field).clone(mem);
+                    }
+                }
+            },
+        }
+        return copy;
+    }
+
+    /// Re-run the pipeline after a splice and adopt the new block order.
+    fn resimplify(self: *Function) !void {
+        const rpo = try simplify(self.mem, self.arena.allocator(), self.head, self.trusted);
+        self.mem.free(self.blocks);
+        self.blocks = rpo;
+        self.insn_count = try numberInsns(rpo);
+    }
+
+    /// Largest method, in HIR instructions, worth copying into a caller.
+    const max_inline_insns = 32;
+    /// A block's body is only ever invoked where it's made, so splicing it in moves it
+    /// rather than copying it; this only bounds the scratch arrays.
+    const max_inline_blocks = 64;
+
+    /// The method `insn` statically reaches, if it's one we can splice in.
+    fn findCallee(self: *Function, map: *const ClassTable, nesting: []const u8, insn: *Insn, types: []const type_lattice.TypeSet) ?*Function {
+        const call = insn.data.call;
+        const f = call.flags;
+        if (f.super or f.has_splat or f.has_forward or f.has_kwsplat or f.kw_names.len != 0) return null;
+        // No block or a literal one; `&blk` may need converting first.
+        if (call.block) |blk| if (blk.resolve().data != .makeblock) return null;
+
+        const atom = types[call.recv.resolve().id].singleAtom() orelse return null;
+        const class_name = type_lattice.classNameForAtom(atom) orelse return null;
+        const methods = map.get(class_name) orelse return null;
+        const callee = methods.get(call.name) orelse return null;
+        if (callee == self or !takesArgs(callee.arity, call.params.len)) return null;
+        // Same nesting means the same constant lookup, so the callee's `loadcref` can read ours.
+        const same_cref = std.mem.eql(u8, class_name, nesting);
+        if (!canInline(callee, call.block != null, same_cref, false, max_inline_insns)) return null;
+        return callee;
+    }
+
+    /// The `makeblock` of the literal block `insn`, an `invokeblock`, runs, if we can splice it in.
+    fn findBlock(insn: *Insn) ?*Insn {
+        const ib = insn.data.invokeblock;
+        var made = ib.block.resolve();
+        while (true) switch (made.data) {
+            .checkblock => |x| made = x.block.resolve(),
+            .guardtype => |x| made = x.in.resolve(),
+            else => break,
+        };
+        if (made.data != .makeblock) return null;
+        const block = made.data.makeblock.func;
+        const a = block.arity;
+        if (!takesArgs(a, ib.params.len)) return null;
+        // A pair stays packed for a block that takes one parameter, and one Array
+        // auto-splats for more than one; `takesArgs` ruled out the second.
+        if (ib.pair and a.required < 2) return null;
+        if (!canInline(block, null, true, true, max_inline_blocks * 4)) return null;
+        return made;
+    }
+
+    /// Whether `argc` positional arguments bind straight to `a`'s parameters, one each.
+    fn takesArgs(a: Arity, argc: usize) bool {
+        return a.required == argc and a.post == 0 and a.optional == 0 and !a.has_rest and !a.forwards and a.keywords() == 0;
+    }
+
+    /// Whether `callee`'s body can run in its caller's frame. Only the blocks the splice
+    /// leaves reachable count: `has_block`, when the splice knows it, settles every `block_given`.
+    /// `cref_ok` says a live `loadcref` can be replaced; `is_block`, that it's a block's body.
+    fn canInline(callee: *const Function, has_block: ?bool, cref_ok: bool, is_block: bool, max_insns: usize) bool {
+        if (callee.blocks.len > max_inline_blocks) return false;
+        // The splice enters at the head, so it can't also be a loop target.
+        if (callee.head.predecessors.items.len != 0) return false;
+
+        const live = liveBlocks(callee, has_block);
+        var size: usize = 0;
+        var returns: usize = 0;
+        for (callee.blocks) |bb| {
+            if (!live.isSet(bb.name)) continue;
+            if (bb.handler != null) return false; // TODO: callee with begin / rescue
+            var it = bb.instructionIter(.{});
+            while (it.next()) |insn| {
+                if (insn.alias != null) continue;
+                size += 1;
+                if (size > max_insns) return false;
+                // Every scope loads its cref and env on entry; only a live use matters.
+                // The env is the frame's own, which the splice leaves nowhere to live.
+                var inputs = insn.data.inputIter();
+                while (inputs.next()) |in| switch (in.resolve().data) {
+                    .loadcref => if (!cref_ok) return false,
+                    .get_ep => |e| if (e.depth == 0) return false,
+                    else => {},
+                };
+                switch (insn.data) {
+                    // Read the frame they run in: its parameters or specials.
+                    .escape_env, .escape_block, .param_layout, .param_given, .gather_rest,
+                    .get_cbase, .getbackref, .getexception, .setexception, .defined, .alias,
+                    => return false,
+                    // Define things, or need a child function.
+                    .define_method, .definesmethod, .define_module, .define_class, .define_sclass, .makeblock,
+                    => return false,
+                    .leave => |l| if (l.depth == 0) {
+                        returns += 1;
+                    } else if (!is_block) return false,
+                    .call => |c| if (c.flags.super or c.flags.has_forward) return false,
+                    // Frame reads the splice replaces, and ordinary instructions.
+                    .alen, .aset, .aref, .eql, .checkblock, .blockself, .invokeblock, .invokebuiltin,
+                    .fixnum_add, .fixnum_add_imm, .getparam, .get_ep, .getlocal, .setlocal, .get_global, .set_global,
+                    .getiv, .setiv, .get_constant, .set_constant, .loadi, .loadfloat, .loadstr,
+                    .loadencoding, .loadregexp, .toregexp, .dup, .anytostring, .concatstring, .loadsym,
+                    .loadnil, .loadtrue, .loadfalse, .loadfrozencore, .loadrootcbase, .loadcref, .loadblock, .block_given,
+                    .new_hash, .new_array, .newrange, .phi, .tst, .istype, .guardtype, .coerce_to,
+                    .gte, .gt, .lte, .lt, .not, .intern, .jump, .cond,
+                    => {},
+                }
+            }
+        }
+        // One that never returns leaves nothing to continue from.
+        return returns != 0;
+    }
+
+    const LiveBlocks = std.StaticBitSet(max_inline_blocks);
+
+    /// The callee's blocks a splice keeps, by `name`, which is the RPO position. One pass
+    /// suffices: only a back edge reaches a block after its source, and its target was reached first.
+    fn liveBlocks(callee: *const Function, has_block: ?bool) LiveBlocks {
+        var live: LiveBlocks = .empty;
+        live.set(0);
+        for (callee.blocks) |bb| {
+            if (!live.isSet(bb.name)) continue;
+            const term = bb.finishInsn().?;
+            if (term.data == .cond) if (knownTruth(term.data.cond.condition, has_block)) |t| {
+                live.set((if (t) term.data.cond.truthy else term.data.cond.falsy).name);
+                continue;
+            };
+            for (bb.successors()) |s| if (s) |succ| live.set(succ.name);
+        }
+        return live;
+    }
+
+    /// The truth of `insn` as a condition once the splice fixes `block_given`, if that settles it.
+    fn knownTruth(insn: *Insn, has_block: ?bool) ?bool {
+        return switch (insn.resolve().data) {
+            .block_given => has_block,
+            .loadtrue => true,
+            .loadfalse, .loadnil => false,
+            .tst => |x| knownTruth(x.in, has_block),
+            .not => |x| if (knownTruth(x.in, has_block)) |t| !t else null,
+            else => null,
+        };
     }
 
     pub fn envSize(self: *const Function) u16 {
@@ -1080,6 +1561,8 @@ pub const Function = struct {
     pub fn deinit(self: *Function) void {
         for (self.children) |child| child.deinit();
         self.mem.free(self.children);
+        for (self.spliced) |child| child.deinit();
+        self.mem.free(self.spliced);
 
         // After the children, which borrow it.
         if (self.owns_origins) {
@@ -1800,6 +2283,330 @@ test "next jumps to the loop header" {
 // An `@rbs self:` annotation naming an immediate. This is what the old
 // `Layout`-keyed guard could not express at all: `rb_class_layout` held only
 // Array/String/Hash, because a fixnum has no object header to carry a layout.
+/// What `findCallee` returns for the first call named `name` in `caller`.
+fn testFindCallee(mem: std.mem.Allocator, map: *const Function.ClassTable, nesting: []const u8, caller: *Function, name: []const u8) !?*Function {
+    const insn_count = try Function.numberInsns(caller.blocks);
+    const types = try type_lattice.analyze(mem, caller.blocks, insn_count, caller.trusted, type_lattice.builtin_return_types);
+    defer mem.free(types);
+    for (caller.blocks) |bb| {
+        var it = bb.instructionIter(.{});
+        while (it.next()) |insn| {
+            if (insn.data == .call and std.mem.eql(u8, insn.data.call.name, name)) return caller.findCallee(map, nesting, insn, types);
+        }
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "findCallee: a call on a known receiver reaches a small builtin, with a literal block or none" {
+    const allocator = std.testing.allocator;
+
+    const cfg = try compileBuiltinScope(allocator, "<inline:test>",
+        \\ class Array
+        \\   def each
+        \\     i = 0
+        \\     until i >= length
+        \\       yield self[i]
+        \\       i = i.succ
+        \\     end
+        \\     self
+        \\   end
+        \\
+        \\   def opt(a = 1)
+        \\     a
+        \\   end
+        \\ end
+        \\
+        \\ class Hash
+        \\   def with_block
+        \\     [1].each { |x| x }
+        \\   end
+        \\
+        \\   def without_block
+        \\     [1].each
+        \\   end
+        \\
+        \\   def optional
+        \\     [1].opt
+        \\   end
+        \\
+        \\   def unknown(x)
+        \\     x.each
+        \\   end
+        \\ end
+    );
+    defer cfg.deinit();
+
+    var map: Function.ClassTable = .empty;
+    defer {
+        var it = map.valueIterator();
+        while (it.next()) |methods| {
+            methods.*.deinit(allocator);
+            allocator.destroy(methods.*);
+        }
+        map.deinit(allocator);
+    }
+    try cfg.gatherMethods(allocator, &map);
+
+    const each = map.get("Array").?.get("each").?;
+    const hash = map.get("Hash").?;
+
+    try std.testing.expectEqual(each, try testFindCallee(allocator, &map, "Hash", hash.get("with_block").?, "each"));
+    try std.testing.expectEqual(each, try testFindCallee(allocator, &map, "Hash", hash.get("without_block").?, "each"));
+    // An optional parameter needs `param_given`, which reads the frame.
+    try std.testing.expectEqual(null, try testFindCallee(allocator, &map, "Hash", hash.get("optional").?, "opt"));
+    // Nothing proves what `x` is.
+    try std.testing.expectEqual(null, try testFindCallee(allocator, &map, "Hash", hash.get("unknown").?, "each"));
+}
+
+test "findCallee: a block shares its def's self type; a callee's live cref must match the caller's" {
+    const allocator = std.testing.allocator;
+
+    // `coerce_to_hash` is the real builtin's name: the return table comes from
+    // the builtins' annotations, not this source.
+    const cfg = try compileBuiltinScope(allocator, "<inline:test>",
+        \\ class Hash
+        \\   def each
+        \\     raise LocalJumpError unless block_given?
+        \\     yield 1
+        \\     self
+        \\   end
+        \\
+        \\   def coerce_to_hash(x)
+        \\     x
+        \\   end
+        \\
+        \\   def merge_like
+        \\     [1].each { |x| coerce_to_hash(x).each { |y| y } }
+        \\   end
+        \\
+        \\   def const_user
+        \\     LocalJumpError
+        \\   end
+        \\
+        \\   def uses_const
+        \\     {}.const_user
+        \\   end
+        \\ end
+        \\
+        \\ class Array
+        \\   def with_block
+        \\     {}.each { |y| y }
+        \\   end
+        \\
+        \\   def without_block
+        \\     {}.each
+        \\   end
+        \\
+        \\   def uses_const
+        \\     {}.const_user
+        \\   end
+        \\ end
+    );
+    defer cfg.deinit();
+
+    var map: Function.ClassTable = .empty;
+    defer {
+        var it = map.valueIterator();
+        while (it.next()) |methods| {
+            methods.*.deinit(allocator);
+            allocator.destroy(methods.*);
+        }
+        map.deinit(allocator);
+    }
+    try cfg.gatherMethods(allocator, &map);
+
+    const hash = map.get("Hash").?;
+    const block = hash.get("merge_like").?.children[0];
+    try std.testing.expectEqual(hash.get("each").?, try testFindCallee(allocator, &map, "Hash", block, "each"));
+
+    // With a block the `raise LocalJumpError` path is dead, so its cref never matters.
+    const array = map.get("Array").?;
+    try std.testing.expectEqual(hash.get("each").?, try testFindCallee(allocator, &map, "Array", array.get("with_block").?, "each"));
+    // Without one it runs, and the constant would resolve through `Array`, not `Hash`.
+    try std.testing.expectEqual(null, try testFindCallee(allocator, &map, "Array", array.get("without_block").?, "each"));
+
+    // A constant on every path: fine from the same nesting only.
+    const const_user = hash.get("const_user").?;
+    try std.testing.expectEqual(const_user, try testFindCallee(allocator, &map, "Hash", hash.get("uses_const").?, "const_user"));
+    try std.testing.expectEqual(null, try testFindCallee(allocator, &map, "Array", array.get("uses_const").?, "const_user"));
+}
+
+fn countCallsTo(cfg: *Function, name: []const u8) usize {
+    var total: usize = 0;
+    for (cfg.blockList()) |block| {
+        var it = block.instructionIter(.{});
+        while (it.next()) |insn| {
+            if (insn.alias == null and insn.data == .call and std.mem.eql(u8, insn.data.call.name, name)) total += 1;
+        }
+    }
+    return total;
+}
+
+test "tryInline splices builtins and their literal blocks into one function, and a two-return callee through a phi" {
+    const allocator = std.testing.allocator;
+
+    const cfg = try compileBuiltinScope(allocator, "<inline:test>",
+        \\ class Array
+        \\   def each
+        \\     i = 0
+        \\     until i >= length
+        \\       yield self[i]
+        \\       i = i.succ
+        \\     end
+        \\     self
+        \\   end
+        \\ end
+        \\
+        \\ class Hash
+        \\   def each
+        \\     raise LocalJumpError unless block_given?
+        \\     yield 1
+        \\     self
+        \\   end
+        \\
+        \\   def pick(x)
+        \\     return 1 if x
+        \\     2
+        \\   end
+        \\
+        \\   def merge_like
+        \\     [1].each { |x| {}.each { |y| y } }
+        \\   end
+        \\
+        \\   def picks(x)
+        \\     pick(x)
+        \\   end
+        \\ end
+    );
+    defer cfg.deinit();
+
+    var map: Function.ClassTable = .empty;
+    defer {
+        var it = map.valueIterator();
+        while (it.next()) |methods| {
+            methods.*.deinit(allocator);
+            allocator.destroy(methods.*);
+        }
+        map.deinit(allocator);
+    }
+    try cfg.gatherMethods(allocator, &map);
+
+    var classes = map.iterator();
+    while (classes.next()) |class| {
+        var methods = class.value_ptr.*.valueIterator();
+        while (methods.next()) |method| try method.*.tryInline(&map, class.key_ptr.*);
+    }
+
+    const hash = map.get("Hash").?;
+    const merge_like = hash.get("merge_like").?;
+    try std.testing.expectEqual(0, countCallsTo(merge_like, "each"));
+    // Both blocks ran where they were made, so nothing makes or invokes one, and
+    // the outer block's env, which only the inner one read, is gone too.
+    try std.testing.expectEqual(0, countInsnsOf(merge_like, .invokeblock));
+    try std.testing.expectEqual(0, countInsnsOf(merge_like, .makeblock));
+    try std.testing.expectEqual(0, merge_like.children.len);
+    try std.testing.expect(!merge_like.locals_in_env);
+
+    const picks = hash.get("picks").?;
+    try std.testing.expectEqual(0, countCallsTo(picks, "pick"));
+    try std.testing.expectEqual(1, countInsnsOf(picks, .phi));
+}
+
+test "a spliced block's writes to its creator's locals become SSA values, and its `return` leaves the creator" {
+    const allocator = std.testing.allocator;
+
+    const cfg = try compileBuiltinScope(allocator, "<inline-block:test>",
+        \\ class Array
+        \\   def each
+        \\     i = 0
+        \\     until i >= length
+        \\       yield self[i]
+        \\       i = i.succ
+        \\     end
+        \\     self
+        \\   end
+        \\
+        \\   def total
+        \\     sum = 0
+        \\     each { |x| sum = sum + x }
+        \\     sum
+        \\   end
+        \\
+        \\   def first_truthy
+        \\     each { |x| return x if x }
+        \\     nil
+        \\   end
+        \\ end
+    );
+    defer cfg.deinit();
+
+    var map: Function.ClassTable = .empty;
+    defer {
+        var it = map.valueIterator();
+        while (it.next()) |methods| {
+            methods.*.deinit(allocator);
+            allocator.destroy(methods.*);
+        }
+        map.deinit(allocator);
+    }
+    try cfg.gatherMethods(allocator, &map);
+    var methods = map.get("Array").?.valueIterator();
+    while (methods.next()) |method| try method.*.tryInline(&map, "Array");
+
+    const array = map.get("Array").?;
+    for ([_][]const u8{ "total", "first_truthy" }) |name| {
+        const f = array.get(name).?;
+        try std.testing.expectEqual(0, countCallsTo(f, "each"));
+        try std.testing.expectEqual(0, countInsnsOf(f, .invokeblock));
+        try std.testing.expectEqual(0, f.children.len);
+        try std.testing.expectEqual(0, countInsnsOf(f, .getlocal));
+        try std.testing.expectEqual(0, countInsnsOf(f, .setlocal));
+        try std.testing.expect(!f.locals_in_env);
+    }
+    // `sum` threads through the loop as a phi.
+    try std.testing.expect(countInsnsOf(array.get("total").?, .phi) > 0);
+    // Both the block's `return` and the method's own end leave from depth 0.
+    const first = array.get("first_truthy").?;
+    for (first.blockList()) |bb| {
+        var it = bb.instructionIter(.{});
+        while (it.next()) |insn| if (insn.alias == null and insn.data == .leave)
+            try std.testing.expectEqual(0, insn.data.leave.depth);
+    }
+    try std.testing.expectEqual(2, countInsnsOf(first, .leave));
+}
+
+test "a primitive's return type, narrowed by a truthy branch, folds a call only that branch reaches" {
+    const allocator = std.testing.allocator;
+
+    // `rb_hash_entry_next` returns a fixnum or nil, so only inside the `if` is `at` a fixnum.
+    const cfg = try compileBuiltinScope(allocator, "<narrow:test>",
+        \\ class Hash
+        \\   def walk
+        \\     at = Primitive.rb_hash_entry_next(self, 0, 0, 0)
+        \\     return at.succ if at
+        \\     at.succ
+        \\   end
+        \\ end
+    );
+    defer cfg.deinit();
+
+    var map: Function.ClassTable = .empty;
+    defer {
+        var it = map.valueIterator();
+        while (it.next()) |methods| {
+            methods.*.deinit(allocator);
+            allocator.destroy(methods.*);
+        }
+        map.deinit(allocator);
+    }
+    try cfg.gatherMethods(allocator, &map);
+
+    const walk = map.get("Hash").?.get("walk").?;
+    try std.testing.expectEqual(1, countInsnsOf(walk, .fixnum_add_imm));
+    // The one after the `if` still sees nil, so it keeps its dispatch.
+    try std.testing.expectEqual(1, countCallsTo(walk, "succ"));
+}
+
 test "a self annotation on an immediate proves a fold the receiver needs" {
     const allocator = std.testing.allocator;
 
@@ -2392,7 +3199,9 @@ fn expectFullySimplified(cfg: *Function) !void {
     //
     // Nothing the type lattice can still decide: a surviving `tst`, `istype`, or
     // `cond` on a determined operand means the fold missed a round.
-    try std.testing.expectEqual(0, try Function.foldTypeTests(cfg.mem, cfg.blocks, false));
+    var dom = try dominators.build(cfg.mem, cfg.blocks);
+    defer dom.deinit(cfg.mem);
+    try std.testing.expectEqual(0, try Function.foldTypeTests(cfg.mem, cfg.arena.allocator(), cfg.blocks, cfg.trusted, &dom));
     try std.testing.expect(!try Function.cleanPass(cfg.mem, cfg.blocks));
 }
 

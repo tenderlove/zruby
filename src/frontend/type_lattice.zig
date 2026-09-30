@@ -5,6 +5,8 @@ const BasicBlock = @import("basic_block.zig").BasicBlock;
 const object = @import("../object.zig");
 const Layout = object.Layout;
 const rbs = @import("rbs_signatures");
+const primitive = @import("../primitive.zig");
+const DominatorTree = @import("dominators.zig").DominatorTree;
 
 /// `Atom` and `TypeSet` live in `object.zig`, beside the `Layout` they
 /// generalize: `ir.zig` carries a `TypeSet` in a `guardtype` and the
@@ -183,6 +185,8 @@ fn transfer(insn: *Insn, types: []const TypeSet, trusted: bool, returns: ReturnT
         .loadcref => .initOne(.cref),
         .loadfrozencore => .initOne(.object),
         .loadrootcbase => .initOne(.class),
+        // The interpreter dispatches on this same table.
+        .invokebuiltin => |x| primitive.table[x.index].returns,
 
         .phi => |p| {
             var set: TypeSet = .bottom;
@@ -215,7 +219,6 @@ fn transfer(insn: *Insn, types: []const TypeSet, trusted: bool, returns: ReturnT
         .checkblock,
         .blockself,
         .invokeblock,
-        .invokebuiltin,
         .getparam,
         .get_ep,
         .getlocal,
@@ -276,6 +279,79 @@ const call_folds = std.StaticStringMap(CallFold).initComptime(.{
     .{ "block_given?", .block_given },
 });
 
+/// A value a `cond` found truthy can't be nil or false where only that branch reaches.
+/// Guard it at the top of the branch and point the uses the branch dominates at the guard.
+/// Only guards that pick up a use are made, so a second run over the same graph finds nothing.
+pub fn narrowBranches(arena: std.mem.Allocator, rpo: []const *BasicBlock, types: []const TypeSet, dom: *const DominatorTree) !usize {
+    var narrowed: usize = 0;
+    for (rpo) |bb| {
+        const term = bb.finishInsn() orelse continue;
+        if (term.data != .cond) continue;
+        const c = term.data.cond;
+        const branch = c.truthy;
+        if (branch == c.falsy or branch.predecessors.items.len != 1) continue;
+
+        const cond_in = c.condition.resolve();
+        const value = if (cond_in.data == .tst) cond_in.data.tst.in.resolve() else cond_in;
+        const set = types[value.id];
+        const narrow = set.withoutFalsy();
+        // `top` would guard nearly everything for nothing a fold can use.
+        if (set.eql(.top) or narrow.eql(set) or narrow.isBottom()) continue;
+
+        var guard: ?*Insn = null;
+        for (rpo) |ub| {
+            const dominated = dom.dominates(branch, ub);
+            var it = ub.instructionIter(.{});
+            while (it.next()) |insn| {
+                if (insn.alias != null) continue;
+                switch (insn.data) {
+                    // A phi reads its operand at the end of the predecessor it came through.
+                    .phi => |*p| for (p.params.items, ub.predecessors.items) |*param, pred| {
+                        if (param.*.resolve() != value or !dom.dominates(branch, pred)) continue;
+                        param.* = guard orelse try newGuard(arena, branch, value, narrow, &guard);
+                    },
+                    // Leaves an earlier run's guard on the value it guards.
+                    .guardtype => |g| if (g.in.resolve() == value) continue,
+                    else => {},
+                }
+                if (insn.data == .phi or !dominated) continue;
+                var inputs = insn.data.inputIter();
+                while (inputs.next()) |in| {
+                    if (in.resolve() != value) continue;
+                    const g = guard orelse try newGuard(arena, branch, value, narrow, &guard);
+                    insn.data.mapOperands(Swap{ .from = value, .to = g }, Swap.apply);
+                    break;
+                }
+            }
+        }
+        if (guard != null) narrowed += 1;
+    }
+    return narrowed;
+}
+
+const Swap = struct {
+    from: *Insn,
+    to: *Insn,
+
+    fn apply(self: Swap, op: *Insn) *Insn {
+        return if (op.resolve() == self.from) self.to else op;
+    }
+};
+
+/// A `guardtype` on `value` at the top of `branch`, after any phis.
+fn newGuard(arena: std.mem.Allocator, branch: *BasicBlock, value: *Insn, types: TypeSet, out: *?*Insn) !*Insn {
+    const guard = try arena.create(Insn);
+    guard.* = .{ .node = .{}, .id = 0, .data = .{ .guardtype = .{ .in = value, .types = types } }, .origin = value.origin };
+    var it = branch.instructionIter(.{});
+    while (it.next()) |insn| {
+        if (insn.data == .phi) continue;
+        branch.insns.insertBefore(&insn.node, &guard.node);
+        break;
+    }
+    out.* = guard;
+    return guard;
+}
+
 pub fn fold(rpo: []const *BasicBlock, types: []const TypeSet, trusted: bool) usize {
     var folded: usize = 0;
 
@@ -294,6 +370,11 @@ pub fn fold(rpo: []const *BasicBlock, types: []const TypeSet, trusted: bool) usi
                     } else if (overlap.isBottom()) {
                         insn.data = .{ .loadfalse = .{} };
                     } else continue;
+                    folded += 1;
+                },
+                // A block that can't be nil can't raise, and the pure guard leaves it dead with its `makeblock`.
+                .checkblock => |x| if (types[x.block.resolve().id].isOnly(.block)) {
+                    insn.data = .{ .guardtype = .{ .in = x.block, .types = .initOne(.block) } };
                     folded += 1;
                 },
                 .tst => |x| {

@@ -162,6 +162,11 @@ pub const TypeSet = struct {
         return !self.isBottom() and self.atoms.intersectWith(falsy).count() == 0;
     }
 
+    /// What's left once a truthiness test passes.
+    pub fn withoutFalsy(self: TypeSet) TypeSet {
+        return .{ .atoms = self.atoms.differenceWith(falsy) };
+    }
+
     pub fn definitelyFalsy(self: TypeSet) bool {
         return !self.isBottom() and self.atoms.subsetOf(falsy);
     }
