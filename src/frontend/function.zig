@@ -696,6 +696,46 @@ pub const Function = struct {
         return po;
     }
 
+    const max_inline_rounds = 8;
+
+    pub fn tryInline(self: *Function, map: *ClassTable) void {
+        std.debug.assert(self.trusted);
+
+        for (self.children) |child| try child.tryInline(map);
+
+        var rounds: usize = 0;
+        while (rounds < max_inline_rounds) : (rounds += 1) {
+            if (!try self.inlineOne(map)) break;
+            try self.resimplify();
+        }
+    }
+
+    fn inlineOne(self: *Function, map: *const ClassTable) !bool {
+        const insn_count = try numberInsns(self.blocks);
+        const types = try type_lattice.analyze(self.mem, self.blocks, insn_count, self.trusted, type_lattice.builtin_return_types);
+        defer self.mem.free(types);
+
+        for (self.blocks) |bb| {
+            var it = bb.instructionIter(.{});
+            while (it.next()) |insn| {
+                if (insn.data != .call) continue;
+                const callee = self.findCallee(map, insn, types) orelse continue;
+                if (bb.handler != null) continue; // TODO: call site inside begin / rescue
+                try self.inlineCall(bb, insn, callee);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn findCallee(self: *Function, map: *const ClassTable, insn: *Insn, types: []const type_lattice.TypeSet) ?*Function {
+        _ = self;
+        _ = map;
+        _ = insn;
+        _ = types;
+        return null;
+    }
+
     pub fn envSize(self: *const Function) u16 {
         return if (self.locals_in_env) @intCast(self.locals.len) else 0;
     }
@@ -706,6 +746,55 @@ pub const Function = struct {
 
     pub fn depthFirstIterator(self: *Function, alloc: std.mem.Allocator) !BasicBlock.DepthFirstIterator {
         return try self.head.depthFirstIterator(alloc);
+    }
+
+    /// `mem` owns both levels of `map`; the keys borrow from the HIR.
+    pub fn gatherMethods(self: *Function, mem: std.mem.Allocator, map: *ClassTable) !void {
+        try self.gatherClass(mem, null, map);
+    }
+
+    pub const FunctionTable = std.StringHashMapUnmanaged(*Function);
+    pub const ClassTable = std.StringHashMapUnmanaged(*FunctionTable);
+
+    // An explicit error set: an inferred one cannot close over its own recursion.
+    fn gatherClass(self: *Function, mem: std.mem.Allocator, parent: ?[]const u8, map: *ClassTable) error{OutOfMemory}!void {
+        for (self.blocks) |bb| {
+            var insni = bb.instructionIter(.{});
+            while (insni.next()) |insn| {
+                switch(insn.data) {
+                    .define_module => |node| {
+                        const alloc = self.arena.allocator();
+                        const nn = if (parent) |n|
+                            try std.fmt.allocPrint(alloc, "{s}::{s}", .{ n, node.name })
+                        else
+                            try alloc.dupe(u8, node.name);
+
+                        try node.func.gatherClass(mem, nn, map);
+                    },
+                    .define_class => |node| {
+                        const alloc = self.arena.allocator();
+                        const nn = if (parent) |n|
+                            try std.fmt.allocPrint(alloc, "{s}::{s}", .{ n, node.name })
+                        else
+                            try alloc.dupe(u8, node.name);
+
+                        try node.func.gatherClass(mem, nn, map);
+                    },
+                    .define_method => |node| {
+                        if (parent) |n| { // don't bother with top level functions
+                            const entry = try map.getOrPut(mem, n);
+                            if (!entry.found_existing) {
+                                errdefer map.removeByPtr(entry.key_ptr);
+                                entry.value_ptr.* = try mem.create(FunctionTable);
+                                entry.value_ptr.*.* = .empty;
+                            }
+                            try entry.value_ptr.*.put(mem, node.name, node.func);
+                        }
+                    },
+                    else => {}
+                }
+            }
+        }
     }
 
     pub const Intervals = struct {

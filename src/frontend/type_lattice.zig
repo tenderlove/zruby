@@ -84,6 +84,21 @@ pub fn atomForClassName(name: []const u8) ?Atom {
     return classes.get(name);
 }
 
+pub fn classNameForAtom(atom: Atom) ?[]const u8 {
+    return switch (atom) {
+        .fixnum => "Integer",
+        .flonum => "Float",
+        .symbol => "Symbol",
+        .nil => "NilClass",
+        .true_ => "TrueClass",
+        .false_ => "FalseClass",
+        .string => "String",
+        .array => "Array",
+        .hash => "Hash",
+        else => null,
+    };
+}
+
 pub fn typeSetForRbsName(name: []const u8) ?TypeSet {
     // `bool` is not one class, and RBS writes `nil` for NilClass's one instance.
     if (std.mem.eql(u8, name, "bool")) return .initMany(&.{ .true_, .false_ });

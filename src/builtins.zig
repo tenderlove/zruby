@@ -60,21 +60,45 @@ pub fn load(gpa: std.mem.Allocator, vm: *VM) !void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
 
-    for (features) |feature| {
-        loadFeature(gpa, &arena, vm, feature) catch |err| {
-            std.debug.print("zruby: builtin '{s}' failed to load: {t}\n", .{ feature.name, err });
-            return err;
-        };
+    var funcs: std.ArrayList(*Function) = .empty;
+    defer {
+        for (funcs.items) |f| f.deinit();
+        funcs.deinit(gpa);
     }
-}
 
-fn loadFeature(gpa: std.mem.Allocator, arena: *std.heap.ArenaAllocator, vm: *VM, feature: Feature) !void {
-    const cfg = try function_mod.compileBuiltinScope(arena.allocator(), feature.file, feature.source);
-    defer cfg.deinit();
+    var map: Function.ClassTable = .empty;
+    defer {
+        var it = map.valueIterator();
+        while (it.next()) |methods| {
+            methods.*.deinit(gpa);
+            gpa.destroy(methods.*);
+        }
+        map.deinit(gpa);
+    }
 
-    const iseq = try vm_interp.encode(gpa, vm.rt, cfg);
-    // The value of a builtin file's last expression means nothing.
-    _ = try vm.eval(iseq);
+    for (features) |feature| {
+        const func = try function_mod.compileBuiltinScope(arena.allocator(), feature.file, feature.source);
+
+        try func.gatherMethods(gpa, &map);
+
+        try funcs.append(gpa, func);
+    }
+
+    // Now that we've collected all functions, lets give them an
+    // opportunity to do inlining
+    // var it = map.valueIterator();
+    // while (it.next()) |method_map| {
+    //     var methods = method_map.*.valueIterator();
+    //     while (methods.next()) |method| {
+    //         try method.*.tryInline(&map);
+    //     }
+    // }
+
+    for (funcs.items)  |func| {
+        const iseq = try vm_interp.encode(gpa, vm.rt, func);
+        // The value of a builtin file's last expression means nothing.
+        _ = try vm.eval(iseq);
+    }
 }
 
 const testing = std.testing;
