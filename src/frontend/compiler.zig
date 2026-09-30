@@ -48,6 +48,7 @@ pub const Compiler = struct {
     /// its receiver as `.fixnum` and folds. Set only for classes whose name maps to
     /// an atom; saved and restored around each class body.
     enclosing_self_type: ?TypeSet = null,
+    method_self_type: ?TypeSet = null,
 
     pub fn compileFile(allocator: std.mem.Allocator, rt: *Runtime, io: std.Io, path: []const u8) !Value {
         // Read the file source
@@ -1306,13 +1307,21 @@ pub const Compiler = struct {
                 },
                 c.PM_CLASS_NODE => .initOne(.class),
                 c.PM_MODULE_NODE => .initOne(.module),
-                c.PM_BLOCK_NODE => null,
+                c.PM_BLOCK_NODE => cc.method_self_type,
                 c.PM_LAMBDA_NODE => null,
                 c.PM_SINGLETON_CLASS_NODE => .initOne(.class),
                 else => null,
             }
         else
             null;
+
+        const saved_method_self_type = cc.method_self_type;
+        defer cc.method_self_type = saved_method_self_type;
+        switch (c.PM_NODE_TYPE(ast_node)) {
+            c.PM_BLOCK_NODE, c.PM_LAMBDA_NODE => {},
+            c.PM_DEF_NODE => cc.method_self_type = self_types,
+            else => cc.method_self_type = null,
+        }
 
         // Copy the local names
         var names: []const []const u8 = &.{};
