@@ -13,8 +13,6 @@ const objm = @import("../object.zig");
 const Layout = objm.Layout;
 const TypeSet = objm.TypeSet;
 const Atom = objm.Atom;
-pub const MemoryAccessKind = memory_ssa.MemoryAccessKind;
-pub const MemoryAccess = memory_ssa.MemoryAccess;
 const assert = @import("std").debug.assert;
 
 const prism_c = @import("prism_c");
@@ -124,14 +122,6 @@ pub const Scope = struct {
         return self.name;
     }
 
-    pub fn getMemoryAccess(self: *const Scope, insn: *Insn) ?*MemoryAccess {
-        return self.mab.getMemoryAccess(insn);
-    }
-
-    fn recordMemoryEffect(self: *Scope, insn: *Insn) !void {
-        try self.mab.recordEffect(self.current_block, insn);
-    }
-
     pub fn writeVariable(self: *Scope, name: []const u8, block: *BasicBlock, value: *Insn) !void {
         const gop = try self.currentDef.getOrPut(self.allocator, name);
         if (!gop.found_existing) gop.value_ptr.* = .empty;
@@ -232,13 +222,13 @@ pub const Scope = struct {
 
     fn pushVoidInsn(self: *Scope, insn: ir.Instruction) !void {
         const node = try self.makeInsn(insn);
-        try self.recordMemoryEffect(node);
+        try self.mab.recordEffect(self.current_block, node);
         self.current_block.pushVoidInsn(node);
     }
 
     fn pushInsn(self: *Scope, insn: ir.Instruction) !*Insn {
         const node = try self.makeInsn(insn);
-        try self.recordMemoryEffect(node);
+        try self.mab.recordEffect(self.current_block, node);
         return self.current_block.pushInsn(node);
     }
 
