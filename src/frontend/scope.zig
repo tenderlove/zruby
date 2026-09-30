@@ -7,8 +7,6 @@ const regexp = @import("../regexp.zig");
 const function = @import("function.zig");
 const Function = function.Function;
 const BasicBlock = @import("basic_block.zig").BasicBlock;
-const effect = @import("effect.zig");
-const TrackedHeap = effect.TrackedHeap;
 const memory_ssa = @import("memory_ssa.zig");
 const source = @import("../source.zig");
 const objm = @import("../object.zig");
@@ -119,142 +117,19 @@ pub const Scope = struct {
     rescue_saved: std.ArrayList(*Insn) = .empty,
     retry_stack: std.ArrayList(RetryTarget) = .empty,
 
-    next_mem_id: usize = 0,
-    entry_mem: [TrackedHeap.count]*MemoryAccess = undefined,
-    currentMem: [TrackedHeap.count]std.AutoHashMapUnmanaged(*BasicBlock, *MemoryAccess) = @splat(.empty),
-    incomplete_mem_phis: std.AutoHashMapUnmanaged(*BasicBlock, [TrackedHeap.count]?*MemoryAccess) = .empty,
-    memory_table: std.AutoHashMapUnmanaged(*Insn, *MemoryAccess) = .empty,
+    /// Set in `init`: it needs the entry block and this scope's arena.
+    mab: memory_ssa.Builder = undefined,
 
     pub fn getName(self: *Scope) []const u8 {
         return self.name;
     }
 
-    pub fn createMemoryAccess(
-        self: *Scope,
-        kind: MemoryAccessKind,
-        heap: effect.AbstractHeap,
-        block: *BasicBlock,
-        insn: ?*Insn,
-        incoming: ?*MemoryAccess,
-    ) !*MemoryAccess {
-        const access = try self.arena.allocator().create(MemoryAccess);
-        access.* = .{
-            .id = self.next_mem_id,
-            .kind = kind,
-            .heap = heap,
-            .block = block,
-            .insn = insn,
-            .incoming = incoming,
-            .phi_inputs = .empty,
-        };
-        self.next_mem_id += 1;
-        return access;
-    }
-
-    fn newMemoryPhi(self: *Scope, leaf: TrackedHeap, block: *BasicBlock) !*MemoryAccess {
-        return try self.createMemoryAccess(.phi, leaf.asHeap(), block, null, null);
-    }
-
-    fn writeMemory(self: *Scope, leaf: TrackedHeap, block: *BasicBlock, access: *MemoryAccess) !void {
-        try self.currentMem[@backingInt(leaf)].put(self.allocator, block, access);
-    }
-
-    fn readMemory(self: *Scope, leaf: TrackedHeap, block: *BasicBlock) error{OutOfMemory}!*MemoryAccess {
-        if (self.currentMem[@backingInt(leaf)].get(block)) |v| {
-            return v.resolve();
-        }
-        return try self.readMemoryRecursive(leaf, block);
-    }
-
-    fn readMemoryRecursive(self: *Scope, leaf: TrackedHeap, block: *BasicBlock) error{OutOfMemory}!*MemoryAccess {
-        var val: *MemoryAccess = undefined;
-
-        if (!block.sealed) {
-            val = try self.newMemoryPhi(leaf, block);
-            const gop = try self.incomplete_mem_phis.getOrPut(self.allocator, block);
-            if (!gop.found_existing) gop.value_ptr.* = @splat(null);
-            gop.value_ptr.*[@backingInt(leaf)] = val;
-        } else if (block.predecessors.items.len == 1) {
-            val = try self.readMemory(leaf, block.predecessors.items[0]);
-        } else if (block.predecessors.items.len == 0) {
-            // No CFG predecessors and not the entry block means an exception
-            // handler: `predecessors` only records jump/cond edges, so control
-            // arrives here from an unmodeled point inside the protected region and
-            // the memory state is whatever that region left. An opaque def (no
-            // instruction) says exactly that, and keeps the version distinct from
-            // every version on the normal path — reusing `entry_mem` would claim
-            // the handler sees function-entry memory, which is a lie a forwarding
-            // pass would act on.
-            val = if (block.entry)
-                self.entry_mem[@backingInt(leaf)]
-            else
-                try self.createMemoryAccess(.def, leaf.asHeap(), block, null, self.entry_mem[@backingInt(leaf)]);
-        } else {
-            val = try self.newMemoryPhi(leaf, block);
-            try self.writeMemory(leaf, block, val);
-            val = try self.addMemoryPhiOperands(leaf, block, val);
-        }
-
-        try self.writeMemory(leaf, block, val);
-        return val;
-    }
-
-    fn tryRemoveTrivialMemoryPhi(phi: *MemoryAccess) !*MemoryAccess {
-        var same: ?*MemoryAccess = null;
-        for (phi.phi_inputs.items) |raw_op| {
-            const op = raw_op.resolve();
-            if (op == same or op == phi) continue;
-            if (same != null) return phi;
-            same = op;
-        }
-        const target = same orelse return phi;
-        if (target != phi) phi.alias = target;
-        return target;
-    }
-
-    fn addMemoryPhiOperands(self: *Scope, leaf: TrackedHeap, block: *BasicBlock, phi: *MemoryAccess) !*MemoryAccess {
-        for (block.predecessors.items) |pred| {
-            const operand = try self.readMemory(leaf, pred);
-            try phi.phi_inputs.append(self.arena.allocator(), operand.resolve());
-        }
-        return try tryRemoveTrivialMemoryPhi(phi);
-    }
-
     pub fn getMemoryAccess(self: *const Scope, insn: *Insn) ?*MemoryAccess {
-        const acc = self.memory_table.get(insn) orelse return null;
-        return acc.resolve();
+        return self.mab.getMemoryAccess(insn);
     }
 
     fn recordMemoryEffect(self: *Scope, insn: *Insn) !void {
-        const eff = insn.data.effectsOf();
-        const block = self.current_block;
-        const writes = eff.write.intersect(.Memory);
-        const reads = eff.read.intersect(.Memory);
-
-        if (!writes.isEmpty()) {
-            const access = try self.createMemoryAccess(.def, writes, block, insn, null);
-            inline for (0..TrackedHeap.count) |i| {
-                const leaf: TrackedHeap = @fromBackingInt(@intCast(i));
-                if (writes.overlaps(leaf.asHeap())) {
-                    const prev = try self.readMemory(leaf, block);
-                    // The first written leaf supplies the clobbered predecessor;
-                    // the rest simply take on this def as their new version.
-                    if (access.incoming == null) access.incoming = prev;
-                    try self.writeMemory(leaf, block, access);
-                }
-            }
-            try self.memory_table.put(self.allocator, insn, access);
-        } else if (!reads.isEmpty()) {
-            inline for (0..TrackedHeap.count) |i| {
-                const leaf: TrackedHeap = @fromBackingInt(@intCast(i));
-                if (reads.overlaps(leaf.asHeap())) {
-                    const cur = try self.readMemory(leaf, block);
-                    const access = try self.createMemoryAccess(.use, reads, block, insn, cur);
-                    try self.memory_table.put(self.allocator, insn, access);
-                    return; // one access per instruction
-                }
-            }
-        }
+        try self.mab.recordEffect(self.current_block, insn);
     }
 
     pub fn writeVariable(self: *Scope, name: []const u8, block: *BasicBlock, value: *Insn) !void {
@@ -414,7 +289,6 @@ pub const Scope = struct {
         }
 
         assert(self.incomplete_phis.count() == 0);
-        assert(self.incomplete_mem_phis.count() == 0);
         assert(self.loop_stack.items.len == 0);
         assert(self.rescue_saved.items.len == 0);
 
@@ -444,8 +318,7 @@ pub const Scope = struct {
         const arena_out = self.arena;
         self.arena = std.heap.ArenaAllocator.init(self.allocator);
 
-        const mem_table_out = self.memory_table;
-        self.memory_table = .empty;
+        const mem_table_out = self.mab.takeTable();
 
         // toOwnedSlice on children leaves it an empty ArrayList, so deinit's
         // loop walks zero elements.
@@ -971,15 +844,7 @@ pub const Scope = struct {
             _ = self.incomplete_phis.remove(block);
         }
 
-        if (self.incomplete_mem_phis.getPtr(block)) |inner| {
-            inline for (0..TrackedHeap.count) |i| {
-                if (inner.*[i]) |phi| {
-                    const leaf: TrackedHeap = @fromBackingInt(@intCast(i));
-                    _ = try self.addMemoryPhiOperands(leaf, block, phi);
-                }
-            }
-            _ = self.incomplete_mem_phis.remove(block);
-        }
+        try self.mab.sealBlock(block);
 
         block.sealed = true;
     }
@@ -1009,12 +874,7 @@ pub const Scope = struct {
 
         scope.locals = try scope.arena.allocator().dupe([]const u8, locals);
 
-        inline for (0..TrackedHeap.count) |i| {
-            const leaf: TrackedHeap = @fromBackingInt(@intCast(i));
-            const entry_access = try scope.createMemoryAccess(.live_on_entry, leaf.asHeap(), entry_block, null, null);
-            scope.entry_mem[i] = entry_access;
-            try scope.currentMem[i].put(alloc, entry_block, entry_access);
-        }
+        scope.mab = try .init(alloc, scope.arena.allocator(), entry_block);
 
         // Invariant: `self.blocks` owns every block including the entry.
         // `Scope.deinit` frees each block from this list.
@@ -1037,12 +897,8 @@ pub const Scope = struct {
         while (ip_it.next()) |entry| entry.value_ptr.deinit(self.allocator);
         self.incomplete_phis.deinit(self.allocator);
 
-        self.incomplete_mem_phis.deinit(self.allocator);
-        inline for (0..TrackedHeap.count) |i| {
-            self.currentMem[i].deinit(self.allocator);
-        }
-        // Emptied by cfg() when a CFG is produced; still owned here otherwise.
-        self.memory_table.deinit(self.allocator);
+        // Owns the table too, unless cfg() already took it.
+        self.mab.deinit();
 
         self.loop_stack.deinit(self.allocator);
         self.ensure_stack.deinit(self.allocator);
