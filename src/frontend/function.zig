@@ -241,17 +241,11 @@ pub const Function = struct {
     /// the scope arena this function owns, so they outlive compilation into an ISeq,
     /// where `encode` interns them into the `RISeq`'s keyword-name pool.
     kw_names: []const []const u8 = &.{},
-    memory_table: std.AutoHashMapUnmanaged(*Insn, *memory_ssa.MemoryAccess) = .empty,
 
     origins: ?*source.OriginTable = null,
     owns_origins: bool = false,
 
     pooled_names: []const []const u8 = &.{},
-
-    pub fn getMemoryAccess(self: *const Function, insn: *Insn) ?*memory_ssa.MemoryAccess {
-        const acc = self.memory_table.get(insn) orelse return null;
-        return acc.resolve();
-    }
 
     pub fn build(mem: std.mem.Allocator, scope: *Scope) !*Function {
         return try scope.cfg(mem);
@@ -519,7 +513,7 @@ pub const Function = struct {
         return type_lattice.fold(rpo, types, trusted);
     }
 
-    fn simplify(mem: std.mem.Allocator, head: *BasicBlock, memory_table: *const memory_ssa.Table, trusted: bool) ![]const *BasicBlock {
+    fn simplify(mem: std.mem.Allocator, head: *BasicBlock, trusted: bool) ![]const *BasicBlock {
         while (true) {
             const rpo = try reversePostOrder(mem, head);
 
@@ -528,7 +522,11 @@ pub const Function = struct {
             var dom = try dominators.build(mem, rpo);
             defer dom.deinit(mem);
 
-            const forwarded = try memory_ssa.eliminateRedundantLoads(mem, rpo, memory_table, &dom);
+            const forwarded = blk: {
+                var mssa = try memory_ssa.build(mem, rpo);
+                defer mssa.deinit();
+                break :blk try memory_ssa.eliminateRedundantLoads(mem, rpo, &mssa.table, &dom);
+            };
             if (forwarded > 0) Scope.resolveAllOperands(rpo);
 
             const stores_removed = try heap_ssa.eliminateDeadStores(mem, rpo);
@@ -557,12 +555,12 @@ pub const Function = struct {
         locals: []const []const u8,
         locals_in_env: bool,
         arity: Arity,
-        memory_table: std.AutoHashMapUnmanaged(*Insn, *memory_ssa.MemoryAccess),
         trusted: bool,
     ) !*Function {
         const cfg = try mem.create(Function);
+        errdefer mem.destroy(cfg);
 
-        const rpo = try simplify(mem, head, &memory_table, trusted);
+        const rpo = try simplify(mem, head, trusted);
 
         cfg.* = Function{
             .mem = mem,
@@ -576,7 +574,6 @@ pub const Function = struct {
             .locals_in_env = locals_in_env,
             .arity = arity,
             .trusted = trusted,
-            .memory_table = memory_table,
         };
 
         return cfg;
@@ -1099,7 +1096,6 @@ pub const Function = struct {
             blk.deinit(self.mem);
         }
         self.mem.free(self.blocks);
-        self.memory_table.deinit(self.mem);
         self.arena.deinit();
         self.mem.destroy(self);
     }

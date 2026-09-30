@@ -60,11 +60,16 @@ pub const Options = struct {
 const PhiIndex = std.AutoHashMapUnmanaged(*BasicBlock, std.ArrayList(*MemoryAccess));
 
 fn printTree(cfg: *Function, a: ?std.mem.Allocator, opts: Options, w: *std.Io.Writer) !void {
-    // The phi index is per-function: each child carries its own memory table.
+    // Built per function for its current CFG.
+    var mssa: ?memory_ssa.MemorySsa = null;
+    defer if (mssa) |*m| m.deinit();
     var phis: PhiIndex = .empty;
-    if (opts.memory_ssa) phis = try collectPhis(cfg, a.?);
+    if (opts.memory_ssa) {
+        mssa = try memory_ssa.build(a.?, cfg.blocks);
+        phis = try collectPhis(&mssa.?.table, a.?);
+    }
 
-    try printOne(cfg, &phis, opts, w);
+    try printOne(cfg, if (mssa) |*m| m else null, &phis, opts, w);
 
     for (cfg.children) |child| {
         try w.print("\n", .{});
@@ -72,12 +77,12 @@ fn printTree(cfg: *Function, a: ?std.mem.Allocator, opts: Options, w: *std.Io.Wr
     }
 }
 
-fn printOne(cfg: *Function, phis: *const PhiIndex, opts: Options, w: *std.Io.Writer) !void {
+fn printOne(cfg: *Function, mssa: ?*const memory_ssa.MemorySsa, phis: *const PhiIndex, opts: Options, w: *std.Io.Writer) !void {
     try w.print("function %{s}() {{\n", .{cfg.getName()});
 
     for (cfg.blocks, 0..) |bb, i| {
         if (i > 0) try w.print("\n", .{});
-        try printBlock(cfg, bb, phis, opts, w);
+        try printBlock(cfg, bb, mssa, phis, opts, w);
     }
 
     try w.print("}}\n", .{});
@@ -87,7 +92,7 @@ fn printOne(cfg: *Function, phis: *const PhiIndex, opts: Options, w: *std.Io.Wri
 /// space before the comment rather than a wrapped line.
 const origin_column = 48;
 
-fn printBlock(cfg: *Function, bb: *BasicBlock, phis: *const PhiIndex, opts: Options, w: *std.Io.Writer) !void {
+fn printBlock(cfg: *Function, bb: *BasicBlock, mssa: ?*const memory_ssa.MemorySsa, phis: *const PhiIndex, opts: Options, w: *std.Io.Writer) !void {
     const origins = cfg.origins;
     try w.print("block{d}:\n", .{bb.name});
 
@@ -109,8 +114,8 @@ fn printBlock(cfg: *Function, bb: *BasicBlock, phis: *const PhiIndex, opts: Opti
 
         // The instruction's own access rides above it, LLVM-style, so it reads
         // cleanly alongside an `--origins` column on the instruction line.
-        if (opts.memory_ssa) {
-            if (cfg.getMemoryAccess(insn)) |acc| {
+        if (mssa) |m| {
+            if (m.accessFor(insn)) |acc| {
                 try w.print("; ", .{});
                 try printAccess(acc, w);
                 try w.print("\n", .{});
@@ -157,11 +162,11 @@ fn printOrigin(id: source.OriginId, origins: ?*const source.OriginTable, w: *std
 /// Memory phis appear in no per-instruction table, so gather them by walking
 /// the access graph out from every table entry (through `incoming` and phi
 /// inputs) and bucket them by the block they head.
-fn collectPhis(cfg: *Function, a: std.mem.Allocator) !PhiIndex {
+fn collectPhis(table: *const memory_ssa.Table, a: std.mem.Allocator) !PhiIndex {
     var seen: std.AutoHashMapUnmanaged(*MemoryAccess, void) = .empty;
     var work: std.ArrayList(*MemoryAccess) = .empty;
 
-    var it = cfg.memory_table.valueIterator();
+    var it = table.valueIterator();
     while (it.next()) |acc| try work.append(a, acc.*);
 
     var phis: PhiIndex = .empty;

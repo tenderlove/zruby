@@ -7,7 +7,6 @@ const regexp = @import("../regexp.zig");
 const function = @import("function.zig");
 const Function = function.Function;
 const BasicBlock = @import("basic_block.zig").BasicBlock;
-const memory_ssa = @import("memory_ssa.zig");
 const source = @import("../source.zig");
 const objm = @import("../object.zig");
 const Layout = objm.Layout;
@@ -115,9 +114,6 @@ pub const Scope = struct {
     rescue_saved: std.ArrayList(*Insn) = .empty,
     retry_stack: std.ArrayList(RetryTarget) = .empty,
 
-    /// Set in `init`: it needs the entry block and this scope's arena.
-    mab: memory_ssa.Builder = undefined,
-
     pub fn getName(self: *Scope) []const u8 {
         return self.name;
     }
@@ -222,13 +218,11 @@ pub const Scope = struct {
 
     fn pushVoidInsn(self: *Scope, insn: ir.Instruction) !void {
         const node = try self.makeInsn(insn);
-        try self.mab.recordEffect(self.current_block, node);
         self.current_block.pushVoidInsn(node);
     }
 
     fn pushInsn(self: *Scope, insn: ir.Instruction) !*Insn {
         const node = try self.makeInsn(insn);
-        try self.mab.recordEffect(self.current_block, node);
         return self.current_block.pushInsn(node);
     }
 
@@ -308,8 +302,6 @@ pub const Scope = struct {
         const arena_out = self.arena;
         self.arena = std.heap.ArenaAllocator.init(self.allocator);
 
-        const mem_table_out = self.mab.takeTable();
-
         // toOwnedSlice on children leaves it an empty ArrayList, so deinit's
         // loop walks zero elements.
         const cfg_ptr = try Function.init(
@@ -321,7 +313,6 @@ pub const Scope = struct {
             self.locals,
             self.locals_in_env,
             self.arity,
-            mem_table_out,
             self.trusted,
         );
 
@@ -834,8 +825,6 @@ pub const Scope = struct {
             _ = self.incomplete_phis.remove(block);
         }
 
-        try self.mab.sealBlock(block);
-
         block.sealed = true;
     }
 
@@ -864,8 +853,6 @@ pub const Scope = struct {
 
         scope.locals = try scope.arena.allocator().dupe([]const u8, locals);
 
-        scope.mab = try .init(alloc, scope.arena.allocator(), entry_block);
-
         // Invariant: `self.blocks` owns every block including the entry.
         // `Scope.deinit` frees each block from this list.
         try scope.blocks.append(alloc, entry_block);
@@ -886,9 +873,6 @@ pub const Scope = struct {
         var ip_it = self.incomplete_phis.iterator();
         while (ip_it.next()) |entry| entry.value_ptr.deinit(self.allocator);
         self.incomplete_phis.deinit(self.allocator);
-
-        // Owns the table too, unless cfg() already took it.
-        self.mab.deinit();
 
         self.loop_stack.deinit(self.allocator);
         self.ensure_stack.deinit(self.allocator);
