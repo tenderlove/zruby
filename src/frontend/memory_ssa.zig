@@ -365,10 +365,11 @@ fn storeTarget(insn: *Insn) ?StoreTarget {
         .setlocal => |x| .{ .slot = .{ .local = .{ .ep = x.ep, .offset = x.offset } } },
         .setiv => |x| .{ .slot = .{ .ivar = .{ .recv = x.recv, .name = x.name } } },
         .set_global => |x| .{ .slot = .{ .global = .{ .name = x.name } } },
-        .aset => .element,
+        .aset, .hset => .element,
 
         .alen,
         .aref,
+        .href,
         .defined,
         .call,
         .invokeblock,
@@ -440,7 +441,7 @@ fn storeTarget(insn: *Insn) ?StoreTarget {
     };
 }
 
-/// The value a store puts in memory. `aset` is excluded: nothing loads an element,
+/// The value a store puts in memory. `aset` and `hset` are excluded: nothing loads an element,
 /// and returning its value would forward a hash store to an ivar read.
 fn storedValue(insn: *Insn) ?*Insn {
     return switch (insn.data) {

@@ -582,6 +582,14 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .aref = .{ .recv = obj, .key = key } });
     }
 
+    pub fn pushHset(self: *Scope, obj: *Insn, key: *Insn, value: *Insn) !void {
+        _ = try self.pushInsn(.{ .hset = .{ .recv = obj, .key = key, .value = value } });
+    }
+
+    pub fn pushHref(self: *Scope, obj: *Insn, key: *Insn) !*Insn {
+        return try self.pushInsn(.{ .href = .{ .recv = obj, .key = key } });
+    }
+
     pub fn pushGetConstant(self: *Scope, cref: *Insn, name: []const u8) !*Insn {
         return try self.pushInsn(.{ .get_constant = .{ .owner = cref, .name = name } });
     }

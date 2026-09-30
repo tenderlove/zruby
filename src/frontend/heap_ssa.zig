@@ -49,8 +49,12 @@ pub const Analysis = struct {
 
     /// True if this store writes a private, un-escaped heap — so nothing can
     /// observe it and it may be removed.
-    pub fn isDeadStore(self: *const Analysis, aset: *Insn) bool {
-        const heap = self.heapOf(aset.data.aset.recv);
+    pub fn isDeadStore(self: *const Analysis, store: *Insn) bool {
+        const heap = self.heapOf(switch (store.data) {
+            .aset => |x| x.recv,
+            .hset => |x| x.recv,
+            else => unreachable,
+        });
         return heap != world and !self.escaped.contains(heap);
     }
 };
@@ -75,12 +79,15 @@ pub fn analyze(mem: std.mem.Allocator, blocks: []const *BasicBlock) !Analysis {
         var it = bb.instructionIter(.{});
         while (it.next()) |insn| {
             switch (insn.data) {
+                // The key and value flow into the object, so they escape through it.
                 .aset => |x| {
-                    // The key and value flow into the object, so they escape
-                    // through it; the receiver escapes only if we cannot vouch
-                    // for the key's hashing.
                     try a.spill(mem, x.key);
                     try a.spill(mem, x.value);
+                },
+                .hset => |x| {
+                    try a.spill(mem, x.key);
+                    try a.spill(mem, x.value);
+                    // Hashing a key we can't vouch for would hand it the receiver.
                     if (!isSafeHashKey(x.key.resolve())) try a.spill(mem, x.recv);
                 },
                 else => {
@@ -105,7 +112,7 @@ pub fn eliminateDeadStores(mem: std.mem.Allocator, blocks: []const *BasicBlock) 
     for (blocks) |bb| {
         var it = bb.instructionIter(.{});
         while (it.next()) |insn| {
-            if (insn.data != .aset) continue;
+            if (insn.data != .aset and insn.data != .hset) continue;
             if (analysis.isDeadStore(insn)) {
                 bb.removeInstruction(mem, insn);
                 removed += 1;
@@ -140,7 +147,7 @@ test "a dead hash literal with literal keys is eliminated entirely" {
 
     // The hash never escapes and is never read, so the store, the allocation and
     // the values that fed them are all gone.
-    try std.testing.expectEqual(0, countInsn(cfg, .aset));
+    try std.testing.expectEqual(0, countInsn(cfg, .hset));
     try std.testing.expectEqual(0, countInsn(cfg, .new_hash));
 }
 
@@ -155,7 +162,7 @@ test "an escaping hash keeps its store" {
     defer cfg.deinit();
 
     try std.testing.expectEqual(1, countInsn(cfg, .new_hash));
-    try std.testing.expectEqual(1, countInsn(cfg, .aset));
+    try std.testing.expectEqual(1, countInsn(cfg, .hset));
 }
 
 test "per-site: a dead hash and an escaping hash in one scope are distinguished" {
@@ -170,15 +177,15 @@ test "per-site: a dead hash and an escaping hash in one scope are distinguished"
     defer cfg.deinit();
 
     try std.testing.expectEqual(1, countInsn(cfg, .new_hash));
-    try std.testing.expectEqual(1, countInsn(cfg, .aset));
+    try std.testing.expectEqual(1, countInsn(cfg, .hset));
 }
 
-test "a hash with a non-literal key is built via an opaque call, not aset" {
+test "a hash with a non-literal key is built via an opaque call, not hset" {
     const alloc = std.testing.allocator;
 
     // The key is a call result, not a literal, so inserting it might run a
     // user-defined `hash`/`eql?`. The compiler emits `[]=` (an opaque call)
-    // rather than a pure `aset`, so there is no dead store to eliminate — and
+    // rather than a pure `hset`, so there is no dead store to eliminate — and
     // the hash escapes into the call, so the allocation survives too.
     const cfg = try function_mod.compileScope(alloc, "test",
         \\ {1 + 2 => 123}
@@ -186,6 +193,6 @@ test "a hash with a non-literal key is built via an opaque call, not aset" {
     );
     defer cfg.deinit();
 
-    try std.testing.expectEqual(0, countInsn(cfg, .aset));
+    try std.testing.expectEqual(0, countInsn(cfg, .hset));
     try std.testing.expectEqual(1, countInsn(cfg, .new_hash));
 }

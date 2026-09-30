@@ -179,8 +179,11 @@ pub const LirInsn = union(enum) {
     newhash: struct { dst: Reg, size: Reg },
     newarray: struct { dst: Reg, size: Reg },
     newrange: struct { dst: Reg, begin: Reg, end: Reg, exclude: bool },
-    aset: struct { recv: Reg, key: Reg, value: Reg },
+    aset: Store,
     aref: struct { dst: Reg, recv: Reg, key: Reg },
+    hset: Store,
+    /// `Hash#[]`, answering in `ret`: the key's `hash`/`eql?` may run Ruby.
+    href: struct { recv: Reg, key: Reg },
     alias: struct { cref: Reg, new_name: Reg, old_name: Reg },
     strivar: struct { recv: Reg, name: []const u8, src: Reg },
     ldrivar: struct { dst: Reg, recv: Reg, name: []const u8 },
@@ -197,6 +200,8 @@ pub const LirInsn = union(enum) {
     ldrlayout: struct { dst: Reg },
     paramgiven: struct { dst: Reg, src: Reg },
     gather_rest: struct { dst: Reg, first: u16, layout: Reg },
+
+    pub const Store = struct { recv: Reg, key: Reg, value: Reg };
 
     // Get the regs a particular insn is working with.  If the instruction is just
     // moving regs around (mov, spill/reload/push/pop) then it returns null
@@ -218,7 +223,7 @@ pub const LirInsn = union(enum) {
                 op.read(x.new_name);
                 op.read(x.old_name);
             },
-            .aset => |x| {
+            .aset, .hset => |x| {
                 op.read(x.recv);
                 op.read(x.key);
                 op.read(x.value);
@@ -227,6 +232,11 @@ pub const LirInsn = union(enum) {
                 op.read(x.recv);
                 op.read(x.key);
                 op.writes(x.dst);
+            },
+            .href => |x| {
+                op.read(x.recv);
+                op.read(x.key);
+                op.writes(ret);
             },
             .strconst => |x| {
                 op.read(x.owner);
@@ -432,6 +442,7 @@ pub const LirInsn = union(enum) {
             .call,
             .invokeblock,
             .invokebuiltin,
+            .href,
             .defclass,
             .defsclass,
             .defmodule,
@@ -854,6 +865,21 @@ const LirAssembler = struct {
                 .recv = try site.read(x.recv),
                 .key = try site.read(x.key),
             } }),
+            .hset => |x| try self.append(mem, insn, .{ .hset = .{
+                .recv = try site.read(x.recv),
+                .key = try site.read(x.key),
+                .value = try site.read(x.value),
+            } }),
+            // A call as far as registers go, until it carries a lazy save mask.
+            .href => |x| {
+                const recv = try site.read(x.recv);
+                const key = try site.read(x.key);
+
+                const saved = self.save_sets.get(insn.resolve().id);
+                try self.emitPushRun(mem, saved);
+                try self.append(mem, insn, .{ .href = .{ .recv = recv, .key = key } });
+                try self.emitResultTail(mem, insn, saved);
+            },
             .loadi => |x| try self.append(mem, insn, .{ .ldrimm = .{
                 .dst = site.write(insn),
                 .val = .{ .imm = try fixnum(x.val) },
@@ -2935,7 +2961,7 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try writeReg(x.src, w);
             try w.print(" (\"{s}\")", .{x.name});
         },
-        .aset => |x| {
+        .aset, .hset => |x| {
             try writeReg(x.recv, w);
             try w.print(", ", .{});
             try writeReg(x.key, w);
@@ -2945,6 +2971,11 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
         .aref => |x| {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
+            try writeReg(x.recv, w);
+            try w.print(", ", .{});
+            try writeReg(x.key, w);
+        },
+        .href => |x| {
             try writeReg(x.recv, w);
             try w.print(", ", .{});
             try writeReg(x.key, w);

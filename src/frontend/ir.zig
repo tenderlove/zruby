@@ -40,6 +40,8 @@ pub const InstructionName = enum {
     alias,
     aset,
     aref,
+    hset,
+    href,
     call,
     defined,
     define_method,
@@ -168,6 +170,8 @@ pub const Instruction = union(InstructionName) {
         new_name: *Insn,
         old_name: *Insn,
     },
+    /// Direct `recv[key] = value` on an Array — no method dispatch. `recv` must be
+    /// an Array and `key` a Fixnum. `Array#[]=` semantics: a store past the end grows it.
     aset: struct {
         recv: *Insn,
         key: *Insn,
@@ -177,6 +181,19 @@ pub const Instruction = union(InstructionName) {
     /// `recv` is known to be an Array (guard with `istype` first). `Array#[]`
     /// semantics: nil for an in-bounds miss / past the end.
     aref: struct {
+        recv: *Insn,
+        key: *Insn,
+    },
+    /// Direct `recv[key] = value` on a Hash — no method dispatch. `key` must be one
+    /// whose `hash`/`eql?` runs no Ruby (see `heap_ssa.isSafeHashKey`).
+    hset: struct {
+        recv: *Insn,
+        key: *Insn,
+        value: *Insn,
+    },
+    /// `Hash#[]` on a known Hash, without dispatching `[]` itself. The key's
+    /// `hash`/`eql?` may still run Ruby, so this is a call as far as effects go.
+    href: struct {
         recv: *Insn,
         key: *Insn,
     },
@@ -694,7 +711,7 @@ pub const Instruction = union(InstructionName) {
                 else => unreachable,
             },
 
-            .aset, .setiv => Effect.promote(.Heap),
+            .aset, .hset, .setiv => Effect.promote(.Heap),
             .getiv => Effect.readOnly(.Heap),
             .aref => Effect.readOnly(.Heap),
             .alen => Effect.readOnly(.Heap),
@@ -729,6 +746,7 @@ pub const Instruction = union(InstructionName) {
             .call,
             .invokeblock,
             .invokebuiltin,
+            .href,
             .definesmethod,
             .define_class,
             .define_sclass,

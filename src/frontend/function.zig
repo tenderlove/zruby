@@ -1168,7 +1168,7 @@ pub const Function = struct {
                     } else if (!is_block) return false,
                     .call => |c| if (c.flags.super or c.flags.has_forward) return false,
                     // Frame reads the splice replaces, and ordinary instructions.
-                    .alen, .aset, .aref, .eql, .checkblock, .blockself, .invokeblock, .invokebuiltin,
+                    .alen, .aset, .aref, .hset, .href, .eql, .checkblock, .blockself, .invokeblock, .invokebuiltin,
                     .fixnum_add, .fixnum_add_imm, .getparam, .get_ep, .getlocal, .setlocal, .get_global, .set_global,
                     .getiv, .setiv, .get_constant, .set_constant, .loadi, .loadfloat, .loadstr,
                     .loadencoding, .loadregexp, .toregexp, .dup, .anytostring, .concatstring, .loadsym,
@@ -2605,6 +2605,50 @@ test "a primitive's return type, narrowed by a truthy branch, folds a call only 
     try std.testing.expectEqual(1, countInsnsOf(walk, .fixnum_add_imm));
     // The one after the `if` still sees nil, so it keeps its dispatch.
     try std.testing.expectEqual(1, countCallsTo(walk, "succ"));
+}
+
+test "`[]` on a proven Hash folds to href, and on a proven Array with a Fixnum to aref" {
+    const allocator = std.testing.allocator;
+
+    const cfg = try compileBuiltinScope(allocator, "<index:test>",
+        \\ class Hash
+        \\   def at(k)
+        \\     self[k]
+        \\   end
+        \\ end
+        \\
+        \\ class Array
+        \\   def at(k)
+        \\     self[0]
+        \\   end
+        \\
+        \\   def at_any(k)
+        \\     self[k]
+        \\   end
+        \\ end
+    );
+    defer cfg.deinit();
+
+    var map: Function.ClassTable = .empty;
+    defer {
+        var it = map.valueIterator();
+        while (it.next()) |methods| {
+            methods.*.deinit(allocator);
+            allocator.destroy(methods.*);
+        }
+        map.deinit(allocator);
+    }
+    try cfg.gatherMethods(allocator, &map);
+
+    const hash_at = map.get("Hash").?.get("at").?;
+    try std.testing.expectEqual(1, countInsnsOf(hash_at, .href));
+    try std.testing.expectEqual(0, countCallsTo(hash_at, "[]"));
+
+    const array_at = map.get("Array").?.get("at").?;
+    try std.testing.expectEqual(1, countInsnsOf(array_at, .aref));
+    try std.testing.expectEqual(0, countInsnsOf(array_at, .href));
+    // An index of unknown type could be a Range, so it keeps its dispatch.
+    try std.testing.expectEqual(1, countCallsTo(map.get("Array").?.get("at_any").?, "[]"));
 }
 
 test "a self annotation on an immediate proves a fold the receiver needs" {

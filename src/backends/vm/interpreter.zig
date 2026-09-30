@@ -719,24 +719,44 @@ pub const VM = struct {
             },
             .aset => {
                 const x: Aset = @bitCast(v.words[pc]);
-                // Setting a key can grow the table, which allocates: publish `sp`,
-                // and hold the hash and value across it (they may move) the same way
-                // `Hash#[]=` does. Void — no result register. Hashes only for now.
+                std.debug.assert(regs[x.recv].isArray());
+                // Storing past the end grows the array, which allocates: publish `sp`,
+                // and hold the array and value across it (they may move).
                 self.ec.sp = sp;
                 const scope = self.rt.newScope();
                 defer scope.release();
-                const obj = regs[x.recv];
-                if (obj.isHash()) {
-                    const h = scope.hold(RHash, regs[x.recv]);
-                    const val = scope.holdRef(regs[x.value]);
-                    try h.ptr().put(self.rt, regs[x.key], val.get());
-                } else if (obj.isArray()) {
-                    const h = scope.hold(RArray, regs[x.recv]);
-                    const val = scope.holdRef(regs[x.value]);
-                    _ = try h.ptr().put(self.rt, regs[x.key], val.get());
-                } else {
-                    return error.NotImplemented;
-                }
+                const a = scope.hold(RArray, regs[x.recv]);
+                const val = scope.holdRef(regs[x.value]);
+                _ = try a.ptr().put(self.rt, regs[x.key], val.get());
+                v.reload();
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
+            .hset => {
+                const x: Aset = @bitCast(v.words[pc]);
+                std.debug.assert(regs[x.recv].isHash());
+                // Setting a key can grow the table, which allocates: the same holds
+                // as `aset`, the way `Hash#[]=` does.
+                self.ec.sp = sp;
+                const scope = self.rt.newScope();
+                defer scope.release();
+                const h = scope.hold(RHash, regs[x.recv]);
+                const val = scope.holdRef(regs[x.value]);
+                try h.ptr().put(self.rt, regs[x.key], val.get());
+                v.reload();
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
+            .href => {
+                const x: Href = @bitCast(v.words[pc]);
+                std.debug.assert(regs[x.recv].isHash());
+                self.ec.sp = sp;
+                self.ec.fp = fp;
+                const result = RHash.aref(self.rt, regs[x.recv], regs[x.key]) catch |err| {
+                    try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.opAt(pc);
+                };
+                regs[lir.ret] = result;
                 v.reload();
                 pc += 1;
                 continue :vm v.opAt(pc);
@@ -2618,6 +2638,8 @@ pub const NewArray = packed struct(u64) { op: Op, dst: u8, size: u8, _pad: u40 =
 pub const NewRange = packed struct(u64) { op: Op, dst: u8, begin: u8, end: u8, exclude: u1, _pad: u31 = 0 };
 pub const Aset = packed struct(u64) { op: Op, recv: u8, key: u8, value: u8, _pad: u32 = 0 };
 pub const Aref = packed struct(u64) { op: Op, dst: u8, recv: u8, key: u8, _pad: u32 = 0 };
+/// Answers in `ret`, the way a call does.
+pub const Href = packed struct(u64) { op: Op, recv: u8, key: u8, _pad: u40 = 0 };
 pub const SetIvar = packed struct(u64) { op: Op, recv: u8, src: u8, sym: u16, _pad: u24 = 0 };
 /// `sym` indexes the symbol pool, the same as `SetIvar`: `Runtime.ivarGet` looks the
 /// name up in the shape tree.
@@ -2693,6 +2715,8 @@ pub const Encoded = union(Op) {
     newrange: NewRange,
     aset: Aset,
     aref: Aref,
+    hset: Aset,
+    href: Href,
     alias: Alias,
     strivar: SetIvar,
     ldrivar: GetIvar,
@@ -2777,6 +2801,8 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .newrange => .{ .newrange = @bitCast(word) },
         .aset => .{ .aset = @bitCast(word) },
         .aref => .{ .aref = @bitCast(word) },
+        .hset => .{ .hset = @bitCast(word) },
+        .href => .{ .href = @bitCast(word) },
         .alias => .{ .alias = @bitCast(word) },
         .strivar => .{ .strivar = @bitCast(word) },
         .ldrivar => .{ .ldrivar = @bitCast(word) },
@@ -3214,6 +3240,17 @@ const Pools = struct {
                 .recv = try p.reg(x.recv),
                 .key = try p.reg(x.key),
             }),
+            .hset => |x| @bitCast(Aset{
+                .op = .hset,
+                .recv = try p.reg(x.recv),
+                .key = try p.reg(x.key),
+                .value = try p.reg(x.value),
+            }),
+            .href => |x| @bitCast(Href{
+                .op = .href,
+                .recv = try p.reg(x.recv),
+                .key = try p.reg(x.key),
+            }),
             .alias => |x| @bitCast(Alias{
                 .op = .alias,
                 .cref = try p.reg(x.cref),
@@ -3623,6 +3660,8 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
         .newrange => |x| .{ .newrange = .{ .dst = x.dst, .begin = x.begin, .end = x.end, .exclude = x.exclude != 0 } },
         .aset => |x| .{ .aset = .{ .recv = x.recv, .key = x.key, .value = x.value } },
         .aref => |x| .{ .aref = .{ .dst = x.dst, .recv = x.recv, .key = x.key } },
+        .hset => |x| .{ .hset = .{ .recv = x.recv, .key = x.key, .value = x.value } },
+        .href => |x| .{ .href = .{ .recv = x.recv, .key = x.key } },
         .alias => |x| .{ .alias = .{ .cref = x.cref, .new_name = x.new_name, .old_name = x.old_name } },
         .strivar => |x| .{ .strivar = .{
             .recv = x.recv,
@@ -4132,6 +4171,8 @@ test "every instruction survives a trip through the ISeq" {
         .{ .newrange = .{ .dst = 1, .begin = 2, .end = 3, .exclude = true } },
         .{ .aset = .{ .recv = 1, .key = 2, .value = 3 } },
         .{ .aref = .{ .dst = 1, .recv = 2, .key = 3 } },
+        .{ .hset = .{ .recv = 1, .key = 2, .value = 3 } },
+        .{ .href = .{ .recv = 1, .key = 2 } },
         .{ .alias = .{ .cref = 1, .new_name = 2, .old_name = 3 } },
         .{ .strivar = .{ .recv = 1, .name = "@ivar", .src = 2 } },
         .{ .ldrivar = .{ .dst = 1, .recv = 2, .name = "@ivar" } },

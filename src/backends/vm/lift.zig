@@ -529,6 +529,11 @@ const Lifter = struct {
                 try scope.pushAset(args[0], args[1], args[2]);
                 break :blk null;
             },
+            .href => try scope.pushHref(args[0], args[1]),
+            .hset => blk: {
+                try scope.pushHset(args[0], args[1], args[2]);
+                break :blk null;
+            },
             .alias => blk: {
                 try scope.pushAliasMethod(args[0], args[1], args[2]);
                 break :blk null;

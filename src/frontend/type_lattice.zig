@@ -210,6 +210,8 @@ fn transfer(insn: *Insn, types: []const TypeSet, trusted: bool, returns: ReturnT
         .newrange,
         .aset,
         .aref,
+        .hset,
+        .href,
         .call,
         .define_method,
         .definesmethod,
@@ -410,6 +412,9 @@ pub fn fold(rpo: []const *BasicBlock, types: []const TypeSet, trusted: bool) usi
                             types[call.params[0].resolve().id].isOnly(.fixnum))
                         {
                             insn.data = .{ .aref = .{ .recv = call.recv, .key = call.params[0] } };
+                            folded += 1;
+                        } else if (call.params.len == 1 and types[call.recv.resolve().id].isOnly(.hash)) {
+                            insn.data = .{ .href = .{ .recv = call.recv, .key = call.params[0] } };
                             folded += 1;
                         },
                         .succ => if (call.params.len == 0 and

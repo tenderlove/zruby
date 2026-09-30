@@ -619,7 +619,8 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         }
 
         /// `Hash#[]`: the value for `key`, or the default on a miss.
-        fn hashAref(rt: *Runtime, recv: Value, key: Value) Error!Value {
+        /// `Hash#[]`, which the VM's `href` runs too.
+        pub fn aref(rt: *Runtime, recv: Value, key: Value) Error!Value {
             const scope = rt.newScope();
             defer scope.release();
             const h = scope.hold(Self, recv);
@@ -737,7 +738,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             try rt.defineMethod(rt.cHash, "initialize", hashInitialize);
             try rt.defineMethod(rt.cHash, "default", hashDefault);
             try rt.defineMethod(rt.cHash, "size", hashSize);
-            try rt.defineMethod(rt.cHash, "[]", hashAref);
+            try rt.defineMethod(rt.cHash, "[]", aref);
             try rt.defineMethod(rt.cHash, "[]=", hashAset);
             try rt.defineMethod(rt.cHash, "delete", hashDelete);
             try rt.defineMethod(rt.cHash, "include?", hashIncludes);
@@ -3058,6 +3059,43 @@ test "Hash#merge!: an argument that is not a hash goes through to_hash" {
         "can't convert Liar into Hash (Liar#to_hash gives Integer)",
         mismatch.getMessage().?.slice(),
     );
+}
+
+test "Hash#merge!: a key whose hash and eql? are Ruby, through the inlined href" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // The resolve path reads `self[key]`, which the inliner leaves as an `href`
+    // whose lookup runs `Key#eql?` with every live register of merge! saved.
+    try testing.expectEqual(Value.fromInt(21507), try vm.evalString(mem,
+        \\class Key
+        \\  attr_reader :n
+        \\  def initialize(n); @n = n; end
+        \\  def hash; @n.hash; end
+        \\  def eql?(o); o.is_a?(Key) && n == o.n; end
+        \\end
+        \\h = { Key.new(1) => 10 }
+        \\h.merge!({ Key.new(1) => 5, Key.new(2) => 7 }) { |k, old, new| old + new }
+        \\h.size * 10000 + h[Key.new(1)] * 100 + h[Key.new(2)]
+    ));
+
+    // `key?` makes the first `eql?` call and the `href` the second, which raises
+    // out of the middle of merge!.
+    try testing.expectEqual(Value.fromInt(1), try vm.evalString(mem,
+        \\class Flaky
+        \\  $calls = 0
+        \\  def hash; 1; end
+        \\  def eql?(o); $calls = $calls + 1; raise "boom" if $calls == 2; true; end
+        \\end
+        \\h = { Flaky.new => 10 }
+        \\begin
+        \\  h.merge!({ Flaky.new => 5 }) { |k, old, new| old + new }
+        \\  0
+        \\rescue RuntimeError
+        \\  1
+        \\end
+    ));
 }
 
 test "Set: `each` plus Enumerable is the whole contract" {

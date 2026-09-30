@@ -960,7 +960,7 @@ pub const Compiler = struct {
         }
 
         // `foo(a: 1, **h)` / `foo(**h, **g)`: one Hash built here instead, in written
-        // order so later keys win. `aset` and the merge primitive are both unredefinable,
+        // order so later keys win. `hset` and the merge primitive are both unredefinable,
         // so a monkey patch cannot change what the call passes.
         const mixed = for (elements) |elem| {
             if (c.PM_NODE_TYPE(elem) == c.PM_ASSOC_SPLAT_NODE) break true;
@@ -976,7 +976,7 @@ pub const Compiler = struct {
                         // A key whose `hash`/`eql?` runs Ruby cannot be a keyword here.
                         if (!heap_ssa.isSafeHashKey(key)) return error.NotImplementedError;
                         const value = try cc.compileNode(scope, assoc.*.value);
-                        try scope.pushAset(built, key, value);
+                        try scope.pushHset(built, key, value);
                     },
                     c.PM_ASSOC_SPLAT_NODE => {
                         const splat: *const c.pm_assoc_splat_node_t = @ptrCast(e);
@@ -1703,7 +1703,7 @@ pub const Compiler = struct {
                         const key = try cc.compileNode(scope, assoc.key);
                         const value = try cc.compileNode(scope, assoc.value);
                         if (heap_ssa.isSafeHashKey(key)) {
-                            try scope.pushAset(hash, key, value);
+                            try scope.pushHset(hash, key, value);
                         } else {
                             // The key's hash/eql may run user code, so the
                             // insertion is an opaque call
