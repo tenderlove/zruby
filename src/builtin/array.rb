@@ -168,14 +168,15 @@ class Array
   def inspect
     seen = Set.new
     seen.add(self)
-    stack = [[self, 0]]
+    arys = [self]
+    idxs = [0]
     out = "["
-    until stack.length.equal? 0
-      frame = stack[stack.length.pred]
-      ary = frame[0]
-      idx = frame[1]
+    until arys.length.equal? 0
+      top = arys.length.pred
+      ary = arys[top]
+      idx = idxs[top]
       if idx < ary.length
-        frame[1] = idx.succ
+        idxs[top] = idx.succ
         out = out + ", " if idx > 0
         item = ary[idx]
         if item.is_a?(Array)
@@ -183,7 +184,8 @@ class Array
             out = out + "[...]"
           else
             seen.add(item)
-            stack << [item, 0]
+            arys << item
+            idxs << 0
             out = out + "["
           end
         else
@@ -192,7 +194,8 @@ class Array
       else
         out = out + "]"
         seen.delete(ary)
-        stack.pop
+        arys.pop
+        idxs.pop
       end
     end
     out
