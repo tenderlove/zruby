@@ -134,31 +134,34 @@ class Array
       raise TypeError, "no implicit conversion of #{sep.class} into String"
     end
 
-    # The same walk as `inspect`: an explicit stack, so a nested array joins in
+    # The same walk as `inspect`: explicit stacks, so a nested array joins in
     # place, and a `seen` set each frame leaves on its way out — the same array
     # twice over is fine, a cycle is not.
     seen = Set.new
     seen.add(self)
-    stack = [[self, 0]]
+    arys = [self]
+    idxs = [0]
     out = +""
-    until stack.length.equal? 0
-      frame = stack[stack.length.pred]
-      ary = frame[0]
-      idx = frame[1]
+    until arys.length.equal? 0
+      top = arys.length.pred
+      ary = arys[top]
+      idx = idxs[top]
       if idx < ary.length
-        frame[1] = idx.succ
+        idxs[top] = idx.succ
         out << sep if idx > 0
         item = ary[idx]
         if item.is_a?(Array)
           raise ArgumentError, "recursive array join" if seen.include?(item)
           seen.add(item)
-          stack << [item, 0]
+          arys << item
+          idxs << 0
         else
           out << item.to_s
         end
       else
         seen.delete(ary)
-        stack.pop
+        arys.pop
+        idxs.pop
       end
     end
     out
