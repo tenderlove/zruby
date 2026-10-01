@@ -494,6 +494,24 @@ const Lifter = struct {
 
         const result = try self.build(insn, args);
         if (roles.write) |reg| try self.write(b, reg, result orelse unreachable);
+        if (insn.savedMask() != 0) {
+            try self.write(b, lir.ret_scratch, result orelse unreachable);
+            try self.popRegs(b, insn.savedMask());
+        }
+    }
+
+    /// Undo a `pushregs`, whose lowest register went on first.
+    fn popRegs(self: *Lifter, b: BlockMap.Id, mask: u16) !void {
+        const n = @popCount(mask);
+        if (self.stack.items.len < n) return Error.UnbalancedStack;
+        const from = self.stack.items.len - n;
+        var m = mask;
+        var at = from;
+        while (m != 0) : (m &= m - 1) {
+            try self.write(b, @intCast(@ctz(m)), self.stack.items[at] orelse return Error.UnbalancedStack);
+            at += 1;
+        }
+        self.stack.items.len = from;
     }
 
     fn copy(self: *Lifter, b: BlockMap.Id, insn: LirInsn) !void {
@@ -502,16 +520,13 @@ const Lifter = struct {
             .ldrslot => |x| try self.write(b, x.dst, try self.readName(b, self.slotName(x.slot))),
             .strslot => |x| try self.writeName(b, self.slotName(x.slot), try self.read(b, x.src)),
             .ldrarg => |x| try self.write(b, x.dst, try self.readName(b, self.incomingName(x.back))),
-            // `a` first, so `b` ends up on top — `pop2` mirrors it.
-            .push2 => |x| {
-                try self.stack.append(self.arena, try self.read(b, x.a));
-                try self.stack.append(self.arena, try self.read(b, x.b));
+            .pushregs => |x| {
+                var m = x.mask;
+                while (m != 0) : (m &= m - 1) {
+                    try self.stack.append(self.arena, try self.read(b, @intCast(@ctz(m))));
+                }
             },
-            .pop2 => |x| {
-                if (self.stack.items.len < 2) return Error.UnbalancedStack;
-                try self.write(b, x.a, try self.popValue());
-                try self.write(b, x.b, try self.popValue());
-            },
+            .popregs => |x| try self.popRegs(b, x.mask),
             else => unreachable,
         }
     }
@@ -690,7 +705,7 @@ const Lifter = struct {
                 try self.child(x.child),
             ),
 
-            .mov, .ldrslot, .strslot, .ldrarg, .push2, .pop2 => unreachable,
+            .mov, .ldrslot, .strslot, .ldrarg, .pushregs, .popregs => unreachable,
         };
     }
 
@@ -763,11 +778,6 @@ const Lifter = struct {
             .pos = .{ .resolved = .{ .line = pos.line, .column = pos.column } },
             .node_id = self.iseq.nodeAt(pc) orelse 0,
         });
-    }
-
-    fn popValue(self: *Lifter) !*Insn {
-        return (self.stack.pop() orelse return Error.UnbalancedStack) orelse
-            Error.UnbalancedStack;
     }
 
     /// A pooled immediate back as the instruction that produces it. Several HIR
@@ -849,7 +859,7 @@ const Location = union(enum) {
 };
 
 /// The locations an instruction writes. The copies name theirs directly; the rest are
-/// whatever `regOps` says. `pop2` is the one that writes two.
+/// whatever `regOps` says, plus the registers a call pops as it returns.
 fn locationsWritten(insn: LirInsn) Locations {
     var out: Locations = .{};
     switch (insn) {
@@ -857,12 +867,13 @@ fn locationsWritten(insn: LirInsn) Locations {
         .ldrslot => |x| out.add(.{ .reg = x.dst }),
         .ldrarg => |x| out.add(.{ .reg = x.dst }),
         .strslot => |x| out.add(.{ .slot = x.slot }),
-        .pop2 => |x| {
-            out.add(.{ .reg = x.a });
-            out.add(.{ .reg = x.b });
-        },
+        .popregs => |x| out.addMask(x.mask),
         else => if (insn.regOps()) |roles| {
             if (roles.write) |reg| out.add(.{ .reg = reg });
+            if (insn.savedMask() != 0) {
+                out.add(.{ .reg = lir.ret_scratch });
+                out.addMask(insn.savedMask());
+            }
         },
     }
     return out;
@@ -870,13 +881,19 @@ fn locationsWritten(insn: LirInsn) Locations {
 
 /// A handful of locations, in no particular order.
 const Locations = struct {
-    buf: [lir.RegOps.max_reads]Location = undefined,
+    // Room for a whole register file, which a call's pops can nearly write.
+    buf: [lir.RegOps.max_reads + lir.total_regs]Location = undefined,
     len: u8 = 0,
     idx: u8 = 0,
 
     fn add(self: *Locations, loc: Location) void {
         self.buf[self.len] = loc;
         self.len += 1;
+    }
+
+    fn addMask(self: *Locations, mask: u16) void {
+        var m = mask;
+        while (m != 0) : (m &= m - 1) self.add(.{ .reg = @intCast(@ctz(m)) });
     }
 
     fn next(self: *Locations) ?Location {
@@ -893,14 +910,11 @@ fn locationsRead(insn: LirInsn) Locations {
         .strslot => |x| out.add(.{ .reg = x.src }),
         .ldrslot => |x| out.add(.{ .slot = x.slot }),
         .ldrarg => |x| out.add(.{ .incoming = x.back }),
-        .push2 => |x| {
-            out.add(.{ .reg = x.a });
-            out.add(.{ .reg = x.b });
-        },
-        // A pop writes both of its registers and reads neither. Nothing here models
-        // the stack: a run never escapes its block, so both of its ends are inside
-        // whichever block this walk is looking at.
-        .pop2 => {},
+        .pushregs => |x| out.addMask(x.mask),
+        // A pop writes its registers and reads none. Nothing here models the stack: a
+        // run never escapes its block, so both of its ends are inside whichever block
+        // this walk is looking at.
+        .popregs => {},
         else => if (insn.regOps()) |roles| {
             for (roles.reads()) |reg| out.add(.{ .reg = reg });
         },
@@ -1212,19 +1226,21 @@ test "lifting a call saves and restores the values live across it" {
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
-    // Two calls with a value live across the first: the survivor run pushes it and
-    // pops it back, which the lift has to replay as plain copies.
+    // Values live across calls: `one` pops them as it returns, and `wide`, whose
+    // overflow arguments sit above them, leaves it to a `popregs`. The lift has to
+    // replay both as plain copies.
     const both = try expectRoundTripWithRegs(mem, vm,
         \\ def f(a, b)
         \\   x = a.one
-        \\   y = b.two
-        \\   [x, y]
+        \\   y = b.wide(1, 2, 3, 4, 5, 6, 7, 8, 9)
+        \\   z = b.two
+        \\   [x, y, z]
         \\ end
     , 0, 4);
     defer both.deinit(mem);
 
-    try testing.expect(both.sawInsn(.push2));
-    try testing.expect(both.sawInsn(.pop2));
+    try testing.expect(both.sawInsn(.pushregs));
+    try testing.expect(both.sawInsn(.popregs));
 }
 
 test "lifting a keyword call keeps the names and the splat flags" {

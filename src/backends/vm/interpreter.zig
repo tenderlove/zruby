@@ -24,8 +24,8 @@
 //!                     |                                     |  /  by ldrslot/strslot
 //!                     +=====================================+
 //!                     | survivor 0                          |  \
-//!                     | survivor 1                          |  |  saved by push2 before
-//!                 ... | ...                                 |  |  a call, popped after;
+//!                     | survivor 1                          |  |  saved by pushregs before
+//!                 ... | ...                                 |  |  a call, popped as it returns;
 //!                     |                                     |  /  also the GC root set.
 //!                     +- - - - - - - - - - - - - - - - - - -+
 //!                     | overflow arg   (callee back = 2..)  |  \  a call's args past the
@@ -58,7 +58,7 @@
 //! | `ldrep` depth 0         | `base`, as a fixnum in a reg | -               |
 //! | `ldrep` depth 1         | creator frame's `base`       | -               |
 //! | `ldrlocal`/`strlocal`   | `stack[ep + offset]`         | env area        |
-//! | `push2`/`pop2`          | `stack[sp]`, `stack[sp+1]`   | above the slots |
+//! | `pushregs`/`popregs`    | `stack[sp..]`                | above the slots |
 //! | `ldrcref`               | `stack[fp + frame_method]`   | the header      |
 //!
 //! Both land in the same frame and **only one of them carries the env bias**:
@@ -318,7 +318,7 @@ pub const VM = struct {
         at.fp.* = landing.fp;
         at.pc.* = landing.pc;
         at.base.* = landing.fp + frame_header_len;
-        // Everything the frame pushed above its slots is gone — the `pop2` that would
+        // Everything the frame pushed above its slots is gone — the pop that would
         // have balanced it is on the normal path, which is the path not taken. The slots
         // themselves stay, and are where every value the pad reads lives.
         at.sp.* = at.base.* + frameSlots(self.ec.stack[landing.fp + frame_method]);
@@ -757,6 +757,7 @@ pub const VM = struct {
                     continue :vm v.opAt(pc);
                 };
                 regs[lir.ret] = result;
+                returnSaved(self.ec.stack, &sp, regs, x.saved);
                 v.reload();
                 pc += 1;
                 continue :vm v.opAt(pc);
@@ -1075,25 +1076,24 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .push2 => {
-                const x: Pair = @bitCast(v.words[pc]);
-                if (sp + 2 > self.ec.stack.len) {
+            .pushregs => {
+                const x: RegMask = @bitCast(v.words[pc]);
+                if (sp + @popCount(x.mask) > self.ec.stack.len) {
                     self.ec.sp = sp;
                     try self.intoHandler(self.overflow(), cursor, entry_sp);
                     continue :vm v.opAt(pc);
                 }
-                // `a` first, so `b` ends up on top — the order `pop2` mirrors.
-                self.ec.stack[sp] = regs[x.a];
-                self.ec.stack[sp + 1] = regs[x.b];
-                sp += 2;
+                var m = x.mask;
+                while (m != 0) : (m &= m - 1) {
+                    self.ec.stack[sp] = regs[@ctz(m)];
+                    sp += 1;
+                }
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .pop2 => {
-                const x: Pair = @bitCast(v.words[pc]);
-                regs[x.a] = self.ec.stack[sp - 1];
-                regs[x.b] = self.ec.stack[sp - 2];
-                sp -= 2;
+            .popregs => {
+                const x: RegMask = @bitCast(v.words[pc]);
+                restoreRegs(self.ec.stack, &sp, regs, x.mask);
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
@@ -1106,6 +1106,7 @@ pub const VM = struct {
                     continue :vm v.opAt(pc);
                 };
                 regs[lir.ret] = result;
+                returnSaved(self.ec.stack, &sp, regs, x.saved);
                 v.reload();
                 pc += 1;
                 continue :vm v.opAt(pc);
@@ -1532,6 +1533,7 @@ pub const VM = struct {
                         self.ec.fp = fp;
                         self.ec.sp = sp;
                         regs[lir.ret] = result;
+                        returnSaved(self.ec.stack, &sp, regs, x.saved);
                         v.reload();
                         pc += 1;
                         continue :vm v.opAt(pc);
@@ -1543,6 +1545,7 @@ pub const VM = struct {
                     // the same routing `yield` gets. Nothing allocates; no reload.
                     .block_given => {
                         regs[lir.ret] = Value.fromBool(self.ec.stack[fp + frame_block].isTruthy());
+                        returnSaved(self.ec.stack, &sp, regs, x.saved);
                         pc += 1;
                         continue :vm v.opAt(pc);
                     },
@@ -1639,6 +1642,7 @@ pub const VM = struct {
                     },
                     .ivar_get => {
                         regs[lir.ret] = self.rt.ivarGet(regs[lir.arg(0)], def.ivar());
+                        returnSaved(self.ec.stack, &sp, regs, x.saved);
                         pc += 1;
                         continue :vm v.opAt(pc);
                     },
@@ -1651,6 +1655,7 @@ pub const VM = struct {
                         };
                         v.reload();
                         regs[lir.ret] = regs[lir.arg(1)];
+                        returnSaved(self.ec.stack, &sp, regs, x.saved);
                         pc += 1;
                         continue :vm v.opAt(pc);
                     },
@@ -2058,6 +2063,7 @@ pub const VM = struct {
                 regs[lir.ret] = result;
                 v.method = &self.ec.stack[fp + frame_method];
                 v.reload();
+                returnSaved(self.ec.stack, &sp, regs, savedBefore(&v, pc));
                 continue :vm v.opAt(pc);
             },
             .ldrep => {
@@ -2389,6 +2395,35 @@ pub const VM = struct {
 /// ```
 ///
 /// What sits above `base` is the diagram at the top of this file.
+/// Undo a `pushregs`: `stack[sp - n..]` holds the registers in `mask`, lowest first.
+inline fn restoreRegs(stack: []const Value, sp: *usize, regs: *[lir.total_regs]Value, mask: u16) void {
+    sp.* -= @popCount(mask);
+    var at = sp.*;
+    var m = mask;
+    while (m != 0) : (m &= m - 1) {
+        regs[@ctz(m)] = stack[at];
+        at += 1;
+    }
+}
+
+/// A call's return undoing the `pushregs` before it. The result moves to
+/// `ret_scratch` first, since `ret` can be one of the saved registers.
+inline fn returnSaved(stack: []const Value, sp: *usize, regs: *[lir.total_regs]Value, saved: u16) void {
+    if (saved == 0) return;
+    regs[lir.ret_scratch] = regs[lir.ret];
+    restoreRegs(stack, sp, regs, saved);
+}
+
+/// What the frame-pushing op just before `pc` saved. Class bodies have no room in
+/// their word for it; a `popregs` after them restores theirs.
+inline fn savedBefore(v: *const Views, pc: usize) u16 {
+    comptime std.debug.assert(@bitOffsetOf(Call, "saved") == 48 and @bitOffsetOf(InvokeBlock, "saved") == 48);
+    return switch (v.opAt(pc - 1)) {
+        .call, .invokeblock => @truncate(v.words[pc - 1] >> 48),
+        else => 0,
+    };
+}
+
 /// The `ret_pc` header word: the call that pushed the frame, not just where to resume.
 /// The one place a callee can always find it — a non-spilling call leaves no word below
 /// `fp`, and `leave` restores `sp` to `fp`, so none can be grown for it.
@@ -2583,7 +2618,7 @@ pub const FixnumAddImm = packed struct(u64) { op: Op, dst: u8, src: u8, imm: i16
 /// Same bits as `Mov`, deliberately a different type: a push names two stack
 /// operands rather than a destination and a source, and a use site that reads
 /// `x.dst` off one of these has a bug the names should be able to catch.
-pub const Pair = packed struct(u64) { op: Op, a: u8, b: u8, _pad: u40 = 0 };
+pub const RegMask = packed struct(u64) { op: Op, _pad: u40 = 0, mask: u16 };
 /// `depth` is how many lexical frames out to leave from; see `ir.Instruction.leave`.
 pub const Leave = packed struct(u64) { op: Op, src: u8, depth: u16 = 0, _pad: u32 = 0 };
 pub const Load = packed struct(u64) { op: Op, dst: u8, slot: u16, _pad: u32 = 0 };
@@ -2623,8 +2658,9 @@ pub const DefClass = packed struct(u64) { op: Op, cbase: u8, cref: u8, super: u8
 pub const DefSClass = packed struct(u64) { op: Op, recv: u8, cref: u8, child: u16, _pad: u24 = 0 };
 pub const MakeBlock = packed struct(u64) { op: Op, dst: u8, self: u8, cref: u8, ep: u8, child: u16, _pad: u8 = 0 };
 pub const EscapeEnv = packed struct(u64) { op: Op, dst: u8, cur: u8, _pad: u40 = 0 };
-pub const InvokeBlock = packed struct(u64) { op: Op, argc: u8, pair: u1, _pad: u47 = 0 };
-pub const Call = packed struct(u64) { op: Op, ci: u16, _pad: u40 = 0 };
+// `saved` is always the top 16 bits, where `leave` finds it: see `savedAt`.
+pub const InvokeBlock = packed struct(u64) { op: Op, argc: u8, pair: u1, _pad: u31 = 0, saved: u16 = 0 };
+pub const Call = packed struct(u64) { op: Op, ci: u16, _pad: u24 = 0, saved: u16 = 0 };
 pub const FrameOp = packed struct(u64) { op: Op, _pad0: u8 = 0, slots: u16, _pad: u32 = 0 };
 pub const Jump = packed struct(u64) { op: Op, _pad0: u8 = 0, target: u16, _pad: u32 = 0 };
 pub const Brif = packed struct(u64) { op: Op, cond: u8, truthy: u16, falsy: u16, _pad: u16 = 0 };
@@ -2639,14 +2675,14 @@ pub const NewRange = packed struct(u64) { op: Op, dst: u8, begin: u8, end: u8, e
 pub const Aset = packed struct(u64) { op: Op, recv: u8, key: u8, value: u8, _pad: u32 = 0 };
 pub const Aref = packed struct(u64) { op: Op, dst: u8, recv: u8, key: u8, _pad: u32 = 0 };
 /// Answers in `ret`, the way a call does.
-pub const Href = packed struct(u64) { op: Op, recv: u8, key: u8, _pad: u40 = 0 };
+pub const Href = packed struct(u64) { op: Op, recv: u8, key: u8, _pad: u24 = 0, saved: u16 = 0 };
 pub const SetIvar = packed struct(u64) { op: Op, recv: u8, src: u8, sym: u16, _pad: u24 = 0 };
 /// `sym` indexes the symbol pool, the same as `SetIvar`: `Runtime.ivarGet` looks the
 /// name up in the shape tree.
 pub const GetIvar = packed struct(u64) { op: Op, dst: u8, recv: u8, sym: u16, _pad: u24 = 0 };
 /// `index` selects the native fn from `primitive.table`; `argc` counts `self`.
 /// No symbol-pool entry — the index is the resolution.
-pub const InvokeBuiltin = packed struct(u64) { op: Op, argc: u8, index: u16, _pad: u32 = 0 };
+pub const InvokeBuiltin = packed struct(u64) { op: Op, argc: u8, index: u16, _pad: u16 = 0, saved: u16 = 0 };
 pub const PushArg = packed struct(u64) { op: Op, src: u8, _pad: u48 = 0 };
 pub const PushCount = packed struct(u64) { op: Op, _pad0: u8 = 0, count: u16, _pad: u32 = 0 };
 pub const LoadIncoming = packed struct(u64) { op: Op, dst: u8, back: u16, _pad: u32 = 0 };
@@ -2698,8 +2734,8 @@ pub const Encoded = union(Op) {
     ldrblockself: Mov,
     invokeblock: InvokeBlock,
     call: Call,
-    push2: Pair,
-    pop2: Pair,
+    pushregs: RegMask,
+    popregs: RegMask,
     pushframe: FrameOp,
     popframe: FrameOp,
     jump: Jump,
@@ -2784,8 +2820,8 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .ldrblockself => .{ .ldrblockself = @bitCast(word) },
         .invokeblock => .{ .invokeblock = @bitCast(word) },
         .call => .{ .call = @bitCast(word) },
-        .push2 => .{ .push2 = @bitCast(word) },
-        .pop2 => .{ .pop2 = @bitCast(word) },
+        .pushregs => .{ .pushregs = @bitCast(word) },
+        .popregs => .{ .popregs = @bitCast(word) },
         .pushframe => .{ .pushframe = @bitCast(word) },
         .popframe => .{ .popframe = @bitCast(word) },
         .jump => .{ .jump = @bitCast(word) },
@@ -3149,10 +3185,12 @@ const Pools = struct {
                 .op = .invokeblock,
                 .pair = @intFromBool(x.pair),
                 .argc = x.argc,
+                .saved = x.saved,
             }),
             .call => |x| @bitCast(Call{
                 .op = .call,
                 .ci = try p.callInfoIndex(x),
+                .saved = x.saved,
             }),
             .ldrlayout => |x| @bitCast(ParamLayout{ .op = .ldrlayout, .dst = try p.reg(x.dst) }),
             .paramgiven => |x| @bitCast(ParamGiven{
@@ -3166,8 +3204,8 @@ const Pools = struct {
                 .layout = try p.reg(x.layout),
                 .first = x.first,
             }),
-            .push2 => |x| @bitCast(Pair{ .op = .push2, .a = try p.reg(x.a), .b = try p.reg(x.b) }),
-            .pop2 => |x| @bitCast(Pair{ .op = .pop2, .a = try p.reg(x.a), .b = try p.reg(x.b) }),
+            .pushregs => |x| @bitCast(RegMask{ .op = .pushregs, .mask = x.mask }),
+            .popregs => |x| @bitCast(RegMask{ .op = .popregs, .mask = x.mask }),
             // `preserved` is empty because nothing is callee-saved: every register is
             // caller-saved and each call site pushes exactly what spans it, so there is
             // nothing left for a prologue to preserve. Rather
@@ -3250,6 +3288,7 @@ const Pools = struct {
                 .op = .href,
                 .recv = try p.reg(x.recv),
                 .key = try p.reg(x.key),
+                .saved = x.saved,
             }),
             .alias => |x| @bitCast(Alias{
                 .op = .alias,
@@ -3261,6 +3300,7 @@ const Pools = struct {
                 .op = .invokebuiltin,
                 .argc = x.argc,
                 .index = x.index,
+                .saved = x.saved,
             }),
             .pusharg => |x| @bitCast(PushArg{ .op = .pusharg, .src = try p.reg(x.src) }),
             .pushcount => |x| @bitCast(PushCount{ .op = .pushcount, .count = x.count }),
@@ -3625,7 +3665,7 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
         .escape_block => |x| .{ .escape_block = .{ .dst = x.dst, .cur = x.cur } },
         .checkblock => |x| .{ .checkblock = .{ .dst = x.dst, .src = x.src } },
         .ldrblockself => |x| .{ .ldrblockself = .{ .dst = x.dst, .src = x.src } },
-        .invokeblock => |x| .{ .invokeblock = .{ .argc = x.argc, .pair = x.pair == 1 } },
+        .invokeblock => |x| .{ .invokeblock = .{ .argc = x.argc, .pair = x.pair == 1, .saved = x.saved } },
         .call => |x| blk: {
             const site = try callInfoValueAt(iseq, x.ci);
             const info = CallInfo.fromValue(site);
@@ -3644,10 +3684,11 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
                 .has_forward = info.flags.has_forward,
                 .has_kwsplat = info.flags.has_kwsplat,
                 .kw_names = kw_names,
+                .saved = x.saved,
             } };
         },
-        .push2 => |x| .{ .push2 = .{ .a = x.a, .b = x.b } },
-        .pop2 => |x| .{ .pop2 = .{ .a = x.a, .b = x.b } },
+        .pushregs => |x| .{ .pushregs = .{ .mask = x.mask } },
+        .popregs => |x| .{ .popregs = .{ .mask = x.mask } },
         .pushframe => |x| .{ .pushframe = .{ .slots = x.slots, .preserved = &.{} } },
         .popframe => |x| .{ .popframe = .{ .slots = x.slots, .preserved = &.{} } },
         .jump => |x| .{ .jump = .{ .target = x.target } },
@@ -3661,7 +3702,7 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
         .aset => |x| .{ .aset = .{ .recv = x.recv, .key = x.key, .value = x.value } },
         .aref => |x| .{ .aref = .{ .dst = x.dst, .recv = x.recv, .key = x.key } },
         .hset => |x| .{ .hset = .{ .recv = x.recv, .key = x.key, .value = x.value } },
-        .href => |x| .{ .href = .{ .recv = x.recv, .key = x.key } },
+        .href => |x| .{ .href = .{ .recv = x.recv, .key = x.key, .saved = x.saved } },
         .alias => |x| .{ .alias = .{ .cref = x.cref, .new_name = x.new_name, .old_name = x.old_name } },
         .strivar => |x| .{ .strivar = .{
             .recv = x.recv,
@@ -3673,7 +3714,7 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
             .recv = x.recv,
             .name = try symbolAt(rt, iseq, x.sym),
         } },
-        .invokebuiltin => |x| .{ .invokebuiltin = .{ .index = x.index, .argc = x.argc } },
+        .invokebuiltin => |x| .{ .invokebuiltin = .{ .index = x.index, .argc = x.argc, .saved = x.saved } },
         .strlocal => |x| .{ .strlocal = .{ .ep = x.ep, .offset = x.offset, .src = x.src } },
         .ldrexc => |x| .{ .ldrexc = .{ .dst = x.dst } },
         .strexc => |x| .{ .strexc = .{ .src = x.src } },
@@ -3905,12 +3946,12 @@ test "every opcode round-trips its own fields" {
             .want = .{ .strconst = .{ .op = .strconst, .owner = 2, .src = 9, .sym = 1 } },
         },
         .{
-            .insn = .{ .push2 = .{ .a = 0, .b = 1 } },
-            .want = .{ .push2 = .{ .op = .push2, .a = 0, .b = 1 } },
+            .insn = .{ .pushregs = .{ .mask = 0b1011 } },
+            .want = .{ .pushregs = .{ .op = .pushregs, .mask = 0b1011 } },
         },
         .{
-            .insn = .{ .pop2 = .{ .a = 1, .b = 0 } },
-            .want = .{ .pop2 = .{ .op = .pop2, .a = 1, .b = 0 } },
+            .insn = .{ .popregs = .{ .mask = 0b1011 } },
+            .want = .{ .popregs = .{ .op = .popregs, .mask = 0b1011 } },
         },
         .{
             .insn = .{ .pushframe = .{ .slots = 9, .preserved = &.{} } },
@@ -4153,9 +4194,13 @@ test "every instruction survives a trip through the ISeq" {
             .has_forward = true,
             .has_kwsplat = true,
             .kw_names = &.{ "alpha", "beta" },
+            .saved = 0x8001,
         } },
-        .{ .push2 = .{ .a = 1, .b = 2 } },
-        .{ .pop2 = .{ .a = 1, .b = 2 } },
+        .{ .invokeblock = .{ .argc = 3, .pair = true, .saved = 0x8001 } },
+        .{ .invokebuiltin = .{ .index = 4, .argc = 2, .saved = 0x8001 } },
+        .{ .href = .{ .recv = 1, .key = 2, .saved = 0x8001 } },
+        .{ .pushregs = .{ .mask = 0x8001 } },
+        .{ .popregs = .{ .mask = 0x8001 } },
         .{ .pushframe = .{ .slots = 9, .preserved = &.{} } },
         .{ .popframe = .{ .slots = 9, .preserved = &.{} } },
         .{ .jump = .{ .target = 3 } },
@@ -4593,7 +4638,7 @@ test "eval dispatches a call and gets the result back in ret" {
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
-    // Each of these is a push run, an argument parallel copy, a call, and the rescue of
+    // Each of these is a `pushregs`, an argument parallel copy, a call, and the rescue of
     // the result out of `ret` — the sequence `emitCall` builds.
     try testing.expectEqual(Value.fromInt(3), try vm.evalString(mem, "1 + 2"));
     try testing.expectEqual(Value.fromInt(6), try vm.evalString(mem, "2 * 3"));
@@ -4608,6 +4653,70 @@ test "eval dispatches a call and gets the result back in ret" {
         \\ a = 1 + 2
         \\ a * 3
     ));
+}
+
+test "a call restores the registers its pushregs saved, whichever way it returns" {
+    // Survivors across an ISeq callee, a native, a yield, a non-local `return`, a
+    // rescued raise, attribute methods, `Proc#call`, and a wide call whose restore
+    // waits for `dropargs`.
+    try expectStringEval(testing.allocator,
+        \\ def id(x)
+        \\   x
+        \\ end
+        \\
+        \\ def twice
+        \\   yield(1) + yield(2)
+        \\ end
+        \\
+        \\ def find
+        \\   [1, 2, 3].each { |x| return x * 10 if x == 2 }
+        \\   0
+        \\ end
+        \\
+        \\ def boom
+        \\   raise "x"
+        \\ end
+        \\
+        \\ def wide(a, b, c, d, e, f, g, h, i)
+        \\   i
+        \\ end
+        \\
+        \\ def bg(a)
+        \\   b = a + 1
+        \\   c = block_given?
+        \\   [a, b, c]
+        \\ end
+        \\
+        \\ def mk(&blk)
+        \\   blk
+        \\ end
+        \\
+        \\ class Pt
+        \\   attr_accessor :x
+        \\ end
+        \\
+        \\ def run(a, b, c)
+        \\   r1 = id(11)
+        \\   r2 = [1, 2].size
+        \\   r3 = twice { |v| v + 100 }
+        \\   r4 = find
+        \\   r5 = begin
+        \\     boom
+        \\   rescue
+        \\     13
+        \\   end
+        \\   r6 = wide(1, 2, 3, 4, 5, 6, 7, 8, 17)
+        \\   r7 = bg(19)
+        \\   pt = Pt.new
+        \\   r8 = (pt.x = 23)
+        \\   r9 = pt.x
+        \\   pr = mk { |v| v + 1 }
+        \\   r10 = pr.call(29)
+        \\   [a, b, c, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10].inspect
+        \\ end
+        \\
+        \\ run(3, 5, 7)
+    , "[3, 5, 7, 11, 2, 203, 20, 13, 17, [19, 20, false], 23, 23, 30]");
 }
 
 test "eval defines a Ruby method and calls it" {
@@ -4833,14 +4942,11 @@ test "an explicit return is the value of the call, wherever it sits" {
     ));
 }
 
-test "eval restores a push run in the order it was pushed" {
-    // The mirror between `push2 a, b` and `pop2 b, a`, which is the one thing about the
-    // stack that no other test here can see. Getting it wrong swaps two registers, so it
-    // takes a fixture with three properties at once:
+test "eval restores saved registers in the order they were pushed" {
+    // A restore that walks the mask in the wrong order swaps two registers, so it takes
+    // a fixture with three properties at once:
     //
-    //   * a call site with **two distinct survivors**, so the run is a real `push2 r0, r1`
-    //     and not the duplicated tail `push2 r0, r0` that every simpler fixture produces
-    //     — a pair of identical operands is order-independent by construction;
+    //   * a call site with **two distinct survivors**;
     //   * the survivors holding **different values**, so a swap is observable at all;
     //   * a **non-commutative** operator consuming them afterwards, because `t + u` gives
     //     the same answer as `u + t` and would hide the swap even so.
@@ -4868,10 +4974,6 @@ test "eval runs a loop to termination" {
     // restore the counter over it. Get that order wrong and the comparison result is the
     // counter: the loop reads 10 as its condition forever. The text-comparison tests could
     // only have said the dump changed.
-    //
-    // What this fixture does *not* reach is the `pop2` operand order — every push run in
-    // it is the single-survivor `push2 r0, r0`, whose operands are identical. That is why
-    // the test above exists.
     try testing.expectEqual(Value.fromInt(0), try evalSource(testing.allocator,
         \\ i = 10
         \\ while i > 0

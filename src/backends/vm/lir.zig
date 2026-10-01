@@ -143,17 +143,19 @@ pub const LirInsn = union(enum) {
     escape_block: struct { dst: Reg, cur: Reg },
     checkblock: BlockOp,
     ldrblockself: BlockOp,
-    invokeblock: struct { argc: u8, pair: bool },
+    invokeblock: struct { argc: u8, pair: bool, saved: u16 = 0 },
 
     /// Receiver in `arg(0)`, arguments in `arg(1)`..`arg(argc-1)`, result in
     /// `ret` — all moved into place by `mov`s the lowering emits, so nothing
     /// here names a register. `argc` counts the receiver. When `has_block`, the
     /// block value was staged in `blk_transfer` by the same copies; the callee's
     /// frame push moves it into the frame's block slot.
-    call: struct { name: []const u8, argc: u8, has_block: bool = false, self_call: bool = true, super: bool = false, has_splat: bool = false, has_forward: bool = false, has_kwsplat: bool = false, kw_names: []const []const u8 = &.{} },
+    call: struct { name: []const u8, argc: u8, has_block: bool = false, self_call: bool = true, super: bool = false, has_splat: bool = false, has_forward: bool = false, has_kwsplat: bool = false, kw_names: []const []const u8 = &.{}, saved: u16 = 0 },
 
-    push2: struct { a: Reg, b: Reg },
-    pop2: struct { a: Reg, b: Reg },
+    /// Push the registers in `mask`, lowest first. A call's `saved` pops them when it
+    /// returns, moving `ret` to `ret_scratch` first; otherwise a `popregs` does.
+    pushregs: RegMask,
+    popregs: RegMask,
 
     pushframe: Frame,
     popframe: Frame,
@@ -183,11 +185,11 @@ pub const LirInsn = union(enum) {
     aref: struct { dst: Reg, recv: Reg, key: Reg },
     hset: Store,
     /// `Hash#[]`, answering in `ret`: the key's `hash`/`eql?` may run Ruby.
-    href: struct { recv: Reg, key: Reg },
+    href: struct { recv: Reg, key: Reg, saved: u16 = 0 },
     alias: struct { cref: Reg, new_name: Reg, old_name: Reg },
     strivar: struct { recv: Reg, name: []const u8, src: Reg },
     ldrivar: struct { dst: Reg, recv: Reg, name: []const u8 },
-    invokebuiltin: struct { index: u16, argc: u8 },
+    invokebuiltin: struct { index: u16, argc: u8, saved: u16 = 0 },
     strglobal: struct { name: []const u8, src: Reg },
     ldrglobal: struct { dst: Reg, name: []const u8 },
     pusharg: struct { src: Reg },
@@ -202,13 +204,22 @@ pub const LirInsn = union(enum) {
     gather_rest: struct { dst: Reg, first: u16, layout: Reg },
 
     pub const Store = struct { recv: Reg, key: Reg, value: Reg };
+    pub const RegMask = struct { mask: u16 };
+
+    /// What a `pushregs` before this op saved, for the op to restore as it returns.
+    pub fn savedMask(self: LirInsn) u16 {
+        return switch (self) {
+            inline .call, .invokeblock, .invokebuiltin, .href => |x| x.saved,
+            else => 0,
+        };
+    }
 
     // Get the regs a particular insn is working with.  If the instruction is just
     // moving regs around (mov, spill/reload/push/pop) then it returns null
     pub fn regOps(insn: LirInsn) ?RegOps {
         var op: RegOps = .{};
         switch (insn) {
-            .mov, .ldrslot, .strslot, .ldrarg, .push2, .pop2 => return null,
+            .mov, .ldrslot, .strslot, .ldrarg, .pushregs, .popregs => return null,
 
             // No operands and no result: control flow, frame setup, and the stack
             // bookkeeping around an argument run.
@@ -877,8 +888,8 @@ const LirAssembler = struct {
 
                 const saved = self.save_sets.get(insn.resolve().id);
                 try self.emitPushRun(mem, saved);
-                try self.append(mem, insn, .{ .href = .{ .recv = recv, .key = key } });
-                try self.emitResultTail(mem, insn, saved);
+                try self.append(mem, insn, .{ .href = .{ .recv = recv, .key = key, .saved = @intCast(saved) } });
+                try self.emitSavedResultTail(mem, insn, saved);
             },
             .loadi => |x| try self.append(mem, insn, .{ .ldrimm = .{
                 .dst = site.write(insn),
@@ -1236,9 +1247,10 @@ const LirAssembler = struct {
         try out.appendOp(mem, op, .{ .invokebuiltin = .{
             .index = ib.index,
             .argc = @intCast(argc),
+            .saved = @intCast(saved),
         } });
 
-        try out.emitResultTail(mem, insn, saved);
+        try out.emitSavedResultTail(mem, insn, saved);
     }
 
     /// `def foo(a, *rest)`: gather the incoming arguments at `[first, argc)` into the
@@ -1407,9 +1419,13 @@ const LirAssembler = struct {
         try out.emitParallel(mem, parallel.items);
 
         op.setWrite(ret, insn);
-        try out.appendOp(mem, op, .{ .invokeblock = .{ .argc = @intCast(argc), .pair = ib.pair } });
+        try out.appendOp(mem, op, .{ .invokeblock = .{
+            .argc = @intCast(argc),
+            .pair = ib.pair,
+            .saved = @intCast(saved),
+        } });
 
-        try out.emitResultTail(mem, insn, saved);
+        try out.emitSavedResultTail(mem, insn, saved);
     }
 
     fn emitCall(
@@ -1472,6 +1488,10 @@ const LirAssembler = struct {
         }
         try out.emitParallel(mem, parallel.items);
 
+        // The VM pops on return, which is only right when nothing sits above the
+        // saved registers; overflow arguments and a splat's spill do.
+        const fused = overflow == 0 and !call.flags.has_splat;
+
         op.setWrite(ret, insn);
         try out.appendOp(mem, op, .{ .call = .{
             .name = call.name,
@@ -1483,6 +1503,7 @@ const LirAssembler = struct {
             .has_forward = call.flags.has_forward,
             .has_kwsplat = call.flags.has_kwsplat,
             .kw_names = call.flags.kw_names,
+            .saved = if (fused) @intCast(saved) else 0,
         } });
 
         // Caller-cleanup: drop the overflow arguments (and their count slot) now
@@ -1499,7 +1520,11 @@ const LirAssembler = struct {
             try out.append(mem, null, .{ .dropargs = .{ .count = 0, .dynamic = true } });
         }
 
-        try out.emitResultTail(mem, insn, saved);
+        if (fused) {
+            try out.emitSavedResultTail(mem, insn, saved);
+        } else {
+            try out.emitResultTail(mem, insn, saved);
+        }
     }
 
     fn passArg(
@@ -1551,33 +1576,31 @@ const LirAssembler = struct {
         }
     }
 
-    fn emitPushRun(out: *LirAssembler, mem: std.mem.Allocator, mask: regalloc.RegSet) !void {
-        var buf: [total_regs]Reg = undefined;
-        const regs = expandMask(mask, &buf);
-        var i: usize = 0;
-        while (i < regs.len) : (i += 2) {
-            const a = regs[i];
-            // The duplicate, for an odd tail.
-            const b = if (i + 1 < regs.len) regs[i + 1] else a;
-            try out.appendSpill(mem, .{ .push2 = .{ .a = a, .b = b } });
+    /// The result tail of an op that pops its own `pushregs` on return: with
+    /// anything saved, the VM has already moved the result to `ret_scratch`.
+    fn emitSavedResultTail(
+        out: *LirAssembler,
+        mem: std.mem.Allocator,
+        insn: *Insn,
+        saved: regalloc.RegSet,
+    ) !void {
+        if (saved == 0) return out.emitResultTail(mem, insn, 0);
+        if (!resultLive(out.layout.intervals, insn.resolve().id)) return;
+        switch (out.layout.homeOf(insn)) {
+            .reg => |dst| try out.appendMov(mem, .{ .mov = .{ .dst = dst, .src = ret_scratch } }),
+            .slot => |slot| try out.appendSpill(mem, .{ .strslot = .{ .slot = slot, .src = ret_scratch } }),
+            .incoming => unreachable,
         }
+    }
+
+    fn emitPushRun(out: *LirAssembler, mem: std.mem.Allocator, mask: regalloc.RegSet) !void {
+        if (mask == 0) return;
+        try out.appendSpill(mem, .{ .pushregs = .{ .mask = @intCast(mask) } });
     }
 
     fn emitPopRun(out: *LirAssembler, mem: std.mem.Allocator, mask: regalloc.RegSet) !void {
         if (mask == 0) return;
-        var buf: [total_regs]Reg = undefined;
-        const regs = expandMask(mask, &buf);
-        // Start at the last pair. `(len - 1) / 2 * 2` is the index of its first element,
-        // which for an odd length is the tail that got duplicated.
-        var i: usize = (regs.len - 1) / 2 * 2;
-        while (true) {
-            const a = regs[i];
-            const b = if (i + 1 < regs.len) regs[i + 1] else a;
-            // Reversed: `b` was pushed last, so it comes off first.
-            try out.appendReload(mem, .{ .pop2 = .{ .a = b, .b = a } });
-            if (i == 0) break;
-            i -= 2;
-        }
+        try out.appendReload(mem, .{ .popregs = .{ .mask = @intCast(mask) } });
     }
 };
 
@@ -1855,10 +1878,9 @@ fn appendMove(arena: std.mem.Allocator, list: *std.ArrayList(Move), src: Home, d
     if (!move.isIdentity()) try list.append(arena, move);
 }
 
-/// A save mask spelled out as ascending register numbers into `buf` — which `@ctz`
-/// gives for free, so the pop run's reversal and the checker's list comparison stay
-/// meaningful. `buf` must hold `@popCount(mask)` entries; `total_regs` always does,
-/// so callers expand into a stack array and never allocate.
+/// A save mask spelled out as ascending register numbers into `buf`, the order
+/// `pushregs` pushes them. `buf` must hold `@popCount(mask)` entries; `total_regs`
+/// always does, so callers expand into a stack array and never allocate.
 fn expandMask(mask: regalloc.RegSet, buf: []Reg) []Reg {
     var m = mask;
     var i: usize = 0;
@@ -1896,7 +1918,7 @@ fn flonum(val: f64) !Value {
 /// - Frame instructions disagreeing on `slots`. This is what the redundant
 ///   count on the teardown is for: an imbalance is a corrupted stack pointer on
 ///   a real machine, not an error.
-/// - A `pop2` that does not undo its `push2`. Same failure as the frame, one level
+/// - A pop that does not undo its `pushregs`. Same failure as the frame, one level
 ///   down: pop the wrong register and a live value is silently replaced by another.
 /// - An `ldrslot` or `strslot` outside the slots the frame reserved. `base + slot` is not
 ///   bounds-checked by the VM, so an off-by-one in the env bias reads or writes
@@ -1904,14 +1926,8 @@ fn flonum(val: f64) !Value {
 fn verify(insns: []const LirInsn) !void {
     var slots: ?Slot = null;
 
-    // A shadow stack, so this checks LIFO discipline and not merely that two sets
-    // match. Fixed rather than allocated, which is what keeps this function
-    // allocator-free: a call site pushes at most `num_regs` registers (only
-    // allocatable ones can be survivors) and the runs do not nest, so `total_regs`
-    // is already slack. Overflow is an error rather than a wrapped write, because
-    // the whole point of the buffer is to notice.
-    var stack: [total_regs]Reg = undefined;
-    var depth: usize = 0;
+    // The runs do not nest, so one pending mask is the whole shadow stack.
+    var pushed: ?u16 = null;
 
     var arg_depth: usize = 0;
 
@@ -1939,25 +1955,12 @@ fn verify(insns: []const LirInsn) !void {
             .strslot => |x| {
                 if (x.slot >= (slots orelse return error.SlotBeforeFrame)) return error.SlotOutOfFrame;
             },
-            .push2 => |x| {
+            .pushregs => |x| {
                 if (arg_depth != 0) return error.ArgsSpanSurvivorRun;
-                if (depth + 2 > stack.len) return error.PushStackOverflow;
-                // `a` first, so `b` ends up on top. Storing them in that order is
-                // what makes the check below sensitive to the operand reversal and
-                // not just to the set.
-                stack[depth] = x.a;
-                stack[depth + 1] = x.b;
-                depth += 2;
+                if (pushed != null) return error.NestedSurvivorRun;
+                pushed = x.mask;
             },
-            .pop2 => |x| {
-                if (arg_depth != 0) return error.ArgsSpanSurvivorRun;
-                if (depth < 2) return error.PopWithoutPush;
-                // Reversed: `a` comes off the top, `b` from underneath it.
-                if (stack[depth - 1] != x.a or stack[depth - 2] != x.b) {
-                    return error.PopDisagreesWithPush;
-                }
-                depth -= 2;
-            },
+            .popregs => |x| try popSurvivors(&pushed, x.mask, arg_depth),
             .pusharg => arg_depth += 1,
             .pushcount => arg_depth += 1,
             // A dynamic (splat) drop closes a run the VM pushed, not this LIR, so
@@ -1967,18 +1970,20 @@ fn verify(insns: []const LirInsn) !void {
                 if (arg_depth < x.count + 1) return error.DropWithoutPush;
                 arg_depth -= x.count + 1;
             },
-            else => {},
+            else => if (insn.savedMask() != 0) try popSurvivors(&pushed, insn.savedMask(), arg_depth),
         }
     }
     // A call site emits both runs or neither, and they never span a branch, so
     // anything left on the stack means lowering dropped a pop.
-    //
-    // This is where a dropped run gets caught when the mismatch check cannot see it:
-    // two consecutive call sites saving *identical* register sets, with one site's
-    // pops missing, pop the other site's registers without disagreeing. Same
-    // detection, coarser location.
-    if (depth != 0) return error.PushWithoutPop;
+    if (pushed != null) return error.PushWithoutPop;
     if (arg_depth != 0) return error.PushWithoutPop;
+}
+
+fn popSurvivors(pushed: *?u16, mask: u16, arg_depth: usize) !void {
+    if (arg_depth != 0) return error.ArgsSpanSurvivorRun;
+    const want = pushed.* orelse return error.PopWithoutPush;
+    if (want != mask) return error.PopDisagreesWithPush;
+    pushed.* = null;
 }
 
 // The basic-block structure of a flat LIR sequence.
@@ -2323,21 +2328,16 @@ const Checker = struct {
             },
             .spill => switch (insn) {
                 .strslot => |x| slots[x.slot] = regs[x.src],
-                // `a` first, so `b` ends up on top — `pop2` mirrors it.
-                .push2 => |x| {
-                    try stack.append(mem, regs[x.a]);
-                    try stack.append(mem, regs[x.b]);
+                .pushregs => |x| {
+                    var buf: [total_regs]Reg = undefined;
+                    for (expandMask(x.mask, &buf)) |r| try stack.append(mem, regs[r]);
                 },
                 else => unreachable,
             },
             .reload => switch (insn) {
                 .ldrslot => |x| regs[x.dst] = slots[x.slot],
                 .ldrarg => |x| regs[x.dst] = self.incoming[x.back - 1],
-                .pop2 => |x| {
-                    if (stack.items.len < 2) return error.PopWithoutPush;
-                    regs[x.a] = stack.pop().?;
-                    regs[x.b] = stack.pop().?;
-                },
+                .popregs => |x| try popRegs(stack, regs, x.mask),
                 else => unreachable,
             },
             .op => |op| {
@@ -2347,7 +2347,7 @@ const Checker = struct {
 
                 switch (insn) {
                     .pusharg => |x| try stack.append(mem, regs[x.src]),
-                    // No SSA value behind it — never matched by a `pop2`, only dropped.
+                    // No SSA value behind it — never matched by a pop, only dropped.
                     .pushcount => try stack.append(mem, .unknown),
                     .dropargs => |x| if (!x.dynamic) {
                         // Static: `count` args plus the count slot on top of them.
@@ -2361,8 +2361,21 @@ const Checker = struct {
                 }
 
                 if (op.write) |w| regs[w.reg] = self.sym(w.orig);
+                if (insn.savedMask() != 0) {
+                    regs[ret_scratch] = regs[ret];
+                    try popRegs(stack, regs, insn.savedMask());
+                }
             },
         }
+    }
+
+    fn popRegs(stack: *std.ArrayList(Sym), regs: []Sym, mask: u16) !void {
+        var buf: [total_regs]Reg = undefined;
+        const saved = expandMask(mask, &buf);
+        if (stack.items.len < saved.len) return error.PopWithoutPush;
+        const from = stack.items.len - saved.len;
+        for (saved, stack.items[from..]) |r, v| regs[r] = v;
+        stack.items.len = from;
     }
 
     /// Merge `state` into `b`'s entry state, and queue it if anything moved.
@@ -2890,18 +2903,9 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             if (x.super) try w.print(", super", .{});
         },
         .invokebuiltin => |x| try w.print("#{d}, argc={d}", .{ x.index, x.argc }),
-        // Two arms rather than one: unlike `pushframe`/`popframe`, which
-        // share the named `Frame`, these are distinct anonymous struct types and a
-        // shared capture group will not compile.
-        .push2 => |x| {
-            try writeReg(x.a, w);
-            try w.print(", ", .{});
-            try writeReg(x.b, w);
-        },
-        .pop2 => |x| {
-            try writeReg(x.a, w);
-            try w.print(", ", .{});
-            try writeReg(x.b, w);
+        .pushregs, .popregs => |x| {
+            var buf: [total_regs]Reg = undefined;
+            try writeRegList(expandMask(x.mask, &buf), w);
         },
         .pushframe, .popframe => |f| {
             try w.print("slots={d}", .{f.slots});
@@ -3017,6 +3021,11 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try w.print(", first={d}, layout=", .{x.first});
             try writeReg(x.layout, w);
         },
+    }
+    if (insn.savedMask() != 0) {
+        var buf: [total_regs]Reg = undefined;
+        try w.print(", pops=", .{});
+        try writeRegList(expandMask(insn.savedMask(), &buf), w);
     }
 }
 
@@ -3243,12 +3252,12 @@ test "compile sequentializes a phi swap through parcopy_spare" {
     // that yet.
     try std.testing.expectEqual(4, spare_uses);
 
-    // The rest: two for the `a > 0` argument parcopy, two for getting its result
-    // out of `ret` around the restore. `puts b` contributes none — its receiver
-    // and argument already sit in the argument registers, so both copies are
-    // identities. Counted to catch drift, since the number is only meaningful
-    // alongside that accounting.
-    try std.testing.expectEqual(10, movs);
+    // The rest: two for the `a > 0` argument parcopy, and one for getting its result
+    // out of `ret_scratch`, where the call left it before restoring. `puts b`
+    // contributes none — its receiver and argument already sit in the argument
+    // registers, so both copies are identities. Counted to catch drift, since the
+    // number is only meaningful alongside that accounting.
+    try std.testing.expectEqual(9, movs);
 }
 
 test "compile splits a critical edge into a stub" {
@@ -3298,41 +3307,27 @@ test "compile splits a critical edge into a stub" {
     try std.testing.expectEqual(insns.len, i + 1);
 }
 
-test "verify rejects a pop2 that disagrees with its push2" {
+test "verify rejects a pop that disagrees with its pushregs" {
     const insns = [_]LirInsn{
-        .{ .push2 = .{ .a = 0, .b = 1 } },
-        .{ .call = .{ .name = "puts", .argc = 2 } },
-        .{ .pop2 = .{ .a = 1, .b = 2 } },
+        .{ .pushregs = .{ .mask = 0b011 } },
+        .{ .call = .{ .name = "puts", .argc = 2, .saved = 0b110 } },
         .{ .leave = .{ .src = 0 } },
     };
     try std.testing.expectError(error.PopDisagreesWithPush, verify(&insns));
 }
 
-test "verify rejects a pop2 that has the right registers in the wrong order" {
-    // The same two registers, unswapped — which is exactly the mistake the operand
-    // reversal invites, and the one a set comparison could not see.
+test "verify rejects a pushregs nothing pops" {
     const insns = [_]LirInsn{
-        .{ .push2 = .{ .a = 0, .b = 1 } },
-        .{ .call = .{ .name = "puts", .argc = 2 } },
-        .{ .pop2 = .{ .a = 0, .b = 1 } },
-        .{ .leave = .{ .src = 0 } },
-    };
-    try std.testing.expectError(error.PopDisagreesWithPush, verify(&insns));
-}
-
-test "verify rejects a push2 nothing pops" {
-    const insns = [_]LirInsn{
-        .{ .push2 = .{ .a = 0, .b = 1 } },
+        .{ .pushregs = .{ .mask = 0b011 } },
         .{ .call = .{ .name = "puts", .argc = 2 } },
         .{ .leave = .{ .src = 0 } },
     };
     try std.testing.expectError(error.PushWithoutPop, verify(&insns));
 }
 
-test "verify rejects a pop2 with nothing pushed" {
+test "verify rejects a call popping with nothing pushed" {
     const insns = [_]LirInsn{
-        .{ .call = .{ .name = "puts", .argc = 2 } },
-        .{ .pop2 = .{ .a = 1, .b = 0 } },
+        .{ .call = .{ .name = "puts", .argc = 2, .saved = 0b011 } },
         .{ .leave = .{ .src = 0 } },
     };
     try std.testing.expectError(error.PopWithoutPush, verify(&insns));
@@ -3359,11 +3354,23 @@ test "verify rejects dropping more overflow args than were pushed" {
 
 test "verify rejects popping survivors while overflow args are still up" {
     const insns = [_]LirInsn{
-        .{ .push2 = .{ .a = 0, .b = 1 } },
+        .{ .pushregs = .{ .mask = 0b011 } },
         .{ .pusharg = .{ .src = 2 } },
         .{ .call = .{ .name = "wide", .argc = 9 } },
         // Missing `dropargs` before the survivor pop.
-        .{ .pop2 = .{ .a = 1, .b = 0 } },
+        .{ .popregs = .{ .mask = 0b011 } },
+        .{ .leave = .{ .src = 0 } },
+    };
+    try std.testing.expectError(error.ArgsSpanSurvivorRun, verify(&insns));
+}
+
+test "verify rejects a call popping its survivors from under its overflow args" {
+    const insns = [_]LirInsn{
+        .{ .pushregs = .{ .mask = 0b011 } },
+        .{ .pusharg = .{ .src = 2 } },
+        .{ .pushcount = .{ .count = 1 } },
+        .{ .call = .{ .name = "wide", .argc = 9, .saved = 0b011 } },
+        .{ .dropargs = .{ .count = 1 } },
         .{ .leave = .{ .src = 0 } },
     };
     try std.testing.expectError(error.ArgsSpanSurvivorRun, verify(&insns));
@@ -3388,23 +3395,9 @@ fn dstOfConst(insns: []const LirInsn, val: Value) !Reg {
     return error.ConstNotFound;
 }
 
-/// The registers a push run saves, in push order, with a duplicated odd tail
-/// collapsed back to one — the survivor set, which is now spread across a run of
-/// `push2`s rather than carried on a single instruction.
-///
-/// Collapsing is unambiguous because survivors are distinct: `a == b` can only be
-/// the pad. A test that wants to see the pad itself should read the instructions.
-fn pushRunRegs(mem: std.mem.Allocator, insns: []const LirInsn, start: usize) ![]Reg {
-    var regs: std.ArrayList(Reg) = .empty;
-    errdefer regs.deinit(mem);
-
-    var i = start;
-    while (i < insns.len and insns[i] == .push2) : (i += 1) {
-        const x = insns[i].push2;
-        try regs.append(mem, x.a);
-        if (x.b != x.a) try regs.append(mem, x.b);
-    }
-    return regs.toOwnedSlice(mem);
+/// The registers the `pushregs` at `at` saves, lowest first.
+fn pushedRegs(insns: []const LirInsn, at: usize, buf: []Reg) []Reg {
+    return expandMask(insns[at].pushregs.mask, buf);
 }
 
 test "compile saves exactly the registers a call site would destroy" {
@@ -3424,8 +3417,8 @@ test "compile saves exactly the registers a call site would destroy" {
     defer compiled.deinit(allocator);
     const insns = compiled.insns;
 
-    const save = try pushRunRegs(allocator, insns, try indexOf(insns, .push2));
-    defer allocator.free(save);
+    var buf: [total_regs]Reg = undefined;
+    const save = pushedRegs(insns, try indexOf(insns, .pushregs), &buf);
 
     // Nailed to the exact set rather than to `contains`, because the failures
     // worth catching here are both over-approximations. Register 0 is `self`,
@@ -3439,112 +3432,48 @@ test "compile saves exactly the registers a call site would destroy" {
     try std.testing.expectEqual(save[1], try dstOfConst(insns, try fixnum(1)));
     try std.testing.expect(std.mem.indexOfScalar(Reg, save, try dstOfConst(insns, try fixnum(2))) == null);
 
-    // The second call saves nothing: `x` and `self` are both dead after it, so
-    // there is exactly one push *run* in the whole function. Runs rather than
-    // instructions, because the count that means "one call site saved something"
-    // is the number of runs — how many `push2`s a run takes is a function of the
-    // survivor count.
+    // The second call saves nothing: `x` and `self` are both dead after it.
     var runs: usize = 0;
-    for (insns, 0..) |insn, i| {
-        if (insn == .push2 and (i == 0 or insns[i - 1] != .push2)) runs += 1;
+    for (insns) |insn| {
+        if (insn == .pushregs) runs += 1;
     }
     try std.testing.expectEqual(1, runs);
 }
 
-/// Every operand of a run of `push2`s in the order they reach the stack, or of a
-/// run of `pop2`s in the order they leave it. Including the duplicated tail of an
-/// odd run, because reproducing that duplication is part of what the restore has
-/// to get right.
-fn runOrder(mem: std.mem.Allocator, insns: []const LirInsn, start: usize) ![]Reg {
-    var regs: std.ArrayList(Reg) = .empty;
-    errdefer regs.deinit(mem);
-
-    const want = @as(std.meta.Tag(LirInsn), insns[start]);
-    var i = start;
-    while (i < insns.len and @as(std.meta.Tag(LirInsn), insns[i]) == want) : (i += 1) {
-        switch (insns[i]) {
-            .push2 => |x| {
-                try regs.append(mem, x.a);
-                try regs.append(mem, x.b);
-            },
-            .pop2 => |x| {
-                try regs.append(mem, x.a);
-                try regs.append(mem, x.b);
-            },
-            else => unreachable,
-        }
-    }
-    return regs.toOwnedSlice(mem);
-}
-
-test "compile mirrors every push run with reversed pairs and reversed operands" {
+test "compile pops a call's survivors in the call unless overflow args sit above them" {
     const allocator = std.testing.allocator;
 
-    // Over real compiles rather than hand-written register lists: the runs come out
-    // of the save-set sweep, so this covers the lengths the allocator actually produces
-    // and not the ones I would have thought to write down. Two fixtures for the
-    // two parities — at `puts 3` in the second, `self`, `x` and `y` all span the
-    // call, and an odd run is where the off-by-one lives.
-    const sources = [_][]const u8{
+    const cfg = try function_mod.compileScope(allocator, "test",
         \\ x = 1
         \\ puts 2
+        \\ wide(1, 2, 3, 4, 5, 6, 7, 8, 9)
         \\ puts x
-        ,
-        \\ x = 1
-        \\ y = 2
-        \\ puts 3
-        \\ puts x + y
-    };
+    );
+    defer cfg.deinit();
 
-    var seen_even = false;
-    var seen_odd = false;
+    const compiled = try compile(allocator, cfg);
+    defer compiled.deinit(allocator);
+    const insns = compiled.insns;
 
-    for (sources) |src| {
-        const cfg = try function_mod.compileScope(allocator, "test", src);
-        defer cfg.deinit();
-
-        const compiled = try compile(allocator, cfg);
-        defer compiled.deinit(allocator);
-        const insns = compiled.insns;
-
-        for (insns, 0..) |insn, i| {
-            if (insn != .push2) continue;
-            if (i > 0 and insns[i - 1] == .push2) continue; // mid-run
-
-            const pushed = try runOrder(allocator, insns, i);
-            defer allocator.free(pushed);
-
-            const popped = try runOrder(allocator, insns, try indexOf(insns[i..], .pop2) + i);
-            defer allocator.free(popped);
-
-            // The one property, stated on the instruction text rather than
-            // simulated: what comes off is what went on, backwards. Both reversals
-            // — the chunk order and each chunk's operands — have to be right for
-            // this to hold, and getting one without the other is the likely
-            // mistake.
-            std.mem.reverse(Reg, popped);
-            try std.testing.expectEqualSlices(Reg, pushed, popped);
-
-            // The survivor count, which is `pushed` minus any duplicated tail.
-            const saved = try pushRunRegs(allocator, insns, i);
-            defer allocator.free(saved);
-
-            if (saved.len % 2 == 0) {
-                seen_even = true;
-                try std.testing.expectEqual(saved.len, pushed.len);
-            } else {
-                seen_odd = true;
-                // A lone register is still a pair: there is no single push in the
-                // instruction set, which is what keeps the stack depth even.
-                try std.testing.expectEqual(saved.len + 1, pushed.len);
-                try std.testing.expectEqual(pushed[pushed.len - 1], pushed[pushed.len - 2]);
-            }
+    var fused: usize = 0;
+    var explicit: usize = 0;
+    for (insns, 0..) |insn, i| {
+        if (insn != .pushregs) continue;
+        const call = i + try indexOf(insns[i..], .call);
+        const x = insns[call].call;
+        if (x.argc > max_args) {
+            // The pop waits for `dropargs`, then restores the same set.
+            try std.testing.expectEqual(0, x.saved);
+            const drop = call + try indexOf(insns[call..], .dropargs);
+            try std.testing.expectEqual(insn.pushregs.mask, insns[drop + 1].popregs.mask);
+            explicit += 1;
+        } else {
+            try std.testing.expectEqual(insn.pushregs.mask, x.saved);
+            fused += 1;
         }
     }
-
-    // Or one of the two branches above never ran and its half of this is vacuous.
-    try std.testing.expect(seen_even);
-    try std.testing.expect(seen_odd);
+    try std.testing.expectEqual(1, fused);
+    try std.testing.expectEqual(1, explicit);
 }
 
 test "compile leaves a parameter in the register it arrived in" {
@@ -3703,26 +3632,16 @@ test "compile gets a call result out of ret before restoring over it" {
     defer compiled.deinit(allocator);
     const insns = compiled.insns;
 
-    // The first `pop2` of the run — the whole run has to come after the result
-    // move, so its first instruction is the boundary to anchor on.
-    const r = try indexOf(insns, .pop2);
-    try std.testing.expect(insns[r - 1] == .mov);
-    try std.testing.expectEqual(ret, insns[r - 1].mov.src);
-    try std.testing.expectEqual(ret_scratch, insns[r - 1].mov.dst);
-
-    // Past the end of the run, whatever its length, is where the result lands.
-    var end = r;
-    while (insns[end] == .pop2) end += 1;
-    try std.testing.expect(insns[end] == .mov);
-    try std.testing.expectEqual(ret_scratch, insns[end].mov.src);
+    // The call pops its own survivors, so the VM has already moved the result to
+    // `ret_scratch`; the move home reads it from there.
+    const c = try indexOf(insns, .call);
+    try std.testing.expect(insns[c].call.saved != 0);
+    try std.testing.expect(insns[c + 1] == .mov);
+    try std.testing.expectEqual(ret_scratch, insns[c + 1].mov.src);
 
     // And a register being restored really does collide with `ret`, so the
-    // hazard is live in this fixture rather than hypothetical. Scanned across the
-    // whole run: `ret` is the *first* survivor, so it comes off in the run's last
-    // pop, not its first.
-    const restored = try pushRunRegs(allocator, insns, try indexOf(insns, .push2));
-    defer allocator.free(restored);
-    try std.testing.expect(std.mem.indexOfScalar(Reg, restored, ret) != null);
+    // hazard is live in this fixture rather than hypothetical.
+    try std.testing.expect(insns[c].call.saved & (1 << ret) != 0);
 }
 
 /// One dump line as the printer would write it, for a test that means to assert the
@@ -3771,12 +3690,11 @@ test "dump renders scratch registers, register sets, and branch targets" {
     // which reads as an ordinary allocatable register and hides the one fact the
     // reader needs — that the spare is outside the allocatable register file.
     try std.testing.expect(std.mem.indexOf(u8, text, try insnLine(&linebuf, "mov", "parcopy_spare, r1")) != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, try insnLine(&linebuf, "mov", "ret_scratch, r0")) != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, ", ret_scratch\n") != null);
 
-    // Three survivors, so a pair and a duplicated tail. Both lines, because the
-    // pad is the one operand form a reader is likely to mistake for a typo.
-    try std.testing.expect(std.mem.indexOf(u8, text, try insnLine(&linebuf, "push2", "r0, r1")) != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, try insnLine(&linebuf, "push2", "r2, r2")) != null);
+    // Three survivors, pushed as a set and popped by the call.
+    try std.testing.expect(std.mem.indexOf(u8, text, try insnLine(&linebuf, "pushregs", "{r0, r1, r2}")) != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "pops={r0, r1, r2}") != null);
 
     // The `>` margin marker lands on the instruction a branch actually targets.
     // Derived from the LIR rather than hardcoded, so the assertion survives a
@@ -3868,7 +3786,7 @@ test "a spilled value is stored where it is defined and reloaded where it is rea
     }
 }
 
-test "a spilled call result reaches its slot before the restores overwrite ret" {
+test "a spilled call result is stored from ret_scratch once the call restores over ret" {
     const allocator = std.testing.allocator;
 
     // `d` is defined by a call, spans two later calls, and at two registers it
@@ -3893,29 +3811,22 @@ test "a spilled call result reaches its slot before the restores overwrite ret" 
     defer compiled.deinit(allocator);
     const insns = compiled.insns;
 
-    // A result store is a `strslot` from `ret` immediately after a `call`. Anchored
-    // on the pattern rather than an index, so a different allocation does not turn
-    // this into a failure about instruction numbering.
-    var checked: usize = 0;
+    // A result store is a `strslot` immediately after a `call`. Anchored on the
+    // pattern rather than an index, so a different allocation does not turn this
+    // into a failure about instruction numbering.
+    var with_pops: usize = 0;
     for (insns, 0..) |insn, i| {
         if (insn != .call or i + 1 == insns.len) continue;
         const next = insns[i + 1];
-        if (next != .strslot or next.strslot.src != ret) continue;
-        checked += 1;
-        // No `mov` out of `ret` first: a memory destination needs no rescue into
-        // `ret_scratch`, because a pop run writes registers only.
-        try std.testing.expect(insns[i + 1] == .strslot);
-    }
-    try std.testing.expect(checked > 0);
-
-    // And at least one of those sites really is followed by a restore, which is
-    // the ordering the test is named for. Without it the store could be after the
-    // pops and nothing above would notice.
-    var with_pops: usize = 0;
-    for (insns, 0..) |insn, i| {
-        if (insn != .call or i + 2 >= insns.len) continue;
-        if (insns[i + 1] != .strslot or insns[i + 1].strslot.src != ret) continue;
-        if (insns[i + 2] == .pop2) with_pops += 1;
+        if (next != .strslot) continue;
+        // A call that restored its survivors has already moved the result out of
+        // `ret`, which the pops may have overwritten.
+        if (insn.call.saved != 0) {
+            try std.testing.expectEqual(ret_scratch, next.strslot.src);
+            with_pops += 1;
+        } else {
+            try std.testing.expectEqual(ret, next.strslot.src);
+        }
     }
     try std.testing.expectEqual(1, with_pops);
 }
@@ -4547,16 +4458,14 @@ test "the checker rejects a read of a register two paths disagree about" {
 test "the checker rejects a survivor a call site forgot to save" {
     const saved = [_]LirInsn{
         .{ .ldrimm = .{ .dst = 5, .val = .{ .imm = .qnil } } },
-        .{ .push2 = .{ .a = 5, .b = 5 } },
-        .{ .call = .{ .name = "f", .argc = 1 } },
-        .{ .pop2 = .{ .a = 5, .b = 5 } },
+        .{ .pushregs = .{ .mask = 1 << 5 } },
+        .{ .call = .{ .name = "f", .argc = 1, .saved = 1 << 5 } },
         .{ .leave = .{ .src = 5 } },
     };
     const saved_symbols = [_]SymbolicIr{
         symOp(&.{}, .{ .reg = 5, .orig = 7 }),
         .spill,
         symOp(&.{}, .{ .reg = ret, .orig = 9 }),
-        .reload,
         symOp(&.{.{ .reg = 5, .orig = 7 }}, null),
     };
     try expectCheck(&saved, &saved_symbols, 0, null);
@@ -4576,10 +4485,33 @@ test "the checker rejects a survivor a call site forgot to save" {
     try expectCheck(&lost, &lost_symbols, 0, error.ReadUnestablished);
 }
 
+test "the checker sees a call move its result to ret_scratch before restoring ret" {
+    const insns = [_]LirInsn{
+        .{ .ldrimm = .{ .dst = ret, .val = .{ .imm = .qnil } } },
+        .{ .pushregs = .{ .mask = 1 << ret } },
+        .{ .call = .{ .name = "f", .argc = 1, .saved = 1 << ret } },
+        .{ .mov = .{ .dst = 1, .src = ret_scratch } },
+        .{ .leave = .{ .src = 1 } },
+    };
+    const symbols = [_]SymbolicIr{
+        symOp(&.{}, .{ .reg = ret, .orig = 7 }),
+        .spill,
+        symOp(&.{}, .{ .reg = ret, .orig = 9 }),
+        .move,
+        symOp(&.{.{ .reg = 1, .orig = 9 }}, null),
+    };
+    try expectCheck(&insns, &symbols, 0, null);
+
+    // Reading `ret` instead gets the restored survivor, not the result.
+    var wrong = insns;
+    wrong[3] = .{ .mov = .{ .dst = 1, .src = ret } };
+    try expectCheck(&wrong, &symbols, 0, error.ReadWrongValue);
+}
+
 test "the checker rejects a survivor run that outlives its block" {
     const insns = [_]LirInsn{
         .{ .ldrimm = .{ .dst = 5, .val = .{ .imm = .qnil } } },
-        .{ .push2 = .{ .a = 5, .b = 5 } },
+        .{ .pushregs = .{ .mask = 1 << 5 } },
         .{ .jump = .{ .target = 3 } },
         .{ .leave = .{ .src = 5 } },
     };
