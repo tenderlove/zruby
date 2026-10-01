@@ -854,8 +854,25 @@ pub const Compiler = struct {
             return call;
         }
 
+        if (block_op == null) {
+            if (try pushIndexOp(scope, recv_op, name, params.items, flags)) |value| return value;
+        }
+
         // Blockless calls, plus `list.each(&foo)` where the block is already a value.
         return try scope.pushCallWithBlock(recv_op, name, params.items, block_op, flags);
+    }
+
+    /// `recv[k]` and `recv[k] = v` in their plain form, as `cget`/`cset`. Answers the
+    /// expression's value, or null when the call is not that form.
+    fn pushIndexOp(scope: *Scope, recv: *Insn, name: []const u8, params: []const *Insn, flags: ir.CallFlags) !?*Insn {
+        if (flags.self_call or flags.super or flags.has_splat or flags.has_forward or
+            flags.has_kwsplat or flags.kw_names.len != 0) return null;
+        if (std.mem.eql(u8, name, "[]") and params.len == 1) return try scope.pushCget(recv, params[0]);
+        if (std.mem.eql(u8, name, "[]=") and params.len == 2) {
+            try scope.pushCset(recv, params[0], params[1]);
+            return params[1];
+        }
+        return null;
     }
 
     fn compileArguments(self: *Compiler, scope: *Scope, argnode: *const c.pm_arguments_node_t, flags: *ir.CallFlags) !std.ArrayList(*Insn) {
@@ -1706,8 +1723,8 @@ pub const Compiler = struct {
                             try scope.pushHset(hash, key, value);
                         } else {
                             // The key's hash/eql may run user code, so the
-                            // insertion is an opaque call
-                            _ = try scope.pushCall(hash, "[]=", &.{ key, value });
+                            // insertion is a call as far as effects go
+                            try scope.pushCset(hash, key, value);
                         }
                     },
                     else => {
@@ -1892,7 +1909,8 @@ pub const Compiler = struct {
         // `a[k] op= v` is straight-line, not short-circuit: read the element once,
         // apply the operator, and store the result back with the same receiver and
         // index arguments. The expression's value is the operator's result.
-        const current = try scope.pushCall(recv, "[]", params.items);
+        const current = (try pushIndexOp(scope, recv, "[]", params.items, flags)) orelse
+            try scope.pushCall(recv, "[]", params.items);
 
         const op = self.stringFromId(node.*.binary_operator);
         const updated = try scope.pushCall(current, op, &.{try self.compileNode(scope, node.*.value)});
@@ -1901,7 +1919,8 @@ pub const Compiler = struct {
         defer write_params.deinit(self.allocator);
         try write_params.appendSlice(self.allocator, params.items);
         try write_params.append(self.allocator, updated);
-        _ = try scope.pushCall(recv, "[]=", write_params.items);
+        _ = (try pushIndexOp(scope, recv, "[]=", write_params.items, flags)) orelse
+            try scope.pushCall(recv, "[]=", write_params.items);
 
         return updated;
     }
@@ -1924,7 +1943,8 @@ pub const Compiler = struct {
             .empty;
         defer params.deinit(self.allocator);
 
-        const value = try scope.pushCall(recv, "[]", params.items);
+        const value = (try pushIndexOp(scope, recv, "[]", params.items, flags)) orelse
+            try scope.pushCall(recv, "[]", params.items);
         const cmp = try scope.pushTest(value);
 
         const on_true = try scope.newBlock();
@@ -1947,7 +1967,8 @@ pub const Compiler = struct {
         defer write_params.deinit(self.allocator);
         try write_params.appendSlice(self.allocator, params.items);
         try write_params.append(self.allocator, rhs);
-        _ = try scope.pushCall(recv, "[]=", write_params.items);
+        _ = (try pushIndexOp(scope, recv, "[]=", write_params.items, flags)) orelse
+            try scope.pushCall(recv, "[]=", write_params.items);
         try scope.pushJump(merge);
 
         // Truthy: the existing element carries straight through.
@@ -3182,10 +3203,10 @@ pub const Compiler = struct {
         try arr_params.appendSlice(cc.allocator, &.{ value, coerced });
         const arr = try scope.pushGuardType(try scope.pushPhi(arr_params), .initOne(.array));
 
-        // The front section counts up from 0, and `aref` answers nil past the end,
+        // The front section counts up from 0, and `aget` answers nil past the end,
         // which is the padding `a, b = [1]` wants.
         for (lefts, 0..) |target, i| {
-            const vi = try scope.pushAref(arr, try scope.pushLoadi(i));
+            const vi = try scope.pushAget(arr, try scope.pushLoadi(i));
             try cc.assignTarget(scope, target, vi, preps);
         }
 
@@ -3213,7 +3234,7 @@ pub const Compiler = struct {
                 .initOne(.array),
             );
             for (rights, 0..) |target, j| {
-                const vj = try scope.pushAref(tail, try scope.pushLoadi(j));
+                const vj = try scope.pushAget(tail, try scope.pushLoadi(j));
                 try cc.assignTarget(scope, target, vj, preps);
             }
         }

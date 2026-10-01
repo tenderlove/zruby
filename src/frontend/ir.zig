@@ -39,9 +39,11 @@ pub const InstructionName = enum {
     alen,
     alias,
     aset,
-    aref,
+    aget,
     hset,
-    href,
+    hget,
+    cset,
+    cget,
     call,
     defined,
     define_method,
@@ -180,7 +182,7 @@ pub const Instruction = union(InstructionName) {
     /// Direct `recv[key]` element read — no method dispatch. Sound only when
     /// `recv` is known to be an Array (guard with `istype` first). `Array#[]`
     /// semantics: nil for an in-bounds miss / past the end.
-    aref: struct {
+    aget: struct {
         recv: *Insn,
         key: *Insn,
     },
@@ -193,7 +195,16 @@ pub const Instruction = union(InstructionName) {
     },
     /// `Hash#[]` on a known Hash, without dispatching `[]` itself. The key's
     /// `hash`/`eql?` may still run Ruby, so this is a call as far as effects go.
-    href: struct {
+    hget: struct {
+        recv: *Insn,
+        key: *Insn,
+    },
+    cset: struct {
+        recv: *Insn,
+        key: *Insn,
+        value: *Insn,
+    },
+    cget: struct {
         recv: *Insn,
         key: *Insn,
     },
@@ -713,7 +724,7 @@ pub const Instruction = union(InstructionName) {
 
             .aset, .hset, .setiv => Effect.promote(.Heap),
             .getiv => Effect.readOnly(.Heap),
-            .aref => Effect.readOnly(.Heap),
+            .aget => Effect.readOnly(.Heap),
             .alen => Effect.readOnly(.Heap),
 
             // Reads and writes `errinfo` (the fiction of a write keeps a dead one
@@ -746,7 +757,9 @@ pub const Instruction = union(InstructionName) {
             .call,
             .invokeblock,
             .invokebuiltin,
-            .href,
+            .hget,
+            .cset,
+            .cget,
             .definesmethod,
             .define_class,
             .define_sclass,

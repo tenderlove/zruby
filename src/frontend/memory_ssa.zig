@@ -368,8 +368,10 @@ fn storeTarget(insn: *Insn) ?StoreTarget {
         .aset, .hset => .element,
 
         .alen,
-        .aref,
-        .href,
+        .aget,
+        .hget,
+        .cset,
+        .cget,
         .defined,
         .call,
         .invokeblock,

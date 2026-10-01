@@ -747,8 +747,8 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .href => {
-                const x: Href = @bitCast(v.words[pc]);
+            .hget => {
+                const x: Hget = @bitCast(v.words[pc]);
                 std.debug.assert(regs[x.recv].isHash());
                 self.ec.sp = sp;
                 self.ec.fp = fp;
@@ -762,8 +762,60 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .aref => {
-                const x: Aref = @bitCast(v.words[pc]);
+            .cget => {
+                const x: Index = @bitCast(v.words[pc]);
+                const recv = regs[x.recv];
+                const key = regs[x.key];
+                const mv = self.rt.findMethod(recv, CallInfo.fromValue(v.call_infos[x.ci]).name);
+                self.ec.sp = sp;
+                self.ec.fp = fp;
+                const got = if (Runtime.isNativeEntry(mv, RArray.arrayGet))
+                    RArray.arrayGet(self.rt, recv, key)
+                else if (Runtime.isNativeEntry(mv, RHash.aref))
+                    RHash.aref(self.rt, recv, key)
+                else {
+                    regs[lir.arg(0)] = recv;
+                    regs[lir.arg(1)] = key;
+                    continue :vm .call;
+                };
+                regs[lir.ret] = got catch |err| {
+                    try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.opAt(pc);
+                };
+                returnSaved(self.ec.stack, &sp, regs, x.saved);
+                v.reload();
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
+            .cset => {
+                const x: Index = @bitCast(v.words[pc]);
+                const recv = regs[x.recv];
+                const key = regs[x.key];
+                const value = regs[x.value];
+                const mv = self.rt.findMethod(recv, CallInfo.fromValue(v.call_infos[x.ci]).name);
+                self.ec.sp = sp;
+                self.ec.fp = fp;
+                const got = if (Runtime.isNativeEntry(mv, RArray.arraySet))
+                    RArray.arraySet(self.rt, recv, key, value)
+                else if (Runtime.isNativeEntry(mv, RHash.hashAset))
+                    RHash.hashAset(self.rt, recv, key, value)
+                else {
+                    regs[lir.arg(0)] = recv;
+                    regs[lir.arg(1)] = key;
+                    regs[lir.arg(2)] = value;
+                    continue :vm .call;
+                };
+                regs[lir.ret] = got catch |err| {
+                    try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.opAt(pc);
+                };
+                returnSaved(self.ec.stack, &sp, regs, x.saved);
+                v.reload();
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
+            .aget => {
+                const x: Aget = @bitCast(v.words[pc]);
                 const ary = regs[x.recv];
                 std.debug.assert(ary.isArray());
 
@@ -2417,9 +2469,10 @@ inline fn returnSaved(stack: []const Value, sp: *usize, regs: *[lir.total_regs]V
 /// What the frame-pushing op just before `pc` saved. Class bodies have no room in
 /// their word for it; a `popregs` after them restores theirs.
 inline fn savedBefore(v: *const Views, pc: usize) u16 {
-    comptime std.debug.assert(@bitOffsetOf(Call, "saved") == 48 and @bitOffsetOf(InvokeBlock, "saved") == 48);
+    comptime std.debug.assert(@bitOffsetOf(Call, "saved") == 48 and @bitOffsetOf(InvokeBlock, "saved") == 48 and
+        @bitOffsetOf(Index, "saved") == 48 and @bitOffsetOf(Index, "ci") == @bitOffsetOf(Call, "ci"));
     return switch (v.opAt(pc - 1)) {
-        .call, .invokeblock => @truncate(v.words[pc - 1] >> 48),
+        .call, .invokeblock, .cget, .cset => @truncate(v.words[pc - 1] >> 48),
         else => 0,
     };
 }
@@ -2673,9 +2726,12 @@ pub const NewHash = packed struct(u64) { op: Op, dst: u8, size: u8, _pad: u40 = 
 pub const NewArray = packed struct(u64) { op: Op, dst: u8, size: u8, _pad: u40 = 0 };
 pub const NewRange = packed struct(u64) { op: Op, dst: u8, begin: u8, end: u8, exclude: u1, _pad: u31 = 0 };
 pub const Aset = packed struct(u64) { op: Op, recv: u8, key: u8, value: u8, _pad: u32 = 0 };
-pub const Aref = packed struct(u64) { op: Op, dst: u8, recv: u8, key: u8, _pad: u32 = 0 };
+pub const Aget = packed struct(u64) { op: Op, dst: u8, recv: u8, key: u8, _pad: u32 = 0 };
 /// Answers in `ret`, the way a call does.
-pub const Href = packed struct(u64) { op: Op, recv: u8, key: u8, _pad: u24 = 0, saved: u16 = 0 };
+pub const Hget = packed struct(u64) { op: Op, recv: u8, key: u8, _pad: u24 = 0, saved: u16 = 0 };
+/// `cget`/`cset`. `ci` and `saved` sit where `Call` has them, so the fallback runs
+/// the `call` handler on this same word.
+pub const Index = packed struct(u64) { op: Op, ci: u16, recv: u8, key: u8, value: u8 = 0, saved: u16 = 0 };
 pub const SetIvar = packed struct(u64) { op: Op, recv: u8, src: u8, sym: u16, _pad: u24 = 0 };
 /// `sym` indexes the symbol pool, the same as `SetIvar`: `Runtime.ivarGet` looks the
 /// name up in the shape tree.
@@ -2750,9 +2806,11 @@ pub const Encoded = union(Op) {
     newarray: NewArray,
     newrange: NewRange,
     aset: Aset,
-    aref: Aref,
+    aget: Aget,
     hset: Aset,
-    href: Href,
+    hget: Hget,
+    cset: Index,
+    cget: Index,
     alias: Alias,
     strivar: SetIvar,
     ldrivar: GetIvar,
@@ -2836,9 +2894,11 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .newarray => .{ .newarray = @bitCast(word) },
         .newrange => .{ .newrange = @bitCast(word) },
         .aset => .{ .aset = @bitCast(word) },
-        .aref => .{ .aref = @bitCast(word) },
+        .aget => .{ .aget = @bitCast(word) },
         .hset => .{ .hset = @bitCast(word) },
-        .href => .{ .href = @bitCast(word) },
+        .hget => .{ .hget = @bitCast(word) },
+        .cset => .{ .cset = @bitCast(word) },
+        .cget => .{ .cget = @bitCast(word) },
         .alias => .{ .alias = @bitCast(word) },
         .strivar => .{ .strivar = @bitCast(word) },
         .ldrivar => .{ .ldrivar = @bitCast(word) },
@@ -3272,8 +3332,8 @@ const Pools = struct {
                 .key = try p.reg(x.key),
                 .value = try p.reg(x.value),
             }),
-            .aref => |x| @bitCast(Aref{
-                .op = .aref,
+            .aget => |x| @bitCast(Aget{
+                .op = .aget,
                 .dst = try p.reg(x.dst),
                 .recv = try p.reg(x.recv),
                 .key = try p.reg(x.key),
@@ -3284,8 +3344,23 @@ const Pools = struct {
                 .key = try p.reg(x.key),
                 .value = try p.reg(x.value),
             }),
-            .href => |x| @bitCast(Href{
-                .op = .href,
+            .hget => |x| @bitCast(Hget{
+                .op = .hget,
+                .recv = try p.reg(x.recv),
+                .key = try p.reg(x.key),
+                .saved = x.saved,
+            }),
+            .cset => |x| @bitCast(Index{
+                .op = .cset,
+                .ci = try p.callInfoIndex(.{ .name = "[]=", .argc = 3, .self_call = false }),
+                .recv = try p.reg(x.recv),
+                .key = try p.reg(x.key),
+                .value = try p.reg(x.value),
+                .saved = x.saved,
+            }),
+            .cget => |x| @bitCast(Index{
+                .op = .cget,
+                .ci = try p.callInfoIndex(.{ .name = "[]", .argc = 2, .self_call = false }),
                 .recv = try p.reg(x.recv),
                 .key = try p.reg(x.key),
                 .saved = x.saved,
@@ -3700,9 +3775,11 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
         .newarray => |x| .{ .newarray = .{ .dst = x.dst, .size = x.size } },
         .newrange => |x| .{ .newrange = .{ .dst = x.dst, .begin = x.begin, .end = x.end, .exclude = x.exclude != 0 } },
         .aset => |x| .{ .aset = .{ .recv = x.recv, .key = x.key, .value = x.value } },
-        .aref => |x| .{ .aref = .{ .dst = x.dst, .recv = x.recv, .key = x.key } },
+        .aget => |x| .{ .aget = .{ .dst = x.dst, .recv = x.recv, .key = x.key } },
         .hset => |x| .{ .hset = .{ .recv = x.recv, .key = x.key, .value = x.value } },
-        .href => |x| .{ .href = .{ .recv = x.recv, .key = x.key, .saved = x.saved } },
+        .hget => |x| .{ .hget = .{ .recv = x.recv, .key = x.key, .saved = x.saved } },
+        .cset => |x| .{ .cset = .{ .recv = x.recv, .key = x.key, .value = x.value, .saved = x.saved } },
+        .cget => |x| .{ .cget = .{ .recv = x.recv, .key = x.key, .saved = x.saved } },
         .alias => |x| .{ .alias = .{ .cref = x.cref, .new_name = x.new_name, .old_name = x.old_name } },
         .strivar => |x| .{ .strivar = .{
             .recv = x.recv,
@@ -4198,7 +4275,9 @@ test "every instruction survives a trip through the ISeq" {
         } },
         .{ .invokeblock = .{ .argc = 3, .pair = true, .saved = 0x8001 } },
         .{ .invokebuiltin = .{ .index = 4, .argc = 2, .saved = 0x8001 } },
-        .{ .href = .{ .recv = 1, .key = 2, .saved = 0x8001 } },
+        .{ .hget = .{ .recv = 1, .key = 2, .saved = 0x8001 } },
+        .{ .cget = .{ .recv = 1, .key = 2, .saved = 0x8001 } },
+        .{ .cset = .{ .recv = 1, .key = 2, .value = 3, .saved = 0x8001 } },
         .{ .pushregs = .{ .mask = 0x8001 } },
         .{ .popregs = .{ .mask = 0x8001 } },
         .{ .pushframe = .{ .slots = 9, .preserved = &.{} } },
@@ -4215,9 +4294,9 @@ test "every instruction survives a trip through the ISeq" {
         .{ .newarray = .{ .dst = 1, .size = 2 } },
         .{ .newrange = .{ .dst = 1, .begin = 2, .end = 3, .exclude = true } },
         .{ .aset = .{ .recv = 1, .key = 2, .value = 3 } },
-        .{ .aref = .{ .dst = 1, .recv = 2, .key = 3 } },
+        .{ .aget = .{ .dst = 1, .recv = 2, .key = 3 } },
         .{ .hset = .{ .recv = 1, .key = 2, .value = 3 } },
-        .{ .href = .{ .recv = 1, .key = 2 } },
+        .{ .hget = .{ .recv = 1, .key = 2 } },
         .{ .alias = .{ .cref = 1, .new_name = 2, .old_name = 3 } },
         .{ .strivar = .{ .recv = 1, .name = "@ivar", .src = 2 } },
         .{ .ldrivar = .{ .dst = 1, .recv = 2, .name = "@ivar" } },
@@ -4717,6 +4796,90 @@ test "a call restores the registers its pushregs saved, whichever way it returns
         \\
         \\ run(3, 5, 7)
     , "[3, 5, 7, 11, 2, 203, 20, 13, 17, [19, 20, false], 23, 23, 30]");
+}
+
+test "cget and cset take the Array and Hash fast paths and dispatch everything else" {
+    // A custom `[]=` whose answer is dropped, op-assign, a rescued raise, a private
+    // `[]`, the frozen check, a subclass override, and a survivor across all of it.
+    try expectStringEval(testing.allocator,
+        \\ class Box
+        \\   def initialize
+        \\     @h = {}
+        \\   end
+        \\
+        \\   def [](k)
+        \\     raise ArgumentError, "no" if k == :bad
+        \\     @h[k] || 0
+        \\   end
+        \\
+        \\   def []=(k, v)
+        \\     @h[k] = v
+        \\     :ignored
+        \\   end
+        \\ end
+        \\
+        \\ class Shy
+        \\   private def [](k)
+        \\     k
+        \\   end
+        \\ end
+        \\
+        \\ class Picky < Array
+        \\   def [](i)
+        \\     :mine
+        \\   end
+        \\ end
+        \\
+        \\ def run
+        \\   a = [1, 2, 3]
+        \\   h = { x: 1 }
+        \\   b = Box.new
+        \\   s = 7
+        \\   a[0] = 10
+        \\   h[:y] = 2
+        \\   r = (b[:z] = 5)
+        \\   h[:x] += 1
+        \\   h[:w] ||= 4
+        \\   b[:z] += 1
+        \\   caught = begin
+        \\     b[:bad]
+        \\   rescue ArgumentError
+        \\     :caught
+        \\   end
+        \\   shy = begin
+        \\     Shy.new[1]
+        \\   rescue NoMethodError
+        \\     :nomethod
+        \\   end
+        \\   frozen = begin
+        \\     [1].freeze[0] = 2
+        \\   rescue FrozenError
+        \\     :frozen
+        \\   end
+        \\   [a[0], a[2], h[:x], h[:y], h[:w], b[:z], r, caught, shy, frozen, Picky.new[0], s]
+        \\ end
+        \\
+        \\ run.inspect
+    , "[10, 3, 2, 2, 4, 6, 5, :caught, :nomethod, :frozen, :mine, 7]");
+}
+
+test "cget and cset respect a redefined Array#[] after their first run" {
+    try expectStringEval(testing.allocator,
+        \\ def get(a, k) = a[k]
+        \\ def put(a, k, v) = (a[k] = v)
+        \\ x = [1, 2]
+        \\ r1 = get(x, 0)
+        \\ put(x, 1, 9)
+        \\ class Array
+        \\   def [](i) = :redefined
+        \\   def []=(i, v)
+        \\     :ignored
+        \\   end
+        \\ end
+        \\ r2 = get(x, 0)
+        \\ r3 = put(x, 0, 5)
+        \\ "#{r1} #{r2} #{r3} #{x.first}"
+    , "1 redefined 5 1");
 }
 
 test "eval defines a Ruby method and calls it" {

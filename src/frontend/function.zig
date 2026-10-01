@@ -1168,7 +1168,7 @@ pub const Function = struct {
                     } else if (!is_block) return false,
                     .call => |c| if (c.flags.super or c.flags.has_forward) return false,
                     // Frame reads the splice replaces, and ordinary instructions.
-                    .alen, .aset, .aref, .hset, .href, .eql, .checkblock, .blockself, .invokeblock, .invokebuiltin,
+                    .alen, .aset, .aget, .hset, .hget, .cset, .cget, .eql, .checkblock, .blockself, .invokeblock, .invokebuiltin,
                     .fixnum_add, .fixnum_add_imm, .getparam, .get_ep, .getlocal, .setlocal, .get_global, .set_global,
                     .getiv, .setiv, .get_constant, .set_constant, .loadi, .loadfloat, .loadstr,
                     .loadencoding, .loadregexp, .toregexp, .dup, .anytostring, .concatstring, .loadsym,
@@ -2607,7 +2607,7 @@ test "a primitive's return type, narrowed by a truthy branch, folds a call only 
     try std.testing.expectEqual(1, countCallsTo(walk, "succ"));
 }
 
-test "`[]` on a proven Hash folds to href, and on a proven Array with a Fixnum to aref" {
+test "`[]` on a proven Hash folds to hget, and on a proven Array with a Fixnum to aget" {
     const allocator = std.testing.allocator;
 
     const cfg = try compileBuiltinScope(allocator, "<index:test>",
@@ -2641,14 +2641,68 @@ test "`[]` on a proven Hash folds to href, and on a proven Array with a Fixnum t
     try cfg.gatherMethods(allocator, &map);
 
     const hash_at = map.get("Hash").?.get("at").?;
-    try std.testing.expectEqual(1, countInsnsOf(hash_at, .href));
+    try std.testing.expectEqual(1, countInsnsOf(hash_at, .hget));
     try std.testing.expectEqual(0, countCallsTo(hash_at, "[]"));
 
     const array_at = map.get("Array").?.get("at").?;
-    try std.testing.expectEqual(1, countInsnsOf(array_at, .aref));
-    try std.testing.expectEqual(0, countInsnsOf(array_at, .href));
+    try std.testing.expectEqual(1, countInsnsOf(array_at, .aget));
+    try std.testing.expectEqual(0, countInsnsOf(array_at, .hget));
     // An index of unknown type could be a Range, so it keeps its dispatch.
     try std.testing.expectEqual(1, countCallsTo(map.get("Array").?.get("at_any").?, "[]"));
+}
+
+test "an index with an explicit receiver is a cget, which trusted code folds once the types are proven" {
+    const allocator = std.testing.allocator;
+
+    const src =
+        \\ class Object
+        \\   def picks(x, k)
+        \\     a = [1, 2]
+        \\     h = {}
+        \\     a[0] = k
+        \\     [a[0], h[k], x[k]]
+        \\   end
+        \\ end
+    ;
+
+    var map: Function.ClassTable = .empty;
+    defer {
+        var it = map.valueIterator();
+        while (it.next()) |methods| {
+            methods.*.deinit(allocator);
+            allocator.destroy(methods.*);
+        }
+        map.deinit(allocator);
+    }
+
+    const trusted = try compileBuiltinScope(allocator, "<cget:test>", src);
+    defer trusted.deinit();
+    try trusted.gatherMethods(allocator, &map);
+    const picks = map.get("Object").?.get("picks").?;
+    try std.testing.expectEqual(1, countInsnsOf(picks, .aget));
+    try std.testing.expectEqual(1, countInsnsOf(picks, .hget));
+    // `x` could be anything. A store keeps the frozen check `Array#[]=` makes.
+    try std.testing.expectEqual(1, countInsnsOf(picks, .cget));
+    try std.testing.expectEqual(1, countInsnsOf(picks, .cset));
+    try std.testing.expectEqual(0, countCallsTo(picks, "[]"));
+    try std.testing.expectEqual(0, countCallsTo(picks, "[]="));
+
+    // Untrusted code may have redefined `Array#[]`, so nothing folds.
+    const untrusted = try compileScope(allocator, "<cget:test>", src);
+    defer untrusted.deinit();
+    var plain: Function.ClassTable = .empty;
+    defer {
+        var it = plain.valueIterator();
+        while (it.next()) |methods| {
+            methods.*.deinit(allocator);
+            allocator.destroy(methods.*);
+        }
+        plain.deinit(allocator);
+    }
+    try untrusted.gatherMethods(allocator, &plain);
+    const user = plain.get("Object").?.get("picks").?;
+    try std.testing.expectEqual(3, countInsnsOf(user, .cget));
+    try std.testing.expectEqual(0, countInsnsOf(user, .aget));
 }
 
 test "a self annotation on an immediate proves a fold the receiver needs" {

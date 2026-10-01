@@ -209,9 +209,11 @@ fn transfer(insn: *Insn, types: []const TypeSet, trusted: bool, returns: ReturnT
         .param_layout,
         .newrange,
         .aset,
-        .aref,
+        .aget,
         .hset,
-        .href,
+        .hget,
+        .cset,
+        .cget,
         .call,
         .define_method,
         .definesmethod,
@@ -262,6 +264,16 @@ pub fn analyze(mem: std.mem.Allocator, rpo: []const *BasicBlock, insn_count: u64
     }
 
     return types;
+}
+
+/// `recv[key]` without dispatching `[]`, when the types prove whose `[]` it is.
+fn foldIndex(types: []const TypeSet, recv: *Insn, key: *Insn) ?ir.Instruction {
+    const recv_type = types[recv.resolve().id];
+    if (recv_type.isOnly(.array) and types[key.resolve().id].isOnly(.fixnum)) {
+        return .{ .aget = .{ .recv = recv, .key = key } };
+    }
+    if (recv_type.isOnly(.hash)) return .{ .hget = .{ .recv = recv, .key = key } };
+    return null;
 }
 
 const CallFold = enum { length, equal, index, succ, add, gte, gt, lte, lt, is_a, block_given };
@@ -388,6 +400,12 @@ pub fn fold(rpo: []const *BasicBlock, types: []const TypeSet, trusted: bool) usi
                     } else continue;
                     folded += 1;
                 },
+                .cget => |x| if (trusted) {
+                    if (foldIndex(types, x.recv, x.key)) |data| {
+                        insn.data = data;
+                        folded += 1;
+                    }
+                },
                 .call => |call| {
                     // Only do call folding on trusted code (code that ignores monkey patches)
                     if (!trusted or call.block != null) continue;
@@ -407,15 +425,11 @@ pub fn fold(rpo: []const *BasicBlock, types: []const TypeSet, trusted: bool) usi
                             insn.data = .{ .eql = .{ .lhs = call.recv, .rhs = call.params[0] } };
                             folded += 1;
                         },
-                        .index => if (call.params.len == 1 and
-                            types[call.recv.resolve().id].isOnly(.array) and
-                            types[call.params[0].resolve().id].isOnly(.fixnum))
-                        {
-                            insn.data = .{ .aref = .{ .recv = call.recv, .key = call.params[0] } };
-                            folded += 1;
-                        } else if (call.params.len == 1 and types[call.recv.resolve().id].isOnly(.hash)) {
-                            insn.data = .{ .href = .{ .recv = call.recv, .key = call.params[0] } };
-                            folded += 1;
+                        .index => if (call.params.len == 1) {
+                            if (foldIndex(types, call.recv, call.params[0])) |data| {
+                                insn.data = data;
+                                folded += 1;
+                            }
                         },
                         .succ => if (call.params.len == 0 and
                             types[call.recv.resolve().id].isOnly(.fixnum))

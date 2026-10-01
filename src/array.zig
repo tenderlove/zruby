@@ -29,7 +29,7 @@ pub const RArray = struct {
     }
 
     /// `Array#[]`
-    fn arrayGet(rt: *Runtime, recv: Value, index: Value) Error!Value {
+    pub fn arrayGet(rt: *Runtime, recv: Value, index: Value) Error!Value {
         if (index.isLayout(.range)) return sliceRange(rt, recv, index.cast(RRange));
         if (!index.isFixnum()) return error.NotImplemented;
         return recv.cast(Self).get(index.toInt());
@@ -129,7 +129,7 @@ pub const RArray = struct {
     }
 
     /// `Array#[]=`
-    fn arraySet(rt: *Runtime, recv: Value, index: Value, v: Value) Error!Value {
+    pub fn arraySet(rt: *Runtime, recv: Value, index: Value, v: Value) Error!Value {
         if (recv.isFrozen()) return rt.raiseFrozen(recv);
         return recv.cast(Self).put(rt, index, v);
     }

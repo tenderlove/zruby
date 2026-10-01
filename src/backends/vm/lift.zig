@@ -539,14 +539,19 @@ const Lifter = struct {
             .pushframe, .popframe => null,
 
             .alen => try scope.pushAlen(args[0]),
-            .aref => try scope.pushAref(args[0], args[1]),
+            .aget => try scope.pushAget(args[0], args[1]),
             .aset => blk: {
                 try scope.pushAset(args[0], args[1], args[2]);
                 break :blk null;
             },
-            .href => try scope.pushHref(args[0], args[1]),
+            .hget => try scope.pushHget(args[0], args[1]),
             .hset => blk: {
                 try scope.pushHset(args[0], args[1], args[2]);
+                break :blk null;
+            },
+            .cget => try scope.pushCget(args[0], args[1]),
+            .cset => blk: {
+                try scope.pushCset(args[0], args[1], args[2]);
                 break :blk null;
             },
             .alias => blk: {

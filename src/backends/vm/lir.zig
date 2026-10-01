@@ -182,10 +182,12 @@ pub const LirInsn = union(enum) {
     newarray: struct { dst: Reg, size: Reg },
     newrange: struct { dst: Reg, begin: Reg, end: Reg, exclude: bool },
     aset: Store,
-    aref: struct { dst: Reg, recv: Reg, key: Reg },
+    aget: struct { dst: Reg, recv: Reg, key: Reg },
     hset: Store,
     /// `Hash#[]`, answering in `ret`: the key's `hash`/`eql?` may run Ruby.
-    href: struct { recv: Reg, key: Reg, saved: u16 = 0 },
+    hget: Fetch,
+    cset: struct { recv: Reg, key: Reg, value: Reg, saved: u16 = 0 },
+    cget: Fetch,
     alias: struct { cref: Reg, new_name: Reg, old_name: Reg },
     strivar: struct { recv: Reg, name: []const u8, src: Reg },
     ldrivar: struct { dst: Reg, recv: Reg, name: []const u8 },
@@ -205,11 +207,12 @@ pub const LirInsn = union(enum) {
 
     pub const Store = struct { recv: Reg, key: Reg, value: Reg };
     pub const RegMask = struct { mask: u16 };
+    pub const Fetch = struct { recv: Reg, key: Reg, saved: u16 = 0 };
 
     /// What a `pushregs` before this op saved, for the op to restore as it returns.
     pub fn savedMask(self: LirInsn) u16 {
         return switch (self) {
-            inline .call, .invokeblock, .invokebuiltin, .href => |x| x.saved,
+            inline .call, .invokeblock, .invokebuiltin, .hget, .cset, .cget => |x| x.saved,
             else => 0,
         };
     }
@@ -239,15 +242,20 @@ pub const LirInsn = union(enum) {
                 op.read(x.key);
                 op.read(x.value);
             },
-            .aref => |x| {
+            .aget => |x| {
                 op.read(x.recv);
                 op.read(x.key);
                 op.writes(x.dst);
             },
-            .href => |x| {
+            .hget, .cget => |x| {
                 op.read(x.recv);
                 op.read(x.key);
                 op.writes(ret);
+            },
+            .cset => |x| {
+                op.read(x.recv);
+                op.read(x.key);
+                op.read(x.value);
             },
             .strconst => |x| {
                 op.read(x.owner);
@@ -453,7 +461,9 @@ pub const LirInsn = union(enum) {
             .call,
             .invokeblock,
             .invokebuiltin,
-            .href,
+            .hget,
+            .cset,
+            .cget,
             .defclass,
             .defsclass,
             .defmodule,
@@ -871,7 +881,7 @@ const LirAssembler = struct {
                 .key = try site.read(x.key),
                 .value = try site.read(x.value),
             } }),
-            .aref => |x| try self.append(mem, insn, .{ .aref = .{
+            .aget => |x| try self.append(mem, insn, .{ .aget = .{
                 .dst = site.write(insn),
                 .recv = try site.read(x.recv),
                 .key = try site.read(x.key),
@@ -882,13 +892,32 @@ const LirAssembler = struct {
                 .value = try site.read(x.value),
             } }),
             // A call as far as registers go, until it carries a lazy save mask.
-            .href => |x| {
+            .hget => |x| {
                 const recv = try site.read(x.recv);
                 const key = try site.read(x.key);
 
                 const saved = self.save_sets.get(insn.resolve().id);
                 try self.emitPushRun(mem, saved);
-                try self.append(mem, insn, .{ .href = .{ .recv = recv, .key = key, .saved = @intCast(saved) } });
+                try self.append(mem, insn, .{ .hget = .{ .recv = recv, .key = key, .saved = @intCast(saved) } });
+                try self.emitSavedResultTail(mem, insn, saved);
+            },
+            .cget => |x| {
+                const recv = try site.read(x.recv);
+                const key = try site.read(x.key);
+
+                const saved = self.save_sets.get(insn.resolve().id);
+                try self.emitPushRun(mem, saved);
+                try self.append(mem, insn, .{ .cget = .{ .recv = recv, .key = key, .saved = @intCast(saved) } });
+                try self.emitSavedResultTail(mem, insn, saved);
+            },
+            .cset => |x| {
+                const recv = try site.read(x.recv);
+                const key = try site.read(x.key);
+                const value = try site.read(x.value);
+
+                const saved = self.save_sets.get(insn.resolve().id);
+                try self.emitPushRun(mem, saved);
+                try self.append(mem, insn, .{ .cset = .{ .recv = recv, .key = key, .value = value, .saved = @intCast(saved) } });
                 try self.emitSavedResultTail(mem, insn, saved);
             },
             .loadi => |x| try self.append(mem, insn, .{ .ldrimm = .{
@@ -2972,17 +3001,24 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try w.print(", ", .{});
             try writeReg(x.value, w);
         },
-        .aref => |x| {
+        .aget => |x| {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
             try writeReg(x.recv, w);
             try w.print(", ", .{});
             try writeReg(x.key, w);
         },
-        .href => |x| {
+        .hget, .cget => |x| {
             try writeReg(x.recv, w);
             try w.print(", ", .{});
             try writeReg(x.key, w);
+        },
+        .cset => |x| {
+            try writeReg(x.recv, w);
+            try w.print(", ", .{});
+            try writeReg(x.key, w);
+            try w.print(", ", .{});
+            try writeReg(x.value, w);
         },
         .alias => |x| {
             try writeReg(x.cref, w);

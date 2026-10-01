@@ -1277,6 +1277,15 @@ pub const Runtime = struct {
         return null;
     }
 
+    /// Whether `entry` is still the public native `f` was defined as. A redefinition
+    /// installs a fresh entry with another body, so this is what a fast path checks.
+    pub fn isNativeEntry(entry: ?Value, comptime f: anytype) bool {
+        const m = (entry orelse return false).cast(RMethod);
+        const def = m.body();
+        return m.visibility == .public and def.kind == .native and
+            def.func() == @intFromPtr(comptime nativeWrap(f).func);
+    }
+
     pub fn findMethod(self: *Runtime, recv: Value, id: SymbolId) ?Value {
         var klass = self.classOf(recv);
         while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {

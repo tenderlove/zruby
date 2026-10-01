@@ -619,7 +619,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         }
 
         /// `Hash#[]`: the value for `key`, or the default on a miss.
-        /// `Hash#[]`, which the VM's `href` runs too.
+        /// `Hash#[]`, which the VM's `hget` runs too.
         pub fn aref(rt: *Runtime, recv: Value, key: Value) Error!Value {
             const scope = rt.newScope();
             defer scope.release();
@@ -631,7 +631,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         }
 
         /// `Hash#[]=`, answering with the stored value the way Ruby's assignment does.
-        fn hashAset(rt: *Runtime, recv: Value, key: Value, value: Value) Error!Value {
+        pub fn hashAset(rt: *Runtime, recv: Value, key: Value, value: Value) Error!Value {
             if (recv.isFrozen()) return rt.raiseFrozen(recv);
             const scope = rt.newScope();
             defer scope.release();
@@ -3061,12 +3061,12 @@ test "Hash#merge!: an argument that is not a hash goes through to_hash" {
     );
 }
 
-test "Hash#merge!: a key whose hash and eql? are Ruby, through the inlined href" {
+test "Hash#merge!: a key whose hash and eql? are Ruby, through the inlined hget" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
-    // The resolve path reads `self[key]`, which the inliner leaves as an `href`
+    // The resolve path reads `self[key]`, which the inliner leaves as an `hget`
     // whose lookup runs `Key#eql?` with every live register of merge! saved.
     try testing.expectEqual(Value.fromInt(21507), try vm.evalString(mem,
         \\class Key
@@ -3080,7 +3080,7 @@ test "Hash#merge!: a key whose hash and eql? are Ruby, through the inlined href"
         \\h.size * 10000 + h[Key.new(1)] * 100 + h[Key.new(2)]
     ));
 
-    // `key?` makes the first `eql?` call and the `href` the second, which raises
+    // `key?` makes the first `eql?` call and the `hget` the second, which raises
     // out of the middle of merge!.
     try testing.expectEqual(Value.fromInt(1), try vm.evalString(mem,
         \\class Flaky

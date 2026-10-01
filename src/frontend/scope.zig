@@ -578,16 +578,24 @@ pub const Scope = struct {
         _ = try self.pushInsn(.{ .aset = .{ .recv = obj, .key = key, .value = value } });
     }
 
-    pub fn pushAref(self: *Scope, obj: *Insn, key: *Insn) !*Insn {
-        return try self.pushInsn(.{ .aref = .{ .recv = obj, .key = key } });
+    pub fn pushAget(self: *Scope, obj: *Insn, key: *Insn) !*Insn {
+        return try self.pushInsn(.{ .aget = .{ .recv = obj, .key = key } });
     }
 
     pub fn pushHset(self: *Scope, obj: *Insn, key: *Insn, value: *Insn) !void {
         _ = try self.pushInsn(.{ .hset = .{ .recv = obj, .key = key, .value = value } });
     }
 
-    pub fn pushHref(self: *Scope, obj: *Insn, key: *Insn) !*Insn {
-        return try self.pushInsn(.{ .href = .{ .recv = obj, .key = key } });
+    pub fn pushHget(self: *Scope, obj: *Insn, key: *Insn) !*Insn {
+        return try self.pushInsn(.{ .hget = .{ .recv = obj, .key = key } });
+    }
+
+    pub fn pushCset(self: *Scope, obj: *Insn, key: *Insn, value: *Insn) !void {
+        _ = try self.pushInsn(.{ .cset = .{ .recv = obj, .key = key, .value = value } });
+    }
+
+    pub fn pushCget(self: *Scope, obj: *Insn, key: *Insn) !*Insn {
+        return try self.pushInsn(.{ .cget = .{ .recv = obj, .key = key } });
     }
 
     pub fn pushGetConstant(self: *Scope, cref: *Insn, name: []const u8) !*Insn {
