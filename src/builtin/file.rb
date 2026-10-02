@@ -26,6 +26,11 @@ class File < IO
     Primitive.rb_file_expand_path(path, rest[0])
   end
 
+  #: (String, ?String) -> String
+  def self.realpath(path, basedir = nil)
+    Primitive.rb_file_realpath(path, basedir)
+  end
+
   #: (String) -> File::Stat
   def self.stat(path)
     Stat.new(path)
@@ -230,4 +235,14 @@ class File < IO
 end
 
 class Dir
+  #: () -> String
+  def self.pwd
+    Primitive.rb_dir_getwd
+  end
+
+  # CRuby hangs `getwd` on the same C function under its POSIX name.
+  #: () -> String
+  def self.getwd
+    Primitive.rb_dir_getwd
+  end
 end

@@ -313,6 +313,60 @@ pub fn builtinGroupMember(rt: *Runtime, gid_arg: Value) Error!Value {
     return Value.qfalse;
 }
 
+pub fn builtinFileRealpath(rt: *Runtime, path_arg: Value, dir_arg: Value) Error!Value {
+    if (!path_arg.isString()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(path_arg)});
+
+    // Both arguments are copied into the buffer before anything allocates, so the
+    // result String cannot move what is still being read.
+    var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_arg.cast(RString).slice();
+    const base: ?[]const u8 = if (dir_arg.isString() and !std.fs.path.isAbsolute(path))
+        dir_arg.cast(RString).slice()
+    else
+        null;
+
+    var len: usize = 0;
+    if (base) |dir| {
+        if (dir.len + 1 + path.len >= pathbuf.len) return rt.raiseWith(rt.eArgumentError, "path too long");
+        @memcpy(pathbuf[0..dir.len], dir);
+        pathbuf[dir.len] = '/';
+        @memcpy(pathbuf[dir.len + 1 ..][0..path.len], path);
+        len = dir.len + 1 + path.len;
+    } else {
+        if (path.len >= pathbuf.len) return rt.raiseWith(rt.eArgumentError, "path too long");
+        @memcpy(pathbuf[0..path.len], path);
+        len = path.len;
+    }
+    pathbuf[len] = 0;
+
+    var real: [std.fs.max_path_bytes]u8 = undefined;
+    const resolved = std.c.realpath(@ptrCast(&pathbuf), &real) orelse {
+        // CRuby raises the matching `Errno::*` — ENOENT for a component that is not
+        // there, ELOOP for a symlink cycle; the errno tag stands in until ZRuby grows
+        // that namespace, as in `builtinFileOpen`.
+        const e: std.c.E = @fromBackingInt(@intCast(std.c._errno().*));
+        return rt.raisef(rt.eIOError, "cannot resolve {s} ({s})", .{ pathbuf[0..len], @tagName(e) });
+    };
+    return rt.newString(std.mem.span(resolved));
+}
+
+pub fn cwd(buf: *[std.fs.max_path_bytes]u8) ?[]const u8 {
+    if (std.c.getcwd(buf, buf.len) == null) return null;
+    return std.mem.sliceTo(buf, 0);
+}
+
+pub fn builtinDirGetwd(rt: *Runtime) Error!Value {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = cwd(&buf) orelse {
+        // CRuby raises the matching `Errno::*` (ENOENT for a cwd that was removed under
+        // us); the errno tag is the stand-in until ZRuby grows that namespace, as in
+        // `builtinFileOpen`.
+        const e: std.c.E = @fromBackingInt(@intCast(std.c._errno().*));
+        return rt.raisef(rt.eIOError, "cannot get current directory ({s})", .{@tagName(e)});
+    };
+    return rt.newString(dir);
+}
+
 fn tuple(rt: *Runtime, items: []const Value) Error!Value {
     const arr = try RArray.init(rt, items.len, rt.cArray);
     for (items) |v| arr.cast(RArray).pushPresized(rt.heap, v);
@@ -426,6 +480,10 @@ const Scratch = struct {
 
     fn makeDir(self: *Scratch, name: []const u8) !void {
         try self.tmp.dir.createDirPath(testing.io, name);
+    }
+
+    fn symlink(self: *Scratch, target: []const u8, name: []const u8) !void {
+        try self.tmp.dir.symLink(testing.io, target, name, .{});
     }
 };
 
@@ -639,4 +697,78 @@ test "IO#flush hands the stream back, and refuses a closed one" {
         \\ w.flush
     );
     try testing.expectEqualStrings("closed stream", ex.getMessage().?.slice());
+}
+
+test "Dir.pwd answers the process's current directory" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const here = cwd(&buf) orelse return error.NoCurrentDirectory;
+
+    // `getcwd` hands back an absolute, symlink-free path, so there is nothing for the
+    // Ruby side to normalize — and `getwd` is the same answer under its POSIX name.
+    try testing.expectEqualStrings(here, (try vm.evalString(mem, "Dir.pwd")).cast(RString).slice());
+    try testing.expectEqualStrings(here, (try vm.evalString(mem, "Dir.getwd")).cast(RString).slice());
+
+    // A fresh unfrozen String per call, as in CRuby, so mutating one answer cannot
+    // reach the next.
+    try expectInts(&.{ 0, 0 }, try vm.evalString(mem,
+        \\out = []
+        \\out << (Dir.pwd.equal?(Dir.pwd) ? 1 : 0)
+        \\out << (Dir.pwd.frozen? ? 1 : 0)
+        \\out
+    ));
+}
+
+test "File.realpath resolves symlinks and `..` through the file system" {
+    const mem = testing.allocator;
+    var scratch = try Scratch.init(mem);
+    defer scratch.deinit();
+    try scratch.write("f", "x");
+    try scratch.makeDir("d");
+    try scratch.symlink("f", "link");
+    try scratch.symlink("d", "dlink");
+
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Each source names the scratch root once, as `{s}`, and each answer is a path
+    // inside it.
+    const cases = [_]struct { src: []const u8, want: []const u8 }{
+        // A symlink answers its target, and the target's own path is already real.
+        .{ .src = "File.realpath(\"{s}/link\")", .want = "/f" },
+        .{ .src = "File.realpath(\"{s}/f\")", .want = "/f" },
+        // `..` is walked physically: `dlink` is a link to a directory in the root, so
+        // stepping out of it lands back in the root rather than one level above it.
+        .{ .src = "File.realpath(\"{s}/dlink/../f\")", .want = "/f" },
+        // A relative path resolves against `basedir`.
+        .{ .src = "File.realpath(\"link\", \"{s}\")", .want = "/f" },
+        // An absolute path ignores `basedir`, the way `expand_path` does.
+        .{ .src = "File.realpath(\"{s}/f\", \"/nonexistent\")", .want = "/f" },
+    };
+
+    // `inline` so each template stays a comptime format string.
+    inline for (cases) |c| {
+        const src = try std.fmt.allocPrint(mem, c.src, .{scratch.root});
+        defer mem.free(src);
+        const want = try std.fmt.allocPrint(mem, "{s}{s}", .{ scratch.root, c.want });
+        defer mem.free(want);
+        try testing.expectEqualStrings(want, (try vm.evalString(mem, src)).cast(RString).slice());
+    }
+
+    // The cwd is the base when no `basedir` is given.
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const here = cwd(&buf) orelse return error.NoCurrentDirectory;
+    try testing.expectEqualStrings(here, (try vm.evalString(mem, "File.realpath(\".\")")).cast(RString).slice());
+
+    // Every component has to exist, which is what separates `realpath` from
+    // `expand_path`; `~` is not expanded, so it is just a missing directory.
+    const missing = try std.fmt.allocPrint(mem, "File.realpath(\"{s}/nope\")", .{scratch.root});
+    defer mem.free(missing);
+    _ = try vm.expectRaises(mem, vm.eIOError(), missing);
+    _ = try vm.expectRaises(mem, vm.eIOError(), "File.realpath(\"\")");
+    _ = try vm.expectRaises(mem, vm.eIOError(), "File.realpath(\"~\")");
+    _ = try vm.expectRaises(mem, vm.eTypeError(), "File.realpath(42)");
 }

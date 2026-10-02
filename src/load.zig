@@ -7,6 +7,7 @@ const Value = @import("value.zig").Value;
 const RString = @import("string.zig").RString;
 const Compiler = @import("frontend/compiler.zig").Compiler;
 const RArray = @import("array.zig").RArray;
+const io = @import("io.zig");
 
 /// `Primitive.rb_load_file(path)`
 pub fn builtinLoadFile(rt: *Runtime, path_arg: Value) Error!Value {
@@ -127,11 +128,8 @@ pub fn builtinFileExpandPath(rt: *Runtime, path_arg: Value, dir_arg: Value) Erro
     // The base for a relative `path`: `dir` if given, otherwise the cwd. `resolve`
     // makes the whole thing absolute; an absolute `path` just ignores the base.
     var cwdbuf: [std.fs.max_path_bytes]u8 = undefined;
-    const base: []const u8 = dir orelse b: {
-        _ = std.c.getcwd(&cwdbuf, cwdbuf.len) orelse
-            return rt.raiseWith(rt.eArgumentError, "cannot determine current directory");
-        break :b std.mem.sliceTo(&cwdbuf, 0);
-    };
+    const base: []const u8 = dir orelse io.cwd(&cwdbuf) orelse
+        return rt.raiseWith(rt.eArgumentError, "cannot determine current directory");
 
     var resbuf: [std.fs.max_path_bytes * 2]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&resbuf);
