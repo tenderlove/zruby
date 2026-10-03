@@ -86,6 +86,7 @@ pub const table = [_]Builtin{
     Builtin.of("rb_thread_join", @import("thread.zig").RThread.joinPrimitive, .top),
     Builtin.of("rb_thread_pass", @import("thread.zig").RThread.passPrimitive, .top),
     Builtin.of("rb_define_method", method.primitiveDefineMethod, .top),
+    Builtin.of("rb_set_end_proc", method.primitiveSetEndProc, .initOne(.block)),
     Builtin.of("rb_caller_cref", method.primitiveCallerCref, .top),
     Builtin.of("rb_gc_start", @import("heap.zig").primGcStart, .top),
     Builtin.of("rb_gc_total_time", @import("heap.zig").primGcTotalTime, .top),

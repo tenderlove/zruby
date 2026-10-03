@@ -94,7 +94,11 @@ pub const RArray = struct {
     /// `Array#pop`: remove and return the last element, or nil when empty.
     fn arrayPop(rt: *Runtime, recv: Value) Error!Value {
         if (recv.isFrozen()) return rt.raiseFrozen(recv);
-        const buf = recv.cast(Self).buffer();
+        return recv.cast(Self).pop();
+    }
+
+    pub fn pop(self: *const RArray) Value {
+        const buf = self.buffer();
         if (buf.len == 0) return Value.qnil;
         const last = buf.get(buf.len - 1);
         buf.len -= 1;

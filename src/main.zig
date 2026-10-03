@@ -294,20 +294,43 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
     const E = struct {
         io: std.Io,
         label: []const u8,
+        rt: ?*Runtime = null,
+        raised: bool = false,
 
-        fn rescue(rt: *Runtime, err: Value, this: Value) Error!Value {
-            const self: *@This() = @ptrFromInt(this.raw());
+        fn print(self: *const @This(), syms: *SymbolTable, err: Value) void {
             var ebuf: [512]u8 = undefined;
             var efw = std.Io.File.stderr().writerStreaming(self.io, &ebuf);
             const ew = &efw.interface;
-            showUncaught(ew, err, &rt.symbols, self.label) catch {};
+            showUncaught(ew, err, syms, self.label) catch {};
             ew.flush() catch {};
-            std.process.exit(1);
+        }
+
+        fn report(rt: *Runtime, err: Value, this: Value) Error!Value {
+            const self: *const @This() = @ptrFromInt(this.raw());
+            self.print(&rt.symbols, err);
+            return Value.qnil;
+        }
+
+        fn capture(rt: *Runtime, err: Value, this: Value) Error!Value {
+            const self: *@This() = @ptrFromInt(this.raw());
+            self.rt = rt;
+            self.raised = true;
+            return err;
         }
     };
 
-    const e: E = .{ .io = io, .label = label };
-    _ = try vm.rescueISeq(iseq, E.rescue, Value.fromRaw(@intFromPtr(&e)));
+    var e: E = .{ .io = io, .label = label };
+    const data = Value.fromRaw(@intFromPtr(&e));
+
+    // `at_exit` handlers below run Ruby
+    const scope = vm.newScope();
+    defer scope.release();
+    const failure = scope.holdRef(try vm.rescueISeq(iseq, E.capture, data));
+
+    const handlers_ok = vm.runEndProcs(E.report, data);
+
+    if (e.raised) e.print(&e.rt.?.symbols, failure.get());
+    if (e.raised or !handlers_ok) std.process.exit(1);
 }
 
 /// Report an exception that reached the top of the program: CRuby's

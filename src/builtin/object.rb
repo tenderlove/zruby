@@ -35,4 +35,12 @@ module Kernel
     end
     Primitive.rb_define_method singleton_class, name, body, nil
   end
+
+  #: () { () -> void } -> Proc
+  def at_exit(&blk)
+    raise ArgumentError, "called without a block" if blk.nil?
+    Primitive.rb_set_end_proc(blk)
+  end
+
+  private :at_exit
 end

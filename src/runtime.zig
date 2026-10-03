@@ -189,6 +189,8 @@ pub const Runtime = struct {
     /// The in flight exception or `nil`
     errinfo: Value = Value.qnil,
 
+    end_procs: Value = Value.qnil,
+
     /// The lexical scope a top-level program runs in: `Object`, with nothing outside
     /// it. `VM.eval` hands this to the outermost frame as its `%cref` argument, which
     /// is what makes `Foo = 1` at the top of a file bind into `Object`.
@@ -1489,6 +1491,50 @@ pub const Runtime = struct {
             self.errinfo = saved.get();
             return err;
         }
+    }
+
+    pub fn setEndProc(self: *Runtime, blk: Value) !Value {
+        const scope = self.newScope();
+        defer scope.release();
+        const b = scope.holdRef(blk);
+
+        // Built on first use: a program that never registers a handler should not pay
+        // for the array. `newArray` allocates, so the block is held across it.
+        if (!self.end_procs.isArray()) self.end_procs = try RArray.init(self, 0, self.cArray);
+        try self.end_procs.cast(RArray).push(self, b.get());
+        return b.get();
+    }
+
+    pub fn runEndProcs(self: *Runtime, report: RescueFn, data: Value) bool {
+        var ok = true;
+        while (self.end_procs.isArray()) {
+            const scope = self.newScope();
+            defer scope.release();
+
+            if (self.end_procs.cast(RArray).len() == 0) break;
+            // Popped and rooted before the call: the handler runs arbitrary Ruby, and
+            // the array slot it came from is no longer holding it.
+            const blk = scope.holdRef(self.end_procs.cast(RArray).pop());
+
+            // `errinfo` is restored after each handler, as `exec_end_procs_chain` does:
+            // a handler that rescues internally must not leave its own exception
+            // standing in for the one that ended the program.
+            const saved = scope.holdRef(self.errinfo);
+            _ = self.vm.callBlock(blk.get(), &.{}) catch |err| {
+                if (err != error.RubyException) {
+                    // Out of memory or a VM limit: there is nothing left to run
+                    // handlers with, so stop rather than loop on a failing call.
+                    ok = false;
+                    break;
+                }
+                const exc = self.errinfo;
+                self.errinfo = Value.qnil;
+                _ = report(self, exc, data) catch {};
+                ok = false;
+            };
+            self.errinfo = saved.get();
+        }
+        return ok;
     }
 
     pub fn symbolCount(self: *Runtime) usize {
@@ -2807,4 +2853,120 @@ test "Kernel owns hash, class and block_given?, and Object finds them through it
     try testing.expectEqual(Value.fromInt(42), try out.get(5));
     try testing.expectEqual(Value.fromInt(43), try out.get(6));
     try testing.expectEqual(Value.fromInt(44), try out.get(7));
+}
+
+const expectInts = @import("array.zig").expectInts;
+
+/// Collects the exceptions `runEndProcs` reports, so a test can assert that a failing
+/// handler was reported exactly once instead of printing to stderr.
+const Reported = struct {
+    count: usize = 0,
+
+    fn report(_: *Runtime, _: Value, this: Value) Error!Value {
+        const self: *@This() = @ptrFromInt(this.raw());
+        self.count += 1;
+        return Value.qnil;
+    }
+
+    fn data(self: *@This()) Value {
+        return Value.fromRaw(@intFromPtr(self));
+    }
+};
+
+test "at_exit handlers run in reverse order of registration" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    _ = try vm.evalString(mem,
+        \\ $log = []
+        \\ at_exit { $log << 1 }
+        \\ at_exit { $log << 2 }
+        \\ at_exit { $log << 3 }
+    );
+
+    var reported: Reported = .{};
+    try testing.expect(vm.runEndProcs(Reported.report, reported.data()));
+    try testing.expectEqual(@as(usize, 0), reported.count);
+    try expectInts(&.{ 3, 2, 1 }, try vm.globalGet("$log"));
+
+    // Each handler is taken off the list before it runs, so a second teardown has
+    // nothing left to do — a program cannot have its handlers run twice.
+    try testing.expect(vm.runEndProcs(Reported.report, reported.data()));
+    try expectInts(&.{ 3, 2, 1 }, try vm.globalGet("$log"));
+}
+
+test "an at_exit handler still reads the locals of the frame that registered it" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // The registering frame is long gone, and the calls after it have reused its
+    // stack. Binding the block to `&blk` is what moved those locals to the heap; a
+    // stack-resident env would read whatever `noise` left behind.
+    _ = try vm.evalString(mem,
+        \\ $log = []
+        \\ def setup(n)
+        \\   doubled = n * 2
+        \\   at_exit { $log << doubled }
+        \\ end
+        \\ setup(7)
+        \\ def noise(a, b, c) = [a, b, c].map { |v| v + 1 }
+        \\ 20.times { noise(1, 2, 3) }
+    );
+
+    var reported: Reported = .{};
+    try testing.expect(vm.runEndProcs(Reported.report, reported.data()));
+    try expectInts(&.{14}, try vm.globalGet("$log"));
+}
+
+test "a handler registered while exiting runs next" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    _ = try vm.evalString(mem,
+        \\ $log = []
+        \\ at_exit { $log << 1 }
+        \\ at_exit { $log << 2; at_exit { $log << 3 } }
+    );
+
+    var reported: Reported = .{};
+    try testing.expect(vm.runEndProcs(Reported.report, reported.data()));
+    // 3 was pushed onto the list after 2 popped itself off, so it lands on top of 1
+    // rather than after it. CRuby's head-push list does the same.
+    try expectInts(&.{ 2, 3, 1 }, try vm.globalGet("$log"));
+}
+
+test "a handler that raises is reported once and does not cancel the others" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    _ = try vm.evalString(mem,
+        \\ $log = []
+        \\ at_exit { $log << 1 }
+        \\ at_exit { raise "boom" }
+        \\ at_exit { $log << 3 }
+    );
+
+    var reported: Reported = .{};
+    try testing.expect(!vm.runEndProcs(Reported.report, reported.data()));
+    try testing.expectEqual(@as(usize, 1), reported.count);
+    try expectInts(&.{ 3, 1 }, try vm.globalGet("$log"));
+
+    // Reported, not left standing: the exception that ended the program is what
+    // `errinfo` has to still hold once teardown is over.
+    try testing.expectEqual(Value.qnil, vm.runtime().errinfo);
+}
+
+test "at_exit needs a block, and answers the Proc it registered" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const ex = try vm.expectRaises(mem, vm.eArgumentError(), "at_exit");
+    try testing.expectEqualStrings("called without a block", ex.getMessage().?.slice());
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "at_exit { }.is_a?(Proc)"));
 }

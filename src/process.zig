@@ -276,6 +276,10 @@ pub const Process = struct {
         return try self.vm.rt.ensure(b_proc, data1, e_proc, data2);
     }
 
+    pub fn runEndProcs(self: *Process, report: RescueFn, data: Value) bool {
+        return self.vm.rt.runEndProcs(report, data);
+    }
+
     pub fn rescueISeq(self: *Process, iseq: Value, e_proc: RescueFn, data2: Value) !Value {
         return self.vm.eval(iseq) catch |err| {
             if (err != error.RubyException) return err;

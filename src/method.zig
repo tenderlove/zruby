@@ -368,6 +368,13 @@ pub const RCRef = struct {
     }
 };
 
+pub fn primitiveSetEndProc(rt: *Runtime, blk: Value) Error!Value {
+    if (!blk.isLayout(.block)) {
+        return rt.raisef(rt.eTypeError, "wrong argument type {s} (expected Proc)", .{rt.nameOfClassOf(blk)});
+    }
+    return rt.setEndProc(blk);
+}
+
 pub fn primitiveCallerCref(rt: *Runtime) Error!Value {
     return rt.vm.callerScopeCref() orelse rt.top_cref;
 }
