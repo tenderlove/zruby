@@ -24,22 +24,22 @@ pub const Process = struct {
 
     pub fn init(mem: std.mem.Allocator) !*Process {
         if (!@import("builtin").is_test) @compileError("use initWithEnviron outside tests");
-        return initWithEnviron(mem, std.testing.environ);
+        return initWithEnviron(mem, std.testing.io, std.testing.environ);
     }
 
     pub fn initWithGc(mem: std.mem.Allocator, gc: *Gc) !*Process {
         if (!@import("builtin").is_test) @compileError("use initWithEnviron outside tests");
-        return initWithEnvironAndGc(mem, std.testing.environ, gc);
+        return initWithEnvironAndGc(mem, std.testing.io, std.testing.environ, gc);
     }
 
-    pub fn initWithEnviron(mem: std.mem.Allocator, environ: std.process.Environ) !*Process {
+    pub fn initWithEnviron(mem: std.mem.Allocator, io: std.Io, environ: std.process.Environ) !*Process {
         const gc = try Gc.init(mem);
         errdefer gc.deinit(mem);
 
-        return initWithEnvironAndGc(mem, environ, gc);
+        return initWithEnvironAndGc(mem, io, environ, gc);
     }
 
-    fn initWithEnvironAndGc(mem: std.mem.Allocator, environ: std.process.Environ, gc: *Gc) !*Process {
+    fn initWithEnvironAndGc(mem: std.mem.Allocator, io: std.Io, environ: std.process.Environ, gc: *Gc) !*Process {
         const self = try mem.create(Process);
         errdefer mem.destroy(self);
 
@@ -48,6 +48,7 @@ pub const Process = struct {
 
         const rt = try Runtime.init(mem, heap);
         errdefer rt.deinit();
+        rt.io = io;
 
         const vm = try VM.initWithEnviron(mem, rt);
         self.* = .{ .vm = vm };

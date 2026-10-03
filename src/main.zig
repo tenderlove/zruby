@@ -161,7 +161,7 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, 
         std.process.exit(1);
     }
 
-    const proc = try Process.initWithEnviron(alloc, environ);
+    const proc = try Process.initWithEnviron(alloc, io, environ);
     const ascii_opts = ascii_printer.Options{ .origins = origins, .memory_ssa = memory_ssa };
 
     if (res.args.hir != 0 or res.args.@"live-ranges" != 0 or res.args.regalloc != 0) {
@@ -265,7 +265,7 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
 
-    const vm = try Process.initWithEnviron(gpa, environ);
+    const vm = try Process.initWithEnviron(gpa, io, environ);
     defer vm.deinit(gpa);
 
     // In the order given, before the program can read `$LOAD_PATH` or require anything.

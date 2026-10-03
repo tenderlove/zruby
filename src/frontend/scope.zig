@@ -188,6 +188,10 @@ pub const Scope = struct {
         }
     }
 
+    pub fn readSelf(self: *Scope) !*Insn {
+        return try self.readVariable("self", self.currentBlock());
+    }
+
     pub fn insnCount(self: *Scope) usize {
         var count: usize = 0;
         for (self.blocks.items) |block| {

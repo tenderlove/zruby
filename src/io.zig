@@ -367,6 +367,65 @@ pub fn builtinDirGetwd(rt: *Runtime) Error!Value {
     return rt.newString(dir);
 }
 
+/// `Primitive.rb_f_backquote(cmd)` -> everything `cmd` writes to its stdout.
+///
+/// FIXME: Always through `/bin/sh -c`
+pub fn builtinBackquote(rt: *Runtime, cmd: Value) Error!Value {
+    if (!cmd.isString()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(cmd)});
+
+    const scope = rt.newScope();
+    defer scope.release();
+    const cmd_h = scope.hold(RString, cmd);
+
+    var attempt: u8 = 0;
+    var child = while (true) {
+        // Re-derived each pass: `gcForFd` below may move the String. `spawn` itself
+        // copies argv out before it allocates anything.
+        const argv = [_][]const u8{ "/bin/sh", "-c", cmd_h.ptr().slice() };
+        break std.process.spawn(rt.io, .{
+            .argv = &argv,
+            .stdout = .pipe,
+            // What `ENV` answers, rather than the environment Zig captured at startup.
+            .environ_map = &rt.environ_map,
+        }) catch |err| switch (err) {
+            error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => {
+                if (attempt < 3) {
+                    attempt += 1;
+                    rt.gcForFd();
+                    continue;
+                }
+                return rt.raisef(rt.eIOError, "cannot spawn {s} ({s})", .{ cmd_h.ptr().slice(), @errorName(err) });
+            },
+            else => return rt.raisef(rt.eIOError, "cannot spawn {s} ({s})", .{ cmd_h.ptr().slice(), @errorName(err) }),
+        };
+    };
+    defer {
+        // `wait` blocks in `waitpid`, so first park until the child has exited and the
+        // reap is instant. A park that fails just means blocking here instead.
+        rt.scheduler.parkOnExit(child.id.?) catch {};
+        _ = child.wait(rt.io) catch {};
+    }
+
+    // The fd is ours from here: `wait` closes whatever `child.stdout` still holds, which
+    // would be the RIO's fd out from under it.
+    const fd = child.stdout.?.handle;
+    child.stdout = null;
+    var wrapped = false;
+    errdefer if (!wrapped) {
+        _ = std.c.close(fd);
+    };
+
+    // Only our end goes non-blocking: the child's stdout is a separate file
+    // description and stays the blocking one it expects.
+    setNonblock(fd) catch return rt.raiseWith(rt.eIOError, "could not set O_NONBLOCK on pipe");
+
+    const port = scope.hold(RIO, try RIO.init(rt, rt.cIO, fd, true));
+    wrapped = true;
+    defer port.ptr().closeFd();
+
+    return builtinIoRead(rt, port.get());
+}
+
 fn tuple(rt: *Runtime, items: []const Value) Error!Value {
     const arr = try RArray.init(rt, items.len, rt.cArray);
     for (items) |v| arr.cast(RArray).pushPresized(rt.heap, v);
@@ -771,4 +830,53 @@ test "File.realpath resolves symlinks and `..` through the file system" {
     _ = try vm.expectRaises(mem, vm.eIOError(), "File.realpath(\"\")");
     _ = try vm.expectRaises(mem, vm.eIOError(), "File.realpath(\"~\")");
     _ = try vm.expectRaises(mem, vm.eTypeError(), "File.realpath(42)");
+}
+
+test "backticks answer the command's stdout" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqualStrings("hello\n", (try vm.evalString(mem, "`echo hello`")).cast(RString).slice());
+    try testing.expectEqualStrings("hi there\n", (try vm.evalString(mem,
+        \\x = "hi"
+        \\%x(echo #{x} there)
+    )).cast(RString).slice());
+    // A failing command still answers what it wrote.
+    try testing.expectEqualStrings("out\n", (try vm.evalString(mem, "`echo out; echo err >/dev/null; exit 3`")).cast(RString).slice());
+    // Bigger than a pipe buffer, so the read has to park and come back.
+    try expectInts(&.{200000}, try vm.evalString(mem, "[`yes | head -c 200000`.size]"));
+}
+
+test "backticks hand the child what ENV holds" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try vm.setEnv("ZRUBY_BACKTICK_TEST", "from-env");
+    try testing.expectEqualStrings("from-env\n", (try vm.evalString(mem, "`echo $ZRUBY_BACKTICK_TEST`")).cast(RString).slice());
+}
+
+test "other threads keep running while backticks wait on the child" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // The child closes its stdout and keeps running, so the read sees EOF at once and
+    // the wait for the exit is what takes the time. The main thread counts how many
+    // commands of its own it gets through meanwhile: a parked wait leaves it the whole
+    // 0.3s, a `waitpid` that blocked the OS thread would freeze it after a couple.
+    const n = try vm.evalString(mem,
+        \\$done = false
+        \\t = Thread.new { `exec >&-; sleep 0.3`; $done = true }
+        \\Thread.pass
+        \\n = 0
+        \\until $done
+        \\  `true`
+        \\  n += 1
+        \\end
+        \\t.join
+        \\n
+    );
+    try testing.expect(n.toInt() >= 10);
 }

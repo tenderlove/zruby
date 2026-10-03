@@ -215,6 +215,7 @@ pub const Compiler = struct {
             c.PM_INTEGER_NODE => try cc.compileIntegerNode(scope, @ptrCast(node)),
             c.PM_INTERPOLATED_REGULAR_EXPRESSION_NODE => try cc.compileInterpolatedRegularExpressionNode(scope, @ptrCast(node)),
             c.PM_INTERPOLATED_STRING_NODE => try cc.compileInterpolatedStringNode(scope, @ptrCast(node)),
+            c.PM_INTERPOLATED_X_STRING_NODE => try cc.compileInterpolatedXStringNode(scope, @ptrCast(node)),
             c.PM_INTERPOLATED_SYMBOL_NODE => try cc.compileInterpolatedSymbolNode(scope, @ptrCast(node)),
             c.PM_LAMBDA_NODE => try cc.compileLambdaNode(scope, @ptrCast(node)),
             c.PM_LOCAL_VARIABLE_AND_WRITE_NODE => try cc.compileLocalVariableAndWriteNode(scope, @ptrCast(node)),
@@ -246,6 +247,7 @@ pub const Compiler = struct {
             c.PM_UNLESS_NODE => try cc.compileUnlessNode(scope, @ptrCast(node)),
             c.PM_UNTIL_NODE => try cc.compileUntilNode(scope, @ptrCast(node)),
             c.PM_WHILE_NODE => try cc.compileWhileNode(scope, @ptrCast(node)),
+            c.PM_X_STRING_NODE => try cc.compileXStringNode(scope, @ptrCast(node)),
             c.PM_YIELD_NODE => try cc.compileYieldNode(scope, @ptrCast(node)),
             else => {
                 std.debug.print("unknown type {s}\n", .{c.pm_node_type_to_str(node.*.type)});
@@ -1133,6 +1135,17 @@ pub const Compiler = struct {
             const r = try scope.pushGetLocal(env, @intCast(i));
             try scope.writeVariable(lname, scope.currentBlock(), r);
         }
+    }
+
+    fn compileXStringNode(self: *Compiler, scope: *Scope, node: *const c.pm_x_string_node_t) !*Insn {
+        const str = try self.compileStaticString(scope, @ptrCast(node));
+        // A backtick literal is a funcall, so a private `` ` `` is reachable from it.
+        return try scope.pushCallWithBlock(try scope.readSelf(), "`", &.{str}, null, .{ .self_call = true });
+    }
+
+    fn compileInterpolatedXStringNode(self: *Compiler, scope: *Scope, node: *const c.pm_interpolated_x_string_node_t) !*Insn {
+        const cmd = try self.compileInterpolationParts(scope, node.*.parts.nodes[0..node.*.parts.size]);
+        return try scope.pushCallWithBlock(try scope.readSelf(), "`", &.{cmd}, null, .{ .self_call = true });
     }
 
     fn compileYieldNode(cc: *Compiler, scope: *Scope, node: *const c.pm_yield_node_t) !*Insn {
@@ -2476,6 +2489,12 @@ pub const Compiler = struct {
             return try scope.pushDup(joined, .string);
         }
 
+        const result = try cc.compileInterpolationParts(scope, parts);
+        if (result.data == .concatstring) return result;
+        return try scope.pushDup(result, .string);
+    }
+
+    fn compileInterpolationParts(cc: *Compiler, scope: *Scope, parts: []const [*c]c.pm_node_t) !*Insn {
         var acc: ?*Insn = null;
         for (parts) |part| {
             const str = if (c.PM_NODE_TYPE(part) == c.PM_STRING_NODE)
@@ -2489,10 +2508,7 @@ pub const Compiler = struct {
 
         // `""` parses as a plain string node, so an empty parts list only turns up
         // for shapes the parser builds oddly; an empty String is still the answer.
-        const result = acc orelse try scope.pushLoadString("", prism.encodingIndexOf(cc.parser));
-
-        if (result.data == .concatstring) return result;
-        return try scope.pushDup(result, .string);
+        return acc orelse try scope.pushLoadString("", prism.encodingIndexOf(cc.parser));
     }
 
     fn compileInterpolatedSymbolNode(self: *Compiler, scope: *Scope, node: *const c.pm_interpolated_symbol_node_t) !*Insn {
@@ -2570,11 +2586,16 @@ pub const Compiler = struct {
     }
 
     fn compileStringNode(cc: *Compiler, scope: *Scope, node: *const c.pm_string_node_t) !*Insn {
-        const str = try scope.pushLoadString(prism.Prism.unwrapString(node), cc.literalEncoding(node.*.base.flags));
+        const str = try cc.compileStaticString(scope, node);
+
         // Prism stamps this from the file's `frozen_string_literal` comment, so a
         // literal that stays mutable needs its own copy on every evaluation.
         if ((node.*.base.flags & c.PM_STRING_FLAGS_FROZEN) != 0) return str;
         return try scope.pushDup(str, .string);
+    }
+
+    fn compileStaticString(self: *Compiler, scope: *Scope, node: *const c.pm_string_node_t) !*Insn {
+        return try scope.pushLoadString(prism.Prism.unwrapString(node), self.literalEncoding(node.*.base.flags));
     }
 
     /// A regexp literal's encoding. Unlike a string's, the source file's encoding

@@ -56,6 +56,31 @@ pub const Reactor = struct {
         self.parked += 1;
     }
 
+    /// Arm a one-shot watch for child `pid` exiting, for `ts`, which is about to park.
+    /// Returns false when there is nothing to wait for
+    pub fn registerExit(self: *Reactor, pid: std.c.pid_t, ts: *ThreadState) !bool {
+        try self.ensureOpen();
+
+        var ev = std.c.Kevent{
+            .ident = @intCast(pid),
+            .filter = std.c.EVFILT.PROC,
+            .flags = std.c.EV.ADD | std.c.EV.ONESHOT,
+            .fflags = std.c.NOTE.EXIT,
+            .data = 0,
+            .udata = @intFromPtr(ts),
+        };
+        const zero = std.c.timespec{ .sec = 0, .nsec = 0 };
+        var none: [0]std.c.Kevent = undefined;
+        const rc = std.c.kevent(self.kq, (&ev)[0..1].ptr, 1, &none, 0, &zero);
+        if (rc < 0) {
+            if (std.c.errno(rc) == .SRCH) return false;
+            return error.ReactorRegisterFailed;
+        }
+
+        self.parked += 1;
+        return true;
+    }
+
     /// Collect ready fds and mark their threads runnable, returning how many woke.
     ///
     /// `block = true` sleeps until at least one is ready — what the scheduler does when

@@ -110,6 +110,15 @@ pub const Scheduler = struct {
         self.yieldToSched();
     }
 
+    /// Park until child `pid` exits, so reaping it does not block every other thread
+    /// in `waitpid`.
+    pub fn parkOnExit(self: *Scheduler, pid: std.c.pid_t) !void {
+        const me = self.current;
+        if (!try self.reactor.registerExit(pid, me)) return;
+        me.status = .io_wait;
+        self.yieldToSched();
+    }
+
     /// The entry a spawned thread's coroutine starts at: run its block, record the
     /// outcome, wake any joiners, and hand control back to the scheduler for good.
     fn threadEntry(_: *coroutine.Context, self_ctx: *coroutine.Context) callconv(.c) noreturn {

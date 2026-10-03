@@ -78,3 +78,12 @@ class Object
     end
   end
 end
+
+module Kernel
+  #: (String) -> String
+  def `(cmd)
+    Primitive.rb_f_backquote(cmd)
+  end
+
+  private :`
+end

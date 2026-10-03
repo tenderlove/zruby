@@ -124,6 +124,9 @@ pub const Runtime = struct {
 
     scheduler: Scheduler = .{},
 
+    /// The host's `std.Io`
+    io: std.Io = undefined,
+
     /// A copy of the environment captured at boot and exposed through `ENV`.
     environ_map: std.process.Environ.Map = undefined,
     environ_initialized: bool = false,
