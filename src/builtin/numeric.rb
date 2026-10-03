@@ -13,6 +13,7 @@ class Integer
   #        | (Float) -> Float
   #   def /: (Integer) -> Integer
   #        | (Float) -> Float
+  #   def ==: (untyped) -> bool
   #   def <: (Integer | Float) -> bool
   #   def >: (Integer | Float) -> bool
   #   def <<: (Integer | Float) -> Integer
@@ -77,6 +78,19 @@ class Integer
     end
   end
 
+  #: (untyped) -> Integer?
+  def <=> other
+    if other.is_a?(Integer) || other.is_a?(Float)
+      if self < other
+        -1
+      elsif self > other
+        1
+      else
+        0
+      end
+    end
+  end
+
   #: () -> Integer
   def succ
     self + 1
@@ -109,6 +123,7 @@ class Float
   #   def -: (Integer | Float) -> Float
   #   def *: (Integer | Float) -> Float
   #   def /: (Integer | Float) -> Float
+  #   def ==: (untyped) -> bool
   #   def <: (Integer | Float) -> bool
   #   def >: (Integer | Float) -> bool
   #   def **: (Integer | Float) -> Float
@@ -126,6 +141,21 @@ class Float
   #: (Integer | Float) -> bool
   def >= other
     !(self < other)
+  end
+
+  # Exact for the same reason `>=` is: a flonum is never NaN, so one of the three
+  # always holds.
+  #: (untyped) -> Integer?
+  def <=> other
+    if other.is_a?(Integer) || other.is_a?(Float)
+      if self < other
+        -1
+      elsif self > other
+        1
+      else
+        0
+      end
+    end
   end
 
   #: () -> String

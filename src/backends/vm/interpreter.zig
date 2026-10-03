@@ -107,6 +107,7 @@ const RCRef = @import("../../method.zig").RCRef;
 const RBlock = @import("../../method.zig").RBlock;
 const method_mod = @import("../../method.zig");
 const object = @import("../../object.zig");
+const compar = @import("../../compar.zig");
 const FieldLayout = @import("../../shape.zig").FieldLayout;
 const runtime_mod = @import("../../runtime.zig");
 const Runtime = @import("../../runtime.zig").Runtime;
@@ -916,15 +917,20 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
-            .coerce_to => {
-                const x: GuardType = @bitCast(v.words[pc]);
+            .checktype => {
+                const x: CheckType = @bitCast(v.words[pc]);
                 const src = regs[x.src];
-                if (!guardTypeHolds(src, x.types)) {
+                // `negate` flips which answer is the miss. A value whose layout has no
+                // atom is in no set, so it fails a plain check and passes a negated one.
+                if (guardTypeHolds(src, x.types) == x.negate) {
                     self.ec.sp = sp;
-                    const err = self.rt.raisef(self.rt.eTypeError, "no implicit conversion of {s} into {s}", .{
-                        self.rt.nameOfClassOf(src),
-                        coerceTargetName(x.types),
-                    });
+                    const err = switch (x.reason) {
+                        .implicit_conversion => self.rt.raisef(self.rt.eTypeError, "no implicit conversion of {s} into {s}", .{
+                            self.rt.nameOfClassOf(src),
+                            coerceTargetName(x.types),
+                        }),
+                        .cmp_failed => compar.cmperr(self.rt, regs[x.lhs], regs[x.rhs]),
+                    };
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.opAt(pc);
                 }
@@ -942,6 +948,14 @@ pub const VM = struct {
                 const sum = lhs.toInt() + rhs.toInt();
                 std.debug.assert(Value.fixnumFits(sum));
                 regs[x.dst] = Value.fromInt(sum);
+                pc += 1;
+                continue :vm v.opAt(pc);
+            },
+            .fixsign => {
+                const x: Mov = @bitCast(v.words[pc]);
+                const src = regs[x.src];
+                std.debug.assert(src.isFixnum());
+                regs[x.dst] = Value.fromInt(std.math.sign(src.toInt()));
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
@@ -2645,6 +2659,17 @@ fn buildRegexp(rt: *Runtime, joined: Value, options: regexp.Options) RtError!Val
 const op_count = @typeInfo(Op).@"enum".field_names.len;
 
 pub const Mov = packed struct(u64) { op: Op, dst: u8, src: u8, _pad: u40 = 0 };
+pub const CheckType = packed struct(u64) {
+    op: Op,
+    dst: u8,
+    src: u8,
+    types: object.TypeSet.Bits,
+    negate: bool,
+    reason: ir.CheckReason,
+    lhs: u8,
+    rhs: u8,
+    _pad: @Int(.unsigned, 64 - 8 * 5 - 1 - @bitSizeOf(ir.CheckReason) - @bitSizeOf(object.TypeSet.Bits)) = 0,
+};
 pub const GuardType = packed struct(u64) { op: Op, dst: u8, src: u8, types: object.TypeSet.Bits, _pad: @Int(.unsigned, 40 - @bitSizeOf(object.TypeSet.Bits)) = 0 };
 
 /// Whether a `guardtype` holds. Deliberately `noinline`: `run` is one huge
@@ -2775,9 +2800,10 @@ pub const Encoded = union(Op) {
     eql: Eql,
     istype: GuardType,
     guardtype: GuardType,
-    coerce_to: GuardType,
+    checktype: CheckType,
     fixadd: Eql,
     fixaddi: FixnumAddImm,
+    fixsign: Mov,
     defmethod: Def,
     defsmethod: DefS,
     defmodule: DefModule,
@@ -2863,9 +2889,10 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .intern => .{ .intern = @bitCast(word) },
         .istype => .{ .istype = @bitCast(word) },
         .guardtype => .{ .guardtype = @bitCast(word) },
-        .coerce_to => .{ .coerce_to = @bitCast(word) },
+        .checktype => .{ .checktype = @bitCast(word) },
         .fixadd => .{ .fixadd = @bitCast(word) },
         .fixaddi => .{ .fixaddi = @bitCast(word) },
+        .fixsign => .{ .fixsign = @bitCast(word) },
         .defmethod => .{ .defmethod = @bitCast(word) },
         .defsmethod => .{ .defsmethod = @bitCast(word) },
         .defmodule => .{ .defmodule = @bitCast(word) },
@@ -3089,7 +3116,17 @@ const Pools = struct {
             }),
             .istype => |x| @bitCast(GuardType{ .op = .istype, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .types = x.types.toBits() }),
             .guardtype => |x| @bitCast(GuardType{ .op = .guardtype, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .types = x.types.toBits() }),
-            .coerce_to => |x| @bitCast(GuardType{ .op = .coerce_to, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .types = x.types.toBits() }),
+            .checktype => |x| @bitCast(CheckType{
+                .op = .checktype,
+                .dst = try p.reg(x.dst),
+                .src = try p.reg(x.src),
+                .types = x.types.toBits(),
+                .negate = x.negate,
+                .reason = x.reason,
+                .lhs = try p.reg(x.lhs),
+                .rhs = try p.reg(x.rhs),
+            }),
+            .fixsign => |x| @bitCast(Mov{ .op = .fixsign, .dst = try p.reg(x.dst), .src = try p.reg(x.src) }),
             .fixadd => |x| @bitCast(Eql{
                 .op = .fixadd,
                 .dst = try p.reg(x.dst),
@@ -3696,7 +3733,8 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
         .intern => |x| .{ .intern = .{ .dst = x.dst, .src = x.src } },
         .istype => |x| .{ .istype = .{ .dst = x.dst, .src = x.src, .types = .fromBits(x.types) } },
         .guardtype => |x| .{ .guardtype = .{ .dst = x.dst, .src = x.src, .types = .fromBits(x.types) } },
-        .coerce_to => |x| .{ .coerce_to = .{ .dst = x.dst, .src = x.src, .types = .fromBits(x.types) } },
+        .checktype => |x| .{ .checktype = .{ .dst = x.dst, .src = x.src, .types = .fromBits(x.types), .negate = x.negate, .reason = x.reason, .lhs = x.lhs, .rhs = x.rhs } },
+        .fixsign => |x| .{ .fixsign = .{ .dst = x.dst, .src = x.src } },
         .fixadd => |x| .{ .fixadd = .{ .dst = x.dst, .lhs = x.lhs, .rhs = x.rhs } },
         .fixaddi => |x| .{ .fixaddi = .{ .dst = x.dst, .src = x.src, .imm = x.imm } },
         .ldrcbase => |x| .{ .ldrcbase = .{ .dst = x.dst, .cref = x.cref } },
@@ -4244,7 +4282,9 @@ test "every instruction survives a trip through the ISeq" {
         .{ .eql = .{ .dst = 1, .lhs = 2, .rhs = 3 } },
         .{ .istype = .{ .dst = 1, .src = 2, .types = types } },
         .{ .guardtype = .{ .dst = 1, .src = 2, .types = types } },
-        .{ .coerce_to = .{ .dst = 1, .src = 2, .types = types } },
+        .{ .checktype = .{ .dst = 1, .src = 2, .types = types, .negate = false, .reason = .implicit_conversion, .lhs = 2, .rhs = 2 } },
+        .{ .checktype = .{ .dst = 1, .src = 2, .types = types, .negate = true, .reason = .cmp_failed, .lhs = 3, .rhs = 4 } },
+        .{ .fixsign = .{ .dst = 1, .src = 2 } },
         .{ .fixadd = .{ .dst = 1, .lhs = 2, .rhs = 3 } },
         .{ .fixaddi = .{ .dst = 1, .src = 2, .imm = -9 } },
         .{ .defmethod = .{ .cref = 1, .name = "meth", .child = 5 } },

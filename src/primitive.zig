@@ -9,6 +9,7 @@ const RObject = @import("object.zig").RObject;
 const RString = @import("string.zig").RString;
 const method = @import("method.zig");
 const io = @import("io.zig");
+const compar = @import("compar.zig");
 const load = @import("load.zig");
 const encoding = @import("encoding.zig");
 const coderange = @import("encoding/coderange.zig");
@@ -60,6 +61,7 @@ pub const table = [_]Builtin{
     Builtin.of("rb_file_realpath", io.builtinFileRealpath, .initOne(.string)),
     Builtin.of("rb_dir_getwd", io.builtinDirGetwd, .initOne(.string)),
     Builtin.of("rb_f_backquote", io.builtinBackquote, .initOne(.string)),
+    Builtin.of("rb_cmpint", compar.builtinCmpint, .initOne(.fixnum)),
     Builtin.of("rb_process_ids", io.builtinProcessIds, .top),
     Builtin.of("rb_group_member", io.builtinGroupMember, .top),
     Builtin.of("rb_builtin_str_ends_with_nl", io.builtinStrEndsWithNl, .top),
@@ -126,6 +128,12 @@ pub const Inlined = enum {
 
     rb_builtin_alen,
 
+    rb_builtin_is_fixnum,
+
+    rb_builtin_fixsign,
+
+    rb_ensure_cmp,
+
     pub fn lookup(name: []const u8) ?Inlined {
         return std.meta.stringToEnum(Inlined, name);
     }
@@ -133,8 +141,9 @@ pub const Inlined = enum {
     /// Argument count, counting an explicit `self` if the primitive takes one.
     pub fn arity(self: Inlined) u8 {
         return switch (self) {
-            .rb_builtin_alen, .rb_builtin_fixnum_inc, .rb_builtin_is_string, .rb_builtin_is_array => 1,
+            .rb_builtin_alen, .rb_builtin_fixnum_inc, .rb_builtin_is_string, .rb_builtin_is_array, .rb_builtin_is_fixnum, .rb_builtin_fixsign => 1,
             .rb_builtin_eql => 2,
+            .rb_ensure_cmp => 3,
         };
     }
 };

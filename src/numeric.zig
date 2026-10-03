@@ -13,6 +13,7 @@ pub const RNumeric = struct {
         try rt.defineMethod(rt.cInteger, "-", intMinus);
         try rt.defineMethod(rt.cInteger, "*", intMul);
         try rt.defineMethod(rt.cInteger, "/", intDiv);
+        try rt.defineMethod(rt.cInteger, "==", intEq);
         try rt.defineMethod(rt.cInteger, "<", intLt);
         try rt.defineMethod(rt.cInteger, ">", intGt);
         try rt.defineMethod(rt.cInteger, "<<", intLShift);
@@ -25,6 +26,7 @@ pub const RNumeric = struct {
         try rt.defineMethod(rt.cFloat, "-", floatMinus);
         try rt.defineMethod(rt.cFloat, "*", floatMul);
         try rt.defineMethod(rt.cFloat, "/", floatDiv);
+        try rt.defineMethod(rt.cFloat, "==", floatEq);
         try rt.defineMethod(rt.cFloat, "<", floatLt);
         try rt.defineMethod(rt.cFloat, ">", floatGt);
         try rt.defineMethod(rt.cFloat, "**", floatPow);
@@ -65,6 +67,12 @@ pub const RNumeric = struct {
             return boxInt(@divFloor(@as(i128, recv.toInt()), b));
         }
         return coerceError(rt, a, "Integer");
+    }
+
+    fn intEq(_: *Runtime, recv: Value, a: Value) Error!Value {
+        if (a.isFixnum()) return Value.fromBool(recv.toInt() == a.toInt());
+        if (a.isFlonum()) return Value.fromBool(intToF64(recv) == a.flonumToDouble());
+        return Value.qfalse;
     }
 
     fn intLt(rt: *Runtime, recv: Value, a: Value) Error!Value {
@@ -191,6 +199,12 @@ pub const RNumeric = struct {
         return newFloat(recv.flonumToDouble() / (try argToF64(rt, a)));
     }
 
+    fn floatEq(_: *Runtime, recv: Value, a: Value) Error!Value {
+        if (a.isFlonum()) return Value.fromBool(recv.flonumToDouble() == a.flonumToDouble());
+        if (a.isFixnum()) return Value.fromBool(recv.flonumToDouble() == intToF64(a));
+        return Value.qfalse;
+    }
+
     fn floatLt(rt: *Runtime, recv: Value, a: Value) Error!Value {
         return Value.fromBool(recv.flonumToDouble() < (try argToF64(rt, a)));
     }
@@ -207,17 +221,21 @@ pub const RNumeric = struct {
     }
 
     fn floatToS(rt: *Runtime, recv: Value) Error!Value {
-        // Ruby's Float#to_s is the shortest round-tripping decimal, always with a
-        // decimal point (`1.0`, not `1`). `newString` copies, so the stack buffer
-        // is fine to hand it.
-        const d = recv.flonumToDouble();
-        var buf: [64]u8 = undefined;
-        const s = std.fmt.bufPrint(&buf, "{d}", .{d}) catch unreachable;
+        // `newString` copies, so the stack buffer is fine to hand it.
+        var buf: [66]u8 = undefined;
+        return rt.newString(formatFloat(&buf, recv.flonumToDouble()));
+    }
+
+    /// Ruby's Float#to_s: the shortest round-tripping decimal, always with a decimal
+    /// point (`1.0`, not `1`).
+    pub fn formatFloat(buf: *[66]u8, d: f64) []const u8 {
+        const s = std.fmt.bufPrint(buf[0..64], "{d}", .{d}) catch unreachable;
         if (std.mem.indexOfAny(u8, s, ".eEni") == null) {
-            var padded: [66]u8 = undefined;
-            return rt.newString(std.fmt.bufPrint(&padded, "{s}.0", .{s}) catch unreachable);
+            buf[s.len] = '.';
+            buf[s.len + 1] = '0';
+            return buf[0 .. s.len + 2];
         }
-        return rt.newString(s);
+        return s;
     }
 
     fn floatToI(_: *Runtime, recv: Value) Error!Value {

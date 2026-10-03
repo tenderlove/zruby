@@ -13,6 +13,23 @@ pub const OriginId = source.OriginId;
 
 pub const InstructionList = std.DoublyLinkedList;
 
+/// What a failed `checktype` raises.
+pub const CheckReason = enum(u6) {
+    /// `TypeError: no implicit conversion of X into Integer` — `Primitive.coerce_to`.
+    implicit_conversion,
+    /// `ArgumentError: comparison of A with B failed: comparator returned nil`, naming
+    /// `lhs` and `rhs` — `Primitive.rb_ensure_cmp`, CRuby's `ensure_cmp`.
+    cmp_failed,
+
+    /// Whether the message names `lhs`/`rhs`, so the instruction carries them.
+    pub fn takesOperands(self: CheckReason) bool {
+        return switch (self) {
+            .implicit_conversion => false,
+            .cmp_failed => true,
+        };
+    }
+};
+
 /// Dispatch metadata for a `call` instruction. Built once at the call site and
 /// handed to the constructor — never patched in after the fact.
 pub const CallFlags = struct {
@@ -61,6 +78,7 @@ pub const InstructionName = enum {
     invokebuiltin,
     fixnum_add,
     fixnum_add_imm,
+    fixsign,
     getparam,
     param_layout,
     param_given,
@@ -106,7 +124,7 @@ pub const InstructionName = enum {
     tst,
     istype,
     guardtype,
-    coerce_to,
+    checktype,
     gte,
     gt,
     lte,
@@ -314,6 +332,11 @@ pub const Instruction = union(InstructionName) {
     fixnum_add_imm: struct {
         src: *Insn,
         imm: i16,
+    },
+
+    /// The sign of a Fixnum: -1, 0 or 1. `in` must already be known to be one.
+    fixsign: struct {
+        in: *Insn,
     },
 
     getparam: struct {
@@ -525,9 +548,14 @@ pub const Instruction = union(InstructionName) {
         types: TypeSet,
     },
 
-    coerce_to: struct {
+    /// A `guardtype` that raises instead of asserting
+    checktype: struct {
         in: *Insn,
         types: TypeSet,
+        negate: bool = false,
+        reason: CheckReason,
+        lhs: ?*Insn = null,
+        rhs: ?*Insn = null,
     },
 
     gte: struct {
@@ -685,6 +713,7 @@ pub const Instruction = union(InstructionName) {
             .guardtype,
             .fixnum_add,
             .fixnum_add_imm,
+            .fixsign,
             .loadstr,
             .loadencoding,
             .loadregexp,
@@ -739,9 +768,9 @@ pub const Instruction = union(InstructionName) {
             // Raises `LocalJumpError`, which is what keeps it critical.
             .checkblock => Effect.writeOnly(.Raise),
 
-            // Raises `TypeError` on a value outside the coerced set, which is what
-            // keeps a coercion whose result goes unused from being dropped.
-            .coerce_to => Effect.writeOnly(.Raise),
+            // Raises on a miss, which is what keeps a check whose result goes unused
+            // from being dropped. Building the message calls no Ruby.
+            .checktype => Effect.writeOnly(.Raise),
 
             // Defining a method allocates the entry and can `Raise` — FrozenError
             // on a frozen class, and the `method_added` hook is arbitrary Ruby, so

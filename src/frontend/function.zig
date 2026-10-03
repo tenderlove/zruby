@@ -1169,11 +1169,11 @@ pub const Function = struct {
                     .call => |c| if (c.flags.super or c.flags.has_forward) return false,
                     // Frame reads the splice replaces, and ordinary instructions.
                     .alen, .aset, .aget, .hset, .hget, .cset, .cget, .eql, .checkblock, .blockself, .invokeblock, .invokebuiltin,
-                    .fixnum_add, .fixnum_add_imm, .getparam, .get_ep, .getlocal, .setlocal, .get_global, .set_global,
+                    .fixnum_add, .fixnum_add_imm, .fixsign, .getparam, .get_ep, .getlocal, .setlocal, .get_global, .set_global,
                     .getiv, .setiv, .get_constant, .set_constant, .loadi, .loadfloat, .loadstr,
                     .loadencoding, .loadregexp, .toregexp, .dup, .anytostring, .concatstring, .loadsym,
                     .loadnil, .loadtrue, .loadfalse, .loadfrozencore, .loadrootcbase, .loadcref, .loadblock, .block_given,
-                    .new_hash, .new_array, .newrange, .phi, .tst, .istype, .guardtype, .coerce_to,
+                    .new_hash, .new_array, .newrange, .phi, .tst, .istype, .guardtype, .checktype,
                     .gte, .gt, .lte, .lt, .not, .intern, .jump, .cond,
                     => {},
                 }
@@ -2844,8 +2844,8 @@ test "Primitive.rb_builtin_eql lowers to an eql with no dispatch left" {
     } }).clobbersRegisters());
 }
 
-// The point of `coerce_to`: it narrows its result in the lattice (like a
-// `guardtype`) but raises `TypeError` rather than crashing on a miss, so the
+// The point of `coerce_to`: its `checktype` narrows the result in the lattice (like
+// a `guardtype`) but raises `TypeError` rather than crashing on a miss, so the
 // dispatches after it can fold even though the argument arrived untyped.
 test "coerce_to narrows its result so the comparison folds" {
     const allocator = std.testing.allocator;
@@ -2868,9 +2868,11 @@ test "coerce_to narrows its result so the comparison folds" {
         var iter = b.instructionIter(.{});
         while (iter.next()) |insn| {
             switch (insn.data) {
-                .coerce_to => |x| {
+                .checktype => |x| {
                     coerces += 1;
                     try std.testing.expect(x.types.isOnly(.fixnum));
+                    try std.testing.expect(!x.negate);
+                    try std.testing.expectEqual(ir.CheckReason.implicit_conversion, x.reason);
                 },
                 .lt => lts += 1,
                 .call => calls += 1,
@@ -2910,11 +2912,70 @@ test "an is_a? guard plus a coerce folds the fixnum arm and leaves the fallback"
     // `is_a?(Integer)` lowered to `istype`, the coerce narrowed `other`, and
     // `self <= other` folded to `.lte`.
     try std.testing.expectEqual(1, countInsnsOf(body, .istype));
-    try std.testing.expectEqual(1, countInsnsOf(body, .coerce_to));
+    try std.testing.expectEqual(1, countInsnsOf(body, .checktype));
     try std.testing.expectEqual(1, countInsnsOf(body, .lte));
     // The else arm's `self < other` sees an untyped `other`, so it stays a
     // dispatch — exactly the polymorphic path that handles Floats.
     try std.testing.expectEqual(1, countInsnsOf(body, .call));
+}
+
+test "rb_ensure_cmp and fixsign split rb_cmpint into a fast and a slow arm" {
+    const allocator = std.testing.allocator;
+
+    const cfg = try compileBuiltinScope(allocator, "<rbs:test>",
+        \\ def gt other
+        \\   c = Primitive.rb_ensure_cmp(self <=> other, self, other)
+        \\   c = Primitive.rb_builtin_is_fixnum(c) ? Primitive.rb_builtin_fixsign(c) : Primitive.rb_cmpint(c, self, other)
+        \\   c > 0
+        \\ end
+    );
+    defer cfg.deinit();
+
+    const body = cfg.children[0];
+
+    var checks: usize = 0;
+    for (body.blockList()) |b| {
+        var iter = b.instructionIter(.{});
+        while (iter.next()) |insn| switch (insn.data) {
+            .checktype => |x| {
+                checks += 1;
+                try std.testing.expect(x.negate);
+                try std.testing.expect(x.types.isOnly(.nil));
+                try std.testing.expectEqual(ir.CheckReason.cmp_failed, x.reason);
+                try std.testing.expect(x.lhs != null and x.rhs != null);
+            },
+            else => {},
+        };
+    }
+    try std.testing.expectEqual(1, checks);
+    try std.testing.expectEqual(1, countInsnsOf(body, .istype));
+    try std.testing.expectEqual(1, countInsnsOf(body, .fixsign));
+    try std.testing.expectEqual(1, countInsnsOf(body, .invokebuiltin));
+    // Both arms answer a Fixnum, so `> 0` is the plain comparison.
+    try std.testing.expectEqual(1, countInsnsOf(body, .gt));
+}
+
+// With `Integer#<=>` answering `Integer?`, the negated check leaves a Fixnum: the
+// `istype` folds, and the slow arm goes with it.
+test "a <=> known to answer Integer? keeps only the fixsign arm" {
+    const allocator = std.testing.allocator;
+
+    const cfg = try compileBuiltinScope(allocator, "<rbs:test>",
+        \\ # @rbs self: Integer
+        \\ def gt other
+        \\   c = Primitive.rb_ensure_cmp(self <=> other, self, other)
+        \\   c = Primitive.rb_builtin_is_fixnum(c) ? Primitive.rb_builtin_fixsign(c) : Primitive.rb_cmpint(c, self, other)
+        \\   c > 0
+        \\ end
+    );
+    defer cfg.deinit();
+
+    const body = cfg.children[0];
+    try std.testing.expectEqual(1, countInsnsOf(body, .checktype));
+    try std.testing.expectEqual(0, countInsnsOf(body, .istype));
+    try std.testing.expectEqual(1, countInsnsOf(body, .fixsign));
+    try std.testing.expectEqual(0, countInsnsOf(body, .invokebuiltin));
+    try std.testing.expectEqual(1, countInsnsOf(body, .gt));
 }
 
 test "break with value flows into the loop exit via a phi" {

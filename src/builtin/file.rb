@@ -44,6 +44,8 @@ class File < IO
   end
 
   class Stat
+    include Comparable
+
     S_IFMT = 0o170000
     S_IFREG = 0o100000
     S_IFDIR = 0o040000

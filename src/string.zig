@@ -111,6 +111,15 @@ pub const RString = struct {
         return Value.fromBool(eqlBytes(recv, other));
     }
 
+    fn strCmp(_: *Runtime, recv: Value, other: Value) Error!Value {
+        if (!other.isString()) return Value.qnil;
+        return Value.fromInt(switch (std.mem.order(u8, recv.cast(RString).slice(), other.cast(RString).slice())) {
+            .lt => -1,
+            .eq => 0,
+            .gt => 1,
+        });
+    }
+
     /// `rb_str_eql_internal`: same length, comparable encodings, same bytes.
     /// The encoding check is what makes `"\xff".b != "\xff".force_encoding("UTF-8")`
     /// — two strings with identical bytes that do not mean the same thing.
@@ -413,6 +422,7 @@ pub const RString = struct {
         try rt.defineMethod(rt.cString, "hash", strHash);
         try rt.defineMethod(rt.cString, "eql?", strEql);
         try rt.defineMethod(rt.cString, "==", strEql);
+        try rt.defineMethod(rt.cString, "<=>", strCmp);
         try rt.defineMethod(rt.cString, "%", strFormat);
         try rt.defineMethod(rt.cString, "+", strPlus);
         try rt.defineMethod(rt.cString, "+@", strUplus);

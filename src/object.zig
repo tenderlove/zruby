@@ -130,6 +130,10 @@ pub const TypeSet = struct {
         return .{ .atoms = self.atoms.intersectWith(other.atoms) };
     }
 
+    pub fn without(self: TypeSet, other: TypeSet) TypeSet {
+        return .{ .atoms = self.atoms.differenceWith(other.atoms) };
+    }
+
     pub fn eql(self: TypeSet, other: TypeSet) bool {
         return self.atoms.eql(other.atoms);
     }

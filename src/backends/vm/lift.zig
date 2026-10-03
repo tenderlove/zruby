@@ -569,7 +569,11 @@ const Lifter = struct {
             .lt => try scope.pushLt(args[0], args[1]),
             .istype => |x| try scope.pushIsTypeSet(args[0], x.types),
             .guardtype => |x| try scope.pushGuardType(args[0], x.types),
-            .coerce_to => |x| try scope.pushCoerceTo(args[0], x.types),
+            .checktype => |x| if (x.reason.takesOperands())
+                try scope.pushCheckType(args[0], x.types, x.negate, x.reason, args[1], args[2])
+            else
+                try scope.pushCheckType(args[0], x.types, x.negate, x.reason, null, null),
+            .fixsign => try scope.pushFixSign(args[0]),
             .fixadd => try scope.pushFixnumAdd(args[0], args[1]),
             .fixaddi => |x| try scope.pushFixnumAddImm(args[0], x.imm),
 

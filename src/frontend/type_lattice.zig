@@ -164,7 +164,7 @@ fn transfer(insn: *Insn, types: []const TypeSet, trusted: bool, returns: ReturnT
     return switch (insn.data) {
         // `loadi` lowers through `fixnum()`, and `fixaddi` asserts the sum still
         // fits — prizm has no bignum to fall out to.
-        .alen, .loadi, .fixnum_add, .fixnum_add_imm => .initOne(.fixnum),
+        .alen, .loadi, .fixnum_add, .fixnum_add_imm, .fixsign => .initOne(.fixnum),
         .loadfloat => .initOne(.flonum),
         // `anytostring` is `rb_obj_as_string_result`: a String or nothing.
         .loadstr, .anytostring, .concatstring => .initOne(.string),
@@ -200,7 +200,10 @@ fn transfer(insn: *Insn, types: []const TypeSet, trusted: bool, returns: ReturnT
         },
 
         .guardtype => |x| return types[x.in.resolve().id].intersect(x.types),
-        .coerce_to => |x| return types[x.in.resolve().id].intersect(x.types),
+        .checktype => |x| {
+            const in = types[x.in.resolve().id];
+            return if (x.negate) in.without(x.types) else in.intersect(x.types);
+        },
 
         // `loadblock` reads the frame's block slot, which is nil when the caller
         // passed no block. `param_layout` is not a Ruby value at all — it is a

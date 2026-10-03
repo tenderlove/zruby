@@ -630,8 +630,12 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .guardtype = .{ .in = in, .types = types } });
     }
 
-    pub fn pushCoerceTo(self: *Scope, in: *Insn, types: TypeSet) !*Insn {
-        return try self.pushInsn(.{ .coerce_to = .{ .in = in, .types = types } });
+    pub fn pushCheckType(self: *Scope, in: *Insn, types: TypeSet, negate: bool, reason: ir.CheckReason, lhs: ?*Insn, rhs: ?*Insn) !*Insn {
+        return try self.pushInsn(.{ .checktype = .{ .in = in, .types = types, .negate = negate, .reason = reason, .lhs = lhs, .rhs = rhs } });
+    }
+
+    pub fn pushFixSign(self: *Scope, in: *Insn) !*Insn {
+        return try self.pushInsn(.{ .fixsign = .{ .in = in } });
     }
 
     /// `pushIsType` for a caller that already has the whole set — a reader

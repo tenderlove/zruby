@@ -2077,6 +2077,9 @@ pub const Compiler = struct {
                 .rb_builtin_is_array => try scope.pushIsType(params.items[0], .array),
                 .rb_builtin_eql => try scope.pushEql(params.items[0], params.items[1]),
                 .rb_builtin_alen => try scope.pushAlen(params.items[0]),
+                .rb_builtin_is_fixnum => try scope.pushIsType(params.items[0], .fixnum),
+                .rb_builtin_fixsign => try scope.pushFixSign(params.items[0]),
+                .rb_ensure_cmp => try scope.pushCheckType(params.items[0], .initOne(.nil), true, .cmp_failed, params.items[1], params.items[2]),
             };
         }
 
@@ -2155,7 +2158,7 @@ pub const Compiler = struct {
         };
 
         const in = try cc.compileNode(scope, args[0]);
-        return try scope.pushCoerceTo(in, types);
+        return try scope.pushCheckType(in, types, false, .implicit_conversion, null, null);
     }
 
     fn checkPrimitiveArity(_: *Compiler, name: []const u8, given: usize, want: u8) !void {
