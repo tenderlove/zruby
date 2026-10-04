@@ -18,6 +18,21 @@ class NilClass
   def inspect
     "nil"
   end
+
+  #: (untyped) -> false
+  def &(obj)
+    false
+  end
+
+  #: (untyped) -> bool
+  def |(obj)
+    obj ? true : false
+  end
+
+  #: (untyped) -> bool
+  def ^(obj)
+    obj ? true : false
+  end
 end
 
 class TrueClass
@@ -30,6 +45,21 @@ class TrueClass
   def inspect
     "true"
   end
+
+  #: (untyped) -> bool
+  def &(obj)
+    obj ? true : false
+  end
+
+  #: (untyped) -> true
+  def |(obj)
+    true
+  end
+
+  #: (untyped) -> bool
+  def ^(obj)
+    obj ? false : true
+  end
 end
 
 class FalseClass
@@ -41,6 +71,21 @@ class FalseClass
   #: () -> String
   def inspect
     "false"
+  end
+
+  #: (untyped) -> false
+  def &(obj)
+    false
+  end
+
+  #: (untyped) -> bool
+  def |(obj)
+    obj ? true : false
+  end
+
+  #: (untyped) -> bool
+  def ^(obj)
+    obj ? true : false
   end
 end
 

@@ -276,12 +276,26 @@ pub const RString = struct {
         if (args.len > 1) return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 0..1)", .{args.len});
         const base = if (args.len == 1) try toIndex(rt, args[0]) else 10;
         if (base < 0 or base == 1 or base > 36) return rt.raisef(rt.eArgumentError, "invalid radix {d}", .{base});
-        const n = parseInt(recv.cast(RString).slice(), @intCast(base)) orelse
-            return rt.raiseWith(rt.eNotImplementedError, "String#to_i needs a Bignum");
+        const n = parseInt(recv.cast(RString).slice(), base, false) catch |err| switch (err) {
+            error.TooBig => return rt.raiseWith(rt.eNotImplementedError, "String#to_i needs a Bignum"),
+            error.Invalid => unreachable, // only a strict parse refuses
+        };
         return Value.fromInt(n);
     }
 
-    fn parseInt(bytes: []const u8, base_arg: u8) ?i64 {
+    pub fn builtinStrToInumStrict(rt: *Runtime, str: Value, base_arg: Value) Error!Value {
+        const base = try toIndex(rt, base_arg);
+        if (base < -36 or base == 1 or base > 36) return rt.raisef(rt.eArgumentError, "invalid radix {d}", .{@abs(base)});
+        const n = parseInt(str.cast(RString).slice(), base, true) catch |err| switch (err) {
+            error.TooBig => return rt.raiseWith(rt.eNotImplementedError, "Integer() needs a Bignum"),
+            error.Invalid => return Value.qnil,
+        };
+        return Value.fromInt(n);
+    }
+
+    const ParseIntError = error{ Invalid, TooBig };
+
+    fn parseInt(bytes: []const u8, base_arg: i64, strict: bool) ParseIntError!i64 {
         var s = bytes;
         while (s.len > 0 and std.ascii.isWhitespace(s[0])) s = s[1..];
         var negative = false;
@@ -290,7 +304,7 @@ pub const RString = struct {
             s = s[1..];
         }
 
-        var base = base_arg;
+        var base: u8 = if (base_arg > 0) @intCast(base_arg) else 0;
         const letter: u8 = if (s.len > 1 and s[0] == '0') std.ascii.toLower(s[1]) else 0;
         if (base == 0) {
             base = switch (letter) {
@@ -299,7 +313,7 @@ pub const RString = struct {
                 'o' => 8,
                 'd' => 10,
                 // A bare leading `0` is octal, but it is a digit, not a prefix.
-                else => if (s.len > 1 and s[0] == '0') 8 else 10,
+                else => if (s.len > 1 and s[0] == '0') 8 else if (base_arg < -1) @intCast(-base_arg) else 10,
             };
             if (std.mem.indexOfScalar(u8, "xbod", letter) != null) s = s[2..];
         } else if (letter == switch (base) {
@@ -313,22 +327,33 @@ pub const RString = struct {
         var mag: u64 = 0;
         var digits: usize = 0;
         var underscore = false;
-        for (s) |c| {
+        var rest: []const u8 = &.{};
+        for (s, 0..) |c, i| {
             if (c == '_') {
                 // Only between digits: not first, and never two in a row.
-                if (digits == 0 or underscore) break;
+                if (digits == 0 or underscore) {
+                    rest = s[i..];
+                    break;
+                }
                 underscore = true;
                 continue;
             }
-            const d = std.fmt.charToDigit(c, base) catch break;
+            const d = std.fmt.charToDigit(c, base) catch {
+                rest = s[i..];
+                break;
+            };
             underscore = false;
             digits += 1;
-            mag = std.math.mul(u64, mag, base) catch return null;
-            mag = std.math.add(u64, mag, d) catch return null;
+            mag = std.math.mul(u64, mag, base) catch return error.TooBig;
+            mag = std.math.add(u64, mag, d) catch return error.TooBig;
+        }
+        if (strict) {
+            if (digits == 0 or underscore) return error.Invalid;
+            for (rest) |c| if (!std.ascii.isWhitespace(c)) return error.Invalid;
         }
 
         const limit: u64 = if (negative) @as(u64, @intCast(-Value.FIXNUM_MIN)) else @intCast(Value.FIXNUM_MAX);
-        if (mag > limit) return null;
+        if (mag > limit) return error.TooBig;
         return if (negative) -@as(i64, @intCast(mag)) else @intCast(mag);
     }
 
@@ -910,4 +935,40 @@ test "String#to_i reads the leading integer the way CRuby does" {
     try testing.expectEqualStrings("invalid radix 1", ex.getMessage().?.slice());
     _ = try vm.expectRaises(mem, vm.eArgumentError(), "\"1\".to_i(37)");
     _ = try vm.expectRaises(mem, vm.eTypeError(), "\"1\".to_i(\"x\")");
+}
+
+test "Integer() parses a String strictly and converts everything else" {
+    const expectInts = @import("array.zig").expectInts;
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try expectInts(&.{ 42, 3, -3, 42, 26, 15, 1000, 35, 3, 3 }, try vm.evalString(mem,
+        \\[Integer(42), Integer(3.99), Integer(-3.99), Integer("  42  "), Integer("0x1A"),
+        \\ Integer("017"), Integer("1_000"), Integer("z", 36), Integer("11", 2), Integer("11", -2)]
+    ));
+    // `to_int` first, then `to_str`, then `to_i`.
+    try expectInts(&.{ 7, 5, 8 }, try vm.evalString(mem,
+        \\a = Object.new; def a.to_int = 7
+        \\b = Object.new; def b.to_str = "0b101"
+        \\c = Object.new; def c.to_i = 8
+        \\[Integer(a), Integer(b), Integer(c)]
+    ));
+
+    // Anything but whitespace around the number is refused, where `to_i` stops short.
+    inline for (.{ "42abc", "", "1__0", "_1", "1_", "4 2", "0x", "12.5", "-" }) |bad| {
+        const ex = try vm.expectRaises(mem, vm.eArgumentError(), "Integer(\"" ++ bad ++ "\")");
+        try testing.expectEqualStrings("invalid value for Integer(): \"" ++ bad ++ "\"", ex.getMessage().?.slice());
+    }
+    const cases = [_]struct { src: []const u8, msg: []const u8 }{
+        .{ .src = "Integer(nil)", .msg = "can't convert nil into Integer" },
+        .{ .src = "Integer(Object.new)", .msg = "can't convert Object into Integer" },
+    };
+    for (cases) |c| {
+        const ex = try vm.expectRaises(mem, vm.eTypeError(), c.src);
+        try testing.expectEqualStrings(c.msg, ex.getMessage().?.slice());
+    }
+    const base = try vm.expectRaises(mem, vm.eArgumentError(), "Integer(42, 16)");
+    try testing.expectEqualStrings("base specified for non string value", base.getMessage().?.slice());
+    _ = try vm.expectRaises(mem, vm.eArgumentError(), "Integer(\"1\", 37)");
 }

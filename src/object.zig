@@ -984,3 +984,16 @@ test "send needs a name, and the name has to be one" {
     try testing.expectEqualStrings("TypeError", (try ary.get(1)).cast(RString).slice());
     try testing.expectEqualStrings("NoMethodError", (try ary.get(2)).cast(RString).slice());
 }
+
+test "true, false and nil answer &, | and ^ by truthiness" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Folded to 1/0 so a whole table checks at once. Unlike `&&`/`||` these are
+    // method calls, so the right side is always evaluated.
+    try @import("array.zig").expectInts(&.{ 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 0, 1, 0 }, try vm.evalString(mem,
+        \\[true & 1, true & nil, true | nil, true ^ 1, true ^ nil, false & 1, false | 1,
+        \\ false | nil, false ^ 1, false ^ nil, nil & 1, nil | 1, nil ^ nil].map { |b| b ? 1 : 0 }
+    ));
+}

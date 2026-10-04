@@ -43,4 +43,35 @@ module Kernel
   end
 
   private :at_exit
+
+  #: (untyped, ?Integer) -> Integer
+  def Integer(arg, base = 0)
+    unless base.equal?(0) || Primitive.rb_builtin_is_string(arg)
+      raise ArgumentError, "base specified for non string value" unless Primitive.rb_respond_to(arg, :to_str)
+      arg = arg.to_str
+    end
+    return arg.to_i if arg.is_a?(Float)
+    return arg if arg.is_a?(Integer)
+    raise TypeError, "can't convert nil into Integer" if arg.nil?
+
+    unless Primitive.rb_builtin_is_string(arg)
+      if Primitive.rb_respond_to(arg, :to_int)
+        n = arg.to_int
+        return n if n.is_a?(Integer)
+      end
+      unless Primitive.rb_respond_to(arg, :to_str)
+        raise TypeError, "can't convert #{arg.class} into Integer" unless Primitive.rb_respond_to(arg, :to_i)
+        n = arg.to_i
+        return n if n.is_a?(Integer)
+        raise TypeError, "can't convert #{arg.class} into Integer (#{arg.class}#to_i gives #{n.class})"
+      end
+      arg = arg.to_str
+    end
+
+    n = Primitive.rb_str_to_inum_strict(arg, base)
+    raise ArgumentError, "invalid value for Integer(): #{arg.inspect}" if n.nil?
+    n
+  end
+
+  private :Integer
 end
