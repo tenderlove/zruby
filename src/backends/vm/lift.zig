@@ -495,7 +495,9 @@ const Lifter = struct {
         const result = try self.build(insn, args);
         if (roles.write) |reg| try self.write(b, reg, result orelse unreachable);
         if (insn.savedMask() != 0) {
-            try self.write(b, lir.ret_scratch, result orelse unreachable);
+            // `cset` saves around its fallback call but defines no value: the
+            // interpreter leaves `[]=`'s answer in `ret`, and nothing reads it.
+            if (result) |r| try self.write(b, lir.ret_scratch, r);
             try self.popRegs(b, insn.savedMask());
         }
     }
@@ -1250,6 +1252,24 @@ test "lifting a call saves and restores the values live across it" {
 
     try testing.expect(both.sawInsn(.pushregs));
     try testing.expect(both.sawInsn(.popregs));
+}
+
+test "lifting an index assignment restores what it saved, with no result to place" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // `h` and `k` are read after the `[]=`, so the `cset` saves them around its
+    // fallback call. Unlike a call it defines no value for `ret` to hand back.
+    const both = try expectRoundTripWithRegs(mem, vm,
+        \\ def f(h, k, v)
+        \\   h[k] = v
+        \\   [h, k]
+        \\ end
+    , 0, lir.num_regs);
+    defer both.deinit(mem);
+
+    try testing.expect(both.sawInsn(.cset));
 }
 
 test "lifting a keyword call keeps the names and the splat flags" {

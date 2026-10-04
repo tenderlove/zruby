@@ -29,6 +29,14 @@ pub const RArray = struct {
     }
 
     /// `Array#[]`
+    pub fn arrayAref(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        return switch (args.len) {
+            1 => arrayGet(rt, recv, args[0]),
+            2 => subseq(rt, recv, try indexArg(rt, args[0]), try indexArg(rt, args[1])),
+            else => rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 1..2)", .{args.len}),
+        };
+    }
+
     pub fn arrayGet(rt: *Runtime, recv: Value, index: Value) Error!Value {
         if (index.isLayout(.range)) return sliceRange(rt, recv, index.cast(RRange));
         if (!index.isFixnum()) return error.NotImplemented;
@@ -53,7 +61,17 @@ pub const RArray = struct {
             last = @min(last, n);
         }
         const count: usize = if (last > first) @intCast(last - first) else 0;
+        return copyRun(rt, recv, @intCast(first), count);
+    }
 
+    fn subseq(rt: *Runtime, recv: Value, start: i64, want: i64) Error!Value {
+        const n: i64 = @intCast(recv.cast(Self).len());
+        const first = if (start < 0) start + n else start;
+        if (first < 0 or first > n or want < 0) return Value.qnil;
+        return copyRun(rt, recv, @intCast(first), @intCast(@min(want, n - first)));
+    }
+
+    fn copyRun(rt: *Runtime, recv: Value, first: usize, count: usize) Error!Value {
         const scope = rt.newScope();
         defer scope.release();
         const src = scope.hold(Self, recv);
@@ -61,7 +79,7 @@ pub const RArray = struct {
         const out = scope.hold(Self, try RArray.init(rt, count, rt.cArray));
         var i: usize = 0;
         while (i < count) : (i += 1) {
-            out.ptr().pushPresized(rt.heap, src.ptr().buffer().get(@as(usize, @intCast(first)) + i));
+            out.ptr().pushPresized(rt.heap, src.ptr().buffer().get(first + i));
         }
         return out.get();
     }
@@ -263,7 +281,7 @@ pub const RArray = struct {
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineAllocFunc(rt.cArray, arrayAlloc);
         try rt.defineMethod(rt.cArray, "length", arrayLength);
-        try rt.defineMethod(rt.cArray, "[]", arrayGet);
+        try rt.defineMethod(rt.cArray, "[]", arrayAref);
         try rt.defineMethod(rt.cArray, "[]=", arraySet);
         try rt.defineMethod(rt.cArray, "<<", arrayPush);
         try rt.defineMethod(rt.cArray, "dup", arrayDup);
@@ -1211,4 +1229,24 @@ test "Array.new refuses a negative size and a size it cannot convert" {
 
     try testing.expectEqualStrings("negative array size", (try out.get(0)).cast(RString).slice());
     try testing.expectEqualStrings("no implicit conversion of String into Integer", (try out.get(1)).cast(RString).slice());
+}
+
+test "Array#[] with a start and a length answers a slice" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try expectInts(&.{ 1, 2 }, try vm.evalString(mem, "[1, 2, 3, 4, 5][0, 2]"));
+    // The length is clamped to what is left, and a negative start counts from the end.
+    try expectInts(&.{ 2, 3, 4, 5 }, try vm.evalString(mem, "[1, 2, 3, 4, 5][1, 10]"));
+    try expectInts(&.{ 4, 5 }, try vm.evalString(mem, "[1, 2, 3, 4, 5][-2, 2]"));
+    // One past the end is the empty slice; further out, a start before the beginning,
+    // or a negative length is nil.
+    try expectInts(&.{}, try vm.evalString(mem, "[1, 2, 3, 4, 5][5, 1]"));
+    try testing.expect((try vm.evalString(mem, "[1, 2, 3, 4, 5][6, 1]")).isNil());
+    try testing.expect((try vm.evalString(mem, "[1, 2, 3, 4, 5][-6, 1]")).isNil());
+    try testing.expect((try vm.evalString(mem, "[1, 2, 3, 4, 5][1, -1]")).isNil());
+
+    _ = try vm.expectRaises(mem, vm.eArgumentError(), "[1, 2][0, 1, 2]");
+    _ = try vm.expectRaises(mem, vm.eTypeError(), "[1, 2][\"x\", 1]");
 }

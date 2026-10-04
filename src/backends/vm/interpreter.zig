@@ -770,7 +770,7 @@ pub const VM = struct {
                 const mv = self.rt.findMethod(recv, CallInfo.fromValue(v.call_infos[x.ci]).name);
                 self.ec.sp = sp;
                 self.ec.fp = fp;
-                const got = if (Runtime.isNativeEntry(mv, RArray.arrayGet))
+                const got = if (Runtime.isNativeEntry(mv, RArray.arrayAref))
                     RArray.arrayGet(self.rt, recv, key)
                 else if (Runtime.isNativeEntry(mv, RHash.aref))
                     RHash.aref(self.rt, recv, key)

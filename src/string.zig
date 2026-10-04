@@ -272,6 +272,66 @@ pub const RString = struct {
         return v.toInt();
     }
 
+    fn strToI(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        if (args.len > 1) return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 0..1)", .{args.len});
+        const base = if (args.len == 1) try toIndex(rt, args[0]) else 10;
+        if (base < 0 or base == 1 or base > 36) return rt.raisef(rt.eArgumentError, "invalid radix {d}", .{base});
+        const n = parseInt(recv.cast(RString).slice(), @intCast(base)) orelse
+            return rt.raiseWith(rt.eNotImplementedError, "String#to_i needs a Bignum");
+        return Value.fromInt(n);
+    }
+
+    fn parseInt(bytes: []const u8, base_arg: u8) ?i64 {
+        var s = bytes;
+        while (s.len > 0 and std.ascii.isWhitespace(s[0])) s = s[1..];
+        var negative = false;
+        if (s.len > 0 and (s[0] == '+' or s[0] == '-')) {
+            negative = s[0] == '-';
+            s = s[1..];
+        }
+
+        var base = base_arg;
+        const letter: u8 = if (s.len > 1 and s[0] == '0') std.ascii.toLower(s[1]) else 0;
+        if (base == 0) {
+            base = switch (letter) {
+                'x' => 16,
+                'b' => 2,
+                'o' => 8,
+                'd' => 10,
+                // A bare leading `0` is octal, but it is a digit, not a prefix.
+                else => if (s.len > 1 and s[0] == '0') 8 else 10,
+            };
+            if (std.mem.indexOfScalar(u8, "xbod", letter) != null) s = s[2..];
+        } else if (letter == switch (base) {
+            2 => @as(u8, 'b'),
+            8 => 'o',
+            10 => 'd',
+            16 => 'x',
+            else => 1, // no prefix to match
+        }) s = s[2..];
+
+        var mag: u64 = 0;
+        var digits: usize = 0;
+        var underscore = false;
+        for (s) |c| {
+            if (c == '_') {
+                // Only between digits: not first, and never two in a row.
+                if (digits == 0 or underscore) break;
+                underscore = true;
+                continue;
+            }
+            const d = std.fmt.charToDigit(c, base) catch break;
+            underscore = false;
+            digits += 1;
+            mag = std.math.mul(u64, mag, base) catch return null;
+            mag = std.math.add(u64, mag, d) catch return null;
+        }
+
+        const limit: u64 = if (negative) @as(u64, @intCast(-Value.FIXNUM_MIN)) else @intCast(Value.FIXNUM_MAX);
+        if (mag > limit) return null;
+        return if (negative) -@as(i64, @intCast(mag)) else @intCast(mag);
+    }
+
     /// `str.byteslice(start)` / `str.byteslice(start, len)` — a substring by *byte*
     /// offset, unlike `[]`, which counts characters. Cutting mid-character is allowed;
     /// the result's coderange is what `substr` derives from the bytes it kept.
@@ -433,6 +493,7 @@ pub const RString = struct {
         try rt.defineMethod(rt.cString, "bytesize", strBytesize);
         try rt.defineMethod(rt.cString, "[]", strAref);
         try rt.defineMethod(rt.cString, "byteslice", strByteslice);
+        try rt.defineMethod(rt.cString, "to_i", strToI);
         try rt.defineMethod(rt.cString, "bytes", strBytes);
         try rt.defineMethod(rt.cString, "chars", strChars);
         try rt.defineMethod(rt.cString, "upcase", strUpcase);
@@ -820,4 +881,33 @@ test "String#+@ copies a frozen string and answers a mutable one, or hands back 
     try testing.expectEqual(Value.qfalse, try v.get(2));
     // Already mutable: answers `self`, where `dup` would have made a copy.
     try testing.expectEqual(Value.qtrue, try v.get(3));
+}
+
+test "String#to_i reads the leading integer the way CRuby does" {
+    const expectInts = @import("array.zig").expectInts;
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Whitespace and a sign lead; anything else ends the number, and no number is 0.
+    // A prefix only counts when it names the base, and underscores sit between digits.
+    try expectInts(&.{ 42, -42, 42, 0, 42, 0, 1000, 1, 0, 1, 0, 19, 17, 3 }, try vm.evalString(mem,
+        \\[" 42", "-42", "+42", "- 42", "42abc", "abc", "1_000", "1__000", "_1", "1_",
+        \\ "0x1A", "0d19", "017", "3.7"].map { |s| s.to_i }
+    ));
+    try expectInts(&.{ 26, 26, 5, 15, 15, 1295 }, try vm.evalString(mem,
+        \\["1A".to_i(16), "0x1a".to_i(16), "0b101".to_i(2), "0o17".to_i(8), "0_17".to_i(8), "zz".to_i(36)]
+    ));
+    // Base 0 reads the base off the prefix; a bare leading 0 is octal.
+    try expectInts(&.{ 26, 3, 15, 15, 42, 19, -16 }, try vm.evalString(mem,
+        \\["0x1A", "0b11", "0o17", "017", "42", "0d19", "-0x10"].map { |s| s.to_i(0) }
+    ));
+    try expectInts(&.{ 4611686018427387903, -4611686018427387904 }, try vm.evalString(mem,
+        \\["4611686018427387903".to_i, "-4611686018427387904".to_i]
+    ));
+
+    const ex = try vm.expectRaises(mem, vm.eArgumentError(), "\"1\".to_i(1)");
+    try testing.expectEqualStrings("invalid radix 1", ex.getMessage().?.slice());
+    _ = try vm.expectRaises(mem, vm.eArgumentError(), "\"1\".to_i(37)");
+    _ = try vm.expectRaises(mem, vm.eTypeError(), "\"1\".to_i(\"x\")");
 }
