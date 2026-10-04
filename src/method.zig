@@ -43,6 +43,7 @@ pub const RMethodDef = struct {
         block_call,
         zsuper,
         send,
+        public_send,
         ivar_get,
         ivar_set,
     };
@@ -83,7 +84,7 @@ pub const RMethodDef = struct {
     /// A frame-special method (see `Kind`). Holds no references and no code of
     /// its own — the kind byte is the entire payload.
     pub fn initFrameSpecial(rt: *Runtime, kind: Kind, arty: i32, original_id: SymbolId) !Value {
-        std.debug.assert(kind == .block_given or kind == .block_call or kind == .send);
+        std.debug.assert(kind == .block_given or kind == .block_call or kind == .send or kind == .public_send);
         return Value.fromHeapPtr(try alloc(rt, kind, .{ .none = 0 }, arty, original_id));
     }
 

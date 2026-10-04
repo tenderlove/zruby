@@ -29,4 +29,15 @@ class RubyVM::FrozenCore
       [obj]
     end
   end
+
+  def coerce_to_block obj
+    unless Primitive.rb_respond_to(obj, :to_proc)
+      raise TypeError, "no implicit conversion of #{obj.class} into Proc"
+    end
+    res = obj.to_proc
+    unless Primitive.rb_builtin_is_proc(res)
+      raise TypeError, "can't convert #{obj.class} into Proc (#{obj.class}#to_proc gives #{res.class})"
+    end
+    res
+  end
 end

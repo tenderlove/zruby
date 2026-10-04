@@ -194,6 +194,8 @@ pub const Runtime = struct {
 
     end_procs: Value = Value.qnil,
 
+    sym_proc_cache: Value = Value.qnil,
+
     /// The lexical scope a top-level program runs in: `Object`, with nothing outside
     /// it. `VM.eval` hands this to the outermost frame as its `%cref` argument, which
     /// is what makes `Foo = 1` at the top of a file bind into `Object`.
@@ -1429,10 +1431,14 @@ pub const Runtime = struct {
             },
             // `send`/`__send__` reached re-entrantly (native → funcall/dispatch). Args are
             // contiguous here, so delegation is a plain slice — no window/spill re-pack.
-            .send => {
+            .send, .public_send => {
                 if (args.len == 0) return self.raiseArityAtLeast(0, 1);
                 const target = try self.nameArgToId(args[0]);
-                return self.dispatchWithBlock(target, recv, args[1..], blk);
+                const found = self.findMethod(recv, target) orelse return self.raiseNoMethod(recv, target);
+                if (def.kind == .public_send and found.cast(RMethod).visibility == .private) {
+                    return self.raisePrivateMethod(recv, target);
+                }
+                return self.dispatchEntryWithBlock(found, target, recv, args[1..], blk);
             },
             .zsuper => unreachable, // `resolveZSuper` returns no such entry
         }

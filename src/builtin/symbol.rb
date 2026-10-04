@@ -9,4 +9,12 @@ class Symbol
   def inspect
     ":" + to_s
   end
+
+  #: () -> Proc
+  def to_proc
+    cached = Primitive.rb_sym_proc_lookup(self)
+    return cached unless cached.nil?
+    sym = self
+    Primitive.rb_sym_proc_store(self, ->(recv, *args, &blk) { recv.public_send(sym, *args, &blk) })
+  end
 end

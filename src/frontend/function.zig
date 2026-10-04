@@ -161,6 +161,7 @@ pub const Arity = struct {
     optional: u16 = 0,
     has_rest: bool = false,
     forwards: bool = false,
+    lambda: bool = false,
     kw_required: u16 = 0,
     kw_optional: u16 = 0,
     kw_req_mask: u64 = 0,

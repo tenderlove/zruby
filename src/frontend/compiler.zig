@@ -702,7 +702,7 @@ pub const Compiler = struct {
                 const ban: *const c.pm_block_argument_node_t = @ptrCast(blk_node);
                 // Bare `&` forwarding has no expression.
                 const expr = ban.*.expression orelse return error.NotImplementedError;
-                break :blk try cc.compileNode(scope, expr);
+                break :blk try cc.coerceToBlock(scope, try cc.compileNode(scope, expr));
             },
             else => error.NotImplementedError,
         };
@@ -1042,6 +1042,30 @@ pub const Compiler = struct {
         return names;
     }
 
+    fn coerceToBlock(cc: *Compiler, scope: *Scope, value: *Insn) !*Insn {
+        const passes: TypeSet = .initMany(&.{ .block, .nil });
+        const already = try scope.newBlock();
+        const coerce = try scope.newBlock();
+        const merge = try scope.newBlock();
+        try scope.pushCond(try scope.pushIsTypeSet(value, passes), already, coerce);
+        try scope.sealBlock(already);
+        try scope.sealBlock(coerce);
+
+        scope.setCurrentBlock(already);
+        try scope.pushJump(merge);
+
+        scope.setCurrentBlock(coerce);
+        const fcore = try scope.pushLoadFrozenCore();
+        const coerced = try scope.pushCall(fcore, "coerce_to_block", &.{value});
+        try scope.pushJump(merge);
+
+        try scope.sealBlock(merge);
+        scope.setCurrentBlock(merge);
+        var params: std.ArrayList(*Insn) = .empty;
+        try params.appendSlice(cc.allocator, &.{ value, coerced });
+        return try scope.pushGuardType(try scope.pushPhi(params), passes);
+    }
+
     fn coerceToArray(cc: *Compiler, scope: *Scope, value: *Insn) !*Insn {
         const already = try scope.newBlock();
         const coerce = try scope.newBlock();
@@ -1367,6 +1391,7 @@ pub const Compiler = struct {
         errdefer scope.deinit();
         scope.is_lambda = c.PM_NODE_TYPE(ast_node) == c.PM_LAMBDA_NODE;
         scope.is_block = c.PM_NODE_TYPE(ast_node) == c.PM_BLOCK_NODE or scope.is_lambda;
+        scope.arity.lambda = scope.is_lambda;
         scope.trusted = cc.builtin_table != null;
         try scope.sealBlock(scope.currentBlock());
         cc.scope_ids += 1;
@@ -1398,6 +1423,7 @@ pub const Compiler = struct {
                 .optional = @intCast(params.*.optionals.size),
                 .has_rest = params.*.rest != null or forwarding,
                 .forwards = forwarding,
+                .lambda = scope.is_lambda,
             };
             if (params.*.posts.size > 0 and params.*.rest == null) return error.NotImplementedError;
 
@@ -2078,6 +2104,7 @@ pub const Compiler = struct {
                 .rb_builtin_eql => try scope.pushEql(params.items[0], params.items[1]),
                 .rb_builtin_alen => try scope.pushAlen(params.items[0]),
                 .rb_builtin_is_fixnum => try scope.pushIsType(params.items[0], .fixnum),
+                .rb_builtin_is_proc => try scope.pushIsType(params.items[0], .block),
                 .rb_builtin_fixsign => try scope.pushFixSign(params.items[0]),
                 .rb_ensure_cmp => try scope.pushCheckType(params.items[0], .initOne(.nil), true, .cmp_failed, params.items[1], params.items[2]),
             };

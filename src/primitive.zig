@@ -67,6 +67,8 @@ pub const table = [_]Builtin{
     Builtin.of("rb_builtin_str_ends_with_nl", io.builtinStrEndsWithNl, .top),
     Builtin.of("rb_builtin_str_char_at_byte", RString.builtinStrCharAtByte, .top),
     Builtin.of("rb_builtin_sym_to_s", symToS, .top),
+    Builtin.of("rb_sym_proc_lookup", symProcLookup, .top),
+    Builtin.of("rb_sym_proc_store", symProcStore, .top),
     Builtin.of("rb_builtin_kwsplat_merge", hash.primKwsplatMerge, .top),
     Builtin.of("rb_hash_entry_bound", hash.primHashEntryBound, .initOne(.fixnum)),
     Builtin.of("rb_hash_rebuilds", hash.primHashRebuilds, .initOne(.fixnum)),
@@ -130,6 +132,8 @@ pub const Inlined = enum {
 
     rb_builtin_is_fixnum,
 
+    rb_builtin_is_proc,
+
     rb_builtin_fixsign,
 
     rb_ensure_cmp,
@@ -141,7 +145,7 @@ pub const Inlined = enum {
     /// Argument count, counting an explicit `self` if the primitive takes one.
     pub fn arity(self: Inlined) u8 {
         return switch (self) {
-            .rb_builtin_alen, .rb_builtin_fixnum_inc, .rb_builtin_is_string, .rb_builtin_is_array, .rb_builtin_is_fixnum, .rb_builtin_fixsign => 1,
+            .rb_builtin_alen, .rb_builtin_fixnum_inc, .rb_builtin_is_string, .rb_builtin_is_array, .rb_builtin_is_fixnum, .rb_builtin_is_proc, .rb_builtin_fixsign => 1,
             .rb_builtin_eql => 2,
             .rb_ensure_cmp => 3,
         };
@@ -154,6 +158,38 @@ fn getCallerISeq(rt: *Runtime) Error!Value {
     } else {
         return Value.qnil;
     }
+}
+
+const sym_proc_slots = 67;
+
+/// Where `sym`'s pair starts in `Runtime.sym_proc_cache`.
+fn symProcSlot(sym: Value) i64 {
+    return @intCast(@intFromEnum(sym.toSymbolId()) % sym_proc_slots * 2);
+}
+
+fn symProcLookup(rt: *Runtime, sym: Value) Error!Value {
+    if (!rt.sym_proc_cache.isArray()) return Value.qnil;
+    const cache = rt.sym_proc_cache.cast(RArray);
+    const at = symProcSlot(sym);
+    if (try cache.get(at) != sym) return Value.qnil;
+    return cache.get(at + 1);
+}
+
+fn symProcStore(rt: *Runtime, sym: Value, proc: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const s = scope.holdRef(sym);
+    const p = scope.holdRef(proc);
+    if (!rt.sym_proc_cache.isArray()) {
+        const fresh = try RArray.init(rt, sym_proc_slots * 2, rt.cArray);
+        for (0..sym_proc_slots * 2) |_| fresh.cast(RArray).pushPresized(rt.heap, Value.qnil);
+        rt.sym_proc_cache = fresh;
+    }
+    const cache = rt.sym_proc_cache.cast(RArray);
+    const at = symProcSlot(s.get());
+    _ = try cache.put(rt, Value.fromInt(at), s.get());
+    _ = try cache.put(rt, Value.fromInt(at + 1), p.get());
+    return p.get();
 }
 
 fn symToS(rt: *Runtime, sym: Value) Error!Value {

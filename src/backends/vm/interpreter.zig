@@ -1455,7 +1455,8 @@ pub const VM = struct {
                 // window slots shift left, and a spilled arg already sits where the shorter
                 // call wants it (`sp - (given - j)` for both old index `j+1` and new `j`),
                 // so those writes are self-assignments.
-                while (def.kind == .send) {
+                while (def.kind == .send or def.kind == .public_send) {
+                    const public_only = def.kind == .public_send;
                     if (given == 0) {
                         self.ec.sp = sp;
                         const err = self.rt.raiseArityAtLeast(0, 1);
@@ -1479,6 +1480,12 @@ pub const VM = struct {
                         try self.intoHandler(err, cursor, entry_sp);
                         continue :vm v.opAt(pc);
                     };
+                    if (public_only and entry.cast(RMethod).visibility == .private) {
+                        self.ec.sp = sp;
+                        const err = self.rt.raisePrivateMethod(regs[0], target_id);
+                        try self.intoHandler(err, cursor, entry_sp);
+                        continue :vm v.opAt(pc);
+                    }
                     target = self.rt.resolveZSuper(self.rt.classOf(regs[0]), entry) orelse {
                         self.ec.sp = sp;
                         const err = self.rt.raiseNoMethod(regs[0], target_id);
@@ -1726,7 +1733,7 @@ pub const VM = struct {
                         continue :vm v.opAt(pc);
                     },
                     .zsuper => unreachable, // `resolveZSuper` returns no such entry
-                    .send => unreachable, // the `while (def.kind == .send)` loop above consumed it
+                    .send, .public_send => unreachable, // the `while` loop above consumed it
                 }
             },
             .defmethod => {
@@ -1961,7 +1968,9 @@ pub const VM = struct {
                 var given: usize = x.argc - 1;
                 var rest_prebuilt = false;
 
-                if (x.pair == 1 and !bar.takesPairApart()) {
+                // A lambda takes the pair packed, CRuby's `rb_block_pair_yield_optimizable`
+                // refusing it, so a two-parameter lambda raises rather than splitting it.
+                if (x.pair == 1 and (bar.lambda or !bar.takesPairApart())) {
                     std.debug.assert(given == 2);
                     const scope = self.rt.newScope();
                     defer scope.release();
@@ -1975,7 +1984,13 @@ pub const VM = struct {
                     v.reload();
                 }
 
-                if (given == 1) {
+                if (bar.lambda) {
+                    if (!bar.acceptsPositional(given)) {
+                        const err = self.rt.raiseArityFor(bar, given);
+                        try self.intoHandler(err, cursor, entry_sp);
+                        continue :vm v.opAt(pc);
+                    }
+                } else if (given == 1) {
                     if (blockAutosplatLen(bar, regs[lir.arg(1)])) |n| {
                         if (n + 1 <= lir.max_args) {
                             // The Array itself lives in `arg(1)`, the first slot written, so
@@ -8796,6 +8811,91 @@ test "lambda enforces its arity" {
     defer vm.deinit(mem);
 
     try testing.expectError(error.RubyException, vm.evalString(mem, "f = ->(x, y) { x + y }; f.call(1)"));
+}
+
+test "yield to a lambda checks its arity and never auto-splats" {
+    const mem = testing.allocator;
+
+    // A lone Array stays whole for a lambda, where a block with two parameters
+    // would take it apart; the plain block keeps doing that.
+    try expectStringEval(mem,
+        \\def y; yield [1, 2]; end
+        \\[y(&->(a) { a }), y(&->(a, *r) { [a, r] }), y { |a, b| [a, b] }].inspect
+    , "[[1, 2], [[1, 2], []], [1, 2]]");
+
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+    const cases = [_]struct { src: []const u8, msg: []const u8 }{
+        .{ .src = "def y; yield [1, 2]; end; y(&->(a, b) { a })", .msg = "wrong number of arguments (given 1, expected 2)" },
+        .{ .src = "def y0; yield; end; y0(&->(a) { a })", .msg = "wrong number of arguments (given 0, expected 1)" },
+        .{ .src = "def y2; yield 1, 2; end; y2(&->(a) { a })", .msg = "wrong number of arguments (given 2, expected 1)" },
+    };
+    for (cases) |c| {
+        const ex = try vm.expectRaises(mem, vm.eArgumentError(), c.src);
+        try testing.expectEqualStrings(c.msg, ex.getMessage().?.slice());
+    }
+}
+
+test "a Symbol block argument sends itself to each element" {
+    const mem = testing.allocator;
+
+    try expectStringEval(mem,
+        \\[["1", "2"].map(&:to_i), [1, 2].map(&:to_s), [[1, 2], [3]].map(&:size)].inspect
+    , "[[1, 2], [\"1\", \"2\"], [2, 1]]");
+    // A lambda taking the receiver and a rest, cached per symbol.
+    try expectStringEval(mem,
+        \\pr = :upcase.to_proc
+        \\[pr.call("a"), pr.arity, :upcase.to_proc.equal?(pr)].inspect
+    , "[\"A\", -2, true]");
+
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+    const ex = try vm.expectRaises(mem, vm.vm.rt.eNoMethodError,
+        \\class E; private def sec = 1; end
+        \\[E.new].map(&:sec)
+    );
+    try testing.expectEqualStrings("private method 'sec' called for an instance of E", ex.getMessage().?.slice());
+    _ = try vm.expectRaises(mem, vm.eArgumentError(), ":to_s.to_proc.call");
+}
+
+test "a block argument goes through to_proc unless it is a Proc or nil" {
+    const mem = testing.allocator;
+
+    try expectStringEval(mem,
+        \\class C
+        \\  def to_proc = ->(x) { x * 10 }
+        \\end
+        \\def m(&b) = b
+        \\l = ->(x) { x + 1 }
+        \\[[1, 2].map(&C.new), m(&nil), m(&l).equal?(l)].inspect
+    , "[[10, 20], nil, true]");
+
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+    const no_to_proc = try vm.expectRaises(mem, vm.eTypeError(), "[1].map(&1)");
+    try testing.expectEqualStrings("no implicit conversion of Integer into Proc", no_to_proc.getMessage().?.slice());
+    const bad = try vm.expectRaises(mem, vm.eTypeError(),
+        \\class D; def to_proc = 5; end
+        \\[1].map(&D.new)
+    );
+    try testing.expectEqualStrings("can't convert D into Proc (D#to_proc gives Integer)", bad.getMessage().?.slice());
+}
+
+test "public_send keeps the visibility check that send skips" {
+    const mem = testing.allocator;
+
+    try expectStringEval(mem,
+        \\class E; private def sec = 1; end
+        \\[1.public_send(:+, 2), E.new.send(:sec)].inspect
+    , "[3, 1]");
+
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+    const ex = try vm.expectRaises(mem, vm.vm.rt.eNoMethodError,
+        \\class E; private def sec = 1; end
+        \\E.new.public_send(:sec)
+    );
+    try testing.expectEqualStrings("private method 'sec' called for an instance of E", ex.getMessage().?.slice());
 }
 
 test "return in a lambda returns from the lambda, not the enclosing method" {

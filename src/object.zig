@@ -436,6 +436,7 @@ pub const RObject = struct {
         try rt.defineMethod(rt.mKernel, "instance_variable_set", objInstanceVariableSet);
         try rt.defineMethod(rt.mKernel, "instance_variable_get", objInstanceVariableGet);
         try rt.defineEntry(rt.mKernel, try rt.intern("send"), .{ .frame_special = .{ .kind = .send, .arity = -1 } }, .public);
+        try rt.defineEntry(rt.mKernel, try rt.intern("public_send"), .{ .frame_special = .{ .kind = .public_send, .arity = -1 } }, .public);
         try rt.defineFrameSpecialMethod(rt.mKernel, "block_given?", .block_given, 0);
         try rt.defineMethod(rt.cBasicObject, "initialize", objInitialize);
         try rt.exportMethod(rt.cBasicObject, rt.id_initialize, .private);
@@ -724,7 +725,7 @@ pub fn forEachReference(
                 if (d.ep.isHeapObject()) visit(ctx, &d.ep);
             },
             // A code address, a symbol id, or no body at all; none has a cref.
-            .native, .block_given, .block_call, .zsuper, .send, .ivar_get, .ivar_set => {},
+            .native, .block_given, .block_call, .zsuper, .send, .public_send, .ivar_get, .ivar_set => {},
         },
         // `entry` is the one that fails silently: unvisited, a live `Method` has its
         // def and bytecode swept from under it.
