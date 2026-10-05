@@ -18,22 +18,15 @@ pub const RNumeric = struct {
         try rt.defineMethod(rt.cInteger, "-", intMinus);
         try rt.defineMethod(rt.cInteger, "*", intMul);
         try rt.defineMethod(rt.cInteger, "/", intDiv);
-        try rt.defineMethod(rt.cInteger, "div", intDivInt);
         try rt.defineMethod(rt.cInteger, "%", intMod);
-        try rt.defineMethod(rt.cInteger, "modulo", intMod);
-        try rt.defineMethod(rt.cInteger, "divmod", intDivmod);
         try rt.defineMethod(rt.cInteger, "==", intEq);
-        try rt.defineMethod(rt.cInteger, "eql?", intEqlP);
         try rt.defineMethod(rt.cInteger, "hash", intHash);
         try rt.defineMethod(rt.cInteger, "<", intLt);
         try rt.defineMethod(rt.cInteger, ">", intGt);
         try rt.defineMethod(rt.cInteger, "<<", intLShift);
-        try rt.defineMethod(rt.cInteger, ">>", intRShift);
         try rt.defineMethod(rt.cInteger, "&", intAnd);
         try rt.defineMethod(rt.cInteger, "|", intOr);
         try rt.defineMethod(rt.cInteger, "^", intXor);
-        try rt.defineMethod(rt.cInteger, "~", intNot);
-        try rt.defineMethod(rt.cInteger, "-@", intUminus);
         try rt.defineMethod(rt.cInteger, "**", intPow);
         try rt.defineMethod(rt.cInteger, "to_f", intToF);
         try rt.defineMethod(rt.cInteger, "bit_length", intBitLength);
@@ -85,16 +78,6 @@ pub const RNumeric = struct {
         return (try bignum.divmod(rt, recv, a)).q;
     }
 
-    /// `div`: `/`, floored to an Integer even when the divisor is a Float.
-    fn intDivInt(rt: *Runtime, recv: Value, a: Value) Error!Value {
-        if (a.isFlonum()) {
-            const d = a.flonumToDouble();
-            if (d == 0) return zeroDivision(rt);
-            return bignum.fromF64(rt, @floor(intToF64(recv) / d));
-        }
-        return intDiv(rt, recv, a);
-    }
-
     fn intMod(rt: *Runtime, recv: Value, a: Value) Error!Value {
         if (a.isFlonum()) {
             const d = a.flonumToDouble();
@@ -105,42 +88,6 @@ pub const RNumeric = struct {
         if (a == Value.fromInt(0)) return zeroDivision(rt);
         if (recv.isFixnum() and a.isFixnum()) return Value.fromInt(@mod(recv.toInt(), a.toInt()));
         return (try bignum.divmod(rt, recv, a)).r;
-    }
-
-    fn intDivmod(rt: *Runtime, recv: Value, a: Value) Error!Value {
-        const scope = rt.newScope();
-        defer scope.release();
-        if (a.isFlonum()) {
-            const d = a.flonumToDouble();
-            if (d == 0) return zeroDivision(rt);
-            const qr = floatDivmod(intToF64(recv), d);
-            const q = scope.holdRef(try bignum.fromF64(rt, qr.q));
-            const r = scope.holdRef(try newFloat(qr.r));
-            return pair(rt, q.get(), r.get());
-        }
-        if (!a.isInteger()) return coerceError(rt, a, "Integer");
-        if (a == Value.fromInt(0)) return zeroDivision(rt);
-        if (recv.isFixnum() and a.isFixnum()) {
-            const x = recv.toInt();
-            const y = a.toInt();
-            const q = scope.holdRef(try boxInt(rt, @divFloor(@as(i128, x), y)));
-            return pair(rt, q.get(), Value.fromInt(@mod(x, y)));
-        }
-        const qr = try bignum.divmod(rt, recv, a);
-        const q = scope.holdRef(qr.q);
-        const r = scope.holdRef(qr.r);
-        return pair(rt, q.get(), r.get());
-    }
-
-    fn pair(rt: *Runtime, a: Value, b: Value) Error!Value {
-        const scope = rt.newScope();
-        defer scope.release();
-        const ha = scope.holdRef(a);
-        const hb = scope.holdRef(b);
-        const out = scope.holdRef(try RArray.init(rt, 2, rt.cArray));
-        try out.get().cast(RArray).push(rt, ha.get());
-        try out.get().cast(RArray).push(rt, hb.get());
-        return out.get();
     }
 
     /// `recv <=> a` for a numeric `a`, null when Float NaN makes them unordered.
@@ -168,12 +115,6 @@ pub const RNumeric = struct {
         return Value.qfalse;
     }
 
-    /// Unlike `==`, a Float is never `eql?` to an Integer.
-    fn intEqlP(_: *Runtime, recv: Value, a: Value) Error!Value {
-        if (!a.isInteger()) return Value.qfalse;
-        return Value.fromBool(recv == a or (recv.isBignum() and a.isBignum() and bignum.cmp(recv, a) == .eq));
-    }
-
     /// A bignum by value, as `Hash` keys it; a Fixnum as `Object#hash` hashes any
     /// immediate.
     fn intHash(_: *Runtime, recv: Value) Error!Value {
@@ -199,22 +140,8 @@ pub const RNumeric = struct {
         return coerceError(rt, a, "Integer");
     }
 
-    fn intNot(rt: *Runtime, recv: Value) Error!Value {
-        if (recv.isFixnum()) return Value.fromInt(~recv.toInt());
-        return bignum.minus(rt, Value.fromInt(-1), recv);
-    }
-
-    fn intUminus(rt: *Runtime, recv: Value) Error!Value {
-        if (recv.isFixnum()) return boxInt(rt, -@as(i128, recv.toInt()));
-        return bignum.negate(rt, recv);
-    }
-
     fn intLShift(rt: *Runtime, recv: Value, a: Value) Error!Value {
         return shift(rt, recv, a, true);
-    }
-
-    fn intRShift(rt: *Runtime, recv: Value, a: Value) Error!Value {
-        return shift(rt, recv, a, false);
     }
 
     fn shift(rt: *Runtime, recv: Value, a: Value, left_in: bool) Error!Value {
@@ -431,17 +358,6 @@ pub const RNumeric = struct {
     fn floatMod(x: f64, y: f64) f64 {
         const r = @rem(x, y);
         return if (r != 0 and (r < 0) != (y < 0)) r + y else r;
-    }
-
-    /// CRuby's `flodivmod`.
-    fn floatDivmod(x: f64, y: f64) struct { q: f64, r: f64 } {
-        var r = @rem(x, y);
-        var q = if (std.math.isInf(x) and !std.math.isInf(y)) x else (x - r) / y;
-        if (y * r < 0) {
-            r += y;
-            q -= 1;
-        }
-        return .{ .q = @round(q), .r = r };
     }
 
     fn coerceError(rt: *Runtime, arg: Value, comptime into: []const u8) Error {

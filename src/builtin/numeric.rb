@@ -15,22 +15,14 @@ class Integer
   #        | (Float) -> Float
   #   def %: (Integer) -> Integer
   #        | (Float) -> Float
-  #   def modulo: (Integer) -> Integer
-  #             | (Float) -> Float
-  #   def div: (Integer | Float) -> Integer
-  #   def divmod: (Integer | Float) -> Array
   #   def ==: (untyped) -> bool
-  #   def eql?: (untyped) -> bool
   #   def hash: () -> fix
   #   def <: (Integer | Float) -> bool
   #   def >: (Integer | Float) -> bool
   #   def <<: (Integer | Float) -> Integer
-  #   def >>: (Integer | Float) -> Integer
   #   def &: (Integer) -> Integer
   #   def |: (Integer) -> Integer
   #   def ^: (Integer) -> Integer
-  #   def ~: () -> Integer
-  #   def -@: () -> Integer
   #   def **: (Integer) -> Integer
   #         | (Float) -> Float
   #   def to_f: () -> Float
@@ -134,6 +126,54 @@ class Integer
     self
   end
 
+  #: () -> Integer
+  def floor
+    self
+  end
+
+  #: () -> Integer
+  def -@
+    0 - self
+  end
+
+  #: () -> Integer
+  def ~
+    -1 - self
+  end
+
+  #: (Integer | Float) -> Integer
+  def >> width
+    if width.is_a?(Integer) || width.is_a?(Float)
+      self << -width.to_i
+    else
+      # Nothing to negate, and `<<` raises the same TypeError for it.
+      self << width
+    end
+  end
+
+  #: (Integer) -> Integer
+  #: (Float) -> Float
+  def modulo other
+    self % other
+  end
+
+  #: (Integer | Float) -> Integer
+  def div other
+    raise ZeroDivisionError, "divided by 0" if other == 0
+    (self / other).floor
+  end
+
+  #: (Integer | Float) -> Array
+  def divmod other
+    [div(other), self % other]
+  end
+
+  # Unlike `==`, a Float is never `eql?` to an Integer.
+  #: (untyped) -> bool
+  def eql? other
+    other.is_a?(Integer) && self == other
+  end
+
   #: (?Integer) -> String
   def to_s base = 10
     Primitive.rb_int2str(self, base)
@@ -156,6 +196,13 @@ class Integer
 end
 
 class Float
+  #: () -> Integer
+  def floor
+    i = to_i
+    # `to_i` truncates, which is a step too high for a negative non-integer.
+    self < i ? i - 1 : i
+  end
+
   # @rbs!
   #   def +: (Integer | Float) -> Float
   #   def -: (Integer | Float) -> Float
