@@ -112,12 +112,7 @@ fn nextArg(rt: *Runtime, args: []const Value, argi: *usize) Error!Value {
 fn nextInteger(rt: *Runtime, args: []const Value, argi: *usize) Error!Value {
     const v = try nextArg(rt, args, argi);
     if (v.isInteger()) return v;
-    if (v.isFlonum()) {
-        const d = @trunc(v.flonumToDouble());
-        // Past a Fixnum this needs a Float-to-bignum conversion, which is not here yet.
-        if (!(d >= -4.0e18 and d <= 4.0e18)) return error.NotImplemented;
-        return Value.fromInt(@intFromFloat(d));
-    }
+    if (v.isFlonum()) return bignum.fromF64(rt, v.flonumToDouble());
     return rt.raisef(rt.eTypeError, "can't convert {s} into Integer", .{rt.nameOfClassOf(v)});
 }
 

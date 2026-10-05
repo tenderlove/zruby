@@ -185,6 +185,8 @@ pub const Runtime = struct {
     eEncodingError: Value = Value.absent,
     eRegexpError: Value = Value.absent,
     eIndexError: Value = Value.absent,
+    eRangeError: Value = Value.absent,
+    eZeroDivisionError: Value = Value.absent,
     /// `Encoding::CompatibilityError` — nested, so it is defined in `encoding.zig`
     /// alongside the class it lives under.
     eCompatibilityError: Value = Value.absent,
@@ -312,6 +314,8 @@ pub const Runtime = struct {
         self.eLoadError = try self.defineClass("LoadError", self.eScriptError);
         self.eNotImplementedError = try self.defineClass("NotImplementedError", self.eScriptError);
         self.eIndexError = try self.defineClass("IndexError", self.eStandardError);
+        self.eRangeError = try self.defineClass("RangeError", self.eStandardError);
+        self.eZeroDivisionError = try self.defineClass("ZeroDivisionError", self.eStandardError);
         self.eRegexpError = try self.defineClass("RegexpError", self.eStandardError);
 
         self.mRubyVM = try self.defineModule("RubyVM");

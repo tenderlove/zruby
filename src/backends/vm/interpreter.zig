@@ -5737,7 +5737,7 @@ test "** refuses an argument it cannot coerce" {
     )).cast(RArray);
 
     try testing.expectEqualStrings("String can't be coerced into Float", (try out.get(0)).cast(RString).slice());
-    try testing.expectEqualStrings("NilClass can't be coerced into Integer", (try out.get(1)).cast(RString).slice());
+    try testing.expectEqualStrings("nil can't be coerced into Integer", (try out.get(1)).cast(RString).slice());
 }
 
 test "Float#>= compares against Floats and Integers" {
@@ -5770,7 +5770,7 @@ test "Float#>= refuses an argument it cannot coerce" {
     )).cast(RArray);
 
     try testing.expectEqualStrings("String can't be coerced into Float", (try out.get(0)).cast(RString).slice());
-    try testing.expectEqualStrings("NilClass can't be coerced into Float", (try out.get(1)).cast(RString).slice());
+    try testing.expectEqualStrings("nil can't be coerced into Float", (try out.get(1)).cast(RString).slice());
 }
 
 test "Integer#to_f widens to a Float" {
@@ -6257,7 +6257,7 @@ test "eval reports a method it cannot dispatch" {
     try expectRaise(mem, vm,
         \\ x = true
         \\ 1 + x
-    , vm.eTypeError(), "TrueClass can't be coerced into Integer");
+    , vm.eTypeError(), "true can't be coerced into Integer");
 }
 
 test "a message names a singleton class after what it is attached to" {

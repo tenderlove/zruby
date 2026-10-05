@@ -2551,7 +2551,7 @@ test "a failure the VM used to report as a Zig error is a rescuable exception" {
     ));
 
     // Via a local: the compiler cannot pass a literal `true` as an argument yet.
-    try testing.expectEqualStrings("TrueClass can't be coerced into Integer", try rescuedMessage(vm,
+    try testing.expectEqualStrings("true can't be coerced into Integer", try rescuedMessage(vm,
         \\begin
         \\  x = true
         \\  1 + x

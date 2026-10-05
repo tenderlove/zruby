@@ -7,6 +7,7 @@ const Value = @import("value.zig").Value;
 const RArray = @import("array.zig").RArray;
 const RObject = @import("object.zig").RObject;
 const RString = @import("string.zig").RString;
+const RNumeric = @import("numeric.zig").RNumeric;
 const method = @import("method.zig");
 const io = @import("io.zig");
 const compar = @import("compar.zig");
@@ -66,6 +67,7 @@ pub const table = [_]Builtin{
     Builtin.of("rb_group_member", io.builtinGroupMember, .top),
     Builtin.of("rb_builtin_str_ends_with_nl", io.builtinStrEndsWithNl, .top),
     Builtin.of("rb_builtin_str_char_at_byte", RString.builtinStrCharAtByte, .top),
+    Builtin.of("rb_int2str", RNumeric.builtinInt2Str, .initOne(.string)),
     Builtin.of("rb_str_to_inum_strict", RString.builtinStrToInumStrict, .initMany(&.{ .fixnum, .nil })),
     Builtin.of("rb_builtin_sym_to_s", symToS, .top),
     Builtin.of("rb_sym_proc_lookup", symProcLookup, .top),

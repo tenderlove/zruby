@@ -16,7 +16,13 @@ pub fn builtinCmpint(rt: *Runtime, cmp: Value, a: Value, b: Value) Error!Value {
 
 pub fn cmperr(rt: *Runtime, a: Value, b: Value) Error {
     var buf: [128]u8 = undefined;
-    const shown: []const u8 = if (b.isHeapObject())
+    return rt.raisef(rt.eArgumentError, "comparison of {s} with {s} failed: comparator returned nil", .{ rt.nameOfClassOf(a), describe(rt, &buf, b) });
+}
+
+/// How CRuby names an operand in an error: a special constant by its value, anything
+/// else by its class.
+pub fn describe(rt: *Runtime, buf: *[128]u8, b: Value) []const u8 {
+    return if (b.isHeapObject())
         rt.nameOfClassOf(b)
     else if (b.isNil())
         "nil"
@@ -25,14 +31,13 @@ pub fn cmperr(rt: *Runtime, a: Value, b: Value) Error {
     else if (b == Value.qfalse)
         "false"
     else if (b.isFixnum())
-        std.fmt.bufPrint(&buf, "{d}", .{b.toInt()}) catch unreachable
+        std.fmt.bufPrint(buf, "{d}", .{b.toInt()}) catch unreachable
     else if (b.isFlonum())
         RNumeric.formatFloat(buf[0..66], b.flonumToDouble())
     else if (b.isSymbol())
-        std.fmt.bufPrint(&buf, ":{s}", .{rt.symbols.nameOf(b.toSymbolId())}) catch rt.symbols.nameOf(b.toSymbolId())
+        std.fmt.bufPrint(buf, ":{s}", .{rt.symbols.nameOf(b.toSymbolId())}) catch rt.symbols.nameOf(b.toSymbolId())
     else
         rt.nameOfClassOf(b);
-    return rt.raisef(rt.eArgumentError, "comparison of {s} with {s} failed: comparator returned nil", .{ rt.nameOfClassOf(a), shown });
 }
 
 const testing = std.testing;

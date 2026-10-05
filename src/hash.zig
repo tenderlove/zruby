@@ -7,6 +7,7 @@ const handle = @import("handle.zig");
 const SymbolId = @import("symbol.zig").SymbolId;
 const SymbolTable = @import("symbol.zig").SymbolTable;
 const RString = @import("string.zig").RString;
+const bignum = @import("bignum.zig");
 const RArray = @import("array.zig").RArray;
 const RBlock = @import("method.zig").RBlock;
 const runtime = @import("runtime.zig");
@@ -188,6 +189,8 @@ pub const ObjectKeyOps = struct {
         if (key.isString()) {
             return hashBits(object.hashToFixnum(RString.hashOf(key)));
         }
+        // ...and a bignum by its digits, which is `Integer#hash` too.
+        if (key.isBignum()) return hashBits(object.hashToFixnum(bignum.hash(key)));
 
         const scope = ctx.rt.newScope();
         defer scope.release();

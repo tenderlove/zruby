@@ -1,6 +1,10 @@
 const std = @import("std");
 const Value = @import("value.zig").Value;
-const RBignum = @import("bignum.zig").RBignum;
+const bignum = @import("bignum.zig");
+const RBignum = bignum.RBignum;
+const RArray = @import("array.zig").RArray;
+const object = @import("object.zig");
+const compar = @import("compar.zig");
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const Error = runtime.Error;
@@ -14,14 +18,25 @@ pub const RNumeric = struct {
         try rt.defineMethod(rt.cInteger, "-", intMinus);
         try rt.defineMethod(rt.cInteger, "*", intMul);
         try rt.defineMethod(rt.cInteger, "/", intDiv);
+        try rt.defineMethod(rt.cInteger, "div", intDivInt);
+        try rt.defineMethod(rt.cInteger, "%", intMod);
+        try rt.defineMethod(rt.cInteger, "modulo", intMod);
+        try rt.defineMethod(rt.cInteger, "divmod", intDivmod);
         try rt.defineMethod(rt.cInteger, "==", intEq);
+        try rt.defineMethod(rt.cInteger, "eql?", intEqlP);
+        try rt.defineMethod(rt.cInteger, "hash", intHash);
         try rt.defineMethod(rt.cInteger, "<", intLt);
         try rt.defineMethod(rt.cInteger, ">", intGt);
         try rt.defineMethod(rt.cInteger, "<<", intLShift);
+        try rt.defineMethod(rt.cInteger, ">>", intRShift);
         try rt.defineMethod(rt.cInteger, "&", intAnd);
         try rt.defineMethod(rt.cInteger, "|", intOr);
+        try rt.defineMethod(rt.cInteger, "^", intXor);
+        try rt.defineMethod(rt.cInteger, "~", intNot);
+        try rt.defineMethod(rt.cInteger, "-@", intUminus);
         try rt.defineMethod(rt.cInteger, "**", intPow);
         try rt.defineMethod(rt.cInteger, "to_f", intToF);
+        try rt.defineMethod(rt.cInteger, "bit_length", intBitLength);
 
         try rt.defineMethod(rt.cFloat, "+", floatPlus);
         try rt.defineMethod(rt.cFloat, "-", floatMinus);
@@ -37,144 +52,284 @@ pub const RNumeric = struct {
 
     // ---- Integer ----
     //
-    // The receiver is always a Fixnum (dispatch guarantees it). A Fixnum argument
-    // stays on the integer path; a Float argument promotes the whole operation to
-    // Float, the way `Integer#coerce` does in Ruby.
+    // The receiver is a Fixnum or a bignum. Two Fixnums stay on the machine-word
+    // path; any bignum goes through `bignum.zig`; a Float argument promotes the
+    // whole operation to Float, the way `Integer#coerce` does in Ruby.
 
     fn intPlus(rt: *Runtime, recv: Value, a: Value) Error!Value {
-        if (recv.isBignum()) return error.NotImplemented; // bignum arithmetic is not here yet
-        if (a.isFixnum()) return boxInt(rt, @as(i128, recv.toInt()) + a.toInt());
+        if (recv.isFixnum() and a.isFixnum()) return boxInt(rt, @as(i128, recv.toInt()) + a.toInt());
+        if (a.isInteger()) return bignum.plus(rt, recv, a);
         if (a.isFlonum()) return newFloat(intToF64(recv) + a.flonumToDouble());
         return coerceError(rt, a, "Integer");
     }
 
     fn intMinus(rt: *Runtime, recv: Value, a: Value) Error!Value {
-        if (recv.isBignum()) return error.NotImplemented; // bignum arithmetic is not here yet
-        if (a.isFixnum()) return boxInt(rt, @as(i128, recv.toInt()) - a.toInt());
+        if (recv.isFixnum() and a.isFixnum()) return boxInt(rt, @as(i128, recv.toInt()) - a.toInt());
+        if (a.isInteger()) return bignum.minus(rt, recv, a);
         if (a.isFlonum()) return newFloat(intToF64(recv) - a.flonumToDouble());
         return coerceError(rt, a, "Integer");
     }
 
     fn intMul(rt: *Runtime, recv: Value, a: Value) Error!Value {
-        if (recv.isBignum()) return error.NotImplemented; // bignum arithmetic is not here yet
-        if (a.isFixnum()) return boxInt(rt, @as(i128, recv.toInt()) * a.toInt());
+        if (recv.isFixnum() and a.isFixnum()) return boxInt(rt, @as(i128, recv.toInt()) * a.toInt());
+        if (a.isInteger()) return bignum.mul(rt, recv, a);
         if (a.isFlonum()) return newFloat(intToF64(recv) * a.flonumToDouble());
         return coerceError(rt, a, "Integer");
     }
 
     fn intDiv(rt: *Runtime, recv: Value, a: Value) Error!Value {
-        if (recv.isBignum()) return error.NotImplemented; // bignum arithmetic is not here yet
         if (a.isFlonum()) return newFloat(intToF64(recv) / a.flonumToDouble());
-        if (a.isFixnum()) {
-            const b = a.toInt();
-            if (b == 0) return error.NotImplemented; // ZeroDivisionError once it exists
-            // Ruby integer division floors toward negative infinity.
-            return boxInt(rt, @divFloor(@as(i128, recv.toInt()), b));
-        }
-        return coerceError(rt, a, "Integer");
+        if (!a.isInteger()) return coerceError(rt, a, "Integer");
+        if (a == Value.fromInt(0)) return zeroDivision(rt);
+        if (recv.isFixnum() and a.isFixnum()) return boxInt(rt, @divFloor(@as(i128, recv.toInt()), a.toInt()));
+        return (try bignum.divmod(rt, recv, a)).q;
     }
 
-    fn intEq(_: *Runtime, recv: Value, a: Value) Error!Value {
-        if (recv.isBignum()) return error.NotImplemented; // bignum arithmetic is not here yet
-        if (a.isFixnum()) return Value.fromBool(recv.toInt() == a.toInt());
-        if (a.isFlonum()) return Value.fromBool(intToF64(recv) == a.flonumToDouble());
-        return Value.qfalse;
+    /// `div`: `/`, floored to an Integer even when the divisor is a Float.
+    fn intDivInt(rt: *Runtime, recv: Value, a: Value) Error!Value {
+        if (a.isFlonum()) {
+            const d = a.flonumToDouble();
+            if (d == 0) return zeroDivision(rt);
+            return bignum.fromF64(rt, @floor(intToF64(recv) / d));
+        }
+        return intDiv(rt, recv, a);
+    }
+
+    fn intMod(rt: *Runtime, recv: Value, a: Value) Error!Value {
+        if (a.isFlonum()) {
+            const d = a.flonumToDouble();
+            if (d == 0) return zeroDivision(rt);
+            return newFloat(floatMod(intToF64(recv), d));
+        }
+        if (!a.isInteger()) return coerceError(rt, a, "Integer");
+        if (a == Value.fromInt(0)) return zeroDivision(rt);
+        if (recv.isFixnum() and a.isFixnum()) return Value.fromInt(@mod(recv.toInt(), a.toInt()));
+        return (try bignum.divmod(rt, recv, a)).r;
+    }
+
+    fn intDivmod(rt: *Runtime, recv: Value, a: Value) Error!Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        if (a.isFlonum()) {
+            const d = a.flonumToDouble();
+            if (d == 0) return zeroDivision(rt);
+            const qr = floatDivmod(intToF64(recv), d);
+            const q = scope.holdRef(try bignum.fromF64(rt, qr.q));
+            const r = scope.holdRef(try newFloat(qr.r));
+            return pair(rt, q.get(), r.get());
+        }
+        if (!a.isInteger()) return coerceError(rt, a, "Integer");
+        if (a == Value.fromInt(0)) return zeroDivision(rt);
+        if (recv.isFixnum() and a.isFixnum()) {
+            const x = recv.toInt();
+            const y = a.toInt();
+            const q = scope.holdRef(try boxInt(rt, @divFloor(@as(i128, x), y)));
+            return pair(rt, q.get(), Value.fromInt(@mod(x, y)));
+        }
+        const qr = try bignum.divmod(rt, recv, a);
+        const q = scope.holdRef(qr.q);
+        const r = scope.holdRef(qr.r);
+        return pair(rt, q.get(), r.get());
+    }
+
+    fn pair(rt: *Runtime, a: Value, b: Value) Error!Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const ha = scope.holdRef(a);
+        const hb = scope.holdRef(b);
+        const out = scope.holdRef(try RArray.init(rt, 2, rt.cArray));
+        try out.get().cast(RArray).push(rt, ha.get());
+        try out.get().cast(RArray).push(rt, hb.get());
+        return out.get();
+    }
+
+    /// `recv <=> a` for a numeric `a`, null when Float NaN makes them unordered.
+    /// Anything else raises the way CRuby's relational operators do.
+    fn intCompare(rt: *Runtime, recv: Value, a: Value) Error!?std.math.Order {
+        if (recv.isFixnum() and a.isFixnum()) return std.math.order(recv.toInt(), a.toInt());
+        if (a.isInteger()) return bignum.cmp(recv, a);
+        if (a.isFlonum()) return bignum.cmpFloat(rt, recv, a.flonumToDouble());
+        var buf: [128]u8 = undefined;
+        return rt.raisef(rt.eArgumentError, "comparison of Integer with {s} failed: coercion was not possible", .{compar.describe(rt, &buf, a)});
     }
 
     fn intLt(rt: *Runtime, recv: Value, a: Value) Error!Value {
-        if (recv.isBignum()) return error.NotImplemented; // bignum arithmetic is not here yet
-        if (a.isFixnum()) return Value.fromBool(recv.toInt() < a.toInt());
-        if (a.isFlonum()) return Value.fromBool(intToF64(recv) < a.flonumToDouble());
-        return coerceError(rt, a, "Integer");
+        return Value.fromBool((try intCompare(rt, recv, a) orelse return Value.qfalse) == .lt);
     }
 
     fn intGt(rt: *Runtime, recv: Value, a: Value) Error!Value {
-        if (recv.isBignum()) return error.NotImplemented; // bignum arithmetic is not here yet
-        if (a.isFixnum()) return Value.fromBool(recv.toInt() > a.toInt());
-        if (a.isFlonum()) return Value.fromBool(intToF64(recv) > a.flonumToDouble());
-        return coerceError(rt, a, "Integer");
+        return Value.fromBool((try intCompare(rt, recv, a) orelse return Value.qfalse) == .gt);
+    }
+
+    fn intEq(rt: *Runtime, recv: Value, a: Value) Error!Value {
+        if (recv.isFixnum() and a.isFixnum()) return Value.fromBool(recv == a);
+        if (a.isInteger()) return Value.fromBool(bignum.cmp(recv, a) == .eq);
+        if (a.isFlonum()) return Value.fromBool(try bignum.cmpFloat(rt, recv, a.flonumToDouble()) == .eq);
+        return Value.qfalse;
+    }
+
+    /// Unlike `==`, a Float is never `eql?` to an Integer.
+    fn intEqlP(_: *Runtime, recv: Value, a: Value) Error!Value {
+        if (!a.isInteger()) return Value.qfalse;
+        return Value.fromBool(recv == a or (recv.isBignum() and a.isBignum() and bignum.cmp(recv, a) == .eq));
+    }
+
+    /// A bignum by value, as `Hash` keys it; a Fixnum as `Object#hash` hashes any
+    /// immediate.
+    fn intHash(_: *Runtime, recv: Value) Error!Value {
+        if (recv.isBignum()) return object.hashToFixnum(bignum.hash(recv));
+        return object.hashToFixnum(object.mix64(recv.raw()));
     }
 
     fn intAnd(rt: *Runtime, recv: Value, a: Value) Error!Value {
-        if (recv.isBignum()) return error.NotImplemented; // bignum arithmetic is not here yet
-        if (!a.isFixnum()) return coerceError(rt, a, "Integer");
-        return Value.fromInt(recv.toInt() & a.toInt());
+        if (recv.isFixnum() and a.isFixnum()) return Value.fromInt(recv.toInt() & a.toInt());
+        if (a.isInteger()) return bignum.bitOp(rt, recv, a, .@"and");
+        return coerceError(rt, a, "Integer");
     }
 
     fn intOr(rt: *Runtime, recv: Value, a: Value) Error!Value {
-        if (recv.isBignum()) return error.NotImplemented; // bignum arithmetic is not here yet
-        if (!a.isFixnum()) return coerceError(rt, a, "Integer");
-        return Value.fromInt(recv.toInt() | a.toInt());
+        if (recv.isFixnum() and a.isFixnum()) return Value.fromInt(recv.toInt() | a.toInt());
+        if (a.isInteger()) return bignum.bitOp(rt, recv, a, .@"or");
+        return coerceError(rt, a, "Integer");
+    }
+
+    fn intXor(rt: *Runtime, recv: Value, a: Value) Error!Value {
+        if (recv.isFixnum() and a.isFixnum()) return Value.fromInt(recv.toInt() ^ a.toInt());
+        if (a.isInteger()) return bignum.bitOp(rt, recv, a, .xor);
+        return coerceError(rt, a, "Integer");
+    }
+
+    fn intNot(rt: *Runtime, recv: Value) Error!Value {
+        if (recv.isFixnum()) return Value.fromInt(~recv.toInt());
+        return bignum.minus(rt, Value.fromInt(-1), recv);
+    }
+
+    fn intUminus(rt: *Runtime, recv: Value) Error!Value {
+        if (recv.isFixnum()) return boxInt(rt, -@as(i128, recv.toInt()));
+        return bignum.negate(rt, recv);
     }
 
     fn intLShift(rt: *Runtime, recv: Value, a: Value) Error!Value {
-        if (recv.isBignum()) return error.NotImplemented; // bignum arithmetic is not here yet
-        const width = try shiftWidth(rt, a);
-        const val = recv.toInt();
+        return shift(rt, recv, a, true);
+    }
 
-        // Zero shifts to zero at any width, including ones no result could hold.
-        if (val == 0) return Value.fromInt(0);
+    fn intRShift(rt: *Runtime, recv: Value, a: Value) Error!Value {
+        return shift(rt, recv, a, false);
+    }
 
-        if (width < 0) {
-            // A Fixnum is 63 bits, so a wider right shift is all sign bit by then.
-            // Written as a comparison rather than a negation: `-width` overflows.
-            if (width <= -63) return Value.fromInt(if (val < 0) -1 else 0);
-            return Value.fromInt(val >> @intCast(-width));
+    fn shift(rt: *Runtime, recv: Value, a: Value, left_in: bool) Error!Value {
+        var left = left_in;
+        // A width past any Fixnum: no shift right leaves anything but the sign, and
+        // no shift left could be held in memory.
+        if (a.isBignum()) {
+            if (a.cast(RBignum).isNegative()) left = !left;
+            if (recv == Value.fromInt(0)) return recv;
+            if (left) return error.OutOfMemory;
+            return Value.fromInt(if (isNegative(recv)) -1 else 0);
         }
-
-        // `val` is under 2^62, so a width under 63 still fits the i128; past that
-        // the bignum is built shifted.
-        if (width >= 63) return RBignum.fromShifted(rt, val, @intCast(width));
-        return boxInt(rt, @as(i128, val) << @intCast(width));
+        var width = try shiftWidth(rt, a);
+        if (width < 0) {
+            left = !left;
+            width = -width;
+        }
+        const n: usize = @intCast(width);
+        if (recv.isFixnum()) {
+            const val = recv.toInt();
+            if (val == 0) return recv;
+            if (!left) return Value.fromInt(if (n >= 63) (if (val < 0) -1 else 0) else val >> @intCast(n));
+            // `val` is under 2^62, so a width under 63 still fits the i128.
+            if (n < 63) return boxInt(rt, @as(i128, val) << @intCast(n));
+        }
+        return if (left) bignum.lshift(rt, recv, n) else bignum.rshift(rt, recv, n);
     }
 
     fn intPow(rt: *Runtime, recv: Value, a: Value) Error!Value {
-        if (recv.isBignum()) return error.NotImplemented; // bignum arithmetic is not here yet
         if (a.isFlonum()) return newFloat(std.math.pow(f64, intToF64(recv), a.flonumToDouble()));
-        if (!a.isFixnum()) return coerceError(rt, a, "Integer");
+        if (!a.isInteger()) return coerceError(rt, a, "Integer");
 
-        const exp = a.toInt();
-        // CRuby answers a Rational here (`2 ** -1` is `(1/2)`). ZRuby has no Rational,
-        // so this is a seam like `boxInt`'s rather than an answer.
-        if (exp < 0) return error.NotImplemented;
+        // A magnitude of 1 or 0 never grows, whatever the exponent.
+        if (recv == Value.fromInt(0)) return Value.fromInt(if (a == Value.fromInt(0)) 1 else 0);
+        if (recv == Value.fromInt(1)) return Value.fromInt(1);
+        if (recv == Value.fromInt(-1)) return Value.fromInt(if (try isEven(rt, a)) 1 else -1);
 
-        // A magnitude of 1 or 0 never grows, so the loop below would spin through a
-        // huge exponent without ever overflowing out of it. Every other base outgrows
-        // a Fixnum within 63 multiplications.
-        const base = recv.toInt();
-        if (base == 0) return Value.fromInt(if (exp == 0) 1 else 0);
-        if (base == 1) return Value.fromInt(1);
-        if (base == -1) return Value.fromInt(if (@rem(exp, 2) == 0) 1 else -1);
+        // CRuby answers a Rational here (`2 ** -1` is `(1/2)`); there is no Rational yet.
+        if (isNegative(a)) return error.NotImplemented;
+        if (a.isBignum()) return rt.raiseWith(rt.eArgumentError, "exponent is too large");
+        const exp: u64 = @intCast(a.toInt());
 
-        var acc: i128 = 1;
-        var n = exp;
-        while (n > 0) : (n -= 1) {
-            // Past an i128 this needs bignum multiplication, which is not here yet.
-            const prod, const overflow = @mulWithOverflow(acc, base);
-            if (overflow != 0) return error.NotImplemented;
-            acc = prod;
+        if (recv.isFixnum()) {
+            var acc: i128 = 1;
+            var n = exp;
+            while (n > 0) : (n -= 1) {
+                const prod, const overflow = @mulWithOverflow(acc, recv.toInt());
+                if (overflow != 0) break;
+                acc = prod;
+            } else return boxInt(rt, acc);
         }
-        return boxInt(rt, acc);
+        return bignum.pow(rt, recv, exp);
+    }
+
+    fn isEven(rt: *Runtime, v: Value) Error!bool {
+        return (try intAnd(rt, v, Value.fromInt(1))) == Value.fromInt(0);
+    }
+
+    fn isNegative(v: Value) bool {
+        return if (v.isFixnum()) v.toInt() < 0 else v.cast(RBignum).isNegative();
     }
 
     fn intToF(_: *Runtime, recv: Value) Error!Value {
-        if (recv.isBignum()) return error.NotImplemented; // bignum arithmetic is not here yet
         return newFloat(intToF64(recv));
     }
 
-    /// A shift width. CRuby converts with `rb_to_int`, so a Float truncates toward
-    /// zero; `to_int` on any other object is not honored here yet.
+    pub fn builtinInt2Str(rt: *Runtime, recv: Value, base_arg: Value) Error!Value {
+        const base = try shiftWidth(rt, base_arg);
+        if (base < 2 or base > 36) return rt.raisef(rt.eArgumentError, "invalid radix {d}", .{base});
+        return intString(rt, recv, @intCast(base));
+    }
+
+    fn intString(rt: *Runtime, recv: Value, base: u8) Error!Value {
+        if (recv.isFixnum()) {
+            var buf: [66]u8 = undefined;
+            const n = recv.toInt();
+            var len: usize = 0;
+            if (n < 0) {
+                buf[0] = '-';
+                len = 1;
+            }
+            len += std.fmt.printInt(buf[len..], @abs(n), base, .lower, .{});
+            return rt.newString(buf[0..len]);
+        }
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(rt.mem);
+        if (recv.cast(RBignum).isNegative()) try out.append(rt.mem, '-');
+        try bignum.appendMagnitude(rt.mem, &out, recv, base, .lower);
+        return rt.newString(out.items);
+    }
+
+    fn intBitLength(rt: *Runtime, recv: Value) Error!Value {
+        if (recv.isFixnum()) {
+            const n = recv.toInt();
+            const m: u64 = @bitCast(if (n < 0) ~n else n);
+            return Value.fromInt(64 - @clz(m));
+        }
+        return Value.fromInt(@intCast(try bignum.bitLength(rt, recv)));
+    }
+
+    /// A shift width or radix. CRuby converts with `rb_to_int`, so a Float truncates
+    /// toward zero; `to_int` on any other object is not honored here yet.
     fn shiftWidth(rt: *Runtime, a: Value) Error!i64 {
         if (a.isFixnum()) return a.toInt();
         if (a.isFlonum()) {
-            // A flonum is always finite, and every width past 63 gets the same
-            // answer whatever its exact value, so clamping keeps the cast in range.
+            // A flonum is always finite, and nothing that size could be held anyway.
             const d = @trunc(a.flonumToDouble());
-            if (d >= 63) return 63;
-            if (d <= -63) return -63;
+            if (@abs(d) >= 0x1p62) return error.OutOfMemory;
             return @intFromFloat(d);
         }
         return conversionError(rt, a);
+    }
+
+    fn zeroDivision(rt: *Runtime) Error {
+        return rt.raiseWith(rt.eZeroDivisionError, "divided by 0");
     }
 
     /// The `rb_to_int` failure, which names `nil`, `true` and `false` by value
@@ -212,17 +367,20 @@ pub const RNumeric = struct {
         return newFloat(recv.flonumToDouble() / (try argToF64(rt, a)));
     }
 
-    fn floatEq(_: *Runtime, recv: Value, a: Value) Error!Value {
+    fn floatEq(rt: *Runtime, recv: Value, a: Value) Error!Value {
         if (a.isFlonum()) return Value.fromBool(recv.flonumToDouble() == a.flonumToDouble());
-        if (a.isFixnum()) return Value.fromBool(recv.flonumToDouble() == intToF64(a));
+        if (a.isInteger()) return Value.fromBool(try bignum.cmpFloat(rt, a, recv.flonumToDouble()) == .eq);
         return Value.qfalse;
     }
 
+    // Against an Integer, exactly, from the Integer's side: `d < i` is `i > d`.
     fn floatLt(rt: *Runtime, recv: Value, a: Value) Error!Value {
+        if (a.isInteger()) return Value.fromBool(try bignum.cmpFloat(rt, a, recv.flonumToDouble()) == .gt);
         return Value.fromBool(recv.flonumToDouble() < (try argToF64(rt, a)));
     }
 
     fn floatGt(rt: *Runtime, recv: Value, a: Value) Error!Value {
+        if (a.isInteger()) return Value.fromBool(try bignum.cmpFloat(rt, a, recv.flonumToDouble()) == .lt);
         return Value.fromBool(recv.flonumToDouble() > (try argToF64(rt, a)));
     }
 
@@ -251,30 +409,44 @@ pub const RNumeric = struct {
         return s;
     }
 
-    fn floatToI(_: *Runtime, recv: Value) Error!Value {
-        const d = @trunc(recv.flonumToDouble());
-        // 2^62 is exact as a double while `FIXNUM_MAX` (2^62 - 1) is not, so the
-        // bound is written half-open around `FIXNUM_MIN`, which is exact.
-        const limit = -@as(f64, @floatFromInt(Value.FIXNUM_MIN));
-        if (d < -limit or d >= limit) return error.NotImplemented;
-        return Value.fromInt(@intFromFloat(d));
+    fn floatToI(rt: *Runtime, recv: Value) Error!Value {
+        // A flonum is always finite, so there is no Infinity or NaN to refuse.
+        return bignum.fromF64(rt, recv.flonumToDouble());
     }
 
     // ---- shared numeric helpers ----
 
     fn intToF64(v: Value) f64 {
-        return @floatFromInt(v.toInt());
+        return if (v.isFixnum()) @floatFromInt(v.toInt()) else bignum.toF64(v);
     }
 
     /// A numeric argument as a double, or a coercion `TypeError`.
     fn argToF64(rt: *Runtime, arg: Value) Error!f64 {
-        if (arg.isFixnum()) return intToF64(arg);
+        if (arg.isInteger()) return intToF64(arg);
         if (arg.isFlonum()) return arg.flonumToDouble();
         return coerceError(rt, arg, "Float");
     }
 
+    /// Ruby's `%` on doubles, CRuby's `flo_mod`: the result takes the divisor's sign.
+    fn floatMod(x: f64, y: f64) f64 {
+        const r = @rem(x, y);
+        return if (r != 0 and (r < 0) != (y < 0)) r + y else r;
+    }
+
+    /// CRuby's `flodivmod`.
+    fn floatDivmod(x: f64, y: f64) struct { q: f64, r: f64 } {
+        var r = @rem(x, y);
+        var q = if (std.math.isInf(x) and !std.math.isInf(y)) x else (x - r) / y;
+        if (y * r < 0) {
+            r += y;
+            q -= 1;
+        }
+        return .{ .q = @round(q), .r = r };
+    }
+
     fn coerceError(rt: *Runtime, arg: Value, comptime into: []const u8) Error {
-        return rt.raisef(rt.eTypeError, "{s} can't be coerced into " ++ into, .{rt.nameOfClassOf(arg)});
+        var buf: [128]u8 = undefined;
+        return rt.raisef(rt.eTypeError, "{s} can't be coerced into " ++ into, .{compar.describe(rt, &buf, arg)});
     }
 
     /// An integer result as a Fixnum, or a bignum once it outgrows one.
