@@ -726,12 +726,12 @@ pub const Compiler = struct {
     }
 
     fn compileSuperNode(self: *Compiler, scope: *Scope, node: *const c.pm_super_node_t) !*Insn {
-        var params: std.ArrayList(*Insn) = .empty;
-        if (node.*.arguments) |argnode| {
-            const args = argnode.*.arguments.nodes[0..argnode.*.arguments.size];
-            for (args) |arg| try params.append(self.allocator, try self.compileNode(scope, arg));
-        }
-        return self.emitSuper(scope, params, node.*.block, &.{}, false);
+        var flags: ir.CallFlags = .{};
+        const params: std.ArrayList(*Insn) = if (node.*.arguments) |argnode|
+            try self.compileArguments(scope, argnode, &flags)
+        else
+            .empty;
+        return self.emitSuper(scope, params, node.*.block, flags);
     }
 
     fn compileForwardingSuperNode(cc: *Compiler, scope: *Scope, node: *const c.pm_forwarding_super_node_t) !*Insn {
@@ -751,7 +751,7 @@ pub const Compiler = struct {
             for (scope.kw_names) |name| {
                 try params.append(cc.allocator, try scope.readVariable(name, scope.currentBlock()));
             }
-            return cc.emitSuper(scope, params, @ptrCast(node.*.block), scope.kw_names, false);
+            return cc.emitSuper(scope, params, @ptrCast(node.*.block), .{ .kw_names = scope.kw_names });
         }
 
         const rest_name = scope.rest_name orelse return error.NotImplementedError;
@@ -766,7 +766,7 @@ pub const Compiler = struct {
                 _ = try scope.pushInvokeBuiltin(push, "rb_builtin_ary_push", &.{ splat, val });
             }
         }
-        return cc.emitSuper(scope, params, @ptrCast(node.*.block), scope.kw_names, true);
+        return cc.emitSuper(scope, params, @ptrCast(node.*.block), .{ .kw_names = scope.kw_names, .has_splat = true });
     }
 
     fn emitSuper(
@@ -774,8 +774,7 @@ pub const Compiler = struct {
         scope: *Scope,
         params_in: std.ArrayList(*Insn),
         block_node: ?*c.pm_node_t,
-        kw_names: []const []const u8,
-        has_splat: bool,
+        arg_flags: ir.CallFlags,
     ) !*Insn {
         // A block frame's method slot holds an `RBlock`, which carries no entry.
         if (scope.is_block) return error.NotImplementedError;
@@ -792,7 +791,9 @@ pub const Compiler = struct {
             // Both forms forward this frame's block when none is written at the site.
             try scope.pushLoadBlock();
 
-        const flags: ir.CallFlags = .{ .self_call = true, .super = true, .has_splat = has_splat, .kw_names = kw_names };
+        var flags = arg_flags;
+        flags.self_call = true;
+        flags.super = true;
 
         if (literal_block) {
             try cc.spillLocals(scope);
@@ -1236,22 +1237,101 @@ pub const Compiler = struct {
         return try scope.pushDefineClass(cbase, class_name, cref, superclass, body_cfg);
     }
 
-    fn compileDefinedNode(self: *Compiler, scope: *Scope, node: *const c.pm_defined_node_t) !*Insn {
-        const value = node.*.value;
+    const DefinedExits = struct {
+        merge: ?*BasicBlock = null,
+        nils: std.ArrayList(*Insn) = .empty,
+    };
 
+    fn compileDefinedNode(cc: *Compiler, scope: *Scope, node: *const c.pm_defined_node_t) !*Insn {
+        var exits: DefinedExits = .{};
+        const answer = try cc.compileDefinedExpr(scope, node.*.value, &exits);
+        const merge = exits.merge orelse return answer;
+        try scope.pushJump(merge);
+        try scope.sealBlock(merge);
+        scope.setCurrentBlock(merge);
+        try exits.nils.append(cc.allocator, answer);
+        return try scope.pushPhi(exits.nils);
+    }
+
+    fn compileDefinedExpr(cc: *Compiler, scope: *Scope, value: *const c.pm_node_t, exits: *DefinedExits) !*Insn {
+        if (staticDefined(value)) |answer| return try scope.pushLoadString(answer, .us_ascii);
         return switch (value.*.type) {
             c.PM_CONSTANT_PATH_NODE => blk: {
                 const read: *const c.pm_constant_path_node_t = @ptrCast(value);
-                const parent = try self.compileNode(scope, read.*.parent);
-                break :blk try scope.pushDefinedNode(parent, self.stringFromId(read.*.name), .constant);
+                // `::Foo` would ask Object.
+                const parent_node = read.*.parent orelse return cc.notImplemented(@ptrCast(value));
+                try cc.definedPrecheck(scope, parent_node, exits);
+                const parent = try cc.compileNode(scope, parent_node);
+                break :blk try scope.pushDefinedNode(parent, cc.stringFromId(read.*.name), .constant);
             },
             c.PM_CONSTANT_READ_NODE => blk: {
                 const read: *const c.pm_constant_read_node_t = @ptrCast(value);
                 const cref = try scope.readVariable("%cref", scope.currentBlock());
-                break :blk try scope.pushDefinedNode(cref, self.stringFromId(read.*.name), .constant);
+                break :blk try scope.pushDefinedNode(cref, cc.stringFromId(read.*.name), .constant);
             },
-            else => try self.notImplemented(@ptrCast(value)),
+            c.PM_INSTANCE_VARIABLE_READ_NODE => blk: {
+                const read: *const c.pm_instance_variable_read_node_t = @ptrCast(value);
+                const self_op = try scope.readVariable("self", scope.currentBlock());
+                break :blk try scope.pushDefinedNode(self_op, cc.stringFromId(read.*.name), .ivar);
+            },
+            c.PM_CALL_NODE => blk: {
+                const call: *const c.pm_call_node_t = @ptrCast(value);
+                if (call.*.block != null) return cc.notImplemented(@ptrCast(value));
+                // CRuby checks the arguments before the receiver.
+                if (call.*.arguments) |argnode| {
+                    for (argnode.*.arguments.nodes[0..argnode.*.arguments.size]) |arg| {
+                        try cc.definedPrecheck(scope, arg, exits);
+                    }
+                }
+                // Only a receiverless call may reach a private method; unlike a call,
+                // `defined?(self.foo)` does not.
+                const recv_node = call.*.receiver orelse {
+                    const self_op = try scope.readVariable("self", scope.currentBlock());
+                    break :blk try scope.pushDefinedNode(self_op, cc.stringFromId(call.*.name), .func);
+                };
+                // CRuby also rescues a receiver that raises into nil; this lets it raise.
+                try cc.definedPrecheck(scope, recv_node, exits);
+                const recv = try cc.compileNode(scope, recv_node);
+                break :blk try scope.pushDefinedNode(recv, cc.stringFromId(call.*.name), .method);
+            },
+            else => try cc.notImplemented(@ptrCast(value)),
         };
+    }
+
+    /// The `defined?` answers known without running anything.
+    fn staticDefined(node: *const c.pm_node_t) ?[]const u8 {
+        return switch (node.*.type) {
+            c.PM_LOCAL_VARIABLE_READ_NODE => "local-variable",
+            c.PM_SELF_NODE => "self",
+            c.PM_NIL_NODE => "nil",
+            c.PM_TRUE_NODE => "true",
+            c.PM_FALSE_NODE => "false",
+            c.PM_INTEGER_NODE, c.PM_FLOAT_NODE, c.PM_STRING_NODE, c.PM_SYMBOL_NODE => "expression",
+            else => null,
+        };
+    }
+
+    /// Leave for `exits` unless `node` is defined.
+    fn definedPrecheck(cc: *Compiler, scope: *Scope, node: *const c.pm_node_t, exits: *DefinedExits) error{ NotImplementedError, OutOfMemory }!void {
+        if (staticDefined(node) != null) return;
+        const answer = try cc.compileDefinedExpr(scope, node, exits);
+
+        const merge = exits.merge orelse blk: {
+            const b = try scope.newBlock();
+            exits.merge = b;
+            break :blk b;
+        };
+        const defined = try scope.newBlock();
+        const undefined_ = try scope.newBlock();
+        try scope.pushCond(answer, defined, undefined_);
+        try scope.sealBlock(defined);
+        try scope.sealBlock(undefined_);
+
+        scope.setCurrentBlock(undefined_);
+        try scope.pushJump(merge);
+        try exits.nils.append(cc.allocator, answer);
+
+        scope.setCurrentBlock(defined);
     }
 
     fn compileElseNode(cc: *Compiler, scope: *Scope, node: *const c.pm_else_node_t) !*Insn {

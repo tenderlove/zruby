@@ -2650,11 +2650,16 @@ fn definedValue(rt: *Runtime, kind: ir.DefinedKind, on: Value, id: SymbolId) !Va
             rt.crefConstDefined(on, id)
         else
             (on.isClass() or on.isModule()) and rt.scopedConstDefined(on, id),
+        .ivar => on.isHeapObject() and rt.shapes.indexOf(on.header().shape().id, id) != null,
+        .func => rt.findMethod(on, id) != null,
+        .method => if (rt.findMethod(on, id)) |m| m.cast(RMethod).visibility != .private else false,
         else => unreachable,
     };
     if (!present) return Value.qnil;
     return rt.newFrozenString(switch (kind) {
         .constant => "constant",
+        .ivar => "instance-variable",
+        .func, .method => "method",
         else => unreachable,
     });
 }

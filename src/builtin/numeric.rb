@@ -102,6 +102,11 @@ class Integer
   end
 
   #: () -> Integer
+  def size
+    8
+  end
+
+  #: () -> Integer
   def to_i
     self
   end

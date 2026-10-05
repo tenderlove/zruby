@@ -48,6 +48,9 @@ pub const CallFlags = struct {
 
 pub const DefinedKind = enum(u8) {
     constant,
+    ivar,
+    func,
+    method,
     gvar,
     cvar,
 };
@@ -748,6 +751,7 @@ pub const Instruction = union(InstructionName) {
 
             .defined => |x| switch (x.kind) {
                 .constant => Effect.readOnly(.Constant),
+                .ivar, .func, .method => Effect.readOnly(.Heap),
                 else => unreachable,
             },
 
