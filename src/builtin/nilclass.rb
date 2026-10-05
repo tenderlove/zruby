@@ -1,5 +1,5 @@
 class NilClass
-  #: () -> Integer
+  #: () -> fix
   def to_i
     0
   end

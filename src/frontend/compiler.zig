@@ -815,6 +815,16 @@ pub const Compiler = struct {
                         return try cc.compilePrimitiveCall(scope, node, method_name, tbl);
                     }
                 }
+
+                // `i.saturating_succ`: a counter's `succ` that stays a Fixnum, clamping at
+                // the top instead of going to a bignum, so the lattice can keep the
+                // counter a Fixnum and nothing dispatches. Builtins only; there is no
+                // such method for user code to call.
+                if (std.mem.eql(u8, method_name, "saturating_succ") and
+                    node.*.arguments == null and node.*.block == null)
+                {
+                    return try scope.pushFixnumAddImm(try cc.compileNode(scope, recv_node), 1, true);
+                }
             }
         }
 
@@ -2195,7 +2205,6 @@ pub const Compiler = struct {
         if (primitive.Inlined.lookup(name)) |inl| {
             try cc.checkPrimitiveArity(name, params.items.len, inl.arity());
             return switch (inl) {
-                .rb_builtin_fixnum_inc => try scope.pushFixnumAddImm(params.items[0], 1),
                 .rb_builtin_is_string => try scope.pushIsType(params.items[0], .string),
                 .rb_builtin_is_array => try scope.pushIsType(params.items[0], .array),
                 .rb_builtin_eql => try scope.pushEql(params.items[0], params.items[1]),

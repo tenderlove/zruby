@@ -401,6 +401,7 @@ test {
     _ = @import("object.zig");
     _ = @import("data.zig");
     _ = @import("string.zig");
+    _ = @import("bignum.zig");
     _ = @import("class.zig");
     _ = @import("array.zig");
     _ = @import("range.zig");

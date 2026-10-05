@@ -116,9 +116,6 @@ const test_table = if (test_builtins) [_]Builtin{
 } else [_]Builtin{};
 
 pub const Inlined = enum {
-    /// `Primitive.rb_builtin_fixnum_inc(i)` -> `i + 1`, no dispatch.
-    rb_builtin_fixnum_inc,
-
     /// `Primitive.rb_builtin_is_string(x)` -> whether `x` is a String. The type test
     /// CRuby's `puts` and `rb_obj_as_string` use, which `is_a?(String)` cannot stand in
     /// for because `is_a?` is redefinable and CRuby's check is not.
@@ -146,7 +143,7 @@ pub const Inlined = enum {
     /// Argument count, counting an explicit `self` if the primitive takes one.
     pub fn arity(self: Inlined) u8 {
         return switch (self) {
-            .rb_builtin_alen, .rb_builtin_fixnum_inc, .rb_builtin_is_string, .rb_builtin_is_array, .rb_builtin_is_fixnum, .rb_builtin_is_proc, .rb_builtin_fixsign => 1,
+            .rb_builtin_alen, .rb_builtin_is_string, .rb_builtin_is_array, .rb_builtin_is_fixnum, .rb_builtin_is_proc, .rb_builtin_fixsign => 1,
             .rb_builtin_eql => 2,
             .rb_ensure_cmp => 3,
         };

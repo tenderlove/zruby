@@ -2270,7 +2270,7 @@ test "next jumps to the loop header" {
 //   4 if_exit
 //   5 then    (`break 42`)
 //   6 exit    ← 2 preds: header (nil), then_of_if (loadi 42)
-// The point of lowering `Primitive.rb_builtin_fixnum_inc` to an instruction rather
+// The point of lowering `saturating_succ` to an instruction rather
 // than a table entry is that no dispatch survives compilation — that is what user
 // code cannot reach in to redefine. Asserted as the absence of `call` and
 // `invokebuiltin` rather than against a golden listing, because the absence *is*
@@ -2714,7 +2714,7 @@ test "a self annotation on an immediate proves a fold the receiver needs" {
     // `Layout`-keyed guard could not express at all: `rb_class_layout` held
     // Array/String/Hash, because a fixnum has no header to carry a layout.
     const cfg = try compileBuiltinScope(allocator, "<rbs:test>",
-        \\ # @rbs self: Integer
+        \\ # @rbs self: fix
         \\ def next_one
         \\   self.succ
         \\ end
@@ -2778,12 +2778,12 @@ test "an RBS annotation types a call no instruction could" {
     try std.testing.expectEqual(1, calls);
 }
 
-test "an inlined Primitive lowers to fixnum_add_imm with no dispatch left" {
+test "saturating_succ lowers to a saturating fixnum_add_imm with no dispatch left" {
     const allocator = std.testing.allocator;
 
     const cfg = try compileBuiltinScope(allocator, "<primitive:test>",
         \\ i = 0
-        \\ Primitive.rb_builtin_fixnum_inc(i)
+        \\ i.saturating_succ
     );
     defer cfg.deinit();
 
@@ -2795,10 +2795,9 @@ test "an inlined Primitive lowers to fixnum_add_imm with no dispatch left" {
                 .fixnum_add_imm => |x| {
                     adds += 1;
                     try std.testing.expectEqual(1, x.imm);
+                    try std.testing.expect(x.saturate);
                 },
-                // A `getconst %Primitive` would mean the receiver was compiled as a
-                // real constant read, which is the shape that precedes a real send.
-                .call, .invokebuiltin, .get_constant => return error.UnexpectedDispatch,
+                .call, .invokebuiltin => return error.UnexpectedDispatch,
                 else => {},
             }
         }
@@ -2852,7 +2851,7 @@ test "coerce_to narrows its result so the comparison folds" {
     const allocator = std.testing.allocator;
 
     const cfg = try compileBuiltinScope(allocator, "<rbs:test>",
-        \\ # @rbs self: Integer
+        \\ # @rbs self: fix
         \\ def le other
         \\   other = Primitive.coerce_to(other, :int)
         \\   self < other
@@ -2896,7 +2895,7 @@ test "an is_a? guard plus a coerce folds the fixnum arm and leaves the fallback"
     const allocator = std.testing.allocator;
 
     const cfg = try compileBuiltinScope(allocator, "<rbs:test>",
-        \\ # @rbs self: Integer
+        \\ # @rbs self: fix
         \\ def le other
         \\   if other.is_a?(Integer)
         \\     other = Primitive.coerce_to(other, :int)
@@ -2962,7 +2961,7 @@ test "a <=> known to answer Integer? keeps only the fixsign arm" {
     const allocator = std.testing.allocator;
 
     const cfg = try compileBuiltinScope(allocator, "<rbs:test>",
-        \\ # @rbs self: Integer
+        \\ # @rbs self: fix
         \\ def gt other
         \\   c = Primitive.rb_ensure_cmp(self <=> other, self, other)
         \\   c = Primitive.rb_builtin_is_fixnum(c) ? Primitive.rb_builtin_fixsign(c) : Primitive.rb_cmpint(c, self, other)

@@ -2,7 +2,7 @@
 
 class Hash
   # @rbs!
-  #   def size: () -> Integer
+  #   def size: () -> fix
   #   def keys: () -> Array
   #   def key?: (untyped) -> bool
   #   def clear: () -> Hash
@@ -25,7 +25,7 @@ class Hash
     rebuilds = Primitive.rb_hash_rebuilds(self)
     i = 0
     while (at = Primitive.rb_hash_entry_next(self, i, bound, rebuilds))
-      i = at.succ
+      i = at.saturating_succ
       Primitive.yield_pair(
         Primitive.rb_hash_entry_key(self, at),
         Primitive.rb_hash_entry_value(self, at),

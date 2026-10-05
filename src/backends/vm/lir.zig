@@ -131,7 +131,7 @@ pub const LirInsn = union(enum) {
     guardtype: struct { dst: Reg, src: Reg, types: object.TypeSet },
     checktype: struct { dst: Reg, src: Reg, types: object.TypeSet, negate: bool, reason: ir.CheckReason, lhs: Reg, rhs: Reg },
     fixadd: struct { dst: Reg, lhs: Reg, rhs: Reg },
-    fixaddi: struct { dst: Reg, src: Reg, imm: i16 },
+    fixaddi: struct { dst: Reg, src: Reg, imm: i16, saturate: bool },
     fixsign: struct { dst: Reg, src: Reg },
     defmethod: struct { cref: Reg, name: []const u8, child: u16 },
     defsmethod: struct { recv: Reg, cref: Reg, name: []const u8, child: u16 },
@@ -1140,6 +1140,7 @@ const LirAssembler = struct {
                 .dst = site.write(insn),
                 .src = try site.read(x.src),
                 .imm = x.imm,
+                .saturate = x.saturate,
             } }),
             .define_method => |x| {
                 const cref = try site.read(x.cref);
@@ -2895,7 +2896,7 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
             try writeReg(x.src, w);
-            try w.print(", {d}", .{x.imm});
+            try w.print(", {d}{s}", .{ x.imm, if (x.saturate) " sat" else "" });
         },
         .defmethod => |x| {
             try writeReg(x.cref, w);

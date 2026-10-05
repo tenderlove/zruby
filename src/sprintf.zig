@@ -6,6 +6,8 @@ const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const Error = runtime.Error;
 const RString = @import("string.zig").RString;
+const bignum = @import("bignum.zig");
+const RBignum = bignum.RBignum;
 
 const Flags = struct {
     minus: bool = false, // `-` left-justify
@@ -58,11 +60,11 @@ pub fn format(rt: *Runtime, fmt: []const u8, args: []const Value) Error!Value {
 
         switch (conv) {
             '%' => try out.append(rt.mem, '%'),
-            'd', 'i', 'u' => try appendInt(rt, &out, try nextInt(rt, args, &argi), 10, .lower, flags, width, prec),
-            'x' => try appendInt(rt, &out, try nextInt(rt, args, &argi), 16, .lower, flags, width, prec),
-            'X' => try appendInt(rt, &out, try nextInt(rt, args, &argi), 16, .upper, flags, width, prec),
-            'o' => try appendInt(rt, &out, try nextInt(rt, args, &argi), 8, .lower, flags, width, prec),
-            'b', 'B' => try appendInt(rt, &out, try nextInt(rt, args, &argi), 2, .lower, flags, width, prec),
+            'd', 'i', 'u' => try appendInt(rt, &out, try nextInteger(rt, args, &argi), 10, .lower, flags, width, prec),
+            'x' => try appendInt(rt, &out, try nextInteger(rt, args, &argi), 16, .lower, flags, width, prec),
+            'X' => try appendInt(rt, &out, try nextInteger(rt, args, &argi), 16, .upper, flags, width, prec),
+            'o' => try appendInt(rt, &out, try nextInteger(rt, args, &argi), 8, .lower, flags, width, prec),
+            'b', 'B' => try appendInt(rt, &out, try nextInteger(rt, args, &argi), 2, .lower, flags, width, prec),
             's' => try appendStr(rt, &out, try nextArg(rt, args, &argi), flags, width, prec),
             'c' => try appendChar(rt, &out, try nextArg(rt, args, &argi)),
             'f', 'e', 'E', 'g', 'G' => try appendFloat(rt, &out, try nextArg(rt, args, &argi), conv, flags, width, prec),
@@ -107,14 +109,14 @@ fn nextArg(rt: *Runtime, args: []const Value, argi: *usize) Error!Value {
     return args[argi.*];
 }
 
-fn nextInt(rt: *Runtime, args: []const Value, argi: *usize) Error!i64 {
+fn nextInteger(rt: *Runtime, args: []const Value, argi: *usize) Error!Value {
     const v = try nextArg(rt, args, argi);
-    if (v.isFixnum()) return v.toInt();
+    if (v.isInteger()) return v;
     if (v.isFlonum()) {
         const d = @trunc(v.flonumToDouble());
-        // Outside the i64 range this would be a Bignum; that seam is not here yet.
-        if (!(d >= -9.0e18 and d <= 9.0e18)) return error.NotImplemented;
-        return @intFromFloat(d);
+        // Past a Fixnum this needs a Float-to-bignum conversion, which is not here yet.
+        if (!(d >= -4.0e18 and d <= 4.0e18)) return error.NotImplemented;
+        return Value.fromInt(@intFromFloat(d));
     }
     return rt.raisef(rt.eTypeError, "can't convert {s} into Integer", .{rt.nameOfClassOf(v)});
 }
@@ -124,21 +126,30 @@ fn nextInt(rt: *Runtime, args: []const Value, argi: *usize) Error!i64 {
 fn appendInt(
     rt: *Runtime,
     out: *Out,
-    value: i64,
+    value: Value,
     base: u8,
     case: std.fmt.Case,
     flags: Flags,
     width: ?usize,
     prec: ?usize,
 ) Error!void {
-    const neg = value < 0;
-    const mag: u64 = if (neg) @intCast(-@as(i128, value)) else @intCast(value);
-
     var digbuf: [66]u8 = undefined;
-    const digits = digbuf[0..std.fmt.printInt(&digbuf, mag, base, case, .{})];
+    var bigbuf: Out = .empty;
+    defer bigbuf.deinit(rt.mem);
+
+    // Sign and magnitude, whichever kind of Integer this is.
+    const neg, const digits = if (value.isBignum()) blk: {
+        try bignum.appendMagnitude(rt.mem, &bigbuf, value, base, case);
+        break :blk .{ value.cast(RBignum).isNegative(), bigbuf.items };
+    } else blk: {
+        const n = value.toInt();
+        const mag: u64 = @abs(n);
+        break :blk .{ n < 0, digbuf[0..std.fmt.printInt(&digbuf, mag, base, case, .{})] };
+    };
+    const is_zero = digits.len == 1 and digits[0] == '0';
 
     const sign: []const u8 = if (neg) "-" else if (flags.plus) "+" else if (flags.space) " " else "";
-    const prefix: []const u8 = if (flags.hash and mag != 0) switch (base) {
+    const prefix: []const u8 = if (flags.hash and !is_zero) switch (base) {
         16 => if (case == .upper) "0X" else "0x",
         8 => "0",
         2 => if (case == .upper) "0B" else "0b",

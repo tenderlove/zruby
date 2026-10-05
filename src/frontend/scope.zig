@@ -441,8 +441,8 @@ pub const Scope = struct {
         } });
     }
 
-    pub fn pushFixnumAddImm(self: *Scope, src: *Insn, imm: i16) !*Insn {
-        return try self.pushInsn(.{ .fixnum_add_imm = .{ .src = src, .imm = imm } });
+    pub fn pushFixnumAddImm(self: *Scope, src: *Insn, imm: i16, saturate: bool) !*Insn {
+        return try self.pushInsn(.{ .fixnum_add_imm = .{ .src = src, .imm = imm, .saturate = saturate } });
     }
 
     pub fn pushCallWithBlock(self: *Scope, recv: *Insn, name: []const u8, args: []const *Insn, block: ?*Insn, flags: ir.CallFlags) !*Insn {

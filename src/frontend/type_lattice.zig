@@ -18,6 +18,7 @@ pub const TypeSet = object.TypeSet;
 /// element for it. Only heap layouts the lattice can prove or refute appear here.
 fn atomForLayout(layout: Layout) ?Atom {
     return switch (layout) {
+        .bignum => .bignum,
         .string => .string,
         .array => .array,
         .hash => .hash,
@@ -69,26 +70,26 @@ pub const ReturnTable = struct {
     }
 };
 
-pub fn atomForClassName(name: []const u8) ?Atom {
-    const classes = std.StaticStringMap(Atom).initComptime(.{
-        // Immediates, and none of them subclassable. `Integer` is `fixnum` for
-        // the reason `loadi` is: there is no bignum to fall out to.
-        .{ "Integer", .fixnum },
-        .{ "Float", .flonum },
-        .{ "Symbol", .symbol },
-        .{ "NilClass", .nil },
-        .{ "TrueClass", .true_ },
-        .{ "FalseClass", .false_ },
-        .{ "String", .string },
-        .{ "Array", .array },
-        .{ "Hash", .hash },
+/// Every atom an instance of the class `name` can be. None of these classes can be
+/// subclassed into something the lattice would miss.
+pub fn typeSetForClassName(name: []const u8) ?TypeSet {
+    const classes = std.StaticStringMap(TypeSet).initComptime(.{
+        .{ "Integer", TypeSet.initMany(&.{ .fixnum, .bignum }) },
+        .{ "Float", TypeSet.initOne(.flonum) },
+        .{ "Symbol", TypeSet.initOne(.symbol) },
+        .{ "NilClass", TypeSet.initOne(.nil) },
+        .{ "TrueClass", TypeSet.initOne(.true_) },
+        .{ "FalseClass", TypeSet.initOne(.false_) },
+        .{ "String", TypeSet.initOne(.string) },
+        .{ "Array", TypeSet.initOne(.array) },
+        .{ "Hash", TypeSet.initOne(.hash) },
     });
     return classes.get(name);
 }
 
 pub fn classNameForAtom(atom: Atom) ?[]const u8 {
     return switch (atom) {
-        .fixnum => "Integer",
+        .fixnum, .bignum => "Integer",
         .flonum => "Float",
         .symbol => "Symbol",
         .nil => "NilClass",
@@ -105,7 +106,10 @@ pub fn typeSetForRbsName(name: []const u8) ?TypeSet {
     // `bool` is not one class, and RBS writes `nil` for NilClass's one instance.
     if (std.mem.eql(u8, name, "bool")) return .initMany(&.{ .true_, .false_ });
     if (std.mem.eql(u8, name, "nil")) return .initOne(.nil);
-    return .initOne(atomForClassName(name) orelse return null);
+    // Not RBS: zruby's own name for an Integer that cannot be a bignum, for the
+    // builtins that can promise one (a length, a hash, a `<=>`).
+    if (std.mem.eql(u8, name, "fix")) return .initOne(.fixnum);
+    return typeSetForClassName(name);
 }
 
 /// The rules the builtins' RBS annotations describe, dropping the rows the
@@ -113,24 +117,28 @@ pub fn typeSetForRbsName(name: []const u8) ?TypeSet {
 /// `rbs_signatures` stays a faithful record of what was actually annotated.
 const annotated_rules = rules: {
     @setEvalBranchQuota(100_000);
-    var buf: [rbs.signatures.len]ReturnRule = undefined;
+    // A class of more than one atom gets a rule for each.
+    var buf: [rbs.signatures.len * @typeInfo(Atom).@"enum".field_names.len]ReturnRule = undefined;
     var len: usize = 0;
 
     for (rbs.signatures) |sig| {
-        const recv = atomForClassName(sig.class) orelse continue;
+        const recvs = typeSetForClassName(sig.class) orelse continue;
 
         var result: TypeSet = .bottom;
         for (sig.returns) |name| {
             result = result.meet(typeSetForRbsName(name) orelse break);
         } else {
-            buf[len] = .{
-                .recv = recv,
-                .name = sig.method,
-                .min_arity = sig.min_arity,
-                .max_arity = sig.max_arity,
-                .result = result,
-            };
-            len += 1;
+            var it = recvs.atoms.iterator();
+            while (it.next()) |recv| {
+                buf[len] = .{
+                    .recv = recv,
+                    .name = sig.method,
+                    .min_arity = sig.min_arity,
+                    .max_arity = sig.max_arity,
+                    .result = result,
+                };
+                len += 1;
+            }
         }
     }
 
@@ -482,8 +490,8 @@ pub fn fold(rpo: []const *BasicBlock, types: []const TypeSet, trusted: bool) usi
                         .is_a => if (call.params.len == 1) {
                             const arg = call.params[0].resolve();
                             if (arg.data == .get_constant) {
-                                if (atomForClassName(arg.data.get_constant.name)) |atom| {
-                                    insn.data = .{ .istype = .{ .in = call.recv, .types = .initOne(atom) } };
+                                if (typeSetForClassName(arg.data.get_constant.name)) |set| {
+                                    insn.data = .{ .istype = .{ .in = call.recv, .types = set } };
                                     folded += 1;
                                 }
                             }
@@ -605,10 +613,13 @@ test "the return table is the builtins' RBS annotations" {
     try std.testing.expect(table.rules.len > 0);
 
     // `Integer#succ` and `#pred` are `#:` lines above Ruby methods in
-    // `numeric.rb`. `Array#length` and `String#length` are `@rbs!` members,
-    // because both are defined in Zig and have no `def` to sit above.
-    try std.testing.expect(table.get(.fixnum, "succ", 0).?.isOnly(.fixnum));
-    try std.testing.expect(table.get(.fixnum, "pred", 0).?.isOnly(.fixnum));
+    // `numeric.rb`, and answer either kind of Integer, whichever kind asks.
+    // `Array#length` and `String#length` are `@rbs!` members, because both are
+    // defined in Zig and have no `def` to sit above, and promise a `fix`.
+    const integer: TypeSet = .initMany(&.{ .fixnum, .bignum });
+    try std.testing.expect(table.get(.fixnum, "succ", 0).?.eql(integer));
+    try std.testing.expect(table.get(.bignum, "succ", 0).?.eql(integer));
+    try std.testing.expect(table.get(.fixnum, "pred", 0).?.eql(integer));
     try std.testing.expect(table.get(.array, "length", 0).?.isOnly(.fixnum));
     try std.testing.expect(table.get(.string, "length", 0).?.isOnly(.fixnum));
 
@@ -620,7 +631,7 @@ test "the return table is the builtins' RBS annotations" {
 
     // `Integer#+` is two overloads at one arity — `(Integer) -> Integer` and
     // `(Float) -> Float` — because a Float argument promotes the operation.
-    try std.testing.expect(table.get(.fixnum, "+", 1).?.eql(.initMany(&.{ .fixnum, .flonum })));
+    try std.testing.expect(table.get(.fixnum, "+", 1).?.eql(.initMany(&.{ .fixnum, .bignum, .flonum })));
 }
 
 test "a rule answers only at the arity it was annotated at" {
@@ -654,14 +665,13 @@ test "an annotation the lattice has no element for is dropped, not widened" {
     // `Object#nil?` is annotated in `nilclass.rb` and deliberately absent from
     // the table: every plain object is `.object`, so the rule would also claim a
     // subclass that overrode the method.
-    try std.testing.expect(atomForClassName("Object") == null);
+    try std.testing.expect(typeSetForClassName("Object") == null);
     try std.testing.expect(builtin_return_types.get(.object, "nil?", 0) == null);
 
     // The same goes for a return type with no atom. Dropping leaves the call at
     // ⊤, which is where `transfer`'s `.call` arm already had it.
     try std.testing.expect(typeSetForRbsName("untyped") == null);
     try std.testing.expect(typeSetForRbsName("self") == null);
-    try std.testing.expect(typeSetForRbsName("Integer").?.isOnly(.fixnum));
 }
 
 test "a type guard narrows by intersection rather than overwriting" {
@@ -681,7 +691,7 @@ test "a type guard narrows by intersection rather than overwriting" {
 test "a type guard can name an immediate, which a Layout cannot" {
     // The point of keying the guard on `TypeSet`: `Layout` has no entry for any
     // of these, because none of them has an object header to read one out of.
-    for ([_][]const u8{ "Integer", "Float", "Symbol", "NilClass", "TrueClass", "FalseClass" }) |name| {
+    for ([_][]const u8{ "Float", "Symbol", "NilClass", "TrueClass", "FalseClass" }) |name| {
         const set = typeSetForRbsName(name) orelse return error.ImmediateNotNameable;
         try std.testing.expect(!set.isBottom());
         const atom = set.singleAtom() orelse return error.NotOneAtom;
@@ -691,9 +701,9 @@ test "a type guard can name an immediate, which a Layout cannot" {
     // And the heap classes still resolve, through the same one map.
     try std.testing.expect(typeSetForRbsName("Array").?.isOnly(.array));
 
-    // `Integer` is one atom today and will be `{fixnum, bignum}` once there is a
-    // bignum; a set-keyed guard absorbs that without changing shape.
-    try std.testing.expect(typeSetForRbsName("Integer").?.isOnly(.fixnum));
+    // `Integer` is an immediate and a heap layout at once, which a set-keyed
+    // guard holds without changing shape.
+    try std.testing.expect(typeSetForRbsName("Integer").?.eql(.initMany(&.{ .fixnum, .bignum })));
 }
 
 test "a set-keyed guard round-trips through an instruction word" {

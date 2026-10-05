@@ -52,7 +52,7 @@ class Integer
       i = 0
       while i < self
         yield i
-        i = i.succ
+        i = i.saturating_succ
       end
     end
     self
@@ -60,8 +60,10 @@ class Integer
 
   #: (Integer) -> bool
   def >= other
-    if other.is_a?(Integer)
-      self >= Primitive.coerce_to(other, :int)
+    if Primitive.rb_builtin_is_fixnum(self) && Primitive.rb_builtin_is_fixnum(other)
+      # Both casts, not just `other`'s: a proven Fixnum on each side is what folds
+      # this `>=` to a native compare instead of calling back into this method.
+      Primitive.coerce_to(self, :int) >= Primitive.coerce_to(other, :int)
     else
       # A Float (or a bad value) rides native `>`, which promotes floats and
       # raises TypeError for anything non-numeric.
@@ -71,14 +73,14 @@ class Integer
 
   #: (Integer) -> bool
   def <= other
-    if other.is_a?(Integer)
-      self <= Primitive.coerce_to(other, :int)
+    if Primitive.rb_builtin_is_fixnum(self) && Primitive.rb_builtin_is_fixnum(other)
+      Primitive.coerce_to(self, :int) <= Primitive.coerce_to(other, :int)
     else
       self < other || self.equal?(other)
     end
   end
 
-  #: (untyped) -> Integer?
+  #: (untyped) -> fix?
   def <=> other
     if other.is_a?(Integer) || other.is_a?(Float)
       if self < other
@@ -101,7 +103,7 @@ class Integer
     self - 1
   end
 
-  #: () -> Integer
+  #: () -> fix
   def size
     8
   end
@@ -150,7 +152,7 @@ class Float
 
   # Exact for the same reason `>=` is: a flonum is never NaN, so one of the three
   # always holds.
-  #: (untyped) -> Integer?
+  #: (untyped) -> fix?
   def <=> other
     if other.is_a?(Integer) || other.is_a?(Float)
       if self < other

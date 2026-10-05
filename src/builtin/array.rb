@@ -5,7 +5,7 @@ class Array
   # contribute no row.
   #
   # @rbs!
-  #   def length: () -> Integer
+  #   def length: () -> fix
   #   def <<: (untyped) -> Array
   #   def dup: () -> Array
   #   def include?: (untyped) -> bool
@@ -26,12 +26,12 @@ class Array
     if block_given?
       while i < n
         self << yield(i)
-        i = i.succ
+        i = i.saturating_succ
       end
     else
       while i < n
         self << default
-        i = i.succ
+        i = i.saturating_succ
       end
     end
     self
@@ -43,7 +43,7 @@ class Array
     i = 0
     until i >= length
       yield self[i]
-      i = i.succ
+      i = i.saturating_succ
     end
     self
   end
@@ -59,7 +59,7 @@ class Array
     i = 0
     until i >= limit
       out << self[i]
-      i = i.succ
+      i = i.saturating_succ
     end
     out
   end
@@ -80,7 +80,7 @@ class Array
     length.equal? 0
   end
 
-  #: () -> Integer
+  #: () -> fix
   def size
     length
   end
@@ -91,12 +91,12 @@ class Array
     if block_given?
       until i >= length
         return true if yield self[i]
-        i = i.succ
+        i = i.saturating_succ
       end
     else
       until i >= length
         return true if self[i]
-        i = i.succ
+        i = i.saturating_succ
       end
     end
     false
@@ -111,7 +111,7 @@ class Array
     i = 0
     until i >= length
       out << yield(self[i])
-      i = i.succ
+      i = i.saturating_succ
     end
     out
   end
@@ -121,7 +121,7 @@ class Array
     i = 0
     until i >= items.length
       self << items[i]
-      i = i.succ
+      i = i.saturating_succ
     end
     self
   end
@@ -147,7 +147,7 @@ class Array
       ary = arys[top]
       idx = idxs[top]
       if idx < ary.length
-        idxs[top] = idx.succ
+        idxs[top] = idx.saturating_succ
         out << sep if idx > 0
         item = ary[idx]
         if item.is_a?(Array)
@@ -179,7 +179,7 @@ class Array
       ary = arys[top]
       idx = idxs[top]
       if idx < ary.length
-        idxs[top] = idx.succ
+        idxs[top] = idx.saturating_succ
         out = out + ", " if idx > 0
         item = ary[idx]
         if item.is_a?(Array)

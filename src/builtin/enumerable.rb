@@ -14,7 +14,7 @@ module Enumerable
     i = 0
     each do |item|
       yield item, i
-      i = i.succ
+      i = i.saturating_succ
     end
     self
   end
@@ -26,15 +26,15 @@ module Enumerable
     memo
   end
 
-  #: (*untyped) ?{ (untyped) -> boolish } -> Integer
+  #: (*untyped) ?{ (untyped) -> boolish } -> fix
   def count *args
     n = 0
     if args.length > 0
-      each { |item| n = n.succ if item == args[0] }
+      each { |item| n = n.saturating_succ if item == args[0] }
     elsif block_given?
-      each { |item| n = n.succ if yield item }
+      each { |item| n = n.saturating_succ if yield item }
     else
-      each { |_| n = n.succ }
+      each { |_| n = n.saturating_succ }
     end
     n
   end
@@ -58,12 +58,12 @@ module Enumerable
     if args.length > 0
       each do |item|
         return i if item == args[0]
-        i = i.succ
+        i = i.saturating_succ
       end
     else
       each do |item|
         return i if yield item
-        i = i.succ
+        i = i.saturating_succ
       end
     end
     nil
@@ -158,13 +158,13 @@ module Enumerable
     if block_given?
       each do |item|
         next unless yield item
-        n = n.succ
+        n = n.saturating_succ
         return false if n > 1
       end
     else
       each do |item|
         next unless item
-        n = n.succ
+        n = n.saturating_succ
         return false if n > 1
       end
     end

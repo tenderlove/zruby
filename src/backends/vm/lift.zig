@@ -577,7 +577,7 @@ const Lifter = struct {
                 try scope.pushCheckType(args[0], x.types, x.negate, x.reason, null, null),
             .fixsign => try scope.pushFixSign(args[0]),
             .fixadd => try scope.pushFixnumAdd(args[0], args[1]),
-            .fixaddi => |x| try scope.pushFixnumAddImm(args[0], x.imm),
+            .fixaddi => |x| try scope.pushFixnumAddImm(args[0], x.imm, x.saturate),
 
             .ldrimm => |x| switch (x.val) {
                 .imm => |v| try self.immediate(v),

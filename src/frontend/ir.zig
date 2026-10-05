@@ -14,7 +14,7 @@ pub const OriginId = source.OriginId;
 pub const InstructionList = std.DoublyLinkedList;
 
 /// What a failed `checktype` raises.
-pub const CheckReason = enum(u6) {
+pub const CheckReason = enum(u5) {
     /// `TypeError: no implicit conversion of X into Integer` — `Primitive.coerce_to`.
     implicit_conversion,
     /// `ArgumentError: comparison of A with B failed: comparator returned nil`, naming
@@ -335,6 +335,7 @@ pub const Instruction = union(InstructionName) {
     fixnum_add_imm: struct {
         src: *Insn,
         imm: i16,
+        saturate: bool = false,
     },
 
     /// The sign of a Fixnum: -1, 0 or 1. `in` must already be known to be one.

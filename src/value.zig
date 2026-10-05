@@ -137,6 +137,15 @@ pub const Value = enum(u64) {
         return self.isHeapObject() and self.header().bits.layout == .iclass;
     }
 
+    pub inline fn isBignum(self: Value) bool {
+        return self.isHeapObject() and self.header().bits.layout == .bignum;
+    }
+
+    /// A Fixnum or a bignum: what Ruby calls an `Integer`.
+    pub inline fn isInteger(self: Value) bool {
+        return self.isFixnum() or self.isBignum();
+    }
+
     pub inline fn isString(self: Value) bool {
         return self.isHeapObject() and self.header().bits.layout == .string;
     }
@@ -155,6 +164,7 @@ pub const Value = enum(u64) {
         if (self.isFalse()) return .false_;
         if (!self.isHeapObject()) return null;
         return switch (self.header().bits.layout) {
+            .bignum => .bignum,
             .string => .string,
             .array => .array,
             .hash => .hash,

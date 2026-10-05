@@ -964,8 +964,12 @@ pub const VM = struct {
                 const src = regs[x.src];
                 std.debug.assert(src.isFixnum());
                 const sum = src.toInt() + @as(i64, x.imm);
-                std.debug.assert(Value.fixnumFits(sum));
-                regs[x.dst] = Value.fromInt(sum);
+                if (x.saturate) {
+                    regs[x.dst] = Value.fromInt(std.math.clamp(sum, Value.FIXNUM_MIN, Value.FIXNUM_MAX));
+                } else {
+                    std.debug.assert(Value.fixnumFits(sum));
+                    regs[x.dst] = Value.fromInt(sum);
+                }
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
@@ -2712,7 +2716,7 @@ fn coerceTargetName(bits: object.TypeSet.Bits) []const u8 {
     return "the expected type";
 }
 pub const Dup = packed struct(u64) { op: Op, dst: u8, src: u8, layout: object.Layout, _pad: u32 = 0 };
-pub const FixnumAddImm = packed struct(u64) { op: Op, dst: u8, src: u8, imm: i16, _pad: u24 = 0 };
+pub const FixnumAddImm = packed struct(u64) { op: Op, dst: u8, src: u8, imm: i16, saturate: bool, _pad: u23 = 0 };
 /// Same bits as `Mov`, deliberately a different type: a push names two stack
 /// operands rather than a destination and a source, and a use site that reads
 /// `x.dst` off one of these has a bug the names should be able to catch.
@@ -3158,6 +3162,7 @@ const Pools = struct {
                 .dst = try p.reg(x.dst),
                 .src = try p.reg(x.src),
                 .imm = x.imm,
+                .saturate = x.saturate,
             }),
             .ldrslot => |x| @bitCast(Load{ .op = .ldrslot, .dst = try p.reg(x.dst), .slot = x.slot }),
             .strslot => |x| @bitCast(Store{ .op = .strslot, .src = try p.reg(x.src), .slot = x.slot }),
@@ -3756,7 +3761,7 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
         .checktype => |x| .{ .checktype = .{ .dst = x.dst, .src = x.src, .types = .fromBits(x.types), .negate = x.negate, .reason = x.reason, .lhs = x.lhs, .rhs = x.rhs } },
         .fixsign => |x| .{ .fixsign = .{ .dst = x.dst, .src = x.src } },
         .fixadd => |x| .{ .fixadd = .{ .dst = x.dst, .lhs = x.lhs, .rhs = x.rhs } },
-        .fixaddi => |x| .{ .fixaddi = .{ .dst = x.dst, .src = x.src, .imm = x.imm } },
+        .fixaddi => |x| .{ .fixaddi = .{ .dst = x.dst, .src = x.src, .imm = x.imm, .saturate = x.saturate } },
         .ldrcbase => |x| .{ .ldrcbase = .{ .dst = x.dst, .cref = x.cref } },
         .defmethod => |x| .{ .defmethod = .{
             .cref = x.cref,
@@ -4306,7 +4311,8 @@ test "every instruction survives a trip through the ISeq" {
         .{ .checktype = .{ .dst = 1, .src = 2, .types = types, .negate = true, .reason = .cmp_failed, .lhs = 3, .rhs = 4 } },
         .{ .fixsign = .{ .dst = 1, .src = 2 } },
         .{ .fixadd = .{ .dst = 1, .lhs = 2, .rhs = 3 } },
-        .{ .fixaddi = .{ .dst = 1, .src = 2, .imm = -9 } },
+        .{ .fixaddi = .{ .dst = 1, .src = 2, .imm = -9, .saturate = false } },
+        .{ .fixaddi = .{ .dst = 1, .src = 2, .imm = 1, .saturate = true } },
         .{ .defmethod = .{ .cref = 1, .name = "meth", .child = 5 } },
         .{ .defsmethod = .{ .recv = 1, .cref = 2, .name = "smeth", .child = 5 } },
         .{ .defmodule = .{ .cbase = 1, .cref = 2, .name = "Mod", .child = 5 } },

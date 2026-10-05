@@ -4,10 +4,10 @@ class String
   # they are left out until the lattice is asked a question they could settle.
   #
   # @rbs!
-  #   def length: () -> Integer
-  #   def size: () -> Integer
-  #   def bytesize: () -> Integer
-  #   def hash: () -> Integer
+  #   def length: () -> fix
+  #   def size: () -> fix
+  #   def bytesize: () -> fix
+  #   def hash: () -> fix
   #   def ==: (untyped) -> bool
   #   def eql?: (untyped) -> bool
   #   def +: (String) -> String
