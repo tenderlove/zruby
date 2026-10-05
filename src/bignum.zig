@@ -863,3 +863,25 @@ test "the errors CRuby raises" {
         \\["ZeroDivisionError: divided by 0", "ZeroDivisionError: divided by 0", "ZeroDivisionError: divided by 0", "ZeroDivisionError: divided by 0", "ArgumentError: exponent is too large", "ArgumentError: comparison of Integer with String failed: coercion was not possible", "TypeError: nil can't be coerced into Integer", "ArgumentError: invalid radix 37"]
     , v.cast(RString).slice());
 }
+
+test "a bignum is a RangeError where a C long is wanted, unless it fits one" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // `2**62` is a bignum but still a long, and `-(2**63)` is the last one that is.
+    const v = try vm.evalString(mem,
+        \\def t
+        \\  yield
+        \\rescue => e
+        \\  [e.class, e.message]
+        \\end
+        \\b = 2**64
+        \\[t { [1,2][b] }, t { [1,2][0 - b] }, t { a = [1]; a[b] = 2 }, t { "abc"[b] }, t { "abc".byteslice(b) }, t { "abc".byteslice(0, b) },
+        \\ t { [1][nil] }, t { "a"[nil] }, [1,2,3][1.9], [1,2][2**62], [1,2][-(2**62)], [1,2][-3], [1,2][0 - 2**63], "abc"[1.5],
+        \\ t { [1,2][0 - 2**63 - 1] }, t { Array.new(b) }].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[[RangeError, "bignum too big to convert into 'long'"], [RangeError, "bignum too big to convert into 'long'"], [RangeError, "bignum too big to convert into 'long'"], [RangeError, "bignum too big to convert into 'long'"], [RangeError, "bignum too big to convert into 'long'"], [RangeError, "bignum too big to convert into 'long'"], [TypeError, "no implicit conversion of nil into Integer"], [TypeError, "no implicit conversion of nil into Integer"], 2, nil, nil, nil, nil, "b", [RangeError, "bignum too big to convert into 'long'"], [RangeError, "bignum too big to convert into 'long'"]]
+    , v.cast(RString).slice());
+}

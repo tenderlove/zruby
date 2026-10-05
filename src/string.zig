@@ -1,6 +1,7 @@
 const std = @import("std");
 const Value = @import("value.zig").Value;
 const bignum = @import("bignum.zig");
+const RNumeric = @import("numeric.zig").RNumeric;
 const object = @import("object.zig");
 const RArray = @import("array.zig").RArray;
 const encoding = @import("encoding.zig");
@@ -267,10 +268,7 @@ pub const RString = struct {
     }
 
     fn toIndex(rt: *Runtime, v: Value) Error!i64 {
-        if (!v.isFixnum()) {
-            return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(v)});
-        }
-        return v.toInt();
+        return RNumeric.toLong(rt, v);
     }
 
     fn strToI(rt: *Runtime, recv: Value, args: []const Value) Error!Value {

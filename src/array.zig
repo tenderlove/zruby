@@ -1,5 +1,6 @@
 const std = @import("std");
 const Value = @import("value.zig").Value;
+const RNumeric = @import("numeric.zig").RNumeric;
 const object = @import("object.zig");
 const ObjectHeader = object.ObjectHeader;
 const Gc = @import("gc.zig").Gc;
@@ -39,8 +40,7 @@ pub const RArray = struct {
 
     pub fn arrayGet(rt: *Runtime, recv: Value, index: Value) Error!Value {
         if (index.isLayout(.range)) return sliceRange(rt, recv, index.cast(RRange));
-        if (!index.isFixnum()) return error.NotImplemented;
-        return recv.cast(Self).get(index.toInt());
+        return recv.cast(Self).get(try indexArg(rt, index));
     }
 
     /// `a[b..e]`: a new Array of the elements the range covers, or nil when it starts
@@ -85,10 +85,7 @@ pub const RArray = struct {
     }
 
     fn indexArg(rt: *Runtime, v: Value) Error!i64 {
-        if (!v.isFixnum()) {
-            return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(v)});
-        }
-        return v.toInt();
+        return RNumeric.toLong(rt, v);
     }
 
     /// `Array#<<`, and `Primitive.rb_builtin_ary_push(ary, v)` — the compiler emits
@@ -356,7 +353,8 @@ pub const RArray = struct {
 
         // A negative index counts back from the end, as in Ruby.
         if (signed < 0) signed += @intCast(self.len());
-        if (signed < 0) return error.NotImplemented; // past the front -> IndexError, later
+        // Past either end reads nil; only a write past the front is an IndexError.
+        if (signed < 0) return Value.qnil;
 
         const i: usize = @intCast(signed);
 
@@ -368,10 +366,8 @@ pub const RArray = struct {
     }
 
     pub fn put(self: *const RArray, rt: *Runtime, idx: Value, v: Value) Error!Value {
-        // Only integer indices for now; a Float or Range index is a later feature.
-        if (!idx.isFixnum()) return error.NotImplemented;
-
-        var signed = idx.toInt();
+        // A Range index is a later feature.
+        var signed = try indexArg(rt, idx);
         // A negative index counts back from the end, as in Ruby.
         if (signed < 0) signed += @intCast(self.len());
         if (signed < 0) return error.NotImplemented; // past the front -> IndexError, later

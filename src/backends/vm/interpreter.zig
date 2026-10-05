@@ -926,10 +926,14 @@ pub const VM = struct {
                 if (guardTypeHolds(src, x.types) == x.negate) {
                     self.ec.sp = sp;
                     const err = switch (x.reason) {
-                        .implicit_conversion => self.rt.raisef(self.rt.eTypeError, "no implicit conversion of {s} into {s}", .{
-                            self.rt.nameOfClassOf(src),
-                            coerceTargetName(x.types),
-                        }),
+                        // An Integer that is not a Fixnum is right in kind and wrong in size.
+                        .implicit_conversion => if (src.isBignum())
+                            self.rt.raiseWith(self.rt.eRangeError, "bignum too big to convert into 'long'")
+                        else
+                            self.rt.raisef(self.rt.eTypeError, "no implicit conversion of {s} into {s}", .{
+                                self.rt.nameOfClassOf(src),
+                                coerceTargetName(x.types),
+                            }),
                         .cmp_failed => compar.cmperr(self.rt, regs[x.lhs], regs[x.rhs]),
                     };
                     try self.intoHandler(err, cursor, entry_sp);
