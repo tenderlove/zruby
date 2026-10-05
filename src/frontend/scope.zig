@@ -76,6 +76,8 @@ pub const Scope = struct {
     /// Track locals so we can forward all to a bare super
     required_names: []const []const u8 = &.{},
     optional_names: []const []const u8 = &.{},
+    rest_name: ?[]const u8 = null,
+    post_names: []const []const u8 = &.{},
     kw_names: []const []const u8 = &.{},
     is_block: bool = false,
     trusted: bool = false,

@@ -6477,6 +6477,32 @@ test "a super call site forwards the arguments at its own site" {
     try testing.expectEqual(Value.fromInt(21), try vm.eval(iseq.toValue()));
 }
 
+test "a bare super passes a rest parameter back apart" {
+    const mem = testing.allocator;
+
+    // What the locals hold at the `super`, posts included, the way an explicit
+    // `super(x, *a, z)` would pass them — and the block goes along.
+    try expectStringEval(mem,
+        \\class A
+        \\  def m(*a) = a
+        \\  def q(x, *a, z) = [x, a, z]
+        \\  def b(*a) = yield(a)
+        \\end
+        \\class B < A
+        \\  def m(*a) = super
+        \\  def q(x, *a, z) = super
+        \\  def b(*a) = super
+        \\end
+        \\class C < A
+        \\  def m(*a)
+        \\    a = [9, 8]
+        \\    super
+        \\  end
+        \\end
+        \\[B.new.m, B.new.m(1, 2), B.new.q(1, 2), B.new.q(1, 2, 3, 4), B.new.b(1, 2) { |v| v.size }, C.new.m(1)].inspect
+    , "[[], [1, 2], [1, [], 2], [1, [2, 3], 4], 2, [9, 8]]");
+}
+
 test "a super call site reaches a private method above it" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
@@ -6999,26 +7025,10 @@ test "super raises when there is no method above it and no method at all" {
     try testing.expectEqualStrings("super called outside of method", ex2.getMessageSlice().?);
 }
 
-test "super rejects the two forms the IR cannot express" {
+test "super rejects the form the IR cannot express" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
-
-    // Bare `super` forwards by re-reading parameter locals, and there is no caller-side
-    // splat in the IR to pass a rest Array back apart. `super(a, b)` still compiles.
-    try testing.expectError(error.NotImplementedError, vm.evalString(mem,
-        \\ class A
-        \\   def foo(a, *rest)
-        \\     a
-        \\   end
-        \\ end
-        \\ class B < A
-        \\   def foo(a, *rest)
-        \\     super
-        \\   end
-        \\ end
-        \\ B.new.foo(1, 2)
-    ));
 
     // A block frame's method slot holds an `RBlock`, which carries no entry to resume
     // from.

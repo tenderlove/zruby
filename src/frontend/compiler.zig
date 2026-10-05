@@ -731,14 +731,10 @@ pub const Compiler = struct {
             const args = argnode.*.arguments.nodes[0..argnode.*.arguments.size];
             for (args) |arg| try params.append(self.allocator, try self.compileNode(scope, arg));
         }
-        return self.emitSuper(scope, params, node.*.block, &.{});
+        return self.emitSuper(scope, params, node.*.block, &.{}, false);
     }
 
     fn compileForwardingSuperNode(cc: *Compiler, scope: *Scope, node: *const c.pm_forwarding_super_node_t) !*Insn {
-        // Passing a rest Array back apart needs a caller-side splat the IR has no
-        // operand for. `super(...)` in such a method still works.
-        if (scope.arity.has_rest) return error.NotImplementedError;
-
         var params: std.ArrayList(*Insn) = .empty;
         for (scope.required_names) |name| {
             try params.append(cc.allocator, try scope.readVariable(name, scope.currentBlock()));
@@ -751,10 +747,26 @@ pub const Compiler = struct {
         // A bare `super` forwards this frame's keywords as the values their locals hold
         // now, under the sorted names the parent declares them by. Forwarding none
         // would quietly hand the parent its own defaults instead.
-        for (scope.kw_names) |name| {
-            try params.append(cc.allocator, try scope.readVariable(name, scope.currentBlock()));
+        if (!scope.arity.has_rest) {
+            for (scope.kw_names) |name| {
+                try params.append(cc.allocator, try scope.readVariable(name, scope.currentBlock()));
+            }
+            return cc.emitSuper(scope, params, @ptrCast(node.*.block), scope.kw_names, false);
         }
-        return cc.emitSuper(scope, params, @ptrCast(node.*.block), scope.kw_names);
+
+        const rest_name = scope.rest_name orelse return error.NotImplementedError;
+        const rest = try scope.readVariable(rest_name, scope.currentBlock());
+        const trailing = scope.post_names.len + scope.kw_names.len > 0;
+        const splat = if (trailing) try cc.splatToNewArray(scope, rest) else try cc.coerceToArray(scope, rest);
+        try params.append(cc.allocator, splat);
+        const push = comptime primitive.indexOf(&primitive.table, "rb_builtin_ary_push").?;
+        for ([_][]const []const u8{ scope.post_names, scope.kw_names }) |names| {
+            for (names) |name| {
+                const val = try scope.readVariable(name, scope.currentBlock());
+                _ = try scope.pushInvokeBuiltin(push, "rb_builtin_ary_push", &.{ splat, val });
+            }
+        }
+        return cc.emitSuper(scope, params, @ptrCast(node.*.block), scope.kw_names, true);
     }
 
     fn emitSuper(
@@ -763,6 +775,7 @@ pub const Compiler = struct {
         params_in: std.ArrayList(*Insn),
         block_node: ?*c.pm_node_t,
         kw_names: []const []const u8,
+        has_splat: bool,
     ) !*Insn {
         // A block frame's method slot holds an `RBlock`, which carries no entry.
         if (scope.is_block) return error.NotImplementedError;
@@ -779,7 +792,7 @@ pub const Compiler = struct {
             // Both forms forward this frame's block when none is written at the site.
             try scope.pushLoadBlock();
 
-        const flags: ir.CallFlags = .{ .self_call = true, .super = true, .kw_names = kw_names };
+        const flags: ir.CallFlags = .{ .self_call = true, .super = true, .has_splat = has_splat, .kw_names = kw_names };
 
         if (literal_block) {
             try cc.spillLocals(scope);
@@ -1597,17 +1610,21 @@ pub const Compiler = struct {
 
                     if (params.*.posts.size > 0) {
                         const posts = params.*.posts.nodes[0..params.*.posts.size];
+                        const post_names = try scope.arena.allocator().alloc([]const u8, posts.len);
                         var pi = posts.len;
                         while (pi > 0) {
                             pi -= 1;
                             std.debug.assert(c.PM_NODE_TYPE(posts[pi]) == c.PM_REQUIRED_PARAMETER_NODE);
                             const pp: *const c.pm_required_parameter_node_t = @ptrCast(posts[pi]);
                             const popped = try scope.pushCall(gathered, "pop", &.{});
-                            try scope.writeVariable(cc.stringFromId(pp.*.name), scope.currentBlock(), popped);
+                            post_names[pi] = cc.stringFromId(pp.*.name);
+                            try scope.writeVariable(post_names[pi], scope.currentBlock(), popped);
                         }
+                        scope.post_names = post_names;
                     }
 
-                    try scope.writeVariable(cc.stringFromId(rp.*.name), scope.currentBlock(), gathered);
+                    scope.rest_name = cc.stringFromId(rp.*.name);
+                    try scope.writeVariable(scope.rest_name.?, scope.currentBlock(), gathered);
                 }
             }
 
