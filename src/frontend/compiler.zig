@@ -2598,15 +2598,25 @@ pub const Compiler = struct {
     }
 
     fn compileIntegerNode(_: *Compiler, scope: *Scope, node: *const c.pm_integer_node_t) !*Insn {
-        // `values == null` means it fits in the single `value` word (else Bignum).
-        // Prism stores the magnitude and a separate sign flag, so apply the sign.
-        if (node.*.value.values == null) {
-            var v: i64 = node.*.value.value;
-            if (node.*.value.negative) v = -v;
-            return try scope.pushLoadi(@bitCast(v));
-        } else {
-            return error.NotImplementedError;
+        const int = node.*.value;
+        if (int.values == null) {
+            const v: i64 = int.value;
+            return try scope.pushLoadi(@bitCast(if (int.negative) -v else v));
         }
+
+        // Paired up into 64-bit digits, which is what a bignum holds.
+        const words = int.values[0..int.length];
+        const digits = try scope.arena.allocator().alloc(u64, (words.len + 1) / 2);
+        for (digits, 0..) |*d, i| {
+            const hi: u64 = if (2 * i + 1 < words.len) words[2 * i + 1] else 0;
+            d.* = hi << 32 | words[2 * i];
+        }
+        if (digits.len == 1 and digits[0] <= std.math.maxInt(i64)) {
+            const mag: i64 = @intCast(digits[0]);
+            const v = if (int.negative) -mag else mag;
+            if (Value.fixnumFits(v)) return try scope.pushLoadi(@bitCast(v));
+        }
+        return try scope.pushLoadBignum(digits, int.negative);
     }
 
     fn compileInterpolatedStringNode(cc: *Compiler, scope: *Scope, node: *const c.pm_interpolated_string_node_t) !*Insn {

@@ -1,5 +1,6 @@
 const std = @import("std");
 const Value = @import("value.zig").Value;
+const bignum = @import("bignum.zig");
 const object = @import("object.zig");
 const RArray = @import("array.zig").RArray;
 const encoding = @import("encoding.zig");
@@ -276,26 +277,31 @@ pub const RString = struct {
         if (args.len > 1) return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 0..1)", .{args.len});
         const base = if (args.len == 1) try toIndex(rt, args[0]) else 10;
         if (base < 0 or base == 1 or base > 36) return rt.raisef(rt.eArgumentError, "invalid radix {d}", .{base});
-        const n = parseInt(recv.cast(RString).slice(), base, false) catch |err| switch (err) {
-            error.TooBig => return rt.raiseWith(rt.eNotImplementedError, "String#to_i needs a Bignum"),
-            error.Invalid => unreachable, // only a strict parse refuses
-        };
-        return Value.fromInt(n);
+        return (try parseInteger(rt, recv, base, false)).?;
     }
 
     pub fn builtinStrToInumStrict(rt: *Runtime, str: Value, base_arg: Value) Error!Value {
         const base = try toIndex(rt, base_arg);
         if (base < -36 or base == 1 or base > 36) return rt.raisef(rt.eArgumentError, "invalid radix {d}", .{@abs(base)});
-        const n = parseInt(str.cast(RString).slice(), base, true) catch |err| switch (err) {
-            error.TooBig => return rt.raiseWith(rt.eNotImplementedError, "Integer() needs a Bignum"),
-            error.Invalid => return Value.qnil,
-        };
-        return Value.fromInt(n);
+        return (try parseInteger(rt, str, base, true)) orelse Value.qnil;
     }
 
-    const ParseIntError = error{ Invalid, TooBig };
+    fn parseInteger(rt: *Runtime, str: Value, base: i64, strict: bool) Error!?Value {
+        var mag: std.ArrayList(bignum.Digit) = .empty;
+        defer mag.deinit(rt.mem);
+        const negative = parseInt(rt.mem, str.cast(RString).slice(), base, strict, &mag) catch |err| switch (err) {
+            error.Invalid => return null,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        return try bignum.RBignum.fromDigits(rt, mag.items, negative);
+    }
 
-    fn parseInt(bytes: []const u8, base_arg: i64, strict: bool) ParseIntError!i64 {
+    const ParseIntError = error{ Invalid, OutOfMemory };
+
+    /// Fills `mag` with the magnitude's digits, least significant first, and answers
+    /// whether it is negative. CRuby's `str2big_normal`: as many characters as fit a
+    /// digit are gathered first, then multiplied in with one pass.
+    fn parseInt(gpa: std.mem.Allocator, bytes: []const u8, base_arg: i64, strict: bool, mag: *std.ArrayList(bignum.Digit)) ParseIntError!bool {
         var s = bytes;
         while (s.len > 0 and std.ascii.isWhitespace(s[0])) s = s[1..];
         var negative = false;
@@ -324,7 +330,8 @@ pub const RString = struct {
             else => 1, // no prefix to match
         }) s = s[2..];
 
-        var mag: u64 = 0;
+        var chunk: bignum.Digit = 0;
+        var chunk_scale: bignum.Digit = 1;
         var digits: usize = 0;
         var underscore = false;
         var rest: []const u8 = &.{};
@@ -344,17 +351,20 @@ pub const RString = struct {
             };
             underscore = false;
             digits += 1;
-            mag = std.math.mul(u64, mag, base) catch return error.TooBig;
-            mag = std.math.add(u64, mag, d) catch return error.TooBig;
+            if (chunk_scale > std.math.maxInt(bignum.Digit) / @as(bignum.Digit, base)) {
+                try bignum.mulAddSingle(gpa, mag, chunk_scale, chunk);
+                chunk = 0;
+                chunk_scale = 1;
+            }
+            chunk = chunk * base + d;
+            chunk_scale *= base;
         }
+        try bignum.mulAddSingle(gpa, mag, chunk_scale, chunk);
         if (strict) {
             if (digits == 0 or underscore) return error.Invalid;
             for (rest) |c| if (!std.ascii.isWhitespace(c)) return error.Invalid;
         }
-
-        const limit: u64 = if (negative) @as(u64, @intCast(-Value.FIXNUM_MIN)) else @intCast(Value.FIXNUM_MAX);
-        if (mag > limit) return error.TooBig;
-        return if (negative) -@as(i64, @intCast(mag)) else @intCast(mag);
+        return negative;
     }
 
     /// `str.byteslice(start)` / `str.byteslice(start, len)` — a substring by *byte*

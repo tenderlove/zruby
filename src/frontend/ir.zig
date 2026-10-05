@@ -102,6 +102,7 @@ pub const InstructionName = enum {
     loadi,
     loadfloat,
     loadstr,
+    loadbig,
     loadencoding,
     loadregexp,
     toregexp,
@@ -443,6 +444,11 @@ pub const Instruction = union(InstructionName) {
         enc: encoding.Index,
     },
 
+    loadbig: struct {
+        digits: []const u64,
+        negative: bool,
+    },
+
     /// `__ENCODING__`. The shared `Encoding` object, which the runtime already
     /// keeps rooted, so it costs a constant pool slot and no allocation.
     loadencoding: struct {
@@ -645,6 +651,7 @@ pub const Instruction = union(InstructionName) {
             .loadi => "iconst",
             .loadfloat => "fconst",
             .loadstr => "sconst",
+            .loadbig => "bconst",
             .dup => "dup",
             .loadencoding => "encconst",
             .loadregexp => "reconst",
@@ -715,13 +722,15 @@ pub const Instruction = union(InstructionName) {
             .not,
             .istype,
             .guardtype,
-            .fixnum_add,
-            .fixnum_add_imm,
             .fixsign,
             .loadstr,
+            .loadbig,
             .loadencoding,
             .loadregexp,
             => .Empty,
+
+            .fixnum_add => Effect.writeOnly(.Allocator),
+            .fixnum_add_imm => |x| if (x.saturate) .Empty else Effect.writeOnly(.Allocator),
 
             // Fresh allocations: `Allocator` only, so an unused one is dead. `gather_rest`
             // reads only incoming argument registers (not the heap) and allocates the

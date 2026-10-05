@@ -170,9 +170,10 @@ fn transfer(insn: *Insn, types: []const TypeSet, trusted: bool, returns: ReturnT
         if (trustedCallType(insn, types, returns)) |t| return t;
     }
     return switch (insn.data) {
-        // `loadi` lowers through `fixnum()`, and `fixaddi` asserts the sum still
-        // fits — prizm has no bignum to fall out to.
-        .alen, .loadi, .fixnum_add, .fixnum_add_imm, .fixsign => .initOne(.fixnum),
+        .alen, .loadi, .fixsign => .initOne(.fixnum),
+        .loadbig => .initOne(.bignum),
+        .fixnum_add => .initMany(&.{ .fixnum, .bignum }),
+        .fixnum_add_imm => |x| if (x.saturate) .initOne(.fixnum) else .initMany(&.{ .fixnum, .bignum }),
         .loadfloat => .initOne(.flonum),
         // `anytostring` is `rb_obj_as_string_result`: a String or nothing.
         .loadstr, .anytostring, .concatstring => .initOne(.string),

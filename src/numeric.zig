@@ -1,5 +1,6 @@
 const std = @import("std");
 const Value = @import("value.zig").Value;
+const RBignum = @import("bignum.zig").RBignum;
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const Error = runtime.Error;
@@ -41,63 +42,73 @@ pub const RNumeric = struct {
     // Float, the way `Integer#coerce` does in Ruby.
 
     fn intPlus(rt: *Runtime, recv: Value, a: Value) Error!Value {
-        if (a.isFixnum()) return boxInt(@as(i128, recv.toInt()) + a.toInt());
+        if (recv.isBignum()) return error.NotImplemented; // bignum arithmetic is not here yet
+        if (a.isFixnum()) return boxInt(rt, @as(i128, recv.toInt()) + a.toInt());
         if (a.isFlonum()) return newFloat(intToF64(recv) + a.flonumToDouble());
         return coerceError(rt, a, "Integer");
     }
 
     fn intMinus(rt: *Runtime, recv: Value, a: Value) Error!Value {
-        if (a.isFixnum()) return boxInt(@as(i128, recv.toInt()) - a.toInt());
+        if (recv.isBignum()) return error.NotImplemented; // bignum arithmetic is not here yet
+        if (a.isFixnum()) return boxInt(rt, @as(i128, recv.toInt()) - a.toInt());
         if (a.isFlonum()) return newFloat(intToF64(recv) - a.flonumToDouble());
         return coerceError(rt, a, "Integer");
     }
 
     fn intMul(rt: *Runtime, recv: Value, a: Value) Error!Value {
-        if (a.isFixnum()) return boxInt(@as(i128, recv.toInt()) * a.toInt());
+        if (recv.isBignum()) return error.NotImplemented; // bignum arithmetic is not here yet
+        if (a.isFixnum()) return boxInt(rt, @as(i128, recv.toInt()) * a.toInt());
         if (a.isFlonum()) return newFloat(intToF64(recv) * a.flonumToDouble());
         return coerceError(rt, a, "Integer");
     }
 
     fn intDiv(rt: *Runtime, recv: Value, a: Value) Error!Value {
+        if (recv.isBignum()) return error.NotImplemented; // bignum arithmetic is not here yet
         if (a.isFlonum()) return newFloat(intToF64(recv) / a.flonumToDouble());
         if (a.isFixnum()) {
             const b = a.toInt();
             if (b == 0) return error.NotImplemented; // ZeroDivisionError once it exists
             // Ruby integer division floors toward negative infinity.
-            return boxInt(@divFloor(@as(i128, recv.toInt()), b));
+            return boxInt(rt, @divFloor(@as(i128, recv.toInt()), b));
         }
         return coerceError(rt, a, "Integer");
     }
 
     fn intEq(_: *Runtime, recv: Value, a: Value) Error!Value {
+        if (recv.isBignum()) return error.NotImplemented; // bignum arithmetic is not here yet
         if (a.isFixnum()) return Value.fromBool(recv.toInt() == a.toInt());
         if (a.isFlonum()) return Value.fromBool(intToF64(recv) == a.flonumToDouble());
         return Value.qfalse;
     }
 
     fn intLt(rt: *Runtime, recv: Value, a: Value) Error!Value {
+        if (recv.isBignum()) return error.NotImplemented; // bignum arithmetic is not here yet
         if (a.isFixnum()) return Value.fromBool(recv.toInt() < a.toInt());
         if (a.isFlonum()) return Value.fromBool(intToF64(recv) < a.flonumToDouble());
         return coerceError(rt, a, "Integer");
     }
 
     fn intGt(rt: *Runtime, recv: Value, a: Value) Error!Value {
+        if (recv.isBignum()) return error.NotImplemented; // bignum arithmetic is not here yet
         if (a.isFixnum()) return Value.fromBool(recv.toInt() > a.toInt());
         if (a.isFlonum()) return Value.fromBool(intToF64(recv) > a.flonumToDouble());
         return coerceError(rt, a, "Integer");
     }
 
     fn intAnd(rt: *Runtime, recv: Value, a: Value) Error!Value {
+        if (recv.isBignum()) return error.NotImplemented; // bignum arithmetic is not here yet
         if (!a.isFixnum()) return coerceError(rt, a, "Integer");
         return Value.fromInt(recv.toInt() & a.toInt());
     }
 
     fn intOr(rt: *Runtime, recv: Value, a: Value) Error!Value {
+        if (recv.isBignum()) return error.NotImplemented; // bignum arithmetic is not here yet
         if (!a.isFixnum()) return coerceError(rt, a, "Integer");
         return Value.fromInt(recv.toInt() | a.toInt());
     }
 
     fn intLShift(rt: *Runtime, recv: Value, a: Value) Error!Value {
+        if (recv.isBignum()) return error.NotImplemented; // bignum arithmetic is not here yet
         const width = try shiftWidth(rt, a);
         const val = recv.toInt();
 
@@ -111,14 +122,14 @@ pub const RNumeric = struct {
             return Value.fromInt(val >> @intCast(-width));
         }
 
-        // Past here the result needs more than 63 bits, which is where Bignum
-        // starts — the same seam `boxInt` stops at. `val` is under 2^62 and the
-        // width under 63, so the shift itself stays inside the i128.
-        if (width >= 63) return error.NotImplemented;
-        return boxInt(@as(i128, val) << @intCast(width));
+        // `val` is under 2^62, so a width under 63 still fits the i128; past that
+        // the bignum is built shifted.
+        if (width >= 63) return RBignum.fromShifted(rt, val, @intCast(width));
+        return boxInt(rt, @as(i128, val) << @intCast(width));
     }
 
     fn intPow(rt: *Runtime, recv: Value, a: Value) Error!Value {
+        if (recv.isBignum()) return error.NotImplemented; // bignum arithmetic is not here yet
         if (a.isFlonum()) return newFloat(std.math.pow(f64, intToF64(recv), a.flonumToDouble()));
         if (!a.isFixnum()) return coerceError(rt, a, "Integer");
 
@@ -138,14 +149,16 @@ pub const RNumeric = struct {
         var acc: i128 = 1;
         var n = exp;
         while (n > 0) : (n -= 1) {
-            acc *= base;
-            // Checked every step, which is also what keeps `acc` inside the i128.
-            if (acc < Value.FIXNUM_MIN or acc > Value.FIXNUM_MAX) return error.NotImplemented;
+            // Past an i128 this needs bignum multiplication, which is not here yet.
+            const prod, const overflow = @mulWithOverflow(acc, base);
+            if (overflow != 0) return error.NotImplemented;
+            acc = prod;
         }
-        return boxInt(acc);
+        return boxInt(rt, acc);
     }
 
     fn intToF(_: *Runtime, recv: Value) Error!Value {
+        if (recv.isBignum()) return error.NotImplemented; // bignum arithmetic is not here yet
         return newFloat(intToF64(recv));
     }
 
@@ -264,11 +277,9 @@ pub const RNumeric = struct {
         return rt.raisef(rt.eTypeError, "{s} can't be coerced into " ++ into, .{rt.nameOfClassOf(arg)});
     }
 
-    /// Box an integer result, falling back to `NotImplemented` when it outgrows
-    /// the Fixnum range — the seam where Bignum will slot in.
-    pub fn boxInt(x: i128) Error!Value {
-        if (x < Value.FIXNUM_MIN or x > Value.FIXNUM_MAX) return error.NotImplemented;
-        return Value.fromInt(@intCast(x));
+    /// An integer result as a Fixnum, or a bignum once it outgrows one.
+    pub fn boxInt(rt: *Runtime, x: i128) Error!Value {
+        return RBignum.fromI128(rt, x);
     }
 
     /// A Float result. Falls back to `NotImplemented` for magnitudes outside the

@@ -709,6 +709,13 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .alen = .{ .ary = ary } });
     }
 
+    pub fn pushLoadBignum(self: *Scope, digits: []const u64, negative: bool) !*Insn {
+        return try self.pushInsn(.{ .loadbig = .{
+            .digits = try self.arena.allocator().dupe(u64, digits),
+            .negative = negative,
+        } });
+    }
+
     pub fn pushLoadString(self: *Scope, val: []const u8, enc: encoding.Index) !*Insn {
         return try self.pushInsn(.{ .loadstr = .{
             .val = try self.arena.allocator().dupe(u8, val),

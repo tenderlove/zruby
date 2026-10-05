@@ -313,6 +313,11 @@ pub const IonGraph = struct {
             .loadi => |i| try w.print(" {d}", .{i.val}),
             .loadfloat => |i| try w.print(" {d}", .{i.val}),
             .loadstr => |i| try w.print(" \"{s}\"", .{i.val}),
+            .loadbig => |i| {
+                try w.print(" {s}0x", .{if (i.negative) "-" else ""});
+                var d = i.digits.len;
+                while (d > 0) : (d -= 1) try w.print("{x:0>16}", .{i.digits[d - 1]});
+            },
             .loadsym => |i| try w.print(" :{s}", .{i.name}),
             .getparam => |i| try w.print(" {d}", .{i.index}),
             .param_given => |i| {

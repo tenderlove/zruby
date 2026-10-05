@@ -220,10 +220,10 @@ pub const RProcess = struct {
         const sec: i128 = ts.sec;
         const ns: i128 = sec * std.time.ns_per_s + ts.nsec;
         return switch (unit) {
-            .second => RNumeric.boxInt(sec),
-            .millisecond => RNumeric.boxInt(@divFloor(ns, std.time.ns_per_ms)),
-            .microsecond => RNumeric.boxInt(@divFloor(ns, std.time.ns_per_us)),
-            .nanosecond => RNumeric.boxInt(ns),
+            .second => RNumeric.boxInt(rt, sec),
+            .millisecond => RNumeric.boxInt(rt, @divFloor(ns, std.time.ns_per_ms)),
+            .microsecond => RNumeric.boxInt(rt, @divFloor(ns, std.time.ns_per_us)),
+            .nanosecond => RNumeric.boxInt(rt, ns),
             .float_second => RNumeric.newFloat(@as(f64, @floatFromInt(sec)) +
                 @as(f64, @floatFromInt(ts.nsec)) / std.time.ns_per_s),
             .float_millisecond => RNumeric.newFloat(@as(f64, @floatFromInt(ns)) / std.time.ns_per_ms),

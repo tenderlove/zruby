@@ -80,16 +80,19 @@ pub const BlockOp = struct {
 pub const Immediate = union(enum) {
     imm: Value,
     str: Str,
+    big: Big,
     encoding: encoding.Index,
     regexp: Re,
 
     pub const Str = struct { bytes: []const u8, enc: encoding.Index };
+    pub const Big = struct { digits: []const u64, negative: bool };
     pub const Re = struct { bytes: []const u8, enc: encoding.Index, options: regexp.Options };
 
     pub fn eql(self: Immediate, other: Immediate) bool {
         return switch (self) {
             .imm => |v| other == .imm and other.imm == v,
             .str => |b| other == .str and other.str.enc == b.enc and std.mem.eql(u8, other.str.bytes, b.bytes),
+            .big => |b| other == .big and other.big.negative == b.negative and std.mem.eql(u64, other.big.digits, b.digits),
             .encoding => |e| other == .encoding and other.encoding == e,
             .regexp => |r| other == .regexp and other.regexp.enc == r.enc and
                 std.meta.eql(other.regexp.options, r.options) and
@@ -988,6 +991,10 @@ const LirAssembler = struct {
             .loadfalse => try self.append(mem, insn, .{ .ldrimm = .{
                 .dst = site.write(insn),
                 .val = .{ .imm = .qfalse },
+            } }),
+            .loadbig => |x| try self.append(mem, insn, .{ .ldrimm = .{
+                .dst = site.write(insn),
+                .val = .{ .big = .{ .digits = x.digits, .negative = x.negative } },
             } }),
             .loadstr => |x| try self.append(mem, insn, .{ .ldrimm = .{
                 .dst = site.write(insn),
@@ -2744,6 +2751,7 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             switch (x.val) {
                 .imm => |v| try writeValue(v, w),
                 .str => |b| try w.print("\"{s}\"", .{b.bytes}),
+                .big => |b| try w.print("{s}big{any}", .{ if (b.negative) "-" else "", b.digits }),
                 .encoding => |e| try w.print("{s}", .{encoding.name(e)}),
                 .regexp => |r| try w.print("/{s}/{s}{s}{s}", .{
                     r.bytes,

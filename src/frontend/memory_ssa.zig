@@ -407,6 +407,7 @@ fn storeTarget(insn: *Insn) ?StoreTarget {
         .loadi,
         .loadfloat,
         .loadstr,
+        .loadbig,
         .dup,
         .loadencoding,
         .loadregexp,

@@ -85,6 +85,7 @@ const function_mod = @import("../../frontend/function.zig");
 const Function = function_mod.Function;
 const Arity = function_mod.Arity;
 const RString = @import("../../string.zig").RString;
+const RBignum = @import("../../bignum.zig").RBignum;
 const RClass = @import("../../class.zig").RClass;
 const RHash = @import("../../hash.zig").RHash;
 const RArray = @import("../../array.zig").RArray;
@@ -946,8 +947,13 @@ pub const VM = struct {
                 std.debug.assert(lhs.isFixnum());
                 std.debug.assert(rhs.isFixnum());
                 const sum = lhs.toInt() + rhs.toInt();
-                std.debug.assert(Value.fixnumFits(sum));
-                regs[x.dst] = Value.fromInt(sum);
+                if (Value.fixnumFits(sum)) {
+                    regs[x.dst] = Value.fromInt(sum);
+                } else {
+                    self.ec.sp = sp;
+                    regs[x.dst] = try RBignum.fromI128(self.rt, sum);
+                    v.reload();
+                }
                 pc += 1;
                 continue :vm v.opAt(pc);
             },
@@ -964,11 +970,14 @@ pub const VM = struct {
                 const src = regs[x.src];
                 std.debug.assert(src.isFixnum());
                 const sum = src.toInt() + @as(i64, x.imm);
-                if (x.saturate) {
+                if (Value.fixnumFits(sum)) {
+                    regs[x.dst] = Value.fromInt(sum);
+                } else if (x.saturate) {
                     regs[x.dst] = Value.fromInt(std.math.clamp(sum, Value.FIXNUM_MIN, Value.FIXNUM_MAX));
                 } else {
-                    std.debug.assert(Value.fixnumFits(sum));
-                    regs[x.dst] = Value.fromInt(sum);
+                    self.ec.sp = sp;
+                    regs[x.dst] = try RBignum.fromI128(self.rt, sum);
+                    v.reload();
                 }
                 pc += 1;
                 continue :vm v.opAt(pc);
@@ -3575,6 +3584,7 @@ pub fn assemble(mem: std.mem.Allocator, rt: *Runtime, spec: Assembly) !Value {
         const val = switch (k) {
             .imm => |v| v,
             .str => |x| try rt.newFrozenStringIn(x.bytes, x.enc),
+            .big => |x| try RBignum.fromDigits(rt, x.digits, x.negative),
             .encoding => |e| encoding.REncoding.of(rt, e),
             // Compiled here, once: a literal is the same `Regexp` object on
             // every evaluation, and a pattern Onigmo rejects raises now.
@@ -3881,6 +3891,7 @@ fn immediateAt(iseq: *RISeq, k: u16) !lir.Immediate {
     if (!val.isHeapObject()) return .{ .imm = val };
     return switch (val.header().bits.layout) {
         .string => .{ .str = .{ .bytes = val.cast(RString).slice(), .enc = val.encodingIndex() } },
+        .bignum => .{ .big = .{ .digits = val.cast(RBignum).digits(), .negative = val.cast(RBignum).isNegative() } },
         .regexp => blk: {
             const re = val.cast(RRegexp);
             break :blk .{ .regexp = .{ .bytes = re.src.cast(RString).slice(), .enc = re.src.encodingIndex(), .options = re.options() } };

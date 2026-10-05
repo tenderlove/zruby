@@ -25,5 +25,13 @@ module RubyVM
     def self.eql(a, b)
       Primitive.rb_builtin_eql(a, b)
     end
+
+    def self.fixnum_add(a, b)
+      Primitive.coerce_to(a, :int) + Primitive.coerce_to(b, :int)
+    end
+
+    def self.fixnum_succ(a)
+      Primitive.coerce_to(a, :int).succ
+    end
   end
 end

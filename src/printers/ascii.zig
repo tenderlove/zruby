@@ -280,6 +280,12 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             try w.print(" = sconst \"{s}\"", .{i.val});
             if (i.enc != .utf_8) try w.print(" ({s})", .{encoding.name(i.enc)});
         },
+        .loadbig => |i| {
+            try printOpnd(insn, w);
+            try w.print(" = bconst {s}0x", .{if (i.negative) "-" else ""});
+            var d = i.digits.len;
+            while (d > 0) : (d -= 1) try w.print("{x:0>16}", .{i.digits[d - 1]});
+        },
         .loadregexp => |i| {
             try printOpnd(insn, w);
             try w.print(" = reconst \"{s}\"", .{i.val});

@@ -582,6 +582,7 @@ const Lifter = struct {
             .ldrimm => |x| switch (x.val) {
                 .imm => |v| try self.immediate(v),
                 .str => |str| try scope.pushLoadString(str.bytes, str.enc),
+                .big => |big| try scope.pushLoadBignum(big.digits, big.negative),
                 .encoding => |e| try scope.pushLoadEncoding(e),
                 .regexp => |re| try scope.pushLoadRegexp(re.bytes, re.enc, re.options),
             },

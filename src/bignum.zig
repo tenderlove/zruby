@@ -4,6 +4,7 @@ const ObjectHeader = @import("object.zig").ObjectHeader;
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const Process = @import("process.zig").Process;
+const RString = @import("string.zig").RString;
 const testing = std.testing;
 
 pub const Digit = u64;
@@ -73,12 +74,40 @@ pub const RBignum = extern struct {
         return norm(v);
     }
 
+    pub fn fromShifted(rt: *Runtime, val: i64, width: usize) !Value {
+        const words = width / digit_bits;
+        const bits: u6 = @intCast(width % digit_bits);
+        const mag: Digit = @abs(val);
+        const v = try alloc(rt, words + 2, val < 0);
+        const ds = v.cast(RBignum).digits();
+        ds[words] = mag << bits;
+        if (bits != 0) ds[words + 1] = mag >> @intCast(digit_bits - @as(usize, bits));
+        return norm(v);
+    }
+
     pub fn fromDigits(rt: *Runtime, mag: []const Digit, negative: bool) !Value {
-        const v = try alloc(rt, mag.len, negative);
-        @memcpy(v.cast(RBignum).digits(), mag);
+        var n = mag.len;
+        while (n > 0 and mag[n - 1] == 0) n -= 1;
+        if (n <= 1) {
+            const m: i128 = if (n == 0) 0 else mag[0];
+            return fromI128(rt, if (negative) -m else m);
+        }
+        const v = try alloc(rt, n, negative);
+        @memcpy(v.cast(RBignum).digits(), mag[0..n]);
         return norm(v);
     }
 };
+
+/// `x = x * mul + add`, growing `x` by a digit when it carries out.
+pub fn mulAddSingle(gpa: std.mem.Allocator, x: *std.ArrayList(Digit), mul: Digit, add: Digit) !void {
+    var carry: DoubleDigit = add;
+    for (x.items) |*d| {
+        const t = @as(DoubleDigit, d.*) * mul + carry;
+        d.* = @truncate(t);
+        carry = t >> digit_bits;
+    }
+    if (carry != 0) try x.append(gpa, @intCast(carry));
+}
 
 pub fn divremSingle(x: []Digit, y: Digit) Digit {
     var r: DoubleDigit = 0;
@@ -155,88 +184,100 @@ fn appendGeneric(gpa: std.mem.Allocator, out: *std.ArrayList(u8), ds: []const Di
     }
 }
 
-fn expectMagnitude(v: Value, base: u8, expected: []const u8) !void {
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(testing.allocator);
-    try appendMagnitude(testing.allocator, &out, v, base, .lower);
-    try testing.expectEqualStrings(expected, out.items);
-}
-
-test "norm hands back a Fixnum for anything a Fixnum can hold" {
+test "Integer literals past a Fixnum are bignums" {
     const mem = testing.allocator;
-    const proc = try Process.init(mem);
-    defer proc.deinit(mem);
-    const rt = proc.runtime();
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
 
-    // The edges of the Fixnum range, reached through a bignum cell.
-    try testing.expectEqual(Value.fromInt(Value.FIXNUM_MAX), try RBignum.fromDigits(rt, &.{@intCast(Value.FIXNUM_MAX)}, false));
-    try testing.expectEqual(Value.fromInt(Value.FIXNUM_MIN), try RBignum.fromDigits(rt, &.{@intCast(-Value.FIXNUM_MIN)}, true));
-    // Leading zero digits do not keep a small value a bignum.
-    try testing.expectEqual(Value.fromInt(-5), try RBignum.fromDigits(rt, &.{ 5, 0, 0 }, true));
-    try testing.expectEqual(Value.fromInt(0), try RBignum.fromDigits(rt, &.{ 0, 0 }, true));
-
-    // One past each edge stays a bignum, trimmed to the digits it needs.
-    const over = try RBignum.fromI128(rt, Value.FIXNUM_MAX + 1);
-    try testing.expect(over.isBignum());
-    try testing.expect(!over.cast(RBignum).isNegative());
-    const under = try RBignum.fromI128(rt, Value.FIXNUM_MIN - 1);
-    try testing.expect(under.isBignum() and under.cast(RBignum).isNegative());
-    try testing.expectEqual(1, under.cast(RBignum).len);
-    try testing.expectEqual(2, (try RBignum.fromDigits(rt, &.{ 1, 1, 0 }, false)).cast(RBignum).len);
-}
-
-test "a bignum is a frozen Integer" {
-    const mem = testing.allocator;
-    const proc = try Process.init(mem);
-    defer proc.deinit(mem);
-    const rt = proc.runtime();
-
-    const big = try RBignum.fromI128(rt, std.math.maxInt(i128));
-    try testing.expect(big.isBignum() and big.isInteger());
-    try testing.expect(big.isFrozen());
-    try testing.expectEqual(rt.cInteger, rt.classOf(big));
-    try testing.expect(Value.fromInt(1).isInteger() and !Value.fromInt(1).isBignum());
-}
-
-test "the magnitude reads out in any base" {
-    const mem = testing.allocator;
-    const proc = try Process.init(mem);
-    defer proc.deinit(mem);
-    const rt = proc.runtime();
-
-    const two_64 = try RBignum.fromDigits(rt, &.{ 0, 1 }, false);
-    try expectMagnitude(two_64, 10, "18446744073709551616");
-    try expectMagnitude(two_64, 16, "10000000000000000");
-    try expectMagnitude(two_64, 2, "1" ++ @as([64]u8, @splat('0')));
-    try expectMagnitude(two_64, 8, "2000000000000000000000");
-    try expectMagnitude(two_64, 36, "3w5e11264sgsg");
-
-    // A zero digit in the middle, and an inner decimal chunk that needs its
-    // leading zeros: 2**128 + 1.
-    const mid = try RBignum.fromDigits(rt, &.{ 1, 0, 1 }, true);
-    try expectMagnitude(mid, 10, "340282366920938463463374607431768211457");
-    try expectMagnitude(mid, 16, "100000000000000000000000000000001");
-    try expectMagnitude(mid, 32, "80000000000000000000000001");
-}
-
-test "Ruby sees a bignum as an Integer, and prints it" {
-    const mem = testing.allocator;
-    const proc = try Process.init(mem);
-    defer proc.deinit(mem);
-    const rt = proc.runtime();
-
-    // Built here because nothing in Ruby makes one yet. The collection in the
-    // middle has to leave both intact, which it can only do if it sizes the cells
-    // right.
-    try proc.globalSet(try proc.intern("$pos"), try RBignum.fromDigits(rt, &.{ 0, 1 }, false));
-    try proc.globalSet(try proc.intern("$neg"), try RBignum.fromDigits(rt, &.{ 1, 0, 1 }, true));
-    const v = try proc.evalString(mem,
-        \\GC.start
-        \\[$pos.inspect, $neg.to_s, "%x" % $pos, "%+o" % $pos, "%#X" % $pos, "%30d" % $pos,
-        \\ "%-22d|" % $pos, "%025d" % $neg, "%.24d" % $pos, "%b" % $pos,
-        \\ $pos.class == Integer, $neg.is_a?(Integer), $pos.frozen?].inspect
+    const v = try vm.evalString(mem,
+        \\[18446744073709551616, -18446744073709551616, 4611686018427387904, -4611686018427387905,
+        \\ 340282366920938463463374607431768211457, 0x1_0000_0000_0000_0000, 0b1_0000000000000000000000000000000000000000000000000000000000000000].inspect
     );
     try testing.expectEqualStrings(
-        \\["18446744073709551616", "-340282366920938463463374607431768211457", "10000000000000000", "+2000000000000000000000", "0X10000000000000000", "          18446744073709551616", "18446744073709551616  |", "-340282366920938463463374607431768211457", "000018446744073709551616", "10000000000000000000000000000000000000000000000000000000000000000", true, true, true]
-    , v.cast(@import("string.zig").RString).slice());
+        \\[18446744073709551616, -18446744073709551616, 4611686018427387904, -4611686018427387905, 340282366920938463463374607431768211457, 18446744073709551616, 18446744073709551616]
+    , v.cast(RString).slice());
+}
+
+test "Fixnum arithmetic that outgrows a Fixnum answers a bignum" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\max = 4611686018427387903
+        \\min = -4611686018427387904
+        \\[max + 1, min - 1, max + max, min + min, max * 3, max.succ, min.pred, 1 << 64, -3 << 70, 2 ** 100, (-2) ** 63].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[4611686018427387904, -4611686018427387905, 9223372036854775806, -9223372036854775808, 13835058055282163709, 4611686018427387904, -4611686018427387905, 18446744073709551616, -3541774862152233910272, 1267650600228229401496703205376, -9223372036854775808]
+    , v.cast(RString).slice());
+}
+
+test "strings parse into bignums" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\["18446744073709551616".to_i, "-340282366920938463463374607431768211457".to_i, "  1_000_000_000_000_000_000_000xyz".to_i,
+        \\ "ffffffffffffffffffffffffffffffff".to_i(16), "0x1_0000_0000_0000_0000".to_i(0), "zzzzzzzzzzzzzzzzzz".to_i(36),
+        \\ Integer("123456789012345678901234567890"), Integer("-0b11111111111111111111111111111111111111111111111111111111111111111")].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[18446744073709551616, -340282366920938463463374607431768211457, 1000000000000000000000, 340282366920938463463374607431768211455, 18446744073709551616, 10314424798490535546171949055, 123456789012345678901234567890, -36893488147419103231]
+    , v.cast(RString).slice());
+}
+
+test "an Integer that fits a Fixnum is one, however it was made" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Fixnums are the only Integers that are the same object twice, which is how
+    // Ruby can tell the two apart.
+    const v = try vm.evalString(mem,
+        \\max = 4611686018427387903
+        \\[("-4611686018427387904".to_i).equal?(-4611686018427387904), ("0000000000000000000000000005".to_i).equal?(5),
+        \\ (max + 0).equal?(max), (max + 1).equal?(max + 1), "4611686018427387904".to_i.equal?("4611686018427387904".to_i)].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[true, true, true, false, false]
+    , v.cast(RString).slice());
+}
+
+test "a bignum is a frozen Integer that prints in every sprintf form" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // The collection in the middle has to leave both intact, which it only does
+    // if it sizes the cells right.
+    const v = try vm.evalString(mem,
+        \\pos = 18446744073709551616
+        \\neg = -340282366920938463463374607431768211457
+        \\GC.start
+        \\[pos.inspect, neg.to_s, "%x" % pos, "%+o" % pos, "%#X" % pos, "%30d" % pos, "%-22d|" % pos, "%025d" % neg,
+        \\ "%.24d" % pos, "%b" % pos, pos.class == Integer, neg.is_a?(Integer), pos.frozen?, neg.frozen?].inspect
+    );
+    try testing.expectEqualStrings(
+        \\["18446744073709551616", "-340282366920938463463374607431768211457", "10000000000000000", "+2000000000000000000000", "0X10000000000000000", "          18446744073709551616", "18446744073709551616  |", "-340282366920938463463374607431768211457", "000018446744073709551616", "10000000000000000000000000000000000000000000000000000000000000000", true, true, true, true]
+    , v.cast(RString).slice());
+}
+
+
+test "the folded Fixnum adds overflow into bignums too" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\max = 4611686018427387903
+        \\min = -4611686018427387904
+        \\t = RubyVM::TestSupport
+        \\[t.fixnum_add(max, 1), t.fixnum_add(min, -1), t.fixnum_add(max, max), t.fixnum_add(min, min),
+        \\ t.fixnum_add(max, -1), t.fixnum_succ(max), t.fixnum_succ(max - 1)].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[4611686018427387904, -4611686018427387905, 9223372036854775806, -9223372036854775808, 4611686018427387902, 4611686018427387904, 4611686018427387903]
+    , v.cast(RString).slice());
 }

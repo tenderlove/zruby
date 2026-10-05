@@ -92,7 +92,7 @@ pub fn primGcStart(rt: *Runtime) Error!Value {
 }
 
 pub fn primGcTotalTime(rt: *Runtime) Error!Value {
-    return RNumeric.boxInt(rt.heap.totalGcTimeNs());
+    return RNumeric.boxInt(rt, rt.heap.totalGcTimeNs());
 }
 
 const testing = std.testing;
