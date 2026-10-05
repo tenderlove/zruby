@@ -2286,8 +2286,11 @@ pub const Compiler = struct {
         const n = node.*.elements.size;
         // `[]` leaves `nodes` null, which is not a slice-able pointer.
         if (n == 0) return try scope.pushNewArray(try scope.pushLoadi(0));
-        const elements = node.*.elements.nodes[0..n];
+        return self.compileArrayElements(scope, node.*.elements.nodes[0..n]);
+    }
 
+    fn compileArrayElements(self: *Compiler, scope: *Scope, elements: []const [*c]c.pm_node_t) !*Insn {
+        const n = elements.len;
         if (n == 1 and c.PM_NODE_TYPE(elements[0]) == c.PM_SPLAT_NODE) {
             const splat: *const c.pm_splat_node_t = @ptrCast(elements[0]);
             const expr = splat.*.expression orelse return error.NotImplementedError;
@@ -2914,10 +2917,10 @@ pub const Compiler = struct {
         // from it belongs to the enclosing `rescue`, and an `ensure` that assigns to
         // a local cannot change what was already read.
         const val = if (node.*.arguments) |arg| val_blk: {
-            const arg_size = arg.*.arguments.size;
-            // `return a, b` would be array-wrapped; not yet handled.
-            if (arg_size > 1) return error.NotImplementedError;
-            break :val_blk try cc.compileNode(scope, arg.*.arguments.nodes[0..arg_size][0]);
+            const args = arg.*.arguments.nodes[0..arg.*.arguments.size];
+            if (args.len > 1 or c.PM_NODE_TYPE(args[0]) == c.PM_SPLAT_NODE)
+                break :val_blk try cc.compileArrayElements(scope, args);
+            break :val_blk try cc.compileNode(scope, args[0]);
         } else try scope.pushLoadNil();
 
         // Before the bodies run, not after: on a return out of a `rescue` arm, the

@@ -4,6 +4,11 @@ class NilClass
     0
   end
 
+  #: () -> Array
+  def to_a
+    []
+  end
+
   #: () -> bool
   def nil?
     true
