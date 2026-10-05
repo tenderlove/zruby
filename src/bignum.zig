@@ -180,6 +180,223 @@ fn mulMag(z: []Digit, x: []const Digit, y: []const Digit) void {
     }
 }
 
+fn sqrMag(z: []Digit, x: []const Digit) void {
+    @memset(z, 0);
+    const n = x.len;
+    for (0..n) |i| {
+        var carry: DoubleDigit = 0;
+        for (i + 1..n) |j| {
+            const t = @as(DoubleDigit, x[i]) * x[j] + z[i + j] + carry;
+            z[i + j] = @truncate(t);
+            carry = t >> digit_bits;
+        }
+        z[i + n] = @truncate(carry);
+    }
+    var top: Digit = 0;
+    for (z[0 .. 2 * n]) |*d| {
+        const next = d.* >> (digit_bits - 1);
+        d.* = (d.* << 1) | top;
+        top = next;
+    }
+    var carry: DoubleDigit = 0;
+    for (0..n) |i| {
+        const sq = @as(DoubleDigit, x[i]) * x[i];
+        const lo = @as(DoubleDigit, z[2 * i]) + @as(Digit, @truncate(sq)) + carry;
+        z[2 * i] = @truncate(lo);
+        const hi = @as(DoubleDigit, z[2 * i + 1]) + (sq >> digit_bits) + (lo >> digit_bits);
+        z[2 * i + 1] = @truncate(hi);
+        carry = hi >> digit_bits;
+    }
+}
+
+const karatsuba_digits = 35;
+const toom3_digits = 200;
+
+/// `z = x * y` for `z.len >= x.len + y.len`
+fn mulInto(gpa: std.mem.Allocator, z: []Digit, x_in: []const Digit, y_in: []const Digit) error{OutOfMemory}!void {
+    const sq = x_in.ptr == y_in.ptr and x_in.len == y_in.len;
+    var x = trim(x_in);
+    var y = trim(y_in);
+    if (x.len > y.len) std.mem.swap([]const Digit, &x, &y);
+    @memset(z, 0);
+    if (x.len == 0) return;
+
+    if (x.len < karatsuba_digits) {
+        if (sq) sqrMag(z[0 .. 2 * x.len], x) else mulMag(z[0 .. x.len + y.len], x, y);
+    } else if (y.len / 2 >= x.len) {
+        try mulBalance(gpa, z, x, y);
+    } else if (x.len >= toom3_digits and (y.len + 2) / 3 * 2 < x.len) {
+        try toom3(gpa, z, x, y, sq);
+    } else {
+        try karatsuba(gpa, z, x, y, sq);
+    }
+}
+
+/// `y` sliced to `x`'s length
+fn mulBalance(gpa: std.mem.Allocator, z: []Digit, x: []const Digit, y: []const Digit) !void {
+    const t = try gpa.alloc(Digit, 2 * x.len);
+    defer gpa.free(t);
+    var n: usize = 0;
+    while (n < y.len) {
+        const r = @min(x.len, y.len - n);
+        try mulInto(gpa, t[0 .. x.len + r], x, y[n .. n + r]);
+        addInto(z[n..], trim(t[0 .. x.len + r]));
+        n += r;
+    }
+}
+
+/// `z += t`, carrying up through `z`.
+fn addInto(z: []Digit, t: []const Digit) void {
+    var carry: u1 = 0;
+    for (z, 0..) |*d, i| {
+        if (i >= t.len and carry == 0) break;
+        const s1 = @addWithOverflow(d.*, at(t, i));
+        const s2 = @addWithOverflow(s1[0], carry);
+        d.* = s2[0];
+        carry = s1[1] | s2[1];
+    }
+}
+
+/// `z = |x - y|`, answering whether `x < y`.
+fn absDiff(z: []Digit, x: []const Digit, y: []const Digit) bool {
+    if (cmpMag(x, y) == .lt) {
+        subMag(z, y, x);
+        return true;
+    }
+    subMag(z, x, y);
+    return false;
+}
+
+/// `x*y = z0 + (z0 + z2 - (x0 - x1)(y0 - y1))*r + z2*r^2`.
+fn karatsuba(gpa: std.mem.Allocator, z: []Digit, x: []const Digit, y: []const Digit, sq: bool) !void {
+    const n = y.len / 2;
+    const x0 = x[0..n];
+    const x1 = x[n..];
+    const y0 = y[0..n];
+    const y1 = y[n..];
+    const zn = x.len + y.len;
+
+    try mulInto(gpa, z[0 .. 2 * n], x0, if (sq) x0 else y0);
+    try mulInto(gpa, z[2 * n .. zn], x1, if (sq) x1 else y1);
+
+    const dx = try gpa.alloc(Digit, @max(n, x1.len));
+    defer gpa.free(dx);
+    const dy = try gpa.alloc(Digit, @max(n, y1.len));
+    defer gpa.free(dy);
+    const x_neg = absDiff(dx, x0, x1);
+    const y_neg = if (sq) x_neg else absDiff(dy, y0, y1);
+    const p = try gpa.alloc(Digit, dx.len + dy.len);
+    defer gpa.free(p);
+    if (sq) try mulInto(gpa, p, dx, dx) else try mulInto(gpa, p, dx, dy);
+
+    const mid = try gpa.alloc(Digit, @max(2 * n, zn - 2 * n, p.len) + 1);
+    defer gpa.free(mid);
+    addMag(mid, z[0 .. 2 * n], z[2 * n .. zn]);
+    // The middle term is `x0*y1 + x1*y0`, so it never goes below zero.
+    if (x_neg == y_neg) subMag(mid, mid, p) else addMag(mid, mid, p);
+    addInto(z[n..zn], trim(mid));
+}
+
+/// Toom-3's signed intermediates.
+const SInt = struct {
+    neg: bool = false,
+    ds: []Digit,
+
+    fn of(ds: []const Digit) SInt {
+        return .{ .ds = @constCast(trim(ds)) };
+    }
+
+    fn addSub(a: std.mem.Allocator, x: SInt, y: SInt, sub: bool) !SInt {
+        const yneg = y.neg != sub;
+        const out = try a.alloc(Digit, @max(x.ds.len, y.ds.len) + 1);
+        if (x.neg == yneg) {
+            addMag(out, x.ds, y.ds);
+            return .{ .neg = x.neg, .ds = @constCast(trim(out)) };
+        }
+        const flip = absDiff(out, x.ds, y.ds);
+        return .{ .neg = x.neg != flip, .ds = @constCast(trim(out)) };
+    }
+
+    fn shl1(a: std.mem.Allocator, x: SInt) !SInt {
+        const out = try a.alloc(Digit, x.ds.len + 1);
+        shlInto(out, x.ds, 1);
+        return .{ .neg = x.neg, .ds = @constCast(trim(out)) };
+    }
+
+    fn mul(a: std.mem.Allocator, gpa: std.mem.Allocator, x: SInt, y: SInt, sq: bool) !SInt {
+        const out = try a.alloc(Digit, x.ds.len + y.ds.len);
+        if (sq) try mulInto(gpa, out, x.ds, x.ds) else try mulInto(gpa, out, x.ds, y.ds);
+        return .{ .neg = x.neg != y.neg, .ds = @constCast(trim(out)) };
+    }
+
+    /// Interpolation only ever divides exactly.
+    fn divExact(x: SInt, d: Digit) SInt {
+        const r = divremSingle(x.ds, d);
+        std.debug.assert(r == 0);
+        return .{ .neg = x.neg, .ds = @constCast(trim(x.ds)) };
+    }
+
+    /// `z += x * r^k`. Wraps: only the finished sum has to be non-negative.
+    fn addAt(x: SInt, z: []Digit, k: usize) void {
+        const tail = z[k..];
+        if (!x.neg) return addInto(tail, x.ds);
+        var borrow: u1 = 0;
+        for (tail, 0..) |*d, i| {
+            if (i >= x.ds.len and borrow == 0) break;
+            const s1 = @subWithOverflow(d.*, at(x.ds, i));
+            const s2 = @subWithOverflow(s1[0], borrow);
+            d.* = s2[0];
+            borrow = s1[1] | s2[1];
+        }
+    }
+};
+
+fn toom3(gpa: std.mem.Allocator, z: []Digit, x: []const Digit, y: []const Digit, sq: bool) !void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const n = (y.len + 2) / 3;
+    const x0 = SInt.of(x[0..n]);
+    const x1 = SInt.of(x[n .. 2 * n]);
+    const x2 = SInt.of(x[2 * n ..]);
+    const y0 = SInt.of(y[0..n]);
+    const y1 = SInt.of(y[n .. 2 * n]);
+    const y2 = SInt.of(y[2 * n ..]);
+
+    // p(1), p(-1), and p(-2) as 2(p(-1) + p2) - p0.
+    var xs: [3]SInt = undefined;
+    var ys: [3]SInt = undefined;
+    for ([_]struct { *[3]SInt, SInt, SInt, SInt }{ .{ &xs, x0, x1, x2 }, .{ &ys, y0, y1, y2 } }) |e| {
+        const out, const p0, const p1, const p2 = e;
+        const even = try SInt.addSub(a, p0, p2, false);
+        out[0] = try SInt.addSub(a, even, p1, false);
+        out[1] = try SInt.addSub(a, even, p1, true);
+        out[2] = try SInt.addSub(a, try SInt.shl1(a, try SInt.addSub(a, out[1], p2, false)), p0, true);
+    }
+
+    const t0 = try SInt.mul(a, gpa, x0, y0, sq);
+    const t1 = try SInt.mul(a, gpa, xs[0], ys[0], sq);
+    const t2 = try SInt.mul(a, gpa, xs[1], ys[1], sq);
+    const t3 = try SInt.mul(a, gpa, xs[2], ys[2], sq);
+    const t4 = try SInt.mul(a, gpa, x2, y2, sq);
+
+    var z3 = SInt.divExact(try SInt.addSub(a, t3, t1, true), 3);
+    var z1 = SInt.divExact(try SInt.addSub(a, t1, t2, true), 2);
+    var z2 = try SInt.addSub(a, t2, t0, true);
+    z3 = SInt.divExact(try SInt.addSub(a, z2, z3, true), 2);
+    z3 = try SInt.addSub(a, z3, try SInt.shl1(a, t4), false);
+    z2 = try SInt.addSub(a, try SInt.addSub(a, z2, z1, false), t4, true);
+    z1 = try SInt.addSub(a, z1, z3, true);
+
+    const zn = x.len + y.len;
+    @memcpy(z[0..t0.ds.len], t0.ds);
+    @memcpy(z[4 * n ..][0..t4.ds.len], t4.ds);
+    z1.addAt(z[0..zn], n);
+    z2.addAt(z[0..zn], 2 * n);
+    z3.addAt(z[0..zn], 3 * n);
+}
+
 /// Knuth's algorithm D
 fn divmodMag(gpa: std.mem.Allocator, q: []Digit, r: []Digit, x: []const Digit, y: []const Digit) !void {
     const n = y.len;
@@ -326,7 +543,7 @@ pub fn mul(rt: *Runtime, x_in: Value, y_in: Value) !Value {
     const z = try RBignum.alloc(rt, len, false);
     const xm = magOf(x.get(), &xb);
     const ym = magOf(y.get(), &yb);
-    mulMag(z.cast(RBignum).digits(), xm.ds, ym.ds);
+    try mulInto(rt.mem, z.cast(RBignum).digits(), xm.ds, ym.ds);
     setNegative(z, xm.neg != ym.neg);
     return RBignum.norm(z);
 }
@@ -578,14 +795,140 @@ fn appendPowerOfTwo(gpa: std.mem.Allocator, out: *std.ArrayList(u8), ds: []const
     }
 }
 
-fn appendGeneric(gpa: std.mem.Allocator, out: *std.ArrayList(u8), ds: []const Digit, base: u8) !void {
-    var chunk_chars: usize = 1;
-    var chunk_base: Digit = base;
-    while (chunk_base <= std.math.maxInt(Digit) / @as(Digit, base)) {
-        chunk_base *= base;
-        chunk_chars += 1;
+/// The largest power of `base` a digit holds, and how many characters it covers.
+fn chunkOf(base: u8) struct { Digit, usize } {
+    var chars: usize = 1;
+    var b: Digit = base;
+    while (b <= std.math.maxInt(Digit) / @as(Digit, base)) {
+        b *= base;
+        chars += 1;
+    }
+    return .{ b, chars };
+}
+
+/// `chunk^(2^j)`
+const Powers = struct {
+    list: std.ArrayList([]Digit) = .empty,
+    chunk: Digit,
+
+    fn deinit(self: *Powers, gpa: std.mem.Allocator) void {
+        for (self.list.items) |p| gpa.free(p);
+        self.list.deinit(gpa);
     }
 
+    fn get(self: *Powers, gpa: std.mem.Allocator, j: usize) ![]const Digit {
+        if (self.list.items.len == 0) {
+            const p0 = try gpa.alloc(Digit, 1);
+            p0[0] = self.chunk;
+            try self.list.append(gpa, p0);
+        }
+        while (self.list.items.len <= j) {
+            const last = self.list.items[self.list.items.len - 1];
+            const next = try gpa.alloc(Digit, 2 * last.len);
+            try mulInto(gpa, next, last, last);
+            try self.list.append(gpa, next);
+        }
+        return trim(self.list.items[j]);
+    }
+};
+
+/// Below this many chunks, multiplying each one in beats combining halves.
+const str2big_karatsuba_digits = 40;
+
+pub fn fromDigitValues(gpa: std.mem.Allocator, values: []const u8, base: u8, mag: *std.ArrayList(Digit)) !void {
+    const chunk_base, const chunk_chars = chunkOf(base);
+    // Chunks from the right, so only the most significant one can be short.
+    const n = std.math.divCeil(usize, values.len, chunk_chars) catch unreachable;
+    const chunks = try gpa.alloc(Digit, n);
+    defer gpa.free(chunks);
+    for (chunks, 0..) |*c, i| {
+        const end = values.len - i * chunk_chars;
+        c.* = 0;
+        for (values[end -| chunk_chars .. end]) |d| c.* = c.* * base + d;
+    }
+
+    mag.clearRetainingCapacity();
+    if (n < str2big_karatsuba_digits) {
+        var i = n;
+        while (i > 0) {
+            i -= 1;
+            try mulAddSingle(gpa, mag, chunk_base, chunks[i]);
+        }
+        return;
+    }
+    var powers: Powers = .{ .chunk = chunk_base };
+    defer powers.deinit(gpa);
+    const v = try combineChunks(gpa, chunks, &powers);
+    defer gpa.free(v);
+    try mag.appendSlice(gpa, trim(v));
+}
+
+/// `sum(chunks[i] * chunk^i)`, as `high * chunk^h + low` with `h` a power of two.
+fn combineChunks(gpa: std.mem.Allocator, chunks: []const Digit, powers: *Powers) ![]Digit {
+    if (chunks.len < str2big_karatsuba_digits) {
+        var acc: std.ArrayList(Digit) = .empty;
+        errdefer acc.deinit(gpa);
+        var i = chunks.len;
+        while (i > 0) {
+            i -= 1;
+            try mulAddSingle(gpa, &acc, powers.chunk, chunks[i]);
+        }
+        return acc.toOwnedSlice(gpa);
+    }
+    const j = std.math.log2_int(usize, chunks.len - 1);
+    const h = @as(usize, 1) << j;
+    const low = try combineChunks(gpa, chunks[0..h], powers);
+    defer gpa.free(low);
+    const high = try combineChunks(gpa, chunks[h..], powers);
+    defer gpa.free(high);
+    const p = try powers.get(gpa, j);
+    const out = try gpa.alloc(Digit, @max(high.len + p.len, low.len) + 1);
+    errdefer gpa.free(out);
+    try mulInto(gpa, out, high, p);
+    addInto(out, low);
+    return out;
+}
+
+const big2str_karatsuba_digits = 40;
+
+fn appendGeneric(gpa: std.mem.Allocator, out: *std.ArrayList(u8), ds: []const Digit, base: u8) !void {
+    const x = trim(ds);
+    if (x.len < big2str_karatsuba_digits) return appendChunks(gpa, out, x, base, 0);
+
+    var powers: Powers = .{ .chunk = chunkOf(base)[0] };
+    defer powers.deinit(gpa);
+    var level: usize = 0;
+    while ((try powers.get(gpa, level)).len <= x.len) level += 1;
+    try appendHalves(gpa, out, x, base, level, 0, &powers);
+}
+
+fn appendHalves(gpa: std.mem.Allocator, out: *std.ArrayList(u8), x: []const Digit, base: u8, level: usize, width: usize, powers: *Powers) !void {
+    if (level == 0 or x.len < big2str_karatsuba_digits) return appendChunks(gpa, out, x, base, width);
+    const p = try powers.get(gpa, level - 1);
+    const low_width = chunkOf(base)[1] << @intCast(level - 1);
+    const high_width = if (width == 0) 0 else width - low_width;
+
+    if (cmpMag(x, p) == .lt) {
+        try out.appendNTimes(gpa, '0', high_width);
+        return appendHalves(gpa, out, x, base, level - 1, if (width == 0) 0 else low_width, powers);
+    }
+
+    const q = try gpa.alloc(Digit, x.len - p.len + 1);
+    defer gpa.free(q);
+    const r = try gpa.alloc(Digit, p.len);
+    defer gpa.free(r);
+    if (p.len == 1) {
+        @memcpy(q[0..x.len], x);
+        r[0] = divremSingle(q[0..x.len], p[0]);
+    } else {
+        try divmodMag(gpa, q, r, x, p);
+    }
+    try appendHalves(gpa, out, trim(q), base, level - 1, high_width, powers);
+    try appendHalves(gpa, out, trim(r), base, level - 1, low_width, powers);
+}
+
+fn appendChunks(gpa: std.mem.Allocator, out: *std.ArrayList(u8), ds: []const Digit, base: u8, width: usize) !void {
+    const chunk_base, const chunk_chars = chunkOf(base);
     const work = try gpa.dupe(Digit, ds);
     defer gpa.free(work);
     var chunks: std.ArrayList(Digit) = .empty;
@@ -597,15 +940,19 @@ fn appendGeneric(gpa: std.mem.Allocator, out: *std.ArrayList(u8), ds: []const Di
         while (n > 0 and work[n - 1] == 0) n -= 1;
     }
 
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
     var buf: [digit_bits]u8 = undefined;
     var i = chunks.items.len;
     while (i > 0) {
         i -= 1;
         // Every chunk below the top one is zero-padded to its full width.
-        const width = if (i == chunks.items.len - 1) 0 else chunk_chars;
-        const len = std.fmt.printInt(&buf, chunks.items[i], base, .lower, .{ .width = width, .fill = '0' });
-        try out.appendSlice(gpa, buf[0..len]);
+        const w = if (i == chunks.items.len - 1) 0 else chunk_chars;
+        const len = std.fmt.printInt(&buf, chunks.items[i], base, .lower, .{ .width = w, .fill = '0' });
+        try text.appendSlice(gpa, buf[0..len]);
     }
+    if (width > text.items.len) try out.appendNTimes(gpa, '0', width - text.items.len);
+    try out.appendSlice(gpa, text.items);
 }
 
 test "Integer literals past a Fixnum are bignums" {
@@ -883,5 +1230,72 @@ test "a bignum is a RangeError where a C long is wanted, unless it fits one" {
     );
     try testing.expectEqualStrings(
         \\[[RangeError, "bignum too big to convert into 'long'"], [RangeError, "bignum too big to convert into 'long'"], [RangeError, "bignum too big to convert into 'long'"], [RangeError, "bignum too big to convert into 'long'"], [RangeError, "bignum too big to convert into 'long'"], [RangeError, "bignum too big to convert into 'long'"], [TypeError, "no implicit conversion of nil into Integer"], [TypeError, "no implicit conversion of nil into Integer"], 2, nil, nil, nil, nil, "b", [RangeError, "bignum too big to convert into 'long'"], [RangeError, "bignum too big to convert into 'long'"]]
+    , v.cast(RString).slice());
+}
+
+test "multiplication agrees with itself on either side of every method's threshold" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Sizes either side of each method's threshold (35 and 200 digits for
+    // Karatsuba and Toom-3), squares and lopsided pairs too. Each product is checked
+    // by dividing back out, by its residues, and by commuting it.
+    const v = try vm.evalString(mem,
+        \\out = []
+        \\[[30, 30], [40, 41], [50, 120], [36, 400], [210, 230], [250, 250], [300, 700]].each do |xn, yn|
+        \\  x = (3 ** (xn * 40)) + 12345678901234567
+        \\  y = (7 ** (yn * 23)) - 98765432109876543
+        \\  z = x * y
+        \\  sq = x * x
+        \\  out << [z / y == x, z % y, z % 1000000007, sq % 998244353, z == y * x, (0 - x) * y == 0 - z, sq / x == x]
+        \\end
+        \\out.inspect
+    );
+    try testing.expectEqualStrings(
+        \\[[true, 0, 440954985, 621590675, true, true, true], [true, 0, 639546256, 360151264, true, true, true], [true, 0, 894617217, 207035503, true, true, true], [true, 0, 605929389, 988345377, true, true, true], [true, 0, 792871616, 788479388, true, true, true], [true, 0, 650757140, 331181713, true, true, true], [true, 0, 844689558, 834943791, true, true, true]]
+    , v.cast(RString).slice());
+}
+
+test "to_s and to_i round trip in any base, at lengths that split in halves" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Long enough to be divided in halves, with runs of zero chunks the lower
+    // halves have to pad back out.
+    const v = try vm.evalString(mem,
+        \\out = []
+        \\[10**800, 10**800 - 1, 10**800 + 1, 10**1600 + 10**800, 7**2000, 0 - 3**3000, (2**3000) * (10**200 + 7)].each do |x|
+        \\  [10, 7, 36, 3, 16].each do |b|
+        \\    s = x.to_s(b)
+        \\    out << [s.size, s.to_i(b) == x, s.byteslice(0, 12), s.byteslice(s.size - 12, 12)]
+        \\  end
+        \\end
+        \\out.inspect
+    );
+    try testing.expectEqualStrings(
+        \\[[801, true, "100000000000", "000000000000"], [947, true, "330554525250", "202100312502"], [515, true, "15drrmd1ndhs", "djhjniqwd4hs"], [1677, true, "201220111122", "111202222201"], [665, true, "2e9b66d035f3", "000000000000"], [800, true, "999999999999", "999999999999"], [947, true, "330554525250", "202100312501"], [515, true, "15drrmd1ndhs", "djhjniqwd4hr"], [1677, true, "201220111122", "111202222200"], [665, true, "2e9b66d035f3", "ffffffffffff"], [801, true, "100000000000", "000000000001"], [947, true, "330554525250", "202100312503"], [515, true, "15drrmd1ndhs", "djhjniqwd4ht"], [1677, true, "201220111122", "111202222202"], [665, true, "2e9b66d035f3", "000000000001"], [1601, true, "100000000000", "000000000000"], [1894, true, "146046435264", "205215436406"], [1029, true, "1bkiikavwxjw", "9v4d5z22s4jk"], [3354, true, "112200022110", "100100002002"], [1329, true, "87c37487ccf4", "000000000000"], [1691, true, "157065220561", "822561200001"], [2001, true, "100000000000", "000000000000"], [1087, true, "14jdrzqimccl", "esh9a869d11d"], [3543, true, "120101010222", "020212211211"], [1404, true, "68ae1e7254a7", "e4741023c781"], [1433, true, "-23108095781", "453765660001"], [1695, true, "-40462032042", "066651013441"], [921, true, "-d8i7w36xpsx", "u4evm8izr529"], [3002, true, "-10000000000", "000000000000"], [1190, true, "-7665ea1ea44", "a1cf7f1cdd61"], [1104, true, "123023192216", "127609925632"], [1306, true, "150401101520", "145240442222"], [709, true, "gwauuuahiimw", "q4yqooe6m4u8"], [2312, true, "222010022002", "210110121022"], [917, true, "14e718d7d762", "000000000000"]]
+    , v.cast(RString).slice());
+}
+
+test "Integer.sqrt and pow with a modulus" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\def raised
+        \\  yield
+        \\rescue => e
+        \\  e.class
+        \\end
+        \\[Integer.sqrt(24), Integer.sqrt(25), Integer.sqrt(10**40 - 1), Integer.sqrt(24.9), Integer.sqrt(2**4000) == 2**2000,
+        \\ Integer.sqrt(3**3001) % 1000000007, Integer.sqrt(4611686018427387904), raised { Integer.sqrt(-1) }, raised { Integer.sqrt("a") },
+        \\ 3.pow(4, 5), 3.pow(4, -5), (-3).pow(3, 7), 5.pow(0, -3), 2.pow(100, 10**9 + 7), (3**500).pow(10**30 + 1, 2**127 - 1),
+        \\ (-(2**90)).pow(77, -(10**25 + 9)), raised { 3.pow(-1, 5) }, raised { 3.pow(2.0, 5) }, raised { 3.pow(2, 0) }].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[4, 5, 99999999999999999999, 4, true, 37050419, 2147483648, Math::DomainError, TypeError, 1, -4, 1, -2, 976371285, 77620764492257879653573418807027849598, -8643242846220470713973111, RangeError, TypeError, ZeroDivisionError]
     , v.cast(RString).slice());
 }

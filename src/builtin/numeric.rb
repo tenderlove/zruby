@@ -168,6 +168,45 @@ class Integer
     [div(other), self % other]
   end
 
+  #: (Integer) -> Integer
+  def self.sqrt n
+    unless n.is_a?(Integer)
+      if n.is_a?(Float)
+        n = n.to_i
+      else
+        desc = n.nil? || n == true || n == false ? n.inspect : n.class
+        raise TypeError, "no implicit conversion of #{desc} into Integer"
+      end
+    end
+    raise Math::DomainError, "Numerical argument is out of domain - \"isqrt\"" if n < 0
+    return n if n < 2
+
+    x = 1 << ((n.bit_length + 1) / 2)
+    while true
+      y = (x + n / x) >> 1
+      return x if y >= x
+      x = y
+    end
+  end
+
+  #: (Integer, ?Integer) -> Integer
+  def pow b, m = nil
+    return self ** b if m.nil?
+    raise TypeError, "Integer#pow() 2nd argument not allowed unless a 1st argument is integer" unless b.is_a?(Integer)
+    raise RangeError, "Integer#pow() 1st argument cannot be negative when 2nd argument specified" if b < 0
+    raise TypeError, "Integer#pow() 2nd argument not allowed unless all arguments are integers" unless m.is_a?(Integer)
+    raise ZeroDivisionError, "divided by 0" if m == 0
+
+    result = 1 % m
+    base = self % m
+    while b > 0
+      result = (result * base) % m if b.odd?
+      base = (base * base) % m
+      b = b >> 1
+    end
+    result
+  end
+
   # Unlike `==`, a Float is never `eql?` to an Integer.
   #: (untyped) -> bool
   def eql? other

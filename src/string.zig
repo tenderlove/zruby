@@ -297,8 +297,7 @@ pub const RString = struct {
     const ParseIntError = error{ Invalid, OutOfMemory };
 
     /// Fills `mag` with the magnitude's digits, least significant first, and answers
-    /// whether it is negative. CRuby's `str2big_normal`: as many characters as fit a
-    /// digit are gathered first, then multiplied in with one pass.
+    /// whether it is negative.
     fn parseInt(gpa: std.mem.Allocator, bytes: []const u8, base_arg: i64, strict: bool, mag: *std.ArrayList(bignum.Digit)) ParseIntError!bool {
         var s = bytes;
         while (s.len > 0 and std.ascii.isWhitespace(s[0])) s = s[1..];
@@ -328,8 +327,8 @@ pub const RString = struct {
             else => 1, // no prefix to match
         }) s = s[2..];
 
-        var chunk: bignum.Digit = 0;
-        var chunk_scale: bignum.Digit = 1;
+        var values: std.ArrayList(u8) = .empty;
+        defer values.deinit(gpa);
         var digits: usize = 0;
         var underscore = false;
         var rest: []const u8 = &.{};
@@ -349,15 +348,9 @@ pub const RString = struct {
             };
             underscore = false;
             digits += 1;
-            if (chunk_scale > std.math.maxInt(bignum.Digit) / @as(bignum.Digit, base)) {
-                try bignum.mulAddSingle(gpa, mag, chunk_scale, chunk);
-                chunk = 0;
-                chunk_scale = 1;
-            }
-            chunk = chunk * base + d;
-            chunk_scale *= base;
+            try values.append(gpa, d);
         }
-        try bignum.mulAddSingle(gpa, mag, chunk_scale, chunk);
+        try bignum.fromDigitValues(gpa, values.items, base, mag);
         if (strict) {
             if (digits == 0 or underscore) return error.Invalid;
             for (rest) |c| if (!std.ascii.isWhitespace(c)) return error.Invalid;
