@@ -100,6 +100,7 @@ pub const table = [_]Builtin{
     Builtin.of("rb_define_method", method.primitiveDefineMethod, .top),
     Builtin.of("rb_set_end_proc", method.primitiveSetEndProc, .initOne(.block)),
     Builtin.of("rb_caller_cref", method.primitiveCallerCref, .top),
+    Builtin.of("rb_block_lambda", method.primitiveBlockLambda, .initOne(.block)),
     Builtin.of("rb_gc_start", @import("heap.zig").primGcStart, .top),
     Builtin.of("rb_gc_total_time", @import("heap.zig").primGcTotalTime, .top),
     Builtin.of("rb_random_urandom", @import("random.zig").builtinRandomUrandom, .top),

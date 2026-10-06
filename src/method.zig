@@ -376,6 +376,16 @@ pub fn primitiveSetEndProc(rt: *Runtime, blk: Value) Error!Value {
     return rt.setEndProc(blk);
 }
 
+pub fn primitiveBlockLambda(rt: *Runtime) Error!Value {
+    const blk = rt.vm.methodBlock();
+    if (!blk.isLayout(.block)) return rt.raiseWith(rt.eArgumentError, "tried to create Proc object without a block");
+    if (blk.cast(RBlock).isLambda()) return blk;
+    if (blk.cast(RBlock).isProc()) return rt.raiseWith(rt.eArgumentError, "the lambda method requires a literal block");
+    const reified = try rt.vm.reifyBlock(blk);
+    reified.cast(RBlock).markLambda();
+    return reified;
+}
+
 pub fn primitiveCallerCref(rt: *Runtime) Error!Value {
     return rt.vm.callerScopeCref() orelse rt.top_cref;
 }
@@ -408,7 +418,8 @@ pub const RBlock = struct {
         const words = try rt.heap.allocCell(@sizeOf(RBlock));
         const b: *RBlock = @ptrCast(words.ptr);
         b.* = .{
-            .header = .{ .bits = .{ .layout = .block }, .class = cls.get() },
+            // Born a lambda only from `->`; `Kernel#lambda` makes one of a literal block.
+            .header = .{ .bits = .{ .layout = .block, .payload = .{ .block = .{ .lambda = @intFromBool(seq.get().cast(RISeq).arity.lambda) } } }, .class = cls.get() },
             .iseq = seq.get(),
             .cref = cr.get(),
             .self = slf.get(),
@@ -422,6 +433,26 @@ pub const RBlock = struct {
         return self.iseq.cast(RISeq).arity;
     }
 
+    pub fn isLambda(self: *const RBlock) bool {
+        return self.header.bits.payload.block.lambda == 1;
+    }
+
+    pub fn isProc(self: *const RBlock) bool {
+        return self.header.bits.payload.block.proc == 1;
+    }
+
+    pub fn markLambda(self: *RBlock) void {
+        self.header.bits.payload.block.lambda = 1;
+    }
+
+    pub fn markProc(self: *RBlock) void {
+        self.header.bits.payload.block.proc = 1;
+    }
+
+    fn procLambdaP(_: *Runtime, self: Value) Value {
+        return Value.fromBool(self.cast(RBlock).isLambda());
+    }
+
     fn procArity(_: *Runtime, self: Value) Value {
         return Value.fromInt(self.cast(RBlock).arity().dispatchArity());
     }
@@ -429,6 +460,7 @@ pub const RBlock = struct {
     pub fn initialize(rt: *Runtime) !void {
         rt.cProc = try rt.defineClass("Proc", rt.cObject);
         try rt.defineMethod(rt.cProc, "arity", procArity);
+        try rt.defineMethod(rt.cProc, "lambda?", procLambdaP);
         try rt.undefAllocFunc(rt.cProc);
         // Frame-special, public, variadic (the receiver block's own arity governs;
         // see the `.block_call` arm of the `.call` opcode). Public because a call
@@ -529,4 +561,61 @@ pub fn codeCref(v: Value) Value {
         .block => v.cast(RBlock).cref,
         else => unreachable,
     };
+}
+
+const testing = std.testing;
+const Process = @import("process.zig").Process;
+const RString = @import("string.zig").RString;
+
+test "lambda-ness belongs to the block at run time, as CRuby's is_lambda does" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // A proc called with `call` binds loosely and a lambda strictly; `return` stops at
+    // the nearest frame run as a lambda, however the block was written, and a proc
+    // whose method is gone has nowhere to return to.
+    const v = try vm.evalString(mem,
+        \\class OwnLambda
+        \\  def lambda(&blk) = blk
+        \\
+        \\  def run
+        \\    pr = lambda { return 1 }
+        \\    pr.call
+        \\    2
+        \\  end
+        \\end
+        \\def make_proc = proc { return 5 }
+        \\def t
+        \\  yield
+        \\rescue => e
+        \\  [e.class, e.message]
+        \\end
+        \\pr = proc { |a, b| [a, b] }
+        \\pv = proc { |a, *r| [a, r] }
+        \\la = lambda { |a, b| [a, b] }
+        \\def yield_to
+        \\  yield [1, 2]
+        \\end
+        \\def ret_via_call
+        \\  pr = proc { |x| return x * 10 }
+        \\  pr.call(4)
+        \\  :not_here
+        \\end
+        \\def lambda_from_yield
+        \\  l = lambda { |x| return x + 1 }
+        \\  [1, 2].map(&l)
+        \\end
+        \\def nested_in_lambda
+        \\  l = lambda { [5].each { |i| return i }; :no }
+        \\  [l.call, :after]
+        \\end
+        \\r = [pr.call(1), pr.call(1, 2, 3), pr.call([4, 5]), pr.(9), pv.call(1), pv.call(1, 2, 3), pv.call([1, 2, 3]),
+        \\ la.call(1, 2), t { la.call(1) }, t { la.call([1, 2]) }, yield_to(&pr), t { yield_to(&la) }, ret_via_call, lambda_from_yield,
+        \\ nested_in_lambda, OwnLambda.new.run, t { make_proc.call }, pr.lambda?, la.lambda?, proc(&la).lambda?, t { lambda(&pr) }, lambda(&la).equal?(la)]
+        \\r.inspect
+    );
+    try testing.expectEqualStrings(
+        \\[[1, nil], [1, 2], [4, 5], [9, nil], [1, []], [1, [2, 3]], [1, [2, 3]], [1, 2], [ArgumentError, "wrong number of arguments (given 1, expected 2)"], [ArgumentError, "wrong number of arguments (given 1, expected 2)"], [1, 2], [ArgumentError, "wrong number of arguments (given 1, expected 2)"], 40, [2, 3], [5, :after], 1, [LocalJumpError, "unexpected return"], false, true, true, [ArgumentError, "the lambda method requires a literal block"], true]
+    , v.cast(RString).slice());
 }

@@ -212,6 +212,7 @@ pub const ObjectHeader = extern struct {
         /// change; the source string keeps the literal's own encoding.
         regexp: packed struct(u16) { options: u8, enc: u8 },
         bignum: packed struct(u16) { negative: u1, _rest: u15 = 0 },
+        block: packed struct(u16) { lambda: u1 = 0, proc: u1 = 0, _rest: u14 = 0 },
     };
 
     comptime {

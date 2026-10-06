@@ -279,6 +279,16 @@ pub const VM = struct {
         return buf;
     }
 
+    fn liveEnvBase(self: *VM, env: Value, from_fp: usize) ?usize {
+        var f = from_fp;
+        while (true) {
+            if (self.ec.stack[f + frame_env] == env) return f + frame_header_len;
+            const prev = self.ec.stack[f + frame_prev_fp];
+            if (prev.isNil()) return null;
+            f = @intCast(prev.toInt());
+        }
+    }
+
     fn mustEnsure(self: *VM, from_fp: usize, from_pc: usize, target_fp: usize, entry_sp: usize) ?Error {
         if (target_fp < entry_sp) return error.NotImplemented;
 
@@ -541,6 +551,69 @@ pub const VM = struct {
             self.ec.stack[sp - (@as(usize, given) + 2 - index)];
     }
 
+    const BoundArgs = struct { given: usize, rest_prebuilt: bool };
+
+    /// Bind a block's arguments, already in `arg(1)..`: a lambda's as strictly as a
+    /// method's, a proc's the forgiving way, one Array spread over its parameters and
+    /// any missing ones nil. Shared by `yield` and `Proc#call`. It may allocate, so
+    /// the caller reloads its views after.
+    fn bindBlockArgs(self: *VM, sp: usize, ar: Arity, lambda: bool, given_in: usize) RtError!BoundArgs {
+        const regs = &self.ec.regs;
+        var given = given_in;
+        var rest_prebuilt = false;
+        if (lambda) {
+            if (!ar.acceptsPositional(given)) return self.rt.raiseArityFor(ar, given);
+        } else if (given == 1) {
+            if (blockAutosplatLen(ar, regs[lir.arg(1)])) |n| {
+                if (n + 1 <= lir.max_args) {
+                    // The Array itself lives in `arg(1)`, the first slot written, so
+                    // read the elements out before any of them land.
+                    var staged: [lir.max_args]Value = undefined;
+                    for (regs[lir.arg(1)].cast(RArray).slice(), 0..) |elem, i| staged[i] = elem;
+                    for (staged[0..n], 0..) |elem, i| regs[lir.arg(@intCast(i + 1))] = elem;
+                    given = n;
+                } else if (!ar.has_rest) {
+                    // A rest-less block declares at most `max_args - 1` parameters,
+                    // and CRuby discards the tail, so nothing past the window binds.
+                    const window = lir.max_args - 1;
+                    var staged: [lir.max_args]Value = undefined;
+                    for (regs[lir.arg(1)].cast(RArray).slice()[0..window], 0..) |elem, i| staged[i] = elem;
+                    for (staged[0..window], 0..) |elem, i| regs[lir.arg(@intCast(i + 1))] = elem;
+                    given = window;
+                } else {
+                    // Too wide to spread, but the tail has a rest to go into: build
+                    // that Array here and let `gather_rest` claim it out of
+                    // `pending_rest`, the hand-off a splat call makes to a variadic
+                    // callee. Nothing spills, so the yield site needs no cleanup.
+                    const lead: usize = ar.required;
+                    if (lead >= lir.max_args or n + 1 > FrameCall.max_argc) {
+                        return self.overflow();
+                    }
+                    self.ec.sp = sp;
+                    const scope = self.rt.newScope();
+                    defer scope.release();
+                    const held = scope.hold(RArray, regs[lir.arg(1)]);
+                    // Posts ride on the end; the prologue pops them back off.
+                    const rest = scope.hold(RArray, try RArray.init(self.rt, n - lead, self.rt.cArray));
+                    for (lead..n) |i| try rest.ptr().push(self.rt, held.ptr().get(@intCast(i)) catch unreachable);
+                    // After the allocating walk, so a collection cannot catch the
+                    // window half-claiming the Array's elements.
+                    for (0..lead) |i| regs[lir.arg(@intCast(i + 1))] = held.ptr().get(@intCast(i)) catch unreachable;
+
+                    self.ec.pending_rest = rest.get();
+                    rest_prebuilt = true;
+                    given = n;
+                }
+            }
+        }
+
+        // Nil fill missing params
+        const fill_to = @min(ar.required, lir.max_args - 1);
+        var missing = given;
+        while (missing < fill_to) : (missing += 1) regs[lir.arg(@intCast(missing + 1))] = .qnil;
+        return .{ .given = given, .rest_prebuilt = rest_prebuilt };
+    }
+
     fn blockAutosplatLen(ar: Arity, only: Value) ?usize {
         if (!only.isLayout(.array)) return null;
         const wants_many = ar.minPositional() > 0 or ar.optional > 1;
@@ -622,6 +695,31 @@ pub const VM = struct {
             fp = @intCast(prev.toInt());
         }
         return fp;
+    }
+
+    /// The block handed to the nearest Ruby method frame: what a primitive called
+    /// from a builtin sees as "my block".
+    pub fn methodBlock(self: *VM) Value {
+        const method_fp = self.rubyFrameAt(self.ec.fp orelse return .qnil) orelse return .qnil;
+        return self.ec.stack[method_fp + frame_block];
+    }
+
+    /// A block becoming a value, which it is the first moment it can outlive the
+    /// frame that created it, so its env moves off the stack. A fixnum `ep` is that
+    /// frame's stack base; an escaped (heap) or env-less (nil) one has nothing to do.
+    pub fn reifyBlock(self: *VM, blk_in: Value) RtError!Value {
+        const scope = self.rt.newScope();
+        defer scope.release();
+        const blk = scope.holdRef(blk_in);
+        const ep = blk.get().cast(RBlock).ep;
+        if (ep.isFixnum()) {
+            const owner_fp = @as(usize, @intCast(ep.toInt())) - frame_header_len;
+            const buf = try self.escapeFrame(owner_fp);
+            // Read again: the allocation may have moved it.
+            self.rt.heap.writeRef(blk.get(), &blk.get().cast(RBlock).ep, buf);
+        }
+        blk.get().cast(RBlock).markProc();
+        return blk.get();
     }
 
     pub fn callerIseq(self: *VM) ?*RISeq {
@@ -1640,20 +1738,15 @@ pub const VM = struct {
                         continue :vm v.opAt(pc);
                     },
                     .block_call => {
-                        const blk = regs[lir.arg(0)];
-                        const b = blk.cast(RBlock);
-                        const bar = b.arity();
-                        if (bar.has_rest) {
-                            if (given < bar.required) {
-                                const err = self.rt.raiseArityAtLeast(given, bar.required);
-                                try self.intoHandler(err, cursor, entry_sp);
-                                continue :vm v.opAt(pc);
-                            }
-                        } else if (given != bar.required) {
-                            const err = self.rt.raiseArity(given, bar.required);
+                        self.ec.sp = sp;
+                        const bound = self.bindBlockArgs(sp, regs[lir.arg(0)].cast(RBlock).arity(), regs[lir.arg(0)].cast(RBlock).isLambda(), given) catch |err| {
                             try self.intoHandler(err, cursor, entry_sp);
                             continue :vm v.opAt(pc);
-                        }
+                        };
+                        v.reload();
+                        // Read after the binding, which can allocate and move it.
+                        const blk = regs[lir.arg(0)];
+                        const b = blk.cast(RBlock);
 
                         if (sp + frame_header_len > self.ec.stack.len) {
                             self.ec.sp = sp;
@@ -1665,7 +1758,8 @@ pub const VM = struct {
                         self.ec.stack[sp + frame_prev_fp] = Value.fromInt(@intCast(fp));
                         self.ec.stack[sp + frame_ret_pc] = (FrameCall{
                             .pc = @intCast(pc + 1),
-                            .argc = given + 1,
+                            .argc = @intCast(bound.given + 1),
+                            .flags = .{ .rest_prebuilt = bound.rest_prebuilt },
                         }).toValue();
                         self.ec.stack[sp + frame_method] = blk;
                         self.ec.stack[sp + frame_block] = b.block;
@@ -1931,23 +2025,10 @@ pub const VM = struct {
                 // block that is only called back into never escapes and `each { }`
                 // stays allocation-free.
                 regs[x.dst] = regs[x.cur];
-                const blk = regs[x.cur];
-                if (blk.isHeapObject() and blk.header().bits.layout == .block) {
-                    const ep = blk.cast(RBlock).ep;
-                    // A fixnum ep is a stack base — the creating frame, which is still
-                    // below us on the stack. Already-escaped (heap) or env-less (nil)
-                    // blocks have nothing to do.
-                    if (ep.isFixnum()) {
-                        const owner_fp = @as(usize, @intCast(ep.toInt())) - frame_header_len;
-                        self.ec.sp = sp;
-                        const buf = try self.escapeFrame(owner_fp);
-                        v.reload();
-                        // Re-read the block through its register rather than reusing
-                        // `blk`: the allocation may have moved it, and registers are
-                        // roots the collector rewrites in place.
-                        const moved = regs[x.dst];
-                        self.rt.heap.writeRef(moved, &moved.cast(RBlock).ep, buf);
-                    }
+                if (regs[x.cur].isLayout(.block)) {
+                    self.ec.sp = sp;
+                    regs[x.dst] = try self.reifyBlock(regs[x.cur]);
+                    v.reload();
                 }
                 pc += 1;
                 continue :vm v.opAt(pc);
@@ -1981,13 +2062,14 @@ pub const VM = struct {
                 // Guarded by the `checkblock` the lowering puts ahead of every
                 // invocation, so this is a block.
                 const bar = regs[lir.blk_transfer].cast(RBlock).arity();
+                const lambda = regs[lir.blk_transfer].cast(RBlock).isLambda();
 
                 var given: usize = x.argc - 1;
                 var rest_prebuilt = false;
 
                 // A lambda takes the pair packed, CRuby's `rb_block_pair_yield_optimizable`
                 // refusing it, so a two-parameter lambda raises rather than splitting it.
-                if (x.pair == 1 and (bar.lambda or !bar.takesPairApart())) {
+                if (x.pair == 1 and (lambda or !bar.takesPairApart())) {
                     std.debug.assert(given == 2);
                     const scope = self.rt.newScope();
                     defer scope.release();
@@ -2001,63 +2083,14 @@ pub const VM = struct {
                     v.reload();
                 }
 
-                if (bar.lambda) {
-                    if (!bar.acceptsPositional(given)) {
-                        const err = self.rt.raiseArityFor(bar, given);
-                        try self.intoHandler(err, cursor, entry_sp);
-                        continue :vm v.opAt(pc);
-                    }
-                } else if (given == 1) {
-                    if (blockAutosplatLen(bar, regs[lir.arg(1)])) |n| {
-                        if (n + 1 <= lir.max_args) {
-                            // The Array itself lives in `arg(1)`, the first slot written, so
-                            // read the elements out before any of them land.
-                            var staged: [lir.max_args]Value = undefined;
-                            for (regs[lir.arg(1)].cast(RArray).slice(), 0..) |elem, i| staged[i] = elem;
-                            for (staged[0..n], 0..) |elem, i| regs[lir.arg(@intCast(i + 1))] = elem;
-                            given = n;
-                        } else if (!bar.has_rest) {
-                            // A rest-less block declares at most `max_args - 1` parameters,
-                            // and CRuby discards the tail, so nothing past the window binds.
-                            const window = lir.max_args - 1;
-                            var staged: [lir.max_args]Value = undefined;
-                            for (regs[lir.arg(1)].cast(RArray).slice()[0..window], 0..) |elem, i| staged[i] = elem;
-                            for (staged[0..window], 0..) |elem, i| regs[lir.arg(@intCast(i + 1))] = elem;
-                            given = window;
-                        } else {
-                            // Too wide to spread, but the tail has a rest to go into: build
-                            // that Array here and let `gather_rest` claim it out of
-                            // `pending_rest`, the hand-off a splat call makes to a variadic
-                            // callee. Nothing spills, so the yield site needs no cleanup.
-                            const lead: usize = bar.required;
-                            if (lead >= lir.max_args or n + 1 > FrameCall.max_argc) {
-                                self.ec.sp = sp;
-                                try self.intoHandler(self.overflow(), cursor, entry_sp);
-                                continue :vm v.opAt(pc);
-                            }
-                            self.ec.sp = sp;
-                            const scope = self.rt.newScope();
-                            defer scope.release();
-                            const held = scope.hold(RArray, regs[lir.arg(1)]);
-                            // Posts ride on the end; the prologue pops them back off.
-                            const rest = scope.hold(RArray, try RArray.init(self.rt, n - lead, self.rt.cArray));
-                            for (lead..n) |i| try rest.ptr().push(self.rt, held.ptr().get(@intCast(i)) catch unreachable);
-                            // After the allocating walk, so a collection cannot catch the
-                            // window half-claiming the Array's elements.
-                            for (0..lead) |i| regs[lir.arg(@intCast(i + 1))] = held.ptr().get(@intCast(i)) catch unreachable;
-
-                            self.ec.pending_rest = rest.get();
-                            rest_prebuilt = true;
-                            given = n;
-                            v.reload();
-                        }
-                    }
-                }
-
-                // Nil fill missing params
-                const fill_to = @min(bar.required, lir.max_args - 1);
-                var missing = given;
-                while (missing < fill_to) : (missing += 1) regs[lir.arg(@intCast(missing + 1))] = .qnil;
+                self.ec.sp = sp;
+                const bound = self.bindBlockArgs(sp, bar, lambda, given) catch |err| {
+                    try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.opAt(pc);
+                };
+                v.reload();
+                given = bound.given;
+                rest_prebuilt = bound.rest_prebuilt;
 
                 // Entered like an iseq call. The frame's method slot carries the
                 // RBlock itself (Views and ldrcref read through `codeIseq`/
@@ -2135,8 +2168,20 @@ pub const VM = struct {
                             // frames this invocation never pushed. The return stops on
                             // that frame — which is the method it returns from, the same
                             // frame CRuby's `TAG_RETURN` throw lands on.
-                            if (self.ec.stack[owner + frame_method].isLayout(.method)) break :t owner;
-                            env = @intCast(method_mod.codeEp(self.ec.stack[owner + frame_method]).toInt());
+                            const running = self.ec.stack[owner + frame_method];
+                            if (running.isLayout(.method)) break :t owner;
+                            // A block run as a lambda keeps its own `return`, whatever the
+                            // compiler counted: CRuby's `VM_FRAME_FLAG_LAMBDA` stop.
+                            if (running.cast(RBlock).isLambda()) break :t owner;
+                            const ep = method_mod.codeEp(running);
+                            // A block turned into a value has its env on the heap; the
+                            // frame still running it points there too.
+                            env = if (ep.isFixnum()) @intCast(ep.toInt()) else self.liveEnvBase(ep, fp) orelse {
+                                // The method that made it has already returned.
+                                self.ec.sp = sp;
+                                try self.intoHandler(self.rt.raiseWith(self.rt.eLocalJumpError, "unexpected return"), cursor, entry_sp);
+                                continue :vm v.opAt(pc);
+                            };
                         }
                         break :t env - frame_header_len;
                     };

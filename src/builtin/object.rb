@@ -24,6 +24,19 @@ class Object
 end
 
 module Kernel
+  #: () { (*untyped) -> untyped } -> untyped
+  def proc(&block)
+    raise ArgumentError, "tried to create Proc object without a block" if block.nil?
+    block
+  end
+
+  # No `&block` parameter: binding one would turn a literal block into a Proc
+  # before the primitive could tell the two apart.
+  #: () { (*untyped) -> untyped } -> untyped
+  def lambda
+    Primitive.rb_block_lambda
+  end
+
   def to_s
     "#<" + self.class.name + ":0x" + sprintf("%016x", Primitive.address_of(self)) + ">"
   end
@@ -49,7 +62,7 @@ module Kernel
     Primitive.rb_set_end_proc(blk)
   end
 
-  private :at_exit
+  private :at_exit, :lambda, :proc
 
   #: (untyped, ?Integer) -> Integer
   def Integer(arg, base = 0)
