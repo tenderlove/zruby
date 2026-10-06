@@ -993,6 +993,10 @@ const RoundTrip = struct {
     }
 };
 
+fn childOrSelf(v: Value, child: ?usize) *RISeq {
+    return if (child) |i| v.cast(RISeq).childSlice()[i].cast(RISeq) else v.cast(RISeq);
+}
+
 fn liftRoundTrip(
     mem: std.mem.Allocator,
     vm: *Process,
@@ -1009,12 +1013,7 @@ fn liftRoundTrip(
     defer scope.release();
 
     const held = scope.holdRef(try interpreter.encodeWithRegs(mem, rt, top, regs));
-    const iseq = if (child) |i|
-        held.get().cast(RISeq).childSlice()[i].cast(RISeq)
-    else
-        held.get().cast(RISeq);
-
-    const back = try lift(mem, rt, iseq);
+    const back = try lift(mem, rt, childOrSelf(held.get(), child));
     defer back.deinit();
 
     // The printed HIR says nothing about the frame, so this is the only thing
@@ -1038,6 +1037,7 @@ fn liftRoundTrip(
     var saw: [@typeInfo(std.meta.Tag(LirInsn)).@"enum".field_names.len]bool = @splat(false);
     var decoded = std.heap.ArenaAllocator.init(mem);
     defer decoded.deinit();
+    const iseq = childOrSelf(held.get(), child);
     for (iseq.insns()) |word| {
         const insn = try interpreter.toLir(decoded.allocator(), rt, iseq, word);
         saw[@backingInt(std.meta.activeTag(insn))] = true;
@@ -1048,12 +1048,14 @@ fn liftRoundTrip(
     // the lifted function produces the same one, byte for byte, over the same path.
     const again = scope.holdRef(try interpreter.encodeWithRegs(mem, rt, back, regs));
     const round = again.get().cast(RISeq);
-    if (!std.mem.eql(u8, iseq.originProgram(), round.originProgram()) or
-        iseq.origin_path != round.origin_path)
+    // Read again: encoding allocates, and a compacting collection moves the original.
+    const orig = childOrSelf(held.get(), child);
+    if (!std.mem.eql(u8, orig.originProgram(), round.originProgram()) or
+        orig.origin_path != round.origin_path)
     {
         std.debug.print(
             "\nline program changed: {d} rows in, {d} out\n",
-            .{ iseq.origin_len, round.origin_len },
+            .{ orig.origin_len, round.origin_len },
         );
         return error.LiftedPositionsDiffer;
     }
