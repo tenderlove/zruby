@@ -46,6 +46,21 @@ class String
     "\"" + self + "\""
   end
 
+  #: (*untyped) -> bool
+  def start_with? *prefixes
+    i = 0
+    while i < prefixes.size
+      prefix = prefixes[i]
+      if prefix.is_a?(Regexp)
+        return true if Primitive.rb_reg_start_with_p(prefix, self)
+      elsif Primitive.rb_str_start_with_p(self, Primitive.coerce_to(prefix, :str))
+        return true
+      end
+      i = i.saturating_succ
+    end
+    false
+  end
+
   #: (?String?) -> String
   def chomp(rs = $/)
     str = dup

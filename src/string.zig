@@ -386,7 +386,7 @@ pub const RString = struct {
 
     /// `str[re]` / `str[re, group]` — the matched text, and `$~` set either way.
     fn strArefRe(rt: *Runtime, recv: Value, re: Value, group: i64) Error!Value {
-        const m = try regexp.RRegexp.matchAgainst(rt, re, recv, 0);
+        const m = try regexp.RRegexp.matchAgainst(rt, re, recv, 0, false);
         if (m.isNil()) return Value.qnil;
         const md = m.cast(regexp.RMatchData);
         const n: i64 = @intCast(md.num_regs);
@@ -458,6 +458,20 @@ pub const RString = struct {
         if (off >= bytes.len) return Value.qnil;
         const w = encoding.chars.Walker.init(recv.encodingIndex(), recv.coderange());
         return substr(rt, recv, off, w.charLen(bytes[off..]));
+    }
+
+    /// `Primitive.rb_str_start_with_p(str, prefix)`, CRuby's `rb_str_start_with` for
+    /// one String prefix: its bytes lead `str`'s and stop on one of `str`'s
+    /// character boundaries, so `"é"` does not start with its first byte.
+    pub fn builtinStrStartWithP(rt: *Runtime, str: Value, prefix: Value) Error!Value {
+        _ = try encoding.check(rt, str, prefix);
+        const s = str.cast(RString).slice();
+        const p = prefix.cast(RString).slice();
+        if (p.len > s.len or !std.mem.eql(u8, s[0..p.len], p)) return Value.qfalse;
+        const w = encoding.chars.Walker.init(str.encodingIndex(), str.coderange());
+        var i: usize = 0;
+        while (i < p.len) i += w.charLen(s[i..]);
+        return Value.fromBool(i == p.len);
     }
 
     /// `Primitive.rb_str_set_len(str, len)` — cut `str` to its first `len` bytes in
@@ -987,4 +1001,35 @@ test "Integer() parses a String strictly and converts everything else" {
     const base = try vm.expectRaises(mem, vm.eArgumentError(), "Integer(42, 16)");
     try testing.expectEqualStrings("base specified for non string value", base.getMessage().?.slice());
     _ = try vm.expectRaises(mem, vm.eArgumentError(), "Integer(\"1\", 37)");
+}
+
+test "start_with? takes Strings and Regexps, at a character boundary and anchored at the front" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // A broken first byte is not a prefix of "é", and a Regexp that only matches
+    // later leaves `$~` nil.
+    const v = try vm.evalString(mem,
+        \\def t
+        \\  yield
+        \\rescue => e
+        \\  [e.class, e.message]
+        \\end
+        \\o = Object.new
+        \\def o.to_str = "he"
+        \\r = ["hello".start_with?("he"), "hello".start_with?("x", "hel"), "hello".start_with?, "hello".start_with?(""), "".start_with?(""),
+        \\ "hi".start_with?("hii"), "é".start_with?("\xC3"), "éa".start_with?("é"), "hello".start_with?(o),
+        \\ t { "a".start_with?(1) }, t { "a".start_with?(nil) }]
+        \\m1 = "hello".start_with?(/l+/)
+        \\d1 = $~
+        \\m2 = "hello".start_with?(/h(e)/)
+        \\d2 = $~ && $~[1]
+        \\m3 = "xab".start_with?(/ab/)
+        \\d3 = $~
+        \\[r, m1, d1, m2, d2, m3, d3, "hello".start_with?(/z/, "he")].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[[true, true, false, true, true, false, false, true, true, [TypeError, "no implicit conversion of Integer into String"], [TypeError, "no implicit conversion of nil into String"]], false, nil, true, "e", false, nil, true]
+    , v.cast(RString).slice());
 }

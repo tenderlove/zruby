@@ -216,7 +216,8 @@ pub const RRegexp = struct {
 
     /// Search `subject` and build the `MatchData`, or nil. Also what sets `$~`,
     /// so every entry point that Ruby says updates the backref goes through here.
-    pub fn matchAgainst(rt: *Runtime, re_val: Value, subject: Value, from: usize) Error!Value {
+    /// `anchored` matches only at `from` (`onig_match`), where a search scans on.
+    pub fn matchAgainst(rt: *Runtime, re_val: Value, subject: Value, from: usize, anchored: bool) Error!Value {
         const re = try castRegexp(rt, re_val);
         try re.prepare(rt, subject);
 
@@ -227,17 +228,20 @@ pub const RRegexp = struct {
         // Derived last: `prepare` can raise, but nothing it does moves a cell.
         const bytes = subject.cast(RString).slice();
         if (from > bytes.len) return try rt.setBackref(Value.qnil);
-        const pos = c.onig_search(
-            re.ptr,
-            bytes.ptr,
-            bytes.ptr + bytes.len,
-            bytes.ptr + from,
-            bytes.ptr + bytes.len,
-            &region,
-            c.ONIG_OPTION_NONE,
-        );
+        const at = bytes.ptr + from;
+        const end = bytes.ptr + bytes.len;
+        const pos = if (anchored)
+            c.onig_match(re.ptr, bytes.ptr, end, at, &region, c.ONIG_OPTION_NONE)
+        else
+            c.onig_search(re.ptr, bytes.ptr, end, at, end, &region, c.ONIG_OPTION_NONE);
         if (pos < 0) return try rt.setBackref(Value.qnil);
         return try rt.setBackref(try RMatchData.init(rt, re_val, subject, &region));
+    }
+
+    /// `Primitive.rb_reg_start_with_p(re, str)`: whether `re` matches at the very
+    /// front of `str`, setting `$~` either way. CRuby's `rb_reg_start_with_p`.
+    pub fn builtinRegStartWithP(rt: *Runtime, re: Value, str: Value) Error!Value {
+        return Value.fromBool(!(try matchAgainst(rt, re, str, 0, true)).isNil());
     }
 
     pub fn initialize(rt: *Runtime) !void {
@@ -380,7 +384,7 @@ pub fn reverseMatch(rt: *Runtime, pattern: Value, subject: Value, want: MatchWan
         return if (r.search(subject.cast(RString).slice(), null) != null) Value.qtrue else Value.qfalse;
     }
 
-    const m = try RRegexp.matchAgainst(rt, re, subject, 0);
+    const m = try RRegexp.matchAgainst(rt, re, subject, 0, false);
     if (want == .match_data or m.isNil()) return m;
     const beg, _ = m.cast(RMatchData).range(0).?;
     return Value.fromInt(@intCast(beg));
@@ -540,7 +544,7 @@ pub fn subst(rt: *Runtime, recv: Value, pattern: Value, repl: Value, global: boo
     // `$~` is the last match, which needs a search of its own: the region above
     // is reused and gone by now.
     if (last) |at| {
-        if (isRegexp(pattern)) _ = try RRegexp.matchAgainst(rt, pattern, recv, at);
+        if (isRegexp(pattern)) _ = try RRegexp.matchAgainst(rt, pattern, recv, at, false);
     } else {
         _ = try rt.setBackref(Value.qnil);
     }
@@ -836,7 +840,7 @@ fn matchSubject(rt: *Runtime, arg: Value) Error!?Value {
 
 fn reMatch(rt: *Runtime, recv: Value, arg: Value) Error!Value {
     const subject = try matchSubject(rt, arg) orelse return rt.setBackref(Value.qnil);
-    return RRegexp.matchAgainst(rt, recv, subject, 0);
+    return RRegexp.matchAgainst(rt, recv, subject, 0, false);
 }
 
 /// `=~` answers the byte offset rather than the `MatchData`, but sets `$~` the
@@ -955,7 +959,7 @@ fn mdRegexp(rt: *Runtime, recv: Value) Error!Value {
 /// and a non-String argument is false rather than a TypeError.
 fn reCaseEq(rt: *Runtime, recv: Value, arg: Value) Error!Value {
     if (!arg.isString()) return Value.qfalse;
-    const m = try RRegexp.matchAgainst(rt, recv, arg, 0);
+    const m = try RRegexp.matchAgainst(rt, recv, arg, 0, false);
     return if (m.isNil()) Value.qfalse else Value.qtrue;
 }
 
