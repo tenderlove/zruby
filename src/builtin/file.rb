@@ -67,12 +67,7 @@ class File < IO
     # `to_path`, then `to_str`, like CRuby's `rb_get_path`.
     def path_of(obj)
       obj = obj.to_path if Primitive.rb_respond_to(obj, :to_path)
-      return obj if Primitive.rb_builtin_is_string(obj)
-      unless Primitive.rb_respond_to(obj, :to_str)
-        desc = obj.nil? || obj == true || obj == false ? obj.inspect : obj.class
-        raise TypeError, "no implicit conversion of #{desc} into String"
-      end
-      obj.to_str
+      Primitive.coerce_to(obj, :str)
     end
   end
 

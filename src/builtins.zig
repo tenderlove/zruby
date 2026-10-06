@@ -3166,3 +3166,30 @@ test "Hash: an eql? that stores into the same hash restarts the probe" {
     try testing.expectEqual(Value.fromInt(41), try vm.evalString(mem, "H.size"));
     try testing.expectEqual(Value.fromInt(39), try vm.evalString(mem, "H[39]"));
 }
+
+test "coerce_to :str converts implicitly, the way CRuby's String arguments do" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\def t
+        \\  yield
+        \\rescue => e
+        \\  [e.class, e.message]
+        \\end
+        \\s = Object.new
+        \\def s.to_str = "-"
+        \\bad = Object.new
+        \\def bad.to_str = 5
+        \\path = Object.new
+        \\def path.to_path = "pp"
+        \\[[1, 2].join(s), [1, 2].join(nil), [1, 2].join(","), t { [1, 2].join(1) }, t { [1, 2].join(bad) }, t { [1].join(:x) },
+        \\ "abc-".chomp(s), "abc".chomp(nil), t { "abc".chomp(1) }, t { "abc".chomp(bad) }, t { "abc".chomp(true) },
+        \\ File.join("a", path), File.join("a", s), t { File.join("a", nil) }, t { File.join("a", 1) }, t { File.join("a", bad) },
+        \\ t { Array.new(nil) }, t { Array.new("x") }].inspect
+    );
+    try testing.expectEqualStrings(
+        \\["1-2", "12", "1,2", [TypeError, "no implicit conversion of Integer into String"], [TypeError, "can't convert Object into String (Object#to_str gives Integer)"], [TypeError, "no implicit conversion of Symbol into String"], "abc", "abc", [TypeError, "no implicit conversion of Integer into String"], [TypeError, "can't convert Object into String (Object#to_str gives Integer)"], [TypeError, "no implicit conversion of true into String"], "a/pp", "a/-", [TypeError, "no implicit conversion of nil into String"], [TypeError, "no implicit conversion of Integer into String"], [TypeError, "can't convert Object into String (Object#to_str gives Integer)"], [TypeError, "no implicit conversion of nil into Integer"], [TypeError, "no implicit conversion of String into Integer"]]
+    , v.cast(RString).slice());
+}

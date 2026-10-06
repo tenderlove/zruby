@@ -2888,6 +2888,25 @@ test "coerce_to narrows its result so the comparison folds" {
     try std.testing.expectEqual(0, calls);
 }
 
+test "coerce_to :str converts a miss and narrows either way" {
+    const allocator = std.testing.allocator;
+
+    // `bytesize` answers a `fix` only on a proven String, and only a `fix`
+    // folds `succ` to an add, so the add is the narrowing showing through.
+    const cfg = try compileBuiltinScope(allocator, "<rbs:test>",
+        \\ def size_after s
+        \\   s = Primitive.coerce_to(s, :str)
+        \\   s.bytesize.succ
+        \\ end
+    );
+    defer cfg.deinit();
+
+    const body = cfg.children[0];
+    try std.testing.expectEqual(1, countInsnsOf(body, .istype));
+    try std.testing.expectEqual(0, countInsnsOf(body, .checktype));
+    try std.testing.expectEqual(1, countInsnsOf(body, .fixnum_add_imm));
+}
+
 // The shape `Integer#<=` uses: `is_a?(Integer)` folds to an `istype` guard, and
 // coercing in the taken branch narrows the argument so the fast comparison folds,
 // while the other branch keeps a real dispatch for the Float/non-numeric path.

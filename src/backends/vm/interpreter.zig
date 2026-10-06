@@ -931,7 +931,7 @@ pub const VM = struct {
                             self.rt.raiseWith(self.rt.eRangeError, "bignum too big to convert into 'long'")
                         else
                             self.rt.raisef(self.rt.eTypeError, "no implicit conversion of {s} into {s}", .{
-                                self.rt.nameOfClassOf(src),
+                                conversionName(self.rt, src),
                                 coerceTargetName(x.types),
                             }),
                         .cmp_failed => compar.cmperr(self.rt, regs[x.lhs], regs[x.rhs]),
@@ -2718,6 +2718,13 @@ noinline fn guardTypeHolds(v: Value, bits: object.TypeSet.Bits) bool {
     // guarded set, so `null` fails either way.
     const atom = v.atomOf() orelse return false;
     return object.TypeSet.fromBits(bits).contains(atom);
+}
+
+fn conversionName(rt: *Runtime, v: Value) []const u8 {
+    if (v.isNil()) return "nil";
+    if (v == Value.qtrue) return "true";
+    if (v == Value.qfalse) return "false";
+    return rt.nameOfClassOf(v);
 }
 
 /// A human name for a `coerce_to` target set, for its `TypeError` message. Only

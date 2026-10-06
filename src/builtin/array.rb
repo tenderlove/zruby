@@ -128,11 +128,7 @@ class Array
 
   #: (?untyped) -> String
   def join sep = nil
-    if sep.nil?
-      sep = ""
-    elsif !sep.is_a?(String)
-      raise TypeError, "no implicit conversion of #{sep.class} into String"
-    end
+    sep = sep.nil? ? "" : Primitive.coerce_to(sep, :str)
 
     # The same walk as `inspect`: explicit stacks, so a nested array joins in
     # place, and a `seen` set each frame leaves on its way out — the same array

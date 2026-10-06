@@ -30,6 +30,18 @@ class RubyVM::FrozenCore
     end
   end
 
+  def coerce_to_str obj
+    unless Primitive.rb_respond_to(obj, :to_str)
+      desc = obj.nil? || obj == true || obj == false ? obj.inspect : obj.class
+      raise TypeError, "no implicit conversion of #{desc} into String"
+    end
+    res = obj.to_str
+    unless Primitive.rb_builtin_is_string(res)
+      raise TypeError, "can't convert #{obj.class} into String (#{obj.class}#to_str gives #{res.class})"
+    end
+    res
+  end
+
   def coerce_to_block obj
     unless Primitive.rb_respond_to(obj, :to_proc)
       raise TypeError, "no implicit conversion of #{obj.class} into Proc"

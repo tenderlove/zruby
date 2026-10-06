@@ -13,6 +13,7 @@ const Runtime = @import("../runtime.zig").Runtime;
 const Function = function.Function;
 const Layout = @import("../object.zig").Layout;
 const TypeSet = @import("../object.zig").TypeSet;
+const Atom = @import("../object.zig").Atom;
 const type_lattice = @import("type_lattice.zig");
 
 const c = @import("prism_c");
@@ -1091,30 +1092,35 @@ pub const Compiler = struct {
     }
 
     fn coerceToArray(cc: *Compiler, scope: *Scope, value: *Insn) !*Insn {
+        return cc.coerceVia(scope, value, .array, "coerce_to_a");
+    }
+
+    /// `value` if it is already an `atom`, otherwise what the FrozenCore method
+    /// `helper` converts it to, which has to be one.
+    fn coerceVia(cc: *Compiler, scope: *Scope, value: *Insn, atom: Atom, helper: []const u8) !*Insn {
         const already = try scope.newBlock();
         const coerce = try scope.newBlock();
         const merge = try scope.newBlock();
-        try scope.pushCond(try scope.pushIsType(value, .array), already, coerce);
+        try scope.pushCond(try scope.pushIsType(value, atom), already, coerce);
         try scope.sealBlock(already);
         try scope.sealBlock(coerce);
 
-        // Already an Array: `value` flows straight through.
         scope.setCurrentBlock(already);
         try scope.pushJump(merge);
 
         scope.setCurrentBlock(coerce);
         const fcore = try scope.pushLoadFrozenCore();
-        const coerced = try scope.pushCall(fcore, "coerce_to_a", &.{value});
+        const coerced = try scope.pushCall(fcore, helper, &.{value});
         try scope.pushJump(merge);
 
         try scope.sealBlock(merge);
         scope.setCurrentBlock(merge);
         // Phi operands follow predecessor order: `already` (value), then `coerce`.
-        var arr_params: std.ArrayList(*Insn) = .empty;
-        try arr_params.appendSlice(cc.allocator, &.{ value, coerced });
-        // Both arms yield an Array, but the lattice only sees the phi as `top`
-        // (the coerce arm is an opaque call). Assert the result back to Array.
-        return try scope.pushGuardType(try scope.pushPhi(arr_params), .initOne(.array));
+        var params: std.ArrayList(*Insn) = .empty;
+        try params.appendSlice(cc.allocator, &.{ value, coerced });
+        // Both arms yield an `atom`, but the lattice only sees the phi as `top`
+        // (the coerce arm is an opaque call). Assert the result back to it.
+        return try scope.pushGuardType(try scope.pushPhi(params), .initOne(atom));
     }
 
     /// Coerce a splat source to a *fresh, mutable* Array — CRuby's `splatarray true`,
@@ -2269,15 +2275,22 @@ pub const Compiler = struct {
     /// The type tags `Primitive.coerce_to(x, :tag)` accepts, and the `TypeSet` each
     /// names. Kept small and explicit rather than routed through the RBS class-name
     /// map: a coercion target is a deliberate choice at a call site, not every class.
-    fn coerceTagTypes(tag: []const u8) ?TypeSet {
-        const tags = std.StaticStringMap(TypeSet).initComptime(.{
-            .{ "int", TypeSet.initOne(.fixnum) },
+    /// What a `coerce_to` tag requires, and the FrozenCore method that converts
+    /// anything else into it. A tag without one only checks.
+    const CoerceTag = struct { atom: Atom, helper: ?[]const u8 = null };
+
+    fn coerceTag(tag: []const u8) ?CoerceTag {
+        const tags = std.StaticStringMap(CoerceTag).initComptime(.{
+            .{ "int", CoerceTag{ .atom = .fixnum } },
+            .{ "str", CoerceTag{ .atom = .string, .helper = "coerce_to_str" } },
         });
         return tags.get(tag);
     }
 
     /// `Primitive.coerce_to(x, :int)` — check `x` against the tag's type at run time,
-    /// raising `TypeError` on a miss, and narrow the lattice to it on success.
+    /// raising `TypeError` on a miss, and narrow the lattice to it on success. A tag
+    /// with a helper (`:str`) converts a miss implicitly instead, CRuby's
+    /// `rb_convert_type`, and narrows just the same.
     fn compilePrimitiveCoerceTo(cc: *Compiler, scope: *Scope, node: *const c.pm_call_node_t) !*Insn {
         const argnode = node.*.arguments orelse return error.NotImplementedError;
         const args = argnode.*.arguments.nodes[0..argnode.*.arguments.size];
@@ -2285,13 +2298,14 @@ pub const Compiler = struct {
 
         if (c.PM_NODE_TYPE(args[1]) != c.PM_SYMBOL_NODE) return error.NotImplementedError;
         const tag = prism.Prism.unwrapSymbol(@ptrCast(args[1]));
-        const types = coerceTagTypes(tag) orelse {
+        const t = coerceTag(tag) orelse {
             std.debug.print("unknown Primitive.coerce_to tag :{s}\n", .{tag});
             return error.NotImplementedError;
         };
 
         const in = try cc.compileNode(scope, args[0]);
-        return try scope.pushCheckType(in, types, false, .implicit_conversion, null, null);
+        if (t.helper) |helper| return cc.coerceVia(scope, in, t.atom, helper);
+        return try scope.pushCheckType(in, .initOne(t.atom), false, .implicit_conversion, null, null);
     }
 
     fn checkPrimitiveArity(_: *Compiler, name: []const u8, given: usize, want: u8) !void {

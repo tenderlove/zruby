@@ -61,12 +61,7 @@ class String
     raise FrozenError, "can't modify frozen String: #{inspect}" if frozen?
     len = bytesize
     return nil if len == 0 || rs.nil?
-    unless Primitive.rb_builtin_is_string(rs)
-      unless Primitive.rb_respond_to(rs, :to_str)
-        raise TypeError, "no implicit conversion of #{rs.class} into String"
-      end
-      rs = rs.to_str
-    end
+    rs = Primitive.coerce_to(rs, :str)
 
     cut = len
     if rs == "\n"
