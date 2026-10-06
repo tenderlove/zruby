@@ -5,25 +5,20 @@ const build_options = @import("build_options");
 /// The implementation name
 pub const engine = "zruby";
 
-/// ZRuby's own version, from build.zig.zon.
+/// ZRuby's own version, from build.zig.zon: `RUBY_ENGINE_VERSION`.
 pub const version = build_options.zruby_version;
+
+/// The Ruby release ZRuby implements: `RUBY_VERSION`.
+pub const ruby_version = build_options.ruby_version;
+
+/// `RUBY_PATCHLEVEL`. -1 marks a development build, as on CRuby's master.
+pub const ruby_patchlevel = -1;
 
 /// The short commit the build was cut from, or "unknown" outside a git checkout.
 pub const revision = build_options.git_rev;
 
-pub const platform = arch_name ++ "-" ++ os_name;
-
-const arch_name = switch (builtin.cpu.arch) {
-    .aarch64 => "arm64",
-    .x86_64 => "x86_64",
-    else => @tagName(builtin.cpu.arch),
-};
-
-const os_name = switch (builtin.os.tag) {
-    .macos => "darwin",
-    .linux => "linux",
-    else => @tagName(builtin.os.tag),
-};
+/// `RUBY_PLATFORM`, spelled as CRuby's configure would. See `rubyPlatform` in build.zig.
+pub const platform = build_options.ruby_platform;
 
 /// The Zig toolchain this binary was built with.
 pub const zig_version = builtin.zig_version_string;

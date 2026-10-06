@@ -22,6 +22,60 @@ class File < IO
     Primitive.rb_file_dirname(path)
   end
 
+  #: (*untyped) -> String
+  def self.join(*names)
+    join_list(names, [])
+  end
+
+  class << self
+    private
+
+    def join_list(names, seen)
+      raise ArgumentError, "recursive array" if seen.any? { |a| a.equal?(names) }
+      seen << names
+
+      result = +""
+      i = 0
+      while i < names.size
+        name = names[i]
+        name = if Primitive.rb_builtin_is_string(name)
+          name
+        elsif Primitive.rb_builtin_is_array(name)
+          join_list(name, seen)
+        else
+          path_of(name)
+        end
+
+        if i > 0
+          if name.byteslice(0, 1) == "/"
+            # The name brings its own separators, so the result's trailing ones go.
+            cut = result.bytesize
+            cut -= 1 while cut > 0 && result.byteslice(cut - 1, 1) == "/"
+            result = result.byteslice(0, cut)
+          elsif result.bytesize == 0 || result.byteslice(result.bytesize - 1, 1) != "/"
+            result << "/"
+          end
+        end
+        result << name
+        i += 1
+      end
+
+      seen.pop
+      result
+    end
+
+    # `to_path`, then `to_str`, like CRuby's `rb_get_path`.
+    def path_of(obj)
+      obj = obj.to_path if Primitive.rb_respond_to(obj, :to_path)
+      return obj if Primitive.rb_builtin_is_string(obj)
+      unless Primitive.rb_respond_to(obj, :to_str)
+        desc = obj.nil? || obj == true || obj == false ? obj.inspect : obj.class
+        raise TypeError, "no implicit conversion of #{desc} into String"
+      end
+      obj.to_str
+    end
+  end
+
   def self.expand_path(path, *rest)
     Primitive.rb_file_expand_path(path, rest[0])
   end

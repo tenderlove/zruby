@@ -1,3 +1,10 @@
+class BasicObject
+  #: (untyped) -> bool
+  def != other
+    !(self == other)
+  end
+end
+
 class Object
   def !
     if self

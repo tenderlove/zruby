@@ -392,7 +392,9 @@ pub const Runtime = struct {
         _ = try self.defineConst("ARGV", try RArray.init(self, 0, self.cArray));
 
         try self.defineStringConst("RUBY_ENGINE", version.engine);
-        try self.defineStringConst("RUBY_VERSION", version.version);
+        try self.defineStringConst("RUBY_ENGINE_VERSION", version.version);
+        try self.defineStringConst("RUBY_VERSION", version.ruby_version);
+        _ = try self.defineConst("RUBY_PATCHLEVEL", Value.fromInt(version.ruby_patchlevel));
         try self.defineStringConst("RUBY_PLATFORM", version.platform);
         try self.defineStringConst("RUBY_DESCRIPTION", version.description);
 
@@ -726,16 +728,33 @@ pub const Runtime = struct {
             // the entry before it collapses the result.
             var buf: [std.fs.max_path_bytes * 2]u8 = undefined;
             const dir = expandIncludePath(&buf, entry) orelse continue;
-
-            const scope = self.newScope();
-            defer scope.release();
-            const load_path = scope.holdRef(self.globalGet(try self.intern("$LOAD_PATH")));
-            if (!load_path.get().isArray()) return;
-            // newString allocates and can move $LOAD_PATH, so materialize the string
-            // (rooted via the scope) before taking the array pointer for push.
-            const str = scope.holdRef(try self.newString(dir));
-            try load_path.get().cast(RArray).push(self, str.get());
+            try self.pushLoadPath(dir);
         }
+    }
+
+    /// The installed library directory, `<prefix>/lib/zruby/<RUBY_VERSION>`, found
+    /// from the running binary at `<prefix>/bin`. It goes after any `-I`, where
+    /// CRuby puts its own `rubylibdir`.
+    pub fn pushLibraryPath(self: *Runtime, io: std.Io) !void {
+        var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const n = std.process.executablePath(io, &exe_buf) catch return;
+        const bin = std.fs.path.dirname(exe_buf[0..n]) orelse return;
+        const prefix = std.fs.path.dirname(bin) orelse return;
+
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = std.fmt.bufPrint(&buf, "{s}/lib/zruby/{s}", .{ prefix, version.ruby_version }) catch return;
+        try self.pushLoadPath(dir);
+    }
+
+    fn pushLoadPath(self: *Runtime, dir: []const u8) !void {
+        const scope = self.newScope();
+        defer scope.release();
+        const load_path = scope.holdRef(self.globalGet(try self.intern("$LOAD_PATH")));
+        if (!load_path.get().isArray()) return;
+        // newString allocates and can move $LOAD_PATH, so materialize the string
+        // (rooted via the scope) before taking the array pointer for push.
+        const str = scope.holdRef(try self.newString(dir));
+        try load_path.get().cast(RArray).push(self, str.get());
     }
 
     fn expandIncludePath(out: []u8, entry: []const u8) ?[]const u8 {

@@ -460,6 +460,21 @@ pub const RString = struct {
         return substr(rt, recv, off, w.charLen(bytes[off..]));
     }
 
+    /// `Primitive.rb_str_set_len(str, len)` — cut `str` to its first `len` bytes in
+    /// place, like CRuby's `rb_str_set_len`. `len` must be a character boundary no
+    /// past the end. An embedded string keeps its `capa`, which is what sizes the cell.
+    pub fn builtinStrSetLen(rt: *Runtime, recv: Value, len_arg: Value) Error!Value {
+        if (recv.isFrozen()) return rt.raiseFrozen(recv);
+        const len: usize = @intCast(len_arg.toInt());
+        const str = recv.cast(RString);
+        std.debug.assert(len <= str.byteLen());
+        if (str.isEvacuated()) str.ext().len = len else str.len = len;
+        // Cutting at a boundary keeps 7-bit and valid strings so; a broken one may
+        // have lost the bad bytes.
+        if (recv.cachedCoderange() == .broken) recv.setCoderange(.unknown);
+        return recv;
+    }
+
     /// A new String over `src`'s bytes `[off, off + len)`, which must be
     /// character boundaries.
     pub fn substr(rt: *Runtime, src: Value, off: usize, len: usize) Error!Value {

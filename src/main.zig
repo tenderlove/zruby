@@ -270,6 +270,7 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
 
     // In the order given, before the program can read `$LOAD_PATH` or require anything.
     for (res.args.I) |spec| try vm.pushIncludePath(spec);
+    try vm.pushLibraryPath(io);
 
     // `ARGV` is everything past the program source. Under `-e` the program is the
     // option's own text, so the positional that stopped parsing is an argument too.

@@ -190,7 +190,7 @@ fn transfer(insn: *Insn, types: []const TypeSet, trusted: bool, returns: ReturnT
         .intern => .initOne(.symbol),
         .makeblock => .initOne(.block),
         .escape_env => .top,
-        .escape_block => .initOne(.block),
+        .escape_block => |x| types[x.block.resolve().id],
         .loadcref => .initOne(.cref),
         .loadfrozencore => .initOne(.object),
         .loadrootcbase => .initOne(.class),

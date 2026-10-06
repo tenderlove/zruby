@@ -214,6 +214,10 @@ pub const Process = struct {
         return self.vm.rt.pushIncludePath(spec);
     }
 
+    pub fn pushLibraryPath(self: *Process, io: std.Io) !void {
+        return self.vm.rt.pushLibraryPath(io);
+    }
+
     pub fn pushArgv(self: *Process, arg: []const u8) !void {
         return self.vm.rt.pushArgv(arg);
     }
