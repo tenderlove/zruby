@@ -1,6 +1,7 @@
 const std = @import("std");
 const Value = @import("value.zig").Value;
 const bignum = @import("bignum.zig");
+const RRange = @import("range.zig").RRange;
 const RNumeric = @import("numeric.zig").RNumeric;
 const object = @import("object.zig");
 const RArray = @import("array.zig").RArray;
@@ -249,17 +250,24 @@ pub const RString = struct {
         const bytes = recv.cast(RString).slice();
         const total: i64 = @intCast(w.count(bytes));
 
-        var start = try toIndex(rt, args[0]);
-        if (start < 0) start += total;
-        if (start < 0 or start > total) return Value.qnil;
-
-        // `str[len]` is past the last character, but `str[len, n]` is the empty
-        // string that starts where the string ends.
+        var start: i64 = undefined;
         var want: i64 = 1;
-        if (args.len == 2) {
-            want = try toIndex(rt, args[1]);
-            if (want < 0) return Value.qnil;
-        } else if (start == total) return Value.qnil;
+        if (args.len == 1 and args[0].isLayout(.range)) {
+            const bl = try RRange.begLen(rt, args[0].cast(RRange), total) orelse return Value.qnil;
+            start = bl.beg;
+            want = bl.len;
+        } else {
+            start = try toIndex(rt, args[0]);
+            if (start < 0) start += total;
+            if (start < 0 or start > total) return Value.qnil;
+
+            // `str[len]` is past the last character, but `str[len, n]` is the empty
+            // string that starts where the string ends.
+            if (args.len == 2) {
+                want = try toIndex(rt, args[1]);
+                if (want < 0) return Value.qnil;
+            } else if (start == total) return Value.qnil;
+        }
 
         const off = w.offsetOf(bytes, @intCast(start));
         const take: usize = @intCast(@min(want, total - start));
@@ -1031,5 +1039,28 @@ test "start_with? takes Strings and Regexps, at a character boundary and anchore
     );
     try testing.expectEqualStrings(
         \\[[true, true, false, true, true, false, false, true, true, [TypeError, "no implicit conversion of Integer into String"], [TypeError, "no implicit conversion of nil into String"]], false, nil, true, "e", false, nil, true]
+    , v.cast(RString).slice());
+}
+
+test "String#[] and Array#[] take a Range, counted in characters for a String" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\def t
+        \\  yield
+        \\rescue => e
+        \\  [e.class, e.message]
+        \\end
+        \\s = "hello.config"
+        \\a = [1, 2, 3, 4, 5]
+        \\u = "héllo"
+        \\[s[-6..-1], s[0..4], s[0...4], s[6..], s[..4], s[12..], s[13..], s[-20..2], s[3..1], s[0..-20], s[2..100],
+        \\ u[1..2], u[-3..], u[0...1], a[1..2], a[-2..], a[..1], a[5..], a[6..], a[3..1], a[1...-1], a[-9..1], a[1..2.5],
+        \\ t { s[nil..nil] }, t { s[1..(2**64)] }].inspect
+    );
+    try testing.expectEqualStrings(
+        \\["config", "hello", "hell", "config", "hello", "", nil, nil, "", "", "llo.config", "él", "llo", "h", [2, 3], [4, 5], [1, 2], [], nil, [], [2, 3, 4], nil, [2, 3], "hello.config", [RangeError, "bignum too big to convert into 'long'"]]
     , v.cast(RString).slice());
 }

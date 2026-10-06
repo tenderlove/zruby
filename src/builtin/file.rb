@@ -86,7 +86,29 @@ class File < IO
   end
 
   #: (untyped) -> bool
+  def self.exist?(file)
+    file = path_of(file) unless file.is_a?(IO)
+    !Primitive.rb_file_stat_mode(file).nil?
+  end
+
+  #: (untyped) -> bool
+  def self.file?(file)
+    file = path_of(file) unless file.is_a?(IO)
+    mode = Primitive.rb_file_stat_mode(file)
+    return false if mode.nil?
+    (mode & Stat::S_IFMT) == Stat::S_IFREG
+  end
+
+  #: (untyped) -> bool
+  def self.executable?(file)
+    file = path_of(file)
+    return false if Primitive.rb_file_stat_mode(file).nil?
+    Stat.new(file).executable?
+  end
+
+  #: (untyped) -> bool
   def self.directory?(file)
+    file = path_of(file) unless file.is_a?(IO)
     mode = Primitive.rb_file_stat_mode(file)
     return false if mode.nil?
     (mode & Stat::S_IFMT) == Stat::S_IFDIR

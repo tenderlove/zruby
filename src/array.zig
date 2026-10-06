@@ -47,21 +47,8 @@ pub const RArray = struct {
     /// past the end. A nil bound is open — `a[1..]` runs to the end, `a[..2]` from 0.
     fn sliceRange(rt: *Runtime, recv: Value, range: *RRange) Error!Value {
         const n: i64 = @intCast(recv.cast(Self).len());
-
-        var first: i64 = if (range.begin.isNil()) 0 else try indexArg(rt, range.begin);
-        if (first < 0) first += n;
-        // One past the end is the empty slice; further out is nil, not an error.
-        if (first < 0 or first > n) return Value.qnil;
-
-        var last: i64 = n;
-        if (!range.end.isNil()) {
-            last = try indexArg(rt, range.end);
-            if (last < 0) last += n;
-            if (!range.exclude_end) last += 1;
-            last = @min(last, n);
-        }
-        const count: usize = if (last > first) @intCast(last - first) else 0;
-        return copyRun(rt, recv, @intCast(first), count);
+        const bl = try RRange.begLen(rt, range, n) orelse return Value.qnil;
+        return copyRun(rt, recv, @intCast(bl.beg), @intCast(bl.len));
     }
 
     fn subseq(rt: *Runtime, recv: Value, start: i64, want: i64) Error!Value {

@@ -46,6 +46,11 @@ class String
     "\"" + self + "\""
   end
 
+  #: () -> bool
+  def empty?
+    bytesize == 0
+  end
+
   #: (*untyped) -> bool
   def start_with? *prefixes
     i = 0

@@ -880,3 +880,65 @@ test "other threads keep running while backticks wait on the child" {
     );
     try testing.expect(n.toInt() >= 10);
 }
+
+test "File.file? and File.directory? take a path, anything with to_path, or an open IO" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\def t
+        \\  yield
+        \\rescue => e
+        \\  [e.class, e.message]
+        \\end
+        \\o = Object.new
+        \\def o.to_path = "/etc/hosts"
+        \\[File.file?("/etc/hosts"), File.file?("/etc"), File.file?("/nope"), File.file?(o), File.file?(File.open("/etc/hosts")),
+        \\ t { File.file?(nil) }, t { File.file?(1) }, File.directory?("/etc"), File.directory?(File.open("/etc/hosts"))].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[true, false, false, true, true, [TypeError, "no implicit conversion of nil into String"], [TypeError, "no implicit conversion of Integer into String"], true, false]
+    , v.cast(RString).slice());
+}
+
+test "File.executable? asks the permission bits, and is false for a missing path" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\def t
+        \\  yield
+        \\rescue => e
+        \\  [e.class, e.message]
+        \\end
+        \\o = Object.new
+        \\def o.to_path = "/bin/ls"
+        \\[File.executable?("/bin/ls"), File.executable?("/etc/hosts"), File.executable?("/nope"), File.executable?("/etc"), File.executable?(o),
+        \\ t { File.executable?(nil) }].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[true, false, false, true, true, [TypeError, "no implicit conversion of nil into String"]]
+    , v.cast(RString).slice());
+}
+
+test "File.exist? is true for anything stat can find, file or directory" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\def t
+        \\  yield
+        \\rescue => e
+        \\  [e.class, e.message]
+        \\end
+        \\o = Object.new
+        \\def o.to_path = "/etc"
+        \\[File.exist?("/etc/hosts"), File.exist?("/etc"), File.exist?("/nope"), File.exist?(o), File.exist?(File.open("/etc/hosts")), t { File.exist?(nil) }].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[true, true, false, true, true, [TypeError, "no implicit conversion of nil into String"]]
+    , v.cast(RString).slice());
+}

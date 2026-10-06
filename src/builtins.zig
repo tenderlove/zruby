@@ -40,6 +40,7 @@ const features = [_]Feature{
     .{ .name = "set", .file = "<internal:set>", .source = @embedFile("builtin/set.rb") },
     .{ .name = "enumerable", .file = "<internal:enumerable>", .source = @embedFile("builtin/enumerable.rb") },
     .{ .name = "comparable", .file = "<internal:comparable>", .source = @embedFile("builtin/comparable.rb") },
+    .{ .name = "range", .file = "<internal:range>", .source = @embedFile("builtin/range.rb") },
     .{ .name = "io", .file = "<internal:io>", .source = @embedFile("builtin/io.rb") },
     .{ .name = "file", .file = "<internal:file>", .source = @embedFile("builtin/file.rb") },
     .{ .name = "require", .file = "<internal:require>", .source = @embedFile("builtin/require.rb") },
