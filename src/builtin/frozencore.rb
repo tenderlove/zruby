@@ -42,6 +42,24 @@ class RubyVM::FrozenCore
     res
   end
 
+  def coerce_to_long obj
+    if obj.is_a?(Float)
+      i = obj.to_i
+      raise RangeError, "float #{obj} out of range of integer" unless Primitive.rb_builtin_is_fixnum(i)
+      return i
+    end
+    raise RangeError, "bignum too big to convert into 'long'" if obj.is_a?(Integer)
+    unless Primitive.rb_respond_to(obj, :to_int)
+      desc = obj.nil? || obj == true || obj == false ? obj.inspect : obj.class
+      raise TypeError, "no implicit conversion of #{desc} into Integer"
+    end
+    res = obj.to_int
+    unless Primitive.rb_builtin_is_fixnum(res)
+      raise TypeError, "can't convert #{obj.class} into Integer (#{obj.class}#to_int gives #{res.class})"
+    end
+    res
+  end
+
   def coerce_to_block obj
     unless Primitive.rb_respond_to(obj, :to_proc)
       raise TypeError, "no implicit conversion of #{obj.class} into Proc"

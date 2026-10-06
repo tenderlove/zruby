@@ -56,6 +56,7 @@ pub const table = [_]Builtin{
     Builtin.of("rb_builtin_io_read", io.builtinIoRead, .top),
     Builtin.of("rb_builtin_io_close", io.builtinIoClose, .top),
     Builtin.of("rb_builtin_io_closed", io.builtinIoClosed, .top),
+    Builtin.of("rb_io_isatty", io.builtinIoIsatty, .initMany(&.{ .true_, .false_ })),
     Builtin.of("rb_builtin_file_open", io.builtinFileOpen, .top),
     Builtin.of("rb_builtin_io_pipe", io.builtinIoPipe, .top),
     Builtin.of("rb_file_stat", io.builtinFileStat, .top),

@@ -164,6 +164,12 @@ pub fn builtinIoClose(rt: *Runtime, recv: Value) Error!Value {
     return Value.qnil;
 }
 
+pub fn builtinIoIsatty(rt: *Runtime, recv: Value) Error!Value {
+    const rio = try castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    return Value.fromBool(std.c.isatty(rio.fd) == 1);
+}
+
 pub fn builtinIoClosed(rt: *Runtime, recv: Value) Error!Value {
     return Value.fromBool((try castIO(rt, recv)).fd < 0);
 }
@@ -940,5 +946,24 @@ test "File.exist? is true for anything stat can find, file or directory" {
     );
     try testing.expectEqualStrings(
         \\[true, true, false, true, true, [TypeError, "no implicit conversion of nil into String"]]
+    , v.cast(RString).slice());
+}
+
+test "IO#puts and IO#print write to their receiver, and tty? asks the fd" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\r, w = IO.pipe
+        \\w.puts "a", 1, nil
+        \\w.puts
+        \\w.print "b", 2
+        \\tty = [w.tty?, w.isatty]
+        \\w.close
+        \\[r.read.bytes, tty, (begin; w.tty?; rescue IOError => e; e.message; end)].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[[97, 10, 49, 10, 10, 10, 98, 50], [false, false], "closed stream"]
     , v.cast(RString).slice());
 }

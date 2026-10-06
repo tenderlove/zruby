@@ -1064,3 +1064,26 @@ test "String#[] and Array#[] take a Range, counted in characters for a String" {
         \\["config", "hello", "hell", "config", "hello", "", nil, nil, "", "", "llo.config", "él", "llo", "h", [2, 3], [4, 5], [1, 2], [], nil, [], [2, 3, 4], nil, [2, 3], "hello.config", [RangeError, "bignum too big to convert into 'long'"]]
     , v.cast(RString).slice());
 }
+
+test "String#* converts its count like NUM2LONG, and Float#ceil rounds up" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\def t
+        \\  yield
+        \\rescue => e
+        \\  [e.class, e.message]
+        \\end
+        \\o = Object.new
+        \\def o.to_int = 2
+        \\b = Object.new
+        \\def b.to_int = "x"
+        \\[2.5.ceil, -2.5.ceil, 3.0.ceil, -0.5.ceil, 1e20.ceil, "ab" * 3, "ab" * 0, "é" * 2, "ab" * 2.7, "ab" * o,
+        \\ t { "a" * -1 }, t { "a" * "2" }, t { "a" * nil }, t { "a" * 2**64 }, t { "a" * b }, t { "a" * true }].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[3, -2, 3, 0, 100000000000000000000, "ababab", "", "éé", "abab", "abab", [ArgumentError, "negative argument"], [TypeError, "no implicit conversion of String into Integer"], [TypeError, "no implicit conversion of nil into Integer"], [RangeError, "bignum too big to convert into 'long'"], [TypeError, "can't convert Object into Integer (Object#to_int gives String)"], [TypeError, "no implicit conversion of true into Integer"]]
+    , v.cast(RString).slice());
+}

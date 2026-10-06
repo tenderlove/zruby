@@ -1233,3 +1233,22 @@ test "Array#[] with a start and a length answers a slice" {
     _ = try vm.expectRaises(mem, vm.eArgumentError(), "[1, 2][0, 1, 2]");
     _ = try vm.expectRaises(mem, vm.eTypeError(), "[1, 2][\"x\", 1]");
 }
+
+test "max and min compare by <=> or the block, and refuse what they cannot compare" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\def t
+        \\  yield
+        \\rescue => e
+        \\  [e.class, e.message]
+        \\end
+        \\[[3, 1, 2].max, [3, 1, 2].min, [].max, ["bb", "a", "ccc"].max, [1, 2.5, 2].max, [3, 1, 2].max { |a, b| b <=> a },
+        \\ %w[a bb c].min { |a, b| a.size <=> b.size }, t { [1, "a"].max }, t { [1, 2].max { nil } }, [2**70, 5].max, [5].min].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[3, 1, nil, "ccc", 2.5, 1, "a", [ArgumentError, "comparison of String with 1 failed: comparator returned nil"], [ArgumentError, "comparison of Integer with 1 failed: comparator returned nil"], 1180591620717411303424, 5]
+    , v.cast(RString).slice());
+}

@@ -217,6 +217,64 @@ module Enumerable
     memo
   end
 
+  #: (?untyped) ?{ (untyped, untyped) -> untyped } -> untyped
+  def max n = nil
+    raise NotImplementedError, "Enumerable#max(n)" unless n.nil?
+    best = nil
+    seen = false
+    if block_given?
+      each do |item|
+        if seen
+          c = Primitive.rb_cmpint(Primitive.rb_ensure_cmp(yield(item, best), item, best), item, best)
+          best = item if c > 0
+        else
+          best = item
+          seen = true
+        end
+      end
+    else
+      each do |item|
+        if seen
+          c = Primitive.rb_cmpint(Primitive.rb_ensure_cmp(item <=> best, item, best), item, best)
+          best = item if c > 0
+        else
+          best = item
+          seen = true
+        end
+      end
+    end
+    best
+  end
+
+  #: (?untyped) ?{ (untyped, untyped) -> untyped } -> untyped
+  def min n = nil
+    raise NotImplementedError, "Enumerable#min(n)" unless n.nil?
+    best = nil
+    seen = false
+    if block_given?
+      each do |item|
+        if seen
+          c = Primitive.rb_cmpint(Primitive.rb_ensure_cmp(yield(item, best), item, best), item, best)
+          best = item if c < 0
+        else
+          best = item
+          seen = true
+        end
+      end
+    else
+      each do |item|
+        if seen
+          c = Primitive.rb_cmpint(Primitive.rb_ensure_cmp(item <=> best, item, best), item, best)
+          best = item if c < 0
+        else
+          best = item
+          seen = true
+        end
+      end
+    end
+    best
+  end
+
   #: (*untyped) -> untyped
   def first *args
     if args.length.equal? 0

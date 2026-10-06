@@ -236,6 +236,13 @@ end
 
 class Float
   #: () -> Integer
+  def ceil
+    i = to_i
+    # `to_i` truncates, which is a step too low for a positive non-integer.
+    self > i ? i + 1 : i
+  end
+
+  #: () -> Integer
   def floor
     i = to_i
     # `to_i` truncates, which is a step too high for a negative non-integer.

@@ -28,6 +28,12 @@ class IO
     Primitive.rb_builtin_io_closed(self)
   end
 
+  #: () -> bool
+  def tty?
+    Primitive.rb_io_isatty(self)
+  end
+  alias isatty tty?
+
   #: (String, *untyped) -> nil
   def printf format, *args
     write(sprintf(format, *args))
@@ -41,17 +47,17 @@ class IO
   end
 end
 
-class Object
+class IO
   def puts *args
     if args.length == 0
-      $stdout.write("\n")
+      write("\n")
       return nil
     end
     args.each do |arg|
       s = if Primitive.rb_builtin_is_string(arg) then arg else arg.to_s end
-      $stdout.write(s)
+      write(s)
       unless Primitive.rb_builtin_str_ends_with_nl(s)
-        $stdout.write("\n")
+        write("\n")
       end
     end
     nil
@@ -59,9 +65,19 @@ class Object
 
   def print *args
     args.each do |arg|
-      $stdout.write(if Primitive.rb_builtin_is_string(arg) then arg else arg.to_s end)
+      write(if Primitive.rb_builtin_is_string(arg) then arg else arg.to_s end)
     end
     nil
+  end
+end
+
+class Object
+  def puts(...)
+    $stdout.puts(...)
+  end
+
+  def print(...)
+    $stdout.print(...)
   end
 
   def p *args

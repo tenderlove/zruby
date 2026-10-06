@@ -46,6 +46,20 @@ class String
     "\"" + self + "\""
   end
 
+  #: (Integer) -> String
+  def * times
+    n = Primitive.coerce_to(times, :long)
+    raise ArgumentError, "negative argument" if n < 0
+    # Sliced rather than `+""`, so the copies keep this string's encoding.
+    out = byteslice(0, 0)
+    i = 0
+    while i < n
+      out << self
+      i = i.saturating_succ
+    end
+    out
+  end
+
   #: () -> bool
   def empty?
     bytesize == 0

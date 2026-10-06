@@ -2283,6 +2283,7 @@ pub const Compiler = struct {
         const tags = std.StaticStringMap(CoerceTag).initComptime(.{
             .{ "int", CoerceTag{ .atom = .fixnum } },
             .{ "str", CoerceTag{ .atom = .string, .helper = "coerce_to_str" } },
+            .{ "long", CoerceTag{ .atom = .fixnum, .helper = "coerce_to_long" } },
         });
         return tags.get(tag);
     }
