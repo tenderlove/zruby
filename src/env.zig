@@ -91,8 +91,7 @@ test "ENV#[]= sets, deletes with nil, and rejects names the environment cannot h
         \\ t { ENV[1] = "x" }, t { ENV["a"] = 1 }, t { ENV["a=b"] = "x" }, t { ENV[""] = "x" }, t { ENV["a\0b"] = "x" }, t { ENV["a"] = "x\0y" }].inspect
     );
     try testing.expectEqualStrings(
-        \\["1", "1", "1
-        \\", nil, nil, [TypeError, "no implicit conversion of Integer into String"], [TypeError, "no implicit conversion of Integer into String"], [ArgumentError, "Invalid argument - setenv(a=b)"], [ArgumentError, "Invalid argument - setenv()"], [ArgumentError, "bad environment variable name: contains null byte"], [ArgumentError, "bad environment variable value: contains null byte"]]
+        \\["1", "1", "1\n", nil, nil, [TypeError, "no implicit conversion of Integer into String"], [TypeError, "no implicit conversion of Integer into String"], [ArgumentError, "Invalid argument - setenv(a=b)"], [ArgumentError, "Invalid argument - setenv()"], [ArgumentError, "bad environment variable name: contains null byte"], [ArgumentError, "bad environment variable value: contains null byte"]]
     , v.cast(RString).slice());
 }
 

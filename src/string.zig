@@ -581,6 +581,7 @@ pub const RString = struct {
         try rt.defineMethod(rt.cString, "scan", strScan);
         try rt.defineMethod(rt.cString, "split", strSplit);
         try rt.defineMethod(rt.cString, "dup", strDup);
+        try rt.defineMethod(rt.cString, "inspect", strInspect);
     }
 
     /// `String#sub` and `#gsub`. Only the two-argument form: the block and Hash
@@ -672,6 +673,107 @@ pub const RString = struct {
         };
         if (!changed) return initFrom(rt, recv, rt.cString);
         return rt.newStringIn(out.items, idx);
+    }
+
+    fn strInspect(rt: *Runtime, recv: Value) Error!Value {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(rt.mem);
+        try inspectInto(rt.mem, &out, recv.cast(RString).slice(), recv.encodingIndex());
+        return rt.newStringIn(out.items, .utf_8);
+    }
+
+    pub fn inspectInto(mem: std.mem.Allocator, out: *std.ArrayList(u8), bytes: []const u8, idx: encoding.Index) error{OutOfMemory}!void {
+        const onig = encoding.onig;
+        const enc = onig.encodingFor(idx).?;
+        const same_as_result = idx == .utf_8;
+        const unicode = enc.flags & onig.c.ONIGENC_FLAG_UNICODE != 0;
+        const ascii_compatible = encoding.table.entries[@backingInt(idx)].asciiCompatible();
+
+        try out.append(mem, '"');
+        var p: usize = 0;
+        // Start of the run not yet copied: runs that need no escape go in whole.
+        var prev: usize = 0;
+        // Room for the longest escape, `\\u{10FFFF}`.
+        var buf: [16]u8 = undefined;
+        while (p < bytes.len) {
+            const n = switch (onig.preciseLen(enc, bytes[p..])) {
+                .char => |len| len,
+                .needmore, .invalid => {
+                    try out.appendSlice(mem, bytes[prev..p]);
+                    // A broken character shows as its bytes, a code unit at a time.
+                    var k = @min(enc.min_enc_len, bytes.len - p);
+                    while (k > 0) : (k -= 1) {
+                        try out.appendSlice(mem, (std.fmt.bufPrint(&buf, "\\x{X:0>2}", .{bytes[p]}) catch unreachable));
+                        p += 1;
+                    }
+                    prev = p;
+                    continue;
+                },
+            };
+            const c = enc.mbc_to_code.?(bytes.ptr + p, bytes.ptr + bytes.len, enc);
+            p += n;
+
+            // `"` and `\` always, and `#` where it would start an interpolation.
+            if ((ascii_compatible or unicode) and (c == '"' or c == '\\' or (c == '#' and startsInterpolation(enc, bytes[p..])))) {
+                try out.appendSlice(mem, bytes[prev .. p - n]);
+                try out.append(mem, '\\');
+                if (ascii_compatible or same_as_result) {
+                    prev = p - n;
+                    continue;
+                }
+            }
+
+            const short: u8 = switch (c) {
+                '\n' => 'n',
+                '\r' => 'r',
+                '\t' => 't',
+                0x0c => 'f',
+                0x0b => 'v',
+                0x08 => 'b',
+                0x07 => 'a',
+                0x1b => 'e',
+                else => 0,
+            };
+            if (short != 0) {
+                try out.appendSlice(mem, bytes[prev .. p - n]);
+                try out.appendSlice(mem, &.{ '\\', short });
+                prev = p;
+                continue;
+            }
+
+            // U+0085 (NEXT LINE) is printable to Onigmo but not to `[[:print:]]`,
+            // so CRuby escapes it (Bug #16842).
+            const printable = (same_as_result and c != 0x85 and enc.is_code_ctype.?(c, onig.c.ONIGENC_CTYPE_PRINT, enc) != 0) or
+                (ascii_compatible and c < 0x80 and std.ascii.isPrint(@intCast(c)));
+            if (printable) continue;
+
+            try out.appendSlice(mem, bytes[prev .. p - n]);
+            const esc = if (unicode)
+                (if (c < 0x7f and std.ascii.isPrint(@intCast(c)))
+                    (std.fmt.bufPrint(&buf, "{c}", .{@as(u8, @intCast(c))}) catch unreachable)
+                else if (c < 0x10000)
+                    (std.fmt.bufPrint(&buf, "\\u{X:0>4}", .{c}) catch unreachable)
+                else
+                    (std.fmt.bufPrint(&buf, "\\u{{{X}}}", .{c}) catch unreachable))
+            else if (c < 0x100)
+                (std.fmt.bufPrint(&buf, "\\x{X:0>2}", .{c}) catch unreachable)
+            else
+                (std.fmt.bufPrint(&buf, "\\x{{{X}}}", .{c}) catch unreachable);
+            try out.appendSlice(mem, esc);
+            prev = p;
+        }
+        try out.appendSlice(mem, bytes[prev..]);
+        try out.append(mem, '"');
+    }
+
+    fn startsInterpolation(enc: *const encoding.onig.c.OnigEncodingType, rest: []const u8) bool {
+        if (rest.len == 0) return false;
+        switch (encoding.onig.preciseLen(enc, rest)) {
+            .char => {},
+            else => return false,
+        }
+        const cc = enc.mbc_to_code.?(rest.ptr, rest.ptr + rest.len, enc);
+        return cc == '$' or cc == '@' or cc == '{';
     }
 
     fn strFormat(rt: *Runtime, recv: Value, arg: Value) Error!Value {
@@ -1094,6 +1196,26 @@ test "String#[] and Array#[] take a Range, counted in characters for a String" {
     );
     try testing.expectEqualStrings(
         \\["config", "hello", "hell", "config", "hello", "", nil, nil, "", "", "llo.config", "él", "llo", "h", [2, 3], [4, 5], [1, 2], [], nil, [], [2, 3, 4], nil, [2, 3], "hello.config", [RangeError, "bignum too big to convert into 'long'"]]
+    , v.cast(RString).slice());
+}
+
+test "String#inspect escapes what CRuby's rb_str_inspect does, per encoding" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Quotes, backslashes and the `#` that would start an interpolation; the short
+    // escapes; other controls as \u; printable Unicode as is, U+0085 not; broken
+    // bytes as \x; a binary or US-ASCII high byte as \x; a non-Unicode encoding's
+    // character as \x{...}; UTF-16 read by code point.
+    const v = try vm.evalString(mem,
+        \\["say \"hi\"", "back\\slash", "\#{x}", "\#$x", "\#@x", "#x", "a#", "\n\r\t\f\v\b\a\e", "\0\x01\x7f",
+        \\ "héllo 日本 😀", "\u0085", "\xff", "ab\xe3\x81", "\xff\x00a".dup.force_encoding("ASCII-8BIT"),
+        \\ "a\xffb".dup.force_encoding("US-ASCII"), "a\xa4\xa2".dup.force_encoding("EUC-JP"),
+        \\ "a\x00\"\x00".dup.force_encoding("UTF-16LE")].map { |s| s.inspect }.join(" ")
+    );
+    try testing.expectEqualStrings(
+        \\"say \"hi\"" "back\\slash" "\#{x}" "\#$x" "\#@x" "#x" "a#" "\n\r\t\f\v\b\a\e" "\u0000\u0001\u007F" "héllo 日本 😀" "\u0085" "\xFF" "ab\xE3\x81" "\xFF\x00a" "a\xFFb" "a\x{A4A2}" "a\""
     , v.cast(RString).slice());
 }
 

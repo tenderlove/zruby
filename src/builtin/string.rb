@@ -19,6 +19,7 @@ class String
   #   def capitalize: () -> String
   #   def swapcase: () -> String
   #   def dup: () -> String
+  #   def inspect: () -> String
   #   def +@: () -> String
   #   def chars: () -> Array
   #   def bytes: () -> Array
@@ -39,11 +40,6 @@ class String
       off = off + c.bytesize
     end
     self
-  end
-
-  #: () -> String
-  def inspect
-    "\"" + self + "\""
   end
 
   #: (Integer) -> String
