@@ -733,6 +733,39 @@ test "Array() tries to_ary, then to_a, then wraps the value" {
     , v.cast(RString).slice());
 }
 
+test "Array#== compares element-wise, identity first, and asks a to_ary object back" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\o = Object.new
+        \\def o.to_ary = [1]
+        \\def o.==(x) = :called
+        \\x = Object.new
+        \\def x.==(y) = false
+        \\[[1, 2] == [1, 2], [1, 2] == [1, 3], [1] == [1, 2], [] == [], [1] == 1, [1] == o, [[1, [2]]] == [[1, [2]]],
+        \\ [1.0] == [1], [x] == [x], [1] == nil, [1, 2] != [1, 2], ["a"] == ["a"]].inspect
+    );
+    try testing.expectEqualStrings("[true, false, false, true, false, true, true, true, true, false, false, true]", v.cast(RString).slice());
+}
+
+test "Array#compact drops only nils, into a new plain Array" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\class A < Array; end
+        \\a = A.new
+        \\a << 1
+        \\a << nil
+        \\x = [1]
+        \\[[1, nil, 2, nil].compact, [].compact, [nil].compact, a.compact.class, [false, nil].compact, x.compact.equal?(x)].inspect
+    );
+    try testing.expectEqualStrings("[[1, 2], [], [], Array, [false], false]", v.cast(RString).slice());
+}
+
 test "Array#join concatenates with the separator, flattening nested arrays" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);

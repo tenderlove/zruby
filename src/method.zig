@@ -6,6 +6,7 @@ const Heap = @import("heap.zig").Heap;
 const SymbolId = @import("symbol.zig").SymbolId;
 const RISeq = @import("iseq.zig").RISeq;
 const RClass = @import("class.zig").RClass;
+const RArray = @import("array.zig").RArray;
 const Arity = @import("frontend/function.zig").Arity;
 
 const runtime = @import("runtime.zig");
@@ -386,6 +387,27 @@ pub fn primitiveBlockLambda(rt: *Runtime) Error!Value {
     return reified;
 }
 
+pub fn primitiveInstanceExec(rt: *Runtime, obj: Value, blk: Value, args: Value) Error!Value {
+    if (!blk.isLayout(.block)) return rt.raiseWith(rt.eLocalJumpError, "no block given");
+    const scope = rt.newScope();
+    defer scope.release();
+    const o = scope.holdRef(obj);
+    const b = scope.holdRef(blk);
+    const a = scope.holdRef(args);
+
+    const run = scope.holdRef(b.get());
+    if (o.get().isHeapObject()) {
+        const singleton = try rt.singletonClassOf(o.get());
+        const cref = try RCRef.init(rt, singleton, b.get().cast(RBlock).cref, .public);
+        const src = b.get().cast(RBlock);
+        const copy = try RBlock.init(rt, src.header.class, src.iseq, cref, o.get(), src.block, src.ep);
+        copy.cast(RBlock).header.bits.payload = b.get().cast(RBlock).header.bits.payload;
+        run.set(copy);
+    }
+    // `callISeqMethodWithBlock` copies the arguments out before it allocates.
+    return rt.vm.callISeqMethodWithBlock(run.get(), o.get(), a.get().cast(RArray).slice(), run.get().cast(RBlock).block);
+}
+
 pub fn primitiveCallerCref(rt: *Runtime) Error!Value {
     return rt.vm.callerScopeCref() orelse rt.top_cref;
 }
@@ -617,5 +639,41 @@ test "lambda-ness belongs to the block at run time, as CRuby's is_lambda does" {
     );
     try testing.expectEqualStrings(
         \\[[1, nil], [1, 2], [4, 5], [9, nil], [1, []], [1, [2, 3]], [1, [2, 3]], [1, 2], [ArgumentError, "wrong number of arguments (given 1, expected 2)"], [ArgumentError, "wrong number of arguments (given 1, expected 2)"], [1, 2], [ArgumentError, "wrong number of arguments (given 1, expected 2)"], 40, [2, 3], [5, :after], 1, [LocalJumpError, "unexpected return"], false, true, true, [ArgumentError, "the lambda method requires a literal block"], true]
+    , v.cast(RString).slice());
+}
+
+test "instance_exec runs a block with another self, keeping its locals; def lands on that object" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\def t
+        \\  yield
+        \\rescue Exception => e
+        \\  [e.class, e.message]
+        \\end
+        \\class Foo
+        \\  def initialize
+        \\    @v = 42
+        \\  end
+        \\  def helper = :helper
+        \\  private def secret = :secret
+        \\end
+        \\class Bar; end
+        \\f = Foo.new
+        \\g = Foo.new
+        \\outer = 10
+        \\a = f.instance_exec(1, 2) { |x, y| [self.class, @v, helper, secret, x, y, outer] }
+        \\b = f.instance_eval { |o| [o.equal?(self), @v] }
+        \\c = f.instance_exec { outer += 1; @w = 5 }
+        \\f.instance_exec { def added = :added }
+        \\Bar.instance_exec { def cm = :cm }
+        \\l = ->(x) { [self.class, x] }
+        \\[a, b, c, outer, f.respond_to?(:added), g.respond_to?(:added), Bar.respond_to?(:cm), Bar.new.respond_to?(:cm),
+        \\ 5.instance_exec(3) { |x| self + x }, f.instance_exec(7, &l), t { f.instance_exec }, t { f.instance_exec { raise "boom" } }].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[[Foo, 42, :helper, :secret, 1, 2, 10], [true, 42], 5, 11, true, false, true, false, 8, [Foo, 7], [LocalJumpError, "no block given"], [RuntimeError, "boom"]]
     , v.cast(RString).slice());
 }

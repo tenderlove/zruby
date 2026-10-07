@@ -133,6 +133,36 @@ class Array
     out
   end
 
+  #: (untyped) -> bool
+  def == other
+    return true if equal?(other)
+    unless Primitive.rb_builtin_is_array(other)
+      return false unless Primitive.rb_respond_to(other, :to_ary)
+      return other == self ? true : false
+    end
+    return false unless length == other.length
+    i = 0
+    until i >= length
+      a = self[i]
+      b = other[i]
+      return false unless a.equal?(b) || a == b
+      i = i.saturating_succ
+    end
+    true
+  end
+
+  #: () -> Array
+  def compact
+    out = []
+    i = 0
+    until i >= length
+      item = self[i]
+      out << item unless item.nil?
+      i = i.saturating_succ
+    end
+    out
+  end
+
   #: (*untyped) -> Array
   def push *items
     i = 0
