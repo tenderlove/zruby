@@ -4,6 +4,7 @@ const interp = @import("backends/vm/interpreter.zig");
 const VM = interp.VM;
 const ExecutionContext = interp.ExecutionContext;
 const ThreadState = @import("thread.zig").ThreadState;
+const RThread = @import("thread.zig").RThread;
 const reactor_mod = @import("reactor.zig");
 const Reactor = reactor_mod.Reactor;
 pub const Wants = reactor_mod.Wants;
@@ -15,10 +16,12 @@ const Runtime = runtime.Runtime;
 /// Cooperative on a single OS thread: threads run until they finish or yield
 pub const Scheduler = struct {
     initialized: bool = false,
-    threads: std.ArrayList(*ThreadState) = .empty,
+    head: ?*ThreadState = null,
+    tail: ?*ThreadState = null,
+    len: usize = 0,
     main: *ThreadState = undefined,
     current: *ThreadState = undefined,
-    cursor: usize = 0,
+    cursor: ?*ThreadState = null,
 
     /// The scheduler coroutine: a Zig-only loop on its own stack that every thread yields
     /// to. Created lazily on the first yield (many programs never spawn a thread).
@@ -32,6 +35,7 @@ pub const Scheduler = struct {
     pub fn setMain(self: *Scheduler, main: *ThreadState) void {
         self.main = main;
         self.current = main;
+        self.cursor = main;
         self.initialized = true;
     }
 
@@ -60,9 +64,31 @@ pub const Scheduler = struct {
             .body = Value.absent,
         };
         coroutine.initialize(&ts.context, threadEntry, cstack.usable);
-        try self.threads.append(mem, ts);
+        self.link(ts);
         return ts;
     }
+
+    fn link(self: *Scheduler, ts: *ThreadState) void {
+        ts.next = null;
+        const at = if (self.tail) |t| &t.next else &self.head;
+        @atomicStore(?*ThreadState, at, ts, .release);
+        self.tail = ts;
+        self.len += 1;
+    }
+
+    pub fn iterator(self: *const Scheduler) Iterator {
+        return .{ .at = self.head };
+    }
+
+    pub const Iterator = struct {
+        at: ?*ThreadState,
+
+        pub fn next(it: *Iterator) ?*ThreadState {
+            const t = it.at orelse return null;
+            it.at = t.next;
+            return t;
+        }
+    };
 
     /// Create a runnable thread that will run `body` (a `Proc`) when first scheduled.
     /// `rthread` is the Ruby `Thread` object it belongs to. Does not switch to it.
@@ -74,21 +100,13 @@ pub const Scheduler = struct {
 
     /// Block the current thread until `target` finishes, running other threads meanwhile,
     /// then return `target`'s result (re-raising if it died of an exception).
-    pub fn join(self: *Scheduler, target: *ThreadState) Error!Value {
-        while (target.status != .finished) {
-            const me = self.current;
-            me.status = .blocked;
-            me.waiting_on = target;
-            self.yieldToSched();
-        }
-        if (target.escaped) |e| {
-            if (e == error.RubyException) {
-                target.rt.errinfo = target.exception;
-                return error.RubyException;
-            }
-            return e;
-        }
-        return target.result;
+    /// Block the current thread until `target` finishes, running other threads meanwhile.
+    /// `target` is freed by the time this returns; its outcome is on its `Thread`.
+    pub fn waitFor(self: *Scheduler, target: *ThreadState) void {
+        const me = self.current;
+        me.status = .blocked;
+        me.waiting_on = target;
+        self.yieldToSched();
     }
 
     /// Yield the current thread, letting another runnable thread run before we resume.
@@ -123,27 +141,49 @@ pub const Scheduler = struct {
     /// outcome, wake any joiners, and hand control back to the scheduler for good.
     fn threadEntry(_: *coroutine.Context, self_ctx: *coroutine.Context) callconv(.c) noreturn {
         const ts: *ThreadState = @fieldParentPtr("context", self_ctx);
-        const sched = &ts.vm.rt.scheduler;
-        if (ts.vm.rt.callRuby(ts.body, "call", &.{})) |r| {
-            ts.result = r;
+        const rt = ts.vm.rt;
+        const sched = &rt.scheduler;
+        // `ts.rthread` is a root, so it is current after whatever the body allocated.
+        if (rt.callRuby(ts.body, "call", &.{})) |r| {
+            rt.heap.writeRef(ts.rthread, &ts.rthread.cast(RThread).result, r);
         } else |e| {
-            ts.escaped = e;
-            if (e == error.RubyException) ts.exception = ts.vm.rt.errinfo;
+            ts.rthread.cast(RThread).escaped = e;
+            if (e == error.RubyException) rt.heap.writeRef(ts.rthread, &ts.rthread.cast(RThread).exception, rt.errinfo);
         }
+        ts.rthread.cast(RThread).done = true;
         ts.status = .finished;
         sched.wake(ts);
-        // A corpse contributes no stack roots (its result/exception stay rooted via their
-        // own slots); clear the register file so a later collection does not trace stale
-        // pointers left in it.
-        @memset(std.mem.sliceAsBytes(&ts.ec.regs), Value.undef_fill_byte);
-        ts.ec.sp = 0;
+        // `schedLoop` frees this thread, stacks and all, once it is off them.
         coroutine.transfer(&ts.context, &sched.sched_context);
         unreachable; // never resumed: `.finished` threads are not picked
     }
 
+    fn reap(self: *Scheduler, t: *ThreadState) void {
+        var prev: ?*ThreadState = null;
+        var it = self.iterator();
+        while (it.next()) |n| {
+            if (n == t) break;
+            prev = n;
+        }
+        @atomicStore(?*ThreadState, if (prev) |p| &p.next else &self.head, t.next, .release);
+        if (self.tail == t) self.tail = prev;
+        if (self.cursor == t) self.cursor = prev;
+        self.len -= 1;
+        self.current = self.main;
+        t.vm.ec = self.main.ec;
+        t.rthread.cast(RThread).state = null;
+
+        const mem = t.rt.mem;
+        if (t.value_stack) |vs| mem.free(vs);
+        if (t.cstack) |cs| cs.unmap();
+        mem.destroy(t.ec);
+        mem.destroy(t);
+    }
+
     /// Move any thread blocked on `target` back to runnable.
     fn wake(self: *Scheduler, target: *ThreadState) void {
-        for (self.threads.items) |t| {
+        var it = self.iterator();
+        while (it.next()) |t| {
             if (t.status == .blocked and t.waiting_on == target) {
                 t.status = .runnable;
                 t.waiting_on = null;
@@ -183,28 +223,30 @@ pub const Scheduler = struct {
             t.rt.current_thread = t.rthread;
             // Runs `t` until it yields back here (pass/join/finish).
             coroutine.transfer(&self.sched_context, &t.context);
+            if (t.status == .finished) self.reap(t);
         }
     }
 
     fn pickRunnable(self: *Scheduler) ?*ThreadState {
-        const n = self.threads.items.len;
         var i: usize = 0;
-        while (i < n) : (i += 1) {
-            self.cursor = (self.cursor + 1) % n;
-            const t = self.threads.items[self.cursor];
+        while (i < self.len) : (i += 1) {
+            const t = if (self.cursor) |c| c.next orelse self.head.? else self.head.?;
+            self.cursor = t;
             if (t.status == .runnable) return t;
         }
         return null;
     }
 
     pub fn deinit(self: *Scheduler, mem: std.mem.Allocator) void {
-        for (self.threads.items) |t| {
+        var it = self.iterator();
+        while (it.next()) |t| {
             if (t.value_stack) |vs| mem.free(vs);
             if (t.cstack) |cs| cs.unmap();
             mem.destroy(t.ec);
             mem.destroy(t);
         }
-        self.threads.deinit(mem);
+        self.head = null;
+        self.tail = null;
         if (self.sched_stack) |ss| ss.unmap();
         self.reactor.deinit();
     }

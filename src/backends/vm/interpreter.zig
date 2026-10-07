@@ -298,7 +298,8 @@ pub const VM = struct {
     }
 
     pub fn forEachRoot(self: *VM, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *Value) void) void {
-        for (self.rt.scheduler.threads.items) |t| t.scanRoots(ctx, visit);
+        var it = self.rt.scheduler.iterator();
+        while (it.next()) |t| t.scanRoots(ctx, visit);
         self.rt.forEachRoot(ctx, visit);
     }
 

@@ -18,8 +18,11 @@ const handle = @import("handle.zig");
 pub const RThread = struct {
     header: ObjectHeader,
     fields: Value,
-    /// The native scheduler state backing this Ruby `Thread`
     state: ?*ThreadState = null,
+    done: bool = false,
+    result: Value = Value.qnil,
+    exception: Value = Value.qnil,
+    escaped: ?Error = null,
 
     pub fn threadCurrent(rt: *Runtime, _: Value) Error!Value {
         return rt.current_thread;
@@ -102,9 +105,19 @@ pub const RThread = struct {
     /// `Thread#join`'s Primitive (`args = { thread }`): block until the thread finishes,
     /// then return its value (or re-raise the exception it died of).
     pub fn joinPrimitive(rt: *Runtime, recv: Value) Error!Value {
-        const th = try castThread(rt, recv);
-        const ts = th.state orelse return rt.raiseWith(rt.eRuntimeError, "uninitialized thread");
-        return rt.scheduler.join(ts);
+        const scope = rt.newScope();
+        defer scope.release();
+        const th = scope.hold(Self, Value.fromHeapPtr(try castThread(rt, recv)));
+        if (th.ptr().state == null and !th.ptr().done) return rt.raiseWith(rt.eRuntimeError, "uninitialized thread");
+        // Waiting lets other threads allocate, so `th` is re-read every pass.
+        while (th.ptr().state) |ts| rt.scheduler.waitFor(ts);
+
+        const t = th.ptr();
+        if (t.escaped) |e| {
+            if (e == error.RubyException) rt.errinfo = t.exception;
+            return e;
+        }
+        return t.result;
     }
 
     /// `Thread.pass`'s Primitive: yield to another runnable thread.
@@ -123,19 +136,13 @@ pub const ThreadState = struct {
     cstack: ?coroutine.MappedStack = null,
     context: coroutine.Context = .{},
 
-    /// Ruby values, all roots (scanned by `scanRoots`): the `Thread` object, the block it
-    /// runs, its result, and any exception it raised.
     rthread: Value = Value.absent,
     body: Value = Value.absent,
-    result: Value = Value.qnil,
-    exception: Value = Value.qnil,
 
     status: Status = .runnable,
+    next: ?*ThreadState = null,
     waiting_on: ?*ThreadState = null,
     waiting_fd: i32 = -1,
-    /// A non-Ruby error
-    escaped: ?Error = null,
-
     /// `blocked` is waiting on another thread (`join`); `io_wait` is parked on an fd in
     /// the reactor. They differ in who can wake it: a `blocked` thread needs another
     /// thread to finish, so a run queue with only `blocked` threads is a deadlock, while
@@ -159,7 +166,7 @@ pub const ThreadState = struct {
         for (hs.handles[0..hs.len]) |*slot| {
             if (slot.isHeapObject()) visit(ctx, slot);
         }
-        inline for (.{ &self.rthread, &self.body, &self.result, &self.exception }) |slot| {
+        inline for (.{ &self.rthread, &self.body }) |slot| {
             if (slot.isHeapObject()) visit(ctx, slot);
         }
     }
@@ -416,6 +423,37 @@ test "threads over one frame share a single escaped env" {
         \\t2.join
         \\a + b
     )).toInt());
+}
+
+test "a finished thread is freed, and its Thread keeps the outcome across collections" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const result = try vm.evalString(mem,
+        \\ts = []
+        \\i = 0
+        \\while i < 50
+        \\  ts << Thread.new { "x" + "y" }
+        \\  i += 1
+        \\end
+        \\ts.each { |t| t.join }
+        \\GC.start
+        \\[ts.first.value, ts[49].join.equal?(ts[49])]
+    );
+    // Only the main thread is left in the scheduler.
+    try testing.expectEqual(1, vm.vm.rt.scheduler.len);
+    const pair = result.cast(RArray).slice();
+    try testing.expectEqualStrings("xy", pair[0].cast(RString).slice());
+    try testing.expectEqual(Value.qtrue, pair[1]);
+
+    // A finished thread's exception, too, outlives its native state.
+    try testing.expectError(error.RubyException, vm.evalString(mem,
+        \\t = Thread.new { raise "boom" }
+        \\begin; t.join; rescue; end
+        \\GC.start
+        \\t.join
+    ));
 }
 
 test "an exception raised in a thread re-raises when it is joined" {

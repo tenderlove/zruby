@@ -661,6 +661,8 @@ pub fn forEachReference(
         .thread => {
             const th = v.cast(RThread);
             if (th.fields.isHeapObject()) visit(ctx, &th.fields);
+            if (th.result.isHeapObject()) visit(ctx, &th.result);
+            if (th.exception.isHeapObject()) visit(ctx, &th.exception);
         },
         // Each entry's value is a reference; the names are `SymbolId`s, not objects.
         // `class.zig` owns the entry layout and walks it.
