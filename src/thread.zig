@@ -110,7 +110,11 @@ pub const RThread = struct {
         const th = scope.hold(Self, Value.fromHeapPtr(try castThread(rt, recv)));
         if (th.ptr().state == null and !th.ptr().done) return rt.raiseWith(rt.eRuntimeError, "uninitialized thread");
         // Waiting lets other threads allocate, so `th` is re-read every pass.
-        while (th.ptr().state) |ts| rt.scheduler.waitFor(ts);
+        // A trap wakes the main thread early; it runs the handler and waits again.
+        while (th.ptr().state) |ts| {
+            rt.scheduler.waitFor(ts);
+            try rt.checkInterrupts();
+        }
 
         const t = th.ptr();
         if (t.escaped) |e| {
@@ -151,6 +155,7 @@ pub const RThread = struct {
     /// `Thread.pass`'s Primitive: yield to another runnable thread.
     pub fn passPrimitive(rt: *Runtime) Error!Value {
         rt.scheduler.pass();
+        try rt.checkInterrupts();
         return Value.qnil;
     }
 };
@@ -172,6 +177,8 @@ pub const ThreadState = struct {
     next: ?*ThreadState = null,
     waiting_on: ?*ThreadState = null,
     waiting_fd: i32 = -1,
+    waiting_filter: i16 = 0,
+    interruptible: bool = false,
     /// `blocked` is waiting on another thread (`join`); `io_wait` is parked on an fd in
     /// the reactor. They differ in who can wake it: a `blocked` thread needs another
     /// thread to finish, so a run queue with only `blocked` threads is a deadlock, while

@@ -47,6 +47,7 @@ const handle = @import("handle.zig");
 const RException = @import("exception.zig").RException;
 const ObjectHeader = object.ObjectHeader;
 const Scheduler = @import("scheduler.zig").Scheduler;
+const signal = @import("signal.zig");
 
 /// Errors a method call can surface. Kept here (not on the interpreter) so native
 /// methods and `dispatch` share one set; `VM.Error` is a superset of it.
@@ -197,6 +198,11 @@ pub const Runtime = struct {
     errinfo: Value = Value.qnil,
 
     end_procs: Value = Value.qnil,
+
+    trap_handlers: Value = Value.qnil,
+    signals: signal.State = .{},
+    interrupt: std.atomic.Value(u32) = .init(0),
+    in_trap: bool = false,
 
     sym_proc_cache: Value = Value.qnil,
 
@@ -1509,6 +1515,88 @@ pub const Runtime = struct {
         return self.dispatch(id, recv, args);
     }
 
+    const Interrupt = struct {
+        const trap: u32 = 1;
+    };
+
+    /// Async-signal-safe: one atomic and one `write`.
+    pub fn requestTrap(self: *Runtime) void {
+        _ = self.interrupt.fetchOr(Interrupt.trap, .release);
+        self.scheduler.reactor.poke();
+    }
+
+    pub inline fn interruptPending(self: *const Runtime) bool {
+        return self.interrupt.load(.monotonic) != 0;
+    }
+
+    pub fn trapPending(self: *const Runtime) bool {
+        return self.interrupt.load(.acquire) & Interrupt.trap != 0;
+    }
+
+    pub fn checkInterrupts(self: *Runtime) Error!void {
+        if (!self.trapPending()) return;
+        if (self.scheduler.current != self.scheduler.main) {
+            self.scheduler.yieldForInterrupt();
+            return;
+        }
+        // A signal during a handler waits for it to finish rather than nesting.
+        if (self.in_trap) return;
+
+        // Cleared first, so a signal that lands mid-handler sets it again.
+        _ = self.interrupt.fetchAnd(~Interrupt.trap, .acq_rel);
+        self.in_trap = true;
+        defer self.in_trap = false;
+        try self.runPending(&signal.pending);
+    }
+
+    fn runPending(self: *Runtime, pending: []std.atomic.Value(u32)) Error!void {
+        errdefer for (pending) |*count| {
+            if (count.load(.monotonic) > 0) {
+                _ = self.interrupt.fetchOr(Interrupt.trap, .release);
+                break;
+            }
+        };
+        for (pending[1..], 1..) |*count, s| {
+            while (takeOne(count)) {
+                // Re-read each time: a handler can re-trap, and the call can move the Array.
+                const h = self.trapHandler(s);
+                // Arrived before a re-trap took the Ruby handler away.
+                if (h.isNil()) continue;
+                _ = try self.callRuby(h, "call", &.{Value.fromInt(@intCast(s))});
+            }
+        }
+    }
+
+    pub fn trapHandler(self: *const Runtime, signo: usize) Value {
+        if (!self.trap_handlers.isArray()) return Value.qnil;
+        return self.trap_handlers.cast(RArray).get(@intCast(signo)) catch Value.qnil;
+    }
+
+    /// `nil` clears the slot.
+    pub fn setTrapHandler(self: *Runtime, signo: usize, handler: Value) Error!void {
+        const scope = self.newScope();
+        defer scope.release();
+        const h = scope.holdRef(handler);
+        if (!self.trap_handlers.isArray()) {
+            const fresh = try RArray.init(self, signal.nsig, self.cArray);
+            for (0..signal.nsig) |_| fresh.cast(RArray).pushPresized(self.heap, Value.qnil);
+            self.trap_handlers = fresh;
+        }
+        _ = try self.trap_handlers.cast(RArray).put(self, Value.fromInt(@intCast(signo)), h.get());
+    }
+
+    pub fn enableSignalWakeup(self: *Runtime) !void {
+        return self.scheduler.reactor.enableWakeup();
+    }
+
+    fn takeOne(count: *std.atomic.Value(u32)) bool {
+        var cur = count.load(.monotonic);
+        while (cur > 0) {
+            cur = count.cmpxchgWeak(cur, cur - 1, .acq_rel, .monotonic) orelse return true;
+        }
+        return false;
+    }
+
     pub fn ensure(self: *Runtime, b_proc: EnsureFn, data1: Value, e_proc: EnsureFn, data2: Value) Error!Value {
         if (b_proc(self, data1)) |result| {
             _ = try e_proc(self, data2);
@@ -1854,6 +1942,7 @@ pub const Runtime = struct {
             p.stop();
             p.deinit();
         }
+        signal.release(self);
         self.deinitRoots();
         // Frees the registry array only; the ECs it points at are owned by the VM
         // (main_ec) and by their fibers.

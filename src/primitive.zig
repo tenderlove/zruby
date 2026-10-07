@@ -16,6 +16,7 @@ const load = @import("load.zig");
 const encoding = @import("encoding.zig");
 const coderange = @import("encoding/coderange.zig");
 const TypeSet = @import("object.zig").TypeSet;
+const signal = @import("signal.zig");
 
 pub const PrimitiveFn = *const fn (*Runtime, []const Value) Error!Value;
 
@@ -103,6 +104,11 @@ pub const table = [_]Builtin{
     Builtin.of("rb_profiler_stop", @import("profiler.zig").primitiveStop, .initOne(.string)),
     Builtin.of("rb_zruby_json_parse", @import("json.zig").primitiveParse, .top),
     Builtin.of("rb_zruby_json_generate", @import("json.zig").primitiveGenerate, .initOne(.string)),
+    Builtin.of("rb_signal_names", signal.primNames, .top),
+    Builtin.of("rb_signal_number", signal.primNumber, .initOne(.fixnum)),
+    Builtin.of("rb_signal_signame", signal.primSigname, .initMany(&.{ .string, .nil })),
+    Builtin.of("rb_signal_trap", signal.primTrap, .top),
+    Builtin.of("rb_process_kill", signal.primKill, .initOne(.nil)),
     Builtin.of("rb_define_method", method.primitiveDefineMethod, .top),
     Builtin.of("rb_set_end_proc", method.primitiveSetEndProc, .initOne(.block)),
     Builtin.of("rb_caller_cref", method.primitiveCallerCref, .top),

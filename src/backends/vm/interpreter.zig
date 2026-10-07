@@ -480,6 +480,12 @@ pub const VM = struct {
         self.rt.heap.writeRef(exc, &exc.cast(RException).backtrace, buf);
     }
 
+    noinline fn backEdge(self: *VM, sp: usize, fp: usize) RtError!void {
+        self.ec.sp = sp;
+        self.ec.fp = fp;
+        return self.rt.checkInterrupts();
+    }
+
     /// `SystemStackError`
     inline fn overflow(self: *VM) RtError {
         return self.rt.raiseWith(self.rt.eSystemStackError, "stack level too deep");
@@ -2232,12 +2238,27 @@ pub const VM = struct {
             },
             .jump => {
                 const x: Jump = @bitCast(v.words[pc]);
+                if (x.target <= pc and self.rt.interruptPending()) {
+                    self.backEdge(sp, fp) catch |err| {
+                        try self.intoHandler(err, cursor, entry_sp);
+                        continue :vm v.step(pc);
+                    };
+                    v.reload();
+                }
                 pc = x.target;
                 continue :vm v.step(pc);
             },
             .brif => {
                 const x: Brif = @bitCast(v.words[pc]);
-                pc = if (regs[x.cond].isTruthy()) x.truthy else x.falsy;
+                const to = if (regs[x.cond].isTruthy()) x.truthy else x.falsy;
+                if (to <= pc and self.rt.interruptPending()) {
+                    self.backEdge(sp, fp) catch |err| {
+                        try self.intoHandler(err, cursor, entry_sp);
+                        continue :vm v.step(pc);
+                    };
+                    v.reload();
+                }
+                pc = to;
                 continue :vm v.step(pc);
             },
             .leave => {

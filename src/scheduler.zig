@@ -133,6 +133,31 @@ pub const Scheduler = struct {
         self.yieldToSched();
     }
 
+    pub fn yieldForInterrupt(self: *Scheduler) void {
+        switch (self.main.status) {
+            .runnable, .blocked => {},
+            .io_wait => if (!self.main.interruptible) return,
+            .running, .finished => return,
+        }
+        self.pass();
+    }
+
+    fn serviceInterrupt(self: *Scheduler) void {
+        const main = self.main;
+        if (!main.rt.trapPending()) return;
+        switch (main.status) {
+            .io_wait => if (main.interruptible) {
+                self.reactor.cancel(main);
+                main.status = .runnable;
+            },
+            .blocked => {
+                main.status = .runnable;
+                main.waiting_on = null;
+            },
+            else => {},
+        }
+    }
+
     /// Park until child `pid` exits, so reaping it does not block every other thread
     /// in `waitpid`.
     pub fn parkOnExit(self: *Scheduler, pid: std.c.pid_t) !void {
@@ -210,6 +235,7 @@ pub const Scheduler = struct {
     fn schedLoop(_: *coroutine.Context, self_ctx: *coroutine.Context) callconv(.c) noreturn {
         const self: *Scheduler = @fieldParentPtr("sched_context", self_ctx);
         while (true) {
+            self.serviceInterrupt();
             var next = self.pickRunnable();
             while (next == null) {
                 // Nothing to run right now. If threads are parked on fds, the outside
@@ -219,6 +245,7 @@ pub const Scheduler = struct {
                     @panic("green threads: deadlock — no runnable thread");
                 _ = self.reactor.poll(true) catch
                     @panic("green threads: reactor poll failed");
+                self.serviceInterrupt();
                 next = self.pickRunnable();
             }
             const t = next.?;

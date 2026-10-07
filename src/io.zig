@@ -120,6 +120,7 @@ pub fn builtinIoWrite(rt: *Runtime, recv: Value, str: Value) Error!Value {
         } else {
             rt.scheduler.parkOnFd(rio.fd, .write) catch
                 return rt.raiseWith(rt.eIOError, "IO write failed");
+            try rt.checkInterrupts();
         }
     }
     return Value.fromInt(@intCast(off));
@@ -154,6 +155,7 @@ pub fn builtinIoRead(rt: *Runtime, recv: Value) Error!Value {
         } else {
             rt.scheduler.parkOnFd(rio.fd, .read) catch
                 return rt.raiseWith(rt.eIOError, "IO read failed");
+            try rt.checkInterrupts();
         }
     }
     return try rt.newString(buf[0..len]);
