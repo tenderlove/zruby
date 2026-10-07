@@ -46,6 +46,7 @@ const features = [_]Feature{
     .{ .name = "require", .file = "<internal:require>", .source = @embedFile("builtin/require.rb") },
     .{ .name = "thread", .file = "<internal:thread>", .source = @embedFile("builtin/thread.rb") },
     .{ .name = "signal", .file = "<internal:signal>", .source = @embedFile("builtin/signal.rb") },
+    .{ .name = "time", .file = "<internal:time>", .source = @embedFile("builtin/time.rb") },
     .{ .name = "module", .file = "<internal:module>", .source = @embedFile("builtin/module.rb") },
     .{ .name = "gc", .file = "<internal:gc>", .source = @embedFile("builtin/gc.rb") },
     .{ .name = "math", .file = "<internal:math>", .source = @embedFile("builtin/math.rb") },
@@ -3195,5 +3196,40 @@ test "coerce_to :str converts implicitly, the way CRuby's String arguments do" {
     );
     try testing.expectEqualStrings(
         \\["1-2", "12", "1,2", [TypeError, "no implicit conversion of Integer into String"], [TypeError, "can't convert Object into String (Object#to_str gives Integer)"], [TypeError, "no implicit conversion of Symbol into String"], "abc", "abc", [TypeError, "no implicit conversion of Integer into String"], [TypeError, "can't convert Object into String (Object#to_str gives Integer)"], [TypeError, "no implicit conversion of true into String"], "a/pp", "a/-", [TypeError, "no implicit conversion of nil into String"], [TypeError, "no implicit conversion of Integer into String"], [TypeError, "can't convert Object into String (Object#to_str gives Integer)"], [TypeError, "no implicit conversion of nil into Integer"], [TypeError, "no implicit conversion of String into Integer"]]
+    , v.cast(RString).slice());
+}
+
+test "STDIN, STDOUT and STDERR are the objects the matching globals start as" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\STDIN.equal?($stdin) && STDOUT.equal?($stdout) && STDERR.equal?($stderr) && STDIN.is_a?(IO)
+    ));
+}
+
+test "Time is an instant: now, at, arithmetic and comparison" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\def t
+        \\  yield
+        \\rescue => e
+        \\  [e.class, e.message]
+        \\end
+        \\a = Time.now
+        \\b = Time.now
+        \\x = Time.at(1_000_000_000)
+        \\y = Time.at(1.5)
+        \\[(b - a).is_a?(Float), a <= b, a.to_i > 1_700_000_000,
+        \\ x.to_i, x.to_f, y.to_i, y.nsec, y.usec, (x + 1.5).to_f, (x - 10).to_i, x - Time.at(999_999_990), Time.at(x).to_i,
+        \\ x == Time.at(1_000_000_000), x.eql?(Time.at(1_000_000_000)), x.hash == Time.at(1_000_000_000).hash, x <=> 1, x == 1,
+        \\ t { x + x }, t { Time.at("1") }].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[true, true, true, 1000000000, 1000000000.0, 1, 500000000, 500000, 1000000001.5, 999999990, 10.0, 1000000000, true, true, true, nil, false, [TypeError, "time + time?"], [TypeError, "can't convert String into an exact number"]]
     , v.cast(RString).slice());
 }

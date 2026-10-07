@@ -17,6 +17,28 @@ fn envGet(rt: *Runtime, _: Value, key: Value) Error!Value {
     return rt.newString(value);
 }
 
+fn envSet(rt: *Runtime, _: Value, key: Value, val: Value) Error!Value {
+    const k = try envString(rt, key, "name");
+    if (val.isNil()) {
+        _ = rt.environ_map.swapRemove(k);
+        return Value.qnil;
+    }
+    const v = try envString(rt, val, "value");
+    // CRuby raises `Errno::EINVAL`; this stands in until the `Errno` namespace exists.
+    if (k.len == 0 or std.mem.indexOfScalar(u8, k, '=') != null)
+        return rt.raisef(rt.eArgumentError, "Invalid argument - setenv({s})", .{k});
+    try rt.environ_map.put(k, v);
+    return val;
+}
+
+fn envString(rt: *Runtime, v: Value, what: []const u8) Error![]const u8 {
+    if (!v.isString()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(v)});
+    const bytes = v.cast(RString).slice();
+    if (std.mem.indexOfScalar(u8, bytes, 0) != null)
+        return rt.raisef(rt.eArgumentError, "bad environment variable {s}: contains null byte", .{what});
+    return bytes;
+}
+
 pub fn initialize(rt: *Runtime) !void {
     const env = try RObject.init(rt, rt.cObject);
     const scope = rt.newScope();
@@ -25,6 +47,7 @@ pub fn initialize(rt: *Runtime) !void {
     const handle = scope.holdRef(env);
 
     try rt.defineSingletonMethod(env, "[]", envGet);
+    try rt.defineSingletonMethod(handle.get(), "[]=", envSet);
     _ = try rt.defineConst("ENV", handle.get());
 }
 
@@ -51,6 +74,26 @@ test "ENV#[] returns nil for a missing key" {
 
     const result = try vm.evalString(mem, "ENV['ZRUBY_ENV_DEFINITELY_UNSET_KEY']");
     try testing.expectEqual(Value.qnil, result);
+}
+
+test "ENV#[]= sets, deletes with nil, and rejects names the environment cannot hold" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\def t
+        \\  yield
+        \\rescue => e
+        \\  [e.class, e.message]
+        \\end
+        \\[(ENV["ZRUBY_ENV_SET"] = "1"), ENV["ZRUBY_ENV_SET"], `echo $ZRUBY_ENV_SET`, (ENV["ZRUBY_ENV_SET"] = nil), ENV["ZRUBY_ENV_SET"],
+        \\ t { ENV[1] = "x" }, t { ENV["a"] = 1 }, t { ENV["a=b"] = "x" }, t { ENV[""] = "x" }, t { ENV["a\0b"] = "x" }, t { ENV["a"] = "x\0y" }].inspect
+    );
+    try testing.expectEqualStrings(
+        \\["1", "1", "1
+        \\", nil, nil, [TypeError, "no implicit conversion of Integer into String"], [TypeError, "no implicit conversion of Integer into String"], [ArgumentError, "Invalid argument - setenv(a=b)"], [ArgumentError, "Invalid argument - setenv()"], [ArgumentError, "bad environment variable name: contains null byte"], [ArgumentError, "bad environment variable value: contains null byte"]]
+    , v.cast(RString).slice());
 }
 
 test "ENV#[] raises TypeError for a non-string key" {

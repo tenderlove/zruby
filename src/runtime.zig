@@ -382,10 +382,10 @@ pub const Runtime = struct {
         try self.undefAllocFunc(self.cIO);
         try self.undefAllocFunc(self.cFile);
 
-        // `$stdout` / `$stderr`: IO objects over fds 1 and 2, so builtin `puts`
-        // and `print` can write through the object model.
-        try self.globalSet(try self.intern("$stdout"), try IO.RIO.init(self, self.cIO, 1, false));
-        try self.globalSet(try self.intern("$stderr"), try IO.RIO.init(self, self.cIO, 2, false));
+        inline for (.{ .{ "STDIN", "$stdin", 0 }, .{ "STDOUT", "$stdout", 1 }, .{ "STDERR", "$stderr", 2 } }) |std_io| {
+            const io_obj = try self.defineConst(std_io[0], try IO.RIO.init(self, self.cIO, std_io[2], false));
+            try self.globalSet(try self.intern(std_io[1]), io_obj);
+        }
         try self.globalSet(try self.intern("$VERBOSE"), Value.qfalse);
         try self.undefAllocFunc(self.cNilClass);
         try self.undefAllocFunc(self.cTrueClass);
