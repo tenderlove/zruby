@@ -1097,6 +1097,37 @@ test "String#[] and Array#[] take a Range, counted in characters for a String" {
     , v.cast(RString).slice());
 }
 
+test "String#[]= replaces characters in place by index, start and length, or range" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\def t
+        \\  yield
+        \\rescue => e
+        \\  [e.class, e.message]
+        \\end
+        \\s = +"héllo"
+        \\a = []
+        \\x = s.dup; x[1, 2] = "EE"; a << x
+        \\x = s.dup; x[-2, 5] = "!"; a << x
+        \\x = s.dup; x[5, 0] = "+"; a << x
+        \\x = s.dup; x[0] = "J"; a << x
+        \\x = s.dup; x[1..2] = "-"; a << x
+        \\x = s.dup; x[3..] = ""; a << x
+        \\x = s.dup; x[0, 1] = x; a << x
+        \\x = s.dup; x[5] = "!"; a << x
+        \\x = s.dup; x[1...-1] = "_"; a << x
+        \\a << t { s.dup[6, 1] = "x" } << t { s.dup[0, -1] = "x" } << t { s.dup[-6] = "x" } << t { s.dup[7..8] = "x" }
+        \\a << t { s.dup[nil] = "x" } << t { s.dup[0] = 1 } << (s.dup[1, 1] = "Z")
+        \\a.inspect
+    );
+    try testing.expectEqualStrings(
+        \\["hEElo", "hél!", "héllo+", "Jéllo", "h-lo", "hél", "hélloéllo", "héllo!", "h_o", [IndexError, "index 6 out of string"], [IndexError, "negative length -1"], [IndexError, "index -6 out of string"], [RangeError, "7..8 out of range"], [TypeError, "no implicit conversion of nil into Integer"], [TypeError, "no implicit conversion of Integer into String"], "Z"]
+    , v.cast(RString).slice());
+}
+
 test "String#ljust pads on the right in characters, repeating and truncating the pad" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);

@@ -76,6 +76,56 @@ class String
     out
   end
 
+  #: (*untyped) -> String
+  def []= *args
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 2..3)" unless args.size == 2 || args.size == 3
+    raise FrozenError, "can't modify frozen String: #{inspect}" if frozen?
+    value = Primitive.coerce_to(args.pop, :str)
+    len = length
+
+    if args.size == 2
+      start = Primitive.coerce_to(args[0], :long)
+      count = Primitive.coerce_to(args[1], :long)
+      raise IndexError, "negative length #{count}" if count < 0
+      start += len if start < 0
+      raise IndexError, "index #{args[0]} out of string" if start < 0 || start > len
+    elsif args[0].is_a?(Range)
+      range = args[0]
+      start = range.begin.nil? ? 0 : Primitive.coerce_to(range.begin, :long)
+      stop = range.end.nil? ? len : Primitive.coerce_to(range.end, :long)
+      start += len if start < 0
+      if start < 0 || start > len
+        b = range.begin.nil? ? "" : range.begin.inspect
+        e = range.end.nil? ? "" : range.end.inspect
+        raise RangeError, "#{b}#{range.exclude_end? ? "..." : ".."}#{e} out of range"
+      end
+      stop += len if stop < 0
+      stop += 1 unless range.end.nil? || range.exclude_end?
+      count = stop - start
+      count = 0 if count < 0
+    elsif Primitive.rb_builtin_is_string(args[0]) || args[0].is_a?(Regexp)
+      raise NotImplementedError, "String#[]= with a #{args[0].class} index"
+    else
+      start = Primitive.coerce_to(args[0], :long)
+      start += len if start < 0
+      # The end itself is a place to put a character: it appends.
+      raise IndexError, "index #{args[0]} out of string" if start < 0 || start > len
+      count = 1
+    end
+    count = len - start if count > len - start
+
+    # Truncate at the cut and append the rest back: the two in-place edits there
+    # are primitives for. `value` may be this very string, so it is copied first.
+    value = value.dup if value.equal?(self)
+    head = self[0, start].bytesize
+    cut = self[start, count].bytesize
+    tail = byteslice(head + cut, bytesize - head - cut)
+    Primitive.rb_str_set_len(self, head)
+    self << value
+    self << tail
+    value
+  end
+
   #: () -> bool
   def empty?
     bytesize == 0
