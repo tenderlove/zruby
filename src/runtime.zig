@@ -173,6 +173,7 @@ pub const Runtime = struct {
 
     cException: Value = Value.absent,
     eStandardError: Value = Value.absent,
+    eSystemExit: Value = Value.absent,
     eRuntimeError: Value = Value.absent,
     eFrozenError: Value = Value.absent,
     eNoMethodError: Value = Value.absent,
@@ -309,6 +310,7 @@ pub const Runtime = struct {
 
         self.cException = try self.defineClass("Exception", self.cObject);
         self.eStandardError = try self.defineClass("StandardError", self.cException);
+        self.eSystemExit = try self.defineClass("SystemExit", self.cException);
         self.eRuntimeError = try self.defineClass("RuntimeError", self.eStandardError);
         self.eFrozenError = try self.defineClass("FrozenError", self.eRuntimeError);
         self.eArgumentError = try self.defineClass("ArgumentError", self.eStandardError);
@@ -1359,6 +1361,11 @@ pub const Runtime = struct {
     /// Is `mod` in the receiver's ancestry?
     pub fn isKindOf(self: *const Runtime, recv: Value, mod: Value) bool {
         return chainNodeFor(self.classOf(recv), mod) != null;
+    }
+
+    /// `class <= mod`: `mod` is `class` or one of its ancestors.
+    pub fn inheritsFrom(_: *const Runtime, class: Value, mod: Value) bool {
+        return chainNodeFor(class, mod) != null;
     }
 
     /// Where a `super` from `entry` resumes: the chain node one past the one `entry`

@@ -320,6 +320,8 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
         label: []const u8,
         rt: ?*Runtime = null,
         raised: bool = false,
+        status: u8 = 0,
+        reported: bool = false,
 
         fn print(self: *const @This(), syms: *SymbolTable, err: Value) void {
             var ebuf: [512]u8 = undefined;
@@ -330,15 +332,26 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
         }
 
         fn report(rt: *Runtime, err: Value, this: Value) Error!Value {
-            const self: *const @This() = @ptrFromInt(this.raw());
+            const self: *@This() = @ptrFromInt(this.raw());
+            self.reported = true;
+            if (RException.systemExitStatus(rt, err)) |st| {
+                self.status = st;
+                return Value.qnil;
+            }
             self.print(&rt.symbols, err);
+            self.status = 1;
             return Value.qnil;
         }
 
         fn capture(rt: *Runtime, err: Value, this: Value) Error!Value {
             const self: *@This() = @ptrFromInt(this.raw());
             self.rt = rt;
+            if (RException.systemExitStatus(rt, err)) |st| {
+                self.status = st;
+                return err;
+            }
             self.raised = true;
+            self.status = 1;
             return err;
         }
     };
@@ -369,7 +382,8 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
     }
 
     if (e.raised) e.print(&e.rt.?.symbols, failure.get());
-    if (e.raised or !handlers_ok) std.process.exit(1);
+    if (!handlers_ok and !e.reported) e.status = 1;
+    if (e.status != 0) std.process.exit(e.status);
 }
 
 /// The hot-methods table, on stderr so it stays out of the program's own output.

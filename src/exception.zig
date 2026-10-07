@@ -11,11 +11,17 @@ const RString = @import("string.zig").RString;
 
 pub const RException = struct {
     header: ObjectHeader,
+    fields: Value = Value.qundef,
     /// A `String`, or `nil` when raised without one.
     message: Value,
     path: Value = Value.qnil,
     /// `ArrayBuffer` of interleaved `[iseq, pc, node_id]` triples, or `nil`
     backtrace: Value = Value.qnil,
+
+    const ivar_bits: ObjectHeader.Bits = .{
+        .layout = .exception,
+        .shape = .{ .id = .root, .layout = .embedded, .capacity = 1 },
+    };
 
     pub fn init(rt: *Runtime, class: Value, message: Value) !Value {
         const scope = rt.newScope();
@@ -27,7 +33,7 @@ pub const RException = struct {
         const words = try rt.heap.allocCell(@sizeOf(RException));
         const exc: *RException = @ptrCast(words.ptr);
         exc.* = .{
-            .header = .{ .bits = .{ .layout = .exception }, .class = cls.get() },
+            .header = .{ .bits = ivar_bits, .class = cls.get() },
             .message = msg.get(),
         };
         return Value.fromHeapPtr(exc);
@@ -44,7 +50,7 @@ pub const RException = struct {
         const words = try rt.heap.allocCell(@sizeOf(RException));
         const exc: *RException = @ptrCast(words.ptr);
         exc.* = .{
-            .header = .{ .bits = .{ .layout = .exception }, .class = cls.get() },
+            .header = .{ .bits = ivar_bits, .class = cls.get() },
             .message = msg.get(),
             .path = pth.get(),
         };
@@ -62,6 +68,7 @@ pub const RException = struct {
 
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineAllocFunc(rt.cException, exceptionAlloc);
+        try rt.defineMethod(rt.cException, "initialize", excInitialize);
         try rt.defineMethod(rt.cException, "message", excMessage);
         try rt.defineMethod(rt.eLoadError, "path", loadErrorPath);
         try rt.defineMethod(rt.mKernel, "raise", kernelRaise);
@@ -69,6 +76,26 @@ pub const RException = struct {
 
     fn exceptionAlloc(rt: *Runtime, class: Value) Error!Value {
         return RException.init(rt, class, .qnil);
+    }
+
+    pub fn primExitBang(_: *Runtime, status: Value) Error!Value {
+        std.c._exit(@as(u8, @truncate(@as(u64, @bitCast(status.toInt())))));
+    }
+
+    pub fn systemExitStatus(rt: *Runtime, exc: Value) ?u8 {
+        if (!rt.isExceptionInstance(exc) or !rt.isKindOf(exc, rt.eSystemExit)) return null;
+        const id = rt.intern("@status") catch return 1;
+        const status = rt.ivarGet(exc, id);
+        if (!status.isFixnum()) return 1;
+        return @truncate(@as(u64, @bitCast(status.toInt())));
+    }
+
+    fn excInitialize(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        if (args.len > 1) {
+            return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 0..1)", .{args.len});
+        }
+        rt.heap.writeRef(recv, &recv.cast(RException).message, if (args.len == 1) args[0] else Value.qnil);
+        return Value.qnil;
     }
 
     /// `Exception#message`.
@@ -94,6 +121,17 @@ pub const RException = struct {
         }
     }
 
+    fn instantiate(rt: *Runtime, class: Value, args: []const Value) Error!Value {
+        if (!class.isClass() or !rt.inheritsFrom(class, rt.cException))
+            return rt.raiseWith(rt.eTypeError, "exception class/object expected");
+        const scope = rt.newScope();
+        defer scope.release();
+        const cls = scope.holdRef(class);
+        const exc = try rt.callRuby(cls.get(), "new", args);
+        if (!rt.isExceptionInstance(exc)) return rt.raiseWith(rt.eTypeError, "exception object expected");
+        return exc;
+    }
+
     /// `Kernel#raise`. Sets `errinfo` and reports `error.RubyException`; the
     pub fn kernelRaise(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
         _ = recv;
@@ -106,14 +144,15 @@ pub const RException = struct {
                 try RException.init(rt, rt.eRuntimeError, .qnil),
             1 => blk: {
                 const arg = args[0];
-                if (arg.isClass()) break :blk try rt.newException(arg, .qnil);
+                if (arg.isClass()) break :blk try instantiate(rt, arg, &.{});
                 // A string, or an already-built exception being re-raised. The
                 // latter is what a `rescue`'s fall-through uses, so it has to
                 // pass the object through rather than wrap it.
                 if (rt.isExceptionInstance(arg)) break :blk arg;
+                if (!arg.isString()) return rt.raiseWith(rt.eTypeError, "exception class/object expected");
                 break :blk try RException.init(rt, rt.eRuntimeError, arg);
             },
-            2 => try rt.newException(args[0], args[1]),
+            2 => try instantiate(rt, args[0], args[1..2]),
             else => return rt.raisef(
                 rt.eArgumentError,
                 "wrong number of arguments (given {d}, expected 0..2)",
@@ -450,4 +489,57 @@ test "everything an exception holds is traced" {
 
     // An immediate references nothing, and has no header to ask.
     try testing.expectEqual(Value.qnil, try out.get(7));
+}
+
+test "Exception.new takes a message, and raise Class, msg runs the subclass's own initialize" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\def t
+        \\  yield
+        \\rescue Exception => e
+        \\  [e.class, e.message]
+        \\end
+        \\class MyError < StandardError
+        \\  def initialize code, msg = "custom"
+        \\    super(msg)
+        \\    @code = code
+        \\  end
+        \\  def code = @code
+        \\end
+        \\a = begin; raise MyError, 7; rescue MyError => e; [e.code, e.message]; end
+        \\b = begin; raise MyError.new(8, "m"); rescue MyError => e; [e.code, e.message]; end
+        \\x = MyError.new(1)
+        \\GC.start
+        \\[a, b, x.code, StandardError.new("hi").message, StandardError.new.message,
+        \\ t { raise 5 }, t { raise String, "x" }, t { StandardError.new(1, 2) }].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[[7, "custom"], [8, "m"], 1, "hi", "StandardError", [TypeError, "exception class/object expected"], [TypeError, "exception class/object expected"], [ArgumentError, "wrong number of arguments (given 2, expected 0..1)"]]
+    , v.cast(RString).slice());
+}
+
+test "SystemExit carries a status, is not a StandardError, and exit raises it" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\def t
+        \\  yield
+        \\rescue Exception => e
+        \\  [e.class, e.message]
+        \\end
+        \\a = [SystemExit.new.message, SystemExit.new(3).status, SystemExit.new(3).message, SystemExit.new("m").status,
+        \\     SystemExit.new(false).status, SystemExit.new(2, "x").message, SystemExit.new(true).success?, SystemExit.new(1).success?]
+        \\b = begin; exit 4; rescue SystemExit => e; [e.status, e.message]; end
+        \\c = begin; abort; rescue SystemExit => e; [e.status, e.message]; end
+        \\d = begin; exit 2; rescue => e; :standard; rescue Exception; :not_standard; end
+        \\[a, b, c, d, t { exit "x" }, t { SystemExit.new(1, "a", "b") }].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[["SystemExit", 3, "SystemExit", 0, 1, "x", true, false], [4, "exit"], [1, "exit"], :not_standard, [TypeError, "no implicit conversion of String into Integer"], [ArgumentError, "wrong number of arguments (given 2, expected 0..1)"]]
+    , v.cast(RString).slice());
 }

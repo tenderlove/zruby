@@ -1,0 +1,59 @@
+class SystemExit
+  #: (*untyped) -> void
+  def initialize *args
+    status = 0
+    if args[0] == true
+      args.shift
+    elsif args[0] == false
+      status = 1
+      args.shift
+    elsif Primitive.rb_builtin_is_fixnum(args[0])
+      status = args.shift
+    end
+    # Counted after the status, as CRuby's `exit_initialize` does.
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..1)" if args.size > 1
+    super(*args)
+    @status = status
+  end
+
+  #: () -> Integer
+  def status
+    @status
+  end
+
+  #: () -> bool
+  def success?
+    @status == 0
+  end
+end
+
+module Kernel
+  #: (?untyped) -> bot
+  def exit status = true
+    raise SystemExit.new(exit_status(status), "exit")
+  end
+
+  # Leaves at once: no `ensure`, no `at_exit`.
+  #: (?untyped) -> bot
+  def exit! status = false
+    Primitive.rb_exit_bang(exit_status(status))
+  end
+
+  #: (?String) -> bot
+  def abort msg = nil
+    if msg.nil?
+      raise SystemExit.new(1, "exit")
+    end
+    msg = Primitive.coerce_to(msg, :str)
+    $stderr.puts msg
+    raise SystemExit.new(1, msg)
+  end
+
+  def exit_status status
+    return 0 if status == true
+    return 1 if status == false
+    Primitive.coerce_to(status, :long)
+  end
+
+  private :exit, :exit!, :abort, :exit_status
+end

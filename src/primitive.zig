@@ -104,6 +104,7 @@ pub const table = [_]Builtin{
     Builtin.of("rb_profiler_stop", @import("profiler.zig").primitiveStop, .initOne(.string)),
     Builtin.of("rb_zruby_json_parse", @import("json.zig").primitiveParse, .top),
     Builtin.of("rb_zruby_json_generate", @import("json.zig").primitiveGenerate, .initOne(.string)),
+    Builtin.of("rb_exit_bang", @import("exception.zig").RException.primExitBang, .top),
     Builtin.of("rb_signal_names", signal.primNames, .top),
     Builtin.of("rb_signal_number", signal.primNumber, .initOne(.fixnum)),
     Builtin.of("rb_signal_signame", signal.primSigname, .initMany(&.{ .string, .nil })),

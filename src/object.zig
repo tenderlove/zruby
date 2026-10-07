@@ -639,9 +639,11 @@ pub fn forEachReference(
             if (md.regexp.isHeapObject()) visit(ctx, &md.regexp);
         },
         .data => RData.forEachReference(v, ctx, visit),
-        // Message and path are `String` or nil; the backtrace is an `ArrayBuffer`.
+        // Fields are an ivar or an `RFields`; message and path are `String` or nil;
+        // the backtrace is an `ArrayBuffer`.
         .exception => {
             const exc = v.cast(RException);
+            if (exc.fields.isHeapObject()) visit(ctx, &exc.fields);
             if (exc.message.isHeapObject()) visit(ctx, &exc.message);
             if (exc.path.isHeapObject()) visit(ctx, &exc.path);
             if (exc.backtrace.isHeapObject()) visit(ctx, &exc.backtrace);

@@ -29,6 +29,7 @@ const Feature = struct {
 const features = [_]Feature{
     .{ .name = "object", .file = "<internal:object>", .source = @embedFile("builtin/object.rb") },
     .{ .name = "class", .file = "<internal:class>", .source = @embedFile("builtin/class.rb") },
+    .{ .name = "exception", .file = "<internal:exception>", .source = @embedFile("builtin/exception.rb") },
     .{ .name = "numeric", .file = "<internal:numeric>", .source = @embedFile("builtin/numeric.rb") },
     .{ .name = "string", .file = "<internal:string>", .source = @embedFile("builtin/string.rb") },
     .{ .name = "symbol", .file = "<internal:symbol>", .source = @embedFile("builtin/symbol.rb") },
