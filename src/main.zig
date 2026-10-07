@@ -228,8 +228,9 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
         \\-I <str>...      Add directories to $LOAD_PATH; colon-delimited, may be repeated.
         \\
     ++ (if (profile)
-        \\-o, --out <str>  Where to write the profile (default zruby-profile.json).
+        \\-o, --out <str>  Write a Firefox Profiler profile here instead of printing a table.
         \\-i, --interval <usize> Microseconds between samples (default 1000).
+        \\-n, --top <usize> Rows in the printed table (default 20).
         \\
     else
         "") ++
@@ -351,16 +352,34 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
 
     if (profile) {
         profiler.stop();
-        try writeProfile(io, profiler, res.args.out orelse "zruby-profile.json");
+        if (res.args.out) |path| {
+            try writeProfile(io, profiler, path);
+        } else {
+            try printTop(io, profiler, res.args.top orelse 20);
+        }
     }
 
     if (e.raised) e.print(&e.rt.?.symbols, failure.get());
     if (e.raised or !handlers_ok) std.process.exit(1);
 }
 
+/// The hot-methods table, on stderr so it stays out of the program's own output.
+fn printTop(io: std.Io, profiler: *Profiler, rows: usize) !void {
+    if (profiler.failed) |err| {
+        std.log.warn("profiler stopped early: {s}", .{@errorName(err)});
+    }
+    var buf: [4096]u8 = undefined;
+    var fw = std.Io.File.stderr().writerStreaming(io, &buf);
+    try profiler.writeTop(&fw.interface, rows);
+    try fw.interface.flush();
+}
+
 fn writeProfile(io: std.Io, profiler: *Profiler, path: []const u8) !void {
     if (profiler.failed) |err| {
         std.log.warn("profiler stopped early: {s}", .{@errorName(err)});
+    }
+    if (profiler.dropped_samples != 0) {
+        std.log.warn("{d} samples dropped: the interpreter did not answer the signal in time", .{profiler.dropped_samples});
     }
     const file = try std.Io.Dir.cwd().createFile(io, path, .{});
     defer file.close(io);

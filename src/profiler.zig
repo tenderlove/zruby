@@ -182,106 +182,542 @@ pub const Profiler = struct {
         }
     }
 
-    /// Write the profile. Resolves symbols, so call it on the interpreter thread (or
-    /// once it has stopped running Ruby), after `stop`.
-    pub fn writeJson(self: *Profiler, w: *std.Io.Writer) !void {
+    pub fn writeTop(self: *Profiler, w: *std.Io.Writer, limit: usize) !void {
         std.debug.assert(self.thread == null);
         const mem = self.mem;
+        const nfuncs = self.funcs.items.items.len;
 
-        var strings: Interned(SymbolId) = .{};
-        defer strings.deinit(mem);
+        const self_counts = try mem.alloc(u64, nfuncs);
+        defer mem.free(self_counts);
+        @memset(self_counts, 0);
+        const total_counts = try mem.alloc(u64, nfuncs);
+        defer mem.free(total_counts);
+        @memset(total_counts, 0);
+        // The sample a func was last counted in, so recursion counts once toward total.
+        const seen = try mem.alloc(u64, nfuncs);
+        defer mem.free(seen);
+        @memset(seen, std.math.maxInt(u64));
 
-        const func_names = try mem.alloc(u32, self.funcs.items.items.len);
-        defer mem.free(func_names);
-        const func_files = try mem.alloc(?u32, self.funcs.items.items.len);
-        defer mem.free(func_files);
-        for (self.funcs.items.items, func_names, func_files) |f, *name, *file| {
-            name.* = try strings.intern(mem, f.name);
-            file.* = if (f.path) |p| try strings.intern(mem, p) else null;
+        var sample_id: u64 = 0;
+        for (self.threads.values()) |t| {
+            for (t.stack.items, t.status.items) |leaf, status| {
+                if (status != .running) continue;
+                const top = leaf orelse continue;
+                self_counts[self.frames.items.items[self.stacks.items.items[top].frame].func] += 1;
+                var at: ?u32 = top;
+                while (at) |s| : (at = self.stacks.items.items[s].prefix) {
+                    const func = self.frames.items.items[self.stacks.items.items[s].frame].func;
+                    if (seen[func] == sample_id) continue;
+                    seen[func] = sample_id;
+                    total_counts[func] += 1;
+                }
+                sample_id += 1;
+            }
         }
+        const gc = self.gc_time_ns.items.len;
+        const total = sample_id + gc;
+
+        const Row = struct { func: ?u32, self: u64, total: u64 };
+        var rows: std.ArrayList(Row) = .empty;
+        defer rows.deinit(mem);
+        for (self_counts, total_counts, 0..) |s, t, i| {
+            if (t != 0) try rows.append(mem, .{ .func = @intCast(i), .self = s, .total = t });
+        }
+        if (gc != 0) try rows.append(mem, .{ .func = null, .self = gc, .total = gc });
+        std.mem.sort(Row, rows.items, {}, struct {
+            fn hotter(_: void, a: Row, b: Row) bool {
+                return if (a.self != b.self) a.self > b.self else a.total > b.total;
+            }
+        }.hotter);
+        const shown = rows.items[0..@min(limit, rows.items.len)];
+
+        try w.print("{d} samples ({d} in GC) over {d:.1} ms, every {d} us\n", .{
+            total,
+            gc,
+            nsToMs(self.stop_ns - self.start_ns),
+            self.options.interval_ns / std.time.ns_per_us,
+        });
+        if (total == 0) return;
+
+        var name_width: usize = "Method".len;
+        for (shown) |r| name_width = @max(name_width, self.methodLabelLen(r.func));
+        const bar_width = 20;
+
+        try tableRule(w, name_width, bar_width);
+        try w.print("| {s:>7} | {s:>6} | {s:>7} | ", .{ "Samples", "Self %", "Total %" });
+        try w.splatByteAll(' ', bar_width);
+        try w.writeAll(" | Method");
+        try w.splatByteAll(' ', name_width - "Method".len);
+        try w.writeAll(" |\n");
+        try tableRule(w, name_width, bar_width);
+        for (shown) |r| {
+            const self_pct = 100.0 * @as(f64, @floatFromInt(r.self)) / @as(f64, @floatFromInt(total));
+            const total_pct = 100.0 * @as(f64, @floatFromInt(r.total)) / @as(f64, @floatFromInt(total));
+            const bar: usize = @intFromFloat(@round(self_pct * bar_width / 100.0));
+            try w.print("| {d:>7} | {d:>6.1} | {d:>7.1} | ", .{ r.self, self_pct, total_pct });
+            try w.splatByteAll('#', bar);
+            try w.splatByteAll(' ', bar_width - bar);
+            try w.writeAll(" | ");
+            const len = try self.writeMethodLabel(w, r.func);
+            try w.splatByteAll(' ', name_width - len);
+            try w.writeAll(" |\n");
+        }
+        try tableRule(w, name_width, bar_width);
+    }
+
+    /// `name (file)`, with only the file's last component; natives are `name (native)`.
+    fn writeMethodLabel(self: *Profiler, w: *std.Io.Writer, func: ?u32) !usize {
+        const f = func orelse {
+            try w.writeAll("(garbage collection)");
+            return "(garbage collection)".len;
+        };
+        const fn_info = self.funcs.items.items[f];
+        const name = self.rt.id2name(fn_info.name);
+        const where = if (fn_info.path) |p| std.fs.path.basename(self.rt.id2name(p)) else "native";
+        try w.print("{s} ({s})", .{ name, where });
+        return name.len + where.len + 3;
+    }
+
+    fn methodLabelLen(self: *Profiler, func: ?u32) usize {
+        const f = func orelse return "(garbage collection)".len;
+        const fn_info = self.funcs.items.items[f];
+        const where = if (fn_info.path) |p| std.fs.path.basename(self.rt.id2name(p)) else "native";
+        return self.rt.id2name(fn_info.name).len + where.len + 3;
+    }
+
+    /// Write the profile in the Firefox Profiler's processed format, for
+    /// https://profiler.firefox.com/. Resolves symbols, so call it on the interpreter
+    /// thread (or once it has stopped running Ruby), after `stop`.
+    pub fn writeJson(self: *Profiler, w: *std.Io.Writer) !void {
+        std.debug.assert(self.thread == null);
+        var t: Firefox = .{ .mem = self.mem };
+        defer t.deinit();
+        try t.build(self);
+        try t.write(self, w);
+    }
+};
+
+const Category = enum(u8) { other, ruby, kernel, cfunc, idle, stalled, gc };
+
+const category_colors = [_][]const u8{ "grey", "purple", "magenta", "yellow", "transparent", "transparent", "red" };
+const category_names = [_][]const u8{ "Other", "Ruby", "Kernel", "cfunc", "Idle", "Stalled", "GC" };
+
+/// What a green thread was doing when sampled, as the category its sample shows in.
+/// Null keeps the category of the stack's own leaf frame.
+fn statusCategory(status: ThreadState.Status) ?Category {
+    return switch (status) {
+        .running, .finished => null,
+        .runnable => .stalled, // ready, waiting for its turn on the one OS thread
+        .blocked, .io_wait => .idle, // joining another thread / parked on the reactor
+    };
+}
+
+fn fileCategory(path: ?[]const u8) Category {
+    const p = path orelse return .cfunc;
+    return if (std.mem.startsWith(u8, p, "<internal:")) .kernel else .ruby;
+}
+
+const Firefox = struct {
+    mem: std.mem.Allocator,
+    strings: std.ArrayList([]const u8) = .empty,
+    string_index: std.StringHashMapUnmanaged(u32) = .empty,
+
+    func_name: std.ArrayList(u32) = .empty,
+    func_file: std.ArrayList(?u32) = .empty,
+    func_native: std.ArrayList(bool) = .empty,
+    func_category: std.ArrayList(Category) = .empty,
+
+    frame_func: std.ArrayList(u32) = .empty,
+    frame_line: std.ArrayList(?u32) = .empty,
+    frame_category: std.ArrayList(Category) = .empty,
+
+    stack_prefix: std.ArrayList(?u32) = .empty,
+    stack_frame: std.ArrayList(u32) = .empty,
+    stack_category: std.ArrayList(Category) = .empty,
+
+    recolored_frames: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    recolored_stacks: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    gc_stack: u32 = 0,
+    native_impl: u32 = 0,
+
+    threads: std.ArrayList(Thread) = .empty,
+
+    const Thread = struct {
+        serial: u32,
+        stack: std.ArrayList(?u32) = .empty,
+        time_ms: std.ArrayList(f64) = .empty,
+    };
+
+    fn deinit(f: *Firefox) void {
+        const mem = f.mem;
+        inline for (.{ &f.strings, &f.func_name, &f.func_file, &f.func_native, &f.func_category, &f.frame_func, &f.frame_line, &f.frame_category, &f.stack_prefix, &f.stack_frame, &f.stack_category }) |list| list.deinit(mem);
+        f.string_index.deinit(mem);
+        f.recolored_frames.deinit(mem);
+        f.recolored_stacks.deinit(mem);
+        for (f.threads.items) |*t| {
+            t.stack.deinit(mem);
+            t.time_ms.deinit(mem);
+        }
+        f.threads.deinit(mem);
+    }
+
+    fn intern(f: *Firefox, s: []const u8) !u32 {
+        const slot = try f.string_index.getOrPut(f.mem, s);
+        if (!slot.found_existing) {
+            slot.value_ptr.* = @intCast(f.strings.items.len);
+            try f.strings.append(f.mem, s);
+        }
+        return slot.value_ptr.*;
+    }
+
+    fn build(f: *Firefox, p: *Profiler) !void {
+        const mem = f.mem;
+        for (p.funcs.items.items) |func| {
+            const path = if (func.path) |id| p.rt.id2name(id) else null;
+            try f.func_name.append(mem, try f.intern(p.rt.id2name(func.name)));
+            try f.func_file.append(mem, if (path) |s| try f.intern(s) else null);
+            try f.func_native.append(mem, path == null);
+            try f.func_category.append(mem, fileCategory(path));
+        }
+        for (p.frames.items.items) |frame| {
+            try f.frame_func.append(mem, frame.func);
+            try f.frame_line.append(mem, frame.line);
+            try f.frame_category.append(mem, f.func_category.items[frame.func]);
+        }
+        for (p.stacks.items.items) |stack| {
+            try f.stack_prefix.append(mem, stack.prefix);
+            try f.stack_frame.append(mem, stack.frame);
+            try f.stack_category.append(mem, f.frame_category.items[stack.frame]);
+        }
+
+        try f.func_name.append(mem, try f.intern("(garbage collection)"));
+        try f.func_file.append(mem, null);
+        try f.func_native.append(mem, false);
+        try f.func_category.append(mem, .gc);
+        try f.frame_func.append(mem, @intCast(f.func_name.items.len - 1));
+        try f.frame_line.append(mem, null);
+        try f.frame_category.append(mem, .gc);
+        try f.stack_prefix.append(mem, null);
+        try f.stack_frame.append(mem, @intCast(f.frame_func.items.len - 1));
+        try f.stack_category.append(mem, .gc);
+        f.gc_stack = @intCast(f.stack_prefix.items.len - 1);
+        f.native_impl = try f.intern("native");
+
+        for (p.threads.keys(), p.threads.values()) |serial, samples| {
+            var t: Thread = .{ .serial = serial };
+            for (samples.stack.items, samples.status.items, samples.time_ns.items) |stack, status, ns| {
+                const shown = if (stack) |s| (if (statusCategory(status)) |c| try f.recolored(s, c) else s) else null;
+                try t.stack.append(mem, shown);
+                try t.time_ms.append(mem, nsToMs(ns));
+            }
+            try f.threads.append(mem, t);
+        }
+        try f.attachGcSamples(p);
+    }
+
+    fn recolored(f: *Firefox, stack: u32, category: Category) !u32 {
+        const key = @as(u64, stack) * 8 + @intFromEnum(category);
+        if (f.recolored_stacks.get(key)) |s| return s;
+
+        const frame = f.stack_frame.items[stack];
+        const frame_key = @as(u64, frame) * 8 + @intFromEnum(category);
+        const new_frame = f.recolored_frames.get(frame_key) orelse nf: {
+            try f.frame_func.append(f.mem, f.frame_func.items[frame]);
+            try f.frame_line.append(f.mem, f.frame_line.items[frame]);
+            try f.frame_category.append(f.mem, category);
+            const nf: u32 = @intCast(f.frame_func.items.len - 1);
+            try f.recolored_frames.put(f.mem, frame_key, nf);
+            break :nf nf;
+        };
+
+        try f.stack_prefix.append(f.mem, f.stack_prefix.items[stack]);
+        try f.stack_frame.append(f.mem, new_frame);
+        try f.stack_category.append(f.mem, category);
+        const s: u32 = @intCast(f.stack_prefix.items.len - 1);
+        try f.recolored_stacks.put(f.mem, key, s);
+        return s;
+    }
+
+    fn attachGcSamples(f: *Firefox, p: *Profiler) !void {
+        if (p.gc_time_ns.items.len == 0 or f.threads.items.len == 0) return;
+        const mem = f.mem;
+        const samples = p.threads.values();
+
+        const cursors = try mem.alloc(?usize, f.threads.items.len);
+        defer mem.free(cursors);
+        @memset(cursors, null);
+        const extra = try mem.alloc(std.ArrayList(f64), f.threads.items.len);
+        defer {
+            for (extra) |*e| e.deinit(mem);
+            mem.free(extra);
+        }
+        @memset(extra, .empty);
+
+        var main: usize = 0;
+        for (f.threads.items, 0..) |t, i| {
+            if (t.serial == 0) main = i;
+        }
+
+        for (p.gc_time_ns.items) |ns| {
+            const time = nsToMs(ns);
+            var owner: ?usize = null;
+            var latest: f64 = 0;
+            for (f.threads.items, samples, 0..) |t, s, i| {
+                var c = cursors[i];
+                while (true) {
+                    const next = if (c) |x| x + 1 else 0;
+                    if (next >= t.time_ms.items.len or t.time_ms.items[next] > time) break;
+                    c = next;
+                }
+                cursors[i] = c;
+                const at = c orelse continue;
+                if (s.status.items[at] != .running) continue;
+                if (owner == null or t.time_ms.items[at] > latest) {
+                    latest = t.time_ms.items[at];
+                    owner = i;
+                }
+            }
+            try extra[owner orelse main].append(mem, time);
+        }
+
+        for (f.threads.items, extra) |*t, gc| {
+            if (gc.items.len == 0) continue;
+            var stacks: std.ArrayList(?u32) = .empty;
+            errdefer stacks.deinit(mem);
+            var times: std.ArrayList(f64) = .empty;
+            errdefer times.deinit(mem);
+            var a: usize = 0;
+            var b: usize = 0;
+            while (a < t.time_ms.items.len or b < gc.items.len) {
+                if (b == gc.items.len or (a < t.time_ms.items.len and t.time_ms.items[a] <= gc.items[b])) {
+                    try times.append(mem, t.time_ms.items[a]);
+                    try stacks.append(mem, t.stack.items[a]);
+                    a += 1;
+                } else {
+                    try times.append(mem, gc.items[b]);
+                    try stacks.append(mem, f.gc_stack);
+                    b += 1;
+                }
+            }
+            t.stack.deinit(mem);
+            t.time_ms.deinit(mem);
+            t.stack = stacks;
+            t.time_ms = times;
+        }
+    }
+
+    fn write(f: *Firefox, p: *Profiler, w: *std.Io.Writer) !void {
+        const duration = nsToMs(p.stop_ns - p.start_ns);
+        const start = @as(f64, @floatFromInt(p.start_wall_ns)) / std.time.ns_per_ms;
 
         var jw: std.json.Stringify = .{ .writer = w };
         try jw.beginObject();
 
         try jw.objectField("meta");
         try jw.beginObject();
+        try jw.objectField("interval");
+        try jw.write(nsToMs(p.options.interval_ns));
+        try jw.objectField("startTime");
+        try jw.write(start);
+        try jw.objectField("endTime");
+        try jw.write(start + duration);
+        try jw.objectField("processType");
+        try jw.write(0);
         try jw.objectField("product");
-        try jw.write("ZRuby");
+        try jw.print("\"ZRuby {s}\"", .{version.ruby_version});
+        try jw.objectField("stackwalk");
+        try jw.write(1);
         try jw.objectField("version");
-        try jw.write(version.ruby_version);
-        try jw.objectField("pid");
-        try jw.write(std.c.getpid());
-        try jw.objectField("interval_ns");
-        try jw.write(self.options.interval_ns);
-        try jw.objectField("start_time_ns");
-        try jw.write(self.start_wall_ns);
-        try jw.objectField("duration_ns");
-        try jw.write(self.stop_ns - self.start_ns);
-        try jw.objectField("gc_time_ns");
-        try jw.write(self.gc_time_ns.items);
-        try jw.objectField("dropped_samples");
-        try jw.write(self.dropped_samples);
-        try jw.endObject();
-
-        try jw.objectField("stringArray");
+        try jw.write(28);
+        try jw.objectField("preprocessedProfileVersion");
+        try jw.write(48);
+        try jw.objectField("symbolicated");
+        try jw.write(true);
+        try jw.objectField("markerSchema");
+        try jw.write(empty);
+        try jw.objectField("sampleUnits");
+        try jw.write(.{ .time = "ms", .eventDelay = "ms", .threadCPUDelta = "µs" });
+        try jw.objectField("categories");
         try jw.beginArray();
-        for (strings.items.items) |id| try jw.write(self.rt.id2name(id));
+        for (category_names, category_colors) |name, color| {
+            try jw.write(.{ .name = name, .color = color, .subcategories = .{"Other"} });
+        }
         try jw.endArray();
-
-        try jw.objectField("funcTable");
-        try jw.beginObject();
-        try jw.objectField("name");
-        try jw.write(func_names);
-        try jw.objectField("fileName");
-        try jw.write(func_files);
+        try jw.objectField("sourceCodeIsNotOnSearchfox");
+        try jw.write(true);
+        try jw.objectField("initialVisibleThreads");
+        try jw.beginArray();
+        for (0..f.threads.items.len) |i| try jw.write(i);
+        try jw.endArray();
+        try jw.objectField("initialSelectedThreads");
+        try jw.beginArray();
+        for (f.threads.items, 0..) |t, i| {
+            if (t.serial == 0) try jw.write(i);
+        }
+        try jw.endArray();
         try jw.endObject();
 
-        try jw.objectField("frameTable");
-        try jw.beginObject();
-        try jw.objectField("func");
-        try writeColumn(&jw, self.frames.items.items, "func");
-        try jw.objectField("line");
-        try writeColumn(&jw, self.frames.items.items, "line");
-        try jw.endObject();
-
-        try jw.objectField("stackTable");
-        try jw.beginObject();
-        try jw.objectField("prefix");
-        try writeColumn(&jw, self.stacks.items.items, "prefix");
-        try jw.objectField("frame");
-        try writeColumn(&jw, self.stacks.items.items, "frame");
-        try jw.endObject();
+        try jw.objectField("libs");
+        try jw.write(empty);
+        try jw.objectField("counters");
+        try jw.write(empty);
 
         try jw.objectField("threads");
         try jw.beginArray();
-        for (self.threads.keys(), self.threads.values()) |serial, t| {
-            try jw.beginObject();
-            try jw.objectField("serial");
-            try jw.write(serial);
-            try jw.objectField("isMainThread");
-            try jw.write(serial == 0);
-            try jw.objectField("samples");
-            try jw.beginObject();
-            try jw.objectField("stack");
-            try jw.write(t.stack.items);
-            try jw.objectField("time_ns");
-            try jw.write(t.time_ns.items);
-            try jw.objectField("status");
-            try jw.write(t.status.items);
-            try jw.endObject();
-            try jw.endObject();
-        }
+        for (f.threads.items) |t| try f.writeThread(&jw, t, duration);
         try jw.endArray();
 
         try jw.endObject();
     }
+
+    fn writeThread(f: *Firefox, jw: *std.json.Stringify, t: Thread, duration: f64) !void {
+        const nsamples = t.stack.items.len;
+        const nstacks = f.stack_frame.items.len;
+        const nframes = f.frame_func.items.len;
+        const nfuncs = f.func_name.items.len;
+
+        try jw.beginObject();
+        try jw.objectField("name");
+        if (t.serial == 0) try jw.write("main") else try jw.print("\"Thread {d}\"", .{t.serial});
+        try jw.objectField("processName");
+        try jw.write("zruby");
+        try jw.objectField("isMainThread");
+        try jw.write(t.serial == 0);
+        try jw.objectField("processStartupTime");
+        try jw.write(0);
+        try jw.objectField("processShutdownTime");
+        try jw.write(duration);
+        try jw.objectField("registerTime");
+        try jw.write(0);
+        try jw.objectField("unregisterTime");
+        try jw.write(duration);
+        try jw.objectField("pausedRanges");
+        try jw.write(empty);
+        try jw.objectField("pid");
+        try jw.print("\"{d}\"", .{std.c.getpid()});
+        try jw.objectField("tid");
+        try jw.write(t.serial);
+
+        try jw.objectField("samples");
+        try jw.beginObject();
+        try jw.objectField("stack");
+        try jw.write(t.stack.items);
+        try jw.objectField("time");
+        try jw.write(t.time_ms.items);
+        try jw.objectField("weight");
+        try repeat(jw, nsamples, 1);
+        try jw.objectField("weightType");
+        try jw.write("samples");
+        try jw.objectField("length");
+        try jw.write(nsamples);
+        try jw.endObject();
+
+        try jw.objectField("stackTable");
+        try jw.beginObject();
+        try jw.objectField("frame");
+        try jw.write(f.stack_frame.items);
+        try jw.objectField("category");
+        try writeCategories(jw, f.stack_category.items);
+        try jw.objectField("subcategory");
+        try repeat(jw, nstacks, 0);
+        try jw.objectField("prefix");
+        try jw.write(f.stack_prefix.items);
+        try jw.objectField("length");
+        try jw.write(nstacks);
+        try jw.endObject();
+
+        try jw.objectField("frameTable");
+        try jw.beginObject();
+        try jw.objectField("address");
+        try repeat(jw, nframes, -1);
+        try jw.objectField("inlineDepth");
+        try repeat(jw, nframes, 0);
+        try jw.objectField("category");
+        try writeCategories(jw, f.frame_category.items);
+        try jw.objectField("subcategory");
+        try repeat(jw, nframes, 0);
+        try jw.objectField("func");
+        try jw.write(f.frame_func.items);
+        try jw.objectField("nativeSymbol");
+        try repeat(jw, nframes, null);
+        try jw.objectField("innerWindowID");
+        try repeat(jw, nframes, null);
+        try jw.objectField("implementation");
+        try jw.beginArray();
+        for (f.frame_func.items) |func| try jw.write(if (f.func_native.items[func]) f.native_impl else null);
+        try jw.endArray();
+        try jw.objectField("line");
+        try jw.write(f.frame_line.items);
+        try jw.objectField("column");
+        try repeat(jw, nframes, null);
+        try jw.objectField("length");
+        try jw.write(nframes);
+        try jw.endObject();
+
+        try jw.objectField("funcTable");
+        try jw.beginObject();
+        try jw.objectField("name");
+        try jw.write(f.func_name.items);
+        try jw.objectField("isJS");
+        try jw.beginArray();
+        for (f.func_native.items) |native| try jw.write(!native);
+        try jw.endArray();
+        try jw.objectField("relevantForJS");
+        try jw.beginArray();
+        for (f.func_native.items) |native| try jw.write(!native);
+        try jw.endArray();
+        try jw.objectField("resource");
+        try repeat(jw, nfuncs, -1);
+        try jw.objectField("fileName");
+        try jw.write(f.func_file.items);
+        try jw.objectField("lineNumber");
+        try repeat(jw, nfuncs, null);
+        try jw.objectField("columnNumber");
+        try repeat(jw, nfuncs, null);
+        try jw.objectField("length");
+        try jw.write(nfuncs);
+        try jw.endObject();
+
+        try jw.objectField("nativeSymbols");
+        try jw.beginObject();
+        try jw.endObject();
+        try jw.objectField("resourceTable");
+        try jw.write(.{ .length = 0, .lib = empty, .name = empty, .host = empty, .type = empty });
+        try jw.objectField("markers");
+        try jw.write(.{ .data = empty, .name = empty, .startTime = empty, .endTime = empty, .phase = empty, .category = empty, .length = 0 });
+        try jw.objectField("stringArray");
+        try jw.write(f.strings.items);
+        try jw.endObject();
+    }
 };
 
-fn writeColumn(jw: *std.json.Stringify, rows: anytype, comptime field: []const u8) !void {
+fn tableRule(w: *std.Io.Writer, name_width: usize, bar_width: usize) !void {
+    try w.writeAll("+---------+--------+---------+");
+    try w.splatByteAll('-', bar_width + 2);
+    try w.writeAll("+");
+    try w.splatByteAll('-', name_width + 2);
+    try w.writeAll("+\n");
+}
+
+/// An empty JSON array. (An empty `[]const u8` would write `""`.)
+const empty: []const u32 = &.{};
+
+fn writeCategories(jw: *std.json.Stringify, cats: []const Category) !void {
     try jw.beginArray();
-    for (rows) |row| try jw.write(@field(row, field));
+    for (cats) |c| try jw.write(@intFromEnum(c));
     try jw.endArray();
 }
+
+fn repeat(jw: *std.json.Stringify, n: usize, value: anytype) !void {
+    try jw.beginArray();
+    for (0..n) |_| try jw.write(value);
+    try jw.endArray();
+}
+
+fn nsToMs(ns: u64) f64 {
+    return @as(f64, @floatFromInt(ns)) / std.time.ns_per_ms;
+}
+
 
 fn monotonicNs() u64 {
     var ts: std.c.timespec = undefined;
@@ -332,8 +768,7 @@ const testing = std.testing;
 const Process = @import("process.zig").Process;
 const RString = @import("string.zig").RString;
 
-test "ZRuby::Profiler.run returns a profile whose samples resolve to the running methods" {
-
+test "ZRuby::Profiler.run returns a Firefox profile whose samples resolve to the running methods" {
     const mem = testing.allocator;
     const proc = try Process.init(mem);
     defer proc.deinit(mem);
@@ -348,24 +783,30 @@ test "ZRuby::Profiler.run returns a profile whose samples resolve to the running
     );
 
     const Profile = struct {
-        stringArray: []const []const u8,
-        funcTable: struct { name: []const u32, fileName: []const ?u32 },
-        frameTable: struct { func: []const u32, line: []const ?u32 },
-        stackTable: struct { prefix: []const ?u32, frame: []const u32 },
+        meta: struct { version: u32, categories: []const struct { name: []const u8 } },
         threads: []const struct {
-            serial: u32,
+            name: []const u8,
             isMainThread: bool,
-            samples: struct { stack: []const ?u32, time_ns: []const u64, status: []const []const u8 },
+            stringArray: []const []const u8,
+            funcTable: struct { name: []const u32, length: usize },
+            frameTable: struct { func: []const u32, category: []const u32, length: usize },
+            stackTable: struct { prefix: []const ?u32, frame: []const u32, length: usize },
+            samples: struct { stack: []const ?u32, time: []const f64, length: usize },
         },
     };
     const parsed = try std.json.parseFromSlice(Profile, mem, json.cast(RString).slice(), .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     const p = parsed.value;
 
+    try testing.expectEqual(28, p.meta.version);
+    try testing.expectEqualStrings("Ruby", p.meta.categories[@intFromEnum(Category.ruby)].name);
     try testing.expectEqual(1, p.threads.len);
     const main = p.threads[0];
     try testing.expect(main.isMainThread);
-    try testing.expectEqual(main.samples.stack.len, main.samples.time_ns.len);
+    try testing.expectEqualStrings("main", main.name);
+    try testing.expectEqual(main.samples.length, main.samples.stack.len);
+    try testing.expectEqual(main.samples.length, main.samples.time.len);
+    try testing.expectEqual(main.frameTable.length, main.frameTable.category.len);
 
     // Some sample's stack, walked leaf to root, goes through `spin` called from `outer`.
     var found = false;
@@ -373,9 +814,9 @@ test "ZRuby::Profiler.run returns a profile whose samples resolve to the running
         var names: [64][]const u8 = undefined;
         var n: usize = 0;
         var at = leaf;
-        while (at) |s| : (at = p.stackTable.prefix[s]) {
-            const func = p.frameTable.func[p.stackTable.frame[s]];
-            names[n] = p.stringArray[p.funcTable.name[func]];
+        while (at) |s| : (at = main.stackTable.prefix[s]) {
+            const func = main.frameTable.func[main.stackTable.frame[s]];
+            names[n] = main.stringArray[main.funcTable.name[func]];
             n += 1;
         }
         for (0..n -| 1) |i| {
@@ -383,4 +824,52 @@ test "ZRuby::Profiler.run returns a profile whose samples resolve to the running
         }
     }
     try testing.expect(found);
+}
+
+test "writeTop ranks methods by self samples, counting only running threads" {
+    const mem = testing.allocator;
+    const proc = try Process.init(mem);
+    defer proc.deinit(mem);
+
+    _ = try proc.evalString(mem,
+        \\def spin
+        \\  i = 0
+        \\  i += 1 while i < 300_000
+        \\end
+        \\def outer = spin
+    );
+    const profiler = try Profiler.init(mem, proc.vm.rt, sampler.Target.current(), .cli, .{ .interval_ns = 200 * std.time.ns_per_us });
+    defer profiler.deinit();
+    try profiler.start();
+    // A thread parked on a pipe the whole time: sampled, but never counted as hot.
+    _ = try proc.evalString(mem,
+        \\r, w = IO.pipe
+        \\t = Thread.new { r.read }
+        \\Thread.pass
+        \\outer
+        \\w.close
+        \\t.join
+    );
+    profiler.stop();
+
+    var out: std.Io.Writer.Allocating = .init(mem);
+    defer out.deinit();
+    try profiler.writeTop(&out.writer, 20);
+    const text = out.written();
+
+    // The first row under the header is the hottest method, and `outer` is in the
+    // table as its caller.
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    const header = lines.next().?;
+    for (0..3) |_| _ = lines.next();
+    try testing.expect(std.mem.startsWith(u8, std.mem.trimStart(u8, lines.next().?["|".len..], " 0123456789|.#"), "spin ("));
+    try testing.expect(std.mem.indexOf(u8, text, "outer (") != null);
+
+    // The parked reader was sampled every time main was, but none of those samples
+    // count: the table's total is well under everything recorded. (The reader may
+    // still appear, from a sample taken in the moment before it parked.)
+    const counted = try std.fmt.parseInt(usize, header[0..std.mem.indexOfScalar(u8, header, ' ').?], 10);
+    var recorded: usize = 0;
+    for (profiler.threads.values()) |t| recorded += t.stack.items.len;
+    try testing.expect(counted * 3 / 2 < recorded);
 }

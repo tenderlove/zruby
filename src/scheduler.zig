@@ -38,6 +38,7 @@ pub const Scheduler = struct {
         self.main = main;
         self.current = main;
         self.cursor = main;
+        main.status = .running;
         self.initialized = true;
     }
 

@@ -50,6 +50,7 @@ const features = [_]Feature{
     .{ .name = "math", .file = "<internal:math>", .source = @embedFile("builtin/math.rb") },
     .{ .name = "random", .file = "<internal:random>", .source = @embedFile("builtin/random.rb") },
     .{ .name = "zruby/profiler", .file = "<internal:zruby>", .source = @embedFile("builtin/zruby/profiler.rb") },
+    .{ .name = "zruby/json", .file = "<internal:zruby>", .source = @embedFile("builtin/zruby/json.rb") },
 } ++ test_features;
 
 /// Loaded only where the primitives behind it exist. See `primitive.test_builtins`.

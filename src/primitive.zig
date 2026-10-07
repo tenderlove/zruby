@@ -101,6 +101,8 @@ pub const table = [_]Builtin{
     Builtin.of("rb_thread_backtrace", @import("thread.zig").RThread.backtracePrimitive, .top),
     Builtin.of("rb_profiler_start", @import("profiler.zig").primitiveStart, .initOne(.nil)),
     Builtin.of("rb_profiler_stop", @import("profiler.zig").primitiveStop, .initOne(.string)),
+    Builtin.of("rb_zruby_json_parse", @import("json.zig").primitiveParse, .top),
+    Builtin.of("rb_zruby_json_generate", @import("json.zig").primitiveGenerate, .initOne(.string)),
     Builtin.of("rb_define_method", method.primitiveDefineMethod, .top),
     Builtin.of("rb_set_end_proc", method.primitiveSetEndProc, .initOne(.block)),
     Builtin.of("rb_caller_cref", method.primitiveCallerCref, .top),
