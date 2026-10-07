@@ -152,7 +152,7 @@ pub const Compiler = struct {
         });
     }
 
-    pub fn compile(cc: *Compiler, node: *prism.pm_scope_node_t) error{ EmptyInstructionSequence, NotImplementedError, OutOfMemory }!*function.Function {
+    pub fn compile(cc: *Compiler, node: *prism.pm_scope_node_t) error{ EmptyInstructionSequence, NotImplementedError, OutOfMemory, UninitializedEnvSlot }!*function.Function {
         const scope = try compileScopeNode(cc, null, node);
         const root = try scope.cfg(cc.allocator);
 
@@ -172,7 +172,7 @@ pub const Compiler = struct {
         return root;
     }
 
-    fn compileNode(cc: *Compiler, scope: *Scope, node: *const c.pm_node_t) error{ NotImplementedError, OutOfMemory }!*Insn {
+    fn compileNode(cc: *Compiler, scope: *Scope, node: *const c.pm_node_t) error{ NotImplementedError, OutOfMemory, UninitializedEnvSlot }!*Insn {
         // std.debug.print("--> compiling type {s} {} op: {any}\n", .{c.pm_node_type_to_str(node.*.type), op});
         const saved_origin = scope.current_origin;
         defer scope.current_origin = saved_origin;
@@ -1328,7 +1328,7 @@ pub const Compiler = struct {
     }
 
     /// Leave for `exits` unless `node` is defined.
-    fn definedPrecheck(cc: *Compiler, scope: *Scope, node: *const c.pm_node_t, exits: *DefinedExits) error{ NotImplementedError, OutOfMemory }!void {
+    fn definedPrecheck(cc: *Compiler, scope: *Scope, node: *const c.pm_node_t, exits: *DefinedExits) error{ NotImplementedError, OutOfMemory, UninitializedEnvSlot }!void {
         if (staticDefined(node) != null) return;
         const answer = try cc.compileDefinedExpr(scope, node, exits);
 
@@ -2906,6 +2906,9 @@ pub const Compiler = struct {
             if (scope.isCaptured(name)) {
                 const off = scope.localIndex(name) orelse return error.NotImplementedError;
                 try scope.pushSetLocal(try scope.readVariable("%ep", scope.currentBlock()), off, val);
+                // Reads compiled before the capture was known are SSA, like a loop
+                // header's, and only see the write through its definition.
+                try scope.writeVariable(name, scope.currentBlock(), val);
                 return;
             }
             try scope.writeVariable(name, scope.currentBlock(), val);
@@ -3188,7 +3191,7 @@ pub const Compiler = struct {
         rest: ?*c.pm_node_t,
         rights: []const [*c]c.pm_node_t,
         preps: *TargetPreps,
-    ) error{ NotImplementedError, OutOfMemory }!void {
+    ) error{ NotImplementedError, OutOfMemory, UninitializedEnvSlot }!void {
         for (lefts) |target| try cc.prepareTarget(scope, target, preps);
         if (rest) |rest_node| {
             if (try restTarget(rest_node)) |target| try cc.prepareTarget(scope, target, preps);
@@ -3201,7 +3204,7 @@ pub const Compiler = struct {
         scope: *Scope,
         target: *const c.pm_node_t,
         preps: *TargetPreps,
-    ) error{ NotImplementedError, OutOfMemory }!void {
+    ) error{ NotImplementedError, OutOfMemory, UninitializedEnvSlot }!void {
         switch (c.PM_NODE_TYPE(target)) {
             c.PM_INDEX_TARGET_NODE => {
                 const t: *const c.pm_index_target_node_t = @ptrCast(target);
@@ -3245,7 +3248,7 @@ pub const Compiler = struct {
         target: *const c.pm_node_t,
         value: *Insn,
         preps: *TargetPreps,
-    ) error{ NotImplementedError, OutOfMemory }!void {
+    ) error{ NotImplementedError, OutOfMemory, UninitializedEnvSlot }!void {
         switch (c.PM_NODE_TYPE(target)) {
             c.PM_LOCAL_VARIABLE_TARGET_NODE => {
                 const t: *const c.pm_local_variable_target_node_t = @ptrCast(target);
@@ -3365,7 +3368,7 @@ pub const Compiler = struct {
         rights: []const [*c]c.pm_node_t,
         value: *Insn,
         preps: *TargetPreps,
-    ) error{ NotImplementedError, OutOfMemory }!void {
+    ) error{ NotImplementedError, OutOfMemory, UninitializedEnvSlot }!void {
         const already = try scope.newBlock();
         const coerce = try scope.newBlock();
         const merge = try scope.newBlock();
@@ -3450,7 +3453,7 @@ pub const Compiler = struct {
         node: *const c.pm_multi_target_node_t,
         value: *Insn,
         preps: *TargetPreps,
-    ) error{ NotImplementedError, OutOfMemory }!void {
+    ) error{ NotImplementedError, OutOfMemory, UninitializedEnvSlot }!void {
         const lefts = if (node.*.lefts.size > 0) node.*.lefts.nodes[0..node.*.lefts.size] else &.{};
         const rights = if (node.*.rights.size > 0) node.*.rights.nodes[0..node.*.rights.size] else &.{};
         try cc.distribute(scope, lefts, node.*.rest, rights, value, preps);
@@ -3501,6 +3504,7 @@ pub const Compiler = struct {
         // normal exit, so their bodies are emitted here, on the way out.
         if (try cc.runPendingEnsures(scope, cc.ensureFloorForLoop(scope))) return sentinel;
 
+        try cc.reloadCapturedForBackEdge(scope);
         try scope.pushJump(frame.next_target);
         return sentinel;
     }
@@ -3573,6 +3577,16 @@ pub const Compiler = struct {
         return try cc.compileLoop(scope, node.*.predicate, node.*.statements, node.*.base.flags, .until_true);
     }
 
+    fn reloadCapturedForBackEdge(_: *Compiler, scope: *Scope) !void {
+        var names = scope.captured.keyIterator();
+        while (names.next()) |name| {
+            const off = scope.localIndex(name.*) orelse continue;
+            if (!scope.hasDef(name.*)) continue;
+            const env = try scope.readVariable("%ep", scope.currentBlock());
+            try scope.writeVariable(name.*, scope.currentBlock(), try scope.pushGetLocal(env, off));
+        }
+    }
+
     fn compileLoop(
         cc: *Compiler,
         scope: *Scope,
@@ -3622,6 +3636,7 @@ pub const Compiler = struct {
             try scope.writeVariable(break_var, cond_check, nil_natural);
 
             const cmp = try cc.compilePredicate(scope, predicate_node);
+            try cc.reloadCapturedForBackEdge(scope);
             try scope.pushCond(cmp, on_true, on_false);
             try scope.sealBlock(body);
             try scope.sealBlock(cond_check);
@@ -3645,6 +3660,7 @@ pub const Compiler = struct {
                 _ = try cc.compileNode(scope, @ptrCast(stmt));
             }
             if (!scope.currentBlock().isTerminated()) {
+                try cc.reloadCapturedForBackEdge(scope);
                 try scope.pushJump(header);
             }
 

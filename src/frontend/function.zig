@@ -1,4 +1,5 @@
 const std = @import("std");
+const verify = @import("verify.zig");
 const ir = @import("ir.zig");
 const Insn = ir.InstructionListNode;
 const prism = @import("prism.zig");
@@ -569,6 +570,8 @@ pub const Function = struct {
         // Copied out after `simplify`, which may allocate from it.
         var arena = arena_in;
         const rpo = try simplify(mem, arena.allocator(), head, trusted);
+        errdefer mem.free(rpo);
+        if (std.debug.runtime_safety) try verifyHir(mem, name, rpo, locals);
 
         cfg.* = Function{
             .mem = mem,
@@ -638,6 +641,21 @@ pub const Function = struct {
         return try live.toOwnedSlice(alloc);
     }
 
+    /// The checks in `verify.zig`. A failure is a compiler or pass bug, so it is
+    /// reported here and fails the compile.
+    fn verifyHir(mem: std.mem.Allocator, name: []const u8, rpo: []const *BasicBlock, locals: []const []const u8) error{ OutOfMemory, UninitializedEnvSlot }!void {
+        var diag: verify.Diagnostic = .{};
+        verify.envDefinitelyAssigned(mem, rpo, &diag) catch |err| {
+            if (err == error.UninitializedEnvSlot) {
+                const local = if (diag.slot < locals.len) locals[diag.slot] else "?";
+                std.debug.print("HIR verify: {s}: block{d} v{d} {s} env slot {d} ({s}), which is not stored on every path to it\n", .{
+                    name, diag.block, diag.insn, if (diag.by_closure) "runs a closure that reads" else "reads", diag.slot, local,
+                });
+            }
+            return err;
+        };
+    }
+
     fn numberInsns(blocks: []const *BasicBlock) !u64 {
         var insn_id: u64 = 16;
         for (blocks) |block| {
@@ -705,7 +723,7 @@ pub const Function = struct {
 
     // An explicit error set: an inferred one cannot close over its own recursion.
     /// `nesting` is the `ClassTable` key this method was gathered under; its blocks share it.
-    pub fn tryInline(self: *Function, map: *const ClassTable, nesting: []const u8) error{OutOfMemory}!void {
+    pub fn tryInline(self: *Function, map: *const ClassTable, nesting: []const u8) error{ OutOfMemory, UninitializedEnvSlot }!void {
         std.debug.assert(self.trusted);
 
         for (self.children) |child| try child.tryInline(map, nesting);
@@ -715,6 +733,7 @@ pub const Function = struct {
             if (!try self.inlineOne(map, nesting)) break;
             try self.resimplify();
             if (try self.promoteEnv()) try self.resimplify();
+            if (std.debug.runtime_safety) try verifyHir(self.mem, self.name, self.blocks, self.locals);
         }
         try self.pruneChildren();
     }

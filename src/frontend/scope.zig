@@ -2,6 +2,7 @@ const ir = @import("ir.zig");
 const Insn = ir.InstructionListNode;
 const DefinedKind = ir.DefinedKind;
 const std = @import("std");
+const spill_captured = @import("spill_captured.zig");
 const encoding = @import("../encoding.zig");
 const regexp = @import("../regexp.zig");
 const function = @import("function.zig");
@@ -282,6 +283,8 @@ pub const Scope = struct {
         assert(self.loop_stack.items.len == 0);
         assert(self.rescue_saved.items.len == 0);
 
+        try spill_captured.run(self);
+
         // Drop blocks unreachable from the entry and renumber the survivors
         // densely, so the CFG only ever points at live blocks (block.name ==
         // its index in `blocks`). The sweep also detaches each dead block from
@@ -495,6 +498,13 @@ pub const Scope = struct {
 
     pub fn envSize(self: *Scope) u16 {
         return if (self.locals_in_env) @intCast(self.locals.len) else 0;
+    }
+
+    /// Add an instruction to a finished block, ahead of its terminator.
+    pub fn insertBeforeTerminator(self: *Scope, block: *BasicBlock, insn: ir.Instruction) !*Insn {
+        const val = try self.makeInsn(insn);
+        block.insns.insertBefore(&block.finishInsn().?.node, &val.node);
+        return val;
     }
 
     // For hidden flip flop locals

@@ -502,6 +502,8 @@ test {
     _ = @import("backends/vm/interpreter.zig");
     _ = @import("builtins.zig");
     _ = @import("frontend/memory_ssa.zig");
+    _ = @import("frontend/verify.zig");
+    _ = @import("frontend/spill_captured.zig");
     _ = @import("frontend/heap_ssa.zig");
     _ = @import("frontend/type_lattice.zig");
     _ = @import("frontend/dominators.zig");
