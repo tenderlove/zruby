@@ -1,6 +1,8 @@
 use std::ffi::c_void;
 
-use crate::{zruby_scan_object, zruby_scan_roots, ZRubySlot, ZRubyVM};
+use crate::{mmtk_instance, zruby_gc_traced, zruby_scan_object, zruby_scan_roots, ZRubySlot, ZRubyVM};
+use mmtk::scheduler::GCWorker;
+use mmtk::vm::ObjectTracerContext;
 use mmtk::util::opaque_pointer::*;
 use mmtk::util::{Address, ObjectReference};
 use mmtk::vm::RootsWorkFactory;
@@ -69,6 +71,22 @@ impl Scanning<ZRubyVM> for VMScanning {
     fn notify_initial_thread_scan_complete(_partial_scan: bool, _tls: VMWorkerThread) {}
 
     fn supports_return_barrier() -> bool {
+        false
+    }
+
+    fn process_weak_refs(
+        _worker: &mut GCWorker<ZRubyVM>,
+        _tracer_context: impl ObjectTracerContext<ZRubyVM>,
+    ) -> bool {
+        // ZRuby has no weak references for MMTk to process. This runs once per
+        // collection, after every trace stage (MMTk's finalizer pass included), so
+        // it is where the profiler learns tracing is over, and whether this was a
+        // nursery collection, which StickyImmix decides by then.
+        let major = mmtk_instance()
+            .get_plan()
+            .generational()
+            .map_or(true, |plan| !plan.is_current_gc_nursery());
+        unsafe { zruby_gc_traced(major) };
         false
     }
 

@@ -12,9 +12,15 @@ var sampling = std.atomic.Value(bool).init(false);
 pub const GcLog = struct {
     mem: std.mem.Allocator,
     pauses: std.ArrayList(Pause) = .empty,
-    began_ns: u64 = 0,
+    current: Pause = .{},
 
-    pub const Pause = struct { start_ns: u64, end_ns: u64 };
+    pub const Pause = struct {
+        start_ns: u64 = 0,
+        traced_ns: ?u64 = null,
+        end_ns: u64 = 0,
+        major: ?bool = null,
+        reason: GcReason = .allocation,
+    };
 
     pub fn deinit(self: *GcLog) void {
         self.pauses.deinit(self.mem);
@@ -23,20 +29,56 @@ pub const GcLog = struct {
 
 var gc_log = std.atomic.Value(?*GcLog).init(null);
 
+pub const GcReason = enum(u8) {
+    allocation,
+    requested,
+    fd_pressure,
+
+    pub fn label(r: GcReason) []const u8 {
+        return switch (r) {
+            .allocation => "allocation",
+            .requested => "GC.start",
+            .fd_pressure => "out of file descriptors",
+        };
+    }
+};
+
+var next_reason = std.atomic.Value(GcReason).init(.allocation);
+
+pub fn saveGcReason(reason: GcReason) void {
+    next_reason.store(reason, .seq_cst);
+}
+
 pub fn logGc(log: ?*GcLog) void {
     gc_log.store(log, .seq_cst);
 }
 
 pub fn gcBegin() void {
-    if (gc_log.load(.acquire)) |log| log.began_ns = monotonicNs();
+    const reason = next_reason.swap(.allocation, .seq_cst);
+    if (gc_log.load(.acquire)) |log| log.current = .{ .start_ns = monotonicNs(), .reason = reason };
     gc_active.store(true, .seq_cst);
     while (sampling.load(.seq_cst)) std.atomic.spinLoopHint();
 }
 
+/// Tracing is done: what is live is known, and the rest of the pause is release.
+pub fn gcTraced(major: bool) void {
+    if (gc_log.load(.acquire)) |log| {
+        log.current.traced_ns = monotonicNs();
+        log.current.major = major;
+    }
+}
+
 pub fn gcEnd() void {
     gc_active.store(false, .seq_cst);
-    // A pause the log has no room for is lost; the samples still show it.
-    if (gc_log.load(.acquire)) |log| log.pauses.append(log.mem, .{ .start_ns = log.began_ns, .end_ns = monotonicNs() }) catch {};
+    if (gc_log.load(.acquire)) |log| {
+        log.current.end_ns = monotonicNs();
+        // A pause the log has no room for is lost; the samples still show it.
+        log.pauses.append(log.mem, log.current) catch {};
+    }
+}
+
+export fn zruby_gc_traced(major: bool) callconv(.c) void {
+    gcTraced(major);
 }
 
 export fn zruby_gc_begin() callconv(.c) void {

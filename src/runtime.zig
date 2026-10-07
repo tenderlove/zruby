@@ -1835,6 +1835,7 @@ pub const Runtime = struct {
     pub fn gcForFd(self: *Runtime) void {
         // MMTk finalization resurrects, so a single cycle may not have run the
         // `close` yet; the bounded retry in `File.open` calls this again.
+        @import("sampler.zig").saveGcReason(.fd_pressure);
         self.collectNow();
     }
 

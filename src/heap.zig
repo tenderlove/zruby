@@ -87,6 +87,7 @@ pub const Heap = struct {
 /// CRuby takes `full_mark:` and `immediate_sweep:` keywords; neither collector here
 /// has a partial mode to ask for, so this takes none.
 pub fn primGcStart(rt: *Runtime) Error!Value {
+    @import("sampler.zig").saveGcReason(.requested);
     rt.collectNow();
     return Value.qnil;
 }

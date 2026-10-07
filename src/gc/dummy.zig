@@ -553,6 +553,8 @@ pub const Gc = struct {
                 }
             }.f);
         }
+        // Not generational: every collection is the whole heap.
+        sampler.gcTraced(true);
 
         if (self.gc_compact) {
             const stats = self.compactingSweep(roots);

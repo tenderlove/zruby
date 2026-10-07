@@ -194,5 +194,8 @@ extern "C" {
     /// before anything is scanned or moved (it may briefly wait out a stack walk in
     /// progress), `end` once finalizers have run and the heap is the mutator's again.
     pub(crate) fn zruby_gc_begin();
+    /// Tracing is done (called from `process_weak_refs`); `major` is whether the
+    /// collection covered the whole heap rather than just the nursery.
+    pub(crate) fn zruby_gc_traced(major: bool);
     pub(crate) fn zruby_gc_end();
 }

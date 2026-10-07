@@ -238,13 +238,18 @@ pub const Profiler = struct {
         const shown = rows.items[0..@min(limit, rows.items.len)];
 
         var paused_ns: u64 = 0;
-        for (self.gc_log.pauses.items) |pause| paused_ns += pause.end_ns - pause.start_ns;
-        try w.print("{d} samples ({d} in GC) over {d:.1} ms, every {d} us; {d} collections paused {d:.1} ms\n", .{
+        var majors: usize = 0;
+        for (self.gc_log.pauses.items) |pause| {
+            paused_ns += pause.end_ns - pause.start_ns;
+            if (pause.major orelse false) majors += 1;
+        }
+        try w.print("{d} samples ({d} in GC) over {d:.1} ms, every {d} us; {d} collections ({d} major) paused {d:.1} ms\n", .{
             total,
             gc,
             nsToMs(self.stop_ns - self.start_ns),
             self.options.interval_ns / std.time.ns_per_us,
             self.gc_log.pauses.items.len,
+            majors,
             nsToMs(paused_ns),
         });
         if (total == 0) return;
@@ -350,6 +355,9 @@ const Firefox = struct {
     gc_stack: u32 = 0,
     native_impl: u32 = 0,
     gc_marker_name: u32 = 0,
+    gc_trace_name: u32 = 0,
+    gc_release_name: u32 = 0,
+    origin_ns: u64 = 0,
 
     threads: std.ArrayList(Thread) = .empty,
 
@@ -357,8 +365,7 @@ const Firefox = struct {
         serial: u32,
         stack: std.ArrayList(?u32) = .empty,
         time_ms: std.ArrayList(f64) = .empty,
-        /// GC pauses, as `[start, end]` in ms.
-        gc_pauses: std.ArrayList([2]f64) = .empty,
+        gc_pauses: std.ArrayList(sampler.GcLog.Pause) = .empty,
     };
 
     fn deinit(f: *Firefox) void {
@@ -386,6 +393,7 @@ const Firefox = struct {
 
     fn build(f: *Firefox, p: *Profiler) !void {
         const mem = f.mem;
+        f.origin_ns = p.start_ns;
         for (p.funcs.items.items) |func| {
             const path = if (func.path) |id| p.rt.id2name(id) else null;
             try f.func_name.append(mem, try f.intern(p.rt.id2name(func.name)));
@@ -417,6 +425,8 @@ const Firefox = struct {
         f.gc_stack = @intCast(f.stack_prefix.items.len - 1);
         f.native_impl = try f.intern("native");
         f.gc_marker_name = try f.intern("GC pause");
+        f.gc_trace_name = try f.intern("GC trace");
+        f.gc_release_name = try f.intern("GC release");
 
         for (p.threads.keys(), p.threads.values()) |serial, samples| {
             var t: Thread = .{ .serial = serial };
@@ -430,9 +440,8 @@ const Firefox = struct {
         // Before `attachGcSamples`, which interleaves GC samples into the times that
         // `runningAt` reads statuses alongside.
         for (p.gc_log.pauses.items) |pause| {
-            const start = nsToMs(pause.start_ns -| p.start_ns);
-            const owner = f.runningAt(p, start) orelse try f.mainIndex();
-            try f.threads.items[owner].gc_pauses.append(mem, .{ start, nsToMs(pause.end_ns -| p.start_ns) });
+            const owner = f.runningAt(p, nsToMs(pause.start_ns -| p.start_ns)) orelse try f.mainIndex();
+            try f.threads.items[owner].gc_pauses.append(mem, pause);
         }
         try f.attachGcSamples(p);
     }
@@ -584,8 +593,18 @@ const Firefox = struct {
         try jw.write(.{
             .name = "GC_PAUSE",
             .display = .{ "marker-chart", "marker-table", "timeline-overview" },
+            .tooltipLabel = "{marker.name} ({marker.data.kind}, {marker.data.reason})",
+            .data = .{
+                .{ .label = "Description", .value = "Every thread is stopped while the collector runs" },
+                .{ .key = "kind", .label = "Kind", .format = "string" },
+                .{ .key = "reason", .label = "Reason", .format = "string" },
+            },
+        });
+        try jw.write(.{
+            .name = "GC_PHASE",
+            .display = .{ "marker-chart", "marker-table" },
             .tooltipLabel = "{marker.name}",
-            .data = .{.{ .label = "Description", .value = "Every thread is stopped while the collector runs" }},
+            .data = .{.{ .label = "Description", .value = "Trace finds what is live; release reclaims the rest" }},
         });
         try jw.endArray();
         try jw.objectField("sampleUnits");
@@ -623,28 +642,64 @@ const Firefox = struct {
         try jw.endObject();
     }
 
+    const Marker = struct {
+        name: u32,
+        start: f64,
+        end: f64,
+        pause: ?sampler.GcLog.Pause,
+    };
+
+    /// Each pause, then its trace and release phases when the collector reported
+    /// where one ends and the other begins.
     fn writeMarkers(f: *Firefox, jw: *std.json.Stringify, t: Thread) !void {
-        const pauses = t.gc_pauses.items;
+        var markers: std.ArrayList(Marker) = .empty;
+        defer markers.deinit(f.mem);
+        for (t.gc_pauses.items) |pause| {
+            const start = f.ms(pause.start_ns);
+            const end = f.ms(pause.end_ns);
+            try markers.append(f.mem, .{ .name = f.gc_marker_name, .start = start, .end = end, .pause = pause });
+            if (pause.traced_ns) |traced_ns| {
+                const traced = f.ms(traced_ns);
+                try markers.append(f.mem, .{ .name = f.gc_trace_name, .start = start, .end = traced, .pause = null });
+                try markers.append(f.mem, .{ .name = f.gc_release_name, .start = traced, .end = end, .pause = null });
+            }
+        }
+
         try jw.beginObject();
         try jw.objectField("data");
-        try repeat(jw, pauses.len, .{ .type = "GC_PAUSE" });
+        try jw.beginArray();
+        for (markers.items) |m| {
+            if (m.pause) |pause| {
+                const kind = if (pause.major) |major| (if (major) "major" else "minor") else "unknown";
+                try jw.write(.{ .type = "GC_PAUSE", .kind = kind, .reason = pause.reason.label() });
+            } else {
+                try jw.write(.{ .type = "GC_PHASE" });
+            }
+        }
+        try jw.endArray();
         try jw.objectField("name");
-        try repeat(jw, pauses.len, f.gc_marker_name);
+        try jw.beginArray();
+        for (markers.items) |m| try jw.write(m.name);
+        try jw.endArray();
         try jw.objectField("startTime");
         try jw.beginArray();
-        for (pauses) |pause| try jw.write(pause[0]);
+        for (markers.items) |m| try jw.write(m.start);
         try jw.endArray();
         try jw.objectField("endTime");
         try jw.beginArray();
-        for (pauses) |pause| try jw.write(pause[1]);
+        for (markers.items) |m| try jw.write(m.end);
         try jw.endArray();
         try jw.objectField("phase");
-        try repeat(jw, pauses.len, marker_interval);
+        try repeat(jw, markers.items.len, marker_interval);
         try jw.objectField("category");
-        try repeat(jw, pauses.len, @intFromEnum(Category.gc));
+        try repeat(jw, markers.items.len, @intFromEnum(Category.gc));
         try jw.objectField("length");
-        try jw.write(pauses.len);
+        try jw.write(markers.items.len);
         try jw.endObject();
+    }
+
+    fn ms(f: *Firefox, ns: u64) f64 {
+        return nsToMs(ns -| f.origin_ns);
     }
 
     fn writeThread(f: *Firefox, jw: *std.json.Stringify, t: Thread, duration: f64) !void {
@@ -953,7 +1008,7 @@ test "writeTop ranks methods by self samples, counting only running threads" {
     try testing.expect(counted * 3 / 2 < recorded);
 }
 
-test "the Firefox profile marks every collection as a GC_PAUSE interval" {
+test "the Firefox profile marks every collection, with its kind, reason and phases" {
     const mem = testing.allocator;
     const proc = try Process.init(mem);
     defer proc.deinit(mem);
@@ -967,12 +1022,11 @@ test "the Firefox profile marks every collection as a GC_PAUSE interval" {
         threads: []const struct {
             stringArray: []const []const u8,
             markers: struct {
-                data: []const struct { type: []const u8 },
+                data: []const struct { type: []const u8, kind: ?[]const u8 = null, reason: ?[]const u8 = null },
                 name: []const u32,
                 startTime: []const f64,
                 endTime: []const f64,
                 phase: []const u32,
-                length: usize,
             },
         },
     };
@@ -981,17 +1035,25 @@ test "the Firefox profile marks every collection as a GC_PAUSE interval" {
     const p = parsed.value;
 
     try testing.expectEqualStrings("GC_PAUSE", p.meta.markerSchema[0].name);
-    var pauses: usize = 0;
+    try testing.expectEqualStrings("GC_PHASE", p.meta.markerSchema[1].name);
+    var requested: usize = 0;
     for (p.threads) |t| {
         const m = t.markers;
-        pauses += m.length;
-        for (m.data, m.name, m.startTime, m.endTime, m.phase) |d, name, start, end, phase| {
-            try testing.expectEqualStrings("GC_PAUSE", d.type);
-            try testing.expectEqualStrings("GC pause", t.stringArray[name]);
+        for (m.data, m.name, m.startTime, m.endTime, m.phase, 0..) |d, name, start, end, phase, i| {
             try testing.expectEqual(marker_interval, phase);
             try testing.expect(start <= end);
+            if (!std.mem.eql(u8, d.type, "GC_PAUSE")) continue;
+            try testing.expectEqualStrings("GC pause", t.stringArray[name]);
+            try testing.expect(std.mem.eql(u8, d.kind.?, "major") or std.mem.eql(u8, d.kind.?, "minor"));
+            if (std.mem.eql(u8, d.reason.?, "GC.start")) requested += 1;
+            // Trace then release, splitting the pause between them.
+            try testing.expectEqualStrings("GC trace", t.stringArray[m.name[i + 1]]);
+            try testing.expectEqualStrings("GC release", t.stringArray[m.name[i + 2]]);
+            try testing.expectEqual(start, m.startTime[i + 1]);
+            try testing.expectEqual(m.endTime[i + 1], m.startTime[i + 2]);
+            try testing.expectEqual(end, m.endTime[i + 2]);
         }
     }
-    // At least the three asked for; the collector may add its own.
-    try testing.expect(pauses >= 3);
+    // The collector may add collections of its own, but not lose these.
+    try testing.expectEqual(3, requested);
 }
