@@ -107,6 +107,15 @@ pub const RArray = struct {
         return last;
     }
 
+    pub fn builtinArySetLen(rt: *Runtime, recv: Value, len_arg: Value) Error!Value {
+        if (recv.isFrozen()) return rt.raiseFrozen(recv);
+        const keep: usize = @intCast(len_arg.toInt());
+        const buf = recv.cast(Self).buffer();
+        std.debug.assert(keep <= buf.len);
+        buf.truncate(keep);
+        return recv;
+    }
+
     /// `Array#shift`: remove and return the first element, or nil when empty. The
     /// frozen check comes before the empty one, so `[].freeze.shift` raises rather
     /// than answering nil — CRuby's `rb_ary_shift` checks in that order too.
@@ -748,6 +757,52 @@ test "Array#== compares element-wise, identity first, and asks a to_ary object b
         \\ [1.0] == [1], [x] == [x], [1] == nil, [1, 2] != [1, 2], ["a"] == ["a"]].inspect
     );
     try testing.expectEqualStrings("[true, false, false, true, false, true, true, true, true, false, false, true]", v.cast(RString).slice());
+}
+
+test "Array#index finds by identity-then-==, or by block, and an argument wins" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\def t
+        \\  yield
+        \\rescue => e
+        \\  [e.class, e.message]
+        \\end
+        \\x = Object.new
+        \\def x.==(o) = false
+        \\[[1, 2, 3, 2].index(2), [1, 2].index(9), [1, 2, 3].index { |v| v > 1 }, [1].index { false }, [nil, 1].index(nil),
+        \\ [x].index(x), [1.0].index(1), [1, 2].index(2) { true }, [].index(1), [1, 2, 3].find_index(3),
+        \\ [4, 5].find_index { |v| v == 5 }, t { [1, 2].index(1, 2) }].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[1, nil, 1, nil, 0, 0, 0, 1, nil, 2, 1, [ArgumentError, "wrong number of arguments (given 2, expected 0..1)"]]
+    , v.cast(RString).slice());
+}
+
+test "Array#clear empties the array in place, and a frozen one raises even when empty" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\a = [1, 2, 3]
+        \\b = a.clear
+        \\r = [a.dup, b.equal?(a), a.size]
+        \\a << 4
+        \\c = [1, 2]
+        \\c.shift
+        \\c.clear
+        \\c.push(9)
+        \\f = [[1].freeze, [].freeze].map do |x|
+        \\  x.clear
+        \\rescue FrozenError => e
+        \\  e.class
+        \\end
+        \\[r, a, c, f].inspect
+    );
+    try testing.expectEqualStrings("[[[], true, 0], [4], [9], [FrozenError, FrozenError]]", v.cast(RString).slice());
 }
 
 test "Array#compact drops only nils, into a new plain Array" {

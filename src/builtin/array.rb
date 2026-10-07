@@ -151,6 +151,34 @@ class Array
     true
   end
 
+  #: (?untyped) ?{ (untyped) -> boolish } -> Integer?
+  def index *args
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..1)" if args.size > 1
+    i = 0
+    if args.size == 1
+      obj = args[0]
+      until i >= length
+        item = self[i]
+        return i if item.equal?(obj) || item == obj
+        i = i.saturating_succ
+      end
+    else
+      raise NotImplementedError, "Array#index without a block needs Enumerator" unless block_given?
+      until i >= length
+        return i if yield(self[i])
+        i = i.saturating_succ
+      end
+    end
+    nil
+  end
+
+  alias find_index index
+
+  #: () -> Array
+  def clear
+    Primitive.rb_ary_set_len(self, 0)
+  end
+
   #: () -> Array
   def compact
     out = []

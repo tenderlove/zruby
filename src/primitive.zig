@@ -53,6 +53,7 @@ pub const Builtin = struct {
 pub const table = [_]Builtin{
     Builtin.of("address_of", addressOf, .top),
     Builtin.of("rb_builtin_ary_push", RArray.arrayPush, .top),
+    Builtin.of("rb_ary_set_len", RArray.builtinArySetLen, .initOne(.array)),
     Builtin.of("rb_builtin_io_write", io.builtinIoWrite, .top),
     Builtin.of("rb_builtin_io_read", io.builtinIoRead, .top),
     Builtin.of("rb_builtin_io_close", io.builtinIoClose, .top),

@@ -8,6 +8,10 @@ const Runtime = runtime.Runtime;
 const Error = runtime.Error;
 const RClass = @import("class.zig").RClass;
 const RString = @import("string.zig").RString;
+const RArray = @import("array.zig").RArray;
+const ArrayBuffer = @import("array.zig").ArrayBuffer;
+const RISeq = @import("iseq.zig").RISeq;
+const SymbolTable = @import("symbol.zig").SymbolTable;
 
 pub const RException = struct {
     header: ObjectHeader,
@@ -15,7 +19,9 @@ pub const RException = struct {
     /// A `String`, or `nil` when raised without one.
     message: Value,
     path: Value = Value.qnil,
-    /// `ArrayBuffer` of interleaved `[iseq, pc, node_id]` triples, or `nil`
+    /// `nil` until raised; then an `ArrayBuffer` of interleaved `[iseq, pc, node_id]`
+    /// triples, which `Exception#backtrace` turns into an Array of Strings and
+    /// caches here in their place.
     backtrace: Value = Value.qnil,
 
     const ivar_bits: ObjectHeader.Bits = .{
@@ -70,6 +76,7 @@ pub const RException = struct {
         try rt.defineAllocFunc(rt.cException, exceptionAlloc);
         try rt.defineMethod(rt.cException, "initialize", excInitialize);
         try rt.defineMethod(rt.cException, "message", excMessage);
+        try rt.defineMethod(rt.cException, "backtrace", excBacktrace);
         try rt.defineMethod(rt.eLoadError, "path", loadErrorPath);
         try rt.defineMethod(rt.mKernel, "raise", kernelRaise);
     }
@@ -96,6 +103,41 @@ pub const RException = struct {
         }
         rt.heap.writeRef(recv, &recv.cast(RException).message, if (args.len == 1) args[0] else Value.qnil);
         return Value.qnil;
+    }
+
+    fn excBacktrace(rt: *Runtime, recv: Value) Error!Value {
+        const bt = recv.cast(RException).backtrace;
+        if (!bt.isHeapObject() or bt.isArray()) return bt;
+
+        const scope = rt.newScope();
+        defer scope.release();
+        const exc = scope.holdRef(recv);
+        const count = bt.cast(ArrayBuffer).slice().len / 3;
+        const out = scope.hold(RArray, try RArray.init(rt, count, rt.cArray));
+
+        var line: std.Io.Writer.Allocating = .init(rt.mem);
+        defer line.deinit();
+        for (0..count) |i| {
+            // Re-read each pass: the String below can move the frames.
+            const frames = exc.get().cast(RException).backtrace.cast(ArrayBuffer).slice();
+            line.clearRetainingCapacity();
+            writeFrame(&line.writer, &rt.symbols, frames[i * 3], frames[i * 3 + 1]) catch return error.OutOfMemory;
+            const str = try rt.newString(line.written());
+            out.ptr().pushPresized(rt.heap, str);
+        }
+        rt.heap.writeRef(exc.get(), &exc.get().cast(RException).backtrace, out.get());
+        return out.get();
+    }
+
+    /// One frame as CRuby prints it: `path:line:in 'name'`.
+    pub fn writeFrame(w: *std.Io.Writer, syms: *const SymbolTable, iseq_v: Value, pc_v: Value) std.Io.Writer.Error!void {
+        const iseq = iseq_v.cast(RISeq);
+        const mname = syms.nameOf(iseq.name);
+        if (iseq.positionAt(@intCast(pc_v.toInt()))) |pos| {
+            try w.print("{s}:{d}:in '{s}'", .{ syms.nameOf(pos.path), pos.line, mname });
+        } else {
+            try w.print("?:in '{s}'", .{mname});
+        }
     }
 
     /// `Exception#message`.
@@ -166,7 +208,6 @@ pub const RException = struct {
 
 const testing = std.testing;
 const Process = @import("process.zig").Process;
-const RArray = @import("array.zig").RArray;
 
 test "LoadError is under ScriptError, out of reach of a bare rescue" {
     const mem = testing.allocator;
@@ -542,4 +583,26 @@ test "SystemExit carries a status, is not a StandardError, and exit raises it" {
     try testing.expectEqualStrings(
         \\[["SystemExit", 3, "SystemExit", 0, 1, "x", true, false], [4, "exit"], [1, "exit"], :not_standard, [TypeError, "no implicit conversion of String into Integer"], [ArgumentError, "wrong number of arguments (given 2, expected 0..1)"]]
     , v.cast(RString).slice());
+}
+
+test "Exception#backtrace is nil until raised, then one String per frame, built once" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\def inner = raise("boom")
+        \\def outer = inner
+        \\fresh = RuntimeError.new("x").backtrace
+        \\e = begin
+        \\  outer
+        \\rescue => ex
+        \\  ex
+        \\end
+        \\bt = e.backtrace
+        \\GC.start
+        \\[fresh, bt.size, bt.all? { |l| l.is_a?(String) }, e.backtrace.equal?(bt),
+        \\ bt[0].end_with?(":1:in 'inner'"), bt[1].end_with?(":2:in 'outer'")].inspect
+    );
+    try testing.expectEqualStrings("[nil, 3, true, true, true, true]", v.cast(RString).slice());
 }

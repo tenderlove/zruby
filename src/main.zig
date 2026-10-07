@@ -19,6 +19,7 @@ const object = @import("object.zig");
 const RException = @import("exception.zig").RException;
 const RISeq = @import("iseq.zig").RISeq;
 const ArrayBuffer = @import("array.zig").ArrayBuffer;
+const RArray = @import("array.zig").RArray;
 const Value = @import("value.zig").Value;
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
@@ -430,10 +431,14 @@ fn showUncaught(w: *std.Io.Writer, exc: Value, syms: *SymbolTable, path: []const
     // CRuby form: the top frame prefixes the message line, the rest follow as
     // `from` lines. With no captured frames, fall back to the script path.
     const bt = exc.cast(RException).backtrace;
-    const frames: []Value = if (bt.isHeapObject()) bt.cast(ArrayBuffer).slice() else &.{};
+    // Already formatted, if the program asked for `backtrace` before it got here.
+    const lines: []Value = if (bt.isArray()) bt.cast(RArray).slice() else &.{};
+    const frames: []Value = if (bt.isHeapObject() and !bt.isArray()) bt.cast(ArrayBuffer).slice() else &.{};
 
-    if (frames.len >= 3) {
-        try writeFrame(w, syms, frames[0], frames[1], frames[2]);
+    if (lines.len >= 1) {
+        try w.print("{s}: ", .{lines[0].cast(RString).slice()});
+    } else if (frames.len >= 3) {
+        try RException.writeFrame(w, syms, frames[0], frames[1]);
         try w.print(": ", .{});
     } else {
         try w.print("{s}: ", .{path});
@@ -444,11 +449,14 @@ fn showUncaught(w: *std.Io.Writer, exc: Value, syms: *SymbolTable, path: []const
         try w.print("{s} ({s})\n", .{ name, name });
     }
 
+    if (lines.len > 1) for (lines[1..]) |l| {
+        try w.print("\tfrom {s}\n", .{l.cast(RString).slice()});
+    };
     // Frames are (iseq, pc, node_id) triples.
     var i: usize = 3;
     while (i + 2 < frames.len) : (i += 3) {
         try w.print("\tfrom ", .{});
-        try writeFrame(w, syms, frames[i], frames[i + 1], frames[i + 2]);
+        try RException.writeFrame(w, syms, frames[i], frames[i + 1]);
         try w.print("\n", .{});
     }
 }
@@ -456,16 +464,6 @@ fn showUncaught(w: *std.Io.Writer, exc: Value, syms: *SymbolTable, path: []const
 /// One backtrace frame, CRuby-style: `file:line:in 'name'`. `iseq_v`/`pc_v`/`node_v`
 /// are a triple from the exception's captured snapshot; `node_v` is the Prism node id
 /// the pc came from (0 for none), kept for a future column-accurate error diagram.
-fn writeFrame(w: *std.Io.Writer, syms: *const SymbolTable, iseq_v: Value, pc_v: Value, node_v: Value) !void {
-    _ = node_v;
-    const iseq = iseq_v.cast(RISeq);
-    const mname = syms.nameOf(iseq.name);
-    if (iseq.positionAt(@intCast(pc_v.toInt()))) |pos| {
-        try w.print("{s}:{d}:in '{s}'", .{ syms.nameOf(pos.path), pos.line, mname });
-    } else {
-        try w.print("?:in '{s}'", .{mname});
-    }
-}
 
 /// One sentence per way `VM.eval` can give up, so hitting a limit of the VM reads as a
 /// limit and not as a Zig stack trace. Exhaustive on purpose: a new `VM.Error` case
