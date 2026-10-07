@@ -28,9 +28,11 @@ const build_options = @import("build_options");
 const load = @import("load.zig");
 const symbol = @import("symbol.zig");
 const SymbolTable = symbol.SymbolTable;
+const Profiler = @import("profiler.zig").Profiler;
 
 const SubCommands = enum {
     run,
+    profile,
     compile,
 };
 
@@ -88,7 +90,8 @@ pub fn main(init: std.process.Init) !void {
 
     const command = res.positionals[0] orelse return error.MissingCommand;
     switch (command) {
-        .run => try runMain(init.io, init.gpa, init.minimal.environ, &iter),
+        .run => try runMain(init.io, init.gpa, init.minimal.environ, &iter, false),
+        .profile => try runMain(init.io, init.gpa, init.minimal.environ, &iter, true),
         .compile => try runCompile(init.io, init.gpa, init.minimal.environ, &iter),
     }
 }
@@ -214,12 +217,22 @@ fn printVersion(io: std.Io) !void {
     try w.flush();
 }
 
-fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, iter: *std.process.Args.Iterator) !void {
+/// `run`, or with `profile` set, `profile`: the same program run under the sampling
+/// profiler, which writes its samples out once the program and its `at_exit` handlers
+/// are done.
+fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, iter: *std.process.Args.Iterator, comptime profile: bool) !void {
     const params = comptime clap.parseParamsComptime(
         \\-h, --help       Display this help and exit.
         \\-v, --verbose    Print the version banner and run with $VERBOSE set to true.
         \\-e, --eval <str>... Execute the given Ruby code instead of a file; may be repeated.
         \\-I <str>...      Add directories to $LOAD_PATH; colon-delimited, may be repeated.
+        \\
+    ++ (if (profile)
+        \\-o, --out <str>  Where to write the profile (default zruby-profile.json).
+        \\-i, --interval <usize> Microseconds between samples (default 1000).
+        \\
+    else
+        "") ++
         \\<str>            Ruby file to run (omit when using -e).
         \\
     );
@@ -323,6 +336,12 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
     var e: E = .{ .io = io, .label = label };
     const data = Value.fromRaw(@intFromPtr(&e));
 
+    const profiler = if (profile) try Profiler.init(gpa, vm.vm.rt, vm.interpreter, .cli, .{
+        .interval_ns = (res.args.interval orelse 1000) * std.time.ns_per_us,
+    }) else {};
+    defer if (profile) profiler.deinit();
+    if (profile) try profiler.start();
+
     // `at_exit` handlers below run Ruby
     const scope = vm.newScope();
     defer scope.release();
@@ -330,8 +349,30 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
 
     const handlers_ok = vm.runEndProcs(E.report, data);
 
+    if (profile) {
+        profiler.stop();
+        try writeProfile(io, profiler, res.args.out orelse "zruby-profile.json");
+    }
+
     if (e.raised) e.print(&e.rt.?.symbols, failure.get());
     if (e.raised or !handlers_ok) std.process.exit(1);
+}
+
+fn writeProfile(io: std.Io, profiler: *Profiler, path: []const u8) !void {
+    if (profiler.failed) |err| {
+        std.log.warn("profiler stopped early: {s}", .{@errorName(err)});
+    }
+    const file = try std.Io.Dir.cwd().createFile(io, path, .{});
+    defer file.close(io);
+    var buf: [64 * 1024]u8 = undefined;
+    var fw = file.writer(io, &buf);
+    try profiler.writeJson(&fw.interface);
+    try fw.interface.flush();
+
+    var ebuf: [256]u8 = undefined;
+    var efw = std.Io.File.stderr().writerStreaming(io, &ebuf);
+    try efw.interface.print("profile written to {s}\n", .{path});
+    try efw.interface.flush();
 }
 
 /// Report an exception that reached the top of the program: CRuby's

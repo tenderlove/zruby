@@ -124,6 +124,8 @@ pub const Runtime = struct {
 
     scheduler: Scheduler = .{},
 
+    profiler: ?*Profiler = null,
+
     /// The host's `std.Io`
     io: std.Io = undefined,
 
@@ -1847,6 +1849,10 @@ pub const Runtime = struct {
     }
 
     pub fn deinit(self: *Runtime) void {
+        if (self.profiler) |p| {
+            p.stop();
+            p.deinit();
+        }
         self.deinitRoots();
         // Frees the registry array only; the ECs it points at are owned by the VM
         // (main_ec) and by their fibers.
@@ -1857,6 +1863,7 @@ pub const Runtime = struct {
 };
 
 const class_mod = @import("class.zig");
+const Profiler = @import("profiler.zig").Profiler;
 const testing = std.testing;
 const Process = @import("process.zig").Process;
 

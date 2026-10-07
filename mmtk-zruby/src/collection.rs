@@ -1,5 +1,6 @@
 use crate::{
     block_until_gc_done, global_mutator, mark_as_gc_worker, mmtk_instance, zruby_finalize_object,
+    zruby_gc_begin, zruby_gc_end,
     signal_gc_done, ZRubyVM, TOTAL_GC_TIME_NS,
 };
 use std::sync::atomic::Ordering;
@@ -23,6 +24,9 @@ impl Collection<ZRubyVM> for VMCollection {
     where
         F: FnMut(&'static mut Mutator<ZRubyVM>),
     {
+        // Before the first root is read: a profiler sample walking the mutator's
+        // stack from another thread must finish first, and none may start after.
+        unsafe { zruby_gc_begin() };
         // The one mutator is already stopped (parked in `block_for_gc`). Hand it
         // to MMTk so its stack — ZRuby's registered VM roots — can be scanned.
         mutator_visitor(global_mutator());
@@ -48,6 +52,7 @@ impl Collection<ZRubyVM> for VMCollection {
         {
             unsafe { zruby_finalize_object(object.to_raw_address().as_usize()) };
         }
+        unsafe { zruby_gc_end() };
         signal_gc_done();
     }
 

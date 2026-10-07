@@ -1,4 +1,5 @@
 const std = @import("std");
+const sampler = @import("../sampler.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const Value = @import("../value.zig").Value;
@@ -509,6 +510,10 @@ pub const Gc = struct {
         std.debug.assert(!self.in_collection);
         self.in_collection = true;
         defer self.in_collection = false;
+        // Collecting on the interpreter thread means a paused interpreter is a frozen
+        // heap anyway; this only labels the samples that land here.
+        sampler.gcBegin();
+        defer sampler.gcEnd();
 
         // Every collection lands here — an allocation-driven one, `gc_stress`, and
         // `collectRegistered` alike — so this is the one place the clock belongs.

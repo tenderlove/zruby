@@ -21,6 +21,10 @@ class Thread
     Primitive.rb_thread_join(self)
   end
 
+  def backtrace
+    Primitive.rb_thread_backtrace(self)
+  end
+
   # Give another runnable thread a chance to run.
   def self.pass
     Primitive.rb_thread_pass

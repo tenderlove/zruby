@@ -120,6 +120,34 @@ pub const RThread = struct {
         return t.result;
     }
 
+    pub fn backtracePrimitive(rt: *Runtime, recv: Value) Error!Value {
+        const th = try castThread(rt, recv);
+        const ts = th.state orelse return Value.qnil;
+        if (ts.status == .finished) return Value.qnil;
+
+        const infos = try interp.resolveStack(rt.mem, ts.ec);
+        defer rt.mem.free(infos);
+
+        const scope = rt.newScope();
+        defer scope.release();
+        const ary = scope.hold(RArray, try RArray.init(rt, infos.len, rt.cArray));
+
+        for (infos, 0..) |info, i| {
+            var at = info;
+            var j = i;
+            while (at.path == null and j + 1 < infos.len) : (j += 1) at = infos[j + 1];
+            const line = try std.fmt.allocPrint(rt.mem, "{s}:{d}:in '{s}'", .{
+                if (at.path) |p| rt.id2name(p) else "?",
+                at.line orelse 0,
+                rt.id2name(info.name),
+            });
+            defer rt.mem.free(line);
+            const str = try rt.newString(line);
+            ary.ptr().pushPresized(rt.heap, str);
+        }
+        return ary.get();
+    }
+
     /// `Thread.pass`'s Primitive: yield to another runnable thread.
     pub fn passPrimitive(rt: *Runtime) Error!Value {
         rt.scheduler.pass();
@@ -140,6 +168,7 @@ pub const ThreadState = struct {
     body: Value = Value.absent,
 
     status: Status = .runnable,
+    serial: u32 = 0,
     next: ?*ThreadState = null,
     waiting_on: ?*ThreadState = null,
     waiting_fd: i32 = -1,
@@ -505,6 +534,76 @@ test "a thread allocating heavily keeps its EC rooted across collections" {
         try buf.appendSlice(mem, std.fmt.bufPrint(&tmp, "{d}", .{n}) catch unreachable);
     }
     try testing.expectEqualStrings(buf.items, result.cast(RString).slice());
+}
+
+/// `<internal:...>` frames are expected without their line, which moves whenever the
+/// builtin source is edited.
+fn expectBacktrace(expected: []const []const u8, bt: Value) !void {
+    const lines = bt.cast(RArray).slice();
+    try testing.expectEqual(expected.len, lines.len);
+    for (expected, lines) |want, got_v| {
+        const got = got_v.cast(RString).slice();
+        if (std.mem.startsWith(u8, got, "<internal:")) {
+            const close = std.mem.indexOfScalar(u8, got, '>').? + 1;
+            const in = std.mem.indexOf(u8, got, ":in ").?;
+            var buf: [256]u8 = undefined;
+            const stripped = try std.fmt.bufPrint(&buf, "{s}{s}", .{ got[0..close], got[in..] });
+            try testing.expectEqualStrings(want, stripped);
+        } else {
+            try testing.expectEqualStrings(want, got);
+        }
+    }
+}
+
+test "Thread#backtrace of the current thread walks through blocks and natives" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const bt = try vm.evalStringWithPath(mem, "bt.rb",
+        \\def a = b
+        \\def b
+        \\  [1].map { |x| c }
+        \\end
+        \\def c = Thread.current.backtrace
+        \\a.first
+    );
+    try expectBacktrace(&.{
+        "<internal:thread>:in 'backtrace'",
+        "bt.rb:5:in 'c'",
+        "bt.rb:3:in 'block'",
+        "<internal:array>:in 'map'",
+        "bt.rb:3:in 'b'",
+        "bt.rb:1:in 'a'",
+        "bt.rb:6:in 'main'",
+    }, bt);
+}
+
+test "Thread#backtrace of a parked thread ends where it parked; nil once finished" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const bt = try vm.evalStringWithPath(mem, "bt.rb",
+        \\def deep(n, r) = n == 0 ? r.read : deep(n - 1, r)
+        \\r, w = IO.pipe
+        \\t = Thread.new { deep(2, r) }
+        \\Thread.pass
+        \\bt = t.backtrace
+        \\w.write "x"
+        \\w.close
+        \\t.join
+        \\[bt, t.backtrace]
+    );
+    const pair = bt.cast(RArray).slice();
+    try expectBacktrace(&.{
+        "<internal:io>:in 'read'",
+        "bt.rb:1:in 'deep'",
+        "bt.rb:1:in 'deep'",
+        "bt.rb:1:in 'deep'",
+        "bt.rb:3:in 'block'",
+    }, pair[0]);
+    try testing.expectEqual(Value.qnil, pair[1]);
 }
 
 test "Process.clock_gettime answers a monotonic clock that does not go backwards" {

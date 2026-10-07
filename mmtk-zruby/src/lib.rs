@@ -190,4 +190,9 @@ extern "C" {
     /// object's `DataType.free`). Called at the end of a collection, from
     /// `Collection::resume_mutators`, while the mutator is still parked.
     pub(crate) fn zruby_finalize_object(object: usize);
+    /// Bracket a collection for the sampling profiler (`src/sampler.zig`): `begin`
+    /// before anything is scanned or moved (it may briefly wait out a stack walk in
+    /// progress), `end` once finalizers have run and the heap is the mutator's again.
+    pub(crate) fn zruby_gc_begin();
+    pub(crate) fn zruby_gc_end();
 }

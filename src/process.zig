@@ -18,9 +18,11 @@ const builtins = @import("builtins.zig");
 const Gc = @import("gc.zig").Gc;
 const Heap = @import("heap.zig").Heap;
 const handle = @import("handle.zig");
+const sampler = @import("sampler.zig");
 
 pub const Process = struct {
     vm: *VM,
+    interpreter: sampler.Target,
 
     pub fn init(mem: std.mem.Allocator) !*Process {
         if (!@import("builtin").is_test) @compileError("use initWithEnviron outside tests");
@@ -51,7 +53,7 @@ pub const Process = struct {
         rt.io = io;
 
         const vm = try VM.initWithEnviron(mem, rt);
-        self.* = .{ .vm = vm };
+        self.* = .{ .vm = vm, .interpreter = sampler.Target.current() };
         rt.vm = vm;
 
         try rt.bootstrap(environ);
@@ -66,6 +68,14 @@ pub const Process = struct {
     pub fn deinit(self: *Process, mem: std.mem.Allocator) void {
         self.vm.deinit(mem);
         mem.destroy(self);
+    }
+
+    pub fn captureStacks(self: *Process, buf: *sampler.StackBuffer) !sampler.Snapshot {
+        return sampler.capture(&self.vm.rt.scheduler, self.interpreter, buf);
+    }
+
+    pub fn symbolName(self: *Process, id: SymbolId) []const u8 {
+        return self.vm.rt.id2name(id);
     }
 
     pub fn getVm(self: *Process) *VM {

@@ -30,6 +30,8 @@ pub const Scheduler = struct {
 
     reactor: Reactor = .{},
 
+    next_serial: u32 = 0,
+
     /// Register the main thread as thread 0. Called at VM init, before bootstrap, so the
     /// main EC is a root from the first allocation. Its `Thread` object is wired later.
     pub fn setMain(self: *Scheduler, main: *ThreadState) void {
@@ -64,6 +66,8 @@ pub const Scheduler = struct {
             .body = Value.absent,
         };
         coroutine.initialize(&ts.context, threadEntry, cstack.usable);
+        ts.serial = self.next_serial;
+        self.next_serial += 1;
         self.link(ts);
         return ts;
     }
