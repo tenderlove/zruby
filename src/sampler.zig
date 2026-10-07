@@ -9,13 +9,34 @@ const ThreadState = @import("thread.zig").ThreadState;
 var gc_active = std.atomic.Value(bool).init(false);
 var sampling = std.atomic.Value(bool).init(false);
 
+pub const GcLog = struct {
+    mem: std.mem.Allocator,
+    pauses: std.ArrayList(Pause) = .empty,
+    began_ns: u64 = 0,
+
+    pub const Pause = struct { start_ns: u64, end_ns: u64 };
+
+    pub fn deinit(self: *GcLog) void {
+        self.pauses.deinit(self.mem);
+    }
+};
+
+var gc_log = std.atomic.Value(?*GcLog).init(null);
+
+pub fn logGc(log: ?*GcLog) void {
+    gc_log.store(log, .seq_cst);
+}
+
 pub fn gcBegin() void {
+    if (gc_log.load(.acquire)) |log| log.began_ns = monotonicNs();
     gc_active.store(true, .seq_cst);
     while (sampling.load(.seq_cst)) std.atomic.spinLoopHint();
 }
 
 pub fn gcEnd() void {
     gc_active.store(false, .seq_cst);
+    // A pause the log has no room for is lost; the samples still show it.
+    if (gc_log.load(.acquire)) |log| log.pauses.append(log.mem, .{ .start_ns = log.began_ns, .end_ns = monotonicNs() }) catch {};
 }
 
 export fn zruby_gc_begin() callconv(.c) void {
