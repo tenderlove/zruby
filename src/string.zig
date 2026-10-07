@@ -468,18 +468,28 @@ pub const RString = struct {
         return substr(rt, recv, off, w.charLen(bytes[off..]));
     }
 
-    /// `Primitive.rb_str_start_with_p(str, prefix)`, CRuby's `rb_str_start_with` for
-    /// one String prefix: its bytes lead `str`'s and stop on one of `str`'s
-    /// character boundaries, so `"é"` does not start with its first byte.
-    pub fn builtinStrStartWithP(rt: *Runtime, str: Value, prefix: Value) Error!Value {
-        _ = try encoding.check(rt, str, prefix);
+    /// `Primitive.rb_str_affix_p(str, affix, at_end)`, CRuby's `rb_str_start_with`
+    /// and `rb_str_end_with` for one String affix: its bytes lead (or trail) `str`'s
+    /// and meet the rest of `str` on a character boundary, so `"é"` neither starts
+    /// nor ends with one of its bytes.
+    pub fn builtinStrAffixP(rt: *Runtime, str: Value, affix: Value, at_end: Value) Error!Value {
+        _ = try encoding.check(rt, str, affix);
         const s = str.cast(RString).slice();
-        const p = prefix.cast(RString).slice();
-        if (p.len > s.len or !std.mem.eql(u8, s[0..p.len], p)) return Value.qfalse;
+        const a = affix.cast(RString).slice();
+        if (a.len > s.len) return Value.qfalse;
         const w = encoding.chars.Walker.init(str.encodingIndex(), str.coderange());
+        if (at_end.isTruthy()) {
+            const off = s.len - a.len;
+            if (!std.mem.eql(u8, s[off..], a)) return Value.qfalse;
+            // Onigmo reads the byte at `off`, so an empty suffix cannot ask.
+            if (w.single or a.len == 0) return Value.qtrue;
+            const head = encoding.onig.c.onigenc_get_left_adjust_char_head(w.enc, s.ptr, s.ptr + off, s.ptr + s.len);
+            return Value.fromBool(head == s.ptr + off);
+        }
+        if (!std.mem.eql(u8, s[0..a.len], a)) return Value.qfalse;
         var i: usize = 0;
-        while (i < p.len) i += w.charLen(s[i..]);
-        return Value.fromBool(i == p.len);
+        while (i < a.len) i += w.charLen(s[i..]);
+        return Value.fromBool(i == a.len);
     }
 
     /// `Primitive.rb_str_set_len(str, len)` — cut `str` to its first `len` bytes in
@@ -1011,6 +1021,28 @@ test "Integer() parses a String strictly and converts everything else" {
     _ = try vm.expectRaises(mem, vm.eArgumentError(), "Integer(\"1\", 37)");
 }
 
+test "end_with? takes Strings only, matched at the back on a character boundary" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\def t
+        \\  yield
+        \\rescue => e
+        \\  [e.class, e.message]
+        \\end
+        \\o = Object.new
+        \\def o.to_str = "lo"
+        \\["hello".end_with?("lo"), "hello".end_with?("x", "llo"), "hello".end_with?(""), "hello".end_with?, "".end_with?(""),
+        \\ "lo".end_with?("hello"), "héllo".end_with?("éllo"), "é".end_with?("\xA9"), "aé".end_with?("é"), "hello".end_with?(o),
+        \\ t { "a".end_with?(1) }, t { "a".end_with?(nil) }, t { "a".end_with?(/a/) }].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[true, true, true, false, true, false, true, false, true, true, [TypeError, "no implicit conversion of Integer into String"], [TypeError, "no implicit conversion of nil into String"], [TypeError, "no implicit conversion of Regexp into String"]]
+    , v.cast(RString).slice());
+}
+
 test "start_with? takes Strings and Regexps, at a character boundary and anchored at the front" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
@@ -1062,6 +1094,30 @@ test "String#[] and Array#[] take a Range, counted in characters for a String" {
     );
     try testing.expectEqualStrings(
         \\["config", "hello", "hell", "config", "hello", "", nil, nil, "", "", "llo.config", "él", "llo", "h", [2, 3], [4, 5], [1, 2], [], nil, [], [2, 3, 4], nil, [2, 3], "hello.config", [RangeError, "bignum too big to convert into 'long'"]]
+    , v.cast(RString).slice());
+}
+
+test "String#ljust pads on the right in characters, repeating and truncating the pad" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\def t
+        \\  yield
+        \\rescue => e
+        \\  [e.class, e.message]
+        \\end
+        \\o = Object.new
+        \\def o.to_int = 6
+        \\s = Object.new
+        \\def s.to_str = "-"
+        \\["abc".ljust(6), "abc".ljust(2), "abc".ljust(-1), "abc".ljust(8, "12"), "abc".ljust(7, "123"), "é".ljust(3, "ü"),
+        \\ "ab".ljust(o, s), "ab".ljust(5.9), "x".freeze.ljust(1).frozen?,
+        \\ t { "a".ljust(3, "") }, t { "a".ljust(nil) }, t { "a".ljust(3, 1) }].inspect
+    );
+    try testing.expectEqualStrings(
+        \\["abc   ", "abc", "abc", "abc12121", "abc1231", "éüü", "ab----", "ab   ", false, [ArgumentError, "zero width padding"], [TypeError, "no implicit conversion of nil into Integer"], [TypeError, "no implicit conversion of Integer into String"]]
     , v.cast(RString).slice());
 }
 

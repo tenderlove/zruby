@@ -116,6 +116,23 @@ class Array
     out
   end
 
+  #: (Array) -> Array
+  def + other
+    other = Primitive.coerce_to(other, :array)
+    out = []
+    i = 0
+    until i >= length
+      out << self[i]
+      i = i.saturating_succ
+    end
+    i = 0
+    until i >= other.length
+      out << other[i]
+      i = i.saturating_succ
+    end
+    out
+  end
+
   #: (*untyped) -> Array
   def push *items
     i = 0

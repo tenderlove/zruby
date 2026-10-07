@@ -700,6 +700,39 @@ test "Array reaches the Enumerable methods it does not specialize" {
     try testing.expectEqual(Value.qtrue, try v.get(11));
 }
 
+test "Array() tries to_ary, then to_a, then wraps the value" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\def t
+        \\  yield
+        \\rescue => e
+        \\  [e.class, e.message]
+        \\end
+        \\a = Object.new
+        \\def a.to_ary = [1, 2]
+        \\b = Object.new
+        \\def b.to_a = [3]
+        \\c = Object.new
+        \\def c.to_ary = nil
+        \\def c.to_a = [4]
+        \\d = Object.new
+        \\def d.to_ary = nil
+        \\e = Object.new
+        \\def e.to_ary = 5
+        \\f = Object.new
+        \\def f.to_a = "x"
+        \\x = [9]
+        \\[Array(nil), Array([1]), Array(x).equal?(x), Array(1), Array("ab"), Array(:s), Array(a), Array(b), Array(c),
+        \\ Array(d).size, t { Array(e) }, t { Array(f) }, t { Object.new.Array(1) }.first].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[[], [1], true, [1], ["ab"], [:s], [1, 2], [3], [4], 1, [TypeError, "can't convert Object into Array (Object#to_ary gives Integer)"], [TypeError, "can't convert Object into Array (Object#to_a gives String)"], NoMethodError]
+    , v.cast(RString).slice());
+}
+
 test "Array#join concatenates with the separator, flattening nested arrays" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);

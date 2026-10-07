@@ -367,7 +367,7 @@ module Enumerable
   alias reduce inject
 end
 
-# `each` plus this module is the whole contract, and both of these have `each`.
+# `each` plus this module is the whole contract, and all of these have `each`.
 # Hash could join them now that `Hash#each` packs the pair for a one-parameter
 # block; it is left out only because that widens Hash's method surface.
 class Array
@@ -375,5 +375,9 @@ class Array
 end
 
 class Set
+  include Enumerable
+end
+
+class Range
   include Enumerable
 end

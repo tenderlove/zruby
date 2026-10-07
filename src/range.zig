@@ -34,7 +34,7 @@ pub const RRange = struct {
         return rv;
     }
 
-    /// `Range#begin` / `#first`
+    /// `Range#begin`
     fn rangeBegin(_: *Runtime, recv: Value) Error!Value {
         return recv.cast(Self).begin;
     }
@@ -66,7 +66,6 @@ pub const RRange = struct {
 
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineMethod(rt.cRange, "begin", rangeBegin);
-        try rt.defineMethod(rt.cRange, "first", rangeBegin);
         try rt.defineMethod(rt.cRange, "end", rangeEnd);
         try rt.defineMethod(rt.cRange, "last", rangeEnd);
         try rt.defineMethod(rt.cRange, "exclude_end?", rangeExcludeEnd);
@@ -116,5 +115,41 @@ test "Range#include? is cover? when an end is numeric, and === is cover? always"
     );
     try testing.expectEqualStrings(
         \\[true, false, true, false, true, true, true, true, false, false, false, true, true, [TypeError, "cannot determine inclusion in beginless/endless ranges"], true, true, true]
+    , v.cast(RString).slice());
+}
+
+test "Range is Enumerable over each, counting Integers and walking anything else with succ" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\def t
+        \\  yield
+        \\rescue => e
+        \\  [e.class, e.message]
+        \\end
+        \\class V
+        \\  attr_reader :n
+        \\  def initialize n
+        \\    @n = n
+        \\  end
+        \\  def succ = V.new(@n + 1)
+        \\  def <=> o
+        \\    @n <=> o.n
+        \\  end
+        \\  def inspect = "v#{@n}"
+        \\end
+        \\out = []
+        \\rr = (1..4)
+        \\r = rr.each { |i| out << i }
+        \\[out, r.equal?(rr), (1...4).to_a, (1..2.5).to_a, (3..1).to_a, Array(1..3), (1..10).select { |x| x.even? },
+        \\ (1..4).map { |x| x * 2 }, (1..4).inject(:+), (1..4).min, (1..4).count,
+        \\ (V.new(1)..V.new(3)).to_a, (V.new(1)...V.new(3)).to_a, (V.new(3)..V.new(1)).to_a,
+        \\ (1..).first(3), (1..4).first, (1...1).first(2), t { (..4).first },
+        \\ t { (1.0..2).to_a }, t { (1..).to_a }, t { (..3).each { } }].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[[1, 2, 3, 4], true, [1, 2, 3], [1, 2], [], [1, 2, 3], [2, 4, 6, 8, 10], [2, 4, 6, 8], 10, 1, 4, [v1, v2, v3], [v1, v2], [], [1, 2, 3], 1, [], [RangeError, "cannot get the first element of beginless range"], [TypeError, "can't iterate from Float"], [RangeError, "cannot convert endless range to an array"], [TypeError, "can't iterate from NilClass"]]
     , v.cast(RString).slice());
 }

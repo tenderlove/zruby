@@ -93,5 +93,25 @@ module Kernel
     n
   end
 
-  private :Integer
+  #: (untyped) -> Array
+  def Array arg
+    return arg if Primitive.rb_builtin_is_array(arg)
+    if Primitive.rb_respond_to(arg, :to_ary)
+      res = arg.to_ary
+      return res if Primitive.rb_builtin_is_array(res)
+      unless res.nil?
+        raise TypeError, "can't convert #{arg.class} into Array (#{arg.class}#to_ary gives #{res.class})"
+      end
+    end
+    if Primitive.rb_respond_to(arg, :to_a)
+      res = arg.to_a
+      return res if Primitive.rb_builtin_is_array(res)
+      unless res.nil?
+        raise TypeError, "can't convert #{arg.class} into Array (#{arg.class}#to_a gives #{res.class})"
+      end
+    end
+    [arg]
+  end
+
+  private :Integer, :Array
 end

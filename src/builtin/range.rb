@@ -1,4 +1,58 @@
 class Range
+  #: () ?{ (untyped) -> void } -> Range
+  def each
+    raise NotImplementedError, "Range#each without a block needs Enumerator" unless block_given?
+    b = self.begin
+    e = self.end
+    if b.is_a?(Integer) && (e.nil? || e.is_a?(Numeric))
+      i = b
+      if e.nil?
+        while true
+          yield i
+          i = i.succ
+        end
+      elsif exclude_end?
+        while i < e
+          yield i
+          i = i.succ
+        end
+      else
+        while i <= e
+          yield i
+          i = i.succ
+        end
+      end
+      return self
+    end
+
+    raise TypeError, "can't iterate from #{b.class}" unless b.respond_to?(:succ)
+    v = b
+    while true
+      unless e.nil?
+        c = v <=> e
+        break if c.nil? || c > 0
+        break if c == 0 && exclude_end?
+      end
+      yield v
+      break if c == 0
+      v = v.succ
+    end
+    self
+  end
+
+  #: (*untyped) -> untyped
+  def first *args
+    raise RangeError, "cannot get the first element of beginless range" if self.begin.nil?
+    return self.begin if args.size == 0
+    super
+  end
+
+  #: () -> Array
+  def to_a
+    raise RangeError, "cannot convert endless range to an array" if self.end.nil?
+    super
+  end
+
   #: (untyped) -> bool
   def cover? val
     raise NotImplementedError, "Range#cover? with a Range" if val.is_a?(Range)

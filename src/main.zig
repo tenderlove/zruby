@@ -293,6 +293,15 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
     }
     while (iter.next()) |arg| try vm.pushArgv(arg);
 
+    // `$0` is the script path as given, or "-e"; `$PROGRAM_NAME` shares the String.
+    {
+        const scope = vm.newScope();
+        defer scope.release();
+        const name = scope.holdRef(try vm.newString(label));
+        try vm.globalSet(try vm.intern("$0"), name.get());
+        try vm.globalSet(try vm.intern("$PROGRAM_NAME"), name.get());
+    }
+
     // `-v` with a program, like `ruby -v file.rb`: print the banner first, then run
     // with `$VERBOSE` true (its boot default is false). Ordered before `eval` so the
     // banner precedes any output the program itself produces.

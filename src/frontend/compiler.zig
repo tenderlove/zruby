@@ -2284,6 +2284,7 @@ pub const Compiler = struct {
             .{ "int", CoerceTag{ .atom = .fixnum } },
             .{ "str", CoerceTag{ .atom = .string, .helper = "coerce_to_str" } },
             .{ "long", CoerceTag{ .atom = .fixnum, .helper = "coerce_to_long" } },
+            .{ "array", CoerceTag{ .atom = .array, .helper = "coerce_to_array" } },
         });
         return tags.get(tag);
     }

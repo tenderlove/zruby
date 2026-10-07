@@ -42,6 +42,18 @@ class RubyVM::FrozenCore
     res
   end
 
+  def coerce_to_array obj
+    unless Primitive.rb_respond_to(obj, :to_ary)
+      desc = obj.nil? || obj == true || obj == false ? obj.inspect : obj.class
+      raise TypeError, "no implicit conversion of #{desc} into Array"
+    end
+    res = obj.to_ary
+    unless Primitive.rb_builtin_is_array(res)
+      raise TypeError, "can't convert #{obj.class} into Array (#{obj.class}#to_ary gives #{res.class})"
+    end
+    res
+  end
+
   def coerce_to_long obj
     if obj.is_a?(Float)
       i = obj.to_i

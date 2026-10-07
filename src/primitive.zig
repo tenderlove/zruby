@@ -72,7 +72,7 @@ pub const table = [_]Builtin{
     Builtin.of("rb_int2str", RNumeric.builtinInt2Str, .initOne(.string)),
     Builtin.of("rb_str_to_inum_strict", RString.builtinStrToInumStrict, .initMany(&.{ .fixnum, .bignum, .nil })),
     Builtin.of("rb_str_set_len", RString.builtinStrSetLen, .initOne(.string)),
-    Builtin.of("rb_str_start_with_p", RString.builtinStrStartWithP, .initMany(&.{ .true_, .false_ })),
+    Builtin.of("rb_str_affix_p", RString.builtinStrAffixP, .initMany(&.{ .true_, .false_ })),
     Builtin.of("rb_reg_start_with_p", regexp.RRegexp.builtinRegStartWithP, .initMany(&.{ .true_, .false_ })),
     Builtin.of("rb_builtin_sym_to_s", symToS, .top),
     Builtin.of("rb_sym_proc_lookup", symProcLookup, .top),

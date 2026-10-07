@@ -60,6 +60,22 @@ class String
     out
   end
 
+  #: (Integer, ?String) -> String
+  def ljust width, padstr = " "
+    width = Primitive.coerce_to(width, :long)
+    padstr = Primitive.coerce_to(padstr, :str)
+    raise ArgumentError, "zero width padding" if padstr.empty?
+    out = dup
+    need = width - length
+    plen = padstr.length
+    while need >= plen
+      out << padstr
+      need -= plen
+    end
+    out << padstr[0...need] if need > 0
+    out
+  end
+
   #: () -> bool
   def empty?
     bytesize == 0
@@ -72,9 +88,19 @@ class String
       prefix = prefixes[i]
       if prefix.is_a?(Regexp)
         return true if Primitive.rb_reg_start_with_p(prefix, self)
-      elsif Primitive.rb_str_start_with_p(self, Primitive.coerce_to(prefix, :str))
+      elsif Primitive.rb_str_affix_p(self, Primitive.coerce_to(prefix, :str), false)
         return true
       end
+      i = i.saturating_succ
+    end
+    false
+  end
+
+  #: (*untyped) -> bool
+  def end_with? *suffixes
+    i = 0
+    while i < suffixes.size
+      return true if Primitive.rb_str_affix_p(self, Primitive.coerce_to(suffixes[i], :str), true)
       i = i.saturating_succ
     end
     false
