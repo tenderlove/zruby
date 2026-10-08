@@ -42,6 +42,7 @@ pub const Compiler = struct {
 
     names: std.AutoHashMapUnmanaged(c.pm_constant_id_t, []const u8) = .empty,
     names_owned: bool = true,
+    retired_names: std.ArrayListUnmanaged([]const u8) = .empty,
 
     /// The atom `self` has inside the lexical class currently being compiled, or
     /// null at the top level / inside a module. A plain builtin `def` with no
@@ -124,8 +125,10 @@ pub const Compiler = struct {
         if (self.names_owned) {
             var it = self.names.valueIterator();
             while (it.next()) |name| allocator.free(name.*);
+            for (self.retired_names.items) |name| allocator.free(name);
         }
         self.names.deinit(allocator);
+        self.retired_names.deinit(allocator);
         allocator.destroy(self);
     }
 
@@ -163,10 +166,14 @@ pub const Compiler = struct {
         cc.origins_owned = false;
 
         // Same for the pooled names, which outlive the compiler for the same reason.
-        const names = try cc.allocator.alloc([]const u8, cc.names.count());
+        const names = try cc.allocator.alloc([]const u8, cc.names.count() + cc.retired_names.items.len);
         var it = cc.names.valueIterator();
         var i: usize = 0;
         while (it.next()) |name| : (i += 1) names[i] = name.*;
+        for (cc.retired_names.items) |name| {
+            names[i] = name;
+            i += 1;
+        }
         root.pooled_names = names;
         cc.names_owned = false;
         return root;
@@ -805,6 +812,117 @@ pub const Compiler = struct {
         return try scope.pushCallWithBlock(recv, scope.name, params.items, block_op, flags);
     }
 
+    /// `eval "literal"`, compiled here instead of parsed at run time: the string is a
+    /// block over this scope, called at once. It sees the enclosing locals as a block
+    /// does, and its own locals stay its own, as an `eval`'s do. A string that does
+    /// not parse raises `SyntaxError` when the `eval` runs, as it would have. Null for
+    /// any other `eval`, which is left to the method.
+    fn compileInlineEval(cc: *Compiler, scope: *Scope, node: *const c.pm_call_node_t) !?*Insn {
+        const argnode = node.*.arguments orelse return null;
+        if (argnode.*.arguments.size != 1) return null;
+        const code = try cc.literalText(argnode.*.arguments.nodes[0]) orelse return null;
+        defer cc.allocator.free(code);
+
+        // What the string can see: this scope's locals and those of the blocks it is
+        // in, up to the method or class body they belong to. Prism wants them
+        // outermost first, and takes the innermost as the string's own, so an empty
+        // one goes last: the string's new locals are its own, the caller's one out.
+        var chain: std.ArrayList(*Scope) = .empty;
+        defer chain.deinit(cc.allocator);
+        var at: ?*Scope = scope;
+        while (at) |sc| {
+            try chain.append(cc.allocator, sc);
+            if (!sc.is_block) break;
+            at = sc.parent;
+        }
+        var opts: c.pm_options_t = std.mem.zeroes(c.pm_options_t);
+        defer c.pm_options_free(&opts);
+        if (!c.pm_options_scopes_init(&opts, chain.items.len + 1)) return error.OutOfMemory;
+        if (!c.pm_options_scope_init(&opts.scopes[chain.items.len], 0)) return error.OutOfMemory;
+        for (chain.items, 0..) |sc, i| {
+            const ps = &opts.scopes[chain.items.len - 1 - i];
+            if (!c.pm_options_scope_init(ps, sc.locals.len)) return error.OutOfMemory;
+            for (sc.locals, 0..) |name, j| c.pm_string_constant_init(&ps.locals[j], name.ptr, name.len);
+        }
+
+        const parser = try prism.Prism.newParserCtx(cc.allocator);
+        parser.init(code, code.len, &opts);
+        defer parser.deinit();
+        const root = parser.parse();
+        defer parser.nodeDestroy(root);
+
+        const outer_path = cc.origins.sources.files.items[@backingInt(cc.file)].path;
+        const label = try std.fmt.allocPrint(cc.allocator, "(eval at {s}:{d})", .{ outer_path, lineOf(cc.parser.start, node.*.base.location.start) });
+        defer cc.allocator.free(label);
+
+        if (parser.parser.error_list.size > 0) {
+            const diag: *const c.pm_diagnostic_t = @ptrCast(@alignCast(parser.parser.error_list.head));
+            const msg = try std.fmt.allocPrint(cc.allocator, "{s}:{d}: {s}", .{
+                label, lineOf(parser.parser.start, diag.*.location.start), std.mem.span(diag.*.message),
+            });
+            defer cc.allocator.free(msg);
+            const fcore = try scope.pushLoadFrozenCore();
+            const text = try scope.pushLoadString(msg, .utf_8);
+            return try scope.pushCall(fcore, "raise_syntax_error", &.{text});
+        }
+
+        // The string's nodes name things through its own parser and sit in its own
+        // source, so compile it with those in place of the file's.
+        const saved_parser = cc.parser;
+        const saved_file = cc.file;
+        const saved_names = cc.names;
+        cc.parser = parser.parser;
+        cc.file = try cc.origins.sources.addFile(cc.allocator, label, code);
+        cc.names = .empty;
+        const eval_cfg = blk: {
+            defer {
+                var it = cc.names.valueIterator();
+                while (it.next()) |name| cc.retired_names.append(cc.allocator, name.*) catch cc.allocator.free(name.*);
+                cc.names.deinit(cc.allocator);
+                cc.parser = saved_parser;
+                cc.file = saved_file;
+                cc.names = saved_names;
+            }
+            var scope_node = try prism.pmNewScopeNode(root);
+            const eval_scope = try cc.compileScopeNode(scope, &scope_node);
+            break :blk try eval_scope.cfg(cc.allocator);
+        };
+
+        const self_op = try scope.readVariable("self", scope.currentBlock());
+        const cref = try scope.readVariable("%cref", scope.currentBlock());
+        const ep = try scope.readVariable("%ep", scope.currentBlock());
+        const blk = try scope.pushMakeBlock(self_op, cref, ep, eval_cfg);
+        try cc.spillLocals(scope);
+        const fcore = try scope.pushLoadFrozenCore();
+        const call = try scope.pushCallWithBlock(fcore, "eval_inline", &.{}, blk, .{});
+        try cc.reloadLocals(scope);
+        return call;
+    }
+
+    /// A string literal's text, if it has no interpolation: a plain string, or the
+    /// pieces a `<<~` heredoc's dedent splits into. Caller frees.
+    fn literalText(cc: *Compiler, node: *const c.pm_node_t) !?[]const u8 {
+        switch (c.PM_NODE_TYPE(node)) {
+            c.PM_STRING_NODE => return try cc.allocator.dupe(u8, prism.Prism.unwrapString(@ptrCast(node))),
+            c.PM_INTERPOLATED_STRING_NODE => {
+                const interp: *const c.pm_interpolated_string_node_t = @ptrCast(node);
+                const parts = interp.*.parts.nodes[0..interp.*.parts.size];
+                for (parts) |part| if (c.PM_NODE_TYPE(part) != c.PM_STRING_NODE) return null;
+                var text: std.ArrayList(u8) = .empty;
+                errdefer text.deinit(cc.allocator);
+                for (parts) |part| try text.appendSlice(cc.allocator, prism.Prism.unwrapString(@ptrCast(part)));
+                return try text.toOwnedSlice(cc.allocator);
+            },
+            else => return null,
+        }
+    }
+
+    /// The 1-based line of `at` in the source starting at `start`.
+    fn lineOf(start: [*c]const u8, at: [*c]const u8) usize {
+        const len = @intFromPtr(at) - @intFromPtr(start);
+        return 1 + std.mem.count(u8, start[0..len], "\n");
+    }
+
     fn compileCallNode(cc: *Compiler, scope: *Scope, node: *const c.pm_call_node_t) !*Insn {
         const method_name = cc.stringFromId(node.*.name);
 
@@ -827,6 +945,10 @@ pub const Compiler = struct {
                     return try scope.pushFixnumAddImm(try cc.compileNode(scope, recv_node), 1, true);
                 }
             }
+        }
+
+        if (node.*.receiver == null and node.*.block == null and std.mem.eql(u8, method_name, "eval")) {
+            if (try cc.compileInlineEval(scope, node)) |value| return value;
         }
 
         // If there's a receiver, compile it. Otherwise we know it's a
@@ -1434,8 +1556,11 @@ pub const Compiler = struct {
 
         const ast_node = node.*.ast_node;
 
+        // A program node with a parent is an inlined `eval` string's body.
+        const eval_body = c.PM_NODE_TYPE(ast_node) == c.PM_PROGRAM_NODE and parent != null;
+
         const scope_name: []const u8 = switch (c.PM_NODE_TYPE(ast_node)) {
-            c.PM_PROGRAM_NODE => "main",
+            c.PM_PROGRAM_NODE => if (eval_body) "eval" else "main",
             c.PM_DEF_NODE => blk: {
                 const cast: *const c.pm_def_node_t = @ptrCast(ast_node);
                 break :blk cc.stringFromId(cast.*.name);
@@ -1461,7 +1586,7 @@ pub const Compiler = struct {
         // to name, and `Integer` becomes more than one atom once bignum lands.
         const self_types: ?TypeSet = if (cc.builtin_table) |_|
             switch (c.PM_NODE_TYPE(ast_node)) {
-                c.PM_PROGRAM_NODE => .initOne(.object),
+                c.PM_PROGRAM_NODE => if (eval_body) cc.method_self_type else .initOne(.object),
                 c.PM_DEF_NODE => blk: {
                     if (prism.annotatedSelfType(cc.parser, ast_node)) |self_type|
                         break :blk type_lattice.typeSetForRbsName(self_type);
@@ -1483,7 +1608,9 @@ pub const Compiler = struct {
         switch (c.PM_NODE_TYPE(ast_node)) {
             c.PM_BLOCK_NODE, c.PM_LAMBDA_NODE => {},
             c.PM_DEF_NODE => cc.method_self_type = self_types,
-            else => cc.method_self_type = null,
+            else => if (!eval_body) {
+                cc.method_self_type = null;
+            },
         }
 
         // Copy the local names
@@ -1499,7 +1626,7 @@ pub const Compiler = struct {
         const scope = try Scope.init(cc.allocator, cc.scope_ids, scope_name, parent, names);
         errdefer scope.deinit();
         scope.is_lambda = c.PM_NODE_TYPE(ast_node) == c.PM_LAMBDA_NODE;
-        scope.is_block = c.PM_NODE_TYPE(ast_node) == c.PM_BLOCK_NODE or scope.is_lambda;
+        scope.is_block = c.PM_NODE_TYPE(ast_node) == c.PM_BLOCK_NODE or scope.is_lambda or eval_body;
         scope.arity.lambda = scope.is_lambda;
         scope.trusted = cc.builtin_table != null;
         try scope.sealBlock(scope.currentBlock());
@@ -4250,4 +4377,49 @@ test "printOrigins annotates each instruction with its position" {
 
     try testing.expect(std.mem.indexOf(u8, out, "; (test):1:4") != null);
     try testing.expect(std.mem.indexOf(u8, out, "; (test):2:0") != null);
+}
+
+test "eval of a literal string is compiled in place, as a block over the caller's locals" {
+    const Process = @import("../process.zig").Process;
+    const RString = @import("../string.zig").RString;
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Reads and writes of the caller's locals, the string's own locals staying its
+    // own, `self`, `return` out of the method, a heredoc, a block inside the string,
+    // and a string that does not parse raising only when it runs.
+    const v = try vm.evalString(mem,
+        \\class Foo
+        \\  def initialize = @v = 3
+        \\  def helper = :h
+        \\  def run
+        \\    x = 10
+        \\    a = eval "x + @v"
+        \\    eval "x = 20"
+        \\    b = eval "helper"
+        \\    eval "fresh = 1"
+        \\    [a, x, b, defined?(fresh)]
+        \\  end
+        \\  def early
+        \\    eval "return :from_eval"
+        \\    :not_reached
+        \\  end
+        \\end
+        \\def bad(flag)
+        \\  eval "1 +" if flag
+        \\  :ok
+        \\end
+        \\collector = []
+        \\eval <<~RUBY
+        \\  3.times { |i| collector << i }
+        \\RUBY
+        \\err = begin
+        \\  bad(true)
+        \\rescue SyntaxError => e
+        \\  e.message.start_with?("(eval at ")
+        \\end
+        \\[Foo.new.run, Foo.new.early, eval("1 + 2"), collector, bad(false), err].inspect
+    );
+    try testing.expectEqualStrings("[[13, 20, :h, nil], :from_eval, 3, [0, 1, 2], :ok, true]", v.cast(RString).slice());
 }

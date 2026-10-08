@@ -82,4 +82,12 @@ class RubyVM::FrozenCore
     end
     res
   end
+
+  def eval_inline
+    yield
+  end
+
+  def raise_syntax_error msg
+    raise SyntaxError, msg
+  end
 end
