@@ -28,6 +28,15 @@ $ zig build test -Doptimize=ReleaseSafe
 
 The interpreter boot process will use a Zig allocator when allocating a Ruby object, and since the boot process allocates tons of Ruby objects, running without `-Doptimize=ReleaseSafe` will make the tests extremely slow.
 
+CRuby's bootstrap tests run against ZRuby too, from the `test/cruby` submodule:
+
+```
+$ zig build btest -Doptimize=ReleaseSafe
+```
+
+Assertions listed in `test/btest/known_failures.txt` are skipped, so the step fails only on a new failure.
+`zig build btest -- --all` also runs the known failures and lists the ones that pass now, and `-- --record` rewrites the list.
+
 ## Running Code
 
 You can run code with the "run" command like this:

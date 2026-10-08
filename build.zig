@@ -535,6 +535,22 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the app");
     run_step.dependOn(&run_cmd.step);
 
+    // CRuby's bootstrap tests (test/cruby/bootstraptest), driven by CRuby's own runner
+    // on the host Ruby against the installed zruby. Known failures are skipped; see
+    // tool/btest/main.rb. Later arguments win, so `zig build btest -- -j1` overrides.
+    // The driver runs zig-out/bin/zruby, which the install step puts there; a custom
+    // --prefix needs `-- --ruby="<prefix>/bin/zruby run"`.
+    const btest_cmd = b.addSystemCommand(&.{"ruby"});
+    btest_cmd.addFileArg(b.path("tool/btest/main.rb"));
+    btest_cmd.addArg("--timeout=30");
+    btest_cmd.addArg(b.fmt("-j{d}", .{std.Thread.getCpuCount() catch 1}));
+    btest_cmd.addPassthruArgs();
+    // The runner's progress and failure report are the point of the step.
+    btest_cmd.stdio = .inherit;
+    btest_cmd.step.dependOn(b.getInstallStep());
+    const btest_step = b.step("btest", "Run CRuby's bootstrap tests against zruby");
+    btest_step.dependOn(&btest_cmd.step);
+
     // Creates a step for unit testing. This only builds the test executable
     // but does not run it.
     const test_filter = b.option([]const u8, "test-filter", "Only run tests whose name contains this substring");

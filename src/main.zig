@@ -227,6 +227,7 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
         \\-v, --verbose    Print the version banner and run with $VERBOSE set to true.
         \\-e, --eval <str>... Execute the given Ruby code instead of a file; may be repeated.
         \\-I <str>...      Add directories to $LOAD_PATH; colon-delimited, may be repeated.
+        \\-W <str>         Warning level, as in CRuby's -W0/-W1/-W2 ($VERBOSE nil/false/true). A -W:category is accepted and ignored.
         \\
     ++ (if (profile)
         \\-o, --out <str>  Write a Firefox Profiler profile here instead of printing a table.
@@ -270,6 +271,21 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
 
     if (!have_program) return error.MissingFile;
 
+    // Checked before the VM exists, so a typo is a usage error rather than a boot.
+    // A bare `-W` would need a value clap cannot leave off, so only the attached
+    // forms are accepted.
+    const warn_level: ?Value = if (res.args.W) |level| blk: {
+        if (level.len > 0 and level[0] == ':') break :blk null;
+        if (std.mem.eql(u8, level, "0")) break :blk Value.qnil;
+        if (std.mem.eql(u8, level, "1")) break :blk Value.qfalse;
+        if (std.mem.eql(u8, level, "2")) break :blk Value.qtrue;
+        var ebuf: [256]u8 = undefined;
+        var efw = std.Io.File.stderr().writerStreaming(io, &ebuf);
+        try efw.interface.print("zruby: invalid warning level -W{s} (expected -W0, -W1 or -W2)\n", .{level});
+        try efw.interface.flush();
+        std.process.exit(1);
+    } else null;
+
     // `label` stands in for the filename in error reports — "-e" for eval, matching
     // how `ruby -e` names its own frames.
     const label: []const u8 = if (eval.len != 0) "-e" else res.positionals[0].?;
@@ -310,6 +326,7 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
         try printVersion(io);
         try vm.globalSet(try vm.intern("$VERBOSE"), Value.qtrue);
     }
+    if (warn_level) |level| try vm.globalSet(try vm.intern("$VERBOSE"), level);
 
     const iseq = if (eval.len != 0)
         try vm.compileString(gpa, try std.mem.join(arena.allocator(), "\n", eval))
