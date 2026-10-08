@@ -580,6 +580,55 @@ pub const VM = struct {
         }
     }
 
+    fn keywordsToHash(self: *VM, regs: []Value, given: u16, site: Value, splat: bool) RtError!u16 {
+        // Shrinking a spilled call would move its overflow arguments, whose offsets
+        // count back from the width the caller pushed.
+        if (@as(usize, given) + 1 > lir.max_args) {
+            return self.rt.raiseWith(self.rt.eNotImplementedError, "keywords to a method declaring none, past the argument-register window, are not supported yet");
+        }
+
+        if (splat) {
+            const src = regs[lir.arg(@intCast(given))];
+            if (!src.isHash()) {
+                return self.rt.raiseWith(self.rt.eNotImplementedError, "`**` on a non-Hash is not supported yet");
+            }
+            if (src.cast(RHash).size() == 0) return given - 1;
+            // Another key would have to be hashed with Ruby code.
+            var it = src.cast(RHash).iterator();
+            while (it.next() catch unreachable) |pair| {
+                if (!pair.key.isSymbol()) {
+                    return self.rt.raiseWith(self.rt.eNotImplementedError, "a non-Symbol key in `**` is not supported yet");
+                }
+            }
+            const scope = self.rt.newScope();
+            defer scope.release();
+            const from = scope.hold(RHash, src);
+            // Sized up front, so no insert grows the table under the walk.
+            const out = scope.hold(RHash, try RHash.init(self.rt, from.ptr().size(), self.rt.cHash));
+            var walk = from.ptr().iterator();
+            while (walk.next() catch unreachable) |pair| try out.ptr().put(self.rt, pair.key, pair.value);
+            regs[lir.arg(@intCast(given))] = out.get();
+            return given;
+        }
+
+        // Copied out first: the site is a heap cell the allocation below can move.
+        var names: [lir.max_args]SymbolId = undefined;
+        const site_names = CallInfo.kwNamesOf(site);
+        const n = site_names.len;
+        @memcpy(names[0..n], site_names);
+
+        const first: usize = given + 1 - n;
+        const scope = self.rt.newScope();
+        defer scope.release();
+        // The values stay in their argument registers, which the collector scans.
+        const h = scope.hold(RHash, try RHash.init(self.rt, n, self.rt.cHash));
+        for (names[0..n], first..) |name, slot| {
+            try h.ptr().put(self.rt, Value.fromSymbolId(name), regs[lir.arg(@intCast(slot))]);
+        }
+        regs[lir.arg(@intCast(first))] = h.get();
+        return @intCast(first);
+    }
+
     fn bindKeywordHash(self: *VM, regs: []Value, ar: Arity, callee_kw: []const Value, hash: Value) RtError!void {
         // A non-Hash needs `to_hash`, which would dispatch.
         if (!hash.isHash()) {
@@ -1728,12 +1777,34 @@ pub const VM = struct {
                 // named rides the forwarded tail, to be reconciled at the site that
                 // forwards it on. A `...` site names none either, so both the names and
                 // the `**h` flag come from the frame's own incoming call.
-                const kw_site: ?Value = if (!ar.forwards and (info.flags.has_kw or info.flags.has_kwsplat or
+                var kw_site: ?Value = if (!ar.forwards and (info.flags.has_kw or info.flags.has_kwsplat or
                     info.flags.has_forward or callee_kw.len > 0))
                     (if (info.flags.has_forward) self.forwardedCall(fp) else v.call_infos[x.ci])
                 else
                     null;
-                const kw_splat = if (kw_site) |site| CallInfo.fromValue(site).flags.has_kwsplat else false;
+                var kw_splat = if (kw_site) |site| CallInfo.fromValue(site).flags.has_kwsplat else false;
+
+                // Build a hash to pass to the callee
+                if (kw_site != null and callee_kw.len == 0 and
+                    (kw_splat or CallInfo.kwNamesOf(kw_site.?).len > 0))
+                {
+                    self.ec.sp = sp;
+                    const scope = self.rt.newScope();
+                    defer scope.release();
+                    // Building the Hash can collect and move the callee's method.
+                    const held_target = scope.holdRef(target);
+                    const converted = self.keywordsToHash(regs, given, kw_site.?, kw_splat);
+                    target = held_target.get();
+                    def = target.cast(RMethod).body();
+                    v.reload();
+                    given = converted catch |err| {
+                        try self.intoHandler(err, cursor, entry_sp);
+                        continue :vm v.step(pc);
+                    };
+                    kw_site = null;
+                    kw_splat = false;
+                }
+
                 const kw_named = kw_site != null and !kw_splat and (info.flags.has_kw or callee_kw.len > 0);
                 const kw_count: usize = if (kw_splat) 1 else if (kw_named) CallInfo.kwNamesOf(kw_site.?).len else 0;
 
@@ -7882,8 +7953,8 @@ test "the `**` shapes the calling convention cannot place yet are rejected" {
 
     // Refused at the boundary, where the callee is known.
     for ([_][]const u8{
-        // CRuby passes the Hash positionally here, and not the caller's own: it copies.
-        "def foo(a); a; end; foo(**{x: 1})",
+        // A copy of a non-Symbol key would have to hash it with Ruby code.
+        "def foo(a); a; end; foo(**{'x' => 1})",
         // A non-Hash needs `to_hash`, and naming a non-Symbol key in the error needs
         // `inspect`. Both dispatch, which would run Ruby on the staged arguments.
         "def foo(a:); a; end; foo(**5)",
@@ -7896,6 +7967,32 @@ test "the `**` shapes the calling convention cannot place yet are rejected" {
     }) |src| {
         _ = try vm.expectRaises(mem, vm.eNotImplementedError(), src);
     }
+}
+
+test "keywords to a method that declares none arrive as one positional Hash" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // mspec's `complain(complaint = nil, options = nil)` is called this way.
+    const def = "def foo(a = nil, b = nil); [a, b]; end; ";
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, def ++ "a, b = foo(1, v: 2); a == 1 && b.keys == [:v] && b[:v] == 2"));
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, def ++ "a, b = foo(v: 2); a.keys == [:v] && a[:v] == 2 && b.nil?"));
+    // The Hash takes one slot, so the arity check counts it once.
+    const ex = try vm.expectRaises(mem, vm.eArgumentError(), def ++ "foo(1, 2, v: 3)");
+    try testing.expectEqualStrings("wrong number of arguments (given 3, expected 0..2)", ex.getMessageSlice().?);
+
+    // Reordered keywords still land under their own names.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, def ++ "h = foo(1, b: 1, a: 2)[1]; h[:a] == 2 && h[:b] == 1"));
+
+    // `**h` passes a copy, and an empty one is no argument at all.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, def ++ "h = { v: 1 }; x = foo(1, **h)[1]; x.keys == [:v] && x[:v] == 1 && !x.equal?(h)"));
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, def ++ "foo(1, **{}) == [1, nil]"));
+
+    // A rest collects it, and a `...` forward converts at the method it reaches.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "def r(*a); a; end; a = r(1, q: 2); a.size == 2 && a[0] == 1 && a[1][:q] == 2"));
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, def ++ "def fwd(...); foo(...); end; a, b = fwd(1, k: 2); a == 1 && b.keys == [:k] && b[:k] == 2"));
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, def ++ "a, b = send(:foo, 1, k: 2); a == 1 && b.keys == [:k] && b[:k] == 2"));
 }
 
 test "a bare super forwards an optional keyword's current value" {
