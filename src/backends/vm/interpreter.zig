@@ -500,18 +500,26 @@ pub const VM = struct {
 
     /// Reconcile a call's keywords with the callee's declared ones: validate the names,
     /// slide each supplied value onto the slot the callee reads it from, and leave
-    /// `absent` in the slots nothing named.
+    /// `absent` in the slots nothing named. The call's keywords start right after its
+    /// `positional` arguments, the callee's after every positional it declares, so a
+    /// call that leaves an optional positional out has its keywords slide up too. The
+    /// caller checks the positional count first, which keeps that slide upward.
     fn bindKeywords(
         self: *VM,
         regs: []Value,
         ar: Arity,
+        positional: usize,
         caller_kw: []const SymbolId,
         callee_kw: []const Value,
     ) RtError!void {
-        // The lists agree name for name: every value already sits where the callee
-        // reads it. The common case, and the only one a method without optional
-        // keywords ever sees.
-        if (caller_kw.len == callee_kw.len) {
+        const src = 1 + positional;
+        const first = 1 + ar.required + ar.optional;
+        std.debug.assert(src <= first);
+
+        // The lists agree name for name and no optional positional was left out:
+        // every value already sits where the callee reads it. The common case, and
+        // the only one a method without optional parameters ever sees.
+        if (src == first and caller_kw.len == callee_kw.len) {
             var same = true;
             for (caller_kw, callee_kw) |a, b| {
                 if (a != b.toSymbolId()) {
@@ -555,7 +563,9 @@ pub const VM = struct {
         }
         if (missing.items.len > 0) return self.rt.raiseMissingKeywords(missing.items);
 
-        const first = 1 + ar.required;
+        // Both lists are sorted, so `slot_of` climbs with `j` and never passes it:
+        // walking down, each write lands at or above the slot it reads from, on a
+        // value already moved.
         var j = callee_kw.len;
         while (j > 0) {
             j -= 1;
@@ -563,10 +573,10 @@ pub const VM = struct {
                 regs[lir.arg(@intCast(first + j))] = Value.absent;
                 continue;
             }
-            const from = slot_of[j];
-            if (from == j) continue;
+            const from = src + slot_of[j];
+            if (from == first + j) continue;
             std.debug.assert(first + j < lir.max_args);
-            regs[lir.arg(@intCast(first + j))] = regs[lir.arg(@intCast(first + from))];
+            regs[lir.arg(@intCast(first + j))] = regs[lir.arg(@intCast(from))];
         }
     }
 
@@ -583,7 +593,8 @@ pub const VM = struct {
             return self.rt.raiseWith(self.rt.eNotImplementedError, "`**` into a method declaring no keywords is not supported yet");
         }
 
-        if (1 + ar.required + callee_kw.len > lir.max_args) {
+        const first = 1 + ar.required + ar.optional;
+        if (first + callee_kw.len > lir.max_args) {
             return self.rt.raiseWith(self.rt.eNotImplementedError, "`**` into a method with this many keywords is not supported yet");
         }
 
@@ -623,7 +634,6 @@ pub const VM = struct {
             return self.rt.raiseUnknownKeywords(unknown.items);
         }
 
-        const first = 1 + ar.required;
         for (callee_kw, 0..) |_, j| {
             regs[lir.arg(@intCast(first + j))] = if (found & bit(j) != 0) vals[j] else Value.absent;
         }
@@ -1714,42 +1724,50 @@ pub const VM = struct {
                 // keywords at its own call site, so the names come from the frame's
                 // own incoming call, which is where the original caller wrote them.
                 const callee_kw: []Value = if (def.kind == .iseq) def.iseq().cast(RISeq).kwNameSlice() else &.{};
-                var kw_count: usize = 0;
                 // A `...` callee declares no keywords of its own: whatever the call
                 // named rides the forwarded tail, to be reconciled at the site that
                 // forwards it on. A `...` site names none either, so both the names and
                 // the `**h` flag come from the frame's own incoming call.
-                if (!ar.forwards and (info.flags.has_kw or info.flags.has_kwsplat or
+                const kw_site: ?Value = if (!ar.forwards and (info.flags.has_kw or info.flags.has_kwsplat or
                     info.flags.has_forward or callee_kw.len > 0))
-                {
-                    const site = if (info.flags.has_forward) self.forwardedCall(fp) else v.call_infos[x.ci];
-                    if (CallInfo.fromValue(site).flags.has_kwsplat) {
-                        // The Hash is the last argument, and its slot is the first
-                        // keyword slot the binding writes, so it comes out first.
-                        const hash = self.stagedArg(regs, sp, given, given);
-                        self.ec.sp = sp;
-                        kw_count = 1;
-                        self.bindKeywordHash(regs, ar, callee_kw, hash) catch |err| {
-                            try self.intoHandler(err, cursor, entry_sp);
-                            continue :vm v.step(pc);
-                        };
-                    } else if (info.flags.has_kw or callee_kw.len > 0) {
-                        self.ec.sp = sp;
-                        const caller_kw = CallInfo.kwNamesOf(site);
-                        kw_count = caller_kw.len;
-                        self.bindKeywords(regs, ar, caller_kw, callee_kw) catch |err| {
-                            try self.intoHandler(err, cursor, entry_sp);
-                            continue :vm v.step(pc);
-                        };
-                    }
+                    (if (info.flags.has_forward) self.forwardedCall(fp) else v.call_infos[x.ci])
+                else
+                    null;
+                const kw_splat = if (kw_site) |site| CallInfo.fromValue(site).flags.has_kwsplat else false;
+                const kw_named = kw_site != null and !kw_splat and (info.flags.has_kw or callee_kw.len > 0);
+                const kw_count: usize = if (kw_splat) 1 else if (kw_named) CallInfo.kwNamesOf(kw_site.?).len else 0;
+
+                if (kw_splat) {
+                    // The Hash is the last argument, and its slot is the first keyword
+                    // slot the binding writes, so it comes out first. Its values are
+                    // collected before any slot is written, so it needs no positional
+                    // check ahead of it.
+                    self.ec.sp = sp;
+                    const hash = self.stagedArg(regs, sp, given, given);
+                    self.bindKeywordHash(regs, ar, callee_kw, hash) catch |err| {
+                        try self.intoHandler(err, cursor, entry_sp);
+                        continue :vm v.step(pc);
+                    };
                 }
 
                 // Keywords are bound by name, so they are not part of the count: what
                 // is left after them is what the positional parameters have to take.
+                // Checked before named keywords bind, which slides them up past any
+                // optional positional the call left out and needs that gap not to be
+                // negative.
                 if (!ar.acceptsPositional(given - kw_count)) {
+                    self.ec.sp = sp;
                     const err = self.rt.raiseArityFor(ar, given - kw_count);
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.step(pc);
+                }
+
+                if (kw_named) {
+                    self.ec.sp = sp;
+                    self.bindKeywords(regs, ar, given - kw_count, CallInfo.kwNamesOf(kw_site.?), callee_kw) catch |err| {
+                        try self.intoHandler(err, cursor, entry_sp);
+                        continue :vm v.step(pc);
+                    };
                 }
 
                 // Declared slots nothing arrived for read `absent`, which is how an
@@ -2610,7 +2628,7 @@ pub const VM = struct {
 
         const callee_kw = iseq.kwNameSlice();
         fillAbsentParams(&self.ec.regs, ar, given);
-        if (callee_kw.len > 0) try self.bindKeywords(&self.ec.regs, ar, &.{}, callee_kw);
+        if (callee_kw.len > 0) try self.bindKeywords(&self.ec.regs, ar, given, &.{}, callee_kw);
 
         return self.run(frame_at) catch |err| switch (err) {
             error.RubyException => error.RubyException,
@@ -7653,6 +7671,74 @@ test "a keyword the call omits slides the later ones onto their own slots" {
     try testing.expectEqual(Value.fromInt(183), try vm.evalString(mem, def ++ "send(:foo, b: 8)"));
 }
 
+test "keywords slide past an optional positional the call leaves out" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // The callee reads its keywords after every positional it declares, but the
+    // caller writes them right after the ones it passed. Digits, so a value one slot
+    // off shows up as the wrong digit.
+    const def = "def foo(a, b = 2, c: 3, d: 4); a * 1000 + b * 100 + c * 10 + d; end; ";
+    try testing.expectEqual(Value.fromInt(1234), try vm.evalString(mem, def ++ "foo(1)"));
+    try testing.expectEqual(Value.fromInt(1934), try vm.evalString(mem, def ++ "foo(1, 9)"));
+    try testing.expectEqual(Value.fromInt(1284), try vm.evalString(mem, def ++ "foo(1, c: 8)"));
+    try testing.expectEqual(Value.fromInt(1238), try vm.evalString(mem, def ++ "foo(1, d: 8)"));
+    try testing.expectEqual(Value.fromInt(1276), try vm.evalString(mem, def ++ "foo(1, d: 6, c: 7)"));
+    try testing.expectEqual(Value.fromInt(1976), try vm.evalString(mem, def ++ "foo(1, 9, d: 6, c: 7)"));
+    try testing.expectEqual(Value.fromInt(1276), try vm.evalString(mem, def ++ "foo(1, **{ c: 7, d: 6 })"));
+    try testing.expectEqual(Value.fromInt(1276), try vm.evalString(mem, def ++ "send(:foo, 1, c: 7, d: 6)"));
+    try testing.expectEqual(Value.fromInt(1276), try vm.evalString(mem, def ++ "def fwd(...); foo(...); end; fwd(1, c: 7, d: 6)"));
+
+    // Every name matches, so only the positional gap moves them.
+    const req = "def bar(a, b = 2, c:, d:); a * 1000 + b * 100 + c * 10 + d; end; ";
+    try testing.expectEqual(Value.fromInt(1276), try vm.evalString(mem, req ++ "bar(1, c: 7, d: 6)"));
+    try testing.expectEqual(Value.fromInt(1976), try vm.evalString(mem, req ++ "bar(1, 9, c: 7, d: 6)"));
+
+    // Positional defaults run before the keyword ones and can be read by them.
+    try testing.expectEqual(Value.fromInt(55), try vm.evalString(mem, "def baz(a = 5, b: a * 10); a + b; end; baz"));
+
+    // Through `new`, which reaches `initialize` from Ruby.
+    try testing.expectEqual(Value.fromInt(1284), try vm.evalString(mem,
+        \\class Foo
+        \\  def initialize(a, b = 2, c: 3, d: 4); @v = a * 1000 + b * 100 + c * 10 + d; end
+        \\  def v; @v; end
+        \\end
+        \\Foo.new(1, c: 8).v
+    ));
+}
+
+test "a bare super forwards optional positionals and keywords to their own slots" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.fromInt(1284), try vm.evalString(mem,
+        \\class P
+        \\  def foo(a, b = 2, c: 3, d: 4); a * 1000 + b * 100 + c * 10 + d; end
+        \\end
+        \\class C < P
+        \\  def foo(a, b = 2, c: 3, d: 4); super; end
+        \\end
+        \\C.new.foo(1, c: 8)
+    ));
+}
+
+test "too many positionals is an arity error before any keyword moves" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const ex = try vm.expectRaises(mem, vm.eArgumentError(), "def foo(a, b = 2, c: 3); end; foo(1, 2, 3, c: 4)");
+    try testing.expectEqualStrings("wrong number of arguments (given 3, expected 1..2)", ex.getMessageSlice().?);
+
+    const ex2 = try vm.expectRaises(mem, vm.eArgumentError(), "def foo(a, b = 2, c: 3); end; foo(1, e: 4)");
+    try testing.expectEqualStrings("unknown keyword: :e", ex2.getMessageSlice().?);
+
+    const ex3 = try vm.expectRaises(mem, vm.eArgumentError(), "def foo(a, b = 2, c:); end; foo(1)");
+    try testing.expectEqualStrings("missing keyword: :c", ex3.getMessageSlice().?);
+}
+
 test "optional keyword defaults run in source order, not slot order" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
@@ -7848,7 +7934,8 @@ test "optional keywords the calling convention cannot place yet are rejected" {
 
     for ([_][]const u8{
         "def foo(a: 1, **r); end", // a kwrest would have to collect the leftovers
-        "def foo(a, b = 1, c: 2); end", // positional optionals move the keyword window
+        "def foo(a, b = 1, c, d: 2); end", // a post moves the keyword window
+        "def foo(a, b, c, d = 1, e:, f:, g:, h:); end", // a slide past the argument-register window
         "def foo(a, *r, b: 1); end", // so does a rest
         "[1].each { |x, a: 1| }", // a block's arity is checked against `required`
         "->(a: 1) { a }.call", // same frame shape as a block
@@ -9007,7 +9094,6 @@ test "optional parameters the calling convention cannot place yet are rejected" 
 
     for ([_][]const u8{
         "def foo(a, b = 1, *r); end", // rest moves the optionals' slots
-        "def foo(a, b = 1, c:); end", // collides with the sorted keyword block
         "[1].each { |x, y = 5| x }", // a block's arity is checked against `required`
         "def foo(a, b, c, d, e, f, g, h = 1); end", // past the argument-register window
     }) |src| {

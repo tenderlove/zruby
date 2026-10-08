@@ -1698,8 +1698,7 @@ pub const Compiler = struct {
             // `def foo(a, b = 1)`: read every optional's argument slot
             if (params.*.optionals.size > 0) {
                 if (params.*.rest != null or forwarding or
-                    params.*.keywords.size > 0 or params.*.keyword_rest != null or
-                    scope.is_block) return error.NotImplementedError;
+                    params.*.keyword_rest != null or scope.is_block) return error.NotImplementedError;
 
                 const list = params.*.optionals.nodes[0..params.*.optionals.size];
                 const first_opt = param_base + params.*.requireds.size;
@@ -1728,7 +1727,7 @@ pub const Compiler = struct {
             if (params.*.keywords.size > 0) {
                 const kws = params.*.keywords.nodes[0..params.*.keywords.size];
                 if (params.*.rest != null or params.*.posts.size > 0 or
-                    params.*.optionals.size > 0 or params.*.keyword_rest != null)
+                    params.*.keyword_rest != null)
                     return error.NotImplementedError;
 
                 var kw_optional: u16 = 0;
@@ -1743,12 +1742,10 @@ pub const Compiler = struct {
                     }
                 }
 
-                const first = param_base + params.*.requireds.size;
-                // A caller may leave an optional keyword out, and dispatch puts the
-                // shortened list back on the callee's slots by moving argument
-                // registers, so the whole keyword window has to live in them. A block
-                // is out because its arity is checked against `required` alone.
-                if (kw_optional > 0 and (scope.is_block or first + kws.len > lir.max_args))
+                const first = param_base + params.*.requireds.size + params.*.optionals.size;
+
+                const slides = kw_optional > 0 or params.*.optionals.size > 0;
+                if (slides and (scope.is_block or first + kws.len > lir.max_args))
                     return error.NotImplementedError;
 
                 const KwNode = @typeInfo(@TypeOf(kws)).pointer.child;
