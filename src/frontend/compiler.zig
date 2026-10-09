@@ -3006,6 +3006,7 @@ pub const Compiler = struct {
     /// and failing it means the compiler lost track of a capture, not that Ruby
     /// asked for something unsupported.
     fn noLocalSlot(name: []const u8, depth: u16) error{NotImplementedError} {
+        if (@import("builtin").is_test) return error.NotImplementedError;
         std.debug.print("unimplemented: local `{s}` at depth {d} has no env slot\n", .{ name, depth });
         return error.NotImplementedError;
     }
@@ -3271,6 +3272,11 @@ pub const Compiler = struct {
     /// alone doesn't, which is most guards: a `def` whose parameter mix is not
     /// supported is still just a `PM_PARAMETERS_NODE`.
     fn notImplemented(self: *Compiler, node: *const c.pm_node_t, reason: ?[]const u8) error{NotImplementedError} {
+        // Tests assert on the error. Printing would put it on the test step's stderr,
+        // which the build runner reports under a "failed command" header even when
+        // every test passes.
+        if (@import("builtin").is_test) return error.NotImplementedError;
+
         const src = self.origins.sources.file(self.file);
         const lc = src.lineColumn(@intCast(node.location.start - self.parser.start));
         const kind = c.pm_node_type_to_str(node.*.type);
