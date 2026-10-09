@@ -102,6 +102,7 @@ const CfgFormat = enum { iongraph, ascii };
 fn runCompile(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, iter: *std.process.Args.Iterator) !void {
     const params = comptime clap.parseParamsComptime(
         \\-h, --help        Display this help and exit.
+        \\--parse           Print the Prism AST and exit, without compiling.
         \\--hir             Show the high-level IR (HIR).
         \\--memory-ssa      Annotate the HIR views (--hir / --cfg ascii) with their MemorySSA.
         \\--live-ranges     Show the HIR CFG with live-range columns.
@@ -132,6 +133,10 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, 
     const path = res.positionals[0] orelse return error.MissingFile;
     const src = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
     defer gpa.free(src);
+
+    // Just the parse tree: no VM, no compile, and any other view is ignored. So it
+    // works on a program the compiler can't handle yet.
+    if (res.args.parse != 0) return emit(io, prism.printAst, .{ gpa, src });
 
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();

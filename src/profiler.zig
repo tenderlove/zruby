@@ -996,13 +996,23 @@ test "writeTop ranks methods by self samples, counting only running threads" {
     var lines = std.mem.splitScalar(u8, text, '\n');
     const header = lines.next().?;
     for (0..3) |_| _ = lines.next();
-    try testing.expect(std.mem.startsWith(u8, std.mem.trimStart(u8, lines.next().?["|".len..], " 0123456789|.#"), "spin ("));
+    // Under `-Dgc-stress` the collector outranks everything, so its row may come first.
+    var hottest = std.mem.trimStart(u8, lines.next().?["|".len..], " 0123456789|.#");
+    if (std.mem.startsWith(u8, hottest, "(garbage collection)")) {
+        hottest = std.mem.trimStart(u8, lines.next().?["|".len..], " 0123456789|.#");
+    }
+    try testing.expect(std.mem.startsWith(u8, hottest, "spin ("));
     try testing.expect(std.mem.indexOf(u8, text, "outer (") != null);
 
     // The parked reader was sampled every time main was, but none of those samples
     // count: the table's total is well under everything recorded. (The reader may
-    // still appear, from a sample taken in the moment before it parked.)
-    const counted = try std.fmt.parseInt(usize, header[0..std.mem.indexOfScalar(u8, header, ' ').?], 10);
+    // still appear, from a sample taken in the moment before it parked.) The GC's
+    // samples are in the total but on no thread's stack, so they come off first;
+    // under `-Dgc-stress` they are most of it.
+    const total = try std.fmt.parseInt(usize, header[0..std.mem.indexOfScalar(u8, header, ' ').?], 10);
+    const gc_at = std.mem.indexOf(u8, header, "(").? + 1;
+    const in_gc = try std.fmt.parseInt(usize, header[gc_at .. gc_at + std.mem.indexOfScalar(u8, header[gc_at..], ' ').?], 10);
+    const counted = total - in_gc;
     var recorded: usize = 0;
     for (profiler.threads.values()) |t| recorded += t.stack.items.len;
     try testing.expect(counted * 3 / 2 < recorded);

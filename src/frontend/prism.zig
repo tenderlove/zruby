@@ -118,6 +118,22 @@ pub const Prism = struct {
 /// The encoding a parsed source was read in, settled by the time `parse`
 /// returns. Prism names its encodings the way `Encoding.find` does, so the
 /// registry answers without a second mapping to keep in step.
+/// Parse `src` and write Prism's own pretty-printed tree for it, the text Ruby's
+/// `Prism.parse(src).value.inspect` shows.
+pub fn printAst(allocator: std.mem.Allocator, src: []const u8, w: *std.Io.Writer) !void {
+    const p = try Prism.newParserCtx(allocator);
+    defer p.deinit();
+    p.init(src, src.len, null);
+    const root = p.parse();
+    defer p.nodeDestroy(root);
+
+    var buf: c.pm_buffer_t = undefined;
+    if (!c.pm_buffer_init(&buf)) return error.OutOfMemory;
+    defer c.pm_buffer_free(&buf);
+    c.pm_prettyprint(&buf, p.parser, root);
+    try w.writeAll(c.pm_buffer_value(&buf)[0..c.pm_buffer_length(&buf)]);
+}
+
 pub fn encodingIndexOf(parser: *const c.pm_parser_t) encoding.Index {
     return encoding.fromName(std.mem.span(parser.encoding.*.name)) orelse .utf_8;
 }

@@ -29,6 +29,9 @@ pub fn primitiveParse(rt: *Runtime, source: Value, error_class: Value) Error!Val
 
     const scope = rt.newScope();
     defer scope.release();
+    // Held: every value built below allocates, which can move the class before a
+    // parse error raises it.
+    const err_class = scope.holdRef(error_class);
     // Open containers, innermost last. A String on top is an object key waiting for
     // its value; containers are only ever Hashes and Arrays.
     const stack = scope.hold(RArray, try RArray.init(rt, 8, rt.cArray));
@@ -36,7 +39,7 @@ pub fn primitiveParse(rt: *Runtime, source: Value, error_class: Value) Error!Val
     while (true) {
         const token = scanner.nextAlloc(rt.mem, .alloc_if_needed) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return rt.raisef(error_class, "{s} at byte {d}", .{ @errorName(err), scanner.cursor }),
+            else => return rt.raisef(err_class.get(), "{s} at byte {d}", .{ @errorName(err), scanner.cursor }),
         };
         defer switch (token) {
             .allocated_string, .allocated_number => |bytes| rt.mem.free(bytes),
@@ -60,7 +63,7 @@ pub fn primitiveParse(rt: *Runtime, source: Value, error_class: Value) Error!Val
             .false => Value.qfalse,
             .null => Value.qnil,
             .string, .allocated_string => |bytes| try rt.newString(bytes),
-            .number, .allocated_number => |bytes| try number(rt, error_class, bytes),
+            .number, .allocated_number => |bytes| try number(rt, err_class.get(), bytes),
             .end_of_document => unreachable, // the last value returns below
             else => unreachable, // partial tokens only come from streaming input
         };
