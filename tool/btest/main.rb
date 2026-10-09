@@ -31,12 +31,21 @@ SKIPPED_FILES = {
   "test_yjit_rust_port.rb" => "YJIT-specific",
 }
 
+# Single assertions that test YARV rather than Ruby, matched on their source. These
+# never run and are left out of the counts, like a skipped file.
+SKIPPED_SOURCES = {
+  # test_insns.rb runs each of its snippets a second time under `set_trace_func`,
+  # which only switches YARV to its `trace_*` instruction variants. The plain copies
+  # still run.
+  /\Aset_trace_func\(proc\{\}\)\n/ => "YARV trace_* instruction variants",
+}
+
 module KnownFailures
   Entry = Struct.new(:key, :path, :lineno)
 
   class << self
     attr_accessor :mode
-    attr_reader :known, :skipped, :failed, :registered
+    attr_reader :known, :skipped, :failed, :registered, :yarv_only
 
     def setup mode
       @mode = mode
@@ -44,6 +53,7 @@ module KnownFailures
       @skipped = []
       @failed = []
       @registered = []
+      @yarv_only = 0
       @lock = Mutex.new
       @seen = Hash.new(0)
     end
@@ -70,6 +80,11 @@ module KnownFailures
     end
 
     def register as
+      if SKIPPED_SOURCES.any? { |pattern, _| pattern.match?(as.src) }
+        @yarv_only += 1
+        return false
+      end
+
       entry = entry_for(as)
       as.instance_variable_set(:@known_failure_entry, entry)
       @registered << entry
@@ -143,6 +158,7 @@ ok = main
 
 known = KnownFailures.known
 failed = KnownFailures.failed
+$stderr.puts "#{KnownFailures.yarv_only} YARV-only assertions skipped" if KnownFailures.yarv_only > 0
 case mode
 when :record
   KnownFailures.write_list
