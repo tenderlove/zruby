@@ -241,7 +241,7 @@ pub const Compiler = struct {
             c.PM_REQUIRED_PARAMETER_NODE => try cc.compileRequiredParameterNode(scope, @ptrCast(node)),
             c.PM_REGULAR_EXPRESSION_NODE => try cc.compileRegularExpressionNode(scope, @ptrCast(node)),
             c.PM_RETURN_NODE => try cc.compileReturnNode(scope, @ptrCast(node)),
-            c.PM_SCOPE_NODE => return error.NotImplementedError,
+            c.PM_SCOPE_NODE => return cc.notImplemented(node, null),
             c.PM_SELF_NODE => try scope.readVariable("self", scope.currentBlock()),
             c.PM_SINGLETON_CLASS_NODE => try cc.compileSingletonClassNode(scope, @ptrCast(node)),
             c.PM_SOURCE_ENCODING_NODE => try scope.pushLoadEncoding(prism.encodingIndexOf(cc.parser)),
@@ -259,7 +259,7 @@ pub const Compiler = struct {
             c.PM_YIELD_NODE => try cc.compileYieldNode(scope, @ptrCast(node)),
             else => {
                 std.debug.print("unknown type {s}\n", .{c.pm_node_type_to_str(node.*.type)});
-                return try cc.notImplemented(node);
+                return cc.notImplemented(node, null);
             },
         };
         // std.debug.print("<-- compiling type {s}\n", .{c.pm_node_type_to_str(node.*.type)});
@@ -288,7 +288,7 @@ pub const Compiler = struct {
     }
 
     fn compileRetryNode(cc: *Compiler, scope: *Scope, node: *const c.pm_retry_node_t) !*Insn {
-        if (scope.retry_stack.items.len == 0) return try cc.notImplemented(@ptrCast(node));
+        if (scope.retry_stack.items.len == 0) return cc.notImplemented(@ptrCast(node), null);
         const target = scope.retry_stack.items[scope.retry_stack.items.len - 1];
         try scope.pushSetException(target.saved);
         const sentinel = try scope.pushLoadNil();
@@ -643,9 +643,9 @@ pub const Compiler = struct {
     /// `rescue => e`: the exception is already in hand, so this is an assignment
     /// like any other, env write-through included.
     fn bindRescueRef(cc: *Compiler, scope: *Scope, ref: *c.pm_node_t, exc: *Insn) !void {
-        if (c.PM_NODE_TYPE(ref) != c.PM_LOCAL_VARIABLE_TARGET_NODE) return error.NotImplementedError;
+        if (c.PM_NODE_TYPE(ref) != c.PM_LOCAL_VARIABLE_TARGET_NODE) return cc.notImplemented(ref, "rescue binding to anything but a local");
         const target: *const c.pm_local_variable_target_node_t = @ptrCast(ref);
-        if (target.*.depth != 0) return error.NotImplementedError;
+        if (target.*.depth != 0) return cc.notImplemented(ref, "rescue binding to a local of an enclosing scope");
 
         const name = cc.stringFromId(target.*.name);
         try scope.writeVariable(name, scope.currentBlock(), exc);
@@ -673,7 +673,7 @@ pub const Compiler = struct {
             0;
         // `dispatchArity` is a signed i8, so the positionals have to leave room for the
         // `-(required+1)` range encoding.
-        if (positionals >= std.math.maxInt(i8)) return error.NotImplementedError;
+        if (positionals >= std.math.maxInt(i8)) return cc.notImplemented(@ptrCast(node), "more positional parameters than the arity encoding holds");
 
         if (recv_op) |recv| {
             _ = try scope.pushDefinesMethod(recv, method_name, cref, method_cfg);
@@ -690,12 +690,12 @@ pub const Compiler = struct {
                 literal.* = true;
                 const bn: *const c.pm_block_node_t = @ptrCast(blk_node);
                 const requireds: usize = if (bn.*.parameters) |bp| req: {
-                    if (c.PM_NODE_TYPE(bp) != c.PM_BLOCK_PARAMETERS_NODE) return error.NotImplementedError;
+                    if (c.PM_NODE_TYPE(bp) != c.PM_BLOCK_PARAMETERS_NODE) return cc.notImplemented(bp, "block parameters of this kind");
                     const cast: *const c.pm_block_parameters_node_t = @ptrCast(bp);
                     const inner: ?*const c.pm_parameters_node_t = @ptrCast(cast.*.parameters);
                     break :req if (inner) |p| p.*.requireds.size else 0;
                 } else 0;
-                if (requireds > std.math.maxInt(u8)) return error.NotImplementedError;
+                if (requireds > std.math.maxInt(u8)) return cc.notImplemented(blk_node, "more than 255 required block parameters");
 
                 const scope_node = try prism.pmNewScopeNode(@ptrCast(blk_node));
                 const block_scope = try cc.compileScopeNode(scope, &scope_node);
@@ -709,7 +709,7 @@ pub const Compiler = struct {
             c.PM_BLOCK_ARGUMENT_NODE => blk: {
                 const ban: *const c.pm_block_argument_node_t = @ptrCast(blk_node);
                 // Bare `&` forwarding has no expression.
-                const expr = ban.*.expression orelse return error.NotImplementedError;
+                const expr = ban.*.expression orelse return cc.notImplemented(blk_node, "bare `&` block forwarding");
                 break :blk try cc.coerceToBlock(scope, try cc.compileNode(scope, expr));
             },
             else => error.NotImplementedError,
@@ -739,7 +739,7 @@ pub const Compiler = struct {
             try self.compileArguments(scope, argnode, &flags)
         else
             .empty;
-        return self.emitSuper(scope, params, node.*.block, flags);
+        return self.emitSuper(scope, @ptrCast(node), params, node.*.block, flags);
     }
 
     fn compileForwardingSuperNode(cc: *Compiler, scope: *Scope, node: *const c.pm_forwarding_super_node_t) !*Insn {
@@ -759,10 +759,10 @@ pub const Compiler = struct {
             for (scope.kw_names) |name| {
                 try params.append(cc.allocator, try scope.readVariable(name, scope.currentBlock()));
             }
-            return cc.emitSuper(scope, params, @ptrCast(node.*.block), .{ .kw_names = scope.kw_names });
+            return cc.emitSuper(scope, @ptrCast(node), params, @ptrCast(node.*.block), .{ .kw_names = scope.kw_names });
         }
 
-        const rest_name = scope.rest_name orelse return error.NotImplementedError;
+        const rest_name = scope.rest_name orelse return cc.notImplemented(@ptrCast(node), "bare `super` with a rest parameter but no name for it");
         const rest = try scope.readVariable(rest_name, scope.currentBlock());
         const trailing = scope.post_names.len + scope.kw_names.len > 0;
         const splat = if (trailing) try cc.splatToNewArray(scope, rest) else try cc.coerceToArray(scope, rest);
@@ -774,18 +774,19 @@ pub const Compiler = struct {
                 _ = try scope.pushInvokeBuiltin(push, "rb_builtin_ary_push", &.{ splat, val });
             }
         }
-        return cc.emitSuper(scope, params, @ptrCast(node.*.block), .{ .kw_names = scope.kw_names, .has_splat = true });
+        return cc.emitSuper(scope, @ptrCast(node), params, @ptrCast(node.*.block), .{ .kw_names = scope.kw_names, .has_splat = true });
     }
 
     fn emitSuper(
         cc: *Compiler,
         scope: *Scope,
+        node: *const c.pm_node_t,
         params_in: std.ArrayList(*Insn),
         block_node: ?*c.pm_node_t,
         arg_flags: ir.CallFlags,
     ) !*Insn {
         // A block frame's method slot holds an `RBlock`, which carries no entry.
-        if (scope.is_block) return error.NotImplementedError;
+        if (scope.is_block) return cc.notImplemented(node, "`super` inside a block");
 
         var params = params_in;
         defer params.deinit(cc.allocator);
@@ -1040,8 +1041,8 @@ pub const Compiler = struct {
             if (c.PM_NODE_TYPE(arg) == c.PM_FORWARDING_ARGUMENTS_NODE) {
                 // `bar(...)` / `bar(a, ...)`, always last. `...` outside a forwarding
                 // method (or captured into a block) has nothing to forward.
-                if (flags.has_splat) return error.NotImplementedError;
-                if (!scope.is_forwarding) return error.NotImplementedError;
+                if (flags.has_splat) return self.notImplemented(arg, "`...` after a splat");
+                if (!scope.is_forwarding) return self.notImplemented(arg, "`...` outside a method that takes `...`");
                 if (params.items.len == 0) {
                     // Pure `bar(...)`: pass the unreified frame args; the VM repacks
                     // them, no Array. `has_splat` brings the dynamic-arg plumbing,
@@ -1059,10 +1060,10 @@ pub const Compiler = struct {
                 }
             } else if (c.PM_NODE_TYPE(arg) == c.PM_SPLAT_NODE) {
                 // A second splat would need a runtime array concat; not yet.
-                if (flags.has_splat) _ = try self.notImplemented(@ptrCast(arg));
+                if (flags.has_splat) return self.notImplemented(@ptrCast(arg), "a splat after another splat");
                 const splat: *const c.pm_splat_node_t = @ptrCast(arg);
                 // Bare `*` forwarding has no expression.
-                const expr = splat.*.expression orelse return error.NotImplementedError;
+                const expr = splat.*.expression orelse return self.notImplemented(arg, "bare `*` argument forwarding");
                 const val = try self.compileNode(scope, expr);
                 // When the splat is last, the coerced Array can flow straight through
                 // (no mutation follows). When args trail it, fold them onto a fresh
@@ -1076,7 +1077,7 @@ pub const Compiler = struct {
             } else if (c.PM_NODE_TYPE(arg) == c.PM_KEYWORD_HASH_NODE) {
                 // `foo(a: 1, b: 2)`: a trailing keyword hash. Prism only ever emits
                 // it last.
-                if (i != args.len - 1) return error.NotImplementedError;
+                if (i != args.len - 1) return self.notImplemented(arg, "keyword arguments before the last argument");
                 if (flags.has_splat) {
                     // `foo(*a, **h)`: the keyword values fold onto the end of the splat
                     // Array instead of riding as arguments of their own. The VM expands
@@ -1119,7 +1120,7 @@ pub const Compiler = struct {
             const splat: *const c.pm_assoc_splat_node_t = @ptrCast(elements[0]);
             // Bare `**` forwards the caller's own keyword rest, which needs a `**kw`
             // parameter to forward from.
-            const value = splat.*.value orelse return error.NotImplementedError;
+            const value = splat.*.value orelse return cc.notImplemented(elements[0], "bare `**` keyword forwarding");
             try params.append(cc.allocator, try cc.compileNode(scope, value));
             flags.has_kwsplat = true;
             return &.{};
@@ -1140,18 +1141,18 @@ pub const Compiler = struct {
                         const assoc: *const c.pm_assoc_node_t = @ptrCast(e);
                         const key = try cc.compileNode(scope, assoc.*.key);
                         // A key whose `hash`/`eql?` runs Ruby cannot be a keyword here.
-                        if (!heap_ssa.isSafeHashKey(key)) return error.NotImplementedError;
+                        if (!heap_ssa.isSafeHashKey(key)) return cc.notImplemented(assoc.*.key, "a keyword key whose hash/eql? can run Ruby");
                         const value = try cc.compileNode(scope, assoc.*.value);
                         try scope.pushHset(built, key, value);
                     },
                     c.PM_ASSOC_SPLAT_NODE => {
                         const splat: *const c.pm_assoc_splat_node_t = @ptrCast(e);
-                        const value = splat.*.value orelse return error.NotImplementedError;
+                        const value = splat.*.value orelse return cc.notImplemented(e, "bare `**` keyword forwarding");
                         const other = try cc.compileNode(scope, value);
                         const idx = comptime primitive.indexOf(&primitive.table, "rb_builtin_kwsplat_merge").?;
                         built = try scope.pushInvokeBuiltin(idx, "rb_builtin_kwsplat_merge", &.{ built, other });
                     },
-                    else => return error.NotImplementedError,
+                    else => return cc.notImplemented(e, null),
                 }
             }
             try params.append(cc.allocator, built);
@@ -1164,9 +1165,9 @@ pub const Compiler = struct {
         defer cc.allocator.free(pairs);
 
         for (elements, pairs) |elem, *pair| {
-            if (c.PM_NODE_TYPE(elem) != c.PM_ASSOC_NODE) return error.NotImplementedError;
+            if (c.PM_NODE_TYPE(elem) != c.PM_ASSOC_NODE) return cc.notImplemented(elem, null);
             const assoc: *const c.pm_assoc_node_t = @ptrCast(elem);
-            if (c.PM_NODE_TYPE(assoc.*.key) != c.PM_SYMBOL_NODE) return error.NotImplementedError;
+            if (c.PM_NODE_TYPE(assoc.*.key) != c.PM_SYMBOL_NODE) return cc.notImplemented(assoc.*.key, "a non-Symbol keyword argument key");
             const key: *const c.pm_symbol_node_t = @ptrCast(assoc.*.key);
             pair.* = .{
                 .name = prism.Prism.unwrapSymbol(key),
@@ -1351,10 +1352,10 @@ pub const Compiler = struct {
             c.PM_CONSTANT_PATH_NODE => blk: {
                 const cast: *const c.pm_constant_path_node_t = @ptrCast(path);
                 // No parent means `class ::Foo` — the root cbase isn't wired yet.
-                const parent = cast.*.parent orelse return error.NotImplementedError;
+                const parent = cast.*.parent orelse return cc.notImplemented(path, "`class ::Foo` (a top-level constant path)");
                 break :blk try cc.compileNode(scope, parent);
             },
-            else => return error.NotImplementedError,
+            else => return cc.notImplemented(path, "a class name of this kind"),
         };
 
         const superclass = if (node.*.superclass) |sup|
@@ -1397,7 +1398,7 @@ pub const Compiler = struct {
             c.PM_CONSTANT_PATH_NODE => blk: {
                 const read: *const c.pm_constant_path_node_t = @ptrCast(value);
                 // `::Foo` would ask Object.
-                const parent_node = read.*.parent orelse return cc.notImplemented(@ptrCast(value));
+                const parent_node = read.*.parent orelse return cc.notImplemented(@ptrCast(value), null);
                 try cc.definedPrecheck(scope, parent_node, exits);
                 const parent = try cc.compileNode(scope, parent_node);
                 break :blk try scope.pushDefinedNode(parent, cc.stringFromId(read.*.name), .constant);
@@ -1414,7 +1415,7 @@ pub const Compiler = struct {
             },
             c.PM_CALL_NODE => blk: {
                 const call: *const c.pm_call_node_t = @ptrCast(value);
-                if (call.*.block != null) return cc.notImplemented(@ptrCast(value));
+                if (call.*.block != null) return cc.notImplemented(@ptrCast(value), null);
                 // CRuby checks the arguments before the receiver.
                 if (call.*.arguments) |argnode| {
                     for (argnode.*.arguments.nodes[0..argnode.*.arguments.size]) |arg| {
@@ -1432,7 +1433,7 @@ pub const Compiler = struct {
                 const recv = try cc.compileNode(scope, recv_node);
                 break :blk try scope.pushDefinedNode(recv, cc.stringFromId(call.*.name), .method);
             },
-            else => try cc.notImplemented(@ptrCast(value)),
+            else => return cc.notImplemented(@ptrCast(value), null),
         };
     }
 
@@ -1546,10 +1547,7 @@ pub const Compiler = struct {
                     const cast: *const c.pm_block_parameters_node_t = @ptrCast(params);
                     break :blk @ptrCast(cast.*.parameters);
                 },
-                else => {
-                    std.debug.print("unknown parameter type {s}\n", .{c.pm_node_type_to_str(params.*.type)});
-                    return error.NotImplementedError;
-                },
+                else => return cc.notImplemented(params, "parameters of this kind"),
             }
         else
             null;
@@ -1576,10 +1574,7 @@ pub const Compiler = struct {
             c.PM_BLOCK_NODE => "block",
             c.PM_LAMBDA_NODE => "lambda",
             c.PM_SINGLETON_CLASS_NODE => "singletonclass",
-            else => {
-                std.debug.print("can't get name for {s}\n", .{c.pm_node_type_to_str(ast_node.*.type)});
-                return error.NotImplementedError;
-            },
+            else => return cc.notImplemented(ast_node, "a scope of this kind"),
         };
 
         // A `TypeSet` rather than a `Layout`: `@rbs self: Integer` has no layout
@@ -1661,7 +1656,7 @@ pub const Compiler = struct {
                 .forwards = forwarding,
                 .lambda = scope.is_lambda,
             };
-            if (params.*.posts.size > 0 and params.*.rest == null) return error.NotImplementedError;
+            if (params.*.posts.size > 0 and params.*.rest == null) return cc.notImplemented(@ptrCast(params), "post parameters without a rest");
 
             // `nodes` is null when the list is empty (`def foo(&b)`), and
             // slicing a null [*c] pointer traps even at length zero.
@@ -1688,7 +1683,7 @@ pub const Compiler = struct {
                                 try scope.writeVariable(name, scope.currentBlock(), value);
                                 try destructures.append(cc.allocator, .{ .node = @ptrCast(param), .value = value });
                             },
-                            else => _ = try cc.notImplemented(param),
+                            else => return cc.notImplemented(param, null),
                         }
                     }
                     scope.required_names = req_names;
@@ -1698,20 +1693,19 @@ pub const Compiler = struct {
             // `def foo(a, b = 1)`: read every optional's argument slot
             if (params.*.optionals.size > 0) {
                 if (params.*.rest != null or forwarding or
-                    params.*.keyword_rest != null or scope.is_block) return error.NotImplementedError;
+                    params.*.keyword_rest != null or scope.is_block) return cc.notImplemented(@ptrCast(params), "optional parameters with a rest, `...`, `**kwrest` or in a block");
 
                 const list = params.*.optionals.nodes[0..params.*.optionals.size];
                 const first_opt = param_base + params.*.requireds.size;
                 // Past the register window an optional would be read with `ldrarg`, whose
                 // offsets count back from an argc the caller never pushed.
-                if (first_opt + list.len > lir.max_args) return error.NotImplementedError;
+                if (first_opt + list.len > lir.max_args) return cc.notImplemented(@ptrCast(params), "optional parameters past the argument-register window");
 
                 const opt_names = try scope.arena.allocator().alloc([]const u8, list.len);
                 const slots = try scope.arena.allocator().alloc(*Insn, list.len);
                 for (list, opt_names, slots, first_opt..) |onode, *name, *slot, idx| {
                     if (c.PM_NODE_TYPE(onode) != c.PM_OPTIONAL_PARAMETER_NODE) {
-                        _ = try cc.notImplemented(onode);
-                        return error.NotImplementedError;
+                        return cc.notImplemented(onode, null);
                     }
                     const op: *const c.pm_optional_parameter_node_t = @ptrCast(onode);
                     name.* = cc.stringFromId(op.*.name);
@@ -1728,7 +1722,7 @@ pub const Compiler = struct {
                 const kws = params.*.keywords.nodes[0..params.*.keywords.size];
                 if (params.*.rest != null or params.*.posts.size > 0 or
                     params.*.keyword_rest != null)
-                    return error.NotImplementedError;
+                    return cc.notImplemented(@ptrCast(params), "keyword parameters with a rest, posts or `**kwrest`");
 
                 var kw_optional: u16 = 0;
                 for (kws) |knode| {
@@ -1736,8 +1730,7 @@ pub const Compiler = struct {
                         c.PM_REQUIRED_KEYWORD_PARAMETER_NODE => {},
                         c.PM_OPTIONAL_KEYWORD_PARAMETER_NODE => kw_optional += 1,
                         else => {
-                            _ = try cc.notImplemented(knode);
-                            return error.NotImplementedError;
+                            return cc.notImplemented(knode, null);
                         },
                     }
                 }
@@ -1746,7 +1739,7 @@ pub const Compiler = struct {
 
                 const slides = kw_optional > 0 or params.*.optionals.size > 0;
                 if (slides and (scope.is_block or first + kws.len > lir.max_args))
-                    return error.NotImplementedError;
+                    return cc.notImplemented(@ptrCast(params), "optional keywords or positionals in a block, or past the argument-register window");
 
                 const KwNode = @typeInfo(@TypeOf(kws)).pointer.child;
                 const sorted = try cc.allocator.alloc(KwNode, kws.len);
@@ -1804,7 +1797,7 @@ pub const Compiler = struct {
             // `getparam` has to sit in the entry prologue, ahead of `param_layout`,
             // so the allocator keeps those arg registers live.
             if (params.*.rest != null or forwarding) {
-                if (params.*.optionals.size > 0) return error.NotImplementedError;
+                if (params.*.optionals.size > 0) return cc.notImplemented(@ptrCast(params), "optional parameters with a rest or `...`");
 
                 const slots = try scope.arena.allocator().alloc(*Insn, lir.max_args - first);
                 for (slots, first..) |*slot, idx| slot.* = try scope.pushGetParam(idx);
@@ -1822,9 +1815,9 @@ pub const Compiler = struct {
                     // `def foo(a, *rest, z)`: gather all args past the leading requireds
                     // into one Array, then peel the trailing posts off its end.
                     const rest_node = params.*.rest.?;
-                    if (c.PM_NODE_TYPE(rest_node) != c.PM_REST_PARAMETER_NODE) return error.NotImplementedError;
+                    if (c.PM_NODE_TYPE(rest_node) != c.PM_REST_PARAMETER_NODE) return cc.notImplemented(rest_node, "a rest parameter of this kind");
                     const rp: *const c.pm_rest_parameter_node_t = @ptrCast(rest_node);
-                    if (rp.*.name == 0) return error.NotImplementedError; // anonymous `*`
+                    if (rp.*.name == 0) return cc.notImplemented(rest_node, "an anonymous `*` parameter"); // anonymous `*`
 
                     const gathered = try scope.pushGatherRest(layout, @intCast(first), slots);
 
@@ -1852,7 +1845,7 @@ pub const Compiler = struct {
             // parameter is just binding the frame's block slot to the local.
             // (Proc#call on it is separate, future work.)
             if (params.*.block) |blk_param| {
-                if (blk_param.*.name == 0) return error.NotImplementedError; // anonymous `&`
+                if (blk_param.*.name == 0) return cc.notImplemented(@ptrCast(blk_param), "an anonymous `&` parameter"); // anonymous `&`
                 const name = cc.stringFromId(blk_param.*.name);
                 try scope.writeVariable(name, scope.currentBlock(), try scope.pushEscapeBlock(try scope.pushLoadBlock()));
             }
@@ -1927,8 +1920,8 @@ pub const Compiler = struct {
             '`' => .{ .kind = .pre },
             '\'' => .{ .kind = .post },
             '+' => .{ .kind = .last },
-            else => return error.NotImplementedError,
-        } else return error.NotImplementedError;
+            else => return cc.notImplemented(@ptrCast(node), "this back reference"),
+        } else return cc.notImplemented(@ptrCast(node), "this back reference");
         return try scope.pushGetBackref(which);
     }
 
@@ -2004,7 +1997,7 @@ pub const Compiler = struct {
                         }
                     },
                     else => {
-                        return error.NotImplementedError;
+                        return cc.notImplemented(element, null);
                     },
                 }
             }
@@ -2040,7 +2033,7 @@ pub const Compiler = struct {
                 // `when *arr` tests each element in turn, which needs a run-time loop
                 // over the splat — CRuby hides one inside `checkmatch`. This desugar
                 // has no loop to put it in.
-                if (test_node.*.type == c.PM_SPLAT_NODE) return try cc.notImplemented(test_node);
+                if (test_node.*.type == c.PM_SPLAT_NODE) return cc.notImplemented(test_node, null);
 
                 const val = try cc.compileNode(scope, test_node);
                 if (pred) |p| {
@@ -2172,7 +2165,7 @@ pub const Compiler = struct {
         // Safe navigation is unhandled (see `compileIndexOrWriteNode`); a block on
         // the index (`a[&blk] += v`) isn't supported either.
         if ((node.*.base.flags & c.PM_CALL_NODE_FLAGS_SAFE_NAVIGATION) != 0 or node.*.block != null)
-            return try self.notImplemented(@ptrCast(node));
+            return self.notImplemented(@ptrCast(node), null);
 
         const recv = try self.compileNode(scope, node.*.receiver);
         var flags: ir.CallFlags = .{ .self_call = false };
@@ -2209,7 +2202,7 @@ pub const Compiler = struct {
         // the `[]` / `[]=` dispatch we emit — so we mask for SAFE_NAVIGATION alone
         // rather than bailing on any nonzero flag (the field also carries the common
         // NEWLINE bit and prism internals).
-        if ((node.*.base.flags & c.PM_CALL_NODE_FLAGS_SAFE_NAVIGATION) != 0) return try self.notImplemented(@ptrCast(node));
+        if ((node.*.base.flags & c.PM_CALL_NODE_FLAGS_SAFE_NAVIGATION) != 0) return self.notImplemented(@ptrCast(node), null);
 
         var flags: ir.CallFlags = .{ .self_call = false };
         const recv = try self.compileNode(scope, node.*.receiver);
@@ -2372,13 +2365,13 @@ pub const Compiler = struct {
     /// `Primitive.send(recv, :selector, args...)`
     /// Make a call but ignore the visibility of the receiving method.
     fn compilePrimitiveSend(cc: *Compiler, scope: *Scope, node: *const c.pm_call_node_t) !*Insn {
-        const argnode = node.*.arguments orelse return error.NotImplementedError;
+        const argnode = node.*.arguments orelse return cc.notImplemented(@ptrCast(node), "`Primitive.send` without arguments");
         const args = argnode.*.arguments.nodes[0..argnode.*.arguments.size];
-        if (args.len < 2) return error.NotImplementedError;
+        if (args.len < 2) return cc.notImplemented(@ptrCast(node), "`Primitive.send` with fewer than two arguments");
 
         const recv = try cc.compileNode(scope, args[0]);
 
-        if (c.PM_NODE_TYPE(args[1]) != c.PM_SYMBOL_NODE) return error.NotImplementedError;
+        if (c.PM_NODE_TYPE(args[1]) != c.PM_SYMBOL_NODE) return cc.notImplemented(args[1], "`Primitive.send` with a method name that is not a Symbol literal");
         const selector = prism.Prism.unwrapSymbol(@ptrCast(args[1]));
 
         // `self_call` is the funcall flag: it skips the private-visibility check.
@@ -2418,11 +2411,11 @@ pub const Compiler = struct {
     /// with a helper (`:str`) converts a miss implicitly instead, CRuby's
     /// `rb_convert_type`, and narrows just the same.
     fn compilePrimitiveCoerceTo(cc: *Compiler, scope: *Scope, node: *const c.pm_call_node_t) !*Insn {
-        const argnode = node.*.arguments orelse return error.NotImplementedError;
+        const argnode = node.*.arguments orelse return cc.notImplemented(@ptrCast(node), "`Primitive.coerce_to` without arguments");
         const args = argnode.*.arguments.nodes[0..argnode.*.arguments.size];
         try cc.checkPrimitiveArity("coerce_to", args.len, 2);
 
-        if (c.PM_NODE_TYPE(args[1]) != c.PM_SYMBOL_NODE) return error.NotImplementedError;
+        if (c.PM_NODE_TYPE(args[1]) != c.PM_SYMBOL_NODE) return cc.notImplemented(args[1], "`Primitive.coerce_to` with a tag that is not a Symbol literal");
         const tag = prism.Prism.unwrapSymbol(@ptrCast(args[1]));
         const t = coerceTag(tag) orelse {
             std.debug.print("unknown Primitive.coerce_to tag :{s}\n", .{tag});
@@ -2522,7 +2515,7 @@ pub const Compiler = struct {
         const n = elements.len;
         if (n == 1 and c.PM_NODE_TYPE(elements[0]) == c.PM_SPLAT_NODE) {
             const splat: *const c.pm_splat_node_t = @ptrCast(elements[0]);
-            const expr = splat.*.expression orelse return error.NotImplementedError;
+            const expr = splat.*.expression orelse return self.notImplemented(elements[0], "bare `*` in an array literal");
             return try self.splatToNewArray(scope, try self.compileNode(scope, expr));
         }
 
@@ -2543,7 +2536,7 @@ pub const Compiler = struct {
             if (c.PM_NODE_TYPE(element) == c.PM_SPLAT_NODE) {
                 const splat: *const c.pm_splat_node_t = @ptrCast(element);
                 // A bare `*` is legal only as a multiple-assignment target.
-                const expr = splat.*.expression orelse return self.notImplemented(element);
+                const expr = splat.*.expression orelse return self.notImplemented(element, null);
                 const src = try self.splatToNewArray(scope, try self.compileNode(scope, expr));
                 _ = try scope.pushCall(fcore.?, "ary_concat", &.{ array, src });
                 splatted = true;
@@ -2570,8 +2563,8 @@ pub const Compiler = struct {
     }
 
     fn compileFlipFlopNode(cc: *Compiler, scope: *Scope, node: *const c.pm_flip_flop_node_t) !*Insn {
-        const cond_l = node.*.left orelse return error.NotImplementedError;
-        const cond_r = node.*.right orelse return error.NotImplementedError;
+        const cond_l = node.*.left orelse return cc.notImplemented(@ptrCast(node), "a flip-flop with no left condition");
+        const cond_r = node.*.right orelse return cc.notImplemented(@ptrCast(node), "a flip-flop with no right condition");
         // `..` (inclusive) re-tests the end side the same pass it turns on; `...`
         // (exclusive-end flag) waits at least one more pass.
         const two_dot = (node.*.base.flags & c.PM_RANGE_FLAGS_EXCLUDE_END) == 0;
@@ -2579,7 +2572,7 @@ pub const Compiler = struct {
         // The owning non-block scope and the env depth out to it.
         var owning = scope;
         var depth: u16 = 0;
-        while (owning.is_block) : (depth += 1) owning = owning.parent orelse return error.NotImplementedError;
+        while (owning.is_block) : (depth += 1) owning = owning.parent orelse return cc.notImplemented(@ptrCast(node), "a flip-flop in a block with no enclosing method");
 
         const name = try owning.reserveHiddenLocal();
         try owning.seedHiddenLocalFalse(name);
@@ -2988,7 +2981,7 @@ pub const Compiler = struct {
             c.PM_REGULAR_EXPRESSION_FLAGS_EUC_JP |
             c.PM_REGULAR_EXPRESSION_FLAGS_WINDOWS_31J |
             c.PM_REGULAR_EXPRESSION_FLAGS_ASCII_8BIT;
-        if (flags & forces_encoding != 0) return error.NotImplementedError;
+        if (flags & forces_encoding != 0) return cc.notImplemented(@ptrCast(node), "an encoding flag on an interpolated regexp");
         // The joined string's own encoding decides, so the compile-time guess is
         // only good for the pinning bit.
         options.fixed_encoding = fixed and (flags & c.PM_REGULAR_EXPRESSION_FLAGS_FORCED_US_ASCII_ENCODING == 0);
@@ -3009,26 +3002,34 @@ pub const Compiler = struct {
         return try scope.pushLoadSymbol(prism.Prism.unwrapSymbol(node));
     }
 
+    /// A local the env has no slot for. No node to point at: the lookup is by name,
+    /// and failing it means the compiler lost track of a capture, not that Ruby
+    /// asked for something unsupported.
+    fn noLocalSlot(name: []const u8, depth: u16) error{NotImplementedError} {
+        std.debug.print("unimplemented: local `{s}` at depth {d} has no env slot\n", .{ name, depth });
+        return error.NotImplementedError;
+    }
+
     fn readLocalAt(_: *Compiler, scope: *Scope, name: []const u8, depth: u16) !*Insn {
         if (depth == 0) {
             // A captured local lives in the env — read it through this frame's `%ep`
             // so the owner sees the same storage the closure writes. Otherwise SSA.
             if (scope.isCaptured(name)) {
-                const off = scope.localIndex(name) orelse return error.NotImplementedError;
+                const off = scope.localIndex(name) orelse return noLocalSlot(name, depth);
                 return try scope.pushGetLocal(try scope.readVariable("%ep", scope.currentBlock()), off);
             }
             return try scope.readVariable(name, scope.currentBlock());
         }
         // Reaching a local from a nested scope captures it in its owner.
         try scope.markCapturedAtDepth(name, depth);
-        const offset = scope.localIndexAtDepth(name, depth) orelse return error.NotImplementedError;
+        const offset = scope.localIndexAtDepth(name, depth) orelse return noLocalSlot(name, depth);
         return try scope.pushGetLocal(try scope.pushGetEp(depth), offset);
     }
 
     fn writeLocalAt(cc: *Compiler, scope: *Scope, name: []const u8, depth: u16, val: *Insn) !void {
         if (depth == 0) {
             if (scope.isCaptured(name)) {
-                const off = scope.localIndex(name) orelse return error.NotImplementedError;
+                const off = scope.localIndex(name) orelse return noLocalSlot(name, depth);
                 try scope.pushSetLocal(try scope.readVariable("%ep", scope.currentBlock()), off, val);
                 // Reads compiled before the capture was known are SSA, like a loop
                 // header's, and only see the write through its definition.
@@ -3040,7 +3041,7 @@ pub const Compiler = struct {
             return;
         }
         try scope.markCapturedAtDepth(name, depth);
-        const offset = scope.localIndexAtDepth(name, depth) orelse return error.NotImplementedError;
+        const offset = scope.localIndexAtDepth(name, depth) orelse return noLocalSlot(name, depth);
         try scope.pushSetLocal(try scope.pushGetEp(depth), offset, val);
     }
 
@@ -3151,7 +3152,7 @@ pub const Compiler = struct {
             var s: *Scope = scope;
             while (s.is_block and !s.is_lambda) : (levels += 1) s = s.parent orelse
                 // A block with no enclosing scope: nothing to return from.
-                return error.NotImplementedError;
+                return cc.notImplemented(@ptrCast(node), "`return` in a block with no enclosing method");
             break :blk levels;
         };
 
@@ -3179,7 +3180,7 @@ pub const Compiler = struct {
     fn compileBreakNode(cc: *Compiler, scope: *Scope, node: *const c.pm_break_node_t) !*Insn {
         // A `break` in a block exits the method that yielded, which needs a non-local
         // exit; refused rather than crashed until there is one.
-        const frame = scope.currentLoopFrame() orelse return error.NotImplementedError;
+        const frame = scope.currentLoopFrame() orelse return cc.notImplemented(@ptrCast(node), "`break` from a block");
 
         // Value: `break` == nil, `break EXPR` == EXPR. Multi-arg `break a, b`
         // would be array-wrapped; not yet handled. A value-carrying break is
@@ -3187,7 +3188,7 @@ pub const Compiler = struct {
         // bare break just yields nil like the natural exit.
         const val = if (node.*.arguments) |args_ptr| val_blk: {
             const arg_size = args_ptr.*.arguments.size;
-            if (arg_size > 1) return error.NotImplementedError;
+            if (arg_size > 1) return cc.notImplemented(@ptrCast(node), "`break` with several values");
             const arg = args_ptr.*.arguments.nodes[0..arg_size][0];
             frame.value_break = true;
             break :val_blk try cc.compileNode(scope, arg);
@@ -3233,7 +3234,7 @@ pub const Compiler = struct {
         const target: *const c.pm_constant_path_node_t = @ptrCast(node.*.target);
         // No parent means `::B = v`, a write rooted at Object; the root cbase isn't
         // wired yet, same gap as `compileConstantPathNode`.
-        const parent = target.*.parent orelse return error.NotImplementedError;
+        const parent = target.*.parent orelse return cc.notImplemented(@ptrCast(node), "`::Foo = v` (a top-level constant path)");
         // Receiver before value: `a::B = c` evaluates left to right.
         const owner = try cc.compileNode(scope, parent);
         const value = try cc.compileNode(scope, @ptrCast(node.*.value));
@@ -3250,10 +3251,10 @@ pub const Compiler = struct {
             c.PM_CONSTANT_PATH_NODE => blk: {
                 const cast: *const c.pm_constant_path_node_t = @ptrCast(path);
                 // No parent means `class ::Foo` — the root cbase isn't wired yet.
-                const parent = cast.*.parent orelse return error.NotImplementedError;
+                const parent = cast.*.parent orelse return cc.notImplemented(path, "`module ::Foo` (a top-level constant path)");
                 break :blk try cc.compileNode(scope, parent);
             },
-            else => return error.NotImplementedError,
+            else => return cc.notImplemented(path, "a module name of this kind"),
         };
 
         const module_name = cc.stringFromId(node.*.name);
@@ -3265,17 +3266,20 @@ pub const Compiler = struct {
         return try scope.pushDefineModule(cbase, module_name, cref, body_cfg);
     }
 
-    fn notImplemented(self: *Compiler, node: *const c.pm_node_t) !*Insn {
+    /// Report a construct the compiler can't lower yet at `node`'s location, and fail
+    /// with `NotImplementedError`. `reason` says what is missing when the node's type
+    /// alone doesn't, which is most guards: a `def` whose parameter mix is not
+    /// supported is still just a `PM_PARAMETERS_NODE`.
+    fn notImplemented(self: *Compiler, node: *const c.pm_node_t, reason: ?[]const u8) error{NotImplementedError} {
         const src = self.origins.sources.file(self.file);
         const lc = src.lineColumn(@intCast(node.location.start - self.parser.start));
+        const kind = c.pm_node_type_to_str(node.*.type);
 
-        std.debug.print("{s}:{d}:{d}: unimplemented node {s}\n", .{
-            src.path,
-            lc.line,
-            lc.column,
-            c.pm_node_type_to_str(node.*.type),
-            //src.lineColumn();
-        });
+        if (reason) |r| {
+            std.debug.print("{s}:{d}:{d}: unimplemented: {s} ({s})\n", .{ src.path, lc.line, lc.column, r, kind });
+        } else {
+            std.debug.print("{s}:{d}:{d}: unimplemented node {s}\n", .{ src.path, lc.line, lc.column, kind });
+        }
         return error.NotImplementedError;
     }
 
@@ -3335,7 +3339,7 @@ pub const Compiler = struct {
                 // `a&.[i] = v` must no-op when `a` is nil, and a block argument on an
                 // index has nowhere to go in the `[]=` we emit.
                 if ((t.*.base.flags & c.PM_CALL_NODE_FLAGS_SAFE_NAVIGATION) != 0 or t.*.block != null)
-                    _ = try cc.notImplemented(target);
+                    return cc.notImplemented(target, "an index target with `&.` or a block");
 
                 const recv = try cc.compileNode(scope, t.*.receiver);
                 var flags: ir.CallFlags = .{ .self_call = false };
@@ -3348,7 +3352,7 @@ pub const Compiler = struct {
                 // The assigned value goes on the end of the argument list, past a
                 // splat or keywords — which is not where the boundary would put it.
                 if (flags.has_splat or flags.has_kwsplat or flags.has_forward or flags.kw_names.len > 0)
-                    _ = try cc.notImplemented(target);
+                    return cc.notImplemented(target, "an index target with a splat, keywords or `...`");
 
                 try preps.items.append(cc.allocator, .{
                     .recv = recv,
@@ -3376,7 +3380,7 @@ pub const Compiler = struct {
         switch (c.PM_NODE_TYPE(target)) {
             c.PM_LOCAL_VARIABLE_TARGET_NODE => {
                 const t: *const c.pm_local_variable_target_node_t = @ptrCast(target);
-                if (t.*.depth != 0) return error.NotImplementedError;
+                if (t.*.depth != 0) return self.notImplemented(target, "assigning a local of an enclosing scope in a multiple assignment");
                 const name = self.stringFromId(t.*.name);
                 try scope.writeVariable(name, scope.currentBlock(), value);
                 try self.writeThrough(scope, name, value);
@@ -3415,7 +3419,7 @@ pub const Compiler = struct {
             // A nested destructure: `do |((a, b), c)|`, or `x, (y, z) = ...`.
             c.PM_MULTI_TARGET_NODE => try self.destructureParam(scope, @ptrCast(target), value, preps),
             else => {
-                _ = try self.notImplemented(target);
+                return self.notImplemented(target, null);
             },
         }
     }
@@ -3587,13 +3591,13 @@ pub const Compiler = struct {
     /// which is what the block's natural end does, so it is the same `leave`.
     fn compileBlockNext(cc: *Compiler, scope: *Scope, node: *const c.pm_next_node_t) !*Insn {
         // Outside a block too, this is Ruby's "Invalid next" syntax error.
-        if (!scope.is_block) return error.NotImplementedError;
+        if (!scope.is_block) return cc.notImplemented(@ptrCast(node), "`next` outside a block");
 
         // `next` == nil, `next EXPR` == EXPR, and that is the block's value here.
         const val = if (node.*.arguments) |args_ptr| val_blk: {
             const arg_size = args_ptr.*.arguments.size;
             // `next a, b` would be array-wrapped; not yet handled.
-            if (arg_size > 1) return error.NotImplementedError;
+            if (arg_size > 1) return cc.notImplemented(@ptrCast(node), "`next` with several values");
             break :val_blk try cc.compileNode(scope, args_ptr.*.arguments.nodes[0..arg_size][0]);
         } else try scope.pushLoadNil();
 
