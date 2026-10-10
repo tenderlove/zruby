@@ -626,21 +626,7 @@ pub const VM = struct {
                 return self.rt.raiseWith(self.rt.eNotImplementedError, "`**` on a non-Hash is not supported yet");
             }
             if (src.cast(RHash).size() == 0) return given - 1;
-            // Another key would have to be hashed with Ruby code.
-            var it = src.cast(RHash).iterator();
-            while (it.next() catch unreachable) |pair| {
-                if (!pair.key.isSymbol()) {
-                    return self.rt.raiseWith(self.rt.eNotImplementedError, "a non-Symbol key in `**` is not supported yet");
-                }
-            }
-            const scope = self.rt.newScope();
-            defer scope.release();
-            const from = scope.hold(RHash, src);
-            // Sized up front, so no insert grows the table under the walk.
-            const out = scope.hold(RHash, try RHash.init(self.rt, from.ptr().size(), self.rt.cHash));
-            var walk = from.ptr().iterator();
-            while (walk.next() catch unreachable) |pair| try out.ptr().put(self.rt, pair.key, pair.value);
-            regs[lir.arg(@intCast(given))] = out.get();
+            regs[lir.arg(@intCast(given))] = try RHash.copy(self.rt, src, self.rt.cHash);
             return given;
         }
 
@@ -8075,8 +8061,6 @@ test "the `**` shapes the calling convention cannot place yet are rejected" {
 
     // Refused at the boundary, where the callee is known.
     for ([_][]const u8{
-        // A copy of a non-Symbol key would have to hash it with Ruby code.
-        "def foo(a); a; end; foo(**{'x' => 1})",
         // A non-Hash needs `to_hash`, and naming a non-Symbol key in the error needs
         // `inspect`. Both dispatch, which would run Ruby on the staged arguments.
         "def foo(a:); a; end; foo(**5)",
@@ -8089,6 +8073,24 @@ test "the `**` shapes the calling convention cannot place yet are rejected" {
     }) |src| {
         _ = try vm.expectRaises(mem, vm.eNotImplementedError(), src);
     }
+}
+
+test "non-Symbol keys to a method that declares no keywords arrive as one positional Hash" {
+    const mem = testing.allocator;
+
+    try expectStringEval(mem,
+        \\def m(x, h) = h
+        \\[m(7, 7 => 1, 8 => 7)[7], m(7, 7 => 1, 8 => 7).size, m(7, "a" => 1, b: 2).keys].inspect
+    , "[1, 2, [\"a\", :b]]");
+
+    // The `**` copy keeps each key's stored hash, so it runs no Ruby to rehash, and a
+    // key whose `hash` is Ruby code still goes in through it at the call site.
+    try expectStringEval(mem,
+        \\class K; def hash = 1; def eql?(o) = true; end
+        \\def m(h) = h
+        \\h = {"x" => 1}
+        \\[m(**h)["x"], m(**h).equal?(h), m(K.new => 1, K.new => 2).size].inspect
+    , "[1, false, 1]");
 }
 
 test "keywords to a method that declares none arrive as one positional Hash" {

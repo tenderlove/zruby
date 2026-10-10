@@ -1131,11 +1131,14 @@ pub const Compiler = struct {
             return &.{};
         }
 
-        // `foo(a: 1, **h)` / `foo(**h, **g)`: one Hash built here instead, in written
-        // order so later keys win. `hset` and the merge primitive are both unredefinable,
-        // so a monkey patch cannot change what the call passes.
+        // `foo(a: 1, **h)` / `foo(**h, **g)` / `foo(1 => 2)`: one Hash built here
+        // instead, in written order so later keys win. A non-Symbol key has no name to
+        // sort by, so it goes this way too. `hset` and the merge primitive are both
+        // unredefinable, so a monkey patch cannot change what the call passes.
         const mixed = for (elements) |elem| {
             if (c.PM_NODE_TYPE(elem) == c.PM_ASSOC_SPLAT_NODE) break true;
+            const assoc: *const c.pm_assoc_node_t = @ptrCast(elem);
+            if (c.PM_NODE_TYPE(assoc.*.key) != c.PM_SYMBOL_NODE) break true;
         } else false;
         if (mixed) {
             const size = try scope.pushLoadi(elements.len);
@@ -1145,10 +1148,13 @@ pub const Compiler = struct {
                     c.PM_ASSOC_NODE => {
                         const assoc: *const c.pm_assoc_node_t = @ptrCast(e);
                         const key = try cc.compileNode(scope, assoc.*.key);
-                        // A key whose `hash`/`eql?` runs Ruby cannot be a keyword here.
-                        if (!heap_ssa.isSafeHashKey(key)) return cc.notImplemented(assoc.*.key, "a keyword key whose hash/eql? can run Ruby");
                         const value = try cc.compileNode(scope, assoc.*.value);
-                        try scope.pushHset(built, key, value);
+                        // A key whose `hash`/`eql?` may run Ruby inserts as a call.
+                        if (heap_ssa.isSafeHashKey(key)) {
+                            try scope.pushHset(built, key, value);
+                        } else {
+                            try scope.pushCset(built, key, value);
+                        }
                     },
                     c.PM_ASSOC_SPLAT_NODE => {
                         const splat: *const c.pm_assoc_splat_node_t = @ptrCast(e);
@@ -1172,7 +1178,6 @@ pub const Compiler = struct {
         for (elements, pairs) |elem, *pair| {
             if (c.PM_NODE_TYPE(elem) != c.PM_ASSOC_NODE) return cc.notImplemented(elem, null);
             const assoc: *const c.pm_assoc_node_t = @ptrCast(elem);
-            if (c.PM_NODE_TYPE(assoc.*.key) != c.PM_SYMBOL_NODE) return cc.notImplemented(assoc.*.key, "a non-Symbol keyword argument key");
             const key: *const c.pm_symbol_node_t = @ptrCast(assoc.*.key);
             pair.* = .{
                 .name = prism.Prism.unwrapSymbol(key),

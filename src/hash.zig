@@ -574,6 +574,23 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             return self.table.cast(StHash).rebuilds_num;
         }
 
+        /// A new hash of `class` holding `src`'s entries under the hashes they were
+        /// stored with. Nothing is rehashed or compared, so it never runs Ruby,
+        /// whatever the keys are.
+        pub fn copy(rt: *Runtime, src: Value, class: Value) !Value {
+            const scope = rt.newScope();
+            defer scope.release();
+            const from = scope.hold(Self, src);
+            const out = scope.hold(Self, try Self.init(rt, from.ptr().size(), class));
+            const old = from.ptr().table.cast(StHash);
+            const new = out.ptr().table.cast(StHash);
+            rebuildWith(new, old, old.entries_start, old.entries_bound);
+            new.num_entries = old.num_entries;
+            // The stored hashes are identity hashes when this is set.
+            if (comptime dispatches) out.ptr().by_identity = from.ptr().by_identity;
+            return out.get();
+        }
+
         /// `Hash.allocate`: an empty hash belonging to the class it was handed.
         fn hashAlloc(rt: *Runtime, class: Value) Error!Value {
             return Self.init(rt, 0, class);
