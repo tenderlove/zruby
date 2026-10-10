@@ -840,6 +840,145 @@ pub const VM = struct {
         }
     }
 
+    fn hasKeywordTail(ar: Arity) bool {
+        return ar.kw_rest or (ar.keywords() > 0 and ((ar.has_rest and !ar.forwards) or ar.post > 0));
+    }
+
+    fn bindKeywordTail(
+        self: *VM,
+        ar: Arity,
+        callee_kw: []const Value,
+        given: u16,
+        sp: usize,
+        site: ?Value,
+        splat: bool,
+        positional_bound: bool,
+    ) RtError!void {
+        // Copied out: the names live in the callee's ISeq, which an allocation can move.
+        var decl_buf: [lir.max_args]SymbolId = undefined;
+        for (callee_kw, 0..) |n, j| decl_buf[j] = n.toSymbolId();
+        const decl = decl_buf[0..callee_kw.len];
+
+        const scope = self.rt.newScope();
+        defer scope.release();
+        const held_site = scope.holdRef(site orelse Value.qnil);
+        const kw_count: usize = if (splat) 1 else if (site) |s| CallInfo.kwNamesOf(s).len else 0;
+        const positional = given - kw_count;
+
+        var vals: [lir.max_args]handle.Ref = undefined;
+        var found: u64 = 0;
+        var swept = scope.holdRef(Value.qnil);
+
+        if (splat) {
+            const src = self.stagedArg(&self.ec.regs, sp, given, given);
+            if (!src.isHash()) {
+                return self.rt.raiseWith(self.rt.eNotImplementedError, "`**` on a non-Hash is not supported yet");
+            }
+            const h = scope.hold(RHash, src);
+            var n_found: usize = 0;
+            var it = h.ptr().iterator();
+            while (it.next() catch unreachable) |pair| {
+                const j = declaredKeywordId(decl, pair.key) orelse continue;
+                if (found & bit(j) == 0) n_found += 1;
+                found |= bit(j);
+                vals[j] = scope.holdRef(pair.value);
+            }
+            try self.checkMissingKeywords(ar, decl, found);
+            if (n_found != h.ptr().size()) {
+                if (!ar.kw_rest) {
+                    var unknown: std.ArrayList(SymbolId) = .empty;
+                    defer unknown.deinit(self.rt.mem);
+                    var extra = h.ptr().iterator();
+                    while (extra.next() catch unreachable) |pair| {
+                        if (declaredKeywordId(decl, pair.key) != null) continue;
+                        // Naming a non-Symbol key in the error needs `inspect`.
+                        if (!pair.key.isSymbol()) {
+                            return self.rt.raiseWith(self.rt.eNotImplementedError, "a non-Symbol key in `**` is not supported yet");
+                        }
+                        try unknown.append(self.rt.mem, pair.key.toSymbolId());
+                    }
+                    return self.rt.raiseUnknownKeywords(unknown.items);
+                }
+            }
+            if (ar.kw_rest) {
+                // A copy keeps every key's stored hash, and the declared keys come back
+                // out by Symbol, so neither step runs Ruby.
+                swept = scope.holdRef(try RHash.copy(self.rt, h.get(), self.rt.cHash));
+                for (decl, 0..) |name, j| {
+                    if (found & bit(j) != 0) _ = try swept.get().cast(RHash).delete(self.rt, Value.fromSymbolId(name));
+                }
+            }
+        } else {
+            const names_len = if (site) |s| CallInfo.kwNamesOf(s).len else 0;
+            var leftover: usize = 0;
+            for (0..names_len) |k| {
+                const name = CallInfo.kwNamesOf(held_site.get())[k];
+                const value = self.stagedArg(&self.ec.regs, sp, given, positional + 1 + k);
+                const j = std.mem.indexOfScalar(SymbolId, decl, name) orelse {
+                    leftover += 1;
+                    continue;
+                };
+                found |= bit(j);
+                vals[j] = scope.holdRef(value);
+            }
+            try self.checkMissingKeywords(ar, decl, found);
+            if (leftover > 0 and !ar.kw_rest) {
+                var unknown: std.ArrayList(SymbolId) = .empty;
+                defer unknown.deinit(self.rt.mem);
+                for (CallInfo.kwNamesOf(held_site.get())) |n| {
+                    if (std.mem.indexOfScalar(SymbolId, decl, n) == null) try unknown.append(self.rt.mem, n);
+                }
+                return self.rt.raiseUnknownKeywords(unknown.items);
+            }
+            if (ar.kw_rest) {
+                // Sized up front, so no put grows the table; Symbol keys hash natively.
+                swept = scope.holdRef(try RHash.init(self.rt, leftover, self.rt.cHash));
+                for (0..names_len) |k| {
+                    const name = CallInfo.kwNamesOf(held_site.get())[k];
+                    if (std.mem.indexOfScalar(SymbolId, decl, name) != null) continue;
+                    const value = self.stagedArg(&self.ec.regs, sp, given, positional + 1 + k);
+                    try swept.get().cast(RHash).put(self.rt, Value.fromSymbolId(name), value);
+                }
+            }
+        }
+
+        const tail = ar.has_rest or hasOptionalTail(ar);
+        if (!positional_bound and tail) {
+            const Src = struct {
+                vm: *VM,
+                sp: usize,
+                given: u16,
+                fn at(src: @This(), i: usize) Value {
+                    return src.vm.stagedArg(&src.vm.ec.regs, src.sp, src.given, 1 + i);
+                }
+            };
+            try self.bindOptionalTail(ar, positional, Src{ .vm = self, .sp = sp, .given = given });
+        }
+
+        const regs = &self.ec.regs;
+        const first: usize = 1 + ar.required + ar.optional + (if (ar.has_rest) 0 else ar.post);
+        std.debug.assert(first + decl.len + @intFromBool(ar.kw_rest) <= lir.max_args);
+        for (0..decl.len) |j| {
+            regs[lir.arg(@intCast(first + j))] = if (found & bit(j) != 0) vals[j].get() else Value.absent;
+        }
+        if (ar.kw_rest) regs[lir.arg(@intCast(first + decl.len))] = swept.get();
+        if (!positional_bound and !tail) fillAbsentParams(regs, ar, positional);
+    }
+
+    fn declaredKeywordId(decl: []const SymbolId, key: Value) ?usize {
+        if (!key.isSymbol()) return null;
+        return std.mem.indexOfScalar(SymbolId, decl, key.toSymbolId());
+    }
+
+    fn checkMissingKeywords(self: *VM, ar: Arity, decl: []const SymbolId, found: u64) RtError!void {
+        var missing: std.ArrayList(SymbolId) = .empty;
+        defer missing.deinit(self.rt.mem);
+        for (decl, 0..) |n, j| {
+            if (found & bit(j) == 0 and ar.kwRequiredAt(j)) try missing.append(self.rt.mem, n);
+        }
+        if (missing.items.len > 0) return self.rt.raiseMissingKeywords(missing.items);
+    }
+
     fn fillAbsentParams(regs: []Value, ar: Arity, positional: usize) void {
         const end: usize = 1 + ar.required + ar.optional;
         std.debug.assert(ar.optional == 0 or end <= lir.max_args);
@@ -1517,10 +1656,11 @@ pub const VM = struct {
                 // of that reads `self.ec.sp`.
                 self.ec.sp = sp;
 
+                var missing: ?SymbolId = null;
                 // `findMethod`, `superStart` and `findInstanceMethod` all allocate
                 // nothing, so the entry and def pointers below are good until the first
                 // allocating step of whichever arm runs.
-                const mv = if (info.flags.is_super) sup: {
+                var mv = if (info.flags.is_super) sup: {
                     // The compiler rejects `super` in a block, so this slot is a method
                     // entry; a block frame's holds an `RBlock`, which has none to read.
                     const running = self.ec.stack[fp + frame_method];
@@ -1539,16 +1679,28 @@ pub const VM = struct {
                         try self.intoHandler(err, cursor, entry_sp);
                         continue :vm v.step(pc);
                     };
-                } else self.rt.findMethod(regs[0], info.name) orelse {
-                    const err = self.rt.raiseNoMethod(regs[0], info.name);
-                    try self.intoHandler(err, cursor, entry_sp);
-                    continue :vm v.step(pc);
+                } else self.rt.findMethod(regs[0], info.name) orelse mm: {
+                    // A miss calls `method_missing` with the name in front, which is
+                    // put there once the arguments are all in place below.
+                    missing = info.name;
+                    break :mm self.rt.findMethodMissing(regs[0]) orelse {
+                        const err = self.rt.raiseNoMethod(regs[0], info.name);
+                        try self.intoHandler(err, cursor, entry_sp);
+                        continue :vm v.step(pc);
+                    };
                 };
                 // Before arity: a delegating entry has no arity of its own, and this
                 // is the order that answers NoMethodError when both are wrong. A `super`
                 // site is a self call, so this skips it — `super` may target a private
                 // method, which is the whole point of `private` plus `super`.
-                if (!info.flags.self_call and mv.cast(RMethod).visibility == .private) {
+                if (missing == null and !info.flags.self_call and mv.cast(RMethod).visibility == .private) private: {
+                    // A private method out of reach is a miss too, as far as an
+                    // overriding `method_missing` is concerned.
+                    if (self.rt.findMethodMissing(regs[0])) |m| {
+                        missing = info.name;
+                        mv = m;
+                        break :private;
+                    }
                     const err = self.rt.raisePrivateMethod(regs[0], info.name);
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.step(pc);
@@ -1593,7 +1745,7 @@ pub const VM = struct {
                         }
                     };
 
-                    if (def.kind == .iseq and a.has_rest and !a.forwards) {
+                    if (def.kind == .iseq and a.has_rest and !a.forwards and missing == null and !hasKeywordTail(a)) {
                         // `*rest` callee: build its Array here from the forwarded args
                         // (like the splat array-consuming path). `!forwards` because a
                         // `...` callee reports `has_rest` but gathers nothing.
@@ -1690,7 +1842,7 @@ pub const VM = struct {
                     // the splat Array, and this path would sweep them into the rest
                     // Array, so it expands below too.
                     const kw_at_end = info.flags.has_kw or info.flags.has_kwsplat;
-                    if (def.kind == .iseq and a.has_rest and !a.forwards and !kw_at_end) {
+                    if (def.kind == .iseq and a.has_rest and !a.forwards and !kw_at_end and missing == null) {
                         // Array-consuming rest path: a `*rest` callee reads the tail as
                         // an Array, so rather than splatting the whole Array onto the
                         // stack and regathering it, build the rest (plus posts) Array
@@ -1812,25 +1964,83 @@ pub const VM = struct {
                         if (j + 1 < lir.max_args) regs[j + 1] = src else self.ec.stack[sp - (given - j)] = src;
                     }
                     given -= 1;
-                    const entry = self.rt.findMethod(regs[0], target_id) orelse {
-                        self.ec.sp = sp;
-                        const err = self.rt.raiseNoMethod(regs[0], target_id);
-                        try self.intoHandler(err, cursor, entry_sp);
-                        continue :vm v.step(pc);
+                    const entry = self.rt.findMethod(regs[0], target_id) orelse mm: {
+                        missing = target_id;
+                        break :mm self.rt.findMethodMissing(regs[0]) orelse {
+                            self.ec.sp = sp;
+                            const err = self.rt.raiseNoMethod(regs[0], target_id);
+                            try self.intoHandler(err, cursor, entry_sp);
+                            continue :vm v.step(pc);
+                        };
                     };
-                    if (public_only and entry.cast(RMethod).visibility == .private) {
+                    var resolved = entry;
+                    if (missing == null and public_only and entry.cast(RMethod).visibility == .private) private: {
+                        if (self.rt.findMethodMissing(regs[0])) |m| {
+                            missing = target_id;
+                            resolved = m;
+                            break :private;
+                        }
                         self.ec.sp = sp;
                         const err = self.rt.raisePrivateMethod(regs[0], target_id);
                         try self.intoHandler(err, cursor, entry_sp);
                         continue :vm v.step(pc);
                     }
-                    target = self.rt.resolveZSuper(self.rt.classOf(regs[0]), entry) orelse {
+                    target = self.rt.resolveZSuper(self.rt.classOf(regs[0]), resolved) orelse {
                         self.ec.sp = sp;
                         const err = self.rt.raiseNoMethod(regs[0], target_id);
                         try self.intoHandler(err, cursor, entry_sp);
                         continue :vm v.step(pc);
                     };
                     def = target.cast(RMethod).body();
+                }
+
+                if (missing) |name| {
+                    const mm = def.arity();
+                    if (given + 2 <= lir.max_args) {
+                        var i: usize = given;
+                        while (i >= 1) : (i -= 1) regs[lir.arg(@intCast(i + 1))] = regs[lir.arg(@intCast(i))];
+                        regs[lir.arg(1)] = Value.fromSymbolId(name);
+                        given += 1;
+                    } else if (def.kind == .iseq and mm.has_rest and !mm.forwards and
+                        !info.flags.has_kw and !info.flags.has_kwsplat)
+                    {
+                        // No register left to shift into, but a rest can take the
+                        // arguments as they lie, with the name read in front of them.
+                        self.ec.sp = sp;
+                        if (!mm.acceptsPositional(given + 1)) {
+                            const err = self.rt.raiseArityFor(mm, given + 1);
+                            try self.intoHandler(err, cursor, entry_sp);
+                            continue :vm v.step(pc);
+                        }
+                        const scope = self.rt.newScope();
+                        defer scope.release();
+                        const held_target = scope.holdRef(target);
+                        const Src = struct {
+                            vm: *VM,
+                            sp: usize,
+                            given: u16,
+                            name: SymbolId,
+                            fn at(src: @This(), i: usize) Value {
+                                if (i == 0) return Value.fromSymbolId(src.name);
+                                return src.vm.stagedArg(&src.vm.ec.regs, src.sp, src.given, i);
+                            }
+                        };
+                        const bound = self.bindOptionalTail(mm, given + 1, Src{ .vm = self, .sp = sp, .given = given, .name = name });
+                        target = held_target.get();
+                        def = target.cast(RMethod).body();
+                        v.reload();
+                        bound catch |err| {
+                            try self.intoHandler(err, cursor, entry_sp);
+                            continue :vm v.step(pc);
+                        };
+                        given += 1;
+                        rest_prebuilt = true;
+                    } else {
+                        self.ec.sp = sp;
+                        const err = self.rt.raiseWith(self.rt.eNotImplementedError, "method_missing past the argument-register window without a rest to take the arguments");
+                        try self.intoHandler(err, cursor, entry_sp);
+                        continue :vm v.step(pc);
+                    }
                 }
 
                 const ar = def.arity();
@@ -1851,9 +2061,10 @@ pub const VM = struct {
                 else
                     null;
                 var kw_splat = if (kw_site) |site| CallInfo.fromValue(site).flags.has_kwsplat else false;
+                const kw_tail = def.kind == .iseq and hasKeywordTail(ar);
 
                 // Build a hash to pass to the callee
-                if (kw_site != null and callee_kw.len == 0 and
+                if (kw_site != null and callee_kw.len == 0 and !kw_tail and
                     (kw_splat or CallInfo.kwNamesOf(kw_site.?).len > 0))
                 {
                     self.ec.sp = sp;
@@ -1873,10 +2084,10 @@ pub const VM = struct {
                     kw_splat = false;
                 }
 
-                const kw_named = kw_site != null and !kw_splat and (info.flags.has_kw or callee_kw.len > 0);
+                const kw_named = kw_site != null and !kw_splat and (info.flags.has_kw or callee_kw.len > 0 or kw_tail);
                 const kw_count: usize = if (kw_splat) 1 else if (kw_named) CallInfo.kwNamesOf(kw_site.?).len else 0;
 
-                if (kw_splat) {
+                if (kw_splat and !kw_tail) {
                     // The Hash is the last argument, and its slot is the first keyword
                     // slot the binding writes, so it comes out first. Its values are
                     // collected before any slot is written, so it needs no positional
@@ -1901,7 +2112,7 @@ pub const VM = struct {
                     continue :vm v.step(pc);
                 }
 
-                if (kw_named) {
+                if (kw_named and !kw_tail) {
                     self.ec.sp = sp;
                     self.bindKeywords(regs, ar, given - kw_count, CallInfo.kwNamesOf(kw_site.?), callee_kw) catch |err| {
                         try self.intoHandler(err, cursor, entry_sp);
@@ -1914,7 +2125,22 @@ pub const VM = struct {
                 // landed, not the one the site was written with, so this is right for a
                 // splat's expansion, a `...` forward's width and `send`'s shift alike.
                 // A splat or `...` into a `*rest` callee bound its optional tail already.
-                if (def.kind == .iseq and hasOptionalTail(ar)) bind: {
+                if (kw_tail) {
+                    self.ec.sp = sp;
+                    const scope = self.rt.newScope();
+                    defer scope.release();
+                    // The `**` Hash and the rest Array can collect and move the method.
+                    const held_target = scope.holdRef(target);
+                    const bound = self.bindKeywordTail(ar, callee_kw, given, sp, if (kw_named or kw_splat) kw_site else null, kw_splat, rest_prebuilt);
+                    target = held_target.get();
+                    def = target.cast(RMethod).body();
+                    v.reload();
+                    bound catch |err| {
+                        try self.intoHandler(err, cursor, entry_sp);
+                        continue :vm v.step(pc);
+                    };
+                    rest_prebuilt = rest_prebuilt or ar.has_rest;
+                } else if (def.kind == .iseq and hasOptionalTail(ar)) bind: {
                     if (rest_prebuilt) break :bind;
                     std.debug.assert(kw_count == 0);
                     self.ec.sp = sp;
@@ -2792,7 +3018,15 @@ pub const VM = struct {
         self.ec.sp = frame_at + frame_header_len;
 
         const callee_kw = iseq.kwNameSlice();
-        if (!method.isLayout(.block) and hasOptionalTail(ar)) {
+        const kw_tail = !method.isLayout(.block) and hasKeywordTail(ar);
+        if (kw_tail) {
+            if (!ar.acceptsPositional(given)) return self.rt.raiseArityFor(ar, given);
+            try self.bindKeywordTail(ar, callee_kw, @intCast(given), self.ec.sp, null, false, false);
+            self.ec.stack[frame_at + frame_ret_pc] = (FrameCall{
+                .argc = @intCast(given + 1),
+                .flags = .{ .rest_prebuilt = ar.has_rest },
+            }).toValue();
+        } else if (!method.isLayout(.block) and hasOptionalTail(ar)) {
             if (!ar.acceptsPositional(given)) return self.rt.raiseArityFor(ar, given);
             const Src = struct {
                 vm: *VM,
@@ -2806,7 +3040,7 @@ pub const VM = struct {
                 .flags = .{ .rest_prebuilt = ar.has_rest },
             }).toValue();
         } else fillAbsentParams(&self.ec.regs, ar, given);
-        if (callee_kw.len > 0) try self.bindKeywords(&self.ec.regs, ar, given, &.{}, callee_kw);
+        if (callee_kw.len > 0 and !kw_tail) try self.bindKeywords(&self.ec.regs, ar, given, &.{}, callee_kw);
 
         return self.run(frame_at) catch |err| switch (err) {
             error.RubyException => error.RubyException,
@@ -8093,6 +8327,36 @@ test "non-Symbol keys to a method that declares no keywords arrive as one positi
     , "[1, false, 1]");
 }
 
+test "a miss calls method_missing with the name in front of the arguments" {
+    const mem = testing.allocator;
+
+    try expectStringEval(mem,
+        \\class C; def method_missing(m, *a, &b) = [m, a, b ? b.call : nil]; private def secret = 1; end
+        \\c = C.new
+        \\[c.x, c.x(1, 2) { 3 }, c.x(*[4, 5]), c.send(:y, 6), c.public_send(:secret), c.secret].inspect
+    , "[[:x, [], nil], [:x, [1, 2], 3], [:x, [4, 5], nil], [:y, [6], nil], [:secret, [], nil], [:secret, [], nil]]");
+
+    // Too wide to shift up a register: the rest takes the arguments where they lie.
+    try expectStringEval(mem,
+        \\class C; def method_missing(m, *a) = [m, a.size, a[-1]]; end
+        \\[C.new.x(1, 2, 3, 4, 5, 6, 7), C.new.x(*(1..12).to_a)].inspect
+    , "[[:x, 7, 7], [:x, 12, 12]]");
+}
+
+test "a miss with no method_missing of its own still raises NoMethodError" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    for ([_][]const u8{
+        "class C; end; C.new.nope",
+        "class C; def method_missing(m, *a) = super; end; C.new.nope",
+        "class C; private def secret = 1; end; C.new.secret",
+    }) |src| {
+        _ = try vm.expectRaises(mem, vm.eNoMethodError(), src);
+    }
+}
+
 test "keywords to a method that declares none arrive as one positional Hash" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
@@ -8154,15 +8418,47 @@ test "optional keywords the calling convention cannot place yet are rejected" {
     defer vm.deinit(mem);
 
     for ([_][]const u8{
-        "def foo(a: 1, **r); end", // a kwrest would have to collect the leftovers
-        "def foo(a, b = 1, c, d: 2); end", // a post moves the keyword window
         "def foo(a, b, c, d = 1, e:, f:, g:, h:); end", // a slide past the argument-register window
-        "def foo(a, *r, b: 1); end", // so does a rest
+        "def foo(a, *r, b:, c:, d:, e:, f:, g:, h:); end", // keywords behind a rest, past it too
+        "def foo(**); end", // nothing to name the Hash by
         "[1].each { |x, a: 1| }", // a block's arity is checked against `required`
         "->(a: 1) { a }.call", // same frame shape as a block
         "def foo(a, b, c, d, e, f, g, h: 1); end", // past the argument-register window
     }) |src| {
         try testing.expectError(error.NotImplementedError, vm.evalString(mem, src));
+    }
+}
+
+test "a `**` parameter sweeps up the keywords the method does not declare" {
+    const mem = testing.allocator;
+
+    // `Hash#to_a` in Ruby, so the sweep's order shows.
+    const pairs = "class Hash; def to_a; r = []; each { |k, v| r << [k, v] }; r; end; end\n";
+    try expectStringEval(mem, pairs ++
+        \\def m(a, b = 2, *r, z, k: 1, **kw) = [a, b, r, z, k, kw.to_a]
+        \\[m(1, 9), m(1, 2, 3, 4, 5, k: 6, j: 7), m(1, 2, **{"s" => 3, k: 4})].inspect
+    , "[[1, 2, [], 9, 1, []], [1, 2, [3, 4], 5, 6, [[:j, 7]]], [1, 2, [], 2, 4, [[\"s\", 3]]]]");
+
+    // Through a splat, a forward, a wide call, and a bare `super`, which hands the
+    // swept keywords on ahead of the declared ones.
+    try expectStringEval(mem, pairs ++
+        \\def m(*a, **kw) = [a.size, kw.to_a]
+        \\def f(...) = m(...)
+        \\class P; def s(*a, **kw) = [a, kw.to_a]; end
+        \\class C < P; def s(x, *r, k: 1, **kw) = super; end
+        \\[m(*[1, 2], k: 3), f(1, k: 2), m(*(1..10).to_a, k: 1), C.new.s(1, 2, k: 3, j: 4)].inspect
+    , "[[2, [[:k, 3]]], [1, [[:k, 2]]], [10, [[:k, 1]]], [[1, 2], [[:j, 4], [:k, 3]]]]");
+
+    // A `**` parameter never makes the keywords positional, and a method declaring
+    // keywords past a rest still rejects the ones it does not know.
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+    for ([_][]const u8{
+        "def m(**kw) = kw; m(1)",
+        "def m(*a, k: 1) = a; m(1, j: 2)",
+        "def m(a, k:, **kw) = a; m(1, j: 2)",
+    }) |src| {
+        _ = try vm.expectRaises(mem, vm.eArgumentError(), src);
     }
 }
 

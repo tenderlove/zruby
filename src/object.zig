@@ -447,6 +447,8 @@ pub const RObject = struct {
         try rt.defineMethod(rt.cBasicObject, "==", objEqual);
         try rt.defineMethod(rt.cBasicObject, "equal?", objEqual);
         try rt.defineEntry(rt.cBasicObject, try rt.intern("__send__"), .{ .frame_special = .{ .kind = .send, .arity = -1 } }, .public);
+        try rt.defineMethod(rt.cBasicObject, "method_missing", runtime.methodMissingDefault);
+        try rt.exportMethod(rt.cBasicObject, rt.id_method_missing, .private);
         try rt.defineAllocFunc(rt.cBasicObject, objectAlloc);
     }
 };

@@ -102,6 +102,11 @@ fn mainToS(rt: *Runtime, _: Value) Error!Value {
     return rt.newString("main");
 }
 
+pub fn methodMissingDefault(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+    if (args.len == 0 or !args[0].isSymbol()) return rt.raiseWith(rt.eArgumentError, "no method name given");
+    return rt.raiseNoMethod(recv, args[0].toSymbolId());
+}
+
 pub const AllocFn = *const fn (*Runtime, Value) Error!Value;
 
 pub const Runtime = struct {
@@ -231,6 +236,7 @@ pub const Runtime = struct {
     global_variables: Value = Value.absent,
 
     id_initialize: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
+    id_method_missing: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
     id_hash: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
     id_eql: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
     id_eq: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
@@ -341,6 +347,7 @@ pub const Runtime = struct {
         self.top_cref = try RCRef.init(self, self.cObject, Value.qnil, .public);
 
         self.id_initialize = try self.intern("initialize");
+        self.id_method_missing = try self.intern("method_missing");
         self.id_hash = try self.intern("hash");
         self.id_eql = try self.intern("eql?");
         self.id_eq = try self.intern("==");
@@ -1753,6 +1760,13 @@ pub const Runtime = struct {
         }
         if (recv == self.top_self) return self.raisef(e, prefix ++ " '{s}' for main", .{name});
         return self.raisef(e, prefix ++ " '{s}' for an instance of {s}", .{ name, self.nameOfClassOf(recv) });
+    }
+
+    pub fn findMethodMissing(self: *Runtime, recv: Value) ?Value {
+        const m = self.findMethod(recv, self.id_method_missing) orelse return null;
+        const def = m.cast(RMethod).body();
+        if (def.kind == .native and def.func() == @intFromPtr(comptime nativeWrap(methodMissingDefault).func)) return null;
+        return m;
     }
 
     pub fn raiseNoMethod(self: *Runtime, recv: Value, id: SymbolId) Error {

@@ -756,30 +756,53 @@ pub const Compiler = struct {
 
         // A bare `super` forwards this frame's keywords as the values their locals hold
         // now, under the sorted names the parent declares them by. Forwarding none
-        // would quietly hand the parent its own defaults instead.
+        // would quietly hand the parent its own defaults instead. Behind a `**kw` they
+        // all go as one Hash, the swept ones first, the way CRuby orders it.
+        var kw_flags: ir.CallFlags = .{ .kw_names = scope.kw_names };
+        var kw_values: std.ArrayList(*Insn) = .empty;
+        defer kw_values.deinit(cc.allocator);
+        if (scope.kwrest_name) |kwrest_name| {
+            const swept = try scope.readVariable(kwrest_name, scope.currentBlock());
+            var all = swept;
+            if (scope.kw_names.len > 0) {
+                const built = try scope.pushNewHash(try scope.pushLoadi(scope.kw_names.len));
+                for (scope.kw_names) |name| {
+                    try scope.pushHset(built, try scope.pushLoadSymbol(name), try scope.readVariable(name, scope.currentBlock()));
+                }
+                const merge = comptime primitive.indexOf(&primitive.table, "rb_builtin_kwsplat_merge").?;
+                all = try scope.pushInvokeBuiltin(merge, "rb_builtin_kwsplat_merge", &.{ swept, built });
+            }
+            try kw_values.append(cc.allocator, all);
+            kw_flags = .{ .has_kwsplat = true };
+        } else {
+            for (scope.kw_names) |name| {
+                try kw_values.append(cc.allocator, try scope.readVariable(name, scope.currentBlock()));
+            }
+        }
+
         if (!scope.arity.has_rest) {
             for (scope.post_names) |name| {
                 try params.append(cc.allocator, try scope.readVariable(name, scope.currentBlock()));
             }
-            for (scope.kw_names) |name| {
-                try params.append(cc.allocator, try scope.readVariable(name, scope.currentBlock()));
-            }
-            return cc.emitSuper(scope, @ptrCast(node), params, @ptrCast(node.*.block), .{ .kw_names = scope.kw_names });
+            try params.appendSlice(cc.allocator, kw_values.items);
+            return cc.emitSuper(scope, @ptrCast(node), params, @ptrCast(node.*.block), kw_flags);
         }
 
         const rest_name = scope.rest_name orelse return cc.notImplemented(@ptrCast(node), "bare `super` with a rest parameter but no name for it");
         const rest = try scope.readVariable(rest_name, scope.currentBlock());
-        const trailing = scope.post_names.len + scope.kw_names.len > 0;
+        const trailing = scope.post_names.len + kw_values.items.len > 0;
         const splat = if (trailing) try cc.splatToNewArray(scope, rest) else try cc.coerceToArray(scope, rest);
         try params.append(cc.allocator, splat);
         const push = comptime primitive.indexOf(&primitive.table, "rb_builtin_ary_push").?;
-        for ([_][]const []const u8{ scope.post_names, scope.kw_names }) |names| {
-            for (names) |name| {
-                const val = try scope.readVariable(name, scope.currentBlock());
-                _ = try scope.pushInvokeBuiltin(push, "rb_builtin_ary_push", &.{ splat, val });
-            }
+        for (scope.post_names) |name| {
+            const val = try scope.readVariable(name, scope.currentBlock());
+            _ = try scope.pushInvokeBuiltin(push, "rb_builtin_ary_push", &.{ splat, val });
         }
-        return cc.emitSuper(scope, @ptrCast(node), params, @ptrCast(node.*.block), .{ .kw_names = scope.kw_names, .has_splat = true });
+        for (kw_values.items) |val| {
+            _ = try scope.pushInvokeBuiltin(push, "rb_builtin_ary_push", &.{ splat, val });
+        }
+        kw_flags.has_splat = true;
+        return cc.emitSuper(scope, @ptrCast(node), params, @ptrCast(node.*.block), kw_flags);
     }
 
     fn emitSuper(
@@ -1659,6 +1682,16 @@ pub const Compiler = struct {
                 c.PM_NODE_TYPE(kr) == c.PM_FORWARDING_PARAMETER_NODE
             else
                 false;
+            const kwrest: ?*const c.pm_keyword_rest_parameter_node_t = if (params.*.keyword_rest) |kr| switch (c.PM_NODE_TYPE(kr)) {
+                c.PM_FORWARDING_PARAMETER_NODE => null,
+                c.PM_KEYWORD_REST_PARAMETER_NODE => @ptrCast(kr),
+                else => return cc.notImplemented(kr, "a `**` parameter of this kind"),
+            } else null;
+            // Keywords the dispatch binds past a rest or posts, or sweeps into a `**`
+            // Hash, which it does at the call boundary into fixed slots.
+            const kw_tail = kwrest != null or
+                (params.*.keywords.size > 0 and (params.*.rest != null or params.*.posts.size > 0));
+            if (kw_tail and scope.is_block) return cc.notImplemented(@ptrCast(params), "keyword parameters with a rest, posts or `**` in a block");
 
             scope.arity = .{
                 .required = @intCast(params.*.requireds.size),
@@ -1703,8 +1736,8 @@ pub const Compiler = struct {
 
             // `def foo(a, b = 1)`: read every optional's argument slot
             if (params.*.optionals.size > 0) {
-                if (forwarding or params.*.keyword_rest != null or scope.is_block)
-                    return cc.notImplemented(@ptrCast(params), "optional parameters with `...`, `**kwrest` or in a block");
+                if (forwarding or scope.is_block)
+                    return cc.notImplemented(@ptrCast(params), "optional parameters with `...` or in a block");
 
                 const list = params.*.optionals.nodes[0..params.*.optionals.size];
                 const first_opt = param_base + params.*.requireds.size;
@@ -1744,14 +1777,16 @@ pub const Compiler = struct {
                 scope.post_names = post_names;
             }
 
+            const kw_first = param_base + params.*.requireds.size + params.*.optionals.size +
+                (if (params.*.rest == null) params.*.posts.size else 0);
+            if (kw_tail and kw_first + params.*.keywords.size + @intFromBool(kwrest != null) > lir.max_args)
+                return cc.notImplemented(@ptrCast(params), "keyword parameters past the argument-register window");
+
             // Keyword parameters (`def foo(a:, b: 1)`), required and optional alike:
             // both sides sort the whole set by name, so a keyword's slot is its index
             // in that sorted list.
             if (params.*.keywords.size > 0) {
                 const kws = params.*.keywords.nodes[0..params.*.keywords.size];
-                if (params.*.rest != null or params.*.posts.size > 0 or
-                    params.*.keyword_rest != null)
-                    return cc.notImplemented(@ptrCast(params), "keyword parameters with a rest, posts or `**kwrest`");
 
                 var kw_optional: u16 = 0;
                 for (kws) |knode| {
@@ -1764,7 +1799,7 @@ pub const Compiler = struct {
                     }
                 }
 
-                const first = param_base + params.*.requireds.size + params.*.optionals.size;
+                const first = kw_first;
 
                 const slides = kw_optional > 0 or params.*.optionals.size > 0;
                 if (slides and (scope.is_block or first + kws.len > lir.max_args))
@@ -1815,6 +1850,16 @@ pub const Compiler = struct {
                 scope.kw_names = kw_names;
             }
 
+            // `def foo(**kw)`: the Hash the dispatch swept the undeclared keywords into,
+            // in the slot after the declared ones.
+            if (kwrest) |kr| {
+                if (kr.*.name == 0) return cc.notImplemented(@ptrCast(kr), "an anonymous `**` parameter");
+                const name = cc.stringFromId(kr.*.name);
+                try scope.writeVariable(name, scope.currentBlock(), try scope.pushGetParam(kw_first + params.*.keywords.size));
+                scope.kwrest_name = name;
+                scope.arity.kw_rest = true;
+            }
+
             // `def foo(a, *rest, z)`: gather every argument past the leading requireds
             // into one Array, then peel the trailing posts off its end; what remains is
             // the rest. `param_layout` recovers the caller's argument count; `gather_rest`
@@ -1826,7 +1871,9 @@ pub const Compiler = struct {
             // `getparam` has to sit in the entry prologue, ahead of `param_layout`,
             // so the allocator keeps those arg registers live.
             if (params.*.rest != null or forwarding) {
-                const slots = try scope.arena.allocator().alloc(*Insn, lir.max_args - first);
+                // With keywords behind it the rest is always built at the call
+                // boundary, and the slots past `first` are the keywords'.
+                const slots = try scope.arena.allocator().alloc(*Insn, if (kw_tail) 0 else lir.max_args - first);
                 for (slots, first..) |*slot, idx| slot.* = try scope.pushGetParam(idx);
 
                 const layout = try scope.pushParamLayout();

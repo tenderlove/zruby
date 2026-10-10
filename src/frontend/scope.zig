@@ -78,6 +78,7 @@ pub const Scope = struct {
     required_names: []const []const u8 = &.{},
     optional_names: []const []const u8 = &.{},
     rest_name: ?[]const u8 = null,
+    kwrest_name: ?[]const u8 = null,
     post_names: []const []const u8 = &.{},
     kw_names: []const []const u8 = &.{},
     is_block: bool = false,

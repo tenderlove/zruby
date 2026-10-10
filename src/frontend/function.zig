@@ -166,6 +166,7 @@ pub const Arity = struct {
     kw_required: u16 = 0,
     kw_optional: u16 = 0,
     kw_req_mask: u64 = 0,
+    kw_rest: bool = false,
 
     /// Every declared keyword, required and optional.
     pub fn keywords(self: Arity) u16 {
@@ -184,7 +185,7 @@ pub const Arity = struct {
     /// Widest incoming argument count with the receiver — every parameter slot the
     /// prologue can read, which is what bounds the argument-register window.
     pub fn argc(self: Arity) u16 {
-        return self.required + self.optional + self.post + self.keywords() + 1;
+        return self.required + self.optional + self.post + self.keywords() + @intFromBool(self.kw_rest) + 1;
     }
 
     /// Fewest positional arguments the callee accepts, receiver excluded. Keywords
@@ -219,7 +220,7 @@ pub const Arity = struct {
     pub fn dispatchArity(self: Arity) i8 {
         const demanded: i8 = @intCast(self.minPositional() + @as(u16, if (self.kw_required > 0) 1 else 0));
         const ranged = self.has_rest or self.optional > 0 or
-            (self.keywords() > 0 and self.kw_required == 0);
+            ((self.keywords() > 0 or self.kw_rest) and self.kw_required == 0);
         return if (ranged) -(demanded + 1) else demanded;
     }
 };
