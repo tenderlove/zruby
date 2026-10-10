@@ -2796,7 +2796,10 @@ pub const Compiler = struct {
     fn compileInterpolatedSymbolNode(self: *Compiler, scope: *Scope, node: *const c.pm_interpolated_symbol_node_t) !*Insn {
         const parts = node.*.parts.nodes[0..node.*.parts.size];
 
-        var acc = try self.compileNode(scope, parts[0]);
+        var acc = if (c.PM_NODE_TYPE(parts[0]) == c.PM_STRING_NODE)
+                try self.compileNode(scope, parts[0])
+            else
+                try self.compileObjToString(scope, try self.compileNode(scope, parts[0]));
 
         for (parts[1..]) |part| {
             const str = if (c.PM_NODE_TYPE(part) == c.PM_STRING_NODE)
