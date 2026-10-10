@@ -758,6 +758,9 @@ pub const Compiler = struct {
         // now, under the sorted names the parent declares them by. Forwarding none
         // would quietly hand the parent its own defaults instead.
         if (!scope.arity.has_rest) {
+            for (scope.post_names) |name| {
+                try params.append(cc.allocator, try scope.readVariable(name, scope.currentBlock()));
+            }
             for (scope.kw_names) |name| {
                 try params.append(cc.allocator, try scope.readVariable(name, scope.currentBlock()));
             }
@@ -1660,7 +1663,6 @@ pub const Compiler = struct {
                 .forwards = forwarding,
                 .lambda = scope.is_lambda,
             };
-            if (params.*.posts.size > 0 and params.*.rest == null) return cc.notImplemented(@ptrCast(params), "post parameters without a rest");
 
             // `nodes` is null when the list is empty (`def foo(&b)`), and
             // slicing a null [*c] pointer traps even at length zero.
@@ -1696,8 +1698,8 @@ pub const Compiler = struct {
 
             // `def foo(a, b = 1)`: read every optional's argument slot
             if (params.*.optionals.size > 0) {
-                if (params.*.rest != null or forwarding or
-                    params.*.keyword_rest != null or scope.is_block) return cc.notImplemented(@ptrCast(params), "optional parameters with a rest, `...`, `**kwrest` or in a block");
+                if (forwarding or params.*.keyword_rest != null or scope.is_block)
+                    return cc.notImplemented(@ptrCast(params), "optional parameters with `...`, `**kwrest` or in a block");
 
                 const list = params.*.optionals.nodes[0..params.*.optionals.size];
                 const first_opt = param_base + params.*.requireds.size;
@@ -1717,6 +1719,24 @@ pub const Compiler = struct {
                 }
                 scope.optional_names = opt_names;
                 opt_slots = slots;
+            }
+
+            // `def foo(a, b = 1, c)`: without a rest, the posts get slots of their own
+            // after the optionals, where dispatch moves them however many optionals
+            // the call filled.
+            if (params.*.posts.size > 0 and params.*.rest == null) {
+                const posts = params.*.posts.nodes[0..params.*.posts.size];
+                const first_post = param_base + params.*.requireds.size + params.*.optionals.size;
+                if (first_post + posts.len > lir.max_args) return cc.notImplemented(@ptrCast(params), "post parameters past the argument-register window");
+
+                const post_names = try scope.arena.allocator().alloc([]const u8, posts.len);
+                for (posts, post_names, first_post..) |pnode, *name, idx| {
+                    if (c.PM_NODE_TYPE(pnode) != c.PM_REQUIRED_PARAMETER_NODE) return cc.notImplemented(pnode, null);
+                    const pp: *const c.pm_required_parameter_node_t = @ptrCast(pnode);
+                    name.* = cc.stringFromId(pp.*.name);
+                    try scope.writeVariable(name.*, scope.currentBlock(), try scope.pushGetParam(idx));
+                }
+                scope.post_names = post_names;
             }
 
             // Keyword parameters (`def foo(a:, b: 1)`), required and optional alike:
@@ -1795,14 +1815,12 @@ pub const Compiler = struct {
             // the rest. `param_layout` recovers the caller's argument count; `gather_rest`
             // reads the register-resident arguments (`getparam(first..max_args-1)`, listed
             // so the allocator keeps those arg registers live) plus any stack overflow.
-            const first = param_base + params.*.requireds.size;
+            const first = param_base + params.*.requireds.size + params.*.optionals.size;
 
             // The register-resident rest/forward arguments, emitted first: every
             // `getparam` has to sit in the entry prologue, ahead of `param_layout`,
             // so the allocator keeps those arg registers live.
             if (params.*.rest != null or forwarding) {
-                if (params.*.optionals.size > 0) return cc.notImplemented(@ptrCast(params), "optional parameters with a rest or `...`");
-
                 const slots = try scope.arena.allocator().alloc(*Insn, lir.max_args - first);
                 for (slots, first..) |*slot, idx| slot.* = try scope.pushGetParam(idx);
 

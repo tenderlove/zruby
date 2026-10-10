@@ -811,6 +811,49 @@ pub const VM = struct {
         return only.cast(RArray).len();
     }
 
+    fn hasOptionalTail(ar: Arity) bool {
+        return ar.optional > 0 and ((ar.has_rest and !ar.forwards) or ar.post > 0);
+    }
+
+    /// Bind `total` positional arguments, read through `src.at(i)`, for a callee with
+    /// an optional tail: posts take theirs from the end, optionals fill left to right
+    /// from what is left, and the rest gets the middle. The rest Array (posts riding on
+    /// its end, for the prologue to pop) goes to `pending_rest`; a rest-less callee's
+    /// posts land in the slots after its optionals. The caller has checked `total`.
+    fn bindOptionalTail(self: *VM, ar: Arity, total: usize, src: anytype) RtError!void {
+        const lead: usize = ar.required;
+        const post: usize = ar.post;
+        std.debug.assert(total >= lead + post);
+        const head = lead + @min(total - lead - post, ar.optional);
+        const window = lead + ar.optional;
+        std.debug.assert(window < lir.max_args);
+
+        // The Array first: it allocates, and nothing is staged outside the GC's view yet.
+        if (ar.has_rest) {
+            const scope = self.rt.newScope();
+            defer scope.release();
+            const rest = scope.hold(RArray, try RArray.init(self.rt, total - head, self.rt.cArray));
+            for (head..total) |i| try rest.ptr().push(self.rt, src.at(i));
+            self.ec.pending_rest = rest.get();
+        }
+
+        // Read out before any write, since a source slot can be another's destination.
+        var staged: [lir.max_args]Value = undefined;
+        for (0..head) |i| staged[i] = src.at(i);
+        var posts: [lir.max_args]Value = undefined;
+        if (!ar.has_rest) {
+            std.debug.assert(window + post < lir.max_args);
+            for (0..post) |j| posts[j] = src.at(total - post + j);
+        }
+
+        const regs = &self.ec.regs;
+        for (0..head) |i| regs[lir.arg(@intCast(1 + i))] = staged[i];
+        for (head..window) |i| regs[lir.arg(@intCast(1 + i))] = Value.absent;
+        if (!ar.has_rest) {
+            for (0..post) |j| regs[lir.arg(@intCast(1 + window + j))] = posts[j];
+        }
+    }
+
     fn fillAbsentParams(regs: []Value, ar: Arity, positional: usize) void {
         const end: usize = 1 + ar.required + ar.optional;
         std.debug.assert(ar.optional == 0 or end <= lir.max_args);
@@ -1591,19 +1634,21 @@ pub const VM = struct {
                             target = held_target.get();
                             def = target.cast(RMethod).body();
                         }
-                        // Rest is everything from `lead` on; the callee's prologue pops
-                        // the trailing `post` off the end.
-                        const rest = scope.holdRef(try RArray.init(self.rt, fwd_count - lead, self.rt.cArray));
-                        var i = lead;
-                        while (i < fwd_count) : (i += 1) {
-                            try rest.get().cast(RArray).push(self.rt, Fwd.at(self, fp, fwd_argc, first, i));
-                        }
-                        // Fill lead registers; only overflow→register cases need a move.
-                        var k: usize = 0;
-                        while (k < lead) : (k += 1) {
-                            if (first + k >= lir.max_args) regs[lir.arg(@intCast(1 + k))] = Fwd.at(self, fp, fwd_argc, first, k);
-                        }
-                        self.ec.pending_rest = rest.get();
+                        // Rest is everything past the leads and the optionals the call
+                        // fills; the callee's prologue pops the trailing `post` off the end.
+                        const Src = struct {
+                            vm: *VM,
+                            fp: usize,
+                            argc: usize,
+                            first: usize,
+                            fn at(src: @This(), i: usize) Value {
+                                return Fwd.at(src.vm, src.fp, src.argc, src.first, i);
+                            }
+                        };
+                        self.bindOptionalTail(a, fwd_count, Src{ .vm = self, .fp = fp, .argc = fwd_argc, .first = first }) catch |err| {
+                            try self.intoHandler(err, cursor, entry_sp);
+                            continue :vm v.step(pc);
+                        };
                         given = @intCast(fwd_count);
                         rest_prebuilt = true;
                         // Nothing spilled, but the dynamic `dropargs` still wants a slot.
@@ -1694,20 +1739,24 @@ pub const VM = struct {
                             try self.intoHandler(err, cursor, entry_sp);
                             continue :vm v.step(pc);
                         }
-                        // The rest is every argument from `lead` on: the leftover
-                        // positional prefix (params lead+1..prefix), then the splat tail.
-                        const rest = scope.holdRef(try RArray.init(self.rt, total - lead, self.rt.cArray));
-                        var i = lead + 1;
-                        while (i <= prefix) : (i += 1) try rest.get().cast(RArray).push(self.rt, regs[lir.arg(@intCast(i))]);
-                        const splat_start: usize = if (lead > prefix) lead - prefix else 0;
-                        var j = splat_start;
-                        while (j < held.ptr().len()) : (j += 1) try rest.get().cast(RArray).push(self.rt, held.ptr().get(@intCast(j)) catch unreachable);
-                        // Fill the positional lead slots the splat provides (lead > prefix).
-                        // Clobbers the splat Array's register, but `held` keeps it alive.
-                        var k = prefix;
-                        while (k < lead) : (k += 1) regs[lir.arg(@intCast(k + 1))] = held.ptr().get(@intCast(k - prefix)) catch unreachable;
-
-                        self.ec.pending_rest = rest.get();
+                        // The leftover positional prefix, then the splat tail. Filling
+                        // the lead slots clobbers the splat Array's register, but `held`
+                        // keeps it alive.
+                        const Src = struct {
+                            vm: *VM,
+                            prefix: usize,
+                            splat: @TypeOf(held),
+                            fn at(src: @This(), i: usize) Value {
+                                return if (i < src.prefix)
+                                    src.vm.ec.regs[lir.arg(@intCast(1 + i))]
+                                else
+                                    src.splat.ptr().get(@intCast(i - src.prefix)) catch unreachable;
+                            }
+                        };
+                        self.bindOptionalTail(a, total, Src{ .vm = self, .prefix = prefix, .splat = held }) catch |err| {
+                            try self.intoHandler(err, cursor, entry_sp);
+                            continue :vm v.step(pc);
+                        };
                         // The generic arity check below wants the real total (≥ min).
                         given = @intCast(total);
                         rest_prebuilt = true;
@@ -1878,7 +1927,33 @@ pub const VM = struct {
                 // optional parameter knows to run its default. `given` is the count that
                 // landed, not the one the site was written with, so this is right for a
                 // splat's expansion, a `...` forward's width and `send`'s shift alike.
-                if (def.kind == .iseq) fillAbsentParams(regs, ar, given - kw_count);
+                // A splat or `...` into a `*rest` callee bound its optional tail already.
+                if (def.kind == .iseq and hasOptionalTail(ar)) bind: {
+                    if (rest_prebuilt) break :bind;
+                    std.debug.assert(kw_count == 0);
+                    self.ec.sp = sp;
+                    const scope = self.rt.newScope();
+                    defer scope.release();
+                    // Building the rest Array can collect and move the callee's method.
+                    const held_target = scope.holdRef(target);
+                    const Src = struct {
+                        vm: *VM,
+                        sp: usize,
+                        given: u16,
+                        fn at(src: @This(), i: usize) Value {
+                            return src.vm.stagedArg(&src.vm.ec.regs, src.sp, src.given, 1 + i);
+                        }
+                    };
+                    const bound = self.bindOptionalTail(ar, given, Src{ .vm = self, .sp = sp, .given = given });
+                    target = held_target.get();
+                    def = target.cast(RMethod).body();
+                    v.reload();
+                    bound catch |err| {
+                        try self.intoHandler(err, cursor, entry_sp);
+                        continue :vm v.step(pc);
+                    };
+                    rest_prebuilt = ar.has_rest;
+                } else if (def.kind == .iseq) fillAbsentParams(regs, ar, given - kw_count);
 
                 switch (def.kind) {
                     .native => {
@@ -2731,7 +2806,20 @@ pub const VM = struct {
         self.ec.sp = frame_at + frame_header_len;
 
         const callee_kw = iseq.kwNameSlice();
-        fillAbsentParams(&self.ec.regs, ar, given);
+        if (!method.isLayout(.block) and hasOptionalTail(ar)) {
+            if (!ar.acceptsPositional(given)) return self.rt.raiseArityFor(ar, given);
+            const Src = struct {
+                vm: *VM,
+                fn at(src: @This(), i: usize) Value {
+                    return src.vm.ec.regs[lir.arg(@intCast(1 + i))];
+                }
+            };
+            try self.bindOptionalTail(ar, given, Src{ .vm = self });
+            self.ec.stack[frame_at + frame_ret_pc] = (FrameCall{
+                .argc = @intCast(given + 1),
+                .flags = .{ .rest_prebuilt = ar.has_rest },
+            }).toValue();
+        } else fillAbsentParams(&self.ec.regs, ar, given);
         if (callee_kw.len > 0) try self.bindKeywords(&self.ec.regs, ar, given, &.{}, callee_kw);
 
         return self.run(frame_at) catch |err| switch (err) {
@@ -9224,11 +9312,57 @@ test "optional parameters the calling convention cannot place yet are rejected" 
     defer vm.deinit(mem);
 
     for ([_][]const u8{
-        "def foo(a, b = 1, *r); end", // rest moves the optionals' slots
         "[1].each { |x, y = 5| x }", // a block's arity is checked against `required`
         "def foo(a, b, c, d, e, f, g, h = 1); end", // past the argument-register window
     }) |src| {
         try testing.expectError(error.NotImplementedError, vm.evalString(mem, src));
+    }
+}
+
+test "optionals fill left to right between the requireds, the posts and a rest" {
+    const mem = testing.allocator;
+
+    try expectStringEval(mem,
+        \\def m(a, b, o1 = :o1, o2 = :o2, *r, y, z) = [a, b, o1, o2, r, y, z]
+        \\[m(1, 2, 3, 4), m(1, 2, 3, 4, 5), m(1, 2, 3, 4, 5, 6), m(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)].inspect
+    , "[[1, 2, :o1, :o2, [], 3, 4], [1, 2, 3, :o2, [], 4, 5], [1, 2, 3, 4, [], 5, 6], [1, 2, 3, 4, [5, 6, 7, 8, 9], 10, 11]]");
+
+    // No rest: the posts still come off the end, ahead of the optionals.
+    try expectStringEval(mem,
+        \\def m(a, o1 = :o1, o2 = :o2, z) = [a, o1, o2, z]
+        \\[m(1, 2), m(1, 2, 3), m(1, 2, 3, 4)].inspect
+    , "[[1, :o1, :o2, 2], [1, 2, :o2, 3], [1, 2, 3, 4]]");
+}
+
+test "an optional tail binds the same through a splat, a forward and super" {
+    const mem = testing.allocator;
+
+    try expectStringEval(mem,
+        \\def m(a, o = :o, *r, z) = [a, o, r, z]
+        \\def f(...) = m(...)
+        \\[m(*[1, 2]), m(1, *[2, 3, 4]), f(1, 2), f(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)].inspect
+    , "[[1, :o, [], 2], [1, 2, [3], 4], [1, :o, [], 2], [1, 2, [3, 4, 5, 6, 7, 8, 9], 10]]");
+
+    // A bare `super` passes each optional as its local holds it, defaults included,
+    // and a rest-less method's posts after them.
+    try expectStringEval(mem,
+        \\class P; def m(*args) = args; end
+        \\class A < P; def m(a, o = :o, *r, z) = super; end
+        \\class B < P; def m(a, o = :o, z) = super; end
+        \\[A.new.m(1, 2), A.new.m(1, 2, 3, 4), B.new.m(1, 2)].inspect
+    , "[[1, :o, 2], [1, 2, 3, 4], [1, :o, 2]]");
+}
+
+test "an optional tail still checks the positional count" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    for ([_][]const u8{
+        "def m(a, o = 1, *r, z) = z; m(1)",
+        "def m(a, o = 1, z) = z; m(1, 2, 3, 4)",
+    }) |src| {
+        try testing.expectError(error.RubyException, vm.evalString(mem, src));
     }
 }
 
