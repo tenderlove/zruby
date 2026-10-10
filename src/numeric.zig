@@ -8,6 +8,9 @@ const compar = @import("compar.zig");
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const Error = runtime.Error;
+const Process = @import("process.zig").Process;
+const RString = @import("string.zig").RString;
+const testing = std.testing;
 
 /// Native methods for the `Numeric` tower: `Integer` and `Float`.
 pub const RNumeric = struct {
@@ -53,26 +56,26 @@ pub const RNumeric = struct {
         if (recv.isFixnum() and a.isFixnum()) return boxInt(rt, @as(i128, recv.toInt()) + a.toInt());
         if (a.isInteger()) return bignum.plus(rt, recv, a);
         if (a.isFlonum()) return newFloat(intToF64(recv) + a.flonumToDouble());
-        return coerceError(rt, a, "Integer");
+        return coerceBin(rt, recv, a, "+", "Integer");
     }
 
     fn intMinus(rt: *Runtime, recv: Value, a: Value) Error!Value {
         if (recv.isFixnum() and a.isFixnum()) return boxInt(rt, @as(i128, recv.toInt()) - a.toInt());
         if (a.isInteger()) return bignum.minus(rt, recv, a);
         if (a.isFlonum()) return newFloat(intToF64(recv) - a.flonumToDouble());
-        return coerceError(rt, a, "Integer");
+        return coerceBin(rt, recv, a, "-", "Integer");
     }
 
     fn intMul(rt: *Runtime, recv: Value, a: Value) Error!Value {
         if (recv.isFixnum() and a.isFixnum()) return boxInt(rt, @as(i128, recv.toInt()) * a.toInt());
         if (a.isInteger()) return bignum.mul(rt, recv, a);
         if (a.isFlonum()) return newFloat(intToF64(recv) * a.flonumToDouble());
-        return coerceError(rt, a, "Integer");
+        return coerceBin(rt, recv, a, "*", "Integer");
     }
 
     fn intDiv(rt: *Runtime, recv: Value, a: Value) Error!Value {
         if (a.isFlonum()) return newFloat(intToF64(recv) / a.flonumToDouble());
-        if (!a.isInteger()) return coerceError(rt, a, "Integer");
+        if (!a.isInteger()) return coerceBin(rt, recv, a, "/", "Integer");
         if (a == Value.fromInt(0)) return zeroDivision(rt);
         if (recv.isFixnum() and a.isFixnum()) return boxInt(rt, @divFloor(@as(i128, recv.toInt()), a.toInt()));
         return (try bignum.divmod(rt, recv, a)).q;
@@ -84,27 +87,27 @@ pub const RNumeric = struct {
             if (d == 0) return zeroDivision(rt);
             return newFloat(floatMod(intToF64(recv), d));
         }
-        if (!a.isInteger()) return coerceError(rt, a, "Integer");
+        if (!a.isInteger()) return coerceBin(rt, recv, a, "%", "Integer");
         if (a == Value.fromInt(0)) return zeroDivision(rt);
         if (recv.isFixnum() and a.isFixnum()) return Value.fromInt(@mod(recv.toInt(), a.toInt()));
         return (try bignum.divmod(rt, recv, a)).r;
     }
 
-    /// `recv <=> a` for a numeric `a`, null when Float NaN makes them unordered.
-    /// Anything else raises the way CRuby's relational operators do.
+    /// `recv <=> a` for an Integer or Float `a`, null when Float NaN makes them
+    /// unordered.
     fn intCompare(rt: *Runtime, recv: Value, a: Value) Error!?std.math.Order {
         if (recv.isFixnum() and a.isFixnum()) return std.math.order(recv.toInt(), a.toInt());
         if (a.isInteger()) return bignum.cmp(recv, a);
-        if (a.isFlonum()) return bignum.cmpFloat(rt, recv, a.flonumToDouble());
-        var buf: [128]u8 = undefined;
-        return rt.raisef(rt.eArgumentError, "comparison of Integer with {s} failed: coercion was not possible", .{compar.describe(rt, &buf, a)});
+        return bignum.cmpFloat(rt, recv, a.flonumToDouble());
     }
 
     fn intLt(rt: *Runtime, recv: Value, a: Value) Error!Value {
+        if (!isReal(a)) return coerceRelop(rt, recv, a, "<", "Integer");
         return Value.fromBool((try intCompare(rt, recv, a) orelse return Value.qfalse) == .lt);
     }
 
     fn intGt(rt: *Runtime, recv: Value, a: Value) Error!Value {
+        if (!isReal(a)) return coerceRelop(rt, recv, a, ">", "Integer");
         return Value.fromBool((try intCompare(rt, recv, a) orelse return Value.qfalse) == .gt);
     }
 
@@ -112,7 +115,7 @@ pub const RNumeric = struct {
         if (recv.isFixnum() and a.isFixnum()) return Value.fromBool(recv == a);
         if (a.isInteger()) return Value.fromBool(bignum.cmp(recv, a) == .eq);
         if (a.isFlonum()) return Value.fromBool(try bignum.cmpFloat(rt, recv, a.flonumToDouble()) == .eq);
-        return Value.qfalse;
+        return reverseEq(rt, recv, a);
     }
 
     /// A bignum by value, as `Hash` keys it; a Fixnum as `Object#hash` hashes any
@@ -172,15 +175,23 @@ pub const RNumeric = struct {
 
     fn intPow(rt: *Runtime, recv: Value, a: Value) Error!Value {
         if (a.isFlonum()) return newFloat(std.math.pow(f64, intToF64(recv), a.flonumToDouble()));
-        if (!a.isInteger()) return coerceError(rt, a, "Integer");
+        if (!a.isInteger()) return coerceBin(rt, recv, a, "**", "Integer");
 
-        // A magnitude of 1 or 0 never grows, whatever the exponent.
-        if (recv == Value.fromInt(0)) return Value.fromInt(if (a == Value.fromInt(0)) 1 else 0);
+        // In CRuby's `fix_pow` order: 1 and -1 stay Integers even under a negative
+        // exponent, and anything else goes to `Rational#**` (`2 ** -1` is `(1/2)`),
+        // which raises for `0 ** -1`.
         if (recv == Value.fromInt(1)) return Value.fromInt(1);
         if (recv == Value.fromInt(-1)) return Value.fromInt(if (try isEven(rt, a)) 1 else -1);
+        if (isNegative(a)) {
+            // A bignum exponent has to survive the Rational's allocation.
+            const scope = rt.newScope();
+            defer scope.release();
+            const exp = scope.holdRef(a);
+            const base = try builtinRationalRaw(rt, recv, Value.fromInt(1));
+            return rt.funcall(base, try rt.intern("**"), &.{exp.get()});
+        }
+        if (recv == Value.fromInt(0)) return Value.fromInt(if (a == Value.fromInt(0)) 1 else 0);
 
-        // CRuby answers a Rational here (`2 ** -1` is `(1/2)`); there is no Rational yet.
-        if (isNegative(a)) return error.NotImplemented;
         if (a.isBignum()) return rt.raiseWith(rt.eArgumentError, "exponent is too large");
         const exp: u64 = @intCast(a.toInt());
 
@@ -299,43 +310,50 @@ pub const RNumeric = struct {
     // taken as a double, and the result is a Float.
 
     fn floatPlus(rt: *Runtime, recv: Value, a: Value) Error!Value {
-        return newFloat(recv.flonumToDouble() + (try argToF64(rt, a)));
+        if (!isReal(a)) return coerceBin(rt, recv, a, "+", "Float");
+        return newFloat(recv.flonumToDouble() + realToF64(a));
     }
 
     fn floatMinus(rt: *Runtime, recv: Value, a: Value) Error!Value {
-        return newFloat(recv.flonumToDouble() - (try argToF64(rt, a)));
+        if (!isReal(a)) return coerceBin(rt, recv, a, "-", "Float");
+        return newFloat(recv.flonumToDouble() - realToF64(a));
     }
 
     fn floatMul(rt: *Runtime, recv: Value, a: Value) Error!Value {
-        return newFloat(recv.flonumToDouble() * (try argToF64(rt, a)));
+        if (!isReal(a)) return coerceBin(rt, recv, a, "*", "Float");
+        return newFloat(recv.flonumToDouble() * realToF64(a));
     }
 
     fn floatDiv(rt: *Runtime, recv: Value, a: Value) Error!Value {
-        return newFloat(recv.flonumToDouble() / (try argToF64(rt, a)));
+        if (!isReal(a)) return coerceBin(rt, recv, a, "/", "Float");
+        return newFloat(recv.flonumToDouble() / realToF64(a));
     }
 
     fn floatEq(rt: *Runtime, recv: Value, a: Value) Error!Value {
         if (a.isFlonum()) return Value.fromBool(recv.flonumToDouble() == a.flonumToDouble());
         if (a.isInteger()) return Value.fromBool(try bignum.cmpFloat(rt, a, recv.flonumToDouble()) == .eq);
-        return Value.qfalse;
+        return reverseEq(rt, recv, a);
     }
 
     // Against an Integer, exactly, from the Integer's side: `d < i` is `i > d`.
     fn floatLt(rt: *Runtime, recv: Value, a: Value) Error!Value {
         if (a.isInteger()) return Value.fromBool(try bignum.cmpFloat(rt, a, recv.flonumToDouble()) == .gt);
-        return Value.fromBool(recv.flonumToDouble() < (try argToF64(rt, a)));
+        if (!a.isFlonum()) return coerceRelop(rt, recv, a, "<", "Float");
+        return Value.fromBool(recv.flonumToDouble() < a.flonumToDouble());
     }
 
     fn floatGt(rt: *Runtime, recv: Value, a: Value) Error!Value {
         if (a.isInteger()) return Value.fromBool(try bignum.cmpFloat(rt, a, recv.flonumToDouble()) == .lt);
-        return Value.fromBool(recv.flonumToDouble() > (try argToF64(rt, a)));
+        if (!a.isFlonum()) return coerceRelop(rt, recv, a, ">", "Float");
+        return Value.fromBool(recv.flonumToDouble() > a.flonumToDouble());
     }
 
     /// CRuby answers a Complex for a negative base raised to a fractional power
     /// (`(-8.0) ** (1.0/3)`); `pow` gives NaN there, which no flonum can hold, so it
     /// arrives at `newFloat`'s seam instead.
     fn floatPow(rt: *Runtime, recv: Value, a: Value) Error!Value {
-        return newFloat(std.math.pow(f64, recv.flonumToDouble(), try argToF64(rt, a)));
+        if (!isReal(a)) return coerceBin(rt, recv, a, "**", "Float");
+        return newFloat(std.math.pow(f64, recv.flonumToDouble(), realToF64(a)));
     }
 
     fn floatToS(rt: *Runtime, recv: Value) Error!Value {
@@ -367,11 +385,67 @@ pub const RNumeric = struct {
         return if (v.isFixnum()) @floatFromInt(v.toInt()) else bignum.toF64(v);
     }
 
-    /// A numeric argument as a double, or a coercion `TypeError`.
-    fn argToF64(rt: *Runtime, arg: Value) Error!f64 {
-        if (arg.isInteger()) return intToF64(arg);
-        if (arg.isFlonum()) return arg.flonumToDouble();
-        return coerceError(rt, arg, "Float");
+    /// An Integer or a Float: what these natives do arithmetic on themselves.
+    /// Anything else is asked to `coerce`.
+    fn isReal(v: Value) bool {
+        return v.isInteger() or v.isFlonum();
+    }
+
+    fn realToF64(v: Value) f64 {
+        return if (v.isFlonum()) v.flonumToDouble() else intToF64(v);
+    }
+
+    fn coerceBin(rt: *Runtime, recv: Value, a: Value, comptime op: []const u8, comptime into: []const u8) Error!Value {
+        const pair = try coerce(rt, recv, a) orelse return coerceError(rt, a, into);
+        return rt.funcall(pair[0], try rt.intern(op), &.{pair[1]});
+    }
+
+    fn coerceRelop(rt: *Runtime, recv: Value, a: Value, comptime op: []const u8, comptime class_name: []const u8) Error!Value {
+        // Named in the message after both calls, which can move it.
+        const scope = rt.newScope();
+        defer scope.release();
+        const held = scope.holdRef(a);
+
+        var buf: [128]u8 = undefined;
+        const pair = try coerce(rt, recv, a) orelse
+            return rt.raisef(rt.eArgumentError, "comparison of " ++ class_name ++ " with {s} failed: coercion was not possible", .{compar.describe(rt, &buf, held.get())});
+        const res = try rt.funcall(pair[0], try rt.intern(op), &.{pair[1]});
+        if (!res.isNil()) return res;
+        return rt.raisef(rt.eArgumentError, "comparison of " ++ class_name ++ " with {s} failed: comparator returned nil", .{compar.describe(rt, &buf, held.get())});
+    }
+
+    fn coerce(rt: *Runtime, recv: Value, a: Value) Error!?[2]Value {
+        const id = try rt.intern("coerce");
+        if (rt.findMethod(a, id) == null) return null;
+        const res = try rt.funcall(a, id, &.{recv});
+        if (!res.isArray() or res.cast(RArray).len() != 2) return rt.raiseWith(rt.eTypeError, "coerce must return [x, y]");
+        const pair = res.cast(RArray).slice();
+        return .{ pair[0], pair[1] };
+    }
+
+    fn reverseEq(rt: *Runtime, recv: Value, a: Value) Error!Value {
+        if (a.isNil() or a.isTrue() or a.isFalse() or a.isSymbol()) return Value.qfalse;
+        return Value.fromBool((try rt.funcall(a, rt.id_eq, &.{recv})).isTruthy());
+    }
+
+    pub fn builtinRationalRaw(rt: *Runtime, num: Value, den: Value) Error!Value {
+        return newPair(rt, rt.cRational, "@numerator", num, "@denominator", den);
+    }
+
+    pub fn builtinComplexRaw(rt: *Runtime, real: Value, imag: Value) Error!Value {
+        return newPair(rt, rt.cComplex, "@real", real, "@imaginary", imag);
+    }
+
+    fn newPair(rt: *Runtime, class: Value, comptime a_name: []const u8, a: Value, comptime b_name: []const u8, b: Value) Error!Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const ha = scope.holdRef(a);
+        const hb = scope.holdRef(b);
+        const obj = scope.holdRef(try object.RObject.init(rt, class));
+        try rt.ivarSet(obj.get(), try rt.intern(a_name), ha.get());
+        try rt.ivarSet(obj.get(), try rt.intern(b_name), hb.get());
+        obj.get().freeze();
+        return obj.get();
     }
 
     /// Ruby's `%` on doubles, CRuby's `flo_mod`: the result takes the divisor's sign.
@@ -397,3 +471,70 @@ pub const RNumeric = struct {
         return Value.flonumFromDouble(d) orelse error.NotImplemented;
     }
 };
+
+test "rational and imaginary literals" {
+    // Prism reduces `1.2r` to `6/5`, and an imaginary literal is over an Integer zero,
+    // whatever its own part is.
+    try expectInspect(
+        \\[0r, -1r, 0x1r, 1.2r, -1.2r, 1.0000000000000000001r, 0i, 1.2i, 1ri, 1.2ri, 1e1i, -2i, 1r.class, 1i.class, 1r.frozen?, 1i.frozen?].inspect
+    ,
+        \\[(0/1), (-1/1), (1/1), (6/5), (-6/5), (10000000000000000001/10000000000000000000), (0+0i), (0+1.2i), (0+(1/1)*i), (0+(6/5)*i), (0+10.0i), (0-2i), Rational, Complex, true, true]
+    );
+}
+
+test "Integer and Float coerce into Rational and Complex" {
+    // `1 ** -1` stays an Integer, as CRuby's `fix_pow` checks for 1 and -1 first.
+    try expectInspect(
+        \\[1/2r, 3 - 1/2r, 0.5 + 1/2r, 2 * (1+1i), 1 == 1r, 1r == 1, 1 < 3/2r, 0.4 < 1/2r, 1 <=> 1/2r, 2 ** -2, 1 ** -1, (-1) ** -1, 1.5 + (1+1i)].inspect
+    ,
+        \\[(1/2), (5/2), 1.0, (2+2i), true, true, true, true, 1, (1/4), 1, -1, (2.5+1i)]
+    );
+}
+
+test "numeric coercion errors are CRuby's" {
+    // A user `coerce` reaches the operator it was asked for, and a comparator answering
+    // nil is its own failure.
+    try expectInspect(
+        \\class Meters
+        \\  def initialize(n) = @n = n
+        \\  def coerce(other) = [Meters.new(other), self]
+        \\  def +(other) = "#{@n}+#{other.n}"
+        \\  def <(other) = nil
+        \\  def n = @n
+        \\end
+        \\def raised
+        \\  yield
+        \\rescue => e
+        \\  "#{e.class}: #{e.message}"
+        \\end
+        \\[1 + Meters.new(2), raised { 1 < Meters.new(2) }, raised { 1r / 0 }, raised { 0 ** -1 }, raised { 1r + "x" }, raised { 1.0 < "x" }, raised { (1+2i).to_i }, raised { Rational(nil) }].inspect
+    ,
+        \\["1+2", "ArgumentError: comparison of Integer with Meters failed: comparator returned nil", "ZeroDivisionError: divided by 0", "ZeroDivisionError: divided by 0", "TypeError: String can't be coerced into Rational", "ArgumentError: comparison of Float with String failed: coercion was not possible", "RangeError: can't convert 1+2i into Integer", "TypeError: can't convert nil into Rational"]
+    );
+}
+
+test "Rational rounding and conversions" {
+    try expectInspect(
+        \\x = 7/3r
+        \\[x.floor, x.ceil, x.round, (-7/3r).floor, (5/2r).round, (-5/2r).round, (5/2r).round(half: :even), x.floor(1), x.round(-1), (1/3r).to_f, 0.75.to_r, Rational("-1.25"), Rational(2, -4), Rational(0.5), 6.gcd(4), 1.quo(3), {1/2r => :a}[Rational(1, 2)]].inspect
+    ,
+        \\[2, 3, 2, -3, 3, -3, 2, (23/10), 0, 0.3333333333333333, (3/4), (-5/4), (-1/2), (1/2), 2, (1/3), :a]
+    );
+}
+
+test "Complex arithmetic" {
+    // Exact parts divide with `quo` and come back canonical: `(1/1)` is `1`.
+    try expectInspect(
+        \\[(1+2i) * (3+4i), (1+2i) / (3+4i), (1+2i) / 2, (4+2i) / 2.0, (1.0+2i) / (3+4i), (1+1i) ** -1, Complex::I ** 4, (3+4i).abs, Complex(3, 0).abs, (1+2i).conjugate, Complex(1, 2r), Complex(1, -2.5), Complex(1r, 2r).to_s, 2.i, {(1+2i) => 1}[Complex(1, 2)]].inspect
+    ,
+        \\[(-5+10i), ((11/25)+(2/25)*i), ((1/2)+1i), (2.0+1.0i), (0.44+0.08i), ((1/2)-(1/2)*i), (1+0i), 5.0, 3, (1-2i), (1+(2/1)*i), (1-2.5i), "1/1+2/1i", (0+2i), 1]
+    );
+}
+
+fn expectInspect(src: []const u8, want: []const u8) !void {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+    const v = try vm.evalString(mem, src);
+    try testing.expectEqualStrings(want, v.cast(RString).slice());
+}

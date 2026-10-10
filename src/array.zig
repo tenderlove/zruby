@@ -1373,3 +1373,66 @@ test "max and min compare by <=> or the block, and refuse what they cannot compa
         \\[3, 1, nil, "ccc", 2.5, 1, "a", [ArgumentError, "comparison of String with 1 failed: comparator returned nil"], [ArgumentError, "comparison of Integer with 1 failed: comparator returned nil"], 1180591620717411303424, 5]
     , v.cast(RString).slice());
 }
+
+test "Arrays hash and eql? by their elements, so they work as Hash keys" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\ [[1, "a"].hash == [1, "a"].hash, [1, 2].hash == [2, 1].hash, [].hash == [].hash,
+        \\  [2**70].hash == [2**70].hash, [1].eql?([1]), [1].eql?([1.0]), [1] == [1.0],
+        \\  {[1, [2, "x"]] => :hit}[[1, [2, "x"]]]].inspect
+    );
+    // `eql?` is element `eql?`, so 1 and 1.0 differ where `==` lets them match.
+    try testing.expectEqualStrings("[true, false, true, true, true, false, true, :hit]", out.cast(RString).slice());
+
+    _ = try vm.expectRaises(mem, vm.eTypeError(),
+        \\ o = Object.new
+        \\ def o.hash = "nope"
+        \\ [o].hash
+    );
+}
+
+test "a recursive Array hashes and compares instead of overflowing the stack" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // The recursion guard answers the inner call: 0 for `hash`, true for `==` and
+    // `eql?` on a pair already being compared. Two Arrays that each contain
+    // themselves are equal, and `a == [1, c]` still finds the 1 versus `[1]`.
+    const out = try vm.evalString(mem,
+        \\ a = [1]; a << a
+        \\ b = [1]; b << b
+        \\ c = [[1]]
+        \\ [a.hash == b.hash, a == b, a.eql?(b), a == [1, c], {a => :hit}[b]].inspect
+    );
+    try testing.expectEqualStrings("[true, true, true, false, :hit]", out.cast(RString).slice());
+}
+
+test "the recursion guard is left by a raise" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // A guard entry the raise left behind would make the second `a == b` look
+    // recursive, and so true.
+    const out = try vm.evalString(mem,
+        \\ class Once
+        \\   def initialize = @armed = true
+        \\   def ==(o)
+        \\     if @armed
+        \\       @armed = false
+        \\       raise "once"
+        \\     end
+        \\     false
+        \\   end
+        \\ end
+        \\ a = [Once.new]
+        \\ b = [Once.new]
+        \\ first = begin; a == b; rescue => e; e.message; end
+        \\ [first, a == b].inspect
+    );
+    try testing.expectEqualStrings("[\"once\", false]", out.cast(RString).slice());
+}

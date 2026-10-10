@@ -72,6 +72,12 @@ pub const table = [_]Builtin{
     Builtin.of("rb_builtin_str_ends_with_nl", io.builtinStrEndsWithNl, .top),
     Builtin.of("rb_builtin_str_char_at_byte", RString.builtinStrCharAtByte, .top),
     Builtin.of("rb_int2str", RNumeric.builtinInt2Str, .initOne(.string)),
+    Builtin.of("rb_recursion_push", recursionPush, .initMany(&.{ .true_, .false_ })),
+    Builtin.of("rb_recursion_pop", recursionPop, .initOne(.nil)),
+    Builtin.of("rb_hash_start", @import("object.zig").builtinHashStart, .initOne(.fixnum)),
+    Builtin.of("rb_hash_uint", @import("object.zig").builtinHashUint, .initOne(.fixnum)),
+    Builtin.of("rb_rational_raw", RNumeric.builtinRationalRaw, .initOne(.object)),
+    Builtin.of("rb_complex_raw", RNumeric.builtinComplexRaw, .initOne(.object)),
     Builtin.of("rb_str_to_inum_strict", RString.builtinStrToInumStrict, .initMany(&.{ .fixnum, .bignum, .nil })),
     Builtin.of("rb_str_set_len", RString.builtinStrSetLen, .initOne(.string)),
     Builtin.of("rb_str_affix_p", RString.builtinStrAffixP, .initMany(&.{ .true_, .false_ })),
@@ -243,6 +249,21 @@ pub fn indexOf(tbl: []const Builtin, name: []const u8) ?u16 {
 /// `Primitive.address_of(obj)` — `obj`'s current heap address as an Integer, for
 /// `Object#inspect`'s `#<Class:0xADDR>`. Under a moving collector this changes
 /// across collections, exactly like CRuby's inspect address.
+/// `Primitive.rb_recursion_push(:mid, obj, pair)`: false when `mid` is already
+/// running on `obj` (and `pair`) on this thread, which is the recursion
+/// `rb_exec_recursive` reports; otherwise it is entered, and the caller owes a
+/// `rb_recursion_pop` with the same arguments from an `ensure`. `pair` is nil for
+/// an unpaired guard.
+fn recursionPush(rt: *Runtime, mid: Value, obj: Value, pair: Value) Error!Value {
+    const ec = rt.current_thread.cast(@import("thread.zig").RThread).state.?.ec;
+    return Value.fromBool(try ec.recursionPush(rt.mem, mid, obj, pair));
+}
+
+fn recursionPop(rt: *Runtime, mid: Value, obj: Value, pair: Value) Error!Value {
+    rt.current_thread.cast(@import("thread.zig").RThread).state.?.ec.recursionPop(mid, obj, pair);
+    return Value.qnil;
+}
+
 fn addressOf(_: *Runtime, obj: Value) Error!Value {
     const addr: i64 = @bitCast(obj.raw());
     return Value.fromIntChecked(addr) orelse Value.fromInt(0);

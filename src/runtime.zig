@@ -143,6 +143,8 @@ pub const Runtime = struct {
     cFalseClass: Value = Value.absent,
     cFile: Value = Value.absent,
     cFloat: Value = Value.absent,
+    cRational: Value = Value.absent,
+    cComplex: Value = Value.absent,
     cFrozenCore: Value = Value.absent,
     cHash: Value = Value.absent,
     cInteger: Value = Value.absent,
@@ -295,6 +297,8 @@ pub const Runtime = struct {
         self.cNumeric = try self.defineClass("Numeric", self.cObject);
         self.cInteger = try self.defineClass("Integer", self.cNumeric);
         self.cFloat = try self.defineClass("Float", self.cNumeric);
+        self.cRational = try self.defineClass("Rational", self.cNumeric);
+        self.cComplex = try self.defineClass("Complex", self.cNumeric);
         self.cNilClass = try self.defineClass("NilClass", self.cObject);
         self.cTrueClass = try self.defineClassUnder(self.cObject, "TrueClass", self.cObject);
         self.cFalseClass = try self.defineClassUnder(self.cObject, "FalseClass", self.cObject);
@@ -383,6 +387,8 @@ pub const Runtime = struct {
 
         try self.undefAllocFunc(self.cInteger);
         try self.undefAllocFunc(self.cFloat);
+        try self.undefAllocFunc(self.cRational);
+        try self.undefAllocFunc(self.cComplex);
         try self.undefAllocFunc(self.cIO);
         try self.undefAllocFunc(self.cFile);
 

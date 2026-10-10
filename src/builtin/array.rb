@@ -141,14 +141,53 @@ class Array
       return other == self ? true : false
     end
     return false unless length == other.length
-    i = 0
-    until i >= length
-      a = self[i]
-      b = other[i]
-      return false unless a.equal?(b) || a == b
-      i = i.saturating_succ
+    return true unless Primitive.rb_recursion_push(:==, self, other)
+    begin
+      i = 0
+      until i >= length
+        a = self[i]
+        b = other[i]
+        return false unless a.equal?(b) || a == b
+        i = i.saturating_succ
+      end
+      true
+    ensure
+      Primitive.rb_recursion_pop(:==, self, other)
     end
-    true
+  end
+
+  #: (untyped) -> bool
+  def eql? other
+    return true if equal?(other)
+    return false unless Primitive.rb_builtin_is_array(other)
+    return false unless length == other.length
+    return true unless Primitive.rb_recursion_push(:eql?, self, other)
+    begin
+      i = 0
+      until i >= length
+        return false unless self[i].eql?(other[i])
+        i = i.saturating_succ
+      end
+      true
+    ensure
+      Primitive.rb_recursion_pop(:eql?, self, other)
+    end
+  end
+
+  #: () -> fix
+  def hash
+    return 0 unless Primitive.rb_recursion_push(:hash, self, nil)
+    begin
+      h = Primitive.rb_hash_start(length)
+      i = 0
+      until i >= length
+        h = Primitive.rb_hash_uint(h, self[i].hash)
+        i = i.saturating_succ
+      end
+      h
+    ensure
+      Primitive.rb_recursion_pop(:hash, self, nil)
+    end
   end
 
   #: (?untyped) ?{ (untyped) -> boolish } -> Integer?
@@ -208,7 +247,7 @@ class Array
     # The same walk as `inspect`: explicit stacks, so a nested array joins in
     # place, and a `seen` set each frame leaves on its way out — the same array
     # twice over is fine, a cycle is not.
-    seen = Set.new
+    seen = Set.new.compare_by_identity
     seen.add(self)
     arys = [self]
     idxs = [0]
@@ -240,7 +279,7 @@ class Array
 
   #: () -> String
   def inspect
-    seen = Set.new
+    seen = Set.new.compare_by_identity
     seen.add(self)
     arys = [self]
     idxs = [0]

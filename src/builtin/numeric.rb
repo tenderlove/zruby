@@ -4,17 +4,31 @@ class Integer
   # and not a union return: the lattice meets them, so `a + b` is
   # `{fixnum, flonum}` until something narrows the argument.
   #
+  #
+  # Anything else is asked to `coerce` (CRuby's `rb_num_coerce_bin`), and the
+  # Rational and Complex overloads are those. A user class's `coerce` can answer
+  # anything at all, which these leave out.
+  #
   # @rbs!
   #   def +: (Integer) -> Integer
   #        | (Float) -> Float
+  #        | (Rational) -> Rational
+  #        | (Complex) -> Complex
   #   def -: (Integer) -> Integer
   #        | (Float) -> Float
+  #        | (Rational) -> Rational
+  #        | (Complex) -> Complex
   #   def *: (Integer) -> Integer
   #        | (Float) -> Float
+  #        | (Rational) -> Rational
+  #        | (Complex) -> Complex
   #   def /: (Integer) -> Integer
   #        | (Float) -> Float
+  #        | (Rational) -> Rational
+  #        | (Complex) -> Complex
   #   def %: (Integer) -> Integer
   #        | (Float) -> Float
+  #        | (Rational) -> Rational
   #   def ==: (untyped) -> bool
   #   def hash: () -> fix
   #   def <: (Integer | Float) -> bool
@@ -23,8 +37,10 @@ class Integer
   #   def &: (Integer) -> Integer
   #   def |: (Integer) -> Integer
   #   def ^: (Integer) -> Integer
-  #   def **: (Integer) -> Integer
+  #   def **: (Integer) -> (Integer | Rational)
   #         | (Float) -> Float
+  #         | (Rational) -> (Rational | Float | Complex)
+  #         | (Complex) -> Complex
   #   def to_f: () -> Float
   #   def bit_length: () -> fix
 
@@ -107,6 +123,9 @@ class Integer
       elsif self == other
         0
       end
+    elsif Primitive.rb_respond_to(other, :coerce)
+      a, b = other.coerce(self)
+      a <=> b
     end
   end
 
@@ -223,6 +242,16 @@ class Integer
     to_s
   end
 
+  #: () -> Integer
+  def magnitude
+    abs
+  end
+
+  #: (Integer | Float) -> Float
+  def fdiv other
+    to_f / other
+  end
+
   #: () -> bool
   def even?
     (self & 1).equal? 0
@@ -250,14 +279,19 @@ class Float
   end
 
   # @rbs!
-  #   def +: (Integer | Float) -> Float
-  #   def -: (Integer | Float) -> Float
-  #   def *: (Integer | Float) -> Float
-  #   def /: (Integer | Float) -> Float
+  #   def +: (Integer | Float | Rational) -> Float
+  #        | (Complex) -> Complex
+  #   def -: (Integer | Float | Rational) -> Float
+  #        | (Complex) -> Complex
+  #   def *: (Integer | Float | Rational) -> Float
+  #        | (Complex) -> Complex
+  #   def /: (Integer | Float | Rational) -> Float
+  #        | (Complex) -> Complex
   #   def ==: (untyped) -> bool
   #   def <: (Integer | Float) -> bool
   #   def >: (Integer | Float) -> bool
-  #   def **: (Integer | Float) -> Float
+  #   def **: (Integer | Float | Rational) -> Float
+  #         | (Complex) -> Complex
   #   def to_s: () -> String
   #   def to_i: () -> Integer
 
@@ -286,11 +320,54 @@ class Float
       else
         0
       end
+    elsif Primitive.rb_respond_to(other, :coerce)
+      a, b = other.coerce(self)
+      a <=> b
     end
   end
 
   #: () -> String
   def inspect
     to_s
+  end
+
+  #: () -> Float
+  def -@
+    0.0 - self
+  end
+
+  #: () -> Float
+  def abs
+    self < 0 ? -self : self
+  end
+
+  #: () -> Float
+  def magnitude
+    abs
+  end
+
+  #: () -> bool
+  def negative?
+    self < 0
+  end
+
+  #: () -> bool
+  def positive?
+    self > 0
+  end
+
+  #: () -> bool
+  def zero?
+    self == 0
+  end
+
+  #: (Integer | Float) -> Float
+  def fdiv other
+    self / other
+  end
+
+  #: () -> Float
+  def to_f
+    self
   end
 end

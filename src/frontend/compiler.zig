@@ -214,6 +214,7 @@ pub const Compiler = struct {
             c.PM_GLOBAL_VARIABLE_WRITE_NODE => try cc.compileGlobalVariableWriteNode(scope, @ptrCast(node)),
             c.PM_HASH_NODE => try cc.compileHashNode(scope, @ptrCast(node)),
             c.PM_IF_NODE => try cc.compileIfNode(scope, @ptrCast(node)),
+            c.PM_IMAGINARY_NODE => try cc.compileImaginaryNode(scope, @ptrCast(node)),
             c.PM_INDEX_OPERATOR_WRITE_NODE => try cc.compileIndexOperatorWriteNode(scope, @ptrCast(node)),
             c.PM_INDEX_OR_WRITE_NODE => try cc.compileIndexOrWriteNode(scope, @ptrCast(node)),
             c.PM_INSTANCE_VARIABLE_OPERATOR_WRITE_NODE => try cc.compileInstanceVariableOperatorWriteNode(scope, @ptrCast(node)),
@@ -221,6 +222,7 @@ pub const Compiler = struct {
             c.PM_INSTANCE_VARIABLE_READ_NODE => try cc.compileInstanceVariableReadNode(scope, @ptrCast(node)),
             c.PM_INSTANCE_VARIABLE_WRITE_NODE => try cc.compileInstanceVariableWriteNode(scope, @ptrCast(node)),
             c.PM_INTEGER_NODE => try cc.compileIntegerNode(scope, @ptrCast(node)),
+            c.PM_RATIONAL_NODE => try cc.compileRationalNode(scope, @ptrCast(node)),
             c.PM_INTERPOLATED_REGULAR_EXPRESSION_NODE => try cc.compileInterpolatedRegularExpressionNode(scope, @ptrCast(node)),
             c.PM_INTERPOLATED_STRING_NODE => try cc.compileInterpolatedStringNode(scope, @ptrCast(node)),
             c.PM_INTERPOLATED_X_STRING_NODE => try cc.compileInterpolatedXStringNode(scope, @ptrCast(node)),
@@ -1367,7 +1369,9 @@ pub const Compiler = struct {
 
         const saved_self_type = cc.enclosing_self_type;
         defer cc.enclosing_self_type = saved_self_type;
-        cc.enclosing_self_type = type_lattice.typeSetForRbsName(class_name);
+        // The receiver-side map: `typeSetForRbsName` also knows result-only names
+        // (`Rational` is `.object`, which says nothing about its methods' self).
+        cc.enclosing_self_type = type_lattice.typeSetForClassName(class_name);
 
         const scope_node = try prism.pmNewScopeNode(@ptrCast(node));
         const class_scope = try cc.compileScopeNode(scope, &scope_node);
@@ -2731,7 +2735,22 @@ pub const Compiler = struct {
     }
 
     fn compileIntegerNode(_: *Compiler, scope: *Scope, node: *const c.pm_integer_node_t) !*Insn {
-        const int = node.*.value;
+        return try loadInteger(scope, &node.*.value);
+    }
+
+    fn compileRationalNode(_: *Compiler, scope: *Scope, node: *const c.pm_rational_node_t) !*Insn {
+        const num = try loadInteger(scope, &node.*.numerator);
+        const den = try loadInteger(scope, &node.*.denominator);
+        return try scope.pushInvokeBuiltin(primitive.indexOf(&primitive.table, "rb_rational_raw").?, "rb_rational_raw", &.{ num, den });
+    }
+
+    fn compileImaginaryNode(cc: *Compiler, scope: *Scope, node: *const c.pm_imaginary_node_t) !*Insn {
+        const imag = try cc.compileNode(scope, node.*.numeric);
+        const real = try scope.pushLoadi(0);
+        return try scope.pushInvokeBuiltin(primitive.indexOf(&primitive.table, "rb_complex_raw").?, "rb_complex_raw", &.{ real, imag });
+    }
+
+    fn loadInteger(scope: *Scope, int: *const c.pm_integer_t) !*Insn {
         if (int.values == null) {
             const v: i64 = int.value;
             return try scope.pushLoadi(@bitCast(if (int.negative) -v else v));
@@ -3263,6 +3282,11 @@ pub const Compiler = struct {
 
         const module_name = cc.stringFromId(node.*.name);
 
+        // Its methods' self is no instance of a class this module is nested in.
+        const saved_self_type = cc.enclosing_self_type;
+        defer cc.enclosing_self_type = saved_self_type;
+        cc.enclosing_self_type = null;
+
         const scope_node = try prism.pmNewScopeNode(@ptrCast(node));
         const module_scope = try cc.compileScopeNode(scope, &scope_node);
         const body_cfg = try module_scope.cfg(cc.allocator);
@@ -3669,6 +3693,12 @@ pub const Compiler = struct {
     fn compileSingletonClassNode(self: *Compiler, scope: *Scope, node: *const c.pm_singleton_class_node_t) !*Insn {
         const singleton_of = try self.compileNode(scope, @ptrCast(node.*.expression));
         const cref = try scope.readVariable("%cref", scope.currentBlock());
+
+        // A `def` in here is a singleton method, whose self is not an instance of
+        // the class around it.
+        const saved_self_type = self.enclosing_self_type;
+        defer self.enclosing_self_type = saved_self_type;
+        self.enclosing_self_type = null;
 
         const scope_node = try prism.pmNewScopeNode(@ptrCast(node));
         const class_scope = try self.compileScopeNode(scope, &scope_node);

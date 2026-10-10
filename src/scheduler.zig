@@ -206,6 +206,7 @@ pub const Scheduler = struct {
         const mem = t.rt.mem;
         if (t.value_stack) |vs| mem.free(vs);
         if (t.cstack) |cs| cs.unmap();
+        t.ec.deinit(mem);
         mem.destroy(t.ec);
         mem.destroy(t);
     }
@@ -274,6 +275,7 @@ pub const Scheduler = struct {
         while (it.next()) |t| {
             if (t.value_stack) |vs| mem.free(vs);
             if (t.cstack) |cs| cs.unmap();
+            t.ec.deinit(mem);
             mem.destroy(t.ec);
             mem.destroy(t);
         }

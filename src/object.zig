@@ -526,6 +526,21 @@ pub fn hashToFixnum(h: u64) Value {
     return Value.fromInt(if (signed > 0) signed & Value.FIXNUM_MAX else signed | Value.FIXNUM_MIN);
 }
 
+pub fn builtinHashStart(rt: *Runtime, n: Value) Error!Value {
+    const word = try hashWord(rt, n);
+    return hashToFixnum(memHash(std.mem.asBytes(&word)));
+}
+
+pub fn builtinHashUint(rt: *Runtime, h: Value, n: Value) Error!Value {
+    return hashToFixnum(mix64(try hashWord(rt, h) ^ mix64(try hashWord(rt, n))));
+}
+
+fn hashWord(rt: *Runtime, n: Value) Error!u64 {
+    if (n.isFixnum()) return @bitCast(n.toInt());
+    if (n.isBignum()) return @import("bignum.zig").hash(n);
+    return rt.raisef(rt.eTypeError, "hash must return an Integer, got {s}", .{rt.nameOfClassOf(n)});
+}
+
 /// The trailing word. Sits at `baseSizeOf`, which does not depend on the flag, so
 /// this is equally valid either side of `installIdentityHash`.
 fn hashFieldPtr(v: Value) *u64 {

@@ -73,19 +73,22 @@ pub const ReturnTable = struct {
 /// Every atom an instance of the class `name` can be. None of these classes can be
 /// subclassed into something the lattice would miss.
 pub fn typeSetForClassName(name: []const u8) ?TypeSet {
-    const classes = std.StaticStringMap(TypeSet).initComptime(.{
-        .{ "Integer", TypeSet.initMany(&.{ .fixnum, .bignum }) },
-        .{ "Float", TypeSet.initOne(.flonum) },
-        .{ "Symbol", TypeSet.initOne(.symbol) },
-        .{ "NilClass", TypeSet.initOne(.nil) },
-        .{ "TrueClass", TypeSet.initOne(.true_) },
-        .{ "FalseClass", TypeSet.initOne(.false_) },
-        .{ "String", TypeSet.initOne(.string) },
-        .{ "Array", TypeSet.initOne(.array) },
-        .{ "Hash", TypeSet.initOne(.hash) },
-    });
-    return classes.get(name);
+    return class_atoms.get(name);
 }
+
+// Out here so the comptime sort runs once, not once per RBS row `annotated_rules`
+// looks up.
+const class_atoms = std.StaticStringMap(TypeSet).initComptime(.{
+    .{ "Integer", TypeSet.initMany(&.{ .fixnum, .bignum }) },
+    .{ "Float", TypeSet.initOne(.flonum) },
+    .{ "Symbol", TypeSet.initOne(.symbol) },
+    .{ "NilClass", TypeSet.initOne(.nil) },
+    .{ "TrueClass", TypeSet.initOne(.true_) },
+    .{ "FalseClass", TypeSet.initOne(.false_) },
+    .{ "String", TypeSet.initOne(.string) },
+    .{ "Array", TypeSet.initOne(.array) },
+    .{ "Hash", TypeSet.initOne(.hash) },
+});
 
 pub fn classNameForAtom(atom: Atom) ?[]const u8 {
     return switch (atom) {
@@ -109,6 +112,9 @@ pub fn typeSetForRbsName(name: []const u8) ?TypeSet {
     // Not RBS: zruby's own name for an Integer that cannot be a bignum, for the
     // builtins that can promise one (a length, a hash, a `<=>`).
     if (std.mem.eql(u8, name, "fix")) return .initOne(.fixnum);
+    // Plain objects as far as the lattice can tell, so a result only. Keyed as a
+    // receiver, `.object` would hand their rules to every object.
+    if (std.mem.eql(u8, name, "Rational") or std.mem.eql(u8, name, "Complex")) return .initOne(.object);
     return typeSetForClassName(name);
 }
 
@@ -630,9 +636,10 @@ test "the return table is the builtins' RBS annotations" {
     try std.testing.expect(predicate.eql(.initMany(&.{ .true_, .false_ })));
     try std.testing.expect(!predicate.definitelyTruthy());
 
-    // `Integer#+` is two overloads at one arity — `(Integer) -> Integer` and
-    // `(Float) -> Float` — because a Float argument promotes the operation.
-    try std.testing.expect(table.get(.fixnum, "+", 1).?.eql(.initMany(&.{ .fixnum, .bignum, .flonum })));
+    // `Integer#+` is overloads at one arity — `(Integer) -> Integer`,
+    // `(Float) -> Float`, and Rational and Complex through `coerce` — and the
+    // last two are only ever results, so they are plain objects.
+    try std.testing.expect(table.get(.fixnum, "+", 1).?.eql(.initMany(&.{ .fixnum, .bignum, .flonum, .object })));
 }
 
 test "a rule answers only at the arity it was annotated at" {

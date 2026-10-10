@@ -138,8 +138,41 @@ pub const ExecutionContext = struct {
     pending_rest: Value = Value.absent,
     passed_block: Value = .qnil,
     handle_stack: HandleStack = .{},
+    recursion_guard: std.ArrayList(RecursionEntry) = .empty,
 
     pub const handle_cap: u32 = 256;
+
+    /// One method `mid` (a Symbol) running on `obj`, or on the pair `obj` and `pair`
+    /// for a comparison; `pair` is nil when there is none.
+    pub const RecursionEntry = struct {
+        mid: Value,
+        obj: Value,
+        pair: Value,
+
+        fn matches(self: RecursionEntry, mid: Value, obj: Value, pair: Value) bool {
+            return self.mid.raw() == mid.raw() and self.obj.raw() == obj.raw() and self.pair.raw() == pair.raw();
+        }
+    };
+
+    /// Enter `mid` on `obj` (and `pair`), or false when that is already under way.
+    pub fn recursionPush(self: *ExecutionContext, mem: std.mem.Allocator, mid: Value, obj: Value, pair: Value) !bool {
+        for (self.recursion_guard.items) |e| {
+            if (e.matches(mid, obj, pair)) return false;
+        }
+        try self.recursion_guard.append(mem, .{ .mid = mid, .obj = obj, .pair = pair });
+        return true;
+    }
+
+    /// Leave what the matching `recursionPush` entered. Out of order is a builtin
+    /// pairing its push and pop wrongly.
+    pub fn recursionPop(self: *ExecutionContext, mid: Value, obj: Value, pair: Value) void {
+        const top = self.recursion_guard.pop() orelse unreachable;
+        std.debug.assert(top.matches(mid, obj, pair));
+    }
+
+    pub fn deinit(self: *ExecutionContext, mem: std.mem.Allocator) void {
+        self.recursion_guard.deinit(mem);
+    }
 
     pub const HandleStack = struct {
         handles: [handle_cap]Value = undefined,
@@ -6030,14 +6063,15 @@ test "Float#>= refuses an argument it cannot coerce" {
     const out = (try vm.evalString(mem,
         \\ def t
         \\   yield
-        \\ rescue TypeError => e
+        \\ rescue ArgumentError => e
         \\   e.message
         \\ end
         \\ [t { 1.5 >= "x" }, t { 1.5 >= nil }]
     )).cast(RArray);
 
-    try testing.expectEqualStrings("String can't be coerced into Float", (try out.get(0)).cast(RString).slice());
-    try testing.expectEqualStrings("nil can't be coerced into Float", (try out.get(1)).cast(RString).slice());
+    // A comparison's failure, as CRuby's `rb_num_coerce_relop` words it.
+    try testing.expectEqualStrings("comparison of Float with String failed: coercion was not possible", (try out.get(0)).cast(RString).slice());
+    try testing.expectEqualStrings("comparison of Float with nil failed: coercion was not possible", (try out.get(1)).cast(RString).slice());
 }
 
 test "Integer#to_f widens to a Float" {

@@ -1,0 +1,449 @@
+class Rational
+  class << self
+    def reduce num, den
+      raise ZeroDivisionError, "divided by 0" if den == 0
+      if den < 0
+        num = -num
+        den = -den
+      end
+      g = num.gcd(den)
+      unless g == 1
+        num /= g
+        den /= g
+      end
+      Primitive.rb_rational_raw(num, den)
+    end
+
+    def convert x
+      if x.is_a?(Integer) || x.is_a?(Rational)
+        x
+      elsif x.is_a?(Float)
+        x.to_r
+      elsif x.is_a?(String)
+        parse x
+      elsif x.nil?
+        raise TypeError, "can't convert nil into Rational"
+      elsif x.is_a?(Complex)
+        raise RangeError, "can't convert #{x} into Rational" if x.imaginary.is_a?(Float) || x.imaginary != 0
+        x.real.to_r
+      elsif Primitive.rb_respond_to(x, :to_r)
+        x.to_r
+      else
+        raise TypeError, "can't convert #{x.class} into Rational"
+      end
+    end
+
+    def parse str
+      m = /\A\s*([-+])?(\d+(?:_\d+)*)(?:\.(\d+(?:_\d+)*))?(?:[eE]([-+]?\d+))?(?:\/(\d+(?:_\d+)*))?\s*\z/.match(str)
+      raise ArgumentError, "invalid value for convert(): #{str.inspect}" if m.nil?
+
+      whole = m[2].gsub("_", "")
+      frac = m[3].nil? ? "" : m[3].gsub("_", "")
+      num = (whole + frac).to_i
+      den = 10 ** frac.length
+      exp = m[4].nil? ? 0 : m[4].to_i
+      if exp > 0
+        num *= 10 ** exp
+      elsif exp < 0
+        den *= 10 ** -exp
+      end
+      den *= m[5].gsub("_", "").to_i unless m[5].nil?
+      num = -num if m[1] == "-"
+      Primitive.send(Rational, :reduce, num, den)
+    end
+
+    private :reduce, :convert, :parse
+  end
+
+  def numerator
+    @numerator
+  end
+
+  def denominator
+    @denominator
+  end
+
+  def + other
+    if other.is_a?(Rational)
+      Primitive.send(Rational, :reduce, @numerator * other.denominator + other.numerator * @denominator, @denominator * other.denominator)
+    elsif other.is_a?(Integer)
+      # Adding a multiple of the denominator leaves the gcd alone.
+      Primitive.rb_rational_raw(@numerator + other * @denominator, @denominator)
+    elsif other.is_a?(Float)
+      to_f + other
+    else
+      coerce_bin other, :+
+    end
+  end
+
+  def - other
+    if other.is_a?(Rational)
+      Primitive.send(Rational, :reduce, @numerator * other.denominator - other.numerator * @denominator, @denominator * other.denominator)
+    elsif other.is_a?(Integer)
+      Primitive.rb_rational_raw(@numerator - other * @denominator, @denominator)
+    elsif other.is_a?(Float)
+      to_f - other
+    else
+      coerce_bin other, :-
+    end
+  end
+
+  def * other
+    if other.is_a?(Rational)
+      Primitive.send(Rational, :reduce, @numerator * other.numerator, @denominator * other.denominator)
+    elsif other.is_a?(Integer)
+      Primitive.send(Rational, :reduce, @numerator * other, @denominator)
+    elsif other.is_a?(Float)
+      to_f * other
+    else
+      coerce_bin other, :*
+    end
+  end
+
+  def / other
+    if other.is_a?(Rational)
+      raise ZeroDivisionError, "divided by 0" if other.numerator == 0
+      Primitive.send(Rational, :reduce, @numerator * other.denominator, @denominator * other.numerator)
+    elsif other.is_a?(Integer)
+      Primitive.send(Rational, :reduce, @numerator, @denominator * other)
+    elsif other.is_a?(Float)
+      to_f / other
+    else
+      coerce_bin other, :/
+    end
+  end
+
+  def quo other
+    self / other
+  end
+
+  def ** other
+    if other.is_a?(Rational) && other.denominator == 1
+      other = other.numerator
+    end
+
+    if other.is_a?(Integer)
+      if other >= 0
+        # Powers of coprime parts stay coprime.
+        Primitive.rb_rational_raw(@numerator ** other, @denominator ** other)
+      else
+        raise ZeroDivisionError, "divided by 0" if @numerator == 0
+        Primitive.send(Rational, :reduce, @denominator ** -other, @numerator ** -other)
+      end
+    elsif other.is_a?(Float) || other.is_a?(Rational)
+      to_f ** other.to_f
+    else
+      coerce_bin other, :**
+    end
+  end
+
+  def == other
+    if other.is_a?(Rational)
+      @numerator == other.numerator && @denominator == other.denominator
+    elsif other.is_a?(Integer)
+      @denominator == 1 && @numerator == other
+    elsif other.is_a?(Float)
+      to_f == other
+    else
+      other == self
+    end
+  end
+
+  def <=> other
+    if other.is_a?(Rational)
+      (@numerator * other.denominator) <=> (other.numerator * @denominator)
+    elsif other.is_a?(Integer)
+      @numerator <=> other * @denominator
+    elsif other.is_a?(Float)
+      to_f <=> other
+    elsif Primitive.rb_respond_to(other, :coerce)
+      a, b = other.coerce(self)
+      a <=> b
+    end
+  end
+
+  def coerce other
+    if other.is_a?(Integer)
+      [Primitive.rb_rational_raw(other, 1), self]
+    elsif other.is_a?(Float)
+      [other, to_f]
+    elsif other.is_a?(Rational)
+      [other, self]
+    elsif other.is_a?(Complex)
+      if other.imaginary.is_a?(Float) || other.imaginary != 0
+        [other, Primitive.rb_complex_raw(self, 0)]
+      else
+        [Rational(other.real), self]
+      end
+    else
+      raise TypeError, "#{other.class} can't be coerced into Rational"
+    end
+  end
+
+  def hash
+    [@numerator, @denominator].hash
+  end
+
+  def eql? other
+    other.is_a?(Rational) && self == other
+  end
+
+  def -@
+    Primitive.rb_rational_raw(-@numerator, @denominator)
+  end
+
+  def abs
+    @numerator < 0 ? -self : self
+  end
+
+  def magnitude
+    abs
+  end
+
+  def zero?
+    @numerator == 0
+  end
+
+  def positive?
+    @numerator > 0
+  end
+
+  def negative?
+    @numerator < 0
+  end
+
+  def floor ndigits = 0
+    round_to ndigits, :floor
+  end
+
+  def ceil ndigits = 0
+    round_to ndigits, :ceil
+  end
+
+  def truncate ndigits = 0
+    round_to ndigits, :truncate
+  end
+
+  def round ndigits = 0, opts = nil
+    if ndigits.is_a?(Hash)
+      opts = ndigits
+      ndigits = 0
+    end
+    half = opts.nil? ? nil : opts[:half]
+    mode = if half.nil? || half == :up
+      :round_up
+    elsif half == :even
+      :round_even
+    elsif half == :down
+      :round_down
+    else
+      raise ArgumentError, "invalid rounding mode: #{half}"
+    end
+    round_to ndigits, mode
+  end
+
+  def to_i
+    truncate
+  end
+
+  def to_f
+    n = @numerator
+    d = @denominator
+    # Both exact as doubles, so one division rounds once.
+    return n.to_f / d.to_f if n.abs < 9007199254740992 && d < 9007199254740992
+
+    # Otherwise 64 significant bits of the quotient, then the scale back. That
+    # rounds twice, which can be an ulp off where CRuby is not.
+    mag = n.abs
+    shift = d.bit_length - mag.bit_length + 64
+    q = shift >= 0 ? (mag << shift) / d : mag / (d << -shift)
+    f = q.to_f / 2.0 ** shift
+    n < 0 ? -f : f
+  end
+
+  def to_r
+    self
+  end
+
+  def rationalize eps = nil
+    raise NotImplementedError, "Rational#rationalize with an argument" unless eps.nil?
+    self
+  end
+
+  def fdiv other
+    to_f / other
+  end
+
+  def div other
+    (self / other).floor
+  end
+
+  def modulo other
+    self - other * div(other)
+  end
+
+  def % other
+    modulo other
+  end
+
+  def divmod other
+    [div(other), modulo(other)]
+  end
+
+  def remainder other
+    self - other * (self / other).truncate
+  end
+
+  def integer?
+    false
+  end
+
+  def finite?
+    true
+  end
+
+  def infinite?
+    nil
+  end
+
+  def to_s
+    "#{@numerator}/#{@denominator}"
+  end
+
+  def inspect
+    "(#{to_s})"
+  end
+
+  private
+
+  def coerce_bin other, op
+    unless Primitive.rb_respond_to(other, :coerce)
+      desc = other.nil? || other == true || other == false ? other.inspect : other.class
+      raise TypeError, "#{desc} can't be coerced into Rational"
+    end
+    a, b = other.coerce(self)
+    a.__send__(op, b)
+  end
+
+  # An Integer when `ndigits` is not positive, a Rational of that many decimal
+  # places when it is, as CRuby's `f_round_common`.
+  def round_to ndigits, mode
+    raise TypeError, "not an integer" unless ndigits.is_a?(Integer)
+    return round_int(@numerator, @denominator, mode) if ndigits == 0
+
+    s = 10 ** ndigits.abs
+    if ndigits > 0
+      Primitive.send(Rational, :reduce, round_int(@numerator * s, @denominator, mode), s)
+    else
+      round_int(@numerator, @denominator * s, mode) * s
+    end
+  end
+
+  # `n / d` rounded by `mode`, for a positive `d`.
+  def round_int n, d, mode
+    if mode == :floor
+      n / d
+    elsif mode == :ceil
+      -(-n / d)
+    elsif mode == :truncate
+      n < 0 ? -(-n / d) : n / d
+    else
+      mag = n.abs
+      q = mag / d
+      twice = (mag - q * d) * 2
+      if twice > d || (twice == d && (mode == :round_up || (mode == :round_even && q.odd?)))
+        q += 1
+      end
+      n < 0 ? -q : q
+    end
+  end
+end
+
+class Integer
+  def numerator
+    self
+  end
+
+  def denominator
+    1
+  end
+
+  def to_r
+    Primitive.rb_rational_raw(self, 1)
+  end
+
+  def rationalize eps = nil
+    to_r
+  end
+
+  # Exact: an Integer divisor gives a Rational, where `/` would floor.
+  def quo other
+    if other.is_a?(Integer)
+      Primitive.send(Rational, :reduce, self, other)
+    elsif other.is_a?(Float)
+      to_f / other
+    else
+      to_r / other
+    end
+  end
+
+  def gcd other
+    raise TypeError, "not an integer" unless other.is_a?(Integer)
+    a = abs
+    b = other.abs
+    until b == 0
+      a, b = b, a % b
+    end
+    a
+  end
+
+  def lcm other
+    raise TypeError, "not an integer" unless other.is_a?(Integer)
+    return 0 if self == 0 || other == 0
+    (self / gcd(other) * other).abs
+  end
+
+  def gcdlcm other
+    [gcd(other), lcm(other)]
+  end
+end
+
+class Float
+  # Exact: doubling a Float until it is whole loses nothing, so the result is
+  # the binary fraction the Float holds.
+  def to_r
+    f = self
+    e = 0
+    until f == f.floor
+      f *= 2
+      e += 1
+    end
+    Primitive.send(Rational, :reduce, f.to_i, 1 << e)
+  end
+
+  def numerator
+    to_r.numerator
+  end
+
+  def denominator
+    to_r.denominator
+  end
+
+  def quo other
+    self / other
+  end
+end
+
+module Kernel
+  def Rational x, y = nil
+    x = Primitive.send(Rational, :convert, x)
+    return x if y.nil? && x.is_a?(Rational)
+    return x.to_r if y.nil?
+    y = Primitive.send(Rational, :convert, y)
+    if x.is_a?(Integer) && y.is_a?(Integer)
+      Primitive.send(Rational, :reduce, x, y)
+    else
+      x.to_r / y
+    end
+  end
+end
