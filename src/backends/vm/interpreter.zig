@@ -347,12 +347,14 @@ pub const VM = struct {
     ///
     /// Makes it's way up the stack looking for a frame that has a handler for
     /// the exception being raised.
-    fn unwind(self: *VM, from_fp: usize, from_pc: usize, entry_sp: usize) ?Landing {
+    fn unwind(self: *VM, from_fp: usize, from_pc: usize, entry_sp: usize) ?Unwound {
+        const throw_to = self.throwTarget();
         var fp = from_fp;
         var pc = from_pc;
         while (true) {
             const iseq = method_mod.codeIseq(self.ec.stack[fp + frame_method]).cast(RISeq);
-            if (iseq.handlerFor(pc)) |handler_pc| return .{ .fp = fp, .pc = handler_pc };
+            if (iseq.handlerFor(pc)) |handler_pc| return .{ .pad = .{ .fp = fp, .pc = handler_pc } };
+            if (throw_to == fp) return .{ .leave = fp };
 
             // Checked before `prev_fp` is read, so the outermost frame's `qnil`
             // sentinel is never decoded as an offset — the same order `leave` uses.
@@ -363,14 +365,6 @@ pub const VM = struct {
         }
     }
 
-    /// Whether leaving straight from `from_fp` to `target_fp` would jump past an
-    /// `ensure` body that has to run, or past this `eval` entirely.
-    ///
-    /// Skipping a `rescue` is fine: it has nothing to run on the way out. An `ensure`
-    /// does, and running those needs CRuby's `throw`/`TAG_RETURN` machinery, so this
-    /// refuses instead of silently skipping. `target_fp` below `entry_sp` means the
-    /// creating frame sits outside the loop this return is running in, reached through
-    /// a native method that re-entered the VM.
     /// Resolve an env handle to the env that is live *now*.
     ///
     /// A handle can go stale: `%ep` is resolved once at frame entry and cached in a
@@ -412,27 +406,83 @@ pub const VM = struct {
         }
     }
 
-    fn mustEnsure(self: *VM, from_fp: usize, from_pc: usize, target_fp: usize, entry_sp: usize) ?Error {
-        if (target_fp < entry_sp) return error.NotImplemented;
+    /// The frame a `break` in `blk`, running at `from_fp`, leaves: the call its
+    /// creator passed it to, provided both are still running.
+    fn breakTarget(self: *VM, from_fp: usize, blk: Value) ?usize {
+        const ep = method_mod.codeEp(blk);
+        const creator_base = if (ep.isFixnum()) @as(usize, @intCast(ep.toInt())) else self.liveEnvBase(ep, from_fp) orelse return null;
+        const creator = creator_base - frame_header_len;
+        var f = from_fp;
+        while (true) {
+            const prev = self.ec.stack[f + frame_prev_fp];
+            if (!prev.isFixnum()) return null;
+            const p: usize = @intCast(prev.toInt());
+            // The block is gone from the frame that took it once that call returned,
+            // even if the slots have been reused since.
+            if (p == creator) return if (self.ec.stack[f + frame_block] == blk) f else null;
+            if (p < creator) return null;
+            f = p;
+        }
+    }
+
+    /// Whether leaving straight from `from_fp` to `target_fp` would jump past a
+    /// handler, or past this `eval` entirely, so the leave has to go through
+    /// `throwLeave`.
+    ///
+    /// A `rescue` counts: an `ensure` around one is reached only through the rescue
+    /// pad's re-raise, since the catch table doesn't nest. `target_fp` below
+    /// `entry_sp` means the target sits outside the loop this leave is running in,
+    /// reached through a native method that re-entered the VM.
+    fn crossesHandler(self: *VM, from_fp: usize, from_pc: usize, target_fp: usize, entry_sp: usize) bool {
+        if (target_fp < entry_sp) return true;
 
         var fp = from_fp;
         var pc = from_pc;
         while (fp != target_fp) {
-            if (method_mod.codeIseq(self.ec.stack[fp + frame_method]).cast(RISeq).ensureCovers(pc)) {
-                return self.rt.raisef(self.rt.eNotImplementedError, "return from a block past an ensure", .{});
-            }
-            if (fp == entry_sp) return error.NotImplemented; // never reached target
+            if (method_mod.codeIseq(self.ec.stack[fp + frame_method]).cast(RISeq).handlerFor(pc) != null) return true;
+            if (fp == entry_sp) return true;
             pc = self.frameCall(fp).pc - 1;
             fp = @intCast(self.ec.stack[fp + frame_prev_fp].toInt());
         }
-        // The target frame's own `ensure`, if any. A plain return emits the bodies it
-        // skips at the return site, but that only reaches the ones in its own scope;
-        // a return crossing in from a block leaves this frame's pending bodies to be
-        // run while unwinding, which is what is still missing.
-        return if (method_mod.codeIseq(self.ec.stack[fp + frame_method]).cast(RISeq).ensureCovers(pc))
-            self.rt.raisef(self.rt.eNotImplementedError, "return from a block past an ensure", .{})
-        else
-            null;
+        // The target frame's own handlers: a plain return emits the `ensure` bodies
+        // it skips at the return site, but only the ones in its own scope.
+        return method_mod.codeIseq(self.ec.stack[fp + frame_method]).cast(RISeq).handlerFor(pc) != null;
+    }
+
+    /// Put a leave from `target` with `result` in flight as a `ThrowData`, CRuby's
+    /// `THROW_DATA`. No `rescue` matches one, so every pad on the way re-raises it,
+    /// and `unwind` finishes the leave at `target`.
+    ///
+    /// `message` holds the value, `path` the target, `backtrace` the `errinfo` to put
+    /// back once it lands.
+    fn throwLeave(self: *VM, target: usize, result: Value) Error {
+        const exc = RException.init(self.rt, self.rt.cThrowData, result) catch |err| return err;
+        const t = exc.cast(RException);
+        t.path = Value.fromInt(@intCast(target));
+        t.backtrace = self.rt.errinfo;
+        self.rt.errinfo = exc;
+        return error.RubyException;
+    }
+
+    fn throwTarget(self: *VM) ?usize {
+        const exc = self.rt.errinfo;
+        if (!exc.isHeapObject() or exc.classOf() != self.rt.cThrowData) return null;
+        return @intCast(exc.cast(RException).path.toInt());
+    }
+
+    /// The landed throw's value.
+    fn finishThrow(self: *VM) Value {
+        const t = self.rt.errinfo.cast(RException);
+        self.rt.errinfo = t.backtrace;
+        return t.message;
+    }
+
+    /// `run`, finishing a throw that targets its entry frame: the value is the caller's.
+    fn runToEntry(self: *VM, entry_sp: usize) Error!Value {
+        return self.run(entry_sp) catch |err| {
+            if (err == error.RubyException) if (self.throwTarget()) |t| if (t == entry_sp) return self.finishThrow();
+            return err;
+        };
     }
 
     const Cursor = struct {
@@ -448,8 +498,15 @@ pub const VM = struct {
     /// this `eval` claims, is passed on to the caller.
     inline fn intoHandler(self: *VM, err: Error, at: Cursor, entry_sp: usize) Error!void {
         if (err != error.RubyException) return err;
-        self.captureBacktrace(at.fp.*, at.pc.*) catch {};
-        const landing = self.unwind(at.fp.*, at.pc.*, entry_sp) orelse return error.RubyException;
+        if (self.throwTarget() == null) self.captureBacktrace(at.fp.*, at.pc.*) catch {};
+        const landing = switch (self.unwind(at.fp.*, at.pc.*, entry_sp) orelse return error.RubyException) {
+            .pad => |pad| pad,
+            .leave => |done| {
+                if (done == entry_sp) return error.RubyException;
+                self.leaveFrame(done, self.finishThrow(), at);
+                return;
+            },
+        };
         at.fp.* = landing.fp;
         at.pc.* = landing.pc;
         at.base.* = landing.fp + frame_header_len;
@@ -461,6 +518,22 @@ pub const VM = struct {
         self.ec.fp = landing.fp;
         at.v.method = &self.ec.stack[landing.fp + frame_method];
         at.v.reload();
+    }
+
+    /// `leave`'s steps for a frame other than the running one: resume its caller after
+    /// the call that pushed it, with `result` as that call's value.
+    inline fn leaveFrame(self: *VM, done: usize, result: Value, at: Cursor) void {
+        const fp: usize = @intCast(self.ec.stack[done + frame_prev_fp].toInt());
+        at.fp.* = fp;
+        at.pc.* = self.frameCall(done).pc;
+        at.base.* = fp + frame_header_len;
+        at.sp.* = done;
+        self.ec.fp = fp;
+        self.ec.regs[lir.ret] = result;
+        at.v.method = &self.ec.stack[fp + frame_method];
+        at.v.reload();
+        returnSaved(self.ec.stack, at.sp, &self.ec.regs, savedBefore(at.v, at.pc.*));
+        self.ec.sp = at.sp.*;
     }
 
     fn captureBacktrace(self: *VM, fp0: usize, pc0: usize) !void {
@@ -1025,7 +1098,7 @@ pub const VM = struct {
         self.ec.sp = entry_sp + frame_header_len;
         self.ec.fp = entry_sp;
 
-        return self.run(entry_sp);
+        return self.runToEntry(entry_sp);
     }
 
     /// The block passed to the native method currently running, or `qnil`
@@ -1131,7 +1204,7 @@ pub const VM = struct {
     /// entry frame and publish `self.ec.sp`/`self.ec.fp`; this runs until a `leave`
     /// unwinds back to `entry_sp`.
     fn run(self: *VM, entry_sp: usize) Error!Value {
-        @setEvalBranchQuota(2000);
+        @setEvalBranchQuota(4000);
         const regs = &self.ec.regs;
         var fp = self.ec.fp.?;
         var sp = self.ec.sp;
@@ -2673,53 +2746,14 @@ pub const VM = struct {
             .leave => {
                 const x: Leave = @bitCast(v.words[pc]);
                 const result = regs[x.src];
-
-                // `depth` 0 is this frame. Non-zero is `return` from inside a block:
-                // walk out to the frame that created it, the same chain `.ldrep`
-                // follows, and leave from there instead.
-                const done = if (x.depth == 0) fp else blk: {
-                    const target = t: {
-                        var env = base;
-                        var out_levels = x.depth;
-                        while (out_levels > 0) : (out_levels -= 1) {
-                            const owner = env - frame_header_len;
-                            // A `define_method` body is compiled as a block but runs in a
-                            // method frame, so the lexical depth baked in here counts
-                            // frames this invocation never pushed. The return stops on
-                            // that frame — which is the method it returns from, the same
-                            // frame CRuby's `TAG_RETURN` throw lands on.
-                            const running = self.ec.stack[owner + frame_method];
-                            if (running.isLayout(.method)) break :t owner;
-                            // A block run as a lambda keeps its own `return`, whatever the
-                            // compiler counted: CRuby's `VM_FRAME_FLAG_LAMBDA` stop.
-                            if (running.cast(RBlock).isLambda()) break :t owner;
-                            const ep = method_mod.codeEp(running);
-                            // A block turned into a value has its env on the heap; the
-                            // frame still running it points there too.
-                            env = if (ep.isFixnum()) @intCast(ep.toInt()) else self.liveEnvBase(ep, fp) orelse {
-                                // The method that made it has already returned.
-                                self.ec.sp = sp;
-                                try self.intoHandler(self.rt.raiseWith(self.rt.eLocalJumpError, "unexpected return"), cursor, entry_sp);
-                                continue :vm v.step(pc);
-                            };
-                        }
-                        break :t env - frame_header_len;
-                    };
-
-                    self.ec.sp = sp;
-                    if (self.mustEnsure(fp, pc, target, entry_sp)) |err| {
-                        try self.intoHandler(err, cursor, entry_sp);
-                        continue :vm v.step(pc);
-                    }
-                    break :blk target;
-                };
-                sp = done;
+                sp = fp;
 
                 // Back to where this `eval` came in: the value is the caller's, not a
                 // frame's. Checked before reading `prev_fp`, so the outermost frame's
                 // `qnil` sentinel is never decoded as an offset.
-                if (done == entry_sp) break :vm result;
+                if (fp == entry_sp) break :vm result;
 
+                const done = fp;
                 fp = @intCast(self.ec.stack[done + frame_prev_fp].toInt());
                 pc = self.frameCall(done).pc;
                 base = fp + frame_header_len;
@@ -2728,6 +2762,56 @@ pub const VM = struct {
                 v.method = &self.ec.stack[fp + frame_method];
                 v.reload();
                 returnSaved(self.ec.stack, &sp, regs, savedBefore(&v, pc));
+                continue :vm v.step(pc);
+            },
+            .throw => {
+                const x: Throw = @bitCast(v.words[pc]);
+                const result = regs[x.src];
+                self.ec.sp = sp;
+
+                const target = if (x.is_break) blk: {
+                    const running = self.ec.stack[fp + frame_method];
+                    // A `define_method` body or a lambda: `break` is its `return`.
+                    if (running.isLayout(.method) or running.cast(RBlock).isLambda()) break :blk fp;
+                    break :blk self.breakTarget(fp, running) orelse {
+                        try self.intoHandler(self.rt.raiseWith(self.rt.eLocalJumpError, "break from proc-closure"), cursor, entry_sp);
+                        continue :vm v.step(pc);
+                    };
+                } else blk: {
+                    // `return` from inside a block: walk out to the frame that created
+                    // it, the same chain `.ldrep` follows, and leave from there.
+                    var env = base;
+                    var out_levels = x.depth;
+                    while (out_levels > 0) : (out_levels -= 1) {
+                        const owner = env - frame_header_len;
+                        // A `define_method` body is compiled as a block but runs in a
+                        // method frame, so the lexical depth baked in here counts
+                        // frames this invocation never pushed. The return stops on
+                        // that frame — which is the method it returns from, the same
+                        // frame CRuby's `TAG_RETURN` throw lands on.
+                        const running = self.ec.stack[owner + frame_method];
+                        if (running.isLayout(.method)) break :blk owner;
+                        // A block run as a lambda keeps its own `return`, whatever the
+                        // compiler counted: CRuby's `VM_FRAME_FLAG_LAMBDA` stop.
+                        if (running.cast(RBlock).isLambda()) break :blk owner;
+                        const ep = method_mod.codeEp(running);
+                        // A block turned into a value has its env on the heap; the
+                        // frame still running it points there too.
+                        env = if (ep.isFixnum()) @intCast(ep.toInt()) else self.liveEnvBase(ep, fp) orelse {
+                            // The method that made it has already returned.
+                            try self.intoHandler(self.rt.raiseWith(self.rt.eLocalJumpError, "unexpected return"), cursor, entry_sp);
+                            continue :vm v.step(pc);
+                        };
+                    }
+                    break :blk env - frame_header_len;
+                };
+
+                if (self.crossesHandler(fp, pc, target, entry_sp)) {
+                    try self.intoHandler(self.throwLeave(target, result), cursor, entry_sp);
+                    continue :vm v.step(pc);
+                }
+                if (target == entry_sp) break :vm result;
+                self.leaveFrame(target, result, cursor);
                 continue :vm v.step(pc);
             },
             .ldrep => {
@@ -3042,7 +3126,7 @@ pub const VM = struct {
         } else fillAbsentParams(&self.ec.regs, ar, given);
         if (callee_kw.len > 0 and !kw_tail) try self.bindKeywords(&self.ec.regs, ar, given, &.{}, callee_kw);
 
-        return self.run(frame_at) catch |err| switch (err) {
+        return self.runToEntry(frame_at) catch |err| switch (err) {
             error.RubyException => error.RubyException,
             error.OutOfMemory => error.OutOfMemory,
             error.NotImplemented => error.NotImplemented,
@@ -3156,6 +3240,7 @@ pub const frame_header_len = 5;
 
 /// Where an unwind resumes. `sp` and `base` follow from `fp`, so they are not here.
 const Landing = struct { fp: usize, pc: usize };
+const Unwound = union(enum) { pad: Landing, leave: usize };
 
 /// A frame's slot count, read back from the `pushframe` its entry block opens
 /// with. That instruction is unconditionally `insns[0]` — `lir` asserts it — which
@@ -3338,8 +3423,9 @@ pub const FixnumAddImm = packed struct(u64) { op: Op, dst: u8, src: u8, imm: i16
 /// operands rather than a destination and a source, and a use site that reads
 /// `x.dst` off one of these has a bug the names should be able to catch.
 pub const RegMask = packed struct(u64) { op: Op, _pad: u40 = 0, mask: u16 };
-/// `depth` is how many lexical frames out to leave from; see `ir.Instruction.leave`.
-pub const Leave = packed struct(u64) { op: Op, src: u8, depth: u16 = 0, _pad: u32 = 0 };
+pub const Leave = packed struct(u64) { op: Op, src: u8, _pad: u48 = 0 };
+/// `ir.ThrowKind` flattened: `depth` is the `return`'s, unused for a `break`.
+pub const Throw = packed struct(u64) { op: Op, src: u8, depth: u16 = 0, is_break: bool = false, _pad: u31 = 0 };
 pub const Load = packed struct(u64) { op: Op, dst: u8, slot: u16, _pad: u32 = 0 };
 pub const Store = packed struct(u64) { op: Op, src: u8, slot: u16, _pad: u32 = 0 };
 pub const CrefLoad = packed struct(u64) { op: Op, dst: u8, _pad: u48 = 0 };
@@ -3464,6 +3550,7 @@ pub const Encoded = union(Op) {
     jump: Jump,
     brif: Brif,
     leave: Leave,
+    throw: Throw,
     ldrep: GetEp,
     ldrlocal: GetLocal,
     strlocal: SetLocal,
@@ -3553,6 +3640,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .jump => .{ .jump = @bitCast(word) },
         .brif => .{ .brif = @bitCast(word) },
         .leave => .{ .leave = @bitCast(word) },
+        .throw => .{ .throw = @bitCast(word) },
         .ldrep => .{ .ldrep = @bitCast(word) },
         .ldrlocal => .{ .ldrlocal = @bitCast(word) },
         .strlocal => .{ .strlocal = @bitCast(word) },
@@ -3966,7 +4054,11 @@ const Pools = struct {
                 .truthy = try p.target(x.truthy),
                 .falsy = try p.target(x.falsy),
             }),
-            .leave => |x| @bitCast(Leave{ .op = .leave, .src = try p.reg(x.src), .depth = x.depth }),
+            .leave => |x| @bitCast(Leave{ .op = .leave, .src = try p.reg(x.src) }),
+            .throw => |x| @bitCast(switch (x.kind) {
+                .@"return" => |depth| Throw{ .op = .throw, .src = try p.reg(x.src), .depth = depth },
+                .@"break" => Throw{ .op = .throw, .src = try p.reg(x.src), .is_break = true },
+            }),
             .ldrep => |x| @bitCast(GetEp{ .op = .ldrep, .dst = try p.reg(x.dst), .depth = x.depth }),
             .ldrlocal => |x| @bitCast(GetLocal{
                 .op = .ldrlocal,
@@ -4449,7 +4541,8 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
         .popframe => |x| .{ .popframe = .{ .slots = x.slots, .preserved = &.{} } },
         .jump => |x| .{ .jump = .{ .target = x.target } },
         .brif => |x| .{ .brif = .{ .cond = x.cond, .truthy = x.truthy, .falsy = x.falsy } },
-        .leave => |x| .{ .leave = .{ .src = x.src, .depth = x.depth } },
+        .leave => |x| .{ .leave = .{ .src = x.src } },
+        .throw => |x| .{ .throw = .{ .src = x.src, .kind = if (x.is_break) .@"break" else .{ .@"return" = x.depth } } },
         .ldrep => |x| .{ .ldrep = .{ .dst = x.dst, .depth = x.depth } },
         .ldrlocal => |x| .{ .ldrlocal = .{ .dst = x.dst, .ep = x.ep, .offset = x.offset } },
         .newhash => |x| .{ .newhash = .{ .dst = x.dst, .size = x.size } },
@@ -4737,8 +4830,12 @@ test "every opcode round-trips its own fields" {
         .{
             // A block's `return`: the depth has to survive encoding, or the value goes
             // to the block's caller instead of the method that owns it.
-            .insn = .{ .leave = .{ .src = 5, .depth = 2 } },
-            .want = .{ .leave = .{ .op = .leave, .src = 5, .depth = 2 } },
+            .insn = .{ .throw = .{ .src = 5, .kind = .{ .@"return" = 2 } } },
+            .want = .{ .throw = .{ .op = .throw, .src = 5, .depth = 2 } },
+        },
+        .{
+            .insn = .{ .throw = .{ .src = 5, .kind = .@"break" } },
+            .want = .{ .throw = .{ .op = .throw, .src = 5, .is_break = true } },
         },
         .{
             .insn = .{ .ldrexc = .{ .dst = 8 } },
@@ -4969,7 +5066,9 @@ test "every instruction survives a trip through the ISeq" {
         .{ .popframe = .{ .slots = 9, .preserved = &.{} } },
         .{ .jump = .{ .target = 3 } },
         .{ .brif = .{ .cond = 1, .truthy = 2, .falsy = 3 } },
-        .{ .leave = .{ .src = 1, .depth = 2 } },
+        .{ .leave = .{ .src = 1 } },
+        .{ .throw = .{ .src = 1, .kind = .{ .@"return" = 2 } } },
+        .{ .throw = .{ .src = 1, .kind = .@"break" } },
         .{ .ldrep = .{ .dst = 1, .depth = 2 } },
         .{ .ldrlocal = .{ .dst = 1, .ep = 2, .offset = 3 } },
         .{ .strlocal = .{ .ep = 1, .offset = 2, .src = 3 } },
@@ -7448,8 +7547,6 @@ test "a block `next` this compiler cannot place yet is refused" {
         "def one; yield 1; end; one { |x| next 1, 2 }",
         // Ruby's "Invalid next": no block and no loop to end.
         "next",
-        // A `break` here exits the method that yielded, which needs a non-local exit.
-        "def one; yield 1; end; one { |x| break 5 }",
     }) |src| {
         try testing.expectError(error.NotImplementedError, evalSource(mem, src));
     }
@@ -7523,10 +7620,9 @@ test "a return from a block unwinds every frame between it and its method" {
     ));
 }
 
-test "a return from a block may cross a rescue but not an ensure" {
+test "a return from a block passes a rescue and runs the ensure bodies it crosses" {
     const mem = testing.allocator;
 
-    // Crossing a `rescue` is safe: it has nothing to run on the way out.
     try testing.expectEqual(Value.fromInt(7), try evalSource(mem,
         \\ def g
         \\   begin
@@ -7538,21 +7634,63 @@ test "a return from a block may cross a rescue but not an ensure" {
         \\ g
     ));
 
-    // An `ensure` body has to run, and running it needs machinery we do not have, so
-    // this refuses rather than skipping it. The catch table's `kind` is what separates
-    // this case from the one above.
-    const vm = try Process.init(mem);
-    defer vm.deinit(mem);
-    _ = try vm.expectRaises(mem, vm.eNotImplementedError(),
+    // One `ensure` in the method that yielded, one in the method returned from.
+    try testing.expectEqual(Value.fromInt(327), try evalSource(mem,
+        \\ $n = 0
+        \\ def iter
+        \\   yield
+        \\ ensure
+        \\   $n = $n + 300
+        \\ end
         \\ def g
         \\   begin
-        \\     [1].each { |x| return 7 }
+        \\     iter { return 7 }
         \\   ensure
-        \\     0
+        \\     $n = $n + 20
         \\   end
         \\ end
-        \\ g
-    );
+        \\ g + $n
+    ));
+}
+
+test "break from a block leaves the method it was passed to" {
+    const mem = testing.allocator;
+
+    try testing.expectEqual(Value.fromInt(5), try evalSource(mem,
+        \\ def one; yield 1; 99; end
+        \\ one { |x| break x + 4 }
+    ));
+
+    // Through a `rescue Exception`, which must not take it, and the `ensure` around it.
+    try testing.expectEqual(Value.fromInt(35), try evalSource(mem,
+        \\ $n = 0
+        \\ def one
+        \\   begin
+        \\     yield
+        \\   rescue Exception
+        \\     $n = 1000
+        \\   ensure
+        \\     $n = $n + 30
+        \\   end
+        \\   99
+        \\ end
+        \\ one { break 5 } + $n
+    ));
+
+    // The call that took the block has returned.
+    try testing.expectEqual(Value.fromInt(42), try evalSource(mem,
+        \\ pr = proc { break 3 }
+        \\ begin
+        \\   pr.call
+        \\ rescue LocalJumpError
+        \\   42
+        \\ end
+    ));
+
+    // A lambda's `break` is its `return`.
+    try testing.expectEqual(Value.fromInt(8), try evalSource(mem,
+        \\ -> { break 7; 0 }.call + 1
+    ));
 }
 
 test "super forwards a literal block and an implicit one" {

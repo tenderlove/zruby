@@ -182,7 +182,7 @@ pub const BasicBlock = struct {
         return switch (terminator.data) {
             .cond => 2,
             .jump => 1,
-            .leave => 0,
+            .leave, .throw => 0,
             else => @panic("last instruction is not a terminator"),
         };
     }
@@ -192,7 +192,7 @@ pub const BasicBlock = struct {
         return switch (terminator.data) {
             .cond => |c| .{ c.truthy, c.falsy },
             .jump => |j| .{ j.target, null },
-            .leave => .{ null, null },
+            .leave, .throw => .{ null, null },
             else => @panic("last instruction is not a terminator"),
         };
     }

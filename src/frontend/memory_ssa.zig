@@ -403,6 +403,7 @@ fn storeTarget(insn: *Insn) ?StoreTarget {
         .cond,
         .jump,
         .leave,
+        .throw,
         .get_cbase,
         .loadi,
         .loadfloat,

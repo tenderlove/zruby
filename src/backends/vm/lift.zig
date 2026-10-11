@@ -672,8 +672,12 @@ const Lifter = struct {
                 );
                 break :blk null;
             },
-            .leave => |x| blk: {
-                _ = try scope.pushLeaveFrom(args[0], x.depth);
+            .leave => blk: {
+                _ = try scope.pushLeave(args[0]);
+                break :blk null;
+            },
+            .throw => |x| blk: {
+                _ = try scope.pushThrow(args[0], x.kind);
                 break :blk null;
             },
 

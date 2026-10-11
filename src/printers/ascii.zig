@@ -265,6 +265,13 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             try w.print("return ", .{});
             try printOpnd(i.in, w);
         },
+        .throw => |i| {
+            switch (i.kind) {
+                .@"return" => |depth| try w.print("throw return depth={d}, ", .{depth}),
+                .@"break" => try w.print("throw break, ", .{}),
+            }
+            try printOpnd(i.in, w);
+        },
 
         // Value-producing ops — `vN = ...`
         .loadi => |i| {

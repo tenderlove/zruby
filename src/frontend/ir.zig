@@ -96,6 +96,7 @@ pub const InstructionName = enum {
     cond,
     jump,
     leave,
+    throw,
     get_constant,
     set_constant,
     get_cbase,
@@ -183,6 +184,13 @@ pub const InputIter = struct {
         }
         return null;
     }
+};
+
+pub const ThrowKind = union(enum) {
+    /// From the frame this many lexical scopes out.
+    @"return": u16,
+    /// From the frame the block was passed to.
+    @"break",
 };
 
 pub const Instruction = union(InstructionName) {
@@ -410,7 +418,12 @@ pub const Instruction = union(InstructionName) {
 
     leave: struct {
         in: *Insn,
-        depth: u16 = 0, // How many lexical frames out to leave from
+    },
+
+    /// A `leave` from some frame other than this one.
+    throw: struct {
+        in: *Insn,
+        kind: ThrowKind,
     },
 
     get_constant: struct {
@@ -778,6 +791,7 @@ pub const Instruction = union(InstructionName) {
 
             // Terminators transfer control but never unwind.
             .jump, .cond, .leave => Effect.writeOnly(.Branch),
+            .throw => Effect.writeOnly(effect.AbstractHeap.Branch.unionWith(.Raise)),
 
             // Raises `LocalJumpError`, which is what keeps it critical.
             .checkblock => Effect.writeOnly(.Raise),
@@ -821,7 +835,7 @@ pub const Instruction = union(InstructionName) {
 
     pub fn isReturn(self: Instruction) bool {
         return switch (self) {
-            .leave => true,
+            .leave, .throw => true,
             else => false,
         };
     }

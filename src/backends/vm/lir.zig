@@ -169,7 +169,8 @@ pub const LirInsn = union(enum) {
     /// Emit `popframe` immediately before each of these rather than
     /// folding it in: one function can return from several places, and an
     /// explicit teardown per return is what makes a missing one visible.
-    leave: struct { src: Reg, depth: u16 = 0 },
+    leave: struct { src: Reg },
+    throw: struct { src: Reg, kind: ir.ThrowKind },
 
     /// Get the ep at `depth` and write it to `dst`.
     /// `depth == 0` is this frame's own env
@@ -285,6 +286,7 @@ pub const LirInsn = union(enum) {
             },
             .brif => |x| op.read(x.cond),
             .leave => |x| op.read(x.src),
+            .throw => |x| op.read(x.src),
             .strexc => |x| op.read(x.src),
             .pusharg => |x| op.read(x.src),
             .ldrconst => |x| {
@@ -1235,7 +1237,12 @@ const LirAssembler = struct {
                 // so reads the slot while the frame still owns it.
                 const src = try site.read(x.in);
                 try self.append(mem, insn, .{ .popframe = self.frame });
-                try self.append(mem, insn, .{ .leave = .{ .src = src, .depth = x.depth } });
+                try self.append(mem, insn, .{ .leave = .{ .src = src } });
+            },
+            .throw => |x| {
+                const src = try site.read(x.in);
+                try self.append(mem, insn, .{ .popframe = self.frame });
+                try self.append(mem, insn, .{ .throw = .{ .src = src, .kind = x.kind } });
             },
 
             // Terminators: copies for a single-successor edge go here,
@@ -2082,7 +2089,7 @@ pub const BlockMap = struct {
                     leader[x.falsy] = true;
                     if (next < insns.len) leader[next] = true;
                 },
-                .leave => if (next < insns.len) {
+                .leave, .throw => if (next < insns.len) {
                     leader[next] = true;
                 },
                 else => {},
@@ -2139,7 +2146,7 @@ pub const BlockMap = struct {
                 try out.add(self, x.truthy);
                 try out.add(self, x.falsy);
             },
-            .leave => {},
+            .leave, .throw => {},
             else => if (end < insns.len) try out.add(self, end),
         }
         return out;
@@ -2990,9 +2997,13 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try writeReg(x.cond, w);
             try w.print(", @{d}, @{d}", .{ x.truthy, x.falsy });
         },
-        .leave => |x| {
+        .leave => |x| try writeReg(x.src, w),
+        .throw => |x| {
             try writeReg(x.src, w);
-            if (x.depth > 0) try w.print(", depth={d}", .{x.depth});
+            switch (x.kind) {
+                .@"return" => |depth| try w.print(", return depth={d}", .{depth}),
+                .@"break" => try w.print(", break", .{}),
+            }
         },
         .ldrep => |x| {
             try writeReg(x.dst, w);
@@ -3275,7 +3286,7 @@ test "compile lowers to a flat LIR with resolved targets" {
     for (insns) |insn| {
         switch (insn) {
             .popframe => teardowns += 1,
-            .leave => leaves += 1,
+            .leave, .throw => leaves += 1,
             else => {},
         }
     }

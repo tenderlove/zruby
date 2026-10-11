@@ -252,6 +252,7 @@ fn transfer(insn: *Insn, types: []const TypeSet, trusted: bool, returns: ReturnT
         .cond,
         .jump,
         .leave,
+        .throw,
         .get_constant,
         .set_constant,
         .get_cbase,

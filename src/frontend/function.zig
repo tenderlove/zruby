@@ -872,10 +872,17 @@ pub const Function = struct {
                         .{ .jump = .{ .target = copies[(if (t) x.truthy else x.falsy).name].? } }
                     else
                         .{ .cond = .{ .condition = x.condition, .truthy = copies[x.truthy.name].?, .falsy = copies[x.falsy.name].? } },
-                    // A non-local `return` from a block leaves one frame fewer from ours.
-                    .leave => |l| if (l.depth != 0) .{ .leave = .{ .in = l.in, .depth = l.depth - 1 } } else blk: {
+                    .leave => |l| blk: {
                         try returns.append(mem, .{ .from = nb, .value = l.in });
                         break :blk .{ .jump = .{ .target = cont } };
+                    },
+                    // A non-local `return` from a block leaves one frame fewer from ours.
+                    .throw => |t| switch (t.kind) {
+                        .@"return" => |depth| if (depth == 1)
+                            .{ .leave = .{ .in = t.in } }
+                        else
+                            .{ .throw = .{ .in = t.in, .kind = .{ .@"return" = depth - 1 } } },
+                        .@"break" => unreachable, // `canInline` refused it
                     },
                     else => try copyOperandLists(mem, arena, insn.data),
                 };
@@ -1110,8 +1117,12 @@ pub const Function = struct {
         const call = insn.data.call;
         const f = call.flags;
         if (f.super or f.has_splat or f.has_forward or f.has_kwsplat or f.kw_names.len != 0) return null;
-        // No block or a literal one; `&blk` may need converting first.
-        if (call.block) |blk| if (blk.resolve().data != .makeblock) return null;
+        // No block or a literal one; `&blk` may need converting first. A `break` in it
+        // leaves the callee's frame, so the callee has to keep one.
+        if (call.block) |blk| {
+            const made = blk.resolve();
+            if (made.data != .makeblock or breaks(made.data.makeblock.func)) return null;
+        }
 
         const atom = types[call.recv.resolve().id].singleAtom() orelse return null;
         const class_name = type_lattice.classNameForAtom(atom) orelse return null;
@@ -1142,6 +1153,19 @@ pub const Function = struct {
         if (ib.pair and a.required < 2) return null;
         if (!canInline(block, null, true, true, max_inline_blocks * 4)) return null;
         return made;
+    }
+
+    /// TODO: once both halves are spliced, a `break` is just `jump cont` plus a phi input
+    /// at the call's continuation. That needs every `invokeblock` of the block spliced
+    /// too (an unspliced one would break out of a frame that no longer exists), so the
+    /// block would have to go in with the method rather than in a later round. Worth it
+    /// when user code gets inlined.
+    fn breaks(f: *const Function) bool {
+        for (f.blocks) |bb| {
+            const last = bb.finishInsn() orelse continue;
+            if (last.data == .throw and last.data.throw.kind == .@"break") return true;
+        }
+        return false;
     }
 
     /// Whether `argc` positional arguments bind straight to `a`'s parameters, one each.
@@ -1184,9 +1208,12 @@ pub const Function = struct {
                     // Define things, or need a child function.
                     .define_method, .definesmethod, .define_module, .define_class, .define_sclass, .makeblock,
                     => return false,
-                    .leave => |l| if (l.depth == 0) {
-                        returns += 1;
-                    } else if (!is_block) return false,
+                    .leave => returns += 1,
+                    .throw => |t| switch (t.kind) {
+                        .@"return" => if (!is_block) return false,
+                        // Leaves a frame the splice is about to take away.
+                        .@"break" => return false,
+                    },
                     .call => |c| if (c.flags.super or c.flags.has_forward) return false,
                     // Frame reads the splice replaces, and ordinary instructions.
                     .alen, .aset, .aget, .hset, .hget, .cset, .cget, .eql, .checkblock, .blockself, .invokeblock, .invokebuiltin,
@@ -2586,13 +2613,9 @@ test "a spliced block's writes to its creator's locals become SSA values, and it
     }
     // `sum` threads through the loop as a phi.
     try std.testing.expect(countInsnsOf(array.get("total").?, .phi) > 0);
-    // Both the block's `return` and the method's own end leave from depth 0.
+    // The block's `return` became a plain one, beside the method's own end.
     const first = array.get("first_truthy").?;
-    for (first.blockList()) |bb| {
-        var it = bb.instructionIter(.{});
-        while (it.next()) |insn| if (insn.alias == null and insn.data == .leave)
-            try std.testing.expectEqual(0, insn.data.leave.depth);
-    }
+    try std.testing.expectEqual(0, countInsnsOf(first, .throw));
     try std.testing.expectEqual(2, countInsnsOf(first, .leave));
 }
 

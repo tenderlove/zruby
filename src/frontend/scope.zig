@@ -686,12 +686,13 @@ pub const Scope = struct {
     }
 
     pub fn pushLeave(self: *Scope, in: *Insn) !*Insn {
-        return self.pushLeaveFrom(in, 0);
+        const insn = try self.pushInsn(.{ .leave = .{ .in = in } });
+        self.current_block.filled = true;
+        return insn;
     }
 
-    /// `pushLeave`, but leaving a frame `depth` levels out. See `Instruction.leave`.
-    pub fn pushLeaveFrom(self: *Scope, in: *Insn, depth: u16) !*Insn {
-        const insn = try self.pushInsn(.{ .leave = .{ .in = in, .depth = depth } });
+    pub fn pushThrow(self: *Scope, in: *Insn, kind: ir.ThrowKind) !*Insn {
+        const insn = try self.pushInsn(.{ .throw = .{ .in = in, .kind = kind } });
         self.current_block.filled = true;
         return insn;
     }

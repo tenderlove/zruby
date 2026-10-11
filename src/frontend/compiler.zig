@@ -3239,7 +3239,7 @@ pub const Compiler = struct {
     fn compileReturnNode(cc: *Compiler, scope: *Scope, node: *const c.pm_return_node_t) !*Insn {
         // Inside a block, `return` belongs to the method (or lambda) that created it,
         // however many blocks out that is — a lambda returns from itself, so the walk
-        // stops there. `leave` carries the count and walks there at run time.
+        // stops there. `throw` carries the count and walks there at run time.
         const depth = blk: {
             var levels: u16 = 0;
             var s: *Scope = scope;
@@ -3267,25 +3267,29 @@ pub const Compiler = struct {
         // here and the top of this scope has to be emitted before it.
         if (try cc.runPendingEnsures(scope, 0)) return val;
 
-        return try scope.pushLeaveFrom(val, depth);
+        return if (depth == 0) try scope.pushLeave(val) else try scope.pushThrow(val, .{ .@"return" = depth });
     }
 
     fn compileBreakNode(cc: *Compiler, scope: *Scope, node: *const c.pm_break_node_t) !*Insn {
-        // A `break` in a block exits the method that yielded, which needs a non-local
-        // exit; refused rather than crashed until there is one.
-        const frame = scope.currentLoopFrame() orelse return cc.notImplemented(@ptrCast(node), "`break` from a block");
-
-        // Value: `break` == nil, `break EXPR` == EXPR. Multi-arg `break a, b`
-        // would be array-wrapped; not yet handled. A value-carrying break is
-        // what forces the loop to actually thread break_var through a phi; a
-        // bare break just yields nil like the natural exit.
-        const val = if (node.*.arguments) |args_ptr| val_blk: {
-            const arg_size = args_ptr.*.arguments.size;
-            if (arg_size > 1) return cc.notImplemented(@ptrCast(node), "`break` with several values");
-            const arg = args_ptr.*.arguments.nodes[0..arg_size][0];
-            frame.value_break = true;
-            break :val_blk try cc.compileNode(scope, arg);
+        // Value: `break` == nil, `break EXPR` == EXPR, `break a, b` == [a, b].
+        const val = if (node.*.arguments) |arg| val_blk: {
+            const args = arg.*.arguments.nodes[0..arg.*.arguments.size];
+            if (args.len > 1 or c.PM_NODE_TYPE(args[0]) == c.PM_SPLAT_NODE)
+                break :val_blk try cc.compileArrayElements(scope, args);
+            break :val_blk try cc.compileNode(scope, args[0]);
         } else try scope.pushLoadNil();
+
+        const frame = scope.currentLoopFrame() orelse {
+            if (!scope.is_block) return cc.notImplemented(@ptrCast(node), "`break` outside a loop or block");
+            try cc.restoreErrinfo(scope, 0);
+            if (try cc.runPendingEnsures(scope, 0)) return val;
+            // A lambda's `break` is its `return`.
+            return if (scope.is_lambda) try scope.pushLeave(val) else try scope.pushThrow(val, .@"break");
+        };
+
+        // A value-carrying break is what forces the loop to actually thread
+        // break_var through a phi; a bare break just yields nil like the natural exit.
+        if (node.*.arguments != null) frame.value_break = true;
 
         try cc.restoreErrinfo(scope, frame.rescue_floor);
 
