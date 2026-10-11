@@ -34,6 +34,25 @@ class Hash
     self
   end
 
+  #: () ?{ (untyped, untyped) -> untyped } -> Hash
+  def select
+    raise NotImplementedError, "Hash#select without a block needs Enumerator" unless block_given?
+    out = {}
+    out.compare_by_identity if compare_by_identity?
+    each { |k, v| out[k] = v if yield(k, v) }
+    out
+  end
+  alias filter select
+
+  #: () ?{ (untyped, untyped) -> untyped } -> Hash
+  def reject
+    raise NotImplementedError, "Hash#reject without a block needs Enumerator" unless block_given?
+    out = {}
+    out.compare_by_identity if compare_by_identity?
+    each { |k, v| out[k] = v unless yield(k, v) }
+    out
+  end
+
   #: (*untyped) ?{ (untyped, untyped, untyped) -> untyped } -> Hash
   def merge! *others
     # CRuby checks the receiver before it looks at the arguments, so a frozen

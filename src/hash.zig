@@ -2579,6 +2579,32 @@ test "hash shift: finds the bin of an entry that is not in its home bin" {
 // exposes just enough of the table (`bin_counts`, `home_bin`, `colliding_keys`) to
 // check it from Ruby.
 
+test "Hash: Enumerable runs over the pairs, and select and reject stay Hashes" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\h = {a: 1, b: 2}
+        \\h.is_a?(Enumerable) &&
+        \\  h.to_a == [[:a, 1], [:b, 2]] &&
+        \\  h.map { |k, v| v * 2 } == [2, 4] &&
+        \\  h.find { |k, v| v == 2 } == [:b, 2] &&
+        \\  h.include?(:a) && !h.include?([:a, 1])
+    ));
+
+    // CRuby hands these blocks the pair as two values, so one parameter is the key.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\h = Hash.new(5).compare_by_identity
+        \\h["x"] = 1
+        \\h["y"] = 2
+        \\s = h.select { |k| k == "x" }
+        \\r = h.reject { |k, v| v == 1 }
+        \\s.is_a?(Hash) && s.keys == ["x"] && s.compare_by_identity? && s.default.nil? &&
+        \\  r.keys == ["y"] && h.filter { |k, v| v > 1 }.keys == ["y"]
+    ));
+}
+
 test "Hash is bound as a top-level constant naming the class RHash allocates" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);

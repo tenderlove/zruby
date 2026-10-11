@@ -368,8 +368,7 @@ module Enumerable
 end
 
 # `each` plus this module is the whole contract, and all of these have `each`.
-# Hash could join them now that `Hash#each` packs the pair for a one-parameter
-# block; it is left out only because that widens Hash's method surface.
+# Hash's pairs ride on `Hash#each` packing them for a one-parameter block.
 class Array
   include Enumerable
 end
@@ -379,5 +378,9 @@ class Set
 end
 
 class Range
+  include Enumerable
+end
+
+class Hash
   include Enumerable
 end

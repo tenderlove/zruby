@@ -8432,16 +8432,14 @@ test "optional keywords the calling convention cannot place yet are rejected" {
 test "a `**` parameter sweeps up the keywords the method does not declare" {
     const mem = testing.allocator;
 
-    // `Hash#to_a` in Ruby, so the sweep's order shows.
-    const pairs = "class Hash; def to_a; r = []; each { |k, v| r << [k, v] }; r; end; end\n";
-    try expectStringEval(mem, pairs ++
+    try expectStringEval(mem,
         \\def m(a, b = 2, *r, z, k: 1, **kw) = [a, b, r, z, k, kw.to_a]
         \\[m(1, 9), m(1, 2, 3, 4, 5, k: 6, j: 7), m(1, 2, **{"s" => 3, k: 4})].inspect
     , "[[1, 2, [], 9, 1, []], [1, 2, [3, 4], 5, 6, [[:j, 7]]], [1, 2, [], 2, 4, [[\"s\", 3]]]]");
 
     // Through a splat, a forward, a wide call, and a bare `super`, which hands the
     // swept keywords on ahead of the declared ones.
-    try expectStringEval(mem, pairs ++
+    try expectStringEval(mem,
         \\def m(*a, **kw) = [a.size, kw.to_a]
         \\def f(...) = m(...)
         \\class P; def s(*a, **kw) = [a, kw.to_a]; end
