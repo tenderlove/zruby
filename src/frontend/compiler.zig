@@ -3796,6 +3796,10 @@ pub const Compiler = struct {
 
     fn compileStatementsNode(cc: *Compiler, scope: *Scope, node: *const c.pm_statements_node_t) !*Insn {
         const body = &node.*.body;
+        if (body.*.size <= 0) {
+            return try scope.pushLoadNil();
+        }
+
         const list = body.*.nodes[0..body.*.size];
 
         if (list.len > 0) {
