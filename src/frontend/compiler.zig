@@ -36,6 +36,8 @@ pub const Compiler = struct {
     origins: *source.OriginTable,
 
     origins_owned: bool = true,
+    /// Set with `error.SyntaxError`, in `allocator`.
+    syntax_error: ?[]const u8 = null,
 
     /// The file being compiled
     file: source.FileId,
@@ -72,13 +74,23 @@ pub const Compiler = struct {
         defer arena.deinit();
         const alloc = arena.allocator();
 
-        const cfg = try compileCFG(alloc, code, path);
+        var message: ?[]const u8 = null;
+        const cfg = compileCFGReporting(alloc, code, path, &message) catch |err| switch (err) {
+            error.SyntaxError => return rt.raiseWith(rt.eSyntaxError, message.?),
+            else => |e| return e,
+        };
         defer cfg.deinit();
 
         return try vm_interp.encode(allocator, rt, cfg);
     }
 
     pub fn compileCFG(alloc: std.mem.Allocator, code: []const u8, path: []const u8) !*Function {
+        var message: ?[]const u8 = null;
+        return compileCFGReporting(alloc, code, path, &message);
+    }
+
+    /// `compileCFG`, leaving the text of an `error.SyntaxError` in `message`, in `alloc`.
+    pub fn compileCFGReporting(alloc: std.mem.Allocator, code: []const u8, path: []const u8, message: *?[]const u8) !*Function {
         const parser = try prism.Prism.newParserCtx(alloc);
         parser.init(code, code.len, null);
         defer parser.deinit();
@@ -86,11 +98,48 @@ pub const Compiler = struct {
         const root_node = parser.parse();
         defer parser.nodeDestroy(root_node);
 
+        if (parser.parser.error_list.size > 0) {
+            message.* = try syntaxErrorText(alloc, path, parser.parser);
+            return error.SyntaxError;
+        }
+
         var scope_node = try prism.pmNewScopeNode(root_node);
         const cc = try Compiler.init(alloc, parser, path);
         defer cc.deinit(alloc);
 
-        return try cc.compile(&scope_node);
+        return cc.compile(&scope_node) catch |err| {
+            if (err == error.SyntaxError) message.* = cc.syntax_error;
+            return err;
+        };
+    }
+
+    /// `label:line: message` for each error Prism found, one per line, in source order.
+    fn syntaxErrorText(alloc: std.mem.Allocator, label: []const u8, parser: *c.pm_parser_t) ![]const u8 {
+        const Diag = *const c.pm_diagnostic_t;
+        var diags: std.ArrayList(Diag) = .empty;
+        defer diags.deinit(alloc);
+        var at = parser.error_list.head;
+        while (at != null) : (at = at.*.next) try diags.append(alloc, @ptrCast(@alignCast(at)));
+        std.mem.sort(Diag, diags.items, {}, struct {
+            fn lessThan(_: void, a: Diag, b: Diag) bool {
+                return @intFromPtr(a.*.location.start) < @intFromPtr(b.*.location.start);
+            }
+        }.lessThan);
+
+        var out: std.ArrayList(u8) = .empty;
+        for (diags.items) |diag| {
+            if (out.items.len != 0) try out.append(alloc, '\n');
+            try out.print(alloc, "{s}:{d}: {s}", .{ label, lineOf(parser.start, diag.*.location.start), std.mem.span(diag.*.message) });
+        }
+        return try out.toOwnedSlice(alloc);
+    }
+
+    /// A compile-time `SyntaxError`, like CRuby's `COMPILE_ERROR`.
+    fn syntaxError(cc: *Compiler, node: *const c.pm_node_t, message: []const u8) error{ OutOfMemory, SyntaxError } {
+        cc.syntax_error = try std.fmt.allocPrint(cc.allocator, "{s}:{d}: {s}", .{
+            cc.origins.sources.file(cc.file).path, lineOf(cc.parser.start, node.*.location.start), message,
+        });
+        return error.SyntaxError;
     }
 
     pub fn init(allocator: std.mem.Allocator, parser: *prism.Prism, path: []const u8) !*Compiler {
@@ -155,7 +204,7 @@ pub const Compiler = struct {
         });
     }
 
-    pub fn compile(cc: *Compiler, node: *prism.pm_scope_node_t) error{ EmptyInstructionSequence, NotImplementedError, OutOfMemory, UninitializedEnvSlot }!*function.Function {
+    pub fn compile(cc: *Compiler, node: *prism.pm_scope_node_t) error{ EmptyInstructionSequence, NotImplementedError, OutOfMemory, SyntaxError, UninitializedEnvSlot }!*function.Function {
         const scope = try compileScopeNode(cc, null, node);
         const root = try scope.cfg(cc.allocator);
 
@@ -179,7 +228,7 @@ pub const Compiler = struct {
         return root;
     }
 
-    fn compileNode(cc: *Compiler, scope: *Scope, node: *const c.pm_node_t) error{ NotImplementedError, OutOfMemory, UninitializedEnvSlot }!*Insn {
+    fn compileNode(cc: *Compiler, scope: *Scope, node: *const c.pm_node_t) error{ NotImplementedError, OutOfMemory, SyntaxError, UninitializedEnvSlot }!*Insn {
         // std.debug.print("--> compiling type {s} {} op: {any}\n", .{c.pm_node_type_to_str(node.*.type), op});
         const saved_origin = scope.current_origin;
         defer scope.current_origin = saved_origin;
@@ -886,14 +935,9 @@ pub const Compiler = struct {
         defer cc.allocator.free(label);
 
         if (parser.parser.error_list.size > 0) {
-            const diag: *const c.pm_diagnostic_t = @ptrCast(@alignCast(parser.parser.error_list.head));
-            const msg = try std.fmt.allocPrint(cc.allocator, "{s}:{d}: {s}", .{
-                label, lineOf(parser.parser.start, diag.*.location.start), std.mem.span(diag.*.message),
-            });
+            const msg = try syntaxErrorText(cc.allocator, label, parser.parser);
             defer cc.allocator.free(msg);
-            const fcore = try scope.pushLoadFrozenCore();
-            const text = try scope.pushLoadString(msg, .utf_8);
-            return try scope.pushCall(fcore, "raise_syntax_error", &.{text});
+            return try raiseSyntaxError(scope, msg);
         }
 
         // The string's nodes name things through its own parser and sit in its own
@@ -914,8 +958,17 @@ pub const Compiler = struct {
                 cc.names = saved_names;
             }
             var scope_node = try prism.pmNewScopeNode(root);
-            const eval_scope = try cc.compileScopeNode(scope, &scope_node);
+            const eval_scope = cc.compileScopeNode(scope, &scope_node) catch |err| switch (err) {
+                error.SyntaxError => break :blk null,
+                else => |e| return e,
+            };
             break :blk try eval_scope.cfg(cc.allocator);
+        } orelse {
+            // Raised when the `eval` runs, as a parse error is.
+            const msg = cc.syntax_error.?;
+            defer cc.allocator.free(msg);
+            cc.syntax_error = null;
+            return try raiseSyntaxError(scope, msg);
         };
 
         const self_op = try scope.readVariable("self", scope.currentBlock());
@@ -927,6 +980,12 @@ pub const Compiler = struct {
         const call = try scope.pushCallWithBlock(fcore, "eval_inline", &.{}, blk, .{});
         try cc.reloadLocals(scope);
         return call;
+    }
+
+    fn raiseSyntaxError(scope: *Scope, message: []const u8) !*Insn {
+        const fcore = try scope.pushLoadFrozenCore();
+        const text = try scope.pushLoadString(message, .utf_8);
+        return try scope.pushCall(fcore, "raise_syntax_error", &.{text});
     }
 
     /// A string literal's text, if it has no interpolation: a plain string, or the
@@ -1360,6 +1419,11 @@ pub const Compiler = struct {
     }
 
     fn compileYieldNode(cc: *Compiler, scope: *Scope, node: *const c.pm_yield_node_t) !*Insn {
+        // Prism leaves this to the compiler when parsing an `eval`.
+        var owner = scope;
+        while (owner.is_block) owner = owner.parent orelse break;
+        if (!owner.is_method) return cc.syntaxError(@ptrCast(node), "Invalid yield");
+
         var params: std.ArrayList(*Insn) = .empty;
         defer params.deinit(cc.allocator);
 
@@ -1487,7 +1551,7 @@ pub const Compiler = struct {
     }
 
     /// Leave for `exits` unless `node` is defined.
-    fn definedPrecheck(cc: *Compiler, scope: *Scope, node: *const c.pm_node_t, exits: *DefinedExits) error{ NotImplementedError, OutOfMemory, UninitializedEnvSlot }!void {
+    fn definedPrecheck(cc: *Compiler, scope: *Scope, node: *const c.pm_node_t, exits: *DefinedExits) error{ NotImplementedError, OutOfMemory, SyntaxError, UninitializedEnvSlot }!void {
         if (staticDefined(node) != null) return;
         const answer = try cc.compileDefinedExpr(scope, node, exits);
 
@@ -1658,6 +1722,7 @@ pub const Compiler = struct {
         errdefer scope.deinit();
         scope.is_lambda = c.PM_NODE_TYPE(ast_node) == c.PM_LAMBDA_NODE;
         scope.is_block = c.PM_NODE_TYPE(ast_node) == c.PM_BLOCK_NODE or scope.is_lambda or eval_body;
+        scope.is_method = c.PM_NODE_TYPE(ast_node) == c.PM_DEF_NODE;
         scope.arity.lambda = scope.is_lambda;
         scope.trusted = cc.builtin_table != null;
         try scope.sealBlock(scope.currentBlock());
@@ -3439,7 +3504,7 @@ pub const Compiler = struct {
         rest: ?*c.pm_node_t,
         rights: []const [*c]c.pm_node_t,
         preps: *TargetPreps,
-    ) error{ NotImplementedError, OutOfMemory, UninitializedEnvSlot }!void {
+    ) error{ NotImplementedError, OutOfMemory, SyntaxError, UninitializedEnvSlot }!void {
         for (lefts) |target| try cc.prepareTarget(scope, target, preps);
         if (rest) |rest_node| {
             if (try restTarget(rest_node)) |target| try cc.prepareTarget(scope, target, preps);
@@ -3452,7 +3517,7 @@ pub const Compiler = struct {
         scope: *Scope,
         target: *const c.pm_node_t,
         preps: *TargetPreps,
-    ) error{ NotImplementedError, OutOfMemory, UninitializedEnvSlot }!void {
+    ) error{ NotImplementedError, OutOfMemory, SyntaxError, UninitializedEnvSlot }!void {
         switch (c.PM_NODE_TYPE(target)) {
             c.PM_INDEX_TARGET_NODE => {
                 const t: *const c.pm_index_target_node_t = @ptrCast(target);
@@ -3496,7 +3561,7 @@ pub const Compiler = struct {
         target: *const c.pm_node_t,
         value: *Insn,
         preps: *TargetPreps,
-    ) error{ NotImplementedError, OutOfMemory, UninitializedEnvSlot }!void {
+    ) error{ NotImplementedError, OutOfMemory, SyntaxError, UninitializedEnvSlot }!void {
         switch (c.PM_NODE_TYPE(target)) {
             c.PM_LOCAL_VARIABLE_TARGET_NODE => {
                 const t: *const c.pm_local_variable_target_node_t = @ptrCast(target);
@@ -3616,7 +3681,7 @@ pub const Compiler = struct {
         rights: []const [*c]c.pm_node_t,
         value: *Insn,
         preps: *TargetPreps,
-    ) error{ NotImplementedError, OutOfMemory, UninitializedEnvSlot }!void {
+    ) error{ NotImplementedError, OutOfMemory, SyntaxError, UninitializedEnvSlot }!void {
         const already = try scope.newBlock();
         const coerce = try scope.newBlock();
         const merge = try scope.newBlock();
@@ -3701,7 +3766,7 @@ pub const Compiler = struct {
         node: *const c.pm_multi_target_node_t,
         value: *Insn,
         preps: *TargetPreps,
-    ) error{ NotImplementedError, OutOfMemory, UninitializedEnvSlot }!void {
+    ) error{ NotImplementedError, OutOfMemory, SyntaxError, UninitializedEnvSlot }!void {
         const lefts = if (node.*.lefts.size > 0) node.*.lefts.nodes[0..node.*.lefts.size] else &.{};
         const rights = if (node.*.rights.size > 0) node.*.rights.nodes[0..node.*.rights.size] else &.{};
         try cc.distribute(scope, lefts, node.*.rest, rights, value, preps);

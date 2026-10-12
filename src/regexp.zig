@@ -1112,7 +1112,9 @@ test "a bad pattern raises RegexpError rather than building a half-object" {
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
-    _ = try vm.expectRaises(mem, vm.eRegexpError(), "/(unclosed/");
+    // Interpolated, so the pattern is only built at run time: a bad literal is a
+    // `SyntaxError` from the parser.
+    _ = try vm.expectRaises(mem, vm.eRegexpError(), "x = 'unclosed'; /(#{x}/");
 }
 
 test "matching a subject in an incompatible encoding raises" {

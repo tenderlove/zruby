@@ -82,6 +82,7 @@ pub const Scope = struct {
     post_names: []const []const u8 = &.{},
     kw_names: []const []const u8 = &.{},
     is_block: bool = false,
+    is_method: bool = false,
     trusted: bool = false,
     is_lambda: bool = false,
     /// This scope is `def foo(...)`: its `...` args stay unreified (bound to the

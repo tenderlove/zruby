@@ -146,6 +146,10 @@ pub const Process = struct {
         return self.vm.rt.eRegexpError;
     }
 
+    pub fn eSyntaxError(self: *Process) Value {
+        return self.vm.rt.eSyntaxError;
+    }
+
     pub fn eTypeError(self: *Process) Value {
         return self.vm.rt.eTypeError;
     }

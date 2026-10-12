@@ -35,6 +35,7 @@ pub fn builtinLoadFile(rt: *Runtime, path_arg: Value) Error!Value {
     // Held across `newFrameEntry`, which allocates.
     const iseq = scope.holdRef(Compiler.compileStringNamed(rt.mem, rt, src, path) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.RubyException => return error.RubyException,
         else => return rt.raisef(rt.eScriptError, "cannot compile {s} ({t})", .{ path, err }),
     });
     const method = scope.holdRef(try rt.newFrameEntry(iseq.get(), rt.top_cref));

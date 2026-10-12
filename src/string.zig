@@ -924,9 +924,8 @@ test "== and hash agree about which encodings make two strings different" {
     //   * Identical high bytes in different non-ASCII encodings are two different
     //     strings, and the hash has to separate them or the `Hash` collapses two
     //     live keys into one.
-    // The `\xff` byte rides in verbatim through the single quotes.
     const agree = try vm.evalString(mem, "a = 'a'; a_bin = 'a'.dup.force_encoding('BINARY');" ++
-        " hi = '\xff'.dup.force_encoding('BINARY'); hi_latin = '\xff'.dup.force_encoding('ISO-8859-1');" ++
+        " hi = \"\\xff\".dup.force_encoding('BINARY'); hi_latin = \"\\xff\".dup.force_encoding('ISO-8859-1');" ++
         " [a == a_bin, a.hash == a_bin.hash, !(hi == hi_latin), !(hi.hash == hi_latin.hash)]");
     for (agree.cast(RArray).slice()) |v| try testing.expectEqual(Value.qtrue, v);
 }
@@ -960,9 +959,8 @@ test "String#+ derives the result encoding and range from its operands" {
 
     // 7-bit ASCII added to a binary string yields binary, not the UTF-8 the old
     // `initSizedBuffer` used to stamp on everything — and the high byte leaves it
-    // valid-but-not-7-bit. (The `\xff` byte rides in verbatim through the single
-    // quotes, then `force_encoding` retags the dup as binary.)
-    const mixed = try vm.evalString(mem, "s = 'abc' + '\xff'.dup.force_encoding('BINARY'); [s.encoding.name, s.valid_encoding?, s.ascii_only?]");
+    // valid-but-not-7-bit.
+    const mixed = try vm.evalString(mem, "s = 'abc' + \"\\xff\".dup.force_encoding('BINARY'); [s.encoding.name, s.valid_encoding?, s.ascii_only?]");
     const parts = mixed.cast(RArray).slice();
     try testing.expectEqualStrings("ASCII-8BIT", parts[0].cast(RString).slice());
     try testing.expectEqual(Value.qtrue, parts[1]); // valid_encoding?
@@ -972,7 +970,7 @@ test "String#+ derives the result encoding and range from its operands" {
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "('abc' + 'abc').ascii_only?"));
 
     // Two non-ASCII strings in different encodings have no result to give.
-    const ex = try vm.expectRaises(mem, vm.eCompatibilityError(), "'caf\xc3\xa9' + '\xff'.dup.force_encoding('BINARY')");
+    const ex = try vm.expectRaises(mem, vm.eCompatibilityError(), "'caf\xc3\xa9' + \"\\xff\".dup.force_encoding('BINARY')");
     try testing.expectEqualStrings("incompatible character encodings: UTF-8 and BINARY (ASCII-8BIT)", ex.getMessage().?.slice());
 }
 

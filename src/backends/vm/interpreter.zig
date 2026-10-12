@@ -7542,14 +7542,31 @@ test "next inside a block ends that call of the block" {
 test "a block `next` this compiler cannot place yet is refused" {
     const mem = testing.allocator;
 
+    // `next a, b` has to build the Array the block answers.
+    try testing.expectError(error.NotImplementedError, evalSource(mem, "def one; yield 1; end; one { |x| next 1, 2 }"));
+}
+
+test "code Prism or the compiler rejects raises SyntaxError before any of it runs" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
     for ([_][]const u8{
-        // `next a, b` has to build the Array the block answers.
-        "def one; yield 1; end; one { |x| next 1, 2 }",
         // Ruby's "Invalid next": no block and no loop to end.
-        "next",
-    }) |src| {
-        try testing.expectError(error.NotImplementedError, evalSource(mem, src));
-    }
+        "$ran = 1; next",
+        "$ran = 1; p(return 1)",
+    }) |src| _ = try vm.expectRaises(mem, vm.eSyntaxError(), src);
+    try testing.expectEqual(Value.qnil, try vm.evalString(mem, "$ran"));
+
+    // Prism leaves `yield` in a class body to the compiler when parsing an `eval`,
+    // and the error waits until the `eval` runs.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\ begin
+        \\   eval "class Object; def ye; class << self; yield; end; end; end"
+        \\ rescue SyntaxError => e
+        \\   /Invalid yield/.match?(e.message)
+        \\ end
+    ));
 }
 
 test "return inside a block returns from the method that created it" {

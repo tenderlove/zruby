@@ -333,11 +333,6 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
     }
     if (warn_level) |level| try vm.globalSet(try vm.intern("$VERBOSE"), level);
 
-    const iseq = if (eval.len != 0)
-        try vm.compileString(gpa, try std.mem.join(arena.allocator(), "\n", eval))
-    else
-        try vm.compileFile(gpa, io, label);
-
     const E = struct {
         io: std.Io,
         label: []const u8,
@@ -381,6 +376,20 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
 
     var e: E = .{ .io = io, .label = label };
     const data = Value.fromRaw(@intFromPtr(&e));
+
+    const compiled = if (eval.len != 0)
+        vm.compileString(gpa, try std.mem.join(arena.allocator(), "\n", eval))
+    else
+        vm.compileFile(gpa, io, label);
+    const iseq = compiled catch |err| switch (err) {
+        // A `SyntaxError`: nothing ran, so no `at_exit` handler is registered either.
+        error.RubyException => {
+            const rt = vm.runtime();
+            e.print(&rt.symbols, rt.errinfo);
+            std.process.exit(1);
+        },
+        else => |other| return other,
+    };
 
     const profiler = if (profile) try Profiler.init(gpa, vm.vm.rt, vm.interpreter, .cli, .{
         .interval_ns = (res.args.interval orelse 1000) * std.time.ns_per_us,
