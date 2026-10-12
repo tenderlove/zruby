@@ -16,6 +16,10 @@ pub const BasicBlock = struct {
     to: ir.InstructionId = 0,
     handler: ?*BasicBlock = null,
     is_ensure_pad: bool = false,
+    // Reached through the catch table rather than an edge.
+    landing_pad: bool = false,
+    // Nothing reaches it. Decided by `Scope.sealBlock`, once the predecessors are final.
+    dead: bool = false,
 
     pub const DepthFirstIterator = struct {
         seen: std.AutoHashMap(u64, *BasicBlock),
@@ -281,8 +285,9 @@ pub const BasicBlock = struct {
         insn.data.deinit(mem);
     }
 
+    /// Nothing falls out of it: it ended, or nothing reaches it.
     pub fn isTerminated(self: *BasicBlock) bool {
-        return self.filled;
+        return self.filled or self.dead;
     }
 
     pub fn addPredecessor(self: *BasicBlock, alloc: std.mem.Allocator, predecessor: *BasicBlock) !void {

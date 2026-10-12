@@ -613,6 +613,8 @@ pub const Function = struct {
         // runs simplifyPhis afterwards to fold it.
         for (live.items) |block| {
             if (reachable.isSet(block.name)) continue;
+            // A dead block whose expression ended at a statement boundary never got a terminator.
+            if (block.dead and !block.filled) continue;
             for (block.successors()) |maybe| {
                 const succ = maybe orelse continue;
                 if (!reachable.isSet(succ.name)) continue; // dead→dead: succ is freed anyway

@@ -169,7 +169,10 @@ pub const Scope = struct {
             // Common case of 1 predecessor
             val = try self.readVariable(name, block.predecessors.items[0]);
         } else if (block.predecessors.items.len == 0) {
-            unreachable;
+            if (!block.dead) unreachable;
+            // Nothing runs this, so any value will do.
+            val = try self.makeInsn(.{ .loadnil = .{} });
+            block.insns.prepend(&val.node);
         } else {
             // Break potential cycles with operandless phi
             val = try self.newPhiAtStart(block);
@@ -277,7 +280,7 @@ pub const Scope = struct {
     pub fn cfg(self: *Scope, mem: std.mem.Allocator) !*Function {
         for (self.blocks.items) |block| {
             assert(block.sealed);
-            assert(block.filled);
+            assert(block.filled or block.dead);
         }
 
         assert(self.incomplete_phis.count() == 0);
@@ -567,12 +570,15 @@ pub const Scope = struct {
     }
 
     pub fn pushJump(self: *Scope, target: *BasicBlock) !void {
+        // A sealed block's predecessors are final; its phis and `dead` were decided on them.
+        assert(!target.sealed);
         try self.pushVoidInsn(.{ .jump = .{ .target = target } });
         try target.addPredecessor(self.allocator, self.current_block);
         self.current_block.filled = true;
     }
 
     pub fn pushCond(self: *Scope, cond: *Insn, truthy: *BasicBlock, falsy: *BasicBlock) !void {
+        assert(!truthy.sealed and !falsy.sealed);
         try self.pushVoidInsn(.{ .cond = .{ .condition = cond, .truthy = truthy, .falsy = falsy } });
         try truthy.addPredecessor(self.allocator, self.current_block);
         try falsy.addPredecessor(self.allocator, self.current_block);
@@ -861,6 +867,10 @@ pub const Scope = struct {
     }
 
     pub fn sealBlock(self: *Scope, block: *BasicBlock) !void {
+        block.dead = !block.entry and !block.landing_pad and for (block.predecessors.items) |p| {
+            if (!p.dead) break false;
+        } else true;
+
         if (self.incomplete_phis.getPtr(block)) |inner| {
             var it = inner.iterator();
             while (it.next()) |entry| {

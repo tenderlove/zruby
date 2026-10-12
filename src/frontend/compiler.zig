@@ -191,7 +191,7 @@ pub const Compiler = struct {
             c.PM_ARRAY_NODE => try cc.compileArrayNode(scope, @ptrCast(node)),
             c.PM_BEGIN_NODE => try cc.compileBeginNode(scope, @ptrCast(node)),
             c.PM_RETRY_NODE => try cc.compileRetryNode(scope, @ptrCast(node)),
-            c.PM_BREAK_NODE => try cc.compileBreakNode(scope, @ptrCast(node)),
+            c.PM_BREAK_NODE => try cc.afterJump(scope, try cc.compileBreakNode(scope, @ptrCast(node))),
             c.PM_CALL_NODE => try cc.compileCallNode(scope, @ptrCast(node)),
             c.PM_CASE_NODE => try cc.compileCaseNode(scope, @ptrCast(node)),
             c.PM_CLASS_NODE => try cc.compileClassNode(scope, @ptrCast(node)),
@@ -235,14 +235,14 @@ pub const Compiler = struct {
             c.PM_LOCAL_VARIABLE_WRITE_NODE => try cc.compileLocalVariableWriteNode(scope, @ptrCast(node)),
             c.PM_MODULE_NODE => try cc.compileModuleNode(scope, @ptrCast(node)),
             c.PM_MULTI_WRITE_NODE => try cc.compileMultiWriteNode(scope, @ptrCast(node)),
-            c.PM_NEXT_NODE => try cc.compileNextNode(scope, @ptrCast(node)),
+            c.PM_NEXT_NODE => try cc.afterJump(scope, try cc.compileNextNode(scope, @ptrCast(node))),
             c.PM_NIL_NODE => try scope.pushLoadNil(),
             c.PM_OR_NODE => try cc.compileOrNode(scope, @ptrCast(node)),
             c.PM_PARENTHESES_NODE => try cc.compileParenthesesNode(scope, @ptrCast(node)),
             c.PM_RANGE_NODE => try cc.compileRangeNode(scope, @ptrCast(node)),
             c.PM_REQUIRED_PARAMETER_NODE => try cc.compileRequiredParameterNode(scope, @ptrCast(node)),
             c.PM_REGULAR_EXPRESSION_NODE => try cc.compileRegularExpressionNode(scope, @ptrCast(node)),
-            c.PM_RETURN_NODE => try cc.compileReturnNode(scope, @ptrCast(node)),
+            c.PM_RETURN_NODE => try cc.afterJump(scope, try cc.compileReturnNode(scope, @ptrCast(node))),
             c.PM_SCOPE_NODE => return cc.notImplemented(node, null),
             c.PM_SELF_NODE => try scope.readVariable("self", scope.currentBlock()),
             c.PM_SINGLETON_CLASS_NODE => try cc.compileSingletonClassNode(scope, @ptrCast(node)),
@@ -319,6 +319,7 @@ pub const Compiler = struct {
         // arms). A region with no `retry` just seals it right away.
         // Nothing jumps to the pad. Sealing it now is what tells the phi
         // construction not to wait for predecessors that never arrive.
+        pad.landing_pad = true;
         try scope.sealBlock(pad);
 
         // Names that are not Ruby locals like `self`, `%cref`, a loop's break
@@ -3268,6 +3269,18 @@ pub const Compiler = struct {
         if (try cc.runPendingEnsures(scope, 0)) return val;
 
         return if (depth == 0) try scope.pushLeave(val) else try scope.pushThrow(val, .{ .@"return" = depth });
+    }
+
+    /// `val` is a jump's sentinel. The rest of an expression the jump sits in
+    /// (`"#{break}"`'s `to_s` check) still compiles, into a block nothing reaches,
+    /// which the sweep drops. An `ensure` body that left by itself may already have
+    /// parked the cursor in one.
+    fn afterJump(_: *Compiler, scope: *Scope, val: *Insn) !*Insn {
+        if (scope.currentBlock().dead) return val;
+        const unreached = try scope.newBlock();
+        try scope.sealBlock(unreached);
+        scope.setCurrentBlock(unreached);
+        return val;
     }
 
     fn compileBreakNode(cc: *Compiler, scope: *Scope, node: *const c.pm_break_node_t) !*Insn {

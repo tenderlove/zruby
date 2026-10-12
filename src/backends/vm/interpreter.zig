@@ -7653,6 +7653,30 @@ test "a return from a block passes a rescue and runs the ensure bodies it crosse
     ));
 }
 
+test "a jump nested in an expression leaves the rest of it dead" {
+    const mem = testing.allocator;
+
+    try testing.expectEqual(Value.fromInt(3), try evalSource(mem,
+        \\ c = 3
+        \\ while true
+        \\   c = c - 1
+        \\   next if c > 0
+        \\   "#{break}"
+        \\ end
+        \\ def f; "#{return 3}"; end
+        \\ f + c
+    ));
+    try testing.expectEqual(Value.fromInt(10), try evalSource(mem,
+        \\ def f(c); y = 10; z = (c ? (return y) : 4); z + 1; end
+        \\ f(true)
+    ));
+    // Both arms return, so nothing reaches what follows the `if`, which still reads `c`.
+    try testing.expectEqual(Value.fromInt(3), try evalSource(mem,
+        \\ def f(c); if c then return 1 else return 2 end; c; end
+        \\ f(true) + f(false)
+    ));
+}
+
 test "break from a block leaves the method it was passed to" {
     const mem = testing.allocator;
 
