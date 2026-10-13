@@ -252,7 +252,10 @@ pub const Compiler = struct {
             c.PM_BEGIN_NODE => try cc.compileBeginNode(scope, @ptrCast(node)),
             c.PM_RETRY_NODE => try cc.compileRetryNode(scope, @ptrCast(node)),
             c.PM_BREAK_NODE => try cc.afterJump(scope, try cc.compileBreakNode(scope, @ptrCast(node))),
+            c.PM_CALL_AND_WRITE_NODE => try cc.compileCallAndWriteNode(scope, @ptrCast(node)),
             c.PM_CALL_NODE => try cc.compileCallNode(scope, @ptrCast(node)),
+            c.PM_CALL_OPERATOR_WRITE_NODE => try cc.compileCallOperatorWriteNode(scope, @ptrCast(node)),
+            c.PM_CALL_OR_WRITE_NODE => try cc.compileCallOrWriteNode(scope, @ptrCast(node)),
             c.PM_CASE_NODE => try cc.compileCaseNode(scope, @ptrCast(node)),
             c.PM_CLASS_NODE => try cc.compileClassNode(scope, @ptrCast(node)),
             c.PM_CONSTANT_PATH_NODE => try cc.compileConstantPathNode(scope, @ptrCast(node)),
@@ -1074,18 +1077,29 @@ pub const Compiler = struct {
     }
 
     fn compileSafeNavCall(cc: *Compiler, scope: *Scope, node: *const c.pm_call_node_t, recv_op: *Insn, is_self_call: bool) !*Insn {
-        const do_call = try scope.newBlock();
-        const skip = try scope.newBlock();
-        const merge = try scope.newBlock();
-        try scope.pushCond(try scope.pushIsTypeSet(recv_op, .initOne(.nil)), skip, do_call);
-        try scope.sealBlock(do_call);
-        try scope.sealBlock(skip);
-
-        // The call arm jumps to merge first, so its value leads the phi.
-        scope.setCurrentBlock(do_call);
+        const skip = try beginNilSkip(scope, recv_op);
         const called = try cc.compileCallWithReceiver(scope, node, recv_op, is_self_call);
-        const call_terminated = scope.currentBlock().isTerminated();
-        if (!call_terminated) try scope.pushJump(merge);
+        return try cc.endNilSkip(scope, skip, called);
+    }
+
+    /// Branch on `recv` being nil, leaving the current block on the non-nil arm.
+    /// Answers the nil arm, for `endNilSkip`.
+    fn beginNilSkip(scope: *Scope, recv: *Insn) !*BasicBlock {
+        const do_it = try scope.newBlock();
+        const skip = try scope.newBlock();
+        try scope.pushCond(try scope.pushIsTypeSet(recv, .initOne(.nil)), skip, do_it);
+        try scope.sealBlock(do_it);
+        try scope.sealBlock(skip);
+        scope.setCurrentBlock(do_it);
+        return skip;
+    }
+
+    /// Join the non-nil arm, whose result is `value`, with the nil arm.
+    fn endNilSkip(cc: *Compiler, scope: *Scope, skip: *BasicBlock, value: *Insn) !*Insn {
+        const merge = try scope.newBlock();
+        // The non-nil arm jumps to merge first, so its value leads the phi.
+        const terminated = scope.currentBlock().isTerminated();
+        if (!terminated) try scope.pushJump(merge);
 
         scope.setCurrentBlock(skip);
         const nil = try scope.pushLoadNil();
@@ -1093,10 +1107,10 @@ pub const Compiler = struct {
 
         try scope.sealBlock(merge);
         scope.setCurrentBlock(merge);
-        if (call_terminated) return nil;
+        if (terminated) return nil;
 
         var phi_params: std.ArrayList(*Insn) = .empty;
-        try phi_params.appendSlice(cc.allocator, &.{ called, nil });
+        try phi_params.appendSlice(cc.allocator, &.{ value, nil });
         return try scope.pushPhi(phi_params);
     }
 
@@ -2464,6 +2478,86 @@ pub const Compiler = struct {
         var phi_params: std.ArrayList(*Insn) = .empty;
         try phi_params.appendSlice(self.allocator, &.{ rhs, value });
         return try scope.pushPhi(phi_params);
+    }
+
+    /// The fields `recv.m ||= v`, `recv.m &&= v` and `recv.m op= v` share.
+    const CallWrite = struct {
+        node: *const c.pm_node_t,
+        receiver: ?*const c.pm_node_t,
+        read_name: c.pm_constant_id_t,
+        write_name: c.pm_constant_id_t,
+        value: *const c.pm_node_t,
+        kind: union(enum) { @"or", @"and", operator: c.pm_constant_id_t },
+    };
+
+    fn compileCallOrWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_call_or_write_node_t) !*Insn {
+        return cc.compileCallWrite(scope, .{ .node = @ptrCast(node), .receiver = node.*.receiver, .read_name = node.*.read_name, .write_name = node.*.write_name, .value = node.*.value, .kind = .@"or" });
+    }
+
+    fn compileCallAndWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_call_and_write_node_t) !*Insn {
+        return cc.compileCallWrite(scope, .{ .node = @ptrCast(node), .receiver = node.*.receiver, .read_name = node.*.read_name, .write_name = node.*.write_name, .value = node.*.value, .kind = .@"and" });
+    }
+
+    fn compileCallOperatorWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_call_operator_write_node_t) !*Insn {
+        return cc.compileCallWrite(scope, .{ .node = @ptrCast(node), .receiver = node.*.receiver, .read_name = node.*.read_name, .write_name = node.*.write_name, .value = node.*.value, .kind = .{ .operator = node.*.binary_operator } });
+    }
+
+    fn compileCallWrite(cc: *Compiler, scope: *Scope, w: CallWrite) !*Insn {
+        const recv = if (w.receiver) |r| try cc.compileNode(scope, r) else try scope.readVariable("self", scope.currentBlock());
+        // `self.m ||= v` may reach a private `m` and `m=`.
+        const flags: ir.CallFlags = .{ .self_call = if (w.receiver) |r| c.PM_NODE_TYPE(r) == c.PM_SELF_NODE else true };
+
+        if ((w.node.*.flags & c.PM_CALL_NODE_FLAGS_SAFE_NAVIGATION) == 0)
+            return cc.compileCallWriteBody(scope, w, recv, flags);
+        const skip = try beginNilSkip(scope, recv);
+        const value = try cc.compileCallWriteBody(scope, w, recv, flags);
+        return try cc.endNilSkip(scope, skip, value);
+    }
+
+    fn compileCallWriteBody(cc: *Compiler, scope: *Scope, w: CallWrite, recv: *Insn, flags: ir.CallFlags) !*Insn {
+        const write_name = cc.stringFromId(w.write_name);
+        const current = try scope.pushCallWithBlock(recv, cc.stringFromId(w.read_name), &.{}, null, flags);
+
+        const op = switch (w.kind) {
+            .operator => |op| op,
+            .@"or", .@"and" => {
+                const store = try scope.newBlock();
+                const keep = try scope.newBlock();
+                const merge = try scope.newBlock();
+                const cmp = try scope.pushTest(current);
+                if (w.kind == .@"or")
+                    try scope.pushCond(cmp, keep, store)
+                else
+                    try scope.pushCond(cmp, store, keep);
+                try scope.sealBlock(store);
+                try scope.sealBlock(keep);
+
+                // The expression's value is `v`, not what `m=` returns. This arm
+                // jumps to merge first, so it leads the phi.
+                scope.setCurrentBlock(store);
+                const rhs = try cc.compileNode(scope, w.value);
+                const store_terminated = scope.currentBlock().isTerminated();
+                if (!store_terminated) {
+                    _ = try scope.pushCallWithBlock(recv, write_name, &.{rhs}, null, flags);
+                    try scope.pushJump(merge);
+                }
+
+                scope.setCurrentBlock(keep);
+                try scope.pushJump(merge);
+
+                try scope.sealBlock(merge);
+                scope.setCurrentBlock(merge);
+                if (store_terminated) return current;
+
+                var phi_params: std.ArrayList(*Insn) = .empty;
+                try phi_params.appendSlice(cc.allocator, &.{ rhs, current });
+                return try scope.pushPhi(phi_params);
+            },
+        };
+
+        const updated = try scope.pushCall(current, cc.stringFromId(op), &.{try cc.compileNode(scope, w.value)});
+        _ = try scope.pushCallWithBlock(recv, write_name, &.{updated}, null, flags);
+        return updated;
     }
 
     fn compileInstanceVariableOperatorWriteNode(self: *Compiler, scope: *Scope, node: *const c.pm_instance_variable_operator_write_node_t) !*Insn {
