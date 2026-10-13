@@ -6157,6 +6157,28 @@ test "a case/when condition past the matching arm is never evaluated" {
     ));
 }
 
+test "a safe-navigation call skips its arguments and answers nil on a nil receiver" {
+    const mem = testing.allocator;
+
+    try testing.expectEqual(Value.qnil, try evalSource(mem, "x = nil; x&.to_s"));
+    try testing.expectEqual(Value.fromInt(2), try evalSource(mem, "\"ab\"&.length"));
+    // Only nil skips; `false` still receives the call.
+    try testing.expectEqual(Value.qtrue, try evalSource(mem, "false&.!"));
+    // `$n` shows whether the argument ran.
+    try testing.expectEqual(Value.fromInt(0), try evalSource(mem,
+        \\ $n = 0
+        \\ def bump = ($n = $n + 1)
+        \\ nil&.foo(bump)
+        \\ $n
+    ));
+    try testing.expectEqual(Value.fromInt(1), try evalSource(mem,
+        \\ $n = 0
+        \\ def bump = ($n = $n + 1)
+        \\ 3&.+(bump)
+        \\ $n
+    ));
+}
+
 test "a predicate-less case tests each condition's own truthiness" {
     const mem = testing.allocator;
 

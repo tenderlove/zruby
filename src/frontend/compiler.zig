@@ -1067,6 +1067,41 @@ pub const Compiler = struct {
         else
             true;
 
+        if ((node.*.base.flags & c.PM_CALL_NODE_FLAGS_SAFE_NAVIGATION) != 0)
+            return try cc.compileSafeNavCall(scope, node, recv_op, is_self_call);
+
+        return try cc.compileCallWithReceiver(scope, node, recv_op, is_self_call);
+    }
+
+    fn compileSafeNavCall(cc: *Compiler, scope: *Scope, node: *const c.pm_call_node_t, recv_op: *Insn, is_self_call: bool) !*Insn {
+        const do_call = try scope.newBlock();
+        const skip = try scope.newBlock();
+        const merge = try scope.newBlock();
+        try scope.pushCond(try scope.pushIsTypeSet(recv_op, .initOne(.nil)), skip, do_call);
+        try scope.sealBlock(do_call);
+        try scope.sealBlock(skip);
+
+        // The call arm jumps to merge first, so its value leads the phi.
+        scope.setCurrentBlock(do_call);
+        const called = try cc.compileCallWithReceiver(scope, node, recv_op, is_self_call);
+        const call_terminated = scope.currentBlock().isTerminated();
+        if (!call_terminated) try scope.pushJump(merge);
+
+        scope.setCurrentBlock(skip);
+        const nil = try scope.pushLoadNil();
+        try scope.pushJump(merge);
+
+        try scope.sealBlock(merge);
+        scope.setCurrentBlock(merge);
+        if (call_terminated) return nil;
+
+        var phi_params: std.ArrayList(*Insn) = .empty;
+        try phi_params.appendSlice(cc.allocator, &.{ called, nil });
+        return try scope.pushPhi(phi_params);
+    }
+
+    /// The arguments, block and dispatch of a call whose receiver is already compiled.
+    fn compileCallWithReceiver(cc: *Compiler, scope: *Scope, node: *const c.pm_call_node_t, recv_op: *Insn, is_self_call: bool) !*Insn {
         var flags: ir.CallFlags = .{ .self_call = is_self_call };
 
         var params: std.ArrayList(*Insn) = if (node.*.arguments) |argnode|
@@ -1089,7 +1124,7 @@ pub const Compiler = struct {
             null;
 
         // Get a pooled string that's owned by the VM
-        const name = method_name;
+        const name = cc.stringFromId(node.*.name);
 
         if (block_op != null and literal_block) {
             // We need to spill locals because the callee could refer to them.
