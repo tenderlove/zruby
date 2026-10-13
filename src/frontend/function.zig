@@ -1353,9 +1353,11 @@ pub const Function = struct {
         }
     }
 
+    pub const CallSite = struct { id: ir.InstructionId, clobbers: ir.Instruction.Clobbers };
+
     pub const Intervals = struct {
         intervals: []Interval, // Live intervals
-        call_sites: []const ir.InstructionId, // Instruction sites that clobber regs
+        call_sites: []const CallSite, // Instruction sites that clobber regs
 
         pub fn deinit(self: *Intervals, mem: std.mem.Allocator) void {
             for (self.intervals) |*iv| iv.deinit(mem);
@@ -1372,7 +1374,7 @@ pub const Function = struct {
         errdefer mem.free(intervals);
         for (intervals, 0..) |*iv, i| iv.* = Interval.empty(i);
 
-        var call_sites: std.ArrayList(ir.InstructionId) = .empty;
+        var call_sites: std.ArrayList(CallSite) = .empty;
         errdefer call_sites.deinit(mem);
 
         var live = try BitMap.initEmpty(self.mem, self.insn_count);
@@ -1423,9 +1425,10 @@ pub const Function = struct {
                 while (iter.next()) |op| {
                     if (op.data.isPhi()) break;
 
-                    if (op.data.clobbersRegisters()) {
+                    const clobbers = op.data.clobbers();
+                    if (clobbers != .none) {
                         std.debug.assert(op.alias == null);
-                        try call_sites.append(mem, op.id);
+                        try call_sites.append(mem, .{ .id = op.id, .clobbers = clobbers });
                     }
 
                     // for each output operand opnd of op do

@@ -25,6 +25,9 @@ pub const Builtin = struct {
     func: PrimitiveFn,
     arity: u8,
     returns: TypeSet,
+    /// Whether the primitive can run Ruby. One that cannot is a leaf: the register
+    /// file survives it, so a call site saves only the argument window and `ret`.
+    reenters: bool = true,
 
     /// The only way to build a table entry. `f` takes `*Runtime` and one `Value` per
     /// argument, and its parameter count *is* the arity — so the number a call site is
@@ -47,6 +50,13 @@ pub const Builtin = struct {
             }
         };
         return .{ .name = name, .func = &W.call, .arity = n, .returns = returns };
+    }
+
+    /// Mark the primitive as one that never runs Ruby, raising included.
+    pub fn leaf(self: Builtin) Builtin {
+        var b = self;
+        b.reenters = false;
+        return b;
     }
 };
 
@@ -95,7 +105,8 @@ pub const table = [_]Builtin{
     Builtin.of("rb_getiv", RObject.objInstanceVariableGet, .top),
     Builtin.of("rb_method_klass", methodKlass, .top),
     Builtin.of("rb_method_body_owner", methodBodyOwner, .top),
-    Builtin.of("rb_class_superclass", classSuperclass, .top),
+    Builtin.of("rb_class_superclass", classSuperclass, .top).leaf(),
+    Builtin.of("rb_class_alloc", @import("class.zig").RClass.classAllocate, .top).leaf(),
     Builtin.of("rb_new_load_error", @import("exception.zig").RException.newLoadErrorPrimitive, .top),
     Builtin.of("rb_load_file", load.builtinLoadFile, .top),
     Builtin.of("rb_find_feature", load.builtinFindFeature, .top),

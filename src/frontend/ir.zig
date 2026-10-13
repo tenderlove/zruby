@@ -5,6 +5,7 @@ const Function = @import("function.zig").Function;
 const BasicBlock = @import("basic_block.zig").BasicBlock;
 const Insn = @import("ir.zig").InstructionListNode;
 const effect = @import("effect.zig");
+const primitive = @import("../primitive.zig");
 const source = @import("../source.zig");
 const Layout = @import("../object.zig").Layout;
 const TypeSet = @import("../object.zig").TypeSet;
@@ -820,10 +821,16 @@ pub const Instruction = union(InstructionName) {
                 .write = .{ .b = effect.bits.Allocator | effect.bits.Raise | effect.bits.Constant | effect.bits.Heap | effect.bits.Reenter },
             },
 
+            // A leaf primitive is assumed to touch everything a call can, except
+            // that it never runs Ruby and so leaves the register file alone.
+            .invokebuiltin => |x| if (primitive.table[x.index].reenters) .Any else .{
+                .read = .Any,
+                .write = effect.AbstractHeap.Any.exclude(.Reenter),
+            },
+
             // Arbitrary user code: assume it touches everything.
             .call,
             .invokeblock,
-            .invokebuiltin,
             .hget,
             .cset,
             .cget,
@@ -857,9 +864,21 @@ pub const Instruction = union(InstructionName) {
         };
     }
 
+    /// Registers an instruction overwrites besides its own result. `args` is a leaf
+    /// call: the first `n` argument registers, which it stages, and the return one.
+    pub const Clobbers = union(enum) { none, all, args: u8 };
+
+    pub fn clobbers(self: Instruction) Clobbers {
+        if (self.effectsOf().write.overlaps(.Reenter)) return .all;
+        return switch (self) {
+            .invokebuiltin => |x| .{ .args = @intCast(x.params.len) },
+            else => .none,
+        };
+    }
+
     /// Do we need to save live regs across this instruction?
     pub fn clobbersRegisters(self: Instruction) bool {
-        return self.effectsOf().write.overlaps(.Reenter);
+        return self.clobbers() != .none;
     }
 
     pub fn isPhi(self: Instruction) bool {

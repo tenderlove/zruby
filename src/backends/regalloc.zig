@@ -190,6 +190,8 @@ pub fn linearScan(mem: std.mem.Allocator, intervals: []Interval, num_regs: usize
 /// set algebra if a caller-saved/managed split is ever needed.
 pub const RegSet = u64;
 
+pub const all_regs: RegSet = std.math.maxInt(RegSet);
+
 pub const SaveSets = struct {
     entries: []const Entry,
 
@@ -213,7 +215,11 @@ pub const SaveSets = struct {
     }
 };
 
-pub fn computeSaves(mem: std.mem.Allocator, intervals: []Interval, call_sites: []const ir.InstructionId) !SaveSets {
+/// An instruction that overwrites `clobbers`, so whatever is live in those registers
+/// across it is saved.
+pub const CallSite = struct { pos: ir.InstructionId, clobbers: RegSet };
+
+pub fn computeSaves(mem: std.mem.Allocator, intervals: []Interval, call_sites: []const CallSite) !SaveSets {
     var order: std.ArrayList(*Interval) = .empty;
     defer order.deinit(mem);
 
@@ -222,8 +228,8 @@ pub fn computeSaves(mem: std.mem.Allocator, intervals: []Interval, call_sites: [
     // with clobber sites built-in.
     const markers = try mem.alloc(Interval, call_sites.len);
     defer mem.free(markers);
-    for (markers, call_sites) |*m, pos| {
-        m.* = Interval.empty(pos);
+    for (markers, call_sites) |*m, site| {
+        m.* = Interval.empty(site.pos);
         m.is_call = true;
         try order.append(mem, m);
     }
@@ -266,6 +272,8 @@ pub fn computeSaves(mem: std.mem.Allocator, intervals: []Interval, call_sites: [
             continue;
         }
 
+        // `current` is one of `markers`, which lines up with `call_sites`.
+        const site = call_sites[(@intFromPtr(current) - @intFromPtr(markers.ptr)) / @sizeOf(Interval)];
         const result = &intervals[@intCast(current.instruction_id)];
         var regs: RegSet = 0;
         for (active.items) |it| {
@@ -273,6 +281,7 @@ pub fn computeSaves(mem: std.mem.Allocator, intervals: []Interval, call_sites: [
             if (!it.covers(pos)) continue; // in a lifetime hole across the call
             regs |= @as(RegSet, 1) << @intCast(it.assigned.?);
         }
+        regs &= site.clobbers;
         // A call that saves nothing needs no entry; `get` returns 0 for a miss.
         if (regs == 0) continue;
         try entries.append(mem, .{ .pos = current.instruction_id, .regs = regs });
@@ -726,7 +735,7 @@ test "computeSaves keeps the values live across a call, dropping the dying arg a
     defer freeFixture(mem, intervals);
 
     _ = try linearScan(mem, intervals, 8);
-    const saves = try computeSaves(mem, intervals, &.{4});
+    const saves = try computeSaves(mem, intervals, &.{.{ .pos = 4, .clobbers = all_regs }});
     defer saves.deinit(mem);
 
     // Exactly {across, live_in}: both are live across the call, the arg and the
@@ -749,7 +758,7 @@ test "computeSaves drops a value spilled across the call" {
     defer freeFixture(mem, intervals);
 
     _ = try linearScan(mem, intervals, 1);
-    const saves = try computeSaves(mem, intervals, &.{6});
+    const saves = try computeSaves(mem, intervals, &.{.{ .pos = 6, .clobbers = all_regs }});
     defer saves.deinit(mem);
 
     const evict = &intervals[0];
@@ -775,9 +784,27 @@ test "computeSaves drops a value in a lifetime hole across the call" {
     defer freeFixture(mem, intervals);
 
     _ = try linearScan(mem, intervals, 8);
-    const saves = try computeSaves(mem, intervals, &.{8});
+    const saves = try computeSaves(mem, intervals, &.{.{ .pos = 8, .clobbers = all_regs }});
     defer saves.deinit(mem);
 
     try testing.expectEqual(1, saves.entries.len);
     try testing.expectEqual(maskOf(&.{intervals[1].assigned.?}), saves.get(8));
+}
+
+test "computeSaves saves only what a leaf call clobbers" {
+    const mem = testing.allocator;
+    // Two values span the call at 6, but the call overwrites only one of their
+    // registers, so only that one is saved.
+    const intervals = try idFixture(mem, 7, &.{
+        .{ .id = 0, .ranges = &.{.{ .from = 0, .to = 20 }}, .uses = &.{ 0, 15 } },
+        .{ .id = 1, .ranges = &.{.{ .from = 1, .to = 20 }}, .uses = &.{ 1, 15 } },
+    });
+    defer freeFixture(mem, intervals);
+
+    _ = try linearScan(mem, intervals, 8);
+    const clobbered = maskOf(&.{intervals[1].assigned.?});
+    const saves = try computeSaves(mem, intervals, &.{.{ .pos = 6, .clobbers = clobbered }});
+    defer saves.deinit(mem);
+
+    try testing.expectEqual(clobbered, saves.get(6));
 }
