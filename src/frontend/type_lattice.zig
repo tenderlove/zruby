@@ -158,25 +158,28 @@ fn transfer(insn: *Insn, types: []const TypeSet, returns: ReturnTable) TypeSet {
         .fixnum_add => .initMany(&.{ .fixnum, .bignum }),
         .fixnum_add_imm => |x| if (x.saturate) .initOne(.fixnum) else .initMany(&.{ .fixnum, .bignum }),
         .loadfloat => .initOne(.flonum),
-        // `anytostring` is `rb_obj_as_string_result`: a String or nothing.
-        .loadstr, .anytostring, .concatstring => .initOne(.string),
+        .loadstr, .concatstring => TypeSet.initOne(.string).withExactClass("String"),
+        // `anytostring` is `rb_obj_as_string_result`: a String or nothing, and `to_s`
+        // can hand back a subclass's instance.
+        .anytostring => .initOne(.string),
         .loadsym => .initOne(.symbol),
-        .loadencoding, .loadregexp, .toregexp, .getbackref => .top,
+        .loadregexp, .toregexp => TypeSet.top.withExactClass("Regexp"),
+        .loadencoding, .getbackref => .top,
         .loadnil => .initOne(.nil),
         .loadtrue => .initOne(.true_),
         .loadfalse => .initOne(.false_),
         // Both go through `Value.fromBool`.
         .not, .lt, .lte, .gt, .gte, .tst, .eql, .istype, .param_given, .block_given => .initMany(&.{ .true_, .false_ }),
         .defined => .initMany(&.{ .string, .nil }),
-        .new_array, .gather_rest => .initOne(.array),
-        .new_hash => .initOne(.hash),
+        .new_array, .gather_rest => TypeSet.initOne(.array).withExactClass("Array"),
+        .new_hash => TypeSet.initOne(.hash).withExactClass("Hash"),
         .intern => .initOne(.symbol),
         .makeblock => .initOne(.block),
         .escape_env => .top,
         .escape_block => |x| types[x.block.resolve().id],
         .loadcref => .initOne(.cref),
-        .loadfrozencore => TypeSet.initOne(.object).withClass(frozen_core),
-        .newrange => TypeSet.top.withClass("Range"),
+        .loadfrozencore => TypeSet.initOne(.object).withExactClass(frozen_core),
+        .newrange => TypeSet.top.withExactClass("Range"),
         .loadrootcbase => .initOne(.class),
         // The interpreter dispatches on this same table.
         .invokebuiltin => |x| primitive.table[x.index].returns,
@@ -187,9 +190,12 @@ fn transfer(insn: *Insn, types: []const TypeSet, returns: ReturnTable) TypeSet {
             return set;
         },
 
+        // The copy has its source's class.
         .dup => |x| {
-            const atom = atomForLayout(x.layout) orelse return types[x.in.resolve().id];
-            return .initOne(atom);
+            const in = types[x.in.resolve().id];
+            const atom = atomForLayout(x.layout) orelse return in;
+            const out: TypeSet = .initOne(atom);
+            return if (in.exactClassName()) |name| out.withExactClass(name) else out;
         },
 
         .guardtype => |x| return types[x.in.resolve().id].intersect(x.types),
@@ -540,6 +546,34 @@ test "the lattice's meet is set union" {
     try std.testing.expect(a.meet(a).eql(a));
     try std.testing.expect(a.meet(.bottom).eql(a));
     try std.testing.expect(a.meet(.top).eql(.top));
+}
+
+test "a class is exact below inexact, and a merge keeps it only where both sides agree" {
+    const exact = TypeSet.initOne(.array).withExactClass("Array");
+    const inexact: TypeSet = .initOne(.array);
+
+    // An Array's layout says Array, but a subclass's instance has it too.
+    try std.testing.expectEqualStrings("Array", inexact.className().?);
+    try std.testing.expect(inexact.exactClassName() == null);
+    try std.testing.expectEqualStrings("Array", exact.exactClassName().?);
+
+    try std.testing.expect(exact.meet(exact).eql(exact));
+    try std.testing.expect(exact.meet(inexact).eql(inexact));
+    // A guard can only add what it proves.
+    try std.testing.expect(exact.intersect(inexact).eql(exact));
+    try std.testing.expect(inexact.intersect(exact).eql(exact));
+
+    const other = TypeSet.top.withExactClass("Range");
+    try std.testing.expect(exact.meet(other).className() == null);
+}
+
+test "an atom of a class nothing can subclass is exact on its own" {
+    const integer: TypeSet = .initMany(&.{ .fixnum, .bignum });
+    try std.testing.expectEqualStrings("Integer", integer.exactClassName().?);
+    // Saying it again adds nothing, so the two compare equal.
+    try std.testing.expect(integer.withExactClass("Integer").eql(integer));
+    // Atoms naming a different class win.
+    try std.testing.expectEqualStrings("String", TypeSet.initOne(.string).withExactClass("Array").className().?);
 }
 
 test "the lattice's bottom answers no to every question" {

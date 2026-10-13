@@ -2914,6 +2914,43 @@ test "an RBS annotation types a call no instruction could" {
     try std.testing.expectEqual(1, calls);
 }
 
+test "a value the instruction builds itself has an exact class" {
+    const allocator = std.testing.allocator;
+
+    const cfg = try compileScope(allocator, "<exact:test>",
+        \\ def f(x)
+        \\   [[1], {}, "s", "#{x}", 1..x, /r/, [*x]]
+        \\ end
+    );
+    defer cfg.deinit();
+
+    const body = cfg.children[0];
+    const insn_count = try Function.numberInsns(body.blocks);
+    const types = try type_lattice.analyze(allocator, body.blocks, insn_count, type_lattice.builtin_return_types);
+    defer allocator.free(types);
+
+    var exact: usize = 0;
+    for (body.blocks) |bb| {
+        var it = bb.instructionIter(.{});
+        while (it.next()) |insn| {
+            const name = types[insn.id].exactClassName();
+            switch (insn.data) {
+                .new_array, .new_hash, .loadstr, .concatstring, .newrange, .loadregexp, .loadfrozencore => {
+                    try std.testing.expect(name != null);
+                    exact += 1;
+                },
+                // A copy has its source's class: exact for a literal's, not for an
+                // interpolated value or the splat's operand.
+                .dup => |d| try std.testing.expectEqual(types[d.in.resolve().id].exactClassName() != null, name != null),
+                // `to_s` can return a subclass's instance.
+                .anytostring => try std.testing.expect(name == null),
+                else => {},
+            }
+        }
+    }
+    try std.testing.expect(exact >= 7);
+}
+
 test "user code binds its FrozenCore helper calls and nothing else" {
     const allocator = std.testing.allocator;
 

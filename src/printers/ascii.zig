@@ -481,7 +481,10 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             try printOpnd(insn, w);
             try w.print(" = guardtype ", .{});
             try printOpnd(i.in, w);
-            if (i.types.class == .inexact) try w.print(", %{s}", .{i.types.class.inexact});
+            switch (i.types.class) {
+                .any => {},
+                .inexact, .exact => |name| try w.print(", %{s}", .{name}),
+            }
         },
         // Everything else is `vN = mnemonic` followed by its value operands in
         // order — reflected off `inputIter` so an operand-only instruction needs no

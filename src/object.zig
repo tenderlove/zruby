@@ -103,6 +103,14 @@ pub const Atom = enum {
             else => null,
         };
     }
+
+    /// Its class can't be subclassed, or no subclass instance can have this atom.
+    pub fn isFinal(atom: Atom) bool {
+        return switch (atom) {
+            .fixnum, .bignum, .flonum, .symbol, .nil, .true_, .false_ => true,
+            else => false,
+        };
+    }
 };
 
 pub const Atoms = std.EnumSet(Atom);
@@ -120,12 +128,37 @@ pub const TypeSet = struct {
         any,
         /// This class, or a subclass of it.
         inexact: []const u8,
+        /// This class and no subclass.
+        exact: []const u8,
+
+        fn name(self: Class) ?[]const u8 {
+            return switch (self) {
+                .any => null,
+                .inexact, .exact => |n| n,
+            };
+        }
 
         fn eql(a: Class, b: Class) bool {
-            return switch (a) {
-                .any => b == .any,
-                .inexact => |x| b == .inexact and std.mem.eql(u8, x, b.inexact),
-            };
+            if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+            return a == .any or std.mem.eql(u8, a.name().?, b.name().?);
+        }
+
+        /// Where two paths merge: exact only if both are.
+        fn join(a: Class, b: Class) Class {
+            const x = a.name() orelse return .any;
+            const y = b.name() orelse return .any;
+            if (!std.mem.eql(u8, x, y)) return .any;
+            return if (a == .exact and b == .exact) a else .{ .inexact = x };
+        }
+
+        /// Both hold, so keep the more specific. Two different names can both hold
+        /// when one class is a subclass of the other; `b` is the guard's, and wins
+        /// unless `a` is already exact.
+        fn narrow(a: Class, b: Class) Class {
+            const y = b.name() orelse return a;
+            const x = a.name() orelse return b;
+            if (std.mem.eql(u8, x, y)) return if (b == .exact) b else a;
+            return if (a == .exact) a else b;
         }
     };
 
@@ -158,53 +191,69 @@ pub const TypeSet = struct {
         return init(self.atoms, .{ .inexact = name });
     }
 
-    /// Keeps `class` only where the atoms don't imply one, so equal facts compare equal.
+    pub fn withExactClass(self: TypeSet, name: []const u8) TypeSet {
+        return init(self.atoms, .{ .exact = name });
+    }
+
+    /// Keeps `known` only where it says more than the atoms, so equal facts compare equal.
+    /// Atoms naming a different class win.
     fn init(atoms: Atoms, known: Class) TypeSet {
         const set: TypeSet = .{ .atoms = atoms };
-        return if (set.isBottom() or set.atomClass() != null) set else .{ .atoms = atoms, .class = known };
+        if (set.isBottom()) return set;
+        const implied = set.atomClass() orelse return .{ .atoms = atoms, .class = known };
+        const upgrade = known == .exact and implied == .inexact and std.mem.eql(u8, known.exact, implied.inexact);
+        return if (upgrade) .{ .atoms = atoms, .class = known } else set;
+    }
+
+    /// What is known about the class, from the atoms and the stored class together.
+    pub fn classOf(self: TypeSet) Class {
+        if (self.isBottom()) return .any;
+        const implied = self.atomClass() orelse return self.class;
+        return if (self.class == .exact) self.class else implied;
     }
 
     /// The class every value here is an instance of, a subclass's instance included.
     pub fn className(self: TypeSet) ?[]const u8 {
-        if (self.isBottom()) return null;
-        if (self.atomClass()) |name| return name;
-        return switch (self.class) {
-            .any => null,
-            .inexact => |name| name,
-        };
+        return self.classOf().name();
     }
 
-    /// The one builtin class every atom belongs to, if there is one.
-    fn atomClass(self: TypeSet) ?[]const u8 {
+    /// The class every value here is an instance of, if no value can be a subclass's.
+    pub fn exactClassName(self: TypeSet) ?[]const u8 {
+        const known = self.classOf();
+        return if (known == .exact) known.exact else null;
+    }
+
+    /// The one builtin class every atom belongs to, if there is one. A class nothing
+    /// can subclass is exact.
+    fn atomClass(self: TypeSet) ?Class {
         if (self.isBottom()) return null;
         var name: ?[]const u8 = null;
+        var final = true;
         var it = self.atoms.iterator();
         while (it.next()) |a| {
             const this = a.className() orelse return null;
             if (name) |n| if (!std.mem.eql(u8, n, this)) return null;
             name = this;
+            final = final and a.isFinal();
         }
-        return name;
+        return if (final) .{ .exact = name.? } else .{ .inexact = name.? };
     }
 
     /// Widening: the dataflow join, used where two paths merge.
     pub fn meet(self: TypeSet, other: TypeSet) TypeSet {
         if (self.isBottom()) return other;
         if (other.isBottom()) return self;
-        const a = self.className();
-        const b = other.className();
-        const same = a != null and b != null and std.mem.eql(u8, a.?, b.?);
-        return init(self.atoms.unionWith(other.atoms), if (same) .{ .inexact = a.? } else .any);
+        return init(self.atoms.unionWith(other.atoms), self.classOf().join(other.classOf()));
     }
 
     /// Narrowing, used where a guard proves something. Disjoint sets give
     /// `bottom`, which is the honest answer: the guard cannot be reached.
     pub fn intersect(self: TypeSet, other: TypeSet) TypeSet {
-        return init(self.atoms.intersectWith(other.atoms), if (other.class == .any) self.class else other.class);
+        return init(self.atoms.intersectWith(other.atoms), self.classOf().narrow(other.classOf()));
     }
 
     pub fn without(self: TypeSet, other: TypeSet) TypeSet {
-        return init(self.atoms.differenceWith(other.atoms), self.class);
+        return init(self.atoms.differenceWith(other.atoms), self.classOf());
     }
 
     pub fn eql(self: TypeSet, other: TypeSet) bool {
@@ -246,7 +295,7 @@ pub const TypeSet = struct {
 
     /// What's left once a truthiness test passes.
     pub fn withoutFalsy(self: TypeSet) TypeSet {
-        return init(self.atoms.differenceWith(falsy), self.class);
+        return init(self.atoms.differenceWith(falsy), self.classOf());
     }
 
     pub fn definitelyFalsy(self: TypeSet) bool {
@@ -263,7 +312,11 @@ pub const TypeSet = struct {
             first = false;
         }
         try w.print("}}", .{});
-        if (self.class == .inexact) try w.print(" {s}", .{self.class.inexact});
+        switch (self.class) {
+            .any => {},
+            .inexact => |name| try w.print(" {s}", .{name}),
+            .exact => |name| try w.print(" exactly {s}", .{name}),
+        }
     }
 };
 
