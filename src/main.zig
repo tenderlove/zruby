@@ -105,6 +105,7 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, 
         \\--parse           Print the Prism AST and exit, without compiling.
         \\--hir             Show the high-level IR (HIR).
         \\--memory-ssa      Annotate the HIR views (--hir / --cfg ascii) with their MemorySSA.
+        \\--types           Annotate the HIR views (--hir / --cfg ascii) with each value's type.
         \\--live-ranges     Show the HIR CFG with live-range columns.
         \\--regalloc <NUM>  Allocate NUM registers and show the assignments.
         \\--cfg <FORMAT>    Show the HIR CFG in the given format (iongraph or ascii).
@@ -152,6 +153,7 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, 
     // because `emit` takes its function at comptime.
     const origins = res.args.origins != 0;
     const memory_ssa = res.args.@"memory-ssa" != 0;
+    const types = res.args.types != 0;
 
     // `--memory-ssa` and `--origins` are both modifiers of the HIR text views —
     // they annotate `--hir` / `--cfg ascii`, they are not views of their own.
@@ -160,10 +162,10 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, 
     // mistake worth flagging rather than silently dropping.
     const hir_text = res.args.hir != 0 or
         (if (res.args.cfg) |f| f == .ascii else false);
-    if (memory_ssa and !hir_text) {
+    if ((memory_ssa or types) and !hir_text) {
         var ebuf: [256]u8 = undefined;
         var efw = std.Io.File.stderr().writerStreaming(io, &ebuf);
-        try efw.interface.writeAll("zruby: --memory-ssa annotates --hir (or --cfg ascii); pass one of those too\n");
+        try efw.interface.print("zruby: --{s} annotates --hir (or --cfg ascii); pass one of those too\n", .{if (memory_ssa) "memory-ssa" else "types"});
         try efw.interface.flush();
         // Exit rather than return the error, matching the run path: propagating it
         // out of `main` would print a Zig stack trace over a plain usage mistake.
@@ -171,7 +173,7 @@ fn runCompile(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, 
     }
 
     const proc = try Process.initWithEnviron(alloc, io, environ);
-    const ascii_opts = ascii_printer.Options{ .origins = origins, .memory_ssa = memory_ssa };
+    const ascii_opts = ascii_printer.Options{ .origins = origins, .memory_ssa = memory_ssa, .types = types };
 
     if (res.args.hir != 0 or res.args.@"live-ranges" != 0 or res.args.regalloc != 0) {
         const cfg = try proc.compileCFG(alloc, src, path);
@@ -536,6 +538,7 @@ test {
     _ = @import("frontend/heap_ssa.zig");
     _ = @import("frontend/type_lattice.zig");
     _ = @import("frontend/dominators.zig");
+    _ = @import("printers/ascii.zig");
     _ = @import("sprintf.zig");
     _ = @import("io.zig");
     _ = @import("compar.zig");

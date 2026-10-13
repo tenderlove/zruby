@@ -303,6 +303,17 @@ pub const TypeSet = struct {
     }
 
     pub fn format(self: TypeSet, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (self.hasEveryAtom()) {
+            try w.print("any", .{});
+        } else try self.formatAtoms(w);
+        switch (self.class) {
+            .any => {},
+            .inexact => |name| try w.print(" {s}", .{name}),
+            .exact => |name| try w.print(" exactly {s}", .{name}),
+        }
+    }
+
+    fn formatAtoms(self: TypeSet, w: *std.Io.Writer) std.Io.Writer.Error!void {
         try w.print("{{", .{});
         var it = self.atoms.iterator();
         var first = true;
@@ -312,11 +323,6 @@ pub const TypeSet = struct {
             first = false;
         }
         try w.print("}}", .{});
-        switch (self.class) {
-            .any => {},
-            .inexact => |name| try w.print(" {s}", .{name}),
-            .exact => |name| try w.print(" exactly {s}", .{name}),
-        }
     }
 };
 

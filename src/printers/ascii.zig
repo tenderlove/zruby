@@ -9,6 +9,8 @@ const memory_ssa = @import("../frontend/memory_ssa.zig");
 const MemoryAccess = memory_ssa.MemoryAccess;
 const effect = @import("../frontend/effect.zig");
 const AbstractHeap = effect.AbstractHeap;
+const type_lattice = @import("../frontend/type_lattice.zig");
+const TypeSet = type_lattice.TypeSet;
 
 /// Dumps a CFG in Cranelift-ish `.clif` shape:
 ///
@@ -41,7 +43,7 @@ pub fn printOrigins(cfg: *Function, w: *std.Io.Writer) !void {
 /// allocator to index the memory phis (which hang off no instruction), so this
 /// takes one; with that modifier off it allocates nothing and matches `print`.
 pub fn printHir(cfg: *Function, gpa: std.mem.Allocator, opts: Options, w: *std.Io.Writer) !void {
-    if (!opts.memory_ssa) return printTree(cfg, null, opts, w);
+    if (!opts.memory_ssa and !opts.types) return printTree(cfg, null, opts, w);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     try printTree(cfg, arena.allocator(), opts, w);
@@ -52,6 +54,8 @@ pub const Options = struct {
     /// Annotate each instruction with its MemorySSA access, in the style of
     /// LLVM's `-print-memoryssa`. See `printAccess` for the notation.
     memory_ssa: bool = false,
+    /// Annotate each value with what the type lattice proves about it.
+    types: bool = false,
 };
 
 /// Memory phis are keyed to no instruction — they sit at a block's header — so
@@ -68,8 +72,9 @@ fn printTree(cfg: *Function, a: ?std.mem.Allocator, opts: Options, w: *std.Io.Wr
         mssa = try memory_ssa.build(a.?, cfg.blocks);
         phis = try collectPhis(&mssa.?.table, a.?);
     }
+    const types = if (opts.types) try type_lattice.analyze(a.?, cfg.blocks, idLimit(cfg), type_lattice.builtin_return_types) else null;
 
-    try printOne(cfg, if (mssa) |*m| m else null, &phis, opts, w);
+    try printOne(cfg, if (mssa) |*m| m else null, &phis, types, opts, w);
 
     for (cfg.children) |child| {
         try w.print("\n", .{});
@@ -77,12 +82,23 @@ fn printTree(cfg: *Function, a: ?std.mem.Allocator, opts: Options, w: *std.Io.Wr
     }
 }
 
-fn printOne(cfg: *Function, mssa: ?*const memory_ssa.MemorySsa, phis: *const PhiIndex, opts: Options, w: *std.Io.Writer) !void {
+/// One past the largest instruction id, which is how long `analyze`'s answer must be.
+/// Read off the instructions rather than renumbered, so the `vN`s stay the ones printed.
+fn idLimit(cfg: *Function) u64 {
+    var limit: u64 = 0;
+    for (cfg.blocks) |bb| {
+        var it = bb.instructionIter(.{});
+        while (it.next()) |insn| limit = @max(limit, insn.id + 1);
+    }
+    return limit;
+}
+
+fn printOne(cfg: *Function, mssa: ?*const memory_ssa.MemorySsa, phis: *const PhiIndex, types: ?[]const TypeSet, opts: Options, w: *std.Io.Writer) !void {
     try w.print("function %{s}() {{\n", .{cfg.getName()});
 
     for (cfg.blocks, 0..) |bb, i| {
         if (i > 0) try w.print("\n", .{});
-        try printBlock(cfg, bb, mssa, phis, opts, w);
+        try printBlock(cfg, bb, mssa, phis, types, opts, w);
     }
 
     try w.print("}}\n", .{});
@@ -92,7 +108,7 @@ fn printOne(cfg: *Function, mssa: ?*const memory_ssa.MemorySsa, phis: *const Phi
 /// space before the comment rather than a wrapped line.
 const origin_column = 48;
 
-fn printBlock(cfg: *Function, bb: *BasicBlock, mssa: ?*const memory_ssa.MemorySsa, phis: *const PhiIndex, opts: Options, w: *std.Io.Writer) !void {
+fn printBlock(cfg: *Function, bb: *BasicBlock, mssa: ?*const memory_ssa.MemorySsa, phis: *const PhiIndex, types: ?[]const TypeSet, opts: Options, w: *std.Io.Writer) !void {
     const origins = cfg.origins;
     try w.print("block{d}:\n", .{bb.name});
 
@@ -124,28 +140,42 @@ fn printBlock(cfg: *Function, bb: *BasicBlock, mssa: ?*const memory_ssa.MemorySs
 
         try w.print("    ", .{});
 
-        if (opts.origins) {
-            // Rendered into a buffer first because the comment is aligned, and the
+        if (opts.origins or types != null) {
+            // Rendered into a buffer first because the comments are aligned, and the
             // width is not known until the instruction has been printed.
             var buf: [512]u8 = undefined;
             var line = std.Io.Writer.fixed(&buf);
             printInsn(insn, &line) catch {
-                // Too long to align. Print it plain and skip the comment rather
+                // Too long to align. Print it plain and skip the comments rather
                 // than truncate the instruction.
                 try printInsn(insn, w);
                 try w.print("\n", .{});
                 continue;
             };
-            const text = line.buffered();
-            try w.writeAll(text);
-            try w.splatByteAll(' ', (origin_column -| text.len) + 1);
-            try printOrigin(insn.origin, origins, w);
+            var width = line.end;
+            if (types) |t| if (definesValue(insn, line.buffered())) {
+                try line.splatByteAll(' ', (origin_column -| line.end) + 1);
+                line.print("; {f}", .{t[insn.id]}) catch {};
+                width = line.end;
+            };
+            try w.writeAll(line.buffered());
+            if (opts.origins) {
+                try w.splatByteAll(' ', (if (width > origin_column) 2 else origin_column - width + 1));
+                try printOrigin(insn.origin, origins, w);
+            }
         } else {
             try printInsn(insn, w);
         }
 
         try w.print("\n", .{});
     }
+}
+
+/// Whether `printInsn` gave `insn` a `vN =`: the stores and terminators define nothing.
+fn definesValue(insn: *ir.InstructionListNode, text: []const u8) bool {
+    var buf: [32]u8 = undefined;
+    const def = std.fmt.bufPrint(&buf, "v{d} = ", .{insn.id}) catch return false;
+    return std.mem.startsWith(u8, text, def);
 }
 
 /// `; path:line:column`, or `; -` for an instruction with no source position.
@@ -502,4 +532,25 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             }
         },
     }
+}
+
+test "--types puts each value's type in a column, and nothing on a store" {
+    const mem = std.testing.allocator;
+    const cfg = try function_mod.compileScope(mem, "<types:test>", "a = [1]; a[0] = 2; a");
+    defer cfg.deinit();
+
+    var out: std.Io.Writer.Allocating = .init(mem);
+    defer out.deinit();
+    try printHir(cfg, mem, .{ .types = true }, &out.writer);
+
+    var saw_array = false;
+    var lines = std.mem.splitScalar(u8, out.written(), '\n');
+    while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, "= new_array") != null) {
+            try std.testing.expect(std.mem.endsWith(u8, line, "; {array} exactly Array"));
+            saw_array = true;
+        }
+        if (std.mem.indexOf(u8, line, "aset ") != null) try std.testing.expect(std.mem.indexOf(u8, line, ";") == null);
+    }
+    try std.testing.expect(saw_array);
 }
