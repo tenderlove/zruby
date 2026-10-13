@@ -87,14 +87,47 @@ pub const Atom = enum {
     io,
     cref,
     block,
+
+    /// The builtin class every value of this atom is an instance of, if there is one.
+    pub fn className(atom: Atom) ?[]const u8 {
+        return switch (atom) {
+            .fixnum, .bignum => "Integer",
+            .flonum => "Float",
+            .symbol => "Symbol",
+            .nil => "NilClass",
+            .true_ => "TrueClass",
+            .false_ => "FalseClass",
+            .string => "String",
+            .array => "Array",
+            .hash => "Hash",
+            else => null,
+        };
+    }
 };
 
 pub const Atoms = std.EnumSet(Atom);
 
 const falsy: Atoms = .initMany(&.{ .nil, .false_ });
 
+/// What the compiler knows about a value: its representation, as atoms a guard can
+/// check, and the class it is an instance of, by name.
 pub const TypeSet = struct {
     atoms: Atoms,
+    /// Only what the atoms can't already say; `className` reads the atoms first.
+    class: Class = .any,
+
+    pub const Class = union(enum) {
+        any,
+        /// This class, or a subclass of it.
+        inexact: []const u8,
+
+        fn eql(a: Class, b: Class) bool {
+            return switch (a) {
+                .any => b == .any,
+                .inexact => |x| b == .inexact and std.mem.eql(u8, x, b.inexact),
+            };
+        }
+    };
 
     /// Nothing reaches this value.
     pub const bottom: TypeSet = .{ .atoms = .empty };
@@ -121,23 +154,66 @@ pub const TypeSet = struct {
         return self.atoms.bits.mask;
     }
 
+    pub fn withClass(self: TypeSet, name: []const u8) TypeSet {
+        return init(self.atoms, .{ .inexact = name });
+    }
+
+    /// Keeps `class` only where the atoms don't imply one, so equal facts compare equal.
+    fn init(atoms: Atoms, known: Class) TypeSet {
+        const set: TypeSet = .{ .atoms = atoms };
+        return if (set.isBottom() or set.atomClass() != null) set else .{ .atoms = atoms, .class = known };
+    }
+
+    /// The class every value here is an instance of, a subclass's instance included.
+    pub fn className(self: TypeSet) ?[]const u8 {
+        if (self.isBottom()) return null;
+        if (self.atomClass()) |name| return name;
+        return switch (self.class) {
+            .any => null,
+            .inexact => |name| name,
+        };
+    }
+
+    /// The one builtin class every atom belongs to, if there is one.
+    fn atomClass(self: TypeSet) ?[]const u8 {
+        if (self.isBottom()) return null;
+        var name: ?[]const u8 = null;
+        var it = self.atoms.iterator();
+        while (it.next()) |a| {
+            const this = a.className() orelse return null;
+            if (name) |n| if (!std.mem.eql(u8, n, this)) return null;
+            name = this;
+        }
+        return name;
+    }
+
     /// Widening: the dataflow join, used where two paths merge.
     pub fn meet(self: TypeSet, other: TypeSet) TypeSet {
-        return .{ .atoms = self.atoms.unionWith(other.atoms) };
+        if (self.isBottom()) return other;
+        if (other.isBottom()) return self;
+        const a = self.className();
+        const b = other.className();
+        const same = a != null and b != null and std.mem.eql(u8, a.?, b.?);
+        return init(self.atoms.unionWith(other.atoms), if (same) .{ .inexact = a.? } else .any);
     }
 
     /// Narrowing, used where a guard proves something. Disjoint sets give
     /// `bottom`, which is the honest answer: the guard cannot be reached.
     pub fn intersect(self: TypeSet, other: TypeSet) TypeSet {
-        return .{ .atoms = self.atoms.intersectWith(other.atoms) };
+        return init(self.atoms.intersectWith(other.atoms), if (other.class == .any) self.class else other.class);
     }
 
     pub fn without(self: TypeSet, other: TypeSet) TypeSet {
-        return .{ .atoms = self.atoms.differenceWith(other.atoms) };
+        return init(self.atoms.differenceWith(other.atoms), self.class);
     }
 
     pub fn eql(self: TypeSet, other: TypeSet) bool {
-        return self.atoms.eql(other.atoms);
+        return self.atoms.eql(other.atoms) and self.class.eql(other.class);
+    }
+
+    /// Every atom: a guard on it checks nothing at run time.
+    pub fn hasEveryAtom(self: TypeSet) bool {
+        return self.atoms.eql(.full);
     }
 
     pub fn contains(self: TypeSet, atom: Atom) bool {
@@ -170,7 +246,7 @@ pub const TypeSet = struct {
 
     /// What's left once a truthiness test passes.
     pub fn withoutFalsy(self: TypeSet) TypeSet {
-        return .{ .atoms = self.atoms.differenceWith(falsy) };
+        return init(self.atoms.differenceWith(falsy), self.class);
     }
 
     pub fn definitelyFalsy(self: TypeSet) bool {
@@ -187,6 +263,7 @@ pub const TypeSet = struct {
             first = false;
         }
         try w.print("}}", .{});
+        if (self.class == .inexact) try w.print(" {s}", .{self.class.inexact});
     }
 };
 

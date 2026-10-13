@@ -6180,6 +6180,32 @@ test "a predicate-less case tests each condition's own truthiness" {
     ));
 }
 
+test "a splatted when condition matches any of its elements" {
+    const mem = testing.allocator;
+
+    try testing.expectEqual(Value.fromInt(20), try evalSource(mem,
+        \\ ary = [1, 2]
+        \\ case 2
+        \\ when :x, *[] then 10
+        \\ when :y, *ary then 20
+        \\ else 30
+        \\ end
+    ));
+    try testing.expectEqual(Value.fromInt(10), try evalSource(mem,
+        \\ case 5
+        \\ when *(1..10) then 10
+        \\ else 30
+        \\ end
+    ));
+    try testing.expectEqual(Value.fromInt(20), try evalSource(mem,
+        \\ case
+        \\ when *[nil, false] then 10
+        \\ when false, *[nil, 1] then 20
+        \\ else 30
+        \\ end
+    ));
+}
+
 test "a case/when arm that returns contributes no phi operand" {
     const mem = testing.allocator;
 

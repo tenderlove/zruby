@@ -35,7 +35,8 @@ fn atomForLayout(layout: Layout) ?Atom {
 }
 
 pub const ReturnRule = struct {
-    recv: Atom,
+    /// The class a static call binds to, which is the only kind of call a rule types.
+    class: []const u8,
     name: []const u8,
     /// Arguments the overload requires, and the most it accepts — null for a
     /// `*rest` parameter.
@@ -51,10 +52,10 @@ pub const ReturnTable = struct {
     /// Answering with the first match would be unsound: `Array#*` is
     /// `(Integer) -> Array | (String) -> String`, two rules at the same arity,
     /// and which one runs turns on an argument type this table does not record.
-    pub fn get(self: ReturnTable, recv: Atom, name: []const u8, argc: usize) ?TypeSet {
+    pub fn get(self: ReturnTable, class: []const u8, name: []const u8, argc: usize) ?TypeSet {
         var result: ?TypeSet = null;
         for (self.rules) |r| {
-            if (r.recv != recv or !std.mem.eql(u8, r.name, name)) continue;
+            if (!std.mem.eql(u8, r.class, class) or !std.mem.eql(u8, r.name, name)) continue;
             if (argc < r.min_arity) continue;
             if (r.max_arity) |max| if (argc > max) continue;
             result = (result orelse TypeSet.bottom).meet(r.result);
@@ -90,21 +91,6 @@ const class_atoms = std.StaticStringMap(TypeSet).initComptime(.{
     .{ "Hash", TypeSet.initOne(.hash) },
 });
 
-pub fn classNameForAtom(atom: Atom) ?[]const u8 {
-    return switch (atom) {
-        .fixnum, .bignum => "Integer",
-        .flonum => "Float",
-        .symbol => "Symbol",
-        .nil => "NilClass",
-        .true_ => "TrueClass",
-        .false_ => "FalseClass",
-        .string => "String",
-        .array => "Array",
-        .hash => "Hash",
-        else => null,
-    };
-}
-
 pub fn typeSetForRbsName(name: []const u8) ?TypeSet {
     // `bool` is not one class, and RBS writes `nil` for NilClass's one instance.
     if (std.mem.eql(u8, name, "bool")) return .initMany(&.{ .true_, .false_ });
@@ -123,28 +109,22 @@ pub fn typeSetForRbsName(name: []const u8) ?TypeSet {
 /// `rbs_signatures` stays a faithful record of what was actually annotated.
 const annotated_rules = rules: {
     @setEvalBranchQuota(100_000);
-    // A class of more than one atom gets a rule for each.
-    var buf: [rbs.signatures.len * @typeInfo(Atom).@"enum".field_names.len]ReturnRule = undefined;
+    var buf: [rbs.signatures.len]ReturnRule = undefined;
     var len: usize = 0;
 
     for (rbs.signatures) |sig| {
-        const recvs = typeSetForClassName(sig.class) orelse continue;
-
         var result: TypeSet = .bottom;
         for (sig.returns) |name| {
             result = result.meet(typeSetForRbsName(name) orelse break);
         } else {
-            var it = recvs.atoms.iterator();
-            while (it.next()) |recv| {
-                buf[len] = .{
-                    .recv = recv,
-                    .name = sig.method,
-                    .min_arity = sig.min_arity,
-                    .max_arity = sig.max_arity,
-                    .result = result,
-                };
-                len += 1;
-            }
+            buf[len] = .{
+                .class = sig.class,
+                .name = sig.method,
+                .min_arity = sig.min_arity,
+                .max_arity = sig.max_arity,
+                .result = result,
+            };
+            len += 1;
         }
     }
 
@@ -153,7 +133,7 @@ const annotated_rules = rules: {
 
 pub const builtin_return_types: ReturnTable = .{ .rules = &annotated_rules };
 
-fn trustedCallType(insn: *Insn, types: []const TypeSet, returns: ReturnTable) ?TypeSet {
+fn staticCallType(insn: *Insn, types: []const TypeSet, returns: ReturnTable) ?TypeSet {
     const call = switch (insn.data) {
         .call => |c| c,
         else => return null,
@@ -163,34 +143,15 @@ fn trustedCallType(insn: *Insn, types: []const TypeSet, returns: ReturnTable) ?T
     if (call.block != null) return null;
     if (!returns.hasName(call.name)) return null;
 
-    const recv = types[call.recv.resolve().id];
-    if (recv.isBottom()) return .bottom;
+    if (types[call.recv.resolve().id].isBottom()) return .bottom;
     // A dispatched call runs whatever the program defined last, which the rule knows
     // nothing about.
-    if (call.flags.static == null) return .top;
-    var result: TypeSet = .bottom;
-    var it = recv.atoms.iterator();
-    while (it.next()) |a| result = result.meet(returns.get(a, call.name, call.params.len) orelse return .top);
-    return result;
+    const class = call.flags.static orelse return .top;
+    return returns.get(class, call.name, call.params.len) orelse .top;
 }
 
-/// The one builtin class every atom in `set` belongs to, if there is one.
-fn atomClass(set: TypeSet) ?[]const u8 {
-    if (set.isBottom()) return null;
-    var name: ?[]const u8 = null;
-    var it = set.atoms.iterator();
-    while (it.next()) |a| {
-        const class = classNameForAtom(a) orelse return null;
-        if (name) |n| if (!std.mem.eql(u8, n, class)) return null;
-        name = class;
-    }
-    return name;
-}
-
-fn transfer(insn: *Insn, types: []const TypeSet, trusted: bool, returns: ReturnTable) TypeSet {
-    if (trusted) {
-        if (trustedCallType(insn, types, returns)) |t| return t;
-    }
+fn transfer(insn: *Insn, types: []const TypeSet, returns: ReturnTable) TypeSet {
+    if (staticCallType(insn, types, returns)) |t| return t;
     return switch (insn.data) {
         .alen, .loadi, .fixsign => .initOne(.fixnum),
         .loadbig => .initOne(.bignum),
@@ -214,7 +175,8 @@ fn transfer(insn: *Insn, types: []const TypeSet, trusted: bool, returns: ReturnT
         .escape_env => .top,
         .escape_block => |x| types[x.block.resolve().id],
         .loadcref => .initOne(.cref),
-        .loadfrozencore => .initOne(.object),
+        .loadfrozencore => TypeSet.initOne(.object).withClass(frozen_core),
+        .newrange => TypeSet.top.withClass("Range"),
         .loadrootcbase => .initOne(.class),
         // The interpreter dispatches on this same table.
         .invokebuiltin => |x| primitive.table[x.index].returns,
@@ -241,7 +203,6 @@ fn transfer(insn: *Insn, types: []const TypeSet, trusted: bool, returns: ReturnT
         // packed CallInfo, and nothing asks it for a type.
         .loadblock,
         .param_layout,
-        .newrange,
         .aset,
         .aget,
         .hset,
@@ -279,78 +240,9 @@ fn transfer(insn: *Insn, types: []const TypeSet, trusted: bool, returns: ReturnT
     };
 }
 
-/// The class a value is an instance of, by name: a subclass's instance counts, since a
-/// builtin binds to the class it was written against. Apart from `TypeSet`, which is
-/// about representation and has no atom for most classes.
-pub const ClassFact = union(enum) {
-    bottom,
-    class: []const u8,
-    top,
+const frozen_core = "RubyVM::FrozenCore";
 
-    pub fn join(a: ClassFact, b: ClassFact) ClassFact {
-        return switch (a) {
-            .bottom => b,
-            .top => .top,
-            .class => |x| switch (b) {
-                .bottom => a,
-                .top => .top,
-                .class => |y| if (std.mem.eql(u8, x, y)) a else .top,
-            },
-        };
-    }
-
-    pub fn eql(a: ClassFact, b: ClassFact) bool {
-        return switch (a) {
-            .class => |x| b == .class and std.mem.eql(u8, x, b.class),
-            else => std.meta.activeTag(a) == std.meta.activeTag(b),
-        };
-    }
-
-    pub fn name(self: ClassFact) ?[]const u8 {
-        return if (self == .class) self.class else null;
-    }
-};
-
-fn classTransfer(insn: *Insn, types: []const TypeSet, classes: []const ClassFact) ClassFact {
-    if (types[insn.id].isBottom()) return .bottom;
-    if (atomClass(types[insn.id])) |name| return .{ .class = name };
-    return switch (insn.data) {
-        .guardtype => |x| if (x.class) |name| .{ .class = name } else classes[x.in.resolve().id],
-        .checktype => |x| classes[x.in.resolve().id],
-        .newrange => .{ .class = "Range" },
-        .phi => |p| {
-            var fact: ClassFact = .bottom;
-            for (p.params.items) |param| fact = fact.join(classes[param.resolve().id]);
-            return fact;
-        },
-        else => .top,
-    };
-}
-
-/// `types` is `analyze`'s finished answer, which some classes are read off.
-pub fn analyzeClasses(mem: std.mem.Allocator, rpo: []const *BasicBlock, types: []const TypeSet) ![]ClassFact {
-    const classes = try mem.alloc(ClassFact, types.len);
-    @memset(classes, .bottom);
-
-    var changed = true;
-    while (changed) {
-        changed = false;
-        for (rpo) |block| {
-            var it = block.instructionIter(.{});
-            while (it.next()) |insn| {
-                const next = classTransfer(insn, types, classes);
-                if (!next.eql(classes[insn.id])) {
-                    classes[insn.id] = next;
-                    changed = true;
-                }
-            }
-        }
-    }
-
-    return classes;
-}
-
-pub fn analyze(mem: std.mem.Allocator, rpo: []const *BasicBlock, insn_count: u64, trusted: bool, returns: ReturnTable) ![]TypeSet {
+pub fn analyze(mem: std.mem.Allocator, rpo: []const *BasicBlock, insn_count: u64, returns: ReturnTable) ![]TypeSet {
     const types = try mem.alloc(TypeSet, insn_count);
     @memset(types, .bottom);
 
@@ -360,7 +252,7 @@ pub fn analyze(mem: std.mem.Allocator, rpo: []const *BasicBlock, insn_count: u64
         for (rpo) |block| {
             var it = block.instructionIter(.{});
             while (it.next()) |insn| {
-                const next = transfer(insn, types, trusted, returns);
+                const next = transfer(insn, types, returns);
                 if (!next.eql(types[insn.id])) {
                     types[insn.id] = next;
                     changed = true;
@@ -416,7 +308,7 @@ pub fn narrowBranches(arena: std.mem.Allocator, rpo: []const *BasicBlock, types:
         const set = types[value.id];
         const narrow = set.withoutFalsy();
         // `top` would guard nearly everything for nothing a fold can use.
-        if (set.eql(.top) or narrow.eql(set) or narrow.isBottom()) continue;
+        if (set.hasEveryAtom() or narrow.eql(set) or narrow.isBottom()) continue;
 
         var guard: ?*Insn = null;
         for (rpo) |ub| {
@@ -472,7 +364,7 @@ fn newGuard(arena: std.mem.Allocator, branch: *BasicBlock, value: *Insn, types: 
     return guard;
 }
 
-pub fn fold(rpo: []const *BasicBlock, types: []const TypeSet, classes: []const ClassFact, trusted: bool) usize {
+pub fn fold(rpo: []const *BasicBlock, types: []const TypeSet, trusted: bool) usize {
     var folded: usize = 0;
 
     for (rpo) |block| {
@@ -513,16 +405,19 @@ pub fn fold(rpo: []const *BasicBlock, types: []const TypeSet, classes: []const C
                     }
                 },
                 .call => |call| {
-                    // Only do call folding on trusted code (code that ignores monkey patches)
-                    if (!trusted) continue;
+                    const class = types[call.recv.resolve().id].className();
                     // A builtin's own call into a builtin class, like CRuby's C calling
-                    // `str_strlen` rather than dispatching `length`.
-                    if (call.flags.static == null and !call.flags.super and !call.flags.dispatch) {
-                        if (classes[call.recv.resolve().id].name()) |class| {
-                            insn.data.call.flags.static = class;
+                    // `str_strlen` rather than dispatching `length`. The compiler's
+                    // FrozenCore helpers bind the same way from any code.
+                    const binds = trusted or (class != null and std.mem.eql(u8, class.?, frozen_core));
+                    if (binds and call.flags.static == null and !call.flags.super and !call.flags.dispatch) {
+                        if (class) |name| {
+                            insn.data.call.flags.static = name;
                             folded += 1;
                         }
                     }
+                    // Only do call folding on trusted code (code that ignores monkey patches)
+                    if (!trusted) continue;
                     if (call.block != null) continue;
                     const kind = call_folds.get(call.name) orelse continue;
 
@@ -717,33 +612,32 @@ test "the return table is the builtins' RBS annotations" {
     try std.testing.expect(table.rules.len > 0);
 
     // `Integer#succ` and `#pred` are `#:` lines above Ruby methods in
-    // `numeric.rb`, and answer either kind of Integer, whichever kind asks.
+    // `numeric.rb`, and answer either kind of Integer.
     // `Array#length` and `String#length` are `@rbs!` members, because both are
     // defined in Zig and have no `def` to sit above, and promise a `fix`.
     const integer: TypeSet = .initMany(&.{ .fixnum, .bignum });
-    try std.testing.expect(table.get(.fixnum, "succ", 0).?.eql(integer));
-    try std.testing.expect(table.get(.bignum, "succ", 0).?.eql(integer));
-    try std.testing.expect(table.get(.fixnum, "pred", 0).?.eql(integer));
-    try std.testing.expect(table.get(.array, "length", 0).?.isOnly(.fixnum));
-    try std.testing.expect(table.get(.string, "length", 0).?.isOnly(.fixnum));
+    try std.testing.expect(table.get("Integer", "succ", 0).?.eql(integer));
+    try std.testing.expect(table.get("Integer", "pred", 0).?.eql(integer));
+    try std.testing.expect(table.get("Array", "length", 0).?.isOnly(.fixnum));
+    try std.testing.expect(table.get("String", "length", 0).?.isOnly(.fixnum));
 
     // `-> bool` is two atoms, so it proves neither `true` nor `false` — and is
     // still enough to decide truthiness, which is the question folds ask.
-    const predicate = table.get(.fixnum, "zero?", 0).?;
+    const predicate = table.get("Integer", "zero?", 0).?;
     try std.testing.expect(predicate.eql(.initMany(&.{ .true_, .false_ })));
     try std.testing.expect(!predicate.definitelyTruthy());
 
     // `Integer#+` is overloads at one arity — `(Integer) -> Integer`,
     // `(Float) -> Float`, and Rational and Complex through `coerce` — and the
     // last two are only ever results, so they are plain objects.
-    try std.testing.expect(table.get(.fixnum, "+", 1).?.eql(.initMany(&.{ .fixnum, .bignum, .flonum, .object })));
+    try std.testing.expect(table.get("Integer", "+", 1).?.eql(.initMany(&.{ .fixnum, .bignum, .flonum, .object })));
 }
 
 test "a rule answers only at the arity it was annotated at" {
     // `String#length` is `() -> Integer`. A one-argument `length` is a different
     // method, and a table that answered for it would be guessing.
-    try std.testing.expect(builtin_return_types.get(.string, "length", 0) != null);
-    try std.testing.expect(builtin_return_types.get(.string, "length", 1) == null);
+    try std.testing.expect(builtin_return_types.get("String", "length", 0) != null);
+    try std.testing.expect(builtin_return_types.get("String", "length", 1) == null);
 }
 
 test "the table answers with every overload a call could reach" {
@@ -752,31 +646,32 @@ test "the table answers with every overload a call could reach" {
     // nothing the table records says which one a given call runs.
     const table: ReturnTable = .{
         .rules = &.{
-            .{ .recv = .array, .name = "*", .min_arity = 1, .max_arity = 1, .result = .initOne(.array) },
-            .{ .recv = .array, .name = "*", .min_arity = 1, .max_arity = 1, .result = .initOne(.string) },
+            .{ .class = "Array", .name = "*", .min_arity = 1, .max_arity = 1, .result = .initOne(.array) },
+            .{ .class = "Array", .name = "*", .min_arity = 1, .max_arity = 1, .result = .initOne(.string) },
             // A `*rest` overload: no upper bound, so no arity can miss it.
-            .{ .recv = .array, .name = "pack", .min_arity = 0, .max_arity = null, .result = .initOne(.string) },
+            .{ .class = "Array", .name = "pack", .min_arity = 0, .max_arity = null, .result = .initOne(.string) },
         },
     };
 
-    try std.testing.expect(table.get(.array, "*", 1).?.eql(.initMany(&.{ .array, .string })));
-    try std.testing.expect(table.get(.array, "*", 0) == null);
-    try std.testing.expect(table.get(.array, "pack", 7).?.isOnly(.string));
-    // The receiver is part of the key, not just the name.
-    try std.testing.expect(table.get(.string, "*", 1) == null);
+    try std.testing.expect(table.get("Array", "*", 1).?.eql(.initMany(&.{ .array, .string })));
+    try std.testing.expect(table.get("Array", "*", 0) == null);
+    try std.testing.expect(table.get("Array", "pack", 7).?.isOnly(.string));
+    // The class is part of the key, not just the name.
+    try std.testing.expect(table.get("String", "*", 1) == null);
 }
 
-test "an annotation the lattice has no element for is dropped, not widened" {
-    // `Object#nil?` is annotated in `nilclass.rb` and deliberately absent from
-    // the table: every plain object is `.object`, so the rule would also claim a
-    // subclass that overrode the method.
-    try std.testing.expect(typeSetForClassName("Object") == null);
-    try std.testing.expect(builtin_return_types.get(.object, "nil?", 0) == null);
-
-    // The same goes for a return type with no atom. Dropping leaves the call at
-    // ⊤, which is where `transfer`'s `.call` arm already had it.
+test "a return type the lattice has no element for is dropped, not widened" {
+    // Dropping leaves the call at ⊤, which is where `transfer`'s `.call` arm
+    // already had it.
     try std.testing.expect(typeSetForRbsName("untyped") == null);
     try std.testing.expect(typeSetForRbsName("self") == null);
+}
+
+test "a class with no atom of its own still has rules" {
+    // Rules are keyed by the class a static call binds to, not by what its
+    // instances look like, so FrozenCore's helpers are typed like Array's methods.
+    try std.testing.expect(typeSetForClassName("RubyVM::FrozenCore") == null);
+    try std.testing.expect(builtin_return_types.get("RubyVM::FrozenCore", "coerce_to_a", 1).?.isOnly(.array));
 }
 
 test "a type guard narrows by intersection rather than overwriting" {

@@ -8,6 +8,7 @@ const heap_ssa = @import("heap_ssa.zig");
 const Scope = @import("scope.zig").Scope;
 const Value = @import("../value.zig").Value;
 const vm_interp = @import("../backends/vm/interpreter.zig");
+const RISeq = @import("../iseq.zig").RISeq;
 const lir = @import("../backends/vm/lir.zig");
 const Runtime = @import("../runtime.zig").Runtime;
 const Function = function.Function;
@@ -92,7 +93,11 @@ pub const Compiler = struct {
         };
         defer cfg.deinit();
 
-        return try vm_interp.encode(allocator, rt, cfg);
+        const scope = rt.newScope();
+        defer scope.release();
+        const iseq = scope.holdRef(try vm_interp.encode(allocator, rt, cfg));
+        vm_interp.link(rt, iseq.get().cast(RISeq));
+        return iseq.get();
     }
 
     pub fn compileCFG(alloc: std.mem.Allocator, code: []const u8, path: []const u8) !*Function {
@@ -2036,7 +2041,8 @@ pub const Compiler = struct {
         }
 
         if (self_types != null or self_class != null) {
-            const grd = try scope.pushSelfGuard(self_raw, self_types orelse .top, self_class);
+            const types = self_types orelse TypeSet.top;
+            const grd = try scope.pushGuardType(self_raw, if (self_class) |name| types.withClass(name) else types);
             try scope.writeVariable("self", scope.currentBlock(), grd);
         }
 
@@ -2209,10 +2215,20 @@ pub const Compiler = struct {
             try arms.append(cc.allocator, .{ .block = arm, .clause = when });
 
             for (when.*.conditions.nodes[0..when.*.conditions.size]) |test_node| {
-                // `when *arr` tests each element in turn, which needs a run-time loop
-                // over the splat — CRuby hides one inside `checkmatch`. This desugar
-                // has no loop to put it in.
-                if (test_node.*.type == c.PM_SPLAT_NODE) return cc.notImplemented(test_node, null);
+                if (test_node.*.type == c.PM_SPLAT_NODE) {
+                    const splat: *const c.pm_splat_node_t = @ptrCast(test_node);
+                    const ary = try cc.compileNode(scope, splat.*.expression orelse return cc.notImplemented(test_node, null));
+                    const fcore = try scope.pushLoadFrozenCore();
+                    const matched = if (pred) |p|
+                        try scope.pushCall(fcore, "case_splat_eqq", &.{ ary, p })
+                    else
+                        try scope.pushCall(fcore, "case_splat_test", &.{ary});
+                    const next = try scope.newBlock();
+                    try scope.pushCond(try scope.pushTest(matched), arm, next);
+                    try scope.sealBlock(next);
+                    scope.setCurrentBlock(next);
+                    continue;
+                }
 
                 const val = try cc.compileNode(scope, test_node);
                 if (pred) |p| {

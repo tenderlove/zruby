@@ -134,7 +134,6 @@ test_insns.rb:f8c53a5176f31ef0 test_insns.rb:473
 test_insns.rb:c19028b57a6c6b3b test_insns.rb:473
 test_insns.rb:1d246f63167cb7dd test_insns.rb:473
 test_insns.rb:f100a97584d31f2f test_insns.rb:473
-test_insns.rb:0cf807120aedccca test_insns.rb:473
 test_insns.rb:d325c2f8721e10fc test_insns.rb:473
 test_insns.rb:333adc5c85d8e7b4 test_insns.rb:473
 test_insns.rb:d4ac31324ba89c94 test_insns.rb:473
@@ -238,10 +237,6 @@ test_proc.rb:324e27bccec010c4 test_proc.rb:446
 test_proc.rb:0bb56af0aaf14488 test_proc.rb:454
 test_proc.rb:2d945ad6614a1135 test_proc.rb:461
 test_struct.rb:aec1444498b5ced4 test_struct.rb:1
-test_syntax.rb:c6ed207f03547831 test_syntax.rb:116
-test_syntax.rb:617f659deb6029dd test_syntax.rb:125
-test_syntax.rb:c0f13ce92358fbc0 test_syntax.rb:134
-test_syntax.rb:c4ede198101ad2e6 test_syntax.rb:145
 test_syntax.rb:5cff1d7d09366024 test_syntax.rb:156
 test_syntax.rb:b61cc35bdb74e82c test_syntax.rb:233
 test_syntax.rb:c94ac564a20ab77a test_syntax.rb:251
@@ -249,13 +244,6 @@ test_syntax.rb:cc7d6d670c38eb05 test_syntax.rb:270
 test_syntax.rb:50d00e9b4b0b854d test_syntax.rb:279
 test_syntax.rb:e4dea079172eda1d test_syntax.rb:293
 test_syntax.rb:e72042990bb80ffb test_syntax.rb:326
-test_syntax.rb:5e1d36f2d81322eb test_syntax.rb:422
-test_syntax.rb:a92ff9dde0e2089a test_syntax.rb:439
-test_syntax.rb:e3b0f5b32da26853 test_syntax.rb:448
-test_syntax.rb:de8241d880435c2d test_syntax.rb:457
-test_syntax.rb:fce5b1f772a92fd0 test_syntax.rb:468
-test_syntax.rb:681387303d68931b test_syntax.rb:477
-test_syntax.rb:cb312b3a0ad0c88a test_syntax.rb:486
 test_syntax.rb:8c0b9bd57eb646b5 test_syntax.rb:531
 test_syntax.rb:212605bee7988d45 test_syntax.rb:531
 test_syntax.rb:ee1ac49f351b4d37 test_syntax.rb:531
@@ -272,7 +260,6 @@ test_syntax.rb:8cf1c75aee1bb96b test_syntax.rb:592
 test_syntax.rb:034f5d919d58c2c2 test_syntax.rb:600
 test_syntax.rb:0f2e62c23f91d386 test_syntax.rb:607
 test_syntax.rb:2e1496522ff3b45a test_syntax.rb:614
-test_syntax.rb:d961917441deda2e test_syntax.rb:618
 test_syntax.rb:ec0441b55ca58f3c test_syntax.rb:630
 test_syntax.rb:e4f011286b201b07 test_syntax.rb:773
 test_syntax.rb:0171680b6d8b44ea test_syntax.rb:775

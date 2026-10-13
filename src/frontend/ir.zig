@@ -572,13 +572,12 @@ pub const Instruction = union(InstructionName) {
         types: TypeSet,
     },
 
-    /// Asserts `in` is one of `types`. A builtin method's `self` guard also names the
-    /// class `in` is an instance of, which nothing checks: only that class's methods
-    /// are ever run on it.
+    /// Asserts `in` is one of `types`'s atoms. A builtin method's `self` guard also
+    /// names the class `in` is an instance of, which nothing checks: only that
+    /// class's methods are ever run on it.
     guardtype: struct {
         in: *Insn,
         types: TypeSet,
-        class: ?[]const u8 = null,
     },
 
     /// A `guardtype` that raises instead of asserting

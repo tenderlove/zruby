@@ -1,4 +1,5 @@
 class RubyVM::FrozenCore
+  #: (untyped) -> Array
   def coerce_to_ary obj
     if Primitive.rb_respond_to(obj, :to_ary)
       res = obj.to_ary
@@ -17,6 +18,7 @@ class RubyVM::FrozenCore
   # Coerce a splat argument (`foo(*obj)`) to an Array, following the `to_a`
   # rules: an object with `to_a` must return an Array, otherwise the value is
   # wrapped in a one-element Array.
+  #: (untyped) -> Array
   def coerce_to_a obj
     if Primitive.rb_respond_to(obj, :to_a)
       res = obj.to_a
@@ -30,6 +32,7 @@ class RubyVM::FrozenCore
     end
   end
 
+  #: (untyped) -> String
   def coerce_to_str obj
     unless Primitive.rb_respond_to(obj, :to_str)
       desc = obj.nil? || obj == true || obj == false ? obj.inspect : obj.class
@@ -42,6 +45,7 @@ class RubyVM::FrozenCore
     res
   end
 
+  #: (untyped) -> Array
   def coerce_to_array obj
     unless Primitive.rb_respond_to(obj, :to_ary)
       desc = obj.nil? || obj == true || obj == false ? obj.inspect : obj.class
@@ -54,6 +58,7 @@ class RubyVM::FrozenCore
     res
   end
 
+  #: (untyped) -> fix
   def coerce_to_long obj
     if obj.is_a?(Float)
       i = obj.to_i
@@ -72,6 +77,7 @@ class RubyVM::FrozenCore
     res
   end
 
+  #: (untyped) -> Proc
   def coerce_to_block obj
     unless Primitive.rb_respond_to(obj, :to_proc)
       raise TypeError, "no implicit conversion of #{obj.class} into Proc"
@@ -83,10 +89,34 @@ class RubyVM::FrozenCore
     res
   end
 
+  #: (untyped, untyped) -> bool
+  def case_splat_eqq ary, target
+    ary = coerce_to_a(ary)
+    i = 0
+    while i < ary.length
+      return true if ary[i] === target
+      i += 1
+    end
+    false
+  end
+
+  #: (untyped) -> bool
+  def case_splat_test ary
+    ary = coerce_to_a(ary)
+    i = 0
+    while i < ary.length
+      return true if ary[i]
+      i += 1
+    end
+    false
+  end
+
+  #: () { () -> untyped } -> untyped
   def eval_inline
     yield
   end
 
+  #: (String) -> bot
   def raise_syntax_error msg
     raise SyntaxError, msg
   end

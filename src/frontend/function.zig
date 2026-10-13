@@ -10,6 +10,7 @@ const memory_ssa = @import("memory_ssa.zig");
 const source = @import("../source.zig");
 const heap_ssa = @import("heap_ssa.zig");
 const type_lattice = @import("type_lattice.zig");
+const TypeSet = type_lattice.TypeSet;
 const dominators = @import("dominators.zig");
 const primitive = @import("../primitive.zig");
 const BitMap = std.DynamicBitSetUnmanaged;
@@ -512,11 +513,9 @@ pub const Function = struct {
 
     fn foldTypeTests(mem: std.mem.Allocator, arena: std.mem.Allocator, rpo: []const *BasicBlock, trusted: bool, dom: *const dominators.DominatorTree) !usize {
         const insn_count = try numberInsns(rpo);
-        const types = try type_lattice.analyze(mem, rpo, insn_count, trusted, type_lattice.builtin_return_types);
+        const types = try type_lattice.analyze(mem, rpo, insn_count, type_lattice.builtin_return_types);
         defer mem.free(types);
-        const classes = try type_lattice.analyzeClasses(mem, rpo, types);
-        defer mem.free(classes);
-        const folded = type_lattice.fold(rpo, types, classes, trusted);
+        const folded = type_lattice.fold(rpo, types, trusted);
         // After the fold, which reads `types` by id and would miss a new guard's.
         const narrowed = if (trusted) try type_lattice.narrowBranches(arena, rpo, types, dom) else 0;
         return folded + narrowed;
@@ -781,10 +780,8 @@ pub const Function = struct {
 
     fn inlineOne(self: *Function, map: *const ClassTable, nesting: []const u8) !bool {
         const insn_count = try numberInsns(self.blocks);
-        const types = try type_lattice.analyze(self.mem, self.blocks, insn_count, self.trusted, type_lattice.builtin_return_types);
+        const types = try type_lattice.analyze(self.mem, self.blocks, insn_count, type_lattice.builtin_return_types);
         defer self.mem.free(types);
-        const classes = try type_lattice.analyzeClasses(self.mem, self.blocks, types);
-        defer self.mem.free(classes);
 
         for (self.blocks) |bb| {
             if (bb.handler != null) continue; // TODO: site inside begin / rescue
@@ -792,7 +789,7 @@ pub const Function = struct {
             while (it.next()) |insn| {
                 switch (insn.data) {
                     .call => |c| {
-                        const callee = self.findCallee(map, nesting, insn, classes) orelse continue;
+                        const callee = self.findCallee(map, nesting, insn, types) orelse continue;
                         try self.splice(bb, insn, callee, .{ .self = c.recv, .args = c.params, .block = c.block });
                     },
                     .invokeblock => |ib| {
@@ -1111,7 +1108,7 @@ pub const Function = struct {
         for (self.blocks) |bb| {
             var it = bb.instructionIter(.{});
             while (it.next()) |insn| {
-                if (insn.alias != null or insn.data != .guardtype or !insn.data.guardtype.types.eql(.top)) continue;
+                if (insn.alias != null or insn.data != .guardtype or !insn.data.guardtype.types.hasEveryAtom()) continue;
                 insn.alias = insn.data.guardtype.in.resolve();
                 dropped = true;
             }
@@ -1142,7 +1139,7 @@ pub const Function = struct {
     const max_inline_blocks = 64;
 
     /// The method `insn` statically reaches, if it's one we can splice in.
-    fn findCallee(self: *Function, map: *const ClassTable, nesting: []const u8, insn: *Insn, classes: []const type_lattice.ClassFact) ?*Function {
+    fn findCallee(self: *Function, map: *const ClassTable, nesting: []const u8, insn: *Insn, types: []const TypeSet) ?*Function {
         const call = insn.data.call;
         const f = call.flags;
         // A `dispatch` site wants whatever the receiver's class defines, which no
@@ -1155,7 +1152,7 @@ pub const Function = struct {
             if (made.data != .makeblock or breaks(made.data.makeblock.func)) return null;
         }
 
-        const class_name = classes[call.recv.resolve().id].name() orelse return null;
+        const class_name = types[call.recv.resolve().id].className() orelse return null;
         const methods = map.get(class_name) orelse return null;
         const callee = methods.get(call.name) orelse return null;
         if (callee == self or !takesArgs(callee.arity, call.params.len)) return null;
@@ -2364,14 +2361,12 @@ test "next jumps to the loop header" {
 /// What `findCallee` returns for the first call named `name` in `caller`.
 fn testFindCallee(mem: std.mem.Allocator, map: *const Function.ClassTable, nesting: []const u8, caller: *Function, name: []const u8) !?*Function {
     const insn_count = try Function.numberInsns(caller.blocks);
-    const types = try type_lattice.analyze(mem, caller.blocks, insn_count, caller.trusted, type_lattice.builtin_return_types);
+    const types = try type_lattice.analyze(mem, caller.blocks, insn_count, type_lattice.builtin_return_types);
     defer mem.free(types);
-    const classes = try type_lattice.analyzeClasses(mem, caller.blocks, types);
-    defer mem.free(classes);
     for (caller.blocks) |bb| {
         var it = bb.instructionIter(.{});
         while (it.next()) |insn| {
-            if (insn.data == .call and std.mem.eql(u8, insn.data.call.name, name)) return caller.findCallee(map, nesting, insn, classes);
+            if (insn.data == .call and std.mem.eql(u8, insn.data.call.name, name)) return caller.findCallee(map, nesting, insn, types);
         }
     }
     return error.TestUnexpectedResult;
@@ -2794,7 +2789,7 @@ fn selfGuardOf(f: *Function, name: []const u8) !?@FieldType(ir.Instruction, "gua
 }
 
 fn selfClassOf(f: *Function, name: []const u8) !?[]const u8 {
-    return if (try selfGuardOf(f, name)) |guard| guard.class else null;
+    return if (try selfGuardOf(f, name)) |guard| guard.types.className() else null;
 }
 
 test "a def knows its self's class by where it is written, except inside a block" {
@@ -2843,8 +2838,8 @@ test "a builtin's self has a class's layout only under that class's own name" {
 
     try std.testing.expect((try selfGuardOf(cfg, "loud")).?.types.isOnly(.string));
     const shout = (try selfGuardOf(cfg, "shout")).?;
-    try std.testing.expectEqualStrings("Liquid::String", shout.class.?);
-    try std.testing.expect(shout.types.eql(.top));
+    try std.testing.expectEqualStrings("Liquid::String", shout.types.className().?);
+    try std.testing.expect(shout.types.hasEveryAtom());
 }
 
 test "a self annotation on an immediate proves a fold the receiver needs" {
@@ -2917,6 +2912,37 @@ test "an RBS annotation types a call no instruction could" {
     // The `length` dispatch itself stays: an annotation says what a method
     // returns, not how to compute it.
     try std.testing.expectEqual(1, calls);
+}
+
+test "user code binds its FrozenCore helper calls and nothing else" {
+    const allocator = std.testing.allocator;
+
+    const cfg = try compileScope(allocator, "<frozencore:test>",
+        \\ def f(x, a)
+        \\   case x
+        \\   when *a then x.length
+        \\   end
+        \\ end
+    );
+    defer cfg.deinit();
+
+    var bound: usize = 0;
+    var unbound: usize = 0;
+    for (cfg.children) |child| for (child.blockList()) |b| {
+        var iter = b.instructionIter(.{});
+        while (iter.next()) |insn| {
+            if (insn.data != .call) continue;
+            const static = insn.data.call.flags.static orelse {
+                unbound += 1;
+                continue;
+            };
+            try std.testing.expectEqualStrings("RubyVM::FrozenCore", static);
+            bound += 1;
+        }
+    };
+
+    try std.testing.expectEqual(1, bound);
+    try std.testing.expectEqual(1, unbound);
 }
 
 test "saturating_succ lowers to a saturating fixnum_add_imm with no dispatch left" {

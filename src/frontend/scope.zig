@@ -650,9 +650,6 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .guardtype = .{ .in = in, .types = types } });
     }
 
-    pub fn pushSelfGuard(self: *Scope, in: *Insn, types: TypeSet, class: ?[]const u8) !*Insn {
-        return try self.pushInsn(.{ .guardtype = .{ .in = in, .types = types, .class = class } });
-    }
 
     pub fn pushCheckType(self: *Scope, in: *Insn, types: TypeSet, negate: bool, reason: ir.CheckReason, lhs: ?*Insn, rhs: ?*Insn) !*Insn {
         return try self.pushInsn(.{ .checktype = .{ .in = in, .types = types, .negate = negate, .reason = reason, .lhs = lhs, .rhs = rhs } });
