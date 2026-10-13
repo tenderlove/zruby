@@ -1368,6 +1368,18 @@ pub const Runtime = struct {
         return null;
     }
 
+    /// A constant path like `File::Stat`, from `Object`.
+    pub fn resolveConstant(self: *Runtime, path: []const u8) Value {
+        var owner = self.cObject;
+        var names = std.mem.splitSequence(u8, path, "::");
+        while (names.next()) |name| {
+            // The class can't exist if the name wasn't interned
+            const sym = self.isInterned(name) orelse std.debug.panic("no constant {s}", .{path});
+            owner = owner.cast(RClass).constGet(sym) orelse std.debug.panic("no constant {s}", .{path});
+        }
+        return owner;
+    }
+
     /// A method-name argument to `private`/`public`/`protected`: a Symbol or a String.
     pub fn nameArgToId(self: *Runtime, v: Value) !SymbolId {
         if (v.isSymbol()) return v.toSymbolId();

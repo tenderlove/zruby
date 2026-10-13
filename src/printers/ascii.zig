@@ -355,7 +355,7 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             try printOpnd(insn, w);
             try w.print(" = call ", .{});
             try printOpnd(i.recv, w);
-            try w.print(", %{s}", .{i.name});
+            if (i.flags.static) |class| try w.print(", %{s}#{s}", .{ class, i.name }) else try w.print(", %{s}", .{i.name});
             for (i.params) |p| {
                 try w.print(", ", .{});
                 try printOpnd(p, w);
@@ -476,6 +476,12 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             try printOpnd(i.key, w);
             try w.print(", ", .{});
             try printOpnd(i.value, w);
+        },
+        .guardtype => |i| {
+            try printOpnd(insn, w);
+            try w.print(" = guardtype ", .{});
+            try printOpnd(i.in, w);
+            if (i.class) |class| try w.print(", %{s}", .{class});
         },
         // Everything else is `vN = mnemonic` followed by its value operands in
         // order — reflected off `inputIter` so an operand-only instruction needs no

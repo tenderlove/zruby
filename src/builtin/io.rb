@@ -36,7 +36,7 @@ class IO
 
   #: (String, *untyped) -> nil
   def printf format, *args
-    write(sprintf(format, *args))
+    Primitive.send(self, :write, sprintf(format, *args))
     nil
   end
 
@@ -48,16 +48,17 @@ class IO
 end
 
 class IO
+  # `write` is what an IO subclass overrides to take this output, as in CRuby.
   def puts *args
     if args.length == 0
-      write("\n")
+      Primitive.send(self, :write, "\n")
       return nil
     end
     args.each do |arg|
       s = if Primitive.rb_builtin_is_string(arg) then arg else arg.to_s end
-      write(s)
+      Primitive.send(self, :write, s)
       unless Primitive.rb_builtin_str_ends_with_nl(s)
-        write("\n")
+        Primitive.send(self, :write, "\n")
       end
     end
     nil
@@ -65,7 +66,7 @@ class IO
 
   def print *args
     args.each do |arg|
-      write(if Primitive.rb_builtin_is_string(arg) then arg else arg.to_s end)
+      Primitive.send(self, :write, if Primitive.rb_builtin_is_string(arg) then arg else arg.to_s end)
     end
     nil
   end

@@ -9,6 +9,8 @@ const RString = @import("string.zig").RString;
 const RClass = @import("class.zig").RClass;
 const Runtime = @import("runtime.zig").Runtime;
 const RMethod = @import("method.zig").RMethod;
+const RISeq = @import("iseq.zig").RISeq;
+const Ref = @import("handle.zig").Ref;
 const RMethodDef = @import("method.zig").RMethodDef;
 const RMethodObj = @import("method.zig").RMethodObj;
 const RtError = @import("runtime.zig").Error;
@@ -103,11 +105,20 @@ pub fn load(gpa: std.mem.Allocator, vm: *VM) !void {
         }
     }
 
-    for (funcs.items)  |func| {
-        const iseq = try vm_interp.encode(gpa, vm.rt, func);
+    const scope = vm.rt.newScope();
+    defer scope.release();
+    const iseqs = try gpa.alloc(Ref, funcs.items.len);
+    defer gpa.free(iseqs);
+
+    for (funcs.items, iseqs) |func, *iseq| {
+        iseq.* = scope.holdRef(try vm_interp.encode(gpa, vm.rt, func));
         // The value of a builtin file's last expression means nothing.
-        _ = try vm.eval(iseq);
+        _ = try vm.eval(iseq.get());
     }
+
+    // Only now does every method a `callstatic` can name exist, and no program has run
+    // yet to define its own.
+    for (iseqs) |iseq| vm_interp.link(vm.rt, iseq.get().cast(RISeq));
 }
 
 const testing = std.testing;
@@ -136,6 +147,91 @@ test "builtins load and their methods dispatch" {
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "0.zero?"));
     try testing.expectEqual(Value.qfalse, try vm.evalString(mem, "3.zero?"));
     try testing.expectEqual(8, (try vm.evalString(mem, "7.succ")).toInt());
+}
+
+test "a builtin's call into a builtin class runs the builtin, whatever the program defines" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // `String#[]=` reads `length` as an Integer it can add to an index.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\class S < String
+        \\  def length = 2**70
+        \\end
+        \\s = S.new
+        \\s << "abc"
+        \\s[-1] = "z"
+        \\s == "abz"
+    ));
+
+    // `merge!` iterates whatever its private helper hands back as a Hash.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\class H < Hash
+        \\  def coerce_to_hash(o) = [1]
+        \\end
+        \\h = H.new
+        \\h.merge!({a: 1})
+        \\h[:a] == 1
+    ));
+
+    // Range has no lattice atom, so this is bound by the class `cover?` is written in.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\class Range
+        \\  def exclude_end? = true
+        \\end
+        \\(1..3).cover?(3)
+    ));
+
+    // `Object#inspect` concatenates what `String#+` gives it.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\class String
+        \\  def +(o) = :x
+        \\end
+        \\Object.new.inspect.start_with?("#<Object:0x")
+    ));
+}
+
+test "a builtin's Primitive.send reaches what the program defined, like CRuby's rb_funcall" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\$log = []
+        \\r, w = IO.pipe
+        \\def w.write(s) = ($log << s)
+        \\w.puts "hi"
+        \\w.print "x"
+        \\w.printf("%d", 5)
+        \\$log == ["hi", "\n", "x", "5"]
+    ));
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\class N < Numeric
+        \\  def *(o) = 42
+        \\end
+        \\class Foo
+        \\  def ==(o) = true
+        \\end
+        \\N.new.abs2 == 42 && !(Foo.new != 1)
+    ));
+}
+
+test "the program's own calls still reach its overrides and patches" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\class S < String
+        \\  def length = 99
+        \\end
+        \\class Array
+        \\  def size = :patched
+        \\end
+        \\S.new.length == 99 && [1].size == :patched
+    ));
 }
 
 test "retagging visibility installs a delegating entry and leaves the parent's alone" {

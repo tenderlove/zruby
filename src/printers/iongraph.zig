@@ -357,7 +357,7 @@ pub const IonGraph = struct {
             .call => |i| {
                 try w.print(" ", .{});
                 try writeRef(w, i.recv);
-                try w.print(", %{s}", .{i.name});
+                if (i.flags.static) |class| try w.print(", %{s}#{s}", .{ class, i.name }) else try w.print(", %{s}", .{i.name});
                 for (i.params) |p| {
                     try w.print(", ", .{});
                     try writeRef(w, p);

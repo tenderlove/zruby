@@ -328,7 +328,7 @@ class Numeric
   end
 
   def abs2
-    self * self
+    Primitive.send(self, :*, self)
   end
 
   def integer?

@@ -585,6 +585,8 @@ const Lifter = struct {
                 .big => |big| try scope.pushLoadBignum(big.digits, big.negative),
                 .encoding => |e| try scope.pushLoadEncoding(e),
                 .regexp => |re| try scope.pushLoadRegexp(re.bytes, re.enc, re.options),
+                // A `callstatic`'s pair, which no `ldrimm` names.
+                .class, .method => unreachable,
             },
             .ldrsym => |x| try scope.pushLoadSymbol(x.name),
             .ldrcref => try scope.pushLoadCref(),
@@ -765,7 +767,9 @@ const Lifter = struct {
                 .has_splat = x.has_splat,
                 .has_forward = x.has_forward,
                 .has_kwsplat = x.has_kwsplat,
+                .dispatch = x.dispatch,
                 .kw_names = kw_names,
+                .static = if (x.static) |class| try self.scope.arena.allocator().dupe(u8, class) else null,
             },
         );
     }

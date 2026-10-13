@@ -1721,9 +1721,11 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.step(pc);
             },
-            .call => {
+            .call, .callstatic => {
                 const x: Call = @bitCast(v.words[pc]);
                 const info = CallInfo.fromValue(v.call_infos[x.ci]);
+                // Still a Symbol while the builtins load: dispatch as usual until linked.
+                const static_target: ?Value = if (x.op == .callstatic and !v.consts[x.k + 1].isSymbol()) v.consts[x.k + 1] else null;
                 // Publish the stack top before transferring control: everything below
                 // this point may allocate, collect, or push a frame of its own, and all
                 // of that reads `self.ec.sp`.
@@ -1733,7 +1735,14 @@ pub const VM = struct {
                 // `findMethod`, `superStart` and `findInstanceMethod` all allocate
                 // nothing, so the entry and def pointers below are good until the first
                 // allocating step of whichever arm runs.
-                var mv = if (info.flags.is_super) sup: {
+                var mv = if (static_target) |m| static: {
+                    if (m.isNil()) {
+                        const err = self.rt.raiseNoMethod(regs[0], info.name);
+                        try self.intoHandler(err, cursor, entry_sp);
+                        continue :vm v.step(pc);
+                    }
+                    break :static m;
+                } else if (info.flags.is_super) sup: {
                     // The compiler rejects `super` in a block, so this slot is a method
                     // entry; a block frame's holds an `RBlock`, which has none to read.
                     const running = self.ec.stack[fp + frame_method];
@@ -1766,7 +1775,7 @@ pub const VM = struct {
                 // is the order that answers NoMethodError when both are wrong. A `super`
                 // site is a self call, so this skips it — `super` may target a private
                 // method, which is the whole point of `private` plus `super`.
-                if (missing == null and !info.flags.self_call and mv.cast(RMethod).visibility == .private) private: {
+                if (static_target == null and missing == null and !info.flags.self_call and mv.cast(RMethod).visibility == .private) private: {
                     // A private method out of reach is a miss too, as far as an
                     // overriding `method_missing` is concerned.
                     if (self.rt.findMethodMissing(regs[0])) |m| {
@@ -3189,7 +3198,7 @@ inline fn savedBefore(v: *const Views, pc: usize) u16 {
     comptime std.debug.assert(@bitOffsetOf(Call, "saved") == 48 and @bitOffsetOf(InvokeBlock, "saved") == 48 and
         @bitOffsetOf(Index, "saved") == 48 and @bitOffsetOf(Index, "ci") == @bitOffsetOf(Call, "ci"));
     return switch (v.opAt(pc - 1)) {
-        .call, .invokeblock, .cget, .cset => @truncate(v.words[pc - 1] >> 48),
+        .call, .callstatic, .invokeblock, .cget, .cset => @truncate(v.words[pc - 1] >> 48),
         else => 0,
     };
 }
@@ -3329,7 +3338,8 @@ const Views = struct {
 /// what happened.
 pub const Op = opEnum: {
     // Generate all of the op codes from LIR instructions.  Same name / order
-    const names = @typeInfo(lir.LirInsn).@"union".field_names;
+    // `callstatic` is a LIR `call` with a `static` class, so it has no LIR insn of its own.
+    const names = @typeInfo(lir.LirInsn).@"union".field_names ++ .{"callstatic"};
     var nm: [names.len][]const u8 = undefined;
     var values: [names.len]u8 = undefined;
     for (names, 0..) |n, i| {
@@ -3465,7 +3475,9 @@ pub const MakeBlock = packed struct(u64) { op: Op, dst: u8, self: u8, cref: u8, 
 pub const EscapeEnv = packed struct(u64) { op: Op, dst: u8, cur: u8, _pad: u40 = 0 };
 // `saved` is always the top 16 bits, where `leave` finds it: see `savedAt`.
 pub const InvokeBlock = packed struct(u64) { op: Op, argc: u8, pair: u1, _pad: u31 = 0, saved: u16 = 0 };
-pub const Call = packed struct(u64) { op: Op, ci: u16, _pad: u24 = 0, saved: u16 = 0 };
+/// `k` is only read by `callstatic`: the `consts` index of its class, with the
+/// bound method in the slot after it.
+pub const Call = packed struct(u64) { op: Op, ci: u16, k: u16 = 0, _pad: u8 = 0, saved: u16 = 0 };
 pub const FrameOp = packed struct(u64) { op: Op, _pad0: u8 = 0, slots: u16, _pad: u32 = 0 };
 pub const Jump = packed struct(u64) { op: Op, _pad0: u8 = 0, target: u16, _pad: u32 = 0 };
 pub const Brif = packed struct(u64) { op: Op, cond: u8, truthy: u16, falsy: u16, _pad: u16 = 0 };
@@ -3578,6 +3590,7 @@ pub const Encoded = union(Op) {
     ldrlayout: ParamLayout,
     paramgiven: ParamGiven,
     gather_rest: GatherRest,
+    callstatic: Call,
 };
 
 /// The checked read, for the disassembler and for tests.
@@ -3668,6 +3681,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .ldrlayout => .{ .ldrlayout = @bitCast(word) },
         .paramgiven => .{ .paramgiven = @bitCast(word) },
         .gather_rest => .{ .gather_rest = @bitCast(word) },
+        .callstatic => .{ .callstatic = @bitCast(word) },
         _ => error.InvalidOpcode,
     };
 }
@@ -3736,6 +3750,19 @@ const Pools = struct {
         return @intCast(self.consts.items.len - 1);
     }
 
+    /// A `callstatic` site's class and method, as two adjacent entries so the method's
+    /// slot can be filled in on its own once the builtins have defined it.
+    fn staticIndex(self: *Pools, class: []const u8, name: []const u8) !u16 {
+        const items = self.consts.items;
+        if (items.len > 1) for (items[0 .. items.len - 1], items[1..], 0..) |a, b, i| {
+            if (a.eql(.{ .class = class }) and b.eql(.{ .method = name })) return @intCast(i);
+        };
+        if (items.len + 2 > std.math.maxInt(u16)) return error.TooManyConstants;
+        try self.consts.append(self.mem, .{ .class = class });
+        try self.consts.append(self.mem, .{ .method = name });
+        return @intCast(self.consts.items.len - 2);
+    }
+
     /// Deduped by id, not by bytes: interning already collapsed the names, so two
     /// spellings of the same method cannot reach this list as different entries.
     fn symbolIndex(self: *Pools, name: []const u8) !u16 {
@@ -3770,6 +3797,7 @@ const Pools = struct {
                 .has_splat = call.has_splat,
                 .has_forward = call.has_forward,
                 .has_kwsplat = call.has_kwsplat,
+                .dispatch = call.dispatch,
                 .has_kw = kw_names.len > 0,
             },
         };
@@ -4015,8 +4043,9 @@ const Pools = struct {
                 .saved = x.saved,
             }),
             .call => |x| @bitCast(Call{
-                .op = .call,
+                .op = if (x.static != null) .callstatic else .call,
                 .ci = try p.callInfoIndex(x),
+                .k = if (x.static) |class| try p.staticIndex(class, x.name) else 0,
                 .saved = x.saved,
             }),
             .ldrlayout => |x| @bitCast(ParamLayout{ .op = .ldrlayout, .dst = try p.reg(x.dst) }),
@@ -4160,6 +4189,29 @@ const Pools = struct {
     }
 };
 
+/// Bind each `callstatic` in `iseq` and the sequences nested in it to the method its
+/// class defines now. The words are the relocation table: a `callstatic`'s `k` names a
+/// pair of slots holding the class's path and the method's name, as Symbols, until this
+/// replaces them with the class and the method. Unbound, a site dispatches as a plain
+/// `call`; bound to `nil`, the class had no such method and the site raises
+/// NoMethodError. Allocates nothing.
+pub fn link(rt: *Runtime, iseq: *RISeq) void {
+    const consts = iseq.constSlice();
+    for (iseq.insns()) |word| {
+        if (opOf(word) != .callstatic) continue;
+        const x: Call = @bitCast(word);
+        const class_slot = &consts[x.k];
+        const method_slot = &consts[x.k + 1];
+        if (!method_slot.isSymbol()) continue;
+        if (class_slot.isSymbol()) rt.heap.writeRef(iseq.consts, class_slot, rt.resolveConstant(rt.id2name(class_slot.toSymbolId())));
+        const class = class_slot.*;
+        const found = rt.findInstanceMethod(class, method_slot.toSymbolId()) orelse Value.qnil;
+        const method = if (found.isNil()) found else rt.resolveZSuper(class, found) orelse Value.qnil;
+        rt.heap.writeRef(iseq.consts, method_slot, method);
+    }
+    for (iseq.childSlice()) |child| link(rt, child.cast(RISeq));
+}
+
 /// Lower `func` and every function nested in it, and encode the result as an
 /// `RISeq`. Returns the sequence as a `Value`; the caller must root it before
 /// its next allocation (`eval` does that by putting it in a control frame).
@@ -4289,6 +4341,8 @@ pub fn assemble(mem: std.mem.Allocator, rt: *Runtime, spec: Assembly) !Value {
             // Compiled here, once: a literal is the same `Regexp` object on
             // every evaluation, and a pattern Onigmo rejects raises now.
             .regexp => |x| try RRegexp.init(rt, try rt.newFrozenStringIn(x.bytes, x.enc), x.options),
+            .class => |name| Value.fromSymbolId(try rt.intern(name)),
+            .method => |name| Value.fromSymbolId(try rt.intern(name)),
         };
         consts_ref.get().cast(ArrayBuffer).push(rt.heap, val);
     }
@@ -4514,7 +4568,7 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
         .checkblock => |x| .{ .checkblock = .{ .dst = x.dst, .src = x.src } },
         .ldrblockself => |x| .{ .ldrblockself = .{ .dst = x.dst, .src = x.src } },
         .invokeblock => |x| .{ .invokeblock = .{ .argc = x.argc, .pair = x.pair == 1, .saved = x.saved } },
-        .call => |x| blk: {
+        .call, .callstatic => |x| blk: {
             const site = try callInfoValueAt(iseq, x.ci);
             const info = CallInfo.fromValue(site);
             // Interning is what makes the names themselves borrowable: `id2name`
@@ -4531,8 +4585,10 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
                 .has_splat = info.flags.has_splat,
                 .has_forward = info.flags.has_forward,
                 .has_kwsplat = info.flags.has_kwsplat,
+                .dispatch = info.flags.dispatch,
                 .kw_names = kw_names,
                 .saved = x.saved,
+                .static = if (x.op == .callstatic) staticClassName(rt, iseq.constSlice()[x.k]) else null,
             } };
         },
         .pushregs => |x| .{ .pushregs = .{ .mask = x.mask } },
@@ -4611,6 +4667,12 @@ fn symbolAt(rt: *Runtime, iseq: *RISeq, i: u16) ![]const u8 {
 
 fn callInfoAt(iseq: *RISeq, i: u16) !CallInfo {
     return CallInfo.fromValue(try callInfoValueAt(iseq, i));
+}
+
+/// A `callstatic`'s class slot, linked or not, as the path the compiler gave it.
+fn staticClassName(rt: *Runtime, slot: Value) []const u8 {
+    if (slot.isSymbol()) return rt.id2name(slot.toSymbolId());
+    return slot.cast(RClass).class2name(&.{});
 }
 
 fn callInfoValueAt(iseq: *RISeq, i: u16) !Value {
@@ -4886,6 +4948,7 @@ fn sameInsn(comptime T: type, a: T, b: T) bool {
             }
             break :blk true;
         },
+        .optional => |o| if (a) |x| (if (b) |y| sameInsn(o.child, x, y) else false) else b == null,
         .@"struct" => |info| blk: {
             inline for (info.field_names, info.field_types) |name, Field| {
                 if (!sameInsn(Field, @field(a, name), @field(b, name))) break :blk false;

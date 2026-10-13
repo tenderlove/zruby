@@ -53,6 +53,17 @@ pub const Compiler = struct {
     /// an atom; saved and restored around each class body.
     enclosing_self_type: ?TypeSet = null,
     method_self_type: ?TypeSet = null,
+    /// The full name of the class or module whose body is being compiled, like
+    /// `File::Stat`, or null at the top level.
+    lexical_path: ?[]const u8 = null,
+    /// False inside a block or lambda, where `class_eval`, `instance_eval` and
+    /// `Class.new` can put a nested `class` or `def` somewhere other than where it is
+    /// written, so `lexical_path` can't say where it lands.
+    lexical_known: bool = true,
+    /// The class a plain `def` here defines its method on, which is the class its
+    /// `self` is an instance of: `lexical_path` in a class body, null in a module, a
+    /// singleton class, or a block.
+    enclosing_self_class: ?[]const u8 = null,
 
     pub fn compileFile(allocator: std.mem.Allocator, rt: *Runtime, io: std.Io, path: []const u8) !Value {
         // Read the file source
@@ -1463,11 +1474,19 @@ pub const Compiler = struct {
 
         const class_name = cc.stringFromId(node.*.name);
 
+        const saved_path = cc.lexical_path;
+        defer cc.lexical_path = saved_path;
+        const saved_self_class = cc.enclosing_self_class;
+        defer cc.enclosing_self_class = saved_self_class;
+        cc.lexical_path = try cc.nestedPath(path);
+        cc.enclosing_self_class = cc.lexical_path;
+
         const saved_self_type = cc.enclosing_self_type;
         defer cc.enclosing_self_type = saved_self_type;
-        // The receiver-side map: `typeSetForRbsName` also knows result-only names
-        // (`Rational` is `.object`, which says nothing about its methods' self).
-        cc.enclosing_self_type = type_lattice.typeSetForClassName(class_name);
+        // By the whole path: a `Liquid::String` is no String. The receiver-side map,
+        // too: `typeSetForRbsName` also knows result-only names (`Rational` is
+        // `.object`, which says nothing about its methods' self).
+        cc.enclosing_self_type = if (cc.lexical_path) |p| type_lattice.typeSetForClassName(p) else null;
 
         const scope_node = try prism.pmNewScopeNode(@ptrCast(node));
         const class_scope = try cc.compileScopeNode(scope, &scope_node);
@@ -1697,6 +1716,26 @@ pub const Compiler = struct {
             }
         else
             null;
+        const self_class: ?[]const u8 = if (c.PM_NODE_TYPE(ast_node) == c.PM_DEF_NODE) blk: {
+            if (cc.builtin_table != null) if (prism.annotatedSelfType(cc.parser, ast_node)) |self_type| break :blk self_type;
+            const def_node: *const c.pm_def_node_t = @ptrCast(ast_node);
+            break :blk if (def_node.*.receiver == null) cc.enclosing_self_class else null;
+        } else null;
+
+        const saved_self_type = cc.enclosing_self_type;
+        defer cc.enclosing_self_type = saved_self_type;
+        const saved_self_class = cc.enclosing_self_class;
+        defer cc.enclosing_self_class = saved_self_class;
+        const saved_lexical_known = cc.lexical_known;
+        defer cc.lexical_known = saved_lexical_known;
+        switch (c.PM_NODE_TYPE(ast_node)) {
+            c.PM_BLOCK_NODE, c.PM_LAMBDA_NODE => {
+                cc.enclosing_self_type = null;
+                cc.enclosing_self_class = null;
+                cc.lexical_known = false;
+            },
+            else => {},
+        }
 
         const saved_method_self_type = cc.method_self_type;
         defer cc.method_self_type = saved_method_self_type;
@@ -1996,8 +2035,8 @@ pub const Compiler = struct {
             }
         }
 
-        if (self_types) |t| {
-            const grd = try scope.pushGuardType(self_raw, t);
+        if (self_types != null or self_class != null) {
+            const grd = try scope.pushSelfGuard(self_raw, self_types orelse .top, self_class);
             try scope.writeVariable("self", scope.currentBlock(), grd);
         }
 
@@ -2515,7 +2554,7 @@ pub const Compiler = struct {
         const selector = prism.Prism.unwrapSymbol(@ptrCast(args[1]));
 
         // `self_call` is the funcall flag: it skips the private-visibility check.
-        var flags: ir.CallFlags = .{ .self_call = true };
+        var flags: ir.CallFlags = .{ .self_call = true, .dispatch = true };
         var params = try cc.compileArgumentsFrom(scope, argnode, &flags, 2);
         defer params.deinit(cc.allocator);
 
@@ -3438,6 +3477,12 @@ pub const Compiler = struct {
         const saved_self_type = cc.enclosing_self_type;
         defer cc.enclosing_self_type = saved_self_type;
         cc.enclosing_self_type = null;
+        const saved_path = cc.lexical_path;
+        defer cc.lexical_path = saved_path;
+        const saved_self_class = cc.enclosing_self_class;
+        defer cc.enclosing_self_class = saved_self_class;
+        cc.lexical_path = try cc.nestedPath(path);
+        cc.enclosing_self_class = null;
 
         const scope_node = try prism.pmNewScopeNode(@ptrCast(node));
         const module_scope = try cc.compileScopeNode(scope, &scope_node);
@@ -3851,6 +3896,9 @@ pub const Compiler = struct {
         const saved_self_type = self.enclosing_self_type;
         defer self.enclosing_self_type = saved_self_type;
         self.enclosing_self_type = null;
+        const saved_self_class = self.enclosing_self_class;
+        defer self.enclosing_self_class = saved_self_class;
+        self.enclosing_self_class = null;
 
         const scope_node = try prism.pmNewScopeNode(@ptrCast(node));
         const class_scope = try self.compileScopeNode(scope, &scope_node);
@@ -4003,6 +4051,21 @@ pub const Compiler = struct {
     /// A copy of the name, owned by the compiled function. The parser's own copy is
     /// only good while the parser is alive, and a name it synthesized — `x=` for
     /// `o.x = 1` — is freed with it, well before the backend interns the name.
+    /// `path`'s text under the body being compiled, or null where that is unknown. Owned
+    /// with the names, so it lives as long as the HIR that carries it.
+    fn nestedPath(cc: *Compiler, path: *const c.pm_node_t) !?[]const u8 {
+        if (!cc.lexical_known) return null;
+        const loc = path.*.location;
+        const text = loc.start[0 .. @intFromPtr(loc.end) - @intFromPtr(loc.start)];
+        const full = if (cc.lexical_path) |outer|
+            try std.fmt.allocPrint(cc.allocator, "{s}::{s}", .{ outer, text })
+        else
+            try cc.allocator.dupe(u8, text);
+        errdefer cc.allocator.free(full);
+        try cc.retired_names.append(cc.allocator, full);
+        return full;
+    }
+
     fn stringFromId(cc: *Compiler, id: c.pm_constant_id_t) []const u8 {
         if (cc.names.get(id)) |name| return name;
 

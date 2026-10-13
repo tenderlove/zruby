@@ -514,7 +514,9 @@ pub const Function = struct {
         const insn_count = try numberInsns(rpo);
         const types = try type_lattice.analyze(mem, rpo, insn_count, trusted, type_lattice.builtin_return_types);
         defer mem.free(types);
-        const folded = type_lattice.fold(rpo, types, trusted);
+        const classes = try type_lattice.analyzeClasses(mem, rpo, types);
+        defer mem.free(classes);
+        const folded = type_lattice.fold(rpo, types, classes, trusted);
         // After the fold, which reads `types` by id and would miss a new guard's.
         const narrowed = if (trusted) try type_lattice.narrowBranches(arena, rpo, types, dom) else 0;
         return folded + narrowed;
@@ -781,6 +783,8 @@ pub const Function = struct {
         const insn_count = try numberInsns(self.blocks);
         const types = try type_lattice.analyze(self.mem, self.blocks, insn_count, self.trusted, type_lattice.builtin_return_types);
         defer self.mem.free(types);
+        const classes = try type_lattice.analyzeClasses(self.mem, self.blocks, types);
+        defer self.mem.free(classes);
 
         for (self.blocks) |bb| {
             if (bb.handler != null) continue; // TODO: site inside begin / rescue
@@ -788,7 +792,7 @@ pub const Function = struct {
             while (it.next()) |insn| {
                 switch (insn.data) {
                     .call => |c| {
-                        const callee = self.findCallee(map, nesting, insn, types) orelse continue;
+                        const callee = self.findCallee(map, nesting, insn, classes) orelse continue;
                         try self.splice(bb, insn, callee, .{ .self = c.recv, .args = c.params, .block = c.block });
                     },
                     .invokeblock => |ib| {
@@ -1100,6 +1104,29 @@ pub const Function = struct {
         return copy;
     }
 
+    /// A `self` guard that only names a class asserts nothing at run time. Once the
+    /// lattice is done with it, its input stands in for it.
+    pub fn dropClassGuards(self: *Function) !void {
+        var dropped = false;
+        for (self.blocks) |bb| {
+            var it = bb.instructionIter(.{});
+            while (it.next()) |insn| {
+                if (insn.alias != null or insn.data != .guardtype or !insn.data.guardtype.types.eql(.top)) continue;
+                insn.alias = insn.data.guardtype.in.resolve();
+                dropped = true;
+            }
+        }
+        if (!dropped) return;
+        Scope.resolveAllOperands(self.blocks);
+        for (self.blocks) |bb| {
+            var it = bb.instructionIter(.{});
+            while (it.next()) |insn| {
+                if (insn.alias != null and insn.data == .guardtype) bb.removeInstruction(self.mem, insn);
+            }
+        }
+        self.insn_count = try numberInsns(self.blocks);
+    }
+
     /// Re-run the pipeline after a splice and adopt the new block order.
     fn resimplify(self: *Function) !void {
         const rpo = try simplify(self.mem, self.arena.allocator(), self.head, self.trusted);
@@ -1115,10 +1142,12 @@ pub const Function = struct {
     const max_inline_blocks = 64;
 
     /// The method `insn` statically reaches, if it's one we can splice in.
-    fn findCallee(self: *Function, map: *const ClassTable, nesting: []const u8, insn: *Insn, types: []const type_lattice.TypeSet) ?*Function {
+    fn findCallee(self: *Function, map: *const ClassTable, nesting: []const u8, insn: *Insn, classes: []const type_lattice.ClassFact) ?*Function {
         const call = insn.data.call;
         const f = call.flags;
-        if (f.super or f.has_splat or f.has_forward or f.has_kwsplat or f.kw_names.len != 0) return null;
+        // A `dispatch` site wants whatever the receiver's class defines, which no
+        // body known here can stand in for.
+        if (f.super or f.dispatch or f.has_splat or f.has_forward or f.has_kwsplat or f.kw_names.len != 0) return null;
         // No block or a literal one; `&blk` may need converting first. A `break` in it
         // leaves the callee's frame, so the callee has to keep one.
         if (call.block) |blk| {
@@ -1126,8 +1155,7 @@ pub const Function = struct {
             if (made.data != .makeblock or breaks(made.data.makeblock.func)) return null;
         }
 
-        const atom = types[call.recv.resolve().id].singleAtom() orelse return null;
-        const class_name = type_lattice.classNameForAtom(atom) orelse return null;
+        const class_name = classes[call.recv.resolve().id].name() orelse return null;
         const methods = map.get(class_name) orelse return null;
         const callee = methods.get(call.name) orelse return null;
         if (callee == self or !takesArgs(callee.arity, call.params.len)) return null;
@@ -2338,10 +2366,12 @@ fn testFindCallee(mem: std.mem.Allocator, map: *const Function.ClassTable, nesti
     const insn_count = try Function.numberInsns(caller.blocks);
     const types = try type_lattice.analyze(mem, caller.blocks, insn_count, caller.trusted, type_lattice.builtin_return_types);
     defer mem.free(types);
+    const classes = try type_lattice.analyzeClasses(mem, caller.blocks, types);
+    defer mem.free(classes);
     for (caller.blocks) |bb| {
         var it = bb.instructionIter(.{});
         while (it.next()) |insn| {
-            if (insn.data == .call and std.mem.eql(u8, insn.data.call.name, name)) return caller.findCallee(map, nesting, insn, types);
+            if (insn.data == .call and std.mem.eql(u8, insn.data.call.name, name)) return caller.findCallee(map, nesting, insn, classes);
         }
     }
     return error.TestUnexpectedResult;
@@ -2749,6 +2779,72 @@ test "an index with an explicit receiver is a cget, which trusted code folds onc
     const user = plain.get("Object").?.get("picks").?;
     try std.testing.expectEqual(3, countInsnsOf(user, .cget));
     try std.testing.expectEqual(0, countInsnsOf(user, .aget));
+}
+
+fn selfGuardOf(f: *Function, name: []const u8) !?@FieldType(ir.Instruction, "guardtype") {
+    if (std.mem.eql(u8, f.name, name)) {
+        for (f.blockList()) |bb| {
+            var it = bb.instructionIter(.{});
+            while (it.next()) |insn| if (insn.data == .guardtype) return insn.data.guardtype;
+        }
+        return null;
+    }
+    for (f.children) |child| if (selfGuardOf(child, name)) |guard| return guard else |_| {};
+    return error.TestUnexpectedResult;
+}
+
+fn selfClassOf(f: *Function, name: []const u8) !?[]const u8 {
+    return if (try selfGuardOf(f, name)) |guard| guard.class else null;
+}
+
+test "a def knows its self's class by where it is written, except inside a block" {
+    const allocator = std.testing.allocator;
+
+    // Each body reads `self` so its guard survives. A block can land its `def`s
+    // anywhere, so those get no class.
+    const cfg = try compileScope(allocator, "<test>",
+        \\ class Foo
+        \\   def a = b
+        \\   def setup(obj)
+        \\     Bar.class_eval do
+        \\       def x = y
+        \\     end
+        \\   end
+        \\   P = Struct.new(:x) do
+        \\     def norm = x
+        \\   end
+        \\   class Inner
+        \\     def i = j
+        \\   end
+        \\ end
+    );
+    defer cfg.deinit();
+
+    try std.testing.expectEqualStrings("Foo", (try selfClassOf(cfg, "a")).?);
+    try std.testing.expectEqualStrings("Foo::Inner", (try selfClassOf(cfg, "i")).?);
+    try std.testing.expectEqual(null, try selfClassOf(cfg, "x"));
+    try std.testing.expectEqual(null, try selfClassOf(cfg, "norm"));
+}
+
+test "a builtin's self has a class's layout only under that class's own name" {
+    const allocator = std.testing.allocator;
+
+    const cfg = try compileBuiltinScope(allocator, "<test>",
+        \\ class String
+        \\   def loud = upcase
+        \\ end
+        \\ module Liquid
+        \\   class String
+        \\     def shout = upcase
+        \\   end
+        \\ end
+    );
+    defer cfg.deinit();
+
+    try std.testing.expect((try selfGuardOf(cfg, "loud")).?.types.isOnly(.string));
+    const shout = (try selfGuardOf(cfg, "shout")).?;
+    try std.testing.expectEqualStrings("Liquid::String", shout.class.?);
+    try std.testing.expect(shout.types.eql(.top));
 }
 
 test "a self annotation on an immediate proves a fold the receiver needs" {

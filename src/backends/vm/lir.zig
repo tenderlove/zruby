@@ -83,6 +83,10 @@ pub const Immediate = union(enum) {
     big: Big,
     encoding: encoding.Index,
     regexp: Re,
+    /// A `callstatic` site's pair: the builtin class it is bound to, then the method,
+    /// which stays nil until `Runtime.linkStaticCalls` looks it up on that class.
+    class: []const u8,
+    method: []const u8,
 
     pub const Str = struct { bytes: []const u8, enc: encoding.Index };
     pub const Big = struct { digits: []const u64, negative: bool };
@@ -97,6 +101,8 @@ pub const Immediate = union(enum) {
             .regexp => |r| other == .regexp and other.regexp.enc == r.enc and
                 std.meta.eql(other.regexp.options, r.options) and
                 std.mem.eql(u8, other.regexp.bytes, r.bytes),
+            .class => |n| other == .class and std.mem.eql(u8, other.class, n),
+            .method => |n| other == .method and std.mem.eql(u8, other.method, n),
         };
     }
 };
@@ -154,7 +160,7 @@ pub const LirInsn = union(enum) {
     /// here names a register. `argc` counts the receiver. When `has_block`, the
     /// block value was staged in `blk_transfer` by the same copies; the callee's
     /// frame push moves it into the frame's block slot.
-    call: struct { name: []const u8, argc: u8, has_block: bool = false, self_call: bool = true, super: bool = false, has_splat: bool = false, has_forward: bool = false, has_kwsplat: bool = false, kw_names: []const []const u8 = &.{}, saved: u16 = 0 },
+    call: struct { name: []const u8, argc: u8, has_block: bool = false, self_call: bool = true, super: bool = false, has_splat: bool = false, has_forward: bool = false, has_kwsplat: bool = false, dispatch: bool = false, kw_names: []const []const u8 = &.{}, saved: u16 = 0, static: ?[]const u8 = null },
 
     /// Push the registers in `mask`, lowest first. A call's `saved` pops them when it
     /// returns, moving `ret` to `ret_scratch` first; otherwise a `popregs` does.
@@ -498,6 +504,7 @@ pub fn compile(mem: std.mem.Allocator, func: *Function) !Compiled {
 pub fn compileWithRegs(mem: std.mem.Allocator, func: *Function, regs: usize) !Compiled {
     std.debug.assert(regs > 0 and regs <= num_regs);
 
+    try func.dropClassGuards();
     var info = try func.analyze(mem);
     defer info.deinit();
 
@@ -1567,8 +1574,10 @@ const LirAssembler = struct {
             .has_splat = call.flags.has_splat,
             .has_forward = call.flags.has_forward,
             .has_kwsplat = call.flags.has_kwsplat,
+            .dispatch = call.flags.dispatch,
             .kw_names = call.flags.kw_names,
             .saved = if (fused) @intCast(saved) else 0,
+            .static = call.flags.static,
         } });
 
         // Caller-cleanup: drop the overflow arguments (and their count slot) now
@@ -2766,6 +2775,7 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
                     if (r.options.ignorecase) "i" else "",
                     if (r.options.extended) "x" else "",
                 }),
+                .class, .method => |n| try w.print("{s}", .{n}),
             }
         },
         .dup => |x| {
@@ -2979,6 +2989,7 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try w.print("\"{s}\", argc={d}", .{ x.name, x.argc });
             if (x.has_block) try w.print(", block", .{});
             if (x.super) try w.print(", super", .{});
+            if (x.static) |class| try w.print(", static={s}", .{class});
         },
         .invokebuiltin => |x| try w.print("#{d}, argc={d}", .{ x.index, x.argc }),
         .pushregs, .popregs => |x| {

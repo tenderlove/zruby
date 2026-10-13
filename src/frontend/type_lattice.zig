@@ -165,10 +165,26 @@ fn trustedCallType(insn: *Insn, types: []const TypeSet, returns: ReturnTable) ?T
 
     const recv = types[call.recv.resolve().id];
     if (recv.isBottom()) return .bottom;
-    if (recv.singleAtom()) |a| {
-        if (returns.get(a, call.name, call.params.len)) |r| return r;
+    // A dispatched call runs whatever the program defined last, which the rule knows
+    // nothing about.
+    if (call.flags.static == null) return .top;
+    var result: TypeSet = .bottom;
+    var it = recv.atoms.iterator();
+    while (it.next()) |a| result = result.meet(returns.get(a, call.name, call.params.len) orelse return .top);
+    return result;
+}
+
+/// The one builtin class every atom in `set` belongs to, if there is one.
+fn atomClass(set: TypeSet) ?[]const u8 {
+    if (set.isBottom()) return null;
+    var name: ?[]const u8 = null;
+    var it = set.atoms.iterator();
+    while (it.next()) |a| {
+        const class = classNameForAtom(a) orelse return null;
+        if (name) |n| if (!std.mem.eql(u8, n, class)) return null;
+        name = class;
     }
-    return .top;
+    return name;
 }
 
 fn transfer(insn: *Insn, types: []const TypeSet, trusted: bool, returns: ReturnTable) TypeSet {
@@ -261,6 +277,77 @@ fn transfer(insn: *Insn, types: []const TypeSet, trusted: bool, returns: ReturnT
         .alias,
         => .top,
     };
+}
+
+/// The class a value is an instance of, by name: a subclass's instance counts, since a
+/// builtin binds to the class it was written against. Apart from `TypeSet`, which is
+/// about representation and has no atom for most classes.
+pub const ClassFact = union(enum) {
+    bottom,
+    class: []const u8,
+    top,
+
+    pub fn join(a: ClassFact, b: ClassFact) ClassFact {
+        return switch (a) {
+            .bottom => b,
+            .top => .top,
+            .class => |x| switch (b) {
+                .bottom => a,
+                .top => .top,
+                .class => |y| if (std.mem.eql(u8, x, y)) a else .top,
+            },
+        };
+    }
+
+    pub fn eql(a: ClassFact, b: ClassFact) bool {
+        return switch (a) {
+            .class => |x| b == .class and std.mem.eql(u8, x, b.class),
+            else => std.meta.activeTag(a) == std.meta.activeTag(b),
+        };
+    }
+
+    pub fn name(self: ClassFact) ?[]const u8 {
+        return if (self == .class) self.class else null;
+    }
+};
+
+fn classTransfer(insn: *Insn, types: []const TypeSet, classes: []const ClassFact) ClassFact {
+    if (types[insn.id].isBottom()) return .bottom;
+    if (atomClass(types[insn.id])) |name| return .{ .class = name };
+    return switch (insn.data) {
+        .guardtype => |x| if (x.class) |name| .{ .class = name } else classes[x.in.resolve().id],
+        .checktype => |x| classes[x.in.resolve().id],
+        .newrange => .{ .class = "Range" },
+        .phi => |p| {
+            var fact: ClassFact = .bottom;
+            for (p.params.items) |param| fact = fact.join(classes[param.resolve().id]);
+            return fact;
+        },
+        else => .top,
+    };
+}
+
+/// `types` is `analyze`'s finished answer, which some classes are read off.
+pub fn analyzeClasses(mem: std.mem.Allocator, rpo: []const *BasicBlock, types: []const TypeSet) ![]ClassFact {
+    const classes = try mem.alloc(ClassFact, types.len);
+    @memset(classes, .bottom);
+
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (rpo) |block| {
+            var it = block.instructionIter(.{});
+            while (it.next()) |insn| {
+                const next = classTransfer(insn, types, classes);
+                if (!next.eql(classes[insn.id])) {
+                    classes[insn.id] = next;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    return classes;
 }
 
 pub fn analyze(mem: std.mem.Allocator, rpo: []const *BasicBlock, insn_count: u64, trusted: bool, returns: ReturnTable) ![]TypeSet {
@@ -385,7 +472,7 @@ fn newGuard(arena: std.mem.Allocator, branch: *BasicBlock, value: *Insn, types: 
     return guard;
 }
 
-pub fn fold(rpo: []const *BasicBlock, types: []const TypeSet, trusted: bool) usize {
+pub fn fold(rpo: []const *BasicBlock, types: []const TypeSet, classes: []const ClassFact, trusted: bool) usize {
     var folded: usize = 0;
 
     for (rpo) |block| {
@@ -427,7 +514,16 @@ pub fn fold(rpo: []const *BasicBlock, types: []const TypeSet, trusted: bool) usi
                 },
                 .call => |call| {
                     // Only do call folding on trusted code (code that ignores monkey patches)
-                    if (!trusted or call.block != null) continue;
+                    if (!trusted) continue;
+                    // A builtin's own call into a builtin class, like CRuby's C calling
+                    // `str_strlen` rather than dispatching `length`.
+                    if (call.flags.static == null and !call.flags.super and !call.flags.dispatch) {
+                        if (classes[call.recv.resolve().id].name()) |class| {
+                            insn.data.call.flags.static = class;
+                            folded += 1;
+                        }
+                    }
+                    if (call.block != null) continue;
                     const kind = call_folds.get(call.name) orelse continue;
 
                     // Each rewrite overwrites the `.call` with an op that doesn't own a

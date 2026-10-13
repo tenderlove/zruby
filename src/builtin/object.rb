@@ -1,12 +1,13 @@
 class BasicObject
   #: (untyped) -> bool
   def != other
-    !(self == other)
+    !Primitive.send(self, :==, other)
   end
 
   #: (*untyped) { (*untyped) -> untyped } -> untyped
   def instance_exec *args, &blk
-    raise LocalJumpError, "no block given" if blk.nil?
+    # A BasicObject has no Kernel of its own.
+    ::Kernel.raise LocalJumpError, "no block given" if blk.nil?
     Primitive.rb_instance_exec(self, blk, args)
   end
 
@@ -14,10 +15,10 @@ class BasicObject
   #: (*untyped) ?{ (untyped) -> untyped } -> untyped
   def instance_eval *args, &blk
     if blk.nil?
-      raise NotImplementedError, "instance_eval with a String" unless args.empty?
-      raise ArgumentError, "wrong number of arguments (given 0, expected 1..3)"
+      ::Kernel.raise NotImplementedError, "instance_eval with a String" unless args.empty?
+      ::Kernel.raise ArgumentError, "wrong number of arguments (given 0, expected 1..3)"
     end
-    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0)" unless args.empty?
+    ::Kernel.raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0)" unless args.empty?
     Primitive.rb_instance_exec(self, blk, [self])
   end
 end
@@ -32,7 +33,7 @@ class Object
   end
 
   def === other
-    equal?(other) || self == other
+    equal?(other) || Primitive.send(self, :==, other)
   end
 
   def inspect
