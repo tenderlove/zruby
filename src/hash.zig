@@ -3277,3 +3277,32 @@ test "Set: a set is not a hash, so the aset fast path cannot write into its stor
         \\end
     ));
 }
+
+test "Hash#inspect writes a bare-name Symbol key as `k:`, and a cycle through Arrays as `...`" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const cases = [_][2][]const u8{
+        .{ "{}.inspect", "{}" },
+        .{ "{a: 1, \"b\" => 2, 3 => nil}.inspect", "{a: 1, \"b\" => 2, 3 => nil}" },
+        .{ "{a?: 1, :\"x y\" => 2, :c= => 3, :+ => 4, :@i => 5}.to_s", "{a?: 1, \"x y\": 2, \"c=\": 3, \"+\": 4, \"@i\": 5}" },
+        .{ "h = {}; h[:me] = h; h.inspect", "{me: {...}}" },
+        // The Array and the Hash share one guard, so the cycle stops at the Array.
+        .{ "a = []; a << {k: a}; a.inspect", "[{k: [...]}]" },
+        // A raise inside leaves no guard entry behind to make the retry look recursive.
+        .{
+            \\class Bad; def inspect = raise("x"); end
+            \\h = {a: [[Bad.new]]}
+            \\begin; h.inspect; rescue; end
+            \\h[:a] = [[1]]
+            \\h.inspect
+            ,
+            "{a: [[1]]}",
+        },
+    };
+    for (cases) |case| {
+        const out = try vm.evalString(mem, case[0]);
+        try testing.expectEqualStrings(case[1], out.cast(RString).slice());
+    }
+}

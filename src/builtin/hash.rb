@@ -53,6 +53,32 @@ class Hash
     out
   end
 
+  #: () -> String
+  def inspect
+    return "{}" if size.equal? 0
+    return "{...}" unless Primitive.rb_recursion_push(:inspect, self, nil)
+    begin
+      out = "{"
+      first = true
+      each do |key, value|
+        out = out + ", " unless first
+        first = false
+        if key.is_a?(Symbol)
+          name = key.to_s
+          name = name.inspect if Primitive.rb_sym_key_needs_quote(key)
+          out = out + name + ": " + value.inspect
+        else
+          out = out + key.inspect + " => " + value.inspect
+        end
+      end
+      out + "}"
+    ensure
+      Primitive.rb_recursion_pop(:inspect, self, nil)
+    end
+  end
+
+  alias to_s inspect
+
   #: (*untyped) ?{ (untyped, untyped, untyped) -> untyped } -> Hash
   def merge! *others
     # CRuby checks the receiver before it looks at the arguments, so a frozen
