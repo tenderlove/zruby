@@ -278,6 +278,7 @@ pub const Compiler = struct {
             c.PM_HASH_NODE => try cc.compileHashNode(scope, @ptrCast(node)),
             c.PM_IF_NODE => try cc.compileIfNode(scope, @ptrCast(node)),
             c.PM_IMAGINARY_NODE => try cc.compileImaginaryNode(scope, @ptrCast(node)),
+            c.PM_IMPLICIT_NODE => try cc.compileImplicitNode(scope, @ptrCast(node)),
             c.PM_INDEX_OPERATOR_WRITE_NODE => try cc.compileIndexOperatorWriteNode(scope, @ptrCast(node)),
             c.PM_INDEX_OR_WRITE_NODE => try cc.compileIndexOrWriteNode(scope, @ptrCast(node)),
             c.PM_INSTANCE_VARIABLE_OPERATOR_WRITE_NODE => try cc.compileInstanceVariableOperatorWriteNode(scope, @ptrCast(node)),
@@ -2387,6 +2388,10 @@ pub const Compiler = struct {
                 return try scope.pushPhi(phi_params);
             }
         }
+    }
+
+    fn compileImplicitNode(self: *Compiler, scope: *Scope, node: *const c.pm_implicit_node_t) !*Insn {
+        return try self.compileNode(scope, node.*.value);
     }
 
     fn compileIndexOperatorWriteNode(self: *Compiler, scope: *Scope, node: *const c.pm_index_operator_write_node_t) !*Insn {
