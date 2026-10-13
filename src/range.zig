@@ -153,3 +153,25 @@ test "Range is Enumerable over each, counting Integers and walking anything else
         \\[[1, 2, 3, 4], true, [1, 2, 3], [1, 2], [], [1, 2, 3], [2, 4, 6, 8, 10], [2, 4, 6, 8], 10, 1, 4, [v1, v2, v3], [v1, v2], [], [1, 2, 3], 1, [], [RangeError, "cannot get the first element of beginless range"], [TypeError, "can't iterate from Float"], [RangeError, "cannot convert endless range to an array"], [TypeError, "can't iterate from NilClass"]]
     , v.cast(RString).slice());
 }
+
+test "Range#inspect drops a nil bound unless both are, and to_s uses each bound's to_s" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const cases = [_][2][]const u8{
+        .{ "(1..2).inspect", "1..2" },
+        .{ "(\"a\"...\"c\").inspect", "\"a\"...\"c\"" },
+        .{ "(1..).inspect", "1.." },
+        .{ "(..1).inspect", "..1" },
+        .{ "(nil...nil).inspect", "nil...nil" },
+        .{ "(\"a\"..\"b\").to_s", "a..b" },
+        .{ "(1..).to_s", "1.." },
+        // The guard is the one Array#inspect holds, so the cycle stops at the Range.
+        .{ "a = []; r = (a..a); a << r; r.inspect", "[(... .. ...)]..[(... .. ...)]" },
+    };
+    for (cases) |case| {
+        const out = try vm.evalString(mem, case[0]);
+        try testing.expectEqualStrings(case[1], out.cast(RString).slice());
+    }
+}
