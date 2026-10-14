@@ -15,9 +15,8 @@ I pretty much wrote this so I could mess around with compiler techniques before 
 
 ## Compiling and Running Tests
 
-ZRuby depends on Ruby to generate Prism templates and to read the RBS annotations on the
-builtins, so you need a Ruby installation.
-Both use default gems (`prism` and `rbs`), so a stock Ruby is enough.
+ZRuby depends on Ruby to generate Prism templates, so you need a Ruby installation.
+A stock Ruby is enough.
 MMtk uses Rust, so you need cargo if you want to use the mmtk GC.
 
 I recommend running tests like this:
@@ -80,7 +79,7 @@ class Integer
 end
 ```
 
-`tool/gentypes/main.rb` parses them at build time and emits the table the lattice uses.
+`tool/gentypes/main.zig` parses them at build time, with the C RBS parser from the `rbs` submodule, and emits the table the lattice uses.
 
 ### GC
 

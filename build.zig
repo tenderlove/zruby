@@ -298,20 +298,72 @@ fn addOnigmoDir(b: *std.Build, mod: *std.Build.Module, dir: []const u8) void {
 }
 
 /// The builtins' RBS annotations, parsed into the return-type table the type
-/// lattice keys its calls on. See `tool/gentypes/main.rb`.
+/// lattice keys its calls on. See `tool/gentypes/main.zig`.
 ///
 /// On the default step, unlike `gen-encodings` below: the annotations sit next
 /// to the methods they describe, so nobody should have to remember to
-/// regenerate. The cost is that `zig build` needs `ruby` with the `prism` and
-/// `rbs` default gems — the same `ruby` the Prism templates already need.
-fn rbsSignatures(b: *std.Build) std.Build.LazyPath {
-    const run = b.addSystemCommand(&.{"ruby"});
-    run.addFileArg(b.path("tool/gentypes/main.rb"));
+/// regenerate. The generator is built for the host from the same Prism sources
+/// ZRuby uses and the C parser in the `rbs` submodule.
+fn rbsSignatures(b: *std.Build, prism_gen: std.Build.LazyPath, prism_src: []const u8) std.Build.LazyPath {
+    const host = b.graph.host;
+
+    const translate_prism = b.addTranslateC(.{
+        .root_source_file = b.path("prism/include/prism.h"),
+        .target = host,
+        .optimize = .Debug,
+    });
+    translate_prism.addIncludePath(prism_gen.path(b, "include"));
+    translate_prism.addIncludePath(b.path("prism/include"));
+    translate_prism.defineCMacro("_FORTIFY_SOURCE", "0");
+
+    const translate_rbs = b.addTranslateC(.{
+        .root_source_file = b.path("rbs/include/rbs.h"),
+        .target = host,
+        .optimize = .Debug,
+    });
+    translate_rbs.addIncludePath(b.path("rbs/include"));
+    translate_rbs.defineCMacro("_FORTIFY_SOURCE", "0");
+
+    const mod = b.createModule(.{
+        .root_source_file = b.path("tool/gentypes/main.zig"),
+        .target = host,
+        .optimize = .Debug,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "prism_c", .module = translate_prism.createModule() },
+            .{ .name = "rbs_c", .module = translate_rbs.createModule() },
+        },
+    });
+    addPrismGenerated(b, mod, prism_gen);
+    mod.addIncludePath(b.path("prism/include"));
+    addPrismSource(b, mod, prism_src);
+    addRbsSource(b, mod);
+
+    const gen = b.addExecutable(.{ .name = "gentypes", .root_module = mod });
+    const run = b.addRunArtifact(gen);
     const out = run.addOutputFileArg("rbs_signatures.zig");
     // `addFileArg` is both the argument and the cache dependency, so editing an
     // annotation reruns this.
     for (builtinRubySources(b)) |rel| run.addFileArg(b.path(rel));
     return out;
+}
+
+/// The C RBS parser: every `.c` under `rbs/src`. It has no dependency on Ruby.
+fn addRbsSource(b: *std.Build, mod: *std.Build.Module) void {
+    mod.addIncludePath(b.path("rbs/include"));
+    for ([_][]const u8{ "rbs/src", "rbs/src/util" }) |rel| {
+        const io = b.graph.io;
+        // Resolved against the build root for the reason `addPrismSource` gives.
+        const abs = b.root.joinString(b.allocator, rel) catch @panic("OOM");
+        var dir = std.Io.Dir.cwd().openDir(io, abs, .{ .iterate = true }) catch |err|
+            std.debug.panic("cannot read {s} (run `git submodule update --init rbs`): {t}", .{ rel, err });
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (it.next(io) catch |err| std.debug.panic("cannot walk {s}: {t}", .{ rel, err })) |e| {
+            if (e.kind != .file or !std.mem.endsWith(u8, e.name, ".c")) continue;
+            mod.addCSourceFile(.{ .file = b.path(b.pathJoin(&.{ rel, e.name })) });
+        }
+    }
 }
 
 /// Every builtin `.rb`, as build-root-relative paths in name order so the
@@ -435,7 +487,7 @@ pub fn build(b: *std.Build) void {
     // The lattice's return types, derived from the builtins' RBS annotations.
     // Imported by `src/frontend/type_lattice.zig`, so every module that reaches
     // the frontend needs it.
-    const rbs_signatures_mod = b.createModule(.{ .root_source_file = rbsSignatures(b) });
+    const rbs_signatures_mod = b.createModule(.{ .root_source_file = rbsSignatures(b, prism_gen, prism_src) });
 
     // Standard optimization options allow the person running `zig build` to select
     // between Debug, ReleaseSafe, ReleaseFast, and ReleaseSmall. Here we do not

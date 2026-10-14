@@ -2353,7 +2353,7 @@ test "next jumps to the loop header" {
 // Zig, so the annotation is the only thing that can type this call — unlike
 // `Array#length`, there is no `alen` instruction to fold it into and read a type
 // off. Asserted through the fold it enables rather than by reading the lattice,
-// so it covers the whole path: the comment, `tool/gentypes/main.rb`, the
+// so it covers the whole path: the comment, `tool/gentypes/main.zig`, the
 // generated module, and `ReturnTable`.
 // An `@rbs self:` annotation naming an immediate. This is what the old
 // `Layout`-keyed guard could not express at all: `rb_class_layout` held only

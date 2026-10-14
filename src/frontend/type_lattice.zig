@@ -639,7 +639,7 @@ test "the lattice proves with isOnly and refutes with cannotBe" {
 
 test "the return table is the builtins' RBS annotations" {
     // Not one rule below is written in this file. Each came from a `#:` or an
-    // `@rbs!` comment in `src/builtin`, through `tool/gentypes/main.rb`. An empty
+    // `@rbs!` comment in `src/builtin`, through `tool/gentypes/main.zig`. An empty
     // table would mean the generator ran and found nothing, which is a broken
     // build rather than a lattice with no opinions.
     const table = builtin_return_types;
