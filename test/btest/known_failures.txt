@@ -120,8 +120,6 @@ test_insns.rb:a8f574e1fdcbf9fa test_insns.rb:473
 test_insns.rb:dbca57cf027f4feb test_insns.rb:473
 test_insns.rb:bc4d4a48935e55e5 test_insns.rb:473
 test_insns.rb:5a6b6e5c994ad702 test_insns.rb:473
-test_insns.rb:0e39c17b6824d8da test_insns.rb:473
-test_insns.rb:a05515e3b6627b25 test_insns.rb:473
 test_insns.rb:baffb5dca05a85e2 test_insns.rb:473
 test_insns.rb:8e16ecbc255ee21c test_insns.rb:473
 test_insns.rb:66c26cf6268d71c3 test_insns.rb:473
@@ -158,15 +156,6 @@ test_jump.rb:4c9b90ac1fae038f test_jump.rb:242
 test_literal.rb:38ee59fc0c0aed87 test_literal.rb:120
 test_literal.rb:b47961198f0b1184 test_literal.rb:121
 test_literal.rb:b17b811c8f954d15 test_literal.rb:122
-test_literal.rb:967f880239f3cdc9 test_literal.rb:127
-test_literal.rb:2ec1be189dbf5208 test_literal.rb:129
-test_literal.rb:29187d1a646aa9ed test_literal.rb:139
-test_literal.rb:344e17f4064366b2 test_literal.rb:144
-test_literal.rb:a73475c11edc3808 test_literal.rb:149
-test_literal.rb:b80e09a478fe3f49 test_literal.rb:154
-test_literal.rb:26d413485e267868 test_literal.rb:159
-test_literal.rb:b51b6c3b502eb547 test_literal.rb:164
-test_literal.rb:fc2f6e83ac03323b test_literal.rb:169
 test_literal.rb:eb479b1a6a9348dd test_literal.rb:178
 test_literal.rb:4b659710caae5f67 test_literal.rb:208
 test_literal.rb:222af0e3f11e0efa test_literal.rb:214

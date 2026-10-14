@@ -11,6 +11,7 @@ const Insn = ir.InstructionListNode;
 const parcopy = @import("../../utils/parcopy.zig");
 const UnionFind = @import("../../utils/union_find.zig").UnionFind;
 const regalloc = @import("../regalloc.zig");
+const primitive = @import("../../primitive.zig");
 const CatchEntry = @import("../../iseq.zig").CatchEntry;
 const source = @import("../../source.zig");
 const object = @import("../../object.zig");
@@ -51,6 +52,13 @@ const reload_regs = [_]Reg{ reload_a, reload_b, reload_c };
 /// `0..argc-1` are spoken for before the first definition.
 pub const max_args: u8 = 8; // including the receiver
 pub const ret: Reg = 0;
+
+/// The argument window and `ret`: what a call that stages `argc` arguments
+/// overwrites even when it runs no Ruby.
+pub fn argWindow(argc: u8) regalloc.RegSet {
+    const n: u6 = @intCast(@min(argc, max_args));
+    return ((@as(regalloc.RegSet, 1) << n) - 1) | (@as(regalloc.RegSet, 1) << ret);
+}
 
 pub fn arg(index: u8) Reg {
     std.debug.assert(index < max_args);
@@ -478,9 +486,9 @@ pub const LirInsn = union(enum) {
     /// the allocator reads the same fact from.
     pub fn reenters(self: LirInsn) bool {
         return switch (self) {
+            .invokebuiltin => |x| primitive.table[x.index].reenters,
             .call,
             .invokeblock,
-            .invokebuiltin,
             .hget,
             .cset,
             .cget,
@@ -492,6 +500,16 @@ pub const LirInsn = union(enum) {
             .alias,
             => true,
             else => false,
+        };
+    }
+
+    /// Registers the op overwrites besides its write: every one when it re-enters,
+    /// the argument window for a leaf primitive.
+    pub fn clobbered(self: LirInsn) regalloc.RegSet {
+        if (self.reenters()) return regalloc.all_regs;
+        return switch (self) {
+            .invokebuiltin => |x| argWindow(x.argc),
+            else => 0,
         };
     }
 };
@@ -518,7 +536,14 @@ pub fn compileWithRegs(mem: std.mem.Allocator, func: *Function, regs: usize) !Co
     const spills = try regalloc.linearScan(mem, intervals, regs);
     try verifyHandlerLiveIn(intervals, func, &info);
 
-    const save_sets = try regalloc.computeSaves(mem, intervals, built.call_sites);
+    const sites = try mem.alloc(regalloc.CallSite, built.call_sites.len);
+    defer mem.free(sites);
+    for (sites, built.call_sites) |*site, c| site.* = .{ .pos = c.id, .clobbers = switch (c.clobbers) {
+        .none => unreachable,
+        .all => regalloc.all_regs,
+        .args => |n| argWindow(n),
+    } };
+    const save_sets = try regalloc.computeSaves(mem, intervals, sites);
 
     return resolveSSA(mem, func, built, spills, save_sets);
 }
@@ -2430,8 +2455,13 @@ const Checker = struct {
                         if (stack.items.len < x.count + 1) return error.DropWithoutPush;
                         stack.items.len -= x.count + 1;
                     },
-                    // Everything that re-enters the interpreter destroys all regs
-                    else => if (insn.reenters()) @memset(regs, .unknown),
+                    // Re-entering the interpreter destroys every reg; a leaf call, its window.
+                    else => {
+                        const lost = insn.clobbered();
+                        for (regs, 0..) |*r, i| {
+                            if (lost >> @intCast(i) & 1 != 0) r.* = .unknown;
+                        }
+                    },
                 }
 
                 if (op.write) |w| regs[w.reg] = self.sym(w.orig);
@@ -3538,6 +3568,39 @@ test "compile saves exactly the registers a call site would destroy" {
         if (insn == .pushregs) runs += 1;
     }
     try std.testing.expectEqual(1, runs);
+}
+
+/// The save mask of the first `invokebuiltin` in `code`, with the register `x = 1` landed in.
+fn builtinSaves(code: []const u8) !struct { saved: u16, x: Reg } {
+    const allocator = std.testing.allocator;
+    const cfg = try function_mod.compileBuiltinScope(allocator, "test", code);
+    defer cfg.deinit();
+    const compiled = try compile(allocator, cfg);
+    defer compiled.deinit(allocator);
+    const insns = compiled.insns;
+    return .{
+        .saved = insns[try indexOf(insns, .invokebuiltin)].invokebuiltin.saved,
+        .x = try dstOfConst(insns, try fixnum(1)),
+    };
+}
+
+test "compile saves only the argument window around a leaf primitive" {
+    // `self` (register 0) and `x` both span the primitive. A leaf one overwrites
+    // only `arg(0)` and `ret`, so `x` stays put; one that can run Ruby saves both.
+    const leaf = try builtinSaves(
+        \\ x = 1
+        \\ Primitive.rb_class_superclass(x)
+        \\ puts x
+    );
+    try std.testing.expect(leaf.x != 0);
+    try std.testing.expectEqual(1 << 0, leaf.saved);
+
+    const reenters = try builtinSaves(
+        \\ x = 1
+        \\ Primitive.rb_method_klass(x)
+        \\ puts x
+    );
+    try std.testing.expectEqual((1 << 0) | (@as(u16, 1) << @intCast(reenters.x)), reenters.saved);
 }
 
 test "compile pops a call's survivors in the call unless overflow args sit above them" {

@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const lir = @import("lir.zig");
+const regalloc = @import("../regalloc.zig");
 const interpreter = @import("interpreter.zig");
 const ir = @import("../../frontend/ir.zig");
 const Insn = ir.InstructionListNode;
@@ -490,7 +491,7 @@ const Lifter = struct {
 
         // Before the write, so a result landing in a register the call clobbered
         // survives, and after the reads, which happened while it still held them.
-        if (insn.reenters()) self.killRegisters();
+        self.killRegisters(insn.clobbered());
 
         const result = try self.build(insn, args);
         if (roles.write) |reg| try self.write(b, reg, result orelse unreachable);
@@ -842,8 +843,10 @@ const Lifter = struct {
         try self.scope.writeVariable(name, self.hir_blocks[b], value);
     }
 
-    fn killRegisters(self: *Lifter) void {
-        @memset(&self.killed, true);
+    fn killRegisters(self: *Lifter, mask: regalloc.RegSet) void {
+        for (&self.killed, 0..) |*k, i| {
+            if (mask >> @intCast(i) & 1 != 0) k.* = true;
+        }
     }
 
     fn blockAt(self: *const Lifter, pc: lir.Target) BlockMap.Id {

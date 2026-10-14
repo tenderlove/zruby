@@ -21,6 +21,7 @@ const ShapeTree = @import("shape.zig").ShapeTree;
 const ShapeId = @import("shape.zig").ShapeId;
 const SymbolId = symbol.SymbolId;
 const SymbolTable = symbol.SymbolTable;
+const IdTable = @import("id_table.zig").IdTable;
 const hash = @import("hash.zig");
 const RHash = hash.RHash;
 const RSet = hash.RSet;
@@ -1262,13 +1263,19 @@ pub const Runtime = struct {
         std.debug.assert(m.cast(RMethod).owner == class);
         std.debug.assert(m.cast(RMethod).name == id);
 
-        // The method table is a stable `SymbolIdHash` handle — its own backing grows
-        // internally on `put`, so unlike `constSet` we never repoint `method_table`.
+        std.debug.assert(self.symbols.isInterned(id));
         if (!cls.ptr().method_table.isHeapObject()) {
-            const mt = try hash.SymbolIdHash.init(self, 4, Value.absent);
+            const mt = try IdTable.initDefault(self);
             self.heap.writeRef(cls.get(), &cls.ptr().method_table, mt);
         }
-        try cls.ptr().method_table.cast(hash.SymbolIdHash).put(&self.symbols, self, id, meth.get());
+        cls.ptr().method_table.cast(IdTable).put(self.heap, id, meth.get()) catch |err| switch (err) {
+            error.FullTable => {
+                // The table is a cell of its own size, so growing repoints the class.
+                const grown = try cls.ptr().method_table.cast(IdTable).grow(self);
+                self.heap.writeRef(cls.get(), &cls.ptr().method_table, grown);
+                cls.ptr().method_table.cast(IdTable).put(self.heap, id, meth.get()) catch unreachable;
+            },
+        };
 
         if (id == self.id_initialize) self.recomputeIvarEstimate(cls.get());
     }
@@ -1281,7 +1288,7 @@ pub const Runtime = struct {
             // `initialize` counts, and the iclass is a view onto the module's table.
             const mt = klass.resolveIClass().cast(RClass).method_table;
             if (!mt.isHeapObject()) continue;
-            const m = mt.cast(hash.SymbolIdHash).get(&self.symbols, self.id_initialize) orelse continue;
+            const m = mt.cast(IdTable).get(self.id_initialize) orelse continue;
             const def = m.cast(RMethod).body();
             if (def.kind != .iseq) continue;
             total += ivarsAssignedBy(def.iseq());
@@ -1348,7 +1355,7 @@ pub const Runtime = struct {
         while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
             const mt = klass.resolveIClass().cast(RClass).method_table;
             if (mt.isHeapObject()) {
-                if (mt.cast(hash.SymbolIdHash).get(&self.symbols, id)) |mv| return mv;
+                if (mt.cast(IdTable).get(id)) |mv| return mv;
             }
         }
         return null;
@@ -1357,12 +1364,12 @@ pub const Runtime = struct {
     /// Look up an *instance* method by name, starting from `class` itself (not its
     /// metaclass) and walking `super`. This is the table `def` writes into and the one
     /// `private :foo` re-tags — distinct from `findMethod`, which starts at `classOf`.
-    pub fn findInstanceMethod(self: *Runtime, class: Value, id: SymbolId) ?Value {
+    pub fn findInstanceMethod(_: *Runtime, class: Value, id: SymbolId) ?Value {
         var klass = class;
         while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
             const mt = klass.resolveIClass().cast(RClass).method_table;
             if (mt.isHeapObject()) {
-                if (mt.cast(hash.SymbolIdHash).get(&self.symbols, id)) |mv| return mv;
+                if (mt.cast(IdTable).get(id)) |mv| return mv;
             }
         }
         return null;
@@ -1401,7 +1408,7 @@ pub const Runtime = struct {
     /// was found in. `chain` is the ancestry the finding lookup walked — `classOf(recv)`
     /// for `findMethod`, the class itself for `findInstanceMethod`. `null` means there is
     /// no enclosing method, which is `eval` and class and module bodies.
-    pub fn superStartInChain(self: *const Runtime, chain: Value, entry: Value) ?Value {
+    pub fn superStartInChain(_: *const Runtime, chain: Value, entry: Value) ?Value {
         const e = entry.cast(RMethod);
         if (e.name == RMethod.no_name) return null;
         const id = e.body().original_id;
@@ -1415,7 +1422,7 @@ pub const Runtime = struct {
         while (k.isHeapObject()) : (k = k.cast(RClass).super) {
             const mt = k.resolveIClass().cast(RClass).method_table;
             if (!mt.isHeapObject()) continue;
-            const found = mt.cast(hash.SymbolIdHash).get(&self.symbols, id) orelse continue;
+            const found = mt.cast(IdTable).get(id) orelse continue;
             if (found.cast(RMethod).def == e.def) return k.cast(RClass).super;
         }
         // Only reachable if the definition left the chain since the lookup — a frame

@@ -6157,6 +6157,56 @@ test "a case/when condition past the matching arm is never evaluated" {
     ));
 }
 
+test "a safe-navigation call skips its arguments and answers nil on a nil receiver" {
+    const mem = testing.allocator;
+
+    try testing.expectEqual(Value.qnil, try evalSource(mem, "x = nil; x&.to_s"));
+    try testing.expectEqual(Value.fromInt(2), try evalSource(mem, "\"ab\"&.length"));
+    // Only nil skips; `false` still receives the call.
+    try testing.expectEqual(Value.qtrue, try evalSource(mem, "false&.!"));
+    // `$n` shows whether the argument ran.
+    try testing.expectEqual(Value.fromInt(0), try evalSource(mem,
+        \\ $n = 0
+        \\ def bump = ($n = $n + 1)
+        \\ nil&.foo(bump)
+        \\ $n
+    ));
+    try testing.expectEqual(Value.fromInt(1), try evalSource(mem,
+        \\ $n = 0
+        \\ def bump = ($n = $n + 1)
+        \\ 3&.+(bump)
+        \\ $n
+    ));
+}
+
+test "an attribute ||=, &&= and op= read once and write back through the setter" {
+    const mem = testing.allocator;
+    const prelude =
+        \\ class C
+        \\   attr_reader :v
+        \\   def initialize(v) = (@v = v)
+        \\   def v=(x)
+        \\     @v = x
+        \\     :ignored
+        \\   end
+        \\ end
+        \\ $n = 0
+        \\ def bump = ($n = $n + 1)
+        \\
+    ;
+    // The value is the right-hand side, not what `v=` answers; a set `v` skips it.
+    try testing.expectEqual(Value.fromInt(5), try evalSource(mem, prelude ++ "o = C.new(nil); o.v ||= 5; o.v"));
+    try testing.expectEqual(Value.fromInt(5), try evalSource(mem, prelude ++ "C.new(nil).v ||= 5"));
+    try testing.expectEqual(Value.fromInt(0), try evalSource(mem, prelude ++ "C.new(1).v ||= bump; $n"));
+    try testing.expectEqual(Value.fromInt(7), try evalSource(mem, prelude ++ "o = C.new(1); o.v &&= 7; o.v"));
+    try testing.expectEqual(Value.qfalse, try evalSource(mem, prelude ++ "o = C.new(false); o.v &&= 7; o.v"));
+    try testing.expectEqual(Value.fromInt(3), try evalSource(mem, prelude ++ "o = C.new(1); o.v += 2; o.v"));
+    // `&.` on nil skips the read, the right-hand side and the write.
+    try testing.expectEqual(Value.qnil, try evalSource(mem, prelude ++ "n = nil; n&.v += bump"));
+    try testing.expectEqual(Value.fromInt(0), try evalSource(mem, prelude ++ "n = nil; n&.v ||= bump; $n"));
+    try testing.expectEqual(Value.fromInt(4), try evalSource(mem, prelude ++ "o = C.new(3); o&.v += 1; o.v"));
+}
+
 test "a predicate-less case tests each condition's own truthiness" {
     const mem = testing.allocator;
 

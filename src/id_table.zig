@@ -1,0 +1,182 @@
+const std = @import("std");
+const Value = @import("value.zig").Value;
+const object = @import("object.zig");
+const ObjectHeader = object.ObjectHeader;
+const Heap = @import("heap.zig").Heap;
+const Runtime = @import("runtime.zig").Runtime;
+const SymbolId = @import("symbol.zig").SymbolId;
+
+pub const IdTable = struct {
+    header: ObjectHeader,
+    len: u32,
+    /// Capacity minus one; capacity is a power of two.
+    mask: u32,
+    // `cap` values follow the header, then `cap` u32 keys.
+
+    /// No interned id reaches this: it would take four billion symbols.
+    const empty_key = std.math.maxInt(u32);
+    const min_cap = 8;
+
+    pub fn init(rt: *Runtime, cap: u32) !Value {
+        std.debug.assert(std.math.isPowerOfTwo(cap) and cap >= min_cap);
+        const words = try rt.heap.allocCell(cellSize(cap));
+        const tbl: *IdTable = @ptrCast(words.ptr);
+        tbl.* = .{
+            .header = .{ .bits = .{ .layout = .id_table } },
+            .len = 0,
+            .mask = cap - 1,
+        };
+        @memset(tbl.values(), Value.absent);
+        @memset(tbl.keys(), empty_key);
+        return Value.fromHeapPtr(tbl);
+    }
+
+    pub fn initDefault(rt: *Runtime) !Value {
+        return init(rt, min_cap);
+    }
+
+    pub fn cellSize(cap: u32) usize {
+        const bytes = @sizeOf(IdTable) + cap * (@sizeOf(Value) + @sizeOf(u32));
+        return std.mem.alignForward(usize, bytes, @alignOf(IdTable));
+    }
+
+    fn capacity(self: *const IdTable) u32 {
+        return self.mask + 1;
+    }
+
+    fn values(self: *IdTable) []Value {
+        const bytes: [*]u8 = @ptrCast(self);
+        const base: [*]Value = @ptrCast(@alignCast(bytes + @sizeOf(IdTable)));
+        return base[0..self.capacity()];
+    }
+
+    fn keys(self: *IdTable) []u32 {
+        const bytes: [*]u8 = @ptrCast(self);
+        const base: [*]u32 = @ptrCast(@alignCast(bytes + @sizeOf(IdTable) + self.capacity() * @sizeOf(Value)));
+        return base[0..self.capacity()];
+    }
+
+    /// Fibonacci hashing: ids are small dense integers, so a multiply spreads them.
+    inline fn home(self: *const IdTable, key: u32) u32 {
+        return @truncate((@as(u64, key) *% 0x9E3779B97F4A7C15) >> 32 & self.mask);
+    }
+
+    /// The slot holding `key`, or the empty slot where it would go.
+    inline fn probe(self: *IdTable, key: u32) u32 {
+        const ks = self.keys();
+        var i = self.home(key);
+        while (ks[i] != key and ks[i] != empty_key) i = (i + 1) & self.mask;
+        return i;
+    }
+
+    pub fn get(self: *IdTable, id: SymbolId) ?Value {
+        const i = self.probe(@backingInt(id));
+        if (self.keys()[i] == empty_key) return null;
+        return self.values()[i];
+    }
+
+    /// Insert or rebind `id`. `error.FullTable` when a new key would push the load
+    /// past one half; the owner grows and retries. Never allocates.
+    pub fn put(self: *IdTable, heap: *Heap, id: SymbolId, value: Value) error{FullTable}!void {
+        const key = @backingInt(id);
+        std.debug.assert(key != empty_key);
+        const i = self.probe(key);
+        if (self.keys()[i] == empty_key) {
+            if ((self.len + 1) * 2 > self.capacity()) return error.FullTable;
+            self.keys()[i] = key;
+            self.len += 1;
+        }
+        heap.writeRef(Value.fromHeapPtr(self), &self.values()[i], value);
+    }
+
+    /// A copy at twice the capacity. Rehashed into the fresh cell with plain stores,
+    /// the same as `ConstTable.grow`: a young object holding old references needs no
+    /// barrier.
+    pub fn grow(self: *IdTable, rt: *Runtime) !Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const held = scope.hold(IdTable, Value.fromHeapPtr(self));
+
+        const new_val = try init(rt, held.ptr().capacity() * 2);
+        // Nothing allocates from here on, so both pointers stay put.
+        const old = held.ptr();
+        const new = new_val.cast(IdTable);
+        for (old.keys(), old.values()) |key, value| {
+            if (key == empty_key) continue;
+            const i = new.probe(key);
+            new.keys()[i] = key;
+            new.values()[i] = value;
+        }
+        new.len = old.len;
+        return new_val;
+    }
+
+    pub fn forEachRef(self: *IdTable, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *Value) void) void {
+        for (self.keys(), self.values()) |key, *value| {
+            if (key != empty_key and value.isHeapObject()) visit(ctx, value);
+        }
+    }
+};
+
+const testing = std.testing;
+const Process = @import("process.zig").Process;
+
+test "IdTable: insert, rebind, miss, and grow past the first capacity" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+    const rt = vm.runtime();
+
+    const scope = rt.newScope();
+    defer scope.release();
+    const tbl = scope.hold(IdTable, try IdTable.initDefault(rt));
+
+    const n = 100;
+    for (0..n) |i| {
+        const id: SymbolId = @enumFromInt(i * 7);
+        tbl.ptr().put(rt.heap, id, Value.fromInt(@intCast(i))) catch |err| switch (err) {
+            error.FullTable => {
+                tbl.set(try tbl.ptr().grow(rt));
+                try tbl.ptr().put(rt.heap, id, Value.fromInt(@intCast(i)));
+            },
+        };
+    }
+    const t = tbl.ptr();
+    try testing.expectEqual(n, t.len);
+    try testing.expect(t.capacity() >= 2 * n);
+    for (0..n) |i| try testing.expectEqual(Value.fromInt(@intCast(i)), t.get(@enumFromInt(i * 7)).?);
+    try testing.expectEqual(null, t.get(@enumFromInt(3)));
+
+    // Rebinding an existing key needs no room and leaves the count alone.
+    try t.put(rt.heap, @enumFromInt(0), Value.fromInt(-1));
+    try testing.expectEqual(Value.fromInt(-1), t.get(@enumFromInt(0)).?);
+    try testing.expectEqual(n, t.len);
+}
+
+test "IdTable: the collector sees each value and nothing else" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+    const rt = vm.runtime();
+
+    const scope = rt.newScope();
+    defer scope.release();
+    const str = scope.holdRef(try rt.newString("kept"));
+    const tbl = scope.hold(IdTable, try IdTable.initDefault(rt));
+    try tbl.ptr().put(rt.heap, @enumFromInt(1), str.get());
+    try tbl.ptr().put(rt.heap, @enumFromInt(2), Value.fromInt(5));
+
+    const Collect = struct {
+        n: usize = 0,
+        last: Value = Value.absent,
+        fn f(c: *@This(), slot: *Value) void {
+            c.n += 1;
+            c.last = slot.*;
+        }
+    };
+    var c: Collect = .{};
+    object.forEachReference(tbl.get(), &c, Collect.f);
+    // A classless cell: the string is the only reference.
+    try testing.expectEqual(1, c.n);
+    try testing.expectEqual(str.get(), c.last);
+}

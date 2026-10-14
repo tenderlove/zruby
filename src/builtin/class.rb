@@ -1,6 +1,6 @@
 class Class
   def new(...)
-    obj = allocate
+    obj = Primitive.rb_class_alloc(self)
     Primitive.send(obj, :initialize, ...)
     obj
   end
