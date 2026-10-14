@@ -528,6 +528,16 @@ pub fn build(b: *std.Build) void {
     for (onigmo_defines) |d| translate_onigmo.defineCMacro(d, null);
     const onigmo_c = translate_onigmo.addModule("onigmo_c");
 
+    // The compiler reads RBS annotations on user methods.
+    const translate_rbs = b.addTranslateC(.{
+        .root_source_file = b.path("rbs/include/rbs.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    translate_rbs.addIncludePath(b.path("rbs/include"));
+    translate_rbs.defineCMacro("_FORTIFY_SOURCE", "0");
+    const rbs_c = translate_rbs.addModule("rbs_c");
+
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -537,6 +547,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "zigtest", .module = mod },
             .{ .name = "prism_c", .module = prism_c },
             .{ .name = "onigmo_c", .module = onigmo_c },
+            .{ .name = "rbs_c", .module = rbs_c },
             .{ .name = "build_options", .module = build_options_mod },
             .{ .name = "rbs_signatures", .module = rbs_signatures_mod },
         },
@@ -545,6 +556,7 @@ pub fn build(b: *std.Build) void {
     exe_mod.addIncludePath(b.path("prism/include"));
     addPrismSource(b, exe_mod, prism_src);
     addOnigmoSource(b, exe_mod);
+    addRbsSource(b, exe_mod);
 
     const exe = b.addExecutable(.{
         .name = "zruby",
@@ -617,6 +629,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "zigtest", .module = mod },
             .{ .name = "prism_c", .module = prism_c },
             .{ .name = "onigmo_c", .module = onigmo_c },
+            .{ .name = "rbs_c", .module = rbs_c },
             .{ .name = "build_options", .module = build_options_mod },
             .{ .name = "rbs_signatures", .module = rbs_signatures_mod },
         },
@@ -625,6 +638,7 @@ pub fn build(b: *std.Build) void {
     exe_test_mod.addIncludePath(b.path("prism/include"));
     addPrismSource(b, exe_test_mod, prism_src);
     addOnigmoSource(b, exe_test_mod);
+    addRbsSource(b, exe_test_mod);
 
     const exe_unit_tests = b.addTest(.{
         .root_module = exe_test_mod,

@@ -12,6 +12,7 @@ const function_mod = @import("../../frontend/function.zig");
 const Function = function_mod.Function;
 const iseq_mod = @import("../../iseq.zig");
 const RISeq = iseq_mod.RISeq;
+const object = @import("../../object.zig");
 const Runtime = @import("../../runtime.zig").Runtime;
 const Value = @import("../../value.zig").Value;
 const source = @import("../../source.zig");
@@ -254,6 +255,14 @@ const Lifter = struct {
                 // parameter and the one `ldrarg` reads it back at.
                 try self.writeName(0, self.incomingName(@intCast(self.argc - i + 1)), param);
             }
+        }
+
+        // The entry guard the original's `self` had, which lowering dropped. After
+        // every `getparam`, which have to lead the prologue.
+        if (self.iseq.self_types != 0) {
+            self.scope.self_types = .fromBits(self.iseq.self_types);
+            const self_val = try self.read(0, lir.arg(0));
+            try self.write(0, lir.arg(0), try self.scope.pushGuardType(self_val, .fromBits(self.iseq.self_types)));
         }
     }
 
@@ -571,11 +580,11 @@ const Lifter = struct {
             .lte => try scope.pushLte(args[0], args[1]),
             .lt => try scope.pushLt(args[0], args[1]),
             .istype => |x| try scope.pushIsTypeSet(args[0], x.types),
-            .guardtype => |x| try scope.pushGuardType(args[0], x.types),
             .checktype => |x| if (x.reason.takesOperands())
                 try scope.pushCheckType(args[0], x.types, x.negate, x.reason, args[1], args[2])
             else
                 try scope.pushCheckType(args[0], x.types, x.negate, x.reason, null, null),
+            .checkdecl => |x| try scope.pushCheckDecl(args[0], x.types, if (x.class != null) args[1] else null),
             .fixsign => try scope.pushFixSign(args[0]),
             .fixadd => try scope.pushFixnumAdd(args[0], args[1]),
             .fixaddi => |x| try scope.pushFixnumAddImm(args[0], x.imm, x.saturate),
@@ -1133,6 +1142,38 @@ fn expectRoundTripWithRegs(
         return error.LiftedHirDiffers;
     }
     return both;
+}
+
+test "what a builtin's self was guarded as survives into the ISeq and back" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+    const rt = vm.runtime();
+
+    const top = try function_mod.compileBuiltinScope(mem, "<test>",
+        \\ # @rbs self: fix
+        \\ def n = succ
+    );
+    defer top.deinit();
+
+    const scope = rt.newScope();
+    defer scope.release();
+    const held = scope.holdRef(try interpreter.encode(mem, rt, top));
+    const iseq = held.get().cast(RISeq).childSlice()[0].cast(RISeq);
+    // Lowering dropped the guard; the ISeq keeps what it said.
+    try testing.expect(object.TypeSet.fromBits(iseq.self_types).isOnly(.fixnum));
+
+    const back = try lift(mem, rt, iseq);
+    defer back.deinit();
+    var guards: usize = 0;
+    for (back.blockList()) |bb| {
+        var it = bb.instructionIter(.{});
+        while (it.next()) |insn| if (insn.data == .guardtype) {
+            guards += 1;
+            try testing.expect(insn.data.guardtype.types.isOnly(.fixnum));
+        };
+    }
+    try testing.expectEqual(1, guards);
 }
 
 test "lifting a straight-line function" {

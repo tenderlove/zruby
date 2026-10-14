@@ -1434,14 +1434,7 @@ pub const VM = struct {
             },
             .istype => {
                 const x: GuardType = @bitCast(v.words[pc]);
-                regs[x.dst] = Value.fromBool(guardTypeHolds(regs[x.src], x.types));
-                pc += 1;
-                continue :vm v.step(pc);
-            },
-            .guardtype => {
-                const x: GuardType = @bitCast(v.words[pc]);
-                std.debug.assert(guardTypeHolds(regs[x.src], x.types));
-                regs[x.dst] = regs[x.src];
+                regs[x.dst] = Value.fromBool(atomIn(regs[x.src], x.types));
                 pc += 1;
                 continue :vm v.step(pc);
             },
@@ -1450,7 +1443,7 @@ pub const VM = struct {
                 const src = regs[x.src];
                 // `negate` flips which answer is the miss. A value whose layout has no
                 // atom is in no set, so it fails a plain check and passes a negated one.
-                if (guardTypeHolds(src, x.types) == x.negate) {
+                if (atomIn(src, x.types) == x.negate) {
                     self.ec.sp = sp;
                     const err = switch (x.reason) {
                         // An Integer that is not a Fixnum is right in kind and wrong in size.
@@ -1464,6 +1457,30 @@ pub const VM = struct {
                         .cmp_failed => compar.cmperr(self.rt, regs[x.lhs], regs[x.rhs]),
                     };
                     try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.step(pc);
+                }
+                regs[x.dst] = src;
+                pc += 1;
+                continue :vm v.step(pc);
+            },
+            .checkdecl => {
+                const x: CheckDecl = @bitCast(v.words[pc]);
+                const src = regs[x.src];
+                const ok = atomIn(src, x.types) or
+                    (x.class != CheckDecl.no_class and self.rt.isKindOf(src, regs[x.class]));
+                if (!ok) {
+                    self.ec.sp = sp;
+                    var buf: [256]u8 = undefined;
+                    const class = if (x.class == CheckDecl.no_class) null else regs[x.class];
+                    const expected = declaredName(&buf, x.types, class);
+                    // Fatal, so the method's caller can't rescue its way past a broken
+                    // contract. The `TypeError` it carries has the backtrace, which says where.
+                    const err = self.rt.raisef(self.rt.eTypeError, "expected {s}, got {s}", .{ expected, conversionName(self.rt, src) });
+                    const fatal = if (err == error.RubyException) blk: {
+                        self.captureBacktrace(fp, pc) catch {};
+                        break :blk self.rt.raiseFatal();
+                    } else err;
+                    try self.intoHandler(fatal, cursor, entry_sp);
                     continue :vm v.step(pc);
                 }
                 regs[x.dst] = src;
@@ -3400,14 +3417,24 @@ pub const CheckType = packed struct(u64) {
     _pad: @Int(.unsigned, 64 - 8 * 5 - 1 - @bitSizeOf(ir.CheckReason) - @bitSizeOf(object.TypeSet.Bits)) = 0,
 };
 pub const GuardType = packed struct(u64) { op: Op, dst: u8, src: u8, types: object.TypeSet.Bits, _pad: @Int(.unsigned, 40 - @bitSizeOf(object.TypeSet.Bits)) = 0 };
+/// `class` is `no_class` when only atoms are accepted.
+pub const CheckDecl = packed struct(u64) {
+    op: Op,
+    dst: u8,
+    src: u8,
+    class: u8,
+    types: object.TypeSet.Bits,
+    _pad: @Int(.unsigned, 64 - 8 * 4 - @bitSizeOf(object.TypeSet.Bits)) = 0,
 
-/// Whether a `guardtype` holds. Deliberately `noinline`: `run` is one huge
+    pub const no_class: u8 = 0xff;
+};
+
+/// Whether `v` has one of the atoms in `bits`. Deliberately `noinline`: `run` is one huge
 /// function whose Debug stack frame already sits near what `max_reentry_depth`
 /// allows, and inlining this check's locals into it exhausts the C stack before
 /// the depth limit can trip.
-noinline fn guardTypeHolds(v: Value, bits: object.TypeSet.Bits) bool {
-    // A value whose layout has no atom (`.range`, ...) can never be in the
-    // guarded set, so `null` fails either way.
+noinline fn atomIn(v: Value, bits: object.TypeSet.Bits) bool {
+    // A value whose layout has no atom (`.range`, ...) is in no set.
     const atom = v.atomOf() orelse return false;
     return object.TypeSet.fromBits(bits).contains(atom);
 }
@@ -3417,6 +3444,34 @@ fn conversionName(rt: *Runtime, v: Value) []const u8 {
     if (v == Value.qtrue) return "true";
     if (v == Value.qfalse) return "false";
     return rt.nameOfClassOf(v);
+}
+
+fn declaredName(buf: []u8, bits: object.TypeSet.Bits, class: ?Value) []const u8 {
+    var w = std.Io.Writer.fixed(buf);
+    const set = object.TypeSet.fromBits(bits);
+    var first = true;
+    const sep = struct {
+        fn put(wr: *std.Io.Writer, f: *bool, name: []const u8) void {
+            wr.print("{s}{s}", .{ if (f.*) "" else " | ", name }) catch {};
+            f.* = false;
+        }
+    }.put;
+    if (class) |k| {
+        var name_buf: [128]u8 = undefined;
+        sep(&w, &first, if (k.isHeapObject() and (k.isClass() or k.isModule())) k.cast(RClass).class2name(&name_buf) else "?");
+    }
+    if (set.contains(.fixnum) or set.contains(.bignum)) sep(&w, &first, "Integer");
+    const named = [_]struct { object.Atom, []const u8 }{
+        .{ .flonum, "Float" }, .{ .symbol, "Symbol" }, .{ .string, "String" }, .{ .array, "Array" }, .{ .hash, "Hash" },
+    };
+    for (named) |n| if (set.contains(n[0])) sep(&w, &first, n[1]);
+    if (set.contains(.true_) and set.contains(.false_)) {
+        sep(&w, &first, "bool");
+    } else if (set.contains(.true_)) {
+        sep(&w, &first, "true");
+    } else if (set.contains(.false_)) sep(&w, &first, "false");
+    if (set.contains(.nil)) sep(&w, &first, "nil");
+    return w.buffered();
 }
 
 /// A human name for a `coerce_to` target set, for its `TypeError` message. Only
@@ -3538,8 +3593,8 @@ pub const Encoded = union(Op) {
     intern: Mov,
     eql: Eql,
     istype: GuardType,
-    guardtype: GuardType,
     checktype: CheckType,
+    checkdecl: CheckDecl,
     fixadd: Eql,
     fixaddi: FixnumAddImm,
     fixsign: Mov,
@@ -3629,8 +3684,8 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .not => .{ .not = @bitCast(word) },
         .intern => .{ .intern = @bitCast(word) },
         .istype => .{ .istype = @bitCast(word) },
-        .guardtype => .{ .guardtype = @bitCast(word) },
         .checktype => .{ .checktype = @bitCast(word) },
+        .checkdecl => .{ .checkdecl = @bitCast(word) },
         .fixadd => .{ .fixadd = @bitCast(word) },
         .fixaddi => .{ .fixaddi = @bitCast(word) },
         .fixsign => .{ .fixsign = @bitCast(word) },
@@ -3872,7 +3927,6 @@ const Pools = struct {
                 .rhs = try p.reg(x.rhs),
             }),
             .istype => |x| @bitCast(GuardType{ .op = .istype, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .types = x.types.toBits() }),
-            .guardtype => |x| @bitCast(GuardType{ .op = .guardtype, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .types = x.types.toBits() }),
             .checktype => |x| @bitCast(CheckType{
                 .op = .checktype,
                 .dst = try p.reg(x.dst),
@@ -3882,6 +3936,13 @@ const Pools = struct {
                 .reason = x.reason,
                 .lhs = try p.reg(x.lhs),
                 .rhs = try p.reg(x.rhs),
+            }),
+            .checkdecl => |x| @bitCast(CheckDecl{
+                .op = .checkdecl,
+                .dst = try p.reg(x.dst),
+                .src = try p.reg(x.src),
+                .class = if (x.class) |k| try p.reg(k) else CheckDecl.no_class,
+                .types = x.types.toBits(),
             }),
             .fixsign => |x| @bitCast(Mov{ .op = .fixsign, .dst = try p.reg(x.dst), .src = try p.reg(x.src) }),
             .fixadd => |x| @bitCast(Eql{
@@ -4275,7 +4336,7 @@ fn encodeOnce(mem: std.mem.Allocator, rt: *Runtime, func: *Function, regs: usize
         .locals = func.locals,
         .locals_in_env = func.locals_in_env,
         .children = children_ref,
-        .meta = .{ .arity = func.arity, .trusted = func.trusted },
+        .meta = .{ .arity = func.arity, .trusted = func.trusted, .self_types = func.self_types },
     });
 }
 
@@ -4394,6 +4455,7 @@ pub fn assemble(mem: std.mem.Allocator, rt: *Runtime, spec: Assembly) !Value {
         .{
             .arity = spec.meta.arity,
             .trusted = spec.meta.trusted,
+            .self_types = spec.meta.self_types,
             .locals = local_ids,
             .locals_in_env = spec.locals_in_env,
         },
@@ -4521,8 +4583,13 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
         .not => |x| .{ .not = .{ .dst = x.dst, .src = x.src } },
         .intern => |x| .{ .intern = .{ .dst = x.dst, .src = x.src } },
         .istype => |x| .{ .istype = .{ .dst = x.dst, .src = x.src, .types = .fromBits(x.types) } },
-        .guardtype => |x| .{ .guardtype = .{ .dst = x.dst, .src = x.src, .types = .fromBits(x.types) } },
         .checktype => |x| .{ .checktype = .{ .dst = x.dst, .src = x.src, .types = .fromBits(x.types), .negate = x.negate, .reason = x.reason, .lhs = x.lhs, .rhs = x.rhs } },
+        .checkdecl => |x| .{ .checkdecl = .{
+            .dst = x.dst,
+            .src = x.src,
+            .class = if (x.class == CheckDecl.no_class) null else x.class,
+            .types = .fromBits(x.types),
+        } },
         .fixsign => |x| .{ .fixsign = .{ .dst = x.dst, .src = x.src } },
         .fixadd => |x| .{ .fixadd = .{ .dst = x.dst, .lhs = x.lhs, .rhs = x.rhs } },
         .fixaddi => |x| .{ .fixaddi = .{ .dst = x.dst, .src = x.src, .imm = x.imm, .saturate = x.saturate } },
@@ -5085,9 +5152,10 @@ test "every instruction survives a trip through the ISeq" {
         .{ .intern = .{ .dst = 1, .src = 2 } },
         .{ .eql = .{ .dst = 1, .lhs = 2, .rhs = 3 } },
         .{ .istype = .{ .dst = 1, .src = 2, .types = types } },
-        .{ .guardtype = .{ .dst = 1, .src = 2, .types = types } },
         .{ .checktype = .{ .dst = 1, .src = 2, .types = types, .negate = false, .reason = .implicit_conversion, .lhs = 2, .rhs = 2 } },
         .{ .checktype = .{ .dst = 1, .src = 2, .types = types, .negate = true, .reason = .cmp_failed, .lhs = 3, .rhs = 4 } },
+        .{ .checkdecl = .{ .dst = 1, .src = 2, .class = 3, .types = types } },
+        .{ .checkdecl = .{ .dst = 1, .src = 2, .class = null, .types = types } },
         .{ .fixsign = .{ .dst = 1, .src = 2 } },
         .{ .fixadd = .{ .dst = 1, .lhs = 2, .rhs = 3 } },
         .{ .fixaddi = .{ .dst = 1, .src = 2, .imm = -9, .saturate = false } },
@@ -6584,6 +6652,101 @@ test "** refuses an argument it cannot coerce" {
 
     try testing.expectEqualStrings("String can't be coerced into Float", (try out.get(0)).cast(RString).slice());
     try testing.expectEqualStrings("nil can't be coerced into Integer", (try out.get(1)).cast(RString).slice());
+}
+
+/// The message of the `TypeError` a failed declared-type check raised, which arrives
+/// as a fatal error.
+fn declFailure(vm: *Process, mem: std.mem.Allocator, src: []const u8) ![]const u8 {
+    const rt = vm.runtime();
+    try testing.expectError(error.RubyException, vm.evalString(mem, src));
+    try testing.expect(rt.errinfo.classOf() == rt.cFatal);
+    const exc = rt.unwrapFatal(rt.errinfo);
+    try testing.expect(exc.classOf() == rt.eTypeError);
+    return exc.cast(RException).message.cast(RString).slice();
+}
+
+test "a method's RBS annotations are checked on entry and on return" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    _ = try vm.evalString(mem,
+        \\ class Foo
+        \\   #: (Integer, ?String?, key: Bar) -> Integer
+        \\   def go(x, y = nil, key:) = x + 1
+        \\
+        \\   # @rbs return: String
+        \\   def ret(x)
+        \\     [1].each { return x } if x == 0
+        \\     return x if x == 1
+        \\     x.to_s
+        \\   end
+        \\ end
+        \\ class Bar; end
+    );
+    try testing.expectEqual(Value.fromInt(2), try vm.evalString(mem, "Foo.new.go(1, key: Bar.new)"));
+    try testing.expectEqualStrings("2", (try vm.evalString(mem, "Foo.new.ret(2)")).cast(RString).slice());
+
+    const cases = [_][2][]const u8{
+        .{ "Foo.new.go('1', key: Bar.new)", "expected Integer, got String" },
+        .{ "Foo.new.go(1, 2, key: Bar.new)", "expected String | nil, got Integer" },
+        // `Bar` is looked up when the check runs, so it can be defined after the method.
+        .{ "Foo.new.go(1, key: 3)", "expected Bar, got Integer" },
+        .{ "Foo.new.ret(1)", "expected String, got Integer" },
+        // A block's `return` leaves the method too.
+        .{ "Foo.new.ret(0)", "expected String, got Integer" },
+    };
+    for (cases) |case| try testing.expectEqualStrings(case[1], try declFailure(vm, mem, case[0]));
+}
+
+test "a failed declared-type check can't be rescued, but every ensure runs" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const message = try declFailure(vm, mem,
+        \\ #: (Integer) -> Integer
+        \\ def f(x) = x
+        \\ $log = []
+        \\ begin
+        \\   begin
+        \\     f("no")
+        \\   rescue TypeError, Exception, Object
+        \\     $log << :rescued
+        \\   ensure
+        \\     $log << :inner
+        \\   end
+        \\ rescue
+        \\   $log << :rescued
+        \\ ensure
+        \\   $log << :outer
+        \\ end
+    );
+    try testing.expectEqualStrings("expected Integer, got String", message);
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "$log == [:inner, :outer]"));
+
+    // `rescue Object` still takes an ordinary exception, and still lets a leave through.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\ def h = begin; [1].each { return :ret }; rescue Object; :bad; end
+        \\ (begin; raise "x"; rescue Object => e; e.class; end) == RuntimeError && h == :ret
+    ));
+}
+
+test "an annotation's class names resolve the way the method body's would" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\ module A
+        \\   class B; end
+        \\   class C
+        \\     #: (B, ::A::B) -> Symbol
+        \\     def m(x, y) = :ok
+        \\   end
+        \\ end
+        \\ A::C.new.m(A::B.new, A::B.new) == :ok
+    ));
 }
 
 test "Float#>= compares against Floats and Integers" {

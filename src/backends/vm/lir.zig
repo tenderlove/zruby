@@ -145,8 +145,8 @@ pub const LirInsn = union(enum) {
     intern: struct { dst: Reg, src: Reg },
     eql: struct { dst: Reg, lhs: Reg, rhs: Reg },
     istype: struct { dst: Reg, src: Reg, types: object.TypeSet },
-    guardtype: struct { dst: Reg, src: Reg, types: object.TypeSet },
     checktype: struct { dst: Reg, src: Reg, types: object.TypeSet, negate: bool, reason: ir.CheckReason, lhs: Reg, rhs: Reg },
+    checkdecl: struct { dst: Reg, src: Reg, class: ?Reg, types: object.TypeSet },
     fixadd: struct { dst: Reg, lhs: Reg, rhs: Reg },
     fixaddi: struct { dst: Reg, src: Reg, imm: i16, saturate: bool },
     fixsign: struct { dst: Reg, src: Reg },
@@ -331,16 +331,17 @@ pub const LirInsn = union(enum) {
                 op.read(x.src);
                 op.writes(x.dst);
             },
-            .guardtype => |x| {
-                op.read(x.src);
-                op.writes(x.dst);
-            },
             .checktype => |x| {
                 op.read(x.src);
                 if (x.reason.takesOperands()) {
                     op.read(x.lhs);
                     op.read(x.rhs);
                 }
+                op.writes(x.dst);
+            },
+            .checkdecl => |x| {
+                op.read(x.src);
+                if (x.class) |k| op.read(k);
                 op.writes(x.dst);
             },
             .fixsign => |x| {
@@ -522,7 +523,7 @@ pub fn compile(mem: std.mem.Allocator, func: *Function) !Compiled {
 pub fn compileWithRegs(mem: std.mem.Allocator, func: *Function, regs: usize) !Compiled {
     std.debug.assert(regs > 0 and regs <= num_regs);
 
-    try func.dropClassGuards();
+    try func.dropGuards();
     var info = try func.analyze(mem);
     defer info.deinit();
 
@@ -1150,11 +1151,8 @@ const LirAssembler = struct {
                 .src = try site.read(x.in),
                 .types = x.types,
             } }),
-            .guardtype => |x| try self.append(mem, insn, .{ .guardtype = .{
-                .dst = site.write(insn),
-                .src = try site.read(x.in),
-                .types = x.types,
-            } }),
+            // `dropGuards` took every one out before register allocation.
+            .guardtype => unreachable,
             .checktype => |x| {
                 const dst = site.write(insn);
                 const src = try site.read(x.in);
@@ -1166,6 +1164,16 @@ const LirAssembler = struct {
                     .reason = x.reason,
                     .lhs = if (x.lhs) |l| try site.read(l) else src,
                     .rhs = if (x.rhs) |r| try site.read(r) else src,
+                } });
+            },
+            .checkdecl => |x| {
+                const dst = site.write(insn);
+                const src = try site.read(x.in);
+                try self.append(mem, insn, .{ .checkdecl = .{
+                    .dst = dst,
+                    .src = src,
+                    .class = if (x.class) |k| try site.read(k) else null,
+                    .types = x.types,
                 } });
             },
             .fixsign => |x| try self.append(mem, insn, .{ .fixsign = .{
@@ -2916,12 +2924,6 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try writeReg(x.src, w);
             try w.print(", {f}", .{x.types});
         },
-        .guardtype => |x| {
-            try writeReg(x.dst, w);
-            try w.print(", ", .{});
-            try writeReg(x.src, w);
-            try w.print(", {f}", .{x.types});
-        },
         .checktype => |x| {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
@@ -2933,6 +2935,16 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
                 try w.print(", ", .{});
                 try writeReg(x.rhs, w);
                 try w.print(")", .{});
+            }
+        },
+        .checkdecl => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", ", .{});
+            try writeReg(x.src, w);
+            try w.print(", {f}", .{x.types});
+            if (x.class) |k| {
+                try w.print(" or kind of ", .{});
+                try writeReg(k, w);
             }
         },
         .fixsign => |x| {

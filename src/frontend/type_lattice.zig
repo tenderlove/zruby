@@ -203,6 +203,11 @@ fn transfer(insn: *Insn, types: []const TypeSet, returns: ReturnTable) TypeSet {
             const in = types[x.in.resolve().id];
             return if (x.negate) in.without(x.types) else in.intersect(x.types);
         },
+        // A kind of a class can have any layout, so only a check without one narrows.
+        .checkdecl => |x| {
+            const in = types[x.in.resolve().id];
+            return if (x.class == null) in.intersect(x.types) else in;
+        },
 
         // `loadblock` reads the frame's block slot, which is nil when the caller
         // passed no block. `param_layout` is not a Ruby value at all — it is a
@@ -297,54 +302,73 @@ const call_folds = std.StaticStringMap(CallFold).initComptime(.{
     .{ "block_given?", .block_given },
 });
 
-/// A value a `cond` found truthy can't be nil or false where only that branch reaches.
-/// Guard it at the top of the branch and point the uses the branch dominates at the guard.
-/// Only guards that pick up a use are made, so a second run over the same graph finds nothing.
+/// What a `cond` proves about the value it tested, where only one path reaches the
+/// branch: truthy on the taken side of a truthiness test, and on either side of an
+/// atom test, in or out of the atoms. Guard the value at the top of the branch and
+/// point the uses the branch dominates at the guard. Only guards that pick up a use
+/// are made, so a second run over the same graph finds nothing.
 pub fn narrowBranches(arena: std.mem.Allocator, rpo: []const *BasicBlock, types: []const TypeSet, dom: *const DominatorTree) !usize {
     var narrowed: usize = 0;
     for (rpo) |bb| {
         const term = bb.finishInsn() orelse continue;
         if (term.data != .cond) continue;
         const c = term.data.cond;
-        const branch = c.truthy;
-        if (branch == c.falsy or branch.predecessors.items.len != 1) continue;
-
         const cond_in = c.condition.resolve();
-        const value = if (cond_in.data == .tst) cond_in.data.tst.in.resolve() else cond_in;
-        const set = types[value.id];
-        const narrow = set.withoutFalsy();
-        // `top` would guard nearly everything for nothing a fold can use.
-        if (set.hasEveryAtom() or narrow.eql(set) or narrow.isBottom()) continue;
+        // An `if` tests through a `tst`, which a boolean passes through unchanged.
+        const tested = if (cond_in.data == .tst) cond_in.data.tst.in.resolve() else cond_in;
 
-        var guard: ?*Insn = null;
-        for (rpo) |ub| {
-            const dominated = dom.dominates(branch, ub);
-            var it = ub.instructionIter(.{});
-            while (it.next()) |insn| {
-                if (insn.alias != null) continue;
-                switch (insn.data) {
-                    // A phi reads its operand at the end of the predecessor it came through.
-                    .phi => |*p| for (p.params.items, ub.predecessors.items) |*param, pred| {
-                        if (param.*.resolve() != value or !dom.dominates(branch, pred)) continue;
-                        param.* = guard orelse try newGuard(arena, branch, value, narrow, &guard);
-                    },
-                    // Leaves an earlier run's guard on the value it guards.
-                    .guardtype => |g| if (g.in.resolve() == value) continue,
-                    else => {},
-                }
-                if (insn.data == .phi or !dominated) continue;
-                var inputs = insn.data.inputIter();
-                while (inputs.next()) |in| {
-                    if (in.resolve() != value) continue;
-                    const g = guard orelse try newGuard(arena, branch, value, narrow, &guard);
-                    insn.data.mapOperands(Swap{ .from = value, .to = g }, Swap.apply);
-                    break;
-                }
+        if (tested.data == .istype) {
+            const t = tested.data.istype;
+            const value = t.in.resolve();
+            const set = types[value.id];
+            if (try narrowEdge(arena, rpo, dom, c.truthy, c.falsy, value, set, set.intersect(t.types))) narrowed += 1;
+            // Everything but a few atoms is still nearly everything.
+            if (!set.hasEveryAtom()) {
+                if (try narrowEdge(arena, rpo, dom, c.falsy, c.truthy, value, set, set.without(t.types))) narrowed += 1;
             }
+            continue;
         }
-        if (guard != null) narrowed += 1;
+
+        const set = types[tested.id];
+        // `top` would guard nearly everything for nothing a fold can use.
+        if (set.hasEveryAtom()) continue;
+        if (try narrowEdge(arena, rpo, dom, c.truthy, c.falsy, tested, set, set.withoutFalsy())) narrowed += 1;
     }
     return narrowed;
+}
+
+/// Guards `value` as `narrow` at the top of `branch`, if only the `cond` reaches it.
+fn narrowEdge(arena: std.mem.Allocator, rpo: []const *BasicBlock, dom: *const DominatorTree, branch: *BasicBlock, other: *BasicBlock, value: *Insn, set: TypeSet, narrow: TypeSet) !bool {
+    if (branch == other or branch.predecessors.items.len != 1) return false;
+    if (narrow.eql(set) or narrow.isBottom()) return false;
+
+    var guard: ?*Insn = null;
+    for (rpo) |ub| {
+        const dominated = dom.dominates(branch, ub);
+        var it = ub.instructionIter(.{});
+        while (it.next()) |insn| {
+            if (insn.alias != null) continue;
+            switch (insn.data) {
+                // A phi reads its operand at the end of the predecessor it came through.
+                .phi => |*p| for (p.params.items, ub.predecessors.items) |*param, pred| {
+                    if (param.*.resolve() != value or !dom.dominates(branch, pred)) continue;
+                    param.* = guard orelse try newGuard(arena, branch, value, narrow, &guard);
+                },
+                // Leaves an earlier run's guard on the value it guards.
+                .guardtype => |g| if (g.in.resolve() == value) continue,
+                else => {},
+            }
+            if (insn.data == .phi or !dominated) continue;
+            var inputs = insn.data.inputIter();
+            while (inputs.next()) |in| {
+                if (in.resolve() != value) continue;
+                const g = guard orelse try newGuard(arena, branch, value, narrow, &guard);
+                insn.data.mapOperands(Swap{ .from = value, .to = g }, Swap.apply);
+                break;
+            }
+        }
+    }
+    return guard != null;
 }
 
 const Swap = struct {
