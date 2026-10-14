@@ -279,36 +279,43 @@ class Array
 
   #: () -> String
   def inspect
-    seen = Set.new.compare_by_identity
-    seen.add(self)
+    # Each open Array holds a guard entry, the same one `Hash#inspect` checks, so a
+    # cycle through either is caught. `arys` is the guard's stack order.
+    return "[...]" unless Primitive.rb_recursion_push(:inspect, self, nil)
     arys = [self]
     idxs = [0]
     out = "["
-    until arys.length.equal? 0
-      top = arys.length.pred
-      ary = arys[top]
-      idx = idxs[top]
-      if idx < ary.length
-        idxs[top] = idx.saturating_succ
-        out = out + ", " if idx > 0
-        item = ary[idx]
-        if item.is_a?(Array)
-          if seen.include?(item)
-            out = out + "[...]"
+    begin
+      until arys.length.equal? 0
+        top = arys.length.pred
+        ary = arys[top]
+        idx = idxs[top]
+        if idx < ary.length
+          idxs[top] = idx.saturating_succ
+          out = out + ", " if idx > 0
+          item = ary[idx]
+          if item.is_a?(Array)
+            if Primitive.rb_recursion_push(:inspect, item, nil)
+              arys << item
+              idxs << 0
+              out = out + "["
+            else
+              out = out + "[...]"
+            end
           else
-            seen.add(item)
-            arys << item
-            idxs << 0
-            out = out + "["
+            out = out + item.inspect
           end
         else
-          out = out + item.inspect
+          out = out + "]"
+          Primitive.rb_recursion_pop(:inspect, ary, nil)
+          arys.pop
+          idxs.pop
         end
-      else
-        out = out + "]"
-        seen.delete(ary)
-        arys.pop
-        idxs.pop
+      end
+    ensure
+      # Only a raise leaves Arrays open.
+      until arys.length.equal? 0
+        Primitive.rb_recursion_pop(:inspect, arys.pop, nil)
       end
     end
     out

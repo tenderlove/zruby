@@ -37,6 +37,7 @@ const ShapeWord = @import("shape.zig").ShapeWord;
 const ShapeId = @import("shape.zig").ShapeId;
 const FieldLayout = @import("shape.zig").FieldLayout;
 const RThread = @import("thread.zig").RThread;
+const IdTable = @import("id_table.zig").IdTable;
 
 pub const Layout = enum(u8) {
     string,
@@ -45,6 +46,7 @@ pub const Layout = enum(u8) {
     class,
     module,
     const_table,
+    id_table,
     hash,
     set,
     st_hash,
@@ -741,6 +743,7 @@ fn baseSizeOf(v: Value) usize {
         // Variable-length like the buffers above: header + inline constant entries.
         // The type is private to `class.zig`, so the size comes from there.
         .const_table => class.constTableCellSize(v),
+        .id_table => IdTable.cellSize(v.cast(IdTable).mask + 1),
         .iseq => RISeq.cellSize(
             v.cast(RISeq).insn_len,
             v.cast(RISeq).catch_len,
@@ -822,6 +825,8 @@ pub fn forEachReference(
         // Each entry's value is a reference; the names are `SymbolId`s, not objects.
         // `class.zig` owns the entry layout and walks it.
         .const_table => class.constTableForEachRef(v, ctx, visit),
+        // Keys are `SymbolId`s; only the values are references.
+        .id_table => v.cast(IdTable).forEachRef(ctx, visit),
         .array => {
             // The single reference an array holds is its buffer. The elements
             // live in — and are scanned by — that buffer, reached when the
@@ -965,7 +970,7 @@ pub fn primReachableObjectsFrom(rt: *Runtime, from: Value) Error!Value {
 
 pub fn finalize(v: Value) void {
     switch (v.header().bits.layout) {
-        .string, .array, .range, .array_buffer, .class, .module, .iclass, .const_table, .hash, .set, .st_hash, .method, .method_def, .bound_method, .iseq, .call_info, .cref, .block, .object, .fields, .exception, .match_data, .thread, .bignum => {},
+        .string, .array, .range, .array_buffer, .class, .module, .iclass, .const_table, .id_table, .hash, .set, .st_hash, .method, .method_def, .bound_method, .iseq, .call_info, .cref, .block, .object, .fields, .exception, .match_data, .thread, .bignum => {},
         .io => io.finalizeIO(v),
         .regexp => RRegexp.finalize(v),
         .data => RData.runFree(v),

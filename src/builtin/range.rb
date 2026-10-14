@@ -89,4 +89,26 @@ class Range
   def member? val
     include?(val)
   end
+
+  #: () -> String
+  def inspect
+    excl = exclude_end?
+    return excl ? "(... ... ...)" : "(... .. ...)" unless Primitive.rb_recursion_push(:inspect, self, nil)
+    begin
+      b = self.begin
+      e = self.end
+      # A nil end drops out of the text, unless both are nil: `1..`, `..1`, `nil..nil`.
+      out = b.nil? && !e.nil? ? "" : b.inspect
+      out = out + (excl ? "..." : "..")
+      out = out + e.inspect unless e.nil? && !b.nil?
+      out
+    ensure
+      Primitive.rb_recursion_pop(:inspect, self, nil)
+    end
+  end
+
+  #: () -> String
+  def to_s
+    self.begin.to_s + (exclude_end? ? "..." : "..") + self.end.to_s
+  end
 end

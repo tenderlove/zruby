@@ -171,7 +171,7 @@ pub const RClass = struct {
         };
     }
 
-    fn classAllocate(rt: *Runtime, recv: Value) Error!Value {
+    pub fn classAllocate(rt: *Runtime, recv: Value) Error!Value {
         // Not every class has an allocator, and the ones that do not are answering
         // correctly rather than missing a step.
         if (!recv.isClass()) {

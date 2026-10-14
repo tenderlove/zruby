@@ -111,7 +111,9 @@ pub const Prism = struct {
     }
 
     pub fn unwrapSymbol(node: *const c.pm_symbol_node_t) []const u8 {
-        return c.pm_string_source(&node.unescaped)[0..(c.pm_string_length(&node.unescaped))];
+        // `:""` has no source pointer either.
+        const src = c.pm_string_source(&node.unescaped) orelse return &.{};
+        return src[0..(c.pm_string_length(&node.unescaped))];
     }
 };
 

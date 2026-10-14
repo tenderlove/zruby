@@ -25,6 +25,9 @@ pub const Builtin = struct {
     func: PrimitiveFn,
     arity: u8,
     returns: TypeSet,
+    /// Whether the primitive can run Ruby. One that cannot is a leaf: the register
+    /// file survives it, so a call site saves only the argument window and `ret`.
+    reenters: bool = true,
 
     /// The only way to build a table entry. `f` takes `*Runtime` and one `Value` per
     /// argument, and its parameter count *is* the arity — so the number a call site is
@@ -47,6 +50,13 @@ pub const Builtin = struct {
             }
         };
         return .{ .name = name, .func = &W.call, .arity = n, .returns = returns };
+    }
+
+    /// Mark the primitive as one that never runs Ruby, raising included.
+    pub fn leaf(self: Builtin) Builtin {
+        var b = self;
+        b.reenters = false;
+        return b;
     }
 };
 
@@ -83,6 +93,7 @@ pub const table = [_]Builtin{
     Builtin.of("rb_str_affix_p", RString.builtinStrAffixP, .initMany(&.{ .true_, .false_ })),
     Builtin.of("rb_reg_start_with_p", regexp.RRegexp.builtinRegStartWithP, .initMany(&.{ .true_, .false_ })),
     Builtin.of("rb_builtin_sym_to_s", symToS, .top),
+    Builtin.of("rb_sym_key_needs_quote", symKeyNeedsQuote, .initMany(&.{ .true_, .false_ })),
     Builtin.of("rb_sym_proc_lookup", symProcLookup, .top),
     Builtin.of("rb_sym_proc_store", symProcStore, .top),
     Builtin.of("rb_builtin_kwsplat_merge", hash.primKwsplatMerge, .top),
@@ -94,7 +105,8 @@ pub const table = [_]Builtin{
     Builtin.of("rb_getiv", RObject.objInstanceVariableGet, .top),
     Builtin.of("rb_method_klass", methodKlass, .top),
     Builtin.of("rb_method_body_owner", methodBodyOwner, .top),
-    Builtin.of("rb_class_superclass", classSuperclass, .top),
+    Builtin.of("rb_class_superclass", classSuperclass, .top).leaf(),
+    Builtin.of("rb_class_alloc", @import("class.zig").RClass.classAllocate, .top).leaf(),
     Builtin.of("rb_new_load_error", @import("exception.zig").RException.newLoadErrorPrimitive, .top),
     Builtin.of("rb_load_file", load.builtinLoadFile, .top),
     Builtin.of("rb_find_feature", load.builtinFindFeature, .top),
@@ -222,6 +234,44 @@ fn symToS(rt: *Runtime, sym: Value) Error!Value {
     const bytes = rt.symbols.nameOf(sym.toSymbolId());
     const enc: encoding.Index = if (coderange.searchNonAscii(bytes) == null) .us_ascii else .utf_8;
     return rt.newStringIn(bytes, enc);
+}
+
+fn symKeyNeedsQuote(rt: *Runtime, sym: Value) Error!Value {
+    return Value.fromBool(symbolKeyNeedsQuote(rt.symbols.nameOf(sym.toSymbolId())));
+}
+
+fn symbolKeyNeedsQuote(name: []const u8) bool {
+    const onig = encoding.onig;
+    if (name.len == 0) return true;
+    if (!(std.ascii.isAlphabetic(name[0]) or name[0] == '_' or name[0] >= 0x80)) return true;
+    const enc = onig.encodingFor(.utf_8).?;
+    var p: usize = 0;
+    while (p < name.len) {
+        const b = name[p];
+        if (b < 0x80) {
+            if (std.ascii.isAlphanumeric(b) or b == '_') {
+                p += 1;
+            } else if ((b == '?' or b == '!') and p + 1 == name.len) {
+                return false;
+            } else return true;
+            continue;
+        }
+        const n = switch (onig.preciseLen(enc, name[p..])) {
+            .char => |len| len,
+            .needmore, .invalid => return true,
+        };
+        const c = enc.mbc_to_code.?(name.ptr + p, name.ptr + name.len, enc);
+        if (enc.is_code_ctype.?(c, onig.c.ONIGENC_CTYPE_PRINT, enc) == 0) return true;
+        p += n;
+    }
+    return false;
+}
+
+test "a symbol key is bare only as an identifier with one optional trailing ? or !" {
+    for ([_][]const u8{ "a", "_x1", "Foo", "a?", "b!", "caf\xc3\xa9" }) |name|
+        try std.testing.expect(!symbolKeyNeedsQuote(name));
+    for ([_][]const u8{ "", "1a", "a b", "a=", "a?!", "?", "+", "[]", "<=>", "@a", "$a", "!", "a-b", "a\x00", "\xff" }) |name|
+        try std.testing.expect(symbolKeyNeedsQuote(name));
 }
 
 fn methodKlass(_: *Runtime, m: Value) Error!Value {
