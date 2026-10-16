@@ -178,7 +178,11 @@ pub const Scheduler = struct {
             rt.heap.writeRef(ts.rthread, &ts.rthread.cast(RThread).result, r);
         } else |e| {
             ts.rthread.cast(RThread).escaped = e;
-            if (e == error.RubyException) rt.heap.writeRef(ts.rthread, &ts.rthread.cast(RThread).exception, rt.errinfo);
+            if (e == error.RubyException) {
+                rt.heap.writeRef(ts.rthread, &ts.rthread.cast(RThread).exception, rt.errinfo);
+                // A fatal error stops the whole program, not just this thread.
+                if (rt.unwrapFatal(rt.errinfo) != rt.errinfo) rt.deliverFatal(rt.errinfo);
+            }
         }
         ts.rthread.cast(RThread).done = true;
         ts.status = .finished;

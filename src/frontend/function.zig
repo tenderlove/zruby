@@ -242,6 +242,9 @@ pub const Function = struct {
     locals_in_env: bool = false,
     arity: Arity = .{},
     trusted: bool = false,
+    /// What the entry guard on `self` says, kept for the ISeq: guards are dropped
+    /// before lowering.
+    self_types: TypeSet = .bottom,
     /// This method's declared keyword-parameter names, sorted by name. Borrowed from
     /// the scope arena this function owns, so they outlive compilation into an ISeq,
     /// where `encode` interns them into the `RISeq`'s keyword-name pool.
@@ -1101,14 +1104,15 @@ pub const Function = struct {
         return copy;
     }
 
-    /// A `self` guard that only names a class asserts nothing at run time. Once the
-    /// lattice is done with it, its input stands in for it.
-    pub fn dropClassGuards(self: *Function) !void {
+    /// A guard is a fact for the lattice and checks nothing at run time. Once the
+    /// lattice is done with them, each guard's input stands in for it, so none
+    /// reaches lowering.
+    pub fn dropGuards(self: *Function) !void {
         var dropped = false;
         for (self.blocks) |bb| {
             var it = bb.instructionIter(.{});
             while (it.next()) |insn| {
-                if (insn.alias != null or insn.data != .guardtype or !insn.data.guardtype.types.hasEveryAtom()) continue;
+                if (insn.alias != null or insn.data != .guardtype) continue;
                 insn.alias = insn.data.guardtype.in.resolve();
                 dropped = true;
             }
@@ -1248,7 +1252,7 @@ pub const Function = struct {
                     .getiv, .setiv, .get_constant, .set_constant, .loadi, .loadfloat, .loadstr, .loadbig,
                     .loadencoding, .loadregexp, .toregexp, .dup, .anytostring, .concatstring, .loadsym,
                     .loadnil, .loadtrue, .loadfalse, .loadfrozencore, .loadrootcbase, .loadcref, .loadblock, .block_given,
-                    .new_hash, .new_array, .newrange, .phi, .tst, .istype, .guardtype, .checktype,
+                    .new_hash, .new_array, .newrange, .phi, .tst, .istype, .guardtype, .checktype, .checkdecl,
                     .gte, .gt, .lte, .lt, .not, .intern, .jump, .cond,
                     => {},
                 }
@@ -2983,6 +2987,30 @@ test "user code binds its FrozenCore helper calls and nothing else" {
 
     try std.testing.expectEqual(1, bound);
     try std.testing.expectEqual(1, unbound);
+}
+
+test "a branch on an atom test narrows the value on both sides" {
+    const allocator = std.testing.allocator;
+
+    // `bytesize` answers a `fix` only on a proven String, and only a `fix` folds
+    // `succ` to an add: the add is the narrowing showing through.
+    const taken = try compileBuiltinScope(allocator, "<narrow:test>",
+        \\ def f(x)
+        \\   if x.is_a?(String) then x.bytesize.succ else 0 end
+        \\ end
+    );
+    defer taken.deinit();
+    try std.testing.expectEqual(1, countInsnsOf(taken.children[0], .fixnum_add_imm));
+
+    // Not an Integer, out of String or Integer, leaves a String.
+    const not_taken = try compileBuiltinScope(allocator, "<narrow:test>",
+        \\ def f(c)
+        \\   x = c ? "s" : 1
+        \\   if x.is_a?(Integer) then 0 else x.bytesize.succ end
+        \\ end
+    );
+    defer not_taken.deinit();
+    try std.testing.expectEqual(1, countInsnsOf(not_taken.children[0], .fixnum_add_imm));
 }
 
 test "saturating_succ lowers to a saturating fixnum_add_imm with no dispatch left" {

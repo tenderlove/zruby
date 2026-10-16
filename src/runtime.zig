@@ -190,6 +190,11 @@ pub const Runtime = struct {
     eTypeError: Value = Value.absent,
     eLocalJumpError: Value = Value.absent,
     cThrowData: Value = Value.absent,
+    /// What a fatal error unwinds as, CRuby's `TAG_FATAL`: not an Exception, so no
+    /// `rescue` takes it and every `ensure` runs. `message` is the exception it carries.
+    cFatal: Value = Value.absent,
+    /// A fatal another thread died of, for the main thread to raise.
+    pending_fatal: Value = Value.qnil,
     eSystemStackError: Value = Value.absent,
     eIOError: Value = Value.absent,
     eScriptError: Value = Value.absent,
@@ -332,6 +337,7 @@ pub const Runtime = struct {
         self.eNoMethodError = try self.defineClass("NoMethodError", self.eNameError);
         self.eLocalJumpError = try self.defineClass("LocalJumpError", self.eStandardError);
         self.cThrowData = try self.classBoot(Value.qnil, self.cObject);
+        self.cFatal = try self.classBoot(Value.qnil, self.cObject);
         self.eSystemStackError = try self.defineClass("SystemStackError", self.cException);
         self.eIOError = try self.defineClass("IOError", self.eStandardError);
         self.eScriptError = try self.defineClass("ScriptError", self.cException);
@@ -1560,7 +1566,31 @@ pub const Runtime = struct {
 
     const Interrupt = struct {
         const trap: u32 = 1;
+        const fatal: u32 = 2;
     };
+
+    /// Put `errinfo` back in flight as a fatal error, CRuby's `rb_exc_fatal`.
+    pub fn raiseFatal(self: *Runtime) Error {
+        const carrier = RException.init(self, self.cFatal, self.errinfo) catch |err| return err;
+        // Non-nil, so nothing captures a backtrace for the carrier itself.
+        carrier.cast(RException).backtrace = carrier.cast(RException).message;
+        self.errinfo = carrier;
+        return error.RubyException;
+    }
+
+    /// The exception a fatal error carries, or `exc` when it is not one.
+    pub fn unwrapFatal(self: *const Runtime, exc: Value) Value {
+        if (exc.isHeapObject() and exc.classOf() == self.cFatal) return exc.cast(RException).message;
+        return exc;
+    }
+
+    /// A thread died of `carrier`: the main thread raises it at its next check, which
+    /// stops the whole program the way the fatal would have on main.
+    pub fn deliverFatal(self: *Runtime, carrier: Value) void {
+        if (self.pending_fatal.isNil()) self.pending_fatal = carrier;
+        _ = self.interrupt.fetchOr(Interrupt.fatal, .release);
+        self.scheduler.reactor.poke();
+    }
 
     /// Async-signal-safe: one atomic and one `write`.
     pub fn requestTrap(self: *Runtime) void {
@@ -1572,8 +1602,9 @@ pub const Runtime = struct {
         return self.interrupt.load(.monotonic) != 0;
     }
 
+    /// Work only the main thread can do: a trap handler to run, or a fatal to raise.
     pub fn trapPending(self: *const Runtime) bool {
-        return self.interrupt.load(.acquire) & Interrupt.trap != 0;
+        return self.interrupt.load(.acquire) & (Interrupt.trap | Interrupt.fatal) != 0;
     }
 
     pub fn checkInterrupts(self: *Runtime) Error!void {
@@ -1582,6 +1613,13 @@ pub const Runtime = struct {
             self.scheduler.yieldForInterrupt();
             return;
         }
+        if (self.interrupt.load(.acquire) & Interrupt.fatal != 0) {
+            _ = self.interrupt.fetchAnd(~Interrupt.fatal, .acq_rel);
+            self.errinfo = self.pending_fatal;
+            self.pending_fatal = Value.qnil;
+            return error.RubyException;
+        }
+        if (self.interrupt.load(.acquire) & Interrupt.trap == 0) return;
         // A signal during a handler waits for it to finish rather than nesting.
         if (self.in_trap) return;
 

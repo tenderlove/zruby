@@ -130,6 +130,9 @@ pub const Meta = struct {
     locals: []const SymbolId = &.{},
     locals_in_env: bool = false,
     trusted: bool = false,
+    /// What `self` is known to be on entry, which the code no longer says once its
+    /// guards are gone. `bottom` when nothing is.
+    self_types: object.TypeSet = .bottom,
 };
 
 /// A compiled instruction sequence.
@@ -153,6 +156,8 @@ pub const RISeq = struct {
     local_len: u32,
     locals_in_env: bool,
     trusted: bool,
+    /// `Meta.self_types`, as atom bits.
+    self_types: object.TypeSet.Bits,
 
     const Self = @This();
 
@@ -201,6 +206,7 @@ pub const RISeq = struct {
             .local_len = @intCast(meta.locals.len),
             .locals_in_env = meta.locals_in_env,
             .trusted = meta.trusted,
+            .self_types = meta.self_types.toBits(),
             .insn_len = words.len,
         };
         @memcpy(obj.insns(), words);

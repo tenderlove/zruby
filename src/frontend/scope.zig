@@ -14,6 +14,7 @@ const Layout = objm.Layout;
 const TypeSet = objm.TypeSet;
 const Atom = objm.Atom;
 const assert = @import("std").debug.assert;
+const rbs = @import("rbs.zig");
 
 const prism_c = @import("prism_c");
 
@@ -83,6 +84,10 @@ pub const Scope = struct {
     kw_names: []const []const u8 = &.{},
     is_block: bool = false,
     is_method: bool = false,
+    /// The atoms the entry guard on `self` asserts. See `Function.self_types`.
+    self_types: TypeSet = .bottom,
+    /// The return type a user method declares, checked wherever it returns.
+    return_check: ?rbs.Check = null,
     trusted: bool = false,
     is_lambda: bool = false,
     /// This scope is `def foo(...)`: its `...` args stay unreified (bound to the
@@ -332,6 +337,7 @@ pub const Scope = struct {
 
         cfg_ptr.origins = self.origins;
         cfg_ptr.kw_names = self.kw_names;
+        cfg_ptr.self_types = self.self_types;
 
         self.deinit();
         return cfg_ptr;
@@ -650,6 +656,10 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .guardtype = .{ .in = in, .types = types } });
     }
 
+
+    pub fn pushCheckDecl(self: *Scope, in: *Insn, types: TypeSet, class: ?*Insn) !*Insn {
+        return try self.pushInsn(.{ .checkdecl = .{ .in = in, .types = types, .class = class } });
+    }
 
     pub fn pushCheckType(self: *Scope, in: *Insn, types: TypeSet, negate: bool, reason: ir.CheckReason, lhs: ?*Insn, rhs: ?*Insn) !*Insn {
         return try self.pushInsn(.{ .checktype = .{ .in = in, .types = types, .negate = negate, .reason = reason, .lhs = lhs, .rhs = rhs } });

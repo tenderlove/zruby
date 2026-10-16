@@ -115,6 +115,7 @@ pub const table = [_]Builtin{
     Builtin.of("rb_file_dirname", load.builtinFileDirname, .top),
     Builtin.of("rb_file_expand_path", load.builtinFileExpandPath, .top),
     Builtin.of("rb_respond_to", RObject.objRespondTo, .top),
+    Builtin.of("rb_exc_rescuable_p", excRescuable, .initMany(&.{ .true_, .false_ })).leaf(),
     Builtin.of("rb_thread_spawn", @import("thread.zig").RThread.spawnPrimitive, .top),
     Builtin.of("rb_thread_join", @import("thread.zig").RThread.joinPrimitive, .top),
     Builtin.of("rb_thread_pass", @import("thread.zig").RThread.passPrimitive, .top),
@@ -312,6 +313,14 @@ fn recursionPush(rt: *Runtime, mid: Value, obj: Value, pair: Value) Error!Value 
 fn recursionPop(rt: *Runtime, mid: Value, obj: Value, pair: Value) Error!Value {
     rt.current_thread.cast(@import("thread.zig").RThread).state.?.ec.recursionPop(mid, obj, pair);
     return Value.qnil;
+}
+
+/// What a `rescue` clause may test: anything but a leave or a fatal error in flight,
+/// which no class matches, not even `Object`.
+fn excRescuable(rt: *Runtime, exc: Value) Error!Value {
+    if (!exc.isHeapObject()) return Value.qtrue;
+    const class = exc.classOf();
+    return Value.fromBool(class != rt.cThrowData and class != rt.cFatal);
 }
 
 fn addressOf(_: *Runtime, obj: Value) Error!Value {

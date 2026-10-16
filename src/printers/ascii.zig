@@ -507,6 +507,16 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             try w.print(", ", .{});
             try printOpnd(i.value, w);
         },
+        .checkdecl => |i| {
+            try printOpnd(insn, w);
+            try w.print(" = checkdecl ", .{});
+            try printOpnd(i.in, w);
+            if (i.class) |k| {
+                try w.print(", ", .{});
+                try printOpnd(k, w);
+            }
+            try w.print(", {f}", .{i.types});
+        },
         .guardtype => |i| {
             try printOpnd(insn, w);
             try w.print(" = guardtype ", .{});

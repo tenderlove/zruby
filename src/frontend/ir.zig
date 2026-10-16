@@ -138,6 +138,7 @@ pub const InstructionName = enum {
     istype,
     guardtype,
     checktype,
+    checkdecl,
     gte,
     gt,
     lte,
@@ -591,6 +592,14 @@ pub const Instruction = union(InstructionName) {
         rhs: ?*Insn = null,
     },
 
+    /// A declared type, checked: `in` when it has one of `types`' atoms or is a kind
+    /// of `class`, and a fatal `TypeError` naming both types otherwise.
+    checkdecl: struct {
+        in: *Insn,
+        types: TypeSet,
+        class: ?*Insn = null,
+    },
+
     gte: struct {
         lhs: *Insn,
         rhs: *Insn,
@@ -809,6 +818,8 @@ pub const Instruction = union(InstructionName) {
             // Raises on a miss, which is what keeps a check whose result goes unused
             // from being dropped. Building the message calls no Ruby.
             .checktype => Effect.writeOnly(.Raise),
+            // The same, and `kind_of?` reads the class's ancestry.
+            .checkdecl => .{ .read = .{ .b = effect.bits.Heap }, .write = .{ .b = effect.bits.Raise } },
 
             // Defining a method allocates the entry and can `Raise` — FrozenError
             // on a frozen class, and the `method_added` hook is arbitrary Ruby, so

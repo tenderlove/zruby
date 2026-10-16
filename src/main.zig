@@ -351,8 +351,9 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
             ew.flush() catch {};
         }
 
-        fn report(rt: *Runtime, err: Value, this: Value) Error!Value {
+        fn report(rt: *Runtime, raised: Value, this: Value) Error!Value {
             const self: *@This() = @ptrFromInt(this.raw());
+            const err = rt.unwrapFatal(raised);
             self.reported = true;
             if (RException.systemExitStatus(rt, err)) |st| {
                 self.status = st;
@@ -363,8 +364,10 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
             return Value.qnil;
         }
 
-        fn capture(rt: *Runtime, err: Value, this: Value) Error!Value {
+        fn capture(rt: *Runtime, raised: Value, this: Value) Error!Value {
             const self: *@This() = @ptrFromInt(this.raw());
+            // A fatal error is reported as the exception it carries.
+            const err = rt.unwrapFatal(raised);
             self.rt = rt;
             if (RException.systemExitStatus(rt, err)) |st| {
                 self.status = st;
@@ -540,6 +543,7 @@ test {
     _ = @import("frontend/type_lattice.zig");
     _ = @import("frontend/dominators.zig");
     _ = @import("printers/ascii.zig");
+    _ = @import("frontend/rbs.zig");
     _ = @import("sprintf.zig");
     _ = @import("io.zig");
     _ = @import("compar.zig");

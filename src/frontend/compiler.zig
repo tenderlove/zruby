@@ -14,6 +14,7 @@ const Runtime = @import("../runtime.zig").Runtime;
 const Function = function.Function;
 const Layout = @import("../object.zig").Layout;
 const TypeSet = @import("../object.zig").TypeSet;
+const rbs = @import("rbs.zig");
 const Atom = @import("../object.zig").Atom;
 const type_lattice = @import("type_lattice.zig");
 
@@ -502,6 +503,22 @@ pub const Compiler = struct {
         scope.setCurrentBlock(pad);
         const exc = try scope.pushGetException();
         try cc.reloadLocalsInPad(scope, pad);
+
+        // A leave or a fatal error in flight goes past every clause, `rescue Object`
+        // included, on its way to the `ensure`s and frames beyond.
+        {
+            const index = comptime primitive.indexOf(&primitive.table, "rb_exc_rescuable_p").?;
+            const rescuable = try scope.pushInvokeBuiltin(index, "rb_exc_rescuable_p", &.{exc});
+            const clauses = try scope.newBlock();
+            const past = try scope.newBlock();
+            try scope.pushCond(try scope.pushTest(rescuable), clauses, past);
+            try scope.sealBlock(clauses);
+            try scope.sealBlock(past);
+            scope.setCurrentBlock(past);
+            const self_past = try scope.readVariable("self", scope.currentBlock());
+            _ = try scope.pushLeave(try scope.pushCall(self_past, "raise", &.{exc}));
+            scope.setCurrentBlock(clauses);
+        }
 
         // The dispatch chain, then the bodies. Two passes because an arm's
         // predecessors are not all known until the last clause has been tested.
@@ -2092,6 +2109,7 @@ pub const Compiler = struct {
 
         if (self_types != null or self_class != null) {
             const types = self_types orelse TypeSet.top;
+            if (!types.hasEveryAtom()) scope.self_types = types;
             const grd = try scope.pushGuardType(self_raw, if (self_class) |name| types.withClass(name) else types);
             try scope.writeVariable("self", scope.currentBlock(), grd);
         }
@@ -2136,14 +2154,72 @@ pub const Compiler = struct {
             try cc.compileOptionalBranch(scope, name, ok.raw, passed, ok.node.*.value);
         }
 
+        // Every parameter has its value by now, a default's included.
+        if (c.PM_NODE_TYPE(ast_node) == c.PM_DEF_NODE and cc.builtin_table == null) {
+            try cc.declaredTypes(scope, @ptrCast(ast_node));
+        }
+
         const last_op = if (node.*.body) |body|
             (try cc.compileNode(scope, @ptrCast(body)))
         else
             try scope.pushLoadNil();
 
-        if (!scope.currentBlock().isTerminated()) _ = try scope.pushLeave(last_op);
+        if (!scope.currentBlock().isTerminated()) _ = try scope.pushLeave(try cc.checkReturn(scope, scope, last_op));
 
         return scope;
+    }
+
+    /// The rbs-inline annotations on a user method, as checks: each annotated
+    /// parameter's here at entry, and the return type's wherever the method returns.
+    fn declaredTypes(cc: *Compiler, scope: *Scope, def: *const c.pm_def_node_t) !void {
+        var comments: std.ArrayList([]const u8) = .empty;
+        defer comments.deinit(cc.allocator);
+        var it = prism.leadingComments(cc.parser, @ptrCast(def));
+        while (it.next()) |cm| try comments.append(cc.allocator, cm.text);
+        if (comments.items.len == 0) return;
+
+        // The instruction arena, which the strings have to outlive the compile in.
+        const arena = scope.arena.allocator();
+        var message: []const u8 = "";
+        const declared = rbs.read(arena, comments.items, .{
+            .requireds = scope.required_names,
+            .optionals = scope.optional_names,
+            .posts = scope.post_names,
+            .keywords = scope.kw_names,
+        }, &message) catch |err| switch (err) {
+            error.BadAnnotation => return cc.syntaxError(@ptrCast(def), message),
+            else => |e| return e,
+        };
+
+        for (declared.params) |p| {
+            const val = try scope.readVariable(p.name, scope.currentBlock());
+            try scope.writeVariable(p.name, scope.currentBlock(), try cc.checkDeclared(scope, val, p.check));
+        }
+        scope.return_check = declared.ret;
+    }
+
+    /// `val`, checked against the return type `target` declares, from a return in `scope`.
+    fn checkReturn(cc: *Compiler, scope: *Scope, target: *Scope, val: *Insn) !*Insn {
+        const check = target.return_check orelse return val;
+        return cc.checkDeclared(scope, val, check);
+    }
+
+    fn checkDeclared(cc: *Compiler, scope: *Scope, val: *Insn, check: rbs.Check) !*Insn {
+        const class = if (check.class) |path| try cc.annotationConstant(scope, path) else null;
+        return scope.pushCheckDecl(val, check.atoms, class);
+    }
+
+    /// A class path from an annotation, looked up when the check runs, the way the
+    /// same path written in the method body would be.
+    fn annotationConstant(_: *Compiler, scope: *Scope, path: []const u8) !*Insn {
+        var rest = path;
+        var owner = if (std.mem.startsWith(u8, path, "::")) blk: {
+            rest = path[2..];
+            break :blk try scope.pushLoadRootCbase();
+        } else try scope.readVariable("%cref", scope.currentBlock());
+        var it = std.mem.splitSequence(u8, rest, "::");
+        while (it.next()) |segment| owner = try scope.pushGetConstant(owner, segment);
+        return owner;
     }
 
     /// `$&`, `` $` ``, `$'`, `$+`. `$~` itself is a plain global and does not
@@ -3495,10 +3571,10 @@ pub const Compiler = struct {
         // Inside a block, `return` belongs to the method (or lambda) that created it,
         // however many blocks out that is — a lambda returns from itself, so the walk
         // stops there. `throw` carries the count and walks there at run time.
+        var target: *Scope = scope;
         const depth = blk: {
             var levels: u16 = 0;
-            var s: *Scope = scope;
-            while (s.is_block and !s.is_lambda) : (levels += 1) s = s.parent orelse
+            while (target.is_block and !target.is_lambda) : (levels += 1) target = target.parent orelse
                 // A block with no enclosing scope: nothing to return from.
                 return cc.notImplemented(@ptrCast(node), "`return` in a block with no enclosing method");
             break :blk levels;
@@ -3506,13 +3582,14 @@ pub const Compiler = struct {
 
         // The value is computed first, and inside every region still open: a raise
         // from it belongs to the enclosing `rescue`, and an `ensure` that assigns to
-        // a local cannot change what was already read.
-        const val = if (node.*.arguments) |arg| val_blk: {
+        // a local cannot change what was already read. A declared return type is
+        // checked there too.
+        const val = try cc.checkReturn(scope, target, if (node.*.arguments) |arg| val_blk: {
             const args = arg.*.arguments.nodes[0..arg.*.arguments.size];
             if (args.len > 1 or c.PM_NODE_TYPE(args[0]) == c.PM_SPLAT_NODE)
                 break :val_blk try cc.compileArrayElements(scope, args);
             break :val_blk try cc.compileNode(scope, args[0]);
-        } else try scope.pushLoadNil();
+        } else try scope.pushLoadNil());
 
         // Before the bodies run, not after: on a return out of a `rescue` arm, the
         // caught exception is no longer in flight by the time `ensure` sees `$!`.
