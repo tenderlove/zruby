@@ -8,6 +8,7 @@ const RISeq = @import("iseq.zig").RISeq;
 const RClass = @import("class.zig").RClass;
 const RArray = @import("array.zig").RArray;
 const Arity = @import("frontend/function.zig").Arity;
+const Lock = @import("frontend/function.zig").Lock;
 
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
@@ -179,6 +180,7 @@ pub const RMethod = struct {
     name: SymbolId,
     visibility: Visibility,
     builtin: bool, // whether or not this is a "builtin" method
+    lock: Lock = .none,
 
     /// Both references are the caller's by-value copies, invisible to the collector,
     /// and `allocCell` below may move what they point at — held, then read back.

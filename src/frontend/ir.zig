@@ -45,9 +45,6 @@ pub const CallFlags = struct {
     has_kwsplat: bool = false,
     /// Names of the trailing keyword arguments, in call order.
     kw_names: []const []const u8 = &.{},
-    /// Trusted code only: the builtin class whose method this site runs, bound when the
-    /// builtins finish loading, so neither a subclass override nor a monkey patch is
-    /// ever reached from here. The lattice types a call's result only when it is set.
     static: ?[]const u8 = null,
     /// `Primitive.send`: a builtin asking for whatever the receiver's class defines,
     /// like CRuby's `rb_funcall`, so it is never made `static`.

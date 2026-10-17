@@ -153,6 +153,7 @@ test "a builtin's call into a builtin class runs the builtin, whatever the progr
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
+    vm.allowRedefinition();
 
     // `String#[]=` reads `length` as an Integer it can add to an index.
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
@@ -222,6 +223,7 @@ test "the program's own calls still reach its overrides and patches" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
+    vm.allowRedefinition();
 
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
         \\class S < String
@@ -231,6 +233,92 @@ test "the program's own calls still reach its overrides and patches" {
         \\  def size = :patched
         \\end
         \\S.new.length == 99 && [1].size == :patched
+    ));
+}
+
+test "a builtin method can't be redefined unless ZRUBY_ALLOW_REDEF is set" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    for ([_][]const u8{
+        "class Integer; def <(o) = true; end",
+        "class String; def frozen? = false; end",
+        "def puts(x) = nil",
+        "class Array; alias_method :size, :first; end",
+        "module M; def frozen? = false; end; String.include(M)",
+        "a = []; def a.first = 0",
+    }) |src| {
+        _ = try vm.expectRaises(mem, vm.eRuntimeError(), src);
+    }
+}
+
+test "a sealed builtin still takes new methods, and a user subclass still overrides" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\def shout(s) = s.shout
+        \\class String
+        \\  def shout = upcase + "!"
+        \\end
+        \\class S < String
+        \\  def length = 99
+        \\end
+        \\module M; def extra = 1; end
+        \\String.include(M)
+        \\o = Object.new
+        \\def o.to_s = "o"
+        \\shout("hi") == "HI!" && S.new.length == 99 && "x".extra == 1 && o.to_s == "o" && (1 < 2) == true
+    ));
+}
+
+test "%a{frozen} stops redefinition, and %a{final} overriding too" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const got = try vm.evalString(mem,
+        \\class A
+        \\  #: %a{final} () -> Integer
+        \\  def fin = 1
+        \\
+        \\  # @rbs %a{frozen} () -> Integer
+        \\  def fro = 2
+        \\end
+        \\class B < A
+        \\  def fro = 20
+        \\end
+        \\module M; def fin = 5; end
+        \\def try_it
+        \\  yield
+        \\  :allowed
+        \\rescue => e
+        \\  e.message
+        \\end
+        \\[
+        \\  B.new.fro,
+        \\  try_it { class B; def fin = 10; end },
+        \\  try_it { class A; def fin = 10; end },
+        \\  try_it { class A; def fro = 10; end },
+        \\  try_it { class A; alias_method :fro, :fin; end },
+        \\  try_it { class C < B; private :fin; end; class D < C; def fin = 1; end },
+        \\  try_it { B.include(M) },
+        \\].inspect
+    );
+    try testing.expectEqualStrings("[20, \"can't override final method A#fin in B\", \"can't redefine final method A#fin\", \"can't redefine frozen method A#fro\", \"can't redefine frozen method A#fro\", \"can't override final method A#fin in D\", \"can't override final method A#fin in B\"]", got.cast(RString).slice());
+
+    const open = try Process.init(mem);
+    defer open.deinit(mem);
+    open.allowRedefinition();
+    try testing.expectEqual(Value.fromInt(10), try open.evalString(mem,
+        \\class A
+        \\  #: %a{final} () -> Integer
+        \\  def fin = 1
+        \\end
+        \\class A; def fin = 10; end
+        \\A.new.fin
     ));
 }
 
@@ -614,6 +702,7 @@ test "Array#each survives redefinition of the methods it used to depend on" {
     }) |patch| {
         const vm = try Process.init(mem);
         defer vm.deinit(mem);
+        vm.allowRedefinition();
 
         const src = try std.mem.concat(mem, u8, &.{
             patch,
@@ -955,6 +1044,7 @@ test "puts and print use a String argument as-is, without calling to_s" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
+    vm.allowRedefinition();
 
     // Pid-unique, and never fd 1: raw bytes on the test runner's stdout deadlock the
     // build. `$stdout` is a plain global, so redirecting it captures what `puts` writes.
@@ -990,6 +1080,7 @@ test "block_given? is a real method, so redefinition shadows it" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
+    vm.allowRedefinition();
 
     // Own VM: this pollutes Object's method table on purpose.
     const shadowed = try vm.evalString(mem,

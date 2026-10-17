@@ -6,6 +6,7 @@ const ArrayBuffer = @import("array.zig").ArrayBuffer;
 const Gc = @import("gc.zig").Gc;
 const Heap = @import("heap.zig").Heap;
 const Arity = @import("frontend/function.zig").Arity;
+const Lock = @import("frontend/function.zig").Lock;
 
 const line_program = @import("line_program.zig");
 const node_program = @import("node_program.zig");
@@ -130,6 +131,8 @@ pub const Meta = struct {
     locals: []const SymbolId = &.{},
     locals_in_env: bool = false,
     trusted: bool = false,
+    sealed: bool = false,
+    lock: Lock = .none,
     /// What `self` is known to be on entry, which the code no longer says once its
     /// guards are gone. `bottom` when nothing is.
     self_types: object.TypeSet = .bottom,
@@ -156,6 +159,8 @@ pub const RISeq = struct {
     local_len: u32,
     locals_in_env: bool,
     trusted: bool,
+    sealed: bool,
+    lock: Lock,
     /// `Meta.self_types`, as atom bits.
     self_types: object.TypeSet.Bits,
 
@@ -206,6 +211,8 @@ pub const RISeq = struct {
             .local_len = @intCast(meta.locals.len),
             .locals_in_env = meta.locals_in_env,
             .trusted = meta.trusted,
+            .sealed = meta.sealed,
+            .lock = meta.lock,
             .self_types = meta.self_types.toBits(),
             .insn_len = words.len,
         };

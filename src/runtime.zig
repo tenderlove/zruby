@@ -120,6 +120,9 @@ pub const Runtime = struct {
     mem: std.mem.Allocator,
     heap: *Heap,
     booting: bool = true,
+    /// `ZRUBY_ALLOW_REDEF`, read once at boot. Off, a method that existed at boot
+    /// can't be redefined on a class that did, so compiled code binds to it.
+    allow_redef: bool = false,
     symbols: SymbolTable = .{},
     /// Ivar layouts. Per-`Runtime` because its edges are keyed by `SymbolId`,
     /// which `symbols` above interns per-`Runtime`. Set in `init`, not defaulted:
@@ -266,6 +269,7 @@ pub const Runtime = struct {
 
         self.environ_map = try environ.createMap(self.mem);
         self.environ_initialized = true;
+        if (self.environ_map.get("ZRUBY_ALLOW_REDEF")) |v| self.allow_redef = v.len > 0 and !std.mem.eql(u8, v, "0");
         errdefer {
             self.environ_map.deinit();
             self.environ_initialized = false;
@@ -664,6 +668,8 @@ pub const Runtime = struct {
                 .{self.nameOfClassOf(mod)},
             );
         }
+
+        try self.checkIncludable(klass, mod);
 
         const scope = self.newScope();
         defer scope.release();
@@ -1070,6 +1076,12 @@ pub const Runtime = struct {
     /// class, the entry allocation can move the def, and the table insert can move
     /// the entry.
     pub fn defineEntry(self: *Runtime, class: Value, id: SymbolId, spec: DefSpec, visibility: RMethod.Visibility) !void {
+        // A visibility change keeps the body, and natives are only defined from Zig.
+        switch (spec) {
+            .zsuper, .native, .frame_special => {},
+            else => try self.checkRedefinable(class, id),
+        }
+
         const scope = self.newScope();
         defer scope.release();
         const cls = scope.holdRef(class);
@@ -1084,8 +1096,94 @@ pub const Runtime = struct {
             .existing => |d| d,
         });
         const entry = scope.holdRef(try RMethod.init(self, def.get(), cls.get(), id, visibility, self.booting));
+        if (spec == .iseq) entry.get().cast(RMethod).lock = def.get().cast(RMethodDef).iseq().cast(RISeq).lock;
 
         try self.methodTableSet(cls.get(), id, entry.get());
+    }
+
+    /// A builtin class, or a singleton the compiler can see past (see `exactlyTyped`).
+    fn sealedClass(class: Value) bool {
+        const cls = class.cast(RClass);
+        return cls.builtin or exactlyTyped(cls.attached);
+    }
+
+    /// The compiler can know a literal is exactly an instance of its class, so a
+    /// singleton on one can't shadow a builtin either.
+    fn exactlyTyped(v: Value) bool {
+        if (!v.isHeapObject()) return false;
+        return switch (v.header().bits.layout) {
+            .string, .array, .hash, .range, .regexp => true,
+            else => false,
+        };
+    }
+
+    const RedefinitionError = struct {
+        kind: enum { builtin, frozen, final },
+        class: Value,
+        method: Value,
+    };
+
+    /// Why `class` may not shadow `existing`, which a lookup from `chain` found.
+    fn redefinitionError(self: *Runtime, class: Value, chain: Value, existing: Value) ?RedefinitionError {
+        const m = self.resolveZSuper(chain, existing) orelse existing;
+        const entry = m.cast(RMethod);
+        const kind: @FieldType(RedefinitionError, "kind") = if (entry.lock == .final)
+            .final
+        else if (entry.lock == .frozen and entry.owner == class)
+            .frozen
+        else if (entry.builtin and sealedClass(class))
+            .builtin
+        else
+            return null;
+        return .{ .kind = kind, .class = class, .method = m };
+    }
+
+    pub fn checkRedefinable(self: *Runtime, class: Value, id: SymbolId) Error!void {
+        if (self.booting or self.allow_redef) return;
+        const existing = self.findInstanceMethod(class, id) orelse return;
+        if (self.redefinitionError(class, class, existing)) |r| return self.raiseRedefinitionError(r);
+    }
+
+    /// An included module lands just above `class`, so it shadows everything there.
+    fn checkIncludable(self: *Runtime, class: Value, mod: Value) Error!void {
+        if (self.booting or self.allow_redef) return;
+        const Shadow = struct {
+            rt: *Runtime,
+            class: Value,
+            above: Value,
+            hit: ?RedefinitionError = null,
+
+            fn visit(ctx: *@This(), slot: *Value) void {
+                if (ctx.hit != null) return;
+                const existing = ctx.rt.findInstanceMethod(ctx.above, slot.cast(RMethod).name) orelse return;
+                ctx.hit = ctx.rt.redefinitionError(ctx.class, ctx.above, existing);
+            }
+        };
+        var cursor = mod;
+        while (cursor.isHeapObject()) : (cursor = cursor.cast(RClass).super) {
+            const mt = cursor.resolveIClass().cast(RClass).method_table;
+            if (!mt.isHeapObject()) continue;
+            var shadow: Shadow = .{ .rt = self, .class = class, .above = class.cast(RClass).super };
+            mt.cast(IdTable).forEachRef(&shadow, Shadow.visit);
+            if (shadow.hit) |r| return self.raiseRedefinitionError(r);
+        }
+    }
+
+    fn raiseRedefinitionError(self: *Runtime, r: RedefinitionError) Error {
+        var cbuf: [128]u8 = undefined;
+        var obuf: [128]u8 = undefined;
+        const entry = r.method.cast(RMethod);
+        const class = r.class.cast(RClass).class2name(&cbuf);
+        const owner = entry.owner.cast(RClass).class2name(&obuf);
+        const name = self.id2name(entry.name);
+        return switch (r.kind) {
+            .builtin => self.raisef(self.eRuntimeError, "can't redefine builtin method {s}#{s} (set ZRUBY_ALLOW_REDEF=1 to allow)", .{ class, name }),
+            .frozen => self.raisef(self.eRuntimeError, "can't redefine frozen method {s}#{s}", .{ owner, name }),
+            .final => if (entry.owner == r.class)
+                self.raisef(self.eRuntimeError, "can't redefine final method {s}#{s}", .{ owner, name })
+            else
+                self.raisef(self.eRuntimeError, "can't override final method {s}#{s} in {s}", .{ owner, name, class }),
+        };
     }
 
     /// The entry a class body or a top-level program runs under. In no method table:
@@ -3033,6 +3131,7 @@ test "Kernel owns hash, class and block_given?, and Object finds them through it
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
+    vm.allowRedefinition();
 
     // `Probe` is included into `Object` itself, which puts it *below* `Object`'s own
     // method table and *above* `Kernel`'s iclass. So it wins exactly for the names

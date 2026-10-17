@@ -157,6 +157,8 @@ pub const Interval = struct {
 /// tree and carried on the `Function`. Rest, post, keyword and block counts join it
 /// as the calling convention grows. The backend reads it to place and bind
 /// arguments — never re-deriving it from the IR.
+pub const Lock = @import("rbs.zig").Lock;
+
 pub const Arity = struct {
     required: u16 = 0,
     post: u16 = 0,
@@ -242,6 +244,8 @@ pub const Function = struct {
     locals_in_env: bool = false,
     arity: Arity = .{},
     trusted: bool = false,
+    sealed: bool = false,
+    lock: Lock = .none,
     /// What the entry guard on `self` says, kept for the ISeq: guards are dropped
     /// before lowering.
     self_types: TypeSet = .bottom,
@@ -514,18 +518,18 @@ pub const Function = struct {
         }
     }
 
-    fn foldTypeTests(mem: std.mem.Allocator, arena: std.mem.Allocator, rpo: []const *BasicBlock, trusted: bool, dom: *const dominators.DominatorTree) !usize {
+    fn foldTypeTests(mem: std.mem.Allocator, arena: std.mem.Allocator, rpo: []const *BasicBlock, trusted: bool, sealed: bool, dom: *const dominators.DominatorTree) !usize {
         const insn_count = try numberInsns(rpo);
         const types = try type_lattice.analyze(mem, rpo, insn_count, type_lattice.builtin_return_types);
         defer mem.free(types);
-        const folded = type_lattice.fold(rpo, types, trusted);
+        const folded = type_lattice.fold(rpo, types, trusted, sealed);
         // After the fold, which reads `types` by id and would miss a new guard's.
-        const narrowed = if (trusted) try type_lattice.narrowBranches(arena, rpo, types, dom) else 0;
+        const narrowed = if (trusted or sealed) try type_lattice.narrowBranches(arena, rpo, types, dom) else 0;
         return folded + narrowed;
     }
 
     /// `arena` is the function's instruction arena, for the instructions a pass adds.
-    fn simplify(mem: std.mem.Allocator, arena: std.mem.Allocator, head: *BasicBlock, trusted: bool) ![]const *BasicBlock {
+    fn simplify(mem: std.mem.Allocator, arena: std.mem.Allocator, head: *BasicBlock, trusted: bool, sealed: bool) ![]const *BasicBlock {
         while (true) {
             const rpo = try reversePostOrder(mem, head);
 
@@ -545,7 +549,7 @@ pub const Function = struct {
 
             const mem_stores_removed = try memory_ssa.DSE.run(mem, rpo);
 
-            const folded = try foldTypeTests(mem, arena, rpo, trusted, &dom);
+            const folded = try foldTypeTests(mem, arena, rpo, trusted, sealed, &dom);
 
             const changed = try cleanPass(mem, rpo);
             if (!changed and forwarded == 0 and stores_removed == 0 and folded == 0 and mem_stores_removed == 0) {
@@ -568,13 +572,14 @@ pub const Function = struct {
         locals_in_env: bool,
         arity: Arity,
         trusted: bool,
+        sealed: bool,
     ) !*Function {
         const cfg = try mem.create(Function);
         errdefer mem.destroy(cfg);
 
         // Copied out after `simplify`, which may allocate from it.
         var arena = arena_in;
-        const rpo = try simplify(mem, arena.allocator(), head, trusted);
+        const rpo = try simplify(mem, arena.allocator(), head, trusted, sealed);
         errdefer mem.free(rpo);
         if (std.debug.runtime_safety) try verifyHir(mem, name, rpo, locals);
 
@@ -590,6 +595,7 @@ pub const Function = struct {
             .locals_in_env = locals_in_env,
             .arity = arity,
             .trusted = trusted,
+            .sealed = sealed,
         };
 
         return cfg;
@@ -1130,7 +1136,7 @@ pub const Function = struct {
 
     /// Re-run the pipeline after a splice and adopt the new block order.
     fn resimplify(self: *Function) !void {
-        const rpo = try simplify(self.mem, self.arena.allocator(), self.head, self.trusted);
+        const rpo = try simplify(self.mem, self.arena.allocator(), self.head, self.trusted, self.sealed);
         self.mem.free(self.blocks);
         self.blocks = rpo;
         self.insn_count = try numberInsns(rpo);
@@ -3614,7 +3620,7 @@ fn expectFullySimplified(cfg: *Function) !void {
     // `cond` on a determined operand means the fold missed a round.
     var dom = try dominators.build(cfg.mem, cfg.blocks);
     defer dom.deinit(cfg.mem);
-    try std.testing.expectEqual(0, try Function.foldTypeTests(cfg.mem, cfg.arena.allocator(), cfg.blocks, cfg.trusted, &dom));
+    try std.testing.expectEqual(0, try Function.foldTypeTests(cfg.mem, cfg.arena.allocator(), cfg.blocks, cfg.trusted, cfg.sealed, &dom));
     try std.testing.expect(!try Function.cleanPass(cfg.mem, cfg.blocks));
 }
 

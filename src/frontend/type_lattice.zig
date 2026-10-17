@@ -285,6 +285,12 @@ fn foldIndex(types: []const TypeSet, recv: *Insn, key: *Insn) ?ir.Instruction {
     return null;
 }
 
+/// An Integer or a Float, which the comparison instructions take in any mix.
+fn isReal(set: TypeSet) bool {
+    const reals: object.Atoms = .initMany(&.{ .fixnum, .bignum, .flonum });
+    return !set.isBottom() and set.atoms.subsetOf(reals);
+}
+
 const CallFold = enum { length, equal, index, succ, add, gte, gt, lte, lt, is_a, block_given };
 
 const call_folds = std.StaticStringMap(CallFold).initComptime(.{
@@ -394,7 +400,7 @@ fn newGuard(arena: std.mem.Allocator, branch: *BasicBlock, value: *Insn, types: 
     return guard;
 }
 
-pub fn fold(rpo: []const *BasicBlock, types: []const TypeSet, trusted: bool) usize {
+pub fn fold(rpo: []const *BasicBlock, types: []const TypeSet, trusted: bool, sealed: bool) usize {
     var folded: usize = 0;
 
     for (rpo) |block| {
@@ -428,26 +434,23 @@ pub fn fold(rpo: []const *BasicBlock, types: []const TypeSet, trusted: bool) usi
                     } else continue;
                     folded += 1;
                 },
-                .cget => |x| if (trusted) {
+                .cget => |x| if (trusted or (sealed and types[x.recv.resolve().id].exactClassName() != null)) {
                     if (foldIndex(types, x.recv, x.key)) |data| {
                         insn.data = data;
                         folded += 1;
                     }
                 },
                 .call => |call| {
-                    const class = types[call.recv.resolve().id].className();
-                    // A builtin's own call into a builtin class, like CRuby's C calling
-                    // `str_strlen` rather than dispatching `length`. The compiler's
-                    // FrozenCore helpers bind the same way from any code.
-                    const binds = trusted or (class != null and std.mem.eql(u8, class.?, frozen_core));
+                    const recv_type = types[call.recv.resolve().id];
+                    const class = if (trusted) recv_type.className() else recv_type.exactClassName();
+                    const binds = trusted or sealed or (class != null and std.mem.eql(u8, class.?, frozen_core));
                     if (binds and call.flags.static == null and !call.flags.super and !call.flags.dispatch) {
                         if (class) |name| {
                             insn.data.call.flags.static = name;
                             folded += 1;
                         }
                     }
-                    // Only do call folding on trusted code (code that ignores monkey patches)
-                    if (!trusted) continue;
+                    if (!trusted and !(sealed and class != null)) continue;
                     if (call.block != null) continue;
                     const kind = call_folds.get(call.name) orelse continue;
 
@@ -488,32 +491,11 @@ pub fn fold(rpo: []const *BasicBlock, types: []const TypeSet, trusted: bool) usi
                                 folded += 1;
                             }
                         },
-                        .gte => if (call.params.len == 1 and
-                            types[call.recv.resolve().id].isOnly(.fixnum) and
-                            types[call.params[0].resolve().id].isOnly(.fixnum))
+                        inline .gte, .gt, .lte, .lt => |tag| if (call.params.len == 1 and
+                            isReal(types[call.recv.resolve().id]) and
+                            isReal(types[call.params[0].resolve().id]))
                         {
-                            insn.data = .{ .gte = .{ .lhs = call.recv, .rhs = call.params[0] } };
-                            folded += 1;
-                        },
-                        .gt => if (call.params.len == 1 and
-                            types[call.recv.resolve().id].isOnly(.fixnum) and
-                            types[call.params[0].resolve().id].isOnly(.fixnum))
-                        {
-                            insn.data = .{ .gt = .{ .lhs = call.recv, .rhs = call.params[0] } };
-                            folded += 1;
-                        },
-                        .lte => if (call.params.len == 1 and
-                            types[call.recv.resolve().id].isOnly(.fixnum) and
-                            types[call.params[0].resolve().id].isOnly(.fixnum))
-                        {
-                            insn.data = .{ .lte = .{ .lhs = call.recv, .rhs = call.params[0] } };
-                            folded += 1;
-                        },
-                        .lt => if (call.params.len == 1 and
-                            types[call.recv.resolve().id].isOnly(.fixnum) and
-                            types[call.params[0].resolve().id].isOnly(.fixnum))
-                        {
-                            insn.data = .{ .lt = .{ .lhs = call.recv, .rhs = call.params[0] } };
+                            insn.data = @unionInit(ir.Instruction, @tagName(tag), .{ .lhs = call.recv, .rhs = call.params[0] });
                             folded += 1;
                         },
                         .is_a => if (call.params.len == 1) {

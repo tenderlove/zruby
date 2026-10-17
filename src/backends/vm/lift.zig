@@ -151,6 +151,8 @@ const Lifter = struct {
             try origins.sources.addPath(mem, rt.id2name(iseq.origin_path));
         scope.arity = iseq.arity;
         scope.trusted = iseq.trusted;
+        scope.sealed = iseq.sealed;
+        scope.lock = iseq.lock;
         try restoreLocals(scope, rt, iseq);
 
         const hir_blocks = try arena.alloc(*BasicBlock, blocks.count());

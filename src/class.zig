@@ -36,6 +36,8 @@ pub const RClass = struct {
     /// `absent` for an ordinary class.
     attached: Value = Value.absent,
     size_estimate: usize = 0,
+    /// Made while the builtins load. See `Runtime.checkRedefinable`.
+    builtin: bool = false,
 
     comptime {
         std.debug.assert(@offsetOf(RClass, "fields") == @sizeOf(ObjectHeader));
@@ -92,6 +94,7 @@ pub const RClass = struct {
             .super = sup.get(),
             .classpath = path.get(),
             .attached = att.get(),
+            .builtin = rt.booting,
         };
         return Value.fromHeapPtr(cls);
     }

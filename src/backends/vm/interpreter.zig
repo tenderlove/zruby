@@ -86,6 +86,7 @@ const Function = function_mod.Function;
 const Arity = function_mod.Arity;
 const RString = @import("../../string.zig").RString;
 const RBignum = @import("../../bignum.zig").RBignum;
+const compareReal = @import("../../numeric.zig").RNumeric.compare;
 const RClass = @import("../../class.zig").RClass;
 const RHash = @import("../../hash.zig").RHash;
 const RArray = @import("../../array.zig").RArray;
@@ -1378,10 +1379,14 @@ pub const VM = struct {
                 const x: Eql = @bitCast(v.words[pc]);
                 const lhs = regs[x.lhs];
                 const rhs = regs[x.rhs];
-                // FIXME: we need to support bignum
-                std.debug.assert(lhs.isFixnum());
-                std.debug.assert(rhs.isFixnum());
-                regs[x.dst] = Value.fromBool(lhs.toInt() >= rhs.toInt());
+                if (lhs.isFixnum() and rhs.isFixnum()) {
+                    regs[x.dst] = Value.fromBool(lhs.toInt() >= rhs.toInt());
+                } else {
+                    self.ec.sp = sp;
+                    const order = try compareReal(self.rt, lhs, rhs);
+                    v.reload();
+                    regs[x.dst] = Value.fromBool(if (order) |o| o != .lt else false);
+                }
                 pc += 1;
                 continue :vm v.step(pc);
             },
@@ -1389,10 +1394,14 @@ pub const VM = struct {
                 const x: Eql = @bitCast(v.words[pc]);
                 const lhs = regs[x.lhs];
                 const rhs = regs[x.rhs];
-                // FIXME: we need to support bignum
-                std.debug.assert(lhs.isFixnum());
-                std.debug.assert(rhs.isFixnum());
-                regs[x.dst] = Value.fromBool(lhs.toInt() > rhs.toInt());
+                if (lhs.isFixnum() and rhs.isFixnum()) {
+                    regs[x.dst] = Value.fromBool(lhs.toInt() > rhs.toInt());
+                } else {
+                    self.ec.sp = sp;
+                    const order = try compareReal(self.rt, lhs, rhs);
+                    v.reload();
+                    regs[x.dst] = Value.fromBool(if (order) |o| o == .gt else false);
+                }
                 pc += 1;
                 continue :vm v.step(pc);
             },
@@ -1400,10 +1409,14 @@ pub const VM = struct {
                 const x: Eql = @bitCast(v.words[pc]);
                 const lhs = regs[x.lhs];
                 const rhs = regs[x.rhs];
-                // FIXME: we need to support bignum
-                std.debug.assert(lhs.isFixnum());
-                std.debug.assert(rhs.isFixnum());
-                regs[x.dst] = Value.fromBool(lhs.toInt() <= rhs.toInt());
+                if (lhs.isFixnum() and rhs.isFixnum()) {
+                    regs[x.dst] = Value.fromBool(lhs.toInt() <= rhs.toInt());
+                } else {
+                    self.ec.sp = sp;
+                    const order = try compareReal(self.rt, lhs, rhs);
+                    v.reload();
+                    regs[x.dst] = Value.fromBool(if (order) |o| o != .gt else false);
+                }
                 pc += 1;
                 continue :vm v.step(pc);
             },
@@ -1411,10 +1424,14 @@ pub const VM = struct {
                 const x: Eql = @bitCast(v.words[pc]);
                 const lhs = regs[x.lhs];
                 const rhs = regs[x.rhs];
-                // FIXME: we need to support bignum
-                std.debug.assert(lhs.isFixnum());
-                std.debug.assert(rhs.isFixnum());
-                regs[x.dst] = Value.fromBool(lhs.toInt() < rhs.toInt());
+                if (lhs.isFixnum() and rhs.isFixnum()) {
+                    regs[x.dst] = Value.fromBool(lhs.toInt() < rhs.toInt());
+                } else {
+                    self.ec.sp = sp;
+                    const order = try compareReal(self.rt, lhs, rhs);
+                    v.reload();
+                    regs[x.dst] = Value.fromBool(if (order) |o| o == .lt else false);
+                }
                 pc += 1;
                 continue :vm v.step(pc);
             },
@@ -4268,6 +4285,7 @@ pub fn link(rt: *Runtime, iseq: *RISeq) void {
         const class = class_slot.*;
         const found = rt.findInstanceMethod(class, method_slot.toSymbolId()) orelse Value.qnil;
         const method = if (found.isNil()) found else rt.resolveZSuper(class, found) orelse Value.qnil;
+        if (!iseq.trusted and (method.isNil() or !method.cast(RMethod).builtin)) continue;
         rt.heap.writeRef(iseq.consts, method_slot, method);
     }
     for (iseq.childSlice()) |child| link(rt, child.cast(RISeq));
@@ -4336,7 +4354,7 @@ fn encodeOnce(mem: std.mem.Allocator, rt: *Runtime, func: *Function, regs: usize
         .locals = func.locals,
         .locals_in_env = func.locals_in_env,
         .children = children_ref,
-        .meta = .{ .arity = func.arity, .trusted = func.trusted, .self_types = func.self_types },
+        .meta = .{ .arity = func.arity, .trusted = func.trusted, .sealed = func.sealed, .lock = func.lock, .self_types = func.self_types },
     });
 }
 
@@ -4455,6 +4473,8 @@ pub fn assemble(mem: std.mem.Allocator, rt: *Runtime, spec: Assembly) !Value {
         .{
             .arity = spec.meta.arity,
             .trusted = spec.meta.trusted,
+            .sealed = spec.meta.sealed,
+            .lock = spec.meta.lock,
             .self_types = spec.meta.self_types,
             .locals = local_ids,
             .locals_in_env = spec.locals_in_env,
@@ -5519,7 +5539,7 @@ test "an encoded sequence reports the line of each call it contains" {
     defer vm.deinit(mem);
 
     const iseq = (try vm.evalStringWithPath(mem, "(test)",
-        \\ def fun; x = 1
+        \\ def fun(x)
         \\ y = x + 2
         \\ puts y
         \\ end
@@ -5779,7 +5799,7 @@ test "cget and cset take the Array and Hash fast paths and dispatch everything e
 }
 
 test "cget and cset respect a redefined Array#[] after their first run" {
-    try expectStringEval(testing.allocator,
+    try expectStringEvalAllowingRedef(testing.allocator,
         \\ def get(a, k) = a[k]
         \\ def put(a, k, v) = (a[k] = v)
         \\ x = [1, 2]
@@ -8732,6 +8752,7 @@ test "a mixed `**` call merges its keywords at the site" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
+    vm.allowRedefinition();
 
     // `foo(a: 1, **h)` and `foo(**h, **g)` build one Hash at the call site, so the
     // callee sees the shape a lone `**h` gives it.
@@ -9610,11 +9631,11 @@ test "interpolating a String does not consult to_s, whatever the program redefin
     // `objtostring` opens with `TYPE(recv) == T_STRING` and returns the receiver without
     // a method lookup.
     const redefined = "class String\n  def to_s\n    \"hahaha\"\n  end\nend\n";
-    try expectStringEval(mem, redefined ++ "x = \"foo\"\n\"hello #{x} world\"", "hello foo world");
+    try expectStringEvalAllowingRedef(mem, redefined ++ "x = \"foo\"\n\"hello #{x} world\"", "hello foo world");
 
     // The type test is on the object's layout, so a singleton `to_s` is skipped too —
     // there is no method lookup for it to be found by.
-    try expectStringEval(mem,
+    try expectStringEvalAllowingRedef(mem,
         \\s = "plain"
         \\def s.to_s
         \\  "singleton"
@@ -9625,13 +9646,13 @@ test "interpolating a String does not consult to_s, whatever the program redefin
     // The guard must not over-apply. Every other type dispatches as before: CRuby's
     // remaining `objtostring` arms are guarded by "is `to_s` still the built-in", so
     // they never disagree with a plain dispatch.
-    try expectStringEval(mem, "class Symbol\n  def to_s\n    \"SYM\"\n  end\nend\n\"a#{:q}b\"", "aSYMb");
-    try expectStringEval(mem, "class NilClass\n  def to_s\n    \"NIL\"\n  end\nend\n\"a#{nil}b\"", "aNILb");
+    try expectStringEvalAllowingRedef(mem, "class Symbol\n  def to_s\n    \"SYM\"\n  end\nend\n\"a#{:q}b\"", "aSYMb");
+    try expectStringEvalAllowingRedef(mem, "class NilClass\n  def to_s\n    \"NIL\"\n  end\nend\n\"a#{nil}b\"", "aNILb");
 
     // A String still comes back as a fresh mutable copy — the phi hands `val` itself to
     // the tail, so the `dup` after the fold is what keeps `"#{s}"` from being `s`.
-    try expectStringEval(mem, redefined ++ "s = \"q\"\n\"#{s}\".equal?(s).to_s", "false");
-    try expectStringEval(mem, "# frozen_string_literal: true\n" ++ redefined ++ "s = \"q\"\n\"#{s}\".frozen?.to_s", "false");
+    try expectStringEvalAllowingRedef(mem, redefined ++ "s = \"q\"\n\"#{s}\".equal?(s).to_s", "false");
+    try expectStringEvalAllowingRedef(mem, "# frozen_string_literal: true\n" ++ redefined ++ "s = \"q\"\n\"#{s}\".frozen?.to_s", "false");
 }
 
 test "a frozen literal is the object in the ISeq's pool, and a mutable one is not" {
@@ -9740,7 +9761,7 @@ test "a monkeypatched Array#<< cannot reach the splat fold" {
     // `Array#<<` and `Primitive.rb_builtin_ary_push` are one function, but only the
     // method arrives through dispatch: the primitive is resolved at compile time, so
     // redefining `<<` cannot change what a splat call appends with.
-    try expectStringEval(mem,
+    try expectStringEvalAllowingRedef(mem,
         \\class Array
         \\  def <<(x); raise "nope"; end
         \\end
@@ -10518,6 +10539,14 @@ test "global variable ||=" {
 fn expectStringEval(mem: std.mem.Allocator, src: []const u8, want: []const u8) !void {
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
+    const result = try vm.evalString(mem, src);
+    try testing.expectEqualStrings(want, result.cast(RString).slice());
+}
+
+fn expectStringEvalAllowingRedef(mem: std.mem.Allocator, src: []const u8, want: []const u8) !void {
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+    vm.allowRedefinition();
     const result = try vm.evalString(mem, src);
     try testing.expectEqualStrings(want, result.cast(RString).slice());
 }

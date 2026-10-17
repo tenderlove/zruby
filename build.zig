@@ -609,6 +609,7 @@ pub fn build(b: *std.Build) void {
     btest_cmd.addArg("--timeout=30");
     btest_cmd.addArg(b.fmt("-j{d}", .{std.Thread.getCpuCount() catch 1}));
     btest_cmd.addPassthruArgs();
+    btest_cmd.setEnvironmentVariable("ZRUBY_ALLOW_REDEF", "1");
     // The runner's progress and failure report are the point of the step.
     btest_cmd.stdio = .inherit;
     btest_cmd.step.dependOn(b.getInstallStep());

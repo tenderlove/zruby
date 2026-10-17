@@ -15,9 +15,12 @@ pub const Param = struct {
     check: Check,
 };
 
+pub const Lock = enum(u2) { none, frozen, final };
+
 pub const Annotations = struct {
     params: []const Param = &.{},
     ret: ?Check = null,
+    lock: Lock = .none,
 };
 
 /// The parameter names a method type's positionals and keywords line up against.
@@ -35,6 +38,7 @@ pub const Error = error{ OutOfMemory, BadAnnotation };
 pub fn read(arena: std.mem.Allocator, comments: []const []const u8, shape: Shape, message: *[]const u8) Error!Annotations {
     var params: std.ArrayList(Param) = .empty;
     var ret: ?Check = null;
+    var lock: Lock = .none;
     var method_types: usize = 0;
 
     for (comments) |text| {
@@ -60,7 +64,14 @@ pub fn read(arena: std.mem.Allocator, comments: []const []const u8, shape: Shape
             c.RBS_AST_RUBY_ANNOTATIONS_COLON_METHOD_TYPE_ANNOTATION => {
                 method_types += 1;
                 const a = as(c.rbs_ast_ruby_annotations_colon_method_type_annotation_t, node);
+                lock = r.lockOf(a.annotations, lock);
                 if (method_types == 1) try r.methodType(a.method_type, shape, &params, &ret, message);
+            },
+            c.RBS_AST_RUBY_ANNOTATIONS_METHOD_TYPES_ANNOTATION => {
+                var it = as(c.rbs_ast_ruby_annotations_method_types_annotation_t, node).overloads.*.head;
+                while (it) |n| : (it = n.*.next) {
+                    lock = r.lockOf(as(c.rbs_ast_members_method_definition_overload_t, n.*.node).annotations, lock);
+                }
             },
             c.RBS_AST_RUBY_ANNOTATIONS_PARAM_TYPE_ANNOTATION => {
                 const a = as(c.rbs_ast_ruby_annotations_param_type_annotation_t, node);
@@ -81,7 +92,7 @@ pub fn read(arena: std.mem.Allocator, comments: []const []const u8, shape: Shape
         params.clearRetainingCapacity();
         ret = null;
     }
-    return .{ .params = params.items, .ret = ret };
+    return .{ .params = params.items, .ret = ret, .lock = lock };
 }
 
 fn fail(arena: std.mem.Allocator, message: *[]const u8, comptime fmt: []const u8, args: anytype) Error {
@@ -152,6 +163,20 @@ const Reader = struct {
         }
 
         ret.* = try self.check(func.return_type);
+    }
+
+    /// `lock`, raised by any `%a{frozen}` or `%a{final}` in `annotations`. Other
+    /// annotations are some other tool's.
+    fn lockOf(_: Reader, annotations: *c.rbs_node_list_t, lock: Lock) Lock {
+        var out = lock;
+        var it = annotations.head;
+        while (it) |n| : (it = n.*.next) {
+            const s = as(c.rbs_ast_annotation_t, n.*.node).string;
+            const name = s.start[0..@intCast(s.end - s.start)];
+            const this: Lock = if (std.mem.eql(u8, name, "final")) .final else if (std.mem.eql(u8, name, "frozen")) .frozen else .none;
+            if (@intFromEnum(this) > @intFromEnum(out)) out = this;
+        }
+        return out;
     }
 
     /// The check for a type, or null when it can't be tested.
@@ -273,4 +298,15 @@ test "an annotation that disagrees with the method is an error" {
     try testing.expectError(error.BadAnnotation, read(arena.allocator(), &.{"#: (Integer, Integer) -> void"}, shape, &message));
     try testing.expectError(error.BadAnnotation, read(arena.allocator(), &.{"# @rbs z: Integer"}, shape, &message));
     try testing.expectError(error.BadAnnotation, read(arena.allocator(), &.{"#: (Integer -> void"}, shape, &message));
+}
+
+test "%a{frozen} and %a{final} lock a method, and other annotations are ignored" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const shape: Shape = .{ .requireds = &.{}, .optionals = &.{}, .posts = &.{}, .keywords = &.{} };
+
+    try testing.expectEqual(Lock.none, (try readOne(arena.allocator(), &.{"#: %a{pure} () -> void"}, shape)).lock);
+    try testing.expectEqual(Lock.frozen, (try readOne(arena.allocator(), &.{"#: %a{frozen} () -> void"}, shape)).lock);
+    try testing.expectEqual(Lock.final, (try readOne(arena.allocator(), &.{"# @rbs %a{final} () -> void"}, shape)).lock);
+    try testing.expectEqual(Lock.final, (try readOne(arena.allocator(), &.{"#: %a{final} %a{frozen} () -> void"}, shape)).lock);
 }

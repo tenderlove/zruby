@@ -101,6 +101,13 @@ pub const RNumeric = struct {
         return bignum.cmpFloat(rt, recv, a.flonumToDouble());
     }
 
+    /// `a <=> b` for two Integers or Floats, null when they are unordered.
+    pub fn compare(rt: *Runtime, a: Value, b: Value) Error!?std.math.Order {
+        if (a.isInteger()) return intCompare(rt, a, b);
+        if (b.isInteger()) return if (try bignum.cmpFloat(rt, b, a.flonumToDouble())) |o| o.invert() else null;
+        return std.math.order(a.flonumToDouble(), b.flonumToDouble());
+    }
+
     fn intLt(rt: *Runtime, recv: Value, a: Value) Error!Value {
         if (!isReal(a)) return coerceRelop(rt, recv, a, "<", "Integer");
         return Value.fromBool((try intCompare(rt, recv, a) orelse return Value.qfalse) == .lt);
@@ -537,4 +544,13 @@ fn expectInspect(src: []const u8, want: []const u8) !void {
     defer vm.deinit(mem);
     const v = try vm.evalString(mem, src);
     try testing.expectEqualStrings(want, v.cast(RString).slice());
+}
+
+test "folded comparisons take bignums and Floats in any mix" {
+    try expectInspect(
+        \\big = 2**70
+        \\[1 < big, big < 1, big > 1, big >= big, big <= big + 1, -big < 0,
+        \\ 1.5 < 2, 2 < 1.5, 2.0 >= 2, 2 <= 2.0, 1.5 > 1.25,
+        \\ big > 1.0e30, big < 1.0e30, 1.0e22 >= big, 2.0**70 <= big, 2.0**70 < big].inspect
+    , "[true, false, true, true, true, true, true, false, true, true, true, false, true, true, true, false]");
 }

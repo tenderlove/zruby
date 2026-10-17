@@ -34,6 +34,7 @@ pub const Compiler = struct {
     allocator: std.mem.Allocator,
     scope_ids: u32 = 0,
     builtin_table: ?[]const primitive.Builtin = null,
+    sealed: bool = false,
 
     origins: *source.OriginTable,
 
@@ -88,7 +89,7 @@ pub const Compiler = struct {
         const alloc = arena.allocator();
 
         var message: ?[]const u8 = null;
-        const cfg = compileCFGReporting(alloc, code, path, &message) catch |err| switch (err) {
+        const cfg = compileCFGReporting(alloc, code, path, !rt.allow_redef, &message) catch |err| switch (err) {
             error.SyntaxError => return rt.raiseWith(rt.eSyntaxError, message.?),
             else => |e| return e,
         };
@@ -101,13 +102,13 @@ pub const Compiler = struct {
         return iseq.get();
     }
 
-    pub fn compileCFG(alloc: std.mem.Allocator, code: []const u8, path: []const u8) !*Function {
+    pub fn compileCFG(alloc: std.mem.Allocator, code: []const u8, path: []const u8, sealed: bool) !*Function {
         var message: ?[]const u8 = null;
-        return compileCFGReporting(alloc, code, path, &message);
+        return compileCFGReporting(alloc, code, path, sealed, &message);
     }
 
     /// `compileCFG`, leaving the text of an `error.SyntaxError` in `message`, in `alloc`.
-    pub fn compileCFGReporting(alloc: std.mem.Allocator, code: []const u8, path: []const u8, message: *?[]const u8) !*Function {
+    pub fn compileCFGReporting(alloc: std.mem.Allocator, code: []const u8, path: []const u8, sealed: bool, message: *?[]const u8) !*Function {
         const parser = try prism.Prism.newParserCtx(alloc);
         parser.init(code, code.len, null);
         defer parser.deinit();
@@ -123,6 +124,7 @@ pub const Compiler = struct {
         var scope_node = try prism.pmNewScopeNode(root_node);
         const cc = try Compiler.init(alloc, parser, path);
         defer cc.deinit(alloc);
+        cc.sealed = sealed;
 
         return cc.compile(&scope_node) catch |err| {
             if (err == error.SyntaxError) message.* = cc.syntax_error;
@@ -1836,6 +1838,7 @@ pub const Compiler = struct {
         scope.is_method = c.PM_NODE_TYPE(ast_node) == c.PM_DEF_NODE;
         scope.arity.lambda = scope.is_lambda;
         scope.trusted = cc.builtin_table != null;
+        scope.sealed = cc.sealed;
         try scope.sealBlock(scope.currentBlock());
         cc.scope_ids += 1;
 
@@ -2196,6 +2199,7 @@ pub const Compiler = struct {
             try scope.writeVariable(p.name, scope.currentBlock(), try cc.checkDeclared(scope, val, p.check));
         }
         scope.return_check = declared.ret;
+        scope.lock = declared.lock;
     }
 
     /// `val`, checked against the return type `target` declares, from a return in `scope`.

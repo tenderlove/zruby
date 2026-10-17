@@ -88,7 +88,9 @@ pub const Scope = struct {
     self_types: TypeSet = .bottom,
     /// The return type a user method declares, checked wherever it returns.
     return_check: ?rbs.Check = null,
+    lock: rbs.Lock = .none,
     trusted: bool = false,
+    sealed: bool = false,
     is_lambda: bool = false,
     /// This scope is `def foo(...)`: its `...` args stay unreified (bound to the
     /// `%fwd_arg_*`/`%fwd_ci`/`%fwd_block` synthetic locals) so a forwarding call
@@ -333,11 +335,13 @@ pub const Scope = struct {
             self.locals_in_env,
             self.arity,
             self.trusted,
+            self.sealed,
         );
 
         cfg_ptr.origins = self.origins;
         cfg_ptr.kw_names = self.kw_names;
         cfg_ptr.self_types = self.self_types;
+        cfg_ptr.lock = self.lock;
 
         self.deinit();
         return cfg_ptr;
