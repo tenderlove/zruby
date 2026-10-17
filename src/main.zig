@@ -522,6 +522,7 @@ test {
     _ = @import("bignum.zig");
     _ = @import("class.zig");
     _ = @import("id_table.zig");
+    _ = @import("weak_list.zig");
     _ = @import("array.zig");
     _ = @import("range.zig");
     _ = @import("method.zig");

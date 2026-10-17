@@ -1,6 +1,6 @@
 use std::ffi::c_void;
 
-use crate::{mmtk_instance, zruby_gc_traced, zruby_scan_object, zruby_scan_roots, ZRubySlot, ZRubyVM};
+use crate::{mmtk_instance, zruby_clear_weak_slot, zruby_gc_traced, zruby_scan_object, zruby_scan_roots, ZRubySlot, ZRubyVM, WEAK_SLOTS};
 use mmtk::scheduler::GCWorker;
 use mmtk::vm::ObjectTracerContext;
 use mmtk::util::opaque_pointer::*;
@@ -78,10 +78,23 @@ impl Scanning<ZRubyVM> for VMScanning {
         _worker: &mut GCWorker<ZRubyVM>,
         _tracer_context: impl ObjectTracerContext<ZRubyVM>,
     ) -> bool {
-        // ZRuby has no weak references for MMTk to process. This runs once per
-        // collection, after every trace stage (MMTk's finalizer pass included), so
-        // it is where the profiler learns tracing is over, and whether this was a
-        // nursery collection, which StickyImmix decides by then.
+        // Nothing is retained, so the tracer is never touched and one round is
+        // enough. A mature object a nursery collection didn't trace still counts
+        // as reachable, and its weak slots were only recorded if the barrier made
+        // the collection scan it.
+        for slot in std::mem::take(&mut *WEAK_SLOTS.lock().unwrap()) {
+            let target = unsafe { Address::from_usize(slot).load::<usize>() };
+            let object = unsafe { ObjectReference::from_raw_address_unchecked(Address::from_usize(target)) };
+            if !object.is_reachable() {
+                unsafe { zruby_clear_weak_slot(slot) };
+            } else if let Some(moved) = object.get_forwarded_object() {
+                unsafe { Address::from_usize(slot).store(moved.to_raw_address().as_usize()) };
+            }
+        }
+
+        // This runs once per collection, after every trace stage (MMTk's finalizer
+        // pass included), so it is where the profiler learns tracing is over, and
+        // whether this was a nursery collection, which StickyImmix decides by then.
         let major = mmtk_instance()
             .get_plan()
             .generational()

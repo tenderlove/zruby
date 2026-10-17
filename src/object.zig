@@ -38,6 +38,7 @@ const ShapeId = @import("shape.zig").ShapeId;
 const FieldLayout = @import("shape.zig").FieldLayout;
 const RThread = @import("thread.zig").RThread;
 const IdTable = @import("id_table.zig").IdTable;
+const WeakList = @import("weak_list.zig").WeakList;
 
 pub const Layout = enum(u8) {
     string,
@@ -68,6 +69,7 @@ pub const Layout = enum(u8) {
     match_data,
     thread,
     bignum,
+    weak_list,
 };
 
 pub const Atom = enum {
@@ -744,6 +746,7 @@ fn baseSizeOf(v: Value) usize {
         // The type is private to `class.zig`, so the size comes from there.
         .const_table => class.constTableCellSize(v),
         .id_table => IdTable.cellSize(v.cast(IdTable).mask + 1),
+        .weak_list => WeakList.cellSize(v.cast(WeakList).cap),
         .iseq => RISeq.cellSize(
             v.cast(RISeq).insn_len,
             v.cast(RISeq).catch_len,
@@ -827,6 +830,8 @@ pub fn forEachReference(
         .const_table => class.constTableForEachRef(v, ctx, visit),
         // Keys are `SymbolId`s; only the values are references.
         .id_table => v.cast(IdTable).forEachRef(ctx, visit),
+        // Only through `forEachWeakReference`.
+        .weak_list => {},
         .array => {
             // The single reference an array holds is its buffer. The elements
             // live in — and are scanned by — that buffer, reached when the
@@ -968,9 +973,22 @@ pub fn primReachableObjectsFrom(rt: *Runtime, from: Value) Error!Value {
     return out.get();
 }
 
+/// The slots `v` holds without keeping alive. A collector clears the ones whose
+/// object died, once the trace is done, and repoints the rest.
+pub fn forEachWeakReference(
+    v: Value,
+    ctx: anytype,
+    comptime visit: fn (@TypeOf(ctx), *Value) void,
+) void {
+    switch (v.header().bits.layout) {
+        .weak_list => v.cast(WeakList).forEachWeakRef(ctx, visit),
+        else => {},
+    }
+}
+
 pub fn finalize(v: Value) void {
     switch (v.header().bits.layout) {
-        .string, .array, .range, .array_buffer, .class, .module, .iclass, .const_table, .id_table, .hash, .set, .st_hash, .method, .method_def, .bound_method, .iseq, .call_info, .cref, .block, .object, .fields, .exception, .match_data, .thread, .bignum => {},
+        .string, .array, .range, .array_buffer, .class, .module, .iclass, .const_table, .id_table, .hash, .set, .st_hash, .method, .method_def, .bound_method, .iseq, .call_info, .cref, .block, .object, .fields, .exception, .match_data, .thread, .bignum, .weak_list => {},
         .io => io.finalizeIO(v),
         .regexp => RRegexp.finalize(v),
         .data => RData.runFree(v),

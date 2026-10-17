@@ -185,6 +185,9 @@ pub const Gc = struct {
     /// The gray stack: marked-but-not-yet-scanned objects. Draining it to empty
     /// is the transitive closure.
     worklist: std.ArrayList(Value) = .empty,
+    /// The weak slots of every object marked this cycle (`object.forEachWeakReference`),
+    /// cleared or kept once marking is done.
+    weak_slots: std.ArrayList(*Value) = .empty,
 
     /// Compacting sweep only: old cell address -> new cell address, built by the
     /// relocation pass and consumed by the fix-up pass. Empty between collections.
@@ -426,6 +429,7 @@ pub const Gc = struct {
         self.marks.deinit(self.backing);
         self.pins.deinit(self.backing);
         self.worklist.deinit(self.backing);
+        self.weak_slots.deinit(self.backing);
         // Both are empty between collections — `compactingSweep` drains
         // `old_blocks` before it returns — so this only releases their capacity.
         self.forwards.deinit(self.backing);
@@ -526,6 +530,7 @@ pub const Gc = struct {
         // repeated collections don't re-grow the table.
         self.marks.clearRetainingCapacity();
         self.worklist.clearRetainingCapacity();
+        self.weak_slots.clearRetainingCapacity();
 
         // --- mark: seed from roots, then trace to fixpoint ---
         // `parent` is meaningful only while draining the worklist, where it names the
@@ -552,6 +557,16 @@ pub const Gc = struct {
                     c.gc.mark(c.backing, slot);
                 }
             }.f);
+            object.forEachWeakReference(obj, &ctx, struct {
+                fn f(c: *Ctx, slot: *Value) void {
+                    c.gc.weak_slots.append(c.backing, slot) catch @panic("GC OOM");
+                }
+            }.f);
+        }
+        // Before either sweep: the dead cells are still there to compare against, and
+        // a compacting sweep then copies the cleared slots.
+        for (self.weak_slots.items) |slot| {
+            if (!self.marks.contains(slot.raw())) slot.* = Value.qnil;
         }
         // Not generational: every collection is the whole heap.
         sampler.gcTraced(true);
@@ -672,6 +687,7 @@ pub const Gc = struct {
         // which came across in the memcpy.
         for (self.cells.items) |words| {
             object.forEachReference(Value.fromRaw(@intFromPtr(words.ptr)), self, forward);
+            object.forEachWeakReference(Value.fromRaw(@intFromPtr(words.ptr)), self, forward);
         }
 
         // --- 3: now the old blocks can go. Poisoned first, so a pointer the VM

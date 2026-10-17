@@ -67,6 +67,22 @@ export fn zruby_scan_object(object_addr: usize, visit_ctx: *anyopaque, visit: CV
     };
     var bridge = Bridge{ .visit = visit, .visit_ctx = visit_ctx };
     object.forEachReference(Value.fromRaw(object_addr), &bridge, Bridge.f);
+    // Recorded for `process_weak_refs`, which runs once tracing is done. Scanning
+    // sees the object where it will stay, so the slot addresses hold.
+    const Weak = struct {
+        fn f(_: void, slot: *Value) void {
+            mmtk_zruby_record_weak_slot(@intFromPtr(slot));
+        }
+    };
+    object.forEachWeakReference(Value.fromRaw(object_addr), {}, Weak.f);
+}
+
+extern fn mmtk_zruby_record_weak_slot(slot_addr: usize) void;
+
+/// A weak slot whose object `process_weak_refs` found dead.
+export fn zruby_clear_weak_slot(slot_addr: usize) callconv(.c) void {
+    const slot: *Value = @ptrFromInt(slot_addr);
+    slot.* = Value.qnil;
 }
 
 /// The size in bytes of the object cell at `object_addr` — MMTk's

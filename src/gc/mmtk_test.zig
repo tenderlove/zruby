@@ -270,3 +270,36 @@ test "MMTk runs a data object's free once it dies, and never for a live one" {
         data.RData.unwrap(live.get(), &counting_type),
     );
 }
+
+test "a promoted weak list drops a young entry that dies in a nursery collection" {
+    const WeakList = @import("../weak_list.zig").WeakList;
+    const proc = try Process.init(testing.allocator);
+    defer proc.deinit(testing.allocator);
+    const rt = proc.runtime();
+
+    const scope = proc.newScope();
+    defer scope.release();
+    const list = scope.holdRef(try WeakList.initDefault(rt));
+    mmtk.forceGc();
+    mmtk.forceGc();
+
+    // Young, and stored into the promoted list through the barrier, which is the only
+    // reason a nursery collection scans the list and sees these slots.
+    const held = scope.holdRef(try RString.init(rt, "held", Value.absent));
+    const held_addr = held.get().raw();
+    list.set(try WeakList.append(rt, list.get(), held.get()));
+    list.set(try WeakList.append(rt, list.get(), try RString.init(rt, "dropped", Value.absent)));
+
+    const filler = "unreachable filler object";
+    const count = (mmtk.heap_size / RString.cellSize(filler.len)) * 4;
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        _ = try RString.init(rt, filler, Value.absent);
+    }
+
+    const entries = list.get().cast(WeakList).slots();
+    try testing.expectEqual(held.get(), entries[0]);
+    try testing.expectEqualStrings("held", entries[0].cast(RString).slice());
+    try testing.expect(held.get().raw() != held_addr);
+    try testing.expectEqual(Value.qnil, entries[1]);
+}

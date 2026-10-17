@@ -139,6 +139,12 @@ pub extern "C" fn mmtk_zruby_gc() {
     memory_manager::handle_user_collection_request::<ZRubyVM>(mmtk_instance(), mutator_tls());
 }
 
+/// Called from `zruby_scan_object` for each weak slot of the object being scanned.
+#[no_mangle]
+pub extern "C" fn mmtk_zruby_record_weak_slot(slot: usize) {
+    crate::WEAK_SLOTS.lock().unwrap().push(slot);
+}
+
 /// Add `object` to MMTk's finalizer table.
 ///
 /// Called from the Zig side at construction, for a data object whose `DataType`

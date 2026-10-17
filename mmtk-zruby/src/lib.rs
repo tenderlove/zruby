@@ -127,6 +127,10 @@ pub(crate) fn is_gc_worker() -> bool {
 pub(crate) static GC_COMPLETED: Mutex<usize> = Mutex::new(0);
 pub(crate) static GC_CVAR: Condvar = Condvar::new();
 
+/// Weak slots found by `scan_object` this collection, on any worker, for
+/// `process_weak_refs` to clear or repoint once tracing is done.
+pub(crate) static WEAK_SLOTS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
 /// Park the mutator until the in-progress collection finishes.
 pub(crate) fn block_until_gc_done() {
     let mut completed = GC_COMPLETED.lock().unwrap();
@@ -198,4 +202,6 @@ extern "C" {
     /// collection covered the whole heap rather than just the nursery.
     pub(crate) fn zruby_gc_traced(major: bool);
     pub(crate) fn zruby_gc_end();
+    /// Overwrite the weak slot at `slot` with nil: its object died.
+    pub(crate) fn zruby_clear_weak_slot(slot: usize);
 }
