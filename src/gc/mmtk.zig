@@ -15,6 +15,8 @@ pub const Gc = struct {
     /// request has nowhere to wait and nothing ever arms this. Present so a caller
     /// that reads the flag compiles on either backend, and reads it as "no".
     gc_requested: bool = false,
+    /// This VM's entry in `gc_roots`' root sources, while it is registered.
+    root_slot: ?usize = null,
 
     /// Same shape as `gc.Gc.Stats`, so a caller of `collect` consumes either.
     pub const Stats = struct {
@@ -27,7 +29,9 @@ pub const Gc = struct {
     /// Takes the backing allocator for interface parity with the Zig collector;
     /// MMTk owns its own heap, so it's ignored.
     pub fn init(mem: std.mem.Allocator) !*Gc {
-        return try mem.create(Gc);
+        const gc = try mem.create(Gc);
+        gc.* = .{};
+        return gc;
     }
 
     pub fn deinit(self: *Gc, mem: std.mem.Allocator) void {
@@ -99,12 +103,21 @@ pub const Gc = struct {
     ///
     /// `roots` is `anytype` to match `collect`, which duck-types its root source on
     /// `forEachRoot`: `vm.interpreter.VM` in a real run, a fixed slot array in tests.
-    pub fn register(_: *Gc, roots: anytype) void {
-        mmtk_roots.register(roots);
+    pub fn register(self: *Gc, roots: anytype) void {
+        std.debug.assert(self.root_slot == null);
+        self.root_slot = mmtk_roots.register(roots);
     }
 
-    pub fn unregister(_: *Gc) void {
-        mmtk_roots.unregister();
+    pub fn unregister(self: *Gc) void {
+        mmtk_roots.unregister(self.root_slot orelse return);
+        self.root_slot = null;
+    }
+
+    /// MMTk is one heap per OS process and can't be torn down, so a finished
+    /// `Process` has to empty it instead: with its roots withdrawn, everything it
+    /// allocated is garbage, and any other live VM's roots are still registered.
+    pub fn reclaimAll(_: *Gc) void {
+        mmtk.forceGc();
     }
 
     /// No-op: the handle stack lives on each thread's `ExecutionContext` now, which
@@ -140,36 +153,29 @@ pub const Gc = struct {
 };
 
 /// MMTk root registration. The collector runs on a GC worker thread and asks the
-/// mutator for its roots via the `zruby_scan_roots` export in `gc_roots.zig`,
-/// which calls the `RootWalker` registered here. We keep the active root source
-/// in a module global and walk it — the mutator's whole precise root set today.
-/// Referenced only under `-Dgc=mmtk` (comptime-pruned otherwise, so neither this
-/// nor `gc_roots.zig` enters the default binary).
+/// mutator for its roots via the `zruby_scan_roots` export in `gc_roots.zig`, which
+/// walks every source registered here. Referenced only under `-Dgc=mmtk`
+/// (comptime-pruned otherwise, so neither this nor `gc_roots.zig` enters the
+/// default binary).
 ///
 /// The source's type is erased to `*anyopaque` because `RootWalker` is a plain fn
-/// pointer with no context slot of its own, and `register` takes `anytype`.
-/// `register` recovers the type by instantiating `Walker(T)`, whose `walk` casts
-/// back before calling `forEachRoot`. That pairing is the invariant: `root_ctx` is
-/// only ever read by the walker registered in the same `register` call.
+/// pointer, and `register` takes `anytype`. `register` recovers the type by
+/// instantiating `Walker(T)`, whose `walk` casts back before calling `forEachRoot`.
 const mmtk_roots = struct {
     const gc_roots = @import("gc_roots.zig");
 
-    var root_ctx: ?*anyopaque = null;
-
-    fn register(roots: anytype) void {
-        root_ctx = roots;
-        gc_roots.setRootWalker(Walker(@TypeOf(roots)).walk);
+    fn register(roots: anytype) usize {
+        return gc_roots.addRootSource(.{ .ctx = roots, .walk = Walker(@TypeOf(roots)).walk });
     }
 
-    fn unregister() void {
-        gc_roots.setRootWalker(null);
-        root_ctx = null;
+    fn unregister(slot: usize) void {
+        gc_roots.removeRootSource(slot);
     }
 
     fn Walker(comptime T: type) type {
         return struct {
-            fn walk(visit_ctx: *anyopaque, visit: gc_roots.CVisit) void {
-                const roots: T = @ptrCast(@alignCast(root_ctx orelse return));
+            fn walk(ctx: *anyopaque, visit_ctx: *anyopaque, visit: gc_roots.CVisit) void {
+                const roots: T = @ptrCast(@alignCast(ctx));
                 // Bridge the source's comptime-visit contract to the C callback:
                 // hand MMTk the address of each root slot (heap objects only;
                 // `forEachRoot` skips immediates).

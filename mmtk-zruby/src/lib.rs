@@ -131,6 +131,10 @@ pub(crate) static GC_CVAR: Condvar = Condvar::new();
 /// `process_weak_refs` to clear or repoint once tracing is done.
 pub(crate) static WEAK_SLOTS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
+/// Every object registered for finalization and not yet finalized. See
+/// `mmtk_zruby_register_finalizer`.
+pub(crate) static FINALIZABLE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
 /// Park the mutator until the in-progress collection finishes.
 pub(crate) fn block_until_gc_done() {
     let mut completed = GC_COMPLETED.lock().unwrap();
@@ -191,8 +195,8 @@ extern "C" {
     /// `zruby_object_size_when_copied` bytes.
     pub(crate) fn zruby_install_identity_hash(dst: usize, from: usize);
     /// Run the VM-side finalizer for `object` (`object.finalize` in Zig — a data
-    /// object's `DataType.free`). Called at the end of a collection, from
-    /// `Collection::resume_mutators`, while the mutator is still parked.
+    /// object's `DataType.free`). Called from `process_weak_refs` once tracing has
+    /// found the object dead, before anything is swept.
     pub(crate) fn zruby_finalize_object(object: usize);
     /// Bracket a collection for the sampling profiler (`src/sampler.zig`): `begin`
     /// before anything is scanned or moved (it may briefly wait out a stack walk in

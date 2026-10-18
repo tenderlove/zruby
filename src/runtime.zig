@@ -11,6 +11,7 @@ const RMethodDef = @import("method.zig").RMethodDef;
 const RCRef = @import("method.zig").RCRef;
 const RBlock = @import("method.zig").RBlock;
 const RISeq = @import("iseq.zig").RISeq;
+const WeakList = @import("weak_list.zig").WeakList;
 const Arity = @import("frontend/function.zig").Arity;
 const object = @import("object.zig");
 const env = @import("env.zig");
@@ -688,10 +689,25 @@ pub const Runtime = struct {
             const ic = try RClass.initIClass(self, owner, insert.get().cast(RClass).super);
             insert.get().cast(RClass).setSuper(self.heap, ic);
             insert.set(ic);
+            self.heap.writeRef(ic, &ic.cast(RClass).attached, cls.get());
+            try self.addIncluder(cursor.get().resolveIClass(), insert.get());
         }
 
         // The chain just grew, so a module's `initialize` may now be on it.
         self.recomputeIvarEstimate(cls.get());
+    }
+
+    fn addIncluder(self: *Runtime, module_in: Value, iclass: Value) !void {
+        const scope = self.newScope();
+        defer scope.release();
+        const mod = scope.holdRef(module_in);
+        const ic = scope.holdRef(iclass);
+        if (!mod.get().cast(RClass).includers.isHeapObject()) {
+            const list = try WeakList.initDefault(self);
+            self.heap.writeRef(mod.get(), &mod.get().cast(RClass).includers, list);
+        }
+        const list = try WeakList.append(self, mod.get().cast(RClass).includers, ic.get());
+        self.heap.writeRef(mod.get(), &mod.get().cast(RClass).includers, list);
     }
 
     pub fn constSet(self: *Runtime, class: Value, id: SymbolId, val: Value) !void {
@@ -1121,6 +1137,8 @@ pub const Runtime = struct {
         kind: enum { builtin, frozen, final },
         class: Value,
         method: Value,
+        /// The module whose method would do the shadowing, when it isn't `class`'s own.
+        via: ?Value = null,
     };
 
     /// Why `class` may not shadow `existing`, which a lookup from `chain` found.
@@ -1140,8 +1158,22 @@ pub const Runtime = struct {
 
     pub fn checkRedefinable(self: *Runtime, class: Value, id: SymbolId) Error!void {
         if (self.booting or self.allow_redef) return;
-        const existing = self.findInstanceMethod(class, id) orelse return;
-        if (self.redefinitionError(class, class, existing)) |r| return self.raiseRedefinitionError(r);
+        if (self.findInstanceMethod(class, id)) |existing| {
+            if (self.redefinitionError(class, class, existing)) |r| return self.raiseRedefinitionError(r);
+        }
+        // A module's method also lands just above each iclass made for it.
+        const includers = class.cast(RClass).includers;
+        if (!includers.isHeapObject()) return;
+        for (includers.cast(WeakList).slots()) |ic| {
+            if (!ic.isHeapObject()) continue;
+            const above = ic.cast(RClass).super;
+            const existing = self.findInstanceMethod(above, id) orelse continue;
+            if (self.redefinitionError(ic.cast(RClass).attached, above, existing)) |err| {
+                var e = err;
+                e.via = class;
+                return self.raiseRedefinitionError(e);
+            }
+        }
     }
 
     /// An included module lands just above `class`, so it shadows everything there.
@@ -1165,25 +1197,34 @@ pub const Runtime = struct {
             if (!mt.isHeapObject()) continue;
             var shadow: Shadow = .{ .rt = self, .class = class, .above = class.cast(RClass).super };
             mt.cast(IdTable).forEachRef(&shadow, Shadow.visit);
-            if (shadow.hit) |r| return self.raiseRedefinitionError(r);
+            if (shadow.hit) |err| {
+                var e = err;
+                e.via = cursor.resolveIClass();
+                return self.raiseRedefinitionError(e);
+            }
         }
     }
 
     fn raiseRedefinitionError(self: *Runtime, r: RedefinitionError) Error {
         var cbuf: [128]u8 = undefined;
         var obuf: [128]u8 = undefined;
+        var vbuf: [128]u8 = undefined;
+        var mbuf: [512]u8 = undefined;
         const entry = r.method.cast(RMethod);
         const class = r.class.cast(RClass).class2name(&cbuf);
         const owner = entry.owner.cast(RClass).class2name(&obuf);
         const name = self.id2name(entry.name);
-        return switch (r.kind) {
-            .builtin => self.raisef(self.eRuntimeError, "can't redefine builtin method {s}#{s} (set ZRUBY_ALLOW_REDEF=1 to allow)", .{ class, name }),
-            .frozen => self.raisef(self.eRuntimeError, "can't redefine frozen method {s}#{s}", .{ owner, name }),
+        const through = if (r.via) |m| m.cast(RClass).class2name(&vbuf) else "";
+        const sep = if (r.via != null) " through " else "";
+        const msg = switch (r.kind) {
+            .builtin => std.fmt.bufPrint(&mbuf, "can't redefine builtin method {s}#{s}{s}{s} (set ZRUBY_ALLOW_REDEF=1 to allow)", .{ class, name, sep, through }),
+            .frozen => std.fmt.bufPrint(&mbuf, "can't redefine frozen method {s}#{s}", .{ owner, name }),
             .final => if (entry.owner == r.class)
-                self.raisef(self.eRuntimeError, "can't redefine final method {s}#{s}", .{ owner, name })
+                std.fmt.bufPrint(&mbuf, "can't redefine final method {s}#{s}", .{ owner, name })
             else
-                self.raisef(self.eRuntimeError, "can't override final method {s}#{s} in {s}", .{ owner, name, class }),
-        };
+                std.fmt.bufPrint(&mbuf, "can't override final method {s}#{s} in {s}{s}{s}", .{ owner, name, class, sep, through }),
+        } catch "can't redefine method";
+        return self.raiseWith(self.eRuntimeError, msg);
     }
 
     /// The entry a class body or a top-level program runs under. In no method table:
@@ -2107,8 +2148,7 @@ pub const Runtime = struct {
     }
 
     pub fn gcForFd(self: *Runtime) void {
-        // MMTk finalization resurrects, so a single cycle may not have run the
-        // `close` yet; the bounded retry in `File.open` calls this again.
+        // The bounded retry in `File.open` calls this again if one cycle freed nothing.
         @import("sampler.zig").saveGcReason(.fd_pressure);
         self.collectNow();
     }
@@ -2118,6 +2158,7 @@ pub const Runtime = struct {
     /// the heap and collector.
     fn deinitRoots(self: *Runtime) void {
         self.gc().unregister();
+        self.gc().reclaimAll();
         if (self.environ_initialized) self.environ_map.deinit();
         self.symbols.deinit(self.mem);
         self.shapes.deinit(self.mem);

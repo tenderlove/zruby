@@ -1,5 +1,5 @@
 use crate::{
-    block_until_gc_done, global_mutator, mark_as_gc_worker, mmtk_instance, zruby_finalize_object,
+    block_until_gc_done, global_mutator, mark_as_gc_worker, mmtk_instance,
     zruby_gc_begin, zruby_gc_end,
     signal_gc_done, ZRubyVM, TOTAL_GC_TIME_NS,
 };
@@ -33,25 +33,7 @@ impl Collection<ZRubyVM> for VMCollection {
     }
 
     fn resume_mutators(_tls: VMWorkerThread) {
-        // Run VM finalizers before unparking. Every object MMTk hands back here
-        // was found unreachable this cycle and then resurrected by the finalizer
-        // processor, so its cell is intact and readable — and it dies for real at
-        // the next collection.
-        //
-        // This is the right thread and the right moment for two reasons. The
-        // mutator is still parked, so a `free` cannot race it; and the collection
-        // is over, so `zruby_finalize_object` runs against post-forwarding
-        // addresses. Doing it on the mutator instead would mean polling, and
-        // polling means either a check on every allocation or a leak that lasts
-        // until the next one.
-        //
-        // A finalizer must not allocate. Nothing in `object.finalize` does: the
-        // only arm with a body hands a raw pointer to the extension's `free`.
-        while let Some(object) =
-            memory_manager::get_finalized_object::<ZRubyVM>(mmtk_instance())
-        {
-            unsafe { zruby_finalize_object(object.to_raw_address().as_usize()) };
-        }
+        // Finalizers already ran, in `process_weak_refs`.
         unsafe { zruby_gc_end() };
         signal_gc_done();
     }

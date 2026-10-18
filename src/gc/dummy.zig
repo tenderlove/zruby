@@ -248,6 +248,9 @@ pub const Gc = struct {
         self.root_walk = Walker(@TypeOf(roots)).walk;
     }
 
+    /// A no-op: this collector belongs to its `Process`, and `deinit` frees every cell.
+    pub fn reclaimAll(_: *Gc) void {}
+
     pub fn unregister(self: *Gc) void {
         self.root_ctx = null;
         self.root_walk = null;

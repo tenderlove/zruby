@@ -103,20 +103,12 @@ pub fn writeBarrier(src: usize, slot: usize, target: usize) void {
     mmtk_zruby_write_barrier(src, slot, target);
 }
 
-/// Add `object` to MMTk's finalizer table, so `zruby_finalize_object` runs for it
-/// once it becomes unreachable.
-///
-/// MMTk's finalizer processing *resurrects*: the object survives the collection
-/// that discovered its death, is handed back at the end of that collection (see
-/// `Collection::resume_mutators` in the binding), and is reclaimed by the next
-/// one. So the payload comes back one collection before the cell does. The
-/// alternative — a sweep hook — does not exist in MMTk's VM interface, and paying
-/// one extra cycle only for objects that asked for a finalizer is the cheaper
-/// trade than making every object sweepable.
+/// Register `object` so `zruby_finalize_object` runs for it in the collection
+/// that finds it dead, from the binding's weak pass (`process_weak_refs`), and its
+/// cell is reclaimed by that same collection. Nothing is resurrected.
 ///
 /// Registration happens at construction, from the mutator, with the cell already
-/// stamped. MMTk forwards its own table across a moving collection
-/// (`ForwardFinalization`), so a relocated object stays registered.
+/// stamped. The weak pass repoints the entry when the object moves.
 pub fn registerFinalizer(object: usize) void {
     ensureInit();
     mmtk_zruby_register_finalizer(object);

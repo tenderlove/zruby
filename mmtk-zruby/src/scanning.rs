@@ -1,6 +1,9 @@
 use std::ffi::c_void;
 
-use crate::{mmtk_instance, zruby_clear_weak_slot, zruby_gc_traced, zruby_scan_object, zruby_scan_roots, ZRubySlot, ZRubyVM, WEAK_SLOTS};
+use crate::{
+    mmtk_instance, zruby_clear_weak_slot, zruby_finalize_object, zruby_gc_traced, zruby_scan_object,
+    zruby_scan_roots, ZRubySlot, ZRubyVM, FINALIZABLE, WEAK_SLOTS,
+};
 use mmtk::scheduler::GCWorker;
 use mmtk::vm::ObjectTracerContext;
 use mmtk::util::opaque_pointer::*;
@@ -92,9 +95,24 @@ impl Scanning<ZRubyVM> for VMScanning {
             }
         }
 
-        // This runs once per collection, after every trace stage (MMTk's finalizer
-        // pass included), so it is where the profiler learns tracing is over, and
-        // whether this was a nursery collection, which StickyImmix decides by then.
+        // A dead object's cell is intact until the sweep, which is all a finalizer
+        // reads; it must not touch other objects, or allocate. The mutator is
+        // parked, so a `free` cannot race it.
+        FINALIZABLE.lock().unwrap().retain_mut(|addr| {
+            let object = unsafe { ObjectReference::from_raw_address_unchecked(Address::from_usize(*addr)) };
+            if !object.is_reachable() {
+                unsafe { zruby_finalize_object(*addr) };
+                return false;
+            }
+            if let Some(moved) = object.get_forwarded_object() {
+                *addr = moved.to_raw_address().as_usize();
+            }
+            true
+        });
+
+        // This runs once per collection, after every trace stage, so it is where the
+        // profiler learns tracing is over, and whether this was a nursery collection,
+        // which StickyImmix decides by then.
         let major = mmtk_instance()
             .get_plan()
             .generational()

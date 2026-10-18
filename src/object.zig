@@ -817,6 +817,7 @@ pub fn forEachReference(
             // The method table keeps its methods (and, later, their bytecode) alive.
             if (cls.method_table.isHeapObject()) visit(ctx, &cls.method_table);
             if (cls.attached.isHeapObject()) visit(ctx, &cls.attached);
+            if (cls.includers.isHeapObject()) visit(ctx, &cls.includers);
             if (cls.fields.isHeapObject()) visit(ctx, &cls.fields);
         },
         .thread => {

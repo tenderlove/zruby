@@ -149,6 +149,16 @@ test "a handle keeps an otherwise-unreachable object alive across alloc-time GCs
     try std.testing.expect(held.get().raw() != start_addr);
 }
 
+/// Several heaps' worth of garbage, which drives nursery collections.
+fn churn(rt: *@import("../runtime.zig").Runtime) void {
+    const filler = "unreachable filler object";
+    const count = (mmtk.heap_size / RString.cellSize(filler.len)) * 4;
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        _ = RString.init(rt, filler, Value.absent) catch unreachable;
+    }
+}
+
 test "an identity hash observed before a GenCopy promotion survives it" {
     const proc = try Process.init(testing.allocator);
     defer proc.deinit(testing.allocator);
@@ -166,7 +176,8 @@ test "an identity hash observed before a GenCopy promotion survives it" {
     const before_size = object.sizeOf(v.get());
     const from_addr = v.get().raw();
 
-    mmtk.forceGc();
+    // Nursery collections, which copy; a forced one is full-heap and marks in place.
+    churn(rt);
 
     try std.testing.expect(v.get().raw() != from_addr);
     try std.testing.expectEqual(observed, object.identityHash(v.get()));
@@ -251,10 +262,8 @@ test "MMTk runs a data object's free once it dies, and never for a live one" {
     var dead_payload: u64 = 2;
     _ = try data.RData.init(rt, Value.absent, &counting_type, &dead_payload);
 
-    // Three collections, not one. MMTk's finalizer processing resurrects: the first
-    // collection discovers the death and queues the object, `resume_mutators` runs
-    // `free` at the end of it. The extra ones cover the reclamation that follows and
-    // would expose a double-run.
+    // The first collection finds it dead and runs `free`; the others would expose a
+    // double run.
     mmtk.forceGc();
     mmtk.forceGc();
     mmtk.forceGc();
@@ -302,4 +311,24 @@ test "a promoted weak list drops a young entry that dies in a nursery collection
     try testing.expectEqualStrings("held", entries[0].cast(RString).slice());
     try testing.expect(held.get().raw() != held_addr);
     try testing.expectEqual(Value.qnil, entries[1]);
+}
+
+test "a finished Process leaves nothing in the MMTk heap, and runs its finalizers first" {
+    const baseline = mmtk.usedBytes();
+    const before = data_frees;
+    {
+        const proc = try Process.init(testing.allocator);
+        defer proc.deinit(testing.allocator);
+        const rt = proc.runtime();
+        // Reachable right up to `deinit`: a constant, which nothing but the end of the
+        // Process can drop.
+        var payload: u8 = 0;
+        const obj = try data.RData.init(rt, Value.absent, &counting_type, &payload);
+        try rt.constSet(rt.cObject, try rt.intern("Held"), obj);
+        _ = try proc.evalString(testing.allocator, "Big = Array.new(20000) { |i| i.to_s }; nil");
+    }
+    try testing.expectEqual(before + 1, data_frees);
+    // Page-granular, and boot leaves MMTk some blocks of its own; what matters is
+    // that the Process's own allocation didn't stay behind.
+    try testing.expect(mmtk.usedBytes() <= baseline + mmtk.heap_size / 16);
 }

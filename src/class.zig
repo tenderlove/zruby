@@ -32,9 +32,8 @@ pub const RClass = struct {
     constants: Value = Value.absent,
     method_table: Value = Value.absent,
     alloc_func: ?runtime.AllocFn = null,
-    /// For a singleton class (metaclass), the object it is the singleton of;
-    /// `absent` for an ordinary class.
     attached: Value = Value.absent,
+    includers: Value = Value.absent,
     size_estimate: usize = 0,
     /// Made while the builtins load. See `Runtime.checkRedefinable`.
     builtin: bool = false,

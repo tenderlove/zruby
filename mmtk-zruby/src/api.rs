@@ -63,6 +63,12 @@ pub extern "C" fn mmtk_zruby_init(heap_size: usize) {
         builder.set_option("threads", "1"),
         "failed to set threads=1"
     );
+    // `GC.start`, and the collection that empties the heap behind a finished
+    // `Process`, have to reach mature garbage too.
+    assert!(
+        builder.set_option("full_heap_system_gc", "true"),
+        "failed to set full_heap_system_gc=true"
+    );
     builder
         .options
         .gc_trigger
@@ -145,20 +151,17 @@ pub extern "C" fn mmtk_zruby_record_weak_slot(slot: usize) {
     crate::WEAK_SLOTS.lock().unwrap().push(slot);
 }
 
-/// Add `object` to MMTk's finalizer table.
+/// Add `object` to the objects `process_weak_refs` finalizes once they die.
 ///
-/// Called from the Zig side at construction, for a data object whose `DataType`
-/// has a `free` (see `data.zig`). MMTk's `FinalizableProcessor` traces the table
-/// as weak roots, forwards its entries across a moving collection
-/// (`ForwardFinalization`), and moves an entry to the ready queue once nothing
-/// else keeps the object alive. `resume_mutators` drains that queue.
-///
-/// `ObjectReference` is `FinalizableType` here (the stock `Finalizable` impl for
-/// it), so no wrapper type is needed: ZRuby's finalizer is a property of the
-/// object's layout, not of the registration.
+/// Called from the Zig side at construction, for an object that owns native state
+/// (a data object with a `free`, a Regexp, an autoclosing IO). Not MMTk's
+/// finalizer table: that resurrects the object and traces everything it reaches,
+/// which can include dead objects whose referents an earlier collection already
+/// reclaimed. Finalizing during the weak pass needs only the object's own cell,
+/// which is still intact until the sweep.
 #[no_mangle]
 pub extern "C" fn mmtk_zruby_register_finalizer(object: usize) {
-    memory_manager::add_finalizer::<ZRubyVM>(mmtk_instance(), object_ref(object));
+    crate::FINALIZABLE.lock().unwrap().push(object);
 }
 
 /// Pin `object`: the collector may reclaim it, but must not relocate it while the

@@ -24,20 +24,31 @@ const Value = @import("../value.zig").Value;
 /// `ZRubyVisitSlot = extern "C" fn(*mut c_void, usize)`.
 pub const CVisit = *const fn (visit_ctx: *anyopaque, slot_addr: usize) callconv(.c) void;
 
-/// Enumerates the mutator's precise roots, invoking `visit` for each. A plain
-/// (non-C) Zig fn pointer: it's called in-process by `zruby_scan_roots`, and the
-/// VM registers one that walks its register file and the live prefix of its
-/// value stack.
-pub const RootWalker = *const fn (visit_ctx: *anyopaque, visit: CVisit) void;
+/// Enumerates one VM's precise roots, invoking `visit` for each. A plain (non-C)
+/// Zig fn pointer: it's called in-process by `zruby_scan_roots`, with the `ctx` it
+/// was registered with.
+pub const RootWalker = *const fn (ctx: *anyopaque, visit_ctx: *anyopaque, visit: CVisit) void;
 
-var root_walker: ?RootWalker = null;
+pub const RootSource = struct { ctx: *anyopaque, walk: RootWalker };
 
-/// Register (or clear, with `null`) the current root source. `VM.init` sets this and
-/// `VM.deinit` clears it, so every collection over the VM's life scans it — the
-/// mutator roots *and* the permanent ones (the class graph, the constants), which
-/// have to survive a collection with nothing executing.
-pub fn setRootWalker(w: ?RootWalker) void {
-    root_walker = w;
+/// One per live VM. MMTk is one heap for the whole OS process, so every VM still
+/// running has to be a root of every collection, whichever one triggered it.
+var sources: [16]?RootSource = @splat(null);
+
+/// Add a VM's roots for every collection until `removeRootSource`, mutator and
+/// permanent alike (the class graph and the constants have to survive a collection
+/// with nothing executing). Answers the slot to remove it by.
+pub fn addRootSource(source: RootSource) usize {
+    for (&sources, 0..) |*s, i| {
+        if (s.* != null) continue;
+        s.* = source;
+        return i;
+    }
+    @panic("more live VMs than root slots");
+}
+
+pub fn removeRootSource(slot: usize) void {
+    sources[slot] = null;
 }
 
 // ---- C ABI exported to the Rust binding (resolved at final link) ----
@@ -50,7 +61,7 @@ export fn zruby_scan_roots(visit_ctx: *anyopaque, visit: CVisit) callconv(.c) vo
     // The handle stack is not a separate root source any more: it lives on each
     // thread's `ExecutionContext`, which `VM.forEachRoot` (the registered walker)
     // scans alongside the register file and value stack.
-    if (root_walker) |w| w(visit_ctx, visit);
+    for (sources) |s| if (s) |src| src.walk(src.ctx, visit_ctx, visit);
 }
 
 /// Enumerate the reference slots held by `object_addr`, in the same order the
@@ -107,14 +118,13 @@ export fn zruby_install_identity_hash(dst_addr: usize, from_addr: usize) callcon
 
 /// Run `v`'s finalizer — `object.finalize`, i.e. a data object's `DataType.free`.
 ///
-/// Called from `Collection::resume_mutators` on the GC worker, after MMTk's
-/// finalizer processing decided the object is unreachable and while the mutator
-/// is still parked. That parking is what makes it safe to run VM code here at
-/// all: nothing else is touching the heap.
+/// Called from the binding's `process_weak_refs` on the GC worker, once tracing
+/// has found the object dead and while the mutator is still parked. That parking
+/// is what makes it safe to run VM code here at all: nothing else is touching the
+/// heap.
 ///
-/// The object has been resurrected for this cycle, so its cell is intact and its
-/// fields are readable; it dies for real at the next collection. `finalize` is
-/// idempotent, and MMTk hands each object back exactly once.
+/// Nothing is swept yet, so the object's own cell is readable. Anything it points
+/// to may be dead too, so a finalizer reads only its own fields.
 export fn zruby_finalize_object(object_addr: usize) callconv(.c) void {
     object.finalize(Value.fromRaw(object_addr));
 }

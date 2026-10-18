@@ -6,6 +6,7 @@ const Process = @import("process.zig").Process;
 const Value = @import("value.zig").Value;
 const RException = @import("exception.zig").RException;
 const RString = @import("string.zig").RString;
+const WeakList = @import("weak_list.zig").WeakList;
 const RClass = @import("class.zig").RClass;
 const Runtime = @import("runtime.zig").Runtime;
 const RMethod = @import("method.zig").RMethod;
@@ -274,6 +275,68 @@ test "a sealed builtin still takes new methods, and a user subclass still overri
     ));
 }
 
+test "a method defined in an included module is checked against what it would shadow" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const got = try vm.evalString(mem,
+        \\def try_it
+        \\  yield
+        \\  :allowed
+        \\rescue => e
+        \\  e.message
+        \\end
+        \\class A
+        \\  #: %a{final} () -> Integer
+        \\  def fin = 1
+        \\end
+        \\module M; end
+        \\module N; include M; end
+        \\class B < A; include N; end
+        \\module Q; end
+        \\String.include(Q)
+        \\[
+        \\  try_it { module M; def fin = 2; end },
+        \\  try_it { module Q; def frozen? = false; end },
+        \\  try_it { module Q; def shout = 1; end },
+        \\].inspect
+    );
+    try testing.expectEqualStrings(
+        "[\"can't override final method A#fin in B through M\", \"can't redefine builtin method String#frozen? through Q (set ZRUBY_ALLOW_REDEF=1 to allow)\", :allowed]",
+        got.cast(RString).slice(),
+    );
+}
+
+test "a module forgets an includer once it dies" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    _ = try vm.evalString(mem,
+        \\module Mixin; end
+        \\i = 0
+        \\while i < 50
+        \\  class << Object.new; include Mixin; end
+        \\  i += 1
+        \\end
+        \\Keep = Object.new
+        \\class << Keep; include Mixin; end
+        \\nil
+    );
+    vm.runtime().collectNow();
+
+    const mixin = vm.constGet(try vm.intern("Mixin")).?;
+    const keep = vm.constGet(try vm.intern("Keep")).?;
+    var live: usize = 0;
+    for (mixin.cast(RClass).includers.cast(WeakList).slots()) |ic| {
+        if (!ic.isHeapObject()) continue;
+        live += 1;
+        try testing.expectEqual(vm.runtime().classOf(keep), ic.cast(RClass).attached);
+    }
+    try testing.expectEqual(1, live);
+}
+
 test "%a{frozen} stops redefinition, and %a{final} overriding too" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
@@ -307,7 +370,7 @@ test "%a{frozen} stops redefinition, and %a{final} overriding too" {
         \\  try_it { B.include(M) },
         \\].inspect
     );
-    try testing.expectEqualStrings("[20, \"can't override final method A#fin in B\", \"can't redefine final method A#fin\", \"can't redefine frozen method A#fro\", \"can't redefine frozen method A#fro\", \"can't override final method A#fin in D\", \"can't override final method A#fin in B\"]", got.cast(RString).slice());
+    try testing.expectEqualStrings("[20, \"can't override final method A#fin in B\", \"can't redefine final method A#fin\", \"can't redefine frozen method A#fro\", \"can't redefine frozen method A#fro\", \"can't override final method A#fin in D\", \"can't override final method A#fin in B through M\"]", got.cast(RString).slice());
 
     const open = try Process.init(mem);
     defer open.deinit(mem);
