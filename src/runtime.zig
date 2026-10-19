@@ -494,11 +494,15 @@ pub const Runtime = struct {
     }
 
     fn classBoot(self: *Runtime, name: Value, super: Value) !Value {
-        const cls = try RClass.init(self, name, super, self.cClass);
+        const scope = self.newScope();
+        defer scope.release();
+        const cls = scope.holdRef(try RClass.init(self, name, super, self.cClass));
         // A class with no `initialize` of its own still allocates for the inherited
         // one, and `methodTableSet` will never run for it.
-        self.recomputeIvarEstimate(cls);
-        return cls;
+        self.recomputeIvarEstimate(cls.get());
+        const sup = cls.get().cast(RClass).super;
+        if (sup.isClass()) try self.appendWeak(sup, "subclasses", cls.get());
+        return cls.get();
     }
 
     fn moduleBoot(self: *Runtime, name: Value) !Value {
@@ -690,24 +694,25 @@ pub const Runtime = struct {
             insert.get().cast(RClass).setSuper(self.heap, ic);
             insert.set(ic);
             self.heap.writeRef(ic, &ic.cast(RClass).attached, cls.get());
-            try self.addIncluder(cursor.get().resolveIClass(), insert.get());
+            try self.appendWeak(cursor.get().resolveIClass(), "includers", insert.get());
         }
 
         // The chain just grew, so a module's `initialize` may now be on it.
         self.recomputeIvarEstimate(cls.get());
     }
 
-    fn addIncluder(self: *Runtime, module_in: Value, iclass: Value) !void {
+    /// Add `item` to `owner`'s `WeakList` named `field`, making the list if need be.
+    fn appendWeak(self: *Runtime, owner_in: Value, comptime field: []const u8, item_in: Value) !void {
         const scope = self.newScope();
         defer scope.release();
-        const mod = scope.holdRef(module_in);
-        const ic = scope.holdRef(iclass);
-        if (!mod.get().cast(RClass).includers.isHeapObject()) {
+        const owner = scope.holdRef(owner_in);
+        const item = scope.holdRef(item_in);
+        if (!@field(owner.get().cast(RClass), field).isHeapObject()) {
             const list = try WeakList.initDefault(self);
-            self.heap.writeRef(mod.get(), &mod.get().cast(RClass).includers, list);
+            self.heap.writeRef(owner.get(), &@field(owner.get().cast(RClass), field), list);
         }
-        const list = try WeakList.append(self, mod.get().cast(RClass).includers, ic.get());
-        self.heap.writeRef(mod.get(), &mod.get().cast(RClass).includers, list);
+        const list = try WeakList.append(self, @field(owner.get().cast(RClass), field), item.get());
+        self.heap.writeRef(owner.get(), &@field(owner.get().cast(RClass), field), list);
     }
 
     pub fn constSet(self: *Runtime, class: Value, id: SymbolId, val: Value) !void {
@@ -1191,8 +1196,25 @@ pub const Runtime = struct {
                 ctx.hit = ctx.rt.redefinitionError(ctx.class, ctx.above, existing);
             }
         };
+        // A final method landing above `class` is overridden by whatever already
+        // defines its name at or below it.
+        const Final = struct {
+            rt: *Runtime,
+            class: Value,
+            hit: ?RedefinitionError = null,
+
+            fn visit(ctx: *@This(), slot: *Value) void {
+                if (ctx.hit != null) return;
+                const entry = slot.cast(RMethod);
+                if (entry.lock != .final) return;
+                const definer = ctx.rt.definerBelow(ctx.class, ctx.class, slot.*) orelse return;
+                ctx.hit = .{ .kind = .final, .class = definer, .method = slot.* };
+            }
+        };
         var cursor = mod;
         while (cursor.isHeapObject()) : (cursor = cursor.cast(RClass).super) {
+            // Already there, so `includeModule` leaves it where it is.
+            if (chainHas(class, cursor.resolveIClass())) continue;
             const mt = cursor.resolveIClass().cast(RClass).method_table;
             if (!mt.isHeapObject()) continue;
             var shadow: Shadow = .{ .rt = self, .class = class, .above = class.cast(RClass).super };
@@ -1202,7 +1224,32 @@ pub const Runtime = struct {
                 e.via = cursor.resolveIClass();
                 return self.raiseRedefinitionError(e);
             }
+            var final: Final = .{ .rt = self, .class = class };
+            mt.cast(IdTable).forEachRef(&final, Final.visit);
+            if (final.hit) |err| return self.raiseRedefinitionError(err);
         }
+    }
+
+    /// The class, at or below `top`, whose own chain defines `entry`'s name before
+    /// reaching `top`'s superclass: `top` itself, an iclass under it, or a subclass's.
+    /// `entry` itself doesn't count, where a subclass already includes its module.
+    fn definerBelow(self: *Runtime, top: Value, class: Value, entry: Value) ?Value {
+        const id = entry.cast(RMethod).name;
+        const stop = top.cast(RClass).super;
+        var at = class;
+        while (at.isHeapObject() and at != stop) : (at = at.cast(RClass).super) {
+            const mt = at.resolveIClass().cast(RClass).method_table;
+            if (!mt.isHeapObject()) continue;
+            const found = mt.cast(IdTable).get(id) orelse continue;
+            if (found != entry) return class;
+        }
+        const subs = class.cast(RClass).subclasses;
+        if (!subs.isHeapObject()) return null;
+        for (subs.cast(WeakList).slots()) |sub| {
+            if (!sub.isHeapObject()) continue;
+            if (self.definerBelow(top, sub, entry)) |d| return d;
+        }
+        return null;
     }
 
     fn raiseRedefinitionError(self: *Runtime, r: RedefinitionError) Error {

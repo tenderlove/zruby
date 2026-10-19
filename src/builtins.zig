@@ -308,6 +308,38 @@ test "a method defined in an included module is checked against what it would sh
     );
 }
 
+test "including a module's final method checks what already defines it below" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const got = try vm.evalString(mem,
+        \\def try_it
+        \\  yield
+        \\  :allowed
+        \\rescue => e
+        \\  e.message
+        \\end
+        \\module M
+        \\  #: %a{final} () -> Integer
+        \\  def fin = 1
+        \\end
+        \\class X; include M; end
+        \\class Y < X; end
+        \\[
+        \\  try_it { class Z; def fin = 3; end; class Z; include M; end },
+        \\  try_it { module R; def fin = 3; include M; end },
+        \\  try_it { class W; end; class W2 < W; def fin = 3; end; class W; include M; end },
+        \\  try_it { class X; include M; end },
+        \\  try_it { class Y; include M; end },
+        \\].inspect
+    );
+    try testing.expectEqualStrings(
+        "[\"can't override final method M#fin in Z\", \"can't override final method M#fin in R\", \"can't override final method M#fin in W2\", :allowed, :allowed]",
+        got.cast(RString).slice(),
+    );
+}
+
 test "a module forgets an includer once it dies" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);

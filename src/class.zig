@@ -34,6 +34,9 @@ pub const RClass = struct {
     alloc_func: ?runtime.AllocFn = null,
     attached: Value = Value.absent,
     includers: Value = Value.absent,
+    /// A `WeakList` of the classes made with this one as their superclass, so an
+    /// include here can be checked against what they already define.
+    subclasses: Value = Value.absent,
     size_estimate: usize = 0,
     /// Made while the builtins load. See `Runtime.checkRedefinable`.
     builtin: bool = false,
