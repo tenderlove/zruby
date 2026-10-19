@@ -588,8 +588,8 @@ const Lifter = struct {
                 try scope.pushCheckType(args[0], x.types, x.negate, x.reason, null, null),
             .checkdecl => |x| try scope.pushCheckDecl(args[0], x.types, if (x.class != null) args[1] else null),
             .fixsign => try scope.pushFixSign(args[0]),
-            .fixadd => try scope.pushFixnumAdd(args[0], args[1]),
-            .fixaddi => |x| try scope.pushFixnumAddImm(args[0], x.imm, x.saturate),
+            inline .add, .sub, .mul, .div => |_, tag| try scope.pushArith(@field(ir.InstructionName, @tagName(tag)), args[0], args[1]),
+            .satadd => |x| try scope.pushSaturatingAdd(args[0], x.imm),
 
             .ldrimm => |x| switch (x.val) {
                 .imm => |v| try self.immediate(v),

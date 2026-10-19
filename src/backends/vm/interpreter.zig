@@ -86,7 +86,8 @@ const Function = function_mod.Function;
 const Arity = function_mod.Arity;
 const RString = @import("../../string.zig").RString;
 const RBignum = @import("../../bignum.zig").RBignum;
-const compareReal = @import("../../numeric.zig").RNumeric.compare;
+const numeric = @import("../../numeric.zig").RNumeric;
+const compareReal = numeric.compare;
 const RClass = @import("../../class.zig").RClass;
 const RHash = @import("../../hash.zig").RHash;
 const RArray = @import("../../array.zig").RArray;
@@ -1504,21 +1505,43 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.step(pc);
             },
-            .fixadd => {
+            inline .add, .sub, .mul, .div => |op| {
                 const x: Eql = @bitCast(v.words[pc]);
                 const lhs = regs[x.lhs];
                 const rhs = regs[x.rhs];
-                // FIXME: we need to support bignum
-                std.debug.assert(lhs.isFixnum());
-                std.debug.assert(rhs.isFixnum());
-                const sum = lhs.toInt() + rhs.toInt();
-                if (Value.fixnumFits(sum)) {
-                    regs[x.dst] = Value.fromInt(sum);
-                } else {
-                    self.ec.sp = sp;
-                    regs[x.dst] = try RBignum.fromI128(self.rt, sum);
-                    v.reload();
+                std.debug.assert(lhs.isInteger() and rhs.isInteger());
+                if (lhs.isFixnum() and rhs.isFixnum()) {
+                    const a: i128 = lhs.toInt();
+                    const b: i128 = rhs.toInt();
+                    const n: ?i128 = switch (op) {
+                        .add => a + b,
+                        .sub => a - b,
+                        .mul => a * b,
+                        .div => if (b == 0) null else @divFloor(a, b),
+                        else => comptime unreachable,
+                    };
+                    if (n) |int| if (int >= Value.FIXNUM_MIN and int <= Value.FIXNUM_MAX) {
+                        regs[x.dst] = Value.fromInt(@intCast(int));
+                        pc += 1;
+                        continue :vm v.step(pc);
+                    };
                 }
+                // A Bignum on either side or out, or a zero divisor: the native's way.
+                self.ec.sp = sp;
+                self.ec.fp = fp;
+                const native = switch (op) {
+                    .add => numeric.intPlus,
+                    .sub => numeric.intMinus,
+                    .mul => numeric.intMul,
+                    .div => numeric.intDiv,
+                    else => comptime unreachable,
+                };
+                const result = native(self.rt, lhs, rhs) catch |err| {
+                    try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.step(pc);
+                };
+                regs[x.dst] = result;
+                v.reload();
                 pc += 1;
                 continue :vm v.step(pc);
             },
@@ -1530,20 +1553,12 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.step(pc);
             },
-            .fixaddi => {
-                const x: FixnumAddImm = @bitCast(v.words[pc]);
+            .satadd => {
+                const x: SatAdd = @bitCast(v.words[pc]);
                 const src = regs[x.src];
                 std.debug.assert(src.isFixnum());
                 const sum = src.toInt() + @as(i64, x.imm);
-                if (Value.fixnumFits(sum)) {
-                    regs[x.dst] = Value.fromInt(sum);
-                } else if (x.saturate) {
-                    regs[x.dst] = Value.fromInt(std.math.clamp(sum, Value.FIXNUM_MIN, Value.FIXNUM_MAX));
-                } else {
-                    self.ec.sp = sp;
-                    regs[x.dst] = try RBignum.fromI128(self.rt, sum);
-                    v.reload();
-                }
+                regs[x.dst] = Value.fromInt(std.math.clamp(sum, Value.FIXNUM_MIN, Value.FIXNUM_MAX));
                 pc += 1;
                 continue :vm v.step(pc);
             },
@@ -3500,7 +3515,7 @@ fn coerceTargetName(bits: object.TypeSet.Bits) []const u8 {
     return "the expected type";
 }
 pub const Dup = packed struct(u64) { op: Op, dst: u8, src: u8, layout: object.Layout, _pad: u32 = 0 };
-pub const FixnumAddImm = packed struct(u64) { op: Op, dst: u8, src: u8, imm: i16, saturate: bool, _pad: u23 = 0 };
+pub const SatAdd = packed struct(u64) { op: Op, dst: u8, src: u8, imm: i16, _pad: u24 = 0 };
 /// Same bits as `Mov`, deliberately a different type: a push names two stack
 /// operands rather than a destination and a source, and a use site that reads
 /// `x.dst` off one of these has a bug the names should be able to catch.
@@ -3612,8 +3627,11 @@ pub const Encoded = union(Op) {
     istype: GuardType,
     checktype: CheckType,
     checkdecl: CheckDecl,
-    fixadd: Eql,
-    fixaddi: FixnumAddImm,
+    add: Eql,
+    sub: Eql,
+    mul: Eql,
+    div: Eql,
+    satadd: SatAdd,
     fixsign: Mov,
     defmethod: Def,
     defsmethod: DefS,
@@ -3703,8 +3721,11 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .istype => .{ .istype = @bitCast(word) },
         .checktype => .{ .checktype = @bitCast(word) },
         .checkdecl => .{ .checkdecl = @bitCast(word) },
-        .fixadd => .{ .fixadd = @bitCast(word) },
-        .fixaddi => .{ .fixaddi = @bitCast(word) },
+        .add => .{ .add = @bitCast(word) },
+        .sub => .{ .sub = @bitCast(word) },
+        .mul => .{ .mul = @bitCast(word) },
+        .div => .{ .div = @bitCast(word) },
+        .satadd => .{ .satadd = @bitCast(word) },
         .fixsign => .{ .fixsign = @bitCast(word) },
         .defmethod => .{ .defmethod = @bitCast(word) },
         .defsmethod => .{ .defsmethod = @bitCast(word) },
@@ -3962,18 +3983,17 @@ const Pools = struct {
                 .types = x.types.toBits(),
             }),
             .fixsign => |x| @bitCast(Mov{ .op = .fixsign, .dst = try p.reg(x.dst), .src = try p.reg(x.src) }),
-            .fixadd => |x| @bitCast(Eql{
-                .op = .fixadd,
+            inline .add, .sub, .mul, .div => |x, tag| @bitCast(Eql{
+                .op = @field(Op, @tagName(tag)),
                 .dst = try p.reg(x.dst),
                 .lhs = try p.reg(x.lhs),
                 .rhs = try p.reg(x.rhs),
             }),
-            .fixaddi => |x| @bitCast(FixnumAddImm{
-                .op = .fixaddi,
+            .satadd => |x| @bitCast(SatAdd{
+                .op = .satadd,
                 .dst = try p.reg(x.dst),
                 .src = try p.reg(x.src),
                 .imm = x.imm,
-                .saturate = x.saturate,
             }),
             .ldrslot => |x| @bitCast(Load{ .op = .ldrslot, .dst = try p.reg(x.dst), .slot = x.slot }),
             .strslot => |x| @bitCast(Store{ .op = .strslot, .src = try p.reg(x.src), .slot = x.slot }),
@@ -4611,8 +4631,8 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
             .types = .fromBits(x.types),
         } },
         .fixsign => |x| .{ .fixsign = .{ .dst = x.dst, .src = x.src } },
-        .fixadd => |x| .{ .fixadd = .{ .dst = x.dst, .lhs = x.lhs, .rhs = x.rhs } },
-        .fixaddi => |x| .{ .fixaddi = .{ .dst = x.dst, .src = x.src, .imm = x.imm, .saturate = x.saturate } },
+        inline .add, .sub, .mul, .div => |x, tag| @unionInit(lir.LirInsn, @tagName(tag), .{ .dst = x.dst, .lhs = x.lhs, .rhs = x.rhs }),
+        .satadd => |x| .{ .satadd = .{ .dst = x.dst, .src = x.src, .imm = x.imm } },
         .ldrcbase => |x| .{ .ldrcbase = .{ .dst = x.dst, .cref = x.cref } },
         .defmethod => |x| .{ .defmethod = .{
             .cref = x.cref,
@@ -5177,9 +5197,11 @@ test "every instruction survives a trip through the ISeq" {
         .{ .checkdecl = .{ .dst = 1, .src = 2, .class = 3, .types = types } },
         .{ .checkdecl = .{ .dst = 1, .src = 2, .class = null, .types = types } },
         .{ .fixsign = .{ .dst = 1, .src = 2 } },
-        .{ .fixadd = .{ .dst = 1, .lhs = 2, .rhs = 3 } },
-        .{ .fixaddi = .{ .dst = 1, .src = 2, .imm = -9, .saturate = false } },
-        .{ .fixaddi = .{ .dst = 1, .src = 2, .imm = 1, .saturate = true } },
+        .{ .add = .{ .dst = 1, .lhs = 2, .rhs = 3 } },
+        .{ .sub = .{ .dst = 1, .lhs = 2, .rhs = 3 } },
+        .{ .mul = .{ .dst = 1, .lhs = 2, .rhs = 3 } },
+        .{ .div = .{ .dst = 1, .lhs = 2, .rhs = 3 } },
+        .{ .satadd = .{ .dst = 1, .src = 2, .imm = -9 } },
         .{ .defmethod = .{ .cref = 1, .name = "meth", .child = 5 } },
         .{ .defsmethod = .{ .recv = 1, .cref = 2, .name = "smeth", .child = 5 } },
         .{ .defmodule = .{ .cbase = 1, .cref = 2, .name = "Mod", .child = 5 } },

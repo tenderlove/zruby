@@ -459,8 +459,8 @@ pub const Scope = struct {
         } });
     }
 
-    pub fn pushFixnumAddImm(self: *Scope, src: *Insn, imm: i16, saturate: bool) !*Insn {
-        return try self.pushInsn(.{ .fixnum_add_imm = .{ .src = src, .imm = imm, .saturate = saturate } });
+    pub fn pushSaturatingAdd(self: *Scope, src: *Insn, imm: i16) !*Insn {
+        return try self.pushInsn(.{ .saturating_add = .{ .src = src, .imm = imm } });
     }
 
     pub fn pushCallWithBlock(self: *Scope, recv: *Insn, name: []const u8, args: []const *Insn, block: ?*Insn, flags: ir.CallFlags) !*Insn {
@@ -699,8 +699,9 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .lt = .{ .lhs = lhs, .rhs = rhs } });
     }
 
-    pub fn pushFixnumAdd(self: *Scope, lhs: *Insn, rhs: *Insn) !*Insn {
-        return try self.pushInsn(.{ .fixnum_add = .{ .lhs = lhs, .rhs = rhs } });
+    /// `add`, `sub`, `mul` or `div`.
+    pub fn pushArith(self: *Scope, comptime op: ir.InstructionName, lhs: *Insn, rhs: *Insn) !*Insn {
+        return try self.pushInsn(@unionInit(ir.Instruction, @tagName(op), .{ .lhs = lhs, .rhs = rhs }));
     }
 
     pub fn pushIsType(self: *Scope, in: *Insn, atom: Atom) !*Insn {

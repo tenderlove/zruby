@@ -457,11 +457,11 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
                 try printOpnd(p, w);
             }
         },
-        .fixnum_add_imm => |i| {
+        .saturating_add => |i| {
             try printOpnd(insn, w);
-            try w.print(" = fixadd ", .{});
+            try w.print(" = saturating_add ", .{});
             try printOpnd(i.src, w);
-            try w.print(", {d}{s}", .{ i.imm, if (i.saturate) " sat" else "" });
+            try w.print(", {d}", .{i.imm});
         },
         .get_ep => |i| {
             try printOpnd(insn, w);

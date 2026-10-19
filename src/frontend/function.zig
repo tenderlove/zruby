@@ -522,7 +522,7 @@ pub const Function = struct {
         const insn_count = try numberInsns(rpo);
         const types = try type_lattice.analyze(mem, rpo, insn_count, type_lattice.builtin_return_types);
         defer mem.free(types);
-        const folded = type_lattice.fold(rpo, types, trusted, sealed);
+        const folded = try type_lattice.fold(arena, rpo, types, trusted, sealed);
         // After the fold, which reads `types` by id and would miss a new guard's.
         const narrowed = if (trusted or sealed) try type_lattice.narrowBranches(arena, rpo, types, dom) else 0;
         return folded + narrowed;
@@ -1254,7 +1254,7 @@ pub const Function = struct {
                     .call => |c| if (c.flags.super or c.flags.has_forward) return false,
                     // Frame reads the splice replaces, and ordinary instructions.
                     .alen, .aset, .aget, .hset, .hget, .cset, .cget, .eql, .checkblock, .blockself, .invokeblock, .invokebuiltin,
-                    .fixnum_add, .fixnum_add_imm, .fixsign, .getparam, .get_ep, .getlocal, .setlocal, .get_global, .set_global,
+                    .add, .sub, .mul, .div, .saturating_add, .fixsign, .getparam, .get_ep, .getlocal, .setlocal, .get_global, .set_global,
                     .getiv, .setiv, .get_constant, .set_constant, .loadi, .loadfloat, .loadstr, .loadbig,
                     .loadencoding, .loadregexp, .toregexp, .dup, .anytostring, .concatstring, .loadsym,
                     .loadnil, .loadtrue, .loadfalse, .loadfrozencore, .loadrootcbase, .loadcref, .loadblock, .block_given,
@@ -2686,7 +2686,7 @@ test "a primitive's return type, narrowed by a truthy branch, folds a call only 
     try cfg.gatherMethods(allocator, &map);
 
     const walk = map.get("Hash").?.get("walk").?;
-    try std.testing.expectEqual(1, countInsnsOf(walk, .fixnum_add_imm));
+    try std.testing.expectEqual(1, countInsnsOf(walk, .add));
     // The one after the `if` still sees nil, so it keeps its dispatch.
     try std.testing.expectEqual(1, countCallsTo(walk, "succ"));
 }
@@ -2885,7 +2885,7 @@ test "a self annotation on an immediate proves a fold the receiver needs" {
                     guards += 1;
                     try std.testing.expect(x.types.isOnly(.fixnum));
                 },
-                .fixnum_add_imm => adds += 1,
+                .add => adds += 1,
                 .call => calls += 1,
                 else => {},
             }
@@ -2913,7 +2913,7 @@ test "an RBS annotation types a call no instruction could" {
         var iter = b.instructionIter(.{});
         while (iter.next()) |insn| {
             switch (insn.data) {
-                .fixnum_add_imm => adds += 1,
+                .add => adds += 1,
                 .call => calls += 1,
                 else => {},
             }
@@ -3006,7 +3006,7 @@ test "a branch on an atom test narrows the value on both sides" {
         \\ end
     );
     defer taken.deinit();
-    try std.testing.expectEqual(1, countInsnsOf(taken.children[0], .fixnum_add_imm));
+    try std.testing.expectEqual(1, countInsnsOf(taken.children[0], .add));
 
     // Not an Integer, out of String or Integer, leaves a String.
     const not_taken = try compileBuiltinScope(allocator, "<narrow:test>",
@@ -3016,10 +3016,10 @@ test "a branch on an atom test narrows the value on both sides" {
         \\ end
     );
     defer not_taken.deinit();
-    try std.testing.expectEqual(1, countInsnsOf(not_taken.children[0], .fixnum_add_imm));
+    try std.testing.expectEqual(1, countInsnsOf(not_taken.children[0], .add));
 }
 
-test "saturating_succ lowers to a saturating fixnum_add_imm with no dispatch left" {
+test "saturating_succ lowers to a saturating_add with no dispatch left" {
     const allocator = std.testing.allocator;
 
     const cfg = try compileBuiltinScope(allocator, "<primitive:test>",
@@ -3033,10 +3033,9 @@ test "saturating_succ lowers to a saturating fixnum_add_imm with no dispatch lef
         var iter = b.instructionIter(.{});
         while (iter.next()) |insn| {
             switch (insn.data) {
-                .fixnum_add_imm => |x| {
+                .saturating_add => |x| {
                     adds += 1;
                     try std.testing.expectEqual(1, x.imm);
-                    try std.testing.expect(x.saturate);
                 },
                 .call, .invokebuiltin => return error.UnexpectedDispatch,
                 else => {},
@@ -3046,13 +3045,13 @@ test "saturating_succ lowers to a saturating fixnum_add_imm with no dispatch lef
     try std.testing.expectEqual(1, adds);
 
     // Nothing to save across it: that is what `Effect.Empty` buys.
-    try std.testing.expect(!(ir.Instruction{ .fixnum_add_imm = .{
+    try std.testing.expect(!(ir.Instruction{ .saturating_add = .{
         .src = undefined,
         .imm = 1,
     } }).clobbersRegisters());
 }
 
-// Same property as the `fixnum_add_imm` test above, for the two-operand case: what
+// Same property as the `saturating_add` test above, for the two-operand case: what
 // `eql` buys over a call to `eql?` is that no dispatch survives compilation, so no
 // redefinition can reach it.
 test "Primitive.rb_builtin_eql lowers to an eql with no dispatch left" {
@@ -3145,7 +3144,7 @@ test "coerce_to :str converts a miss and narrows either way" {
     const body = cfg.children[0];
     try std.testing.expectEqual(1, countInsnsOf(body, .istype));
     try std.testing.expectEqual(0, countInsnsOf(body, .checktype));
-    try std.testing.expectEqual(1, countInsnsOf(body, .fixnum_add_imm));
+    try std.testing.expectEqual(1, countInsnsOf(body, .add));
 }
 
 // The shape `Integer#<=` uses: `is_a?(Integer)` folds to an `istype` guard, and

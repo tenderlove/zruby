@@ -147,8 +147,11 @@ pub const LirInsn = union(enum) {
     istype: struct { dst: Reg, src: Reg, types: object.TypeSet },
     checktype: struct { dst: Reg, src: Reg, types: object.TypeSet, negate: bool, reason: ir.CheckReason, lhs: Reg, rhs: Reg },
     checkdecl: struct { dst: Reg, src: Reg, class: ?Reg, types: object.TypeSet },
-    fixadd: struct { dst: Reg, lhs: Reg, rhs: Reg },
-    fixaddi: struct { dst: Reg, src: Reg, imm: i16, saturate: bool },
+    add: struct { dst: Reg, lhs: Reg, rhs: Reg },
+    sub: struct { dst: Reg, lhs: Reg, rhs: Reg },
+    mul: struct { dst: Reg, lhs: Reg, rhs: Reg },
+    div: struct { dst: Reg, lhs: Reg, rhs: Reg },
+    satadd: struct { dst: Reg, src: Reg, imm: i16 },
     fixsign: struct { dst: Reg, src: Reg },
     defmethod: struct { cref: Reg, name: []const u8, child: u16 },
     defsmethod: struct { recv: Reg, cref: Reg, name: []const u8, child: u16 },
@@ -352,7 +355,7 @@ pub const LirInsn = union(enum) {
                 op.read(x.src);
                 op.writes(x.dst);
             },
-            .fixaddi => |x| {
+            .satadd => |x| {
                 op.read(x.src);
                 op.writes(x.dst);
             },
@@ -368,7 +371,7 @@ pub const LirInsn = union(enum) {
                 op.read(x.src);
                 op.writes(x.dst);
             },
-            inline .eql, .gte, .gt, .lte, .lt, .fixadd => |x| {
+            inline .eql, .gte, .gt, .lte, .lt, .add, .sub, .mul, .div => |x| {
                 op.read(x.lhs);
                 op.read(x.rhs);
                 op.writes(x.dst);
@@ -1180,16 +1183,15 @@ const LirAssembler = struct {
                 .dst = site.write(insn),
                 .src = try site.read(x.in),
             } }),
-            .fixnum_add => |x| try self.append(mem, insn, .{ .fixadd = .{
+            inline .add, .sub, .mul, .div => |x, tag| try self.append(mem, insn, @unionInit(LirInsn, @tagName(tag), .{
                 .dst = site.write(insn),
                 .lhs = try site.read(x.lhs),
                 .rhs = try site.read(x.rhs),
-            } }),
-            .fixnum_add_imm => |x| try self.append(mem, insn, .{ .fixaddi = .{
+            })),
+            .saturating_add => |x| try self.append(mem, insn, .{ .satadd = .{
                 .dst = site.write(insn),
                 .src = try site.read(x.src),
                 .imm = x.imm,
-                .saturate = x.saturate,
             } }),
             .define_method => |x| {
                 const cref = try site.read(x.cref);
@@ -2952,18 +2954,18 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try w.print(", ", .{});
             try writeReg(x.src, w);
         },
-        .fixadd => |x| {
+        inline .add, .sub, .mul, .div => |x| {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
             try writeReg(x.lhs, w);
             try w.print(", ", .{});
             try writeReg(x.rhs, w);
         },
-        .fixaddi => |x| {
+        .satadd => |x| {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
             try writeReg(x.src, w);
-            try w.print(", {d}{s}", .{ x.imm, if (x.saturate) " sat" else "" });
+            try w.print(", {d}", .{x.imm});
         },
         .defmethod => |x| {
             try writeReg(x.cref, w);

@@ -84,8 +84,11 @@ pub const InstructionName = enum {
     blockself,
     invokeblock,
     invokebuiltin,
-    fixnum_add,
-    fixnum_add_imm,
+    add,
+    sub,
+    mul,
+    div,
+    saturating_add,
     fixsign,
     getparam,
     param_layout,
@@ -197,6 +200,11 @@ pub const ThrowKind = union(enum) {
     @"return": u16,
     /// From the frame the block was passed to.
     @"break",
+};
+
+pub const Arith = struct {
+    lhs: *Insn,
+    rhs: *Insn,
 };
 
 pub const Instruction = union(InstructionName) {
@@ -342,15 +350,18 @@ pub const Instruction = union(InstructionName) {
         params: []*Insn,
     },
 
-    fixnum_add: struct {
-        lhs: *Insn,
-        rhs: *Insn,
-    },
+    /// Integer arithmetic on two Integers, Fixnum or Bignum; the answer is a Bignum
+    /// once it no longer fits. `div` floors, and raises `ZeroDivisionError`.
+    add: Arith,
+    sub: Arith,
+    mul: Arith,
+    div: Arith,
 
-    fixnum_add_imm: struct {
+    /// A Fixnum plus a constant, clamped to the Fixnum range rather than promoted,
+    /// so the result is still a Fixnum. For counters a builtin knows stay small.
+    saturating_add: struct {
         src: *Insn,
         imm: i16,
-        saturate: bool = false,
     },
 
     /// The sign of a Fixnum: -1, 0 or 1. `in` must already be known to be one.
@@ -758,8 +769,9 @@ pub const Instruction = union(InstructionName) {
             .loadregexp,
             => .Empty,
 
-            .fixnum_add => Effect.writeOnly(.Allocator),
-            .fixnum_add_imm => |x| if (x.saturate) .Empty else Effect.writeOnly(.Allocator),
+            .add, .sub, .mul => Effect.writeOnly(.Allocator),
+            .div => Effect.writeOnly(effect.AbstractHeap.Allocator.unionWith(.Raise)),
+            .saturating_add => .Empty,
 
             // Fresh allocations: `Allocator` only, so an unused one is dead. `gather_rest`
             // reads only incoming argument registers (not the heap) and allocates the

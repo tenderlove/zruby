@@ -52,28 +52,28 @@ pub const RNumeric = struct {
     // path; any bignum goes through `bignum.zig`; a Float argument promotes the
     // whole operation to Float, the way `Integer#coerce` does in Ruby.
 
-    fn intPlus(rt: *Runtime, recv: Value, a: Value) Error!Value {
+    pub fn intPlus(rt: *Runtime, recv: Value, a: Value) Error!Value {
         if (recv.isFixnum() and a.isFixnum()) return boxInt(rt, @as(i128, recv.toInt()) + a.toInt());
         if (a.isInteger()) return bignum.plus(rt, recv, a);
         if (a.isFlonum()) return newFloat(intToF64(recv) + a.flonumToDouble());
         return coerceBin(rt, recv, a, "+", "Integer");
     }
 
-    fn intMinus(rt: *Runtime, recv: Value, a: Value) Error!Value {
+    pub fn intMinus(rt: *Runtime, recv: Value, a: Value) Error!Value {
         if (recv.isFixnum() and a.isFixnum()) return boxInt(rt, @as(i128, recv.toInt()) - a.toInt());
         if (a.isInteger()) return bignum.minus(rt, recv, a);
         if (a.isFlonum()) return newFloat(intToF64(recv) - a.flonumToDouble());
         return coerceBin(rt, recv, a, "-", "Integer");
     }
 
-    fn intMul(rt: *Runtime, recv: Value, a: Value) Error!Value {
+    pub fn intMul(rt: *Runtime, recv: Value, a: Value) Error!Value {
         if (recv.isFixnum() and a.isFixnum()) return boxInt(rt, @as(i128, recv.toInt()) * a.toInt());
         if (a.isInteger()) return bignum.mul(rt, recv, a);
         if (a.isFlonum()) return newFloat(intToF64(recv) * a.flonumToDouble());
         return coerceBin(rt, recv, a, "*", "Integer");
     }
 
-    fn intDiv(rt: *Runtime, recv: Value, a: Value) Error!Value {
+    pub fn intDiv(rt: *Runtime, recv: Value, a: Value) Error!Value {
         if (a.isFlonum()) return newFloat(intToF64(recv) / a.flonumToDouble());
         if (!a.isInteger()) return coerceBin(rt, recv, a, "/", "Integer");
         if (a == Value.fromInt(0)) return zeroDivision(rt);
@@ -553,4 +553,14 @@ test "folded comparisons take bignums and Floats in any mix" {
         \\ 1.5 < 2, 2 < 1.5, 2.0 >= 2, 2 <= 2.0, 1.5 > 1.25,
         \\ big > 1.0e30, big < 1.0e30, 1.0e22 >= big, 2.0**70 <= big, 2.0**70 < big].inspect
     , "[true, false, true, true, true, true, true, false, true, true, true, false, true, true, true, false]");
+}
+
+test "folded arithmetic takes Fixnums and Bignums, floors, and promotes on overflow" {
+    try expectInspect(
+        \\big = 2**64
+        \\m = 4611686018427387903
+        \\z = 0
+        \\d = begin; 1 / z; rescue ZeroDivisionError => e; e.message; end
+        \\[3 - 5, 7 * 6, 7 / 2, -7 / 2, 7 / -2, m + 1, -m - 2, m * m, big - big, big / 3, (big * 2) / big, m.succ, d].inspect
+    , "[-2, 42, 3, -4, -4, 4611686018427387904, -4611686018427387905, 21267647932558653957237540927630737409, 0, 6148914691236517205, 2, 4611686018427387904, \"divided by 0\"]");
 }

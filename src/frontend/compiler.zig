@@ -1070,7 +1070,7 @@ pub const Compiler = struct {
                 if (std.mem.eql(u8, method_name, "saturating_succ") and
                     node.*.arguments == null and node.*.block == null)
                 {
-                    return try scope.pushFixnumAddImm(try cc.compileNode(scope, recv_node), 1, true);
+                    return try scope.pushSaturatingAdd(try cc.compileNode(scope, recv_node), 1);
                 }
             }
         }

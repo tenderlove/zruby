@@ -228,8 +228,8 @@ fn transfer(insn: *Insn, types: []const TypeSet, returns: ReturnTable) TypeSet {
     return switch (insn.data) {
         .alen, .loadi, .fixsign => .initOne(.fixnum),
         .loadbig => .initOne(.bignum),
-        .fixnum_add => .initMany(&.{ .fixnum, .bignum }),
-        .fixnum_add_imm => |x| if (x.saturate) .initOne(.fixnum) else .initMany(&.{ .fixnum, .bignum }),
+        .add, .sub, .mul, .div => .initMany(&.{ .fixnum, .bignum }),
+        .saturating_add => .initOne(.fixnum),
         .loadfloat => .initOne(.flonum),
         .loadstr, .concatstring => TypeSet.initOne(.string).withExactClass("String"),
         // `anytostring` is `rb_obj_as_string_result`: a String or nothing, and `to_s`
@@ -358,13 +358,19 @@ fn foldIndex(types: []const TypeSet, recv: *Insn, key: *Insn) ?ir.Instruction {
     return null;
 }
 
+/// A Fixnum or Bignum, which the arithmetic instructions take.
+fn isInteger(set: TypeSet) bool {
+    const integers: object.Atoms = .initMany(&.{ .fixnum, .bignum });
+    return !set.isBottom() and set.atoms.subsetOf(integers);
+}
+
 /// An Integer or a Float, which the comparison instructions take in any mix.
 fn isReal(set: TypeSet) bool {
     const reals: object.Atoms = .initMany(&.{ .fixnum, .bignum, .flonum });
     return !set.isBottom() and set.atoms.subsetOf(reals);
 }
 
-const CallFold = enum { length, equal, index, succ, add, gte, gt, lte, lt, is_a, block_given };
+const CallFold = enum { length, equal, index, succ, add, sub, mul, div, gte, gt, lte, lt, is_a, block_given };
 
 const call_folds = std.StaticStringMap(CallFold).initComptime(.{
     .{ "length", .length },
@@ -372,6 +378,9 @@ const call_folds = std.StaticStringMap(CallFold).initComptime(.{
     .{ "[]", .index },
     .{ "succ", .succ },
     .{ "+", .add },
+    .{ "-", .sub },
+    .{ "*", .mul },
+    .{ "/", .div },
     .{ ">=", .gte },
     .{ ">", .gt },
     .{ "<=", .lte },
@@ -473,7 +482,8 @@ fn newGuard(arena: std.mem.Allocator, branch: *BasicBlock, value: *Insn, types: 
     return guard;
 }
 
-pub fn fold(rpo: []const *BasicBlock, types: []const TypeSet, trusted: bool, sealed: bool) usize {
+/// `arena` is the function's instruction arena, for the constants a fold adds.
+pub fn fold(arena: std.mem.Allocator, rpo: []const *BasicBlock, types: []const TypeSet, trusted: bool, sealed: bool) !usize {
     var folded: usize = 0;
 
     for (rpo) |block| {
@@ -547,10 +557,11 @@ pub fn fold(rpo: []const *BasicBlock, types: []const TypeSet, trusted: bool, sea
                                 folded += 1;
                             }
                         },
-                        .succ => if (call.params.len == 0 and
-                            types[call.recv.resolve().id].isOnly(.fixnum))
-                        {
-                            insn.data = .{ .fixnum_add_imm = .{ .src = call.recv, .imm = 1 } };
+                        .succ => if (call.params.len == 0 and isInteger(types[call.recv.resolve().id])) {
+                            const one = try arena.create(Insn);
+                            one.* = .{ .node = .{}, .id = 0, .data = .{ .loadi = .{ .val = 1 } }, .origin = insn.origin };
+                            block.insns.insertBefore(&insn.node, &one.node);
+                            insn.data = .{ .add = .{ .lhs = call.recv, .rhs = one } };
                             folded += 1;
                         },
                         .add => if (call.params.len == 1) {
@@ -559,10 +570,17 @@ pub fn fold(rpo: []const *BasicBlock, types: []const TypeSet, trusted: bool, sea
                             if (lhs.isOnly(.string) and rhs.isOnly(.string)) {
                                 insn.data = .{ .concatstring = .{ .lhs = call.recv, .rhs = call.params[0] } };
                                 folded += 1;
-                            } else if (lhs.isOnly(.fixnum) and rhs.isOnly(.fixnum)) {
-                                insn.data = .{ .fixnum_add = .{ .lhs = call.recv, .rhs = call.params[0] } };
+                            } else if (isInteger(lhs) and isInteger(rhs)) {
+                                insn.data = .{ .add = .{ .lhs = call.recv, .rhs = call.params[0] } };
                                 folded += 1;
                             }
+                        },
+                        inline .sub, .mul, .div => |tag| if (call.params.len == 1 and
+                            isInteger(types[call.recv.resolve().id]) and
+                            isInteger(types[call.params[0].resolve().id]))
+                        {
+                            insn.data = @unionInit(ir.Instruction, @tagName(tag), .{ .lhs = call.recv, .rhs = call.params[0] });
+                            folded += 1;
                         },
                         inline .gte, .gt, .lte, .lt => |tag| if (call.params.len == 1 and
                             isReal(types[call.recv.resolve().id]) and
