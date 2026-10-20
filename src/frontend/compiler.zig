@@ -29,6 +29,11 @@ const source = @import("../source.zig");
 const encoding = @import("../encoding.zig");
 const regexp = @import("../regexp.zig");
 
+const Final = struct {
+    ret: ?rbs.Check,
+    required: ?u16,
+};
+
 pub const Compiler = struct {
     parser: *c.pm_parser_t,
     allocator: std.mem.Allocator,
@@ -67,6 +72,7 @@ pub const Compiler = struct {
     /// `self` is an instance of: `lexical_path` in a class body, null in a module, a
     /// singleton class, or a block.
     enclosing_self_class: ?[]const u8 = null,
+    finals: std.StringHashMapUnmanaged(Final) = .empty,
 
     pub fn compileFile(allocator: std.mem.Allocator, rt: *Runtime, io: std.Io, path: []const u8) !Value {
         // Read the file source
@@ -197,6 +203,9 @@ pub const Compiler = struct {
         }
         self.names.deinit(allocator);
         self.retired_names.deinit(allocator);
+        var finals = self.finals.keyIterator();
+        while (finals.next()) |key| allocator.free(key.*);
+        self.finals.deinit(allocator);
         allocator.destroy(self);
     }
 
@@ -1181,8 +1190,33 @@ pub const Compiler = struct {
             if (try pushIndexOp(scope, recv_op, name, params.items, flags)) |value| return value;
         }
 
+        if (is_self_call and block_op == null and !flags.super and !flags.has_splat and
+            !flags.has_forward and !flags.has_kwsplat and flags.kw_names.len == 0)
+        {
+            flags.final = scope.self_class;
+        }
+
+        var buf: [256]u8 = undefined;
+        const recorded: ?Final = if (flags.final) |class| blk: {
+            const key = std.fmt.bufPrint(&buf, "{s}#{s}", .{ class, name }) catch break :blk null;
+            break :blk cc.finals.get(key);
+        } else null;
+        if (recorded) |r| flags.simple = r.required != null and r.required.? == params.items.len;
+
         // Blockless calls, plus `list.each(&foo)` where the block is already a value.
-        return try scope.pushCallWithBlock(recv_op, name, params.items, block_op, flags);
+        const call = try scope.pushCallWithBlock(recv_op, name, params.items, block_op, flags);
+        if (recorded) |r| {
+            if (r.ret) |check| {
+                // A final method calling itself on `self`: its body runs only if this
+                // `def` took, and then nothing else can answer. It checks its own
+                // return, so the caller can just assume it.
+                if (scope.is_method and scope.lock == .final and std.mem.eql(u8, scope.name, name)) {
+                    return if (check.class == null) try scope.pushGuardType(call, check.atoms) else call;
+                }
+                return try cc.checkDeclared(scope, call, check);
+            }
+        }
+        return call;
     }
 
     /// `recv[k]` and `recv[k] = v` in their plain form, as `cget`/`cset`. Answers the
@@ -1808,6 +1842,10 @@ pub const Compiler = struct {
                 cc.enclosing_self_class = null;
                 cc.lexical_known = false;
             },
+            // A top-level `def` is a method on `Object`.
+            c.PM_PROGRAM_NODE => if (!eval_body and cc.builtin_table == null) {
+                cc.enclosing_self_class = "Object";
+            },
             else => {},
         }
 
@@ -1839,6 +1877,11 @@ pub const Compiler = struct {
         scope.arity.lambda = scope.is_lambda;
         scope.trusted = cc.builtin_table != null;
         scope.sealed = cc.sealed;
+        if (cc.builtin_table == null) scope.self_class = switch (c.PM_NODE_TYPE(ast_node)) {
+            c.PM_PROGRAM_NODE => if (eval_body) null else "Object",
+            c.PM_DEF_NODE => self_class,
+            else => null,
+        };
         try scope.sealBlock(scope.currentBlock());
         cc.scope_ids += 1;
 
@@ -2160,6 +2203,18 @@ pub const Compiler = struct {
         // Every parameter has its value by now, a default's included.
         if (c.PM_NODE_TYPE(ast_node) == c.PM_DEF_NODE and cc.builtin_table == null) {
             try cc.declaredTypes(scope, @ptrCast(ast_node));
+            // Before the body, whose own calls on `self` are what most often reach it.
+            if (scope.lock == .final) if (scope.self_class) |class| {
+                const key = try std.fmt.allocPrint(cc.allocator, "{s}#{s}", .{ class, scope_name });
+                const gop = try cc.finals.getOrPut(cc.allocator, key);
+                if (gop.found_existing) cc.allocator.free(key);
+                const a = scope.arity;
+                gop.value_ptr.* = .{
+                    .ret = scope.return_check,
+                    .required = if (a.optional == 0 and a.post == 0 and !a.has_rest and !a.forwards and
+                        a.keywords() == 0 and !a.kw_rest) a.required else null,
+                };
+            };
         }
 
         const last_op = if (node.*.body) |body|

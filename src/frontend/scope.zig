@@ -89,6 +89,7 @@ pub const Scope = struct {
     /// The return type a user method declares, checked wherever it returns.
     return_check: ?rbs.Check = null,
     lock: rbs.Lock = .none,
+    self_class: ?[]const u8 = null,
     trusted: bool = false,
     sealed: bool = false,
     is_lambda: bool = false,

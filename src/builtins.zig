@@ -340,6 +340,64 @@ test "including a module's final method checks what already defines it below" {
     );
 }
 
+test "a call on self binds only to a final method every receiver there finds" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const got = try vm.evalString(mem,
+        \\def plain = 1
+        \\def via_plain = plain
+        \\a = via_plain
+        \\def plain = 2
+        \\class C
+        \\  def g = fin
+        \\end
+        \\class D < C
+        \\  #: %a{final} () -> Integer
+        \\  def fin = 1
+        \\end
+        \\class A
+        \\  #: %a{final} () -> Integer
+        \\  def anc = 7
+        \\end
+        \\class B < A
+        \\  def call_anc = anc
+        \\end
+        \\def early = later
+        \\r = begin; early; rescue NoMethodError; :missing; end
+        \\#: %a{final} () -> Integer
+        \\def later = 5
+        \\class M
+        \\  def method_missing(name, *args) = name
+        \\  def go = nope
+        \\end
+        \\[a, via_plain, D.new.g, (begin; C.new.g; rescue NoMethodError; :nomethod; end),
+        \\ B.new.call_anc, B.new.call_anc, r, early, early, M.new.go].inspect
+    );
+    try testing.expectEqualStrings("[1, 2, 1, :nomethod, 7, 7, :missing, 5, 5, :nope]", got.cast(RString).slice());
+}
+
+test "a call site only skips argument binding for a callee whose parameters are exactly its arguments" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Both sites name `Object#one`, so they share one bound pair: the second has to
+    // check the callee against its own arguments, not ride the first one's.
+    const got = try vm.evalString(mem,
+        \\#: %a{final} (Integer) -> Integer
+        \\def one(a) = a
+        \\def both(flag) = flag ? one(1) : one(1, 2)
+        \\#: %a{final} (?Integer) -> Integer
+        \\def opt(a = 5) = a
+        \\def call_opt = opt
+        \\[both(true), both(true), (begin; both(false); rescue ArgumentError => e; e.class; end), both(true),
+        \\ call_opt, call_opt, "abc".length].inspect
+    );
+    try testing.expectEqualStrings("[1, 1, ArgumentError, 1, 5, 5, 3]", got.cast(RString).slice());
+}
+
 test "a module forgets an includer once it dies" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);

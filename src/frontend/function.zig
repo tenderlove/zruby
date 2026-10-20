@@ -520,7 +520,7 @@ pub const Function = struct {
 
     fn foldTypeTests(mem: std.mem.Allocator, arena: std.mem.Allocator, rpo: []const *BasicBlock, trusted: bool, sealed: bool, dom: *const dominators.DominatorTree) !usize {
         const insn_count = try numberInsns(rpo);
-        const types = try type_lattice.analyze(mem, rpo, insn_count, type_lattice.builtin_return_types);
+        const types = try type_lattice.analyze(mem, rpo, insn_count, type_lattice.builtin_return_types, .{ .trusted = trusted, .sealed = sealed });
         defer mem.free(types);
         const folded = try type_lattice.fold(arena, rpo, types, trusted, sealed);
         // After the fold, which reads `types` by id and would miss a new guard's.
@@ -789,7 +789,7 @@ pub const Function = struct {
 
     fn inlineOne(self: *Function, map: *const ClassTable, nesting: []const u8) !bool {
         const insn_count = try numberInsns(self.blocks);
-        const types = try type_lattice.analyze(self.mem, self.blocks, insn_count, type_lattice.builtin_return_types);
+        const types = try type_lattice.analyze(self.mem, self.blocks, insn_count, type_lattice.builtin_return_types, .{ .trusted = self.trusted, .sealed = self.sealed });
         defer self.mem.free(types);
 
         for (self.blocks) |bb| {
@@ -1294,6 +1294,8 @@ pub const Function = struct {
             .loadtrue => true,
             .loadfalse, .loadnil => false,
             .tst => |x| knownTruth(x.in, has_block),
+            // The identity, whatever it proves.
+            .guardtype => |x| knownTruth(x.in, has_block),
             .not => |x| if (knownTruth(x.in, has_block)) |t| !t else null,
             else => null,
         };
@@ -2374,7 +2376,7 @@ test "next jumps to the loop header" {
 /// What `findCallee` returns for the first call named `name` in `caller`.
 fn testFindCallee(mem: std.mem.Allocator, map: *const Function.ClassTable, nesting: []const u8, caller: *Function, name: []const u8) !?*Function {
     const insn_count = try Function.numberInsns(caller.blocks);
-    const types = try type_lattice.analyze(mem, caller.blocks, insn_count, type_lattice.builtin_return_types);
+    const types = try type_lattice.analyze(mem, caller.blocks, insn_count, type_lattice.builtin_return_types, .{ .trusted = caller.trusted, .sealed = caller.sealed });
     defer mem.free(types);
     for (caller.blocks) |bb| {
         var it = bb.instructionIter(.{});
@@ -2939,7 +2941,7 @@ test "a value the instruction builds itself has an exact class" {
 
     const body = cfg.children[0];
     const insn_count = try Function.numberInsns(body.blocks);
-    const types = try type_lattice.analyze(allocator, body.blocks, insn_count, type_lattice.builtin_return_types);
+    const types = try type_lattice.analyze(allocator, body.blocks, insn_count, type_lattice.builtin_return_types, .{ .trusted = body.trusted, .sealed = body.sealed });
     defer allocator.free(types);
 
     var exact: usize = 0;
@@ -3379,6 +3381,58 @@ fn countInsnsOf(cfg: *Function, name: ir.InstructionName) usize {
         }
     }
     return total;
+}
+
+test "a loop counter's own arithmetic types the phi that feeds it, so the loop folds" {
+    const allocator = std.testing.allocator;
+    // `i` at the header is `0` met with `i + 1`. Typing `+` only once it is bound
+    // left it ⊤, which kept `<` and `+` from ever binding.
+    const cfg = try compileSealedScope(allocator, "<loop:test>",
+        \\ i = 0
+        \\ s = 0
+        \\ while i < 1000
+        \\   s = s + (i - 1) * 2
+        \\   i += 1
+        \\ end
+        \\ s
+    );
+    defer cfg.deinit();
+
+    for (cfg.blockList()) |block| {
+        var it = block.instructionIter(.{});
+        while (it.next()) |insn| if (insn.data == .call) return error.TestUnexpectedResult;
+    }
+    try std.testing.expectEqual(1, countInsnsOf(cfg, .lt));
+    try std.testing.expectEqual(2, countInsnsOf(cfg, .add));
+}
+
+test "a self call only a final method answers is checked against its return, so its arithmetic folds" {
+    const allocator = std.testing.allocator;
+    const cfg = try compileSealedScope(allocator, "<final:test>",
+        \\ #: %a{final} (Integer) -> Integer
+        \\ def fib(n)
+        \\   if n < 2
+        \\     n
+        \\   else
+        \\     fib(n - 2) + fib(n - 1)
+        \\   end
+        \\ end
+    );
+    defer cfg.deinit();
+    const fib = cfg.children[0];
+
+    try std.testing.expectEqual(2, countCallsTo(fib, "fib"));
+    for (fib.blockList()) |block| {
+        var it = block.instructionIter(.{});
+        while (it.next()) |insn| if (insn.data == .call) {
+            try std.testing.expectEqualStrings("Object", insn.data.call.flags.final.?);
+        };
+    }
+    try std.testing.expectEqual(2, countInsnsOf(fib, .sub));
+    try std.testing.expectEqual(1, countInsnsOf(fib, .add));
+    // Only `n`'s: the calls are this method calling itself, which checks its own return,
+    // and that return check is proven and folds to a guard.
+    try std.testing.expectEqual(1, countInsnsOf(fib, .checkdecl));
 }
 
 test "is_a? on a known heap class folds to a type test in trusted code" {
@@ -3843,7 +3897,16 @@ pub fn compileBuiltinScope(allocator: std.mem.Allocator, file: []const u8, code:
     return compileScopeInner(allocator, file, code, &primitive.table);
 }
 
+/// Like `compileScope`, as a program is compiled when the builtins can't be redefined.
+pub fn compileSealedScope(allocator: std.mem.Allocator, file: []const u8, code: []const u8) !*Function {
+    return compileScopeOptions(allocator, file, code, null, true);
+}
+
 fn compileScopeInner(allocator: std.mem.Allocator, file: []const u8, code: []const u8, builtin_table: ?[]const primitive.Builtin) !*Function {
+    return compileScopeOptions(allocator, file, code, builtin_table, false);
+}
+
+fn compileScopeOptions(allocator: std.mem.Allocator, file: []const u8, code: []const u8, builtin_table: ?[]const primitive.Builtin, sealed: bool) !*Function {
     const parser = try prism.Prism.newParserCtx(allocator);
     defer parser.deinit();
     parser.init(code, code.len, null);
@@ -3854,6 +3917,7 @@ fn compileScopeInner(allocator: std.mem.Allocator, file: []const u8, code: []con
     const cc = try Compiler.init(allocator, parser, file);
     defer cc.deinit(allocator);
     cc.builtin_table = builtin_table;
+    cc.sealed = sealed;
     return try cc.compile(&scope_node);
 }
 

@@ -201,7 +201,20 @@ fn paramSets(comptime params: []const rbs.Leaves) [params.len]TypeSet {
 
 pub const builtin_return_types: ReturnTable = .{ .rules = &annotated_rules };
 
-fn staticCallType(insn: *Insn, types: []const TypeSet, returns: ReturnTable) ?TypeSet {
+pub const Binding = struct {
+    trusted: bool = false,
+    sealed: bool = false,
+};
+
+fn bindsTo(call: anytype, recv: TypeSet, bind: Binding) ?[]const u8 {
+    if (call.flags.static) |class| return class;
+    if (call.flags.super or call.flags.dispatch or call.flags.final != null) return null;
+    const class = (if (bind.trusted) recv.className() else recv.exactClassName()) orelse return null;
+    if (bind.trusted or bind.sealed or std.mem.eql(u8, class, frozen_core)) return class;
+    return null;
+}
+
+fn staticCallType(insn: *Insn, types: []const TypeSet, returns: ReturnTable, bind: Binding) ?TypeSet {
     const call = switch (insn.data) {
         .call => |c| c,
         else => return null,
@@ -214,7 +227,7 @@ fn staticCallType(insn: *Insn, types: []const TypeSet, returns: ReturnTable) ?Ty
     if (types[call.recv.resolve().id].isBottom()) return .bottom;
     // A dispatched call runs whatever the program defined last, which the rule knows
     // nothing about.
-    const class = call.flags.static orelse return .top;
+    const class = bindsTo(call, types[call.recv.resolve().id], bind) orelse return .top;
     // The rules are positional-only, and these don't say how many positionals arrive.
     if (call.flags.has_splat or call.flags.has_forward or call.flags.has_kwsplat or call.flags.kw_names.len != 0) return .top;
     var args: [max_typed_args]TypeSet = undefined;
@@ -223,8 +236,8 @@ fn staticCallType(insn: *Insn, types: []const TypeSet, returns: ReturnTable) ?Ty
     return returns.get(class, call.name, call.params.len, args[0..n]) orelse .top;
 }
 
-fn transfer(insn: *Insn, types: []const TypeSet, returns: ReturnTable) TypeSet {
-    if (staticCallType(insn, types, returns)) |t| return t;
+fn transfer(insn: *Insn, types: []const TypeSet, returns: ReturnTable, bind: Binding) TypeSet {
+    if (staticCallType(insn, types, returns, bind)) |t| return t;
     return switch (insn.data) {
         .alen, .loadi, .fixsign => .initOne(.fixnum),
         .loadbig => .initOne(.bignum),
@@ -326,7 +339,7 @@ fn transfer(insn: *Insn, types: []const TypeSet, returns: ReturnTable) TypeSet {
 
 const frozen_core = "RubyVM::FrozenCore";
 
-pub fn analyze(mem: std.mem.Allocator, rpo: []const *BasicBlock, insn_count: u64, returns: ReturnTable) ![]TypeSet {
+pub fn analyze(mem: std.mem.Allocator, rpo: []const *BasicBlock, insn_count: u64, returns: ReturnTable, bind: Binding) ![]TypeSet {
     const types = try mem.alloc(TypeSet, insn_count);
     @memset(types, .bottom);
 
@@ -336,7 +349,7 @@ pub fn analyze(mem: std.mem.Allocator, rpo: []const *BasicBlock, insn_count: u64
         for (rpo) |block| {
             var it = block.instructionIter(.{});
             while (it.next()) |insn| {
-                const next = transfer(insn, types, returns);
+                const next = transfer(insn, types, returns, bind);
                 if (!next.eql(types[insn.id])) {
                     types[insn.id] = next;
                     changed = true;
@@ -503,6 +516,15 @@ pub fn fold(arena: std.mem.Allocator, rpo: []const *BasicBlock, types: []const T
                     } else continue;
                     folded += 1;
                 },
+                // A value already known to be of the declared type can't fail the check,
+                // and the pure guard keeps what it proves for the lattice.
+                .checkdecl => |x| if (x.class == null) {
+                    const in = types[x.in.resolve().id];
+                    if (!in.isBottom() and in.atoms.subsetOf(x.types.atoms)) {
+                        insn.data = .{ .guardtype = .{ .in = x.in, .types = x.types } };
+                        folded += 1;
+                    }
+                },
                 // A block that can't be nil can't raise, and the pure guard leaves it dead with its `makeblock`.
                 .checkblock => |x| if (types[x.block.resolve().id].isOnly(.block)) {
                     insn.data = .{ .guardtype = .{ .in = x.block, .types = .initOne(.block) } };
@@ -510,10 +532,14 @@ pub fn fold(arena: std.mem.Allocator, rpo: []const *BasicBlock, types: []const T
                 },
                 .tst => |x| {
                     const set = types[x.in.resolve().id];
+                    // Already `true` or `false`, which is all `tst` makes.
+                    const bools: object.Atoms = .initMany(&.{ .true_, .false_ });
                     if (set.definitelyTruthy()) {
                         insn.data = .{ .loadtrue = .{} };
                     } else if (set.definitelyFalsy()) {
                         insn.data = .{ .loadfalse = .{} };
+                    } else if (!set.isBottom() and set.atoms.subsetOf(bools)) {
+                        insn.data = .{ .guardtype = .{ .in = x.in, .types = set } };
                     } else continue;
                     folded += 1;
                 },
@@ -524,15 +550,11 @@ pub fn fold(arena: std.mem.Allocator, rpo: []const *BasicBlock, types: []const T
                     }
                 },
                 .call => |call| {
-                    const recv_type = types[call.recv.resolve().id];
-                    const class = if (trusted) recv_type.className() else recv_type.exactClassName();
-                    const binds = trusted or sealed or (class != null and std.mem.eql(u8, class.?, frozen_core));
-                    if (binds and call.flags.static == null and !call.flags.super and !call.flags.dispatch) {
-                        if (class) |name| {
-                            insn.data.call.flags.static = name;
-                            folded += 1;
-                        }
-                    }
+                    const class = bindsTo(call, types[call.recv.resolve().id], .{ .trusted = trusted, .sealed = sealed });
+                    if (call.flags.static == null) if (class) |name| {
+                        insn.data.call.flags.static = name;
+                        folded += 1;
+                    };
                     if (!trusted and !(sealed and class != null)) continue;
                     if (call.block != null) continue;
                     const kind = call_folds.get(call.name) orelse continue;

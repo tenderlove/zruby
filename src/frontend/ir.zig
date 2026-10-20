@@ -46,6 +46,8 @@ pub const CallFlags = struct {
     /// Names of the trailing keyword arguments, in call order.
     kw_names: []const []const u8 = &.{},
     static: ?[]const u8 = null,
+    final: ?[]const u8 = null,
+    simple: bool = false,
     /// `Primitive.send`: a builtin asking for whatever the receiver's class defines,
     /// like CRuby's `rb_funcall`, so it is never made `static`.
     dispatch: bool = false,

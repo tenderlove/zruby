@@ -77,7 +77,8 @@ fn decode(arena: std.mem.Allocator, rt: *Runtime, iseq: *RISeq) ![]LirInsn {
     return out;
 }
 
-/// The frame's slot count, which only `pushframe` records.
+/// The frame's slot count, which only `pushframe` records. A function with none
+/// emits no `pushframe`.
 fn frameSlots(insns: []const LirInsn) !lir.Slot {
     for (insns) |insn| {
         switch (insn) {
@@ -85,7 +86,7 @@ fn frameSlots(insns: []const LirInsn) !lir.Slot {
             else => {},
         }
     }
-    return Error.MissingFrame;
+    return 0;
 }
 
 const Lifter = struct {
@@ -782,6 +783,8 @@ const Lifter = struct {
                 .dispatch = x.dispatch,
                 .kw_names = kw_names,
                 .static = if (x.static) |class| try self.scope.arena.allocator().dupe(u8, class) else null,
+                .final = if (x.final) |class| try self.scope.arena.allocator().dupe(u8, class) else null,
+                .simple = x.simple,
             },
         );
     }

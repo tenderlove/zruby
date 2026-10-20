@@ -171,7 +171,7 @@ pub const LirInsn = union(enum) {
     /// here names a register. `argc` counts the receiver. When `has_block`, the
     /// block value was staged in `blk_transfer` by the same copies; the callee's
     /// frame push moves it into the frame's block slot.
-    call: struct { name: []const u8, argc: u8, has_block: bool = false, self_call: bool = true, super: bool = false, has_splat: bool = false, has_forward: bool = false, has_kwsplat: bool = false, dispatch: bool = false, kw_names: []const []const u8 = &.{}, saved: u16 = 0, static: ?[]const u8 = null },
+    call: struct { name: []const u8, argc: u8, has_block: bool = false, self_call: bool = true, super: bool = false, has_splat: bool = false, has_forward: bool = false, has_kwsplat: bool = false, dispatch: bool = false, kw_names: []const []const u8 = &.{}, saved: u16 = 0, static: ?[]const u8 = null, final: ?[]const u8 = null, simple: bool = false },
 
     /// Push the registers in `mask`, lowest first. A call's `saved` pops them when it
     /// returns, moving `ret` to `ret_scratch` first; otherwise a `popregs` does.
@@ -1278,12 +1278,12 @@ const LirAssembler = struct {
                 // The reload, if there is one, lands before the teardown and
                 // so reads the slot while the frame still owns it.
                 const src = try site.read(x.in);
-                try self.append(mem, insn, .{ .popframe = self.frame });
+                if (self.frame.slots != 0) try self.append(mem, insn, .{ .popframe = self.frame });
                 try self.append(mem, insn, .{ .leave = .{ .src = src } });
             },
             .throw => |x| {
                 const src = try site.read(x.in);
-                try self.append(mem, insn, .{ .popframe = self.frame });
+                if (self.frame.slots != 0) try self.append(mem, insn, .{ .popframe = self.frame });
                 try self.append(mem, insn, .{ .throw = .{ .src = src, .kind = x.kind } });
             },
 
@@ -1613,6 +1613,8 @@ const LirAssembler = struct {
             .kw_names = call.flags.kw_names,
             .saved = if (fused) @intCast(saved) else 0,
             .static = call.flags.static,
+            .final = call.flags.final,
+            .simple = call.flags.simple,
         } });
 
         // Caller-cleanup: drop the overflow arguments (and their count slot) now
@@ -1833,7 +1835,8 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, built: Function.Intervals
         defer out.cur_origin = .none;
 
         if (b.entry) {
-            try out.append(mem, null, .{ .pushframe = frame });
+            // A frame with no slots has nothing to set up or tear down.
+            if (frame.slots != 0) try out.append(mem, null, .{ .pushframe = frame });
             // Copy entry (register) parameters in to their assign regs.
             try out.emitParallel(mem, try entryCopies(arena, layout, b));
         }
@@ -3034,6 +3037,8 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             if (x.has_block) try w.print(", block", .{});
             if (x.super) try w.print(", super", .{});
             if (x.static) |class| try w.print(", static={s}", .{class});
+            if (x.final) |class| try w.print(", final={s}", .{class});
+            if (x.simple) try w.print(", simple", .{});
         },
         .invokebuiltin => |x| try w.print("#{d}, argc={d}", .{ x.index, x.argc }),
         .pushregs, .popregs => |x| {
@@ -3334,7 +3339,8 @@ test "compile lowers to a flat LIR with resolved targets" {
     // target is in range. What's left to pin is that the frame is bracketed and
     // that no phi survived into the output.
     try std.testing.expect(insns.len > 0);
-    try std.testing.expectEqual(LirInsn.pushframe, @as(std.meta.Tag(LirInsn), insns[0]));
+    // Bracketed when it has slots, and not there at all when it has none.
+    const framed = insns[0] == .pushframe;
 
     var teardowns: usize = 0;
     var leaves: usize = 0;
@@ -3345,7 +3351,7 @@ test "compile lowers to a flat LIR with resolved targets" {
             else => {},
         }
     }
-    try std.testing.expectEqual(leaves, teardowns);
+    try std.testing.expectEqual(if (framed) leaves else 0, teardowns);
     try std.testing.expect(leaves > 0);
 }
 
@@ -3675,9 +3681,8 @@ test "compile leaves a parameter in the register it arrived in" {
 
     // Three instructions, not four: `hintCallingConvention` asked for `arg(3)`, it was
     // free, and the entry copy this used to need collapsed to an identity.
+    // One instruction: a frame with no slots isn't bracketed either.
     try std.testing.expectEqualSlices(LirInsn, &.{
-        .{ .pushframe = .{ .slots = 0, .preserved = &.{} } },
-        .{ .popframe = .{ .slots = 0, .preserved = &.{} } },
         .{ .leave = .{ .src = arg(3) } },
     }, insns);
 }

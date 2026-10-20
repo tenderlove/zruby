@@ -1579,6 +1579,18 @@ pub const Runtime = struct {
         return owner;
     }
 
+    /// `resolveConstant` for a path that may not be defined yet.
+    pub fn lookupConstant(self: *Runtime, path: []const u8) ?Value {
+        var owner = self.cObject;
+        var names = std.mem.splitSequence(u8, path, "::");
+        while (names.next()) |name| {
+            const sym = self.isInterned(name) orelse return null;
+            owner = owner.cast(RClass).constGet(sym) orelse return null;
+            if (!owner.isClass() and !owner.isModule()) return null;
+        }
+        return owner;
+    }
+
     /// A method-name argument to `private`/`public`/`protected`: a Symbol or a String.
     pub fn nameArgToId(self: *Runtime, v: Value) !SymbolId {
         if (v.isSymbol()) return v.toSymbolId();

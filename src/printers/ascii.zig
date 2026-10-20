@@ -72,7 +72,7 @@ fn printTree(cfg: *Function, a: ?std.mem.Allocator, opts: Options, w: *std.Io.Wr
         mssa = try memory_ssa.build(a.?, cfg.blocks);
         phis = try collectPhis(&mssa.?.table, a.?);
     }
-    const types = if (opts.types) try type_lattice.analyze(a.?, cfg.blocks, idLimit(cfg), type_lattice.builtin_return_types) else null;
+    const types = if (opts.types) try type_lattice.analyze(a.?, cfg.blocks, idLimit(cfg), type_lattice.builtin_return_types, .{ .trusted = cfg.trusted, .sealed = cfg.sealed }) else null;
 
     try printOne(cfg, if (mssa) |*m| m else null, &phis, types, opts, w);
 
@@ -385,7 +385,7 @@ pub fn printInsn(insn: *ir.InstructionListNode, w: *std.Io.Writer) !void {
             try printOpnd(insn, w);
             try w.print(" = call ", .{});
             try printOpnd(i.recv, w);
-            if (i.flags.static) |class| try w.print(", %{s}#{s}", .{ class, i.name }) else try w.print(", %{s}", .{i.name});
+            if (i.flags.static) |class| try w.print(", %{s}#{s}", .{ class, i.name }) else if (i.flags.final) |class| try w.print(", %{s}#{s} final", .{ class, i.name }) else try w.print(", %{s}", .{i.name});
             for (i.params) |p| {
                 try w.print(", ", .{});
                 try printOpnd(p, w);

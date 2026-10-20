@@ -1297,7 +1297,7 @@ pub const VM = struct {
                 const x: Index = @bitCast(v.words[pc]);
                 const recv = regs[x.recv];
                 const key = regs[x.key];
-                const mv = self.rt.findMethod(recv, CallInfo.fromValue(v.call_infos[x.ci]).name);
+                const mv = self.rt.findMethod(recv, CallInfo.fromValue(v.iseq.callInfoSlice()[x.ci]).name);
                 self.ec.sp = sp;
                 self.ec.fp = fp;
                 const got = if (Runtime.isNativeEntry(mv, RArray.arrayAref))
@@ -1323,7 +1323,7 @@ pub const VM = struct {
                 const recv = regs[x.recv];
                 const key = regs[x.key];
                 const value = regs[x.value];
-                const mv = self.rt.findMethod(recv, CallInfo.fromValue(v.call_infos[x.ci]).name);
+                const mv = self.rt.findMethod(recv, CallInfo.fromValue(v.iseq.callInfoSlice()[x.ci]).name);
                 self.ec.sp = sp;
                 self.ec.fp = fp;
                 const got = if (Runtime.isNativeEntry(mv, RArray.arraySet))
@@ -1633,7 +1633,13 @@ pub const VM = struct {
             },
             .ldrimm => {
                 const x: Const = @bitCast(v.words[pc]);
-                regs[x.dst] = v.consts[x.k];
+                regs[x.dst] = v.iseq.constSlice()[x.k];
+                pc += 1;
+                continue :vm v.step(pc);
+            },
+            .ldri => {
+                const x: LoadImm = @bitCast(v.words[pc]);
+                regs[x.dst] = x.value();
                 pc += 1;
                 continue :vm v.step(pc);
             },
@@ -1695,14 +1701,14 @@ pub const VM = struct {
             },
             .ldrsym => {
                 const x: Sym = @bitCast(v.words[pc]);
-                regs[x.dst] = Value.fromSymbolId(v.syms[x.sym]);
+                regs[x.dst] = Value.fromSymbolId(v.iseq.symbolIds()[x.sym]);
                 pc += 1;
                 continue :vm v.step(pc);
             },
             .ldrconst => {
                 const x: GetConstant = @bitCast(v.words[pc]);
                 self.ec.sp = sp;
-                regs[x.dst] = self.rt.constLookup(regs[x.owner], v.syms[x.sym]) catch |err| {
+                regs[x.dst] = self.rt.constLookup(regs[x.owner], v.iseq.symbolIds()[x.sym]) catch |err| {
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.step(pc);
                 };
@@ -1713,7 +1719,7 @@ pub const VM = struct {
             .strconst => {
                 const x: SetConstant = @bitCast(v.words[pc]);
                 self.ec.sp = sp;
-                self.rt.constAssign(regs[x.owner], v.syms[x.sym], regs[x.src]) catch |err| {
+                self.rt.constAssign(regs[x.owner], v.iseq.symbolIds()[x.sym], regs[x.src]) catch |err| {
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.step(pc);
                 };
@@ -1730,7 +1736,7 @@ pub const VM = struct {
             .defined => {
                 const x: Defined = @bitCast(v.words[pc]);
                 self.ec.sp = sp;
-                regs[x.dst] = try definedValue(self.rt, x.kind, regs[x.on], v.syms[x.sym]);
+                regs[x.dst] = try definedValue(self.rt, x.kind, regs[x.on], v.iseq.symbolIds()[x.sym]);
                 v.reload();
                 pc += 1;
                 continue :vm v.step(pc);
@@ -1770,15 +1776,37 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.step(pc);
             },
-            .call, .callstatic => {
+            .call, .callstatic, .callfinal => {
                 const x: Call = @bitCast(v.words[pc]);
-                const info = CallInfo.fromValue(v.call_infos[x.ci]);
+                const info = CallInfo.fromValue(v.iseq.callInfoSlice()[x.ci]);
                 // Still a Symbol while the builtins load: dispatch as usual until linked.
-                const static_target: ?Value = if (x.op == .callstatic and !v.consts[x.k + 1].isSymbol()) v.consts[x.k + 1] else null;
+                const static_target: ?Value = if ((x.op == .callstatic or x.op == .callfinal) and !v.iseq.constSlice()[x.k + 1].isSymbol()) v.iseq.constSlice()[x.k + 1] else null;
                 // Publish the stack top before transferring control: everything below
                 // this point may allocate, collect, or push a frame of its own, and all
                 // of that reads `self.ec.sp`.
                 self.ec.sp = sp;
+
+                // Nothing to bind: the arguments are already in the callee's registers.
+                if (x.simple) if (static_target) |target| {
+                    if (sp + frame_header_len > self.ec.stack.len) {
+                        try self.intoHandler(self.overflow(), cursor, entry_sp);
+                        continue :vm v.step(pc);
+                    }
+                    self.ec.stack[sp + frame_prev_fp] = Value.fromInt(@intCast(fp));
+                    self.ec.stack[sp + frame_ret_pc] = (FrameCall{ .pc = @intCast(pc + 1), .argc = info.argc }).toValue();
+                    self.ec.stack[sp + frame_method] = target;
+                    self.ec.stack[sp + frame_block] = .qnil;
+                    self.ec.stack[sp + frame_env] = Value.fromInt(@intCast(sp + frame_header_len));
+                    fp = sp;
+                    sp += frame_header_len;
+                    base = fp + frame_header_len;
+                    self.ec.sp = sp;
+                    self.ec.fp = fp;
+                    v.method = &self.ec.stack[fp + frame_method];
+                    v.reload();
+                    pc = 0;
+                    continue :vm v.step(pc);
+                };
 
                 var missing: ?SymbolId = null;
                 // `findMethod`, `superStart` and `findInstanceMethod` all allocate
@@ -1841,11 +1869,13 @@ pub const VM = struct {
                 // Neither `target` nor `def` is a GC root yet — the callee's method is
                 // only rooted once stored in its frame — so those paths hold `target`
                 // and reload both from the handle afterward.
-                var target = self.rt.resolveZSuper(self.rt.classOf(regs[0]), mv) orelse {
+                // A bound target was resolved when it was bound.
+                var target = if (static_target != null) mv else self.rt.resolveZSuper(self.rt.classOf(regs[0]), mv) orelse {
                     const err = self.rt.raiseNoMethod(regs[0], info.name);
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.step(pc);
                 };
+                if (x.op == .callfinal and static_target == null and missing == null) bindFinal(self.rt, &v, x, info.argc - 1, target);
                 var def = target.cast(RMethod).body();
 
                 var given = info.argc - 1;
@@ -2188,7 +2218,7 @@ pub const VM = struct {
                 // the `**h` flag come from the frame's own incoming call.
                 var kw_site: ?Value = if (!ar.forwards and (info.flags.has_kw or info.flags.has_kwsplat or
                     info.flags.has_forward or callee_kw.len > 0))
-                    (if (info.flags.has_forward) self.forwardedCall(fp) else v.call_infos[x.ci])
+                    (if (info.flags.has_forward) self.forwardedCall(fp) else v.iseq.callInfoSlice()[x.ci])
                 else
                     null;
                 var kw_splat = if (kw_site) |site| CallInfo.fromValue(site).flags.has_kwsplat else false;
@@ -2487,11 +2517,11 @@ pub const VM = struct {
                 const x: Def = @bitCast(v.words[pc]);
                 self.ec.sp = sp;
                 // Every operand is read out before the call, because the call allocates
-                // the method cells and can grow the method table: `v.children` would be
+                // the method cells and can grow the method table: `v.iseq.childSlice()` would be
                 // stale on the way in, and `defineISeqMethod` holds what it is handed.
                 // Through `intoHandler`, not a bare `try`: defining on a frozen class
                 // raises, and a raise that skips the rescue table is uncatchable.
-                self.rt.defineISeqMethod(regs[x.cref], v.syms[x.sym], v.children[x.child]) catch |err| {
+                self.rt.defineISeqMethod(regs[x.cref], v.iseq.symbolIds()[x.sym], v.iseq.childSlice()[x.child]) catch |err| {
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.step(pc);
                 };
@@ -2504,7 +2534,7 @@ pub const VM = struct {
                 self.ec.sp = sp;
                 // Defines on `recv`'s singleton class; `cref` is the method body's
                 // lexical scope. Both read before the allocating call.
-                self.rt.defineSingletonISeqMethod(regs[x.recv], v.syms[x.sym], regs[x.cref], v.children[x.child]) catch |err| {
+                self.rt.defineSingletonISeqMethod(regs[x.recv], v.iseq.symbolIds()[x.sym], regs[x.cref], v.iseq.childSlice()[x.child]) catch |err| {
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.step(pc);
                 };
@@ -2518,9 +2548,9 @@ pub const VM = struct {
 
                 const mv = self.rt.defineModuleISeq(
                     regs[x.cbase],
-                    v.syms[x.sym],
+                    v.iseq.symbolIds()[x.sym],
                     regs[x.cref],
-                    v.children[x.child],
+                    v.iseq.childSlice()[x.child],
                 ) catch |err| {
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.step(pc);
@@ -2556,10 +2586,10 @@ pub const VM = struct {
 
                 const mv = self.rt.defineClassISeq(
                     regs[x.cbase],
-                    v.syms[x.sym],
+                    v.iseq.symbolIds()[x.sym],
                     regs[x.super],
                     regs[x.cref],
-                    v.children[x.child],
+                    v.iseq.childSlice()[x.child],
                 ) catch |err| {
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.step(pc);
@@ -2596,7 +2626,7 @@ pub const VM = struct {
                 const mv = self.rt.defineSingletonClassISeq(
                     regs[x.recv],
                     regs[x.cref],
-                    v.children[x.child],
+                    v.iseq.childSlice()[x.child],
                 ) catch |err| {
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.step(pc);
@@ -2629,11 +2659,11 @@ pub const VM = struct {
                 self.ec.sp = sp;
                 const captured_block = self.ec.stack[fp + frame_block];
                 // Operands read out before the allocation, which can move anything
-                // the registers point at and stale `v.children`.
+                // the registers point at and stale `v.iseq.childSlice()`.
                 regs[x.dst] = try RBlock.init(
                     self.rt,
                     self.rt.cProc,
-                    v.children[x.child],
+                    v.iseq.childSlice()[x.child],
                     regs[x.cref],
                     regs[x.self],
                     captured_block,
@@ -2765,7 +2795,7 @@ pub const VM = struct {
                     continue :vm v.step(pc);
                 }
                 // Fill the stack with undef
-                @memset(std.mem.sliceAsBytes(self.ec.stack[sp..][0..x.slots]), Value.undef_fill_byte);
+                if (x.slots != 0) @memset(std.mem.sliceAsBytes(self.ec.stack[sp..][0..x.slots]), Value.undef_fill_byte);
                 sp += x.slots;
                 pc += 1;
                 continue :vm v.step(pc);
@@ -2942,14 +2972,14 @@ pub const VM = struct {
             },
             .ldrglobal => {
                 const x: GetGlobal = @bitCast(v.words[pc]);
-                regs[x.dst] = self.rt.globalGet(v.syms[x.sym]);
+                regs[x.dst] = self.rt.globalGet(v.iseq.symbolIds()[x.sym]);
                 pc += 1;
                 continue :vm v.step(pc);
             },
             .strglobal => {
                 const x: SetGlobal = @bitCast(v.words[pc]);
                 self.ec.sp = sp;
-                try self.rt.globalSet(v.syms[x.sym], regs[x.src]);
+                try self.rt.globalSet(v.iseq.symbolIds()[x.sym], regs[x.src]);
                 v.reload();
                 pc += 1;
                 continue :vm v.step(pc);
@@ -2957,7 +2987,7 @@ pub const VM = struct {
             .strivar => {
                 const x: SetIvar = @bitCast(v.words[pc]);
                 self.ec.sp = sp;
-                self.rt.ivarSet(regs[x.recv], v.syms[x.sym], regs[x.src]) catch |err| {
+                self.rt.ivarSet(regs[x.recv], v.iseq.symbolIds()[x.sym], regs[x.src]) catch |err| {
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.step(pc);
                 };
@@ -2969,7 +2999,7 @@ pub const VM = struct {
                 const x: GetIvar = @bitCast(v.words[pc]);
                 // No `sp` publish and no reload: the read cannot allocate, so nothing
                 // can move under it, and an unset name answers nil rather than raising.
-                regs[x.dst] = self.rt.ivarGet(regs[x.recv], v.syms[x.sym]);
+                regs[x.dst] = self.rt.ivarGet(regs[x.recv], v.iseq.symbolIds()[x.sym]);
                 pc += 1;
                 continue :vm v.step(pc);
             },
@@ -3247,7 +3277,7 @@ inline fn savedBefore(v: *const Views, pc: usize) u16 {
     comptime std.debug.assert(@bitOffsetOf(Call, "saved") == 48 and @bitOffsetOf(InvokeBlock, "saved") == 48 and
         @bitOffsetOf(Index, "saved") == 48 and @bitOffsetOf(Index, "ci") == @bitOffsetOf(Call, "ci"));
     return switch (v.opAt(pc - 1)) {
-        .call, .callstatic, .invokeblock, .cget, .cset => @truncate(v.words[pc - 1] >> 48),
+        .call, .callstatic, .callfinal, .invokeblock, .cget, .cset => @truncate(v.words[pc - 1] >> 48),
         else => 0,
     };
 }
@@ -3300,14 +3330,13 @@ pub const frame_header_len = 5;
 const Landing = struct { fp: usize, pc: usize };
 const Unwound = union(enum) { pad: Landing, leave: usize };
 
-/// A frame's slot count, read back from the `pushframe` its entry block opens
-/// with. That instruction is unconditionally `insns[0]` — `lir` asserts it — which
-/// is what makes the top of a frame recoverable without a second header word.
+/// A frame's slot count, read back from the `pushframe` its entry block opens with,
+/// which is what makes the top of a frame recoverable without a second header word.
+/// A function with no slots emits none.
 fn frameSlots(method: Value) u16 {
     const words = method_mod.codeIseq(method).cast(RISeq).insns();
     const first: FrameOp = @bitCast(words[0]);
-    std.debug.assert(first.op == .pushframe);
-    return first.slots;
+    return if (first.op == .pushframe) first.slots else 0;
 }
 
 /// The dispatch loop's cached view of the ISeq cell it is executing: the word stream
@@ -3322,11 +3351,10 @@ const Views = struct {
     method: *const Value,
 
     words: []const u64,
-    consts: []Value,
-    syms: []const SymbolId,
-    call_infos: []const Value,
-    /// The sequences this one defines methods from, in `func.children` order.
-    children: []Value,
+    /// The running sequence, for the pools a few instructions read. Only `words` is
+    /// kept as a slice: every instruction reads it, and `reload` runs on every call
+    /// and return.
+    iseq: *RISeq,
     /// `heap.allocation_count` as of the last `reload`.
     allocation_count: u64,
     published_pc: *usize,
@@ -3341,12 +3369,8 @@ const Views = struct {
     }
 
     fn reload(v: *Views) void {
-        const iseq = method_mod.codeIseq(v.method.*).cast(RISeq);
-        v.words = iseq.insns();
-        v.consts = iseq.constSlice();
-        v.syms = iseq.symbolIds();
-        v.call_infos = iseq.callInfoSlice();
-        v.children = iseq.childSlice();
+        v.iseq = method_mod.codeIseq(v.method.*).cast(RISeq);
+        v.words = v.iseq.insns();
         v.allocation_count = v.heap.allocation_count;
     }
 
@@ -3387,8 +3411,9 @@ const Views = struct {
 /// what happened.
 pub const Op = opEnum: {
     // Generate all of the op codes from LIR instructions.  Same name / order
-    // `callstatic` is a LIR `call` with a `static` class, so it has no LIR insn of its own.
-    const names = @typeInfo(lir.LirInsn).@"union".field_names ++ .{"callstatic"};
+    // `callstatic` and `callfinal` are a LIR `call` with a `static` or `final` class,
+    // and `ldri` an `ldrimm` small enough to carry, so none has a LIR insn of its own.
+    const names = @typeInfo(lir.LirInsn).@"union".field_names ++ .{ "callstatic", "callfinal", "ldri" };
     var nm: [names.len][]const u8 = undefined;
     var values: [names.len]u8 = undefined;
     for (names, 0..) |n, i| {
@@ -3465,10 +3490,16 @@ pub const CheckDecl = packed struct(u64) {
 /// function whose Debug stack frame already sits near what `max_reentry_depth`
 /// allows, and inlining this check's locals into it exhausts the C stack before
 /// the depth limit can trip.
-noinline fn atomIn(v: Value, bits: object.TypeSet.Bits) bool {
+inline fn atomIn(v: Value, bits: object.TypeSet.Bits) bool {
+    const set = object.TypeSet.fromBits(bits);
+    if (v.isFixnum()) return set.contains(.fixnum);
+    return atomInSlow(v, set);
+}
+
+noinline fn atomInSlow(v: Value, set: object.TypeSet) bool {
     // A value whose layout has no atom (`.range`, ...) is in no set.
     const atom = v.atomOf() orelse return false;
-    return object.TypeSet.fromBits(bits).contains(atom);
+    return set.contains(atom);
 }
 
 fn conversionName(rt: *Runtime, v: Value) []const u8 {
@@ -3528,6 +3559,21 @@ pub const Store = packed struct(u64) { op: Op, src: u8, slot: u16, _pad: u32 = 0
 pub const CrefLoad = packed struct(u64) { op: Op, dst: u8, _pad: u48 = 0 };
 pub const BlockLoad = packed struct(u64) { op: Op, dst: u8, _pad: u48 = 0 };
 pub const Const = packed struct(u64) { op: Op, dst: u8, k: u16, _pad: u32 = 0 };
+/// An immediate whose word fits in the instruction, so loading it touches no pool.
+pub const LoadImm = packed struct(u64) {
+    op: Op,
+    dst: u8,
+    raw: i48,
+
+    fn of(v: Value) ?i48 {
+        const word: i64 = @bitCast(v.raw());
+        return std.math.cast(i48, word);
+    }
+
+    fn value(x: LoadImm) Value {
+        return Value.fromRaw(@bitCast(@as(i64, x.raw)));
+    }
+};
 /// Three registers: `str` is the `to_s` result being checked, `recv` the object it
 /// came from, needed only for the fallback.
 pub const AnyToString = packed struct(u64) { op: Op, dst: u8, recv: u8, str: u8, _pad: u32 = 0 };
@@ -3564,7 +3610,14 @@ pub const EscapeEnv = packed struct(u64) { op: Op, dst: u8, cur: u8, _pad: u40 =
 pub const InvokeBlock = packed struct(u64) { op: Op, argc: u8, pair: u1, _pad: u31 = 0, saved: u16 = 0 };
 /// `k` is only read by `callstatic`: the `consts` index of its class, with the
 /// bound method in the slot after it.
-pub const Call = packed struct(u64) { op: Op, ci: u16, k: u16 = 0, _pad: u8 = 0, saved: u16 = 0 };
+pub const Call = packed struct(u64) {
+    op: Op,
+    ci: u16,
+    k: u16 = 0,
+    simple: bool = false,
+    _pad: u7 = 0,
+    saved: u16 = 0,
+};
 pub const FrameOp = packed struct(u64) { op: Op, _pad0: u8 = 0, slots: u16, _pad: u32 = 0 };
 pub const Jump = packed struct(u64) { op: Op, _pad0: u8 = 0, target: u16, _pad: u32 = 0 };
 pub const Brif = packed struct(u64) { op: Op, cond: u8, truthy: u16, falsy: u16, _pad: u16 = 0 };
@@ -3681,6 +3734,8 @@ pub const Encoded = union(Op) {
     paramgiven: ParamGiven,
     gather_rest: GatherRest,
     callstatic: Call,
+    callfinal: Call,
+    ldri: LoadImm,
 };
 
 /// The checked read, for the disassembler and for tests.
@@ -3775,6 +3830,8 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .paramgiven => .{ .paramgiven = @bitCast(word) },
         .gather_rest => .{ .gather_rest = @bitCast(word) },
         .callstatic => .{ .callstatic = @bitCast(word) },
+        .callfinal => .{ .callfinal = @bitCast(word) },
+        .ldri => .{ .ldri = @bitCast(word) },
         _ => error.InvalidOpcode,
     };
 }
@@ -3810,9 +3867,13 @@ const CallInfoEntry = struct {
 const Pools = struct {
     mem: std.mem.Allocator,
     syms: *SymbolTable,
+    rt: ?*Runtime = null,
+    pairs: std.ArrayList(Pair) = .empty,
     consts: std.ArrayList(lir.Immediate) = .empty,
     symbols: std.ArrayList(SymbolId) = .empty,
     call_infos: std.ArrayList(CallInfoEntry) = .empty,
+
+    const Pair = struct { class: []const u8, name: []const u8, simple: ?u8, k: u16 };
 
     fn init(mem: std.mem.Allocator, syms: *SymbolTable) Pools {
         return .{
@@ -3822,6 +3883,7 @@ const Pools = struct {
     }
 
     fn deinit(self: *Pools) void {
+        self.pairs.deinit(self.mem);
         self.consts.deinit(self.mem);
         self.symbols.deinit(self.mem);
         for (self.call_infos.items) |entry| {
@@ -3843,17 +3905,31 @@ const Pools = struct {
         return @intCast(self.consts.items.len - 1);
     }
 
-    /// A `callstatic` site's class and method, as two adjacent entries so the method's
-    /// slot can be filled in on its own once the builtins have defined it.
-    fn staticIndex(self: *Pools, class: []const u8, name: []const u8) !u16 {
-        const items = self.consts.items;
-        if (items.len > 1) for (items[0 .. items.len - 1], items[1..], 0..) |a, b, i| {
-            if (a.eql(.{ .class = class }) and b.eql(.{ .method = name })) return @intCast(i);
-        };
-        if (items.len + 2 > std.math.maxInt(u16)) return error.TooManyConstants;
+    /// A bound site's class and method, as two adjacent entries so the method's slot can
+    /// be filled in on its own once it is defined.
+    fn staticIndex(self: *Pools, class: []const u8, name: []const u8, simple: ?u8) !u16 {
+        for (self.pairs.items) |pair| {
+            if (pair.simple == simple and std.mem.eql(u8, pair.class, class) and std.mem.eql(u8, pair.name, name)) return pair.k;
+        }
+        if (self.consts.items.len + 2 > std.math.maxInt(u16)) return error.TooManyConstants;
+        const k: u16 = @intCast(self.consts.items.len);
         try self.consts.append(self.mem, .{ .class = class });
         try self.consts.append(self.mem, .{ .method = name });
-        return @intCast(self.consts.items.len - 2);
+        try self.pairs.append(self.mem, .{ .class = class, .name = name, .simple = simple, .k = k });
+        return k;
+    }
+
+    fn isSimpleCall(self: *Pools, x: anytype) bool {
+        if (x.has_block or x.super or x.has_splat or x.has_forward or x.has_kwsplat or
+            x.kw_names.len != 0 or x.argc > lir.max_args) return false;
+        if (x.final != null) return x.simple;
+        const class_name = x.static orelse return false;
+        const rt = self.rt orelse return false;
+        const class = rt.lookupConstant(class_name) orelse return false;
+        const id = rt.isInterned(x.name) orelse return false;
+        const found = rt.findInstanceMethod(class, id) orelse return false;
+        const method = rt.resolveZSuper(class, found) orelse return false;
+        return method.cast(RMethod).builtin and takesExactly(method, x.argc - 1);
     }
 
     /// Deduped by id, not by bytes: interning already collapsed the names, so two
@@ -4001,7 +4077,11 @@ const Pools = struct {
             .ldrfrozencore => |x| @bitCast(CrefLoad{ .op = .ldrfrozencore, .dst = try p.reg(x.dst) }),
             .ldrrootcbase => |x| @bitCast(CrefLoad{ .op = .ldrrootcbase, .dst = try p.reg(x.dst) }),
             .ldrblock => |x| @bitCast(BlockLoad{ .op = .ldrblock, .dst = try p.reg(x.dst) }),
-            .ldrimm => |x| @bitCast(Const{
+            .ldrimm => |x| if (x.val == .imm and LoadImm.of(x.val.imm) != null) @bitCast(LoadImm{
+                .op = .ldri,
+                .dst = try p.reg(x.dst),
+                .raw = LoadImm.of(x.val.imm).?,
+            }) else @bitCast(Const{
                 .op = .ldrimm,
                 .dst = try p.reg(x.dst),
                 .k = try p.constIndex(x.val),
@@ -4141,9 +4221,10 @@ const Pools = struct {
                 .saved = x.saved,
             }),
             .call => |x| @bitCast(Call{
-                .op = if (x.static != null) .callstatic else .call,
+                .op = if (x.static != null) .callstatic else if (x.final != null) .callfinal else .call,
                 .ci = try p.callInfoIndex(x),
-                .k = if (x.static) |class| try p.staticIndex(class, x.name) else 0,
+                .k = if (x.static orelse x.final) |class| try p.staticIndex(class, x.name, if (p.isSimpleCall(x)) x.argc else null) else 0,
+                .simple = p.isSimpleCall(x),
                 .saved = x.saved,
             }),
             .ldrlayout => |x| @bitCast(ParamLayout{ .op = .ldrlayout, .dst = try p.reg(x.dst) }),
@@ -4287,6 +4368,30 @@ const Pools = struct {
     }
 };
 
+// Save the target iseq for this call.  Only used for "final" calls.
+fn bindFinal(rt: *Runtime, v: *Views, x: Call, given: usize, target: Value) void {
+    const k = x.k;
+    const entry = target.cast(RMethod);
+    if (entry.lock != .final) return;
+    // A simple site's pair is its own, and only takes a callee its arguments fit as they lie.
+    if (x.simple and !takesExactly(target, given)) return;
+    const slot = v.iseq.constSlice()[k];
+    const class = if (slot.isSymbol()) rt.lookupConstant(rt.id2name(slot.toSymbolId())) orelse return else slot;
+    // Every receiver here is a kind of `class`, so a final method `class` already
+    // inherits is the one every one of them finds.
+    if (!Runtime.chainHas(class, entry.owner)) return;
+    rt.heap.writeRef(v.iseq.consts, &v.iseq.constSlice()[k + 1], target);
+}
+
+/// A Ruby method whose parameters are exactly `given` required positionals, so a call
+/// passing that many has nothing to bind.
+pub fn takesExactly(method: Value, given: usize) bool {
+    if (!method.isHeapObject() or method.cast(RMethod).body().kind != .iseq) return false;
+    const a = method.cast(RMethod).body().arity();
+    return a.required == given and a.post == 0 and a.optional == 0 and !a.has_rest and
+        !a.forwards and a.keywords() == 0 and !a.kw_rest;
+}
+
 /// Bind each `callstatic` in `iseq` and the sequences nested in it to the method its
 /// class defines now. The words are the relocation table: a `callstatic`'s `k` names a
 /// pair of slots holding the class's path and the method's name, as Symbols, until this
@@ -4415,6 +4520,8 @@ pub fn assemble(mem: std.mem.Allocator, rt: *Runtime, spec: Assembly) !Value {
 
     var pools = Pools.init(mem, &rt.symbols);
     defer pools.deinit();
+    // Boot can still redefine a builtin; afterwards they stay put.
+    if (!spec.meta.trusted and !rt.booting) pools.rt = rt;
 
     var words: std.ArrayList(u64) = .empty;
     defer words.deinit(mem);
@@ -4592,6 +4699,7 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
         .ldrrootcbase => |x| .{ .ldrrootcbase = .{ .dst = x.dst } },
         .ldrblock => |x| .{ .ldrblock = .{ .dst = x.dst } },
         .ldrimm => |x| .{ .ldrimm = .{ .dst = x.dst, .val = try immediateAt(iseq, x.k) } },
+        .ldri => |x| .{ .ldrimm = .{ .dst = x.dst, .val = .{ .imm = x.value() } } },
         .dup => |x| .{ .dup = .{ .dst = x.dst, .src = x.src, .layout = x.layout } },
         .toregexp => |x| .{ .toregexp = .{ .dst = x.dst, .src = x.src, .options = x.options } },
         .getbackref => |x| .{ .getbackref = .{ .dst = x.dst, .which = x.which } },
@@ -4675,7 +4783,7 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
         .checkblock => |x| .{ .checkblock = .{ .dst = x.dst, .src = x.src } },
         .ldrblockself => |x| .{ .ldrblockself = .{ .dst = x.dst, .src = x.src } },
         .invokeblock => |x| .{ .invokeblock = .{ .argc = x.argc, .pair = x.pair == 1, .saved = x.saved } },
-        .call, .callstatic => |x| blk: {
+        .call, .callstatic, .callfinal => |x| blk: {
             const site = try callInfoValueAt(iseq, x.ci);
             const info = CallInfo.fromValue(site);
             // Interning is what makes the names themselves borrowable: `id2name`
@@ -4696,6 +4804,8 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
                 .kw_names = kw_names,
                 .saved = x.saved,
                 .static = if (x.op == .callstatic) staticClassName(rt, iseq.constSlice()[x.k]) else null,
+                .final = if (x.op == .callfinal) staticClassName(rt, iseq.constSlice()[x.k]) else null,
+                .simple = x.simple,
             } };
         },
         .pushregs => |x| .{ .pushregs = .{ .mask = x.mask } },
@@ -4923,6 +5033,11 @@ test "every opcode round-trips its own fields" {
         },
         .{
             .insn = .{ .ldrimm = .{ .dst = 5, .val = .{ .imm = .qtrue } } },
+            .want = .{ .ldri = .{ .op = .ldri, .dst = 5, .raw = LoadImm.of(.qtrue).? } },
+        },
+        .{
+            // Too wide to carry, so it goes to the pool.
+            .insn = .{ .ldrimm = .{ .dst = 5, .val = .{ .imm = Value.fromInt(1 << 50) } } },
             .want = .{ .ldrimm = .{ .op = .ldrimm, .dst = 5, .k = 0 } },
         },
         .{
@@ -5496,11 +5611,20 @@ test "the pools dedup" {
 
     var zeros: usize = 0;
     for (iseq.insns()) |word| {
-        if ((try decode(word)) == .ldrimm) zeros += 1;
+        if ((try decode(word)) == .ldri) zeros += 1;
     }
     try testing.expectEqual(3, zeros);
-    try testing.expectEqual(1, iseq.constSlice().len);
-    try testing.expectEqual(Value.fromInt(0), iseq.constSlice()[0]);
+    // The `0`s ride in their words, so the pool is the one `callfinal` pair
+    // (`Object`, `puts`) the three sites share.
+    try testing.expectEqual(2, iseq.constSlice().len);
+    var pairs: usize = 0;
+    for (iseq.insns()) |word| {
+        if ((try decode(word)) == .callfinal) {
+            pairs += 1;
+            try testing.expectEqual(0, (try decode(word)).callfinal.k);
+        }
+    }
+    try testing.expectEqual(3, pairs);
 
     // Nothing in this program names a child sequence, so that pool is not merely empty —
     // it was never allocated. An ISeq that defines no methods costs no cell for them.
@@ -5574,7 +5698,7 @@ test "an encoded sequence reports the line of each call it contains" {
     defer lines.deinit(mem);
     for (iseq.insns(), 0..) |word, pc| {
         switch (try decode(word)) {
-            .call => {},
+            .call, .callfinal => {},
             else => continue,
         }
         const pos = iseq.positionAt(pc).?;
