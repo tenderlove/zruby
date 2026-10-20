@@ -175,12 +175,19 @@ pub const RMethod = struct {
     pub const no_name: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32)));
 
     header: ObjectHeader,
+    /// The def's bytecode, `absent` for a native: where `RBlock` keeps its own, so a
+    /// frame's code is one load whichever of the two the frame holds. See `codeIseq`.
+    iseq: Value,
     def: Value,
     owner: Value,
     name: SymbolId,
     visibility: Visibility,
     builtin: bool, // whether or not this is a "builtin" method
     lock: Lock = .none,
+
+    comptime {
+        std.debug.assert(@offsetOf(RMethod, "iseq") == @offsetOf(RBlock, "iseq"));
+    }
 
     /// Both references are the caller's by-value copies, invisible to the collector,
     /// and `allocCell` below may move what they point at — held, then read back.
@@ -192,8 +199,10 @@ pub const RMethod = struct {
 
         const words = try rt.heap.allocCell(@sizeOf(RMethod));
         const m: *RMethod = @ptrCast(words.ptr);
+        const code = d.get().cast(RMethodDef);
         m.* = .{
             .header = .{ .bits = .{ .layout = .method } },
+            .iseq = if (code.kind == .iseq or code.kind == .bmethod) code.code.iseq else Value.absent,
             .def = d.get(),
             .owner = own.get(),
             .name = name,
@@ -557,15 +566,12 @@ fn defineFromMethod(rt: *Runtime, target: Value, id: SymbolId, mobj: Value, visi
 /// A frame's method slot holds whichever code object is running — an `RMethod`
 /// for a method (or class body), an `RBlock` for a block. These two accessors
 /// are what the interpreter's frame-relative reads (`Views.reload`,
-/// `load_cref`) go through so neither caller carries the layout switch. The
-/// method arm hops through the entry to its def; the block arm holds its code
-/// directly, since a block has no slot to be installed in.
+/// `load_cref`) go through so neither caller carries the layout switch.
+/// `codeIseq` needs none: both keep their code at the same offset, so it is one
+/// load on every call and return.
 pub fn codeIseq(v: Value) Value {
-    return switch (v.header().bits.layout) {
-        .method => v.cast(RMethod).body().iseq(),
-        .block => v.cast(RBlock).iseq,
-        else => unreachable,
-    };
+    std.debug.assert(v.header().bits.layout == .method or v.header().bits.layout == .block);
+    return v.cast(RBlock).iseq;
 }
 
 /// The env a code object captured when it was created: an `RBlock`'s `ep`, or the

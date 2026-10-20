@@ -884,6 +884,7 @@ pub fn forEachReference(
         // holds an entry directly, and `Method#owner` has to still answer.
         .method => {
             const m = v.cast(RMethod);
+            if (m.iseq.isHeapObject()) visit(ctx, &m.iseq);
             if (m.def.isHeapObject()) visit(ctx, &m.def);
             if (m.owner.isHeapObject()) visit(ctx, &m.owner);
         },

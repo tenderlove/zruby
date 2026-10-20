@@ -3355,8 +3355,8 @@ const Views = struct {
     /// kept as a slice: every instruction reads it, and `reload` runs on every call
     /// and return.
     iseq: *RISeq,
-    /// `heap.allocation_count` as of the last `reload`.
-    allocation_count: u64,
+    /// `heap.allocation_count` as of the last `reload`, for `opAt`'s check.
+    allocation_count: if (check) u64 else void,
     published_pc: *usize,
 
     fn init(heap: *const Heap, method: *const Value, published_pc: *usize) Views {
@@ -3371,7 +3371,7 @@ const Views = struct {
     fn reload(v: *Views) void {
         v.iseq = method_mod.codeIseq(v.method.*).cast(RISeq);
         v.words = v.iseq.insns();
-        v.allocation_count = v.heap.allocation_count;
+        if (check) v.allocation_count = v.heap.allocation_count;
     }
 
     inline fn opAt(v: *const Views, pc: usize) Op {
