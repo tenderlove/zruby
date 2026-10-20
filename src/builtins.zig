@@ -288,7 +288,8 @@ test "a method defined in an included module is checked against what it would sh
         \\  e.message
         \\end
         \\class A
-        \\  #: %a{final} () -> Integer
+        \\  # @final
+        \\  #: () -> Integer
         \\  def fin = 1
         \\end
         \\module M; end
@@ -321,7 +322,8 @@ test "including a module's final method checks what already defines it below" {
         \\  e.message
         \\end
         \\module M
-        \\  #: %a{final} () -> Integer
+        \\  # @final
+        \\  #: () -> Integer
         \\  def fin = 1
         \\end
         \\class X; include M; end
@@ -354,11 +356,13 @@ test "a call on self binds only to a final method every receiver there finds" {
         \\  def g = fin
         \\end
         \\class D < C
-        \\  #: %a{final} () -> Integer
+        \\  # @final
+        \\  #: () -> Integer
         \\  def fin = 1
         \\end
         \\class A
-        \\  #: %a{final} () -> Integer
+        \\  # @final
+        \\  #: () -> Integer
         \\  def anc = 7
         \\end
         \\class B < A
@@ -366,7 +370,8 @@ test "a call on self binds only to a final method every receiver there finds" {
         \\end
         \\def early = later
         \\r = begin; early; rescue NoMethodError; :missing; end
-        \\#: %a{final} () -> Integer
+        \\# @final
+        \\#: () -> Integer
         \\def later = 5
         \\class M
         \\  def method_missing(name, *args) = name
@@ -386,10 +391,12 @@ test "a call site only skips argument binding for a callee whose parameters are 
     // Both sites name `Object#one`, so they share one bound pair: the second has to
     // check the callee against its own arguments, not ride the first one's.
     const got = try vm.evalString(mem,
-        \\#: %a{final} (Integer) -> Integer
+        \\# @final
+        \\#: (Integer) -> Integer
         \\def one(a) = a
         \\def both(flag) = flag ? one(1) : one(1, 2)
-        \\#: %a{final} (?Integer) -> Integer
+        \\# @final
+        \\#: (?Integer) -> Integer
         \\def opt(a = 5) = a
         \\def call_opt = opt
         \\[both(true), both(true), (begin; both(false); rescue ArgumentError => e; e.class; end), both(true),
@@ -427,17 +434,19 @@ test "a module forgets an includer once it dies" {
     try testing.expectEqual(1, live);
 }
 
-test "%a{frozen} stops redefinition, and %a{final} overriding too" {
+test "@frozen stops redefinition, and @final overriding too" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
     const got = try vm.evalString(mem,
         \\class A
-        \\  #: %a{final} () -> Integer
+        \\  # @final
+        \\  #: () -> Integer
         \\  def fin = 1
         \\
-        \\  # @rbs %a{frozen} () -> Integer
+        \\  # @frozen
+        \\  # @rbs () -> Integer
         \\  def fro = 2
         \\end
         \\class B < A
@@ -467,7 +476,8 @@ test "%a{frozen} stops redefinition, and %a{final} overriding too" {
     open.allowRedefinition();
     try testing.expectEqual(Value.fromInt(10), try open.evalString(mem,
         \\class A
-        \\  #: %a{final} () -> Integer
+        \\  # @final
+        \\  #: () -> Integer
         \\  def fin = 1
         \\end
         \\class A; def fin = 10; end

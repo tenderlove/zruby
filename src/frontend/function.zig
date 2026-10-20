@@ -3409,7 +3409,8 @@ test "a loop counter's own arithmetic types the phi that feeds it, so the loop f
 test "a self call only a final method answers is checked against its return, so its arithmetic folds" {
     const allocator = std.testing.allocator;
     const cfg = try compileSealedScope(allocator, "<final:test>",
-        \\ #: %a{final} (Integer) -> Integer
+        \\ # @final
+        \\ #: (Integer) -> Integer
         \\ def fib(n)
         \\   if n < 2
         \\     n

@@ -44,6 +44,10 @@ pub fn read(arena: std.mem.Allocator, comments: []const []const u8, shape: Shape
     for (comments) |text| {
         const body = if (text.len > 0 and text[0] == '#') text[1..] else continue;
         const trimmed = std.mem.trimStart(u8, body, " \t");
+        if (tagLock(trimmed)) |tagged| {
+            if (@intFromEnum(tagged) > @intFromEnum(lock)) lock = tagged;
+            continue;
+        }
         // Prose stays prose: only a line that starts like an annotation is parsed, and
         // one that does is held to the grammar.
         if (!std.mem.startsWith(u8, trimmed, ":") and !std.mem.startsWith(u8, trimmed, "@rbs")) continue;
@@ -64,14 +68,7 @@ pub fn read(arena: std.mem.Allocator, comments: []const []const u8, shape: Shape
             c.RBS_AST_RUBY_ANNOTATIONS_COLON_METHOD_TYPE_ANNOTATION => {
                 method_types += 1;
                 const a = as(c.rbs_ast_ruby_annotations_colon_method_type_annotation_t, node);
-                lock = r.lockOf(a.annotations, lock);
                 if (method_types == 1) try r.methodType(a.method_type, shape, &params, &ret, message);
-            },
-            c.RBS_AST_RUBY_ANNOTATIONS_METHOD_TYPES_ANNOTATION => {
-                var it = as(c.rbs_ast_ruby_annotations_method_types_annotation_t, node).overloads.*.head;
-                while (it) |n| : (it = n.*.next) {
-                    lock = r.lockOf(as(c.rbs_ast_members_method_definition_overload_t, n.*.node).annotations, lock);
-                }
             },
             c.RBS_AST_RUBY_ANNOTATIONS_PARAM_TYPE_ANNOTATION => {
                 const a = as(c.rbs_ast_ruby_annotations_param_type_annotation_t, node);
@@ -93,6 +90,18 @@ pub fn read(arena: std.mem.Allocator, comments: []const []const u8, shape: Shape
         ret = null;
     }
     return .{ .params = params.items, .ret = ret, .lock = lock };
+}
+
+/// `# @final` or `# @frozen`, a line of its own beside the method type, as Sorbet
+/// writes its method modifiers.
+fn tagLock(line: []const u8) ?Lock {
+    const tags = [_]struct { []const u8, Lock }{ .{ "@final", .final }, .{ "@frozen", .frozen } };
+    for (tags) |t| {
+        if (!std.mem.startsWith(u8, line, t[0])) continue;
+        const rest = line[t[0].len..];
+        if (rest.len == 0 or rest[0] == ' ' or rest[0] == '\t' or rest[0] == '\r' or rest[0] == '\n') return t[1];
+    }
+    return null;
 }
 
 fn fail(arena: std.mem.Allocator, message: *[]const u8, comptime fmt: []const u8, args: anytype) Error {
@@ -163,20 +172,6 @@ const Reader = struct {
         }
 
         ret.* = try self.check(func.return_type);
-    }
-
-    /// `lock`, raised by any `%a{frozen}` or `%a{final}` in `annotations`. Other
-    /// annotations are some other tool's.
-    fn lockOf(_: Reader, annotations: *c.rbs_node_list_t, lock: Lock) Lock {
-        var out = lock;
-        var it = annotations.head;
-        while (it) |n| : (it = n.*.next) {
-            const s = as(c.rbs_ast_annotation_t, n.*.node).string;
-            const name = s.start[0..@intCast(s.end - s.start)];
-            const this: Lock = if (std.mem.eql(u8, name, "final")) .final else if (std.mem.eql(u8, name, "frozen")) .frozen else .none;
-            if (@intFromEnum(this) > @intFromEnum(out)) out = this;
-        }
-        return out;
     }
 
     /// The check for a type, or null when it can't be tested.
@@ -300,13 +295,15 @@ test "an annotation that disagrees with the method is an error" {
     try testing.expectError(error.BadAnnotation, read(arena.allocator(), &.{"#: (Integer -> void"}, shape, &message));
 }
 
-test "%a{frozen} and %a{final} lock a method, and other annotations are ignored" {
+test "@frozen and @final lines lock a method, and annotations don't" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const shape: Shape = .{ .requireds = &.{}, .optionals = &.{}, .posts = &.{}, .keywords = &.{} };
 
-    try testing.expectEqual(Lock.none, (try readOne(arena.allocator(), &.{"#: %a{pure} () -> void"}, shape)).lock);
-    try testing.expectEqual(Lock.frozen, (try readOne(arena.allocator(), &.{"#: %a{frozen} () -> void"}, shape)).lock);
-    try testing.expectEqual(Lock.final, (try readOne(arena.allocator(), &.{"# @rbs %a{final} () -> void"}, shape)).lock);
-    try testing.expectEqual(Lock.final, (try readOne(arena.allocator(), &.{"#: %a{final} %a{frozen} () -> void"}, shape)).lock);
+    try testing.expectEqual(Lock.none, (try readOne(arena.allocator(), &.{"#: %a{final} () -> void"}, shape)).lock);
+    try testing.expectEqual(Lock.frozen, (try readOne(arena.allocator(), &.{ "# @frozen", "#: () -> void" }, shape)).lock);
+    try testing.expectEqual(Lock.final, (try readOne(arena.allocator(), &.{ "# @final", "# @rbs () -> void" }, shape)).lock);
+    try testing.expectEqual(Lock.final, (try readOne(arena.allocator(), &.{ "#  @final", "# @frozen", "#: () -> void" }, shape)).lock);
+    // A tag word that merely starts the same is prose.
+    try testing.expectEqual(Lock.none, (try readOne(arena.allocator(), &.{ "# @finality", "#: () -> void" }, shape)).lock);
 }
