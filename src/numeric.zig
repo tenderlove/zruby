@@ -564,3 +564,13 @@ test "folded arithmetic takes Fixnums and Bignums, floors, and promotes on overf
         \\[3 - 5, 7 * 6, 7 / 2, -7 / 2, 7 / -2, m + 1, -m - 2, m * m, big - big, big / 3, (big * 2) / big, m.succ, d].inspect
     , "[-2, 42, 3, -4, -4, 4611686018427387904, -4611686018427387905, 21267647932558653957237540927630737409, 0, 6148914691236517205, 2, 4611686018427387904, \"divided by 0\"]");
 }
+
+test "a comparison folded into its branch takes bignums and Floats, against a register or a constant" {
+    try expectInspect(
+        \\def pick(x, y) = x < y ? :lt : (x > y ? :gt : :eq)
+        \\def small(x) = x <= 3 ? :le : (x >= 10 ? :ge : :mid)
+        \\big = 2**70
+        \\[pick(1, 2), pick(2, 1), pick(2, 2), pick(big, 1), pick(1, big), pick(1.5, 2), pick(2, 1.5), pick(2.0, 2),
+        \\ small(3), small(4), small(10), small(big), small(-big), small(2.5), small(9.5)].inspect
+    , "[:lt, :gt, :eq, :gt, :lt, :lt, :gt, :eq, :le, :mid, :ge, :ge, :le, :le, :mid]");
+}

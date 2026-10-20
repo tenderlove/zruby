@@ -2853,14 +2853,88 @@ pub const VM = struct {
             .brif => {
                 const x: Brif = @bitCast(v.words[pc]);
                 const to = if (regs[x.cond].isTruthy()) x.truthy else x.falsy;
-                if (to <= pc and self.rt.interruptPending()) {
-                    self.backEdge(sp, fp) catch |err| {
-                        try self.intoHandler(err, cursor, entry_sp);
-                        continue :vm v.step(publish, pc);
-                    };
-                    v.reload();
+                if (to <= pc) {
+                    if (self.rt.interruptPending()) {
+                        self.backEdge(sp, fp) catch |err| {
+                            try self.intoHandler(err, cursor, entry_sp);
+                            continue :vm v.step(publish, pc);
+                        };
+                        v.reload();
+                    }
+                    if ((self.rt.profiler != null) != publish) {
+                        self.ec.sp = sp;
+                        self.ec.fp = fp;
+                        self.ec.pc = to;
+                        return error.Respecialize;
+                    }
                 }
                 pc = to;
+                continue :vm v.step(publish, pc);
+            },
+            .brcmp, .brcmpi => unreachable,
+            inline .brlt, .brlte, .brgt, .brgte, .brlti, .brltei, .brgti, .brgtei => |op| {
+                const imm_form = comptime std.mem.endsWith(u8, @tagName(op), "i");
+                const lhs, const rhs, const truthy, const falsy = if (imm_form) blk: {
+                    const x: BrCmpImm = @bitCast(v.words[pc]);
+                    break :blk .{ regs[x.lhs], Value.fromInt(x.imm), x.truthy, x.falsy };
+                } else blk: {
+                    const x: BrCmp = @bitCast(v.words[pc]);
+                    break :blk .{ regs[x.lhs], regs[x.rhs], x.truthy, x.falsy };
+                };
+                const kind = comptime @tagName(op)[2 .. if (imm_form) @tagName(op).len - 1 else @tagName(op).len];
+                const taken = if (lhs.isFixnum() and rhs.isFixnum()) cmp: {
+                    const a = lhs.toInt();
+                    const b = rhs.toInt();
+                    break :cmp if (comptime std.mem.eql(u8, kind, "lt")) a < b else if (comptime std.mem.eql(u8, kind, "lte")) a <= b else if (comptime std.mem.eql(u8, kind, "gt")) a > b else a >= b;
+                } else cmp: {
+                    self.ec.sp = sp;
+                    const order = try compareReal(self.rt, lhs, rhs);
+                    v.reload();
+                    const o = order orelse break :cmp false;
+                    break :cmp if (comptime std.mem.eql(u8, kind, "lt")) o == .lt else if (comptime std.mem.eql(u8, kind, "lte")) o != .gt else if (comptime std.mem.eql(u8, kind, "gt")) o == .gt else o != .lt;
+                };
+                const to: usize = if (taken) truthy else falsy;
+                if (to <= pc) {
+                    if (self.rt.interruptPending()) {
+                        self.backEdge(sp, fp) catch |err| {
+                            try self.intoHandler(err, cursor, entry_sp);
+                            continue :vm v.step(publish, pc);
+                        };
+                        v.reload();
+                    }
+                    if ((self.rt.profiler != null) != publish) {
+                        self.ec.sp = sp;
+                        self.ec.fp = fp;
+                        self.ec.pc = to;
+                        return error.Respecialize;
+                    }
+                }
+                pc = to;
+                continue :vm v.step(publish, pc);
+            },
+            inline .addi, .subi => |op| {
+                const x: ArithImm = @bitCast(v.words[pc]);
+                const src = regs[x.src];
+                std.debug.assert(src.isInteger());
+                if (src.isFixnum()) {
+                    const a: i64 = src.toInt();
+                    const n = if (op == .addi) a + x.imm else a - x.imm;
+                    if (Value.fixnumFits(n)) {
+                        regs[x.dst] = Value.fromInt(n);
+                        pc += 1;
+                        continue :vm v.step(publish, pc);
+                    }
+                }
+                self.ec.sp = sp;
+                self.ec.fp = fp;
+                const native = if (op == .addi) numeric.intPlus else numeric.intMinus;
+                const result = native(self.rt, src, Value.fromInt(x.imm)) catch |err| {
+                    try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.step(publish, pc);
+                };
+                regs[x.dst] = result;
+                v.reload();
+                pc += 1;
                 continue :vm v.step(publish, pc);
             },
             .leave => {
@@ -3444,8 +3518,14 @@ const Views = struct {
 pub const Op = opEnum: {
     // Generate all of the op codes from LIR instructions.  Same name / order
     // `callstatic` and `callfinal` are a LIR `call` with a `static` or `final` class,
-    // and `ldri` an `ldrimm` small enough to carry, so none has a LIR insn of its own.
-    const names = @typeInfo(lir.LirInsn).@"union".field_names ++ .{ "callstatic", "callfinal", "ldri" };
+    // `ldri` an `ldrimm` small enough to carry, and the `br<cmp>` ops a `brcmp` or
+    // `brcmpi` by comparison, so none has a LIR insn of its own.
+    const names = @typeInfo(lir.LirInsn).@"union".field_names ++ .{
+        "callstatic", "callfinal", "ldri",
+        "brlt",       "brlte",     "brgt",
+        "brgte",      "brlti",     "brltei",
+        "brgti",      "brgtei",
+    };
     var nm: [names.len][]const u8 = undefined;
     var values: [names.len]u8 = undefined;
     for (names, 0..) |n, i| {
@@ -3653,6 +3733,9 @@ pub const Call = packed struct(u64) {
 pub const FrameOp = packed struct(u64) { op: Op, _pad0: u8 = 0, slots: u16, _pad: u32 = 0 };
 pub const Jump = packed struct(u64) { op: Op, _pad0: u8 = 0, target: u16, _pad: u32 = 0 };
 pub const Brif = packed struct(u64) { op: Op, cond: u8, truthy: u16, falsy: u16, _pad: u16 = 0 };
+pub const BrCmp = packed struct(u64) { op: Op, lhs: u8, rhs: u8, _pad: u8 = 0, truthy: u16, falsy: u16 };
+pub const BrCmpImm = packed struct(u64) { op: Op, lhs: u8, imm: i16, truthy: u16, falsy: u16 };
+pub const ArithImm = packed struct(u64) { op: Op, dst: u8, src: u8, imm: i16, _pad: u24 = 0 };
 pub const GetEp = packed struct(u64) { op: Op, dst: u8, depth: u16, _pad: u32 = 0 };
 pub const GetLocal = packed struct(u64) { op: Op, dst: u8, ep: u8, offset: u16, _pad: u24 = 0 };
 pub const SetLocal = packed struct(u64) { op: Op, ep: u8, src: u8, offset: u16, _pad: u24 = 0 };
@@ -3717,6 +3800,8 @@ pub const Encoded = union(Op) {
     mul: Eql,
     div: Eql,
     satadd: SatAdd,
+    addi: ArithImm,
+    subi: ArithImm,
     fixsign: Mov,
     defmethod: Def,
     defsmethod: DefS,
@@ -3736,6 +3821,8 @@ pub const Encoded = union(Op) {
     popframe: FrameOp,
     jump: Jump,
     brif: Brif,
+    brcmp: BrCmp,
+    brcmpi: BrCmpImm,
     leave: Leave,
     throw: Throw,
     ldrep: GetEp,
@@ -3768,6 +3855,14 @@ pub const Encoded = union(Op) {
     callstatic: Call,
     callfinal: Call,
     ldri: LoadImm,
+    brlt: BrCmp,
+    brlte: BrCmp,
+    brgt: BrCmp,
+    brgte: BrCmp,
+    brlti: BrCmpImm,
+    brltei: BrCmpImm,
+    brgti: BrCmpImm,
+    brgtei: BrCmpImm,
 };
 
 /// The checked read, for the disassembler and for tests.
@@ -3832,6 +3927,18 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .popframe => .{ .popframe = @bitCast(word) },
         .jump => .{ .jump = @bitCast(word) },
         .brif => .{ .brif = @bitCast(word) },
+        .brcmp => .{ .brcmp = @bitCast(word) },
+        .brcmpi => .{ .brcmpi = @bitCast(word) },
+        .brlt => .{ .brlt = @bitCast(word) },
+        .brlte => .{ .brlte = @bitCast(word) },
+        .brgt => .{ .brgt = @bitCast(word) },
+        .brgte => .{ .brgte = @bitCast(word) },
+        .brlti => .{ .brlti = @bitCast(word) },
+        .brltei => .{ .brltei = @bitCast(word) },
+        .brgti => .{ .brgti = @bitCast(word) },
+        .brgtei => .{ .brgtei = @bitCast(word) },
+        .addi => .{ .addi = @bitCast(word) },
+        .subi => .{ .subi = @bitCast(word) },
         .leave => .{ .leave = @bitCast(word) },
         .throw => .{ .throw = @bitCast(word) },
         .ldrep => .{ .ldrep = @bitCast(word) },
@@ -4293,6 +4400,36 @@ const Pools = struct {
                 .cond = try p.reg(x.cond),
                 .truthy = try p.target(x.truthy),
                 .falsy = try p.target(x.falsy),
+            }),
+            .brcmp => |x| @bitCast(BrCmp{
+                .op = switch (x.kind) {
+                    .lt => .brlt,
+                    .lte => .brlte,
+                    .gt => .brgt,
+                    .gte => .brgte,
+                },
+                .lhs = try p.reg(x.lhs),
+                .rhs = try p.reg(x.rhs),
+                .truthy = try p.target(x.truthy),
+                .falsy = try p.target(x.falsy),
+            }),
+            .brcmpi => |x| @bitCast(BrCmpImm{
+                .op = switch (x.kind) {
+                    .lt => .brlti,
+                    .lte => .brltei,
+                    .gt => .brgti,
+                    .gte => .brgtei,
+                },
+                .lhs = try p.reg(x.lhs),
+                .imm = x.imm,
+                .truthy = try p.target(x.truthy),
+                .falsy = try p.target(x.falsy),
+            }),
+            inline .addi, .subi => |x, tag| @bitCast(ArithImm{
+                .op = @field(Op, @tagName(tag)),
+                .dst = try p.reg(x.dst),
+                .src = try p.reg(x.src),
+                .imm = x.imm,
             }),
             .leave => |x| @bitCast(Leave{ .op = .leave, .src = try p.reg(x.src) }),
             .throw => |x| @bitCast(switch (x.kind) {
@@ -4846,6 +4983,23 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
         .popframe => |x| .{ .popframe = .{ .slots = x.slots, .preserved = &.{} } },
         .jump => |x| .{ .jump = .{ .target = x.target } },
         .brif => |x| .{ .brif = .{ .cond = x.cond, .truthy = x.truthy, .falsy = x.falsy } },
+        // Never encoded: the encoder picks one of the `br<cmp>` ops.
+        .brcmp, .brcmpi => return error.InvalidOpcode,
+        inline .brlt, .brlte, .brgt, .brgte => |x, tag| .{ .brcmp = .{
+            .kind = @field(lir.CmpKind, @tagName(tag)[2..]),
+            .lhs = x.lhs,
+            .rhs = x.rhs,
+            .truthy = x.truthy,
+            .falsy = x.falsy,
+        } },
+        inline .brlti, .brltei, .brgti, .brgtei => |x, tag| .{ .brcmpi = .{
+            .kind = @field(lir.CmpKind, @tagName(tag)[2 .. @tagName(tag).len - 1]),
+            .lhs = x.lhs,
+            .imm = x.imm,
+            .truthy = x.truthy,
+            .falsy = x.falsy,
+        } },
+        inline .addi, .subi => |x, tag| @unionInit(lir.LirInsn, @tagName(tag), .{ .dst = x.dst, .src = x.src, .imm = x.imm }),
         .leave => |x| .{ .leave = .{ .src = x.src } },
         .throw => |x| .{ .throw = .{ .src = x.src, .kind = if (x.is_break) .@"break" else .{ .@"return" = x.depth } } },
         .ldrep => |x| .{ .ldrep = .{ .dst = x.dst, .depth = x.depth } },
@@ -5349,6 +5503,10 @@ test "every instruction survives a trip through the ISeq" {
         .{ .mul = .{ .dst = 1, .lhs = 2, .rhs = 3 } },
         .{ .div = .{ .dst = 1, .lhs = 2, .rhs = 3 } },
         .{ .satadd = .{ .dst = 1, .src = 2, .imm = -9 } },
+        .{ .addi = .{ .dst = 1, .src = 2, .imm = 3 } },
+        .{ .subi = .{ .dst = 1, .src = 2, .imm = -3 } },
+        .{ .brcmp = .{ .kind = .lte, .lhs = 1, .rhs = 2, .truthy = 0, .falsy = 0 } },
+        .{ .brcmpi = .{ .kind = .gt, .lhs = 1, .imm = -7, .truthy = 0, .falsy = 0 } },
         .{ .defmethod = .{ .cref = 1, .name = "meth", .child = 5 } },
         .{ .defsmethod = .{ .recv = 1, .cref = 2, .name = "smeth", .child = 5 } },
         .{ .defmodule = .{ .cbase = 1, .cref = 2, .name = "Mod", .child = 5 } },

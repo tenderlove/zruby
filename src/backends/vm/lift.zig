@@ -591,6 +591,8 @@ const Lifter = struct {
             .fixsign => try scope.pushFixSign(args[0]),
             inline .add, .sub, .mul, .div => |_, tag| try scope.pushArith(@field(ir.InstructionName, @tagName(tag)), args[0], args[1]),
             .satadd => |x| try scope.pushSaturatingAdd(args[0], x.imm),
+            .addi => |x| try scope.pushArith(.add, args[0], try self.immediate(Value.fromInt(x.imm))),
+            .subi => |x| try scope.pushArith(.sub, args[0], try self.immediate(Value.fromInt(x.imm))),
 
             .ldrimm => |x| switch (x.val) {
                 .imm => |v| try self.immediate(v),
@@ -682,6 +684,21 @@ const Lifter = struct {
             .brif => |x| blk: {
                 try scope.pushCond(
                     args[0],
+                    self.hir_blocks[self.blockAt(x.truthy)],
+                    self.hir_blocks[self.blockAt(x.falsy)],
+                );
+                break :blk null;
+            },
+            inline .brcmp, .brcmpi => |x, tag| blk: {
+                const rhs = if (tag == .brcmp) args[1] else try self.immediate(Value.fromInt(x.imm));
+                const cmp = switch (x.kind) {
+                    .lt => try scope.pushLt(args[0], rhs),
+                    .lte => try scope.pushLte(args[0], rhs),
+                    .gt => try scope.pushGt(args[0], rhs),
+                    .gte => try scope.pushGte(args[0], rhs),
+                };
+                try scope.pushCond(
+                    cmp,
                     self.hir_blocks[self.blockAt(x.truthy)],
                     self.hir_blocks[self.blockAt(x.falsy)],
                 );
@@ -1239,9 +1256,11 @@ test "lifting follows a value through a spill and back" {
     // Two allocatable registers, so the allocator has to put something in a frame
     // slot. A slot is just another location to the lift, but it is the one reached
     // through `ldrslot`/`strslot` rather than an instruction's own operands.
+    // The result is used past the merge, which a return-only merge would let lowering
+    // duplicate into each arm, leaving nothing live long enough to spill.
     const both = try expectRoundTripWithRegs(mem, vm,
         \\ def f(a, b, c)
-        \\   if a
+        \\   r = if a
         \\     if b
         \\       c
         \\     else
@@ -1250,6 +1269,7 @@ test "lifting follows a value through a spill and back" {
         \\   else
         \\     b
         \\   end
+        \\   r.foo(a, b, c)
         \\ end
     , 0, 2);
     defer both.deinit(mem);

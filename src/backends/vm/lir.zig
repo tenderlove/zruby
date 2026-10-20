@@ -115,6 +115,8 @@ pub const Immediate = union(enum) {
     }
 };
 
+pub const CmpKind = enum { lt, lte, gt, gte };
+
 pub const LirInsn = union(enum) {
     alen: struct { dst: Reg, src: Reg },
     mov: struct { dst: Reg, src: Reg },
@@ -152,6 +154,9 @@ pub const LirInsn = union(enum) {
     mul: struct { dst: Reg, lhs: Reg, rhs: Reg },
     div: struct { dst: Reg, lhs: Reg, rhs: Reg },
     satadd: struct { dst: Reg, src: Reg, imm: i16 },
+    /// `add` and `sub` with a constant right-hand side, which then needs no register.
+    addi: struct { dst: Reg, src: Reg, imm: i16 },
+    subi: struct { dst: Reg, src: Reg, imm: i16 },
     fixsign: struct { dst: Reg, src: Reg },
     defmethod: struct { cref: Reg, name: []const u8, child: u16 },
     defsmethod: struct { recv: Reg, cref: Reg, name: []const u8, child: u16 },
@@ -183,6 +188,9 @@ pub const LirInsn = union(enum) {
 
     jump: struct { target: Target },
     brif: struct { cond: Reg, truthy: Target, falsy: Target },
+    /// A comparison only its branch reads, folded into it: no boolean is made.
+    brcmp: struct { kind: CmpKind, lhs: Reg, rhs: Reg, truthy: Target, falsy: Target },
+    brcmpi: struct { kind: CmpKind, lhs: Reg, imm: i16, truthy: Target, falsy: Target },
     /// Emit `popframe` immediately before each of these rather than
     /// folding it in: one function can return from several places, and an
     /// explicit teardown per return is what makes a missing one visible.
@@ -302,6 +310,11 @@ pub const LirInsn = union(enum) {
                 op.read(x.cref);
             },
             .brif => |x| op.read(x.cond),
+            .brcmp => |x| {
+                op.read(x.lhs);
+                op.read(x.rhs);
+            },
+            .brcmpi => |x| op.read(x.lhs),
             .leave => |x| op.read(x.src),
             .throw => |x| op.read(x.src),
             .strexc => |x| op.read(x.src),
@@ -355,7 +368,7 @@ pub const LirInsn = union(enum) {
                 op.read(x.src);
                 op.writes(x.dst);
             },
-            .satadd => |x| {
+            inline .satadd, .addi, .subi => |x| {
                 op.read(x.src);
                 op.writes(x.dst);
             },
@@ -527,6 +540,7 @@ pub fn compileWithRegs(mem: std.mem.Allocator, func: *Function, regs: usize) !Co
     std.debug.assert(regs > 0 and regs <= num_regs);
 
     try func.dropGuards();
+    try func.duplicateReturns();
     var info = try func.analyze(mem);
     defer info.deinit();
 
@@ -878,7 +892,7 @@ const LirAssembler = struct {
         for (self.insns.items) |*insn| {
             switch (insn.*) {
                 .jump => |*x| x.target = positions.items[x.target],
-                .brif => |*x| {
+                inline .brif, .brcmp, .brcmpi => |*x| {
                     x.truthy = positions.items[x.truthy];
                     x.falsy = positions.items[x.falsy];
                 },
@@ -896,6 +910,7 @@ const LirAssembler = struct {
         insn: *Insn,
         b: *BasicBlock,
         tail: []const ?[]Move,
+        fusion: *const Fusion,
     ) !void {
         self.cur_origin = insn.origin;
         defer self.cur_origin = .none;
@@ -970,7 +985,7 @@ const LirAssembler = struct {
                 try self.append(mem, insn, .{ .cset = .{ .recv = recv, .key = key, .value = value, .saved = @intCast(saved) } });
                 try self.emitSavedResultTail(mem, insn, saved);
             },
-            .loadi => |x| try self.append(mem, insn, .{ .ldrimm = .{
+            .loadi => |x| if (!fusion.absorbed(insn)) try self.append(mem, insn, .{ .ldrimm = .{
                 .dst = site.write(insn),
                 .val = .{ .imm = try fixnum(x.val) },
             } }),
@@ -1070,22 +1085,26 @@ const LirAssembler = struct {
                 .lhs = try site.read(x.lhs),
                 .rhs = try site.read(x.rhs),
             } }),
-            .gte => |x| try self.append(mem, insn, .{ .gte = .{
+            // Lowered by the `cond` after it.
+            .gte => |x| if (!fusion.fusesBranch(insn)) try self.append(mem, insn, .{ .gte = .{
                 .dst = site.write(insn),
                 .lhs = try site.read(x.lhs),
                 .rhs = try site.read(x.rhs),
             } }),
-            .gt => |x| try self.append(mem, insn, .{ .gt = .{
+            // Lowered by the `cond` after it.
+            .gt => |x| if (!fusion.fusesBranch(insn)) try self.append(mem, insn, .{ .gt = .{
                 .dst = site.write(insn),
                 .lhs = try site.read(x.lhs),
                 .rhs = try site.read(x.rhs),
             } }),
-            .lte => |x| try self.append(mem, insn, .{ .lte = .{
+            // Lowered by the `cond` after it.
+            .lte => |x| if (!fusion.fusesBranch(insn)) try self.append(mem, insn, .{ .lte = .{
                 .dst = site.write(insn),
                 .lhs = try site.read(x.lhs),
                 .rhs = try site.read(x.rhs),
             } }),
-            .lt => |x| try self.append(mem, insn, .{ .lt = .{
+            // Lowered by the `cond` after it.
+            .lt => |x| if (!fusion.fusesBranch(insn)) try self.append(mem, insn, .{ .lt = .{
                 .dst = site.write(insn),
                 .lhs = try site.read(x.lhs),
                 .rhs = try site.read(x.rhs),
@@ -1183,7 +1202,16 @@ const LirAssembler = struct {
                 .dst = site.write(insn),
                 .src = try site.read(x.in),
             } }),
-            inline .add, .sub, .mul, .div => |x, tag| try self.append(mem, insn, @unionInit(LirInsn, @tagName(tag), .{
+            inline .add, .sub => |x, tag| if (immediate(x.rhs)) |imm| try self.append(mem, insn, @unionInit(LirInsn, @tagName(tag) ++ "i", .{
+                .dst = site.write(insn),
+                .src = try site.read(x.lhs),
+                .imm = imm,
+            })) else try self.append(mem, insn, @unionInit(LirInsn, @tagName(tag), .{
+                .dst = site.write(insn),
+                .lhs = try site.read(x.lhs),
+                .rhs = try site.read(x.rhs),
+            })),
+            inline .mul, .div => |x, tag| try self.append(mem, insn, @unionInit(LirInsn, @tagName(tag), .{
                 .dst = site.write(insn),
                 .lhs = try site.read(x.lhs),
                 .rhs = try site.read(x.rhs),
@@ -1296,7 +1324,23 @@ const LirAssembler = struct {
                     .target = self.stubOrBlock(b.name, x.target.name),
                 } });
             },
-            .cond => |x| try self.append(mem, insn, .{ .brif = .{
+            .cond => |x| if (fusion.fusesBranch(x.condition.resolve())) {
+                // The comparison came right before this, and emitted nothing: a value
+                // has one home for its whole life, so its operands are still there.
+                const cmp = x.condition.resolve();
+                const kind: CmpKind, const lhs: *Insn, const rhs: *Insn = switch (cmp.data) {
+                    inline .lt, .lte, .gt, .gte => |c, tag| .{ @field(CmpKind, @tagName(tag)), c.lhs, c.rhs },
+                    else => unreachable,
+                };
+                const truthy = self.stubOrBlock(b.name, x.truthy.name);
+                const falsy = self.stubOrBlock(b.name, x.falsy.name);
+                const l = try site.read(lhs);
+                // Recorded as the comparison's: what it reads are that one's operands.
+                try self.append(mem, cmp, if (immediate(rhs)) |imm|
+                    .{ .brcmpi = .{ .kind = kind, .lhs = l, .imm = imm, .truthy = truthy, .falsy = falsy } }
+                else
+                    .{ .brcmp = .{ .kind = kind, .lhs = l, .rhs = try site.read(rhs), .truthy = truthy, .falsy = falsy } });
+            } else try self.append(mem, insn, .{ .brif = .{
                 .cond = try site.read(x.condition),
                 .truthy = self.stubOrBlock(b.name, x.truthy.name),
                 .falsy = self.stubOrBlock(b.name, x.falsy.name),
@@ -1822,6 +1866,7 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, built: Function.Intervals
     // built at all.
     var out = LirAssembler.init(layout, frame, arena, stubs.items, save_sets, func.children);
     defer out.deinit(mem);
+    const fusion = try Fusion.plan(arena, func.blocks, func.insn_count);
 
     // Where each block ended, so a protected block's pc range is known once the
     // walk is done. Its start is `positions.items[b.name]`.
@@ -1848,7 +1893,7 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, built: Function.Intervals
         while (it.next()) |insn| {
             if (insn.alias != null) continue;
 
-            try out.pushInsn(mem, insn, b, tail);
+            try out.pushInsn(mem, insn, b, tail, &fusion);
         }
 
         ends[b.name] = out.currentPosition();
@@ -2013,6 +2058,77 @@ fn resultLive(intervals: []Interval, pos: u64) bool {
     return !iv.endsBefore(pos + 1);
 }
 
+/// The constant `op` is, when it fits an instruction's immediate.
+fn immediate(op: *Insn) ?i16 {
+    const def = op.resolve();
+    if (def.data != .loadi) return null;
+    return std.math.cast(i16, @as(i64, @bitCast(def.data.loadi.val)));
+}
+
+const Fusion = struct {
+    /// Saturating: only "one" and "all of them" are ever asked, and a constant
+    /// used 255 times or more just stays in a register.
+    uses: []u8 = &.{},
+    /// How many of those uses take the instruction, a constant, as an immediate.
+    imm_uses: []u8 = &.{},
+    branches: std.DynamicBitSetUnmanaged = .{},
+
+    fn plan(arena: std.mem.Allocator, blocks: []const *BasicBlock, insn_count: usize) !Fusion {
+        var out: Fusion = .{
+            .uses = try arena.alloc(u8, insn_count),
+            .imm_uses = try arena.alloc(u8, insn_count),
+            .branches = try .initEmpty(arena, insn_count),
+        };
+        @memset(out.uses, 0);
+        @memset(out.imm_uses, 0);
+        for (blocks) |b| {
+            var it = b.instructionIter(.{});
+            while (it.next()) |insn| {
+                if (insn.alias != null) continue;
+                var ops = insn.data.inputIter();
+                while (ops.next()) |op| out.uses[op.resolve().id] +|= 1;
+            }
+        }
+        // The uses are all counted, so a branch can be decided at its `cond`.
+        for (blocks) |b| {
+            var prev: ?*Insn = null;
+            var it = b.instructionIter(.{});
+            while (it.next()) |insn| {
+                if (insn.alias != null) continue;
+                defer prev = insn;
+                switch (insn.data) {
+                    .add, .sub => |x| out.immediateUse(x.rhs),
+                    .cond => |x| {
+                        const p = prev orelse continue;
+                        if (!p.isComparison() or x.condition.resolve() != p or out.uses[p.id] != 1) continue;
+                        out.branches.set(p.id);
+                        switch (p.data) {
+                            inline .lt, .lte, .gt, .gte => |c| out.immediateUse(c.rhs),
+                            else => unreachable,
+                        }
+                    },
+                    else => {},
+                }
+            }
+        }
+        return out;
+    }
+
+    fn immediateUse(self: *Fusion, op: *Insn) void {
+        if (immediate(op) != null) self.imm_uses[op.resolve().id] +|= 1;
+    }
+
+    fn fusesBranch(self: *const Fusion, insn: *const Insn) bool {
+        return insn.id < self.branches.bit_length and self.branches.isSet(insn.id);
+    }
+
+    fn absorbed(self: *const Fusion, insn: *const Insn) bool {
+        if (insn.id >= self.uses.len) return false;
+        const uses = self.uses[insn.id];
+        return uses != 0 and uses != std.math.maxInt(u8) and self.imm_uses[insn.id] == uses;
+    }
+};
+
 fn fixnum(val: u64) !Value {
     const signed: i64 = @bitCast(val);
     return Value.fromIntChecked(signed) orelse error.IntegerTooWideForFixnum;
@@ -2048,7 +2164,7 @@ fn verify(insns: []const LirInsn) !void {
             .jump => |x| {
                 if (x.target >= insns.len) return error.BadTarget;
             },
-            .brif => |x| {
+            inline .brif, .brcmp, .brcmpi => |x| {
                 if (x.truthy >= insns.len or x.falsy >= insns.len) return error.BadTarget;
             },
             // Capturing both prongs in one arm is legal only because `Frame` is
@@ -2131,7 +2247,7 @@ pub const BlockMap = struct {
                     leader[x.target] = true;
                     if (next < insns.len) leader[next] = true;
                 },
-                .brif => |x| {
+                inline .brif, .brcmp, .brcmpi => |x| {
                     leader[x.truthy] = true;
                     leader[x.falsy] = true;
                     if (next < insns.len) leader[next] = true;
@@ -2189,7 +2305,7 @@ pub const BlockMap = struct {
         const end = self.endOf(b);
         switch (insns[end - 1]) {
             .jump => |x| try out.add(self, x.target),
-            .brif => |x| {
+            inline .brif, .brcmp, .brcmpi => |x| {
                 try out.add(self, x.truthy);
                 try out.add(self, x.falsy);
             },
@@ -2718,7 +2834,7 @@ fn printBody(
     for (insns) |insn| {
         switch (insn) {
             .jump => |x| targeted[x.target] = true,
-            .brif => |x| {
+            inline .brif, .brcmp, .brcmpi => |x| {
                 targeted[x.truthy] = true;
                 targeted[x.falsy] = true;
             },
@@ -2964,7 +3080,7 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try w.print(", ", .{});
             try writeReg(x.rhs, w);
         },
-        .satadd => |x| {
+        inline .satadd, .addi, .subi => |x| {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
             try writeReg(x.src, w);
@@ -3056,6 +3172,18 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
         .brif => |x| {
             try writeReg(x.cond, w);
             try w.print(", @{d}, @{d}", .{ x.truthy, x.falsy });
+        },
+        .brcmp => |x| {
+            try w.print("{s} ", .{@tagName(x.kind)});
+            try writeReg(x.lhs, w);
+            try w.print(", ", .{});
+            try writeReg(x.rhs, w);
+            try w.print(", @{d}, @{d}", .{ x.truthy, x.falsy });
+        },
+        .brcmpi => |x| {
+            try w.print("{s} ", .{@tagName(x.kind)});
+            try writeReg(x.lhs, w);
+            try w.print(", {d}, @{d}, @{d}", .{ x.imm, x.truthy, x.falsy });
         },
         .leave => |x| try writeReg(x.src, w),
         .throw => |x| {

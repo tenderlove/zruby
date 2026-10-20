@@ -902,6 +902,14 @@ pub const Instruction = union(InstructionName) {
         return self.clobbers() != .none;
     }
 
+    /// `lt`, `lte`, `gt` or `gte`.
+    pub fn isComparison(self: Instruction) bool {
+        return switch (self) {
+            .lt, .lte, .gt, .gte => true,
+            else => false,
+        };
+    }
+
     pub fn isPhi(self: Instruction) bool {
         return switch (self) {
             .phi => true,
@@ -952,6 +960,10 @@ pub const InstructionListNode = struct {
 
     pub fn isPhi(self: InstructionListNode) bool {
         return self.data.isPhi();
+    }
+
+    pub fn isComparison(self: InstructionListNode) bool {
+        return self.data.isComparison();
     }
 
     pub fn isCond(self: InstructionListNode) bool {

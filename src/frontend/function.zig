@@ -360,7 +360,10 @@ pub const Function = struct {
         return true;
     }
 
-    fn cleanPass(mem: std.mem.Allocator, rpo_blocks: []const *BasicBlock) !bool {
+    /// `returns` turns on duplicating a return into the blocks that jump to it, which
+    /// only lowering asks for: it takes the merge out of the graph every other pass
+    /// and test reads.
+    fn cleanPass(mem: std.mem.Allocator, rpo_blocks: []const *BasicBlock, returns: bool) !bool {
         var changed: bool = false;
 
         // Number our instructions and then get a count
@@ -488,13 +491,33 @@ pub const Function = struct {
                 // block gets one catch-table row, so combining across a region
                 // boundary would move code into or out of a `begin`.
                 if (target.predecessors.items.len == 1 and b.handler == target.handler) {
-                    b.merge(target);
+                    b.merge(mem, target);
                     removed.set(target.name);
                     changed = true;
                     continue;
                 }
 
-                // 4. Hoist branches (Cooper/Harvey/Kennedy's fourth rewrite)
+                // 4. Duplicate a return
+                // A target that only returns (phis and guards, then `leave`) can be
+                // returned from here directly, with this edge's input: one jump fewer
+                // on the way out. It goes once nothing jumps to it any more.
+                if (!returns) {} else if (returnedValue(target)) |value| ret: {
+                    // A phi a merge brought in with its one input is a copy of it.
+                    const result = if (!isPhiOf(target, value))
+                        value
+                    else if (value.data.phi.params.items.len == 1)
+                        value.data.phi.params.items[0].resolve()
+                    else if (value.data.phi.params.items.len == target.predecessors.items.len)
+                        value.data.phi.params.items[target.predIndexOf(b)].resolve()
+                    else
+                        break :ret;
+                    last.data = .{ .leave = .{ .in = result } };
+                    target.removePredecessor(b);
+                    changed = true;
+                    continue;
+                }
+
+                // Hoist branches (Cooper/Harvey/Kennedy's fourth rewrite)
                 // does not apply here: it targets an *empty* block that ends in
                 // a conditional branch, but a `cond` always consumes a `tst`
                 // emitted into the same block (see compiler.zig compilePredicate),
@@ -509,6 +532,26 @@ pub const Function = struct {
         if (try sweepUnreachable(mem, rpo_blocks, removed)) changed = true;
 
         return changed;
+    }
+
+    /// What `b` returns, seen through its guards, when returning is all it does.
+    fn returnedValue(b: *BasicBlock) ?*Insn {
+        var ret: ?*Insn = null;
+        var it = b.instructionIter(.{});
+        while (it.next()) |insn| switch (insn.data) {
+            .phi, .guardtype => {},
+            .leave => |x| ret = x.in,
+            else => return null,
+        };
+        var value = (ret orelse return null).resolve();
+        while (value.data == .guardtype) value = value.data.guardtype.in.resolve();
+        return value;
+    }
+
+    fn isPhiOf(b: *BasicBlock, value: *Insn) bool {
+        var phis = b.phiIter();
+        while (phis.next()) |phi| if (phi == value) return true;
+        return false;
     }
 
     fn assertNoEmptyPhis(blocks: []const *BasicBlock) void {
@@ -551,7 +594,7 @@ pub const Function = struct {
 
             const folded = try foldTypeTests(mem, arena, rpo, trusted, sealed, &dom);
 
-            const changed = try cleanPass(mem, rpo);
+            const changed = try cleanPass(mem, rpo, false);
             if (!changed and forwarded == 0 and stores_removed == 0 and folded == 0 and mem_stores_removed == 0) {
                 for (rpo, 0..) |b, i| b.name = i;
                 if (std.debug.runtime_safety) assertNoEmptyPhis(rpo);
@@ -1108,6 +1151,38 @@ pub const Function = struct {
             },
         }
         return copy;
+    }
+
+    /// Duplicate each return into the blocks that jump to it (`cleanPass`'s fourth
+    /// rewrite), for lowering: one dispatch fewer on the way out of a branch.
+    pub fn duplicateReturns(self: *Function) !void {
+        var changed = false;
+        while (true) {
+            const rpo = try reversePostOrder(self.mem, self.head);
+            const again = try cleanPass(self.mem, rpo, true);
+            if (!again) {
+                if (changed) {
+                    self.mem.free(self.blocks);
+                    self.blocks = rpo;
+                    for (rpo, 0..) |b, i| b.name = i;
+                } else self.mem.free(rpo);
+                // A block left with one way in has phis that are copies of their input.
+                for (self.blocks) |bb| {
+                    if (bb.predecessors.items.len != 1) continue;
+                    var phis = bb.phiIter();
+                    while (phis.next()) |phi| {
+                        phi.alias = phi.data.phi.params.items[0].resolve();
+                        bb.removeInstruction(self.mem, phi);
+                    }
+                }
+                // Register allocation has to see the values folded-away phis stood for.
+                Scope.resolveAllOperands(self.blocks);
+                self.insn_count = try numberInsns(self.blocks);
+                return;
+            }
+            self.mem.free(rpo);
+            changed = true;
+        }
     }
 
     /// A guard is a fact for the lattice and checks nothing at run time. Once the
@@ -3383,6 +3458,36 @@ fn countInsnsOf(cfg: *Function, name: ir.InstructionName) usize {
     return total;
 }
 
+test "fib's branch takes its comparison, its arithmetic its constants, and each arm returns" {
+    const allocator = std.testing.allocator;
+    const cfg = try compileSealedScope(allocator, "<fib:test>",
+        \\ # @final
+        \\ #: (Integer) -> Integer
+        \\ def fib(n) = n < 2 ? n : fib(n - 2) + fib(n - 1)
+    );
+    defer cfg.deinit();
+    const compiled = try @import("../backends/vm/lir.zig").compile(allocator, cfg.children[0]);
+    defer compiled.deinit(allocator);
+
+    var brcmpi: usize = 0;
+    var subi: usize = 0;
+    var leaves: usize = 0;
+    for (compiled.insns) |insn| switch (insn) {
+        .brcmpi => |x| {
+            brcmpi += 1;
+            try std.testing.expectEqual(.lt, x.kind);
+            try std.testing.expectEqual(2, x.imm);
+        },
+        .subi => subi += 1,
+        .leave => leaves += 1,
+        .lt, .tst, .brif, .ldrimm, .jump => return error.TestUnexpectedResult,
+        else => {},
+    };
+    try std.testing.expectEqual(1, brcmpi);
+    try std.testing.expectEqual(2, subi);
+    try std.testing.expectEqual(2, leaves);
+}
+
 test "a loop counter's own arithmetic types the phi that feeds it, so the loop folds" {
     const allocator = std.testing.allocator;
     // `i` at the header is `0` met with `i + 1`. Typing `+` only once it is bound
@@ -3622,7 +3727,7 @@ test "simplify pass: DCE sweeps a dead insn by identity, then converges" {
     defer allocator.free(rpo);
 
     // First pass sweeps `dead`.
-    try std.testing.expect(try Function.cleanPass(allocator, rpo));
+    try std.testing.expect(try Function.cleanPass(allocator, rpo, false));
 
     // `dead` is gone by identity; `kept` and the `leave` survive.
     var saw_dead = false;
@@ -3640,7 +3745,7 @@ test "simplify pass: DCE sweeps a dead insn by identity, then converges" {
 
     // No block was removed, so the same RPO slice is still valid: a second pass
     // finds nothing to do.
-    try std.testing.expect(!try Function.cleanPass(allocator, rpo));
+    try std.testing.expect(!try Function.cleanPass(allocator, rpo, false));
 }
 
 /// Assert a finished CFG is a simplify fixpoint: none of Clean's rewrites still
@@ -3675,7 +3780,7 @@ fn expectFullySimplified(cfg: *Function) !void {
     var dom = try dominators.build(cfg.mem, cfg.blocks);
     defer dom.deinit(cfg.mem);
     try std.testing.expectEqual(0, try Function.foldTypeTests(cfg.mem, cfg.arena.allocator(), cfg.blocks, cfg.trusted, cfg.sealed, &dom));
-    try std.testing.expect(!try Function.cleanPass(cfg.mem, cfg.blocks));
+    try std.testing.expect(!try Function.cleanPass(cfg.mem, cfg.blocks, false));
 }
 
 test "simplify pass: finished CFGs are fixpoints with no removable control flow" {
