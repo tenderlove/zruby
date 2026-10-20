@@ -4,6 +4,7 @@ const Value = @import("value.zig").Value;
 const RtError = @import("runtime.zig").Error;
 const sampler = @import("sampler.zig");
 const ThreadState = @import("thread.zig").ThreadState;
+const ExecutionContext = @import("backends/vm/interpreter.zig").ExecutionContext;
 const SymbolId = @import("symbol.zig").SymbolId;
 const version = @import("version.zig");
 
@@ -119,6 +120,9 @@ pub const Profiler = struct {
         sampler.logGc(&self.gc_log);
         errdefer sampler.logGc(null);
         self.thread = try std.Thread.spawn(.{}, run, .{self});
+        // Whatever pc a thread published last is stale until its loop starts again.
+        var threads = self.rt.scheduler.iterator();
+        while (threads.next()) |t| t.ec.pc = ExecutionContext.no_pc;
         self.rt.profiler = self;
     }
 
