@@ -151,7 +151,8 @@ pub const LirInsn = union(enum) {
     intern: struct { dst: Reg, src: Reg },
     eql: struct { dst: Reg, lhs: Reg, rhs: Reg },
     istype: struct { dst: Reg, src: Reg, types: object.TypeSet },
-    checktype: struct { dst: Reg, src: Reg, types: object.TypeSet, negate: bool, reason: ir.CheckReason, lhs: Reg, rhs: Reg },
+    checktype: struct { dst: Reg, src: Reg, types: object.TypeSet },
+    checkcmp: struct { dst: Reg, src: Reg, lhs: Reg, rhs: Reg },
     checkdecl: struct { dst: Reg, src: Reg, class: ?Reg, types: object.TypeSet },
     add: struct { dst: Reg, lhs: Reg, rhs: Reg },
     sub: struct { dst: Reg, lhs: Reg, rhs: Reg },
@@ -353,10 +354,12 @@ pub const LirInsn = union(enum) {
             },
             .checktype => |x| {
                 op.read(x.src);
-                if (x.reason.takesOperands()) {
-                    op.read(x.lhs);
-                    op.read(x.rhs);
-                }
+                op.writes(x.dst);
+            },
+            .checkcmp => |x| {
+                op.read(x.src);
+                op.read(x.lhs);
+                op.read(x.rhs);
                 op.writes(x.dst);
             },
             .checkdecl => |x| {
@@ -1179,19 +1182,17 @@ const LirAssembler = struct {
             } }),
             // `dropGuards` took every one out before register allocation.
             .guardtype => unreachable,
-            .checktype => |x| {
-                const dst = site.write(insn);
-                const src = try site.read(x.in);
-                try self.append(mem, insn, .{ .checktype = .{
-                    .dst = dst,
-                    .src = src,
-                    .types = x.types,
-                    .negate = x.negate,
-                    .reason = x.reason,
-                    .lhs = if (x.lhs) |l| try site.read(l) else src,
-                    .rhs = if (x.rhs) |r| try site.read(r) else src,
-                } });
-            },
+            .checktype => |x| try self.append(mem, insn, .{ .checktype = .{
+                .dst = site.write(insn),
+                .src = try site.read(x.in),
+                .types = x.types,
+            } }),
+            .checkcmp => |x| try self.append(mem, insn, .{ .checkcmp = .{
+                .dst = site.write(insn),
+                .src = try site.read(x.in),
+                .lhs = try site.read(x.lhs),
+                .rhs = try site.read(x.rhs),
+            } }),
             .checkdecl => |x| {
                 const dst = site.write(insn);
                 const src = try site.read(x.in);
@@ -3055,14 +3056,16 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
             try writeReg(x.src, w);
-            try w.print(", {s}{f}, {s}", .{ if (x.negate) "not " else "", x.types, @tagName(x.reason) });
-            if (x.reason.takesOperands()) {
-                try w.print("(", .{});
-                try writeReg(x.lhs, w);
-                try w.print(", ", .{});
-                try writeReg(x.rhs, w);
-                try w.print(")", .{});
-            }
+            try w.print(", {f}", .{x.types});
+        },
+        .checkcmp => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", ", .{});
+            try writeReg(x.src, w);
+            try w.print(", ", .{});
+            try writeReg(x.lhs, w);
+            try w.print(", ", .{});
+            try writeReg(x.rhs, w);
         },
         .checkdecl => |x| {
             try writeReg(x.dst, w);

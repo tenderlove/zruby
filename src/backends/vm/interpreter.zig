@@ -1563,22 +1563,30 @@ pub const VM = struct {
             .checktype => {
                 const x: CheckType = @bitCast(v.words[pc]);
                 const src = regs[x.src];
-                // `negate` flips which answer is the miss. A value whose layout has no
-                // atom is in no set, so it fails a plain check and passes a negated one.
-                if (atomIn(src, x.types) == x.negate) {
+                // A value whose layout has no atom is in no set, so it misses.
+                if (!atomIn(src, x.types)) {
                     self.ec.sp = sp;
-                    const err = switch (x.reason) {
-                        // An Integer that is not a Fixnum is right in kind and wrong in size.
-                        .implicit_conversion => if (src.isBignum())
-                            self.rt.raiseWith(self.rt.eRangeError, "bignum too big to convert into 'long'")
-                        else
-                            self.rt.raisef(self.rt.eTypeError, "no implicit conversion of {s} into {s}", .{
-                                conversionName(self.rt, src),
-                                coerceTargetName(x.types),
-                            }),
-                        .cmp_failed => compar.cmperr(self.rt, regs[x.lhs], regs[x.rhs]),
-                    };
+                    // An Integer that is not a Fixnum is right in kind and wrong in size.
+                    const err = if (src.isBignum())
+                        self.rt.raiseWith(self.rt.eRangeError, "bignum too big to convert into 'long'")
+                    else
+                        self.rt.raisef(self.rt.eTypeError, "no implicit conversion of {s} into {s}", .{
+                            conversionName(self.rt, src),
+                            coerceTargetName(x.types),
+                        });
                     try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.step(publish, pc);
+                }
+                regs[x.dst] = src;
+                pc += 1;
+                continue :vm v.step(publish, pc);
+            },
+            .checkcmp => {
+                const x: CheckCmp = @bitCast(v.words[pc]);
+                const src = regs[x.src];
+                if (src.isNil()) {
+                    self.ec.sp = sp;
+                    try self.intoHandler(compar.cmperr(self.rt, regs[x.lhs], regs[x.rhs]), cursor, entry_sp);
                     continue :vm v.step(publish, pc);
                 }
                 regs[x.dst] = src;
@@ -3655,17 +3663,8 @@ fn buildRegexp(rt: *Runtime, joined: Value, options: regexp.Options) RtError!Val
 const op_count = @typeInfo(Op).@"enum".field_names.len;
 
 pub const Mov = packed struct(u64) { op: Op, dst: u8, src: u8, _pad: u40 = 0 };
-pub const CheckType = packed struct(u64) {
-    op: Op,
-    dst: u8,
-    src: u8,
-    types: object.TypeSet.Bits,
-    negate: bool,
-    reason: ir.CheckReason,
-    lhs: u8,
-    rhs: u8,
-    _pad: @Int(.unsigned, 64 - 8 * 5 - 1 - @bitSizeOf(ir.CheckReason) - @bitSizeOf(object.TypeSet.Bits)) = 0,
-};
+pub const CheckType = packed struct(u64) { op: Op, dst: u8, src: u8, types: object.TypeSet.Bits, _pad: @Int(.unsigned, 40 - @bitSizeOf(object.TypeSet.Bits)) = 0 };
+pub const CheckCmp = packed struct(u64) { op: Op, dst: u8, src: u8, lhs: u8, rhs: u8, _pad: u24 = 0 };
 pub const GuardType = packed struct(u64) { op: Op, dst: u8, src: u8, types: object.TypeSet.Bits, _pad: @Int(.unsigned, 40 - @bitSizeOf(object.TypeSet.Bits)) = 0 };
 /// `class` is `no_class` when only atoms are accepted.
 pub const CheckDecl = packed struct(u64) {
@@ -3875,6 +3874,7 @@ pub const Encoded = union(Op) {
     eql: Eql,
     istype: GuardType,
     checktype: CheckType,
+    checkcmp: CheckCmp,
     checkdecl: CheckDecl,
     add: Eql,
     sub: Eql,
@@ -3983,6 +3983,7 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .intern => .{ .intern = @bitCast(word) },
         .istype => .{ .istype = @bitCast(word) },
         .checktype => .{ .checktype = @bitCast(word) },
+        .checkcmp => .{ .checkcmp = @bitCast(word) },
         .checkdecl => .{ .checkdecl = @bitCast(word) },
         .add => .{ .add = @bitCast(word) },
         .sub => .{ .sub = @bitCast(word) },
@@ -4261,13 +4262,11 @@ const Pools = struct {
                 .rhs = try p.reg(x.rhs),
             }),
             .istype => |x| @bitCast(GuardType{ .op = .istype, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .types = x.types.toBits() }),
-            .checktype => |x| @bitCast(CheckType{
-                .op = .checktype,
+            .checktype => |x| @bitCast(CheckType{ .op = .checktype, .dst = try p.reg(x.dst), .src = try p.reg(x.src), .types = x.types.toBits() }),
+            .checkcmp => |x| @bitCast(CheckCmp{
+                .op = .checkcmp,
                 .dst = try p.reg(x.dst),
                 .src = try p.reg(x.src),
-                .types = x.types.toBits(),
-                .negate = x.negate,
-                .reason = x.reason,
                 .lhs = try p.reg(x.lhs),
                 .rhs = try p.reg(x.rhs),
             }),
@@ -4992,7 +4991,8 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
         .not => |x| .{ .not = .{ .dst = x.dst, .src = x.src } },
         .intern => |x| .{ .intern = .{ .dst = x.dst, .src = x.src } },
         .istype => |x| .{ .istype = .{ .dst = x.dst, .src = x.src, .types = .fromBits(x.types) } },
-        .checktype => |x| .{ .checktype = .{ .dst = x.dst, .src = x.src, .types = .fromBits(x.types), .negate = x.negate, .reason = x.reason, .lhs = x.lhs, .rhs = x.rhs } },
+        .checktype => |x| .{ .checktype = .{ .dst = x.dst, .src = x.src, .types = .fromBits(x.types) } },
+        .checkcmp => |x| .{ .checkcmp = .{ .dst = x.dst, .src = x.src, .lhs = x.lhs, .rhs = x.rhs } },
         .checkdecl => |x| .{ .checkdecl = .{
             .dst = x.dst,
             .src = x.src,
@@ -5586,8 +5586,8 @@ test "every instruction survives a trip through the ISeq" {
         .{ .intern = .{ .dst = 1, .src = 2 } },
         .{ .eql = .{ .dst = 1, .lhs = 2, .rhs = 3 } },
         .{ .istype = .{ .dst = 1, .src = 2, .types = types } },
-        .{ .checktype = .{ .dst = 1, .src = 2, .types = types, .negate = false, .reason = .implicit_conversion, .lhs = 2, .rhs = 2 } },
-        .{ .checktype = .{ .dst = 1, .src = 2, .types = types, .negate = true, .reason = .cmp_failed, .lhs = 3, .rhs = 4 } },
+        .{ .checktype = .{ .dst = 1, .src = 2, .types = types } },
+        .{ .checkcmp = .{ .dst = 1, .src = 2, .lhs = 3, .rhs = 4 } },
         .{ .checkdecl = .{ .dst = 1, .src = 2, .class = 3, .types = types } },
         .{ .checkdecl = .{ .dst = 1, .src = 2, .class = null, .types = types } },
         .{ .fixsign = .{ .dst = 1, .src = 2 } },

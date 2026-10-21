@@ -14,23 +14,6 @@ pub const OriginId = source.OriginId;
 
 pub const InstructionList = std.DoublyLinkedList;
 
-/// What a failed `checktype` raises.
-pub const CheckReason = enum(u2) {
-    /// `TypeError: no implicit conversion of X into Integer` — `Primitive.coerce_to`.
-    implicit_conversion,
-    /// `ArgumentError: comparison of A with B failed: comparator returned nil`, naming
-    /// `lhs` and `rhs` — `Primitive.rb_ensure_cmp`, CRuby's `ensure_cmp`.
-    cmp_failed,
-
-    /// Whether the message names `lhs`/`rhs`, so the instruction carries them.
-    pub fn takesOperands(self: CheckReason) bool {
-        return switch (self) {
-            .implicit_conversion => false,
-            .cmp_failed => true,
-        };
-    }
-};
-
 /// Dispatch metadata for a `call` instruction. Built once at the call site and
 /// handed to the constructor — never patched in after the fact.
 pub const CallFlags = struct {
@@ -140,6 +123,7 @@ pub const InstructionName = enum {
     istype,
     guardtype,
     checktype,
+    checkcmp,
     checkdecl,
     gte,
     gt,
@@ -592,14 +576,19 @@ pub const Instruction = union(InstructionName) {
         types: TypeSet,
     },
 
-    /// A `guardtype` that raises instead of asserting
+    /// A `guardtype` that raises instead of asserting: `TypeError: no implicit
+    /// conversion of X into Y` on a miss — `Primitive.coerce_to`.
     checktype: struct {
         in: *Insn,
         types: TypeSet,
-        negate: bool = false,
-        reason: CheckReason,
-        lhs: ?*Insn = null,
-        rhs: ?*Insn = null,
+    },
+
+    /// `in` unless it is nil, which raises `ArgumentError: comparison of lhs with rhs
+    /// failed` — `Primitive.rb_ensure_cmp`, CRuby's `ensure_cmp`.
+    checkcmp: struct {
+        in: *Insn,
+        lhs: *Insn,
+        rhs: *Insn,
     },
 
     /// A declared type, checked: `in` when it has one of `types`' atoms or is a kind
@@ -828,7 +817,7 @@ pub const Instruction = union(InstructionName) {
 
             // Raises on a miss, which is what keeps a check whose result goes unused
             // from being dropped. Building the message calls no Ruby.
-            .checktype => Effect.writeOnly(.Raise),
+            .checktype, .checkcmp => Effect.writeOnly(.Raise),
             // The same, and `kind_of?` reads the class's ancestry.
             .checkdecl => .{ .read = .{ .b = effect.bits.Heap }, .write = .{ .b = effect.bits.Raise } },
 

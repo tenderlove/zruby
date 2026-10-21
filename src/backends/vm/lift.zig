@@ -584,10 +584,8 @@ const Lifter = struct {
             .lte => try scope.pushLte(args[0], args[1]),
             .lt => try scope.pushLt(args[0], args[1]),
             .istype => |x| try scope.pushIsTypeSet(args[0], x.types),
-            .checktype => |x| if (x.reason.takesOperands())
-                try scope.pushCheckType(args[0], x.types, x.negate, x.reason, args[1], args[2])
-            else
-                try scope.pushCheckType(args[0], x.types, x.negate, x.reason, null, null),
+            .checktype => |x| try scope.pushCheckType(args[0], x.types),
+            .checkcmp => try scope.pushCheckCmp(args[0], args[1], args[2]),
             .checkdecl => |x| try scope.pushCheckDecl(args[0], x.types, if (x.class != null) args[1] else null),
             .fixsign => try scope.pushFixSign(args[0]),
             inline .add, .sub, .mul, .div => |_, tag| try scope.pushArith(@field(ir.InstructionName, @tagName(tag)), args[0], args[1]),

@@ -437,6 +437,7 @@ fn storeTarget(insn: *Insn) ?StoreTarget {
         .istype,
         .guardtype,
         .checktype,
+        .checkcmp,
         .checkdecl,
         .fixsign,
         .alias,

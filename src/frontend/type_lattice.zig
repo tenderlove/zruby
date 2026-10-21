@@ -286,10 +286,8 @@ fn transfer(insn: *Insn, types: []const TypeSet, returns: ReturnTable, bind: Bin
         },
 
         .guardtype => |x| return types[x.in.resolve().id].intersect(x.types),
-        .checktype => |x| {
-            const in = types[x.in.resolve().id];
-            return if (x.negate) in.without(x.types) else in.intersect(x.types);
-        },
+        .checktype => |x| return types[x.in.resolve().id].intersect(x.types),
+        .checkcmp => |x| return types[x.in.resolve().id].without(.initOne(.nil)),
         // A kind of a class can have any layout, so only a check without one narrows.
         .checkdecl => |x| {
             const in = types[x.in.resolve().id];

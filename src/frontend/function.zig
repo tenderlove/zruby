@@ -1335,7 +1335,7 @@ pub const Function = struct {
                     .getiv, .setiv, .get_constant, .set_constant, .loadi, .loadfloat, .loadstr, .loadbig,
                     .loadencoding, .loadregexp, .toregexp, .dup, .anytostring, .concatstring, .loadsym,
                     .loadnil, .loadtrue, .loadfalse, .loadfrozencore, .loadrootcbase, .loadcref, .loadblock, .block_given,
-                    .new_hash, .new_array, .newrange, .phi, .tst, .istype, .guardtype, .checktype, .checkdecl,
+                    .new_hash, .new_array, .newrange, .phi, .tst, .istype, .guardtype, .checktype, .checkcmp, .checkdecl,
                     .gte, .gt, .lte, .lt, .not, .intern, .jump, .cond,
                     => {},
                 }
@@ -3190,8 +3190,6 @@ test "coerce_to narrows its result so the comparison folds" {
                 .checktype => |x| {
                     coerces += 1;
                     try std.testing.expect(x.types.isOnly(.fixnum));
-                    try std.testing.expect(!x.negate);
-                    try std.testing.expectEqual(ir.CheckReason.implicit_conversion, x.reason);
                 },
                 .lt => lts += 1,
                 .call => calls += 1,
@@ -3275,13 +3273,7 @@ test "rb_ensure_cmp and fixsign split rb_cmpint into a fast and a slow arm" {
     for (body.blockList()) |b| {
         var iter = b.instructionIter(.{});
         while (iter.next()) |insn| switch (insn.data) {
-            .checktype => |x| {
-                checks += 1;
-                try std.testing.expect(x.negate);
-                try std.testing.expect(x.types.isOnly(.nil));
-                try std.testing.expectEqual(ir.CheckReason.cmp_failed, x.reason);
-                try std.testing.expect(x.lhs != null and x.rhs != null);
-            },
+            .checkcmp => checks += 1,
             else => {},
         };
     }
@@ -3309,7 +3301,7 @@ test "a <=> known to answer Integer? keeps only the fixsign arm" {
     defer cfg.deinit();
 
     const body = cfg.children[0];
-    try std.testing.expectEqual(1, countInsnsOf(body, .checktype));
+    try std.testing.expectEqual(1, countInsnsOf(body, .checkcmp));
     try std.testing.expectEqual(0, countInsnsOf(body, .istype));
     try std.testing.expectEqual(1, countInsnsOf(body, .fixsign));
     try std.testing.expectEqual(0, countInsnsOf(body, .invokebuiltin));

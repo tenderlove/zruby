@@ -673,8 +673,12 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .checkdecl = .{ .in = in, .types = types, .class = class } });
     }
 
-    pub fn pushCheckType(self: *Scope, in: *Insn, types: TypeSet, negate: bool, reason: ir.CheckReason, lhs: ?*Insn, rhs: ?*Insn) !*Insn {
-        return try self.pushInsn(.{ .checktype = .{ .in = in, .types = types, .negate = negate, .reason = reason, .lhs = lhs, .rhs = rhs } });
+    pub fn pushCheckType(self: *Scope, in: *Insn, types: TypeSet) !*Insn {
+        return try self.pushInsn(.{ .checktype = .{ .in = in, .types = types } });
+    }
+
+    pub fn pushCheckCmp(self: *Scope, in: *Insn, lhs: *Insn, rhs: *Insn) !*Insn {
+        return try self.pushInsn(.{ .checkcmp = .{ .in = in, .lhs = lhs, .rhs = rhs } });
     }
 
     pub fn pushFixSign(self: *Scope, in: *Insn) !*Insn {
