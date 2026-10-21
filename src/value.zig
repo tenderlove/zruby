@@ -181,6 +181,7 @@ pub const Value = enum(u64) {
         if (!self.isHeapObject()) return null;
         return switch (self.header().bits.layout) {
             .bignum => .bignum,
+            .float => .heap_float,
             .string => .string,
             .array => .array,
             .hash => .hash,

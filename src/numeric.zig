@@ -105,7 +105,10 @@ pub const RNumeric = struct {
     pub fn compare(rt: *Runtime, a: Value, b: Value) Error!?std.math.Order {
         if (a.isInteger()) return intCompare(rt, a, b);
         if (b.isInteger()) return if (try bignum.cmpFloat(rt, b, a.floatValue())) |o| o.invert() else null;
-        return std.math.order(a.floatValue(), b.floatValue());
+        const x = a.floatValue();
+        const y = b.floatValue();
+        if (std.math.isNan(x) or std.math.isNan(y)) return null;
+        return std.math.order(x, y);
     }
 
     fn intLt(rt: *Runtime, recv: Value, a: Value) Error!Value {

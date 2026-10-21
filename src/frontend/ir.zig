@@ -15,7 +15,7 @@ pub const OriginId = source.OriginId;
 pub const InstructionList = std.DoublyLinkedList;
 
 /// What a failed `checktype` raises.
-pub const CheckReason = enum(u5) {
+pub const CheckReason = enum(u2) {
     /// `TypeError: no implicit conversion of X into Integer` — `Primitive.coerce_to`.
     implicit_conversion,
     /// `ArgumentError: comparison of A with B failed: comparator returned nil`, naming

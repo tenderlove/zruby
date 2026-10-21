@@ -80,6 +80,8 @@ pub const Atom = enum {
     fixnum,
     bignum,
     flonum,
+    /// A Float a flonum can't hold, boxed in an `RFloat`.
+    heap_float,
     symbol,
     nil,
     true_,
@@ -100,7 +102,7 @@ pub const Atom = enum {
     pub fn className(atom: Atom) ?[]const u8 {
         return switch (atom) {
             .fixnum, .bignum => "Integer",
-            .flonum => "Float",
+            .flonum, .heap_float => "Float",
             .symbol => "Symbol",
             .nil => "NilClass",
             .true_ => "TrueClass",
@@ -115,7 +117,7 @@ pub const Atom = enum {
     /// Its class can't be subclassed, or no subclass instance can have this atom.
     pub fn isFinal(atom: Atom) bool {
         return switch (atom) {
-            .fixnum, .bignum, .flonum, .symbol, .nil, .true_, .false_ => true,
+            .fixnum, .bignum, .flonum, .heap_float, .symbol, .nil, .true_, .false_ => true,
             else => false,
         };
     }

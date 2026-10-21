@@ -4,6 +4,7 @@ const Insn = ir.InstructionListNode;
 const BasicBlock = @import("basic_block.zig").BasicBlock;
 const object = @import("../object.zig");
 const Layout = object.Layout;
+const Value = @import("../value.zig").Value;
 const rbs = @import("rbs_signatures");
 const primitive = @import("../primitive.zig");
 const DominatorTree = @import("dominators.zig").DominatorTree;
@@ -128,7 +129,7 @@ pub fn typeSetForClassName(name: []const u8) ?TypeSet {
 // looks up.
 const class_atoms = std.StaticStringMap(TypeSet).initComptime(.{
     .{ "Integer", TypeSet.initMany(&.{ .fixnum, .bignum }) },
-    .{ "Float", TypeSet.initOne(.flonum) },
+    .{ "Float", TypeSet.initMany(&.{ .flonum, .heap_float }) },
     .{ "Symbol", TypeSet.initOne(.symbol) },
     .{ "NilClass", TypeSet.initOne(.nil) },
     .{ "TrueClass", TypeSet.initOne(.true_) },
@@ -243,7 +244,7 @@ fn transfer(insn: *Insn, types: []const TypeSet, returns: ReturnTable, bind: Bin
         .loadbig => .initOne(.bignum),
         .add, .sub, .mul, .div => .initMany(&.{ .fixnum, .bignum }),
         .saturating_add => .initOne(.fixnum),
-        .loadfloat => .initOne(.flonum),
+        .loadfloat => |x| .initOne(if (Value.flonumFromDouble(x.val) != null) .flonum else .heap_float),
         .loadstr, .concatstring => TypeSet.initOne(.string).withExactClass("String"),
         // `anytostring` is `rb_obj_as_string_result`: a String or nothing, and `to_s`
         // can hand back a subclass's instance.
@@ -379,7 +380,7 @@ fn isInteger(set: TypeSet) bool {
 
 /// An Integer or a Float, which the comparison instructions take in any mix.
 fn isReal(set: TypeSet) bool {
-    const reals: object.Atoms = .initMany(&.{ .fixnum, .bignum, .flonum });
+    const reals: object.Atoms = .initMany(&.{ .fixnum, .bignum, .flonum, .heap_float });
     return !set.isBottom() and set.atoms.subsetOf(reals);
 }
 
@@ -783,7 +784,7 @@ test "the return table is the builtins' RBS annotations" {
     // `Integer#+` is overloads at one arity — `(Integer) -> Integer`,
     // `(Float) -> Float`, and Rational and Complex through `coerce` — and the
     // last two are only ever results, so they are plain objects.
-    try std.testing.expect(table.get("Integer", "+", 1, &.{}).?.eql(.initMany(&.{ .fixnum, .bignum, .flonum, .object })));
+    try std.testing.expect(table.get("Integer", "+", 1, &.{}).?.eql(.initMany(&.{ .fixnum, .bignum, .flonum, .heap_float, .object })));
 }
 
 test "a rule answers only at the arity it was annotated at" {
@@ -817,14 +818,16 @@ test "argument types pick the overloads a call can reach" {
     const fixnum: TypeSet = .initOne(.fixnum);
     const flonum: TypeSet = .initOne(.flonum);
     const integer: TypeSet = .initMany(&.{ .fixnum, .bignum });
+    const float: TypeSet = .initMany(&.{ .flonum, .heap_float });
     const t = builtin_return_types;
 
     try std.testing.expect(t.get("Integer", "-", 1, &.{fixnum}).?.eql(integer));
-    try std.testing.expect(t.get("Integer", "-", 1, &.{flonum}).?.isOnly(.flonum));
-    try std.testing.expect(t.get("Integer", "-", 1, &.{TypeSet.initMany(&.{ .fixnum, .flonum })}).?.eql(.initMany(&.{ .fixnum, .bignum, .flonum })));
+    // A flonum in can still be a boxed Float out: `1 - 1e-320` falls off the band.
+    try std.testing.expect(t.get("Integer", "-", 1, &.{flonum}).?.eql(float));
+    try std.testing.expect(t.get("Integer", "-", 1, &.{TypeSet.initMany(&.{ .fixnum, .flonum })}).?.eql(.initMany(&.{ .fixnum, .bignum, .flonum, .heap_float })));
     // Nothing known, or nothing annotated matches: every overload, as `coerce` could
     // send it anywhere.
-    const all: TypeSet = .initMany(&.{ .fixnum, .bignum, .flonum, .object });
+    const all: TypeSet = .initMany(&.{ .fixnum, .bignum, .flonum, .heap_float, .object });
     try std.testing.expect(t.get("Integer", "-", 1, &.{.top}).?.eql(all));
     try std.testing.expect(t.get("Integer", "-", 1, &.{TypeSet.initOne(.string)}).?.eql(all));
 }
@@ -893,7 +896,7 @@ test "a type guard narrows by intersection rather than overwriting" {
 test "a type guard can name an immediate, which a Layout cannot" {
     // The point of keying the guard on `TypeSet`: `Layout` has no entry for any
     // of these, because none of them has an object header to read one out of.
-    for ([_][]const u8{ "Float", "Symbol", "NilClass", "TrueClass", "FalseClass" }) |name| {
+    for ([_][]const u8{ "Symbol", "NilClass", "TrueClass", "FalseClass" }) |name| {
         const set = typeSetForRbsName(name) orelse return error.ImmediateNotNameable;
         try std.testing.expect(!set.isBottom());
         const atom = set.singleAtom() orelse return error.NotOneAtom;
@@ -903,9 +906,10 @@ test "a type guard can name an immediate, which a Layout cannot" {
     // And the heap classes still resolve, through the same one map.
     try std.testing.expect(typeSetForRbsName("Array").?.isOnly(.array));
 
-    // `Integer` is an immediate and a heap layout at once, which a set-keyed
-    // guard holds without changing shape.
+    // `Integer` and `Float` are each an immediate and a heap layout at once, which a
+    // set-keyed guard holds without changing shape.
     try std.testing.expect(typeSetForRbsName("Integer").?.eql(.initMany(&.{ .fixnum, .bignum })));
+    try std.testing.expect(typeSetForRbsName("Float").?.eql(.initMany(&.{ .flonum, .heap_float })));
 }
 
 test "a set-keyed guard round-trips through an instruction word" {

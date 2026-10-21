@@ -228,7 +228,7 @@ const Reader = struct {
 fn builtinAtoms(name: []const u8) ?TypeSet {
     const table = [_]struct { []const u8, TypeSet }{
         .{ "Integer", .initMany(&.{ .fixnum, .bignum }) },
-        .{ "Float", .initOne(.flonum) },
+        .{ "Float", .initMany(&.{ .flonum, .heap_float }) },
         .{ "Symbol", .initOne(.symbol) },
         .{ "String", .initOne(.string) },
         .{ "Array", .initOne(.array) },
