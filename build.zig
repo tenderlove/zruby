@@ -168,18 +168,19 @@ fn sizeofSource(b: *std.Build, target: std.Build.ResolvedTarget) std.Build.LazyP
     return b.addRunArtifact(gen).captureStdOut(.{ .basename = "sizeof.rb" });
 }
 
-/// The generated headers ZRuby needs. `prism.c` includes both.
+/// The generated headers ZRuby needs.
 const prism_generated_headers = [_][]const u8{
     "include/prism/ast.h",
-    "include/prism/diagnostic.h",
+    "include/prism/internal/diagnostic.h",
 };
 
 const prism_generated_sources = [_][]const u8{
     "src/diagnostic.c",
+    "src/json.c",
     "src/node.c",
     "src/prettyprint.c",
     "src/serialize.c",
-    "src/token_type.c",
+    "src/tokens.c",
 };
 
 fn prismGeneratedTree(b: *std.Build) std.Build.LazyPath {
@@ -308,7 +309,7 @@ fn rbsSignatures(b: *std.Build, prism_gen: std.Build.LazyPath, prism_src: []cons
     const host = b.graph.host;
 
     const translate_prism = b.addTranslateC(.{
-        .root_source_file = b.path("prism/include/prism.h"),
+        .root_source_file = b.path("src/frontend/prism_c.h"),
         .target = host,
         .optimize = .Debug,
     });
@@ -505,7 +506,7 @@ pub fn build(b: *std.Build) void {
     });
 
     const translate_prism = b.addTranslateC(.{
-        .root_source_file = b.path("prism/include/prism.h"),
+        .root_source_file = b.path("src/frontend/prism_c.h"),
         .target = target,
         .optimize = optimize,
     });

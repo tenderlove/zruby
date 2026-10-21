@@ -4007,11 +4007,9 @@ fn compileScopeInner(allocator: std.mem.Allocator, file: []const u8, code: []con
 }
 
 fn compileScopeOptions(allocator: std.mem.Allocator, file: []const u8, code: []const u8, builtin_table: ?[]const primitive.Builtin, sealed: bool) !*Function {
-    const parser = try prism.Prism.newParserCtx(allocator);
+    const parser = try prism.Prism.init(allocator, code, null);
     defer parser.deinit();
-    parser.init(code, code.len, null);
     const root = parser.parse();
-    defer parser.nodeDestroy(root);
 
     var scope_node = try prism.pmNewScopeNode(root);
     const cc = try Compiler.init(allocator, parser, file);

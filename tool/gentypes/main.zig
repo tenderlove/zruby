@@ -68,6 +68,7 @@ const Builtin = struct {
     gpa: Allocator,
     path: []const u8,
     parser: *pm.pm_parser_t,
+    src: [:0]const u8,
     /// Comment text with the leading `#` removed, by line. Trailing comments are
     /// dropped: they belong to the code on their line, and letting one join the
     /// run above a `def` would attach a signature across a statement.
@@ -76,31 +77,28 @@ const Builtin = struct {
     defs: std.AutoHashMapUnmanaged(i32, Def) = .empty,
 
     fn init(gpa: Allocator, path: []const u8, src: [:0]const u8) !Builtin {
-        const parser = try gpa.create(pm.pm_parser_t);
-        pm.pm_parser_init(parser, src.ptr, src.len, null);
+        const arena = pm.pm_arena_new() orelse return error.OutOfMemory;
+        const parser = pm.pm_parser_new(arena, src.ptr, src.len, null) orelse return error.OutOfMemory;
         const root = pm.pm_parse(parser);
 
-        if (parser.error_list.size != 0) {
+        if (pm.pm_parser_errors_size(parser) != 0) {
             var msg: std.ArrayList(u8) = .empty;
-            var it: ?*pm.pm_list_node_t = parser.error_list.head;
-            while (it) |ln| : (it = ln.next) {
-                const d: *pm.pm_diagnostic_t = @ptrCast(ln);
+            var it = pm.pm_parser_errors_first(parser);
+            while (it) |d| : (it = pm.pm_diagnostic_next(d)) {
                 if (msg.items.len != 0) try msg.appendSlice(gpa, "; ");
-                try msg.appendSlice(gpa, std.mem.span(d.message));
+                try msg.appendSlice(gpa, std.mem.span(pm.pm_diagnostic_message(d)));
             }
             fail("{s}: {s}", .{ path, msg.items });
         }
 
-        var self: Builtin = .{ .gpa = gpa, .path = path, .parser = parser };
+        var self: Builtin = .{ .gpa = gpa, .path = path, .parser = parser, .src = src };
 
-        var it: ?*pm.pm_list_node_t = parser.comment_list.head;
-        while (it) |ln| : (it = ln.next) {
-            const cm: *pm.pm_comment_t = @ptrCast(ln);
-            const start: [*]const u8 = @ptrCast(cm.location.start);
-            const end: [*]const u8 = @ptrCast(cm.location.end);
-            if (self.trailing(src, start)) continue;
-            const text = start[0 .. @intFromPtr(end) - @intFromPtr(start)];
-            try self.comment.put(gpa, self.line(start), if (text.len > 0 and text[0] == '#') text[1..] else text);
+        var it = pm.pm_parser_comments_first(parser);
+        while (it) |cm| : (it = pm.pm_comment_next(cm)) {
+            const loc = pm.pm_comment_location(cm);
+            if (self.trailing(loc.start)) continue;
+            const text = self.slice(loc);
+            try self.comment.put(gpa, self.line(loc.start), if (text.len > 0 and text[0] == '#') text[1..] else text);
         }
 
         try self.collect(root, &.{});
@@ -108,19 +106,18 @@ const Builtin = struct {
     }
 
     /// Prism's `Comment#trailing?`: code before it on its own line.
-    fn trailing(_: *const Builtin, src: [:0]const u8, start: [*]const u8) bool {
-        var i = @intFromPtr(start) - @intFromPtr(src.ptr);
-        while (i > 0 and src[i - 1] != '\n') : (i -= 1) {}
-        return strip(src[i .. @intFromPtr(start) - @intFromPtr(src.ptr)]).len != 0;
+    fn trailing(self: *const Builtin, start: u32) bool {
+        var i: usize = start;
+        while (i > 0 and self.src[i - 1] != '\n') : (i -= 1) {}
+        return strip(self.src[i..start]).len != 0;
     }
 
-    fn line(self: *const Builtin, at: [*]const u8) i32 {
-        return pm.pm_newline_list_line(&self.parser.newline_list, at, self.parser.start_line);
+    fn line(self: *const Builtin, at: u32) i32 {
+        return pm.pm_line_offset_list_line_column(pm.pm_parser_line_offsets(self.parser), at, pm.pm_parser_start_line(self.parser)).line;
     }
 
-    fn slice(loc: pm.pm_location_t) []const u8 {
-        const start: [*]const u8 = @ptrCast(loc.start);
-        return start[0 .. @intFromPtr(loc.end) - @intFromPtr(loc.start)];
+    fn slice(self: *const Builtin, loc: pm.pm_location_t) []const u8 {
+        return self.src[loc.start..][0..loc.length];
     }
 
     const Visit = struct {
@@ -128,18 +125,18 @@ const Builtin = struct {
         path: []const []const u8,
         err: ?anyerror = null,
 
-        fn each(node: [*c]const pm.pm_node_t, data: ?*anyopaque) callconv(.c) bool {
+        fn each(node: [*c]const pm.pm_node_t, data: ?*anyopaque) callconv(.c) pm.pm_visit_result_t {
             const v: *Visit = @ptrCast(@alignCast(data));
             if (v.err == null) v.self.collect(node, v.path) catch |e| {
                 v.err = e;
             };
-            return false;
+            return pm.PM_VISIT_SKIP;
         }
     };
 
     fn children(self: *Builtin, node: *const pm.pm_node_t, path: []const []const u8) !void {
         var v: Visit = .{ .self = self, .path = path };
-        pm.pm_visit_child_nodes(node, Visit.each, &v);
+        _ = pm.pm_visit_child_nodes(node, Visit.each, &v);
         if (v.err) |e| return e;
     }
 
@@ -148,24 +145,24 @@ const Builtin = struct {
             pm.PM_CLASS_NODE, pm.PM_MODULE_NODE => {
                 const is_class = node.type == pm.PM_CLASS_NODE;
                 const constant_path = if (is_class)
-                    @as(*const pm.pm_class_node_t, @ptrCast(node)).constant_path
+                    @as(*const pm.pm_class_node_t, @ptrCast(@alignCast(node))).constant_path
                 else
-                    @as(*const pm.pm_module_node_t, @ptrCast(node)).constant_path;
-                const name = slice(constant_path.*.location);
+                    @as(*const pm.pm_module_node_t, @ptrCast(@alignCast(node))).constant_path;
+                const name = self.slice(constant_path.*.location);
                 const inner = try std.mem.concat(self.gpa, []const u8, &.{ path, &.{name} });
                 try self.scopes.append(self.gpa, .{
                     .name = try std.mem.join(self.gpa, "::", inner),
                     .kind = if (is_class) "class" else "module",
                     .first = self.line(node.location.start),
-                    .last = self.line(node.location.end),
+                    .last = self.line(node.location.start + node.location.length),
                 });
                 return self.children(node, inner);
             },
             pm.PM_DEF_NODE => {
-                const def: *const pm.pm_def_node_t = @ptrCast(node);
+                const def: *const pm.pm_def_node_t = @ptrCast(@alignCast(node));
                 const at = self.line(node.location.start);
-                const constant = pm.pm_constant_pool_id_to_constant(&self.parser.constant_pool, def.name);
-                const bare = constant.*.start[0..constant.*.length];
+                const constant = pm.pm_parser_constant(self.parser, def.name);
+                const bare = pm.pm_constant_start(constant)[0..pm.pm_constant_length(constant)];
                 // `def self.foo` is recorded as written so the RBS parser reports it as
                 // a singleton and the emit step can say why it dropped it.
                 const name = if (def.receiver == null) bare else try std.mem.concat(self.gpa, u8, &.{ "self.", bare });

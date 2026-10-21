@@ -16,42 +16,42 @@ fn scope_node_init(node: *const c.pm_node_t, scope: *pm_scope_node_t, prev: ?*pm
 
     switch (node.*.type) {
         c.PM_DEF_NODE => {
-            const cast: *const c.pm_def_node_t = @ptrCast(node);
+            const cast: *const c.pm_def_node_t = @ptrCast(@alignCast(node));
             scope.*.parameters = @ptrCast(cast.*.parameters);
             scope.*.body = cast.*.body;
             scope.*.locals = cast.*.locals;
         },
         c.PM_PROGRAM_NODE => {
-            const cast: *const c.pm_program_node_t = @ptrCast(node);
+            const cast: *const c.pm_program_node_t = @ptrCast(@alignCast(node));
             scope.*.body = @ptrCast(cast.*.statements);
             scope.*.locals = cast.*.locals;
         },
         c.PM_CLASS_NODE => {
-            const cast: *const c.pm_class_node_t = @ptrCast(node);
+            const cast: *const c.pm_class_node_t = @ptrCast(@alignCast(node));
             scope.*.parameters = null;
             scope.*.body = cast.*.body;
             scope.*.locals = cast.*.locals;
         },
         c.PM_MODULE_NODE => {
-            const cast: *const c.pm_module_node_t = @ptrCast(node);
+            const cast: *const c.pm_module_node_t = @ptrCast(@alignCast(node));
             scope.*.parameters = null;
             scope.*.body = cast.*.body;
             scope.*.locals = cast.*.locals;
         },
         c.PM_SINGLETON_CLASS_NODE => {
-            const cast: *const c.pm_singleton_class_node_t = @ptrCast(node);
+            const cast: *const c.pm_singleton_class_node_t = @ptrCast(@alignCast(node));
             scope.*.parameters = null;
             scope.*.body = cast.*.body;
             scope.*.locals = cast.*.locals;
         },
         c.PM_BLOCK_NODE => {
-            const cast: *const c.pm_block_node_t = @ptrCast(node);
+            const cast: *const c.pm_block_node_t = @ptrCast(@alignCast(node));
             scope.*.parameters = cast.*.parameters;
             scope.*.body = cast.*.body;
             scope.*.locals = cast.*.locals;
         },
         c.PM_LAMBDA_NODE => {
-            const cast: *const c.pm_lambda_node_t = @ptrCast(node);
+            const cast: *const c.pm_lambda_node_t = @ptrCast(@alignCast(node));
             scope.*.parameters = cast.*.parameters;
             scope.*.body = cast.*.body;
             scope.*.locals = cast.*.locals;
@@ -59,40 +59,75 @@ fn scope_node_init(node: *const c.pm_node_t, scope: *pm_scope_node_t, prev: ?*pm
         // A `for` body is a block with no locals of its own: Prism puts them all
         // in the enclosing scope.
         c.PM_FOR_NODE => {
-            const cast: *const c.pm_for_node_t = @ptrCast(node);
+            const cast: *const c.pm_for_node_t = @ptrCast(@alignCast(node));
             scope.*.parameters = null;
             scope.*.body = @ptrCast(cast.*.statements);
         },
         else => {
-            std.debug.print("unknown type {s}\n", .{c.pm_node_type_to_str(node.*.type)});
+            std.debug.print("unknown type {s}\n", .{c.pm_node_type(node.*.type)});
             return error.NotImplementedError;
         },
     }
 }
 
-pub const Prism = struct {
-    parser: *c.pm_parser_t,
-    initialized: bool,
-    allocator: std.mem.Allocator,
+/// Parse options. Every string handed in has to outlive the parse.
+pub const Options = struct {
+    raw: *c.pm_options_t,
 
-    pub fn newParserCtx(allocator: std.mem.Allocator) !*Prism {
-        const self = try allocator.create(Prism);
-        const parser = try allocator.create(c.pm_parser_t);
-        self.* = .{
-            .parser = parser,
-            .initialized = false,
-            .allocator = allocator,
-        };
-        return self;
+    pub fn init() !Options {
+        return .{ .raw = c.pm_options_new() orelse return error.OutOfMemory };
     }
 
-    pub fn init(self: *Prism, src: []const u8, file_size: usize, opts: ?*const c.pm_options_t) void {
-        c.pm_parser_init(self.parser, src.ptr, file_size, opts);
-        self.initialized = true;
+    pub fn deinit(self: Options) void {
+        c.pm_options_free(self.raw);
+    }
+
+    pub fn line(self: Options, n: i32) void {
+        c.pm_options_line_set(self.raw, n);
+    }
+
+    pub fn frozenStringLiteral(self: Options, frozen: bool) void {
+        c.pm_options_frozen_string_literal_set(self.raw, frozen);
+    }
+
+    /// The name syntax errors are reported under.
+    pub fn filepath(self: Options, path: [:0]const u8) void {
+        c.pm_options_filepath_set(self.raw, path.ptr);
+    }
+
+    /// Room for `count` enclosing scopes, outermost first.
+    pub fn scopes(self: Options, count: usize) !void {
+        if (!c.pm_options_scopes_init(self.raw, count)) return error.OutOfMemory;
+    }
+
+    pub fn scope(self: Options, index: usize, locals: []const []const u8) void {
+        const ps = c.pm_options_scope_mut(self.raw, index);
+        c.pm_options_scope_init(ps, locals.len);
+        for (locals, 0..) |name, j| c.pm_string_init(c.pm_options_scope_local_mut(ps, j), name.ptr, name.len);
+    }
+};
+
+pub const Prism = struct {
+    arena: *c.pm_arena_t,
+    parser: *c.pm_parser_t,
+    allocator: std.mem.Allocator,
+
+    pub fn init(allocator: std.mem.Allocator, src: []const u8, opts: ?Options) !*Prism {
+        const self = try allocator.create(Prism);
+        errdefer allocator.destroy(self);
+        const arena = c.pm_arena_new() orelse return error.OutOfMemory;
+        errdefer c.pm_arena_free(arena);
+        const parser = c.pm_parser_new(arena, src.ptr, src.len, if (opts) |o| o.raw else null) orelse return error.OutOfMemory;
+        self.* = .{ .arena = arena, .parser = parser, .allocator = allocator };
+        return self;
     }
 
     pub fn parse(self: *Prism) *c.pm_node_t {
         return c.pm_parse(self.parser);
+    }
+
+    pub fn hasErrors(self: *const Prism) bool {
+        return c.pm_parser_errors_size(self.parser) > 0;
     }
 
     pub fn encodingIndex(self: *Prism) encoding.Index {
@@ -100,51 +135,77 @@ pub const Prism = struct {
     }
 
     pub fn deinit(self: *Prism) void {
-        if (self.initialized) {
-            c.pm_parser_free(self.parser);
-        }
-        self.allocator.destroy(self.parser);
+        c.pm_parser_free(self.parser);
+        c.pm_arena_free(self.arena);
         self.allocator.destroy(self);
     }
 
-    pub fn nodeDestroy(self: *Prism, node: *c.pm_node_t) void {
-        c.pm_node_destroy(self.parser, node);
-    }
-
     pub fn unwrapString(node: *const c.pm_string_node_t) []const u8 {
-        // An empty literal such as `//` has no source pointer at all.
-        const src = c.pm_string_source(&node.unescaped) orelse return &.{};
-        return src[0..(c.pm_string_length(&node.unescaped))];
+        return stringBytes(&node.unescaped);
     }
 
     pub fn unwrapSymbol(node: *const c.pm_symbol_node_t) []const u8 {
-        // `:""` has no source pointer either.
-        const src = c.pm_string_source(&node.unescaped) orelse return &.{};
-        return src[0..(c.pm_string_length(&node.unescaped))];
+        return stringBytes(&node.unescaped);
     }
 };
+
+/// An empty literal such as `//` or `:""` has no source pointer at all.
+fn stringBytes(str: *const c.pm_string_t) []const u8 {
+    const src = c.pm_string_source(str) orelse return &.{};
+    return src[0..c.pm_string_length(str)];
+}
+
+/// The whole source being parsed.
+pub fn source(parser: *const c.pm_parser_t) []const u8 {
+    const start = c.pm_parser_start(parser);
+    return start[0 .. @intFromPtr(c.pm_parser_end(parser)) - @intFromPtr(start)];
+}
+
+/// The source text of a location.
+pub fn text(parser: *const c.pm_parser_t, loc: c.pm_location_t) []const u8 {
+    return source(parser)[loc.start..][0..loc.length];
+}
+
+pub fn locEnd(loc: c.pm_location_t) u32 {
+    return loc.start + loc.length;
+}
+
+/// The line `offset` is on, counting from the parse's first line.
+pub fn lineAt(parser: *const c.pm_parser_t, offset: u32) i32 {
+    return c.pm_line_offset_list_line_column(c.pm_parser_line_offsets(parser), offset, c.pm_parser_start_line(parser)).line;
+}
+
+pub fn constant(parser: *const c.pm_parser_t, id: c.pm_constant_id_t) []const u8 {
+    const cn = c.pm_parser_constant(parser, id);
+    return c.pm_constant_start(cn)[0..c.pm_constant_length(cn)];
+}
+
+/// Prism's own syntax error report, the text CRuby puts in a SyntaxError.
+pub fn errorsText(parser: *const c.pm_parser_t, allocator: std.mem.Allocator) ![]const u8 {
+    const buf = c.pm_buffer_new() orelse return error.OutOfMemory;
+    defer c.pm_buffer_free(buf);
+    _ = c.pm_errors_format(parser, buf, c.PM_ERRORS_FORMAT_PLAIN);
+    return try allocator.dupe(u8, c.pm_buffer_value(buf)[0..c.pm_buffer_length(buf)]);
+}
+
+/// Parse `src` and write Prism's own pretty-printed tree for it, the text Ruby's
+/// `Prism.parse(src).value.inspect` shows.
+pub fn printAst(allocator: std.mem.Allocator, src: []const u8, w: *std.Io.Writer) !void {
+    const p = try Prism.init(allocator, src, null);
+    defer p.deinit();
+    const root = p.parse();
+
+    const buf = c.pm_buffer_new() orelse return error.OutOfMemory;
+    defer c.pm_buffer_free(buf);
+    c.pm_prettyprint(buf, p.parser, root);
+    try w.writeAll(c.pm_buffer_value(buf)[0..c.pm_buffer_length(buf)]);
+}
 
 /// The encoding a parsed source was read in, settled by the time `parse`
 /// returns. Prism names its encodings the way `Encoding.find` does, so the
 /// registry answers without a second mapping to keep in step.
-/// Parse `src` and write Prism's own pretty-printed tree for it, the text Ruby's
-/// `Prism.parse(src).value.inspect` shows.
-pub fn printAst(allocator: std.mem.Allocator, src: []const u8, w: *std.Io.Writer) !void {
-    const p = try Prism.newParserCtx(allocator);
-    defer p.deinit();
-    p.init(src, src.len, null);
-    const root = p.parse();
-    defer p.nodeDestroy(root);
-
-    var buf: c.pm_buffer_t = undefined;
-    if (!c.pm_buffer_init(&buf)) return error.OutOfMemory;
-    defer c.pm_buffer_free(&buf);
-    c.pm_prettyprint(&buf, p.parser, root);
-    try w.writeAll(c.pm_buffer_value(&buf)[0..c.pm_buffer_length(&buf)]);
-}
-
 pub fn encodingIndexOf(parser: *const c.pm_parser_t) encoding.Index {
-    return encoding.fromName(std.mem.span(parser.encoding.*.name)) orelse .utf_8;
+    return encoding.fromName(std.mem.span(c.pm_parser_encoding_name(parser))) orelse .utf_8;
 }
 
 pub fn pmNewScopeNode(node: *const c.pm_node_t) !pm_scope_node_t {
@@ -157,17 +218,14 @@ pub fn pmNewScopeNode(node: *const c.pm_node_t) !pm_scope_node_t {
 
 test "parse nothing" {
     // Make sure there's no memory leak
-    const parser = try Prism.newParserCtx(std.testing.allocator);
+    const parser = try Prism.init(std.testing.allocator, "", null);
     defer parser.deinit();
 }
 
 test "parse something" {
-    const parser = try Prism.newParserCtx(std.testing.allocator);
+    const parser = try Prism.init(std.testing.allocator, "5 + 7", null);
     defer parser.deinit();
-    const code = "5 + 7";
-    parser.init(code, code.len, null);
     const root = parser.parse();
-    defer parser.nodeDestroy(root);
     try std.testing.expectEqual(root.type, c.PM_PROGRAM_NODE);
 }
 
@@ -182,57 +240,45 @@ test "every encoding prism can parse in is one we know" {
 }
 
 test "a magic comment sets the source encoding" {
-    const parser = try Prism.newParserCtx(std.testing.allocator);
+    const parser = try Prism.init(std.testing.allocator, "# encoding: iso-8859-1\nx = 1\n", null);
     defer parser.deinit();
-    const code = "# encoding: iso-8859-1\nx = 1\n";
-    parser.init(code, code.len, null);
-    const root = parser.parse();
-    defer parser.nodeDestroy(root);
+    _ = parser.parse();
     try std.testing.expectEqual(encoding.Index.iso_8859_1, parser.encodingIndex());
 }
 
 test "a source with no magic comment is UTF-8" {
-    const parser = try Prism.newParserCtx(std.testing.allocator);
+    const parser = try Prism.init(std.testing.allocator, "x = 1\n", null);
     defer parser.deinit();
-    const code = "x = 1\n";
-    parser.init(code, code.len, null);
-    const root = parser.parse();
-    defer parser.nodeDestroy(root);
+    _ = parser.parse();
     try std.testing.expectEqual(encoding.Index.utf_8, parser.encodingIndex());
-}
-
-/// The source text of a location (into the parser's buffer).
-fn locText(loc: c.pm_location_t) []const u8 {
-    const s: [*]const u8 = @ptrCast(loc.start);
-    return s[0..(@intFromPtr(loc.end) - @intFromPtr(s))];
 }
 
 /// The first `def NAME` reachable from `node`, descending program/class/module
 /// bodies. Enough to find a method in a builtin; not a general visitor.
-fn findDefNamed(node: ?*const c.pm_node_t, name: []const u8) ?*const c.pm_def_node_t {
+fn findDefNamed(parser: *const c.pm_parser_t, node: ?*const c.pm_node_t, name: []const u8) ?*const c.pm_def_node_t {
     const n = node orelse return null;
     switch (n.type) {
         c.PM_DEF_NODE => {
             const d: *const c.pm_def_node_t = @ptrCast(@alignCast(n));
-            return if (std.mem.eql(u8, locText(d.name_loc), name)) d else null;
+            return if (std.mem.eql(u8, text(parser, d.name_loc), name)) d else null;
         },
         c.PM_PROGRAM_NODE => {
             const p: *const c.pm_program_node_t = @ptrCast(@alignCast(n));
-            return findDefNamed(@ptrCast(p.statements), name);
+            return findDefNamed(parser, @ptrCast(p.statements), name);
         },
         c.PM_CLASS_NODE => {
             const cl: *const c.pm_class_node_t = @ptrCast(@alignCast(n));
-            return findDefNamed(@ptrCast(cl.body), name);
+            return findDefNamed(parser, @ptrCast(cl.body), name);
         },
         c.PM_MODULE_NODE => {
             const m: *const c.pm_module_node_t = @ptrCast(@alignCast(n));
-            return findDefNamed(@ptrCast(m.body), name);
+            return findDefNamed(parser, @ptrCast(m.body), name);
         },
         c.PM_STATEMENTS_NODE => {
             const s: *const c.pm_statements_node_t = @ptrCast(@alignCast(n));
             var i: usize = 0;
             while (i < s.body.size) : (i += 1) {
-                if (findDefNamed(@ptrCast(s.body.nodes[i]), name)) |d| return d;
+                if (findDefNamed(parser, @ptrCast(s.body.nodes[i]), name)) |d| return d;
             }
             return null;
         },
@@ -240,27 +286,25 @@ fn findDefNamed(node: ?*const c.pm_node_t, name: []const u8) ?*const c.pm_def_no
     }
 }
 
-/// A comment prism collected while parsing. `text` (and the bounds) point into
-/// the same source buffer as every node's `location`, so a comment can be joined
-/// to a node by comparing offsets — see `precedingComment`.
+/// A comment prism collected while parsing. Its bounds are offsets into the same
+/// source as every node's `location`, so a comment can be joined to a node by
+/// comparing them — see `precedingComment`.
 pub const Comment = struct {
     text: []const u8, // includes the leading `#` (or the whole `=begin`..`=end`)
-    start: [*]const u8,
-    end: [*]const u8,
+    start: u32,
+    end: u32,
     kind: c.pm_comment_type_t, // PM_COMMENT_INLINE | PM_COMMENT_EMBDOC
 };
 
 /// The nearest comment ending at or before `offset`, whatever lies between.
-fn commentEndingBefore(parser: *const c.pm_parser_t, offset: usize) ?Comment {
+fn commentEndingBefore(parser: *const c.pm_parser_t, offset: u32) ?Comment {
     var best: ?Comment = null;
-    var it: ?*c.pm_list_node_t = parser.comment_list.head;
-    while (it) |ln| : (it = ln.next) {
-        const cm: *c.pm_comment_t = @ptrCast(ln); // the list node is the first field
-        const end = @intFromPtr(cm.location.end);
-        if (end <= offset and (best == null or end > @intFromPtr(best.?.end))) {
-            const s: [*]const u8 = @ptrCast(cm.location.start);
-            const e: [*]const u8 = @ptrCast(cm.location.end);
-            best = .{ .text = s[0..(end - @intFromPtr(s))], .start = s, .end = e, .kind = cm.type };
+    var it = c.pm_parser_comments_first(parser);
+    while (it) |cm| : (it = c.pm_comment_next(cm)) {
+        const loc = c.pm_comment_location(cm);
+        const end = locEnd(loc);
+        if (end <= offset and (best == null or end > best.?.end)) {
+            best = .{ .text = text(parser, loc), .start = loc.start, .end = end, .kind = c.pm_comment_type(cm) };
         }
     }
     return best;
@@ -268,8 +312,8 @@ fn commentEndingBefore(parser: *const c.pm_parser_t, offset: usize) ?Comment {
 
 /// Whether `from` reaches `offset` through whitespace alone — what makes a
 /// comment *leading* rather than just earlier in the file.
-fn onlyBlankUntil(from: [*]const u8, offset: usize) bool {
-    for (from[0..(offset - @intFromPtr(from))]) |ch| switch (ch) {
+fn onlyBlankUntil(parser: *const c.pm_parser_t, from: u32, offset: u32) bool {
+    for (source(parser)[from..offset]) |ch| switch (ch) {
         ' ', '\t', '\r', '\n' => {},
         else => return false,
     };
@@ -277,9 +321,9 @@ fn onlyBlankUntil(from: [*]const u8, offset: usize) bool {
 }
 
 pub fn precedingComment(parser: *const c.pm_parser_t, node: *const c.pm_node_t) ?Comment {
-    const node_start = @intFromPtr(node.location.start);
+    const node_start = node.location.start;
     const b = commentEndingBefore(parser, node_start) orelse return null;
-    return if (onlyBlankUntil(b.end, node_start)) b else null;
+    return if (onlyBlankUntil(parser, b.end, node_start)) b else null;
 }
 
 /// The run of comments directly above a node, nearest first.
@@ -291,18 +335,18 @@ pub fn precedingComment(parser: *const c.pm_parser_t, node: *const c.pm_node_t) 
 /// took away its `self` guard, and with it every fold that guard was buying.
 pub const LeadingComments = struct {
     parser: *const c.pm_parser_t,
-    at: usize,
+    at: u32,
 
     pub fn next(self: *LeadingComments) ?Comment {
         const cm = commentEndingBefore(self.parser, self.at) orelse return null;
-        if (!onlyBlankUntil(cm.end, self.at)) return null;
-        self.at = @intFromPtr(cm.start);
+        if (!onlyBlankUntil(self.parser, cm.end, self.at)) return null;
+        self.at = cm.start;
         return cm;
     }
 };
 
 pub fn leadingComments(parser: *const c.pm_parser_t, node: *const c.pm_node_t) LeadingComments {
-    return .{ .parser = parser, .at = @intFromPtr(node.location.start) };
+    return .{ .parser = parser, .at = node.location.start };
 }
 
 /// Pull the type out of an rbs-inline self annotation: `# @rbs self: <Type>`.
@@ -327,13 +371,11 @@ pub fn annotatedSelfType(parser: *const c.pm_parser_t, node: *const c.pm_node_t)
 test "extract the rbs-inline self type on Array#each" {
     const src = @embedFile("../builtin/array.rb");
 
-    const parser = try Prism.newParserCtx(std.testing.allocator);
+    const parser = try Prism.init(std.testing.allocator, src, null);
     defer parser.deinit();
-    parser.init(src, src.len, null);
     const root = parser.parse();
-    defer parser.nodeDestroy(root);
 
-    const each = findDefNamed(root, "each") orelse return error.DefNotFound;
+    const each = findDefNamed(parser.parser, root, "each") orelse return error.DefNotFound;
 
     const self_type = annotatedSelfType(parser.parser, &each.base) orelse return error.NoRbsSelf;
     try std.testing.expectEqualStrings("Array", self_type);
