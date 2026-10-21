@@ -12,6 +12,8 @@ The virtual machine uses registers and a register transfer language.
 The compiler is an optimizing compiler, so it takes more liberties with Ruby than CRuby's YARV compiler.
 
 I pretty much wrote this so I could mess around with compiler techniques before implementing them in ZJIT.
+The goal of this project is to have fun hacking on a Ruby implementation in Zig.
+If I can make it faster than CRuby, that's great, but I'm just doing this to have fun and learn things.
 
 ## Compiling and Running Tests
 
@@ -53,6 +55,9 @@ ZRuby also has a "compile" command that will output HIR, LIR, and control flow g
 ZRuby has a bytecode interpreter that uses a stack and registers with an RTL representation for instructions.
 When possible, the interpreter tries to emulate a real CPU, so registers are reused between frames (unlike Lua).
 
+The interpreter uses 22 registers (16 allocatable, 8 scratch), all of them are caller saved (at the moment).
+I may add caller saved registers at some point, I just haven't bothered for now.
+
 Instructions are fixed width, 64 bit integers.
 
 ### Compiler
@@ -82,6 +87,74 @@ end
 `tool/gentypes/main.zig` parses them at build time, with the C RBS parser from the `rbs` submodule, and emits the table the lattice uses.
 
 All methods in the builtin classes should have RBS comments.
+
+If you add types to your code, they will be enforced at runtime.
+For example, the following code will raise an exception:
+
+```ruby
+class Person
+  #: () -> String
+  def name
+    123
+  end
+end
+
+Person.new.name
+```
+
+If you declare parameter types and return types, they will be enforced.
+If you don't declare types, then it behaves like normal Ruby and nothing is enforced.
+
+You can specify that certain methods can't be monkeypatched by using `@frozen`.
+For example the following code will raise an exception when you try to redefine the `name` method:
+
+```ruby
+class Person
+  # @frozen
+  #: () -> String
+  def name
+    "Aaron"
+  end
+end
+
+class Person
+  def name # boom!
+  end
+end
+```
+
+You can also specify that subclasses are not allowed to implement certain methods by using the `@final` directive.
+For example the following code will raise an exception:
+
+```ruby
+class Person
+  # @final
+  #: () -> String
+  def name
+    "Aaron"
+  end
+end
+
+class Neat < Person
+  def name # boom
+  end
+end
+```
+
+### Monkey Patch Restrictions
+
+I want to do some optimization that CRuby can't do, so I don't allow certain methods to be monkey patched by default.
+For example, `Integer#+` can't be monkey patched:
+
+```ruby
+class Integer
+  def + _ # boom
+    15
+  end
+end
+```
+
+If you really want to redefine built-ins, you can, but you have to pass an environment variable to do so (`ZRUBY_ALLOW_REDEF=1`).
 
 ### GC
 
