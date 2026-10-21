@@ -55,26 +55,26 @@ pub const RNumeric = struct {
     pub fn intPlus(rt: *Runtime, recv: Value, a: Value) Error!Value {
         if (recv.isFixnum() and a.isFixnum()) return boxInt(rt, @as(i128, recv.toInt()) + a.toInt());
         if (a.isInteger()) return bignum.plus(rt, recv, a);
-        if (a.isFlonum()) return newFloat(intToF64(recv) + a.flonumToDouble());
+        if (a.isFloat()) return newFloat(rt, intToF64(recv) + a.floatValue());
         return coerceBin(rt, recv, a, "+", "Integer");
     }
 
     pub fn intMinus(rt: *Runtime, recv: Value, a: Value) Error!Value {
         if (recv.isFixnum() and a.isFixnum()) return boxInt(rt, @as(i128, recv.toInt()) - a.toInt());
         if (a.isInteger()) return bignum.minus(rt, recv, a);
-        if (a.isFlonum()) return newFloat(intToF64(recv) - a.flonumToDouble());
+        if (a.isFloat()) return newFloat(rt, intToF64(recv) - a.floatValue());
         return coerceBin(rt, recv, a, "-", "Integer");
     }
 
     pub fn intMul(rt: *Runtime, recv: Value, a: Value) Error!Value {
         if (recv.isFixnum() and a.isFixnum()) return boxInt(rt, @as(i128, recv.toInt()) * a.toInt());
         if (a.isInteger()) return bignum.mul(rt, recv, a);
-        if (a.isFlonum()) return newFloat(intToF64(recv) * a.flonumToDouble());
+        if (a.isFloat()) return newFloat(rt, intToF64(recv) * a.floatValue());
         return coerceBin(rt, recv, a, "*", "Integer");
     }
 
     pub fn intDiv(rt: *Runtime, recv: Value, a: Value) Error!Value {
-        if (a.isFlonum()) return newFloat(intToF64(recv) / a.flonumToDouble());
+        if (a.isFloat()) return newFloat(rt, intToF64(recv) / a.floatValue());
         if (!a.isInteger()) return coerceBin(rt, recv, a, "/", "Integer");
         if (a == Value.fromInt(0)) return zeroDivision(rt);
         if (recv.isFixnum() and a.isFixnum()) return boxInt(rt, @divFloor(@as(i128, recv.toInt()), a.toInt()));
@@ -82,10 +82,10 @@ pub const RNumeric = struct {
     }
 
     fn intMod(rt: *Runtime, recv: Value, a: Value) Error!Value {
-        if (a.isFlonum()) {
-            const d = a.flonumToDouble();
+        if (a.isFloat()) {
+            const d = a.floatValue();
             if (d == 0) return zeroDivision(rt);
-            return newFloat(floatMod(intToF64(recv), d));
+            return newFloat(rt, floatMod(intToF64(recv), d));
         }
         if (!a.isInteger()) return coerceBin(rt, recv, a, "%", "Integer");
         if (a == Value.fromInt(0)) return zeroDivision(rt);
@@ -98,14 +98,14 @@ pub const RNumeric = struct {
     fn intCompare(rt: *Runtime, recv: Value, a: Value) Error!?std.math.Order {
         if (recv.isFixnum() and a.isFixnum()) return std.math.order(recv.toInt(), a.toInt());
         if (a.isInteger()) return bignum.cmp(recv, a);
-        return bignum.cmpFloat(rt, recv, a.flonumToDouble());
+        return bignum.cmpFloat(rt, recv, a.floatValue());
     }
 
     /// `a <=> b` for two Integers or Floats, null when they are unordered.
     pub fn compare(rt: *Runtime, a: Value, b: Value) Error!?std.math.Order {
         if (a.isInteger()) return intCompare(rt, a, b);
-        if (b.isInteger()) return if (try bignum.cmpFloat(rt, b, a.flonumToDouble())) |o| o.invert() else null;
-        return std.math.order(a.flonumToDouble(), b.flonumToDouble());
+        if (b.isInteger()) return if (try bignum.cmpFloat(rt, b, a.floatValue())) |o| o.invert() else null;
+        return std.math.order(a.floatValue(), b.floatValue());
     }
 
     fn intLt(rt: *Runtime, recv: Value, a: Value) Error!Value {
@@ -121,7 +121,7 @@ pub const RNumeric = struct {
     fn intEq(rt: *Runtime, recv: Value, a: Value) Error!Value {
         if (recv.isFixnum() and a.isFixnum()) return Value.fromBool(recv == a);
         if (a.isInteger()) return Value.fromBool(bignum.cmp(recv, a) == .eq);
-        if (a.isFlonum()) return Value.fromBool(try bignum.cmpFloat(rt, recv, a.flonumToDouble()) == .eq);
+        if (a.isFloat()) return Value.fromBool(try bignum.cmpFloat(rt, recv, a.floatValue()) == .eq);
         return reverseEq(rt, recv, a);
     }
 
@@ -181,7 +181,7 @@ pub const RNumeric = struct {
     }
 
     fn intPow(rt: *Runtime, recv: Value, a: Value) Error!Value {
-        if (a.isFlonum()) return newFloat(std.math.pow(f64, intToF64(recv), a.flonumToDouble()));
+        if (a.isFloat()) return newFloat(rt, std.math.pow(f64, intToF64(recv), a.floatValue()));
         if (!a.isInteger()) return coerceBin(rt, recv, a, "**", "Integer");
 
         // In CRuby's `fix_pow` order: 1 and -1 stay Integers even under a negative
@@ -222,8 +222,8 @@ pub const RNumeric = struct {
         return if (v.isFixnum()) v.toInt() < 0 else v.cast(RBignum).isNegative();
     }
 
-    fn intToF(_: *Runtime, recv: Value) Error!Value {
-        return newFloat(intToF64(recv));
+    fn intToF(rt: *Runtime, recv: Value) Error!Value {
+        return newFloat(rt, intToF64(recv));
     }
 
     pub fn builtinInt2Str(rt: *Runtime, recv: Value, base_arg: Value) Error!Value {
@@ -264,9 +264,9 @@ pub const RNumeric = struct {
     /// toward zero; `to_int` on any other object is not honored here yet.
     fn shiftWidth(rt: *Runtime, a: Value) Error!i64 {
         if (a.isFixnum()) return a.toInt();
-        if (a.isFlonum()) {
+        if (a.isFloat()) {
             // A flonum is always finite, and nothing that size could be held anyway.
-            const d = @trunc(a.flonumToDouble());
+            const d = @trunc(a.floatValue());
             if (@abs(d) >= 0x1p62) return error.OutOfMemory;
             return @intFromFloat(d);
         }
@@ -288,11 +288,11 @@ pub const RNumeric = struct {
             }
             return rt.raiseWith(rt.eRangeError, "bignum too big to convert into 'long'");
         }
-        if (v.isFlonum()) {
-            const d = @trunc(v.flonumToDouble());
+        if (v.isFloat()) {
+            const d = @trunc(v.floatValue());
             if (d >= -0x1p63 and d < 0x1p63) return @intFromFloat(d);
             var buf: [66]u8 = undefined;
-            return rt.raisef(rt.eRangeError, "float {s} out of range of integer", .{formatFloat(&buf, v.flonumToDouble())});
+            return rt.raisef(rt.eRangeError, "float {s} out of range of integer", .{formatFloat(&buf, v.floatValue())});
         }
         return conversionError(rt, v);
     }
@@ -318,41 +318,41 @@ pub const RNumeric = struct {
 
     fn floatPlus(rt: *Runtime, recv: Value, a: Value) Error!Value {
         if (!isReal(a)) return coerceBin(rt, recv, a, "+", "Float");
-        return newFloat(recv.flonumToDouble() + realToF64(a));
+        return newFloat(rt, recv.floatValue() + realToF64(a));
     }
 
     fn floatMinus(rt: *Runtime, recv: Value, a: Value) Error!Value {
         if (!isReal(a)) return coerceBin(rt, recv, a, "-", "Float");
-        return newFloat(recv.flonumToDouble() - realToF64(a));
+        return newFloat(rt, recv.floatValue() - realToF64(a));
     }
 
     fn floatMul(rt: *Runtime, recv: Value, a: Value) Error!Value {
         if (!isReal(a)) return coerceBin(rt, recv, a, "*", "Float");
-        return newFloat(recv.flonumToDouble() * realToF64(a));
+        return newFloat(rt, recv.floatValue() * realToF64(a));
     }
 
     fn floatDiv(rt: *Runtime, recv: Value, a: Value) Error!Value {
         if (!isReal(a)) return coerceBin(rt, recv, a, "/", "Float");
-        return newFloat(recv.flonumToDouble() / realToF64(a));
+        return newFloat(rt, recv.floatValue() / realToF64(a));
     }
 
     fn floatEq(rt: *Runtime, recv: Value, a: Value) Error!Value {
-        if (a.isFlonum()) return Value.fromBool(recv.flonumToDouble() == a.flonumToDouble());
-        if (a.isInteger()) return Value.fromBool(try bignum.cmpFloat(rt, a, recv.flonumToDouble()) == .eq);
+        if (a.isFloat()) return Value.fromBool(recv.floatValue() == a.floatValue());
+        if (a.isInteger()) return Value.fromBool(try bignum.cmpFloat(rt, a, recv.floatValue()) == .eq);
         return reverseEq(rt, recv, a);
     }
 
     // Against an Integer, exactly, from the Integer's side: `d < i` is `i > d`.
     fn floatLt(rt: *Runtime, recv: Value, a: Value) Error!Value {
-        if (a.isInteger()) return Value.fromBool(try bignum.cmpFloat(rt, a, recv.flonumToDouble()) == .gt);
-        if (!a.isFlonum()) return coerceRelop(rt, recv, a, "<", "Float");
-        return Value.fromBool(recv.flonumToDouble() < a.flonumToDouble());
+        if (a.isInteger()) return Value.fromBool(try bignum.cmpFloat(rt, a, recv.floatValue()) == .gt);
+        if (!a.isFloat()) return coerceRelop(rt, recv, a, "<", "Float");
+        return Value.fromBool(recv.floatValue() < a.floatValue());
     }
 
     fn floatGt(rt: *Runtime, recv: Value, a: Value) Error!Value {
-        if (a.isInteger()) return Value.fromBool(try bignum.cmpFloat(rt, a, recv.flonumToDouble()) == .lt);
-        if (!a.isFlonum()) return coerceRelop(rt, recv, a, ">", "Float");
-        return Value.fromBool(recv.flonumToDouble() > a.flonumToDouble());
+        if (a.isInteger()) return Value.fromBool(try bignum.cmpFloat(rt, a, recv.floatValue()) == .lt);
+        if (!a.isFloat()) return coerceRelop(rt, recv, a, ">", "Float");
+        return Value.fromBool(recv.floatValue() > a.floatValue());
     }
 
     /// CRuby answers a Complex for a negative base raised to a fractional power
@@ -360,30 +360,69 @@ pub const RNumeric = struct {
     /// arrives at `newFloat`'s seam instead.
     fn floatPow(rt: *Runtime, recv: Value, a: Value) Error!Value {
         if (!isReal(a)) return coerceBin(rt, recv, a, "**", "Float");
-        return newFloat(std.math.pow(f64, recv.flonumToDouble(), realToF64(a)));
+        return newFloat(rt, std.math.pow(f64, recv.floatValue(), realToF64(a)));
     }
 
     fn floatToS(rt: *Runtime, recv: Value) Error!Value {
         // `newString` copies, so the stack buffer is fine to hand it.
         var buf: [66]u8 = undefined;
-        return rt.newString(formatFloat(&buf, recv.flonumToDouble()));
+        return rt.newString(formatFloat(&buf, recv.floatValue()));
     }
 
-    /// Ruby's Float#to_s: the shortest round-tripping decimal, always with a decimal
-    /// point (`1.0`, not `1`).
+    /// Ruby's Float#to_s, CRuby's `flo_to_s`: the shortest round-tripping digits, in
+    /// fixed notation when the point falls inside them or close by, with an exponent
+    /// otherwise, always with a digit after the point.
     pub fn formatFloat(buf: *[66]u8, d: f64) []const u8 {
-        const s = std.fmt.bufPrint(buf[0..64], "{d}", .{d}) catch unreachable;
-        if (std.mem.indexOfAny(u8, s, ".eEni") == null) {
-            buf[s.len] = '.';
-            buf[s.len + 1] = '0';
-            return buf[0 .. s.len + 2];
+        if (std.math.isNan(d)) return "NaN";
+        if (std.math.isInf(d)) return if (d < 0) "-Infinity" else "Infinity";
+
+        // `{e}` gives the shortest digits as `D.DDDDeX`; split them from the exponent.
+        var sci_buf: [40]u8 = undefined;
+        const sci = std.fmt.bufPrint(&sci_buf, "{e}", .{@abs(d)}) catch unreachable;
+        const e_at = std.mem.indexOfScalar(u8, sci, 'e').?;
+        var digit_buf: [20]u8 = undefined;
+        var n: usize = 0;
+        for (sci[0..e_at]) |ch| if (ch != '.') {
+            digit_buf[n] = ch;
+            n += 1;
+        };
+        while (n > 1 and digit_buf[n - 1] == '0') n -= 1;
+        const digits = digit_buf[0..n];
+        const exp = std.fmt.parseInt(i32, sci[e_at + 1 ..], 10) catch unreachable;
+        // Where the point goes, counted in digits from the left.
+        const decpt = exp + 1;
+
+        var w: std.Io.Writer = .fixed(buf);
+        if (std.math.signbit(d)) w.writeByte('-') catch unreachable;
+        if (decpt > 0 and decpt < digits.len) {
+            const point: usize = @intCast(decpt);
+            w.print("{s}.{s}", .{ digits[0..point], digits[point..] }) catch unreachable;
+        } else if (decpt > 0 and decpt <= 15) {
+            w.writeAll(digits) catch unreachable;
+            w.splatByteAll('0', @as(usize, @intCast(decpt)) - digits.len) catch unreachable;
+            w.writeAll(".0") catch unreachable;
+        } else if (decpt <= 0 and decpt > -4) {
+            w.writeAll("0.") catch unreachable;
+            w.splatByteAll('0', @intCast(-decpt)) catch unreachable;
+            w.writeAll(digits) catch unreachable;
+        } else {
+            w.print("{c}.{s}e{c}{d:0>2}", .{
+                digits[0],
+                if (digits.len > 1) digits[1..] else "0",
+                @as(u8, if (decpt - 1 < 0) '-' else '+'),
+                @abs(decpt - 1),
+            }) catch unreachable;
         }
-        return s;
+        return w.buffered();
     }
 
     fn floatToI(rt: *Runtime, recv: Value) Error!Value {
-        // A flonum is always finite, so there is no Infinity or NaN to refuse.
-        return bignum.fromF64(rt, recv.flonumToDouble());
+        const d = recv.floatValue();
+        if (std.math.isNan(d) or std.math.isInf(d)) {
+            var buf: [66]u8 = undefined;
+            return rt.raiseWith(rt.eFloatDomainError, formatFloat(&buf, d));
+        }
+        return bignum.fromF64(rt, d);
     }
 
     // ---- shared numeric helpers ----
@@ -395,11 +434,11 @@ pub const RNumeric = struct {
     /// An Integer or a Float: what these natives do arithmetic on themselves.
     /// Anything else is asked to `coerce`.
     fn isReal(v: Value) bool {
-        return v.isInteger() or v.isFlonum();
+        return v.isInteger() or v.isFloat();
     }
 
     fn realToF64(v: Value) f64 {
-        return if (v.isFlonum()) v.flonumToDouble() else intToF64(v);
+        return if (v.isFloat()) v.floatValue() else intToF64(v);
     }
 
     fn coerceBin(rt: *Runtime, recv: Value, a: Value, comptime op: []const u8, comptime into: []const u8) Error!Value {
@@ -471,11 +510,29 @@ pub const RNumeric = struct {
         return RBignum.fromI128(rt, x);
     }
 
-    /// A Float result. Falls back to `NotImplemented` for magnitudes outside the
-    /// immediate flonum band (very large/small, and Infinity/NaN) — the seam
-    /// where a boxed `RFloat` will slot in.
-    pub fn newFloat(d: f64) Error!Value {
-        return Value.flonumFromDouble(d) orelse error.NotImplemented;
+    /// A Float: a flonum when `d` fits one, else a boxed `RFloat`.
+    pub fn newFloat(rt: *Runtime, d: f64) Error!Value {
+        return Value.flonumFromDouble(d) orelse RFloat.init(rt, d);
+    }
+};
+
+/// A Float a flonum can't hold: subnormals, -0.0, the largest and smallest
+/// magnitudes, Infinity and NaN. Frozen, like every Float.
+pub const RFloat = extern struct {
+    header: object.ObjectHeader,
+    value: f64,
+
+    pub fn init(rt: *Runtime, d: f64) Error!Value {
+        const words = try rt.heap.allocCell(@sizeOf(RFloat));
+        const obj: *RFloat = @ptrCast(words.ptr);
+        obj.* = .{
+            // Read only now: the allocation above can move the class.
+            .header = .{ .bits = .{ .layout = .float }, .class = rt.cFloat },
+            .value = d,
+        };
+        const v = Value.fromHeapPtr(obj);
+        v.freeze();
+        return v;
     }
 };
 

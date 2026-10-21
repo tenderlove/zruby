@@ -32,8 +32,8 @@ pub fn describe(rt: *Runtime, buf: *[128]u8, b: Value) []const u8 {
         "false"
     else if (b.isFixnum())
         std.fmt.bufPrint(buf, "{d}", .{b.toInt()}) catch unreachable
-    else if (b.isFlonum())
-        RNumeric.formatFloat(buf[0..66], b.flonumToDouble())
+    else if (b.isFloat())
+        RNumeric.formatFloat(buf[0..66], b.floatValue())
     else if (b.isSymbol())
         std.fmt.bufPrint(buf, ":{s}", .{rt.symbols.nameOf(b.toSymbolId())}) catch rt.symbols.nameOf(b.toSymbolId())
     else

@@ -12,6 +12,7 @@ const coderange_mod = @import("encoding/coderange.zig");
 const CodeRange = coderange_mod.CodeRange;
 const RClass = @import("class.zig").RClass;
 const RString = @import("string.zig").RString;
+const RFloat = @import("numeric.zig").RFloat;
 
 /// A Ruby value packed into a single machine word (a tagged pointer).
 ///
@@ -139,6 +140,17 @@ pub const Value = enum(u64) {
 
     pub inline fn isIClass(self: Value) bool {
         return self.isHeapObject() and self.header().bits.layout == .iclass;
+    }
+
+    /// A flonum or a boxed `RFloat`: what Ruby calls a `Float`.
+    pub inline fn isFloat(self: Value) bool {
+        return self.isFlonum() or (self.isHeapObject() and self.header().bits.layout == .float);
+    }
+
+    /// The double a Float holds, whichever form it is in.
+    pub inline fn floatValue(self: Value) f64 {
+        if (self.isFlonum()) return self.flonumToDouble();
+        return self.cast(RFloat).value;
     }
 
     pub inline fn isBignum(self: Value) bool {

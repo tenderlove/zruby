@@ -112,7 +112,7 @@ fn nextArg(rt: *Runtime, args: []const Value, argi: *usize) Error!Value {
 fn nextInteger(rt: *Runtime, args: []const Value, argi: *usize) Error!Value {
     const v = try nextArg(rt, args, argi);
     if (v.isInteger()) return v;
-    if (v.isFlonum()) return bignum.fromF64(rt, v.flonumToDouble());
+    if (v.isFloat()) return bignum.fromF64(rt, v.floatValue());
     return rt.raisef(rt.eTypeError, "can't convert {s} into Integer", .{rt.nameOfClassOf(v)});
 }
 
@@ -254,7 +254,7 @@ fn buildSpec(buf: []u8, conv: u8, flags: Flags, width: ?usize, prec: ?usize) [*:
 /// A `%f` argument as a double. CRuby converts through `Float()`, which takes any
 /// numeric; only the two immediate kinds reach here so far.
 fn floatArg(rt: *Runtime, v: Value) Error!f64 {
-    if (v.isFlonum()) return v.flonumToDouble();
+    if (v.isFloat()) return v.floatValue();
     if (v.isFixnum()) return @floatFromInt(v.toInt());
     return rt.raisef(rt.eTypeError, "can't convert {s} into Float", .{rt.nameOfClassOf(v)});
 }
@@ -282,7 +282,7 @@ fn stringBytes(rt: *Runtime, v: Value, scratch: []u8) Error![]const u8 {
     if (v.isString()) return v.cast(RString).slice();
     if (v.isSymbol()) return rt.symbols.nameOf(v.toSymbolId());
     if (v.isFixnum()) return std.fmt.bufPrint(scratch, "{d}", .{v.toInt()}) catch unreachable;
-    if (v.isFlonum()) return std.fmt.bufPrint(scratch, "{d}", .{v.flonumToDouble()}) catch unreachable;
+    if (v.isFloat()) return std.fmt.bufPrint(scratch, "{d}", .{v.floatValue()}) catch unreachable;
     return switch (v) {
         .qnil => "",
         .qtrue => "true",

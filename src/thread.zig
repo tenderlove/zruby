@@ -272,10 +272,10 @@ pub const RProcess = struct {
             .millisecond => RNumeric.boxInt(rt, @divFloor(ns, std.time.ns_per_ms)),
             .microsecond => RNumeric.boxInt(rt, @divFloor(ns, std.time.ns_per_us)),
             .nanosecond => RNumeric.boxInt(rt, ns),
-            .float_second => RNumeric.newFloat(@as(f64, @floatFromInt(sec)) +
+            .float_second => RNumeric.newFloat(rt, @as(f64, @floatFromInt(sec)) +
                 @as(f64, @floatFromInt(ts.nsec)) / std.time.ns_per_s),
-            .float_millisecond => RNumeric.newFloat(@as(f64, @floatFromInt(ns)) / std.time.ns_per_ms),
-            .float_microsecond => RNumeric.newFloat(@as(f64, @floatFromInt(ns)) / std.time.ns_per_us),
+            .float_millisecond => RNumeric.newFloat(rt, @as(f64, @floatFromInt(ns)) / std.time.ns_per_ms),
+            .float_microsecond => RNumeric.newFloat(rt, @as(f64, @floatFromInt(ns)) / std.time.ns_per_us),
         };
     }
 

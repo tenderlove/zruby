@@ -90,7 +90,7 @@ fn number(rt: *Runtime, error_class: Value, bytes: []const u8) Error!Value {
         if (std.fmt.parseInt(i128, bytes, 10)) |n| return RNumeric.boxInt(rt, n) else |_| {}
     }
     const d = std.fmt.parseFloat(f64, bytes) catch return rt.raisef(error_class, "bad number {s}", .{bytes});
-    return RNumeric.newFloat(d);
+    return RNumeric.newFloat(rt, d);
 }
 
 /// `ZRuby::JSON.generate`'s Primitive (`args = { value }`).
@@ -120,9 +120,9 @@ fn write(rt: *Runtime, jw: *std.json.Stringify, v: Value, depth: usize, problem:
     if (v.isTrue()) return jw.write(true);
     if (v.isFalse()) return jw.write(false);
     if (v.isFixnum()) return jw.write(v.toInt());
-    if (v.isFlonum()) {
+    if (v.isFloat()) {
         var buf: [66]u8 = undefined;
-        return jw.print("{s}", .{RNumeric.formatFloat(&buf, v.flonumToDouble())});
+        return jw.print("{s}", .{RNumeric.formatFloat(&buf, v.floatValue())});
     }
     if (v.isSymbol()) return jw.write(rt.id2name(v.toSymbolId()));
     if (v.isString()) return jw.write(v.cast(RString).slice());

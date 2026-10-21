@@ -210,6 +210,7 @@ pub const Runtime = struct {
     eRegexpError: Value = Value.absent,
     eIndexError: Value = Value.absent,
     eRangeError: Value = Value.absent,
+    eFloatDomainError: Value = Value.absent,
     eZeroDivisionError: Value = Value.absent,
     /// `Encoding::CompatibilityError` — nested, so it is defined in `encoding.zig`
     /// alongside the class it lives under.
@@ -352,6 +353,7 @@ pub const Runtime = struct {
         self.eNotImplementedError = try self.defineClass("NotImplementedError", self.eScriptError);
         self.eIndexError = try self.defineClass("IndexError", self.eStandardError);
         self.eRangeError = try self.defineClass("RangeError", self.eStandardError);
+        self.eFloatDomainError = try self.defineClass("FloatDomainError", self.eRangeError);
         self.eZeroDivisionError = try self.defineClass("ZeroDivisionError", self.eStandardError);
         self.eRegexpError = try self.defineClass("RegexpError", self.eStandardError);
 

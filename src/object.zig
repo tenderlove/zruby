@@ -20,6 +20,7 @@ const RIO = io.RIO;
 const RRegexp = @import("regexp.zig").RRegexp;
 const RMatchData = @import("regexp.zig").RMatchData;
 const RBignum = @import("bignum.zig").RBignum;
+const RFloat = @import("numeric.zig").RFloat;
 const RClass = class.RClass;
 const RArray = @import("array.zig").RArray;
 const RRange = @import("range.zig").RRange;
@@ -72,6 +73,7 @@ pub const Layout = enum(u8) {
     thread,
     bignum,
     weak_list,
+    float,
 };
 
 pub const Atom = enum {
@@ -811,6 +813,7 @@ fn baseSizeOf(v: Value) usize {
         .regexp => @sizeOf(RRegexp),
         .match_data => RMatchData.cellSize(v.cast(RMatchData).num_regs),
         .bignum => RBignum.cellSize(v.cast(RBignum).capa),
+        .float => @sizeOf(RFloat),
         // Variable-length like the buffers above: header + inline constant entries.
         // The type is private to `class.zig`, so the size comes from there.
         .const_table => class.constTableCellSize(v),
@@ -855,6 +858,7 @@ pub fn forEachReference(
         },
         .io => {}, // just an fd — no Ruby references
         .bignum => {}, // digits, inline
+        .float => {}, // the double, inline
         // The pattern source; the compiled `regex_t` is malloc'd, not a cell.
         .regexp => {
             const re = v.cast(RRegexp);
@@ -1062,7 +1066,7 @@ pub fn forEachWeakReference(
 
 pub fn finalize(v: Value) void {
     switch (v.header().bits.layout) {
-        .string, .array, .range, .array_buffer, .class, .module, .iclass, .const_table, .id_table, .hash, .set, .st_hash, .method, .method_def, .bound_method, .iseq, .call_info, .cref, .block, .object, .fields, .exception, .match_data, .thread, .bignum, .weak_list => {},
+        .string, .array, .range, .array_buffer, .class, .module, .iclass, .const_table, .id_table, .hash, .set, .st_hash, .method, .method_def, .bound_method, .iseq, .call_info, .cref, .block, .object, .fields, .exception, .match_data, .thread, .bignum, .weak_list, .float => {},
         .io => io.finalizeIO(v),
         .regexp => RRegexp.finalize(v),
         .data => RData.runFree(v),
