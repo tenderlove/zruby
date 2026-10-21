@@ -412,6 +412,33 @@ pub const VM = struct {
         }
     }
 
+    /// A proc's `return` to the top level can't go through a lambda made at the top
+    /// level too: `lambda { class A; $proc.call; end }.call` raises.
+    fn topLevelReturnBlocked(self: *VM, from_fp: usize, target: usize) bool {
+        const home = self.ec.stack[target + frame_method];
+        if (!home.isLayout(.method) or method_mod.codeIseq(home).cast(RISeq).is_method) return false;
+        var f = from_fp;
+        while (f > target) {
+            const running = self.ec.stack[f + frame_method];
+            if (running.isLayout(.block) and running.cast(RBlock).isLambda() and
+                self.homeFrame(running, from_fp) == target) return true;
+            f = @intCast(self.ec.stack[f + frame_prev_fp].toInt());
+        }
+        return false;
+    }
+
+    /// The frame a block's outermost level runs in, if it is still running.
+    fn homeFrame(self: *VM, blk: Value, from_fp: usize) ?usize {
+        var code = blk;
+        while (code.isLayout(.block)) {
+            const ep = code.cast(RBlock).ep;
+            const base = if (ep.isFixnum()) @as(usize, @intCast(ep.toInt())) else self.liveEnvBase(ep, from_fp) orelse return null;
+            code = self.ec.stack[base - frame_header_len + frame_method];
+            if (!code.isLayout(.block)) return base - frame_header_len;
+        }
+        return null;
+    }
+
     /// The frame a `break` in `blk`, running at `from_fp`, leaves: the call its
     /// creator passed it to, provided both are still running.
     fn breakTarget(self: *VM, from_fp: usize, blk: Value) ?usize {
@@ -3097,6 +3124,11 @@ pub const VM = struct {
                     }
                     break :blk env - frame_header_len;
                 };
+
+                if (!x.is_break and self.topLevelReturnBlocked(fp, target)) {
+                    try self.intoHandler(self.rt.raiseWith(self.rt.eLocalJumpError, "unexpected return"), cursor, entry_sp);
+                    continue :vm v.step(publish, pc);
+                }
 
                 if (self.crossesHandler(fp, pc, target, entry_sp)) {
                     try self.intoHandler(self.throwLeave(target, result), cursor, entry_sp);
