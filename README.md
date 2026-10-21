@@ -81,6 +81,8 @@ end
 
 `tool/gentypes/main.zig` parses them at build time, with the C RBS parser from the `rbs` submodule, and emits the table the lattice uses.
 
+All methods in the builtin classes should have RBS comments.
+
 ### GC
 
 As mentioned above, there is a dummy GC but also an MMTk integration too.
