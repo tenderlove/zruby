@@ -13,3 +13,13 @@ class Method
     to_s
   end
 end
+
+class Proc
+  #: (*untyped) { (*untyped) -> untyped } -> Proc
+  def self.new *args, &block
+    raise ArgumentError, "tried to create Proc object without a block" if block.nil?
+    obj = Primitive.rb_proc_new(self, block)
+    Primitive.send(obj, :initialize, *args)
+    obj
+  end
+end

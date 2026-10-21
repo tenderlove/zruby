@@ -19,6 +19,13 @@ pub const RArray = struct {
 
     const Self = @This();
 
+    // Called when the first IV is set to ensure the array is spilled
+    pub fn prepareFields(self: *RArray) void {
+        var word = self.header.shape();
+        word.layout = .spilled;
+        self.header.setShape(word);
+    }
+
     /// `Array.allocate`: an empty array belonging to the class it was handed.
     fn arrayAlloc(rt: *Runtime, class: Value) Error!Value {
         return RArray.init(rt, initial_cap, class);

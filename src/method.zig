@@ -175,6 +175,9 @@ pub const RMethod = struct {
     pub const no_name: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32)));
 
     header: ObjectHeader,
+    /// The `RFields` holding this object's ivars once it has any: the first word
+    /// past the header, where a spilled object keeps it.
+    fields: Value = .qnil,
     /// The def's bytecode, `absent` for a native: where `RBlock` keeps its own, so a
     /// frame's code is one load whichever of the two the frame holds. See `codeIseq`.
     iseq: Value,
@@ -185,8 +188,14 @@ pub const RMethod = struct {
     builtin: bool, // whether or not this is a "builtin" method
     lock: Lock = .none,
 
+    pub fn prepareFields(self: *RMethod, rt: *Runtime) Error!void {
+        try self.header.prepareSpilledFields(rt);
+    }
+
     comptime {
         std.debug.assert(@offsetOf(RMethod, "iseq") == @offsetOf(RBlock, "iseq"));
+        std.debug.assert(@offsetOf(RMethod, "fields") == @sizeOf(ObjectHeader));
+        std.debug.assert(@offsetOf(RBlock, "fields") == @sizeOf(ObjectHeader));
     }
 
     /// Both references are the caller's by-value copies, invisible to the collector,
@@ -454,6 +463,20 @@ pub fn primitiveInstanceExec(rt: *Runtime, obj: Value, blk: Value, args: Value) 
     return execUnder(rt, obj, blk, args, false);
 }
 
+/// `Primitive.rb_proc_new(klass, blk)`: `blk` as an instance of `klass`, which is
+/// `blk` itself when it already is one.
+pub fn primitiveProcNew(rt: *Runtime, klass: Value, blk: Value) Error!Value {
+    if (!blk.isLayout(.block)) return rt.raiseWith(rt.eArgumentError, "tried to create Proc object without a block");
+    if (blk.header().class == klass) return blk;
+    const scope = rt.newScope();
+    defer scope.release();
+    const b = scope.holdRef(blk);
+    const src = b.get().cast(RBlock);
+    const copy = try RBlock.init(rt, klass, src.iseq, src.cref, src.self, src.block, src.ep);
+    copy.cast(RBlock).header.bits.payload = b.get().cast(RBlock).header.bits.payload;
+    return copy;
+}
+
 /// `Primitive.rb_module_exec(mod, blk, args)`: `blk` run as if in `mod`'s body.
 pub fn primitiveModuleExec(rt: *Runtime, mod: Value, blk: Value, args: Value) Error!Value {
     return execUnder(rt, mod, blk, args, true);
@@ -465,11 +488,16 @@ pub fn primitiveCallerCref(rt: *Runtime) Error!Value {
 
 pub const RBlock = struct {
     header: ObjectHeader,
+    fields: Value = .qnil,
     iseq: Value,
     cref: Value,
     self: Value,
     block: Value,
     ep: Value,
+
+    pub fn prepareFields(self: *RBlock, rt: *Runtime) Error!void {
+        try self.header.prepareSpilledFields(rt);
+    }
 
     /// All references are the caller's by-value copies, invisible to the
     /// collector — held, then read back, the same shape as `RMethod.initISeq`.
@@ -724,4 +752,33 @@ test "instance_exec runs a block with another self, keeping its locals; def land
     try testing.expectEqualStrings(
         \\[[Foo, 42, :helper, :secret, 1, 2, 10], [true, 42], 5, 11, true, false, true, false, 8, [Foo, 7], [LocalJumpError, "no block given"], [RuntimeError, "boom"]]
     , v.cast(RString).slice());
+}
+
+test "Proc.new, Class.new and Module.new build new objects from a block" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // `Proc.new` hands back its block, or a copy of it when a subclass asks; an
+    // anonymous class or module takes the name of the constant it lands in, and its
+    // block runs as its body.
+    const v = try vm.evalString(mem,
+        \\class MyProc < Proc; end
+        \\pr = proc { :x }
+        \\mine = MyProc.new(&lambda { |a| a })
+        \\Named = Class.new(Array) { def hi = :hi }
+        \\Mod = Module.new { |m| def self.who = :mod }
+        \\no_block = begin
+        \\  Proc.new
+        \\rescue ArgumentError => e
+        \\  e.message
+        \\end
+        \\[
+        \\  Proc.new { |a, *b| [a, b] }.call(1, 2), Proc.new(&pr).equal?(pr),
+        \\  mine.class, mine.lambda?, mine.call(3),
+        \\  Named.name, Named.superclass, Named.new.hi, Mod.name, Mod.who,
+        \\  Class.new.name, no_block,
+        \\].inspect
+    );
+    try testing.expectEqualStrings("[[1, [2]], true, MyProc, true, 3, \"Named\", Array, :hi, \"Mod\", :mod, nil, \"tried to create Proc object without a block\"]", v.cast(RString).slice());
 }

@@ -19,7 +19,6 @@ const Gc = @import("gc.zig").Gc;
 const Heap = @import("heap.zig").Heap;
 const symbol = @import("symbol.zig");
 const ShapeTree = @import("shape.zig").ShapeTree;
-const ShapeId = @import("shape.zig").ShapeId;
 const SymbolId = symbol.SymbolId;
 const SymbolTable = symbol.SymbolTable;
 const IdTable = @import("id_table.zig").IdTable;
@@ -44,7 +43,6 @@ const version = @import("version.zig");
 const interp = @import("backends/vm/interpreter.zig");
 const VM = interp.VM;
 const RObject = object.RObject;
-const RFields = object.RFields;
 const handle = @import("handle.zig");
 const RException = @import("exception.zig").RException;
 const ObjectHeader = object.ObjectHeader;
@@ -497,7 +495,7 @@ pub const Runtime = struct {
         slot.*.cast(RClass).setClasspath(self.heap, path);
     }
 
-    fn classBoot(self: *Runtime, name: Value, super: Value) !Value {
+    pub fn classBoot(self: *Runtime, name: Value, super: Value) !Value {
         const scope = self.newScope();
         defer scope.release();
         const cls = scope.holdRef(try RClass.init(self, name, super, self.cClass));
@@ -625,7 +623,7 @@ pub const Runtime = struct {
         return try self.defineClassUnder(self.cObject, name, super);
     }
 
-    fn classPathUnder(self: *Runtime, outer: Value, name: []const u8) !Value {
+    pub fn classPathUnder(self: *Runtime, outer: Value, name: []const u8) !Value {
         if (outer == self.cObject) return self.newString(name);
         var buf: [256]u8 = undefined;
         var name_buf: [128]u8 = undefined;
@@ -845,118 +843,6 @@ pub const Runtime = struct {
 
         var fba = std.heap.FixedBufferAllocator.init(out);
         return std.fs.path.resolve(fba.allocator(), &.{ std.mem.sliceTo(&cwdbuf, 0), path }) catch null;
-    }
-
-    pub fn ivarGet(self: *const Runtime, recv: Value, name: SymbolId) Value {
-        if (!recv.isHeapObject()) return Value.qnil;
-        const header = recv.header();
-        const index = self.shapes.indexOf(header.shape().id, name) orelse return Value.qnil;
-        return header.fieldsBase()[index];
-    }
-
-    pub fn ivarSet(self: *Runtime, recv: Value, name: SymbolId, val: Value) Error!void {
-        if (recv.isFrozen()) return self.raiseFrozen(recv);
-
-        const scope = self.newScope();
-        defer scope.release();
-        const obj = scope.hold(ObjectHeader, recv);
-        const held = scope.holdRef(val);
-
-        if (obj.ptr().shape().layout == .none) {
-            // No field storage yet.
-            if (obj.get().isString()) {
-                try self.stringPrepareFields(obj.get());
-            } else if (obj.get().isArray()) {
-                var word = obj.ptr().shape();
-                word.layout = .spilled;
-                obj.ptr().setShape(word);
-            } else return error.NotImplemented;
-        }
-
-        // The tree allocates from `self.mem`, not the object heap, so resolving the
-        // name cannot move `obj` — only `ensureFields` below can.
-        var advance_to: ?ShapeId = null;
-        const index = self.shapes.indexOf(obj.ptr().shape().id, name) orelse blk: {
-            const next = try self.shapes.transition(self.mem, obj.ptr().shape().id, name) orelse
-                return error.NotImplemented; // the shape budget is spent: go complex (§6)
-            advance_to = next;
-            break :blk self.shapes.at(next).field_count - 1;
-        };
-
-        try self.ensureFields(obj, index);
-        self.heap.writeRef(obj.ptr().fieldsOwner(), &obj.ptr().fieldsBase()[index], held.get());
-
-        // Read fresh and assign only the id: `layout` may have changed under us in
-        // `ensureFields`, and `capacity` was never ours to write. An overwrite of a
-        // name the object already had transitions nothing and so touches no bits.
-        if (advance_to) |id| {
-            var word = obj.ptr().shape();
-            word.id = id;
-            obj.ptr().setShape(word);
-        }
-    }
-
-    /// Ready a string to hold ivars: evacuate its bytes off the cell, then make it
-    /// a spilled object whose `fieldSlots()[0]` (the freed `capa` word) points at a
-    /// fresh `RFields`. From here `ivarSet`'s generic path takes over.
-    fn stringPrepareFields(self: *Runtime, recv: Value) !void {
-        const scope = self.newScope();
-        defer scope.release();
-        // Held before `evacuate`, which allocates and so may relocate the string.
-        const obj = scope.hold(ObjectHeader, recv);
-
-        try RString.evacuate(self, obj.get());
-
-        const fields = scope.holdRef(try RFields.init(self, 1));
-
-        // Publish the spilled shape first, so `fieldSlots()[0]` names the slot we
-        // then install the `RFields` pointer into.
-        var word = obj.ptr().shape();
-        word.layout = .spilled;
-        word.capacity = 1;
-        obj.ptr().setShape(word);
-        self.heap.writeRef(obj.get(), &obj.ptr().fieldSlots()[0], fields.get());
-    }
-
-    fn ensureFields(self: *Runtime, obj: handle.Local(ObjectHeader), index: u8) !void {
-        const have = obj.ptr().fieldsBase().len;
-        if (index < have) return;
-
-        const scope = self.newScope();
-        defer scope.release();
-        // Doubling, floored at 4: a constructor setting three ivars should allocate
-        // once. Capped at 255 because a shape's `field_count` is a u8.
-        const want: u8 = @intCast(@min(255, @max(4, @as(u16, index) + 1, have * 2)));
-        const fresh = scope.holdRef(try RFields.init(self, want));
-
-        {
-            // Copy through the barrier one slot at a time: values moving into a fresh
-            // cell are edges the collector has to be told about.
-            const src = obj.ptr().fieldsBase();
-            const dst = fresh.get().cast(RFields).slots();
-            for (src, dst[0..src.len]) |v, *slot| self.heap.writeRef(fresh.get(), slot, v);
-        }
-
-        // An array keeps its `RFields` in the buffer (its handle has no slot for it),
-        // so there is nothing to clear on the handle and the shape is already spilled.
-        if (obj.get().isArray()) {
-            const buf = @as(*RArray, @ptrCast(obj.ptr())).buf;
-            self.heap.writeRef(buf, &buf.cast(ArrayBuffer).fields, fresh.get());
-            return;
-        }
-
-        // Clear the slot region before installing the pointer. Slot 0 is about to
-        // become that pointer; the rest are dead once spilled, and leaving the copied
-        // references there would retain them for the object's whole life — the
-        // over-retention the single `forEachReference` arm depends on not existing.
-        // An already-spilled receiver (a class, or an object regrowing) clears the
-        // one word holding the old cell, which is what wants dropping anyway.
-        @memset(obj.ptr().fieldSlots(), Value.qundef);
-        self.heap.writeRef(obj.get(), &obj.ptr().fieldSlots()[0], fresh.get());
-
-        var word = obj.ptr().shape();
-        word.layout = .spilled;
-        obj.ptr().setShape(word);
     }
 
     pub fn crefConstGet(self: *const Runtime, cref: Value, id: SymbolId) ?Value {
@@ -1702,9 +1588,9 @@ pub const Runtime = struct {
                 return vm.callISeqMethodWithBlock(mv, recv, args, blk);
             },
             .block_given => return error.NotImplemented,
-            .ivar_get => return self.ivarGet(recv, def.ivar()),
+            .ivar_get => return recv.ivarGet(self, def.ivar()),
             .ivar_set => {
-                try self.ivarSet(recv, def.ivar(), args[0]);
+                try recv.ivarSet(self, def.ivar(), args[0]);
                 return args[0];
             },
             .block_call => {

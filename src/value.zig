@@ -1,6 +1,10 @@
 const std = @import("std");
 const SymbolId = @import("symbol.zig").SymbolId;
-const ObjectHeader = @import("object.zig").ObjectHeader;
+const object = @import("object.zig");
+const ObjectHeader = object.ObjectHeader;
+const runtime = @import("runtime.zig");
+const Runtime = runtime.Runtime;
+const ShapeId = @import("shape.zig").ShapeId;
 const Layout = @import("object.zig").Layout;
 const Atom = @import("object.zig").Atom;
 const encoding = @import("encoding.zig");
@@ -334,6 +338,47 @@ pub const Value = enum(u64) {
         std.debug.assert(self.isFixnum());
         // Arithmetic shift preserves sign.
         return @as(i64, @bitCast(self.raw())) >> 1;
+    }
+
+    pub fn ivarGet(self: Value, rt: *const Runtime, name: SymbolId) Value {
+        if (!self.isHeapObject()) return Value.qnil;
+        const h = self.header();
+        const index = rt.shapes.indexOf(h.shape().id, name) orelse return Value.qnil;
+        return h.fieldsBase()[index];
+    }
+
+    pub fn ivarSet(self: Value, rt: *Runtime, name: SymbolId, val: Value) runtime.Error!void {
+        if (self.isFrozen()) return rt.raiseFrozen(self);
+
+        const scope = rt.newScope();
+        defer scope.release();
+        const obj = scope.hold(ObjectHeader, self);
+        const held = scope.holdRef(val);
+
+        // Make sure we have fields to store IVs
+        try obj.ptr().prepareFields(rt);
+
+        // The tree allocates from `rt.mem`, not the object heap, so resolving the
+        // name cannot move `obj` — only `ensureFields` below can.
+        var advance_to: ?ShapeId = null;
+        const index = rt.shapes.indexOf(obj.ptr().shape().id, name) orelse blk: {
+            const next = try rt.shapes.transition(rt.mem, obj.ptr().shape().id, name) orelse
+                return error.NotImplemented; // the shape budget is spent: go complex (§6)
+            advance_to = next;
+            break :blk rt.shapes.at(next).field_count - 1;
+        };
+
+        try object.ensureFields(rt, obj, index);
+        rt.heap.writeRef(obj.ptr().fieldsOwner(), &obj.ptr().fieldsBase()[index], held.get());
+
+        // Read fresh and assign only the id: `layout` may have changed under us in
+        // `ensureFields`, and `capacity` was never ours to write. An overwrite of a
+        // name the object already had transitions nothing and so touches no bits.
+        if (advance_to) |id| {
+            var word = obj.ptr().shape();
+            word.id = id;
+            obj.ptr().setShape(word);
+        }
     }
 
     pub fn isFrozen(v: Value) bool {

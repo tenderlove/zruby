@@ -1,4 +1,11 @@
 class Module
+  #: () ?{ (Module) -> untyped } -> Module
+  def self.new &blk
+    mod = Primitive.rb_module_new(self)
+    mod.module_exec(mod, &blk) unless blk.nil?
+    mod
+  end
+
   #: (?String, ?String?, ?Integer?) ?{ (untyped) -> untyped } -> untyped
   def module_eval *args, &blk
     if blk.nil?

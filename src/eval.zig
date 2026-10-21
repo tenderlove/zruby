@@ -6,7 +6,8 @@ const Value = @import("value.zig").Value;
 const SymbolId = @import("symbol.zig").SymbolId;
 const RString = @import("string.zig").RString;
 const RArray = @import("array.zig").RArray;
-const RObject = @import("object.zig").RObject;
+const object = @import("object.zig");
+const RObject = object.RObject;
 const RISeq = @import("iseq.zig").RISeq;
 const method_mod = @import("method.zig");
 const RBlock = method_mod.RBlock;
@@ -20,11 +21,11 @@ const EvalScope = Compiler.EvalScope;
 const Field = enum { self, cref, block, code, env };
 
 fn field(rt: *Runtime, b: Value, f: Field) Error!Value {
-    return rt.ivarGet(b, try rt.intern(@tagName(f)));
+    return b.ivarGet(rt, try rt.intern(@tagName(f)));
 }
 
 fn setField(rt: *Runtime, b: Value, f: Field, v: Value) Error!void {
-    try rt.ivarSet(b, try rt.intern(@tagName(f)), v);
+    try b.ivarSet(rt, try rt.intern(@tagName(f)), v);
 }
 
 fn newBinding(rt: *Runtime, self_v: Value, cref: Value, block: Value, code: Value, env: Value) Error!Value {

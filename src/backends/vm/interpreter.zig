@@ -2594,7 +2594,7 @@ pub const VM = struct {
                         continue :vm v.step(publish, pc);
                     },
                     .ivar_get => {
-                        regs[lir.ret] = self.rt.ivarGet(regs[lir.arg(0)], def.ivar());
+                        regs[lir.ret] = regs[lir.arg(0)].ivarGet(self.rt, def.ivar());
                         returnSaved(self.ec.stack, &sp, regs, x.saved);
                         pc += 1;
                         continue :vm v.step(publish, pc);
@@ -2602,7 +2602,7 @@ pub const VM = struct {
                     .ivar_set => {
                         const name = def.ivar();
                         self.ec.sp = sp;
-                        self.rt.ivarSet(regs[lir.arg(0)], name, regs[lir.arg(1)]) catch |err| {
+                        regs[lir.arg(0)].ivarSet(self.rt, name, regs[lir.arg(1)]) catch |err| {
                             try self.intoHandler(err, cursor, entry_sp);
                             continue :vm v.step(publish, pc);
                         };
@@ -3173,7 +3173,7 @@ pub const VM = struct {
             .strivar => {
                 const x: SetIvar = @bitCast(v.words[pc]);
                 self.ec.sp = sp;
-                self.rt.ivarSet(regs[x.recv], v.iseq.symbolIds()[x.sym], regs[x.src]) catch |err| {
+                regs[x.recv].ivarSet(self.rt, v.iseq.symbolIds()[x.sym], regs[x.src]) catch |err| {
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.step(publish, pc);
                 };
@@ -3185,7 +3185,7 @@ pub const VM = struct {
                 const x: GetIvar = @bitCast(v.words[pc]);
                 // No `sp` publish and no reload: the read cannot allocate, so nothing
                 // can move under it, and an unset name answers nil rather than raising.
-                regs[x.dst] = self.rt.ivarGet(regs[x.recv], v.iseq.symbolIds()[x.sym]);
+                regs[x.dst] = regs[x.recv].ivarGet(self.rt, v.iseq.symbolIds()[x.sym]);
                 pc += 1;
                 continue :vm v.step(publish, pc);
             },
@@ -9680,12 +9680,11 @@ test "a class with no allocator refuses rather than inheriting one" {
 
     // Undefining has to beat inheriting: everything descends from `BasicObject`, which
     // *does* have an allocator, so a class that merely left the slot empty would hand
-    // `Integer.new` a plain object. `Class` is here too — anonymous classes do not
-    // exist, and minting a non-class cell that claims `Class` as its class is the one
-    // outcome that would make `isClass` disagree with a value's own header.
-    for ([_][]const u8{ "Integer", "NilClass", "Class", "Module" }) |name| {
-        var buf: [64]u8 = undefined;
-        const src = try std.fmt.bufPrint(&buf, "{s}.new", .{name});
+    // `Integer.new` a plain object. `Class` and `Module` are here too: their `new`
+    // builds a real class cell, but minting a non-class cell that claims `Class` as
+    // its class would make `isClass` disagree with a value's own header.
+    for ([_][]const u8{ "Integer.new", "NilClass.new", "Class.allocate", "Module.allocate" }) |src| {
+        const name = src[0..std.mem.indexOfScalar(u8, src, '.').?];
         var msg: [64]u8 = undefined;
         const ex = try vm.expectRaises(mem, vm.eTypeError(), src);
         try testing.expectEqualStrings(try std.fmt.bufPrint(&msg, "allocator undefined for {s}", .{name}), ex.getMessageSlice().?);

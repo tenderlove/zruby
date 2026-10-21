@@ -174,6 +174,34 @@ pub const RClass = struct {
                 cls.ptr().constants.cast(ConstTable).put(rt.heap, name, val.get()) catch unreachable;
             },
         };
+
+        // An anonymous class or module takes its name from the first constant it is
+        // assigned to.
+        if ((val.get().isClass() or val.get().isModule()) and val.get().cast(RClass).classpath.isNil() and
+            val.get().cast(RClass).attached == Value.absent)
+        {
+            const path = try rt.classPathUnder(cls.get(), rt.symbols.nameOf(name));
+            rt.heap.writeRef(val.get(), &val.get().cast(RClass).classpath, path);
+        }
+    }
+
+    /// `Primitive.rb_class_new(klass, super)`: an anonymous subclass of `super`, with
+    /// its metaclass made up front as every class's is.
+    pub fn primitiveClassNew(rt: *Runtime, super: Value) Error!Value {
+        if (!super.isClass()) return rt.raisef(rt.eTypeError, "superclass must be an instance of Class (given an instance of {s})", .{rt.nameOfClassOf(super)});
+        if (super.cast(RClass).attached != Value.absent) return rt.raiseWith(rt.eTypeError, "can't make subclass of singleton class");
+        if (super == rt.cClass) return rt.raiseWith(rt.eTypeError, "can't make subclass of Class");
+        const scope = rt.newScope();
+        defer scope.release();
+        const cls = scope.holdRef(try rt.classBoot(Value.qnil, super));
+        _ = try rt.singletonClassOf(cls.get());
+        return cls.get();
+    }
+
+    /// `Primitive.rb_module_new(klass)`: an anonymous instance of `klass`, `Module`
+    /// or a subclass of it.
+    pub fn primitiveModuleNew(rt: *Runtime, klass: Value) Error!Value {
+        return initModule(rt, Value.qnil, klass);
     }
 
     pub fn classAllocate(rt: *Runtime, recv: Value) Error!Value {

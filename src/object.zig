@@ -35,6 +35,8 @@ const RException = @import("exception.zig").RException;
 const RData = @import("data.zig").RData;
 const ShapeWord = @import("shape.zig").ShapeWord;
 const ShapeId = @import("shape.zig").ShapeId;
+const SymbolId = @import("symbol.zig").SymbolId;
+const handle = @import("handle.zig");
 const FieldLayout = @import("shape.zig").FieldLayout;
 const RThread = @import("thread.zig").RThread;
 const IdTable = @import("id_table.zig").IdTable;
@@ -409,6 +411,38 @@ pub const ObjectHeader = extern struct {
             .side_table, .none => unreachable,
         };
     }
+
+    /// Give this object, which may have no ivars yet, somewhere to put them.
+    pub fn prepareFields(self: *ObjectHeader, rt: *Runtime) Error!void {
+        if (self.shape().layout != .none) return;
+
+        switch (self.bits.layout) {
+            .string => try @as(*RString, @ptrCast(self)).prepareFields(rt),
+            .block => try @as(*RBlock, @ptrCast(self)).prepareFields(rt),
+            .method => try @as(*RMethod, @ptrCast(self)).prepareFields(rt),
+            .array => @as(*RArray, @ptrCast(self)).prepareFields(),
+            else => return rt.raisef(rt.eNotImplementedError, "instance variables on {s} are not supported yet", .{rt.nameOfClassOf(Value.fromHeapPtr(self))}),
+        }
+    }
+
+    // Set the layout of `self` to ".spilled".  This is only used for objects
+    // that will be spilled forever (basically transitioning from none to spilled
+    // immediately at first iv set).
+    pub fn prepareSpilledFields(self: *ObjectHeader, rt: *Runtime) Error!void {
+        const scope = rt.newScope();
+        defer scope.release();
+        // Held before the allocation below, which may move it: `self` is stale after.
+        const obj = scope.hold(ObjectHeader, Value.fromHeapPtr(self));
+        const fields = scope.holdRef(try RFields.init(rt, 1));
+
+        // Publish the spilled shape first, so `fieldSlots()[0]` names the slot we
+        // then install the `RFields` pointer into.
+        var word = obj.ptr().shape();
+        word.layout = .spilled;
+        word.capacity = 1;
+        obj.ptr().setShape(word);
+        rt.heap.writeRef(obj.get(), &obj.ptr().fieldSlots()[0], fields.get());
+    }
 };
 
 pub const RFields = struct {
@@ -436,6 +470,41 @@ pub const RFields = struct {
         return items[0..self.capacity()];
     }
 };
+
+pub fn ensureFields(rt: *Runtime, obj: handle.Local(ObjectHeader), index: u8) !void {
+    const have = obj.ptr().fieldsBase().len;
+    if (index < have) return;
+
+    const scope = rt.newScope();
+    defer scope.release();
+    // Doubling, floored at 4: a constructor setting three ivars should allocate
+    // once. Capped at 255 because a shape's `field_count` is a u8.
+    const want: u8 = @intCast(@min(255, @max(4, @as(u16, index) + 1, have * 2)));
+    const fresh = scope.holdRef(try RFields.init(rt, want));
+
+    {
+        // Copy through the barrier one slot at a time: values moving into a fresh
+        // cell are edges the collector has to be told about.
+        const src = obj.ptr().fieldsBase();
+        const dst = fresh.get().cast(RFields).slots();
+        for (src, dst[0..src.len]) |v, *slot| rt.heap.writeRef(fresh.get(), slot, v);
+    }
+
+    // An array keeps its `RFields` in the buffer (its handle has no slot for it),
+    // so there is nothing to clear on the handle and the shape is already spilled.
+    if (obj.get().isArray()) {
+        const buf = @as(*RArray, @ptrCast(obj.ptr())).buf;
+        rt.heap.writeRef(buf, &buf.cast(ArrayBuffer).fields, fresh.get());
+        return;
+    }
+
+    @memset(obj.ptr().fieldSlots(), Value.qundef);
+    rt.heap.writeRef(obj.get(), &obj.ptr().fieldSlots()[0], fresh.get());
+
+    var word = obj.ptr().shape();
+    word.layout = .spilled;
+    obj.ptr().setShape(word);
+}
 
 pub const RObject = struct {
     header: ObjectHeader,
@@ -556,7 +625,7 @@ pub const RObject = struct {
     pub fn objInstanceVariableSet(rt: *Runtime, recv: Value, name: Value, value: Value) Error!Value {
         const id = try rt.nameArgToId(name);
 
-        try rt.ivarSet(recv, id, value);
+        try recv.ivarSet(rt, id, value);
         return value;
     }
 
@@ -564,7 +633,7 @@ pub const RObject = struct {
     pub fn objInstanceVariableGet(rt: *Runtime, recv: Value, name: Value) Error!Value {
         const id = try rt.nameArgToId(name);
 
-        return rt.ivarGet(recv, id);
+        return recv.ivarGet(rt, id);
     }
 
     pub fn initialize(rt: *Runtime) !void {
@@ -884,6 +953,7 @@ pub fn forEachReference(
         // holds an entry directly, and `Method#owner` has to still answer.
         .method => {
             const m = v.cast(RMethod);
+            if (m.fields.isHeapObject()) visit(ctx, &m.fields);
             if (m.iseq.isHeapObject()) visit(ctx, &m.iseq);
             if (m.def.isHeapObject()) visit(ctx, &m.def);
             if (m.owner.isHeapObject()) visit(ctx, &m.owner);
@@ -922,6 +992,7 @@ pub fn forEachReference(
         },
         .block => {
             const blk = v.cast(RBlock);
+            if (blk.fields.isHeapObject()) visit(ctx, &blk.fields);
             if (blk.iseq.isHeapObject()) visit(ctx, &blk.iseq);
             if (blk.cref.isHeapObject()) visit(ctx, &blk.cref);
             if (blk.self.isHeapObject()) visit(ctx, &blk.self);

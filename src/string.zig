@@ -186,6 +186,17 @@ pub const RString = struct {
         return w.count(v.cast(RString).slice());
     }
 
+    /// Ready a string to hold ivars: evacuate its bytes off the cell, which frees the
+    /// `capa` word for the `RFields` pointer.
+    pub fn prepareFields(self: *RString, rt: *Runtime) Error!void {
+        const scope = rt.newScope();
+        defer scope.release();
+        // Held before `evacuate`, which allocates and so may relocate the string.
+        const obj = scope.hold(ObjectHeader, Value.fromHeapPtr(self));
+        try RString.evacuate(rt, obj.get());
+        try obj.ptr().prepareSpilledFields(rt);
+    }
+
     /// `String#bytesize`
     fn strBytesize(_: *Runtime, recv: Value) Error!Value {
         return Value.fromInt(@intCast(recv.cast(RString).byteLen()));

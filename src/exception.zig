@@ -92,7 +92,7 @@ pub const RException = struct {
     pub fn systemExitStatus(rt: *Runtime, exc: Value) ?u8 {
         if (!rt.isExceptionInstance(exc) or !rt.isKindOf(exc, rt.eSystemExit)) return null;
         const id = rt.intern("@status") catch return 1;
-        const status = rt.ivarGet(exc, id);
+        const status = exc.ivarGet(rt, id);
         if (!status.isFixnum()) return 1;
         return @truncate(@as(u64, @bitCast(status.toInt())));
     }
