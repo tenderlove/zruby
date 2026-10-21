@@ -8,6 +8,7 @@ const SymbolId = @import("symbol.zig").SymbolId;
 const SymbolTable = @import("symbol.zig").SymbolTable;
 const RString = @import("string.zig").RString;
 const bignum = @import("bignum.zig");
+const RNumeric = @import("numeric.zig").RNumeric;
 const RArray = @import("array.zig").RArray;
 const RBlock = @import("method.zig").RBlock;
 const runtime = @import("runtime.zig");
@@ -181,6 +182,8 @@ pub const ObjectKeyOps = struct {
     pub fn hash(ctx: KeyCtx, key: Value) Error!u64 {
         if (ctx.by_identity) return DefaultKeyOps(Value).hash(key);
 
+        // A Float by its value, flonum or boxed alike, as `Float#hash` does...
+        if (key.isFloat()) return hashBits(RNumeric.floatHash(key.floatValue()));
         // `rb_any_hash`: an immediate hashes by its word...
         if (!key.isHeapObject()) return hashBits(object.hashToFixnum(object.mix64(key.raw())));
         // ...and a string by its bytes. On the layout, not the class, which is CRuby's

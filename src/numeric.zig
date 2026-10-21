@@ -12,6 +12,10 @@ const Process = @import("process.zig").Process;
 const RString = @import("string.zig").RString;
 const testing = std.testing;
 
+/// The C library's `pow`, which is what CRuby uses: `std.math.pow` can be an ulp or
+/// two off (`10.0 ** 300` came out `1.0000000000000006e+300`).
+extern "c" fn pow(x: f64, y: f64) f64;
+
 /// Native methods for the `Numeric` tower: `Integer` and `Float`.
 pub const RNumeric = struct {
     /// Register the built-in `Integer` and `Float` methods. Called from
@@ -44,6 +48,20 @@ pub const RNumeric = struct {
         try rt.defineMethod(rt.cFloat, "**", floatPow);
         try rt.defineMethod(rt.cFloat, "to_s", floatToS);
         try rt.defineMethod(rt.cFloat, "to_i", floatToI);
+        try rt.defineMethod(rt.cFloat, ">=", floatGe);
+        try rt.defineMethod(rt.cFloat, "<=", floatLe);
+        try rt.defineMethod(rt.cFloat, "%", floatModOp);
+        try rt.defineMethod(rt.cFloat, "modulo", floatModOp);
+        try rt.defineMethod(rt.cFloat, "-@", floatNeg);
+        try rt.defineMethod(rt.cFloat, "abs", floatAbs);
+        try rt.defineMethod(rt.cFloat, "magnitude", floatAbs);
+        try rt.defineMethod(rt.cFloat, "next_float", floatNext);
+        try rt.defineMethod(rt.cFloat, "prev_float", floatPrev);
+        try rt.defineMethod(rt.cFloat, "nan?", floatNanP);
+        try rt.defineMethod(rt.cFloat, "infinite?", floatInfiniteP);
+        try rt.defineMethod(rt.cFloat, "finite?", floatFiniteP);
+        try rt.defineMethod(rt.cFloat, "hash", floatHashM);
+        try rt.defineMethod(rt.cFloat, "eql?", floatEql);
     }
 
     // ---- Integer ----
@@ -83,9 +101,7 @@ pub const RNumeric = struct {
 
     fn intMod(rt: *Runtime, recv: Value, a: Value) Error!Value {
         if (a.isFloat()) {
-            const d = a.floatValue();
-            if (d == 0) return zeroDivision(rt);
-            return newFloat(rt, floatMod(intToF64(recv), d));
+            return newFloat(rt, try floatMod(rt, intToF64(recv), a.floatValue()));
         }
         if (!a.isInteger()) return coerceBin(rt, recv, a, "%", "Integer");
         if (a == Value.fromInt(0)) return zeroDivision(rt);
@@ -184,7 +200,7 @@ pub const RNumeric = struct {
     }
 
     fn intPow(rt: *Runtime, recv: Value, a: Value) Error!Value {
-        if (a.isFloat()) return newFloat(rt, std.math.pow(f64, intToF64(recv), a.floatValue()));
+        if (a.isFloat()) return newFloat(rt, pow(intToF64(recv), a.floatValue()));
         if (!a.isInteger()) return coerceBin(rt, recv, a, "**", "Integer");
 
         // In CRuby's `fix_pow` order: 1 and -1 stay Integers even under a negative
@@ -358,12 +374,78 @@ pub const RNumeric = struct {
         return Value.fromBool(recv.floatValue() > a.floatValue());
     }
 
+    // NaN is unordered, so these are not the negations of `<` and `>`.
+    fn floatGe(rt: *Runtime, recv: Value, a: Value) Error!Value {
+        if (!isReal(a)) return coerceRelop(rt, recv, a, ">=", "Float");
+        const order = try compare(rt, recv, a) orelse return Value.qfalse;
+        return Value.fromBool(order != .lt);
+    }
+
+    fn floatLe(rt: *Runtime, recv: Value, a: Value) Error!Value {
+        if (!isReal(a)) return coerceRelop(rt, recv, a, "<=", "Float");
+        const order = try compare(rt, recv, a) orelse return Value.qfalse;
+        return Value.fromBool(order != .gt);
+    }
+
+    fn floatModOp(rt: *Runtime, recv: Value, a: Value) Error!Value {
+        if (!isReal(a)) return coerceBin(rt, recv, a, "%", "Float");
+        return newFloat(rt, try floatMod(rt, recv.floatValue(), realToF64(a)));
+    }
+
+    // Not `0.0 - self`, which makes `-(0.0)` a positive zero.
+    fn floatNeg(rt: *Runtime, recv: Value) Error!Value {
+        return newFloat(rt, -recv.floatValue());
+    }
+
+    fn floatAbs(rt: *Runtime, recv: Value) Error!Value {
+        return newFloat(rt, @abs(recv.floatValue()));
+    }
+
+    fn floatNext(rt: *Runtime, recv: Value) Error!Value {
+        return newFloat(rt, std.math.nextAfter(f64, recv.floatValue(), std.math.inf(f64)));
+    }
+
+    fn floatPrev(rt: *Runtime, recv: Value) Error!Value {
+        return newFloat(rt, std.math.nextAfter(f64, recv.floatValue(), -std.math.inf(f64)));
+    }
+
+    fn floatNanP(_: *Runtime, recv: Value) Error!Value {
+        return Value.fromBool(std.math.isNan(recv.floatValue()));
+    }
+
+    /// `1` or `-1` for an infinity, by its sign, and nil otherwise.
+    fn floatInfiniteP(_: *Runtime, recv: Value) Error!Value {
+        const d = recv.floatValue();
+        if (!std.math.isInf(d)) return Value.qnil;
+        return Value.fromInt(if (d < 0) -1 else 1);
+    }
+
+    fn floatFiniteP(_: *Runtime, recv: Value) Error!Value {
+        const d = recv.floatValue();
+        return Value.fromBool(!std.math.isNan(d) and !std.math.isInf(d));
+    }
+
+    fn floatHashM(_: *Runtime, recv: Value) Error!Value {
+        return floatHash(recv.floatValue());
+    }
+
+    /// By value, so a flonum and a boxed Float that are `eql?` hash alike. Both zeros
+    /// hash as one, since `0.0.eql?(-0.0)`.
+    pub fn floatHash(d: f64) Value {
+        const bits: u64 = @bitCast(if (d == 0) 0.0 else d);
+        return object.hashToFixnum(object.mix64(bits));
+    }
+
+    fn floatEql(_: *Runtime, recv: Value, a: Value) Error!Value {
+        return Value.fromBool(a.isFloat() and recv.floatValue() == a.floatValue());
+    }
+
     /// CRuby answers a Complex for a negative base raised to a fractional power
     /// (`(-8.0) ** (1.0/3)`); `pow` gives NaN there, which no flonum can hold, so it
     /// arrives at `newFloat`'s seam instead.
     fn floatPow(rt: *Runtime, recv: Value, a: Value) Error!Value {
         if (!isReal(a)) return coerceBin(rt, recv, a, "**", "Float");
-        return newFloat(rt, std.math.pow(f64, recv.floatValue(), realToF64(a)));
+        return newFloat(rt, pow(recv.floatValue(), realToF64(a)));
     }
 
     fn floatToS(rt: *Runtime, recv: Value) Error!Value {
@@ -498,9 +580,12 @@ pub const RNumeric = struct {
     }
 
     /// Ruby's `%` on doubles, CRuby's `flo_mod`: the result takes the divisor's sign.
-    fn floatMod(x: f64, y: f64) f64 {
-        const r = @rem(x, y);
-        return if (r != 0 and (r < 0) != (y < 0)) r + y else r;
+    fn floatMod(rt: *Runtime, x: f64, y: f64) Error!f64 {
+        if (std.math.isNan(y)) return y;
+        if (y == 0) return rt.raiseWith(rt.eZeroDivisionError, "divided by 0");
+        var mod = if (x == 0 or (std.math.isInf(y) and !std.math.isInf(x))) x else @rem(x, y);
+        if (y * mod < 0) mod += y;
+        return mod;
     }
 
     fn coerceError(rt: *Runtime, arg: Value, comptime into: []const u8) Error {
@@ -633,4 +718,22 @@ test "a comparison folded into its branch takes bignums and Floats, against a re
         \\[pick(1, 2), pick(2, 1), pick(2, 2), pick(big, 1), pick(1, big), pick(1.5, 2), pick(2, 1.5), pick(2.0, 2),
         \\ small(3), small(4), small(10), small(big), small(-big), small(2.5), small(9.5)].inspect
     , "[:lt, :gt, :eq, :gt, :lt, :lt, :gt, :eq, :le, :mid, :ge, :ge, :le, :le, :mid]");
+}
+
+test "a Float no flonum can hold is boxed and behaves like any other" {
+    // Infinity, NaN, -0.0 and the subnormals: arithmetic, printing, comparison with
+    // NaN unordered, `%` and the neighbours, and hashing by value so a boxed key finds
+    // its flonum twin (and the two zeros find each other).
+    try expectInspect(
+        \\inf = 1.0 / 0
+        \\nan = 0.0 / 0
+        \\tiny = 0.0.next_float
+        \\h = { 0.0 => :zero, inf => :inf }
+        \\[inf, -inf, nan.nan?, -(0.0), tiny, tiny.prev_float, 1.0.prev_float,
+        \\ nan < 1, nan >= 1, nan <=> 1, inf.infinite?, (-0.0).abs, 5.5 % -2,
+        \\ h[-0.0], h[1.0 / 0], 1e300.to_s, (begin; inf.to_i; rescue FloatDomainError => e; e.message; end),
+        \\ (begin; 1.0 % 0.0; rescue ZeroDivisionError; :zerodiv; end)].inspect
+    ,
+        "[Infinity, -Infinity, true, -0.0, 5.0e-324, 0.0, 0.9999999999999999, false, false, nil, 1, 0.0, -0.5, :zero, :inf, \"1.0e+300\", \"Infinity\", :zerodiv]",
+    );
 }

@@ -294,22 +294,22 @@ class Float
   #         | (Complex) -> Complex
   #   def to_s: () -> String
   #   def to_i: () -> Integer
+  #   def >=: (Integer | Float) -> bool
+  #   def <=: (Integer | Float) -> bool
+  #   def %: (Integer | Float) -> Float
+  #   def modulo: (Integer | Float) -> Float
+  #   def -@: () -> Float
+  #   def abs: () -> Float
+  #   def magnitude: () -> Float
+  #   def next_float: () -> Float
+  #   def prev_float: () -> Float
+  #   def nan?: () -> bool
+  #   def infinite?: () -> fix?
+  #   def finite?: () -> bool
+  #   def hash: () -> fix
+  #   def eql?: (untyped) -> bool
 
-  # The negation of native `<`, which already takes a Fixnum argument as a double
-  # and raises `TypeError` for anything non-numeric — so this needs no coercion of
-  # its own, and gets `2.0 >= 2` right where `>` plus an identity check cannot.
-  #
-  # Exact only because no flonum is NaN: `Value.flonumFromDouble` rejects the
-  # out-of-band magnitudes, NaN among them. A boxed `RFloat` would break this —
-  # `nan >= x` and `nan < x` are both false — and wants the three-way comparison
-  # then rather than a negation.
-  #: (Integer | Float) -> bool
-  def >= other
-    !(self < other)
-  end
-
-  # Exact for the same reason `>=` is: a flonum is never NaN, so one of the three
-  # always holds.
+  # NaN is none of the three, which leaves nil.
   #: (untyped) -> fix?
   def <=> other
     if other.is_a?(Integer) || other.is_a?(Float)
@@ -317,7 +317,7 @@ class Float
         -1
       elsif self > other
         1
-      else
+      elsif self == other
         0
       end
     elsif Primitive.rb_respond_to(other, :coerce)
@@ -329,21 +329,6 @@ class Float
   #: () -> String
   def inspect
     to_s
-  end
-
-  #: () -> Float
-  def -@
-    0.0 - self
-  end
-
-  #: () -> Float
-  def abs
-    self < 0 ? -self : self
-  end
-
-  #: () -> Float
-  def magnitude
-    abs
   end
 
   #: () -> bool
