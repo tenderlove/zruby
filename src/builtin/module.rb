@@ -1,4 +1,42 @@
 class Module
+  #: (?String, ?String?, ?Integer?) ?{ (untyped) -> untyped } -> untyped
+  def module_eval *args, &blk
+    if blk.nil?
+      if args.empty? || args.size > 3
+        raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 1..3)"
+      end
+      return Primitive.rb_eval_under(self, args[0], args[1], args[2], true).call
+    end
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0)" unless args.empty?
+    Primitive.rb_module_exec(self, blk, [self])
+  end
+
+  # Not an alias of `module_eval`: the string form reads the locals of the frame
+  # that called it, so it can't go through another method.
+  #: (?String, ?String?, ?Integer?) ?{ (untyped) -> untyped } -> untyped
+  def class_eval *args, &blk
+    if blk.nil?
+      if args.empty? || args.size > 3
+        raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 1..3)"
+      end
+      return Primitive.rb_eval_under(self, args[0], args[1], args[2], true).call
+    end
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0)" unless args.empty?
+    Primitive.rb_module_exec(self, blk, [self])
+  end
+
+  #: (*untyped) { (*untyped) -> untyped } -> untyped
+  def module_exec *args, &blk
+    raise LocalJumpError, "no block given" if blk.nil?
+    Primitive.rb_module_exec(self, blk, args)
+  end
+
+  #: (*untyped) { (*untyped) -> untyped } -> untyped
+  def class_exec *args, &blk
+    raise LocalJumpError, "no block given" if blk.nil?
+    Primitive.rb_module_exec(self, blk, args)
+  end
+
   def define_method name, method = nil, &blk
     body = method
     if body.nil?

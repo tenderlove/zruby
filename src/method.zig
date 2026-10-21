@@ -327,6 +327,8 @@ pub const RCRef = struct {
     class_or_self: Value,
     next: Value,
     visibility: RMethod.Visibility,
+    no_singleton: bool = false,
+    pushed_by_eval: bool = false,
 
     pub fn init(rt: *Runtime, class_or_self: Value, next: Value, visibility: RMethod.Visibility) !Value {
         // Both arguments are the caller's by-value copies, invisible to the collector,
@@ -356,6 +358,34 @@ pub const RCRef = struct {
         const k = self.class_or_self;
         std.debug.assert(k.isClass() or k.isModule());
         return k;
+    }
+
+    /// The innermost scope constants are read from and assigned in.
+    pub fn lexical(self: *RCRef) *RCRef {
+        var s = self;
+        while (s.pushed_by_eval) s = s.outer() orelse break;
+        return s;
+    }
+
+    /// Where a `def` or `alias` under this scope lands.
+    pub fn definitionTarget(self: *RCRef, rt: *Runtime) Error!Value {
+        if (self.no_singleton) return rt.raiseWith(rt.eTypeError, "can't define singleton");
+        return self.crefClass();
+    }
+
+    /// The scope `instance_eval` and `instance_exec` run code in: `obj`'s singleton
+    /// class, or for an immediate that can't have one, its class with nothing to be
+    /// defined there.
+    pub fn forInstance(rt: *Runtime, obj: Value, enclosing: Value) Error!Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const o = scope.holdRef(obj);
+        const out = scope.holdRef(enclosing);
+        const special = !o.get().isHeapObject() and !o.get().isNil() and o.get() != Value.qtrue and o.get() != Value.qfalse;
+        const target = if (special) rt.classOf(o.get()) else try rt.singletonClassOf(o.get());
+        const cref = try RCRef.init(rt, target, out.get(), .public);
+        cref.cast(RCRef).no_singleton = special;
+        return cref;
     }
 
     fn crefVisibility(rt: *Runtime, self: Value) Error!Value {
@@ -398,7 +428,7 @@ pub fn primitiveBlockLambda(rt: *Runtime) Error!Value {
     return reified;
 }
 
-pub fn primitiveInstanceExec(rt: *Runtime, obj: Value, blk: Value, args: Value) Error!Value {
+fn execUnder(rt: *Runtime, obj: Value, blk: Value, args: Value, module_exec: bool) Error!Value {
     if (!blk.isLayout(.block)) return rt.raiseWith(rt.eLocalJumpError, "no block given");
     const scope = rt.newScope();
     defer scope.release();
@@ -406,17 +436,27 @@ pub fn primitiveInstanceExec(rt: *Runtime, obj: Value, blk: Value, args: Value) 
     const b = scope.holdRef(blk);
     const a = scope.holdRef(args);
 
-    const run = scope.holdRef(b.get());
-    if (o.get().isHeapObject()) {
-        const singleton = try rt.singletonClassOf(o.get());
-        const cref = try RCRef.init(rt, singleton, b.get().cast(RBlock).cref, .public);
-        const src = b.get().cast(RBlock);
-        const copy = try RBlock.init(rt, src.header.class, src.iseq, cref, o.get(), src.block, src.ep);
-        copy.cast(RBlock).header.bits.payload = b.get().cast(RBlock).header.bits.payload;
-        run.set(copy);
-    }
+    const cref = scope.holdRef(if (module_exec)
+        try RCRef.init(rt, o.get(), b.get().cast(RBlock).cref, .public)
+    else
+        try RCRef.forInstance(rt, o.get(), b.get().cast(RBlock).cref));
+    const src = b.get().cast(RBlock);
+    cref.get().cast(RCRef).pushed_by_eval = true;
+    const run = scope.holdRef(try RBlock.init(rt, src.header.class, src.iseq, cref.get(), o.get(), src.block, src.ep));
+    run.get().cast(RBlock).header.bits.payload = b.get().cast(RBlock).header.bits.payload;
     // `callISeqMethodWithBlock` copies the arguments out before it allocates.
     return rt.vm.callISeqMethodWithBlock(run.get(), o.get(), a.get().cast(RArray).slice(), run.get().cast(RBlock).block);
+}
+
+/// `Primitive.rb_instance_exec(obj, blk, args)`: `blk` run with `obj` as self, its
+/// `def`s landing on `obj`'s singleton class.
+pub fn primitiveInstanceExec(rt: *Runtime, obj: Value, blk: Value, args: Value) Error!Value {
+    return execUnder(rt, obj, blk, args, false);
+}
+
+/// `Primitive.rb_module_exec(mod, blk, args)`: `blk` run as if in `mod`'s body.
+pub fn primitiveModuleExec(rt: *Runtime, mod: Value, blk: Value, args: Value) Error!Value {
+    return execUnder(rt, mod, blk, args, true);
 }
 
 pub fn primitiveCallerCref(rt: *Runtime) Error!Value {

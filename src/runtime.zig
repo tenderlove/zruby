@@ -961,7 +961,7 @@ pub const Runtime = struct {
 
     pub fn crefConstGet(self: *const Runtime, cref: Value, id: SymbolId) ?Value {
         _ = self;
-        const innermost = cref.cast(RCRef);
+        const innermost = cref.cast(RCRef).lexical();
 
         var scope: ?*RCRef = innermost;
         while (scope) |s| : (scope = s.outer()) {
@@ -978,7 +978,7 @@ pub const Runtime = struct {
 
     pub fn crefConstDefined(self: *const Runtime, cref: Value, id: SymbolId) bool {
         _ = self;
-        const innermost = cref.cast(RCRef);
+        const innermost = cref.cast(RCRef).lexical();
 
         var scope: ?*RCRef = innermost;
         while (scope) |s| : (scope = s.outer()) {
@@ -1040,12 +1040,12 @@ pub const Runtime = struct {
     }
 
     pub fn crefConstSet(self: *Runtime, cref: Value, id: SymbolId, val: Value) !void {
-        try self.constSet(cref.cast(RCRef).crefClass(), id, val);
+        try self.constSet(try cref.cast(RCRef).lexical().definitionTarget(self), id, val);
     }
 
     pub fn constAssign(self: *Runtime, owner: Value, id: SymbolId, val: Value) Error!void {
         const target = if (owner.isCref())
-            owner.cast(RCRef).crefClass()
+            try owner.cast(RCRef).lexical().definitionTarget(self)
         else if (owner.isClass() or owner.isModule())
             owner
         else
@@ -1310,7 +1310,7 @@ pub const Runtime = struct {
     }
 
     pub fn defineISeqMethod(self: *Runtime, cref: Value, id: SymbolId, is: Value) !void {
-        const target = cref.cast(RCRef).crefClass();
+        const target = try cref.cast(RCRef).definitionTarget(self);
 
         if (target.isFrozen()) return self.raiseFrozen(target);
 

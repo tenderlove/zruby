@@ -10,6 +10,7 @@ const RObject = @import("object.zig").RObject;
 const RISeq = @import("iseq.zig").RISeq;
 const method_mod = @import("method.zig");
 const RBlock = method_mod.RBlock;
+const RCRef = method_mod.RCRef;
 const Compiler = @import("frontend/compiler.zig").Compiler;
 const EvalScope = Compiler.EvalScope;
 
@@ -104,6 +105,19 @@ fn scopeChain(rt: *Runtime, alloc: std.mem.Allocator, code_in: Value) Error!std.
 /// a block over `binding`, or else over the frame that called `Kernel#eval`, for
 /// `Kernel#eval` to call. A block over a binding takes the binding as its argument.
 pub fn primitiveEvalCompile(rt: *Runtime, self_v: Value, src: Value, binding: Value, file: Value, line: Value) Error!Value {
+    return evalBlock(rt, self_v, src, binding, file, line, .none);
+}
+
+/// `Primitive.rb_eval_under(obj, src, file, line, module_eval)`: `src` compiled
+/// over the frame that called `instance_eval` or `module_eval`, with `obj` as self
+/// and `def`s landing on its singleton class, or on `obj` itself for `module_eval`.
+pub fn primitiveEvalUnder(rt: *Runtime, obj: Value, src: Value, file: Value, line: Value, module_eval: Value) Error!Value {
+    return evalBlock(rt, obj, src, .qnil, file, line, if (module_eval.isTruthy()) .module else .instance);
+}
+
+const Under = enum { none, instance, module };
+
+fn evalBlock(rt: *Runtime, self_v: Value, src: Value, binding: Value, file: Value, line: Value, under: Under) Error!Value {
     if (!src.isString()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(src)});
     if (!binding.isNil()) try checkBinding(rt, binding);
     if (!file.isNil() and !file.isString()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(file)});
@@ -120,6 +134,14 @@ pub fn primitiveEvalCompile(rt: *Runtime, self_v: Value, src: Value, binding: Va
     const code = try alloc.dupe(u8, src.cast(RString).slice());
 
     const caller = try rt.vm.callerFrame(false);
+    const path = if (!file.isNil())
+        try alloc.dupe(u8, file.cast(RString).slice())
+    else if (caller) |cf|
+        try std.fmt.allocPrint(alloc, "(eval at {s}:{d})", .{ rt.id2name(method_mod.codeIseq(cf.code).cast(RISeq).origin_path), cf.line orelse 0 })
+    else
+        "(eval)";
+    const first_line: i32 = if (line.isNil()) 1 else @intCast(line.toInt());
+
     const recv = scope.holdRef(if (binding.isNil()) self_v else try field(rt, binding, .self));
     const cref = scope.holdRef(if (!binding.isNil()) try field(rt, binding, .cref) else if (caller) |cf| method_mod.codeCref(cf.code) else rt.top_cref);
     const blk = scope.holdRef(if (!binding.isNil()) try field(rt, binding, .block) else if (caller) |cf| cf.block else Value.qnil);
@@ -132,13 +154,11 @@ pub fn primitiveEvalCompile(rt: *Runtime, self_v: Value, src: Value, binding: Va
         try field(rt, binding, .env)
     else if (outer_code.get().isNil()) Value.qnil else caller.?.env);
 
-    const path = if (!file.isNil())
-        try alloc.dupe(u8, file.cast(RString).slice())
-    else if (caller) |cf|
-        try std.fmt.allocPrint(alloc, "(eval at {s}:{d})", .{ rt.id2name(method_mod.codeIseq(cf.code).cast(RISeq).origin_path), cf.line orelse 0 })
-    else
-        "(eval)";
-    const first_line: i32 = if (line.isNil()) 1 else @intCast(line.toInt());
+    switch (under) {
+        .none => {},
+        .instance => cref.set(try RCRef.forInstance(rt, recv.get(), cref.get())),
+        .module => cref.set(try RCRef.init(rt, recv.get(), cref.get(), .public)),
+    }
 
     const outer = if (outer_code.get().isNil()) std.ArrayList(EvalScope).empty else try scopeChain(rt, alloc, outer_code.get());
 

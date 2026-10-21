@@ -1285,7 +1285,11 @@ pub const Compiler = struct {
             return try scope.pushCall(fcore, "make_binding", &.{recv_op});
         }
 
-        if (node.*.receiver == null and block_op == null and std.mem.eql(u8, name, "eval")) {
+        // A String of code runs over this frame's locals
+        if (block_op == null and ((node.*.receiver == null and std.mem.eql(u8, name, "eval")) or
+            std.mem.eql(u8, name, "instance_eval") or std.mem.eql(u8, name, "class_eval") or
+            std.mem.eql(u8, name, "module_eval")))
+        {
             try exposeLocals(scope);
             try cc.spillLocals(scope);
             const call = try scope.pushCallWithBlock(recv_op, name, params.items, null, flags);
@@ -5182,4 +5186,41 @@ test "a binding keeps its frame's locals, and an eval through it adds its own" {
         \\].inspect
     );
     try testing.expectEqualStrings("[[:ok, :defined, Foo], 31, :y, 2, 3, false, \"main\"]", v.cast(RString).slice());
+}
+
+test "instance_eval and module_eval run a String in the caller's locals under another self and scope" {
+    const Process = @import("../process.zig").Process;
+    const RString = @import("../string.zig").RString;
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // A String is written inside the receiver, so its constants and `def`s are the
+    // receiver's; a block keeps the constants of where it was written. An immediate
+    // has no singleton class to define anything on.
+    const v = try vm.evalString(mem,
+        \\Const = :top
+        \\class C
+        \\  Const = :C
+        \\end
+        \\class Integer
+        \\  Const = :int
+        \\end
+        \\x = 5
+        \\o = Object.new
+        \\C.class_eval %{ def from_string = Const }
+        \\C.class_eval { def from_block = Const }
+        \\o.instance_eval "def single = x"
+        \\refused = begin
+        \\  1.instance_eval "Nope = 1"
+        \\rescue TypeError => e
+        \\  e.message
+        \\end
+        \\[
+        \\  C.new.from_string, C.new.from_block, C.module_eval { Const },
+        \\  o.instance_eval("[equal?(o), x + 1]"), 1.instance_eval("Const"),
+        \\  o.respond_to?(:single), refused,
+        \\].inspect
+    );
+    try testing.expectEqualStrings("[:C, :top, :top, [true, 6], :int, true, \"can't define singleton\"]", v.cast(RString).slice());
 }
