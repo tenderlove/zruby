@@ -86,6 +86,7 @@ const Function = function_mod.Function;
 const Arity = function_mod.Arity;
 const RString = @import("../../string.zig").RString;
 const RBignum = @import("../../bignum.zig").RBignum;
+const RFloat = @import("../../numeric.zig").RFloat;
 const numeric = @import("../../numeric.zig").RNumeric;
 const compareReal = numeric.compare;
 const RClass = @import("../../class.zig").RClass;
@@ -4800,6 +4801,7 @@ pub fn assemble(mem: std.mem.Allocator, rt: *Runtime, spec: Assembly) !Value {
             .imm => |v| v,
             .str => |x| try rt.newFrozenStringIn(x.bytes, x.enc),
             .big => |x| try RBignum.fromDigits(rt, x.digits, x.negative),
+            .float => |d| try RFloat.init(rt, d),
             .encoding => |e| encoding.REncoding.of(rt, e),
             // Compiled here, once: a literal is the same `Regexp` object on
             // every evaluation, and a pattern Onigmo rejects raises now.
@@ -5142,6 +5144,7 @@ fn immediateAt(iseq: *RISeq, k: u16) !lir.Immediate {
     return switch (val.header().bits.layout) {
         .string => .{ .str = .{ .bytes = val.cast(RString).slice(), .enc = val.encodingIndex() } },
         .bignum => .{ .big = .{ .digits = val.cast(RBignum).digits(), .negative = val.cast(RBignum).isNegative() } },
+        .float => .{ .float = val.cast(RFloat).value },
         .regexp => blk: {
             const re = val.cast(RRegexp);
             break :blk .{ .regexp = .{ .bytes = re.src.cast(RString).slice(), .enc = re.src.encodingIndex(), .options = re.options() } };
@@ -6983,6 +6986,20 @@ test "a destructuring parameter pads and coerces" {
         \\ end
         \\ f { |(a, b)| a }
     ));
+}
+
+test "a float literal no flonum can hold is boxed into the constant pool" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Out of the flonum band at both ends, and the zero only a sign tells apart. Each
+    // is one pooled object, so the method returns the same Float every time.
+    const v = try vm.evalString(mem,
+        \\def big = 1e300
+        \\[big, 1e-320, -0.0, 0.0, big.equal?(big), (-0.0).frozen?].inspect
+    );
+    try testing.expectEqualStrings("[1.0e+300, 1.0e-320, -0.0, 0.0, true, true]", v.cast(RString).slice());
 }
 
 test "eval produces an immediate flonum for a float literal" {

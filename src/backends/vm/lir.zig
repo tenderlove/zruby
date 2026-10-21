@@ -89,6 +89,8 @@ pub const Immediate = union(enum) {
     imm: Value,
     str: Str,
     big: Big,
+    /// A Float literal no flonum can hold, boxed when the pool is built.
+    float: f64,
     encoding: encoding.Index,
     regexp: Re,
     /// A `callstatic` site's pair: the builtin class it is bound to, then the method,
@@ -105,6 +107,8 @@ pub const Immediate = union(enum) {
             .imm => |v| other == .imm and other.imm == v,
             .str => |b| other == .str and other.str.enc == b.enc and std.mem.eql(u8, other.str.bytes, b.bytes),
             .big => |b| other == .big and other.big.negative == b.negative and std.mem.eql(u64, other.big.digits, b.digits),
+            // By bits: `-0.0` is not `0.0`, and a NaN is still the same literal.
+            .float => |d| other == .float and @as(u64, @bitCast(other.float)) == @as(u64, @bitCast(d)),
             .encoding => |e| other == .encoding and other.encoding == e,
             .regexp => |r| other == .regexp and other.regexp.enc == r.enc and
                 std.meta.eql(other.regexp.options, r.options) and
@@ -991,7 +995,7 @@ const LirAssembler = struct {
             } }),
             .loadfloat => |x| try self.append(mem, insn, .{ .ldrimm = .{
                 .dst = site.write(insn),
-                .val = .{ .imm = try flonum(x.val) },
+                .val = floatImmediate(x.val),
             } }),
             .loadnil => try self.append(mem, insn, .{ .ldrimm = .{
                 .dst = site.write(insn),
@@ -2134,8 +2138,9 @@ fn fixnum(val: u64) !Value {
     return Value.fromIntChecked(signed) orelse error.IntegerTooWideForFixnum;
 }
 
-fn flonum(val: f64) !Value {
-    return Value.flonumFromDouble(val) orelse error.FloatNotImmediate;
+fn floatImmediate(val: f64) Immediate {
+    if (Value.flonumFromDouble(val)) |v| return .{ .imm = v };
+    return .{ .float = val };
 }
 
 /// The two things a flat instruction list can get wrong silently:
@@ -2927,6 +2932,7 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
                 .imm => |v| try writeValue(v, w),
                 .str => |b| try w.print("\"{s}\"", .{b.bytes}),
                 .big => |b| try w.print("{s}big{any}", .{ if (b.negative) "-" else "", b.digits }),
+                .float => |d| try w.print("{d}", .{d}),
                 .encoding => |e| try w.print("{s}", .{encoding.name(e)}),
                 .regexp => |r| try w.print("/{s}/{s}{s}{s}", .{
                     r.bytes,
