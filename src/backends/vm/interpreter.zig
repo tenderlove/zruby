@@ -1194,14 +1194,54 @@ pub const VM = struct {
         };
     }
 
-    /// The code running in the frame `code` captured its env from, or null when it
-    /// captured none.
-    pub fn outerCode(self: *VM, code: Value) ?Value {
+    pub const Level = struct { code: Value, env: Value };
+
+    /// One level out from `code`: the env it captured and the code running in the
+    /// frame that env belongs to. Null when it captured none.
+    pub fn outerLevel(self: *VM, code: Value) ?Level {
         const ep = method_mod.codeEp(code);
         if (!ep.isFixnum() and !ep.isHeapObject()) return null;
         const env = self.liveEnv(ep);
-        if (env.isHeapObject()) return env.cast(ArrayBuffer).slice()[frame_method];
-        return self.ec.stack[@as(usize, @intCast(env.toInt())) - frame_header_len + frame_method];
+        return .{ .code = self.envSlots(env)[frame_method], .env = env };
+    }
+
+    /// An env's frame words, header first: the stack frame, or its heap copy.
+    fn envSlots(self: *VM, env_in: Value) []Value {
+        const env = self.liveEnv(env_in);
+        if (env.isHeapObject()) return env.cast(ArrayBuffer).slice();
+        const fp = @as(usize, @intCast(env.toInt())) - frame_header_len;
+        return self.ec.stack[fp..];
+    }
+
+    pub fn envGet(self: *VM, env: Value, offset: usize) Value {
+        return self.envSlots(env)[frame_header_len + offset];
+    }
+
+    pub fn envSet(self: *VM, env_in: Value, offset: usize, value: Value) void {
+        const env = self.liveEnv(env_in);
+        if (env.isHeapObject()) {
+            const slots = env.cast(ArrayBuffer).slice();
+            self.rt.heap.writeRef(env, &slots[frame_header_len + offset], value);
+        } else {
+            self.ec.stack[@as(usize, @intCast(env.toInt())) + offset] = value;
+        }
+    }
+
+    /// Move the env of every block out from `code_in` to the heap, as a binding over
+    /// them must outlive their frames.
+    pub fn escapeChain(self: *VM, code_in: Value) RtError!void {
+        const scope = self.rt.newScope();
+        defer scope.release();
+        const code = scope.holdRef(code_in);
+        while (code.get().isLayout(.block)) {
+            const ep = code.get().cast(RBlock).ep;
+            if (ep.isFixnum()) {
+                const buf = try self.escapeFrame(@as(usize, @intCast(ep.toInt())) - frame_header_len);
+                self.rt.heap.writeRef(code.get(), &code.get().cast(RBlock).ep, buf);
+            } else if (!ep.isHeapObject()) return;
+            const next = self.outerLevel(code.get()) orelse return;
+            code.set(next.code);
+        }
     }
 
     // Get the CallInfo at frame `fp`.
@@ -7691,14 +7731,13 @@ test "a raise lands on a handler in the frame that raised" {
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
-    // A bare `raise` is a RuntimeError with no message, and `Exception#message` answers the
-    // class name for one of those. That the handler reaches `message` at all means it bound
-    // the exception *object*, not some leftover register.
+    // A bare `raise` is a RuntimeError. That the handler reaches its class at all means
+    // it bound the exception *object*, not some leftover register.
     const result = try vm.evalString(mem,
         \\ begin
         \\   raise
         \\ rescue => e
-        \\   e.message
+        \\   e.class.name
         \\ end
     );
     try testing.expectEqualStrings("RuntimeError", result.cast(RString).slice());
@@ -7718,7 +7757,7 @@ test "a raise crosses frames to the nearest enclosing handler" {
         \\ begin
         \\   mid
         \\ rescue => e
-        \\   e.message
+        \\   e.class.name
         \\ end
     );
     try testing.expectEqualStrings("RuntimeError", result.cast(RString).slice());

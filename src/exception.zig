@@ -179,11 +179,12 @@ pub const RException = struct {
         _ = recv;
         const exc = switch (args.len) {
             // A bare `raise` re-raises whatever is in flight. Only a handler has
-            // anything in flight, so elsewhere this is a fresh `RuntimeError`.
+            // anything in flight, so elsewhere this is a fresh `RuntimeError` with an
+            // empty message.
             0 => if (rt.errinfo.isHeapObject())
                 rt.errinfo
             else
-                try RException.init(rt, rt.eRuntimeError, .qnil),
+                try RException.init(rt, rt.eRuntimeError, try rt.newString("")),
             1 => blk: {
                 const arg = args[0];
                 if (arg.isClass()) break :blk try instantiate(rt, arg, &.{});

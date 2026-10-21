@@ -1,0 +1,238 @@
+const std = @import("std");
+const runtime = @import("runtime.zig");
+const Runtime = runtime.Runtime;
+const Error = runtime.Error;
+const Value = @import("value.zig").Value;
+const SymbolId = @import("symbol.zig").SymbolId;
+const RString = @import("string.zig").RString;
+const RArray = @import("array.zig").RArray;
+const RObject = @import("object.zig").RObject;
+const RISeq = @import("iseq.zig").RISeq;
+const method_mod = @import("method.zig");
+const RBlock = method_mod.RBlock;
+const Compiler = @import("frontend/compiler.zig").Compiler;
+const EvalScope = Compiler.EvalScope;
+
+/// A `Binding` is a plain object whose fields are ivars without an `@`, so Ruby
+/// can't reach them. `code` and `env` are the innermost scope it sees: the frame
+/// it was made in, or the last `eval` through it that defined locals.
+const Field = enum { self, cref, block, code, env };
+
+fn field(rt: *Runtime, b: Value, f: Field) Error!Value {
+    return rt.ivarGet(b, try rt.intern(@tagName(f)));
+}
+
+fn setField(rt: *Runtime, b: Value, f: Field, v: Value) Error!void {
+    try rt.ivarSet(b, try rt.intern(@tagName(f)), v);
+}
+
+fn newBinding(rt: *Runtime, self_v: Value, cref: Value, block: Value, code: Value, env: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const vals = [_]handle_t{ scope.holdRef(self_v), scope.holdRef(cref), scope.holdRef(block), scope.holdRef(code), scope.holdRef(env) };
+    const b = scope.holdRef(try RObject.init(rt, rt.cBinding));
+    inline for (comptime std.enums.values(Field), 0..) |f, i| try setField(rt, b.get(), f, vals[i].get());
+    return b.get();
+}
+
+const handle_t = @import("handle.zig").Ref;
+
+pub fn initialize(rt: *Runtime) !void {
+    rt.cBinding = try rt.defineClass("Binding", rt.cObject);
+    try rt.undefAllocFunc(rt.cBinding);
+    _ = try rt.defineConst("TOPLEVEL_BINDING", try newBinding(rt, rt.top_self, rt.top_cref, .qnil, .qnil, .qnil));
+}
+
+/// `Primitive.rb_binding_new(self)`, behind a call to `binding`: the frame that
+/// called it, moved to the heap so the binding can outlive it.
+pub fn primitiveBindingNew(rt: *Runtime, self_v: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const recv = scope.holdRef(self_v);
+    const cf = try rt.vm.callerFrame(true) orelse return newBinding(rt, recv.get(), rt.top_cref, .qnil, .qnil, .qnil);
+    const code = scope.holdRef(cf.code);
+    const env = scope.holdRef(cf.env);
+    const block = scope.holdRef(cf.block);
+    try rt.vm.escapeChain(code.get());
+    if (block.get().isLayout(.block)) block.set(try rt.vm.reifyBlock(block.get()));
+    return newBinding(rt, recv.get(), method_mod.codeCref(code.get()), block.get(), code.get(), env.get());
+}
+
+/// `Primitive.rb_binding_extend(binding)`, which an `eval` through a binding calls
+/// first when it defines locals: its frame becomes the binding's innermost scope,
+/// so the next `eval` sees them.
+pub fn primitiveBindingExtend(rt: *Runtime, b: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const held = scope.holdRef(b);
+    const cf = try rt.vm.callerFrame(true) orelse return .qnil;
+    const code = scope.holdRef(cf.code);
+    const env = scope.holdRef(cf.env);
+    try setField(rt, held.get(), .code, code.get());
+    try setField(rt, held.get(), .env, env.get());
+    return .qnil;
+}
+
+fn checkBinding(rt: *Runtime, b: Value) Error!void {
+    if (!b.isHeapObject() or rt.classOf(b) != rt.cBinding)
+        return rt.raisef(rt.eTypeError, "wrong argument type {s} (expected binding)", .{rt.nameOfClassOf(b)});
+}
+
+/// The scopes `code` sits in, outermost first, as the compiler wants them.
+fn scopeChain(rt: *Runtime, alloc: std.mem.Allocator, code_in: Value) Error!std.ArrayList(EvalScope) {
+    var outer: std.ArrayList(EvalScope) = .empty;
+    var at: ?Value = code_in;
+    // Nothing below allocates on the object heap, so `at` stays put.
+    while (at) |c| {
+        const iseq = method_mod.codeIseq(c).cast(RISeq);
+        const names = try alloc.alloc([]const u8, iseq.local_len);
+        for (iseq.localIds(), names) |id, *name| name.* = rt.id2name(id);
+        const is_block = c.isLayout(.block);
+        try outer.append(alloc, .{
+            .locals = names,
+            .kind = if (is_block)
+                (if (c.cast(RBlock).isLambda()) .lambda else .block)
+            else if (iseq.is_method) .method else .other,
+        });
+        at = if (is_block) (if (rt.vm.outerLevel(c)) |l| l.code else null) else null;
+    }
+    std.mem.reverse(EvalScope, outer.items);
+    return outer;
+}
+
+/// `Primitive.rb_eval_compile(self, src, binding, file, line)`: `src` compiled as
+/// a block over `binding`, or else over the frame that called `Kernel#eval`, for
+/// `Kernel#eval` to call. A block over a binding takes the binding as its argument.
+pub fn primitiveEvalCompile(rt: *Runtime, self_v: Value, src: Value, binding: Value, file: Value, line: Value) Error!Value {
+    if (!src.isString()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(src)});
+    if (!binding.isNil()) try checkBinding(rt, binding);
+    if (!file.isNil() and !file.isString()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(file)});
+    if (!line.isNil() and !line.isFixnum()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(line)});
+
+    const scope = rt.newScope();
+    defer scope.release();
+
+    var arena = std.heap.ArenaAllocator.init(rt.mem);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // Copied out: compiling moves the heap.
+    const code = try alloc.dupe(u8, src.cast(RString).slice());
+
+    const caller = try rt.vm.callerFrame(false);
+    const recv = scope.holdRef(if (binding.isNil()) self_v else try field(rt, binding, .self));
+    const cref = scope.holdRef(if (!binding.isNil()) try field(rt, binding, .cref) else if (caller) |cf| method_mod.codeCref(cf.code) else rt.top_cref);
+    const blk = scope.holdRef(if (!binding.isNil()) try field(rt, binding, .block) else if (caller) |cf| cf.block else Value.qnil);
+    // Locals are only where the caller was compiled to put them for an `eval`.
+    // One that wasn't (a `send(:eval, ...)`) gets none, and the string sees no locals.
+    const outer_code = scope.holdRef(if (!binding.isNil())
+        try field(rt, binding, .code)
+    else if (caller) |cf| (if (method_mod.codeIseq(cf.code).cast(RISeq).exposes_locals) cf.code else Value.qnil) else Value.qnil);
+    const env = scope.holdRef(if (!binding.isNil())
+        try field(rt, binding, .env)
+    else if (outer_code.get().isNil()) Value.qnil else caller.?.env);
+
+    const path = if (!file.isNil())
+        try alloc.dupe(u8, file.cast(RString).slice())
+    else if (caller) |cf|
+        try std.fmt.allocPrint(alloc, "(eval at {s}:{d})", .{ rt.id2name(method_mod.codeIseq(cf.code).cast(RISeq).origin_path), cf.line orelse 0 })
+    else
+        "(eval)";
+    const first_line: i32 = if (line.isNil()) 1 else @intCast(line.toInt());
+
+    const outer = if (outer_code.get().isNil()) std.ArrayList(EvalScope).empty else try scopeChain(rt, alloc, outer_code.get());
+
+    const iseq = scope.holdRef(Compiler.compileEval(rt.mem, rt, code, path, first_line, outer.items, !binding.isNil()) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.RubyException => return error.RubyException,
+        else => return rt.raisef(rt.eScriptError, "cannot compile eval ({t})", .{err}),
+    });
+
+    return RBlock.init(rt, rt.cProc, iseq.get(), cref.get(), recv.get(), blk.get(), env.get());
+}
+
+/// Where `name` lives in what `binding` sees: an env and the slot in it.
+const Slot = struct { env: Value, offset: usize };
+
+fn findLocal(rt: *Runtime, b: Value, name: SymbolId) Error!?Slot {
+    var code = try field(rt, b, .code);
+    var env = try field(rt, b, .env);
+    while (!code.isNil()) {
+        const iseq = method_mod.codeIseq(code).cast(RISeq);
+        for (iseq.localIds(), 0..) |id, i| if (id == name) return .{ .env = env, .offset = i };
+        if (!code.isLayout(.block)) return null;
+        const next = rt.vm.outerLevel(code) orelse return null;
+        code = next.code;
+        env = next.env;
+    }
+    return null;
+}
+
+fn localName(rt: *Runtime, name: Value) Error!SymbolId {
+    const id = if (name.isSymbol())
+        name.toSymbolId()
+    else if (name.isString())
+        try rt.intern(name.cast(RString).slice())
+    else
+        return rt.raisef(rt.eTypeError, "{s} is not a symbol nor a string", .{rt.nameOfClassOf(name)});
+    const text = rt.id2name(id);
+    const ok = text.len > 0 and (std.ascii.isLower(text[0]) or text[0] == '_' or text[0] >= 0x80) and
+        for (text) |ch| {
+            if (!(std.ascii.isAlphanumeric(ch) or ch == '_' or ch >= 0x80)) break false;
+        } else true;
+    if (!ok) return rt.raisef(rt.eNameError, "wrong local variable name '{s}' for binding", .{text});
+    return id;
+}
+
+/// `Primitive.rb_binding_local_get(binding, name)`
+pub fn primitiveLocalGet(rt: *Runtime, b: Value, name: Value) Error!Value {
+    const id = try localName(rt, name);
+    const slot = try findLocal(rt, b, id) orelse
+        return rt.raisef(rt.eNameError, "local variable '{s}' is not defined for {s}", .{ rt.id2name(id), "binding" });
+    const v = rt.vm.envGet(slot.env, slot.offset);
+    return if (v == Value.qundef or v == Value.absent) .qnil else v;
+}
+
+/// `Primitive.rb_binding_local_set(binding, name, value)`: false when the binding
+/// has no such local yet, for the caller to define it and try again.
+pub fn primitiveLocalSet(rt: *Runtime, b: Value, name: Value, value: Value) Error!Value {
+    const id = try localName(rt, name);
+    const slot = try findLocal(rt, b, id) orelse return .qfalse;
+    rt.vm.envSet(slot.env, slot.offset, value);
+    return .qtrue;
+}
+
+/// `Primitive.rb_binding_local_defined(binding, name)`
+pub fn primitiveLocalDefined(rt: *Runtime, b: Value, name: Value) Error!Value {
+    const id = try localName(rt, name);
+    return if (try findLocal(rt, b, id) != null) .qtrue else .qfalse;
+}
+
+/// `Primitive.rb_binding_local_variables(binding)`: innermost scope first, as CRuby.
+pub fn primitiveLocalVariables(rt: *Runtime, b_in: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const b = scope.holdRef(b_in);
+    const ary = scope.holdRef(try RArray.init(rt, 0, rt.cArray));
+    const code = scope.holdRef(try field(rt, b.get(), .code));
+    while (!code.get().isNil()) {
+        const iseq = method_mod.codeIseq(code.get()).cast(RISeq);
+        var i: usize = 0;
+        while (i < iseq.local_len) : (i += 1) {
+            const id = method_mod.codeIseq(code.get()).cast(RISeq).localIds()[i];
+            const text = rt.id2name(id);
+            // Hidden locals the compiler adds aren't Ruby's to see.
+            if (text.len == 0 or !(std.ascii.isLower(text[0]) or text[0] == '_' or text[0] >= 0x80)) continue;
+            _ = try RArray.arrayPush(rt, ary.get(), Value.fromSymbolId(id));
+        }
+        if (!code.get().isLayout(.block)) break;
+        const next = rt.vm.outerLevel(code.get()) orelse break;
+        code.set(next.code);
+    }
+    return ary.get();
+}
+
+/// `Primitive.rb_binding_receiver(binding)`
+pub fn primitiveReceiver(rt: *Runtime, b: Value) Error!Value {
+    return field(rt, b, .self);
+}

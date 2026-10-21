@@ -41,6 +41,7 @@ pub const Compiler = struct {
     builtin_table: ?[]const primitive.Builtin = null,
     sealed: bool = false,
     frozen_string_literal: ?bool = null,
+    eval_binding: bool = false,
 
     origins: *source.OriginTable,
 
@@ -161,7 +162,9 @@ pub const Compiler = struct {
 
     /// A run-time `eval` string, compiled as a block nested in `outer` (outermost
     /// first), whose locals it sees. A SyntaxError is raised, not returned.
-    pub fn compileEval(allocator: std.mem.Allocator, rt: *Runtime, code: []const u8, path: []const u8, line: i32, outer: []const EvalScope) !Value {
+    /// `through_binding`: the string's block takes the `Binding` as its argument, and
+    /// makes itself the binding's innermost scope if it defines locals.
+    pub fn compileEval(allocator: std.mem.Allocator, rt: *Runtime, code: []const u8, path: []const u8, line: i32, outer: []const EvalScope, through_binding: bool) !Value {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         const alloc = arena.allocator();
@@ -193,6 +196,7 @@ pub const Compiler = struct {
         defer cc.deinit(alloc);
         cc.sealed = !rt.allow_redef;
         cc.frozen_string_literal = rt.frozen_string_literal;
+        cc.eval_binding = through_binding;
 
         var parent: ?*Scope = null;
         defer while (parent) |p| {
@@ -831,9 +835,7 @@ pub const Compiler = struct {
         const target: *const c.pm_local_variable_target_node_t = @ptrCast(ref);
         if (target.*.depth != 0) return cc.notImplemented(ref, "rescue binding to a local of an enclosing scope");
 
-        const name = cc.stringFromId(target.*.name);
-        try scope.writeVariable(name, scope.currentBlock(), exc);
-        try cc.writeThrough(scope, name, exc);
+        try cc.writeLocalAt(scope, cc.stringFromId(target.*.name), 0, exc);
     }
 
     fn compileDefNode(cc: *Compiler, scope: *Scope, node: *const c.pm_def_node_t) !*Insn {
@@ -1272,9 +1274,18 @@ pub const Compiler = struct {
             return call;
         }
 
-        if (node.*.receiver == null and block_op == null and
-            (std.mem.eql(u8, name, "eval") or std.mem.eql(u8, name, "binding")))
-        {
+        // `binding` is known by name, never looked up: an alias or `send` of it isn't
+        // supported, which is what lets the caller keep its locals where it can see them.
+        if (node.*.receiver == null and block_op == null and params.items.len == 0 and std.mem.eql(u8, name, "binding")) {
+            try exposeLocals(scope);
+            // The binding sees later writes too, so this frame's locals stay in its env.
+            for (scope.locals) |lname| try scope.markCapturedAtDepth(lname, 0);
+            try cc.spillLocals(scope);
+            const fcore = try scope.pushLoadFrozenCore();
+            return try scope.pushCall(fcore, "make_binding", &.{recv_op});
+        }
+
+        if (node.*.receiver == null and block_op == null and std.mem.eql(u8, name, "eval")) {
             try exposeLocals(scope);
             try cc.spillLocals(scope);
             const call = try scope.pushCallWithBlock(recv_op, name, params.items, null, flags);
@@ -1996,6 +2007,11 @@ pub const Compiler = struct {
         scope.current_origin = try cc.originOf(ast_node);
 
         const self_raw = try scope.pushGetParam(0);
+        const binding_param = if (eval_body and cc.eval_binding) blk: {
+            cc.eval_binding = false;
+            scope.arity.required = 1;
+            break :blk try scope.pushGetParam(1);
+        } else null;
         try scope.writeVariable("self", scope.currentBlock(), self_raw);
 
         const param_base: usize = 1;
@@ -2277,6 +2293,14 @@ pub const Compiler = struct {
             if (scope.hasDef(lname)) continue;
             try scope.writeVariable(lname, scope.currentBlock(), try scope.pushLoadNil());
         }
+
+        // Locals an `eval` defines through a binding outlive it in the binding, so
+        // they live in an env the binding takes over before anything writes them.
+        if (binding_param) |b| if (scope.locals.len > 0) {
+            for (scope.locals) |lname| try scope.markCapturedAtDepth(lname, 0);
+            try cc.spillLocals(scope);
+            _ = try scope.pushCall(try scope.pushLoadFrozenCore(), "binding_extend", &.{b});
+        };
 
         // Now that every local exists, take each destructuring parameter apart —
         // before the optional defaults, so a default may read what it bound.
@@ -5117,4 +5141,45 @@ test "eval of a string built at run time sees the caller's locals through its en
         \\[Foo.new.run(1), Foo.new.early, Foo.new.gives { :y }, x, Foo.new.hidden, where].inspect
     );
     try testing.expectEqualStrings("[[3, 5], :from_eval, :y, 4, :name_error, [\"f.rb\", 10]]", v.cast(RString).slice());
+}
+
+test "a binding keeps its frame's locals, and an eval through it adds its own" {
+    const Process = @import("../process.zig").Process;
+    const RString = @import("../string.zig").RString;
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // A binding outliving its method, and one inside a block; locals an eval
+    // defines staying in the binding; a write after the binding was made; `yield`
+    // reaching the creator's block; and the local-variable accessors.
+    const v = try vm.evalString(mem,
+        \\class Foo
+        \\  def frame
+        \\    a = :ok
+        \\    binding
+        \\  end
+        \\  def nested
+        \\    v = 10
+        \\    [1].each { |i| w = 20; return binding }
+        \\  end
+        \\  def gives = binding
+        \\end
+        \\b = Foo.new.frame
+        \\eval("c = :defined", b)
+        \\x = 1
+        \\here = binding
+        \\x = 2
+        \\here.local_variable_set(:y, 3)
+        \\[
+        \\  eval("[a, c, self.class]", b),
+        \\  eval("v + w + i", Foo.new.nested),
+        \\  Foo.new.gives { :y }.eval("yield"),
+        \\  here.local_variable_get(:x),
+        \\  here.local_variable_get(:y),
+        \\  here.local_variable_defined?(:z),
+        \\  eval("self", TOPLEVEL_BINDING).to_s,
+        \\].inspect
+    );
+    try testing.expectEqualStrings("[[:ok, :defined, Foo], 31, :y, 2, 3, false, \"main\"]", v.cast(RString).slice());
 }

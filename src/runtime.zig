@@ -169,6 +169,7 @@ pub const Runtime = struct {
     cNumeric: Value = Value.absent,
     cObject: Value = Value.absent,
     cProc: Value = Value.absent,
+    cBinding: Value = Value.absent,
     cRange: Value = Value.absent,
     cRefinement: Value = Value.absent,
     cRegexp: Value = Value.absent,
@@ -442,6 +443,7 @@ pub const Runtime = struct {
         // Last, like CRuby's `Init_top_self`: it needs `Object` to have an allocator
         // and a `Kernel` to inherit, so everything above has to be standing first.
         try self.initTopSelf();
+        try @import("eval.zig").initialize(self);
     }
 
     pub fn makeMainThread(self: *Runtime, mem: std.mem.Allocator, vm: *VM) !*ThreadState {

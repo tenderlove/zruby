@@ -37,6 +37,7 @@ const features = [_]Feature{
     .{ .name = "string", .file = "<internal:string>", .source = @embedFile("builtin/string.rb") },
     .{ .name = "symbol", .file = "<internal:symbol>", .source = @embedFile("builtin/symbol.rb") },
     .{ .name = "method", .file = "<internal:method>", .source = @embedFile("builtin/method.rb") },
+    .{ .name = "binding", .file = "<internal:binding>", .source = @embedFile("builtin/binding.rb") },
     .{ .name = "nilclass", .file = "<internal:nilclass>", .source = @embedFile("builtin/nilclass.rb") },
     .{ .name = "array", .file = "<internal:array>", .source = @embedFile("builtin/array.rb") },
     .{ .name = "frozencore", .file = "<internal:frozencore>", .source = @embedFile("builtin/frozencore.rb") },
@@ -1457,9 +1458,9 @@ test "raise builds an exception, leaves it in errinfo, and stops the program" {
         \\begin; raise "boom"; rescue => e; e.class.equal?(RuntimeError) && e.message == "boom"; end
     ));
 
-    // A bare raise: RuntimeError, whose message falls back to the class name.
+    // A bare raise with nothing in flight: a RuntimeError with an empty message.
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
-        \\begin; raise; rescue => e; e.class.equal?(RuntimeError) && e.message == "RuntimeError"; end
+        \\begin; raise; rescue => e; e.class.equal?(RuntimeError) && e.message == ""; end
     ));
 
     // A class reached as an ordinary constant — what makes the tree `bootstrap` loads

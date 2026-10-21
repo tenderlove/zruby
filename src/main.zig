@@ -493,7 +493,9 @@ fn showUncaught(w: *std.Io.Writer, exc: Value, syms: *SymbolTable, path: []const
     } else {
         try w.print("{s}: ", .{path});
     }
-    if (msg.isHeapObject()) {
+    if (msg.isHeapObject() and msg.cast(RString).slice().len == 0) {
+        try w.writeAll("unhandled exception\n");
+    } else if (msg.isHeapObject()) {
         try w.print("{s} ({s})\n", .{ msg.cast(RString).slice(), name });
     } else {
         try w.print("{s} ({s})\n", .{ name, name });
