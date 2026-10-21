@@ -76,6 +76,7 @@ pub const RException = struct {
         try rt.defineAllocFunc(rt.cException, exceptionAlloc);
         try rt.defineMethod(rt.cException, "initialize", excInitialize);
         try rt.defineMethod(rt.cException, "message", excMessage);
+        try rt.defineMethod(rt.cException, "to_s", excMessage);
         try rt.defineMethod(rt.cException, "backtrace", excBacktrace);
         try rt.defineMethod(rt.eLoadError, "path", loadErrorPath);
         try rt.defineMethod(rt.mKernel, "raise", kernelRaise);
@@ -141,10 +142,14 @@ pub const RException = struct {
     }
 
     /// `Exception#message`.
+    /// `Exception#message` and `#to_s`: the message, or with none, the class's name.
     fn excMessage(rt: *Runtime, recv: Value) Error!Value {
         const exc = recv.cast(RException);
         if (exc.message.isHeapObject()) return exc.message;
-        return rt.classOf(recv).cast(RClass).classpath;
+        const class = rt.realClassOf(recv).cast(RClass);
+        if (class.classpath.isHeapObject()) return class.classpath;
+        var buf: [128]u8 = undefined;
+        return rt.newString(class.class2name(&buf));
     }
 
     pub fn getMessage(self: *RException) ?*RString {

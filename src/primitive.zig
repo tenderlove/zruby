@@ -91,6 +91,7 @@ pub const table = [_]Builtin{
     Builtin.of("rb_str_to_inum_strict", RString.builtinStrToInumStrict, .initMany(&.{ .fixnum, .bignum, .nil })),
     Builtin.of("rb_str_set_len", RString.builtinStrSetLen, .initOne(.string)),
     Builtin.of("rb_str_affix_p", RString.builtinStrAffixP, .initMany(&.{ .true_, .false_ })),
+    Builtin.of("rb_str_index", RString.builtinStrIndex, .initMany(&.{ .fixnum, .nil })).leaf(),
     Builtin.of("rb_reg_start_with_p", regexp.RRegexp.builtinRegStartWithP, .initMany(&.{ .true_, .false_ })),
     Builtin.of("rb_builtin_sym_to_s", symToS, .top),
     Builtin.of("rb_sym_key_needs_quote", symKeyNeedsQuote, .initMany(&.{ .true_, .false_ })),
@@ -125,6 +126,8 @@ pub const table = [_]Builtin{
     Builtin.of("rb_file_expand_path", load.builtinFileExpandPath, .top),
     Builtin.of("rb_respond_to", RObject.objRespondTo, .top),
     Builtin.of("rb_exc_rescuable_p", excRescuable, .initMany(&.{ .true_, .false_ })).leaf(),
+    Builtin.of("rb_errinfo_visible", errinfoVisible, .top).leaf(),
+    Builtin.of("rb_rescue_class", rescueClass, .initMany(&.{ .class, .module })),
     Builtin.of("rb_thread_spawn", @import("thread.zig").RThread.spawnPrimitive, .top),
     Builtin.of("rb_thread_join", @import("thread.zig").RThread.joinPrimitive, .top),
     Builtin.of("rb_thread_pass", @import("thread.zig").RThread.passPrimitive, .top),
@@ -334,6 +337,19 @@ fn excRescuable(rt: *Runtime, exc: Value) Error!Value {
     if (!exc.isHeapObject()) return Value.qtrue;
     const class = exc.classOf();
     return Value.fromBool(class != rt.cThrowData and class != rt.cFatal);
+}
+
+/// A class a `rescue` clause names, checked before anything calls its `===`.
+fn rescueClass(rt: *Runtime, class: Value) Error!Value {
+    if (class.isClass() or class.isModule()) return class;
+    return rt.raiseWith(rt.eTypeError, "class or module required for rescue clause");
+}
+
+/// `$!`: the exception being handled, as Ruby sees it. A `throw` or `break` on its
+/// way out is no exception at all, and a fatal error shows the one it carries.
+fn errinfoVisible(rt: *Runtime, exc: Value) Error!Value {
+    if (exc.isHeapObject() and exc.classOf() == rt.cThrowData) return .qnil;
+    return rt.unwrapFatal(exc);
 }
 
 fn addressOf(_: *Runtime, obj: Value) Error!Value {

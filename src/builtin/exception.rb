@@ -1,3 +1,14 @@
+class Exception
+  #: () -> String
+  def inspect
+    name = self.class.to_s
+    str = to_s
+    return name if str.empty?
+    return "#<#{name}:#{str.inspect}>" if str.include?("\n")
+    "#<#{name}: #{str}>"
+  end
+end
+
 class SystemExit
   #: (*untyped) -> void
   def initialize *args

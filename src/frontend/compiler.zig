@@ -637,8 +637,9 @@ pub const Compiler = struct {
                 const klass = try scope.pushGetConstant(cref, "StandardError");
                 try cc.emitEqqTest(scope, klass, exc, arm);
             } else {
+                const check = comptime primitive.indexOf(&primitive.table, "rb_rescue_class").?;
                 for (rc.*.exceptions.nodes[0..rc.*.exceptions.size]) |exc_node| {
-                    const klass = try cc.compileNode(scope, exc_node);
+                    const klass = try scope.pushInvokeBuiltin(check, "rb_rescue_class", &.{try cc.compileNode(scope, exc_node)});
                     try cc.emitEqqTest(scope, klass, exc, arm);
                 }
             }
@@ -2508,6 +2509,11 @@ pub const Compiler = struct {
 
     fn compileGlobalVariableReadNode(cc: *Compiler, scope: *Scope, node: *const c.pm_global_variable_read_node_t) !*Insn {
         const name = cc.stringFromId(node.*.name);
+        // `$!` is the exception in flight, which a handler keeps in `errinfo`.
+        if (std.mem.eql(u8, name, "$!")) {
+            const index = comptime primitive.indexOf(&primitive.table, "rb_errinfo_visible").?;
+            return try scope.pushInvokeBuiltin(index, "rb_errinfo_visible", &.{try scope.pushGetException()});
+        }
         return try scope.pushGetGlobalVariable(name);
     }
 

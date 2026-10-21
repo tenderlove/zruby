@@ -421,6 +421,8 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
     defer scope.release();
     const failure = scope.holdRef(try vm.rescueISeq(iseq, E.capture, data));
 
+    // An `at_exit` handler sees what ended the program in `$!`.
+    if (e.rt != null) vm.runtime().errinfo = failure.get();
     const handlers_ok = vm.runEndProcs(E.report, data);
 
     if (profile) {

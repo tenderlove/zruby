@@ -127,6 +127,11 @@ class String
     bytesize == 0
   end
 
+  #: (String) -> bool
+  def include? other
+    !Primitive.rb_str_index(self, Primitive.coerce_to(other, :str)).nil?
+  end
+
   #: (*untyped) -> bool
   def start_with? *prefixes
     i = 0

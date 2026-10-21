@@ -3589,3 +3589,51 @@ test "Time is an instant: now, at, arithmetic and comparison" {
         \\[true, true, true, 1000000000, 1000000000.0, 1, 500000000, 500000, 1000000001.5, 999999990, 10.0, 1000000000, true, true, true, nil, false, [TypeError, "time + time?"], [TypeError, "can't convert String into an exact number"]]
     , v.cast(RString).slice());
 }
+
+test "$! is the exception being handled, wherever it is read from" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Inside a handler, from a method it calls, in an `ensure` an exception is passing
+    // through, the inner one of two nested handlers, and nothing outside one.
+    const v = try vm.evalString(mem,
+        \\def current = $!
+        \\seen = []
+        \\begin
+        \\  raise "outer"
+        \\rescue
+        \\  seen << $!.message << current.message
+        \\  begin
+        \\    raise "inner"
+        \\  rescue
+        \\    seen << current.message
+        \\  end
+        \\  seen << current.message
+        \\end
+        \\begin
+        \\  begin
+        \\    raise "passing"
+        \\  ensure
+        \\    seen << current.message
+        \\  end
+        \\rescue
+        \\end
+        \\class NotAClass
+        \\  def ===(o) = true
+        \\end
+        \\checked = begin
+        \\  begin
+        \\    raise "x"
+        \\  rescue NotAClass.new
+        \\  end
+        \\rescue TypeError => e
+        \\  e.message
+        \\end
+        \\[seen, $!, RuntimeError.new("boom").inspect, checked].inspect
+    );
+    try testing.expectEqualStrings(
+        "[[\"outer\", \"outer\", \"inner\", \"outer\", \"passing\"], nil, \"#<RuntimeError: boom>\", \"class or module required for rescue clause\"]",
+        v.cast(RString).slice(),
+    );
+}
