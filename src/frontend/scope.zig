@@ -364,8 +364,8 @@ pub const Scope = struct {
         } });
     }
 
-    pub fn pushDefinedNode(self: *Scope, on: *Insn, what: []const u8, kind: DefinedKind) !*Insn {
-        return try self.pushInsn(.{ .defined = .{ .on = on, .what = what, .kind = kind } });
+    pub fn pushDefinedNode(self: *Scope, on: *Insn, caller: *Insn, what: []const u8, kind: DefinedKind) !*Insn {
+        return try self.pushInsn(.{ .defined = .{ .on = on, .caller = caller, .what = what, .kind = kind } });
     }
 
     pub fn pushDefinesMethod(self: *Scope, recv: *Insn, name: []const u8, cref: *Insn, func: *Function) !*Insn {

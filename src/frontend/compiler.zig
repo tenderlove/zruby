@@ -1260,8 +1260,11 @@ pub const Compiler = struct {
     fn compileCallWithReceiver(cc: *Compiler, scope: *Scope, node: *const c.pm_call_node_t, recv_op: *Insn, is_self_call: bool) !*Insn {
         var flags: ir.CallFlags = .{ .self_call = is_self_call };
 
+        // `x.y = v` / `a[i] = v` returns `v` regardless of writer returns.
+        var assigned: ?*Insn = null;
+        const attr_write = (node.*.base.flags & c.PM_CALL_NODE_FLAGS_ATTRIBUTE_WRITE) != 0;
         var params: std.ArrayList(*Insn) = if (node.*.arguments) |argnode|
-            try cc.compileArguments(scope, argnode, &flags)
+            try cc.compileArgumentsFrom(scope, argnode, &flags, 0, if (attr_write) &assigned else null)
         else
             .empty;
         defer params.deinit(cc.allocator);
@@ -1342,12 +1345,14 @@ pub const Compiler = struct {
                 // `def` took, and then nothing else can answer. It checks its own
                 // return, so the caller can just assume it.
                 if (scope.is_method and scope.lock == .final and std.mem.eql(u8, scope.name, name)) {
-                    return if (check.class == null) try scope.pushGuardType(call, check.atoms) else call;
+                    const checked = if (check.class == null) try scope.pushGuardType(call, check.atoms) else call;
+                    return assigned orelse checked;
                 }
-                return try cc.checkDeclared(scope, call, check);
+                const checked = try cc.checkDeclared(scope, call, check);
+                return assigned orelse checked;
             }
         }
-        return call;
+        return assigned orelse call;
     }
 
     /// `recv[k]` and `recv[k] = v` in their plain form, as `cget`/`cset`. Answers the
@@ -1364,10 +1369,12 @@ pub const Compiler = struct {
     }
 
     fn compileArguments(self: *Compiler, scope: *Scope, argnode: *const c.pm_arguments_node_t, flags: *ir.CallFlags) !std.ArrayList(*Insn) {
-        return self.compileArgumentsFrom(scope, argnode, flags, 0);
+        return self.compileArgumentsFrom(scope, argnode, flags, 0, null);
     }
 
-    fn compileArgumentsFrom(self: *Compiler, scope: *Scope, argnode: *const c.pm_arguments_node_t, flags: *ir.CallFlags, start: usize) !std.ArrayList(*Insn) {
+    /// `last`, when given, receives the final positional argument's value even when it
+    /// was folded onto a splat Array.
+    fn compileArgumentsFrom(self: *Compiler, scope: *Scope, argnode: *const c.pm_arguments_node_t, flags: *ir.CallFlags, start: usize, last: ?*?*Insn) !std.ArrayList(*Insn) {
         var params: std.ArrayList(*Insn) = .empty;
         // The splat Array trailing args fold onto, valid once `flags.has_splat`.
         var splat_param: *Insn = undefined;
@@ -1436,8 +1443,11 @@ pub const Compiler = struct {
                 const val = try self.compileNode(scope, arg);
                 const idx = comptime primitive.indexOf(&primitive.table, "rb_builtin_ary_push").?;
                 _ = try scope.pushInvokeBuiltin(idx, "rb_builtin_ary_push", &.{ splat_param, val });
+                if (last) |l| l.* = val;
             } else {
-                try params.append(self.allocator, (try self.compileNode(scope, arg)));
+                const val = try self.compileNode(scope, arg);
+                try params.append(self.allocator, val);
+                if (last) |l| l.* = val;
             }
         }
 
@@ -1751,8 +1761,61 @@ pub const Compiler = struct {
     };
 
     fn compileDefinedNode(cc: *Compiler, scope: *Scope, node: *const c.pm_defined_node_t) !*Insn {
+        if (definedRunsReceiver(node.*.value)) return try cc.compileGuardedDefined(scope, node.*.value);
+        return try cc.compileDefinedValue(scope, node.*.value);
+    }
+
+    fn definedRunsReceiver(value: *const c.pm_node_t) bool {
+        if (value.*.type != c.PM_CALL_NODE) return false;
+        const call: *const c.pm_call_node_t = @ptrCast(value);
+        const recv = call.*.receiver orelse return false;
+        return staticDefined(recv) == null;
+    }
+
+    /// `defined?(a(1).b)`: anything the receiver raises makes the answer nil.
+    fn compileGuardedDefined(cc: *Compiler, scope: *Scope, value: *const c.pm_node_t) !*Insn {
+        try cc.spillLocals(scope);
+        const saved = try scope.pushGetException();
+
+        const region = try cc.openRegion(scope);
+        try scope.sealBlock(region.body_entry);
+        scope.handler = region.pad;
+        region.body_entry.handler = region.pad;
+        scope.setCurrentBlock(region.body_entry);
+        const answer = try cc.compileDefinedValue(scope, value);
+        try scope.pushJump(region.exit);
+        scope.handler = region.outer;
+
+        // Throws and fatal errors keep going.
+        scope.setCurrentBlock(region.pad);
+        const exc = try scope.pushGetException();
+        try cc.reloadLocalsInPad(scope, region.pad);
+        const index = comptime primitive.indexOf(&primitive.table, "rb_exc_rescuable_p").?;
+        const rescuable = try scope.pushInvokeBuiltin(index, "rb_exc_rescuable_p", &.{exc});
+        const swallow = try scope.newBlock();
+        const past = try scope.newBlock();
+        try scope.pushCond(try scope.pushTest(rescuable), swallow, past);
+        try scope.sealBlock(swallow);
+        try scope.sealBlock(past);
+        scope.setCurrentBlock(past);
+        const self_past = try scope.readVariable("self", scope.currentBlock());
+        _ = try scope.pushLeave(try scope.pushCall(self_past, "raise", &.{exc}));
+
+        scope.setCurrentBlock(swallow);
+        try scope.pushSetException(saved);
+        const nil = try scope.pushLoadNil();
+        try scope.pushJump(region.exit);
+
+        try scope.sealBlock(region.exit);
+        scope.setCurrentBlock(region.exit);
+        var phi_params: std.ArrayList(*Insn) = .empty;
+        try phi_params.appendSlice(cc.allocator, &.{ answer, nil });
+        return try scope.pushPhi(phi_params);
+    }
+
+    fn compileDefinedValue(cc: *Compiler, scope: *Scope, value: *const c.pm_node_t) !*Insn {
         var exits: DefinedExits = .{};
-        const answer = try cc.compileDefinedExpr(scope, node.*.value, &exits);
+        const answer = try cc.compileDefinedExpr(scope, value, &exits);
         const merge = exits.merge orelse return answer;
         try scope.pushJump(merge);
         try scope.sealBlock(merge);
@@ -1770,17 +1833,17 @@ pub const Compiler = struct {
                 const parent_node = read.*.parent orelse return cc.notImplemented(@ptrCast(value), null);
                 try cc.definedPrecheck(scope, parent_node, exits);
                 const parent = try cc.compileNode(scope, parent_node);
-                break :blk try scope.pushDefinedNode(parent, cc.stringFromId(read.*.name), .constant);
+                break :blk try scope.pushDefinedNode(parent, try scope.readVariable("self", scope.currentBlock()), cc.stringFromId(read.*.name), .constant);
             },
             c.PM_CONSTANT_READ_NODE => blk: {
                 const read: *const c.pm_constant_read_node_t = @ptrCast(value);
                 const cref = try scope.readVariable("%cref", scope.currentBlock());
-                break :blk try scope.pushDefinedNode(cref, cc.stringFromId(read.*.name), .constant);
+                break :blk try scope.pushDefinedNode(cref, try scope.readVariable("self", scope.currentBlock()), cc.stringFromId(read.*.name), .constant);
             },
             c.PM_INSTANCE_VARIABLE_READ_NODE => blk: {
                 const read: *const c.pm_instance_variable_read_node_t = @ptrCast(value);
                 const self_op = try scope.readVariable("self", scope.currentBlock());
-                break :blk try scope.pushDefinedNode(self_op, cc.stringFromId(read.*.name), .ivar);
+                break :blk try scope.pushDefinedNode(self_op, self_op, cc.stringFromId(read.*.name), .ivar);
             },
             c.PM_CALL_NODE => blk: {
                 const call: *const c.pm_call_node_t = @ptrCast(value);
@@ -1795,12 +1858,12 @@ pub const Compiler = struct {
                 // `defined?(self.foo)` does not.
                 const recv_node = call.*.receiver orelse {
                     const self_op = try scope.readVariable("self", scope.currentBlock());
-                    break :blk try scope.pushDefinedNode(self_op, cc.stringFromId(call.*.name), .func);
+                    break :blk try scope.pushDefinedNode(self_op, self_op, cc.stringFromId(call.*.name), .func);
                 };
-                // CRuby also rescues a receiver that raises into nil; this lets it raise.
                 try cc.definedPrecheck(scope, recv_node, exits);
                 const recv = try cc.compileNode(scope, recv_node);
-                break :blk try scope.pushDefinedNode(recv, cc.stringFromId(call.*.name), .method);
+                const caller = try scope.readVariable("self", scope.currentBlock());
+                break :blk try scope.pushDefinedNode(recv, caller, cc.stringFromId(call.*.name), .method);
             },
             else => return cc.notImplemented(@ptrCast(value), null),
         };
@@ -2971,7 +3034,6 @@ pub const Compiler = struct {
             return switch (inl) {
                 .rb_builtin_is_string => try scope.pushIsType(params.items[0], .string),
                 .rb_builtin_is_array => try scope.pushIsType(params.items[0], .array),
-                .rb_builtin_eql => try scope.pushEql(params.items[0], params.items[1]),
                 .rb_builtin_alen => try scope.pushAlen(params.items[0]),
                 .rb_builtin_is_fixnum => try scope.pushIsType(params.items[0], .fixnum),
                 .rb_builtin_is_proc => try scope.pushIsType(params.items[0], .block),
@@ -3017,7 +3079,7 @@ pub const Compiler = struct {
 
         // `self_call` is the funcall flag: it skips the private-visibility check.
         var flags: ir.CallFlags = .{ .self_call = true, .dispatch = true };
-        var params = try cc.compileArgumentsFrom(scope, argnode, &flags, 2);
+        var params = try cc.compileArgumentsFrom(scope, argnode, &flags, 2, null);
         defer params.deinit(cc.allocator);
 
         // Forward this frame's block when the tail is `...`.

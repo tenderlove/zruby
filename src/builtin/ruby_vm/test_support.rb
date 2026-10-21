@@ -21,9 +21,9 @@ module RubyVM
     end
 
     # The `eql` instruction, which no user-visible method reaches: `eql?`, `==` and
-    # `equal?` are all redefinable and this is not.
+    # `equal?` are all redefinable, but `equal?` in a builtin folds to it.
     def self.eql(a, b)
-      Primitive.rb_builtin_eql(a, b)
+      a.equal?(b)
     end
 
     def self.fixnum_add(a, b)

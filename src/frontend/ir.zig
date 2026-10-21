@@ -251,6 +251,7 @@ pub const Instruction = union(InstructionName) {
         // constant-path parent. `what` is the statically-known name we look for on
         // it (always a compile-time symbol in Ruby; never a runtime value).
         on: *Insn,
+        caller: *Insn,
         what: []const u8,
         kind: DefinedKind,
     },

@@ -3131,15 +3131,15 @@ test "saturating_succ lowers to a saturating_add with no dispatch left" {
 }
 
 // Same property as the `saturating_add` test above, for the two-operand case: what
-// `eql` buys over a call to `eql?` is that no dispatch survives compilation, so no
+// `eql` buys over a call to `equal?` is that no dispatch survives compilation, so no
 // redefinition can reach it.
-test "Primitive.rb_builtin_eql lowers to an eql with no dispatch left" {
+test "equal? in a builtin lowers to an eql with no dispatch left" {
     const allocator = std.testing.allocator;
 
     const cfg = try compileBuiltinScope(allocator, "<primitive:test>",
         \\ a = 1
         \\ b = 2
-        \\ Primitive.rb_builtin_eql(a, b)
+        \\ a.equal?(b)
     );
     defer cfg.deinit();
 

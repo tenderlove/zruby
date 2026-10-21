@@ -1146,15 +1146,24 @@ pub const VM = struct {
         const scope = self.rt.newScope();
         defer scope.release();
         const blk = scope.holdRef(blk_in);
-        const ep = blk.get().cast(RBlock).ep;
-        if (ep.isFixnum()) {
-            const owner_fp = @as(usize, @intCast(ep.toInt())) - frame_header_len;
-            const buf = try self.escapeFrame(owner_fp);
-            // Read again: the allocation may have moved it.
-            self.rt.heap.writeRef(blk.get(), &blk.get().cast(RBlock).ep, buf);
-        }
+        try self.escapeBlockEnvs(blk.get());
         blk.get().cast(RBlock).markProc();
         return blk.get();
+    }
+
+    /// A block that outlives its frame takes every env it reaches with it: the outer
+    /// levels it reads through, and the creator's block a `yield` inside it calls.
+    fn escapeBlockEnvs(self: *VM, blk_in: Value) RtError!void {
+        const scope = self.rt.newScope();
+        defer scope.release();
+        const blk = scope.holdRef(blk_in);
+        try self.escapeChain(blk.get());
+        while (blk.get().isLayout(.block)) {
+            const yielded = blk.get().cast(RBlock).block;
+            if (yielded.isLayout(.block)) try self.escapeBlockEnvs(yielded);
+            const next = self.outerLevel(blk.get()) orelse return;
+            blk.set(next.code);
+        }
     }
 
     pub fn callerIseq(self: *VM) ?*RISeq {
@@ -1848,7 +1857,7 @@ pub const VM = struct {
             .defined => {
                 const x: Defined = @bitCast(v.words[pc]);
                 self.ec.sp = sp;
-                regs[x.dst] = try definedValue(self.rt, x.kind, regs[x.on], v.iseq.symbolIds()[x.sym]);
+                regs[x.dst] = try definedValue(self.rt, x.kind, regs[x.on], regs[x.caller], v.iseq.symbolIds()[x.sym]);
                 v.reload();
                 pc += 1;
                 continue :vm v.step(publish, pc);
@@ -3624,7 +3633,7 @@ pub const Op = opEnum: {
     break :opEnum @Enum(u8, .nonexhaustive, &nm, &values);
 };
 
-fn definedValue(rt: *Runtime, kind: ir.DefinedKind, on: Value, id: SymbolId) !Value {
+fn definedValue(rt: *Runtime, kind: ir.DefinedKind, on: Value, caller: Value, id: SymbolId) !Value {
     const present = switch (kind) {
         // Mirror `get_constant`'s lookup (see `Runtime.constLookup`): a bare constant
         // arrives with `on` = the cref and walks the lexical scope + ancestors, while a
@@ -3636,7 +3645,11 @@ fn definedValue(rt: *Runtime, kind: ir.DefinedKind, on: Value, id: SymbolId) !Va
             (on.isClass() or on.isModule()) and rt.scopedConstDefined(on, id),
         .ivar => on.isHeapObject() and rt.shapes.indexOf(on.header().shape().id, id) != null,
         .func => rt.findMethod(on, id) != null,
-        .method => if (rt.findMethod(on, id)) |m| m.cast(RMethod).visibility != .private else false,
+        .method => if (rt.findMethod(on, id)) |m| switch (m.cast(RMethod).visibility) {
+            .public => true,
+            .private => false,
+            .protected => rt.isKindOf(caller, m.cast(RMethod).owner),
+        } else false,
         else => unreachable,
     };
     if (!present) return Value.qnil;
@@ -3780,7 +3793,7 @@ pub const Sym = packed struct(u64) { op: Op, dst: u8, sym: u16, _pad: u32 = 0 };
 pub const GetGlobal = packed struct(u64) { op: Op, dst: u8, sym: u16, _pad: u32 = 0 };
 pub const SetGlobal = packed struct(u64) { op: Op, src: u8, sym: u16, _pad: u32 = 0 };
 pub const GetConstant = packed struct(u64) { op: Op, dst: u8, owner: u8, sym: u16, _pad: u24 = 0 };
-pub const Defined = packed struct(u64) { op: Op, dst: u8, on: u8, sym: u16, kind: ir.DefinedKind, _pad: u16 = 0 };
+pub const Defined = packed struct(u64) { op: Op, dst: u8, on: u8, sym: u16, kind: ir.DefinedKind, caller: u8, _pad: u8 = 0 };
 /// Same three operand widths as `GetConstant` and deliberately a different type: the
 /// register here is read, not written, and a site that reads `x.dst` off one of these
 /// is a bug the names should catch.
@@ -4357,6 +4370,7 @@ const Pools = struct {
                 .op = .defined,
                 .dst = try p.reg(x.dst),
                 .on = try p.reg(x.on),
+                .caller = try p.reg(x.caller),
                 .sym = try p.symbolIndex(x.what),
                 .kind = x.kind,
             }),
@@ -4974,6 +4988,7 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
         .defined => |x| .{ .defined = .{
             .dst = x.dst,
             .on = x.on,
+            .caller = x.caller,
             .what = try symbolAt(rt, iseq, x.sym),
             .kind = x.kind,
         } },
@@ -5574,7 +5589,7 @@ test "every instruction survives a trip through the ISeq" {
         .{ .concatstring = .{ .dst = 1, .lhs = 2, .rhs = 3 } },
         .{ .ldrsym = .{ .dst = 1, .name = "sym_name" } },
         .{ .ldrconst = .{ .dst = 1, .owner = 2, .name = "Const" } },
-        .{ .defined = .{ .dst = 1, .on = 2, .what = "Thing", .kind = .cvar } },
+        .{ .defined = .{ .dst = 1, .on = 2, .caller = 3, .what = "Thing", .kind = .cvar } },
         .{ .strconst = .{ .owner = 1, .name = "Other", .src = 2 } },
         .{ .ldrcbase = .{ .dst = 1, .cref = 2 } },
         .{ .tst = .{ .dst = 1, .src = 2 } },

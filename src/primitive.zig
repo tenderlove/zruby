@@ -181,8 +181,6 @@ pub const Inlined = enum {
     /// `Primitive.rb_builtin_is_array(x)` -> whether `x` is an Array.
     rb_builtin_is_array,
 
-    rb_builtin_eql,
-
     rb_builtin_alen,
 
     rb_builtin_is_fixnum,
@@ -201,7 +199,6 @@ pub const Inlined = enum {
     pub fn arity(self: Inlined) u8 {
         return switch (self) {
             .rb_builtin_alen, .rb_builtin_is_string, .rb_builtin_is_array, .rb_builtin_is_fixnum, .rb_builtin_is_proc, .rb_builtin_fixsign => 1,
-            .rb_builtin_eql => 2,
             .rb_ensure_cmp => 3,
         };
     }

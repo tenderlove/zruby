@@ -3,7 +3,7 @@ class RubyVM::FrozenCore
   def coerce_to_ary obj
     if Primitive.rb_respond_to(obj, :to_ary)
       res = obj.to_ary
-      if Primitive.rb_builtin_eql(res, nil)
+      if nil.equal?(res)
         [obj]
       elsif Primitive.rb_builtin_is_array(res)
         res
@@ -17,10 +17,12 @@ class RubyVM::FrozenCore
 
   # Coerce a splat argument (`foo(*obj)`) to an Array, following the `to_a`
   # rules: an object with `to_a` must return an Array, otherwise the value is
-  # wrapped in a one-element Array.
+  # wrapped in a one-element Array. `*nil` is empty without asking `nil.to_a`.
   #: (untyped) -> Array
   def coerce_to_a obj
-    if Primitive.rb_respond_to(obj, :to_a)
+    if nil.equal?(obj)
+      []
+    elsif Primitive.rb_respond_to(obj, :to_a)
       res = obj.to_a
       if Primitive.rb_builtin_is_array(res)
         res

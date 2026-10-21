@@ -139,7 +139,7 @@ pub const LirInsn = union(enum) {
     concatstring: struct { dst: Reg, lhs: Reg, rhs: Reg },
     ldrsym: struct { dst: Reg, name: []const u8 },
     ldrconst: struct { dst: Reg, owner: Reg, name: []const u8 },
-    defined: struct { dst: Reg, on: Reg, what: []const u8, kind: ir.DefinedKind },
+    defined: struct { dst: Reg, on: Reg, caller: Reg, what: []const u8, kind: ir.DefinedKind },
     strconst: struct { owner: Reg, name: []const u8, src: Reg },
     ldrcbase: struct { dst: Reg, cref: Reg },
     tst: struct { dst: Reg, src: Reg },
@@ -330,6 +330,7 @@ pub const LirInsn = union(enum) {
             },
             .defined => |x| {
                 op.read(x.on);
+                op.read(x.caller);
                 op.writes(x.dst);
             },
             .ldrcbase => |x| {
@@ -1136,6 +1137,7 @@ const LirAssembler = struct {
             .defined => |x| try self.append(mem, insn, .{ .defined = .{
                 .dst = site.write(insn),
                 .on = try site.read(x.on),
+                .caller = try site.read(x.caller),
                 .what = x.what,
                 .kind = x.kind,
             } }),
@@ -2989,6 +2991,8 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
             try writeReg(x.on, w);
+            try w.print(", ", .{});
+            try writeReg(x.caller, w);
             try w.print(", %{s} ({s})", .{ x.what, @tagName(x.kind) });
         },
         .strconst => |x| {
