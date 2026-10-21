@@ -154,6 +154,7 @@ const Lifter = struct {
         scope.trusted = iseq.trusted;
         scope.sealed = iseq.sealed;
         scope.lock = iseq.lock;
+        scope.is_method = iseq.is_method;
         try restoreLocals(scope, rt, iseq);
 
         const hir_blocks = try arena.alloc(*BasicBlock, blocks.count());
@@ -897,6 +898,7 @@ fn restoreLocals(scope: *Scope, rt: *Runtime, iseq: *RISeq) !void {
     for (iseq.localIds(), names) |id, *name| name.* = rt.id2name(id);
     scope.locals = names;
     scope.locals_in_env = iseq.locals_in_env;
+    scope.exposes_locals = iseq.exposes_locals;
 
     const kws = iseq.kwNameSlice();
     const kw_names = try arena.alloc([]const u8, kws.len);

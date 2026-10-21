@@ -235,6 +235,9 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
         \\-e, --eval <str>... Execute the given Ruby code instead of a file; may be repeated.
         \\-I <str>...      Add directories to $LOAD_PATH; colon-delimited, may be repeated.
         \\-W <str>         Warning level, as in CRuby's -W0/-W1/-W2 ($VERBOSE nil/false/true). A -W:category is accepted and ignored.
+        \\-c, --check      Check syntax only: compile the program, print "Syntax OK", and exit.
+        \\--enable-frozen-string-literal   String literals are frozen where no magic comment says.
+        \\--disable-frozen-string-literal  String literals are mutable where no magic comment says.
         \\
     ++ (if (profile)
         \\-o, --out <str>  Write a Firefox Profiler profile here instead of printing a table.
@@ -305,6 +308,9 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
 
     const vm = try Process.initWithEnviron(gpa, io, environ);
     defer vm.deinit(gpa);
+
+    if (res.args.@"enable-frozen-string-literal" != 0) vm.runtime().frozen_string_literal = true;
+    if (res.args.@"disable-frozen-string-literal" != 0) vm.runtime().frozen_string_literal = false;
 
     // In the order given, before the program can read `$LOAD_PATH` or require anything.
     for (res.args.I) |spec| try vm.pushIncludePath(spec);
@@ -395,6 +401,14 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
         },
         else => |other| return other,
     };
+
+    if (res.args.check != 0) {
+        var obuf: [64]u8 = undefined;
+        var ofw = std.Io.File.stdout().writerStreaming(io, &obuf);
+        try ofw.interface.writeAll("Syntax OK\n");
+        try ofw.interface.flush();
+        return;
+    }
 
     const profiler = if (profile) try Profiler.init(gpa, vm.vm.rt, vm.interpreter, .cli, .{
         .interval_ns = (res.args.interval orelse 1000) * std.time.ns_per_us,

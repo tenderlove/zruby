@@ -112,6 +112,7 @@ pub const table = [_]Builtin{
     Builtin.of("rb_find_feature", load.builtinFindFeature, .top),
     Builtin.of("rb_expand_relative", load.builtinExpandRelative, .top),
     Builtin.of("rb_caller_iseq", getCallerISeq, .top),
+    Builtin.of("rb_eval_compile", @import("eval.zig").primitiveEvalCompile, .top),
     Builtin.of("rb_file_dirname", load.builtinFileDirname, .top),
     Builtin.of("rb_file_expand_path", load.builtinFileExpandPath, .top),
     Builtin.of("rb_respond_to", RObject.objRespondTo, .top),

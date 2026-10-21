@@ -124,6 +124,8 @@ pub const Runtime = struct {
     /// `ZRUBY_ALLOW_REDEF`, read once at boot. Off, a method that existed at boot
     /// can't be redefined on a class that did, so compiled code binds to it.
     allow_redef: bool = false,
+    /// `--enable-frozen-string-literal` or `--disable-frozen-string-literal`
+    frozen_string_literal: ?bool = null,
     symbols: SymbolTable = .{},
     /// Ivar layouts. Per-`Runtime` because its edges are keyed by `SymbolId`,
     /// which `symbols` above interns per-`Runtime`. Set in `init`, not defaulted:

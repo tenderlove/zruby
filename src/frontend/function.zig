@@ -242,6 +242,8 @@ pub const Function = struct {
     locals: []const []const u8 = &.{},
     /// Whether those locals live in the frame's env. See `Scope.locals_in_env`.
     locals_in_env: bool = false,
+    exposes_locals: bool = false,
+    is_method: bool = false,
     arity: Arity = .{},
     trusted: bool = false,
     sealed: bool = false,
@@ -4024,7 +4026,7 @@ fn compileScopeOptions(allocator: std.mem.Allocator, file: []const u8, code: []c
     defer cc.deinit(allocator);
     cc.builtin_table = builtin_table;
     cc.sealed = sealed;
-    return try cc.compile(&scope_node);
+    return try cc.compile(&scope_node, null);
 }
 
 // Build a call-arg list the way compiler.zig does: the ArrayList is handed to

@@ -191,7 +191,7 @@ pub const Process = struct {
     }
 
     pub fn compileCFG(self: *Process, mem: std.mem.Allocator, code: []const u8, path: []const u8) !*Function {
-        return try Compiler.compileCFG(mem, code, path, !self.vm.rt.allow_redef);
+        return try Compiler.compileCFG(mem, code, path, .{ .sealed = !self.vm.rt.allow_redef, .frozen_string_literal = self.vm.rt.frozen_string_literal });
     }
 
     pub fn compileStringWithPath(self: *Process, mem: std.mem.Allocator, path: []const u8, code: []const u8) !Value {

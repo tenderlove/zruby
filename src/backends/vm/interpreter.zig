@@ -1168,6 +1168,42 @@ pub const VM = struct {
         return method_mod.codeIseq(self.ec.stack[caller_fp + frame_method]).cast(RISeq);
     }
 
+    pub const CallerFrame = struct {
+        code: Value,
+        block: Value,
+        env: Value,
+        line: ?u32,
+    };
+
+    /// The frame that called the Ruby method a primitive runs in: what `eval` and
+    /// `binding` run over. `escape` moves its env to the heap first, for a caller
+    /// that keeps it past the frame.
+    pub fn callerFrame(self: *VM, escape: bool) !?CallerFrame {
+        const method_fp = self.rubyFrameAt(self.ec.fp orelse return null) orelse return null;
+        const prev = self.ec.stack[method_fp + frame_prev_fp];
+        if (prev.isNil()) return null;
+        const fp = self.rubyFrameAt(@intCast(prev.toInt())) orelse return null;
+        const code = self.ec.stack[fp + frame_method];
+        const ret_pc = self.frameCall(method_fp).pc;
+        const pos = if (ret_pc == 0) null else method_mod.codeIseq(code).cast(RISeq).positionAt(ret_pc - 1);
+        return .{
+            .code = code,
+            .block = self.ec.stack[fp + frame_block],
+            .env = if (escape) try self.escapeFrame(fp) else self.ec.stack[fp + frame_env],
+            .line = if (pos) |p| p.line else null,
+        };
+    }
+
+    /// The code running in the frame `code` captured its env from, or null when it
+    /// captured none.
+    pub fn outerCode(self: *VM, code: Value) ?Value {
+        const ep = method_mod.codeEp(code);
+        if (!ep.isFixnum() and !ep.isHeapObject()) return null;
+        const env = self.liveEnv(ep);
+        if (env.isHeapObject()) return env.cast(ArrayBuffer).slice()[frame_method];
+        return self.ec.stack[@as(usize, @intCast(env.toInt())) - frame_header_len + frame_method];
+    }
+
     // Get the CallInfo at frame `fp`.
     fn incomingCallInfo(self: *VM, fp: usize) Value {
         const ret_pc: usize = self.frameCall(fp).pc;
@@ -4648,7 +4684,15 @@ fn encodeOnce(mem: std.mem.Allocator, rt: *Runtime, func: *Function, regs: usize
         .locals = func.locals,
         .locals_in_env = func.locals_in_env,
         .children = children_ref,
-        .meta = .{ .arity = func.arity, .trusted = func.trusted, .sealed = func.sealed, .lock = func.lock, .self_types = func.self_types },
+        .meta = .{
+            .arity = func.arity,
+            .trusted = func.trusted,
+            .sealed = func.sealed,
+            .lock = func.lock,
+            .self_types = func.self_types,
+            .exposes_locals = func.exposes_locals,
+            .is_method = func.is_method,
+        },
     });
 }
 
@@ -4774,6 +4818,8 @@ pub fn assemble(mem: std.mem.Allocator, rt: *Runtime, spec: Assembly) !Value {
             .self_types = spec.meta.self_types,
             .locals = local_ids,
             .locals_in_env = spec.locals_in_env,
+            .exposes_locals = spec.meta.exposes_locals,
+            .is_method = spec.meta.is_method,
         },
         rt.cISeq,
     );

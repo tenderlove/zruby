@@ -40,6 +40,7 @@ pub const Compiler = struct {
     scope_ids: u32 = 0,
     builtin_table: ?[]const primitive.Builtin = null,
     sealed: bool = false,
+    frozen_string_literal: ?bool = null,
 
     origins: *source.OriginTable,
 
@@ -95,12 +96,15 @@ pub const Compiler = struct {
         const alloc = arena.allocator();
 
         var message: ?[]const u8 = null;
-        const cfg = compileCFGReporting(alloc, code, path, !rt.allow_redef, &message) catch |err| switch (err) {
+        const cfg = compileCFGReporting(alloc, code, path, .{ .sealed = !rt.allow_redef, .frozen_string_literal = rt.frozen_string_literal }, &message) catch |err| switch (err) {
             error.SyntaxError => return rt.raiseWith(rt.eSyntaxError, message.?),
             else => |e| return e,
         };
         defer cfg.deinit();
+        return try encodeRoot(allocator, rt, cfg);
+    }
 
+    fn encodeRoot(allocator: std.mem.Allocator, rt: *Runtime, cfg: *Function) !Value {
         const scope = rt.newScope();
         defer scope.release();
         const iseq = scope.holdRef(try vm_interp.encode(allocator, rt, cfg));
@@ -108,38 +112,116 @@ pub const Compiler = struct {
         return iseq.get();
     }
 
-    pub fn compileCFG(alloc: std.mem.Allocator, code: []const u8, path: []const u8, sealed: bool) !*Function {
+    pub const Options = struct {
+        sealed: bool = false,
+        frozen_string_literal: ?bool = null,
+    };
+
+    pub fn compileCFG(alloc: std.mem.Allocator, code: []const u8, path: []const u8, opts: Options) !*Function {
         var message: ?[]const u8 = null;
-        return compileCFGReporting(alloc, code, path, sealed, &message);
+        return compileCFGReporting(alloc, code, path, opts, &message);
     }
 
     /// `compileCFG`, leaving the text of an `error.SyntaxError` in `message`, in `alloc`.
-    pub fn compileCFGReporting(alloc: std.mem.Allocator, code: []const u8, path: []const u8, sealed: bool, message: *?[]const u8) !*Function {
+    pub fn compileCFGReporting(alloc: std.mem.Allocator, code: []const u8, path: []const u8, opts: Options, message: *?[]const u8) !*Function {
+        var pm_opts: c.pm_options_t = std.mem.zeroes(c.pm_options_t);
+        defer c.pm_options_free(&pm_opts);
+        c.pm_options_line_set(&pm_opts, 1);
+        if (opts.frozen_string_literal) |frozen| c.pm_options_frozen_string_literal_set(&pm_opts, frozen);
+
         const parser = try prism.Prism.newParserCtx(alloc);
-        parser.init(code, code.len, null);
+        parser.init(code, code.len, &pm_opts);
         defer parser.deinit();
 
         const root_node = parser.parse();
         defer parser.nodeDestroy(root_node);
 
         if (parser.parser.error_list.size > 0) {
-            message.* = try syntaxErrorText(alloc, path, parser.parser);
+            message.* = try syntaxErrorText(alloc, path, 1, parser.parser);
             return error.SyntaxError;
         }
 
         var scope_node = try prism.pmNewScopeNode(root_node);
         const cc = try Compiler.init(alloc, parser, path);
         defer cc.deinit(alloc);
-        cc.sealed = sealed;
+        cc.sealed = opts.sealed;
+        cc.frozen_string_literal = opts.frozen_string_literal;
 
-        return cc.compile(&scope_node) catch |err| {
+        return cc.compile(&scope_node, null) catch |err| {
             if (err == error.SyntaxError) message.* = cc.syntax_error;
             return err;
         };
     }
 
+    /// A scope a run-time `eval` string sits in, which it reads locals out of.
+    pub const EvalScope = struct {
+        locals: []const []const u8,
+        kind: enum { method, block, lambda, other },
+    };
+
+    /// A run-time `eval` string, compiled as a block nested in `outer` (outermost
+    /// first), whose locals it sees. A SyntaxError is raised, not returned.
+    pub fn compileEval(allocator: std.mem.Allocator, rt: *Runtime, code: []const u8, path: []const u8, line: i32, outer: []const EvalScope) !Value {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+
+        // Prism takes the innermost scope as the string's own; an empty one keeps
+        // the string's new locals out of the caller's.
+        var pm_opts: c.pm_options_t = std.mem.zeroes(c.pm_options_t);
+        defer c.pm_options_free(&pm_opts);
+        if (!c.pm_options_scopes_init(&pm_opts, outer.len + 1)) return error.OutOfMemory;
+        if (!c.pm_options_scope_init(&pm_opts.scopes[outer.len], 0)) return error.OutOfMemory;
+        for (outer, 0..) |sc, i| {
+            const ps = &pm_opts.scopes[i];
+            if (!c.pm_options_scope_init(ps, sc.locals.len)) return error.OutOfMemory;
+            for (sc.locals, 0..) |name, j| c.pm_string_constant_init(&ps.locals[j], name.ptr, name.len);
+        }
+        if (rt.frozen_string_literal) |frozen| c.pm_options_frozen_string_literal_set(&pm_opts, frozen);
+        c.pm_options_line_set(&pm_opts, line);
+
+        const parser = try prism.Prism.newParserCtx(alloc);
+        parser.init(code, code.len, &pm_opts);
+        defer parser.deinit();
+        const root_node = parser.parse();
+        defer parser.nodeDestroy(root_node);
+
+        if (parser.parser.error_list.size > 0)
+            return rt.raiseWith(rt.eSyntaxError, try syntaxErrorText(alloc, path, line, parser.parser));
+
+        const cc = try Compiler.init(alloc, parser, path);
+        defer cc.deinit(alloc);
+        cc.sealed = !rt.allow_redef;
+        cc.frozen_string_literal = rt.frozen_string_literal;
+
+        var parent: ?*Scope = null;
+        defer while (parent) |p| {
+            parent = p.parent;
+            p.deinit();
+        };
+        for (outer) |sc| {
+            const s = try Scope.init(alloc, 0, "eval-outer", parent, sc.locals);
+            s.is_method = sc.kind == .method;
+            s.is_block = sc.kind == .block or sc.kind == .lambda;
+            s.is_lambda = sc.kind == .lambda;
+            parent = s;
+        }
+
+        // Its own scope is a block, so it needs one to sit in.
+        const fallback = if (parent == null) try Scope.init(alloc, 0, "eval-outer", null, &.{}) else null;
+        defer if (fallback) |f| f.deinit();
+
+        var scope_node = try prism.pmNewScopeNode(root_node);
+        const cfg = cc.compile(&scope_node, parent orelse fallback) catch |err| switch (err) {
+            error.SyntaxError => return rt.raiseWith(rt.eSyntaxError, cc.syntax_error.?),
+            else => |e| return e,
+        };
+        defer cfg.deinit();
+        return try encodeRoot(allocator, rt, cfg);
+    }
+
     /// `label:line: message` for each error Prism found, one per line, in source order.
-    fn syntaxErrorText(alloc: std.mem.Allocator, label: []const u8, parser: *c.pm_parser_t) ![]const u8 {
+    fn syntaxErrorText(alloc: std.mem.Allocator, label: []const u8, first_line: i64, parser: *c.pm_parser_t) ![]const u8 {
         const Diag = *const c.pm_diagnostic_t;
         var diags: std.ArrayList(Diag) = .empty;
         defer diags.deinit(alloc);
@@ -154,7 +236,8 @@ pub const Compiler = struct {
         var out: std.ArrayList(u8) = .empty;
         for (diags.items) |diag| {
             if (out.items.len != 0) try out.append(alloc, '\n');
-            try out.print(alloc, "{s}:{d}: {s}", .{ label, lineOf(parser.start, diag.*.location.start), std.mem.span(diag.*.message) });
+            const line = first_line - 1 + @as(i64, @intCast(lineOf(parser.start, diag.*.location.start)));
+            try out.print(alloc, "{s}:{d}: {s}", .{ label, line, std.mem.span(diag.*.message) });
         }
         return try out.toOwnedSlice(alloc);
     }
@@ -232,8 +315,9 @@ pub const Compiler = struct {
         });
     }
 
-    pub fn compile(cc: *Compiler, node: *prism.pm_scope_node_t) error{ EmptyInstructionSequence, NotImplementedError, OutOfMemory, SyntaxError, UninitializedEnvSlot }!*function.Function {
-        const scope = try compileScopeNode(cc, null, node);
+    /// `parent` is the scope a run-time `eval` string sits in, or null for a file.
+    pub fn compile(cc: *Compiler, node: *prism.pm_scope_node_t, parent: ?*Scope) error{ EmptyInstructionSequence, NotImplementedError, OutOfMemory, SyntaxError, UninitializedEnvSlot }!*function.Function {
+        const scope = try compileScopeNode(cc, parent, node);
         const root = try scope.cfg(cc.allocator);
 
         // Hand the origin table over. Children already hold the same pointer
@@ -328,7 +412,7 @@ pub const Compiler = struct {
             c.PM_SELF_NODE => try scope.readVariable("self", scope.currentBlock()),
             c.PM_SINGLETON_CLASS_NODE => try cc.compileSingletonClassNode(scope, @ptrCast(node)),
             c.PM_SOURCE_ENCODING_NODE => try scope.pushLoadEncoding(prism.encodingIndexOf(cc.parser)),
-            c.PM_SOURCE_FILE_NODE => try cc.compileSourceFileNode(scope),
+            c.PM_SOURCE_FILE_NODE => try cc.compileSourceFileNode(scope, @ptrCast(node)),
             c.PM_SOURCE_LINE_NODE => try cc.compileSourceLineNode(scope, @ptrCast(node)),
             c.PM_STATEMENTS_NODE => try cc.compileStatementsNode(scope, @ptrCast(node)),
             c.PM_STRING_NODE => try cc.compileStringNode(scope, @ptrCast(node)),
@@ -971,6 +1055,8 @@ pub const Compiler = struct {
             if (!c.pm_options_scope_init(ps, sc.locals.len)) return error.OutOfMemory;
             for (sc.locals, 0..) |name, j| c.pm_string_constant_init(&ps.locals[j], name.ptr, name.len);
         }
+        c.pm_options_line_set(&opts, 1);
+        if (cc.frozen_string_literal) |frozen| c.pm_options_frozen_string_literal_set(&opts, frozen);
 
         const parser = try prism.Prism.newParserCtx(cc.allocator);
         parser.init(code, code.len, &opts);
@@ -983,7 +1069,7 @@ pub const Compiler = struct {
         defer cc.allocator.free(label);
 
         if (parser.parser.error_list.size > 0) {
-            const msg = try syntaxErrorText(cc.allocator, label, parser.parser);
+            const msg = try syntaxErrorText(cc.allocator, label, 1, parser.parser);
             defer cc.allocator.free(msg);
             return try raiseSyntaxError(scope, msg);
         }
@@ -1182,6 +1268,16 @@ pub const Compiler = struct {
             // list.each { sum += 1 }
             try cc.spillLocals(scope);
             const call = try scope.pushCallWithBlock(recv_op, name, params.items, block_op, flags);
+            try cc.reloadLocals(scope);
+            return call;
+        }
+
+        if (node.*.receiver == null and block_op == null and
+            (std.mem.eql(u8, name, "eval") or std.mem.eql(u8, name, "binding")))
+        {
+            try exposeLocals(scope);
+            try cc.spillLocals(scope);
+            const call = try scope.pushCallWithBlock(recv_op, name, params.items, null, flags);
             try cc.reloadLocals(scope);
             return call;
         }
@@ -1503,6 +1599,17 @@ pub const Compiler = struct {
             };
             const v = try scope.readVariable(lname, scope.currentBlock());
             try scope.pushSetLocal(env, @intCast(i), v);
+        }
+    }
+
+    fn exposeLocals(scope: *Scope) !void {
+        scope.exposes_locals = true;
+        var s = scope;
+        var depth: u16 = 0;
+        while (s.is_block) {
+            s = s.parent orelse break;
+            depth += 1;
+            for (s.locals) |name| try scope.markCapturedAtDepth(name, depth);
         }
     }
 
@@ -4160,17 +4267,20 @@ pub const Compiler = struct {
         @panic("FIXME");
     }
 
-    fn compileSourceFileNode(self: *Compiler, scope: *Scope) !*Insn {
+    fn compileSourceFileNode(self: *Compiler, scope: *Scope, node: *const c.pm_source_file_node_t) !*Insn {
         const path = self.origins.sources.file(self.file).path;
         // The filesystem encoding, not the script's — `__FILE__` is UTF-8 even under
         // a `# encoding: us-ascii` magic comment.
-        return try scope.pushLoadString(path, .utf_8);
+        const str = try scope.pushLoadString(path, .utf_8);
+        if ((node.*.base.flags & c.PM_STRING_FLAGS_FROZEN) != 0) return str;
+        return try scope.pushDup(str, .string);
     }
 
     fn compileSourceLineNode(self: *Compiler, scope: *Scope, node: *const c.pm_source_line_node_t) !*Insn {
         const src = self.origins.sources.file(self.file);
         const lc = src.lineColumn(@intCast(node.base.location.start - self.parser.start));
-        return try scope.pushLoadi(lc.line);
+        // An `eval` with a line argument starts counting there.
+        return try scope.pushLoadi(@bitCast(@as(i64, lc.line) + self.parser.start_line - 1));
     }
 
     fn compileSingletonClassNode(self: *Compiler, scope: *Scope, node: *const c.pm_singleton_class_node_t) !*Insn {
@@ -4377,7 +4487,7 @@ pub fn compileString(allocator: std.mem.Allocator, code: []const u8) !*function.
     var scope_node = try prism.pmNewScopeNode(root);
     const cc = try Compiler.init(allocator, parser, "(test)");
     defer cc.deinit(allocator);
-    return try cc.compile(&scope_node);
+    return try cc.compile(&scope_node, null);
 }
 
 fn expectInstructionList(expected: []const ir.InstructionName, actual: ir.InstructionList) !void {
@@ -4967,4 +5077,44 @@ test "eval of a literal string is compiled in place, as a block over the caller'
         \\[Foo.new.run, Foo.new.early, eval("1 + 2"), collector, bad(false), err].inspect
     );
     try testing.expectEqualStrings("[[13, 20, :h, nil], :from_eval, 3, [0, 1, 2], :ok, true]", v.cast(RString).slice());
+}
+
+test "eval of a string built at run time sees the caller's locals through its env" {
+    const Process = @import("../process.zig").Process;
+    const RString = @import("../string.zig").RString;
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Locals of the method and of the blocks around the call, writes that land back
+    // in them, a `return` and a `yield` from the string, an `eval` that can't see
+    // locals because it isn't called by name, and the file and line arguments.
+    const v = try vm.evalString(mem,
+        \\class Foo
+        \\  def run(a)
+        \\    b = 2
+        \\    code = "a + b"
+        \\    sum = eval(code)
+        \\    eval("b = " + "5")
+        \\    [sum, b]
+        \\  end
+        \\  def early
+        \\    code = "return :from_eval"
+        \\    eval code
+        \\    :not_reached
+        \\  end
+        \\  def gives = eval("yield" + "")
+        \\  def hidden
+        \\    x = 1
+        \\    __send__(:eval, "x")
+        \\  rescue NameError
+        \\    :name_error
+        \\  end
+        \\end
+        \\x = 1
+        \\3.times { |i| eval("x += i" + "") }
+        \\where = eval("[__FILE__, __LINE__]" + "", nil, "f.rb", 10)
+        \\[Foo.new.run(1), Foo.new.early, Foo.new.gives { :y }, x, Foo.new.hidden, where].inspect
+    );
+    try testing.expectEqualStrings("[[3, 5], :from_eval, :y, 4, :name_error, [\"f.rb\", 10]]", v.cast(RString).slice());
 }

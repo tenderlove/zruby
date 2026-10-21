@@ -59,6 +59,11 @@ module Kernel
     "#<" + self.class.name + ":0x" + sprintf("%016x", Primitive.address_of(self)) + ">"
   end
 
+  def eval src, binding = nil, file = nil, line = nil
+    raise NotImplementedError, "eval with a Binding" unless binding.nil?
+    Primitive.rb_eval_compile(self, src, file, line).call
+  end
+
   def instance_variable_get name
     Primitive.rb_getiv self, name
   end
