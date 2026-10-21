@@ -142,6 +142,11 @@ pub const ExecutionContext = struct {
     passed_block: Value = .qnil,
     handle_stack: HandleStack = .{},
     recursion_guard: std.ArrayList(RecursionEntry) = .empty,
+    /// `$~` for the frames that have set it, by frame pointer, lowest first. Only an
+    /// entry whose frame has `FrameCall.flags.has_svar` is live: an entry above the
+    /// stack top, or under a frame that never set the bit, belongs to a frame that
+    /// is gone.
+    svars: std.ArrayList(Svar) = .empty,
 
     pub const handle_cap: u32 = 256;
     /// `pc` until a loop that publishes it runs: a loop that doesn't leaves the last
@@ -176,8 +181,18 @@ pub const ExecutionContext = struct {
         std.debug.assert(top.matches(mid, obj, pair));
     }
 
+    pub const Svar = struct { fp: usize, backref: Value };
+
     pub fn deinit(self: *ExecutionContext, mem: std.mem.Allocator) void {
         self.recursion_guard.deinit(mem);
+        self.svars.deinit(mem);
+    }
+
+    /// Drop the entries of frames that have returned.
+    pub fn trimSvars(self: *ExecutionContext) void {
+        while (self.svars.items.len > 0 and self.svars.items[self.svars.items.len - 1].fp >= self.sp) {
+            _ = self.svars.pop();
+        }
     }
 
     pub const HandleStack = struct {
@@ -425,6 +440,69 @@ pub const VM = struct {
             f = @intCast(self.ec.stack[f + frame_prev_fp].toInt());
         }
         return false;
+    }
+
+    /// The frame whose `$~` code running at `fp` sees: its own, or for a block the
+    /// method it is in. A block whose method has returned, or that runs on another
+    /// thread, keeps its own.
+    fn svarFrame(self: *VM, fp: usize) usize {
+        const running = self.ec.stack[fp + frame_method];
+        if (!running.isLayout(.block)) return fp;
+        return self.homeFrame(running, fp) orelse fp;
+    }
+
+    fn svarEntry(self: *VM, home: usize) ?*ExecutionContext.Svar {
+        self.ec.trimSvars();
+        if (!self.frameCall(home).flags.has_svar) return null;
+        var i = self.ec.svars.items.len;
+        while (i > 0) {
+            i -= 1;
+            const e = &self.ec.svars.items[i];
+            if (e.fp == home) return e;
+            if (e.fp < home) break;
+        }
+        return null;
+    }
+
+    /// The user frame a backref read or write is for: a builtin written in Ruby, like
+    /// `start_with?`, sets its caller's `$~`, as the C one does in CRuby.
+    fn svarCaller(self: *VM) ?usize {
+        var fp = self.rubyFrameAt(self.ec.fp orelse return null) orelse return null;
+        while (method_mod.codeIseq(self.ec.stack[fp + frame_method]).cast(RISeq).trusted) {
+            const prev = self.ec.stack[fp + frame_prev_fp];
+            if (prev.isNil()) return null;
+            fp = self.rubyFrameAt(@intCast(prev.toInt())) orelse return null;
+        }
+        return fp;
+    }
+
+    pub fn backref(self: *VM) Value {
+        const fp = self.svarCaller() orelse return .qnil;
+        const e = self.svarEntry(self.svarFrame(fp)) orelse return .qnil;
+        return e.backref;
+    }
+
+    pub fn setBackref(self: *VM, m: Value) !void {
+        const fp = self.svarCaller() orelse return;
+        const home = self.svarFrame(fp);
+        if (self.svarEntry(home)) |e| {
+            e.backref = m;
+            return;
+        }
+        if (m.isNil()) return;
+        // Live frames between `home` and the top keep their entries; one already at
+        // `home` is a returned frame's.
+        const svars = &self.ec.svars;
+        var i = svars.items.len;
+        while (i > 0 and svars.items[i - 1].fp > home) : (i -= 1) {}
+        if (i > 0 and svars.items[i - 1].fp == home) {
+            svars.items[i - 1].backref = m;
+        } else {
+            try svars.insert(self.rt.mem, i, .{ .fp = home, .backref = m });
+        }
+        var call = self.frameCall(home);
+        call.flags.has_svar = true;
+        self.ec.stack[home + frame_ret_pc] = call.toValue();
     }
 
     /// The frame a block's outermost level runs in, if it is still running.
@@ -3538,7 +3616,9 @@ const FrameCall = packed struct(u64) {
         /// The `*rest` Array was built at the call boundary and left in
         /// `ec.pending_rest`. What the dispatch did, not what the site says.
         rest_prebuilt: bool = false,
-        _pad: u7 = 0,
+        /// This frame has an entry in `ec.svars`.
+        has_svar: bool = false,
+        _pad: u6 = 0,
     };
 
     /// The widest call `argc` can hold; the splat expansion checks it and raises the

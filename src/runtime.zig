@@ -253,7 +253,6 @@ pub const Runtime = struct {
     id_hash: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
     id_eql: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
     id_eq: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
-    id_backref: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
 
     vm: *VM,
 
@@ -368,7 +367,6 @@ pub const Runtime = struct {
         self.id_hash = try self.intern("hash");
         self.id_eql = try self.intern("eql?");
         self.id_eq = try self.intern("==");
-        self.id_backref = try self.intern("$~");
 
         // Before `RObject.initialize`, which defines methods on it. `Object` includes
         // it, so everything inherits from `Object` finds them.
@@ -739,17 +737,15 @@ pub const Runtime = struct {
         return self.cObject.cast(RClass).constGet(id);
     }
 
-    /// Set `$~` and hand the match back, so a match method can `return
-    /// rt.setBackref(...)`. A plain global for now: CRuby scopes the backref to
-    /// the calling frame, which means a match inside a method is visible to its
-    /// caller here and is not in CRuby.
+    /// Set the calling frame's `$~` and hand the match back, so a match method can
+    /// `return rt.setBackref(...)`.
     pub fn setBackref(self: *Runtime, m: Value) Error!Value {
-        try self.globalSet(self.id_backref, m);
+        try self.vm.setBackref(m);
         return m;
     }
 
     pub fn backref(self: *const Runtime) Value {
-        return self.globalGet(self.id_backref);
+        return self.vm.backref();
     }
 
     pub fn globalGet(self: *const Runtime, id: SymbolId) Value {

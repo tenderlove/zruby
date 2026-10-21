@@ -400,6 +400,19 @@ pub const Backref = packed struct(u16) {
     n: u8 = 0,
 };
 
+/// `$~`.
+pub fn backrefGet(rt: *Runtime) Error!Value {
+    return rt.backref();
+}
+
+/// `$~ = m`.
+pub fn backrefSet(rt: *Runtime, m: Value) Error!Value {
+    if (!m.isNil() and !m.isLayout(.match_data)) {
+        return rt.raisef(rt.eTypeError, "wrong argument type {s} (expected MatchData)", .{rt.nameOfClassOf(m)});
+    }
+    return rt.setBackref(m);
+}
+
 /// Read a backref global. `nil` whenever there is no match, or the group did not
 /// participate — these never raise.
 pub fn readBackref(rt: *Runtime, which: Backref) Error!Value {

@@ -127,6 +127,8 @@ pub const table = [_]Builtin{
     Builtin.of("rb_respond_to", RObject.objRespondTo, .top),
     Builtin.of("rb_exc_rescuable_p", excRescuable, .initMany(&.{ .true_, .false_ })).leaf(),
     Builtin.of("rb_errinfo_visible", errinfoVisible, .top).leaf(),
+    Builtin.of("rb_backref_get", regexp.backrefGet, .initMany(&.{ .object, .nil })).leaf(),
+    Builtin.of("rb_backref_set", regexp.backrefSet, .initMany(&.{ .object, .nil })),
     Builtin.of("rb_rescue_class", rescueClass, .initMany(&.{ .class, .module })),
     Builtin.of("rb_thread_spawn", @import("thread.zig").RThread.spawnPrimitive, .top),
     Builtin.of("rb_thread_join", @import("thread.zig").RThread.joinPrimitive, .top),

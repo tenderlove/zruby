@@ -2533,12 +2533,22 @@ pub const Compiler = struct {
             const index = comptime primitive.indexOf(&primitive.table, "rb_errinfo_visible").?;
             return try scope.pushInvokeBuiltin(index, "rb_errinfo_visible", &.{try scope.pushGetException()});
         }
+        // `$~` belongs to the method frame, not the global table.
+        if (std.mem.eql(u8, name, "$~")) {
+            const index = comptime primitive.indexOf(&primitive.table, "rb_backref_get").?;
+            return try scope.pushInvokeBuiltin(index, "rb_backref_get", &.{});
+        }
         return try scope.pushGetGlobalVariable(name);
     }
 
     fn compileGlobalVariableWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_global_variable_write_node_t) !*Insn {
         const name = cc.stringFromId(node.*.name);
         const value = try cc.compileNode(scope, @ptrCast(node.*.value));
+        if (std.mem.eql(u8, name, "$~")) {
+            const index = comptime primitive.indexOf(&primitive.table, "rb_backref_set").?;
+            _ = try scope.pushInvokeBuiltin(index, "rb_backref_set", &.{value});
+            return value;
+        }
         try scope.pushSetGlobalVariable(name, value);
         return value;
     }

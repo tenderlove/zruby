@@ -202,6 +202,10 @@ pub const ThreadState = struct {
         for (hs.handles[0..hs.len]) |*slot| {
             if (slot.isHeapObject()) visit(ctx, slot);
         }
+        self.ec.trimSvars();
+        for (self.ec.svars.items) |*e| {
+            if (e.backref.isHeapObject()) visit(ctx, &e.backref);
+        }
         for (self.ec.recursion_guard.items) |*e| {
             inline for (.{ &e.obj, &e.pair }) |slot| {
                 if (slot.isHeapObject()) visit(ctx, slot);
