@@ -93,6 +93,9 @@ pub const Scope = struct {
     trusted: bool = false,
     sealed: bool = false,
     is_lambda: bool = false,
+    /// The body of a `for` loop: a block, but one Prism doesn't count as a scope, so
+    /// its local depths are one short. See `Compiler.realDepth`.
+    is_for: bool = false,
     /// This scope is `def foo(...)`: its `...` args stay unreified (bound to the
     /// `%fwd_arg_*`/`%fwd_ci`/`%fwd_block` synthetic locals) so a forwarding call
     /// can pass them on without building an Array. `forward_first` is the first

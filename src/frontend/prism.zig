@@ -56,6 +56,13 @@ fn scope_node_init(node: *const c.pm_node_t, scope: *pm_scope_node_t, prev: ?*pm
             scope.*.body = cast.*.body;
             scope.*.locals = cast.*.locals;
         },
+        // A `for` body is a block with no locals of its own: Prism puts them all
+        // in the enclosing scope.
+        c.PM_FOR_NODE => {
+            const cast: *const c.pm_for_node_t = @ptrCast(node);
+            scope.*.parameters = null;
+            scope.*.body = @ptrCast(cast.*.statements);
+        },
         else => {
             std.debug.print("unknown type {s}\n", .{c.pm_node_type_to_str(node.*.type)});
             return error.NotImplementedError;

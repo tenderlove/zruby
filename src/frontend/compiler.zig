@@ -426,6 +426,7 @@ pub const Compiler = struct {
             c.PM_UNLESS_NODE => try cc.compileUnlessNode(scope, @ptrCast(node)),
             c.PM_UNTIL_NODE => try cc.compileUntilNode(scope, @ptrCast(node)),
             c.PM_WHILE_NODE => try cc.compileWhileNode(scope, @ptrCast(node)),
+            c.PM_FOR_NODE => try cc.compileForNode(scope, @ptrCast(node)),
             c.PM_X_STRING_NODE => try cc.compileXStringNode(scope, @ptrCast(node)),
             c.PM_YIELD_NODE => try cc.compileYieldNode(scope, @ptrCast(node)),
             else => {
@@ -833,9 +834,7 @@ pub const Compiler = struct {
     fn bindRescueRef(cc: *Compiler, scope: *Scope, ref: *c.pm_node_t, exc: *Insn) !void {
         if (c.PM_NODE_TYPE(ref) != c.PM_LOCAL_VARIABLE_TARGET_NODE) return cc.notImplemented(ref, "rescue binding to anything but a local");
         const target: *const c.pm_local_variable_target_node_t = @ptrCast(ref);
-        if (target.*.depth != 0) return cc.notImplemented(ref, "rescue binding to a local of an enclosing scope");
-
-        try cc.writeLocalAt(scope, cc.stringFromId(target.*.name), 0, exc);
+        try cc.writeLocalAt(scope, cc.stringFromId(target.*.name), @intCast(target.*.depth), exc);
     }
 
     fn compileDefNode(cc: *Compiler, scope: *Scope, node: *const c.pm_def_node_t) !*Insn {
@@ -900,6 +899,26 @@ pub const Compiler = struct {
             },
             else => error.NotImplementedError,
         };
+    }
+
+    /// `for x in coll; body; end` is `coll.each { |v| x = v; body }`, with `x` and
+    /// every local in `body` belonging to the enclosing scope.
+    fn compileForNode(cc: *Compiler, scope: *Scope, node: *const c.pm_for_node_t) !*Insn {
+        const recv = try cc.compileNode(scope, node.*.collection);
+
+        const scope_node = try prism.pmNewScopeNode(@ptrCast(node));
+        const for_scope = try cc.compileScopeNode(scope, &scope_node);
+        const for_cfg = try for_scope.cfg(cc.allocator);
+
+        const self_op = try scope.readVariable("self", scope.currentBlock());
+        const cref = try scope.readVariable("%cref", scope.currentBlock());
+        const ep = try scope.readVariable("%ep", scope.currentBlock());
+        const blk = try scope.pushMakeBlock(self_op, cref, ep, for_cfg);
+
+        try cc.spillLocals(scope);
+        const call = try scope.pushCallWithBlock(recv, "each", &.{}, blk, .{});
+        try cc.reloadLocals(scope);
+        return call;
     }
 
     fn compileLambdaNode(cc: *Compiler, scope: *Scope, node: *const c.pm_lambda_node_t) !*Insn {
@@ -1920,7 +1939,7 @@ pub const Compiler = struct {
                 const cast: *const c.pm_module_node_t = @ptrCast(ast_node);
                 break :blk cc.stringFromId(cast.*.name);
             },
-            c.PM_BLOCK_NODE => "block",
+            c.PM_BLOCK_NODE, c.PM_FOR_NODE => "block",
             c.PM_LAMBDA_NODE => "lambda",
             c.PM_SINGLETON_CLASS_NODE => "singletonclass",
             else => return cc.notImplemented(ast_node, "a scope of this kind"),
@@ -1939,7 +1958,7 @@ pub const Compiler = struct {
                 },
                 c.PM_CLASS_NODE => .initOne(.class),
                 c.PM_MODULE_NODE => .initOne(.module),
-                c.PM_BLOCK_NODE => cc.method_self_type,
+                c.PM_BLOCK_NODE, c.PM_FOR_NODE => cc.method_self_type,
                 c.PM_LAMBDA_NODE => null,
                 c.PM_SINGLETON_CLASS_NODE => .initOne(.class),
                 else => null,
@@ -1959,7 +1978,7 @@ pub const Compiler = struct {
         const saved_lexical_known = cc.lexical_known;
         defer cc.lexical_known = saved_lexical_known;
         switch (c.PM_NODE_TYPE(ast_node)) {
-            c.PM_BLOCK_NODE, c.PM_LAMBDA_NODE => {
+            c.PM_BLOCK_NODE, c.PM_LAMBDA_NODE, c.PM_FOR_NODE => {
                 cc.enclosing_self_type = null;
                 cc.enclosing_self_class = null;
                 cc.lexical_known = false;
@@ -1974,7 +1993,7 @@ pub const Compiler = struct {
         const saved_method_self_type = cc.method_self_type;
         defer cc.method_self_type = saved_method_self_type;
         switch (c.PM_NODE_TYPE(ast_node)) {
-            c.PM_BLOCK_NODE, c.PM_LAMBDA_NODE => {},
+            c.PM_BLOCK_NODE, c.PM_LAMBDA_NODE, c.PM_FOR_NODE => {},
             c.PM_DEF_NODE => cc.method_self_type = self_types,
             else => if (!eval_body) {
                 cc.method_self_type = null;
@@ -1994,7 +2013,8 @@ pub const Compiler = struct {
         const scope = try Scope.init(cc.allocator, cc.scope_ids, scope_name, parent, names);
         errdefer scope.deinit();
         scope.is_lambda = c.PM_NODE_TYPE(ast_node) == c.PM_LAMBDA_NODE;
-        scope.is_block = c.PM_NODE_TYPE(ast_node) == c.PM_BLOCK_NODE or scope.is_lambda or eval_body;
+        scope.is_for = c.PM_NODE_TYPE(ast_node) == c.PM_FOR_NODE;
+        scope.is_block = c.PM_NODE_TYPE(ast_node) == c.PM_BLOCK_NODE or scope.is_lambda or eval_body or scope.is_for;
         scope.is_method = c.PM_NODE_TYPE(ast_node) == c.PM_DEF_NODE;
         scope.arity.lambda = scope.is_lambda;
         scope.trusted = cc.builtin_table != null;
@@ -2011,6 +2031,11 @@ pub const Compiler = struct {
         scope.current_origin = try cc.originOf(ast_node);
 
         const self_raw = try scope.pushGetParam(0);
+        // A `for` body takes each element as a block takes `|x|`.
+        const for_value = if (scope.is_for) blk: {
+            scope.arity.required = 1;
+            break :blk try scope.pushGetParam(1);
+        } else null;
         const binding_param = if (eval_body and cc.eval_binding) blk: {
             cc.eval_binding = false;
             scope.arity.required = 1;
@@ -2296,6 +2321,17 @@ pub const Compiler = struct {
         for (scope.locals) |lname| {
             if (scope.hasDef(lname)) continue;
             try scope.writeVariable(lname, scope.currentBlock(), try scope.pushLoadNil());
+        }
+
+        if (for_value) |v| {
+            const index = @as(*const c.pm_for_node_t, @ptrCast(ast_node)).*.index;
+            var preps: TargetPreps = .{};
+            defer preps.deinit(cc.allocator);
+            try cc.prepareTarget(scope, index, &preps);
+            if (c.PM_NODE_TYPE(index) == c.PM_MULTI_TARGET_NODE)
+                try cc.destructureParam(scope, @ptrCast(index), v, &preps)
+            else
+                try cc.assignTarget(scope, index, v, &preps);
         }
 
         // Locals an `eval` defines through a binding outlive it in the binding, so
@@ -3628,7 +3664,24 @@ pub const Compiler = struct {
         return error.NotImplementedError;
     }
 
-    fn readLocalAt(_: *Compiler, scope: *Scope, name: []const u8, depth: u16) !*Insn {
+    /// A local depth as the scopes count it, from Prism's, which doesn't count the
+    /// `for` bodies in between.
+    fn realDepth(scope: *Scope, prism_depth: u16) u16 {
+        var s = scope;
+        var real: u16 = 0;
+        var left = prism_depth;
+        while (true) {
+            if (!s.is_for) {
+                if (left == 0) return real;
+                left -= 1;
+            }
+            s = s.parent orelse return real;
+            real += 1;
+        }
+    }
+
+    fn readLocalAt(_: *Compiler, scope: *Scope, name: []const u8, prism_depth: u16) !*Insn {
+        const depth = realDepth(scope, prism_depth);
         if (depth == 0) {
             // A captured local lives in the env — read it through this frame's `%ep`
             // so the owner sees the same storage the closure writes. Otherwise SSA.
@@ -3644,7 +3697,8 @@ pub const Compiler = struct {
         return try scope.pushGetLocal(try scope.pushGetEp(depth), offset);
     }
 
-    fn writeLocalAt(cc: *Compiler, scope: *Scope, name: []const u8, depth: u16, val: *Insn) !void {
+    fn writeLocalAt(cc: *Compiler, scope: *Scope, name: []const u8, prism_depth: u16, val: *Insn) !void {
+        const depth = realDepth(scope, prism_depth);
         if (depth == 0) {
             if (scope.isCaptured(name)) {
                 const off = scope.localIndex(name) orelse return noLocalSlot(name, depth);
@@ -4031,10 +4085,7 @@ pub const Compiler = struct {
         switch (c.PM_NODE_TYPE(target)) {
             c.PM_LOCAL_VARIABLE_TARGET_NODE => {
                 const t: *const c.pm_local_variable_target_node_t = @ptrCast(target);
-                if (t.*.depth != 0) return self.notImplemented(target, "assigning a local of an enclosing scope in a multiple assignment");
-                const name = self.stringFromId(t.*.name);
-                try scope.writeVariable(name, scope.currentBlock(), value);
-                try self.writeThrough(scope, name, value);
+                try self.writeLocalAt(scope, self.stringFromId(t.*.name), @intCast(t.*.depth), value);
             },
             c.PM_INSTANCE_VARIABLE_TARGET_NODE => {
                 const t: *const c.pm_instance_variable_target_node_t = @ptrCast(target);
@@ -5223,4 +5274,49 @@ test "instance_eval and module_eval run a String in the caller's locals under an
         \\].inspect
     );
     try testing.expectEqualStrings("[:C, :top, :top, [true, 6], :int, true, \"can't define singleton\"]", v.cast(RString).slice());
+}
+
+test "a for loop is each with a block whose locals are the enclosing scope's" {
+    const Process = @import("../process.zig").Process;
+    const RString = @import("../string.zig").RString;
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // The loop variable and the body's locals outlive the loop, one variable shared
+    // by every iteration; `break`, `next` and `return` act as in a block; the index
+    // can be any assignment target.
+    const v = try vm.evalString(mem,
+        \\def first_even(xs)
+        \\  for x in xs
+        \\    return x if x.even?
+        \\  end
+        \\  :none
+        \\end
+        \\sum = 0
+        \\for x in [1, 2, 3]
+        \\  sum += x
+        \\  seen = x
+        \\end
+        \\pairs = []
+        \\for a, b in [[1, 2], [3, 4]]
+        \\  pairs << a + b
+        \\end
+        \\fs = []
+        \\for i in [1, 2]
+        \\  fs << -> { i }
+        \\end
+        \\skipped = []
+        \\for n in [1, 2, 3]
+        \\  next if n == 2
+        \\  skipped << n
+        \\end
+        \\broke = for n in [1, 2, 3]
+        \\  break n * 10 if n == 2
+        \\end
+        \\h = []
+        \\for h[0] in [7]; end
+        \\[sum, x, seen, pairs, fs.map(&:call), skipped, broke, first_even([1, 4]), h].inspect
+    );
+    try testing.expectEqualStrings("[6, 3, 3, [3, 7], [2, 2], [1, 3], 20, 4, [7]]", v.cast(RString).slice());
 }
