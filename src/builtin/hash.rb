@@ -8,6 +8,13 @@ class Hash
   #   def clear: () -> Hash
   #   def update: (*untyped) ?{ (untyped, untyped, untyped) -> untyped } -> Hash
 
+  alias length size
+
+  #: () -> bool
+  def empty?
+    size.equal? 0
+  end
+
   # Every live entry in insertion order. The cursor is `RHash.Iterator` with its
   # state — index, entry bound, rebuild count — in the three locals below, so a
   # collection during the block moves nothing this loop is holding.
