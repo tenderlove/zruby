@@ -75,7 +75,41 @@ pub const ReturnRule = struct {
 const max_typed_args = 8;
 
 pub const ReturnTable = struct {
+    /// Sorted by name, so each name's overloads are one run.
     rules: []const ReturnRule,
+    /// Where each name's run of `rules` starts and ends.
+    by_name: std.StaticStringMap(Run),
+
+    const Run = struct { start: u32, end: u32 };
+
+    pub fn init(comptime unsorted: []const ReturnRule) ReturnTable {
+        const sorted, const runs = comptime blk: {
+            @setEvalBranchQuota(1_000_000);
+            var rules = unsorted[0..unsorted.len].*;
+            std.mem.sort(ReturnRule, &rules, {}, struct {
+                fn lessThan(_: void, a: ReturnRule, b: ReturnRule) bool {
+                    return std.mem.lessThan(u8, a.name, b.name);
+                }
+            }.lessThan);
+            var kvs: [rules.len]struct { []const u8, Run } = undefined;
+            var n: usize = 0;
+            var start: usize = 0;
+            for (rules, 0..) |r, i| {
+                if (i + 1 == rules.len or !std.mem.eql(u8, rules[i + 1].name, r.name)) {
+                    kvs[n] = .{ r.name, .{ .start = start, .end = i + 1 } };
+                    n += 1;
+                    start = i + 1;
+                }
+            }
+            break :blk .{ rules, kvs[0..n].* };
+        };
+        return .{ .rules = &sorted, .by_name = .initComptime(runs) };
+    }
+
+    fn named(self: ReturnTable, name: []const u8) []const ReturnRule {
+        const run = self.by_name.get(name) orelse return &.{};
+        return self.rules[run.start..run.end];
+    }
 
     /// What a call passing `argc` arguments returns, from the overloads it can
     /// reach. `args` are the types of the first of them; the rest are ⊤.
@@ -91,8 +125,8 @@ pub const ReturnTable = struct {
         var all: ?TypeSet = null;
         var picked: ?TypeSet = null;
         var covered: [max_typed_args]Atoms = @splat(.empty);
-        for (self.rules) |r| {
-            if (!std.mem.eql(u8, r.class, class) or !std.mem.eql(u8, r.name, name)) continue;
+        for (self.named(name)) |r| {
+            if (!std.mem.eql(u8, r.class, class)) continue;
             if (!r.accepts(argc)) continue;
             all = (all orelse TypeSet.bottom).meet(r.result);
 
@@ -112,10 +146,7 @@ pub const ReturnTable = struct {
     }
 
     pub fn hasName(self: ReturnTable, name: []const u8) bool {
-        for (self.rules) |r| {
-            if (std.mem.eql(u8, r.name, name)) return true;
-        }
-        return false;
+        return self.by_name.has(name);
     }
 };
 
@@ -200,7 +231,7 @@ fn paramSets(comptime params: []const rbs.Leaves) [params.len]TypeSet {
     return out;
 }
 
-pub const builtin_return_types: ReturnTable = .{ .rules = &annotated_rules };
+pub const builtin_return_types: ReturnTable = .init(&annotated_rules);
 
 pub const Binding = struct {
     trusted: bool = false,
@@ -796,14 +827,12 @@ test "the table answers with every overload a call could reach" {
     // Why `get` meets instead of taking the first match. `Array#*` is
     // `(Integer) -> Array | (String) -> String`: two rules at one arity, and
     // nothing the table records says which one a given call runs.
-    const table: ReturnTable = .{
-        .rules = &.{
-            .{ .class = "Array", .name = "*", .min_arity = 1, .max_arity = 1, .result = .initOne(.array) },
-            .{ .class = "Array", .name = "*", .min_arity = 1, .max_arity = 1, .result = .initOne(.string) },
-            // A `*rest` overload: no upper bound, so no arity can miss it.
-            .{ .class = "Array", .name = "pack", .min_arity = 0, .max_arity = null, .result = .initOne(.string) },
-        },
-    };
+    const table: ReturnTable = .init(&.{
+        .{ .class = "Array", .name = "*", .min_arity = 1, .max_arity = 1, .result = .initOne(.array) },
+        .{ .class = "Array", .name = "*", .min_arity = 1, .max_arity = 1, .result = .initOne(.string) },
+        // A `*rest` overload: no upper bound, so no arity can miss it.
+        .{ .class = "Array", .name = "pack", .min_arity = 0, .max_arity = null, .result = .initOne(.string) },
+    });
 
     try std.testing.expect(table.get("Array", "*", 1, &.{}).?.eql(.initMany(&.{ .array, .string })));
     try std.testing.expect(table.get("Array", "*", 0, &.{}) == null);
@@ -831,12 +860,10 @@ test "argument types pick the overloads a call can reach" {
 }
 
 test "overloads narrow only when they cover the argument" {
-    const table: ReturnTable = .{
-        .rules = &.{
-            .{ .class = "Array", .name = "*", .min_arity = 1, .max_arity = 1, .required = &.{.initMany(&.{ .fixnum, .bignum })}, .result = .initOne(.array) },
-            .{ .class = "Array", .name = "*", .min_arity = 1, .max_arity = 1, .required = &.{.initOne(.string)}, .result = .initOne(.string) },
-        },
-    };
+    const table: ReturnTable = .init(&.{
+        .{ .class = "Array", .name = "*", .min_arity = 1, .max_arity = 1, .required = &.{.initMany(&.{ .fixnum, .bignum })}, .result = .initOne(.array) },
+        .{ .class = "Array", .name = "*", .min_arity = 1, .max_arity = 1, .required = &.{.initOne(.string)}, .result = .initOne(.string) },
+    });
     try std.testing.expect(table.get("Array", "*", 1, &.{TypeSet.initOne(.fixnum)}).?.isOnly(.array));
     // The String overload overlaps, but an object could convert to either.
     try std.testing.expect(table.get("Array", "*", 1, &.{TypeSet.initMany(&.{ .string, .object })}).?.eql(.initMany(&.{ .array, .string })));
