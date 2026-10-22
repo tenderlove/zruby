@@ -1,6 +1,5 @@
 const std = @import("std");
 const sampler = @import("../sampler.zig");
-const builtin = @import("builtin");
 const build_options = @import("build_options");
 const Value = @import("../value.zig").Value;
 const RString = @import("../string.zig").RString;
@@ -14,15 +13,82 @@ const IdentityHash = @import("../hash.zig").IdentityHash;
 const Heap = @import("../heap.zig").Heap;
 const Process = @import("../process.zig").Process;
 
-/// Backs every object cell under test. Process-wide because a `Gc` travels by value —
-/// `Gc.init` returns one and `Runtime.init` copies it — so a `SafeAllocator` field would
-/// need `cells_backing` to hold `&self.safe`, a self-reference that every copy leaves
-/// dangling. At file scope the address is fixed and there is no init order to get wrong.
-///
-/// `stack_trace_frames = 0` is the whole point: see `cells_backing`.
-var cell_checker: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{
-    .stack_trace_frames = 0,
-});
+/// Words in a span of small cells: 256 KiB.
+const span_words: usize = 32 * 1024;
+/// The largest cell that shares a span; anything bigger gets a span to itself.
+const max_small_words: usize = 512;
+
+/// Slot sizes in words: every size up to 16, then four per doubling.
+const size_classes = blk: {
+    var sizes: [36]u32 = undefined;
+    var n: usize = 0;
+    for (1..17) |w| {
+        sizes[n] = w;
+        n += 1;
+    }
+    var p: u32 = 16;
+    while (p < max_small_words) : (p *= 2) {
+        for (1..5) |k| {
+            sizes[n] = p + k * (p / 4);
+            n += 1;
+        }
+    }
+    std.debug.assert(n == sizes.len and sizes[n - 1] == max_small_words);
+    break :blk sizes;
+};
+
+/// The size class a cell of `n` words lands in, by `n`.
+const class_of_words = blk: {
+    var table: [max_small_words + 1]u8 = undefined;
+    var class: u8 = 0;
+    for (0..max_small_words + 1) |w| {
+        while (size_classes[class] < w) class += 1;
+        table[w] = class;
+    }
+    break :blk table;
+};
+
+const poison: u64 = 0xAAAA_AAAA_AAAA_AAAA;
+
+/// A run of same-sized slots, or a single large cell.
+const Span = struct {
+    words: []u64,
+    slot_words: usize,
+    /// Slots handed out at least once. The ones past it have never held a cell.
+    bump: usize = 0,
+    /// Whether each slot holds a cell.
+    allocated: std.bit_set.Dynamic,
+    /// Whether each slot's cell was marked live this cycle.
+    marked: std.bit_set.Dynamic,
+    /// Its size class, or null for a large cell's span.
+    class: ?u8,
+
+    fn base(self: *const Span) usize {
+        return @intFromPtr(self.words.ptr);
+    }
+
+    fn slotCount(self: *const Span) usize {
+        return self.words.len / self.slot_words;
+    }
+
+    fn slot(self: *const Span, i: usize) []u64 {
+        return self.words[i * self.slot_words ..][0..self.slot_words];
+    }
+
+    fn cell(self: *const Span, i: usize) Value {
+        return Value.fromRaw(@intFromPtr(self.slot(i).ptr));
+    }
+};
+
+/// One slot of one span: where a cell lives.
+const Slot = struct { span: *Span, index: usize };
+
+/// A size class: slots freed by the sweep, and the span still handing out fresh
+/// ones.
+const Class = struct {
+    free: std.ArrayList(Slot) = .empty,
+    fresh: ?*Span = null,
+};
 
 /// A monotonic nanosecond reading, for the collection timer behind `GC.total_time`.
 /// This Zig's `std.time` carries only constants, so it is the same `clock_gettime`
@@ -41,13 +107,12 @@ fn monotonicNs() u64 {
 ///
 ///   * roots        — `anytype.forEachRoot(ctx, visit)` (`vm.interpreter.VM`)
 ///   * object graph — `object.forEachReference` (MMTk `Scanning::scan_object`)
-///   * reclamation  — `Gc.cells` + `object.finalize` (sweep)
+///   * reclamation  — `Gc.spans` + `object.finalize` (sweep)
 ///
-/// The mark bit lives in **side metadata** — a set of marked object addresses,
-/// out of band from the object header — mirroring MMTk, which keeps mark bits
-/// in a side table so the header stays pure VM state. (A real plan uses a
-/// bitmap computed from the address; a hash set is the same idea without
-/// controlling the heap's layout.)
+/// Cells live in spans of one size class each, like MMTk's `MarkSweep` space,
+/// with large cells in spans of their own. The mark bit lives in **side
+/// metadata** — a bitmap per span, out of band from the object header — so the
+/// header stays pure VM state, as MMTk keeps it.
 ///
 /// Non-moving by default, and **relocating on demand** (`gc_compact`). The
 /// hooks all deal in `*Value` rather than `Value` precisely so a copying plan
@@ -68,31 +133,18 @@ pub const Gc = struct {
     pub const initial_gc_cells: usize = 128;
     pub const heap_growth: usize = 2;
 
+    /// Where spans come from, and the collector's own tables. Only spans are
+    /// allocated here, never single cells, so the testing allocator's checks stay
+    /// cheap under test.
     backing: std.mem.Allocator,
 
-    /// Where object cells come from — not `backing`, and the difference is only about
-    /// stack traces.
-    ///
-    /// Under `-Dgc-stress -Dgc-compact` the compacting sweep re-allocates every
-    /// survivor on every collection and a collection runs on every mutator allocation,
-    /// so cell allocation is the suite's hot path by a wide margin. `backing` under test
-    /// is `std.testing.allocator`, a `SafeAllocator` whose `stack_trace_frames` defaults
-    /// to 7 in Debug, and on aarch64 macOS each frame is a DWARF CFI unwind: measured at
-    /// ~95% of the suite's wall clock. `cell_checker` is the same allocator with the
-    /// traces off, so every check it makes is still made.
-    ///
-    /// Only under test. A real run has no reason to route cells around the allocator
-    /// `main` chose, and `cell_checker` frees a bucket only once every cell in it is
-    /// dead — fine for a process that exits after one program, wrong for one that runs.
-    cells_backing: std.mem.Allocator = if (builtin.is_test)
-        cell_checker.allocator()
-    else
-        std.heap.smp_allocator,
-
-    /// Every live object cell, in allocation order. `alloc` appends; the sweep
-    /// phase compacts this list, dropping the cells it reclaims.
-    cells: std.ArrayList([]u64) = .empty,
-    /// Collect once `cells` reaches this many entries. See `afterCollect`.
+    /// Every span, sorted by address, so `slotOf` can find the one holding an
+    /// address.
+    spans: std.ArrayList(*Span) = .empty,
+    classes: [size_classes.len]Class = @splat(.{}),
+    /// Cells allocated and not yet freed.
+    live_cells: usize = 0,
+    /// Collect once `live_cells` reaches this many. See `afterCollect`.
     next_gc_cells: usize = initial_gc_cells,
     /// Floor for `next_gc_cells`, so a near-empty heap doesn't collect on every
     /// cell.
@@ -103,7 +155,7 @@ pub const Gc = struct {
     /// `gc_stress`); `afterCollect` clears it.
     ///
     /// Arming and collecting are one allocation apart, deliberately: the request
-    /// is raised at the *end* of `alloc`, where the new cell is on `cells` but not
+    /// is raised at the *end* of `alloc`, where the new cell is allocated but not
     /// yet reachable from any root, and serviced at the *start* of the next one,
     /// where the caller has had its chance to root it. `requestGc` (the `GC.start`
     /// hook) arms it directly for the same reason.
@@ -139,12 +191,6 @@ pub const Gc = struct {
     /// address back and a cell can land where it started.
     relocations: usize = 0,
 
-    /// Cell blocks allocated and not yet freed. `cell_checker` is process-wide, so
-    /// nothing can call its `deinit` to report leaks per test; this does that job
-    /// directly, and per `Gc` rather than per process. A nonzero count at `deinit` means
-    /// a cell left `cells` without being freed.
-    live_cell_blocks: usize = 0,
-
     /// Reference edges found unsanctioned, cumulative across collections. The
     /// observable half of the check — `gc_verify_strict = false` turns the verifier
     /// from an assertion into a measurement, which is the only way to test it.
@@ -163,11 +209,6 @@ pub const Gc = struct {
     /// finds a slot whose contents disagree with what the barrier last saw.
     sanctioned: std.AutoHashMapUnmanaged(usize, u64) = .empty,
 
-    /// Side metadata: one bit per entry of `cells`, by position, set when that
-    /// object is marked live this cycle. `collect` sorts `cells` so `cellIndex`
-    /// can find the position.
-    marks: std.bit_set.Dynamic = .{},
-
     /// Side metadata: the address of every pinned object — "do not relocate this".
     /// The counterpart to MMTk's `LOCAL_PINNING_BIT_SPEC`, which is likewise on the
     /// side; under `-Dgc=mmtk` this table does not exist at all, because MMTk keeps
@@ -176,11 +217,11 @@ pub const Gc = struct {
     /// On the side rather than in `ObjectHeader.bits.flags`, where a spare bit was
     /// going begging. The header is VM state; the claim in `object.zig` that it
     /// carries no collector bits is worth more than the byte, and a set of addresses
-    /// is what `marks` above used to be.
+    /// is a cheap enough thing to keep.
     ///
-    /// Unlike `marks`, this is **not** cleared between collections: a pin outlives
+    /// Unlike the mark bits, this is **not** cleared between collections: a pin outlives
     /// the cycle that observed it, and is dropped only by `unpin` or by the sweep
-    /// reclaiming the cell (see `finalizeAndFree` — a stale entry would otherwise
+    /// reclaiming the cell (see `freeSlot` — a stale entry would otherwise
     /// pin whatever new object landed on the recycled address).
     pins: std.AutoHashMapUnmanaged(usize, void) = .empty,
     /// The gray stack: marked-but-not-yet-scanned objects. Draining it to empty
@@ -193,10 +234,15 @@ pub const Gc = struct {
     /// Compacting sweep only: old cell address -> new cell address, built by the
     /// relocation pass and consumed by the fix-up pass. Empty between collections.
     forwards: std.AutoHashMapUnmanaged(usize, usize) = .empty,
-    /// Compacting sweep only: each survivor's *pre-relocation* block, held alive
-    /// until the fix-up pass finishes. See `compactingSweep` for why they cannot
-    /// be freed as they are copied.
-    old_blocks: std.ArrayList([]u64) = .empty,
+    /// Compacting sweep only: the survivors to move, then each one's
+    /// *pre-relocation* slot, held until the fix-up pass finishes. See
+    /// `compactingSweep` for why they cannot be freed as they are copied.
+    old_blocks: std.ArrayList(Slot) = .empty,
+    /// Slots freed by the collection under way. They join their free lists only
+    /// once it ends, so a compaction's copies never land on an address it just
+    /// reclaimed, and a stale reference to one stays detectable a little longer.
+    reclaimed: std.ArrayList(Slot) = .empty,
+
 
     /// Reentrancy guard. `collect` allocates its scratch through `backing`
     /// directly and never through `alloc`, so it must never re-enter — an
@@ -266,7 +312,7 @@ pub const Gc = struct {
     pub fn unregisterHeap(_: *Gc, _: *Heap) void {}
 
     /// Also a no-op, and for the same shape of reason: this collector's sweep
-    /// walks `cells` and finalizes every one it reclaims, so an object that owns
+    /// walks the spans and finalizes every cell it reclaims, so an object that owns
     /// native state is already covered without joining a table. MMTk has no sweep
     /// the VM can see and does keep one. See `Heap.registerFinalizer`.
     pub fn registerFinalizer(_: *Gc, _: Value) void {}
@@ -359,16 +405,85 @@ pub const Gc = struct {
             self.afterCollect(stats.live);
         }
 
-        const nwords = (size + 7) / 8;
-        const words = try self.cells_backing.alloc(u64, nwords);
-        self.live_cell_blocks += 1;
-        errdefer self.freeCell(words);
-        try self.cells.append(self.backing, words);
+        const words = try self.allocSlot(@max(1, (size + 7) / 8));
         // Arm the *next* allocation rather than collecting now — see above.
-        if (self.gc_stress or self.cells.items.len >= self.next_gc_cells) {
+        if (self.gc_stress or self.live_cells >= self.next_gc_cells) {
             self.gc_requested = true;
         }
         return words;
+    }
+
+    /// A cell of `nwords`, without a collection: from the class's free list, then its
+    /// fresh span, then a new span.
+    fn allocSlot(self: *Gc, nwords: usize) ![]u64 {
+        if (nwords > max_small_words) return self.allocLarge(nwords);
+        const class = &self.classes[class_of_words[nwords]];
+        const at: Slot = class.free.pop() orelse blk: {
+            if (class.fresh) |span| if (span.bump < span.slotCount()) {
+                span.bump += 1;
+                break :blk .{ .span = span, .index = span.bump - 1 };
+            };
+            const span = try self.newSpan(span_words, size_classes[class_of_words[nwords]], class_of_words[nwords]);
+            class.fresh = span;
+            span.bump = 1;
+            break :blk .{ .span = span, .index = 0 };
+        };
+        at.span.allocated.set(at.index);
+        self.live_cells += 1;
+        return at.span.slot(at.index)[0..nwords];
+    }
+
+    fn allocLarge(self: *Gc, nwords: usize) ![]u64 {
+        const span = try self.newSpan(nwords, nwords, null);
+        span.bump = 1;
+        span.allocated.set(0);
+        self.live_cells += 1;
+        return span.words;
+    }
+
+    fn newSpan(self: *Gc, words: usize, slot_words: usize, class: ?u8) !*Span {
+        const span = try self.backing.create(Span);
+        errdefer self.backing.destroy(span);
+        const n = words / slot_words;
+        span.* = .{
+            .words = try self.backing.alloc(u64, n * slot_words),
+            .slot_words = slot_words,
+            .allocated = try .initEmpty(self.backing, n),
+            .marked = try .initEmpty(self.backing, n),
+            .class = class,
+        };
+        const at = std.sort.lowerBound(*Span, self.spans.items, span.base(), struct {
+            fn order(key: usize, sp: *Span) std.math.Order {
+                return std.math.order(key, sp.base());
+            }
+        }.order);
+        try self.spans.insert(self.backing, at, span);
+        return span;
+    }
+
+    fn destroySpan(self: *Gc, span: *Span) void {
+        self.backing.free(span.words);
+        span.allocated.deinit(self.backing);
+        span.marked.deinit(self.backing);
+        self.backing.destroy(span);
+    }
+
+    /// The slot holding the cell that starts at `addr`, or null when no cell does.
+    fn slotOf(self: *const Gc, addr: usize) ?Slot {
+        const spans = self.spans.items;
+        const after = std.sort.upperBound(*Span, spans, addr, struct {
+            fn order(key: usize, sp: *Span) std.math.Order {
+                return std.math.order(key, sp.base());
+            }
+        }.order);
+        if (after == 0) return null;
+        const span = spans[after - 1];
+        const offset = addr - span.base();
+        const slot_bytes = span.slot_words * @sizeOf(u64);
+        if (offset >= span.words.len * @sizeOf(u64) or offset % slot_bytes != 0) return null;
+        const index = offset / slot_bytes;
+        if (!span.allocated.isSet(index)) return null;
+        return .{ .span = span, .index = index };
     }
 
     pub fn writeRef(self: *Gc, obj: Value, slot: *Value, value: Value) void {
@@ -390,22 +505,17 @@ pub const Gc = struct {
     }
 
     pub fn cellCount(self: *const Gc) usize {
-        return self.cells.items.len;
+        return self.live_cells;
     }
 
     /// Whether `v`'s cell is still live — tracked by the collector rather than swept.
     /// The per-object counterpart to `cellCount`: it lets a test assert the fate of a
     /// *specific* object after a `collect` ("this survived", "that was reclaimed")
-    /// instead of counting totals, which couples tests to unrelated allocation. Linear
-    /// in the live set, which is fine for tests. Zig-collector only — MMTk owns liveness
-    /// and exposes none.
+    /// instead of counting totals, which couples tests to unrelated allocation.
+    /// Zig-collector only — MMTk owns liveness and exposes none.
     pub fn isLive(self: *const Gc, v: Value) bool {
         if (!v.isHeapObject()) return false;
-        const addr = @intFromPtr(v.asHeapPtr());
-        for (self.cells.items) |words| {
-            if (@intFromPtr(words.ptr) == addr) return true;
-        }
-        return false;
+        return self.slotOf(@intFromPtr(v.asHeapPtr())) != null;
     }
 
     /// Ask for a collection regardless of heap size — the hook behind an explicit
@@ -422,15 +532,16 @@ pub const Gc = struct {
     }
 
     pub fn deinit(self: *Gc, mem: std.mem.Allocator) void {
-        // The Gc owns every object cell, so shutdown finalizes and frees them all
-        // here — no collection required to avoid leaks at teardown.
-        for (self.cells.items) |words| {
-            object.finalize(Value.fromRaw(@intFromPtr(words.ptr)));
-            self.freeCell(words);
+        // The Gc owns every object cell, so shutdown finalizes them all and frees
+        // the spans — no collection required to avoid leaks at teardown.
+        for (self.spans.items) |span| {
+            var it = span.allocated.iterator(.{});
+            while (it.next()) |i| object.finalize(span.cell(i));
+            self.destroySpan(span);
         }
-        std.debug.assert(self.live_cell_blocks == 0);
-        self.cells.deinit(self.backing);
-        self.marks.deinit(self.backing);
+        self.spans.deinit(self.backing);
+        for (&self.classes) |*class| class.free.deinit(self.backing);
+        self.reclaimed.deinit(self.backing);
         self.pins.deinit(self.backing);
         self.worklist.deinit(self.backing);
         self.weak_slots.deinit(self.backing);
@@ -450,8 +561,8 @@ pub const Gc = struct {
         // invariant, and it is where a violation is still attributable: one
         // allocation later the address has been recycled or poisoned, and the failure
         // surfaces as a corrupt `layout` byte in `forEachReference` with no way back
-        // to the slot that named it. Free, since marking needs the position anyway.
-        const index = self.cellIndex(obj.raw()) orelse {
+        // to the slot that named it. Free, since marking needs the slot anyway.
+        const at = self.slotOf(obj.raw()) orelse {
             std.debug.print(
                 "GC: slot @0x{x} names 0x{x}, which is not a live cell — " ++
                     "something held a Value across an allocation without rooting it\n",
@@ -459,25 +570,14 @@ pub const Gc = struct {
             );
             @panic("traced a dangling reference");
         };
-        if (self.marks.isSet(index)) return;
-        self.marks.set(index);
+        if (at.span.marked.isSet(at.index)) return;
+        at.span.marked.set(at.index);
         self.worklist.append(backing, obj) catch @panic("GC OOM");
     }
 
-    /// The position in `cells` of the cell starting at `addr`, for a `cells` sorted
-    /// by address.
-    fn cellIndex(self: *const Gc, addr: usize) ?usize {
-        const Cmp = struct {
-            fn order(key: usize, words: []u64) std.math.Order {
-                return std.math.order(key, @intFromPtr(words.ptr));
-            }
-        };
-        return std.sort.binarySearch([]u64, self.cells.items, addr, Cmp.order);
-    }
-
     fn isMarked(self: *const Gc, addr: usize) bool {
-        const index = self.cellIndex(addr) orelse return false;
-        return self.marks.isSet(index);
+        const at = self.slotOf(addr) orelse return false;
+        return at.span.marked.isSet(at.index);
     }
 
     fn verifyEdge(self: *Gc, parent: Value, slot: *Value) void {
@@ -521,8 +621,9 @@ pub const Gc = struct {
                     @panic("GC OOM");
             }
         }.f;
-        for (self.cells.items) |words| {
-            object.forEachReference(Value.fromRaw(@intFromPtr(words.ptr)), self, adopt);
+        for (self.spans.items) |span| {
+            var it = span.allocated.iterator(.{});
+            while (it.next()) |i| object.forEachReference(span.cell(i), self, adopt);
         }
     }
 
@@ -542,6 +643,7 @@ pub const Gc = struct {
         // `collectRegistered` alike — so this is the one place the clock belongs.
         const started = monotonicNs();
         defer self.total_time_ns += monotonicNs() - started;
+        defer self.releaseReclaimed();
 
         const backing = self.backing;
 
@@ -550,15 +652,7 @@ pub const Gc = struct {
         self.worklist.clearRetainingCapacity();
         self.weak_slots.clearRetainingCapacity();
 
-        // For `cellIndex`. The in-place sweep keeps survivors in order, so only the
-        // cells allocated since the last collection are out of place.
-        std.mem.sort([]u64, self.cells.items, {}, struct {
-            fn lessThan(_: void, a: []u64, b: []u64) bool {
-                return @intFromPtr(a.ptr) < @intFromPtr(b.ptr);
-            }
-        }.lessThan);
-        self.marks.resize(backing, self.cells.items.len, false) catch @panic("GC OOM");
-        self.marks.unsetAll();
+        for (self.spans.items) |span| span.marked.unsetAll();
 
         // --- mark: seed from roots, then trace to fixpoint ---
         // `parent` is meaningful only while draining the worklist, where it names the
@@ -607,25 +701,24 @@ pub const Gc = struct {
             return stats;
         }
 
-        // --- sweep: keep marked cells, reclaim the rest, in place ---
-        var write: usize = 0;
+        // --- sweep: reclaim every unmarked cell, in place ---
         var freed: usize = 0;
-        for (self.cells.items, 0..) |words, i| {
-            if (self.marks.isSet(i)) {
-                self.cells.items[write] = words;
-                write += 1;
-            } else {
-                self.finalizeAndFree(words);
+        for (self.spans.items) |span| {
+            var it = span.allocated.iterator(.{});
+            while (it.next()) |i| {
+                if (span.marked.isSet(i)) continue;
+                object.finalize(span.cell(i));
+                self.freeSlot(.{ .span = span, .index = i });
                 freed += 1;
             }
         }
-        self.cells.shrinkRetainingCapacity(write);
+        self.releaseEmptyLargeSpans();
 
         // After the sweep: entries for slots in the cells just freed have to go, or a
         // recycled address carries a dead object's value into the next cycle.
         if (self.gc_verify_barriers) self.reseedSanctioned();
 
-        return .{ .freed = freed, .live = write };
+        return .{ .freed = freed, .live = self.live_cells };
     }
 
     /// The moving sweep: every survivor is copied to a fresh cell and every slot
@@ -656,51 +749,53 @@ pub const Gc = struct {
         self.forwards.clearRetainingCapacity();
         self.old_blocks.clearRetainingCapacity();
 
-        // --- 1: relocate every survivor, reclaim everything else ---
-        var write: usize = 0;
+        // --- 1: reclaim everything unmarked, and list the survivors to move ---
         var freed: usize = 0;
-        for (self.cells.items, 0..) |words, i| {
-            const addr = @intFromPtr(words.ptr);
-            if (!self.marks.isSet(i)) {
-                self.finalizeAndFree(words);
-                freed += 1;
-                continue;
+        for (self.spans.items) |span| {
+            var it = span.allocated.iterator(.{});
+            while (it.next()) |i| {
+                const at: Slot = .{ .span = span, .index = i };
+                if (!span.marked.isSet(i)) {
+                    object.finalize(span.cell(i));
+                    self.freeSlot(at);
+                    freed += 1;
+                    continue;
+                }
+                // A pinned survivor stays exactly where it is. It keeps its cell, so
+                // it gets no forwarding entry (nothing names an address that changed)
+                // and its slot does not join `old_blocks` (it must not be poisoned or
+                // freed). Pinning promises an address and nothing else: the object was
+                // still marked, still traced, and would still have been reclaimed
+                // above had it been unreachable.
+                //
+                // It also cannot owe an identity hash by the time it matters — the
+                // hash is derived from the address, and this address is now permanent
+                // for as long as the pin holds. `needsHashField` stays true and keeps
+                // deriving the same value, which is exactly right.
+                if (self.pins.contains(span.cell(i).raw())) continue;
+                self.old_blocks.append(backing, at) catch @panic("GC OOM");
             }
-            // A pinned survivor stays exactly where it is. It keeps its cell, so it
-            // gets no forwarding entry (nothing names an address that changed) and
-            // its block does not join `old_blocks` (it must not be poisoned or
-            // freed). Pinning promises an address and nothing else: the object was
-            // still marked, still traced, and would still have been reclaimed above
-            // had it been unreachable.
-            //
-            // It also cannot owe an identity hash by the time it matters — the hash
-            // is derived from the address, and this address is now permanent for as
-            // long as the pin holds. `needsHashField` stays true and keeps deriving
-            // the same value, which is exactly right.
-            if (self.pins.contains(addr)) {
-                self.cells.items[write] = words;
-                write += 1;
-                continue;
-            }
+        }
+        self.releaseEmptyLargeSpans();
+
+        // --- 2: relocate every survivor, keeping its old slot allocated ---
+        for (self.old_blocks.items) |at| {
+            const old = at.span.cell(at.index);
+            const addr = old.raw();
             // One word longer if this object owes an identity hash: the value the
             // mutator saw came from `addr`, which is about to stop meaning anything,
             // so the move is the last chance to pin it (`object.identityHash`).
-            const grow: usize = @intFromBool(object.needsHashField(Value.fromRaw(addr)));
-            const moved = self.cells_backing.alloc(u64, words.len + grow) catch @panic("GC OOM");
-            self.live_cell_blocks += 1;
-            @memcpy(moved[0..words.len], words);
-            if (grow == 1) {
-                object.installIdentityHash(Value.fromRaw(@intFromPtr(moved.ptr)), addr);
-            }
+            const owes_hash = object.needsHashField(old);
+            const slot = at.span.slot(at.index);
+            const fits = @max(slot.len, (object.sizeOf(old) + 7) / 8);
+            const moved = self.allocSlot(fits + @intFromBool(owes_hash)) catch @panic("GC OOM");
+            @memcpy(moved[0..slot.len], slot);
+            if (owes_hash) object.installIdentityHash(Value.fromRaw(@intFromPtr(moved.ptr)), addr);
             self.forwards.put(backing, addr, @intFromPtr(moved.ptr)) catch @panic("GC OOM");
             self.relocations += 1;
-            self.old_blocks.append(backing, words) catch @panic("GC OOM");
-            self.cells.items[write] = moved;
-            write += 1;
         }
-        self.cells.shrinkRetainingCapacity(write);
 
-        // --- 2: repoint every slot that named a relocated cell ---
+        // --- 3: repoint every slot that named a relocated cell ---
         const forward = struct {
             fn f(gc: *Gc, slot: *Value) void {
                 if (gc.forwards.get(slot.raw())) |moved| slot.* = Value.fromRaw(moved);
@@ -708,39 +803,56 @@ pub const Gc = struct {
         }.f;
 
         roots.forEachRoot(self, forward);
-        // Walking the *new* copies. Their reference slots still hold old
-        // addresses at this point, but nothing here dereferences a reference —
-        // `forEachReference` switches on the layout byte and reads lengths, all of
-        // which came across in the memcpy.
-        for (self.cells.items) |words| {
-            object.forEachReference(Value.fromRaw(@intFromPtr(words.ptr)), self, forward);
-            object.forEachWeakReference(Value.fromRaw(@intFromPtr(words.ptr)), self, forward);
+        // The old copies are visited too, harmlessly: they are about to go. Nothing
+        // here dereferences a reference — `forEachReference` switches on the layout
+        // byte and reads lengths, all of which came across in the copy.
+        for (self.spans.items) |span| {
+            var it = span.allocated.iterator(.{});
+            while (it.next()) |i| {
+                object.forEachReference(span.cell(i), self, forward);
+                object.forEachWeakReference(span.cell(i), self, forward);
+            }
         }
 
-        // --- 3: now the old blocks can go. Poisoned first, so a pointer the VM
-        // failed to re-derive reads as obvious garbage rather than as a plausible
-        // stale copy — and so a `layout` byte read out of one trips the exhaustive
-        // switch in `sizeOf` instead of silently naming a real type.
-        for (self.old_blocks.items) |words| {
-            @memset(words, 0xAAAA_AAAA_AAAA_AAAA);
-            self.freeCell(words);
-        }
+        // --- 4: now the old slots can go, poisoned so a pointer the VM failed to
+        // re-derive reads as obvious garbage rather than as a plausible stale copy.
+        for (self.old_blocks.items) |at| self.freeSlot(at);
         self.old_blocks.clearRetainingCapacity();
+        self.releaseEmptyLargeSpans();
 
-        return .{ .freed = freed, .live = write };
+        return .{ .freed = freed, .live = self.live_cells };
     }
 
-    inline fn finalizeAndFree(self: *Gc, words: []u64) void {
-        const addr = @intFromPtr(words.ptr);
-        object.finalize(Value.fromRaw(addr));
-        // Retire any pin on the way out.
-        _ = self.pins.remove(addr);
-        self.freeCell(words);
+    /// Poison a cell's slot and give it back: to its class's free list, or for a large
+    /// cell, its span to `releaseEmptyLargeSpans`. Retires any pin on the way out, or
+    /// a stale entry would pin whatever new object landed on the recycled address.
+    fn freeSlot(self: *Gc, at: Slot) void {
+        const slot = at.span.slot(at.index);
+        _ = self.pins.remove(@intFromPtr(slot.ptr));
+        @memset(slot, poison);
+        at.span.allocated.unset(at.index);
+        self.live_cells -= 1;
+        if (at.span.class != null) self.reclaimed.append(self.backing, at) catch @panic("GC OOM");
     }
 
-    inline fn freeCell(self: *Gc, words: []u64) void {
-        self.live_cell_blocks -= 1;
-        self.cells_backing.free(words);
+    fn releaseReclaimed(self: *Gc) void {
+        for (self.reclaimed.items) |at| {
+            self.classes[at.span.class.?].free.append(self.backing, at) catch @panic("GC OOM");
+        }
+        self.reclaimed.clearRetainingCapacity();
+    }
+
+    fn releaseEmptyLargeSpans(self: *Gc) void {
+        var write: usize = 0;
+        for (self.spans.items) |span| {
+            if (span.class == null and span.allocated.count() == 0) {
+                self.destroySpan(span);
+                continue;
+            }
+            self.spans.items[write] = span;
+            write += 1;
+        }
+        self.spans.shrinkRetainingCapacity(write);
     }
 };
 
