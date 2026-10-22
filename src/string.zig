@@ -584,6 +584,10 @@ pub const RString = struct {
         try rt.defineMethod(rt.cString, "%", strFormat);
         try rt.defineMethod(rt.cString, "+", strPlus);
         try rt.defineMethod(rt.cString, "+@", strUplus);
+        try rt.defineMethod(rt.cString, "-@", strUminus);
+        try rt.defineMethod(rt.cString, "dedup", strUminus);
+        try rt.defineMethod(rt.cString, "succ", strSucc);
+        try rt.defineMethod(rt.cString, "next", strSucc);
         try rt.defineMethod(rt.cString, "<<", strConcatBang);
         try rt.defineMethod(rt.cString, "concat", strConcatBang);
         try rt.defineMethod(rt.cString, "length", strLength);
@@ -641,6 +645,26 @@ pub const RString = struct {
     fn strUplus(rt: *Runtime, recv: Value) Error!Value {
         if (!recv.isFrozen()) return recv;
         return strDup(rt, recv);
+    }
+
+    /// `String#-@`: a frozen version, the string itself when it already is one. CRuby
+    /// also deduplicates it through the fstring table, which ZRuby doesn't have.
+    fn strUminus(rt: *Runtime, recv: Value) Error!Value {
+        if (recv.isFrozen()) return recv;
+        const copy = try strDup(rt, recv);
+        copy.freeze();
+        return copy;
+    }
+
+    /// `String#succ`, CRuby's `str_succ`.
+    fn strSucc(rt: *Runtime, recv: Value) Error!Value {
+        const idx = recv.encodingIndex();
+        const enc = encoding.onig.encodingFor(idx).?;
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(rt.mem);
+        try buf.appendSlice(rt.mem, recv.cast(RString).slice());
+        try succInPlace(rt.mem, &buf, enc, encoding.get(idx).asciiCompatible());
+        return rt.newStringIn(buf.items, idx);
     }
 
     fn strSplit(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
@@ -1318,4 +1342,166 @@ test "String#* converts its count like NUM2LONG, and Float#ceil rounds up" {
     try testing.expectEqualStrings(
         \\[3, -2, 3, 0, 100000000000000000000, "ababab", "", "éé", "abab", "abab", [ArgumentError, "negative argument"], [TypeError, "no implicit conversion of String into Integer"], [TypeError, "no implicit conversion of nil into Integer"], [RangeError, "bignum too big to convert into 'long'"], [TypeError, "can't convert Object into Integer (Object#to_int gives String)"], [TypeError, "no implicit conversion of true into Integer"]]
     , v.cast(RString).slice());
+}
+
+const OnigEnc = *const encoding.onig.c.OnigEncodingType;
+const Neighbor = enum { not_char, found, wrapped };
+const mbc_maxlen = encoding.onig.c.ONIGENC_CODE_TO_MBC_MAXLEN;
+
+fn charLenAt(enc: OnigEnc, bytes: []const u8) ?usize {
+    return switch (encoding.onig.preciseLen(enc, bytes)) {
+        .char => |n| n,
+        else => null,
+    };
+}
+
+fn codepointOf(enc: OnigEnc, p: []const u8) u32 {
+    return enc.mbc_to_code.?(p.ptr, p.ptr + p.len, enc);
+}
+
+fn isCtype(enc: OnigEnc, code: u32, ctype: c_uint) bool {
+    return enc.is_code_ctype.?(code, ctype, enc) != 0;
+}
+
+fn prevCharHead(enc: OnigEnc, bytes: []const u8, at: usize) ?usize {
+    if (at == 0) return null;
+    const head = enc.left_adjust_char_head.?(bytes.ptr, bytes.ptr + at - 1, bytes.ptr + bytes.len, enc);
+    return @intFromPtr(head) - @intFromPtr(bytes.ptr);
+}
+
+/// Step the character filling `p` by one, `up` or down, staying the same width.
+/// CRuby's `enc_succ_char` and `enc_pred_char`.
+fn stepChar(enc: OnigEnc, p: []u8, up: bool) Neighbor {
+    if (enc.min_enc_len > 1) {
+        if (charLenAt(enc, p) == null) return .not_char;
+        var code = codepointOf(enc, p);
+        if (up) code += 1 else {
+            if (code == 0) return .not_char;
+            code -= 1;
+        }
+        const l = enc.code_to_mbclen.?(code, enc);
+        if (l <= 0) return .not_char;
+        if (l != p.len) return .wrapped;
+        _ = enc.code_to_mbc.?(code, p.ptr, enc);
+        return if (charLenAt(enc, p) == null) .not_char else .found;
+    }
+    const wrap: u8 = if (up) 0xff else 0x00;
+    const fill: u8 = if (up) 0x00 else 0xff;
+    while (true) {
+        var i = p.len;
+        while (i > 0 and p[i - 1] == wrap) : (i -= 1) p[i - 1] = fill;
+        if (i == 0) return .wrapped;
+        i -= 1;
+        if (up) p[i] += 1 else p[i] -= 1;
+        const r = encoding.onig.preciseLen(enc, p);
+        switch (r) {
+            .char => |l| {
+                if (l == p.len) return .found;
+                @memset(p[l..], wrap);
+            },
+            .invalid => if (i < p.len - 1) {
+                var len2 = p.len - 1;
+                while (len2 > 0) : (len2 -= 1) {
+                    if (encoding.onig.preciseLen(enc, p[0..len2]) != .invalid) break;
+                }
+                @memset(p[len2 + 1 ..], wrap);
+            },
+            .needmore => {},
+        }
+    }
+}
+
+/// Step an alphanumeric `p` within its run (`a`..`z`, `0`..`9`, ...), or wrap it to
+/// the start of the run and leave in `carry` what carries out. CRuby's
+/// `enc_succ_alnum_char`.
+fn succAlnumChar(enc: OnigEnc, p: []u8, carry: *[mbc_maxlen]u8) Neighbor {
+    const DIGIT = encoding.onig.c.ONIGENC_CTYPE_DIGIT;
+    const ALPHA = encoding.onig.c.ONIGENC_CTYPE_ALPHA;
+    const first = codepointOf(enc, p);
+    const ctype: c_uint = if (isCtype(enc, first, DIGIT)) DIGIT else if (isCtype(enc, first, ALPHA)) ALPHA else return .not_char;
+
+    var save: [mbc_maxlen]u8 = undefined;
+    @memcpy(save[0..p.len], p);
+    // One gap is skipped, like U+03A2 between the Greek capitals.
+    for (0..2) |_| {
+        if (stepChar(enc, p, true) == .found and isCtype(enc, codepointOf(enc, p), ctype)) return .found;
+    }
+    @memcpy(p, save[0..p.len]);
+
+    var range: usize = 1;
+    while (true) {
+        @memcpy(save[0..p.len], p);
+        if (stepChar(enc, p, false) != .found or !isCtype(enc, codepointOf(enc, p), ctype)) {
+            @memcpy(p, save[0..p.len]);
+            break;
+        }
+        range += 1;
+    }
+    if (range == 1) return .not_char;
+
+    @memcpy(carry[0..p.len], p);
+    if (ctype == DIGIT) _ = stepChar(enc, carry[0..p.len], true);
+    return .wrapped;
+}
+
+fn succInPlace(mem: std.mem.Allocator, buf: *std.ArrayList(u8), enc: OnigEnc, ascii_compatible: bool) !void {
+    if (buf.items.len == 0) return;
+    var carry: [mbc_maxlen]u8 = undefined;
+    carry[0] = 1;
+    var carry_len: usize = 1;
+    var carry_pos: usize = 0;
+    var neighbor: Neighbor = .found;
+    var last_alnum: ?usize = null;
+    var found_alnum = false;
+
+    const bytes = buf.items;
+    var s = bytes.len;
+    while (prevCharHead(enc, bytes, s)) |at| {
+        s = at;
+        if (neighbor == .not_char) if (last_alnum) |la| {
+            const stop = if (std.ascii.isAlphabetic(bytes[la]))
+                std.ascii.isDigit(bytes[s])
+            else if (std.ascii.isDigit(bytes[la]))
+                std.ascii.isAlphabetic(bytes[s])
+            else
+                false;
+            if (stop) break;
+        };
+        const l = charLenAt(enc, bytes[s..]) orelse continue;
+        neighbor = succAlnumChar(enc, bytes[s..][0..l], &carry);
+        switch (neighbor) {
+            .not_char => continue,
+            .found => return,
+            .wrapped => last_alnum = s,
+        }
+        found_alnum = true;
+        carry_pos = s;
+        carry_len = l;
+    }
+
+    if (!found_alnum) {
+        s = bytes.len;
+        while (prevCharHead(enc, bytes, s)) |at| {
+            s = at;
+            const l = charLenAt(enc, bytes[s..]) orelse continue;
+            var tmp: [mbc_maxlen]u8 = undefined;
+            @memcpy(tmp[0..l], bytes[s..][0..l]);
+            switch (stepChar(enc, tmp[0..l], true)) {
+                .found => {
+                    @memcpy(bytes[s..][0..l], tmp[0..l]);
+                    return;
+                },
+                .wrapped => @memcpy(bytes[s..][0..l], tmp[0..l]),
+                .not_char => {},
+            }
+            // Wrapped to all zeroes: on to the next valid character.
+            if (charLenAt(enc, bytes[s..][0..l]) != l) _ = stepChar(enc, bytes[s..][0..l], true);
+            if (!ascii_compatible) {
+                @memcpy(carry[0..l], bytes[s..][0..l]);
+                carry_len = l;
+            }
+            carry_pos = s;
+        }
+    }
+    try buf.insertSlice(mem, carry_pos, carry[0..carry_len]);
 }

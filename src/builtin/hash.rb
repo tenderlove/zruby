@@ -65,20 +65,20 @@ class Hash
     return "{}" if size.equal? 0
     return "{...}" unless Primitive.rb_recursion_push(:inspect, self, nil)
     begin
-      out = "{"
+      out = +"{"
       first = true
       each do |key, value|
-        out = out + ", " unless first
+        out << ", " unless first
         first = false
         if key.is_a?(Symbol)
           name = key.to_s
           name = name.inspect if Primitive.rb_sym_key_needs_quote(key)
-          out = out + name + ": " + value.inspect
+          out << name << ": " << value.inspect
         else
-          out = out + key.inspect + " => " + value.inspect
+          out << key.inspect << " => " << value.inspect
         end
       end
-      out + "}"
+      out << "}"
     ensure
       Primitive.rb_recursion_pop(:inspect, self, nil)
     end

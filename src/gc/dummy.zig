@@ -163,9 +163,10 @@ pub const Gc = struct {
     /// finds a slot whose contents disagree with what the barrier last saw.
     sanctioned: std.AutoHashMapUnmanaged(usize, u64) = .empty,
 
-    /// Side metadata: the address of every object marked live this cycle.
-    /// `contains` is "is marked?"; inserting is "mark it".
-    marks: std.AutoHashMapUnmanaged(usize, void) = .empty,
+    /// Side metadata: one bit per entry of `cells`, by position, set when that
+    /// object is marked live this cycle. `collect` sorts `cells` so `cellIndex`
+    /// can find the position.
+    marks: std.bit_set.Dynamic = .{},
 
     /// Side metadata: the address of every pinned object — "do not relocate this".
     /// The counterpart to MMTk's `LOCAL_PINNING_BIT_SPEC`, which is likewise on the
@@ -175,7 +176,7 @@ pub const Gc = struct {
     /// On the side rather than in `ObjectHeader.bits.flags`, where a spare bit was
     /// going begging. The header is VM state; the claim in `object.zig` that it
     /// carries no collector bits is worth more than the byte, and a set of addresses
-    /// is what `marks` above already is.
+    /// is what `marks` above used to be.
     ///
     /// Unlike `marks`, this is **not** cleared between collections: a pin outlives
     /// the cycle that observed it, and is dropped only by `unpin` or by the sweep
@@ -449,19 +450,34 @@ pub const Gc = struct {
         // invariant, and it is where a violation is still attributable: one
         // allocation later the address has been recycled or poisoned, and the failure
         // surfaces as a corrupt `layout` byte in `forEachReference` with no way back
-        // to the slot that named it. Linear in the live set and debug-only — the
-        // hostile modes are already far slower than that.
-        if (std.debug.runtime_safety and !self.isLive(obj)) {
+        // to the slot that named it. Free, since marking needs the position anyway.
+        const index = self.cellIndex(obj.raw()) orelse {
             std.debug.print(
                 "GC: slot @0x{x} names 0x{x}, which is not a live cell — " ++
                     "something held a Value across an allocation without rooting it\n",
                 .{ @intFromPtr(slot), obj.raw() },
             );
             @panic("traced a dangling reference");
-        }
-        const gop = self.marks.getOrPut(backing, obj.raw()) catch @panic("GC OOM");
-        if (gop.found_existing) return;
+        };
+        if (self.marks.isSet(index)) return;
+        self.marks.set(index);
         self.worklist.append(backing, obj) catch @panic("GC OOM");
+    }
+
+    /// The position in `cells` of the cell starting at `addr`, for a `cells` sorted
+    /// by address.
+    fn cellIndex(self: *const Gc, addr: usize) ?usize {
+        const Cmp = struct {
+            fn order(key: usize, words: []u64) std.math.Order {
+                return std.math.order(key, @intFromPtr(words.ptr));
+            }
+        };
+        return std.sort.binarySearch([]u64, self.cells.items, addr, Cmp.order);
+    }
+
+    fn isMarked(self: *const Gc, addr: usize) bool {
+        const index = self.cellIndex(addr) orelse return false;
+        return self.marks.isSet(index);
     }
 
     fn verifyEdge(self: *Gc, parent: Value, slot: *Value) void {
@@ -531,9 +547,18 @@ pub const Gc = struct {
 
         // A fresh cycle starts with nothing marked. Retain the capacity so
         // repeated collections don't re-grow the table.
-        self.marks.clearRetainingCapacity();
         self.worklist.clearRetainingCapacity();
         self.weak_slots.clearRetainingCapacity();
+
+        // For `cellIndex`. The in-place sweep keeps survivors in order, so only the
+        // cells allocated since the last collection are out of place.
+        std.mem.sort([]u64, self.cells.items, {}, struct {
+            fn lessThan(_: void, a: []u64, b: []u64) bool {
+                return @intFromPtr(a.ptr) < @intFromPtr(b.ptr);
+            }
+        }.lessThan);
+        self.marks.resize(backing, self.cells.items.len, false) catch @panic("GC OOM");
+        self.marks.unsetAll();
 
         // --- mark: seed from roots, then trace to fixpoint ---
         // `parent` is meaningful only while draining the worklist, where it names the
@@ -569,7 +594,7 @@ pub const Gc = struct {
         // Before either sweep: the dead cells are still there to compare against, and
         // a compacting sweep then copies the cleared slots.
         for (self.weak_slots.items) |slot| {
-            if (!self.marks.contains(slot.raw())) slot.* = Value.qnil;
+            if (!self.isMarked(slot.raw())) slot.* = Value.qnil;
         }
         // Not generational: every collection is the whole heap.
         sampler.gcTraced(true);
@@ -585,9 +610,8 @@ pub const Gc = struct {
         // --- sweep: keep marked cells, reclaim the rest, in place ---
         var write: usize = 0;
         var freed: usize = 0;
-        for (self.cells.items) |words| {
-            const addr = @intFromPtr(words.ptr);
-            if (self.marks.contains(addr)) {
+        for (self.cells.items, 0..) |words, i| {
+            if (self.marks.isSet(i)) {
                 self.cells.items[write] = words;
                 write += 1;
             } else {
@@ -635,9 +659,9 @@ pub const Gc = struct {
         // --- 1: relocate every survivor, reclaim everything else ---
         var write: usize = 0;
         var freed: usize = 0;
-        for (self.cells.items) |words| {
+        for (self.cells.items, 0..) |words, i| {
             const addr = @intFromPtr(words.ptr);
-            if (!self.marks.contains(addr)) {
+            if (!self.marks.isSet(i)) {
                 self.finalizeAndFree(words);
                 freed += 1;
                 continue;

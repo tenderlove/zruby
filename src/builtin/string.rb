@@ -21,6 +21,10 @@ class String
   #   def dup: () -> String
   #   def inspect: () -> String
   #   def +@: () -> String
+  #   def -@: () -> String
+  #   def dedup: () -> String
+  #   def succ: () -> String
+  #   def next: () -> String
   #   def chars: () -> Array
   #   def bytes: () -> Array
   #   def unpack: (String) -> Array
