@@ -251,7 +251,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         /// Heap reference to the `StHash`; repointed through the barrier on grow.
         table: Value = Value.absent,
         ifnone: Value = Value.qnil,
-        by_identity: if (dispatches) bool else void = if (dispatches) false else {},
+        by_identity: bool = false,
 
         const Self = @This();
 

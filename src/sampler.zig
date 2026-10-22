@@ -309,7 +309,7 @@ test "captureStacks interrupts a running interpreter and copies every thread's s
     const thread = try std.Thread.spawn(.{}, Watch.run, .{&watch});
     // Allocates in the loop, so samples also race collections. Under gc-stress every
     // allocation collects, so far fewer iterations take as long.
-    const iterations = if (@import("build_options").gc_stress) "2_000" else "300_000";
+    const iterations = if (@import("build_options").gc_stress) "20_000" else "300_000";
     _ = try proc.evalString(mem,
         \\def deep(n, r) = n == 0 ? r.read : deep(n - 1, r)
         \\def spin

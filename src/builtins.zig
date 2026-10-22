@@ -1301,7 +1301,9 @@ test "a module defined in Ruby can be included, and its methods dispatch" {
     // `hash` and `class` still answer now that `Kernel` owns them rather than
     // `Object`, and reach a Ruby-defined class through the same ancestry walk.
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "x = Baz.new\nx.hash == x.hash"));
-    try testing.expectEqual(Value.qfalse, try vm.evalString(mem, "Baz.new.hash == Baz.new.hash"));
+    // Both held: the hash comes from the address, and a dead first one can hand its
+    // address straight to the second.
+    try testing.expectEqual(Value.qfalse, try vm.evalString(mem, "a = Baz.new\nb = Baz.new\na.hash == b.hash"));
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "Baz.new.class == Baz"));
 
     // `include A, B` applies its arguments in reverse, so `A` ends up nearest and

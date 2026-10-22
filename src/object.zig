@@ -831,7 +831,12 @@ fn baseSizeOf(v: Value) usize {
         ),
         .call_info => RCallInfo.cellSize(v.cast(RCallInfo).kw_len),
         // The hash handle is fixed-size; its entries/bins live in the store below.
-        .hash => @sizeOf(hash.RHash),
+        .hash => comptime blk: {
+            // Every table with this layout answers to the one size.
+            std.debug.assert(@sizeOf(hash.IdentityHash) == @sizeOf(hash.RHash));
+            std.debug.assert(@sizeOf(hash.SymbolIdHash) == @sizeOf(hash.RHash));
+            break :blk @sizeOf(hash.RHash);
+        },
         .set => @sizeOf(hash.RSet),
         // Variable-length: header + entries array + packed bins (see `hash.zig`).
         .st_hash => hash.stHashCellSize(v),
