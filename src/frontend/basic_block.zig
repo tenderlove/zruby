@@ -5,6 +5,29 @@ const Insn = ir.InstructionListNode;
 const BitMap = std.DynamicBitSetUnmanaged;
 const OriginId = @import("../source.zig").OriginId;
 
+/// Blocks numbered by position: each block's `name` is its index in `blocks`.
+/// Borrows the slice, and stays valid until a block is added or removed.
+pub const Numbered = struct {
+    blocks: []const *BasicBlock,
+
+    /// Renumbers in place. The only way to get a `Numbered`.
+    pub fn number(blocks: []const *BasicBlock) Numbered {
+        for (blocks, 0..) |b, i| b.name = i;
+        return .{ .blocks = blocks };
+    }
+
+    /// Null for a block outside the slice, whose stale `name` can land on another's.
+    pub fn indexOf(self: Numbered, block: *const BasicBlock) ?u32 {
+        const i = block.name;
+        if (i >= self.blocks.len or self.blocks[i] != block) return null;
+        return @intCast(i);
+    }
+
+    pub fn len(self: Numbered) usize {
+        return self.blocks.len;
+    }
+};
+
 pub const BasicBlock = struct {
     name: u64,
     entry: bool,

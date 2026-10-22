@@ -2,6 +2,7 @@ const std = @import("std");
 const ir = @import("ir.zig");
 const Insn = ir.InstructionListNode;
 const BasicBlock = @import("basic_block.zig").BasicBlock;
+const Numbered = @import("basic_block.zig").Numbered;
 const effect = @import("effect.zig");
 const DominatorTree = @import("dominators.zig").DominatorTree;
 const AbstractHeap = effect.AbstractHeap;
@@ -35,25 +36,25 @@ pub const MemoryAccessKind = enum {
 /// Build MemorySSA over a finished CFG with Braun et al.'s algorithm: record
 /// effects in RPO, seal a block once all its predecessors are filled.
 /// `rpo[0]` is the entry block.
-pub fn build(gpa: std.mem.Allocator, rpo: []const *BasicBlock) !MemorySsa {
+pub fn build(gpa: std.mem.Allocator, order: Numbered) !MemorySsa {
     var result_arena = std.heap.ArenaAllocator.init(gpa);
     errdefer result_arena.deinit();
     const arena = result_arena.allocator();
 
-    var b: Builder = try .init(gpa, arena, rpo);
+    var b: Builder = try .init(gpa, arena, order);
     defer b.deinit();
 
-    for (rpo) |block| {
+    for (order.blocks) |block| {
         var it = block.instructionIter(.{});
         while (it.next()) |insn| {
             if (insn.alias != null) continue; // forwarded or dead, no effect left
             try b.recordEffect(arena, block, insn);
         }
-        b.filled.set(block.name);
+        b.filled.set(b.slot(block));
         // A loop header seals only once its latch is filled.
         for (block.successors()) |s| {
             const succ = s orelse continue;
-            if (!b.sealed.isSet(succ.name) and b.allPredsFilled(succ)) try b.sealBlock(arena, succ);
+            if (!b.sealed.isSet(b.slot(succ)) and b.allPredsFilled(succ)) try b.sealBlock(arena, succ);
         }
     }
     return .{ .arena = result_arena, .table = b.takeTable() };
@@ -63,49 +64,63 @@ const Builder = struct {
     /// Owns the scratch maps; everything that outlives `build` goes in its arena.
     gpa: std.mem.Allocator,
 
+    order: Numbered,
     next_mem_id: usize = 0,
     entry_mem: [TrackedHeap.count]*MemoryAccess = undefined,
-    currentMem: [TrackedHeap.count]std.AutoHashMapUnmanaged(*BasicBlock, *MemoryAccess) = @splat(.empty),
-    incomplete_mem_phis: std.AutoHashMapUnmanaged(*BasicBlock, [TrackedHeap.count]?*MemoryAccess) = .empty,
+    // The rest are indexed by `slot`.
+    currentMem: [TrackedHeap.count][]?*MemoryAccess = @splat(&.{}),
+    incomplete_mem_phis: [][TrackedHeap.count]?*MemoryAccess = &.{},
     memory_table: Table = .empty,
-    // Indexed by `block.name`.
     sealed: std.DynamicBitSetUnmanaged = .{},
     filled: std.DynamicBitSetUnmanaged = .{},
 
-    fn init(gpa: std.mem.Allocator, arena: std.mem.Allocator, rpo: []const *BasicBlock) !Builder {
-        var self: Builder = .{ .gpa = gpa };
+    fn init(gpa: std.mem.Allocator, arena: std.mem.Allocator, order: Numbered) !Builder {
+        var self: Builder = .{ .gpa = gpa, .order = order };
         errdefer self.deinit();
 
-        var max_name: u64 = 0;
-        for (rpo) |block| max_name = @max(max_name, block.name);
-        self.sealed = try .initEmpty(gpa, max_name + 1);
-        self.filled = try .initEmpty(gpa, max_name + 1);
+        const n = order.len();
+        self.sealed = try .initEmpty(gpa, n);
+        self.filled = try .initEmpty(gpa, n);
+        inline for (0..TrackedHeap.count) |i| {
+            self.currentMem[i] = try gpa.alloc(?*MemoryAccess, n);
+            @memset(self.currentMem[i], null);
+        }
+        self.incomplete_mem_phis = try gpa.alloc([TrackedHeap.count]?*MemoryAccess, n);
+        @memset(self.incomplete_mem_phis, @splat(null));
 
         // The entry and exception handlers have no predecessors to wait for.
-        for (rpo) |block| {
-            if (block.entry or block.predecessors.items.len == 0) self.sealed.set(block.name);
+        for (order.blocks, 0..) |block, i| {
+            if (block.entry or block.predecessors.items.len == 0) self.sealed.set(i);
         }
 
-        const entry_block = rpo[0];
+        const entry_block = order.blocks[0];
         inline for (0..TrackedHeap.count) |i| {
             const leaf: TrackedHeap = @fromBackingInt(@intCast(i));
             const entry_access = try self.createMemoryAccess(arena, .live_on_entry, leaf.asHeap(), entry_block, null, null);
             self.entry_mem[i] = entry_access;
-            try self.currentMem[i].put(gpa, entry_block, entry_access);
+            self.currentMem[i][0] = entry_access;
         }
         return self;
     }
 
-    /// Frees the scratch maps. The table lives in the result arena.
+    /// Frees the scratch tables. The table lives in the result arena.
     fn deinit(self: *Builder) void {
-        self.incomplete_mem_phis.deinit(self.gpa);
-        inline for (0..TrackedHeap.count) |i| self.currentMem[i].deinit(self.gpa);
+        self.gpa.free(self.incomplete_mem_phis);
+        inline for (0..TrackedHeap.count) |i| self.gpa.free(self.currentMem[i]);
         self.sealed.deinit(self.gpa);
         self.filled.deinit(self.gpa);
     }
 
+    /// Every block reached here is in `order`: the walk starts there, and a
+    /// reachable block's predecessors are reachable.
+    fn slot(self: *const Builder, block: *const BasicBlock) usize {
+        return self.order.indexOf(block) orelse unreachable;
+    }
+
     fn takeTable(self: *Builder) Table {
-        std.debug.assert(self.incomplete_mem_phis.count() == 0);
+        if (std.debug.runtime_safety) {
+            for (self.incomplete_mem_phis) |phis| for (phis) |p| std.debug.assert(p == null);
+        }
         const out = self.memory_table;
         self.memory_table = .empty;
         return out;
@@ -113,7 +128,7 @@ const Builder = struct {
 
     fn allPredsFilled(self: *const Builder, block: *BasicBlock) bool {
         for (block.predecessors.items) |pred| {
-            if (!self.filled.isSet(pred.name)) return false;
+            if (!self.filled.isSet(self.slot(pred))) return false;
         }
         return true;
     }
@@ -167,15 +182,15 @@ const Builder = struct {
 
     /// Fill in the phis read while `block` was open.
     fn sealBlock(self: *Builder, mem: std.mem.Allocator, block: *BasicBlock) !void {
-        self.sealed.set(block.name);
-        if (self.incomplete_mem_phis.getPtr(block)) |inner| {
-            inline for (0..TrackedHeap.count) |i| {
-                if (inner.*[i]) |phi| {
-                    const leaf: TrackedHeap = @fromBackingInt(@intCast(i));
-                    _ = try self.addMemoryPhiOperands(mem, leaf, block, phi);
-                }
+        const at = self.slot(block);
+        self.sealed.set(at);
+        const pending = self.incomplete_mem_phis[at];
+        self.incomplete_mem_phis[at] = @splat(null);
+        inline for (0..TrackedHeap.count) |i| {
+            if (pending[i]) |phi| {
+                const leaf: TrackedHeap = @fromBackingInt(@intCast(i));
+                _ = try self.addMemoryPhiOperands(mem, leaf, block, phi);
             }
-            _ = self.incomplete_mem_phis.remove(block);
         }
     }
 
@@ -184,12 +199,12 @@ const Builder = struct {
     }
 
     fn writeMemory(self: *Builder, leaf: TrackedHeap, block: *BasicBlock, access: *MemoryAccess) !void {
-        try self.currentMem[@backingInt(leaf)].put(self.gpa, block, access);
+        self.currentMem[@backingInt(leaf)][self.slot(block)] = access;
     }
 
     // An explicit error set: an inferred one cannot close over its own recursion.
     fn readMemory(self: *Builder, mem: std.mem.Allocator, leaf: TrackedHeap, block: *BasicBlock) !*MemoryAccess {
-        if (self.currentMem[@backingInt(leaf)].get(block)) |v| {
+        if (self.currentMem[@backingInt(leaf)][self.slot(block)]) |v| {
             return v.resolve();
         }
         return try self.readMemoryRecursive(mem, leaf, block);
@@ -198,11 +213,9 @@ const Builder = struct {
     fn readMemoryRecursive(self: *Builder, mem: std.mem.Allocator, leaf: TrackedHeap, block: *BasicBlock) error{OutOfMemory}!*MemoryAccess {
         var val: *MemoryAccess = undefined;
 
-        if (!self.sealed.isSet(block.name)) {
+        if (!self.sealed.isSet(self.slot(block))) {
             val = try self.newMemoryPhi(mem, leaf, block);
-            const gop = try self.incomplete_mem_phis.getOrPut(self.gpa, block);
-            if (!gop.found_existing) gop.value_ptr.* = @splat(null);
-            gop.value_ptr.*[@backingInt(leaf)] = val;
+            self.incomplete_mem_phis[self.slot(block)][@backingInt(leaf)] = val;
         } else if (block.predecessors.items.len == 1) {
             val = try self.readMemory(mem, leaf, block.predecessors.items[0]);
         } else if (block.predecessors.items.len == 0) {
@@ -713,7 +726,7 @@ fn testBuild(alloc: std.mem.Allocator, scope: anytype) !MemorySsa {
     const Function = @import("function.zig").Function;
     const rpo = try Function.reversePostOrder(alloc, scope.entry_block);
     defer alloc.free(rpo);
-    return build(alloc, rpo);
+    return build(alloc, .number(rpo));
 }
 
 test "Scope: basic local variable store-load memory tracking" {
@@ -1055,7 +1068,7 @@ test "Scope: end-to-end Ruby compilation tracks memory effects across blocks" {
     );
     defer cfg.deinit();
 
-    var mssa = try build(alloc, cfg.blocks);
+    var mssa = try build(alloc, .number(cfg.blocks));
     defer mssa.deinit();
     try std.testing.expect(mssa.table.count() > 0);
 }

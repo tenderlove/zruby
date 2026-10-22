@@ -6,6 +6,7 @@ const prism = @import("prism.zig");
 const Compiler = @import("compiler.zig").Compiler;
 const Scope = @import("scope.zig").Scope;
 const BasicBlock = @import("basic_block.zig").BasicBlock;
+const Numbered = @import("basic_block.zig").Numbered;
 const memory_ssa = @import("memory_ssa.zig");
 const source = @import("../source.zig");
 const heap_ssa = @import("heap_ssa.zig");
@@ -577,14 +578,15 @@ pub const Function = struct {
     fn simplify(mem: std.mem.Allocator, arena: std.mem.Allocator, head: *BasicBlock, trusted: bool, sealed: bool) ![]const *BasicBlock {
         while (true) {
             const rpo = try reversePostOrder(mem, head);
+            const order: Numbered = .number(rpo);
 
             // Built here rather than inside the pass because it describes the graph
             // as it stands at the top of the round: the rewrites below mutate edges.
-            var dom = try dominators.build(mem, rpo);
+            var dom = try dominators.build(mem, order);
             defer dom.deinit(mem);
 
             const forwarded = blk: {
-                var mssa = try memory_ssa.build(mem, rpo);
+                var mssa = try memory_ssa.build(mem, order);
                 defer mssa.deinit();
                 break :blk try memory_ssa.eliminateRedundantLoads(mem, rpo, &mssa.table, &dom);
             };
@@ -3771,7 +3773,7 @@ fn expectFullySimplified(cfg: *Function) !void {
     //
     // Nothing the type lattice can still decide: a surviving `tst`, `istype`, or
     // `cond` on a determined operand means the fold missed a round.
-    var dom = try dominators.build(cfg.mem, cfg.blocks);
+    var dom = try dominators.build(cfg.mem, .number(cfg.blocks));
     defer dom.deinit(cfg.mem);
     try std.testing.expectEqual(0, try Function.foldTypeTests(cfg.mem, cfg.arena.allocator(), cfg.blocks, cfg.trusted, cfg.sealed, &dom));
     try std.testing.expect(!try Function.cleanPass(cfg.mem, cfg.blocks, false));

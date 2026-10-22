@@ -1,5 +1,6 @@
 const std = @import("std");
 const BasicBlock = @import("basic_block.zig").BasicBlock;
+const Numbered = @import("basic_block.zig").Numbered;
 
 // Dominators: Cooper/Harvey/Kennedy, "A Simple, Fast Dominance Algorithm".
 //
@@ -9,17 +10,16 @@ pub const DominatorTree = struct {
     /// `undefined_idom` while a block is unprocessed; only the entry ends up
     /// pointing at itself.
     idom: []u32,
-    index: std.AutoHashMapUnmanaged(*BasicBlock, u32),
+    order: Numbered,
 
     pub const undefined_idom = std.math.maxInt(u32);
 
     pub fn deinit(self: *DominatorTree, mem: std.mem.Allocator) void {
         mem.free(self.idom);
-        self.index.deinit(mem);
     }
 
     pub fn indexOf(self: *const DominatorTree, block: *BasicBlock) ?u32 {
-        return self.index.get(block);
+        return self.order.indexOf(block);
     }
 
     /// Whether `a` dominates `b`. Reflexive: a block dominates itself.
@@ -27,8 +27,8 @@ pub const DominatorTree = struct {
     /// Climbs b's idom chain, which is strictly decreasing in RPO index, until it
     /// reaches or passes a's index.
     pub fn dominates(self: *const DominatorTree, a: *BasicBlock, b: *BasicBlock) bool {
-        const target = self.index.get(a) orelse return false;
-        var cur = self.index.get(b) orelse return false;
+        const target = self.indexOf(a) orelse return false;
+        var cur = self.indexOf(b) orelse return false;
 
         while (cur > target) {
             const next = self.idom[cur];
@@ -42,11 +42,8 @@ pub const DominatorTree = struct {
 /// Predecessors of `rpo[i]`, built by inverting `allSuccessors`.
 ///
 /// We need to use allSuccessors because it includes exception handlers.
-fn buildPredecessors(
-    mem: std.mem.Allocator,
-    rpo: []const *BasicBlock,
-    index: *const std.AutoHashMapUnmanaged(*BasicBlock, u32),
-) ![][]u32 {
+fn buildPredecessors(mem: std.mem.Allocator, order: Numbered) ![][]u32 {
+    const rpo = order.blocks;
     const preds = try mem.alloc(std.ArrayList(u32), rpo.len);
     defer mem.free(preds);
     @memset(preds, .empty);
@@ -57,7 +54,7 @@ fn buildPredecessors(
         for (block.allSuccessors()) |edge| {
             const succ = edge.block orelse continue;
             // A successor outside the RPO array is already unreachable.
-            const j = index.get(succ) orelse continue;
+            const j = order.indexOf(succ) orelse continue;
             try preds[j].append(mem, @intCast(i));
         }
     }
@@ -84,18 +81,14 @@ fn intersect(idom: []const u32, a: u32, b: u32) u32 {
     return x;
 }
 
-pub fn build(mem: std.mem.Allocator, rpo: []const *BasicBlock) !DominatorTree {
-    var index: std.AutoHashMapUnmanaged(*BasicBlock, u32) = .empty;
-    errdefer index.deinit(mem);
-    try index.ensureTotalCapacity(mem, @intCast(rpo.len));
-    for (rpo, 0..) |block, i| index.putAssumeCapacity(block, @intCast(i));
-
+pub fn build(mem: std.mem.Allocator, order: Numbered) !DominatorTree {
+    const rpo = order.blocks;
     const idom = try mem.alloc(u32, rpo.len);
     errdefer mem.free(idom);
     @memset(idom, DominatorTree.undefined_idom);
-    if (rpo.len == 0) return .{ .idom = idom, .index = index };
+    if (rpo.len == 0) return .{ .idom = idom, .order = order };
 
-    const preds = try buildPredecessors(mem, rpo, &index);
+    const preds = try buildPredecessors(mem, order);
     defer freePredecessors(mem, preds);
 
     idom[0] = 0; // the entry dominates itself and nothing else does
@@ -125,7 +118,7 @@ pub fn build(mem: std.mem.Allocator, rpo: []const *BasicBlock) !DominatorTree {
         }
     }
 
-    return .{ .idom = idom, .index = index };
+    return .{ .idom = idom, .order = order };
 }
 
 const Scope = @import("scope.zig").Scope;
@@ -136,7 +129,7 @@ test "dominators: a straight line is a chain" {
     const cfg = try function_mod.compileScope(alloc, "test", "a = 1\nb = 2\na + b");
     defer cfg.deinit();
 
-    var dom = try build(alloc, cfg.blocks);
+    var dom = try build(alloc, .number(cfg.blocks));
     defer dom.deinit(alloc);
 
     const entry = cfg.blocks[0];
@@ -150,7 +143,7 @@ test "dominators: neither arm of a diamond dominates the merge" {
     const cfg = try function_mod.compileScope(alloc, "test", "x = if $c then 1 else 2 end\nx");
     defer cfg.deinit();
 
-    var dom = try build(alloc, cfg.blocks);
+    var dom = try build(alloc, .number(cfg.blocks));
     defer dom.deinit(alloc);
 
     // RPO from the entry: the branch, then the two arms, then the merge.
@@ -177,7 +170,7 @@ test "dominators: a loop header dominates its body but the latch does not domina
     const cfg = try function_mod.compileScope(alloc, "test", "x = 0\nwhile $c\n  x = x + 1\nend\nx");
     defer cfg.deinit();
 
-    var dom = try build(alloc, cfg.blocks);
+    var dom = try build(alloc, .number(cfg.blocks));
     defer dom.deinit(alloc);
 
     // Find the header by its back edge rather than by index.
@@ -210,7 +203,7 @@ test "dominators: an exception handler is dominated by the block it protects" {
     );
     defer cfg.deinit();
 
-    var dom = try build(alloc, cfg.blocks);
+    var dom = try build(alloc, .number(cfg.blocks));
     defer dom.deinit(alloc);
 
     // A handler has no entry in `predecessors`, so it is reachable only through the

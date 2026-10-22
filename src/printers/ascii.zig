@@ -69,7 +69,7 @@ fn printTree(cfg: *Function, a: ?std.mem.Allocator, opts: Options, w: *std.Io.Wr
     defer if (mssa) |*m| m.deinit();
     var phis: PhiIndex = .empty;
     if (opts.memory_ssa) {
-        mssa = try memory_ssa.build(a.?, cfg.blocks);
+        mssa = try memory_ssa.build(a.?, .number(cfg.blocks));
         phis = try collectPhis(&mssa.?.table, a.?);
     }
     const types = if (opts.types) try type_lattice.analyze(a.?, cfg.blocks, idLimit(cfg), type_lattice.builtin_return_types, .{ .trusted = cfg.trusted, .sealed = cfg.sealed }) else null;
