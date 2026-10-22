@@ -10,11 +10,49 @@ pub const SymbolId = enum(u32) {
     }
 };
 
+/// Names compiled in at ids `0..names.len`, which a table looks up instead of copying.
+pub const Preset = struct {
+    names: []const []const u8 = &.{},
+    ids: std.StaticStringMap(SymbolId) = .initComptime(.{}),
+
+    /// One name per line.
+    fn fromList(comptime text: []const u8) Preset {
+        const names, const kvs = comptime blk: {
+            @setEvalBranchQuota(10_000_000);
+            var n: usize = 0;
+            var lines = std.mem.splitScalar(u8, text, '\n');
+            while (lines.next()) |line| if (line.len > 0) {
+                n += 1;
+            };
+            var names: [n][]const u8 = undefined;
+            var kvs: [n]struct { []const u8, SymbolId } = undefined;
+            var i: usize = 0;
+            lines.reset();
+            while (lines.next()) |line| if (line.len > 0) {
+                names[i] = line;
+                kvs[i] = .{ line, @fromBackingInt(i) };
+                i += 1;
+            };
+            break :blk .{ names, kvs };
+        };
+        return .{ .names = &names, .ids = .initComptime(kvs) };
+    }
+};
+
+/// What every boot interns, from `zruby --dump-symbols` in a Debug build. A name
+/// missing here is interned at run time like any other, so a stale list costs only
+/// speed.
+pub const builtin_preset: Preset = .fromList(@embedFile("builtin_symbols.txt"));
+
+const no_preset: Preset = .{};
+
 pub const SymbolTable = struct {
-    /// name -> id. Keys are the copies `names` owns, so they are freed once, there.
+    preset: *const Preset = &no_preset,
+    /// name -> id, for the names past `preset`. Keys are the copies `names` owns,
+    /// so they are freed once, there.
     ids: std.StringHashMapUnmanaged(SymbolId) = .empty,
-    /// id -> name, indexed by the id. The id *is* the index, which is what makes
-    /// `nameOf` a load and keeps ids dense.
+    /// Names past `preset`, in id order: id `preset.names.len + i` is `names[i]`.
+    /// Ids are dense, which is what makes `nameOf` a load.
     names: std.ArrayList([]const u8) = .empty,
 
     pub fn deinit(self: *SymbolTable, mem: Allocator) void {
@@ -24,12 +62,12 @@ pub const SymbolTable = struct {
     }
 
     pub fn intern(self: *SymbolTable, mem: Allocator, name: []const u8) !SymbolId {
-        if (self.ids.get(name)) |id| return id;
+        if (self.lookup(name)) |id| return id;
 
         const owned = try mem.dupe(u8, name);
         errdefer mem.free(owned);
 
-        const id: SymbolId = @fromBackingInt(@intCast(self.names.items.len));
+        const id: SymbolId = @fromBackingInt(@intCast(self.count()));
         try self.names.append(mem, owned);
         errdefer _ = self.names.pop();
 
@@ -39,18 +77,25 @@ pub const SymbolTable = struct {
 
     pub fn nameOf(self: *const SymbolTable, id: SymbolId) []const u8 {
         std.debug.assert(self.isInterned(id));
-        return self.names.items[@backingInt(id)];
+        const i: usize = @backingInt(id);
+        const preset = self.preset.names;
+        return if (i < preset.len) preset[i] else self.names.items[i - preset.len];
     }
 
     pub fn isInterned(self: *const SymbolTable, id: SymbolId) bool {
-        return @backingInt(id) < self.names.items.len;
+        return @backingInt(id) < self.count();
     }
 
     pub fn lookup(self: *const SymbolTable, name: []const u8) ?SymbolId {
-        return self.ids.get(name);
+        return self.preset.ids.get(name) orelse self.ids.get(name);
     }
 
     pub fn count(self: *const SymbolTable) usize {
+        return self.preset.names.len + self.names.items.len;
+    }
+
+    /// Names interned at run time rather than found in `preset`.
+    pub fn dynamicCount(self: *const SymbolTable) usize {
         return self.names.items.len;
     }
 };
@@ -136,6 +181,19 @@ test "isInterned tells a real id from one cast out of thin air" {
     var empty: SymbolTable = .{};
     defer empty.deinit(mem);
     try testing.expect(!empty.isInterned(@fromBackingInt(0)));
+}
+
+test "booting interns nothing past the builtin preset" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const syms = &vm.runtime().symbols;
+    if (syms.dynamicCount() != 0) {
+        std.debug.print("boot interned {d} names not in src/builtin_symbols.txt, e.g. {s}; " ++
+            "regenerate it with `zruby --dump-symbols` from a Debug build\n", .{ syms.dynamicCount(), syms.names.items[0] });
+    }
+    try testing.expectEqual(0, syms.dynamicCount());
 }
 
 test "interpolated symbol" {

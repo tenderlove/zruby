@@ -124,7 +124,7 @@ pub const Runtime = struct {
     allow_redef: bool = false,
     /// `--enable-frozen-string-literal` or `--disable-frozen-string-literal`
     frozen_string_literal: ?bool = null,
-    symbols: SymbolTable = .{},
+    symbols: SymbolTable = .{ .preset = &symbol.builtin_preset },
     /// Ivar layouts. Per-`Runtime` because its edges are keyed by `SymbolId`,
     /// which `symbols` above interns per-`Runtime`. Set in `init`, not defaulted:
     /// it reserves address space and can fail.

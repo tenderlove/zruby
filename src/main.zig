@@ -41,9 +41,15 @@ const main_parsers = .{
     .command = clap.parsers.enumeration(SubCommands),
 };
 
+/// Only a Debug build boots exactly what the tests boot (`primitive.test_builtins`),
+/// so only its dump is the list `src/builtin_symbols.txt` should hold.
+const dump_symbols = @import("builtin").mode == .debug;
+
 const main_params = clap.parseParamsComptime(
     \\-h, --help    Display this help and exit
     \\-v, --version Print the version and exit
+    \\
+++ (if (dump_symbols) "--dump-symbols Boot, then print every interned symbol, one per line\n" else "") ++
     \\<command>
     \\
 );
@@ -88,6 +94,11 @@ pub fn main(init: std.process.Init) !void {
     // is `RUBY_DESCRIPTION` in-language.
     if (res.args.version != 0)
         return printVersion(init.io);
+
+    if (comptime dump_symbols) {
+        if (res.args.@"dump-symbols" != 0)
+            return dumpSymbols(init.io, init.gpa, init.minimal.environ);
+    }
 
     const command = res.positionals[0] orelse return error.MissingCommand;
     switch (command) {
@@ -216,6 +227,22 @@ fn emit(io: std.Io, comptime print_fn: anytype, args: anytype) !void {
 
 /// Print the one-line version banner (`RUBY_DESCRIPTION`) to stdout. Shared by the
 /// top-level `--version` and `run`'s `-v`, which both emit exactly this line.
+/// `zruby --dump-symbols > src/builtin_symbols.txt` rebuilds the names
+/// `symbol.zig` compiles in.
+fn dumpSymbols(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ) !void {
+    const proc = try Process.initWithEnviron(gpa, io, environ);
+    defer proc.deinit(gpa);
+    var buf: [4096]u8 = undefined;
+    var fw = std.Io.File.stdout().writerStreaming(io, &buf);
+    const w = &fw.interface;
+    const symbols = &proc.runtime().symbols;
+    for (0..symbols.count()) |i| {
+        try w.writeAll(symbols.nameOf(@enumFromInt(i)));
+        try w.writeAll("\n");
+    }
+    try w.flush();
+}
+
 fn printVersion(io: std.Io) !void {
     var buf: [256]u8 = undefined;
     var fw = std.Io.File.stdout().writerStreaming(io, &buf);
