@@ -92,7 +92,7 @@ pub const Compiler = struct {
     }
 
     pub fn compileStringNamed(allocator: std.mem.Allocator, rt: *Runtime, code: []const u8, path: []const u8) !Value {
-        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         const alloc = arena.allocator();
 
@@ -102,7 +102,7 @@ pub const Compiler = struct {
             else => |e| return e,
         };
         defer cfg.deinit();
-        return try encodeRoot(allocator, rt, cfg);
+        return try encodeRoot(arena.allocator(), rt, cfg);
     }
 
     fn encodeRoot(allocator: std.mem.Allocator, rt: *Runtime, cfg: *Function) !Value {
@@ -166,7 +166,7 @@ pub const Compiler = struct {
     /// `through_binding`: the string's block takes the `Binding` as its argument, and
     /// makes itself the binding's innermost scope if it defines locals.
     pub fn compileEval(allocator: std.mem.Allocator, rt: *Runtime, code: []const u8, path: []const u8, line: i32, outer: []const EvalScope, through_binding: bool) !Value {
-        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         const alloc = arena.allocator();
 
@@ -217,7 +217,7 @@ pub const Compiler = struct {
             else => |e| return e,
         };
         defer cfg.deinit();
-        return try encodeRoot(allocator, rt, cfg);
+        return try encodeRoot(alloc, rt, cfg);
     }
 
     /// A compile-time `SyntaxError`, like CRuby's `COMPILE_ERROR`.

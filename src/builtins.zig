@@ -70,31 +70,18 @@ const test_features = if (primitive.test_builtins) [_]Feature{
 } else [_]Feature{};
 
 pub fn load(gpa: std.mem.Allocator, vm: *VM) !void {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    // Nothing allocated here outlives the load, so it all goes at once.
+    var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
+    const alloc = arena.allocator();
 
     var funcs: std.ArrayList(*Function) = .empty;
-    defer {
-        for (funcs.items) |f| f.deinit();
-        funcs.deinit(gpa);
-    }
-
     var map: Function.ClassTable = .empty;
-    defer {
-        var it = map.valueIterator();
-        while (it.next()) |methods| {
-            methods.*.deinit(gpa);
-            gpa.destroy(methods.*);
-        }
-        map.deinit(gpa);
-    }
 
     for (features) |feature| {
-        const func = try function_mod.compileBuiltinScope(arena.allocator(), feature.file, feature.source);
-
-        try func.gatherMethods(gpa, &map);
-
-        try funcs.append(gpa, func);
+        const func = try function_mod.compileBuiltinScope(alloc, feature.file, feature.source);
+        try func.gatherMethods(alloc, &map);
+        try funcs.append(alloc, func);
     }
 
     // Now that we've collected all functions, lets give them an
@@ -109,11 +96,10 @@ pub fn load(gpa: std.mem.Allocator, vm: *VM) !void {
 
     const scope = vm.rt.newScope();
     defer scope.release();
-    const iseqs = try gpa.alloc(Ref, funcs.items.len);
-    defer gpa.free(iseqs);
+    const iseqs = try alloc.alloc(Ref, funcs.items.len);
 
     for (funcs.items, iseqs) |func, *iseq| {
-        iseq.* = scope.holdRef(try vm_interp.encode(gpa, vm.rt, func));
+        iseq.* = scope.holdRef(try vm_interp.encode(alloc, vm.rt, func));
         // The value of a builtin file's last expression means nothing.
         _ = try vm.eval(iseq.get());
     }
