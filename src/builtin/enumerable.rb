@@ -275,6 +275,73 @@ module Enumerable
     best
   end
 
+  # A bottom-up merge sort over the keys, carrying each element along by index.
+  #: () ?{ (untyped) -> untyped } -> Array
+  def sort_by
+    raise NotImplementedError, "Enumerable#sort_by without a block needs Enumerator" unless block_given?
+    keys = []
+    vals = []
+    each do |item|
+      keys << yield(item)
+      vals << item
+    end
+
+    n = keys.length
+    src = []
+    i = 0
+    while i < n
+      src << i
+      i = i.saturating_succ
+    end
+    dst = src.dup
+
+    width = 1
+    while width < n
+      lo = 0
+      while lo < n
+        mid = lo + width
+        mid = n if mid > n
+        hi = mid + width
+        hi = n if hi > n
+        a = lo
+        b = mid
+        k = lo
+        while k < hi
+          if a < mid && b < hi
+            x = keys[src[a]]
+            y = keys[src[b]]
+            c = Primitive.rb_cmpint(Primitive.rb_ensure_cmp(x <=> y, x, y), x, y)
+            if c <= 0
+              dst[k] = src[a]
+              a = a.saturating_succ
+            else
+              dst[k] = src[b]
+              b = b.saturating_succ
+            end
+          elsif a < mid
+            dst[k] = src[a]
+            a = a.saturating_succ
+          else
+            dst[k] = src[b]
+            b = b.saturating_succ
+          end
+          k = k.saturating_succ
+        end
+        lo = hi
+      end
+      src, dst = dst, src
+      width = width + width
+    end
+
+    out = []
+    i = 0
+    while i < n
+      out << vals[src[i]]
+      i = i.saturating_succ
+    end
+    out
+  end
+
   #: (*untyped) -> untyped
   def first *args
     if args.length.equal? 0

@@ -949,3 +949,10 @@ TestSupport
 reachable_objects_from
 <internal:objspace>
 ObjectSpace
+vals
+dst
+lo
+mid
+hi
+k
+sort_by
