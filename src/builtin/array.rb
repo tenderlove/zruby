@@ -133,6 +133,62 @@ class Array
     out
   end
 
+  # Small arrays are scanned with `eql?`, larger ones go through a Hash, the same
+  # split CRuby makes, so which of `hash` and `eql?` gets called matches too.
+  #: (Array) -> Array
+  def - other
+    other = Primitive.coerce_to(other, :array)
+    out = []
+    i = 0
+    if length <= 16 || other.length <= 16
+      until i >= length
+        item = self[i]
+        found = false
+        j = 0
+        until found || j >= other.length
+          found = item.equal?(other[j]) || item.eql?(other[j])
+          j = j.saturating_succ
+        end
+        out << item unless found
+        i = i.saturating_succ
+      end
+    else
+      seen = {}
+      until i >= other.length
+        seen[other[i]] = true
+        i = i.saturating_succ
+      end
+      i = 0
+      until i >= length
+        out << self[i] unless seen.key?(self[i])
+        i = i.saturating_succ
+      end
+    end
+    out
+  end
+
+  # Gathered first, so `a.concat(a, a)` appends `a` as it was before the call.
+  #: (*Array) -> Array
+  def concat *others
+    items = []
+    i = 0
+    until i >= others.length
+      part = Primitive.coerce_to(others[i], :array)
+      j = 0
+      until j >= part.length
+        items << part[j]
+        j = j.saturating_succ
+      end
+      i = i.saturating_succ
+    end
+    i = 0
+    until i >= items.length
+      self << items[i]
+      i = i.saturating_succ
+    end
+    self
+  end
+
   #: (untyped) -> bool
   def == other
     return true if equal?(other)
