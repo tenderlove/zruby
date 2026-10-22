@@ -4212,8 +4212,10 @@ const CallInfoEntry = struct {
 
 const Pools = struct {
     mem: std.mem.Allocator,
-    syms: *SymbolTable,
-    rt: ?*Runtime = null,
+    rt: *Runtime,
+    /// Whether a call naming a builtin binds to it at encode time. Off for builtins
+    /// themselves and during boot.
+    bind_simple: bool = false,
     pairs: std.ArrayList(Pair) = .empty,
     consts: std.ArrayList(lir.Immediate) = .empty,
     symbols: std.ArrayList(SymbolId) = .empty,
@@ -4221,10 +4223,10 @@ const Pools = struct {
 
     const Pair = struct { class: []const u8, name: []const u8, simple: ?u8, k: u16 };
 
-    fn init(mem: std.mem.Allocator, syms: *SymbolTable) Pools {
+    fn init(mem: std.mem.Allocator, rt: *Runtime) Pools {
         return .{
             .mem = mem,
-            .syms = syms,
+            .rt = rt,
         };
     }
 
@@ -4269,8 +4271,9 @@ const Pools = struct {
         if (x.has_block or x.super or x.has_splat or x.has_forward or x.has_kwsplat or
             x.kw_names.len != 0 or x.argc > lir.max_args) return false;
         if (x.final != null) return x.simple;
+        if (!self.bind_simple) return false;
         const class_name = x.static orelse return false;
-        const rt = self.rt orelse return false;
+        const rt = self.rt;
         const class = rt.lookupConstant(class_name) orelse return false;
         const id = rt.isInterned(x.name) orelse return false;
         const found = rt.findInstanceMethod(class, id) orelse return false;
@@ -4346,7 +4349,7 @@ const Pools = struct {
     }
 
     fn intern(self: *Pools, string: []const u8) !SymbolId {
-        return self.syms.intern(self.mem, string);
+        return self.rt.intern(string);
     }
 
     fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
@@ -4841,10 +4844,14 @@ fn encodeOnce(mem: std.mem.Allocator, rt: *Runtime, func: *Function, regs: usize
         children_ref.get().cast(ArrayBuffer).push(rt.heap, child_iseq);
     }
 
-    const compiled = try lir.compileWithRegs(mem, func, regs);
-    defer compiled.deinit(mem);
+    // Everything the back end allocates for this function, from intervals to the
+    // word list, dies with it, so it all comes from one arena freed at once.
+    var arena: std.heap.ArenaAllocator = .init(mem);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const compiled = try lir.compileWithRegs(scratch, func, regs);
 
-    return assemble(mem, rt, .{
+    return assemble(scratch, rt, .{
         .name = func.getName(),
         .insns = compiled.insns,
         .catches = compiled.catches,
@@ -4894,17 +4901,17 @@ pub fn assemble(mem: std.mem.Allocator, rt: *Runtime, spec: Assembly) !Value {
 
     const insns = spec.insns;
 
-    var origins: OriginBuilder = .{ .mem = mem, .syms = &rt.symbols, .table = spec.origin_table };
+    var origins: OriginBuilder = .{ .mem = mem, .table = spec.origin_table };
     defer origins.deinit();
 
     for (spec.origin_ids, 0..) |origin, pc| {
         try origins.record(@intCast(pc), origin);
     }
 
-    var pools = Pools.init(mem, &rt.symbols);
+    var pools = Pools.init(mem, rt);
     defer pools.deinit();
     // Boot can still redefine a builtin; afterwards they stay put.
-    if (!spec.meta.trusted and !rt.booting) pools.rt = rt;
+    if (!spec.meta.trusted and !rt.booting) pools.bind_simple = true;
 
     var words: std.ArrayList(u64) = .empty;
     defer words.deinit(mem);
@@ -4997,23 +5004,15 @@ pub fn assemble(mem: std.mem.Allocator, rt: *Runtime, spec: Assembly) !Value {
     return iseq;
 }
 
-/// Builds an `RISeq`'s line program: one row per pc whose source position differs from
-/// the pc before it, which is what makes the program cover every pc while costing
-/// roughly a byte per *expression* rather than per instruction.
-///
-/// The positions are resolved to `path:line:column` here, while the source text is
-/// still alive. A pc whose origin is `.none` gets no row and so inherits the position
-/// of the last pc that had one; there is nothing better to say about it, and the
-/// instruction it belongs to came from somewhere.
+// Build the program for reconstructing file and line information froma pc
 const OriginBuilder = struct {
     mem: std.mem.Allocator,
-    syms: *SymbolTable,
     table: ?*const source.OriginTable,
 
     program: line_program.Encoder = .{},
     nodes: node_program.Encoder = .{}, // Prism Node IDs
     /// The file the rows so far are lines in, or null before the first row.
-    path: ?SymbolId = null,
+    path: ?[]const u8 = null,
     last: ?source.LineColumn = null,
     last_node: ?u32 = null,
 
@@ -5027,12 +5026,11 @@ const OriginBuilder = struct {
         const table = self.table orelse return;
         const loc = table.locate(origin) orelse return;
 
-        const path = try self.syms.intern(self.mem, loc.path);
         if (self.path) |already| {
             // One file per sequence is what lets the path live on the `RISeq` instead of
             // in every row.
-            if (already != path) return error.OriginPathMismatch;
-        } else self.path = path;
+            if (!std.mem.eql(u8, already, loc.path)) return error.OriginPathMismatch;
+        } else self.path = loc.path;
 
         if (self.last_node == null or self.last_node.? != loc.origin.node_id) {
             self.last_node = loc.origin.node_id;
@@ -5052,7 +5050,7 @@ const OriginBuilder = struct {
 
     pub fn regions(self: *const OriginBuilder) Origins {
         return .{
-            .path = self.path orelse @fromBackingInt(0),
+            .path = self.path orelse "",
             .program = self.program.bytes.items,
             .node_program = self.nodes.bytes.items,
         };
@@ -5537,9 +5535,9 @@ test "every opcode round-trips its own fields" {
         },
     };
 
-    var syms: SymbolTable = .{};
-    defer syms.deinit(mem);
-    var pools = Pools.init(mem, &syms);
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+    var pools = Pools.init(mem, vm.runtime());
     defer pools.deinit();
 
     for (cases) |c| {
@@ -5836,9 +5834,9 @@ test "every instruction survives a trip through the ISeq" {
 test "the widest layout occupies the bits it claims to" {
     const mem = testing.allocator;
 
-    var syms: SymbolTable = .{};
-    defer syms.deinit(mem);
-    var pools = Pools.init(mem, &syms);
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+    var pools = Pools.init(mem, vm.runtime());
     defer pools.deinit();
 
     // Against a literal word, which is the only thing that pins the *layout*. Every
@@ -5864,9 +5862,9 @@ test "the widest layout occupies the bits it claims to" {
 test "defmethod encodes a child index and a pooled name" {
     const mem = testing.allocator;
 
-    var syms: SymbolTable = .{};
-    defer syms.deinit(mem);
-    var pools = Pools.init(mem, &syms);
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+    var pools = Pools.init(mem, vm.runtime());
     defer pools.deinit();
 
     // A nonzero index (`lir` resolves the child before this point), so a layout that
@@ -5876,7 +5874,7 @@ test "defmethod encodes a child index and a pooled name" {
     });
     const def = (try decode(word)).defmethod;
     try testing.expectEqual(1, def.child);
-    try testing.expectEqualStrings("bar", syms.nameOf(pools.symbols.items[def.sym]));
+    try testing.expectEqualStrings("bar", vm.id2name(pools.symbols.items[def.sym]));
     // The operand sharing the word with `sym` and `child`: a layout that overlapped
     // them would still read the child index back correctly.
     try testing.expectEqual(5, def.cref);
@@ -5885,9 +5883,9 @@ test "defmethod encodes a child index and a pooled name" {
 test "defclass encodes a child index and a pooled name" {
     const mem = testing.allocator;
 
-    var syms: SymbolTable = .{};
-    defer syms.deinit(mem);
-    var pools = Pools.init(mem, &syms);
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+    var pools = Pools.init(mem, vm.runtime());
     defer pools.deinit();
 
     // A nonzero index (`lir` resolves the child before this point), so a layout that
@@ -5897,7 +5895,7 @@ test "defclass encodes a child index and a pooled name" {
     });
     const dc = (try decode(word)).defclass;
     try testing.expectEqual(1, dc.child);
-    try testing.expectEqualStrings("Bar", syms.nameOf(pools.symbols.items[dc.sym]));
+    try testing.expectEqualStrings("Bar", vm.id2name(pools.symbols.items[dc.sym]));
     // The three register operands sharing the word with `sym` and `child`.
     try testing.expectEqual(3, dc.cbase);
     try testing.expectEqual(5, dc.cref);
@@ -5907,9 +5905,9 @@ test "defclass encodes a child index and a pooled name" {
 test "defmodule encodes a child index and a pooled name" {
     const mem = testing.allocator;
 
-    var syms: SymbolTable = .{};
-    defer syms.deinit(mem);
-    var pools = Pools.init(mem, &syms);
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+    var pools = Pools.init(mem, vm.runtime());
     defer pools.deinit();
 
     // A nonzero index (`lir` resolves the child before this point), so a layout that
@@ -5919,7 +5917,7 @@ test "defmodule encodes a child index and a pooled name" {
     });
     const dm = (try decode(word)).defmodule;
     try testing.expectEqual(1, dm.child);
-    try testing.expectEqualStrings("Bar", syms.nameOf(pools.symbols.items[dm.sym]));
+    try testing.expectEqualStrings("Bar", vm.id2name(pools.symbols.items[dm.sym]));
     // `DefModule` has no `super`, so `sym` and `child` sit where `defclass` puts
     // `super` and `sym`. Decoding through the wrong struct reads these as garbage.
     try testing.expectEqual(3, dm.cbase);
@@ -5929,9 +5927,9 @@ test "defmodule encodes a child index and a pooled name" {
 test "makeblock encodes a child index, three registers, and an arity" {
     const mem = testing.allocator;
 
-    var syms: SymbolTable = .{};
-    defer syms.deinit(mem);
-    var pools = Pools.init(mem, &syms);
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+    var pools = Pools.init(mem, vm.runtime());
     defer pools.deinit();
 
     // A nonzero index (`lir` resolves the child before this point), so a layout that
@@ -5950,9 +5948,9 @@ test "makeblock encodes a child index, three registers, and an arity" {
 test "call round-trips its has_block bit" {
     const mem = testing.allocator;
 
-    var syms: SymbolTable = .{};
-    defer syms.deinit(mem);
-    var pools = Pools.init(mem, &syms);
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+    var pools = Pools.init(mem, vm.runtime());
     defer pools.deinit();
 
     const with = (try decode(try pools.encodeInsn(.{
@@ -5972,9 +5970,9 @@ test "call round-trips its has_block bit" {
 test "call round-trips its is_super bit, and the flag keys the call-info pool" {
     const mem = testing.allocator;
 
-    var syms: SymbolTable = .{};
-    defer syms.deinit(mem);
-    var pools = Pools.init(mem, &syms);
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+    var pools = Pools.init(mem, vm.runtime());
     defer pools.deinit();
 
     const sup = (try decode(try pools.encodeInsn(.{
@@ -6069,9 +6067,9 @@ test "the encoder rejects what it cannot narrow" {
         },
     };
 
-    var syms: SymbolTable = .{};
-    defer syms.deinit(mem);
-    var pools = Pools.init(mem, &syms);
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+    var pools = Pools.init(mem, vm.runtime());
     defer pools.deinit();
 
     for (cases) |c| try testing.expectError(c.want, pools.encodeInsn(c.insn));

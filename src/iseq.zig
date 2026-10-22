@@ -36,8 +36,7 @@ pub const CatchEntry = packed struct(u64) {
 /// Where the pcs of a sequence came from: a `line_program` covering the whole
 /// instruction stream, and the file its rows are lines in.
 pub const Origins = struct {
-    /// Meaningless when `program` is empty; `positionAt` checks that before reading it.
-    path: SymbolId = @fromBackingInt(0),
+    path: []const u8 = "",
     program: []const u8 = &.{},
     node_program: []const u8 = &.{},
 };
@@ -195,6 +194,8 @@ pub const RISeq = struct {
         const kw = scope.holdRef(kw_names);
         const cls = scope.holdRef(class);
 
+        const origin_path: SymbolId = if (origins.program.len == 0) @fromBackingInt(0) else try rt.intern(origins.path);
+
         const cell = try rt.heap.allocCell(RISeq.cellSize(
             words.len,
             catches.len,
@@ -209,7 +210,7 @@ pub const RISeq = struct {
         obj.* = .{
             .header = .{ .bits = .{ .layout = .iseq }, .class = cls.get() },
             .name = name,
-            .origin_path = origins.path,
+            .origin_path = origin_path,
             .sym_len = @intCast(symbols.len),
             .catch_len = @intCast(catches.len),
             .origin_len = @intCast(origins.program.len),
@@ -456,7 +457,7 @@ test "an ISeq's four inline regions size independently" {
     const more_syms = scope.holdRef(try RISeq.init(proc.runtime(), @fromBackingInt(@intCast(0)), words[0..1], none, none, syms[0..3], &.{}, none, none, .{}, .{}, none));
     const with_rows = scope.holdRef(try RISeq.init(proc.runtime(), @fromBackingInt(@intCast(0)), words[0..1], none, none, syms[0..1], rows[0..2], none, none, .{}, .{}, none));
     const with_origins = scope.holdRef(try RISeq.init(proc.runtime(), @fromBackingInt(@intCast(0)), words[0..4], none, none, syms[0..1], rows[0..2], none, none, .{
-        .path = @fromBackingInt(@intCast(7)),
+        .path = "a.rb",
         .program = program.bytes.items,
     }, .{}, none));
 
@@ -514,7 +515,7 @@ test "an ISeq's four inline regions size independently" {
     try testing.expectEqual(null, lineAt(with_origins.get(), 0));
     try testing.expectEqual(null, lineAt(small.get(), 0));
     // The path is on the sequence, not in the row.
-    try testing.expectEqual(@as(SymbolId, @fromBackingInt(@intCast(7))), with_origins.get().cast(RISeq).positionAt(3).?.path);
+    try testing.expectEqualStrings("a.rb", proc.runtime().id2name(with_origins.get().cast(RISeq).positionAt(3).?.path));
     try testing.expectEqual(0, with_origins.get().cast(RISeq).positionAt(3).?.column);
 
     // Empty pools cost no cell at all, which is why they are `absent` rather than

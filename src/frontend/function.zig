@@ -1463,8 +1463,8 @@ pub const Function = struct {
         var call_sites: std.ArrayList(CallSite) = .empty;
         errdefer call_sites.deinit(mem);
 
-        var live = try BitMap.initEmpty(self.mem, self.insn_count);
-        defer live.deinit(self.mem);
+        var live = try BitMap.initEmpty(mem, self.insn_count);
+        defer live.deinit(mem);
 
         const rpo = self.blocks;
 
@@ -1661,8 +1661,8 @@ pub const Function = struct {
 
         var changed: bool = true;
 
-        var block_live = try BitMap.initEmpty(self.mem, insn_count);
-        defer block_live.deinit(self.mem);
+        var block_live = try BitMap.initEmpty(mem, insn_count);
+        defer block_live.deinit(mem);
 
         while (changed) {
             changed = false;
@@ -1686,8 +1686,8 @@ pub const Function = struct {
                 }
                 block_live.setUnion(bi.gen_set);
 
-                var not_kill = try bi.kill_set.clone(self.mem);
-                defer not_kill.deinit(self.mem);
+                var not_kill = try bi.kill_set.clone(mem);
+                defer not_kill.deinit(mem);
                 not_kill.toggleAll();
 
                 block_live.setIntersection(not_kill);
