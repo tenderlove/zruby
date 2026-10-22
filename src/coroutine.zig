@@ -39,6 +39,13 @@ const transfer_sym = if (builtin.object_format == .macho) "_zruby_coroutine_tran
 
 extern fn zruby_coroutine_transfer(current: *Context, target: *Context) callconv(.c) void;
 
+const start_sym = if (builtin.object_format == .macho) "_zruby_coroutine_start" else "zruby_coroutine_start";
+
+/// aarch64 only: where a fresh context's first `ret` lands. It zeroes fp and lr and
+/// branches to the entry `initialize` left in x19, so the entry's frame has no
+/// caller and a stack walk stops there, as it does at the bottom of a real thread.
+extern fn zruby_coroutine_start() callconv(.naked) void;
+
 comptime {
     // Global assembly: one leaf function, no prologue/epilogue of its own. It spills the
     // callee-saved registers, swaps `sp` between the two contexts, reloads the target's
@@ -109,7 +116,13 @@ comptime {
     else
         "";
 
-    asm (header ++ body ++ footer);
+    const start = if (arch == .aarch64)
+        "\n.p2align 2\n.globl " ++ start_sym ++ "\n" ++ start_sym ++ ":\n" ++
+            "  mov x29, xzr\n  mov x30, xzr\n  br x19\n"
+    else
+        "";
+
+    asm (header ++ body ++ start ++ footer);
 }
 
 /// Callee-saved state `transfer` spills per switch, in bytes.
@@ -124,6 +137,9 @@ const frame_slots: usize = frame_bytes / 8;
 /// slot the first `transfer` into a fresh context returns through. x29/x30 are
 /// the last pair, at 0x90.
 const lr_offset: usize = 0x98;
+/// Byte offset of the saved x19, which carries a fresh context's entry to
+/// `zruby_coroutine_start`.
+const x19_offset: usize = 0x40;
 
 /// Prepare `ctx` for the *currently running* context (the main thread). It has
 /// a real stack already; the first `transfer` away from it fills in
@@ -143,11 +159,14 @@ pub fn initialize(ctx: *Context, start: EntryFn, stack: []u8) void {
 
     switch (arch) {
         .aarch64 => {
-            // Everything zero except the return address: the reloads in `transfer`
-            // restore x19–x28/fp and the SIMD regs as 0, then `ret` jumps to `start`.
+            // Everything zero but x19 and the return address: `ret` lands in the
+            // trampoline, which enters `start` with fp and lr both 0. Entering
+            // `start` straight from the `ret` would leave lr pointing at `start`
+            // itself, a fake caller the unwinder would try to walk into.
             const sp: [*]usize = @ptrFromInt(top - frame_bytes);
             @memset(sp[0..frame_slots], 0);
-            sp[lr_offset / 8] = @intFromPtr(start);
+            sp[x19_offset / 8] = @intFromPtr(start);
+            sp[lr_offset / 8] = @intFromPtr(&zruby_coroutine_start);
             ctx.stack_pointer = sp;
         },
         .x86_64 => {
