@@ -628,9 +628,9 @@ pub const Instruction = union(InstructionName) {
         recv: *Insn,
     },
 
-    pub fn inputIter(self: Instruction) InputIter {
+    pub fn inputIter(self: *const Instruction) InputIter {
         var iter: InputIter = .{};
-        switch (self) {
+        switch (self.*) {
             inline else => |payload| {
                 const info = @typeInfo(@TypeOf(payload)).@"struct";
                 comptime var fixed: usize = 0;
@@ -678,8 +678,8 @@ pub const Instruction = union(InstructionName) {
     }
 
     /// display name for printers
-    pub fn mnemonic(self: Instruction) []const u8 {
-        return switch (self) {
+    pub fn mnemonic(self: *const Instruction) []const u8 {
+        return switch (self.*) {
             .loadi => "iconst",
             .loadfloat => "fconst",
             .loadstr => "sconst",
@@ -718,12 +718,12 @@ pub const Instruction = union(InstructionName) {
             .invokeblock => "invkblock",
             .cond => "brif",
             .leave => "return",
-            else => @tagName(self),
+            else => @tagName(self.*),
         };
     }
 
-    pub fn effectsOf(self: Instruction) Effect {
-        return switch (self) {
+    pub fn effectsOf(self: *const Instruction) Effect {
+        return switch (self.*) {
             // Pure: no reads or writes of any heap.
             .eql,
             .loadi,
@@ -854,22 +854,22 @@ pub const Instruction = union(InstructionName) {
         };
     }
 
-    pub fn isJump(self: Instruction) bool {
-        return switch (self) {
+    pub fn isJump(self: *const Instruction) bool {
+        return switch (self.*) {
             .jump, .cond => true,
             else => false,
         };
     }
 
-    pub fn isReturn(self: Instruction) bool {
-        return switch (self) {
+    pub fn isReturn(self: *const Instruction) bool {
+        return switch (self.*) {
             .leave, .throw => true,
             else => false,
         };
     }
 
-    pub fn isCall(self: Instruction) bool {
-        return switch (self) {
+    pub fn isCall(self: *const Instruction) bool {
+        return switch (self.*) {
             .call => true,
             else => false,
         };
@@ -879,29 +879,29 @@ pub const Instruction = union(InstructionName) {
     /// call: the first `n` argument registers, which it stages, and the return one.
     pub const Clobbers = union(enum) { none, all, args: u8 };
 
-    pub fn clobbers(self: Instruction) Clobbers {
+    pub fn clobbers(self: *const Instruction) Clobbers {
         if (self.effectsOf().write.overlaps(.Reenter)) return .all;
-        return switch (self) {
+        return switch (self.*) {
             .invokebuiltin => |x| .{ .args = @intCast(x.params.len) },
             else => .none,
         };
     }
 
     /// Do we need to save live regs across this instruction?
-    pub fn clobbersRegisters(self: Instruction) bool {
+    pub fn clobbersRegisters(self: *const Instruction) bool {
         return self.clobbers() != .none;
     }
 
     /// `lt`, `lte`, `gt` or `gte`.
-    pub fn isComparison(self: Instruction) bool {
-        return switch (self) {
+    pub fn isComparison(self: *const Instruction) bool {
+        return switch (self.*) {
             .lt, .lte, .gt, .gte => true,
             else => false,
         };
     }
 
-    pub fn isPhi(self: Instruction) bool {
-        return switch (self) {
+    pub fn isPhi(self: *const Instruction) bool {
+        return switch (self.*) {
             .phi => true,
             else => false,
         };
@@ -941,30 +941,30 @@ pub const InstructionListNode = struct {
         return cur;
     }
 
-    pub fn outId(self: InstructionListNode) ?InstructionId {
+    pub fn outId(self: *const InstructionListNode) ?InstructionId {
         return if (self.data.isJump() or self.data.isReturn())
             null
         else
             self.id;
     }
 
-    pub fn isPhi(self: InstructionListNode) bool {
+    pub fn isPhi(self: *const InstructionListNode) bool {
         return self.data.isPhi();
     }
 
-    pub fn isComparison(self: InstructionListNode) bool {
+    pub fn isComparison(self: *const InstructionListNode) bool {
         return self.data.isComparison();
     }
 
-    pub fn isCond(self: InstructionListNode) bool {
+    pub fn isCond(self: *const InstructionListNode) bool {
         return self.data == .cond;
     }
 
-    pub fn isJump(self: InstructionListNode) bool {
+    pub fn isJump(self: *const InstructionListNode) bool {
         return self.data == .jump;
     }
 
-    pub fn isCritical(self: InstructionListNode) bool {
+    pub fn isCritical(self: *const InstructionListNode) bool {
         return self.data.effectsOf().writesObservable();
     }
 };
