@@ -319,8 +319,9 @@ pub const VM = struct {
     pub const stack_size: usize = 1 << 16;
 
     /// How deep native-to-Ruby re-entry may nest. Bounds the C stack, which
-    /// `stack_size` does not.
-    pub const max_reentry_depth: usize = 256;
+    /// `stack_size` does not. Lower in Debug, where `run`'s frame alone is big
+    /// enough that 256 levels overflow the stack before the limit trips.
+    pub const max_reentry_depth: usize = if (@import("builtin").mode == .debug) 64 else 256;
 
     rt: *Runtime,
     ec: *ExecutionContext,

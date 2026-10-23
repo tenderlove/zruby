@@ -69,9 +69,11 @@ const test_features = if (primitive.test_builtins) [_]Feature{
     .{ .name = "objspace", .file = "<internal:objspace>", .source = @embedFile("builtin/objspace.rb") },
 } else [_]Feature{};
 
-pub fn load(gpa: std.mem.Allocator, vm: *VM) !void {
-    // Nothing allocated here outlives the load, so it all goes at once.
-    var arena = std.heap.ArenaAllocator.init(gpa);
+pub fn load(vm: *VM) !void {
+    // Nothing allocated here outlives the load, so it all goes at once. The page
+    // allocator rather than the caller's: a checking one would find nothing to
+    // report under an arena, and only pay for stack traces.
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
 

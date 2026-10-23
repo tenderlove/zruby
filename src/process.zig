@@ -60,7 +60,7 @@ pub const Process = struct {
 
         gc.register(vm);
 
-        try builtins.load(mem, vm);
+        try builtins.load(vm);
         vm.rt.booting = false;
         return self;
     }
