@@ -2397,6 +2397,41 @@ test "ensure runs on the way out and contributes no value" {
     )).toInt());
 }
 
+test "an ensure after a nested loop or a flip-flop compiles" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // The finished construct's temporary is undefined on the paths that skipped it,
+    // so the ensure's landing pad must not try to carry it.
+    try testing.expectEqual(5, (try vm.evalString(mem,
+        \\def f(p)
+        \\  r = while p
+        \\    x = while p; break 5; end
+        \\    break x
+        \\  end
+        \\  begin
+        \\    r
+        \\  ensure
+        \\  end
+        \\end
+        \\f(true)
+    )).toInt());
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\def g(a)
+        \\  if a
+        \\    v = ((a == 1)..(a == 2)) ? true : false
+        \\  end
+        \\  begin
+        \\    v
+        \\  ensure
+        \\  end
+        \\end
+        \\g(1)
+    ));
+}
+
 test "ensure runs on the throw path, then the exception carries on" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);

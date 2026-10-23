@@ -43,6 +43,10 @@ pub const Scope = struct {
         /// The env slot, when this is one of `locals`.
         slot: ?u16 = null,
         captured: bool = false,
+        /// A temporary whose construct is finished (a loop's break value, a
+        /// flip-flop's result). It is undefined on paths that skipped the construct,
+        /// so nothing reads it any more.
+        retired: bool = false,
     };
 
     const PendingPhi = struct { v: Var, phi: *Insn };
@@ -675,6 +679,14 @@ pub const Scope = struct {
         return self.info(v).defined;
     }
 
+    pub fn retireVar(self: *Scope, v: Var) void {
+        self.info(v).retired = true;
+    }
+
+    pub fn isRetired(self: *Scope, v: Var) bool {
+        return self.info(v).retired;
+    }
+
     /// The parameter `name` names, as `rbs.Shape` lists them.
     pub fn paramVar(self: *Scope, name: []const u8) ?Var {
         const lists = .{
@@ -967,7 +979,8 @@ pub const Scope = struct {
     }
 
     pub fn popLoopFrame(self: *Scope) void {
-        _ = self.loop_stack.pop();
+        const frame = self.loop_stack.pop().?;
+        self.retireVar(frame.break_var);
     }
 
     /// The innermost loop frame, or null outside any loop. Returns a pointer so

@@ -464,7 +464,7 @@ pub const Compiler = struct {
         // variable all reach the pad as ordinary SSA values.
         for (0..scope.varCount()) |i| {
             const v: Var = @enumFromInt(i);
-            if (scope.slotOf(v) != null or !scope.hasDef(v)) continue;
+            if (scope.slotOf(v) != null or !scope.hasDef(v) or scope.isRetired(v)) continue;
             try scope.writeVariable(v, pad, try scope.readVariable(v, scope.currentBlock()));
         }
 
@@ -3332,7 +3332,9 @@ pub const Compiler = struct {
 
         try scope.sealBlock(done);
         scope.setCurrentBlock(done);
-        return try scope.readVariable(result_var, done);
+        const result = try scope.readVariable(result_var, done);
+        scope.retireVar(result_var);
+        return result;
     }
 
     fn compileOrNode(cc: *Compiler, scope: *Scope, node: *const c.pm_or_node_t) !*Insn {
