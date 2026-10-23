@@ -296,7 +296,7 @@ pub const Function = struct {
 
         // Follows handler edges, so a pad counts as reachable while any block it
         // protects survives.
-        var iter = try rpo_blocks[0].depthFirstIterator(mem);
+        var iter = try rpo_blocks[0].depthFirstIterator(mem, rpo_blocks.len);
         defer iter.deinit(mem);
         while (try iter.next(mem)) |bb| reachable.set(bb.name);
 
@@ -1387,7 +1387,7 @@ pub const Function = struct {
     }
 
     pub fn depthFirstIterator(self: *Function, alloc: std.mem.Allocator) !BasicBlock.DepthFirstIterator {
-        return try self.head.depthFirstIterator(alloc);
+        return try self.head.depthFirstIterator(alloc, self.block_names);
     }
 
     /// `mem` owns both levels of `map`; the keys borrow from the HIR.

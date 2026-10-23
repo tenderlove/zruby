@@ -54,13 +54,13 @@ pub const BasicBlock = struct {
     dead: bool = false,
 
     pub const DepthFirstIterator = struct {
-        seen: std.AutoHashMap(u64, *BasicBlock),
+        seen: BitMap,
         work: std.ArrayList(*BasicBlock),
 
         pub fn next(self: *DepthFirstIterator, alloc: std.mem.Allocator) !?*BasicBlock {
             while (self.work.pop()) |bb| {
-                if (!self.seen.contains(bb.name)) {
-                    try self.seen.put(bb.name, bb);
+                if (!self.seen.isSet(bb.name)) {
+                    self.seen.set(bb.name);
                     for (bb.allSuccessors()) |edge| {
                         const succ = edge.block orelse continue;
                         try self.work.append(alloc, succ);
@@ -74,7 +74,7 @@ pub const BasicBlock = struct {
 
         pub fn deinit(self: *DepthFirstIterator, alloc: std.mem.Allocator) void {
             self.work.deinit(alloc);
-            self.seen.deinit();
+            self.seen.deinit(alloc);
         }
     };
 
@@ -184,12 +184,14 @@ pub const BasicBlock = struct {
         new.predecessors.items[new.predIndexOf(old)] = self;
     }
 
-    pub fn depthFirstIterator(self: *BasicBlock, alloc: std.mem.Allocator) !DepthFirstIterator {
+    /// Every reachable block's `name` must be unique and below `bound`.
+    pub fn depthFirstIterator(self: *BasicBlock, alloc: std.mem.Allocator, bound: usize) !DepthFirstIterator {
         var worklist: std.ArrayList(*BasicBlock) = .empty;
+        errdefer worklist.deinit(alloc);
         try worklist.append(alloc, self);
 
         return .{
-            .seen = std.AutoHashMap(u64, *BasicBlock).init(alloc),
+            .seen = try .initEmpty(alloc, bound),
             .work = worklist,
         };
     }
