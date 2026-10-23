@@ -142,7 +142,7 @@ pub const Scope = struct {
     // Ideally we only calculate RPO once, but it seems like we have a few
     // places that do it.
     pub fn reversePostOrder(self: *Scope) !RPO {
-        return Function.reversePostOrder(self.allocator, self.entry_block);
+        return Function.reversePostOrder(self.allocator, self.entry_block, self.block_name);
     }
 
     pub fn writeVariable(self: *Scope, name: []const u8, block: *BasicBlock, value: *Insn) !void {
@@ -310,22 +310,21 @@ pub const Scope = struct {
         assert(self.loop_stack.items.len == 0);
         assert(self.rescue_saved.items.len == 0);
 
-        try spill_captured.run(self);
+        // The one RPO of the finished graph, which the CFG goes on to own: nothing
+        // below adds a block, so every step shares it.
+        const order = try Function.reversePostOrder(mem, self.entry_block, self.block_name);
+        var owns_order = true;
+        errdefer if (owns_order) order.deinit(mem);
+        const blocks = order.numbered.blocks;
 
-        // Drop blocks unreachable from the entry and renumber the survivors
-        // densely, so the CFG only ever points at live blocks (block.name ==
-        // its index in `blocks`). The sweep also detaches each dead block from
-        // its live successors, dropping the matching phi operands. Takes
+        try spill_captured.run(self, order.numbered);
+
+        // Drop blocks unreachable from the entry, detaching each dead block from
+        // its live successors and dropping the matching phi operands. Takes
         // ownership of `self.blocks`, so clear the field to avoid a double-free
         // in `deinit`.
-        // `blocks` is scratch for simplifyPhis/resolveAllOperands below; the CFG
-        // gets its own RPO-ordered slice. Capture the allocator in a local: this
-        // defer runs at function exit, *after* self.deinit() has destroyed `self`,
-        // so it must not touch `self.allocator`.
-        const alloc = self.allocator;
-        const blocks = try Function.sweepUnreachableBlocks(alloc, self.entry_block, self.blocks);
+        Function.sweepUnreachableBlocks(self.allocator, order.numbered, &self.blocks);
         self.blocks = .empty;
-        defer alloc.free(blocks);
 
         // Clean phis *after* the sweep: dropping a dead predecessor's operand
         // can leave a phi with a single real input, which simplifyPhis then
@@ -340,11 +339,12 @@ pub const Scope = struct {
 
         // toOwnedSlice on children leaves it an empty ArrayList, so deinit's
         // loop walks zero elements.
+        owns_order = false;
         const cfg_ptr = try Function.init(
             mem,
             self.name,
             arena_out,
-            self.entry_block,
+            order,
             try self.children.toOwnedSlice(self.allocator),
             self.locals,
             self.locals_in_env,

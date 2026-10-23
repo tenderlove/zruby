@@ -7,6 +7,7 @@ const Compiler = @import("compiler.zig").Compiler;
 const Scope = @import("scope.zig").Scope;
 const BasicBlock = @import("basic_block.zig").BasicBlock;
 const RPO = @import("basic_block.zig").RPO;
+const Numbered = @import("basic_block.zig").Numbered;
 const memory_ssa = @import("memory_ssa.zig");
 const source = @import("../source.zig");
 const heap_ssa = @import("heap_ssa.zig");
@@ -235,6 +236,9 @@ pub const Function = struct {
     name: []const u8,
     head: *BasicBlock,
     blocks: []const *BasicBlock, // in RPO order
+    /// One past the largest block `name`, which sizes `reversePostOrder`'s bitset.
+    /// `simplify` renumbers to `blocks.len`; `splice` names new blocks from here.
+    block_names: u64 = 0,
     children: []const *Function,
     spliced: []const *Function = &.{},
     insn_count: u64,
@@ -575,9 +579,13 @@ pub const Function = struct {
     }
 
     /// `arena` is the function's instruction arena, for the instructions a pass adds.
-    fn simplify(mem: std.mem.Allocator, arena: std.mem.Allocator, head: *BasicBlock, trusted: bool, sealed: bool) ![]const *BasicBlock {
+    /// Takes ownership of `start`, and answers the order of the graph it leaves.
+    fn simplify(mem: std.mem.Allocator, arena: std.mem.Allocator, start: RPO, trusted: bool, sealed: bool) !RPO {
+        const head = start.numbered.blocks[0];
+        var current = start;
+        errdefer current.deinit(mem);
         while (true) {
-            const order = (try reversePostOrder(mem, head)).numbered;
+            const order = current.numbered;
             const rpo = order.blocks;
 
             // Built here rather than inside the pass because it describes the graph
@@ -600,12 +608,12 @@ pub const Function = struct {
 
             const changed = try cleanPass(mem, rpo, false);
             if (!changed and forwarded == 0 and stores_removed == 0 and folded == 0 and mem_stores_removed == 0) {
-                for (rpo, 0..) |b, i| b.name = i;
                 if (std.debug.runtime_safety) assertNoEmptyPhis(rpo);
-                return rpo;
-            } else {
-                mem.free(rpo);
+                return current;
             }
+            // Rounds only drop blocks, and names are below the old length.
+            current.deinit(mem);
+            current = try reversePostOrder(mem, head, rpo.len);
         }
     }
 
@@ -613,7 +621,7 @@ pub const Function = struct {
         mem: std.mem.Allocator,
         name: []const u8,
         arena_in: std.heap.ArenaAllocator,
-        head: *BasicBlock,
+        start: RPO,
         children: []const *Function,
         locals: []const []const u8,
         locals_in_env: bool,
@@ -621,12 +629,17 @@ pub const Function = struct {
         trusted: bool,
         sealed: bool,
     ) !*Function {
-        const cfg = try mem.create(Function);
+        // Owns `start` from here on.
+        const cfg = mem.create(Function) catch |err| {
+            start.deinit(mem);
+            return err;
+        };
         errdefer mem.destroy(cfg);
 
         // Copied out after `simplify`, which may allocate from it.
         var arena = arena_in;
-        const rpo = try simplify(mem, arena.allocator(), head, trusted, sealed);
+        const head = start.numbered.blocks[0];
+        const rpo = (try simplify(mem, arena.allocator(), start, trusted, sealed)).numbered.blocks;
         errdefer mem.free(rpo);
         if (std.debug.runtime_safety) try verifyHir(mem, name, rpo, locals);
 
@@ -636,6 +649,7 @@ pub const Function = struct {
             .arena = arena,
             .head = head,
             .blocks = rpo,
+            .block_names = rpo.len,
             .insn_count = try numberInsns(rpo),
             .children = children,
             .locals = locals,
@@ -648,17 +662,10 @@ pub const Function = struct {
         return cfg;
     }
 
-    pub fn sweepUnreachableBlocks(alloc: std.mem.Allocator, head: *BasicBlock, blocks: std.ArrayList(*BasicBlock)) ![]const *BasicBlock {
-        var live = blocks;
-
-        var reachable = try BitMap.initEmpty(alloc, live.items.len);
-        defer reachable.deinit(alloc);
-
-        var iter = try head.depthFirstIterator(alloc);
-        defer iter.deinit(alloc);
-        while (try iter.next(alloc)) |bb| {
-            reachable.set(bb.name);
-        }
+    /// Free every block in `blocks` that `order` does not reach, and take ownership
+    /// of the list.
+    pub fn sweepUnreachableBlocks(alloc: std.mem.Allocator, order: Numbered, blocks: *std.ArrayList(*BasicBlock)) void {
+        defer blocks.deinit(alloc);
 
         // Detach each dead block from any *live* successor before freeing it: a
         // dead block can still hold a jump/cond into a reachable block (e.g. an
@@ -668,13 +675,13 @@ pub const Function = struct {
         // ordered), so the successor is never left with a dangling pred or a
         // stale operand. The now-shorter phi may become trivial; the caller
         // runs simplifyPhis afterwards to fold it.
-        for (live.items) |block| {
-            if (reachable.isSet(block.name)) continue;
+        for (blocks.items) |block| {
+            if (order.indexOf(block) != null) continue;
             // A dead block whose expression ended at a statement boundary never got a terminator.
             if (block.dead and !block.filled) continue;
             for (block.successors()) |maybe| {
                 const succ = maybe orelse continue;
-                if (!reachable.isSet(succ.name)) continue; // dead→dead: succ is freed anyway
+                if (order.indexOf(succ) == null) continue; // dead→dead: succ is freed anyway
                 const idx = succ.predIndexOf(block);
                 var phis = succ.phiIter();
                 while (phis.next()) |phi| {
@@ -684,21 +691,9 @@ pub const Function = struct {
             }
         }
 
-        // Compact reachable blocks to the front (preserving order), renumber
-        // them, and free the rest. We read each block's original name before
-        // overwriting it, so querying `reachable` by name stays correct.
-        var w: usize = 0;
-        for (live.items) |block| {
-            if (reachable.isSet(block.name)) {
-                block.name = w;
-                live.items[w] = block;
-                w += 1;
-            } else {
-                block.deinit(alloc);
-            }
+        for (blocks.items) |block| {
+            if (order.indexOf(block) == null) block.deinit(alloc);
         }
-        live.shrinkRetainingCapacity(w);
-        return try live.toOwnedSlice(alloc);
     }
 
     /// The checks in `verify.zig`. A failure is a compiler or pass bug, so it is
@@ -732,13 +727,14 @@ pub const Function = struct {
     }
 
     // Caller owns the returned slice: free it with `self.mem`.
-    fn postOrder(mem: std.mem.Allocator, head: *BasicBlock) ![]const *BasicBlock {
+    /// Every reachable block's `name` must be unique and below `bound`.
+    fn postOrder(mem: std.mem.Allocator, head: *BasicBlock, bound: usize) ![]const *BasicBlock {
         const Action = enum { visitEdges, visitSelf };
         const Frame = struct { block: *BasicBlock, action: Action };
 
         var list: std.ArrayList(*BasicBlock) = .empty;
         errdefer list.deinit(mem);
-        var seen: std.AutoHashMapUnmanaged(*BasicBlock, void) = .empty;
+        var seen = try BitMap.initEmpty(mem, bound);
         defer seen.deinit(mem);
         var stack: std.ArrayList(Frame) = .empty;
         defer stack.deinit(mem);
@@ -750,8 +746,8 @@ pub const Function = struct {
                 try list.append(mem, frame.block);
                 continue;
             }
-            const gop = try seen.getOrPut(mem, frame.block);
-            if (gop.found_existing) continue;
+            if (seen.isSet(frame.block.name)) continue;
+            seen.set(frame.block.name);
 
             // Emit marker goes on first (deepest), so it pops after every
             // successor subtree has been emitted.
@@ -773,8 +769,8 @@ pub const Function = struct {
         return list.toOwnedSlice(mem);
     }
 
-    pub fn reversePostOrder(mem: std.mem.Allocator, head: *BasicBlock) !RPO {
-        const po = try postOrder(mem, head);
+    pub fn reversePostOrder(mem: std.mem.Allocator, head: *BasicBlock, bound: usize) !RPO {
+        const po = try postOrder(mem, head, bound);
         std.mem.reverse(*BasicBlock, @constCast(po));
         return .{ .numbered = .number(po) };
     }
@@ -888,7 +884,7 @@ pub const Function = struct {
         const live = liveBlocks(callee, has_block);
 
         // Names past ours stay unique until `simplify` renumbers.
-        var name: u64 = self.blocks.len;
+        var name: u64 = self.block_names;
         var copies: [max_inline_blocks]?*BasicBlock = @splat(null);
         for (callee.blocks) |cb| {
             if (!live.isSet(cb.name)) continue;
@@ -896,6 +892,7 @@ pub const Function = struct {
             name += 1;
         }
         const cont = try newBlock(mem, name);
+        self.block_names = name + 1;
 
         // Callee value -> caller value.
         var values: ValueMap = .empty;
@@ -1004,7 +1001,7 @@ pub const Function = struct {
             break :blk phi;
         };
 
-        const rpo = try reversePostOrder(mem, self.head);
+        const rpo = try reversePostOrder(mem, self.head, self.block_names);
         defer rpo.deinit(mem);
         try Scope.simplifyPhis(rpo.numbered.blocks);
         Scope.resolveAllOperands(rpo.numbered.blocks);
@@ -1162,13 +1159,13 @@ pub const Function = struct {
     pub fn duplicateReturns(self: *Function) !void {
         var changed = false;
         while (true) {
-            const rpo = (try reversePostOrder(self.mem, self.head)).numbered.blocks;
+            const rpo = (try reversePostOrder(self.mem, self.head, self.block_names)).numbered.blocks;
             const again = try cleanPass(self.mem, rpo, true);
             if (!again) {
                 if (changed) {
                     self.mem.free(self.blocks);
                     self.blocks = rpo;
-                    for (rpo, 0..) |b, i| b.name = i;
+                    self.block_names = rpo.len;
                 } else self.mem.free(rpo);
                 // A block left with one way in has phis that are copies of their input.
                 for (self.blocks) |bb| {
@@ -1215,9 +1212,10 @@ pub const Function = struct {
 
     /// Re-run the pipeline after a splice and adopt the new block order.
     fn resimplify(self: *Function) !void {
-        const rpo = try simplify(self.mem, self.arena.allocator(), self.head, self.trusted, self.sealed);
+        const rpo = (try simplify(self.mem, self.arena.allocator(), try reversePostOrder(self.mem, self.head, self.block_names), self.trusted, self.sealed)).numbered.blocks;
         self.mem.free(self.blocks);
         self.blocks = rpo;
+        self.block_names = rpo.len;
         self.insn_count = try numberInsns(rpo);
     }
 
