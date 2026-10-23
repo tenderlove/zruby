@@ -164,7 +164,7 @@ fn installHandler() void {
     const act: std.posix.Sigaction = .{
         .handler = .{ .sigaction = handleProf },
         .mask = std.posix.sigemptyset(),
-        // Interrupted `read`s and `write`s resume on their own; `kevent` never does,
+        // Interrupted `read`s and `write`s resume on their own; `kevent` and `epoll_wait` never do,
         // and the reactor already treats `EINTR` as a wakeup with nothing ready.
         .flags = std.posix.SA.SIGINFO | std.posix.SA.RESTART,
     };

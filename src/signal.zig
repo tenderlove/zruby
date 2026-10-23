@@ -84,7 +84,7 @@ fn install(signo: usize, kind: Disposition) error{InvalidSignal}!std.posix.Sigac
             .untouched => unreachable,
         } },
         .mask = std.posix.sigemptyset(),
-        // Blocking `read`s and `write`s resume; `kevent` returns `EINTR`, which the
+        // Blocking `read`s and `write`s resume; `kevent` and `epoll_wait` return `EINTR`, which the
         // reactor already treats as a wakeup with nothing ready.
         .flags = std.posix.SA.RESTART,
     };

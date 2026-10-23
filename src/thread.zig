@@ -14,6 +14,7 @@ const Heap = @import("heap.zig").Heap;
 const RString = @import("string.zig").RString;
 const RNumeric = @import("numeric.zig").RNumeric;
 const handle = @import("handle.zig");
+const Wants = @import("reactor.zig").Wants;
 
 pub const RThread = struct {
     header: ObjectHeader,
@@ -177,7 +178,7 @@ pub const ThreadState = struct {
     next: ?*ThreadState = null,
     waiting_on: ?*ThreadState = null,
     waiting_fd: i32 = -1,
-    waiting_filter: i16 = 0,
+    waiting_wants: Wants = .read,
     interruptible: bool = false,
     /// `blocked` is waiting on another thread (`join`); `io_wait` is parked on an fd in
     /// the reactor. They differ in who can wake it: a `blocked` thread needs another
