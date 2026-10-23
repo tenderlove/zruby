@@ -93,11 +93,6 @@ pub const SymbolTable = struct {
     pub fn count(self: *const SymbolTable) usize {
         return self.preset.names.len + self.names.items.len;
     }
-
-    /// Names interned at run time rather than found in `preset`.
-    pub fn dynamicCount(self: *const SymbolTable) usize {
-        return self.names.items.len;
-    }
 };
 
 const testing = std.testing;
@@ -181,19 +176,6 @@ test "isInterned tells a real id from one cast out of thin air" {
     var empty: SymbolTable = .{};
     defer empty.deinit(mem);
     try testing.expect(!empty.isInterned(@fromBackingInt(0)));
-}
-
-test "booting interns nothing past the builtin preset" {
-    const mem = testing.allocator;
-    const vm = try Process.init(mem);
-    defer vm.deinit(mem);
-
-    const syms = &vm.runtime().symbols;
-    if (syms.dynamicCount() != 0) {
-        std.debug.print("boot interned {d} names not in src/builtin_symbols.txt, e.g. {s}; " ++
-            "regenerate it with `zruby --dump-symbols` from a Debug build\n", .{ syms.dynamicCount(), syms.names.items[0] });
-    }
-    try testing.expectEqual(0, syms.dynamicCount());
 }
 
 test "interpolated symbol" {

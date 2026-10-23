@@ -277,9 +277,13 @@ test "trap answers the previous disposition, and a self-sent signal runs before 
     const proc = try Process.init(mem);
     defer proc.deinit(mem);
 
-    try testing.expectEqualStrings(
-        \\[["DEFAULT", [30, 30]], [Proc, "DEFAULT", "IGNORE", "SYSTEM_DEFAULT", nil, "IGNORE"], ["DEFAULT", "SYSTEM_DEFAULT"], "boom", ["INT", nil, 0, 31]]
-    , try evalInspect(proc,
+    const usr1 = @intFromEnum(std.posix.SIG.USR1);
+    const usr2 = @intFromEnum(std.posix.SIG.USR2);
+    const expected = try std.fmt.allocPrint(mem,
+        \\[["DEFAULT", [{d}, {d}]], [Proc, "DEFAULT", "IGNORE", "SYSTEM_DEFAULT", nil, "IGNORE"], ["DEFAULT", "SYSTEM_DEFAULT"], "boom", ["INT", nil, 0, {d}]]
+    , .{ usr1, usr1, usr2 });
+    defer mem.free(expected);
+    try testing.expectEqualStrings(expected, try evalInspect(proc,
         \\got = []
         \\prev = trap(:USR1) { |s| got << s }
         \\# Two before a safe point run the handler twice.
