@@ -843,18 +843,27 @@ pub const Runtime = struct {
         return std.fs.path.resolve(fba.allocator(), &.{ std.mem.sliceTo(&cwdbuf, 0), path }) catch null;
     }
 
-    pub fn crefConstGet(self: *const Runtime, cref: Value, id: SymbolId) ?Value {
+    /// Where a lookup landed. `value` is `Value.absent` for a pending autoload, which
+    /// `owner` registered.
+    pub const ConstHit = struct { owner: Value, value: Value };
+
+    fn constHitIn(owner: Value, id: SymbolId) ?ConstHit {
+        const value = owner.cast(RClass).constEntry(id) orelse return null;
+        return .{ .owner = owner, .value = value };
+    }
+
+    pub fn crefConstGet(self: *const Runtime, cref: Value, id: SymbolId) ?ConstHit {
         _ = self;
         const innermost = cref.cast(RCRef).lexical();
 
         var scope: ?*RCRef = innermost;
         while (scope) |s| : (scope = s.outer()) {
-            if (s.crefClass().cast(RClass).constGet(id)) |found| return found;
+            if (constHitIn(s.crefClass(), id)) |hit| return hit;
         }
 
         var klass = innermost.crefClass().cast(RClass).super;
         while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
-            if (klass.resolveIClass().cast(RClass).constGet(id)) |found| return found;
+            if (constHitIn(klass.resolveIClass(), id)) |hit| return hit;
         }
 
         return null;
@@ -877,15 +886,15 @@ pub const Runtime = struct {
         return false;
     }
 
-    pub fn scopedConstGet(self: *const Runtime, owner: Value, id: SymbolId) ?Value {
+    pub fn scopedConstGet(self: *const Runtime, owner: Value, id: SymbolId) ?ConstHit {
         _ = self;
-        if (owner.resolveIClass().cast(RClass).constGet(id)) |found| return found;
+        if (constHitIn(owner.resolveIClass(), id)) |hit| return hit;
 
         // `.super`, not `superclassOf`: that one skips iclasses, which would walk
         // straight past every module `owner` includes. `crefConstGet` walks it this way.
         var klass = owner.cast(RClass).super;
         while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
-            if (klass.resolveIClass().cast(RClass).constGet(id)) |found| return found;
+            if (constHitIn(klass.resolveIClass(), id)) |hit| return hit;
         }
 
         return null;
@@ -905,22 +914,56 @@ pub const Runtime = struct {
         return false;
     }
 
-    pub fn constLookup(self: *Runtime, owner: Value, id: SymbolId) Error!Value {
-        const found = if (owner.isCref())
-            self.crefConstGet(owner, id)
-        else if (owner.isClass() or owner.isModule())
-            self.scopedConstGet(owner, id)
-        else
-            // Only a `::` path can land here; a bare constant's operand is always
-            // the cref. Naming the receiver's class rather than inspecting it, which
-            // would mean a dispatch from inside the interpreter's arm.
-            return self.raisef(self.eTypeError, "resolving ::{s}: expected a class/module, got {s}", .{
-                self.symbols.nameOf(id),
-                self.nameOfClassOf(owner),
-            });
+    pub fn constLookup(self: *Runtime, owner_in: Value, id: SymbolId) Error!Value {
+        const scope = self.newScope();
+        defer scope.release();
+        const owner = scope.holdRef(owner_in);
 
-        return found orelse
-            self.raisef(self.eNameError, "uninitialized constant {s}", .{self.symbols.nameOf(id)});
+        while (true) {
+            const found = if (owner.get().isCref())
+                self.crefConstGet(owner.get(), id)
+            else if (owner.get().isClass() or owner.get().isModule())
+                self.scopedConstGet(owner.get(), id)
+            else
+                // Only a `::` path can land here; a bare constant's operand is always
+                // the cref. Naming the receiver's class rather than inspecting it, which
+                // would mean a dispatch from inside the interpreter's arm.
+                return self.raisef(self.eTypeError, "resolving ::{s}: expected a class/module, got {s}", .{
+                    self.symbols.nameOf(id),
+                    self.nameOfClassOf(owner.get()),
+                });
+
+            const hit = found orelse
+                return self.raisef(self.eNameError, "uninitialized constant {s}", .{self.symbols.nameOf(id)});
+            if (hit.value != Value.absent) return hit.value;
+            // A settled load bound the constant or dropped the entry, so the next pass
+            // makes progress.
+            if (!try self.autoloadConst(hit.owner, id))
+                return self.raisef(self.eNameError, "uninitialized constant {s}", .{self.symbols.nameOf(id)});
+        }
+    }
+
+    /// Run the pending autoload for `id` on `owner`. true when that settled it: the
+    /// constant is bound, or the finished file didn't define it and the entry is gone.
+    /// false while this thread is partway through loading the file itself; the entry
+    /// stays so other threads wait on the load instead of missing the constant.
+    pub fn autoloadConst(self: *Runtime, owner_in: Value, id: SymbolId) Error!bool {
+        const scope = self.newScope();
+        defer scope.release();
+        const owner = scope.holdRef(owner_in);
+
+        const table = owner.get().ivarGet(self, try self.intern("__autoload__"));
+        if (table.isHeapObject()) {
+            const path = scope.holdRef(try RHash.aref(self, table, Value.fromSymbolId(id)));
+            if (path.get().isString()) {
+                const loader = self.lookupConstant("RubyVM::FeatureLoader").?;
+                const settled = try self.funcall(loader, try self.intern("run_autoload"), &.{path.get()});
+                if (!settled.isTruthy()) return false;
+            }
+        }
+
+        if (owner.get().cast(RClass).isAutoload(id)) owner.get().cast(RClass).constRemove(self.heap, id);
+        return true;
     }
 
     pub fn crefConstSet(self: *Runtime, cref: Value, id: SymbolId, val: Value) !void {
@@ -1248,6 +1291,7 @@ pub const Runtime = struct {
             return self.raiseWith(self.eTypeError, "the enclosing scope is not a class or module");
         }
 
+        if (base.get().cast(RClass).isAutoload(id)) _ = try self.autoloadConst(base.get(), id);
         const cls = if (base.get().cast(RClass).constGet(id)) |existing| reopen: {
             if (!existing.isModule()) {
                 return self.raisef(self.eTypeError, "{s} is not a module", .{self.symbols.nameOf(id)});
@@ -1288,6 +1332,7 @@ pub const Runtime = struct {
             );
         }
 
+        if (base.get().cast(RClass).isAutoload(id)) _ = try self.autoloadConst(base.get(), id);
         const cls = if (base.get().cast(RClass).constGet(id)) |existing| reopen: {
             if (!existing.isClass()) {
                 return self.raisef(self.eTypeError, "{s} is not a class", .{self.symbols.nameOf(id)});

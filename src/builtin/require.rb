@@ -10,11 +10,20 @@ module RubyVM
     end
 
     def self.loaded?(path)
-      $LOADED_FEATURES.include?(path) || LOADING.include?(path)
+      $LOADED_FEATURES.include?(path)
     end
 
-    def self.start(path)
-      LOADING[path] = true
+    # true when this thread now holds `path`, otherwise the thread that does. Only
+    # native calls between the read and the write, so no thread switch splits them.
+    def self.claim(path)
+      owner = LOADING[path]
+      return owner if owner
+      LOADING[path] = Thread.current
+      true
+    end
+
+    def self.held_by?(path, thread)
+      LOADING[path].equal?(thread)
     end
 
     # Appended only on success, and only after the body has run: a file that raises
@@ -27,6 +36,34 @@ module RubyVM
     def self.abandon(path)
       LOADING.delete(path)
     end
+
+    # Claims `path` for this thread, first waiting out another thread's load of it.
+    # false when there's nothing left to load: it finished meanwhile, or this thread
+    # is the one loading it.
+    def self.acquire(path)
+      owner = claim(path)
+      while owner != true
+        return false if owner.equal?(Thread.current)
+        # What the other thread defines is there once it finishes.
+        Thread.pass while held_by?(path, owner)
+        return false if loaded?(path)
+        owner = claim(path)
+      end
+
+      # Finished by another thread between the caller's check and the claim.
+      if loaded?(path)
+        abandon(path)
+        return false
+      end
+      true
+    end
+
+    # Requires the file behind a pending autoload. false when this thread is partway
+    # through loading that file itself, so the constant is undefined only for it.
+    def self.run_autoload(feature)
+      require feature
+      !held_by?(find_feature_or_file(feature), Thread.current)
+    end
   end
 end
 
@@ -36,17 +73,23 @@ module Kernel
     if path.nil?
       raise Primitive.rb_new_load_error("cannot load such file -- #{feature}", feature)
     end
-    return false if RubyVM::FeatureLoader.loaded?(path)
 
-    RubyVM::FeatureLoader.start(path)
+    return false if RubyVM::FeatureLoader.loaded?(path)
+    return false unless RubyVM::FeatureLoader.acquire(path)
+
     begin
       Primitive.rb_load_file(path)
-    rescue Exception => e
+      RubyVM::FeatureLoader.finish(path)
+    ensure
+      # A no-op after `finish`; otherwise the load raised or the thread is unwinding.
       RubyVM::FeatureLoader.abandon(path)
-      raise e
     end
-    RubyVM::FeatureLoader.finish(path)
     true
+  end
+
+  #: (Symbol | String, String) -> nil
+  def autoload(name, path)
+    Primitive.rb_autoload(Primitive.rb_caller_cref, name, path)
   end
 
   def load(path)

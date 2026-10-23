@@ -7,6 +7,7 @@ const Gc = @import("gc.zig").Gc;
 const Heap = @import("heap.zig").Heap;
 
 const RString = @import("string.zig").RString;
+const RHash = @import("hash.zig").RHash;
 const RFields = object.RFields;
 const RArray = @import("array.zig").RArray;
 const RMethod = @import("method.zig").RMethod;
@@ -138,9 +139,25 @@ pub const RClass = struct {
 
     /// Look up a constant by name, or `null` if this class defines none by that name.
     /// A binary search: `constSet` keeps the table sorted by `SymbolId`.
+    /// A pending autoload holds `Value.absent` and reads as missing here; see
+    /// `constEntry` for the raw slot.
     pub fn constGet(self: *RClass, name: SymbolId) ?Value {
+        const v = self.constEntry(name) orelse return null;
+        return if (v == Value.absent) null else v;
+    }
+
+    pub fn constEntry(self: *RClass, name: SymbolId) ?Value {
         if (!self.constants.isHeapObject()) return null;
         return self.constants.cast(ConstTable).get(name);
+    }
+
+    pub fn isAutoload(self: *RClass, name: SymbolId) bool {
+        return self.constEntry(name) == Value.absent;
+    }
+
+    pub fn constRemove(self: *RClass, heap: *Heap, name: SymbolId) void {
+        if (!self.constants.isHeapObject()) return;
+        self.constants.cast(ConstTable).remove(heap, name);
     }
 
     /// True if const is defined on _this_ class, otherwise false
@@ -202,6 +219,67 @@ pub const RClass = struct {
     /// or a subclass of it.
     pub fn primitiveModuleNew(rt: *Runtime, klass: Value) Error!Value {
         return initModule(rt, Value.qnil, klass);
+    }
+
+    /// `Primitive.rb_autoload(target, name, path)`. `target` is the module to register
+    /// on, or for `Kernel#autoload` the caller's cref, whose class (past any singleton)
+    /// takes the entry.
+    pub fn primitiveAutoload(rt: *Runtime, target: Value, name: Value, path: Value) Error!Value {
+        var mod = target;
+        if (mod.isCref()) {
+            mod = mod.cast(RCRef).lexical().crefClass();
+            while (mod.cast(RClass).attached != Value.absent) mod = mod.cast(RClass).super;
+        }
+        if (!mod.isClass() and !mod.isModule()) {
+            return rt.raisef(rt.eTypeError, "{s} is not a class/module", .{rt.nameOfClassOf(mod)});
+        }
+        const id = try autoloadName(rt, name);
+        if (!path.isString()) {
+            return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(path)});
+        }
+        if (path.cast(RString).slice().len == 0) return rt.raiseWith(rt.eArgumentError, "empty file name");
+
+        const scope = rt.newScope();
+        defer scope.release();
+        const m = scope.holdRef(mod);
+        const p = scope.holdRef(path);
+        if (m.get().cast(RClass).constGet(id) != null) return Value.qnil;
+
+        const key = try rt.intern("__autoload__");
+        var table = scope.holdRef(m.get().ivarGet(rt, key));
+        if (!table.get().isHeapObject()) {
+            table = scope.holdRef(try RHash.init(rt, 4, rt.cHash));
+            try m.get().ivarSet(rt, key, table.get());
+        }
+        _ = try RHash.hashAset(rt, table.get(), Value.fromSymbolId(id), p.get());
+        try m.get().cast(RClass).constSet(rt, id, Value.absent);
+        return Value.qnil;
+    }
+
+    /// `Primitive.rb_autoload_path(mod, name, inherit)`: the file a pending autoload
+    /// for `name` would load, nil when there is none.
+    pub fn primitiveAutoloadPath(rt: *Runtime, mod: Value, name: Value, inherit: Value) Error!Value {
+        const id = try autoloadName(rt, name);
+        const owner = if (inherit.isTruthy())
+            (rt.scopedConstGet(mod, id) orelse return Value.qnil).owner
+        else
+            mod.resolveIClass();
+        if (!owner.cast(RClass).isAutoload(id)) return Value.qnil;
+        const table = owner.ivarGet(rt, try rt.intern("__autoload__"));
+        if (!table.isHeapObject()) return Value.qnil;
+        return RHash.aref(rt, table, Value.fromSymbolId(id));
+    }
+
+    fn autoloadName(rt: *Runtime, name: Value) Error!SymbolId {
+        const id = if (name.isSymbol())
+            name.toSymbolId()
+        else if (name.isString())
+            try rt.intern(name.cast(RString).slice())
+        else
+            return rt.raisef(rt.eTypeError, "{s} is not a symbol nor a string", .{rt.nameOfClassOf(name)});
+        const str = rt.symbols.nameOf(id);
+        if (!isConstName(str)) return rt.raisef(rt.eNameError, "autoload must be constant name: {s}", .{str});
+        return id;
     }
 
     pub fn classAllocate(rt: *Runtime, recv: Value) Error!Value {
@@ -513,8 +591,10 @@ pub const RClass = struct {
             const node = constNodeFor(rt, mod.get(), id, reach) orelse return Value.qfalse;
             if (p == pend) return Value.qtrue;
 
-            // `constDefined` said the node holds it, so the read cannot come back null.
-            mod = scope.holdRef(node.cast(RClass).constGet(id).?);
+            // A pending autoload in the middle of a path has to load to be walked.
+            const held_node = scope.holdRef(node);
+            if (held_node.get().cast(RClass).isAutoload(id)) _ = try rt.autoloadConst(held_node.get(), id);
+            mod = scope.holdRef(held_node.get().cast(RClass).constGet(id) orelse return Value.qfalse);
             if (!mod.get().isClass() and !mod.get().isModule()) {
                 return rt.raisef(rt.eTypeError, "{s} does not refer to class/module", .{path.ptr().slice()});
             }
@@ -620,6 +700,19 @@ const ConstTable = struct {
         self.len += 1;
     }
 
+    fn remove(self: *ConstTable, heap: *Heap, name: SymbolId) void {
+        const entries = self.base();
+        const idx = self.insertionPoint(name);
+        if (idx >= self.len or entries[idx].name != name) return;
+        var i = idx;
+        while (i + 1 < self.len) : (i += 1) {
+            entries[i].name = entries[i + 1].name;
+            heap.writeRef(Value.fromHeapPtr(self), &entries[i].value, entries[i + 1].value);
+        }
+        self.len -= 1;
+        entries[self.len].value = Value.absent;
+    }
+
     fn grow(self: *ConstTable, rt: *Runtime) !Value {
         const scope = rt.newScope();
         defer scope.release();
@@ -658,6 +751,63 @@ pub fn expectAncestry(expected: []const []const u8, got: Value) !void {
         var buf: [128]u8 = undefined;
         try testing.expectEqualStrings(want, (try arr.get(@intCast(i))).cast(RClass).class2name(&buf));
     }
+}
+
+test "autoload loads its file on first reference, including from a class body" {
+    const mem = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", mem);
+    defer mem.free(root);
+
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const src = try std.fmt.allocPrint(mem,
+        \\File.write("{0s}/a.rb", "class AutoA; def self.ok; :ok; end; end")
+        \\File.write("{0s}/empty.rb", "")
+        \\autoload :AutoA, "{0s}/a.rb"
+        \\autoload :AutoEmpty, "{0s}/empty.rb"
+        \\autoload :AutoMissing, "{0s}/missing.rb"
+        \\module AutoM
+        \\  autoload :C, "{0s}/empty.rb"
+        \\  class C; end
+        \\end
+        \\out = []
+        \\out << Object.autoload?(:AutoA)
+        \\out << AutoA.ok
+        \\out << Object.autoload?(:AutoA)
+        \\out << (begin; AutoEmpty; rescue NameError; :name_error; end)
+        \\out << (begin; AutoMissing; rescue LoadError; :load_error; end)
+        \\out << AutoM::C.name
+        \\out.inspect
+    , .{root});
+    defer mem.free(src);
+    const want = try std.fmt.allocPrint(mem, "[\"{s}/a.rb\", :ok, nil, :name_error, :load_error, \"AutoM::C\"]", .{root});
+    defer mem.free(want);
+
+    try testing.expectEqualStrings(want, (try vm.evalString(mem, src)).cast(RString).slice());
+}
+
+test "a thread that hits an autoload mid-load waits for it, even after the file referenced the constant" {
+    const mem = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", mem);
+    defer mem.free(root);
+
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const src = try std.fmt.allocPrint(mem,
+        \\File.write("{0s}/race.rb", "begin; AutoRace; rescue NameError; end\nThread.pass\nclass AutoRace; def self.ok; :ok; end; end\n")
+        \\autoload :AutoRace, "{0s}/race.rb"
+        \\t = Thread.new {{ begin; AutoRace.ok; rescue NameError; :name_error; end }}
+        \\[AutoRace.ok, t.value].inspect
+    , .{root});
+    defer mem.free(src);
+
+    try testing.expectEqualStrings("[:ok, :ok]", (try vm.evalString(mem, src)).cast(RString).slice());
 }
 
 test "const_defined? walks the ancestry, and inherit: false stops at the receiver" {

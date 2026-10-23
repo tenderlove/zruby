@@ -152,6 +152,8 @@ pub const table = [_]Builtin{
     Builtin.of("rb_proc_new", method.primitiveProcNew, .top),
     Builtin.of("rb_class_new", @import("class.zig").RClass.primitiveClassNew, .initOne(.class)),
     Builtin.of("rb_module_new", @import("class.zig").RClass.primitiveModuleNew, .initOne(.module)),
+    Builtin.of("rb_autoload", @import("class.zig").RClass.primitiveAutoload, .top),
+    Builtin.of("rb_autoload_path", @import("class.zig").RClass.primitiveAutoloadPath, .top),
     Builtin.of("rb_block_lambda", method.primitiveBlockLambda, .initOne(.block)),
     Builtin.of("rb_gc_start", @import("heap.zig").primGcStart, .top),
     Builtin.of("rb_gc_total_time", @import("heap.zig").primGcTotalTime, .top),
