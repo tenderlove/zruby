@@ -600,7 +600,7 @@ pub const Function = struct {
             };
             if (forwarded > 0) Scope.resolveAllOperands(rpo);
 
-            const stores_removed = try heap_ssa.eliminateDeadStores(mem, rpo);
+            const stores_removed = try heap_ssa.eliminateDeadStores(mem, rpo, insn_count);
 
             const mem_stores_removed = try memory_ssa.DSE.run(mem, rpo);
 

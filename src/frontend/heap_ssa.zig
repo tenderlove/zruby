@@ -26,25 +26,24 @@ pub fn isSafeHashKey(insn: *Insn) bool {
 }
 
 pub const Analysis = struct {
-    /// Allocation instruction => the private heap it owns.
-    points_to: std.AutoHashMapUnmanaged(*Insn, HeapId) = .empty,
+    /// The heap each instruction refers to, by `insn.id`: an allocation site's
+    /// own, `world` for everything else.
+    points_to: []HeapId,
     /// Heaps that have escaped (been spilled to the outside). `world` is always
     /// considered escaped.
-    escaped: std.AutoHashMapUnmanaged(HeapId, void) = .empty,
+    escaped: std.DynamicBitSetUnmanaged,
 
     pub fn deinit(self: *Analysis, mem: std.mem.Allocator) void {
-        self.points_to.deinit(mem);
+        mem.free(self.points_to);
         self.escaped.deinit(mem);
     }
 
-    /// Which heap the value refers to. Only allocation sites have a private
-    /// heap; everything else is `world`.
     pub fn heapOf(self: *const Analysis, value: *Insn) HeapId {
-        return self.points_to.get(value.resolve()) orelse world;
+        return self.points_to[value.resolve().id];
     }
 
-    fn spill(self: *Analysis, mem: std.mem.Allocator, value: *Insn) !void {
-        try self.escaped.put(mem, self.heapOf(value), {});
+    fn spill(self: *Analysis, value: *Insn) void {
+        self.escaped.set(self.heapOf(value));
     }
 
     /// True if this store writes a private, un-escaped heap — so nothing can
@@ -55,25 +54,29 @@ pub const Analysis = struct {
             .hset => |x| x.recv,
             else => unreachable,
         });
-        return heap != world and !self.escaped.contains(heap);
+        return heap != world and !self.escaped.isSet(heap);
     }
 };
 
 /// Assign a private heap to every allocation site, then propagate escapes.
-pub fn analyze(mem: std.mem.Allocator, blocks: []const *BasicBlock) !Analysis {
-    var a: Analysis = .{};
-    errdefer a.deinit(mem);
+/// `insn_count` bounds the instruction ids.
+pub fn analyze(mem: std.mem.Allocator, blocks: []const *BasicBlock, insn_count: u64) !Analysis {
+    const points_to = try mem.alloc(HeapId, insn_count);
+    errdefer mem.free(points_to);
+    @memset(points_to, world);
 
     var next: HeapId = world + 1;
     for (blocks) |bb| {
         var it = bb.instructionIter(.{});
         while (it.next()) |insn| {
             if (isAllocationSite(insn)) {
-                try a.points_to.put(mem, insn, next);
+                points_to[insn.id] = next;
                 next += 1;
             }
         }
     }
+
+    var a: Analysis = .{ .points_to = points_to, .escaped = try .initEmpty(mem, next) };
 
     for (blocks) |bb| {
         var it = bb.instructionIter(.{});
@@ -81,18 +84,18 @@ pub fn analyze(mem: std.mem.Allocator, blocks: []const *BasicBlock) !Analysis {
             switch (insn.data) {
                 // The key and value flow into the object, so they escape through it.
                 .aset => |x| {
-                    try a.spill(mem, x.key);
-                    try a.spill(mem, x.value);
+                    a.spill(x.key);
+                    a.spill(x.value);
                 },
                 .hset => |x| {
-                    try a.spill(mem, x.key);
-                    try a.spill(mem, x.value);
+                    a.spill(x.key);
+                    a.spill(x.value);
                     // Hashing a key we can't vouch for would hand it the receiver.
-                    if (!isSafeHashKey(x.key.resolve())) try a.spill(mem, x.recv);
+                    if (!isSafeHashKey(x.key.resolve())) a.spill(x.recv);
                 },
                 else => {
                     var ops = insn.data.inputIter();
-                    while (ops.next()) |op| try a.spill(mem, op);
+                    while (ops.next()) |op| a.spill(op);
                 },
             }
         }
@@ -104,8 +107,8 @@ pub fn analyze(mem: std.mem.Allocator, blocks: []const *BasicBlock) !Analysis {
 /// Drop stores into private, un-escaped heaps: they are unobservable. Returns
 /// the number removed; the caller's DCE then reclaims the orphaned allocations
 /// and everything that only fed them.
-pub fn eliminateDeadStores(mem: std.mem.Allocator, blocks: []const *BasicBlock) !usize {
-    var analysis = try analyze(mem, blocks);
+pub fn eliminateDeadStores(mem: std.mem.Allocator, blocks: []const *BasicBlock, insn_count: u64) !usize {
+    var analysis = try analyze(mem, blocks, insn_count);
     defer analysis.deinit(mem);
 
     var removed: usize = 0;
