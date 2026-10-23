@@ -36,12 +36,12 @@ class Thread
   private
 
   #: (Thread::Mutex) -> void
-  def mutex_locked(m)
+  def mutex_locked m
     (@mutexes ||= []) << m
   end
 
   #: (Thread::Mutex) -> void
-  def mutex_unlocked(m)
+  def mutex_unlocked m
     @mutexes.delete(m)
   end
 

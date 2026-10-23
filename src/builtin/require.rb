@@ -15,14 +15,14 @@ module RubyVM
 
     # true when this thread now holds `path`, otherwise the thread that does. Only
     # native calls between the read and the write, so no thread switch splits them.
-    def self.claim(path)
+    def self.claim path
       owner = LOADING[path]
       return owner if owner
       LOADING[path] = Thread.current
       true
     end
 
-    def self.held_by?(path, thread)
+    def self.held_by? path, thread
       LOADING[path].equal?(thread)
     end
 
@@ -40,7 +40,7 @@ module RubyVM
     # Claims `path` for this thread, first waiting out another thread's load of it.
     # false when there's nothing left to load: it finished meanwhile, or this thread
     # is the one loading it.
-    def self.acquire(path)
+    def self.acquire path
       owner = claim(path)
       while owner != true
         return false if owner.equal?(Thread.current)
@@ -60,7 +60,7 @@ module RubyVM
 
     # Requires the file behind a pending autoload. false when this thread is partway
     # through loading that file itself, so the constant is undefined only for it.
-    def self.run_autoload(feature)
+    def self.run_autoload feature
       require feature
       !held_by?(find_feature_or_file(feature), Thread.current)
     end
@@ -88,7 +88,7 @@ module Kernel
   end
 
   #: (Symbol | String, String) -> nil
-  def autoload(name, path)
+  def autoload name, path
     Primitive.rb_autoload(Primitive.rb_caller_cref, name, path)
   end
 

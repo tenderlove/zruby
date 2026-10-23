@@ -19,7 +19,7 @@ class File < IO
   end
 
   #: (String, untyped, ?mode: String) -> Integer
-  def self.write(path, data, mode: "w")
+  def self.write path, data, mode: "w"
     File.open(path, mode) { |f| f.write(data.to_s) }
   end
 

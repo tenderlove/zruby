@@ -66,12 +66,12 @@ class Module
   end
 
   #: (Symbol | String, String) -> nil
-  def autoload(name, path)
+  def autoload name, path
     Primitive.rb_autoload(self, name, path)
   end
 
   #: (Symbol | String, ?boolish) -> String?
-  def autoload?(name, inherit = true)
+  def autoload? name, inherit = true
     Primitive.rb_autoload_path(self, name, inherit)
   end
 end
