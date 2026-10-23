@@ -18,7 +18,7 @@ const BitSet = std.DynamicBitSetUnmanaged;
 const Numbered = @import("basic_block.zig").Numbered;
 
 pub fn run(scope: *Scope, order: Numbered) error{OutOfMemory}!void {
-    if (scope.captured.count() == 0 or scope.locals.len == 0) return;
+    if (!scope.any_captured or scope.locals.len == 0) return;
     while (try syncOnce(scope, order)) {}
 }
 
@@ -160,13 +160,13 @@ fn syncOnce(scope: *Scope, order: Numbered) error{OutOfMemory}!bool {
     if (fixes.items.len == 0) return false;
 
     for (fixes.items) |fx| {
-        const name = scope.locals[fx.slot];
-        const value = if (scope.hasDef(name))
-            try scope.readVariable(name, fx.block)
+        const v = scope.local_vars[fx.slot];
+        const value = if (scope.hasDef(v))
+            try scope.readVariable(v, fx.block)
         else
             try scope.insertBeforeTerminator(fx.block, .{ .loadnil = .{} });
-        const ep = if (scope.hasDef("%ep"))
-            try scope.readVariable("%ep", fx.block)
+        const ep = if (scope.hasDef(.ep))
+            try scope.readVariable(.ep, fx.block)
         else
             try scope.insertBeforeTerminator(fx.block, .{ .get_ep = .{ .depth = 0 } });
         _ = try scope.insertBeforeTerminator(fx.block, .{ .setlocal = .{ .ep = ep, .offset = @intCast(fx.slot), .value = value } });

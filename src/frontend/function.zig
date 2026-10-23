@@ -4056,9 +4056,12 @@ fn buildFunc(mem: std.mem.Allocator) !BuiltFunc {
     // b1: params + loop seed, jump into header (header's 1st predecessor).
     const a = try scope.pushGetParam(0); // r10
     const b = try scope.pushGetParam(1); // r11
-    try scope.writeVariable("a", entry, a);
-    try scope.writeVariable("acc", entry, try scope.pushLoadi(1));
-    try scope.writeVariable("n", entry, b);
+    const va = try scope.freshVar();
+    const vacc = try scope.freshVar();
+    const vn = try scope.freshVar();
+    try scope.writeVariable(va, entry, a);
+    try scope.writeVariable(vacc, entry, try scope.pushLoadi(1));
+    try scope.writeVariable(vn, entry, b);
     try scope.pushJump(header);
     try scope.sealBlock(entry); // no predecessors — safe to seal immediately
 
@@ -4068,8 +4071,8 @@ fn buildFunc(mem: std.mem.Allocator) !BuiltFunc {
     // Read acc/n here to force their header phis and capture the handles for
     // the liveness test (acc mirrors build_func's b2(r12), n its r13). acc
     // isn't otherwise used until the body; n is used by the condition below.
-    const acc_h = try scope.readVariable("acc", header);
-    const n_h = try scope.readVariable("n", header);
+    const acc_h = try scope.readVariable(vacc, header);
+    const n_h = try scope.readVariable(vn, header);
     const lt = try scope.pushCall(n_h, "<", &.{try scope.pushLoadi(1)});
     const pred = try scope.pushTest(lt);
     try scope.pushCond(pred, exit, body); // n<1 → exit, else → body
@@ -4077,12 +4080,12 @@ fn buildFunc(mem: std.mem.Allocator) !BuiltFunc {
     // b3: body's only predecessor is the header, so seal it before filling.
     try scope.sealBlock(body);
     scope.setCurrentBlock(body);
-    const acc_b = try scope.readVariable("acc", body);
-    const n_b = try scope.readVariable("n", body);
+    const acc_b = try scope.readVariable(vacc, body);
+    const n_b = try scope.readVariable(vn, body);
     const acc_next = try scope.pushCall(acc_b, "*", &.{n_b}); // r14
-    try scope.writeVariable("acc", body, acc_next);
+    try scope.writeVariable(vacc, body, acc_next);
     const n_next = try scope.pushCall(n_b, "-", &.{try scope.pushLoadi(1)}); // r15
-    try scope.writeVariable("n", body, n_next);
+    try scope.writeVariable(vn, body, n_next);
     try scope.pushJump(header); // back edge: header's 2nd predecessor
 
     // Header's predecessors are now complete [entry, body] → seal fills the phis.
@@ -4091,8 +4094,8 @@ fn buildFunc(mem: std.mem.Allocator) !BuiltFunc {
 
     // b4: return a + acc.
     scope.setCurrentBlock(exit);
-    const acc_x = try scope.readVariable("acc", exit);
-    const a_x = try scope.readVariable("a", exit);
+    const acc_x = try scope.readVariable(vacc, exit);
+    const a_x = try scope.readVariable(va, exit);
     _ = try scope.pushLeave(try scope.pushCall(a_x, "+", &.{acc_x}));
 
     return .{

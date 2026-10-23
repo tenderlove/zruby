@@ -6,6 +6,8 @@ const function = @import("function.zig");
 const BasicBlock = @import("basic_block.zig").BasicBlock;
 const heap_ssa = @import("heap_ssa.zig");
 const Scope = @import("scope.zig").Scope;
+const Var = @import("scope.zig").Var;
+const Local = @import("scope.zig").Local;
 const Value = @import("../value.zig").Value;
 const vm_interp = @import("../backends/vm/interpreter.zig");
 const RISeq = @import("../iseq.zig").RISeq;
@@ -22,7 +24,6 @@ const c = @import("prism_c");
 
 /// Synthetic local holding the `...` block (positional args ride `forward_slots`).
 /// `%`-prefixed so it can't collide with a Ruby identifier, like `%cref`/`%ep`.
-const fwd_block_local = "%fwd_block";
 
 const primitive = @import("../primitive.zig");
 const source = @import("../source.zig");
@@ -200,7 +201,9 @@ pub const Compiler = struct {
             p.deinit();
         };
         for (outer) |sc| {
-            const s = try Scope.init(alloc, 0, "eval-outer", parent, sc.locals);
+            const locals = try alloc.alloc(Local, sc.locals.len);
+            for (sc.locals, locals) |name, *l| l.* = .{ .name = name };
+            const s = try Scope.init(alloc, 0, "eval-outer", parent, locals);
             s.is_method = sc.kind == .method;
             s.is_block = sc.kind == .block or sc.kind == .lambda;
             s.is_lambda = sc.kind == .lambda;
@@ -378,7 +381,7 @@ pub const Compiler = struct {
             c.PM_REGULAR_EXPRESSION_NODE => try cc.compileRegularExpressionNode(scope, @ptrCast(@alignCast(node))),
             c.PM_RETURN_NODE => try cc.afterJump(scope, try cc.compileReturnNode(scope, @ptrCast(@alignCast(node)))),
             c.PM_SCOPE_NODE => return cc.notImplemented(node, null),
-            c.PM_SELF_NODE => try scope.readVariable("self", scope.currentBlock()),
+            c.PM_SELF_NODE => try scope.readVariable(.self, scope.currentBlock()),
             c.PM_SINGLETON_CLASS_NODE => try cc.compileSingletonClassNode(scope, @ptrCast(@alignCast(node))),
             c.PM_SOURCE_ENCODING_NODE => try scope.pushLoadEncoding(prism.encodingIndexOf(cc.parser)),
             c.PM_SOURCE_FILE_NODE => try cc.compileSourceFileNode(scope, @ptrCast(@alignCast(node))),
@@ -442,7 +445,7 @@ pub const Compiler = struct {
 
     /// Open a protected region at the current block: the body the pad covers, the
     /// pad itself, and the block both paths leave through.
-    fn openRegion(cc: *Compiler, scope: *Scope) !Region {
+    fn openRegion(_: *Compiler, scope: *Scope) !Region {
         const outer = scope.handler;
         const body_entry = try scope.newBlock();
         const pad = try scope.newBlock();
@@ -457,18 +460,12 @@ pub const Compiler = struct {
         pad.landing_pad = true;
         try scope.sealBlock(pad);
 
-        // Names that are not Ruby locals like `self`, `%cref`, a loop's break
+        // Variables that are not Ruby locals like `self`, `%cref`, a loop's break
         // variable all reach the pad as ordinary SSA values.
-        var carried: std.ArrayList([]const u8) = .empty;
-        defer carried.deinit(cc.allocator);
-        var names = scope.currentDef.keyIterator();
-        while (names.next()) |name| {
-            if (scope.localIndex(name.*) != null) continue;
-            try carried.append(cc.allocator, name.*);
-        }
-        for (carried.items) |name| {
-            const v = try scope.readVariable(name, scope.currentBlock());
-            try scope.writeVariable(name, pad, v);
+        for (0..scope.varCount()) |i| {
+            const v: Var = @enumFromInt(i);
+            if (scope.slotOf(v) != null or !scope.hasDef(v)) continue;
+            try scope.writeVariable(v, pad, try scope.readVariable(v, scope.currentBlock()));
         }
 
         return .{ .outer = outer, .body_entry = body_entry, .pad = pad, .exit = exit };
@@ -477,9 +474,9 @@ pub const Compiler = struct {
     fn reloadLocalsInPad(_: *Compiler, scope: *Scope, pad: *BasicBlock) !void {
         if (scope.locals.len == 0) return;
         const ep = try scope.pushGetEp(0);
-        for (scope.locals, 0..) |lname, i| {
+        for (scope.local_vars, 0..) |v, i| {
             const r = try scope.pushGetLocal(ep, @intCast(i));
-            try scope.writeVariable(lname, pad, r);
+            try scope.writeVariable(v, pad, r);
         }
     }
 
@@ -580,7 +577,7 @@ pub const Compiler = struct {
             try scope.sealBlock(clauses);
             try scope.sealBlock(past);
             scope.setCurrentBlock(past);
-            const self_past = try scope.readVariable("self", scope.currentBlock());
+            const self_past = try scope.readVariable(.self, scope.currentBlock());
             _ = try scope.pushLeave(try scope.pushCall(self_past, "raise", &.{exc}));
             scope.setCurrentBlock(clauses);
         }
@@ -598,7 +595,7 @@ pub const Compiler = struct {
             if (rc.*.exceptions.size == 0) {
                 // A bare `rescue` is `rescue StandardError`, so a raise of
                 // something outside that hierarchy passes through it.
-                const cref = try scope.readVariable("%cref", scope.currentBlock());
+                const cref = try scope.readVariable(.cref, scope.currentBlock());
                 const klass = try scope.pushGetConstant(cref, "StandardError");
                 try cc.emitEqqTest(scope, klass, exc, arm);
             } else {
@@ -613,7 +610,7 @@ pub const Compiler = struct {
         // Every test fell through, so this `begin` is not the owner. Back in flight
         // it goes, from a block the pad does not protect, and `leave` only marks the
         // block terminated — `raise` has already left by then.
-        const self_val = try scope.readVariable("self", scope.currentBlock());
+        const self_val = try scope.readVariable(.self, scope.currentBlock());
         _ = try scope.pushLeave(try scope.pushCall(self_val, "raise", &.{exc}));
 
         try scope.retry_stack.append(cc.allocator, .{ .body = region.body_entry, .saved = saved });
@@ -721,7 +718,7 @@ pub const Compiler = struct {
         // A body that leaves by itself (`ensure; return 2; end`) wins over the
         // exception: Ruby drops what was in flight rather than re-raising after it.
         if (!scope.currentBlock().isTerminated()) {
-            const self_val = try scope.readVariable("self", scope.currentBlock());
+            const self_val = try scope.readVariable(.self, scope.currentBlock());
             _ = try scope.pushLeave(try scope.pushCall(self_val, "raise", &.{exc}));
         }
 
@@ -800,7 +797,7 @@ pub const Compiler = struct {
     fn bindRescueRef(cc: *Compiler, scope: *Scope, ref: *c.pm_node_t, exc: *Insn) !void {
         if (c.PM_NODE_TYPE(ref) != c.PM_LOCAL_VARIABLE_TARGET_NODE) return cc.notImplemented(ref, "rescue binding to anything but a local");
         const target: *const c.pm_local_variable_target_node_t = @ptrCast(@alignCast(ref));
-        try cc.writeLocalAt(scope, cc.stringFromId(target.*.name), @intCast(target.*.depth), exc);
+        try cc.writeLocalAt(scope, target.*.name, @intCast(target.*.depth), exc);
     }
 
     fn compileDefNode(cc: *Compiler, scope: *Scope, node: *const c.pm_def_node_t) !*Insn {
@@ -816,7 +813,7 @@ pub const Compiler = struct {
         const scope_node = try prism.pmNewScopeNode(@ptrCast(node));
         const method_scope = try cc.compileScopeNode(scope, &scope_node);
         const method_cfg = try method_scope.cfg(cc.allocator);
-        const cref = try scope.readVariable("%cref", scope.currentBlock());
+        const cref = try scope.readVariable(.cref, scope.currentBlock());
 
         const positionals: usize = if (node.*.parameters) |params|
             params.*.requireds.size + params.*.optionals.size
@@ -852,9 +849,9 @@ pub const Compiler = struct {
                 const block_scope = try cc.compileScopeNode(scope, &scope_node);
                 const block_cfg = try block_scope.cfg(cc.allocator);
 
-                const self_op = try scope.readVariable("self", scope.currentBlock());
-                const cref = try scope.readVariable("%cref", scope.currentBlock());
-                const ep = try scope.readVariable("%ep", scope.currentBlock());
+                const self_op = try scope.readVariable(.self, scope.currentBlock());
+                const cref = try scope.readVariable(.cref, scope.currentBlock());
+                const ep = try scope.readVariable(.ep, scope.currentBlock());
                 break :blk try scope.pushMakeBlock(self_op, cref, ep, block_cfg);
             },
             c.PM_BLOCK_ARGUMENT_NODE => blk: {
@@ -876,9 +873,9 @@ pub const Compiler = struct {
         const for_scope = try cc.compileScopeNode(scope, &scope_node);
         const for_cfg = try for_scope.cfg(cc.allocator);
 
-        const self_op = try scope.readVariable("self", scope.currentBlock());
-        const cref = try scope.readVariable("%cref", scope.currentBlock());
-        const ep = try scope.readVariable("%ep", scope.currentBlock());
+        const self_op = try scope.readVariable(.self, scope.currentBlock());
+        const cref = try scope.readVariable(.cref, scope.currentBlock());
+        const ep = try scope.readVariable(.ep, scope.currentBlock());
         const blk = try scope.pushMakeBlock(self_op, cref, ep, for_cfg);
 
         try cc.spillLocals(scope);
@@ -896,11 +893,11 @@ pub const Compiler = struct {
         // the SSA ones into it first (env-resident captured locals are already there).
         try cc.spillLocals(scope);
 
-        const self_op = try scope.readVariable("self", scope.currentBlock());
-        const cref = try scope.readVariable("%cref", scope.currentBlock());
-        const cur = try scope.readVariable("%ep", scope.currentBlock());
+        const self_op = try scope.readVariable(.self, scope.currentBlock());
+        const cref = try scope.readVariable(.cref, scope.currentBlock());
+        const cur = try scope.readVariable(.ep, scope.currentBlock());
         const ep = try scope.pushEscapeEnv(cur);
-        try scope.writeVariable("%ep", scope.currentBlock(), ep);
+        try scope.writeVariable(.ep, scope.currentBlock(), ep);
         return try scope.pushMakeBlock(self_op, cref, ep, lambda_cfg);
     }
 
@@ -915,12 +912,12 @@ pub const Compiler = struct {
 
     fn compileForwardingSuperNode(cc: *Compiler, scope: *Scope, node: *const c.pm_forwarding_super_node_t) !*Insn {
         var params: std.ArrayList(*Insn) = .empty;
-        for (scope.required_names) |name| {
-            try params.append(cc.allocator, try scope.readVariable(name, scope.currentBlock()));
+        for (scope.required_vars) |v| {
+            try params.append(cc.allocator, try scope.readVariable(v, scope.currentBlock()));
         }
 
-        for (scope.optional_names) |name| {
-            try params.append(cc.allocator, try scope.readVariable(name, scope.currentBlock()));
+        for (scope.optional_vars) |v| {
+            try params.append(cc.allocator, try scope.readVariable(v, scope.currentBlock()));
         }
 
         // A bare `super` forwards this frame's keywords as the values their locals hold
@@ -930,13 +927,13 @@ pub const Compiler = struct {
         var kw_flags: ir.CallFlags = .{ .kw_names = scope.kw_names };
         var kw_values: std.ArrayList(*Insn) = .empty;
         defer kw_values.deinit(cc.allocator);
-        if (scope.kwrest_name) |kwrest_name| {
-            const swept = try scope.readVariable(kwrest_name, scope.currentBlock());
+        if (scope.kwrest_var) |kwrest_var| {
+            const swept = try scope.readVariable(kwrest_var, scope.currentBlock());
             var all = swept;
             if (scope.kw_names.len > 0) {
                 const built = try scope.pushNewHash(try scope.pushLoadi(scope.kw_names.len));
-                for (scope.kw_names) |name| {
-                    try scope.pushHset(built, try scope.pushLoadSymbol(name), try scope.readVariable(name, scope.currentBlock()));
+                for (scope.kw_names, scope.kw_vars) |name, v| {
+                    try scope.pushHset(built, try scope.pushLoadSymbol(name), try scope.readVariable(v, scope.currentBlock()));
                 }
                 const merge = comptime primitive.indexOf(&primitive.table, "rb_builtin_kwsplat_merge").?;
                 all = try scope.pushInvokeBuiltin(merge, "rb_builtin_kwsplat_merge", &.{ swept, built });
@@ -944,27 +941,27 @@ pub const Compiler = struct {
             try kw_values.append(cc.allocator, all);
             kw_flags = .{ .has_kwsplat = true };
         } else {
-            for (scope.kw_names) |name| {
-                try kw_values.append(cc.allocator, try scope.readVariable(name, scope.currentBlock()));
+            for (scope.kw_vars) |v| {
+                try kw_values.append(cc.allocator, try scope.readVariable(v, scope.currentBlock()));
             }
         }
 
         if (!scope.arity.has_rest) {
-            for (scope.post_names) |name| {
-                try params.append(cc.allocator, try scope.readVariable(name, scope.currentBlock()));
+            for (scope.post_vars) |v| {
+                try params.append(cc.allocator, try scope.readVariable(v, scope.currentBlock()));
             }
             try params.appendSlice(cc.allocator, kw_values.items);
             return cc.emitSuper(scope, @ptrCast(node), params, @ptrCast(node.*.block), kw_flags);
         }
 
-        const rest_name = scope.rest_name orelse return cc.notImplemented(@ptrCast(node), "bare `super` with a rest parameter but no name for it");
-        const rest = try scope.readVariable(rest_name, scope.currentBlock());
+        const rest_var = scope.rest_var orelse return cc.notImplemented(@ptrCast(node), "bare `super` with a rest parameter but no name for it");
+        const rest = try scope.readVariable(rest_var, scope.currentBlock());
         const trailing = scope.post_names.len + kw_values.items.len > 0;
         const splat = if (trailing) try cc.splatToNewArray(scope, rest) else try cc.coerceToArray(scope, rest);
         try params.append(cc.allocator, splat);
         const push = comptime primitive.indexOf(&primitive.table, "rb_builtin_ary_push").?;
-        for (scope.post_names) |name| {
-            const val = try scope.readVariable(name, scope.currentBlock());
+        for (scope.post_vars) |v| {
+            const val = try scope.readVariable(v, scope.currentBlock());
             _ = try scope.pushInvokeBuiltin(push, "rb_builtin_ary_push", &.{ splat, val });
         }
         for (kw_values.items) |val| {
@@ -988,7 +985,7 @@ pub const Compiler = struct {
         var params = params_in;
         defer params.deinit(cc.allocator);
 
-        const recv = try scope.readVariable("self", scope.currentBlock());
+        const recv = try scope.readVariable(.self, scope.currentBlock());
 
         var literal_block = false;
         const block_op: *Insn = if (block_node) |bn|
@@ -1087,9 +1084,9 @@ pub const Compiler = struct {
             return try raiseSyntaxError(scope, msg);
         };
 
-        const self_op = try scope.readVariable("self", scope.currentBlock());
-        const cref = try scope.readVariable("%cref", scope.currentBlock());
-        const ep = try scope.readVariable("%ep", scope.currentBlock());
+        const self_op = try scope.readVariable(.self, scope.currentBlock());
+        const cref = try scope.readVariable(.cref, scope.currentBlock());
+        const ep = try scope.readVariable(.ep, scope.currentBlock());
         const blk = try scope.pushMakeBlock(self_op, cref, ep, eval_cfg);
         try cc.spillLocals(scope);
         const fcore = try scope.pushLoadFrozenCore();
@@ -1156,7 +1153,7 @@ pub const Compiler = struct {
         const recv_op = if (node.*.receiver) |recv|
             try cc.compileNode(scope, recv)
         else
-            try scope.readVariable("self", scope.currentBlock());
+            try scope.readVariable(.self, scope.currentBlock());
 
         // A call reaches a private method only when its receiver is `self`: either
         // implicit (no receiver written) or an explicit `self.foo`. Any other explicit
@@ -1232,7 +1229,7 @@ pub const Compiler = struct {
         const block_op: ?*Insn = if (node.*.block) |blk_node|
             try cc.compileBlockOperand(scope, blk_node, &literal_block)
         else if (forwards)
-            try scope.readVariable(fwd_block_local, scope.currentBlock())
+            try scope.readVariable(.fwd_block, scope.currentBlock())
         else
             null;
 
@@ -1256,7 +1253,7 @@ pub const Compiler = struct {
         if (node.*.receiver == null and block_op == null and params.items.len == 0 and std.mem.eql(u8, name, "binding")) {
             try exposeLocals(scope);
             // The binding sees later writes too, so this frame's locals stay in its env.
-            for (scope.locals) |lname| try scope.markCapturedAtDepth(lname, 0);
+            scope.markAllCaptured();
             try cc.spillLocals(scope);
             const fcore = try scope.pushLoadFrozenCore();
             return try scope.pushCall(fcore, "make_binding", &.{recv_op});
@@ -1590,13 +1587,13 @@ pub const Compiler = struct {
         _ = cc;
         scope.locals_in_env = true;
         var ep: ?*Insn = null;
-        for (scope.locals, 0..) |lname, i| {
+        for (scope.local_vars, 0..) |lv, i| {
             const env = ep orelse blk: {
                 const e = try scope.pushGetEp(0);
                 ep = e;
                 break :blk e;
             };
-            const v = try scope.readVariable(lname, scope.currentBlock());
+            const v = try scope.readVariable(lv, scope.currentBlock());
             try scope.pushSetLocal(env, @intCast(i), v);
         }
     }
@@ -1604,11 +1601,9 @@ pub const Compiler = struct {
     fn exposeLocals(scope: *Scope) !void {
         scope.exposes_locals = true;
         var s = scope;
-        var depth: u16 = 0;
         while (s.is_block) {
             s = s.parent orelse break;
-            depth += 1;
-            for (s.locals) |name| try scope.markCapturedAtDepth(name, depth);
+            s.markAllCaptured();
         }
     }
 
@@ -1620,15 +1615,15 @@ pub const Compiler = struct {
     fn reloadLocals(cc: *Compiler, scope: *Scope) !void {
         _ = cc;
         var ep: ?*Insn = null;
-        for (scope.locals, 0..) |lname, i| {
-            if (!scope.hasDef(lname)) continue;
+        for (scope.local_vars, 0..) |v, i| {
+            if (!scope.hasDef(v)) continue;
             const env = ep orelse blk: {
                 const e = try scope.pushGetEp(0);
                 ep = e;
                 break :blk e;
             };
             const r = try scope.pushGetLocal(env, @intCast(i));
-            try scope.writeVariable(lname, scope.currentBlock(), r);
+            try scope.writeVariable(v, scope.currentBlock(), r);
         }
     }
 
@@ -1667,7 +1662,7 @@ pub const Compiler = struct {
     }
 
     fn compileClassNode(cc: *Compiler, scope: *Scope, node: *const c.pm_class_node_t) !*Insn {
-        const cref = try scope.readVariable("%cref", scope.currentBlock());
+        const cref = try scope.readVariable(.cref, scope.currentBlock());
 
         const path = node.*.constant_path;
         const cbase = switch (c.PM_NODE_TYPE(path)) {
@@ -1752,7 +1747,7 @@ pub const Compiler = struct {
         try scope.sealBlock(swallow);
         try scope.sealBlock(past);
         scope.setCurrentBlock(past);
-        const self_past = try scope.readVariable("self", scope.currentBlock());
+        const self_past = try scope.readVariable(.self, scope.currentBlock());
         _ = try scope.pushLeave(try scope.pushCall(self_past, "raise", &.{exc}));
 
         scope.setCurrentBlock(swallow);
@@ -1787,16 +1782,16 @@ pub const Compiler = struct {
                 const parent_node = read.*.parent orelse return cc.notImplemented(@ptrCast(value), null);
                 try cc.definedPrecheck(scope, parent_node, exits);
                 const parent = try cc.compileNode(scope, parent_node);
-                break :blk try scope.pushDefinedNode(parent, try scope.readVariable("self", scope.currentBlock()), cc.stringFromId(read.*.name), .constant);
+                break :blk try scope.pushDefinedNode(parent, try scope.readVariable(.self, scope.currentBlock()), cc.stringFromId(read.*.name), .constant);
             },
             c.PM_CONSTANT_READ_NODE => blk: {
                 const read: *const c.pm_constant_read_node_t = @ptrCast(@alignCast(value));
-                const cref = try scope.readVariable("%cref", scope.currentBlock());
-                break :blk try scope.pushDefinedNode(cref, try scope.readVariable("self", scope.currentBlock()), cc.stringFromId(read.*.name), .constant);
+                const cref = try scope.readVariable(.cref, scope.currentBlock());
+                break :blk try scope.pushDefinedNode(cref, try scope.readVariable(.self, scope.currentBlock()), cc.stringFromId(read.*.name), .constant);
             },
             c.PM_INSTANCE_VARIABLE_READ_NODE => blk: {
                 const read: *const c.pm_instance_variable_read_node_t = @ptrCast(@alignCast(value));
-                const self_op = try scope.readVariable("self", scope.currentBlock());
+                const self_op = try scope.readVariable(.self, scope.currentBlock());
                 break :blk try scope.pushDefinedNode(self_op, self_op, cc.stringFromId(read.*.name), .ivar);
             },
             c.PM_CALL_NODE => blk: {
@@ -1811,12 +1806,12 @@ pub const Compiler = struct {
                 // Only a receiverless call may reach a private method; unlike a call,
                 // `defined?(self.foo)` does not.
                 const recv_node = call.*.receiver orelse {
-                    const self_op = try scope.readVariable("self", scope.currentBlock());
+                    const self_op = try scope.readVariable(.self, scope.currentBlock());
                     break :blk try scope.pushDefinedNode(self_op, self_op, cc.stringFromId(call.*.name), .func);
                 };
                 try cc.definedPrecheck(scope, recv_node, exits);
                 const recv = try cc.compileNode(scope, recv_node);
-                const caller = try scope.readVariable("self", scope.currentBlock());
+                const caller = try scope.readVariable(.self, scope.currentBlock());
                 break :blk try scope.pushDefinedNode(recv, caller, cc.stringFromId(call.*.name), .method);
             },
             else => return cc.notImplemented(@ptrCast(value), null),
@@ -1882,7 +1877,7 @@ pub const Compiler = struct {
     fn compileOptionalBranch(
         cc: *Compiler,
         scope: *Scope,
-        name: []const u8,
+        v: Var,
         raw: *Insn,
         passed: *Insn,
         default: [*c]c.pm_node_t,
@@ -1896,7 +1891,7 @@ pub const Compiler = struct {
         try scope.sealBlock(default_entry);
 
         scope.setCurrentBlock(given_entry);
-        try scope.writeVariable(name, given_entry, raw);
+        try scope.writeVariable(v, given_entry, raw);
         try scope.pushJump(merge);
 
         scope.setCurrentBlock(default_entry);
@@ -1904,7 +1899,7 @@ pub const Compiler = struct {
         // A default can terminate its own block (`b = return 1`), in which case it has
         // already filled it — same check `compileIfNode` makes.
         if (!scope.currentBlock().isTerminated()) {
-            try scope.writeVariable(name, scope.currentBlock(), value);
+            try scope.writeVariable(v, scope.currentBlock(), value);
             try scope.pushJump(merge);
         }
 
@@ -2018,18 +2013,18 @@ pub const Compiler = struct {
             },
         }
 
-        // Copy the local names
-        var names: []const []const u8 = &.{};
+        var locals: []const Local = &.{};
         if (node.*.locals.size > 0) {
             const ids = node.*.locals.ids[0..node.*.locals.size];
-            const buf = try cc.allocator.alloc([]const u8, ids.len);
-            for (ids, buf) |id, *slot| slot.* = cc.stringFromId(id);
-            names = buf;
+            const buf = try cc.allocator.alloc(Local, ids.len);
+            for (ids, buf) |id, *l| l.* = .{ .name = cc.stringFromId(id), .id = id };
+            locals = buf;
         }
-        defer if (names.len > 0) cc.allocator.free(names);
+        defer if (locals.len > 0) cc.allocator.free(locals);
 
-        const scope = try Scope.init(cc.allocator, cc.scope_ids, scope_name, parent, names);
+        const scope = try Scope.init(cc.allocator, cc.scope_ids, scope_name, parent, locals);
         errdefer scope.deinit();
+        scope.parser = cc.parser;
         scope.is_lambda = c.PM_NODE_TYPE(ast_node) == c.PM_LAMBDA_NODE;
         scope.is_for = c.PM_NODE_TYPE(ast_node) == c.PM_FOR_NODE;
         scope.is_block = c.PM_NODE_TYPE(ast_node) == c.PM_BLOCK_NODE or scope.is_lambda or eval_body or scope.is_for;
@@ -2059,7 +2054,7 @@ pub const Compiler = struct {
             scope.arity.required = 1;
             break :blk try scope.pushGetParam(1);
         } else null;
-        try scope.writeVariable("self", scope.currentBlock(), self_raw);
+        try scope.writeVariable(.self, scope.currentBlock(), self_raw);
 
         const param_base: usize = 1;
 
@@ -2101,29 +2096,31 @@ pub const Compiler = struct {
                 if (listptr.*.size > 0) {
                     const list = listptr.*.nodes[0..listptr.*.size];
                     const req_names = try scope.arena.allocator().alloc([]const u8, list.len);
+                    const req_vars = try scope.arena.allocator().alloc(Var, list.len);
                     for (list, 0..) |param, i| {
                         const value = try scope.pushGetParam(i + param_base);
                         switch (c.PM_NODE_TYPE(param)) {
                             c.PM_REQUIRED_PARAMETER_NODE => {
                                 const p: *const c.pm_required_parameter_node_t = @ptrCast(@alignCast(param));
-                                const name = cc.stringFromId(p.*.name);
-                                req_names[i] = name;
-                                try scope.writeVariable(name, scope.currentBlock(), value);
+                                req_names[i] = cc.stringFromId(p.*.name);
+                                req_vars[i] = try cc.localVar(scope, p.*.name);
+                                try scope.writeVariable(req_vars[i], scope.currentBlock(), value);
                             },
                             // `do |(a, b), i|`: the slot itself gets a hidden name, so a
                             // bare `super` forwards the argument as it was passed rather
                             // than the pieces. Taking it apart needs branches, so it
                             // waits until the prologue is done reading argument slots.
                             c.PM_MULTI_TARGET_NODE => {
-                                const name = try std.fmt.allocPrint(scope.arena.allocator(), "%destructured{d}", .{i});
-                                req_names[i] = name;
-                                try scope.writeVariable(name, scope.currentBlock(), value);
+                                req_names[i] = try std.fmt.allocPrint(scope.arena.allocator(), "%destructured{d}", .{i});
+                                req_vars[i] = try scope.freshVar();
+                                try scope.writeVariable(req_vars[i], scope.currentBlock(), value);
                                 try destructures.append(cc.allocator, .{ .node = @ptrCast(@alignCast(param)), .value = value });
                             },
                             else => return cc.notImplemented(param, null),
                         }
                     }
                     scope.required_names = req_names;
+                    scope.required_vars = req_vars;
                 }
             }
 
@@ -2139,16 +2136,19 @@ pub const Compiler = struct {
                 if (first_opt + list.len > lir.max_args) return cc.notImplemented(@ptrCast(params), "optional parameters past the argument-register window");
 
                 const opt_names = try scope.arena.allocator().alloc([]const u8, list.len);
+                const opt_vars = try scope.arena.allocator().alloc(Var, list.len);
                 const slots = try scope.arena.allocator().alloc(*Insn, list.len);
-                for (list, opt_names, slots, first_opt..) |onode, *name, *slot, idx| {
+                for (list, opt_names, opt_vars, slots, first_opt..) |onode, *name, *v, *slot, idx| {
                     if (c.PM_NODE_TYPE(onode) != c.PM_OPTIONAL_PARAMETER_NODE) {
                         return cc.notImplemented(onode, null);
                     }
                     const op: *const c.pm_optional_parameter_node_t = @ptrCast(@alignCast(onode));
                     name.* = cc.stringFromId(op.*.name);
+                    v.* = try cc.localVar(scope, op.*.name);
                     slot.* = try scope.pushGetParam(idx);
                 }
                 scope.optional_names = opt_names;
+                scope.optional_vars = opt_vars;
                 opt_slots = slots;
             }
 
@@ -2161,13 +2161,16 @@ pub const Compiler = struct {
                 if (first_post + posts.len > lir.max_args) return cc.notImplemented(@ptrCast(params), "post parameters past the argument-register window");
 
                 const post_names = try scope.arena.allocator().alloc([]const u8, posts.len);
-                for (posts, post_names, first_post..) |pnode, *name, idx| {
+                const post_vars = try scope.arena.allocator().alloc(Var, posts.len);
+                for (posts, post_names, post_vars, first_post..) |pnode, *name, *v, idx| {
                     if (c.PM_NODE_TYPE(pnode) != c.PM_REQUIRED_PARAMETER_NODE) return cc.notImplemented(pnode, null);
                     const pp: *const c.pm_required_parameter_node_t = @ptrCast(@alignCast(pnode));
                     name.* = cc.stringFromId(pp.*.name);
-                    try scope.writeVariable(name.*, scope.currentBlock(), try scope.pushGetParam(idx));
+                    v.* = try cc.localVar(scope, pp.*.name);
+                    try scope.writeVariable(v.*, scope.currentBlock(), try scope.pushGetParam(idx));
                 }
                 scope.post_names = post_names;
+                scope.post_vars = post_vars;
             }
 
             const kw_first = param_base + params.*.requireds.size + params.*.optionals.size +
@@ -2209,18 +2212,20 @@ pub const Compiler = struct {
                 // raw value for the chain below, which is what makes `def foo(a: a)`
                 // read the nil-filled local rather than an unfilled argument register.
                 const kw_names = try scope.arena.allocator().alloc([]const u8, kws.len);
+                const kw_vars = try scope.arena.allocator().alloc(Var, kws.len);
                 const raws = try cc.allocator.alloc(*Insn, kws.len);
                 defer cc.allocator.free(raws);
                 var mask: u64 = 0;
-                for (sorted, kw_names, raws, 0..) |knode, *nm, *raw, i| {
+                for (sorted, kw_names, kw_vars, raws, 0..) |knode, *nm, *v, *raw, i| {
                     // `name` sits at the same offset in both keyword node types, which
                     // is also what lets `keywordParamLessThan` sort them together.
                     const kp: *const c.pm_required_keyword_parameter_node_t = @ptrCast(@alignCast(knode));
                     nm.* = cc.stringFromId(kp.*.name);
+                    v.* = try cc.localVar(scope, kp.*.name);
                     raw.* = try scope.pushGetParam(first + i);
                     if (c.PM_NODE_TYPE(knode) == c.PM_REQUIRED_KEYWORD_PARAMETER_NODE) {
                         if (i < 64) mask |= @as(u64, 1) << @intCast(i);
-                        try scope.writeVariable(nm.*, scope.currentBlock(), raw.*);
+                        try scope.writeVariable(v.*, scope.currentBlock(), raw.*);
                     }
                 }
 
@@ -2241,15 +2246,16 @@ pub const Compiler = struct {
                 scope.arity.kw_optional = kw_optional;
                 scope.arity.kw_req_mask = mask;
                 scope.kw_names = kw_names;
+                scope.kw_vars = kw_vars;
             }
 
             // `def foo(**kw)`: the Hash the dispatch swept the undeclared keywords into,
             // in the slot after the declared ones.
             if (kwrest) |kr| {
                 if (kr.*.name == 0) return cc.notImplemented(@ptrCast(kr), "an anonymous `**` parameter");
-                const name = cc.stringFromId(kr.*.name);
-                try scope.writeVariable(name, scope.currentBlock(), try scope.pushGetParam(kw_first + params.*.keywords.size));
-                scope.kwrest_name = name;
+                scope.kwrest_name = cc.stringFromId(kr.*.name);
+                scope.kwrest_var = try cc.localVar(scope, kr.*.name);
+                try scope.writeVariable(scope.kwrest_var.?, scope.currentBlock(), try scope.pushGetParam(kw_first + params.*.keywords.size));
                 scope.arity.kw_rest = true;
             }
 
@@ -2291,6 +2297,7 @@ pub const Compiler = struct {
                     if (params.*.posts.size > 0) {
                         const posts = params.*.posts.nodes[0..params.*.posts.size];
                         const post_names = try scope.arena.allocator().alloc([]const u8, posts.len);
+                        const post_vars = try scope.arena.allocator().alloc(Var, posts.len);
                         var pi = posts.len;
                         while (pi > 0) {
                             pi -= 1;
@@ -2298,13 +2305,16 @@ pub const Compiler = struct {
                             const pp: *const c.pm_required_parameter_node_t = @ptrCast(@alignCast(posts[pi]));
                             const popped = try scope.pushCall(gathered, "pop", &.{});
                             post_names[pi] = cc.stringFromId(pp.*.name);
-                            try scope.writeVariable(post_names[pi], scope.currentBlock(), popped);
+                            post_vars[pi] = try cc.localVar(scope, pp.*.name);
+                            try scope.writeVariable(post_vars[pi], scope.currentBlock(), popped);
                         }
                         scope.post_names = post_names;
+                        scope.post_vars = post_vars;
                     }
 
                     scope.rest_name = cc.stringFromId(rp.*.name);
-                    try scope.writeVariable(scope.rest_name.?, scope.currentBlock(), gathered);
+                    scope.rest_var = try cc.localVar(scope, rp.*.name);
+                    try scope.writeVariable(scope.rest_var.?, scope.currentBlock(), gathered);
                 }
             }
 
@@ -2315,13 +2325,12 @@ pub const Compiler = struct {
                 if (c.PM_NODE_TYPE(blk_node) == c.PM_NO_BLOCK_PARAMETER_NODE) return cc.notImplemented(blk_node, "a `&nil` parameter");
                 const blk_param: *const c.pm_block_parameter_node_t = @ptrCast(@alignCast(blk_node));
                 if (blk_param.*.name == 0) return cc.notImplemented(@ptrCast(blk_param), "an anonymous `&` parameter"); // anonymous `&`
-                const name = cc.stringFromId(blk_param.*.name);
-                try scope.writeVariable(name, scope.currentBlock(), try scope.pushEscapeBlock(try scope.pushLoadBlock()));
+                try scope.writeVariable(try cc.localVar(scope, blk_param.*.name), scope.currentBlock(), try scope.pushEscapeBlock(try scope.pushLoadBlock()));
             }
 
             // `...` forwards the block too.
             if (forwarding) {
-                try scope.writeVariable(fwd_block_local, scope.currentBlock(), try scope.pushLoadBlock());
+                try scope.writeVariable(.fwd_block, scope.currentBlock(), try scope.pushLoadBlock());
             }
         }
 
@@ -2329,18 +2338,18 @@ pub const Compiler = struct {
             const types = self_types orelse TypeSet.top;
             if (!types.hasEveryAtom()) scope.self_types = types;
             const grd = try scope.pushGuardType(self_raw, if (self_class) |name| types.withClass(name) else types);
-            try scope.writeVariable("self", scope.currentBlock(), grd);
+            try scope.writeVariable(.self, scope.currentBlock(), grd);
         }
 
-        try scope.writeVariable("%cref", scope.currentBlock(), try scope.pushLoadCref());
+        try scope.writeVariable(.cref, scope.currentBlock(), try scope.pushLoadCref());
 
         // `%ep` is this frame's env handle
-        try scope.writeVariable("%ep", scope.currentBlock(), try scope.pushGetEp(0));
+        try scope.writeVariable(.ep, scope.currentBlock(), try scope.pushGetEp(0));
 
         // Define all locals as nil up front
-        for (scope.locals) |lname| {
-            if (scope.hasDef(lname)) continue;
-            try scope.writeVariable(lname, scope.currentBlock(), try scope.pushLoadNil());
+        for (scope.local_vars) |v| {
+            if (scope.hasDef(v)) continue;
+            try scope.writeVariable(v, scope.currentBlock(), try scope.pushLoadNil());
         }
 
         if (for_value) |v| {
@@ -2357,7 +2366,7 @@ pub const Compiler = struct {
         // Locals an `eval` defines through a binding outlive it in the binding, so
         // they live in an env the binding takes over before anything writes them.
         if (binding_param) |b| if (scope.locals.len > 0) {
-            for (scope.locals) |lname| try scope.markCapturedAtDepth(lname, 0);
+            scope.markAllCaptured();
             try cc.spillLocals(scope);
             _ = try scope.pushCall(try scope.pushLoadFrozenCore(), "binding_extend", &.{b});
         };
@@ -2376,19 +2385,18 @@ pub const Compiler = struct {
             const params = parameters_node.?;
             const list = params.*.optionals.nodes[0..params.*.optionals.size];
 
-            for (list, opt_slots, scope.optional_names) |onode, raw, name| {
+            for (list, opt_slots, scope.optional_vars) |onode, raw, v| {
                 const op: *const c.pm_optional_parameter_node_t = @ptrCast(@alignCast(onode));
                 const passed = try scope.pushParamGiven(raw);
-                try cc.compileOptionalBranch(scope, name, raw, passed, op.*.value);
+                try cc.compileOptionalBranch(scope, v, raw, passed, op.*.value);
             }
         }
 
         // Keyword defaults run in source order, which is not slot order: the slots
         // are sorted by name, but `def foo(b: 1, a: b + 1)` gives `a == 2`.
         for (opt_kws) |ok| {
-            const name = cc.stringFromId(ok.node.*.name);
             const passed = try scope.pushParamGiven(ok.raw);
-            try cc.compileOptionalBranch(scope, name, ok.raw, passed, ok.node.*.value);
+            try cc.compileOptionalBranch(scope, try cc.localVar(scope, ok.node.*.name), ok.raw, passed, ok.node.*.value);
         }
 
         // Every parameter has its value by now, a default's included.
@@ -2441,8 +2449,9 @@ pub const Compiler = struct {
         };
 
         for (declared.params) |p| {
-            const val = try scope.readVariable(p.name, scope.currentBlock());
-            try scope.writeVariable(p.name, scope.currentBlock(), try cc.checkDeclared(scope, val, p.check));
+            const v = scope.paramVar(p.name).?;
+            const val = try scope.readVariable(v, scope.currentBlock());
+            try scope.writeVariable(v, scope.currentBlock(), try cc.checkDeclared(scope, val, p.check));
         }
         scope.return_check = declared.ret;
         scope.lock = declared.lock;
@@ -2466,7 +2475,7 @@ pub const Compiler = struct {
         var owner = if (std.mem.startsWith(u8, path, "::")) blk: {
             rest = path[2..];
             break :blk try scope.pushLoadRootCbase();
-        } else try scope.readVariable("%cref", scope.currentBlock());
+        } else try scope.readVariable(.cref, scope.currentBlock());
         var it = std.mem.splitSequence(u8, rest, "::");
         while (it.next()) |segment| owner = try scope.pushGetConstant(owner, segment);
         return owner;
@@ -2865,7 +2874,7 @@ pub const Compiler = struct {
     }
 
     fn compileCallWrite(cc: *Compiler, scope: *Scope, w: CallWrite) !*Insn {
-        const recv = if (w.receiver) |r| try cc.compileNode(scope, r) else try scope.readVariable("self", scope.currentBlock());
+        const recv = if (w.receiver) |r| try cc.compileNode(scope, r) else try scope.readVariable(.self, scope.currentBlock());
         // `self.m ||= v` may reach a private `m` and `m=`.
         const flags: ir.CallFlags = .{ .self_call = if (w.receiver) |r| c.PM_NODE_TYPE(r) == c.PM_SELF_NODE else true };
 
@@ -2923,7 +2932,7 @@ pub const Compiler = struct {
     }
 
     fn compileInstanceVariableOperatorWriteNode(self: *Compiler, scope: *Scope, node: *const c.pm_instance_variable_operator_write_node_t) !*Insn {
-        const target = try scope.readVariable("self", scope.currentBlock());
+        const target = try scope.readVariable(.self, scope.currentBlock());
         const current_value = try scope.pushInstanceVariableRead(target, self.stringFromId(node.*.name));
         const op = self.stringFromId(node.*.binary_operator);
 
@@ -2934,7 +2943,7 @@ pub const Compiler = struct {
 
     fn compileInstanceVariableOrWriteNode(self: *Compiler, scope: *Scope, node: *const c.pm_instance_variable_or_write_node_t) !*Insn {
         const name = self.stringFromId(node.*.name);
-        const target = try scope.readVariable("self", scope.currentBlock());
+        const target = try scope.readVariable(.self, scope.currentBlock());
         const current = try scope.pushInstanceVariableRead(target, name);
 
         const on_true = try scope.newBlock();
@@ -2968,12 +2977,12 @@ pub const Compiler = struct {
     }
 
     fn compileInstanceVariableReadNode(cc: *Compiler, scope: *Scope, node: *const c.pm_instance_variable_read_node_t) !*Insn {
-        const target = try scope.readVariable("self", scope.currentBlock());
+        const target = try scope.readVariable(.self, scope.currentBlock());
         return try scope.pushInstanceVariableRead(target, cc.stringFromId(node.*.name));
     }
 
     fn compileInstanceVariableWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_instance_variable_write_node_t) !*Insn {
-        const target = try scope.readVariable("self", scope.currentBlock());
+        const target = try scope.readVariable(.self, scope.currentBlock());
         const value = try cc.compileNode(scope, @ptrCast(node.*.value));
         _ = try scope.pushInstanceVariableWrite(target, cc.stringFromId(node.*.name), value);
         return value;
@@ -3051,7 +3060,7 @@ pub const Compiler = struct {
         // Forward this frame's block when the tail is `...`.
         const forwards = (argnode.*.base.flags & c.PM_ARGUMENTS_NODE_FLAGS_CONTAINS_FORWARDING) != 0;
         const block_op: ?*Insn = if (forwards)
-            try scope.readVariable(fwd_block_local, scope.currentBlock())
+            try scope.readVariable(.fwd_block, scope.currentBlock())
         else
             null;
 
@@ -3160,7 +3169,7 @@ pub const Compiler = struct {
     }
 
     fn compileAliasMethodNode(self: *Compiler, scope: *Scope, node: *const c.pm_alias_method_node_t) !*Insn {
-        const cref = try scope.readVariable("%cref", scope.currentBlock());
+        const cref = try scope.readVariable(.cref, scope.currentBlock());
         const new_name = try self.compileNode(scope, node.*.new_name);
         const old_name = try self.compileNode(scope, node.*.old_name);
         try scope.pushAliasMethod(cref, new_name, old_name);
@@ -3243,19 +3252,19 @@ pub const Compiler = struct {
         var depth: u16 = 0;
         while (owning.is_block) : (depth += 1) owning = owning.parent orelse return cc.notImplemented(@ptrCast(node), "a flip-flop in a block with no enclosing method");
 
-        const name = try owning.reserveHiddenLocal();
-        try owning.seedHiddenLocalFalse(name);
+        const slot = try owning.reserveHiddenLocal();
+        try owning.seedHiddenLocalFalse(slot);
 
         // A synthetic SSA variable carries the boolean out of the machine's arms;
         // Braun's phi construction joins them at `done`.
-        const result_var = try std.fmt.allocPrint(scope.arena.allocator(), "%ffres_{d}_{s}", .{ owning.id, name });
+        const result_var = try scope.freshVar();
 
         const on = try scope.newBlock();
         const off = try scope.newBlock();
         const done = try scope.newBlock();
 
         // Dispatch on the current state.
-        const state = try cc.readLocalAt(scope, name, depth);
+        const state = try cc.readSlotAt(scope, slot, depth);
         try scope.pushCond(state, on, off);
         try scope.sealBlock(on);
         try scope.sealBlock(off);
@@ -3271,7 +3280,7 @@ pub const Compiler = struct {
             try scope.sealBlock(turn_off);
 
             scope.setCurrentBlock(turn_off);
-            try cc.writeLocalAt(scope, name, depth, try scope.pushLoadFalse());
+            try cc.writeSlotAt(scope, slot, depth, try scope.pushLoadFalse());
             try scope.writeVariable(result_var, scope.currentBlock(), try scope.pushLoadTrue());
             try scope.pushJump(done);
 
@@ -3298,7 +3307,7 @@ pub const Compiler = struct {
             // Rising edge: turn on. The rising pass is `true`; `..` re-tests the end
             // side the same pass, `...` does not.
             scope.setCurrentBlock(rising);
-            try cc.writeLocalAt(scope, name, depth, try scope.pushLoadTrue());
+            try cc.writeSlotAt(scope, slot, depth, try scope.pushLoadTrue());
             if (two_dot) {
                 const r = try cc.compileNode(scope, cond_r);
                 const re_off = try scope.newBlock();
@@ -3308,7 +3317,7 @@ pub const Compiler = struct {
                 try scope.sealBlock(re_on);
 
                 scope.setCurrentBlock(re_off);
-                try cc.writeLocalAt(scope, name, depth, try scope.pushLoadFalse());
+                try cc.writeSlotAt(scope, slot, depth, try scope.pushLoadFalse());
                 try scope.writeVariable(result_var, scope.currentBlock(), try scope.pushLoadTrue());
                 try scope.pushJump(done);
 
@@ -3714,46 +3723,64 @@ pub const Compiler = struct {
         }
     }
 
-    fn readLocalAt(_: *Compiler, scope: *Scope, name: []const u8, prism_depth: u16) !*Insn {
+    fn readLocalAt(cc: *Compiler, scope: *Scope, id: c.pm_constant_id_t, prism_depth: u16) !*Insn {
         const depth = realDepth(scope, prism_depth);
+        return try cc.readSlotAt(scope, try cc.slotAt(scope, id, depth), depth);
+    }
+
+    fn writeLocalAt(cc: *Compiler, scope: *Scope, id: c.pm_constant_id_t, prism_depth: u16, val: *Insn) !void {
+        const depth = realDepth(scope, prism_depth);
+        try cc.writeSlotAt(scope, try cc.slotAt(scope, id, depth), depth, val);
+    }
+
+    fn slotAt(cc: *Compiler, scope: *Scope, id: c.pm_constant_id_t, depth: u16) !u16 {
+        const owner = scope.ancestor(depth) orelse return noLocalSlot(cc.stringFromId(id), depth);
+        // An eval's enclosing scopes came from another parse, whose ids aren't ours.
+        const slot = if (owner.parser == cc.parser) owner.localSlot(id) else owner.localSlotNamed(cc.stringFromId(id));
+        return slot orelse noLocalSlot(cc.stringFromId(id), depth);
+    }
+
+    /// This scope's own `Var` for the local Prism calls `id`.
+    fn localVar(cc: *Compiler, scope: *Scope, id: c.pm_constant_id_t) !Var {
+        return scope.localVar(id) orelse noLocalSlot(cc.stringFromId(id), 0);
+    }
+
+    /// `depth` counts scopes, `for` bodies included.
+    fn readSlotAt(_: *Compiler, scope: *Scope, slot: u16, depth: u16) !*Insn {
         if (depth == 0) {
             // A captured local lives in the env — read it through this frame's `%ep`
             // so the owner sees the same storage the closure writes. Otherwise SSA.
-            if (scope.isCaptured(name)) {
-                const off = scope.localIndex(name) orelse return noLocalSlot(name, depth);
-                return try scope.pushGetLocal(try scope.readVariable("%ep", scope.currentBlock()), off);
-            }
-            return try scope.readVariable(name, scope.currentBlock());
+            const v = scope.local_vars[slot];
+            if (scope.isCaptured(v))
+                return try scope.pushGetLocal(try scope.readVariable(.ep, scope.currentBlock()), slot);
+            return try scope.readVariable(v, scope.currentBlock());
         }
         // Reaching a local from a nested scope captures it in its owner.
-        try scope.markCapturedAtDepth(name, depth);
-        const offset = scope.localIndexAtDepth(name, depth) orelse return noLocalSlot(name, depth);
-        return try scope.pushGetLocal(try scope.pushGetEp(depth), offset);
+        scope.ancestor(depth).?.markCaptured(slot);
+        return try scope.pushGetLocal(try scope.pushGetEp(depth), slot);
     }
 
-    fn writeLocalAt(cc: *Compiler, scope: *Scope, name: []const u8, prism_depth: u16, val: *Insn) !void {
-        const depth = realDepth(scope, prism_depth);
+    fn writeSlotAt(cc: *Compiler, scope: *Scope, slot: u16, depth: u16, val: *Insn) !void {
         if (depth == 0) {
-            if (scope.isCaptured(name)) {
-                const off = scope.localIndex(name) orelse return noLocalSlot(name, depth);
-                try scope.pushSetLocal(try scope.readVariable("%ep", scope.currentBlock()), off, val);
+            const v = scope.local_vars[slot];
+            if (scope.isCaptured(v)) {
+                try scope.pushSetLocal(try scope.readVariable(.ep, scope.currentBlock()), slot, val);
                 // Reads compiled before the capture was known are SSA, like a loop
                 // header's, and only see the write through its definition.
-                try scope.writeVariable(name, scope.currentBlock(), val);
+                try scope.writeVariable(v, scope.currentBlock(), val);
                 return;
             }
-            try scope.writeVariable(name, scope.currentBlock(), val);
-            try cc.writeThrough(scope, name, val);
+            try scope.writeVariable(v, scope.currentBlock(), val);
+            try cc.writeThrough(scope, v, val);
             return;
         }
-        try scope.markCapturedAtDepth(name, depth);
-        const offset = scope.localIndexAtDepth(name, depth) orelse return noLocalSlot(name, depth);
-        try scope.pushSetLocal(try scope.pushGetEp(depth), offset, val);
+        scope.ancestor(depth).?.markCaptured(slot);
+        try scope.pushSetLocal(try scope.pushGetEp(depth), slot, val);
     }
 
     fn compileLocalVariableOrWriteNode(self: *Compiler, scope: *Scope, node: *const c.pm_local_variable_or_write_node_t) !*Insn {
         // Read the local
-        const local = try self.readLocalAt(scope, self.stringFromId(node.*.name), @intCast(node.*.depth));
+        const local = try self.readLocalAt(scope, node.*.name, @intCast(node.*.depth));
 
         const on_true = try scope.newBlock();
         const on_false = try scope.newBlock();
@@ -3769,7 +3796,7 @@ pub const Compiler = struct {
 
         scope.setCurrentBlock(on_false);
         const rhs = try self.compileNode(scope, node.*.value);
-        try self.writeLocalAt(scope, self.stringFromId(node.*.name), @intCast(node.*.depth), rhs);
+        try self.writeLocalAt(scope, node.*.name, @intCast(node.*.depth), rhs);
         try scope.pushJump(merge);
 
         // Truthy: the existing element carries straight through.
@@ -3785,12 +3812,12 @@ pub const Compiler = struct {
     }
 
     fn compileLocalVariableReadNode(cc: *Compiler, scope: *Scope, node: *const c.pm_local_variable_read_node_t) !*Insn {
-        return try cc.readLocalAt(scope, cc.stringFromId(node.*.name), @intCast(node.*.depth));
+        return try cc.readLocalAt(scope, node.*.name, @intCast(node.*.depth));
     }
 
     fn compileLocalVariableAndWriteNode(self: *Compiler, scope: *Scope, node: *const c.pm_local_variable_and_write_node_t) !*Insn {
         // Read the local
-        const local = try self.readLocalAt(scope, self.stringFromId(node.*.name), @intCast(node.*.depth));
+        const local = try self.readLocalAt(scope, node.*.name, @intCast(node.*.depth));
 
         const on_true = try scope.newBlock();
         const on_false = try scope.newBlock();
@@ -3806,7 +3833,7 @@ pub const Compiler = struct {
 
         scope.setCurrentBlock(on_true);
         const rhs = try self.compileNode(scope, node.*.value);
-        try self.writeLocalAt(scope, self.stringFromId(node.*.name), @intCast(node.*.depth), rhs);
+        try self.writeLocalAt(scope, node.*.name, @intCast(node.*.depth), rhs);
         try scope.pushJump(merge);
 
         scope.setCurrentBlock(on_false);
@@ -3821,7 +3848,7 @@ pub const Compiler = struct {
     }
 
     fn compileLocalVariableOperatorWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_local_variable_operator_write_node_t) !*Insn {
-        const name = cc.stringFromId(node.*.name);
+        const name = node.*.name;
         const depth: u16 = @intCast(node.*.depth);
 
         // Through `readLocalAt`/`writeLocalAt` so a captured local is marked and kept
@@ -3836,16 +3863,16 @@ pub const Compiler = struct {
     /// Mirror a depth-0 assignment into the env area when a landing pad could
     /// observe it. The pad has no predecessors to build a phi from, so memory is
     /// the only place it can find whichever assignment ran last.
-    fn writeThrough(cc: *Compiler, scope: *Scope, name: []const u8, value: *Insn) !void {
+    fn writeThrough(cc: *Compiler, scope: *Scope, v: Var, value: *Insn) !void {
         _ = cc;
         if (scope.handler == null) return;
-        const offset = scope.localIndex(name) orelse return;
+        const offset = scope.slotOf(v) orelse return;
         try scope.pushSetLocal(try scope.pushGetEp(0), offset, value);
     }
 
     fn compileLocalVariableWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_local_variable_write_node_t) !*Insn {
         const out = try cc.compileNode(scope, node.*.value);
-        try cc.writeLocalAt(scope, cc.stringFromId(node.*.name), @intCast(node.*.depth), out);
+        try cc.writeLocalAt(scope, node.*.name, @intCast(node.*.depth), out);
         return out;
     }
 
@@ -3932,7 +3959,7 @@ pub const Compiler = struct {
     }
 
     fn compileConstantReadNode(cc: *Compiler, scope: *Scope, node: *const c.pm_constant_read_node_t) !*Insn {
-        const cref = try scope.readVariable("%cref", scope.currentBlock());
+        const cref = try scope.readVariable(.cref, scope.currentBlock());
         const constant_name = cc.stringFromId(node.*.name);
         return try scope.pushGetConstant(cref, constant_name);
     }
@@ -3946,7 +3973,7 @@ pub const Compiler = struct {
     }
 
     fn compileConstantWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_constant_write_node_t) !*Insn {
-        const cref = try scope.readVariable("%cref", scope.currentBlock());
+        const cref = try scope.readVariable(.cref, scope.currentBlock());
         const constant_name = cc.stringFromId(node.*.name);
         const value = try cc.compileNode(scope, @ptrCast(node.*.value));
         _ = try scope.pushSetConstant(cref, constant_name, value);
@@ -3966,7 +3993,7 @@ pub const Compiler = struct {
     }
 
     fn compileModuleNode(cc: *Compiler, scope: *Scope, node: *const c.pm_module_node_t) !*Insn {
-        const cref = try scope.readVariable("%cref", scope.currentBlock());
+        const cref = try scope.readVariable(.cref, scope.currentBlock());
 
         const path = node.*.constant_path;
         const cbase = switch (c.PM_NODE_TYPE(path)) {
@@ -4119,17 +4146,17 @@ pub const Compiler = struct {
         switch (c.PM_NODE_TYPE(target)) {
             c.PM_LOCAL_VARIABLE_TARGET_NODE => {
                 const t: *const c.pm_local_variable_target_node_t = @ptrCast(@alignCast(target));
-                try self.writeLocalAt(scope, self.stringFromId(t.*.name), @intCast(t.*.depth), value);
+                try self.writeLocalAt(scope, t.*.name, @intCast(t.*.depth), value);
             },
             c.PM_INSTANCE_VARIABLE_TARGET_NODE => {
                 const t: *const c.pm_instance_variable_target_node_t = @ptrCast(@alignCast(target));
                 const name = self.stringFromId(t.*.name);
-                const obj = try scope.readVariable("self", scope.currentBlock());
+                const obj = try scope.readVariable(.self, scope.currentBlock());
                 _ = try scope.pushInstanceVariableWrite(obj, name, value);
             },
             c.PM_CONSTANT_TARGET_NODE => {
                 const t: *const c.pm_constant_target_node_t = @ptrCast(@alignCast(target));
-                const cref = try scope.readVariable("%cref", scope.currentBlock());
+                const cref = try scope.readVariable(.cref, scope.currentBlock());
                 const constant_name = self.stringFromId(t.*.name);
                 _ = try scope.pushSetConstant(cref, constant_name, value);
             },
@@ -4138,9 +4165,9 @@ pub const Compiler = struct {
             // is the same write either way.
             c.PM_REQUIRED_PARAMETER_NODE => {
                 const t: *const c.pm_required_parameter_node_t = @ptrCast(@alignCast(target));
-                const name = self.stringFromId(t.*.name);
-                try scope.writeVariable(name, scope.currentBlock(), value);
-                try self.writeThrough(scope, name, value);
+                const v = try self.localVar(scope, t.*.name);
+                try scope.writeVariable(v, scope.currentBlock(), value);
+                try self.writeThrough(scope, v, value);
             },
             // `a[i] = v` as a target. The receiver and the indexes were evaluated
             // before the right-hand side; all that is left is the store.
@@ -4396,7 +4423,7 @@ pub const Compiler = struct {
 
     fn compileSingletonClassNode(self: *Compiler, scope: *Scope, node: *const c.pm_singleton_class_node_t) !*Insn {
         const singleton_of = try self.compileNode(scope, @ptrCast(node.*.expression));
-        const cref = try scope.readVariable("%cref", scope.currentBlock());
+        const cref = try scope.readVariable(.cref, scope.currentBlock());
 
         // A `def` in here is a singleton method, whose self is not an instance of
         // the class around it.
@@ -4456,12 +4483,10 @@ pub const Compiler = struct {
     }
 
     fn reloadCapturedForBackEdge(_: *Compiler, scope: *Scope) !void {
-        var names = scope.captured.keyIterator();
-        while (names.next()) |name| {
-            const off = scope.localIndex(name.*) orelse continue;
-            if (!scope.hasDef(name.*)) continue;
-            const env = try scope.readVariable("%ep", scope.currentBlock());
-            try scope.writeVariable(name.*, scope.currentBlock(), try scope.pushGetLocal(env, off));
+        for (scope.local_vars, 0..) |v, off| {
+            if (!scope.isCaptured(v) or !scope.hasDef(v)) continue;
+            const env = try scope.readVariable(.ep, scope.currentBlock());
+            try scope.writeVariable(v, scope.currentBlock(), try scope.pushGetLocal(env, @intCast(off)));
         }
     }
 

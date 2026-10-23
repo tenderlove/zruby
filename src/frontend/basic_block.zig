@@ -52,6 +52,7 @@ pub const BasicBlock = struct {
     landing_pad: bool = false,
     // Nothing reaches it. Decided by `Scope.sealBlock`, once the predecessors are final.
     dead: bool = false,
+    defs: std.ArrayList(?*Insn) = .empty,
 
     pub const DepthFirstIterator = struct {
         seen: BitMap,
@@ -370,6 +371,7 @@ pub const BasicBlock = struct {
             @as(*ir.InstructionListNode, @fieldParentPtr("node", insn)).data.deinit(alloc);
         }
         self.predecessors.deinit(alloc);
+        self.defs.deinit(alloc);
         alloc.destroy(self);
     }
 };

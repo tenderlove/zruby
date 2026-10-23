@@ -7,6 +7,8 @@ const interpreter = @import("interpreter.zig");
 const ir = @import("../../frontend/ir.zig");
 const Insn = ir.InstructionListNode;
 const Scope = @import("../../frontend/scope.zig").Scope;
+const Var = @import("../../frontend/scope.zig").Var;
+const Local = @import("../../frontend/scope.zig").Local;
 const BasicBlock = @import("../../frontend/basic_block.zig").BasicBlock;
 const function_mod = @import("../../frontend/function.zig");
 const Function = function_mod.Function;
@@ -116,7 +118,7 @@ const Lifter = struct {
     /// See `init`.
     inherit: []?BlockMap.Id,
 
-    names: [][]const u8,
+    vars: []const Var,
     slots: lir.Slot,
     argc: u16,
 
@@ -212,7 +214,7 @@ const Lifter = struct {
             .preds_seen = preds_seen,
             .sealed = sealed,
             .inherit = inherit,
-            .names = try locationNames(arena, slots, argc),
+            .vars = try locationVars(arena, scope, slots, argc),
             .slots = slots,
             .argc = argc,
             .file = file,
@@ -257,7 +259,7 @@ const Lifter = struct {
             } else {
                 // `back = argc - index + 1`, the offset `homeOf` gives an overflow
                 // parameter and the one `ldrarg` reads it back at.
-                try self.writeName(0, self.incomingName(@intCast(self.argc - i + 1)), param);
+                try self.writeVar(0, self.incomingVar(@intCast(self.argc - i + 1)), param);
             }
         }
 
@@ -387,10 +389,9 @@ const Lifter = struct {
         const from = self.hir_blocks[region_block].predecessors.items[0];
 
         const needed = try self.padNeeds(pad);
-        for (self.names, 0..) |name, loc| {
+        for (self.vars, 0..) |v, loc| {
             if (!needed[loc]) continue;
-            const v = try self.scope.readVariable(name, from);
-            try self.scope.writeVariable(name, self.hir_blocks[pad], v);
+            try self.scope.writeVariable(v, self.hir_blocks[pad], try self.scope.readVariable(v, from));
         }
     }
 
@@ -406,7 +407,7 @@ const Lifter = struct {
     /// region, or the pad could read garbage — so reading it at `from` resolves.
     fn padNeeds(self: *Lifter, pad: BlockMap.Id) ![]bool {
         const n = self.blocks.count();
-        const width = self.names.len;
+        const width = self.vars.len;
 
         // Closed under successors, so nothing needs a live-out from outside it.
         const in_set = try self.arena.alloc(bool, n);
@@ -533,9 +534,9 @@ const Lifter = struct {
     fn copy(self: *Lifter, b: BlockMap.Id, insn: LirInsn) !void {
         switch (insn) {
             .mov => |x| try self.write(b, x.dst, try self.read(b, x.src)),
-            .ldrslot => |x| try self.write(b, x.dst, try self.readName(b, self.slotName(x.slot))),
-            .strslot => |x| try self.writeName(b, self.slotName(x.slot), try self.read(b, x.src)),
-            .ldrarg => |x| try self.write(b, x.dst, try self.readName(b, self.incomingName(x.back))),
+            .ldrslot => |x| try self.write(b, x.dst, try self.readVar(b, self.slotVar(x.slot))),
+            .strslot => |x| try self.writeVar(b, self.slotVar(x.slot), try self.read(b, x.src)),
+            .ldrarg => |x| try self.write(b, x.dst, try self.readVar(b, self.incomingVar(x.back))),
             .pushregs => |x| {
                 var m = x.mask;
                 while (m != 0) : (m &= m - 1) {
@@ -848,30 +849,30 @@ const Lifter = struct {
 
     // --- locations -------------------------------------------------------------
 
-    fn slotName(self: *const Lifter, slot: lir.Slot) []const u8 {
-        return self.names[lir.total_regs + slot];
+    fn slotVar(self: *const Lifter, slot: lir.Slot) Var {
+        return self.vars[lir.total_regs + slot];
     }
 
-    fn incomingName(self: *const Lifter, back: u16) []const u8 {
-        return self.names[lir.total_regs + self.slots + (back - 1)];
+    fn incomingVar(self: *const Lifter, back: u16) Var {
+        return self.vars[lir.total_regs + self.slots + (back - 1)];
     }
 
     fn read(self: *Lifter, b: BlockMap.Id, reg: lir.Reg) !*Insn {
         if (self.killed[reg]) return Error.ReadClobbered;
-        return try self.readName(b, self.names[reg]);
+        return try self.readVar(b, self.vars[reg]);
     }
 
-    fn readName(self: *Lifter, b: BlockMap.Id, name: []const u8) !*Insn {
-        return (try self.scope.readVariable(name, self.hir_blocks[b])).resolve();
+    fn readVar(self: *Lifter, b: BlockMap.Id, v: Var) !*Insn {
+        return (try self.scope.readVariable(v, self.hir_blocks[b])).resolve();
     }
 
     fn write(self: *Lifter, b: BlockMap.Id, reg: lir.Reg, value: *Insn) !void {
         self.killed[reg] = false;
-        try self.writeName(b, self.names[reg], value);
+        try self.writeVar(b, self.vars[reg], value);
     }
 
-    fn writeName(self: *Lifter, b: BlockMap.Id, name: []const u8, value: *Insn) !void {
-        try self.scope.writeVariable(name, self.hir_blocks[b], value);
+    fn writeVar(self: *Lifter, b: BlockMap.Id, v: Var, value: *Insn) !void {
+        try self.scope.writeVariable(v, self.hir_blocks[b], value);
     }
 
     fn killRegisters(self: *Lifter, mask: regalloc.RegSet) void {
@@ -892,10 +893,10 @@ const Lifter = struct {
 /// rather than a slot number.
 fn restoreLocals(scope: *Scope, rt: *Runtime, iseq: *RISeq) !void {
     const arena = scope.arena.allocator();
-    const names = try arena.alloc([]const u8, iseq.local_len);
+    const locals = try arena.alloc(Local, iseq.local_len);
     // `id2name` hands back the symbol table's copy, which outlives the function.
-    for (iseq.localIds(), names) |id, *name| name.* = rt.id2name(id);
-    scope.locals = names;
+    for (iseq.localIds(), locals) |id, *l| l.* = .{ .name = rt.id2name(id) };
+    try scope.appendLocals(locals);
     scope.locals_in_env = iseq.locals_in_env;
     scope.exposes_locals = iseq.exposes_locals;
 
@@ -977,21 +978,13 @@ fn locationsRead(insn: LirInsn) Locations {
     return out;
 }
 
-/// One name per location, in a single table: registers, then frame slots, then
-/// incoming argument slots. Braun keys on names, so these stand in for the Ruby
-/// locals a compile would have had.
-fn locationNames(arena: std.mem.Allocator, slots: lir.Slot, argc: u16) ![][]const u8 {
-    const total = lir.total_regs + @as(usize, slots) + argc;
-    const names = try arena.alloc([]const u8, total);
-    for (names, 0..) |*name, i| {
-        name.* = if (i < lir.total_regs)
-            try std.fmt.allocPrint(arena, "%r{d}", .{i})
-        else if (i < lir.total_regs + slots)
-            try std.fmt.allocPrint(arena, "%s{d}", .{i - lir.total_regs})
-        else
-            try std.fmt.allocPrint(arena, "%in{d}", .{i - lir.total_regs - slots});
-    }
-    return names;
+/// One variable per location, in a single table: registers, then frame slots,
+/// then incoming argument slots. They stand in for the Ruby locals a compile
+/// would have had.
+fn locationVars(arena: std.mem.Allocator, scope: *Scope, slots: lir.Slot, argc: u16) ![]const Var {
+    const vars = try arena.alloc(Var, lir.total_regs + @as(usize, slots) + argc);
+    for (vars) |*v| v.* = try scope.freshVar();
+    return vars;
 }
 
 const testing = std.testing;

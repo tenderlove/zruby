@@ -19,11 +19,33 @@ const rbs = @import("rbs.zig");
 
 const prism_c = @import("prism_c");
 
+/// Variable type for Braun construction. Either a Ruby local from source, or
+/// one the compiler generates.
+pub const Var = enum(u32) {
+    self,
+    cref,
+    ep,
+    fwd_block,
+    _,
+
+    const fixed = @typeInfo(Var).@"enum".field_names.len;
+};
+
+pub const Local = struct {
+    name: []const u8,
+    /// Prism's constant id for the name, 0 for a local no parse named.
+    id: prism_c.pm_constant_id_t = 0,
+};
+
 pub const Scope = struct {
-    /// Per-local defs, keyed by source name (interned upstream) then block.
-    /// Outer StringHashMap handles content-based string hashing; inner
-    /// AutoHashMap uses block pointer identity.
-    const DefMap = std.StringHashMapUnmanaged(std.AutoHashMapUnmanaged(*BasicBlock, *Insn));
+    const VarInfo = struct {
+        defined: bool = false,
+        /// The env slot, when this is one of `locals`.
+        slot: ?u16 = null,
+        captured: bool = false,
+    };
+
+    const PendingPhi = struct { v: Var, phi: *Insn };
 
     /// Compile-time loop context. `break` jumps to `break_target` and
     /// `next` jumps to `next_target`. `break_var` is a fake-local that
@@ -40,7 +62,7 @@ pub const Scope = struct {
     pub const LoopFrame = struct {
         next_target: *BasicBlock,
         break_target: *BasicBlock,
-        break_var: []const u8,
+        break_var: Var,
         value_break: bool = false,
         /// The height of `rescue_saved` when this loop opened. A `break` or `next`
         /// leaves every `rescue` region opened above it, so it has to put back the
@@ -69,20 +91,31 @@ pub const Scope = struct {
 
     insn_id: usize = 0,
     block_name: usize = 0,
-    loop_var_seq: u32 = 0,
     id: u32,
     name: []const u8,
-    /// This scope's Ruby locals, in the order Prism lists them
+    /// This scope's Ruby locals in env-slot order, the order Prism lists them.
+    /// `local_ids` and `local_vars` run parallel to it.
     locals: []const []const u8 = &.{},
-    captured: std.StringHashMapUnmanaged(void) = .empty,
+    local_ids: []const prism_c.pm_constant_id_t = &.{},
+    local_vars: []const Var = &.{},
+    /// The parse `local_ids` come from, null when nothing parsed this scope.
+    parser: ?*const prism_c.pm_parser_t = null,
+    any_captured: bool = false,
     arity: function.Arity = .{},
-    /// Track locals so we can forward all to a bare super
+    /// Track locals so we can forward all to a bare super. The `_vars` run
+    /// parallel to the `_names`.
     required_names: []const []const u8 = &.{},
     optional_names: []const []const u8 = &.{},
     rest_name: ?[]const u8 = null,
     kwrest_name: ?[]const u8 = null,
     post_names: []const []const u8 = &.{},
     kw_names: []const []const u8 = &.{},
+    required_vars: []const Var = &.{},
+    optional_vars: []const Var = &.{},
+    rest_var: ?Var = null,
+    kwrest_var: ?Var = null,
+    post_vars: []const Var = &.{},
+    kw_vars: []const Var = &.{},
     is_block: bool = false,
     is_method: bool = false,
     /// The atoms the entry guard on `self` asserts. See `Function.self_types`.
@@ -127,8 +160,8 @@ pub const Scope = struct {
     entry_block: *BasicBlock,
     current_block: *BasicBlock,
     blocks: std.ArrayList(*BasicBlock),
-    currentDef: DefMap,
-    incomplete_phis: std.AutoHashMapUnmanaged(*BasicBlock, std.StringHashMapUnmanaged(*Insn)) = .empty,
+    vars: std.ArrayList(VarInfo) = .empty,
+    incomplete_phis: std.AutoHashMapUnmanaged(*BasicBlock, std.ArrayList(PendingPhi)) = .empty,
     loop_stack: std.ArrayList(LoopFrame) = .empty,
     rescue_saved: std.ArrayList(*Insn) = .empty,
     retry_stack: std.ArrayList(RetryTarget) = .empty,
@@ -145,10 +178,11 @@ pub const Scope = struct {
         return Function.reversePostOrder(self.allocator, self.entry_block, self.block_name);
     }
 
-    pub fn writeVariable(self: *Scope, name: []const u8, block: *BasicBlock, value: *Insn) !void {
-        const gop = try self.currentDef.getOrPut(self.allocator, name);
-        if (!gop.found_existing) gop.value_ptr.* = .empty;
-        try gop.value_ptr.put(self.allocator, block, value);
+    pub fn writeVariable(self: *Scope, v: Var, block: *BasicBlock, value: *Insn) !void {
+        const i = @intFromEnum(v);
+        if (i >= block.defs.items.len) try block.defs.appendNTimes(self.allocator, null, i + 1 - block.defs.items.len);
+        block.defs.items[i] = value;
+        self.info(v).defined = true;
     }
 
     fn tryRemoveTrivialPhi(phi: *Insn) !*Insn {
@@ -170,16 +204,16 @@ pub const Scope = struct {
         return target;
     }
 
-    fn addPhiOperands(self: *Scope, name: []const u8, block: *BasicBlock, phi: *Insn) !*Insn {
+    fn addPhiOperands(self: *Scope, v: Var, block: *BasicBlock, phi: *Insn) !*Insn {
         for (block.predecessors.items) |pred| {
-            const operand = try self.readVariable(name, pred);
+            const operand = try self.readVariable(v, pred);
             try phi.data.phi.params.append(self.allocator, operand);
         }
         std.debug.assert(phi.data.phi.params.items.len > 0);
         return try tryRemoveTrivialPhi(phi);
     }
 
-    fn readVariableRecursive(self: *Scope, name: []const u8, block: *BasicBlock) error{OutOfMemory}!*Insn {
+    fn readVariableRecursive(self: *Scope, v: Var, block: *BasicBlock) error{OutOfMemory}!*Insn {
         var val: *Insn = undefined;
 
         if (!block.sealed) {
@@ -187,10 +221,10 @@ pub const Scope = struct {
             val = try self.newPhiAtStart(block);
             const outer = try self.incomplete_phis.getOrPut(self.allocator, block);
             if (!outer.found_existing) outer.value_ptr.* = .empty;
-            try outer.value_ptr.put(self.allocator, name, val);
+            try outer.value_ptr.append(self.allocator, .{ .v = v, .phi = val });
         } else if (block.predecessors.items.len == 1) {
             // Common case of 1 predecessor
-            val = try self.readVariable(name, block.predecessors.items[0]);
+            val = try self.readVariable(v, block.predecessors.items[0]);
         } else if (block.predecessors.items.len == 0) {
             if (!block.dead) unreachable;
             // Nothing runs this, so any value will do.
@@ -199,27 +233,23 @@ pub const Scope = struct {
         } else {
             // Break potential cycles with operandless phi
             val = try self.newPhiAtStart(block);
-            try self.writeVariable(name, block, val);
-            val = try self.addPhiOperands(name, block, val);
+            try self.writeVariable(v, block, val);
+            val = try self.addPhiOperands(v, block, val);
         }
 
-        try self.writeVariable(name, block, val);
+        try self.writeVariable(v, block, val);
         return val;
     }
 
-    pub fn readVariable(self: *Scope, name: []const u8, block: *BasicBlock) error{OutOfMemory}!*Insn {
-        if (self.currentDef.getPtr(name)) |inner| {
-            if (inner.get(block)) |v|
-                return v
-            else
-                return try self.readVariableRecursive(name, block);
-        } else {
-            @panic("FIXME");
-        }
+    pub fn readVariable(self: *Scope, v: Var, block: *BasicBlock) error{OutOfMemory}!*Insn {
+        if (!self.hasDef(v)) @panic("FIXME");
+        const i = @intFromEnum(v);
+        if (i < block.defs.items.len) if (block.defs.items[i]) |def| return def;
+        return try self.readVariableRecursive(v, block);
     }
 
     pub fn readSelf(self: *Scope) !*Insn {
-        return try self.readVariable("self", self.currentBlock());
+        return try self.readVariable(.self, self.currentBlock());
     }
 
     pub fn insnCount(self: *Scope) usize {
@@ -318,6 +348,7 @@ pub const Scope = struct {
         const blocks = order.numbered.blocks;
 
         try spill_captured.run(self, order.numbered);
+        for (self.blocks.items) |block| block.defs.clearAndFree(self.allocator);
 
         // Drop blocks unreachable from the entry, detaching each dead block from
         // its live successors and dropping the matching phi operands. Takes
@@ -540,7 +571,7 @@ pub const Scope = struct {
     }
 
     // For hidden flip flop locals
-    pub fn seedHiddenLocalFalse(self: *Scope, name: []const u8) !void {
+    pub fn seedHiddenLocalFalse(self: *Scope, slot: u16) !void {
         const val = try self.makeInsn(.{ .loadfalse = .{} });
         const eb = self.entry_block;
         if (eb.isTerminated()) {
@@ -548,53 +579,112 @@ pub const Scope = struct {
         } else {
             eb.insns.append(&val.node);
         }
-        try self.writeVariable(name, eb, val);
+        try self.writeVariable(self.local_vars[slot], eb, val);
     }
 
-    pub fn reserveHiddenLocal(self: *Scope) ![]const u8 {
-        const name = try std.fmt.allocPrint(self.arena.allocator(), "%ff{d}", .{self.locals.len});
-        const grown = try self.arena.allocator().alloc([]const u8, self.locals.len + 1);
-        @memcpy(grown[0..self.locals.len], self.locals);
-        grown[self.locals.len] = name;
-        self.locals = grown;
+    /// A new env-resident local no source names, returning its slot.
+    pub fn reserveHiddenLocal(self: *Scope) !u16 {
+        const slot: u16 = @intCast(self.locals.len);
+        const name = try std.fmt.allocPrint(self.arena.allocator(), "%ff{d}", .{slot});
+        try self.appendLocals(&.{.{ .name = name }});
         self.locals_in_env = true;
-        return name;
+        return slot;
     }
 
-    /// This local's env-slot index, or null if it is not in this scope's table.
-    pub fn localIndex(self: *Scope, name: []const u8) ?u16 {
+    /// Give the scope `more` locals after the ones it has, each a fresh `Var`.
+    pub fn appendLocals(self: *Scope, more: []const Local) !void {
+        const arena = self.arena.allocator();
+        const n = self.locals.len + more.len;
+        const names = try arena.alloc([]const u8, n);
+        const ids = try arena.alloc(prism_c.pm_constant_id_t, n);
+        const vars = try arena.alloc(Var, n);
+        @memcpy(names[0..self.locals.len], self.locals);
+        @memcpy(ids[0..self.locals.len], self.local_ids);
+        @memcpy(vars[0..self.locals.len], self.local_vars);
+        for (more, self.locals.len..) |l, slot| {
+            names[slot] = l.name;
+            ids[slot] = l.id;
+            vars[slot] = try self.freshVar();
+            self.info(vars[slot]).slot = @intCast(slot);
+        }
+        self.locals = names;
+        self.local_ids = ids;
+        self.local_vars = vars;
+    }
+
+    pub fn freshVar(self: *Scope) !Var {
+        try self.vars.append(self.allocator, .{});
+        return @enumFromInt(self.vars.items.len - 1);
+    }
+
+    pub fn varCount(self: *Scope) usize {
+        return self.vars.items.len;
+    }
+
+    fn info(self: *Scope, v: Var) *VarInfo {
+        return &self.vars.items[@intFromEnum(v)];
+    }
+
+    /// The env slot of the local Prism calls `id`, or null if it is not this scope's.
+    pub fn localSlot(self: *Scope, id: prism_c.pm_constant_id_t) ?u16 {
+        assert(id != 0);
+        return @intCast(std.mem.findScalar(prism_c.pm_constant_id_t, self.local_ids, id) orelse return null);
+    }
+
+    pub fn localSlotNamed(self: *Scope, name: []const u8) ?u16 {
         for (self.locals, 0..) |l, i| {
             if (std.mem.eql(u8, l, name)) return @intCast(i);
         }
         return null;
     }
 
-    /// The env-slot index of `name` in the scope `depth` levels out, or null if
-    /// the chain is too short or the name is absent there.
-    pub fn localIndexAtDepth(self: *Scope, name: []const u8, depth: u16) ?u16 {
+    pub fn localVar(self: *Scope, id: prism_c.pm_constant_id_t) ?Var {
+        return self.local_vars[self.localSlot(id) orelse return null];
+    }
+
+    /// The env slot `v` lives in, when it is a local.
+    pub fn slotOf(self: *Scope, v: Var) ?u16 {
+        return self.info(v).slot;
+    }
+
+    /// The scope `depth` levels out, or null if the chain is too short.
+    pub fn ancestor(self: *Scope, depth: u16) ?*Scope {
         var s: *Scope = self;
-        var d: u16 = depth;
-        while (d > 0) : (d -= 1) {
-            s = s.parent orelse return null;
+        for (0..depth) |_| s = s.parent orelse return null;
+        return s;
+    }
+
+    /// A nested scope reaching this local means it is captured, so its owner
+    /// keeps it env-resident.
+    pub fn markCaptured(self: *Scope, slot: u16) void {
+        self.info(self.local_vars[slot]).captured = true;
+        self.any_captured = true;
+    }
+
+    pub fn markAllCaptured(self: *Scope) void {
+        for (0..self.locals.len) |slot| self.markCaptured(@intCast(slot));
+    }
+
+    pub fn isCaptured(self: *Scope, v: Var) bool {
+        return self.info(v).captured;
+    }
+
+    pub fn hasDef(self: *Scope, v: Var) bool {
+        return self.info(v).defined;
+    }
+
+    /// The parameter `name` names, as `rbs.Shape` lists them.
+    pub fn paramVar(self: *Scope, name: []const u8) ?Var {
+        const lists = .{
+            .{ self.required_names, self.required_vars },
+            .{ self.optional_names, self.optional_vars },
+            .{ self.post_names, self.post_vars },
+            .{ self.kw_names, self.kw_vars },
+        };
+        inline for (lists) |l| {
+            for (l[0], l[1]) |n, v| if (std.mem.eql(u8, n, name)) return v;
         }
-        return s.localIndex(name);
-    }
-
-    /// A nested scope reaching `name` at `depth` means the scope `depth` levels out
-    /// owns a captured local — mark it there so its owner keeps it env-resident.
-    pub fn markCapturedAtDepth(self: *Scope, name: []const u8, depth: u16) !void {
-        var s: *Scope = self;
-        var d: u16 = depth;
-        while (d > 0) : (d -= 1) s = s.parent orelse return;
-        try s.captured.put(s.allocator, name, {});
-    }
-
-    pub fn isCaptured(self: *Scope, name: []const u8) bool {
-        return self.captured.contains(name);
-    }
-
-    pub fn hasDef(self: *Scope, name: []const u8) bool {
-        return self.currentDef.getPtr(name) != null;
+        return null;
     }
 
     pub fn pushJump(self: *Scope, target: *BasicBlock) !void {
@@ -861,22 +951,17 @@ pub const Scope = struct {
         return self.current_block;
     }
 
-    /// Enter a loop context. Returns the frame's `break_var` name so the
-    /// caller can seed it into the natural cond-false predecessor.
-    pub fn pushLoopFrame(self: *Scope, next_target: *BasicBlock, break_target: *BasicBlock) ![]const u8 {
-        const name = try std.fmt.allocPrint(
-            self.arena.allocator(),
-            "__break_{d}",
-            .{self.loop_var_seq},
-        );
-        self.loop_var_seq += 1;
+    /// Enter a loop context. Returns the frame's `break_var` so the caller can
+    /// seed it into the natural cond-false predecessor.
+    pub fn pushLoopFrame(self: *Scope, next_target: *BasicBlock, break_target: *BasicBlock) !Var {
+        const v = try self.freshVar();
         try self.loop_stack.append(self.allocator, .{
             .next_target = next_target,
             .break_target = break_target,
-            .break_var = name,
+            .break_var = v,
             .rescue_floor = self.rescue_saved.items.len,
         });
-        return name;
+        return v;
     }
 
     pub fn popLoopFrame(self: *Scope) void {
@@ -910,9 +995,8 @@ pub const Scope = struct {
         } else true;
 
         if (self.incomplete_phis.getPtr(block)) |inner| {
-            var it = inner.iterator();
-            while (it.next()) |entry| {
-                _ = try self.addPhiOperands(entry.key_ptr.*, block, entry.value_ptr.*);
+            for (inner.items) |entry| {
+                _ = try self.addPhiOperands(entry.v, block, entry.phi);
             }
             inner.deinit(self.allocator);
             _ = self.incomplete_phis.remove(block);
@@ -927,7 +1011,7 @@ pub const Scope = struct {
         return node;
     }
 
-    pub fn init(alloc: std.mem.Allocator, id: u32, name: []const u8, parent: ?*Scope, locals: []const []const u8) !*Scope {
+    pub fn init(alloc: std.mem.Allocator, id: u32, name: []const u8, parent: ?*Scope, locals: []const Local) !*Scope {
         const scope = try alloc.create(Scope);
 
         const entry_block = try BasicBlock.initBlock(alloc, 0, true);
@@ -936,7 +1020,6 @@ pub const Scope = struct {
             .id = id,
             .name = name,
             .parent = parent,
-            .currentDef = .empty,
             .blocks = .empty,
             .allocator = alloc,
             .entry_block = entry_block,
@@ -944,21 +1027,21 @@ pub const Scope = struct {
             .arena = std.heap.ArenaAllocator.init(alloc),
         };
 
-        scope.locals = try scope.arena.allocator().dupe([]const u8, locals);
-
         // Invariant: `self.blocks` owns every block including the entry.
         // `Scope.deinit` frees each block from this list.
         try scope.blocks.append(alloc, entry_block);
 
         scope.block_name += 1;
 
+        errdefer scope.deinit();
+        try scope.vars.appendNTimes(alloc, .{}, Var.fixed);
+        try scope.appendLocals(locals);
+
         return scope;
     }
 
     pub fn deinit(self: *Scope) void {
-        var cd_it = self.currentDef.iterator();
-        while (cd_it.next()) |entry| entry.value_ptr.deinit(self.allocator);
-        self.currentDef.deinit(self.allocator);
+        self.vars.deinit(self.allocator);
 
         // On the success path sealBlock has drained these, and `cfg()` asserts
         // as much. On an error path they may still hold entries, so drain the
@@ -971,7 +1054,6 @@ pub const Scope = struct {
         self.ensure_stack.deinit(self.allocator);
         self.rescue_saved.deinit(self.allocator);
         self.retry_stack.deinit(self.allocator);
-        self.captured.deinit(self.allocator);
 
         // Blocks and children are typically owned by a CFG at this point
         // (both moved out via toOwnedSlice in `cfg()`), leaving empty
