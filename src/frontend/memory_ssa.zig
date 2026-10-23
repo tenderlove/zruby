@@ -721,31 +721,31 @@ pub fn eliminateRedundantLoads(
 // Tests
 // -------------------------------------------------------------------------
 
-/// Builds MemorySSA over `scope`'s CFG as constructed, before `cfg()` simplifies it.
-fn testBuild(alloc: std.mem.Allocator, scope: anytype) !MemorySsa {
-    const Function = @import("function.zig").Function;
-    const rpo = try Function.reversePostOrder(alloc, scope.entry_block);
-    defer alloc.free(rpo);
-    return build(alloc, .number(rpo));
+const Scope = @import("scope.zig").Scope;
+
+fn testBuild(alloc: std.mem.Allocator, func: anytype) !MemorySsa {
+    return build(alloc, .number(func.blocks));
 }
 
 test "Scope: basic local variable store-load memory tracking" {
     const alloc = std.testing.allocator;
-    const Scope = @import("scope.zig").Scope;
 
     const scope = try Scope.init(alloc, 0, "test", null, &.{});
     const ep = try scope.pushGetEp(0);
     const val1 = try scope.pushLoadi(42);
     try scope.pushSetLocal(ep, 0, val1);
-    const read1 = try scope.pushGetLocal(ep, 0);
+    // A second `getep` may name the same frame, but not provably, so the load
+    // is not forwarded and survives into the simplified CFG.
+    const ep2 = try scope.pushGetEp(0);
+    const read1 = try scope.pushGetLocal(ep2, 0);
     _ = try scope.pushLeave(read1);
     try scope.sealBlock(scope.currentBlock());
 
-    var mssa = try testBuild(alloc, scope);
-    defer mssa.deinit();
-
     const f = try scope.cfg(alloc);
     defer f.deinit();
+
+    var mssa = try testBuild(alloc, f);
+    defer mssa.deinit();
 
     const read_access = mssa.accessFor(read1);
     try std.testing.expect(read_access != null);
@@ -761,7 +761,6 @@ test "Scope: basic local variable store-load memory tracking" {
 
 test "eliminateRedundantLoads: the pipeline forwards a store value to a later load" {
     const alloc = std.testing.allocator;
-    const Scope = @import("scope.zig").Scope;
 
     const scope = try Scope.init(alloc, 0, "test", null, &.{});
     const ep = try scope.pushGetEp(0);
@@ -781,11 +780,11 @@ test "eliminateRedundantLoads: the pipeline forwards a store value to a later lo
 
 test "Scope: memory phi constructed on-the-fly for diamond branches" {
     const alloc = std.testing.allocator;
-    const Scope = @import("scope.zig").Scope;
 
     const scope = try Scope.init(alloc, 0, "test", null, &.{});
     const ep = try scope.pushGetEp(0);
-    const cond_val = try scope.pushLoadTrue();
+    try scope.pushSetLocal(ep, 0, try scope.pushLoadi(1));
+    const cond_val = try scope.pushGetGlobalVariable("$c");
 
     const b_then = try scope.newBlock();
     const b_else = try scope.newBlock();
@@ -812,11 +811,11 @@ test "Scope: memory phi constructed on-the-fly for diamond branches" {
     _ = try scope.pushLeave(read);
     try scope.sealBlock(b_exit);
 
-    var mssa = try testBuild(alloc, scope);
-    defer mssa.deinit();
-
     const f = try scope.cfg(alloc);
     defer f.deinit();
+
+    var mssa = try testBuild(alloc, f);
+    defer mssa.deinit();
 
     const read_access = mssa.accessFor(read);
     try std.testing.expect(read_access != null);
@@ -827,10 +826,10 @@ test "Scope: memory phi constructed on-the-fly for diamond branches" {
 
 test "Scope: loop header phi captures pre-loop and back-edge memory versions" {
     const alloc = std.testing.allocator;
-    const Scope = @import("scope.zig").Scope;
 
     const scope = try Scope.init(alloc, 0, "test", null, &.{});
     const ep = try scope.pushGetEp(0);
+    try scope.pushSetLocal(ep, 0, try scope.pushLoadi(1));
 
     const b_header = try scope.newBlock();
     const b_body = try scope.newBlock();
@@ -841,7 +840,7 @@ test "Scope: loop header phi captures pre-loop and back-edge memory versions" {
 
     // header
     scope.setCurrentBlock(b_header);
-    const cond_val = try scope.pushLoadTrue();
+    const cond_val = try scope.pushGetGlobalVariable("$c");
     try scope.pushCond(cond_val, b_body, b_exit);
 
     // body
@@ -860,11 +859,11 @@ test "Scope: loop header phi captures pre-loop and back-edge memory versions" {
     _ = try scope.pushLeave(exit_read);
     try scope.sealBlock(b_exit);
 
-    var mssa = try testBuild(alloc, scope);
-    defer mssa.deinit();
-
     const f = try scope.cfg(alloc);
     defer f.deinit();
+
+    var mssa = try testBuild(alloc, f);
+    defer mssa.deinit();
 
     const read_access = mssa.accessFor(exit_read);
     try std.testing.expect(read_access != null);
@@ -875,7 +874,6 @@ test "Scope: loop header phi captures pre-loop and back-edge memory versions" {
 
 test "Scope: a call clobbers the env chain so loads do not forward across it" {
     const alloc = std.testing.allocator;
-    const Scope = @import("scope.zig").Scope;
 
     const scope = try Scope.init(alloc, 0, "test", null, &.{});
     const ep = try scope.pushGetEp(0);
@@ -890,11 +888,11 @@ test "Scope: a call clobbers the env chain so loads do not forward across it" {
     _ = try scope.pushLeave(read);
     try scope.sealBlock(scope.currentBlock());
 
-    var mssa = try testBuild(alloc, scope);
-    defer mssa.deinit();
-
     const f = try scope.cfg(alloc);
     defer f.deinit();
+
+    var mssa = try testBuild(alloc, f);
+    defer mssa.deinit();
 
     // The load's reaching def is the call, not the setlocal, so the pipeline must
     // NOT forward it: the getlocal survives unaliased.
@@ -908,7 +906,6 @@ test "Scope: a call clobbers the env chain so loads do not forward across it" {
 
 test "forwarding: an ivar store reaches the load right after it" {
     const alloc = std.testing.allocator;
-    const Scope = @import("scope.zig").Scope;
 
     const scope = try Scope.init(alloc, 0, "test", null, &.{});
     const recv = try scope.pushLoadi(0);
@@ -926,7 +923,6 @@ test "forwarding: an ivar store reaches the load right after it" {
 
 test "forwarding: the walk steps over a store to a different ivar" {
     const alloc = std.testing.allocator;
-    const Scope = @import("scope.zig").Scope;
 
     const scope = try Scope.init(alloc, 0, "test", null, &.{});
     const recv = try scope.pushLoadi(0);
@@ -950,7 +946,6 @@ test "forwarding: the walk steps over a store to a different ivar" {
 
 test "forwarding: a call between the store and the load stops the walk" {
     const alloc = std.testing.allocator;
-    const Scope = @import("scope.zig").Scope;
 
     const scope = try Scope.init(alloc, 0, "test", null, &.{});
     const recv = try scope.pushLoadi(0);
@@ -972,7 +967,6 @@ test "forwarding: a call between the store and the load stops the walk" {
 
 test "forwarding: the same ivar name on a different receiver value does not forward" {
     const alloc = std.testing.allocator;
-    const Scope = @import("scope.zig").Scope;
 
     const scope = try Scope.init(alloc, 0, "test", null, &.{});
     const a = try scope.pushLoadi(0);
@@ -994,7 +988,6 @@ test "forwarding: the same ivar name on a different receiver value does not forw
 
 test "forwarding: a second load of the same ivar reuses the first" {
     const alloc = std.testing.allocator;
-    const Scope = @import("scope.zig").Scope;
 
     const scope = try Scope.init(alloc, 0, "test", null, &.{});
     const recv = try scope.pushLoadi(0);
@@ -1014,7 +1007,6 @@ test "forwarding: a second load of the same ivar reuses the first" {
 
 test "forwarding: loads in opposite arms of a branch do not feed each other" {
     const alloc = std.testing.allocator;
-    const Scope = @import("scope.zig").Scope;
 
     const scope = try Scope.init(alloc, 0, "test", null, &.{});
     const recv = try scope.pushLoadi(0);

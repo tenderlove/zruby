@@ -136,6 +136,14 @@ pub const Scope = struct {
         return self.name;
     }
 
+    // Get the blocks in RPO form
+    // TODO: we should remove callers of this eventually, I think.
+    // Ideally we only calculate RPO once, but it seems like we have a few
+    // places that do it.
+    pub fn reversePostOrder(self: *Scope) ![]const *BasicBlock {
+        return Function.reversePostOrder(self.allocator, self.entry_block);
+    }
+
     pub fn writeVariable(self: *Scope, name: []const u8, block: *BasicBlock, value: *Insn) !void {
         const gop = try self.currentDef.getOrPut(self.allocator, name);
         if (!gop.found_existing) gop.value_ptr.* = .empty;

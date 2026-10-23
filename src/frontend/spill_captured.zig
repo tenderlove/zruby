@@ -31,7 +31,7 @@ fn syncOnce(scope: *Scope) error{OutOfMemory}!bool {
     const mem = scope.allocator;
     const n = scope.locals.len;
 
-    const rpo = try Function.reversePostOrder(mem, scope.entry_block);
+    const rpo = try scope.reversePostOrder();
     defer mem.free(rpo);
 
     var index: std.AutoHashMapUnmanaged(*BasicBlock, usize) = .empty;

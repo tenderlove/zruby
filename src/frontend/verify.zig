@@ -224,7 +224,7 @@ const testing = std.testing;
 const Scope = @import("scope.zig").Scope;
 
 fn check(scope: *Scope, diag: *Diagnostic) Error!void {
-    const rpo = try Function.reversePostOrder(testing.allocator, scope.entry_block);
+    const rpo = try scope.reversePostOrder();
     defer testing.allocator.free(rpo);
     return envDefinitelyAssigned(testing.allocator, rpo, diag);
 }

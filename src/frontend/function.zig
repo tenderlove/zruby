@@ -732,7 +732,7 @@ pub const Function = struct {
     }
 
     // Caller owns the returned slice: free it with `self.mem`.
-    pub fn postOrder(mem: std.mem.Allocator, head: *BasicBlock) ![]const *BasicBlock {
+    fn postOrder(mem: std.mem.Allocator, head: *BasicBlock) ![]const *BasicBlock {
         const Action = enum { visitEdges, visitSelf };
         const Frame = struct { block: *BasicBlock, action: Action };
 
@@ -3719,7 +3719,7 @@ test "simplify pass: DCE sweeps a dead insn by identity, then converges" {
     const leave = try scope.pushLeave(kept);
     try scope.sealBlock(entry);
 
-    const rpo = try Function.reversePostOrder(allocator, entry);
+    const rpo = try scope.reversePostOrder();
     defer allocator.free(rpo);
 
     // First pass sweeps `dead`.
