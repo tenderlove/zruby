@@ -362,6 +362,7 @@ pub const Scope = struct {
         // folds away. Resolve operands last so nothing points at a folded phi.
         try simplifyPhis(blocks);
         resolveAllOperands(blocks);
+        const insn_count = try Function.numberInsns(blocks);
 
         // Move the arena out. Replace with a fresh empty one so the
         // subsequent `deinit()` finds nothing to free.
@@ -376,6 +377,7 @@ pub const Scope = struct {
             self.name,
             arena_out,
             order,
+            insn_count,
             try self.children.toOwnedSlice(self.allocator),
             self.locals,
             self.locals_in_env,

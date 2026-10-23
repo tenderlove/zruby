@@ -8,8 +8,8 @@ const DominatorTree = @import("dominators.zig").DominatorTree;
 const AbstractHeap = effect.AbstractHeap;
 const TrackedHeap = effect.TrackedHeap;
 
-/// Maps an instruction to the memory access it produces.
-pub const Table = std.AutoHashMapUnmanaged(*Insn, *MemoryAccess);
+/// Each instruction's memory access, by `insn.id`.
+pub const Table = []?*MemoryAccess;
 
 /// A function's MemorySSA: the table and every access it reaches, freed together.
 pub const MemorySsa = struct {
@@ -21,7 +21,7 @@ pub const MemorySsa = struct {
     }
 
     pub fn accessFor(self: *const MemorySsa, insn: *Insn) ?*MemoryAccess {
-        const acc = self.table.get(insn) orelse return null;
+        const acc = self.table[insn.id] orelse return null;
         return acc.resolve();
     }
 };
@@ -35,14 +35,16 @@ pub const MemoryAccessKind = enum {
 
 /// Build MemorySSA over a finished CFG with Braun et al.'s algorithm: record
 /// effects in RPO, seal a block once all its predecessors are filled.
-/// `rpo[0]` is the entry block.
-pub fn build(gpa: std.mem.Allocator, order: Numbered) !MemorySsa {
+/// `rpo[0]` is the entry block, and `insn_count` bounds the instruction ids.
+pub fn build(gpa: std.mem.Allocator, order: Numbered, insn_count: u64) !MemorySsa {
     var result_arena = std.heap.ArenaAllocator.init(gpa);
     errdefer result_arena.deinit();
     const arena = result_arena.allocator();
 
     var b: Builder = try .init(gpa, arena, order);
     defer b.deinit();
+    b.memory_table = try arena.alloc(?*MemoryAccess, insn_count);
+    @memset(b.memory_table, null);
 
     for (order.blocks) |block| {
         var it = block.instructionIter(.{});
@@ -70,7 +72,7 @@ const Builder = struct {
     // The rest are indexed by `slot`.
     currentMem: [TrackedHeap.count][]?*MemoryAccess = @splat(&.{}),
     incomplete_mem_phis: [][TrackedHeap.count]?*MemoryAccess = &.{},
-    memory_table: Table = .empty,
+    memory_table: Table = &.{},
     sealed: std.DynamicBitSetUnmanaged = .{},
     filled: std.DynamicBitSetUnmanaged = .{},
 
@@ -121,9 +123,7 @@ const Builder = struct {
         if (std.debug.runtime_safety) {
             for (self.incomplete_mem_phis) |phis| for (phis) |p| std.debug.assert(p == null);
         }
-        const out = self.memory_table;
-        self.memory_table = .empty;
-        return out;
+        return self.memory_table;
     }
 
     fn allPredsFilled(self: *const Builder, block: *BasicBlock) bool {
@@ -148,6 +148,11 @@ const Builder = struct {
         return access;
     }
 
+    fn record(self: *Builder, insn: *Insn, access: *MemoryAccess) void {
+        std.debug.assert(self.memory_table[insn.id] == null);
+        self.memory_table[insn.id] = access;
+    }
+
     /// Record `insn`'s memory effect as the next thing that happens in `block`.
     fn recordEffect(self: *Builder, mem: std.mem.Allocator, block: *BasicBlock, insn: *Insn) !void {
         const eff = insn.data.effectsOf();
@@ -166,14 +171,14 @@ const Builder = struct {
                     try self.writeMemory(leaf, block, access);
                 }
             }
-            try self.memory_table.put(mem, insn, access);
+            self.record(insn, access);
         } else if (!reads.isEmpty()) {
             inline for (0..TrackedHeap.count) |i| {
                 const leaf: TrackedHeap = @fromBackingInt(@intCast(i));
                 if (reads.overlaps(leaf.asHeap())) {
                     const cur = try self.readMemory(mem, leaf, block);
                     const access = try self.createMemoryAccess(mem, .use, reads, block, insn, cur);
-                    try self.memory_table.put(mem, insn, access);
+                    self.record(insn, access);
                     return; // one access per instruction
                 }
             }
@@ -690,7 +695,7 @@ pub fn eliminateRedundantLoads(
             if (insn.alias != null) continue;
 
             const addr = loadAddress(insn) orelse continue;
-            const access = (memory_table.get(insn) orelse continue).resolve();
+            const access = (memory_table.*[insn.id] orelse continue).resolve();
 
             if (forwardableStore(access, addr)) |value| {
                 insn.alias = value.resolve();
@@ -724,7 +729,7 @@ pub fn eliminateRedundantLoads(
 const Scope = @import("scope.zig").Scope;
 
 fn testBuild(alloc: std.mem.Allocator, func: anytype) !MemorySsa {
-    return build(alloc, .number(func.blocks));
+    return build(alloc, .number(func.blocks), func.insn_count);
 }
 
 test "Scope: basic local variable store-load memory tracking" {
@@ -1060,7 +1065,9 @@ test "Scope: end-to-end Ruby compilation tracks memory effects across blocks" {
     );
     defer cfg.deinit();
 
-    var mssa = try build(alloc, .number(cfg.blocks));
+    var mssa = try build(alloc, .number(cfg.blocks), cfg.insn_count);
     defer mssa.deinit();
-    try std.testing.expect(mssa.table.count() > 0);
+    var accesses: usize = 0;
+    for (mssa.table) |a| accesses += @intFromBool(a != null);
+    try std.testing.expect(accesses > 0);
 }

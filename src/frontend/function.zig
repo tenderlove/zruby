@@ -370,11 +370,8 @@ pub const Function = struct {
     /// `returns` turns on duplicating a return into the blocks that jump to it, which
     /// only lowering asks for: it takes the merge out of the graph every other pass
     /// and test reads.
-    fn cleanPass(mem: std.mem.Allocator, rpo_blocks: []const *BasicBlock, returns: bool) !bool {
+    fn cleanPass(mem: std.mem.Allocator, rpo_blocks: []const *BasicBlock, insn_count: u64, returns: bool) !bool {
         var changed: bool = false;
-
-        // Number our instructions and then get a count
-        const insn_count = try numberInsns(rpo_blocks);
 
         // Renumber block names to their RPO index so `name` is a dense, valid
         // index into rpo_blocks. This lets us track removed blocks by name —
@@ -568,20 +565,23 @@ pub const Function = struct {
         }
     }
 
-    fn foldTypeTests(mem: std.mem.Allocator, arena: std.mem.Allocator, rpo: []const *BasicBlock, trusted: bool, sealed: bool, dom: *const dominators.DominatorTree) !usize {
-        const insn_count = try numberInsns(rpo);
-        const types = try type_lattice.analyze(mem, rpo, insn_count, type_lattice.builtin_return_types, .{ .trusted = trusted, .sealed = sealed });
+    /// Renumbers when it adds instructions, updating `insn_count`.
+    fn foldTypeTests(mem: std.mem.Allocator, arena: std.mem.Allocator, rpo: []const *BasicBlock, insn_count: *u64, trusted: bool, sealed: bool, dom: *const dominators.DominatorTree) !usize {
+        const types = try type_lattice.analyze(mem, rpo, insn_count.*, type_lattice.builtin_return_types, .{ .trusted = trusted, .sealed = sealed });
         defer mem.free(types);
         const folded = try type_lattice.fold(arena, rpo, types, trusted, sealed);
         // After the fold, which reads `types` by id and would miss a new guard's.
         const narrowed = if (trusted or sealed) try type_lattice.narrowBranches(arena, rpo, types, dom) else 0;
+        if (folded + narrowed > 0) insn_count.* = try numberInsns(rpo);
         return folded + narrowed;
     }
 
     /// `arena` is the function's instruction arena, for the instructions a pass adds.
     /// Takes ownership of `start`, and answers the order of the graph it leaves.
-    fn simplify(mem: std.mem.Allocator, arena: std.mem.Allocator, start: RPO, trusted: bool, sealed: bool) !RPO {
+    /// `insn_count` bounds the ids `start`'s instructions are numbered with.
+    fn simplify(mem: std.mem.Allocator, arena: std.mem.Allocator, start: RPO, start_insn_count: u64, trusted: bool, sealed: bool) !RPO {
         const head = start.numbered.blocks[0];
+        var insn_count = start_insn_count;
         var current = start;
         errdefer current.deinit(mem);
         while (true) {
@@ -594,7 +594,7 @@ pub const Function = struct {
             defer dom.deinit(mem);
 
             const forwarded = blk: {
-                var mssa = try memory_ssa.build(mem, order);
+                var mssa = try memory_ssa.build(mem, order, insn_count);
                 defer mssa.deinit();
                 break :blk try memory_ssa.eliminateRedundantLoads(mem, rpo, &mssa.table, &dom);
             };
@@ -604,9 +604,9 @@ pub const Function = struct {
 
             const mem_stores_removed = try memory_ssa.DSE.run(mem, rpo);
 
-            const folded = try foldTypeTests(mem, arena, rpo, trusted, sealed, &dom);
+            const folded = try foldTypeTests(mem, arena, rpo, &insn_count, trusted, sealed, &dom);
 
-            const changed = try cleanPass(mem, rpo, false);
+            const changed = try cleanPass(mem, rpo, insn_count, false);
             if (!changed and forwarded == 0 and stores_removed == 0 and folded == 0 and mem_stores_removed == 0) {
                 if (std.debug.runtime_safety) assertNoEmptyPhis(rpo);
                 return current;
@@ -622,6 +622,7 @@ pub const Function = struct {
         name: []const u8,
         arena_in: std.heap.ArenaAllocator,
         start: RPO,
+        insn_count: u64,
         children: []const *Function,
         locals: []const []const u8,
         locals_in_env: bool,
@@ -639,7 +640,7 @@ pub const Function = struct {
         // Copied out after `simplify`, which may allocate from it.
         var arena = arena_in;
         const head = start.numbered.blocks[0];
-        const rpo = (try simplify(mem, arena.allocator(), start, trusted, sealed)).numbered.blocks;
+        const rpo = (try simplify(mem, arena.allocator(), start, insn_count, trusted, sealed)).numbered.blocks;
         errdefer mem.free(rpo);
         if (std.debug.runtime_safety) try verifyHir(mem, name, rpo, locals);
 
@@ -711,7 +712,9 @@ pub const Function = struct {
         };
     }
 
-    fn numberInsns(blocks: []const *BasicBlock) !u64 {
+    /// Every pass that adds instructions calls this before it returns, so the ids
+    /// stay unique and below `insn_count` for the passes after it.
+    pub fn numberInsns(blocks: []const *BasicBlock) !u64 {
         var insn_id: u64 = 16;
         for (blocks) |block| {
             var iter = block.instructionIter(.{});
@@ -831,8 +834,7 @@ pub const Function = struct {
     }
 
     fn inlineOne(self: *Function, map: *const ClassTable, nesting: []const u8) !bool {
-        const insn_count = try numberInsns(self.blocks);
-        const types = try type_lattice.analyze(self.mem, self.blocks, insn_count, type_lattice.builtin_return_types, .{ .trusted = self.trusted, .sealed = self.sealed });
+        const types = try type_lattice.analyze(self.mem, self.blocks, self.insn_count, type_lattice.builtin_return_types, .{ .trusted = self.trusted, .sealed = self.sealed });
         defer self.mem.free(types);
 
         for (self.blocks) |bb| {
@@ -843,11 +845,13 @@ pub const Function = struct {
                     .call => |c| {
                         const callee = self.findCallee(map, nesting, insn, types) orelse continue;
                         try self.splice(bb, insn, callee, .{ .self = c.recv, .args = c.params, .block = c.block });
+                        try self.adoptOrder();
                     },
                     .invokeblock => |ib| {
                         const made = findBlock(insn) orelse continue;
                         const m = made.data.makeblock;
                         try self.splice(bb, insn, m.func, .{ .self = m.self, .args = ib.params, .made = made });
+                        try self.adoptOrder();
                     },
                     else => continue,
                 }
@@ -1052,6 +1056,7 @@ pub const Function = struct {
 
         try Scope.simplifyPhis(self.blocks);
         Scope.resolveAllOperands(self.blocks);
+        self.insn_count = try numberInsns(self.blocks);
         return true;
     }
 
@@ -1160,7 +1165,7 @@ pub const Function = struct {
         var changed = false;
         while (true) {
             const rpo = (try reversePostOrder(self.mem, self.head, self.block_names)).numbered.blocks;
-            const again = try cleanPass(self.mem, rpo, true);
+            const again = try cleanPass(self.mem, rpo, self.insn_count, true);
             if (!again) {
                 if (changed) {
                     self.mem.free(self.blocks);
@@ -1212,7 +1217,16 @@ pub const Function = struct {
 
     /// Re-run the pipeline after a splice and adopt the new block order.
     fn resimplify(self: *Function) !void {
-        const rpo = (try simplify(self.mem, self.arena.allocator(), try reversePostOrder(self.mem, self.head, self.block_names), self.trusted, self.sealed)).numbered.blocks;
+        const rpo = (try simplify(self.mem, self.arena.allocator(), try reversePostOrder(self.mem, self.head, self.block_names), self.insn_count, self.trusted, self.sealed)).numbered.blocks;
+        self.mem.free(self.blocks);
+        self.blocks = rpo;
+        self.block_names = rpo.len;
+        self.insn_count = try numberInsns(rpo);
+    }
+
+    /// After a splice adds blocks: take up the graph's order and number it.
+    fn adoptOrder(self: *Function) !void {
+        const rpo = (try reversePostOrder(self.mem, self.head, self.block_names)).numbered.blocks;
         self.mem.free(self.blocks);
         self.blocks = rpo;
         self.block_names = rpo.len;
@@ -2452,8 +2466,7 @@ test "next jumps to the loop header" {
 // Array/String/Hash, because a fixnum has no object header to carry a layout.
 /// What `findCallee` returns for the first call named `name` in `caller`.
 fn testFindCallee(mem: std.mem.Allocator, map: *const Function.ClassTable, nesting: []const u8, caller: *Function, name: []const u8) !?*Function {
-    const insn_count = try Function.numberInsns(caller.blocks);
-    const types = try type_lattice.analyze(mem, caller.blocks, insn_count, type_lattice.builtin_return_types, .{ .trusted = caller.trusted, .sealed = caller.sealed });
+    const types = try type_lattice.analyze(mem, caller.blocks, caller.insn_count, type_lattice.builtin_return_types, .{ .trusted = caller.trusted, .sealed = caller.sealed });
     defer mem.free(types);
     for (caller.blocks) |bb| {
         var it = bb.instructionIter(.{});
@@ -3017,8 +3030,7 @@ test "a value the instruction builds itself has an exact class" {
     defer cfg.deinit();
 
     const body = cfg.children[0];
-    const insn_count = try Function.numberInsns(body.blocks);
-    const types = try type_lattice.analyze(allocator, body.blocks, insn_count, type_lattice.builtin_return_types, .{ .trusted = body.trusted, .sealed = body.sealed });
+    const types = try type_lattice.analyze(allocator, body.blocks, body.insn_count, type_lattice.builtin_return_types, .{ .trusted = body.trusted, .sealed = body.sealed });
     defer allocator.free(types);
 
     var exact: usize = 0;
@@ -3719,9 +3731,10 @@ test "simplify pass: DCE sweeps a dead insn by identity, then converges" {
 
     const rpo = try scope.reversePostOrder();
     defer rpo.deinit(allocator);
+    const insn_count = try Function.numberInsns(rpo.numbered.blocks);
 
     // First pass sweeps `dead`.
-    try std.testing.expect(try Function.cleanPass(allocator, rpo.numbered.blocks, false));
+    try std.testing.expect(try Function.cleanPass(allocator, rpo.numbered.blocks, insn_count, false));
 
     // `dead` is gone by identity; `kept` and the `leave` survive.
     var saw_dead = false;
@@ -3739,7 +3752,7 @@ test "simplify pass: DCE sweeps a dead insn by identity, then converges" {
 
     // No block was removed, so the same RPO slice is still valid: a second pass
     // finds nothing to do.
-    try std.testing.expect(!try Function.cleanPass(allocator, rpo.numbered.blocks, false));
+    try std.testing.expect(!try Function.cleanPass(allocator, rpo.numbered.blocks, insn_count, false));
 }
 
 /// Assert a finished CFG is a simplify fixpoint: none of Clean's rewrites still
@@ -3766,15 +3779,15 @@ fn expectFullySimplified(cfg: *Function) !void {
         }
     }
 
-    // And the whole thing is a fixpoint. Both of these renumber ids as a side
-    // effect, so run them last — the caller deinits the cfg right after.
+    // And the whole thing is a fixpoint. `cleanPass` renames blocks as a side
+    // effect, so run these last — the caller deinits the cfg right after.
     //
     // Nothing the type lattice can still decide: a surviving `tst`, `istype`, or
     // `cond` on a determined operand means the fold missed a round.
     var dom = try dominators.build(cfg.mem, .number(cfg.blocks));
     defer dom.deinit(cfg.mem);
-    try std.testing.expectEqual(0, try Function.foldTypeTests(cfg.mem, cfg.arena.allocator(), cfg.blocks, cfg.trusted, cfg.sealed, &dom));
-    try std.testing.expect(!try Function.cleanPass(cfg.mem, cfg.blocks, false));
+    try std.testing.expectEqual(0, try Function.foldTypeTests(cfg.mem, cfg.arena.allocator(), cfg.blocks, &cfg.insn_count, cfg.trusted, cfg.sealed, &dom));
+    try std.testing.expect(!try Function.cleanPass(cfg.mem, cfg.blocks, cfg.insn_count, false));
 }
 
 test "simplify pass: finished CFGs are fixpoints with no removable control flow" {

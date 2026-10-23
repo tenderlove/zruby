@@ -69,7 +69,7 @@ fn printTree(cfg: *Function, a: ?std.mem.Allocator, opts: Options, w: *std.Io.Wr
     defer if (mssa) |*m| m.deinit();
     var phis: PhiIndex = .empty;
     if (opts.memory_ssa) {
-        mssa = try memory_ssa.build(a.?, .number(cfg.blocks));
+        mssa = try memory_ssa.build(a.?, .number(cfg.blocks), idLimit(cfg));
         phis = try collectPhis(&mssa.?.table, a.?);
     }
     const types = if (opts.types) try type_lattice.analyze(a.?, cfg.blocks, idLimit(cfg), type_lattice.builtin_return_types, .{ .trusted = cfg.trusted, .sealed = cfg.sealed }) else null;
@@ -196,8 +196,7 @@ fn collectPhis(table: *const memory_ssa.Table, a: std.mem.Allocator) !PhiIndex {
     var seen: std.AutoHashMapUnmanaged(*MemoryAccess, void) = .empty;
     var work: std.ArrayList(*MemoryAccess) = .empty;
 
-    var it = table.valueIterator();
-    while (it.next()) |acc| try work.append(a, acc.*);
+    for (table.*) |acc| if (acc) |x| try work.append(a, x);
 
     var phis: PhiIndex = .empty;
     while (work.pop()) |raw| {
