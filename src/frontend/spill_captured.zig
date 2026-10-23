@@ -31,12 +31,9 @@ fn syncOnce(scope: *Scope) error{OutOfMemory}!bool {
     const mem = scope.allocator;
     const n = scope.locals.len;
 
-    const rpo = try scope.reversePostOrder();
-    defer mem.free(rpo);
-
-    var index: std.AutoHashMapUnmanaged(*BasicBlock, usize) = .empty;
-    defer index.deinit(mem);
-    for (rpo, 0..) |bb, i| try index.put(mem, bb, i);
+    const order = try scope.reversePostOrder();
+    defer order.deinit(mem);
+    const rpo = order.numbered.blocks;
 
     var own: verify.OwnEnv = .{ .mem = mem };
     defer own.memo.deinit(mem);
@@ -127,14 +124,14 @@ fn syncOnce(scope: *Scope) error{OutOfMemory}!bool {
             tmp.unsetAll();
             for (bb.successors()) |maybe| {
                 const succ = maybe orelse continue;
-                tmp.setUnion(needed_in[index.get(succ).?]);
+                tmp.setUnion(needed_in[order.numbered.indexOf(succ).?]);
             }
             tmp2.unsetAll();
             tmp2.setUnion(facts[i].stores);
             tmp2.toggleAll();
             tmp.setIntersection(tmp2);
             tmp.setUnion(facts[i].reads);
-            if (bb.handler) |pad| if (index.get(pad)) |p| tmp.setUnion(needed_in[p]);
+            if (bb.handler) |pad| if (order.numbered.indexOf(pad)) |p| tmp.setUnion(needed_in[p]);
             changed = assign(&needed_in[i], tmp) or changed;
         }
     }
@@ -153,7 +150,7 @@ fn syncOnce(scope: *Scope) error{OutOfMemory}!bool {
         var slots = tmp.iterator(.{});
         while (slots.next()) |k| {
             for (bb.predecessors.items) |pred| {
-                const p = index.get(pred) orelse continue;
+                const p = order.numbered.indexOf(pred) orelse continue;
                 if (may_out[p].isSet(k)) continue;
                 for (fixes.items) |fx| {
                     if (fx.block == pred and fx.slot == k) break;

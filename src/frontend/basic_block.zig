@@ -28,6 +28,15 @@ pub const Numbered = struct {
     }
 };
 
+/// Blocks in reverse post-order, numbered. Owns the slice.
+pub const RPO = struct {
+    numbered: Numbered,
+
+    pub fn deinit(self: RPO, mem: std.mem.Allocator) void {
+        mem.free(self.numbered.blocks);
+    }
+};
+
 pub const BasicBlock = struct {
     name: u64,
     entry: bool,

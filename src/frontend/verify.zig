@@ -225,8 +225,8 @@ const Scope = @import("scope.zig").Scope;
 
 fn check(scope: *Scope, diag: *Diagnostic) Error!void {
     const rpo = try scope.reversePostOrder();
-    defer testing.allocator.free(rpo);
-    return envDefinitelyAssigned(testing.allocator, rpo, diag);
+    defer rpo.deinit(testing.allocator);
+    return envDefinitelyAssigned(testing.allocator, rpo.numbered.blocks, diag);
 }
 
 /// `if param; slot 0 = 1 [else; slot 0 = 2]; end; read slot 0`

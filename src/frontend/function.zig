@@ -6,7 +6,7 @@ const prism = @import("prism.zig");
 const Compiler = @import("compiler.zig").Compiler;
 const Scope = @import("scope.zig").Scope;
 const BasicBlock = @import("basic_block.zig").BasicBlock;
-const Numbered = @import("basic_block.zig").Numbered;
+const RPO = @import("basic_block.zig").RPO;
 const memory_ssa = @import("memory_ssa.zig");
 const source = @import("../source.zig");
 const heap_ssa = @import("heap_ssa.zig");
@@ -577,8 +577,8 @@ pub const Function = struct {
     /// `arena` is the function's instruction arena, for the instructions a pass adds.
     fn simplify(mem: std.mem.Allocator, arena: std.mem.Allocator, head: *BasicBlock, trusted: bool, sealed: bool) ![]const *BasicBlock {
         while (true) {
-            const rpo = try reversePostOrder(mem, head);
-            const order: Numbered = .number(rpo);
+            const order = (try reversePostOrder(mem, head)).numbered;
+            const rpo = order.blocks;
 
             // Built here rather than inside the pass because it describes the graph
             // as it stands at the top of the round: the rewrites below mutate edges.
@@ -773,10 +773,10 @@ pub const Function = struct {
         return list.toOwnedSlice(mem);
     }
 
-    pub fn reversePostOrder(mem: std.mem.Allocator, head: *BasicBlock) ![]const *BasicBlock {
+    pub fn reversePostOrder(mem: std.mem.Allocator, head: *BasicBlock) !RPO {
         const po = try postOrder(mem, head);
         std.mem.reverse(*BasicBlock, @constCast(po));
-        return po;
+        return .{ .numbered = .number(po) };
     }
 
     const max_inline_rounds = 8;
@@ -1005,9 +1005,9 @@ pub const Function = struct {
         };
 
         const rpo = try reversePostOrder(mem, self.head);
-        defer mem.free(rpo);
-        try Scope.simplifyPhis(rpo);
-        Scope.resolveAllOperands(rpo);
+        defer rpo.deinit(mem);
+        try Scope.simplifyPhis(rpo.numbered.blocks);
+        Scope.resolveAllOperands(rpo.numbered.blocks);
     }
 
     /// Turn the frame's own env slots into SSA values once nothing else can see the env:
@@ -1162,7 +1162,7 @@ pub const Function = struct {
     pub fn duplicateReturns(self: *Function) !void {
         var changed = false;
         while (true) {
-            const rpo = try reversePostOrder(self.mem, self.head);
+            const rpo = (try reversePostOrder(self.mem, self.head)).numbered.blocks;
             const again = try cleanPass(self.mem, rpo, true);
             if (!again) {
                 if (changed) {
@@ -3720,10 +3720,10 @@ test "simplify pass: DCE sweeps a dead insn by identity, then converges" {
     try scope.sealBlock(entry);
 
     const rpo = try scope.reversePostOrder();
-    defer allocator.free(rpo);
+    defer rpo.deinit(allocator);
 
     // First pass sweeps `dead`.
-    try std.testing.expect(try Function.cleanPass(allocator, rpo, false));
+    try std.testing.expect(try Function.cleanPass(allocator, rpo.numbered.blocks, false));
 
     // `dead` is gone by identity; `kept` and the `leave` survive.
     var saw_dead = false;
@@ -3741,7 +3741,7 @@ test "simplify pass: DCE sweeps a dead insn by identity, then converges" {
 
     // No block was removed, so the same RPO slice is still valid: a second pass
     // finds nothing to do.
-    try std.testing.expect(!try Function.cleanPass(allocator, rpo, false));
+    try std.testing.expect(!try Function.cleanPass(allocator, rpo.numbered.blocks, false));
 }
 
 /// Assert a finished CFG is a simplify fixpoint: none of Clean's rewrites still

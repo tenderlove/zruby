@@ -8,6 +8,7 @@ const regexp = @import("../regexp.zig");
 const function = @import("function.zig");
 const Function = function.Function;
 const BasicBlock = @import("basic_block.zig").BasicBlock;
+const RPO = @import("basic_block.zig").RPO;
 const source = @import("../source.zig");
 const objm = @import("../object.zig");
 const Layout = objm.Layout;
@@ -140,7 +141,7 @@ pub const Scope = struct {
     // TODO: we should remove callers of this eventually, I think.
     // Ideally we only calculate RPO once, but it seems like we have a few
     // places that do it.
-    pub fn reversePostOrder(self: *Scope) ![]const *BasicBlock {
+    pub fn reversePostOrder(self: *Scope) !RPO {
         return Function.reversePostOrder(self.allocator, self.entry_block);
     }
 
