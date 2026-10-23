@@ -13,7 +13,37 @@ const runtime = @import("runtime.zig");
 const Error = runtime.Error;
 const Runtime = runtime.Runtime;
 
-/// Cooperative on a single OS thread: threads run until they finish or yield
+/// When a running thread is made to give way to the others.
+pub const Preemption = union(enum) {
+    /// At the first back edge after each tick of a timer this often, in nanoseconds.
+    timer: u64,
+    /// Never: threads switch only when they block or pass.
+    none,
+
+    pub const default: Preemption = .{ .timer = 10 * std.time.ns_per_ms };
+};
+
+/// The timer behind `Preemption.timer`. Its OS thread only touches the interrupt word,
+/// and only asks while there are threads to switch between.
+const Timeslicer = struct {
+    slice_ns: u64,
+    thread: ?std.Thread = null,
+    armed: std.atomic.Value(bool) = .init(false),
+    stop: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *Timeslicer, rt: *Runtime) void {
+        while (!self.stop.load(.acquire)) {
+            _ = std.c.nanosleep(&.{
+                .sec = @intCast(self.slice_ns / std.time.ns_per_s),
+                .nsec = @intCast(self.slice_ns % std.time.ns_per_s),
+            }, null);
+            if (self.armed.load(.acquire)) rt.requestTimeslice();
+        }
+    }
+};
+
+/// Cooperative on a single OS thread: threads run until they finish or yield, or
+/// until `preemption` makes them.
 pub const Scheduler = struct {
     initialized: bool = false,
     head: ?*ThreadState = null,
@@ -33,6 +63,10 @@ pub const Scheduler = struct {
     next_serial: u32 = 0,
     next_wait_key: u64 = 1,
     next_wait_seq: u64 = 0,
+    sleepers: usize = 0,
+
+    preemption: Preemption = .none,
+    timeslicer: ?Timeslicer = null,
 
     /// Register the main thread as thread 0. Called at VM init, before bootstrap, so the
     /// main EC is a root from the first allocation. Its `Thread` object is wired later.
@@ -81,6 +115,24 @@ pub const Scheduler = struct {
         @atomicStore(?*ThreadState, at, ts, .release);
         self.tail = ts;
         self.len += 1;
+        self.armTimeslices();
+    }
+
+    /// Timeslices only matter with another thread to switch to. The timer thread starts
+    /// with the second green thread and stays, idle, once there is one again.
+    fn armTimeslices(self: *Scheduler) void {
+        const slice_ns = switch (self.preemption) {
+            .timer => |ns| ns,
+            .none => return,
+        };
+        const want = self.len >= 2;
+        if (self.timeslicer == null) {
+            if (!want) return;
+            self.timeslicer = .{ .slice_ns = slice_ns };
+            const ts = &self.timeslicer.?;
+            ts.thread = std.Thread.spawn(.{}, Timeslicer.run, .{ ts, self.main.rt }) catch null;
+        }
+        self.timeslicer.?.armed.store(want, .release);
     }
 
     pub fn iterator(self: *const Scheduler) Iterator {
@@ -148,6 +200,47 @@ pub const Scheduler = struct {
         return true;
     }
 
+    const forever = std.math.maxInt(u64);
+
+    pub fn monotonicNs() u64 {
+        var ts: std.c.timespec = undefined;
+        _ = std.c.clock_gettime(.MONOTONIC, &ts);
+        return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+    }
+
+    /// Park the current thread until `deadline` on the monotonic clock, or for good
+    /// when null. A trap can wake the main thread early, so the caller checks the time.
+    pub fn sleepUntil(self: *Scheduler, deadline: ?u64) void {
+        const me = self.current;
+        me.status = .sleeping;
+        me.wake_at = deadline orelse forever;
+        self.sleepers += 1;
+        self.yieldToSched();
+    }
+
+    fn wakeSleeper(self: *Scheduler, t: *ThreadState) void {
+        t.status = .runnable;
+        t.wake_at = 0;
+        self.sleepers -= 1;
+    }
+
+    /// Wake the sleepers that are due. Returns the nearest deadline still to come.
+    fn wakeExpired(self: *Scheduler) ?u64 {
+        if (self.sleepers == 0) return null;
+        const now = monotonicNs();
+        var nearest: ?u64 = null;
+        var it = self.iterator();
+        while (it.next()) |t| {
+            if (t.status != .sleeping) continue;
+            if (t.wake_at <= now) {
+                self.wakeSleeper(t);
+            } else if (t.wake_at != forever) {
+                nearest = if (nearest) |n| @min(n, t.wake_at) else t.wake_at;
+            }
+        }
+        return nearest;
+    }
+
     /// Yield the current thread, letting another runnable thread run before we resume.
     pub fn pass(self: *Scheduler) void {
         self.current.status = .runnable;
@@ -169,7 +262,7 @@ pub const Scheduler = struct {
 
     pub fn yieldForInterrupt(self: *Scheduler) void {
         switch (self.main.status) {
-            .runnable, .blocked => {},
+            .runnable, .blocked, .sleeping => {},
             .io_wait => if (!self.main.interruptible) return,
             .running, .finished => return,
         }
@@ -189,8 +282,25 @@ pub const Scheduler = struct {
                 main.waiting_on = null;
                 main.waiting_key = 0;
             },
+            .sleeping => self.wakeSleeper(main),
             else => {},
         }
+    }
+
+    /// Nothing can ever run again, so the main thread gets back up to raise `fatal`
+    /// from whatever it was waiting in.
+    fn wakeForDeadlock(self: *Scheduler) void {
+        const main = self.main;
+        switch (main.status) {
+            .sleeping => self.wakeSleeper(main),
+            .blocked => {
+                main.waiting_on = null;
+                main.waiting_key = 0;
+            },
+            else => @panic("green threads: deadlock — no runnable thread"),
+        }
+        main.status = .runnable;
+        main.rt.deliverDeadlock();
     }
 
     /// Park until child `pid` exits, so reaping it does not block every other thread
@@ -240,6 +350,7 @@ pub const Scheduler = struct {
         if (self.tail == t) self.tail = prev;
         if (self.cursor == t) self.cursor = prev;
         self.len -= 1;
+        self.armTimeslices();
         self.current = self.main;
         t.vm.ec = self.main.ec;
         t.rthread.cast(RThread).state = null;
@@ -278,16 +389,24 @@ pub const Scheduler = struct {
         const self: *Scheduler = @fieldParentPtr("sched_context", self_ctx);
         while (true) {
             self.serviceInterrupt();
+            _ = self.wakeExpired();
             var next = self.pickRunnable();
             while (next == null) {
-                // Nothing to run right now. If threads are parked on fds, the outside
-                // world can still wake them, so sleep in the reactor until one is ready.
-                // If none are, nothing ever will be: every thread is waiting on another.
-                if (self.reactor.parked == 0)
-                    @panic("green threads: deadlock — no runnable thread");
-                _ = self.reactor.poll(true) catch
+                // Nothing to run right now. Threads parked on fds can be woken by the
+                // outside world, and sleepers by the clock, so wait in the reactor until
+                // one is ready or the nearest sleeper is due. With neither, nothing ever
+                // will be: every thread is waiting on another.
+                const nearest = self.wakeExpired();
+                if (self.reactor.parked == 0 and nearest == null) {
+                    self.wakeForDeadlock();
+                    next = self.main;
+                    break;
+                }
+                const timeout: ?u64 = if (nearest) |d| d -| monotonicNs() else null;
+                _ = self.reactor.poll(self.main.rt.mem, timeout) catch
                     @panic("green threads: reactor poll failed");
                 self.serviceInterrupt();
+                _ = self.wakeExpired();
                 next = self.pickRunnable();
             }
             const t = next.?;
@@ -312,6 +431,11 @@ pub const Scheduler = struct {
     }
 
     pub fn deinit(self: *Scheduler, mem: std.mem.Allocator) void {
+        if (self.timeslicer) |*ts| {
+            ts.stop.store(true, .release);
+            if (ts.thread) |t| t.join();
+            self.timeslicer = null;
+        }
         var it = self.iterator();
         while (it.next()) |t| {
             if (t.value_stack) |vs| mem.free(vs);

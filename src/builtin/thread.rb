@@ -123,3 +123,18 @@ class Thread
 end
 
 Mutex = Thread::Mutex
+
+module Kernel
+  # Parks this thread in the scheduler, so other threads run meanwhile. Returns the
+  # whole seconds slept.
+  #: (?Numeric?) -> Integer
+  def sleep duration = nil
+    unless duration.nil?
+      raise TypeError, "can't convert #{duration.class} into time interval" unless duration.is_a?(Numeric)
+      raise ArgumentError, "time interval must not be negative" if duration < 0
+    end
+    start = Process.clock_gettime(Process::CLOCK_REALTIME, :second)
+    Primitive.rb_thread_sleep(duration.nil? ? nil : (duration * 1_000_000_000).to_i)
+    Process.clock_gettime(Process::CLOCK_REALTIME, :second) - start
+  end
+end

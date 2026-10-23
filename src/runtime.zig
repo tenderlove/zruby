@@ -198,6 +198,7 @@ pub const Runtime = struct {
     /// What a fatal error unwinds as, CRuby's `TAG_FATAL`: not an Exception, so no
     /// `rescue` takes it and every `ensure` runs. `message` is the exception it carries.
     cFatal: Value = Value.absent,
+    eFatal: Value = Value.absent,
     /// A fatal another thread died of, for the main thread to raise.
     pending_fatal: Value = Value.qnil,
     eSystemStackError: Value = Value.absent,
@@ -344,6 +345,7 @@ pub const Runtime = struct {
         self.eLocalJumpError = try self.defineClass("LocalJumpError", self.eStandardError);
         self.cThrowData = try self.classBoot(Value.qnil, self.cObject);
         self.cFatal = try self.classBoot(Value.qnil, self.cObject);
+        self.eFatal = try self.classBoot(try self.newString("fatal"), self.cException);
         self.eSystemStackError = try self.defineClass("SystemStackError", self.cException);
         self.eIOError = try self.defineClass("IOError", self.eStandardError);
         self.eScriptError = try self.defineClass("ScriptError", self.cException);
@@ -1698,6 +1700,8 @@ pub const Runtime = struct {
     const Interrupt = struct {
         const trap: u32 = 1;
         const fatal: u32 = 2;
+        const deadlock: u32 = 4;
+        const timeslice: u32 = 8;
     };
 
     /// Put `errinfo` back in flight as a fatal error, CRuby's `rb_exc_fatal`.
@@ -1723,6 +1727,17 @@ pub const Runtime = struct {
         self.scheduler.reactor.poke();
     }
 
+    /// Every thread is waiting on another: the main thread raises `fatal` once it runs.
+    pub fn deliverDeadlock(self: *Runtime) void {
+        _ = self.interrupt.fetchOr(Interrupt.deadlock, .release);
+    }
+
+    /// From the timeslice timer's thread: whichever thread is running gives way at its
+    /// next back edge.
+    pub fn requestTimeslice(self: *Runtime) void {
+        _ = self.interrupt.fetchOr(Interrupt.timeslice, .release);
+    }
+
     /// Async-signal-safe: one atomic and one `write`.
     pub fn requestTrap(self: *Runtime) void {
         _ = self.interrupt.fetchOr(Interrupt.trap, .release);
@@ -1735,10 +1750,14 @@ pub const Runtime = struct {
 
     /// Work only the main thread can do: a trap handler to run, or a fatal to raise.
     pub fn trapPending(self: *const Runtime) bool {
-        return self.interrupt.load(.acquire) & (Interrupt.trap | Interrupt.fatal) != 0;
+        return self.interrupt.load(.acquire) & (Interrupt.trap | Interrupt.fatal | Interrupt.deadlock) != 0;
     }
 
     pub fn checkInterrupts(self: *Runtime) Error!void {
+        if (self.interrupt.load(.acquire) & Interrupt.timeslice != 0) {
+            _ = self.interrupt.fetchAnd(~Interrupt.timeslice, .acq_rel);
+            self.scheduler.pass();
+        }
         if (!self.trapPending()) return;
         if (self.scheduler.current != self.scheduler.main) {
             self.scheduler.yieldForInterrupt();
@@ -1749,6 +1768,10 @@ pub const Runtime = struct {
             self.errinfo = self.pending_fatal;
             self.pending_fatal = Value.qnil;
             return error.RubyException;
+        }
+        if (self.interrupt.load(.acquire) & Interrupt.deadlock != 0) {
+            _ = self.interrupt.fetchAnd(~Interrupt.deadlock, .acq_rel);
+            return self.raiseWith(self.eFatal, "No live threads left. Deadlock?");
         }
         if (self.interrupt.load(.acquire) & Interrupt.trap == 0) return;
         // A signal during a handler waits for it to finish rather than nesting.

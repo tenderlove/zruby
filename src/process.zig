@@ -19,29 +19,44 @@ const Gc = @import("gc.zig").Gc;
 const Heap = @import("heap.zig").Heap;
 const handle = @import("handle.zig");
 const sampler = @import("sampler.zig");
+const Preemption = @import("scheduler.zig").Preemption;
 
 pub const Process = struct {
     vm: *VM,
     interpreter: sampler.Target,
 
+    pub const Options = struct {
+        preemption: Preemption = .default,
+    };
+
+    /// Tests get no preemption unless they ask, so thread interleaving stays
+    /// cooperative and repeatable.
+    pub const test_options: Options = .{ .preemption = .none };
+
     pub fn init(mem: std.mem.Allocator) !*Process {
+        return initWithOptions(mem, test_options);
+    }
+
+    pub fn initWithOptions(mem: std.mem.Allocator, options: Options) !*Process {
         if (!@import("builtin").is_test) @compileError("use initWithEnviron outside tests");
-        return initWithEnviron(mem, std.testing.io, std.testing.environ);
+        const gc = try Gc.init(mem);
+        errdefer gc.deinit(mem);
+        return initWithEnvironAndGc(mem, std.testing.io, std.testing.environ, gc, options);
     }
 
     pub fn initWithGc(mem: std.mem.Allocator, gc: *Gc) !*Process {
         if (!@import("builtin").is_test) @compileError("use initWithEnviron outside tests");
-        return initWithEnvironAndGc(mem, std.testing.io, std.testing.environ, gc);
+        return initWithEnvironAndGc(mem, std.testing.io, std.testing.environ, gc, test_options);
     }
 
     pub fn initWithEnviron(mem: std.mem.Allocator, io: std.Io, environ: std.process.Environ) !*Process {
         const gc = try Gc.init(mem);
         errdefer gc.deinit(mem);
 
-        return initWithEnvironAndGc(mem, io, environ, gc);
+        return initWithEnvironAndGc(mem, io, environ, gc, .{});
     }
 
-    fn initWithEnvironAndGc(mem: std.mem.Allocator, io: std.Io, environ: std.process.Environ, gc: *Gc) !*Process {
+    fn initWithEnvironAndGc(mem: std.mem.Allocator, io: std.Io, environ: std.process.Environ, gc: *Gc, options: Options) !*Process {
         const self = try mem.create(Process);
         errdefer mem.destroy(self);
 
@@ -51,6 +66,7 @@ pub const Process = struct {
         const rt = try Runtime.init(mem, heap);
         errdefer rt.deinit();
         rt.io = io;
+        rt.scheduler.preemption = options.preemption;
 
         const vm = try VM.initWithEnviron(mem, rt);
         self.* = .{ .vm = vm, .interpreter = sampler.Target.current() };

@@ -129,19 +129,23 @@ const max_events = 64;
 pub const max_ready = max_events * 2;
 
 /// Fill `out` with the threads whose watch fired, and set `wakeup` if the wakeup pipe
-/// did. `out` needs room for `max_ready` threads.
-pub fn wait(self: *Epoll, block: bool, out: []*ThreadState, wakeup: *bool) !usize {
+/// did. `out` needs room for `max_ready` threads. Waits up to `timeout_ns`, forever
+/// when null.
+pub fn wait(self: *Epoll, timeout_ns: ?u64, out: []*ThreadState, wakeup: *bool) !usize {
     var events: [max_events]linux.epoll_event = undefined;
+    // Rounded up, so a wait never ends before the deadline it was asked for.
+    const ms: i32 = if (timeout_ns) |ns|
+        @intCast(@min(std.math.divCeil(u64, ns, std.time.ns_per_ms) catch unreachable, std.math.maxInt(i32)))
+    else
+        -1;
 
-    const n = while (true) {
-        const rc = linux.epoll_wait(self.ep, &events, events.len, if (block) -1 else 0);
-        switch (linux.errno(rc)) {
-            .SUCCESS => break rc,
-            // A signal can cut the sleep short with nothing ready, even under
-            // `SA_RESTART`; that is not an error.
-            .INTR => continue,
-            else => return error.ReactorPollFailed,
-        }
+    const rc = linux.epoll_wait(self.ep, &events, events.len, ms);
+    const n = switch (linux.errno(rc)) {
+        .SUCCESS => rc,
+        // A signal can cut the wait short with nothing ready, even under `SA_RESTART`;
+        // that is not an error, and the scheduler works out how long is left.
+        .INTR => 0,
+        else => return error.ReactorPollFailed,
     };
 
     var woke: usize = 0;

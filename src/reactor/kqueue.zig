@@ -103,25 +103,27 @@ const wakeup_udata: usize = 0;
 pub const max_ready = 64;
 
 /// Fill `out` with the threads whose watch fired, and set `wakeup` if the wakeup pipe
-/// did. `out` needs room for `max_ready` threads.
-pub fn wait(self: *Kqueue, block: bool, out: []*ThreadState, wakeup: *bool) !usize {
+/// did. `out` needs room for `max_ready` threads. Waits up to `timeout_ns`, forever
+/// when null.
+pub fn wait(self: *Kqueue, timeout_ns: ?u64, out: []*ThreadState, wakeup: *bool) !usize {
     var events: [max_ready]std.c.Kevent = undefined;
-    const zero = std.c.timespec{ .sec = 0, .nsec = 0 };
+    const limit: ?std.c.timespec = if (timeout_ns) |ns| .{
+        .sec = @intCast(ns / std.time.ns_per_s),
+        .nsec = @intCast(ns % std.time.ns_per_s),
+    } else null;
 
-    const n = while (true) {
-        const rc = std.c.kevent(
-            self.kq,
-            empty_changelist,
-            0,
-            &events,
-            events.len,
-            if (block) null else &zero,
-        );
-        if (rc >= 0) break @as(usize, @intCast(rc));
-        // A signal can cut the sleep short with nothing ready; that is not an error.
-        if (std.c.errno(rc) == .INTR) continue;
-        return error.ReactorPollFailed;
-    };
+    const rc = std.c.kevent(
+        self.kq,
+        empty_changelist,
+        0,
+        &events,
+        events.len,
+        if (limit) |*l| l else null,
+    );
+    // A signal can cut the wait short with nothing ready; that is not an error, and
+    // the scheduler works out how long is left.
+    if (rc < 0) return if (std.c.errno(rc) == .INTR) 0 else error.ReactorPollFailed;
+    const n: usize = @intCast(rc);
 
     var woke: usize = 0;
     for (events[0..n]) |ev| {

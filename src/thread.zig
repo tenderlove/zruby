@@ -15,6 +15,7 @@ const RString = @import("string.zig").RString;
 const RNumeric = @import("numeric.zig").RNumeric;
 const handle = @import("handle.zig");
 const Wants = @import("reactor.zig").Wants;
+const Scheduler = @import("scheduler.zig").Scheduler;
 
 pub const RThread = struct {
     header: ObjectHeader,
@@ -173,6 +174,19 @@ pub const RThread = struct {
         return Value.fromBool(rt.scheduler.wakeOne(@intCast(key.toInt())));
     }
 
+    /// `Primitive.rb_thread_sleep(ns)`: park for `ns` nanoseconds, or for good when nil.
+    /// A trap on the main thread runs its handler, then the sleep carries on.
+    pub fn sleepPrimitive(rt: *Runtime, ns: Value) Error!Value {
+        // Past what a Fixnum holds is centuries; that's sleeping for good.
+        const deadline: ?u64 = if (ns.isFixnum()) Scheduler.monotonicNs() +| @as(u64, @intCast(ns.toInt())) else null;
+        while (true) {
+            rt.scheduler.sleepUntil(deadline);
+            try rt.checkInterrupts();
+            const d = deadline orelse continue;
+            if (Scheduler.monotonicNs() >= d) return Value.qnil;
+        }
+    }
+
     /// `Thread.pass`'s Primitive: yield to another runnable thread.
     pub fn passPrimitive(rt: *Runtime) Error!Value {
         rt.scheduler.pass();
@@ -199,6 +213,8 @@ pub const ThreadState = struct {
     waiting_on: ?*ThreadState = null,
     waiting_key: u64 = 0,
     wait_seq: u64 = 0,
+    /// A `.sleeping` thread's deadline on the monotonic clock, in nanoseconds.
+    wake_at: u64 = 0,
     waiting_fd: i32 = -1,
     waiting_wants: Wants = .read,
     interruptible: bool = false,
@@ -206,7 +222,9 @@ pub const ThreadState = struct {
     /// the reactor. They differ in who can wake it: a `blocked` thread needs another
     /// thread to finish, so a run queue with only `blocked` threads is a deadlock, while
     /// `io_wait` threads are woken by the outside world.
-    pub const Status = enum { runnable, running, blocked, io_wait, finished };
+    ///
+    /// `sleeping` is in `Kernel#sleep` until `wake_at`.
+    pub const Status = enum { runnable, running, blocked, io_wait, sleeping, finished };
 
     /// Visit every root this thread holds: its execution context (registers, live value
     /// stack, pending rest/block) and its Ruby values. Called by `VM.forEachRoot` for
@@ -441,6 +459,94 @@ test "Mutex errors, and a thread that dies holding a Mutex releases it" {
     );
     try testing.expectEqualStrings(
         \\["deadlock; recursive locking", "Attempt to unlock a mutex which is locked by another thread/fiber", false, "Attempt to unlock a mutex which is not locked", false, false]
+    , out.cast(RString).slice());
+}
+
+test "sleep parks in the scheduler, so sleepers overlap and wake in deadline order" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\log = []
+        \\t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        \\a = Thread.new { sleep 0.2; log << :slow }
+        \\b = Thread.new { sleep 0.05; log << :fast }
+        \\log << :main
+        \\a.join; b.join
+        \\took = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
+        \\[log, took >= 0.2, took < 0.25 + 0.2, sleep(0)].inspect
+    );
+    try testing.expectEqualStrings("[[:main, :fast, :slow], true, true, 0]", out.cast(RString).slice());
+}
+
+test "when every thread waits on another, the main thread raises fatal" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\m1, m2 = Thread::Mutex.new, Thread::Mutex.new
+        \\Thread.new { m1.lock; sleep 0.01; m2.lock }
+        \\m2.lock
+        \\sleep 0.005
+        \\begin
+        \\  m1.lock
+        \\  :ng
+        \\rescue Exception => e
+        \\  e.message
+        \\end
+    );
+    try testing.expectEqualStrings("No live threads left. Deadlock?", out.cast(RString).slice());
+}
+
+const spin_then_other =
+    \\log = []
+    \\a = Thread.new do
+    \\  t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    \\  nil while Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0 < 0.05
+    \\  log << :spinner
+    \\end
+    \\b = Thread.new { log << :other }
+    \\a.join; b.join
+    \\log.inspect
+;
+
+test "with a timer, a thread that never blocks is preempted at a back edge" {
+    const mem = testing.allocator;
+    const vm = try Process.initWithOptions(mem, .{ .preemption = .{ .timer = std.time.ns_per_ms } });
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem, spin_then_other);
+    try testing.expectEqualStrings("[:other, :spinner]", out.cast(RString).slice());
+    // Nor does it starve a sleeper.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\Thread.new { while true; end }
+        \\sleep 0.01
+        \\true
+    ));
+}
+
+test "with no preemption, a thread runs until it blocks" {
+    const mem = testing.allocator;
+    const vm = try Process.initWithOptions(mem, .{ .preemption = .none });
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem, spin_then_other);
+    try testing.expectEqualStrings("[:spinner, :other]", out.cast(RString).slice());
+}
+
+test "sleep rejects what isn't a time interval" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\[(begin; sleep(-1); rescue ArgumentError => e; e.message; end),
+        \\ (begin; sleep("1"); rescue TypeError => e; e.message; end)].inspect
+    );
+    try testing.expectEqualStrings(
+        \\["time interval must not be negative", "can't convert String into time interval"]
     , out.cast(RString).slice());
 }
 

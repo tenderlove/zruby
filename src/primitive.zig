@@ -136,6 +136,7 @@ pub const table = [_]Builtin{
     Builtin.of("rb_thread_wait_key", @import("thread.zig").RThread.waitKeyPrimitive, .top),
     Builtin.of("rb_thread_park", @import("thread.zig").RThread.parkPrimitive, .top),
     Builtin.of("rb_thread_wake", @import("thread.zig").RThread.wakePrimitive, .top),
+    Builtin.of("rb_thread_sleep", @import("thread.zig").RThread.sleepPrimitive, .top),
     Builtin.of("rb_thread_backtrace", @import("thread.zig").RThread.backtracePrimitive, .top),
     Builtin.of("rb_profiler_start", @import("profiler.zig").primitiveStart, .initOne(.nil)),
     Builtin.of("rb_profiler_stop", @import("profiler.zig").primitiveStop, .initOne(.string)),

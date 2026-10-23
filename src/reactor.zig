@@ -89,15 +89,19 @@ pub const Reactor = struct {
 
     /// Collect ready fds and mark their threads runnable, returning how many woke.
     ///
-    /// `block = true` sleeps until at least one is ready or the reactor is poked — what
-    /// the scheduler does when it has nothing else to run. A poke wakes nobody, so this
-    /// can return 0 either way.
-    pub fn poll(self: *Reactor, block: bool) !usize {
-        if (!self.backend.isOpen()) return 0;
+    /// Waits up to `timeout_ns` for one to be ready or the reactor to be poked, forever
+    /// when null; that's what the scheduler does when it has nothing else to run. A
+    /// poke or a timeout wakes nobody, so this can return 0 either way.
+    pub fn poll(self: *Reactor, mem: std.mem.Allocator, timeout_ns: ?u64) !usize {
+        if (!self.backend.isOpen()) {
+            if (timeout_ns == 0) return 0;
+            // Only a sleeping thread gets here without fds: the wait is its timer.
+            try self.backend.open(mem);
+        }
 
         var ready: [Backend.max_ready]*ThreadState = undefined;
         var wakeup = false;
-        const n = try self.backend.wait(block, &ready, &wakeup);
+        const n = try self.backend.wait(timeout_ns, &ready, &wakeup);
         if (wakeup) self.drainWakeup();
 
         for (ready[0..n]) |ts| {

@@ -327,7 +327,7 @@ fn statusCategory(status: ThreadState.Status) ?Category {
     return switch (status) {
         .running, .finished => null,
         .runnable => .stalled, // ready, waiting for its turn on the one OS thread
-        .blocked, .io_wait => .idle, // joining another thread / parked on the reactor
+        .blocked, .io_wait, .sleeping => .idle, // joining another thread / parked on the reactor
     };
 }
 
