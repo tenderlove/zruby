@@ -128,7 +128,7 @@ pub const Scheduler = struct {
     /// scope and re-derive raw pointers and slices after this returns.
     pub fn parkOnFd(self: *Scheduler, fd: i32, wants: Wants) !void {
         const me = self.current;
-        try self.reactor.register(fd, wants, me);
+        if (!try self.reactor.register(me.vm.rt.mem, fd, wants, me)) return;
         me.status = .io_wait;
         self.yieldToSched();
     }
@@ -162,7 +162,7 @@ pub const Scheduler = struct {
     /// in `waitpid`.
     pub fn parkOnExit(self: *Scheduler, pid: std.c.pid_t) !void {
         const me = self.current;
-        if (!try self.reactor.registerExit(pid, me)) return;
+        if (!try self.reactor.registerExit(me.vm.rt.mem, pid, me)) return;
         me.status = .io_wait;
         self.yieldToSched();
     }
@@ -286,6 +286,6 @@ pub const Scheduler = struct {
         self.head = null;
         self.tail = null;
         if (self.sched_stack) |ss| ss.unmap();
-        self.reactor.deinit();
+        self.reactor.deinit(mem);
     }
 };

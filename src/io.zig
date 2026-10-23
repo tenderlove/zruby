@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const object = @import("object.zig");
 const ObjectHeader = object.ObjectHeader;
 const Heap = @import("heap.zig").Heap;
@@ -222,21 +223,113 @@ fn statNum(rt: *Runtime, comptime name: []const u8, v: anytype) Error!Value {
         rt.raiseWith(rt.eNotImplementedError, "stat " ++ name ++ " needs a Bignum");
 }
 
+const Timespec = struct { sec: i64, nsec: i64 };
+
+/// The `struct stat` fields `File::Stat` reads, filled from whichever call the
+/// platform has.
+const Stat = struct {
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    nlink: u64,
+    uid: u32,
+    gid: u32,
+    rdev: u64,
+    size: i64,
+    blksize: i64,
+    blocks: i64,
+    atime: Timespec,
+    mtime: Timespec,
+    ctime: Timespec,
+    birthtime: ?Timespec,
+};
+
+const StatTarget = union(enum) { path: [*:0]const u8, fd: c_int };
+
+/// `std.c.stat`/`fstat` are `void` on Linux (glibc inlines them over `__xstat`), so
+/// Linux goes through the `statx` syscall, which also answers `birthtime`.
+fn statOf(target: StatTarget, st: *Stat) std.c.E {
+    switch (builtin.os.tag) {
+        .linux => {
+            const linux = std.os.linux;
+            var stx: linux.Statx = undefined;
+            const mask: linux.STATX = mask: {
+                var m = linux.STATX.BASIC_STATS;
+                m.BTIME = true;
+                break :mask m;
+            };
+            const rc = switch (target) {
+                .path => |p| linux.statx(linux.AT.FDCWD, p, 0, mask, &stx),
+                .fd => |fd| linux.statx(fd, "", linux.AT.EMPTY_PATH, mask, &stx),
+            };
+            const e = linux.errno(rc);
+            if (e != .SUCCESS) return e;
+            st.* = .{
+                .dev = makedev(stx.dev_major, stx.dev_minor),
+                .ino = stx.ino,
+                .mode = stx.mode,
+                .nlink = stx.nlink,
+                .uid = stx.uid,
+                .gid = stx.gid,
+                .rdev = makedev(stx.rdev_major, stx.rdev_minor),
+                .size = @bitCast(stx.size),
+                .blksize = stx.blksize,
+                .blocks = @bitCast(stx.blocks),
+                .atime = .{ .sec = stx.atime.sec, .nsec = stx.atime.nsec },
+                .mtime = .{ .sec = stx.mtime.sec, .nsec = stx.mtime.nsec },
+                .ctime = .{ .sec = stx.ctime.sec, .nsec = stx.ctime.nsec },
+                // Not every filesystem records a birth time; the mask says whether this one did.
+                .birthtime = if (stx.mask.BTIME) .{ .sec = stx.btime.sec, .nsec = stx.btime.nsec } else null,
+            };
+            return .SUCCESS;
+        },
+        else => {
+            var cst: std.c.Stat = undefined;
+            const rc = switch (target) {
+                .path => |p| std.c.stat(p, &cst),
+                .fd => |fd| std.c.fstat(fd, &cst),
+            };
+            if (rc != 0) return std.c.errno(rc);
+            const birth: ?std.c.timespec = if (@hasDecl(std.c.Stat, "birthtime")) cst.birthtime() else null;
+            st.* = .{
+                .dev = @as(u32, @bitCast(cst.dev)),
+                .ino = cst.ino,
+                .mode = cst.mode,
+                .nlink = cst.nlink,
+                .uid = cst.uid,
+                .gid = cst.gid,
+                .rdev = @as(u32, @bitCast(cst.rdev)),
+                .size = cst.size,
+                .blksize = cst.blksize,
+                .blocks = cst.blocks,
+                .atime = .{ .sec = cst.atime().sec, .nsec = cst.atime().nsec },
+                .mtime = .{ .sec = cst.mtime().sec, .nsec = cst.mtime().nsec },
+                .ctime = .{ .sec = cst.ctime().sec, .nsec = cst.ctime().nsec },
+                .birthtime = if (birth) |b| .{ .sec = b.sec, .nsec = b.nsec } else null,
+            };
+            return .SUCCESS;
+        },
+    }
+}
+
+/// glibc's `makedev`, which is how `stat` packs the major/minor pair `statx` splits.
+fn makedev(major: u32, minor: u32) u64 {
+    const ma: u64 = major;
+    const mi: u64 = minor;
+    return ((ma & 0xfffff000) << 32) | ((ma & 0xfff) << 8) | ((mi & 0xffffff00) << 12) | (mi & 0xff);
+}
+
 pub fn builtinFileStat(rt: *Runtime, path_arg: Value) Error!Value {
     var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
     const path = try cPath(rt, path_arg, &pathbuf);
 
-    var st: std.c.Stat = undefined;
-    const rc = std.c.stat(@ptrCast(&pathbuf), &st);
-    if (rc != 0) {
+    var st: Stat = undefined;
+    const e = statOf(.{ .path = @ptrCast(&pathbuf) }, &st);
+    if (e != .SUCCESS) {
         // CRuby raises the matching `Errno::*`; the errno tag is the stand-in until
         // ZRuby grows that namespace, as in `builtinFileOpen`.
-        return rt.raisef(rt.eIOError, "cannot stat {s} ({s})", .{ path, @tagName(std.c.errno(rc)) });
+        return rt.raisef(rt.eIOError, "cannot stat {s} ({s})", .{ path, @tagName(e) });
     }
-
-    // `birthtime` is a BSD field; Linux answers it only through `statx`, so it reads as
-    // nil there. CRuby raises NotImplementedError on those platforms instead.
-    const birth: ?std.c.timespec = if (@hasDecl(std.c.Stat, "birthtime")) st.birthtime() else null;
 
     return tuple(rt, &.{
         try statNum(rt, "dev", st.dev),
@@ -249,14 +342,14 @@ pub fn builtinFileStat(rt: *Runtime, path_arg: Value) Error!Value {
         try statNum(rt, "size", st.size),
         try statNum(rt, "blksize", st.blksize),
         try statNum(rt, "blocks", st.blocks),
-        try statNum(rt, "atime_sec", st.atime().sec),
-        try statNum(rt, "atime_nsec", st.atime().nsec),
-        try statNum(rt, "mtime_sec", st.mtime().sec),
-        try statNum(rt, "mtime_nsec", st.mtime().nsec),
-        try statNum(rt, "ctime_sec", st.ctime().sec),
-        try statNum(rt, "ctime_nsec", st.ctime().nsec),
-        if (birth) |b| try statNum(rt, "birthtime_sec", b.sec) else Value.qnil,
-        if (birth) |b| try statNum(rt, "birthtime_nsec", b.nsec) else Value.qnil,
+        try statNum(rt, "atime_sec", st.atime.sec),
+        try statNum(rt, "atime_nsec", st.atime.nsec),
+        try statNum(rt, "mtime_sec", st.mtime.sec),
+        try statNum(rt, "mtime_nsec", st.mtime.nsec),
+        try statNum(rt, "ctime_sec", st.ctime.sec),
+        try statNum(rt, "ctime_nsec", st.ctime.nsec),
+        if (st.birthtime) |b| try statNum(rt, "birthtime_sec", b.sec) else Value.qnil,
+        if (st.birthtime) |b| try statNum(rt, "birthtime_nsec", b.nsec) else Value.qnil,
     });
 }
 
@@ -268,12 +361,12 @@ pub fn builtinFileStat(rt: *Runtime, path_arg: Value) Error!Value {
 /// `file` is a path or an open IO, the two `rb_stat` takes. An arbitrary object
 /// answering `to_io` is not honored yet.
 pub fn builtinFileStatMode(rt: *Runtime, file: Value) Error!Value {
-    var st: std.c.Stat = undefined;
+    var st: Stat = undefined;
 
     if (file.isIO()) {
         const rio = file.cast(RIO);
         if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
-        if (std.c.fstat(rio.fd, &st) != 0) return Value.qnil;
+        if (statOf(.{ .fd = rio.fd }, &st) != .SUCCESS) return Value.qnil;
         return statNum(rt, "mode", st.mode);
     }
 
@@ -286,7 +379,7 @@ pub fn builtinFileStatMode(rt: *Runtime, file: Value) Error!Value {
     @memcpy(pathbuf[0..path.len], path);
     pathbuf[path.len] = 0;
 
-    if (std.c.stat(@ptrCast(&pathbuf), &st) != 0) return Value.qnil;
+    if (statOf(.{ .path = @ptrCast(&pathbuf) }, &st) != .SUCCESS) return Value.qnil;
     return statNum(rt, "mode", st.mode);
 }
 

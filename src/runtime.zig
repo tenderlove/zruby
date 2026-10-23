@@ -1753,7 +1753,7 @@ pub const Runtime = struct {
     }
 
     pub fn enableSignalWakeup(self: *Runtime) !void {
-        return self.scheduler.reactor.enableWakeup();
+        return self.scheduler.reactor.enableWakeup(self.mem);
     }
 
     fn takeOne(count: *std.atomic.Value(u32)) bool {
