@@ -18,6 +18,11 @@ class File < IO
     end
   end
 
+  #: (String, untyped, ?mode: String) -> Integer
+  def self.write(path, data, mode: "w")
+    File.open(path, mode) { |f| f.write(data.to_s) }
+  end
+
   def self.dirname(path)
     Primitive.rb_file_dirname(path)
   end

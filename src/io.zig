@@ -665,6 +665,28 @@ test "the mode bits `File::Stat` holds are the ones the platform reports" {
     try testing.expectEqual(@as(u32, 0o111), S.IXUSR | S.IXGRP | S.IXOTH);
 }
 
+test "File.write replaces or appends, stringifies, and returns the bytes written" {
+    const mem = testing.allocator;
+    var scratch = try Scratch.init(mem);
+    defer scratch.deinit();
+
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const path = try scratch.lit("f");
+    defer mem.free(path);
+    const src = try std.fmt.allocPrint(mem,
+        \\n = File.write({0s}, "hello")
+        \\File.write({0s}, "bye")
+        \\File.write({0s}, 42, mode: "a")
+        \\[n, File.read({0s})].inspect
+    , .{path});
+    defer mem.free(src);
+
+    const out = try vm.evalString(mem, src);
+    try testing.expectEqualStrings("[5, \"bye42\"]", out.cast(RString).slice());
+}
+
 test "File.stat answers the fields of the file it names" {
     const mem = testing.allocator;
     var scratch = try Scratch.init(mem);
