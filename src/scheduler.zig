@@ -31,6 +31,8 @@ pub const Scheduler = struct {
     reactor: Reactor = .{},
 
     next_serial: u32 = 0,
+    next_wait_key: u64 = 1,
+    next_wait_seq: u64 = 0,
 
     /// Register the main thread as thread 0. Called at VM init, before bootstrap, so the
     /// main EC is a root from the first allocation. Its `Thread` object is wired later.
@@ -114,6 +116,38 @@ pub const Scheduler = struct {
         self.yieldToSched();
     }
 
+    pub fn newWaitKey(self: *Scheduler) u64 {
+        const k = self.next_wait_key;
+        self.next_wait_key += 1;
+        return k;
+    }
+
+    /// Block the current thread until `wakeOne(key)` picks it, running other threads
+    /// meanwhile. A trap can also wake the main thread early, so callers re-check what
+    /// they were waiting for.
+    pub fn parkOnKey(self: *Scheduler, key: u64) void {
+        const me = self.current;
+        me.status = .blocked;
+        me.waiting_key = key;
+        me.wait_seq = self.next_wait_seq;
+        self.next_wait_seq += 1;
+        self.yieldToSched();
+    }
+
+    /// Make the longest-parked thread waiting on `key` runnable. false when none was.
+    pub fn wakeOne(self: *Scheduler, key: u64) bool {
+        var pick: ?*ThreadState = null;
+        var it = self.iterator();
+        while (it.next()) |t| {
+            if (t.status != .blocked or t.waiting_key != key) continue;
+            if (pick == null or t.wait_seq < pick.?.wait_seq) pick = t;
+        }
+        const t = pick orelse return false;
+        t.status = .runnable;
+        t.waiting_key = 0;
+        return true;
+    }
+
     /// Yield the current thread, letting another runnable thread run before we resume.
     pub fn pass(self: *Scheduler) void {
         self.current.status = .runnable;
@@ -153,6 +187,7 @@ pub const Scheduler = struct {
             .blocked => {
                 main.status = .runnable;
                 main.waiting_on = null;
+                main.waiting_key = 0;
             },
             else => {},
         }
@@ -184,6 +219,8 @@ pub const Scheduler = struct {
                 if (rt.unwrapFatal(rt.errinfo) != rt.errinfo) rt.deliverFatal(rt.errinfo);
             }
         }
+        // A thread that ends holding Mutexes lets them go, so their waiters can run.
+        _ = rt.callRuby(ts.rthread, "release_mutexes", &.{}) catch {};
         ts.rthread.cast(RThread).done = true;
         ts.status = .finished;
         sched.wake(ts);

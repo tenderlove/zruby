@@ -153,6 +153,26 @@ pub const RThread = struct {
         return ary.get();
     }
 
+    /// `Primitive.rb_thread_wait_key`: a fresh key for `rb_thread_park`/`rb_thread_wake`.
+    pub fn waitKeyPrimitive(rt: *Runtime) Error!Value {
+        return Value.fromInt(@intCast(rt.scheduler.newWaitKey()));
+    }
+
+    /// `Primitive.rb_thread_park(key)`: block until a `rb_thread_wake(key)` picks this
+    /// thread. It can also return early (a trap on the main thread), so callers loop on
+    /// their own condition.
+    pub fn parkPrimitive(rt: *Runtime, key: Value) Error!Value {
+        rt.scheduler.parkOnKey(@intCast(key.toInt()));
+        try rt.checkInterrupts();
+        return Value.qnil;
+    }
+
+    /// `Primitive.rb_thread_wake(key)`: make the longest waiter on `key` runnable. Does
+    /// not switch to it.
+    pub fn wakePrimitive(rt: *Runtime, key: Value) Error!Value {
+        return Value.fromBool(rt.scheduler.wakeOne(@intCast(key.toInt())));
+    }
+
     /// `Thread.pass`'s Primitive: yield to another runnable thread.
     pub fn passPrimitive(rt: *Runtime) Error!Value {
         rt.scheduler.pass();
@@ -177,6 +197,8 @@ pub const ThreadState = struct {
     serial: u32 = 0,
     next: ?*ThreadState = null,
     waiting_on: ?*ThreadState = null,
+    waiting_key: u64 = 0,
+    wait_seq: u64 = 0,
     waiting_fd: i32 = -1,
     waiting_wants: Wants = .read,
     interruptible: bool = false,
@@ -372,6 +394,54 @@ test "Thread.new runs its block on a green thread; #value returns the result" {
         \\t = Thread.new { 1 }
         \\t.join.equal?(t)
     ));
+}
+
+test "a Mutex keeps other threads out until it is unlocked" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\m = Mutex.new
+        \\log = []
+        \\a = Thread.new { m.synchronize { log << :a1; Thread.pass; log << :a2 } }
+        \\b = Thread.new { m.synchronize { log << :b1; Thread.pass; log << :b2 } }
+        \\a.join; b.join
+        \\m.lock
+        \\w = Thread.new { m.synchronize { log << :w } }
+        \\Thread.pass
+        \\log << :held
+        \\m.unlock
+        \\w.join
+        \\log.inspect
+    );
+    try testing.expectEqualStrings("[:a1, :a2, :b1, :b2, :held, :w]", out.cast(RString).slice());
+}
+
+test "Mutex errors, and a thread that dies holding a Mutex releases it" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\m = Mutex.new
+        \\out = []
+        \\m.lock
+        \\out << (begin; m.lock; rescue ThreadError => e; e.message; end)
+        \\out << Thread.new { begin; m.unlock; rescue ThreadError => e; e.message; end }.value
+        \\out << Thread.new { m.try_lock }.value
+        \\m.unlock
+        \\out << (begin; m.unlock; rescue ThreadError => e; e.message; end)
+        \\Thread.new { m.lock }.join
+        \\out << m.locked?
+        \\t = Thread.new { m.lock; raise "boom" }
+        \\begin; t.join; rescue RuntimeError; end
+        \\out << m.locked?
+        \\out.inspect
+    );
+    try testing.expectEqualStrings(
+        \\["deadlock; recursive locking", "Attempt to unlock a mutex which is locked by another thread/fiber", false, "Attempt to unlock a mutex which is not locked", false, false]
+    , out.cast(RString).slice());
 }
 
 test "several threads run and join, sharing state through a global" {
