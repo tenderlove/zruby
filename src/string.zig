@@ -611,6 +611,7 @@ pub const RString = struct {
         try rt.defineMethod(rt.cString, "split", strSplit);
         try rt.defineMethod(rt.cString, "dup", strDup);
         try rt.defineMethod(rt.cString, "inspect", strInspect);
+        try rt.defineMethod(rt.cString, "getbyte", strGetByte);
     }
 
     /// `String#sub` and `#gsub`. Only the two-argument form: the block and Hash
@@ -729,6 +730,21 @@ pub const RString = struct {
         defer out.deinit(rt.mem);
         try inspectInto(rt.mem, &out, recv.cast(RString).slice(), recv.encodingIndex());
         return rt.newStringIn(out.items, .utf_8);
+    }
+
+    fn strGetByte(rt: *Runtime, recv: Value, i: Value) Error!Value {
+        var pos = try toIndex(rt, i);
+
+        const total: i64 = @intCast(recv.cast(RString).slice().len);
+
+        if (pos < 0) {
+            pos += total;
+        }
+        if (pos < 0 or total <= pos) {
+            return Value.qnil;
+        }
+        const byte = recv.cast(RString).slice()[@bitCast(pos)];
+        return Value.fromInt(byte);
     }
 
     pub fn inspectInto(mem: std.mem.Allocator, out: *std.ArrayList(u8), bytes: []const u8, idx: encoding.Index) error{OutOfMemory}!void {

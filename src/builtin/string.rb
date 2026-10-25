@@ -28,6 +28,7 @@ class String
   #   def chars: () -> Array
   #   def bytes: () -> Array
   #   def unpack: (String) -> Array
+  #   def getbyte: (Integer) -> Integer?
 
   #: () -> String
   def to_s
