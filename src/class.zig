@@ -535,9 +535,8 @@ pub const RClass = struct {
         if (args.len < 1 or args.len > 2) {
             return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 1..2)", .{args.len});
         }
-        if (!recv.isClass() and !recv.isModule()) {
-            return rt.raiseWith(rt.eTypeError, "the receiver is not a class or module");
-        }
+        std.debug.assert(recv.isClass() or recv.isModule());
+
         const inherit = args.len < 2 or args[1].isTruthy();
 
         const scope = rt.newScope();
