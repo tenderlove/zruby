@@ -24,7 +24,6 @@ const c = @import("prism_c");
 
 /// Synthetic local holding the `...` block (positional args ride `forward_slots`).
 /// `%`-prefixed so it can't collide with a Ruby identifier, like `%cref`/`%ep`.
-
 const primitive = @import("../primitive.zig");
 const source = @import("../source.zig");
 const encoding = @import("../encoding.zig");
@@ -384,6 +383,7 @@ pub const Compiler = struct {
             c.PM_RANGE_NODE => try cc.compileRangeNode(scope, @ptrCast(@alignCast(node))),
             c.PM_REQUIRED_PARAMETER_NODE => try cc.compileRequiredParameterNode(scope, @ptrCast(node)),
             c.PM_REGULAR_EXPRESSION_NODE => try cc.compileRegularExpressionNode(scope, @ptrCast(@alignCast(node))),
+            c.PM_RESCUE_MODIFIER_NODE => try cc.compileRescueModifierNode(scope, @ptrCast(@alignCast(node))),
             c.PM_RETURN_NODE => try cc.afterJump(scope, try cc.compileReturnNode(scope, @ptrCast(@alignCast(node)))),
             c.PM_SCOPE_NODE => return cc.notImplemented(node, null),
             c.PM_SELF_NODE => try scope.readVariable(.self, scope.currentBlock()),
@@ -468,7 +468,7 @@ pub const Compiler = struct {
         // Variables that are not Ruby locals like `self`, `%cref`, a loop's break
         // variable all reach the pad as ordinary SSA values.
         for (0..scope.varCount()) |i| {
-            const v: Var = @enumFromInt(i);
+            const v: Var = @fromBackingInt(@intCast(i));
             if (scope.slotOf(v) != null or !scope.hasDef(v) or scope.isRetired(v)) continue;
             try scope.writeVariable(v, pad, try scope.readVariable(v, scope.currentBlock()));
         }
@@ -656,6 +656,95 @@ pub const Compiler = struct {
         // the `begin` as a whole does not fall through. `exit` is dead, but the sweep
         // that drops it runs over blocks that are all filled, so it gets a terminator
         // and the cursor goes back to a block that really is the end of a path.
+        if (phi_params.items.len == 0) {
+            phi_params.deinit(cc.allocator);
+            const nil = try scope.pushLeave(try scope.pushLoadNil());
+            scope.setCurrentBlock(normal_block);
+            return nil;
+        }
+        if (phi_params.items.len == 1) {
+            const only = phi_params.items[0];
+            phi_params.deinit(cc.allocator);
+            return only;
+        }
+        return try scope.pushPhi(phi_params);
+    }
+
+    fn compileRescueModifierNode(
+        cc: *Compiler,
+        scope: *Scope,
+        node: *const c.pm_rescue_modifier_node_t,
+    ) !*Insn {
+        try cc.spillLocals(scope);
+
+        const saved = try scope.pushGetException();
+        try scope.rescue_saved.append(cc.allocator, saved);
+        defer _ = scope.rescue_saved.pop();
+
+        const region = try cc.openRegion(scope);
+        const pad = region.pad;
+        const exit = region.exit;
+
+        scope.handler = pad;
+        region.body_entry.handler = pad;
+        scope.setCurrentBlock(region.body_entry);
+        const body_val = try cc.compileNode(scope, node.*.expression);
+
+        const normal_val = body_val;
+        const normal_terminated = scope.currentBlock().isTerminated();
+        const normal_block = scope.currentBlock();
+        if (!normal_terminated) try scope.pushJump(exit);
+        scope.handler = region.outer;
+
+        scope.setCurrentBlock(pad);
+        const exc = try scope.pushGetException();
+        try cc.reloadLocalsInPad(scope, pad);
+
+        {
+            const index = comptime primitive.indexOf(&primitive.table, "rb_exc_rescuable_p").?;
+            const rescuable = try scope.pushInvokeBuiltin(index, "rb_exc_rescuable_p", &.{exc});
+            const clauses = try scope.newBlock();
+            const past = try scope.newBlock();
+            try scope.pushCond(try scope.pushTest(rescuable), clauses, past);
+            try scope.sealBlock(clauses);
+            try scope.sealBlock(past);
+            scope.setCurrentBlock(past);
+            const self_past = try scope.readVariable(.self, scope.currentBlock());
+            _ = try scope.pushLeave(try scope.pushCall(self_past, "raise", &.{exc}));
+            scope.setCurrentBlock(clauses);
+        }
+
+        const arm = try scope.newBlock();
+        const cref = try scope.readVariable(.cref, scope.currentBlock());
+        const klass = try scope.pushGetConstant(cref, "StandardError");
+        try cc.emitEqqTest(scope, klass, exc, arm);
+
+        const self_val = try scope.readVariable(.self, scope.currentBlock());
+        _ = try scope.pushLeave(try scope.pushCall(self_val, "raise", &.{exc}));
+
+        try scope.retry_stack.append(cc.allocator, .{ .body = region.body_entry, .saved = saved });
+
+        var phi_params: std.ArrayList(*Insn) = .empty;
+        errdefer phi_params.deinit(cc.allocator);
+        if (!normal_terminated) try phi_params.append(cc.allocator, normal_val);
+
+        try scope.sealBlock(arm);
+        scope.setCurrentBlock(arm);
+
+        const val = try cc.compileNode(scope, node.*.rescue_expression);
+
+        if (!scope.currentBlock().isTerminated()) {
+            try scope.pushSetException(saved);
+            try scope.pushJump(exit);
+            try phi_params.append(cc.allocator, val);
+        }
+
+        _ = scope.retry_stack.pop();
+        try scope.sealBlock(region.body_entry);
+
+        try scope.sealBlock(exit);
+        scope.setCurrentBlock(exit);
+
         if (phi_params.items.len == 0) {
             phi_params.deinit(cc.allocator);
             const nil = try scope.pushLeave(try scope.pushLoadNil());
@@ -3499,9 +3588,9 @@ pub const Compiler = struct {
         const parts = node.*.parts.nodes[0..node.*.parts.size];
 
         var acc = if (c.PM_NODE_TYPE(parts[0]) == c.PM_STRING_NODE)
-                try self.compileNode(scope, parts[0])
-            else
-                try self.compileObjToString(scope, try self.compileNode(scope, parts[0]));
+            try self.compileNode(scope, parts[0])
+        else
+            try self.compileObjToString(scope, try self.compileNode(scope, parts[0]));
 
         for (parts[1..]) |part| {
             const str = if (c.PM_NODE_TYPE(part) == c.PM_STRING_NODE)
@@ -5484,4 +5573,31 @@ test "a for loop is each with a block whose locals are the enclosing scope's" {
         \\[sum, x, seen, pairs, fs.map(&:call), skipped, broke, first_even([1, 4]), h].inspect
     );
     try testing.expectEqualStrings("[6, 3, 3, [3, 7], [2, 2], [1, 3], 20, 4, [7]]", v.cast(RString).slice());
+}
+
+test "rescue modifier handles exceptions and supports retry" {
+    const Process = @import("../process.zig").Process;
+    const RString = @import("../string.zig").RString;
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\def retry_test
+        \\  retried = false
+        \\  (raise "err" if !retried; :success) rescue (retried = true; retry)
+        \\end
+        \\non_standard = begin
+        \\  (raise Exception rescue :caught)
+        \\rescue Exception
+        \\  :uncaught
+        \\end
+        \\[
+        \\  (1 rescue 2),
+        \\  (raise "boom" rescue 2),
+        \\  non_standard,
+        \\  retry_test,
+        \\].inspect
+    );
+    try testing.expectEqualStrings("[1, 2, :uncaught, :success]", v.cast(RString).slice());
 }
