@@ -609,6 +609,37 @@ pub const RClass = struct {
         return Value.qtrue;
     }
 
+    fn cvarId(rt: *Runtime, arg: Value) Error!SymbolId {
+        const id = try rt.nameArgToId(arg);
+        const name = rt.symbols.nameOf(id);
+        if (!std.mem.startsWith(u8, name, "@@")) {
+            return rt.raisef(rt.eNameError, "'{s}' is not allowed as a class variable name", .{name});
+        }
+        return id;
+    }
+
+    fn modClassVariableGet(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        if (args.len != 1) return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 1)", .{args.len});
+        std.debug.assert(recv.isClass() or recv.isModule());
+        const id = try cvarId(rt, args[0]);
+        return recv.cvarGet(rt, id);
+    }
+
+    fn modClassVariableSet(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        if (args.len != 2) return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 2)", .{args.len});
+        std.debug.assert(recv.isClass() or recv.isModule());
+        const id = try cvarId(rt, args[0]);
+        try recv.cvarSet(rt, id, args[1]);
+        return args[1];
+    }
+
+    fn modClassVariableDefined(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        if (args.len != 1) return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 1)", .{args.len});
+        std.debug.assert(recv.isClass() or recv.isModule());
+        const id = try cvarId(rt, args[0]);
+        return Value.fromBool(recv.cvarDefined(rt, id));
+    }
+
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineMethod(rt.cClass, "allocate", classAllocate);
         try rt.defineMethod(rt.cModule, "const_defined?", modConstDefined);
@@ -625,6 +656,9 @@ pub const RClass = struct {
         try rt.defineMethod(rt.cModule, "private", modPrivate);
         try rt.defineMethod(rt.cModule, "public", modPublic);
         try rt.defineMethod(rt.cModule, "protected", modProtected);
+        try rt.defineMethod(rt.cModule, "class_variable_get", modClassVariableGet);
+        try rt.defineMethod(rt.cModule, "class_variable_set", modClassVariableSet);
+        try rt.defineMethod(rt.cModule, "class_variable_defined?", modClassVariableDefined);
     }
 };
 
@@ -1297,9 +1331,187 @@ test "alias_method refuses what it cannot alias" {
     )).cast(RArray);
 
     try testing.expectEqualStrings("undefined method 'nope' for class 'F'", (try out.get(0)).cast(RString).slice());
-    // CRuby names the value here (`1 is not ...`); this message names its class,
-    // which is what `nameArgToId` does for `attr_accessor` and `private` too.
     try testing.expectEqualStrings("Integer is not a symbol nor a string", (try out.get(1)).cast(RString).slice());
     try testing.expectEqualStrings("wrong number of arguments (given 1, expected 2)", (try out.get(2)).cast(RString).slice());
     try testing.expectEqualStrings("can't modify frozen Class: G", (try out.get(3)).cast(RString).slice());
+}
+
+test "cvars work" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = (try vm.evalString(mem,
+        \\ class F
+        \\   @@foo = 123
+        \\   def self.foo; @@foo; end
+        \\ end
+        \\ F.foo
+    ));
+
+    try testing.expectEqual(Value.fromInt(123), out);
+}
+
+test "cvars read from parent" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = (try vm.evalString(mem,
+        \\ class A
+        \\   @@foo = 123
+        \\ end
+        \\ class B < A
+        \\   def self.foo; @@foo; end
+        \\ end
+        \\ B.foo
+    ));
+
+    try testing.expectEqual(Value.fromInt(123), out);
+}
+
+test "cvars write updates parent" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = (try vm.evalString(mem,
+        \\ class A
+        \\   @@foo = 123
+        \\   def self.foo; @@foo; end
+        \\ end
+        \\ class B < A
+        \\   def self.set_foo val
+        \\     @@foo = val
+        \\   end
+        \\ end
+        \\ B.set_foo 456
+        \\ A.foo
+    ));
+
+    try testing.expectEqual(Value.fromInt(456), out);
+}
+
+test "cvars with included module" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = (try vm.evalString(mem,
+        \\ module M
+        \\   @@foo = 42
+        \\   def self.foo; @@foo; end
+        \\ end
+        \\ class C
+        \\   include M
+        \\   def self.foo; @@foo; end
+        \\   def self.set_foo val
+        \\     @@foo = val
+        \\   end
+        \\ end
+        \\ C.set_foo 99
+        \\ [C.foo, M.foo]
+    )).cast(RArray);
+
+    try testing.expectEqual(Value.fromInt(99), try out.get(0));
+    try testing.expectEqual(Value.fromInt(99), try out.get(1));
+}
+
+test "uninitialized cvar raises NameError" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = (try vm.evalString(mem,
+        \\ class X
+        \\   def self.foo; @@uninit; end
+        \\ end
+        \\ begin
+        \\   X.foo
+        \\ rescue NameError => e
+        \\   e.message
+        \\ end
+    )).cast(RString);
+
+    try testing.expectEqualStrings("uninitialized class variable @@uninit in X", out.slice());
+}
+
+test "cvar overtaken raises RuntimeError" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = (try vm.evalString(mem,
+        \\ class Parent; end
+        \\ class Child < Parent
+        \\   @@foo = 1
+        \\   def self.foo; @@foo; end
+        \\ end
+        \\ class Parent
+        \\   @@foo = 2
+        \\ end
+        \\ begin
+        \\   Child.foo
+        \\ rescue RuntimeError => e
+        \\   e.message
+        \\ end
+    )).cast(RString);
+
+    try testing.expectEqualStrings("class variable @@foo of Child is overtaken by Parent", out.slice());
+}
+
+test "defined cvar" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = (try vm.evalString(mem,
+        \\ class D
+        \\   @@foo = 1
+        \\   def self.check
+        \\     [defined?(@@foo), defined?(@@bar)]
+        \\   end
+        \\ end
+        \\ D.check
+    )).cast(RArray);
+
+    try testing.expectEqualStrings("class variable", (try out.get(0)).cast(RString).slice());
+    try testing.expectEqual(Value.qnil, try out.get(1));
+}
+
+test "cvar operator and or write" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = (try vm.evalString(mem,
+        \\ class Op
+        \\   @@count = 10
+        \\   @@count += 5
+        \\   @@cached ||= 20
+        \\   @@cached ||= 30
+        \\   def self.vals; [@@count, @@cached]; end
+        \\ end
+        \\ Op.vals
+    )).cast(RArray);
+
+    try testing.expectEqual(Value.fromInt(15), try out.get(0));
+    try testing.expectEqual(Value.fromInt(20), try out.get(1));
+}
+
+test "class_variable_get and set methods" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = (try vm.evalString(mem,
+        \\ class C
+        \\   class_variable_set :@@x, 99
+        \\   [class_variable_defined?(:@@x), class_variable_get(:@@x), class_variable_defined?(:@@y)]
+        \\ end
+    )).cast(RArray);
+
+    try testing.expectEqual(Value.qtrue, try out.get(0));
+    try testing.expectEqual(Value.fromInt(99), try out.get(1));
+    try testing.expectEqual(Value.qfalse, try out.get(2));
 }

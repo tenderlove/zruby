@@ -369,6 +369,153 @@ pub const Value = enum(u64) {
         return h.fieldsBase()[index];
     }
 
+    pub fn cvarGet(self: Value, rt: *Runtime, name: SymbolId) runtime.Error!Value {
+        std.debug.assert(self.isHeapObject());
+        std.debug.assert(self.isClass() or self.isModule() or self.isIClass());
+
+        var front: ?Value = null;
+        var target: ?Value = null;
+        var found_val: Value = Value.absent;
+
+        var cur: Value = self;
+        var is_first = true;
+        while (cur.isHeapObject()) {
+            const actual = cur.resolveIClass();
+            if (actual.isHeapObject()) {
+                const h = actual.header();
+                if (rt.shapes.indexOf(h.shape().id, name)) |idx| {
+                    if (front == null) {
+                        front = actual;
+                    }
+                    target = actual;
+                    found_val = h.fieldsBase()[idx];
+                }
+            }
+            if (is_first) {
+                is_first = false;
+                cur = cvarFrontKlass(cur);
+            } else {
+                cur = cur.cast(RClass).super;
+            }
+        }
+
+        if (target) |tgt| {
+            if (front) |fr| {
+                if (fr != tgt) {
+                    var buf1: [128]u8 = undefined;
+                    var buf2: [128]u8 = undefined;
+                    return rt.raisef(
+                        rt.eRuntimeError,
+                        "class variable {s} of {s} is overtaken by {s}",
+                        .{ rt.symbols.nameOf(name), fr.cast(RClass).class2name(&buf1), tgt.cast(RClass).class2name(&buf2) },
+                    );
+                }
+            }
+            return found_val;
+        }
+
+        var buf: [128]u8 = undefined;
+        return rt.raisef(
+            rt.eNameError,
+            "uninitialized class variable {s} in {s}",
+            .{ rt.symbols.nameOf(name), self.resolveIClass().cast(RClass).class2name(&buf) },
+        );
+    }
+
+    pub fn cvarSet(self: Value, rt: *Runtime, name: SymbolId, val: Value) runtime.Error!void {
+        std.debug.assert(self.isHeapObject());
+        std.debug.assert(self.isClass() or self.isModule() or self.isIClass());
+
+        var front: ?Value = null;
+        var target: ?Value = null;
+
+        var cur: Value = self;
+        var is_first = true;
+        while (cur.isHeapObject()) {
+            const actual = cur.resolveIClass();
+            if (actual.isHeapObject()) {
+                const h = actual.header();
+                if (rt.shapes.indexOf(h.shape().id, name) != null) {
+                    if (front == null) {
+                        front = actual;
+                    }
+                    target = actual;
+                }
+            }
+            if (is_first) {
+                is_first = false;
+                cur = cvarFrontKlass(cur);
+            } else {
+                cur = cur.cast(RClass).super;
+            }
+        }
+
+        if (target) |tgt| {
+            if (front) |fr| {
+                if (fr != tgt) {
+                    var buf1: [128]u8 = undefined;
+                    var buf2: [128]u8 = undefined;
+                    return rt.raisef(
+                        rt.eRuntimeError,
+                        "class variable {s} of {s} is overtaken by {s}",
+                        .{ rt.symbols.nameOf(name), fr.cast(RClass).class2name(&buf1), tgt.cast(RClass).class2name(&buf2) },
+                    );
+                }
+            }
+            return tgt.ivarSet(rt, name, val);
+        } else {
+            const dest = cvarOwner(self);
+            return dest.ivarSet(rt, name, val);
+        }
+    }
+
+    pub fn cvarDefined(self: Value, rt: *const Runtime, name: SymbolId) bool {
+        if (!self.isHeapObject()) return false;
+        if (!self.isClass() and !self.isModule() and !self.isIClass()) return false;
+
+        var cur: Value = self;
+        var is_first = true;
+        while (cur.isHeapObject()) {
+            const actual = cur.resolveIClass();
+            if (actual.isHeapObject()) {
+                const h = actual.header();
+                if (rt.shapes.indexOf(h.shape().id, name) != null) {
+                    return true;
+                }
+            }
+            if (is_first) {
+                is_first = false;
+                cur = cvarFrontKlass(cur);
+            } else {
+                cur = cur.cast(RClass).super;
+            }
+        }
+        return false;
+    }
+
+    fn cvarFrontKlass(klass: Value) Value {
+        if (klass.isHeapObject() and klass.isClass() and klass.cast(RClass).attached != Value.absent) {
+            const attached = klass.cast(RClass).attached;
+            if (attached.isClass() or attached.isModule()) {
+                return attached;
+            }
+        }
+        return if (klass.isHeapObject()) klass.cast(RClass).super else Value.qnil;
+    }
+
+    fn cvarOwner(v: Value) Value {
+        var cur = v;
+        while (cur.isHeapObject() and cur.isClass() and cur.cast(RClass).attached != Value.absent) {
+            const att = cur.cast(RClass).attached;
+            if (att.isClass() or att.isModule()) {
+                cur = att;
+            } else {
+                cur = cur.cast(RClass).super;
+            }
+        }
+        return cur.resolveIClass();
+    }
+
     pub fn ivarSet(self: Value, rt: *Runtime, name: SymbolId, val: Value) runtime.Error!void {
         if (self.isFrozen()) return rt.raiseFrozen(self);
 

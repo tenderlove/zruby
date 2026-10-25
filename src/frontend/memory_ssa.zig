@@ -382,6 +382,7 @@ fn storeTarget(insn: *Insn) ?StoreTarget {
     return switch (insn.data) {
         .setlocal => |x| .{ .slot = .{ .local = .{ .ep = x.ep, .offset = x.offset } } },
         .setiv => |x| .{ .slot = .{ .ivar = .{ .recv = x.recv, .name = x.name } } },
+        .setclassiv => |x| .{ .slot = .{ .ivar = .{ .recv = x.recv, .name = x.name } } },
         .set_global => |x| .{ .slot = .{ .global = .{ .name = x.name } } },
         .aset, .hset => .element,
 
@@ -420,6 +421,7 @@ fn storeTarget(insn: *Insn) ?StoreTarget {
         .get_ep,
         .getlocal,
         .getiv,
+        .getclassiv,
         .get_global,
         .cond,
         .jump,

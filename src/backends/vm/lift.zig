@@ -616,6 +616,8 @@ const Lifter = struct {
             .ldrivar => |x| try scope.pushInstanceVariableRead(args[0], x.name),
             .strivar => |x| try scope.pushInstanceVariableWrite(args[0], x.name, args[1]),
             .ldrglobal => |x| try scope.pushGetGlobalVariable(x.name),
+            .strclsivar => |x| try scope.pushClassVariableWrite(args[0], x.name, args[1]),
+            .ldrclsivar => |x| try scope.pushClassVariableRead(args[0], x.name),
             .strglobal => |x| blk: {
                 try scope.pushSetGlobalVariable(x.name, args[0]);
                 break :blk null;

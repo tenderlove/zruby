@@ -1346,11 +1346,11 @@ pub const Function = struct {
                     // Frame reads the splice replaces, and ordinary instructions.
                     .alen, .aset, .aget, .hset, .hget, .cset, .cget, .eql, .checkblock, .blockself, .invokeblock, .invokebuiltin,
                     .add, .sub, .mul, .div, .saturating_add, .fixsign, .getparam, .get_ep, .getlocal, .setlocal, .get_global, .set_global,
-                    .getiv, .setiv, .get_constant, .set_constant, .loadi, .loadfloat, .loadstr, .loadbig,
+                    .getiv, .setiv, .setclassiv, .get_constant, .set_constant, .loadi, .loadfloat, .loadstr, .loadbig,
                     .loadencoding, .loadregexp, .toregexp, .dup, .anytostring, .concatstring, .loadsym,
                     .loadnil, .loadtrue, .loadfalse, .loadfrozencore, .loadrootcbase, .loadcref, .loadblock, .block_given,
                     .new_hash, .new_array, .newrange, .phi, .tst, .istype, .guardtype, .checktype, .checkcmp, .checkdecl,
-                    .gte, .gt, .lte, .lt, .not, .intern, .jump, .cond,
+                    .gte, .gt, .lte, .lt, .not, .intern, .jump, .cond, .getclassiv
                     => {},
                 }
             }

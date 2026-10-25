@@ -353,6 +353,8 @@ fn transfer(insn: *Insn, types: []const TypeSet, returns: ReturnTable, bind: Bin
         .set_global,
         .getiv,
         .setiv,
+        .getclassiv,
+        .setclassiv,
         .cond,
         .jump,
         .leave,

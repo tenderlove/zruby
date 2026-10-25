@@ -492,6 +492,14 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .setiv = .{ .recv = recv, .name = name, .value = value } });
     }
 
+    pub fn pushClassVariableRead(self: *Scope, recv: *Insn, name: []const u8) !*Insn {
+        return try self.pushInsn(.{ .getclassiv = .{ .recv = recv, .name = name } });
+    }
+
+    pub fn pushClassVariableWrite(self: *Scope, recv: *Insn, name: []const u8, value: *Insn) !*Insn {
+        return try self.pushInsn(.{ .setclassiv = .{ .recv = recv, .name = name, .value = value } });
+    }
+
     pub fn pushIntern(self: *Scope, recv: *Insn) !*Insn {
         return try self.pushInsn(.{ .intern = .{ .recv = recv } });
     }

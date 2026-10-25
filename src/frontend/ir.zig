@@ -86,6 +86,8 @@ pub const InstructionName = enum {
     set_global,
     getiv,
     setiv,
+    getclassiv,
+    setclassiv,
     cond,
     jump,
     leave,
@@ -405,6 +407,17 @@ pub const Instruction = union(InstructionName) {
     },
 
     setiv: struct {
+        recv: *Insn,
+        name: []const u8,
+        value: *Insn,
+    },
+
+    getclassiv: struct {
+        recv: *Insn,
+        name: []const u8,
+    },
+
+    setclassiv: struct {
         recv: *Insn,
         name: []const u8,
         value: *Insn,
@@ -794,12 +807,13 @@ pub const Instruction = union(InstructionName) {
 
             .defined => |x| switch (x.kind) {
                 .constant => Effect.readOnly(.Constant),
-                .ivar, .func, .method => Effect.readOnly(.Heap),
+                .ivar, .func, .method, .cvar => Effect.readOnly(.Heap),
                 else => unreachable,
             },
 
-            .aset, .hset, .setiv => Effect.promote(.Heap),
+            .aset, .hset, .setiv, .setclassiv => Effect.promote(.Heap),
             .getiv => Effect.readOnly(.Heap),
+            .getclassiv => Effect.readOnly(.Heap),
             .aget => Effect.readOnly(.Heap),
             .alen => Effect.readOnly(.Heap),
 

@@ -226,6 +226,8 @@ pub const LirInsn = union(enum) {
     alias: struct { cref: Reg, new_name: Reg, old_name: Reg },
     strivar: struct { recv: Reg, name: []const u8, src: Reg },
     ldrivar: struct { dst: Reg, recv: Reg, name: []const u8 },
+    strclsivar: struct { recv: Reg, name: []const u8, src: Reg },
+    ldrclsivar: struct { dst: Reg, recv: Reg, name: []const u8 },
     invokebuiltin: struct { index: u16, argc: u8, saved: u16 = 0 },
     strglobal: struct { name: []const u8, src: Reg },
     ldrglobal: struct { dst: Reg, name: []const u8 },
@@ -299,6 +301,14 @@ pub const LirInsn = union(enum) {
             .strivar => |x| {
                 op.read(x.recv);
                 op.read(x.src);
+            },
+            .strclsivar => |x| {
+                op.read(x.recv);
+                op.read(x.src);
+            },
+            .ldrclsivar => |x| {
+                op.read(x.recv);
+                op.writes(x.dst);
             },
             .ldrivar => |x| {
                 op.read(x.recv);
@@ -1163,7 +1173,17 @@ const LirAssembler = struct {
                 .name = x.name,
                 .src = try site.read(x.value),
             } }),
+            .setclassiv => |x| try self.append(mem, insn, .{ .strclsivar = .{
+                .recv = try site.read(x.recv),
+                .name = x.name,
+                .src = try site.read(x.value),
+            } }),
             .getiv => |x| try self.append(mem, insn, .{ .ldrivar = .{
+                .dst = site.write(insn),
+                .recv = try site.read(x.recv),
+                .name = x.name,
+            } }),
+            .getclassiv => |x| try self.append(mem, insn, .{ .ldrclsivar = .{
                 .dst = site.write(insn),
                 .recv = try site.read(x.recv),
                 .name = x.name,
@@ -3287,7 +3307,19 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try writeReg(x.src, w);
             try w.print(" (\"{s}\")", .{x.name});
         },
+        .strclsivar => |x| {
+            try writeReg(x.recv, w);
+            try w.print(", ", .{});
+            try writeReg(x.src, w);
+            try w.print(" (\"{s}\")", .{x.name});
+        },
         .ldrivar => |x| {
+            try writeReg(x.dst, w);
+            try w.print(", ", .{});
+            try writeReg(x.recv, w);
+            try w.print(" (\"{s}\")", .{x.name});
+        },
+        .ldrclsivar => |x| {
             try writeReg(x.dst, w);
             try w.print(", ", .{});
             try writeReg(x.recv, w);

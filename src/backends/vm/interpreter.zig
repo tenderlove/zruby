@@ -3318,6 +3318,34 @@ pub const VM = struct {
                 pc += 1;
                 continue :vm v.step(publish, pc);
             },
+            .strclsivar => {
+                const x: SetIvar = @bitCast(v.words[pc]);
+                const recv = regs[x.recv];
+                std.debug.assert(recv.isClass() or recv.isModule());
+
+                self.ec.sp = sp;
+                recv.cvarSet(self.rt, v.iseq.symbolIds()[x.sym], regs[x.src]) catch |err| {
+                    try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.step(publish, pc);
+                };
+                v.reload();
+                pc += 1;
+                continue :vm v.step(publish, pc);
+            },
+            .ldrclsivar => {
+                const x: GetIvar = @bitCast(v.words[pc]);
+                const recv = regs[x.recv];
+                std.debug.assert(recv.isClass() or recv.isModule());
+
+                self.ec.sp = sp;
+                regs[x.dst] = recv.cvarGet(self.rt, v.iseq.symbolIds()[x.sym]) catch |err| {
+                    try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.step(publish, pc);
+                };
+                v.reload();
+                pc += 1;
+                continue :vm v.step(publish, pc);
+            },
             .pusharg => {
                 const x: PushArg = @bitCast(v.words[pc]);
                 if (sp + 1 > self.ec.stack.len) {
@@ -3757,6 +3785,7 @@ fn definedValue(rt: *Runtime, kind: ir.DefinedKind, on: Value, caller: Value, id
         else
             (on.isClass() or on.isModule()) and rt.scopedConstDefined(on, id),
         .ivar => on.isHeapObject() and rt.shapes.indexOf(on.header().shape().id, id) != null,
+        .cvar => on.cvarDefined(rt, id),
         .func => rt.findMethod(on, id) != null,
         .method => if (rt.findMethod(on, id)) |m| switch (m.cast(RMethod).visibility) {
             .public => true,
@@ -3769,6 +3798,7 @@ fn definedValue(rt: *Runtime, kind: ir.DefinedKind, on: Value, caller: Value, id
     return rt.newFrozenString(switch (kind) {
         .constant => "constant",
         .ivar => "instance-variable",
+        .cvar => "class variable",
         .func, .method => "method",
         else => unreachable,
     });
@@ -4049,6 +4079,8 @@ pub const Encoded = union(Op) {
     alias: Alias,
     strivar: SetIvar,
     ldrivar: GetIvar,
+    strclsivar: SetIvar,
+    ldrclsivar: GetIvar,
     invokebuiltin: InvokeBuiltin,
     strglobal: SetGlobal,
     ldrglobal: GetGlobal,
@@ -4166,6 +4198,8 @@ pub fn decode(word: u64) error{InvalidOpcode}!Encoded {
         .alias => .{ .alias = @bitCast(word) },
         .strivar => .{ .strivar = @bitCast(word) },
         .ldrivar => .{ .ldrivar = @bitCast(word) },
+        .strclsivar => .{ .strclsivar = @bitCast(word) },
+        .ldrclsivar => .{ .ldrclsivar = @bitCast(word) },
         .invokebuiltin => .{ .invokebuiltin = @bitCast(word) },
         .strglobal => .{ .strglobal = @bitCast(word) },
         .ldrglobal => .{ .ldrglobal = @bitCast(word) },
@@ -4467,6 +4501,18 @@ const Pools = struct {
             }),
             .ldrivar => |x| @bitCast(GetIvar{
                 .op = .ldrivar,
+                .dst = try p.reg(x.dst),
+                .recv = try p.reg(x.recv),
+                .sym = try p.symbolIndex(x.name),
+            }),
+            .strclsivar => |x| @bitCast(SetIvar{
+                .op = .strclsivar,
+                .recv = try p.reg(x.recv),
+                .src = try p.reg(x.src),
+                .sym = try p.symbolIndex(x.name),
+            }),
+            .ldrclsivar => |x| @bitCast(GetIvar{
+                .op = .ldrclsivar,
                 .dst = try p.reg(x.dst),
                 .recv = try p.reg(x.recv),
                 .sym = try p.symbolIndex(x.name),
@@ -5242,6 +5288,16 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
             .recv = x.recv,
             .name = try symbolAt(rt, iseq, x.sym),
         } },
+        .strclsivar => |x| .{ .strclsivar = .{
+            .recv = x.recv,
+            .name = try symbolAt(rt, iseq, x.sym),
+            .src = x.src,
+        } },
+        .ldrclsivar => |x| .{ .ldrclsivar = .{
+            .dst = x.dst,
+            .recv = x.recv,
+            .name = try symbolAt(rt, iseq, x.sym),
+        } },
         .invokebuiltin => |x| .{ .invokebuiltin = .{ .index = x.index, .argc = x.argc, .saved = x.saved } },
         .strlocal => |x| .{ .strlocal = .{ .ep = x.ep, .offset = x.offset, .src = x.src } },
         .ldrexc => |x| .{ .ldrexc = .{ .dst = x.dst } },
@@ -5781,6 +5837,8 @@ test "every instruction survives a trip through the ISeq" {
         .{ .alias = .{ .cref = 1, .new_name = 2, .old_name = 3 } },
         .{ .strivar = .{ .recv = 1, .name = "@ivar", .src = 2 } },
         .{ .ldrivar = .{ .dst = 1, .recv = 2, .name = "@ivar" } },
+        .{ .strclsivar = .{ .recv = 1, .name = "@@ivar", .src = 2 } },
+        .{ .ldrclsivar = .{ .dst = 1, .recv = 2, .name = "@@ivar" } },
         .{ .invokebuiltin = .{ .index = 3, .argc = 2 } },
         .{ .strglobal = .{ .name = "$gvar", .src = 1 } },
         .{ .ldrglobal = .{ .dst = 1, .name = "$gvar" } },
