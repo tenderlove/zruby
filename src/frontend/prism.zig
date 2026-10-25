@@ -282,6 +282,10 @@ fn findDefNamed(parser: *const c.pm_parser_t, node: ?*const c.pm_node_t, name: [
             }
             return null;
         },
+        c.PM_IF_NODE => {
+            const if_node: *const c.pm_if_node_t = @ptrCast(@alignCast(n));
+            return findDefNamed(parser, @ptrCast(if_node.statements), name);
+        },
         else => return null,
     }
 }
@@ -320,6 +324,20 @@ fn onlyBlankUntil(parser: *const c.pm_parser_t, from: u32, offset: u32) bool {
     return true;
 }
 
+fn onlyBlankBeforeOnLine(parser: *const c.pm_parser_t, start: u32) bool {
+    const src = source(parser);
+    var i = start;
+    while (i > 0) {
+        i -= 1;
+        switch (src[i]) {
+            '\n', '\r' => return true,
+            ' ', '\t' => {},
+            else => return false,
+        }
+    }
+    return true;
+}
+
 pub fn precedingComment(parser: *const c.pm_parser_t, node: *const c.pm_node_t) ?Comment {
     const node_start = node.location.start;
     const b = commentEndingBefore(parser, node_start) orelse return null;
@@ -340,6 +358,7 @@ pub const LeadingComments = struct {
     pub fn next(self: *LeadingComments) ?Comment {
         const cm = commentEndingBefore(self.parser, self.at) orelse return null;
         if (!onlyBlankUntil(self.parser, cm.end, self.at)) return null;
+        if (!onlyBlankBeforeOnLine(self.parser, cm.start)) return null;
         self.at = cm.start;
         return cm;
     }
@@ -379,4 +398,20 @@ test "extract the rbs-inline self type on Array#each" {
 
     const self_type = annotatedSelfType(parser.parser, &each.base) orelse return error.NoRbsSelf;
     try std.testing.expectEqualStrings("Array", self_type);
+}
+
+test "trailing comments on preceding lines are not leading comments" {
+    const src =
+        \\if foo # :nodoc:
+        \\  def bar
+        \\  end
+        \\end
+    ;
+    const parser = try Prism.init(std.testing.allocator, src, null);
+    defer parser.deinit();
+    const root = parser.parse();
+
+    const bar = findDefNamed(parser.parser, root, "bar") orelse return error.DefNotFound;
+    var it = leadingComments(parser.parser, &bar.base);
+    try std.testing.expect(it.next() == null);
 }

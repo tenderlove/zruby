@@ -2448,16 +2448,12 @@ pub const Compiler = struct {
 
         // The instruction arena, which the strings have to outlive the compile in.
         const arena = scope.arena.allocator();
-        var message: []const u8 = "";
-        const declared = rbs.read(arena, comments.items, .{
+        const declared = try rbs.read(arena, comments.items, .{
             .requireds = scope.required_names,
             .optionals = scope.optional_names,
             .posts = scope.post_names,
             .keywords = scope.kw_names,
-        }, &message) catch |err| switch (err) {
-            error.BadAnnotation => return cc.syntaxError(@ptrCast(def), message),
-            else => |e| return e,
-        };
+        });
 
         for (declared.params) |p| {
             const v = scope.paramVar(p.name).?;

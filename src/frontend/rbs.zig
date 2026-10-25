@@ -31,11 +31,10 @@ pub const Shape = struct {
     keywords: []const []const u8,
 };
 
-pub const Error = error{ OutOfMemory, BadAnnotation };
+pub const Error = error{OutOfMemory};
 
-/// `comments` are the method's leading comments with their `#`. On
-/// `error.BadAnnotation`, `message` says why.
-pub fn read(arena: std.mem.Allocator, comments: []const []const u8, shape: Shape, message: *[]const u8) Error!Annotations {
+/// `comments` are the method's leading comments with their `#`.
+pub fn read(arena: std.mem.Allocator, comments: []const []const u8, shape: Shape) Error!Annotations {
     var params: std.ArrayList(Param) = .empty;
     var ret: ?Check = null;
     var lock: Lock = .none;
@@ -50,17 +49,22 @@ pub fn read(arena: std.mem.Allocator, comments: []const []const u8, shape: Shape
         }
         // Prose stays prose: only a line that starts like an annotation is parsed, and
         // one that does is held to the grammar.
-        if (!std.mem.startsWith(u8, trimmed, ":") and !std.mem.startsWith(u8, trimmed, "@rbs")) continue;
+        if (!std.mem.startsWith(u8, body, ":") and !isRbsAnnotation(trimmed)) continue;
         if (std.mem.startsWith(u8, trimmed, "@rbs!") or std.mem.startsWith(u8, trimmed, "@rbs self:")) continue;
 
         const src = try arena.dupeSentinel(u8, body, 0);
-        const parser = c.rbs_parser_new(c.rbs_string_new(src.ptr, src.ptr + src.len), c.RBS_ENCODING_UTF_8_ENTRY, 0, @intCast(src.len)) orelse
-            return fail(arena, message, "the RBS parser would not start", .{});
+        const parser = c.rbs_parser_new(c.rbs_string_new(src.ptr, src.ptr + src.len), c.RBS_ENCODING_UTF_8_ENTRY, 0, @intCast(src.len)) orelse {
+            std.log.warn("the RBS parser would not start", .{});
+            continue;
+        };
         defer c.rbs_parser_free(parser);
 
         var annotation: ?*c.rbs_ast_ruby_annotations_t = null;
         _ = c.rbs_parse_inline_leading_annotation(parser, @ptrCast(&annotation));
-        if (parser.*.@"error") |err| return fail(arena, message, "bad RBS annotation `{s}`: {s}", .{ strip(body), std.mem.span(err.*.message) });
+        if (parser.*.@"error") |err| {
+            std.log.warn("bad RBS annotation `{s}`: {s}", .{ strip(body), std.mem.span(err.*.message) });
+            continue;
+        }
 
         const node: *c.rbs_node_t = @ptrCast(annotation orelse continue);
         const r: Reader = .{ .arena = arena, .src = src };
@@ -68,12 +72,15 @@ pub fn read(arena: std.mem.Allocator, comments: []const []const u8, shape: Shape
             c.RBS_AST_RUBY_ANNOTATIONS_COLON_METHOD_TYPE_ANNOTATION => {
                 method_types += 1;
                 const a = as(c.rbs_ast_ruby_annotations_colon_method_type_annotation_t, node);
-                if (method_types == 1) try r.methodType(a.method_type, shape, &params, &ret, message);
+                if (method_types == 1) try r.methodType(a.method_type, shape, &params, &ret);
             },
             c.RBS_AST_RUBY_ANNOTATIONS_PARAM_TYPE_ANNOTATION => {
                 const a = as(c.rbs_ast_ruby_annotations_param_type_annotation_t, node);
                 const name = r.text(a.name_location);
-                if (!declares(shape, name)) return fail(arena, message, "`@rbs {s}:` names no parameter of this method", .{name});
+                if (!declares(shape, name)) {
+                    std.log.warn("`@rbs {s}:` names no parameter of this method", .{name});
+                    continue;
+                }
                 if (try r.check(a.param_type)) |ck| try params.append(arena, .{ .name = name, .check = ck });
             },
             c.RBS_AST_RUBY_ANNOTATIONS_RETURN_TYPE_ANNOTATION => {
@@ -104,9 +111,10 @@ fn tagLock(line: []const u8) ?Lock {
     return null;
 }
 
-fn fail(arena: std.mem.Allocator, message: *[]const u8, comptime fmt: []const u8, args: anytype) Error {
-    message.* = try std.fmt.allocPrint(arena, fmt, args);
-    return error.BadAnnotation;
+fn isRbsAnnotation(trimmed: []const u8) bool {
+    if (!std.mem.startsWith(u8, trimmed, "@rbs")) return false;
+    if (trimmed.len > 4 and (std.ascii.isAlphanumeric(trimmed[4]) or trimmed[4] == '_')) return false;
+    return true;
 }
 
 fn strip(s: []const u8) []const u8 {
@@ -133,7 +141,7 @@ const Reader = struct {
         return self.src[@intCast(range.start_byte)..@intCast(range.end_byte)];
     }
 
-    fn methodType(self: Reader, node: *c.rbs_node_t, shape: Shape, params: *std.ArrayList(Param), ret: *?Check, message: *[]const u8) Error!void {
+    fn methodType(self: Reader, node: *c.rbs_node_t, shape: Shape, params: *std.ArrayList(Param), ret: *?Check) Error!void {
         const method_type = as(c.rbs_method_type_t, node);
         // `(?) -> T` says nothing about the parameters.
         if (method_type.type.*.type != c.RBS_TYPES_FUNCTION) return;
@@ -146,7 +154,9 @@ const Reader = struct {
         };
         for (groups) |g| {
             if (g.list.length != g.names.len) {
-                return fail(self.arena, message, "the method type has {d} {s} positionals and the method {d}", .{ g.list.length, g.what, g.names.len });
+                std.log.warn("the method type has {d} {s} positionals and the method {d}", .{ g.list.length, g.what, g.names.len });
+                params.clearRetainingCapacity();
+                return;
             }
             var it = g.list.head;
             var i: usize = 0;
@@ -164,7 +174,9 @@ const Reader = struct {
             while (it) |kv| : (it = kv.*.next) {
                 const name = self.text(kv.*.key.*.location);
                 if (!declares(.{ .requireds = &.{}, .optionals = &.{}, .posts = &.{}, .keywords = shape.keywords }, name)) {
-                    return fail(self.arena, message, "the method type has a keyword `{s}` the method does not", .{name});
+                    std.log.warn("the method type has a keyword `{s}` the method does not", .{name});
+                    params.clearRetainingCapacity();
+                    return;
                 }
                 const p = as(c.rbs_types_function_param_t, kv.*.value);
                 if (try self.check(p.type)) |ck| try params.append(self.arena, .{ .name = name, .check = ck });
@@ -244,8 +256,7 @@ fn builtinAtoms(name: []const u8) ?TypeSet {
 const testing = std.testing;
 
 fn readOne(arena: std.mem.Allocator, comments: []const []const u8, shape: Shape) !Annotations {
-    var message: []const u8 = "";
-    return read(arena, comments, shape, &message);
+    return read(arena, comments, shape);
 }
 
 test "a method type checks positionals by place and keywords by name" {
@@ -285,14 +296,16 @@ test "per-parameter annotations, and what can't be checked" {
     try testing.expect(a.ret == null);
 }
 
-test "an annotation that disagrees with the method is an error" {
+test "an annotation that disagrees with the method or has a syntax error is ignored with a warning" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var message: []const u8 = "";
     const shape: Shape = .{ .requireds = &.{"x"}, .optionals = &.{}, .posts = &.{}, .keywords = &.{} };
-    try testing.expectError(error.BadAnnotation, read(arena.allocator(), &.{"#: (Integer, Integer) -> void"}, shape, &message));
-    try testing.expectError(error.BadAnnotation, read(arena.allocator(), &.{"# @rbs z: Integer"}, shape, &message));
-    try testing.expectError(error.BadAnnotation, read(arena.allocator(), &.{"#: (Integer -> void"}, shape, &message));
+    const a1 = try read(arena.allocator(), &.{"#: (Integer, Integer) -> void"}, shape);
+    try testing.expectEqual(0, a1.params.len);
+    const a2 = try read(arena.allocator(), &.{"# @rbs z: Integer"}, shape);
+    try testing.expectEqual(0, a2.params.len);
+    const a3 = try read(arena.allocator(), &.{"#: (Integer -> void"}, shape);
+    try testing.expectEqual(0, a3.params.len);
 }
 
 test "@frozen and @final lines lock a method, and annotations don't" {
@@ -306,4 +319,13 @@ test "@frozen and @final lines lock a method, and annotations don't" {
     try testing.expectEqual(Lock.final, (try readOne(arena.allocator(), &.{ "#  @final", "# @frozen", "#: () -> void" }, shape)).lock);
     // A tag word that merely starts the same is prose.
     try testing.expectEqual(Lock.none, (try readOne(arena.allocator(), &.{ "# @finality", "#: () -> void" }, shape)).lock);
+}
+
+test "rdoc directives are treated as prose" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const shape: Shape = .{ .requireds = &.{}, .optionals = &.{}, .posts = &.{}, .keywords = &.{} };
+    const a = try readOne(arena.allocator(), &.{ "# :stopdoc:", "# :nodoc:", "# :startdoc:" }, shape);
+    try testing.expectEqual(0, a.params.len);
+    try testing.expect(a.ret == null);
 }
