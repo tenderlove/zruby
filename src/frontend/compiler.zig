@@ -4243,27 +4243,25 @@ pub const Compiler = struct {
         return error.NotImplementedError;
     }
 
-    /// An index target's receiver and index arguments. `a[i], b[j] = x, y` runs
-    /// `a`, `i`, `b`, `j` first, then the right-hand side, and only then the two
-    /// `[]=` calls — so these cannot be compiled at the point they are assigned.
-    const IndexPrep = struct {
+    /// An index or call target's receiver and arguments evaluated before RHS.
+    const TargetPrep = struct {
         recv: *Insn,
         args: []const *Insn,
     };
 
-    /// The index preps for one multiple assignment, in the order the targets are
+    /// The target preps for one multiple assignment, in the order the targets are
     /// walked. `prepareTargets` fills it and `assignTarget` drains it; both walks
     /// visit the same targets in the same order, so position is the whole key.
     const TargetPreps = struct {
-        items: std.ArrayList(IndexPrep) = .empty,
+        items: std.ArrayList(TargetPrep) = .empty,
         taken: usize = 0,
 
         fn deinit(self: *TargetPreps, allocator: std.mem.Allocator) void {
-            for (self.items.items) |prep| allocator.free(prep.args);
+            for (self.items.items) |prep| if (prep.args.len > 0) allocator.free(prep.args);
             self.items.deinit(allocator);
         }
 
-        fn take(self: *TargetPreps) IndexPrep {
+        fn take(self: *TargetPreps) TargetPrep {
             defer self.taken += 1;
             return self.items.items[self.taken];
         }
@@ -4294,6 +4292,17 @@ pub const Compiler = struct {
         preps: *TargetPreps,
     ) error{ NotImplementedError, OutOfMemory, SyntaxError, UninitializedEnvSlot }!void {
         switch (c.PM_NODE_TYPE(target)) {
+            c.PM_CALL_TARGET_NODE => {
+                const t: *const c.pm_call_target_node_t = @ptrCast(@alignCast(target));
+                if ((t.*.base.flags & c.PM_CALL_NODE_FLAGS_SAFE_NAVIGATION) != 0)
+                    return cc.notImplemented(target, "a call target with `&.`");
+
+                const recv = try cc.compileNode(scope, t.*.receiver);
+                try preps.items.append(cc.allocator, .{
+                    .recv = recv,
+                    .args = &.{},
+                });
+            },
             c.PM_INDEX_TARGET_NODE => {
                 const t: *const c.pm_index_target_node_t = @ptrCast(@alignCast(target));
                 // `a&.[i] = v` must no-op when `a` is nil, and a block argument on an
@@ -4369,6 +4378,14 @@ pub const Compiler = struct {
                 const v = try self.localVar(scope, t.*.name);
                 try scope.writeVariable(v, scope.currentBlock(), value);
                 try self.writeThrough(scope, v, value);
+            },
+            c.PM_CALL_TARGET_NODE => {
+                const t: *const c.pm_call_target_node_t = @ptrCast(@alignCast(target));
+                const prep = preps.take();
+                const name = self.stringFromId(t.*.name);
+                const self_call = (t.*.base.flags & c.PM_CALL_NODE_FLAGS_IGNORE_VISIBILITY) != 0 or
+                    c.PM_NODE_TYPE(t.*.receiver) == c.PM_SELF_NODE;
+                _ = try scope.pushCallWithBlock(prep.recv, name, &.{value}, null, .{ .self_call = self_call });
             },
             // `a[i] = v` as a target. The receiver and the indexes were evaluated
             // before the right-hand side; all that is left is the store.
@@ -5600,4 +5617,35 @@ test "rescue modifier handles exceptions and supports retry" {
         \\].inspect
     );
     try testing.expectEqualStrings("[1, 2, :uncaught, :success]", v.cast(RString).slice());
+}
+
+test "call target node in multiple write and for loop" {
+    const Process = @import("../process.zig").Process;
+    const RString = @import("../string.zig").RString;
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\class Box
+        \\  attr_accessor :val
+        \\end
+        \\b1 = Box.new
+        \\b2 = Box.new
+        \\b1.val, b2.val = 10, 20
+        \\
+        \\class MultiSelf
+        \\  attr_accessor :x, :y
+        \\  def run
+        \\    self.x, self.y = :xval, :yval
+        \\  end
+        \\end
+        \\ms = MultiSelf.new
+        \\ms.run
+        \\
+        \\for b1.val in [99]; end
+        \\
+        \\[b1.val, b2.val, ms.x, ms.y].inspect
+    );
+    try testing.expectEqualStrings("[99, 20, :xval, :yval]", v.cast(RString).slice());
 }
