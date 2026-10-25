@@ -160,6 +160,14 @@ pub const RClass = struct {
         self.constants.cast(ConstTable).remove(heap, name);
     }
 
+    pub fn removeAutoloadPlaceholder(self: *RClass, heap: *Heap, name: SymbolId) void {
+        std.debug.assert(self.constants.isHeapObject());
+
+        if (self.isAutoload(name)) {
+            self.constants.cast(ConstTable).remove(heap, name);
+        }
+    }
+
     /// True if const is defined on _this_ class, otherwise false
     pub fn constDefined(self: *RClass, name: SymbolId) bool {
         if (!self.constants.isHeapObject()) return false;

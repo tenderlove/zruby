@@ -233,6 +233,15 @@ pub const Value = enum(u64) {
         return self == Value.qfalse;
     }
 
+    pub inline fn isBoolean(self: Value) bool {
+        return self.isTrue() || self.isFalse();
+    }
+
+    pub inline fn toBoolean(self: Value) bool {
+        std.debug.assert(self.isBoolean());
+        if (self.isTrue()) return true else return false;
+    }
+
     pub inline fn isFakeClass(self: Value) bool {
         return self.isIClass() or self.cast(RClass).attached != Value.absent;
     }

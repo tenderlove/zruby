@@ -964,7 +964,7 @@ pub const Runtime = struct {
             }
         }
 
-        if (owner.get().cast(RClass).isAutoload(id)) owner.get().cast(RClass).constRemove(self.heap, id);
+        owner.get().cast(RClass).removeAutoloadPlaceholder(self.heap, id);
         return true;
     }
 
