@@ -357,6 +357,34 @@ class Rational
       n < 0 ? -q : q
     end
   end
+
+  #: () -> Array[Integer]
+  def marshal_dump
+    [@numerator, @denominator]
+  end
+
+  #: (Array[Integer]) -> Rational
+  def marshal_load a
+    raise FrozenError, "can't modify frozen Rational: #{self}" if frozen?
+    raise ArgumentError, "wrong number of arguments" unless a.is_a?(Array) && a.size == 2
+    num = a[0]
+    den = a[1]
+    num = num.to_i unless num.is_a?(Integer)
+    den = den.to_i unless den.is_a?(Integer)
+    raise ZeroDivisionError, "divided by 0" if den == 0
+    if den < 0
+      num = -num
+      den = -den
+    end
+    g = num.gcd(den)
+    unless g == 1
+      num /= g
+      den /= g
+    end
+    @numerator = num
+    @denominator = den
+    freeze
+  end
 end
 
 class Integer

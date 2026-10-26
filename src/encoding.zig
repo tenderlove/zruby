@@ -211,6 +211,11 @@ pub const REncoding = struct {
         return Value.fromBool(get(try indexOrRaise(rt, recv)).asciiCompatible());
     }
 
+    fn encDump(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        if (args.len > 1) return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 0..1)", .{args.len});
+        return RString.initIn(rt, name(try indexOrRaise(rt, recv)), rt.cString, .ascii_8bit);
+    }
+
     /// `String#encoding`.
     fn strEncoding(rt: *Runtime, recv: Value) Error!Value {
         return of(rt, recv.encodingIndex());
@@ -266,6 +271,7 @@ pub const REncoding = struct {
         try rt.defineMethod(meta.get(), "list", list);
         try rt.defineMethod(meta.get(), "name_list", nameList);
         try rt.defineMethod(meta.get(), "aliases", aliasHash);
+        try rt.defineMethod(meta.get(), "_load", find);
 
         try rt.defineMethod(rt.cEncoding, "name", encName);
         try rt.defineMethod(rt.cEncoding, "to_s", encName);
@@ -273,6 +279,7 @@ pub const REncoding = struct {
         try rt.defineMethod(rt.cEncoding, "inspect", inspect);
         try rt.defineMethod(rt.cEncoding, "dummy?", isDummy);
         try rt.defineMethod(rt.cEncoding, "ascii_compatible?", isAsciiCompatible);
+        try rt.defineMethod(rt.cEncoding, "_dump", encDump);
 
         try rt.defineMethod(rt.cString, "encoding", strEncoding);
         try rt.defineMethod(rt.cString, "force_encoding", strForceEncoding);

@@ -58,6 +58,7 @@ const features = [_]Feature{
     .{ .name = "gc", .file = "<internal:gc>", .source = @embedFile("builtin/gc.rb") },
     .{ .name = "math", .file = "<internal:math>", .source = @embedFile("builtin/math.rb") },
     .{ .name = "random", .file = "<internal:random>", .source = @embedFile("builtin/random.rb") },
+    .{ .name = "marshal", .file = "<internal:marshal>", .source = @embedFile("builtin/marshal.rb") },
     .{ .name = "zruby/profiler", .file = "<internal:zruby>", .source = @embedFile("builtin/zruby/profiler.rb") },
     .{ .name = "zruby/json", .file = "<internal:zruby>", .source = @embedFile("builtin/zruby/json.rb") },
 } ++ test_features;

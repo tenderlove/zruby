@@ -284,6 +284,20 @@ class Complex
     end
     @real
   end
+
+  #: () -> Array[Numeric]
+  def marshal_dump
+    [@real, @imaginary]
+  end
+
+  #: (Array[Numeric]) -> Complex
+  def marshal_load a
+    raise FrozenError, "can't modify frozen Complex: #{self}" if frozen?
+    raise ArgumentError, "wrong number of arguments" unless a.is_a?(Array) && a.size == 2
+    @real = canonical(a[0])
+    @imaginary = canonical(a[1])
+    freeze
+  end
 end
 
 class Numeric

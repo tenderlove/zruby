@@ -138,6 +138,8 @@ pub const table = [_]Builtin{
     Builtin.of("rb_thread_wake", @import("thread.zig").RThread.wakePrimitive, .top),
     Builtin.of("rb_thread_sleep", @import("thread.zig").RThread.sleepPrimitive, .top),
     Builtin.of("rb_thread_backtrace", @import("thread.zig").RThread.backtracePrimitive, .top),
+    Builtin.of("rb_marshal_dump", @import("marshal.zig").primitiveDump, .top),
+    Builtin.of("rb_marshal_load", @import("marshal.zig").primitiveLoad, .top),
     Builtin.of("rb_profiler_start", @import("profiler.zig").primitiveStart, .initOne(.nil)),
     Builtin.of("rb_profiler_stop", @import("profiler.zig").primitiveStop, .initOne(.string)),
     Builtin.of("rb_zruby_json_parse", @import("json.zig").primitiveParse, .top),
