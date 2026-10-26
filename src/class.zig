@@ -1651,3 +1651,45 @@ test "private_class_method and public_class_method" {
     try testing.expectEqual(Value.qtrue, try out.get(5));
 }
 
+test "module_function defines public singleton copy and makes instance method private" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = (try vm.evalString(mem,
+        \\ module M
+        \\   def f1; 1; end
+        \\   def f2; 2; end
+        \\   module_function :f1
+        \\   module_function
+        \\   def f3; 3; end
+        \\ end
+        \\
+        \\ class C
+        \\   include M
+        \\   def call_f1; f1; end
+        \\   def call_f3; f3; end
+        \\ end
+        \\
+        \\ r1 = M.f1
+        \\ r2 = M.f3
+        \\ r3 = begin; M.f2; false; rescue NoMethodError; true; end
+        \\ r4 = C.new.call_f1
+        \\ r5 = C.new.call_f3
+        \\ r6 = begin; C.new.f1; false; rescue NoMethodError; true; end
+        \\ r7 = begin; C.new.f3; false; rescue NoMethodError; true; end
+        \\ r8 = begin; class Bad; module_function; end; false; rescue TypeError => e; e.message; end
+        \\
+        \\ [r1, r2, r3, r4, r5, r6, r7, r8]
+    )).cast(RArray);
+
+    try testing.expectEqual(Value.fromInt(1), try out.get(0));
+    try testing.expectEqual(Value.fromInt(3), try out.get(1));
+    try testing.expectEqual(Value.qtrue, try out.get(2));
+    try testing.expectEqual(Value.fromInt(1), try out.get(3));
+    try testing.expectEqual(Value.fromInt(3), try out.get(4));
+    try testing.expectEqual(Value.qtrue, try out.get(5));
+    try testing.expectEqual(Value.qtrue, try out.get(6));
+    try testing.expectEqualStrings("module_function must be called for modules", (try out.get(7)).cast(RString).slice());
+}
+
