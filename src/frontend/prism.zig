@@ -90,6 +90,11 @@ pub const Options = struct {
         c.pm_options_frozen_string_literal_set(self.raw, frozen);
     }
 
+    /// Give every comment an owning node, which `pm_node_comment` then reports.
+    pub fn attachComments(self: Options, attach: bool) void {
+        c.pm_options_attach_comments_set(self.raw, attach);
+    }
+
     /// The name syntax errors are reported under.
     pub fn filepath(self: Options, path: [:0]const u8) void {
         c.pm_options_filepath_set(self.raw, path.ptr);
