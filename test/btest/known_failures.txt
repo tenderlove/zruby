@@ -114,8 +114,6 @@ test_method.rb:f560b1fd3cb999de test_method.rb:212
 test_method.rb:e62adace4178daf0 test_method.rb:220
 test_method.rb:0dada4a718527b63 test_method.rb:226
 test_method.rb:98d9fa17ae4aec4f test_method.rb:241
-test_method.rb:a8180502bb0e8abd test_method.rb:267
-test_method.rb:2c447ff2ddfbb6f0 test_method.rb:273
 test_method.rb:019499eeff91e1e3 test_method.rb:388
 test_method.rb:700ee14eee6ee00c test_method.rb:870
 test_method.rb:11b685c3a7627ced test_method.rb:893

@@ -988,7 +988,12 @@ pub const Runtime = struct {
 
     pub fn defineMethod(self: *Runtime, class: Value, name: []const u8, comptime f: anytype) !void {
         const w = comptime nativeWrap(f);
-        return self.defineMethodRaw(class, name, w.func, w.arity);
+        return self.defineMethodRawWithVisi(class, name, w.func, w.arity, .public);
+    }
+
+    pub fn definePrivateMethod(self: *Runtime, class: Value, name: []const u8, comptime f: anytype) !void {
+        const w = comptime nativeWrap(f);
+        return self.defineMethodRawWithVisi(class, name, w.func, w.arity, .private);
     }
 
     pub fn defineSingletonMethod(self: *Runtime, class: Value, name: []const u8, comptime f: anytype) !void {
@@ -997,13 +1002,17 @@ pub const Runtime = struct {
     }
 
     fn defineMethodRaw(self: *Runtime, class: Value, name: []const u8, func: NativeFn, arity: i32) !void {
+        return self.defineMethodRawWithVisi(class, name, func, arity, .public);
+    }
+
+    fn defineMethodRawWithVisi(self: *Runtime, class: Value, name: []const u8, func: NativeFn, arity: i32, visibility: RMethod.Visibility) !void {
         const scope = self.newScope();
         defer scope.release();
         // Interning may allocate. Keep the receiver current before it does: callers
         // commonly obtain `class` from an allocation such as `singletonClassOf`.
         const cls = scope.holdRef(class);
         const id = try self.intern(name);
-        try self.defineEntry(cls.get(), id, .{ .native = .{ .func = @intFromPtr(func), .arity = arity } }, .public);
+        try self.defineEntry(cls.get(), id, .{ .native = .{ .func = @intFromPtr(func), .arity = arity } }, visibility);
     }
 
     /// Register a frame-special method (`RMethodDef.initFrameSpecial`) on `class`.
@@ -1248,15 +1257,35 @@ pub const Runtime = struct {
         else
             cref.cast(RCRef).visibility;
 
-        // All three are the caller's by-value copies — for the VM prong, registers and
-        // a pool slot it read before this call. `defineEntry` holds each of them
-        // across the two allocations and the table insert.
-        return self.defineEntry(
-            target,
-            id,
-            .{ .iseq = .{ .iseq = is, .cref = cref } },
-            visibility,
-        );
+        const is_mod_func = cref.cast(RCRef).is_module_func;
+        if (is_mod_func) {
+            const scope = self.newScope();
+            defer scope.release();
+            const tgt = scope.holdRef(target);
+            const cr = scope.holdRef(cref);
+            const seq = scope.holdRef(is);
+
+            try self.defineEntry(
+                tgt.get(),
+                id,
+                .{ .iseq = .{ .iseq = seq.get(), .cref = cr.get() } },
+                visibility,
+            );
+            const sclass = scope.holdRef(try self.singletonClassOf(tgt.get()));
+            try self.defineEntry(
+                sclass.get(),
+                id,
+                .{ .iseq = .{ .iseq = seq.get(), .cref = cr.get() } },
+                .public,
+            );
+        } else {
+            return self.defineEntry(
+                target,
+                id,
+                .{ .iseq = .{ .iseq = is, .cref = cref } },
+                visibility,
+            );
+        }
     }
 
     pub fn defineSingletonISeqMethod(self: *Runtime, recv: Value, id: SymbolId, cref: Value, is: Value) !void {
@@ -1657,12 +1686,13 @@ pub const Runtime = struct {
         }
     }
 
-    fn raiseUndefinedMethod(self: *Runtime, class: Value, id: SymbolId) Error {
+    pub fn raiseUndefinedMethod(self: *Runtime, class: Value, id: SymbolId) Error {
         var buf: [128]u8 = undefined;
+        const kind = if (class.isModule()) "module" else "class";
         return self.raisef(
             self.eNameError,
-            "undefined method '{s}' for class '{s}'",
-            .{ self.symbols.nameOf(id), class.cast(RClass).class2name(&buf) },
+            "undefined method '{s}' for {s} '{s}'",
+            .{ self.symbols.nameOf(id), kind, class.cast(RClass).class2name(&buf) },
         );
     }
 
@@ -1671,14 +1701,18 @@ pub const Runtime = struct {
     }
 
     pub fn exportMethod(self: *Runtime, class: Value, id: SymbolId, visi: RMethod.Visibility) !void {
-        const found = self.findInstanceMethod(class, id) orelse
+        var found = self.findInstanceMethod(class, id);
+        if (found == null and class.isModule()) {
+            found = self.findInstanceMethod(self.cObject, id);
+        }
+        const entry = found orelse
             return self.raiseUndefinedMethod(class, id);
 
         // What makes `private :foo` idempotent instead of stacking an entry per call.
-        if (found.cast(RMethod).visibility == visi) return;
+        if (entry.cast(RMethod).visibility == visi) return;
 
-        if (found.cast(RMethod).owner == class) {
-            found.cast(RMethod).visibility = visi;
+        if (entry.cast(RMethod).owner == class) {
+            entry.cast(RMethod).visibility = visi;
             return;
         }
         try self.defineEntry(class, id, .zsuper, visi);
