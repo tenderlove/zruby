@@ -847,11 +847,11 @@ pub const Runtime = struct {
 
     /// Where a lookup landed. `value` is `Value.absent` for a pending autoload, which
     /// `owner` registered.
-    pub const ConstHit = struct { owner: Value, value: Value };
+    pub const ConstHit = struct { owner: Value, value: Value, private: bool = false };
 
     fn constHitIn(owner: Value, id: SymbolId) ?ConstHit {
-        const value = owner.cast(RClass).constEntry(id) orelse return null;
-        return .{ .owner = owner, .value = value };
+        const entry = owner.cast(RClass).constLookupEntry(id) orelse return null;
+        return .{ .owner = owner, .value = entry.value, .private = entry.private };
     }
 
     pub fn crefConstGet(self: *const Runtime, cref: Value, id: SymbolId) ?ConstHit {
@@ -903,16 +903,7 @@ pub const Runtime = struct {
     }
 
     pub fn scopedConstDefined(self: *const Runtime, owner: Value, id: SymbolId) bool {
-        _ = self;
-        if (owner.resolveIClass().cast(RClass).constDefined(id)) return true;
-
-        // `.super`, not `superclassOf`: that one skips iclasses, which would walk
-        // straight past every module `owner` includes. `crefConstGet` walks it this way.
-        var klass = owner.cast(RClass).super;
-        while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
-            if (klass.resolveIClass().cast(RClass).constDefined(id)) return true;
-        }
-
+        if (self.scopedConstGet(owner, id)) |hit| return !hit.private;
         return false;
     }
 
@@ -922,7 +913,8 @@ pub const Runtime = struct {
         const owner = scope.holdRef(owner_in);
 
         while (true) {
-            const found = if (owner.get().isCref())
+            const is_scoped = !owner.get().isCref();
+            const found = if (!is_scoped)
                 self.crefConstGet(owner.get(), id)
             else if (owner.get().isClass() or owner.get().isModule())
                 self.scopedConstGet(owner.get(), id)
@@ -937,6 +929,13 @@ pub const Runtime = struct {
 
             const hit = found orelse
                 return self.raisef(self.eNameError, "uninitialized constant {s}", .{self.symbols.nameOf(id)});
+            if (is_scoped and hit.private) {
+                var buf: [128]u8 = undefined;
+                return self.raisef(self.eNameError, "private constant {s}::{s} referenced", .{
+                    hit.owner.cast(RClass).class2name(&buf),
+                    self.symbols.nameOf(id),
+                });
+            }
             if (hit.value != Value.absent) return hit.value;
             // A settled load bound the constant or dropped the entry, so the next pass
             // makes progress.
@@ -1312,7 +1311,8 @@ pub const Runtime = struct {
         const scope = self.newScope();
         defer scope.release();
         // All by-value copies out of VM registers, invisible to the collector.
-        const base = scope.holdRef(cbase);
+        const is_scoped = !cbase.isCref();
+        const base = scope.holdRef(if (is_scoped) cbase else cbase.cast(RCRef).lexical().crefClass());
         const outer = scope.holdRef(outer_cref);
         const seq = scope.holdRef(iseq);
 
@@ -1322,6 +1322,17 @@ pub const Runtime = struct {
             return self.raiseWith(self.eTypeError, "the enclosing scope is not a class or module");
         }
 
+        if (is_scoped) {
+            if (base.get().cast(RClass).constLookupEntry(id)) |entry| {
+                if (entry.private) {
+                    var buf: [128]u8 = undefined;
+                    return self.raisef(self.eNameError, "private constant {s}::{s} referenced", .{
+                        base.get().cast(RClass).class2name(&buf),
+                        self.symbols.nameOf(id),
+                    });
+                }
+            }
+        }
         if (base.get().cast(RClass).isAutoload(id)) _ = try self.autoloadConst(base.get(), id);
         const cls = if (base.get().cast(RClass).constGet(id)) |existing| reopen: {
             if (!existing.isModule()) {
@@ -1347,7 +1358,8 @@ pub const Runtime = struct {
         const scope = self.newScope();
         defer scope.release();
         // All by-value copies out of VM registers, invisible to the collector.
-        const base = scope.holdRef(cbase);
+        const is_scoped = !cbase.isCref();
+        const base = scope.holdRef(if (is_scoped) cbase else cbase.cast(RCRef).lexical().crefClass());
         const sup = scope.holdRef(super);
         const outer = scope.holdRef(outer_cref);
         const seq = scope.holdRef(iseq);
@@ -1363,6 +1375,17 @@ pub const Runtime = struct {
             );
         }
 
+        if (is_scoped) {
+            if (base.get().cast(RClass).constLookupEntry(id)) |entry| {
+                if (entry.private) {
+                    var buf: [128]u8 = undefined;
+                    return self.raisef(self.eNameError, "private constant {s}::{s} referenced", .{
+                        base.get().cast(RClass).class2name(&buf),
+                        self.symbols.nameOf(id),
+                    });
+                }
+            }
+        }
         if (base.get().cast(RClass).isAutoload(id)) _ = try self.autoloadConst(base.get(), id);
         const cls = if (base.get().cast(RClass).constGet(id)) |existing| reopen: {
             if (!existing.isClass()) {

@@ -46,7 +46,7 @@ pub const RClass = struct {
         std.debug.assert(@offsetOf(RClass, "fields") == @sizeOf(ObjectHeader));
     }
 
-    pub const Constant = struct { name: SymbolId, value: Value };
+    pub const Constant = struct { name: SymbolId, value: Value, private: bool = false };
 
     /// Slots in a class's initial `RFields`
     const initial_fields_cap: u8 = 4;
@@ -149,6 +149,11 @@ pub const RClass = struct {
     pub fn constEntry(self: *RClass, name: SymbolId) ?Value {
         if (!self.constants.isHeapObject()) return null;
         return self.constants.cast(ConstTable).get(name);
+    }
+
+    pub fn constLookupEntry(self: *RClass, name: SymbolId) ?*Constant {
+        if (!self.constants.isHeapObject()) return null;
+        return self.constants.cast(ConstTable).getEntry(name);
     }
 
     pub fn isAutoload(self: *RClass, name: SymbolId) bool {
@@ -517,6 +522,38 @@ pub const RClass = struct {
         return setClassMethodVisibility(rt, recv, args, .public);
     }
 
+    fn raiseUndefinedConstant(rt: *Runtime, mod: Value, name: []const u8) Error {
+        var buf: [128]u8 = undefined;
+        return rt.raisef(rt.eNameError, "constant {s}::{s} not defined", .{ mod.cast(RClass).class2name(&buf), name });
+    }
+
+    fn setConstVisibility(rt: *Runtime, recv: Value, args: []const Value, is_private: bool) Error!Value {
+        if (recv.isFrozen()) return rt.raiseFrozen(recv);
+        if (args.len == 0) return recv;
+
+        for (args) |a| {
+            const name = if (a.isSymbol())
+                rt.symbols.nameOf(a.toSymbolId())
+            else if (a.isString())
+                a.cast(RString).slice()
+            else
+                return rt.raisef(rt.eTypeError, "{s} is not a symbol nor a string", .{rt.nameOfClassOf(a)});
+
+            const id = rt.isInterned(name) orelse return raiseUndefinedConstant(rt, recv, name);
+            const entry = recv.cast(RClass).constLookupEntry(id) orelse return raiseUndefinedConstant(rt, recv, name);
+            entry.private = is_private;
+        }
+        return recv;
+    }
+
+    fn modPrivateConstant(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        return setConstVisibility(rt, recv, args, true);
+    }
+
+    fn modPublicConstant(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        return setConstVisibility(rt, recv, args, false);
+    }
+
     fn modModuleFunction(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
         if (!recv.isModule()) {
             return rt.raisef(rt.eTypeError, "module_function must be called for modules", .{});
@@ -754,6 +791,8 @@ pub const RClass = struct {
         try rt.defineMethod(rt.cModule, "protected", modProtected);
         try rt.defineMethod(rt.cModule, "private_class_method", modPrivateClassMethod);
         try rt.defineMethod(rt.cModule, "public_class_method", modPublicClassMethod);
+        try rt.defineMethod(rt.cModule, "private_constant", modPrivateConstant);
+        try rt.defineMethod(rt.cModule, "public_constant", modPublicConstant);
         try rt.defineMethod(rt.cModule, "class_variable_get", modClassVariableGet);
         try rt.defineMethod(rt.cModule, "class_variable_set", modClassVariableSet);
         try rt.defineMethod(rt.cModule, "class_variable_defined?", modClassVariableDefined);
@@ -799,18 +838,19 @@ const ConstTable = struct {
         return std.sort.lowerBound(RClass.Constant, self.slice(), @backingInt(name), orderByName);
     }
 
-    fn get(self: *ConstTable, name: SymbolId) ?Value {
+    fn getEntry(self: *ConstTable, name: SymbolId) ?*RClass.Constant {
         const items = self.slice();
         const idx = self.insertionPoint(name);
-        if (idx < items.len and items[idx].name == name) return items[idx].value;
+        if (idx < items.len and items[idx].name == name) return &items[idx];
         return null;
     }
 
+    fn get(self: *ConstTable, name: SymbolId) ?Value {
+        return if (self.getEntry(name)) |e| e.value else null;
+    }
+
     fn includes(self: *ConstTable, name: SymbolId) bool {
-        const items = self.slice();
-        const idx = self.insertionPoint(name);
-        if (idx < items.len and items[idx].name == name) return true;
-        return false;
+        return self.getEntry(name) != null;
     }
 
     /// Insert or rebind `name`. Returns `error.FullTable` when there is no
@@ -832,9 +872,11 @@ const ConstTable = struct {
         var i = self.len;
         while (i > idx) : (i -= 1) {
             entries[i].name = entries[i - 1].name;
+            entries[i].private = entries[i - 1].private;
             heap.writeRef(Value.fromHeapPtr(self), &entries[i].value, entries[i - 1].value);
         }
         entries[idx].name = name;
+        entries[idx].private = false;
         // The one genuinely new reference goes through the barrier.
         heap.writeRef(Value.fromHeapPtr(self), &entries[idx].value, value);
         self.len += 1;
@@ -847,10 +889,12 @@ const ConstTable = struct {
         var i = idx;
         while (i + 1 < self.len) : (i += 1) {
             entries[i].name = entries[i + 1].name;
+            entries[i].private = entries[i + 1].private;
             heap.writeRef(Value.fromHeapPtr(self), &entries[i].value, entries[i + 1].value);
         }
         self.len -= 1;
         entries[self.len].value = Value.absent;
+        entries[self.len].private = false;
     }
 
     fn grow(self: *ConstTable, rt: *Runtime) !Value {
@@ -1692,4 +1736,82 @@ test "module_function defines public singleton copy and makes instance method pr
     try testing.expectEqual(Value.qtrue, try out.get(6));
     try testing.expectEqualStrings("module_function must be called for modules", (try out.get(7)).cast(RString).slice());
 }
+
+test "private_constant and public_constant" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = (try vm.evalString(mem,
+        \\ module M
+        \\   FOO = 10
+        \\   BAR = 20
+        \\   class Inner
+        \\     VAL = 1
+        \\   end
+        \\   private_constant :FOO, "BAR", :Inner
+        \\   def self.lexical_foo; FOO; end
+        \\   def self.lexical_defined; defined?(FOO); end
+        \\ end
+        \\
+        \\ class Sub
+        \\   include M
+        \\   def self.inherited_foo; FOO; end
+        \\ end
+        \\
+        \\ r1 = M.lexical_foo
+        \\ r2 = Sub.inherited_foo
+        \\ r3 = begin; M::FOO; rescue NameError => e; e.message; end
+        \\ r4 = begin; Sub::FOO; rescue NameError => e; e.message; end
+        \\ r5 = defined?(M::FOO)
+        \\ r6 = M.lexical_defined
+        \\ r7 = M.const_defined?(:FOO)
+        \\
+        \\ module M; FOO = 15; end
+        \\ r8 = begin; M::FOO; rescue NameError => e; e.message; end
+        \\
+        \\ M.public_constant :FOO
+        \\ r9 = M::FOO
+        \\ r10 = defined?(M::FOO)
+        \\
+        \\ r11 = begin; class M::Inner; end; rescue NameError => e; e.message; end
+        \\ module M
+        \\   class Inner
+        \\     VAL = 2
+        \\   end
+        \\   def self.inner_val; Inner::VAL; end
+        \\ end
+        \\ r12 = M.inner_val
+        \\
+        \\ r13 = begin; M.private_constant(:NOPE); rescue NameError => e; e.message; end
+        \\ r14 = begin; Sub.private_constant(:BAR); rescue NameError => e; e.message; end
+        \\ r15 = begin; M.private_constant(123); rescue TypeError => e; e.message; end
+        \\
+        \\ module FrozenMod
+        \\   X = 1
+        \\ end
+        \\ FrozenMod.freeze
+        \\ r16 = begin; FrozenMod.private_constant(:X); rescue FrozenError => e; e.message; end
+        \\
+        \\ [r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, r16]
+    )).cast(RArray);
+
+    try testing.expectEqual(Value.fromInt(10), try out.get(0));
+    try testing.expectEqual(Value.fromInt(10), try out.get(1));
+    try testing.expectEqualStrings("private constant M::FOO referenced", (try out.get(2)).cast(RString).slice());
+    try testing.expectEqualStrings("private constant M::FOO referenced", (try out.get(3)).cast(RString).slice());
+    try testing.expectEqual(Value.qnil, try out.get(4));
+    try testing.expectEqualStrings("constant", (try out.get(5)).cast(RString).slice());
+    try testing.expectEqual(Value.qtrue, try out.get(6));
+    try testing.expectEqualStrings("private constant M::FOO referenced", (try out.get(7)).cast(RString).slice());
+    try testing.expectEqual(Value.fromInt(15), try out.get(8));
+    try testing.expectEqualStrings("constant", (try out.get(9)).cast(RString).slice());
+    try testing.expectEqualStrings("private constant M::Inner referenced", (try out.get(10)).cast(RString).slice());
+    try testing.expectEqual(Value.fromInt(2), try out.get(11));
+    try testing.expectEqualStrings("constant M::NOPE not defined", (try out.get(12)).cast(RString).slice());
+    try testing.expectEqualStrings("constant Sub::BAR not defined", (try out.get(13)).cast(RString).slice());
+    try testing.expectEqualStrings("Integer is not a symbol nor a string", (try out.get(14)).cast(RString).slice());
+    try testing.expectEqualStrings("can't modify frozen Module: FrozenMod", (try out.get(15)).cast(RString).slice());
+}
+
 

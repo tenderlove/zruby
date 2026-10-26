@@ -1760,7 +1760,7 @@ pub const Compiler = struct {
 
         const path = node.*.constant_path;
         const cbase = switch (c.PM_NODE_TYPE(path)) {
-            c.PM_CONSTANT_READ_NODE => try scope.pushGetCbase(cref),
+            c.PM_CONSTANT_READ_NODE => cref,
             c.PM_CONSTANT_PATH_NODE => blk: {
                 const cast: *const c.pm_constant_path_node_t = @ptrCast(@alignCast(path));
                 // No parent means `class ::Foo` — the root cbase isn't wired yet.
@@ -4191,7 +4191,7 @@ pub const Compiler = struct {
 
         const path = node.*.constant_path;
         const cbase = switch (c.PM_NODE_TYPE(path)) {
-            c.PM_CONSTANT_READ_NODE => try scope.pushGetCbase(cref),
+            c.PM_CONSTANT_READ_NODE => cref,
             c.PM_CONSTANT_PATH_NODE => blk: {
                 const cast: *const c.pm_constant_path_node_t = @ptrCast(@alignCast(path));
                 // No parent means `class ::Foo` — the root cbase isn't wired yet.
