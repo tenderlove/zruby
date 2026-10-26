@@ -30,11 +30,13 @@ const load = @import("load.zig");
 const symbol = @import("symbol.zig");
 const SymbolTable = symbol.SymbolTable;
 const Profiler = @import("profiler.zig").Profiler;
+const fmt = @import("fmt/fmt.zig");
 
 const SubCommands = enum {
     run,
     profile,
     compile,
+    fmt,
 };
 
 const main_parsers = .{
@@ -105,7 +107,171 @@ pub fn main(init: std.process.Init) !void {
         .run => try runMain(init.io, init.gpa, init.minimal.environ, &iter, false),
         .profile => try runMain(init.io, init.gpa, init.minimal.environ, &iter, true),
         .compile => try runCompile(init.io, init.gpa, init.minimal.environ, &iter),
+        .fmt => try runFmt(init.io, init.gpa, &iter),
     }
+}
+
+/// `zruby fmt`: print each file in Standard's style, or rewrite it with `-w`.
+/// With no files, formats stdin to stdout.
+fn runFmt(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterator) !void {
+    const params = comptime clap.parseParamsComptime(
+        \\-h, --help   Display this help and exit.
+        \\-w, --write  Rewrite the files in place instead of printing them.
+        \\--check      Print the files that would change, and exit 1 if any would.
+        \\--verify     Check the formatter itself: the output parses back to the tree
+        \\             it printed. Prints each file where it doesn't.
+        \\--tlo        Also drop the parentheses Standard leaves to taste: around def
+        \\             parameters, and on calls in statement position.
+        \\--rails      Format in the style Rails apps use (rubocop-rails-omakase).
+        \\--rails-core Format in the Rails framework's own style.
+        \\<str>...     Ruby files to format.
+        \\
+    );
+    var diag = clap.Diagnostic{};
+    var res = clap.parseEx(clap.Help, &params, .{ .str = clap.parsers.string }, iter, .{ .diagnostic = &diag, .allocator = gpa }) catch |err| {
+        try diag.reportToFile(io, .stderr(), err);
+        return err;
+    };
+    defer res.deinit();
+    if (res.args.help != 0) return clap.helpToFile(io, .stderr(), clap.Help, &params, .{});
+
+    const options: fmt.Options = .{
+        .tlo = res.args.tlo != 0,
+        .style = if (res.args.@"rails-core" != 0) .rails_core else if (res.args.rails != 0) .rails else .standard,
+    };
+    if (options.tlo and options.style != .standard) {
+        var b: [128]u8 = undefined;
+        var w = std.Io.File.stderr().writerStreaming(io, &b);
+        try w.interface.writeAll("zruby fmt: --tlo and the Rails styles disagree about def parentheses; pick one\n");
+        try w.interface.flush();
+        std.process.exit(2);
+    }
+    var obuf: [4096]u8 = undefined;
+    var out = std.Io.File.stdout().writerStreaming(io, &obuf);
+    defer out.interface.flush() catch {};
+    var ebuf: [512]u8 = undefined;
+    var err_out = std.Io.File.stderr().writerStreaming(io, &ebuf);
+    defer err_out.interface.flush() catch {};
+
+    if (res.positionals[0].len == 0) {
+        var ibuf: [4096]u8 = undefined;
+        var in = std.Io.File.stdin().readerStreaming(io, &ibuf);
+        const src = try in.interface.allocRemaining(gpa, .unlimited);
+        defer gpa.free(src);
+        const formatted = fmt.format(gpa, src, options) catch |err| switch (err) {
+            error.SyntaxError => {
+                try err_out.interface.writeAll("zruby fmt: <stdin>: syntax error\n");
+                try err_out.interface.flush();
+                std.process.exit(1);
+            },
+            else => return err,
+        };
+        defer gpa.free(formatted);
+        try out.interface.writeAll(formatted);
+        return;
+    }
+
+    var files: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (files.items) |p| gpa.free(p);
+        files.deinit(gpa);
+    }
+    for (res.positionals[0]) |arg| try collectFmtFiles(io, gpa, arg, &files);
+
+    var failed = false;
+    var changed = false;
+    for (files.items) |path| {
+        const src = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited);
+        defer gpa.free(src);
+        if (res.args.verify != 0) {
+            const problem = fmt.verify(gpa, src, options) catch |err| switch (err) {
+                error.SyntaxError => continue,
+                else => return err,
+            };
+            if (problem) |msg| {
+                defer gpa.free(msg);
+                try out.interface.print("{s}: {s}\n", .{ path, msg });
+                changed = true;
+            }
+            continue;
+        }
+        const formatted = fmt.format(gpa, src, options) catch |err| switch (err) {
+            error.SyntaxError => {
+                try err_out.interface.print("zruby fmt: {s}: syntax error\n", .{path});
+                failed = true;
+                continue;
+            },
+            else => return err,
+        };
+        defer gpa.free(formatted);
+        const differs = !std.mem.eql(u8, src, formatted);
+        if (res.args.check != 0) {
+            if (differs) try out.interface.print("{s}\n", .{path});
+            changed = changed or differs;
+        } else if (res.args.write != 0) {
+            if (differs) try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = formatted });
+        } else {
+            try out.interface.writeAll(formatted);
+        }
+    }
+    if (failed or changed) {
+        try out.interface.flush();
+        try err_out.interface.flush();
+        std.process.exit(1);
+    }
+}
+
+fn collectFmtFiles(io: std.Io, gpa: std.mem.Allocator, arg: []const u8, out: *std.ArrayList([]const u8)) !void {
+    const stat = try std.Io.Dir.cwd().statFile(io, arg, .{});
+    if (stat.kind != .directory) {
+        try out.append(gpa, try gpa.dupe(u8, arg));
+        return;
+    }
+    var dir = try std.Io.Dir.cwd().openDir(io, arg, .{ .iterate = true });
+    defer dir.close(io);
+    var walker = try dir.walkSelectively(gpa);
+    defer walker.deinit();
+    const start = out.items.len;
+    const prefix = std.mem.trimEnd(u8, arg, "/");
+    const dot = std.mem.eql(u8, prefix, ".");
+    while (try walker.next(io)) |entry| {
+        switch (entry.kind) {
+            .directory => {
+                if (!skipFmtDir(entry.basename)) try walker.enter(io, entry);
+            },
+            .file => if (isRubyFile(entry.basename)) {
+                const full = if (dot)
+                    try gpa.dupe(u8, entry.path)
+                else
+                    try std.fmt.allocPrint(gpa, "{s}/{s}", .{ prefix, entry.path });
+                try out.append(gpa, full);
+            },
+            else => {},
+        }
+    }
+    std.mem.sort([]const u8, out.items[start..], {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lt);
+}
+
+fn skipFmtDir(name: []const u8) bool {
+    if (name.len == 0 or name[0] == '.') return true;
+    for ([_][]const u8{ "vendor", "node_modules", "tmp", "zig-out", "zig-pkg" }) |skip| {
+        if (std.mem.eql(u8, name, skip)) return true;
+    }
+    return false;
+}
+
+fn isRubyFile(name: []const u8) bool {
+    for ([_][]const u8{ ".rb", ".rake", ".gemspec", ".ru" }) |ext| {
+        if (std.mem.endsWith(u8, name, ext)) return true;
+    }
+    for ([_][]const u8{ "Gemfile", "Rakefile" }) |exact| {
+        if (std.mem.eql(u8, name, exact)) return true;
+    }
+    return false;
 }
 
 const CfgFormat = enum { iongraph, ascii };
@@ -596,6 +762,7 @@ test {
     _ = @import("coroutine.zig");
     _ = @import("regexp.zig");
     _ = @import("marshal.zig");
+    _ = @import("fmt/fmt.zig");
     // The Zig collector's own tests assert reclamation against its sweep list and
     // cell count, neither of which MMTk has. `gc.zig` selects the backend, so under
     // `-Dgc=mmtk` the dummy collector is never referenced; this line pulls its tests

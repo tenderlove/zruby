@@ -1,0 +1,228 @@
+//! `zruby fmt`: Standard's Ruby style (github.com/standardrb/standard), or Rails's.
+//!
+//! The source becomes a tree (`tree.zig`) that keeps every token and the
+//! whitespace before it. Style rules rewrite the tree, each rewrite one that means
+//! the same program; layout rules decide the whitespace between tokens; then the
+//! tree prints back to source. Printing a tree and parsing the result gives the
+//! same tree, which the tests check.
+
+const std = @import("std");
+const tree = @import("tree.zig");
+const printer = @import("print.zig");
+const style = @import("style.zig");
+const layout = @import("layout.zig");
+const Rules = @import("rules.zig").Rules;
+
+pub const Options = struct {
+    style: Style = .standard,
+    /// Aaron's style: parentheses go wherever Ruby lets them.
+    tlo: bool = false,
+};
+
+pub const Style = enum {
+    /// github.com/standardrb/standard
+    standard,
+    /// rubocop-rails-omakase, the style Rails apps use.
+    rails,
+    /// Rails's own `.rubocop.yml`, for working on the framework.
+    rails_core,
+};
+
+pub const Error = error{ SyntaxError, OutOfMemory, ConflictingOptions };
+
+/// `src` formatted, owned by the caller.
+pub fn format(gpa: std.mem.Allocator, src: []const u8, options: Options) Error![]u8 {
+    // Both Rails styles require the `def` parentheses `--tlo` removes.
+    if (options.tlo and options.style != .standard) return error.ConflictingOptions;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var t = try tree.build(arena, src);
+    defer t.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    try rewrite(&t, options);
+    try printer.print(arena, &t, &out);
+    return gpa.dupe(u8, out.items);
+}
+
+fn rewrite(t: *tree.Tree, options: Options) !void {
+    const rules = Rules.of(options);
+    try style.run(t, rules);
+    t.settle();
+    try layout.run(t, rules);
+}
+
+/// The tests' check, for running over a corpus: formatting `src` prints a tree
+/// whose reparse is the same tree. Null when it holds, else what differs.
+pub fn verify(gpa: std.mem.Allocator, src: []const u8, options: Options) Error!?[]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var t = try tree.build(arena, src);
+    defer t.deinit();
+    try rewrite(&t, options);
+    var out: std.ArrayList(u8) = .empty;
+    try printer.print(arena, &t, &out);
+    var again = tree.build(arena, out.items) catch |err| switch (err) {
+        error.SyntaxError => return try gpa.dupe(u8, "the output doesn't parse"),
+        else => return err,
+    };
+    defer again.deinit();
+    const d = tree.firstDifference(t.root, again.root) orelse return null;
+    return try std.fmt.allocPrint(gpa, "trees differ at offset {d}: kind {d} flags {x} \"{s}\" {d} children vs kind {d} flags {x} \"{s}\" {d} children", .{
+        d[0].start,
+        d[0].kind,
+        d[0].flags,
+        d[0].value,
+        d[0].children.items.len,
+        d[1].kind,
+        d[1].flags,
+        d[1].value,
+        d[1].children.items.len,
+    });
+}
+
+// --- Tests ----------------------------------------------------------------------
+
+const testing = std.testing;
+
+/// Printing `src`'s tree gives `src` back, and parsing that gives the same tree.
+fn expectRoundTrip(src: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var t = try tree.build(arena, src);
+    defer t.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    try printer.print(arena, &t, &out);
+    try testing.expectEqualStrings(src, out.items);
+    var again = try tree.build(arena, out.items);
+    defer again.deinit();
+    try testing.expect(tree.same(t.root, again.root));
+}
+
+test "a tree prints back to its source" {
+    try expectRoundTrip("a = 1 # c\n\n\n# own\nb = <<~E\n  x #{y}\nE\n=begin\ndoc\n=end\nc \\\n  2\n");
+    try expectRoundTrip("foo(<<~A, <<~B, x)\n  a\nA\n  b\nB\nbar\n__END__\ndata  \n");
+    try expectRoundTrip("class Foo < Bar\n  def baz(a, b = 1, *c, d:, &e)\n    [1, 2].map { |x| x * 2 }\n  end\nend\n");
+    try expectRoundTrip("");
+    try expectRoundTrip("x");
+}
+
+test "a syntax error is reported" {
+    try testing.expectError(error.SyntaxError, format(testing.allocator, "def (", .{}));
+}
+
+test "a heredoc's body belongs to its string, not the call around it" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var t = try tree.build(arena_state.allocator(), "foo(<<~A, x)\n  body\nA\n");
+    defer t.deinit();
+    // program > statements > call > arguments > string
+    const call = t.root.children.items[0].children.items[0];
+    const args = call.children.items[0];
+    const str = args.children.items[0];
+    const c = @import("prism_c");
+    try testing.expectEqual(@as(c.pm_node_type_t, c.PM_STRING_NODE), str.kind);
+    var texts: std.ArrayList(u8) = .empty;
+    for (str.tokens.items) |tok| try texts.appendSlice(arena_state.allocator(), tok.text);
+    try testing.expectEqualStrings("<<~A  body\nA\n", texts.items);
+}
+
+test "nodes reach their Prism node's comments" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const src = "x = 1 # note\n";
+    var t = try tree.build(arena, src);
+    defer t.deinit();
+    // program > statements > assignment, which owns the comment after it.
+    const assign = t.root.children.items[0].children.items[0];
+    var found: std.ArrayList(@import("prism_c").pm_location_t) = .empty;
+    try t.comments(assign, &found);
+    try testing.expectEqual(@as(usize, 1), found.items.len);
+    try testing.expectEqualStrings("# note", src[found.items[0].start..][0..found.items[0].length]);
+}
+
+/// Formatting `src` gives `want`, and the output parses back to the tree the
+/// rules made.
+fn expectFormat(options: Options, src: []const u8, want: []const u8) !void {
+    const got = try format(testing.allocator, src, options);
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings(want, got);
+    if (try verify(testing.allocator, src, options)) |msg| {
+        defer testing.allocator.free(msg);
+        std.debug.print("verify: {s}\n", .{msg});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "trailing whitespace goes, except in literals" {
+    try expectFormat(.{}, "x = 1   \n  \n# c  \nfoo <<~E  \n  a  \nE\n=begin\nd  \n=end\n", "x = 1\n\n# c\nfoo <<~E\n  a  \nE\n=begin\nd\n=end\n");
+    try expectFormat(.{}, "y = \"a  \nb\"\n", "y = \"a  \nb\"\n");
+    try expectFormat(.{}, "x\n__END__\nd  \n\n", "x\n__END__\nd  \n\n");
+}
+
+test "one newline ends the file" {
+    try expectFormat(.{}, "x", "x\n");
+    try expectFormat(.{}, "x # c", "x # c\n");
+    try expectFormat(.{}, "x\n\n\n", "x\n");
+    try expectFormat(.{}, "x\n  \n", "x\n");
+    try expectFormat(.{}, "", "");
+    try expectFormat(.{}, "foo <<~E\n  a\nE\n\n", "foo <<~E\n  a\nE\n");
+}
+
+test "empty parentheses go from defs and calls" {
+    try expectFormat(.{}, "def foo()\nend\n", "def foo\nend\n");
+    try expectFormat(.{}, "def foo() = 1\ndef bar(); end\ndef baz() end\n", "def foo = 1\ndef bar; end\ndef baz() end\n");
+    try expectFormat(.{}, "foo()\nx.bar()\n", "foo\nx.bar\n");
+    try expectFormat(.{}, "foo = 1\nfoo()\nFoo()\nx.()\n", "foo = 1\nfoo()\nFoo()\nx.()\n");
+    try expectFormat(.{ .style = .rails }, "foo()\n", "foo()\n");
+}
+
+const core: Options = .{ .style = .rails_core };
+const omakase: Options = .{ .style = .rails };
+
+test "spacing around commas, colons, semicolons, comments and keywords" {
+    try expectFormat(core, "foo(a ,b)\nh = { a:1 }\nx = 1;y\n#c\nx = 1#d\n", "# frozen_string_literal: true\n\nfoo(a, b)\nh = { a: 1 }\nx = 1; y\n# c\nx = 1 # d\n");
+    try expectFormat(core, "#!/usr/bin/env ruby\n# frozen_string_literal: true\n#++\n###\nx\n", "#!/usr/bin/env ruby\n# frozen_string_literal: true\n\n#++\n###\nx\n");
+    try expectFormat(omakase, "if(x)then y end\nx=1if y\nfoo do|x|end\nloop { break(1) }\n", "if (x) then y end\nx=1 if y\nfoo do |x|end\nloop { break(1) }\n");
+}
+
+test "spacing around operators keeps alignment" {
+    try expectFormat(core, "x=y+z\na = b ** c\nfoo  = 1\nbar  = 2\nh = { \"a\" =>  1 }\n", "# frozen_string_literal: true\n\nx = y + z\na = b**c\nfoo  = 1\nbar  = 2\nh = { \"a\" =>  1 }\n");
+    try expectFormat(core, "def a\n  foo  = 1\n  bar = 2\nend\n", "# frozen_string_literal: true\n\ndef a\n  foo = 1\n  bar = 2\nend\n");
+}
+
+test "spacing inside brackets, braces and parens" {
+    try expectFormat(omakase, "x = [1, 2]\ny = [ ]\nh = {a: 1}\nfoo {|x| x}\nfoo {}\nfoo( a )\nl = -> (x) { x }\nh[ :k ]\nw = %w[a  b]\n", "x = [ 1, 2 ]\ny = []\nh = { a: 1 }\nfoo { |x| x }\nfoo { }\nfoo(a)\nl = ->(x) { x }\nh[:k]\nw = %w[a b]\n");
+    try expectFormat(.{}, "x = [ 1, 2 ]\nh = { a: 1 }\nfoo { }\nfoo { | a | a}\n", "x = [1, 2]\nh = {a: 1}\nfoo {}\nfoo { |a| a }\n");
+}
+
+test "blank lines around bodies and access modifiers" {
+    try expectFormat(core, "class A\n\n  def a; end\n  private\n\n  def b; end\n\nend\n", "# frozen_string_literal: true\n\nclass A\n  def a; end\n\n  private\n    def b; end\nend\n");
+    try expectFormat(.{}, "class A\n  def a; end\n  private\n  def b; end\nend\nx = 1\n\n\n\ny = 2\n", "class A\n  def a; end\n\n  private\n\n  def b; end\nend\nx = 1\n\ny = 2\n");
+}
+
+test "indentation of bodies, ends and comments" {
+    try expectFormat(core, "class A\n    def a\n   x\n      end\nend\n", "# frozen_string_literal: true\n\nclass A\n  def a\n    x\n  end\nend\n");
+    try expectFormat(core, "x = if y\n      1\n    else\n      2\n    end\n", "# frozen_string_literal: true\n\nx = if y\n      1\n    else\n      2\n    end\n");
+    try expectFormat(core, "foo do\n    # c\n  bar\n    end\n", "# frozen_string_literal: true\n\nfoo do\n  # c\n  bar\nend\n");
+    try expectFormat(core, "foo(a,\n    b\n      )\n", "# frozen_string_literal: true\n\nfoo(a,\n    b\n   )\n");
+    try expectFormat(omakase, "case x\n  when 1\n    y\nend\n", "case x\nwhen 1\n    y\nend\n");
+    try expectFormat(core, "x = <<~E\n  a\n    E\n\tfoo\n", "# frozen_string_literal: true\n\nx = <<~E\n  a\nE\nfoo\n");
+    try expectFormat(core, "\tdef a\n\t  1\n\t  end\n", "  # frozen_string_literal: true\n\n  def a\n    1\n  end\n");
+}
+
+test "style rewrites" {
+    try expectFormat(omakase, "x = 'a'\ny = 'it\\'s'\nz = 'a\"b'\nh = { :a => 1, :\"a-b\" => 2 }\nif (x)\n  y\nend\nFoo::bar\ndef foo a\nend\nx = 1;\n", "x = \"a\"\ny = \"it's\"\nz = 'a\"b'\nh = { a: 1, \"a-b\": 2 }\nif x\n  y\nend\nFoo.bar\ndef foo(a)\nend\nx = 1\n");
+    try expectFormat(core, "if a or b and not c\nend\nif foo a and b\nend\np %q(a)\n", "# frozen_string_literal: true\n\nif (a || b) && (not c)\nend\nif foo(a) && b\nend\np \"a\"\n");
+    try expectFormat(omakase, "a = %w(x y)\nr = %r(a/b)\nl = ->x { x }\nfoo(a, b,)\ndef f\n  if x\n    return 1\n  else\n    return 2\n  end\nend\n", "a = %w[x y]\nr = %r{a/b}\nl = ->(x) { x }\nfoo(a, b)\ndef f\n  if x\n    1\n  else\n    2\n  end\nend\n");
+    try expectFormat(.{}, "h = {a: 1, \"b\" => 2}\nx = 1; y = 2\ndef f\n  return 1, 2\nend\n", "h = {:a => 1, \"b\" => 2}\nx = 1\ny = 2\ndef f\n  [1, 2]\nend\n");
+}
+
+test "--tlo drops the parentheses Ruby doesn't need" {
+    try expectFormat(.{ .tlo = true }, "def foo(a, b = 1)\n  bar(a)\n  x = baz(a)\n  puts(-1)\n  Integer(x)\n  each(a) { }\nend\ndef q(*)\nend\n", "# frozen_string_literal: true\n\ndef foo a, b = 1\n  bar a\n  x = baz(a)\n  puts(-1)\n  Integer(x)\n  each(a) {}\nend\n\ndef q(*)\nend\n");
+}

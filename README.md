@@ -48,6 +48,34 @@ $ zig build run -- run -e'puts :hi'
 
 ZRuby also has a "compile" command that will output HIR, LIR, and control flow graphs in ASCII or IONGraph (which you can graph [here](https://mozilla-spidermonkey.github.io/iongraph/)).
 
+## Formatting Code
+
+ZRuby ships with a code formatter.  By default the formatter uses [Standard](https://github.com/standardrb/standard) rules.
+
+You can format your code like this:
+
+```
+$ zruby fmt .
+```
+
+If you're working in a Rails codebase, and you want to use the [Rails Omakase rules](https://github.com/rails/rubocop-rails-omakase), add the `--rails` flag:
+
+```
+$ zruby fmt --rails .
+```
+
+If you're working in Rails itself:
+
+```
+$ zruby fmt --rails-core .
+```
+
+If you're me (@tenderlove), or you like Seattle style:
+
+```
+$ zruby fmt --tlo .
+```
+
 ## Architecture
 
 ### Interpreter
