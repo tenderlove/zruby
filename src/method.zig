@@ -336,6 +336,7 @@ pub const RCRef = struct {
     class_or_self: Value,
     next: Value,
     visibility: RMethod.Visibility,
+    is_module_func: bool = false,
     no_singleton: bool = false,
     pushed_by_eval: bool = false,
 
@@ -354,6 +355,7 @@ pub const RCRef = struct {
             .class_or_self = cos.get(),
             .next = nxt.get(),
             .visibility = visibility,
+            .is_module_func = false,
         };
         return Value.fromHeapPtr(cref);
     }
@@ -592,12 +594,45 @@ pub fn primitiveDefineMethod(rt: *Runtime, targetv: Value, name: Value, bodyv: V
 
     const id = try rt.nameArgToId(name);
     const visibility = if (crefv.isCref()) crefv.cast(RCRef).visibility else .public;
+    const is_module_func = crefv.isCref() and crefv.cast(RCRef).is_module_func;
 
     if (body.get().isLayout(.block)) {
-        return defineFromBlock(rt, target.get(), id, body.get().cast(RBlock), visibility);
+        const blk = body.get().cast(RBlock);
+        try rt.defineEntry(target.get(), id, .{ .block = .{
+            .iseq = blk.iseq,
+            .cref = blk.cref,
+            .ep = blk.ep,
+        } }, visibility);
+        if (is_module_func) {
+            const sclass = scope.holdRef(try rt.singletonClassOf(target.get()));
+            const b = body.get().cast(RBlock);
+            try rt.defineEntry(sclass.get(), id, .{ .block = .{
+                .iseq = b.iseq,
+                .cref = b.cref,
+                .ep = b.ep,
+            } }, .public);
+        }
+        return id.toValue();
     }
     if (body.get().isLayout(.bound_method)) {
-        return defineFromMethod(rt, target.get(), id, body.get(), visibility);
+        const mobj = body.get();
+        const owner = mobj.cast(RMethodObj).owner;
+        if (!Runtime.chainHas(target.get(), owner)) {
+            var buf: [128]u8 = undefined;
+            return rt.raisef(
+                rt.eTypeError,
+                "bind argument must be a subclass of {s}",
+                .{owner.cast(RClass).class2name(&buf)},
+            );
+        }
+
+        try rt.defineEntry(target.get(), id, .{ .existing = mobj.cast(RMethodObj).entry.cast(RMethod).def }, visibility);
+        if (is_module_func) {
+            const sclass = scope.holdRef(try rt.singletonClassOf(target.get()));
+            const m = body.get();
+            try rt.defineEntry(sclass.get(), id, .{ .existing = m.cast(RMethodObj).entry.cast(RMethod).def }, .public);
+        }
+        return id.toValue();
     }
     return rt.raisef(
         rt.eTypeError,
@@ -606,30 +641,7 @@ pub fn primitiveDefineMethod(rt: *Runtime, targetv: Value, name: Value, bodyv: V
     );
 }
 
-fn defineFromBlock(rt: *Runtime, target: Value, id: SymbolId, blk: *RBlock, visibility: RMethod.Visibility) !Value {
-    try rt.defineEntry(target, id, .{ .block = .{
-        .iseq = blk.iseq,
-        .cref = blk.cref,
-        .ep = blk.ep,
-    } }, visibility);
 
-    return id.toValue();
-}
-
-fn defineFromMethod(rt: *Runtime, target: Value, id: SymbolId, mobj: Value, visibility: RMethod.Visibility) !Value {
-    const owner = mobj.cast(RMethodObj).owner;
-    if (!Runtime.chainHas(target, owner)) {
-        var buf: [128]u8 = undefined;
-        return rt.raisef(
-            rt.eTypeError,
-            "bind argument must be a subclass of {s}",
-            .{owner.cast(RClass).class2name(&buf)},
-        );
-    }
-
-    try rt.defineEntry(target, id, .{ .existing = mobj.cast(RMethodObj).entry.cast(RMethod).def }, visibility);
-    return id.toValue();
-}
 
 /// A frame's method slot holds whichever code object is running — an `RMethod`
 /// for a method (or class body), an `RBlock` for a block. These two accessors

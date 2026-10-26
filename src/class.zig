@@ -369,31 +369,60 @@ pub const RClass = struct {
         return out.get();
     }
 
+    fn setMethodVisibility(rt: *Runtime, target_class: Value, args: []const Value, visi: RMethod.Visibility) !void {
+        const scope = rt.newScope();
+        defer scope.release();
+        const cls = scope.holdRef(target_class);
+
+        if (args.len == 1 and args[0].isArray()) {
+            const ary = scope.holdRef(args[0]);
+            var i: usize = 0;
+            const n = ary.get().cast(RArray).len();
+            while (i < n) : (i += 1) {
+                const elem = try ary.get().cast(RArray).get(@intCast(i));
+                const id = try rt.nameArgToId(elem);
+                try rt.exportMethod(cls.get(), id, visi);
+            }
+        } else {
+            for (args) |a| {
+                const id = try rt.nameArgToId(a);
+                try rt.exportMethod(cls.get(), id, visi);
+            }
+        }
+    }
+
     fn setVisibility(rt: *Runtime, recv: Value, args: []const Value, visi: RMethod.Visibility) Error!Value {
         if (args.len == 0) {
             // The class body's cref is the caller's frame cref.
             const vm = rt.vm;
-            vm.callerCref().cast(RCRef).visibility = visi;
+            const cref = vm.callerCref().cast(RCRef);
+            cref.visibility = visi;
+            cref.is_module_func = false;
             return Value.qnil;
         }
 
-        // `recv` is held: `nameArgToId` interns string arguments, and that allocation
-        // could move the class out from under the by-value copy. The `args` values live
-        // in the caller's register file, which the collector walks, so they need no hold.
-        const scope = rt.newScope();
-        defer scope.release();
-        const cls = scope.holdRef(recv);
-
-        for (args) |a| {
-            const id = try rt.nameArgToId(a);
-            try rt.exportMethod(cls.get(), id, visi);
-        }
+        try setMethodVisibility(rt, recv, args, visi);
 
         if (args.len == 1) return args[0];
 
+        const scope = rt.newScope();
+        defer scope.release();
         const arr = scope.holdRef(try RArray.init(rt, args.len, rt.cArray));
         for (args) |a| try arr.get().cast(RArray).push(rt, a);
         return arr.get();
+    }
+
+    fn setClassMethodVisibility(rt: *Runtime, recv: Value, args: []const Value, visi: RMethod.Visibility) Error!Value {
+        if (recv.isFrozen()) return rt.raiseFrozen(recv);
+        if (args.len == 0) return recv;
+
+        const scope = rt.newScope();
+        defer scope.release();
+        const obj = scope.holdRef(recv);
+        const sclass = scope.holdRef(try rt.singletonClassOf(obj.get()));
+
+        try setMethodVisibility(rt, sclass.get(), args, visi);
+        return obj.get();
     }
 
     /// `Module#attr_reader`, `#attr_writer` and `#attr_accessor`. Each name gets an
@@ -478,6 +507,73 @@ pub const RClass = struct {
 
     fn modProtected(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
         return setVisibility(rt, recv, args, .protected);
+    }
+
+    fn modPrivateClassMethod(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        return setClassMethodVisibility(rt, recv, args, .private);
+    }
+
+    fn modPublicClassMethod(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        return setClassMethodVisibility(rt, recv, args, .public);
+    }
+
+    fn modModuleFunction(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        if (!recv.isModule()) {
+            return rt.raisef(rt.eTypeError, "module_function must be called for modules", .{});
+        }
+
+        if (args.len == 0) {
+            const vm = rt.vm;
+            const cref = vm.callerCref().cast(RCRef);
+            cref.visibility = .private;
+            cref.is_module_func = true;
+            return Value.qnil;
+        }
+
+        if (recv.isFrozen()) return rt.raiseFrozen(recv);
+
+        const scope = rt.newScope();
+        defer scope.release();
+        const mod = scope.holdRef(recv);
+
+        try setMethodVisibility(rt, mod.get(), args, .private);
+
+        const sclass = scope.holdRef(try rt.singletonClassOf(mod.get()));
+
+        for (args) |a| {
+            const id = try rt.nameArgToId(a);
+            var m: ?Value = mod.get();
+            var me: ?Value = null;
+            while (m) |curr| {
+                me = rt.findInstanceMethod(curr, id);
+                if (me == null and curr.isModule()) {
+                    me = rt.findInstanceMethod(rt.cObject, id);
+                }
+                const entry = me orelse break;
+                if (entry.cast(RMethod).body().kind != .zsuper) {
+                    break;
+                }
+                const next_super = curr.cast(RClass).super;
+                if (next_super.isHeapObject()) {
+                    m = next_super;
+                } else {
+                    break;
+                }
+            }
+            const found_entry = me orelse return rt.raiseUndefinedMethod(mod.get(), id);
+            const body = found_entry.cast(RMethod).body();
+            if (body.kind == .zsuper) {
+                try rt.defineEntry(sclass.get(), id, .zsuper, .public);
+            } else {
+                try rt.defineEntry(sclass.get(), id, .{ .existing = found_entry.cast(RMethod).def }, .public);
+            }
+        }
+
+        if (args.len == 1) return args[0];
+
+        const arr = scope.holdRef(try RArray.init(rt, args.len, rt.cArray));
+        for (args) |a| try arr.get().cast(RArray).push(rt, a);
+        return arr.get();
     }
 
     fn isConstName(name: []const u8) bool {
@@ -656,9 +752,12 @@ pub const RClass = struct {
         try rt.defineMethod(rt.cModule, "private", modPrivate);
         try rt.defineMethod(rt.cModule, "public", modPublic);
         try rt.defineMethod(rt.cModule, "protected", modProtected);
+        try rt.defineMethod(rt.cModule, "private_class_method", modPrivateClassMethod);
+        try rt.defineMethod(rt.cModule, "public_class_method", modPublicClassMethod);
         try rt.defineMethod(rt.cModule, "class_variable_get", modClassVariableGet);
         try rt.defineMethod(rt.cModule, "class_variable_set", modClassVariableSet);
         try rt.defineMethod(rt.cModule, "class_variable_defined?", modClassVariableDefined);
+        try rt.definePrivateMethod(rt.cModule, "module_function", modModuleFunction);
     }
 };
 
@@ -1515,3 +1614,83 @@ test "class_variable_get and set methods" {
     try testing.expectEqual(Value.fromInt(99), try out.get(1));
     try testing.expectEqual(Value.qfalse, try out.get(2));
 }
+
+test "private_class_method and public_class_method" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = (try vm.evalString(mem,
+        \\ class C
+        \\   def self.cm1; 10; end
+        \\   def self.cm2; 20; end
+        \\   def self.cm3; 30; end
+        \\   def self.call_private; cm1 + cm2; end
+        \\   private_class_method :cm1, "cm2"
+        \\ end
+        \\
+        \\ r1 = begin; C.cm1; false; rescue NoMethodError; true; end
+        \\ r2 = begin; C.cm2; false; rescue NoMethodError; true; end
+        \\ r3 = C.cm3
+        \\ r4 = C.call_private
+        \\
+        \\ C.public_class_method :cm1
+        \\ r5 = C.cm1
+        \\
+        \\ C.private_class_method [:cm3]
+        \\ r6 = begin; C.cm3; false; rescue NoMethodError; true; end
+        \\
+        \\ [r1, r2, r3, r4, r5, r6]
+    )).cast(RArray);
+
+    try testing.expectEqual(Value.qtrue, try out.get(0));
+    try testing.expectEqual(Value.qtrue, try out.get(1));
+    try testing.expectEqual(Value.fromInt(30), try out.get(2));
+    try testing.expectEqual(Value.fromInt(30), try out.get(3));
+    try testing.expectEqual(Value.fromInt(10), try out.get(4));
+    try testing.expectEqual(Value.qtrue, try out.get(5));
+}
+
+test "module_function defines public singleton copy and makes instance method private" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = (try vm.evalString(mem,
+        \\ module M
+        \\   def f1; 1; end
+        \\   def f2; 2; end
+        \\   module_function :f1
+        \\   module_function
+        \\   def f3; 3; end
+        \\ end
+        \\
+        \\ class C
+        \\   include M
+        \\   def call_f1; f1; end
+        \\   def call_f3; f3; end
+        \\ end
+        \\
+        \\ r1 = M.f1
+        \\ r2 = M.f3
+        \\ r3 = begin; M.f2; false; rescue NoMethodError; true; end
+        \\ r4 = C.new.call_f1
+        \\ r5 = C.new.call_f3
+        \\ r6 = begin; C.new.f1; false; rescue NoMethodError; true; end
+        \\ r7 = begin; C.new.f3; false; rescue NoMethodError; true; end
+        \\ r8 = begin; class Bad; module_function; end; false; rescue TypeError => e; e.message; end
+        \\
+        \\ [r1, r2, r3, r4, r5, r6, r7, r8]
+    )).cast(RArray);
+
+    try testing.expectEqual(Value.fromInt(1), try out.get(0));
+    try testing.expectEqual(Value.fromInt(3), try out.get(1));
+    try testing.expectEqual(Value.qtrue, try out.get(2));
+    try testing.expectEqual(Value.fromInt(1), try out.get(3));
+    try testing.expectEqual(Value.fromInt(3), try out.get(4));
+    try testing.expectEqual(Value.qtrue, try out.get(5));
+    try testing.expectEqual(Value.qtrue, try out.get(6));
+    try testing.expectEqualStrings("module_function must be called for modules", (try out.get(7)).cast(RString).slice());
+}
+
+

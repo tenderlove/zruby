@@ -114,8 +114,6 @@ test_method.rb:f560b1fd3cb999de test_method.rb:212
 test_method.rb:e62adace4178daf0 test_method.rb:220
 test_method.rb:0dada4a718527b63 test_method.rb:226
 test_method.rb:98d9fa17ae4aec4f test_method.rb:241
-test_method.rb:a8180502bb0e8abd test_method.rb:267
-test_method.rb:2c447ff2ddfbb6f0 test_method.rb:273
 test_method.rb:019499eeff91e1e3 test_method.rb:388
 test_method.rb:700ee14eee6ee00c test_method.rb:870
 test_method.rb:11b685c3a7627ced test_method.rb:893
@@ -123,8 +121,6 @@ test_method.rb:16ead1548284530a test_method.rb:944
 test_method.rb:d635ba5a4b5e0673 test_method.rb:986
 test_method.rb:a258ad947aee2a0d test_method.rb:993
 test_method.rb:c359f1b23c62ae81 test_method.rb:1001
-test_method.rb:49814adc23a2afaf test_method.rb:1020
-test_method.rb:8262834822d228f2 test_method.rb:1034
 test_method.rb:a9438ad483361110 test_method.rb:1078
 test_method.rb:ed1457b0d7b3dae5 test_method.rb:1198
 test_method.rb:91965ade582ee76f test_method.rb:1204
