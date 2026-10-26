@@ -1872,10 +1872,10 @@ pub const Compiler = struct {
         return switch (value.*.type) {
             c.PM_CONSTANT_PATH_NODE => blk: {
                 const read: *const c.pm_constant_path_node_t = @ptrCast(@alignCast(value));
-                // `::Foo` would ask Object.
-                const parent_node = read.*.parent orelse return cc.notImplemented(@ptrCast(value), null);
-                try cc.definedPrecheck(scope, parent_node, exits);
-                const parent = try cc.compileNode(scope, parent_node);
+                const parent = if (read.*.parent) |parent_node| p: {
+                    try cc.definedPrecheck(scope, parent_node, exits);
+                    break :p try cc.compileNode(scope, parent_node);
+                } else try scope.pushLoadRootCbase();
                 break :blk try scope.pushDefinedNode(parent, try scope.readVariable(.self, scope.currentBlock()), cc.stringFromId(read.*.name), .constant);
             },
             c.PM_CONSTANT_READ_NODE => blk: {

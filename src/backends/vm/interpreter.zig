@@ -10415,6 +10415,10 @@ test "constant defined" {
     // `defined?` yields the type-name string or `nil`, never a boolean.
     const result = try vm.evalString(mem, "defined?(RubyVM::YJIT)");
     try testing.expectEqual(Value.qnil, result);
+
+    try testing.expectEqual(Value.qnil, try vm.evalString(mem, "defined?(::Date)"));
+    try testing.expectEqual(Value.qnil, try vm.evalString(mem, "defined?(::Date::Foo)"));
+    try testing.expectEqualStrings("constant", (try vm.evalString(mem, "defined?(::Object)")).cast(RString).slice());
 }
 
 test "lambda is a callable Proc closing over its frame" {
