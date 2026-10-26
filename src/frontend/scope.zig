@@ -65,6 +65,7 @@ pub const Scope = struct {
     /// just emits a fresh nil at the exit; the now-unused seed is left for DCE.
     pub const LoopFrame = struct {
         next_target: *BasicBlock,
+        redo_target: *BasicBlock,
         break_target: *BasicBlock,
         break_var: Var,
         value_break: bool = false,
@@ -167,6 +168,7 @@ pub const Scope = struct {
     vars: std.ArrayList(VarInfo) = .empty,
     incomplete_phis: std.AutoHashMapUnmanaged(*BasicBlock, std.ArrayList(PendingPhi)) = .empty,
     loop_stack: std.ArrayList(LoopFrame) = .empty,
+    block_redo_target: ?*BasicBlock = null,
     rescue_saved: std.ArrayList(*Insn) = .empty,
     retry_stack: std.ArrayList(RetryTarget) = .empty,
 
@@ -975,10 +977,11 @@ pub const Scope = struct {
 
     /// Enter a loop context. Returns the frame's `break_var` so the caller can
     /// seed it into the natural cond-false predecessor.
-    pub fn pushLoopFrame(self: *Scope, next_target: *BasicBlock, break_target: *BasicBlock) !Var {
+    pub fn pushLoopFrame(self: *Scope, next_target: *BasicBlock, redo_target: *BasicBlock, break_target: *BasicBlock) !Var {
         const v = try self.freshVar();
         try self.loop_stack.append(self.allocator, .{
             .next_target = next_target,
+            .redo_target = redo_target,
             .break_target = break_target,
             .break_var = v,
             .rescue_floor = self.rescue_saved.items.len,

@@ -11165,6 +11165,63 @@ test "global variable ||=" {
     try testing.expectEqual(123, val2.toInt());
 }
 
+test "redo in loops, blocks, for, and ensure" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = (try vm.evalString(mem,
+        \\ # while: redo skips the condition check
+        \\ cond_runs = 0
+        \\ body_runs = 0
+        \\ while (cond_runs += 1) <= 1
+        \\   body_runs += 1
+        \\   redo if body_runs < 3
+        \\ end
+        \\
+        \\ # block: redo preserves modified parameter and runs ensure
+        \\ blk_log = []
+        \\ [1].each do |x|
+        \\   begin
+        \\     blk_log << x
+        \\     if x == 1
+        \\       x = 99
+        \\       redo
+        \\     end
+        \\   ensure
+        \\     blk_log << :ens
+        \\   end
+        \\ end
+        \\
+        \\ # for loop: redo restarts body with current index variable value
+        \\ for_log = []
+        \\ for y in [10]
+        \\   for_log << y
+        \\   if y == 10
+        \\     y = 20
+        \\     redo
+        \\   end
+        \\ end
+        \\
+        \\ # lambda: redo restarts lambda body
+        \\ lam = ->(n) do
+        \\   if n < 5
+        \\     n += 2
+        \\     redo
+        \\   end
+        \\   n
+        \\ end
+        \\
+        \\ [cond_runs, body_runs, blk_log.inspect, for_log.inspect, lam.call(1)]
+    )).cast(RArray);
+
+    try testing.expectEqual(Value.fromInt(2), try out.get(0));
+    try testing.expectEqual(Value.fromInt(3), try out.get(1));
+    try testing.expectEqualStrings("[1, :ens, 99, :ens]", (try out.get(2)).cast(RString).slice());
+    try testing.expectEqualStrings("[10, 20]", (try out.get(3)).cast(RString).slice());
+    try testing.expectEqual(Value.fromInt(5), try out.get(4));
+}
+
 fn expectStringEval(mem: std.mem.Allocator, src: []const u8, want: []const u8) !void {
     const vm = try Process.init(mem);
     defer vm.deinit(mem);

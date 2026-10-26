@@ -381,6 +381,7 @@ pub const Compiler = struct {
             c.PM_OR_NODE => try cc.compileOrNode(scope, @ptrCast(@alignCast(node))),
             c.PM_PARENTHESES_NODE => try cc.compileParenthesesNode(scope, @ptrCast(@alignCast(node))),
             c.PM_RANGE_NODE => try cc.compileRangeNode(scope, @ptrCast(@alignCast(node))),
+            c.PM_REDO_NODE => try cc.afterJump(scope, try cc.compileRedoNode(scope, @ptrCast(@alignCast(node)))),
             c.PM_REQUIRED_PARAMETER_NODE => try cc.compileRequiredParameterNode(scope, @ptrCast(node)),
             c.PM_REGULAR_EXPRESSION_NODE => try cc.compileRegularExpressionNode(scope, @ptrCast(@alignCast(node))),
             c.PM_RESCUE_MODIFIER_NODE => try cc.compileRescueModifierNode(scope, @ptrCast(@alignCast(node))),
@@ -2516,10 +2517,21 @@ pub const Compiler = struct {
             };
         }
 
+        if (scope.is_block and !eval_body) {
+            const redo_target = try scope.newBlock();
+            try scope.pushJump(redo_target);
+            scope.setCurrentBlock(redo_target);
+            scope.block_redo_target = redo_target;
+        }
+
         const last_op = if (node.*.body) |body|
             (try cc.compileNode(scope, @ptrCast(body)))
         else
             try scope.pushLoadNil();
+
+        if (scope.block_redo_target) |redo_target| {
+            try scope.sealBlock(redo_target);
+        }
 
         if (!scope.currentBlock().isTerminated()) _ = try scope.pushLeave(try cc.checkReturn(scope, scope, last_op));
 
@@ -4618,6 +4630,31 @@ pub const Compiler = struct {
         return sentinel;
     }
 
+    fn compileRedoNode(cc: *Compiler, scope: *Scope, node: *const c.pm_redo_node_t) !*Insn {
+        if (scope.currentLoopFrame()) |frame| {
+            try cc.restoreErrinfo(scope, frame.rescue_floor);
+
+            const sentinel = try scope.pushLoadNil();
+            if (try cc.runPendingEnsures(scope, cc.ensureFloorForLoop(scope))) return sentinel;
+
+            try cc.reloadCapturedForBackEdge(scope);
+            try scope.pushJump(frame.redo_target);
+            return sentinel;
+        }
+
+        const redo_target = scope.block_redo_target orelse
+            return cc.notImplemented(@ptrCast(node), "`redo` outside a loop or block");
+
+        try cc.restoreErrinfo(scope, 0);
+
+        const sentinel = try scope.pushLoadNil();
+        if (try cc.runPendingEnsures(scope, 0)) return sentinel;
+
+        try cc.reloadCapturedForBackEdge(scope);
+        try scope.pushJump(redo_target);
+        return sentinel;
+    }
+
     fn compileRequiredParameterNode(cc: *Compiler, scope: *Scope, node: *const c.pm_required_parameter_node) !*Insn {
         _ = cc;
         _ = scope;
@@ -4727,7 +4764,7 @@ pub const Compiler = struct {
 
         // `next` re-evaluates the condition in do-while, so its target
         // is cond_check (NOT the top of body). `break` exits the loop.
-        const break_var = try scope.pushLoopFrame(cond_check, exit);
+        const break_var = try scope.pushLoopFrame(cond_check, body, exit);
         defer scope.popLoopFrame();
 
         // `while` falls into the body when the predicate holds; `until` exits.
@@ -4775,7 +4812,6 @@ pub const Compiler = struct {
             try scope.pushCond(predicate, on_true, on_false);
 
             // Compile the loop body
-            try scope.sealBlock(body);
             scope.setCurrentBlock(body);
             if (statements) |stmt| {
                 _ = try cc.compileNode(scope, @ptrCast(stmt));
@@ -4785,6 +4821,7 @@ pub const Compiler = struct {
                 try scope.pushJump(header);
             }
 
+            try scope.sealBlock(body);
             try scope.sealBlock(header);
         }
 
