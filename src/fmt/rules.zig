@@ -148,6 +148,15 @@ pub const Rules = struct {
         if (options.tlo) {
             r.tlo_parens = true;
             r.frozen_string_literal = true;
+            // Formatting only: nothing that rewrites the code.
+            inline for (.{
+                "redundant_self",         "alias_method",           "rescue_modifier",  "conditional_assignment",
+                "proc_literal",           "interpolation_unfreeze", "symbol_arguments", "string_arguments",
+                "it_parameter",           "super_arguments",        "empty_literal",    "mixin_grouping",
+                "if_inside_else",         "redundant_require",      "small_calls",      "self_assignment",
+                "interpolation_literals", "nil_lambda",             "empty_else",       "redundant_begin",
+                "small_rewrites",         "redundant_return",       "return_arrays",
+            }) |name| @field(r, name) = false;
         }
         return r;
     }

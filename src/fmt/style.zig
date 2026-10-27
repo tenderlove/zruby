@@ -794,7 +794,7 @@ fn ternaryParens(t: *Tree, node: *Node) !void {
 /// `and`/`or`/`not`, a command call (`foo a`).
 fn loose(node: *const Node) bool {
     return switch (node.kind) {
-        c.PM_IF_NODE, c.PM_UNLESS_NODE, c.PM_RANGE_NODE, c.PM_FLIP_FLOP_NODE, c.PM_MATCH_PREDICATE_NODE, c.PM_MATCH_REQUIRED_NODE => true,
+        c.PM_IF_NODE, c.PM_UNLESS_NODE, c.PM_RANGE_NODE, c.PM_FLIP_FLOP_NODE, c.PM_MATCH_PREDICATE_NODE, c.PM_MATCH_REQUIRED_NODE, c.PM_RESCUE_MODIFIER_NODE => true,
         c.PM_AND_NODE, c.PM_OR_NODE => true,
         c.PM_CALL_NODE => blk: {
             const call = as(c.pm_call_node_t, node);
@@ -900,7 +900,8 @@ fn redundantParens(t: *Tree, node: *Node) void {
             }
             break :blk !loose(inner) and inner.kind != c.PM_HASH_NODE;
         },
-        c.PM_ASSOC_NODE => !loose(inner) or symbolicLogic(t, inner),
+        // `f a, k: (b.map do … end)`: bare, the `do` would go to `f`.
+        c.PM_ASSOC_NODE => (!loose(inner) or symbolicLogic(t, inner)) and !hasDoBlock(inner),
         // `a && (!b)`, `a && (b.c)`, `a && (b && c)`; a comparison keeps them.
         c.PM_AND_NODE, c.PM_OR_NODE => blk: {
             if (!symbolicLogic(t, parent)) break :blk false;
