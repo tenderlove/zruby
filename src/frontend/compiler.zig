@@ -397,6 +397,7 @@ pub const Compiler = struct {
             c.PM_SUPER_NODE => try cc.compileSuperNode(scope, @ptrCast(@alignCast(node))),
             c.PM_SYMBOL_NODE => try cc.compileSymbolNode(scope, @ptrCast(@alignCast(node))),
             c.PM_TRUE_NODE => try cc.compileTrueNode(scope, @ptrCast(node)),
+            c.PM_UNDEF_NODE => try cc.compileUndefNode(scope, @ptrCast(@alignCast(node))),
             c.PM_UNLESS_NODE => try cc.compileUnlessNode(scope, @ptrCast(@alignCast(node))),
             c.PM_UNTIL_NODE => try cc.compileUntilNode(scope, @ptrCast(@alignCast(node))),
             c.PM_WHILE_NODE => try cc.compileWhileNode(scope, @ptrCast(@alignCast(node))),
@@ -3222,6 +3223,19 @@ pub const Compiler = struct {
     fn compileParenthesesNode(cc: *Compiler, scope: *Scope, node: *const c.pm_parentheses_node_t) !*Insn {
         if (node.*.body) |body| {
             return try cc.compileNode(scope, body);
+        }
+        return try scope.pushLoadNil();
+    }
+
+    fn compileUndefNode(self: *Compiler, scope: *Scope, node: *const c.pm_undef_node_t) !*Insn {
+        if (node.*.names.size > 0) {
+            const fcore = try scope.pushLoadFrozenCore();
+            const cref = try scope.readVariable(.cref, scope.currentBlock());
+            const list = node.*.names.nodes[0..node.*.names.size];
+            for (list) |child| {
+                const val = try self.compileNode(scope, child);
+                _ = try scope.pushCall(fcore, "undefine_method", &.{ cref, val });
+            }
         }
         return try scope.pushLoadNil();
     }

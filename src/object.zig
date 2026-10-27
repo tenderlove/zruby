@@ -622,7 +622,8 @@ pub const RObject = struct {
     /// `respond_to?(name)`, and `Primitive.rb_respond_to(obj, name)`.
     pub fn objRespondTo(rt: *Runtime, recv: Value, name: Value) Error!Value {
         const id = try rt.nameArgToId(name);
-        return if (rt.findMethod(recv, id) != null) Value.qtrue else Value.qfalse;
+        const found = rt.findMethod(recv, id) orelse return Value.qfalse;
+        return Value.fromBool(rt.resolveZSuper(rt.classOf(recv), found) != null);
     }
 
     /// `instance_variable_set(name, value)`

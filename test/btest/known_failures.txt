@@ -108,15 +108,6 @@ test_load.rb:2dab05fd92ae38df test_load.rb:17
 test_massign.rb:4fa73d7598b846e5 test_massign.rb:8
 test_massign.rb:3eeac40cc016bb7a test_massign.rb:16
 test_massign.rb:0eabedc16a62228c test_massign.rb:165
-test_method.rb:f46281d34f39043a test_method.rb:199
-test_method.rb:a9f41dffcba1cfce test_method.rb:207
-test_method.rb:f560b1fd3cb999de test_method.rb:212
-test_method.rb:e62adace4178daf0 test_method.rb:220
-test_method.rb:0dada4a718527b63 test_method.rb:226
-test_method.rb:98d9fa17ae4aec4f test_method.rb:241
-test_method.rb:019499eeff91e1e3 test_method.rb:388
-test_method.rb:700ee14eee6ee00c test_method.rb:870
-test_method.rb:11b685c3a7627ced test_method.rb:893
 test_method.rb:16ead1548284530a test_method.rb:944
 test_method.rb:d635ba5a4b5e0673 test_method.rb:986
 test_method.rb:a258ad947aee2a0d test_method.rb:993

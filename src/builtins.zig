@@ -847,6 +847,43 @@ test "an aliased body stays alive after the original name is redefined" {
     try testing.expectEqual(4, (try vm.evalString(mem, "A.new.bar")).toInt());
 }
 
+test "undef and undef_method stop lookup even when a superclass defines the method" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\def top_foo = 10
+        \\undef :top_foo
+        \\class A
+        \\  def foo = 1
+        \\  def bar = 2
+        \\  def baz = 3
+        \\  def qux = 4
+        \\  alias kept foo
+        \\end
+        \\class B < A
+        \\  undef foo, :"ba#{'r'}"
+        \\  undef_method :baz, "qux"
+        \\end
+        \\b = B.new
+        \\top_gone = begin; top_foo; false; rescue NoMethodError; true; end
+        \\a_ok = A.new.foo == 1 && A.new.bar == 2 && A.new.baz == 3 && A.new.qux == 4
+        \\b_foo = begin; b.foo; false; rescue NoMethodError; true; end
+        \\b_bar = begin; b.bar; false; rescue NoMethodError; true; end
+        \\b_baz = begin; b.baz; false; rescue NoMethodError; true; end
+        \\b_qux = begin; b.qux; false; rescue NoMethodError; true; end
+        \\top_gone && a_ok && b_foo && b_bar && b_baz && b_qux && b.kept == 1 && !b.respond_to?(:foo) && defined?(b.foo).nil?
+    ));
+
+    const bad_undef = try vm.expectRaises(mem, vm.eNameError(), "class B\n  undef foo\nend\n");
+    try testing.expectEqualStrings("undefined method 'foo' for class 'B'", bad_undef.getMessage().?.slice());
+
+    _ = try vm.evalString(mem, "A.freeze");
+    const frozen = try vm.expectRaises(mem, vm.eFrozenError(), "class A\n  undef foo\nend\n");
+    try testing.expectEqualStrings("can't modify frozen Class: A", frozen.getMessage().?.slice());
+}
+
 test "Array#each survives redefinition of the methods it used to depend on" {
     const mem = testing.allocator;
 
