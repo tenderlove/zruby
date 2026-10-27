@@ -204,7 +204,9 @@ fn percentBraces(t: *Tree, open: *Token, close: *Token) !void {
 fn leadingDot(t: *Tree, dot_: ?*Token) !void {
     const dot = dot_ orelse return;
     if (!std.mem.eql(u8, dot.text, ".") and !std.mem.eql(u8, dot.text, "&.")) return;
-    const nl = dot.after() orelse return;
+    var nl = dot.after() orelse return;
+    // `a.  # note` / `b` → `a  # note` / `.b`.
+    if (nl.kind == c.PM_TOKEN_COMMENT) nl = nl.after() orelse return;
     if (!nl.isNewline()) return;
     var name = nl.after() orelse return;
     while (name.isNewline()) name = name.after() orelse return;

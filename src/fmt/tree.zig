@@ -160,6 +160,8 @@ pub const Node = struct {
     rewritten: bool = false,
     /// A child was rewritten, maybe into more nodes or none.
     reshaped: bool = false,
+    /// For `place`: its children by start, when there are many.
+    order: ?[]u32 = null,
 
     fn holds(self: *const Node, offset: u32) bool {
         return (offset >= self.start and offset < self.end) or (offset >= self.body_start and offset < self.body_end);
@@ -421,6 +423,12 @@ pub const Tree = struct {
         if (self.holdsHeredoc(node)) return false;
         const first = node.firstLive() orelse return false;
         const last = node.lastLive() orelse return false;
+        // A comment the new text leaves out would be lost.
+        var scan: ?*Token = first;
+        while (scan) |x| : (scan = x.next) {
+            if (!x.deleted and x.kind == c.PM_TOKEN_COMMENT and std.mem.indexOf(u8, text, x.text) == null) return false;
+            if (x == last) break;
+        }
         self.changed(node);
         var tok = first.next;
         if (first != last) while (tok) |x| : (tok = x.next) {
@@ -562,7 +570,34 @@ fn place(arena: std.mem.Allocator, root: *Node, heredocs: []const *Node, t: *Tok
         }
     }
     descend: while (true) {
-        for (node.children.items) |child| {
+        const items = node.children.items;
+        // Many children: search them by start. (Children don't overlap; a
+        // heredoc's body tokens started from the heredoc above.)
+        if (items.len > 8) {
+            const order = node.order orelse blk: {
+                const o = try arena.alloc(u32, items.len);
+                for (o, 0..) |*x, i| x.* = @intCast(i);
+                std.mem.sort(u32, o, items, struct {
+                    fn lt(ctx: []*Node, a: u32, b: u32) bool {
+                        return ctx[a].start < ctx[b].start;
+                    }
+                }.lt);
+                node.order = o;
+                break :blk o;
+            };
+            var lo: usize = 0;
+            var hi: usize = order.len;
+            while (lo < hi) {
+                const mid = (lo + hi) / 2;
+                if (items[order[mid]].start <= t.pos) lo = mid + 1 else hi = mid;
+            }
+            if (lo > 0 and items[order[lo - 1]].holds(t.pos)) {
+                node = items[order[lo - 1]];
+                continue :descend;
+            }
+            break;
+        }
+        for (items) |child| {
             if (child.holds(t.pos)) {
                 node = child;
                 continue :descend;
@@ -841,7 +876,7 @@ const Parts = struct {
 };
 
 /// Whether two strings say the same, however their static text is split.
-fn touched(node: *const Node) bool {
+pub fn touched(node: *const Node) bool {
     if (node.rewritten or node.reshaped) return true;
     for (node.children.items) |ch| if (touched(ch)) return true;
     return false;
@@ -892,6 +927,12 @@ pub fn same(a: *const Node, b: *const Node) bool {
 /// Where two trees first differ, for a failing test to report.
 /// Whether `node` is the text of a `/x` regexp, where a line's indentation
 /// means nothing.
+fn inRegexp(node: *const Node) bool {
+    if (node.kind == c.PM_REGULAR_EXPRESSION_NODE) return true;
+    const p = node.parent orelse return false;
+    return node.kind == c.PM_STRING_NODE and p.kind == c.PM_INTERPOLATED_REGULAR_EXPRESSION_NODE;
+}
+
 fn extended(node: *const Node) bool {
     const x = c.PM_REGULAR_EXPRESSION_FLAGS_EXTENDED;
     if (node.kind == c.PM_REGULAR_EXPRESSION_NODE) return node.flags & x != 0;
@@ -899,18 +940,44 @@ fn extended(node: *const Node) bool {
     return node.kind == c.PM_STRING_NODE and p.kind == c.PM_INTERPOLATED_REGULAR_EXPRESSION_NODE and p.flags & x != 0;
 }
 
+/// A regexp's source a character at a time, an escape of punctuation that
+/// means itself (`\%`, a delimiter's) read as the character, and with `/x`
+/// the indentation after a newline skipped.
+const RegexpReader = struct {
+    s: []const u8,
+    i: usize = 0,
+    extended: bool,
+
+    fn next(r: *RegexpReader) ?u8 {
+        if (r.extended and r.i > 0 and r.s[r.i - 1] == '\n') while (r.i < r.s.len and r.s[r.i] == ' ') : (r.i += 1) {};
+        if (r.i == r.s.len) return null;
+        const ch = r.s[r.i];
+        r.i += 1;
+        if (ch == '\\' and r.i < r.s.len) {
+            if (std.mem.indexOfScalar(u8, "%/!@\"'`,:;=<>_~&", r.s[r.i]) != null) {
+                r.i += 1;
+                return r.s[r.i - 1];
+            }
+            // The pair stays a pair: `\\%` is a backslash and a `%`.
+            if (r.s[r.i] == '\\') {
+                r.i += 1;
+                return 0;
+            }
+        }
+        return ch;
+    }
+};
+
 fn sameValue(a: *const Node, b: *const Node) bool {
     if (std.mem.eql(u8, a.value, b.value)) return true;
-    if (!extended(a) or !extended(b)) return false;
-    var i: usize = 0;
-    var j: usize = 0;
+    if (!inRegexp(a) or !inRegexp(b)) return false;
+    var x: RegexpReader = .{ .s = a.value, .extended = extended(a) };
+    var y: RegexpReader = .{ .s = b.value, .extended = extended(b) };
     while (true) {
-        if (i > 0 and a.value[i - 1] == '\n') while (i < a.value.len and a.value[i] == ' ') : (i += 1) {};
-        if (j > 0 and b.value[j - 1] == '\n') while (j < b.value.len and b.value[j] == ' ') : (j += 1) {};
-        if (i == a.value.len or j == b.value.len) return i == a.value.len and j == b.value.len;
-        if (a.value[i] != b.value[j]) return false;
-        i += 1;
-        j += 1;
+        const p = x.next();
+        const q = y.next();
+        if (p == null or q == null) return p == null and q == null;
+        if (p.? != q.?) return false;
     }
 }
 

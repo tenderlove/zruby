@@ -364,6 +364,12 @@ fn blockBraces(t: *Tree, node: *Node, empty: []const u8) void {
     const cl = t.atLoc(close_loc) orelse return;
     if (!std.mem.eql(u8, o.text, "{")) return;
     space(o);
+    // `{|x|` / `}` with nothing in it but comments stays as it is.
+    const body = if (node.kind == c.PM_BLOCK_NODE)
+        @as(*const c.pm_block_node_t, @ptrCast(@alignCast(node.pm.?))).body
+    else
+        @as(*const c.pm_lambda_node_t, @ptrCast(@alignCast(node.pm.?))).body;
+    if (body == null and !o.sameLine(cl)) return;
     insideSpace(o, cl, empty, false);
 }
 

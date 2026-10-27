@@ -36,6 +36,7 @@ pub fn visit(t: *Tree, rules: Rules, node: *Node) !void {
         literalSize(t, node);
     }
     if (rules.small_rewrites) {
+        try ambiguousRegexp(t, node);
         try nilComparison(t, node);
         groupedExpression(t, node);
         try memberExistence(t, node);
@@ -243,6 +244,8 @@ fn stringArguments(t: *Tree, node: *Node) !void {
         try out.append(t.arena, ch);
         if (plain) |*p| try p.append(t.arena, ch);
     }
+    // `split(" ")` splits on runs of whitespace, unlike `split(/ /)`.
+    if (eql(node.value, "split") and eql(content, " ")) return;
     // `split(//)`: every character.
     if (content.len == 0) {
         if (!eql(node.value, "split")) return;
@@ -396,6 +399,23 @@ fn superParens(t: *Tree, node: *Node) !void {
 }
 
 /// `foo a, b` → `foo(a, b)`: the parentheses belong to the call.
+/// `foo /a/` → `foo(/a/)`: the `/` reads as division to a human.
+fn ambiguousRegexp(t: *Tree, node: *Node) !void {
+    const call = as(c.pm_call_node_t, node);
+    if (call.opening_loc.length != 0 or call.message_loc.length == 0) return;
+    const name = node.value;
+    if (name.len == 0 or !(std.ascii.isAlphabetic(name[0]) or name[0] == '_') or call.equal_loc.length != 0) return;
+    const args = node.child(call.arguments) orelse return;
+    const first = args.firstLive() orelse return;
+    if (first.kind != c.PM_TOKEN_REGEXP_BEGIN or !eql(first.text, "/")) return;
+    // Another rule gave it parentheses this round.
+    if (first.previous()) |p| if (p.kind == c.PM_TOKEN_PARENTHESIS_LEFT) return;
+    const msg = t.atLoc(call.message_loc) orelse return;
+    if (!msg.sameLine(first)) return;
+    try wrapArguments(t, node, args);
+    t.changed(node);
+}
+
 pub fn wrapArguments(t: *Tree, call: *Node, args: *const Node) !void {
     const first = args.firstLive() orelse return;
     const last = args.lastLive() orelse return;
@@ -604,11 +624,15 @@ fn compareWithBlock(t: *Tree, node: *Node) !void {
     if (block.kind != c.PM_BLOCK_NODE) return;
     const b = as(c.pm_block_node_t, block);
     const bp = block.child(b.parameters) orelse return;
-    if (bp.kind != c.PM_BLOCK_PARAMETERS_NODE or bp.children.items.len != 1) return;
-    const ps = bp.children.items[0];
-    if (ps.children.items.len != 2 or ps.children.items[0].kind != c.PM_REQUIRED_PARAMETER_NODE or ps.children.items[1].kind != c.PM_REQUIRED_PARAMETER_NODE) return;
-    const pa = ps.children.items[0].value;
-    const pb = ps.children.items[1].value;
+    const pa: []const u8, const pb: []const u8 = if (bp.kind == c.PM_NUMBERED_PARAMETERS_NODE) blk: {
+        if (as(c.pm_numbered_parameters_node_t, bp).maximum != 2) return;
+        break :blk .{ "_1", "_2" };
+    } else blk: {
+        if (bp.kind != c.PM_BLOCK_PARAMETERS_NODE or bp.children.items.len != 1) return;
+        const ps = bp.children.items[0];
+        if (ps.children.items.len != 2 or ps.children.items[0].kind != c.PM_REQUIRED_PARAMETER_NODE or ps.children.items[1].kind != c.PM_REQUIRED_PARAMETER_NODE) return;
+        break :blk .{ ps.children.items[0].value, ps.children.items[1].value };
+    };
     const body = block.child(b.body) orelse return;
     if (body.kind != c.PM_STATEMENTS_NODE or body.children.items.len != 1) return;
     const cmp = body.children.items[0];
@@ -618,6 +642,15 @@ fn compareWithBlock(t: *Tree, node: *Node) !void {
     const args = cmp.child(cc.arguments) orelse return;
     if (args.children.items.len != 1) return;
     const right = args.children.items[0];
+    // `sort { |a, b| b <=> a }` → `sort.reverse`, `a <=> b` → `sort`.
+    if (eql(name, "sort") and reads(right, if (reads(left, pa)) pb else pa) and (reads(left, pa) or reads(left, pb))) {
+        const recv = try t.textOf(node.child(call.receiver) orelse return) orelse return;
+        const dot = (t.atLoc(call.call_operator_loc) orelse return).text;
+        // `a&.sort.reverse` would call `reverse` on nil.
+        const reverse = if (!reads(left, pb)) "sort" else if (eql(dot, ".")) "sort.reverse" else return;
+        _ = t.rewrite(node, try std.mem.concat(t.arena, u8, &.{ recv, dot, reverse }));
+        return;
+    }
     // `a[0] <=> b[0]` → `sort_by { |a| a[0] }`.
     if (left.kind == c.PM_CALL_NODE and right.kind == c.PM_CALL_NODE and eql(left.value, "[]") and eql(right.value, "[]")) {
         const lc = as(c.pm_call_node_t, left);
@@ -663,14 +696,17 @@ fn stringReplacement(t: *Tree, node: *Node) !void {
         }
     }.f;
     if (chars(from.value) != 1 or chars(to.value) > 1) return;
-    const recv = try t.textOf(node.child(call.receiver) orelse return) orelse return;
-    const dot = (t.atLoc(call.call_operator_loc) orelse return).text;
-    const f = try t.textOf(from) orelse return;
-    const text = if (to.value.len == 0)
-        try std.mem.concat(t.arena, u8, &.{ recv, dot, if (bang) "delete!(" else "delete(", f, ")" })
-    else
-        try std.mem.concat(t.arena, u8, &.{ recv, dot, if (bang) "tr!(" else "tr(", f, ", ", try t.textOf(to) orelse return, ")" });
-    _ = t.rewrite(node, text);
+    if (tree.touched(node)) return;
+    const msg = t.atLoc(call.message_loc) orelse return;
+    if (to.value.len == 0) {
+        // `gsub("a", "")` → `delete("a")`.
+        const comma = (from.lastLive() orelse return).after() orelse return;
+        if (comma.kind != c.PM_TOKEN_COMMA) return;
+        comma.remove();
+        for (to.tokens.items) |x| if (!x.deleted) x.remove();
+        msg.text = if (bang) "delete!" else "delete";
+    } else msg.text = if (bang) "tr!" else "tr";
+    t.changed(node);
 }
 
 /// The mode argument of `File.open`: null for none, else its text.
@@ -1258,9 +1294,8 @@ fn immutable(t: *const Tree, node: *const Node) bool {
         c.PM_INTEGER_NODE, c.PM_FLOAT_NODE, c.PM_RATIONAL_NODE, c.PM_IMAGINARY_NODE, c.PM_SYMBOL_NODE, c.PM_NIL_NODE, c.PM_TRUE_NODE, c.PM_FALSE_NODE => true,
         // Regexp literals are frozen.
         c.PM_REGULAR_EXPRESSION_NODE, c.PM_INTERPOLATED_REGULAR_EXPRESSION_NODE => true,
-        c.PM_RANGE_NODE => for (node.children.items) |ch| {
-            if (!immutable(t, ch)) break false;
-        } else true,
+        // Ranges are frozen, whatever their ends.
+        c.PM_RANGE_NODE => true,
         c.PM_PARENTHESES_NODE => blk: {
             const st = if (node.children.items.len == 1) node.children.items[0] else break :blk false;
             break :blk st.children.items.len == 1 and immutable(t, st.children.items[0]);

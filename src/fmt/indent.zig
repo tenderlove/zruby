@@ -920,6 +920,8 @@ fn apply(ctx: *Ctx) !void {
         const kind = ctx.lines.kind(l);
         if (kind != .code and kind != .comment) continue;
         const tok = ctx.start[l] orelse continue;
+        // `=begin` must stay at the left edge.
+        if (tok.kind == c.PM_TOKEN_EMBDOC_BEGIN or tok.kind == c.PM_TOKEN_EMBDOC_LINE or tok.kind == c.PM_TOKEN_EMBDOC_END) continue;
         const sh = ctx.shift[l] orelse 0;
         const holder = if (wordsBreak(tok)) |sep| sep.text else tok.gap;
         const tabs = ctx.rules.tabs and std.mem.indexOfScalar(u8, lines_.indentation(holder), '\t') != null;

@@ -89,6 +89,9 @@ fn andOr(t: *Tree, node: *Node) !void {
         if ((and_ and operand.kind == c.PM_OR_NODE) or isAssignment(operand.kind) or isNot(operand)) {
             _ = try t.parenthesize(operand);
         } else if (operand.kind == c.PM_CALL_NODE) {
+            // `!a.b c` → `!a.b(c)`.
+            if (std.mem.eql(u8, operand.value, "!") and operand.children.items.len == 1 and operand.children.items[0].kind == c.PM_CALL_NODE)
+                try commandParens(t, operand.children.items[0]);
             try commandParens(t, operand);
         } else if (operand.kind == c.PM_DEFINED_NODE) {
             try definedParens(t, operand);
@@ -448,7 +451,7 @@ fn keyedCall(pair: *const Node) ?struct { call: *Node, args: *Node } {
 }
 
 /// `x if y`, `x while y` and the like.
-fn modifierForm(node: *const Node) bool {
+pub fn modifierForm(node: *const Node) bool {
     return switch (node.kind) {
         c.PM_IF_NODE => as(c.pm_if_node_t, node).end_keyword_loc.length == 0 and as(c.pm_if_node_t, node).if_keyword_loc.length != 0,
         c.PM_UNLESS_NODE => as(c.pm_unless_node_t, node).end_keyword_loc.length == 0,
@@ -594,7 +597,8 @@ fn trailingComma(t: *Tree, node: *Node) void {
     const close_loc: c.pm_location_t = switch (node.kind) {
         c.PM_CALL_NODE => blk: {
             const call = as(c.pm_call_node_t, node);
-            if (call.arguments == null or !std.mem.eql(u8, text(t, call.opening_loc), "(")) return;
+            const open = text(t, call.opening_loc);
+            if (call.arguments == null or !(std.mem.eql(u8, open, "(") or std.mem.eql(u8, open, "["))) return;
             break :blk call.closing_loc;
         },
         c.PM_ARRAY_NODE => blk: {
@@ -770,6 +774,15 @@ fn ternaryParens(t: *Tree, node: *Node) !void {
         if (pred.children.items.len != 1 or pred.children.items[0].children.items.len != 1) return;
         const inner = pred.children.items[0].children.items[0];
         if (complexCondition(inner) or isAssignment(inner.kind)) return;
+        // `(a.b c) ? x : y` → `a.b(c) ? x : y`.
+        if (loose(inner)) {
+            if (inner.kind != c.PM_CALL_NODE or isBinary(inner) or as(c.pm_call_node_t, inner).equal_loc.length != 0) return;
+            const args = inner.child(as(c.pm_call_node_t, inner).arguments) orelse return;
+            t.replace(pred, inner);
+            try @import("calls.zig").wrapArguments(t, inner, args);
+            t.changed(inner);
+            return;
+        }
         t.replace(pred, inner);
         return;
     }
@@ -781,7 +794,7 @@ fn ternaryParens(t: *Tree, node: *Node) !void {
 /// `and`/`or`/`not`, a command call (`foo a`).
 fn loose(node: *const Node) bool {
     return switch (node.kind) {
-        c.PM_IF_NODE, c.PM_UNLESS_NODE, c.PM_RANGE_NODE, c.PM_FLIP_FLOP_NODE => true,
+        c.PM_IF_NODE, c.PM_UNLESS_NODE, c.PM_RANGE_NODE, c.PM_FLIP_FLOP_NODE, c.PM_MATCH_PREDICATE_NODE, c.PM_MATCH_REQUIRED_NODE => true,
         c.PM_AND_NODE, c.PM_OR_NODE => true,
         c.PM_CALL_NODE => blk: {
             const call = as(c.pm_call_node_t, node);
@@ -798,6 +811,14 @@ fn loose(node: *const Node) bool {
         c.PM_SUPER_NODE => as(c.pm_super_node_t, node).arguments != null and as(c.pm_super_node_t, node).lparen_loc.length == 0,
         else => isAssignment(node.kind) or node.kind == c.PM_MULTI_WRITE_NODE,
     };
+}
+
+/// `-a`, `!a`, `~a`.
+fn unary(node: *const Node) bool {
+    const call = as(c.pm_call_node_t, node);
+    if (call.receiver == null or call.call_operator_loc.length != 0 or call.opening_loc.length != 0 or call.arguments != null) return false;
+    const name = node.value;
+    return name.len > 0 and !std.ascii.isAlphabetic(name[0]) and name[0] != '_';
 }
 
 pub fn isBinaryCall(node: *const Node) bool {
@@ -906,8 +927,10 @@ fn redundantParens(t: *Tree, node: *Node) void {
             if (owner.kind == c.PM_IF_NODE and as(c.pm_if_node_t, owner).if_keyword_loc.length == 0) break :blk false;
             if (owner.kind == c.PM_ELSE_NODE) if (owner.parent) |p| if (p.kind == c.PM_IF_NODE and as(c.pm_if_node_t, p).if_keyword_loc.length == 0) break :blk false;
             const write = isAssignment(inner.kind) or (inner.kind == c.PM_CALL_NODE and as(c.pm_call_node_t, inner).equal_loc.length != 0);
-            // `(a = b) if c` keeps them, and so does a `begin` body.
-            if (write) break :blk !modifierForm(owner) and owner.kind != c.PM_BEGIN_NODE;
+            // `(a = b) if c` keeps them, and so do a `begin` body and an
+            // endless def's.
+            if (write) break :blk !modifierForm(owner) and owner.kind != c.PM_BEGIN_NODE and
+                !(owner.kind == c.PM_DEF_NODE and as(c.pm_def_node_t, owner).equal_loc.length != 0);
             // A block's whole body: `{ |x| (x * 2) }`.
             if (owner.kind == c.PM_BLOCK_NODE and parent.children.items.len == 1 and inner.kind == c.PM_CALL_NODE and isBinary(inner)) break :blk true;
             break :blk !loose(inner) or symbolicLogic(t, inner);
@@ -916,8 +939,17 @@ fn redundantParens(t: *Tree, node: *Node) void {
             const call = as(c.pm_call_node_t, parent);
             // As a receiver: `(x).y`, `!(x)`, `-(x)`.
             if (parent.children.items.len == 0 or parent.children.items[0] != node or call.receiver == null) break :blk false;
-            // `(a.b) + c`: a binary operator's left side, when it's a call.
-            if (isBinary(parent)) break :blk inner.kind == c.PM_CALL_NODE and !loose(inner) and as(c.pm_call_node_t, inner).call_operator_loc.length != 0;
+            // `(a.b) + c`, `(@a) + c`: a binary operator's left side; `(-a)`
+            // and `($1)` keep them, and `(self)`, which would let `+` be
+            // private.
+            if (isBinary(parent)) break :blk switch (inner.kind) {
+                c.PM_NUMBERED_REFERENCE_READ_NODE, c.PM_BACK_REFERENCE_READ_NODE, c.PM_SELF_NODE => false,
+                c.PM_CLASS_NODE, c.PM_SINGLETON_CLASS_NODE, c.PM_MODULE_NODE, c.PM_DEF_NODE, c.PM_CASE_NODE, c.PM_CASE_MATCH_NODE, c.PM_WHILE_NODE, c.PM_UNTIL_NODE, c.PM_FOR_NODE, c.PM_BEGIN_NODE => false,
+                c.PM_CALL_NODE => !loose(inner) and !unary(inner),
+                // `(-1) ** n`: `-1 ** n` is `-(1 ** n)`.
+                c.PM_INTEGER_NODE, c.PM_FLOAT_NODE, c.PM_RATIONAL_NODE, c.PM_IMAGINARY_NODE => if (inner.firstLive()) |f| f.text[0] != '-' or !std.mem.eql(u8, parent.value, "**") else false,
+                else => !loose(inner),
+            };
             const index = std.mem.eql(u8, parent.value, "[]") or std.mem.eql(u8, parent.value, "[]=");
             if (call.call_operator_loc.length == 0 and !index and !std.mem.eql(u8, parent.value, "!") and !std.mem.eql(u8, parent.value, "-@")) break :blk false;
             if (std.mem.eql(u8, parent.value, "!") and call.message_loc.length == 3) break :blk false; // `not (x)`
@@ -955,7 +987,32 @@ fn redundantParens(t: *Tree, node: *Node) void {
     };
     // `-(1)` would become a negative literal; keep a number's sign apart.
     if (open.gap.len == 0) if (open.previous()) |p| if (p.text.len == 1 and (p.text[0] == '-' or p.text[0] == '+') and inner.kind != c.PM_CALL_NODE) return;
+    // `(` / `[] # note` / `)` → `[] # note`; other comments keep them.
+    var note: ?*Token = null;
+    const ifirst = inner.firstLive() orelse return;
+    const ilast = inner.lastLive() orelse return;
+    const close = node.lastLive() orelse return;
+    var scan: ?*Token = open;
+    var past = false;
+    while (scan) |x| {
+        if (x == ifirst) {
+            scan = ilast.after();
+            past = true;
+            continue;
+        }
+        if (x.kind == c.PM_TOKEN_COMMENT) {
+            if (!past or note != null or !ilast.sameLine(x)) return;
+            // `(` / `a # note` / `).b` keeps them.
+            if (close.after()) |y| if (!y.isNewline()) return;
+            note = x;
+        }
+        if (x == close) break;
+        scan = x.after();
+    }
     t.replace(node, inner);
+    if (note) |cm| cm.deleted = false;
+    // `((a))`: the inner pair's turn comes after a rebuild.
+    if (inner.kind == c.PM_PARENTHESES_NODE) t.rebuild = true;
     // `case(x)` → `case x`.
     if (parent.kind == c.PM_CASE_NODE and open.gap.len == 0) if (inner.firstLive()) |f| {
         f.gap = " ";
@@ -1102,6 +1159,9 @@ fn colonCall(t: *Tree, node: *Node) void {
     if (!std.mem.eql(u8, op.text, "::")) return;
     const name = text(t, call.message_loc);
     if (name.len == 0 or std.ascii.isUpper(name[0]) or !(std.ascii.isAlphabetic(name[0]) or name[0] == '_')) return;
+    // `Java::java`: JRuby's package syntax.
+    const recv = node.child(call.receiver) orelse return;
+    if (recv.kind == c.PM_CONSTANT_READ_NODE and std.mem.eql(u8, recv.value, "Java")) return;
     op.text = ".";
     op.kind = c.PM_TOKEN_DOT;
 }

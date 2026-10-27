@@ -21,13 +21,15 @@ pub fn visit(t: *Tree, rules: Rules, node: *Node) !void {
         c.PM_IF_NODE, c.PM_UNLESS_NODE, c.PM_CASE_NODE => {
             if (rules.small_rewrites and node.kind != c.PM_CASE_NODE) multilineThen(t, node);
             if (rules.small_rewrites and node.kind == c.PM_CASE_NODE) try emptyCaseCondition(t, node);
-            if (rules.small_rewrites and node.kind == c.PM_UNLESS_NODE) try unlessElse(t, node);
+            if (rules.small_rewrites and node.kind != c.PM_CASE_NODE) try oneLineConditional(t, node);
+            if (rules.small_rewrites and node.kind == c.PM_UNLESS_NODE and !node.rewritten) try unlessElse(t, node);
             if (rules.small_rewrites and node.kind == c.PM_IF_NODE) try nestedTernary(t, node);
             if (rules.multiline_modifier and node.kind != c.PM_CASE_NODE) try multilineModifier(t, node);
             if (rules.conditional_assignment) try conditionalAssignment(t, node);
             if (rules.small_rewrites and node.kind == c.PM_IF_NODE) try redundantConditional(t, node);
-            if (rules.small_rewrites and node.kind == c.PM_IF_NODE) try ifWithSemicolon(t, node);
+            if (rules.small_rewrites and node.kind != c.PM_CASE_NODE and !node.rewritten) try ifWithSemicolon(t, node);
             if (rules.small_rewrites and node.kind != c.PM_CASE_NODE) {
+                try modifierOfModifier(t, node);
                 try redundantCondition(t, node);
                 try orAssignment(t, node);
                 try conditionCalls(t, node);
@@ -74,12 +76,16 @@ pub fn visit(t: *Tree, rules: Rules, node: *Node) !void {
             }
         },
         c.PM_CONSTANT_READ_NODE => if (rules.small_rewrites) deprecatedConstant(t, node),
+        c.PM_BEGIN_NODE => if (rules.redundant_begin) standaloneBegin(t, node),
         c.PM_RESCUE_NODE => if (rules.small_rewrites) {
             rescueStandardError(t, node);
             unusedRescueVariable(t, node);
         },
         c.PM_LOCAL_VARIABLE_OPERATOR_WRITE_NODE => if (rules.small_rewrites) unusedOperatorWrite(t, node),
-        c.PM_LOCAL_VARIABLE_OR_WRITE_NODE, c.PM_INSTANCE_VARIABLE_OR_WRITE_NODE, c.PM_CLASS_VARIABLE_OR_WRITE_NODE, c.PM_GLOBAL_VARIABLE_OR_WRITE_NODE, c.PM_LOCAL_VARIABLE_AND_WRITE_NODE, c.PM_INSTANCE_VARIABLE_AND_WRITE_NODE, c.PM_INDEX_OR_WRITE_NODE, c.PM_CALL_OR_WRITE_NODE => if (rules.redundant_begin) try assignedBegin(t, node),
+        c.PM_LOCAL_VARIABLE_OR_WRITE_NODE, c.PM_INSTANCE_VARIABLE_OR_WRITE_NODE, c.PM_CLASS_VARIABLE_OR_WRITE_NODE, c.PM_GLOBAL_VARIABLE_OR_WRITE_NODE, c.PM_LOCAL_VARIABLE_AND_WRITE_NODE, c.PM_INSTANCE_VARIABLE_AND_WRITE_NODE, c.PM_INDEX_OR_WRITE_NODE, c.PM_CALL_OR_WRITE_NODE => if (rules.redundant_begin) {
+            try assignedBegin(t, node);
+            try multilineMemoization(t, node);
+        },
         c.PM_INTERPOLATED_REGULAR_EXPRESSION_NODE => if (rules.small_rewrites) constantRegexp(t, node),
         c.PM_CALL_NODE => {
             if (rules.mixin_grouping) try mixinGrouping(t, node);
@@ -460,6 +466,8 @@ fn ifInsideElse(t: *Tree, node: *Node) !void {
     const n = as(c.pm_if_node_t, inner);
     const if_kw = t.atLoc(n.if_keyword_loc) orelse return;
     if (!std.mem.eql(u8, if_kw.text, "if")) return;
+    // An `else` inside was rewritten, sharing this `end`.
+    if (tree.touched(node)) return;
     if (n.end_keyword_loc.length == 0) {
         // `x if y` alone in the `else` → `elsif y` / `x`.
         const pred = inner.child(n.predicate) orelse return;
@@ -612,7 +620,7 @@ fn interpolation(t: *Tree, node: *Node) !void {
         else => return,
     }
     if (inner.kind == c.PM_IF_NODE and as(c.pm_if_node_t, inner).if_keyword_loc.length == 0) {
-        // A ternary with an empty string on one side.
+        // A ternary with an empty string or `nil` on one side.
         const n = as(c.pm_if_node_t, inner);
         const yes = inner.child(n.statements) orelse return;
         const els = inner.child(n.subsequent) orelse return;
@@ -623,7 +631,7 @@ fn interpolation(t: *Tree, node: *Node) !void {
         const pred = try t.textOf(inner.child(n.predicate) orelse return) orelse return;
         const empty = struct {
             fn f(x: *const Node) bool {
-                return x.kind == c.PM_STRING_NODE and x.value.len == 0;
+                return (x.kind == c.PM_STRING_NODE and x.value.len == 0) or x.kind == c.PM_NIL_NODE;
             }
         }.f;
         const text = if (empty(b))
@@ -705,9 +713,14 @@ fn emptyElse(t: *Tree, node: *Node) void {
         if (st.children.items.len != 1 or st.children.items[0].kind != c.PM_NIL_NODE) return;
     }
     const end = t.atLoc(n.end_keyword_loc) orelse return;
-    // An `elsif` holding a comment keeps its `else`, as RuboCop has it.
+    // An `elsif` chain holding a comment keeps its `else`, as RuboCop has it.
     if (parent.kind == c.PM_IF_NODE) if (parent.parent) |pp| if (pp.kind == c.PM_IF_NODE) {
-        var y: ?*Token = parent.first;
+        var first_elsif = parent;
+        while (first_elsif.parent) |up| {
+            if (up.kind != c.PM_IF_NODE or up.parent == null or up.parent.?.kind != c.PM_IF_NODE) break;
+            first_elsif = up;
+        }
+        var y: ?*Token = first_elsif.first;
         while (y) |z| : (y = z.next) {
             if (z == kw) break;
             if (!z.deleted and z.kind == c.PM_TOKEN_COMMENT) return;
@@ -755,6 +768,42 @@ fn redundantBegin(t: *Tree, node: *Node) void {
     end.remove();
     end_nl.remove();
     t.changed(node);
+}
+
+/// A `begin` / `end` that only groups statements goes: a body's only
+/// statement, or one holding a single statement. Its lines stay, blank.
+fn standaloneBegin(t: *Tree, node: *Node) void {
+    const n = as(c.pm_begin_node_t, node);
+    if (n.rescue_clause != null or n.else_clause != null or n.ensure_clause != null) return;
+    const kw = t.atLoc(n.begin_keyword_loc) orelse return;
+    const end = t.atLoc(n.end_keyword_loc) orelse return;
+    const inner = node.child(n.statements) orelse return;
+    const st = node.parent orelse return;
+    if (st.kind != c.PM_STATEMENTS_NODE) return;
+    const owner = st.parent orelse return;
+    switch (owner.kind) {
+        c.PM_PARENTHESES_NODE, c.PM_EMBEDDED_STATEMENTS_NODE, c.PM_BEGIN_NODE => return,
+        // `begin … end while x` runs its body first.
+        c.PM_WHILE_NODE, c.PM_UNTIL_NODE => if (owner.flags & c.PM_LOOP_FLAGS_BEGIN_MODIFIER != 0) return,
+        c.PM_ELSE_NODE => if (owner.parent) |p| if (p.kind == c.PM_IF_NODE and as(c.pm_if_node_t, p).if_keyword_loc.length == 0) return,
+        c.PM_IF_NODE, c.PM_UNLESS_NODE => if (owner.kind == c.PM_IF_NODE and as(c.pm_if_node_t, owner).if_keyword_loc.length == 0) {
+            return;
+        } else if (style.modifierForm(owner)) {
+            // `begin` / `q` / `end if x`: the multi-line modifier's to fix.
+            return;
+        },
+        else => {},
+    }
+    if (st.children.items.len != 1 and inner.children.items.len != 1) return;
+    // `begin a; end` → `a`.
+    if (!kw.startsLine()) return;
+    const end_nl = end.after() orelse return;
+    if (!(end_nl.isNewline() or end_nl.startsLine())) return;
+    // `begin; a; end`: the `;` goes with it.
+    if (kw.after()) |semi| if (semi.kind == c.PM_TOKEN_SEMICOLON) semi.remove();
+    kw.remove();
+    end.remove();
+    t.changed(st);
 }
 
 /// The operators whose one parameter Standard names `other`.
@@ -807,12 +856,18 @@ fn rescueStandardError(t: *Tree, node: *Node) void {
     const n = as(c.pm_rescue_node_t, node);
     if (n.exceptions.size != 1) return;
     const ex = node.child(n.exceptions.nodes[0]) orelse return;
-    if (ex.kind != c.PM_CONSTANT_READ_NODE or !std.mem.eql(u8, ex.value, "StandardError")) return;
-    const tok = ex.firstLive() orelse return;
-    if (tok.after()) |next| if (next.kind == c.PM_TOKEN_EQUAL_GREATER) {
+    // `StandardError` or `::StandardError`.
+    const name_loc = switch (ex.kind) {
+        c.PM_CONSTANT_READ_NODE => ex.pm.?.location,
+        c.PM_CONSTANT_PATH_NODE => if (as(c.pm_constant_path_node_t, ex).parent == null) as(c.pm_constant_path_node_t, ex).name_loc else return,
+        else => return,
+    };
+    if (!std.mem.eql(u8, t.src[name_loc.start..][0..name_loc.length], "StandardError")) return;
+    const last = ex.lastLive() orelse return;
+    if (last.after()) |next| if (next.kind == c.PM_TOKEN_EQUAL_GREATER) {
         next.gap = " ";
     };
-    tok.remove();
+    for (ex.tokens.items) |tok| if (!tok.deleted) tok.remove();
     t.changed(node);
 }
 
@@ -887,9 +942,15 @@ fn unlessElse(t: *Tree, node: *Node) !void {
     if (head.after()) |then| if (then.kind == c.PM_TOKEN_KEYWORD_THEN) {
         head = then;
     };
+    // `unless a # note`: the note goes with the branch, onto `else`.
+    var note: []const u8 = "";
+    if (head.after()) |cm| if (cm.kind == c.PM_TOKEN_COMMENT and head.sameLine(cm)) {
+        note = try std.mem.concat(t.arena, u8, &.{ cm.gap, cm.text });
+        head = cm;
+    };
     const yes = try t.textBetween(head, else_kw);
     const no = try t.textBetween(else_kw, end_kw);
-    _ = t.rewrite(node, try std.mem.concat(t.arena, u8, &.{ "if ", cond, "\n", no, "\nelse\n", yes, "\nend" }));
+    _ = t.rewrite(node, try std.mem.concat(t.arena, u8, &.{ "if ", cond, "\n", no, "\nelse", note, "\n", yes, "\nend" }));
 }
 
 /// The code of a ternary branch, without the parentheses around a whole one.
@@ -1018,8 +1079,9 @@ fn literalText(t: *Tree, node: *const Node, top: bool, out: *std.ArrayList(u8)) 
 fn emptyCaseCondition(t: *Tree, node: *Node) !void {
     const n = as(c.pm_case_node_t, node);
     if (n.predicate != null) return;
-    // `case … end.to_s` stays.
+    // `case … end.to_s` stays, and so does one with a `return` in it.
     if (node.parent) |p| if (p.kind == c.PM_CALL_NODE) return;
+    if (hasKind(node, c.PM_RETURN_NODE)) return;
     const end = t.atLoc(n.end_keyword_loc) orelse return;
     if (!end.startsLine()) return;
     if (t.holdsHeredoc(node)) return;
@@ -1151,10 +1213,10 @@ fn multilineThen(t: *Tree, node: *Node) void {
 /// A method ending `x = expr` / `x` → `expr`.
 fn redundantAssignment(t: *Tree, node: *Node) !void {
     const body = node.child(as(c.pm_def_node_t, node).body) orelse return;
-    // With `rescue` the body is a `begin`: its main statements, no `else`.
+    // With `rescue` the body is a `begin`: its main statements, no `else` or `ensure`.
     if (body.kind == c.PM_BEGIN_NODE) {
         const b = as(c.pm_begin_node_t, body);
-        if (b.begin_keyword_loc.length != 0 or b.else_clause != null) return;
+        if (b.begin_keyword_loc.length != 0 or b.else_clause != null or b.ensure_clause != null) return;
         if (body.child(@ptrCast(b.statements))) |st| try returnedAssignment(t, st);
         return;
     }
@@ -1172,7 +1234,7 @@ fn returnedAssignment(t: *Tree, body: *Node) error{OutOfMemory}!void {
         // A body with `rescue`: its main part, without an `else`.
         c.PM_BEGIN_NODE => {
             const b = as(c.pm_begin_node_t, tail);
-            if (items.len != 1 or b.begin_keyword_loc.length != 0 or b.else_clause != null) return;
+            if (items.len != 1 or b.begin_keyword_loc.length != 0 or b.else_clause != null or b.ensure_clause != null) return;
             if (tail.child(@ptrCast(b.statements))) |st| try returnedAssignment(t, st);
             return;
         },
@@ -1499,26 +1561,60 @@ fn regexpMatch(t: *Tree, cond: *Node) !void {
     _ = t.rewrite(pred, try std.mem.concat(a, u8, &.{ if (negated) "!" else "", rt, call_dot, "match?(", at, ")" }));
 }
 
-/// `x if true` → `x`; `x if false` goes.
-fn literalCondition(t: *Tree, node: *Node) void {
-    const modifier = switch (node.kind) {
-        c.PM_IF_NODE => as(c.pm_if_node_t, node).end_keyword_loc.length == 0 and !isTernary(node),
-        c.PM_UNLESS_NODE => as(c.pm_unless_node_t, node).end_keyword_loc.length == 0,
-        else => false,
+/// Whether a literal condition is always true (1) or always false (0).
+fn literalTruth(node: *const Node) ?bool {
+    return switch (node.kind) {
+        c.PM_TRUE_NODE, c.PM_INTEGER_NODE, c.PM_FLOAT_NODE, c.PM_RATIONAL_NODE, c.PM_IMAGINARY_NODE, c.PM_STRING_NODE, c.PM_SYMBOL_NODE => true,
+        c.PM_ARRAY_NODE, c.PM_HASH_NODE => if (node.children.items.len == 0) true else null,
+        c.PM_FALSE_NODE, c.PM_NIL_NODE => false,
+        else => null,
     };
-    if (!modifier) return;
+}
+
+/// `x if true` → `x`; `x if false` goes; `if 1` / `a` / `else` / `b` / `end`
+/// → `a`.
+fn literalCondition(t: *Tree, node: *Node) void {
+    if (node.kind != c.PM_IF_NODE and node.kind != c.PM_UNLESS_NODE) return;
+    const unless = node.kind == c.PM_UNLESS_NODE;
+    // An `elsif`'s turn comes with its `if`.
+    if (node.parent) |p| if (p.kind == c.PM_IF_NODE and !unless and as(c.pm_if_node_t, p).subsequent == @as(?*c.pm_node_t, @ptrCast(@constCast(node.pm)))) return;
     const pred = predicateSlot(node) orelse return;
-    if (pred.kind != c.PM_TRUE_NODE and pred.kind != c.PM_FALSE_NODE) return;
-    const keep = (pred.kind == c.PM_TRUE_NODE) == (node.kind == c.PM_IF_NODE);
-    const stmts = if (node.kind == c.PM_IF_NODE) as(c.pm_if_node_t, node).statements else as(c.pm_unless_node_t, node).statements;
-    const body = node.child(@ptrCast(stmts orelse return)) orelse return;
-    if (keep) {
+    const truth = literalTruth(pred) orelse return;
+    const stmts_pm = if (unless) as(c.pm_unless_node_t, node).statements else as(c.pm_if_node_t, node).statements;
+    const sub_pm: ?*c.pm_node_t = if (unless) @ptrCast(as(c.pm_unless_node_t, node).else_clause) else as(c.pm_if_node_t, node).subsequent;
+    // Comments would go with the branch that goes.
+    var x = node.first;
+    while (x) |tok| : (x = tok.next) {
+        if (!tok.deleted and tok.kind == c.PM_TOKEN_COMMENT) return;
+        if (tok == node.last) break;
+    }
+    const statement = style.isStatement(node);
+    if (truth != unless) {
+        const body = node.child(@ptrCast(stmts_pm orelse return)) orelse return;
+        // `x = if true` / `a` / `b` / `end` would assign `a`.
+        if (!statement and body.children.items.len != 1) return;
         const text = (t.textOf(body) catch return) orelse return;
         _ = t.rewrite(node, text);
-    } else {
-        if (!style.isStatement(node)) return;
-        _ = t.rewrite(node, "");
+        return;
     }
+    const sub = node.child(sub_pm) orelse {
+        if (statement) _ = t.rewrite(node, "");
+        return;
+    };
+    if (sub.kind == c.PM_IF_NODE) {
+        // `if false` / `a` / `elsif b` … → `if b` ….
+        const text = (t.textOf(sub) catch return) orelse return;
+        if (!std.mem.startsWith(u8, text, "elsif")) return;
+        _ = t.rewrite(node, std.mem.concat(t.arena, u8, &.{ "if", text[5..] }) catch return);
+        return;
+    }
+    const body = sub.child(@ptrCast(as(c.pm_else_node_t, sub).statements)) orelse {
+        if (statement) _ = t.rewrite(node, "");
+        return;
+    };
+    if (!statement and body.children.items.len != 1) return;
+    const text = (t.textOf(body) catch return) orelse return;
+    _ = t.rewrite(node, text);
 }
 
 fn assigns(node: *const Node, name: []const u8) bool {
@@ -1716,7 +1812,15 @@ fn localScope(node: *const Node) *const Node {
     var up = node.parent;
     var last = node;
     while (up) |u| : (up = u.parent) {
-        if (u.kind == c.PM_DEF_NODE or u.kind == c.PM_CLASS_NODE or u.kind == c.PM_MODULE_NODE or u.kind == c.PM_SINGLETON_CLASS_NODE) return u;
+        const body: ?*const c.pm_node_t = switch (u.kind) {
+            c.PM_DEF_NODE => return u,
+            c.PM_CLASS_NODE => as(c.pm_class_node_t, u).body,
+            c.PM_MODULE_NODE => as(c.pm_module_node_t, u).body,
+            c.PM_SINGLETON_CLASS_NODE => as(c.pm_singleton_class_node_t, u).body,
+            else => null,
+        };
+        // `class << x = y`: the expression is the outer scope's.
+        if (body) |b| if (u.child(b) == last) return u;
         last = u;
     }
     return last;
@@ -1873,10 +1977,134 @@ fn assignedBegin(t: *Tree, node: *Node) !void {
     if (begin.kind != c.PM_BEGIN_NODE) return;
     const n = as(c.pm_begin_node_t, begin);
     if (n.begin_keyword_loc.length == 0 or n.rescue_clause != null or n.else_clause != null or n.ensure_clause != null) return;
+    // `begin; f; end`: RuboCop's fix leaves a `;` ahead of the line, and
+    // standardrb gives it up.
+    if (t.atLoc(n.begin_keyword_loc)) |kw| if (kw.after()) |semi| if (semi.kind == c.PM_TOKEN_SEMICOLON) return;
     const st = begin.child(n.statements) orelse return;
     if (st.children.items.len != 1) return;
     const text = try t.textOf(st.children.items[0]) orelse return;
     _ = t.rewrite(begin, text);
+}
+
+/// Whether a ternary's condition or branch needs parentheses: what binds
+/// looser than `?` and `:`, or would read on.
+fn ternaryLoose(t: *const Tree, node: *const Node) bool {
+    switch (node.kind) {
+        c.PM_IF_NODE, c.PM_UNLESS_NODE, c.PM_RESCUE_MODIFIER_NODE, c.PM_MATCH_PREDICATE_NODE, c.PM_MATCH_REQUIRED_NODE => return true,
+        c.PM_AND_NODE, c.PM_OR_NODE => {
+            const op = t.atLoc(if (node.kind == c.PM_AND_NODE) as(c.pm_and_node_t, node).operator_loc else as(c.pm_or_node_t, node).operator_loc) orelse return true;
+            return std.ascii.isAlphabetic(op.text[0]);
+        },
+        c.PM_CALL_NODE => {
+            const call = as(c.pm_call_node_t, node);
+            if (std.mem.eql(u8, node.value, "!") and call.message_loc.length == 3) return true;
+            if (call.equal_loc.length != 0) return true;
+            const name = node.value;
+            return call.arguments != null and call.opening_loc.length == 0 and name.len > 0 and (std.ascii.isAlphabetic(name[0]) or name[0] == '_');
+        },
+        c.PM_YIELD_NODE => return as(c.pm_yield_node_t, node).arguments != null and as(c.pm_yield_node_t, node).lparen_loc.length == 0,
+        c.PM_SUPER_NODE => return as(c.pm_super_node_t, node).arguments != null and as(c.pm_super_node_t, node).lparen_loc.length == 0,
+        else => return style.isAssignment(node.kind),
+    }
+}
+
+/// `if a then b else c end` on one line → `a ? b : c`; with an `elsif`, or
+/// a conditional in a branch, on lines of its own.
+fn oneLineConditional(t: *Tree, node: *Node) !void {
+    const unless = node.kind == c.PM_UNLESS_NODE;
+    const kw_loc, const end_loc, const pred_pm, const yes_pm, const sub_pm = if (unless) blk: {
+        const n = as(c.pm_unless_node_t, node);
+        break :blk .{ n.unless_keyword_loc, n.end_keyword_loc, n.predicate, n.statements, @as(?*c.pm_node_t, @ptrCast(n.else_clause)) };
+    } else blk: {
+        const n = as(c.pm_if_node_t, node);
+        break :blk .{ n.if_keyword_loc, n.end_keyword_loc, n.predicate, n.statements, n.subsequent };
+    };
+    const kw = t.atLoc(kw_loc) orelse return;
+    if (!std.mem.eql(u8, kw.text, if (unless) "unless" else "if")) return;
+    const end = t.atLoc(end_loc) orelse return;
+    if (!kw.sameLine(end)) return;
+    // `if … end.to_s`: the call would take the last branch alone.
+    if (node.parent) |p| if (p.kind == c.PM_CALL_NODE and p.children.items.len > 0 and p.children.items[0] == node) return;
+    // The clauses: conditions and bodies, `else`'s condition null.
+    var conds: std.ArrayList(?*Node) = .empty;
+    var bodies: std.ArrayList(*Node) = .empty;
+    try conds.append(t.arena, node.child(pred_pm) orelse return);
+    try bodies.append(t.arena, onlyStatement(node, yes_pm) orelse return);
+    var sub = node.child(sub_pm) orelse return;
+    while (sub.kind == c.PM_IF_NODE) {
+        const e = as(c.pm_if_node_t, sub);
+        try conds.append(t.arena, sub.child(e.predicate) orelse return);
+        try bodies.append(t.arena, onlyStatement(sub, e.statements) orelse return);
+        sub = sub.child(e.subsequent) orelse return;
+    }
+    if (sub.kind != c.PM_ELSE_NODE) return;
+    try conds.append(t.arena, null);
+    try bodies.append(t.arena, onlyStatement(sub, as(c.pm_else_node_t, sub).statements) orelse return);
+    var multiline = conds.items.len > 2;
+    for (bodies.items) |b| switch (b.kind) {
+        // `a ? return : b` is a void value to the parser gem.
+        c.PM_RETURN_NODE, c.PM_BREAK_NODE, c.PM_NEXT_NODE, c.PM_REDO_NODE, c.PM_RETRY_NODE => return,
+        c.PM_IF_NODE, c.PM_UNLESS_NODE => multiline = true,
+        else => {},
+    };
+    if (multiline) {
+        var out: std.ArrayList(u8) = .empty;
+        for (conds.items, bodies.items, 0..) |cond, body, i| {
+            if (cond) |x| {
+                try out.appendSlice(t.arena, if (i == 0) (if (unless) "unless " else "if ") else "\nelsif ");
+                try out.appendSlice(t.arena, try t.textOf(x) orelse return);
+            } else try out.appendSlice(t.arena, "\nelse");
+            try out.append(t.arena, '\n');
+            try out.appendSlice(t.arena, try t.textOf(body) orelse return);
+        }
+        try out.appendSlice(t.arena, "\nend");
+        _ = t.rewrite(node, out.items);
+        return;
+    }
+    var parts: [3][]const u8 = undefined;
+    const pred = conds.items[0].?;
+    for ([_]*Node{ pred, bodies.items[@intFromBool(unless)], bodies.items[@intFromBool(!unless)] }, 0..) |part, i| {
+        const text = try t.textOf(part) orelse return;
+        if (std.mem.indexOfScalar(u8, text, '\n') != null) return;
+        parts[i] = if (ternaryLoose(t, part)) try std.mem.concat(t.arena, u8, &.{ "(", text, ")" }) else text;
+    }
+    _ = t.rewrite(node, try std.mem.concat(t.arena, u8, &.{ parts[0], " ? ", parts[1], " : ", parts[2] }));
+}
+
+/// `a if b if c` → `if c` / `a if b` / `end`.
+fn modifierOfModifier(t: *Tree, node: *Node) !void {
+    if (!style.modifierForm(node)) return;
+    const pred_pm, const st_pm, const kw = if (node.kind == c.PM_IF_NODE)
+        .{ as(c.pm_if_node_t, node).predicate, as(c.pm_if_node_t, node).statements, "if " }
+    else
+        .{ as(c.pm_unless_node_t, node).predicate, as(c.pm_unless_node_t, node).statements, "unless " };
+    const st = node.child(@ptrCast(st_pm)) orelse return;
+    if (st.children.items.len != 1) return;
+    const inner = st.children.items[0];
+    if ((inner.kind != c.PM_IF_NODE and inner.kind != c.PM_UNLESS_NODE) or !style.modifierForm(inner)) return;
+    const cond = try t.textOf(node.child(pred_pm) orelse return) orelse return;
+    const body = try t.textOf(inner) orelse return;
+    _ = t.rewrite(node, try std.mem.concat(t.arena, u8, &.{ kw, cond, "\n", body, "\nend" }));
+}
+
+/// `@x ||= (` / `a` / `b` / `)` → `@x ||= begin` / `a` / `b` / `end`.
+fn multilineMemoization(t: *Tree, node: *Node) !void {
+    if (node.rewritten or node.children.items.len == 0) return;
+    if (node.kind == c.PM_LOCAL_VARIABLE_AND_WRITE_NODE or node.kind == c.PM_INSTANCE_VARIABLE_AND_WRITE_NODE) return;
+    const parens = node.children.items[node.children.items.len - 1];
+    if (parens.kind != c.PM_PARENTHESES_NODE or parens.children.items.len != 1) return;
+    const open = parens.firstLive() orelse return;
+    const close = parens.lastLive() orelse return;
+    if (open.sameLine(close)) return;
+    const first = open.after() orelse return;
+    const last = close.previous() orelse return;
+    open.text = "begin";
+    open.kind = c.PM_TOKEN_KEYWORD_BEGIN;
+    close.text = "end";
+    close.kind = c.PM_TOKEN_KEYWORD_END;
+    if (!first.isNewline() and !first.startsLine()) _ = try t.insertAfter(open, c.PM_TOKEN_NEWLINE, "\n", "");
+    if (!close.startsLine() and !last.isNewline()) _ = try t.insertBefore(close, c.PM_TOKEN_NEWLINE, "\n", "");
+    t.changed(node);
 }
 
 /// Whether `name` is read in `rescue` itself or anywhere but in the other
@@ -1909,27 +2137,35 @@ fn readsOutsideRescues(node: *const Node, rescue: *const Node, name: []const u8)
 /// `if x; y end` → `x ? y : nil`, on one line. Not for `yield`, `return`
 /// and the like, which a ternary can't hold bare.
 fn ifWithSemicolon(t: *Tree, node: *Node) !void {
-    const n = as(c.pm_if_node_t, node);
-    const kw = t.atLoc(n.if_keyword_loc) orelse return;
-    if (!std.mem.eql(u8, kw.text, "if")) return;
-    const end = t.atLoc(n.end_keyword_loc) orelse return;
+    const unless = node.kind == c.PM_UNLESS_NODE;
+    const kw_loc, const end_loc, const pred_pm, const yes_pm, const sub_pm = if (unless) blk: {
+        const n = as(c.pm_unless_node_t, node);
+        break :blk .{ n.unless_keyword_loc, n.end_keyword_loc, n.predicate, n.statements, @as(?*c.pm_node_t, @ptrCast(n.else_clause)) };
+    } else blk: {
+        const n = as(c.pm_if_node_t, node);
+        break :blk .{ n.if_keyword_loc, n.end_keyword_loc, n.predicate, n.statements, n.subsequent };
+    };
+    const kw = t.atLoc(kw_loc) orelse return;
+    if (!std.mem.eql(u8, kw.text, if (unless) "unless" else "if")) return;
+    const end = t.atLoc(end_loc) orelse return;
     if (!kw.sameLine(end) or t.holdsHeredoc(node)) return;
-    const pred = node.child(n.predicate) orelse return;
+    const pred = node.child(pred_pm) orelse return;
     const semi = (pred.lastLive() orelse return).after() orelse return;
     if (semi.kind != c.PM_TOKEN_SEMICOLON) return;
-    const yes = onlyStatement(node, n.statements) orelse return;
+    var yes: ?*Node = onlyStatement(node, yes_pm) orelse return;
     var no: ?*Node = null;
-    if (node.child(n.subsequent)) |e| {
+    if (node.child(sub_pm)) |e| {
         if (e.kind != c.PM_ELSE_NODE) return;
         no = onlyStatement(e, as(c.pm_else_node_t, e).statements) orelse return;
     }
+    if (unless) std.mem.swap(?*Node, &yes, &no);
     for ([_]?*Node{ yes, no }) |b| if (b) |branch| switch (branch.kind) {
         c.PM_RETURN_NODE, c.PM_BREAK_NODE, c.PM_NEXT_NODE, c.PM_YIELD_NODE, c.PM_SUPER_NODE, c.PM_IF_NODE, c.PM_UNLESS_NODE => return,
         c.PM_CALL_NODE => if (style.isBinaryCall(branch)) return,
         else => {},
     };
     const cond = try t.textOf(pred) orelse return;
-    const a = try operandText(t, yes) orelse return;
+    const a = if (yes) |x| try operandText(t, x) orelse return else "nil";
     const b = if (no) |x| try operandText(t, x) orelse return else "nil";
     _ = t.rewrite(node, try std.mem.concat(t.arena, u8, &.{ cond, " ? ", a, " : ", b }));
 }
@@ -1955,5 +2191,11 @@ fn shadows(node: *const Node, name: []const u8) bool {
 fn writesParam(node: *const Node, name: []const u8) bool {
     if (node.kind == c.PM_REQUIRED_PARAMETER_NODE and std.mem.eql(u8, node.value, name)) return true;
     for (node.children.items) |ch| if (writesParam(ch, name)) return true;
+    return false;
+}
+
+fn hasKind(node: *const Node, kind: c.pm_node_type_t) bool {
+    if (node.kind == kind) return true;
+    for (node.children.items) |ch| if (hasKind(ch, kind)) return true;
     return false;
 }

@@ -128,8 +128,8 @@ fn commentsOf(arena: std.mem.Allocator, t: *const tree.Tree) ![][]const u8 {
     while (tok) |x| : (tok = x.next) {
         if (x.deleted or x.kind != @import("prism_c").PM_TOKEN_COMMENT) continue;
         const text = std.mem.trim(u8, std.mem.trimStart(u8, x.text, "#"), " \t\r\n");
-        // A rule takes `# encoding: utf-8` away.
-        if (std.ascii.findIgnoreCase(text, "coding") != null and std.ascii.findIgnoreCase(text, "utf-8") != null and text.len < 40) continue;
+        // A rule takes `# encoding: utf-8` away, from a `-*-` line too.
+        if (std.ascii.findIgnoreCase(text, "coding") != null and std.ascii.findIgnoreCase(text, "utf-8") != null and (text.len < 40 or std.mem.startsWith(u8, text, "-*-"))) continue;
         if (text.len > 0) try list.append(arena, text);
     }
     return list.items;
@@ -311,7 +311,17 @@ test "Standard: heredoc bodies" {
     try expectFormat(.{}, "def a\n  x = <<-E\nfoo\n  bar\nE\n  y = <<~E\n        z\n  E\n  w = <<-E\n    kept\n  E\n  p(x, y, w)\nend\n", "def a\n  x = <<~E\n    foo\n      bar\n  E\n  y = <<~E\n    z\n  E\n  w = <<-E\n    kept\n  E\n  p(x, y, w)\nend\n");
 }
 
+test "Standard: conditionals, begins and calls" {
+    try expectFormat(.{}, "x = if a then b else c end\ny = unless a; b; else c; end\nz = if m.k? c then m[c] else c end\nw = if a then b elsif d then e else c end\np x, y, z, w\n", "x = a ? b : c\ny = a ? c : b\nz = m.k?(c) ? m[c] : c\nw = if a\n  b\nelsif d\n  e\nelse\n  c\nend\np x, y, z, w\n");
+    try expectFormat(.{}, "def m\n  if false\n    a\n  else\n    b\n  end\n  x if y if z\n  if x\n    begin\n      y\n    end\n  end\nend\n", "def m\n  b\n  if z\n    x if y\n  end\n  if x\n\n    y\n\n  end\nend\n");
+    try expectFormat(.{}, "def g\n  @g ||= (\n    a\n    b\n  )\nend\nWhen /^x$/ do\nend\na.sort { |x, y| y <=> x }\nb = (0..n).freeze\nc = ((@te)) - 1\nd = (-1) ** 2\np b, c, d\n", "def g\n  @g ||= begin\n    a\n    b\n  end\nend\nWhen(/^x$/) do\nend\na.sort.reverse\nb = (0..n)\nc = @te - 1\nd = (-1)**2\np b, c, d\n");
+    // A comment between a call's parts keeps a rewrite from dropping it.
+    try expectFormat(.{}, "x = a.last.  # note\n  gsub(\"a\", \"\")\nbegin\n  y\nrescue ::StandardError\nend\np x\n", "x = a.last  # note\n  .delete(\"a\")\nbegin\n  y\nrescue\nend\np x\n");
+}
+
 test "Standard: style rewrites" {
+    // `split(" ")` splits on whitespace runs: `/ /` stays.
+    try expectFormat(.{}, "a.split(/ /)\nb.split(/,/)\n", "a.split(/ /)\nb.split(\",\")\n");
     // RuboCop 1.91 made `routing (/re/i => :x)`, a syntax error; 1.92.1 agrees with us.
     try expectFormat(.{}, "routing (/^r@/i) => :replies\nfoo (a) => 1\nx.foo (-1) => 1, b: 2\n", "routing(/^r@/i => :replies)\nfoo a => 1\nx.foo(-1 => 1, :b => 2)\n");
     try expectFormat(.{}, "class A\n  def a; 1; end\n  alias f a\n  alias $new $old\nend\n", "class A\n  def a\n    1\n  end\n  alias_method :f, :a\n  alias $new $old\nend\n");

@@ -1,10 +1,10 @@
 # Compare `zruby fmt` with `standardrb --fix` on Rails files: how many come out
 # the same, and which cops standardrb still finds in ours (what we're missing).
-#   [REUSE=1] [ROOT=dir] ruby standardrb.rb [LIMIT]
+#   [REUSE=1] [ROOT=dir [NAME=name]] ruby standardrb.rb [LIMIT]
 # REUSE=1 keeps standardrb's side from the last run with the same LIMIT and
-# ROOT. ROOT compares every .rb file under another directory instead. For
-# Rails, run check_rails.sh first (it writes the file list). Needs Ruby master
-# and the standard gem.
+# ROOT. ROOT compares every .rb file under another directory instead, its
+# results kept under its basename or NAME. For Rails, run check_rails.sh
+# first (it writes the file list). Needs Ruby master and the standard gem.
 require "fileutils"
 require "json"
 require "open3"
@@ -14,7 +14,7 @@ RAILS = File.expand_path(ENV.fetch("ROOT", "~/git/rails"))
 ZRUBY = File.expand_path("../../zig-out/bin/zruby", __dir__)
 OUT = File.join(ENV.fetch("TMPDIR", "/tmp"), "zruby-fmt")
 limit = (ARGV[0] || 300).to_i
-suffix = ENV["ROOT"] ? "_" + File.basename(RAILS) : ""
+suffix = ENV["ROOT"] ? "_" + ENV.fetch("NAME", File.basename(RAILS)) : ""
 theirs = File.join(OUT, "standardrb_theirs#{suffix}")
 ours = File.join(OUT, "standardrb_ours#{suffix}")
 reuse = ENV["REUSE"] && File.exist?(File.join(theirs, ".limit")) && File.read(File.join(theirs, ".limit")) == limit.to_s

@@ -183,7 +183,7 @@ fn labelable(name: []const u8) bool {
     if (name.len == 0 or std.ascii.isDigit(name[0])) return false;
     for (name, 0..) |ch, i| {
         if (std.ascii.isAlphanumeric(ch) or ch == '_' or ch >= 0x80) continue;
-        if ((ch == '?' or ch == '!') and i == name.len - 1) continue;
+        if ((ch == '?' or ch == '!') and i > 0 and i == name.len - 1) continue;
         return false;
     }
     return true;
@@ -242,7 +242,7 @@ fn characterLiteral(t: *Tree, node: *Node) !void {
     const open = node.firstLive() orelse return;
     if (open.kind != c.PM_TOKEN_CHARACTER_LITERAL) return;
     // `?\n` → `"\n"`.
-    if (open.text.len == 3 and open.text[1] == '\\' and std.mem.indexOfScalar(u8, "ntrfvaes0", open.text[2]) != null) {
+    if (open.text.len == 3 and open.text[1] == '\\' and std.mem.indexOfScalar(u8, "ntrfvaes0\\", open.text[2]) != null) {
         _ = t.rewrite(node, try std.mem.concat(t.arena, u8, &.{ "\"", open.text[1..3], "\"" }));
         return;
     }
@@ -414,8 +414,11 @@ fn regexpEscapes(t: *Tree, node: *Node) !void {
     const open = node.firstLive() orelse return;
     const close = node.lastLive() orelse return;
     const delims: []const u8 = if (std.mem.startsWith(u8, open.text, "%r")) try std.mem.concat(t.arena, u8, &.{ open.text[2..], close.text[0..1] }) else "/";
+    const extended = node.flags & c.PM_REGULAR_EXPRESSION_FLAGS_EXTENDED != 0;
     var tok = open.after();
     var depth: usize = 0;
+    // In a `/x` comment, which can run past an interpolation.
+    var comment = false;
     while (tok) |x| : (tok = x.after()) {
         if (x == close) break;
         switch (x.kind) {
@@ -430,6 +433,16 @@ fn regexpEscapes(t: *Tree, node: *Node) !void {
                 var i: usize = 0;
                 while (i < s.len) : (i += 1) {
                     const ch = s[i];
+                    if (comment) {
+                        if (ch == '\n') comment = false;
+                        try out.append(t.arena, ch);
+                        continue;
+                    }
+                    if (extended and class == 0 and ch == '#') {
+                        comment = true;
+                        try out.append(t.arena, ch);
+                        continue;
+                    }
                     if (ch == '\\' and i + 1 < s.len) {
                         const e = s[i + 1];
                         const plain = std.mem.indexOfScalar(u8, delims, e) == null and if (class == 0)
@@ -534,6 +547,41 @@ pub fn encodingComment(t: *Tree) void {
         if (std.mem.count(u8, t.src[0..@min(x.pos, t.src.len)], "\n") > 1) return;
         const body = std.mem.trimStart(u8, x.text[1..], " \t");
         if (!std.ascii.startsWithIgnoreCase(body, "encoding") and !std.ascii.startsWithIgnoreCase(body, "coding") and !std.mem.startsWith(u8, body, "-*-")) continue;
+        // `-*- encoding: utf-8; mode: ruby -*-` → `-*- mode: ruby -*-`.
+        if (std.mem.startsWith(u8, body, "-*-")) {
+            const inner = std.mem.trimEnd(u8, body[3..], " \t\r");
+            if (!std.mem.endsWith(u8, inner, "-*-")) continue;
+            var kept: std.ArrayList([]const u8) = .empty;
+            var found = false;
+            var it = std.mem.splitScalar(u8, inner[0 .. inner.len - 3], ';');
+            while (it.next()) |raw| {
+                const entry = std.mem.trim(u8, raw, " \t");
+                if (entry.len == 0) continue;
+                const colon = std.mem.indexOfScalar(u8, entry, ':') orelse {
+                    kept.append(t.arena, entry) catch return;
+                    continue;
+                };
+                const key = std.mem.trim(u8, entry[0..colon], " \t");
+                const value = std.mem.trim(u8, entry[colon + 1 ..], " \t");
+                if ((std.ascii.eqlIgnoreCase(key, "encoding") or std.ascii.eqlIgnoreCase(key, "coding")) and std.ascii.eqlIgnoreCase(value, "utf-8")) {
+                    found = true;
+                    continue;
+                }
+                kept.append(t.arena, entry) catch return;
+            }
+            if (!found) continue;
+            if (kept.items.len > 0) {
+                const joined = std.mem.join(t.arena, ";", kept.items) catch return;
+                x.text = std.mem.concat(t.arena, u8, &.{ "# -*- ", joined, " -*-" }) catch return;
+                t.rebuild = true;
+                return;
+            }
+            const nl = x.after();
+            x.remove();
+            if (nl) |n| if (n.isNewline()) n.remove();
+            t.rebuild = true;
+            return;
+        }
         var lower: [128]u8 = undefined;
         if (x.text.len > lower.len) continue;
         const l = std.ascii.lowerString(&lower, x.text);
