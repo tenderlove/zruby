@@ -349,6 +349,8 @@ pub const Compiler = struct {
             c.PM_FORWARDING_SUPER_NODE => try cc.compileForwardingSuperNode(scope, @ptrCast(@alignCast(node))),
             c.PM_BACK_REFERENCE_READ_NODE => try cc.compileBackReferenceReadNode(scope, @ptrCast(node)),
             c.PM_NUMBERED_REFERENCE_READ_NODE => try cc.compileNumberedReferenceReadNode(scope, @ptrCast(node)),
+            c.PM_GLOBAL_VARIABLE_AND_WRITE_NODE => try cc.compileGlobalVariableAndWriteNode(scope, @ptrCast(@alignCast(node))),
+            c.PM_GLOBAL_VARIABLE_OPERATOR_WRITE_NODE => try cc.compileGlobalVariableOperatorWriteNode(scope, @ptrCast(@alignCast(node))),
             c.PM_GLOBAL_VARIABLE_OR_WRITE_NODE => try cc.compileGlobalVariableOrWriteNode(scope, @ptrCast(@alignCast(node))),
             c.PM_GLOBAL_VARIABLE_READ_NODE => try cc.compileGlobalVariableReadNode(scope, @ptrCast(node)),
             c.PM_GLOBAL_VARIABLE_WRITE_NODE => try cc.compileGlobalVariableWriteNode(scope, @ptrCast(@alignCast(node))),
@@ -2613,9 +2615,72 @@ pub const Compiler = struct {
         return try scope.pushGetBackref(.{ .kind = .group, .n = @intCast(n) });
     }
 
+    fn readGlobalVariable(scope: *Scope, name: []const u8) !*Insn {
+        // `$!` is the exception in flight, which a handler keeps in `errinfo`.
+        if (std.mem.eql(u8, name, "$!")) {
+            const index = comptime primitive.indexOf(&primitive.table, "rb_errinfo_visible").?;
+            return try scope.pushInvokeBuiltin(index, "rb_errinfo_visible", &.{try scope.pushGetException()});
+        }
+        // `$~` belongs to the method frame, not the global table.
+        if (std.mem.eql(u8, name, "$~")) {
+            const index = comptime primitive.indexOf(&primitive.table, "rb_backref_get").?;
+            return try scope.pushInvokeBuiltin(index, "rb_backref_get", &.{});
+        }
+        return try scope.pushGetGlobalVariable(name);
+    }
+
+    fn writeGlobalVariable(scope: *Scope, name: []const u8, value: *Insn) !void {
+        if (std.mem.eql(u8, name, "$~")) {
+            const index = comptime primitive.indexOf(&primitive.table, "rb_backref_set").?;
+            _ = try scope.pushInvokeBuiltin(index, "rb_backref_set", &.{value});
+            return;
+        }
+        try scope.pushSetGlobalVariable(name, value);
+    }
+
+    fn compileGlobalVariableAndWriteNode(self: *Compiler, scope: *Scope, node: *const c.pm_global_variable_and_write_node_t) !*Insn {
+        const name = self.stringFromId(node.*.name);
+        const current = try readGlobalVariable(scope, name);
+
+        const on_true = try scope.newBlock();
+        const on_false = try scope.newBlock();
+        const merge = try scope.newBlock();
+
+        const cmp = try scope.pushTest(current);
+        try scope.pushCond(cmp, on_true, on_false);
+
+        try scope.sealBlock(on_true);
+        try scope.sealBlock(on_false);
+
+        scope.setCurrentBlock(on_true);
+        const rhs = try self.compileNode(scope, node.*.value);
+        try writeGlobalVariable(scope, name, rhs);
+        try scope.pushJump(merge);
+
+        scope.setCurrentBlock(on_false);
+        try scope.pushJump(merge);
+
+        try scope.sealBlock(merge);
+        scope.setCurrentBlock(merge);
+
+        var phi_params: std.ArrayList(*Insn) = .empty;
+        try phi_params.appendSlice(self.allocator, &.{ rhs, current });
+        return try scope.pushPhi(phi_params);
+    }
+
+    fn compileGlobalVariableOperatorWriteNode(self: *Compiler, scope: *Scope, node: *const c.pm_global_variable_operator_write_node_t) !*Insn {
+        const name = self.stringFromId(node.*.name);
+        const current_value = try readGlobalVariable(scope, name);
+        const op = self.stringFromId(node.*.binary_operator);
+
+        const new_value = try scope.pushCall(current_value, op, &.{try self.compileNode(scope, node.*.value)});
+        try writeGlobalVariable(scope, name, new_value);
+        return new_value;
+    }
+
     fn compileGlobalVariableOrWriteNode(self: *Compiler, scope: *Scope, node: *const c.pm_global_variable_or_write_node_t) !*Insn {
         const name = self.stringFromId(node.*.name);
-        const current = try scope.pushGetGlobalVariable(name);
+        const current = try readGlobalVariable(scope, name);
 
         const on_true = try scope.newBlock();
         const on_false = try scope.newBlock();
@@ -2630,7 +2695,7 @@ pub const Compiler = struct {
 
         scope.setCurrentBlock(on_false);
         const rhs = try self.compileNode(scope, node.*.value);
-        _ = try scope.pushSetGlobalVariable(name, rhs);
+        try writeGlobalVariable(scope, name, rhs);
         try scope.pushJump(merge);
 
         scope.setCurrentBlock(on_true);
@@ -2645,29 +2710,13 @@ pub const Compiler = struct {
     }
 
     fn compileGlobalVariableReadNode(cc: *Compiler, scope: *Scope, node: *const c.pm_global_variable_read_node_t) !*Insn {
-        const name = cc.stringFromId(node.*.name);
-        // `$!` is the exception in flight, which a handler keeps in `errinfo`.
-        if (std.mem.eql(u8, name, "$!")) {
-            const index = comptime primitive.indexOf(&primitive.table, "rb_errinfo_visible").?;
-            return try scope.pushInvokeBuiltin(index, "rb_errinfo_visible", &.{try scope.pushGetException()});
-        }
-        // `$~` belongs to the method frame, not the global table.
-        if (std.mem.eql(u8, name, "$~")) {
-            const index = comptime primitive.indexOf(&primitive.table, "rb_backref_get").?;
-            return try scope.pushInvokeBuiltin(index, "rb_backref_get", &.{});
-        }
-        return try scope.pushGetGlobalVariable(name);
+        return try readGlobalVariable(scope, cc.stringFromId(node.*.name));
     }
 
     fn compileGlobalVariableWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_global_variable_write_node_t) !*Insn {
         const name = cc.stringFromId(node.*.name);
         const value = try cc.compileNode(scope, @ptrCast(node.*.value));
-        if (std.mem.eql(u8, name, "$~")) {
-            const index = comptime primitive.indexOf(&primitive.table, "rb_backref_set").?;
-            _ = try scope.pushInvokeBuiltin(index, "rb_backref_set", &.{value});
-            return value;
-        }
-        try scope.pushSetGlobalVariable(name, value);
+        try writeGlobalVariable(scope, name, value);
         return value;
     }
 
@@ -4389,6 +4438,10 @@ pub const Compiler = struct {
                 const cref = try scope.readVariable(.cref, scope.currentBlock());
                 const target_cls = try scope.pushGetCbase(cref);
                 _ = try scope.pushClassVariableWrite(target_cls, name, value);
+            },
+            c.PM_GLOBAL_VARIABLE_TARGET_NODE => {
+                const t: *const c.pm_global_variable_target_node_t = @ptrCast(@alignCast(target));
+                try writeGlobalVariable(scope, self.stringFromId(t.*.name), value);
             },
             c.PM_CONSTANT_TARGET_NODE => {
                 const t: *const c.pm_constant_target_node_t = @ptrCast(@alignCast(target));

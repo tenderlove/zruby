@@ -884,6 +884,27 @@ test "undef and undef_method stop lookup even when a superclass defines the meth
     try testing.expectEqualStrings("can't modify frozen Class: A", frozen.getMessage().?.slice());
 }
 
+test "global variable operator, and/or, and multi-write targets" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\$g_op = 10
+        \\r1 = ($g_op += 5)
+        \\$g_and = nil
+        \\r2 = ($g_and &&= 99)
+        \\$g_and2 = 3
+        \\r3 = ($g_and2 &&= 7)
+        \\$g_or = nil
+        \\r4 = ($g_or ||= 11)
+        \\r5 = ($g_or ||= 22)
+        \\$g_a, $g_b = 4, 8
+        \\r1 == 15 && $g_op == 15 && r2.nil? && $g_and.nil? && r3 == 7 && $g_and2 == 7 &&
+        \\  r4 == 11 && r5 == 11 && $g_or == 11 && $g_a == 4 && $g_b == 8
+    ));
+}
+
 test "Array#each survives redefinition of the methods it used to depend on" {
     const mem = testing.allocator;
 

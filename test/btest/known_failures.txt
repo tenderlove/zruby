@@ -34,8 +34,6 @@ test_eval.rb:6b86051004dc6c21 test_eval.rb:250
 test_eval.rb:7133f96e27312b34 test_eval.rb:288
 test_eval.rb:2f590ebd813a84d2 test_eval.rb:298
 test_eval.rb:5ecabdbbe9bacf8c test_eval.rb:338
-test_exception.rb:befc8d1ea283a121 test_exception.rb:232
-test_exception.rb:e5a0e5efbdc6c374 test_exception.rb:257
 test_exception.rb:53ad91210108f16b test_exception.rb:373
 test_exception.rb:b6590cbb2295698c test_exception.rb:388
 test_fiber.rb:cfbeebb93a72654a test_fiber.rb:15
