@@ -8,6 +8,7 @@ const Node = tree.Node;
 
 pub fn run(t: *Tree, rules: Rules) !void {
     try walk(t, rules, t.root);
+    if (rules.blank_standard) leadingBlankLines(t);
     if (rules.single_blank_lines) singleBlankLines(t);
     if (rules.blank_after_magic) try afterMagic(t);
 }
@@ -73,6 +74,18 @@ fn walk(t: *Tree, rules: Rules, node: *Node) !void {
     }
     if (rules.blank_around_modifiers != .off and node.kind == c.PM_CALL_NODE) try aroundModifier(t, node, rules.blank_around_modifiers == .around);
     if (rules.blank_between_defs and node.kind == c.PM_STATEMENTS_NODE) try betweenDefs(t, node);
+    if (rules.blank_standard) switch (node.kind) {
+        c.PM_BEGIN_NODE => {
+            const n = as(c.pm_begin_node_t, node);
+            if (t.atLoc(n.begin_keyword_loc)) |open| if (t.atLoc(n.end_keyword_loc)) |close| aroundBody(.{ .header = open, .close = close });
+            if (n.else_clause) |e| aroundKeyword(t.atLoc(e.*.else_keyword_loc));
+            if (n.ensure_clause) |e| aroundKeyword(t.atLoc(e.*.ensure_keyword_loc));
+        },
+        c.PM_RESCUE_NODE => aroundKeyword(t.atLoc(as(c.pm_rescue_node_t, node).keyword_loc)),
+        c.PM_CALL_NODE => insideArguments(t, node),
+        c.PM_STATEMENTS_NODE => try afterInclusions(t, node),
+        else => {},
+    };
 }
 
 /// No blank lines first or last in a body.
@@ -182,6 +195,82 @@ fn aroundModifier(t: *Tree, node: *Node, around: bool) !void {
     }
 }
 
+/// No blank lines before the first line.
+fn leadingBlankLines(t: *Tree) void {
+    var tok = t.head;
+    while (tok) |x| : (tok = x.next) {
+        if (x.deleted) continue;
+        if (!x.isBlank()) break;
+        x.remove();
+    }
+}
+
+/// No blank lines just before or after a `rescue`, `ensure` or `else` line.
+fn aroundKeyword(kw_: ?*Token) void {
+    const kw = kw_ orelse return;
+    if (!kw.startsLine()) return;
+    var back = kw.previous();
+    while (back) |x| : (back = x.previous()) {
+        if (!x.isBlank()) break;
+        x.remove();
+    }
+    var tok = kw.lineEnd().after();
+    while (tok) |x| : (tok = x.after()) {
+        if (!x.isBlank()) break;
+        x.remove();
+    }
+}
+
+/// No blank lines among a call's arguments, outside blocks within them.
+fn insideArguments(t: *Tree, node: *Node) void {
+    const call = as(c.pm_call_node_t, node);
+    const args = node.child(call.arguments) orelse return;
+    const open = t.atLoc(call.opening_loc) orelse return;
+    const close = t.atLoc(call.closing_loc) orelse return;
+    var tok = open.after();
+    while (tok) |x| : (tok = x.after()) {
+        if (x == close) break;
+        if (!x.isBlank()) continue;
+        var up: ?*Node = x.node;
+        const direct = while (up) |u| : (up = u.parent) {
+            if (u == args or u == node) break true;
+            switch (u.kind) {
+                // Between a hash's pairs they stay.
+                c.PM_BLOCK_NODE, c.PM_LAMBDA_NODE, c.PM_DEF_NODE, c.PM_CLASS_NODE, c.PM_MODULE_NODE, c.PM_BEGIN_NODE, c.PM_KEYWORD_HASH_NODE, c.PM_HASH_NODE => break false,
+                else => {},
+            }
+        } else false;
+        if (direct) x.remove();
+    }
+}
+
+fn isInclusion(node: *const Node, receiver: bool) bool {
+    if (node.kind != c.PM_CALL_NODE or node.pm == null) return false;
+    const call = as(c.pm_call_node_t, node);
+    if ((call.receiver != null and !receiver) or call.arguments == null or call.block != null) return false;
+    for ([_][]const u8{ "include", "extend", "prepend" }) |name| {
+        if (std.mem.eql(u8, node.value, name)) return true;
+    }
+    return false;
+}
+
+/// A blank line after a run of `include`, `extend` and `prepend` calls.
+fn afterInclusions(t: *Tree, node: *Node) !void {
+    const items = node.children.items;
+    if (items.len < 2) return;
+    for (items[0 .. items.len - 1], items[1..]) |a, b| {
+        // `A.prepend(B)` next counts too.
+        if (!isInclusion(a, false) or isInclusion(b, true)) continue;
+        const last = a.lastLive() orelse continue;
+        const end = last.lineEnd();
+        const n = end.after() orelse continue;
+        if (n.isBlank()) continue;
+        const bf = b.firstLive() orelse continue;
+        if (!bf.startsLine()) continue;
+        _ = try t.insertAfter(end, c.PM_TOKEN_IGNORED_NEWLINE, "\n", "");
+    }
+}
+
 /// At most one blank line in a row.
 fn singleBlankLines(t: *Tree) void {
     var tok = t.head;
@@ -194,7 +283,7 @@ fn singleBlankLines(t: *Tree) void {
 
 fn isDefLike(node: *const Node) bool {
     return switch (node.kind) {
-        c.PM_DEF_NODE, c.PM_CLASS_NODE, c.PM_MODULE_NODE, c.PM_SINGLETON_CLASS_NODE => true,
+        c.PM_DEF_NODE, c.PM_CLASS_NODE, c.PM_MODULE_NODE => true,
         else => false,
     };
 }

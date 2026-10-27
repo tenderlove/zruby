@@ -156,6 +156,10 @@ pub const Node = struct {
     /// aside); null when it has none.
     first: ?*Token = null,
     last: ?*Token = null,
+    /// A rule rewrote it, meaning to: the check after a round skips it.
+    rewritten: bool = false,
+    /// A child was rewritten, maybe into more nodes or none.
+    reshaped: bool = false,
 
     fn holds(self: *const Node, offset: u32) bool {
         return (offset >= self.start and offset < self.end) or (offset >= self.body_start and offset < self.body_end);
@@ -221,6 +225,9 @@ pub const Tree = struct {
     /// Kept alive so nodes can read their Prism nodes.
     prism: *prism.Prism,
     options: prism.Options,
+    /// A rule replaced a node's text: the tree must be rebuilt from its print
+    /// before layout.
+    rebuild: bool = false,
 
     pub fn deinit(self: *Tree) void {
         self.prism.deinit();
@@ -247,6 +254,12 @@ pub const Tree = struct {
         const i = self.index(offset);
         if (i < self.by_pos.len and self.by_pos[i].pos == offset) return self.by_pos[i];
         return null;
+    }
+
+    /// The first source token at or after `offset`.
+    pub fn from(self: *const Tree, offset: u32) ?*Token {
+        const i = self.index(offset);
+        return if (i < self.by_pos.len) self.by_pos[i] else null;
     }
 
     /// The source token at `loc`, when the location is set.
@@ -317,6 +330,77 @@ pub const Tree = struct {
         const tok = try self.token(anchor, kind, text_, gap);
         self.link(tok, anchor.prev, anchor);
         return tok;
+    }
+
+    /// Move `tok` to print right before `anchor`.
+    pub fn moveBefore(self: *Tree, tok: *Token, anchor: *Token) void {
+        if (tok.prev) |p| p.next = tok.next else self.head = tok.next;
+        if (tok.next) |n| n.prev = tok.prev;
+        self.link(tok, anchor.prev, anchor);
+    }
+
+    pub fn holdsHeredoc(self: *const Tree, node: *const Node) bool {
+        for (self.heredocs) |h| {
+            if (h.start >= node.start and h.start < node.end) return true;
+        }
+        return false;
+    }
+
+    /// The code `node` prints as now, or null when a heredoc body would be
+    /// left out.
+    pub fn textOf(self: *const Tree, node: *const Node) !?[]const u8 {
+        if (self.holdsHeredoc(node)) return null;
+        const first = node.firstLive() orelse return "";
+        const last = node.lastLive() orelse return "";
+        var out: std.ArrayList(u8) = .empty;
+        var tok: ?*Token = first;
+        while (tok) |x| : (tok = x.next) {
+            if (!x.deleted) {
+                if (x != first) try out.appendSlice(self.arena, x.gap);
+                try out.appendSlice(self.arena, x.text);
+            }
+            if (x == last) break;
+        }
+        return out.items;
+    }
+
+    /// Replace the code of `node` with `text`; the tree is rebuilt from the
+    /// print before layout. False when `node` holds a heredoc.
+    /// The code strictly between two tokens, comments included, without the
+    /// whitespace at its ends.
+    pub fn textBetween(self: *const Tree, after: *const Token, before: *const Token) ![]const u8 {
+        var out: std.ArrayList(u8) = .empty;
+        var tok = after.next;
+        while (tok) |x| : (tok = x.next) {
+            if (x == before) break;
+            if (x.deleted) continue;
+            try out.appendSlice(self.arena, x.gap);
+            try out.appendSlice(self.arena, x.text);
+        }
+        return std.mem.trim(u8, out.items, " \t\n");
+    }
+
+    /// A rule changed what `node` says, which the next rebuild picks up.
+    pub fn changed(self: *Tree, node: *const Node) void {
+        const n: *Node = @constCast(node);
+        n.rewritten = true;
+        if (n.parent) |p| p.reshaped = true;
+        self.rebuild = true;
+    }
+
+    pub fn rewrite(self: *Tree, node: *const Node, text: []const u8) bool {
+        if (self.holdsHeredoc(node)) return false;
+        const first = node.firstLive() orelse return false;
+        const last = node.lastLive() orelse return false;
+        self.changed(node);
+        var tok = first.next;
+        if (first != last) while (tok) |x| : (tok = x.next) {
+            x.remove();
+            if (x == last) break;
+        };
+        first.text = text;
+        self.rebuild = true;
+        return true;
     }
 
     /// Put `node` in its parent's place, `node` being one of its descendants.
@@ -584,7 +668,7 @@ fn value(arena: std.mem.Allocator, parser: *const c.pm_parser_t, pm: *const c.pm
         c.PM_SYMBOL_NODE => return prism.Prism.unwrapSymbol(@ptrCast(@alignCast(pm))),
         c.PM_X_STRING_NODE => return stringOf(&@as(*const c.pm_x_string_node_t, @ptrCast(@alignCast(pm))).unescaped),
         c.PM_REGULAR_EXPRESSION_NODE => return stringOf(&@as(*const c.pm_regular_expression_node_t, @ptrCast(@alignCast(pm))).unescaped),
-        c.PM_INTEGER_NODE,
+        c.PM_INTEGER_NODE => return integerValue(arena, prism.text(parser, pm.location)),
         c.PM_FLOAT_NODE,
         c.PM_RATIONAL_NODE,
         c.PM_IMAGINARY_NODE,
@@ -610,6 +694,18 @@ fn value(arena: std.mem.Allocator, parser: *const c.pm_parser_t, pm: *const c.pm
         }
     }
     return "";
+}
+
+/// An integer's digits in one spelling: `0755`, `0o755` and `0O7_55` agree.
+fn integerValue(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (text) |ch| if (ch != '_') try out.append(arena, std.ascii.toLower(ch));
+    const s = out.items;
+    if (s.len >= 2 and s[0] == '0') {
+        if (std.ascii.isDigit(s[1])) return std.mem.concat(arena, u8, &.{ "0o", s[1..] });
+        if (s[1] == 'd') return s[2..];
+    }
+    return s;
 }
 
 /// The nodes with names.
@@ -677,16 +773,84 @@ fn stringOf(str: *const c.pm_string_t) []const u8 {
 fn ignoredFlags(kind: c.pm_node_type_t) u32 {
     const by_kind: u32 = switch (kind) {
         c.PM_CALL_NODE => c.PM_CALL_NODE_FLAGS_VARIABLE_CALL,
-        c.PM_STRING_NODE => c.PM_STRING_FLAGS_FROZEN | c.PM_STRING_FLAGS_MUTABLE,
+        c.PM_STRING_NODE, c.PM_SOURCE_FILE_NODE => c.PM_STRING_FLAGS_FROZEN | c.PM_STRING_FLAGS_MUTABLE,
         c.PM_INTERPOLATED_STRING_NODE => c.PM_INTERPOLATED_STRING_NODE_FLAGS_FROZEN | c.PM_INTERPOLATED_STRING_NODE_FLAGS_MUTABLE,
         else => 0,
     };
     return by_kind | c.PM_NODE_FLAG_NEWLINE | c.PM_NODE_FLAG_STATIC_LITERAL;
 }
 
+/// A string's parts as text and embedded nodes, adjacent text merged: `<<~`
+/// splits a body into a part per indentation where `<<-` keeps one.
+const Parts = struct {
+    node: *const Node,
+    i: usize = 0,
+    /// The text left of the current static part.
+    text: []const u8 = "",
+
+    fn of(node: *const Node) ?Parts {
+        return switch (node.kind) {
+            c.PM_STRING_NODE => .{ .node = node, .i = 1, .text = node.value },
+            c.PM_INTERPOLATED_STRING_NODE => .{ .node = node },
+            else => null,
+        };
+    }
+
+    /// Fill `text` from the next static parts; the embedded node when the
+    /// next part isn't static.
+    fn advance(self: *Parts) ?*const Node {
+        while (self.text.len == 0 and self.i < self.node.children.items.len and self.node.kind == c.PM_INTERPOLATED_STRING_NODE) {
+            const ch = self.node.children.items[self.i];
+            if (ch.kind != c.PM_STRING_NODE) {
+                return ch;
+            }
+            self.text = ch.value;
+            self.i += 1;
+        }
+        return null;
+    }
+};
+
+/// Whether two strings say the same, however their static text is split.
+fn touched(node: *const Node) bool {
+    if (node.rewritten or node.reshaped) return true;
+    for (node.children.items) |ch| if (touched(ch)) return true;
+    return false;
+}
+
+fn sameString(a: *const Node, b: *const Node) bool {
+    // A rule rewrote part of it, which may now be text.
+    if (touched(a)) return true;
+    var x = Parts.of(a) orelse return false;
+    var y = Parts.of(b) orelse return false;
+    while (true) {
+        const nx = x.advance();
+        const ny = y.advance();
+        if (x.text.len > 0 and y.text.len > 0) {
+            const n = @min(x.text.len, y.text.len);
+            if (!std.mem.eql(u8, x.text[0..n], y.text[0..n])) return false;
+            x.text = x.text[n..];
+            y.text = y.text[n..];
+            continue;
+        }
+        if (x.text.len > 0 or y.text.len > 0) return false;
+        if (nx == null and ny == null) return true;
+        if (nx == null or ny == null or !same(nx.?, ny.?)) return false;
+        x.i += 1;
+        y.i += 1;
+    }
+}
+
+fn isString(node: *const Node) bool {
+    return node.kind == c.PM_STRING_NODE or node.kind == c.PM_INTERPOLATED_STRING_NODE;
+}
+
 /// Whether two trees say the same thing: kinds, flags and values, node for node.
 /// The test-time check that printing a rewritten tree gives back that tree.
 pub fn same(a: *const Node, b: *const Node) bool {
+    if (a.rewritten) return true;
+    if (a.reshaped and a.children.items.len != b.children.items.len) return true;
+    if (isString(a) and isString(b) and (a.kind != b.kind or a.kind == c.PM_INTERPOLATED_STRING_NODE)) return sameString(a, b);
     if (a.kind != b.kind) return false;
     const mask = ~ignoredFlags(a.kind);
     if ((a.flags & mask) != (b.flags & mask)) return false;
@@ -698,6 +862,9 @@ pub fn same(a: *const Node, b: *const Node) bool {
 
 /// Where two trees first differ, for a failing test to report.
 pub fn firstDifference(a: *const Node, b: *const Node) ?[2]*const Node {
+    if (a.rewritten) return null;
+    if (a.reshaped and a.children.items.len != b.children.items.len) return null;
+    if (isString(a) and isString(b) and (a.kind != b.kind or a.kind == c.PM_INTERPOLATED_STRING_NODE)) return if (sameString(a, b)) null else .{ a, b };
     if (a.kind != b.kind or !std.mem.eql(u8, a.value, b.value) or a.children.items.len != b.children.items.len) return .{ a, b };
     const mask = ~ignoredFlags(a.kind);
     if ((a.flags & mask) != (b.flags & mask)) return .{ a, b };

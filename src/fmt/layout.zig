@@ -19,9 +19,11 @@ pub fn run(t: *Tree, rules: Rules) !void {
     try spacing.run(t, rules, &lines);
     if (rules.space_operators) try operators.run(t, &lines);
     if (rules.extra_spacing) spacing.extraSpacing(t);
-    if (rules.split_semicolons) try @import("style.zig").splitSemicolons(t, t.root);
     try blanklines.run(t, rules);
-    try indent.run(t, rules, &lines);
+    // Spacing and blank lines moved tokens: indentation reads them afresh.
+    const now = try Lines.init(t.arena, t);
+    try indent.run(t, rules, &now);
+    if (rules.squiggly_heredocs) try @import("heredocs.zig").run(t);
     if (rules.trailing_whitespace) try trailingWhitespace(t);
     if (rules.final_newline) try finalNewline(t);
 }

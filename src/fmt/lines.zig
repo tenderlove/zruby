@@ -82,14 +82,20 @@ pub const Lines = struct {
                 for (tok.line + 1..n) |l| kinds[l] = .literal;
                 continue;
             }
-            if (nl + 1 >= tok.text.len) continue;
             // A `%w` array's lines are code.
             if (tok.kind == c.PM_TOKEN_WORDS_SEP) continue;
+            const ends_line = tok.text[tok.text.len - 1] == '\n';
+            // A string's text running to a line's end leaves the next line's
+            // indentation in the string too, its closer's included.
+            const runs_on = ends_line and tok.kind == c.PM_TOKEN_STRING_CONTENT and
+                if (tok.after()) |x| x.kind != c.PM_TOKEN_HEREDOC_END else false;
+            if (nl + 1 >= tok.text.len and !runs_on) continue;
             var end_line: usize = tok.line;
-            const body = tok.text[0 .. tok.text.len - @intFromBool(tok.text[tok.text.len - 1] == '\n')];
+            const body = tok.text[0 .. tok.text.len - @intFromBool(ends_line and !runs_on)];
             for (body) |ch| if (ch == '\n') {
                 end_line += 1;
             };
+            end_line = @min(end_line, n - 1);
             for (tok.line + 1..end_line + 1) |l| kinds[l] = .literal;
         }
         for (t.heredocs) |h| {

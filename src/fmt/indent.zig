@@ -162,11 +162,16 @@ fn visit(ctx: *Ctx, node: *const Node, s: i32, base: ?i32) error{OutOfMemory}!vo
         c.PM_STATEMENTS_NODE => if (base) |b| {
             claim(ctx, node, s);
             return statements(ctx, node, s, b);
+        } else if (node.parent != null and node.parent.?.kind == c.PM_PARENTHESES_NODE and r.indent_bodies) {
+            // `(a\n b)`: statements line up with the first.
+            claim(ctx, node, s);
+            const f = firstLive(node) orelse return;
+            return statements(ctx, node, s, ctx.newCol(f, s) - 2);
         } else if (node.parent != null and node.parent.?.kind == c.PM_PROGRAM_NODE and r.indent_bodies) {
             // Top-level statements line up with the first.
             claim(ctx, node, s);
             const f = firstLive(node) orelse return;
-            return statements(ctx, node, s, ctx.newCol(f, s) - 2);
+            return statements(ctx, node, s, if (r.initial_indentation) -2 else ctx.newCol(f, s) - 2);
         },
         c.PM_CLASS_NODE, c.PM_MODULE_NODE, c.PM_SINGLETON_CLASS_NODE => {
             const kw, const end, const body = switch (node.kind) {
@@ -184,7 +189,9 @@ fn visit(ctx: *Ctx, node: *const Node, s: i32, base: ?i32) error{OutOfMemory}!vo
         },
         c.PM_DEF_NODE => {
             const d = as(c.pm_def_node_t, node);
-            if (r.indent_parens) {
+            if (r.fixed_continuations) {
+                ctx.place(t.atLoc(d.rparen_loc), ctx.lineIndent(t.atLoc(d.def_keyword_loc).?, s));
+            } else if (r.indent_parens) {
                 var elems: std.ArrayList(*const Node) = .empty;
                 if (childOf(node, d.parameters)) |ps| try elements(t.arena, ps, &elems);
                 closingParen(ctx, t.atLoc(d.lparen_loc), t.atLoc(d.rparen_loc), elems.items, s);
@@ -196,6 +203,10 @@ fn visit(ctx: *Ctx, node: *const Node, s: i32, base: ?i32) error{OutOfMemory}!vo
             claim(ctx, node, s);
             const b = if (end) |e| ctx.newCol(e, s) else start;
             for (node.children.items) |ch| {
+                if (r.fixed_continuations and ch.slot == @as(?*const c.pm_node_t, @ptrCast(d.parameters))) {
+                    try visitElements(ctx, ch, start + 2, s);
+                    continue;
+                }
                 try visit(ctx, ch, s, if (ch.slot == d.body) b else null);
             }
             return;
@@ -269,6 +280,7 @@ fn visit(ctx: *Ctx, node: *const Node, s: i32, base: ?i32) error{OutOfMemory}!vo
                     b = if (ctx.startsLine(e)) ctx.newCol(e, s) else ctx.newCol(t.atLoc(n.begin_keyword_loc).?, s);
                 }
             }
+            if (r.rescue_alignment) return alignedRescue(ctx, node, s, base);
             // In a `begin`, `rescue` and `ensure` move with the body before
             // them, `else` lines up with `begin`, and nothing moves the `end`.
             var clauses = s;
@@ -313,7 +325,9 @@ fn visit(ctx: *Ctx, node: *const Node, s: i32, base: ?i32) error{OutOfMemory}!vo
             }
             return;
         },
-        c.PM_CALL_NODE => if (r.indent_parens) {
+        c.PM_CALL_NODE => if (r.fixed_continuations) {
+            return continuedCall(ctx, node, s);
+        } else if (r.indent_parens) {
             const n = as(c.pm_call_node_t, node);
             if (n.opening_loc.length != 0 and std.mem.eql(u8, prismText(t, n.opening_loc), "(")) {
                 var elems: std.ArrayList(*const Node) = .empty;
@@ -321,15 +335,167 @@ fn visit(ctx: *Ctx, node: *const Node, s: i32, base: ?i32) error{OutOfMemory}!vo
                 closingParen(ctx, t.atLoc(n.opening_loc), t.atLoc(n.closing_loc), elems.items, s);
             }
         },
+        c.PM_ARRAY_NODE, c.PM_HASH_NODE => if (r.fixed_continuations) return continuedList(ctx, node, s),
+        c.PM_AND_NODE, c.PM_OR_NODE => if (r.fixed_continuations) return continuedOperation(ctx, node, s),
         c.PM_STRING_NODE, c.PM_INTERPOLATED_STRING_NODE, c.PM_X_STRING_NODE, c.PM_INTERPOLATED_X_STRING_NODE => if (r.indent_heredoc and node.body_end != 0) {
             const open = node.first orelse return visitDefault(ctx, node, s);
             if (std.mem.startsWith(u8, open.text, "<<~") or std.mem.startsWith(u8, open.text, "<<-")) {
                 if (lastHeredocEnd(node)) |e| try ctx.heredocs.append(t.arena, .{ .tok = e, .col = ctx.lineIndent(open, s) });
             }
         },
-        else => {},
+        else => if (r.fixed_continuations and isWrite(node.kind)) return continuedWrite(ctx, node, s),
     }
     return visitDefault(ctx, node, s);
+}
+
+/// Each element that starts a line in column `target`; a keyword hash's pairs
+/// count as elements.
+fn visitElements(ctx: *Ctx, list: *const Node, target: i32, s: i32) !void {
+    claim(ctx, list, s);
+    for (list.children.items) |ch| {
+        if (ch.kind == c.PM_KEYWORD_HASH_NODE) {
+            claim(ctx, ch, s);
+            for (ch.children.items) |pair| try visitPlaced(ctx, pair, target, s);
+        } else {
+            try visitPlaced(ctx, ch, target, s);
+        }
+    }
+}
+
+/// A call's arguments two in from the line it opens on, a chained call's dot
+/// two in from the line the chain starts on, and an operand two in from the
+/// line the operation starts on.
+fn continuedCall(ctx: *Ctx, node: *const Node, s: i32) !void {
+    const t = ctx.t;
+    const n = as(c.pm_call_node_t, node);
+    const start = node.firstLive() orelse return visitDefault(ctx, node, s);
+    if (t.atLoc(n.call_operator_loc)) |dot| ctx.place(dot, ctx.lineIndent(start, s) + 2);
+    if (isOperation(node)) {
+        claim(ctx, node, s);
+        const lhs = node.children.items[0];
+        try visit(ctx, lhs, s, null);
+        const rhs = node.children.items[1];
+        claim(ctx, rhs, s);
+        const target = operandIndent(ctx, node, start, s);
+        for (rhs.children.items) |arg| {
+            if (target) |tg| try visitPlaced(ctx, arg, tg, s) else try visit(ctx, arg, s, null);
+        }
+        return;
+    }
+    // Where the arguments open: the `(`, or the method name.
+    const opener = t.atLoc(n.opening_loc) orelse t.atLoc(n.message_loc) orelse start;
+    const base = ctx.lineIndent(opener, s);
+    if (t.atLoc(n.closing_loc)) |close| {
+        if (std.mem.eql(u8, close.text, ")")) ctx.place(close, base);
+    }
+    claim(ctx, node, s);
+    for (node.children.items) |ch| {
+        if (ch.slot == @as(?*const c.pm_node_t, @ptrCast(n.arguments))) {
+            try visitElements(ctx, ch, base + 2, s);
+        } else {
+            try visit(ctx, ch, s, null);
+        }
+    }
+}
+
+fn isOperation(node: *const Node) bool {
+    const n = as(c.pm_call_node_t, node);
+    if (n.receiver == null or n.call_operator_loc.length != 0 or n.opening_loc.length != 0) return false;
+    const args = n.arguments orelse return false;
+    if (args.*.arguments.size != 1 or node.children.items.len != 2) return false;
+    const name = node.value;
+    return name.len > 0 and !std.ascii.isAlphabetic(name[0]) and name[0] != '_' and name[0] != '[' and name[0] != '!';
+}
+
+/// How far in an operand that starts a line goes: two, or four in a
+/// condition or a `return`'s value, which the keyword's own line would
+/// otherwise hide.
+fn operandIndent(ctx: *const Ctx, node: *const Node, start: *const Token, s: i32) ?i32 {
+    var top = node;
+    while (top.parent) |p| : (top = p) {
+        switch (p.kind) {
+            c.PM_AND_NODE, c.PM_OR_NODE => continue,
+            c.PM_CALL_NODE => if (isOperation(p)) continue,
+            c.PM_ARGUMENTS_NODE => if (p.parent) |pp| if (pp.kind == c.PM_CALL_NODE and isOperation(pp)) continue,
+            else => {},
+        }
+        break;
+    }
+    // RuboCop leaves operations in parentheses alone.
+    if (top.parent) |p| if (p.kind == c.PM_STATEMENTS_NODE) if (p.parent) |pp| if (pp.kind == c.PM_PARENTHESES_NODE) return null;
+    const by: i32 = if (top.parent) |p| switch (p.kind) {
+        c.PM_IF_NODE, c.PM_UNLESS_NODE, c.PM_WHILE_NODE, c.PM_UNTIL_NODE => if (p.children.items.len > 0 and p.children.items[0] == top) 4 else 2,
+        c.PM_ARGUMENTS_NODE => if (p.parent) |pp| switch (pp.kind) {
+            c.PM_RETURN_NODE, c.PM_NEXT_NODE, c.PM_BREAK_NODE => 4,
+            else => 2,
+        } else 2,
+        else => 2,
+    } else 2;
+    // An assigned operation indents from the assignment's line.
+    var from = start;
+    if (top.parent) |p| if (isWrite(p.kind)) if (p.firstLive()) |f| {
+        from = f;
+    };
+    return ctx.lineIndent(from, s) + by;
+}
+
+fn continuedOperation(ctx: *Ctx, node: *const Node, s: i32) !void {
+    const start = node.firstLive() orelse return visitDefault(ctx, node, s);
+    claim(ctx, node, s);
+    if (node.children.items.len != 2) return visitChildren(ctx, node, s);
+    try visit(ctx, node.children.items[0], s, null);
+    if (operandIndent(ctx, node, start, s)) |tg| {
+        try visitPlaced(ctx, node.children.items[1], tg, s);
+    } else {
+        try visit(ctx, node.children.items[1], s, null);
+    }
+}
+
+/// Array elements two in from the `[` line; hash keys two in when the first
+/// starts a line, and the rest under the first.
+fn continuedList(ctx: *Ctx, node: *const Node, s: i32) !void {
+    const open = node.firstLive() orelse return visitDefault(ctx, node, s);
+    const percent = node.kind == c.PM_ARRAY_NODE and open.text.len > 2 and open.text[0] == '%';
+    if (!std.mem.eql(u8, open.text, "[") and !open.isOpenBrace() and !percent) return visitDefault(ctx, node, s);
+    const base = ctx.lineIndent(open, s) + 2;
+    if (node.lastLive()) |close| ctx.place(close, base - 2);
+    if (node.kind == c.PM_ARRAY_NODE) return visitElements(ctx, node, base, s);
+    claim(ctx, node, s);
+    const items = node.children.items;
+    if (items.len == 0) return;
+    try visitPlaced(ctx, items[0], base, s);
+    const key = items[0].firstLive() orelse return visitChildren(ctx, node, s);
+    const col = ctx.newCol(key, s);
+    for (items[1..]) |ch| try visitPlaced(ctx, ch, col, s);
+}
+
+/// A value on the line after its `=`, two in.
+fn continuedWrite(ctx: *Ctx, node: *const Node, s: i32) !void {
+    const start = node.firstLive() orelse return visitDefault(ctx, node, s);
+    claim(ctx, node, s);
+    const items = node.children.items;
+    if (items.len == 0) return;
+    for (items[0 .. items.len - 1]) |ch| try visit(ctx, ch, s, null);
+    try visitPlaced(ctx, items[items.len - 1], ctx.lineIndent(start, s) + 2, s);
+}
+
+/// Standard's `begin`: `rescue`, `ensure`, `else` and `end` under the start of
+/// the line `begin` is on; a `def` or block body's clauses under its `end`.
+fn alignedRescue(ctx: *Ctx, node: *const Node, s: i32, base: ?i32) !void {
+    const t = ctx.t;
+    const n = as(c.pm_begin_node_t, node);
+    const target: ?i32 = if (t.atLoc(n.begin_keyword_loc)) |kw| ctx.lineIndent(kw, s) else base;
+    if (target) |col| {
+        if (n.begin_keyword_loc.length != 0) ctx.place(t.atLoc(n.end_keyword_loc), col);
+        var resc: ?*const c.pm_rescue_node_t = n.rescue_clause;
+        while (resc) |rc| : (resc = rc.subsequent) ctx.place(t.atLoc(rc.keyword_loc), col);
+        if (n.else_clause) |ec| ctx.place(t.atLoc(ec.*.else_keyword_loc), col);
+        if (n.ensure_clause) |en| ctx.place(t.atLoc(en.*.ensure_keyword_loc), col);
+    }
+    claim(ctx, node, s);
+    for (node.children.items) |ch| {
+        try visit(ctx, ch, s, if (ch.slot == @as(?*const c.pm_node_t, @ptrCast(n.statements))) target else null);
+    }
 }
 
 fn visitDefault(ctx: *Ctx, node: *const Node, s: i32) !void {
@@ -546,6 +712,7 @@ fn statements(ctx: *Ctx, node: *const Node, s: i32, base: i32) !void {
         else => false,
     } else false;
     var target: ?i32 = if (ctx.rules.indent_bodies) base + 2 else null;
+    const deeper = if (!sections and !in_if) modifierLead(ctx, node) else 0;
     var first = true;
     for (node.children.items) |ch| {
         const f = firstLive(ch);
@@ -553,6 +720,11 @@ fn statements(ctx: *Ctx, node: *const Node, s: i32, base: i32) !void {
             try visit(ctx, ch, s, null);
             continue;
         }
+        if (deeper > 0) if (target) |tg| {
+            const bare = ch.kind == c.PM_CALL_NODE and blanklines.isModifier(ch);
+            try visitPlaced(ctx, ch, if (bare) tg else tg + deeper, s);
+            continue;
+        };
         const modifier = (sections or in_if) and ch.kind == c.PM_CALL_NODE and blanklines.isModifier(ch) and f.?.lineEnd() == f.?.after();
         if (modifier) {
             if (first and target != null) {
@@ -578,6 +750,38 @@ fn statements(ctx: *Ctx, node: *const Node, s: i32, base: i32) !void {
     }
 }
 
+/// How far a block body that opens with `private` has the rest indented past
+/// it, all at one column; RuboCop leaves such a body as it is.
+fn modifierLead(ctx: *Ctx, node: *const Node) i32 {
+    // Only in `Class.new do`, `Module.new {` and the like; elsewhere it
+    // gets lined up.
+    const owner = node.parent orelse return 0;
+    if (owner.kind != c.PM_BLOCK_NODE) return 0;
+    const call = owner.parent orelse return 0;
+    if (call.kind != c.PM_CALL_NODE or !std.mem.eql(u8, call.value, "new")) return 0;
+    const recv = call.child(as(c.pm_call_node_t, call).receiver) orelse return 0;
+    if (recv.kind != c.PM_CONSTANT_READ_NODE) return 0;
+    if (!std.mem.eql(u8, recv.value, "Class") and !std.mem.eql(u8, recv.value, "Module") and !std.mem.eql(u8, recv.value, "Struct")) return 0;
+    const items = node.children.items;
+    if (items.len < 2) return 0;
+    if (items[0].kind != c.PM_CALL_NODE or !blanklines.isModifier(items[0])) return 0;
+    const m = firstLive(items[0]) orelse return 0;
+    var col: ?u32 = null;
+    for (items[1..]) |ch| {
+        if (ch.kind == c.PM_CALL_NODE and blanklines.isModifier(ch)) {
+            const x = firstLive(ch) orelse return 0;
+            if (x.col != m.col) return 0;
+            continue;
+        }
+        const f = firstLive(ch) orelse return 0;
+        if (!ctx.startsLine(f)) return 0;
+        if (col) |cc| if (cc != f.col) return 0;
+        col = f.col;
+    }
+    const cc = col orelse return 0;
+    return if (cc > m.col) @intCast(cc - m.col) else 0;
+}
+
 fn isCloser(tok: *const Token) bool {
     return switch (tok.kind) {
         c.PM_TOKEN_KEYWORD_END, c.PM_TOKEN_PARENTHESIS_RIGHT, c.PM_TOKEN_BRACE_RIGHT, c.PM_TOKEN_BRACKET_RIGHT => true,
@@ -601,7 +805,12 @@ fn comments(ctx: *Ctx) void {
         if (tok.kind != c.PM_TOKEN_COMMENT) continue;
         var next = l + 1;
         while (next < lines.count() and (lines.kind(next) == .blank or lines.kind(next) == .comment)) next += 1;
-        if (next >= lines.count() or lines.kind(next) != .code) continue;
+        // The file's last lines: at the left edge.
+        if (next >= lines.count()) {
+            ctx.shift[l] = -ctx.width[l];
+            continue;
+        }
+        if (lines.kind(next) != .code) continue;
         const code = ctx.start[next] orelse continue;
         const now = ctx.width[l] + (ctx.shift[l] orelse 0);
         var target = ctx.width[next] + (ctx.shift[next] orelse 0);

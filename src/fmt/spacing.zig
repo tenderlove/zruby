@@ -17,7 +17,11 @@ pub fn run(t: *Tree, rules: Rules, lines: *const Lines) !void {
         switch (x.kind) {
             c.PM_TOKEN_COMMA => if (rules.space_comma) comma(x),
             c.PM_TOKEN_LABEL, c.PM_TOKEN_LABEL_END => if (rules.space_comma) label(x),
-            c.PM_TOKEN_SEMICOLON => if (rules.space_semicolon) spaceAfter(x),
+            c.PM_TOKEN_SEMICOLON => {
+                if (rules.space_semicolon) spaceAfter(x);
+                if (rules.tight_spacing) noSpace(x);
+            },
+            c.PM_TOKEN_EMBEXPR_BEGIN => if (rules.tight_spacing) interpolation(x),
             c.PM_TOKEN_COMMENT => if (rules.space_comment) try comment(t, x, rules.rbs_comments),
             c.PM_TOKEN_PARENTHESIS_LEFT,
             c.PM_TOKEN_PARENTHESIS_LEFT_GROUPING,
@@ -28,6 +32,41 @@ pub fn run(t: *Tree, rules: Rules, lines: *const Lines) !void {
         }
     }
     try walk(t, rules, lines, t.root);
+    if (rules.tight_spacing) continuations(t);
+}
+
+/// `x +\` → `x + \`: one space before a line continuation.
+fn continuations(t: *Tree) void {
+    var tok = t.head;
+    while (tok) |x| : (tok = x.next) {
+        if (x.deleted) continue;
+        const i = std.mem.indexOfScalar(u8, x.gap, '\\') orelse continue;
+        const p = x.previous() orelse continue;
+        if (p.endsLine()) continue;
+        if (i == 1 and x.gap[0] == ' ') continue;
+        x.gap = std.mem.concat(t.arena, u8, &.{ " ", x.gap[i..] }) catch return;
+    }
+}
+
+/// `#{ x }` → `#{x}` on one line.
+fn interpolation(open: *Token) void {
+    var depth: usize = 0;
+    var tok = open.after();
+    var close: ?*Token = null;
+    while (tok) |x| : (tok = x.after()) {
+        if (x.kind == c.PM_TOKEN_EMBEXPR_BEGIN) depth += 1;
+        if (x.kind == c.PM_TOKEN_EMBEXPR_END) {
+            if (depth == 0) {
+                close = x;
+                break;
+            }
+            depth -= 1;
+        }
+    }
+    const cl = close orelse return;
+    if (!open.sameLine(cl)) return;
+    noSpaceAfter(open);
+    noSpace(cl);
 }
 
 /// More than one space between tokens becomes one; indentation and the space
@@ -37,31 +76,8 @@ pub fn extraSpacing(t: *Tree) void {
     while (tok) |x| : (tok = x.next) {
         if (x.deleted or x.gap.len < 2 or x.kind == c.PM_TOKEN_COMMENT) continue;
         if (!x.hasFreeGap() or x.isLineEnd()) continue;
-        if (inKeywordPairs(x)) continue;
         x.gap = " ";
     }
-}
-
-/// Whether the gap before `tok` is between a key and its value in braceless
-/// keyword arguments over several lines, which may be laid out as a table.
-fn inKeywordPairs(tok: *const Token) bool {
-    const p = tok.previous() orelse return false;
-    const sep = if (tok.kind == c.PM_TOKEN_EQUAL_GREATER) tok else p;
-    switch (sep.kind) {
-        c.PM_TOKEN_EQUAL_GREATER, c.PM_TOKEN_LABEL, c.PM_TOKEN_LABEL_END => {},
-        else => return false,
-    }
-    var n: ?*const Node = sep.node;
-    while (n) |x| : (n = x.parent) {
-        if (x.kind == c.PM_ASSOC_NODE) {
-            const h = x.parent orelse return false;
-            if (h.kind != c.PM_KEYWORD_HASH_NODE) return false;
-            const f = h.firstLive() orelse return false;
-            const l = h.lastLive() orelse return false;
-            return !f.sameLine(l);
-        }
-    }
-    return false;
 }
 
 fn walk(t: *Tree, rules: Rules, lines: *const Lines, node: *Node) !void {
@@ -90,6 +106,53 @@ fn walk(t: *Tree, rules: Rules, lines: *const Lines, node: *Node) !void {
         c.PM_HASH_NODE, c.PM_HASH_PATTERN_NODE => if (rules.space_braces) hashBraces(node, rules.hash_inside == .space),
         c.PM_BLOCK_PARAMETERS_NODE => if (rules.block_params) blockParams(t, node),
         c.PM_OPTIONAL_PARAMETER_NODE => if (rules.space_default) defaultEquals(t, node),
+        else => {},
+    }
+    if (rules.tight_spacing) tight(t, node);
+}
+
+/// The spaces Standard removes: `def foo (a)`, `! x`, `a . b`, `A:: B`,
+/// `%w( a )`, `1 .. 2`.
+fn tight(t: *Tree, node: *Node) void {
+    switch (node.kind) {
+        c.PM_DEF_NODE => {
+            const d: *const c.pm_def_node_t = @ptrCast(@alignCast(node.pm.?));
+            if (t.atLoc(d.lparen_loc)) |open| noSpace(open);
+        },
+        c.PM_CALL_NODE => {
+            const call: *const c.pm_call_node_t = @ptrCast(@alignCast(node.pm.?));
+            if (std.mem.eql(u8, node.value, "!") and call.message_loc.length == 1 and call.receiver != null) {
+                if (t.atLoc(call.message_loc)) |bang| noSpaceAfter(bang);
+            }
+            const op = t.atLoc(call.call_operator_loc) orelse return;
+            if (!std.mem.eql(u8, op.text, "::")) noSpace(op);
+            noSpaceAfter(op);
+        },
+        c.PM_CONSTANT_PATH_NODE => {
+            const cp: *const c.pm_constant_path_node_t = @ptrCast(@alignCast(node.pm.?));
+            if (t.atLoc(cp.delimiter_loc)) |op| noSpaceAfter(op);
+        },
+        c.PM_RANGE_NODE, c.PM_FLIP_FLOP_NODE => {
+            const r: *const c.pm_range_node_t = @ptrCast(@alignCast(node.pm.?));
+            const op = t.atLoc(r.operator_loc) orelse return;
+            if (r.left != null) noSpace(op);
+            if (r.right != null) noSpaceAfter(op);
+        },
+        c.PM_ARRAY_NODE => {
+            const a: *const c.pm_array_node_t = @ptrCast(@alignCast(node.pm.?));
+            const open = t.atLoc(a.opening_loc) orelse return;
+            const close = t.atLoc(a.closing_loc) orelse return;
+            if (open.text.len < 3 or open.text[0] != '%') return;
+            // Over several lines the edges keep their space.
+            if (std.mem.indexOfScalar(u8, t.src[node.start..node.end], '\n') != null) return;
+            // The separators at the edges, when they're only spaces.
+            for ([_]?*Token{ open.after(), close.previous() }) |sep| {
+                const x = sep orelse continue;
+                if (x == close or x.kind != c.PM_TOKEN_WORDS_SEP) continue;
+                if (std.mem.indexOfAny(u8, x.text, "\n\\") != null) continue;
+                x.deleted = true;
+            }
+        },
         else => {},
     }
 }

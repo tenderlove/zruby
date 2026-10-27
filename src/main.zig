@@ -159,8 +159,8 @@ fn runFmt(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterator) 
         const src = try in.interface.allocRemaining(gpa, .unlimited);
         defer gpa.free(src);
         const formatted = fmt.format(gpa, src, options) catch |err| switch (err) {
-            error.SyntaxError => {
-                try err_out.interface.writeAll("zruby fmt: <stdin>: syntax error\n");
+            error.SyntaxError, error.RewriteBroke => {
+                try err_out.interface.writeAll(if (err == error.SyntaxError) "zruby fmt: <stdin>: syntax error\n" else "zruby fmt: <stdin>: a formatting rule broke the code (a zruby fmt bug)\n");
                 try err_out.interface.flush();
                 std.process.exit(1);
             },
@@ -198,6 +198,11 @@ fn runFmt(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterator) 
         const formatted = fmt.format(gpa, src, options) catch |err| switch (err) {
             error.SyntaxError => {
                 try err_out.interface.print("zruby fmt: {s}: syntax error\n", .{path});
+                failed = true;
+                continue;
+            },
+            error.RewriteBroke => {
+                try err_out.interface.print("zruby fmt: {s}: a formatting rule broke the code (a zruby fmt bug); left unchanged\n", .{path});
                 failed = true;
                 continue;
             },

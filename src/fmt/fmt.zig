@@ -10,6 +10,7 @@ const std = @import("std");
 const tree = @import("tree.zig");
 const printer = @import("print.zig");
 const style = @import("style.zig");
+const breaks = @import("breaks.zig");
 const layout = @import("layout.zig");
 const Rules = @import("rules.zig").Rules;
 
@@ -28,7 +29,7 @@ pub const Style = enum {
     rails_core,
 };
 
-pub const Error = error{ SyntaxError, OutOfMemory, ConflictingOptions };
+pub const Error = error{ SyntaxError, OutOfMemory, ConflictingOptions, RewriteBroke, RewriteChanged };
 
 /// `src` formatted, owned by the caller.
 pub fn format(gpa: std.mem.Allocator, src: []const u8, options: Options) Error![]u8 {
@@ -41,14 +42,45 @@ pub fn format(gpa: std.mem.Allocator, src: []const u8, options: Options) Error![
     var t = try tree.build(arena, src);
     defer t.deinit();
     var out: std.ArrayList(u8) = .empty;
-    try rewrite(&t, options);
+    try rewrite(arena, &t, options, null);
     try printer.print(arena, &t, &out);
     return gpa.dupe(u8, out.items);
 }
 
-fn rewrite(t: *tree.Tree, options: Options) !void {
+/// Print a rewrite that doesn't parse, when chasing a broken rule.
+const debug_rewrites = false;
+
+/// With `check`, a round's rebuild must parse back to the tree the round left,
+/// what rules marked rewritten aside; the first difference lands in `check`.
+fn rewrite(arena: std.mem.Allocator, t: *tree.Tree, options: Options, check: ?*?[2]*const tree.Node) !void {
     const rules = Rules.of(options);
-    try style.run(t, rules);
+    // Rules that rebuild structure, or break lines other rules look at, ask
+    // for a rebuild: the tree is rebuilt from its print and the rules run
+    // again, until none asks.
+    var rounds: usize = 0;
+    while (true) {
+        try style.run(t, rules);
+        try breaks.run(t, rules);
+        if (!t.rebuild or rounds == 8) break;
+        rounds += 1;
+        t.settle();
+        var out: std.ArrayList(u8) = .empty;
+        try printer.print(arena, t, &out);
+        // A rule's rewrite that doesn't parse is a formatter bug.
+        const next = tree.build(arena, out.items) catch |err| switch (err) {
+            error.SyntaxError => {
+                if (debug_rewrites) std.debug.print("{s}\n", .{out.items});
+                return error.RewriteBroke;
+            },
+            else => return err,
+        };
+        if (check) |d| if (tree.firstDifference(t.root, next.root)) |diff| {
+            d.* = diff;
+            return error.RewriteChanged;
+        };
+        t.deinit();
+        t.* = next;
+    }
     t.settle();
     try layout.run(t, rules);
 }
@@ -62,7 +94,13 @@ pub fn verify(gpa: std.mem.Allocator, src: []const u8, options: Options) Error!?
 
     var t = try tree.build(arena, src);
     defer t.deinit();
-    try rewrite(&t, options);
+    const comments = try commentsOf(arena, &t);
+    var changed: ?[2]*const tree.Node = null;
+    rewrite(arena, &t, options, &changed) catch |err| switch (err) {
+        error.RewriteBroke => return try gpa.dupe(u8, "a rule rewrote the code into something that doesn't parse"),
+        error.RewriteChanged => return try differ(gpa, "a round's rewrites changed the tree", changed.?),
+        else => return err,
+    };
     var out: std.ArrayList(u8) = .empty;
     try printer.print(arena, &t, &out);
     var again = tree.build(arena, out.items) catch |err| switch (err) {
@@ -70,8 +108,34 @@ pub fn verify(gpa: std.mem.Allocator, src: []const u8, options: Options) Error!?
         else => return err,
     };
     defer again.deinit();
+    // Every comment with something to say survives, wherever it moved.
+    var left = try commentsOf(arena, &again);
+    for (comments) |cm| {
+        const i = for (left, 0..) |x, i| {
+            if (std.mem.eql(u8, x, cm)) break i;
+        } else return try std.fmt.allocPrint(gpa, "a comment went missing: {s}", .{cm});
+        left[i] = "";
+    }
     const d = tree.firstDifference(t.root, again.root) orelse return null;
-    return try std.fmt.allocPrint(gpa, "trees differ at offset {d}: kind {d} flags {x} \"{s}\" {d} children vs kind {d} flags {x} \"{s}\" {d} children", .{
+    return try differ(gpa, "trees differ", d);
+}
+
+/// The text of each comment, its `#` and spacing aside; empty ones are left
+/// out, a rule removing those.
+fn commentsOf(arena: std.mem.Allocator, t: *const tree.Tree) ![][]const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    var tok = t.head;
+    while (tok) |x| : (tok = x.next) {
+        if (x.deleted or x.kind != @import("prism_c").PM_TOKEN_COMMENT) continue;
+        const text = std.mem.trim(u8, std.mem.trimStart(u8, x.text, "#"), " \t\r\n");
+        if (text.len > 0) try list.append(arena, text);
+    }
+    return list.items;
+}
+
+fn differ(gpa: std.mem.Allocator, what: []const u8, d: [2]*const tree.Node) ![]u8 {
+    return try std.fmt.allocPrint(gpa, "{s} at offset {d}: kind {d} flags {x} \"{s}\" {d} children vs kind {d} flags {x} \"{s}\" {d} children", .{
+        what,
         d[0].start,
         d[0].kind,
         d[0].flags,
@@ -87,6 +151,8 @@ pub fn verify(gpa: std.mem.Allocator, src: []const u8, options: Options) Error!?
 // --- Tests ----------------------------------------------------------------------
 
 const testing = std.testing;
+const core: Options = .{ .style = .rails_core };
+const omakase: Options = .{ .style = .rails };
 
 /// Printing `src`'s tree gives `src` back, and parsing that gives the same tree.
 fn expectRoundTrip(src: []const u8) !void {
@@ -176,14 +242,11 @@ test "one newline ends the file" {
 
 test "empty parentheses go from defs and calls" {
     try expectFormat(.{}, "def foo()\nend\n", "def foo\nend\n");
-    try expectFormat(.{}, "def foo() = 1\ndef bar(); end\ndef baz() end\n", "def foo = 1\ndef bar; end\ndef baz() end\n");
+    try expectFormat(omakase, "def foo() = 1\ndef bar(); end\ndef baz() end\n", "def foo = 1\ndef bar; end\ndef baz() end\n");
     try expectFormat(.{}, "foo()\nx.bar()\n", "foo\nx.bar\n");
-    try expectFormat(.{}, "foo = 1\nfoo()\nFoo()\nx.()\n", "foo = 1\nfoo()\nFoo()\nx.()\n");
+    try expectFormat(.{}, "foo = 1\nfoo()\nFoo()\nx.()\n", "foo = 1\nfoo()\nFoo()\nx.call\n");
     try expectFormat(.{ .style = .rails }, "foo()\n", "foo()\n");
 }
-
-const core: Options = .{ .style = .rails_core };
-const omakase: Options = .{ .style = .rails };
 
 test "spacing around commas, colons, semicolons, comments and keywords" {
     try expectFormat(core, "foo(a ,b)\nh = { a:1 }\nx = 1;y\n#c\nx = 1#d\n", "# frozen_string_literal: true\n\nfoo(a, b)\nh = { a: 1 }\nx = 1; y\n# c\nx = 1 # d\n");
@@ -203,7 +266,7 @@ test "spacing inside brackets, braces and parens" {
 
 test "blank lines around bodies and access modifiers" {
     try expectFormat(core, "class A\n\n  def a; end\n  private\n\n  def b; end\n\nend\n", "# frozen_string_literal: true\n\nclass A\n  def a; end\n\n  private\n    def b; end\nend\n");
-    try expectFormat(.{}, "class A\n  def a; end\n  private\n  def b; end\nend\nx = 1\n\n\n\ny = 2\n", "class A\n  def a; end\n\n  private\n\n  def b; end\nend\nx = 1\n\ny = 2\n");
+    try expectFormat(.{}, "class A\n  def a; end\n  private\n  def b; end\nend\nx = 1\n\n\n\ny = 2\n", "class A\n  def a\n  end\n\n  private\n\n  def b\n  end\nend\nx = 1\n\ny = 2\n");
 }
 
 test "indentation of bodies, ends and comments" {
@@ -226,3 +289,30 @@ test "style rewrites" {
 test "--tlo drops the parentheses Ruby doesn't need" {
     try expectFormat(.{ .tlo = true }, "def foo(a, b = 1)\n  bar(a)\n  x = baz(a)\n  puts(-1)\n  Integer(x)\n  each(a) { }\nend\ndef q(*)\nend\n", "# frozen_string_literal: true\n\ndef foo a, b = 1\n  bar a\n  x = baz(a)\n  puts(-1)\n  Integer(x)\n  each(a) {}\nend\n\ndef q(*)\nend\n");
 }
+
+test "Standard: tight spacing and blank lines" {
+    try expectFormat(.{}, "\n\n  def foo (a)\nend\ny = ! x\nz = a . b\nr = 1 .. 2\ns = \"#{ x }\"\nv = %w( a b )\nt = 1 +\\\n  2\n", "def foo(a)\nend\ny = !x\nz = a.b\nr = 1..2\ns = \"#{x}\"\nv = %w[a b]\nt = 1 +\n  2\n");
+    try expectFormat(.{}, "begin\n\n  x\n\nrescue\n\n  y\nend\nfoo(\n  a,\n\n  b\n)\nclass A\n  include B\n  def x; end\nend\n", "begin\n  x\nrescue\n  y\nend\nfoo(\n  a,\n  b\n)\nclass A\n  include B\n\n  def x\n  end\nend\n");
+}
+
+test "Standard: line breaks" {
+    try expectFormat(.{}, "#\nx = 1 #\nif\n  x\nthen y end\nfoo do |x| y\n  z end\n", "x = 1\nif x\nthen y end\nfoo do |x|\n  y\n  z\nend\n");
+    try expectFormat(.{}, "def save; @id = 1; @post_id = 1 end\nfoo { @t = 1; render }\n", "def save\n  @id = 1\n  @post_id = 1\nend\nfoo {\n  @t = 1\n  render\n}\n");
+    try expectFormat(.{}, "x = [1,\n  2\n]\ny = [\n  1,\n  2]\nq = foo.\n  bar\n", "x = [1,\n  2]\ny = [\n  1,\n  2\n]\nq = foo\n  .bar\n");
+}
+
+test "Standard: continuation lines" {
+    try expectFormat(.{}, "foo(a,\n    b)\nx = [1,\n     2]\nh = {a: 1,\n  b: 2}\nq = foo\n      .bar\nr = a +\n      b\ns =\n      1\ndef n(a,\n      b)\nend\nif a &&\nb\n  1\nend\n", "foo(a,\n  b)\nx = [1,\n  2]\nh = {a: 1,\n     b: 2}\nq = foo\n  .bar\nr = a +\n  b\ns =\n  1\ndef n(a,\n  b)\nend\nif a &&\n    b\n  1\nend\n");
+}
+
+test "Standard: heredoc bodies" {
+    try expectFormat(.{}, "def a\n  x = <<-E\nfoo\n  bar\nE\n  y = <<~E\n        z\n  E\n  w = <<-E\n    kept\n  E\nend\n", "def a\n  x = <<~E\n    foo\n      bar\n  E\n  y = <<~E\n    z\n  E\n  w = <<-E\n    kept\n  E\nend\n");
+}
+
+test "Standard: style rewrites" {
+    try expectFormat(.{}, "class A\n  def a; 1; end\n  alias f a\n  alias $new $old\nend\n", "class A\n  def a\n    1\n  end\n  alias_method :f, :a\n  alias $new $old\nend\n");
+    try expectFormat(.{}, "x = \"#{'a'}\"\ny = \"a\\'b\\-c\"\nw = %Q(a)\nn = 0755\ns = :'foo'\n", "x = \"a\"\ny = \"a'b-c\"\nw = \"a\"\nn = 0o755\ns = :foo\n");
+    try expectFormat(.{}, "foo rescue nil\nt = a > b ? a : b\nt3 = (a) ? b : c\nif a\n  x = 1\nelse\n  x = 2\nend\n", "begin\n  foo\nrescue\n  nil\nend\nt = (a > b) ? a : b\nt3 = a ? b : c\nx = if a\n  1\nelse\n  2\nend\n");
+    try expectFormat(.{}, "class B\n  def m\n    self.foo\n    self.bar = 1\n    self.class\n    self[1]\n  end\nend\n", "class B\n  def m\n    foo\n    self.bar = 1\n    self.class\n    self[1]\n  end\nend\n");
+}
+
