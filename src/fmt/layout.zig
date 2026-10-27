@@ -18,7 +18,7 @@ pub fn run(t: *Tree, rules: Rules) !void {
     const lines = try Lines.init(t.arena, t);
     try spacing.run(t, rules, &lines);
     if (rules.space_operators) try operators.run(t, &lines);
-    if (rules.extra_spacing) spacing.extraSpacing(t);
+    if (rules.extra_spacing) try spacing.extraSpacing(t);
     try blanklines.run(t, rules);
     // Spacing and blank lines moved tokens: indentation reads them afresh.
     const now = try Lines.init(t.arena, t);

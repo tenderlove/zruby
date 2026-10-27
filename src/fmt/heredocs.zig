@@ -26,7 +26,9 @@ fn heredoc(t: *Tree, node: *Node) !void {
     const all = t.src[start..node.body_end];
     const end: u32 = start + @as(u32, @intCast((std.mem.lastIndexOfScalar(u8, all[0 .. all.len - 1], '\n') orelse return) + 1));
     const body = t.src[start..end];
-    if (std.mem.indexOfScalar(u8, body, '\t') != null or std.mem.indexOf(u8, body, "\\\n") != null) return;
+    // `\` ends a line only where the heredoc interpolates, not in `<<'X'`.
+    const literal = std.mem.indexOfScalar(u8, open.text, '\'') != null;
+    if (std.mem.indexOfScalar(u8, body, '\t') != null or (!literal and std.mem.indexOf(u8, body, "\\\n") != null)) return;
     var min: usize = std.math.maxInt(usize);
     var it = std.mem.splitScalar(u8, body[0 .. body.len - 1], '\n');
     while (it.next()) |line| {

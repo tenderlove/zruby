@@ -50,6 +50,16 @@ pub fn visit(t: *Tree, rules: Rules, node: *Node) !void {
         try nonNilCheck(t, node);
         try callerRange(t, node);
         try dirConstant(t, node);
+        redundantFreeze(t, node);
+        printCoercion(t, node);
+        try bindCall(t, node);
+        try monotonicTime(t, node);
+        reverseEach(t, node);
+        try reverseFirst(t, node);
+        try nestedDirname(t, node);
+        try flatMap(t, node);
+        try defaultParser(t, node);
+        try stringNew(t, node);
         try openssl(t, node);
         try nestedParenthesizedCalls(t, node);
     }
@@ -144,6 +154,12 @@ pub fn plainSymbol(s: []const u8) bool {
     if (s.len == 0) return false;
     const yes = c.PM_STRING_QUERY_TRUE;
     if (c.pm_string_query_method_name(s.ptr, s.len, "UTF-8") == yes) return true;
+    // `$!`, `$0`, `$~`: the special globals.
+    if (s.len == 2 and s[0] == '$' and std.mem.indexOfScalar(u8, "!@~=/\\,;.<>_0*$?:\"&`'+", s[1]) != null) return true;
+    if (s.len >= 2 and s[0] == '$' and std.ascii.isDigit(s[1])) {
+        for (s[1..]) |ch| if (!std.ascii.isDigit(ch)) return false;
+        return s[1] != '0';
+    }
     if (s[0] == '@' or s[0] == '$') {
         const rest = std.mem.trimStart(u8, s, "@$");
         return rest.len > 0 and c.pm_string_query_local(rest.ptr, rest.len, "UTF-8") == yes or
@@ -198,6 +214,8 @@ fn stringArguments(t: *Tree, node: *Node) !void {
     if (!eql(open.text, "/") or !eql(close.text, "/")) return;
     const content = t.src[re.content_loc.start..][0..re.content_loc.length];
     var out: std.ArrayList(u8) = .empty;
+    // The characters themselves, for single quotes; null after a `\n`.
+    var plain: ?std.ArrayList(u8) = .empty;
     try out.append(t.arena, '"');
     var i: usize = 0;
     while (i < content.len) : (i += 1) {
@@ -209,6 +227,7 @@ fn stringArguments(t: *Tree, node: *Node) !void {
             const e = content[i + 1];
             if (std.mem.indexOfScalar(u8, "ntrfvae", e) != null) {
                 try out.appendSlice(t.arena, content[i .. i + 2]);
+                plain = null;
                 i += 1;
                 continue;
             }
@@ -216,14 +235,26 @@ fn stringArguments(t: *Tree, node: *Node) !void {
             i += 1;
             if (e == '"' or e == '\\' or e == '#') try out.append(t.arena, '\\');
             try out.append(t.arena, e);
+            if (plain) |*p| try p.append(t.arena, e);
             continue;
         }
         if (std.mem.indexOfScalar(u8, ".*+?()[]{}|^$", ch) != null) return;
         if (ch == '"' or ch == '#') try out.append(t.arena, '\\');
         try out.append(t.arena, ch);
+        if (plain) |*p| try p.append(t.arena, ch);
     }
-    if (content.len == 0) return;
+    // `split(//)`: every character.
+    if (content.len == 0) {
+        if (!eql(node.value, "split")) return;
+        _ = t.rewrite(arg, "\"\"");
+        return;
+    }
     try out.append(t.arena, '"');
+    // `/a "b"/` → `'a "b"'`, as the quotes rule would have it.
+    if (plain) |p| if (std.mem.indexOfScalar(u8, p.items, '"') != null and std.mem.indexOfAny(u8, p.items, "\\'") == null) {
+        _ = t.rewrite(arg, try std.mem.concat(t.arena, u8, &.{ "'", p.items, "'" }));
+        return;
+    };
     _ = t.rewrite(arg, out.items);
 }
 
@@ -388,7 +419,8 @@ fn emptyLiteral(t: *Tree, node: *Node) !void {
         else => return,
     };
     const lit: []const u8 = if (eql(name, "Hash")) "{}" else if (eql(name, "Array")) "[]" else if (eql(name, "String")) blk: {
-        if (std.mem.indexOf(u8, t.src[0..@min(t.src.len, 2000)], "frozen_string_literal: true") != null) return;
+        const head = t.src[0..@min(t.src.len, 2000)];
+        if (std.mem.indexOf(u8, head, "frozen_string_literal: true") != null or std.mem.indexOf(u8, head, "frozen-string-literal: true") != null) return;
         break :blk "\"\"";
     } else return;
     if (!t.rewrite(node, lit)) return;
@@ -502,7 +534,8 @@ fn bigDecimal(t: *Tree, node: *Node) !void {
     } else if (f.kind == c.PM_STRING_NODE) {
         // `BigDecimal("1")` → `BigDecimal(1)`: integers are exact either way.
         const v = f.value;
-        const digits = std.mem.trimStart(u8, v, "-");
+        // Not negative ones: RuboCop leaves `"-1"`.
+        const digits = v;
         if (digits.len == 0 or digits.len > 15) return;
         for (digits) |ch| if (!std.ascii.isDigit(ch)) return;
         _ = t.rewrite(f, v);
@@ -555,6 +588,8 @@ fn evalLocation(t: *Tree, node: *Node) !void {
     }
     const file_text = try t.textOf(a[1]) orelse return;
     const line_text = try t.textOf(a[2]) orelse return;
+    // `ln` computed before: RuboCop leaves a line held in a variable.
+    if (a[2].kind == c.PM_LOCAL_VARIABLE_READ_NODE or a[2].kind == c.PM_INSTANCE_VARIABLE_READ_NODE) return;
     if (!eql(file_text, "__FILE__")) _ = t.rewrite(a[1], "__FILE__");
     if (!eql(line_text, line)) _ = t.rewrite(a[2], line);
 }
@@ -583,6 +618,20 @@ fn compareWithBlock(t: *Tree, node: *Node) !void {
     const args = cmp.child(cc.arguments) orelse return;
     if (args.children.items.len != 1) return;
     const right = args.children.items[0];
+    // `a[0] <=> b[0]` → `sort_by { |a| a[0] }`.
+    if (left.kind == c.PM_CALL_NODE and right.kind == c.PM_CALL_NODE and eql(left.value, "[]") and eql(right.value, "[]")) {
+        const lc = as(c.pm_call_node_t, left);
+        const rc = as(c.pm_call_node_t, right);
+        if (!reads(left.child(lc.receiver) orelse return, pa) or !reads(right.child(rc.receiver) orelse return, pb)) return;
+        const li = try t.textOf(left.child(lc.arguments) orelse return) orelse return;
+        const ri = try t.textOf(right.child(rc.arguments) orelse return) orelse return;
+        if (!eql(li, ri)) return;
+        const recv = try t.textOf(node.child(call.receiver) orelse return) orelse return;
+        const bang = name[name.len - 1] == '!';
+        const base = name[0 .. name.len - @intFromBool(bang)];
+        _ = t.rewrite(node, try std.mem.concat(t.arena, u8, &.{ recv, ".", base, if (bang) "_by! { |" else "_by { |", pa, "| ", pa, "[", li, "] }" }));
+        return;
+    }
     for ([_]*const Node{ left, right }, [_][]const u8{ pa, pb }) |side, param| {
         if (side.kind != c.PM_CALL_NODE) return;
         const sc = as(c.pm_call_node_t, side);
@@ -608,7 +657,12 @@ fn stringReplacement(t: *Tree, node: *Node) !void {
     const from = args.children.items[0];
     const to = args.children.items[1];
     if (from.kind != c.PM_STRING_NODE or to.kind != c.PM_STRING_NODE) return;
-    if (from.value.len != 1 or to.value.len > 1) return;
+    const chars = struct {
+        fn f(v: []const u8) usize {
+            return std.unicode.utf8CountCodepoints(v) catch 99;
+        }
+    }.f;
+    if (chars(from.value) != 1 or chars(to.value) > 1) return;
     const recv = try t.textOf(node.child(call.receiver) orelse return) orelse return;
     const dot = (t.atLoc(call.call_operator_loc) orelse return).text;
     const f = try t.textOf(from) orelse return;
@@ -683,7 +737,7 @@ fn fileReadWrite(t: *Tree, node: *Node) !void {
         const wa = inner.child(ic.arguments) orelse return;
         if (wa.children.items.len != 1) return;
         const m: []const u8 = if (eql(mode, "w")) "write" else if (eql(mode, "wb")) "binwrite" else return;
-        const data = try t.textOf(wa.children.items[0]) orelse return;
+        const data = try t.textOf(wa.children.items[0]) orelse return heredocWrite(t, node, o.path, wa.children.items[0], block, m);
         _ = t.rewrite(node, try std.mem.concat(t.arena, u8, &.{ "File.", m, "(", path, ", ", data, ")" }));
     }
 }
@@ -756,7 +810,7 @@ fn groupedExpression(t: *Tree, node: *Node) void {
 /// `"#{a}b".to_sym` → `:"#{a}b"`, `"ab".to_sym` → `:ab`.
 fn toSym(t: *Tree, node: *Node) !void {
     const call = as(c.pm_call_node_t, node);
-    if (!eql(node.value, "to_sym") or call.arguments != null or call.block != null) return;
+    if ((!eql(node.value, "to_sym") and !eql(node.value, "intern")) or call.arguments != null or call.block != null) return;
     const recv = node.child(call.receiver) orelse return;
     if (recv.kind != c.PM_STRING_NODE and recv.kind != c.PM_INTERPOLATED_STRING_NODE) return;
     // `"a" "b"`, adjacent strings, have no quotes of their own: one symbol
@@ -912,6 +966,9 @@ fn openssl(t: *Tree, node: *Node) !void {
 fn attr(t: *Tree, node: *Node) void {
     const call = as(c.pm_call_node_t, node);
     if (!eql(node.value, "attr") or call.receiver != null) return;
+    // In a class or module body, not a block.
+    const owner = if (node.parent) |st| st.parent else null;
+    if (owner == null or (owner.?.kind != c.PM_CLASS_NODE and owner.?.kind != c.PM_MODULE_NODE and owner.?.kind != c.PM_SINGLETON_CLASS_NODE)) return;
     const args = node.child(call.arguments) orelse return;
     const items = args.children.items;
     if (items.len == 0) return;
@@ -953,7 +1010,10 @@ fn notKeyword(t: *Tree, node: *Node) !void {
         return;
     }
     const text = try t.textOf(r) orelse return;
-    _ = t.rewrite(node, if (primary(r)) try std.mem.concat(a, u8, &.{ "!", text }) else try std.mem.concat(a, u8, &.{ "!(", text, ")" }));
+    // A command, `not a.b c`, reads the same after `!`.
+    const command = r.kind == c.PM_CALL_NODE and as(c.pm_call_node_t, r).opening_loc.length == 0 and as(c.pm_call_node_t, r).arguments != null and
+        r.value.len > 0 and std.ascii.isAlphabetic(r.value[0]);
+    _ = t.rewrite(node, if (primary(r) or command) try std.mem.concat(a, u8, &.{ "!", text }) else try std.mem.concat(a, u8, &.{ "!(", text, ")" }));
 }
 
 fn blockParamCount(t: *Tree, block: *Node) ?usize {
@@ -1115,4 +1175,238 @@ fn dirConstant(t: *Tree, node: *Node) !void {
     const file = singleArg(inner) orelse return;
     if (file.kind != c.PM_SOURCE_FILE_NODE) return;
     _ = t.rewrite(node, "__dir__");
+}
+
+/// `File.open(p, "w") { |f| f.write(<<~X) }` → `File.write(p, <<~X)`, by
+/// tokens: the heredoc's body stays where it is.
+fn heredocWrite(t: *Tree, node: *Node, path: *Node, data: *Node, block: *Node, m: []const u8) !void {
+    const call = as(c.pm_call_node_t, node);
+    const path_last = path.lastLive() orelse return;
+    const data_first = data.firstLive() orelse return;
+    const data_last = data.lastLive() orelse return;
+    const end = t.atLoc(as(c.pm_block_node_t, block).closing_loc) orelse return;
+    if (!eql(end.text, "end")) return;
+    const after = end.after();
+    if (after) |a| if (!a.isNewline()) return;
+    // Only heredocs the data opens, on its last line.
+    var bodies: std.ArrayList(*const Node) = .empty;
+    for (t.heredocs) |h| {
+        if (h.start >= node.start and h.start < node.end) {
+            if (h.start < data.start or h.start >= data.end or h.body_start < data_last.pos) return;
+            try bodies.append(t.arena, h);
+        }
+    }
+    const inBody = struct {
+        fn f(list: []const *const Node, tok: *const Token) bool {
+            for (list) |h| if (tok.pos >= h.body_start and tok.pos < h.body_end) return true;
+            return false;
+        }
+    }.f;
+    var y = path_last.next;
+    while (y) |z| : (y = z.next) {
+        if (z == data_first) break;
+        if (!z.deleted and z.kind == c.PM_TOKEN_COMMENT) return;
+    }
+    y = data_last.next;
+    while (y) |z| : (y = z.next) {
+        if (!z.deleted and z.kind == c.PM_TOKEN_COMMENT and !inBody(bodies.items, z)) return;
+        if (z == end) break;
+    }
+    const msg = t.atLoc(call.message_loc) orelse return;
+    msg.text = m;
+    y = path_last.next;
+    while (y) |z| : (y = z.next) {
+        if (z == data_first) break;
+        if (!z.deleted) z.remove();
+    }
+    _ = try t.insertAfter(path_last, c.PM_TOKEN_COMMA, ",", "");
+    data_first.gap = " ";
+    var kept_newline = false;
+    y = data_last.next;
+    while (y) |z| : (y = z.next) {
+        if (!z.deleted and !inBody(bodies.items, z)) {
+            if (!kept_newline and z.isNewline()) {
+                kept_newline = true;
+            } else z.remove();
+        }
+        if (z == end) break;
+    }
+    if (after) |a| a.remove();
+    // `--tlo` may have taken the parentheses already.
+    const bare = if (t.atLoc(call.opening_loc)) |open| open.deleted else false;
+    if (!bare) _ = try t.insertAfter(data_last, c.PM_TOKEN_PARENTHESIS_RIGHT, ")", "");
+    if (call.opening_loc.length == 0) {
+        _ = try t.insertAfter(msg, c.PM_TOKEN_PARENTHESIS_LEFT, "(", "");
+        if (path.firstLive()) |pf| pf.gap = "";
+    }
+    t.changed(node);
+}
+
+fn dropCall(t: *Tree, node: *Node) void {
+    const call = as(c.pm_call_node_t, node);
+    const dot = t.atLoc(call.call_operator_loc) orelse return;
+    if (!eql(dot.text, ".")) return;
+    dot.remove();
+    (t.atLoc(call.message_loc) orelse return).remove();
+    if (t.atLoc(call.opening_loc)) |o| o.remove();
+    if (t.atLoc(call.closing_loc)) |cl| cl.remove();
+    t.changed(node);
+}
+
+fn immutable(t: *const Tree, node: *const Node) bool {
+    return switch (node.kind) {
+        c.PM_INTEGER_NODE, c.PM_FLOAT_NODE, c.PM_RATIONAL_NODE, c.PM_IMAGINARY_NODE, c.PM_SYMBOL_NODE, c.PM_NIL_NODE, c.PM_TRUE_NODE, c.PM_FALSE_NODE => true,
+        // Regexp literals are frozen.
+        c.PM_REGULAR_EXPRESSION_NODE, c.PM_INTERPOLATED_REGULAR_EXPRESSION_NODE => true,
+        c.PM_RANGE_NODE => for (node.children.items) |ch| {
+            if (!immutable(t, ch)) break false;
+        } else true,
+        c.PM_PARENTHESES_NODE => blk: {
+            const st = if (node.children.items.len == 1) node.children.items[0] else break :blk false;
+            break :blk st.children.items.len == 1 and immutable(t, st.children.items[0]);
+        },
+        // Frozen already under the magic comment.
+        c.PM_STRING_NODE => node.flags & c.PM_STRING_FLAGS_FROZEN != 0,
+        else => false,
+    };
+}
+
+/// `1.freeze`, `:a.freeze`, `"s".freeze` under the magic comment → no `freeze`.
+fn redundantFreeze(t: *Tree, node: *Node) void {
+    const call = as(c.pm_call_node_t, node);
+    if (!eql(node.value, "freeze") or call.arguments != null or call.block != null) return;
+    const r = node.child(call.receiver) orelse return;
+    if (!immutable(t, r)) return;
+    dropCall(t, node);
+}
+
+/// `puts x.to_s` → `puts x`.
+fn printCoercion(t: *Tree, node: *Node) void {
+    const call = as(c.pm_call_node_t, node);
+    if (call.receiver != null or (!eql(node.value, "puts") and !eql(node.value, "print"))) return;
+    const args = node.child(call.arguments) orelse return;
+    for (args.children.items) |a| {
+        if (a.kind != c.PM_CALL_NODE or !eql(a.value, "to_s")) continue;
+        const ac = as(c.pm_call_node_t, a);
+        if (ac.arguments != null or ac.block != null or ac.receiver == null) continue;
+        dropCall(t, a);
+    }
+}
+
+/// `m.bind(obj).call(x)` → `m.bind_call(obj, x)`.
+fn bindCall(t: *Tree, node: *Node) !void {
+    const call = as(c.pm_call_node_t, node);
+    if (!eql(node.value, "call") or call.block != null) return;
+    const bind = plainCall(node.child(call.receiver), "bind") orelse return;
+    const bc = as(c.pm_call_node_t, bind);
+    const obj = singleArg(bind) orelse return;
+    const recv = try t.textOf(bind.child(bc.receiver) orelse return) orelse return;
+    const o = try t.textOf(obj) orelse return;
+    const rest = if (node.child(call.arguments)) |a| try t.textOf(a) orelse return else "";
+    const sep: []const u8 = if (rest.len > 0) ", " else "";
+    _ = t.rewrite(node, try std.mem.concat(t.arena, u8, &.{ recv, locText(t, bc.call_operator_loc), "bind_call(", o, sep, rest, ")" }));
+}
+
+/// `Concurrent.monotonic_time` → `Process.clock_gettime(Process::CLOCK_MONOTONIC)`.
+fn monotonicTime(t: *Tree, node: *Node) !void {
+    const call = as(c.pm_call_node_t, node);
+    if (!eql(node.value, "monotonic_time") or call.block != null) return;
+    if (!constNamed(node.child(call.receiver), "Concurrent")) return;
+    var unit: []const u8 = "";
+    if (node.child(call.arguments)) |args| {
+        if (args.children.items.len != 1) return;
+        unit = try std.mem.concat(t.arena, u8, &.{ ", ", try t.textOf(args.children.items[0]) orelse return });
+    }
+    _ = t.rewrite(node, try std.mem.concat(t.arena, u8, &.{ "Process.clock_gettime(Process::CLOCK_MONOTONIC", unit, ")" }));
+}
+
+/// `a.reverse.each` → `a.reverse_each`.
+fn reverseEach(t: *Tree, node: *Node) void {
+    const call = as(c.pm_call_node_t, node);
+    if (!eql(node.value, "each") or call.arguments != null) return;
+    const rev = plainCall(node.child(call.receiver), "reverse") orelse return;
+    const rc = as(c.pm_call_node_t, rev);
+    if (rc.arguments != null or rc.receiver == null) return;
+    const dot = t.atLoc(call.call_operator_loc) orelse return;
+    if (!eql(dot.text, ".")) return;
+    const name = t.atLoc(rc.message_loc) orelse return;
+    name.text = "reverse_each";
+    dot.remove();
+    (t.atLoc(call.message_loc) orelse return).remove();
+    t.changed(node);
+}
+
+/// `a.map { … }.flatten(1)` → `a.flat_map { … }`.
+fn flatMap(t: *Tree, node: *Node) !void {
+    const call = as(c.pm_call_node_t, node);
+    if (!eql(node.value, "flatten") or call.block != null) return;
+    const one = singleArg(node) orelse return;
+    if (one.kind != c.PM_INTEGER_NODE or !eql(one.value, "1")) return;
+    const map = node.child(call.receiver) orelse return;
+    if (map.kind != c.PM_CALL_NODE or (!eql(map.value, "map") and !eql(map.value, "collect"))) return;
+    const mc = as(c.pm_call_node_t, map);
+    const b = map.child(mc.block) orelse return;
+    if (b.kind != c.PM_BLOCK_NODE or mc.arguments != null) return;
+    const name = t.atLoc(mc.message_loc) orelse return;
+    const dot = t.atLoc(call.call_operator_loc) orelse return;
+    name.text = "flat_map";
+    dot.remove();
+    (t.atLoc(call.message_loc) orelse return).remove();
+    if (t.atLoc(call.opening_loc)) |o| o.remove();
+    one.firstLive().?.remove();
+    if (t.atLoc(call.closing_loc)) |cl| cl.remove();
+    t.changed(node);
+}
+
+/// `URI::Parser.new` → `URI::DEFAULT_PARSER`.
+fn defaultParser(t: *Tree, node: *Node) !void {
+    const call = as(c.pm_call_node_t, node);
+    if (!eql(node.value, "new") or call.arguments != null or call.block != null) return;
+    const r = node.child(call.receiver) orelse return;
+    const text = try t.textOf(r) orelse return;
+    if (!eql(text, "URI::Parser") and !eql(text, "::URI::Parser")) return;
+    _ = t.rewrite(node, if (text[0] == ':') "::URI::DEFAULT_PARSER" else "URI::DEFAULT_PARSER");
+}
+
+/// `String.new "a#{b}"` → `"a#{b}"`: an interpolated string is new already.
+fn stringNew(t: *Tree, node: *Node) !void {
+    const call = as(c.pm_call_node_t, node);
+    if (!eql(node.value, "new") or call.block != null) return;
+    if (!constNamed(node.child(call.receiver), "String")) return;
+    const arg = singleArg(node) orelse return;
+    if (arg.kind != c.PM_INTERPOLATED_STRING_NODE) return;
+    _ = t.rewrite(node, try t.textOf(arg) orelse return);
+}
+
+/// `a.reverse.first(2)` → `a.last(2).reverse`, `a.reverse.first` → `a.last`.
+fn reverseFirst(t: *Tree, node: *Node) !void {
+    const call = as(c.pm_call_node_t, node);
+    if (!eql(node.value, "first") or call.block != null) return;
+    const rev = plainCall(node.child(call.receiver), "reverse") orelse return;
+    const rc = as(c.pm_call_node_t, rev);
+    if (rc.arguments != null) return;
+    const recv = try t.textOf(rev.child(rc.receiver) orelse return) orelse return;
+    const dot = locText(t, rc.call_operator_loc);
+    if (node.child(call.arguments)) |args| {
+        const n = try t.textOf(args) orelse return;
+        _ = t.rewrite(node, try std.mem.concat(t.arena, u8, &.{ recv, dot, "last(", n, ")", dot, "reverse" }));
+    } else _ = t.rewrite(node, try std.mem.concat(t.arena, u8, &.{ recv, dot, "last" }));
+}
+
+/// `File.dirname(File.dirname(f))` → `File.dirname(f, 2)`.
+fn nestedDirname(t: *Tree, node: *Node) !void {
+    if (!eql(node.value, "dirname") or !constNamed(node.child(as(c.pm_call_node_t, node).receiver), "File")) return;
+    // The outermost only.
+    if (node.parent) |args| if (args.parent) |outer| if (outer.kind == c.PM_CALL_NODE and eql(outer.value, "dirname")) return;
+    var levels: usize = 1;
+    var inner = singleArg(node) orelse return;
+    while (inner.kind == c.PM_CALL_NODE and eql(inner.value, "dirname") and constNamed(inner.child(as(c.pm_call_node_t, inner).receiver), "File")) {
+        const ia = inner.child(as(c.pm_call_node_t, inner).arguments) orelse return;
+        if (ia.children.items.len != 1) return;
+        levels += 1;
+        inner = ia.children.items[0];
+    }
+    if (levels < 2) return;
+    const path = try t.textOf(inner) orelse return;
+    _ = t.rewrite(node, try std.fmt.allocPrint(t.arena, "File.dirname({s}, {d})", .{ path, levels }));
 }

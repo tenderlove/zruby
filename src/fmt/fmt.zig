@@ -128,6 +128,8 @@ fn commentsOf(arena: std.mem.Allocator, t: *const tree.Tree) ![][]const u8 {
     while (tok) |x| : (tok = x.next) {
         if (x.deleted or x.kind != @import("prism_c").PM_TOKEN_COMMENT) continue;
         const text = std.mem.trim(u8, std.mem.trimStart(u8, x.text, "#"), " \t\r\n");
+        // A rule takes `# encoding: utf-8` away.
+        if (std.ascii.findIgnoreCase(text, "coding") != null and std.ascii.findIgnoreCase(text, "utf-8") != null and text.len < 40) continue;
         if (text.len > 0) try list.append(arena, text);
     }
     return list.items;
@@ -226,8 +228,8 @@ fn expectFormat(options: Options, src: []const u8, want: []const u8) !void {
 }
 
 test "trailing whitespace goes, except in literals" {
-    try expectFormat(.{}, "x = 1   \n  \n# c  \nfoo <<~E  \n  a  \nE\n=begin\nd  \n=end\n", "x = 1\n\n# c\nfoo <<~E\n  a  \nE\n=begin\nd\n=end\n");
-    try expectFormat(.{}, "y = \"a  \nb\"\n", "y = \"a  \nb\"\n");
+    try expectFormat(.{}, "x = 1   \n  \n# c  \nfoo <<~E  \n  a  \nE\n=begin\nd  \n=end\np(x)\n", "x = 1\n\n# c\nfoo <<~E\n  a  \nE\n# d\np(x)\n");
+    try expectFormat(.{}, "y = \"a  \nb\"\np(y)\n", "y = \"a  \nb\"\np(y)\n");
     try expectFormat(.{}, "x\n__END__\nd  \n\n", "x\n__END__\nd  \n\n");
 }
 
@@ -244,7 +246,7 @@ test "empty parentheses go from defs and calls" {
     try expectFormat(.{}, "def foo()\nend\n", "def foo\nend\n");
     try expectFormat(omakase, "def foo() = 1\ndef bar(); end\ndef baz() end\n", "def foo = 1\ndef bar; end\ndef baz() end\n");
     try expectFormat(.{}, "foo()\nx.bar()\n", "foo\nx.bar\n");
-    try expectFormat(.{}, "foo = 1\nfoo()\nFoo()\nx.()\n", "foo = 1\nfoo()\nFoo()\nx.call\n");
+    try expectFormat(.{}, "foo = 1\nfoo()\nFoo()\nx.()\np(foo)\n", "foo = 1\nfoo()\nFoo()\nx.call\np(foo)\n");
     try expectFormat(.{ .style = .rails }, "foo()\n", "foo()\n");
 }
 
@@ -261,12 +263,12 @@ test "spacing around operators keeps alignment" {
 
 test "spacing inside brackets, braces and parens" {
     try expectFormat(omakase, "x = [1, 2]\ny = [ ]\nh = {a: 1}\nfoo {|x| x}\nfoo {}\nfoo( a )\nl = -> (x) { x }\nh[ :k ]\nw = %w[a  b]\n", "x = [ 1, 2 ]\ny = []\nh = { a: 1 }\nfoo { |x| x }\nfoo { }\nfoo(a)\nl = ->(x) { x }\nh[:k]\nw = %w[a b]\n");
-    try expectFormat(.{}, "x = [ 1, 2 ]\nh = { a: 1 }\nfoo { }\nfoo { | a | a}\n", "x = [1, 2]\nh = {a: 1}\nfoo {}\nfoo { |a| a }\n");
+    try expectFormat(.{}, "x = [ 1, 2 ]\nh = { a: 1 }\nfoo { }\nfoo { | a | a}\np(x, h)\n", "x = [1, 2]\nh = {a: 1}\nfoo {}\nfoo { |a| a }\np(x, h)\n");
 }
 
 test "blank lines around bodies and access modifiers" {
     try expectFormat(core, "class A\n\n  def a; end\n  private\n\n  def b; end\n\nend\n", "# frozen_string_literal: true\n\nclass A\n  def a; end\n\n  private\n    def b; end\nend\n");
-    try expectFormat(.{}, "class A\n  def a; end\n  private\n  def b; end\nend\nx = 1\n\n\n\ny = 2\n", "class A\n  def a\n  end\n\n  private\n\n  def b\n  end\nend\nx = 1\n\ny = 2\n");
+    try expectFormat(.{}, "class A\n  def a; end\n  private\n  def b; end\nend\nx = 1\n\n\n\ny = 2\np(x, y)\n", "class A\n  def a\n  end\n\n  private\n\n  def b\n  end\nend\nx = 1\n\ny = 2\np(x, y)\n");
 }
 
 test "indentation of bodies, ends and comments" {
@@ -283,7 +285,7 @@ test "style rewrites" {
     try expectFormat(omakase, "x = 'a'\ny = 'it\\'s'\nz = 'a\"b'\nh = { :a => 1, :\"a-b\" => 2 }\nif (x)\n  y\nend\nFoo::bar\ndef foo a\nend\nx = 1;\n", "x = \"a\"\ny = \"it's\"\nz = 'a\"b'\nh = { a: 1, \"a-b\": 2 }\nif x\n  y\nend\nFoo.bar\ndef foo(a)\nend\nx = 1\n");
     try expectFormat(core, "if a or b and not c\nend\nif foo a and b\nend\np %q(a)\n", "# frozen_string_literal: true\n\nif (a || b) && (not c)\nend\nif foo(a) && b\nend\np \"a\"\n");
     try expectFormat(omakase, "a = %w(x y)\nr = %r(a/b)\nl = ->x { x }\nfoo(a, b,)\ndef f\n  if x\n    return 1\n  else\n    return 2\n  end\nend\n", "a = %w[x y]\nr = %r{a/b}\nl = ->(x) { x }\nfoo(a, b)\ndef f\n  if x\n    1\n  else\n    2\n  end\nend\n");
-    try expectFormat(.{}, "h = {a: 1, \"b\" => 2}\nx = 1; y = 2\ndef f\n  return 1, 2\nend\n", "h = {:a => 1, \"b\" => 2}\nx = 1\ny = 2\ndef f\n  [1, 2]\nend\n");
+    try expectFormat(.{}, "h = {a: 1, \"b\" => 2}\nx = 1; y = 2\ndef f\n  return 1, 2\nend\np(h, x, y)\n", "h = {:a => 1, \"b\" => 2}\nx = 1\ny = 2\ndef f\n  [1, 2]\nend\np(h, x, y)\n");
 }
 
 test "--tlo drops the parentheses Ruby doesn't need" {
@@ -291,28 +293,30 @@ test "--tlo drops the parentheses Ruby doesn't need" {
 }
 
 test "Standard: tight spacing and blank lines" {
-    try expectFormat(.{}, "\n\n  def foo (a)\nend\ny = ! x\nz = a . b\nr = 1 .. 2\ns = \"#{ x }\"\nv = %w( a b )\nt = 1 +\\\n  2\n", "def foo(a)\nend\ny = !x\nz = a.b\nr = 1..2\ns = \"#{x}\"\nv = %w[a b]\nt = 1 +\n  2\n");
+    try expectFormat(.{}, "\n\n  def foo (a)\nend\ny = ! x\nz = a . b\nr = 1 .. 2\ns = \"#{ x }\"\nv = %w( a b )\nt = 1 +\\\n  2\np(y, z, r, s, v, t)\n", "def foo(a)\nend\ny = !x\nz = a.b\nr = 1..2\ns = \"#{x}\"\nv = %w[a b]\nt = 1 +\n  2\np(y, z, r, s, v, t)\n");
     try expectFormat(.{}, "begin\n\n  x\n\nrescue\n\n  y\nend\nfoo(\n  a,\n\n  b\n)\nclass A\n  include B\n  def x; end\nend\n", "begin\n  x\nrescue\n  y\nend\nfoo(\n  a,\n  b\n)\nclass A\n  include B\n\n  def x\n  end\nend\n");
 }
 
 test "Standard: line breaks" {
-    try expectFormat(.{}, "#\nx = 1 #\nif\n  x\nthen y end\nfoo do |x| y\n  z end\n", "x = 1\nif x\nthen y end\nfoo do |x|\n  y\n  z\nend\n");
+    try expectFormat(.{}, "#\nx = 1 #\nif\n  x\nthen y end\nfoo do |x| y\n  z end\np(x)\n", "x = 1\nif x\nthen y end\nfoo do |x|\n  y\n  z\nend\np(x)\n");
     try expectFormat(.{}, "def save; @id = 1; @post_id = 1 end\nfoo { @t = 1; render }\n", "def save\n  @id = 1\n  @post_id = 1\nend\nfoo {\n  @t = 1\n  render\n}\n");
-    try expectFormat(.{}, "x = [1,\n  2\n]\ny = [\n  1,\n  2]\nq = foo.\n  bar\n", "x = [1,\n  2]\ny = [\n  1,\n  2\n]\nq = foo\n  .bar\n");
+    try expectFormat(.{}, "x = [1,\n  2\n]\ny = [\n  1,\n  2]\nq = foo.\n  bar\np(x, y, q)\n", "x = [1,\n  2]\ny = [\n  1,\n  2\n]\nq = foo\n  .bar\np(x, y, q)\n");
 }
 
 test "Standard: continuation lines" {
-    try expectFormat(.{}, "foo(a,\n    b)\nx = [1,\n     2]\nh = {a: 1,\n  b: 2}\nq = foo\n      .bar\nr = a +\n      b\ns =\n      1\ndef n(a,\n      b)\nend\nif a &&\nb\n  1\nend\n", "foo(a,\n  b)\nx = [1,\n  2]\nh = {a: 1,\n     b: 2}\nq = foo\n  .bar\nr = a +\n  b\ns =\n  1\ndef n(a,\n  b)\nend\nif a &&\n    b\n  1\nend\n");
+    try expectFormat(.{}, "foo(a,\n    b)\nx = [1,\n     2]\nh = {a: 1,\n  b: 2}\nq = foo\n      .bar\nr = a +\n      b\ns =\n      1\ndef n(a,\n      b)\nend\nif a &&\nb\n  1\nend\np(x, h, q, r, s)\n", "foo(a,\n  b)\nx = [1,\n  2]\nh = {a: 1,\n     b: 2}\nq = foo\n  .bar\nr = a +\n  b\ns =\n  1\ndef n(a,\n  b)\nend\nif a &&\n    b\n  1\nend\np(x, h, q, r, s)\n");
 }
 
 test "Standard: heredoc bodies" {
-    try expectFormat(.{}, "def a\n  x = <<-E\nfoo\n  bar\nE\n  y = <<~E\n        z\n  E\n  w = <<-E\n    kept\n  E\nend\n", "def a\n  x = <<~E\n    foo\n      bar\n  E\n  y = <<~E\n    z\n  E\n  w = <<-E\n    kept\n  E\nend\n");
+    try expectFormat(.{}, "def a\n  x = <<-E\nfoo\n  bar\nE\n  y = <<~E\n        z\n  E\n  w = <<-E\n    kept\n  E\n  p(x, y, w)\nend\n", "def a\n  x = <<~E\n    foo\n      bar\n  E\n  y = <<~E\n    z\n  E\n  w = <<-E\n    kept\n  E\n  p(x, y, w)\nend\n");
 }
 
 test "Standard: style rewrites" {
+    // RuboCop 1.91 made `routing (/re/i => :x)`, a syntax error; 1.92.1 agrees with us.
+    try expectFormat(.{}, "routing (/^r@/i) => :replies\nfoo (a) => 1\nx.foo (-1) => 1, b: 2\n", "routing(/^r@/i => :replies)\nfoo a => 1\nx.foo(-1 => 1, :b => 2)\n");
     try expectFormat(.{}, "class A\n  def a; 1; end\n  alias f a\n  alias $new $old\nend\n", "class A\n  def a\n    1\n  end\n  alias_method :f, :a\n  alias $new $old\nend\n");
-    try expectFormat(.{}, "x = \"#{'a'}\"\ny = \"a\\'b\\-c\"\nw = %Q(a)\nn = 0755\ns = :'foo'\n", "x = \"a\"\ny = \"a'b-c\"\nw = \"a\"\nn = 0o755\ns = :foo\n");
-    try expectFormat(.{}, "foo rescue nil\nt = a > b ? a : b\nt3 = (a) ? b : c\nif a\n  x = 1\nelse\n  x = 2\nend\n", "begin\n  foo\nrescue\n  nil\nend\nt = (a > b) ? a : b\nt3 = a ? b : c\nx = if a\n  1\nelse\n  2\nend\n");
+    try expectFormat(.{}, "x = \"#{'a'}\"\ny = \"a\\'b\\-c\"\nw = %Q(a)\nn = 0755\ns = :'foo'\np(x, y, w, n, s)\n", "x = \"a\"\ny = \"a'b-c\"\nw = %(a)\nn = 0o755\ns = :foo\np(x, y, w, n, s)\n");
+    try expectFormat(.{}, "foo rescue nil\nt = a > b ? a : b\nt3 = (a) ? b : c\nif a\n  x = 1\nelse\n  x = 2\nend\np(t, t3, x)\n", "begin\n  foo\nrescue\n  nil\nend\nt = (a > b) ? a : b\nt3 = a ? b : c\nx = if a\n  1\nelse\n  2\nend\np(t, t3, x)\n");
     try expectFormat(.{}, "class B\n  def m\n    self.foo\n    self.bar = 1\n    self.class\n    self[1]\n  end\nend\n", "class B\n  def m\n    foo\n    self.bar = 1\n    self.class\n    self[1]\n  end\nend\n");
 }
 

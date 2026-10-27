@@ -220,10 +220,16 @@ fn visit(ctx: *Ctx, node: *const Node, s: i32, base: ?i32) error{OutOfMemory}!vo
             const close = t.atLoc(close_loc) orelse return visitDefault(ctx, node, s);
             var b: ?i32 = null;
             if (ctx.startsLine(close)) {
-                const expr = ctx.newCol(firstLive(expressionOf(ctx, node)) orelse open, s);
+                const expr_tok = firstLive(expressionOf(ctx, node)) orelse open;
+                const expr = ctx.newCol(expr_tok, s);
                 const opens = ctx.lineIndent(open, s);
                 const now = ctx.newCol(close, s);
-                const target = if (now == expr or now == opens) now else expr;
+                // A `.call do` line carries its block when it moves; mid-line,
+                // `end` goes to the line's start.
+                const chained = if (ctx.start[ctx.lineOf(open)]) |f| f.kind == c.PM_TOKEN_DOT or f.kind == c.PM_TOKEN_AMPERSAND_DOT else false;
+                const target = if (chained and ctx.col(close) == ctx.width[ctx.lineOf(open)] or ctx.lineOf(expr_tok) == ctx.lineOf(open) and now != expr)
+                    opens
+                else if (now == expr or now == opens) now else expr;
                 if (r.indent_def_block_end) ctx.place(close, target);
                 b = ctx.newCol(close, s);
             }
@@ -234,6 +240,7 @@ fn visit(ctx: *Ctx, node: *const Node, s: i32, base: ?i32) error{OutOfMemory}!vo
             return;
         },
         c.PM_IF_NODE, c.PM_UNLESS_NODE => return conditional(ctx, node, s),
+        c.PM_SUPER_NODE, c.PM_YIELD_NODE => if (r.fixed_continuations) return alignedKeys(ctx, node, s),
         c.PM_ELSE_NODE => {
             const kw = t.atLoc(as(c.pm_else_node_t, node).else_keyword_loc) orelse return visitDefault(ctx, node, s);
             if (!std.mem.eql(u8, kw.text, "else")) return visitDefault(ctx, node, s);
@@ -311,7 +318,16 @@ fn visit(ctx: *Ctx, node: *const Node, s: i32, base: ?i32) error{OutOfMemory}!vo
             const n = as(c.pm_rescue_node_t, node);
             const kw = t.atLoc(n.keyword_loc).?;
             claim(ctx, node, s);
+            const exceptions = if (n.exceptions.size == 0) &[_]*c.pm_node_t{} else n.exceptions.nodes[0..n.exceptions.size];
             for (node.children.items) |ch| {
+                // `rescue A,` / `B`: two in from `rescue`.
+                const exception = for (exceptions) |e| {
+                    if (ch.slot == @as(?*const c.pm_node_t, @ptrCast(e)) or ch.pm == @as(?*const c.pm_node_t, @ptrCast(e))) break true;
+                } else false;
+                if (r.fixed_continuations and exception) {
+                    try visitPlaced(ctx, ch, ctx.newCol(kw, s) + 2, s);
+                    continue;
+                }
                 try visit(ctx, ch, s, if (ch.slot == @as(?*const c.pm_node_t, @ptrCast(n.statements))) ctx.newCol(kw, s) else null);
             }
             return;
@@ -352,8 +368,10 @@ fn visit(ctx: *Ctx, node: *const Node, s: i32, base: ?i32) error{OutOfMemory}!vo
 /// count as elements.
 fn visitElements(ctx: *Ctx, list: *const Node, target: i32, s: i32) !void {
     claim(ctx, list, s);
+    // With `&block` after it, a keyword hash is one argument, left as it is.
+    const block_pass = if (list.parent) |p| p.kind == c.PM_CALL_NODE and if (as(c.pm_call_node_t, p).block) |b| b.*.type == c.PM_BLOCK_ARGUMENT_NODE else false else false;
     for (list.children.items) |ch| {
-        if (ch.kind == c.PM_KEYWORD_HASH_NODE) {
+        if (ch.kind == c.PM_KEYWORD_HASH_NODE and !block_pass) {
             claim(ctx, ch, s);
             for (ch.children.items) |pair| try visitPlaced(ctx, pair, target, s);
         } else {
@@ -421,10 +439,22 @@ fn operandIndent(ctx: *const Ctx, node: *const Node, start: *const Token, s: i32
         }
         break;
     }
-    // RuboCop leaves operations in parentheses alone.
+    // `[a +\n b]`: an array element's operator operands line up; `||`
+    // and `&&` still go two in.
+    if (top.parent) |p| if (p.kind == c.PM_ARRAY_NODE and top.kind == c.PM_CALL_NODE) return null;
+    // RuboCop leaves operations in parentheses alone, a call's too.
     if (top.parent) |p| if (p.kind == c.PM_STATEMENTS_NODE) if (p.parent) |pp| if (pp.kind == c.PM_PARENTHESES_NODE) return null;
+    if (top.parent) |p| if (p.kind == c.PM_ARGUMENTS_NODE) if (p.parent) |pp| if (pp.kind == c.PM_CALL_NODE and as(c.pm_call_node_t, pp).opening_loc.length != 0 and std.mem.eql(u8, ctx.t.src[as(c.pm_call_node_t, pp).opening_loc.start..][0..1], "(")) return null;
+    // In a keyword's condition, four; a modifier's is on the body's line.
+    var cond = top;
+    while (cond.parent) |p| : (cond = p) if (!isWrite(p.kind)) break;
+    const keyword_cond = if (cond.parent) |p| switch (p.kind) {
+        c.PM_IF_NODE, c.PM_UNLESS_NODE, c.PM_WHILE_NODE, c.PM_UNTIL_NODE => p.children.items.len > 0 and p.children.items[0] == cond and keywordFirst(p),
+        else => false,
+    } else false;
+    if (keyword_cond) return ctx.lineIndent(start, s) + 4;
     const by: i32 = if (top.parent) |p| switch (p.kind) {
-        c.PM_IF_NODE, c.PM_UNLESS_NODE, c.PM_WHILE_NODE, c.PM_UNTIL_NODE => if (p.children.items.len > 0 and p.children.items[0] == top) 4 else 2,
+        c.PM_IF_NODE, c.PM_UNLESS_NODE, c.PM_WHILE_NODE, c.PM_UNTIL_NODE => 2,
         c.PM_ARGUMENTS_NODE => if (p.parent) |pp| switch (pp.kind) {
             c.PM_RETURN_NODE, c.PM_NEXT_NODE, c.PM_BREAK_NODE => 4,
             else => 2,
@@ -436,7 +466,20 @@ fn operandIndent(ctx: *const Ctx, node: *const Node, start: *const Token, s: i32
     if (top.parent) |p| if (isWrite(p.kind)) if (p.firstLive()) |f| {
         from = f;
     };
+    // `a[k] = …` and `a.b = …` too.
+    if (top.parent) |p| if (p.kind == c.PM_ARGUMENTS_NODE) if (p.parent) |w| if (w.kind == c.PM_CALL_NODE and as(c.pm_call_node_t, w).equal_loc.length != 0) if (w.firstLive()) |f| {
+        from = f;
+    };
     return ctx.lineIndent(from, s) + by;
+}
+
+/// Whether a conditional starts with its keyword, not its body.
+fn keywordFirst(node: *const Node) bool {
+    const f = node.firstLive() orelse return false;
+    return switch (f.kind) {
+        c.PM_TOKEN_KEYWORD_IF, c.PM_TOKEN_KEYWORD_UNLESS, c.PM_TOKEN_KEYWORD_WHILE, c.PM_TOKEN_KEYWORD_UNTIL, c.PM_TOKEN_KEYWORD_ELSIF => true,
+        else => false,
+    };
 }
 
 fn continuedOperation(ctx: *Ctx, node: *const Node, s: i32) !void {
@@ -465,8 +508,38 @@ fn continuedList(ctx: *Ctx, node: *const Node, s: i32) !void {
     if (items.len == 0) return;
     try visitPlaced(ctx, items[0], base, s);
     const key = items[0].firstLive() orelse return visitChildren(ctx, node, s);
+    // A hash argument opening mid-line with its first key on the `{` line
+    // keeps the rest where they are.
+    const argument = !ctx.startsLine(open) and if (node.parent) |p| p.kind == c.PM_ARGUMENTS_NODE else false;
+    if (argument and !ctx.startsLine(key)) {
+        for (items[1..]) |ch| try visit(ctx, ch, s, null);
+        return;
+    }
     const col = ctx.newCol(key, s);
     for (items[1..]) |ch| try visitPlaced(ctx, ch, col, s);
+}
+
+/// `yield a: 1,\n b: 2` and `super(…)`: keys under the first.
+fn alignedKeys(ctx: *Ctx, node: *const Node, s: i32) !void {
+    claim(ctx, node, s);
+    for (node.children.items) |ch| {
+        if (ch.kind != c.PM_ARGUMENTS_NODE) {
+            try visit(ctx, ch, s, null);
+            continue;
+        }
+        claim(ctx, ch, s);
+        for (ch.children.items) |arg| {
+            if (arg.kind != c.PM_KEYWORD_HASH_NODE or arg.children.items.len < 2) {
+                try visit(ctx, arg, s, null);
+                continue;
+            }
+            claim(ctx, arg, s);
+            const key = arg.children.items[0].firstLive() orelse continue;
+            try visit(ctx, arg.children.items[0], s, null);
+            const col = ctx.newCol(key, s);
+            for (arg.children.items[1..]) |pair| try visitPlaced(ctx, pair, col, s);
+        }
+    }
 }
 
 /// A value on the line after its `=`, two in.
@@ -568,7 +641,7 @@ fn endTarget(ctx: *Ctx, node: *const Node, kw: *Token, end: *Token, s: i32) i32 
     const kcol = ctx.newCol(kw, s);
     var target = kcol;
     if (anchorOf(node)) |a| {
-        if (ctx.lineOf(a) == ctx.lineOf(kw) and ctx.newCol(end, s) != kcol) target = ctx.newCol(a, s);
+        if (ctx.lineOf(a) == ctx.lineOf(kw) and (ctx.newCol(end, s) != kcol or ctx.rules.end_at_variable)) target = ctx.newCol(a, s);
     }
     if (!ctx.startsLine(end)) return kcol;
     if (ctx.rules.indent_end) ctx.place(end, target);
@@ -718,6 +791,11 @@ fn statements(ctx: *Ctx, node: *const Node, s: i32, base: i32) !void {
         const f = firstLive(ch);
         if (f == null or !ctx.startsLine(f.?)) {
             try visit(ctx, ch, s, null);
+            // `when a then b` / `c`, `if a then b` / `c`: `c` under `b`.
+            if (first and f != null and target != null and owner != null and (owner.?.kind == c.PM_WHEN_NODE or owner.?.kind == c.PM_IF_NODE or owner.?.kind == c.PM_UNLESS_NODE)) {
+                target = ctx.newCol(f.?, s);
+                first = false;
+            }
             continue;
         }
         if (deeper > 0) if (target) |tg| {
@@ -780,6 +858,22 @@ fn modifierLead(ctx: *Ctx, node: *const Node) i32 {
     }
     const cc = col orelse return 0;
     return if (cc > m.col) @intCast(cc - m.col) else 0;
+}
+
+fn shiftAfterNewlines(arena: std.mem.Allocator, text: []const u8, sh: i32) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        try out.append(arena, text[i]);
+        if (text[i] != '\n' or i + 1 >= text.len or text[i + 1] == '\n') continue;
+        if (sh > 0) {
+            try out.appendNTimes(arena, ' ', @intCast(sh));
+        } else {
+            var n: i32 = 0;
+            while (n < -sh and i + 1 < text.len and text[i + 1] == ' ') : (n += 1) i += 1;
+        }
+    }
+    return out.items;
 }
 
 fn isCloser(tok: *const Token) bool {
@@ -853,6 +947,31 @@ fn apply(ctx: *Ctx) !void {
         const spaces = try arena.alloc(u8, w);
         @memset(spaces, ' ');
         x.gap = spaces;
+    }
+    // A `/x` regexp's lines move with the line it opens on: their
+    // indentation is the regexp's text, where it means nothing.
+    tok = ctx.t.head;
+    while (tok) |x| : (tok = x.next) {
+        if (x.deleted or x.kind != c.PM_TOKEN_REGEXP_BEGIN) continue;
+        const sh = ctx.shift[ctx.lineOf(x)] orelse continue;
+        if (sh == 0) continue;
+        var end = x.next;
+        var depth: usize = 0;
+        while (end) |e| : (end = e.next) {
+            if (e.kind == c.PM_TOKEN_REGEXP_BEGIN) depth += 1;
+            if (e.kind == c.PM_TOKEN_REGEXP_END) {
+                if (depth == 0) break;
+                depth -= 1;
+            }
+        }
+        const close = end orelse continue;
+        if (std.mem.indexOfScalar(u8, close.text, 'x') == null) continue;
+        var y = x.next;
+        while (y) |content| : (y = content.next) {
+            if (content == close) break;
+            if (content.deleted or content.kind != c.PM_TOKEN_STRING_CONTENT) continue;
+            content.text = try shiftAfterNewlines(arena, content.text, sh);
+        }
     }
     for (ctx.heredocs.items) |h| {
         const body = std.mem.trimStart(u8, h.tok.text, " \t");

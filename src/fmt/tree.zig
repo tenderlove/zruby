@@ -366,6 +366,32 @@ pub const Tree = struct {
 
     /// Replace the code of `node` with `text`; the tree is rebuilt from the
     /// print before layout. False when `node` holds a heredoc.
+    /// `textOf`, its later lines moved right by `by` (gaps only: what strings
+    /// hold stays).
+    pub fn textIndented(self: *const Tree, node: *const Node, by: usize) !?[]const u8 {
+        if (self.holdsHeredoc(node)) return null;
+        const first = node.firstLive() orelse return "";
+        const last = node.lastLive() orelse return "";
+        var out: std.ArrayList(u8) = .empty;
+        var tok: ?*Token = first;
+        while (tok) |x| : (tok = x.next) {
+            if (!x.deleted) {
+                if (x != first) {
+                    var i: usize = 0;
+                    while (i < x.gap.len) {
+                        const line_start = out.items.len > 0 and out.items[out.items.len - 1] == '\n';
+                        if (line_start and x.gap[i] != '\n') try out.appendNTimes(self.arena, ' ', by);
+                        try out.append(self.arena, x.gap[i]);
+                        i += 1;
+                    }
+                }
+                try out.appendSlice(self.arena, x.text);
+            }
+            if (x == last) break;
+        }
+        return out.items;
+    }
+
     /// The code strictly between two tokens, comments included, without the
     /// whitespace at its ends.
     pub fn textBetween(self: *const Tree, after: *const Token, before: *const Token) ![]const u8 {
@@ -389,6 +415,9 @@ pub const Tree = struct {
     }
 
     pub fn rewrite(self: *Tree, node: *const Node, text: []const u8) bool {
+        // It or something in it was rewritten this round: its structure is
+        // stale until the rebuild, so the next round gets it.
+        if (touched(node)) return false;
         if (self.holdsHeredoc(node)) return false;
         const first = node.firstLive() orelse return false;
         const last = node.lastLive() orelse return false;
@@ -854,18 +883,42 @@ pub fn same(a: *const Node, b: *const Node) bool {
     if (a.kind != b.kind) return false;
     const mask = ~ignoredFlags(a.kind);
     if ((a.flags & mask) != (b.flags & mask)) return false;
-    if (!std.mem.eql(u8, a.value, b.value)) return false;
+    if (!sameValue(a, b)) return false;
     if (a.children.items.len != b.children.items.len) return false;
     for (a.children.items, b.children.items) |x, y| if (!same(x, y)) return false;
     return true;
 }
 
 /// Where two trees first differ, for a failing test to report.
+/// Whether `node` is the text of a `/x` regexp, where a line's indentation
+/// means nothing.
+fn extended(node: *const Node) bool {
+    const x = c.PM_REGULAR_EXPRESSION_FLAGS_EXTENDED;
+    if (node.kind == c.PM_REGULAR_EXPRESSION_NODE) return node.flags & x != 0;
+    const p = node.parent orelse return false;
+    return node.kind == c.PM_STRING_NODE and p.kind == c.PM_INTERPOLATED_REGULAR_EXPRESSION_NODE and p.flags & x != 0;
+}
+
+fn sameValue(a: *const Node, b: *const Node) bool {
+    if (std.mem.eql(u8, a.value, b.value)) return true;
+    if (!extended(a) or !extended(b)) return false;
+    var i: usize = 0;
+    var j: usize = 0;
+    while (true) {
+        if (i > 0 and a.value[i - 1] == '\n') while (i < a.value.len and a.value[i] == ' ') : (i += 1) {};
+        if (j > 0 and b.value[j - 1] == '\n') while (j < b.value.len and b.value[j] == ' ') : (j += 1) {};
+        if (i == a.value.len or j == b.value.len) return i == a.value.len and j == b.value.len;
+        if (a.value[i] != b.value[j]) return false;
+        i += 1;
+        j += 1;
+    }
+}
+
 pub fn firstDifference(a: *const Node, b: *const Node) ?[2]*const Node {
     if (a.rewritten) return null;
     if (a.reshaped and a.children.items.len != b.children.items.len) return null;
     if (isString(a) and isString(b) and (a.kind != b.kind or a.kind == c.PM_INTERPOLATED_STRING_NODE)) return if (sameString(a, b)) null else .{ a, b };
-    if (a.kind != b.kind or !std.mem.eql(u8, a.value, b.value) or a.children.items.len != b.children.items.len) return .{ a, b };
+    if (a.kind != b.kind or !sameValue(a, b) or a.children.items.len != b.children.items.len) return .{ a, b };
     const mask = ~ignoredFlags(a.kind);
     if ((a.flags & mask) != (b.flags & mask)) return .{ a, b };
     for (a.children.items, b.children.items) |x, y| if (firstDifference(x, y)) |d| return d;

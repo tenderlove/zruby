@@ -19,10 +19,16 @@ pub fn run(t: *Tree, rules: Rules) !void {
 
 /// `a; b` → two lines.
 fn splitSemicolons(t: *Tree, node: *Node) !void {
+    if (node.rewritten) return;
     for (node.children.items) |ch| try splitSemicolons(t, ch);
     if (node.kind != c.PM_STATEMENTS_NODE) return;
     const items = node.children.items;
     if (items.len < 2) return;
+    // `begin a; b end` on one line stays.
+    if (node.parent) |b| if (b.kind == c.PM_BEGIN_NODE) {
+        const n = as(c.pm_begin_node_t, b);
+        if (t.atLoc(n.begin_keyword_loc)) |kw| if (t.atLoc(n.end_keyword_loc)) |end| if (kw.sameLine(end)) return;
+    };
     var split = false;
     for (items[0 .. items.len - 1], items[1..]) |a, b| {
         const last = a.lastLive() orelse continue;
@@ -35,6 +41,17 @@ fn splitSemicolons(t: *Tree, node: *Node) !void {
     }
     // A one-line def opens up too: `def a; b; c end` → three lines and `end`.
     const def = node.parent orelse return;
+    // `if a then b; c end`: `end` on a line of its own.
+    if (split) {
+        const end_loc: ?c.pm_location_t = switch (def.kind) {
+            c.PM_IF_NODE => as(c.pm_if_node_t, def).end_keyword_loc,
+            c.PM_UNLESS_NODE => as(c.pm_unless_node_t, def).end_keyword_loc,
+            c.PM_WHILE_NODE => as(c.pm_while_node_t, def).end_keyword_loc,
+            c.PM_UNTIL_NODE => as(c.pm_until_node_t, def).end_keyword_loc,
+            else => null,
+        };
+        if (end_loc) |loc| if (t.atLoc(loc)) |end| if (!end.startsLine()) try breakBefore(t, end);
+    }
     if (!split or def.kind != c.PM_DEF_NODE) return;
     const d = as(c.pm_def_node_t, def);
     if (items[0].firstLive()) |first| if (!first.startsLine()) try breakBefore(t, first);
@@ -44,6 +61,7 @@ fn splitSemicolons(t: *Tree, node: *Node) !void {
 /// `def a; 1; end` and `def a; end` over several lines: the body on its own
 /// lines, `end` on its own. Endless defs stay.
 fn expandMethods(t: *Tree, node: *Node) !void {
+    if (node.rewritten) return;
     for (node.children.items) |ch| try expandMethods(t, ch);
     if (node.kind != c.PM_DEF_NODE or node.pm == null) return;
     const d = as(c.pm_def_node_t, node);
@@ -80,11 +98,32 @@ fn as(comptime T: type, node: *const Node) *const T {
 }
 
 fn walk(t: *Tree, node: *Node) !void {
+    // Rewritten: it and what's in it wait for the rebuild.
+    if (node.rewritten) return;
     for (node.children.items) |child| try walk(t, child);
     if (node.pm == null) return;
     switch (node.kind) {
         c.PM_IF_NODE, c.PM_UNLESS_NODE, c.PM_WHILE_NODE, c.PM_UNTIL_NODE => conditionPosition(t, node),
         c.PM_BLOCK_NODE, c.PM_LAMBDA_NODE => try blockLayout(t, node),
+        c.PM_ELSE_NODE => {
+            // `else x` over several lines: `x` on a line of its own.
+            const kw = t.atLoc(as(c.pm_else_node_t, node).else_keyword_loc) orelse return;
+            if (!std.mem.eql(u8, kw.text, "else")) return;
+            // An `if`'s, not a `case`'s, and not after `then`.
+            const owner = node.parent orelse return;
+            const then_loc = switch (owner.kind) {
+                c.PM_IF_NODE => as(c.pm_if_node_t, owner).then_keyword_loc,
+                c.PM_UNLESS_NODE => as(c.pm_unless_node_t, owner).then_keyword_loc,
+                else => return,
+            };
+            if (then_loc.length != 0) return;
+            const st = node.child(as(c.pm_else_node_t, node).statements) orelse return;
+            const first = st.firstLive() orelse return;
+            const end = t.atLoc(as(c.pm_else_node_t, node).end_keyword_loc) orelse return;
+            const after = kw.after() orelse return;
+            if (after.kind == c.PM_TOKEN_COMMENT) return;
+            if (kw.sameLine(first) and !kw.sameLine(end) and first.kind != c.PM_TOKEN_COMMENT) try breakBefore(t, first);
+        },
         c.PM_BEGIN_NODE => {
             // `begin` over several lines ends on a line of its own.
             const n = as(c.pm_begin_node_t, node);
@@ -197,7 +236,11 @@ fn emptyComments(t: *Tree) void {
             continue;
         }
         const nl = x.after();
-        const above = if (x.previous()) |p| p.ownLineComment() else null;
+        var above = if (x.previous()) |p| p.ownLineComment() else null;
+        // A magic comment above isn't a comment block's.
+        if (above) |a| if (@import("blanklines.zig").isMagic(a.text)) {
+            above = null;
+        };
         const below = if (nl) |n| n.after() else null;
         if (above != null or commentOnly(below)) continue;
         x.remove();
@@ -216,7 +259,7 @@ fn conditionPosition(t: *Tree, node: *Node) void {
     };
     const kw = t.atLoc(kw_loc) orelse return;
     // Modifier forms put the keyword after the body.
-    if (pred.*.location.start < kw_loc.start) return;
+    if (node.start < kw_loc.start) return;
     const p = node.child(pred) orelse return;
     const first = p.firstLive() orelse return;
     if (kw.sameLine(first)) return;

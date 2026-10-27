@@ -13,6 +13,10 @@ pub fn run(t: *Tree, rules: Rules) !void {
     try walk(t, rules, t.root);
     if (rules.semicolons) semicolons(t);
     if (rules.redundant_continuation) try continuations(t);
+    if (rules.small_rewrites) {
+        try @import("literals.zig").blockComments(t);
+        @import("literals.zig").encodingComment(t);
+    }
     if (rules.frozen_string_literal) try frozenStringLiteral(t);
 }
 
@@ -150,7 +154,7 @@ fn walk(t: *Tree, rules: Rules, node: *Node) !void {
             if (rules.colon_call) colonCall(t, node);
         },
         c.PM_STRING_NODE, c.PM_INTERPOLATED_STRING_NODE => {
-            if (rules.percent_q) percentQ(t, node);
+            if (rules.percent_q) percentQ(t, node, rules.bare_percent);
             if (rules.double_quotes and node.kind == c.PM_STRING_NODE) try doubleQuotes(t, node, rules.quotes_in_interpolation);
         },
         c.PM_HASH_NODE, c.PM_KEYWORD_HASH_NODE => if (rules.hash_labels) try hashLabels(t, node, rules.no_mixed_keys),
@@ -161,6 +165,8 @@ fn walk(t: *Tree, rules: Rules, node: *Node) !void {
     try @import("literals.zig").visit(t, rules, node);
     try @import("rewrites.zig").visit(t, rules, node);
     try @import("calls.zig").visit(t, rules, node);
+    // Rewritten: its structure is stale until the rebuild.
+    if (node.rewritten) return;
     if (rules.percent_delimiters) percentDelimiters(t, node);
     if (rules.trailing_commas) trailingComma(t, node);
     if (rules.redundant_return) switch (node.kind) {
@@ -171,7 +177,7 @@ fn walk(t: *Tree, rules: Rules, node: *Node) !void {
     switch (node.kind) {
         c.PM_IF_NODE, c.PM_UNLESS_NODE, c.PM_WHILE_NODE, c.PM_UNTIL_NODE => {
             if (rules.ternary_parens and node.kind == c.PM_IF_NODE) try ternaryParens(t, node);
-            if (rules.condition_parens) conditionParens(t, node);
+            if (rules.condition_parens) conditionParens(t, node, rules.extra_spacing);
             if (rules.and_or) if (predicateOf(node)) |p| try andOr(t, p);
         },
         else => {},
@@ -206,28 +212,42 @@ fn doubleQuotes(t: *Tree, node: *Node, in_interpolation: bool) !void {
     const raw = text(t, n.content_loc);
     if (std.mem.indexOfScalar(u8, raw, '\n') != null or std.mem.indexOfScalar(u8, raw, '"') != null) return;
     for ([_][]const u8{ "#{", "#@", "#$" }) |x| if (std.mem.indexOf(u8, raw, x) != null) return;
-    var i: usize = 0;
-    while (std.mem.indexOfScalarPos(u8, raw, i, '\\')) |b| {
-        if (b + 1 >= raw.len or raw[b + 1] != '\'') return;
-        i = b + 2;
+    // `\'` and `\\` mean the same in double quotes. RuboCop reads each
+    // backslash on its own: `'a\\b'` stays for the `\b` it sees.
+    for (raw, 0..) |ch, b| {
+        if (ch != '\\') continue;
+        if (b + 1 < raw.len and raw[b + 1] != '\'' and raw[b + 1] != '\\') return;
     }
     open.text = "\"";
     close.text = if (close_text.len == 2) "\":" else "\"";
     if (raw.len > 0) {
         const content = t.atLoc(n.content_loc) orelse return;
-        content.text = try std.mem.replaceOwned(u8, t.arena, content.text, "\\'", "'");
+        var out: std.ArrayList(u8) = .empty;
+        var j: usize = 0;
+        while (j < content.text.len) : (j += 1) {
+            if (content.text[j] == '\\' and j + 1 < content.text.len and content.text[j + 1] == '\'') {
+                try out.append(t.arena, '\'');
+                j += 1;
+            } else if (content.text[j] == '\\' and j + 1 < content.text.len) {
+                try out.appendSlice(t.arena, content.text[j .. j + 2]);
+                j += 1;
+            } else try out.append(t.arena, content.text[j]);
+        }
+        content.text = out.items;
     }
 }
 
 /// `%q(a)` → `'a'`, `%Q(a)` → `"a"`, the other quote when the content holds
 /// one; not when it holds both or a backslash.
-fn percentQ(t: *Tree, node: *Node) void {
+fn percentQ(t: *Tree, node: *Node, bare_percent: bool) void {
     const open_loc, const close_loc = if (node.kind == c.PM_STRING_NODE)
         .{ as(c.pm_string_node_t, node).opening_loc, as(c.pm_string_node_t, node).closing_loc }
     else
         .{ as(c.pm_interpolated_string_node_t, node).opening_loc, as(c.pm_interpolated_string_node_t, node).closing_loc };
     const open_text = text(t, open_loc);
     if (open_text.len != 3 or open_text[0] != '%' or (open_text[1] != 'q' and open_text[1] != 'Q')) return;
+    // Standard makes `%Q(` a bare `%(` first.
+    if (bare_percent and open_text[1] == 'Q') return;
     if (close_loc.length == 0) return;
     const raw = t.src[open_loc.start + open_loc.length .. close_loc.start];
     const single = std.mem.indexOfScalar(u8, raw, '\'') != null;
@@ -411,6 +431,20 @@ fn dangles(close: *const Token) bool {
     const last = close.previous() orelse return true;
     for ([_][]const u8{ "*", "**", "&", "...", ".." }) |x| if (std.mem.eql(u8, last.text, x)) return true;
     return last.kind == c.PM_TOKEN_LABEL or last.kind == c.PM_TOKEN_LABEL_END;
+}
+
+/// The bare call whose first argument is a braceless hash starting with
+/// `pair`.
+fn keyedCall(pair: *const Node) ?struct { call: *Node, args: *Node } {
+    const hash = pair.parent orelse return null;
+    if (hash.kind != c.PM_KEYWORD_HASH_NODE or hash.children.items[0] != pair) return null;
+    const args = hash.parent orelse return null;
+    if (args.kind != c.PM_ARGUMENTS_NODE or args.children.items[0] != hash) return null;
+    const call = args.parent orelse return null;
+    if (call.kind != c.PM_CALL_NODE) return null;
+    const n = as(c.pm_call_node_t, call);
+    if (n.opening_loc.length != 0 or n.message_loc.length == 0) return null;
+    return .{ .call = call, .args = args };
 }
 
 /// `x if y`, `x while y` and the like.
@@ -602,6 +636,19 @@ fn tail(t: *Tree, node: *Node, arrays: bool) error{OutOfMemory}!void {
             if (value.kind == c.PM_SPLAT_NODE) return;
             t.replace(node, value);
         },
+        c.PM_BEGIN_NODE => {
+            // The body, or its `else` when there is one, and each `rescue`;
+            // never the `ensure`.
+            const b = as(c.pm_begin_node_t, node);
+            if (node.child(b.else_clause)) |e| {
+                try tail(t, e, arrays);
+            } else if (node.child(b.statements)) |st| try tail(t, st, arrays);
+            var rescue = node.child(b.rescue_clause);
+            while (rescue) |r| {
+                if (r.child(as(c.pm_rescue_node_t, r).statements)) |st| try tail(t, st, arrays);
+                rescue = r.child(as(c.pm_rescue_node_t, r).subsequent);
+            }
+        },
         c.PM_IF_NODE, c.PM_UNLESS_NODE, c.PM_ELSE_NODE, c.PM_CASE_NODE, c.PM_CASE_MATCH_NODE, c.PM_WHEN_NODE, c.PM_IN_NODE => {
             // Each branch's last statement; the predicate and conditions aren't
             // in tail position.
@@ -622,12 +669,16 @@ fn tail(t: *Tree, node: *Node, arrays: bool) error{OutOfMemory}!void {
 
 /// `return a, b` → `[a, b]`.
 fn returnArray(t: *Tree, ret: *Node, args: *Node) !void {
-    for (args.children.items) |a| if (a.kind == c.PM_SPLAT_NODE or a.kind == c.PM_KEYWORD_HASH_NODE) return;
+    for (args.children.items) |a| if (a.kind == c.PM_KEYWORD_HASH_NODE) return;
     const kw = ret.firstLive() orelse return;
     const first = args.firstLive() orelse return;
     const last = args.lastLive() orelse return;
     const array = try t.arena.create(Node);
-    array.* = .{ .slot = ret.slot, .kind = c.PM_ARRAY_NODE, .flags = 0, .start = args.start, .end = args.end, .parent = ret.parent };
+    var flags: u32 = 0;
+    for (args.children.items) |a| if (a.kind == c.PM_SPLAT_NODE) {
+        flags |= c.PM_ARRAY_NODE_FLAGS_CONTAINS_SPLAT;
+    };
+    array.* = .{ .slot = ret.slot, .kind = c.PM_ARRAY_NODE, .flags = flags, .start = args.start, .end = args.end, .parent = ret.parent };
     array.children = args.children;
     for (array.children.items) |ch| ch.parent = array;
     kw.deleted = true;
@@ -681,9 +732,17 @@ fn redundantSelf(t: *Tree, node: *Node) !void {
         else => {},
     };
     if (isLocal(t, node, call.name)) return;
-    const code = try t.textOf(node) orelse return;
-    const self_dot = code[0 .. (std.mem.indexOfScalar(u8, code, '.') orelse return) + 1];
-    _ = t.rewrite(node, code[self_dot.len..]);
+    // A local of that name assigned earlier in the method, in a block too.
+    var scope = node.parent;
+    while (scope) |sc| : (scope = sc.parent) if (sc.kind == c.PM_DEF_NODE) break;
+    if (scope) |sc| if (writesLocal(sc, name, node.start)) return;
+    // By tokens: a heredoc argument stays where it is.
+    const self_tok = node.child(recv).?.firstLive() orelse return;
+    const msg = t.atLoc(call.message_loc) orelse return;
+    msg.gap = self_tok.gap;
+    self_tok.remove();
+    op.remove();
+    t.changed(node);
 }
 
 /// Whether a ternary's condition is an operator expression, which wants
@@ -734,8 +793,15 @@ fn loose(node: *const Node) bool {
             break :blk call.arguments != null and call.opening_loc.length == 0 and
                 node.value.len > 0 and (std.ascii.isAlphabetic(node.value[0]) or node.value[0] == '_');
         },
+        // `yield a`, `super a`: commands too.
+        c.PM_YIELD_NODE => as(c.pm_yield_node_t, node).arguments != null and as(c.pm_yield_node_t, node).lparen_loc.length == 0,
+        c.PM_SUPER_NODE => as(c.pm_super_node_t, node).arguments != null and as(c.pm_super_node_t, node).lparen_loc.length == 0,
         else => isAssignment(node.kind) or node.kind == c.PM_MULTI_WRITE_NODE,
     };
+}
+
+pub fn isBinaryCall(node: *const Node) bool {
+    return isBinary(node);
 }
 
 fn isBinary(node: *const Node) bool {
@@ -753,7 +819,8 @@ fn symbolicLogic(t: *const Tree, node: *const Node) bool {
         c.PM_OR_NODE => as(c.pm_or_node_t, node).operator_loc,
         else => return false,
     };
-    return loc.length == 2 and t.src[loc.start] != 'a' and t.src[loc.start] != 'o';
+    const op = t.atLoc(loc) orelse return false;
+    return std.mem.eql(u8, op.text, "&&") or std.mem.eql(u8, op.text, "||");
 }
 
 /// `x = (y)`, `foo((y))`, `(1.4).seconds`, `!(a.b)`, `return (y)`: the
@@ -769,20 +836,25 @@ fn redundantParens(t: *Tree, node: *Node) void {
     const ok = switch (parent.kind) {
         // An assigned value.
         else => if (isAssignment(parent.kind) and parent.children.items[parent.children.items.len - 1] == node)
-            !loose(inner) or symbolicLogic(t, inner) or inner.kind == c.PM_RESCUE_MODIFIER_NODE
+            inner.kind != c.PM_SINGLETON_CLASS_NODE and (!loose(inner) or symbolicLogic(t, inner) or inner.kind == c.PM_RESCUE_MODIFIER_NODE)
         else
             false,
         c.PM_ARGUMENTS_NODE => blk: {
             const owner = parent.parent orelse break :blk false;
             switch (owner.kind) {
                 // `break(x)` stays.
-                c.PM_RETURN_NODE, c.PM_NEXT_NODE, c.PM_BREAK_NODE => break :blk open.gap.len > 0 and (!loose(inner) or symbolicLogic(t, inner)),
+                c.PM_RETURN_NODE, c.PM_NEXT_NODE, c.PM_BREAK_NODE => break :blk open.gap.len > 0 and !hasDoBlock(inner) and (!loose(inner) or symbolicLogic(t, inner)),
+                // `super(a, (b || c))`, as in a call's parentheses.
+                c.PM_SUPER_NODE => break :blk as(c.pm_super_node_t, owner).lparen_loc.length != 0 and
+                    (!loose(inner) or (inner.kind == c.PM_CALL_NODE and isBinary(inner)) or inner.kind == c.PM_RANGE_NODE or symbolicLogic(t, inner)),
                 c.PM_CALL_NODE => {},
                 else => break :blk false,
             }
             const call = as(c.pm_call_node_t, owner);
-            // `a[k] = (b || c)`: a write's value keeps them.
-            if (call.equal_loc.length != 0 and parent.children.items[parent.children.items.len - 1] == node) break :blk false;
+            // `a[k] = (b)`, `a.b = (c)`: a setter's value keeps them, but
+            // around what a `rescue` modifier became.
+            if (call.equal_loc.length != 0 and parent.children.items[parent.children.items.len - 1] == node)
+                break :blk inner.kind == c.PM_BEGIN_NODE or inner.kind == c.PM_RESCUE_MODIFIER_NODE;
             if (call.opening_loc.length != 0) {
                 // In a call's parentheses: operators, ranges and assignments
                 // too; `[(i + 1)]` keeps them.
@@ -808,6 +880,23 @@ fn redundantParens(t: *Tree, node: *Node) void {
             break :blk !loose(inner) and inner.kind != c.PM_HASH_NODE;
         },
         c.PM_ASSOC_NODE => !loose(inner) or symbolicLogic(t, inner),
+        // `a && (!b)`, `a && (b.c)`, `a && (b && c)`; a comparison keeps them.
+        c.PM_AND_NODE, c.PM_OR_NODE => blk: {
+            if (!symbolicLogic(t, parent)) break :blk false;
+            if (!loose(inner)) break :blk true;
+            // The same `&&`, on one line; on the right that regroups
+            // `a && (b && c)` as `(a && b) && c`, which means the same.
+            // RuboCop does this for `&&` only.
+            if (inner.kind != c.PM_AND_NODE or parent.kind != c.PM_AND_NODE or !symbolicLogic(t, inner)) break :blk false;
+            const f = inner.firstLive() orelse break :blk false;
+            const l = inner.lastLive() orelse break :blk false;
+            if (!f.sameLine(l)) break :blk false;
+            if (parent.children.items[0] != node) t.changed(parent);
+            break :blk true;
+        },
+        // `*(a.b)`, `case (x)`.
+        c.PM_SPLAT_NODE => !loose(inner),
+        c.PM_CASE_NODE => parent.children.items[0] == node and !loose(inner),
         c.PM_ARRAY_NODE => !loose(inner) or symbolicLogic(t, inner),
         // A whole statement: `(a || b)` as a method's last line.
         c.PM_STATEMENTS_NODE => blk: {
@@ -817,8 +906,10 @@ fn redundantParens(t: *Tree, node: *Node) void {
             if (owner.kind == c.PM_IF_NODE and as(c.pm_if_node_t, owner).if_keyword_loc.length == 0) break :blk false;
             if (owner.kind == c.PM_ELSE_NODE) if (owner.parent) |p| if (p.kind == c.PM_IF_NODE and as(c.pm_if_node_t, p).if_keyword_loc.length == 0) break :blk false;
             const write = isAssignment(inner.kind) or (inner.kind == c.PM_CALL_NODE and as(c.pm_call_node_t, inner).equal_loc.length != 0);
-            // `(a = b) if c` keeps them.
-            if (write) break :blk !modifierForm(owner);
+            // `(a = b) if c` keeps them, and so does a `begin` body.
+            if (write) break :blk !modifierForm(owner) and owner.kind != c.PM_BEGIN_NODE;
+            // A block's whole body: `{ |x| (x * 2) }`.
+            if (owner.kind == c.PM_BLOCK_NODE and parent.children.items.len == 1 and inner.kind == c.PM_CALL_NODE and isBinary(inner)) break :blk true;
             break :blk !loose(inner) or symbolicLogic(t, inner);
         },
         c.PM_CALL_NODE => blk: {
@@ -842,6 +933,21 @@ fn redundantParens(t: *Tree, node: *Node) void {
         },
     };
     if (!ok) return;
+    // `foo (/x/) => 1`: the first key of a braceless hash that is a bare
+    // call's first argument. One that would read as an operator takes the
+    // call's parentheses: `foo(/x/ => 1)`.
+    if (parent.kind == c.PM_ASSOC_NODE and parent.children.items[0] == node and open.gap.len > 0) if (keyedCall(parent)) |kc| {
+        const f = inner.firstLive() orelse return;
+        t.replace(node, inner);
+        f.gap = open.gap;
+        open.gap = "";
+        const operator = f.text.len > 0 and std.mem.indexOfScalar(u8, "+-*&[/?%<!~", f.text[0]) != null;
+        if (operator) {
+            @import("calls.zig").wrapArguments(t, kc.call, kc.args) catch return;
+            t.rebuild = true;
+        }
+        return;
+    };
     // `foo (x)` and `foo (x).y`: a grouped first argument, the space-before-
     // parenthesis rule's to fix, not this one's.
     if (open.gap.len > 0) if (open.previous()) |p| if (p.kind == c.PM_TOKEN_IDENTIFIER or p.kind == c.PM_TOKEN_METHOD_NAME) {
@@ -850,10 +956,14 @@ fn redundantParens(t: *Tree, node: *Node) void {
     // `-(1)` would become a negative literal; keep a number's sign apart.
     if (open.gap.len == 0) if (open.previous()) |p| if (p.text.len == 1 and (p.text[0] == '-' or p.text[0] == '+') and inner.kind != c.PM_CALL_NODE) return;
     t.replace(node, inner);
+    // `case(x)` → `case x`.
+    if (parent.kind == c.PM_CASE_NODE and open.gap.len == 0) if (inner.firstLive()) |f| {
+        f.gap = " ";
+    };
 }
 
 /// `if (x)` → `if x`.
-fn conditionParens(t: *Tree, node: *Node) void {
+fn conditionParens(t: *Tree, node: *Node, touching: bool) void {
     const pred: *const c.pm_node_t, const kw_loc = switch (node.kind) {
         c.PM_IF_NODE => .{ as(c.pm_if_node_t, node).predicate, as(c.pm_if_node_t, node).if_keyword_loc },
         c.PM_UNLESS_NODE => .{ as(c.pm_unless_node_t, node).predicate, as(c.pm_unless_node_t, node).unless_keyword_loc },
@@ -861,6 +971,8 @@ fn conditionParens(t: *Tree, node: *Node) void {
         else => .{ as(c.pm_until_node_t, node).predicate, as(c.pm_until_node_t, node).until_keyword_loc },
     };
     if (kw_loc.length == 0) return;
+    // `begin … end while(x)` keeps them.
+    if (node.flags & c.PM_LOOP_FLAGS_BEGIN_MODIFIER != 0 and (node.kind == c.PM_WHILE_NODE or node.kind == c.PM_UNTIL_NODE)) return;
     const parens = node.child(pred) orelse return;
     if (parens.kind != c.PM_PARENTHESES_NODE or parens.children.items.len != 1) return;
     const stmts = parens.children.items[0];
@@ -869,9 +981,13 @@ fn conditionParens(t: *Tree, node: *Node) void {
     // `/(?<a>.)/ =~ x` assigns too, but reads as a match.
     if ((isAssignment(inner.kind) and inner.kind != c.PM_MATCH_WRITE_NODE) or inner.kind == c.PM_RESCUE_MODIFIER_NODE or hasDoBlock(inner)) return;
     const open = parens.firstLive() orelse return;
-    // `if(x)` stays: the parentheses touch the keyword.
-    if (open.gap.len == 0) return;
+    // `if(x)` stays in the Rails styles: the parentheses touch the keyword.
+    // Standard spaces the keyword first, then they go.
+    if (open.gap.len == 0 and !touching) return;
     t.replace(parens, inner);
+    if (open.gap.len == 0) if (inner.firstLive()) |f| {
+        f.gap = " ";
+    };
 }
 
 fn hasDoBlock(node: *const Node) bool {
@@ -954,7 +1070,9 @@ fn continuations(t: *Tree) !void {
             => true,
             else => false,
         };
-        const after_ok = x.kind == c.PM_TOKEN_DOT or x.kind == c.PM_TOKEN_AMPERSAND_DOT;
+        // A leading `.`, or `&&`/`||`, which Ruby 4 reads as continuing the line.
+        const after_ok = x.kind == c.PM_TOKEN_DOT or x.kind == c.PM_TOKEN_AMPERSAND_DOT or
+            x.kind == c.PM_TOKEN_AMPERSAND_AMPERSAND or x.kind == c.PM_TOKEN_PIPE_PIPE;
         if (!before_ok and !after_ok) continue;
         // The `\\` and its newline become a newline token.
         const nl = std.mem.indexOfScalarPos(u8, x.gap, bs, '\n') orelse continue;
@@ -1057,6 +1175,16 @@ fn callWithoutParens(t: *Tree, node: *Node) void {
     }
     // `foo.bar ()`'s parentheses could hold an argument.
     deletePair(open, close);
+}
+
+/// Whether `name` is assigned in `node` before `before`.
+fn writesLocal(node: *const Node, name: []const u8, before: u32) bool {
+    switch (node.kind) {
+        c.PM_LOCAL_VARIABLE_WRITE_NODE, c.PM_LOCAL_VARIABLE_TARGET_NODE, c.PM_REQUIRED_PARAMETER_NODE, c.PM_OPTIONAL_PARAMETER_NODE => if (std.mem.eql(u8, node.value, name) and node.start < before) return true,
+        else => {},
+    }
+    for (node.children.items) |ch| if (writesLocal(ch, name, before)) return true;
+    return false;
 }
 
 /// Whether a local of that name is in scope at `node`.

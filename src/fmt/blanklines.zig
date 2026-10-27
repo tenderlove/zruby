@@ -231,6 +231,8 @@ fn insideArguments(t: *Tree, node: *Node) void {
     while (tok) |x| : (tok = x.after()) {
         if (x == close) break;
         if (!x.isBlank()) continue;
+        // A blank line before a comment stays.
+        if (x.after()) |n| if (n.kind == c.PM_TOKEN_COMMENT) continue;
         var up: ?*Node = x.node;
         const direct = while (up) |u| : (up = u.parent) {
             if (u == args or u == node) break true;
@@ -327,6 +329,8 @@ fn afterMagic(t: *Tree) !void {
     var tok = t.head;
     while (tok) |x| : (tok = x.next) {
         if (x.deleted or x.isNewline()) continue;
+        // The comments before the code, `=begin` blocks included.
+        if (x.kind == c.PM_TOKEN_EMBDOC_BEGIN or x.kind == c.PM_TOKEN_EMBDOC_LINE or x.kind == c.PM_TOKEN_EMBDOC_END) continue;
         if (x.kind != c.PM_TOKEN_COMMENT) break;
         if (isMagic(x.text)) last_magic = x;
     }
@@ -347,7 +351,7 @@ pub fn isMagic(text: []const u8) bool {
     }
     const colon = std.mem.indexOfScalar(u8, body_, ':') orelse return false;
     const key = std.mem.trim(u8, body_[0..colon], " \t");
-    const keys = [_][]const u8{ "frozen_string_literal", "encoding", "coding", "warn_indent", "shareable_constant_value", "typed" };
+    const keys = [_][]const u8{ "frozen_string_literal", "encoding", "coding", "warn_indent", "shareable_constant_value", "typed", "rbs_inline" };
     for (keys) |k| {
         if (key.len != k.len) continue;
         var same = true;

@@ -1,25 +1,34 @@
 # Compare `zruby fmt` with `standardrb --fix` on Rails files: how many come out
 # the same, and which cops standardrb still finds in ours (what we're missing).
-#   [REUSE=1] ruby standardrb.rb [LIMIT]
-# REUSE=1 keeps standardrb's side from the last run with the same LIMIT.
-# Run check_rails.sh first (it writes the file list). Needs Ruby master and the
-# standard gem.
+#   [REUSE=1] [ROOT=dir] ruby standardrb.rb [LIMIT]
+# REUSE=1 keeps standardrb's side from the last run with the same LIMIT and
+# ROOT. ROOT compares every .rb file under another directory instead. For
+# Rails, run check_rails.sh first (it writes the file list). Needs Ruby master
+# and the standard gem.
 require "fileutils"
 require "json"
 require "open3"
 require "rubocop"
 
-RAILS = File.expand_path("~/git/rails")
+RAILS = File.expand_path(ENV.fetch("ROOT", "~/git/rails"))
 ZRUBY = File.expand_path("../../zig-out/bin/zruby", __dir__)
 OUT = File.join(ENV.fetch("TMPDIR", "/tmp"), "zruby-fmt")
 limit = (ARGV[0] || 300).to_i
-theirs = File.join(OUT, "standardrb_theirs")
-ours = File.join(OUT, "standardrb_ours")
+suffix = ENV["ROOT"] ? "_" + File.basename(RAILS) : ""
+theirs = File.join(OUT, "standardrb_theirs#{suffix}")
+ours = File.join(OUT, "standardrb_ours#{suffix}")
 reuse = ENV["REUSE"] && File.exist?(File.join(theirs, ".limit")) && File.read(File.join(theirs, ".limit")) == limit.to_s
 FileUtils.rm_rf(reuse ? [ours] : [theirs, ours])
 
-files = File.readlines(File.join(OUT, "rails_all.txt"), chomp: true)
+files = if ENV["ROOT"]
+  Dir.chdir(RAILS) { Dir.glob("**/*.rb").sort }
+else
+  File.readlines(File.join(OUT, "rails_all.txt"), chomp: true)
+end
 files = files.each_slice([files.size / limit, 1].max).map(&:first)
+# The Rails checkout moves on; a file it dropped since the list was written
+# is skipped.
+files = files.select { |f| File.exist?(File.join(RAILS, f)) }
 files.each do |f|
   src = File.read(File.join(RAILS, f))
   (reuse ? [ours] : [theirs, ours]).each do |dir|

@@ -71,12 +71,53 @@ fn interpolation(open: *Token) void {
 
 /// More than one space between tokens becomes one; indentation and the space
 /// before a trailing comment stay.
-pub fn extraSpacing(t: *Tree) void {
+pub fn extraSpacing(t: *Tree) !void {
+    var keep: std.AutoHashMapUnmanaged(*Token, void) = .empty;
+    try unalignedPairs(t, t.root, &keep);
     var tok = t.head;
     while (tok) |x| : (tok = x.next) {
         if (x.deleted or x.gap.len < 2 or x.kind == c.PM_TOKEN_COMMENT) continue;
         if (!x.hasFreeGap() or x.isLineEnd()) continue;
+        if (keep.contains(x)) continue;
         x.gap = " ";
+    }
+}
+
+/// A hash over several lines whose first pair shares its line with what
+/// comes before: RuboCop can't line its keys up, and leaves the spacing
+/// inside the pairs after the first.
+fn unalignedPairs(t: *Tree, node: *Node, keep: *std.AutoHashMapUnmanaged(*Token, void)) !void {
+    for (node.children.items) |ch| try unalignedPairs(t, ch, keep);
+    if (node.kind != c.PM_HASH_NODE and node.kind != c.PM_KEYWORD_HASH_NODE) return;
+    // Arguments only; RuboCop lines other hashes up.
+    if (node.kind == c.PM_HASH_NODE) if (node.parent) |p| if (p.kind != c.PM_ARGUMENTS_NODE) return;
+    const items = node.children.items;
+    if (items.len < 2) return;
+    const first = items[0].firstLive() orelse return;
+    if (first.startsLine()) return;
+    const last = items[items.len - 1].firstLive() orelse return;
+    if (first.sameLine(last)) return;
+    for (items[1..], 1..) |pair, i| {
+        if (pair.kind != c.PM_ASSOC_NODE or pair.children.items.len != 2) continue;
+        const key_last = pair.children.items[0].lastLive() orelse continue;
+        const value_first = pair.children.items[1].firstLive() orelse continue;
+        // A `=>` keeps its spaces only lined up with a neighbour's.
+        if (rocket(pair)) |op| {
+            const near = [_]?*const Node{ items[i - 1], if (i + 1 < items.len) items[i + 1] else null };
+            // Only lines that move together stay aligned: not the first.
+            const aligned = for (near) |n| {
+                const nn = n orelse continue;
+                if (nn == items[0]) continue;
+                const o = rocket(nn) orelse continue;
+                if (o.line != op.line and o.col == op.col) break true;
+            } else false;
+            if (!aligned) continue;
+        }
+        var y = key_last.next;
+        while (y) |z| : (y = z.next) {
+            if (!z.deleted) try keep.put(t.arena, z, {});
+            if (z == value_first) break;
+        }
     }
 }
 
@@ -290,6 +331,8 @@ fn keyword(tok: *Token) void {
     if (n.kind == c.PM_TOKEN_AMPERSAND_DOT) return;
     switch (n.kind) {
         c.PM_TOKEN_PARENTHESIS_LEFT, c.PM_TOKEN_PARENTHESIS_LEFT_PARENTHESES, c.PM_TOKEN_PARENTHESIS_LEFT_GROUPING => switch (tok.kind) {
+            // `begin … end while(x)` stays as RuboCop leaves it.
+            c.PM_TOKEN_KEYWORD_WHILE_MODIFIER, c.PM_TOKEN_KEYWORD_UNTIL_MODIFIER => if (tok.node.flags & c.PM_LOOP_FLAGS_BEGIN_MODIFIER != 0) return,
             c.PM_TOKEN_KEYWORD_BREAK,
             c.PM_TOKEN_KEYWORD_DEFINED,
             c.PM_TOKEN_KEYWORD_NEXT,
@@ -376,6 +419,11 @@ fn firstArg(node: *Node, lines: *const Lines) void {
     if (name.len == 0 or !(std.ascii.isAlphabetic(name[0]) or name[0] == '_' or name[0] >= 0x80)) return;
     if (std.mem.endsWith(u8, name, "=")) return;
     const arg = node.children.items[@intFromBool(call.receiver != null)].firstLive() orelse return;
+    // `foo"x"`, `foo:a`, `foo 1`: a quote, colon or digit after the name.
+    if (arg.gap.len == 0 and arg.text.len > 0 and std.mem.indexOfScalar(u8, "\"':0123456789", arg.text[0]) != null) {
+        arg.gap = " ";
+        return;
+    }
     if (!arg.hasFreeGap() or std.mem.eql(u8, arg.gap, " ") or arg.gap.len == 0) return;
     if (operators.alignedWithNeighbour(lines, arg)) return;
     arg.gap = " ";
@@ -438,4 +486,11 @@ fn defaultEquals(t: *Tree, node: *Node) void {
     if (eq.after()) |n| {
         if (!n.isLineEnd()) space(n);
     }
+}
+
+fn rocket(pair: *const Node) ?*Token {
+    if (pair.kind != c.PM_ASSOC_NODE) return null;
+    const key_last = pair.children.items[0].lastLive() orelse return null;
+    const op = key_last.after() orelse return null;
+    return if (op.kind == c.PM_TOKEN_EQUAL_GREATER) op else null;
 }

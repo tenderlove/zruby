@@ -38,6 +38,9 @@ AllCops:
 
 files = File.readlines(File.join(OUT, "rails_all.txt"), chomp: true)
 files = files.each_slice([files.size / limit, 1].max).map(&:first)
+# The Rails checkout moves on; a file it dropped since the list was written
+# is skipped.
+files = files.select { |f| File.exist?(File.join(RAILS, f)) }
 mutated = {}
 Dir.chdir(RAILS) do
   files.each do |f|

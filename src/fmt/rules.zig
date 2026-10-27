@@ -58,6 +58,9 @@ pub const Rules = struct {
     rescue_alignment: bool = false,
     /// `end` of class, module, if, while, case.
     indent_end: bool = false,
+    /// `x = if …`, `a << if …`, `f(if …`: `end` under the line's start,
+    /// whatever it was under.
+    end_at_variable: bool = false,
     indent_def_block_end: bool = false,
     indent_else: bool = false,
     /// `when` under `end`.
@@ -199,7 +202,6 @@ pub const Rules = struct {
                 .empty_else = true,
                 .redundant_begin = true,
                 .small_rewrites = true,
-                .and_or = true,
                 .percent_delimiters = true,
                 .lambda_parens = true,
                 .trailing_commas = true,
@@ -208,6 +210,7 @@ pub const Rules = struct {
                 .indent_bodies = true,
                 .initial_indentation = true,
                 .fixed_continuations = true,
+                .end_at_variable = true,
                 .rescue_alignment = true,
                 .indent_end = true,
                 .indent_def_block_end = true,

@@ -27,6 +27,7 @@ pub fn visit(t: *Tree, rules: Rules, node: *Node) !void {
                 return;
             }
             if (node.kind == c.PM_X_STRING_NODE or node.kind == c.PM_INTERPOLATED_X_STRING_NODE) return;
+            if (rules.small_rewrites) try implicitConcatenation(t, node);
             if (rules.redundant_escapes) try redundantEscapes(t, node);
             if (rules.bare_percent) try barePercent(t, node);
         },
@@ -35,7 +36,10 @@ pub fn visit(t: *Tree, rules: Rules, node: *Node) !void {
             if (rules.symbol_conversion) symbolConversion(t, node);
         },
         c.PM_INTEGER_NODE => if (rules.octal_prefix) try octalPrefix(t, node),
-        c.PM_REGULAR_EXPRESSION_NODE, c.PM_INTERPOLATED_REGULAR_EXPRESSION_NODE => if (rules.small_rewrites) try regexpCharacterClass(t, node),
+        c.PM_REGULAR_EXPRESSION_NODE, c.PM_INTERPOLATED_REGULAR_EXPRESSION_NODE => if (rules.small_rewrites) {
+            try regexpCharacterClass(t, node);
+            try regexpEscapes(t, node);
+        },
         else => {},
     }
 }
@@ -65,7 +69,8 @@ fn meaningful(ch: u8, next: ?u8, keep: [2]u8) bool {
         '\\', 'a', 'b', 'e', 'f', 'n', 'r', 's', 't', 'v', 'x', 'u', 'c', 'C', 'M', '0'...'7', '\n', '\r' => true,
         // `\#` keeps `#{`, `#@` and `#$` from interpolating.
         '#' => next != null and (next.? == '{' or next.? == '@' or next.? == '$'),
-        else => !std.ascii.isPrint(ch) or ch >= 0x80,
+        // RuboCop leaves a letter's escape, meaningful or not: `\K`.
+        else => !std.ascii.isPrint(ch) or ch >= 0x80 or std.ascii.isAlphabetic(ch),
     };
 }
 
@@ -120,7 +125,17 @@ fn quotedSymbol(t: *Tree, node: *Node) !void {
     const open = t.atLoc(n.opening_loc) orelse return;
     const close = t.atLoc(n.closing_loc) orelse return;
     const content = t.src[n.content_loc.start..][0..n.content_loc.length];
-    if (std.mem.indexOfAny(u8, content, "\"\\#") != null) return;
+    if (std.mem.indexOfScalar(u8, content, '"') != null) return;
+    for ([_][]const u8{ "#{", "#@", "#$" }) |x| if (std.mem.indexOf(u8, content, x) != null) return;
+    // As for strings: `\\` and `\'` only, each backslash read on its own.
+    for (content, 0..) |ch, b| {
+        if (ch != '\\') continue;
+        if (b + 1 < content.len and content[b + 1] != '\'' and content[b + 1] != '\\') return;
+    }
+    if (std.mem.indexOf(u8, content, "\\'")) |_| {
+        const tok = t.atLoc(n.content_loc) orelse return;
+        tok.text = try std.mem.replaceOwned(u8, t.arena, tok.text, "\\'", "'");
+    }
     if (std.mem.eql(u8, open.text, ":'") and std.mem.eql(u8, close.text, "'")) {
         open.text = ":\"";
         close.text = "\"";
@@ -191,10 +206,14 @@ fn heredocDelimiter(t: *Tree, node: *Node) !void {
         quote = word[0];
         word = word[1 .. word.len - 1];
     }
-    for (word) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '_')) return;
-    if (word.len == 0) return;
+    // `'end;'`: a quoted delimiter may hold more than a word, and keeps its
+    // quotes then.
+    const ident = for (word) |ch| {
+        if (!(std.ascii.isAlphanumeric(ch) or ch == '_')) break false;
+    } else true;
+    if (word.len == 0 or (!ident and quote == null)) return;
     var changed = false;
-    if (quote) |q| {
+    if (quote != null and ident) if (quote) |q| {
         const body = t.src[node.body_start..node.body_end];
         const plain = if (q == '"') true else std.mem.indexOfScalar(u8, body, '\\') == null and
             std.mem.indexOf(u8, body, "#{") == null and std.mem.indexOf(u8, body, "#@") == null and std.mem.indexOf(u8, body, "#$") == null;
@@ -203,7 +222,7 @@ fn heredocDelimiter(t: *Tree, node: *Node) !void {
             changed = true;
             t.rebuild = true;
         }
-    }
+    };
     var upper: std.ArrayList(u8) = .empty;
     for (word) |ch| {
         if (std.ascii.isLower(ch)) changed = true;
@@ -221,7 +240,13 @@ fn heredocDelimiter(t: *Tree, node: *Node) !void {
 fn characterLiteral(t: *Tree, node: *Node) !void {
     if (node.kind != c.PM_STRING_NODE) return;
     const open = node.firstLive() orelse return;
-    if (open.kind != c.PM_TOKEN_CHARACTER_LITERAL or open.text.len != 2) return;
+    if (open.kind != c.PM_TOKEN_CHARACTER_LITERAL) return;
+    // `?\n` → `"\n"`.
+    if (open.text.len == 3 and open.text[1] == '\\' and std.mem.indexOfScalar(u8, "ntrfvaes0", open.text[2]) != null) {
+        _ = t.rewrite(node, try std.mem.concat(t.arena, u8, &.{ "\"", open.text[1..3], "\"" }));
+        return;
+    }
+    if (open.text.len != 2) return;
     const ch = open.text[1];
     if (!std.ascii.isPrint(ch) or ch == '\\') return;
     _ = t.rewrite(node, if (ch == '\'') "\"'\"" else try std.mem.concat(t.arena, u8, &.{ "'", open.text[1..2], "'" }));
@@ -364,18 +389,164 @@ fn heredocEscapes(t: *Tree, node: *Node) !void {
         if (x.pos >= node.body_end) break;
         if (x.deleted or x.kind != c.PM_TOKEN_STRING_CONTENT) continue;
         if (x.node != node and (x.node.parent != node or x.node.kind != c.PM_STRING_NODE)) continue;
-        if (std.mem.indexOf(u8, x.text, "\\\"") == null) continue;
-        // Escapes pair up: `\\"` is a backslash, then a quote.
+        if (std.mem.indexOf(u8, x.text, "\\\"") == null and std.mem.indexOf(u8, x.text, "\\#") == null) continue;
+        // Escapes pair up: `\\"` is a backslash, then a quote. `\#` is `#`
+        // unless what follows would interpolate.
         var out: std.ArrayList(u8) = .empty;
         var i: usize = 0;
         while (i < x.text.len) : (i += 1) {
             if (x.text[i] == '\\' and i + 1 < x.text.len) {
-                if (x.text[i + 1] != '"') try out.append(t.arena, '\\');
+                const e = x.text[i + 1];
+                const hash = e == '#' and (i + 2 >= x.text.len or std.mem.indexOfScalar(u8, "{@$", x.text[i + 2]) == null);
+                if (e != '"' and !hash) try out.append(t.arena, '\\');
                 try out.append(t.arena, x.text[i + 1]);
                 i += 1;
             } else try out.append(t.arena, x.text[i]);
         }
         x.text = out.items;
         t.rebuild = true;
+    }
+}
+
+/// `/a\-b\:c/` → `/a-b:c/`, and `[\-x]` → `[-x]`: escapes that mean the
+/// character anyway. The delimiter, `\.`, `\#` and the like stay.
+fn regexpEscapes(t: *Tree, node: *Node) !void {
+    const open = node.firstLive() orelse return;
+    const close = node.lastLive() orelse return;
+    const delims: []const u8 = if (std.mem.startsWith(u8, open.text, "%r")) try std.mem.concat(t.arena, u8, &.{ open.text[2..], close.text[0..1] }) else "/";
+    var tok = open.after();
+    var depth: usize = 0;
+    while (tok) |x| : (tok = x.after()) {
+        if (x == close) break;
+        switch (x.kind) {
+            c.PM_TOKEN_EMBEXPR_BEGIN => depth += 1,
+            c.PM_TOKEN_EMBEXPR_END => depth -|= 1,
+            c.PM_TOKEN_STRING_CONTENT => if (depth == 0) {
+                const s = x.text;
+                var out: std.ArrayList(u8) = .empty;
+                var changed = false;
+                var class: usize = 0;
+                var class_start: usize = 0;
+                var i: usize = 0;
+                while (i < s.len) : (i += 1) {
+                    const ch = s[i];
+                    if (ch == '\\' and i + 1 < s.len) {
+                        const e = s[i + 1];
+                        const plain = std.mem.indexOfScalar(u8, delims, e) == null and if (class == 0)
+                            std.mem.indexOfScalar(u8, "-:=@%&~,<>'\"!/_", e) != null
+                        else if (e == '-')
+                            // `-` at a class's edge.
+                            i == class_start or (i + 2 < s.len and s[i + 2] == ']')
+                        else
+                            // In a class, punctuation but `[ ] ^ \\` means itself.
+                            // `\#` stays: `#$x` would interpolate, and `/x` reads `#` as a comment.
+                            std.mem.indexOfScalar(u8, "-:=@%&~,<>'\"!.*+?(){}|$/;_`", e) != null;
+                        if (plain) {
+                            try out.append(t.arena, e);
+                            changed = true;
+                        } else try out.appendSlice(t.arena, s[i .. i + 2]);
+                        i += 1;
+                        continue;
+                    }
+                    if (ch == '[') {
+                        class += 1;
+                        // After `[^`, RuboCop keeps `\-`.
+                        class_start = i + 1;
+                    } else if (ch == ']' and class > 0) class -= 1;
+                    try out.append(t.arena, ch);
+                }
+                if (changed) {
+                    x.text = out.items;
+                    t.changed(node);
+                }
+            },
+            else => {},
+        }
+    }
+}
+
+/// `"a""b"` on one line → `"a" + "b"`.
+fn implicitConcatenation(t: *Tree, node: *Node) !void {
+    if (node.kind != c.PM_INTERPOLATED_STRING_NODE) return;
+    if (as(c.pm_interpolated_string_node_t, node).opening_loc.length != 0) return;
+    const parts = node.children.items;
+    // Quoted strings only: a `%W` word's parts have no quotes.
+    for (parts) |part| {
+        const f = part.firstLive() orelse return;
+        if (f.kind != c.PM_TOKEN_STRING_BEGIN or f.text.len == 0 or (f.text[0] != '"' and f.text[0] != '\'')) return;
+    }
+    for (parts[0 .. parts.len - 1], parts[1..]) |a, b| {
+        const al = a.lastLive() orelse continue;
+        const bf = b.firstLive() orelse continue;
+        if (!al.sameLine(bf) or std.mem.indexOfScalar(u8, bf.gap, '\n') != null) continue;
+        _ = try t.insertBefore(bf, c.PM_TOKEN_PLUS, "+", bf.gap);
+        bf.gap = " ";
+        t.changed(node);
+    }
+}
+
+/// `=begin`/`=end` → `#` lines.
+pub fn blockComments(t: *Tree) !void {
+    var tok = t.head;
+    while (tok) |x| : (tok = x.next) {
+        if (x.deleted or x.kind != c.PM_TOKEN_EMBDOC_BEGIN) continue;
+        const head = std.mem.trimEnd(u8, x.text, "\r\n");
+        if (!std.mem.startsWith(u8, head, "=begin")) continue;
+        if (head.len > 6 and head[6] != ' ' and head[6] != '\t') continue;
+        var out: std.ArrayList(u8) = .empty;
+        // `=begin note` starts with the note.
+        const note = std.mem.trim(u8, head[6..], " \t");
+        if (note.len > 0) {
+            try out.appendSlice(t.arena, "# ");
+            try out.appendSlice(t.arena, note);
+            try out.append(t.arena, '\n');
+        }
+        var y = x.next;
+        while (y) |z| : (y = z.next) {
+            if (z.kind == c.PM_TOKEN_EMBDOC_END) break;
+            if (z.kind != c.PM_TOKEN_EMBDOC_LINE) return;
+            const line = std.mem.trimEnd(u8, z.text, "\r\n");
+            try out.appendSlice(t.arena, if (line.len == 0) "#" else "# ");
+            try out.appendSlice(t.arena, line);
+            try out.append(t.arena, '\n');
+        }
+        const end = y orelse return;
+        if (!std.mem.eql(u8, std.mem.trimEnd(u8, end.text, "\r\n"), "=end")) continue;
+        y = x.next;
+        while (y) |z| : (y = z.next) {
+            z.remove();
+            if (z == end) break;
+        }
+        x.text = out.items;
+        x.kind = c.PM_TOKEN_COMMENT;
+        t.rebuild = true;
+    }
+}
+
+/// A `# encoding: utf-8` magic comment says what Ruby assumes anyway.
+pub fn encodingComment(t: *Tree) void {
+    var tok = t.head;
+    while (tok) |x| : (tok = x.next) {
+        if (x.deleted) continue;
+        if (x.isNewline()) continue;
+        if (x.kind != c.PM_TOKEN_COMMENT) return;
+        // A magic comment is on the first line, or the second after `#!`.
+        if (std.mem.count(u8, t.src[0..@min(x.pos, t.src.len)], "\n") > 1) return;
+        const body = std.mem.trimStart(u8, x.text[1..], " \t");
+        if (!std.ascii.startsWithIgnoreCase(body, "encoding") and !std.ascii.startsWithIgnoreCase(body, "coding") and !std.mem.startsWith(u8, body, "-*-")) continue;
+        var lower: [128]u8 = undefined;
+        if (x.text.len > lower.len) continue;
+        const l = std.ascii.lowerString(&lower, x.text);
+        const at = std.mem.indexOf(u8, l, "coding") orelse continue;
+        var rest = std.mem.trimStart(u8, l[at + 6 ..], " ");
+        if (rest.len == 0 or (rest[0] != ':' and rest[0] != '=')) continue;
+        rest = std.mem.trim(u8, rest[1..], " ");
+        rest = std.mem.trimEnd(u8, rest, "-* ");
+        if (!std.mem.eql(u8, rest, "utf-8")) continue;
+        const nl = x.after();
+        x.remove();
+        if (nl) |n| if (n.isNewline()) n.remove();
+        t.rebuild = true;
+        return;
     }
 }
