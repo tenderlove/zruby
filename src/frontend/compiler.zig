@@ -1767,9 +1767,10 @@ pub const Compiler = struct {
             c.PM_CONSTANT_READ_NODE => cref,
             c.PM_CONSTANT_PATH_NODE => blk: {
                 const cast: *const c.pm_constant_path_node_t = @ptrCast(@alignCast(path));
-                // No parent means `class ::Foo` — the root cbase isn't wired yet.
-                const parent = cast.*.parent orelse return cc.notImplemented(path, "`class ::Foo` (a top-level constant path)");
-                break :blk try cc.compileNode(scope, parent);
+                break :blk if (cast.*.parent) |parent|
+                    try cc.compileNode(scope, parent)
+                else
+                    try scope.pushLoadRootCbase();
             },
             else => return cc.notImplemented(path, "a class name of this kind"),
         };
@@ -4251,11 +4252,11 @@ pub const Compiler = struct {
 
     fn compileConstantPathWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_constant_path_write_node_t) !*Insn {
         const target: *const c.pm_constant_path_node_t = @ptrCast(@alignCast(node.*.target));
-        // No parent means `::B = v`, a write rooted at Object; the root cbase isn't
-        // wired yet, same gap as `compileConstantPathNode`.
-        const parent = target.*.parent orelse return cc.notImplemented(@ptrCast(node), "`::Foo = v` (a top-level constant path)");
         // Receiver before value: `a::B = c` evaluates left to right.
-        const owner = try cc.compileNode(scope, parent);
+        const owner = if (target.*.parent) |parent|
+            try cc.compileNode(scope, parent)
+        else
+            try scope.pushLoadRootCbase();
         const value = try cc.compileNode(scope, @ptrCast(node.*.value));
         _ = try scope.pushSetConstant(owner, cc.stringFromId(target.*.name), value);
         return value;
@@ -4269,9 +4270,10 @@ pub const Compiler = struct {
             c.PM_CONSTANT_READ_NODE => cref,
             c.PM_CONSTANT_PATH_NODE => blk: {
                 const cast: *const c.pm_constant_path_node_t = @ptrCast(@alignCast(path));
-                // No parent means `class ::Foo` — the root cbase isn't wired yet.
-                const parent = cast.*.parent orelse return cc.notImplemented(path, "`module ::Foo` (a top-level constant path)");
-                break :blk try cc.compileNode(scope, parent);
+                break :blk if (cast.*.parent) |parent|
+                    try cc.compileNode(scope, parent)
+                else
+                    try scope.pushLoadRootCbase();
             },
             else => return cc.notImplemented(path, "a module name of this kind"),
         };
@@ -4378,6 +4380,17 @@ pub const Compiler = struct {
                     .args = &.{},
                 });
             },
+            c.PM_CONSTANT_PATH_TARGET_NODE => {
+                const t: *const c.pm_constant_path_target_node_t = @ptrCast(@alignCast(target));
+                const owner = if (t.*.parent) |parent|
+                    try cc.compileNode(scope, parent)
+                else
+                    try scope.pushLoadRootCbase();
+                try preps.items.append(cc.allocator, .{
+                    .recv = owner,
+                    .args = &.{},
+                });
+            },
             c.PM_INDEX_TARGET_NODE => {
                 const t: *const c.pm_index_target_node_t = @ptrCast(@alignCast(target));
                 // `a&.[i] = v` must no-op when `a` is nil, and a block argument on an
@@ -4448,6 +4461,11 @@ pub const Compiler = struct {
                 const cref = try scope.readVariable(.cref, scope.currentBlock());
                 const constant_name = self.stringFromId(t.*.name);
                 _ = try scope.pushSetConstant(cref, constant_name, value);
+            },
+            c.PM_CONSTANT_PATH_TARGET_NODE => {
+                const t: *const c.pm_constant_path_target_node_t = @ptrCast(@alignCast(target));
+                const prep = preps.take();
+                _ = try scope.pushSetConstant(prep.recv, self.stringFromId(t.*.name), value);
             },
             // Inside a destructuring parameter the names are parameters, not local
             // targets: `do |(a, b)|` has `a` as a RequiredParameterNode. Binding one
@@ -4910,7 +4928,9 @@ pub const Compiler = struct {
     fn nestedPath(cc: *Compiler, path: *const c.pm_node_t) !?[]const u8 {
         if (!cc.lexical_known) return null;
         const text = prism.text(cc.parser, path.*.location);
-        const full = if (cc.lexical_path) |outer|
+        const full = if (std.mem.startsWith(u8, text, "::"))
+            try cc.allocator.dupe(u8, text[2..])
+        else if (cc.lexical_path) |outer|
             try std.fmt.allocPrint(cc.allocator, "{s}::{s}", .{ outer, text })
         else
             try cc.allocator.dupe(u8, text);

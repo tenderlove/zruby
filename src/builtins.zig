@@ -905,6 +905,29 @@ test "global variable operator, and/or, and multi-write targets" {
     ));
 }
 
+test "top-level constant path definitions, writes, and target assignments" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\class Enclosing
+        \\  class ::TopLevelClass
+        \\    def self.name_check = "TopLevelClass"
+        \\  end
+        \\  module ::TopLevelModule
+        \\    def self.name_check = "TopLevelModule"
+        \\  end
+        \\  ::TopLevelConst = "top_const"
+        \\  ::TopA, ::TopB = 101, 202
+        \\end
+        \\TopLevelClass.name_check == "TopLevelClass" &&
+        \\  TopLevelModule.name_check == "TopLevelModule" &&
+        \\  TopLevelConst == "top_const" &&
+        \\  TopA == 101 && TopB == 202
+    ));
+}
+
 test "Array#each survives redefinition of the methods it used to depend on" {
     const mem = testing.allocator;
 
