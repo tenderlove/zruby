@@ -40,7 +40,7 @@ unless reuse
   Dir.chdir(theirs) { Open3.capture2e("standardrb", "--fix", *files) }
   File.write(File.join(theirs, ".limit"), limit.to_s)
 end
-Dir.chdir(ours) { Open3.capture2e(ZRUBY, "fmt", "-w", *files) }
+Dir.chdir(ours) { Open3.capture2e(ZRUBY, "fmt", *files) }
 
 same = files.count { |f| File.read(File.join(theirs, f)) == File.read(File.join(ours, f)) }
 puts "#{same} of #{files.size} files match standardrb --fix"

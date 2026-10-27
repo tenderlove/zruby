@@ -111,20 +111,21 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-/// `zruby fmt`: print each file in Standard's style, or rewrite it with `-w`.
-/// With no files, formats stdin to stdout.
+/// `zruby fmt`: rewrite each file in place in Standard's style. With no
+/// files, formats stdin to stdout.
 fn runFmt(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterator) !void {
     const params = comptime clap.parseParamsComptime(
         \\-h, --help   Display this help and exit.
-        \\-w, --write  Rewrite the files in place instead of printing them.
+        \\-n, --dry-run Print the formatted files instead of rewriting them.
         \\--check      Print the files that would change, and exit 1 if any would.
         \\--verify     Check the formatter itself: the output parses back to the tree
         \\             it printed. Prints each file where it doesn't.
-        \\--tlo        Also drop the parentheses Standard leaves to taste: around def
-        \\             parameters, and on calls in statement position.
+        \\--tlo        Formatting only (none of Standard's code rewrites), and drop
+        \\             the parentheses around def parameters and on calls in
+        \\             statement position.
         \\--rails      Format in the style Rails apps use (rubocop-rails-omakase).
         \\--rails-core Format in the Rails framework's own style.
-        \\<str>...     Ruby files to format.
+        \\<str>...     Ruby files or directories to format in place.
         \\
     );
     var diag = clap.Diagnostic{};
@@ -213,10 +214,10 @@ fn runFmt(io: std.Io, gpa: std.mem.Allocator, iter: *std.process.Args.Iterator) 
         if (res.args.check != 0) {
             if (differs) try out.interface.print("{s}\n", .{path});
             changed = changed or differs;
-        } else if (res.args.write != 0) {
-            if (differs) try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = formatted });
-        } else {
+        } else if (res.args.@"dry-run" != 0) {
             try out.interface.writeAll(formatted);
+        } else if (differs) {
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = formatted });
         }
     }
     if (failed or changed) {
