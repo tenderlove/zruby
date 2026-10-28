@@ -349,6 +349,8 @@ pub const Compiler = struct {
             c.PM_FORWARDING_SUPER_NODE => try cc.compileForwardingSuperNode(scope, @ptrCast(@alignCast(node))),
             c.PM_BACK_REFERENCE_READ_NODE => try cc.compileBackReferenceReadNode(scope, @ptrCast(node)),
             c.PM_NUMBERED_REFERENCE_READ_NODE => try cc.compileNumberedReferenceReadNode(scope, @ptrCast(node)),
+            c.PM_GLOBAL_VARIABLE_AND_WRITE_NODE => try cc.compileGlobalVariableAndWriteNode(scope, @ptrCast(@alignCast(node))),
+            c.PM_GLOBAL_VARIABLE_OPERATOR_WRITE_NODE => try cc.compileGlobalVariableOperatorWriteNode(scope, @ptrCast(@alignCast(node))),
             c.PM_GLOBAL_VARIABLE_OR_WRITE_NODE => try cc.compileGlobalVariableOrWriteNode(scope, @ptrCast(@alignCast(node))),
             c.PM_GLOBAL_VARIABLE_READ_NODE => try cc.compileGlobalVariableReadNode(scope, @ptrCast(node)),
             c.PM_GLOBAL_VARIABLE_WRITE_NODE => try cc.compileGlobalVariableWriteNode(scope, @ptrCast(@alignCast(node))),
@@ -397,6 +399,7 @@ pub const Compiler = struct {
             c.PM_SUPER_NODE => try cc.compileSuperNode(scope, @ptrCast(@alignCast(node))),
             c.PM_SYMBOL_NODE => try cc.compileSymbolNode(scope, @ptrCast(@alignCast(node))),
             c.PM_TRUE_NODE => try cc.compileTrueNode(scope, @ptrCast(node)),
+            c.PM_UNDEF_NODE => try cc.compileUndefNode(scope, @ptrCast(@alignCast(node))),
             c.PM_UNLESS_NODE => try cc.compileUnlessNode(scope, @ptrCast(@alignCast(node))),
             c.PM_UNTIL_NODE => try cc.compileUntilNode(scope, @ptrCast(@alignCast(node))),
             c.PM_WHILE_NODE => try cc.compileWhileNode(scope, @ptrCast(@alignCast(node))),
@@ -1764,9 +1767,10 @@ pub const Compiler = struct {
             c.PM_CONSTANT_READ_NODE => cref,
             c.PM_CONSTANT_PATH_NODE => blk: {
                 const cast: *const c.pm_constant_path_node_t = @ptrCast(@alignCast(path));
-                // No parent means `class ::Foo` — the root cbase isn't wired yet.
-                const parent = cast.*.parent orelse return cc.notImplemented(path, "`class ::Foo` (a top-level constant path)");
-                break :blk try cc.compileNode(scope, parent);
+                break :blk if (cast.*.parent) |parent|
+                    try cc.compileNode(scope, parent)
+                else
+                    try scope.pushLoadRootCbase();
             },
             else => return cc.notImplemented(path, "a class name of this kind"),
         };
@@ -2612,9 +2616,72 @@ pub const Compiler = struct {
         return try scope.pushGetBackref(.{ .kind = .group, .n = @intCast(n) });
     }
 
+    fn readGlobalVariable(scope: *Scope, name: []const u8) !*Insn {
+        // `$!` is the exception in flight, which a handler keeps in `errinfo`.
+        if (std.mem.eql(u8, name, "$!")) {
+            const index = comptime primitive.indexOf(&primitive.table, "rb_errinfo_visible").?;
+            return try scope.pushInvokeBuiltin(index, "rb_errinfo_visible", &.{try scope.pushGetException()});
+        }
+        // `$~` belongs to the method frame, not the global table.
+        if (std.mem.eql(u8, name, "$~")) {
+            const index = comptime primitive.indexOf(&primitive.table, "rb_backref_get").?;
+            return try scope.pushInvokeBuiltin(index, "rb_backref_get", &.{});
+        }
+        return try scope.pushGetGlobalVariable(name);
+    }
+
+    fn writeGlobalVariable(scope: *Scope, name: []const u8, value: *Insn) !void {
+        if (std.mem.eql(u8, name, "$~")) {
+            const index = comptime primitive.indexOf(&primitive.table, "rb_backref_set").?;
+            _ = try scope.pushInvokeBuiltin(index, "rb_backref_set", &.{value});
+            return;
+        }
+        try scope.pushSetGlobalVariable(name, value);
+    }
+
+    fn compileGlobalVariableAndWriteNode(self: *Compiler, scope: *Scope, node: *const c.pm_global_variable_and_write_node_t) !*Insn {
+        const name = self.stringFromId(node.*.name);
+        const current = try readGlobalVariable(scope, name);
+
+        const on_true = try scope.newBlock();
+        const on_false = try scope.newBlock();
+        const merge = try scope.newBlock();
+
+        const cmp = try scope.pushTest(current);
+        try scope.pushCond(cmp, on_true, on_false);
+
+        try scope.sealBlock(on_true);
+        try scope.sealBlock(on_false);
+
+        scope.setCurrentBlock(on_true);
+        const rhs = try self.compileNode(scope, node.*.value);
+        try writeGlobalVariable(scope, name, rhs);
+        try scope.pushJump(merge);
+
+        scope.setCurrentBlock(on_false);
+        try scope.pushJump(merge);
+
+        try scope.sealBlock(merge);
+        scope.setCurrentBlock(merge);
+
+        var phi_params: std.ArrayList(*Insn) = .empty;
+        try phi_params.appendSlice(self.allocator, &.{ rhs, current });
+        return try scope.pushPhi(phi_params);
+    }
+
+    fn compileGlobalVariableOperatorWriteNode(self: *Compiler, scope: *Scope, node: *const c.pm_global_variable_operator_write_node_t) !*Insn {
+        const name = self.stringFromId(node.*.name);
+        const current_value = try readGlobalVariable(scope, name);
+        const op = self.stringFromId(node.*.binary_operator);
+
+        const new_value = try scope.pushCall(current_value, op, &.{try self.compileNode(scope, node.*.value)});
+        try writeGlobalVariable(scope, name, new_value);
+        return new_value;
+    }
+
     fn compileGlobalVariableOrWriteNode(self: *Compiler, scope: *Scope, node: *const c.pm_global_variable_or_write_node_t) !*Insn {
         const name = self.stringFromId(node.*.name);
-        const current = try scope.pushGetGlobalVariable(name);
+        const current = try readGlobalVariable(scope, name);
 
         const on_true = try scope.newBlock();
         const on_false = try scope.newBlock();
@@ -2629,7 +2696,7 @@ pub const Compiler = struct {
 
         scope.setCurrentBlock(on_false);
         const rhs = try self.compileNode(scope, node.*.value);
-        _ = try scope.pushSetGlobalVariable(name, rhs);
+        try writeGlobalVariable(scope, name, rhs);
         try scope.pushJump(merge);
 
         scope.setCurrentBlock(on_true);
@@ -2644,29 +2711,13 @@ pub const Compiler = struct {
     }
 
     fn compileGlobalVariableReadNode(cc: *Compiler, scope: *Scope, node: *const c.pm_global_variable_read_node_t) !*Insn {
-        const name = cc.stringFromId(node.*.name);
-        // `$!` is the exception in flight, which a handler keeps in `errinfo`.
-        if (std.mem.eql(u8, name, "$!")) {
-            const index = comptime primitive.indexOf(&primitive.table, "rb_errinfo_visible").?;
-            return try scope.pushInvokeBuiltin(index, "rb_errinfo_visible", &.{try scope.pushGetException()});
-        }
-        // `$~` belongs to the method frame, not the global table.
-        if (std.mem.eql(u8, name, "$~")) {
-            const index = comptime primitive.indexOf(&primitive.table, "rb_backref_get").?;
-            return try scope.pushInvokeBuiltin(index, "rb_backref_get", &.{});
-        }
-        return try scope.pushGetGlobalVariable(name);
+        return try readGlobalVariable(scope, cc.stringFromId(node.*.name));
     }
 
     fn compileGlobalVariableWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_global_variable_write_node_t) !*Insn {
         const name = cc.stringFromId(node.*.name);
         const value = try cc.compileNode(scope, @ptrCast(node.*.value));
-        if (std.mem.eql(u8, name, "$~")) {
-            const index = comptime primitive.indexOf(&primitive.table, "rb_backref_set").?;
-            _ = try scope.pushInvokeBuiltin(index, "rb_backref_set", &.{value});
-            return value;
-        }
-        try scope.pushSetGlobalVariable(name, value);
+        try writeGlobalVariable(scope, name, value);
         return value;
     }
 
@@ -3222,6 +3273,19 @@ pub const Compiler = struct {
     fn compileParenthesesNode(cc: *Compiler, scope: *Scope, node: *const c.pm_parentheses_node_t) !*Insn {
         if (node.*.body) |body| {
             return try cc.compileNode(scope, body);
+        }
+        return try scope.pushLoadNil();
+    }
+
+    fn compileUndefNode(self: *Compiler, scope: *Scope, node: *const c.pm_undef_node_t) !*Insn {
+        if (node.*.names.size > 0) {
+            const fcore = try scope.pushLoadFrozenCore();
+            const cref = try scope.readVariable(.cref, scope.currentBlock());
+            const list = node.*.names.nodes[0..node.*.names.size];
+            for (list) |child| {
+                const val = try self.compileNode(scope, child);
+                _ = try scope.pushCall(fcore, "undefine_method", &.{ cref, val });
+            }
         }
         return try scope.pushLoadNil();
     }
@@ -4188,11 +4252,11 @@ pub const Compiler = struct {
 
     fn compileConstantPathWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_constant_path_write_node_t) !*Insn {
         const target: *const c.pm_constant_path_node_t = @ptrCast(@alignCast(node.*.target));
-        // No parent means `::B = v`, a write rooted at Object; the root cbase isn't
-        // wired yet, same gap as `compileConstantPathNode`.
-        const parent = target.*.parent orelse return cc.notImplemented(@ptrCast(node), "`::Foo = v` (a top-level constant path)");
         // Receiver before value: `a::B = c` evaluates left to right.
-        const owner = try cc.compileNode(scope, parent);
+        const owner = if (target.*.parent) |parent|
+            try cc.compileNode(scope, parent)
+        else
+            try scope.pushLoadRootCbase();
         const value = try cc.compileNode(scope, @ptrCast(node.*.value));
         _ = try scope.pushSetConstant(owner, cc.stringFromId(target.*.name), value);
         return value;
@@ -4206,9 +4270,10 @@ pub const Compiler = struct {
             c.PM_CONSTANT_READ_NODE => cref,
             c.PM_CONSTANT_PATH_NODE => blk: {
                 const cast: *const c.pm_constant_path_node_t = @ptrCast(@alignCast(path));
-                // No parent means `class ::Foo` — the root cbase isn't wired yet.
-                const parent = cast.*.parent orelse return cc.notImplemented(path, "`module ::Foo` (a top-level constant path)");
-                break :blk try cc.compileNode(scope, parent);
+                break :blk if (cast.*.parent) |parent|
+                    try cc.compileNode(scope, parent)
+                else
+                    try scope.pushLoadRootCbase();
             },
             else => return cc.notImplemented(path, "a module name of this kind"),
         };
@@ -4315,6 +4380,17 @@ pub const Compiler = struct {
                     .args = &.{},
                 });
             },
+            c.PM_CONSTANT_PATH_TARGET_NODE => {
+                const t: *const c.pm_constant_path_target_node_t = @ptrCast(@alignCast(target));
+                const owner = if (t.*.parent) |parent|
+                    try cc.compileNode(scope, parent)
+                else
+                    try scope.pushLoadRootCbase();
+                try preps.items.append(cc.allocator, .{
+                    .recv = owner,
+                    .args = &.{},
+                });
+            },
             c.PM_INDEX_TARGET_NODE => {
                 const t: *const c.pm_index_target_node_t = @ptrCast(@alignCast(target));
                 // `a&.[i] = v` must no-op when `a` is nil, and a block argument on an
@@ -4376,11 +4452,20 @@ pub const Compiler = struct {
                 const target_cls = try scope.pushGetCbase(cref);
                 _ = try scope.pushClassVariableWrite(target_cls, name, value);
             },
+            c.PM_GLOBAL_VARIABLE_TARGET_NODE => {
+                const t: *const c.pm_global_variable_target_node_t = @ptrCast(@alignCast(target));
+                try writeGlobalVariable(scope, self.stringFromId(t.*.name), value);
+            },
             c.PM_CONSTANT_TARGET_NODE => {
                 const t: *const c.pm_constant_target_node_t = @ptrCast(@alignCast(target));
                 const cref = try scope.readVariable(.cref, scope.currentBlock());
                 const constant_name = self.stringFromId(t.*.name);
                 _ = try scope.pushSetConstant(cref, constant_name, value);
+            },
+            c.PM_CONSTANT_PATH_TARGET_NODE => {
+                const t: *const c.pm_constant_path_target_node_t = @ptrCast(@alignCast(target));
+                const prep = preps.take();
+                _ = try scope.pushSetConstant(prep.recv, self.stringFromId(t.*.name), value);
             },
             // Inside a destructuring parameter the names are parameters, not local
             // targets: `do |(a, b)|` has `a` as a RequiredParameterNode. Binding one
@@ -4843,7 +4928,9 @@ pub const Compiler = struct {
     fn nestedPath(cc: *Compiler, path: *const c.pm_node_t) !?[]const u8 {
         if (!cc.lexical_known) return null;
         const text = prism.text(cc.parser, path.*.location);
-        const full = if (cc.lexical_path) |outer|
+        const full = if (std.mem.startsWith(u8, text, "::"))
+            try cc.allocator.dupe(u8, text[2..])
+        else if (cc.lexical_path) |outer|
             try std.fmt.allocPrint(cc.allocator, "{s}::{s}", .{ outer, text })
         else
             try cc.allocator.dupe(u8, text);

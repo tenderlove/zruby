@@ -847,6 +847,87 @@ test "an aliased body stays alive after the original name is redefined" {
     try testing.expectEqual(4, (try vm.evalString(mem, "A.new.bar")).toInt());
 }
 
+test "undef and undef_method stop lookup even when a superclass defines the method" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\def top_foo = 10
+        \\undef :top_foo
+        \\class A
+        \\  def foo = 1
+        \\  def bar = 2
+        \\  def baz = 3
+        \\  def qux = 4
+        \\  alias kept foo
+        \\end
+        \\class B < A
+        \\  undef foo, :"ba#{'r'}"
+        \\  undef_method :baz, "qux"
+        \\end
+        \\b = B.new
+        \\top_gone = begin; top_foo; false; rescue NoMethodError; true; end
+        \\a_ok = A.new.foo == 1 && A.new.bar == 2 && A.new.baz == 3 && A.new.qux == 4
+        \\b_foo = begin; b.foo; false; rescue NoMethodError; true; end
+        \\b_bar = begin; b.bar; false; rescue NoMethodError; true; end
+        \\b_baz = begin; b.baz; false; rescue NoMethodError; true; end
+        \\b_qux = begin; b.qux; false; rescue NoMethodError; true; end
+        \\top_gone && a_ok && b_foo && b_bar && b_baz && b_qux && b.kept == 1 && !b.respond_to?(:foo) && defined?(b.foo).nil?
+    ));
+
+    const bad_undef = try vm.expectRaises(mem, vm.eNameError(), "class B\n  undef foo\nend\n");
+    try testing.expectEqualStrings("undefined method 'foo' for class 'B'", bad_undef.getMessage().?.slice());
+
+    _ = try vm.evalString(mem, "A.freeze");
+    const frozen = try vm.expectRaises(mem, vm.eFrozenError(), "class A\n  undef foo\nend\n");
+    try testing.expectEqualStrings("can't modify frozen Class: A", frozen.getMessage().?.slice());
+}
+
+test "global variable operator, and/or, and multi-write targets" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\$g_op = 10
+        \\r1 = ($g_op += 5)
+        \\$g_and = nil
+        \\r2 = ($g_and &&= 99)
+        \\$g_and2 = 3
+        \\r3 = ($g_and2 &&= 7)
+        \\$g_or = nil
+        \\r4 = ($g_or ||= 11)
+        \\r5 = ($g_or ||= 22)
+        \\$g_a, $g_b = 4, 8
+        \\r1 == 15 && $g_op == 15 && r2.nil? && $g_and.nil? && r3 == 7 && $g_and2 == 7 &&
+        \\  r4 == 11 && r5 == 11 && $g_or == 11 && $g_a == 4 && $g_b == 8
+    ));
+}
+
+test "top-level constant path definitions, writes, and target assignments" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\class Enclosing
+        \\  class ::TopLevelClass
+        \\    def self.name_check = "TopLevelClass"
+        \\  end
+        \\  module ::TopLevelModule
+        \\    def self.name_check = "TopLevelModule"
+        \\  end
+        \\  ::TopLevelConst = "top_const"
+        \\  ::TopA, ::TopB = 101, 202
+        \\end
+        \\TopLevelClass.name_check == "TopLevelClass" &&
+        \\  TopLevelModule.name_check == "TopLevelModule" &&
+        \\  TopLevelConst == "top_const" &&
+        \\  TopA == 101 && TopB == 202
+    ));
+}
+
 test "Array#each survives redefinition of the methods it used to depend on" {
     const mem = testing.allocator;
 

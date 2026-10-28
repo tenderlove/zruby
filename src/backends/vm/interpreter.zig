@@ -3786,12 +3786,15 @@ fn definedValue(rt: *Runtime, kind: ir.DefinedKind, on: Value, caller: Value, id
             (on.isClass() or on.isModule()) and rt.scopedConstDefined(on, id),
         .ivar => on.isHeapObject() and rt.shapes.indexOf(on.header().shape().id, id) != null,
         .cvar => on.cvarDefined(rt, id),
-        .func => rt.findMethod(on, id) != null,
-        .method => if (rt.findMethod(on, id)) |m| switch (m.cast(RMethod).visibility) {
-            .public => true,
-            .private => false,
-            .protected => rt.isKindOf(caller, m.cast(RMethod).owner),
-        } else false,
+        .func => if (rt.findMethod(on, id)) |m| rt.resolveZSuper(rt.classOf(on), m) != null else false,
+        .method => if (rt.findMethod(on, id)) |m|
+            if (rt.resolveZSuper(rt.classOf(on), m) == null) false else switch (m.cast(RMethod).visibility) {
+                .public => true,
+                .private => false,
+                .protected => rt.isKindOf(caller, m.cast(RMethod).owner),
+            }
+        else
+            false,
         else => unreachable,
     };
     if (!present) return Value.qnil;

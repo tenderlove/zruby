@@ -408,6 +408,7 @@ pub const Runtime = struct {
         try self.defineMethod(self.cFrozenCore, "ary_push", RArray.fcoreAryPush);
         try self.defineMethod(self.cFrozenCore, "ary_rest", RArray.fcoreAryRest);
         try self.defineMethod(self.cFrozenCore, "ary_post", RArray.fcoreAryPost);
+        try self.defineMethod(self.cFrozenCore, "undefine_method", fcoreUndefineMethod);
 
         try self.undefAllocFunc(self.cInteger);
         try self.undefAllocFunc(self.cFloat);
@@ -1131,9 +1132,9 @@ pub const Runtime = struct {
             above: Value,
             hit: ?RedefinitionError = null,
 
-            fn visit(ctx: *@This(), slot: *Value) void {
+            fn visit(ctx: *@This(), id: SymbolId) void {
                 if (ctx.hit != null) return;
-                const existing = ctx.rt.findInstanceMethod(ctx.above, slot.cast(RMethod).name) orelse return;
+                const existing = ctx.rt.findInstanceMethod(ctx.above, id) orelse return;
                 ctx.hit = ctx.rt.redefinitionError(ctx.class, ctx.above, existing);
             }
         };
@@ -1159,7 +1160,7 @@ pub const Runtime = struct {
             const mt = cursor.resolveIClass().cast(RClass).method_table;
             if (!mt.isHeapObject()) continue;
             var shadow: Shadow = .{ .rt = self, .class = class, .above = class.cast(RClass).super };
-            mt.cast(IdTable).forEachRef(&shadow, Shadow.visit);
+            mt.cast(IdTable).forEachKey(&shadow, Shadow.visit);
             if (shadow.hit) |err| {
                 var e = err;
                 e.via = cursor.resolveIClass();
@@ -1224,6 +1225,25 @@ pub const Runtime = struct {
         const cr = scope.holdRef(cref);
         const def = scope.holdRef(try RMethodDef.initISeq(self, iseq, cr.get(), RMethod.no_name));
         return RMethod.init(self, def.get(), cr.get().cast(RCRef).crefClass(), RMethod.no_name, .public, self.booting);
+    }
+
+    fn fcoreUndefineMethod(rt: *Runtime, _: Value, cref: Value, sym: Value) Error!Value {
+        std.debug.assert(sym.isSymbol());
+        const target = try cref.cast(RCRef).definitionTarget(rt);
+        try rt.undefMethod(target, sym.toSymbolId());
+        return Value.qnil;
+    }
+
+    pub fn undefMethod(self: *Runtime, class: Value, id: SymbolId) !void {
+        if (class.isFrozen()) return self.raiseFrozen(class);
+
+        const found = self.findInstanceMethod(class, id) orelse
+            return self.raiseUndefinedMethod(class, id);
+        if (self.resolveZSuper(class, found) == null)
+            return self.raiseUndefinedMethod(class, id);
+
+        try self.checkRedefinable(class, id);
+        try self.methodTableSet(class, id, Value.qundef);
     }
 
     pub fn aliasMethod(self: *Runtime, class: Value, alias_id: SymbolId, original_id: SymbolId) !void {
@@ -1439,8 +1459,8 @@ pub const Runtime = struct {
 
         // What `Method#name` reports and what a visibility change reads to decide
         // whether it may mutate in place rather than install a delegating entry.
-        std.debug.assert(m.cast(RMethod).owner == class);
-        std.debug.assert(m.cast(RMethod).name == id);
+        std.debug.assert(m == .qundef or m.cast(RMethod).owner == class);
+        std.debug.assert(m == .qundef or m.cast(RMethod).name == id);
 
         std.debug.assert(self.symbols.isInterned(id));
         if (!cls.ptr().method_table.isHeapObject()) {
@@ -1468,6 +1488,7 @@ pub const Runtime = struct {
             const mt = klass.resolveIClass().cast(RClass).method_table;
             if (!mt.isHeapObject()) continue;
             const m = mt.cast(IdTable).get(self.id_initialize) orelse continue;
+            if (m == .qundef) break;
             const def = m.cast(RMethod).body();
             if (def.kind != .iseq) continue;
             total += ivarsAssignedBy(def.iseq());
@@ -1530,20 +1551,18 @@ pub const Runtime = struct {
     }
 
     pub fn findMethod(self: *Runtime, recv: Value, id: SymbolId) ?Value {
-        var klass = self.classOf(recv);
-        while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
-            const mt = klass.resolveIClass().cast(RClass).method_table;
-            if (mt.isHeapObject()) {
-                if (mt.cast(IdTable).get(id)) |mv| return mv;
-            }
-        }
-        return null;
+        return self.findInstanceMethod(self.classOf(recv), id);
     }
 
     /// Look up an *instance* method by name, starting from `class` itself (not its
     /// metaclass) and walking `super`. This is the table `def` writes into and the one
     /// `private :foo` re-tags — distinct from `findMethod`, which starts at `classOf`.
     pub fn findInstanceMethod(_: *Runtime, class: Value, id: SymbolId) ?Value {
+        const mv = lookupInstanceMethod(class, id) orelse return null;
+        return if (mv == .qundef) null else mv;
+    }
+
+    fn lookupInstanceMethod(class: Value, id: SymbolId) ?Value {
         var klass = class;
         while (klass.isHeapObject()) : (klass = klass.cast(RClass).super) {
             const mt = klass.resolveIClass().cast(RClass).method_table;
@@ -1614,7 +1633,7 @@ pub const Runtime = struct {
             const mt = k.resolveIClass().cast(RClass).method_table;
             if (!mt.isHeapObject()) continue;
             const found = mt.cast(IdTable).get(id) orelse continue;
-            if (found.cast(RMethod).def == e.def) return k.cast(RClass).super;
+            if (found != .qundef and found.cast(RMethod).def == e.def) return k.cast(RClass).super;
         }
         // Only reachable if the definition left the chain since the lookup — a frame
         // whose method was redefined out from under it. Degrade rather than crash.
@@ -1724,18 +1743,23 @@ pub const Runtime = struct {
     }
 
     pub fn exportMethod(self: *Runtime, class: Value, id: SymbolId, visi: RMethod.Visibility) !void {
-        var found = self.findInstanceMethod(class, id);
-        if (found == null and class.isModule()) {
-            found = self.findInstanceMethod(self.cObject, id);
+        var chain = class;
+        var raw = lookupInstanceMethod(class, id);
+        if (raw == null and class.isModule()) {
+            chain = self.cObject;
+            raw = lookupInstanceMethod(self.cObject, id);
         }
-        const entry = found orelse
+        const entry = if (raw) |mv| (if (mv == .qundef) null else mv) else null;
+        const found = entry orelse
+            return self.raiseUndefinedMethod(class, id);
+        if (self.resolveZSuper(chain, found) == null)
             return self.raiseUndefinedMethod(class, id);
 
         // What makes `private :foo` idempotent instead of stacking an entry per call.
-        if (entry.cast(RMethod).visibility == visi) return;
+        if (found.cast(RMethod).visibility == visi) return;
 
-        if (entry.cast(RMethod).owner == class) {
-            entry.cast(RMethod).visibility = visi;
+        if (found.cast(RMethod).owner == class) {
+            found.cast(RMethod).visibility = visi;
             return;
         }
         try self.defineEntry(class, id, .zsuper, visi);

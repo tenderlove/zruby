@@ -116,6 +116,12 @@ pub const IdTable = struct {
             if (key != empty_key and value.isHeapObject()) visit(ctx, value);
         }
     }
+
+    pub fn forEachKey(self: *IdTable, ctx: anytype, comptime visit: fn (@TypeOf(ctx), SymbolId) void) void {
+        for (self.keys()) |key| {
+            if (key != empty_key) visit(ctx, @fromBackingInt(key));
+        }
+    }
 };
 
 const testing = std.testing;
