@@ -121,6 +121,11 @@ class String
     self
   end
 
+  #: (String) -> untyped
+  def unpack1 fmt
+    unpack(fmt)[0]
+  end
+
   #: (Integer) -> String
   def * times
     n = Primitive.coerce_to(times, :long)

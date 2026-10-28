@@ -64,6 +64,11 @@ class Array
     out
   end
 
+  #: (String, ?buffer: String?) -> String
+  def pack fmt, buffer: nil
+    Primitive.rb_ary_pack(self, Primitive.coerce_to(fmt, :str), buffer)
+  end
+
   #: () -> Array
   def to_a
     # CRuby's `rb_ary_to_a` answers self for a plain Array; a subclass gets a new

@@ -248,6 +248,34 @@ pub const RString = struct {
         return held.get();
     }
 
+    /// Append `bytes` to `recv` as they are, keeping its encoding. `bytes` must not
+    /// point into the Ruby heap: growing the buffer allocates.
+    pub fn appendRaw(rt: *Runtime, recv: Value, bytes: []const u8) Error!void {
+        if (recv.isFrozen()) return rt.raiseFrozen(recv);
+        const scope = rt.newScope();
+        defer scope.release();
+        const held = scope.hold(RString, recv);
+
+        if (!held.ptr().isEvacuated()) try RString.evacuate(rt, held.get());
+        const buf = held.ptr().ext();
+        const used = buf.len;
+        const need = used + bytes.len;
+        if (buf.capa >= need) {
+            const dst: [*]u8 = @ptrFromInt(@intFromPtr(buf) + @sizeOf(RString) + used);
+            @memcpy(dst[0..bytes.len], bytes);
+            buf.len = need;
+        } else {
+            const fresh = scope.holdRef(try RString.initSizedBuffer(rt, grownCapacity(buf.capa, need), Value.absent));
+            const old = held.ptr().ext().slice();
+            const dst: [*]u8 = @ptrFromInt(fresh.get().raw() + @sizeOf(RString));
+            @memcpy(dst[0..old.len], old);
+            @memcpy(dst[old.len..][0..bytes.len], bytes);
+            fresh.get().cast(RString).len = need;
+            rt.heap.writeRef(held.get(), @ptrCast(&held.ptr().len), fresh.get());
+        }
+        held.get().setCoderange(.unknown);
+    }
+
     /// `String#[]` — `str[i]`, `str[i, len]`, and `str[other]`.
     fn strAref(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
         if (args.len == 0 or args.len > 2) {
