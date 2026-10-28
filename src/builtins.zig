@@ -928,6 +928,52 @@ test "top-level constant path definitions, writes, and target assignments" {
     ));
 }
 
+test "compound writes: index &&=, ivar &&=, and constant operator/and/or writes" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\# index and-write
+        \\ary = [false, 10]
+        \\r_idx1 = (ary[0] &&= true)
+        \\r_idx2 = (ary[1] &&= 20)
+        \\
+        \\# ivar and-write
+        \\class IvarTester
+        \\  attr_accessor :a, :b
+        \\  def test
+        \\    @a = false
+        \\    r1 = (@a &&= 99)
+        \\    @b = 5
+        \\    r2 = (@b &&= 15)
+        \\    [r1, @a, r2, @b]
+        \\  end
+        \\end
+        \\ivar_res = IvarTester.new.test
+        \\
+        \\# constant operator, and, or writes
+        \\FOO = 10
+        \\r_c_op = (FOO += 5)
+        \\BAR = 3
+        \\r_c_and = (BAR &&= 9)
+        \\BAZ ||= 77
+        \\r_c_or = (BAZ ||= 88)
+        \\
+        \\# constant path writes
+        \\class PathMod; end
+        \\PathMod::P1 ||= 100
+        \\r_p_or = (PathMod::P1 ||= 200)
+        \\r_p_op = (PathMod::P1 += 50)
+        \\r_p_and = (PathMod::P1 &&= 300)
+        \\
+        \\r_idx1 == false && ary[0] == false && r_idx2 == 20 && ary[1] == 20 &&
+        \\  ivar_res[0] == false && ivar_res[1] == false && ivar_res[2] == 15 && ivar_res[3] == 15 &&
+        \\  r_c_op == 15 && FOO == 15 && r_c_and == 9 && BAR == 9 && BAZ == 77 && r_c_or == 77 &&
+        \\  r_p_or == 100 && r_p_op == 150 && r_p_and == 300 && PathMod::P1 == 300
+    ));
+}
+
 test "Array#each survives redefinition of the methods it used to depend on" {
     const mem = testing.allocator;
 

@@ -141,7 +141,6 @@ test_syntax.rb:2e1496522ff3b45a test_syntax.rb:614
 test_syntax.rb:ec0441b55ca58f3c test_syntax.rb:630
 test_syntax.rb:0171680b6d8b44ea test_syntax.rb:775
 test_syntax.rb:8bb86daa76812246 test_syntax.rb:814
-test_syntax.rb:342b43beaf55b07c test_syntax.rb:824
 test_thread.rb:f2d5026176887ce4 test_thread.rb:52
 test_thread.rb:11d83877960abd45 test_thread.rb:66
 test_thread.rb:4a82ea42a6f39ea5 test_thread.rb:97

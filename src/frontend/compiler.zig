@@ -335,7 +335,13 @@ pub const Compiler = struct {
             c.PM_CLASS_VARIABLE_OR_WRITE_NODE => try cc.compileClassVariableOrWriteNode(scope, @ptrCast(@alignCast(node))),
             c.PM_CLASS_VARIABLE_READ_NODE => try cc.compileClassVariableReadNode(scope, @ptrCast(node)),
             c.PM_CLASS_VARIABLE_WRITE_NODE => try cc.compileClassVariableWriteNode(scope, @ptrCast(@alignCast(node))),
+            c.PM_CONSTANT_AND_WRITE_NODE => try cc.compileConstantAndWriteNode(scope, @ptrCast(@alignCast(node))),
+            c.PM_CONSTANT_OPERATOR_WRITE_NODE => try cc.compileConstantOperatorWriteNode(scope, @ptrCast(@alignCast(node))),
+            c.PM_CONSTANT_OR_WRITE_NODE => try cc.compileConstantOrWriteNode(scope, @ptrCast(@alignCast(node))),
+            c.PM_CONSTANT_PATH_AND_WRITE_NODE => try cc.compileConstantPathAndWriteNode(scope, @ptrCast(@alignCast(node))),
             c.PM_CONSTANT_PATH_NODE => try cc.compileConstantPathNode(scope, @ptrCast(@alignCast(node))),
+            c.PM_CONSTANT_PATH_OPERATOR_WRITE_NODE => try cc.compileConstantPathOperatorWriteNode(scope, @ptrCast(@alignCast(node))),
+            c.PM_CONSTANT_PATH_OR_WRITE_NODE => try cc.compileConstantPathOrWriteNode(scope, @ptrCast(@alignCast(node))),
             c.PM_CONSTANT_PATH_WRITE_NODE => try cc.compileConstantPathWriteNode(scope, @ptrCast(@alignCast(node))),
             c.PM_CONSTANT_READ_NODE => try cc.compileConstantReadNode(scope, @ptrCast(node)),
             c.PM_CONSTANT_WRITE_NODE => try cc.compileConstantWriteNode(scope, @ptrCast(@alignCast(node))),
@@ -358,8 +364,10 @@ pub const Compiler = struct {
             c.PM_IF_NODE => try cc.compileIfNode(scope, @ptrCast(@alignCast(node))),
             c.PM_IMAGINARY_NODE => try cc.compileImaginaryNode(scope, @ptrCast(@alignCast(node))),
             c.PM_IMPLICIT_NODE => try cc.compileImplicitNode(scope, @ptrCast(@alignCast(node))),
+            c.PM_INDEX_AND_WRITE_NODE => try cc.compileIndexAndWriteNode(scope, @ptrCast(@alignCast(node))),
             c.PM_INDEX_OPERATOR_WRITE_NODE => try cc.compileIndexOperatorWriteNode(scope, @ptrCast(@alignCast(node))),
             c.PM_INDEX_OR_WRITE_NODE => try cc.compileIndexOrWriteNode(scope, @ptrCast(@alignCast(node))),
+            c.PM_INSTANCE_VARIABLE_AND_WRITE_NODE => try cc.compileInstanceVariableAndWriteNode(scope, @ptrCast(@alignCast(node))),
             c.PM_INSTANCE_VARIABLE_OPERATOR_WRITE_NODE => try cc.compileInstanceVariableOperatorWriteNode(scope, @ptrCast(@alignCast(node))),
             c.PM_INSTANCE_VARIABLE_OR_WRITE_NODE => try cc.compileInstanceVariableOrWriteNode(scope, @ptrCast(@alignCast(node))),
             c.PM_INSTANCE_VARIABLE_READ_NODE => try cc.compileInstanceVariableReadNode(scope, @ptrCast(node)),
@@ -3010,6 +3018,54 @@ pub const Compiler = struct {
         return try scope.pushPhi(phi_params);
     }
 
+    fn compileIndexAndWriteNode(self: *Compiler, scope: *Scope, node: *const c.pm_index_and_write_node_t) !*Insn {
+        if ((node.*.base.flags & c.PM_CALL_NODE_FLAGS_SAFE_NAVIGATION) != 0 or node.*.block != null)
+            return self.notImplemented(@ptrCast(node), null);
+
+        var flags: ir.CallFlags = .{ .self_call = false };
+        const recv = try self.compileNode(scope, node.*.receiver);
+        var params: std.ArrayList(*Insn) = if (node.*.arguments) |argnode|
+            try self.compileArguments(scope, argnode, &flags)
+        else
+            .empty;
+        defer params.deinit(self.allocator);
+
+        const value = (try pushIndexOp(scope, recv, "[]", params.items, flags)) orelse
+            try scope.pushCall(recv, "[]", params.items);
+        const cmp = try scope.pushTest(value);
+
+        const on_true = try scope.newBlock();
+        const on_false = try scope.newBlock();
+        const merge = try scope.newBlock();
+
+        try scope.pushCond(cmp, on_true, on_false);
+
+        try scope.sealBlock(on_true);
+        try scope.sealBlock(on_false);
+
+        // Truthy: evaluate the RHS and store it with `[]=`
+        scope.setCurrentBlock(on_true);
+        const rhs = try self.compileNode(scope, node.*.value);
+        var write_params: std.ArrayList(*Insn) = .empty;
+        defer write_params.deinit(self.allocator);
+        try write_params.appendSlice(self.allocator, params.items);
+        try write_params.append(self.allocator, rhs);
+        _ = (try pushIndexOp(scope, recv, "[]=", write_params.items, flags)) orelse
+            try scope.pushCall(recv, "[]=", write_params.items);
+        try scope.pushJump(merge);
+
+        // Falsy: the existing element carries straight through.
+        scope.setCurrentBlock(on_false);
+        try scope.pushJump(merge);
+
+        try scope.sealBlock(merge);
+        scope.setCurrentBlock(merge);
+
+        var phi_params: std.ArrayList(*Insn) = .empty;
+        try phi_params.appendSlice(self.allocator, &.{ rhs, value });
+        return try scope.pushPhi(phi_params);
+    }
+
     /// The fields `recv.m ||= v`, `recv.m &&= v` and `recv.m op= v` share.
     const CallWrite = struct {
         node: *const c.pm_node_t,
@@ -3125,6 +3181,39 @@ pub const Compiler = struct {
 
         // Truthy: the slot keeps what it had, and nothing is written.
         scope.setCurrentBlock(on_true);
+        try scope.pushJump(merge);
+
+        try scope.sealBlock(merge);
+        scope.setCurrentBlock(merge);
+
+        var phi_params: std.ArrayList(*Insn) = .empty;
+        try phi_params.appendSlice(self.allocator, &.{ rhs, current });
+        return try scope.pushPhi(phi_params);
+    }
+
+    fn compileInstanceVariableAndWriteNode(self: *Compiler, scope: *Scope, node: *const c.pm_instance_variable_and_write_node_t) !*Insn {
+        const name = self.stringFromId(node.*.name);
+        const target = try scope.readVariable(.self, scope.currentBlock());
+        const current = try scope.pushInstanceVariableRead(target, name);
+
+        const on_true = try scope.newBlock();
+        const on_false = try scope.newBlock();
+        const merge = try scope.newBlock();
+
+        const cmp = try scope.pushTest(current);
+        try scope.pushCond(cmp, on_true, on_false);
+
+        try scope.sealBlock(on_true);
+        try scope.sealBlock(on_false);
+
+        // Truthy: the RHS is stored and is the expression's value.
+        scope.setCurrentBlock(on_true);
+        const rhs = try self.compileNode(scope, node.*.value);
+        _ = try scope.pushInstanceVariableWrite(target, name, rhs);
+        try scope.pushJump(merge);
+
+        // Falsy: nothing is written.
+        scope.setCurrentBlock(on_false);
         try scope.pushJump(merge);
 
         try scope.sealBlock(merge);
@@ -4250,6 +4339,85 @@ pub const Compiler = struct {
         return value;
     }
 
+    fn compileConstantOperatorWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_constant_operator_write_node_t) !*Insn {
+        const cref = try scope.readVariable(.cref, scope.currentBlock());
+        const name = cc.stringFromId(node.*.name);
+        const current = try scope.pushGetConstant(cref, name);
+        const op = cc.stringFromId(node.*.binary_operator);
+        const new_val = try scope.pushCall(current, op, &.{try cc.compileNode(scope, node.*.value)});
+        _ = try scope.pushSetConstant(cref, name, new_val);
+        return new_val;
+    }
+
+    fn compileConstantAndWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_constant_and_write_node_t) !*Insn {
+        const cref = try scope.readVariable(.cref, scope.currentBlock());
+        const name = cc.stringFromId(node.*.name);
+        const current = try scope.pushGetConstant(cref, name);
+
+        const on_true = try scope.newBlock();
+        const on_false = try scope.newBlock();
+        const merge = try scope.newBlock();
+
+        const cmp = try scope.pushTest(current);
+        try scope.pushCond(cmp, on_true, on_false);
+
+        try scope.sealBlock(on_true);
+        try scope.sealBlock(on_false);
+
+        scope.setCurrentBlock(on_true);
+        const rhs = try cc.compileNode(scope, node.*.value);
+        _ = try scope.pushSetConstant(cref, name, rhs);
+        try scope.pushJump(merge);
+
+        scope.setCurrentBlock(on_false);
+        try scope.pushJump(merge);
+
+        try scope.sealBlock(merge);
+        scope.setCurrentBlock(merge);
+
+        var phi_params: std.ArrayList(*Insn) = .empty;
+        try phi_params.appendSlice(cc.allocator, &.{ rhs, current });
+        return try scope.pushPhi(phi_params);
+    }
+
+    fn compileConstantOrWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_constant_or_write_node_t) !*Insn {
+        const cref = try scope.readVariable(.cref, scope.currentBlock());
+        const name = cc.stringFromId(node.*.name);
+        const self_op = try scope.readVariable(.self, scope.currentBlock());
+        const is_def = try scope.pushDefinedNode(cref, self_op, name, .constant);
+
+        const on_defined = try scope.newBlock();
+        const on_write = try scope.newBlock();
+        const on_keep = try scope.newBlock();
+        const merge = try scope.newBlock();
+
+        const test_def = try scope.pushTest(is_def);
+        try scope.pushCond(test_def, on_defined, on_write);
+        try scope.sealBlock(on_defined);
+
+        scope.setCurrentBlock(on_defined);
+        const current = try scope.pushGetConstant(cref, name);
+        const test_val = try scope.pushTest(current);
+        try scope.pushCond(test_val, on_keep, on_write);
+        try scope.sealBlock(on_keep);
+        try scope.sealBlock(on_write);
+
+        scope.setCurrentBlock(on_keep);
+        try scope.pushJump(merge);
+
+        scope.setCurrentBlock(on_write);
+        const rhs = try cc.compileNode(scope, node.*.value);
+        _ = try scope.pushSetConstant(cref, name, rhs);
+        try scope.pushJump(merge);
+
+        try scope.sealBlock(merge);
+        scope.setCurrentBlock(merge);
+
+        var phi_params: std.ArrayList(*Insn) = .empty;
+        try phi_params.appendSlice(cc.allocator, &.{ current, rhs });
+        return try scope.pushPhi(phi_params);
+    }
+
     fn compileConstantPathWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_constant_path_write_node_t) !*Insn {
         const target: *const c.pm_constant_path_node_t = @ptrCast(@alignCast(node.*.target));
         // Receiver before value: `a::B = c` evaluates left to right.
@@ -4260,6 +4428,97 @@ pub const Compiler = struct {
         const value = try cc.compileNode(scope, @ptrCast(node.*.value));
         _ = try scope.pushSetConstant(owner, cc.stringFromId(target.*.name), value);
         return value;
+    }
+
+    fn compileConstantPathOperatorWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_constant_path_operator_write_node_t) !*Insn {
+        const target: *const c.pm_constant_path_node_t = @ptrCast(@alignCast(node.*.target));
+        const owner = if (target.*.parent) |parent|
+            try cc.compileNode(scope, parent)
+        else
+            try scope.pushLoadRootCbase();
+        const name = cc.stringFromId(target.*.name);
+        const current = try scope.pushGetConstant(owner, name);
+        const op = cc.stringFromId(node.*.binary_operator);
+        const new_val = try scope.pushCall(current, op, &.{try cc.compileNode(scope, node.*.value)});
+        _ = try scope.pushSetConstant(owner, name, new_val);
+        return new_val;
+    }
+
+    fn compileConstantPathAndWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_constant_path_and_write_node_t) !*Insn {
+        const target: *const c.pm_constant_path_node_t = @ptrCast(@alignCast(node.*.target));
+        const owner = if (target.*.parent) |parent|
+            try cc.compileNode(scope, parent)
+        else
+            try scope.pushLoadRootCbase();
+        const name = cc.stringFromId(target.*.name);
+        const current = try scope.pushGetConstant(owner, name);
+
+        const on_true = try scope.newBlock();
+        const on_false = try scope.newBlock();
+        const merge = try scope.newBlock();
+
+        const cmp = try scope.pushTest(current);
+        try scope.pushCond(cmp, on_true, on_false);
+
+        try scope.sealBlock(on_true);
+        try scope.sealBlock(on_false);
+
+        scope.setCurrentBlock(on_true);
+        const rhs = try cc.compileNode(scope, node.*.value);
+        _ = try scope.pushSetConstant(owner, name, rhs);
+        try scope.pushJump(merge);
+
+        scope.setCurrentBlock(on_false);
+        try scope.pushJump(merge);
+
+        try scope.sealBlock(merge);
+        scope.setCurrentBlock(merge);
+
+        var phi_params: std.ArrayList(*Insn) = .empty;
+        try phi_params.appendSlice(cc.allocator, &.{ rhs, current });
+        return try scope.pushPhi(phi_params);
+    }
+
+    fn compileConstantPathOrWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_constant_path_or_write_node_t) !*Insn {
+        const target: *const c.pm_constant_path_node_t = @ptrCast(@alignCast(node.*.target));
+        const owner = if (target.*.parent) |parent|
+            try cc.compileNode(scope, parent)
+        else
+            try scope.pushLoadRootCbase();
+        const name = cc.stringFromId(target.*.name);
+        const self_op = try scope.readVariable(.self, scope.currentBlock());
+        const is_def = try scope.pushDefinedNode(owner, self_op, name, .constant);
+
+        const on_defined = try scope.newBlock();
+        const on_write = try scope.newBlock();
+        const on_keep = try scope.newBlock();
+        const merge = try scope.newBlock();
+
+        const test_def = try scope.pushTest(is_def);
+        try scope.pushCond(test_def, on_defined, on_write);
+        try scope.sealBlock(on_defined);
+
+        scope.setCurrentBlock(on_defined);
+        const current = try scope.pushGetConstant(owner, name);
+        const test_val = try scope.pushTest(current);
+        try scope.pushCond(test_val, on_keep, on_write);
+        try scope.sealBlock(on_keep);
+        try scope.sealBlock(on_write);
+
+        scope.setCurrentBlock(on_keep);
+        try scope.pushJump(merge);
+
+        scope.setCurrentBlock(on_write);
+        const rhs = try cc.compileNode(scope, node.*.value);
+        _ = try scope.pushSetConstant(owner, name, rhs);
+        try scope.pushJump(merge);
+
+        try scope.sealBlock(merge);
+        scope.setCurrentBlock(merge);
+
+        var phi_params: std.ArrayList(*Insn) = .empty;
+        try phi_params.appendSlice(cc.allocator, &.{ current, rhs });
+        return try scope.pushPhi(phi_params);
     }
 
     fn compileModuleNode(cc: *Compiler, scope: *Scope, node: *const c.pm_module_node_t) !*Insn {
