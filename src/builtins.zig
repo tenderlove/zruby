@@ -3790,3 +3790,57 @@ test "$! is the exception being handled, wherever it is read from" {
         v.cast(RString).slice(),
     );
 }
+
+test "tap yields the receiver and returns it, immediates included" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\seen = []
+        \\r = :ok
+        \\:ng.tap { |(r)| }
+        \\[true.tap { |x| seen << x }, nil.tap { |x| seen << x }, [1].tap { |a| a << 2 },
+        \\ false.tap { break :broke }, r, seen].inspect
+    );
+    try testing.expectEqualStrings("[true, nil, [1, 2], :broke, :ok, [true, nil]]", v.cast(RString).slice());
+}
+
+test "loop runs until a break, a return, or a StopIteration" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\def early = loop { return :returned }
+        \\i = 0
+        \\broke = loop { i += 1; break i * 10 if i == 3 }
+        \\stopped = loop { raise StopIteration }
+        \\[broke, early, stopped, StopIteration.superclass].inspect
+    );
+    try testing.expectEqualStrings("[30, :returned, nil, IndexError]", v.cast(RString).slice());
+}
+
+test "Symbol#length and #size count characters" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem, "[:true.length, :abc.size, :\"h\u{e9}llo\".length].inspect");
+    try testing.expectEqualStrings("[4, 3, 5]", v.cast(RString).slice());
+}
+
+test "GC.stress remembers the flag it was given" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\before = GC.stress
+        \\set = (GC.stress = true)
+        \\during = GC.stress
+        \\GC.stress = false
+        \\[before, set, during, GC.stress].inspect
+    );
+    try testing.expectEqualStrings("[false, true, true, false]", v.cast(RString).slice());
+}

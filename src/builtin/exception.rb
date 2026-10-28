@@ -38,6 +38,13 @@ class SystemExit
   end
 end
 
+class StopIteration < IndexError
+  #: () -> untyped
+  def result
+    @result
+  end
+end
+
 class UncaughtThrowError < ArgumentError
   #: (*untyped) -> void
   def initialize *args

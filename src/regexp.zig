@@ -255,6 +255,7 @@ pub const RRegexp = struct {
         try rt.defineMethod(rt.cRegexp, "match", reMatch);
         try rt.defineMethod(rt.cRegexp, "===", reCaseEq);
         try rt.defineMethod(rt.cRegexp, "=~", reMatchOp);
+        try rt.defineMethod(rt.cRegexp, "~", reMatchLastLine);
     }
 };
 
@@ -865,6 +866,16 @@ fn reMatchOp(rt: *Runtime, recv: Value, arg: Value) Error!Value {
     return Value.fromInt(@intCast(beg));
 }
 
+/// `~re`: `re =~ $_`, nil when `$_` is not a String.
+fn reMatchLastLine(rt: *Runtime, recv: Value) Error!Value {
+    const line = rt.globalGet(try rt.intern("$_"));
+    if (!line.isString()) {
+        _ = try rt.setBackref(Value.qnil);
+        return Value.qnil;
+    }
+    return reMatchOp(rt, recv, line);
+}
+
 fn mdAref(rt: *Runtime, recv: Value, arg: Value) Error!Value {
     const md = try castMatchData(rt, recv);
     if (arg.isFixnum()) {
@@ -1376,5 +1387,19 @@ test "a backref global is nil when nothing matched" {
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
         \\"qqq" =~ /(a)(z)?/
         \\$~.nil? && $1.nil? && $`.nil?
+    ));
+}
+
+test "~re matches against $_, and is nil when $_ is not a String" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\$_ = "xE"
+        \\hit = ~/E/
+        \\matched = $~[0]
+        \\$_ = nil
+        \\[hit, matched, ~/E/, $~] == [1, "E", nil, nil]
     ));
 }

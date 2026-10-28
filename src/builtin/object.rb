@@ -56,6 +56,21 @@ module Kernel
     Primitive.rb_block_lambda
   end
 
+  #: () { (untyped) -> void } -> untyped
+  def tap
+    yield self
+    self
+  end
+
+  #: () { () -> untyped } -> untyped
+  def loop
+    while true
+      yield
+    end
+  rescue StopIteration => e
+    e.result
+  end
+
   def to_s
     "#<" + self.class.name + ":0x" + sprintf("%016x", Primitive.address_of(self)) + ">"
   end

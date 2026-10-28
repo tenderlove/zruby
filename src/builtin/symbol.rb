@@ -5,6 +5,16 @@ class Symbol
     Primitive.rb_builtin_sym_to_s(self)
   end
 
+  #: () -> Integer
+  def length
+    to_s.length
+  end
+
+  #: () -> Integer
+  def size
+    to_s.length
+  end
+
   #: () -> String
   def inspect
     ":" + to_s
