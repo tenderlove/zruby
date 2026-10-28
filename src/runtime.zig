@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
 const Value = @import("value.zig").Value;
 const RString = @import("string.zig").RString;
@@ -424,6 +425,7 @@ pub const Runtime = struct {
         try self.undefAllocFunc(self.cComplex);
         try self.undefAllocFunc(self.cIO);
         try self.undefAllocFunc(self.cFile);
+        try self.initFileConstants();
 
         inline for (.{ .{ "STDIN", "$stdin", 0 }, .{ "STDOUT", "$stdout", 1 }, .{ "STDERR", "$stderr", 2 } }) |std_io| {
             const io_obj = try self.defineConst(std_io[0], try IO.RIO.init(self, self.cIO, std_io[2], false));
@@ -484,6 +486,29 @@ pub const Runtime = struct {
         // CRuby aliases `inspect` to `to_s` here. With no alias mechanism yet, both
         // names on one function is the same thing observably.
         try self.defineMethod(meta.get(), "inspect", mainToS);
+    }
+
+    fn initFileConstants(self: *Runtime) !void {
+        const scope = self.newScope();
+        defer scope.release();
+        const f = scope.holdRef(self.cFile);
+
+        const sep = scope.holdRef(try self.newFrozenString("/"));
+        try self.constSet(f.get(), try self.intern("SEPARATOR"), sep.get());
+        try self.constSet(f.get(), try self.intern("Separator"), sep.get());
+
+        if (builtin.os.tag == .windows) {
+            const alt = scope.holdRef(try self.newFrozenString("\\"));
+            const path_sep = scope.holdRef(try self.newFrozenString(";"));
+            try self.constSet(f.get(), try self.intern("ALT_SEPARATOR"), alt.get());
+            try self.constSet(f.get(), try self.intern("PATH_SEPARATOR"), path_sep.get());
+            try self.constSet(f.get(), try self.intern("FNM_SYSCASE"), Value.fromInt(8));
+        } else {
+            const path_sep = scope.holdRef(try self.newFrozenString(":"));
+            try self.constSet(f.get(), try self.intern("ALT_SEPARATOR"), .qnil);
+            try self.constSet(f.get(), try self.intern("PATH_SEPARATOR"), path_sep.get());
+            try self.constSet(f.get(), try self.intern("FNM_SYSCASE"), Value.fromInt(0));
+        }
     }
 
     fn defineStringConst(self: *Runtime, name: []const u8, bytes: []const u8) !void {

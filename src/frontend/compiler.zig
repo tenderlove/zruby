@@ -2438,7 +2438,6 @@ pub const Compiler = struct {
                     const rest_node = params.*.rest.?;
                     if (c.PM_NODE_TYPE(rest_node) != c.PM_REST_PARAMETER_NODE) return cc.notImplemented(rest_node, "a rest parameter of this kind");
                     const rp: *const c.pm_rest_parameter_node_t = @ptrCast(@alignCast(rest_node));
-                    if (rp.*.name == 0) return cc.notImplemented(rest_node, "an anonymous `*` parameter"); // anonymous `*`
 
                     const gathered = try scope.pushGatherRest(layout, @intCast(first), slots);
 
@@ -2460,9 +2459,11 @@ pub const Compiler = struct {
                         scope.post_vars = post_vars;
                     }
 
-                    scope.rest_name = cc.stringFromId(rp.*.name);
-                    scope.rest_var = try cc.localVar(scope, rp.*.name);
-                    try scope.writeVariable(scope.rest_var.?, scope.currentBlock(), gathered);
+                    if (rp.*.name != 0) {
+                        scope.rest_name = cc.stringFromId(rp.*.name);
+                        scope.rest_var = try cc.localVar(scope, rp.*.name);
+                        try scope.writeVariable(scope.rest_var.?, scope.currentBlock(), gathered);
+                    }
                 }
             }
 

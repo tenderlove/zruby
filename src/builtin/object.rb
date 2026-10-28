@@ -43,6 +43,12 @@ class Object
 end
 
 module Kernel
+  #: (*untyped) -> self
+  def extend *mods
+    singleton_class.include *mods
+    self
+  end
+
   #: () { (*untyped) -> untyped } -> untyped
   def proc(&block)
     raise ArgumentError, "tried to create Proc object without a block" if block.nil?
