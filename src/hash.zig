@@ -11,6 +11,7 @@ const bignum = @import("bignum.zig");
 const RNumeric = @import("numeric.zig").RNumeric;
 const RArray = @import("array.zig").RArray;
 const RBlock = @import("method.zig").RBlock;
+const CallInfo = @import("iseq.zig").CallInfo;
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const Error = runtime.Error;
@@ -1289,6 +1290,26 @@ pub fn primKwsplatMerge(rt: *Runtime, dst_arg: Value, src_arg: Value) Error!Valu
     }
     // A rebuild here would have moved `from` out from under the walk above.
     std.debug.assert(out.ptr().rebuilds() == sized);
+    return out.get();
+}
+
+/// `Primitive.rb_forward_split_kw(rest, ci)`: the keywords a call to a `...` method
+/// passed, taken off the end of its gathered `rest` into a fresh Hash. `ci` is the
+/// caller's CallInfo, which names them.
+pub fn primForwardSplitKw(rt: *Runtime, rest_arg: Value, ci: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const rest = scope.hold(RArray, rest_arg);
+    if (CallInfo.fromValue(ci).flags.has_kwsplat) {
+        const h = rest.ptr().pop();
+        if (!h.isHash()) return RHash.init(rt, 0, rt.cHash);
+        return RHash.copy(rt, h, rt.cHash);
+    }
+    const names = CallInfo.kwNamesOf(ci);
+    const out = scope.hold(RHash, try RHash.init(rt, names.len, rt.cHash));
+    const first = rest.ptr().len() - names.len;
+    for (names, first..) |name, i| try out.ptr().put(rt, Value.fromSymbolId(name), rest.ptr().slice()[i]);
+    for (names) |_| _ = rest.ptr().pop();
     return out.get();
 }
 

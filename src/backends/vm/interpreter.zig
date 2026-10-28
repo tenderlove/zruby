@@ -9691,15 +9691,14 @@ test "keywords ride through a `...` forward onto the callee's own slots" {
     try testing.expectEqualStrings("unknown keyword: :c", ex2.getMessageSlice().?);
 }
 
-test "a forward with a leading argument refuses a keyword-taking callee" {
+test "a forward with a leading argument passes the keywords on by name" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
-    // `foo(0, ...)` reifies the tail into an Array and splats it, which leaves the
-    // keyword names behind. The value then counts as a positional, so the call
-    // raises instead of quietly handing the callee its defaults.
-    try testing.expectError(error.RubyException, vm.evalString(mem,
+    // `foo(0, ...)` reifies the tail into an Array and splats it, with the keywords
+    // split back out into a `**` Hash on its end.
+    try @import("../../array.zig").expectInts(&.{ 0, 5 }, try vm.evalString(mem,
         \\def foo(x, a: 1); [x, a]; end
         \\def fwd(...); foo(0, ...); end
         \\fwd(a: 5)

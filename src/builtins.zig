@@ -3983,3 +3983,44 @@ test "remove_method uncovers the inherited method, and needs one defined right t
     );
     try testing.expectEqualStrings("[:a, \"method 'hi' not defined in B\", true]", v.cast(RString).slice());
 }
+
+test "... passes keywords on by name after leading or splatted arguments" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\def kb(*a, k: 0, &b) = [a, k, b&.call]
+        \\def h(*a) = a
+        \\def lead(...) = kb(1, ...)
+        \\def after(...) = kb(*[1, 2], ...)
+        \\def plain(...) = h(1, ...)
+        \\[lead(2, k: 3) { :blk }, after(3, k: 4), plain(2, k: 3), plain(2, **{z: 1}), plain(*[7, 8])].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[[[1, 2], 3, :blk], [[1, 2, 3], 4, nil], [1, 2, {k: 3}], [1, 2, {z: 1}], [1, 7, 8]]
+    , v.cast(RString).slice());
+}
+
+test "... and a bare super reach a method's arguments from inside its blocks" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\def kb(*a, k: 0, &b) = [a, k, b&.call]
+        \\def early(...) = 1.times { return kb(...) }
+        \\def later(...) = lambda { kb(...) }
+        \\def deep(...) = proc { [1].map { kb(9, ...) } }.call.first
+        \\def both(...); kb(...); [1].map { kb(...) }.first; end
+        \\class Foo; def self.foo(x, y) = x + y; end
+        \\class Bar < Foo; def self.y(&b) = b; def self.foo(...) = y { super("o", ...) }; end
+        \\class Sup; def m(a, k: 0, &b) = [a, k, b&.call]; end
+        \\class Sub < Sup; def m(...) = [1].map { super }.first; end
+        \\[early(1, k: 2) { :e }, later(3).call, deep(k: 4), both(5), Bar.foo("k").call,
+        \\ Sub.new.m(1, k: 2) { :s }].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[[[1], 2, :e], [[3], 0, nil], [[9], 4, nil], [[5], 0, nil], "ok", [1, 2, :s]]
+    , v.cast(RString).slice());
+}
