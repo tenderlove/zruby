@@ -1010,6 +1010,7 @@ pub fn forEachReference(
             if (blk.self.isHeapObject()) visit(ctx, &blk.self);
             if (blk.block.isHeapObject()) visit(ctx, &blk.block);
             if (blk.ep.isHeapObject()) visit(ctx, &blk.ep);
+            if (blk.home.isHeapObject()) visit(ctx, &blk.home);
         },
         .iseq => {
             const iseq = v.cast(RISeq);

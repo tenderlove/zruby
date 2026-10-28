@@ -1035,33 +1035,131 @@ pub const Compiler = struct {
             try self.compileArguments(scope, argnode, &flags)
         else
             .empty;
-        return self.emitSuper(scope, @ptrCast(node), params, node.*.block, flags);
+        return self.emitSuper(scope, params, node.*.block, flags);
+    }
+
+    /// Whether a block or lambda in `body` passes on its method's `...`, by name or
+    /// with a bare `super`. A nested `def` or class body has its own.
+    fn forwardsFromBlock(body: *const c.pm_node_t) bool {
+        const Scan = struct {
+            in_block: bool,
+            found: bool = false,
+
+            fn visit(n: ?*const c.pm_node_t, data: ?*anyopaque) callconv(.c) c.pm_visit_result_t {
+                const s: *@This() = @ptrCast(@alignCast(data));
+                switch (c.PM_NODE_TYPE(n.?)) {
+                    c.PM_DEF_NODE, c.PM_CLASS_NODE, c.PM_MODULE_NODE, c.PM_SINGLETON_CLASS_NODE => return c.PM_VISIT_SKIP,
+                    c.PM_BLOCK_NODE, c.PM_LAMBDA_NODE => if (!s.in_block) {
+                        var inner: @This() = .{ .in_block = true };
+                        _ = c.pm_visit_child_nodes(n.?, visit, &inner);
+                        s.found = inner.found;
+                        return if (s.found) c.PM_VISIT_STOP else c.PM_VISIT_SKIP;
+                    },
+                    c.PM_FORWARDING_ARGUMENTS_NODE, c.PM_FORWARDING_SUPER_NODE => if (s.in_block) {
+                        s.found = true;
+                        return c.PM_VISIT_STOP;
+                    },
+                    else => {},
+                }
+                return c.PM_VISIT_DESCEND;
+            }
+        };
+        var scan: Scan = .{ .in_block = false };
+        _ = c.pm_visit_node(body, Scan.visit, &scan);
+        return scan.found;
+    }
+
+    /// The method `scope` is in, itself or the `def` around its blocks, and how many
+    /// scopes out it is.
+    fn methodOf(scope: *Scope) struct { *Scope, u16 } {
+        var method = scope;
+        var depth: u16 = 0;
+        while (method.is_block) {
+            method = method.parent orelse break;
+            depth += 1;
+        }
+        return .{ method, depth };
+    }
+
+    const Forwarded = struct { rest: *Insn, kw: *Insn };
+
+    /// What `...` passes as a rest Array and a keyword Hash: read from the hidden
+    /// locals when a block needed them reified, otherwise gathered off this frame.
+    /// Null outside a method that takes `...`.
+    fn forwardedArgs(cc: *Compiler, scope: *Scope) !?Forwarded {
+        const method, const depth = methodOf(scope);
+        if (!method.is_forwarding) return null;
+        if (method.forward_env) |first| return .{
+            .rest = try cc.readSlotAt(scope, first, depth),
+            .kw = try cc.readSlotAt(scope, first + 1, depth),
+        };
+        if (depth > 0) return null;
+        const gathered = try scope.pushGatherRest(method.forward_ci.?, method.forward_first, method.forward_slots);
+        const split = comptime primitive.indexOf(&primitive.table, "rb_forward_split_kw").?;
+        return .{ .rest = gathered, .kw = try scope.pushInvokeBuiltin(split, "rb_forward_split_kw", &.{ gathered, method.forward_ci.? }) };
+    }
+
+    /// The block `...` passes on.
+    fn forwardedBlock(cc: *Compiler, scope: *Scope) !*Insn {
+        const method, const depth = methodOf(scope);
+        if (method.forward_env) |first| return cc.readSlotAt(scope, first + 2, depth);
+        return scope.readVariable(.fwd_block, scope.currentBlock());
     }
 
     fn compileForwardingSuperNode(cc: *Compiler, scope: *Scope, node: *const c.pm_forwarding_super_node_t) !*Insn {
+        // The method whose parameters a bare `super` passes on: this scope's own, or
+        // the `def` around the block it sits in, read through the env.
+        const method, const depth = methodOf(scope);
+        // A class body's frame entry has no name, so the VM raises there by itself.
+        if (!method.is_method and depth == 0) return cc.emitSuper(scope, .empty, @ptrCast(node.*.block), .{});
+        if (!method.is_method) {
+            // A block not in any `def` can only reach `super` as a `define_method` body.
+            const fcore = try scope.pushLoadFrozenCore();
+            const text = try scope.pushLoadString("implicit argument passing of super from method defined by define_method() is not supported. Specify all arguments explicitly.", .utf_8);
+            return try scope.pushCall(fcore, "raise", &.{text});
+        }
+        const at: ParamReader = .{ .cc = cc, .scope = scope, .method = method, .depth = depth };
+
         var params: std.ArrayList(*Insn) = .empty;
-        for (scope.required_vars) |v| {
-            try params.append(cc.allocator, try scope.readVariable(v, scope.currentBlock()));
+        for (method.required_vars, method.required_names) |v, name| {
+            try params.append(cc.allocator, try at.read(v, name));
         }
 
-        for (scope.optional_vars) |v| {
-            try params.append(cc.allocator, try scope.readVariable(v, scope.currentBlock()));
+        for (method.optional_vars, method.optional_names) |v, name| {
+            try params.append(cc.allocator, try at.read(v, name));
+        }
+
+        if (method.is_forwarding) {
+            // `def foo(...)`: a bare `super` is `super(...)`, the frame's args as given.
+            var flags: ir.CallFlags = .{ .has_splat = true };
+            if (params.items.len == 0 and depth == 0 and method.forward_env == null) {
+                try params.appendSlice(cc.allocator, method.forward_slots);
+                flags.has_forward = true;
+            } else {
+                const fwd = (try cc.forwardedArgs(scope)).?;
+                const splat = try cc.splatToNewArray(scope, fwd.rest);
+                const push = comptime primitive.indexOf(&primitive.table, "rb_builtin_ary_push").?;
+                _ = try scope.pushInvokeBuiltin(push, "rb_builtin_ary_push", &.{ splat, fwd.kw });
+                try params.append(cc.allocator, splat);
+                flags.has_kwsplat = true;
+            }
+            return cc.emitSuper(scope, params, @ptrCast(node.*.block), flags);
         }
 
         // A bare `super` forwards this frame's keywords as the values their locals hold
         // now, under the sorted names the parent declares them by. Forwarding none
         // would quietly hand the parent its own defaults instead. Behind a `**kw` they
         // all go as one Hash, the swept ones first, the way CRuby orders it.
-        var kw_flags: ir.CallFlags = .{ .kw_names = scope.kw_names };
+        var kw_flags: ir.CallFlags = .{ .kw_names = method.kw_names };
         var kw_values: std.ArrayList(*Insn) = .empty;
         defer kw_values.deinit(cc.allocator);
-        if (scope.kwrest_var) |kwrest_var| {
-            const swept = try scope.readVariable(kwrest_var, scope.currentBlock());
+        if (method.kwrest_var) |kwrest_var| {
+            const swept = try at.read(kwrest_var, method.kwrest_name.?);
             var all = swept;
-            if (scope.kw_names.len > 0) {
-                const built = try scope.pushNewHash(try scope.pushLoadi(scope.kw_names.len));
-                for (scope.kw_names, scope.kw_vars) |name, v| {
-                    try scope.pushHset(built, try scope.pushLoadSymbol(name), try scope.readVariable(v, scope.currentBlock()));
+            if (method.kw_names.len > 0) {
+                const built = try scope.pushNewHash(try scope.pushLoadi(method.kw_names.len));
+                for (method.kw_names, method.kw_vars) |name, v| {
+                    try scope.pushHset(built, try scope.pushLoadSymbol(name), try at.read(v, name));
                 }
                 const merge = comptime primitive.indexOf(&primitive.table, "rb_builtin_kwsplat_merge").?;
                 all = try scope.pushInvokeBuiltin(merge, "rb_builtin_kwsplat_merge", &.{ swept, built });
@@ -1069,47 +1167,57 @@ pub const Compiler = struct {
             try kw_values.append(cc.allocator, all);
             kw_flags = .{ .has_kwsplat = true };
         } else {
-            for (scope.kw_vars) |v| {
-                try kw_values.append(cc.allocator, try scope.readVariable(v, scope.currentBlock()));
+            for (method.kw_vars, method.kw_names) |v, name| {
+                try kw_values.append(cc.allocator, try at.read(v, name));
             }
         }
 
-        if (!scope.arity.has_rest) {
-            for (scope.post_vars) |v| {
-                try params.append(cc.allocator, try scope.readVariable(v, scope.currentBlock()));
+        if (!method.arity.has_rest) {
+            for (method.post_vars, method.post_names) |v, name| {
+                try params.append(cc.allocator, try at.read(v, name));
             }
             try params.appendSlice(cc.allocator, kw_values.items);
-            return cc.emitSuper(scope, @ptrCast(node), params, @ptrCast(node.*.block), kw_flags);
+            return cc.emitSuper(scope, params, @ptrCast(node.*.block), kw_flags);
         }
 
-        const rest_var = scope.rest_var orelse return cc.notImplemented(@ptrCast(node), "bare `super` with a rest parameter but no name for it");
-        const rest = try scope.readVariable(rest_var, scope.currentBlock());
-        const trailing = scope.post_names.len + kw_values.items.len > 0;
+        const rest_var = method.rest_var orelse return cc.notImplemented(@ptrCast(node), "bare `super` with a rest parameter but no name for it");
+        const rest = try at.read(rest_var, method.rest_name.?);
+        const trailing = method.post_names.len + kw_values.items.len > 0;
         const splat = if (trailing) try cc.splatToNewArray(scope, rest) else try cc.coerceToArray(scope, rest);
         try params.append(cc.allocator, splat);
         const push = comptime primitive.indexOf(&primitive.table, "rb_builtin_ary_push").?;
-        for (scope.post_vars) |v| {
-            const val = try scope.readVariable(v, scope.currentBlock());
+        for (method.post_vars, method.post_names) |v, name| {
+            const val = try at.read(v, name);
             _ = try scope.pushInvokeBuiltin(push, "rb_builtin_ary_push", &.{ splat, val });
         }
         for (kw_values.items) |val| {
             _ = try scope.pushInvokeBuiltin(push, "rb_builtin_ary_push", &.{ splat, val });
         }
         kw_flags.has_splat = true;
-        return cc.emitSuper(scope, @ptrCast(node), params, @ptrCast(node.*.block), kw_flags);
+        return cc.emitSuper(scope, params, @ptrCast(node.*.block), kw_flags);
     }
+
+    /// Reads a parameter of `method` from `scope`, `depth` scopes in from it.
+    const ParamReader = struct {
+        cc: *Compiler,
+        scope: *Scope,
+        method: *Scope,
+        depth: u16,
+
+        fn read(self: ParamReader, v: Var, name: []const u8) !*Insn {
+            if (self.depth == 0) return self.scope.readVariable(v, self.scope.currentBlock());
+            const slot = self.method.localSlotNamed(name) orelse return noLocalSlot(name, self.depth);
+            return self.cc.readSlotAt(self.scope, slot, self.depth);
+        }
+    };
 
     fn emitSuper(
         cc: *Compiler,
         scope: *Scope,
-        node: *const c.pm_node_t,
         params_in: std.ArrayList(*Insn),
         block_node: ?*c.pm_node_t,
         arg_flags: ir.CallFlags,
     ) !*Insn {
-        // A block frame's method slot holds an `RBlock`, which carries no entry.
-        if (scope.is_block) return cc.notImplemented(node, "`super` inside a block");
-
         var params = params_in;
         defer params.deinit(cc.allocator);
 
@@ -1357,7 +1465,7 @@ pub const Compiler = struct {
         const block_op: ?*Insn = if (node.*.block) |blk_node|
             try cc.compileBlockOperand(scope, blk_node, &literal_block)
         else if (forwards)
-            try scope.readVariable(.fwd_block, scope.currentBlock())
+            try cc.forwardedBlock(scope)
         else
             null;
 
@@ -1465,9 +1573,7 @@ pub const Compiler = struct {
             if (c.PM_NODE_TYPE(arg) == c.PM_FORWARDING_ARGUMENTS_NODE) {
                 // `bar(...)` / `bar(a, ...)`, always last. `...` outside a forwarding
                 // method (or captured into a block) has nothing to forward.
-                if (flags.has_splat) return self.notImplemented(arg, "`...` after a splat");
-                if (!scope.is_forwarding) return self.notImplemented(arg, "`...` outside a method that takes `...`");
-                if (params.items.len == 0) {
+                if (scope.is_forwarding and scope.forward_env == null and params.items.len == 0 and !flags.has_splat) {
                     // Pure `bar(...)`: pass the unreified frame args; the VM repacks
                     // them, no Array. `has_splat` brings the dynamic-arg plumbing,
                     // `has_forward` selects the repack.
@@ -1475,12 +1581,20 @@ pub const Compiler = struct {
                     flags.has_splat = true;
                     flags.has_forward = true;
                 } else {
-                    // `bar(x, ...)`: a leading arg breaks the frame alignment, so reify
-                    // the tail into an Array and splat as usual.
-                    const gathered = try scope.pushGatherRest(scope.forward_ci.?, scope.forward_first, scope.forward_slots);
-                    splat_param = try self.coerceToArray(scope, gathered);
-                    try params.append(self.allocator, splat_param);
-                    flags.has_splat = true;
+                    // `bar(x, ...)`, `bar(*a, ...)` or `...` from a block: the args go
+                    // as a splat Array with the keywords as a `**` Hash on its end.
+                    const fwd = try self.forwardedArgs(scope) orelse return self.notImplemented(arg, "`...` outside a method that takes `...`");
+                    if (flags.has_splat) {
+                        const concat = comptime primitive.indexOf(&primitive.table, "rb_builtin_ary_concat").?;
+                        _ = try scope.pushInvokeBuiltin(concat, "rb_builtin_ary_concat", &.{ splat_param, fwd.rest });
+                    } else {
+                        splat_param = try self.splatToNewArray(scope, fwd.rest);
+                        try params.append(self.allocator, splat_param);
+                        flags.has_splat = true;
+                    }
+                    const push = comptime primitive.indexOf(&primitive.table, "rb_builtin_ary_push").?;
+                    _ = try scope.pushInvokeBuiltin(push, "rb_builtin_ary_push", &.{ splat_param, fwd.kw });
+                    flags.has_kwsplat = true;
                 }
             } else if (c.PM_NODE_TYPE(arg) == c.PM_SPLAT_NODE) {
                 const splat: *const c.pm_splat_node_t = @ptrCast(@alignCast(arg));
@@ -2495,6 +2609,21 @@ pub const Compiler = struct {
         // `%ep` is this frame's env handle
         try scope.writeVariable(.ep, scope.currentBlock(), try scope.pushGetEp(0));
 
+        // A block can't reach this frame's argument registers, so when one passes `...`
+        // on, the args are reified here into hidden locals it can read.
+        if (scope.is_forwarding and node.*.body != null and forwardsFromBlock(node.*.body.?)) {
+            const gathered = try scope.pushGatherRest(scope.forward_ci.?, scope.forward_first, scope.forward_slots);
+            const split = comptime primitive.indexOf(&primitive.table, "rb_forward_split_kw").?;
+            const kw = try scope.pushInvokeBuiltin(split, "rb_forward_split_kw", &.{ gathered, scope.forward_ci.? });
+            const blk = try scope.pushEscapeBlock(try scope.readVariable(.fwd_block, scope.currentBlock()));
+            const first: u16 = @intCast(scope.locals.len);
+            try scope.appendLocals(&.{ .{ .name = "%fwd_rest" }, .{ .name = "%fwd_kw" }, .{ .name = "%fwd_blk" } });
+            for ([_]*Insn{ gathered, kw, blk }, first..) |val, slot| {
+                try scope.writeVariable(scope.local_vars[slot], scope.currentBlock(), val);
+            }
+            scope.forward_env = first;
+        }
+
         // Define all locals as nil up front
         for (scope.local_vars) |v| {
             if (scope.hasDef(v)) continue;
@@ -3352,7 +3481,7 @@ pub const Compiler = struct {
         // Forward this frame's block when the tail is `...`.
         const forwards = (argnode.*.base.flags & c.PM_ARGUMENTS_NODE_FLAGS_CONTAINS_FORWARDING) != 0;
         const block_op: ?*Insn = if (forwards)
-            try scope.readVariable(.fwd_block, scope.currentBlock())
+            try cc.forwardedBlock(scope)
         else
             null;
 

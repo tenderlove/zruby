@@ -603,6 +603,17 @@ pub const RClass = struct {
         return cls.get();
     }
 
+    fn modRemoveMethod(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const cls = scope.holdRef(recv);
+        for (args) |a| {
+            const id = try rt.nameArgToId(a);
+            try rt.removeMethod(cls.get(), id);
+        }
+        return cls.get();
+    }
+
     /// A name `@` can be put in front of: what Ruby would accept as a local variable.
     fn isAttrName(name: []const u8) bool {
         if (name.len == 0) return false;
@@ -901,6 +912,7 @@ pub const RClass = struct {
         try rt.defineMethod(rt.cModule, "attr_accessor", modAttrAccessor);
         try rt.defineMethod(rt.cModule, "alias_method", modAliasMethod);
         try rt.defineMethod(rt.cModule, "undef_method", modUndefMethod);
+        try rt.definePrivateMethod(rt.cModule, "remove_method", modRemoveMethod);
         try rt.defineMethod(rt.cModule, "private", modPrivate);
         try rt.defineMethod(rt.cModule, "public", modPublic);
         try rt.defineMethod(rt.cModule, "protected", modProtected);

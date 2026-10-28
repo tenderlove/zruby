@@ -89,6 +89,31 @@ pub const IdTable = struct {
         heap.writeRef(Value.fromHeapPtr(self), &self.values()[i], value);
     }
 
+    /// Take `id` out; false when it was not there. With linear probing and no
+    /// tombstones, the entries after it in its run shift back so lookups still reach them.
+    pub fn remove(self: *IdTable, heap: *Heap, id: SymbolId) bool {
+        const ks = self.keys();
+        const vs = self.values();
+        var hole = self.probe(@backingInt(id));
+        if (ks[hole] == empty_key) return false;
+        var j = hole;
+        while (true) {
+            j = (j + 1) & self.mask;
+            if (ks[j] == empty_key) break;
+            // An entry homed cyclically in (hole, j] is already as close as it can get.
+            const h = self.home(ks[j]);
+            const stays = if (hole <= j) h > hole and h <= j else h > hole or h <= j;
+            if (stays) continue;
+            ks[hole] = ks[j];
+            heap.writeRef(Value.fromHeapPtr(self), &vs[hole], vs[j]);
+            hole = j;
+        }
+        ks[hole] = empty_key;
+        vs[hole] = Value.absent;
+        self.len -= 1;
+        return true;
+    }
+
     /// A copy at twice the capacity. Rehashed into the fresh cell with plain stores,
     /// the same as `ConstTable.grow`: a young object holding old references needs no
     /// barrier.

@@ -2051,10 +2051,15 @@ pub const VM = struct {
                     }
                     break :static m;
                 } else if (info.flags.is_super) sup: {
-                    // The compiler rejects `super` in a block, so this slot is a method
-                    // entry; a block frame's holds an `RBlock`, which has none to read.
-                    const running = self.ec.stack[fp + frame_method];
-                    std.debug.assert(running.header().bits.layout == .method);
+                    // A block frame's slot holds the `RBlock`, which names the method
+                    // it was made in.
+                    var running = self.ec.stack[fp + frame_method];
+                    if (running.isLayout(.block)) running = running.cast(RBlock).home;
+                    if (!running.isLayout(.method)) {
+                        const err = self.rt.raiseSuperOutsideMethod();
+                        try self.intoHandler(err, cursor, entry_sp);
+                        continue :vm v.step(publish, pc);
+                    }
 
                     const start = self.rt.superStart(regs[0], running) orelse {
                         const err = self.rt.raiseSuperOutsideMethod();
@@ -2900,6 +2905,10 @@ pub const VM = struct {
                     captured_block,
                     regs[x.ep],
                 );
+                // Read after the allocation, which may have moved the entry.
+                const maker = self.ec.stack[fp + frame_method];
+                const home = if (maker.isLayout(.method)) maker else if (maker.isLayout(.block)) maker.cast(RBlock).home else Value.qnil;
+                self.rt.heap.writeRef(regs[x.dst], &regs[x.dst].cast(RBlock).home, home);
                 v.reload();
                 pc += 1;
                 continue :vm v.step(publish, pc);
@@ -8843,29 +8852,6 @@ test "super raises when there is no method above it and no method at all" {
     try testing.expectEqualStrings("super called outside of method", ex2.getMessageSlice().?);
 }
 
-test "super rejects the form the IR cannot express" {
-    const mem = testing.allocator;
-    const vm = try Process.init(mem);
-    defer vm.deinit(mem);
-
-    // A block frame's method slot holds an `RBlock`, which carries no entry to resume
-    // from.
-    try testing.expectError(error.NotImplementedError, vm.evalString(mem,
-        \\ class A
-        \\   def foo
-        \\     9
-        \\   end
-        \\ end
-        \\ class B < A
-        \\   def foo
-        \\     [1].each { super }
-        \\     0
-        \\   end
-        \\ end
-        \\ B.new.foo
-    ));
-}
-
 test "eval balances the value stack across a frame" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
@@ -9705,15 +9691,14 @@ test "keywords ride through a `...` forward onto the callee's own slots" {
     try testing.expectEqualStrings("unknown keyword: :c", ex2.getMessageSlice().?);
 }
 
-test "a forward with a leading argument refuses a keyword-taking callee" {
+test "a forward with a leading argument passes the keywords on by name" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
-    // `foo(0, ...)` reifies the tail into an Array and splats it, which leaves the
-    // keyword names behind. The value then counts as a positional, so the call
-    // raises instead of quietly handing the callee its defaults.
-    try testing.expectError(error.RubyException, vm.evalString(mem,
+    // `foo(0, ...)` reifies the tail into an Array and splats it, with the keywords
+    // split back out into a `**` Hash on its end.
+    try @import("../../array.zig").expectInts(&.{ 0, 5 }, try vm.evalString(mem,
         \\def foo(x, a: 1); [x, a]; end
         \\def fwd(...); foo(0, ...); end
         \\fwd(a: 5)

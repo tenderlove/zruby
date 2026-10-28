@@ -144,6 +144,10 @@ pub const Scope = struct {
     /// forwarded parameter index (`required + 1`), matching `gather_rest`'s `first`.
     is_forwarding: bool = false,
     forward_first: u16 = 0,
+    /// Set when a block in this `def foo(...)` passes `...` on: the slot of the first
+    /// of three hidden locals the args are reified into at entry, the rest Array, the
+    /// keyword Hash and the block, in that order.
+    forward_env: ?u16 = null,
     /// The register-window incoming args of a `def foo(...)`, kept live so a
     /// forwarding call can pass them on. `forward_ci` is the `param_layout` value
     /// (the caller's CallInfo), used only when a call site has to reify them.

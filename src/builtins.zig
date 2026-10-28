@@ -3897,3 +3897,130 @@ test "attr defines a reader, or an accessor in its old two-argument form" {
     );
     try testing.expectEqualStrings("[3, nil, \"wrong number of arguments (given 1, expected 0)\"]", v.cast(RString).slice());
 }
+
+test "super in a define_method body resumes above the class it was defined in" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\class A; def m = "A"; end
+        \\class B < A; define_method(:m) { ["B", super()] }; end
+        \\class C < B; end
+        \\class D < A; define_method(:m) { super }; end
+        \\class E
+        \\  define_method(:foo) do
+        \\    E.class_eval { remove_method(:foo) }
+        \\    super()
+        \\  end
+        \\end
+        \\implicit = begin; D.new.m; rescue RuntimeError => e; e.message; end
+        \\removed = begin; E.new.foo; rescue NoMethodError => e; e.message; end
+        \\[C.new.m, implicit, removed].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[["B", "A"], "implicit argument passing of super from method defined by define_method() is not supported. Specify all arguments explicitly.", "super: no superclass method 'foo' for an instance of E"]
+    , v.cast(RString).slice());
+}
+
+test "super in a block resumes above the method the block was made in, even after it returns" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\class P; def f(a, b = 2, *r, k: 1, &blk) = [a, b, r, k, blk&.call]; end
+        \\class Q < P
+        \\  def f(a, b = 5, *r, k: 3, &blk)
+        \\    a = :changed
+        \\    [1].map { [2].map { super }.first }.first
+        \\  end
+        \\end
+        \\class R < P
+        \\  def f(a) = [1].map { |x| super(x, a) }.first
+        \\end
+        \\module Mx; def f(a) = ["Mx", super(a)]; end
+        \\class S < P; include Mx; def f(a) = proc { super }; end
+        \\outside = begin; proc { super() }.call; rescue NoMethodError => e; e.message; end
+        \\[Q.new.f(1, 9, 8, k: 7) { :blk }, R.new.f(0), S.new.f(4).call, outside].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[[:changed, 9, [8], 7, :blk], [1, 0, [], 1, nil], ["Mx", [4, 2, [], 1, nil]], "super called outside of method"]
+    , v.cast(RString).slice());
+}
+
+test "a bare super in a method that takes ... passes the arguments on as given" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\class Foo; def self.foo(x, y = 2, k: 0) = [x, y, k]; end
+        \\class Bar < Foo; def self.foo(...) = super; end
+        \\class Baz < Foo; def self.foo(x, ...) = super; end
+        \\class A; def foo = yield("o"); end
+        \\class B < A; def foo(...) = super { |x| yield(x + "k") }; end
+        \\[Bar.foo(1, k: 3), Baz.foo(1, 5), B.new.foo { |x| x }].inspect
+    );
+    try testing.expectEqualStrings("[[1, 2, 3], [1, 5, 0], \"ok\"]", v.cast(RString).slice());
+}
+
+test "remove_method uncovers the inherited method, and needs one defined right there" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\class A; def hi = :a; end
+        \\class B < A; def hi = :b; end
+        \\class B; remove_method :hi; end
+        \\uncovered = B.new.hi
+        \\missing = begin; B.send(:remove_method, :hi); rescue NameError => e; e.message; end
+        \\class M; 40.times { |i| define_method("m#{i}") { i } }; end
+        \\40.times { |i| M.send(:remove_method, "m#{i}") if i % 3 == 0 }
+        \\kept = (0...40).all? { |i| i % 3 == 0 ? !M.new.respond_to?("m#{i}") : M.new.send("m#{i}") == i }
+        \\[uncovered, missing, kept].inspect
+    );
+    try testing.expectEqualStrings("[:a, \"method 'hi' not defined in B\", true]", v.cast(RString).slice());
+}
+
+test "... passes keywords on by name after leading or splatted arguments" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\def kb(*a, k: 0, &b) = [a, k, b&.call]
+        \\def h(*a) = a
+        \\def lead(...) = kb(1, ...)
+        \\def after(...) = kb(*[1, 2], ...)
+        \\def plain(...) = h(1, ...)
+        \\[lead(2, k: 3) { :blk }, after(3, k: 4), plain(2, k: 3), plain(2, **{z: 1}), plain(*[7, 8])].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[[[1, 2], 3, :blk], [[1, 2, 3], 4, nil], [1, 2, {k: 3}], [1, 2, {z: 1}], [1, 7, 8]]
+    , v.cast(RString).slice());
+}
+
+test "... and a bare super reach a method's arguments from inside its blocks" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\def kb(*a, k: 0, &b) = [a, k, b&.call]
+        \\def early(...) = 1.times { return kb(...) }
+        \\def later(...) = lambda { kb(...) }
+        \\def deep(...) = proc { [1].map { kb(9, ...) } }.call.first
+        \\def both(...); kb(...); [1].map { kb(...) }.first; end
+        \\class Foo; def self.foo(x, y) = x + y; end
+        \\class Bar < Foo; def self.y(&b) = b; def self.foo(...) = y { super("o", ...) }; end
+        \\class Sup; def m(a, k: 0, &b) = [a, k, b&.call]; end
+        \\class Sub < Sup; def m(...) = [1].map { super }.first; end
+        \\[early(1, k: 2) { :e }, later(3).call, deep(k: 4), both(5), Bar.foo("k").call,
+        \\ Sub.new.m(1, k: 2) { :s }].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[[[1], 2, :e], [[3], 0, nil], [[9], 4, nil], [[5], 0, nil], "ok", [1, 2, :s]]
+    , v.cast(RString).slice());
+}
