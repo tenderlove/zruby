@@ -1035,33 +1035,65 @@ pub const Compiler = struct {
             try self.compileArguments(scope, argnode, &flags)
         else
             .empty;
-        return self.emitSuper(scope, @ptrCast(node), params, node.*.block, flags);
+        return self.emitSuper(scope, params, node.*.block, flags);
     }
 
     fn compileForwardingSuperNode(cc: *Compiler, scope: *Scope, node: *const c.pm_forwarding_super_node_t) !*Insn {
+        // The method whose parameters a bare `super` passes on: this scope's own, or
+        // the `def` around the block it sits in, read through the env.
+        var method = scope;
+        var depth: u16 = 0;
+        while (method.is_block) {
+            method = method.parent orelse break;
+            depth += 1;
+        }
+        // A class body's frame entry has no name, so the VM raises there by itself.
+        if (!method.is_method and depth == 0) return cc.emitSuper(scope, .empty, @ptrCast(node.*.block), .{});
+        if (!method.is_method) {
+            // A block not in any `def` can only reach `super` as a `define_method` body.
+            const fcore = try scope.pushLoadFrozenCore();
+            const text = try scope.pushLoadString("implicit argument passing of super from method defined by define_method() is not supported. Specify all arguments explicitly.", .utf_8);
+            return try scope.pushCall(fcore, "raise", &.{text});
+        }
+        const at: ParamReader = .{ .cc = cc, .scope = scope, .method = method, .depth = depth };
+
         var params: std.ArrayList(*Insn) = .empty;
-        for (scope.required_vars) |v| {
-            try params.append(cc.allocator, try scope.readVariable(v, scope.currentBlock()));
+        for (method.required_vars, method.required_names) |v, name| {
+            try params.append(cc.allocator, try at.read(v, name));
         }
 
-        for (scope.optional_vars) |v| {
-            try params.append(cc.allocator, try scope.readVariable(v, scope.currentBlock()));
+        for (method.optional_vars, method.optional_names) |v, name| {
+            try params.append(cc.allocator, try at.read(v, name));
+        }
+
+        if (method.is_forwarding) {
+            // `def foo(...)`: a bare `super` is `super(...)`, the frame's args as given.
+            if (depth > 0) return cc.notImplemented(@ptrCast(node), "bare `super` in a block of a method that takes `...`");
+            var flags: ir.CallFlags = .{ .has_splat = true };
+            if (params.items.len == 0) {
+                try params.appendSlice(cc.allocator, method.forward_slots);
+                flags.has_forward = true;
+            } else {
+                const gathered = try scope.pushGatherRest(method.forward_ci.?, method.forward_first, method.forward_slots);
+                try params.append(cc.allocator, try cc.coerceToArray(scope, gathered));
+            }
+            return cc.emitSuper(scope, params, @ptrCast(node.*.block), flags);
         }
 
         // A bare `super` forwards this frame's keywords as the values their locals hold
         // now, under the sorted names the parent declares them by. Forwarding none
         // would quietly hand the parent its own defaults instead. Behind a `**kw` they
         // all go as one Hash, the swept ones first, the way CRuby orders it.
-        var kw_flags: ir.CallFlags = .{ .kw_names = scope.kw_names };
+        var kw_flags: ir.CallFlags = .{ .kw_names = method.kw_names };
         var kw_values: std.ArrayList(*Insn) = .empty;
         defer kw_values.deinit(cc.allocator);
-        if (scope.kwrest_var) |kwrest_var| {
-            const swept = try scope.readVariable(kwrest_var, scope.currentBlock());
+        if (method.kwrest_var) |kwrest_var| {
+            const swept = try at.read(kwrest_var, method.kwrest_name.?);
             var all = swept;
-            if (scope.kw_names.len > 0) {
-                const built = try scope.pushNewHash(try scope.pushLoadi(scope.kw_names.len));
-                for (scope.kw_names, scope.kw_vars) |name, v| {
-                    try scope.pushHset(built, try scope.pushLoadSymbol(name), try scope.readVariable(v, scope.currentBlock()));
+            if (method.kw_names.len > 0) {
+                const built = try scope.pushNewHash(try scope.pushLoadi(method.kw_names.len));
+                for (method.kw_names, method.kw_vars) |name, v| {
+                    try scope.pushHset(built, try scope.pushLoadSymbol(name), try at.read(v, name));
                 }
                 const merge = comptime primitive.indexOf(&primitive.table, "rb_builtin_kwsplat_merge").?;
                 all = try scope.pushInvokeBuiltin(merge, "rb_builtin_kwsplat_merge", &.{ swept, built });
@@ -1069,47 +1101,57 @@ pub const Compiler = struct {
             try kw_values.append(cc.allocator, all);
             kw_flags = .{ .has_kwsplat = true };
         } else {
-            for (scope.kw_vars) |v| {
-                try kw_values.append(cc.allocator, try scope.readVariable(v, scope.currentBlock()));
+            for (method.kw_vars, method.kw_names) |v, name| {
+                try kw_values.append(cc.allocator, try at.read(v, name));
             }
         }
 
-        if (!scope.arity.has_rest) {
-            for (scope.post_vars) |v| {
-                try params.append(cc.allocator, try scope.readVariable(v, scope.currentBlock()));
+        if (!method.arity.has_rest) {
+            for (method.post_vars, method.post_names) |v, name| {
+                try params.append(cc.allocator, try at.read(v, name));
             }
             try params.appendSlice(cc.allocator, kw_values.items);
-            return cc.emitSuper(scope, @ptrCast(node), params, @ptrCast(node.*.block), kw_flags);
+            return cc.emitSuper(scope, params, @ptrCast(node.*.block), kw_flags);
         }
 
-        const rest_var = scope.rest_var orelse return cc.notImplemented(@ptrCast(node), "bare `super` with a rest parameter but no name for it");
-        const rest = try scope.readVariable(rest_var, scope.currentBlock());
-        const trailing = scope.post_names.len + kw_values.items.len > 0;
+        const rest_var = method.rest_var orelse return cc.notImplemented(@ptrCast(node), "bare `super` with a rest parameter but no name for it");
+        const rest = try at.read(rest_var, method.rest_name.?);
+        const trailing = method.post_names.len + kw_values.items.len > 0;
         const splat = if (trailing) try cc.splatToNewArray(scope, rest) else try cc.coerceToArray(scope, rest);
         try params.append(cc.allocator, splat);
         const push = comptime primitive.indexOf(&primitive.table, "rb_builtin_ary_push").?;
-        for (scope.post_vars) |v| {
-            const val = try scope.readVariable(v, scope.currentBlock());
+        for (method.post_vars, method.post_names) |v, name| {
+            const val = try at.read(v, name);
             _ = try scope.pushInvokeBuiltin(push, "rb_builtin_ary_push", &.{ splat, val });
         }
         for (kw_values.items) |val| {
             _ = try scope.pushInvokeBuiltin(push, "rb_builtin_ary_push", &.{ splat, val });
         }
         kw_flags.has_splat = true;
-        return cc.emitSuper(scope, @ptrCast(node), params, @ptrCast(node.*.block), kw_flags);
+        return cc.emitSuper(scope, params, @ptrCast(node.*.block), kw_flags);
     }
+
+    /// Reads a parameter of `method` from `scope`, `depth` scopes in from it.
+    const ParamReader = struct {
+        cc: *Compiler,
+        scope: *Scope,
+        method: *Scope,
+        depth: u16,
+
+        fn read(self: ParamReader, v: Var, name: []const u8) !*Insn {
+            if (self.depth == 0) return self.scope.readVariable(v, self.scope.currentBlock());
+            const slot = self.method.localSlotNamed(name) orelse return noLocalSlot(name, self.depth);
+            return self.cc.readSlotAt(self.scope, slot, self.depth);
+        }
+    };
 
     fn emitSuper(
         cc: *Compiler,
         scope: *Scope,
-        node: *const c.pm_node_t,
         params_in: std.ArrayList(*Insn),
         block_node: ?*c.pm_node_t,
         arg_flags: ir.CallFlags,
     ) !*Insn {
-        // A block frame's method slot holds an `RBlock`, which carries no entry.
-        if (scope.is_block) return cc.notImplemented(node, "`super` inside a block");
-
         var params = params_in;
         defer params.deinit(cc.allocator);
 

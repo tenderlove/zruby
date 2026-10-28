@@ -2051,10 +2051,15 @@ pub const VM = struct {
                     }
                     break :static m;
                 } else if (info.flags.is_super) sup: {
-                    // The compiler rejects `super` in a block, so this slot is a method
-                    // entry; a block frame's holds an `RBlock`, which has none to read.
-                    const running = self.ec.stack[fp + frame_method];
-                    std.debug.assert(running.header().bits.layout == .method);
+                    // A block frame's slot holds the `RBlock`, which names the method
+                    // it was made in.
+                    var running = self.ec.stack[fp + frame_method];
+                    if (running.isLayout(.block)) running = running.cast(RBlock).home;
+                    if (!running.isLayout(.method)) {
+                        const err = self.rt.raiseSuperOutsideMethod();
+                        try self.intoHandler(err, cursor, entry_sp);
+                        continue :vm v.step(publish, pc);
+                    }
 
                     const start = self.rt.superStart(regs[0], running) orelse {
                         const err = self.rt.raiseSuperOutsideMethod();
@@ -2900,6 +2905,10 @@ pub const VM = struct {
                     captured_block,
                     regs[x.ep],
                 );
+                // Read after the allocation, which may have moved the entry.
+                const maker = self.ec.stack[fp + frame_method];
+                const home = if (maker.isLayout(.method)) maker else if (maker.isLayout(.block)) maker.cast(RBlock).home else Value.qnil;
+                self.rt.heap.writeRef(regs[x.dst], &regs[x.dst].cast(RBlock).home, home);
                 v.reload();
                 pc += 1;
                 continue :vm v.step(publish, pc);
@@ -8841,29 +8850,6 @@ test "super raises when there is no method above it and no method at all" {
         \\ end
     );
     try testing.expectEqualStrings("super called outside of method", ex2.getMessageSlice().?);
-}
-
-test "super rejects the form the IR cannot express" {
-    const mem = testing.allocator;
-    const vm = try Process.init(mem);
-    defer vm.deinit(mem);
-
-    // A block frame's method slot holds an `RBlock`, which carries no entry to resume
-    // from.
-    try testing.expectError(error.NotImplementedError, vm.evalString(mem,
-        \\ class A
-        \\   def foo
-        \\     9
-        \\   end
-        \\ end
-        \\ class B < A
-        \\   def foo
-        \\     [1].each { super }
-        \\     0
-        \\   end
-        \\ end
-        \\ B.new.foo
-    ));
 }
 
 test "eval balances the value stack across a frame" {

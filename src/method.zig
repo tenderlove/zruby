@@ -455,6 +455,7 @@ fn execUnder(rt: *Runtime, obj: Value, blk: Value, args: Value, module_exec: boo
     cref.get().cast(RCRef).pushed_by_eval = true;
     const run = scope.holdRef(try RBlock.init(rt, src.header.class, src.iseq, cref.get(), o.get(), src.block, src.ep));
     run.get().cast(RBlock).header.bits.payload = b.get().cast(RBlock).header.bits.payload;
+    rt.heap.writeRef(run.get(), &run.get().cast(RBlock).home, b.get().cast(RBlock).home);
     // `callISeqMethodWithBlock` copies the arguments out before it allocates.
     return rt.vm.callISeqMethodWithBlock(run.get(), o.get(), a.get().cast(RArray).slice(), run.get().cast(RBlock).block);
 }
@@ -476,6 +477,7 @@ pub fn primitiveProcNew(rt: *Runtime, klass: Value, blk: Value) Error!Value {
     const src = b.get().cast(RBlock);
     const copy = try RBlock.init(rt, klass, src.iseq, src.cref, src.self, src.block, src.ep);
     copy.cast(RBlock).header.bits.payload = b.get().cast(RBlock).header.bits.payload;
+    rt.heap.writeRef(copy, &copy.cast(RBlock).home, b.get().cast(RBlock).home);
     return copy;
 }
 
@@ -496,6 +498,9 @@ pub const RBlock = struct {
     self: Value,
     block: Value,
     ep: Value,
+    /// The method entry of the frame the block was made in, which a `super` inside
+    /// it resumes above. nil outside any method.
+    home: Value = .qnil,
 
     pub fn prepareFields(self: *RBlock, rt: *Runtime) Error!void {
         try self.header.prepareSpilledFields(rt);

@@ -1261,6 +1261,21 @@ pub const Runtime = struct {
         try self.methodTableSet(class, id, Value.qundef);
     }
 
+    /// `remove_method`: drop this class's own entry, so lookup goes on to the
+    /// ancestors, unlike `undefMethod`, which blocks them.
+    pub fn removeMethod(self: *Runtime, class: Value, id: SymbolId) !void {
+        if (class.isFrozen()) return self.raiseFrozen(class);
+        const mt = class.cast(RClass).method_table;
+        const own = if (mt.isHeapObject()) mt.cast(IdTable).get(id) else null;
+        if (own == null or own.? == .qundef) {
+            var buf: [128]u8 = undefined;
+            return self.raisef(self.eNameError, "method '{s}' not defined in {s}", .{ self.id2name(id), class.cast(RClass).class2name(&buf) });
+        }
+        try self.checkRedefinable(class, id);
+        _ = class.cast(RClass).method_table.cast(IdTable).remove(self.heap, id);
+        if (id == self.id_initialize) self.recomputeIvarEstimate(class);
+    }
+
     pub fn aliasMethod(self: *Runtime, class: Value, alias_id: SymbolId, original_id: SymbolId) !void {
         if (class.isFrozen()) return self.raiseFrozen(class);
 
