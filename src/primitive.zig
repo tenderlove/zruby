@@ -132,6 +132,7 @@ pub const table = [_]Builtin{
     Builtin.of("rb_rescue_class", rescueClass, .initMany(&.{ .class, .module })),
     Builtin.of("rb_thread_spawn", @import("thread.zig").RThread.spawnPrimitive, .top),
     Builtin.of("rb_thread_join", @import("thread.zig").RThread.joinPrimitive, .top),
+    Builtin.of("rb_thread_alive", @import("thread.zig").RThread.alivePrimitive, .initMany(&.{ .true_, .false_ })).leaf(),
     Builtin.of("rb_thread_pass", @import("thread.zig").RThread.passPrimitive, .top),
     Builtin.of("rb_thread_wait_key", @import("thread.zig").RThread.waitKeyPrimitive, .top),
     Builtin.of("rb_thread_park", @import("thread.zig").RThread.parkPrimitive, .top),

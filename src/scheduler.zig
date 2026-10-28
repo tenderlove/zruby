@@ -63,7 +63,8 @@ pub const Scheduler = struct {
     next_serial: u32 = 0,
     next_wait_key: u64 = 1,
     next_wait_seq: u64 = 0,
-    sleepers: usize = 0,
+    /// How many threads have a `wake_at` deadline armed.
+    timed: usize = 0,
 
     preemption: Preemption = .none,
     timeslicer: ?Timeslicer = null,
@@ -157,14 +158,14 @@ pub const Scheduler = struct {
         return ts;
     }
 
-    /// Block the current thread until `target` finishes, running other threads meanwhile,
-    /// then return `target`'s result (re-raising if it died of an exception).
-    /// Block the current thread until `target` finishes, running other threads meanwhile.
-    /// `target` is freed by the time this returns; its outcome is on its `Thread`.
-    pub fn waitFor(self: *Scheduler, target: *ThreadState) void {
+    /// Block the current thread until `target` finishes or `deadline` passes on the
+    /// monotonic clock, running other threads meanwhile. When `target` finished it is
+    /// freed by the time this returns; its outcome is on its `Thread`.
+    pub fn waitFor(self: *Scheduler, target: *ThreadState, deadline: ?u64) void {
         const me = self.current;
         me.status = .blocked;
         me.waiting_on = target;
+        if (deadline) |d| self.armDeadline(me, d);
         self.yieldToSched();
     }
 
@@ -194,9 +195,7 @@ pub const Scheduler = struct {
             if (t.status != .blocked or t.waiting_key != key) continue;
             if (pick == null or t.wait_seq < pick.?.wait_seq) pick = t;
         }
-        const t = pick orelse return false;
-        t.status = .runnable;
-        t.waiting_key = 0;
+        self.unpark(pick orelse return false);
         return true;
     }
 
@@ -213,27 +212,38 @@ pub const Scheduler = struct {
     pub fn sleepUntil(self: *Scheduler, deadline: ?u64) void {
         const me = self.current;
         me.status = .sleeping;
-        me.wake_at = deadline orelse forever;
-        self.sleepers += 1;
+        self.armDeadline(me, deadline orelse forever);
         self.yieldToSched();
     }
 
-    fn wakeSleeper(self: *Scheduler, t: *ThreadState) void {
-        t.status = .runnable;
-        t.wake_at = 0;
-        self.sleepers -= 1;
+    fn armDeadline(self: *Scheduler, t: *ThreadState, deadline: u64) void {
+        std.debug.assert(t.wake_at == 0);
+        t.wake_at = deadline;
+        self.timed += 1;
     }
 
-    /// Wake the sleepers that are due. Returns the nearest deadline still to come.
+    /// Make a `.blocked` or `.sleeping` thread runnable, whatever it was waiting for.
+    fn unpark(self: *Scheduler, t: *ThreadState) void {
+        std.debug.assert(t.status == .blocked or t.status == .sleeping);
+        if (t.wake_at != 0) {
+            t.wake_at = 0;
+            self.timed -= 1;
+        }
+        t.waiting_on = null;
+        t.waiting_key = 0;
+        t.status = .runnable;
+    }
+
+    /// Wake the threads whose deadline is due. Returns the nearest deadline still to come.
     fn wakeExpired(self: *Scheduler) ?u64 {
-        if (self.sleepers == 0) return null;
+        if (self.timed == 0) return null;
         const now = monotonicNs();
         var nearest: ?u64 = null;
         var it = self.iterator();
         while (it.next()) |t| {
-            if (t.status != .sleeping) continue;
+            if (t.wake_at == 0) continue;
             if (t.wake_at <= now) {
-                self.wakeSleeper(t);
+                self.unpark(t);
             } else if (t.wake_at != forever) {
                 nearest = if (nearest) |n| @min(n, t.wake_at) else t.wake_at;
             }
@@ -277,12 +287,7 @@ pub const Scheduler = struct {
                 self.reactor.cancel(main);
                 main.status = .runnable;
             },
-            .blocked => {
-                main.status = .runnable;
-                main.waiting_on = null;
-                main.waiting_key = 0;
-            },
-            .sleeping => self.wakeSleeper(main),
+            .blocked, .sleeping => self.unpark(main),
             else => {},
         }
     }
@@ -292,14 +297,9 @@ pub const Scheduler = struct {
     fn wakeForDeadlock(self: *Scheduler) void {
         const main = self.main;
         switch (main.status) {
-            .sleeping => self.wakeSleeper(main),
-            .blocked => {
-                main.waiting_on = null;
-                main.waiting_key = 0;
-            },
+            .blocked, .sleeping => self.unpark(main),
             else => @panic("green threads: deadlock — no runnable thread"),
         }
-        main.status = .runnable;
         main.rt.deliverDeadlock();
     }
 
@@ -367,10 +367,7 @@ pub const Scheduler = struct {
     fn wake(self: *Scheduler, target: *ThreadState) void {
         var it = self.iterator();
         while (it.next()) |t| {
-            if (t.status == .blocked and t.waiting_on == target) {
-                t.status = .runnable;
-                t.waiting_on = null;
-            }
+            if (t.status == .blocked and t.waiting_on == target) self.unpark(t);
         }
     }
 

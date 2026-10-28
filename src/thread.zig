@@ -104,17 +104,21 @@ pub const RThread = struct {
         return Value.qnil;
     }
 
-    /// `Thread#join`'s Primitive (`args = { thread }`): block until the thread finishes,
-    /// then return its value (or re-raise the exception it died of).
-    pub fn joinPrimitive(rt: *Runtime, recv: Value) Error!Value {
+    /// `Thread#join`'s Primitive (`args = { thread, ns }`): block until the thread
+    /// finishes, then return its value (or re-raise the exception it died of). With
+    /// `ns`, give up after that many nanoseconds and return nil instead.
+    pub fn joinPrimitive(rt: *Runtime, recv: Value, ns: Value) Error!Value {
         const scope = rt.newScope();
         defer scope.release();
         const th = scope.hold(Self, Value.fromHeapPtr(try castThread(rt, recv)));
         if (th.ptr().state == null and !th.ptr().done) return rt.raiseWith(rt.eRuntimeError, "uninitialized thread");
+        // Past what a Fixnum holds is centuries; that's waiting for good.
+        const deadline: ?u64 = if (ns.isFixnum()) Scheduler.monotonicNs() +| @as(u64, @intCast(ns.toInt())) else null;
         // Waiting lets other threads allocate, so `th` is re-read every pass.
         // A trap wakes the main thread early; it runs the handler and waits again.
         while (th.ptr().state) |ts| {
-            rt.scheduler.waitFor(ts);
+            if (deadline) |d| if (Scheduler.monotonicNs() >= d) return Value.qnil;
+            rt.scheduler.waitFor(ts, deadline);
             try rt.checkInterrupts();
         }
 
@@ -124,6 +128,10 @@ pub const RThread = struct {
             return e;
         }
         return t.result;
+    }
+
+    pub fn alivePrimitive(rt: *Runtime, recv: Value) Error!Value {
+        return Value.fromBool(!(try castThread(rt, recv)).done);
     }
 
     pub fn backtracePrimitive(rt: *Runtime, recv: Value) Error!Value {
@@ -481,6 +489,61 @@ test "sleep parks in the scheduler, so sleepers overlap and wake in deadline ord
         \\[log, took >= 0.2, took < 0.25 + 0.2, sleep(0)].inspect
     );
     try testing.expectEqualStrings("[[:main, :fast, :slow], true, true, 0]", out.cast(RString).slice());
+}
+
+test "Thread#join with a limit returns nil while the thread runs, the thread once it ends" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\t = Thread.new { sleep 0.05; :done }
+        \\t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        \\early = t.join(0.01)
+        \\waited = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
+        \\zero = t.join(0)
+        \\alive = t.alive?
+        \\done = t.join(5)
+        \\[early, waited >= 0.01, waited < 0.05, zero, alive, done.equal?(t), t.alive?,
+        \\ t.join(-1).equal?(t), t.join(1.0 / 0).equal?(t), t.value].inspect
+    );
+    try testing.expectEqualStrings("[nil, true, true, nil, true, true, false, true, true, :done]", out.cast(RString).slice());
+}
+
+test "a join that can time out is not a deadlock" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // `t` waits on the Mutex main holds, so only the deadline can wake main.
+    const out = try vm.evalString(mem,
+        \\m = Thread::Mutex.new
+        \\m.lock
+        \\t = Thread.new { m.synchronize { :got } }
+        \\r = t.join(0.01)
+        \\m.unlock
+        \\[r, t.value].inspect
+    );
+    try testing.expectEqualStrings("[nil, :got]", out.cast(RString).slice());
+}
+
+test "Thread#join rejects the current thread, the main thread, and a limit that is not a number" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\errs = []
+        \\begin; Thread.current.join; rescue ThreadError => e; errs << e.message; end
+        \\Thread.new do
+        \\  begin; Thread.main.join; rescue ThreadError => e; errs << e.message; end
+        \\end.join
+        \\begin; Thread.new {}.join("1"); rescue TypeError => e; errs << e.message; end
+        \\errs.inspect
+    );
+    try testing.expectEqualStrings(
+        \\["Target thread must not be current thread", "Target thread must not be main thread", "can't convert String into Float"]
+    , out.cast(RString).slice());
 }
 
 test "when every thread waits on another, the main thread raises fatal" {

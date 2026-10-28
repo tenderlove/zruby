@@ -13,15 +13,25 @@ class Thread
   end
 
   # Block until the thread finishes, then return the thread itself. Re-raises if the
-  # thread died of an exception.
-  def join
-    Primitive.rb_thread_join(self)
-    self
+  # thread died of an exception. Returns nil instead once `limit` seconds pass.
+  #: (?Numeric?) -> Thread?
+  def join limit = nil
+    raise ThreadError, "Target thread must not be current thread" if equal?(Thread.current)
+    raise ThreadError, "Target thread must not be main thread" if equal?(Thread.main)
+    Primitive.rb_thread_join(self, join_limit_ns(limit))
+    alive? ? nil : self
   end
 
   # Block until the thread finishes and return the value of its block.
+  #: () -> untyped
   def value
-    Primitive.rb_thread_join(self)
+    join
+    Primitive.rb_thread_join(self, nil)
+  end
+
+  #: () -> bool
+  def alive?
+    Primitive.rb_thread_alive(self)
   end
 
   def backtrace
@@ -34,6 +44,23 @@ class Thread
   end
 
   private
+
+  # nil waits for good, and so does an infinite or out-of-range limit.
+  #: (Numeric?) -> Integer?
+  def join_limit_ns limit
+    case limit
+    when nil
+      nil
+    when Integer
+      (limit <= 0) ? 0 : limit * 1_000_000_000
+    when Numeric
+      f = limit.to_f
+      return nil if f.infinite? == 1
+      (f <= 0) ? 0 : (f * 1_000_000_000).to_i
+    else
+      raise TypeError, "can't convert #{limit.class} into Float"
+    end
+  end
 
   #: (Thread::Mutex) -> void
   def mutex_locked m
