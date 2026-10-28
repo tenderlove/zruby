@@ -135,6 +135,7 @@ pub const Scope = struct {
     /// The body of a `for` loop: a block, but one Prism doesn't count as a scope, so
     /// its local depths are one short. See `Compiler.realDepth`.
     is_for: bool = false,
+    is_post_execution: bool = false,
     is_eval: bool = false,
     has_class_jump: bool = false,
     /// This scope is `def foo(...)`: its `...` args stay unreified (bound to the

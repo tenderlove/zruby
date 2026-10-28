@@ -200,6 +200,10 @@ pub const RArray = struct {
         return Value.qfalse;
     }
 
+    pub fn arrayConcat(rt: *Runtime, dst: Value, src: Value) Error!Value {
+        return fcoreAryConcat(rt, dst, dst, src);
+    }
+
     /// The append step of an array literal with a splat in it (`[a, *b]`): every
     /// element of `src` onto the end of `dst`.
     ///

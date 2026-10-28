@@ -3789,6 +3789,7 @@ fn definedValue(rt: *Runtime, kind: ir.DefinedKind, on: Value, caller: Value, id
         else
             (on.isClass() or on.isModule()) and rt.scopedConstDefined(on, id),
         .ivar => on.isHeapObject() and rt.shapes.indexOf(on.header().shape().id, id) != null,
+        .gvar => rt.globalDefined(id),
         .cvar => on.cvarDefined(rt, id),
         .func => if (rt.findMethod(on, id)) |m| rt.resolveZSuper(rt.classOf(on), m) != null else false,
         .method => if (rt.findMethod(on, id)) |m|
@@ -3799,15 +3800,14 @@ fn definedValue(rt: *Runtime, kind: ir.DefinedKind, on: Value, caller: Value, id
             }
         else
             false,
-        else => unreachable,
     };
     if (!present) return Value.qnil;
     return rt.newFrozenString(switch (kind) {
         .constant => "constant",
         .ivar => "instance-variable",
+        .gvar => "global-variable",
         .cvar => "class variable",
         .func, .method => "method",
-        else => unreachable,
     });
 }
 
