@@ -578,6 +578,11 @@ pub fn build(b: *std.Build) void {
     const rbconfig = b.addWriteFiles().add("rbconfig.rb", rbconfigSource(b, target, platform));
     b.getInstallStep().dependOn(&b.addInstallFileWithDir(rbconfig, .{ .custom = ruby_lib_dir }, "rbconfig.rb").step);
     b.getInstallStep().dependOn(&b.addInstallFileWithDir(sizeofSource(b, target), .{ .custom = ruby_lib_dir ++ "/rbconfig" }, "sizeof.rb").step);
+    b.installDirectory(.{
+        .source_dir = b.path("test/cruby/lib"),
+        .install_dir = .{ .custom = ruby_lib_dir },
+        .install_subdir = "",
+    });
 
     // This *creates* a Run step in the build graph, to be executed when another
     // step is evaluated that depends on it. The next line below will establish

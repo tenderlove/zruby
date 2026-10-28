@@ -329,6 +329,27 @@ pub const Process = struct {
         };
     }
 
+    pub fn require(self: *Process, feature: []const u8) !Value {
+        const hscope = self.newScope();
+        defer hscope.release();
+        const str = hscope.holdRef(try self.newString(feature));
+        const req_id = try self.intern("require");
+        return self.funcall(self.runtime().top_self, req_id, &.{str.get()});
+    }
+
+    pub fn requireRescue(self: *Process, feature: []const u8, e_proc: RescueFn, data2: Value) !Value {
+        const hscope = self.newScope();
+        defer hscope.release();
+        const str = hscope.holdRef(try self.newString(feature));
+        const req_id = try self.intern("require");
+        return self.funcall(self.runtime().top_self, req_id, &.{str.get()}) catch |err| {
+            if (err != error.RubyException) return err;
+            const exception = self.vm.rt.errinfo;
+            self.vm.rt.errinfo = Value.qnil;
+            return e_proc(self.vm.rt, exception, data2);
+        };
+    }
+
     pub fn expectISeqRaises(self: *Process, class: Value, code: Value) !*RException {
         try testing.expect(class.isHeapObject());
         // Held across `eval`: a by-value copy would go stale if the program relocates the
