@@ -136,6 +136,8 @@ pub const table = [_]Builtin{
     Builtin.of("rb_thread_join", @import("thread.zig").RThread.joinPrimitive, .top),
     Builtin.of("rb_thread_status", @import("thread.zig").RThread.statusPrimitive, .initMany(&.{ .symbol, .false_, .nil })),
     Builtin.of("rb_thread_list", @import("thread.zig").RThread.listPrimitive, .initOne(.array)),
+    Builtin.of("rb_thread_kill", @import("thread.zig").RThread.killPrimitive, .top),
+    Builtin.of("rb_thread_raise", @import("thread.zig").RThread.raisePrimitive, .top),
     Builtin.of("rb_thread_alive", @import("thread.zig").RThread.alivePrimitive, .initMany(&.{ .true_, .false_ })).leaf(),
     Builtin.of("rb_thread_pass", @import("thread.zig").RThread.passPrimitive, .top),
     Builtin.of("rb_thread_wait_key", @import("thread.zig").RThread.waitKeyPrimitive, .top),
@@ -420,7 +422,7 @@ fn primClassJumpValue(_: *Runtime, val: Value) Error!Value {
 fn excRescuable(rt: *Runtime, exc: Value) Error!Value {
     if (!exc.isHeapObject()) return Value.qtrue;
     const class = exc.classOf();
-    return Value.fromBool(class != rt.cThrowData and class != rt.cFatal and class != rt.cClassBreak and class != rt.cClassNext);
+    return Value.fromBool(class != rt.cThrowData and class != rt.cFatal and class != rt.cThreadKill and class != rt.cClassBreak and class != rt.cClassNext);
 }
 
 /// A class a `rescue` clause names, checked before anything calls its `===`.
@@ -432,7 +434,7 @@ fn rescueClass(rt: *Runtime, class: Value) Error!Value {
 /// `$!`: the exception being handled, as Ruby sees it. A `throw` or `break` on its
 /// way out is no exception at all, and a fatal error shows the one it carries.
 fn errinfoVisible(rt: *Runtime, exc: Value) Error!Value {
-    if (exc.isHeapObject() and (exc.classOf() == rt.cThrowData or exc.classOf() == rt.cClassBreak or exc.classOf() == rt.cClassNext)) return .qnil;
+    if (exc.isHeapObject() and (exc.classOf() == rt.cThrowData or exc.classOf() == rt.cThreadKill or exc.classOf() == rt.cClassBreak or exc.classOf() == rt.cClassNext)) return .qnil;
     return rt.unwrapFatal(exc);
 }
 

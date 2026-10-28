@@ -159,6 +159,34 @@ pub const RThread = struct {
         return out;
     }
 
+    /// `Primitive.rb_thread_kill(thread)`: end `thread`, running its `ensure`s. The
+    /// current thread unwinds at once; another one when it next runs. A thread that
+    /// already ended is left alone.
+    pub fn killPrimitive(rt: *Runtime, recv: Value) Error!Value {
+        const th = try castThread(rt, recv);
+        if (th.done) return recv;
+        const ts = th.state orelse return recv;
+        if (ts == rt.scheduler.current) return rt.raiseKill();
+        ts.pending_kill = true;
+        rt.scheduler.interruptThread(ts);
+        return recv;
+    }
+
+    /// `Primitive.rb_thread_raise(thread, exc)`: raise `exc` in `thread`, at once for
+    /// the current thread and otherwise when it next runs. nil for a thread that ended.
+    pub fn raisePrimitive(rt: *Runtime, recv: Value, exc: Value) Error!Value {
+        const th = try castThread(rt, recv);
+        if (th.done) return Value.qnil;
+        const ts = th.state orelse return Value.qnil;
+        if (ts == rt.scheduler.current) {
+            rt.errinfo = exc;
+            return error.RubyException;
+        }
+        ts.pending_raise = exc;
+        rt.scheduler.interruptThread(ts);
+        return Value.qnil;
+    }
+
     pub fn alivePrimitive(rt: *Runtime, recv: Value) Error!Value {
         return Value.fromBool(!(try castThread(rt, recv)).done);
     }
@@ -253,6 +281,10 @@ pub const ThreadState = struct {
     /// A `.sleeping` thread's deadline on the monotonic clock, in nanoseconds.
     wake_at: u64 = 0,
     waiting_fd: i32 = -1,
+    /// Sent by `Thread#kill` and `Thread#raise`, taken at this thread's next
+    /// `checkInterrupts`. A kill wins over an exception.
+    pending_kill: bool = false,
+    pending_raise: Value = Value.absent,
     waiting_wants: Wants = .read,
     interruptible: bool = false,
     /// `blocked` is waiting on another thread (`join`); `io_wait` is parked on an fd in
@@ -292,7 +324,7 @@ pub const ThreadState = struct {
         for (self.ec.catch_tags.items) |*e| {
             if (e.tag.isHeapObject()) visit(ctx, &e.tag);
         }
-        inline for (.{ &self.rthread, &self.body }) |slot| {
+        inline for (.{ &self.rthread, &self.body, &self.pending_raise }) |slot| {
             if (slot.isHeapObject()) visit(ctx, slot);
         }
     }
@@ -651,6 +683,104 @@ test "a thread starts in its creator's ThreadGroup, and ThreadGroup#add moves it
         \\ Thread.list.size, Thread.list.first.equal?(Thread.main)].inspect
     );
     try testing.expectEqualStrings("[true, true, [2, 1, 3], 1, true]", out.cast(RString).slice());
+}
+
+test "Thread#kill unwinds through ensure but past every rescue, and the thread ends normally" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\log = []
+        \\t = Thread.new do
+        \\  begin
+        \\    sleep
+        \\  rescue Exception
+        \\    log << :rescued
+        \\  ensure
+        \\    log << [:ensure, $!]
+        \\  end
+        \\end
+        \\Thread.pass until t.stop?
+        \\back = t.kill
+        \\t.join
+        \\unstarted = Thread.new { log << :ran }
+        \\unstarted.kill
+        \\unstarted.join
+        \\[back.equal?(t), log, t.status, t.alive?, t.value, unstarted.status,
+        \\ Thread.new { Thread.exit; :never }.value, Thread.new { Thread.current.kill; :never }.value,
+        \\ Thread.kill(t).equal?(t)].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[true, [[:ensure, nil]], false, false, nil, false, nil, nil, true]
+    , out.cast(RString).slice());
+}
+
+test "Thread#kill and #raise reach a thread parked on a Mutex or a pipe" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\m = Thread::Mutex.new
+        \\m.lock
+        \\locker = Thread.new { m.lock }
+        \\Thread.pass
+        \\locker.raise "in lock"
+        \\from_lock = begin; locker.join; rescue => e; e.message; end
+        \\m.unlock
+        \\r, w = IO.pipe
+        \\reader = Thread.new { r.read }
+        \\Thread.pass
+        \\reader.kill
+        \\reader.join
+        \\[from_lock, reader.status, m.locked?].inspect
+    );
+    try testing.expectEqualStrings("[\"in lock\", false, false]", out.cast(RString).slice());
+}
+
+test "Thread#raise builds its exception like Kernel#raise, and ignores a finished thread" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\def caught(t)
+        \\  Thread.pass until t.stop?
+        \\  yield t
+        \\  t.join
+        \\rescue Exception => e
+        \\  [e.class, e.message]
+        \\end
+        \\done = Thread.new {}
+        \\done.join
+        \\[caught(Thread.new { sleep }) { |t| t.raise },
+        \\ caught(Thread.new { sleep }) { |t| t.raise "plain" },
+        \\ caught(Thread.new { sleep }) { |t| t.raise ArgumentError, "boom" },
+        \\ caught(Thread.new { sleep }) { |t| t.raise IOError },
+        \\ done.raise("late"), done.join.equal?(done),
+        \\ begin; Thread.current.raise "self"; rescue => e; e.message; end].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[[RuntimeError, ""], [RuntimeError, "plain"], [ArgumentError, "boom"], [IOError, "IOError"], nil, true, "self"]
+    , out.cast(RString).slice());
+}
+
+test "killing the main thread from another one exits the program" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\t = Thread.new { Thread.main.kill }
+        \\begin
+        \\  t.join
+        \\  :missed
+        \\rescue SystemExit => e
+        \\  [e.status, e.message]
+        \\end.inspect
+    );
+    try testing.expectEqualStrings("[0, \"exit\"]", out.cast(RString).slice());
 }
 
 test "when every thread waits on another, the main thread raises fatal" {

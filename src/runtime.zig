@@ -201,6 +201,7 @@ pub const Runtime = struct {
     /// What a fatal error unwinds as, CRuby's `TAG_FATAL`: not an Exception, so no
     /// `rescue` takes it and every `ensure` runs. `message` is the exception it carries.
     cFatal: Value = Value.absent,
+    cThreadKill: Value = Value.absent,
     eFatal: Value = Value.absent,
     /// A fatal another thread died of, for the main thread to raise.
     pending_fatal: Value = Value.qnil,
@@ -351,6 +352,7 @@ pub const Runtime = struct {
         self.cClassBreak = try self.classBoot(Value.qnil, self.cObject);
         self.cClassNext = try self.classBoot(Value.qnil, self.cObject);
         self.cFatal = try self.classBoot(Value.qnil, self.cObject);
+        self.cThreadKill = try self.classBoot(Value.qnil, self.cObject);
         self.eFatal = try self.classBoot(try self.newString("fatal"), self.cException);
         self.eSystemStackError = try self.defineClass("SystemStackError", self.cException);
         self.eIOError = try self.defineClass("IOError", self.eStandardError);
@@ -1800,6 +1802,14 @@ pub const Runtime = struct {
         return error.RubyException;
     }
 
+    /// Unwind the current thread for `Thread#kill`.
+    pub fn raiseKill(self: *Runtime) Error {
+        const carrier = RException.init(self, self.cThreadKill, Value.qnil) catch |err| return err;
+        carrier.cast(RException).backtrace = Value.qfalse;
+        self.errinfo = carrier;
+        return error.RubyException;
+    }
+
     /// The exception a fatal error carries, or `exc` when it is not one.
     pub fn unwrapFatal(self: *const Runtime, exc: Value) Value {
         if (exc.isHeapObject() and exc.classOf() == self.cFatal) return exc.cast(RException).message;
@@ -1845,10 +1855,11 @@ pub const Runtime = struct {
             _ = self.interrupt.fetchAnd(~Interrupt.timeslice, .acq_rel);
             self.scheduler.pass();
         }
+        try self.checkThreadInterrupt();
         if (!self.trapPending()) return;
         if (self.scheduler.current != self.scheduler.main) {
             self.scheduler.yieldForInterrupt();
-            return;
+            return self.checkThreadInterrupt();
         }
         if (self.interrupt.load(.acquire) & Interrupt.fatal != 0) {
             _ = self.interrupt.fetchAnd(~Interrupt.fatal, .acq_rel);
@@ -1869,6 +1880,22 @@ pub const Runtime = struct {
         self.in_trap = true;
         defer self.in_trap = false;
         try self.runPending(&signal.pending);
+    }
+
+    /// Take the kill or exception another thread sent the current one.
+    pub fn checkThreadInterrupt(self: *Runtime) Error!void {
+        if (!self.scheduler.initialized) return;
+        const ts = self.scheduler.current;
+        if (ts.pending_kill) {
+            ts.pending_kill = false;
+            ts.pending_raise = Value.absent;
+            return self.raiseKill();
+        }
+        if (ts.pending_raise != Value.absent) {
+            self.errinfo = ts.pending_raise;
+            ts.pending_raise = Value.absent;
+            return error.RubyException;
+        }
     }
 
     fn runPending(self: *Runtime, pending: []std.atomic.Value(u32)) Error!void {

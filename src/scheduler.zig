@@ -222,6 +222,19 @@ pub const Scheduler = struct {
         self.timed += 1;
     }
 
+    /// Get `t` up from whatever it waits on, so it takes the interrupt it was sent when
+    /// it resumes. A thread reaping a child is left to finish that first.
+    pub fn interruptThread(self: *Scheduler, t: *ThreadState) void {
+        switch (t.status) {
+            .blocked, .sleeping => self.unpark(t),
+            .io_wait => if (t.interruptible) {
+                self.reactor.cancel(t);
+                t.status = .runnable;
+            },
+            .runnable, .running, .finished => {},
+        }
+    }
+
     /// Make a `.blocked` or `.sleeping` thread runnable, whatever it was waiting for.
     fn unpark(self: *Scheduler, t: *ThreadState) void {
         std.debug.assert(t.status == .blocked or t.status == .sleeping);
@@ -319,9 +332,11 @@ pub const Scheduler = struct {
         const rt = ts.vm.rt;
         const sched = &rt.scheduler;
         // `ts.rthread` is a root, so it is current after whatever the body allocated.
-        if (rt.callRuby(ts.body, "call", &.{})) |r| {
+        if (runBody(rt, ts)) |r| {
             rt.heap.writeRef(ts.rthread, &ts.rthread.cast(RThread).result, r);
-        } else |e| {
+        } else |e| if (e == error.RubyException and rt.errinfo.classOf() == rt.cThreadKill) {
+            // Killed: ended, like a body that returned nil.
+        } else {
             ts.rthread.cast(RThread).escaped = e;
             if (e == error.RubyException) {
                 rt.heap.writeRef(ts.rthread, &ts.rthread.cast(RThread).exception, rt.errinfo);
@@ -337,6 +352,12 @@ pub const Scheduler = struct {
         // `schedLoop` frees this thread, stacks and all, once it is off them.
         coroutine.transfer(&ts.context, &sched.sched_context);
         unreachable; // never resumed: `.finished` threads are not picked
+    }
+
+    /// A thread killed or sent an exception before it first ran never starts its body.
+    fn runBody(rt: *Runtime, ts: *ThreadState) Error!Value {
+        try rt.checkThreadInterrupt();
+        return rt.callRuby(ts.body, "call", &.{});
     }
 
     fn reap(self: *Scheduler, t: *ThreadState) void {

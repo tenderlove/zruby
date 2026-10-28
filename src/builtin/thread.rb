@@ -30,12 +30,22 @@ class Thread
     Primitive.rb_thread_list
   end
 
+  #: (Thread) -> Thread
+  def self.kill thread
+    thread.kill
+  end
+
+  #: () -> untyped
+  def self.exit
+    Thread.current.kill
+  end
+
   # Block until the thread finishes, then return the thread itself. Re-raises if the
   # thread died of an exception. Returns nil instead once `limit` seconds pass.
   #: (?Numeric?) -> Thread?
   def join limit = nil
-    raise ThreadError, "Target thread must not be current thread" if equal?(Thread.current)
-    raise ThreadError, "Target thread must not be main thread" if equal?(Thread.main)
+    ::Kernel.raise ThreadError, "Target thread must not be current thread" if equal?(Thread.current)
+    ::Kernel.raise ThreadError, "Target thread must not be main thread" if equal?(Thread.main)
     Primitive.rb_thread_join(self, join_limit_ns(limit))
     alive? ? nil : self
   end
@@ -54,6 +64,48 @@ class Thread
 
   def backtrace
     Primitive.rb_thread_backtrace(self)
+  end
+
+  # End the thread, running its `ensure`s; it shows as finished normally. Killing
+  # the main thread exits the program.
+  #: () -> Thread
+  def kill
+    if equal?(Thread.main)
+      Primitive.rb_thread_raise(self, SystemExit.new(0, "exit"))
+    else
+      Primitive.rb_thread_kill(self)
+    end
+    self
+  end
+
+  #: () -> Thread
+  def exit
+    kill
+  end
+
+  #: () -> Thread
+  def terminate
+    kill
+  end
+
+  # Raise in this thread, the way `Kernel#raise` would there. Nothing happens to a
+  # thread that already ended. Inside Thread a bare `raise` is this method, so the
+  # other methods here call `::Kernel.raise`.
+  #: (*untyped) -> nil
+  def raise *args
+    exc = if args.empty?
+      RuntimeError.new("")
+    elsif args.size == 1 && args[0].is_a?(String)
+      RuntimeError.new(args[0])
+    elsif args.size == 1 && args[0].is_a?(Exception)
+      args[0]
+    elsif args.size <= 2 && args[0].is_a?(Class)
+      args[0].new(*args[1, 1])
+    else
+      ::Kernel.raise TypeError, "exception class/object expected"
+    end
+    ::Kernel.raise TypeError, "exception object expected" unless exc.is_a?(Exception)
+    Primitive.rb_thread_raise(self, exc)
   end
 
   # "run" or "sleep" while alive; false once finished, nil if an exception ended it.
@@ -119,7 +171,7 @@ class Thread
   def local_key key
     return key if key.is_a?(Symbol)
     return key.to_sym if key.is_a?(String)
-    raise TypeError, "#{key.inspect} is not a symbol nor a string"
+    ::Kernel.raise TypeError, "#{key.inspect} is not a symbol nor a string"
   end
 
   # nil waits for good, and so does an infinite or out-of-range limit.
@@ -135,7 +187,7 @@ class Thread
       return nil if f.infinite? == 1
       (f <= 0) ? 0 : (f * 1_000_000_000).to_i
     else
-      raise TypeError, "can't convert #{limit.class} into Float"
+      ::Kernel.raise TypeError, "can't convert #{limit.class} into Float"
     end
   end
 
