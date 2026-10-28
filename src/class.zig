@@ -12,6 +12,7 @@ const RFields = object.RFields;
 const RArray = @import("array.zig").RArray;
 const RMethod = @import("method.zig").RMethod;
 const RCRef = @import("method.zig").RCRef;
+const IdTable = @import("id_table.zig").IdTable;
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const Error = runtime.Error;
@@ -372,6 +373,104 @@ pub const RClass = struct {
             out.ptr().pushPresized(rt.heap, c.resolveIClass());
         }
         return out.get();
+    }
+
+    /// `Module#constants`: the public constants this module defines and, with
+    /// `inherit`, those its ancestors do, stopping short of `Object` unless the
+    /// receiver is `Object`.
+    fn modConstants(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        if (args.len > 1) return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 0..1)", .{args.len});
+        const inherit = args.len == 0 or args[0].isTruthy();
+
+        // Gathered before the Array exists, so nothing moves under the walk.
+        var names: std.ArrayList(SymbolId) = .empty;
+        defer names.deinit(rt.mem);
+        var c = recv;
+        while (c.isHeapObject()) : (c = c.cast(RClass).super) {
+            const node = c.resolveIClass();
+            if (node == rt.cObject and recv != rt.cObject) break;
+            const tbl = node.cast(RClass).constants;
+            if (tbl.isHeapObject()) for (tbl.cast(ConstTable).slice()) |e| {
+                if (e.private) continue;
+                if (std.mem.indexOfScalar(SymbolId, names.items, e.name) != null) continue;
+                try names.append(rt.mem, e.name);
+            };
+            if (!inherit) break;
+        }
+
+        const out = try RArray.init(rt, names.items.len, rt.cArray);
+        for (names.items) |id| out.cast(RArray).pushPresized(rt.heap, Value.fromSymbolId(id));
+        return out;
+    }
+
+    /// `Module#remove_const`: take `name` out of this module's own table and return
+    /// what it held, nil for an autoload that never ran.
+    fn modRemoveConst(rt: *Runtime, recv: Value, name: Value) Error!Value {
+        if (recv.isFrozen()) return rt.raiseFrozen(recv);
+        const scope = rt.newScope();
+        defer scope.release();
+        const mod = scope.holdRef(recv);
+        const id = try rt.nameArgToId(name);
+        if (!isConstName(rt.id2name(id))) {
+            return rt.raisef(rt.eNameError, "'{s}' is not allowed as a constant variable name", .{rt.id2name(id)});
+        }
+        const cls = mod.get().cast(RClass);
+        const old = cls.constEntry(id) orelse {
+            var buf: [128]u8 = undefined;
+            return rt.raisef(rt.eNameError, "constant {s}::{s} not defined", .{ cls.class2name(&buf), rt.id2name(id) });
+        };
+        cls.constRemove(rt.heap, id);
+        return if (old == Value.absent) Value.qnil else old;
+    }
+
+    /// `Module#instance_methods`: the public and protected methods an instance
+    /// responds to, or with `inherit` false only those this module defines. A name
+    /// first met private or undefined stays hidden all the way up.
+    fn modInstanceMethods(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        if (args.len > 1) return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 0..1)", .{args.len});
+        const inherit = args.len == 0 or args[0].isTruthy();
+
+        const Collect = struct {
+            mem: std.mem.Allocator,
+            table: *IdTable,
+            seen: std.AutoHashMapUnmanaged(SymbolId, void) = .empty,
+            names: std.ArrayList(SymbolId) = .empty,
+            failed: bool = false,
+
+            fn visit(self: *@This(), id: SymbolId) void {
+                self.add(id) catch {
+                    self.failed = true;
+                };
+            }
+
+            fn add(self: *@This(), id: SymbolId) !void {
+                const gop = try self.seen.getOrPut(self.mem, id);
+                if (gop.found_existing) return;
+                const entry = self.table.get(id).?;
+                if (!entry.isHeapObject()) return;
+                if (entry.cast(RMethod).visibility == .private) return;
+                try self.names.append(self.mem, id);
+            }
+        };
+
+        // Gathered before the Array exists, so nothing moves under the walk.
+        var collect: Collect = .{ .mem = rt.mem, .table = undefined };
+        defer collect.seen.deinit(rt.mem);
+        defer collect.names.deinit(rt.mem);
+        var c = recv;
+        while (c.isHeapObject()) : (c = c.cast(RClass).super) {
+            const mt = c.resolveIClass().cast(RClass).method_table;
+            if (mt.isHeapObject()) {
+                collect.table = mt.cast(IdTable);
+                mt.cast(IdTable).forEachKey(&collect, Collect.visit);
+                if (collect.failed) return error.OutOfMemory;
+            }
+            if (!inherit) break;
+        }
+
+        const out = try RArray.init(rt, collect.names.items.len, rt.cArray);
+        for (collect.names.items) |id| out.cast(RArray).pushPresized(rt.heap, Value.fromSymbolId(id));
+        return out;
     }
 
     fn setMethodVisibility(rt: *Runtime, target_class: Value, args: []const Value, visi: RMethod.Visibility) !void {
@@ -792,6 +891,9 @@ pub const RClass = struct {
         try rt.defineMethod(rt.cModule, "===", modEqq);
         try rt.defineMethod(rt.cModule, "name", modName);
         try rt.defineMethod(rt.cModule, "ancestors", modAncestors);
+        try rt.defineMethod(rt.cModule, "constants", modConstants);
+        try rt.definePrivateMethod(rt.cModule, "remove_const", modRemoveConst);
+        try rt.defineMethod(rt.cModule, "instance_methods", modInstanceMethods);
         try rt.defineMethod(rt.cModule, "to_s", modToS);
         try rt.defineMethod(rt.cModule, "inspect", modToS);
         try rt.defineMethod(rt.cModule, "attr_reader", modAttrReader);
@@ -1827,4 +1929,61 @@ test "private_constant and public_constant" {
     try testing.expectEqualStrings("can't modify frozen Module: FrozenMod", (try out.get(15)).cast(RString).slice());
 }
 
+test "Module#constants lists public constants, an ancestor's too unless inherit is false" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
 
+    const v = try vm.evalString(mem,
+        \\module M; X = 1; Y = 2; private_constant :Y; end
+        \\class C; include M; Z = 3; end
+        \\class Sub < C; end
+        \\mod = Module.new
+        \\mod.instance_eval %{ Const = 1 }
+        \\[M.constants, C.constants(false), C.constants.include?(:X), Sub.constants.include?(:Z),
+        \\ Sub.constants.include?(:String), Object.constants.include?(:String),
+        \\ mod.singleton_class.constants].inspect
+    );
+    try testing.expectEqualStrings("[[:X], [:Z], true, true, false, true, [:Const]]", v.cast(RString).slice());
+}
+
+test "remove_const takes a constant out of its own module and returns its value" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\class D
+        \\  Q = 1
+        \\  def q = Q
+        \\end
+        \\errs = []
+        \\removed = D.send(:remove_const, :Q)
+        \\begin; D.send(:remove_const, :Q); rescue NameError => e; errs << e.message; end
+        \\begin; D.send(:remove_const, "q"); rescue NameError => e; errs << e.message; end
+        \\begin; D.remove_const(:Q); rescue NoMethodError; errs << :private; end
+        \\Object.send(:remove_const, :TrueClass)
+        \\gone = begin; D.new.q; rescue NameError; :gone; end
+        \\[removed, D.const_defined?(:Q), gone, true.inspect, errs].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[1, false, :gone, "true", ["constant D::Q not defined", "'q' is not allowed as a constant variable name", :private]]
+    , v.cast(RString).slice());
+}
+
+test "instance_methods lists public and protected methods, hiding what a subclass undefines or makes private" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\class P; def a; end; def b; end; private def c; end; protected def d; end; end
+        \\class Q < P; def e; end; undef_method :a; private :b; end
+        \\mine = P.instance_methods(false)
+        \\all = Q.instance_methods
+        \\[mine.size, [:a, :b, :d].all? { |m| mine.include?(m) }, Q.instance_methods(false),
+        \\ all.include?(:a), all.include?(:b), all.include?(:c), all.include?(:d), all.include?(:e),
+        \\ all.include?(:inspect)].inspect
+    );
+    try testing.expectEqualStrings("[3, true, [:e], false, false, false, true, true, true]", v.cast(RString).slice());
+}

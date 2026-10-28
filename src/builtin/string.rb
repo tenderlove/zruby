@@ -47,6 +47,80 @@ class String
     self
   end
 
+  #: (?String?, ?chomp: boolish) -> Array
+  def lines sep = $/, chomp: false
+    out = []
+    each_line(sep, chomp: chomp) { |line| out << line }
+    out
+  end
+
+  # Each line ends after `sep`. nil yields the whole string, and "" splits it into
+  # paragraphs: the blank lines after the first one are skipped, though a run that
+  # starts the string stays in its first paragraph.
+  #: (?String?, ?chomp: boolish) { (String) -> void } -> String
+  def each_line sep = $/, chomp: false
+    if sep.nil?
+      yield self
+      return self
+    end
+    sep = Primitive.coerce_to(sep, :str)
+    len = bytesize
+    if sep.empty?
+      start = 0
+      at = 0
+      eol = nil
+      while at < len
+        # `cut` drops the newline ending the paragraph under chomp; `step` is the
+        # second newline, the one that ended it, when one did.
+        cut = 0
+        step = 0
+        while at < len
+          cr = (getbyte(at) == 13 && at + 1 < len) ? 1 : 0
+          if getbyte(at + cr) == 10
+            step = cr + 1
+            break if eol == at
+            at += step
+            unless start.nil?
+              eol = at
+              cut = -step
+            end
+          else
+            start = at if start.nil?
+            at += cr + 1
+          end
+          step = 0
+        end
+        break if start.nil?
+        cut = 0 if step == 0
+        yield byteslice(start, at - start + (chomp ? cut : step))
+        start = nil
+        eol = nil
+      end
+      return self
+    end
+
+    newline = sep == "\n"
+    start = 0
+    while start < len
+      hit = Primitive.rb_str_index(self, sep, start)
+      break if hit.nil?
+      stop = hit + sep.bytesize
+      last = stop
+      if chomp
+        if newline
+          last -= 1
+          last -= 1 if last > start && getbyte(last - 1) == 13
+        else
+          last = hit
+        end
+      end
+      yield byteslice(start, last - start)
+      start = stop
+    end
+    yield byteslice(start, len - start) if start < len
+    self
+  end
+
   #: (Integer) -> String
   def * times
     n = Primitive.coerce_to(times, :long)
@@ -134,7 +208,7 @@ class String
 
   #: (String) -> bool
   def include? other
-    !Primitive.rb_str_index(self, Primitive.coerce_to(other, :str)).nil?
+    !Primitive.rb_str_index(self, Primitive.coerce_to(other, :str), 0).nil?
   end
 
   #: (*untyped) -> bool

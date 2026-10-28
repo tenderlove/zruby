@@ -503,12 +503,15 @@ pub const RString = struct {
         return Value.fromBool(i == a.len);
     }
 
-    pub fn builtinStrIndex(rt: *Runtime, str: Value, sub: Value) Error!Value {
+    /// `Primitive.rb_str_index(str, sub, start)`: the byte offset of the first `sub`
+    /// at or after byte `start`, which must be a character boundary.
+    pub fn builtinStrIndex(rt: *Runtime, str: Value, sub: Value, start: Value) Error!Value {
         _ = try encoding.check(rt, str, sub);
         const s = str.cast(RString).slice();
         const n = sub.cast(RString).slice();
         const w = encoding.chars.Walker.init(str.encodingIndex(), str.coderange());
-        var i: usize = 0;
+        var i: usize = @intCast(start.toInt());
+        std.debug.assert(i <= s.len);
         while (i + n.len <= s.len) {
             if (std.mem.eql(u8, s[i .. i + n.len], n)) return Value.fromInt(@intCast(i));
             if (i == s.len) break;

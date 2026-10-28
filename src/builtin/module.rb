@@ -55,6 +55,15 @@ class Module
     Primitive.rb_define_method self, name, body, Primitive.rb_caller_cref
   end
 
+  # `attr :x, true` is the old spelling of `attr_accessor :x`.
+  #: (*untyped) -> Array
+  def attr *names
+    if names.size == 2 && (names[1] == true || names[1] == false)
+      return names[1] ? attr_accessor(names[0]) : attr_reader(names[0])
+    end
+    attr_reader(*names)
+  end
+
   # FIXME: doesn't actually warn yet
   def deprecate_constant *names
     names.each do |name|

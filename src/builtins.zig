@@ -3821,13 +3821,13 @@ test "loop runs until a break, a return, or a StopIteration" {
     try testing.expectEqualStrings("[30, :returned, nil, IndexError]", v.cast(RString).slice());
 }
 
-test "Symbol#length and #size count characters" {
+test "Symbol#length and #size count characters; #to_sym is the Symbol itself" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
-    const v = try vm.evalString(mem, "[:true.length, :abc.size, :\"h\u{e9}llo\".length].inspect");
-    try testing.expectEqualStrings("[4, 3, 5]", v.cast(RString).slice());
+    const v = try vm.evalString(mem, "[:true.length, :abc.size, :\"h\u{e9}llo\".length, :abc.to_sym.equal?(:abc)].inspect");
+    try testing.expectEqualStrings("[4, 3, 5, true]", v.cast(RString).slice());
 }
 
 test "GC.stress remembers the flag it was given" {
@@ -3843,4 +3843,49 @@ test "GC.stress remembers the flag it was given" {
         \\[before, set, during, GC.stress].inspect
     );
     try testing.expectEqualStrings("[false, true, true, false]", v.cast(RString).slice());
+}
+
+test "String#lines splits after each separator, into paragraphs on \"\", and not at all on nil" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\["a\nb\n".lines, "a\r\nb\nc".lines(chomp: true), "axxbxxc".lines("xx"),
+        \\ "axxbxxc".lines("xx", chomp: true), "abc".lines(nil), "".lines,
+        \\ "a\n\n\nb".lines(""), "a\n\n\nb\n".lines("", chomp: true), "\n\na\nb\n\n\nc".lines(""),
+        \\ "a\r\n".lines("", chomp: true)].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[["a\n", "b\n"], ["a", "b", "c"], ["axx", "bxx", "c"], ["a", "b", "c"], ["abc"], [], ["a\n\n", "b"], ["a", "b\n"], ["\n\n", "a\nb\n\n", "c"], ["a\r\n"]]
+    , v.cast(RString).slice());
+}
+
+test "String#each_line yields each line and returns the receiver" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\s = "h\u00e9llo\nw\u00f6rld"
+        \\seen = []
+        \\back = s.each_line { |l| seen << l }
+        \\[back.equal?(s), seen, seen.all? { |l| l.encoding == s.encoding }].inspect
+    );
+    try testing.expectEqualStrings("[true, [\"h\u{e9}llo\\n\", \"w\u{f6}rld\"], true]", v.cast(RString).slice());
+}
+
+test "attr defines a reader, or an accessor in its old two-argument form" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\class A; attr :m; attr :n, true; end
+        \\a = A.new
+        \\a.n = 3
+        \\err = begin; a.m(3); rescue ArgumentError => e; e.message; end
+        \\[a.n, a.m, err].inspect
+    );
+    try testing.expectEqualStrings("[3, nil, \"wrong number of arguments (given 1, expected 0)\"]", v.cast(RString).slice());
 }
