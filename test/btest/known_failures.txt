@@ -80,14 +80,6 @@ test_insns.rb:dd62a9dbc9c5372b test_insns.rb:473
 test_io.rb:4c23daca493b44bf test_io.rb:43
 test_io.rb:413affa24a2a8daa test_io.rb:59
 test_io.rb:ad4a575e790144c8 test_io.rb:76
-test_jump.rb:75d6a9a0a99b193a test_jump.rb:30
-test_jump.rb:722c701039b5c63b test_jump.rb:40
-test_jump.rb:46d5fa66a6f04bd7 test_jump.rb:52
-test_jump.rb:9d8445ffbaf6f974 test_jump.rb:59
-test_jump.rb:0e5c31b0f35ad87a test_jump.rb:67
-test_jump.rb:d75658e60a13bd19 test_jump.rb:135
-test_jump.rb:8049bc01fba98cce test_jump.rb:234
-test_jump.rb:4c9b90ac1fae038f test_jump.rb:242
 test_literal.rb:38ee59fc0c0aed87 test_literal.rb:120
 test_literal.rb:b47961198f0b1184 test_literal.rb:121
 test_literal.rb:b17b811c8f954d15 test_literal.rb:122

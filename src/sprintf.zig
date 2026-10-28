@@ -66,6 +66,11 @@ pub fn format(rt: *Runtime, fmt: []const u8, args: []const Value) Error!Value {
             'o' => try appendInt(rt, &out, try nextInteger(rt, args, &argi), 8, .lower, flags, width, prec),
             'b', 'B' => try appendInt(rt, &out, try nextInteger(rt, args, &argi), 2, .lower, flags, width, prec),
             's' => try appendStr(rt, &out, try nextArg(rt, args, &argi), flags, width, prec),
+            'p' => {
+                const arg = try nextArg(rt, args, &argi);
+                const inspected = try rt.callRuby(arg, "inspect", &.{});
+                try appendStr(rt, &out, inspected, flags, width, prec);
+            },
             'c' => try appendChar(rt, &out, try nextArg(rt, args, &argi)),
             'f', 'e', 'E', 'g', 'G' => try appendFloat(rt, &out, try nextArg(rt, args, &argi), conv, flags, width, prec),
             else => return rt.raisef(rt.eArgumentError, "malformed format string - %%{c}", .{conv}),

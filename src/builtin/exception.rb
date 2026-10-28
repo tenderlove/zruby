@@ -38,6 +38,32 @@ class SystemExit
   end
 end
 
+class UncaughtThrowError < ArgumentError
+  #: (*untyped) -> void
+  def initialize *args
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 2+)" if args.size < 2
+    @tag = args[0]
+    @value = args[1]
+    msg = args[2] || "uncaught throw %p"
+    super(sprintf(msg, @tag))
+  end
+
+  #: () -> untyped
+  def tag
+    @tag
+  end
+
+  #: () -> untyped
+  def value
+    @value
+  end
+
+  #: () -> String
+  def to_s
+    message
+  end
+end
+
 module Kernel
   #: (?untyped) -> bot
   def exit status = true

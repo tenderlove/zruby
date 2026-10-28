@@ -147,6 +147,9 @@ pub const ExecutionContext = struct {
     /// stack top, or under a frame that never set the bit, belongs to a frame that
     /// is gone.
     svars: std.ArrayList(Svar) = .empty,
+    catch_tags: std.ArrayList(CatchTag) = .empty,
+
+    pub const CatchTag = struct { tag: Value, fp: usize };
 
     pub const handle_cap: u32 = 256;
     /// `pc` until a loop that publishes it runs: a loop that doesn't leaves the last
@@ -186,6 +189,7 @@ pub const ExecutionContext = struct {
     pub fn deinit(self: *ExecutionContext, mem: std.mem.Allocator) void {
         self.recursion_guard.deinit(mem);
         self.svars.deinit(mem);
+        self.catch_tags.deinit(mem);
     }
 
     /// Drop the entries of frames that have returned.
@@ -567,7 +571,7 @@ pub const VM = struct {
     ///
     /// `message` holds the value, `path` the target, `backtrace` the `errinfo` to put
     /// back once it lands.
-    fn throwLeave(self: *VM, target: usize, result: Value) Error {
+    pub fn throwLeave(self: *VM, target: usize, result: Value) Error {
         const exc = RException.init(self.rt, self.rt.cThrowData, result) catch |err| return err;
         const t = exc.cast(RException);
         t.path = Value.fromInt(@intCast(target));
@@ -3085,7 +3089,7 @@ pub const VM = struct {
                     const x: BrCmp = @bitCast(v.words[pc]);
                     break :blk .{ regs[x.lhs], regs[x.rhs], x.truthy, x.falsy };
                 };
-                const kind = comptime @tagName(op)[2 .. if (imm_form) @tagName(op).len - 1 else @tagName(op).len];
+                const kind = comptime @tagName(op)[2..if (imm_form) @tagName(op).len - 1 else @tagName(op).len];
                 const taken = if (lhs.isFixnum() and rhs.isFixnum()) cmp: {
                     const a = lhs.toInt();
                     const b = rhs.toInt();
@@ -8682,6 +8686,59 @@ test "break from a block leaves the method it was passed to" {
     // A lambda's `break` is its `return`.
     try testing.expectEqual(Value.fromInt(8), try evalSource(mem,
         \\ -> { break 7; 0 }.call + 1
+    ));
+}
+
+test "catch and throw transfers control and value" {
+    const mem = testing.allocator;
+
+    try testing.expectEqual(Value.fromInt(42), try evalSource(mem,
+        \\ catch(:foo) { throw :foo, 42 }
+    ));
+
+    try testing.expectEqual(Value.qnil, try evalSource(mem,
+        \\ catch(:foo) { throw :foo }
+    ));
+
+    try testing.expectEqual(Value.fromInt(7), try evalSource(mem,
+        \\ catch(:foo) { 7 }
+    ));
+
+    try testing.expectEqual(Value.fromInt(100), try evalSource(mem,
+        \\ catch do |t|
+        \\   throw t, 100
+        \\ end
+    ));
+
+    try testing.expectEqual(Value.fromInt(35), try evalSource(mem,
+        \\ $n = 0
+        \\ res = catch(:foo) do
+        \\   begin
+        \\     throw :foo, 5
+        \\   rescue Exception
+        \\     $n = 1000
+        \\   ensure
+        \\     $n = 30
+        \\   end
+        \\ end
+        \\ res + $n
+    ));
+
+    try testing.expectEqual(Value.fromInt(99), try evalSource(mem,
+        \\ catch(:a) do
+        \\   catch(:b) do
+        \\     throw :a, 99
+        \\   end
+        \\   0
+        \\ end
+    ));
+
+    try testing.expectEqual(Value.fromInt(123), try evalSource(mem,
+        \\ begin
+        \\   throw :not_caught, 123
+        \\ rescue UncaughtThrowError => e
+        \\   e.tag == :not_caught && e.value == 123 ? e.value : 0
+        \\ end
     ));
 }
 

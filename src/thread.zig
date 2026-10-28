@@ -252,6 +252,9 @@ pub const ThreadState = struct {
                 if (slot.isHeapObject()) visit(ctx, slot);
             }
         }
+        for (self.ec.catch_tags.items) |*e| {
+            if (e.tag.isHeapObject()) visit(ctx, &e.tag);
+        }
         inline for (.{ &self.rthread, &self.body }) |slot| {
             if (slot.isHeapObject()) visit(ctx, slot);
         }

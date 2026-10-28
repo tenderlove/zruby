@@ -90,6 +90,26 @@ module Kernel
     Primitive.rb_set_end_proc(blk)
   end
 
+  #: (*untyped) { (untyped) -> untyped } -> untyped
+  def catch *args
+    raise LocalJumpError, "no block given" unless block_given?
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..1)" if args.size > 1
+    tag = args.empty? ? Object.new : args[0]
+    Primitive.rb_catch_push tag
+    begin
+      yield tag
+    ensure
+      Primitive.rb_catch_pop
+    end
+  end
+
+  #: (*untyped) -> bot
+  def throw *args
+    raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 1..2)" if args.empty? || args.size > 2
+    Primitive.rb_throw args[0], args[1]
+  end
+
+  module_function :catch, :throw
   private :at_exit, :lambda, :proc
 
   #: (untyped, ?Integer) -> Integer

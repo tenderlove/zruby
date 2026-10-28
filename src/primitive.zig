@@ -164,6 +164,9 @@ pub const table = [_]Builtin{
     Builtin.of("rb_gc_start", @import("heap.zig").primGcStart, .top),
     Builtin.of("rb_gc_total_time", @import("heap.zig").primGcTotalTime, .top),
     Builtin.of("rb_random_urandom", @import("random.zig").builtinRandomUrandom, .top),
+    Builtin.of("rb_catch_push", catchPush, .top),
+    Builtin.of("rb_catch_pop", catchPop, .initOne(.nil)),
+    Builtin.of("rb_throw", primThrow, .bottom),
 } ++ test_table;
 
 pub const test_builtins = builtin.is_test or builtin.mode == .debug;
@@ -226,7 +229,7 @@ const sym_proc_slots = 67;
 
 /// Where `sym`'s pair starts in `Runtime.sym_proc_cache`.
 fn symProcSlot(sym: Value) i64 {
-    return @intCast(@intFromEnum(sym.toSymbolId()) % sym_proc_slots * 2);
+    return @intCast(@backingInt(sym.toSymbolId()) % sym_proc_slots * 2);
 }
 
 fn symProcLookup(rt: *Runtime, sym: Value) Error!Value {
@@ -336,6 +339,48 @@ fn recursionPush(rt: *Runtime, mid: Value, obj: Value, pair: Value) Error!Value 
 fn recursionPop(rt: *Runtime, mid: Value, obj: Value, pair: Value) Error!Value {
     rt.current_thread.cast(@import("thread.zig").RThread).state.?.ec.recursionPop(mid, obj, pair);
     return Value.qnil;
+}
+
+fn catchPush(rt: *Runtime, tag: Value) Error!Value {
+    const ec = rt.vm.ec;
+    const fp = ec.fp.?;
+    try ec.catch_tags.append(rt.mem, .{ .tag = tag, .fp = fp });
+    return tag;
+}
+
+fn catchPop(rt: *Runtime) Error!Value {
+    const ec = rt.vm.ec;
+    const fp = ec.fp.?;
+    while (ec.catch_tags.items.len > 0 and ec.catch_tags.items[ec.catch_tags.items.len - 1].fp >= fp) {
+        _ = ec.catch_tags.pop();
+    }
+    return Value.qnil;
+}
+
+fn primThrow(rt: *Runtime, tag: Value, val: Value) Error!Value {
+    const ec = rt.vm.ec;
+    var i: usize = ec.catch_tags.items.len;
+    while (i > 0) {
+        i -= 1;
+        const entry = ec.catch_tags.items[i];
+        if (entry.fp < ec.sp and entry.tag.raw() == tag.raw()) {
+            const err = rt.vm.throwLeave(entry.fp, val);
+            return switch (err) {
+                error.RubyException => error.RubyException,
+                error.OutOfMemory => error.OutOfMemory,
+                error.NotImplemented => error.NotImplemented,
+                error.InvalidOpcode, error.EmptyISeq => error.NotImplemented,
+            };
+        }
+    }
+    const scope = rt.newScope();
+    defer scope.release();
+    const t = scope.holdRef(tag);
+    const v = scope.holdRef(val);
+    const msg = scope.holdRef(try rt.newString("uncaught throw %p"));
+    const exc = try rt.callRuby(rt.eUncaughtThrowError, "new", &.{ t.get(), v.get(), msg.get() });
+    rt.errinfo = exc;
+    return error.RubyException;
 }
 
 /// What a `rescue` clause may test: anything but a leave or a fatal error in flight,
