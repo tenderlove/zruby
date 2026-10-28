@@ -196,6 +196,8 @@ pub const Runtime = struct {
     eTypeError: Value = Value.absent,
     eLocalJumpError: Value = Value.absent,
     cThrowData: Value = Value.absent,
+    cClassBreak: Value = Value.absent,
+    cClassNext: Value = Value.absent,
     /// What a fatal error unwinds as, CRuby's `TAG_FATAL`: not an Exception, so no
     /// `rescue` takes it and every `ensure` runs. `message` is the exception it carries.
     cFatal: Value = Value.absent,
@@ -346,6 +348,8 @@ pub const Runtime = struct {
         self.eNoMethodError = try self.defineClass("NoMethodError", self.eNameError);
         self.eLocalJumpError = try self.defineClass("LocalJumpError", self.eStandardError);
         self.cThrowData = try self.classBoot(Value.qnil, self.cObject);
+        self.cClassBreak = try self.classBoot(Value.qnil, self.cObject);
+        self.cClassNext = try self.classBoot(Value.qnil, self.cObject);
         self.cFatal = try self.classBoot(Value.qnil, self.cObject);
         self.eFatal = try self.classBoot(try self.newString("fatal"), self.cException);
         self.eSystemStackError = try self.defineClass("SystemStackError", self.cException);

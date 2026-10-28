@@ -11296,3 +11296,16 @@ fn expectStringEvalAllowingRedef(mem: std.mem.Allocator, src: []const u8, want: 
     const result = try vm.evalString(mem, src);
     try testing.expectEqualStrings(want, result.cast(RString).slice());
 }
+
+test "break and next inside a class body" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.fromInt(42), try vm.evalString(mem, "res = while true; class A; break 42; end; end; res"));
+    try testing.expectEqual(Value.fromInt(3), try vm.evalString(mem, "x = 0; while x < 3; x += 1; class A; next; end; end; x"));
+    try testing.expectEqual(Value.fromInt(42), try vm.evalString(mem, "1.times { class A; break 42; end }"));
+    try testing.expectEqualStrings("[42, 42]", (try vm.evalString(mem, "[1, 2].map { class A; next 42; end }.inspect")).cast(RString).slice());
+    try testing.expectEqual(Value.fromInt(42), try vm.evalString(mem, "while true; class A; module M; break 42; end; end; end"));
+    try testing.expectEqualStrings("[:ens, 42]", (try vm.evalString(mem, "$log = []; res = while true; class A; begin; break 42; ensure; $log << :ens; end; end; end; $log << res; $log.inspect")).cast(RString).slice());
+}

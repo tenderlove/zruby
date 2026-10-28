@@ -6,6 +6,7 @@ const Error = runtime.Error;
 const Value = @import("value.zig").Value;
 const RArray = @import("array.zig").RArray;
 const RObject = @import("object.zig").RObject;
+const RException = @import("exception.zig").RException;
 const RString = @import("string.zig").RString;
 const RNumeric = @import("numeric.zig").RNumeric;
 const regexp = @import("regexp.zig");
@@ -168,6 +169,10 @@ pub const table = [_]Builtin{
     Builtin.of("rb_catch_push", catchPush, .top),
     Builtin.of("rb_catch_pop", catchPop, .initOne(.nil)),
     Builtin.of("rb_throw", primThrow, .bottom),
+    Builtin.of("rb_class_break_new", primClassBreakNew, .top),
+    Builtin.of("rb_class_next_new", primClassNextNew, .top),
+    Builtin.of("rb_class_jump_type", primClassJumpType, .top),
+    Builtin.of("rb_class_jump_value", primClassJumpValue, .top),
 } ++ test_table;
 
 pub const test_builtins = builtin.is_test or builtin.mode == .debug;
@@ -384,12 +389,35 @@ fn primThrow(rt: *Runtime, tag: Value, val: Value) Error!Value {
     return error.RubyException;
 }
 
+fn primClassBreakNew(rt: *Runtime, val: Value) Error!Value {
+    return try RException.init(rt, rt.cClassBreak, val);
+}
+
+fn primClassNextNew(rt: *Runtime, val: Value) Error!Value {
+    return try RException.init(rt, rt.cClassNext, val);
+}
+
+fn primClassJumpType(rt: *Runtime, val: Value) Error!Value {
+    if (!val.isHeapObject() or !val.isLayout(.exception)) return Value.qfalse;
+    const cls = val.classOf();
+    if (cls == rt.cClassBreak) return Value.fromInt(1);
+    if (cls == rt.cClassNext) return Value.fromInt(2);
+    return Value.qfalse;
+}
+
+fn primClassJumpValue(_: *Runtime, val: Value) Error!Value {
+    if (val.isHeapObject() and val.isLayout(.exception)) {
+        return val.cast(RException).message;
+    }
+    return Value.qnil;
+}
+
 /// What a `rescue` clause may test: anything but a leave or a fatal error in flight,
 /// which no class matches, not even `Object`.
 fn excRescuable(rt: *Runtime, exc: Value) Error!Value {
     if (!exc.isHeapObject()) return Value.qtrue;
     const class = exc.classOf();
-    return Value.fromBool(class != rt.cThrowData and class != rt.cFatal);
+    return Value.fromBool(class != rt.cThrowData and class != rt.cFatal and class != rt.cClassBreak and class != rt.cClassNext);
 }
 
 /// A class a `rescue` clause names, checked before anything calls its `===`.
@@ -401,7 +429,7 @@ fn rescueClass(rt: *Runtime, class: Value) Error!Value {
 /// `$!`: the exception being handled, as Ruby sees it. A `throw` or `break` on its
 /// way out is no exception at all, and a fatal error shows the one it carries.
 fn errinfoVisible(rt: *Runtime, exc: Value) Error!Value {
-    if (exc.isHeapObject() and exc.classOf() == rt.cThrowData) return .qnil;
+    if (exc.isHeapObject() and (exc.classOf() == rt.cThrowData or exc.classOf() == rt.cClassBreak or exc.classOf() == rt.cClassNext)) return .qnil;
     return rt.unwrapFatal(exc);
 }
 

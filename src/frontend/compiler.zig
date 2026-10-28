@@ -1808,7 +1808,8 @@ pub const Compiler = struct {
         const class_scope = try cc.compileScopeNode(scope, &scope_node);
         const body_cfg = try class_scope.cfg(cc.allocator);
 
-        return try scope.pushDefineClass(cbase, class_name, cref, superclass, body_cfg);
+        const def_insn = try scope.pushDefineClass(cbase, class_name, cref, superclass, body_cfg);
+        return try cc.handleClassJump(scope, class_scope, def_insn);
     }
 
     const DefinedExits = struct {
@@ -2142,6 +2143,7 @@ pub const Compiler = struct {
         scope.is_for = c.PM_NODE_TYPE(ast_node) == c.PM_FOR_NODE;
         scope.is_block = c.PM_NODE_TYPE(ast_node) == c.PM_BLOCK_NODE or scope.is_lambda or eval_body or scope.is_for;
         scope.is_method = c.PM_NODE_TYPE(ast_node) == c.PM_DEF_NODE;
+        scope.is_eval = eval_body;
         scope.arity.lambda = scope.is_lambda;
         scope.trusted = cc.builtin_table != null;
         scope.sealed = cc.sealed;
@@ -4186,6 +4188,133 @@ pub const Compiler = struct {
         return val;
     }
 
+    const EnclosingTarget = union(enum) {
+        loop: struct {
+            scope: *Scope,
+            frame: *Scope.LoopFrame,
+        },
+        block: struct {
+            scope: *Scope,
+        },
+    };
+
+    fn findEnclosingTarget(start_scope: *Scope) ?EnclosingTarget {
+        var curr: ?*Scope = start_scope;
+        while (curr) |s| {
+            if (s.currentLoopFrame()) |f| {
+                return .{ .loop = .{ .scope = s, .frame = f } };
+            }
+            if (s.is_block) {
+                return .{ .block = .{ .scope = s } };
+            }
+            if (s.is_method or s.is_eval) {
+                return null;
+            }
+            curr = s.parent;
+        }
+        return null;
+    }
+
+    fn handleClassJump(cc: *Compiler, scope: *Scope, child_scope: *Scope, def_insn: *Insn) !*Insn {
+        if (!child_scope.has_class_jump) return def_insn;
+
+        const enclosing = findEnclosingTarget(scope) orelse return def_insn;
+
+        const normal_exit = try scope.newBlock();
+        const check_jump = try scope.newBlock();
+        const break_branch = try scope.newBlock();
+        const next_branch = try scope.newBlock();
+
+        const type_idx = primitive.indexOf(&primitive.table, "rb_class_jump_type").?;
+        const jump_type = try scope.pushInvokeBuiltin(type_idx, "rb_class_jump_type", &.{def_insn});
+
+        try scope.pushCond(jump_type, check_jump, normal_exit);
+        try scope.sealBlock(check_jump);
+
+        scope.setCurrentBlock(check_jump);
+        const val_idx = primitive.indexOf(&primitive.table, "rb_class_jump_value").?;
+        const jump_val = try scope.pushInvokeBuiltin(val_idx, "rb_class_jump_value", &.{def_insn});
+
+        const one = try scope.pushLoadi(1);
+        const is_break = try scope.pushEql(jump_type, one);
+        try scope.pushCond(is_break, break_branch, next_branch);
+        try scope.sealBlock(break_branch);
+        try scope.sealBlock(next_branch);
+
+        // Break branch
+        scope.setCurrentBlock(break_branch);
+        switch (enclosing) {
+            .loop => |l| {
+                if (l.scope == scope) {
+                    l.frame.value_break = true;
+                    try cc.restoreErrinfo(scope, l.frame.rescue_floor);
+                    if (!try cc.runPendingEnsures(scope, cc.ensureFloorForLoop(scope))) {
+                        try scope.writeVariable(l.frame.break_var, scope.currentBlock(), jump_val);
+                        try scope.pushJump(l.frame.break_target);
+                    }
+                } else {
+                    try cc.restoreErrinfo(scope, 0);
+                    if (!try cc.runPendingEnsures(scope, 0)) {
+                        _ = try scope.pushLeave(def_insn);
+                        scope.has_class_jump = true;
+                    }
+                }
+            },
+            .block => |b| {
+                if (b.scope == scope) {
+                    try cc.restoreErrinfo(scope, 0);
+                    if (!try cc.runPendingEnsures(scope, 0)) {
+                        _ = if (scope.is_lambda) try scope.pushLeave(jump_val) else try scope.pushThrow(jump_val, .@"break");
+                    }
+                } else {
+                    try cc.restoreErrinfo(scope, 0);
+                    if (!try cc.runPendingEnsures(scope, 0)) {
+                        _ = try scope.pushLeave(def_insn);
+                        scope.has_class_jump = true;
+                    }
+                }
+            },
+        }
+
+        // Next branch
+        scope.setCurrentBlock(next_branch);
+        switch (enclosing) {
+            .loop => |l| {
+                if (l.scope == scope) {
+                    try cc.restoreErrinfo(scope, l.frame.rescue_floor);
+                    if (!try cc.runPendingEnsures(scope, cc.ensureFloorForLoop(scope))) {
+                        try cc.reloadCapturedForBackEdge(scope);
+                        try scope.pushJump(l.frame.next_target);
+                    }
+                } else {
+                    try cc.restoreErrinfo(scope, 0);
+                    if (!try cc.runPendingEnsures(scope, 0)) {
+                        _ = try scope.pushLeave(def_insn);
+                        scope.has_class_jump = true;
+                    }
+                }
+            },
+            .block => |b| {
+                if (b.scope == scope) {
+                    try cc.restoreErrinfo(scope, 0);
+                    if (!try cc.runPendingEnsures(scope, 0)) {
+                        _ = try scope.pushLeave(jump_val);
+                    }
+                } else {
+                    try cc.restoreErrinfo(scope, 0);
+                    if (!try cc.runPendingEnsures(scope, 0)) {
+                        _ = try scope.pushLeave(def_insn);
+                        scope.has_class_jump = true;
+                    }
+                }
+            },
+        }
+
+        try scope.sealBlock(normal_exit);
+        scope.setCurrentBlock(normal_exit);
+        return def_insn;
+    }
+
     fn compileBreakNode(cc: *Compiler, scope: *Scope, node: *const c.pm_break_node_t) !*Insn {
         // Value: `break` == nil, `break EXPR` == EXPR, `break a, b` == [a, b].
         const val = if (node.*.arguments) |arg| val_blk: {
@@ -4195,30 +4324,44 @@ pub const Compiler = struct {
             break :val_blk try cc.compileNode(scope, args[0]);
         } else try scope.pushLoadNil();
 
-        const frame = scope.currentLoopFrame() orelse {
-            if (!scope.is_block) return cc.notImplemented(@ptrCast(node), "`break` outside a loop or block");
-            try cc.restoreErrinfo(scope, 0);
-            if (try cc.runPendingEnsures(scope, 0)) return val;
-            // A lambda's `break` is its `return`.
-            return if (scope.is_lambda) try scope.pushLeave(val) else try scope.pushThrow(val, .@"break");
-        };
+        const target = findEnclosingTarget(scope) orelse
+            return cc.notImplemented(@ptrCast(node), "`break` outside a loop or block");
 
-        // A value-carrying break is what forces the loop to actually thread
-        // break_var through a phi; a bare break just yields nil like the natural exit.
-        if (node.*.arguments != null) frame.value_break = true;
-
-        try cc.restoreErrinfo(scope, frame.rescue_floor);
-
-        // Every `ensure` region opened inside this loop is left without passing its
-        // normal exit, so their bodies are emitted here, on the way out.
-        if (try cc.runPendingEnsures(scope, cc.ensureFloorForLoop(scope))) return val;
-
-        // Route the value into break_target's phi via Braun.
-        try scope.writeVariable(frame.break_var, scope.currentBlock(), val);
-        try scope.pushJump(frame.break_target);
-
-        // Sentinel — callers who happen to use this value are on a dead path.
-        return val;
+        switch (target) {
+            .loop => |l| {
+                if (l.scope == scope) {
+                    const frame = l.frame;
+                    if (node.*.arguments != null) frame.value_break = true;
+                    try cc.restoreErrinfo(scope, frame.rescue_floor);
+                    if (try cc.runPendingEnsures(scope, cc.ensureFloorForLoop(scope))) return val;
+                    try scope.writeVariable(frame.break_var, scope.currentBlock(), val);
+                    try scope.pushJump(frame.break_target);
+                    return val;
+                } else {
+                    l.frame.value_break = true;
+                    try cc.restoreErrinfo(scope, 0);
+                    if (try cc.runPendingEnsures(scope, 0)) return val;
+                    const idx = primitive.indexOf(&primitive.table, "rb_class_break_new").?;
+                    const jump_obj = try scope.pushInvokeBuiltin(idx, "rb_class_break_new", &.{val});
+                    scope.has_class_jump = true;
+                    return try scope.pushLeave(jump_obj);
+                }
+            },
+            .block => |b| {
+                if (b.scope == scope) {
+                    try cc.restoreErrinfo(scope, 0);
+                    if (try cc.runPendingEnsures(scope, 0)) return val;
+                    return if (scope.is_lambda) try scope.pushLeave(val) else try scope.pushThrow(val, .@"break");
+                } else {
+                    try cc.restoreErrinfo(scope, 0);
+                    if (try cc.runPendingEnsures(scope, 0)) return val;
+                    const idx = primitive.indexOf(&primitive.table, "rb_class_break_new").?;
+                    const jump_obj = try scope.pushInvokeBuiltin(idx, "rb_class_break_new", &.{val});
+                    scope.has_class_jump = true;
+                    return try scope.pushLeave(jump_obj);
+                }
+            },
+        }
     }
 
     fn compileConstantReadNode(cc: *Compiler, scope: *Scope, node: *const c.pm_constant_read_node_t) !*Insn {
@@ -4554,7 +4697,8 @@ pub const Compiler = struct {
         const module_scope = try cc.compileScopeNode(scope, &scope_node);
         const body_cfg = try module_scope.cfg(cc.allocator);
 
-        return try scope.pushDefineModule(cbase, module_name, cref, body_cfg);
+        const def_insn = try scope.pushDefineModule(cbase, module_name, cref, body_cfg);
+        return try cc.handleClassJump(scope, module_scope, def_insn);
     }
 
     /// Report a construct the compiler can't lower yet at `node`'s location, and fail
@@ -4947,31 +5091,73 @@ pub const Compiler = struct {
     }
 
     fn compileNextNode(cc: *Compiler, scope: *Scope, node: *const c.pm_next_node_t) !*Insn {
-        const frame = scope.currentLoopFrame() orelse return cc.compileBlockNext(scope, node);
+        const target = findEnclosingTarget(scope) orelse return cc.compileBlockNext(scope, node);
 
-        // Ruby: `next VALUE` in a `while` loop does NOT set the loop's
-        // value (that's `break`'s job). Compile for side effects, discard.
-        if (node.*.arguments) |args_ptr| {
-            const arg_size = args_ptr.*.arguments.size;
-            const args = args_ptr.*.arguments.nodes[0..arg_size];
-            for (args) |arg| {
-                _ = try cc.compileNode(scope, arg);
-            }
+        switch (target) {
+            .loop => |l| {
+                if (l.scope == scope) {
+                    const frame = l.frame;
+                    // Ruby: `next VALUE` in a `while` loop does NOT set the loop's
+                    // value (that's `break`'s job). Compile for side effects, discard.
+                    if (node.*.arguments) |args_ptr| {
+                        const arg_size = args_ptr.*.arguments.size;
+                        const args = args_ptr.*.arguments.nodes[0..arg_size];
+                        for (args) |arg| {
+                            _ = try cc.compileNode(scope, arg);
+                        }
+                    }
+
+                    try cc.restoreErrinfo(scope, frame.rescue_floor);
+
+                    // pushJump fills the block, so any sentinel to hand back must be
+                    // pushed BEFORE the jump.
+                    const sentinel = try scope.pushLoadNil();
+
+                    // Every `ensure` region opened inside this loop is left without passing its
+                    // normal exit, so their bodies are emitted here, on the way out.
+                    if (try cc.runPendingEnsures(scope, cc.ensureFloorForLoop(scope))) return sentinel;
+
+                    try cc.reloadCapturedForBackEdge(scope);
+                    try scope.pushJump(frame.next_target);
+                    return sentinel;
+                } else {
+                    const val = if (node.*.arguments) |args_ptr| val_blk: {
+                        const arg_size = args_ptr.*.arguments.size;
+                        const args = args_ptr.*.arguments.nodes[0..arg_size];
+                        if (arg_size > 1 or c.PM_NODE_TYPE(args[0]) == c.PM_SPLAT_NODE)
+                            break :val_blk try cc.compileArrayElements(scope, args);
+                        break :val_blk try cc.compileNode(scope, args[0]);
+                    } else try scope.pushLoadNil();
+
+                    try cc.restoreErrinfo(scope, 0);
+                    if (try cc.runPendingEnsures(scope, 0)) return val;
+                    const idx = primitive.indexOf(&primitive.table, "rb_class_next_new").?;
+                    const jump_obj = try scope.pushInvokeBuiltin(idx, "rb_class_next_new", &.{val});
+                    scope.has_class_jump = true;
+                    return try scope.pushLeave(jump_obj);
+                }
+            },
+            .block => |b| {
+                if (b.scope == scope) {
+                    return cc.compileBlockNext(scope, node);
+                } else {
+                    const val = if (node.*.arguments) |args_ptr| val_blk: {
+                        const arg_size = args_ptr.*.arguments.size;
+                        const args = args_ptr.*.arguments.nodes[0..arg_size];
+                        if (arg_size > 1 or c.PM_NODE_TYPE(args[0]) == c.PM_SPLAT_NODE)
+                            break :val_blk try cc.compileArrayElements(scope, args);
+                        break :val_blk try cc.compileNode(scope, args[0]);
+                    } else try scope.pushLoadNil();
+
+                    try cc.restoreErrinfo(scope, 0);
+                    if (try cc.runPendingEnsures(scope, 0)) return val;
+                    const idx = primitive.indexOf(&primitive.table, "rb_class_next_new").?;
+                    const jump_obj = try scope.pushInvokeBuiltin(idx, "rb_class_next_new", &.{val});
+                    scope.has_class_jump = true;
+                    return try scope.pushLeave(jump_obj);
+                }
+            },
         }
-
-        try cc.restoreErrinfo(scope, frame.rescue_floor);
-
-        // pushJump fills the block, so any sentinel to hand back must be
-        // pushed BEFORE the jump.
-        const sentinel = try scope.pushLoadNil();
-
-        // Every `ensure` region opened inside this loop is left without passing its
-        // normal exit, so their bodies are emitted here, on the way out.
-        if (try cc.runPendingEnsures(scope, cc.ensureFloorForLoop(scope))) return sentinel;
-
-        try cc.reloadCapturedForBackEdge(scope);
-        try scope.pushJump(frame.next_target);
-        return sentinel;
     }
 
     fn compileRedoNode(cc: *Compiler, scope: *Scope, node: *const c.pm_redo_node_t) !*Insn {
@@ -5037,7 +5223,8 @@ pub const Compiler = struct {
         const class_scope = try self.compileScopeNode(scope, &scope_node);
         const body_cfg = try class_scope.cfg(self.allocator);
 
-        return try scope.pushDefineSingletonClass(singleton_of, cref, body_cfg);
+        const def_insn = try scope.pushDefineSingletonClass(singleton_of, cref, body_cfg);
+        return try self.handleClassJump(scope, class_scope, def_insn);
     }
 
     fn compileStatementsNode(cc: *Compiler, scope: *Scope, node: *const c.pm_statements_node_t) !*Insn {
