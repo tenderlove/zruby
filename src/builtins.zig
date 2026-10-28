@@ -3821,6 +3821,14 @@ test "loop runs until a break, a return, or a StopIteration" {
     try testing.expectEqualStrings("[30, :returned, nil, IndexError]", v.cast(RString).slice());
 }
 
+test "String#to_sym and #intern return the Symbol of that name" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "\"ab\".to_sym.equal?(:ab) && \"a b\".intern == :\"a b\""));
+}
+
 test "Symbol#length and #size count characters; #to_sym is the Symbol itself" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);

@@ -3,13 +3,31 @@ end
 
 class Thread
   # The block becomes the thread body, running on its own green-thread stack when the
-  # current thread next yields (`join`/`pass`). Defined as `self.new` rather than
-  # `initialize` because the native `Class#new` does not forward the block. See
-  # docs/green-threads-io.md.
-  def self.new(&block)
+  # current thread next yields (`join`/`pass`), and gets `args`. Defined as
+  # `self.new` rather than `initialize` because the native `Class#new` does not
+  # forward the block. See docs/green-threads-io.md.
+  #: (*untyped) { (*untyped) -> untyped } -> Thread
+  def self.new *args, &block
+    raise ThreadError, "must be called with a block" if block.nil?
     t = allocate
-    Primitive.rb_thread_spawn(t, block)
+    Primitive.send(t, :adopt_group, Thread.current.group)
+    Primitive.rb_thread_spawn(t, args.empty? ? block : proc { block.call(*args) })
     t
+  end
+
+  #: (*untyped) { (*untyped) -> untyped } -> Thread
+  def self.start *args, &block
+    Thread.new(*args, &block)
+  end
+
+  #: (*untyped) { (*untyped) -> untyped } -> Thread
+  def self.fork *args, &block
+    Thread.new(*args, &block)
+  end
+
+  #: () -> Array
+  def self.list
+    Primitive.rb_thread_list
   end
 
   # Block until the thread finishes, then return the thread itself. Re-raises if the
@@ -38,12 +56,71 @@ class Thread
     Primitive.rb_thread_backtrace(self)
   end
 
+  # "run" or "sleep" while alive; false once finished, nil if an exception ended it.
+  #: () -> (String | false | nil)
+  def status
+    st = Primitive.rb_thread_status(self)
+    st.is_a?(Symbol) ? st.to_s : st
+  end
+
+  #: () -> bool
+  def stop?
+    !Primitive.rb_thread_status(self).equal?(:run)
+  end
+
+  #: () -> ThreadGroup
+  def group
+    @group || ThreadGroup::Default
+  end
+
+  #: (Symbol | String) -> untyped
+  def [] key
+    locals = @locals
+    locals.nil? ? nil : locals[local_key(key)]
+  end
+
+  # Storing nil removes the key.
+  #: (Symbol | String, untyped) -> untyped
+  def []= key, value
+    k = local_key(key)
+    if value.nil?
+      @locals&.delete(k)
+    else
+      (@locals ||= {})[k] = value
+    end
+    value
+  end
+
+  #: (Symbol | String) -> bool
+  def key? key
+    locals = @locals
+    !locals.nil? && locals.key?(local_key(key))
+  end
+
+  #: () -> Array
+  def keys
+    locals = @locals
+    locals.nil? ? [] : locals.keys
+  end
+
   # Give another runnable thread a chance to run.
   def self.pass
     Primitive.rb_thread_pass
   end
 
   private
+
+  #: (ThreadGroup) -> void
+  def adopt_group g
+    @group = g
+  end
+
+  #: (untyped) -> Symbol
+  def local_key key
+    return key if key.is_a?(Symbol)
+    return key.to_sym if key.is_a?(String)
+    raise TypeError, "#{key.inspect} is not a symbol nor a string"
+  end
 
   # nil waits for good, and so does an infinite or out-of-range limit.
   #: (Numeric?) -> Integer?
@@ -150,6 +227,22 @@ class Thread
 end
 
 Mutex = Thread::Mutex
+
+class ThreadGroup
+  #: () -> Array
+  def list
+    Thread.list.select { |t| t.group.equal?(self) }
+  end
+
+  # Moves `thread` here from whatever group it was in.
+  #: (Thread) -> ThreadGroup
+  def add thread
+    Primitive.send(thread, :adopt_group, self)
+    self
+  end
+
+  Default = new
+end
 
 module Kernel
   # Parks this thread in the scheduler, so other threads run meanwhile. Returns the

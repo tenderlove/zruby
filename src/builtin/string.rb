@@ -29,6 +29,8 @@ class String
   #   def bytes: () -> Array
   #   def unpack: (String) -> Array
   #   def getbyte: (Integer) -> Integer?
+  #   def to_sym: () -> Symbol
+  #   def intern: () -> Symbol
 
   #: () -> String
   def to_s

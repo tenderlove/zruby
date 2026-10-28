@@ -130,6 +130,35 @@ pub const RThread = struct {
         return t.result;
     }
 
+    /// `Primitive.rb_thread_status(thread)`: `:run` or `:sleep` while it lives, then
+    /// false once it ended, or nil when an exception ended it.
+    pub fn statusPrimitive(rt: *Runtime, recv: Value) Error!Value {
+        const th = try castThread(rt, recv);
+        if (th.done) return if (th.escaped == null) Value.qfalse else Value.qnil;
+        const ts = th.state orelse return Value.qfalse;
+        return Value.fromSymbolId(try rt.intern(switch (ts.status) {
+            .runnable, .running => "run",
+            .blocked, .io_wait, .sleeping => "sleep",
+            .finished => unreachable,
+        }));
+    }
+
+    /// `Primitive.rb_thread_list`: every thread still alive, main first.
+    pub fn listPrimitive(rt: *Runtime) Error!Value {
+        // Counted, then filled without allocating, so the walk sees no collection.
+        var n: usize = 0;
+        var it = rt.scheduler.iterator();
+        while (it.next()) |ts| {
+            if (!ts.rthread.cast(RThread).done) n += 1;
+        }
+        const out = try RArray.init(rt, n, rt.cArray);
+        it = rt.scheduler.iterator();
+        while (it.next()) |ts| {
+            if (!ts.rthread.cast(RThread).done) out.cast(RArray).pushPresized(rt.heap, ts.rthread);
+        }
+        return out;
+    }
+
     pub fn alivePrimitive(rt: *Runtime, recv: Value) Error!Value {
         return Value.fromBool(!(try castThread(rt, recv)).done);
     }
@@ -544,6 +573,84 @@ test "Thread#join rejects the current thread, the main thread, and a limit that 
     try testing.expectEqualStrings(
         \\["Target thread must not be current thread", "Target thread must not be main thread", "can't convert String into Float"]
     , out.cast(RString).slice());
+}
+
+test "Thread#status and #stop? follow a thread from start to finish" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\fresh = Thread.new { 1 }
+        \\before = [fresh.status, fresh.stop?]
+        \\fresh.join
+        \\died = Thread.new { raise "x" }
+        \\begin; died.join; rescue; end
+        \\m = Thread::Mutex.new
+        \\m.lock
+        \\parked = Thread.new { m.lock }
+        \\Thread.pass
+        \\during = [parked.status, parked.stop?, Thread.current.status, Thread.current.stop?]
+        \\m.unlock
+        \\parked.join
+        \\[before, during, fresh.status, fresh.stop?, died.status].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[["run", false], ["sleep", true, "run", false], false, true, nil]
+    , out.cast(RString).slice());
+}
+
+test "Thread#[] keeps a value per thread, by Symbol or String" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\Thread.current[:a] = 1
+        \\inner = Thread.new { Thread.current[:a] = 10; Thread.pass; Thread.current[:a] }.value
+        \\Thread.current["b"] = 2
+        \\seen = [Thread.current[:b], Thread.current.key?("b"), Thread.current.key?(:zz)]
+        \\Thread.current[:b] = nil
+        \\err = begin; Thread.current[1]; rescue TypeError => e; e.message; end
+        \\[inner + Thread.current[:a], seen, Thread.current.key?(:b), Thread.current.keys, err].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[11, [2, true, false], false, [:a], "1 is not a symbol nor a string"]
+    , out.cast(RString).slice());
+}
+
+test "Thread.start and Thread.fork pass their arguments to the block, and need one" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\err = begin; Thread.new; rescue ThreadError => e; e.message; end
+        \\[Thread.start(1, 2) { |a, b| a + b }.value, Thread.fork { :f }.value,
+        \\ Thread.new(3) { |x| x * 2 }.value, err].inspect
+    );
+    try testing.expectEqualStrings("[3, :f, 6, \"must be called with a block\"]", out.cast(RString).slice());
+}
+
+test "a thread starts in its creator's ThreadGroup, and ThreadGroup#add moves it" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\inherited = Thread.new { Thread.current.group.equal?(ThreadGroup::Default) }.value
+        \\thg = ThreadGroup.new
+        \\m = Thread::Mutex.new
+        \\m.lock
+        \\t = Thread.new { thg.add Thread.current; Thread.new { m.lock; m.unlock }.join }
+        \\Thread.pass
+        \\counts = [thg.list.size, ThreadGroup::Default.list.size, Thread.list.size]
+        \\m.unlock
+        \\t.join
+        \\[inherited, Thread.main.group.equal?(ThreadGroup::Default), counts,
+        \\ Thread.list.size, Thread.list.first.equal?(Thread.main)].inspect
+    );
+    try testing.expectEqualStrings("[true, true, [2, 1, 3], 1, true]", out.cast(RString).slice());
 }
 
 test "when every thread waits on another, the main thread raises fatal" {

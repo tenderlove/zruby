@@ -641,6 +641,8 @@ pub const RString = struct {
         try rt.defineMethod(rt.cString, "scan", strScan);
         try rt.defineMethod(rt.cString, "split", strSplit);
         try rt.defineMethod(rt.cString, "dup", strDup);
+        try rt.defineMethod(rt.cString, "to_sym", strToSym);
+        try rt.defineMethod(rt.cString, "intern", strToSym);
         try rt.defineMethod(rt.cString, "inspect", strInspect);
         try rt.defineMethod(rt.cString, "getbyte", strGetByte);
     }
@@ -664,6 +666,10 @@ pub const RString = struct {
 
     fn strScan(rt: *Runtime, recv: Value, arg: Value) Error!Value {
         return regexp.scan(rt, recv, arg);
+    }
+
+    fn strToSym(rt: *Runtime, recv: Value) Error!Value {
+        return Value.fromSymbolId(try rt.intern(recv.cast(RString).slice()));
     }
 
     fn strDup(rt: *Runtime, recv: Value) Error!Value {
