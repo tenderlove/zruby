@@ -807,8 +807,7 @@ pub const Instruction = union(InstructionName) {
 
             .defined => |x| switch (x.kind) {
                 .constant => Effect.readOnly(.Constant),
-                .ivar, .func, .method, .cvar => Effect.readOnly(.Heap),
-                else => unreachable,
+                .ivar, .func, .method, .cvar, .gvar => Effect.readOnly(.Heap),
             },
 
             .aset, .hset, .setiv, .setclassiv => Effect.promote(.Heap),

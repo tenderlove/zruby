@@ -349,6 +349,7 @@ pub const Compiler = struct {
             c.PM_DEFINED_NODE => try cc.compileDefinedNode(scope, @ptrCast(@alignCast(node))),
             c.PM_ELSE_NODE => try cc.compileElseNode(scope, @ptrCast(@alignCast(node))),
             c.PM_EMBEDDED_STATEMENTS_NODE => try cc.compileEmbeddedStatementsNode(scope, @ptrCast(@alignCast(node))),
+            c.PM_EMBEDDED_VARIABLE_NODE => try cc.compileEmbeddedVariableNode(scope, @ptrCast(@alignCast(node))),
             c.PM_FALSE_NODE => try cc.compileFalseNode(scope, @ptrCast(node)),
             c.PM_FLIP_FLOP_NODE => try cc.compileFlipFlopNode(scope, @ptrCast(@alignCast(node))),
             c.PM_FLOAT_NODE => try cc.compileFloatNode(scope, @ptrCast(@alignCast(node))),
@@ -373,6 +374,7 @@ pub const Compiler = struct {
             c.PM_INSTANCE_VARIABLE_READ_NODE => try cc.compileInstanceVariableReadNode(scope, @ptrCast(node)),
             c.PM_INSTANCE_VARIABLE_WRITE_NODE => try cc.compileInstanceVariableWriteNode(scope, @ptrCast(@alignCast(node))),
             c.PM_INTEGER_NODE => try cc.compileIntegerNode(scope, @ptrCast(@alignCast(node))),
+            c.PM_KEYWORD_HASH_NODE => try cc.compileKeywordHashNode(scope, @ptrCast(@alignCast(node))),
             c.PM_RATIONAL_NODE => try cc.compileRationalNode(scope, @ptrCast(@alignCast(node))),
             c.PM_INTERPOLATED_REGULAR_EXPRESSION_NODE => try cc.compileInterpolatedRegularExpressionNode(scope, @ptrCast(@alignCast(node))),
             c.PM_INTERPOLATED_STRING_NODE => try cc.compileInterpolatedStringNode(scope, @ptrCast(@alignCast(node))),
@@ -412,6 +414,7 @@ pub const Compiler = struct {
             c.PM_UNTIL_NODE => try cc.compileUntilNode(scope, @ptrCast(@alignCast(node))),
             c.PM_WHILE_NODE => try cc.compileWhileNode(scope, @ptrCast(@alignCast(node))),
             c.PM_FOR_NODE => try cc.compileForNode(scope, @ptrCast(@alignCast(node))),
+            c.PM_POST_EXECUTION_NODE => try cc.compilePostExecutionNode(scope, @ptrCast(@alignCast(node))),
             c.PM_X_STRING_NODE => try cc.compileXStringNode(scope, @ptrCast(@alignCast(node))),
             c.PM_YIELD_NODE => try cc.compileYieldNode(scope, @ptrCast(@alignCast(node))),
             else => {
@@ -990,6 +993,25 @@ pub const Compiler = struct {
         return call;
     }
 
+    fn compilePostExecutionNode(cc: *Compiler, scope: *Scope, node: *const c.pm_post_execution_node_t) !*Insn {
+        const scope_node = try prism.pmNewScopeNode(@ptrCast(node));
+        const post_scope = try cc.compileScopeNode(scope, &scope_node);
+        const post_cfg = try post_scope.cfg(cc.allocator);
+
+        try cc.spillLocals(scope);
+
+        const self_op = try scope.readVariable(.self, scope.currentBlock());
+        const cref = try scope.readVariable(.cref, scope.currentBlock());
+        const cur = try scope.readVariable(.ep, scope.currentBlock());
+        const ep = try scope.pushEscapeEnv(cur);
+        try scope.writeVariable(.ep, scope.currentBlock(), ep);
+        const blk = try scope.pushMakeBlock(self_op, cref, ep, post_cfg);
+
+        const index = primitive.indexOf(&primitive.table, "rb_set_end_proc").?;
+        _ = try scope.pushInvokeBuiltin(index, "rb_set_end_proc", &.{blk});
+        return try scope.pushLoadNil();
+    }
+
     fn compileLambdaNode(cc: *Compiler, scope: *Scope, node: *const c.pm_lambda_node_t) !*Insn {
         const scope_node = try prism.pmNewScopeNode(@ptrCast(node));
         const lambda_scope = try cc.compileScopeNode(scope, &scope_node);
@@ -1461,21 +1483,26 @@ pub const Compiler = struct {
                     flags.has_splat = true;
                 }
             } else if (c.PM_NODE_TYPE(arg) == c.PM_SPLAT_NODE) {
-                // A second splat would need a runtime array concat; not yet.
-                if (flags.has_splat) return self.notImplemented(@ptrCast(arg), "a splat after another splat");
                 const splat: *const c.pm_splat_node_t = @ptrCast(@alignCast(arg));
                 // Bare `*` forwarding has no expression.
                 const expr = splat.*.expression orelse return self.notImplemented(arg, "bare `*` argument forwarding");
                 const val = try self.compileNode(scope, expr);
-                // When the splat is last, the coerced Array can flow straight through
-                // (no mutation follows). When args trail it, fold them onto a fresh
-                // mutable dup, so `splatToNewArray` (not `coerceToArray`) is required.
-                splat_param = if (i == args.len - 1)
-                    try self.coerceToArray(scope, val)
-                else
-                    try self.splatToNewArray(scope, val);
-                try params.append(self.allocator, splat_param);
-                flags.has_splat = true;
+                if (flags.has_splat) {
+                    const src = try self.splatToNewArray(scope, val);
+                    const idx = comptime primitive.indexOf(&primitive.table, "rb_builtin_ary_concat").?;
+                    _ = try scope.pushInvokeBuiltin(idx, "rb_builtin_ary_concat", &.{ splat_param, src });
+                } else {
+                    // When the splat is last, the coerced Array can flow straight through
+                    // (no mutation follows). When args trail it, fold them onto a fresh
+                    // mutable dup, so `splatToNewArray` (not `coerceToArray`) is required.
+                    splat_param = if (i == args.len - 1)
+                        try self.coerceToArray(scope, val)
+                    else
+                        try self.splatToNewArray(scope, val);
+                    try params.append(self.allocator, splat_param);
+                    flags.has_splat = true;
+                }
+                if (last) |l| l.* = val;
             } else if (c.PM_NODE_TYPE(arg) == c.PM_KEYWORD_HASH_NODE) {
                 // `foo(a: 1, b: 2)`: a trailing keyword hash. Prism only ever emits
                 // it last.
@@ -1908,6 +1935,11 @@ pub const Compiler = struct {
                 const target = try scope.pushGetCbase(cref);
                 break :blk try scope.pushDefinedNode(target, target, cc.stringFromId(read.*.name), .cvar);
             },
+            c.PM_GLOBAL_VARIABLE_READ_NODE => blk: {
+                const read: *const c.pm_global_variable_read_node_t = @ptrCast(@alignCast(value));
+                const self_op = try scope.readVariable(.self, scope.currentBlock());
+                break :blk try scope.pushDefinedNode(self_op, self_op, cc.stringFromId(read.*.name), .gvar);
+            },
             c.PM_CALL_NODE => blk: {
                 const call: *const c.pm_call_node_t = @ptrCast(@alignCast(value));
                 if (call.*.block != null) return cc.notImplemented(@ptrCast(value), null);
@@ -2066,7 +2098,7 @@ pub const Compiler = struct {
                 const cast: *const c.pm_module_node_t = @ptrCast(@alignCast(ast_node));
                 break :blk cc.stringFromId(cast.*.name);
             },
-            c.PM_BLOCK_NODE, c.PM_FOR_NODE => "block",
+            c.PM_BLOCK_NODE, c.PM_FOR_NODE, c.PM_POST_EXECUTION_NODE => "block",
             c.PM_LAMBDA_NODE => "lambda",
             c.PM_SINGLETON_CLASS_NODE => "singletonclass",
             else => return cc.notImplemented(ast_node, "a scope of this kind"),
@@ -2085,7 +2117,7 @@ pub const Compiler = struct {
                 },
                 c.PM_CLASS_NODE => .initOne(.class),
                 c.PM_MODULE_NODE => .initOne(.module),
-                c.PM_BLOCK_NODE, c.PM_FOR_NODE => cc.method_self_type,
+                c.PM_BLOCK_NODE, c.PM_FOR_NODE, c.PM_POST_EXECUTION_NODE => cc.method_self_type,
                 c.PM_LAMBDA_NODE => null,
                 c.PM_SINGLETON_CLASS_NODE => .initOne(.class),
                 else => null,
@@ -2105,7 +2137,7 @@ pub const Compiler = struct {
         const saved_lexical_known = cc.lexical_known;
         defer cc.lexical_known = saved_lexical_known;
         switch (c.PM_NODE_TYPE(ast_node)) {
-            c.PM_BLOCK_NODE, c.PM_LAMBDA_NODE, c.PM_FOR_NODE => {
+            c.PM_BLOCK_NODE, c.PM_LAMBDA_NODE, c.PM_FOR_NODE, c.PM_POST_EXECUTION_NODE => {
                 cc.enclosing_self_type = null;
                 cc.enclosing_self_class = null;
                 cc.lexical_known = false;
@@ -2120,7 +2152,7 @@ pub const Compiler = struct {
         const saved_method_self_type = cc.method_self_type;
         defer cc.method_self_type = saved_method_self_type;
         switch (c.PM_NODE_TYPE(ast_node)) {
-            c.PM_BLOCK_NODE, c.PM_LAMBDA_NODE, c.PM_FOR_NODE => {},
+            c.PM_BLOCK_NODE, c.PM_LAMBDA_NODE, c.PM_FOR_NODE, c.PM_POST_EXECUTION_NODE => {},
             c.PM_DEF_NODE => cc.method_self_type = self_types,
             else => if (!eval_body) {
                 cc.method_self_type = null;
@@ -2141,7 +2173,8 @@ pub const Compiler = struct {
         scope.parser = cc.parser;
         scope.is_lambda = c.PM_NODE_TYPE(ast_node) == c.PM_LAMBDA_NODE;
         scope.is_for = c.PM_NODE_TYPE(ast_node) == c.PM_FOR_NODE;
-        scope.is_block = c.PM_NODE_TYPE(ast_node) == c.PM_BLOCK_NODE or scope.is_lambda or eval_body or scope.is_for;
+        scope.is_post_execution = c.PM_NODE_TYPE(ast_node) == c.PM_POST_EXECUTION_NODE;
+        scope.is_block = c.PM_NODE_TYPE(ast_node) == c.PM_BLOCK_NODE or scope.is_lambda or eval_body or scope.is_for or scope.is_post_execution;
         scope.is_method = c.PM_NODE_TYPE(ast_node) == c.PM_DEF_NODE;
         scope.is_eval = eval_body;
         scope.arity.lambda = scope.is_lambda;
@@ -2732,11 +2765,19 @@ pub const Compiler = struct {
     }
 
     fn compileHashNode(cc: *Compiler, scope: *Scope, node: *const c.pm_hash_node_t) !*Insn {
-        const size = try scope.pushLoadi(node.elements.size);
+        return try cc.compileHashElements(scope, &node.elements);
+    }
+
+    fn compileKeywordHashNode(cc: *Compiler, scope: *Scope, node: *const c.pm_keyword_hash_node_t) !*Insn {
+        return try cc.compileHashElements(scope, &node.elements);
+    }
+
+    fn compileHashElements(cc: *Compiler, scope: *Scope, elements: *const c.pm_node_list_t) !*Insn {
+        const size = try scope.pushLoadi(elements.*.size);
         const hash = try scope.pushNewHash(size);
-        if (node.elements.size > 0) {
-            const elements = node.*.elements.nodes[0..node.elements.size];
-            for (elements) |element| {
+        if (elements.*.size > 0) {
+            const nodes = elements.*.nodes[0..elements.*.size];
+            for (nodes) |element| {
                 switch (element.*.type) {
                     c.PM_ASSOC_NODE => {
                         const assoc: *const c.pm_assoc_node_t = @ptrCast(@alignCast(element));
@@ -3819,6 +3860,10 @@ pub const Compiler = struct {
         return try cc.compileNode(scope, @ptrCast(statements));
     }
 
+    fn compileEmbeddedVariableNode(cc: *Compiler, scope: *Scope, node: *const c.pm_embedded_variable_node_t) !*Insn {
+        return try cc.compileNode(scope, @ptrCast(node.*.variable));
+    }
+
     /// What a string literal is written in: the file's encoding, unless an
     /// escape in it forced another. `\u` forces UTF-8; a high `\x` byte forces
     /// binary, but only where the source could not hold the byte itself.
@@ -3979,7 +4024,7 @@ pub const Compiler = struct {
         var real: u16 = 0;
         var left = prism_depth;
         while (true) {
-            if (!s.is_for) {
+            if (!s.is_for and !s.is_post_execution) {
                 if (left == 0) return real;
                 left -= 1;
             }

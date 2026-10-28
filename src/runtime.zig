@@ -764,6 +764,13 @@ pub const Runtime = struct {
         return self.global_variables.cast(hash.SymbolIdHash).get(&self.symbols, id) orelse Value.qnil;
     }
 
+    pub fn globalDefined(self: *const Runtime, id: SymbolId) bool {
+        const name = self.symbols.nameOf(id);
+        if (std.mem.eql(u8, name, "$!") or std.mem.eql(u8, name, "$~")) return true;
+        if (!self.global_variables.isHeapObject()) return false;
+        return self.global_variables.cast(hash.SymbolIdHash).get(&self.symbols, id) != null;
+    }
+
     pub fn globalSet(self: *Runtime, id: SymbolId, val: Value) !void {
         // Allocating the table can fire a GC that moves `val`; hold it across the init.
         const scope = self.newScope();
