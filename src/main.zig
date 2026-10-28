@@ -432,6 +432,7 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
         \\-h, --help       Display this help and exit.
         \\-v, --verbose    Print the version banner and run with $VERBOSE set to true.
         \\-e, --eval <str>... Execute the given Ruby code instead of a file; may be repeated.
+        \\-r <str>...      Require the library before executing your script; may be repeated.
         \\-I <str>...      Add directories to $LOAD_PATH; colon-delimited, may be repeated.
         \\-W <str>         Warning level, as in CRuby's -W0/-W1/-W2 ($VERBOSE nil/false/true). A -W:category is accepted and ignored.
         \\-c, --check      Check syntax only: compile the program, print "Syntax OK", and exit.
@@ -618,7 +619,14 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
     // `at_exit` handlers below run Ruby
     const scope = vm.newScope();
     defer scope.release();
-    const failure = scope.holdRef(try vm.rescueISeq(iseq, E.capture, data));
+    var failure = scope.holdRef(Value.qnil);
+    for (res.args.r) |lib| {
+        failure = scope.holdRef(try vm.requireRescue(lib, E.capture, data));
+        if (e.rt != null) break;
+    }
+    if (e.rt == null) {
+        failure = scope.holdRef(try vm.rescueISeq(iseq, E.capture, data));
+    }
 
     // An `at_exit` handler sees what ended the program in `$!`.
     if (e.rt != null) vm.runtime().errinfo = failure.get();

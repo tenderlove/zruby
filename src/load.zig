@@ -779,3 +779,32 @@ test "-I keeps a ./ entry exactly as written, and only that" {
     try testing.expect(std.fs.path.isAbsolute(resolved));
     try testing.expect(std.mem.endsWith(u8, resolved, "/d"));
 }
+
+test "Process.require and Process.requireRescue load features or capture exceptions" {
+    const mem = testing.allocator;
+
+    var fx = try Fixture.init(mem);
+    defer fx.deinit(mem);
+    try fx.write("req_test.rb", "$req_val = 42\n");
+
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+    try vm.pushIncludePath(fx.dir);
+
+    const res = try vm.require("req_test");
+    try testing.expectEqual(Value.qtrue, res);
+
+    const val = try vm.evalString(mem, "$req_val");
+    try testing.expectEqual(42, val.toInt());
+
+    const Rescue = struct {
+        fn capture(rt: *Runtime, exc: Value, data: Value) Error!Value {
+            _ = rt;
+            _ = data;
+            return exc;
+        }
+    };
+
+    const exc = try vm.requireRescue("non_existent_file_abc", Rescue.capture, Value.qnil);
+    try testing.expect(exc.isHeapObject());
+}
