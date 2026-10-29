@@ -2437,8 +2437,6 @@ pub const Compiler = struct {
 
             const kw_first = param_base + params.*.requireds.size + params.*.optionals.size +
                 (if (params.*.rest == null) params.*.posts.size else 0);
-            if (kw_tail and kw_first + params.*.keywords.size + @intFromBool(kwrest != null) > lir.max_args)
-                return cc.notImplemented(@ptrCast(params), "keyword parameters past the argument-register window");
 
             // Keyword parameters (`def foo(a:, b: 1)`), required and optional alike:
             // both sides sort the whole set by name, so a keyword's slot is its index
@@ -2460,8 +2458,8 @@ pub const Compiler = struct {
                 const first = kw_first;
 
                 const slides = kw_optional > 0 or params.*.optionals.size > 0;
-                if (slides and (scope.is_block or first + kws.len > lir.max_args))
-                    return cc.notImplemented(@ptrCast(params), "optional keywords or positionals in a block, or past the argument-register window");
+                if (slides and scope.is_block)
+                    return cc.notImplemented(@ptrCast(params), "optional keywords or positionals in a block");
 
                 const KwNode = @typeInfo(@TypeOf(kws)).pointer.child;
                 const sorted = try cc.allocator.alloc(KwNode, kws.len);
