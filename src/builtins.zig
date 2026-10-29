@@ -4024,3 +4024,66 @@ test "... and a bare super reach a method's arguments from inside its blocks" {
         \\[[[1], 2, :e], [[3], 0, nil], [[9], 4, nil], [[5], 0, nil], "ok", [1, 2, :s]]
     , v.cast(RString).slice());
 }
+
+test "an anonymous * gathers the rest, and a bare * or super passes it on" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\def h(*a, **k) = [a, k]
+        \\def opt(*, kw: false) = kw
+        \\def fw(*) = h(*)
+        \\def lead(a, *) = h(a, *, 9)
+        \\def post(*, z) = z
+        \\class P; def f(*a) = a; end
+        \\class Q < P; def f(*) = super; end
+        \\class R < P; def f(x, *) = [1].map { super }.first; end
+        \\[opt, opt(1, 2, kw: 3), fw(1, 2), fw, lead(1, 2, 3), post(1, 2, 3), Q.new.f(1, 2), R.new.f(1, 2, 3)].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[false, 3, [[1, 2], {}], [[], {}], [[1, 2, 3, 9], {}], 3, [1, 2], [1, 2, 3]]
+    , v.cast(RString).slice());
+}
+
+test "a block's implicit or anonymous rest still splats, and posts can destructure" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\def y1 = yield([0])
+        \\def y2 = yield([1, 2])
+        \\def y3 = yield(1, 2, [3, 4])
+        \\def y4 = yield([1, [2, 3], 4])
+        \\[y1 { |*, v| v }, y2 { |a,| a }, y2 { |a| a }, proc { |a,| a }.call([5, 6]),
+        \\ y3 { |a, *, (b, c)| [a, b, c] }, y3 { |a, *r, (b, *c)| [a, r, b, c] },
+        \\ y4 { |(a, *), b,| [a, b] }, y4 { |*, ((b))| b }].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[0, 1, [1, 2], 5, [1, 3, 4], [1, [2], 3, [4]], [1, [2, 3]], 4]
+    , v.cast(RString).slice());
+}
+
+test "an anonymous ** or & is passed on by a bare ** or &, and by a bare super" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\def h(*a, **k, &b) = [a, k, b&.call]
+        \\def kw(**) = h(**)
+        \\def mixed(x, **) = h(x, z: 0, **, q: 9)
+        \\def bl(&) = h(&)
+        \\def chain(&) = bl(&)
+        \\def all(*, **, &) = h(*, **, &)
+        \\class P; def f(*a, **k, &b) = [a, k, b&.call]; end
+        \\class Q < P; def f(*, **, &) = super; end
+        \\class R < P; def f(**) = [1].map { super }.first; end
+        \\[kw(a: 1), kw, mixed(5, a: 1), bl { :b }, bl, chain { :c }, all(1, k: 3) { :all },
+        \\ Q.new.f(1, k: 2) { :q }, R.new.f(k: 3)].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[[[], {a: 1}, nil], [[], {}, nil], [[5], {z: 0, a: 1, q: 9}, nil], [[], {}, :b], [[], {}, nil], [[], {}, :c], [[1], {k: 3}, :all], [[1], {k: 2}, :q], [[], {k: 3}, nil]]
+    , v.cast(RString).slice());
+}

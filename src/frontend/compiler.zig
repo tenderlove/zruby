@@ -965,8 +965,8 @@ pub const Compiler = struct {
             },
             c.PM_BLOCK_ARGUMENT_NODE => blk: {
                 const ban: *const c.pm_block_argument_node_t = @ptrCast(@alignCast(blk_node));
-                // Bare `&` forwarding has no expression.
-                const expr = ban.*.expression orelse return cc.notImplemented(blk_node, "bare `&` block forwarding");
+                // A bare `&` passes on the method's anonymous block.
+                const expr = ban.*.expression orelse break :blk try cc.anonymousParam(scope, blk_node, "&");
                 break :blk try cc.coerceToBlock(scope, try cc.compileNode(scope, expr));
             },
             else => error.NotImplementedError,
@@ -1067,6 +1067,20 @@ pub const Compiler = struct {
         var scan: Scan = .{ .in_block = false };
         _ = c.pm_visit_node(body, Scan.visit, &scan);
         return scan.found;
+    }
+
+    /// A local no source names, for a parameter Prism gives none.
+    fn hiddenLocal(scope: *Scope, name: []const u8) !Var {
+        const slot = scope.locals.len;
+        try scope.appendLocals(&.{.{ .name = name }});
+        return scope.local_vars[slot];
+    }
+
+    /// What a bare `*`, `**` or `&` argument passes on: this scope's anonymous
+    /// parameter of that kind, bound to the hidden local of the same name.
+    fn anonymousParam(cc: *Compiler, scope: *Scope, node: *const c.pm_node_t, name: []const u8) !*Insn {
+        const slot = scope.localSlotNamed(name) orelse return cc.notImplemented(node, "a bare `*`, `**` or `&` without the anonymous parameter");
+        return cc.readSlotAt(scope, slot, 0);
     }
 
     /// The method `scope` is in, itself or the `def` around its blocks, and how many
@@ -1598,9 +1612,11 @@ pub const Compiler = struct {
                 }
             } else if (c.PM_NODE_TYPE(arg) == c.PM_SPLAT_NODE) {
                 const splat: *const c.pm_splat_node_t = @ptrCast(@alignCast(arg));
-                // Bare `*` forwarding has no expression.
-                const expr = splat.*.expression orelse return self.notImplemented(arg, "bare `*` argument forwarding");
-                const val = try self.compileNode(scope, expr);
+                // A bare `*` passes on the method's anonymous rest.
+                const val = if (splat.*.expression) |expr|
+                    try self.compileNode(scope, expr)
+                else
+                    try self.anonymousParam(scope, arg, "*");
                 if (flags.has_splat) {
                     const src = try self.splatToNewArray(scope, val);
                     const idx = comptime primitive.indexOf(&primitive.table, "rb_builtin_ary_concat").?;
@@ -1664,10 +1680,9 @@ pub const Compiler = struct {
         // `foo(**h)`: the Hash goes straight through, no copy per call.
         if (elements.len == 1 and c.PM_NODE_TYPE(elements[0]) == c.PM_ASSOC_SPLAT_NODE) {
             const splat: *const c.pm_assoc_splat_node_t = @ptrCast(@alignCast(elements[0]));
-            // Bare `**` forwards the caller's own keyword rest, which needs a `**kw`
-            // parameter to forward from.
-            const value = splat.*.value orelse return cc.notImplemented(elements[0], "bare `**` keyword forwarding");
-            try params.append(cc.allocator, try cc.compileNode(scope, value));
+            // A bare `**` passes on the method's anonymous keyword rest.
+            const kw = if (splat.*.value) |value| try cc.compileNode(scope, value) else try cc.anonymousParam(scope, elements[0], "**");
+            try params.append(cc.allocator, kw);
             flags.has_kwsplat = true;
             return &.{};
         }
@@ -1699,8 +1714,7 @@ pub const Compiler = struct {
                     },
                     c.PM_ASSOC_SPLAT_NODE => {
                         const splat: *const c.pm_assoc_splat_node_t = @ptrCast(@alignCast(e));
-                        const value = splat.*.value orelse return cc.notImplemented(e, "bare `**` keyword forwarding");
-                        const other = try cc.compileNode(scope, value);
+                        const other = if (splat.*.value) |value| try cc.compileNode(scope, value) else try cc.anonymousParam(scope, e, "**");
                         const idx = comptime primitive.indexOf(&primitive.table, "rb_builtin_kwsplat_merge").?;
                         built = try scope.pushInvokeBuiltin(idx, "rb_builtin_kwsplat_merge", &.{ built, other });
                     },
@@ -2514,9 +2528,13 @@ pub const Compiler = struct {
             // `def foo(**kw)`: the Hash the dispatch swept the undeclared keywords into,
             // in the slot after the declared ones.
             if (kwrest) |kr| {
-                if (kr.*.name == 0) return cc.notImplemented(@ptrCast(kr), "an anonymous `**` parameter");
-                scope.kwrest_name = cc.stringFromId(kr.*.name);
-                scope.kwrest_var = try cc.localVar(scope, kr.*.name);
+                if (kr.*.name == 0) {
+                    scope.kwrest_name = "**";
+                    scope.kwrest_var = try hiddenLocal(scope, "**");
+                } else {
+                    scope.kwrest_name = cc.stringFromId(kr.*.name);
+                    scope.kwrest_var = try cc.localVar(scope, kr.*.name);
+                }
                 try scope.writeVariable(scope.kwrest_var.?, scope.currentBlock(), try scope.pushGetParam(kw_first + params.*.keywords.size));
                 scope.arity.kw_rest = true;
             }
@@ -2549,10 +2567,18 @@ pub const Compiler = struct {
                 } else {
                     // `def foo(a, *rest, z)`: gather all args past the leading requireds
                     // into one Array, then peel the trailing posts off its end.
+                    // An anonymous `*`, or the implicit one in `|a,|`, binds a hidden local
+                    // named `*`, which `bar(*)` and a bare `super` read it back from.
                     const rest_node = params.*.rest.?;
-                    if (c.PM_NODE_TYPE(rest_node) != c.PM_REST_PARAMETER_NODE) return cc.notImplemented(rest_node, "a rest parameter of this kind");
-                    const rp: *const c.pm_rest_parameter_node_t = @ptrCast(@alignCast(rest_node));
-                    if (rp.*.name == 0) return cc.notImplemented(rest_node, "an anonymous `*` parameter"); // anonymous `*`
+                    const rest_name: []const u8, const rest_var: Var = switch (c.PM_NODE_TYPE(rest_node)) {
+                        c.PM_REST_PARAMETER_NODE => blk: {
+                            const rp: *const c.pm_rest_parameter_node_t = @ptrCast(@alignCast(rest_node));
+                            if (rp.*.name != 0) break :blk .{ cc.stringFromId(rp.*.name), try cc.localVar(scope, rp.*.name) };
+                            break :blk .{ "*", try hiddenLocal(scope, "*") };
+                        },
+                        c.PM_IMPLICIT_REST_NODE => .{ "*", try hiddenLocal(scope, "*") },
+                        else => return cc.notImplemented(rest_node, "a rest parameter of this kind"),
+                    };
 
                     const gathered = try scope.pushGatherRest(layout, @intCast(first), slots);
 
@@ -2563,20 +2589,31 @@ pub const Compiler = struct {
                         var pi = posts.len;
                         while (pi > 0) {
                             pi -= 1;
-                            std.debug.assert(c.PM_NODE_TYPE(posts[pi]) == c.PM_REQUIRED_PARAMETER_NODE);
-                            const pp: *const c.pm_required_parameter_node_t = @ptrCast(@alignCast(posts[pi]));
                             const popped = try scope.pushCall(gathered, "pop", &.{});
-                            post_names[pi] = cc.stringFromId(pp.*.name);
-                            post_vars[pi] = try cc.localVar(scope, pp.*.name);
+                            switch (c.PM_NODE_TYPE(posts[pi])) {
+                                c.PM_REQUIRED_PARAMETER_NODE => {
+                                    const pp: *const c.pm_required_parameter_node_t = @ptrCast(@alignCast(posts[pi]));
+                                    post_names[pi] = cc.stringFromId(pp.*.name);
+                                    post_vars[pi] = try cc.localVar(scope, pp.*.name);
+                                },
+                                // `|a, *, (b, c)|`: taken apart after the prologue, like a
+                                // destructuring required parameter.
+                                c.PM_MULTI_TARGET_NODE => {
+                                    post_names[pi] = try std.fmt.allocPrint(scope.arena.allocator(), "%destructured_post{d}", .{pi});
+                                    post_vars[pi] = try scope.freshVar();
+                                    try destructures.append(cc.allocator, .{ .node = @ptrCast(@alignCast(posts[pi])), .value = popped });
+                                },
+                                else => return cc.notImplemented(posts[pi], null),
+                            }
                             try scope.writeVariable(post_vars[pi], scope.currentBlock(), popped);
                         }
                         scope.post_names = post_names;
                         scope.post_vars = post_vars;
                     }
 
-                    scope.rest_name = cc.stringFromId(rp.*.name);
-                    scope.rest_var = try cc.localVar(scope, rp.*.name);
-                    try scope.writeVariable(scope.rest_var.?, scope.currentBlock(), gathered);
+                    scope.rest_name = rest_name;
+                    scope.rest_var = rest_var;
+                    try scope.writeVariable(rest_var, scope.currentBlock(), gathered);
                 }
             }
 
@@ -2586,8 +2623,8 @@ pub const Compiler = struct {
             if (params.*.block) |blk_node| {
                 if (c.PM_NODE_TYPE(blk_node) == c.PM_NO_BLOCK_PARAMETER_NODE) return cc.notImplemented(blk_node, "a `&nil` parameter");
                 const blk_param: *const c.pm_block_parameter_node_t = @ptrCast(@alignCast(blk_node));
-                if (blk_param.*.name == 0) return cc.notImplemented(@ptrCast(blk_param), "an anonymous `&` parameter"); // anonymous `&`
-                try scope.writeVariable(try cc.localVar(scope, blk_param.*.name), scope.currentBlock(), try scope.pushEscapeBlock(try scope.pushLoadBlock()));
+                const blk_var = if (blk_param.*.name == 0) try hiddenLocal(scope, "&") else try cc.localVar(scope, blk_param.*.name);
+                try scope.writeVariable(blk_var, scope.currentBlock(), try scope.pushEscapeBlock(try scope.pushLoadBlock()));
             }
 
             // `...` forwards the block too.

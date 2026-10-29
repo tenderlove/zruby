@@ -9594,7 +9594,6 @@ test "optional keywords the calling convention cannot place yet are rejected" {
     for ([_][]const u8{
         "def foo(a, b, c, d = 1, e:, f:, g:, h:); end", // a slide past the argument-register window
         "def foo(a, *r, b:, c:, d:, e:, f:, g:, h:); end", // keywords behind a rest, past it too
-        "def foo(**); end", // nothing to name the Hash by
         "[1].each { |x, a: 1| }", // a block's arity is checked against `required`
         "->(a: 1) { a }.call", // same frame shape as a block
         "def foo(a, b, c, d, e, f, g, h: 1); end", // past the argument-register window
