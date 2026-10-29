@@ -2621,6 +2621,7 @@ pub const Compiler = struct {
             if (params.*.block) |blk_node| {
                 if (c.PM_NODE_TYPE(blk_node) == c.PM_NO_BLOCK_PARAMETER_NODE) return cc.notImplemented(blk_node, "a `&nil` parameter");
                 const blk_param: *const c.pm_block_parameter_node_t = @ptrCast(@alignCast(blk_node));
+                scope.arity.has_block = true;
                 const blk_var = if (blk_param.*.name == 0) try hiddenLocal(scope, "&") else try cc.localVar(scope, blk_param.*.name);
                 try scope.writeVariable(blk_var, scope.currentBlock(), try scope.pushEscapeBlock(try scope.pushLoadBlock()));
             }

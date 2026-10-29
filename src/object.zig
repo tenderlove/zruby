@@ -641,9 +641,38 @@ pub const RObject = struct {
         return recv.ivarGet(rt, id);
     }
 
+    fn objMethods(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        if (args.len > 1) return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 0..1)", .{args.len});
+        if (args.len > 0 and !args[0].isTruthy()) {
+            return RClass.objSingletonMethods(rt, recv, args);
+        }
+        return RClass.collectInstanceMethods(rt, rt.classOf(recv), args, .instance);
+    }
+
+    fn objSingletonMethods(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        return RClass.objSingletonMethods(rt, recv, args);
+    }
+
+    fn objPublicMethods(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        return RClass.collectInstanceMethods(rt, rt.classOf(recv), args, .public);
+    }
+
+    fn objProtectedMethods(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        return RClass.collectInstanceMethods(rt, rt.classOf(recv), args, .protected);
+    }
+
+    fn objPrivateMethods(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        return RClass.collectInstanceMethods(rt, rt.classOf(recv), args, .private);
+    }
+
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineMethod(rt.mKernel, "class", objClass);
         try rt.defineMethod(rt.mKernel, "singleton_class", objSingletonClass);
+        try rt.defineMethod(rt.mKernel, "methods", objMethods);
+        try rt.defineMethod(rt.mKernel, "singleton_methods", objSingletonMethods);
+        try rt.defineMethod(rt.mKernel, "public_methods", objPublicMethods);
+        try rt.defineMethod(rt.mKernel, "protected_methods", objProtectedMethods);
+        try rt.defineMethod(rt.mKernel, "private_methods", objPrivateMethods);
         try rt.defineMethod(rt.mKernel, "hash", objHash);
         try rt.defineMethod(rt.mKernel, "eql?", objEqual);
         try rt.defineMethod(rt.mKernel, "is_a?", objIsA);

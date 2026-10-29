@@ -619,13 +619,14 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
     // `at_exit` handlers below run Ruby
     const scope = vm.newScope();
     defer scope.release();
+    const held_iseq = scope.holdRef(iseq);
     var failure = scope.holdRef(Value.qnil);
     for (res.args.r) |lib| {
         failure = scope.holdRef(try vm.requireRescue(lib, E.capture, data));
         if (e.rt != null) break;
     }
     if (e.rt == null) {
-        failure = scope.holdRef(try vm.rescueISeq(iseq, E.capture, data));
+        failure = scope.holdRef(try vm.rescueISeq(held_iseq.get(), E.capture, data));
     }
 
     // An `at_exit` handler sees what ended the program in `$!`.

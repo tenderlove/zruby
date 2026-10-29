@@ -172,6 +172,7 @@ pub const Arity = struct {
     kw_optional: u16 = 0,
     kw_req_mask: u64 = 0,
     kw_rest: bool = false,
+    has_block: bool = false,
 
     /// Every declared keyword, required and optional.
     pub fn keywords(self: Arity) u16 {

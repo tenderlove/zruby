@@ -163,6 +163,7 @@ pub const Runtime = struct {
     cISeq: Value = Value.absent,
     cMatchData: Value = Value.absent,
     cMethod: Value = Value.absent,
+    cUnboundMethod: Value = Value.absent,
     cModule: Value = Value.absent,
     cNilClass: Value = Value.absent,
     cNumeric: Value = Value.absent,

@@ -177,6 +177,14 @@ pub fn builtinIoClosed(rt: *Runtime, recv: Value) Error!Value {
     return Value.fromBool((try castIO(rt, recv)).fd < 0);
 }
 
+pub fn builtinIoDup(rt: *Runtime, recv: Value) Error!Value {
+    const rio = try castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    const new_fd = std.c.dup(rio.fd);
+    if (new_fd < 0) return rt.raiseWith(rt.eIOError, "dup failed");
+    return try RIO.init(rt, rt.classOf(recv), new_fd, true);
+}
+
 pub fn builtinFileOpen(rt: *Runtime, path_arg: Value, mode_arg: Value) Error!Value {
     if (!mode_arg.isString()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(mode_arg)});
     const mode = mode_arg.cast(RString).slice();

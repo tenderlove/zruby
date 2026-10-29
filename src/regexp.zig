@@ -256,6 +256,17 @@ pub const RRegexp = struct {
         try rt.defineMethod(rt.cRegexp, "===", reCaseEq);
         try rt.defineMethod(rt.cRegexp, "=~", reMatchOp);
         try rt.defineMethod(rt.cRegexp, "~", reMatchLastLine);
+
+        try rt.defineSingletonMethod(rt.cRegexp, "new", reNew);
+        try rt.defineSingletonMethod(rt.cRegexp, "compile", reNew);
+        try rt.defineSingletonMethod(rt.cRegexp, "quote", reQuote);
+        try rt.defineSingletonMethod(rt.cRegexp, "escape", reQuote);
+
+        try rt.constSet(rt.cRegexp, try rt.intern("IGNORECASE"), Value.fromInt(1));
+        try rt.constSet(rt.cRegexp, try rt.intern("EXTENDED"), Value.fromInt(2));
+        try rt.constSet(rt.cRegexp, try rt.intern("MULTILINE"), Value.fromInt(4));
+        try rt.constSet(rt.cRegexp, try rt.intern("FIXEDENCODING"), Value.fromInt(16));
+        try rt.constSet(rt.cRegexp, try rt.intern("NOENCODING"), Value.fromInt(32));
     }
 };
 
@@ -833,6 +844,86 @@ fn reOptions(rt: *Runtime, recv: Value) Error!Value {
     // the encoding flags too.
     const o: u8 = @bitCast((try castRegexp(rt, recv)).options());
     return Value.fromInt(o);
+}
+
+fn reNew(rt: *Runtime, _: Value, args: []const Value) Error!Value {
+    if (args.len == 0 or args.len > 3) {
+        return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 1..3)", .{args.len});
+    }
+    const pattern = args[0];
+    const options = if (args.len > 1) args[1] else Value.qnil;
+    const kcode = if (args.len > 2) args[2] else Value.qnil;
+    return builtinRegNew(rt, pattern, options, kcode);
+}
+
+fn reQuote(rt: *Runtime, _: Value, str: Value) Error!Value {
+    return builtinRegQuote(rt, str);
+}
+
+pub fn builtinRegNew(rt: *Runtime, pattern: Value, options: Value, kcode: Value) Error!Value {
+    _ = kcode;
+    const scope = rt.newScope();
+    defer scope.release();
+    const pat = scope.holdRef(pattern);
+
+    var opts: Options = .{};
+    if (options.isFixnum()) {
+        const int_opts = options.toInt();
+        if ((int_opts & 1) != 0) opts.ignorecase = true;
+        if ((int_opts & 2) != 0) opts.extended = true;
+        if ((int_opts & 4) != 0) opts.multiline = true;
+        if ((int_opts & 16) != 0) opts.fixed_encoding = true;
+        if ((int_opts & 32) != 0) opts.encoding_none = true;
+    } else if (options.isTruthy()) {
+        opts.ignorecase = true;
+    }
+
+    if (isRegexp(pat.get())) {
+        const re = pat.get().cast(RRegexp);
+        const o = if (options.isNil()) re.options() else opts;
+        return try RRegexp.init(rt, re.src, o);
+    }
+
+    if (!pat.get().isString()) {
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(pat.get())});
+    }
+
+    return try RRegexp.init(rt, pat.get(), opts);
+}
+
+pub fn builtinRegQuote(rt: *Runtime, str: Value) Error!Value {
+    if (!str.isString()) {
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(str)});
+    }
+    const src = str.cast(RString).slice();
+    var extra: usize = 0;
+    for (src) |ch| {
+        switch (ch) {
+            '[', ']', '{', '}', '(', ')', '|', '-', '*', '.', '\\', '?', '+', '^', '$', ' ', '#', '\t', '\x0c', '\x0b', '\n', '\r' => extra += 1,
+            else => {},
+        }
+    }
+    if (extra == 0) return str;
+
+    const out_len = src.len + extra;
+    const out = try rt.mem.alloc(u8, out_len);
+    defer rt.mem.free(out);
+    var i: usize = 0;
+    for (src) |ch| {
+        switch (ch) {
+            '[', ']', '{', '}', '(', ')', '|', '-', '*', '.', '\\', '?', '+', '^', '$', ' ', '#', '\t', '\x0c', '\x0b', '\n', '\r' => {
+                out[i] = '\\';
+                i += 1;
+                out[i] = ch;
+                i += 1;
+            },
+            else => {
+                out[i] = ch;
+                i += 1;
+            },
+        }
+    }
+    return try rt.newString(out[0..i]);
 }
 
 fn castMatchData(rt: *Runtime, v: Value) Error!*RMatchData {
