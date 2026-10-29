@@ -91,6 +91,42 @@ pub fn builtinFileDirname(rt: *Runtime, path_arg: Value) Error!Value {
     return try rt.newString(buf[0..dir.len]);
 }
 
+/// `Primitive.rb_file_basename(path, suffix)`
+pub fn builtinFileBasename(rt: *Runtime, path_arg: Value, suffix_arg: Value) Error!Value {
+    if (!path_arg.isString()) {
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(path_arg)});
+    }
+    const path = path_arg.cast(RString).slice();
+    if (path.len == 0) return try rt.newString("");
+    var all_slashes = true;
+    for (path) |c| {
+        if (c != '/') {
+            all_slashes = false;
+            break;
+        }
+    }
+    if (all_slashes) return try rt.newString("/");
+
+    var base = std.fs.path.basename(path);
+    if (!suffix_arg.isNil()) {
+        if (!suffix_arg.isString()) {
+            return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(suffix_arg)});
+        }
+        const suffix = suffix_arg.cast(RString).slice();
+        if (std.mem.eql(u8, suffix, ".*")) {
+            if (std.mem.lastIndexOfScalar(u8, base, '.')) |dot| {
+                if (dot > 0) base = base[0..dot];
+            }
+        } else if (std.mem.endsWith(u8, base, suffix) and !std.mem.eql(u8, base, suffix)) {
+            base = base[0 .. base.len - suffix.len];
+        }
+    }
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (base.len >= buf.len) return rt.raiseWith(rt.eArgumentError, "path too long");
+    @memcpy(buf[0..base.len], base);
+    return try rt.newString(buf[0..base.len]);
+}
+
 pub fn builtinFileExpandPath(rt: *Runtime, path_arg: Value, dir_arg: Value) Error!Value {
     if (!path_arg.isString()) {
         return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(path_arg)});

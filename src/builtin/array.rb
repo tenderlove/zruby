@@ -121,6 +121,19 @@ class Array
     out
   end
 
+  #: () ?{ (untyped) -> untyped } -> Array
+  def map!
+    raise NotImplementedError, "Array#map! without a block needs Enumerator" unless block_given?
+    i = 0
+    until i >= length
+      self[i] = yield self[i]
+      i = i.saturating_succ
+    end
+    self
+  end
+
+  alias collect! map!
+
   #: (Array) -> Array
   def + other
     other = Primitive.coerce_to(other, :array)
@@ -168,6 +181,53 @@ class Array
         out << self[i] unless seen.key?(self[i])
         i = i.saturating_succ
       end
+    end
+    out
+  end
+
+  #: (Array) -> Array
+  def & other
+    other = Primitive.coerce_to(other, :array)
+    out = []
+    seen = {}
+    i = 0
+    until i >= other.length
+      seen[other[i]] = true
+      i = i.saturating_succ
+    end
+    i = 0
+    until i >= length
+      item = self[i]
+      if seen.delete(item)
+        out << item
+      end
+      i = i.saturating_succ
+    end
+    out
+  end
+
+  #: (Array) -> Array
+  def | other
+    other = Primitive.coerce_to(other, :array)
+    out = []
+    seen = {}
+    i = 0
+    until i >= length
+      item = self[i]
+      unless seen.key?(item)
+        seen[item] = true
+        out << item
+      end
+      i = i.saturating_succ
+    end
+    i = 0
+    until i >= other.length
+      item = other[i]
+      unless seen.key?(item)
+        seen[item] = true
+        out << item
+      end
+      i = i.saturating_succ
     end
     out
   end
@@ -289,6 +349,56 @@ class Array
       i = i.saturating_succ
     end
     out
+  end
+
+  #: () -> Array?
+  def compact!
+    i = 0
+    w = 0
+    while i < length
+      item = self[i]
+      unless item.nil?
+        self[w] = item if w != i
+        w = w.saturating_succ
+      end
+      i = i.saturating_succ
+    end
+    return nil if w == length
+    Primitive.rb_ary_set_len self, w
+    self
+  end
+
+  #: () ?{ (untyped) -> boolish } -> Array?
+  def reject!
+    raise NotImplementedError, "Array#reject! without a block needs Enumerator" unless block_given?
+    i = 0
+    w = 0
+    while i < length
+      item = self[i]
+      unless yield item
+        self[w] = item if w != i
+        w = w.saturating_succ
+      end
+      i = i.saturating_succ
+    end
+    return nil if w == length
+    Primitive.rb_ary_set_len self, w
+    self
+  end
+
+  #: () ?{ (untyped) -> boolish } -> Array
+  def delete_if
+    raise NotImplementedError, "Array#delete_if without a block needs Enumerator" unless block_given?
+    reject! { |item| yield item }
+    self
+  end
+
+  #: (Array) -> Array
+  def replace other
+    other = Primitive.coerce_to(other, :array)
+    Primitive.rb_ary_set_len self, 0
+    concat other
+    self
   end
 
   #: (*untyped) -> Array

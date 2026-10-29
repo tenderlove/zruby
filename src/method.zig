@@ -233,7 +233,23 @@ pub const RMethod = struct {
         try rt.defineMethod(rt.cMethod, "name", getName);
         try rt.defineMethod(rt.cMethod, "owner", getOwner);
         try rt.defineMethod(rt.cMethod, "receiver", getReceiver);
+        try rt.defineMethod(rt.cMethod, "parameters", getParameters);
+        try rt.defineMethod(rt.cMethod, "==", methodEqual);
+        try rt.defineMethod(rt.cMethod, "eql?", methodEqual);
         try rt.defineMethod(rt.mKernel, "method", objMethod);
+
+        rt.cUnboundMethod = try rt.defineClass("UnboundMethod", rt.cObject);
+        try rt.undefAllocFunc(rt.cUnboundMethod);
+        try rt.defineMethod(rt.cUnboundMethod, "arity", getArity);
+        try rt.defineMethod(rt.cUnboundMethod, "name", getName);
+        try rt.defineMethod(rt.cUnboundMethod, "owner", getOwner);
+        try rt.defineMethod(rt.cUnboundMethod, "parameters", getParameters);
+        try rt.defineMethod(rt.cUnboundMethod, "bind", unboundBind);
+        try rt.defineMethod(rt.cUnboundMethod, "bind_call", unboundBindCall);
+        try rt.defineMethod(rt.cUnboundMethod, "==", methodEqual);
+        try rt.defineMethod(rt.cUnboundMethod, "eql?", methodEqual);
+        try rt.defineMethod(rt.cModule, "instance_method", modInstanceMethod);
+        try rt.defineMethod(rt.cModule, "public_instance_method", modPublicInstanceMethod);
     }
 
     /// Both are read out of the cell and held: the body can collect, and the bound
@@ -288,6 +304,191 @@ pub const RMethod = struct {
             found.?.cast(RMethod).owner,
             entry.?,
         );
+    }
+
+    fn methodEqual(_: *Runtime, recv: Value, other: Value) runtime.Error!Value {
+        if (recv == other) return Value.qtrue;
+        if (!other.isLayout(.bound_method) or other.header().class != recv.header().class) return Value.qfalse;
+        const a = recv.cast(RMethodObj);
+        const b = other.cast(RMethodObj);
+        return Value.fromBool(a.recv == b.recv and a.owner == b.owner and a.entry == b.entry);
+    }
+
+    fn unboundBind(rt: *Runtime, recv: Value, obj: Value) runtime.Error!Value {
+        const m = recv.cast(RMethodObj);
+        if (!rt.isKindOf(obj, m.owner)) {
+            var buf: [128]u8 = undefined;
+            return rt.raisef(rt.eTypeError, "bind argument must be an instance of {s}", .{m.owner.cast(RClass).class2name(&buf)});
+        }
+        return RMethodObj.init(rt, rt.cMethod, obj, rt.realClassOf(obj), m.owner, m.entry);
+    }
+
+    fn unboundBindCall(rt: *Runtime, recv: Value, args: []const Value) runtime.Error!Value {
+        if (args.len < 1) return rt.raisef(rt.eArgumentError, "wrong number of arguments (given 0, expected 1+)", .{});
+        const obj = args[0];
+        const m = recv.cast(RMethodObj);
+        if (!rt.isKindOf(obj, m.owner)) {
+            var buf: [128]u8 = undefined;
+            return rt.raisef(rt.eTypeError, "bind argument must be an instance of {s}", .{m.owner.cast(RClass).class2name(&buf)});
+        }
+        const call_args = args[1..];
+        const id = m.entry.cast(RMethod).name;
+        return rt.dispatchEntry(m.entry, id, obj, call_args);
+    }
+
+    fn modInstanceMethod(rt: *Runtime, recv: Value, name: Value) runtime.Error!Value {
+        if (!recv.isClass() and !recv.isModule()) {
+            return rt.raisef(rt.eTypeError, "{s} is not a module", .{rt.nameOfClassOf(recv)});
+        }
+        const id = try rt.nameArgToId(name);
+        const found = rt.findInstanceMethod(recv, id);
+        const entry = if (found) |f| rt.resolveZSuper(recv, f) else null;
+        if (entry == null) {
+            var buf: [128]u8 = undefined;
+            const mod_name = recv.cast(RClass).class2name(&buf);
+            const kind_str = if (recv.isModule()) "module" else "class";
+            return rt.raisef(rt.eNameError, "undefined method '{s}' for {s} '{s}'", .{ rt.symbols.nameOf(id), kind_str, mod_name });
+        }
+        return RMethodObj.init(
+            rt,
+            rt.cUnboundMethod,
+            Value.qnil,
+            recv,
+            found.?.cast(RMethod).owner,
+            entry.?,
+        );
+    }
+
+    fn modPublicInstanceMethod(rt: *Runtime, recv: Value, name: Value) runtime.Error!Value {
+        if (!recv.isClass() and !recv.isModule()) {
+            return rt.raisef(rt.eTypeError, "{s} is not a module", .{rt.nameOfClassOf(recv)});
+        }
+        const id = try rt.nameArgToId(name);
+        const found = rt.findInstanceMethod(recv, id);
+        const entry = if (found) |f| rt.resolveZSuper(recv, f) else null;
+        if (entry == null or entry.?.cast(RMethod).visibility != .public) {
+            var buf: [128]u8 = undefined;
+            const mod_name = recv.cast(RClass).class2name(&buf);
+            const kind_str = if (recv.isModule()) "module" else "class";
+            return rt.raisef(rt.eNameError, "undefined method '{s}' for {s} '{s}'", .{ rt.symbols.nameOf(id), kind_str, mod_name });
+        }
+        return RMethodObj.init(
+            rt,
+            rt.cUnboundMethod,
+            Value.qnil,
+            recv,
+            found.?.cast(RMethod).owner,
+            entry.?,
+        );
+    }
+
+    fn pushParam(rt: *Runtime, out: Value, tag: Value, name: ?Value) !void {
+        const p = try RArray.init(rt, if (name != null) 2 else 1, rt.cArray);
+        p.cast(RArray).pushPresized(rt.heap, tag);
+        if (name) |n| p.cast(RArray).pushPresized(rt.heap, n);
+        try out.cast(RArray).push(rt, p);
+    }
+
+    fn getParameters(rt: *Runtime, recv: Value) runtime.Error!Value {
+        const scope = rt.newScope();
+        defer scope.release();
+
+        const m = recv.cast(RMethodObj);
+        const entry = m.entry.cast(RMethod);
+        const def = entry.body();
+
+        const out = scope.holdRef(try RArray.init(rt, 0, rt.cArray));
+
+        const sym_req = Value.fromSymbolId(try rt.intern("req"));
+        const sym_opt = Value.fromSymbolId(try rt.intern("opt"));
+        const sym_rest = Value.fromSymbolId(try rt.intern("rest"));
+        const sym_keyreq = Value.fromSymbolId(try rt.intern("keyreq"));
+        const sym_key = Value.fromSymbolId(try rt.intern("key"));
+        const sym_keyrest = Value.fromSymbolId(try rt.intern("keyrest"));
+        const sym_block = Value.fromSymbolId(try rt.intern("block"));
+
+        if (def.kind == .iseq or def.kind == .bmethod) {
+            const iseq = def.code.iseq.cast(RISeq);
+
+            if (iseq.arity.forwards) {
+                const sym_star = Value.fromSymbolId(try rt.intern("*"));
+                const sym_starstar = Value.fromSymbolId(try rt.intern("**"));
+                const sym_amp = Value.fromSymbolId(try rt.intern("&"));
+                try pushParam(rt, out.get(), sym_rest, sym_star);
+                try pushParam(rt, out.get(), sym_keyrest, sym_starstar);
+                try pushParam(rt, out.get(), sym_block, sym_amp);
+                return out.get();
+            }
+
+            const local_ids = iseq.localIds();
+            var local_idx: usize = 0;
+
+            var i: usize = 0;
+            while (i < iseq.arity.required) : (i += 1) {
+                const name = if (local_idx < local_ids.len) Value.fromSymbolId(local_ids[local_idx]) else Value.qnil;
+                local_idx += 1;
+                try pushParam(rt, out.get(), sym_req, name);
+            }
+
+            i = 0;
+            while (i < iseq.arity.optional) : (i += 1) {
+                const name = if (local_idx < local_ids.len) Value.fromSymbolId(local_ids[local_idx]) else Value.qnil;
+                local_idx += 1;
+                try pushParam(rt, out.get(), sym_opt, name);
+            }
+
+            if (iseq.arity.has_rest) {
+                const name = if (local_idx < local_ids.len) Value.fromSymbolId(local_ids[local_idx]) else Value.qnil;
+                local_idx += 1;
+                try pushParam(rt, out.get(), sym_rest, name);
+            }
+
+            i = 0;
+            while (i < iseq.arity.post) : (i += 1) {
+                const name = if (local_idx < local_ids.len) Value.fromSymbolId(local_ids[local_idx]) else Value.qnil;
+                local_idx += 1;
+                try pushParam(rt, out.get(), sym_req, name);
+            }
+
+            const kws = iseq.kwNameSlice();
+            for (kws, 0..) |kw_val, j| {
+                const is_req = iseq.arity.kwRequiredAt(j);
+                const tag = if (is_req) sym_keyreq else sym_key;
+                try pushParam(rt, out.get(), tag, kw_val);
+            }
+            local_idx += kws.len;
+
+            if (iseq.arity.kw_rest) {
+                const name = if (local_idx < local_ids.len) Value.fromSymbolId(local_ids[local_idx]) else Value.qnil;
+                local_idx += 1;
+                try pushParam(rt, out.get(), sym_keyrest, name);
+            }
+
+            if (iseq.arity.has_block) {
+                const name = if (local_idx < local_ids.len) Value.fromSymbolId(local_ids[local_idx]) else Value.qnil;
+                local_idx += 1;
+                try pushParam(rt, out.get(), sym_block, name);
+            }
+
+            return out.get();
+        }
+
+        const ar = def.arity().dispatchArity();
+        if (ar >= 0) {
+            var i: usize = 0;
+            while (i < @as(usize, @intCast(ar))) : (i += 1) {
+                try pushParam(rt, out.get(), sym_req, null);
+            }
+        } else {
+            const req_count: usize = @intCast(-ar - 1);
+            var i: usize = 0;
+            while (i < req_count) : (i += 1) {
+                try pushParam(rt, out.get(), sym_req, null);
+            }
+            try pushParam(rt, out.get(), sym_rest, null);
+        }
+
+        return out.get();
     }
 };
 

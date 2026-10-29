@@ -14,6 +14,18 @@ class Method
   end
 end
 
+class UnboundMethod
+  def to_s
+    owner = Primitive.rb_method_body_owner self
+    origin = owner.name || owner.to_s
+    "#<UnboundMethod: " + origin + "#" + name.to_s + ">"
+  end
+
+  def inspect
+    to_s
+  end
+end
+
 class Proc
   #: (*untyped) { (*untyped) -> untyped } -> Proc
   def self.new *args, &block

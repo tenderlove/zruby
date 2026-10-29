@@ -28,6 +28,18 @@ class IO
     Primitive.rb_builtin_io_closed(self)
   end
 
+  def dup
+    Primitive.rb_builtin_io_dup self
+  end
+
+  def sync= val
+    @sync = val
+  end
+
+  def sync
+    @sync || false
+  end
+
   #: () -> bool
   def tty?
     Primitive.rb_io_isatty(self)

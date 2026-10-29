@@ -73,6 +73,11 @@ fn rbconfigSource(b: *std.Build, target: std.Build.ResolvedTarget, platform: Rub
     const arch = b.fmt("{s}-{s}", .{ platform.cpu, platform.os });
     const unicode_emoji = unicode_version[0..std.mem.lastIndexOfScalar(u8, unicode_version, '.').?];
     const zig = b.graph.zig_exe;
+    const dlext = switch (target.result.os.tag) {
+        .macos => "bundle",
+        .windows => "dll",
+        else => "so",
+    };
 
     return b.fmt(
         \\# frozen_string_literal: false
@@ -102,17 +107,30 @@ fn rbconfigSource(b: *std.Build, target: std.Build.ResolvedTarget, platform: Rub
         \\  CONFIG["RUBY_INSTALL_NAME"] = 'zruby'
         \\  CONFIG["ruby_install_name"] = 'zruby'
         \\  CONFIG["EXEEXT"] = {[exeext]s}
+        \\  CONFIG["arch"] = {[arch]s}
+        \\  CONFIG["host_cpu"] = {[cpu]s}
+        \\  CONFIG["host_os"] = {[os]s}
+        \\  CONFIG["target_cpu"] = {[cpu]s}
+        \\  CONFIG["target_os"] = {[os]s}
         \\  CONFIG["prefix"] = TOPDIR
         \\  CONFIG["exec_prefix"] = CONFIG["prefix"]
         \\  CONFIG["bindir"] = CONFIG["exec_prefix"] + "/bin"
         \\  CONFIG["libdir"] = CONFIG["exec_prefix"] + "/lib"
         \\  CONFIG["rubylibprefix"] = CONFIG["libdir"] + "/zruby"
         \\  CONFIG["rubylibdir"] = CONFIG["rubylibprefix"] + "/" + CONFIG["ruby_version"]
-        \\  CONFIG["arch"] = {[arch]s}
-        \\  CONFIG["host_cpu"] = {[cpu]s}
-        \\  CONFIG["host_os"] = {[os]s}
-        \\  CONFIG["target_cpu"] = {[cpu]s}
-        \\  CONFIG["target_os"] = {[os]s}
+        \\  CONFIG["archdir"] = CONFIG["rubylibdir"] + "/" + CONFIG["arch"]
+        \\  CONFIG["sitedir"] = CONFIG["rubylibprefix"] + "/site_ruby"
+        \\  CONFIG["sitelibdir"] = CONFIG["sitedir"] + "/" + CONFIG["ruby_version"]
+        \\  CONFIG["sitearchdir"] = CONFIG["sitelibdir"] + "/" + CONFIG["arch"]
+        \\  CONFIG["vendordir"] = CONFIG["rubylibprefix"] + "/vendor_ruby"
+        \\  CONFIG["vendorlibdir"] = CONFIG["vendordir"] + "/" + CONFIG["ruby_version"]
+        \\  CONFIG["vendorarchdir"] = CONFIG["vendorlibdir"] + "/" + CONFIG["arch"]
+        \\  CONFIG["topdir"] = CONFIG["archdir"]
+        \\  CONFIG["configure_args"] = ""
+        \\  CONFIG["DLEXT"] = {[dlext]s}
+        \\  CONFIG["includedir"] = CONFIG["prefix"] + "/include"
+        \\  CONFIG["rubyhdrdir"] = CONFIG["includedir"] + "/zruby-" + CONFIG["ruby_version"]
+        \\  CONFIG["rubyarchhdrdir"] = CONFIG["rubyhdrdir"] + "/" + CONFIG["arch"]
         \\  CONFIG["UNICODE_VERSION"] = {[unicode]s}
         \\  CONFIG["UNICODE_EMOJI_VERSION"] = {[unicode_emoji]s}
         \\  # The Zig that built zruby, which builds C and Zig extensions alike.
@@ -120,6 +138,30 @@ fn rbconfigSource(b: *std.Build, target: std.Build.ResolvedTarget, platform: Rub
         \\  CONFIG["CC"] = {[cc]s}
         \\  CONFIG["CPP"] = {[cpp]s}
         \\  CONFIG["CXX"] = {[cxx]s}
+        \\
+        \\  MAKEFILE_CONFIG = {{}}
+        \\  CONFIG.each do |k, v|
+        \\    MAKEFILE_CONFIG[k] = v.dup
+        \\  end
+        \\
+        \\  def RbConfig.expand val, config = CONFIG
+        \\    newval = val.gsub(/\$\$|\$\(([^()]+)\)|\$\{{([^\{{}}]+)\}}/) do
+        \\      var = $&
+        \\      if !(v = $1 || $2)
+        \\        '$'
+        \\      elsif (key = config[v[/\A[^:]+(?=(?::(.*?)=(.*))?\z)/]])
+        \\        pat, sub = $1, $2
+        \\        config[v] = false
+        \\        config[v] = RbConfig.expand(key, config)
+        \\        key = key.gsub(/#{{Regexp.quote(pat)}}(?=\s|\z)/) {{ sub }} if pat
+        \\        key
+        \\      else
+        \\        var
+        \\      end
+        \\    end
+        \\    val.replace(newval) unless newval == val
+        \\    val
+        \\  end
         \\
         \\  # call-seq:
         \\  #
@@ -145,6 +187,7 @@ fn rbconfigSource(b: *std.Build, target: std.Build.ResolvedTarget, platform: Rub
         .teeny = rubyString(b, teeny),
         .api_version = rubyString(b, b.fmt("{s}.{s}", .{ major, minor })),
         .exeext = rubyString(b, target.result.exeFileExt()),
+        .dlext = rubyString(b, dlext),
         .arch = rubyString(b, arch),
         .cpu = rubyString(b, platform.cpu),
         .os = rubyString(b, platform.os),
@@ -581,6 +624,11 @@ pub fn build(b: *std.Build) void {
     b.installDirectory(.{
         .source_dir = b.path("test/cruby/lib"),
         .install_dir = .{ .custom = ruby_lib_dir },
+        .install_subdir = "",
+    });
+    b.installDirectory(.{
+        .source_dir = b.path("test/cruby/include"),
+        .install_dir = .{ .custom = "include/zruby-" ++ ruby_version },
         .install_subdir = "",
     });
 

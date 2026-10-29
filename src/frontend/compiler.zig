@@ -2586,6 +2586,7 @@ pub const Compiler = struct {
                 if (c.PM_NODE_TYPE(blk_node) == c.PM_NO_BLOCK_PARAMETER_NODE) return cc.notImplemented(blk_node, "a `&nil` parameter");
                 const blk_param: *const c.pm_block_parameter_node_t = @ptrCast(@alignCast(blk_node));
                 if (blk_param.*.name == 0) return cc.notImplemented(@ptrCast(blk_param), "an anonymous `&` parameter"); // anonymous `&`
+                scope.arity.has_block = true;
                 try scope.writeVariable(try cc.localVar(scope, blk_param.*.name), scope.currentBlock(), try scope.pushEscapeBlock(try scope.pushLoadBlock()));
             }
 

@@ -23,8 +23,18 @@ class File < IO
     File.open(path, mode) { |f| f.write(data.to_s) }
   end
 
-  def self.dirname(path)
-    Primitive.rb_file_dirname(path)
+  def self.dirname path
+    Primitive.rb_file_dirname path_of(path)
+  end
+
+  def self.basename path, suffix = nil
+    path = path_of path
+    suffix = path_of suffix unless suffix.nil?
+    Primitive.rb_file_basename path, suffix
+  end
+
+  def self.split path
+    [dirname(path), basename(path)]
   end
 
   #: (*untyped) -> String
@@ -86,8 +96,15 @@ class File < IO
   end
 
   #: (String) -> File::Stat
-  def self.stat(path)
-    Stat.new(path)
+  def self.stat path
+    Stat.new path_of(path)
+  end
+
+  def self.identical? file1, file2
+    return false unless exist?(file1) && exist?(file2)
+    s1 = stat file1
+    s2 = stat file2
+    s1.dev == s2.dev && s1.ino == s2.ino
   end
 
   #: (untyped) -> bool

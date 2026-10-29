@@ -423,12 +423,91 @@ pub const RClass = struct {
         return if (old == Value.absent) Value.qnil else old;
     }
 
-    /// `Module#instance_methods`: the public and protected methods an instance
-    /// responds to, or with `inherit` false only those this module defines. A name
-    /// first met private or undefined stays hidden all the way up.
-    fn modInstanceMethods(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+    pub const MethodFilter = enum {
+        instance,
+        private,
+        public,
+        protected,
+    };
+
+    pub fn collectInstanceMethods(rt: *Runtime, recv: Value, args: []const Value, comptime filter: MethodFilter) Error!Value {
         if (args.len > 1) return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 0..1)", .{args.len});
         const inherit = args.len == 0 or args[0].isTruthy();
+
+        const Collect = struct {
+            mem: std.mem.Allocator,
+            table: *IdTable,
+            seen: std.AutoHashMapUnmanaged(SymbolId, void) = .empty,
+            names: std.ArrayList(SymbolId) = .empty,
+            failed: bool = false,
+
+            fn visit(self: *@This(), id: SymbolId) void {
+                self.add(id) catch {
+                    self.failed = true;
+                };
+            }
+
+            fn add(self: *@This(), id: SymbolId) !void {
+                const gop = try self.seen.getOrPut(self.mem, id);
+                if (gop.found_existing) return;
+                const entry = self.table.get(id).?;
+                if (!entry.isHeapObject()) return;
+                const visi = entry.cast(RMethod).visibility;
+                const keep = switch (filter) {
+                    .instance => visi != .private,
+                    .private => visi == .private,
+                    .public => visi == .public,
+                    .protected => visi == .protected,
+                };
+                if (!keep) return;
+                try self.names.append(self.mem, id);
+            }
+        };
+
+        // Gathered before the Array exists, so nothing moves under the walk.
+        var collect: Collect = .{ .mem = rt.mem, .table = undefined };
+        defer collect.seen.deinit(rt.mem);
+        defer collect.names.deinit(rt.mem);
+        var c = recv;
+        while (c.isHeapObject()) : (c = c.cast(RClass).super) {
+            const mt = c.resolveIClass().cast(RClass).method_table;
+            if (mt.isHeapObject()) {
+                collect.table = mt.cast(IdTable);
+                mt.cast(IdTable).forEachKey(&collect, Collect.visit);
+                if (collect.failed) return error.OutOfMemory;
+            }
+            if (!inherit) break;
+        }
+
+        const out = try RArray.init(rt, collect.names.items.len, rt.cArray);
+        for (collect.names.items) |id| out.cast(RArray).pushPresized(rt.heap, Value.fromSymbolId(id));
+        return out;
+    }
+
+    fn modInstanceMethods(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        return collectInstanceMethods(rt, recv, args, .instance);
+    }
+
+    fn modPrivateInstanceMethods(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        return collectInstanceMethods(rt, recv, args, .private);
+    }
+
+    fn modPublicInstanceMethods(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        return collectInstanceMethods(rt, recv, args, .public);
+    }
+
+    fn modProtectedInstanceMethods(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        return collectInstanceMethods(rt, recv, args, .protected);
+    }
+
+    pub fn objSingletonMethods(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        if (args.len > 1) return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 0..1)", .{args.len});
+        const recur = args.len == 0 or args[0].isTruthy();
+
+        const cur = rt.classOf(recv);
+        if (!cur.isHeapObject() or cur.cast(RClass).attached != recv) {
+            return try RArray.init(rt, 0, rt.cArray);
+        }
 
         const Collect = struct {
             mem: std.mem.Allocator,
@@ -453,19 +532,19 @@ pub const RClass = struct {
             }
         };
 
-        // Gathered before the Array exists, so nothing moves under the walk.
         var collect: Collect = .{ .mem = rt.mem, .table = undefined };
         defer collect.seen.deinit(rt.mem);
         defer collect.names.deinit(rt.mem);
-        var c = recv;
-        while (c.isHeapObject()) : (c = c.cast(RClass).super) {
+
+        var c = cur;
+        while (c.isHeapObject() and (c.cast(RClass).attached != Value.absent or c.isLayout(.iclass))) : (c = c.cast(RClass).super) {
             const mt = c.resolveIClass().cast(RClass).method_table;
             if (mt.isHeapObject()) {
                 collect.table = mt.cast(IdTable);
                 mt.cast(IdTable).forEachKey(&collect, Collect.visit);
                 if (collect.failed) return error.OutOfMemory;
             }
-            if (!inherit) break;
+            if (!recur) break;
         }
 
         const out = try RArray.init(rt, collect.names.items.len, rt.cArray);
@@ -905,6 +984,9 @@ pub const RClass = struct {
         try rt.defineMethod(rt.cModule, "constants", modConstants);
         try rt.definePrivateMethod(rt.cModule, "remove_const", modRemoveConst);
         try rt.defineMethod(rt.cModule, "instance_methods", modInstanceMethods);
+        try rt.defineMethod(rt.cModule, "private_instance_methods", modPrivateInstanceMethods);
+        try rt.defineMethod(rt.cModule, "public_instance_methods", modPublicInstanceMethods);
+        try rt.defineMethod(rt.cModule, "protected_instance_methods", modProtectedInstanceMethods);
         try rt.defineMethod(rt.cModule, "to_s", modToS);
         try rt.defineMethod(rt.cModule, "inspect", modToS);
         try rt.defineMethod(rt.cModule, "attr_reader", modAttrReader);
