@@ -645,6 +645,99 @@ pub const RString = struct {
         try rt.defineMethod(rt.cString, "intern", strToSym);
         try rt.defineMethod(rt.cString, "inspect", strInspect);
         try rt.defineMethod(rt.cString, "getbyte", strGetByte);
+        try rt.defineMethod(rt.cString, "tr", strTr);
+    }
+
+    fn strTr(rt: *Runtime, recv: Value, from_val: Value, to_val: Value) Error!Value {
+        if (!from_val.isString()) {
+            return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(from_val)});
+        }
+        if (!to_val.isString()) {
+            return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(to_val)});
+        }
+        const from_str = from_val.cast(RString).slice();
+        const to_str = to_val.cast(RString).slice();
+        const src = recv.cast(RString).slice();
+
+        var from_chars: std.ArrayList(u21) = .empty;
+        defer from_chars.deinit(rt.mem);
+        var to_chars: std.ArrayList(u21) = .empty;
+        defer to_chars.deinit(rt.mem);
+
+        try expandTrPattern(rt.mem, from_str, &from_chars);
+        try expandTrPattern(rt.mem, to_str, &to_chars);
+
+        var map: std.AutoHashMapUnmanaged(u21, ?u21) = .empty;
+        defer map.deinit(rt.mem);
+
+        const last_to: ?u21 = if (to_chars.items.len > 0) to_chars.items[to_chars.items.len - 1] else null;
+        for (from_chars.items, 0..) |fc, i| {
+            const repl = if (i < to_chars.items.len) to_chars.items[i] else last_to;
+            try map.put(rt.mem, fc, repl);
+        }
+
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(rt.mem);
+
+        const utf8_view = std.unicode.Utf8View.init(src) catch {
+            for (src) |b| {
+                if (map.get(b)) |repl| {
+                    if (repl) |r| {
+                        try out.append(rt.mem, @intCast(r));
+                    }
+                } else {
+                    try out.append(rt.mem, b);
+                }
+            }
+            return rt.newStringIn(out.items, recv.encodingIndex());
+        };
+
+        var it = utf8_view.iterator();
+        while (it.nextCodepoint()) |cp| {
+            if (map.get(cp)) |repl| {
+                if (repl) |r| {
+                    var buf: [4]u8 = undefined;
+                    const len = std.unicode.utf8Encode(r, &buf) catch 0;
+                    try out.appendSlice(rt.mem, buf[0..len]);
+                }
+            } else {
+                var buf: [4]u8 = undefined;
+                const len = std.unicode.utf8Encode(cp, &buf) catch 0;
+                try out.appendSlice(rt.mem, buf[0..len]);
+            }
+        }
+
+        return rt.newStringIn(out.items, recv.encodingIndex());
+    }
+
+    fn expandTrPattern(mem: std.mem.Allocator, s: []const u8, out: *std.ArrayList(u21)) !void {
+        const utf8_view = std.unicode.Utf8View.init(s) catch {
+            for (s) |b| try out.append(mem, b);
+            return;
+        };
+        var cps: std.ArrayList(u21) = .empty;
+        defer cps.deinit(mem);
+        var it = utf8_view.iterator();
+        while (it.nextCodepoint()) |cp| try cps.append(mem, cp);
+
+        var i: usize = 0;
+        const n = cps.items.len;
+        while (i < n) {
+            if (i + 2 < n and cps.items[i + 1] == '-') {
+                const start_c = cps.items[i];
+                const end_c = cps.items[i + 2];
+                if (start_c <= end_c) {
+                    var c = start_c;
+                    while (c <= end_c) : (c += 1) {
+                        try out.append(mem, c);
+                    }
+                }
+                i += 3;
+            } else {
+                try out.append(mem, cps.items[i]);
+                i += 1;
+            }
+        }
     }
 
     /// `String#sub` and `#gsub`. Only the two-argument form: the block and Hash
@@ -662,6 +755,14 @@ pub const RString = struct {
             return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 2)", .{args.len});
         }
         return regexp.subst(rt, recv, args[0], args[1], global);
+    }
+
+    pub fn builtinStrSub(rt: *Runtime, recv: Value, pat: Value, repl: Value) Error!Value {
+        return regexp.subst(rt, recv, pat, repl, false);
+    }
+
+    pub fn builtinStrGsub(rt: *Runtime, recv: Value, pat: Value, repl: Value) Error!Value {
+        return regexp.subst(rt, recv, pat, repl, true);
     }
 
     fn strScan(rt: *Runtime, recv: Value, arg: Value) Error!Value {

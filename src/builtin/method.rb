@@ -1,4 +1,9 @@
 class Method
+  def to_proc
+    m = self
+    proc { |*args, &block| m.call(*args, &block) }
+  end
+
   def to_s
     klass = Primitive.rb_method_klass(self)
     owner = Primitive.rb_method_body_owner(self)

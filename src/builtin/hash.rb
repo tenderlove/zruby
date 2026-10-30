@@ -15,6 +15,21 @@ class Hash
     size.equal? 0
   end
 
+  def fetch key, *default
+    if default.length > 1
+      raise ArgumentError, "wrong number of arguments (given #{default.length + 1}, expected 1..2)"
+    end
+    if key? key
+      self[key]
+    elsif block_given?
+      yield key
+    elsif default.length > 0
+      default[0]
+    else
+      raise KeyError, "key not found: #{key.inspect}"
+    end
+  end
+
   # Every live entry in insertion order. The cursor is `RHash.Iterator` with its
   # state — index, entry bound, rebuild count — in the three locals below, so a
   # collection during the block moves nothing this loop is holding.

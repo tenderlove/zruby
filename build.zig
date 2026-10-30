@@ -138,6 +138,27 @@ fn rbconfigSource(b: *std.Build, target: std.Build.ResolvedTarget, platform: Rub
         \\  CONFIG["CC"] = {[cc]s}
         \\  CONFIG["CPP"] = {[cpp]s}
         \\  CONFIG["CXX"] = {[cxx]s}
+        \\  CONFIG["CFLAGS"] = ""
+        \\  CONFIG["CXXFLAGS"] = ""
+        \\  CONFIG["ARCH_FLAG"] = ""
+        \\  CONFIG["CPPFLAGS"] = ""
+        \\  CONFIG["LDFLAGS"] = ""
+        \\  CONFIG["DLDFLAGS"] = ""
+        \\  CONFIG["LIBEXT"] = "a"
+        \\  CONFIG["OBJEXT"] = "o"
+        \\  CONFIG["LIBS"] = ""
+        \\  CONFIG["DLDLIBS"] = ""
+        \\  CONFIG["warnflags"] = ""
+        \\  CONFIG["CC_WRAPPER"] = ""
+        \\  CONFIG["ENABLE_SHARED"] = "no"
+        \\  CONFIG["LIBRUBY_A"] = ""
+        \\  CONFIG["LIBRUBY"] = ""
+        \\  CONFIG["LIBRUBYARG"] = ""
+        \\  CONFIG["LIBRUBYARG_SHARED"] = ""
+        \\  CONFIG["LIBRUBYARG_STATIC"] = ""
+        \\  CONFIG["libdirname"] = "libdir"
+        \\  CONFIG["RUBY_SO_NAME"] = "zruby"
+        \\  CONFIG["hdrdir"] = CONFIG["rubyhdrdir"]
         \\
         \\  MAKEFILE_CONFIG = {{}}
         \\  CONFIG.each do |k, v|
@@ -145,21 +166,7 @@ fn rbconfigSource(b: *std.Build, target: std.Build.ResolvedTarget, platform: Rub
         \\  end
         \\
         \\  def RbConfig.expand val, config = CONFIG
-        \\    newval = val.gsub(/\$\$|\$\(([^()]+)\)|\$\{{([^\{{}}]+)\}}/) do
-        \\      var = $&
-        \\      if !(v = $1 || $2)
-        \\        '$'
-        \\      elsif (key = config[v[/\A[^:]+(?=(?::(.*?)=(.*))?\z)/]])
-        \\        pat, sub = $1, $2
-        \\        config[v] = false
-        \\        config[v] = RbConfig.expand(key, config)
-        \\        key = key.gsub(/#{{Regexp.quote(pat)}}(?=\s|\z)/) {{ sub }} if pat
-        \\        key
-        \\      else
-        \\        var
-        \\      end
-        \\    end
-        \\    val.replace(newval) unless newval == val
+        \\    return val unless val.is_a?(String) && (val.include?('$(') || val.include?('${{'))
         \\    val
         \\  end
         \\

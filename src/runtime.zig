@@ -103,6 +103,11 @@ fn mainToS(rt: *Runtime, _: Value) Error!Value {
     return rt.newString("main");
 }
 
+fn mainInclude(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+    _ = try RClass.modInclude(rt, rt.cObject, args);
+    return recv;
+}
+
 pub fn methodMissingDefault(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
     if (args.len == 0 or !args[0].isSymbol()) return rt.raiseWith(rt.eArgumentError, "no method name given");
     return rt.raiseNoMethod(recv, args[0].toSymbolId());
@@ -487,6 +492,7 @@ pub const Runtime = struct {
         // CRuby aliases `inspect` to `to_s` here. With no alias mechanism yet, both
         // names on one function is the same thing observably.
         try self.defineMethod(meta.get(), "inspect", mainToS);
+        try self.definePrivateMethod(meta.get(), "include", mainInclude);
     }
 
     fn initFileConstants(self: *Runtime) !void {
@@ -501,13 +507,17 @@ pub const Runtime = struct {
         if (builtin.os.tag == .windows) {
             const alt = scope.holdRef(try self.newFrozenString("\\"));
             const path_sep = scope.holdRef(try self.newFrozenString(";"));
+            const null_file = scope.holdRef(try self.newFrozenString("NUL"));
             try self.constSet(f.get(), try self.intern("ALT_SEPARATOR"), alt.get());
             try self.constSet(f.get(), try self.intern("PATH_SEPARATOR"), path_sep.get());
+            try self.constSet(f.get(), try self.intern("NULL"), null_file.get());
             try self.constSet(f.get(), try self.intern("FNM_SYSCASE"), Value.fromInt(8));
         } else {
             const path_sep = scope.holdRef(try self.newFrozenString(":"));
+            const null_file = scope.holdRef(try self.newFrozenString("/dev/null"));
             try self.constSet(f.get(), try self.intern("ALT_SEPARATOR"), .qnil);
             try self.constSet(f.get(), try self.intern("PATH_SEPARATOR"), path_sep.get());
+            try self.constSet(f.get(), try self.intern("NULL"), null_file.get());
             try self.constSet(f.get(), try self.intern("FNM_SYSCASE"), Value.fromInt(0));
         }
     }
@@ -1105,10 +1115,10 @@ pub const Runtime = struct {
         try self.methodTableSet(cls.get(), id, entry.get());
     }
 
-    /// A builtin class, or a singleton the compiler can see past (see `exactlyTyped`).
+    /// A builtin class.
     fn sealedClass(class: Value) bool {
         const cls = class.cast(RClass);
-        return cls.builtin or exactlyTyped(cls.attached);
+        return cls.builtin;
     }
 
     /// The compiler can know a literal is exactly an instance of its class, so a

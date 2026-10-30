@@ -130,6 +130,8 @@ pub const table = [_]Builtin{
     Builtin.of("rb_file_dirname", load.builtinFileDirname, .top),
     Builtin.of("rb_file_basename", load.builtinFileBasename, .top),
     Builtin.of("rb_file_expand_path", load.builtinFileExpandPath, .top),
+    Builtin.of("rb_str_sub", @import("string.zig").RString.builtinStrSub, .top),
+    Builtin.of("rb_str_gsub", @import("string.zig").RString.builtinStrGsub, .top),
     Builtin.of("rb_respond_to", RObject.objRespondTo, .top),
     Builtin.of("rb_exc_rescuable_p", excRescuable, .initMany(&.{ .true_, .false_ })).leaf(),
     Builtin.of("rb_errinfo_visible", errinfoVisible, .top).leaf(),

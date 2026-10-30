@@ -309,7 +309,7 @@ pub const RClass = struct {
     }
 
     /// `Module#include`
-    fn modInclude(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+    pub fn modInclude(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
         if (!recv.isClass() and !recv.isModule()) {
             return rt.raiseWith(rt.eTypeError, "the receiver is not a class or module");
         }
@@ -498,6 +498,50 @@ pub const RClass = struct {
 
     fn modProtectedInstanceMethods(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
         return collectInstanceMethods(rt, recv, args, .protected);
+    }
+
+    fn checkMethodDefined(rt: *Runtime, recv: Value, args: []const Value, comptime filter: MethodFilter) Error!Value {
+        if (args.len < 1 or args.len > 3) return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 1..3)", .{args.len});
+        const id = try rt.nameArgToId(args[0]);
+        const inherit = args.len < 2 or args[1].isTruthy();
+        const include_all = args.len >= 3 and args[2].isTruthy();
+
+        var c = recv;
+        while (c.isHeapObject()) : (c = c.cast(RClass).super) {
+            const mt = c.resolveIClass().cast(RClass).method_table;
+            if (mt.isHeapObject()) {
+                if (mt.cast(IdTable).get(id)) |mv| {
+                    if (mv.isHeapObject()) {
+                        const visi = mv.cast(RMethod).visibility;
+                        const ok = switch (filter) {
+                            .instance => if (include_all) true else visi != .private,
+                            .private => visi == .private,
+                            .public => visi == .public,
+                            .protected => visi == .protected,
+                        };
+                        return Value.fromBool(ok);
+                    }
+                }
+            }
+            if (!inherit) break;
+        }
+        return Value.qfalse;
+    }
+
+    fn modMethodDefined(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        return checkMethodDefined(rt, recv, args, .instance);
+    }
+
+    fn modPublicMethodDefined(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        return checkMethodDefined(rt, recv, args, .public);
+    }
+
+    fn modPrivateMethodDefined(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        return checkMethodDefined(rt, recv, args, .private);
+    }
+
+    fn modProtectedMethodDefined(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
+        return checkMethodDefined(rt, recv, args, .protected);
     }
 
     pub fn objSingletonMethods(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
@@ -987,6 +1031,10 @@ pub const RClass = struct {
         try rt.defineMethod(rt.cModule, "private_instance_methods", modPrivateInstanceMethods);
         try rt.defineMethod(rt.cModule, "public_instance_methods", modPublicInstanceMethods);
         try rt.defineMethod(rt.cModule, "protected_instance_methods", modProtectedInstanceMethods);
+        try rt.defineMethod(rt.cModule, "method_defined?", modMethodDefined);
+        try rt.defineMethod(rt.cModule, "public_method_defined?", modPublicMethodDefined);
+        try rt.defineMethod(rt.cModule, "private_method_defined?", modPrivateMethodDefined);
+        try rt.defineMethod(rt.cModule, "protected_method_defined?", modProtectedMethodDefined);
         try rt.defineMethod(rt.cModule, "to_s", modToS);
         try rt.defineMethod(rt.cModule, "inspect", modToS);
         try rt.defineMethod(rt.cModule, "attr_reader", modAttrReader);

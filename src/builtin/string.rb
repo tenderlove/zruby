@@ -37,6 +37,39 @@ class String
     self
   end
 
+  def sub pattern, replacement = nil
+    if block_given?
+      pat = pattern.is_a?(Regexp) ? pattern : Regexp.new(Regexp.escape(pattern.to_s))
+      m = pat.match self
+      return dup unless m
+      m.pre_match + yield(m[0]).to_s + m.post_match
+    else
+      raise ArgumentError, "wrong number of arguments (given 1, expected 2)" if replacement.nil?
+      Primitive.rb_str_sub self, pattern, replacement
+    end
+  end
+
+  def gsub pattern, replacement = nil
+    if block_given?
+      pat = pattern.is_a?(Regexp) ? pattern : Regexp.new(Regexp.escape(pattern.to_s))
+      out = +""
+      rest = self
+      while (m = pat.match(rest))
+        out << m.pre_match << yield(m[0]).to_s
+        rest = m.post_match
+        break if m[0].empty? && rest.empty?
+        if m[0].empty? && !rest.empty?
+          out << rest[0]
+          rest = rest[1..-1] || ""
+        end
+      end
+      out << rest
+    else
+      raise ArgumentError, "wrong number of arguments (given 1, expected 2)" if replacement.nil?
+      Primitive.rb_str_gsub self, pattern, replacement
+    end
+  end
+
   #: () ?{ (String) -> void } -> String
   def each_char
     off = 0

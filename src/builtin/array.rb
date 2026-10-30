@@ -232,6 +232,32 @@ class Array
     out
   end
 
+  #: (untyped) -> Array?
+  def assoc key
+    i = 0
+    while i < length
+      item = self[i]
+      if item.is_a?(Array) && item.length > 0 && item[0] == key
+        return item
+      end
+      i = i.saturating_succ
+    end
+    nil
+  end
+
+  #: (untyped) -> Array?
+  def rassoc value
+    i = 0
+    while i < length
+      item = self[i]
+      if item.is_a?(Array) && item.length > 1 && item[1] == value
+        return item
+      end
+      i = i.saturating_succ
+    end
+    nil
+  end
+
   # Gathered first, so `a.concat(a, a)` appends `a` as it was before the call.
   #: (*Array) -> Array
   def concat *others
