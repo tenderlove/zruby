@@ -726,6 +726,20 @@ pub const RClass = struct {
         return cls.get();
     }
 
+    /// `Module#const_missing`, the default: the NameError for a constant nothing
+    /// defines, or for a private one reached from outside.
+    fn modConstMissing(rt: *Runtime, recv: Value, name: Value) Error!Value {
+        // Interning a String name can allocate, so the root is read after it.
+        const id = try rt.nameArgToId(name);
+        const ref = rt.vm.ec.private_const_ref;
+        rt.vm.ec.private_const_ref = .qnil;
+        var buf: [128]u8 = undefined;
+        if (!ref.isNil()) return rt.raisef(rt.eNameError, "private constant {s}::{s} referenced", .{ ref.cast(RClass).class2name(&buf), rt.id2name(id) });
+        const path = recv.cast(RClass).class2name(&buf);
+        if (recv == rt.cObject) return rt.raisef(rt.eNameError, "uninitialized constant {s}", .{rt.id2name(id)});
+        return rt.raisef(rt.eNameError, "uninitialized constant {s}::{s}", .{ path, rt.id2name(id) });
+    }
+
     fn modRemoveMethod(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
         const scope = rt.newScope();
         defer scope.release();
@@ -1043,6 +1057,7 @@ pub const RClass = struct {
         try rt.defineMethod(rt.cModule, "alias_method", modAliasMethod);
         try rt.defineMethod(rt.cModule, "undef_method", modUndefMethod);
         try rt.definePrivateMethod(rt.cModule, "remove_method", modRemoveMethod);
+        try rt.defineMethod(rt.cModule, "const_missing", modConstMissing);
         try rt.defineMethod(rt.cModule, "private", modPrivate);
         try rt.defineMethod(rt.cModule, "public", modPublic);
         try rt.defineMethod(rt.cModule, "protected", modProtected);
@@ -2128,4 +2143,77 @@ test "instance_methods lists public and protected methods, hiding what a subclas
         \\ all.include?(:inspect)].inspect
     );
     try testing.expectEqualStrings("[3, true, [:e], false, false, false, true, true, true]", v.cast(RString).slice());
+}
+
+test "a constant lookup that misses calls const_missing, on the lexical class or the scoped module" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\$i = 0
+        \\class C; def self.const_missing(name) = $i += 1; end
+        \\3.times { C::FOO }
+        \\class E; def self.const_missing(n) = [n, self]; end
+        \\class F < E; end
+        \\class Container
+        \\  CONST = 1
+        \\  def const = CONST
+        \\  def self.const_missing(name) = "missing"
+        \\  remove_const :CONST
+        \\end
+        \\class Hidden
+        \\  CONST = 1
+        \\  def self.const_missing(name) = "hidden"
+        \\  private_constant :CONST
+        \\end
+        \\module M
+        \\  Foo = 1
+        \\  Bar = 2
+        \\  @count = 0
+        \\  def self.const_missing(name) = (@count += 1) == 1 ? Foo : Bar
+        \\end
+        \\[$i, E::Hey, F::Hey, Container.new.const, Hidden::CONST, M::Baz, M::Baz].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[3, [:Hey, E], [:Hey, F], "missing", "hidden", 1, 2]
+    , v.cast(RString).slice());
+}
+
+test "the default const_missing names the module the lookup went through" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\def msg = yield rescue $!.message
+        \\class D; def q = Q; end
+        \\module Outer; module Inner; def self.x = Zzz; end; end
+        \\module P; X = 1; private_constant :X; end
+        \\class G; def self.const_missing(n) = super; end
+        \\[msg { Nope }, msg { D.new.q }, msg { Outer::Inner.x }, msg { Object::Undefd },
+        \\ msg { P::X }, msg { G::Abc }].inspect
+    );
+    try testing.expectEqualStrings(
+        \\["uninitialized constant Nope", "uninitialized constant D::Q", "uninitialized constant Outer::Inner::Zzz", "uninitialized constant Undefd", "private constant P::X referenced", "uninitialized constant G::Abc"]
+    , v.cast(RString).slice());
+}
+
+test "a const_missing that parks before its super still reports its own private miss" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // The other thread's miss lands while `P.const_missing` sleeps; with the private
+    // reference shared across threads it would clear main's.
+    const v = try vm.evalString(mem,
+        \\module P; X = 1; private_constant :X; def self.const_missing(n) = (sleep 0.01; super); end
+        \\module Q; def self.const_missing(n) = super; end
+        \\t = Thread.new { begin; Q::Missing; rescue NameError => e; e.message; end }
+        \\m = begin; P::X; rescue NameError => e; e.message; end
+        \\[m, t.value].inspect
+    );
+    try testing.expectEqualStrings(
+        \\["private constant P::X referenced", "uninitialized constant Q::Missing"]
+    , v.cast(RString).slice());
 }

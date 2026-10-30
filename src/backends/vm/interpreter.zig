@@ -140,6 +140,9 @@ pub const ExecutionContext = struct {
     pending_call_info: Value = Value.absent,
     pending_rest: Value = Value.absent,
     passed_block: Value = .qnil,
+    /// When the miss `const_missing` is being called for was a private constant
+    /// reached from outside, the module that defines it, which the default one names.
+    private_const_ref: Value = .qnil,
     handle_stack: HandleStack = .{},
     recursion_guard: std.ArrayList(RecursionEntry) = .empty,
     /// `$~` for the frames that have set it, by frame pointer, lowest first. Only an
@@ -1402,13 +1405,16 @@ pub const VM = struct {
         const prev = self.ec.stack[method_fp + frame_prev_fp];
         if (prev.isNil()) return null;
         const fp = self.rubyFrameAt(@intCast(prev.toInt())) orelse return null;
+        // Escaping allocates, which can move what the frame names, so the frame's
+        // other words are read after it.
+        const env = if (escape) try self.escapeFrame(fp) else self.ec.stack[fp + frame_env];
         const code = self.ec.stack[fp + frame_method];
         const ret_pc = self.frameCall(method_fp).pc;
         const pos = if (ret_pc == 0) null else method_mod.codeIseq(code).cast(RISeq).positionAt(ret_pc - 1);
         return .{
             .code = code,
             .block = self.ec.stack[fp + frame_block],
-            .env = if (escape) try self.escapeFrame(fp) else self.ec.stack[fp + frame_env],
+            .env = env,
             .line = if (pos) |p| p.line else null,
         };
     }

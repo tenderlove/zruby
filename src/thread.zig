@@ -308,6 +308,7 @@ pub const ThreadState = struct {
         if (self.ec.pending_rest.isHeapObject()) visit(ctx, &self.ec.pending_rest);
         // Live for the duration of a native call that inspects its passed block.
         if (self.ec.passed_block.isHeapObject()) visit(ctx, &self.ec.passed_block);
+        if (self.ec.private_const_ref.isHeapObject()) visit(ctx, &self.ec.private_const_ref);
         const hs = &self.ec.handle_stack;
         for (hs.handles[0..hs.len]) |*slot| {
             if (slot.isHeapObject()) visit(ctx, slot);

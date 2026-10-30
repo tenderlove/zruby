@@ -979,21 +979,29 @@ pub const Runtime = struct {
                     self.nameOfClassOf(owner.get()),
                 });
 
-            const hit = found orelse
-                return self.raisef(self.eNameError, "uninitialized constant {s}", .{self.symbols.nameOf(id)});
-            if (is_scoped and hit.private) {
-                var buf: [128]u8 = undefined;
-                return self.raisef(self.eNameError, "private constant {s}::{s} referenced", .{
-                    hit.owner.cast(RClass).class2name(&buf),
-                    self.symbols.nameOf(id),
-                });
-            }
+            const hit = found orelse return self.constMissing(owner.get(), id, Value.qnil);
+            if (is_scoped and hit.private) return self.constMissing(owner.get(), id, hit.owner);
             if (hit.value != Value.absent) return hit.value;
             // A settled load bound the constant or dropped the entry, so the next pass
             // makes progress.
-            if (!try self.autoloadConst(hit.owner, id))
-                return self.raisef(self.eNameError, "uninitialized constant {s}", .{self.symbols.nameOf(id)});
+            if (!try self.autoloadConst(hit.owner, id)) return self.constMissing(owner.get(), id, Value.qnil);
         }
+    }
+
+    /// A lookup of `id` through `owner` found nothing: ask `const_missing`, on the
+    /// innermost lexical class for a bare name, or the module a `::` path names.
+    fn constMissing(self: *Runtime, owner: Value, id: SymbolId, private_ref: Value) Error!Value {
+        const scope = self.newScope();
+        defer scope.release();
+        // Held across the intern, which can allocate.
+        const target = scope.holdRef(if (owner.isCref()) owner.cast(RCRef).lexical().crefClass() else owner);
+        const ref = scope.holdRef(private_ref);
+        const name = try self.intern("const_missing");
+        // On the thread's own context: a `const_missing` that parks before its
+        // `super` must not see another thread's miss.
+        self.vm.ec.private_const_ref = ref.get();
+        defer self.vm.ec.private_const_ref = .qnil;
+        return self.funcall(target.get(), name, &.{Value.fromSymbolId(id)});
     }
 
     /// Run the pending autoload for `id` on `owner`. true when that settled it: the

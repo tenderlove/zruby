@@ -188,8 +188,12 @@ pub const RException = struct {
             // empty message.
             0 => if (rt.errinfo.isHeapObject())
                 rt.errinfo
-            else
-                try RException.init(rt, rt.eRuntimeError, try rt.newString("")),
+            else blk: {
+                // The message first: making it can move the class, so the class is
+                // read only once nothing else allocates before `init` holds it.
+                const msg = try rt.newString("");
+                break :blk try RException.init(rt, rt.eRuntimeError, msg);
+            },
             1 => blk: {
                 const arg = args[0];
                 if (arg.isClass()) break :blk try instantiate(rt, arg, &.{});

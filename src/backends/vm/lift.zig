@@ -515,6 +515,32 @@ const Lifter = struct {
             if (result) |r| try self.write(b, lir.ret_scratch, r);
             try self.popRegs(b, insn.savedMask());
         }
+        switch (insn) {
+            .defsmethod, .defsclass => try self.demoteEverywhere(b, args[0]),
+            else => {},
+        }
+    }
+
+    /// An object that just took a singleton method may answer differently now, so
+    /// no fact about it may bind a later call statically. The compiler demotes the
+    /// local it named; the registers, slots and saved stack here are those locals,
+    /// so every one this block still has holding it is pointed at the demoted value.
+    fn demoteEverywhere(self: *Lifter, b: BlockMap.Id, recv: *Insn) !void {
+        const demoted = try self.scope.pushDemote(recv);
+        const defs = self.hir_blocks[b].defs.items;
+        for (self.vars) |v| {
+            const i = @intFromEnum(v);
+            if (i >= defs.len) continue;
+            const def = defs[i] orelse continue;
+            if (def.resolve() == recv) try self.writeVar(b, v, demoted);
+        }
+        // A `pushregs` around the definition saved it too, and the `popregs` after
+        // would put the old value back.
+        for (self.stack.items) |*saved| {
+            if (saved.*) |val| if (val.resolve() == recv) {
+                saved.* = demoted;
+            };
+        }
     }
 
     /// Undo a `pushregs`, whose lowest register went on first.
@@ -1192,6 +1218,40 @@ test "what a builtin's self was guarded as survives into the ISeq and back" {
         };
     }
     try testing.expectEqual(1, guards);
+}
+
+test "an object that takes a singleton method is demoted again when lifted" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+    const rt = vm.runtime();
+
+    // `a` is live across the definition, so it is saved and restored around it;
+    // the restored value is the one the call reads.
+    const top = try function_mod.compileScope(mem, "test", "a = []; def a.first = 42; a.first");
+    defer top.deinit();
+
+    const scope = rt.newScope();
+    defer scope.release();
+    const held = scope.holdRef(try interpreter.encode(mem, rt, top));
+
+    const back = try lift(mem, rt, held.get().cast(RISeq));
+    defer back.deinit();
+    var demotes: usize = 0;
+    var first: ?*Insn = null;
+    for (back.blockList()) |bb| {
+        var it = bb.instructionIter(.{});
+        while (it.next()) |insn| switch (insn.data) {
+            .demote => demotes += 1,
+            .call => |x| if (std.mem.eql(u8, x.name, "first")) {
+                first = insn;
+            },
+            else => {},
+        };
+    }
+    try testing.expectEqual(1, demotes);
+    // Bound to `Array#first`, it would skip the singleton method.
+    try testing.expectEqual(null, first.?.data.call.flags.static);
 }
 
 test "lifting a straight-line function" {

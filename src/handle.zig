@@ -131,7 +131,9 @@ test "a handle reads through its slot, so a relocation is visible to the holder"
     const moved = try proc.newString("moved");
     held.set(moved);
     try testing.expectEqual(moved, held.get());
-    try testing.expect(held.get() != v);
+    // By contents, not against `v`: under a compacting collector `v` is stale, and
+    // the cell `moved` was allocated in may be the one `v` still names.
+    try testing.expectEqualStrings("moved", held.get().cast(RString).slice());
 }
 
 test "release restores the mark, so nesting drops the inner scope only" {
