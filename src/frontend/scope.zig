@@ -798,6 +798,10 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .guardtype = .{ .in = in, .types = types } });
     }
 
+    pub fn pushDemote(self: *Scope, in: *Insn) !*Insn {
+        return try self.pushInsn(.{ .demote = .{ .in = in } });
+    }
+
 
     pub fn pushCheckDecl(self: *Scope, in: *Insn, types: TypeSet, class: ?*Insn) !*Insn {
         return try self.pushInsn(.{ .checkdecl = .{ .in = in, .types = types, .class = class } });

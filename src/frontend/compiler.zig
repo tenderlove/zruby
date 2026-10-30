@@ -934,6 +934,16 @@ pub const Compiler = struct {
 
         if (recv_op) |recv| {
             _ = try scope.pushDefinesMethod(recv, method_name, cref, method_cfg);
+            if (node.*.receiver) |recv_node| {
+                if (c.PM_NODE_TYPE(recv_node) == c.PM_LOCAL_VARIABLE_READ_NODE) {
+                    const lread: *const c.pm_local_variable_read_node_t = @ptrCast(@alignCast(recv_node));
+                    const demoted = try scope.pushDemote(recv);
+                    try cc.writeLocalAt(scope, lread.*.name, @intCast(lread.*.depth), demoted);
+                } else if (c.PM_NODE_TYPE(recv_node) == c.PM_SELF_NODE) {
+                    const demoted = try scope.pushDemote(recv);
+                    try scope.writeVariable(.self, scope.currentBlock(), demoted);
+                }
+            }
         } else {
             _ = try scope.pushDefineMethod(method_name, cref, method_cfg);
         }
@@ -5434,6 +5444,14 @@ pub const Compiler = struct {
         const body_cfg = try class_scope.cfg(self.allocator);
 
         const def_insn = try scope.pushDefineSingletonClass(singleton_of, cref, body_cfg);
+        if (c.PM_NODE_TYPE(node.*.expression) == c.PM_LOCAL_VARIABLE_READ_NODE) {
+            const lread: *const c.pm_local_variable_read_node_t = @ptrCast(@alignCast(node.*.expression));
+            const demoted = try scope.pushDemote(singleton_of);
+            try self.writeLocalAt(scope, lread.*.name, @intCast(lread.*.depth), demoted);
+        } else if (c.PM_NODE_TYPE(node.*.expression) == c.PM_SELF_NODE) {
+            const demoted = try scope.pushDemote(singleton_of);
+            try scope.writeVariable(.self, scope.currentBlock(), demoted);
+        }
         return try self.handleClassJump(scope, class_scope, def_insn);
     }
 

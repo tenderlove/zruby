@@ -544,12 +544,16 @@ pub const Function = struct {
         var ret: ?*Insn = null;
         var it = b.instructionIter(.{});
         while (it.next()) |insn| switch (insn.data) {
-            .phi, .guardtype => {},
+            .phi, .guardtype, .demote => {},
             .leave => |x| ret = x.in,
             else => return null,
         };
         var value = (ret orelse return null).resolve();
-        while (value.data == .guardtype) value = value.data.guardtype.in.resolve();
+        while (value.data == .guardtype or value.data == .demote) value = switch (value.data) {
+            .guardtype => |x| x.in.resolve(),
+            .demote => |x| x.in.resolve(),
+            else => unreachable,
+        };
         return value;
     }
 
@@ -1200,9 +1204,14 @@ pub const Function = struct {
         for (self.blocks) |bb| {
             var it = bb.instructionIter(.{});
             while (it.next()) |insn| {
-                if (insn.alias != null or insn.data != .guardtype) continue;
-                insn.alias = insn.data.guardtype.in.resolve();
-                dropped = true;
+                if (insn.alias != null) continue;
+                if (insn.data == .guardtype) {
+                    insn.alias = insn.data.guardtype.in.resolve();
+                    dropped = true;
+                } else if (insn.data == .demote) {
+                    insn.alias = insn.data.demote.in.resolve();
+                    dropped = true;
+                }
             }
         }
         if (!dropped) return;
@@ -1210,7 +1219,7 @@ pub const Function = struct {
         for (self.blocks) |bb| {
             var it = bb.instructionIter(.{});
             while (it.next()) |insn| {
-                if (insn.alias != null and insn.data == .guardtype) bb.removeInstruction(self.mem, insn);
+                if (insn.alias != null and (insn.data == .guardtype or insn.data == .demote)) bb.removeInstruction(self.mem, insn);
             }
         }
         self.insn_count = try numberInsns(self.blocks);
@@ -1271,6 +1280,7 @@ pub const Function = struct {
         while (true) switch (made.data) {
             .checkblock => |x| made = x.block.resolve(),
             .guardtype => |x| made = x.in.resolve(),
+            .demote => |x| made = x.in.resolve(),
             else => break,
         };
         if (made.data != .makeblock) return null;
@@ -1350,7 +1360,7 @@ pub const Function = struct {
                     .getiv, .setiv, .setclassiv, .get_constant, .set_constant, .loadi, .loadfloat, .loadstr, .loadbig,
                     .loadencoding, .loadregexp, .toregexp, .dup, .anytostring, .concatstring, .loadsym,
                     .loadnil, .loadtrue, .loadfalse, .loadfrozencore, .loadrootcbase, .loadcref, .loadblock, .block_given,
-                    .new_hash, .new_array, .newrange, .phi, .tst, .istype, .guardtype, .checktype, .checkcmp, .checkdecl,
+                    .new_hash, .new_array, .newrange, .phi, .tst, .istype, .guardtype, .demote, .checktype, .checkcmp, .checkdecl,
                     .gte, .gt, .lte, .lt, .not, .intern, .jump, .cond, .getclassiv
                     => {},
                 }
@@ -1388,6 +1398,7 @@ pub const Function = struct {
             .tst => |x| knownTruth(x.in, has_block),
             // The identity, whatever it proves.
             .guardtype => |x| knownTruth(x.in, has_block),
+            .demote => |x| knownTruth(x.in, has_block),
             .not => |x| if (knownTruth(x.in, has_block)) |t| !t else null,
             else => null,
         };

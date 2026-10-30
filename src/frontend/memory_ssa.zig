@@ -456,6 +456,7 @@ fn storeTarget(insn: *Insn) ?StoreTarget {
         .eql,
         .istype,
         .guardtype,
+        .demote,
         .checktype,
         .checkcmp,
         .checkdecl,

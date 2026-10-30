@@ -238,7 +238,6 @@ test "a builtin method can't be redefined unless ZRUBY_ALLOW_REDEF is set" {
         "def puts(x) = nil",
         "class Array; alias_method :size, :first; end",
         "module M; def frozen? = false; end; String.include(M)",
-        "a = []; def a.first = 0",
     }) |src| {
         _ = try vm.expectRaises(mem, vm.eRuntimeError(), src);
     }
@@ -261,7 +260,9 @@ test "a sealed builtin still takes new methods, and a user subclass still overri
         \\String.include(M)
         \\o = Object.new
         \\def o.to_s = "o"
-        \\shout("hi") == "HI!" && S.new.length == 99 && "x".extra == 1 && o.to_s == "o" && (1 < 2) == true
+        \\a = []
+        \\def a.first = 42
+        \\shout("hi") == "HI!" && S.new.length == 99 && "x".extra == 1 && o.to_s == "o" && (1 < 2) == true && a.first == 42
     ));
 }
 

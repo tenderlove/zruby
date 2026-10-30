@@ -124,6 +124,7 @@ pub const InstructionName = enum {
     tst,
     istype,
     guardtype,
+    demote,
     checktype,
     checkcmp,
     checkdecl,
@@ -590,6 +591,10 @@ pub const Instruction = union(InstructionName) {
         types: TypeSet,
     },
 
+    demote: struct {
+        in: *Insn,
+    },
+
     /// A `guardtype` that raises instead of asserting: `TypeError: no implicit
     /// conversion of X into Y` on a miss — `Primitive.coerce_to`.
     checktype: struct {
@@ -767,6 +772,7 @@ pub const Instruction = union(InstructionName) {
             .not,
             .istype,
             .guardtype,
+            .demote,
             .fixsign,
             .loadstr,
             .loadbig,

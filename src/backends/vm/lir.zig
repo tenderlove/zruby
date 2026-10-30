@@ -1203,7 +1203,7 @@ const LirAssembler = struct {
                 .types = x.types,
             } }),
             // `dropGuards` took every one out before register allocation.
-            .guardtype => unreachable,
+            .guardtype, .demote => unreachable,
             .checktype => |x| try self.append(mem, insn, .{ .checktype = .{
                 .dst = site.write(insn),
                 .src = try site.read(x.in),

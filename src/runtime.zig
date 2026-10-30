@@ -1121,16 +1121,6 @@ pub const Runtime = struct {
         return cls.builtin;
     }
 
-    /// The compiler can know a literal is exactly an instance of its class, so a
-    /// singleton on one can't shadow a builtin either.
-    fn exactlyTyped(v: Value) bool {
-        if (!v.isHeapObject()) return false;
-        return switch (v.header().bits.layout) {
-            .string, .array, .hash, .range, .regexp => true,
-            else => false,
-        };
-    }
-
     const RedefinitionError = struct {
         kind: enum { builtin, frozen, final },
         class: Value,
