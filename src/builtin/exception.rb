@@ -1,4 +1,27 @@
 class Exception
+  class << self
+    private
+
+    # What `Thread#raise` and `Fiber#raise` deliver for `args`: `Kernel#raise`'s
+    # rules, except that no arguments is a fresh RuntimeError.
+    #: (Array) -> Exception
+    def from_raise_args args
+      exc = if args.empty?
+        RuntimeError.new("")
+      elsif args.size == 1 && args[0].is_a?(String)
+        RuntimeError.new(args[0])
+      elsif args.size == 1 && args[0].is_a?(Exception)
+        args[0]
+      elsif args.size <= 2 && args[0].is_a?(Class)
+        args[0].new(*args[1, 1])
+      else
+        ::Kernel.raise TypeError, "exception class/object expected"
+      end
+      ::Kernel.raise TypeError, "exception object expected" unless exc.is_a?(Exception)
+      exc
+    end
+  end
+
   #: () -> String
   def inspect
     name = self.class.to_s

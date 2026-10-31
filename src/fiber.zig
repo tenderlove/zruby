@@ -11,6 +11,7 @@ const Runtime = runtime.Runtime;
 const Error = runtime.Error;
 const RArray = @import("array.zig").RArray;
 const ThreadState = @import("thread.zig").ThreadState;
+const RThread = @import("thread.zig").RThread;
 
 /// A coroutine and the Ruby execution state that runs on it: its own C stack, value
 /// stack and `ExecutionContext`. Every thread has a root one; Ruby `Fiber`s add more.
@@ -170,6 +171,8 @@ pub const RFiber = struct {
     state: ?*FiberState = null,
     status: Status = .created,
     root: bool = false,
+    /// Being ended by `Fiber#kill`: the kill unwinding it ends it quietly.
+    killed: bool = false,
     thread: Value,
     /// A `Proc` taking the first resume's arguments as one Array.
     body: Value = .qnil,
@@ -279,15 +282,81 @@ pub const RFiber = struct {
 
     /// `Primitive.rb_fiber_resume(fiber, args)`, `args` an Array.
     pub fn resumePrimitive(rt: *Runtime, recv: Value, args: Value) Error!Value {
+        return resumeFiber(rt, recv, args, .value);
+    }
+
+    /// `Primitive.rb_fiber_raise(fiber, exc)`: resume it with `exc` raised from its
+    /// `Fiber.yield`, or raise it here when it is the running fiber.
+    pub fn raisePrimitive(rt: *Runtime, recv: Value, exc: Value) Error!Value {
+        _ = try castFiber(rt, recv);
+        if (recv == try current(rt, currentThreadState(rt))) {
+            rt.errinfo = exc;
+            return error.RubyException;
+        }
+        return resumeFiber(rt, recv, exc, .raise);
+    }
+
+    /// `Primitive.rb_fiber_kill(fiber)`: unwind it, its `ensure`s run. Not for the
+    /// running thread's root fiber, which ends the thread instead.
+    pub fn killPrimitive(rt: *Runtime, recv: Value) Error!Value {
+        const f = try castFiber(rt, recv);
+        if (f.status == .terminated) return Value.qnil;
+        if (f.status == .created) {
+            f.status = .terminated;
+            return Value.qnil;
+        }
+        const scope = rt.newScope();
+        defer scope.release();
+        const target = scope.holdRef(recv);
+        const me = try current(rt, currentThreadState(rt));
+        if (target.get() == me) {
+            target.get().cast(Self).killed = true;
+            return rt.raiseKill();
+        }
+        // The kill carrier, made without leaving it in flight here.
+        const saved = scope.holdRef(rt.errinfo);
+        _ = rt.raiseKill() catch {};
+        const kill = scope.holdRef(rt.errinfo);
+        rt.errinfo = saved.get();
+        target.get().cast(Self).killed = true;
+        _ = try resumeFiber(rt, target.get(), kill.get(), .kill);
+        return Value.qnil;
+    }
+
+    /// `Primitive.rb_fiber_root(fiber)`: whether it is a thread's root fiber.
+    pub fn rootPrimitive(rt: *Runtime, recv: Value) Error!Value {
+        return Value.fromBool((try castFiber(rt, recv)).root);
+    }
+
+    /// `Primitive.rb_fiber_backtrace(fiber)`: its frames, none before it starts or
+    /// once it ends.
+    pub fn backtracePrimitive(rt: *Runtime, recv: Value) Error!Value {
+        const f = try castFiber(rt, recv);
+        const ec: *ExecutionContext = if (f.root) blk: {
+            const ts = f.thread.cast(RThread).state orelse return RArray.init(rt, 0, rt.cArray);
+            break :blk &ts.root_fiber.ec;
+        } else blk: {
+            const s = f.state orelse return RArray.init(rt, 0, rt.cArray);
+            break :blk &s.ec;
+        };
+        return RThread.backtraceOf(rt, ec);
+    }
+
+    const Delivery = enum { value, raise, kill };
+
+    /// Switch to `recv`, handing it `payload`: resume arguments, or an exception to
+    /// raise from where it waits.
+    fn resumeFiber(rt: *Runtime, recv: Value, payload: Value, how: Delivery) Error!Value {
         const ts = currentThreadState(rt);
         const scope = rt.newScope();
         defer scope.release();
         const target = scope.holdRef(recv);
-        const argv = scope.holdRef(args);
+        const argv = scope.holdRef(payload);
         const me = scope.holdRef(try current(rt, ts));
 
         var f = try castFiber(rt, target.get());
         if (!f.root and f.body == Value.qnil) return rt.raiseWith(rt.eFiberError, "uninitialized fiber");
+        if (how == .raise and f.status == .created) return rt.raiseWith(rt.eFiberError, "cannot raise exception on unborn fiber");
         if (f.status == .terminated) return rt.raiseWith(rt.eFiberError, "attempt to resume a terminated fiber");
         if (target.get() == me.get()) return rt.raiseWith(rt.eFiberError, "attempt to resume the current fiber");
         if (f.prev != Value.qnil) return rt.raiseWith(rt.eFiberError, "attempt to resume a resumed fiber (double resume)");
@@ -299,8 +368,11 @@ pub const RFiber = struct {
             f = target.get().cast(Self);
             f.state = s;
             ts.transfer = argv.get();
-        } else {
+        } else if (how == .value) {
             ts.transfer = pack(argv.get());
+        } else {
+            ts.transfer = argv.get();
+            ts.transfer_error = error.RubyException;
         }
         rt.heap.writeRef(target.get(), &f.prev, me.get());
         rt.heap.writeRef(me.get(), &me.get().cast(Self).resuming, target.get());
@@ -398,7 +470,9 @@ pub const RFiber = struct {
         rt.errinfo = .qnil;
         if (runBody(rt, ts)) |r| {
             ts.transfer = r;
-        } else |e| {
+        } else |e| if (e == error.RubyException and rt.errinfo.classOf() == rt.cThreadKill and ts.fiber_obj.cast(Self).killed) {
+            ts.transfer = .qnil;
+        } else {
             // A break or return only targets frames on its own fiber: a block reaches
             // another fiber as a Proc, and making one moves every env it can reach to
             // the heap, which no frame here matches.
@@ -662,5 +736,75 @@ test "a yield inside a fiber runs the method's block, which can't break or retur
         \\  viaf { next 5 },
         \\  try { catch(:t) { Fiber.new { throw :t, 7 }.resume } },
         \\].inspect
+    );
+}
+
+test "Fiber#raise raises at the fiber's Fiber.yield" {
+    try expectInspect(
+        \\[1, 2, [ArgumentError, "boom"], [FiberError, "cannot raise exception on unborn fiber"], [RuntimeError, "uncaught", false], [RuntimeError, "self"], [IndexError, "IndexError"]]
+    ,
+        \\def try
+        \\  yield
+        \\rescue Exception => e
+        \\  [e.class, e.message]
+        \\end
+        \\caught = nil
+        \\f = Fiber.new do
+        \\  begin
+        \\    Fiber.yield 1
+        \\  rescue => e
+        \\    caught = [e.class, e.message]
+        \\    Fiber.yield 2
+        \\  end
+        \\end
+        \\g = Fiber.new { Fiber.yield }
+        \\g.resume
+        \\k = Fiber.new { Fiber.yield }
+        \\k.resume
+        \\[
+        \\  f.resume,
+        \\  f.raise(ArgumentError, "boom"),
+        \\  caught,
+        \\  try { Fiber.new {}.raise "x" },
+        \\  try { g.raise(RuntimeError.new("uncaught")) } + [g.alive?],
+        \\  try { Fiber.current.raise "self" },
+        \\  try { k.raise(IndexError) },
+        \\].inspect
+    );
+}
+
+test "Fiber#kill unwinds the fiber through its ensures, past any rescue" {
+    try expectInspect(
+        \\[true, false, [:ensure], false, nil, false, nil]
+    ,
+        \\log = []
+        \\f = Fiber.new do
+        \\  begin
+        \\    Fiber.yield
+        \\  rescue Exception
+        \\    log << :rescued
+        \\  ensure
+        \\    log << :ensure
+        \\  end
+        \\  log << :after
+        \\end
+        \\f.resume
+        \\killed = f.kill.equal?(f)
+        \\me = Fiber.new { Fiber.current.kill; :not_reached }
+        \\[killed, f.alive?, log, Fiber.new { :x }.kill.alive?, me.resume, me.alive?,
+        \\ Thread.new { Fiber.current.kill; :x }.value].inspect
+    );
+}
+
+test "Fiber#backtrace lists a suspended fiber's frames" {
+    try expectInspect("[[], true, true, []]",
+        \\def deep = Fiber.yield
+        \\f = Fiber.new { deep }
+        \\before = f.backtrace
+        \\f.resume
+        \\bt = f.backtrace
+        \\done = Fiber.new {}
+        \\done.resume
+        \\[before, bt.any? { |l| l.include?("deep") }, f.backtrace(1).size == bt.size - 1, done.backtrace].inspect
     );
 }

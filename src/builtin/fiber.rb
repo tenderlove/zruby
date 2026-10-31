@@ -20,6 +20,29 @@ class Fiber
     Primitive.rb_fiber_current
   end
 
+  #: (*untyped) -> untyped
+  def raise *args
+    Primitive.rb_fiber_raise(self, Primitive.send(Exception, :from_raise_args, args))
+  end
+
+  # Unwinds the fiber, running its `ensure`s. A thread's running root fiber ends
+  # the thread.
+  #: () -> Fiber
+  def kill
+    if Primitive.rb_fiber_root(self) && equal?(Fiber.current)
+      Thread.current.kill
+    else
+      Primitive.rb_fiber_kill(self)
+    end
+    self
+  end
+
+  #: (?Integer, ?Integer?) -> Array
+  def backtrace start = 0, length = nil
+    bt = Primitive.rb_fiber_backtrace(self)
+    bt[start, length.nil? ? bt.size : length] || []
+  end
+
   #: () -> bool
   def alive?
     Primitive.rb_fiber_alive(self)

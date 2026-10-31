@@ -196,8 +196,12 @@ pub const RThread = struct {
         const th = try castThread(rt, recv);
         const ts = th.state orelse return Value.qnil;
         if (ts.status == .finished) return Value.qnil;
+        return backtraceOf(rt, ts.ec());
+    }
 
-        const infos = try interp.resolveStack(rt.mem, ts.ec());
+    /// The frames running on `ec`, innermost first, as `path:line:in 'name'` Strings.
+    pub fn backtraceOf(rt: *Runtime, ec: *ExecutionContext) Error!Value {
+        const infos = try interp.resolveStack(rt.mem, ec);
         defer rt.mem.free(infos);
 
         const scope = rt.newScope();

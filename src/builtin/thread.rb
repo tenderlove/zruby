@@ -93,19 +93,7 @@ class Thread
   # other methods here call `::Kernel.raise`.
   #: (*untyped) -> nil
   def raise *args
-    exc = if args.empty?
-      RuntimeError.new("")
-    elsif args.size == 1 && args[0].is_a?(String)
-      RuntimeError.new(args[0])
-    elsif args.size == 1 && args[0].is_a?(Exception)
-      args[0]
-    elsif args.size <= 2 && args[0].is_a?(Class)
-      args[0].new(*args[1, 1])
-    else
-      ::Kernel.raise TypeError, "exception class/object expected"
-    end
-    ::Kernel.raise TypeError, "exception object expected" unless exc.is_a?(Exception)
-    Primitive.rb_thread_raise(self, exc)
+    Primitive.rb_thread_raise(self, Primitive.send(Exception, :from_raise_args, args))
   end
 
   # "run" or "sleep" while alive; false once finished, nil if an exception ended it.
