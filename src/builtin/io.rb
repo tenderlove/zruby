@@ -108,7 +108,33 @@ class Object
   end
 end
 
+module Warning
+  #: (String, ?category: Symbol?) -> nil
+  def warn message, category: nil
+    $stderr.write message
+    nil
+  end
+
+  extend Warning
+end
+
 module Kernel
+  #: (*untyped, ?uplevel: Integer?, ?category: Symbol?) -> nil
+  def warn *msgs, uplevel: nil, category: nil
+    return nil if $VERBOSE.nil?
+    return nil if msgs.empty?
+
+    str = ""
+    msgs.each do |msg|
+      s = if Primitive.rb_builtin_is_string(msg) then msg else msg.to_s end
+      str += s
+      str += "\n" unless Primitive.rb_builtin_str_ends_with_nl(s)
+    end
+    ::Warning.warn str, category: category
+  end
+
+  module_function :warn
+
   #: (String) -> String
   def `(cmd)
     Primitive.rb_f_backquote(cmd)

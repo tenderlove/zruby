@@ -21,6 +21,7 @@ pub const Annotations = struct {
     params: []const Param = &.{},
     ret: ?Check = null,
     lock: Lock = .none,
+    warnings: []const []const u8 = &.{},
 };
 
 /// The parameter names a method type's positionals and keywords line up against.
@@ -36,6 +37,7 @@ pub const Error = error{OutOfMemory};
 /// `comments` are the method's leading comments with their `#`.
 pub fn read(arena: std.mem.Allocator, comments: []const []const u8, shape: Shape) Error!Annotations {
     var params: std.ArrayList(Param) = .empty;
+    var warnings: std.ArrayList([]const u8) = .empty;
     var ret: ?Check = null;
     var lock: Lock = .none;
     var method_types: usize = 0;
@@ -54,7 +56,7 @@ pub fn read(arena: std.mem.Allocator, comments: []const []const u8, shape: Shape
 
         const src = try arena.dupeSentinel(u8, body, 0);
         const parser = c.rbs_parser_new(c.rbs_string_new(src.ptr, src.ptr + src.len), c.RBS_ENCODING_UTF_8_ENTRY, 0, @intCast(src.len)) orelse {
-            std.log.warn("the RBS parser would not start", .{});
+            try warnings.append(arena, "the RBS parser would not start");
             continue;
         };
         defer c.rbs_parser_free(parser);
@@ -62,12 +64,12 @@ pub fn read(arena: std.mem.Allocator, comments: []const []const u8, shape: Shape
         var annotation: ?*c.rbs_ast_ruby_annotations_t = null;
         _ = c.rbs_parse_inline_leading_annotation(parser, @ptrCast(&annotation));
         if (parser.*.@"error") |err| {
-            std.log.warn("bad RBS annotation `{s}`: {s}", .{ strip(body), std.mem.span(err.*.message) });
+            try warnings.append(arena, try std.fmt.allocPrint(arena, "bad RBS annotation `{s}`: {s}", .{ strip(body), std.mem.span(err.*.message) }));
             continue;
         }
 
         const node: *c.rbs_node_t = @ptrCast(annotation orelse continue);
-        const r: Reader = .{ .arena = arena, .src = src };
+        const r: Reader = .{ .arena = arena, .src = src, .warnings = &warnings };
         switch (node.type) {
             c.RBS_AST_RUBY_ANNOTATIONS_COLON_METHOD_TYPE_ANNOTATION => {
                 method_types += 1;
@@ -78,7 +80,7 @@ pub fn read(arena: std.mem.Allocator, comments: []const []const u8, shape: Shape
                 const a = as(c.rbs_ast_ruby_annotations_param_type_annotation_t, node);
                 const name = r.text(a.name_location);
                 if (!declares(shape, name)) {
-                    std.log.warn("`@rbs {s}:` names no parameter of this method", .{name});
+                    try warnings.append(arena, try std.fmt.allocPrint(arena, "`@rbs {s}:` names no parameter of this method", .{name}));
                     continue;
                 }
                 if (try r.check(a.param_type)) |ck| try params.append(arena, .{ .name = name, .check = ck });
@@ -96,7 +98,7 @@ pub fn read(arena: std.mem.Allocator, comments: []const []const u8, shape: Shape
         params.clearRetainingCapacity();
         ret = null;
     }
-    return .{ .params = params.items, .ret = ret, .lock = lock };
+    return .{ .params = params.items, .ret = ret, .lock = lock, .warnings = warnings.items };
 }
 
 /// `# @final` or `# @frozen`, a line of its own beside the method type, as Sorbet
@@ -136,6 +138,7 @@ fn as(comptime T: type, node: anytype) *T {
 const Reader = struct {
     arena: std.mem.Allocator,
     src: [:0]const u8,
+    warnings: *std.ArrayList([]const u8),
 
     fn text(self: Reader, range: c.rbs_location_range) []const u8 {
         return self.src[@intCast(range.start_byte)..@intCast(range.end_byte)];
@@ -154,7 +157,7 @@ const Reader = struct {
         };
         for (groups) |g| {
             if (g.list.length != g.names.len) {
-                std.log.warn("the method type has {d} {s} positionals and the method {d}", .{ g.list.length, g.what, g.names.len });
+                try self.warnings.append(self.arena, try std.fmt.allocPrint(self.arena, "the method type has {d} {s} positionals and the method {d}", .{ g.list.length, g.what, g.names.len }));
                 params.clearRetainingCapacity();
                 return;
             }
@@ -174,7 +177,7 @@ const Reader = struct {
             while (it) |kv| : (it = kv.*.next) {
                 const name = self.text(kv.*.key.*.location);
                 if (!declares(.{ .requireds = &.{}, .optionals = &.{}, .posts = &.{}, .keywords = shape.keywords }, name)) {
-                    std.log.warn("the method type has a keyword `{s}` the method does not", .{name});
+                    try self.warnings.append(self.arena, try std.fmt.allocPrint(self.arena, "the method type has a keyword `{s}` the method does not", .{name}));
                     params.clearRetainingCapacity();
                     return;
                 }
@@ -302,10 +305,18 @@ test "an annotation that disagrees with the method or has a syntax error is igno
     const shape: Shape = .{ .requireds = &.{"x"}, .optionals = &.{}, .posts = &.{}, .keywords = &.{} };
     const a1 = try read(arena.allocator(), &.{"#: (Integer, Integer) -> void"}, shape);
     try testing.expectEqual(0, a1.params.len);
+    try testing.expectEqual(1, a1.warnings.len);
+    try testing.expectEqualStrings("the method type has 2 required positionals and the method 1", a1.warnings[0]);
+
     const a2 = try read(arena.allocator(), &.{"# @rbs z: Integer"}, shape);
     try testing.expectEqual(0, a2.params.len);
+    try testing.expectEqual(1, a2.warnings.len);
+    try testing.expectEqualStrings("`@rbs z:` names no parameter of this method", a2.warnings[0]);
+
     const a3 = try read(arena.allocator(), &.{"#: (Integer -> void"}, shape);
     try testing.expectEqual(0, a3.params.len);
+    try testing.expectEqual(1, a3.warnings.len);
+    try testing.expectEqualStrings("bad RBS annotation `: (Integer -> void`: unexpected token for function parameter name", a3.warnings[0]);
 }
 
 test "@frozen and @final lines lock a method, and annotations don't" {

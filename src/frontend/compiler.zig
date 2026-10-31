@@ -34,6 +34,12 @@ const Final = struct {
     required: ?u16,
 };
 
+pub const Warning = struct {
+    path: []const u8,
+    line: i32,
+    message: []const u8,
+};
+
 pub const Compiler = struct {
     parser: *c.pm_parser_t,
     allocator: std.mem.Allocator,
@@ -48,6 +54,8 @@ pub const Compiler = struct {
     origins_owned: bool = true,
     /// Set with `error.SyntaxError`, in `allocator`.
     syntax_error: ?[]const u8 = null,
+
+    warnings: std.ArrayListUnmanaged(Warning) = .empty,
 
     /// The file being compiled
     file: source.FileId,
@@ -97,11 +105,17 @@ pub const Compiler = struct {
         const alloc = arena.allocator();
 
         var message: ?[]const u8 = null;
-        const cfg = compileCFGReporting(alloc, code, path, .{ .sealed = !rt.allow_redef, .frozen_string_literal = rt.frozen_string_literal }, &message) catch |err| switch (err) {
+        var warnings: std.ArrayList(Warning) = .empty;
+        const cfg = compileCFGReportingInternal(alloc, code, path, .{ .sealed = !rt.allow_redef, .frozen_string_literal = rt.frozen_string_literal }, &message, &warnings) catch |err| switch (err) {
             error.SyntaxError => return rt.raiseWith(rt.eSyntaxError, message.?),
             else => |e| return e,
         };
         defer cfg.deinit();
+
+        for (warnings.items) |w| {
+            try rt.warn(w.path, w.line, w.message);
+        }
+
         return try encodeRoot(arena.allocator(), rt, cfg);
     }
 
@@ -125,6 +139,10 @@ pub const Compiler = struct {
 
     /// `compileCFG`, leaving the text of an `error.SyntaxError` in `message`, in `alloc`.
     pub fn compileCFGReporting(alloc: std.mem.Allocator, code: []const u8, path: []const u8, opts: Options, message: *?[]const u8) !*Function {
+        return compileCFGReportingInternal(alloc, code, path, opts, message, null);
+    }
+
+    pub fn compileCFGReportingInternal(alloc: std.mem.Allocator, code: []const u8, path: []const u8, opts: Options, message: *?[]const u8, warnings_out: ?*std.ArrayList(Warning)) !*Function {
         const pm_opts = try prism.Options.init();
         defer pm_opts.deinit();
         pm_opts.line(1);
@@ -149,10 +167,15 @@ pub const Compiler = struct {
         cc.sealed = opts.sealed;
         cc.frozen_string_literal = opts.frozen_string_literal;
 
-        return cc.compile(&scope_node, null) catch |err| {
+        const res = cc.compile(&scope_node, null) catch |err| {
             if (err == error.SyntaxError) message.* = cc.syntax_error;
             return err;
         };
+        if (warnings_out) |out| {
+            try out.appendSlice(alloc, cc.warnings.items);
+            cc.warnings.clearRetainingCapacity();
+        }
+        return res;
     }
 
     /// A scope a run-time `eval` string sits in, which it reads locals out of.
@@ -219,6 +242,11 @@ pub const Compiler = struct {
             else => |e| return e,
         };
         defer cfg.deinit();
+
+        for (cc.warnings.items) |w| {
+            try rt.warn(w.path, w.line, w.message);
+        }
+
         return try encodeRoot(alloc, rt, cfg);
     }
 
@@ -268,6 +296,8 @@ pub const Compiler = struct {
         var finals = self.finals.keyIterator();
         while (finals.next()) |key| allocator.free(key.*);
         self.finals.deinit(allocator);
+        for (self.warnings.items) |w| allocator.free(w.message);
+        self.warnings.deinit(allocator);
         allocator.destroy(self);
     }
 
@@ -2782,6 +2812,14 @@ pub const Compiler = struct {
             const v = scope.paramVar(p.name).?;
             const val = try scope.readVariable(v, scope.currentBlock());
             try scope.writeVariable(v, scope.currentBlock(), try cc.checkDeclared(scope, val, p.check));
+        }
+        for (declared.warnings) |w| {
+            const line = prism.lineAt(cc.parser, def.*.base.location.start);
+            try cc.warnings.append(cc.allocator, .{
+                .path = cc.origins.sources.file(cc.file).path,
+                .line = line,
+                .message = try cc.allocator.dupe(u8, w),
+            });
         }
         scope.return_check = declared.ret;
         scope.lock = declared.lock;

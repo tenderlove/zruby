@@ -186,6 +186,7 @@ pub const Runtime = struct {
     eFiberError: Value = Value.absent,
     cTrueClass: Value = Value.absent,
     mKernel: Value = Value.absent,
+    mWarning: Value = Value.absent,
     mRubyVM: Value = Value.absent,
     frozen_core: Value = Value.absent,
 
@@ -393,6 +394,7 @@ pub const Runtime = struct {
         // it, so everything inherits from `Object` finds them.
         self.mKernel = try self.defineModule("Kernel");
         try self.includeModule(self.cObject, self.mKernel);
+        self.mWarning = try self.defineModule("Warning");
 
         try RObject.initialize(self);
         try RException.initialize(self);
@@ -1130,8 +1132,10 @@ pub const Runtime = struct {
     }
 
     /// A builtin class.
-    fn sealedClass(class: Value) bool {
+    fn sealedClass(self: *Runtime, class: Value) bool {
+        if (class == self.mWarning) return false;
         const cls = class.cast(RClass);
+        if (cls.attached == self.mWarning) return false;
         return cls.builtin;
     }
 
@@ -1151,7 +1155,7 @@ pub const Runtime = struct {
             .final
         else if (entry.lock == .frozen and entry.owner == class)
             .frozen
-        else if (entry.builtin and sealedClass(class))
+        else if (entry.builtin and self.sealedClass(class))
             .builtin
         else
             return null;
@@ -2129,6 +2133,43 @@ pub const Runtime = struct {
         const msg = std.fmt.allocPrint(self.mem, fmt, args) catch |err| return err;
         defer self.mem.free(msg);
         return self.raiseWith(class, msg);
+    }
+
+    pub fn warn(self: *Runtime, path: ?[]const u8, line: ?i32, message: []const u8) Error!void {
+        const v_id = try self.intern("$VERBOSE");
+        const verbose = self.globalGet(v_id);
+        if (verbose == Value.qnil) return;
+
+        const formatted = if (path) |p|
+            if (line) |l|
+                try std.fmt.allocPrint(self.mem, "{s}:{d}: warning: {s}\n", .{ p, l, message })
+            else
+                try std.fmt.allocPrint(self.mem, "{s}: warning: {s}\n", .{ p, message })
+        else
+            try std.fmt.allocPrint(self.mem, "warning: {s}\n", .{message});
+        defer self.mem.free(formatted);
+
+        const scope = self.newScope();
+        defer scope.release();
+
+        const str = scope.holdRef(try self.newString(formatted));
+        const warn_mod = self.mWarning;
+        if (warn_mod != Value.absent) {
+            _ = self.callRuby(warn_mod, "warn", &.{str.get()}) catch |err| switch (err) {
+                error.RubyException => self.errinfo = Value.qnil,
+                error.OutOfMemory => return error.OutOfMemory,
+                error.NotImplemented => {},
+            };
+        } else {
+            const stderr_val = self.globalGet(try self.intern("$stderr"));
+            if (stderr_val.isHeapObject()) {
+                _ = self.callRuby(stderr_val, "write", &.{str.get()}) catch |err| switch (err) {
+                    error.RubyException => self.errinfo = Value.qnil,
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.NotImplemented => {},
+                };
+            }
+        }
     }
 
     /// `NoMethodError` worded as CRuby words it, `prefix` naming the kind of miss. The

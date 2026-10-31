@@ -3721,6 +3721,44 @@ test "STDIN, STDOUT and STDERR are the objects the matching globals start as" {
     ));
 }
 
+test "Warning.warn and warn route through Warning.warn and can be intercepted" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\$w = []
+        \\def Warning.warn msg, category: nil
+        \\  $w << msg
+        \\end
+        \\warn "first", "second"
+        \\$w == ["first\nsecond\n"]
+    ));
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\$w.clear
+        \\$VERBOSE = nil
+        \\warn "silent"
+        \\$w.empty?
+    ));
+}
+
+test "RBS annotation warnings route through Warning.warn" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\$w = []
+        \\def Warning.warn msg, category: nil
+        \\  $w << msg
+        \\end
+        \\code = "class WarnTest\n#: (Integer, Integer) -> void\ndef f x; end\nend"
+        \\eval code
+        \\$w.size == 1 && $w[0].include?("the method type has 2 required positionals and the method 1")
+    ));
+}
+
 test "Time is an instant: now, at, arithmetic and comparison" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
