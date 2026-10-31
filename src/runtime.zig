@@ -472,7 +472,8 @@ pub const Runtime = struct {
         self.main_thread = try RThread.init(self, Value.absent);
         self.current_thread = self.main_thread;
 
-        const ts = try self.scheduler.makeThread(mem, self, vm, self.main_thread);
+        // The main thread runs on the process stack.
+        const ts = try self.scheduler.makeThread(mem, self, vm, self.main_thread, .{ .cstack_bytes = 0 });
         const th = self.main_thread.cast(RThread);
         th.state = ts;
 

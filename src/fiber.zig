@@ -14,48 +14,152 @@ const ThreadState = @import("thread.zig").ThreadState;
 
 /// A coroutine and the Ruby execution state that runs on it: its own C stack, value
 /// stack and `ExecutionContext`. Every thread has a root one; Ruby `Fiber`s add more.
+/// Retired ones go back to the scheduler's `Pool`.
 pub const FiberState = struct {
     rt: *Runtime,
     mem: std.mem.Allocator,
+    sizes: Sizes,
     ec: ExecutionContext,
-    value_stack: []Value,
-    cstack: coroutine.MappedStack,
+    value_stack: []align(std.heap.page_size_min) Value,
+    /// Null for the main thread's root fiber, which runs on the process stack.
+    cstack: ?coroutine.MappedStack,
     context: coroutine.Context = .{},
     /// Running on its thread right now. Its EC is then a root of that thread;
     /// otherwise only its `Fiber` reaches it.
     on_cpu: bool = false,
+    next: ?*FiberState = null,
 
     pub const Sizes = struct {
         /// In `Value`s.
         value_stack: usize = VM.stack_size,
+        /// Zero for no C stack of its own.
         cstack_bytes: usize = coroutine.default_stack_bytes,
     };
 
-    /// Initialized in place: `context` must not move once `entry` is set up on it.
-    pub fn init(self: *FiberState, rt: *Runtime, mem: std.mem.Allocator, sizes: Sizes, entry: coroutine.EntryFn) !void {
-        // Straight from mmap, so untouched pages cost nothing: a frame fills its own
-        // slots, and a zero word is `absent` to anything scanning past them.
-        const value_stack = try std.heap.page_allocator.alloc(Value, sizes.value_stack);
-        errdefer std.heap.page_allocator.free(value_stack);
+    fn create(rt: *Runtime, mem: std.mem.Allocator, sizes: Sizes) !*FiberState {
+        const self = try mem.create(FiberState);
+        errdefer mem.destroy(self);
 
-        const cstack = try coroutine.MappedStack.map(sizes.cstack_bytes);
-        errdefer cstack.unmap();
+        // Mapped rather than allocated: an allocator fills new memory in safe builds,
+        // touching every page. A frame fills its own slots, and nothing reads past `sp`.
+        const bytes = try std.posix.mmap(
+            null,
+            valueStackBytes(sizes.value_stack),
+            .{ .READ = true, .WRITE = true },
+            .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+            -1,
+            0,
+        );
+        errdefer std.posix.munmap(bytes);
+        const value_stack: []align(std.heap.page_size_min) Value = @alignCast(std.mem.bytesAsSlice(Value, bytes)[0..sizes.value_stack]);
+
+        const cstack: ?coroutine.MappedStack = if (sizes.cstack_bytes == 0) null else try coroutine.MappedStack.map(sizes.cstack_bytes);
 
         self.* = .{
             .rt = rt,
             .mem = mem,
+            .sizes = sizes,
             .ec = .{ .stack = value_stack },
             .value_stack = value_stack,
             .cstack = cstack,
         };
-        @memset(std.mem.sliceAsBytes(&self.ec.regs), Value.undef_fill_byte);
-        coroutine.initialize(&self.context, entry, cstack.usable);
+        return self;
     }
 
-    pub fn deinit(self: *FiberState) void {
-        std.heap.page_allocator.free(self.value_stack);
-        self.cstack.unmap();
+    fn destroy(self: *FiberState) void {
+        const bytes: [*]align(std.heap.page_size_min) u8 = @ptrCast(self.value_stack.ptr);
+        std.posix.munmap(bytes[0..valueStackBytes(self.value_stack.len)]);
+        if (self.cstack) |cs| cs.unmap();
         self.ec.deinit(self.mem);
+        self.mem.destroy(self);
+    }
+
+    fn valueStackBytes(len: usize) usize {
+        return std.mem.alignForward(usize, len * @sizeOf(Value), std.heap.pageSize());
+    }
+
+    /// Ready to run `entry` from the top of its stacks, as if new. The EC's lists
+    /// keep their capacity.
+    fn reset(self: *FiberState, entry: coroutine.EntryFn) void {
+        var recursion_guard = self.ec.recursion_guard;
+        var svars = self.ec.svars;
+        var catch_tags = self.ec.catch_tags;
+        recursion_guard.clearRetainingCapacity();
+        svars.clearRetainingCapacity();
+        catch_tags.clearRetainingCapacity();
+        self.ec = .{
+            .stack = self.value_stack,
+            .recursion_guard = recursion_guard,
+            .svars = svars,
+            .catch_tags = catch_tags,
+        };
+        @memset(std.mem.sliceAsBytes(&self.ec.regs), Value.undef_fill_byte);
+        self.on_cpu = false;
+        self.next = null;
+        self.context = .{};
+        if (self.cstack) |cs| coroutine.initialize(&self.context, entry, cs.usable);
+    }
+};
+
+/// Retired `FiberState`s, kept so starting a thread or fiber needn't map stacks.
+pub const Pool = struct {
+    free: ?*FiberState = null,
+    len: usize = 0,
+    /// Past this many idle, retired states are unmapped instead.
+    max: usize = 1024,
+    /// Pushed by `Fiber` finalizers, which can run on a collector thread mid-collection.
+    returned: std.atomic.Value(?*FiberState) = .init(null),
+    closed: bool = false,
+
+    pub fn acquire(self: *Pool, rt: *Runtime, mem: std.mem.Allocator, sizes: FiberState.Sizes, entry: coroutine.EntryFn) !*FiberState {
+        self.drainReturned();
+        var link = &self.free;
+        while (link.*) |s| : (link = &s.next) {
+            if (!std.meta.eql(s.sizes, sizes)) continue;
+            link.* = s.next;
+            self.len -= 1;
+            s.reset(entry);
+            return s;
+        }
+        const s = try FiberState.create(rt, mem, sizes);
+        s.reset(entry);
+        return s;
+    }
+
+    pub fn release(self: *Pool, s: *FiberState) void {
+        if (self.closed or self.len >= self.max or s.cstack == null) return s.destroy();
+        s.next = self.free;
+        self.free = s;
+        self.len += 1;
+    }
+
+    pub fn releaseFromGc(self: *Pool, s: *FiberState) void {
+        if (self.closed) return s.destroy();
+        var head = self.returned.load(.acquire);
+        while (true) {
+            s.next = head;
+            head = self.returned.cmpxchgWeak(head, s, .release, .acquire) orelse return;
+        }
+    }
+
+    fn drainReturned(self: *Pool) void {
+        var it = self.returned.swap(null, .acquire);
+        while (it) |s| {
+            it = s.next;
+            self.release(s);
+        }
+    }
+
+    /// Later releases free their state on the spot: the Zig collector finalizes
+    /// whatever is left after the scheduler is gone.
+    pub fn deinit(self: *Pool) void {
+        self.drainReturned();
+        self.closed = true;
+        while (self.free) |s| {
+            self.free = s.next;
+            s.destroy();
+        }
+        self.len = 0;
     }
 };
 
@@ -125,8 +229,7 @@ pub const RFiber = struct {
         const f = v.cast(Self);
         const s = f.state orelse return;
         f.state = null;
-        s.deinit();
-        s.mem.destroy(s);
+        s.rt.scheduler.pool.releaseFromGc(s);
     }
 
     fn castFiber(rt: *Runtime, v: Value) Error!*Self {
@@ -206,14 +309,12 @@ pub const RFiber = struct {
 
     /// Collects once when the stacks can't be mapped, since dead fibers may hold them.
     fn newState(rt: *Runtime) Error!*FiberState {
-        const s = rt.mem.create(FiberState) catch return error.OutOfMemory;
-        errdefer rt.mem.destroy(s);
-        s.init(rt, rt.mem, rt.scheduler.fiber_stacks, fiberEntry) catch {
+        const pool = &rt.scheduler.pool;
+        return pool.acquire(rt, rt.mem, rt.scheduler.fiber_stacks, fiberEntry) catch {
             rt.gcForStacks();
-            s.init(rt, rt.mem, rt.scheduler.fiber_stacks, fiberEntry) catch
-                return rt.raiseWith(rt.eFiberError, "can't allocate fiber stack");
+            return pool.acquire(rt, rt.mem, rt.scheduler.fiber_stacks, fiberEntry) catch
+                rt.raiseWith(rt.eFiberError, "can't allocate fiber stack");
         };
-        return s;
     }
 
     /// `Primitive.rb_fiber_yield(value)`.
@@ -245,7 +346,7 @@ pub const RFiber = struct {
         const from = ts.fiber;
         const from_obj = ts.fiber_obj;
         const t = target.cast(Self);
-        const to = if (t.root) &ts.root_fiber else t.state.?;
+        const to = if (t.root) ts.root_fiber else t.state.?;
 
         from.ec.saved_errinfo = rt.errinfo;
         from.on_cpu = false;
@@ -276,8 +377,7 @@ pub const RFiber = struct {
         me.ec.saved_errinfo = .qnil;
         if (ts.dead_fiber) |d| {
             ts.dead_fiber = null;
-            d.deinit();
-            d.mem.destroy(d);
+            rt.scheduler.pool.release(d);
         }
         const v = ts.transfer;
         ts.transfer = Value.absent;
@@ -485,5 +585,19 @@ test "a fiber that suspends with young objects keeps them through nursery collec
         \\  f.resume
         \\end
         \\:ok.inspect
+    );
+}
+
+test "a thread reusing a dead thread's stacks starts clean" {
+    try expectInspect("[:caught, true]",
+        \\o = Object.new
+        \\def o.hash = (sleep; 1)
+        \\t = Thread.new { catch(:tag) { [o].hash } }
+        \\Thread.pass
+        \\t.kill
+        \\t.join
+        \\a = []
+        \\a << a
+        \\Thread.new { [catch(:tag) { throw :tag, :caught }, a.hash == a.hash] }.value.inspect
     );
 }

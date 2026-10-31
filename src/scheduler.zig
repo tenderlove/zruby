@@ -6,6 +6,7 @@ const ExecutionContext = interp.ExecutionContext;
 const ThreadState = @import("thread.zig").ThreadState;
 const RThread = @import("thread.zig").RThread;
 const FiberState = @import("fiber.zig").FiberState;
+const Pool = @import("fiber.zig").Pool;
 const reactor_mod = @import("reactor.zig");
 const Reactor = reactor_mod.Reactor;
 pub const Wants = reactor_mod.Wants;
@@ -70,6 +71,7 @@ pub const Scheduler = struct {
     preemption: Preemption = .none,
     thread_stacks: FiberState.Sizes = .{},
     fiber_stacks: FiberState.Sizes = .{},
+    pool: Pool = .{},
     timeslicer: ?Timeslicer = null,
 
     /// Register the main thread as thread 0. Called at VM init, before bootstrap, so the
@@ -82,18 +84,18 @@ pub const Scheduler = struct {
         self.initialized = true;
     }
 
-    pub fn makeThread(self: *Scheduler, mem: std.mem.Allocator, rt: *Runtime, vm: *VM, rthread: Value) !*ThreadState {
+    pub fn makeThread(self: *Scheduler, mem: std.mem.Allocator, rt: *Runtime, vm: *VM, rthread: Value, sizes: FiberState.Sizes) !*ThreadState {
+        const root = try self.pool.acquire(rt, mem, sizes, threadEntry);
+        errdefer self.pool.release(root);
         const ts = try mem.create(ThreadState);
-        errdefer mem.destroy(ts);
         ts.* = .{
             .rt = rt,
             .vm = vm,
-            .root_fiber = undefined,
-            .fiber = &ts.root_fiber,
+            .root_fiber = root,
+            .fiber = root,
             .rthread = rthread,
             .body = Value.absent,
         };
-        try ts.root_fiber.init(rt, mem, self.thread_stacks, threadEntry);
         ts.serial = self.next_serial;
         self.next_serial += 1;
         self.link(ts);
@@ -143,7 +145,7 @@ pub const Scheduler = struct {
     /// Create a runnable thread that will run `body` (a `Proc`) when first scheduled.
     /// `rthread` is the Ruby `Thread` object it belongs to. Does not switch to it.
     pub fn spawn(self: *Scheduler, mem: std.mem.Allocator, rt: *Runtime, vm: *VM, rthread: Value, body: Value) !*ThreadState {
-        const ts = try self.makeThread(mem, rt, vm, rthread);
+        const ts = try self.makeThread(mem, rt, vm, rthread, self.thread_stacks);
         ts.body = body;
         return ts;
     }
@@ -319,9 +321,10 @@ pub const Scheduler = struct {
     /// outcome, wake any joiners, and hand control back to the scheduler for good.
     fn threadEntry(_: *coroutine.Context, self_ctx: *coroutine.Context) callconv(.c) noreturn {
         const fiber: *FiberState = @fieldParentPtr("context", self_ctx);
-        const ts: *ThreadState = @fieldParentPtr("root_fiber", fiber);
-        const rt = ts.vm.rt;
+        const rt = fiber.rt;
         const sched = &rt.scheduler;
+        // `schedLoop` makes a thread current before switching to it.
+        const ts = sched.current;
         // `ts.rthread` is a root, so it is current after whatever the body allocated.
         if (runBody(rt, ts)) |r| {
             rt.heap.writeRef(ts.rthread, &ts.rthread.cast(RThread).result, r);
@@ -447,6 +450,7 @@ pub const Scheduler = struct {
         self.head = null;
         self.tail = null;
         if (self.sched_stack) |ss| ss.unmap();
+        self.pool.deinit();
         self.reactor.deinit(mem);
     }
 
