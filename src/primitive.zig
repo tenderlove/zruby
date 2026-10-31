@@ -163,6 +163,8 @@ pub const table = [_]Builtin{
     Builtin.of("rb_signal_signame", signal.primSigname, .initMany(&.{ .string, .nil })),
     Builtin.of("rb_signal_trap", signal.primTrap, .top),
     Builtin.of("rb_process_kill", signal.primKill, .initOne(.nil)),
+    Builtin.of("rb_process_fork", @import("thread.zig").RProcess.primFork, .top),
+    Builtin.of("rb_process_waitpid", @import("thread.zig").RProcess.primWaitpid, .top),
     Builtin.of("rb_define_method", method.primitiveDefineMethod, .top),
     Builtin.of("rb_set_end_proc", method.primitiveSetEndProc, .initOne(.block)),
     Builtin.of("rb_caller_cref", method.primitiveCallerCref, .top),

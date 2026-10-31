@@ -38,6 +38,14 @@ pub const Gc = struct {
         mem.destroy(self);
     }
 
+    pub fn beforeFork(_: *Gc) void {
+        mmtk.beforeFork();
+    }
+
+    pub fn afterFork(_: *Gc) void {
+        mmtk.afterFork();
+    }
+
     /// Allocate one object cell from MMTk's mutator and hand back a `[]u64` view.
     /// MMTk tracks the heap itself (no sweep list) and collects here when the
     /// fixed heap fills — parking this mutator and tracing from the registered

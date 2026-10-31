@@ -211,3 +211,21 @@ pub extern "C" fn mmtk_zruby_used_bytes() -> usize {
 pub extern "C" fn mmtk_zruby_total_gc_time_ns() -> u64 {
     crate::total_gc_time_ns()
 }
+
+#[no_mangle]
+pub extern "C" fn mmtk_zruby_before_fork() {
+    mmtk_instance().prepare_to_fork();
+    let handles = {
+        let mut guard = crate::collection::GC_WORKER_JOIN_HANDLES.lock().unwrap();
+        std::mem::take(&mut *guard)
+    };
+    for handle in handles {
+        let _ = handle.join();
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mmtk_zruby_after_fork() {
+    let tls = VMThread(OpaquePointer::UNINITIALIZED);
+    mmtk_instance().after_fork(tls);
+}

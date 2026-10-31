@@ -467,4 +467,45 @@ pub const Scheduler = struct {
         if (self.sched_stack) |ss| ss.unmap();
         self.reactor.deinit(mem);
     }
+
+    pub fn afterForkChild(self: *Scheduler) void {
+        if (self.timeslicer) |_| {
+            self.timeslicer = null;
+        }
+        const current = self.current;
+        var it = self.iterator();
+        while (it.next()) |t| {
+            if (t == current) continue;
+            _ = current.rt.callRuby(t.rthread, "release_mutexes", &.{}) catch {};
+            t.rthread.cast(RThread).done = true;
+            t.rthread.cast(RThread).state = null;
+            const mem = t.rt.mem;
+            if (t.value_stack) |vs| mem.free(vs);
+            if (t.cstack) |cs| cs.unmap();
+            t.ec.deinit(mem);
+            mem.destroy(t.ec);
+            mem.destroy(t);
+        }
+        self.head = current;
+        self.tail = current;
+        current.next = null;
+        self.main = current;
+        self.cursor = current;
+        self.len = 1;
+        self.timed = 0;
+
+        current.waiting_on = null;
+        current.waiting_fd = -1;
+        current.interruptible = false;
+
+        const rt = current.rt;
+        rt.main_thread = current.rthread;
+        rt.current_thread = current.rthread;
+
+        if (self.sched_stack) |stack| {
+            coroutine.initialize(&self.sched_context, schedLoop, stack.usable);
+        }
+
+        self.reactor.afterForkChild(rt.mem);
+    }
 };

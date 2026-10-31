@@ -36,6 +36,8 @@ extern fn mmtk_zruby_register_finalizer(object: usize) void;
 extern fn mmtk_zruby_pin_object(object: usize) bool;
 extern fn mmtk_zruby_unpin_object(object: usize) bool;
 extern fn mmtk_zruby_is_pinned(object: usize) bool;
+extern fn mmtk_zruby_before_fork() void;
+extern fn mmtk_zruby_after_fork() void;
 
 /// Fixed heap size (MMTk `FixedHeapSize`). The plan reclaims, so this is a
 /// working-set ceiling, not a total-allocation ceiling — a program that keeps
@@ -148,4 +150,14 @@ pub fn usedBytes() usize {
 /// reads zero on its own.
 pub fn totalGcTimeNs() u64 {
     return mmtk_zruby_total_gc_time_ns();
+}
+
+pub fn beforeFork() void {
+    if (!initialized) return;
+    mmtk_zruby_before_fork();
+}
+
+pub fn afterFork() void {
+    if (!initialized) return;
+    mmtk_zruby_after_fork();
 }

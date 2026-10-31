@@ -121,4 +121,19 @@ pub const Reactor = struct {
         }
         self.backend.deinit(mem);
     }
+
+    pub fn afterForkChild(self: *Reactor, mem: std.mem.Allocator) void {
+        const had_wakeup = self.wake_r >= 0;
+        if (self.wake_r >= 0) {
+            _ = std.c.close(self.wake_r);
+            _ = std.c.close(self.wake_w.swap(-1, .acq_rel));
+            self.wake_r = -1;
+        }
+        self.backend.deinit(mem);
+        self.backend = .{};
+        self.parked = 0;
+        if (had_wakeup) {
+            self.enableWakeup(mem) catch {};
+        }
+    }
 };

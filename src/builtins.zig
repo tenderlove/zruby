@@ -53,6 +53,7 @@ const features = [_]Feature{
     .{ .name = "require", .file = "<internal:require>", .source = @embedFile("builtin/require.rb") },
     .{ .name = "thread", .file = "<internal:thread>", .source = @embedFile("builtin/thread.rb") },
     .{ .name = "signal", .file = "<internal:signal>", .source = @embedFile("builtin/signal.rb") },
+    .{ .name = "process", .file = "<internal:process>", .source = @embedFile("builtin/process.rb") },
     .{ .name = "time", .file = "<internal:time>", .source = @embedFile("builtin/time.rb") },
     .{ .name = "module", .file = "<internal:module>", .source = @embedFile("builtin/module.rb") },
     .{ .name = "gc", .file = "<internal:gc>", .source = @embedFile("builtin/gc.rb") },

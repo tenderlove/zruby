@@ -4,12 +4,16 @@ use crate::{
     signal_gc_done, ZRubyVM, TOTAL_GC_TIME_NS,
 };
 use std::sync::atomic::Ordering;
+use std::sync::Mutex;
+use std::thread::JoinHandle;
 use std::time::Instant;
 use mmtk::memory_manager;
 use mmtk::util::opaque_pointer::*;
 use mmtk::vm::Collection;
 use mmtk::vm::GCThreadContext;
 use mmtk::Mutator;
+
+pub(crate) static GC_WORKER_JOIN_HANDLES: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
 
 pub struct VMCollection {}
 
@@ -51,7 +55,7 @@ impl Collection<ZRubyVM> for VMCollection {
     fn spawn_gc_thread(_tls: VMThread, ctx: GCThreadContext<ZRubyVM>) {
         match ctx {
             GCThreadContext::Worker(worker) => {
-                std::thread::spawn(move || {
+                let handle = std::thread::spawn(move || {
                     // Before any GC work runs, so `is_mutator` can tell this thread from
                     // the mutator. The TLS below cannot: it is the same uninitialized
                     // opaque pointer the mutator carries.
@@ -62,6 +66,7 @@ impl Collection<ZRubyVM> for VMCollection {
                     let tls = VMWorkerThread(VMThread(OpaquePointer::UNINITIALIZED));
                     memory_manager::start_worker(mmtk_instance(), tls, worker);
                 });
+                GC_WORKER_JOIN_HANDLES.lock().unwrap().push(handle);
             }
         }
     }

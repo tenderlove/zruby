@@ -342,6 +342,63 @@ pub const RProcess = struct {
         return Value.fromInt(pid);
     }
 
+    pub fn processPpid(_: *Runtime, _: Value) Value {
+        const ppid: u32 = switch (builtin.os.tag) {
+            .windows => 0,
+            .linux => @bitCast(std.os.linux.getppid()),
+            .wasi => 0,
+            else => @bitCast(std.c.getppid()),
+        };
+        return Value.fromInt(ppid);
+    }
+
+    pub fn primFork(rt: *Runtime) Error!Value {
+        if (builtin.os.tag == .windows or builtin.os.tag == .wasi) {
+            return rt.raiseWith(rt.eNotImplementedError, "fork is not available on this platform");
+        }
+        rt.beforeFork();
+        const pid = std.c.fork();
+        if (pid < 0) {
+            rt.afterForkParent();
+            return rt.raisef(rt.eSystemCallError, "fork failed ({s})", .{@tagName(std.c.errno(pid))});
+        }
+        if (pid == 0) {
+            rt.afterForkChild();
+            return Value.fromInt(0);
+        } else {
+            rt.afterForkParent();
+            return Value.fromInt(pid);
+        }
+    }
+
+    pub fn primWaitpid(rt: *Runtime, pid_val: Value, flags_val: Value) Error!Value {
+        if (builtin.os.tag == .windows or builtin.os.tag == .wasi) {
+            return rt.raiseWith(rt.eNotImplementedError, "waitpid is not available on this platform");
+        }
+        if (!pid_val.isFixnum()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(pid_val)});
+        if (!flags_val.isFixnum()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(flags_val)});
+        const pid = pid_val.toInt();
+        const flags = flags_val.toInt();
+
+        if (pid > 0 and (flags & 1) == 0) {
+            rt.scheduler.parkOnExit(@intCast(pid)) catch {};
+        }
+
+        var status: c_int = 0;
+        const reaped = std.c.waitpid(@intCast(pid), &status, @intCast(flags));
+        if (reaped < 0) {
+            return rt.raisef(rt.eSystemCallError, "waitpid failed ({s})", .{@tagName(std.c.errno(reaped))});
+        }
+        if (reaped == 0) {
+            return Value.qnil;
+        }
+
+        const ary = try RArray.init(rt, 2, rt.cArray);
+        ary.cast(RArray).pushPresized(rt.heap, Value.fromInt(reaped));
+        ary.cast(RArray).pushPresized(rt.heap, Value.fromInt(status));
+        return ary;
+    }
+
     const clock_names = [_][]const u8{
         "REALTIME",
         "MONOTONIC",
@@ -431,7 +488,11 @@ pub const RProcess = struct {
         const mod = scope.holdRef(mProcess);
 
         try rt.defineSingletonMethod(mod.get(), "pid", processPid);
+        try rt.defineSingletonMethod(mod.get(), "ppid", processPpid);
         try rt.defineSingletonMethod(mod.get(), "clock_gettime", clockGettime);
+
+        try rt.constSet(mod.get(), try rt.intern("WNOHANG"), Value.fromInt(1));
+        try rt.constSet(mod.get(), try rt.intern("WUNTRACED"), Value.fromInt(2));
 
         inline for (clock_names) |name| {
             if (comptime @hasField(std.c.clockid_t, name)) {
@@ -1160,4 +1221,154 @@ test "Process.clock_gettime rejects an unknown clock, unit and argument count" {
     try testing.expectEqualStrings("unexpected unit: a Integer", (try out.get(2)).cast(RString).slice());
     try testing.expectEqualStrings("no implicit conversion of Symbol into Integer", (try out.get(3)).cast(RString).slice());
     try testing.expectEqualStrings("wrong number of arguments (given 0, expected 1..2)", (try out.get(4)).cast(RString).slice());
+}
+
+test "Process.fork without block returns child pid in parent and nil in child" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\r, w = IO.pipe
+        \\pid = Process.fork
+        \\if pid.nil?
+        \\  r.close
+        \\  GC.start
+        \\  w.write "hello from child"
+        \\  w.close
+        \\  exit! 0
+        \\else
+        \\  w.close
+        \\  GC.start
+        \\  msg = r.read
+        \\  r.close
+        \\  reaped = Process.waitpid(pid)
+        \\  [reaped == pid, $?.success?, $?.exitstatus, msg]
+        \\end
+    );
+    const ary = out.cast(RArray);
+    try testing.expectEqual(Value.qtrue, try ary.get(0));
+    try testing.expectEqual(Value.qtrue, try ary.get(1));
+    try testing.expectEqual(Value.fromInt(0), try ary.get(2));
+    try testing.expectEqualStrings("hello from child", (try ary.get(3)).cast(RString).slice());
+}
+
+test "Process.fork with block exits 0 on completion and returns pid to parent" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\r, w = IO.pipe
+        \\pid = Process.fork do
+        \\  r.close
+        \\  GC.start
+        \\  w.write "block ran"
+        \\  w.close
+        \\end
+        \\w.close
+        \\GC.start
+        \\msg = r.read
+        \\r.close
+        \\reaped = Process.waitpid(pid)
+        \\[reaped == pid, $?.success?, $?.exitstatus, msg]
+    );
+    const ary = out.cast(RArray);
+    try testing.expectEqual(Value.qtrue, try ary.get(0));
+    try testing.expectEqual(Value.qtrue, try ary.get(1));
+    try testing.expectEqual(Value.fromInt(0), try ary.get(2));
+    try testing.expectEqualStrings("block ran", (try ary.get(3)).cast(RString).slice());
+}
+
+test "Kernel.fork delegates to Process.fork" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\r, w = IO.pipe
+        \\pid = fork do
+        \\  r.close
+        \\  w.write "kernel fork"
+        \\  w.close
+        \\end
+        \\w.close
+        \\msg = r.read
+        \\r.close
+        \\Process.wait(pid)
+        \\msg
+    );
+    try testing.expectEqualStrings("kernel fork", out.cast(RString).slice());
+}
+
+test "fork prunes all other green threads in child" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\r, w = IO.pipe
+        \\t = Thread.new do
+        \\  loop do
+        \\    sleep 0.01
+        \\  end
+        \\end
+        \\
+        \\pid = fork do
+        \\  r.close
+        \\  threads = Thread.list
+        \\  w.write "#{threads.size}:#{Thread.current == Thread.main}"
+        \\  w.close
+        \\end
+        \\w.close
+        \\msg = r.read
+        \\r.close
+        \\Process.waitpid(pid)
+        \\t.kill
+        \\msg
+    );
+    try testing.expectEqualStrings("1:true", out.cast(RString).slice());
+}
+
+test "fork from a green thread makes it the main thread in child" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\r, w = IO.pipe
+        \\t = Thread.new do
+        \\  pid = fork do
+        \\    r.close
+        \\    w.write "#{Thread.current == Thread.main}:#{Thread.list.size}"
+        \\    w.close
+        \\  end
+        \\  Process.waitpid(pid)
+        \\end
+        \\t.join
+        \\w.close
+        \\msg = r.read
+        \\r.close
+        \\msg
+    );
+    try testing.expectEqualStrings("true:1", out.cast(RString).slice());
+}
+
+test "Process.wait2 returns [pid, status]" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\pid = fork do
+        \\  exit! 42
+        \\end
+        \\reaped_pid, status = Process.wait2(pid)
+        \\[reaped_pid == pid, status.exitstatus, status.success?, $?.exitstatus]
+    );
+    const ary = out.cast(RArray);
+    try testing.expectEqual(Value.qtrue, try ary.get(0));
+    try testing.expectEqual(Value.fromInt(42), try ary.get(1));
+    try testing.expectEqual(Value.qfalse, try ary.get(2));
+    try testing.expectEqual(Value.fromInt(42), try ary.get(3));
 }

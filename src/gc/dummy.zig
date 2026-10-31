@@ -278,6 +278,9 @@ pub const Gc = struct {
         return gc;
     }
 
+    pub fn beforeFork(_: *Gc) void {}
+    pub fn afterFork(_: *Gc) void {}
+
     /// Register the mutator's root source for the VM's whole life — mutator and
     /// permanent roots alike, since `VM.forEachRoot` walks both.
     ///

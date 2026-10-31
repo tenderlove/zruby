@@ -213,6 +213,7 @@ pub const Runtime = struct {
     /// A fatal another thread died of, for the main thread to raise.
     pending_fatal: Value = Value.qnil,
     eSystemStackError: Value = Value.absent,
+    eSystemCallError: Value = Value.absent,
     eIOError: Value = Value.absent,
     eScriptError: Value = Value.absent,
     eSyntaxError: Value = Value.absent,
@@ -362,6 +363,7 @@ pub const Runtime = struct {
         self.cThreadKill = try self.classBoot(Value.qnil, self.cObject);
         self.eFatal = try self.classBoot(try self.newString("fatal"), self.cException);
         self.eSystemStackError = try self.defineClass("SystemStackError", self.cException);
+        self.eSystemCallError = try self.defineClass("SystemCallError", self.eStandardError);
         self.eIOError = try self.defineClass("IOError", self.eStandardError);
         self.eScriptError = try self.defineClass("ScriptError", self.cException);
         self.eLoadError = try self.defineClass("LoadError", self.eScriptError);
@@ -2336,6 +2338,19 @@ pub const Runtime = struct {
         // The bounded retry in `File.open` calls this again if one cycle freed nothing.
         @import("sampler.zig").saveGcReason(.fd_pressure);
         self.collectNow();
+    }
+
+    pub fn beforeFork(self: *Runtime) void {
+        self.gc().beforeFork();
+    }
+
+    pub fn afterForkParent(self: *Runtime) void {
+        self.gc().afterFork();
+    }
+
+    pub fn afterForkChild(self: *Runtime) void {
+        self.gc().afterFork();
+        self.scheduler.afterForkChild();
     }
 
     /// Withdraw the root registration and release the tables. Separate from `deinit` so
