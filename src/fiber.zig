@@ -187,10 +187,11 @@ pub const RFiber = struct {
 
     const Self = @This();
 
-    fn init(rt: *Runtime, class: Value, root: bool) Error!Value {
+    fn init(rt: *Runtime, class: Value, root: bool, thread: Value) Error!Value {
         const scope = rt.newScope();
         defer scope.release();
         const cls = scope.holdRef(class);
+        const th = scope.holdRef(thread);
 
         const words = try rt.heap.allocCell(@sizeOf(Self));
         const f: *Self = @ptrCast(words.ptr);
@@ -205,7 +206,7 @@ pub const RFiber = struct {
             .fields = Value.qundef,
             .root = root,
             .status = if (root) .resumed else .created,
-            .thread = rt.current_thread,
+            .thread = th.get(),
         };
         const v = Value.fromHeapPtr(f);
         if (!root) rt.heap.registerFinalizer(v);
@@ -213,7 +214,7 @@ pub const RFiber = struct {
     }
 
     fn fiberAlloc(rt: *Runtime, class: Value) Error!Value {
-        return Self.init(rt, class, false);
+        return Self.init(rt, class, false, rt.current_thread);
     }
 
     pub fn initialize(rt: *Runtime) !void {
@@ -256,10 +257,22 @@ pub const RFiber = struct {
 
     fn rootFiber(rt: *Runtime, ts: *ThreadState) Error!Value {
         if (ts.root_fiber_obj == Value.absent) {
-            const f = try Self.init(rt, rt.cFiber, true);
+            const f = try Self.init(rt, rt.cFiber, true, ts.rthread);
             ts.root_fiber_obj = f;
+            rt.heap.writeRef(ts.rthread, &ts.rthread.cast(RThread).root_fiber, f);
         }
         return ts.root_fiber_obj;
+    }
+
+    /// `Primitive.rb_thread_fiber(thread)`: the fiber running on `thread`, or the
+    /// root fiber it ended on.
+    pub fn threadFiberPrimitive(rt: *Runtime, thread: Value) Error!Value {
+        if (!thread.isHeapObject() or thread.header().bits.layout != .thread) {
+            return rt.raisef(rt.eTypeError, "not a Thread: {s}", .{rt.nameOfClassOf(thread)});
+        }
+        const th = thread.cast(RThread);
+        const ts = th.state orelse return th.root_fiber;
+        return current(rt, ts);
     }
 
     pub fn currentPrimitive(rt: *Runtime) Error!Value {
@@ -910,5 +923,69 @@ test "Fiber#raise and #kill reach a fiber that transferred away" {
         \\f = Fiber.new { begin; root.transfer; ensure; log << :ensure; end }
         \\f.transfer
         \\[e.raise(RuntimeError, "zap"), f.kill.alive?, log[0]].inspect
+    );
+}
+
+test "Thread#[] is per fiber, and thread variables are per thread" {
+    try expectInspect("[[nil, 2, 2], 1, 9, false, [:a], 5, [], false]",
+        \\t = Thread.current
+        \\t[:a] = 1
+        \\t.thread_variable_set(:tv, 9)
+        \\th = Thread.new { sleep }
+        \\Thread.pass
+        \\th[:z] = 5
+        \\th.kill
+        \\th.join
+        \\t.thread_variable_set(:gone, 1)
+        \\t.thread_variable_set(:gone, nil)
+        \\[
+        \\  Fiber.new { [t[:a], (t[:a] = 2), t[:a]] }.resume,
+        \\  t[:a],
+        \\  Fiber.new { t.thread_variable_get(:tv) }.resume,
+        \\  Fiber.new { t.key?(:a) }.resume,
+        \\  t.keys,
+        \\  th[:z],
+        \\  Thread.new { Thread.current.thread_variables }.value,
+        \\  t.thread_variable?(:gone),
+        \\].inspect
+    );
+}
+
+test "Fiber storage is inherited as a copy by new fibers and threads" {
+    try expectInspect("[10, [10, 11], 10, nil, [nil, 1], 10, 10, {q: [1, 2]}, true, nil]",
+        \\Fiber[:x] = 10
+        \\h = {q: [1]}
+        \\out = [
+        \\  Fiber[:x],
+        \\  Fiber.new { [Fiber[:x], (Fiber["x"] = 11)] }.resume,
+        \\  Fiber[:x],
+        \\  Fiber.new(storage: nil) { Fiber[:x] }.resume,
+        \\  Fiber.new(storage: {y: 1}) { [Fiber[:x], Fiber[:y]] }.resume,
+        \\  Fiber.new(storage: true) { Fiber[:x] }.resume,
+        \\  Thread.new { Fiber[:x] }.value,
+        \\]
+        \\Fiber.current.storage = h
+        \\shared = Fiber.new { Fiber[:q] << 2; Fiber[:q].equal?(h[:q]) }.resume
+        \\out << h << shared
+        \\Fiber[:q] = nil
+        \\out << Fiber.current.storage[:q]
+        \\out.inspect
+    );
+}
+
+test "Fiber storage refuses bad keys, bad hashes and other fibers" {
+    try expectInspect(
+        \\["1 is not a symbol nor a string", "storage must be a hash", "wrong argument type String (expected Symbol)", "storage must not be frozen", "Fiber storage can only be accessed from the Fiber it belongs to"]
+    ,
+        \\def err = yield rescue $!.message
+        \\f = Fiber.new { Fiber.yield }
+        \\f.resume
+        \\[
+        \\  err { Fiber[1] },
+        \\  err { Fiber.new(storage: 5) {} },
+        \\  err { Fiber.new(storage: {"a" => 1}) {} },
+        \\  err { Fiber.new(storage: {}.freeze) {} },
+        \\  err { f.storage },
+        \\].inspect
     );
 }

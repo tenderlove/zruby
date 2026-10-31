@@ -1,8 +1,54 @@
 class Fiber
+  # `storage: true`, the default, starts with a copy of the current fiber's storage.
   #: (?blocking: bool, ?storage: untyped) { (*untyped) -> untyped } -> void
-  def initialize blocking: false, storage: nil, &block
+  def initialize blocking: false, storage: true, &block
     ::Kernel.raise ArgumentError, "tried to create Proc object without a block" if block.nil?
+    @storage = if storage.equal?(true)
+      inherited = Primitive.send(Fiber.current, :storage_hash)
+      inherited.nil? ? nil : {}.merge!(inherited)
+    else
+      Primitive.send(Fiber, :checked_storage, storage)
+    end
     Primitive.rb_fiber_init(self, proc { |args| block.call(*args) })
+  end
+
+  #: (Symbol | String) -> untyped
+  def self.[] key
+    k = storage_key(key)
+    storage = Primitive.send(Fiber.current, :storage_hash)
+    storage.nil? ? nil : storage[k]
+  end
+
+  # Storing nil removes the key.
+  #: (Symbol | String, untyped) -> untyped
+  def self.[]= key, value
+    k = storage_key(key)
+    f = Fiber.current
+    storage = Primitive.send(f, :storage_hash)
+    if value.nil?
+      storage&.delete(k)
+    else
+      if storage.nil?
+        storage = {}
+        Primitive.send(f, :storage_hash=, storage)
+      end
+      storage[k] = value
+    end
+    value
+  end
+
+  # A copy, and only the current fiber's.
+  #: () -> Hash?
+  def storage
+    check_storage_access
+    @storage.nil? ? nil : {}.merge!(@storage)
+  end
+
+  #: (Hash?) -> Hash?
+  def storage= value
+    check_storage_access
+    @storage = Primitive.send(Fiber, :checked_storage, value)
+    value
   end
 
   #: (*untyped) -> untyped
@@ -68,5 +114,47 @@ class Fiber
   #: () -> String
   def inspect
     to_s
+  end
+
+  #: (untyped) -> Hash?
+  def self.checked_storage value
+    return nil if value.nil?
+    ::Kernel.raise TypeError, "storage must be a hash" unless value.is_a?(Hash)
+    ::Kernel.raise FrozenError, "storage must not be frozen" if value.frozen?
+    value.each do |k, _|
+      ::Kernel.raise TypeError, "wrong argument type #{k.class} (expected Symbol)" unless k.is_a?(Symbol)
+    end
+    {}.merge!(value)
+  end
+
+  #: (untyped) -> Symbol
+  def self.storage_key key
+    return key if key.is_a?(Symbol)
+    return key.to_sym if key.is_a?(String)
+    ::Kernel.raise TypeError, "#{key.inspect} is not a symbol nor a string"
+  end
+
+  private_class_method :checked_storage, :storage_key
+
+  private
+
+  #: (bool) -> Hash?
+  def locals create
+    create ? (@locals ||= {}) : @locals
+  end
+
+  #: () -> Hash?
+  def storage_hash
+    @storage
+  end
+
+  #: (Hash?) -> Hash?
+  def storage_hash= value
+    @storage = value
+  end
+
+  def check_storage_access
+    return if equal?(Fiber.current)
+    ::Kernel.raise ArgumentError, "Fiber storage can only be accessed from the Fiber it belongs to"
   end
 end

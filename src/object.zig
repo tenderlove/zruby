@@ -939,6 +939,7 @@ pub fn forEachReference(
             if (th.fields.isHeapObject()) visit(ctx, &th.fields);
             if (th.result.isHeapObject()) visit(ctx, &th.result);
             if (th.exception.isHeapObject()) visit(ctx, &th.exception);
+            if (th.root_fiber.isHeapObject()) visit(ctx, &th.root_fiber);
         },
         .fiber => RFiber.forEachReference(v, ctx, visit),
         // Each entry's value is a reference; the names are `SymbolId`s, not objects.

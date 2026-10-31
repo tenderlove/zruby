@@ -61,6 +61,9 @@ class SystemExit
   end
 end
 
+class KeyError < IndexError
+end
+
 class StopIteration < IndexError
   #: () -> untyped
   def result

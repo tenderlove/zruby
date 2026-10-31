@@ -12,6 +12,9 @@ class Thread
     t = allocate
     Primitive.send(t, :adopt_group, Thread.current.group)
     Primitive.rb_thread_spawn(t, args.empty? ? block : proc { block.call(*args) })
+    # Fiber storage carries over to the new thread's root fiber.
+    storage = Primitive.send(Fiber.current, :storage_hash)
+    Primitive.send(Primitive.rb_thread_fiber(t), :storage_hash=, {}.merge!(storage)) unless storage.nil?
     t
   end
 
@@ -113,9 +116,10 @@ class Thread
     @group || ThreadGroup::Default
   end
 
+  # These are fiber-locals: each fiber running on the thread has its own.
   #: (Symbol | String) -> untyped
   def [] key
-    locals = @locals
+    locals = fiber_locals(false)
     locals.nil? ? nil : locals[local_key(key)]
   end
 
@@ -124,23 +128,65 @@ class Thread
   def []= key, value
     k = local_key(key)
     if value.nil?
-      @locals&.delete(k)
+      fiber_locals(false)&.delete(k)
     else
-      (@locals ||= {})[k] = value
+      fiber_locals(true)&.[]=(k, value)
     end
     value
   end
 
+  #: (Symbol | String, *untyped) ?{ (Symbol) -> untyped } -> untyped
+  def fetch key, *default
+    ::Kernel.raise ArgumentError, "wrong number of arguments (given #{default.size + 1}, expected 1..2)" if default.size > 1
+    k = local_key(key)
+    locals = fiber_locals(false)
+    return locals[k] if !locals.nil? && locals.key?(k)
+    return yield(k) if block_given?
+    return default[0] unless default.empty?
+    ::Kernel.raise KeyError, "key not found: #{k.inspect}"
+  end
+
   #: (Symbol | String) -> bool
   def key? key
-    locals = @locals
+    locals = fiber_locals(false)
     !locals.nil? && locals.key?(local_key(key))
   end
 
   #: () -> Array
   def keys
-    locals = @locals
+    locals = fiber_locals(false)
     locals.nil? ? [] : locals.keys
+  end
+
+  # These belong to the thread, shared by all its fibers.
+  #: (Symbol | String) -> untyped
+  def thread_variable_get key
+    vars = @thread_variables
+    vars.nil? ? nil : vars[local_key(key)]
+  end
+
+  # Storing nil removes the key.
+  #: (Symbol | String, untyped) -> untyped
+  def thread_variable_set key, value
+    k = local_key(key)
+    if value.nil?
+      @thread_variables&.delete(k)
+    else
+      (@thread_variables ||= {})[k] = value
+    end
+    value
+  end
+
+  #: (Symbol | String) -> bool
+  def thread_variable? key
+    vars = @thread_variables
+    !vars.nil? && vars.key?(local_key(key))
+  end
+
+  #: () -> Array
+  def thread_variables
+    vars = @thread_variables
+    vars.nil? ? [] : vars.keys
   end
 
   # Give another runnable thread a chance to run.
@@ -153,6 +199,13 @@ class Thread
   #: (ThreadGroup) -> void
   def adopt_group g
     @group = g
+  end
+
+  # The locals Hash of the fiber running on this thread, made when `create`.
+  #: (bool) -> Hash?
+  def fiber_locals create
+    f = Primitive.rb_thread_fiber(self)
+    f.nil? ? nil : Primitive.send(f, :locals, create)
   end
 
   #: (untyped) -> Symbol

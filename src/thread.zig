@@ -26,6 +26,7 @@ pub const RThread = struct {
     result: Value = Value.qnil,
     exception: Value = Value.qnil,
     escaped: ?Error = null,
+    root_fiber: Value = Value.qnil,
 
     pub fn threadCurrent(rt: *Runtime, _: Value) Error!Value {
         return rt.current_thread;
