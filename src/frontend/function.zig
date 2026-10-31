@@ -173,6 +173,7 @@ pub const Arity = struct {
     kw_req_mask: u64 = 0,
     kw_rest: bool = false,
     has_block: bool = false,
+    packs: bool = false,
 
     /// Every declared keyword, required and optional.
     pub fn keywords(self: Arity) u16 {
@@ -855,7 +856,12 @@ pub const Function = struct {
                     .invokeblock => |ib| {
                         const made = findBlock(insn) orelse continue;
                         const m = made.data.makeblock;
-                        try self.splice(bb, insn, m.func, .{ .self = m.self, .args = ib.params, .made = made });
+                        try self.splice(bb, insn, m.func, .{
+                            .self = m.self,
+                            .args = ib.params,
+                            .made = made,
+                            .packed_argc = if (m.func.arity.packs) ib.params.len else null,
+                        });
                         try self.adoptOrder();
                     },
                     else => continue,
@@ -875,6 +881,7 @@ pub const Function = struct {
         /// A block's `makeblock`, whose cref and env stand in for the block frame's. Its
         /// `loadblock` and `block_given` stay: a block sees its creator's, and we're splicing into the creator.
         made: ?*Insn = null,
+        packed_argc: ?usize = null,
 
         /// What `block_given` is in the body, if the splice settles it.
         fn hasBlock(f: SpliceFrame) ?bool {
@@ -916,7 +923,12 @@ pub const Function = struct {
             while (it.next()) |insn| {
                 if (insn.alias != null) continue;
                 const same: ?*Insn = switch (insn.data) {
-                    .getparam => |p| if (p.index == 0) frame.self else frame.args[p.index - 1],
+                    .getparam => |p| if (p.index == 0)
+                        frame.self
+                    else if (frame.packed_argc) |n|
+                        (if (p.index == 1 and n == 1) frame.args[0] else null)
+                    else
+                        frame.args[p.index - 1],
                     .loadblock => if (frame.made == null) frame.block else null,
                     .loadcref => if (frame.made) |m| m.data.makeblock.cref else null,
                     .get_ep => |e| if (frame.made) |m| (if (e.depth == 1) m.data.makeblock.ep else null) else null,
@@ -927,6 +939,7 @@ pub const Function = struct {
                     continue;
                 }
                 const data: ir.Instruction = switch (insn.data) {
+                    .getparam => |p| if (p.index == 2) .{ .loadi = .{ .val = frame.packed_argc.? } } else .{ .loadnil = .{} },
                     .loadblock => if (frame.made == null) .{ .loadnil = .{} } else insn.data,
                     .block_given => if (has_block) |t| (if (t) .{ .loadtrue = .{} } else .{ .loadfalse = .{} }) else insn.data,
                     // Our env is one nearer the block's outer ones than the block's own was.
@@ -1286,10 +1299,16 @@ pub const Function = struct {
         if (made.data != .makeblock) return null;
         const block = made.data.makeblock.func;
         const a = block.arity;
-        if (!takesArgs(a, ib.params.len)) return null;
-        // A pair stays packed for a block that takes one parameter, and one Array
-        // auto-splats for more than one; `takesArgs` ruled out the second.
-        if (ib.pair and a.required < 2) return null;
+        if (ib.splat) return null;
+        if (a.packs) {
+            // Packing several values allocates; one or none binds as itself.
+            if (ib.params.len > 1 or ib.pair) return null;
+        } else {
+            if (!takesArgs(a, ib.params.len)) return null;
+            // A pair stays packed for a block that takes one parameter, and one Array
+            // auto-splats for more than one; `takesArgs` ruled out the second.
+            if (ib.pair and a.required < 2) return null;
+        }
         if (!canInline(block, null, true, true, max_inline_blocks * 4)) return null;
         return made;
     }

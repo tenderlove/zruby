@@ -1,7 +1,7 @@
 class Range
-  #: () ?{ (untyped) -> void } -> Range
+  #: () ?{ (untyped) -> void } -> (Range | Enumerator)
   def each
-    raise NotImplementedError, "Range#each without a block needs Enumerator" unless block_given?
+    return to_enum(:each) { enum_size } unless block_given?
     b = self.begin
     e = self.end
     if b.is_a?(Integer) && (e.nil? || e.is_a?(Numeric))

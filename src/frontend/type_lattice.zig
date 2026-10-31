@@ -179,7 +179,7 @@ pub fn typeSetForRbsName(name: []const u8) ?TypeSet {
     if (std.mem.eql(u8, name, "fix")) return .initOne(.fixnum);
     // Plain objects as far as the lattice can tell, so a result only. Keyed as a
     // receiver, `.object` would hand their rules to every object.
-    if (std.mem.eql(u8, name, "Rational") or std.mem.eql(u8, name, "Complex")) return .initOne(.object);
+    if (std.mem.eql(u8, name, "Rational") or std.mem.eql(u8, name, "Complex") or std.mem.eql(u8, name, "Enumerator")) return .initOne(.object);
     return typeSetForClassName(name);
 }
 

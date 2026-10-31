@@ -332,6 +332,7 @@ pub const Instruction = union(InstructionName) {
         self: *Insn,
         params: []*Insn,
         pair: bool = false,
+        splat: bool = false,
     },
 
     invokebuiltin: struct {

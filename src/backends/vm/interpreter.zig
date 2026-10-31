@@ -1023,6 +1023,17 @@ pub const VM = struct {
         const regs = &self.ec.regs;
         var given = given_in;
         var rest_prebuilt = false;
+        if (ar.packs) {
+            if (given == 1) {
+                regs[lir.arg(2)] = Value.fromInt(1);
+                return .{ .given = 2, .rest_prebuilt = false };
+            }
+            self.ec.sp = sp;
+            const packed_value = try self.packArgs(regs[lir.arg(1)..][0..given]);
+            regs[lir.arg(1)] = packed_value;
+            regs[lir.arg(2)] = Value.fromInt(@intCast(given));
+            return .{ .given = 2, .rest_prebuilt = false };
+        }
         if (lambda) {
             if (!ar.acceptsPositional(given)) return self.rt.raiseArityFor(ar, given);
         } else if (given == 1) {
@@ -1074,6 +1085,22 @@ pub const VM = struct {
         var missing = given;
         while (missing < fill_to) : (missing += 1) regs[lir.arg(@intCast(missing + 1))] = .qnil;
         return .{ .given = given, .rest_prebuilt = rest_prebuilt };
+    }
+
+    /// A packing block's value: the one argument, nil for none, or an Array of several.
+    /// `args` must be rooted: it is read after the Array is allocated.
+    fn packArgs(self: *VM, args: []const Value) RtError!Value {
+        return switch (args.len) {
+            0 => .qnil,
+            1 => args[0],
+            else => {
+                const scope = self.rt.newScope();
+                defer scope.release();
+                const out = scope.hold(RArray, try RArray.init(self.rt, args.len, self.rt.cArray));
+                for (args) |a| out.ptr().pushPresized(self.rt.heap, a);
+                return out.get();
+            },
+        };
     }
 
     fn blockAutosplatLen(ar: Arity, only: Value) ?usize {
@@ -3129,9 +3156,24 @@ pub const VM = struct {
                 var given: usize = x.argc - 1;
                 var rest_prebuilt = false;
 
+                if (x.splat == 1) {
+                    // The compiler hands over a fresh Array, so its elements can be
+                    // spread over the slot it sat in and the ones after.
+                    const lead = given - 1;
+                    const items = regs[lir.arg(@intCast(given))].cast(RArray).slice();
+                    if (lead + items.len + 1 > lir.max_args) {
+                        try self.intoHandler(self.rt.raisef(self.rt.eNotImplementedError, "a `yield` splat wider than {d} arguments is not supported yet", .{lir.max_args - 1}), cursor, entry_sp);
+                        continue :vm v.step(publish, pc);
+                    }
+                    var staged: [lir.max_args]Value = undefined;
+                    for (items, 0..) |item, i| staged[i] = item;
+                    for (staged[0..items.len], 0..) |item, i| regs[lir.arg(@intCast(lead + i + 1))] = item;
+                    given = lead + items.len;
+                }
+
                 // A lambda takes the pair packed, CRuby's `rb_block_pair_yield_optimizable`
                 // refusing it, so a two-parameter lambda raises rather than splitting it.
-                if (x.pair == 1 and (lambda or !bar.takesPairApart())) {
+                if (x.pair == 1 and (lambda or bar.packs or !bar.takesPairApart())) {
                     std.debug.assert(given == 2);
                     const scope = self.rt.newScope();
                     defer scope.release();
@@ -3629,6 +3671,21 @@ pub const VM = struct {
     }
 
     pub fn callISeqMethodWithBlock(self: *VM, method: Value, recv: Value, args: []const Value, blk: Value) RtError!Value {
+        if (args.len > 1 and method.isLayout(.block) and method_mod.codeIseq(method).cast(RISeq).arity.packs) {
+            const scope = self.rt.newScope();
+            defer scope.release();
+            const m = scope.holdRef(method);
+            const r = scope.holdRef(recv);
+            const b = scope.holdRef(blk);
+            const v = scope.holdRef(try self.packArgs(args));
+            return self.enterISeq(m.get(), r.get(), &.{ v.get(), Value.fromInt(@intCast(args.len)) }, b.get());
+        }
+        return self.enterISeq(method, recv, args, blk);
+    }
+
+    /// A packing block arrives here with its `(value, argc)` pair already made when it
+    /// was passed several values, since making it allocates.
+    fn enterISeq(self: *VM, method: Value, recv: Value, args: []const Value, blk: Value) RtError!Value {
         // `arg(0)` is the receiver, so args get one slot fewer. This re-entrant entry
         // stages straight into the register window and does not spill, so it caps at
         // `max_args`. A Ruby call never reaches here — those go through the interpreter's
@@ -3659,7 +3716,13 @@ pub const VM = struct {
         for (args, 0..) |a, i| staged[i + 1] = a;
 
         var given = args.len;
-        if (method.isLayout(.block)) {
+        if (method.isLayout(.block) and ar.packs) {
+            if (args.len <= 1) {
+                staged[1] = if (args.len == 1) args[0] else .qnil;
+                staged[2] = Value.fromInt(@intCast(args.len));
+            }
+            given = 2;
+        } else if (method.isLayout(.block)) {
             if (given == 1) {
                 if (blockAutosplatLen(ar, staged[1])) |n| {
                     if (n + 1 > lir.max_args) {
@@ -4147,7 +4210,7 @@ pub const DefSClass = packed struct(u64) { op: Op, recv: u8, cref: u8, child: u1
 pub const MakeBlock = packed struct(u64) { op: Op, dst: u8, self: u8, cref: u8, ep: u8, child: u16, _pad: u8 = 0 };
 pub const EscapeEnv = packed struct(u64) { op: Op, dst: u8, cur: u8, _pad: u40 = 0 };
 // `saved` is always the top 16 bits, where `leave` finds it: see `savedAt`.
-pub const InvokeBlock = packed struct(u64) { op: Op, argc: u8, pair: u1, _pad: u31 = 0, saved: u16 = 0 };
+pub const InvokeBlock = packed struct(u64) { op: Op, argc: u8, pair: u1, splat: u1 = 0, _pad: u30 = 0, saved: u16 = 0 };
 /// `k` is only read by `callstatic`: the `consts` index of its class, with the
 /// bound method in the slot after it.
 pub const Call = packed struct(u64) {
@@ -4804,6 +4867,7 @@ const Pools = struct {
             .invokeblock => |x| @bitCast(InvokeBlock{
                 .op = .invokeblock,
                 .pair = @intFromBool(x.pair),
+                .splat = @intFromBool(x.splat),
                 .argc = x.argc,
                 .saved = x.saved,
             }),
@@ -5407,7 +5471,7 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
         .escape_block => |x| .{ .escape_block = .{ .dst = x.dst, .cur = x.cur } },
         .checkblock => |x| .{ .checkblock = .{ .dst = x.dst, .src = x.src } },
         .ldrblockself => |x| .{ .ldrblockself = .{ .dst = x.dst, .src = x.src } },
-        .invokeblock => |x| .{ .invokeblock = .{ .argc = x.argc, .pair = x.pair == 1, .saved = x.saved } },
+        .invokeblock => |x| .{ .invokeblock = .{ .argc = x.argc, .pair = x.pair == 1, .splat = x.splat == 1, .saved = x.saved } },
         .call, .callstatic, .callfinal => |x| blk: {
             const site = try callInfoValueAt(iseq, x.ci);
             const info = CallInfo.fromValue(site);
@@ -7287,6 +7351,23 @@ test "a plain yield of two values never packs them" {
         \\   yield 1, 2
         \\ end
         \\ f { |a, b| a * 10 + b }
+    ));
+}
+
+test "yield spreads a splat over the block's parameters" {
+    const mem = testing.allocator;
+    try testing.expectEqual(Value.fromInt(1), try evalSource(mem,
+        \\ def f(*a) = yield(*a)
+        \\ f(1, 2) { |x| x }
+    ));
+    try testing.expectEqual(Value.fromInt(1234), try evalSource(mem,
+        \\ def f = yield(1, *[2, 3], 4)
+        \\ f(&->(a, b, c, d) { a * 1000 + b * 100 + c * 10 + d })
+    ));
+    // `nil` splats to nothing, anything else to itself.
+    try testing.expectEqual(Value.fromInt(1), try evalSource(mem,
+        \\ def f(x) = yield(*x)
+        \\ f(nil) { |*a| a.length } * 10 + f(5) { |*a| a.length }
     ));
 }
 

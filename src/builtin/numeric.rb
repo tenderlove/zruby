@@ -68,14 +68,13 @@ class Integer
     self.equal? 0
   end
 
-  #: () ?{ (Integer) -> void } -> Integer
+  #: () ?{ (Integer) -> void } -> (Integer | Enumerator)
   def times
-    if block_given?
-      i = 0
-      while i < self
-        yield i
-        i = i.saturating_succ
-      end
+    return to_enum(:times) { self < 0 ? 0 : self } unless block_given?
+    i = 0
+    while i < self
+      yield i
+      i = i.saturating_succ
     end
     self
   end

@@ -70,8 +70,9 @@ class String
     end
   end
 
-  #: () ?{ (String) -> void } -> String
+  #: () ?{ (String) -> void } -> (String | Enumerator)
   def each_char
+    return to_enum(:each_char) { length } unless block_given?
     off = 0
     n = bytesize
     while off < n
@@ -92,8 +93,9 @@ class String
   # Each line ends after `sep`. nil yields the whole string, and "" splits it into
   # paragraphs: the blank lines after the first one are skipped, though a run that
   # starts the string stays in its first paragraph.
-  #: (?String?, ?chomp: boolish) { (String) -> void } -> String
+  #: (?String?, ?chomp: boolish) ?{ (String) -> void } -> (String | Enumerator)
   def each_line sep = $/, chomp: false
+    return to_enum(:each_line, sep, chomp: chomp) unless block_given?
     if sep.nil?
       yield self
       return self

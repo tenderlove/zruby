@@ -697,6 +697,7 @@ const Lifter = struct {
                 args[0],
                 args[1..x.argc],
                 x.pair,
+                x.splat,
             ),
             // No implicit receiver: every argument register is a parameter. The name
             // is not in the sequence — the index into the table is the whole

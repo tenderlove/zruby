@@ -513,12 +513,13 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .intern = .{ .recv = recv } });
     }
 
-    pub fn pushInvokeBlock(self: *Scope, block: *Insn, self_op: *Insn, args: []const *Insn, pair: bool) !*Insn {
+    pub fn pushInvokeBlock(self: *Scope, block: *Insn, self_op: *Insn, args: []const *Insn, pair: bool, splat: bool) !*Insn {
         return try self.pushInsn(.{ .invokeblock = .{
             .block = block,
             .self = self_op,
             .params = try self.arena.allocator().dupe(*Insn, args),
             .pair = pair,
+            .splat = splat,
         } });
     }
 

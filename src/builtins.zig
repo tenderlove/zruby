@@ -53,6 +53,7 @@ const features = [_]Feature{
     .{ .name = "require", .file = "<internal:require>", .source = @embedFile("builtin/require.rb") },
     .{ .name = "thread", .file = "<internal:thread>", .source = @embedFile("builtin/thread.rb") },
     .{ .name = "fiber", .file = "<internal:fiber>", .source = @embedFile("builtin/fiber.rb") },
+    .{ .name = "enumerator", .file = "<internal:enumerator>", .source = @embedFile("builtin/enumerator.rb") },
     .{ .name = "signal", .file = "<internal:signal>", .source = @embedFile("builtin/signal.rb") },
     .{ .name = "process", .file = "<internal:process>", .source = @embedFile("builtin/process.rb") },
     .{ .name = "time", .file = "<internal:time>", .source = @embedFile("builtin/time.rb") },
@@ -1394,9 +1395,9 @@ test "Integer#times is a Ruby-implemented iterator" {
     try testing.expectEqual(3, n.toInt());
     try testing.expectEqual(2, (try vm.evalString(mem, "LAST")).toInt());
 
-    // Blockless: the `block_given?` guard makes it a no-op rather than a
-    // NoBlockGiven error.
-    try testing.expectEqual(5, (try vm.evalString(mem, "5.times")).toInt());
+    // Blockless: an Enumerator over the same count.
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem, "5.times.is_a?(Enumerator)"));
+    try testing.expectEqual(5, (try vm.evalString(mem, "5.times.size")).toInt());
 }
 
 test "a module defined in Ruby can be included, and its methods dispatch" {
@@ -3860,6 +3861,80 @@ test "loop runs until a break, a return, or a StopIteration" {
         \\[broke, early, stopped, StopIteration.superclass].inspect
     );
     try testing.expectEqualStrings("[30, :returned, nil, IndexError]", v.cast(RString).slice());
+}
+
+fn expectEnumInspect(expected: []const u8, code: []const u8) !void {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+    const v = try vm.evalString(mem, code);
+    try testing.expectEqualStrings(expected, v.cast(RString).slice());
+}
+
+test "a blockless iterator returns an Enumerator that sizes like its receiver" {
+    try expectEnumInspect("[\"#<Enumerator: [1, 2, 3]:map>\", 3, 3, nil, 2, 0]",
+        \\[[1, 2, 3].map.inspect, [1, 2, 3].each.size, 3.times.size, [1].find.size, [1, 2, 3].each_slice(2).size, -1.times.size].inspect
+    );
+}
+
+test "an Enumerator chains, so map.with_index maps and each_with_index.map indexes" {
+    try expectEnumInspect("[[0, 2, 6], [[1, 0], [2, 1]], [[1, 1], [2, 2]], [2, 4], [[:a, 1, 0]]]",
+        \\[
+        \\  [1, 2, 3].map.with_index { |x, i| x * i },
+        \\  [1, 2].each_with_index.map { |x, i| [x, i] },
+        \\  [1, 2].each.with_index(1).to_a,
+        \\  [1, 2].each.with_object([]) { |x, m| m << x * 2 },
+        \\  {a: 1}.map.with_index { |(k, v), i| [k, v, i] },
+        \\].inspect
+    );
+}
+
+test "Enumerator#next walks the elements on a fiber and ends with StopIteration" {
+    try expectEnumInspect("[1, 2, 2, :stop, \"iteration reached an end\", [1, 2], :stop, 1]",
+        \\e = [1, 2].each
+        \\out = [e.next, e.peek, e.next]
+        \\out << (begin; e.peek; rescue StopIteration; :stop; end)
+        \\begin; e.next; rescue StopIteration => x; out << x.message << x.result; end
+        \\out << (begin; e.next; rescue StopIteration; :stop; end)
+        \\e.rewind
+        \\out << e.next
+        \\out.inspect
+    );
+}
+
+test "Enumerator.new runs its block with a Yielder, lazily for next and take" {
+    try expectEnumInspect("[[0, 1, 1, 2, 3], 0, 1, [[1, 2], 3], [1, 2], 3]",
+        \\fib = Enumerator.new do |y|
+        \\  a, b = 0, 1
+        \\  loop { y << a; a, b = b, a + b }
+        \\end
+        \\two = Enumerator.new { |y| y.yield 1, 2; y << 3 }
+        \\[fib.take(5), fib.next, fib.next, two.to_a, two.next, Enumerator.new(3) { |y| }.size].inspect
+    );
+}
+
+test "Enumerable passes several yielded values on, packed or spread as each method does" {
+    try expectEnumInspect("[[[1, 2], 3], [[1, 2], [3, nil]], [1, 3], [[1, 2], 3], [[[1, 2], 0], [3, 1]], [1, 2], 1, [[[1, 2]], [3]]]",
+        \\class Two
+        \\  include Enumerable
+        \\  def each
+        \\    yield 1, 2
+        \\    yield 3
+        \\    self
+        \\  end
+        \\end
+        \\t = Two.new
+        \\[
+        \\  t.to_a,
+        \\  t.map { |a, b| [a, b] },
+        \\  t.map { |x| x },
+        \\  t.select { |a, b| true },
+        \\  t.each_with_index.to_a,
+        \\  t.find { |a, b| b == 2 },
+        \\  t.count { |a, b| b == 2 },
+        \\  t.partition { |a, b| b },
+        \\].inspect
+    );
 }
 
 test "String#to_sym and #intern return the Symbol of that name" {

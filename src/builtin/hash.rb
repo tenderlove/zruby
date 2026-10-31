@@ -38,11 +38,9 @@ class Hash
   # two values, anything else gets one `[key, value]`, decided from an arity the
   # VM is already reading. Asking here instead would put a second copy of that
   # rule in Ruby, and a branch an inliner would have to fold back out.
-  #: () ?{ (untyped, untyped) -> void } -> Hash
+  #: () ?{ (untyped, untyped) -> void } -> (Hash | Enumerator)
   def each
-    # `yield` raises this on its own, with the same message — but not for an empty
-    # hash, where the loop body never runs. Native `each` refused either way.
-    raise LocalJumpError, "no block given (yield)" unless block_given?
+    return to_enum(:each) { size } unless block_given?
     bound = Primitive.rb_hash_entry_bound(self)
     rebuilds = Primitive.rb_hash_rebuilds(self)
     i = 0
@@ -56,9 +54,9 @@ class Hash
     self
   end
 
-  #: () ?{ (untyped, untyped) -> untyped } -> Hash
+  #: () ?{ (untyped, untyped) -> untyped } -> (Hash | Enumerator)
   def select
-    raise NotImplementedError, "Hash#select without a block needs Enumerator" unless block_given?
+    return to_enum(:select) { size } unless block_given?
     out = {}
     out.compare_by_identity if compare_by_identity?
     each { |k, v| out[k] = v if yield(k, v) }
@@ -66,9 +64,9 @@ class Hash
   end
   alias filter select
 
-  #: () ?{ (untyped, untyped) -> untyped } -> Hash
+  #: () ?{ (untyped, untyped) -> untyped } -> (Hash | Enumerator)
   def reject
-    raise NotImplementedError, "Hash#reject without a block needs Enumerator" unless block_given?
+    return to_enum(:reject) { size } unless block_given?
     out = {}
     out.compare_by_identity if compare_by_identity?
     each { |k, v| out[k] = v unless yield(k, v) }

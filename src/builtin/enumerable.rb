@@ -4,15 +4,16 @@ module Enumerable
   #: () -> Array
   def to_a
     out = []
-    each { |item| out << item }
+    each { |item, argc| Primitive.pack_args; out << item }
     out
   end
 
   #: () ?{ (untyped, Integer) -> void } -> untyped
   def each_with_index
-    raise NotImplementedError, "Enumerable#each_with_index without a block needs Enumerator" unless block_given?
+    return to_enum(:each_with_index) { enum_size } unless block_given?
     i = 0
-    each do |item|
+    each do |item, argc|
+      Primitive.pack_args
       yield item, i
       i = i.saturating_succ
     end
@@ -21,8 +22,8 @@ module Enumerable
 
   #: (untyped) ?{ (untyped, untyped) -> void } -> untyped
   def each_with_object memo
-    raise NotImplementedError, "Enumerable#each_with_object without a block needs Enumerator" unless block_given?
-    each { |item| yield item, memo }
+    return to_enum(:each_with_object, memo) { enum_size } unless block_given?
+    each { |item, argc| Primitive.pack_args; yield item, memo }
     memo
   end
 
@@ -30,25 +31,25 @@ module Enumerable
   def count *args
     n = 0
     if args.length > 0
-      each { |item| n = n.saturating_succ if item == args[0] }
+      each { |item, argc| Primitive.pack_args; n = n.saturating_succ if item == args[0] }
     elsif block_given?
-      each { |item| n = n.saturating_succ if yield item }
+      each { |item, argc| Primitive.pack_args; n = n.saturating_succ if (argc.equal?(1) ? yield(item) : yield(*item)) }
     else
-      each { |_| n = n.saturating_succ }
+      each { |_, argc| Primitive.pack_args; n = n.saturating_succ }
     end
     n
   end
 
   #: (untyped) -> bool
   def include? item
-    each { |elem| return true if elem == item }
+    each { |elem, argc| Primitive.pack_args; return true if elem == item }
     false
   end
 
   #: () ?{ (untyped) -> boolish } -> untyped
   def find
-    raise NotImplementedError, "Enumerable#find without a block needs Enumerator" unless block_given?
-    each { |item| return item if yield item }
+    return to_enum(:find) unless block_given?
+    each { |item, argc| Primitive.pack_args; return item if yield item }
     nil
   end
 
@@ -56,35 +57,38 @@ module Enumerable
   def find_index *args
     i = 0
     if args.length > 0
-      each do |item|
+      each do |item, argc|
+        Primitive.pack_args
         return i if item == args[0]
         i = i.saturating_succ
       end
     else
-      each do |item|
-        return i if yield item
+      each do |item, argc|
+        Primitive.pack_args
+        return i if (argc.equal?(1) ? yield(item) : yield(*item))
         i = i.saturating_succ
       end
     end
     nil
   end
 
-  #: () ?{ (untyped) -> untyped } -> Array
+  #: () ?{ (untyped) -> untyped } -> (Array | Enumerator)
   def map
-    raise NotImplementedError, "Enumerable#map without a block needs Enumerator" unless block_given?
+    return to_enum(:map) { enum_size } unless block_given?
     out = []
-    each { |item| out << yield(item) }
+    each { |item, argc| Primitive.pack_args; out << (argc.equal?(1) ? yield(item) : yield(*item)) }
     out
   end
 
   # One level of flattening, as in CRuby: an Array the block answers spreads,
   # anything else is pushed whole.
-  #: () ?{ (untyped) -> untyped } -> Array
+  #: () ?{ (untyped) -> untyped } -> (Array | Enumerator)
   def flat_map
-    raise NotImplementedError, "Enumerable#flat_map without a block needs Enumerator" unless block_given?
+    return to_enum(:flat_map) { enum_size } unless block_given?
     out = []
-    each do |item|
-      result = yield item
+    each do |item, argc|
+      Primitive.pack_args
+      result = (argc.equal?(1) ? yield(item) : yield(*item))
       if result.is_a? Array
         result.each { |elem| out << elem }
       else
@@ -94,28 +98,29 @@ module Enumerable
     out
   end
 
-  #: () ?{ (untyped) -> boolish } -> Array
+  #: () ?{ (untyped) -> boolish } -> (Array | Enumerator)
   def select
-    raise NotImplementedError, "Enumerable#select without a block needs Enumerator" unless block_given?
+    return to_enum(:select) { enum_size } unless block_given?
     out = []
-    each { |item| out << item if yield item }
+    each { |item, argc| Primitive.pack_args; out << item if yield item }
     out
   end
 
-  #: () ?{ (untyped) -> boolish } -> Array
+  #: () ?{ (untyped) -> boolish } -> (Array | Enumerator)
   def reject
-    raise NotImplementedError, "Enumerable#reject without a block needs Enumerator" unless block_given?
+    return to_enum(:reject) { enum_size } unless block_given?
     out = []
-    each { |item| out << item unless yield item }
+    each { |item, argc| Primitive.pack_args; out << item unless yield item }
     out
   end
 
-  #: () ?{ (untyped) -> untyped } -> Array
+  #: () ?{ (untyped) -> untyped } -> (Array | Enumerator)
   def filter_map
-    raise NotImplementedError, "Enumerable#filter_map without a block needs Enumerator" unless block_given?
+    return to_enum(:filter_map) { enum_size } unless block_given?
     out = []
-    each do |item|
-      result = yield item
+    each do |item, argc|
+      Primitive.pack_args
+      result = (argc.equal?(1) ? yield(item) : yield(*item))
       out << result if result
     end
     out
@@ -124,10 +129,10 @@ module Enumerable
   #: () ?{ (untyped) -> boolish } -> bool
   def any?
     if block_given?
-      each { |item| return true if yield item }
+      each { |item, argc| Primitive.pack_args; return true if (argc.equal?(1) ? yield(item) : yield(*item)) }
     else
       # Without a block an element stands for itself, so the test is truthiness.
-      each { |item| return true if item }
+      each { |item, argc| Primitive.pack_args; return true if item }
     end
     false
   end
@@ -135,9 +140,9 @@ module Enumerable
   #: () ?{ (untyped) -> boolish } -> bool
   def all?
     if block_given?
-      each { |item| return false unless yield item }
+      each { |item, argc| Primitive.pack_args; return false unless (argc.equal?(1) ? yield(item) : yield(*item)) }
     else
-      each { |item| return false unless item }
+      each { |item, argc| Primitive.pack_args; return false unless item }
     end
     true
   end
@@ -145,9 +150,9 @@ module Enumerable
   #: () ?{ (untyped) -> boolish } -> bool
   def none?
     if block_given?
-      each { |item| return false if yield item }
+      each { |item, argc| Primitive.pack_args; return false if (argc.equal?(1) ? yield(item) : yield(*item)) }
     else
-      each { |item| return false if item }
+      each { |item, argc| Primitive.pack_args; return false if item }
     end
     true
   end
@@ -156,13 +161,15 @@ module Enumerable
   def one?
     n = 0
     if block_given?
-      each do |item|
-        next unless yield item
+      each do |item, argc|
+        Primitive.pack_args
+        next unless (argc.equal?(1) ? yield(item) : yield(*item))
         n = n.saturating_succ
         return false if n > 1
       end
     else
-      each do |item|
+      each do |item, argc|
+        Primitive.pack_args
         next unless item
         n = n.saturating_succ
         return false if n > 1
@@ -195,7 +202,8 @@ module Enumerable
     # No initial value means the first element becomes one rather than being
     # folded in, so the fold has to know whether it has seen anything yet.
     started = args.length > 1 || (args.length.equal?(1) && block_given?)
-    each do |item|
+    each do |item, argc|
+      Primitive.pack_args
       if started
         memo = sym.nil? ? yield(memo, item) : memo.send(sym, item)
       else
@@ -210,9 +218,9 @@ module Enumerable
   def sum init = 0
     memo = init
     if block_given?
-      each { |item| memo = memo + yield(item) }
+      each { |item, argc| Primitive.pack_args; memo = memo + yield(item) }
     else
-      each { |item| memo = memo + item }
+      each { |item, argc| Primitive.pack_args; memo = memo + item }
     end
     memo
   end
@@ -223,7 +231,8 @@ module Enumerable
     best = nil
     seen = false
     if block_given?
-      each do |item|
+      each do |item, argc|
+        Primitive.pack_args
         if seen
           c = Primitive.rb_cmpint(Primitive.rb_ensure_cmp(yield(item, best), item, best), item, best)
           best = item if c > 0
@@ -233,7 +242,8 @@ module Enumerable
         end
       end
     else
-      each do |item|
+      each do |item, argc|
+        Primitive.pack_args
         if seen
           c = Primitive.rb_cmpint(Primitive.rb_ensure_cmp(item <=> best, item, best), item, best)
           best = item if c > 0
@@ -252,7 +262,8 @@ module Enumerable
     best = nil
     seen = false
     if block_given?
-      each do |item|
+      each do |item, argc|
+        Primitive.pack_args
         if seen
           c = Primitive.rb_cmpint(Primitive.rb_ensure_cmp(yield(item, best), item, best), item, best)
           best = item if c < 0
@@ -262,7 +273,8 @@ module Enumerable
         end
       end
     else
-      each do |item|
+      each do |item, argc|
+        Primitive.pack_args
         if seen
           c = Primitive.rb_cmpint(Primitive.rb_ensure_cmp(item <=> best, item, best), item, best)
           best = item if c < 0
@@ -276,12 +288,13 @@ module Enumerable
   end
 
   # A bottom-up merge sort over the keys, carrying each element along by index.
-  #: () ?{ (untyped) -> untyped } -> Array
+  #: () ?{ (untyped) -> untyped } -> (Array | Enumerator)
   def sort_by
-    raise NotImplementedError, "Enumerable#sort_by without a block needs Enumerator" unless block_given?
+    return to_enum(:sort_by) { enum_size } unless block_given?
     keys = []
     vals = []
-    each do |item|
+    each do |item, argc|
+      Primitive.pack_args
       keys << yield(item)
       vals << item
     end
@@ -345,26 +358,35 @@ module Enumerable
   #: (*untyped) -> untyped
   def first *args
     if args.length.equal? 0
-      each { |item| return item }
+      each { |item, argc| Primitive.pack_args; return item }
       return nil
     end
 
     n = args[0]
     out = []
     return out if n <= 0
-    each do |item|
+    each do |item, argc|
+      Primitive.pack_args
       out << item
       return out if out.length >= n
     end
     out
   end
 
-  #: () ?{ (untyped) -> boolish } -> Array
+  #: (Integer) -> Array
+  def take n
+    n = Primitive.coerce_to(n, :int)
+    ::Kernel.raise ArgumentError, "attempt to take negative size" if n < 0
+    first(n)
+  end
+
+  #: () ?{ (untyped) -> boolish } -> (Array | Enumerator)
   def partition
-    raise NotImplementedError, "Enumerable#partition without a block needs Enumerator" unless block_given?
+    return to_enum(:partition) { enum_size } unless block_given?
     yes = []
     no = []
-    each do |item|
+    each do |item, argc|
+      Primitive.pack_args
       if yield item
         yes << item
       else
@@ -374,11 +396,12 @@ module Enumerable
     [yes, no]
   end
 
-  #: () ?{ (untyped) -> untyped } -> Hash
+  #: () ?{ (untyped) -> untyped } -> (Hash | Enumerator)
   def group_by
-    raise NotImplementedError, "Enumerable#group_by without a block needs Enumerator" unless block_given?
+    return to_enum(:group_by) { enum_size } unless block_given?
     out = {}
-    each do |item|
+    each do |item, argc|
+      Primitive.pack_args
       key = yield item
       out[key] ||= []
       out[key] << item
@@ -389,7 +412,8 @@ module Enumerable
   #: () -> Hash
   def tally
     out = {}
-    each do |item|
+    each do |item, argc|
+      Primitive.pack_args
       out[item] ||= 0
       out[item] = out[item].succ
     end
@@ -399,9 +423,10 @@ module Enumerable
   #: (Integer) ?{ (Array) -> void } -> untyped
   def each_slice n
     raise ArgumentError, "invalid slice size" if n <= 0
-    raise NotImplementedError, "Enumerable#each_slice without a block needs Enumerator" unless block_given?
+    return to_enum(:each_slice, n) { (s = enum_size) && (s + n - 1) / n } unless block_given?
     group = []
-    each do |item|
+    each do |item, argc|
+      Primitive.pack_args
       group << item
       if group.length >= n
         yield group
@@ -415,9 +440,10 @@ module Enumerable
   #: (Integer) ?{ (Array) -> void } -> untyped
   def each_cons n
     raise ArgumentError, "invalid size" if n <= 0
-    raise NotImplementedError, "Enumerable#each_cons without a block needs Enumerator" unless block_given?
+    return to_enum(:each_cons, n) { (s = enum_size) && [s - n + 1, 0].max } unless block_given?
     window = []
-    each do |item|
+    each do |item, argc|
+      Primitive.pack_args
       window << item
       window.shift if window.length > n
       yield window.dup if window.length.equal? n
@@ -432,6 +458,12 @@ module Enumerable
   alias filter select
   alias member? include?
   alias reduce inject
+  private
+
+  # What a blockless call's Enumerator reports as its size.
+  def enum_size
+    respond_to?(:size) ? size : nil
+  end
 end
 
 # `each` plus this module is the whole contract, and all of these have `each`.

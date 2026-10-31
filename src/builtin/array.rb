@@ -38,8 +38,9 @@ class Array
   end
 
   # @rbs self: Array
-  #: () ?{ (untyped) -> void } -> Array
+  #: () ?{ (untyped) -> void } -> (Array | Enumerator)
   def each
+    return to_enum(:each) { size } unless block_given?
     i = 0
     until i >= length
       yield self[i]
@@ -107,11 +108,9 @@ class Array
     false
   end
 
-  #: () ?{ (untyped) -> untyped } -> Array
+  #: () ?{ (untyped) -> untyped } -> (Array | Enumerator)
   def map
-    # Same answer as `Enumerable#map`, which this shadows: CRuby would hand back
-    # an Enumerator here.
-    raise NotImplementedError, "Array#map without a block needs Enumerator" unless block_given?
+    return to_enum(:map) { size } unless block_given?
     out = []
     i = 0
     until i >= length
@@ -121,9 +120,9 @@ class Array
     out
   end
 
-  #: () ?{ (untyped) -> untyped } -> Array
+  #: () ?{ (untyped) -> untyped } -> (Array | Enumerator)
   def map!
-    raise NotImplementedError, "Array#map! without a block needs Enumerator" unless block_given?
+    return to_enum(:map!) { size } unless block_given?
     i = 0
     until i >= length
       self[i] = yield self[i]
@@ -337,7 +336,7 @@ class Array
     end
   end
 
-  #: (?untyped) ?{ (untyped) -> boolish } -> Integer?
+  #: (?untyped) ?{ (untyped) -> boolish } -> (Integer? | Enumerator)
   def index *args
     raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..1)" if args.size > 1
     i = 0
@@ -349,7 +348,7 @@ class Array
         i = i.saturating_succ
       end
     else
-      raise NotImplementedError, "Array#index without a block needs Enumerator" unless block_given?
+      return to_enum(:index) unless block_given?
       until i >= length
         return i if yield(self[i])
         i = i.saturating_succ
@@ -394,9 +393,9 @@ class Array
     self
   end
 
-  #: () ?{ (untyped) -> boolish } -> Array?
+  #: () ?{ (untyped) -> boolish } -> (Array? | Enumerator)
   def reject!
-    raise NotImplementedError, "Array#reject! without a block needs Enumerator" unless block_given?
+    return to_enum(:reject!) { size } unless block_given?
     i = 0
     w = 0
     while i < length
@@ -412,9 +411,9 @@ class Array
     self
   end
 
-  #: () ?{ (untyped) -> boolish } -> Array
+  #: () ?{ (untyped) -> boolish } -> (Array | Enumerator)
   def delete_if
-    raise NotImplementedError, "Array#delete_if without a block needs Enumerator" unless block_given?
+    return to_enum(:delete_if) { size } unless block_given?
     reject! { |item| yield item }
     self
   end
