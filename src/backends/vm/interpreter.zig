@@ -845,6 +845,16 @@ pub const VM = struct {
             }
         }
 
+        var p = src;
+        const reg_first = @min(first, lir.max_args);
+        while (p < reg_first) : (p += 1) {
+            regs[lir.arg(@intCast(p))] = Value.absent;
+        }
+        var sp_slot = @max(lir.max_args, src);
+        while (sp_slot < first) : (sp_slot += 1) {
+            self.ec.stack[caller_base_sp + (sp_slot - lir.max_args)] = Value.absent;
+        }
+
         for (0..callee_kw.len) |j| {
             const dst_slot = first + j;
             if (dst_slot < lir.max_args) {
@@ -971,6 +981,17 @@ pub const VM = struct {
             if (caller_base_sp + callee_overflow + 1 > self.ec.stack.len) {
                 return error.RubyException;
             }
+        }
+
+        const src: usize = given;
+        var p = src;
+        const reg_first = @min(first, lir.max_args);
+        while (p < reg_first) : (p += 1) {
+            regs[lir.arg(@intCast(p))] = Value.absent;
+        }
+        var sp_slot = @max(lir.max_args, src);
+        while (sp_slot < first) : (sp_slot += 1) {
+            self.ec.stack[caller_base_sp + (sp_slot - lir.max_args)] = Value.absent;
         }
 
         for (callee_kw, 0..) |_, j| {
@@ -1306,7 +1327,7 @@ pub const VM = struct {
         if (callee_overflow > 0) {
             self.ec.stack[caller_base_sp + callee_overflow] = Value.fromInt(callee_overflow);
         }
-        if (!positional_bound and !tail) fillAbsentParams(regs, ar, positional);
+        if (!positional_bound and !tail) try self.fillAbsentParams(regs, caller_base_sp, ar, positional);
 
         const new_sp = if (callee_overflow > 0)
             caller_base_sp + callee_overflow + 1
@@ -1331,11 +1352,32 @@ pub const VM = struct {
         if (missing.items.len > 0) return self.rt.raiseMissingKeywords(missing.items);
     }
 
-    fn fillAbsentParams(regs: []Value, ar: Arity, positional: usize) void {
+    fn fillAbsentParams(
+        self: *VM,
+        regs: []Value,
+        caller_base_sp: usize,
+        ar: Arity,
+        positional: usize,
+    ) RtError!void {
+        const callee_argc = ar.argc();
+        const callee_overflow = if (callee_argc > lir.max_args) callee_argc - lir.max_args else 0;
+
         const end: usize = 1 + ar.required + ar.optional;
-        std.debug.assert(ar.optional == 0 or end <= lir.max_args);
+        const reg_end = @min(end, lir.max_args);
         var i: usize = 1 + positional;
-        while (i < end) : (i += 1) regs[lir.arg(@intCast(i))] = Value.absent;
+        while (i < reg_end) : (i += 1) regs[lir.arg(@intCast(i))] = Value.absent;
+
+        if (callee_overflow > 0) {
+            if (caller_base_sp + callee_overflow + 1 > self.ec.stack.len) {
+                return error.RubyException;
+            }
+
+            var slot: usize = @max(lir.max_args, 1 + positional);
+            while (slot < end) : (slot += 1) {
+                self.ec.stack[caller_base_sp + (slot - lir.max_args)] = Value.absent;
+            }
+            self.ec.stack[caller_base_sp + callee_overflow] = Value.fromInt(callee_overflow);
+        }
 
         // A producer that forgot to fill leaves the register file's cold `qundef` in a
         // declared slot, which would bind as a value. Catching that needs a stale
@@ -2731,7 +2773,30 @@ pub const VM = struct {
                         continue :vm v.step(publish, pc);
                     };
                     rest_prebuilt = ar.has_rest;
-                } else if (def.kind == .iseq) fillAbsentParams(regs, ar, given - kw_count);
+                } else if (def.kind == .iseq) {
+                    if (!kw_named and !kw_splat) {
+                        const callee_argc = ar.argc();
+                        const callee_overflow = if (callee_argc > lir.max_args) callee_argc - lir.max_args else 0;
+                        if (ar.optional > 0 or callee_overflow > 0) {
+                            const caller_argc = @as(usize, given) + 1;
+                            const caller_overflow = if (caller_argc > lir.max_args) caller_argc - lir.max_args else 0;
+                            const caller_base_sp = sp - (if (caller_overflow > 0) caller_overflow + 1 else 0);
+
+                            self.fillAbsentParams(regs, caller_base_sp, ar, given) catch |err| {
+                                try self.intoHandler(err, cursor, entry_sp);
+                                continue :vm v.step(publish, pc);
+                            };
+
+                            sp = if (callee_overflow > 0)
+                                caller_base_sp + callee_overflow + 1
+                            else if (caller_overflow > 0)
+                                sp
+                            else
+                                caller_base_sp;
+                            self.ec.sp = sp;
+                        }
+                    }
+                }
 
                 switch (def.kind) {
                     .native => {
@@ -3798,7 +3863,7 @@ pub const VM = struct {
                 .flags = .{ .rest_prebuilt = ar.has_rest, .caller_has_dropargs = false },
                 .callee_overflow = @intCast(@min(callee_overflow, 255)),
             }).toValue();
-        } else fillAbsentParams(&self.ec.regs, ar, given);
+        } else try self.fillAbsentParams(&self.ec.regs, base_sp, ar, given);
         if (callee_kw.len > 0 and !kw_tail) {
             _ = try self.bindKeywords(&self.ec.regs, base_sp, @intCast(given), ar, given, &.{}, callee_kw);
             self.ec.stack[frame_at + frame_ret_pc] = (FrameCall{
@@ -9878,6 +9943,60 @@ test "keywords past the argument-register window slide across registers and stac
     , "[1, [2, 3], 10, 20, 30, 40, 50, 60, 70]");
 }
 
+test "optional positionals past the argument-register window slide across registers and stack slots" {
+    const mem = testing.allocator;
+
+    try expectStringEval(mem,
+        \\def foo a = 1, b = 2, c = 3, d = 4, e = 5, f = 6, g = 7, h = 8
+        \\  [a, b, c, d, e, f, g, h]
+        \\end
+        \\[
+        \\  foo(),
+        \\  foo(10),
+        \\  foo(10, 20, 30, 40, 50, 60, 70),
+        \\  foo(10, 20, 30, 40, 50, 60, 70, 80)
+        \\].inspect
+    , "[[1, 2, 3, 4, 5, 6, 7, 8], [10, 2, 3, 4, 5, 6, 7, 8], [10, 20, 30, 40, 50, 60, 70, 8], [10, 20, 30, 40, 50, 60, 70, 80]]");
+
+    try expectStringEval(mem,
+        \\def foo a = 1, b = 2, c = 3, d = 4, e = 5, f = 6, g = 7, h = 8, i = 9, j = 10
+        \\  [a, b, c, d, e, f, g, h, i, j]
+        \\end
+        \\[
+        \\  foo(),
+        \\  foo(10, 20, 30, 40, 50, 60, 70),
+        \\  foo(10, 20, 30, 40, 50, 60, 70, 80),
+        \\  foo(10, 20, 30, 40, 50, 60, 70, 80, 90),
+        \\  foo(10, 20, 30, 40, 50, 60, 70, 80, 90, 100)
+        \\].inspect
+    , "[[1, 2, 3, 4, 5, 6, 7, 8, 9, 10], [10, 20, 30, 40, 50, 60, 70, 8, 9, 10], [10, 20, 30, 40, 50, 60, 70, 80, 9, 10], [10, 20, 30, 40, 50, 60, 70, 80, 90, 10], [10, 20, 30, 40, 50, 60, 70, 80, 90, 100]]");
+
+    try expectStringEval(mem,
+        \\def foo req1, req2, a = 1, b = 2, c = 3, d = 4, e = 5, f = 6, g = 7, h = 8
+        \\  [req1, req2, a, b, c, d, e, f, g, h]
+        \\end
+        \\[
+        \\  foo("r1", "r2"),
+        \\  foo("r1", "r2", 10, 20, 30, 40, 50),
+        \\  foo("r1", "r2", 10, 20, 30, 40, 50, 60),
+        \\  foo("r1", "r2", 10, 20, 30, 40, 50, 60, 70, 80)
+        \\].inspect
+    , "[[\"r1\", \"r2\", 1, 2, 3, 4, 5, 6, 7, 8], [\"r1\", \"r2\", 10, 20, 30, 40, 50, 6, 7, 8], [\"r1\", \"r2\", 10, 20, 30, 40, 50, 60, 7, 8], [\"r1\", \"r2\", 10, 20, 30, 40, 50, 60, 70, 80]]");
+
+    try expectStringEval(mem,
+        \\def foo a = 1, b = 2, c = 3, d = 4, e = 5, f = 6, g = 7, h = 8, kw: 99
+        \\  [a, b, c, d, e, f, g, h, kw]
+        \\end
+        \\[
+        \\  foo(),
+        \\  foo(kw: 42),
+        \\  foo(10, kw: 42),
+        \\  foo(10, 20, 30, 40, 50, 60, 70, kw: 42),
+        \\  foo(10, 20, 30, 40, 50, 60, 70, 80, kw: 42)
+        \\].inspect
+    , "[[1, 2, 3, 4, 5, 6, 7, 8, 99], [1, 2, 3, 4, 5, 6, 7, 8, 42], [10, 2, 3, 4, 5, 6, 7, 8, 42], [10, 20, 30, 40, 50, 60, 70, 8, 42], [10, 20, 30, 40, 50, 60, 70, 80, 42]]");
+}
+
 test "optional keywords the calling convention cannot place yet are rejected" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
@@ -11073,7 +11192,6 @@ test "optional parameters the calling convention cannot place yet are rejected" 
 
     for ([_][]const u8{
         "[1].each { |x, y = 5| x }", // a block's arity is checked against `required`
-        "def foo(a, b, c, d, e, f, g, h = 1); end", // past the argument-register window
     }) |src| {
         try testing.expectError(error.NotImplementedError, vm.evalString(mem, src));
     }

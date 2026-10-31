@@ -2459,9 +2459,6 @@ pub const Compiler = struct {
 
                 const list = params.*.optionals.nodes[0..params.*.optionals.size];
                 const first_opt = param_base + params.*.requireds.size;
-                // Past the register window an optional would be read with `ldrarg`, whose
-                // offsets count back from an argc the caller never pushed.
-                if (first_opt + list.len > lir.max_args) return cc.notImplemented(@ptrCast(params), "optional parameters past the argument-register window");
 
                 const opt_names = try scope.arena.allocator().alloc([]const u8, list.len);
                 const opt_vars = try scope.arena.allocator().alloc(Var, list.len);
