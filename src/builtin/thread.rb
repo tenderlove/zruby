@@ -252,39 +252,52 @@ class Thread
 end
 
 class Thread
+  # Owned by a fiber. `@thread` is the owner's thread, which releases it when it
+  # ends, even if the fiber that locked it ended first.
   class Mutex
     #: () -> void
     def initialize
       @owner = nil
+      @thread = nil
       @key = Primitive.rb_thread_wait_key
     end
 
     #: () -> Thread::Mutex
     def lock
-      me = Thread.current
-      raise ThreadError, "deadlock; recursive locking" if @owner.equal?(me)
-      # Nothing switches threads between the check and the claim.
-      Primitive.rb_thread_park(@key) until @owner.nil?
+      me = Primitive.rb_fiber_current
+      th = Thread.current
+      owner = @owner
+      unless owner.equal?(nil)
+        raise ThreadError, "deadlock; recursive locking" if owner.equal?(me)
+        # Another fiber of this thread can't run while this one waits.
+        if @thread.equal?(th)
+          raise ThreadError, "deadlock; lock already owned by another fiber belonging to the same thread"
+        end
+        # Nothing switches threads between the check and the claim.
+        Primitive.rb_thread_park(@key) until @owner.equal?(nil)
+      end
       @owner = me
-      Primitive.send(me, :mutex_locked, self)
+      @thread = th
+      Primitive.send(th, :mutex_locked, self)
       self
     end
 
     #: () -> bool
     def try_lock
       return false unless @owner.nil?
-      @owner = Thread.current
-      Primitive.send(@owner, :mutex_locked, self)
+      @owner = Primitive.rb_fiber_current
+      @thread = Thread.current
+      Primitive.send(@thread, :mutex_locked, self)
       true
     end
 
     #: () -> Thread::Mutex
     def unlock
-      raise ThreadError, "Attempt to unlock a mutex which is not locked" if @owner.nil?
-      unless @owner.equal?(Thread.current)
+      raise ThreadError, "Attempt to unlock a mutex which is not locked" if @owner.equal?(nil)
+      unless @owner.equal?(Primitive.rb_fiber_current)
         raise ThreadError, "Attempt to unlock a mutex which is locked by another thread/fiber"
       end
-      Primitive.send(@owner, :mutex_unlocked, self)
+      Primitive.send(@thread, :mutex_unlocked, self)
       release
       self
     end
@@ -296,7 +309,7 @@ class Thread
 
     #: () -> bool
     def owned?
-      @owner.equal?(Thread.current)
+      @owner.equal?(Primitive.rb_fiber_current)
     end
 
     #: [T] () { () -> T } -> T
@@ -314,6 +327,7 @@ class Thread
     #: () -> void
     def release
       @owner = nil
+      @thread = nil
       Primitive.rb_thread_wake(@key)
     end
   end

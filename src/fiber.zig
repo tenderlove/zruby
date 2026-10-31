@@ -989,3 +989,29 @@ test "Fiber storage refuses bad keys, bad hashes and other fibers" {
         \\].inspect
     );
 }
+
+test "a Mutex belongs to the fiber that locked it" {
+    try expectInspect(
+        \\[true, "deadlock; lock already owned by another fiber belonging to the same thread", "Attempt to unlock a mutex which is locked by another thread/fiber", false, :unlocked, true, false, true]
+    ,
+        \\def err = yield rescue $!.message
+        \\m = Thread::Mutex.new
+        \\f = Fiber.new { m.lock; Fiber.yield m.owned?; m.unlock; :unlocked }
+        \\out = [f.resume, err { m.lock }, err { m.unlock }, m.owned?, f.resume]
+        \\# A fiber that ends holding it leaves it locked; its thread ending lets it go.
+        \\held = Thread::Mutex.new
+        \\Fiber.new { held.lock }.resume
+        \\out << held.locked?
+        \\m2 = Thread.new { m2 = Thread::Mutex.new; Fiber.new { m2.lock }.resume; m2 }.value
+        \\out << m2.locked?
+        \\# Another thread waits for a fiber's lock as usual.
+        \\m3 = Thread::Mutex.new
+        \\holder = Fiber.new { m3.lock; Fiber.yield; m3.unlock }
+        \\holder.resume
+        \\th = Thread.new { m3.lock; m3.owned? }
+        \\Thread.pass
+        \\holder.resume
+        \\out << th.value
+        \\out.inspect
+    );
+}
