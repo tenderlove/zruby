@@ -10,6 +10,13 @@ class Fiber
     Primitive.rb_fiber_resume(self, args)
   end
 
+  # Switches to the fiber without making it return here: it carries on until it
+  # transfers somewhere else, and when it ends, the thread's root fiber continues.
+  #: (*untyped) -> untyped
+  def transfer *args
+    Primitive.rb_fiber_transfer(self, args)
+  end
+
   #: (*untyped) -> untyped
   def self.yield *args
     Primitive.rb_fiber_yield(args.size <= 1 ? args[0] : args)

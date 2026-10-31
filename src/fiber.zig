@@ -173,6 +173,8 @@ pub const RFiber = struct {
     root: bool = false,
     /// Being ended by `Fiber#kill`: the kill unwinding it ends it quietly.
     killed: bool = false,
+    /// Waiting in `Fiber.yield`, so a resume continues it and a transfer may not.
+    yielding: bool = false,
     thread: Value,
     /// A `Proc` taking the first resume's arguments as one Array.
     body: Value = .qnil,
@@ -249,6 +251,10 @@ pub const RFiber = struct {
     /// The running fiber's `Fiber`, creating the root fiber's on first ask.
     fn current(rt: *Runtime, ts: *ThreadState) Error!Value {
         if (ts.fiber_obj != Value.absent) return ts.fiber_obj;
+        return rootFiber(rt, ts);
+    }
+
+    fn rootFiber(rt: *Runtime, ts: *ThreadState) Error!Value {
         if (ts.root_fiber_obj == Value.absent) {
             const f = try Self.init(rt, rt.cFiber, true);
             ts.root_fiber_obj = f;
@@ -282,18 +288,19 @@ pub const RFiber = struct {
 
     /// `Primitive.rb_fiber_resume(fiber, args)`, `args` an Array.
     pub fn resumePrimitive(rt: *Runtime, recv: Value, args: Value) Error!Value {
-        return resumeFiber(rt, recv, args, .value);
+        return switchCall(rt, recv, args, .value, .by_resume);
     }
 
-    /// `Primitive.rb_fiber_raise(fiber, exc)`: resume it with `exc` raised from its
-    /// `Fiber.yield`, or raise it here when it is the running fiber.
+    /// `Primitive.rb_fiber_transfer(fiber, args)`, `args` an Array.
+    pub fn transferPrimitive(rt: *Runtime, recv: Value, args: Value) Error!Value {
+        return switchCall(rt, recv, args, .value, .by_transfer);
+    }
+
+    /// `Primitive.rb_fiber_raise(fiber, exc)`: raise `exc` where the fiber waits, or
+    /// here when it is the running fiber.
     pub fn raisePrimitive(rt: *Runtime, recv: Value, exc: Value) Error!Value {
         _ = try castFiber(rt, recv);
-        if (recv == try current(rt, currentThreadState(rt))) {
-            rt.errinfo = exc;
-            return error.RubyException;
-        }
-        return resumeFiber(rt, recv, exc, .raise);
+        return deliver(rt, recv, exc, .raise);
     }
 
     /// `Primitive.rb_fiber_kill(fiber)`: unwind it, its `ensure`s run. Not for the
@@ -308,18 +315,12 @@ pub const RFiber = struct {
         const scope = rt.newScope();
         defer scope.release();
         const target = scope.holdRef(recv);
-        const me = try current(rt, currentThreadState(rt));
-        if (target.get() == me) {
-            target.get().cast(Self).killed = true;
-            return rt.raiseKill();
-        }
         // The kill carrier, made without leaving it in flight here.
         const saved = scope.holdRef(rt.errinfo);
         _ = rt.raiseKill() catch {};
         const kill = scope.holdRef(rt.errinfo);
         rt.errinfo = saved.get();
-        target.get().cast(Self).killed = true;
-        _ = try resumeFiber(rt, target.get(), kill.get(), .kill);
+        _ = try deliver(rt, target.get(), kill.get(), .kill);
         return Value.qnil;
     }
 
@@ -343,25 +344,63 @@ pub const RFiber = struct {
     }
 
     const Delivery = enum { value, raise, kill };
+    const Mode = enum { by_resume, by_transfer };
 
-    /// Switch to `recv`, handing it `payload`: resume arguments, or an exception to
-    /// raise from where it waits.
-    fn resumeFiber(rt: *Runtime, recv: Value, payload: Value, how: Delivery) Error!Value {
+    /// Raise `exc` where `recv` waits, as `Fiber#raise` and `#kill` do: past the
+    /// fibers it is resuming to the one at the end, by transfer when that one was
+    /// left by a transfer.
+    fn deliver(rt: *Runtime, recv: Value, exc: Value, how: Delivery) Error!Value {
+        const ts = currentThreadState(rt);
+        const scope = rt.newScope();
+        defer scope.release();
+        const target = scope.holdRef(recv);
+        const e = scope.holdRef(exc);
+        const me = try current(rt, ts);
+
+        var t = target.get();
+        while (t.cast(Self).resuming != Value.qnil) t = t.cast(Self).resuming;
+        const f = t.cast(Self);
+        if (how == .kill) f.killed = true;
+        if (t == me) {
+            rt.errinfo = e.get();
+            return error.RubyException;
+        }
+        const mode: Mode = if (f.status == .suspended and !f.yielding) .by_transfer else .by_resume;
+        return switchCall(rt, t, e.get(), how, mode);
+    }
+
+    /// Switch to `recv`, handing it `payload`: arguments, or an exception to raise
+    /// from where it waits. A resume makes it return here when it yields or ends;
+    /// a transfer leaves no way back.
+    fn switchCall(rt: *Runtime, recv: Value, payload: Value, how: Delivery, mode: Mode) Error!Value {
         const ts = currentThreadState(rt);
         const scope = rt.newScope();
         defer scope.release();
         const target = scope.holdRef(recv);
         const argv = scope.holdRef(payload);
+        // A transferred-to fiber that ends goes back through the root fiber.
+        if (mode == .by_transfer) _ = try rootFiber(rt, ts);
         const me = scope.holdRef(try current(rt, ts));
 
         var f = try castFiber(rt, target.get());
         if (!f.root and f.body == Value.qnil) return rt.raiseWith(rt.eFiberError, "uninitialized fiber");
-        if (how == .raise and f.status == .created) return rt.raiseWith(rt.eFiberError, "cannot raise exception on unborn fiber");
-        if (f.status == .terminated) return rt.raiseWith(rt.eFiberError, "attempt to resume a terminated fiber");
-        if (target.get() == me.get()) return rt.raiseWith(rt.eFiberError, "attempt to resume the current fiber");
-        if (f.prev != Value.qnil) return rt.raiseWith(rt.eFiberError, "attempt to resume a resumed fiber (double resume)");
-        if (f.resuming != Value.qnil) return rt.raiseWith(rt.eFiberError, "attempt to resume a resuming fiber");
+        switch (mode) {
+            .by_resume => {
+                if (how != .value and f.status == .created) return rt.raiseWith(rt.eFiberError, "cannot raise exception on unborn fiber");
+                if (f.status == .terminated) return rt.raiseWith(rt.eFiberError, "attempt to resume a terminated fiber");
+                if (target.get() == me.get()) return rt.raiseWith(rt.eFiberError, "attempt to resume the current fiber");
+                if (f.prev != Value.qnil) return rt.raiseWith(rt.eFiberError, "attempt to resume a resumed fiber (double resume)");
+                if (f.resuming != Value.qnil) return rt.raiseWith(rt.eFiberError, "attempt to resume a resuming fiber");
+                if (f.status != .created and !f.yielding) return rt.raiseWith(rt.eFiberError, "attempt to resume a transferring fiber");
+            },
+            .by_transfer => {
+                if (target.get() == me.get()) return pack(argv.get());
+                if (f.resuming != Value.qnil) return rt.raiseWith(rt.eFiberError, "attempt to transfer to a resuming fiber");
+                if (f.yielding) return rt.raiseWith(rt.eFiberError, "attempt to transfer to a yielding fiber");
+            },
+        }
         if (f.thread != rt.current_thread) return rt.raiseWith(rt.eFiberError, "fiber called across threads");
+        if (f.status == .terminated) return rt.raiseWith(rt.eFiberError, "dead fiber called");
 
         if (f.status == .created) {
             const s = try newState(rt);
@@ -374,8 +413,11 @@ pub const RFiber = struct {
             ts.transfer = argv.get();
             ts.transfer_error = error.RubyException;
         }
-        rt.heap.writeRef(target.get(), &f.prev, me.get());
-        rt.heap.writeRef(me.get(), &me.get().cast(Self).resuming, target.get());
+        if (mode == .by_resume) {
+            f.yielding = false;
+            rt.heap.writeRef(target.get(), &f.prev, me.get());
+            rt.heap.writeRef(me.get(), &me.get().cast(Self).resuming, target.get());
+        }
         return switchTo(rt, ts, target.get());
     }
 
@@ -397,6 +439,7 @@ pub const RFiber = struct {
         const prev = me.prev;
         if (prev == Value.qnil) return rt.raiseWith(rt.eFiberError, "attempt to yield on a not resumed fiber");
         me.prev = .qnil;
+        me.yielding = true;
         prev.cast(Self).resuming = .qnil;
         ts.transfer = value;
         return switchTo(rt, ts, prev);
@@ -486,10 +529,17 @@ pub const RFiber = struct {
         me.state = null;
         // Freed by whoever runs next, once this stack is not in use.
         ts.dead_fiber = s;
-        const prev = me.prev;
-        me.prev = .qnil;
-        prev.cast(Self).resuming = .qnil;
-        _ = switchTo(rt, ts, prev) catch {};
+        // Back to the fiber that resumed it, or, after a transfer, to the end of the
+        // chain of resumes that starts at the root fiber.
+        var back = me.prev;
+        if (back == Value.qnil) {
+            back = ts.root_fiber_obj;
+            while (back.cast(Self).resuming != Value.qnil) back = back.cast(Self).resuming;
+        } else {
+            me.prev = .qnil;
+            back.cast(Self).resuming = .qnil;
+        }
+        _ = switchTo(rt, ts, back) catch {};
         unreachable;
     }
 
@@ -806,5 +856,59 @@ test "Fiber#backtrace lists a suspended fiber's frames" {
         \\done = Fiber.new {}
         \\done.resume
         \\[before, bt.any? { |l| l.include?("deep") }, f.backtrace(1).size == bt.size - 1, done.backtrace].inspect
+    );
+}
+
+test "Fiber#transfer passes control around without making the target return" {
+    try expectInspect(
+        \\[:ping_done, ["ping0", "pong", "ping1", "pong", "ping2", "pong"], [1, 2], [:manager_got, 10], [:worker_got, :back]]
+    ,
+        \\log = []
+        \\ping = Fiber.new { |pong| 3.times { |i| log << "ping#{i}"; pong = pong.transfer(Fiber.current) }; :ping_done }
+        \\pong = Fiber.new { |pi| loop { log << "pong"; pi = pi.transfer(Fiber.current) } }
+        \\out = [ping.transfer(pong), log, Fiber.current.transfer(1, 2)]
+        \\manager = nil
+        \\worker = Fiber.new { |x| [:worker_got, manager.transfer(x * 2)] }
+        \\manager = Fiber.new { out << [:manager_got, worker.transfer(5)]; worker.transfer(:back) }
+        \\out << manager.transfer
+        \\out.inspect
+    );
+}
+
+test "a transferred fiber can't be resumed or yield, and a resumed one can't be transferred to" {
+    try expectInspect(
+        \\["attempt to yield on a not resumed fiber", "attempt to transfer to a yielding fiber", "attempt to transfer to a resuming fiber", "dead fiber called", :from_d, "attempt to resume a transferring fiber", :d_end]
+    ,
+        \\def err = yield rescue $!.message
+        \\root = Fiber.current
+        \\a = Fiber.new { Fiber.yield }
+        \\a.resume
+        \\outer = nil
+        \\inner = Fiber.new { err { outer.transfer } }
+        \\outer = Fiber.new { inner.resume }
+        \\b = Fiber.new {}
+        \\b.transfer
+        \\d = Fiber.new { root.transfer(:from_d); :d_end }
+        \\[
+        \\  err { Fiber.new { Fiber.yield }.transfer },
+        \\  err { a.transfer },
+        \\  outer.resume,
+        \\  err { b.transfer },
+        \\  d.transfer,
+        \\  err { d.resume },
+        \\  d.transfer,
+        \\].inspect
+    );
+}
+
+test "Fiber#raise and #kill reach a fiber that transferred away" {
+    try expectInspect("[[:caught, \"zap\"], false, :ensure]",
+        \\root = Fiber.current
+        \\e = Fiber.new { begin; root.transfer; rescue => x; [:caught, x.message]; end }
+        \\e.transfer
+        \\log = []
+        \\f = Fiber.new { begin; root.transfer; ensure; log << :ensure; end }
+        \\f.transfer
+        \\[e.raise(RuntimeError, "zap"), f.kill.alive?, log[0]].inspect
     );
 }

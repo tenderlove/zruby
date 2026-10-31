@@ -156,6 +156,7 @@ pub const table = [_]Builtin{
     Builtin.of("rb_fiber_yield", @import("fiber.zig").RFiber.yieldPrimitive, .top),
     Builtin.of("rb_fiber_current", @import("fiber.zig").RFiber.currentPrimitive, .top),
     Builtin.of("rb_fiber_alive", @import("fiber.zig").RFiber.alivePrimitive, .initMany(&.{ .true_, .false_ })),
+    Builtin.of("rb_fiber_transfer", @import("fiber.zig").RFiber.transferPrimitive, .top),
     Builtin.of("rb_fiber_raise", @import("fiber.zig").RFiber.raisePrimitive, .top),
     Builtin.of("rb_fiber_kill", @import("fiber.zig").RFiber.killPrimitive, .initOne(.nil)),
     Builtin.of("rb_fiber_root", @import("fiber.zig").RFiber.rootPrimitive, .initMany(&.{ .true_, .false_ })),
