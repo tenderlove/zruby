@@ -25,6 +25,7 @@ KNOWN_FAILURES = File.join(ROOT, "test/btest/known_failures.txt")
 # Whole files that test something zruby doesn't have, rather than a gap to close.
 SKIPPED_FILES = {
   "test_ractor.rb" => "no Ractors yet",
+  "test_ractor_nt_switch.rb" => "no Ractors yet",
   "test_yjit.rb" => "YJIT-specific",
   "test_yjit_30k_ifelse.rb" => "YJIT-specific",
   "test_yjit_30k_methods.rb" => "YJIT-specific",
