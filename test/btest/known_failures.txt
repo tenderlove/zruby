@@ -1,16 +1,9 @@
 # Bootstrap-test assertions zruby is known to fail. Regenerate with
 # `zig build btest -- --record`; see tool/btest/main.rb.
-test_block.rb:b8c94d39eb49d075 test_block.rb:342
-test_block.rb:42040965c2d6b6f0 test_block.rb:417
 test_block.rb:57666b74c1726922 test_block.rb:447
 test_block.rb:2f0d6b35a199fa1a test_block.rb:510
 test_class.rb:cc4eb84ddc3795bf test_class.rb:122
 test_class.rb:59cfcf0c7c277991 test_class.rb:123
-test_class.rb:2dcd962e31e33f1c test_class.rb:144
-test_constant_cache.rb:c677f602019b8c80 test_constant_cache.rb:46
-test_constant_cache.rb:2594c372755bb9e8 test_constant_cache.rb:66
-test_constant_cache.rb:da227d69e9aa67ea test_constant_cache.rb:88
-test_constant_cache.rb:1d7fc5e1c99515e7 test_constant_cache.rb:135
 test_constant_cache.rb:f7287dc5ed1ad622 test_constant_cache.rb:161
 test_constant_cache.rb:bc692b9975875af4 test_constant_cache.rb:176
 test_eval.rb:5ecabdbbe9bacf8c test_eval.rb:338
@@ -20,17 +13,15 @@ test_fiber.rb:150286c2f3f96cc1 test_fiber.rb:21
 test_fiber.rb:8fd452a24d218132 test_fiber.rb:26
 test_fiber.rb:03c8b04941070378 test_fiber.rb:49
 test_finalizer.rb:8f41affa703b08c7 test_finalizer.rb:10
-test_fork.rb:6d1b0f43ed2ce242 test_fork.rb:1
 test_fork.rb:ea576faf2c2ec7cc test_fork.rb:33
 test_fork.rb:2f7c72e17e48c164 test_fork.rb:59
-test_fork.rb:8c2719371ad4f68e test_fork.rb:78
+test_insns.rb:43ce8cbd28934c69 test_insns.rb:473
+test_insns.rb:333adc5c85d8e7b4 test_insns.rb:473
 test_insns.rb:62962d1977d9f343 test_insns.rb:473
 test_insns.rb:30e2ab95f2f8eb85 test_insns.rb:473
-test_insns.rb:dbca57cf027f4feb test_insns.rb:473
-test_insns.rb:5a6b6e5c994ad702 test_insns.rb:473
-test_insns.rb:333adc5c85d8e7b4 test_insns.rb:473
-test_insns.rb:43ce8cbd28934c69 test_insns.rb:473
 test_insns.rb:7ea0447ab73dc700 test_insns.rb:473
+test_insns.rb:5a6b6e5c994ad702 test_insns.rb:473
+test_insns.rb:dbca57cf027f4feb test_insns.rb:473
 test_io.rb:4c23daca493b44bf test_io.rb:43
 test_io.rb:413affa24a2a8daa test_io.rb:59
 test_io.rb:ad4a575e790144c8 test_io.rb:76
@@ -42,8 +33,6 @@ test_massign.rb:4fa73d7598b846e5 test_massign.rb:8
 test_massign.rb:0eabedc16a62228c test_massign.rb:165
 test_method.rb:16ead1548284530a test_method.rb:944
 test_method.rb:e36b57ba6193f868 test_method.rb:1378
-test_method.rb:2e5eb66e84b5b87d test_method.rb:1423
-test_proc.rb:2887f32739a1429e test_proc.rb:38
 test_proc.rb:58562497bf09cf25 test_proc.rb:250
 test_proc.rb:5cabee02f715b95a test_proc.rb:355
 test_struct.rb:aec1444498b5ced4 test_struct.rb:1
@@ -52,10 +41,7 @@ test_syntax.rb:2e1496522ff3b45a test_syntax.rb:614
 test_syntax.rb:ec0441b55ca58f3c test_syntax.rb:630
 test_syntax.rb:8bb86daa76812246 test_syntax.rb:814
 test_thread.rb:57a26cc60da09c3b test_thread.rb:232
-test_thread.rb:40f02cf0d189faaa test_thread.rb:245
-test_thread.rb:97a7c0e7d967fde4 test_thread.rb:259
 test_thread.rb:7d6b24689e91b154 test_thread.rb:422
-test_thread.rb:92f1e447f76bddeb test_thread.rb:471
 test_thread.rb:816722514c92dcdb test_thread.rb:479
 test_thread.rb:7bb0a42d50dc0bfd test_thread.rb:518
 test_thread.rb:8b7cb572fc5557ce test_thread.rb:532
