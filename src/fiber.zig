@@ -399,6 +399,10 @@ pub const RFiber = struct {
         if (runBody(rt, ts)) |r| {
             ts.transfer = r;
         } else |e| {
+            // A break or return only targets frames on its own fiber: a block reaches
+            // another fiber as a Proc, and making one moves every env it can reach to
+            // the heap, which no frame here matches.
+            std.debug.assert(e != error.RubyException or rt.errinfo.classOf() != rt.cThrowData);
             ts.transfer_error = e;
             ts.transfer = if (e == error.RubyException) rt.errinfo else .qnil;
         }
@@ -599,5 +603,64 @@ test "a thread reusing a dead thread's stacks starts clean" {
         \\a = []
         \\a << a
         \\Thread.new { [catch(:tag) { throw :tag, :caught }, a.hash == a.hash] }.value.inspect
+    );
+}
+
+test "break and return can't leave a fiber for a frame outside it" {
+    try expectInspect(
+        \\[[LocalJumpError, "break from proc-closure"], [:fell_through, [LocalJumpError, "unexpected return"]], [:ok, 3], [LocalJumpError, "unexpected return"], [[LocalJumpError, "unexpected return"], [:ensure]]]
+    ,
+        \\def try
+        \\  [:ok, yield]
+        \\rescue Exception => e
+        \\  [e.class, e.message]
+        \\end
+        \\def ret_home
+        \\  pr = proc { return 42 }
+        \\  [:fell_through, try { Fiber.new { pr.call }.resume }]
+        \\end
+        \\def ensure_order
+        \\  log = []
+        \\  pr = proc { begin; return 1; ensure; log << :ensure; end }
+        \\  [try { Fiber.new { pr.call }.resume }, log]
+        \\end
+        \\pr = proc { break 1 }
+        \\[
+        \\  try { Fiber.new { pr.call }.resume },
+        \\  ret_home,
+        \\  try { Fiber.new { [3].each { |y| break y } }.resume },
+        \\  try { Fiber.new { return 5 }.resume },
+        \\  ensure_order,
+        \\].inspect
+    );
+}
+
+test "a yield inside a fiber runs the method's block, which can't break or return across" {
+    try expectInspect(
+        \\[11, [21, 21], [LocalJumpError, "break from proc-closure"], [LocalJumpError, "unexpected return"], 5, [UncaughtThrowError, "uncaught throw :t"]]
+    ,
+        \\def try
+        \\  yield
+        \\rescue Exception => e
+        \\  [e.class, e.message]
+        \\end
+        \\def viaf = Fiber.new { yield }.resume
+        \\def m2
+        \\  y = 20
+        \\  [viaf { y += 1; y }, y]
+        \\end
+        \\def m4
+        \\  viaf { return 6 }
+        \\  :fell
+        \\end
+        \\x = 10
+        \\[
+        \\  viaf { x + 1 },
+        \\  m2,
+        \\  try { viaf { break 3 } },
+        \\  try { m4 },
+        \\  viaf { next 5 },
+        \\  try { catch(:t) { Fiber.new { throw :t, 7 }.resume } },
+        \\].inspect
     );
 }
