@@ -195,6 +195,37 @@ pub const ExecutionContext = struct {
         self.catch_tags.deinit(mem);
     }
 
+    /// Visit every slot holding a `Value`: registers, the live value stack, pending
+    /// rest/block, held handles, `$~`, recursion guards and catch tags.
+    pub fn scanRoots(self: *ExecutionContext, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *Value) void) void {
+        for (&self.regs) |*slot| {
+            if (slot.isHeapObject()) visit(ctx, slot);
+        }
+        for (self.stack[0..self.sp]) |*slot| {
+            if (slot.isHeapObject()) visit(ctx, slot);
+        }
+        if (self.pending_rest.isHeapObject()) visit(ctx, &self.pending_rest);
+        // Live for the duration of a native call that inspects its passed block.
+        if (self.passed_block.isHeapObject()) visit(ctx, &self.passed_block);
+        if (self.private_const_ref.isHeapObject()) visit(ctx, &self.private_const_ref);
+        const hs = &self.handle_stack;
+        for (hs.handles[0..hs.len]) |*slot| {
+            if (slot.isHeapObject()) visit(ctx, slot);
+        }
+        self.trimSvars();
+        for (self.svars.items) |*e| {
+            if (e.backref.isHeapObject()) visit(ctx, &e.backref);
+        }
+        for (self.recursion_guard.items) |*e| {
+            inline for (.{ &e.obj, &e.pair }) |slot| {
+                if (slot.isHeapObject()) visit(ctx, slot);
+            }
+        }
+        for (self.catch_tags.items) |*e| {
+            if (e.tag.isHeapObject()) visit(ctx, &e.tag);
+        }
+    }
+
     /// Drop the entries of frames that have returned.
     pub fn trimSvars(self: *ExecutionContext) void {
         while (self.svars.items.len > 0 and self.svars.items[self.svars.items.len - 1].fp >= self.sp) {
@@ -339,7 +370,7 @@ pub const VM = struct {
 
         const ts = try rt.makeMainThread(mem, vm);
 
-        vm.* = .{ .rt = rt, .ec = ts.ec };
+        vm.* = .{ .rt = rt, .ec = ts.ec() };
 
         return vm;
     }

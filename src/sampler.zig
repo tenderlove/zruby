@@ -219,7 +219,7 @@ fn copy(sched: *Scheduler, buf: *StackBuffer) Snapshot {
             dropped += 1;
             continue;
         }
-        const rec = ts.ec.recordStack(buf.scratch[nframes..]);
+        const rec = ts.ec().recordStack(buf.scratch[nframes..]);
         for (buf.scratch[nframes..][0..rec.len], buf.frames[nframes..][0..rec.len]) |f, *info| {
             info.* = interp.frameInfo(f);
         }

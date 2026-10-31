@@ -351,12 +351,12 @@ pub fn indexOf(tbl: []const Builtin, name: []const u8) ?u16 {
 /// `rb_recursion_pop` with the same arguments from an `ensure`. `pair` is nil for
 /// an unpaired guard.
 fn recursionPush(rt: *Runtime, mid: Value, obj: Value, pair: Value) Error!Value {
-    const ec = rt.current_thread.cast(@import("thread.zig").RThread).state.?.ec;
+    const ec = rt.current_thread.cast(@import("thread.zig").RThread).state.?.ec();
     return Value.fromBool(try ec.recursionPush(rt.mem, mid, obj, pair));
 }
 
 fn recursionPop(rt: *Runtime, mid: Value, obj: Value, pair: Value) Error!Value {
-    rt.current_thread.cast(@import("thread.zig").RThread).state.?.ec.recursionPop(mid, obj, pair);
+    rt.current_thread.cast(@import("thread.zig").RThread).state.?.ec().recursionPop(mid, obj, pair);
     return Value.qnil;
 }
 

@@ -16,6 +16,7 @@ const RNumeric = @import("numeric.zig").RNumeric;
 const handle = @import("handle.zig");
 const Wants = @import("reactor.zig").Wants;
 const Scheduler = @import("scheduler.zig").Scheduler;
+const FiberState = @import("fiber.zig").FiberState;
 
 pub const RThread = struct {
     header: ObjectHeader,
@@ -84,7 +85,7 @@ pub const RThread = struct {
     }
 
     pub fn newScope(self: *RThread) handle.Scope {
-        return self.state.?.ec.scope();
+        return self.state.?.ec().scope();
     }
 
     fn castThread(rt: *Runtime, v: Value) Error!*Self {
@@ -196,7 +197,7 @@ pub const RThread = struct {
         const ts = th.state orelse return Value.qnil;
         if (ts.status == .finished) return Value.qnil;
 
-        const infos = try interp.resolveStack(rt.mem, ts.ec);
+        const infos = try interp.resolveStack(rt.mem, ts.ec());
         defer rt.mem.free(infos);
 
         const scope = rt.newScope();
@@ -264,10 +265,9 @@ pub const RThread = struct {
 pub const ThreadState = struct {
     vm: *VM,
     rt: *Runtime,
-    ec: *ExecutionContext,
-    value_stack: ?[]Value = null,
-    cstack: ?coroutine.MappedStack = null,
-    context: coroutine.Context = .{},
+    root_fiber: FiberState,
+    /// The fiber running on this thread: `root_fiber` or a Ruby `Fiber` it resumed.
+    fiber: *FiberState,
 
     rthread: Value = Value.absent,
     body: Value = Value.absent,
@@ -295,36 +295,20 @@ pub const ThreadState = struct {
     /// `sleeping` is in `Kernel#sleep` until `wake_at`.
     pub const Status = enum { runnable, running, blocked, io_wait, sleeping, finished };
 
-    /// Visit every root this thread holds: its execution context (registers, live value
-    /// stack, pending rest/block) and its Ruby values. Called by `VM.forEachRoot` for
+    pub fn ec(self: *ThreadState) *ExecutionContext {
+        return &self.fiber.ec;
+    }
+
+    pub fn deinit(self: *ThreadState, mem: std.mem.Allocator) void {
+        self.root_fiber.deinit(mem);
+        mem.destroy(self);
+    }
+
+    /// Visit every root this thread holds: its root fiber's execution context and its
+    /// Ruby values. Called by `VM.forEachRoot` for
     /// every live thread.
     pub fn scanRoots(self: *ThreadState, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *Value) void) void {
-        for (&self.ec.regs) |*slot| {
-            if (slot.isHeapObject()) visit(ctx, slot);
-        }
-        for (self.ec.stack[0..self.ec.sp]) |*slot| {
-            if (slot.isHeapObject()) visit(ctx, slot);
-        }
-        if (self.ec.pending_rest.isHeapObject()) visit(ctx, &self.ec.pending_rest);
-        // Live for the duration of a native call that inspects its passed block.
-        if (self.ec.passed_block.isHeapObject()) visit(ctx, &self.ec.passed_block);
-        if (self.ec.private_const_ref.isHeapObject()) visit(ctx, &self.ec.private_const_ref);
-        const hs = &self.ec.handle_stack;
-        for (hs.handles[0..hs.len]) |*slot| {
-            if (slot.isHeapObject()) visit(ctx, slot);
-        }
-        self.ec.trimSvars();
-        for (self.ec.svars.items) |*e| {
-            if (e.backref.isHeapObject()) visit(ctx, &e.backref);
-        }
-        for (self.ec.recursion_guard.items) |*e| {
-            inline for (.{ &e.obj, &e.pair }) |slot| {
-                if (slot.isHeapObject()) visit(ctx, slot);
-            }
-        }
-        for (self.ec.catch_tags.items) |*e| {
-            if (e.tag.isHeapObject()) visit(ctx, &e.tag);
-        }
+        self.root_fiber.ec.scanRoots(ctx, visit);
         inline for (.{ &self.rthread, &self.body, &self.pending_raise }) |slot| {
             if (slot.isHeapObject()) visit(ctx, slot);
         }

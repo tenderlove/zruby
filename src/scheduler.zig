@@ -5,6 +5,7 @@ const VM = interp.VM;
 const ExecutionContext = interp.ExecutionContext;
 const ThreadState = @import("thread.zig").ThreadState;
 const RThread = @import("thread.zig").RThread;
+const FiberState = @import("fiber.zig").FiberState;
 const reactor_mod = @import("reactor.zig");
 const Reactor = reactor_mod.Reactor;
 pub const Wants = reactor_mod.Wants;
@@ -67,6 +68,7 @@ pub const Scheduler = struct {
     timed: usize = 0,
 
     preemption: Preemption = .none,
+    thread_stacks: FiberState.Sizes = .{},
     timeslicer: ?Timeslicer = null,
 
     /// Register the main thread as thread 0. Called at VM init, before bootstrap, so the
@@ -80,30 +82,17 @@ pub const Scheduler = struct {
     }
 
     pub fn makeThread(self: *Scheduler, mem: std.mem.Allocator, rt: *Runtime, vm: *VM, rthread: Value) !*ThreadState {
-        const value_stack = try mem.alloc(Value, VM.stack_size);
-        errdefer mem.free(value_stack);
-        @memset(std.mem.sliceAsBytes(value_stack), Value.undef_fill_byte);
-
-        const ec = try mem.create(ExecutionContext);
-        errdefer mem.destroy(ec);
-        ec.* = .{ .stack = value_stack };
-        @memset(std.mem.sliceAsBytes(&ec.regs), Value.undef_fill_byte);
-
-        const cstack = try coroutine.MappedStack.map(coroutine.default_stack_bytes);
-        errdefer cstack.unmap();
-
         const ts = try mem.create(ThreadState);
         errdefer mem.destroy(ts);
         ts.* = .{
             .rt = rt,
             .vm = vm,
-            .ec = ec,
-            .value_stack = value_stack,
-            .cstack = cstack,
+            .root_fiber = undefined,
+            .fiber = &ts.root_fiber,
             .rthread = rthread,
             .body = Value.absent,
         };
-        coroutine.initialize(&ts.context, threadEntry, cstack.usable);
+        try ts.root_fiber.init(mem, self.thread_stacks, threadEntry);
         ts.serial = self.next_serial;
         self.next_serial += 1;
         self.link(ts);
@@ -328,7 +317,8 @@ pub const Scheduler = struct {
     /// The entry a spawned thread's coroutine starts at: run its block, record the
     /// outcome, wake any joiners, and hand control back to the scheduler for good.
     fn threadEntry(_: *coroutine.Context, self_ctx: *coroutine.Context) callconv(.c) noreturn {
-        const ts: *ThreadState = @fieldParentPtr("context", self_ctx);
+        const fiber: *FiberState = @fieldParentPtr("context", self_ctx);
+        const ts: *ThreadState = @fieldParentPtr("root_fiber", fiber);
         const rt = ts.vm.rt;
         const sched = &rt.scheduler;
         // `ts.rthread` is a root, so it is current after whatever the body allocated.
@@ -350,7 +340,7 @@ pub const Scheduler = struct {
         ts.status = .finished;
         sched.wake(ts);
         // `schedLoop` frees this thread, stacks and all, once it is off them.
-        coroutine.transfer(&ts.context, &sched.sched_context);
+        coroutine.transfer(&ts.fiber.context, &sched.sched_context);
         unreachable; // never resumed: `.finished` threads are not picked
     }
 
@@ -373,15 +363,10 @@ pub const Scheduler = struct {
         self.len -= 1;
         self.armTimeslices();
         self.current = self.main;
-        t.vm.ec = self.main.ec;
+        t.vm.ec = self.main.ec();
         t.rthread.cast(RThread).state = null;
 
-        const mem = t.rt.mem;
-        if (t.value_stack) |vs| mem.free(vs);
-        if (t.cstack) |cs| cs.unmap();
-        t.ec.deinit(mem);
-        mem.destroy(t.ec);
-        mem.destroy(t);
+        t.deinit(t.rt.mem);
     }
 
     /// Move any thread blocked on `target` back to runnable.
@@ -400,7 +385,7 @@ pub const Scheduler = struct {
                 @panic("green threads: could not map scheduler stack");
             coroutine.initialize(&self.sched_context, schedLoop, self.sched_stack.?.usable);
         }
-        coroutine.transfer(&self.current.context, &self.sched_context);
+        coroutine.transfer(&self.current.fiber.context, &self.sched_context);
     }
 
     fn schedLoop(_: *coroutine.Context, self_ctx: *coroutine.Context) callconv(.c) noreturn {
@@ -430,10 +415,10 @@ pub const Scheduler = struct {
             const t = next.?;
             self.current = t;
             t.status = .running;
-            t.vm.ec = t.ec;
+            t.vm.ec = t.ec();
             t.rt.current_thread = t.rthread;
             // Runs `t` until it yields back here (pass/join/finish).
-            coroutine.transfer(&self.sched_context, &t.context);
+            coroutine.transfer(&self.sched_context, &t.fiber.context);
             if (t.status == .finished) self.reap(t);
         }
     }
@@ -456,11 +441,7 @@ pub const Scheduler = struct {
         }
         var it = self.iterator();
         while (it.next()) |t| {
-            if (t.value_stack) |vs| mem.free(vs);
-            if (t.cstack) |cs| cs.unmap();
-            t.ec.deinit(mem);
-            mem.destroy(t.ec);
-            mem.destroy(t);
+            t.deinit(mem);
         }
         self.head = null;
         self.tail = null;
@@ -479,12 +460,7 @@ pub const Scheduler = struct {
             _ = current.rt.callRuby(t.rthread, "release_mutexes", &.{}) catch {};
             t.rthread.cast(RThread).done = true;
             t.rthread.cast(RThread).state = null;
-            const mem = t.rt.mem;
-            if (t.value_stack) |vs| mem.free(vs);
-            if (t.cstack) |cs| cs.unmap();
-            t.ec.deinit(mem);
-            mem.destroy(t.ec);
-            mem.destroy(t);
+            t.deinit(t.rt.mem);
         }
         self.head = current;
         self.tail = current;

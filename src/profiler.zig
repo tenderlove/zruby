@@ -122,7 +122,7 @@ pub const Profiler = struct {
         self.thread = try std.Thread.spawn(.{}, run, .{self});
         // Whatever pc a thread published last is stale until its loop starts again.
         var threads = self.rt.scheduler.iterator();
-        while (threads.next()) |t| t.ec.pc = ExecutionContext.no_pc;
+        while (threads.next()) |t| t.ec().pc = ExecutionContext.no_pc;
         self.rt.profiler = self;
     }
 
