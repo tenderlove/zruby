@@ -783,10 +783,16 @@ pub fn build(b: *std.Build) void {
         // (the toolchain spike). `-lSystem`/`-lc`/`-lm` come from `link_libc`.
         for ([_]*std.Build.Module{ exe_mod, exe_test_mod }) |m| {
             m.addObjectFile(b.path("mmtk-zruby/target/release/libmmtk_zruby.a"));
-            m.linkSystemLibrary("objc", .{});
-            m.linkSystemLibrary("iconv", .{});
-            m.linkFramework("IOKit", .{});
-            m.linkFramework("CoreFoundation", .{});
+            if (target.result.os.tag.isDarwin()) {
+                m.linkSystemLibrary("objc", .{});
+                m.linkSystemLibrary("iconv", .{});
+                m.linkFramework("IOKit", .{});
+                m.linkFramework("CoreFoundation", .{});
+            } else {
+                for ([_][]const u8{ "gcc_s", "util", "rt", "pthread", "m", "dl" }) |lib| {
+                    m.linkSystemLibrary(lib, .{});
+                }
+            }
         }
     }
 }
