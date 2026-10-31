@@ -40,6 +40,7 @@ const SymbolId = @import("symbol.zig").SymbolId;
 const handle = @import("handle.zig");
 const FieldLayout = @import("shape.zig").FieldLayout;
 const RThread = @import("thread.zig").RThread;
+const RFiber = @import("fiber.zig").RFiber;
 const IdTable = @import("id_table.zig").IdTable;
 const WeakList = @import("weak_list.zig").WeakList;
 
@@ -71,6 +72,7 @@ pub const Layout = enum(u8) {
     regexp,
     match_data,
     thread,
+    fiber,
     bignum,
     weak_list,
     float,
@@ -842,6 +844,7 @@ fn baseSizeOf(v: Value) usize {
         .data => @sizeOf(RData),
         .io => @sizeOf(RIO),
         .thread => @sizeOf(RThread),
+        .fiber => @sizeOf(RFiber),
         .regexp => @sizeOf(RRegexp),
         .match_data => RMatchData.cellSize(v.cast(RMatchData).num_regs),
         .bignum => RBignum.cellSize(v.cast(RBignum).capa),
@@ -937,6 +940,7 @@ pub fn forEachReference(
             if (th.result.isHeapObject()) visit(ctx, &th.result);
             if (th.exception.isHeapObject()) visit(ctx, &th.exception);
         },
+        .fiber => RFiber.forEachReference(v, ctx, visit),
         // Each entry's value is a reference; the names are `SymbolId`s, not objects.
         // `class.zig` owns the entry layout and walks it.
         .const_table => class.constTableForEachRef(v, ctx, visit),
@@ -1105,6 +1109,7 @@ pub fn forEachWeakReference(
 pub fn finalize(v: Value) void {
     switch (v.header().bits.layout) {
         .string, .array, .range, .array_buffer, .class, .module, .iclass, .const_table, .id_table, .hash, .set, .st_hash, .method, .method_def, .bound_method, .iseq, .call_info, .cref, .block, .object, .fields, .exception, .match_data, .thread, .bignum, .weak_list, .float => {},
+        .fiber => RFiber.finalize(v),
         .io => io.finalizeIO(v),
         .regexp => RRegexp.finalize(v),
         .data => RData.runFree(v),

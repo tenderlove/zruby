@@ -268,6 +268,15 @@ pub const ThreadState = struct {
     root_fiber: FiberState,
     /// The fiber running on this thread: `root_fiber` or a Ruby `Fiber` it resumed.
     fiber: *FiberState,
+    /// `fiber`'s `Fiber`, or absent while the root fiber runs.
+    fiber_obj: Value = Value.absent,
+    /// The root fiber's `Fiber`, made the first time something asks for it.
+    root_fiber_obj: Value = Value.absent,
+    /// What a fiber switch hands the fiber it switches to.
+    transfer: Value = Value.absent,
+    transfer_error: ?Error = null,
+    /// A terminated fiber's state, freed by the next fiber to run once its stack is free.
+    dead_fiber: ?*FiberState = null,
 
     rthread: Value = Value.absent,
     body: Value = Value.absent,
@@ -300,16 +309,21 @@ pub const ThreadState = struct {
     }
 
     pub fn deinit(self: *ThreadState, mem: std.mem.Allocator) void {
-        self.root_fiber.deinit(mem);
+        if (self.dead_fiber) |d| {
+            d.deinit();
+            d.mem.destroy(d);
+        }
+        self.root_fiber.deinit();
         mem.destroy(self);
     }
 
-    /// Visit every root this thread holds: its root fiber's execution context and its
-    /// Ruby values. Called by `VM.forEachRoot` for
+    /// Visit every root this thread holds: the execution contexts of its root fiber and
+    /// of the fiber running on it, and its Ruby values. Called by `VM.forEachRoot` for
     /// every live thread.
     pub fn scanRoots(self: *ThreadState, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *Value) void) void {
         self.root_fiber.ec.scanRoots(ctx, visit);
-        inline for (.{ &self.rthread, &self.body, &self.pending_raise }) |slot| {
+        if (self.fiber != &self.root_fiber) self.fiber.ec.scanRoots(ctx, visit);
+        inline for (.{ &self.rthread, &self.body, &self.pending_raise, &self.fiber_obj, &self.root_fiber_obj, &self.transfer }) |slot| {
             if (slot.isHeapObject()) visit(ctx, slot);
         }
     }

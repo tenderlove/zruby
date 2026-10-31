@@ -182,6 +182,8 @@ pub const Runtime = struct {
     cString: Value = Value.absent,
     cSymbol: Value = Value.absent,
     cThread: Value = Value.absent,
+    cFiber: Value = Value.absent,
+    eFiberError: Value = Value.absent,
     cTrueClass: Value = Value.absent,
     mKernel: Value = Value.absent,
     mRubyVM: Value = Value.absent,
@@ -411,6 +413,7 @@ pub const Runtime = struct {
         try RRegexp.initialize(self);
         try RMatchData.initialize(self);
         try RThread.initialize(self);
+        try @import("fiber.zig").RFiber.initialize(self);
         try RProcess.initialize(self);
         try RIO.initialize(self);
         try env.initialize(self);
@@ -2337,6 +2340,13 @@ pub const Runtime = struct {
     pub fn gcForFd(self: *Runtime) void {
         // The bounded retry in `File.open` calls this again if one cycle freed nothing.
         @import("sampler.zig").saveGcReason(.fd_pressure);
+        self.collectNow();
+    }
+
+    /// Fiber stacks live outside the heap, so only dead `Fiber`s' finalizers give
+    /// them back.
+    pub fn gcForStacks(self: *Runtime) void {
+        @import("sampler.zig").saveGcReason(.stack_pressure);
         self.collectNow();
     }
 

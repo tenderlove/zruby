@@ -775,6 +775,7 @@ test {
     _ = @import("io.zig");
     _ = @import("compar.zig");
     _ = @import("coroutine.zig");
+    _ = @import("fiber.zig");
     _ = @import("regexp.zig");
     _ = @import("marshal.zig");
     _ = @import("fmt/fmt.zig");

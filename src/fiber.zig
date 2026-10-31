@@ -4,14 +4,26 @@ const interp = @import("backends/vm/interpreter.zig");
 const VM = interp.VM;
 const ExecutionContext = interp.ExecutionContext;
 const Value = @import("value.zig").Value;
+const object = @import("object.zig");
+const ObjectHeader = object.ObjectHeader;
+const runtime = @import("runtime.zig");
+const Runtime = runtime.Runtime;
+const Error = runtime.Error;
+const RArray = @import("array.zig").RArray;
+const ThreadState = @import("thread.zig").ThreadState;
 
 /// A coroutine and the Ruby execution state that runs on it: its own C stack, value
 /// stack and `ExecutionContext`. Every thread has a root one; Ruby `Fiber`s add more.
 pub const FiberState = struct {
+    rt: *Runtime,
+    mem: std.mem.Allocator,
     ec: ExecutionContext,
     value_stack: []Value,
     cstack: coroutine.MappedStack,
     context: coroutine.Context = .{},
+    /// Running on its thread right now. Its EC is then a root of that thread;
+    /// otherwise only its `Fiber` reaches it.
+    on_cpu: bool = false,
 
     pub const Sizes = struct {
         /// In `Value`s.
@@ -20,15 +32,18 @@ pub const FiberState = struct {
     };
 
     /// Initialized in place: `context` must not move once `entry` is set up on it.
-    pub fn init(self: *FiberState, mem: std.mem.Allocator, sizes: Sizes, entry: coroutine.EntryFn) !void {
-        const value_stack = try mem.alloc(Value, sizes.value_stack);
-        errdefer mem.free(value_stack);
-        @memset(std.mem.sliceAsBytes(value_stack), Value.undef_fill_byte);
+    pub fn init(self: *FiberState, rt: *Runtime, mem: std.mem.Allocator, sizes: Sizes, entry: coroutine.EntryFn) !void {
+        // Straight from mmap, so untouched pages cost nothing: a frame fills its own
+        // slots, and a zero word is `absent` to anything scanning past them.
+        const value_stack = try std.heap.page_allocator.alloc(Value, sizes.value_stack);
+        errdefer std.heap.page_allocator.free(value_stack);
 
         const cstack = try coroutine.MappedStack.map(sizes.cstack_bytes);
         errdefer cstack.unmap();
 
         self.* = .{
+            .rt = rt,
+            .mem = mem,
             .ec = .{ .stack = value_stack },
             .value_stack = value_stack,
             .cstack = cstack,
@@ -37,9 +52,438 @@ pub const FiberState = struct {
         coroutine.initialize(&self.context, entry, cstack.usable);
     }
 
-    pub fn deinit(self: *FiberState, mem: std.mem.Allocator) void {
-        mem.free(self.value_stack);
+    pub fn deinit(self: *FiberState) void {
+        std.heap.page_allocator.free(self.value_stack);
         self.cstack.unmap();
-        self.ec.deinit(mem);
+        self.ec.deinit(self.mem);
     }
 };
+
+pub const RFiber = struct {
+    header: ObjectHeader,
+    fields: Value,
+    /// Null for a thread's root fiber, before the first resume, and once terminated.
+    state: ?*FiberState = null,
+    status: Status = .created,
+    root: bool = false,
+    thread: Value,
+    /// A `Proc` taking the first resume's arguments as one Array.
+    body: Value = .qnil,
+    /// The fiber that resumed this one, until it yields back.
+    prev: Value = .qnil,
+    /// The fiber this one resumed, until that one yields back.
+    resuming: Value = .qnil,
+
+    pub const Status = enum(u8) { created, resumed, suspended, terminated };
+
+    const Self = @This();
+
+    fn init(rt: *Runtime, class: Value, root: bool) Error!Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const cls = scope.holdRef(class);
+
+        const words = try rt.heap.allocCell(@sizeOf(Self));
+        const f: *Self = @ptrCast(words.ptr);
+        f.* = .{
+            .header = .{
+                .bits = .{
+                    .layout = .fiber,
+                    .shape = .{ .id = .root, .layout = .embedded, .capacity = 1 },
+                },
+                .class = cls.get(),
+            },
+            .fields = Value.qundef,
+            .root = root,
+            .status = if (root) .resumed else .created,
+            .thread = rt.current_thread,
+        };
+        const v = Value.fromHeapPtr(f);
+        if (!root) rt.heap.registerFinalizer(v);
+        return v;
+    }
+
+    fn fiberAlloc(rt: *Runtime, class: Value) Error!Value {
+        return Self.init(rt, class, false);
+    }
+
+    pub fn initialize(rt: *Runtime) !void {
+        rt.cFiber = try rt.defineClass("Fiber", rt.cObject);
+        rt.eFiberError = try rt.defineClass("FiberError", rt.eStandardError);
+        try rt.defineAllocFunc(rt.cFiber, fiberAlloc);
+    }
+
+    pub fn forEachReference(v: Value, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *Value) void) void {
+        const f = v.cast(Self);
+        inline for (.{ &f.fields, &f.thread, &f.body, &f.prev, &f.resuming }) |slot| {
+            if (slot.isHeapObject()) visit(ctx, slot);
+        }
+        if (f.state) |s| if (!s.on_cpu) s.ec.scanRoots(ctx, visit);
+    }
+
+    pub fn finalize(v: Value) void {
+        const f = v.cast(Self);
+        const s = f.state orelse return;
+        f.state = null;
+        s.deinit();
+        s.mem.destroy(s);
+    }
+
+    fn castFiber(rt: *Runtime, v: Value) Error!*Self {
+        if (!v.isHeapObject() or v.header().bits.layout != .fiber) {
+            return rt.raisef(rt.eTypeError, "not a Fiber: {s}", .{rt.nameOfClassOf(v)});
+        }
+        return v.cast(Self);
+    }
+
+    fn currentThreadState(rt: *Runtime) *ThreadState {
+        return rt.scheduler.current;
+    }
+
+    /// The running fiber's `Fiber`, creating the root fiber's on first ask.
+    fn current(rt: *Runtime, ts: *ThreadState) Error!Value {
+        if (ts.fiber_obj != Value.absent) return ts.fiber_obj;
+        if (ts.root_fiber_obj == Value.absent) {
+            const f = try Self.init(rt, rt.cFiber, true);
+            ts.root_fiber_obj = f;
+        }
+        return ts.root_fiber_obj;
+    }
+
+    pub fn currentPrimitive(rt: *Runtime) Error!Value {
+        return current(rt, currentThreadState(rt));
+    }
+
+    /// `Primitive.rb_fiber_init(fiber, body)`: `body` takes the first resume's
+    /// arguments as one Array.
+    pub fn initPrimitive(rt: *Runtime, recv: Value, body: Value) Error!Value {
+        const f = try castFiber(rt, recv);
+        if (f.root or f.status != .created or f.body != Value.qnil) {
+            return rt.raiseWith(rt.eFiberError, "fiber already initialized");
+        }
+        rt.heap.writeRef(recv, &f.body, body);
+        return Value.qnil;
+    }
+
+    pub fn alivePrimitive(rt: *Runtime, recv: Value) Error!Value {
+        return Value.fromBool((try castFiber(rt, recv)).status != .terminated);
+    }
+
+    pub fn statusPrimitive(rt: *Runtime, recv: Value) Error!Value {
+        const f = try castFiber(rt, recv);
+        return Value.fromSymbolId(try rt.intern(@tagName(f.status)));
+    }
+
+    /// `Primitive.rb_fiber_resume(fiber, args)`, `args` an Array.
+    pub fn resumePrimitive(rt: *Runtime, recv: Value, args: Value) Error!Value {
+        const ts = currentThreadState(rt);
+        const scope = rt.newScope();
+        defer scope.release();
+        const target = scope.holdRef(recv);
+        const argv = scope.holdRef(args);
+        const me = scope.holdRef(try current(rt, ts));
+
+        var f = try castFiber(rt, target.get());
+        if (!f.root and f.body == Value.qnil) return rt.raiseWith(rt.eFiberError, "uninitialized fiber");
+        if (f.status == .terminated) return rt.raiseWith(rt.eFiberError, "attempt to resume a terminated fiber");
+        if (target.get() == me.get()) return rt.raiseWith(rt.eFiberError, "attempt to resume the current fiber");
+        if (f.prev != Value.qnil) return rt.raiseWith(rt.eFiberError, "attempt to resume a resumed fiber (double resume)");
+        if (f.resuming != Value.qnil) return rt.raiseWith(rt.eFiberError, "attempt to resume a resuming fiber");
+        if (f.thread != rt.current_thread) return rt.raiseWith(rt.eFiberError, "fiber called across threads");
+
+        if (f.status == .created) {
+            const s = try newState(rt);
+            f = target.get().cast(Self);
+            f.state = s;
+            ts.transfer = argv.get();
+        } else {
+            ts.transfer = pack(argv.get());
+        }
+        rt.heap.writeRef(target.get(), &f.prev, me.get());
+        rt.heap.writeRef(me.get(), &me.get().cast(Self).resuming, target.get());
+        return switchTo(rt, ts, target.get());
+    }
+
+    /// Collects once when the stacks can't be mapped, since dead fibers may hold them.
+    fn newState(rt: *Runtime) Error!*FiberState {
+        const s = rt.mem.create(FiberState) catch return error.OutOfMemory;
+        errdefer rt.mem.destroy(s);
+        s.init(rt, rt.mem, rt.scheduler.fiber_stacks, fiberEntry) catch {
+            rt.gcForStacks();
+            s.init(rt, rt.mem, rt.scheduler.fiber_stacks, fiberEntry) catch
+                return rt.raiseWith(rt.eFiberError, "can't allocate fiber stack");
+        };
+        return s;
+    }
+
+    /// `Primitive.rb_fiber_yield(value)`.
+    pub fn yieldPrimitive(rt: *Runtime, value: Value) Error!Value {
+        const ts = currentThreadState(rt);
+        if (ts.fiber_obj == Value.absent) return rt.raiseWith(rt.eFiberError, "attempt to yield on a not resumed fiber");
+        const me = ts.fiber_obj.cast(Self);
+        const prev = me.prev;
+        if (prev == Value.qnil) return rt.raiseWith(rt.eFiberError, "attempt to yield on a not resumed fiber");
+        me.prev = .qnil;
+        prev.cast(Self).resuming = .qnil;
+        ts.transfer = value;
+        return switchTo(rt, ts, prev);
+    }
+
+    /// What `resume` hands a fiber waiting in `Fiber.yield`.
+    fn pack(args: Value) Value {
+        const items = args.cast(RArray).slice();
+        return switch (items.len) {
+            0 => .qnil,
+            1 => items[0],
+            else => args,
+        };
+    }
+
+    /// Run `target` on this thread, with `ts.transfer` (and `ts.transfer_error`) as
+    /// what it receives. Returns what is handed back once something switches here again.
+    fn switchTo(rt: *Runtime, ts: *ThreadState, target: Value) Error!Value {
+        const from = ts.fiber;
+        const from_obj = ts.fiber_obj;
+        const t = target.cast(Self);
+        const to = if (t.root) &ts.root_fiber else t.state.?;
+
+        from.ec.saved_errinfo = rt.errinfo;
+        from.on_cpu = false;
+        if (from_obj != Value.absent) {
+            const f = from_obj.cast(Self);
+            if (f.status != .terminated) {
+                f.status = .suspended;
+                // Its EC changed while it ran and is reached only through this cell
+                // from now on, so a generational collector has to rescan the cell.
+                rt.heap.writeRef(from_obj, &f.body, f.body);
+            }
+        } else if (ts.root_fiber_obj != Value.absent) {
+            ts.root_fiber_obj.cast(Self).status = .suspended;
+        }
+
+        t.status = .resumed;
+        ts.fiber = to;
+        ts.fiber_obj = if (t.root) Value.absent else target;
+        to.on_cpu = true;
+        ts.vm.ec = &to.ec;
+        coroutine.transfer(&from.context, &to.context);
+        return switchedIn(rt, ts, from);
+    }
+
+    /// Back on `me` after a switch: take what was handed over.
+    fn switchedIn(rt: *Runtime, ts: *ThreadState, me: *FiberState) Error!Value {
+        rt.errinfo = me.ec.saved_errinfo;
+        me.ec.saved_errinfo = .qnil;
+        if (ts.dead_fiber) |d| {
+            ts.dead_fiber = null;
+            d.deinit();
+            d.mem.destroy(d);
+        }
+        const v = ts.transfer;
+        ts.transfer = Value.absent;
+        if (ts.transfer_error) |e| {
+            ts.transfer_error = null;
+            if (e == error.RubyException) rt.errinfo = v;
+            return e;
+        }
+        return v;
+    }
+
+    /// Where a fiber's coroutine starts: run its body, then hand the outcome to the
+    /// fiber that resumed it, for good.
+    fn fiberEntry(_: *coroutine.Context, self_ctx: *coroutine.Context) callconv(.c) noreturn {
+        const s: *FiberState = @fieldParentPtr("context", self_ctx);
+        const rt = s.rt;
+        const ts = currentThreadState(rt);
+        rt.errinfo = .qnil;
+        if (runBody(rt, ts)) |r| {
+            ts.transfer = r;
+        } else |e| {
+            ts.transfer_error = e;
+            ts.transfer = if (e == error.RubyException) rt.errinfo else .qnil;
+        }
+
+        const me = ts.fiber_obj.cast(Self);
+        me.status = .terminated;
+        me.state = null;
+        // Freed by whoever runs next, once this stack is not in use.
+        ts.dead_fiber = s;
+        const prev = me.prev;
+        me.prev = .qnil;
+        prev.cast(Self).resuming = .qnil;
+        _ = switchTo(rt, ts, prev) catch {};
+        unreachable;
+    }
+
+    fn runBody(rt: *Runtime, ts: *ThreadState) Error!Value {
+        const args = ts.transfer;
+        ts.transfer = Value.absent;
+        return rt.vm.callBlock(ts.fiber_obj.cast(Self).body, &.{args});
+    }
+};
+
+const testing = std.testing;
+const Process = @import("process.zig").Process;
+
+fn expectInspect(expected: []const u8, code: []const u8) !void {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+    const result = try vm.evalString(mem, code);
+    try testing.expectEqualStrings(expected, result.cast(@import("string.zig").RString).slice());
+}
+
+test "resume and Fiber.yield pass values both ways" {
+    try expectInspect("[3, :x, nil, [[3, 4], :done]]",
+        \\f = Fiber.new do |a, b|
+        \\  x = Fiber.yield a + b
+        \\  y = Fiber.yield x
+        \\  z = Fiber.yield y
+        \\  [z, :done]
+        \\end
+        \\[f.resume(1, 2), f.resume(:x), f.resume, f.resume(3, 4)].inspect
+    );
+}
+
+test "Fiber.yield with several values returns them as an Array" {
+    try expectInspect("[[1, 2], nil]", "[Fiber.new { Fiber.yield 1, 2 }.resume, Fiber.new { Fiber.yield }.resume].inspect");
+}
+
+test "an exception raised in a fiber comes out of resume and ends the fiber" {
+    try expectInspect("[\"boom\", false]",
+        \\f = Fiber.new { raise ArgumentError, "boom" }
+        \\msg = begin; f.resume; rescue ArgumentError => e; e.message; end
+        \\[msg, f.alive?].inspect
+    );
+}
+
+test "resuming in the wrong state raises FiberError" {
+    try expectInspect(
+        \\["attempt to resume a terminated fiber", "attempt to yield on a not resumed fiber", "attempt to resume the current fiber", "attempt to resume a resumed fiber (double resume)"]
+    ,
+        \\def err; yield; rescue FiberError => e; e.message; end
+        \\done = Fiber.new {}
+        \\done.resume
+        \\outer = nil
+        \\[
+        \\  err { done.resume },
+        \\  err { Fiber.yield },
+        \\  Fiber.new { err { Fiber.current.resume } }.resume,
+        \\  (outer = Fiber.new { Fiber.new { err { outer.resume } }.resume }).resume,
+        \\].inspect
+    );
+}
+
+test "a fiber can't be resumed from another thread" {
+    try expectInspect("\"fiber called across threads\"",
+        \\f = Thread.new { Fiber.new { 1 } }.value
+        \\begin; f.resume; rescue FiberError => e; e.message.inspect; end
+    );
+}
+
+test "fibers nest, each yielding to the fiber that resumed it" {
+    try expectInspect("[:inner1, :outer1, :inner_done, :outer_done]",
+        \\log = []
+        \\outer = Fiber.new do
+        \\  inner = Fiber.new { Fiber.yield :inner1; :inner_done }
+        \\  log << inner.resume
+        \\  Fiber.yield :outer1
+        \\  log << inner.resume
+        \\  :outer_done
+        \\end
+        \\log << outer.resume
+        \\log << outer.resume
+        \\log.inspect
+    );
+}
+
+test "$! is per fiber across a yield" {
+    try expectInspect("[\"keep\", \"nil\"]",
+        \\begin
+        \\  raise "keep"
+        \\rescue
+        \\  f = Fiber.new { begin; raise "other"; rescue; end; Fiber.yield; $!.inspect }
+        \\  f.resume
+        \\  [$!.message, f.resume].inspect
+        \\end
+    );
+}
+
+test "a suspended fiber's locals survive collections" {
+    try expectInspect("[\"a0b\", \"a1b\", \"a2b\"]",
+        \\fs = Array.new(3) { |i| Fiber.new { s = "a#{i}"; Fiber.yield; GC.start; s + "b" } }
+        \\fs.each(&:resume)
+        \\GC.start
+        \\fs.map(&:resume).inspect
+    );
+}
+
+test "abandoned suspended fibers are collected" {
+    try expectInspect("2000",
+        \\i = 0
+        \\while i < 2000
+        \\  Fiber.new { s = "x" * 10; Fiber.yield; s }.resume
+        \\  i += 1
+        \\end
+        \\GC.start
+        \\i.inspect
+    );
+}
+
+test "a fiber parked on IO lets other threads run" {
+    try expectInspect("[:other, \"hello\"]",
+        \\log = []
+        \\r, w = IO.pipe
+        \\reader = Thread.new { Fiber.new { r.read }.resume }
+        \\Thread.pass
+        \\Thread.new { log << :other }.join
+        \\w.write "hello"
+        \\w.close
+        \\log << reader.value
+        \\log.inspect
+    );
+}
+
+test "Thread#kill reaches a thread while it runs a fiber" {
+    try expectInspect("[false, :after]",
+        \\q = Thread::Mutex.new
+        \\t = Thread.new { Fiber.new { sleep }.resume; :not_reached }
+        \\Thread.pass
+        \\t.kill
+        \\t.join
+        \\[t.alive?, :after].inspect
+    );
+}
+
+test "a fiber that suspends with young objects keeps them through nursery collections" {
+    // Needs a generational collector: a collection while the fiber runs clears its
+    // cell's remembered bit, so only the barrier at switch-out gets it rescanned.
+    if (@import("build_options").gc_backend != .mmtk) return error.SkipZigTest;
+    try expectInspect(":ok",
+        \\def churn n
+        \\  i = 0
+        \\  while i < n
+        \\    x = "garbage" * 3
+        \\    i += 1
+        \\  end
+        \\end
+        \\f = Fiber.new do
+        \\  round = 0
+        \\  while true
+        \\    churn 700_000
+        \\    a = "r#{round}"
+        \\    b = [a, a + "!"]
+        \\    Fiber.yield
+        \\    raise "corrupt: #{b.inspect}" unless b[0] == "r#{round}" && b[1] == b[0] + "!"
+        \\    round += 1
+        \\  end
+        \\end
+        \\f.resume
+        \\GC.start
+        \\5.times do
+        \\  churn 700_000
+        \\  f.resume
+        \\end
+        \\:ok.inspect
+    );
+}

@@ -151,6 +151,8 @@ pub const ExecutionContext = struct {
     /// is gone.
     svars: std.ArrayList(Svar) = .empty,
     catch_tags: std.ArrayList(CatchTag) = .empty,
+    /// `$!` while this EC's fiber is switched out.
+    saved_errinfo: Value = .qnil,
 
     pub const CatchTag = struct { tag: Value, fp: usize };
 
@@ -208,6 +210,7 @@ pub const ExecutionContext = struct {
         // Live for the duration of a native call that inspects its passed block.
         if (self.passed_block.isHeapObject()) visit(ctx, &self.passed_block);
         if (self.private_const_ref.isHeapObject()) visit(ctx, &self.private_const_ref);
+        if (self.saved_errinfo.isHeapObject()) visit(ctx, &self.saved_errinfo);
         const hs = &self.handle_stack;
         for (hs.handles[0..hs.len]) |*slot| {
             if (slot.isHeapObject()) visit(ctx, slot);

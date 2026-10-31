@@ -33,12 +33,14 @@ pub const GcReason = enum(u8) {
     allocation,
     requested,
     fd_pressure,
+    stack_pressure,
 
     pub fn label(r: GcReason) []const u8 {
         return switch (r) {
             .allocation => "allocation",
             .requested => "GC.start",
             .fd_pressure => "out of file descriptors",
+            .stack_pressure => "out of fiber stacks",
         };
     }
 };

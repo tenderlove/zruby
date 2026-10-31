@@ -69,6 +69,7 @@ pub const Scheduler = struct {
 
     preemption: Preemption = .none,
     thread_stacks: FiberState.Sizes = .{},
+    fiber_stacks: FiberState.Sizes = .{},
     timeslicer: ?Timeslicer = null,
 
     /// Register the main thread as thread 0. Called at VM init, before bootstrap, so the
@@ -92,7 +93,7 @@ pub const Scheduler = struct {
             .rthread = rthread,
             .body = Value.absent,
         };
-        try ts.root_fiber.init(mem, self.thread_stacks, threadEntry);
+        try ts.root_fiber.init(rt, mem, self.thread_stacks, threadEntry);
         ts.serial = self.next_serial;
         self.next_serial += 1;
         self.link(ts);
