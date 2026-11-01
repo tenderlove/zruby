@@ -3871,6 +3871,43 @@ fn expectEvalString(expected: []const u8, code: []const u8) !void {
     try testing.expectEqualStrings(expected, v.cast(RString).slice());
 }
 
+test "an index with a splat reads and writes through op-assign and multiple assignment" {
+    try expectEvalString(
+        \\[[1], [true], [5, 60], [1], [:set, 2], [:and, nil], [[:get, [0, 1, 2]], [:set, [0, 1, 2, 6]], [:set, [1, 2, 8]]], [1, 2]]
+    ,
+        \\class R
+        \\  def [] *a
+        \\    (@log ||= []) << [:get, a]
+        \\    1
+        \\  end
+        \\
+        \\  def []= *a
+        \\    (@log ||= []) << [:set, a]
+        \\  end
+        \\
+        \\  attr_reader :log
+        \\end
+        \\a = [0]
+        \\a[*a] += 1
+        \\x, y = [], 0
+        \\x[*y], = [true, false]
+        \\idx = [1]
+        \\b = [5, 6]
+        \\b[*idx] *= 10
+        \\c = [nil, 2]
+        \\c[*[0]] ||= :set
+        \\c[*[1]] ||= :nope
+        \\d = [1, nil]
+        \\d[*[0]] &&= :and
+        \\d[*[1]] &&= :no
+        \\r = R.new
+        \\k = [1, 2]
+        \\r[0, *k] += 5
+        \\m, r[*k] = 9, 8
+        \\[a, x, b, idx, c, d, r.log, k].inspect
+    );
+}
+
 test "defined? on a literal checks its elements, and on $1 checks the match" {
     try expectEvalString(
         \\["expression", "expression", nil, nil, "expression", nil, nil, "global-variable", nil, "global-variable", nil, nil, [nil, "global-variable"]]

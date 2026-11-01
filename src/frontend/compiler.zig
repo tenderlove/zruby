@@ -1610,6 +1610,33 @@ pub const Compiler = struct {
         return null;
     }
 
+    /// `recv[params]`, a splat in `params` included.
+    fn indexRead(scope: *Scope, recv: *Insn, params: []const *Insn, flags: ir.CallFlags) !*Insn {
+        if (try pushIndexOp(scope, recv, "[]", params, flags)) |value| return value;
+        return try scope.pushCallWithBlock(recv, "[]", params, null, flags);
+    }
+
+    /// `recv[params] = value`. Past a splat the value has no argument slot of its
+    /// own, so it goes on the end of a copy of the splat Array, which can be one the
+    /// program still holds.
+    fn indexWrite(self: *Compiler, scope: *Scope, recv: *Insn, params: []const *Insn, flags: ir.CallFlags, value: *Insn) !void {
+        var write_params: std.ArrayList(*Insn) = .empty;
+        defer write_params.deinit(self.allocator);
+        if (flags.has_splat) {
+            const copy = try self.splatToNewArray(scope, params[params.len - 1]);
+            const push = comptime primitive.indexOf(&primitive.table, "rb_builtin_ary_push").?;
+            _ = try scope.pushInvokeBuiltin(push, "rb_builtin_ary_push", &.{ copy, value });
+            try write_params.appendSlice(self.allocator, params[0 .. params.len - 1]);
+            try write_params.append(self.allocator, copy);
+            _ = try scope.pushCallWithBlock(recv, "[]=", write_params.items, null, flags);
+            return;
+        }
+        try write_params.appendSlice(self.allocator, params);
+        try write_params.append(self.allocator, value);
+        _ = (try pushIndexOp(scope, recv, "[]=", write_params.items, flags)) orelse
+            try scope.pushCall(recv, "[]=", write_params.items);
+    }
+
     fn compileArguments(self: *Compiler, scope: *Scope, argnode: *const c.pm_arguments_node_t, flags: *ir.CallFlags) !std.ArrayList(*Insn) {
         return self.compileArgumentsFrom(scope, argnode, flags, 0, null);
     }
@@ -3253,18 +3280,12 @@ pub const Compiler = struct {
         // `a[k] op= v` is straight-line, not short-circuit: read the element once,
         // apply the operator, and store the result back with the same receiver and
         // index arguments. The expression's value is the operator's result.
-        const current = (try pushIndexOp(scope, recv, "[]", params.items, flags)) orelse
-            try scope.pushCall(recv, "[]", params.items);
+        const current = try indexRead(scope, recv, params.items, flags);
 
         const op = self.stringFromId(node.*.binary_operator);
         const updated = try scope.pushCall(current, op, &.{try self.compileNode(scope, node.*.value)});
 
-        var write_params: std.ArrayList(*Insn) = .empty;
-        defer write_params.deinit(self.allocator);
-        try write_params.appendSlice(self.allocator, params.items);
-        try write_params.append(self.allocator, updated);
-        _ = (try pushIndexOp(scope, recv, "[]=", write_params.items, flags)) orelse
-            try scope.pushCall(recv, "[]=", write_params.items);
+        try self.indexWrite(scope, recv, params.items, flags, updated);
 
         return updated;
     }
@@ -3287,8 +3308,7 @@ pub const Compiler = struct {
             .empty;
         defer params.deinit(self.allocator);
 
-        const value = (try pushIndexOp(scope, recv, "[]", params.items, flags)) orelse
-            try scope.pushCall(recv, "[]", params.items);
+        const value = try indexRead(scope, recv, params.items, flags);
         const cmp = try scope.pushTest(value);
 
         const on_true = try scope.newBlock();
@@ -3307,12 +3327,7 @@ pub const Compiler = struct {
         // merge first, so it is merge's predecessor 0 — the phi lists it first.
         scope.setCurrentBlock(on_false);
         const rhs = try self.compileNode(scope, node.*.value);
-        var write_params: std.ArrayList(*Insn) = .empty;
-        defer write_params.deinit(self.allocator);
-        try write_params.appendSlice(self.allocator, params.items);
-        try write_params.append(self.allocator, rhs);
-        _ = (try pushIndexOp(scope, recv, "[]=", write_params.items, flags)) orelse
-            try scope.pushCall(recv, "[]=", write_params.items);
+        try self.indexWrite(scope, recv, params.items, flags, rhs);
         try scope.pushJump(merge);
 
         // Truthy: the existing element carries straight through.
@@ -3339,8 +3354,7 @@ pub const Compiler = struct {
             .empty;
         defer params.deinit(self.allocator);
 
-        const value = (try pushIndexOp(scope, recv, "[]", params.items, flags)) orelse
-            try scope.pushCall(recv, "[]", params.items);
+        const value = try indexRead(scope, recv, params.items, flags);
         const cmp = try scope.pushTest(value);
 
         const on_true = try scope.newBlock();
@@ -3355,12 +3369,7 @@ pub const Compiler = struct {
         // Truthy: evaluate the RHS and store it with `[]=`
         scope.setCurrentBlock(on_true);
         const rhs = try self.compileNode(scope, node.*.value);
-        var write_params: std.ArrayList(*Insn) = .empty;
-        defer write_params.deinit(self.allocator);
-        try write_params.appendSlice(self.allocator, params.items);
-        try write_params.append(self.allocator, rhs);
-        _ = (try pushIndexOp(scope, recv, "[]=", write_params.items, flags)) orelse
-            try scope.pushCall(recv, "[]=", write_params.items);
+        try self.indexWrite(scope, recv, params.items, flags, rhs);
         try scope.pushJump(merge);
 
         // Falsy: the existing element carries straight through.
@@ -5083,6 +5092,8 @@ pub const Compiler = struct {
     const TargetPrep = struct {
         recv: *Insn,
         args: []const *Insn,
+        /// An index target's `args` end in a splat Array.
+        splat: bool = false,
     };
 
     /// The target preps for one multiple assignment, in the order the targets are
@@ -5165,14 +5176,15 @@ pub const Compiler = struct {
                     .empty;
                 errdefer args.deinit(cc.allocator);
 
-                // The assigned value goes on the end of the argument list, past a
-                // splat or keywords — which is not where the boundary would put it.
-                if (flags.has_splat or flags.has_kwsplat or flags.has_forward or flags.kw_names.len > 0)
-                    return cc.notImplemented(target, "an index target with a splat, keywords or `...`");
+                // The assigned value goes on the end of the argument list, past
+                // keywords — which is not where the boundary would put it.
+                if (flags.has_kwsplat or flags.has_forward or flags.kw_names.len > 0)
+                    return cc.notImplemented(target, "an index target with keywords or `...`");
 
                 try preps.items.append(cc.allocator, .{
                     .recv = recv,
                     .args = try args.toOwnedSlice(cc.allocator),
+                    .splat = flags.has_splat,
                 });
             },
             // A nested destructure holds targets of its own: `a, (b[0], c) = x`.
@@ -5247,11 +5259,7 @@ pub const Compiler = struct {
             // before the right-hand side; all that is left is the store.
             c.PM_INDEX_TARGET_NODE => {
                 const prep = preps.take();
-                var args: std.ArrayList(*Insn) = .empty;
-                defer args.deinit(self.allocator);
-                try args.appendSlice(self.allocator, prep.args);
-                try args.append(self.allocator, value);
-                _ = try scope.pushCall(prep.recv, "[]=", args.items);
+                try self.indexWrite(scope, prep.recv, prep.args, .{ .self_call = false, .has_splat = prep.splat }, value);
             },
             // A nested destructure: `do |((a, b), c)|`, or `x, (y, z) = ...`.
             c.PM_MULTI_TARGET_NODE => try self.destructureParam(scope, @ptrCast(@alignCast(target)), value, preps),
