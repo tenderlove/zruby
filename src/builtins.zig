@@ -3871,6 +3871,21 @@ fn expectEvalString(expected: []const u8, code: []const u8) !void {
     try testing.expectEqualStrings(expected, v.cast(RString).slice());
 }
 
+test "defined? on a literal checks its elements, and on $1 checks the match" {
+    try expectEvalString(
+        \\["expression", "expression", nil, nil, "expression", nil, nil, "global-variable", nil, "global-variable", nil, nil, [nil, "global-variable"]]
+    ,
+        \\def m = [defined?($1), (/(x)/ =~ "x"; defined?($1))]
+        \\x = 1
+        \\out = [defined?([[]]), defined?([1, x, *x]), defined?([1, nope]), defined?({a: nope}), defined?({a: 1, **x}), defined?({nope => 1}), defined?($1)]
+        \\/(a)(b)?/ =~ "a"
+        \\out.push(defined?($1), defined?($2), defined?($&), defined?($99))
+        \\"zz" =~ /q/
+        \\out.push(defined?($1), m)
+        \\out.inspect
+    );
+}
+
 test "a regexp literal's named groups assign locals on =~, nil when it fails" {
     try expectEvalString(
         \\[0, "x", nil, nil, "12", "34", "y", "q", ["a", nil]]

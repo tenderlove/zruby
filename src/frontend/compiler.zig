@@ -2141,7 +2141,39 @@ pub const Compiler = struct {
                 const caller = try scope.readVariable(.self, scope.currentBlock());
                 break :blk try scope.pushDefinedNode(recv, caller, cc.stringFromId(call.*.name), .method);
             },
+            // A literal is an expression once everything in it is defined.
+            c.PM_ARRAY_NODE, c.PM_HASH_NODE, c.PM_KEYWORD_HASH_NODE => blk: {
+                try cc.definedPrecheckElements(scope, value, exits);
+                break :blk try scope.pushLoadString("expression", .us_ascii);
+            },
+            // `$1`, `$&` and the rest are defined while the frame's match has them.
+            c.PM_NUMBERED_REFERENCE_READ_NODE, c.PM_BACK_REFERENCE_READ_NODE => blk: {
+                try cc.definedPrecheckValue(scope, try cc.compileNode(scope, value), exits);
+                break :blk try scope.pushLoadString("global-variable", .us_ascii);
+            },
             else => return cc.notImplemented(@ptrCast(value), null),
+        };
+    }
+
+    /// Leave for `exits` unless every element of the literal `node` is defined.
+    fn definedPrecheckElements(cc: *Compiler, scope: *Scope, node: *const c.pm_node_t, exits: *DefinedExits) error{ NotImplementedError, OutOfMemory, SyntaxError, UninitializedEnvSlot }!void {
+        const list: *const c.pm_node_list_t = switch (node.*.type) {
+            c.PM_ARRAY_NODE => &@as(*const c.pm_array_node_t, @ptrCast(@alignCast(node))).*.elements,
+            c.PM_HASH_NODE => &@as(*const c.pm_hash_node_t, @ptrCast(@alignCast(node))).*.elements,
+            c.PM_KEYWORD_HASH_NODE => &@as(*const c.pm_keyword_hash_node_t, @ptrCast(@alignCast(node))).*.elements,
+            else => unreachable,
+        };
+        if (list.*.size == 0) return;
+        for (list.*.nodes[0..list.*.size]) |e| switch (e.*.type) {
+            c.PM_SPLAT_NODE => if (@as(*const c.pm_splat_node_t, @ptrCast(@alignCast(e))).*.expression) |inner| try cc.definedPrecheck(scope, inner, exits),
+            c.PM_ASSOC_SPLAT_NODE => if (@as(*const c.pm_assoc_splat_node_t, @ptrCast(@alignCast(e))).*.value) |inner| try cc.definedPrecheck(scope, inner, exits),
+            c.PM_ASSOC_NODE => {
+                const assoc: *const c.pm_assoc_node_t = @ptrCast(@alignCast(e));
+                try cc.definedPrecheck(scope, assoc.*.key, exits);
+                try cc.definedPrecheck(scope, assoc.*.value, exits);
+            },
+            c.PM_ARRAY_NODE, c.PM_HASH_NODE, c.PM_KEYWORD_HASH_NODE => try cc.definedPrecheckElements(scope, e, exits),
+            else => try cc.definedPrecheck(scope, e, exits),
         };
     }
 
@@ -2161,8 +2193,11 @@ pub const Compiler = struct {
     /// Leave for `exits` unless `node` is defined.
     fn definedPrecheck(cc: *Compiler, scope: *Scope, node: *const c.pm_node_t, exits: *DefinedExits) error{ NotImplementedError, OutOfMemory, SyntaxError, UninitializedEnvSlot }!void {
         if (staticDefined(node) != null) return;
-        const answer = try cc.compileDefinedExpr(scope, node, exits);
+        try cc.definedPrecheckValue(scope, try cc.compileDefinedExpr(scope, node, exits), exits);
+    }
 
+    /// Leave for `exits`, answering nil, when `answer` is nil.
+    fn definedPrecheckValue(cc: *Compiler, scope: *Scope, answer: *Insn, exits: *DefinedExits) !void {
         const merge = exits.merge orelse blk: {
             const b = try scope.newBlock();
             exits.merge = b;
