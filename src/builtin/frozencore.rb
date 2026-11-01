@@ -60,6 +60,12 @@ class RubyVM::FrozenCore
     res
   end
 
+  # A named capture's value for `/(?<name>...)/ =~ s`, nil when nothing matched.
+  #: (MatchData?, Symbol) -> String?
+  def named_capture md, name
+    nil.equal?(md) ? nil : md[name]
+  end
+
   # `**other` in a Hash literal. `**nil` adds nothing.
   #: (Hash, untyped) -> Hash
   def hash_merge_kwd hash, other

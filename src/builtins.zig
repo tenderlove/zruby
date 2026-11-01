@@ -3871,6 +3871,27 @@ fn expectEvalString(expected: []const u8, code: []const u8) !void {
     try testing.expectEqualStrings(expected, v.cast(RString).slice());
 }
 
+test "a regexp literal's named groups assign locals on =~, nil when it fails" {
+    try expectEvalString(
+        \\[0, "x", nil, nil, "12", "34", "y", "q", ["a", nil]]
+    ,
+        \\def m
+        \\  /(?<w>.)(?<v>z)?/ =~ "ab"
+        \\  [w, v]
+        \\end
+        \\a = :old
+        \\b = nil
+        \\[1].each { /(?<b>.)/ =~ "q" }
+        \\[
+        \\  /(?<x>x)/ =~ "x", x,
+        \\  (/(?<a>q)/ =~ "x"), a,
+        \\  (/(?<y>\d+)-(?<z>\d+)/ =~ "12-34"; y), z,
+        \\  (/(?<d>x)(?<d>y)/ =~ "xy"; d),
+        \\  b, m,
+        \\].inspect
+    );
+}
+
 test "a Hash literal merges `**` in order, and an Array literal drops an empty one" {
     try expectEvalString(
         \\[{a: 1, b: 2, c: 3}, {b: 9}, {b: 2}, {}, {"s" => 1}, {z: 1}, [], [1], [{b: 2}], [1, {a: 2, b: 2}], false, "no implicit conversion of Integer into Hash"]

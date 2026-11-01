@@ -416,6 +416,7 @@ pub const Compiler = struct {
             c.PM_LOCAL_VARIABLE_OR_WRITE_NODE => try cc.compileLocalVariableOrWriteNode(scope, @ptrCast(@alignCast(node))),
             c.PM_LOCAL_VARIABLE_READ_NODE => try cc.compileLocalVariableReadNode(scope, @ptrCast(@alignCast(node))),
             c.PM_LOCAL_VARIABLE_WRITE_NODE => try cc.compileLocalVariableWriteNode(scope, @ptrCast(@alignCast(node))),
+            c.PM_MATCH_WRITE_NODE => try cc.compileMatchWriteNode(scope, @ptrCast(@alignCast(node))),
             c.PM_MODULE_NODE => try cc.compileModuleNode(scope, @ptrCast(@alignCast(node))),
             c.PM_MULTI_WRITE_NODE => try cc.compileMultiWriteNode(scope, @ptrCast(@alignCast(node))),
             c.PM_NEXT_NODE => try cc.afterJump(scope, try cc.compileNextNode(scope, @ptrCast(@alignCast(node)))),
@@ -4444,6 +4445,21 @@ pub const Compiler = struct {
         const out = try cc.compileNode(scope, node.*.value);
         try cc.writeLocalAt(scope, node.*.name, @intCast(node.*.depth), out);
         return out;
+    }
+
+    /// `/(?<name>...)/ =~ s`: the match, then each named group into the local of
+    /// that name, all nil when it failed.
+    fn compileMatchWriteNode(cc: *Compiler, scope: *Scope, node: *const c.pm_match_write_node_t) !*Insn {
+        const result = try cc.compileNode(scope, @ptrCast(node.*.call));
+        const md = try readGlobalVariable(scope, "$~");
+        const fcore = try scope.pushLoadFrozenCore();
+        for (node.*.targets.nodes[0..node.*.targets.size]) |t| {
+            const target: *const c.pm_local_variable_target_node_t = @ptrCast(@alignCast(t));
+            const name = try scope.pushLoadSymbol(cc.stringFromId(target.*.name));
+            const value = try scope.pushCall(fcore, "named_capture", &.{ md, name });
+            try cc.writeLocalAt(scope, target.*.name, @intCast(target.*.depth), value);
+        }
+        return result;
     }
 
     fn compileReturnNode(cc: *Compiler, scope: *Scope, node: *const c.pm_return_node_t) !*Insn {
