@@ -60,6 +60,18 @@ class RubyVM::FrozenCore
     res
   end
 
+  # `**other` in a Hash literal. `**nil` adds nothing.
+  #: (Hash, untyped) -> Hash
+  def hash_merge_kwd hash, other
+    nil.equal?(other) ? hash : hash.merge!(other)
+  end
+
+  # A last Array literal element made only of `**`s is left out when empty.
+  #: (Array, Hash) -> Array
+  def ary_push_kwsplat ary, hash
+    hash.empty? ? ary : ary_push(ary, hash)
+  end
+
   #: (untyped) -> fix
   def coerce_to_long obj
     if obj.is_a?(Float)

@@ -2997,6 +2997,7 @@ pub const Compiler = struct {
     fn compileHashElements(cc: *Compiler, scope: *Scope, elements: *const c.pm_node_list_t) !*Insn {
         const size = try scope.pushLoadi(elements.*.size);
         const hash = try scope.pushNewHash(size);
+        var fcore: ?*Insn = null;
         if (elements.*.size > 0) {
             const nodes = elements.*.nodes[0..elements.*.size];
             for (nodes) |element| {
@@ -3012,6 +3013,13 @@ pub const Compiler = struct {
                             // insertion is a call as far as effects go
                             try scope.pushCset(hash, key, value);
                         }
+                    },
+                    c.PM_ASSOC_SPLAT_NODE => {
+                        const splat: *const c.pm_assoc_splat_node_t = @ptrCast(@alignCast(element));
+                        // A bare `**` passes on the method's anonymous keyword rest.
+                        const other = if (splat.*.value) |value| try cc.compileNode(scope, value) else try cc.anonymousParam(scope, element, "**");
+                        if (fcore == null) fcore = try scope.pushLoadFrozenCore();
+                        _ = try scope.pushCall(fcore.?, "hash_merge_kwd", &.{ hash, other });
                     },
                     else => {
                         return cc.notImplemented(element, null);
@@ -3760,6 +3768,11 @@ pub const Compiler = struct {
                 const src = try self.splatToNewArray(scope, try self.compileNode(scope, expr));
                 _ = try scope.pushCall(fcore.?, "ary_concat", &.{ array, src });
                 splatted = true;
+            } else if (onlyAssocSplats(element)) {
+                // `[1, **h]`: always last, and gone when `h` is empty.
+                const hash = try self.compileNode(scope, element);
+                const fc = fcore orelse try scope.pushLoadFrozenCore();
+                _ = try scope.pushCall(fc, "ary_push_kwsplat", &.{ array, hash });
             } else {
                 const val = try self.compileNode(scope, element);
                 if (splatted) {
@@ -3772,6 +3785,15 @@ pub const Compiler = struct {
             }
         }
         return array;
+    }
+
+    fn onlyAssocSplats(node: *const c.pm_node_t) bool {
+        if (c.PM_NODE_TYPE(node) != c.PM_KEYWORD_HASH_NODE) return false;
+        const kw: *const c.pm_keyword_hash_node_t = @ptrCast(@alignCast(node));
+        for (kw.*.elements.nodes[0..kw.*.elements.size]) |e| {
+            if (c.PM_NODE_TYPE(e) != c.PM_ASSOC_SPLAT_NODE) return false;
+        }
+        return true;
     }
 
     fn compileRangeNode(cc: *Compiler, scope: *Scope, node: *const c.pm_range_node_t) !*Insn {

@@ -3863,7 +3863,7 @@ test "loop runs until a break, a return, or a StopIteration" {
     try testing.expectEqualStrings("[30, :returned, nil, IndexError]", v.cast(RString).slice());
 }
 
-fn expectEnumInspect(expected: []const u8, code: []const u8) !void {
+fn expectEvalString(expected: []const u8, code: []const u8) !void {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
@@ -3871,14 +3871,31 @@ fn expectEnumInspect(expected: []const u8, code: []const u8) !void {
     try testing.expectEqualStrings(expected, v.cast(RString).slice());
 }
 
+test "a Hash literal merges `**` in order, and an Array literal drops an empty one" {
+    try expectEvalString(
+        \\[{a: 1, b: 2, c: 3}, {b: 9}, {b: 2}, {}, {"s" => 1}, {z: 1}, [], [1], [{b: 2}], [1, {a: 2, b: 2}], false, "no implicit conversion of Integer into Hash"]
+    ,
+        \\h = {b: 2}
+        \\e = {}
+        \\o = Object.new
+        \\def o.to_hash = {z: 1}
+        \\copy = [**h][0]
+        \\[
+        \\  {a: 1, **h, c: 3}, {**h, b: 9}, {b: 0, **h}, {**nil}, {**{"s" => 1}}, {**o},
+        \\  [**e], [1, **e], [**h], [1, a: 2, **h], copy.equal?(h),
+        \\  (begin; {**1}; rescue TypeError => x; x.message; end),
+        \\].inspect
+    );
+}
+
 test "a blockless iterator returns an Enumerator that sizes like its receiver" {
-    try expectEnumInspect("[\"#<Enumerator: [1, 2, 3]:map>\", 3, 3, nil, 2, 0]",
+    try expectEvalString("[\"#<Enumerator: [1, 2, 3]:map>\", 3, 3, nil, 2, 0]",
         \\[[1, 2, 3].map.inspect, [1, 2, 3].each.size, 3.times.size, [1].find.size, [1, 2, 3].each_slice(2).size, -1.times.size].inspect
     );
 }
 
 test "an Enumerator chains, so map.with_index maps and each_with_index.map indexes" {
-    try expectEnumInspect("[[0, 2, 6], [[1, 0], [2, 1]], [[1, 1], [2, 2]], [2, 4], [[:a, 1, 0]]]",
+    try expectEvalString("[[0, 2, 6], [[1, 0], [2, 1]], [[1, 1], [2, 2]], [2, 4], [[:a, 1, 0]]]",
         \\[
         \\  [1, 2, 3].map.with_index { |x, i| x * i },
         \\  [1, 2].each_with_index.map { |x, i| [x, i] },
@@ -3890,7 +3907,7 @@ test "an Enumerator chains, so map.with_index maps and each_with_index.map index
 }
 
 test "Enumerator#next walks the elements on a fiber and ends with StopIteration" {
-    try expectEnumInspect("[1, 2, 2, :stop, \"iteration reached an end\", [1, 2], :stop, 1]",
+    try expectEvalString("[1, 2, 2, :stop, \"iteration reached an end\", [1, 2], :stop, 1]",
         \\e = [1, 2].each
         \\out = [e.next, e.peek, e.next]
         \\out << (begin; e.peek; rescue StopIteration; :stop; end)
@@ -3903,7 +3920,7 @@ test "Enumerator#next walks the elements on a fiber and ends with StopIteration"
 }
 
 test "Enumerator.new runs its block with a Yielder, lazily for next and take" {
-    try expectEnumInspect("[[0, 1, 1, 2, 3], 0, 1, [[1, 2], 3], [1, 2], 3]",
+    try expectEvalString("[[0, 1, 1, 2, 3], 0, 1, [[1, 2], 3], [1, 2], 3]",
         \\fib = Enumerator.new do |y|
         \\  a, b = 0, 1
         \\  loop { y << a; a, b = b, a + b }
@@ -3914,7 +3931,7 @@ test "Enumerator.new runs its block with a Yielder, lazily for next and take" {
 }
 
 test "Enumerable passes several yielded values on, packed or spread as each method does" {
-    try expectEnumInspect("[[[1, 2], 3], [[1, 2], [3, nil]], [1, 3], [[1, 2], 3], [[[1, 2], 0], [3, 1]], [1, 2], 1, [[[1, 2]], [3]]]",
+    try expectEvalString("[[[1, 2], 3], [[1, 2], [3, nil]], [1, 3], [[1, 2], 3], [[[1, 2], 0], [3, 1]], [1, 2], 1, [[[1, 2]], [3]]]",
         \\class Two
         \\  include Enumerable
         \\  def each
