@@ -652,6 +652,17 @@ pub const Compiler = struct {
             } else {
                 const check = comptime primitive.indexOf(&primitive.table, "rb_rescue_class").?;
                 for (rc.*.exceptions.nodes[0..rc.*.exceptions.size]) |exc_node| {
+                    if (c.PM_NODE_TYPE(exc_node) == c.PM_SPLAT_NODE) {
+                        const splat: *const c.pm_splat_node_t = @ptrCast(@alignCast(exc_node));
+                        const list = try cc.compileNode(scope, splat.*.expression orelse return cc.notImplemented(exc_node, null));
+                        const fcore = try scope.pushLoadFrozenCore();
+                        const matched = try scope.pushCall(fcore, "rescue_splat_eqq", &.{ list, exc });
+                        const next = try scope.newBlock();
+                        try scope.pushCond(try scope.pushTest(matched), arm, next);
+                        try scope.sealBlock(next);
+                        scope.setCurrentBlock(next);
+                        continue;
+                    }
                     const klass = try scope.pushInvokeBuiltin(check, "rb_rescue_class", &.{try cc.compileNode(scope, exc_node)});
                     try cc.emitEqqTest(scope, klass, exc, arm);
                 }

@@ -3871,6 +3871,24 @@ fn expectEvalString(expected: []const u8, code: []const u8) !void {
     try testing.expectEqualStrings(expected, v.cast(RString).slice());
 }
 
+test "rescue *list matches any class in the list" {
+    try expectEvalString(
+        \\[:ok, TypeError, :second, :bare, "class or module required for rescue clause", :single, :fallthrough]
+    ,
+        \\class X < RuntimeError; end
+        \\x = [X]
+        \\[
+        \\  (begin; raise X; rescue *x; :ok; end),
+        \\  (begin; raise TypeError; rescue ArgumentError, *[KeyError, TypeError] => e; e.class; end),
+        \\  (begin; raise IOError; rescue *[KeyError]; :no; rescue IOError; :second; end),
+        \\  (begin; raise "z"; rescue *[]; :no; rescue; :bare; end),
+        \\  (begin; begin; raise "z"; rescue *[1]; :no; end; rescue TypeError => e; e.message; end),
+        \\  (begin; raise X; rescue *X; :single; end),
+        \\  (begin; raise X; rescue *nil; :no; rescue X; :fallthrough; end),
+        \\].inspect
+    );
+}
+
 test "an index with a splat reads and writes through op-assign and multiple assignment" {
     try expectEvalString(
         \\[[1], [true], [5, 60], [1], [:set, 2], [:and, nil], [[:get, [0, 1, 2]], [:set, [0, 1, 2, 6]], [:set, [1, 2, 8]]], [1, 2]]

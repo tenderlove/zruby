@@ -120,6 +120,20 @@ class RubyVM::FrozenCore
     false
   end
 
+  # `rescue *list`: each element has to be a class or module.
+  #: (untyped, untyped) -> bool
+  def rescue_splat_eqq ary, exc
+    ary = coerce_to_a(ary)
+    i = 0
+    while i < ary.length
+      klass = ary[i]
+      raise TypeError, "class or module required for rescue clause" unless Module === klass
+      return true if klass === exc
+      i += 1
+    end
+    false
+  end
+
   #: (untyped) -> bool
   def case_splat_test ary
     ary = coerce_to_a(ary)
