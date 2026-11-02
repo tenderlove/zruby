@@ -259,6 +259,7 @@ pub const Gc = struct {
     /// minus the C ABI bridge.
     root_ctx: ?*anyopaque = null,
     root_walk: ?RootWalk = null,
+    after_collect_hook: ?*const fn (*anyopaque) void = null,
 
     pub const VisitSlot = *const fn (visit_ctx: *anyopaque, slot: *Value) void;
     const RootWalk = *const fn (roots: *anyopaque, visit_ctx: *anyopaque, visit: VisitSlot) void;
@@ -286,6 +287,16 @@ pub const Gc = struct {
     pub fn register(self: *Gc, roots: anytype) void {
         self.root_ctx = roots;
         self.root_walk = Walker(@TypeOf(roots)).walk;
+        if (@typeInfo(@TypeOf(roots)) == .pointer and @hasDecl(std.meta.Child(@TypeOf(roots)), "afterCollect")) {
+            self.after_collect_hook = struct {
+                fn f(ctx: *anyopaque) void {
+                    const r: @TypeOf(roots) = @ptrCast(@alignCast(ctx));
+                    r.afterCollect();
+                }
+            }.f;
+        } else {
+            self.after_collect_hook = null;
+        }
     }
 
     /// A no-op: this collector belongs to its `Process`, and `deinit` frees every cell.
@@ -294,6 +305,7 @@ pub const Gc = struct {
     pub fn unregister(self: *Gc) void {
         self.root_ctx = null;
         self.root_walk = null;
+        self.after_collect_hook = null;
     }
 
     /// No-ops: `allocCell` hands its `*Heap` to `alloc` on every call, so this
@@ -445,6 +457,9 @@ pub const Gc = struct {
     /// Clear the trigger after a collection. `collect` sizes the next to-space itself.
     pub fn afterCollect(self: *Gc, _: usize) void {
         self.gc_requested = false;
+        if (self.after_collect_hook) |hook| {
+            if (self.root_ctx) |ctx| hook(ctx);
+        }
     }
 
     pub fn deinit(self: *Gc, mem: std.mem.Allocator) void {

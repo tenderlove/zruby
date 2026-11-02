@@ -58,6 +58,7 @@ pub const RMethodDef = struct {
         binding,
         struct_aref,
         struct_aset,
+        cext,
     };
 
     pub const Code = bitpack union {
@@ -122,6 +123,10 @@ pub const RMethodDef = struct {
     /// A native method. Holds no references, so nothing to root across the allocation.
     pub fn initNative(rt: *Runtime, fn_addr: usize, arty: i32, original_id: SymbolId) !Value {
         return Value.fromHeapPtr(try alloc(rt, .native, .{ .func = fn_addr }, arty, original_id));
+    }
+
+    pub fn initCExt(rt: *Runtime, fn_addr: usize, arty: i32, original_id: SymbolId) !Value {
+        return Value.fromHeapPtr(try alloc(rt, .cext, .{ .func = fn_addr }, arty, original_id));
     }
 
     pub fn initZSuper(rt: *Runtime, original_id: SymbolId) !Value {

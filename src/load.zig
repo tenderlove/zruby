@@ -25,6 +25,10 @@ pub fn builtinLoadFile(rt: *Runtime, path_arg: Value) Error!Value {
     const path = pathbuf[0..path_in.len];
     const path_z: [*:0]const u8 = @ptrCast(&pathbuf);
 
+    if (namesDylibFile(path)) {
+        return loadCExt(rt, path_z, path);
+    }
+
     const src = try readFile(rt, path_z, path);
     defer rt.mem.free(src);
 
@@ -218,8 +222,8 @@ pub fn builtinFindFeature(rt: *Runtime, feature_arg: Value, exact_arg: Value) Er
     @memcpy(featbuf[0..feature_in.len], feature_in);
     const feature = featbuf[0..feature_in.len];
 
-    const named_rb = exact_arg.isTruthy() or namesRubyFile(feature);
-    if (isPathish(feature)) return resolve(rt, feature, named_rb);
+    const named_direct = exact_arg.isTruthy() or namesRubyFile(feature) or namesDylibFile(feature);
+    if (isPathish(feature)) return resolve(rt, feature, named_direct);
 
     const scope = rt.newScope();
     defer scope.release();
@@ -239,28 +243,93 @@ pub fn builtinFindFeature(rt: *Runtime, feature_arg: Value, exact_arg: Value) Er
         joined[dir.len] = '/';
         @memcpy(joined[dir.len + 1 ..][0..feature.len], feature);
 
-        const found = try resolve(rt, joined[0 .. dir.len + 1 + feature.len], named_rb);
+        const found = try resolve(rt, joined[0 .. dir.len + 1 + feature.len], named_direct);
         if (!found.isNil()) return found;
     }
     return .qnil;
 }
 
 fn namesRubyFile(feature: []const u8) bool {
-    // The dot has to be in the last segment: `a.rb/c` names no extension.
     const base = feature[if (std.mem.lastIndexOfScalar(u8, feature, '/')) |i| i + 1 else 0..];
     return std.mem.endsWith(u8, base, ".rb");
 }
 
-fn resolve(rt: *Runtime, candidate: []const u8, named_rb: bool) Error!Value {
+fn namesDylibFile(feature: []const u8) bool {
+    const base = feature[if (std.mem.lastIndexOfScalar(u8, feature, '/')) |i| i + 1 else 0..];
+    return std.mem.endsWith(u8, base, ".bundle") or
+        std.mem.endsWith(u8, base, ".so") or
+        std.mem.endsWith(u8, base, ".dylib");
+}
+
+fn loadCExt(rt: *Runtime, path_z: [*:0]const u8, path: []const u8) Error!Value {
+    var lib = std.DynLib.openZ(path_z) catch |err| {
+        return rt.raisef(rt.eLoadError, "cannot load {s}: {s}", .{ path, @errorName(err) });
+    };
+
+    const filename = std.fs.path.basename(path);
+    const stem = if (std.mem.lastIndexOfScalar(u8, filename, '.')) |dot|
+        filename[0..dot]
+    else
+        filename;
+
+    const init_sym = rt.mem.allocSentinel(u8, stem.len + 5, 0) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    defer rt.mem.free(init_sym);
+    _ = std.fmt.bufPrint(init_sym, "Init_{s}", .{stem}) catch
+        return rt.raiseWith(rt.eLoadError, "extension name too long");
+
+    const InitFn = *const fn () callconv(.c) void;
+    const init_fn = lib.lookup(InitFn, init_sym) orelse {
+        return rt.raisef(rt.eLoadError, "cannot find {s} in {s}", .{ init_sym, path });
+    };
+
+    const bridge = @import("capi/bridge.zig");
+    bridge.setCurrentRuntime(rt);
+
+    var c_frame = bridge.CCallFrame{
+        .prev = rt.vm.ec.c_call_frame,
+        .entry_sp = bridge.readSp(),
+    };
+    rt.vm.ec.c_call_frame = &c_frame;
+    defer rt.vm.ec.c_call_frame = c_frame.prev;
+
+    init_fn();
+    return .qtrue;
+}
+
+fn resolve(rt: *Runtime, candidate: []const u8, named_direct: bool) Error!Value {
     // Named outright, so there is no second candidate to fall back to.
-    if (named_rb) return (try canonicalize(rt, candidate)) orelse .qnil;
+    if (named_direct) return (try canonicalize(rt, candidate)) orelse .qnil;
 
     var with_ext: [std.fs.max_path_bytes]u8 = undefined;
-    if (candidate.len + 3 >= with_ext.len) return .qnil;
-    @memcpy(with_ext[0..candidate.len], candidate);
-    @memcpy(with_ext[candidate.len..][0..3], ".rb");
 
-    return (try canonicalize(rt, with_ext[0 .. candidate.len + 3])) orelse .qnil;
+    // 1. Try .rb
+    if (candidate.len + 3 < with_ext.len) {
+        @memcpy(with_ext[0..candidate.len], candidate);
+        @memcpy(with_ext[candidate.len..][0..3], ".rb");
+        if (try canonicalize(rt, with_ext[0 .. candidate.len + 3])) |c| return c;
+    }
+
+    // 2. Try platform dlext (.bundle on macOS, .so on Linux)
+    const dlext = switch (builtin.os.tag) {
+        .macos => ".bundle",
+        else => ".so",
+    };
+    if (candidate.len + dlext.len < with_ext.len) {
+        @memcpy(with_ext[0..candidate.len], candidate);
+        @memcpy(with_ext[candidate.len..][0..dlext.len], dlext);
+        if (try canonicalize(rt, with_ext[0 .. candidate.len + dlext.len])) |c| return c;
+    }
+
+    // 3. Fallback for .so on macOS
+    if (builtin.os.tag == .macos and candidate.len + 3 < with_ext.len) {
+        @memcpy(with_ext[0..candidate.len], candidate);
+        @memcpy(with_ext[candidate.len..][0..3], ".so");
+        if (try canonicalize(rt, with_ext[0 .. candidate.len + 3])) |c| return c;
+    }
+
+    return .qnil;
 }
 
 /// The canonical form of a path `require` may load, or null. Both halves matter: a

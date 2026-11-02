@@ -128,6 +128,8 @@ const SymbolId = symbol.SymbolId;
 const SymbolTable = symbol.SymbolTable;
 const Compiler = @import("../../frontend/compiler.zig").Compiler;
 const handle = @import("../../handle.zig");
+const bridge = @import("../../capi/bridge.zig");
+const HandleSlot = @import("../../capi/handle_pool.zig").HandleSlot;
 
 /// `errinfo` (currently on `Runtime`) and the handle-scope chain head (currently on
 /// `Heap`) belong here
@@ -136,6 +138,7 @@ pub const ExecutionContext = struct {
     stack: []Value,
     sp: usize = 0,
     fp: ?usize = null,
+    c_call_frame: ?*bridge.CCallFrame = null,
     // FIXME: we're publishing the PC here so that the profiler can get
     // access to it.  I'd like to move it to a register eventually, and I
     // think we can do that via ASM tricks
@@ -343,7 +346,7 @@ pub fn frameKind(code: Value) ?FrameKind {
         .block => .ruby,
         .method => switch (code.cast(RMethod).body().kind) {
             .iseq, .bmethod => .ruby,
-            .native => .native,
+            .native, .cext => .native,
             else => null,
         },
         else => null,
@@ -397,10 +400,61 @@ pub const VM = struct {
         return try self.eval(iseq);
     }
 
+    fn scanFiberCStack(rt: *Runtime, fiber: *const @import("../../fiber.zig").FiberState, is_current: bool) void {
+        var maybe_frame = fiber.ec.c_call_frame;
+        if (maybe_frame == null) return;
+
+        const current_sp: usize = if (is_current or fiber.on_cpu)
+            bridge.readSp()
+        else if (fiber.context.stack_pointer) |sp|
+            @intFromPtr(sp)
+        else
+            return;
+
+        var cur_bottom = current_sp & ~@as(usize, 7);
+        while (maybe_frame) |frame| {
+            if (cur_bottom < frame.entry_sp) {
+                var ptr = cur_bottom;
+                while (ptr < frame.entry_sp) : (ptr += @sizeOf(usize)) {
+                    const word = @as(*const usize, @ptrFromInt(ptr)).*;
+                    if (rt.c_handles.isHandleSlot(word)) {
+                        const slot: *HandleSlot = @ptrFromInt(word);
+                        rt.c_handles.markHandle(slot);
+                    }
+                }
+            }
+            cur_bottom = frame.entry_sp;
+            maybe_frame = frame.prev;
+        }
+    }
+
+    fn scanThreadCStack(rt: *Runtime, t: *const @import("../../thread.zig").ThreadState) void {
+        const is_current = (t == rt.scheduler.current);
+        scanFiberCStack(rt, t.root_fiber, is_current and t.fiber == t.root_fiber);
+        if (t.fiber != t.root_fiber) {
+            scanFiberCStack(rt, t.fiber, is_current);
+        }
+    }
+
     pub fn forEachRoot(self: *VM, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *Value) void) void {
+        const is_compact_forward = comptime blk: {
+            const T = @TypeOf(ctx);
+            break :blk @typeInfo(T) == .pointer and @hasField(std.meta.Child(T), "forwards");
+        };
+
+        if (!is_compact_forward) {
+            self.rt.c_handles.clearMarks();
+            var c_it = self.rt.scheduler.iterator();
+            while (c_it.next()) |t| scanThreadCStack(self.rt, t);
+        }
+
         var it = self.rt.scheduler.iterator();
         while (it.next()) |t| t.scanRoots(ctx, visit);
         self.rt.forEachRoot(ctx, visit);
+    }
+
+    pub fn afterCollect(self: *VM) void {
+        self.rt.c_handles.sweep();
     }
 
     pub fn deinit(self: *VM, mem: std.mem.Allocator) void {
@@ -1799,7 +1853,8 @@ pub const VM = struct {
     fn nativeFrame(self: *VM, fp: usize) bool {
         const m = self.ec.stack[fp + frame_method];
         if (!m.isHeapObject() or m.header().bits.layout != .method) return false;
-        return m.cast(RMethod).body().kind == .native;
+        const kind = m.cast(RMethod).body().kind;
+        return kind == .native or kind == .cext;
     }
 
     /// The nearest frame at or above `from` that runs Ruby code (an iseq method or a
@@ -2846,6 +2901,57 @@ pub const VM = struct {
                         pc += 1;
                         continue :vm v.step(publish, pc);
                     },
+                    .cext => {
+                        const g: usize = @intCast(given);
+                        const spilled = g + 1 > lir.max_args;
+                        const need = frame_header_len + if (spilled) g else 0;
+                        if (sp + need > self.ec.stack.len) {
+                            self.ec.sp = sp;
+                            try self.intoHandler(self.overflow(), cursor, entry_sp);
+                            continue :vm v.step(publish, pc);
+                        }
+                        self.ec.stack[sp + frame_prev_fp] = Value.fromInt(@intCast(fp));
+                        self.ec.stack[sp + frame_ret_pc] = (FrameCall{ .pc = @intCast(pc + 1), .argc = given + 1 }).toValue();
+                        self.ec.stack[sp + frame_method] = target;
+                        self.ec.stack[sp + frame_block] = if (info.flags.has_block) regs[lir.blk_transfer] else .qnil;
+                        self.ec.stack[sp + frame_env] = Value.fromInt(@intCast(sp + frame_header_len));
+                        self.ec.stack[sp + frame_self] = regs[lir.arg(0)];
+                        const nfp = sp;
+                        self.ec.fp = nfp;
+                        self.ec.passed_block = self.ec.stack[nfp + frame_block];
+
+                        const cext_args = if (!spilled) na: {
+                            self.ec.sp = nfp + frame_header_len;
+                            break :na regs[1 .. g + 1];
+                        } else na: {
+                            const nbase = nfp + frame_header_len;
+                            var i: usize = 0;
+                            while (i < g) : (i += 1) {
+                                self.ec.stack[nbase + i] = cc.get(i);
+                            }
+                            self.ec.sp = nbase + g;
+                            break :na self.ec.stack[nbase .. nbase + g];
+                        };
+
+                        const result = bridge.callCExt(self, def, regs[0], cext_args) catch |err| {
+                            self.ec.fp = fp;
+                            self.ec.sp = sp;
+                            try self.intoHandler(err, cursor, entry_sp);
+                            continue :vm v.step(publish, pc);
+                        };
+                        self.ec.fp = fp;
+                        self.ec.sp = sp;
+                        regs[lir.ret] = result;
+                        returnSaved(self.ec.stack, &sp, regs, x.saved);
+                        v.reload();
+                        pc += 1;
+                        continue :vm v.step(publish, pc);
+                    },
+                    // No frame is pushed, so `fp` is still the *calling* method's
+                    // frame — exactly the frame the question asks about. A block
+                    // frame carries its creator's block in this slot, so asking
+                    // from inside a block answers about the enclosing method,
+                    // the same routing `yield` gets. Nothing allocates; no reload.
                     .block_given => {
                         regs[lir.ret] = Value.fromBool(self.yieldBlock(fp).isTruthy());
                         returnSaved(self.ec.stack, &sp, regs, x.saved);

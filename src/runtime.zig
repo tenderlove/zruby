@@ -51,6 +51,8 @@ const RException = @import("exception.zig").RException;
 const ObjectHeader = object.ObjectHeader;
 const Scheduler = @import("scheduler.zig").Scheduler;
 const Preemption = @import("scheduler.zig").Preemption;
+const HandlePool = @import("capi/handle_pool.zig").HandlePool;
+const bridge = @import("capi/bridge.zig");
 const signal = @import("signal.zig");
 
 /// Errors a method call can surface. Kept here (not on the interpreter) so native
@@ -297,6 +299,7 @@ pub const Runtime = struct {
     next_object_id: std.atomic.Value(u64) = .init(1),
 
     vm: *VM,
+    c_handles: HandlePool,
 
     pub fn init(mem: std.mem.Allocator, heap: *Heap, io: std.Io, preemption: Preemption) !*Runtime {
         const rt = try mem.create(Runtime);
@@ -311,6 +314,7 @@ pub const Runtime = struct {
             .boot_seed = @bitCast(seed),
             .scheduler = .{ .preemption = preemption },
             .shapes = try ShapeTree.init(),
+            .c_handles = HandlePool.init(mem),
             .vm = undefined,
         };
         object.seedHashSalt();
@@ -512,6 +516,7 @@ pub const Runtime = struct {
         // and a `Kernel` to inherit, so everything above has to be standing first.
         try self.initTopSelf();
         try @import("eval.zig").initialize(self);
+        try bridge.initGlobals(self);
     }
 
     pub fn makeMainThread(self: *Runtime, mem: std.mem.Allocator, vm: *VM) !*ThreadState {
@@ -726,8 +731,8 @@ pub const Runtime = struct {
             const sup = scope.holdRef(super);
             const under = scope.holdRef(outer);
 
-            const classpath = try self.classPathUnder(under.get(), name);
-            const cls = scope.holdRef(try self.classBoot(classpath, sup.get()));
+            const cp = scope.holdRef(try self.classPathUnder(under.get(), name));
+            const cls = scope.holdRef(try self.classBoot(cp.get(), sup.get()));
             try self.constSet(under.get(), n, cls.get());
             try self.ensureMetaclass(cls.get());
             return cls.get();
@@ -747,11 +752,10 @@ pub const Runtime = struct {
         return self.newString(path);
     }
 
-    /// Define (or reopen) a top-level module
-    pub fn defineModule(self: *Runtime, name: []const u8) !Value {
+    pub fn defineModuleUnder(self: *Runtime, outer: Value, name: []const u8) !Value {
         const n = try self.symbols.intern(self.mem, name);
 
-        if (self.cObject.cast(RClass).constGet(n)) |constant| {
+        if (outer.cast(RClass).constGet(n)) |constant| {
             if (!constant.isModule()) {
                 return self.raisef(self.eTypeError, "{s} is not a module", .{name});
             }
@@ -760,9 +764,16 @@ pub const Runtime = struct {
 
         const scope = self.newScope();
         defer scope.release();
-        const mod = scope.holdRef(try self.moduleBoot(try self.newString(name)));
-        try self.constSet(self.cObject, n, mod.get());
+        const under = scope.holdRef(outer);
+        const full_name = scope.holdRef(try self.classPathUnder(under.get(), name));
+        const mod = scope.holdRef(try self.moduleBoot(full_name.get()));
+        try self.constSet(under.get(), n, mod.get());
         return mod.get();
+    }
+
+    /// Define (or reopen) a top-level module
+    pub fn defineModule(self: *Runtime, name: []const u8) !Value {
+        return self.defineModuleUnder(self.cObject, name);
     }
 
     /// The node in `klass`'s ancestry that stands for `owner` — `owner` itself for a
@@ -1182,6 +1193,14 @@ pub const Runtime = struct {
         try self.defineEntry(cls.get(), id, .{ .native = .{ .func = @intFromPtr(func), .arity = arity, .lock = lock } }, visibility);
     }
 
+    pub fn defineCExtMethod(self: *Runtime, class: Value, name: []const u8, func: usize, arity: i32, visibility: RMethod.Visibility) !void {
+        const scope = self.newScope();
+        defer scope.release();
+        const cls = scope.holdRef(class);
+        const id = try self.intern(name);
+        try self.defineEntry(cls.get(), id, .{ .cext = .{ .func = func, .arity = arity } }, visibility);
+    }
+
     /// Register a frame-special method (`RMethodDef.initFrameSpecial`) on `class`.
     pub fn defineFrameSpecialMethod(self: *Runtime, class: Value, name: []const u8, kind: RMethodDef.Kind, arity: i32) !void {
         const id = try self.intern(name);
@@ -1198,6 +1217,7 @@ pub const Runtime = struct {
     /// allocations where there used to be one — lives in exactly one place.
     pub const DefSpec = union(enum) {
         native: struct { func: usize, arity: i32, lock: Lock = .none },
+        cext: struct { func: usize, arity: i32 },
         iseq: struct { iseq: Value, cref: Value },
         block: struct { iseq: Value, cref: Value, ep: Value, block: Value },
         frame_special: struct { kind: RMethodDef.Kind, arity: i32, lock: Lock = .none },
@@ -1214,7 +1234,7 @@ pub const Runtime = struct {
     pub fn defineEntry(self: *Runtime, class: Value, id: SymbolId, spec: DefSpec, visibility: RMethod.Visibility) !void {
         // A visibility change keeps the body, and natives are only defined from Zig.
         switch (spec) {
-            .zsuper, .native, .frame_special => {},
+            .zsuper, .native, .cext, .frame_special => {},
             else => try self.checkRedefinable(class, id),
         }
 
@@ -1224,6 +1244,7 @@ pub const Runtime = struct {
 
         const def = scope.holdRef(switch (spec) {
             .native => |n| try RMethodDef.initNative(self, n.func, n.arity, id),
+            .cext => |c| try RMethodDef.initCExt(self, c.func, c.arity, id),
             .iseq => |i| try RMethodDef.initISeq(self, i.iseq, i.cref, id),
             .block => |i| try RMethodDef.initISeqBlock(self, i.iseq, i.cref, i.ep, i.block, id),
             .frame_special => |f| try RMethodDef.initFrameSpecial(self, f.kind, f.arity, id),
@@ -1870,6 +1891,9 @@ pub const Runtime = struct {
             .native => {
                 const func: NativeFn = @ptrFromInt(def.func());
                 return func(self, recv, args);
+            },
+            .cext => {
+                return bridge.callCExt(self.vm, def, recv, args);
             },
             .iseq, .bmethod => {
                 const vm = self.vm;
@@ -2578,6 +2602,7 @@ pub const Runtime = struct {
                 if (slot.isHeapObject()) visit(ctx, slot);
             }
         }
+        self.c_handles.forEachRoot(self, ctx, visit);
         // The per-thread handle stacks are scanned via each thread's `scanRoots`; the
         // main thread exists from `makeMainThread` on, so there is no separate default.
     }
@@ -2641,6 +2666,7 @@ pub const Runtime = struct {
             p.deinit();
         }
         signal.release(self);
+        self.c_handles.deinit();
         self.deinitRoots();
         // Frees the registry array only; the ECs it points at are owned by the VM
         // (main_ec) and by their fibers.
