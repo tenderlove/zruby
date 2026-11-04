@@ -677,8 +677,8 @@ pub const RObject = struct {
         try rt.defineMethod(rt.mKernel, "private_methods", objPrivateMethods);
         try rt.defineMethod(rt.mKernel, "hash", objHash);
         try rt.defineMethod(rt.mKernel, "eql?", objEqual);
-        try rt.defineMethod(rt.mKernel, "is_a?", objIsA);
-        try rt.defineMethod(rt.mKernel, "kind_of?", objIsA);
+        try rt.defineFinalMethod(rt.mKernel, "is_a?", objIsA);
+        try rt.defineFinalMethod(rt.mKernel, "kind_of?", objIsA);
         try rt.defineMethod(rt.mKernel, "frozen?", objFrozenP);
         try rt.defineMethod(rt.mKernel, "freeze", objFreeze);
         try rt.defineMethod(rt.mKernel, "respond_to?", objRespondTo);

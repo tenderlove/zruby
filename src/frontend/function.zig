@@ -3639,6 +3639,96 @@ test "is_a? is left alone in untrusted code" {
     try std.testing.expectEqual(1, countInsnsOf(body, .call));
 }
 
+test "is_a?(::C) narrows a union in sealed code, but not a bare C or a receiver that may be a BasicObject" {
+    const allocator = std.testing.allocator;
+
+    // `Kernel#is_a?` is final when sealed, so the String-or-Integer union folds to an
+    // `istype` and the else arm sees only the Integer: `abs` and `to_s` bind to it.
+    const union_ = try compileSealedScope(allocator, "<test>",
+        \\ #: (String|Integer) -> String
+        \\ def f(x)
+        \\   if x.is_a?(::String) then x else x.abs.to_s end
+        \\ end
+    );
+    defer union_.deinit();
+    const body = union_.children[0];
+    try std.testing.expectEqual(1, countInsnsOf(body, .istype));
+    var bound: usize = 0;
+    for (body.blockList()) |b| {
+        var iter = b.instructionIter(.{});
+        while (iter.next()) |insn| {
+            if (insn.data != .call) continue;
+            try std.testing.expectEqualStrings("Integer", insn.data.call.flags.static.?);
+            bound += 1;
+        }
+    }
+    try std.testing.expectEqual(2, bound);
+
+    // A BasicObject has no `is_a?`, so the call has to stay and raise.
+    const unknown = try compileSealedScope(allocator, "<test>",
+        \\ def f(x)
+        \\   x.is_a?(::Array)
+        \\ end
+    );
+    defer unknown.deinit();
+    try std.testing.expectEqual(0, countInsnsOf(unknown.children[0], .istype));
+
+    // A bare name could be the program's own `String`, nested where the call is.
+    const bare = try compileSealedScope(allocator, "<test>",
+        \\ #: (String|Integer) -> bool
+        \\ def f(x)
+        \\   x.is_a?(String)
+        \\ end
+    );
+    defer bare.deinit();
+    try std.testing.expectEqual(0, countInsnsOf(bare.children[0], .istype));
+}
+
+test "::C === x narrows x in sealed code, in a case too" {
+    const allocator = std.testing.allocator;
+
+    // `Module#===` is final when sealed, so the test is an `istype` on the argument,
+    // and the arm that misses the String sees only the Integer.
+    inline for (.{
+        \\ #: (String|Integer) -> String
+        \\ def f(x)
+        \\   if ::String === x then x else x.abs.to_s end
+        \\ end
+        ,
+        \\ #: (String|Integer) -> String
+        \\ def f(x)
+        \\   case x
+        \\   when ::String then x
+        \\   else x.abs.to_s
+        \\   end
+        \\ end
+    }) |code| {
+        const cfg = try compileSealedScope(allocator, "<test>", code);
+        defer cfg.deinit();
+        const body = cfg.children[0];
+        try std.testing.expectEqual(1, countInsnsOf(body, .istype));
+        var bound: usize = 0;
+        for (body.blockList()) |b| {
+            var iter = b.instructionIter(.{});
+            while (iter.next()) |insn| {
+                if (insn.data != .call) continue;
+                try std.testing.expectEqualStrings("Integer", insn.data.call.flags.static.?);
+                bound += 1;
+            }
+        }
+        try std.testing.expectEqual(2, bound);
+    }
+
+    // A bare name could be the program's own `String`.
+    const bare = try compileSealedScope(allocator, "<test>",
+        \\ def f(x)
+        \\   String === x
+        \\ end
+    );
+    defer bare.deinit();
+    try std.testing.expectEqual(0, countInsnsOf(bare.children[0], .istype));
+}
+
 // `y` is assigned only inside the rescue, and nothing in the body can raise, so
 // cleanup empties the protected block. The read of `y` afterwards still resolves
 // to the nil the scope's entry seeded it with — the frontend used to answer with

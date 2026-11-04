@@ -14,6 +14,7 @@ const RBlock = @import("method.zig").RBlock;
 const RISeq = @import("iseq.zig").RISeq;
 const WeakList = @import("weak_list.zig").WeakList;
 const Arity = @import("frontend/function.zig").Arity;
+const Lock = @import("frontend/function.zig").Lock;
 const object = @import("object.zig");
 const env = @import("env.zig");
 const Gc = @import("gc.zig").Gc;
@@ -1050,12 +1051,31 @@ pub const Runtime = struct {
                 self.nameOfClassOf(owner),
             });
         if (target.isFrozen()) return self.raiseFrozen(target);
+        try self.checkConstRebindable(target, id);
         try self.constSet(target, id, val);
+    }
+
+    fn checkConstRebindable(self: *Runtime, target: Value, id: SymbolId) Error!void {
+        if (self.booting or self.allow_redef or target != self.cObject) return;
+        const existing = self.cObject.cast(RClass).constGet(id) orelse return;
+        if (!(existing.isClass() or existing.isModule()) or !existing.cast(RClass).builtin) return;
+        return self.raisef(self.eRuntimeError, "can't reassign builtin constant {s} (set ZRUBY_ALLOW_REDEF=1 to allow)", .{self.symbols.nameOf(id)});
     }
 
     pub fn defineMethod(self: *Runtime, class: Value, name: []const u8, comptime f: anytype) !void {
         const w = comptime nativeWrap(f);
         return self.defineMethodRawWithVisi(class, name, w.func, w.arity, .public);
+    }
+
+    /// `defineMethod`, locked like a `# @final` def: nothing may override it unless
+    /// `ZRUBY_ALLOW_REDEF` is set, so the compiler can fold a call to it.
+    pub fn defineFinalMethod(self: *Runtime, class: Value, name: []const u8, comptime f: anytype) !void {
+        const w = comptime nativeWrap(f);
+        const scope = self.newScope();
+        defer scope.release();
+        const cls = scope.holdRef(class);
+        const id = try self.intern(name);
+        try self.defineEntry(cls.get(), id, .{ .native = .{ .func = @intFromPtr(w.func), .arity = w.arity, .lock = .final } }, .public);
     }
 
     pub fn definePrivateMethod(self: *Runtime, class: Value, name: []const u8, comptime f: anytype) !void {
@@ -1092,7 +1112,7 @@ pub const Runtime = struct {
     /// near-identical define paths, so the hold discipline the split needs — two
     /// allocations where there used to be one — lives in exactly one place.
     pub const DefSpec = union(enum) {
-        native: struct { func: usize, arity: i32 },
+        native: struct { func: usize, arity: i32, lock: Lock = .none },
         iseq: struct { iseq: Value, cref: Value },
         block: struct { iseq: Value, cref: Value, ep: Value },
         frame_special: struct { kind: RMethodDef.Kind, arity: i32 },
@@ -1126,7 +1146,11 @@ pub const Runtime = struct {
             .existing => |d| d,
         });
         const entry = scope.holdRef(try RMethod.init(self, def.get(), cls.get(), id, visibility, self.booting));
-        if (spec == .iseq) entry.get().cast(RMethod).lock = def.get().cast(RMethodDef).iseq().cast(RISeq).lock;
+        entry.get().cast(RMethod).lock = switch (spec) {
+            .iseq => def.get().cast(RMethodDef).iseq().cast(RISeq).lock,
+            .native => |n| n.lock,
+            else => .none,
+        };
 
         try self.methodTableSet(cls.get(), id, entry.get());
     }
@@ -3003,6 +3027,8 @@ test "a core class outlives its own constant, because the class table roots it t
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
+    // Sealed, the rebinding raises.
+    vm.allowRedefinition();
 
     // Rebinding the `Integer` constant to `1` does not lose the class: `1.class` still
     // answers the same class object, because the class table roots it too.

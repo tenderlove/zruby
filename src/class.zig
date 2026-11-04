@@ -1036,7 +1036,8 @@ pub const RClass = struct {
         try rt.defineMethod(rt.cClass, "allocate", classAllocate);
         try rt.defineMethod(rt.cModule, "const_defined?", modConstDefined);
         try rt.defineMethod(rt.cModule, "include", modInclude);
-        try rt.defineMethod(rt.cModule, "===", modEqq);
+        // Final so the compiler can fold `::String === x` into a type test.
+        try rt.defineFinalMethod(rt.cModule, "===", modEqq);
         try rt.defineMethod(rt.cModule, "name", modName);
         try rt.defineMethod(rt.cModule, "ancestors", modAncestors);
         try rt.defineMethod(rt.cModule, "constants", modConstants);

@@ -481,6 +481,59 @@ test "@frozen stops redefinition, and @final overriding too" {
     ));
 }
 
+test "is_a?, kind_of?, and Module#=== are final" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const got = try vm.evalString(mem,
+        \\def try_it
+        \\  yield
+        \\  :allowed
+        \\rescue => e
+        \\  e.message
+        \\end
+        \\[
+        \\  try_it { class Foo; def is_a?(c) = true; end },
+        \\  try_it { o = Object.new; def o.kind_of?(c) = true },
+        \\  try_it { module Kernel; def is_a?(c) = true; end },
+        \\  try_it { def String.===(x) = true },
+        \\].inspect
+    );
+    // The singleton's name carries an address, so only its prefix is checked.
+    const s = got.cast(RString).slice();
+    try testing.expectStringStartsWith(s, "[\"can't override final method Kernel#is_a? in Foo\", \"can't override final method Kernel#kind_of? in #<Class:#<Object:0x");
+    try testing.expectStringEndsWith(s, ">>\", \"can't redefine final method Kernel#is_a?\", \"can't override final method Module#=== in #<Class:String>\"]");
+}
+
+test "a top-level builtin class constant can't be reassigned, but can be shadowed in a namespace" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const got = try vm.evalString(mem,
+        \\def try_it
+        \\  yield
+        \\  :allowed
+        \\rescue => e
+        \\  e.message
+        \\end
+        \\[
+        \\  try_it { String = 1 },
+        \\  try_it { ::Integer = 1 },
+        \\  try_it { Object::Kernel = 1 },
+        \\  try_it { module M; String = 1; end },
+        \\  try_it { Fresh = 1 },
+        \\].inspect
+    );
+    try testing.expectEqualStrings("[\"can't reassign builtin constant String (set ZRUBY_ALLOW_REDEF=1 to allow)\", \"can't reassign builtin constant Integer (set ZRUBY_ALLOW_REDEF=1 to allow)\", \"can't reassign builtin constant Kernel (set ZRUBY_ALLOW_REDEF=1 to allow)\", :allowed, :allowed]", got.cast(RString).slice());
+
+    const open = try Process.init(mem);
+    defer open.deinit(mem);
+    open.allowRedefinition();
+    try testing.expectEqual(Value.fromInt(1), try open.evalString(mem, "String = 1; String"));
+}
+
 test "retagging visibility installs a delegating entry and leaves the parent's alone" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
@@ -1998,6 +2051,7 @@ test "Module#=== does not go through the argument's is_a?" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
+    vm.allowRedefinition();
 
     // Own VM: this redefines `is_a?` on a class, and the point is what that does
     // *not* affect. `===` walks the ancestry itself, so a `rescue` filter cannot be

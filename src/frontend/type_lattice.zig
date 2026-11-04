@@ -408,6 +408,22 @@ fn foldIndex(types: []const TypeSet, recv: *Insn, key: *Insn) ?ir.Instruction {
     return null;
 }
 
+/// `Kernel#is_a?` and `Module#===` are final, so sealed code can fold a call to
+/// either whatever the receiver's class.
+fn foldsFinal(kind: CallFold, call: anytype, types: []const TypeSet) bool {
+    if (call.flags.super or call.flags.dispatch or call.flags.has_splat) return false;
+    return switch (kind) {
+        // A `BasicObject` has no `is_a?`, and has to raise.
+        .is_a => {
+            const recv = types[call.recv.resolve().id];
+            return !recv.isBottom() and !recv.contains(.object);
+        },
+        // The receiver is the class `builtinTypes` finds, and `===` takes anything.
+        .eqq => true,
+        else => false,
+    };
+}
+
 /// A Fixnum or Bignum, which the arithmetic instructions take.
 fn isInteger(set: TypeSet) bool {
     const integers: object.Atoms = .initMany(&.{ .fixnum, .bignum });
@@ -420,7 +436,7 @@ fn isReal(set: TypeSet) bool {
     return !set.isBottom() and set.atoms.subsetOf(reals);
 }
 
-const CallFold = enum { length, equal, index, succ, add, sub, mul, div, gte, gt, lte, lt, is_a, block_given };
+const CallFold = enum { length, equal, index, succ, add, sub, mul, div, gte, gt, lte, lt, is_a, eqq, block_given };
 
 const call_folds = std.StaticStringMap(CallFold).initComptime(.{
     .{ "length", .length },
@@ -437,6 +453,7 @@ const call_folds = std.StaticStringMap(CallFold).initComptime(.{
     .{ "<", .lt },
     .{ "is_a?", .is_a },
     .{ "kind_of?", .is_a },
+    .{ "===", .eqq },
     .{ "block_given?", .block_given },
 });
 
@@ -592,9 +609,9 @@ pub fn fold(arena: std.mem.Allocator, rpo: []const *BasicBlock, types: []const T
                         insn.data.call.flags.static = name;
                         folded += 1;
                     };
-                    if (!trusted and !(sealed and class != null)) continue;
                     if (call.block != null) continue;
                     const kind = call_folds.get(call.name) orelse continue;
+                    if (!trusted and !(sealed and class != null) and !(sealed and foldsFinal(kind, call, types))) continue;
 
                     // Each rewrite overwrites the `.call` with an op that doesn't own a
                     // params slice; the discarded slice lives in the function arena, so
@@ -650,12 +667,17 @@ pub fn fold(arena: std.mem.Allocator, rpo: []const *BasicBlock, types: []const T
                         },
                         .is_a => if (call.params.len == 1) {
                             const arg = call.params[0].resolve();
-                            if (arg.data == .get_constant) {
-                                if (typeSetForClassName(arg.data.get_constant.name)) |set| {
-                                    insn.data = .{ .istype = .{ .in = call.recv, .types = set } };
-                                    folded += 1;
-                                }
-                            }
+                            if (arg.data == .get_constant) if (arg.data.get_constant.builtinTypes(trusted)) |set| {
+                                insn.data = .{ .istype = .{ .in = call.recv, .types = set } };
+                                folded += 1;
+                            };
+                        },
+                        .eqq => if (call.params.len == 1) {
+                            const recv = call.recv.resolve();
+                            if (recv.data == .get_constant) if (recv.data.get_constant.builtinTypes(trusted)) |set| {
+                                insn.data = .{ .istype = .{ .in = call.params[0], .types = set } };
+                                folded += 1;
+                            };
                         },
                         .block_given => if (call.params.len == 0) {
                             insn.data = .{ .block_given = .{} };

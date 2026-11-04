@@ -9,6 +9,7 @@ const primitive = @import("../primitive.zig");
 const source = @import("../source.zig");
 const Layout = @import("../object.zig").Layout;
 const TypeSet = @import("../object.zig").TypeSet;
+const type_lattice = @import("type_lattice.zig");
 pub const Effect = effect.Effect;
 pub const OriginId = source.OriginId;
 
@@ -448,6 +449,11 @@ pub const Instruction = union(InstructionName) {
     get_constant: struct {
         owner: *Insn,
         name: []const u8,
+
+        pub fn builtinTypes(self: @This(), trusted: bool) ?TypeSet {
+            if (!trusted and self.owner.resolve().data != .loadrootcbase) return null;
+            return type_lattice.typeSetForClassName(self.name);
+        }
     },
 
     set_constant: struct {
