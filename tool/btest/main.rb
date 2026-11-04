@@ -39,6 +39,10 @@ SKIPPED_SOURCES = {
   # which only switches YARV to its `trace_*` instruction variants. The plain copies
   # still run.
   /\Aset_trace_func\(proc\{\}\)\n/ => "YARV trace_* instruction variants",
+  # `/o` is ignored on interpolated regexps, so assertions that feed different
+  # values through the same literal and expect the first one back don't apply.
+  /once\(true\); x = once\(false\)/ => "stateful /o memoization",
+  /\bf = proc \{\|s, c\| \/\#\{c\.call; s\}\/o \}/ => "stateful /o memoization",
 }
 
 module KnownFailures

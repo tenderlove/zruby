@@ -250,6 +250,7 @@ pub const RRegexp = struct {
         // is why CRuby undefines it too.
         try rt.undefAllocFunc(rt.cRegexp);
         try rt.defineMethod(rt.cRegexp, "source", reSource);
+        try rt.defineMethod(rt.cRegexp, "to_s", reToS);
         try rt.defineMethod(rt.cRegexp, "options", reOptions);
         try rt.defineMethod(rt.cRegexp, "match?", reMatchP);
         try rt.defineMethod(rt.cRegexp, "match", reMatch);
@@ -837,6 +838,128 @@ fn castRegexp(rt: *Runtime, v: Value) Error!*RRegexp {
 
 fn reSource(rt: *Runtime, recv: Value) Error!Value {
     return (try castRegexp(rt, recv)).src;
+}
+
+fn setOption(opts: *Options, ch: u8, val: bool) bool {
+    switch (ch) {
+        'm' => opts.multiline = val,
+        'i' => opts.ignorecase = val,
+        'x' => opts.extended = val,
+        else => return false,
+    }
+    return true;
+}
+
+/// Peel leading `(?mix-mix)` switches and an outer `(?mix-mix:...)` group when
+/// the inner pattern is valid on its own, so `Regexp.new(r.to_s).to_s == r.to_s`.
+fn unwrapOptions(orig_src: []const u8, orig_opts: Options, enc: *const c.OnigEncodingType) struct { []const u8, Options } {
+    var src = orig_src;
+    var opts = orig_opts;
+    while (src.len >= 4 and src[0] == '(' and src[1] == '?') {
+        var rest = src[2..];
+        var next_opts = opts;
+        while (rest.len > 0 and setOption(&next_opts, rest[0], true)) {
+            rest = rest[1..];
+        }
+        if (rest.len > 1 and rest[0] == '-') {
+            rest = rest[1..];
+            while (rest.len > 0 and setOption(&next_opts, rest[0], false)) {
+                rest = rest[1..];
+            }
+        }
+        if (rest.len > 0 and rest[0] == ')') {
+            src = rest[1..];
+            opts = next_opts;
+            continue;
+        }
+        if (rest.len >= 2 and rest[0] == ':' and rest[rest.len - 1] == ')') {
+            const inner = rest[1 .. rest.len - 1];
+            init();
+            var reg: c.OnigRegex = undefined;
+            var einfo: c.OnigErrorInfo = undefined;
+            const r = c.onig_new(
+                &reg,
+                inner.ptr,
+                inner.ptr + inner.len,
+                next_opts.toOnig(),
+                @constCast(enc),
+                &c.OnigSyntaxRuby,
+                &einfo,
+            );
+            if (r == c.ONIG_NORMAL) {
+                c.onig_free(reg);
+                return .{ inner, next_opts };
+            }
+        }
+        return .{ orig_src, orig_opts };
+    }
+    return .{ src, opts };
+}
+
+fn appendEscapedPattern(
+    mem: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    src: []const u8,
+    enc_idx: encoding.Index,
+    cr: encoding.CodeRange,
+) !void {
+    var i: usize = 0;
+    while (i < src.len) {
+        if (src[i] == '\\' and i + 1 < src.len) {
+            const step = 1 + stepOver(src, i + 1, enc_idx, cr);
+            const end = @min(src.len, i + step);
+            try out.appendSlice(mem, src[i..end]);
+            i = end;
+            continue;
+        }
+        if (src[i] == '/') {
+            try out.appendSlice(mem, "\\/");
+            i += 1;
+            continue;
+        }
+        if (src[i] < 0x80) {
+            if ((src[i] >= 0x20 and src[i] <= 0x7e) or isSpace(src[i])) {
+                try out.append(mem, src[i]);
+            } else {
+                var hex: [4]u8 = undefined;
+                _ = std.fmt.bufPrint(&hex, "\\x{X:0>2}", .{src[i]}) catch unreachable;
+                try out.appendSlice(mem, &hex);
+            }
+            i += 1;
+            continue;
+        }
+        const step = stepOver(src, i, enc_idx, cr);
+        const end = @min(src.len, i + step);
+        try out.appendSlice(mem, src[i..end]);
+        i = end;
+    }
+}
+
+fn reToS(rt: *Runtime, recv: Value) Error!Value {
+    const re = try castRegexp(rt, recv);
+    const enc_idx = re.src.encodingIndex();
+    const cr = re.src.coderange();
+    const enc = encodingFor(enc_idx) orelse utf8_enc;
+    const src, const opts = unwrapOptions(re.src.cast(RString).slice(), re.options(), enc);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(rt.mem);
+
+    try out.appendSlice(rt.mem, "(?");
+    if (opts.multiline) try out.append(rt.mem, 'm');
+    if (opts.ignorecase) try out.append(rt.mem, 'i');
+    if (opts.extended) try out.append(rt.mem, 'x');
+    if (!opts.multiline or !opts.ignorecase or !opts.extended) {
+        try out.append(rt.mem, '-');
+        if (!opts.multiline) try out.append(rt.mem, 'm');
+        if (!opts.ignorecase) try out.append(rt.mem, 'i');
+        if (!opts.extended) try out.append(rt.mem, 'x');
+    }
+    try out.append(rt.mem, ':');
+    try appendEscapedPattern(rt.mem, &out, src, enc_idx, cr);
+    try out.append(rt.mem, ')');
+
+    return rt.newStringIn(out.items, enc_idx);
 }
 
 fn reOptions(rt: *Runtime, recv: Value) Error!Value {
@@ -1492,5 +1615,23 @@ test "~re matches against $_, and is nil when $_ is not a String" {
         \\matched = $~[0]
         \\$_ = nil
         \\[hit, matched, ~/E/, $~] == [1, "E", nil, nil]
+    ));
+}
+
+test "Regexp#to_s returns an embeddable group and unwraps redundant outer options" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\/ab+c/.to_s == "(?-mix:ab+c)" &&
+        \\  /ab+c/ix.to_s == "(?ix-m:ab+c)" &&
+        \\  /ab+c/mix.to_s == "(?mix:ab+c)" &&
+        \\  /(?ix-m:ab+c)/.to_s == "(?ix-m:ab+c)" &&
+        \\  /(?i:a)|(?-i:b)/.to_s == "(?-mix:(?i:a)|(?-i:b))" &&
+        \\  /(?i)ab+c/.to_s == "(?i-mx:ab+c)" &&
+        \\  /(?i)(?<foo>bar)/.to_s == "(?-mix:(?i)(?<foo>bar))" &&
+        \\  %r{a/b}.to_s == "(?-mix:a\\/b)" &&
+        \\  %r{#{/true/x}}x.match?("true")
     ));
 }

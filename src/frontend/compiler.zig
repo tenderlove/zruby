@@ -4310,7 +4310,7 @@ pub const Compiler = struct {
         }
 
         // `/#{x}/u` has to associate the encoding with the joined string before
-        // compiling it, which `toregexp` has no way to say.
+        // compiling it, which `toregexp` has no way to say. `/o` (`ONCE`) is ignored.
         const forces_encoding = c.PM_REGULAR_EXPRESSION_FLAGS_UTF_8 |
             c.PM_REGULAR_EXPRESSION_FLAGS_EUC_JP |
             c.PM_REGULAR_EXPRESSION_FLAGS_WINDOWS_31J |

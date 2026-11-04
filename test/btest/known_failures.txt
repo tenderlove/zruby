@@ -14,8 +14,6 @@ test_finalizer.rb:8f41affa703b08c7 test_finalizer.rb:10
 test_fork.rb:ea576faf2c2ec7cc test_fork.rb:33
 test_fork.rb:2f7c72e17e48c164 test_fork.rb:59
 test_insns.rb:30e2ab95f2f8eb85 test_insns.rb:473
-test_insns.rb:5a6b6e5c994ad702 test_insns.rb:473
-test_insns.rb:dbca57cf027f4feb test_insns.rb:473
 test_io.rb:4c23daca493b44bf test_io.rb:43
 test_io.rb:413affa24a2a8daa test_io.rb:59
 test_io.rb:ad4a575e790144c8 test_io.rb:76
@@ -31,7 +29,6 @@ test_struct.rb:aec1444498b5ced4 test_struct.rb:1
 test_syntax.rb:ec0441b55ca58f3c test_syntax.rb:630
 test_thread.rb:57a26cc60da09c3b test_thread.rb:232
 test_thread.rb:7d6b24689e91b154 test_thread.rb:422
-test_thread.rb:816722514c92dcdb test_thread.rb:479
 test_thread.rb:7bb0a42d50dc0bfd test_thread.rb:518
 test_thread.rb:8b7cb572fc5557ce test_thread.rb:532
 test_thread.rb:2d6ec4d302fd4e56 test_thread.rb:548
