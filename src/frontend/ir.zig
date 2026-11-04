@@ -77,6 +77,7 @@ pub const InstructionName = enum {
     saturating_add,
     fixsign,
     getparam,
+    getblockparam,
     param_layout,
     param_given,
     gather_rest,
@@ -365,6 +366,10 @@ pub const Instruction = union(InstructionName) {
         index: usize,
     },
 
+    // The block passed with the call, read out of `blk_transfer` in the prologue the
+    // way `getparam` reads an argument register.
+    getblockparam: struct {},
+
     param_layout: struct {},
 
     /// Did the call fill this parameter's slot? `raw` is the slot's `getparam`: every
@@ -547,7 +552,9 @@ pub const Instruction = union(InstructionName) {
 
     loadrootcbase: struct {},
 
-    loadblock: struct {},
+    /// The block `yield` means. `maybe_bmethod`: compiled in a block body, which a
+    /// `define_method` may be running, so the frame has to be asked.
+    loadblock: struct { maybe_bmethod: bool = false },
 
     block_given: struct {},
 
@@ -728,6 +735,7 @@ pub const Instruction = union(InstructionName) {
             .getexception => "getexc",
             .setexception => "setexc",
             .getparam => "param",
+            .getblockparam => "blockparam",
             .get_constant => "getconst",
             .set_constant => "setconst",
             .get_global => "getglobal",
@@ -764,6 +772,7 @@ pub const Instruction = union(InstructionName) {
             .block_given,
             .blockself,
             .getparam,
+            .getblockparam,
             // Recovers the caller's `CallInfo` from immutable frame/ISeq state — a pure
             // read, so an unused one is dead. `param_given` reads an argument slot,
             // which nothing writes after the frame is entered, so it is pure too.

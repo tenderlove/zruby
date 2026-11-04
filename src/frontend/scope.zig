@@ -555,6 +555,10 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .getparam = .{ .index = index } });
     }
 
+    pub fn pushGetBlockParam(self: *Scope) !*Insn {
+        return try self.pushInsn(.{ .getblockparam = .{} });
+    }
+
     pub fn pushParamLayout(self: *Scope) !*Insn {
         return try self.pushInsn(.{ .param_layout = .{} });
     }
@@ -952,7 +956,11 @@ pub const Scope = struct {
     }
 
     pub fn pushLoadBlock(self: *Scope) !*Insn {
-        return try self.pushInsn(.{ .loadblock = .{} });
+        return try self.pushLoadBlockAs(self.is_block);
+    }
+
+    pub fn pushLoadBlockAs(self: *Scope, maybe_bmethod: bool) !*Insn {
+        return try self.pushInsn(.{ .loadblock = .{ .maybe_bmethod = maybe_bmethod } });
     }
 
     pub fn pushLoadTrue(self: *Scope) !*Insn {

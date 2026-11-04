@@ -3925,6 +3925,34 @@ fn expectEvalString(expected: []const u8, code: []const u8) !void {
     try testing.expectEqualStrings(expected, v.cast(RString).slice());
 }
 
+test "a define_method body yields to the block it closed over; &b gets the one passed" {
+    try expectEvalString(
+        \\[[false, false, false, false, true, true], [true, :creator], [true, :creator], [false, 7], 1, 5, 10]
+    ,
+        \\class C
+        \\  define_method(:foo) { block_given? }
+        \\  define_method(:amp) { |&b| [block_given?, b&.call] }
+        \\  define_method(:brk) { |&b| b.call; :after }
+        \\end
+        \\class D
+        \\  def foo = D.module_eval { define_method(:m1) { block_given? } }
+        \\  def bar = D.module_eval { define_method(:m2) { block_given? } }
+        \\  def mk = D.define_method(:y) { [block_given?, (yield if block_given?)] }
+        \\end
+        \\D.new.foo
+        \\D.new.bar {}
+        \\D.new.mk { :creator }
+        \\each2 = Class.new { define_method(:each2) { |&b| [1, 2].each { |x| b.call(x) } } }.new
+        \\[
+        \\  [C.new.foo, C.new.foo {}, D.new.m1, D.new.m1 {}, D.new.m2, D.new.m2 {}],
+        \\  D.new.y, D.new.y { :passed }, C.new.amp { 7 },
+        \\  proc { |&b| b.call }.call { 1 },
+        \\  C.new.brk { break 5 },
+        \\  each2.each2 { |x| break x * 10 },
+        \\].inspect
+    );
+}
+
 test "rescue *list matches any class in the list" {
     try expectEvalString(
         \\[:ok, TypeError, :second, :bare, "class or module required for rescue clause", :single, :fallthrough]

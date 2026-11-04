@@ -129,7 +129,7 @@ pub const LirInsn = union(enum) {
     ldrcref: struct { dst: Reg },
     ldrfrozencore: struct { dst: Reg },
     ldrrootcbase: struct { dst: Reg },
-    ldrblock: struct { dst: Reg },
+    ldrblock: struct { dst: Reg, maybe_bmethod: bool = false },
 
     ldrimm: struct { dst: Reg, val: Immediate },
     dup: struct { dst: Reg, src: Reg, layout: object.Layout },
@@ -939,7 +939,7 @@ const LirAssembler = struct {
             // Both are deconstructed into parallel copies rather than
             // instructions: phis into the edge copies placed above,
             // parameters into the entry copies.
-            .phi, .getparam => {},
+            .phi, .getparam, .getblockparam => {},
 
             .alen => |x| try self.append(mem, insn, .{ .alen = .{
                 .dst = site.write(insn),
@@ -1024,12 +1024,14 @@ const LirAssembler = struct {
             .loadrootcbase => try self.append(mem, insn, .{ .ldrrootcbase = .{
                 .dst = site.write(insn),
             } }),
-            .loadblock => try self.append(mem, insn, .{ .ldrblock = .{
+            .loadblock => |x| try self.append(mem, insn, .{ .ldrblock = .{
                 .dst = site.write(insn),
+                .maybe_bmethod = x.maybe_bmethod,
             } }),
             .block_given => {
                 const dst = site.write(insn);
-                try self.append(mem, insn, .{ .ldrblock = .{ .dst = dst } });
+                // A fold of `block_given?` knows nothing of the body it sits in.
+                try self.append(mem, insn, .{ .ldrblock = .{ .dst = dst, .maybe_bmethod = true } });
                 var op: Op = .{};
                 op.addRead(dst, insn);
                 op.setWrite(dst, insn);
@@ -1799,7 +1801,7 @@ fn detachOverflowParams(intervals: []Interval, func: *Function) void {
                 intervals[insn.id].ranges.clearRetainingCapacity();
                 intervals[insn.id].uses.clearRetainingCapacity();
             },
-            .phi => {},
+            .phi, .getblockparam => {},
             else => break,
         }
     }
@@ -1814,7 +1816,7 @@ fn hintCallingConvention(intervals: []Interval, func: *Function) !void {
         if (insn.alias != null) continue;
         const x = switch (insn.data) {
             .getparam => |x| x,
-            .phi => continue,
+            .phi, .getblockparam => continue,
             else => break,
         };
         if (x.index >= max_args) continue;
@@ -2024,7 +2026,7 @@ fn verifyParamPrologue(func: *Function) !void {
         while (it.next()) |insn| {
             if (insn.alias != null) continue;
             switch (insn.data) {
-                .getparam => if (!in_prologue) return error.ParamsNotInEntryPrologue,
+                .getparam, .getblockparam => if (!in_prologue) return error.ParamsNotInEntryPrologue,
                 // Phis emit no code of their own — they become edge copies placed
                 // before this block — so one does not end the run.
                 .phi => {},
@@ -2045,6 +2047,11 @@ fn entryCopies(arena: std.mem.Allocator, layout: Layout, entry: *BasicBlock) ![]
         // entry, so stop at the first instruction that is not one.
         const x = switch (insn.data) {
             .getparam => |x| x,
+            .getblockparam => {
+                const move: Move = .{ .src = .{ .reg = blk_transfer }, .dst = layout.homeOf(insn) };
+                if (!move.isIdentity()) try parallel.append(arena, move);
+                continue;
+            },
             .phi => continue,
             else => break,
         };
@@ -2499,6 +2506,10 @@ const Checker = struct {
             // with entry, the same window `entryCopies` reads.
             const param = switch (insn.data) {
                 .getparam => |x| x,
+                .getblockparam => {
+                    regsOf(self.stateOf(0))[blk_transfer] = self.sym(insn.resolve().id);
+                    continue;
+                },
                 // Nothing branches to the entry block, so nothing merges into it
                 // either: a live phi here is a frontend bug, not a run to skip.
                 // Nothing branches to the entry block, so nothing merges into
@@ -2948,7 +2959,10 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
         .ldrcref => |x| try writeReg(x.dst, w),
         .ldrfrozencore => |x| try writeReg(x.dst, w),
         .ldrrootcbase => |x| try writeReg(x.dst, w),
-        .ldrblock => |x| try writeReg(x.dst, w),
+        .ldrblock => |x| {
+            try writeReg(x.dst, w);
+            if (x.maybe_bmethod) try w.print(", maybe_bmethod", .{});
+        },
         .ldrimm => |x| {
             try writeReg(x.dst, w);
             try w.print(", ", .{});

@@ -1016,6 +1016,7 @@ pub fn forEachReference(
                 if (d.code.iseq.isHeapObject()) visit(ctx, &d.code.iseq);
                 if (d.cref.isHeapObject()) visit(ctx, &d.cref);
                 if (d.ep.isHeapObject()) visit(ctx, &d.ep);
+                if (d.block.isHeapObject()) visit(ctx, &d.block);
             },
             // A code address, a symbol id, or no body at all; none has a cref.
             .native, .block_given, .block_call, .zsuper, .send, .public_send, .ivar_get, .ivar_set, .binding => {},

@@ -562,6 +562,16 @@ pub const VM = struct {
 
     /// The frame a `break` in `blk`, running at `from_fp`, leaves: the call its
     /// creator passed it to, provided both are still running.
+    /// The block `yield` means in the frame at `fp`.
+    fn yieldBlock(self: *VM, fp: usize) Value {
+        if (self.frameCall(fp).flags.bmethod) return self.ec.stack[fp + frame_method].cast(RMethod).body().block;
+        return self.ec.stack[fp + frame_block];
+    }
+
+    fn isBmethod(code: Value) bool {
+        return code.isLayout(.method) and code.cast(RMethod).body().kind == .bmethod;
+    }
+
     fn breakTarget(self: *VM, from_fp: usize, blk: Value) ?usize {
         const ep = method_mod.codeEp(blk);
         const creator_base = if (ep.isFixnum()) @as(usize, @intCast(ep.toInt())) else self.liveEnvBase(ep, from_fp) orelse return null;
@@ -2085,7 +2095,7 @@ pub const VM = struct {
             },
             .ldrblock => {
                 const x: BlockLoad = @bitCast(v.words[pc]);
-                regs[x.dst] = self.ec.stack[fp + frame_block];
+                regs[x.dst] = if (x.maybe_bmethod == 1) self.yieldBlock(fp) else self.ec.stack[fp + frame_block];
                 pc += 1;
                 continue :vm v.step(publish, pc);
             },
@@ -2887,7 +2897,7 @@ pub const VM = struct {
                     // from inside a block answers about the enclosing method,
                     // the same routing `yield` gets. Nothing allocates; no reload.
                     .block_given => {
-                        regs[lir.ret] = Value.fromBool(self.ec.stack[fp + frame_block].isTruthy());
+                        regs[lir.ret] = Value.fromBool(self.yieldBlock(fp).isTruthy());
                         returnSaved(self.ec.stack, &sp, regs, x.saved);
                         pc += 1;
                         continue :vm v.step(publish, pc);
@@ -2918,6 +2928,7 @@ pub const VM = struct {
                         }).toValue();
                         self.ec.stack[sp + frame_method] = blk;
                         self.ec.stack[sp + frame_block] = b.block;
+                        if (!info.flags.has_block) regs[lir.blk_transfer] = .qnil;
                         self.ec.stack[sp + frame_env] = Value.fromInt(@intCast(sp + frame_header_len));
                         fp = sp;
                         sp += frame_header_len;
@@ -2977,11 +2988,15 @@ pub const VM = struct {
                             .flags = .{
                                 .rest_prebuilt = rest_prebuilt,
                                 .caller_has_dropargs = caller_has_dropargs,
+                                .bmethod = true,
                             },
                             .callee_overflow = @intCast(@min(callee_overflow, 255)),
                         }).toValue();
                         self.ec.stack[sp + frame_method] = target;
+                        // Still the passed block here, which is how a `break` from it
+                        // finds this frame. `yield` reads the def's instead.
                         self.ec.stack[sp + frame_block] = if (info.flags.has_block) regs[lir.blk_transfer] else .qnil;
+                        regs[lir.blk_transfer] = self.ec.stack[sp + frame_block];
                         self.ec.stack[sp + frame_env] = Value.fromInt(@intCast(sp + frame_header_len));
                         fp = sp;
                         sp += frame_header_len;
@@ -3316,6 +3331,8 @@ pub const VM = struct {
                 }).toValue();
                 self.ec.stack[sp + frame_method] = regs[lir.blk_transfer];
                 self.ec.stack[sp + frame_block] = regs[lir.blk_transfer].cast(RBlock).block;
+                // A `yield` passes no block; the register held the block being run.
+                regs[lir.blk_transfer] = .qnil;
                 self.ec.stack[sp + frame_env] = Value.fromInt(@intCast(sp + frame_header_len));
                 fp = sp;
                 sp += frame_header_len;
@@ -3800,6 +3817,7 @@ pub const VM = struct {
         }
 
         const iseq = method_mod.codeIseq(method).cast(RISeq);
+        const bm = isBmethod(method);
         const ar = iseq.arity;
         const callee_argc = ar.argc();
         const callee_overflow = if (callee_argc > lir.max_args) callee_argc - lir.max_args else 0;
@@ -3859,11 +3877,19 @@ pub const VM = struct {
         // reads this to build a `*rest` Array.
         self.ec.stack[frame_at + frame_ret_pc] = (FrameCall{
             .argc = @intCast(given + 1),
-            .flags = .{ .caller_has_dropargs = false },
+            .flags = .{ .caller_has_dropargs = false, .bmethod = bm },
             .callee_overflow = @intCast(@min(callee_overflow, 255)),
         }).toValue();
         self.ec.stack[frame_at + frame_method] = method;
         self.ec.stack[frame_at + frame_block] = blk;
+        // A block's or `define_method` body's `&b` reads the block passed with the
+        // call out of `blk_transfer`; for a block run from here that is none, its slot
+        // holding the creator's.
+        if (bm) {
+            self.ec.regs[lir.blk_transfer] = blk;
+        } else if (method.isLayout(.block)) {
+            self.ec.regs[lir.blk_transfer] = .qnil;
+        }
         self.ec.stack[frame_at + frame_env] = Value.fromInt(@intCast(frame_at + frame_header_len));
 
         self.ec.pending_call_info = (CallInfo{
@@ -3884,7 +3910,7 @@ pub const VM = struct {
             _ = try self.bindKeywordTail(ar, callee_kw, @intCast(given), base_sp, null, false, false);
             self.ec.stack[frame_at + frame_ret_pc] = (FrameCall{
                 .argc = @intCast(given + 1),
-                .flags = .{ .rest_prebuilt = ar.has_rest, .caller_has_dropargs = false },
+                .flags = .{ .rest_prebuilt = ar.has_rest, .caller_has_dropargs = false, .bmethod = bm },
                 .callee_overflow = @intCast(@min(callee_overflow, 255)),
             }).toValue();
         } else if (!method.isLayout(.block) and hasOptionalTail(ar)) {
@@ -3898,7 +3924,7 @@ pub const VM = struct {
             try self.bindOptionalTail(ar, given, Src{ .vm = self });
             self.ec.stack[frame_at + frame_ret_pc] = (FrameCall{
                 .argc = @intCast(given + 1),
-                .flags = .{ .rest_prebuilt = ar.has_rest, .caller_has_dropargs = false },
+                .flags = .{ .rest_prebuilt = ar.has_rest, .caller_has_dropargs = false, .bmethod = bm },
                 .callee_overflow = @intCast(@min(callee_overflow, 255)),
             }).toValue();
         } else try self.fillAbsentParams(&self.ec.regs, base_sp, ar, given);
@@ -3906,7 +3932,7 @@ pub const VM = struct {
             _ = try self.bindKeywords(&self.ec.regs, base_sp, @intCast(given), ar, given, &.{}, callee_kw);
             self.ec.stack[frame_at + frame_ret_pc] = (FrameCall{
                 .argc = @intCast(given + 1),
-                .flags = .{ .caller_has_dropargs = false },
+                .flags = .{ .caller_has_dropargs = false, .bmethod = bm },
                 .callee_overflow = @intCast(@min(callee_overflow, 255)),
             }).toValue();
         }
@@ -4002,7 +4028,10 @@ const FrameCall = packed struct(u64) {
         /// This frame has an entry in `ec.svars`.
         has_svar: bool = false,
         caller_has_dropargs: bool = false,
-        _pad: u5 = 0,
+        /// A `define_method` body: `yield` and `block_given?` mean the block it
+        /// closed over, kept on its def, not the one passed to the call.
+        bmethod: bool = false,
+        _pad: u4 = 0,
     };
 
     /// The widest call `argc` can hold; the splat expansion checks it and raises the
@@ -4263,7 +4292,7 @@ pub const Throw = packed struct(u64) { op: Op, src: u8, depth: u16 = 0, is_break
 pub const Load = packed struct(u64) { op: Op, dst: u8, slot: u16, _pad: u32 = 0 };
 pub const Store = packed struct(u64) { op: Op, src: u8, slot: u16, _pad: u32 = 0 };
 pub const CrefLoad = packed struct(u64) { op: Op, dst: u8, _pad: u48 = 0 };
-pub const BlockLoad = packed struct(u64) { op: Op, dst: u8, _pad: u48 = 0 };
+pub const BlockLoad = packed struct(u64) { op: Op, dst: u8, maybe_bmethod: u1 = 0, _pad: u47 = 0 };
 pub const Const = packed struct(u64) { op: Op, dst: u8, k: u16, _pad: u32 = 0 };
 /// An immediate whose word fits in the instruction, so loading it touches no pool.
 pub const LoadImm = packed struct(u64) {
@@ -4816,7 +4845,7 @@ const Pools = struct {
             .ldrcref => |x| @bitCast(CrefLoad{ .op = .ldrcref, .dst = try p.reg(x.dst) }),
             .ldrfrozencore => |x| @bitCast(CrefLoad{ .op = .ldrfrozencore, .dst = try p.reg(x.dst) }),
             .ldrrootcbase => |x| @bitCast(CrefLoad{ .op = .ldrrootcbase, .dst = try p.reg(x.dst) }),
-            .ldrblock => |x| @bitCast(BlockLoad{ .op = .ldrblock, .dst = try p.reg(x.dst) }),
+            .ldrblock => |x| @bitCast(BlockLoad{ .op = .ldrblock, .dst = try p.reg(x.dst), .maybe_bmethod = @intFromBool(x.maybe_bmethod) }),
             .ldrimm => |x| if (x.val == .imm and LoadImm.of(x.val.imm) != null) @bitCast(LoadImm{
                 .op = .ldri,
                 .dst = try p.reg(x.dst),
@@ -5487,7 +5516,7 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
         .ldrcref => |x| .{ .ldrcref = .{ .dst = x.dst } },
         .ldrfrozencore => |x| .{ .ldrfrozencore = .{ .dst = x.dst } },
         .ldrrootcbase => |x| .{ .ldrrootcbase = .{ .dst = x.dst } },
-        .ldrblock => |x| .{ .ldrblock = .{ .dst = x.dst } },
+        .ldrblock => |x| .{ .ldrblock = .{ .dst = x.dst, .maybe_bmethod = x.maybe_bmethod == 1 } },
         .ldrimm => |x| .{ .ldrimm = .{ .dst = x.dst, .val = try immediateAt(iseq, x.k) } },
         .ldri => |x| .{ .ldrimm = .{ .dst = x.dst, .val = .{ .imm = x.value() } } },
         .dup => |x| .{ .dup = .{ .dst = x.dst, .src = x.src, .layout = x.layout } },
@@ -6100,6 +6129,7 @@ test "every instruction survives a trip through the ISeq" {
         .{ .ldrfrozencore = .{ .dst = 3 } },
         .{ .ldrrootcbase = .{ .dst = 3 } },
         .{ .ldrblock = .{ .dst = 3 } },
+        .{ .ldrblock = .{ .dst = 3, .maybe_bmethod = true } },
         .{ .ldrimm = .{ .dst = 4, .val = .{ .imm = Value.fromInt(42) } } },
         .{ .ldrimm = .{ .dst = 4, .val = .{ .str = .{ .bytes = "hello", .enc = encoding.Index.utf_8 } } } },
         .{ .ldrimm = .{ .dst = 4, .val = .{ .encoding = encoding.Index.us_ascii } } },

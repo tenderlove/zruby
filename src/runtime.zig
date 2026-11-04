@@ -1116,7 +1116,7 @@ pub const Runtime = struct {
     pub const DefSpec = union(enum) {
         native: struct { func: usize, arity: i32, lock: Lock = .none },
         iseq: struct { iseq: Value, cref: Value },
-        block: struct { iseq: Value, cref: Value, ep: Value },
+        block: struct { iseq: Value, cref: Value, ep: Value, block: Value },
         frame_special: struct { kind: RMethodDef.Kind, arity: i32 },
         ivar_access: struct { kind: RMethodDef.Kind, ivar: SymbolId },
         zsuper,
@@ -1141,7 +1141,7 @@ pub const Runtime = struct {
         const def = scope.holdRef(switch (spec) {
             .native => |n| try RMethodDef.initNative(self, n.func, n.arity, id),
             .iseq => |i| try RMethodDef.initISeq(self, i.iseq, i.cref, id),
-            .block => |i| try RMethodDef.initISeqBlock(self, i.iseq, i.cref, i.ep, id),
+            .block => |i| try RMethodDef.initISeqBlock(self, i.iseq, i.cref, i.ep, i.block, id),
             .frame_special => |f| try RMethodDef.initFrameSpecial(self, f.kind, f.arity, id),
             .ivar_access => |a| try RMethodDef.initIvarAccess(self, a.kind, a.ivar, id),
             .zsuper => try RMethodDef.initZSuper(self, id),

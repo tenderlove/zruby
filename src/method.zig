@@ -66,6 +66,7 @@ pub const RMethodDef = struct {
     /// through it on every later call. `qnil` for every other kind.
     cref: Value,
     ep: Value,
+    block: Value,
     _arity: i32,
     original_id: SymbolId,
     kind: Kind,
@@ -121,12 +122,13 @@ pub const RMethodDef = struct {
         return Value.fromHeapPtr(d);
     }
 
-    pub fn initISeqBlock(rt: *Runtime, seq_v: Value, cref: Value, epv: Value, original_id: SymbolId) !Value {
+    pub fn initISeqBlock(rt: *Runtime, seq_v: Value, cref: Value, epv: Value, blockv: Value, original_id: SymbolId) !Value {
         const scope = rt.newScope();
         defer scope.release();
         const seq = scope.holdRef(seq_v);
         const cr = scope.holdRef(cref);
         const ep = scope.holdRef(epv);
+        const blk = scope.holdRef(blockv);
 
         const d = try alloc(rt, .bmethod, .{ .none = 0 }, 0, original_id);
         // Read back *after* the allocation, which is the whole reason the two
@@ -134,6 +136,7 @@ pub const RMethodDef = struct {
         d.code = .{ .iseq = seq.get() };
         d.cref = cr.get();
         d.ep = ep.get();
+        d.block = blk.get();
         return Value.fromHeapPtr(d);
     }
 
@@ -147,6 +150,7 @@ pub const RMethodDef = struct {
             .code = code,
             .cref = Value.qnil,
             .ep = Value.absent,
+            .block = Value.qnil,
             ._arity = arty,
             .original_id = original_id,
             .kind = kind,
@@ -810,6 +814,7 @@ pub fn primitiveDefineMethod(rt: *Runtime, targetv: Value, name: Value, bodyv: V
             .iseq = blk.iseq,
             .cref = blk.cref,
             .ep = blk.ep,
+            .block = blk.block,
         } }, visibility);
         if (is_module_func) {
             const sclass = scope.holdRef(try rt.singletonClassOf(target.get()));
@@ -818,6 +823,7 @@ pub fn primitiveDefineMethod(rt: *Runtime, targetv: Value, name: Value, bodyv: V
                 .iseq = b.iseq,
                 .cref = b.cref,
                 .ep = b.ep,
+                .block = b.block,
             } }, .public);
         }
         return id.toValue();

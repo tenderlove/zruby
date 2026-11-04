@@ -263,6 +263,9 @@ const Lifter = struct {
             }
         }
 
+        // A block's `&b` reads the passed block out of `blk_transfer` the same way.
+        try self.write(0, lir.blk_transfer, try self.scope.pushGetBlockParam());
+
         // The entry guard the original's `self` had, which lowering dropped. After
         // every `getparam`, which have to lead the prologue.
         if (self.iseq.self_types != 0) {
@@ -634,7 +637,7 @@ const Lifter = struct {
             .ldrcref => try scope.pushLoadCref(),
             .ldrfrozencore => try scope.pushLoadFrozenCore(),
             .ldrrootcbase => try scope.pushLoadRootCbase(),
-            .ldrblock => try scope.pushLoadBlock(),
+            .ldrblock => |x| try scope.pushLoadBlockAs(x.maybe_bmethod),
             .ldrcbase => try scope.pushGetCbase(args[0]),
             .ldrconst => |x| try scope.pushGetConstant(args[0], x.name),
             .strconst => |x| try scope.pushSetConstant(args[0], x.name, args[1]),
