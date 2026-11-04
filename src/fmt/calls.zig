@@ -163,7 +163,7 @@ pub fn plainSymbol(s: []const u8) bool {
     }
     if (s[0] == '@' or s[0] == '$') {
         const rest = std.mem.trimStart(u8, s, "@$");
-        return rest.len > 0 and c.pm_string_query_local(rest.ptr, rest.len, "UTF-8") == yes or
+        return (rest.len > 0 and c.pm_string_query_local(rest.ptr, rest.len, "UTF-8") == yes) or
             (rest.len > 0 and c.pm_string_query_constant(rest.ptr, rest.len, "UTF-8") == yes);
     }
     return false;

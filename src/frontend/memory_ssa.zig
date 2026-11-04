@@ -533,7 +533,7 @@ const Available = struct {
 };
 
 pub const DSE = struct {
-    const AddrSet = std.ArrayListUnmanaged(Address);
+    const AddrSet = std.ArrayList(Address);
 
     fn containsEql(set: []const Address, a: Address) bool {
         for (set) |x| if (x.eql(a)) return true;

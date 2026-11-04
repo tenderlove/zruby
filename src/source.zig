@@ -52,7 +52,7 @@ pub const SourceFile = struct {
 
 /// Every file that has been compiled, indexed by `FileId`.
 pub const SourceMap = struct {
-    files: std.ArrayListUnmanaged(SourceFile) = .empty,
+    files: std.ArrayList(SourceFile) = .empty,
 
     pub fn addPath(self: *SourceMap, mem: std.mem.Allocator, path: []const u8) !FileId {
         return try self.addFile(mem, path, "");
@@ -60,7 +60,7 @@ pub const SourceMap = struct {
 
     /// Register `path` and `src`, copying both. Returns the id to put in an `Origin`.
     pub fn addFile(self: *SourceMap, mem: std.mem.Allocator, path: []const u8, src: []const u8) !FileId {
-        var newlines: std.ArrayListUnmanaged(u32) = .empty;
+        var newlines: std.ArrayList(u32) = .empty;
         errdefer newlines.deinit(mem);
         for (src, 0..) |byte, i| {
             if (byte == '\n') try newlines.append(mem, @intCast(i));
@@ -107,7 +107,7 @@ pub const Origin = struct {
 pub const OriginTable = struct {
     sources: SourceMap = .{},
 
-    origins: std.ArrayListUnmanaged(Origin) = .empty,
+    origins: std.ArrayList(Origin) = .empty,
     interned: std.AutoHashMapUnmanaged(Origin, OriginId) = .empty,
 
     pub fn deinit(self: *OriginTable, mem: std.mem.Allocator) void {

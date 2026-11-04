@@ -703,7 +703,7 @@ pub fn pow(rt: *Runtime, x_in: Value, y: u64) !Value {
     var bit: u6 = 63;
     while (true) : (bit -= 1) {
         z = scope.holdRef(try mul(rt, z.get(), z.get()));
-        if (y >> bit & 1 == 1) z = scope.holdRef(try mul(rt, z.get(), x.get()));
+        if ((y >> bit) & 1 == 1) z = scope.holdRef(try mul(rt, z.get(), x.get()));
         if (bit == 0) break;
     }
     return z.get();

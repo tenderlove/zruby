@@ -25,7 +25,7 @@ pub const Op = enum(u8) {
 
 /// Builds a program from rows in ascending pc order.
 pub const Encoder = struct {
-    bytes: std.ArrayListUnmanaged(u8) = .empty,
+    bytes: std.ArrayList(u8) = .empty,
 
     // The state a decoder starts from, mirrored here so each row can be written as
     // the difference from the one before it.

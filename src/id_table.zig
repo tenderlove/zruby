@@ -58,7 +58,7 @@ pub const IdTable = struct {
 
     /// Fibonacci hashing: ids are small dense integers, so a multiply spreads them.
     inline fn home(self: *const IdTable, key: u32) u32 {
-        return @truncate((@as(u64, key) *% 0x9E3779B97F4A7C15) >> 32 & self.mask);
+        return @truncate(((@as(u64, key) *% 0x9E3779B97F4A7C15) >> 32) & self.mask);
     }
 
     /// The slot holding `key`, or the empty slot where it would go.

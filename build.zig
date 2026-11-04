@@ -717,9 +717,18 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_exe_unit_tests.step);
 
-    const clap = b.dependency("clap", .{});
-    exe.root_module.addImport("clap", clap.module("clap"));
-    exe_test_mod.addImport("clap", clap.module("clap"));
+    // Upstream clap 0.12 still spells `std.ArrayList` as `std.ArrayListUnmanaged`,
+    // which Zig 0.18 removed.
+    const clap_dep = b.dependency("clap", .{});
+    const clap_path = clap_dep.builder.root.joinString(b.allocator, "clap.zig") catch @panic("OOM");
+    const clap_src = std.Io.Dir.cwd().readFileAlloc(b.graph.io, clap_path, b.allocator, .limited(1 << 20)) catch @panic("cannot read clap.zig");
+    const clap_patched = std.mem.replaceOwned(u8, b.allocator, clap_src, "ArrayListUnmanaged", "ArrayList") catch @panic("OOM");
+    const clap_wf = b.addWriteFiles();
+    const clap_root = clap_wf.add("clap.zig", clap_patched);
+    _ = clap_wf.addCopyDirectory(clap_dep.path("clap"), "clap", .{});
+    const clap_mod = b.createModule(.{ .root_source_file = clap_root });
+    exe.root_module.addImport("clap", clap_mod);
+    exe_test_mod.addImport("clap", clap_mod);
 
     // Encoding tables. Deliberately not on the default step: the output is
     // committed, so an ordinary build never runs this, and CI checks the table

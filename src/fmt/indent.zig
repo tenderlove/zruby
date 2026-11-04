@@ -227,7 +227,7 @@ fn visit(ctx: *Ctx, node: *const Node, s: i32, base: ?i32) error{OutOfMemory}!vo
                 // A `.call do` line carries its block when it moves; mid-line,
                 // `end` goes to the line's start.
                 const chained = if (ctx.start[ctx.lineOf(open)]) |f| f.kind == c.PM_TOKEN_DOT or f.kind == c.PM_TOKEN_AMPERSAND_DOT else false;
-                const target = if (chained and ctx.col(close) == ctx.width[ctx.lineOf(open)] or ctx.lineOf(expr_tok) == ctx.lineOf(open) and now != expr)
+                const target = if ((chained and ctx.col(close) == ctx.width[ctx.lineOf(open)]) or (ctx.lineOf(expr_tok) == ctx.lineOf(open) and now != expr))
                     opens
                 else if (now == expr or now == opens) now else expr;
                 if (r.indent_def_block_end) ctx.place(close, target);

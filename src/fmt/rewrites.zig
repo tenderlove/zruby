@@ -267,7 +267,7 @@ fn conditionalAssignment(t: *Tree, node: *Node) !void {
     // A ternary after an operator other than `=` needs parentheses.
     const lhs_text = lhs.?;
     const ternary = node.kind == c.PM_IF_NODE and as(c.pm_if_node_t, node).if_keyword_loc.length == 0;
-    const wrap = ternary and !std.mem.endsWith(u8, lhs_text, "=") or (ternary and (std.mem.endsWith(u8, lhs_text, "==") or std.mem.endsWith(u8, lhs_text, "<=") or std.mem.endsWith(u8, lhs_text, ">=") or std.mem.endsWith(u8, lhs_text, "!=")));
+    const wrap = (ternary and !std.mem.endsWith(u8, lhs_text, "=")) or (ternary and (std.mem.endsWith(u8, lhs_text, "==") or std.mem.endsWith(u8, lhs_text, "<=") or std.mem.endsWith(u8, lhs_text, ">=") or std.mem.endsWith(u8, lhs_text, "!=")));
     _ = try t.insertBefore(head, c.PM_TOKEN_IDENTIFIER, if (wrap) try std.mem.concat(t.arena, u8, &.{ lhs_text, " (" }) else lhs_text, head.gap);
     head.gap = if (wrap) "" else " ";
     if (wrap) {

@@ -2617,7 +2617,7 @@ const Checker = struct {
                     else => {
                         const lost = insn.clobbered();
                         for (regs, 0..) |*r, i| {
-                            if (lost >> @intCast(i) & 1 != 0) r.* = .unknown;
+                            if ((lost >> @intCast(i)) & 1 != 0) r.* = .unknown;
                         }
                     },
                 }

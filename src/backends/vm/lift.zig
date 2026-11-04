@@ -906,7 +906,7 @@ const Lifter = struct {
 
     fn killRegisters(self: *Lifter, mask: regalloc.RegSet) void {
         for (&self.killed, 0..) |*k, i| {
-            if (mask >> @intCast(i) & 1 != 0) k.* = true;
+            if ((mask >> @intCast(i)) & 1 != 0) k.* = true;
         }
     }
 

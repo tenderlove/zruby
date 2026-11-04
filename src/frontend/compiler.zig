@@ -55,14 +55,14 @@ pub const Compiler = struct {
     /// Set with `error.SyntaxError`, in `allocator`.
     syntax_error: ?[]const u8 = null,
 
-    warnings: std.ArrayListUnmanaged(Warning) = .empty,
+    warnings: std.ArrayList(Warning) = .empty,
 
     /// The file being compiled
     file: source.FileId,
 
     names: std.AutoHashMapUnmanaged(c.pm_constant_id_t, []const u8) = .empty,
     names_owned: bool = true,
-    retired_names: std.ArrayListUnmanaged([]const u8) = .empty,
+    retired_names: std.ArrayList([]const u8) = .empty,
 
     /// The atom `self` has inside the lexical class currently being compiled, or
     /// null at the top level / inside a module. A plain builtin `def` with no
@@ -4057,7 +4057,7 @@ pub const Compiler = struct {
         const digits = try scope.arena.allocator().alloc(u64, (words.len + 1) / 2);
         for (digits, 0..) |*d, i| {
             const hi: u64 = if (2 * i + 1 < words.len) words[2 * i + 1] else 0;
-            d.* = hi << 32 | words[2 * i];
+            d.* = (hi << 32) | words[2 * i];
         }
         if (digits.len == 1 and digits[0] <= std.math.maxInt(i64)) {
             const mag: i64 = @intCast(digits[0]);

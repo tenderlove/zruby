@@ -260,7 +260,7 @@ const sym_proc_slots = 67;
 
 /// Where `sym`'s pair starts in `Runtime.sym_proc_cache`.
 fn symProcSlot(sym: Value) i64 {
-    return @intCast(@backingInt(sym.toSymbolId()) % sym_proc_slots * 2);
+    return @intCast((@backingInt(sym.toSymbolId()) % sym_proc_slots) * 2);
 }
 
 fn symProcLookup(rt: *Runtime, sym: Value) Error!Value {
