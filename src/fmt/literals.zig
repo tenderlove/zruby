@@ -349,7 +349,7 @@ fn classesIn(t: *Tree, content: *Token, extended: bool, delims: []const u8) !voi
             while (i < s.len and (s[i] != ']' or first)) : (first = false) {
                 if (s[i] == '[') {
                     // A nested class or POSIX bracket: leave the rest alone.
-                    const end = std.mem.indexOfScalarPos(u8, s, i, ']') orelse s.len - 1;
+                    const end = std.mem.indexOfScalarPos(u8, s, i, ']') orelse (s.len - 1);
                     try out.appendSlice(t.arena, s[i .. end + 1]);
                     i = end + 1;
                     continue;

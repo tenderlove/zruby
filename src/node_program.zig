@@ -7,7 +7,7 @@ pub const Row = struct {
 
 /// Builds a program from rows in ascending pc order.
 pub const Encoder = struct {
-    bytes: std.ArrayListUnmanaged(u8) = .empty,
+    bytes: std.ArrayList(u8) = .empty,
 
     // The decoder starts from pc 0, mirrored here so each row's pc is written as a
     // delta from the one before it.
