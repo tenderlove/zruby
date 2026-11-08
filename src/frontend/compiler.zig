@@ -1300,6 +1300,8 @@ pub const Compiler = struct {
         flags.self_call = true;
         flags.super = true;
 
+        if (std.mem.eql(u8, scope.name, "binding")) try cc.prepareBindingSite(scope);
+
         if (literal_block) {
             try cc.spillLocals(scope);
             const call = try scope.pushCallWithBlock(recv, scope.name, params.items, block_op, flags);
@@ -1538,6 +1540,8 @@ pub const Compiler = struct {
         // Get a pooled string that's owned by the VM
         const name = cc.stringFromId(node.*.name);
 
+        if (is_self_call and !flags.super and std.mem.eql(u8, name, "binding")) try cc.prepareBindingSite(scope);
+
         if (block_op != null and literal_block) {
             // We need to spill locals because the callee could refer to them.
             // This branch is for code that's like:
@@ -1548,17 +1552,6 @@ pub const Compiler = struct {
             const call = try scope.pushCallWithBlock(recv_op, name, params.items, block_op, flags);
             try cc.reloadLocals(scope);
             return call;
-        }
-
-        // `binding` is known by name, never looked up: an alias or `send` of it isn't
-        // supported, which is what lets the caller keep its locals where it can see them.
-        if (node.*.receiver == null and block_op == null and params.items.len == 0 and std.mem.eql(u8, name, "binding")) {
-            try exposeLocals(scope);
-            // The binding sees later writes too, so this frame's locals stay in its env.
-            scope.markAllCaptured();
-            try cc.spillLocals(scope);
-            const fcore = try scope.pushLoadFrozenCore();
-            return try scope.pushCall(fcore, "make_binding", &.{recv_op});
         }
 
         // A String of code runs over this frame's locals
@@ -1936,6 +1929,14 @@ pub const Compiler = struct {
             const v = try scope.readVariable(lv, scope.currentBlock());
             try scope.pushSetLocal(env, @intCast(i), v);
         }
+    }
+
+    /// A call that may reach `Kernel#binding`
+    fn prepareBindingSite(cc: *Compiler, scope: *Scope) !void {
+        try exposeLocals(scope);
+        scope.calls_binding = true;
+        scope.markAllCaptured();
+        try cc.spillLocals(scope);
     }
 
     fn exposeLocals(scope: *Scope) !void {
@@ -6461,6 +6462,54 @@ test "a binding keeps its frame's locals, and an eval through it adds its own" {
         \\].inspect
     );
     try testing.expectEqualStrings("[[:ok, :defined, Foo], 31, :y, 2, 3, false, \"main\"]", v.cast(RString).slice());
+}
+
+test "Kernel#binding is a method, but only a `binding` call site may take it" {
+    const Process = @import("../process.zig").Process;
+    const RString = @import("../string.zig").RString;
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // A Method for it can be made but not called, and an alias or `send` raises too,
+    // even in a frame that has a real call site later. A `super` from an override
+    // captures the override's frame, and a class's own `binding` is called like any
+    // other method.
+    const v = try vm.evalString(mem,
+        \\def t
+        \\  yield
+        \\rescue NotImplementedError
+        \\  :refused
+        \\end
+        \\class Object
+        \\  alias aliased binding
+        \\end
+        \\class Over
+        \\  def binding
+        \\    w = 5
+        \\    super
+        \\  end
+        \\end
+        \\class Own
+        \\  def binding = :own
+        \\  def go = binding
+        \\  alias other binding
+        \\end
+        \\def early
+        \\  q = 7
+        \\  r = t { send(:binding) }
+        \\  binding
+        \\  r
+        \\end
+        \\m = method(:binding)
+        \\[
+        \\  m.owner, t { m.call }, t { Kernel.instance_method(:binding).bind_call(self) },
+        \\  t { send(:binding) }, t { __send__(:binding) }, t { aliased }, early,
+        \\  self.binding.class, Over.new.binding.local_variable_get(:w),
+        \\  Own.new.go, Own.new.other, Own.new.method(:binding).call,
+        \\].inspect
+    );
+    try testing.expectEqualStrings("[Kernel, :refused, :refused, :refused, :refused, :refused, :refused, Binding, 5, :own, :own, :own]", v.cast(RString).slice());
 }
 
 test "instance_eval and module_eval run a String in the caller's locals under another self and scope" {

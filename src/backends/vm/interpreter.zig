@@ -110,6 +110,7 @@ const RMethodDef = @import("../../method.zig").RMethodDef;
 const RCRef = @import("../../method.zig").RCRef;
 const RBlock = @import("../../method.zig").RBlock;
 const method_mod = @import("../../method.zig");
+const eval_mod = @import("../../eval.zig");
 const object = @import("../../object.zig");
 const compar = @import("../../compar.zig");
 const FieldLayout = @import("../../shape.zig").FieldLayout;
@@ -1519,6 +1520,17 @@ pub const VM = struct {
             .block = self.ec.stack[fp + frame_block],
             .env = env,
             .line = if (pos) |p| p.line else null,
+        };
+    }
+
+    /// The Ruby frame at `fp`, its env moved to the heap.
+    pub fn frameAt(self: *VM, fp: usize) !CallerFrame {
+        const env = try self.escapeFrame(fp);
+        return .{
+            .code = self.ec.stack[fp + frame_method],
+            .block = self.ec.stack[fp + frame_block],
+            .env = env,
+            .line = null,
         };
     }
 
@@ -2972,6 +2984,25 @@ pub const VM = struct {
                         v.method = &self.ec.stack[fp + frame_method];
                         v.reload();
                         pc = 0;
+                        continue :vm v.step(publish, pc);
+                    },
+                    // No frame is pushed, so `fp` is the frame to capture. Only a
+                    // `binding` call site the compiler saw kept that frame's locals in
+                    // its env up to here; an alias, `send` or `super` did not.
+                    .binding => {
+                        self.ec.sp = sp;
+                        self.ec.fp = fp;
+                        const iseq = method_mod.codeIseq(self.ec.stack[fp + frame_method]).cast(RISeq);
+                        const direct = info.name == self.rt.id_binding and info.flags.self_call and iseq.calls_binding;
+                        const made = if (direct) eval_mod.frameBinding(self.rt, regs[lir.arg(0)], fp) else self.rt.raiseBindingEscape();
+                        const result = made catch |err| {
+                            try self.intoHandler(err, cursor, entry_sp);
+                            continue :vm v.step(publish, pc);
+                        };
+                        v.reload();
+                        regs[lir.ret] = result;
+                        returnSaved(self.ec.stack, &sp, regs, x.saved);
+                        pc += 1;
                         continue :vm v.step(publish, pc);
                     },
                     .ivar_get => {
@@ -5236,6 +5267,7 @@ fn encodeOnce(mem: std.mem.Allocator, rt: *Runtime, func: *Function, regs: usize
             .lock = func.lock,
             .self_types = func.self_types,
             .exposes_locals = func.exposes_locals,
+            .calls_binding = func.calls_binding,
             .is_method = func.is_method,
         },
     });
@@ -5365,6 +5397,7 @@ pub fn assemble(mem: std.mem.Allocator, rt: *Runtime, spec: Assembly) !Value {
             .locals = local_ids,
             .locals_in_env = spec.locals_in_env,
             .exposes_locals = spec.meta.exposes_locals,
+            .calls_binding = spec.meta.calls_binding,
             .is_method = spec.meta.is_method,
         },
         rt.cISeq,

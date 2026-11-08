@@ -266,6 +266,7 @@ pub const Runtime = struct {
     global_variables: Value = Value.absent,
 
     id_initialize: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
+    id_binding: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
     id_method_missing: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
     id_hash: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
     id_eql: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
@@ -386,6 +387,7 @@ pub const Runtime = struct {
         self.top_cref = try RCRef.init(self, self.cObject, Value.qnil, .public);
 
         self.id_initialize = try self.intern("initialize");
+        self.id_binding = try self.intern("binding");
         self.id_method_missing = try self.intern("method_missing");
         self.id_hash = try self.intern("hash");
         self.id_eql = try self.intern("eql?");
@@ -1802,6 +1804,7 @@ pub const Runtime = struct {
                 return vm.callISeqMethodWithBlock(mv, recv, args, blk);
             },
             .block_given => return error.NotImplemented,
+            .binding => return self.raiseBindingEscape(),
             .ivar_get => return recv.ivarGet(self, def.ivar()),
             .ivar_set => {
                 try recv.ivarSet(self, def.ivar(), args[0]);
@@ -1824,6 +1827,10 @@ pub const Runtime = struct {
             },
             .zsuper => unreachable, // `resolveZSuper` returns no such entry
         }
+    }
+
+    pub fn raiseBindingEscape(self: *Runtime) Error {
+        return self.raiseWith(self.eNotImplementedError, "binding can only be called directly, not through an alias, `send`, or a Method");
     }
 
     pub fn raiseUndefinedMethod(self: *Runtime, class: Value, id: SymbolId) Error {

@@ -250,6 +250,7 @@ pub const Function = struct {
     /// Whether those locals live in the frame's env. See `Scope.locals_in_env`.
     locals_in_env: bool = false,
     exposes_locals: bool = false,
+    calls_binding: bool = false,
     is_method: bool = false,
     arity: Arity = .{},
     trusted: bool = false,
@@ -1336,6 +1337,7 @@ pub const Function = struct {
     /// `cref_ok` says a live `loadcref` can be replaced; `is_block`, that it's a block's body.
     fn canInline(callee: *const Function, has_block: ?bool, cref_ok: bool, is_block: bool, max_insns: usize) bool {
         if (callee.blocks.len > max_inline_blocks) return false;
+        if (callee.calls_binding) return false;
         // The splice enters at the head, so it can't also be a loop target.
         if (callee.head.predecessors.items.len != 0) return false;
 

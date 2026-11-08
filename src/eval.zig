@@ -45,13 +45,11 @@ pub fn initialize(rt: *Runtime) !void {
     _ = try rt.defineConst("TOPLEVEL_BINDING", try newBinding(rt, rt.top_self, rt.top_cref, .qnil, .qnil, .qnil));
 }
 
-/// `Primitive.rb_binding_new(self)`, behind a call to `binding`: the frame that
-/// called it, moved to the heap so the binding can outlive it.
-pub fn primitiveBindingNew(rt: *Runtime, self_v: Value) Error!Value {
+pub fn frameBinding(rt: *Runtime, self_v: Value, fp: usize) Error!Value {
     const scope = rt.newScope();
     defer scope.release();
     const recv = scope.holdRef(self_v);
-    const cf = try rt.vm.callerFrame(true) orelse return newBinding(rt, recv.get(), rt.top_cref, .qnil, .qnil, .qnil);
+    const cf = try rt.vm.frameAt(fp);
     const code = scope.holdRef(cf.code);
     const env = scope.holdRef(cf.env);
     const block = scope.holdRef(cf.block);

@@ -120,7 +120,6 @@ pub const table = [_]Builtin{
     Builtin.of("rb_caller_iseq", getCallerISeq, .top),
     Builtin.of("rb_eval_compile", @import("eval.zig").primitiveEvalCompile, .top),
     Builtin.of("rb_eval_under", @import("eval.zig").primitiveEvalUnder, .top),
-    Builtin.of("rb_binding_new", @import("eval.zig").primitiveBindingNew, .top),
     Builtin.of("rb_binding_extend", @import("eval.zig").primitiveBindingExtend, .top),
     Builtin.of("rb_binding_local_get", @import("eval.zig").primitiveLocalGet, .top),
     Builtin.of("rb_binding_local_set", @import("eval.zig").primitiveLocalSet, .top),

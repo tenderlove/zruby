@@ -132,6 +132,7 @@ pub const Meta = struct {
     /// An `eval` or `binding` here can see the locals, so they are in the env at
     /// every such call and `eval` refer to them
     exposes_locals: bool = false,
+    calls_binding: bool = false,
     /// A `def` body, where an eval'd `yield` or `super` is valid.
     is_method: bool = false,
     trusted: bool = false,
@@ -163,6 +164,7 @@ pub const RISeq = struct {
     local_len: u32,
     locals_in_env: bool,
     exposes_locals: bool,
+    calls_binding: bool,
     is_method: bool,
     trusted: bool,
     sealed: bool,
@@ -219,6 +221,7 @@ pub const RISeq = struct {
             .local_len = @intCast(meta.locals.len),
             .locals_in_env = meta.locals_in_env,
             .exposes_locals = meta.exposes_locals,
+            .calls_binding = meta.calls_binding,
             .is_method = meta.is_method,
             .trusted = meta.trusted,
             .sealed = meta.sealed,

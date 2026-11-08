@@ -150,11 +150,6 @@ class RubyVM::FrozenCore
     yield
   end
 
-  #: (untyped) -> Binding
-  def make_binding obj
-    Primitive.rb_binding_new(obj)
-  end
-
   #: (Binding) -> nil
   def binding_extend b
     Primitive.rb_binding_extend(b)

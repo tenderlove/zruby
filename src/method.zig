@@ -37,6 +37,7 @@ pub const RMethodDef = struct {
     /// `.ivar_set` is an `attr_writer`, the same in reverse. It pushes no frame either,
     /// so a frozen receiver raises into the calling frame — which is where CRuby's
     /// backtrace puts it too.
+    /// `.binding` is `Kernel#binding`
     pub const Kind = enum(u8) {
         native,
         iseq,
@@ -48,6 +49,7 @@ pub const RMethodDef = struct {
         public_send,
         ivar_get,
         ivar_set,
+        binding,
     };
 
     pub const Code = packed union {
@@ -86,7 +88,7 @@ pub const RMethodDef = struct {
     /// A frame-special method (see `Kind`). Holds no references and no code of
     /// its own — the kind byte is the entire payload.
     pub fn initFrameSpecial(rt: *Runtime, kind: Kind, arty: i32, original_id: SymbolId) !Value {
-        std.debug.assert(kind == .block_given or kind == .block_call or kind == .send or kind == .public_send);
+        std.debug.assert(kind == .block_given or kind == .block_call or kind == .send or kind == .public_send or kind == .binding);
         return Value.fromHeapPtr(try alloc(rt, kind, .{ .none = 0 }, arty, original_id));
     }
 
