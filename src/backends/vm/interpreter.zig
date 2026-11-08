@@ -11186,7 +11186,6 @@ test "a yield survives a collection that relocates the block" {
     const vm = try Process.initWithGc(mem, gc);
     defer vm.deinit(mem);
     gc.gc_stress = true;
-    gc.gc_compact = true;
 
     const y9 = "def y9; yield [1, 2, 3, 4, 5, 6, 7, 8, 9]; end; ";
     for ([_]struct { src: []const u8, want: i64 }{

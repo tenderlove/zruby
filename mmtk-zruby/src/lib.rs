@@ -12,8 +12,8 @@
 //! Moving is one point of the choice. Every hook on both sides of the ABI deals
 //! in slot *addresses* rather than values, so that a copying plan can write
 //! through them — and a non-moving plan cannot tell a binding that gets this
-//! right from one that hands back copies. ZRuby's in-Zig collector has a
-//! relocate-everything mode (`-Dgc-compact`) for the same reason.
+//! right from one that hands back copies. ZRuby's in-Zig collector is a
+//! semi-space copier for the same reason.
 //!
 //! Generational is the other. Most collections trace only the nursery, so a reference
 //! from a promoted object into a young one survives only if the write barrier

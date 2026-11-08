@@ -1305,11 +1305,16 @@ pub fn primForwardSplitKw(rt: *Runtime, rest_arg: Value, ci: Value) Error!Value 
         if (!h.isHash()) return RHash.init(rt, 0, rt.cHash);
         return RHash.copy(rt, h, rt.cHash);
     }
-    const names = CallInfo.kwNamesOf(ci);
-    const out = scope.hold(RHash, try RHash.init(rt, names.len, rt.cHash));
-    const first = rest.ptr().len() - names.len;
-    for (names, first..) |name, i| try out.ptr().put(rt, Value.fromSymbolId(name), rest.ptr().slice()[i]);
-    for (names) |_| _ = rest.ptr().pop();
+    // The names live in `ci`'s cell, which the allocations below can move.
+    const site = scope.holdRef(ci);
+    const n = CallInfo.kwNamesOf(ci).len;
+    const out = scope.hold(RHash, try RHash.init(rt, n, rt.cHash));
+    const first = rest.ptr().len() - n;
+    for (0..n) |j| {
+        const name = CallInfo.kwNamesOf(site.get())[j];
+        try out.ptr().put(rt, Value.fromSymbolId(name), rest.ptr().slice()[first + j]);
+    }
+    for (0..n) |_| _ = rest.ptr().pop();
     return out.get();
 }
 

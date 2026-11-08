@@ -884,7 +884,7 @@ test "an aliased body stays alive after the original name is redefined" {
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
-    // Under `-Dgc-stress -Dgc-compact` (CI) everything `aliasMethod` was handed moves
+    // Under `-Dgc-stress` (CI) everything `aliasMethod` was handed moves
     // underneath it; afterwards the alias entry is all that names the first `foo`'s def,
     // so a dropped or dangling def shows up as `bar` returning the wrong body.
     _ = try vm.evalString(mem,
@@ -2185,7 +2185,7 @@ test "String#hash is over the bytes, not the address" {
     const hash_class = try vm.evalString(mem, "\"abc\".hash.class");
     try testing.expectEqual(vm.cInteger(), hash_class);
 
-    // Allocations between the two strings, so under `-Dgc-stress -Dgc-compact` both
+    // Allocations between the two strings, so under `-Dgc-stress` both
     // have moved by the time they are hashed. Bytes do not care where they landed.
     try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
         \\a = "abc"

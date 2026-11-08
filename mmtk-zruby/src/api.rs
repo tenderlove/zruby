@@ -46,7 +46,7 @@ pub extern "C" fn mmtk_zruby_init(heap_size: usize) {
     // mostly leaves objects alone, where GenCopy copied every survivor. A plan that
     // does not move cannot distinguish a binding that writes through slot addresses
     // from one that hands back copies — so that job now belongs entirely to the Zig
-    // collector under `-Dgc-stress -Dgc-compact`, which relocates every survivor at
+    // collector under `-Dgc-stress`, which relocates every survivor at
     // every allocation and is more hostile than any MMTk plan. The two collectors
     // divide the labour: MMTk consumes the barriers and the pins, the Zig collector
     // proves motion correctness.

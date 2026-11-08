@@ -210,7 +210,6 @@ test "a payload's references keep their objects alive, and follow them when they
     if (@import("build_options").gc_backend != .zig) return error.SkipZigTest;
 
     const gc = try Gc.init(testing.allocator);
-    gc.gc_compact = true; // relocate every survivor, so a stale slot is fatal
     const proc = try Process.initWithGc(testing.allocator, gc);
     defer proc.deinit(testing.allocator);
     const rt = proc.runtime();

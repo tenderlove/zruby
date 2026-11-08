@@ -1205,9 +1205,10 @@ const Loader = struct {
         }
     }
 
-    fn readRegexp(self: *Loader, klass: Value, idx: usize, ivp: ?*bool, extmod: handle.Local(RArray)) Error!Value {
+    fn readRegexp(self: *Loader, klass_arg: Value, idx: usize, ivp: ?*bool, extmod: handle.Local(RArray)) Error!Value {
         const scope = self.rt.newScope();
         defer scope.release();
+        const klass = scope.holdRef(klass_arg);
         const bytes = try self.readSizedBytesAlloc();
         defer self.rt.mem.free(bytes);
         const options_byte = try self.readByte();
@@ -1224,8 +1225,8 @@ const Loader = struct {
             opts.fixed_encoding = true;
         }
         const v = scope.holdRef(try RRegexp.init(self.rt, src_str.get(), opts));
-        if (klass != self.rt.cRegexp) {
-            v.get().header().setClass(self.rt.heap, klass);
+        if (klass.get() != self.rt.cRegexp) {
+            v.get().header().setClass(self.rt.heap, klass.get());
         }
         _ = self.storeEntry(idx, v.get());
         if (!extmod.get().isNil()) try self.extendWithModules(v.get(), extmod);
