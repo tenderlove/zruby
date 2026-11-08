@@ -111,6 +111,7 @@ const RCRef = @import("../../method.zig").RCRef;
 const RBlock = @import("../../method.zig").RBlock;
 const method_mod = @import("../../method.zig");
 const eval_mod = @import("../../eval.zig");
+const struct_mod = @import("../../struct.zig");
 const object = @import("../../object.zig");
 const compar = @import("../../compar.zig");
 const FieldLayout = @import("../../shape.zig").FieldLayout;
@@ -3042,6 +3043,27 @@ pub const VM = struct {
                         };
                         v.reload();
                         regs[lir.ret] = regs[lir.arg(1)];
+                        returnSaved(self.ec.stack, &sp, regs, x.saved);
+                        pc += 1;
+                        continue :vm v.step(publish, pc);
+                    },
+                    .struct_aref => {
+                        regs[lir.ret] = struct_mod.aref(self.rt, regs[lir.arg(0)], def.structIndex()) catch |err| {
+                            self.ec.sp = sp;
+                            try self.intoHandler(err, cursor, entry_sp);
+                            continue :vm v.step(publish, pc);
+                        };
+                        returnSaved(self.ec.stack, &sp, regs, x.saved);
+                        pc += 1;
+                        continue :vm v.step(publish, pc);
+                    },
+                    .struct_aset => {
+                        self.ec.sp = sp;
+                        regs[lir.ret] = struct_mod.aset(self.rt, regs[lir.arg(0)], def.structIndex(), regs[lir.arg(1)]) catch |err| {
+                            try self.intoHandler(err, cursor, entry_sp);
+                            continue :vm v.step(publish, pc);
+                        };
+                        v.reload();
                         returnSaved(self.ec.stack, &sp, regs, x.saved);
                         pc += 1;
                         continue :vm v.step(publish, pc);

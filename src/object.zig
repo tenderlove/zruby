@@ -34,6 +34,7 @@ const RISeq = @import("iseq.zig").RISeq;
 const RCallInfo = @import("iseq.zig").RCallInfo;
 const RException = @import("exception.zig").RException;
 const RData = @import("data.zig").RData;
+const RStruct = @import("struct.zig").RStruct;
 const ShapeWord = @import("shape.zig").ShapeWord;
 const ShapeId = @import("shape.zig").ShapeId;
 const SymbolId = @import("symbol.zig").SymbolId;
@@ -76,6 +77,7 @@ pub const Layout = enum(u8) {
     bignum,
     weak_list,
     float,
+    struct_,
 };
 
 pub const Atom = enum {
@@ -628,12 +630,17 @@ pub const RObject = struct {
         return Value.fromBool(rt.resolveZSuper(rt.classOf(recv), found) != null);
     }
 
-    /// `instance_variable_set(name, value)`
+    /// `instance_variable_set(name, value)`, and `Primitive.rb_setiv(obj, name, value)`.
     pub fn objInstanceVariableSet(rt: *Runtime, recv: Value, name: Value, value: Value) Error!Value {
+        // Held across the intern and `ivarSet`, which both can allocate.
+        const scope = rt.newScope();
+        defer scope.release();
+        const obj = scope.holdRef(recv);
+        const val = scope.holdRef(value);
         const id = try rt.nameArgToId(name);
 
-        try recv.ivarSet(rt, id, value);
-        return value;
+        try obj.get().ivarSet(rt, id, val.get());
+        return val.get();
     }
 
     /// `instance_variable_get(name)`, and `Primitive.rb_getiv(obj, name)`.
@@ -842,6 +849,7 @@ fn baseSizeOf(v: Value) usize {
         .object => RObject.cellSize(v.cast(RObject).capacity()),
         .fields => RFields.cellSize(v.cast(RFields).capacity()),
         .exception => @sizeOf(RException),
+        .struct_ => RStruct.cellSize(v.cast(RStruct).len),
         .data => @sizeOf(RData),
         .io => @sizeOf(RIO),
         .thread => @sizeOf(RThread),
@@ -912,6 +920,12 @@ pub fn forEachReference(
             if (md.regexp.isHeapObject()) visit(ctx, &md.regexp);
         },
         .data => RData.forEachReference(v, ctx, visit),
+        // The first ivar or an `RFields`, then the member values.
+        .struct_ => {
+            const s = v.cast(RStruct);
+            if (s.fields.isHeapObject()) visit(ctx, &s.fields);
+            for (s.values()) |*slot| if (slot.isHeapObject()) visit(ctx, slot);
+        },
         // Fields are an ivar or an `RFields`; message and path are `String` or nil;
         // the backtrace is an `ArrayBuffer`.
         .exception => {
@@ -1019,7 +1033,7 @@ pub fn forEachReference(
                 if (d.block.isHeapObject()) visit(ctx, &d.block);
             },
             // A code address, a symbol id, or no body at all; none has a cref.
-            .native, .block_given, .block_call, .zsuper, .send, .public_send, .ivar_get, .ivar_set, .binding => {},
+            .native, .block_given, .block_call, .zsuper, .send, .public_send, .ivar_get, .ivar_set, .struct_aref, .struct_aset, .binding => {},
         },
         // `entry` is the one that fails silently: unvisited, a live `Method` has its
         // def and bytecode swept from under it.
@@ -1111,7 +1125,7 @@ pub fn forEachWeakReference(
 
 pub fn finalize(v: Value) void {
     switch (v.header().bits.layout) {
-        .string, .array, .range, .array_buffer, .class, .module, .iclass, .const_table, .id_table, .hash, .set, .st_hash, .method, .method_def, .bound_method, .iseq, .call_info, .cref, .block, .object, .fields, .exception, .match_data, .thread, .bignum, .weak_list, .float => {},
+        .string, .array, .range, .array_buffer, .class, .module, .iclass, .const_table, .id_table, .hash, .set, .st_hash, .method, .method_def, .bound_method, .iseq, .call_info, .cref, .block, .object, .fields, .exception, .match_data, .thread, .bignum, .weak_list, .float, .struct_ => {},
         .fiber => RFiber.finalize(v),
         .io => io.finalizeIO(v),
         .regexp => RRegexp.finalize(v),

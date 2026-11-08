@@ -37,6 +37,8 @@ pub const RMethodDef = struct {
     /// `.ivar_set` is an `attr_writer`, the same in reverse. It pushes no frame either,
     /// so a frozen receiver raises into the calling frame — which is where CRuby's
     /// backtrace puts it too.
+    /// `.struct_aref` and `.struct_aset` are a struct member's reader and writer: the
+    /// body is the member's index, and the `.call` opcode indexes the values directly.
     /// `.binding` is `Kernel#binding`
     pub const Kind = enum(u8) {
         native,
@@ -50,12 +52,15 @@ pub const RMethodDef = struct {
         ivar_get,
         ivar_set,
         binding,
+        struct_aref,
+        struct_aset,
     };
 
     pub const Code = packed union {
         iseq: Value,
         func: usize,
         ivar: packed struct(u64) { id: SymbolId, _pad: u32 = 0 },
+        index: u64,
         none: u64,
     };
 
@@ -86,6 +91,11 @@ pub const RMethodDef = struct {
         return self.code.ivar.id;
     }
 
+    pub fn structIndex(self: *const RMethodDef) usize {
+        std.debug.assert(self.kind == .struct_aref or self.kind == .struct_aset);
+        return @intCast(self.code.index);
+    }
+
     /// A frame-special method (see `Kind`). Holds no references and no code of
     /// its own — the kind byte is the entire payload.
     pub fn initFrameSpecial(rt: *Runtime, kind: Kind, arty: i32, original_id: SymbolId) !Value {
@@ -97,6 +107,12 @@ pub const RMethodDef = struct {
         std.debug.assert(kind == .ivar_get or kind == .ivar_set);
         const arty: i32 = if (kind == .ivar_get) 0 else 1;
         return Value.fromHeapPtr(try alloc(rt, kind, .{ .ivar = .{ .id = ivar_id } }, arty, original_id));
+    }
+
+    pub fn initStructAccess(rt: *Runtime, kind: Kind, index: u32, original_id: SymbolId) !Value {
+        std.debug.assert(kind == .struct_aref or kind == .struct_aset);
+        const arty: i32 = if (kind == .struct_aref) 0 else 1;
+        return Value.fromHeapPtr(try alloc(rt, kind, .{ .index = index }, arty, original_id));
     }
 
     /// A native method. Holds no references, so nothing to root across the allocation.
@@ -805,8 +821,11 @@ pub fn primitiveDefineMethod(rt: *Runtime, targetv: Value, name: Value, bodyv: V
     if (target.get().isFrozen()) return rt.raiseFrozen(target.get());
 
     const id = try rt.nameArgToId(name);
-    const visibility = if (crefv.isCref()) crefv.cast(RCRef).visibility else .public;
-    const is_module_func = crefv.isCref() and crefv.cast(RCRef).is_module_func;
+    // The caller's `private`/`module_function` only reach a method defined on the
+    // class that scope is open on.
+    const in_scope = crefv.isCref() and crefv.cast(RCRef).crefClass() == target.get();
+    const visibility = if (in_scope) crefv.cast(RCRef).visibility else .public;
+    const is_module_func = in_scope and crefv.cast(RCRef).is_module_func;
 
     if (body.get().isLayout(.block)) {
         const blk = body.get().cast(RBlock);
@@ -1007,4 +1026,21 @@ test "Proc.new, Class.new and Module.new build new objects from a block" {
         \\].inspect
     );
     try testing.expectEqualStrings("[[1, [2]], true, MyProc, true, 3, \"Named\", Array, :hi, \"Mod\", :mod, nil, \"tried to create Proc object without a block\"]", v.cast(RString).slice());
+}
+
+test "define_method follows the caller's private only when it targets the class that scope is open on" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\class A; end
+        \\class B
+        \\  private
+        \\  A.define_method(:x) { 1 }
+        \\  define_method(:y) { 2 }
+        \\end
+        \\[A.public_method_defined?(:x), B.private_method_defined?(:y)].inspect
+    );
+    try testing.expectEqualStrings("[true, true]", v.cast(RString).slice());
 }

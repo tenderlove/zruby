@@ -1447,3 +1447,20 @@ test "the recursion guard is left by a raise" {
     );
     try testing.expectEqualStrings("[\"once\", false]", out.cast(RString).slice());
 }
+
+test "Array#last returns the last element, or the last n as a new Array" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\x = [1, 2, 3]
+        \\neg = begin
+        \\  x.last(-1)
+        \\rescue ArgumentError => e
+        \\  e.message
+        \\end
+        \\[x.last, [].last, x.last(2), x.last(0), x.last(5), neg].inspect
+    );
+    try testing.expectEqualStrings("[3, nil, [2, 3], [], [1, 2, 3], \"negative array size\"]", v.cast(RString).slice());
+}

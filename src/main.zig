@@ -757,6 +757,7 @@ test {
     _ = @import("node_program.zig");
     _ = @import("symbol.zig");
     _ = @import("hash.zig");
+    _ = @import("struct.zig");
     _ = @import("utils/parcopy.zig");
     _ = @import("backends/regalloc.zig");
     _ = @import("backends/vm/lir.zig");

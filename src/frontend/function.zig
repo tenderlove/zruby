@@ -3301,6 +3301,24 @@ test "an is_a? guard plus a coerce folds the fixnum arm and leaves the fallback"
     try std.testing.expectEqual(1, countInsnsOf(body, .call));
 }
 
+test "rb_getiv and rb_setiv with a Symbol literal name are plain ivar reads and writes" {
+    const allocator = std.testing.allocator;
+
+    const cfg = try compileBuiltinScope(allocator, "<rbs:test>",
+        \\ def swap other, name
+        \\   Primitive.rb_setiv(other, :__values__, Primitive.rb_getiv(self, :__values__))
+        \\   Primitive.rb_getiv(other, name)
+        \\ end
+    );
+    defer cfg.deinit();
+
+    const body = cfg.children[0];
+    try std.testing.expectEqual(1, countInsnsOf(body, .getiv));
+    try std.testing.expectEqual(1, countInsnsOf(body, .setiv));
+    // A name that is not a literal still takes the native call.
+    try std.testing.expectEqual(1, countInsnsOf(body, .invokebuiltin));
+}
+
 test "rb_ensure_cmp and fixsign split rb_cmpint into a fast and a slow arm" {
     const allocator = std.testing.allocator;
 

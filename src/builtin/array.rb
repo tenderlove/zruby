@@ -49,16 +49,31 @@ class Array
     self
   end
 
-  #: (*untyped) -> untyped
-  def first *args
-    return self[0] if args.length.equal? 0
+  #: (?Integer) -> untyped
+  def first n = unspecified = true
+    return self[0] if unspecified
 
-    n = args[0]
+    n = Primitive.coerce_to(n, :long)
     raise ArgumentError, "negative array size" if n < 0
     limit = n < length ? n : length
     out = []
     i = 0
     until i >= limit
+      out << self[i]
+      i = i.saturating_succ
+    end
+    out
+  end
+
+  #: (?Integer) -> untyped
+  def last n = unspecified = true
+    return self[-1] if unspecified
+
+    n = Primitive.coerce_to(n, :long)
+    raise ArgumentError, "negative array size" if n < 0
+    i = n < length ? length - n : 0
+    out = []
+    until i >= length
       out << self[i]
       i = i.saturating_succ
     end

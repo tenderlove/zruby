@@ -1119,6 +1119,7 @@ pub const Runtime = struct {
         block: struct { iseq: Value, cref: Value, ep: Value, block: Value },
         frame_special: struct { kind: RMethodDef.Kind, arity: i32 },
         ivar_access: struct { kind: RMethodDef.Kind, ivar: SymbolId },
+        struct_access: struct { kind: RMethodDef.Kind, index: u32 },
         zsuper,
         existing: Value,
     };
@@ -1144,6 +1145,7 @@ pub const Runtime = struct {
             .block => |i| try RMethodDef.initISeqBlock(self, i.iseq, i.cref, i.ep, i.block, id),
             .frame_special => |f| try RMethodDef.initFrameSpecial(self, f.kind, f.arity, id),
             .ivar_access => |a| try RMethodDef.initIvarAccess(self, a.kind, a.ivar, id),
+            .struct_access => |a| try RMethodDef.initStructAccess(self, a.kind, a.index, id),
             .zsuper => try RMethodDef.initZSuper(self, id),
             .existing => |d| d,
         });
@@ -1810,6 +1812,8 @@ pub const Runtime = struct {
                 try recv.ivarSet(self, def.ivar(), args[0]);
                 return args[0];
             },
+            .struct_aref => return struct_mod.aref(self, recv, def.structIndex()),
+            .struct_aset => return struct_mod.aset(self, recv, def.structIndex(), args[0]),
             .block_call => {
                 const vm = self.vm;
                 return vm.callBlock(recv, args);
@@ -2463,6 +2467,7 @@ pub const Runtime = struct {
 };
 
 const class_mod = @import("class.zig");
+const struct_mod = @import("struct.zig");
 const Profiler = @import("profiler.zig").Profiler;
 const testing = std.testing;
 const Process = @import("process.zig").Process;

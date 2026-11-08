@@ -1001,6 +1001,19 @@ pub const RClass = struct {
         return Value.qtrue;
     }
 
+    fn modConstSet(rt: *Runtime, recv: Value, name: Value, value: Value) Error!Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        // Held across the intern, which can allocate.
+        const mod = scope.holdRef(recv);
+        const val = scope.holdRef(value);
+        const id = try rt.nameArgToId(name);
+        const str = rt.symbols.nameOf(id);
+        if (!isConstName(str)) return wrongConstName(rt, str);
+        try rt.constAssign(mod.get(), id, val.get());
+        return val.get();
+    }
+
     fn cvarId(rt: *Runtime, arg: Value) Error!SymbolId {
         const id = try rt.nameArgToId(arg);
         const name = rt.symbols.nameOf(id);
@@ -1035,6 +1048,7 @@ pub const RClass = struct {
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineMethod(rt.cClass, "allocate", classAllocate);
         try rt.defineMethod(rt.cModule, "const_defined?", modConstDefined);
+        try rt.defineMethod(rt.cModule, "const_set", modConstSet);
         try rt.defineMethod(rt.cModule, "include", modInclude);
         // Final so the compiler can fold `::String === x` into a type test.
         try rt.defineFinalMethod(rt.cModule, "===", modEqq);
@@ -2217,4 +2231,23 @@ test "a const_missing that parks before its super still reports its own private 
     try testing.expectEqualStrings(
         \\["private constant P::X referenced", "uninitialized constant Q::Missing"]
     , v.cast(RString).slice());
+}
+
+test "const_set binds a constant, names an anonymous class, and refuses a bad name" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\module M; end
+        \\M.const_set(:A, 1)
+        \\M.const_set("K", Class.new)
+        \\bad = begin
+        \\  M.const_set(:lower, 2)
+        \\rescue NameError => e
+        \\  e.message
+        \\end
+        \\[M::A, M::K.name, bad].inspect
+    );
+    try testing.expectEqualStrings("[1, \"M::K\", \"wrong constant name lower\"]", v.cast(RString).slice());
 }

@@ -3588,6 +3588,10 @@ pub const Compiler = struct {
 
         if (std.mem.eql(u8, name, "pack_args")) return cc.compilePrimitivePackArgs(scope, node);
 
+        if (std.mem.eql(u8, name, "rb_getiv") or std.mem.eql(u8, name, "rb_setiv")) {
+            if (try cc.compilePrimitiveIvar(scope, node, name)) |insn| return insn;
+        }
+
         var params: std.ArrayList(*Insn) = .empty;
         defer params.deinit(cc.allocator);
         if (node.*.arguments) |argnode| {
@@ -3643,6 +3647,24 @@ pub const Compiler = struct {
         }
         scope.arity.packs = true;
         return try scope.pushLoadNil();
+    }
+
+    /// `Primitive.rb_getiv(obj, :name)` and `Primitive.rb_setiv(obj, :name, v)` with a
+    /// Symbol literal name are plain ivar reads and writes. Null for any other name,
+    /// which takes the native call.
+    fn compilePrimitiveIvar(cc: *Compiler, scope: *Scope, node: *const c.pm_call_node_t, name: []const u8) !?*Insn {
+        const write = std.mem.eql(u8, name, "rb_setiv");
+        const argnode = node.*.arguments orelse return null;
+        const args = argnode.*.arguments.nodes[0..argnode.*.arguments.size];
+        if (args.len != @as(usize, if (write) 3 else 2)) return null;
+        if (c.PM_NODE_TYPE(args[1]) != c.PM_SYMBOL_NODE) return null;
+        const ivar = prism.Prism.unwrapSymbol(@ptrCast(@alignCast(args[1])));
+
+        const recv = try cc.compileNode(scope, args[0]);
+        if (!write) return try scope.pushInstanceVariableRead(recv, ivar);
+        const value = try cc.compileNode(scope, args[2]);
+        _ = try scope.pushInstanceVariableWrite(recv, ivar, value);
+        return value;
     }
 
     /// `Primitive.send(recv, :selector, args...)`
