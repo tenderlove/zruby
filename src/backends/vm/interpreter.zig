@@ -1499,6 +1499,7 @@ pub const VM = struct {
         block: Value,
         env: Value,
         line: ?u32,
+        site: ?CallInfo = null,
     };
 
     /// The frame that called the Ruby method a primitive runs in: what `eval` and
@@ -1514,12 +1515,18 @@ pub const VM = struct {
         const env = if (escape) try self.escapeFrame(fp) else self.ec.stack[fp + frame_env];
         const code = self.ec.stack[fp + frame_method];
         const ret_pc = self.frameCall(method_fp).pc;
-        const pos = if (ret_pc == 0) null else method_mod.codeIseq(code).cast(RISeq).positionAt(ret_pc - 1);
+        const iseq = method_mod.codeIseq(code).cast(RISeq);
+        const pos = if (ret_pc == 0) null else iseq.positionAt(ret_pc - 1);
+        const site: ?CallInfo = if (ret_pc == 0) null else switch (opOf(iseq.insns()[ret_pc - 1])) {
+            .call, .callstatic, .callfinal => CallInfo.fromValue(iseq.callInfoSlice()[@as(Call, @bitCast(iseq.insns()[ret_pc - 1])).ci]),
+            else => null,
+        };
         return .{
             .code = code,
             .block = self.ec.stack[fp + frame_block],
             .env = env,
             .line = if (pos) |p| p.line else null,
+            .site = site,
         };
     }
 
@@ -2993,8 +3000,8 @@ pub const VM = struct {
                         self.ec.sp = sp;
                         self.ec.fp = fp;
                         const iseq = method_mod.codeIseq(self.ec.stack[fp + frame_method]).cast(RISeq);
-                        const direct = info.name == self.rt.id_binding and info.flags.self_call and iseq.calls_binding;
-                        const made = if (direct) eval_mod.frameBinding(self.rt, regs[lir.arg(0)], fp) else self.rt.raiseBindingEscape();
+                        const direct = info.name == self.rt.id_binding and info.flags.self_call and iseq.locals_escape;
+                        const made = if (direct) eval_mod.frameBinding(self.rt, regs[lir.arg(0)], fp) else self.rt.raiseLocalsEscape("binding");
                         const result = made catch |err| {
                             try self.intoHandler(err, cursor, entry_sp);
                             continue :vm v.step(publish, pc);
@@ -5266,8 +5273,7 @@ fn encodeOnce(mem: std.mem.Allocator, rt: *Runtime, func: *Function, regs: usize
             .sealed = func.sealed,
             .lock = func.lock,
             .self_types = func.self_types,
-            .exposes_locals = func.exposes_locals,
-            .calls_binding = func.calls_binding,
+            .locals_escape = func.locals_escape,
             .is_method = func.is_method,
         },
     });
@@ -5396,8 +5402,7 @@ pub fn assemble(mem: std.mem.Allocator, rt: *Runtime, spec: Assembly) !Value {
             .self_types = spec.meta.self_types,
             .locals = local_ids,
             .locals_in_env = spec.locals_in_env,
-            .exposes_locals = spec.meta.exposes_locals,
-            .calls_binding = spec.meta.calls_binding,
+            .locals_escape = spec.meta.locals_escape,
             .is_method = spec.meta.is_method,
         },
         rt.cISeq,

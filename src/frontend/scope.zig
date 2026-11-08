@@ -156,8 +156,7 @@ pub const Scope = struct {
 
     locals_in_env: bool = false,
     // `eval` or `binding` is called here, which can refer to locals
-    exposes_locals: bool = false,
-    calls_binding: bool = false,
+    locals_escape: bool = false,
     /// The innermost landing pad, while a protected region is being compiled.
     handler: ?*BasicBlock = null,
     /// The `ensure` regions enclosing the node being compiled, outermost first.
@@ -404,8 +403,7 @@ pub const Scope = struct {
         cfg_ptr.kw_names = self.kw_names;
         cfg_ptr.self_types = self.self_types;
         cfg_ptr.lock = self.lock;
-        cfg_ptr.exposes_locals = self.exposes_locals;
-        cfg_ptr.calls_binding = self.calls_binding;
+        cfg_ptr.locals_escape = self.locals_escape;
         cfg_ptr.is_method = self.is_method;
 
         self.deinit();

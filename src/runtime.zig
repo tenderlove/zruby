@@ -1804,7 +1804,7 @@ pub const Runtime = struct {
                 return vm.callISeqMethodWithBlock(mv, recv, args, blk);
             },
             .block_given => return error.NotImplemented,
-            .binding => return self.raiseBindingEscape(),
+            .binding => return self.raiseLocalsEscape("binding"),
             .ivar_get => return recv.ivarGet(self, def.ivar()),
             .ivar_set => {
                 try recv.ivarSet(self, def.ivar(), args[0]);
@@ -1829,8 +1829,8 @@ pub const Runtime = struct {
         }
     }
 
-    pub fn raiseBindingEscape(self: *Runtime) Error {
-        return self.raiseWith(self.eNotImplementedError, "binding can only be called directly, not through an alias, `send`, or a Method");
+    pub fn raiseLocalsEscape(self: *Runtime, name: []const u8) Error {
+        return self.raisef(self.eNotImplementedError, "{s} can only be called directly, not through an alias, `send`, or a Method", .{name});
     }
 
     pub fn raiseUndefinedMethod(self: *Runtime, class: Value, id: SymbolId) Error {

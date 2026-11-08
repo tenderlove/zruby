@@ -1300,7 +1300,7 @@ pub const Compiler = struct {
         flags.self_call = true;
         flags.super = true;
 
-        if (std.mem.eql(u8, scope.name, "binding")) try cc.prepareBindingSite(scope);
+        if (escapesEnvironment(scope.name)) try cc.prepareEscapeSite(scope);
 
         if (literal_block) {
             try cc.spillLocals(scope);
@@ -1540,7 +1540,13 @@ pub const Compiler = struct {
         // Get a pooled string that's owned by the VM
         const name = cc.stringFromId(node.*.name);
 
-        if (is_self_call and !flags.super and std.mem.eql(u8, name, "binding")) try cc.prepareBindingSite(scope);
+        // Only a site like these may hand out this frame's locals, so a method with
+        // none keeps them to itself. An alias or `send` of one raises.
+        const eval_site = block_op == null and (std.mem.eql(u8, name, "instance_eval") or
+            std.mem.eql(u8, name, "class_eval") or std.mem.eql(u8, name, "module_eval") or
+            (is_self_call and std.mem.eql(u8, name, "eval")));
+        const binding_site = is_self_call and std.mem.eql(u8, name, "binding");
+        if (!flags.super and (eval_site or binding_site)) try cc.prepareEscapeSite(scope);
 
         if (block_op != null and literal_block) {
             // We need to spill locals because the callee could refer to them.
@@ -1554,13 +1560,8 @@ pub const Compiler = struct {
             return call;
         }
 
-        // A String of code runs over this frame's locals
-        if (block_op == null and ((node.*.receiver == null and std.mem.eql(u8, name, "eval")) or
-            std.mem.eql(u8, name, "instance_eval") or std.mem.eql(u8, name, "class_eval") or
-            std.mem.eql(u8, name, "module_eval")))
-        {
-            try exposeLocals(scope);
-            try cc.spillLocals(scope);
+        // A String of code runs over this frame's locals, and may write them.
+        if (eval_site) {
             const call = try scope.pushCallWithBlock(recv_op, name, params.items, null, flags);
             try cc.reloadLocals(scope);
             return call;
@@ -1931,21 +1932,24 @@ pub const Compiler = struct {
         }
     }
 
-    /// A call that may reach `Kernel#binding`
-    fn prepareBindingSite(cc: *Compiler, scope: *Scope) !void {
-        try exposeLocals(scope);
-        scope.calls_binding = true;
-        scope.markAllCaptured();
-        try cc.spillLocals(scope);
+    fn escapesEnvironment(name: []const u8) bool {
+        for ([_][]const u8{ "binding", "eval", "instance_eval", "class_eval", "module_eval" }) |n| {
+            if (std.mem.eql(u8, name, n)) return true;
+        }
+        return false;
     }
 
-    fn exposeLocals(scope: *Scope) !void {
-        scope.exposes_locals = true;
+    /// A call that may hand out this frame's locals: they go to the env now, and
+    /// stay there so a binding or a block made by the eval sees later writes too.
+    fn prepareEscapeSite(cc: *Compiler, scope: *Scope) !void {
+        scope.locals_escape = true;
+        scope.markAllCaptured();
         var s = scope;
         while (s.is_block) {
             s = s.parent orelse break;
             s.markAllCaptured();
         }
+        try cc.spillLocals(scope);
     }
 
     /// Reload each defined local from its env slot after a call-with-block, and
@@ -6391,8 +6395,8 @@ test "eval of a string built at run time sees the caller's locals through its en
     defer vm.deinit(mem);
 
     // Locals of the method and of the blocks around the call, writes that land back
-    // in them, a `return` and a `yield` from the string, an `eval` that can't see
-    // locals because it isn't called by name, and the file and line arguments.
+    // in them, a `return` and a `yield` from the string, an `eval` that refuses because
+    // it isn't called by name, and the file and line arguments.
     const v = try vm.evalString(mem,
         \\class Foo
         \\  def run(a)
@@ -6411,8 +6415,8 @@ test "eval of a string built at run time sees the caller's locals through its en
         \\  def hidden
         \\    x = 1
         \\    __send__(:eval, "x")
-        \\  rescue NameError
-        \\    :name_error
+        \\  rescue NotImplementedError
+        \\    :refused
         \\  end
         \\end
         \\x = 1
@@ -6420,7 +6424,7 @@ test "eval of a string built at run time sees the caller's locals through its en
         \\where = eval("[__FILE__, __LINE__]" + "", nil, "f.rb", 10)
         \\[Foo.new.run(1), Foo.new.early, Foo.new.gives { :y }, x, Foo.new.hidden, where].inspect
     );
-    try testing.expectEqualStrings("[[3, 5], :from_eval, :y, 4, :name_error, [\"f.rb\", 10]]", v.cast(RString).slice());
+    try testing.expectEqualStrings("[[3, 5], :from_eval, :y, 4, :refused, [\"f.rb\", 10]]", v.cast(RString).slice());
 }
 
 test "a binding keeps its frame's locals, and an eval through it adds its own" {
@@ -6510,6 +6514,51 @@ test "Kernel#binding is a method, but only a `binding` call site may take it" {
         \\].inspect
     );
     try testing.expectEqualStrings("[Kernel, :refused, :refused, :refused, :refused, :refused, :refused, Binding, 5, :own, :own, :own]", v.cast(RString).slice());
+}
+
+test "an eval of a String sees the caller's locals only from a call site of that eval" {
+    const Process = @import("../process.zig").Process;
+    const RString = @import("../string.zig").RString;
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // A block made by the eval sees writes after it. An alias, `send` or Method
+    // raises, but not one given a binding, and a `super` from an override hands
+    // the override's locals on.
+    const v = try vm.evalString(mem,
+        \\def t
+        \\  yield
+        \\rescue NotImplementedError
+        \\  :refused
+        \\end
+        \\module Kernel
+        \\  alias hello eval
+        \\end
+        \\class Wrap
+        \\  def instance_eval(*a)
+        \\    z = 9
+        \\    super
+        \\  end
+        \\end
+        \\def later(s)
+        \\  x = 1
+        \\  l = instance_eval(s)
+        \\  x = 3
+        \\  l.call
+        \\end
+        \\def direct
+        \\  x = 1
+        \\  [eval("x"), self.eval("x + 1"), instance_eval("x + 2"), Object.class_eval("x + 3"), [1].map { eval("x") }.first]
+        \\end
+        \\def indirect
+        \\  x = 1
+        \\  [t { hello("x") }, t { send(:eval, "x") }, t { method(:eval).call("x") }, t { Object.send(:class_eval, "x") }]
+        \\end
+        \\b = binding
+        \\[direct, indirect, later("-> { x }"), send(:eval, "1", b), Wrap.new.instance_eval("z")].inspect
+    );
+    try testing.expectEqualStrings("[[1, 2, 3, 4, 1], [:refused, :refused, :refused, :refused], 3, 1, 9]", v.cast(RString).slice());
 }
 
 test "instance_eval and module_eval run a String in the caller's locals under another self and scope" {

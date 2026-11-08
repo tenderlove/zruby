@@ -5,6 +5,8 @@ test_class.rb:cc4eb84ddc3795bf test_class.rb:122
 test_class.rb:59cfcf0c7c277991 test_class.rb:123
 test_constant_cache.rb:f7287dc5ed1ad622 test_constant_cache.rb:161
 test_constant_cache.rb:bc692b9975875af4 test_constant_cache.rb:176
+test_eval.rb:733b372fa8ab9253 test_eval.rb:91
+test_eval.rb:db38dde0ccb0f7ff test_eval.rb:96
 test_eval.rb:5ecabdbbe9bacf8c test_eval.rb:338
 test_exception.rb:53ad91210108f16b test_exception.rb:373
 test_fiber.rb:03c8b04941070378 test_fiber.rb:49

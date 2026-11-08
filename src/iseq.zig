@@ -129,10 +129,8 @@ pub const Meta = struct {
     arity: Arity = .{},
     locals: []const SymbolId = &.{},
     locals_in_env: bool = false,
-    /// An `eval` or `binding` here can see the locals, so they are in the env at
-    /// every such call and `eval` refer to them
-    exposes_locals: bool = false,
-    calls_binding: bool = false,
+    /// An `eval` or `binding` call site is here
+    locals_escape: bool = false,
     /// A `def` body, where an eval'd `yield` or `super` is valid.
     is_method: bool = false,
     trusted: bool = false,
@@ -163,8 +161,7 @@ pub const RISeq = struct {
     arity: Arity,
     local_len: u32,
     locals_in_env: bool,
-    exposes_locals: bool,
-    calls_binding: bool,
+    locals_escape: bool,
     is_method: bool,
     trusted: bool,
     sealed: bool,
@@ -220,8 +217,7 @@ pub const RISeq = struct {
             .arity = meta.arity,
             .local_len = @intCast(meta.locals.len),
             .locals_in_env = meta.locals_in_env,
-            .exposes_locals = meta.exposes_locals,
-            .calls_binding = meta.calls_binding,
+            .locals_escape = meta.locals_escape,
             .is_method = meta.is_method,
             .trusted = meta.trusted,
             .sealed = meta.sealed,

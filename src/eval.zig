@@ -114,7 +114,28 @@ pub fn primitiveEvalUnder(rt: *Runtime, obj: Value, src: Value, file: Value, lin
     return evalBlock(rt, obj, src, .qnil, file, line, if (module_eval.isTruthy()) .module else .instance);
 }
 
-const Under = enum { none, instance, module };
+const Under = enum {
+    none,
+    instance,
+    module,
+
+    /// Whether a call site of `site` reaches the eval this is.
+    fn calledAs(under: Under, site: []const u8) bool {
+        return switch (under) {
+            .none => std.mem.eql(u8, site, "eval"),
+            .instance => std.mem.eql(u8, site, "instance_eval"),
+            .module => std.mem.eql(u8, site, "module_eval") or std.mem.eql(u8, site, "class_eval"),
+        };
+    }
+
+    fn name(under: Under) []const u8 {
+        return switch (under) {
+            .none => "eval",
+            .instance => "instance_eval",
+            .module => "module_eval",
+        };
+    }
+};
 
 fn evalBlock(rt: *Runtime, self_v: Value, src: Value, binding: Value, file: Value, line: Value, under: Under) Error!Value {
     if (!src.isString()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(src)});
@@ -144,11 +165,16 @@ fn evalBlock(rt: *Runtime, self_v: Value, src: Value, binding: Value, file: Valu
     const recv = scope.holdRef(if (binding.isNil()) self_v else try field(rt, binding, .self));
     const cref = scope.holdRef(if (!binding.isNil()) try field(rt, binding, .cref) else if (caller) |cf| method_mod.codeCref(cf.code) else rt.top_cref);
     const blk = scope.holdRef(if (!binding.isNil()) try field(rt, binding, .block) else if (caller) |cf| cf.block else Value.qnil);
-    // Locals are only where the caller was compiled to put them for an `eval`.
-    // One that wasn't (a `send(:eval, ...)`) gets none, and the string sees no locals.
+    // Locals are only where the caller was compiled to put them, at a call site of
+    // the eval. Anything else (an alias, `send`, a Method) can't have them.
+    if (binding.isNil()) if (caller) |cf| {
+        const direct = method_mod.codeIseq(cf.code).cast(RISeq).locals_escape and
+            if (cf.site) |s| under.calledAs(rt.id2name(s.name)) else false;
+        if (!direct) return rt.raiseLocalsEscape(under.name());
+    };
     const outer_code = scope.holdRef(if (!binding.isNil())
         try field(rt, binding, .code)
-    else if (caller) |cf| (if (method_mod.codeIseq(cf.code).cast(RISeq).exposes_locals) cf.code else Value.qnil) else Value.qnil);
+    else if (caller) |cf| cf.code else Value.qnil);
     const env = scope.holdRef(if (!binding.isNil())
         try field(rt, binding, .env)
     else if (outer_code.get().isNil()) Value.qnil else caller.?.env);
