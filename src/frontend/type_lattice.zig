@@ -351,7 +351,6 @@ fn transfer(insn: *Insn, types: []const TypeSet, returns: ReturnTable, bind: Bin
         .blockself,
         .invokeblock,
         .getparam,
-        .getblockparam,
         .get_ep,
         .getlocal,
         .setlocal,

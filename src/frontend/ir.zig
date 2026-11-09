@@ -77,7 +77,6 @@ pub const InstructionName = enum {
     saturating_add,
     fixsign,
     getparam,
-    getblockparam,
     param_layout,
     param_given,
     gather_rest,
@@ -365,10 +364,6 @@ pub const Instruction = union(InstructionName) {
     getparam: struct {
         index: usize,
     },
-
-    // The block passed with the call, read out of `blk_transfer` in the prologue the
-    // way `getparam` reads an argument register.
-    getblockparam: struct {},
 
     param_layout: struct {},
 
@@ -735,7 +730,6 @@ pub const Instruction = union(InstructionName) {
             .getexception => "getexc",
             .setexception => "setexc",
             .getparam => "param",
-            .getblockparam => "blockparam",
             .get_constant => "getconst",
             .set_constant => "setconst",
             .get_global => "getglobal",
@@ -772,7 +766,6 @@ pub const Instruction = union(InstructionName) {
             .block_given,
             .blockself,
             .getparam,
-            .getblockparam,
             // Recovers the caller's `CallInfo` from immutable frame/ISeq state — a pure
             // read, so an unused one is dead. `param_given` reads an argument slot,
             // which nothing writes after the frame is entered, so it is pure too.

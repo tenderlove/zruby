@@ -415,7 +415,6 @@ fn storeTarget(insn: *Insn) ?StoreTarget {
         .div,
         .saturating_add,
         .getparam,
-        .getblockparam,
         .param_layout,
         .param_given,
         .gather_rest,

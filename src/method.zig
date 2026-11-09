@@ -874,8 +874,6 @@ pub fn primitiveDefineMethod(rt: *Runtime, targetv: Value, name: Value, bodyv: V
     );
 }
 
-
-
 /// A frame's method slot holds whichever code object is running — an `RMethod`
 /// for a method (or class body), an `RBlock` for a block. These two accessors
 /// are what the interpreter's frame-relative reads (`Views.reload`,

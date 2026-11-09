@@ -329,4 +329,3 @@ test "Standard: style rewrites" {
     try expectFormat(.{}, "foo rescue nil\nt = a > b ? a : b\nt3 = (a) ? b : c\nif a\n  x = 1\nelse\n  x = 2\nend\np(t, t3, x)\n", "begin\n  foo\nrescue\n  nil\nend\nt = (a > b) ? a : b\nt3 = a ? b : c\nx = if a\n  1\nelse\n  2\nend\np(t, t3, x)\n");
     try expectFormat(.{}, "class B\n  def m\n    self.foo\n    self.bar = 1\n    self.class\n    self[1]\n  end\nend\n", "class B\n  def m\n    foo\n    self.bar = 1\n    self.class\n    self[1]\n  end\nend\n");
 }
-

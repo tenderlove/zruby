@@ -2462,11 +2462,6 @@ pub const Compiler = struct {
         scope.current_origin = try cc.originOf(ast_node);
 
         const self_raw = try scope.pushGetParam(0);
-        // A block's `&b` is passed via reg
-        const passed_block: ?*Insn = if (scope.is_block and parameters_node != null and parameters_node.?.*.block != null)
-            try scope.pushGetBlockParam()
-        else
-            null;
         // A `for` body takes each element as a block takes `|x|`.
         const for_value = if (scope.is_for) blk: {
             scope.arity.required = 1;
@@ -2759,16 +2754,13 @@ pub const Compiler = struct {
                 }
             }
 
-            // `def foo(&b)`: an RBlock is first-class, so reifying the block
-            // parameter is just binding the frame's block slot to the local. A
-            // block's slot holds its creator's block, which its `yield` means, so
-            // the block passed with the call reaches its `&b` another way.
+            // `def foo(&b)` or `proc { |&b| }`: bind the frame's block slot to the local.
             if (params.*.block) |blk_node| {
                 if (c.PM_NODE_TYPE(blk_node) == c.PM_NO_BLOCK_PARAMETER_NODE) return cc.notImplemented(blk_node, "a `&nil` parameter");
                 const blk_param: *const c.pm_block_parameter_node_t = @ptrCast(@alignCast(blk_node));
                 scope.arity.has_block = true;
                 const blk_var = if (blk_param.*.name == 0) try hiddenLocal(scope, "&") else try cc.localVar(scope, blk_param.*.name);
-                const passed = passed_block orelse try scope.pushLoadBlock();
+                const passed = try scope.pushLoadBlockAs(false);
                 try scope.writeVariable(blk_var, scope.currentBlock(), try scope.pushEscapeBlock(passed));
             }
 

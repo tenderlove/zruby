@@ -263,9 +263,6 @@ const Lifter = struct {
             }
         }
 
-        // A block's `&b` reads the passed block out of `blk_transfer` the same way.
-        try self.write(0, lir.blk_transfer, try self.scope.pushGetBlockParam());
-
         // The entry guard the original's `self` had, which lowering dropped. After
         // every `getparam`, which have to lead the prologue.
         if (self.iseq.self_types != 0) {
@@ -515,7 +512,9 @@ const Lifter = struct {
         if (insn.savedMask() != 0) {
             // `cset` saves around its fallback call but defines no value: the
             // interpreter leaves `[]=`'s answer in `ret`, and nothing reads it.
-            if (result) |r| try self.write(b, lir.ret_scratch, r);
+            if (insn.savedMask() & (1 << lir.ret) != 0) {
+                if (result) |r| try self.write(b, lir.ret_scratch, r);
+            }
             try self.popRegs(b, insn.savedMask());
         }
         switch (insn) {
@@ -532,7 +531,7 @@ const Lifter = struct {
         const demoted = try self.scope.pushDemote(recv);
         const defs = self.hir_blocks[b].defs.items;
         for (self.vars) |v| {
-            const i = @intFromEnum(v);
+            const i = @backingInt(v);
             if (i >= defs.len) continue;
             const def = defs[i] orelse continue;
             if (def.resolve() == recv) try self.writeVar(b, v, demoted);
@@ -959,7 +958,7 @@ fn locationsWritten(insn: LirInsn) Locations {
         else => if (insn.regOps()) |roles| {
             if (roles.write) |reg| out.add(.{ .reg = reg });
             if (insn.savedMask() != 0) {
-                out.add(.{ .reg = lir.ret_scratch });
+                if (insn.savedMask() & (1 << lir.ret) != 0) out.add(.{ .reg = lir.ret_scratch });
                 out.addMask(insn.savedMask());
             }
         },

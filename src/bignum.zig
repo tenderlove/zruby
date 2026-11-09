@@ -844,7 +844,7 @@ pub fn fromDigitValues(gpa: std.mem.Allocator, values: []const u8, base: u8, mag
     for (chunks, 0..) |*c, i| {
         const end = values.len - i * chunk_chars;
         c.* = 0;
-        for (values[end -| chunk_chars .. end]) |d| c.* = c.* * base + d;
+        for (values[end -| chunk_chars..end]) |d| c.* = c.* * base + d;
     }
 
     mag.clearRetainingCapacity();
@@ -1034,7 +1034,6 @@ test "a bignum is a frozen Integer that prints in every sprintf form" {
         \\["18446744073709551616", "-340282366920938463463374607431768211457", "10000000000000000", "+2000000000000000000000", "0X10000000000000000", "          18446744073709551616", "18446744073709551616  |", "-340282366920938463463374607431768211457", "000018446744073709551616", "10000000000000000000000000000000000000000000000000000000000000000", true, true, true, true]
     , v.cast(RString).slice());
 }
-
 
 test "the folded Fixnum adds overflow into bignums too" {
     const mem = testing.allocator;

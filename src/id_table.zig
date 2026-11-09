@@ -164,7 +164,7 @@ test "IdTable: insert, rebind, miss, and grow past the first capacity" {
 
     const n = 100;
     for (0..n) |i| {
-        const id: SymbolId = @enumFromInt(i * 7);
+        const id: SymbolId = @fromBackingInt(@intCast(i * 7));
         tbl.ptr().put(rt.heap, id, Value.fromInt(@intCast(i))) catch |err| switch (err) {
             error.FullTable => {
                 tbl.set(try tbl.ptr().grow(rt));
@@ -175,12 +175,12 @@ test "IdTable: insert, rebind, miss, and grow past the first capacity" {
     const t = tbl.ptr();
     try testing.expectEqual(n, t.len);
     try testing.expect(t.capacity() >= 2 * n);
-    for (0..n) |i| try testing.expectEqual(Value.fromInt(@intCast(i)), t.get(@enumFromInt(i * 7)).?);
-    try testing.expectEqual(null, t.get(@enumFromInt(3)));
+    for (0..n) |i| try testing.expectEqual(Value.fromInt(@intCast(i)), t.get(@fromBackingInt(@intCast(i * 7))).?);
+    try testing.expectEqual(null, t.get(@fromBackingInt(@intCast(3))));
 
     // Rebinding an existing key needs no room and leaves the count alone.
-    try t.put(rt.heap, @enumFromInt(0), Value.fromInt(-1));
-    try testing.expectEqual(Value.fromInt(-1), t.get(@enumFromInt(0)).?);
+    try t.put(rt.heap, @fromBackingInt(@intCast(0)), Value.fromInt(-1));
+    try testing.expectEqual(Value.fromInt(-1), t.get(@fromBackingInt(@intCast(0))).?);
     try testing.expectEqual(n, t.len);
 }
 
@@ -194,8 +194,8 @@ test "IdTable: the collector sees each value and nothing else" {
     defer scope.release();
     const str = scope.holdRef(try rt.newString("kept"));
     const tbl = scope.hold(IdTable, try IdTable.initDefault(rt));
-    try tbl.ptr().put(rt.heap, @enumFromInt(1), str.get());
-    try tbl.ptr().put(rt.heap, @enumFromInt(2), Value.fromInt(5));
+    try tbl.ptr().put(rt.heap, @fromBackingInt(@intCast(1)), str.get());
+    try tbl.ptr().put(rt.heap, @fromBackingInt(@intCast(2)), Value.fromInt(5));
 
     const Collect = struct {
         n: usize = 0,
