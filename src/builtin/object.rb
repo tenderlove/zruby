@@ -130,7 +130,18 @@ module Kernel
     Primitive.rb_throw args[0], args[1]
   end
 
-  module_function :catch, :throw
+  #: (?(Integer | Range[Integer]), ?Integer?) -> Array[Thread::Backtrace::Location]?
+  def caller_locations start = 1, length = nil
+    Primitive.send(Thread::Backtrace, :locations, start, length)
+  end
+
+  #: (?(Integer | Range[Integer]), ?Integer?) -> Array[String]?
+  def caller start = 1, length = nil
+    locations = Primitive.send(Thread::Backtrace, :locations, start, length)
+    locations&.map { |loc| loc.to_s }
+  end
+
+  module_function :catch, :throw, :caller_locations, :caller
   private :at_exit, :lambda, :proc
 
   #: (untyped, ?Integer) -> Integer

@@ -252,6 +252,93 @@ class Thread
 end
 
 class Thread
+  class Backtrace
+    class Location
+      #: (String, Integer, String) -> void
+      def initialize path, lineno, label
+        @path = path
+        @lineno = lineno
+        @label = label
+      end
+
+      #: () -> String
+      def path
+        @path
+      end
+
+      #: () -> String?
+      def absolute_path
+        @path.start_with?("<", "-") ? nil : File.expand_path(@path)
+      end
+
+      #: () -> Integer
+      def lineno
+        @lineno
+      end
+
+      #: () -> String
+      def label
+        @label
+      end
+
+      #: () -> String
+      def base_label
+        @label.sub(/\Ablock (?:\(\d+ levels\) )?in /, "")
+      end
+
+      #: () -> String
+      def to_s
+        "#{@path}:#{@lineno}:in '#{@label}'"
+      end
+
+      #: () -> String
+      def inspect
+        to_s.inspect
+      end
+    end
+
+    class << self
+      private
+
+      #: (Integer | Range[Integer], Integer?) -> Array[Location]?
+      def locations start, length
+        last = nil
+        if start.is_a?(Range)
+          raise ArgumentError, "wrong number of arguments (given 2, expected 1)" unless length.nil?
+          last = start.end.nil? ? nil : Primitive.coerce_to(start.end, :long)
+          exclude_end = start.exclude_end?
+          start = start.begin.nil? ? 0 : Primitive.coerce_to(start.begin, :long)
+        else
+          start = Primitive.coerce_to(start, :long)
+        end
+        raise ArgumentError, "negative level (#{start})" if start < 0
+        unless length.nil?
+          length = Primitive.coerce_to(length, :long)
+          raise ArgumentError, "negative size (#{length})" if length < 0
+        end
+
+        flat = Primitive.rb_caller_locations(start + 2)
+        return nil if flat.nil?
+        count = flat.size / 3
+        unless last.nil?
+          last += start + count if last < 0
+          length = last - start
+          length += 1 unless exclude_end
+          length = 0 if length < 0
+        end
+        count = length if !length.nil? && length < count
+
+        out = []
+        i = 0
+        until i >= count
+          out << Location.new(flat[i * 3], flat[i * 3 + 1], flat[i * 3 + 2])
+          i += 1
+        end
+        out
+      end
+    end
+  end
+
   # Owned by a fiber. `@thread` is the owner's thread, which releases it when it
   # ends, even if the fiber that locked it ended first.
   class Mutex

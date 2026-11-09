@@ -156,6 +156,7 @@ pub const table = [_]Builtin{
     Builtin.of("rb_thread_wake", @import("thread.zig").RThread.wakePrimitive, .top),
     Builtin.of("rb_thread_sleep", @import("thread.zig").RThread.sleepPrimitive, .top),
     Builtin.of("rb_thread_backtrace", @import("thread.zig").RThread.backtracePrimitive, .top),
+    Builtin.of("rb_caller_locations", @import("thread.zig").RThread.callerLocationsPrimitive, .initMany(&.{ .array, .nil })),
     Builtin.of("rb_fiber_init", @import("fiber.zig").RFiber.initPrimitive, .top),
     Builtin.of("rb_fiber_resume", @import("fiber.zig").RFiber.resumePrimitive, .top),
     Builtin.of("rb_fiber_yield", @import("fiber.zig").RFiber.yieldPrimitive, .top),

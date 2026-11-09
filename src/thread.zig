@@ -225,6 +225,36 @@ pub const RThread = struct {
         return ary.get();
     }
 
+    pub fn callerLocationsPrimitive(rt: *Runtime, skip: Value) Error!Value {
+        const infos = try interp.resolveStack(rt.mem, rt.scheduler.current.ec());
+        defer rt.mem.free(infos);
+        const first: usize = @intCast(skip.toInt());
+        if (first > infos.len) return Value.qnil;
+
+        const scope = rt.newScope();
+        defer scope.release();
+        const ary = scope.hold(RArray, try RArray.init(rt, 3 * (infos.len - first), rt.cArray));
+        for (infos[first..], first..) |info, i| {
+            var at = info;
+            var j = i;
+            while (!isUserFrame(rt, at) and j + 1 < infos.len) {
+                j += 1;
+                at = infos[j];
+            }
+            const path = try rt.newString(if (at.path) |p| rt.id2name(p) else "?");
+            ary.ptr().pushPresized(rt.heap, path);
+            ary.ptr().pushPresized(rt.heap, Value.fromInt(at.line orelse 0));
+            const label = try rt.newString(rt.id2name(info.name));
+            ary.ptr().pushPresized(rt.heap, label);
+        }
+        return ary.get();
+    }
+
+    fn isUserFrame(rt: *Runtime, info: interp.FrameInfo) bool {
+        const path = info.path orelse return false;
+        return !std.mem.startsWith(u8, rt.id2name(path), "<internal:");
+    }
+
     /// `Primitive.rb_thread_wait_key`: a fresh key for `rb_thread_park`/`rb_thread_wake`.
     pub fn waitKeyPrimitive(rt: *Runtime) Error!Value {
         return Value.fromInt(@intCast(rt.scheduler.newWaitKey()));
@@ -1130,11 +1160,11 @@ test "Thread#backtrace of the current thread walks through blocks and natives" {
     try expectBacktrace(&.{
         "<internal:thread>:in 'backtrace'",
         "bt.rb:5:in 'c'",
-        "bt.rb:3:in 'block'",
+        "bt.rb:3:in 'block in b'",
         "<internal:array>:in 'map'",
         "bt.rb:3:in 'b'",
         "bt.rb:1:in 'a'",
-        "bt.rb:6:in 'main'",
+        "bt.rb:6:in '<main>'",
     }, bt);
 }
 
@@ -1160,9 +1190,28 @@ test "Thread#backtrace of a parked thread ends where it parked; nil once finishe
         "bt.rb:1:in 'deep'",
         "bt.rb:1:in 'deep'",
         "bt.rb:1:in 'deep'",
-        "bt.rb:3:in 'block'",
+        "bt.rb:3:in 'block in <main>'",
     }, pair[0]);
     try testing.expectEqual(Value.qnil, pair[1]);
+}
+
+test "caller_locations reports labels, base labels and lines, with internal frames at their caller's line" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const result = try vm.evalStringWithPath(mem, "cl.rb",
+        \\def show = caller_locations(0).map { |l| [l.lineno, l.label, l.base_label] }
+        \\def foo
+        \\  [1].each { [2].map { return show } }
+        \\end
+        \\def checking = caller_locations(1, 1).first.base_label
+        \\def have_header = checking
+        \\[foo.first(5), have_header, caller(0), caller_locations(0, 1).first.to_s, caller_locations(5)].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[[[1, "show", "show"], [3, "block (2 levels) in foo", "foo"], [3, "map", "map"], [3, "block in foo", "foo"], [3, "each", "each"]], "have_header", ["cl.rb:7:in '<main>'"], "cl.rb:7:in '<main>'", nil]
+    , result.cast(RString).slice());
 }
 
 test "Process.clock_gettime answers a monotonic clock that does not go backwards" {

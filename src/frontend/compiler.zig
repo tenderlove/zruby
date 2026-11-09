@@ -1932,6 +1932,15 @@ pub const Compiler = struct {
         }
     }
 
+    /// `block in foo`, or `block (2 levels) in foo` for a block nested in another.
+    fn blockLabel(mem: std.mem.Allocator, parent: ?*Scope) ![]const u8 {
+        var levels: usize = 1;
+        var home = parent orelse return "block";
+        while (home.is_block and !home.is_eval) : (levels += 1) home = home.parent orelse break;
+        if (levels == 1) return std.fmt.allocPrint(mem, "block in {s}", .{home.name});
+        return std.fmt.allocPrint(mem, "block ({d} levels) in {s}", .{ levels, home.name });
+    }
+
     fn escapesEnvironment(name: []const u8) bool {
         for ([_][]const u8{ "binding", "eval", "instance_eval", "class_eval", "module_eval" }) |n| {
             if (std.mem.eql(u8, name, n)) return true;
@@ -2343,23 +2352,24 @@ pub const Compiler = struct {
         // A program node with a parent is an inlined `eval` string's body.
         const eval_body = c.PM_NODE_TYPE(ast_node) == c.PM_PROGRAM_NODE and parent != null;
 
+        var label_arena: std.heap.ArenaAllocator = .init(cc.allocator);
+        defer label_arena.deinit();
         const scope_name: []const u8 = switch (c.PM_NODE_TYPE(ast_node)) {
-            c.PM_PROGRAM_NODE => if (eval_body) "eval" else "main",
+            c.PM_PROGRAM_NODE => if (eval_body) "eval" else "<main>",
             c.PM_DEF_NODE => blk: {
                 const cast: *const c.pm_def_node_t = @ptrCast(@alignCast(ast_node));
                 break :blk cc.stringFromId(cast.*.name);
             },
             c.PM_CLASS_NODE => blk: {
                 const cast: *const c.pm_class_node_t = @ptrCast(@alignCast(ast_node));
-                break :blk cc.stringFromId(cast.*.name);
+                break :blk try std.fmt.allocPrint(label_arena.allocator(), "<class:{s}>", .{cc.stringFromId(cast.*.name)});
             },
             c.PM_MODULE_NODE => blk: {
                 const cast: *const c.pm_module_node_t = @ptrCast(@alignCast(ast_node));
-                break :blk cc.stringFromId(cast.*.name);
+                break :blk try std.fmt.allocPrint(label_arena.allocator(), "<module:{s}>", .{cc.stringFromId(cast.*.name)});
             },
-            c.PM_BLOCK_NODE, c.PM_FOR_NODE, c.PM_POST_EXECUTION_NODE => "block",
-            c.PM_LAMBDA_NODE => "lambda",
-            c.PM_SINGLETON_CLASS_NODE => "singletonclass",
+            c.PM_BLOCK_NODE, c.PM_FOR_NODE, c.PM_POST_EXECUTION_NODE, c.PM_LAMBDA_NODE => try blockLabel(label_arena.allocator(), parent),
+            c.PM_SINGLETON_CLASS_NODE => "singleton class",
             else => return cc.notImplemented(ast_node, "a scope of this kind"),
         };
 
@@ -2429,6 +2439,7 @@ pub const Compiler = struct {
 
         const scope = try Scope.init(cc.allocator, cc.scope_ids, scope_name, parent, locals);
         errdefer scope.deinit();
+        scope.name = try scope.arena.allocator().dupe(u8, scope_name);
         scope.parser = cc.parser;
         scope.is_lambda = c.PM_NODE_TYPE(ast_node) == c.PM_LAMBDA_NODE;
         scope.is_for = c.PM_NODE_TYPE(ast_node) == c.PM_FOR_NODE;
