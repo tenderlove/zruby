@@ -752,6 +752,7 @@ test {
     _ = @import("range.zig");
     _ = @import("method.zig");
     _ = @import("iseq.zig");
+    _ = @import("iseq_binary.zig");
     _ = @import("line_program.zig");
     _ = @import("node_program.zig");
     _ = @import("symbol.zig");

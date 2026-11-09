@@ -461,7 +461,7 @@ pub const LirInsn = union(enum) {
 
     pub fn reenters(self: LirInsn) bool {
         return switch (self) {
-            .invokebuiltin => |x| primitive.table[x.index].reenters,
+            .invokebuiltin => |x| primitive.all_table[x.index].reenters,
             .call,
             .invokeblock,
             .hget,

@@ -61,7 +61,7 @@ pub const Builtin = struct {
     }
 };
 
-pub const table = [_]Builtin{
+pub const base_table = [_]Builtin{
     Builtin.of("address_of", addressOf, .top),
     Builtin.of("rb_builtin_ary_push", RArray.arrayPush, .top),
     Builtin.of("rb_builtin_ary_concat", RArray.arrayConcat, .top),
@@ -204,14 +204,12 @@ pub const table = [_]Builtin{
     Builtin.of("rb_class_next_new", primClassNextNew, .top),
     Builtin.of("rb_class_jump_type", primClassJumpType, .top),
     Builtin.of("rb_class_jump_value", primClassJumpValue, .top),
-} ++ test_table;
-
-pub const test_builtins = builtin.is_test or builtin.mode == .debug;
+};
 
 const hash = @import("hash.zig");
 const shape = @import("shape.zig");
 
-const test_table = if (test_builtins) [_]Builtin{
+pub const test_table = [_]Builtin{
     Builtin.of("rb_test_colliding_keys", hash.primCollidingKeys, .top),
     Builtin.of("rb_test_home_bin", hash.primHomeBin, .top),
     Builtin.of("rb_test_bin_counts", hash.primBinCounts, .top),
@@ -220,7 +218,13 @@ const test_table = if (test_builtins) [_]Builtin{
     Builtin.of("rb_shape_node", shape.primShapeNode, .top),
     Builtin.of("rb_shape_tree_info", shape.primShapeTreeInfo, .top),
     Builtin.of("rb_reachable_objects_from", @import("object.zig").primReachableObjectsFrom, .top),
-} else [_]Builtin{};
+};
+
+pub const all_table = base_table ++ test_table;
+
+pub const test_builtins = builtin.is_test or builtin.mode == .debug;
+
+pub const table = base_table ++ if (test_builtins) test_table else [_]Builtin{};
 
 pub const Inlined = enum {
     /// `Primitive.rb_builtin_is_string(x)` -> whether `x` is a String. The type test

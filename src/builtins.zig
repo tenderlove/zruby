@@ -16,13 +16,13 @@ const RMethodDef = @import("method.zig").RMethodDef;
 const RMethodObj = @import("method.zig").RMethodObj;
 const RtError = @import("runtime.zig").Error;
 const encoding = @import("encoding.zig");
-const primitive = @import("primitive.zig");
+pub const primitive = @import("primitive.zig");
 const Function = function_mod.Function;
 const lir = @import("backends/vm/lir.zig");
 const EncodedISeq = vm_interp.EncodedISeq;
 
 /// One builtin feature: a name for failure reports and the embedded source.
-const Feature = struct {
+pub const Feature = struct {
     name: []const u8,
     file: []const u8,
     source: []const u8,
@@ -31,7 +31,7 @@ const Feature = struct {
 /// Load order is meaningful — a later file may reopen classes or call methods
 /// an earlier one defined — so this is an ordered list, not a directory scan.
 /// CRuby's `rb_call_builtin_inits` is the same hand-maintained list.
-const features = [_]Feature{
+pub const core_features = [_]Feature{
     .{ .name = "object", .file = "<internal:object>", .source = @embedFile("builtin/object.rb") },
     .{ .name = "class", .file = "<internal:class>", .source = @embedFile("builtin/class.rb") },
     .{ .name = "exception", .file = "<internal:exception>", .source = @embedFile("builtin/exception.rb") },
@@ -67,17 +67,21 @@ const features = [_]Feature{
     .{ .name = "marshal", .file = "<internal:marshal>", .source = @embedFile("builtin/marshal.rb") },
     .{ .name = "zruby/profiler", .file = "<internal:zruby>", .source = @embedFile("builtin/zruby/profiler.rb") },
     .{ .name = "zruby/json", .file = "<internal:zruby>", .source = @embedFile("builtin/zruby/json.rb") },
-} ++ test_features;
+};
 
 /// Loaded only where the primitives behind it exist. See `primitive.test_builtins`.
-const test_features = if (primitive.test_builtins) [_]Feature{
+pub const test_features = [_]Feature{
     .{ .name = "ruby_vm/shape", .file = "<internal:ruby_vm>", .source = @embedFile("builtin/ruby_vm/shape.rb") },
     .{ .name = "ruby_vm/test_support", .file = "<internal:ruby_vm>", .source = @embedFile("builtin/ruby_vm/test_support.rb") },
     .{ .name = "objspace", .file = "<internal:objspace>", .source = @embedFile("builtin/objspace.rb") },
-} else [_]Feature{};
+};
 
-/// Compile every builtin feature into a `Runtime`-free `EncodedISeq` in `alloc`.
-pub fn compile(alloc: std.mem.Allocator) ![]const EncodedISeq {
+pub const all_features = core_features ++ test_features;
+
+pub const features = core_features ++ if (primitive.test_builtins) test_features else [_]Feature{};
+
+/// Compile builtin features into `Runtime`-free `EncodedISeq`s in `alloc`.
+pub fn compileFeatures(alloc: std.mem.Allocator, feat_list: []const Feature, prims: []const primitive.Builtin) ![]const EncodedISeq {
     var scratch_arena = std.heap.ArenaAllocator.init(alloc);
     defer scratch_arena.deinit();
     const scratch = scratch_arena.allocator();
@@ -85,8 +89,8 @@ pub fn compile(alloc: std.mem.Allocator) ![]const EncodedISeq {
     var funcs: std.ArrayList(*Function) = .empty;
     var map: Function.ClassTable = .empty;
 
-    for (features) |feature| {
-        const func = try function_mod.compileBuiltinScope(scratch, feature.file, feature.source);
+    for (feat_list) |feature| {
+        const func = try function_mod.compileBuiltinScopeWithPrimitives(scratch, feature.file, feature.source, prims);
         try func.gatherMethods(scratch, &map);
         try funcs.append(scratch, func);
     }
@@ -108,6 +112,10 @@ pub fn compile(alloc: std.mem.Allocator) ![]const EncodedISeq {
     return encoded;
 }
 
+pub fn compile(alloc: std.mem.Allocator) ![]const EncodedISeq {
+    return compileFeatures(alloc, &features, &primitive.table);
+}
+
 pub fn loadEncoded(alloc: std.mem.Allocator, vm: *VM, encoded: []const EncodedISeq) !void {
     const scope = vm.rt.newScope();
     defer scope.release();
@@ -125,7 +133,9 @@ pub fn loadEncoded(alloc: std.mem.Allocator, vm: *VM, encoded: []const EncodedIS
     for (iseqs) |iseq| vm_interp.link(vm.rt, iseq.get().cast(RISeq));
 }
 
-pub fn load(vm: *VM) !void {
+pub const iseq_binary = @import("iseq_binary.zig");
+
+pub fn load(vm: *VM, precompiled_bytes: []const u8) !void {
     // Nothing allocated here outlives the load, so it all goes at once. The page
     // allocator rather than the caller's: a checking one would find nothing to
     // report under an arena, and only pay for stack traces.
@@ -133,7 +143,7 @@ pub fn load(vm: *VM) !void {
     defer arena.deinit();
     const alloc = arena.allocator();
 
-    const encoded = try compile(alloc);
+    const encoded = try iseq_binary.deserialize(alloc, precompiled_bytes);
     try loadEncoded(alloc, vm, encoded);
 }
 

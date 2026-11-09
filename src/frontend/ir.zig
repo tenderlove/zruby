@@ -862,7 +862,7 @@ pub const Instruction = union(InstructionName) {
 
             // A leaf primitive is assumed to touch everything a call can, except
             // that it never runs Ruby and so leaves the register file alone.
-            .invokebuiltin => |x| if (primitive.table[x.index].reenters) .Any else .{
+            .invokebuiltin => |x| if (primitive.all_table[x.index].reenters) .Any else .{
                 .read = .Any,
                 .write = effect.AbstractHeap.Any.exclude(.Reenter),
             },

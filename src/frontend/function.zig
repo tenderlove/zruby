@@ -4166,6 +4166,10 @@ pub fn compileBuiltinScope(allocator: std.mem.Allocator, file: []const u8, code:
     return compileScopeInner(allocator, file, code, &primitive.table);
 }
 
+pub fn compileBuiltinScopeWithPrimitives(allocator: std.mem.Allocator, file: []const u8, code: []const u8, prims: []const primitive.Builtin) !*Function {
+    return compileScopeInner(allocator, file, code, prims);
+}
+
 /// Like `compileScope`, as a program is compiled when the builtins can't be redefined.
 pub fn compileSealedScope(allocator: std.mem.Allocator, file: []const u8, code: []const u8) !*Function {
     return compileScopeOptions(allocator, file, code, null, true);

@@ -300,7 +300,7 @@ fn transfer(insn: *Insn, types: []const TypeSet, returns: ReturnTable, bind: Bin
         .newrange => TypeSet.top.withExactClass("Range"),
         .loadrootcbase => .initOne(.class),
         // The interpreter dispatches on this same table.
-        .invokebuiltin => |x| primitive.table[x.index].returns,
+        .invokebuiltin => |x| primitive.all_table[x.index].returns,
 
         .phi => |p| {
             var set: TypeSet = .bottom;

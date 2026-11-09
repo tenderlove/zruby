@@ -15,6 +15,7 @@ const RtError = runtime.Error;
 const Compiler = @import("frontend/compiler.zig").Compiler;
 const Function = @import("frontend/function.zig").Function;
 const builtins = @import("builtins.zig");
+const builtins_data = @import("builtins_data");
 const Gc = @import("gc.zig").Gc;
 const Heap = @import("heap.zig").Heap;
 const handle = @import("handle.zig");
@@ -40,7 +41,6 @@ pub const Process = struct {
     pub fn initWithOptions(mem: std.mem.Allocator, options: Options) !*Process {
         if (!@import("builtin").is_test) @compileError("use initWithEnviron outside tests");
         const gc = try Gc.init(mem);
-        errdefer gc.deinit(mem);
         return initWithEnvironAndGc(mem, std.testing.io, std.testing.environ, gc, options);
     }
 
@@ -51,8 +51,6 @@ pub const Process = struct {
 
     pub fn initWithEnviron(mem: std.mem.Allocator, io: std.Io, environ: std.process.Environ) !*Process {
         const gc = try Gc.init(mem);
-        errdefer gc.deinit(mem);
-
         return initWithEnvironAndGc(mem, io, environ, gc, .{});
     }
 
@@ -60,7 +58,10 @@ pub const Process = struct {
         const self = try mem.create(Process);
         errdefer mem.destroy(self);
 
-        const heap = try Heap.init(mem, gc);
+        const heap = Heap.init(mem, gc) catch |err| {
+            gc.deinit(mem);
+            return err;
+        };
         errdefer heap.deinit(mem);
 
         const rt = try Runtime.init(mem, heap);
@@ -76,7 +77,9 @@ pub const Process = struct {
 
         gc.register(vm);
 
-        try builtins.load(vm);
+        const primitive = @import("primitive.zig");
+        const data = if (primitive.test_builtins) builtins_data.test_data else builtins_data.release_data;
+        try builtins.load(vm, data);
         vm.rt.booting = false;
         return self;
     }
