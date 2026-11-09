@@ -7,8 +7,20 @@ on:
 
 jobs:
   test:
+    name: test (${{ matrix.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ReleaseSafe
+            flags: -Doptimize=ReleaseSafe
+            btest: true
+          - name: Debug
+            flags: -Doptimize=Debug
+          - name: gc-stress
+            flags: -Doptimize=ReleaseSafe -Dgc-stress
     steps:
       - uses: actions/checkout@v4
         with:
@@ -20,5 +32,6 @@ jobs:
         with:
           ruby-version: "3.4"
       - run: zig version
-      - run: zig build test -Doptimize=ReleaseSafe
-      - run: zig build btest -Doptimize=ReleaseSafe
+      - run: zig build test ${{ matrix.flags }}
+      - if: matrix.btest
+        run: zig build btest ${{ matrix.flags }}
