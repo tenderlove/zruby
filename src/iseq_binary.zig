@@ -7,7 +7,11 @@ const Origins = vm_interp.Origins;
 const CatchEntry = @import("iseq.zig").CatchEntry;
 const CallInfoEntry = vm_interp.CallInfoEntry;
 const CallInfo = @import("iseq.zig").CallInfo;
-const Runtime = @import("runtime.zig").Runtime;
+const runtime = @import("runtime.zig");
+const Runtime = runtime.Runtime;
+const handle = @import("handle.zig");
+const Scope = handle.Scope;
+const Ref = handle.Ref;
 const Value = @import("value.zig").Value;
 const SymbolId = @import("symbol.zig").SymbolId;
 const RISeq = @import("iseq.zig").RISeq;
@@ -665,16 +669,16 @@ pub fn deserialize(alloc: std.mem.Allocator, raw_bytes: []const u8) DeserializeE
 }
 
 /// Materialize a serialized bytecode image into heap `RISeq` cells on `rt`.
-/// Returns the array of root instruction sequences.
-pub fn load(alloc: std.mem.Allocator, rt: *Runtime, bytes: []const u8) ![]Value {
+/// Returns the array of root instruction sequences, held in `scope`.
+pub fn load(alloc: std.mem.Allocator, rt: *Runtime, scope: *Scope, bytes: []const u8) ![]Ref {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const scratch = arena.allocator();
 
     const roots = try deserialize(scratch, bytes);
-    const iseqs = try alloc.alloc(Value, roots.len);
+    const iseqs = try alloc.alloc(Ref, roots.len);
     for (roots, iseqs) |root, *slot| {
-        slot.* = try vm_interp.loadISeq(alloc, rt, root);
+        slot.* = scope.holdRef(try vm_interp.loadISeq(alloc, rt, root));
     }
     return iseqs;
 }
@@ -704,9 +708,12 @@ test "iseq_binary dump and deserialize single script" {
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
-    const val = try vm_interp.loadISeq(mem, vm.runtime(), roots[0]);
-    vm_interp.link(vm.runtime(), val.cast(RISeq));
-    const result = try vm.eval(val);
+    const scope = vm.newScope();
+    defer scope.release();
+
+    const val = scope.holdRef(try vm_interp.loadISeq(mem, vm.runtime(), roots[0]));
+    vm_interp.link(vm.runtime(), val.get().cast(RISeq));
+    const result = try vm.eval(val.get());
     try testing.expectEqual(42, result.toInt());
 }
 
@@ -727,15 +734,18 @@ test "iseq_binary round-trip with multiple roots and literals" {
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
-    const iseq_vals = try load(mem, vm.runtime(), bytes);
-    defer mem.free(iseq_vals);
-    try testing.expectEqual(2, iseq_vals.len);
+    var scope = vm.newScope();
+    defer scope.release();
 
-    _ = try vm.eval(iseq_vals[0]);
-    vm_interp.link(vm.runtime(), iseq_vals[0].cast(RISeq));
+    const iseq_refs = try load(mem, vm.runtime(), &scope, bytes);
+    defer mem.free(iseq_refs);
+    try testing.expectEqual(2, iseq_refs.len);
 
-    const result = try vm.eval(iseq_vals[1]);
-    vm_interp.link(vm.runtime(), iseq_vals[1].cast(RISeq));
+    _ = try vm.eval(iseq_refs[0].get());
+    vm_interp.link(vm.runtime(), iseq_refs[0].get().cast(RISeq));
+
+    const result = try vm.eval(iseq_refs[1].get());
+    vm_interp.link(vm.runtime(), iseq_refs[1].get().cast(RISeq));
 
     try testing.expectEqualStrings("baz", vm.runtime().id2name(result.toSymbolId()));
 }
