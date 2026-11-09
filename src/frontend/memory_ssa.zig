@@ -571,6 +571,8 @@ pub const DSE = struct {
                 .element => continue,
             };
 
+            if (killed.items.len == 0) continue;
+
             // Loads will observe values, so we need to remove them from the
             // killed set.
             if (loadAddress(insn)) |l_addr| {
@@ -629,10 +631,21 @@ pub const DSE = struct {
     }
 
     pub fn run(mem: std.mem.Allocator, rpo: []const *BasicBlock) !usize {
+        var has_store = false;
         var max_block: u64 = 0;
         for (rpo) |bb| {
             max_block = @max(max_block, bb.name);
+            if (!has_store) {
+                var it = bb.instructionIter(.{});
+                while (it.next()) |insn| {
+                    if (insn.alias == null and if (storeTarget(insn)) |t| t == .slot else false) {
+                        has_store = true;
+                        break;
+                    }
+                }
+            }
         }
+        if (!has_store) return 0;
 
         const in_sets = try mem.alloc(AddrSet, max_block + 1);
         @memset(in_sets, .empty);
@@ -679,6 +692,17 @@ pub const DSE = struct {
         return removed;
     }
 };
+
+/// Whether any live instruction in `blocks` is a modeled load.
+pub fn hasLoad(blocks: []const *BasicBlock) bool {
+    for (blocks) |bb| {
+        var it = bb.instructionIter(.{});
+        while (it.next()) |insn| {
+            if (insn.alias == null and loadAddress(insn) != null) return true;
+        }
+    }
+    return false;
+}
 
 /// Forwarding pass over loads: `getlocal`, `getiv`, and `get_global`.
 pub fn eliminateRedundantLoads(

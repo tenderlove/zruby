@@ -1699,6 +1699,10 @@ fn resolveSSA(mem: std.mem.Allocator, func: *Function, built: Function.Intervals
 
     var out = LirAssembler.init(layout, frame, arena, stubs.items, save_sets, func.children);
     defer out.deinit(mem);
+    const est_insns = (func.insn_count -| 16) / 2;
+    try out.insns.ensureTotalCapacity(mem, est_insns);
+    try out.origins.ensureTotalCapacity(mem, est_insns);
+    if (check) try out.symbols.ensureTotalCapacity(mem, est_insns);
     const fusion = try Fusion.plan(arena, func.blocks, func.insn_count);
 
     const ends = try mem.alloc(usize, func.blocks.len);

@@ -391,21 +391,25 @@ pub const Function = struct {
         for (rpo_blocks) |bb| {
             var it = bb.instructionIter(.{});
             while (it.next()) |insn| {
-                if (insn.isCritical()) try worklist.append(mem, insn);
+                if (insn.isCritical()) {
+                    marked.set(insn.id);
+                    try worklist.append(mem, insn);
+                }
             }
         }
 
         // Traverse the worklist marking operands
         while (worklist.pop()) |insn| {
-            if (marked.isSet(insn.id)) continue;
-            marked.set(insn.id);
-
             // Phi aliases shouldn't be referred to anymore
             std.debug.assert(!insn.isPhi() or insn.alias == null);
 
             var opiter = insn.data.inputIter();
             while (opiter.next()) |op| {
-                try worklist.append(mem, op.resolve());
+                const resolved = op.resolve();
+                if (!marked.isSet(resolved.id)) {
+                    marked.set(resolved.id);
+                    try worklist.append(mem, resolved);
+                }
             }
         }
 
@@ -599,11 +603,11 @@ pub const Function = struct {
             var dom = try dominators.build(mem, order);
             defer dom.deinit(mem);
 
-            const forwarded = blk: {
+            const forwarded: usize = if (memory_ssa.hasLoad(rpo)) blk: {
                 var mssa = try memory_ssa.build(mem, order, insn_count);
                 defer mssa.deinit();
                 break :blk try memory_ssa.eliminateRedundantLoads(mem, rpo, &mssa.table, &dom);
-            };
+            } else 0;
             if (forwarded > 0) Scope.resolveAllOperands(rpo);
 
             const stores_removed = try heap_ssa.eliminateDeadStores(mem, rpo, insn_count);
@@ -840,8 +844,8 @@ pub const Function = struct {
     }
 
     fn inlineOne(self: *Function, map: *const ClassTable, nesting: []const u8) !bool {
-        const types = try type_lattice.analyze(self.mem, self.blocks, self.insn_count, type_lattice.builtin_return_types, .{ .trusted = self.trusted, .sealed = self.sealed });
-        defer self.mem.free(types);
+        var types: ?[]const TypeSet = null;
+        defer if (types) |t| self.mem.free(t);
 
         for (self.blocks) |bb| {
             if (bb.handler != null) continue; // TODO: site inside begin / rescue
@@ -849,7 +853,7 @@ pub const Function = struct {
             while (it.next()) |insn| {
                 switch (insn.data) {
                     .call => |c| {
-                        const callee = self.findCallee(map, nesting, insn, types) orelse continue;
+                        const callee = (try self.findCallee(map, nesting, insn, &types)) orelse continue;
                         try self.splice(bb, insn, callee, .{ .self = c.recv, .args = c.params, .block = c.block });
                         try self.adoptOrder();
                     },
@@ -1182,31 +1186,27 @@ pub const Function = struct {
     /// rewrite), for lowering: one dispatch fewer on the way out of a branch.
     pub fn duplicateReturns(self: *Function) !void {
         var changed = false;
-        while (true) {
+        while (try cleanPass(self.mem, self.blocks, self.insn_count, true)) {
             const rpo = (try reversePostOrder(self.mem, self.head, self.block_names)).numbered.blocks;
-            const again = try cleanPass(self.mem, rpo, self.insn_count, true);
-            if (!again) {
-                if (changed) {
-                    self.mem.free(self.blocks);
-                    self.blocks = rpo;
-                    self.block_names = rpo.len;
-                } else self.mem.free(rpo);
-                // A block left with one way in has phis that are copies of their input.
-                for (self.blocks) |bb| {
-                    if (bb.predecessors.items.len != 1) continue;
-                    var phis = bb.phiIter();
-                    while (phis.next()) |phi| {
-                        phi.alias = phi.data.phi.params.items[0].resolve();
-                        bb.removeInstruction(self.mem, phi);
-                    }
-                }
-                // Register allocation has to see the values folded-away phis stood for.
-                Scope.resolveAllOperands(self.blocks);
-                self.insn_count = try numberInsns(self.blocks);
-                return;
-            }
-            self.mem.free(rpo);
+            self.mem.free(self.blocks);
+            self.blocks = rpo;
+            self.block_names = rpo.len;
             changed = true;
+        }
+        // A block left with one way in has phis that are copies of their input.
+        for (self.blocks) |bb| {
+            if (bb.predecessors.items.len != 1) continue;
+            var phis = bb.phiIter();
+            while (phis.next()) |phi| {
+                phi.alias = phi.data.phi.params.items[0].resolve();
+                bb.removeInstruction(self.mem, phi);
+                changed = true;
+            }
+        }
+        if (changed) {
+            // Register allocation has to see the values folded-away phis stood for.
+            Scope.resolveAllOperands(self.blocks);
+            self.insn_count = try numberInsns(self.blocks);
         }
     }
 
@@ -1264,7 +1264,8 @@ pub const Function = struct {
     const max_inline_blocks = 64;
 
     /// The method `insn` statically reaches, if it's one we can splice in.
-    fn findCallee(self: *Function, map: *const ClassTable, nesting: []const u8, insn: *Insn, types: []const TypeSet) ?*Function {
+    fn findCallee(self: *Function, map: *const ClassTable, nesting: []const u8, insn: *Insn, types_slot: *?[]const TypeSet) !?*Function {
+        if (map.count() == 0) return null;
         const call = insn.data.call;
         const f = call.flags;
         // A `dispatch` site wants whatever the receiver's class defines, which no
@@ -1277,6 +1278,11 @@ pub const Function = struct {
             if (made.data != .makeblock or breaks(made.data.makeblock.func)) return null;
         }
 
+        const types = types_slot.* orelse blk: {
+            const t = try type_lattice.analyze(self.mem, self.blocks, self.insn_count, type_lattice.builtin_return_types, .{ .trusted = self.trusted, .sealed = self.sealed });
+            types_slot.* = t;
+            break :blk t;
+        };
         const class_name = types[call.recv.resolve().id].className() orelse return null;
         const methods = map.get(class_name) orelse return null;
         const callee = methods.get(call.name) orelse return null;
@@ -1713,6 +1719,9 @@ pub const Function = struct {
             }
         }
 
+        for (block_infos) |*bi| bi.kill_set.toggleAll();
+        defer for (block_infos) |*bi| bi.kill_set.toggleAll();
+
         var changed: bool = true;
 
         var block_live = try BitMap.initEmpty(mem, insn_count);
@@ -1720,7 +1729,10 @@ pub const Function = struct {
 
         while (changed) {
             changed = false;
-            for (rpo) |block| {
+            var rpo_idx = rpo.len;
+            while (rpo_idx > 0) {
+                rpo_idx -= 1;
+                const block = rpo[rpo_idx];
                 const bi = &block_infos[block.name];
                 block_live.unsetAll();
 
@@ -1739,12 +1751,8 @@ pub const Function = struct {
                     }
                 }
                 block_live.setUnion(bi.gen_set);
+                block_live.setIntersection(bi.kill_set);
 
-                var not_kill = try bi.kill_set.clone(mem);
-                defer not_kill.deinit(mem);
-                not_kill.toggleAll();
-
-                block_live.setIntersection(not_kill);
                 if (!bi.live_in.eql(block_live)) {
                     changed = true;
                     // Replace block live_in with block_live
@@ -2506,12 +2514,12 @@ test "next jumps to the loop header" {
 // Array/String/Hash, because a fixnum has no object header to carry a layout.
 /// What `findCallee` returns for the first call named `name` in `caller`.
 fn testFindCallee(mem: std.mem.Allocator, map: *const Function.ClassTable, nesting: []const u8, caller: *Function, name: []const u8) !?*Function {
-    const types = try type_lattice.analyze(mem, caller.blocks, caller.insn_count, type_lattice.builtin_return_types, .{ .trusted = caller.trusted, .sealed = caller.sealed });
-    defer mem.free(types);
+    var types: ?[]const TypeSet = try type_lattice.analyze(mem, caller.blocks, caller.insn_count, type_lattice.builtin_return_types, .{ .trusted = caller.trusted, .sealed = caller.sealed });
+    defer if (types) |t| mem.free(t);
     for (caller.blocks) |bb| {
         var it = bb.instructionIter(.{});
         while (it.next()) |insn| {
-            if (insn.data == .call and std.mem.eql(u8, insn.data.call.name, name)) return caller.findCallee(map, nesting, insn, types);
+            if (insn.data == .call and std.mem.eql(u8, insn.data.call.name, name)) return caller.findCallee(map, nesting, insn, &types);
         }
     }
     return error.TestUnexpectedResult;

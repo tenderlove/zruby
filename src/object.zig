@@ -237,20 +237,25 @@ pub const TypeSet = struct {
         return if (known == .exact) known.exact else null;
     }
 
-    /// The one builtin class every atom belongs to, if there is one. A class nothing
-    /// can subclass is exact.
     fn atomClass(self: TypeSet) ?Class {
-        if (self.isBottom()) return null;
-        var name: ?[]const u8 = null;
-        var final = true;
-        var it = self.atoms.iterator();
-        while (it.next()) |a| {
-            const this = a.className() orelse return null;
-            if (name) |n| if (!std.mem.eql(u8, n, this)) return null;
-            name = this;
-            final = final and a.isFinal();
-        }
-        return if (final) .{ .exact = name.? } else .{ .inexact = name.? };
+        return switch (self.atoms.bits.mask) {
+            Atoms.initOne(.fixnum).bits.mask,
+            Atoms.initOne(.bignum).bits.mask,
+            Atoms.initMany(&.{ .fixnum, .bignum }).bits.mask,
+            => .{ .exact = "Integer" },
+            Atoms.initOne(.flonum).bits.mask,
+            Atoms.initOne(.heap_float).bits.mask,
+            Atoms.initMany(&.{ .flonum, .heap_float }).bits.mask,
+            => .{ .exact = "Float" },
+            Atoms.initOne(.symbol).bits.mask => .{ .exact = "Symbol" },
+            Atoms.initOne(.nil).bits.mask => .{ .exact = "NilClass" },
+            Atoms.initOne(.true_).bits.mask => .{ .exact = "TrueClass" },
+            Atoms.initOne(.false_).bits.mask => .{ .exact = "FalseClass" },
+            Atoms.initOne(.string).bits.mask => .{ .inexact = "String" },
+            Atoms.initOne(.array).bits.mask => .{ .inexact = "Array" },
+            Atoms.initOne(.hash).bits.mask => .{ .inexact = "Hash" },
+            else => null,
+        };
     }
 
     /// Widening: the dataflow join, used where two paths merge.

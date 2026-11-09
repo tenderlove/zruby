@@ -21,11 +21,7 @@ pub fn envDefinitelyAssigned(mem: std.mem.Allocator, rpo: []const *BasicBlock, d
     var own: OwnEnv = .{ .mem = mem };
     defer own.memo.deinit(mem);
 
-    var index: std.AutoHashMapUnmanaged(*BasicBlock, usize) = .empty;
-    defer index.deinit(mem);
-    for (rpo, 0..) |bb, i| try index.put(mem, bb, i);
-
-    const nslots = try slotCount(mem, rpo, &own);
+    const nslots = try slotCount(rpo, &own);
     if (nslots == 0) return;
 
     const in = try mem.alloc(BitSet, rpo.len);
@@ -196,10 +192,27 @@ pub const OwnEnv = struct {
     }
 };
 
-fn slotCount(mem: std.mem.Allocator, rpo: []const *BasicBlock, own: *OwnEnv) Error!usize {
+fn maxOuterRead(func: *Function, depth: u16) usize {
     var n: usize = 0;
-    var reads = try BitSet.initEmpty(mem, std.math.maxInt(u16) + 1);
-    defer reads.deinit(mem);
+    for (func.blocks) |bb| {
+        var it = bb.instructionIter(.{});
+        while (it.next()) |insn| {
+            if (insn.alias != null) continue;
+            switch (insn.data) {
+                .getlocal => |x| {
+                    const ep = x.ep.resolve();
+                    if (ep.data == .get_ep and ep.data.get_ep.depth == depth) n = @max(n, x.offset + 1);
+                },
+                .makeblock => |m| n = @max(n, maxOuterRead(m.func, depth + 1)),
+                else => {},
+            }
+        }
+    }
+    return n;
+}
+
+fn slotCount(rpo: []const *BasicBlock, own: *OwnEnv) Error!usize {
+    var n: usize = 0;
     for (rpo) |bb| {
         var it = bb.instructionIter(.{});
         while (it.next()) |insn| {
@@ -211,12 +224,11 @@ fn slotCount(mem: std.mem.Allocator, rpo: []const *BasicBlock, own: *OwnEnv) Err
                 .setlocal => |x| if (try own.is(x.ep)) {
                     n = @max(n, x.offset + 1);
                 },
-                .makeblock => |m| try outerReads(mem, m.func, 1, &reads),
+                .makeblock => |m| n = @max(n, maxOuterRead(m.func, 1)),
                 else => {},
             }
         }
     }
-    if (reads.findLastSet()) |last| n = @max(n, last + 1);
     return n;
 }
 

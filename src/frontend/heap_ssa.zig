@@ -108,6 +108,19 @@ pub fn analyze(mem: std.mem.Allocator, blocks: []const *BasicBlock, insn_count: 
 /// the number removed; the caller's DCE then reclaims the orphaned allocations
 /// and everything that only fed them.
 pub fn eliminateDeadStores(mem: std.mem.Allocator, blocks: []const *BasicBlock, insn_count: u64) !usize {
+    var has_alloc = false;
+    var has_store = false;
+    for (blocks) |bb| {
+        var it = bb.instructionIter(.{});
+        while (it.next()) |insn| {
+            if (isAllocationSite(insn)) has_alloc = true;
+            if (insn.data == .aset or insn.data == .hset) has_store = true;
+            if (has_alloc and has_store) break;
+        }
+        if (has_alloc and has_store) break;
+    }
+    if (!has_alloc or !has_store) return 0;
+
     var analysis = try analyze(mem, blocks, insn_count);
     defer analysis.deinit(mem);
 
