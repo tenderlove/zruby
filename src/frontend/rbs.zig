@@ -46,7 +46,7 @@ pub fn read(arena: std.mem.Allocator, comments: []const []const u8, shape: Shape
         const body = if (text.len > 0 and text[0] == '#') text[1..] else continue;
         const trimmed = std.mem.trimStart(u8, body, " \t");
         if (tagLock(trimmed)) |tagged| {
-            if (@intFromEnum(tagged) > @intFromEnum(lock)) lock = tagged;
+            if (@backingInt(tagged) > @backingInt(lock)) lock = tagged;
             continue;
         }
         // Prose stays prose: only a line that starts like an annotation is parsed, and

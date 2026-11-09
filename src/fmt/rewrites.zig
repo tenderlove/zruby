@@ -1940,7 +1940,6 @@ fn unusedOperatorWrite(t: *Tree, node: *Node) void {
     t.changed(node);
 }
 
-
 const comparisons = [_][]const u8{ "==", "!=", "<", ">", "<=", ">=", "===", "eql?", "equal?" };
 
 /// `a < b ? true : false` → `a < b`; `false : true` → `!(a < b)`.

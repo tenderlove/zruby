@@ -409,7 +409,7 @@ fn dumpSymbols(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ)
     const w = &fw.interface;
     const symbols = &proc.runtime().symbols;
     for (0..symbols.count()) |i| {
-        try w.writeAll(symbols.nameOf(@enumFromInt(i)));
+        try w.writeAll(symbols.nameOf(@fromBackingInt(@intCast(i))));
         try w.writeAll("\n");
     }
     try w.flush();
@@ -726,7 +726,6 @@ fn showUncaught(w: *std.Io.Writer, exc: Value, syms: *SymbolTable, path: []const
 /// One backtrace frame, CRuby-style: `file:line:in 'name'`. `iseq_v`/`pc_v`/`node_v`
 /// are a triple from the exception's captured snapshot; `node_v` is the Prism node id
 /// the pc came from (0 for none), kept for a future column-accurate error diagram.
-
 /// One sentence per way `VM.eval` can give up, so hitting a limit of the VM reads as a
 /// limit and not as a Zig stack trace. Exhaustive on purpose: a new `VM.Error` case
 /// should not compile until it has a sentence here.

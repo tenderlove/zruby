@@ -263,7 +263,7 @@ const Dumper = struct {
             .us_ascii => Value.qfalse,
             .utf_8 => Value.qtrue,
             else => blk: {
-                const idx: usize = @intFromEnum(enc_idx);
+                const idx: usize = @backingInt(enc_idx);
                 const existing = self.enc_strs.ptr().slice()[idx];
                 if (!existing.isNil()) break :blk existing;
                 const str = try RString.initIn(self.rt, encoding.name(enc_idx), self.rt.cString, .ascii_8bit);

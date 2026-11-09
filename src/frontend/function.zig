@@ -1362,11 +1362,25 @@ pub const Function = struct {
                 };
                 switch (insn.data) {
                     // Read the frame they run in: its parameters or specials.
-                    .escape_env, .escape_block, .param_layout, .param_given, .gather_rest,
-                    .get_cbase, .getbackref, .getexception, .setexception, .defined, .alias,
+                    .escape_env,
+                    .escape_block,
+                    .param_layout,
+                    .param_given,
+                    .gather_rest,
+                    .get_cbase,
+                    .getbackref,
+                    .getexception,
+                    .setexception,
+                    .defined,
+                    .alias,
                     => return false,
                     // Define things, or need a child function.
-                    .define_method, .definesmethod, .define_module, .define_class, .define_sclass, .makeblock,
+                    .define_method,
+                    .definesmethod,
+                    .define_module,
+                    .define_class,
+                    .define_sclass,
+                    .makeblock,
                     => return false,
                     .leave => returns += 1,
                     .throw => |t| switch (t.kind) {
@@ -1376,14 +1390,7 @@ pub const Function = struct {
                     },
                     .call => |c| if (c.flags.super or c.flags.has_forward) return false,
                     // Frame reads the splice replaces, and ordinary instructions.
-                    .alen, .aset, .aget, .hset, .hget, .cset, .cget, .eql, .checkblock, .blockself, .invokeblock, .invokebuiltin,
-                    .add, .sub, .mul, .div, .saturating_add, .fixsign, .getparam, .get_ep, .getlocal, .setlocal, .get_global, .set_global,
-                    .getiv, .setiv, .setclassiv, .get_constant, .set_constant, .loadi, .loadfloat, .loadstr, .loadbig,
-                    .loadencoding, .loadregexp, .toregexp, .dup, .anytostring, .concatstring, .loadsym,
-                    .loadnil, .loadtrue, .loadfalse, .loadfrozencore, .loadrootcbase, .loadcref, .loadblock, .block_given,
-                    .new_hash, .new_array, .newrange, .phi, .tst, .istype, .guardtype, .demote, .checktype, .checkcmp, .checkdecl,
-                    .gte, .gt, .lte, .lt, .not, .intern, .jump, .cond, .getclassiv
-                    => {},
+                    .alen, .aset, .aget, .hset, .hget, .cset, .cget, .eql, .checkblock, .blockself, .invokeblock, .invokebuiltin, .add, .sub, .mul, .div, .saturating_add, .fixsign, .getparam, .get_ep, .getlocal, .setlocal, .get_global, .set_global, .getiv, .setiv, .setclassiv, .get_constant, .set_constant, .loadi, .loadfloat, .loadstr, .loadbig, .loadencoding, .loadregexp, .toregexp, .dup, .anytostring, .concatstring, .loadsym, .loadnil, .loadtrue, .loadfalse, .loadfrozencore, .loadrootcbase, .loadcref, .loadblock, .block_given, .new_hash, .new_array, .newrange, .phi, .tst, .istype, .guardtype, .demote, .checktype, .checkcmp, .checkdecl, .gte, .gt, .lte, .lt, .not, .intern, .jump, .cond, .getclassiv => {},
                 }
             }
         }
@@ -1450,7 +1457,7 @@ pub const Function = struct {
         for (self.blocks) |bb| {
             var insni = bb.instructionIter(.{});
             while (insni.next()) |insn| {
-                switch(insn.data) {
+                switch (insn.data) {
                     .define_module => |node| {
                         const alloc = self.arena.allocator();
                         const nn = if (parent) |n|
@@ -1480,7 +1487,7 @@ pub const Function = struct {
                             try entry.value_ptr.*.put(mem, node.name, node.func);
                         }
                     },
-                    else => {}
+                    else => {},
                 }
             }
         }

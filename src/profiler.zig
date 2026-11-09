@@ -451,11 +451,11 @@ const Firefox = struct {
     }
 
     fn recolored(f: *Firefox, stack: u32, category: Category) !u32 {
-        const key = @as(u64, stack) * 8 + @intFromEnum(category);
+        const key = @as(u64, stack) * 8 + @backingInt(category);
         if (f.recolored_stacks.get(key)) |s| return s;
 
         const frame = f.stack_frame.items[stack];
-        const frame_key = @as(u64, frame) * 8 + @intFromEnum(category);
+        const frame_key = @as(u64, frame) * 8 + @backingInt(category);
         const new_frame = f.recolored_frames.get(frame_key) orelse nf: {
             try f.frame_func.append(f.mem, f.frame_func.items[frame]);
             try f.frame_line.append(f.mem, f.frame_line.items[frame]);
@@ -696,7 +696,7 @@ const Firefox = struct {
         try jw.objectField("phase");
         try repeat(jw, markers.items.len, marker_interval);
         try jw.objectField("category");
-        try repeat(jw, markers.items.len, @intFromEnum(Category.gc));
+        try repeat(jw, markers.items.len, @backingInt(Category.gc));
         try jw.objectField("length");
         try jw.write(markers.items.len);
         try jw.endObject();
@@ -842,7 +842,7 @@ const marker_interval = 1;
 
 fn writeCategories(jw: *std.json.Stringify, cats: []const Category) !void {
     try jw.beginArray();
-    for (cats) |c| try jw.write(@intFromEnum(c));
+    for (cats) |c| try jw.write(@backingInt(c));
     try jw.endArray();
 }
 
@@ -855,7 +855,6 @@ fn repeat(jw: *std.json.Stringify, n: usize, value: anytype) !void {
 fn nsToMs(ns: u64) f64 {
     return @as(f64, @floatFromInt(ns)) / std.time.ns_per_ms;
 }
-
 
 fn monotonicNs() u64 {
     var ts: std.c.timespec = undefined;
@@ -937,7 +936,7 @@ test "ZRuby::Profiler.run returns a Firefox profile whose samples resolve to the
     const p = parsed.value;
 
     try testing.expectEqual(28, p.meta.version);
-    try testing.expectEqualStrings("Ruby", p.meta.categories[@intFromEnum(Category.ruby)].name);
+    try testing.expectEqualStrings("Ruby", p.meta.categories[@backingInt(Category.ruby)].name);
     try testing.expectEqual(1, p.threads.len);
     const main = p.threads[0];
     try testing.expect(main.isMainThread);

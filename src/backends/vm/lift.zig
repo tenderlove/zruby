@@ -531,7 +531,7 @@ const Lifter = struct {
         const demoted = try self.scope.pushDemote(recv);
         const defs = self.hir_blocks[b].defs.items;
         for (self.vars) |v| {
-            const i = @intFromEnum(v);
+            const i = @backingInt(v);
             if (i >= defs.len) continue;
             const def = defs[i] orelse continue;
             if (def.resolve() == recv) try self.writeVar(b, v, demoted);

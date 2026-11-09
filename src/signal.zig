@@ -46,7 +46,7 @@ pub var pending: [nsig]std.atomic.Value(u32) = @splat(.init(0));
 var target = std.atomic.Value(?*Runtime).init(null);
 
 fn handle(sig: SIG) callconv(.c) void {
-    const n: usize = @intFromEnum(sig);
+    const n: usize = @backingInt(sig);
     const rt = target.load(.acquire) orelse return;
     if (n >= nsig) return;
     // Counted before the request, so whoever sees the request finds the count.
@@ -75,14 +75,16 @@ pub fn release(rt: *Runtime) void {
 /// signals the OS will not let go of (KILL, STOP).
 fn install(signo: usize, kind: Disposition) error{InvalidSignal}!std.posix.Sigaction {
     const act: std.posix.Sigaction = .{
-        .handler = .{ .handler = switch (kind) {
-            .ruby => handle,
-            .ignore, .ignore_nil => SIG.IGN,
-            // "DEFAULT" is the OS default until Ruby's own defaults (raising
-            // `Interrupt` and `SignalException`) exist.
-            .default, .system_default => SIG.DFL,
-            .untouched => unreachable,
-        } },
+        .handler = .{
+            .handler = switch (kind) {
+                .ruby => handle,
+                .ignore, .ignore_nil => SIG.IGN,
+                // "DEFAULT" is the OS default until Ruby's own defaults (raising
+                // `Interrupt` and `SignalException`) exist.
+                .default, .system_default => SIG.DFL,
+                .untouched => unreachable,
+            },
+        },
         .mask = std.posix.sigemptyset(),
         // Blocking `read`s and `write`s resume; `kevent` and `epoll_wait` return `EINTR`, which the
         // reactor already treats as a wakeup with nothing ready.
@@ -93,13 +95,13 @@ fn install(signo: usize, kind: Disposition) error{InvalidSignal}!std.posix.Sigac
 
 fn setAction(signo: usize, act: *const std.posix.Sigaction) error{InvalidSignal}!std.posix.Sigaction {
     var old: std.posix.Sigaction = undefined;
-    if (std.c.sigaction(@enumFromInt(signo), act, &old) != 0) return error.InvalidSignal;
+    if (std.c.sigaction(@fromBackingInt(@intCast(signo)), act, &old) != 0) return error.InvalidSignal;
     return old;
 }
 
 fn currentAction(signo: usize) ?std.posix.Sigaction {
     var cur: std.posix.Sigaction = undefined;
-    if (std.c.sigaction(@enumFromInt(signo), null, &cur) != 0) return null;
+    if (std.c.sigaction(@fromBackingInt(@intCast(signo)), null, &cur) != 0) return null;
     return cur;
 }
 
@@ -109,12 +111,12 @@ const Name = struct { name: []const u8, signo: u32 };
 /// platform has.
 const names: []const Name = blk: {
     const order = [_][]const u8{
-        "EXIT",   "HUP",  "INT",   "QUIT",  "ILL",     "TRAP",  "IOT",   "ABRT",
-        "EMT",    "FPE",  "KILL",  "BUS",   "SEGV",    "SYS",   "PIPE",  "ALRM",
-        "TERM",   "URG",  "STOP",  "TSTP",  "CONT",    "CHLD",  "CLD",   "TTIN",
-        "TTOU",   "IO",   "XCPU",  "XFSZ",  "VTALRM",  "PROF",  "WINCH", "USR1",
-        "USR2",   "LOST", "MSG",   "PWR",   "POLL",    "DANGER", "MIGRATE", "PRE",
-        "GRANT",  "RETRACT", "SOUND", "INFO",
+        "EXIT",  "HUP",     "INT",   "QUIT", "ILL",    "TRAP",   "IOT",     "ABRT",
+        "EMT",   "FPE",     "KILL",  "BUS",  "SEGV",   "SYS",    "PIPE",    "ALRM",
+        "TERM",  "URG",     "STOP",  "TSTP", "CONT",   "CHLD",   "CLD",     "TTIN",
+        "TTOU",  "IO",      "XCPU",  "XFSZ", "VTALRM", "PROF",   "WINCH",   "USR1",
+        "USR2",  "LOST",    "MSG",   "PWR",  "POLL",   "DANGER", "MIGRATE", "PRE",
+        "GRANT", "RETRACT", "SOUND", "INFO",
     };
     var out: [order.len]Name = undefined;
     var n: usize = 0;
@@ -122,9 +124,9 @@ const names: []const Name = blk: {
         const signo: ?u32 = if (std.mem.eql(u8, nm, "EXIT"))
             0
         else if (@hasField(SIG, nm))
-            @intFromEnum(@field(SIG, nm))
+            @backingInt(@field(SIG, nm))
         else if (@hasDecl(SIG, nm) and @TypeOf(@field(SIG, nm)) == SIG)
-            @intFromEnum(@field(SIG, nm))
+            @backingInt(@field(SIG, nm))
         else
             null;
         if (signo) |v| {
@@ -148,14 +150,14 @@ fn numberOf(name: []const u8) ?u32 {
 
 fn reserved(signo: usize) bool {
     inline for (.{ "SEGV", "BUS", "ILL", "FPE", "VTALRM", "PROF" }) |nm| {
-        if (@hasField(SIG, nm) and signo == @intFromEnum(@field(SIG, nm))) return true;
+        if (@hasField(SIG, nm) and signo == @backingInt(@field(SIG, nm))) return true;
     }
     return false;
 }
 
 fn rubyDefault(signo: usize) bool {
     inline for (.{ "HUP", "INT", "QUIT", "ALRM", "TERM", "USR1", "USR2", "CHLD" }) |nm| {
-        if (@hasField(SIG, nm) and signo == @intFromEnum(@field(SIG, nm))) return true;
+        if (@hasField(SIG, nm) and signo == @backingInt(@field(SIG, nm))) return true;
     }
     return false;
 }
@@ -255,7 +257,7 @@ fn previous(rt: *Runtime, signo: usize) Error!Value {
 pub fn primKill(rt: *Runtime, signo: Value, pid: Value) Error!Value {
     if (!pid.isFixnum()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(pid)});
     const p: std.c.pid_t = @intCast(pid.toInt());
-    const rc = std.c.kill(p, @enumFromInt(@as(u32, @intCast(signo.toInt()))));
+    const rc = std.c.kill(p, @fromBackingInt(@intCast(@as(u32, @intCast(signo.toInt())))));
     if (rc != 0) {
         // CRuby raises `Errno::ESRCH`/`EPERM`; the errno tag stands in until `Errno` exists.
         return rt.raisef(rt.eArgumentError, "kill failed ({s})", .{@tagName(std.c.errno(rc))});
@@ -277,8 +279,8 @@ test "trap answers the previous disposition, and a self-sent signal runs before 
     const proc = try Process.init(mem);
     defer proc.deinit(mem);
 
-    const usr1 = @intFromEnum(std.posix.SIG.USR1);
-    const usr2 = @intFromEnum(std.posix.SIG.USR2);
+    const usr1 = @backingInt(std.posix.SIG.USR1);
+    const usr2 = @backingInt(std.posix.SIG.USR2);
     const expected = try std.fmt.allocPrint(mem,
         \\[["DEFAULT", [{d}, {d}]], [Proc, "DEFAULT", "IGNORE", "SYSTEM_DEFAULT", nil, "IGNORE"], ["DEFAULT", "SYSTEM_DEFAULT"], "boom", ["INT", nil, 0, {d}]]
     , .{ usr1, usr1, usr2 });

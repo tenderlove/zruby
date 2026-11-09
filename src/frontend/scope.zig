@@ -192,7 +192,7 @@ pub const Scope = struct {
     }
 
     pub fn writeVariable(self: *Scope, v: Var, block: *BasicBlock, value: *Insn) !void {
-        const i = @intFromEnum(v);
+        const i = @backingInt(v);
         if (i >= block.defs.items.len) try block.defs.appendNTimes(self.allocator, null, i + 1 - block.defs.items.len);
         block.defs.items[i] = value;
         self.info(v).defined = true;
@@ -256,7 +256,7 @@ pub const Scope = struct {
 
     pub fn readVariable(self: *Scope, v: Var, block: *BasicBlock) error{OutOfMemory}!*Insn {
         if (!self.hasDef(v)) @panic("FIXME");
-        const i = @intFromEnum(v);
+        const i = @backingInt(v);
         if (i < block.defs.items.len) if (block.defs.items[i]) |def| return def;
         return try self.readVariableRecursive(v, block);
     }
@@ -638,7 +638,7 @@ pub const Scope = struct {
 
     pub fn freshVar(self: *Scope) !Var {
         try self.vars.append(self.allocator, .{});
-        return @enumFromInt(self.vars.items.len - 1);
+        return @fromBackingInt(@intCast(self.vars.items.len - 1));
     }
 
     pub fn varCount(self: *Scope) usize {
@@ -646,7 +646,7 @@ pub const Scope = struct {
     }
 
     fn info(self: *Scope, v: Var) *VarInfo {
-        return &self.vars.items[@intFromEnum(v)];
+        return &self.vars.items[@backingInt(v)];
     }
 
     /// The env slot of the local Prism calls `id`, or null if it is not this scope's.
@@ -802,7 +802,6 @@ pub const Scope = struct {
     pub fn pushDemote(self: *Scope, in: *Insn) !*Insn {
         return try self.pushInsn(.{ .demote = .{ .in = in } });
     }
-
 
     pub fn pushCheckDecl(self: *Scope, in: *Insn, types: TypeSet, class: ?*Insn) !*Insn {
         return try self.pushInsn(.{ .checkdecl = .{ .in = in, .types = types, .class = class } });
