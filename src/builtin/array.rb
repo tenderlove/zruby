@@ -80,6 +80,13 @@ class Array
     out
   end
 
+  #: (?Integer) -> Array
+  def flatten depth = -1
+    out = []
+    flatten_into out, self, Primitive.coerce_to(depth, :long)
+    out
+  end
+
   #: (String, ?buffer: String?) -> String
   def pack fmt, buffer: nil
     Primitive.rb_ary_pack(self, Primitive.coerce_to(fmt, :str), buffer)
@@ -533,4 +540,33 @@ class Array
   end
 
   alias to_s inspect
+
+  private
+
+  # Appends `ary`'s elements to `out`, opening nested Arrays `depth` levels down,
+  # or every level when it is negative.
+  #: (Array, Array, Integer) -> void
+  def flatten_into out, ary, depth
+    return out.concat(ary) if depth == 0
+    raise ArgumentError, "tried to flatten recursive array" unless Primitive.rb_recursion_push(:flatten, ary, nil)
+    begin
+      i = 0
+      until i >= ary.length
+        item = ary[i]
+        nested = if Primitive.rb_builtin_is_array(item)
+          item
+        elsif Primitive.rb_respond_to(item, :to_ary)
+          item.to_ary
+        end
+        if Primitive.rb_builtin_is_array(nested)
+          flatten_into out, nested, depth - 1
+        else
+          out << item
+        end
+        i = i.saturating_succ
+      end
+    ensure
+      Primitive.rb_recursion_pop(:flatten, ary, nil)
+    end
+  end
 end

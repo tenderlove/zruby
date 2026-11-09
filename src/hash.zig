@@ -1293,6 +1293,15 @@ pub fn primKwsplatMerge(rt: *Runtime, dst_arg: Value, src_arg: Value) Error!Valu
     return out.get();
 }
 
+pub fn primHashDup(rt: *Runtime, h: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const src = scope.holdRef(h);
+    const out = scope.holdRef(try RHash.copy(rt, src.get(), src.get().realClassOf()));
+    rt.heap.writeRef(out.get(), &out.get().cast(RHash).ifnone, src.get().cast(RHash).ifnone);
+    return out.get();
+}
+
 /// `Primitive.rb_forward_split_kw(rest, ci)`: the keywords a call to a `...` method
 /// passed, taken off the end of its gathered `rest` into a fresh Hash. `ci` is the
 /// caller's CallInfo, which names them.
@@ -3334,4 +3343,21 @@ test "Hash#inspect writes a bare-name Symbol key as `k:`, and a cycle through Ar
         const out = try vm.evalString(mem, case[0]);
         try testing.expectEqualStrings(case[1], out.cast(RString).slice());
     }
+}
+
+test "Hash#merge copies the receiver, its default and class, then merges into the copy" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\class MyH < Hash; end
+        \\h = Hash.new(5)
+        \\h[:a] = 1
+        \\m = h.merge({b: 2})
+        \\i = {}.compare_by_identity
+        \\[m, m[:zz], h, h.merge({a: 9}) { |k, o, n| o + n }, h.merge({c: 1}, {d: 2}),
+        \\ i.merge({}).compare_by_identity?, MyH.new.merge({}).class].inspect
+    );
+    try testing.expectEqualStrings("[{a: 1, b: 2}, 5, {a: 1}, {a: 10}, {a: 1, c: 1, d: 2}, true, MyH]", v.cast(RString).slice());
 }

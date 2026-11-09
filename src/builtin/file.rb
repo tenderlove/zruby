@@ -86,6 +86,11 @@ class File < IO
     end
   end
 
+  #: (untyped) -> String
+  def self.path path
+    path_of(path)
+  end
+
   def self.expand_path(path, *rest)
     Primitive.rb_file_expand_path(path, rest[0])
   end

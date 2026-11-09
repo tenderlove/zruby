@@ -1464,3 +1464,36 @@ test "Array#last returns the last element, or the last n as a new Array" {
     );
     try testing.expectEqualStrings("[3, nil, [2, 3], [], [1, 2, 3], \"negative array size\"]", v.cast(RString).slice());
 }
+
+test "Array#flatten opens nested arrays to a depth, through to_ary, and refuses a cycle" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\class AryLike
+        \\  def to_ary = [8, 9]
+        \\end
+        \\a = [1]
+        \\a << a
+        \\cycle = begin
+        \\  a.flatten
+        \\rescue ArgumentError => e
+        \\  e.message
+        \\end
+        \\[[1, [2, [3, [4]]]].flatten, [1, [2, [3, [4]]]].flatten(1), [1, [2]].flatten(0),
+        \\ [1, AryLike.new].flatten, cycle, a.flatten(1).size].inspect
+    );
+    try testing.expectEqualStrings("[[1, 2, 3, 4], [1, 2, [3, [4]]], [1, [2]], [1, 8, 9], \"tried to flatten recursive array\", 3]", v.cast(RString).slice());
+}
+
+test "grep keeps the elements the pattern matches with ===, mapped through the block" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\[%w[ab cd ae].grep(/a/), %w[ab cd ae].grep(/a/) { |x| x.upcase }, [1, :a, 2.0].grep(Numeric), (1..5).grep(2..3)].inspect
+    );
+    try testing.expectEqualStrings("[[\"ab\", \"ae\"], [\"AB\", \"AE\"], [1, 2.0], [2, 3]]", v.cast(RString).slice());
+}

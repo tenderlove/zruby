@@ -27,6 +27,16 @@ module Enumerable
     memo
   end
 
+  #: (untyped) ?{ (untyped) -> untyped } -> Array
+  def grep pattern
+    out = []
+    each do |item, argc|
+      Primitive.pack_args
+      out << (block_given? ? yield(item) : item) if pattern === item
+    end
+    out
+  end
+
   #: (*untyped) ?{ (untyped) -> boolish } -> fix
   def count *args
     n = 0

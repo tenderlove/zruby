@@ -103,6 +103,7 @@ pub const table = [_]Builtin{
     Builtin.of("rb_sym_proc_store", symProcStore, .top),
     Builtin.of("rb_builtin_kwsplat_merge", hash.primKwsplatMerge, .top),
     Builtin.of("rb_forward_split_kw", hash.primForwardSplitKw, .top),
+    Builtin.of("rb_hash_dup", hash.primHashDup, .initOne(.hash)),
     Builtin.of("rb_hash_entry_bound", hash.primHashEntryBound, .initOne(.fixnum)),
     Builtin.of("rb_hash_rebuilds", hash.primHashRebuilds, .initOne(.fixnum)),
     Builtin.of("rb_hash_entry_next", hash.primHashEntryNext, .initMany(&.{ .fixnum, .nil })),

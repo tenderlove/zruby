@@ -94,7 +94,7 @@ pub const RString = struct {
     }
 
     fn stringAlloc(rt: *Runtime, class: Value) Error!Value {
-        return RString.init(rt, "", class);
+        return initWith(rt, "", class, false, .ascii_8bit);
     }
 
     fn strHash(_: *Runtime, recv: Value) Error!Value {
@@ -1658,4 +1658,77 @@ fn succInPlace(mem: std.mem.Allocator, buf: *std.ArrayList(u8), enc: OnigEnc, as
         }
     }
     try buf.insertSlice(mem, carry_pos, carry[0..carry_len]);
+}
+
+test "String#sub! and #gsub! edit in place and return nil when nothing matched" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\t = +"aa"
+        \\u = +"hello"
+        \\v = +"a.b.c"
+        \\frozen = begin
+        \\  "abc".freeze.sub!("z", "y")
+        \\rescue FrozenError => e
+        \\  e.class
+        \\end
+        \\[t.sub!("a", "a"), u.gsub!(/l/) { |m| m.upcase }, u.sub!(/x/, ""), u.gsub!(/q/) { 1 },
+        \\ v.gsub!(".", "-"), v.sub!("-", "+"), v, frozen].inspect
+    );
+    try testing.expectEqualStrings("[\"aa\", \"heLLo\", nil, nil, \"a+b-c\", \"a+b-c\", \"a+b-c\", FrozenError]", v.cast(RString).slice());
+}
+
+test "String#replace takes the other string's bytes and encoding, and to_str returns self" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\s = (+"abc").force_encoding("BINARY")
+        \\same = s.replace("é")
+        \\x = "x"
+        \\[same.equal?(s), s, s.encoding, (+"xyz").replace("q"), x.to_str.equal?(x)].inspect
+    );
+    try testing.expectEqualStrings("[true, \"é\", #<Encoding:UTF-8>, \"q\", true]", v.cast(RString).slice());
+}
+
+test "String#b returns a binary copy, a plain String even from a subclass" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\class S < String; end
+        \\s = S.new("x")
+        \\src = "é"
+        \\c = src.b
+        \\c << "z"
+        \\[c, c.encoding, src, src.encoding, s.b.class, "a".freeze.b.frozen?, "\xFF".b].inspect
+    );
+    try testing.expectEqualStrings("[\"\\xC3\\xA9z\", #<Encoding:BINARY (ASCII-8BIT)>, \"é\", #<Encoding:UTF-8>, String, false, \"\\xFF\"]", v.cast(RString).slice());
+}
+
+test "String.new copies its source, takes encoding: and capacity:, and is empty binary without one" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\class S < String; end
+        \\src = +"src"
+        \\cp = String.new(src)
+        \\cp << "!"
+        \\grown = String.new
+        \\grown << "é"
+        \\bad = begin
+        \\  String.new(nil)
+        \\rescue TypeError => e
+        \\  e.message
+        \\end
+        \\[String.new, String.new.encoding, src, cp, S.new("x").class, String.new("abc", encoding: "BINARY").encoding,
+        \\ String.new(capacity: 10).encoding, grown.encoding, bad].inspect
+    );
+    try testing.expectEqualStrings("[\"\", #<Encoding:BINARY (ASCII-8BIT)>, \"src\", \"src!\", S, #<Encoding:BINARY (ASCII-8BIT)>, #<Encoding:BINARY (ASCII-8BIT)>, #<Encoding:UTF-8>, \"no implicit conversion of nil into String\"]", v.cast(RString).slice());
 }

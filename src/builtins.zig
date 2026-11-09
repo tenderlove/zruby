@@ -3624,12 +3624,6 @@ test "Hash: String's hash shortcut goes on the layout and eql? on the exact clas
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
-    // Pending: this needs `String`-subclass instances that carry bytes, i.e.
-    // `String.new(bytes)`, which is not implemented yet (it raises ArgumentError). Probe
-    // for it and skip until it lands — at which point this runs as written, no edit
-    // needed.
-    _ = vm.evalString(mem, "String.new(\"x\")") catch return error.SkipZigTest;
-
     // A `String` subclass's `hash` override is ignored — hashing goes on the layout, so
     // `Loud.new("abc")` still lands in the plain string's bin and hits. Its `eql?`
     // override *is* honored — comparison goes on the exact class — so `Picky.new("abc")`

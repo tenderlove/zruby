@@ -135,6 +135,16 @@ module Kernel
 
   module_function :warn
 
+  #: (*untyped) -> nil
+  def printf *args
+    return nil if args.empty?
+    out = Primitive.rb_builtin_is_string(args[0]) ? $stdout : args.shift
+    out.write(sprintf(*args))
+    nil
+  end
+
+  module_function :printf
+
   #: (String) -> String
   def `(cmd)
     Primitive.rb_f_backquote(cmd)

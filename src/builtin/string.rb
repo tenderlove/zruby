@@ -36,6 +36,21 @@ class String
   def to_s
     self
   end
+  alias to_str to_s
+
+  #: (?String, ?encoding: untyped, ?capacity: Integer?) -> void
+  def initialize str = unspecified = true, encoding: nil, capacity: nil
+    Primitive.coerce_to(capacity, :long) unless capacity.nil?
+    replace(str) unless unspecified
+    force_encoding(encoding) unless encoding.nil?
+  end
+
+  #: () -> String
+  def b
+    out = +""
+    out << self
+    out.force_encoding(Encoding::BINARY)
+  end
 
   def sub pattern, replacement = nil
     if block_given?
@@ -68,6 +83,32 @@ class String
       raise ArgumentError, "wrong number of arguments (given 1, expected 2)" if replacement.nil?
       Primitive.rb_str_gsub self, pattern, replacement
     end
+  end
+
+  #: (Regexp | String, ?String) ?{ (String) -> untyped } -> String?
+  def sub! pattern, replacement = nil, &blk
+    raise FrozenError, "can't modify frozen String: #{inspect}" if frozen?
+    pat = pattern.is_a?(Regexp) ? pattern : Regexp.new(Regexp.escape(Primitive.coerce_to(pattern, :str)))
+    return nil unless pat.match?(self)
+    replace(blk.nil? ? sub(pat, replacement) : sub(pat, &blk))
+  end
+
+  #: (Regexp | String, ?String) ?{ (String) -> untyped } -> String?
+  def gsub! pattern, replacement = nil, &blk
+    raise FrozenError, "can't modify frozen String: #{inspect}" if frozen?
+    pat = pattern.is_a?(Regexp) ? pattern : Regexp.new(Regexp.escape(Primitive.coerce_to(pattern, :str)))
+    return nil unless pat.match?(self)
+    replace(blk.nil? ? gsub(pat, replacement) : gsub(pat, &blk))
+  end
+
+  #: (String) -> String
+  def replace other
+    raise FrozenError, "can't modify frozen String: #{inspect}" if frozen?
+    other = Primitive.coerce_to(other, :str)
+    return self if equal?(other)
+    Primitive.rb_str_set_len(self, 0)
+    force_encoding(other.encoding)
+    self << other
   end
 
   #: () ?{ (String) -> void } -> (String | Enumerator)

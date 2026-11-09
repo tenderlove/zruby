@@ -119,6 +119,11 @@ class Hash
 
   alias update merge!
 
+  #: (*untyped) ?{ (untyped, untyped, untyped) -> untyped } -> Hash
+  def merge(...)
+    Primitive.rb_hash_dup(self).merge!(...)
+  end
+
   private
 
   #: (untyped) -> Hash

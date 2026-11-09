@@ -31,6 +31,11 @@ fn envSet(rt: *Runtime, _: Value, key: Value, val: Value) Error!Value {
     return val;
 }
 
+/// `ENV.key?`, `has_key?`, `include?` and `member?`
+fn envHasKey(rt: *Runtime, _: Value, key: Value) Error!Value {
+    return Value.fromBool(rt.environ_map.contains(try envString(rt, key, "name")));
+}
+
 fn envString(rt: *Runtime, v: Value, what: []const u8) Error![]const u8 {
     if (!v.isString()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(v)});
     const bytes = v.cast(RString).slice();
@@ -48,6 +53,9 @@ pub fn initialize(rt: *Runtime) !void {
 
     try rt.defineSingletonMethod(env, "[]", envGet);
     try rt.defineSingletonMethod(handle.get(), "[]=", envSet);
+    for ([_][]const u8{ "key?", "has_key?", "include?", "member?" }) |name| {
+        try rt.defineSingletonMethod(handle.get(), name, envHasKey);
+    }
     _ = try rt.defineConst("ENV", handle.get());
 }
 
@@ -102,4 +110,22 @@ test "ENV#[] raises TypeError for a non-string key" {
 
     const ex = try vm.expectRaises(mem, vm.eTypeError(), "ENV[1]");
     try testing.expectEqualStrings("Integer is not a string", ex.getMessage().?.slice());
+}
+
+test "ENV.key? and its aliases report whether a name is set" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try vm.setEnv("ZRUBY_ENV_KEY", "1");
+    const v = try vm.evalString(mem,
+        \\bad = begin
+        \\  ENV.key?(1)
+        \\rescue TypeError => e
+        \\  e.message
+        \\end
+        \\[ENV.key?("ZRUBY_ENV_KEY"), ENV.has_key?("ZRUBY_ENV_KEY"), ENV.include?("ZRUBY_ENV_KEY"),
+        \\ ENV.member?("ZRUBY_ENV_KEY"), ENV.key?("ZRUBY_ENV_DEFINITELY_UNSET_KEY"), bad].inspect
+    );
+    try testing.expectEqualStrings("[true, true, true, true, false, \"no implicit conversion of Integer into String\"]", v.cast(RString).slice());
 }

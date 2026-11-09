@@ -1092,3 +1092,19 @@ test "IO#puts and IO#print write to their receiver, and tty? asks the fd" {
         \\[[97, 10, 49, 10, 10, 10, 98, 50], [false, false], "closed stream"]
     , v.cast(RString).slice());
 }
+
+test "printf writes the formatted string to $stdout, or to the IO it is given first" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\class Sink
+        \\  attr_reader :got
+        \\  def write(s) = (@got = s)
+        \\end
+        \\sink = Sink.new
+        \\[printf(sink, "%d-%s", 1, :x), sink.got, printf, File.path("a/b")].inspect
+    );
+    try testing.expectEqualStrings("[nil, \"1-x\", nil, \"a/b\"]", v.cast(RString).slice());
+}
