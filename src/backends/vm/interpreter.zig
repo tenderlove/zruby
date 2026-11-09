@@ -685,6 +685,28 @@ pub const VM = struct {
         at.v.reload();
     }
 
+    /// Push a Ruby frame at `at.sp.*` and switch the dispatch loop's cursor into it.
+    inline fn enterFrame(self: *VM, fc: FrameCall, method: Value, blk: Value, at: Cursor) RtError!void {
+        const sp = at.sp.*;
+        if (sp + frame_header_len > self.ec.stack.len) {
+            self.ec.sp = sp;
+            return self.overflow();
+        }
+        self.ec.stack[sp + frame_prev_fp] = Value.fromInt(@intCast(at.fp.*));
+        self.ec.stack[sp + frame_ret_pc] = fc.toValue();
+        self.ec.stack[sp + frame_method] = method;
+        self.ec.stack[sp + frame_block] = blk;
+        self.ec.stack[sp + frame_env] = Value.fromInt(@intCast(sp + frame_header_len));
+        at.fp.* = sp;
+        at.sp.* = sp + frame_header_len;
+        at.base.* = sp + frame_header_len;
+        self.ec.sp = at.sp.*;
+        self.ec.fp = sp;
+        at.v.method = &self.ec.stack[sp + frame_method];
+        at.v.reload();
+        at.pc.* = 0;
+    }
+
     /// `leave`'s steps for a frame other than the running one: resume its caller after
     /// the call that pushed it, with `result` as that call's value.
     inline fn leaveFrame(self: *VM, done: usize, result: Value, at: Cursor) void {
@@ -773,261 +795,6 @@ pub const VM = struct {
         return null;
     }
 
-    /// Reconcile a call's keywords with the callee's declared ones: validate the names,
-    /// slide each supplied value onto the slot the callee reads it from, and leave
-    /// `absent` in the slots nothing named. The call's keywords start right after its
-    /// `positional` arguments, the callee's after every positional it declares, so a
-    /// call that leaves an optional positional out has its keywords slide up too. The
-    /// caller checks the positional count first, which keeps that slide upward.
-    fn bindKeywords(
-        self: *VM,
-        regs: []Value,
-        sp: usize,
-        given: u16,
-        ar: Arity,
-        positional: usize,
-        caller_kw: []const SymbolId,
-        callee_kw: []const Value,
-    ) RtError!usize {
-        const caller_argc = @as(usize, given) + 1;
-        const caller_overflow = if (caller_argc > lir.max_args) caller_argc - lir.max_args else 0;
-        const caller_base_sp = sp - (if (caller_overflow > 0) caller_overflow + 1 else 0);
-
-        const callee_argc = ar.argc();
-        const callee_overflow = if (callee_argc > lir.max_args) callee_argc - lir.max_args else 0;
-
-        const src = 1 + positional;
-        const first = 1 + ar.required + ar.optional;
-        std.debug.assert(src <= first);
-
-        // The lists agree name for name and no optional positional was left out:
-        // every value already sits where the callee reads it. The common case, and
-        // the only one a method without optional parameters ever sees.
-        if (src == first and caller_kw.len == callee_kw.len and caller_overflow == callee_overflow) {
-            var same = true;
-            for (caller_kw, callee_kw) |a, b| {
-                if (a != b.toSymbolId()) {
-                    same = false;
-                    break;
-                }
-            }
-            if (same) return sp;
-        }
-
-        // Which declared keywords arrived, and the slot each one landed in.
-        var matched: u64 = 0;
-        var slot_of: [64]u16 = undefined;
-        for (caller_kw, 0..) |name, k| {
-            const j = declaredKeyword(callee_kw, name) orelse {
-                var unknown: std.ArrayList(SymbolId) = .empty;
-                defer unknown.deinit(self.rt.mem);
-                for (caller_kw) |n| {
-                    if (declaredKeyword(callee_kw, n) == null) try unknown.append(self.rt.mem, n);
-                }
-                return self.rt.raiseUnknownKeywords(unknown.items);
-            };
-            if (j < slot_of.len) slot_of[j] = @intCast(k);
-            if (j < 64) matched |= bit(j);
-        }
-
-        // Every keyword the callee demands and the call did not name.
-        var missing: std.ArrayList(SymbolId) = .empty;
-        defer missing.deinit(self.rt.mem);
-        for (callee_kw, 0..) |n, j| {
-            if (!ar.kwRequiredAt(j)) continue;
-            if (std.mem.indexOfScalar(SymbolId, caller_kw, n.toSymbolId()) == null) {
-                try missing.append(self.rt.mem, n.toSymbolId());
-            }
-        }
-        if (missing.items.len > 0) return self.rt.raiseMissingKeywords(missing.items);
-
-        var final_values: [64]Value = undefined;
-        for (0..callee_kw.len) |j| {
-            if (j < 64 and (matched & bit(j) != 0)) {
-                const from = src + slot_of[j];
-                final_values[j] = self.stagedArg(regs, sp, given, from);
-            } else {
-                final_values[j] = Value.absent;
-            }
-        }
-
-        if (callee_overflow > 0) {
-            if (caller_base_sp + callee_overflow + 1 > self.ec.stack.len) {
-                return error.RubyException;
-            }
-        }
-
-        var p = src;
-        const reg_first = @min(first, lir.max_args);
-        while (p < reg_first) : (p += 1) {
-            regs[lir.arg(@intCast(p))] = Value.absent;
-        }
-        var sp_slot = @max(lir.max_args, src);
-        while (sp_slot < first) : (sp_slot += 1) {
-            self.ec.stack[caller_base_sp + (sp_slot - lir.max_args)] = Value.absent;
-        }
-
-        for (0..callee_kw.len) |j| {
-            const dst_slot = first + j;
-            if (dst_slot < lir.max_args) {
-                regs[lir.arg(@intCast(dst_slot))] = final_values[j];
-            } else {
-                self.ec.stack[caller_base_sp + (dst_slot - lir.max_args)] = final_values[j];
-            }
-        }
-        if (callee_overflow > 0) {
-            self.ec.stack[caller_base_sp + callee_overflow] = Value.fromInt(callee_overflow);
-        }
-
-        const new_sp = if (callee_overflow > 0)
-            caller_base_sp + callee_overflow + 1
-        else if (caller_overflow > 0)
-            sp
-        else
-            caller_base_sp;
-        return new_sp;
-    }
-
-    fn keywordsToHash(self: *VM, regs: []Value, given: u16, site: Value, splat: bool) RtError!u16 {
-        // Shrinking a spilled call would move its overflow arguments, whose offsets
-        // count back from the width the caller pushed.
-        if (@as(usize, given) + 1 > lir.max_args) {
-            return self.rt.raiseWith(self.rt.eNotImplementedError, "keywords to a method declaring none, past the argument-register window, are not supported yet");
-        }
-
-        if (splat) {
-            const src = regs[lir.arg(@intCast(given))];
-            if (!src.isHash()) {
-                return self.rt.raiseWith(self.rt.eNotImplementedError, "`**` on a non-Hash is not supported yet");
-            }
-            if (src.cast(RHash).size() == 0) return given - 1;
-            regs[lir.arg(@intCast(given))] = try RHash.copy(self.rt, src, self.rt.cHash);
-            return given;
-        }
-
-        // Copied out first: the site is a heap cell the allocation below can move.
-        var names: [lir.max_args]SymbolId = undefined;
-        const site_names = CallInfo.kwNamesOf(site);
-        const n = site_names.len;
-        @memcpy(names[0..n], site_names);
-
-        const first: usize = given + 1 - n;
-        const scope = self.rt.newScope();
-        defer scope.release();
-        // The values stay in their argument registers, which the collector scans.
-        const h = scope.hold(RHash, try RHash.init(self.rt, n, self.rt.cHash));
-        for (names[0..n], first..) |name, slot| {
-            try h.ptr().put(self.rt, Value.fromSymbolId(name), regs[lir.arg(@intCast(slot))]);
-        }
-        regs[lir.arg(@intCast(first))] = h.get();
-        return @intCast(first);
-    }
-
-    fn bindKeywordHash(
-        self: *VM,
-        regs: []Value,
-        sp: usize,
-        given: u16,
-        ar: Arity,
-        callee_kw: []const Value,
-        hash: Value,
-    ) RtError!usize {
-        const caller_argc = @as(usize, given) + 1;
-        const caller_overflow = if (caller_argc > lir.max_args) caller_argc - lir.max_args else 0;
-        const caller_base_sp = sp - (if (caller_overflow > 0) caller_overflow + 1 else 0);
-
-        const callee_argc = ar.argc();
-        const callee_overflow = if (callee_argc > lir.max_args) callee_argc - lir.max_args else 0;
-
-        // A non-Hash needs `to_hash`, which would dispatch.
-        if (!hash.isHash()) {
-            return self.rt.raiseWith(self.rt.eNotImplementedError, "`**` on a non-Hash is not supported yet");
-        }
-        const h = hash.cast(RHash);
-
-        // A callee that declares no keywords takes the Hash as a positional argument,
-        if (callee_kw.len == 0) {
-            if (h.size() == 0) return sp;
-            return self.rt.raiseWith(self.rt.eNotImplementedError, "`**` into a method declaring no keywords is not supported yet");
-        }
-
-        const first = 1 + ar.required + ar.optional;
-
-        // Collected before anything is written, so a raise leaves the arguments alone.
-        var vals: [64]Value = undefined;
-        var found: u64 = 0;
-        var n_found: usize = 0;
-        var it = h.iterator();
-        while (it.next() catch unreachable) |pair| {
-            const j = declaredKeywordValue(callee_kw, pair.key) orelse continue;
-            if (found & bit(j) == 0) n_found += 1;
-            found |= bit(j);
-            if (j < vals.len) vals[j] = pair.value;
-        }
-
-        // Missing before unknown, which is the order CRuby reports them in.
-        var missing: std.ArrayList(SymbolId) = .empty;
-        defer missing.deinit(self.rt.mem);
-        for (callee_kw, 0..) |n, j| {
-            if (found & bit(j) == 0 and ar.kwRequiredAt(j)) try missing.append(self.rt.mem, n.toSymbolId());
-        }
-        if (missing.items.len > 0) return self.rt.raiseMissingKeywords(missing.items);
-
-        if (n_found != h.size()) {
-            var unknown: std.ArrayList(SymbolId) = .empty;
-            defer unknown.deinit(self.rt.mem);
-            var extra = h.iterator();
-            while (extra.next() catch unreachable) |pair| {
-                if (declaredKeywordValue(callee_kw, pair.key) != null) continue;
-                // A non-Symbol key is only a keyword to a `**kw` parameter, and naming
-                // it in the error needs `inspect`, which dispatches.
-                if (!pair.key.isSymbol()) {
-                    return self.rt.raiseWith(self.rt.eNotImplementedError, "a non-Symbol key in `**` is not supported yet");
-                }
-                try unknown.append(self.rt.mem, pair.key.toSymbolId());
-            }
-            return self.rt.raiseUnknownKeywords(unknown.items);
-        }
-
-        if (callee_overflow > 0) {
-            if (caller_base_sp + callee_overflow + 1 > self.ec.stack.len) {
-                return error.RubyException;
-            }
-        }
-
-        const src: usize = given;
-        var p = src;
-        const reg_first = @min(first, lir.max_args);
-        while (p < reg_first) : (p += 1) {
-            regs[lir.arg(@intCast(p))] = Value.absent;
-        }
-        var sp_slot = @max(lir.max_args, src);
-        while (sp_slot < first) : (sp_slot += 1) {
-            self.ec.stack[caller_base_sp + (sp_slot - lir.max_args)] = Value.absent;
-        }
-
-        for (callee_kw, 0..) |_, j| {
-            const dst_slot = first + j;
-            const val = if (found & bit(j) != 0) vals[j] else Value.absent;
-            if (dst_slot < lir.max_args) {
-                regs[lir.arg(@intCast(dst_slot))] = val;
-            } else {
-                self.ec.stack[caller_base_sp + (dst_slot - lir.max_args)] = val;
-            }
-        }
-        if (callee_overflow > 0) {
-            self.ec.stack[caller_base_sp + callee_overflow] = Value.fromInt(callee_overflow);
-        }
-
-        const new_sp = if (callee_overflow > 0)
-            caller_base_sp + callee_overflow + 1
-        else if (caller_overflow > 0)
-            sp
-        else
-            caller_base_sp;
-        return new_sp;
-    }
-
     inline fn bit(j: usize) u64 {
         return @as(u64, 1) << @intCast(j);
     }
@@ -1039,37 +806,732 @@ pub const VM = struct {
         return null;
     }
 
-    inline fn stagedArg(self: *VM, regs: []Value, sp: usize, given: u16, index: usize) Value {
-        return if (index < lir.max_args)
-            regs[lir.arg(@intCast(index))]
-        else
-            self.ec.stack[sp - (@as(usize, given) + 2 - index)];
+    fn declaredKeywordId(decl: []const SymbolId, key: Value) ?usize {
+        if (!key.isSymbol()) return null;
+        return std.mem.indexOfScalar(SymbolId, decl, key.toSymbolId());
     }
 
-    const BoundArgs = struct { given: usize, rest_prebuilt: bool };
+    fn checkMissingKeywords(self: *VM, ar: Arity, decl: []const SymbolId, found: u64) RtError!void {
+        var missing: std.ArrayList(SymbolId) = .empty;
+        defer missing.deinit(self.rt.mem);
+        for (decl, 0..) |n, j| {
+            if (found & bit(j) == 0 and ar.kwRequiredAt(j)) try missing.append(self.rt.mem, n);
+        }
+        if (missing.items.len > 0) return self.rt.raiseMissingKeywords(missing.items);
+    }
+
+    /// Calling convention state at a call boundary.
+    ///
+    /// Arguments live in `regs[arg(1)..arg(max_args - 1)]`, and any past that sit on
+    /// the stack starting at `base_sp` (`stack[base_sp + (slot - max_args)]`), with
+    /// the overflow count pushed as a fixnum on top at `stack[base_sp + overflow]`.
+    /// Indexing forward from `base_sp` instead of backward from `sp` keeps slot
+    /// lookups invariant when `given` or `sp` changes during splat expansion, `...`
+    /// forwarding, `send` shifting, or keyword binding.
+    const CallConv = struct {
+        vm: *VM,
+        /// Stack index where overflow arguments begin (`sp` before any caller overflow).
+        base_sp: usize,
+        /// Current stack top (`base_sp`, or `base_sp + overflow + 1` when spilled).
+        sp: usize,
+        /// Number of arguments currently staged (receiver in `arg(0)` excluded).
+        given: u16,
+        /// Whether the `*rest` Array has already been built into `ec.pending_rest`.
+        rest_prebuilt: bool = false,
+
+        const window = lir.max_args - 1;
+
+        inline fn init(vm: *VM, sp: usize, given: u16) CallConv {
+            const over = overflowFor(given);
+            return .{
+                .vm = vm,
+                .base_sp = if (over > 0) sp - (over + 1) else sp,
+                .sp = sp,
+                .given = given,
+            };
+        }
+
+        inline fn overflowFor(arg_slots: usize) usize {
+            return if (arg_slots > window) arg_slots - window else 0;
+        }
+
+        /// Read 0-indexed argument `i` (`0` is `arg(1)`).
+        inline fn get(self: CallConv, i: usize) Value {
+            return if (i < window)
+                self.vm.ec.regs[lir.arg(@intCast(1 + i))]
+            else
+                self.vm.ec.stack[self.base_sp + (i - window)];
+        }
+
+        /// Write 0-indexed argument `i` (`0` is `arg(1)`). Caller has ensured stack capacity
+        /// via `setCalleeSlots` when `i >= window`.
+        inline fn set(self: CallConv, i: usize, val: Value) void {
+            if (i < window) {
+                self.vm.ec.regs[lir.arg(@intCast(1 + i))] = val;
+            } else {
+                self.vm.ec.stack[self.base_sp + (i - window)] = val;
+            }
+        }
+
+        /// Fill 0-indexed argument slots `[from, to)` with `val`.
+        inline fn fill(self: CallConv, from: usize, to: usize, val: Value) void {
+            const reg_end = @min(to, window);
+            var i = from;
+            while (i < reg_end) : (i += 1) {
+                self.vm.ec.regs[lir.arg(@intCast(1 + i))] = val;
+            }
+            var s = @max(window, from);
+            while (s < to) : (s += 1) {
+                self.vm.ec.stack[self.base_sp + (s - window)] = val;
+            }
+        }
+
+        /// Ensure stack room for `callee_slots` argument slots (excluding receiver),
+        /// write the callee overflow count if it spills, and update `sp`.
+        inline fn setCalleeSlots(self: *CallConv, callee_slots: usize) RtError!void {
+            const callee_over = overflowFor(callee_slots);
+            if (callee_over > 0) {
+                if (self.base_sp + callee_over + 1 > self.vm.ec.stack.len) {
+                    return error.RubyException;
+                }
+                self.vm.ec.stack[self.base_sp + callee_over] = Value.fromInt(@intCast(callee_over));
+                self.sp = self.base_sp + callee_over + 1;
+            }
+        }
+
+        /// Reserve a zero-count overflow slot for a dynamic `dropargs` when a splat or
+        /// `...` forward consumed its tail straight into `pending_rest`.
+        inline fn pushZeroOverflow(self: *CallConv) RtError!void {
+            if (self.sp + 1 > self.vm.ec.stack.len) return self.vm.overflow();
+            self.vm.ec.stack[self.sp] = Value.fromInt(0);
+            self.sp += 1;
+            self.base_sp = self.sp;
+            self.vm.ec.sp = self.sp;
+        }
+
+        /// Forward this frame's incoming arguments (`bar(...)`) past its leading requireds.
+        fn forwardFromFrame(self: *CallConv, fp: usize, target: Value, missing: ?SymbolId) RtError!void {
+            const vm = self.vm;
+            const fwd_method = vm.ec.stack[fp + frame_method];
+            std.debug.assert(fwd_method.header().bits.layout == .method);
+            const first: usize = @as(usize, @intCast(fwd_method.cast(RMethod).body().arity().required)) + 1;
+            const s = first - 1;
+            const fwd_argc: usize = vm.frameCall(fp).argc;
+            const fwd_count = fwd_argc - first;
+            const def = target.cast(RMethod).body();
+            const a = def.arity();
+
+            const Fwd = struct {
+                vm: *VM,
+                fp: usize,
+                argc: usize,
+                first: usize,
+                fn at(src: @This(), i: usize) Value {
+                    const p = src.first + i;
+                    return if (p < lir.max_args)
+                        src.vm.ec.regs[lir.arg(@intCast(1 + i))]
+                    else
+                        src.vm.ec.stack[src.fp - (src.argc - p + 1)];
+                }
+            };
+
+            if (def.kind == .iseq and a.has_rest and !a.forwards and missing == null and !hasKeywordTail(a)) {
+                const lead: usize = a.required;
+                const post: usize = a.post;
+                if (lead >= lir.max_args) {
+                    return vm.rt.raisef(vm.rt.eNotImplementedError, "more than {d} required parameters before a splat is not supported yet", .{window});
+                }
+                if (fwd_count < lead + post) {
+                    return vm.rt.raiseArityAtLeast(fwd_count, lead + post);
+                }
+                try self.bindOptionalTailFrom(a, fwd_count, Fwd{ .vm = vm, .fp = fp, .argc = fwd_argc, .first = first });
+                self.given = @intCast(fwd_count);
+                try self.pushZeroOverflow();
+            } else {
+                var pushed: usize = 0;
+                var p: usize = lir.max_args;
+                while (p < fwd_argc) : (p += 1) {
+                    const val = vm.ec.stack[fp - (fwd_argc - p + 1)];
+                    const dst = p - s;
+                    if (dst < lir.max_args) {
+                        vm.ec.regs[lir.arg(@intCast(dst))] = val;
+                    } else {
+                        if (self.sp + 1 > vm.ec.stack.len) return vm.overflow();
+                        vm.ec.stack[self.sp] = val;
+                        self.sp += 1;
+                        pushed += 1;
+                    }
+                }
+                if (self.sp + 1 > vm.ec.stack.len) return vm.overflow();
+                vm.ec.stack[self.sp] = Value.fromInt(@intCast(pushed));
+                self.sp += 1;
+                vm.ec.sp = self.sp;
+                self.given = @intCast(fwd_count);
+                if (pushed == 0) self.base_sp = self.sp;
+            }
+        }
+
+        /// Expand a call-site splat (`foo(*args)`), or pre-gather it directly into
+        /// `pending_rest` when the callee takes `*rest`.
+        fn expandSplat(self: *CallConv, info: CallInfo, target: Value, missing: ?SymbolId) RtError!void {
+            const vm = self.vm;
+            const splat_slot: usize = info.argc - 1;
+            const def = target.cast(RMethod).body();
+            const a = def.arity();
+            const kw_at_end = info.flags.has_kw or info.flags.has_kwsplat;
+
+            if (def.kind == .iseq and a.has_rest and !a.forwards and !kw_at_end and missing == null) {
+                const lead: usize = a.required;
+                const post: usize = a.post;
+                if (lead >= lir.max_args) {
+                    return vm.rt.raisef(vm.rt.eNotImplementedError, "more than {d} required parameters before a splat is not supported yet", .{window});
+                }
+                const prefix = splat_slot - 1;
+                const scope = vm.rt.newScope();
+                defer scope.release();
+                const held = scope.hold(RArray, vm.ec.regs[splat_slot]);
+                const total = prefix + held.ptr().len();
+                if (total < lead + post) {
+                    return vm.rt.raiseArityAtLeast(total, lead + post);
+                }
+                const Src = struct {
+                    vm: *VM,
+                    prefix: usize,
+                    splat: @TypeOf(held),
+                    fn at(src: @This(), i: usize) Value {
+                        return if (i < src.prefix)
+                            src.vm.ec.regs[lir.arg(@intCast(1 + i))]
+                        else
+                            src.splat.ptr().get(@intCast(i - src.prefix)) catch unreachable;
+                    }
+                };
+                try self.bindOptionalTailFrom(a, total, Src{ .vm = vm, .prefix = prefix, .splat = held });
+                self.given = @intCast(total);
+                try self.pushZeroOverflow();
+            } else {
+                const arr = vm.ec.regs[splat_slot].cast(RArray);
+                const n = arr.len();
+                const reg_win = @min(n, lir.max_args - splat_slot);
+                for (0..reg_win) |ix| vm.ec.regs[splat_slot + ix] = arr.get(@intCast(ix)) catch unreachable;
+
+                const over = n - reg_win;
+                if (self.sp + over + 1 > vm.ec.stack.len or splat_slot + n > FrameCall.max_argc) {
+                    return vm.overflow();
+                }
+                self.base_sp = self.sp;
+                for (reg_win..n) |ix| {
+                    vm.ec.stack[self.sp] = arr.get(@intCast(ix)) catch unreachable;
+                    self.sp += 1;
+                }
+                vm.ec.stack[self.sp] = Value.fromInt(@intCast(over));
+                self.sp += 1;
+                vm.ec.sp = self.sp;
+                if (over == 0) self.base_sp = self.sp;
+                self.given = @intCast(splat_slot - 1 + n);
+            }
+        }
+
+        /// Drop the leading method-name argument for `send`/`__send__`/`public_send`
+        /// and shift all remaining arguments left by one slot.
+        fn shiftForSend(self: *CallConv) void {
+            var j: usize = 0;
+            while (j + 1 < self.given) : (j += 1) {
+                self.set(j, self.get(j + 1));
+            }
+            self.given -= 1;
+        }
+
+        /// Prepend the missing method's symbol in front of the arguments for `method_missing`.
+        fn unshiftMethodMissing(self: *CallConv, name: SymbolId, info: CallInfo, def: *const RMethodDef) RtError!void {
+            const vm = self.vm;
+            const mm = def.arity();
+            if (self.given + 1 <= window) {
+                var i: usize = self.given;
+                while (i >= 1) : (i -= 1) self.set(i, self.get(i - 1));
+                self.set(0, Value.fromSymbolId(name));
+                self.given += 1;
+            } else if (def.kind == .iseq and mm.has_rest and !mm.forwards and
+                !info.flags.has_kw and !info.flags.has_kwsplat)
+            {
+                if (!mm.acceptsPositional(self.given + 1)) {
+                    return vm.rt.raiseArityFor(mm, self.given + 1);
+                }
+                const Src = struct {
+                    cc: CallConv,
+                    name: SymbolId,
+                    fn at(src: @This(), i: usize) Value {
+                        if (i == 0) return Value.fromSymbolId(src.name);
+                        return src.cc.get(i - 1);
+                    }
+                };
+                try self.bindOptionalTailFrom(mm, self.given + 1, Src{ .cc = self.*, .name = name });
+                self.given += 1;
+            } else {
+                return vm.rt.raiseWith(vm.rt.eNotImplementedError, "method_missing past the argument-register window without a rest to take the arguments");
+            }
+        }
+
+        /// Bind `total` positional arguments from `src.at(i)` for a callee with an
+        /// optional tail (`optional > 0` with `*rest` or `post`).
+        fn bindOptionalTailFrom(self: *CallConv, ar: Arity, total: usize, src: anytype) RtError!void {
+            const vm = self.vm;
+            const lead: usize = ar.required;
+            const post: usize = ar.post;
+            std.debug.assert(total >= lead + post);
+            const head = lead + @min(total - lead - post, ar.optional);
+            const opt_end = lead + ar.optional;
+            std.debug.assert(opt_end <= window);
+
+            if (ar.has_rest) {
+                const scope = vm.rt.newScope();
+                defer scope.release();
+                const rest = scope.hold(RArray, try RArray.init(vm.rt, total - head, vm.rt.cArray));
+                for (head..total) |i| try rest.ptr().push(vm.rt, src.at(i));
+                vm.ec.pending_rest = rest.get();
+                self.rest_prebuilt = true;
+            }
+
+            var staged: [lir.max_args]Value = undefined;
+            for (0..head) |i| staged[i] = src.at(i);
+            var posts: [lir.max_args]Value = undefined;
+            if (!ar.has_rest) {
+                std.debug.assert(opt_end + post <= window);
+                for (0..post) |j| posts[j] = src.at(total - post + j);
+            }
+
+            for (0..head) |i| self.set(i, staged[i]);
+            self.fill(head, opt_end, Value.absent);
+            if (!ar.has_rest) {
+                for (0..post) |j| self.set(opt_end + j, posts[j]);
+            }
+        }
+
+        /// Bind positional arguments already staged in `self`.
+        fn bindOptionalTail(self: *CallConv, ar: Arity, positional: usize) RtError!void {
+            const Src = struct {
+                cc: CallConv,
+                fn at(src: @This(), i: usize) Value {
+                    return src.cc.get(i);
+                }
+            };
+            return self.bindOptionalTailFrom(ar, positional, Src{ .cc = self.* });
+        }
+
+        /// Fill unpassed optional positional slots with `absent`, and reserve callee
+        /// overflow space when the callee declares more parameters than fit in registers.
+        fn fillAbsentParams(self: *CallConv, ar: Arity, positional: usize) RtError!void {
+            const opt_end: usize = ar.required + ar.optional;
+            const reg_end = @min(opt_end, window);
+            var i: usize = positional;
+            while (i < reg_end) : (i += 1) {
+                self.vm.ec.regs[lir.arg(@intCast(1 + i))] = Value.absent;
+            }
+
+            const callee_slots = ar.argc() - 1;
+            if (callee_slots > window) {
+                try self.setCalleeSlots(callee_slots);
+                var s: usize = @max(window, positional);
+                while (s < opt_end) : (s += 1) {
+                    self.vm.ec.stack[self.base_sp + (s - window)] = Value.absent;
+                }
+            }
+
+            if (std.debug.runtime_safety) {
+                const declared = @min(@as(usize, ar.argc()), lir.max_args);
+                var k: usize = 1;
+                while (k < declared) : (k += 1) std.debug.assert(self.vm.ec.regs[lir.arg(@intCast(k))] != Value.qundef);
+            }
+        }
+
+        /// Convert keyword arguments at the end of the call into a single positional `Hash`
+        /// argument for a callee that declares no keywords.
+        fn keywordsToHash(self: *CallConv, site: Value, splat: bool) RtError!void {
+            const vm = self.vm;
+            if (self.given > window) {
+                return vm.rt.raiseWith(vm.rt.eNotImplementedError, "keywords to a method declaring none, past the argument-register window, are not supported yet");
+            }
+
+            if (splat) {
+                const last = self.given - 1;
+                const src = self.get(last);
+                if (!src.isHash()) {
+                    return vm.rt.raiseWith(vm.rt.eNotImplementedError, "`**` on a non-Hash is not supported yet");
+                }
+                if (src.cast(RHash).size() == 0) {
+                    self.given -= 1;
+                    return;
+                }
+                self.set(last, try RHash.copy(vm.rt, src, vm.rt.cHash));
+                return;
+            }
+
+            var names: [lir.max_args]SymbolId = undefined;
+            const site_names = CallInfo.kwNamesOf(site);
+            const n = site_names.len;
+            @memcpy(names[0..n], site_names);
+
+            const first: usize = self.given - n;
+            const scope = vm.rt.newScope();
+            defer scope.release();
+            const h = scope.hold(RHash, try RHash.init(vm.rt, n, vm.rt.cHash));
+            for (names[0..n], first..) |name, idx| {
+                try h.ptr().put(vm.rt, Value.fromSymbolId(name), self.get(idx));
+            }
+            self.set(first, h.get());
+            self.given = @intCast(first + 1);
+        }
+
+        /// Reconcile a call's named keywords with the callee's declared ones.
+        fn bindKeywords(
+            self: *CallConv,
+            ar: Arity,
+            positional: usize,
+            caller_kw: []const SymbolId,
+            callee_kw: []const Value,
+        ) RtError!void {
+            const vm = self.vm;
+            const first: usize = ar.required + ar.optional;
+            std.debug.assert(positional <= first);
+
+            const caller_over = overflowFor(self.given);
+            const callee_slots = ar.argc() - 1;
+            const callee_over = overflowFor(callee_slots);
+
+            // Fast path: keyword lists match 1-for-1 and no optional positional was omitted.
+            if (positional == first and caller_kw.len == callee_kw.len and caller_over == callee_over) {
+                var same = true;
+                for (caller_kw, callee_kw) |a, b| {
+                    if (a != b.toSymbolId()) {
+                        same = false;
+                        break;
+                    }
+                }
+                if (same) return;
+            }
+
+            var matched: u64 = 0;
+            var slot_of: [64]u16 = undefined;
+            for (caller_kw, 0..) |name, k| {
+                const j = declaredKeyword(callee_kw, name) orelse {
+                    var unknown: std.ArrayList(SymbolId) = .empty;
+                    defer unknown.deinit(vm.rt.mem);
+                    for (caller_kw) |n| {
+                        if (declaredKeyword(callee_kw, n) == null) try unknown.append(vm.rt.mem, n);
+                    }
+                    return vm.rt.raiseUnknownKeywords(unknown.items);
+                };
+                if (j < slot_of.len) slot_of[j] = @intCast(k);
+                if (j < 64) matched |= bit(j);
+            }
+
+            var missing: std.ArrayList(SymbolId) = .empty;
+            defer missing.deinit(vm.rt.mem);
+            for (callee_kw, 0..) |n, j| {
+                if (!ar.kwRequiredAt(j)) continue;
+                if (std.mem.indexOfScalar(SymbolId, caller_kw, n.toSymbolId()) == null) {
+                    try missing.append(vm.rt.mem, n.toSymbolId());
+                }
+            }
+            if (missing.items.len > 0) return vm.rt.raiseMissingKeywords(missing.items);
+
+            var final_values: [64]Value = undefined;
+            for (0..callee_kw.len) |j| {
+                final_values[j] = if (j < 64 and (matched & bit(j) != 0))
+                    self.get(positional + slot_of[j])
+                else
+                    Value.absent;
+            }
+
+            try self.setCalleeSlots(callee_slots);
+            self.fill(positional, first, Value.absent);
+            for (0..callee_kw.len) |j| {
+                self.set(first + j, final_values[j]);
+            }
+        }
+
+        /// Reconcile a `**hash` keyword splat with a callee that has no keyword/rest tail.
+        fn bindKeywordHash(
+            self: *CallConv,
+            ar: Arity,
+            callee_kw: []const Value,
+        ) RtError!void {
+            const vm = self.vm;
+            const hash = self.get(self.given - 1);
+            if (!hash.isHash()) {
+                return vm.rt.raiseWith(vm.rt.eNotImplementedError, "`**` on a non-Hash is not supported yet");
+            }
+            const h = hash.cast(RHash);
+
+            if (callee_kw.len == 0) {
+                if (h.size() == 0) return;
+                return vm.rt.raiseWith(vm.rt.eNotImplementedError, "`**` into a method declaring no keywords is not supported yet");
+            }
+
+            const first: usize = ar.required + ar.optional;
+
+            var vals: [64]Value = undefined;
+            var found: u64 = 0;
+            var n_found: usize = 0;
+            var it = h.iterator();
+            while (it.next() catch unreachable) |pair| {
+                const j = declaredKeywordValue(callee_kw, pair.key) orelse continue;
+                if (found & bit(j) == 0) n_found += 1;
+                found |= bit(j);
+                if (j < vals.len) vals[j] = pair.value;
+            }
+
+            var missing: std.ArrayList(SymbolId) = .empty;
+            defer missing.deinit(vm.rt.mem);
+            for (callee_kw, 0..) |n, j| {
+                if (found & bit(j) == 0 and ar.kwRequiredAt(j)) try missing.append(vm.rt.mem, n.toSymbolId());
+            }
+            if (missing.items.len > 0) return vm.rt.raiseMissingKeywords(missing.items);
+
+            if (n_found != h.size()) {
+                var unknown: std.ArrayList(SymbolId) = .empty;
+                defer unknown.deinit(vm.rt.mem);
+                var extra = h.iterator();
+                while (extra.next() catch unreachable) |pair| {
+                    if (declaredKeywordValue(callee_kw, pair.key) != null) continue;
+                    if (!pair.key.isSymbol()) {
+                        return vm.rt.raiseWith(vm.rt.eNotImplementedError, "a non-Symbol key in `**` is not supported yet");
+                    }
+                    try unknown.append(vm.rt.mem, pair.key.toSymbolId());
+                }
+                return vm.rt.raiseUnknownKeywords(unknown.items);
+            }
+
+            const callee_slots = ar.argc() - 1;
+            try self.setCalleeSlots(callee_slots);
+            self.fill(self.given - 1, first, Value.absent);
+            for (callee_kw, 0..) |_, j| {
+                self.set(first + j, if (found & bit(j) != 0) vals[j] else Value.absent);
+            }
+        }
+
+        /// Reconcile keywords for a callee with `**kw_rest`, or keywords alongside `*rest`/`post`.
+        fn bindKeywordTail(
+            self: *CallConv,
+            ar: Arity,
+            callee_kw: []const Value,
+            site: ?Value,
+            splat: bool,
+        ) RtError!void {
+            const vm = self.vm;
+            var decl_buf: [64]SymbolId = undefined;
+            for (callee_kw, 0..) |n, j| decl_buf[j] = n.toSymbolId();
+            const decl = decl_buf[0..callee_kw.len];
+
+            const scope = vm.rt.newScope();
+            defer scope.release();
+            const held_site = scope.holdRef(site orelse Value.qnil);
+            const kw_count: usize = if (splat) 1 else if (site) |s| CallInfo.kwNamesOf(s).len else 0;
+            const positional = self.given - kw_count;
+
+            var vals: [64]handle.Ref = undefined;
+            var found: u64 = 0;
+            var swept = scope.holdRef(Value.qnil);
+
+            if (splat) {
+                const src = self.get(self.given - 1);
+                if (!src.isHash()) {
+                    return vm.rt.raiseWith(vm.rt.eNotImplementedError, "`**` on a non-Hash is not supported yet");
+                }
+                const h = scope.hold(RHash, src);
+                var n_found: usize = 0;
+                var it = h.ptr().iterator();
+                while (it.next() catch unreachable) |pair| {
+                    const j = declaredKeywordId(decl, pair.key) orelse continue;
+                    if (found & bit(j) == 0) n_found += 1;
+                    found |= bit(j);
+                    vals[j] = scope.holdRef(pair.value);
+                }
+                try vm.checkMissingKeywords(ar, decl, found);
+                if (n_found != h.ptr().size() and !ar.kw_rest) {
+                    var unknown: std.ArrayList(SymbolId) = .empty;
+                    defer unknown.deinit(vm.rt.mem);
+                    var extra = h.ptr().iterator();
+                    while (extra.next() catch unreachable) |pair| {
+                        if (declaredKeywordId(decl, pair.key) != null) continue;
+                        if (!pair.key.isSymbol()) {
+                            return vm.rt.raiseWith(vm.rt.eNotImplementedError, "a non-Symbol key in `**` is not supported yet");
+                        }
+                        try unknown.append(vm.rt.mem, pair.key.toSymbolId());
+                    }
+                    return vm.rt.raiseUnknownKeywords(unknown.items);
+                }
+                if (ar.kw_rest) {
+                    swept = scope.holdRef(try RHash.copy(vm.rt, h.get(), vm.rt.cHash));
+                    for (decl, 0..) |name, j| {
+                        if (found & bit(j) != 0) _ = try swept.get().cast(RHash).delete(vm.rt, Value.fromSymbolId(name));
+                    }
+                }
+            } else {
+                const names_len = if (site) |s| CallInfo.kwNamesOf(s).len else 0;
+                var leftover: usize = 0;
+                for (0..names_len) |k| {
+                    const name = CallInfo.kwNamesOf(held_site.get())[k];
+                    const value = self.get(positional + k);
+                    const j = std.mem.indexOfScalar(SymbolId, decl, name) orelse {
+                        leftover += 1;
+                        continue;
+                    };
+                    found |= bit(j);
+                    vals[j] = scope.holdRef(value);
+                }
+                try vm.checkMissingKeywords(ar, decl, found);
+                if (leftover > 0 and !ar.kw_rest) {
+                    var unknown: std.ArrayList(SymbolId) = .empty;
+                    defer unknown.deinit(vm.rt.mem);
+                    for (CallInfo.kwNamesOf(held_site.get())) |n| {
+                        if (std.mem.indexOfScalar(SymbolId, decl, n) == null) try unknown.append(vm.rt.mem, n);
+                    }
+                    return vm.rt.raiseUnknownKeywords(unknown.items);
+                }
+                if (ar.kw_rest) {
+                    swept = scope.holdRef(try RHash.init(vm.rt, leftover, vm.rt.cHash));
+                    for (0..names_len) |k| {
+                        const name = CallInfo.kwNamesOf(held_site.get())[k];
+                        if (std.mem.indexOfScalar(SymbolId, decl, name) != null) continue;
+                        const value = self.get(positional + k);
+                        try swept.get().cast(RHash).put(vm.rt, Value.fromSymbolId(name), value);
+                    }
+                }
+            }
+
+            const tail = ar.has_rest or hasOptionalTail(ar);
+            if (!self.rest_prebuilt and tail) {
+                try self.bindOptionalTail(ar, positional);
+            }
+
+            const callee_slots = ar.argc() - 1;
+            const first: usize = ar.required + ar.optional + (if (ar.has_rest) 0 else ar.post);
+
+            try self.setCalleeSlots(callee_slots);
+            for (0..decl.len) |j| {
+                self.set(first + j, if (found & bit(j) != 0) vals[j].get() else Value.absent);
+            }
+            if (ar.kw_rest) {
+                self.set(first + decl.len, swept.get());
+            }
+            if (!self.rest_prebuilt and !tail) {
+                try self.fillAbsentParams(ar, positional);
+            }
+            self.rest_prebuilt = self.rest_prebuilt or ar.has_rest;
+        }
+
+        /// Reconcile keywords, arity, and optional/rest parameters for a resolved call target.
+        /// Holds `target_inout` across any allocation and reloads `v`.
+        fn bindForCallee(
+            self: *CallConv,
+            fp: usize,
+            info: CallInfo,
+            site_val: Value,
+            target_inout: *Value,
+            def_inout: **RMethodDef,
+            v: *Views,
+        ) RtError!void {
+            const vm = self.vm;
+            const def = def_inout.*;
+            const ar = def.arity();
+            const callee_kw: []Value = if (def.kind == .iseq) def.iseq().cast(RISeq).kwNameSlice() else &.{};
+
+            var kw_site: ?Value = if (!ar.forwards and (info.flags.has_kw or info.flags.has_kwsplat or
+                info.flags.has_forward or callee_kw.len > 0))
+                (if (info.flags.has_forward) vm.forwardedCall(fp) else site_val)
+            else
+                null;
+            var kw_splat = if (kw_site) |s| CallInfo.fromValue(s).flags.has_kwsplat else false;
+            const kw_tail = def.kind == .iseq and hasKeywordTail(ar);
+
+            if (kw_site != null and callee_kw.len == 0 and !kw_tail and
+                (kw_splat or CallInfo.kwNamesOf(kw_site.?).len > 0))
+            {
+                vm.ec.sp = self.sp;
+                const scope = vm.rt.newScope();
+                defer scope.release();
+                const held_target = scope.holdRef(target_inout.*);
+                const converted = self.keywordsToHash(kw_site.?, kw_splat);
+                target_inout.* = held_target.get();
+                def_inout.* = target_inout.cast(RMethod).body();
+                v.reload();
+                try converted;
+                kw_site = null;
+                kw_splat = false;
+            }
+
+            const kw_named = kw_site != null and !kw_splat and (info.flags.has_kw or callee_kw.len > 0 or kw_tail);
+            const kw_count: usize = if (kw_splat) 1 else if (kw_named) CallInfo.kwNamesOf(kw_site.?).len else 0;
+
+            if (kw_splat and !kw_tail) {
+                vm.ec.sp = self.sp;
+                try self.bindKeywordHash(ar, callee_kw);
+            }
+
+            if (!ar.acceptsPositional(self.given - kw_count)) {
+                vm.ec.sp = self.sp;
+                return vm.rt.raiseArityFor(ar, self.given - kw_count);
+            }
+
+            if (kw_named and !kw_tail) {
+                vm.ec.sp = self.sp;
+                try self.bindKeywords(ar, self.given - kw_count, CallInfo.kwNamesOf(kw_site.?), callee_kw);
+            }
+
+            if (kw_tail) {
+                vm.ec.sp = self.sp;
+                const scope = vm.rt.newScope();
+                defer scope.release();
+                const held_target = scope.holdRef(target_inout.*);
+                const bound = self.bindKeywordTail(ar, callee_kw, if (kw_named or kw_splat) kw_site else null, kw_splat);
+                target_inout.* = held_target.get();
+                def_inout.* = target_inout.cast(RMethod).body();
+                v.reload();
+                try bound;
+            } else if (def_inout.*.kind == .iseq and hasOptionalTail(ar)) {
+                if (!self.rest_prebuilt) {
+                    std.debug.assert(kw_count == 0);
+                    vm.ec.sp = self.sp;
+                    const scope = vm.rt.newScope();
+                    defer scope.release();
+                    const held_target = scope.holdRef(target_inout.*);
+                    const bound = self.bindOptionalTail(ar, self.given);
+                    target_inout.* = held_target.get();
+                    def_inout.* = target_inout.cast(RMethod).body();
+                    v.reload();
+                    try bound;
+                }
+            } else if (def_inout.*.kind == .iseq and !kw_named and !kw_splat) {
+                if (ar.optional > 0 or ar.argc() > lir.max_args) {
+                    try self.fillAbsentParams(ar, self.given);
+                }
+            }
+        }
+    };
 
     /// Bind a block's arguments, already in `arg(1)..`: a lambda's as strictly as a
     /// method's, a proc's the forgiving way, one Array spread over its parameters and
     /// any missing ones nil. Shared by `yield` and `Proc#call`. It may allocate, so
     /// the caller reloads its views after.
-    fn bindBlockArgs(self: *VM, sp: usize, ar: Arity, lambda: bool, given_in: usize) RtError!BoundArgs {
+    fn bindBlockArgs(self: *VM, sp: usize, ar: Arity, lambda: bool, given_in: usize) RtError!CallConv {
         const regs = &self.ec.regs;
-        var given = given_in;
-        var rest_prebuilt = false;
+        var cc = CallConv.init(self, sp, @intCast(given_in));
         if (ar.packs) {
-            if (given == 1) {
+            if (cc.given == 1) {
                 regs[lir.arg(2)] = Value.fromInt(1);
-                return .{ .given = 2, .rest_prebuilt = false };
+                cc.given = 2;
+                return cc;
             }
             self.ec.sp = sp;
-            const packed_value = try self.packArgs(regs[lir.arg(1)..][0..given]);
+            const packed_value = try self.packArgs(regs[lir.arg(1)..][0..cc.given]);
             regs[lir.arg(1)] = packed_value;
-            regs[lir.arg(2)] = Value.fromInt(@intCast(given));
-            return .{ .given = 2, .rest_prebuilt = false };
+            regs[lir.arg(2)] = Value.fromInt(@intCast(cc.given));
+            cc.given = 2;
+            return cc;
         }
         if (lambda) {
-            if (!ar.acceptsPositional(given)) return self.rt.raiseArityFor(ar, given);
-        } else if (given == 1) {
+            if (!ar.acceptsPositional(cc.given)) return self.rt.raiseArityFor(ar, cc.given);
+        } else if (cc.given == 1) {
             if (blockAutosplatLen(ar, regs[lir.arg(1)])) |n| {
                 if (n + 1 <= lir.max_args) {
                     // The Array itself lives in `arg(1)`, the first slot written, so
@@ -1077,7 +1539,7 @@ pub const VM = struct {
                     var staged: [lir.max_args]Value = undefined;
                     for (regs[lir.arg(1)].cast(RArray).slice(), 0..) |elem, i| staged[i] = elem;
                     for (staged[0..n], 0..) |elem, i| regs[lir.arg(@intCast(i + 1))] = elem;
-                    given = n;
+                    cc.given = @intCast(n);
                 } else if (!ar.has_rest) {
                     // A rest-less block declares at most `max_args - 1` parameters,
                     // and CRuby discards the tail, so nothing past the window binds.
@@ -1085,7 +1547,7 @@ pub const VM = struct {
                     var staged: [lir.max_args]Value = undefined;
                     for (regs[lir.arg(1)].cast(RArray).slice()[0..window], 0..) |elem, i| staged[i] = elem;
                     for (staged[0..window], 0..) |elem, i| regs[lir.arg(@intCast(i + 1))] = elem;
-                    given = window;
+                    cc.given = window;
                 } else {
                     // Too wide to spread, but the tail has a rest to go into: build
                     // that Array here and let `gather_rest` claim it out of
@@ -1107,17 +1569,16 @@ pub const VM = struct {
                     for (0..lead) |i| regs[lir.arg(@intCast(i + 1))] = held.ptr().get(@intCast(i)) catch unreachable;
 
                     self.ec.pending_rest = rest.get();
-                    rest_prebuilt = true;
-                    given = n;
+                    cc.rest_prebuilt = true;
+                    cc.given = @intCast(n);
                 }
             }
         }
 
         // Nil fill missing params
         const fill_to = @min(ar.required, lir.max_args - 1);
-        var missing = given;
-        while (missing < fill_to) : (missing += 1) regs[lir.arg(@intCast(missing + 1))] = .qnil;
-        return .{ .given = given, .rest_prebuilt = rest_prebuilt };
+        cc.fill(cc.given, fill_to, .qnil);
+        return cc;
     }
 
     /// A packing block's value: the one argument, nil for none, or an Array of several.
@@ -1149,257 +1610,8 @@ pub const VM = struct {
         return ar.optional > 0 and ((ar.has_rest and !ar.forwards) or ar.post > 0);
     }
 
-    /// Bind `total` positional arguments, read through `src.at(i)`, for a callee with
-    /// an optional tail: posts take theirs from the end, optionals fill left to right
-    /// from what is left, and the rest gets the middle. The rest Array (posts riding on
-    /// its end, for the prologue to pop) goes to `pending_rest`; a rest-less callee's
-    /// posts land in the slots after its optionals. The caller has checked `total`.
-    fn bindOptionalTail(self: *VM, ar: Arity, total: usize, src: anytype) RtError!void {
-        const lead: usize = ar.required;
-        const post: usize = ar.post;
-        std.debug.assert(total >= lead + post);
-        const head = lead + @min(total - lead - post, ar.optional);
-        const window = lead + ar.optional;
-        std.debug.assert(window < lir.max_args);
-
-        // The Array first: it allocates, and nothing is staged outside the GC's view yet.
-        if (ar.has_rest) {
-            const scope = self.rt.newScope();
-            defer scope.release();
-            const rest = scope.hold(RArray, try RArray.init(self.rt, total - head, self.rt.cArray));
-            for (head..total) |i| try rest.ptr().push(self.rt, src.at(i));
-            self.ec.pending_rest = rest.get();
-        }
-
-        // Read out before any write, since a source slot can be another's destination.
-        var staged: [lir.max_args]Value = undefined;
-        for (0..head) |i| staged[i] = src.at(i);
-        var posts: [lir.max_args]Value = undefined;
-        if (!ar.has_rest) {
-            std.debug.assert(window + post < lir.max_args);
-            for (0..post) |j| posts[j] = src.at(total - post + j);
-        }
-
-        const regs = &self.ec.regs;
-        for (0..head) |i| regs[lir.arg(@intCast(1 + i))] = staged[i];
-        for (head..window) |i| regs[lir.arg(@intCast(1 + i))] = Value.absent;
-        if (!ar.has_rest) {
-            for (0..post) |j| regs[lir.arg(@intCast(1 + window + j))] = posts[j];
-        }
-    }
-
     fn hasKeywordTail(ar: Arity) bool {
         return ar.kw_rest or (ar.keywords() > 0 and ((ar.has_rest and !ar.forwards) or ar.post > 0));
-    }
-
-    fn bindKeywordTail(
-        self: *VM,
-        ar: Arity,
-        callee_kw: []const Value,
-        given: u16,
-        sp: usize,
-        site: ?Value,
-        splat: bool,
-        positional_bound: bool,
-    ) RtError!usize {
-        // Copied out: the names live in the callee's ISeq, which an allocation can move.
-        var decl_buf: [64]SymbolId = undefined;
-        for (callee_kw, 0..) |n, j| decl_buf[j] = n.toSymbolId();
-        const decl = decl_buf[0..callee_kw.len];
-
-        const scope = self.rt.newScope();
-        defer scope.release();
-        const held_site = scope.holdRef(site orelse Value.qnil);
-        const kw_count: usize = if (splat) 1 else if (site) |s| CallInfo.kwNamesOf(s).len else 0;
-        const positional = given - kw_count;
-
-        var vals: [64]handle.Ref = undefined;
-        var found: u64 = 0;
-        var swept = scope.holdRef(Value.qnil);
-
-        if (splat) {
-            const src = self.stagedArg(&self.ec.regs, sp, given, given);
-            if (!src.isHash()) {
-                return self.rt.raiseWith(self.rt.eNotImplementedError, "`**` on a non-Hash is not supported yet");
-            }
-            const h = scope.hold(RHash, src);
-            var n_found: usize = 0;
-            var it = h.ptr().iterator();
-            while (it.next() catch unreachable) |pair| {
-                const j = declaredKeywordId(decl, pair.key) orelse continue;
-                if (found & bit(j) == 0) n_found += 1;
-                found |= bit(j);
-                vals[j] = scope.holdRef(pair.value);
-            }
-            try self.checkMissingKeywords(ar, decl, found);
-            if (n_found != h.ptr().size()) {
-                if (!ar.kw_rest) {
-                    var unknown: std.ArrayList(SymbolId) = .empty;
-                    defer unknown.deinit(self.rt.mem);
-                    var extra = h.ptr().iterator();
-                    while (extra.next() catch unreachable) |pair| {
-                        if (declaredKeywordId(decl, pair.key) != null) continue;
-                        // Naming a non-Symbol key in the error needs `inspect`.
-                        if (!pair.key.isSymbol()) {
-                            return self.rt.raiseWith(self.rt.eNotImplementedError, "a non-Symbol key in `**` is not supported yet");
-                        }
-                        try unknown.append(self.rt.mem, pair.key.toSymbolId());
-                    }
-                    return self.rt.raiseUnknownKeywords(unknown.items);
-                }
-            }
-            if (ar.kw_rest) {
-                // A copy keeps every key's stored hash, and the declared keys come back
-                // out by Symbol, so neither step runs Ruby.
-                swept = scope.holdRef(try RHash.copy(self.rt, h.get(), self.rt.cHash));
-                for (decl, 0..) |name, j| {
-                    if (found & bit(j) != 0) _ = try swept.get().cast(RHash).delete(self.rt, Value.fromSymbolId(name));
-                }
-            }
-        } else {
-            const names_len = if (site) |s| CallInfo.kwNamesOf(s).len else 0;
-            var leftover: usize = 0;
-            for (0..names_len) |k| {
-                const name = CallInfo.kwNamesOf(held_site.get())[k];
-                const value = self.stagedArg(&self.ec.regs, sp, given, positional + 1 + k);
-                const j = std.mem.indexOfScalar(SymbolId, decl, name) orelse {
-                    leftover += 1;
-                    continue;
-                };
-                found |= bit(j);
-                vals[j] = scope.holdRef(value);
-            }
-            try self.checkMissingKeywords(ar, decl, found);
-            if (leftover > 0 and !ar.kw_rest) {
-                var unknown: std.ArrayList(SymbolId) = .empty;
-                defer unknown.deinit(self.rt.mem);
-                for (CallInfo.kwNamesOf(held_site.get())) |n| {
-                    if (std.mem.indexOfScalar(SymbolId, decl, n) == null) try unknown.append(self.rt.mem, n);
-                }
-                return self.rt.raiseUnknownKeywords(unknown.items);
-            }
-            if (ar.kw_rest) {
-                // Sized up front, so no put grows the table; Symbol keys hash natively.
-                swept = scope.holdRef(try RHash.init(self.rt, leftover, self.rt.cHash));
-                for (0..names_len) |k| {
-                    const name = CallInfo.kwNamesOf(held_site.get())[k];
-                    if (std.mem.indexOfScalar(SymbolId, decl, name) != null) continue;
-                    const value = self.stagedArg(&self.ec.regs, sp, given, positional + 1 + k);
-                    try swept.get().cast(RHash).put(self.rt, Value.fromSymbolId(name), value);
-                }
-            }
-        }
-
-        const tail = ar.has_rest or hasOptionalTail(ar);
-        if (!positional_bound and tail) {
-            const Src = struct {
-                vm: *VM,
-                sp: usize,
-                given: u16,
-                fn at(src: @This(), i: usize) Value {
-                    return src.vm.stagedArg(&src.vm.ec.regs, src.sp, src.given, 1 + i);
-                }
-            };
-            try self.bindOptionalTail(ar, positional, Src{ .vm = self, .sp = sp, .given = given });
-        }
-
-        const caller_argc = @as(usize, given) + 1;
-        const caller_overflow = if (caller_argc > lir.max_args) caller_argc - lir.max_args else 0;
-        const caller_base_sp = sp - (if (caller_overflow > 0) caller_overflow + 1 else 0);
-
-        const callee_argc = ar.argc();
-        const callee_overflow = if (callee_argc > lir.max_args) callee_argc - lir.max_args else 0;
-
-        const regs = &self.ec.regs;
-        const first: usize = 1 + ar.required + ar.optional + (if (ar.has_rest) 0 else ar.post);
-
-        if (callee_overflow > 0) {
-            if (caller_base_sp + callee_overflow + 1 > self.ec.stack.len) {
-                return error.RubyException;
-            }
-        }
-
-        for (0..decl.len) |j| {
-            const dst_slot = first + j;
-            const val = if (found & bit(j) != 0) vals[j].get() else Value.absent;
-            if (dst_slot < lir.max_args) {
-                regs[lir.arg(@intCast(dst_slot))] = val;
-            } else {
-                self.ec.stack[caller_base_sp + (dst_slot - lir.max_args)] = val;
-            }
-        }
-        if (ar.kw_rest) {
-            const dst_slot = first + decl.len;
-            if (dst_slot < lir.max_args) {
-                regs[lir.arg(@intCast(dst_slot))] = swept.get();
-            } else {
-                self.ec.stack[caller_base_sp + (dst_slot - lir.max_args)] = swept.get();
-            }
-        }
-        if (callee_overflow > 0) {
-            self.ec.stack[caller_base_sp + callee_overflow] = Value.fromInt(callee_overflow);
-        }
-        if (!positional_bound and !tail) try self.fillAbsentParams(regs, caller_base_sp, ar, positional);
-
-        const new_sp = if (callee_overflow > 0)
-            caller_base_sp + callee_overflow + 1
-        else if (caller_overflow > 0)
-            sp
-        else
-            caller_base_sp;
-        return new_sp;
-    }
-
-    fn declaredKeywordId(decl: []const SymbolId, key: Value) ?usize {
-        if (!key.isSymbol()) return null;
-        return std.mem.indexOfScalar(SymbolId, decl, key.toSymbolId());
-    }
-
-    fn checkMissingKeywords(self: *VM, ar: Arity, decl: []const SymbolId, found: u64) RtError!void {
-        var missing: std.ArrayList(SymbolId) = .empty;
-        defer missing.deinit(self.rt.mem);
-        for (decl, 0..) |n, j| {
-            if (found & bit(j) == 0 and ar.kwRequiredAt(j)) try missing.append(self.rt.mem, n);
-        }
-        if (missing.items.len > 0) return self.rt.raiseMissingKeywords(missing.items);
-    }
-
-    fn fillAbsentParams(
-        self: *VM,
-        regs: []Value,
-        caller_base_sp: usize,
-        ar: Arity,
-        positional: usize,
-    ) RtError!void {
-        const callee_argc = ar.argc();
-        const callee_overflow = if (callee_argc > lir.max_args) callee_argc - lir.max_args else 0;
-
-        const end: usize = 1 + ar.required + ar.optional;
-        const reg_end = @min(end, lir.max_args);
-        var i: usize = 1 + positional;
-        while (i < reg_end) : (i += 1) regs[lir.arg(@intCast(i))] = Value.absent;
-
-        if (callee_overflow > 0) {
-            if (caller_base_sp + callee_overflow + 1 > self.ec.stack.len) {
-                return error.RubyException;
-            }
-
-            var slot: usize = @max(lir.max_args, 1 + positional);
-            while (slot < end) : (slot += 1) {
-                self.ec.stack[caller_base_sp + (slot - lir.max_args)] = Value.absent;
-            }
-            self.ec.stack[caller_base_sp + callee_overflow] = Value.fromInt(callee_overflow);
-        }
-
-        // A producer that forgot to fill leaves the register file's cold `qundef` in a
-        // declared slot, which would bind as a value. Catching that needs a stale
-        // *valid* register to not look the same, so this only trips on a cold file —
-        // the real guarantee is a test per producer path.
-        if (std.debug.runtime_safety) {
-            const declared = @min(@as(usize, ar.argc()), lir.max_args);
-            var k: usize = 1;
-            while (k < declared) : (k += 1) std.debug.assert(regs[lir.arg(@intCast(k))] != Value.qundef);
-        }
     }
 
     pub fn eval(self: *VM, iseq_val: Value) Error!Value {
@@ -2247,40 +2459,22 @@ pub const VM = struct {
             },
             .call, .callstatic, .callfinal => {
                 const x: Call = @bitCast(v.words[pc]);
-                const info = CallInfo.fromValue(v.iseq.callInfoSlice()[x.ci]);
-                // Still a Symbol while the builtins load: dispatch as usual until linked.
+                const site_val = v.iseq.callInfoSlice()[x.ci];
+                const info = CallInfo.fromValue(site_val);
+                // Unlinked slots still hold a Symbol while builtins load.
                 const static_target: ?Value = if ((x.op == .callstatic or x.op == .callfinal) and !v.iseq.constSlice()[x.k + 1].isSymbol()) v.iseq.constSlice()[x.k + 1] else null;
-                // Publish the stack top before transferring control: everything below
-                // this point may allocate, collect, or push a frame of its own, and all
-                // of that reads `self.ec.sp`.
                 self.ec.sp = sp;
 
-                // Nothing to bind: the arguments are already in the callee's registers.
                 if (x.simple) if (static_target) |target| {
-                    if (sp + frame_header_len > self.ec.stack.len) {
-                        try self.intoHandler(self.overflow(), cursor, entry_sp);
+                    self.enterFrame(.{ .pc = @intCast(pc + 1), .argc = info.argc }, target, .qnil, cursor) catch |err| {
+                        try self.intoHandler(err, cursor, entry_sp);
                         continue :vm v.step(publish, pc);
-                    }
-                    self.ec.stack[sp + frame_prev_fp] = Value.fromInt(@intCast(fp));
-                    self.ec.stack[sp + frame_ret_pc] = (FrameCall{ .pc = @intCast(pc + 1), .argc = info.argc }).toValue();
-                    self.ec.stack[sp + frame_method] = target;
-                    self.ec.stack[sp + frame_block] = .qnil;
-                    self.ec.stack[sp + frame_env] = Value.fromInt(@intCast(sp + frame_header_len));
-                    fp = sp;
-                    sp += frame_header_len;
-                    base = fp + frame_header_len;
-                    self.ec.sp = sp;
-                    self.ec.fp = fp;
-                    v.method = &self.ec.stack[fp + frame_method];
-                    v.reload();
-                    pc = 0;
+                    };
                     continue :vm v.step(publish, pc);
                 };
 
                 var missing: ?SymbolId = null;
-                // `findMethod`, `superStart` and `findInstanceMethod` all allocate
-                // nothing, so the entry and def pointers below are good until the first
-                // allocating step of whichever arm runs.
+
                 var mv = if (static_target) |m| static: {
                     if (m.isNil()) {
                         const err = self.rt.raiseNoMethod(regs[0], info.name);
@@ -2289,8 +2483,6 @@ pub const VM = struct {
                     }
                     break :static m;
                 } else if (info.flags.is_super) sup: {
-                    // A block frame's slot holds the `RBlock`, which names the method
-                    // it was made in.
                     var running = self.ec.stack[fp + frame_method];
                     if (running.isLayout(.block)) running = running.cast(RBlock).home;
                     if (!running.isLayout(.method)) {
@@ -2304,8 +2496,7 @@ pub const VM = struct {
                         try self.intoHandler(err, cursor, entry_sp);
                         continue :vm v.step(publish, pc);
                     };
-                    // The name is the def's, not the call site's: an aliased method
-                    // resumes under the name it was originally defined as.
+                    // Look up the original definition name in case the method was aliased.
                     const id = running.cast(RMethod).body().original_id;
                     break :sup self.rt.findInstanceMethod(start, id) orelse {
                         const err = self.rt.raiseNoSuperMethod(regs[0], id);
@@ -2313,8 +2504,6 @@ pub const VM = struct {
                         continue :vm v.step(publish, pc);
                     };
                 } else self.rt.findMethod(regs[0], info.name) orelse mm: {
-                    // A miss calls `method_missing` with the name in front, which is
-                    // put there once the arguments are all in place below.
                     missing = info.name;
                     break :mm self.rt.findMethodMissing(regs[0]) orelse {
                         const err = self.rt.raiseNoMethod(regs[0], info.name);
@@ -2322,13 +2511,9 @@ pub const VM = struct {
                         continue :vm v.step(publish, pc);
                     };
                 };
-                // Before arity: a delegating entry has no arity of its own, and this
-                // is the order that answers NoMethodError when both are wrong. A `super`
-                // site is a self call, so this skips it — `super` may target a private
-                // method, which is the whole point of `private` plus `super`.
+
+                // Check visibility before resolving zsuper or checking arity.
                 if (static_target == null and missing == null and !info.flags.self_call and mv.cast(RMethod).visibility == .private) private: {
-                    // A private method out of reach is a miss too, as far as an
-                    // overriding `method_missing` is concerned.
                     if (self.rt.findMethodMissing(regs[0])) |m| {
                         missing = info.name;
                         mv = m;
@@ -2338,12 +2523,8 @@ pub const VM = struct {
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.step(publish, pc);
                 }
-                // `var`: the arg-gathering allocations below (a `*rest` callee's Array)
-                // can compact the heap and relocate the `RMethod`/`RMethodDef` cells.
-                // Neither `target` nor `def` is a GC root yet — the callee's method is
-                // only rooted once stored in its frame — so those paths hold `target`
-                // and reload both from the handle afterward.
-                // A bound target was resolved when it was bound.
+
+                // `target` is not rooted until pushed in a frame; paths that allocate reload it.
                 var target = if (static_target != null) mv else self.rt.resolveZSuper(self.rt.classOf(regs[0]), mv) orelse {
                     const err = self.rt.raiseNoMethod(regs[0], info.name);
                     try self.intoHandler(err, cursor, entry_sp);
@@ -2352,257 +2533,54 @@ pub const VM = struct {
                 if (x.op == .callfinal and static_target == null and missing == null) bindFinal(self.rt, &v, x, info.argc - 1, target);
                 var def = target.cast(RMethod).body();
 
-                var given = info.argc - 1;
-                var rest_prebuilt = false;
-                // `bar(...)`: forward this frame's args past its leading requireds
-                // (`first = required + 1`), shifted down by `s` to the callee's slots.
-                // The compiler already parallel-copied the register window; the VM
-                // handles the stack-overflow tail (and a `*rest` callee's Array).
+                var cc = CallConv.init(self, sp, info.argc - 1);
+
                 if (info.flags.has_forward) {
-                    const fwd_method = self.ec.stack[fp + frame_method];
-                    std.debug.assert(fwd_method.header().bits.layout == .method);
-                    const first: usize = @as(usize, @intCast(fwd_method.cast(RMethod).body().arity().required)) + 1;
-                    const s = first - 1;
-                    const fwd_argc: usize = self.frameCall(fp).argc;
-                    const fwd_count = fwd_argc - first;
-                    const a = def.arity();
-
-                    // Forwarded arg `i`: register-window ones are at the callee's
-                    // `arg(1 + i)` (compiler-placed); overflow sits below `fp` (the `+ 1`
-                    // skips the count slot). Recomputed per read to survive a collection.
-                    const Fwd = struct {
-                        fn at(vm: *VM, frame: usize, argc: usize, base_first: usize, i: usize) Value {
-                            const p = base_first + i;
-                            return if (p < lir.max_args)
-                                vm.ec.regs[lir.arg(@intCast(1 + i))]
-                            else
-                                vm.ec.stack[frame - (argc - p + 1)];
-                        }
+                    const scope = self.rt.newScope();
+                    defer scope.release();
+                    const held_target = scope.holdRef(target);
+                    const res = cc.forwardFromFrame(fp, target, missing);
+                    target = held_target.get();
+                    def = target.cast(RMethod).body();
+                    v.reload();
+                    sp = cc.sp;
+                    res catch |err| {
+                        try self.intoHandler(err, cursor, entry_sp);
+                        continue :vm v.step(publish, pc);
                     };
-
-                    if (def.kind == .iseq and a.has_rest and !a.forwards and missing == null and !hasKeywordTail(a)) {
-                        // `*rest` callee: build its Array here from the forwarded args
-                        // (like the splat array-consuming path). `!forwards` because a
-                        // `...` callee reports `has_rest` but gathers nothing.
-                        const lead: usize = a.required;
-                        const post: usize = a.post;
-                        if (lead >= lir.max_args) {
-                            self.ec.sp = sp;
-                            const err = self.rt.raisef(self.rt.eNotImplementedError, "more than {d} required parameters before a splat is not supported yet", .{lir.max_args - 1});
-                            try self.intoHandler(err, cursor, entry_sp);
-                            continue :vm v.step(publish, pc);
-                        }
-                        self.ec.sp = sp;
-                        if (fwd_count < lead + post) {
-                            const err = self.rt.raiseArityAtLeast(fwd_count, lead + post);
-                            try self.intoHandler(err, cursor, entry_sp);
-                            continue :vm v.step(publish, pc);
-                        }
-                        const scope = self.rt.newScope();
-                        defer scope.release();
-                        // Building the Array can collect and move the callee's method;
-                        // hold it and reload `def`/`target` before this block releases.
-                        const held_target = scope.holdRef(target);
-                        defer {
-                            target = held_target.get();
-                            def = target.cast(RMethod).body();
-                        }
-                        // Rest is everything past the leads and the optionals the call
-                        // fills; the callee's prologue pops the trailing `post` off the end.
-                        const Src = struct {
-                            vm: *VM,
-                            fp: usize,
-                            argc: usize,
-                            first: usize,
-                            fn at(src: @This(), i: usize) Value {
-                                return Fwd.at(src.vm, src.fp, src.argc, src.first, i);
-                            }
-                        };
-                        self.bindOptionalTail(a, fwd_count, Src{ .vm = self, .fp = fp, .argc = fwd_argc, .first = first }) catch |err| {
-                            try self.intoHandler(err, cursor, entry_sp);
-                            continue :vm v.step(publish, pc);
-                        };
-                        given = @intCast(fwd_count);
-                        rest_prebuilt = true;
-                        // Nothing spilled, but the dynamic `dropargs` still wants a slot.
-                        if (sp + 1 > self.ec.stack.len) {
-                            try self.intoHandler(self.overflow(), cursor, entry_sp);
-                            continue :vm v.step(publish, pc);
-                        }
-                        self.ec.stack[sp] = Value.fromInt(0);
-                        sp += 1;
-                        v.reload();
-                    } else {
-                        // Fixed, native or `...` callee: relocate the overflow tail into
-                        // arg regs + stack. `given` drives arity; no Array is built.
-                        self.ec.sp = sp;
-                        var pushed: usize = 0;
-                        var p: usize = lir.max_args;
-                        while (p < fwd_argc) : (p += 1) {
-                            const val = self.ec.stack[fp - (fwd_argc - p + 1)];
-                            const dst = p - s;
-                            if (dst < lir.max_args) {
-                                regs[lir.arg(@intCast(dst))] = val;
-                            } else {
-                                if (sp + 1 > self.ec.stack.len) {
-                                    try self.intoHandler(self.overflow(), cursor, entry_sp);
-                                    continue :vm v.step(publish, pc);
-                                }
-                                self.ec.stack[sp] = val;
-                                sp += 1;
-                                pushed += 1;
-                            }
-                        }
-                        if (sp + 1 > self.ec.stack.len) {
-                            try self.intoHandler(self.overflow(), cursor, entry_sp);
-                            continue :vm v.step(publish, pc);
-                        }
-                        self.ec.stack[sp] = Value.fromInt(@intCast(pushed));
-                        sp += 1;
-                        given = @intCast(fwd_count);
-                        v.reload();
-                    }
-                }
-                // Caller has a splat: `foo(*args)`
-                else if (info.flags.has_splat) {
-                    // def foo(a, b, *c, d)
-                    //            |   ^  <- splat_slot
-                    //            argc?
-                    const splat_slot: usize = info.argc - 1;
-                    const a = def.arity();
-
-                    // Callee gathers its own rest: `def foo(bar, *baz)`. A `...` callee
-                    // reports `has_rest` too but gathers nothing, so it expands below.
-                    // A call that also passes keywords stages their values at the end of
-                    // the splat Array, and this path would sweep them into the rest
-                    // Array, so it expands below too.
-                    const kw_at_end = info.flags.has_kw or info.flags.has_kwsplat;
-                    if (def.kind == .iseq and a.has_rest and !a.forwards and !kw_at_end and missing == null) {
-                        // Array-consuming rest path: a `*rest` callee reads the tail as
-                        // an Array, so rather than splatting the whole Array onto the
-                        // stack and regathering it, build the rest (plus posts) Array
-                        // directly and fill only the `required` lead slots. Never spills
-                        // the (maybe huge) splat to the stack. The callee's prologue pops
-                        // the trailing `post` args off the Array it gets back.
-                        const lead: usize = a.required;
-                        const post: usize = a.post;
-                        if (lead >= lir.max_args) {
-                            self.ec.sp = sp;
-                            const err = self.rt.raisef(self.rt.eNotImplementedError, "more than {d} required parameters before a splat is not supported yet", .{lir.max_args - 1});
-                            try self.intoHandler(err, cursor, entry_sp);
-                            continue :vm v.step(publish, pc);
-                        }
-                        // def foo(bar, *baz)
-                        //         ^
-                        const prefix = splat_slot - 1; // positional args before the splat
-                        self.ec.sp = sp;
-                        const scope = self.rt.newScope();
-                        defer scope.release();
-                        // Building the rest Array can collect and move the callee's
-                        // method; hold it and reload `def`/`target` before release.
-                        const held_target = scope.holdRef(target);
-                        defer {
-                            target = held_target.get();
-                            def = target.cast(RMethod).body();
-                        }
-                        const held = scope.hold(RArray, regs[splat_slot]);
-                        const total = prefix + held.ptr().len();
-                        if (total < lead + post) {
-                            const err = self.rt.raiseArityAtLeast(total, lead + post);
-                            try self.intoHandler(err, cursor, entry_sp);
-                            continue :vm v.step(publish, pc);
-                        }
-                        // The leftover positional prefix, then the splat tail. Filling
-                        // the lead slots clobbers the splat Array's register, but `held`
-                        // keeps it alive.
-                        const Src = struct {
-                            vm: *VM,
-                            prefix: usize,
-                            splat: @TypeOf(held),
-                            fn at(src: @This(), i: usize) Value {
-                                return if (i < src.prefix)
-                                    src.vm.ec.regs[lir.arg(@intCast(1 + i))]
-                                else
-                                    src.splat.ptr().get(@intCast(i - src.prefix)) catch unreachable;
-                            }
-                        };
-                        self.bindOptionalTail(a, total, Src{ .vm = self, .prefix = prefix, .splat = held }) catch |err| {
-                            try self.intoHandler(err, cursor, entry_sp);
-                            continue :vm v.step(publish, pc);
-                        };
-                        // The generic arity check below wants the real total (≥ min).
-                        given = @intCast(total);
-                        rest_prebuilt = true;
-                        // Nothing spilled, but the caller still emits a dynamic
-                        // `dropargs`; give it a zero-count slot to drop.
-                        if (sp + 1 > self.ec.stack.len) {
-                            try self.intoHandler(self.overflow(), cursor, entry_sp);
-                            continue :vm v.step(publish, pc);
-                        }
-                        self.ec.stack[sp] = Value.fromInt(0);
-                        sp += 1;
-                        v.reload();
-                    } else {
-                        // Full expansion (fixed callee, variadic native, or `...`, which
-                        // reads its args where they land): splice the Array into the arg
-                        // registers; any beyond the window spill to the stack below the
-                        // callee's fp, in argument order with the count on top — the same
-                        // layout a static overflow uses, read via the same `ldrarg` and
-                        // dropped by the caller's dynamic `dropargs`. The count is a
-                        // fixnum, so the conservative GC scan skips it.
-                        const arr = regs[splat_slot].cast(RArray);
-                        const n = arr.len();
-                        const window = @min(n, lir.max_args - splat_slot);
-                        for (0..window) |ix| regs[splat_slot + ix] = arr.get(@intCast(ix)) catch unreachable;
-
-                        const over = n - window;
-                        if (sp + over + 1 > self.ec.stack.len or splat_slot + n > FrameCall.max_argc) {
-                            self.ec.sp = sp;
-                            try self.intoHandler(self.overflow(), cursor, entry_sp);
-                            continue :vm v.step(publish, pc);
-                        }
-                        for (window..n) |ix| {
-                            self.ec.stack[sp] = arr.get(@intCast(ix)) catch unreachable;
-                            sp += 1;
-                        }
-                        self.ec.stack[sp] = Value.fromInt(@intCast(over));
-                        sp += 1;
-
-                        given = @intCast(splat_slot - 1 + n);
-                    }
+                } else if (info.flags.has_splat) {
+                    const scope = self.rt.newScope();
+                    defer scope.release();
+                    const held_target = scope.holdRef(target);
+                    const res = cc.expandSplat(info, target, missing);
+                    target = held_target.get();
+                    def = target.cast(RMethod).body();
+                    v.reload();
+                    sp = cc.sp;
+                    res catch |err| {
+                        try self.intoHandler(err, cursor, entry_sp);
+                        continue :vm v.step(publish, pc);
+                    };
                 }
 
-                // `send`/`__send__`: pure delegation. The symbol at `arg(1)` names the
-                // real method; drop it, shift the forwarded args down one slot, re-resolve,
-                // and dispatch that — bypassing visibility, the way `send` does. A loop, so
-                // `send(:send, :foo, ...)` unwraps in one place. Args are already
-                // materialized (splat/forward handled above), so this is a straight re-pack:
-                // window slots shift left, and a spilled arg already sits where the shorter
-                // call wants it (`sp - (given - j)` for both old index `j+1` and new `j`),
-                // so those writes are self-assignments.
                 while (def.kind == .send or def.kind == .public_send) {
                     const public_only = def.kind == .public_send;
-                    if (given == 0) {
-                        self.ec.sp = sp;
+                    if (cc.given == 0) {
+                        self.ec.sp = cc.sp;
                         const err = self.rt.raiseArityAtLeast(0, 1);
                         try self.intoHandler(err, cursor, entry_sp);
                         continue :vm v.step(publish, pc);
                     }
-                    const target_id = self.rt.nameArgToId(regs[lir.arg(1)]) catch |err| {
-                        self.ec.sp = sp;
+                    const target_id = self.rt.nameArgToId(cc.get(0)) catch |err| {
+                        self.ec.sp = cc.sp;
                         try self.intoHandler(err, cursor, entry_sp);
                         continue :vm v.step(publish, pc);
                     };
-                    var j: usize = 0;
-                    while (j + 1 < given) : (j += 1) {
-                        const src = if (j + 2 < lir.max_args) regs[j + 2] else self.ec.stack[sp - (given - j)];
-                        if (j + 1 < lir.max_args) regs[j + 1] = src else self.ec.stack[sp - (given - j)] = src;
-                    }
-                    given -= 1;
+                    cc.shiftForSend();
                     const entry = self.rt.findMethod(regs[0], target_id) orelse mm: {
                         missing = target_id;
                         break :mm self.rt.findMethodMissing(regs[0]) orelse {
-                            self.ec.sp = sp;
+                            self.ec.sp = cc.sp;
                             const err = self.rt.raiseNoMethod(regs[0], target_id);
                             try self.intoHandler(err, cursor, entry_sp);
                             continue :vm v.step(publish, pc);
@@ -2615,13 +2593,13 @@ pub const VM = struct {
                             resolved = m;
                             break :private;
                         }
-                        self.ec.sp = sp;
+                        self.ec.sp = cc.sp;
                         const err = self.rt.raisePrivateMethod(regs[0], target_id);
                         try self.intoHandler(err, cursor, entry_sp);
                         continue :vm v.step(publish, pc);
                     }
                     target = self.rt.resolveZSuper(self.rt.classOf(regs[0]), resolved) orelse {
-                        self.ec.sp = sp;
+                        self.ec.sp = cc.sp;
                         const err = self.rt.raiseNoMethod(regs[0], target_id);
                         try self.intoHandler(err, cursor, entry_sp);
                         continue :vm v.step(publish, pc);
@@ -2630,214 +2608,32 @@ pub const VM = struct {
                 }
 
                 if (missing) |name| {
-                    const mm = def.arity();
-                    if (given + 2 <= lir.max_args) {
-                        var i: usize = given;
-                        while (i >= 1) : (i -= 1) regs[lir.arg(@intCast(i + 1))] = regs[lir.arg(@intCast(i))];
-                        regs[lir.arg(1)] = Value.fromSymbolId(name);
-                        given += 1;
-                    } else if (def.kind == .iseq and mm.has_rest and !mm.forwards and
-                        !info.flags.has_kw and !info.flags.has_kwsplat)
-                    {
-                        // No register left to shift into, but a rest can take the
-                        // arguments as they lie, with the name read in front of them.
-                        self.ec.sp = sp;
-                        if (!mm.acceptsPositional(given + 1)) {
-                            const err = self.rt.raiseArityFor(mm, given + 1);
-                            try self.intoHandler(err, cursor, entry_sp);
-                            continue :vm v.step(publish, pc);
-                        }
-                        const scope = self.rt.newScope();
-                        defer scope.release();
-                        const held_target = scope.holdRef(target);
-                        const Src = struct {
-                            vm: *VM,
-                            sp: usize,
-                            given: u16,
-                            name: SymbolId,
-                            fn at(src: @This(), i: usize) Value {
-                                if (i == 0) return Value.fromSymbolId(src.name);
-                                return src.vm.stagedArg(&src.vm.ec.regs, src.sp, src.given, i);
-                            }
-                        };
-                        const bound = self.bindOptionalTail(mm, given + 1, Src{ .vm = self, .sp = sp, .given = given, .name = name });
-                        target = held_target.get();
-                        def = target.cast(RMethod).body();
-                        v.reload();
-                        bound catch |err| {
-                            try self.intoHandler(err, cursor, entry_sp);
-                            continue :vm v.step(publish, pc);
-                        };
-                        given += 1;
-                        rest_prebuilt = true;
-                    } else {
-                        self.ec.sp = sp;
-                        const err = self.rt.raiseWith(self.rt.eNotImplementedError, "method_missing past the argument-register window without a rest to take the arguments");
-                        try self.intoHandler(err, cursor, entry_sp);
-                        continue :vm v.step(publish, pc);
-                    }
-                }
-
-                const ar = def.arity();
-
-                // Keyword arguments: reconcile the caller's sorted names with the
-                // callee's declared ones, which both validates them and puts each
-                // value in the slot the callee reads it from. A `...` forward names no
-                // keywords at its own call site, so the names come from the frame's
-                // own incoming call, which is where the original caller wrote them.
-                const callee_kw: []Value = if (def.kind == .iseq) def.iseq().cast(RISeq).kwNameSlice() else &.{};
-                // A `...` callee declares no keywords of its own: whatever the call
-                // named rides the forwarded tail, to be reconciled at the site that
-                // forwards it on. A `...` site names none either, so both the names and
-                // the `**h` flag come from the frame's own incoming call.
-                var kw_site: ?Value = if (!ar.forwards and (info.flags.has_kw or info.flags.has_kwsplat or
-                    info.flags.has_forward or callee_kw.len > 0))
-                    (if (info.flags.has_forward) self.forwardedCall(fp) else v.iseq.callInfoSlice()[x.ci])
-                else
-                    null;
-                var kw_splat = if (kw_site) |site| CallInfo.fromValue(site).flags.has_kwsplat else false;
-                const kw_tail = def.kind == .iseq and hasKeywordTail(ar);
-
-                // Build a hash to pass to the callee
-                if (kw_site != null and callee_kw.len == 0 and !kw_tail and
-                    (kw_splat or CallInfo.kwNamesOf(kw_site.?).len > 0))
-                {
-                    self.ec.sp = sp;
+                    self.ec.sp = cc.sp;
                     const scope = self.rt.newScope();
                     defer scope.release();
-                    // Building the Hash can collect and move the callee's method.
                     const held_target = scope.holdRef(target);
-                    const converted = self.keywordsToHash(regs, given, kw_site.?, kw_splat);
+                    const res = cc.unshiftMethodMissing(name, info, def);
                     target = held_target.get();
                     def = target.cast(RMethod).body();
                     v.reload();
-                    given = converted catch |err| {
+                    res catch |err| {
                         try self.intoHandler(err, cursor, entry_sp);
                         continue :vm v.step(publish, pc);
                     };
-                    kw_site = null;
-                    kw_splat = false;
                 }
 
-                const kw_named = kw_site != null and !kw_splat and (info.flags.has_kw or callee_kw.len > 0 or kw_tail);
-                const kw_count: usize = if (kw_splat) 1 else if (kw_named) CallInfo.kwNamesOf(kw_site.?).len else 0;
-
-                if (kw_splat and !kw_tail) {
-                    // The Hash is the last argument, and its slot is the first keyword
-                    // slot the binding writes, so it comes out first. Its values are
-                    // collected before any slot is written, so it needs no positional
-                    // check ahead of it.
-                    self.ec.sp = sp;
-                    const hash = self.stagedArg(regs, sp, given, given);
-                    sp = self.bindKeywordHash(regs, sp, given, ar, callee_kw, hash) catch |err| {
-                        try self.intoHandler(err, cursor, entry_sp);
-                        continue :vm v.step(publish, pc);
-                    };
-                    self.ec.sp = sp;
-                }
-
-                // Keywords are bound by name, so they are not part of the count: what
-                // is left after them is what the positional parameters have to take.
-                // Checked before named keywords bind, which slides them up past any
-                // optional positional the call left out and needs that gap not to be
-                // negative.
-                if (!ar.acceptsPositional(given - kw_count)) {
-                    self.ec.sp = sp;
-                    const err = self.rt.raiseArityFor(ar, given - kw_count);
+                cc.bindForCallee(fp, info, v.iseq.callInfoSlice()[x.ci], &target, &def, &v) catch |err| {
+                    sp = cc.sp;
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.step(publish, pc);
-                }
-
-                if (kw_named and !kw_tail) {
-                    self.ec.sp = sp;
-                    sp = self.bindKeywords(regs, sp, given, ar, given - kw_count, CallInfo.kwNamesOf(kw_site.?), callee_kw) catch |err| {
-                        try self.intoHandler(err, cursor, entry_sp);
-                        continue :vm v.step(publish, pc);
-                    };
-                    self.ec.sp = sp;
-                }
-
-                // Declared slots nothing arrived for read `absent`, which is how an
-                // optional parameter knows to run its default. `given` is the count that
-                // landed, not the one the site was written with, so this is right for a
-                // splat's expansion, a `...` forward's width and `send`'s shift alike.
-                // A splat or `...` into a `*rest` callee bound its optional tail already.
-                if (kw_tail) {
-                    self.ec.sp = sp;
-                    const scope = self.rt.newScope();
-                    defer scope.release();
-                    // The `**` Hash and the rest Array can collect and move the method.
-                    const held_target = scope.holdRef(target);
-                    const bound = self.bindKeywordTail(ar, callee_kw, given, sp, if (kw_named or kw_splat) kw_site else null, kw_splat, rest_prebuilt);
-                    target = held_target.get();
-                    def = target.cast(RMethod).body();
-                    v.reload();
-                    sp = bound catch |err| {
-                        try self.intoHandler(err, cursor, entry_sp);
-                        continue :vm v.step(publish, pc);
-                    };
-                    self.ec.sp = sp;
-                    rest_prebuilt = rest_prebuilt or ar.has_rest;
-                } else if (def.kind == .iseq and hasOptionalTail(ar)) bind: {
-                    if (rest_prebuilt) break :bind;
-                    std.debug.assert(kw_count == 0);
-                    self.ec.sp = sp;
-                    const scope = self.rt.newScope();
-                    defer scope.release();
-                    // Building the rest Array can collect and move the callee's method.
-                    const held_target = scope.holdRef(target);
-                    const Src = struct {
-                        vm: *VM,
-                        sp: usize,
-                        given: u16,
-                        fn at(src: @This(), i: usize) Value {
-                            return src.vm.stagedArg(&src.vm.ec.regs, src.sp, src.given, 1 + i);
-                        }
-                    };
-                    const bound = self.bindOptionalTail(ar, given, Src{ .vm = self, .sp = sp, .given = given });
-                    target = held_target.get();
-                    def = target.cast(RMethod).body();
-                    v.reload();
-                    bound catch |err| {
-                        try self.intoHandler(err, cursor, entry_sp);
-                        continue :vm v.step(publish, pc);
-                    };
-                    rest_prebuilt = ar.has_rest;
-                } else if (def.kind == .iseq) {
-                    if (!kw_named and !kw_splat) {
-                        const callee_argc = ar.argc();
-                        const callee_overflow = if (callee_argc > lir.max_args) callee_argc - lir.max_args else 0;
-                        if (ar.optional > 0 or callee_overflow > 0) {
-                            const caller_argc = @as(usize, given) + 1;
-                            const caller_overflow = if (caller_argc > lir.max_args) caller_argc - lir.max_args else 0;
-                            const caller_base_sp = sp - (if (caller_overflow > 0) caller_overflow + 1 else 0);
-
-                            self.fillAbsentParams(regs, caller_base_sp, ar, given) catch |err| {
-                                try self.intoHandler(err, cursor, entry_sp);
-                                continue :vm v.step(publish, pc);
-                            };
-
-                            sp = if (callee_overflow > 0)
-                                caller_base_sp + callee_overflow + 1
-                            else if (caller_overflow > 0)
-                                sp
-                            else
-                                caller_base_sp;
-                            self.ec.sp = sp;
-                        }
-                    }
-                }
+                };
+                sp = cc.sp;
+                const given = cc.given;
+                const rest_prebuilt = cc.rest_prebuilt;
 
                 switch (def.kind) {
                     .native => {
-                        // A native gets a real frame, so it sits on the stack like any
-                        // callee: a re-entrant call from inside it pushes above it, and
-                        // `callerCref`/`callerIseq` reach the calling Ruby frame through
-                        // `prev_fp`. `ret_pc == 0` marks it (there is no bytecode to
-                        // resume).
                         const g: usize = @intCast(given);
-                        // A spilled call needs its args gathered; a plain one does not, so
-                        // it only needs the header.
                         const spilled = g + 1 > lir.max_args;
                         const need = frame_header_len + if (spilled) g else 0;
                         if (sp + need > self.ec.stack.len) {
@@ -2854,13 +2650,9 @@ pub const VM = struct {
                         self.ec.fp = nfp;
                         self.ec.passed_block = self.ec.stack[nfp + frame_block];
 
-                        // The native needs one contiguous, GC-scanned slice of its args.
-                        // When they all fit the register window they already are that — a
-                        // slice of `regs`, which the collector scans — so pass it as-is,
-                        // no copy. Only a spilled call has its args split between the window
-                        // and the caller's overflow below the frame; gather those onto the
-                        // stack (also scanned), not a local buffer, because a native can
-                        // collect while still reading its args (e.g. `sprintf`).
+                        // Pass `regs` directly when args fit in the window; otherwise gather
+                        // them onto the GC-scanned stack so allocations inside the native
+                        // cannot invalidate the slice.
                         const native_args = if (!spilled) na: {
                             self.ec.sp = nfp + frame_header_len;
                             break :na regs[1 .. g + 1];
@@ -2868,10 +2660,7 @@ pub const VM = struct {
                             const nbase = nfp + frame_header_len;
                             var i: usize = 0;
                             while (i < g) : (i += 1) {
-                                self.ec.stack[nbase + i] = if (i + 1 < lir.max_args)
-                                    regs[i + 1]
-                                else
-                                    self.ec.stack[nfp - (g - i + 1)];
+                                self.ec.stack[nbase + i] = cc.get(i);
                             }
                             self.ec.sp = nbase + g;
                             break :na self.ec.stack[nbase .. nbase + g];
@@ -2892,11 +2681,6 @@ pub const VM = struct {
                         pc += 1;
                         continue :vm v.step(publish, pc);
                     },
-                    // No frame is pushed, so `fp` is still the *calling* method's
-                    // frame — exactly the frame the question asks about. A block
-                    // frame carries its creator's block in this slot, so asking
-                    // from inside a block answers about the enclosing method,
-                    // the same routing `yield` gets. Nothing allocates; no reload.
                     .block_given => {
                         regs[lir.ret] = Value.fromBool(self.yieldBlock(fp).isTruthy());
                         returnSaved(self.ec.stack, &sp, regs, x.saved);
@@ -2910,108 +2694,44 @@ pub const VM = struct {
                             continue :vm v.step(publish, pc);
                         };
                         v.reload();
-                        // Read after the binding, which can allocate and move it.
                         const blk = regs[lir.arg(0)];
                         const b = blk.cast(RBlock);
-
-                        if (sp + frame_header_len > self.ec.stack.len) {
-                            self.ec.sp = sp;
-                            try self.intoHandler(self.overflow(), cursor, entry_sp);
-                            continue :vm v.step(publish, pc);
-                        }
-
-                        regs[lir.arg(0)] = b.self;
-                        self.ec.stack[sp + frame_prev_fp] = Value.fromInt(@intCast(fp));
-                        self.ec.stack[sp + frame_ret_pc] = (FrameCall{
+                        const fc: FrameCall = .{
                             .pc = @intCast(pc + 1),
-                            .argc = @intCast(bound.given + 1),
+                            .argc = bound.given + 1,
                             .flags = .{ .rest_prebuilt = bound.rest_prebuilt },
-                        }).toValue();
-                        self.ec.stack[sp + frame_method] = blk;
-                        self.ec.stack[sp + frame_block] = b.block;
+                        };
+                        self.enterFrame(fc, blk, b.block, cursor) catch |err| {
+                            try self.intoHandler(err, cursor, entry_sp);
+                            continue :vm v.step(publish, pc);
+                        };
+                        regs[lir.arg(0)] = b.self;
                         if (!info.flags.has_block) regs[lir.blk_transfer] = .qnil;
-                        self.ec.stack[sp + frame_env] = Value.fromInt(@intCast(sp + frame_header_len));
-                        fp = sp;
-                        sp += frame_header_len;
-                        base = fp + frame_header_len;
-                        self.ec.sp = sp;
-                        self.ec.fp = fp;
-                        v.method = &self.ec.stack[fp + frame_method];
-                        v.reload();
-                        pc = 0;
                         continue :vm v.step(publish, pc);
                     },
-                    .iseq => {
-                        if (sp + frame_header_len > self.ec.stack.len) {
-                            self.ec.sp = sp;
-                            try self.intoHandler(self.overflow(), cursor, entry_sp);
-                            continue :vm v.step(publish, pc);
-                        }
+                    .iseq, .bmethod => {
+                        const is_bm = def.kind == .bmethod;
                         const caller_has_dropargs = info.argc > lir.max_args or info.flags.has_splat;
                         const callee_argc = def.arity().argc();
                         const callee_overflow = if (callee_argc > lir.max_args) callee_argc - lir.max_args else 0;
-                        self.ec.stack[sp + frame_prev_fp] = Value.fromInt(@intCast(fp));
-                        self.ec.stack[sp + frame_ret_pc] = (FrameCall{
+                        const passed_blk = if (info.flags.has_block) regs[lir.blk_transfer] else .qnil;
+                        const fc: FrameCall = .{
                             .pc = @intCast(pc + 1),
                             .argc = given + 1,
                             .flags = .{
                                 .rest_prebuilt = rest_prebuilt,
                                 .caller_has_dropargs = caller_has_dropargs,
+                                .bmethod = is_bm,
                             },
                             .callee_overflow = @intCast(@min(callee_overflow, 255)),
-                        }).toValue();
-                        self.ec.stack[sp + frame_method] = target;
-                        self.ec.stack[sp + frame_block] = if (info.flags.has_block) regs[lir.blk_transfer] else .qnil;
-                        self.ec.stack[sp + frame_env] = Value.fromInt(@intCast(sp + frame_header_len));
-                        fp = sp;
-                        sp += frame_header_len;
-                        base = fp + frame_header_len;
-                        self.ec.sp = sp;
-                        self.ec.fp = fp;
-                        v.method = &self.ec.stack[fp + frame_method];
-                        v.reload();
-                        pc = 0;
-                        continue :vm v.step(publish, pc);
-                    },
-                    .bmethod => {
-                        if (sp + frame_header_len > self.ec.stack.len) {
-                            self.ec.sp = sp;
-                            try self.intoHandler(self.overflow(), cursor, entry_sp);
+                        };
+                        self.enterFrame(fc, target, passed_blk, cursor) catch |err| {
+                            try self.intoHandler(err, cursor, entry_sp);
                             continue :vm v.step(publish, pc);
-                        }
-                        const caller_has_dropargs = info.argc > lir.max_args or info.flags.has_splat;
-                        const callee_argc = def.arity().argc();
-                        const callee_overflow = if (callee_argc > lir.max_args) callee_argc - lir.max_args else 0;
-                        self.ec.stack[sp + frame_prev_fp] = Value.fromInt(@intCast(fp));
-                        self.ec.stack[sp + frame_ret_pc] = (FrameCall{
-                            .pc = @intCast(pc + 1),
-                            .argc = given + 1,
-                            .flags = .{
-                                .rest_prebuilt = rest_prebuilt,
-                                .caller_has_dropargs = caller_has_dropargs,
-                                .bmethod = true,
-                            },
-                            .callee_overflow = @intCast(@min(callee_overflow, 255)),
-                        }).toValue();
-                        self.ec.stack[sp + frame_method] = target;
-                        // Still the passed block here, which is how a `break` from it
-                        // finds this frame. `yield` reads the def's instead.
-                        self.ec.stack[sp + frame_block] = if (info.flags.has_block) regs[lir.blk_transfer] else .qnil;
-                        regs[lir.blk_transfer] = self.ec.stack[sp + frame_block];
-                        self.ec.stack[sp + frame_env] = Value.fromInt(@intCast(sp + frame_header_len));
-                        fp = sp;
-                        sp += frame_header_len;
-                        base = fp + frame_header_len;
-                        self.ec.sp = sp;
-                        self.ec.fp = fp;
-                        v.method = &self.ec.stack[fp + frame_method];
-                        v.reload();
-                        pc = 0;
+                        };
+                        if (is_bm) regs[lir.blk_transfer] = passed_blk;
                         continue :vm v.step(publish, pc);
                     },
-                    // No frame is pushed, so `fp` is the frame to capture. Only a
-                    // `binding` call site the compiler saw kept that frame's locals in
-                    // its env up to here; an alias, `send` or `super` did not.
                     .binding => {
                         self.ec.sp = sp;
                         self.ec.fp = fp;
@@ -3068,8 +2788,8 @@ pub const VM = struct {
                         pc += 1;
                         continue :vm v.step(publish, pc);
                     },
-                    .zsuper => unreachable, // `resolveZSuper` returns no such entry
-                    .send, .public_send => unreachable, // the `while` loop above consumed it
+                    .zsuper => unreachable,
+                    .send, .public_send => unreachable,
                 }
             },
             .defmethod => {
@@ -3115,28 +2835,13 @@ pub const VM = struct {
                     continue :vm v.step(publish, pc);
                 };
 
-                if (sp + frame_header_len > self.ec.stack.len) {
-                    self.ec.sp = sp;
-                    try self.intoHandler(self.overflow(), cursor, entry_sp);
+                self.enterFrame(.{ .pc = @intCast(pc + 1) }, mv, .qnil, cursor) catch |err| {
+                    try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.step(publish, pc);
-                }
-                self.ec.stack[sp + frame_prev_fp] = Value.fromInt(@intCast(fp));
-                self.ec.stack[sp + frame_ret_pc] = (FrameCall{ .pc = @intCast(pc + 1) }).toValue();
-                self.ec.stack[sp + frame_method] = mv;
-                // Class bodies take no block
-                self.ec.stack[sp + frame_block] = .qnil;
-                self.ec.stack[sp + frame_env] = Value.fromInt(@intCast(sp + frame_header_len));
-                // Nothing allocates between `defineClassISeq` returning and this
+                };
+                // Nothing allocates between `defineModuleISeq` returning and this
                 // read, so the by-value `mv` is still good.
                 regs[lir.arg(0)] = method_mod.codeCref(mv).cast(RCRef).crefClass();
-                fp = sp;
-                sp += frame_header_len;
-                base = fp + frame_header_len;
-                self.ec.sp = sp;
-                self.ec.fp = fp;
-                v.method = &self.ec.stack[fp + frame_method];
-                v.reload();
-                pc = 0;
                 continue :vm v.step(publish, pc);
             },
             .defclass => {
@@ -3154,28 +2859,13 @@ pub const VM = struct {
                     continue :vm v.step(publish, pc);
                 };
 
-                if (sp + frame_header_len > self.ec.stack.len) {
-                    self.ec.sp = sp;
-                    try self.intoHandler(self.overflow(), cursor, entry_sp);
+                self.enterFrame(.{ .pc = @intCast(pc + 1) }, mv, .qnil, cursor) catch |err| {
+                    try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.step(publish, pc);
-                }
-                self.ec.stack[sp + frame_prev_fp] = Value.fromInt(@intCast(fp));
-                self.ec.stack[sp + frame_ret_pc] = (FrameCall{ .pc = @intCast(pc + 1) }).toValue();
-                self.ec.stack[sp + frame_method] = mv;
-                // Class bodies take no block
-                self.ec.stack[sp + frame_block] = .qnil;
-                self.ec.stack[sp + frame_env] = Value.fromInt(@intCast(sp + frame_header_len));
+                };
                 // Nothing allocates between `defineClassISeq` returning and this
                 // read, so the by-value `mv` is still good.
                 regs[lir.arg(0)] = method_mod.codeCref(mv).cast(RCRef).crefClass();
-                fp = sp;
-                sp += frame_header_len;
-                base = fp + frame_header_len;
-                self.ec.sp = sp;
-                self.ec.fp = fp;
-                v.method = &self.ec.stack[fp + frame_method];
-                v.reload();
-                pc = 0;
                 continue :vm v.step(publish, pc);
             },
             .defsclass => {
@@ -3191,26 +2881,11 @@ pub const VM = struct {
                     continue :vm v.step(publish, pc);
                 };
 
-                if (sp + frame_header_len > self.ec.stack.len) {
-                    self.ec.sp = sp;
-                    try self.intoHandler(self.overflow(), cursor, entry_sp);
+                self.enterFrame(.{ .pc = @intCast(pc + 1) }, mv, .qnil, cursor) catch |err| {
+                    try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.step(publish, pc);
-                }
-                self.ec.stack[sp + frame_prev_fp] = Value.fromInt(@intCast(fp));
-                self.ec.stack[sp + frame_ret_pc] = (FrameCall{ .pc = @intCast(pc + 1) }).toValue();
-                self.ec.stack[sp + frame_method] = mv;
-                // Singleton-class bodies take no block
-                self.ec.stack[sp + frame_block] = .qnil;
-                self.ec.stack[sp + frame_env] = Value.fromInt(@intCast(sp + frame_header_len));
+                };
                 regs[lir.arg(0)] = method_mod.codeCref(mv).cast(RCRef).crefClass();
-                fp = sp;
-                sp += frame_header_len;
-                base = fp + frame_header_len;
-                self.ec.sp = sp;
-                self.ec.fp = fp;
-                v.method = &self.ec.stack[fp + frame_method];
-                v.reload();
-                pc = 0;
                 continue :vm v.step(publish, pc);
             },
             .makeblock => {
@@ -3294,7 +2969,6 @@ pub const VM = struct {
                 const lambda = regs[lir.blk_transfer].cast(RBlock).isLambda();
 
                 var given: usize = x.argc - 1;
-                var rest_prebuilt = false;
 
                 if (x.splat == 1) {
                     // The compiler hands over a fresh Array, so its elements can be
@@ -3333,37 +3007,23 @@ pub const VM = struct {
                     continue :vm v.step(publish, pc);
                 };
                 v.reload();
-                given = bound.given;
-                rest_prebuilt = bound.rest_prebuilt;
 
                 // Entered like an iseq call. The frame's method slot carries the
                 // RBlock itself (Views and ldrcref read through `codeIseq`/
                 // `codeCref`), and the frame's block slot carries the *creator's*
                 // block, which is what `yield` inside the block body means.
-                if (sp + frame_header_len > self.ec.stack.len) {
-                    self.ec.sp = sp;
-                    try self.intoHandler(self.overflow(), cursor, entry_sp);
-                    continue :vm v.step(publish, pc);
-                }
-                self.ec.stack[sp + frame_prev_fp] = Value.fromInt(@intCast(fp));
-                self.ec.stack[sp + frame_ret_pc] = (FrameCall{
+                const blk = regs[lir.blk_transfer];
+                const fc: FrameCall = .{
                     .pc = @intCast(pc + 1),
-                    .argc = @intCast(given + 1),
-                    .flags = .{ .rest_prebuilt = rest_prebuilt },
-                }).toValue();
-                self.ec.stack[sp + frame_method] = regs[lir.blk_transfer];
-                self.ec.stack[sp + frame_block] = regs[lir.blk_transfer].cast(RBlock).block;
+                    .argc = bound.given + 1,
+                    .flags = .{ .rest_prebuilt = bound.rest_prebuilt },
+                };
+                self.enterFrame(fc, blk, blk.cast(RBlock).block, cursor) catch |err| {
+                    try self.intoHandler(err, cursor, entry_sp);
+                    continue :vm v.step(publish, pc);
+                };
                 // A `yield` passes no block; the register held the block being run.
                 regs[lir.blk_transfer] = .qnil;
-                self.ec.stack[sp + frame_env] = Value.fromInt(@intCast(sp + frame_header_len));
-                fp = sp;
-                sp += frame_header_len;
-                base = fp + frame_header_len;
-                self.ec.sp = sp;
-                self.ec.fp = fp;
-                v.method = &self.ec.stack[fp + frame_method];
-                v.reload();
-                pc = 0;
                 continue :vm v.step(publish, pc);
             },
             .pushframe => {
@@ -3925,36 +3585,30 @@ pub const VM = struct {
         // the region `forEachRoot` scans.
         self.ec.sp = frame_at + frame_header_len;
 
+        var cc = CallConv{
+            .vm = self,
+            .base_sp = base_sp,
+            .sp = base_sp,
+            .given = @intCast(given),
+        };
         const callee_kw = iseq.kwNameSlice();
         const kw_tail = !method.isLayout(.block) and hasKeywordTail(ar);
         if (kw_tail) {
             if (!ar.acceptsPositional(given)) return self.rt.raiseArityFor(ar, given);
-            _ = try self.bindKeywordTail(ar, callee_kw, @intCast(given), base_sp, null, false, false);
-            self.ec.stack[frame_at + frame_ret_pc] = (FrameCall{
-                .argc = @intCast(given + 1),
-                .flags = .{ .rest_prebuilt = ar.has_rest, .caller_has_dropargs = false, .bmethod = bm },
-                .callee_overflow = @intCast(@min(callee_overflow, 255)),
-            }).toValue();
+            try cc.bindKeywordTail(ar, callee_kw, null, false);
         } else if (!method.isLayout(.block) and hasOptionalTail(ar)) {
             if (!ar.acceptsPositional(given)) return self.rt.raiseArityFor(ar, given);
-            const Src = struct {
-                vm: *VM,
-                fn at(src: @This(), i: usize) Value {
-                    return src.vm.ec.regs[lir.arg(@intCast(1 + i))];
-                }
-            };
-            try self.bindOptionalTail(ar, given, Src{ .vm = self });
-            self.ec.stack[frame_at + frame_ret_pc] = (FrameCall{
-                .argc = @intCast(given + 1),
-                .flags = .{ .rest_prebuilt = ar.has_rest, .caller_has_dropargs = false, .bmethod = bm },
-                .callee_overflow = @intCast(@min(callee_overflow, 255)),
-            }).toValue();
-        } else try self.fillAbsentParams(&self.ec.regs, base_sp, ar, given);
+            try cc.bindOptionalTail(ar, given);
+        } else {
+            try cc.fillAbsentParams(ar, given);
+        }
         if (callee_kw.len > 0 and !kw_tail) {
-            _ = try self.bindKeywords(&self.ec.regs, base_sp, @intCast(given), ar, given, &.{}, callee_kw);
+            try cc.bindKeywords(ar, given, &.{}, callee_kw);
+        }
+        if (cc.rest_prebuilt) {
             self.ec.stack[frame_at + frame_ret_pc] = (FrameCall{
                 .argc = @intCast(given + 1),
-                .flags = .{ .caller_has_dropargs = false, .bmethod = bm },
+                .flags = .{ .rest_prebuilt = true, .caller_has_dropargs = false, .bmethod = bm },
                 .callee_overflow = @intCast(@min(callee_overflow, 255)),
             }).toValue();
         }
