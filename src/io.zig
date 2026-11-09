@@ -12,6 +12,7 @@ const RArray = @import("array.zig").RArray;
 
 pub const RIO = struct {
     header: ObjectHeader,
+    fields: Value = Value.qundef,
     fd: i32,
     autoclose: bool,
 

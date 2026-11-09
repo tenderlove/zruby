@@ -249,6 +249,7 @@ pub const ObjectKeyOps = struct {
 pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
     return struct {
         header: ObjectHeader,
+        fields: Value = Value.qundef,
         /// Heap reference to the `StHash`; repointed through the barrier on grow.
         table: Value = Value.absent,
         ifnone: Value = Value.qnil,

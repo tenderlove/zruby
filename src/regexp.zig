@@ -86,6 +86,7 @@ var compiled: c.OnigRegex = null;
 
 pub const RRegexp = struct {
     header: ObjectHeader,
+    fields: Value = Value.qundef,
     /// The pattern source: a frozen `String`, carrying the encoding.
     src: Value,
     /// `onig_new`'s result. libc memory, freed by `finalize`.
@@ -280,6 +281,7 @@ pub const RMatchData = struct {
     pub const Offset = @typeInfo(@TypeOf(@as(c.OnigRegion, undefined).beg)).pointer.child;
 
     header: ObjectHeader,
+    fields: Value = Value.qundef,
     /// The subject, copied and frozen: `pre_match` and `post_match` read it
     /// long after the caller may have changed the string it came from.
     str: Value = Value.absent,

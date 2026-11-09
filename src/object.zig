@@ -429,8 +429,23 @@ pub const ObjectHeader = extern struct {
             .block => try @as(*RBlock, @ptrCast(self)).prepareFields(rt),
             .method => try @as(*RMethod, @ptrCast(self)).prepareFields(rt),
             .array => @as(*RArray, @ptrCast(self)).prepareFields(),
+            .hash, .set, .io, .regexp, .match_data => self.prepareEmbeddedField(),
             else => return rt.raisef(rt.eNotImplementedError, "instance variables on {s} are not supported yet", .{rt.nameOfClassOf(Value.fromHeapPtr(self))}),
         }
+    }
+
+    comptime {
+        // `fieldSlots` finds an embedded ivar at the first word past the header.
+        for (.{ hash.RHash, hash.RSet, RIO, RRegexp, RMatchData, RException, RStruct }) |T| {
+            std.debug.assert(@offsetOf(T, "fields") == @sizeOf(ObjectHeader));
+        }
+    }
+
+    fn prepareEmbeddedField(self: *ObjectHeader) void {
+        var word = self.shape();
+        word.layout = .embedded;
+        word.capacity = 1;
+        self.setShape(word);
     }
 
     // Set the layout of `self` to ".spilled".  This is only used for objects
@@ -905,17 +920,22 @@ pub fn forEachReference(
                 if (header.bits.shape.layout == .spilled) visit(ctx, @ptrCast(&s.capa));
             }
         },
-        .io => {}, // just an fd — no Ruby references
+        .io => {
+            const f = v.cast(RIO);
+            if (f.fields.isHeapObject()) visit(ctx, &f.fields);
+        },
         .bignum => {}, // digits, inline
         .float => {}, // the double, inline
         // The pattern source; the compiled `regex_t` is malloc'd, not a cell.
         .regexp => {
             const re = v.cast(RRegexp);
+            if (re.fields.isHeapObject()) visit(ctx, &re.fields);
             if (re.src.isHeapObject()) visit(ctx, &re.src);
         },
         // Both fields are cells; the group offsets are plain ints inline.
         .match_data => {
             const md = v.cast(RMatchData);
+            if (md.fields.isHeapObject()) visit(ctx, &md.fields);
             if (md.str.isHeapObject()) visit(ctx, &md.str);
             if (md.regexp.isHeapObject()) visit(ctx, &md.regexp);
         },
@@ -998,11 +1018,12 @@ pub fn forEachReference(
                 if (slot.isHeapObject()) visit(ctx, slot);
             }
         },
-        // Besides its class, a hash references its table and its default value. The
-        // entries are scanned when the collector traces the table.
-        // A set's handle cell has the same shape, so `RHash` reads the same two slots.
+        // Besides its class, a hash references its ivars, its table and its default
+        // value. The entries are scanned when the collector traces the table.
+        // A set's handle cell has the same shape, so `RHash` reads the same slots.
         .hash, .set => {
             const h = v.cast(hash.RHash);
+            if (h.fields.isHeapObject()) visit(ctx, &h.fields);
             if (h.table.isHeapObject()) visit(ctx, &h.table);
             if (h.ifnone.isHeapObject()) visit(ctx, &h.ifnone);
         },
@@ -1320,4 +1341,31 @@ test "true, false and nil answer &, | and ^ by truthiness" {
         \\[true & 1, true & nil, true | nil, true ^ 1, true ^ nil, false & 1, false | 1,
         \\ false | nil, false ^ 1, false ^ nil, nil & 1, nil | 1, nil ^ nil].map { |b| b ? 1 : 0 }
     ));
+}
+
+test "Hash, Set, IO, Regexp and MatchData hold ivars, past the one embedded slot" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\class MyRe < Regexp; end
+        \\class MyHash < Hash
+        \\  def initialize
+        \\    super
+        \\    @note = :hi
+        \\  end
+        \\  attr_reader :note
+        \\end
+        \\objs = [{a: 1}, Set.new, $stdout, MyRe.new("x"), "x".match(/x/)]
+        \\got = objs.map do |o|
+        \\  o.instance_variable_set(:@a, 1)
+        \\  o.instance_variable_set(:@b, [2])
+        \\  [o.instance_variable_get(:@a), o.instance_variable_get(:@b), o.instance_variable_get(:@c)]
+        \\end
+        \\h = MyHash.new
+        \\h[:k] = :v
+        \\[got, h.note, h].inspect
+    );
+    try testing.expectEqualStrings("[[[1, [2], nil], [1, [2], nil], [1, [2], nil], [1, [2], nil], [1, [2], nil]], :hi, {k: :v}]", v.cast(RString).slice());
 }
