@@ -4904,22 +4904,44 @@ pub const EncodedISeq = struct {
     meta: Meta = .{},
 };
 
+fn dupeStrings(alloc: std.mem.Allocator, list: []const []const u8) ![]const []const u8 {
+    if (list.len == 0) return &.{};
+    const out = try alloc.alloc([]const u8, list.len);
+    for (list, out) |s, *slot| slot.* = try alloc.dupe(u8, s);
+    return out;
+}
+
+fn dupeImmediate(alloc: std.mem.Allocator, imm: lir.Immediate) !lir.Immediate {
+    return switch (imm) {
+        .imm, .float, .encoding => imm,
+        .str => |x| .{ .str = .{ .bytes = try alloc.dupe(u8, x.bytes), .enc = x.enc } },
+        .big => |x| .{ .big = .{ .digits = try alloc.dupe(u64, x.digits), .negative = x.negative } },
+        .regexp => |x| .{ .regexp = .{ .bytes = try alloc.dupe(u8, x.bytes), .enc = x.enc, .options = x.options } },
+        .class => |s| .{ .class = try alloc.dupe(u8, s) },
+        .method => |s| .{ .method = try alloc.dupe(u8, s) },
+    };
+}
+
 /// Lower `func` and every function nested in it into a `Runtime`-free `EncodedISeq`.
-/// All slices in the returned tree are allocated from `scratch` (intended to be an arena).
-pub fn compileISeq(scratch: std.mem.Allocator, func: *Function, regs: usize) !EncodedISeq {
+/// All slices in the returned tree are allocated from `alloc` (intended to be an arena)
+/// and outlive `func`.
+pub fn compileISeq(alloc: std.mem.Allocator, func: *Function, regs: usize) !EncodedISeq {
     const children = if (func.children.len == 0)
         &[_]EncodedISeq{}
     else blk: {
-        const list = try scratch.alloc(EncodedISeq, func.children.len);
+        const list = try alloc.alloc(EncodedISeq, func.children.len);
         for (func.children, list) |child, *slot| {
-            slot.* = try compileISeq(scratch, child, regs);
+            slot.* = try compileISeq(alloc, child, regs);
         }
         break :blk list;
     };
 
+    var scratch_arena: std.heap.ArenaAllocator = .init(alloc);
+    defer scratch_arena.deinit();
+    const scratch = scratch_arena.allocator();
     const compiled = try lir.compileWithRegs(scratch, func, regs);
 
-    return encodeAssembly(scratch, .{
+    return encodeAssembly(alloc, .{
         .name = func.getName(),
         .insns = compiled.insns,
         .catches = compiled.catches,
@@ -4941,39 +4963,73 @@ pub fn compileISeq(scratch: std.mem.Allocator, func: *Function, regs: usize) !En
     });
 }
 
-/// Encode an `Assembly` into a `Runtime`-free `EncodedISeq`.
-pub fn encodeAssembly(scratch: std.mem.Allocator, spec: Assembly) !EncodedISeq {
+/// Encode an `Assembly` into a self-contained, `Runtime`-free `EncodedISeq` in `alloc`.
+pub fn encodeAssembly(alloc: std.mem.Allocator, spec: Assembly) !EncodedISeq {
     const insns = spec.insns;
 
-    var origins: OriginBuilder = .{ .mem = scratch, .table = spec.origin_table };
+    var origins: OriginBuilder = .{ .mem = alloc, .table = spec.origin_table };
     for (spec.origin_ids, 0..) |origin, pc| {
         try origins.record(@intCast(pc), origin);
     }
 
-    var pools = Pools.init(scratch);
+    var pools = Pools.init(alloc);
+    defer pools.deinit();
 
-    var words: std.ArrayList(u64) = .empty;
-    try words.ensureTotalCapacityPrecise(scratch, insns.len);
-    for (insns) |insn| words.appendAssumeCapacity(try pools.encodeInsn(insn));
+    const words = try alloc.alloc(u64, insns.len);
+    for (insns, words) |insn, *slot| slot.* = try pools.encodeInsn(insn);
+
+    const consts = if (pools.consts.items.len == 0) &[_]lir.Immediate{} else blk: {
+        const out = try alloc.alloc(lir.Immediate, pools.consts.items.len);
+        for (pools.consts.items, out) |c, *slot| slot.* = try dupeImmediate(alloc, c);
+        break :blk out;
+    };
+
+    const call_infos = if (pools.call_infos.items.len == 0) &[_]CallInfoEntry{} else blk: {
+        const out = try alloc.alloc(CallInfoEntry, pools.call_infos.items.len);
+        for (pools.call_infos.items, out) |ci, *slot| slot.* = .{
+            .name = try alloc.dupe(u8, ci.name),
+            .argc = ci.argc,
+            .flags = ci.flags,
+            .kw_names = try dupeStrings(alloc, ci.kw_names),
+        };
+        break :blk out;
+    };
+
+    const reg = origins.regions();
+    const owned_origins: Origins = .{
+        .path = if (reg.path.len == 0) "" else try alloc.dupe(u8, reg.path),
+        .program = reg.program,
+        .node_program = reg.node_program,
+    };
 
     return .{
-        .name = spec.name,
-        .words = words.items,
-        .consts = pools.consts.items,
+        .name = try alloc.dupe(u8, spec.name),
+        .words = words,
+        .consts = consts,
         .children = spec.children,
-        .symbols = pools.symbols.items,
-        .catches = spec.catches,
-        .call_infos = pools.call_infos.items,
-        .kw_names = spec.kw_names,
-        .locals = spec.locals,
+        .symbols = try dupeStrings(alloc, pools.symbols.items),
+        .catches = if (spec.catches.len == 0) &.{} else try alloc.dupe(CatchEntry, spec.catches),
+        .call_infos = call_infos,
+        .kw_names = try dupeStrings(alloc, spec.kw_names),
+        .locals = try dupeStrings(alloc, spec.locals),
         .locals_in_env = spec.locals_in_env,
-        .origins = origins.regions(),
+        .origins = owned_origins,
         .meta = spec.meta,
     };
 }
 
 /// Materialize an `EncodedISeq` and its children into heap `RISeq` cells on `rt`.
 pub fn loadISeq(mem: std.mem.Allocator, rt: *Runtime, encoded: EncodedISeq) !Value {
+    return loadISeqWithRegs(mem, rt, encoded, lir.num_regs);
+}
+
+pub fn loadISeqWithRegs(mem: std.mem.Allocator, rt: *Runtime, encoded: EncodedISeq, regs: usize) !Value {
+    const iseq = try loadISeqOnce(mem, rt, encoded);
+    if (!build_options.lift_round_trip) return iseq;
+    return try roundTrip(mem, rt, iseq, regs);
+}
+
+fn loadISeqOnce(mem: std.mem.Allocator, rt: *Runtime, encoded: EncodedISeq) !Value {
     const scope = rt.newScope();
     defer scope.release();
 
@@ -4982,7 +5038,7 @@ pub fn loadISeq(mem: std.mem.Allocator, rt: *Runtime, encoded: EncodedISeq) !Val
     else
         try ArrayBuffer.init(rt, encoded.children.len));
     for (encoded.children) |child| {
-        const child_iseq = try loadISeq(mem, rt, child);
+        const child_iseq = try loadISeqOnce(mem, rt, child);
         children_ref.get().cast(ArrayBuffer).push(rt.heap, child_iseq);
     }
 
@@ -5121,7 +5177,7 @@ fn encodeOnce(mem: std.mem.Allocator, rt: *Runtime, func: *Function, regs: usize
     defer arena.deinit();
     const scratch = arena.allocator();
     const encoded = try compileISeq(scratch, func, regs);
-    return loadISeq(scratch, rt, encoded);
+    return loadISeqOnce(scratch, rt, encoded);
 }
 
 /// Everything an `RISeq` needs that is not the instructions themselves.
@@ -5151,7 +5207,7 @@ pub fn assemble(mem: std.mem.Allocator, rt: *Runtime, spec: Assembly) !Value {
     defer arena.deinit();
     const scratch = arena.allocator();
     const encoded = try encodeAssembly(scratch, spec);
-    return loadISeq(scratch, rt, encoded);
+    return loadISeqOnce(scratch, rt, encoded);
 }
 
 // Build the program for reconstructing file and line information froma pc

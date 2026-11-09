@@ -106,25 +106,35 @@ pub const Compiler = struct {
 
         var message: ?[]const u8 = null;
         var warnings: std.ArrayList(Warning) = .empty;
-        const cfg = compileCFGReportingInternal(alloc, code, path, .{ .sealed = !rt.allow_redef, .frozen_string_literal = rt.frozen_string_literal }, &message, &warnings) catch |err| switch (err) {
+        const encoded = compileISeqReportingInternal(alloc, code, path, .{ .sealed = !rt.allow_redef, .frozen_string_literal = rt.frozen_string_literal }, &message, &warnings) catch |err| switch (err) {
             error.SyntaxError => return rt.raiseWith(rt.eSyntaxError, message.?),
             else => |e| return e,
         };
-        defer cfg.deinit();
 
         for (warnings.items) |w| {
             try rt.warn(w.path, w.line, w.message);
         }
 
-        return try encodeRoot(arena.allocator(), rt, cfg);
+        return try loadISeq(allocator, rt, encoded);
     }
 
-    fn encodeRoot(allocator: std.mem.Allocator, rt: *Runtime, cfg: *Function) !Value {
+    pub fn loadISeq(allocator: std.mem.Allocator, rt: *Runtime, encoded: vm_interp.EncodedISeq) !Value {
         const scope = rt.newScope();
         defer scope.release();
-        const iseq = scope.holdRef(try vm_interp.encode(allocator, rt, cfg));
+        const iseq = scope.holdRef(try vm_interp.loadISeq(allocator, rt, encoded));
         vm_interp.link(rt, iseq.get().cast(RISeq));
         return iseq.get();
+    }
+
+    pub fn compileISeq(alloc: std.mem.Allocator, code: []const u8, path: []const u8, opts: Options) !vm_interp.EncodedISeq {
+        var message: ?[]const u8 = null;
+        return compileISeqReportingInternal(alloc, code, path, opts, &message, null);
+    }
+
+    pub fn compileISeqReportingInternal(alloc: std.mem.Allocator, code: []const u8, path: []const u8, opts: Options, message: *?[]const u8, warnings_out: ?*std.ArrayList(Warning)) !vm_interp.EncodedISeq {
+        const cfg = try compileCFGReportingInternal(alloc, code, path, opts, message, warnings_out);
+        defer cfg.deinit();
+        return vm_interp.compileISeq(alloc, cfg, lir.num_regs);
     }
 
     pub const Options = struct {
@@ -247,7 +257,8 @@ pub const Compiler = struct {
             try rt.warn(w.path, w.line, w.message);
         }
 
-        return try encodeRoot(alloc, rt, cfg);
+        const encoded = try vm_interp.compileISeq(alloc, cfg, lir.num_regs);
+        return try loadISeq(alloc, rt, encoded);
     }
 
     /// A compile-time `SyntaxError`, like CRuby's `COMPILE_ERROR`.

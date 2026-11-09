@@ -18,6 +18,8 @@ const RtError = @import("runtime.zig").Error;
 const encoding = @import("encoding.zig");
 const primitive = @import("primitive.zig");
 const Function = function_mod.Function;
+const lir = @import("backends/vm/lir.zig");
+const EncodedISeq = vm_interp.EncodedISeq;
 
 /// One builtin feature: a name for failure reports and the embedded source.
 const Feature = struct {
@@ -74,21 +76,19 @@ const test_features = if (primitive.test_builtins) [_]Feature{
     .{ .name = "objspace", .file = "<internal:objspace>", .source = @embedFile("builtin/objspace.rb") },
 } else [_]Feature{};
 
-pub fn load(vm: *VM) !void {
-    // Nothing allocated here outlives the load, so it all goes at once. The page
-    // allocator rather than the caller's: a checking one would find nothing to
-    // report under an arena, and only pay for stack traces.
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
+/// Compile every builtin feature into a `Runtime`-free `EncodedISeq` in `alloc`.
+pub fn compile(alloc: std.mem.Allocator) ![]const EncodedISeq {
+    var scratch_arena = std.heap.ArenaAllocator.init(alloc);
+    defer scratch_arena.deinit();
+    const scratch = scratch_arena.allocator();
 
     var funcs: std.ArrayList(*Function) = .empty;
     var map: Function.ClassTable = .empty;
 
     for (features) |feature| {
-        const func = try function_mod.compileBuiltinScope(alloc, feature.file, feature.source);
-        try func.gatherMethods(alloc, &map);
-        try funcs.append(alloc, func);
+        const func = try function_mod.compileBuiltinScope(scratch, feature.file, feature.source);
+        try func.gatherMethods(scratch, &map);
+        try funcs.append(scratch, func);
     }
 
     // Now that we've collected all functions, lets give them an
@@ -101,12 +101,21 @@ pub fn load(vm: *VM) !void {
         }
     }
 
+    const encoded = try alloc.alloc(EncodedISeq, funcs.items.len);
+    for (funcs.items, encoded) |func, *slot| {
+        slot.* = try vm_interp.compileISeq(alloc, func, lir.num_regs);
+    }
+    return encoded;
+}
+
+pub fn loadEncoded(alloc: std.mem.Allocator, vm: *VM, encoded: []const EncodedISeq) !void {
     const scope = vm.rt.newScope();
     defer scope.release();
-    const iseqs = try alloc.alloc(Ref, funcs.items.len);
+    const iseqs = try alloc.alloc(Ref, encoded.len);
+    defer alloc.free(iseqs);
 
-    for (funcs.items, iseqs) |func, *iseq| {
-        iseq.* = scope.holdRef(try vm_interp.encode(alloc, vm.rt, func));
+    for (encoded, iseqs) |enc, *iseq| {
+        iseq.* = scope.holdRef(try vm_interp.loadISeq(alloc, vm.rt, enc));
         // The value of a builtin file's last expression means nothing.
         _ = try vm.eval(iseq.get());
     }
@@ -114,6 +123,18 @@ pub fn load(vm: *VM) !void {
     // Only now does every method a `callstatic` can name exist, and no program has run
     // yet to define its own.
     for (iseqs) |iseq| vm_interp.link(vm.rt, iseq.get().cast(RISeq));
+}
+
+pub fn load(vm: *VM) !void {
+    // Nothing allocated here outlives the load, so it all goes at once. The page
+    // allocator rather than the caller's: a checking one would find nothing to
+    // report under an arena, and only pay for stack traces.
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const encoded = try compile(alloc);
+    try loadEncoded(alloc, vm, encoded);
 }
 
 const testing = std.testing;
