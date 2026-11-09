@@ -941,8 +941,7 @@ pub const Function = struct {
                 const data: ir.Instruction = switch (insn.data) {
                     .getparam => |p| if (p.index == 2) .{ .loadi = .{ .val = frame.packed_argc.? } } else .{ .loadnil = .{} },
                     // A `yield` passes a block nothing.
-                    .getblockparam => .{ .loadnil = .{} },
-                    .loadblock => if (frame.made == null) .{ .loadnil = .{} } else insn.data,
+                    .loadblock => |lb| if (frame.made == null or !lb.maybe_bmethod) .{ .loadnil = .{} } else insn.data,
                     .block_given => if (has_block) |t| (if (t) .{ .loadtrue = .{} } else .{ .loadfalse = .{} }) else insn.data,
                     // Our env is one nearer the block's outer ones than the block's own was.
                     // An unused depth 0 copies as-is and dies.
@@ -1378,7 +1377,7 @@ pub const Function = struct {
                     .call => |c| if (c.flags.super or c.flags.has_forward) return false,
                     // Frame reads the splice replaces, and ordinary instructions.
                     .alen, .aset, .aget, .hset, .hget, .cset, .cget, .eql, .checkblock, .blockself, .invokeblock, .invokebuiltin,
-                    .add, .sub, .mul, .div, .saturating_add, .fixsign, .getparam, .getblockparam, .get_ep, .getlocal, .setlocal, .get_global, .set_global,
+                    .add, .sub, .mul, .div, .saturating_add, .fixsign, .getparam, .get_ep, .getlocal, .setlocal, .get_global, .set_global,
                     .getiv, .setiv, .setclassiv, .get_constant, .set_constant, .loadi, .loadfloat, .loadstr, .loadbig,
                     .loadencoding, .loadregexp, .toregexp, .dup, .anytostring, .concatstring, .loadsym,
                     .loadnil, .loadtrue, .loadfalse, .loadfrozencore, .loadrootcbase, .loadcref, .loadblock, .block_given,

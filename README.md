@@ -83,7 +83,7 @@ $ zruby fmt --tlo .
 ZRuby has a bytecode interpreter that uses a stack and registers with an RTL representation for instructions.
 When possible, the interpreter tries to emulate a real CPU, so registers are reused between frames (unlike Lua).
 
-The interpreter uses 22 registers (16 allocatable, 8 scratch), all of them are caller saved (at the moment).
+The interpreter uses 19 registers (16 allocatable, 3 scratch), all of them are caller saved (at the moment).
 I may add caller saved registers at some point, I just haven't bothered for now.
 
 Instructions are fixed width, 64 bit integers.

@@ -555,10 +555,6 @@ pub const Scope = struct {
         return try self.pushInsn(.{ .getparam = .{ .index = index } });
     }
 
-    pub fn pushGetBlockParam(self: *Scope) !*Insn {
-        return try self.pushInsn(.{ .getblockparam = .{} });
-    }
-
     pub fn pushParamLayout(self: *Scope) !*Insn {
         return try self.pushInsn(.{ .param_layout = .{} });
     }

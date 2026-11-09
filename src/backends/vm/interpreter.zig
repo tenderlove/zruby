@@ -565,7 +565,9 @@ pub const VM = struct {
     /// creator passed it to, provided both are still running.
     /// The block `yield` means in the frame at `fp`.
     fn yieldBlock(self: *VM, fp: usize) Value {
-        if (self.frameCall(fp).flags.bmethod) return self.ec.stack[fp + frame_method].cast(RMethod).body().block;
+        const code = self.ec.stack[fp + frame_method];
+        if (code.isLayout(.block)) return code.cast(RBlock).block;
+        if (self.frameCall(fp).flags.bmethod) return code.cast(RMethod).body().block;
         return self.ec.stack[fp + frame_block];
     }
 
@@ -1746,7 +1748,7 @@ pub const VM = struct {
         };
         return .{
             .code = code,
-            .block = self.ec.stack[fp + frame_block],
+            .block = self.yieldBlock(fp),
             .env = env,
             .line = if (pos) |p| p.line else null,
             .site = site,
@@ -1758,7 +1760,7 @@ pub const VM = struct {
         const env = try self.escapeFrame(fp);
         return .{
             .code = self.ec.stack[fp + frame_method],
-            .block = self.ec.stack[fp + frame_block],
+            .block = self.yieldBlock(fp),
             .env = env,
             .line = null,
         };
@@ -2696,17 +2698,17 @@ pub const VM = struct {
                         v.reload();
                         const blk = regs[lir.arg(0)];
                         const b = blk.cast(RBlock);
+                        const passed_blk = if (info.flags.has_block) regs[lir.blk_transfer] else .qnil;
                         const fc: FrameCall = .{
                             .pc = @intCast(pc + 1),
                             .argc = bound.given + 1,
                             .flags = .{ .rest_prebuilt = bound.rest_prebuilt },
                         };
-                        self.enterFrame(fc, blk, b.block, cursor) catch |err| {
+                        self.enterFrame(fc, blk, passed_blk, cursor) catch |err| {
                             try self.intoHandler(err, cursor, entry_sp);
                             continue :vm v.step(publish, pc);
                         };
                         regs[lir.arg(0)] = b.self;
-                        if (!info.flags.has_block) regs[lir.blk_transfer] = .qnil;
                         continue :vm v.step(publish, pc);
                     },
                     .iseq, .bmethod => {
@@ -2729,7 +2731,6 @@ pub const VM = struct {
                             try self.intoHandler(err, cursor, entry_sp);
                             continue :vm v.step(publish, pc);
                         };
-                        if (is_bm) regs[lir.blk_transfer] = passed_blk;
                         continue :vm v.step(publish, pc);
                     },
                     .binding => {
@@ -2891,7 +2892,7 @@ pub const VM = struct {
             .makeblock => {
                 const x: MakeBlock = @bitCast(v.words[pc]);
                 self.ec.sp = sp;
-                const captured_block = self.ec.stack[fp + frame_block];
+                const captured_block = self.yieldBlock(fp);
                 // Operands read out before the allocation, which can move anything
                 // the registers point at and stale `v.iseq.childSlice()`.
                 regs[x.dst] = try RBlock.init(
@@ -3009,21 +3010,18 @@ pub const VM = struct {
                 v.reload();
 
                 // Entered like an iseq call. The frame's method slot carries the
-                // RBlock itself (Views and ldrcref read through `codeIseq`/
-                // `codeCref`), and the frame's block slot carries the *creator's*
-                // block, which is what `yield` inside the block body means.
+                // RBlock itself (Views, ldrcref, and yieldBlock read through it),
+                // and `yield` passes no block to the block.
                 const blk = regs[lir.blk_transfer];
                 const fc: FrameCall = .{
                     .pc = @intCast(pc + 1),
                     .argc = bound.given + 1,
                     .flags = .{ .rest_prebuilt = bound.rest_prebuilt },
                 };
-                self.enterFrame(fc, blk, blk.cast(RBlock).block, cursor) catch |err| {
+                self.enterFrame(fc, blk, .qnil, cursor) catch |err| {
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.step(publish, pc);
                 };
-                // A `yield` passes no block; the register held the block being run.
-                regs[lir.blk_transfer] = .qnil;
                 continue :vm v.step(publish, pc);
             },
             .pushframe => {
@@ -3469,7 +3467,7 @@ pub const VM = struct {
     /// Invoke a block/`Proc` from native code
     pub fn callBlock(self: *VM, blk: Value, args: []const Value) RtError!Value {
         const b = blk.cast(RBlock);
-        return self.callISeqMethodWithBlock(blk, b.self, args, b.block);
+        return self.callISeqMethodWithBlock(blk, b.self, args, .qnil);
     }
 
     pub fn callISeqMethodWithBlock(self: *VM, method: Value, recv: Value, args: []const Value, blk: Value) RtError!Value {
@@ -3564,14 +3562,6 @@ pub const VM = struct {
         }).toValue();
         self.ec.stack[frame_at + frame_method] = method;
         self.ec.stack[frame_at + frame_block] = blk;
-        // A block's or `define_method` body's `&b` reads the block passed with the
-        // call out of `blk_transfer`; for a block run from here that is none, its slot
-        // holding the creator's.
-        if (bm) {
-            self.ec.regs[lir.blk_transfer] = blk;
-        } else if (method.isLayout(.block)) {
-            self.ec.regs[lir.blk_transfer] = .qnil;
-        }
         self.ec.stack[frame_at + frame_env] = Value.fromInt(@intCast(frame_at + frame_header_len));
 
         self.ec.pending_call_info = (CallInfo{
@@ -3662,11 +3652,11 @@ inline fn restoreRegs(stack: []const Value, sp: *usize, regs: *[lir.total_regs]V
     }
 }
 
-/// A call's return undoing the `pushregs` before it. The result moves to
-/// `ret_scratch` first, since `ret` can be one of the saved registers.
+/// A call's return undoing the `pushregs` before it. When `ret` is among the
+/// saved registers, the result moves to `ret_scratch` first.
 inline fn returnSaved(stack: []const Value, sp: *usize, regs: *[lir.total_regs]Value, saved: u16) void {
     if (saved == 0) return;
-    regs[lir.ret_scratch] = regs[lir.ret];
+    if (saved & (1 << lir.ret) != 0) regs[lir.ret_scratch] = regs[lir.ret];
     restoreRegs(stack, sp, regs, saved);
 }
 
