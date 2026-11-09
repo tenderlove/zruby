@@ -1,4 +1,5 @@
 const std = @import("std");
+const StackBounds = @import("stack_bounds.zig").StackBounds;
 const coroutine = @import("coroutine.zig");
 const interp = @import("backends/vm/interpreter.zig");
 const VM = interp.VM;
@@ -60,7 +61,7 @@ pub const FiberState = struct {
             .rt = rt,
             .mem = mem,
             .sizes = sizes,
-            .ec = .{ .stack = value_stack },
+            .ec = .{ .stack = value_stack, .cstack_limit = cstackLimit(cstack) },
             .value_stack = value_stack,
             .cstack = cstack,
         };
@@ -73,6 +74,11 @@ pub const FiberState = struct {
         if (self.cstack) |cs| cs.unmap();
         self.ec.deinit(self.mem);
         self.mem.destroy(self);
+    }
+
+    fn cstackLimit(cstack: ?coroutine.MappedStack) usize {
+        const cs = cstack orelse return 0;
+        return StackBounds.ofSlice(cs.usable).low;
     }
 
     fn valueStackBytes(len: usize) usize {
@@ -90,6 +96,7 @@ pub const FiberState = struct {
         catch_tags.clearRetainingCapacity();
         self.ec = .{
             .stack = self.value_stack,
+            .cstack_limit = cstackLimit(self.cstack),
             .recursion_guard = recursion_guard,
             .svars = svars,
             .catch_tags = catch_tags,
@@ -799,6 +806,21 @@ test "a yield inside a fiber runs the method's block, which can't break or retur
         \\  viaf { next 5 },
         \\  try { catch(:t) { Fiber.new { throw :t, 7 }.resume } },
         \\].inspect
+    );
+}
+
+test "deep native re-entry inside a fiber raises SystemStackError before its C stack runs out" {
+    try expectInspect("[SystemStackError, \"x\"]",
+        \\class W
+        \\  def initialize n = 0; @n = n; end
+        \\  def inspect = @n == 0 ? "x" : format("%p", W.new(@n - 1))
+        \\end
+        \\deep = Fiber.new do
+        \\  W.new(100_000).inspect
+        \\rescue SystemStackError => e
+        \\  e.class
+        \\end.resume
+        \\[deep, Fiber.new { W.new(1).inspect }.resume].inspect
     );
 }
 

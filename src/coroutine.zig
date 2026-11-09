@@ -194,8 +194,9 @@ pub inline fn transfer(current: *Context, target: *Context) void {
 }
 
 /// Default per-coroutine stack. Generous because native → Ruby re-entry (`callISeqMethod`
-/// recursing through `run`) rides this C stack, not just the value stack.
-pub const default_stack_bytes: usize = 512 * 1024;
+/// recursing through `run`) rides this C stack, not just the value stack. Debug's
+/// `runLoop` frame is over 200 KiB. Untouched pages are never committed.
+pub const default_stack_bytes: usize = if (@import("builtin").mode == .debug) 4 * 1024 * 1024 else 512 * 1024;
 
 /// An `mmap`'d C stack with a one-page guard at its low end. The stack grows
 /// down, so overflowing it runs `sp` into the guard and faults instead of

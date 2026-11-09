@@ -1,4 +1,5 @@
 const std = @import("std");
+const StackBounds = @import("stack_bounds.zig").StackBounds;
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const Value = @import("value.zig").Value;
@@ -479,12 +480,18 @@ pub const Runtime = struct {
 
         // The main thread runs on the process stack.
         const ts = try self.scheduler.makeThread(mem, self, vm, self.main_thread, .{ .cstack_bytes = 0 });
+        ts.ec().cstack_limit = mainStackLimit();
         const th = self.main_thread.cast(RThread);
         th.state = ts;
 
         self.scheduler.setMain(ts);
 
         return ts;
+    }
+
+    fn mainStackLimit() usize {
+        const bounds = StackBounds.ofCurrentThread() orelse return 0;
+        return if (bounds.contains(@frameAddress())) bounds.low else 0;
     }
 
     fn initTopSelf(self: *Runtime) !void {

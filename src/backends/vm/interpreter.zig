@@ -138,7 +138,8 @@ pub const ExecutionContext = struct {
     // access to it.  I'd like to move it to a register eventually, and I
     // think we can do that via ASM tricks
     pc: usize = no_pc,
-    reentry_depth: usize = 0,
+    /// The lowest address this context's C stack may reach, or 0 when unknown.
+    cstack_limit: usize = 0,
     pending_call_info: Value = Value.absent,
     pending_rest: Value = Value.absent,
     passed_block: Value = .qnil,
@@ -361,10 +362,9 @@ pub const VM = struct {
     /// bounds recursion depth the way a thread stack does.
     pub const stack_size: usize = 1 << 16;
 
-    /// How deep native-to-Ruby re-entry may nest. Bounds the C stack, which
-    /// `stack_size` does not. Lower in Debug, where `run`'s frame alone is big
-    /// enough that 256 levels overflow the stack before the limit trips.
-    pub const max_reentry_depth: usize = if (@import("builtin").mode == .debug) 64 else 256;
+    /// C stack a re-entry must find free: past one `runLoop` frame and the natives
+    /// between it and the next re-entry. Debug's `runLoop` frame alone is over 200 KiB.
+    pub const cstack_headroom: usize = if (@import("builtin").mode == .debug) 512 * 1024 else 128 * 1024;
 
     rt: *Runtime,
     ec: *ExecutionContext,
@@ -3844,7 +3844,7 @@ pub const VM = struct {
         const callee_argc = ar.argc();
         const callee_overflow = if (callee_argc > lir.max_args) callee_argc - lir.max_args else 0;
 
-        if (self.ec.reentry_depth >= max_reentry_depth) return self.overflow();
+        if (@frameAddress() < self.ec.cstack_limit +| cstack_headroom) return self.overflow();
 
         // The saved register file sits at `entry_sp`; the frame goes above it (with room
         // for any overflow parameters the callee expects).
@@ -3881,9 +3881,7 @@ pub const VM = struct {
 
         const entry_sp = self.ec.sp;
         const entry_fp = self.ec.fp;
-        self.ec.reentry_depth += 1;
         defer {
-            self.ec.reentry_depth -= 1;
             @memcpy(&self.ec.regs, self.ec.stack[entry_sp..][0..lir.total_regs]);
             self.ec.sp = entry_sp;
             self.ec.fp = entry_fp;
@@ -4244,9 +4242,8 @@ pub const CheckDecl = packed struct(u64) {
 };
 
 /// Whether `v` has one of the atoms in `bits`. Deliberately `noinline`: `run` is one huge
-/// function whose Debug stack frame already sits near what `max_reentry_depth`
-/// allows, and inlining this check's locals into it exhausts the C stack before
-/// the depth limit can trip.
+/// function whose Debug stack frame is already huge, and every local inlined into it
+/// shrinks how deep native-to-Ruby re-entry can nest on a fixed C stack.
 inline fn atomIn(v: Value, bits: object.TypeSet.Bits) bool {
     const set = object.TypeSet.fromBits(bits);
     if (v.isFixnum()) return set.contains(.fixnum);
