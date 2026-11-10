@@ -2035,13 +2035,7 @@ pub const Compiler = struct {
             } else {
                 for (args) |arg| {
                     if (c.PM_NODE_TYPE(arg) == c.PM_KEYWORD_HASH_NODE) {
-                        const kw_node: *const c.pm_keyword_hash_node_t = @ptrCast(@alignCast(arg));
-                        const elements = kw_node.*.elements.nodes[0..kw_node.*.elements.size];
-                        for (elements) |elem| {
-                            if (c.PM_NODE_TYPE(elem) == c.PM_ASSOC_SPLAT_NODE) {
-                                kwsplat = true;
-                            }
-                        }
+                        kwsplat = true;
                     }
                     try params.append(cc.allocator, (try cc.compileNode(scope, arg)));
                 }
@@ -2523,7 +2517,6 @@ pub const Compiler = struct {
             // Hash, which it does at the call boundary into fixed slots.
             const kw_tail = kwrest != null or
                 (params.*.keywords.size > 0 and (params.*.rest != null or params.*.posts.size > 0));
-            if (kw_tail and scope.is_block) return cc.notImplemented(@ptrCast(params), "keyword parameters with a rest, posts or `**` in a block");
 
             scope.arity = .{
                 .required = @intCast(params.*.requireds.size),

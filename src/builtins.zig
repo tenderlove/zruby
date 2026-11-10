@@ -3998,6 +3998,28 @@ test "a define_method body yields to the block it closed over; &b gets the one p
     );
 }
 
+test "block and define_method support rest and keyword parameters" {
+    try expectEvalString(
+        \\[[[], {}], [[1, 2], {}], [[], {a: 1}], [[1, 2], {a: 1}], [[], {}], [[1, 2], {a: 1}], [[1, 2], {a: 1}]]
+    ,
+        \\class KwBlockTest
+        \\  define_method(:m) { |*messages, **kw| [messages, kw] }
+        \\end
+        \\c = KwBlockTest.new
+        \\pr = proc { |*messages, **kw| [messages, kw] }
+        \\def yield_kw; yield 1, 2, a: 1; end
+        \\[
+        \\  c.m,
+        \\  c.m(1, 2),
+        \\  c.m(a: 1),
+        \\  c.m(1, 2, a: 1),
+        \\  pr.call,
+        \\  pr.call(1, 2, a: 1),
+        \\  yield_kw { |*messages, **kw| [messages, kw] },
+        \\].inspect
+    );
+}
+
 test "rescue *list matches any class in the list" {
     try expectEvalString(
         \\[:ok, TypeError, :second, :bare, "class or module required for rescue clause", :single, :fallthrough]

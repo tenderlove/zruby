@@ -937,7 +937,7 @@ pub const VM = struct {
                 }
             };
 
-            if (def.kind == .iseq and a.has_rest and !a.forwards and missing == null and !hasKeywordTail(a)) {
+            if ((def.kind == .iseq or def.kind == .bmethod) and a.has_rest and !a.forwards and missing == null and !hasKeywordTail(a)) {
                 const lead: usize = a.required;
                 const post: usize = a.post;
                 if (lead >= lir.max_args) {
@@ -982,7 +982,7 @@ pub const VM = struct {
             const a = def.arity();
             const kw_at_end = info.flags.has_kw or info.flags.has_kwsplat;
 
-            if (def.kind == .iseq and a.has_rest and !a.forwards and !kw_at_end and missing == null) {
+            if ((def.kind == .iseq or def.kind == .bmethod) and a.has_rest and !a.forwards and !kw_at_end and missing == null) {
                 const lead: usize = a.required;
                 const post: usize = a.post;
                 if (lead >= lir.max_args) {
@@ -1052,7 +1052,7 @@ pub const VM = struct {
                 while (i >= 1) : (i -= 1) self.set(i, self.get(i - 1));
                 self.set(0, Value.fromSymbolId(name));
                 self.given += 1;
-            } else if (def.kind == .iseq and mm.has_rest and !mm.forwards and
+            } else if ((def.kind == .iseq or def.kind == .bmethod) and mm.has_rest and !mm.forwards and
                 !info.flags.has_kw and !info.flags.has_kwsplat)
             {
                 if (!mm.acceptsPositional(self.given + 1)) {
@@ -1436,7 +1436,7 @@ pub const VM = struct {
             const vm = self.vm;
             const def = def_inout.*;
             const ar = def.arity();
-            const callee_kw: []Value = if (def.kind == .iseq) def.iseq().cast(RISeq).kwNameSlice() else &.{};
+            const callee_kw: []Value = if (def.kind == .iseq or def.kind == .bmethod) def.iseq().cast(RISeq).kwNameSlice() else &.{};
 
             var kw_site: ?Value = if (!ar.forwards and (info.flags.has_kw or info.flags.has_kwsplat or
                 info.flags.has_forward or callee_kw.len > 0))
@@ -1444,7 +1444,7 @@ pub const VM = struct {
             else
                 null;
             var kw_splat = if (kw_site) |s| CallInfo.fromValue(s).flags.has_kwsplat else false;
-            const kw_tail = def.kind == .iseq and hasKeywordTail(ar);
+            const kw_tail = (def.kind == .iseq or def.kind == .bmethod) and hasKeywordTail(ar);
 
             if (kw_site != null and callee_kw.len == 0 and !kw_tail and
                 (kw_splat or CallInfo.kwNamesOf(kw_site.?).len > 0))
@@ -1515,9 +1515,29 @@ pub const VM = struct {
     /// method's, a proc's the forgiving way, one Array spread over its parameters and
     /// any missing ones nil. Shared by `yield` and `Proc#call`. It may allocate, so
     /// the caller reloads its views after.
-    fn bindBlockArgs(self: *VM, sp: usize, ar: Arity, lambda: bool, given_in: usize) RtError!CallConv {
+    fn bindBlockArgs(self: *VM, sp: usize, blk: Value, lambda: bool, given_in: usize, kwsplat: bool) RtError!CallConv {
         const regs = &self.ec.regs;
+        const iseq = method_mod.codeIseq(blk).cast(RISeq);
+        const ar = iseq.arity;
         var cc = CallConv.init(self, sp, @intCast(given_in));
+        if (hasKeywordTail(ar)) {
+            if (lambda) {
+                const kw_count: usize = if (kwsplat) 1 else 0;
+                const pos = if (cc.given >= kw_count) cc.given - kw_count else 0;
+                if (!ar.acceptsPositional(pos)) return self.rt.raiseArityFor(ar, pos);
+            }
+            const callee_kw = iseq.kwNameSlice();
+            try cc.bindKeywordTail(ar, callee_kw, null, kwsplat);
+            return cc;
+        }
+        if (ar.keywords() > 0) {
+            const callee_kw = iseq.kwNameSlice();
+            if (kwsplat) {
+                try cc.bindKeywordHash(ar, callee_kw);
+            } else {
+                try cc.bindKeywords(ar, cc.given, &.{}, callee_kw);
+            }
+        }
         if (ar.packs) {
             if (cc.given == 1) {
                 regs[lir.arg(2)] = Value.fromInt(1);
@@ -2691,7 +2711,9 @@ pub const VM = struct {
                     },
                     .block_call => {
                         self.ec.sp = sp;
-                        const bound = self.bindBlockArgs(sp, regs[lir.arg(0)].cast(RBlock).arity(), regs[lir.arg(0)].cast(RBlock).isLambda(), given) catch |err| {
+                        const b_lambda = regs[lir.arg(0)].cast(RBlock).isLambda();
+                        const kwsplat = info.flags.has_kw or info.flags.has_kwsplat;
+                        const bound = self.bindBlockArgs(sp, regs[lir.arg(0)], b_lambda, given, kwsplat) catch |err| {
                             try self.intoHandler(err, cursor, entry_sp);
                             continue :vm v.step(publish, pc);
                         };
@@ -2964,8 +2986,6 @@ pub const VM = struct {
                 const x: InvokeBlock = @bitCast(v.words[pc]);
                 self.ec.sp = sp;
 
-                // Guarded by the `checkblock` the lowering puts ahead of every
-                // invocation, so this is a block.
                 const bar = regs[lir.blk_transfer].cast(RBlock).arity();
                 const lambda = regs[lir.blk_transfer].cast(RBlock).isLambda();
 
@@ -2986,13 +3006,14 @@ pub const VM = struct {
                     given = lead + items.len;
                 }
 
+                const kw_callee = hasKeywordTail(bar) or bar.keywords() > 0;
                 if (x.kwsplat == 1 and given > 0) {
                     const last_val = regs[lir.arg(@intCast(given))];
                     if (!last_val.isHash()) {
                         try self.intoHandler(self.rt.raiseWith(self.rt.eNotImplementedError, "`**` on a non-Hash is not supported yet"), cursor, entry_sp);
                         continue :vm v.step(publish, pc);
                     }
-                    if (last_val.cast(RHash).size() == 0) {
+                    if (!kw_callee and last_val.cast(RHash).size() == 0) {
                         given -= 1;
                     }
                 }
@@ -3014,7 +3035,7 @@ pub const VM = struct {
                 }
 
                 self.ec.sp = sp;
-                const bound = self.bindBlockArgs(sp, bar, lambda, given) catch |err| {
+                const bound = self.bindBlockArgs(sp, regs[lir.blk_transfer], lambda, given, x.kwsplat == 1) catch |err| {
                     try self.intoHandler(err, cursor, entry_sp);
                     continue :vm v.step(publish, pc);
                 };
@@ -3591,9 +3612,9 @@ pub const VM = struct {
             .given = @intCast(given),
         };
         const callee_kw = iseq.kwNameSlice();
-        const kw_tail = !method.isLayout(.block) and hasKeywordTail(ar);
+        const kw_tail = hasKeywordTail(ar);
         if (kw_tail) {
-            if (!ar.acceptsPositional(given)) return self.rt.raiseArityFor(ar, given);
+            if ((!method.isLayout(.block) or ar.lambda) and !ar.acceptsPositional(given)) return self.rt.raiseArityFor(ar, given);
             try cc.bindKeywordTail(ar, callee_kw, null, false);
         } else if (!method.isLayout(.block) and hasOptionalTail(ar)) {
             if (!ar.acceptsPositional(given)) return self.rt.raiseArityFor(ar, given);
