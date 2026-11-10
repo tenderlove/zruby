@@ -60,6 +60,7 @@ pub const core_features = [_]Feature{
     .{ .name = "signal", .file = "<internal:signal>", .source = @embedFile("builtin/signal.rb") },
     .{ .name = "process", .file = "<internal:process>", .source = @embedFile("builtin/process.rb") },
     .{ .name = "time", .file = "<internal:time>", .source = @embedFile("builtin/time.rb") },
+    .{ .name = "regexp", .file = "<internal:regexp>", .source = @embedFile("builtin/regexp.rb") },
     .{ .name = "module", .file = "<internal:module>", .source = @embedFile("builtin/module.rb") },
     .{ .name = "struct", .file = "<internal:struct>", .source = @embedFile("builtin/struct.rb") },
     .{ .name = "gc", .file = "<internal:gc>", .source = @embedFile("builtin/gc.rb") },

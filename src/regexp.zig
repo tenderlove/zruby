@@ -1637,3 +1637,33 @@ test "Regexp#to_s returns an embeddable group and unwraps redundant outer option
         \\  %r{#{/true/x}}x.match?("true")
     ));
 }
+
+test "Regexp.union combines strings and regexps into a single pattern" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\re = /foo/i
+        \\r_empty = Regexp.union
+        \\r_ary_empty = Regexp.union([])
+        \\r_single_re = Regexp.union(re)
+        \\r_single_str = Regexp.union("a+b*c")
+        \\r_two = Regexp.union("skiing", "sledding")
+        \\r_ary = Regexp.union(["skiing", "sledding"])
+        \\r_mixed = Regexp.union("a", /b/i, "c")
+        \\r_multi = Regexp.union(/foo/i, /bar/m, /baz/x)
+        \\r_empty.source == "(?!)" &&
+        \\  r_ary_empty.source == "(?!)" &&
+        \\  r_single_re.equal?(re) &&
+        \\  Regexp.union([re]).equal?(re) &&
+        \\  r_single_str.source == "a\\+b\\*c" &&
+        \\  r_two.source == "skiing|sledding" &&
+        \\  r_ary.source == "skiing|sledding" &&
+        \\  r_mixed.source == "a|(?i-mx:b)|c" &&
+        \\  r_multi.source == "(?i-mx:foo)|(?m-ix:bar)|(?x-mi:baz)" &&
+        \\  r_two.match?("skiing") &&
+        \\  r_two.match?("sledding") &&
+        \\  !r_two.match?("snowboard")
+    ));
+}
