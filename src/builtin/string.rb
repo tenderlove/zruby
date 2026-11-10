@@ -377,4 +377,87 @@ class String
     return nil if cut == len
     Primitive.rb_str_set_len(self, cut)
   end
+
+  # @frozen
+  #: () -> String
+  def strip
+    str = dup
+    str.strip!
+    str
+  end
+
+  # @frozen
+  #: () -> String
+  def lstrip
+    str = dup
+    str.lstrip!
+    str
+  end
+
+  # @frozen
+  #: () -> String
+  def rstrip
+    str = dup
+    str.rstrip!
+    str
+  end
+
+  # @frozen
+  #: () -> String?
+  def strip!
+    raise FrozenError, "can't modify frozen String: #{inspect}" if frozen?
+    len = bytesize
+    head = lstrip_offset(len)
+    tail = rstrip_offset(head)
+    return nil if head == 0 && tail == len
+    return Primitive.rb_str_set_len(self, tail) if head == 0
+    replace(byteslice(head, tail - head))
+  end
+
+  # @frozen
+  #: () -> String?
+  def lstrip!
+    raise FrozenError, "can't modify frozen String: #{inspect}" if frozen?
+    len = bytesize
+    head = lstrip_offset(len)
+    return nil if head == 0
+    replace(byteslice(head, len - head))
+  end
+
+  # @frozen
+  #: () -> String?
+  def rstrip!
+    raise FrozenError, "can't modify frozen String: #{inspect}" if frozen?
+    len = bytesize
+    tail = rstrip_offset(0)
+    return nil if tail == len
+    Primitive.rb_str_set_len(self, tail)
+  end
+
+  private
+
+  # NUL, "\t".."\r" and space: what the strip family drops from either end.
+  # @frozen
+  #: (Integer) -> bool
+  def strip_byte? b
+    b == 0 || b == 32 || (b >= 9 && b <= 13)
+  end
+
+  # Byte offset of the first non-space byte before `stop`.
+  # @frozen
+  #: (Integer) -> Integer
+  def lstrip_offset stop
+    at = 0
+    at += 1 while at < stop && strip_byte?(getbyte(at))
+    at
+  end
+
+  # Byte offset just past the last non-space byte at or after `start`.
+  # @frozen
+  #: (Integer) -> Integer
+  def rstrip_offset start
+    at = bytesize
+    at -= 1 while at > start && strip_byte?(getbyte(at - 1))
+    at
+  end
 end

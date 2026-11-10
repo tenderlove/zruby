@@ -4220,6 +4220,28 @@ test "String#lines splits after each separator, into paragraphs on \"\", and not
     , v.cast(RString).slice());
 }
 
+test "String#strip, lstrip and rstrip drop NUL and ASCII whitespace, the bang forms in place or nil" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\s = +"  x  "
+        \\t = +"  x  "
+        \\u = +"  x  "
+        \\f = "  a ".freeze
+        \\err = begin; f.strip!; rescue FrozenError => e; e.class; end
+        \\["\0 \t\n\v\f\r a \0\n".strip, "\0 a".lstrip, "a \0".rstrip, "  a ".lstrip, "  a ".rstrip,
+        \\ "".strip, " \t".strip, "abc".strip, "a b".strip, "  héllo  ".strip,
+        \\ "abc".strip!, "abc".lstrip!, "abc".rstrip!,
+        \\ s.strip!, s, s.strip!, t.lstrip!, t, t.lstrip!, u.rstrip!, u, u.rstrip!,
+        \\ f.strip, err].inspect
+    );
+    try testing.expectEqualStrings(
+        \\["a", "a", "a", "a ", "  a", "", "", "abc", "a b", "héllo", nil, nil, nil, "x", "x", nil, "x  ", "x  ", nil, "  x", "  x", nil, "a", FrozenError]
+    , v.cast(RString).slice());
+}
+
 test "String#each_line yields each line and returns the receiver" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
