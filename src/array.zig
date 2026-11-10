@@ -1515,3 +1515,31 @@ test "sort orders by <=> or the block, stays stable, and refuses an unordered pa
         out.cast(RString).slice(),
     );
 }
+
+test "Array#fetch returns the element at the index or handles defaults, blocks, and bounds" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\a = [10, 20, 30]
+        \\class CustomInt; def to_int; 1; end; end
+        \\errs = []
+        \\begin; a.fetch(3); rescue IndexError => e; errs << e.message; end
+        \\begin; a.fetch(-4); rescue IndexError => e; errs << e.message; end
+        \\begin; [].fetch(0); rescue IndexError => e; errs << e.message; end
+        \\begin; a.fetch("foo"); rescue TypeError => e; errs << e.message; end
+        \\begin; a.fetch(1, 2, 3); rescue ArgumentError => e; errs << e.message; end
+        \\[a.fetch(0),
+        \\ a.fetch(-1),
+        \\ a.fetch(CustomInt.new),
+        \\ a.fetch(5, :default),
+        \\ a.fetch(5) { |i| "missing #{i}" },
+        \\ a.fetch(0, :default) { |i| "missing #{i}" },
+        \\ a.fetch(5, :default) { |i| "missing #{i}" },
+        \\ errs].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[10, 30, 20, :default, "missing 5", 10, "missing 5", ["index 3 outside of array bounds: -3...3", "index -4 outside of array bounds: -3...3", "index 0 outside of array bounds: 0...0", "no implicit conversion of String into Integer", "wrong number of arguments (given 3, expected 1..2)"]]
+    , out.cast(RString).slice());
+}

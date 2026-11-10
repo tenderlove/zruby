@@ -85,6 +85,26 @@ class Array
   end
 
   # @frozen
+  #: (untyped, *untyped) ?{ (untyped) -> untyped } -> untyped
+  def fetch index, *default
+    if default.length > 1
+      raise ArgumentError, "wrong number of arguments (given #{default.length + 1}, expected 1..2)"
+    end
+    warn "warning: block supersedes default value argument" if block_given? && default.length > 0
+    idx = Primitive.coerce_to(index, :long)
+    len = length
+    orig_idx = idx
+    idx += len if idx < 0
+    if idx < 0 || idx >= len
+      return yield(index) if block_given?
+      return default[0] if default.length > 0
+      bounds = len == 0 ? "0...0" : "-#{len}...#{len}"
+      raise IndexError, "index #{orig_idx} outside of array bounds: #{bounds}"
+    end
+    self[idx]
+  end
+
+  # @frozen
   #: (?Integer) -> Array
   def flatten depth = -1
     out = []
