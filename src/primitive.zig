@@ -13,6 +13,7 @@ const regexp = @import("regexp.zig");
 const method = @import("method.zig");
 const io = @import("io.zig");
 const errno = @import("errno.zig");
+const dir = @import("dir.zig");
 const compar = @import("compar.zig");
 const load = @import("load.zig");
 const encoding = @import("encoding.zig");
@@ -82,6 +83,8 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_file_stat", io.builtinFileStat, .top),
     Builtin.of("rb_file_stat_mode", io.builtinFileStatMode, .top),
     Builtin.of("rb_file_realpath", io.builtinFileRealpath, .initOne(.string)),
+    Builtin.of("rb_dir_entries", dir.builtinDirEntries, .initMany(&.{ .array, .nil })),
+    Builtin.of("rb_file_fnmatch", dir.builtinFileFnmatch, .initMany(&.{ .true_, .false_ })),
     Builtin.of("rb_dir_getwd", io.builtinDirGetwd, .initOne(.string)),
     Builtin.of("rb_f_backquote", io.builtinBackquote, .initOne(.string)),
     Builtin.of("rb_cmpint", compar.builtinCmpint, .initOne(.fixnum)),

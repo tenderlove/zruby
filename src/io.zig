@@ -309,7 +309,8 @@ const Stat = struct {
     birthtime: ?Timespec,
 };
 
-const StatTarget = union(enum) { path: [*:0]const u8, fd: c_int };
+/// `lpath` doesn't follow a final symlink.
+const StatTarget = union(enum) { path: [*:0]const u8, lpath: [*:0]const u8, fd: c_int };
 
 /// `std.c.stat`/`fstat` are `void` on Linux (glibc inlines them over `__xstat`), so
 /// Linux goes through the `statx` syscall, which also answers `birthtime`.
@@ -325,6 +326,7 @@ fn statOf(target: StatTarget, st: *Stat) std.c.E {
             };
             const rc = switch (target) {
                 .path => |p| linux.statx(linux.AT.FDCWD, p, 0, mask, &stx),
+                .lpath => |p| linux.statx(linux.AT.FDCWD, p, linux.AT.SYMLINK_NOFOLLOW, mask, &stx),
                 .fd => |fd| linux.statx(fd, "", linux.AT.EMPTY_PATH, mask, &stx),
             };
             const e = linux.errno(rc);
@@ -352,6 +354,7 @@ fn statOf(target: StatTarget, st: *Stat) std.c.E {
             var cst: std.c.Stat = undefined;
             const rc = switch (target) {
                 .path => |p| std.c.stat(p, &cst),
+                .lpath => |p| std.c.fstatat(std.c.AT.FDCWD, p, &cst, std.c.AT.SYMLINK_NOFOLLOW),
                 .fd => |fd| std.c.fstat(fd, &cst),
             };
             if (rc != 0) return std.c.errno(rc);
@@ -414,14 +417,14 @@ pub fn builtinFileStat(rt: *Runtime, path_arg: Value) Error!Value {
     });
 }
 
-/// `Primitive.rb_file_stat_mode(file)` -> the mode of `file`, or nil when the stat
-/// fails. CRuby's `File.directory?` and its neighbors answer false for a path that is
+/// `Primitive.rb_file_stat_mode(file, follow)` -> the mode of `file` (of a symlink itself
+/// when `follow` is false), or nil when the stat fails. CRuby's `File.directory?` and its neighbors answer false for a path that is
 /// not there rather than raising, which is `rb_stat` coming back negative; they never
 /// build a `File::Stat` either, so this hands back the one field they read.
 ///
 /// `file` is a path or an open IO, the two `rb_stat` takes. An arbitrary object
 /// answering `to_io` is not honored yet.
-pub fn builtinFileStatMode(rt: *Runtime, file: Value) Error!Value {
+pub fn builtinFileStatMode(rt: *Runtime, file: Value, follow: Value) Error!Value {
     var st: Stat = undefined;
 
     if (file.isIO()) {
@@ -440,7 +443,9 @@ pub fn builtinFileStatMode(rt: *Runtime, file: Value) Error!Value {
     @memcpy(pathbuf[0..path.len], path);
     pathbuf[path.len] = 0;
 
-    if (statOf(.{ .path = @ptrCast(&pathbuf) }, &st) != .SUCCESS) return Value.qnil;
+    const z: [*:0]const u8 = @ptrCast(&pathbuf);
+    const target: StatTarget = if (follow.isTruthy()) .{ .path = z } else .{ .lpath = z };
+    if (statOf(target, &st) != .SUCCESS) return Value.qnil;
     return statNum(rt, "mode", st.mode);
 }
 
@@ -659,12 +664,12 @@ const expectInts = @import("array.zig").expectInts;
 
 /// A scratch directory to stat, and the Ruby literals for paths inside it. All of
 /// `std.fs` is `std.Io` now, so every call takes the testing `Io` instance.
-const Scratch = struct {
+pub const Scratch = struct {
     mem: std.mem.Allocator,
     tmp: std.testing.TmpDir,
     root: [:0]u8,
 
-    fn init(mem: std.mem.Allocator) !Scratch {
+    pub fn init(mem: std.mem.Allocator) !Scratch {
         var tmp = testing.tmpDir(.{});
         return .{
             .mem = mem,
@@ -673,26 +678,26 @@ const Scratch = struct {
         };
     }
 
-    fn deinit(self: *Scratch) void {
+    pub fn deinit(self: *Scratch) void {
         self.mem.free(self.root);
         self.tmp.cleanup();
     }
 
     /// One path inside the directory, quoted for a Ruby source string. A cache path
     /// holds no quotes, so nothing needs escaping.
-    fn lit(self: Scratch, name: []const u8) ![]u8 {
+    pub fn lit(self: Scratch, name: []const u8) ![]u8 {
         return std.fmt.allocPrint(self.mem, "\"{s}/{s}\"", .{ self.root, name });
     }
 
-    fn write(self: *Scratch, name: []const u8, data: []const u8) !void {
+    pub fn write(self: *Scratch, name: []const u8, data: []const u8) !void {
         try self.tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = data });
     }
 
-    fn makeDir(self: *Scratch, name: []const u8) !void {
+    pub fn makeDir(self: *Scratch, name: []const u8) !void {
         try self.tmp.dir.createDirPath(testing.io, name);
     }
 
-    fn symlink(self: *Scratch, target: []const u8, name: []const u8) !void {
+    pub fn symlink(self: *Scratch, target: []const u8, name: []const u8) !void {
         try self.tmp.dir.symLink(testing.io, target, name, .{});
     }
 };

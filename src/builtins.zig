@@ -52,6 +52,7 @@ pub const core_features = [_]Feature{
     .{ .name = "range", .file = "<internal:range>", .source = @embedFile("builtin/range.rb") },
     .{ .name = "io", .file = "<internal:io>", .source = @embedFile("builtin/io.rb") },
     .{ .name = "file", .file = "<internal:file>", .source = @embedFile("builtin/file.rb") },
+    .{ .name = "dir", .file = "<internal:dir>", .source = @embedFile("builtin/dir.rb") },
     .{ .name = "require", .file = "<internal:require>", .source = @embedFile("builtin/require.rb") },
     .{ .name = "thread", .file = "<internal:thread>", .source = @embedFile("builtin/thread.rb") },
     .{ .name = "fiber", .file = "<internal:fiber>", .source = @embedFile("builtin/fiber.rb") },

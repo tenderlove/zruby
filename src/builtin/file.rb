@@ -139,14 +139,14 @@ class File < IO
   #: (untyped) -> bool
   def self.exist?(file)
     file = path_of(file) unless file.is_a?(IO)
-    !Primitive.rb_file_stat_mode(file).nil?
+    !Primitive.rb_file_stat_mode(file, true).nil?
   end
 
   # @frozen
   #: (untyped) -> bool
   def self.file?(file)
     file = path_of(file) unless file.is_a?(IO)
-    mode = Primitive.rb_file_stat_mode(file)
+    mode = Primitive.rb_file_stat_mode(file, true)
     return false if mode.nil?
     (mode & Stat::S_IFMT) == Stat::S_IFREG
   end
@@ -155,7 +155,7 @@ class File < IO
   #: (untyped) -> bool
   def self.executable?(file)
     file = path_of(file)
-    return false if Primitive.rb_file_stat_mode(file).nil?
+    return false if Primitive.rb_file_stat_mode(file, true).nil?
     Stat.new(file).executable?
   end
 
@@ -163,7 +163,7 @@ class File < IO
   #: (untyped) -> bool
   def self.directory?(file)
     file = path_of(file) unless file.is_a?(IO)
-    mode = Primitive.rb_file_stat_mode(file)
+    mode = Primitive.rb_file_stat_mode(file, true)
     return false if mode.nil?
     (mode & Stat::S_IFMT) == Stat::S_IFDIR
   end
@@ -380,20 +380,5 @@ class File < IO
     def euid; Primitive.rb_process_ids[1]; end
     #: () -> Integer
     def uid_real; Primitive.rb_process_ids[0]; end
-  end
-end
-
-class Dir
-  # @frozen
-  #: () -> String
-  def self.pwd
-    Primitive.rb_dir_getwd
-  end
-
-  # CRuby hangs `getwd` on the same C function under its POSIX name.
-  # @frozen
-  #: () -> String
-  def self.getwd
-    Primitive.rb_dir_getwd
   end
 end
