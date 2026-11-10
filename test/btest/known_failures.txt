@@ -1,7 +1,5 @@
 # Bootstrap-test assertions zruby is known to fail. Regenerate with
 # `zig build btest -- --record`; see tool/btest/main.rb.
-test_autoload.rb:29b4304a12de02c6 test_autoload.rb:46
-test_block.rb:2f0d6b35a199fa1a test_block.rb:510
 test_class.rb:cc4eb84ddc3795bf test_class.rb:122
 test_class.rb:59cfcf0c7c277991 test_class.rb:123
 test_constant_cache.rb:f7287dc5ed1ad622 test_constant_cache.rb:161
@@ -10,8 +8,6 @@ test_eval.rb:733b372fa8ab9253 test_eval.rb:91
 test_eval.rb:db38dde0ccb0f7ff test_eval.rb:96
 test_eval.rb:5ecabdbbe9bacf8c test_eval.rb:338
 test_eval.rb:cca1552ed8c50376 test_eval.rb:348
-test_exception.rb:53ad91210108f16b test_exception.rb:373
-test_fiber.rb:53a12e95ff104a8d test_fiber.rb:37
 test_fiber.rb:03c8b04941070378 test_fiber.rb:49
 test_finalizer.rb:8f41affa703b08c7 test_finalizer.rb:10
 test_fork.rb:ea576faf2c2ec7cc test_fork.rb:33
@@ -20,27 +16,24 @@ test_insns.rb:30e2ab95f2f8eb85 test_insns.rb:473
 test_io.rb:4c23daca493b44bf test_io.rb:43
 test_io.rb:413affa24a2a8daa test_io.rb:59
 test_io.rb:ad4a575e790144c8 test_io.rb:76
-test_io.rb:49ba749fa092043c#8 test_io.rb:88
-test_io.rb:49ba749fa092043c#5 test_io.rb:88
-test_io.rb:49ba749fa092043c#6 test_io.rb:88
-test_io.rb:49ba749fa092043c#10 test_io.rb:88
-test_io.rb:49ba749fa092043c#3 test_io.rb:88
 test_io.rb:49ba749fa092043c#2 test_io.rb:88
 test_io.rb:49ba749fa092043c test_io.rb:88
-test_io.rb:49ba749fa092043c#4 test_io.rb:88
+test_io.rb:49ba749fa092043c#10 test_io.rb:88
 test_io.rb:49ba749fa092043c#9 test_io.rb:88
+test_io.rb:49ba749fa092043c#8 test_io.rb:88
 test_io.rb:49ba749fa092043c#7 test_io.rb:88
+test_io.rb:49ba749fa092043c#6 test_io.rb:88
+test_io.rb:49ba749fa092043c#5 test_io.rb:88
+test_io.rb:49ba749fa092043c#4 test_io.rb:88
+test_io.rb:49ba749fa092043c#3 test_io.rb:88
 test_literal.rb:eb479b1a6a9348dd test_literal.rb:178
 test_load.rb:9f82f823388b4711 test_load.rb:1
 test_load.rb:2dab05fd92ae38df test_load.rb:17
 test_massign.rb:4fa73d7598b846e5 test_massign.rb:8
-test_method.rb:e36b57ba6193f868 test_method.rb:1378
 test_proc.rb:58562497bf09cf25 test_proc.rb:250
 test_proc.rb:5cabee02f715b95a test_proc.rb:355
-test_struct.rb:aec1444498b5ced4 test_struct.rb:1
 test_syntax.rb:ec0441b55ca58f3c test_syntax.rb:630
 test_thread.rb:57a26cc60da09c3b test_thread.rb:232
-test_thread.rb:48da91b845fa11ae test_thread.rb:348
 test_thread.rb:7d6b24689e91b154 test_thread.rb:422
 test_thread.rb:7bb0a42d50dc0bfd test_thread.rb:518
 test_thread.rb:8b7cb572fc5557ce test_thread.rb:532
