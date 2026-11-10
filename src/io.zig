@@ -718,9 +718,12 @@ pub fn builtinFileAccess(rt: *Runtime, path_arg: Value, mode_arg: Value) Error!V
     if (!mode_arg.isFixnum()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(mode_arg)});
     var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
     _ = try cPath(rt, path_arg, &pathbuf);
-    const rc = std.c.faccessat(std.c.AT.FDCWD, @ptrCast(&pathbuf), @intCast(mode_arg.toInt()), std.c.AT.EACCESS);
+    const rc = std.c.faccessat(std.c.AT.FDCWD, @ptrCast(&pathbuf), @intCast(mode_arg.toInt()), at_eaccess);
     return Value.fromBool(rc == 0);
 }
+
+/// `std.os.linux.AT` has no `EACCESS`; the kernel's value is 0x200.
+const at_eaccess: c_uint = if (@hasDecl(std.c.AT, "EACCESS")) std.c.AT.EACCESS else 0x200;
 
 pub fn builtinFileUnlink(rt: *Runtime, path_arg: Value) Error!Value {
     var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
