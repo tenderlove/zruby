@@ -1,8 +1,12 @@
 class File < IO
+  module Constants
+    RDONLY, WRONLY, RDWR, APPEND, CREAT, EXCL, NONBLOCK, TRUNC = Primitive.rb_file_oflags
+  end
+
   # @frozen
-  #: (String, ?String) ?{ (IO) -> untyped } -> (IO | untyped)
-  def self.open(path, mode = "r")
-    f = Primitive.rb_builtin_file_open(path, mode)
+  #: (String, ?(String | Integer), ?Integer) ?{ (IO) -> untyped } -> (IO | untyped)
+  def self.open path, mode = "r", perm = 0o666
+    f = Primitive.rb_builtin_file_open(path, mode, perm)
     return f unless block_given?
     begin
       yield f
@@ -153,10 +157,31 @@ class File < IO
 
   # @frozen
   #: (untyped) -> bool
-  def self.executable?(file)
-    file = path_of(file)
-    return false if Primitive.rb_file_stat_mode(file, true).nil?
-    Stat.new(file).executable?
+  def self.readable? file
+    Primitive.rb_file_access(path_of(file), 4)
+  end
+
+  # @frozen
+  #: (untyped) -> bool
+  def self.writable? file
+    Primitive.rb_file_access(path_of(file), 2)
+  end
+
+  # @frozen
+  #: (untyped) -> bool
+  def self.executable? file
+    Primitive.rb_file_access(path_of(file), 1)
+  end
+
+  # @frozen
+  #: (*untyped) -> Integer
+  def self.unlink *paths
+    paths.each { |path| Primitive.rb_file_unlink(path_of(path)) }
+    paths.size
+  end
+
+  class << self
+    alias delete unlink
   end
 
   # @frozen
@@ -381,4 +406,8 @@ class File < IO
     #: () -> Integer
     def uid_real; Primitive.rb_process_ids[0]; end
   end
+end
+
+class IO
+  include File::Constants
 end

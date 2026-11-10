@@ -181,6 +181,12 @@ pub fn builtinIoClosed(rt: *Runtime, recv: Value) Error!Value {
     return Value.fromBool((try castIO(rt, recv)).fd < 0);
 }
 
+pub fn builtinIoFileno(rt: *Runtime, recv: Value) Error!Value {
+    const rio = try castIO(rt, recv);
+    if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
+    return Value.fromInt(rio.fd);
+}
+
 pub fn builtinIoDup(rt: *Runtime, recv: Value) Error!Value {
     const rio = try castIO(rt, recv);
     if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "closed stream");
@@ -247,10 +253,17 @@ pub fn builtinIoAccessMode(rt: *Runtime, recv: Value) Error!Value {
     return try rt.newString(Access.of(rio).modeString());
 }
 
-pub fn builtinFileOpen(rt: *Runtime, path_arg: Value, mode_arg: Value) Error!Value {
-    if (!mode_arg.isString()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(mode_arg)});
-    const mode = mode_arg.cast(RString).slice();
-    const oflag = parseMode(mode) orelse return rt.raisef(rt.eArgumentError, "invalid access mode {s}", .{mode});
+/// `mode` is a String like "r+" or an Integer of `File::Constants` flags; `perm`
+/// is the Integer mode a created file gets.
+pub fn builtinFileOpen(rt: *Runtime, path_arg: Value, mode_arg: Value, perm_arg: Value) Error!Value {
+    const oflag: std.c.O = if (mode_arg.isFixnum())
+        @bitCast(std.math.cast(u32, mode_arg.toInt()) orelse return rt.raiseWith(rt.eArgumentError, "invalid access mode"))
+    else if (mode_arg.isString())
+        parseMode(mode_arg.cast(RString).slice()) orelse return rt.raisef(rt.eArgumentError, "invalid access mode {s}", .{mode_arg.cast(RString).slice()})
+    else
+        return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(mode_arg)});
+    if (!perm_arg.isFixnum()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(perm_arg)});
+    const perm: std.c.mode_t = @intCast(perm_arg.toInt() & 0o7777);
 
     var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
     const path = try cPath(rt, path_arg, &pathbuf);
@@ -258,7 +271,7 @@ pub fn builtinFileOpen(rt: *Runtime, path_arg: Value, mode_arg: Value) Error!Val
     var attempt: u8 = 0;
     while (true) {
         // A FIFO with no writer, or a slow filesystem, can block `open`.
-        var job: OpenJob = .{ .path = @ptrCast(&pathbuf), .oflag = oflag };
+        var job: OpenJob = .{ .path = @ptrCast(&pathbuf), .oflag = oflag, .perm = perm };
         rt.scheduler.runBlocking(&job.job);
         if (job.fd >= 0) {
             setNonblockUnlessRegular(job.fd);
@@ -283,6 +296,7 @@ const OpenJob = struct {
     job: Job = .{ .run = run },
     path: [*:0]const u8,
     oflag: std.c.O,
+    perm: std.c.mode_t,
     fd: i32 = -1,
     err: std.c.E = .SUCCESS,
 
@@ -293,7 +307,7 @@ const OpenJob = struct {
                 self.err = .INTR;
                 return;
             }
-            self.fd = open(self.path, self.oflag, 0o644);
+            self.fd = open(self.path, self.oflag, self.perm);
             if (self.fd >= 0) return;
             self.err = std.c.errno(self.fd);
             if (self.err != .INTR) return;
@@ -682,6 +696,38 @@ pub fn builtinIoPipe(rt: *Runtime) Error!Value {
 fn castIO(rt: *Runtime, v: Value) Error!*RIO {
     if (!v.isIO()) return rt.raisef(rt.eTypeError, "not an IO: {s}", .{rt.nameOfClassOf(v)});
     return v.cast(RIO);
+}
+
+/// The platform's values for `File::Constants`, in the order `file.rb` unpacks them.
+pub fn builtinFileOflags(rt: *Runtime) Error!Value {
+    const O = std.c.O;
+    const flags = [_]O{
+        .{ .ACCMODE = .RDONLY }, .{ .ACCMODE = .WRONLY }, .{ .ACCMODE = .RDWR },
+        .{ .APPEND = true },     .{ .CREAT = true },      .{ .EXCL = true },
+        .{ .NONBLOCK = true },   .{ .TRUNC = true },
+    };
+    const ary = try rt.newArray(flags.len);
+    const a = ary.cast(RArray);
+    for (flags) |f| a.pushPresized(rt.heap, Value.fromInt(@as(u32, @bitCast(f))));
+    return ary;
+}
+
+/// `access(2)` with the effective ids, which is what `File.readable?` and friends
+/// mean: ACLs and mount options count, not just the permission bits.
+pub fn builtinFileAccess(rt: *Runtime, path_arg: Value, mode_arg: Value) Error!Value {
+    if (!mode_arg.isFixnum()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(mode_arg)});
+    var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
+    _ = try cPath(rt, path_arg, &pathbuf);
+    const rc = std.c.faccessat(std.c.AT.FDCWD, @ptrCast(&pathbuf), @intCast(mode_arg.toInt()), std.c.AT.EACCESS);
+    return Value.fromBool(rc == 0);
+}
+
+pub fn builtinFileUnlink(rt: *Runtime, path_arg: Value) Error!Value {
+    var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try cPath(rt, path_arg, &pathbuf);
+    const rc = std.c.unlink(@ptrCast(&pathbuf));
+    if (rc != 0) return errno.raise(rt, std.c.errno(rc), "apply2files", path);
+    return Value.qnil;
 }
 
 fn parseMode(mode: []const u8) ?std.c.O {
@@ -1135,7 +1181,7 @@ test "File.file? and File.directory? take a path, anything with to_path, or an o
     , v.cast(RString).slice());
 }
 
-test "File.executable? asks the permission bits, and is false for a missing path" {
+test "File.executable? asks access(2), and is false for a missing path" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
@@ -1283,4 +1329,73 @@ test "a standard stream refuses to reopen onto an IO it can't use the same way" 
     try testing.expectEqualStrings(
         \\["<STDIN> can't change access mode from \"r\" to \"w\"", "<STDERR> can't change access mode from \"w\" to \"r\"", "no implicit conversion of Integer into String"]
     , v.cast(RString).slice());
+}
+
+test "File.open takes File::Constants flags and a perm, and File.unlink removes the file" {
+    const mem = testing.allocator;
+    var scratch = try Scratch.init(mem);
+    defer scratch.deinit();
+
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const path = try scratch.lit("made");
+    defer mem.free(path);
+    const src = try std.fmt.allocPrint(mem,
+        \\f = File.open({0s}, File::WRONLY | File::CREAT | File::EXCL, 0o600)
+        \\f.write "x"
+        \\f.close
+        \\again = begin; File.open({0s}, IO::WRONLY | IO::CREAT | IO::EXCL); rescue Errno::EEXIST; :eexist; end
+        \\mode = File.stat({0s}).mode & 0o777
+        \\missing = begin; File.delete("/nonexistent/zruby"); rescue Errno::ENOENT => e; e.message; end
+        \\[again, mode, File.read({0s}), File.unlink({0s}), File.exist?({0s}), missing].inspect
+    , .{path});
+    defer mem.free(src);
+
+    const out = try vm.evalString(mem, src);
+    try testing.expectEqualStrings(
+        "[:eexist, 384, \"x\", 1, false, \"No such file or directory @ apply2files - /nonexistent/zruby\"]",
+        out.cast(RString).slice(),
+    );
+}
+
+test "File.readable?, writable? and executable? ask access(2) about the path" {
+    const mem = testing.allocator;
+    var scratch = try Scratch.init(mem);
+    defer scratch.deinit();
+    try scratch.write("plain", "");
+
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const plain = try scratch.lit("plain");
+    defer mem.free(plain);
+    const dir = try scratch.lit("");
+    defer mem.free(dir);
+    const src = try std.fmt.allocPrint(mem,
+        \\[File.readable?({0s}), File.writable?({0s}), File.executable?({0s}),
+        \\ File.writable?({1s}), File.readable?("/nonexistent/zruby")].inspect
+    , .{ plain, dir });
+    defer mem.free(src);
+
+    const out = try vm.evalString(mem, src);
+    try testing.expectEqualStrings("[true, true, false, true, false]", out.cast(RString).slice());
+}
+
+test "IO#fileno returns the descriptor and dup gets a fresh one" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\r, w = IO.pipe
+        \\d = r.dup
+        \\res = [STDIN.fileno, STDOUT.to_i, r.fileno == d.fileno, d.fileno > w.fileno]
+        \\r.close
+        \\res.inspect
+    );
+    try testing.expectEqualStrings("[0, 1, false, true]", out.cast(RString).slice());
+
+    const closed = try vm.expectRaises(mem, vm.eIOError(), "r, w = IO.pipe; r.close; r.fileno");
+    try testing.expectEqualStrings("closed stream", closed.getMessage().?.slice());
 }

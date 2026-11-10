@@ -64,10 +64,8 @@ pub const Process = struct {
         };
         errdefer heap.deinit(mem);
 
-        const rt = try Runtime.init(mem, heap);
+        const rt = try Runtime.init(mem, heap, io, options.preemption);
         errdefer rt.deinit();
-        rt.io = io;
-        rt.scheduler.preemption = options.preemption;
 
         const vm = try VM.initWithEnviron(mem, rt);
         self.* = .{ .vm = vm, .interpreter = sampler.Target.current() };

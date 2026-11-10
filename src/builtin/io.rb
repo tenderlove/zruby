@@ -39,6 +39,13 @@ class IO
   end
 
   # @frozen
+  #: () -> Integer
+  def fileno
+    Primitive.rb_builtin_io_fileno(self)
+  end
+  alias to_i fileno
+
+  # @frozen
   #: () -> IO
   def dup
     Primitive.rb_builtin_io_dup self

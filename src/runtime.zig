@@ -50,6 +50,7 @@ const handle = @import("handle.zig");
 const RException = @import("exception.zig").RException;
 const ObjectHeader = object.ObjectHeader;
 const Scheduler = @import("scheduler.zig").Scheduler;
+const Preemption = @import("scheduler.zig").Preemption;
 const signal = @import("signal.zig");
 
 /// Errors a method call can surface. Kept here (not on the interpreter) so native
@@ -142,11 +143,12 @@ pub const Runtime = struct {
     main_thread: Value = Value.absent,
 
     scheduler: Scheduler = .{},
+    prng: std.Random.DefaultPrng,
 
     profiler: ?*Profiler = null,
 
     /// The host's `std.Io`
-    io: std.Io = undefined,
+    io: std.Io,
 
     /// A copy of the environment captured at boot and exposed through `ENV`.
     environ_map: std.process.Environ.Map = undefined,
@@ -279,10 +281,20 @@ pub const Runtime = struct {
 
     vm: *VM,
 
-    pub fn init(mem: std.mem.Allocator, heap: *Heap) !*Runtime {
+    pub fn init(mem: std.mem.Allocator, heap: *Heap, io: std.Io, preemption: Preemption) !*Runtime {
         const rt = try mem.create(Runtime);
         errdefer mem.destroy(rt);
-        rt.* = .{ .mem = mem, .heap = heap, .shapes = try ShapeTree.init(), .vm = undefined };
+        var seed: [8]u8 = undefined;
+        try io.randomSecure(&seed);
+        rt.* = .{
+            .mem = mem,
+            .heap = heap,
+            .io = io,
+            .prng = .init(@bitCast(seed)),
+            .scheduler = .{ .preemption = preemption },
+            .shapes = try ShapeTree.init(),
+            .vm = undefined,
+        };
         object.seedHashSalt();
         return rt;
     }
