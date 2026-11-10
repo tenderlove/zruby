@@ -369,6 +369,12 @@ pub const Value = enum(u64) {
         return h.fieldsBase()[index];
     }
 
+    pub fn ivarDefined(self: Value, rt: *const Runtime, name: SymbolId) bool {
+        if (!self.isHeapObject()) return false;
+        const h = self.header();
+        return rt.shapes.indexOf(h.shape().id, name) != null;
+    }
+
     pub fn cvarGet(self: Value, rt: *Runtime, name: SymbolId) runtime.Error!Value {
         std.debug.assert(self.isHeapObject());
         std.debug.assert(self.isClass() or self.isModule() or self.isIClass());

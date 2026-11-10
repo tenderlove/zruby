@@ -140,6 +140,12 @@ module Kernel
   end
 
   # @frozen
+  #: (Symbol | String) -> bool
+  def instance_variable_defined? name
+    Primitive.rb_ivar_defined_p self, name
+  end
+
+  # @frozen
   #: (Symbol | String, ?Method | UnboundMethod | Proc) ?{ (*untyped) -> untyped } -> Symbol
   def define_singleton_method name, method = nil, &blk
     body = method

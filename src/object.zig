@@ -733,6 +733,47 @@ pub const RObject = struct {
         return recv.ivarGet(rt, id);
     }
 
+    /// `instance_variable_defined?(name)`, and `Primitive.rb_ivar_defined_p(obj, name)`
+    pub fn objInstanceVariableDefinedP(rt: *Runtime, recv: Value, name: Value) Error!Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const obj = scope.holdRef(recv);
+        var str_val = scope.holdRef(name);
+
+        if (!str_val.get().isSymbol() and !str_val.get().isString()) {
+            const id_to_str = try rt.intern("to_str");
+            if (rt.findMethod(str_val.get(), id_to_str) != null) {
+                const converted = try rt.dispatch(id_to_str, str_val.get(), &.{});
+                if (!converted.isString()) {
+                    return rt.raisef(rt.eTypeError, "can't convert {s} into String ({s}#to_str gives {s})", .{
+                        rt.nameOfClassOf(name),
+                        rt.nameOfClassOf(name),
+                        rt.nameOfClassOf(converted),
+                    });
+                }
+                str_val = scope.holdRef(converted);
+            } else {
+                return rt.raisef(rt.eTypeError, "{s} is not a symbol nor a string", .{rt.nameOfClassOf(name)});
+            }
+        }
+
+        const slice = if (str_val.get().isSymbol())
+            rt.symbols.nameOf(str_val.get().toSymbolId())
+        else
+            str_val.get().cast(RString).slice();
+
+        if (slice.len < 2 or slice[0] != '@' or slice[1] == '@' or (slice[1] >= '0' and slice[1] <= '9')) {
+            return rt.raisef(rt.eNameError, "'{s}' is not allowed as an instance variable name", .{slice});
+        }
+
+        if (str_val.get().isSymbol()) {
+            return Value.fromBool(obj.get().ivarDefined(rt, str_val.get().toSymbolId()));
+        }
+
+        const id = rt.symbols.lookup(slice) orelse return Value.qfalse;
+        return Value.fromBool(obj.get().ivarDefined(rt, id));
+    }
+
     fn objMethods(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
         if (args.len > 1) return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 0..1)", .{args.len});
         if (args.len > 0 and !args[0].isTruthy()) {
@@ -775,6 +816,7 @@ pub const RObject = struct {
         try rt.defineFrozenMethod(rt.mKernel, "respond_to?", objRespondTo);
         try rt.defineFrozenMethod(rt.mKernel, "instance_variable_set", objInstanceVariableSet);
         try rt.defineFrozenMethod(rt.mKernel, "instance_variable_get", objInstanceVariableGet);
+        try rt.defineFrozenMethod(rt.mKernel, "instance_variable_defined?", objInstanceVariableDefinedP);
         try rt.defineEntry(rt.mKernel, try rt.intern("send"), .{ .frame_special = .{ .kind = .send, .arity = -1, .lock = .frozen } }, .public);
         try rt.defineEntry(rt.mKernel, try rt.intern("public_send"), .{ .frame_special = .{ .kind = .public_send, .arity = -1, .lock = .frozen } }, .public);
         try rt.defineFrameSpecialFrozenMethod(rt.mKernel, "block_given?", .block_given, 0);
@@ -1611,5 +1653,47 @@ test "Object#dup uses internal allocator and does not call .allocate" {
         \\d.class.equal?(klass).inspect
     );
     try testing.expectEqualStrings("true", v.cast(RString).slice());
+}
+
+test "instance_variable_defined? checks if an instance variable is defined on the object" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\o = Object.new
+        \\o.instance_variable_set(:@a, 1)
+        \\o.instance_variable_set(:@b, nil)
+        \\class Named
+        \\  def to_str; "@a"; end
+        \\end
+        \\bad_names = []
+        \\[:foo, "bar", :"@", "@", :"@1"].each do |n|
+        \\  begin
+        \\    o.instance_variable_defined?(n)
+        \\  rescue NameError
+        \\    bad_names << n
+        \\  end
+        \\end
+        \\type_err = false
+        \\begin
+        \\  o.instance_variable_defined?(123)
+        \\rescue TypeError
+        \\  type_err = true
+        \\end
+        \\[o.instance_variable_defined?(:@a),
+        \\ o.instance_variable_defined?("@a"),
+        \\ o.instance_variable_defined?(:@b),
+        \\ o.instance_variable_defined?(:@c),
+        \\ o.instance_variable_defined?(Named.new),
+        \\ nil.instance_variable_defined?(:@a),
+        \\ true.instance_variable_defined?(:@a),
+        \\ false.instance_variable_defined?(:@a),
+        \\ 1.instance_variable_defined?(:@a),
+        \\ :sym.instance_variable_defined?(:@a),
+        \\ bad_names.size,
+        \\ type_err].inspect
+    );
+    try testing.expectEqualStrings("[true, true, true, false, true, false, false, false, false, false, 5, true]", v.cast(RString).slice());
 }
 
