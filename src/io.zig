@@ -9,6 +9,7 @@ const Error = runtime.Error;
 const Value = @import("value.zig").Value;
 const RString = @import("string.zig").RString;
 const RArray = @import("array.zig").RArray;
+const errno = @import("errno.zig");
 
 pub const RIO = struct {
     header: ObjectHeader,
@@ -263,10 +264,7 @@ pub fn builtinFileOpen(rt: *Runtime, path_arg: Value, mode_arg: Value) Error!Val
             rt.gcForFd();
             continue;
         }
-        // No `strerror` in this std.c; the errno tag (`NOENT`, `ACCES`, …) is the best
-        // portable message. CRuby would raise the matching `Errno::*` — a refinement
-        // for when ZRuby grows the `Errno` namespace.
-        return rt.raisef(rt.eIOError, "cannot open {s} ({s})", .{ path, @tagName(e) });
+        return errno.raise(rt, e, "rb_sysopen", path);
     }
 }
 
@@ -392,11 +390,7 @@ pub fn builtinFileStat(rt: *Runtime, path_arg: Value) Error!Value {
 
     var st: Stat = undefined;
     const e = statOf(.{ .path = @ptrCast(&pathbuf) }, &st);
-    if (e != .SUCCESS) {
-        // CRuby raises the matching `Errno::*`; the errno tag is the stand-in until
-        // ZRuby grows that namespace, as in `builtinFileOpen`.
-        return rt.raisef(rt.eIOError, "cannot stat {s} ({s})", .{ path, @tagName(e) });
-    }
+    if (e != .SUCCESS) return errno.raise(rt, e, "rb_file_s_stat", path);
 
     return tuple(rt, &.{
         try statNum(rt, "dev", st.dev),
@@ -508,13 +502,8 @@ pub fn builtinFileRealpath(rt: *Runtime, path_arg: Value, dir_arg: Value) Error!
     pathbuf[len] = 0;
 
     var real: [std.fs.max_path_bytes]u8 = undefined;
-    const resolved = std.c.realpath(@ptrCast(&pathbuf), &real) orelse {
-        // CRuby raises the matching `Errno::*` — ENOENT for a component that is not
-        // there, ELOOP for a symlink cycle; the errno tag stands in until ZRuby grows
-        // that namespace, as in `builtinFileOpen`.
-        const e: std.c.E = @fromBackingInt(@intCast(std.c._errno().*));
-        return rt.raisef(rt.eIOError, "cannot resolve {s} ({s})", .{ pathbuf[0..len], @tagName(e) });
-    };
+    const resolved = std.c.realpath(@ptrCast(&pathbuf), &real) orelse
+        return errno.raise(rt, errno.last(), "rb_check_realpath_internal", pathbuf[0..len]);
     return rt.newString(std.mem.span(resolved));
 }
 
@@ -525,13 +514,7 @@ pub fn cwd(buf: *[std.fs.max_path_bytes]u8) ?[]const u8 {
 
 pub fn builtinDirGetwd(rt: *Runtime) Error!Value {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = cwd(&buf) orelse {
-        // CRuby raises the matching `Errno::*` (ENOENT for a cwd that was removed under
-        // us); the errno tag is the stand-in until ZRuby grows that namespace, as in
-        // `builtinFileOpen`.
-        const e: std.c.E = @fromBackingInt(@intCast(std.c._errno().*));
-        return rt.raisef(rt.eIOError, "cannot get current directory ({s})", .{@tagName(e)});
-    };
+    const dir = cwd(&buf) orelse return errno.raise(rt, errno.last(), "rb_dir_getwd_ospath", null);
     return rt.newString(dir);
 }
 
@@ -562,7 +545,7 @@ pub fn builtinBackquote(rt: *Runtime, cmd: Value) Error!Value {
                     rt.gcForFd();
                     continue;
                 }
-                return rt.raisef(rt.eIOError, "cannot spawn {s} ({s})", .{ cmd_h.ptr().slice(), @errorName(err) });
+                return errno.raise(rt, if (err == error.ProcessFdQuotaExceeded) .MFILE else .NFILE, null, cmd_h.ptr().slice());
             },
             else => return rt.raisef(rt.eIOError, "cannot spawn {s} ({s})", .{ cmd_h.ptr().slice(), @errorName(err) }),
         };
@@ -615,7 +598,7 @@ pub fn builtinIoPipe(rt: *Runtime) Error!Value {
             rt.gcForFd();
             continue;
         }
-        return rt.raisef(rt.eIOError, "pipe failed ({s})", .{@tagName(e)});
+        return errno.raise(rt, e, null, null);
     }
 
     // From here the fds are owned by this function: any failure before both ends are
@@ -827,10 +810,16 @@ test "File.stat raises for a path that is not there" {
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
-    // CRuby raises `Errno::ENOENT`; ZRuby has no `Errno` namespace, so the errno tag
-    // rides in the message instead.
-    const ex = try vm.expectRaises(mem, vm.eIOError(), "File.stat(\"/nonexistent/zruby/path\")");
-    try testing.expect(std.mem.indexOf(u8, ex.message.cast(RString).slice(), "NOENT") != null);
+    const v = try vm.evalString(mem,
+        \\begin
+        \\  File.stat("/nonexistent/zruby/path")
+        \\rescue Errno::ENOENT => e
+        \\  [e.class, e.errno, e.message].inspect
+        \\end
+    );
+    try testing.expectEqualStrings(
+        \\[Errno::ENOENT, 2, "No such file or directory @ rb_file_s_stat - /nonexistent/zruby/path"]
+    , v.cast(RString).slice());
 }
 
 test "a stat compares against a stat, and against nothing else" {
@@ -1014,11 +1003,17 @@ test "File.realpath resolves symlinks and `..` through the file system" {
 
     // Every component has to exist, which is what separates `realpath` from
     // `expand_path`; `~` is not expanded, so it is just a missing directory.
-    const missing = try std.fmt.allocPrint(mem, "File.realpath(\"{s}/nope\")", .{scratch.root});
+    const nope = try scratch.lit("nope");
+    defer mem.free(nope);
+    const missing = try std.fmt.allocPrint(mem,
+        \\[{s}, "", "~"].map do |path|
+        \\  File.realpath(path)
+        \\rescue SystemCallError => e
+        \\  e.class
+        \\end.inspect
+    , .{nope});
     defer mem.free(missing);
-    _ = try vm.expectRaises(mem, vm.eIOError(), missing);
-    _ = try vm.expectRaises(mem, vm.eIOError(), "File.realpath(\"\")");
-    _ = try vm.expectRaises(mem, vm.eIOError(), "File.realpath(\"~\")");
+    try testing.expectEqualStrings("[Errno::ENOENT, Errno::ENOENT, Errno::ENOENT]", (try vm.evalString(mem, missing)).cast(RString).slice());
     _ = try vm.expectRaises(mem, vm.eTypeError(), "File.realpath(42)");
 }
 

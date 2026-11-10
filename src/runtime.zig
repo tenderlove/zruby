@@ -219,6 +219,7 @@ pub const Runtime = struct {
     pending_fatal: Value = Value.qnil,
     eSystemStackError: Value = Value.absent,
     eSystemCallError: Value = Value.absent,
+    mErrno: Value = Value.absent,
     eIOError: Value = Value.absent,
     eScriptError: Value = Value.absent,
     eSyntaxError: Value = Value.absent,
@@ -402,6 +403,7 @@ pub const Runtime = struct {
 
         try RObject.initialize(self);
         try RException.initialize(self);
+        try @import("errno.zig").initialize(self);
         try RNumeric.initialize(self);
         try RString.initialize(self);
         try Sprintf.initialize(self);

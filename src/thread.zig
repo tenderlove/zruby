@@ -1,4 +1,5 @@
 const std = @import("std");
+const errno = @import("errno.zig");
 const builtin = @import("builtin");
 const object = @import("object.zig");
 const ObjectHeader = object.ObjectHeader;
@@ -391,7 +392,7 @@ pub const RProcess = struct {
         const pid = std.c.fork();
         if (pid < 0) {
             rt.afterForkParent();
-            return rt.raisef(rt.eSystemCallError, "fork failed ({s})", .{@tagName(std.c.errno(pid))});
+            return errno.raise(rt, std.c.errno(pid), null, "fork(2)");
         }
         if (pid == 0) {
             rt.afterForkChild();
@@ -418,7 +419,7 @@ pub const RProcess = struct {
         var status: c_int = 0;
         const reaped = std.c.waitpid(@intCast(pid), &status, @intCast(flags));
         if (reaped < 0) {
-            return rt.raisef(rt.eSystemCallError, "waitpid failed ({s})", .{@tagName(std.c.errno(reaped))});
+            return errno.raise(rt, std.c.errno(reaped), null, null);
         }
         if (reaped == 0) {
             return Value.qnil;
@@ -466,9 +467,7 @@ pub const RProcess = struct {
         var ts: std.c.timespec = undefined;
         const rc = std.c.clock_gettime(id, &ts);
         if (rc != 0) {
-            // CRuby raises the matching `Errno::*`; the errno tag is the stand-in
-            // until ZRuby grows the `Errno` namespace.
-            return rt.raisef(rt.eArgumentError, "clock_gettime failed ({s})", .{@tagName(std.c.errno(rc))});
+            return errno.raisef(rt, std.c.errno(rc), null, "clock_gettime({d})", .{@intFromEnum(id)});
         }
 
         const sec: i128 = ts.sec;
@@ -496,10 +495,9 @@ pub const RProcess = struct {
                 if (want == @as(i64, @backingInt(id))) return id;
             }
         }
-        // CRuby raises `Errno::EINVAL` for an id the OS does not know. Checking against
-        // the table rather than letting the call fail also keeps the enum cast to a
-        // value this target actually declares.
-        return rt.raisef(rt.eArgumentError, "unknown clock ID: {d}", .{want});
+        // Checked against the table rather than left to the call, so the enum cast only
+        // ever sees a value this target declares.
+        return errno.raisef(rt, .INVAL, null, "clock_gettime({d})", .{want});
     }
 
     fn clockUnit(rt: *Runtime, v: Value) Error!Unit {
@@ -1266,7 +1264,7 @@ test "Process.clock_gettime rejects an unknown clock, unit and argument count" {
         \\  t { Process.clock_gettime }]
     )).cast(RArray);
 
-    try testing.expectEqualStrings("unknown clock ID: 999", (try out.get(0)).cast(RString).slice());
+    try testing.expectEqualStrings("Invalid argument - clock_gettime(999)", (try out.get(0)).cast(RString).slice());
     try testing.expectEqualStrings("unexpected unit: fortnight", (try out.get(1)).cast(RString).slice());
     try testing.expectEqualStrings("unexpected unit: a Integer", (try out.get(2)).cast(RString).slice());
     try testing.expectEqualStrings("no implicit conversion of Symbol into Integer", (try out.get(3)).cast(RString).slice());

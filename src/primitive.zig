@@ -12,6 +12,7 @@ const RNumeric = @import("numeric.zig").RNumeric;
 const regexp = @import("regexp.zig");
 const method = @import("method.zig");
 const io = @import("io.zig");
+const errno = @import("errno.zig");
 const compar = @import("compar.zig");
 const load = @import("load.zig");
 const encoding = @import("encoding.zig");
@@ -72,6 +73,8 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_builtin_io_closed", io.builtinIoClosed, .top),
     Builtin.of("rb_builtin_io_dup", io.builtinIoDup, .top),
     Builtin.of("rb_io_reopen", io.builtinIoReopen, .top),
+    Builtin.of("rb_errno_class", errno.builtinErrnoClass, .top),
+    Builtin.of("rb_strerror", errno.builtinStrerror, .initOne(.string)),
     Builtin.of("rb_io_access_mode", io.builtinIoAccessMode, .initOne(.string)),
     Builtin.of("rb_io_isatty", io.builtinIoIsatty, .initMany(&.{ .true_, .false_ })),
     Builtin.of("rb_builtin_file_open", io.builtinFileOpen, .top),

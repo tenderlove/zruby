@@ -1,4 +1,5 @@
 const std = @import("std");
+const errno = @import("errno.zig");
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const Error = runtime.Error;
@@ -226,8 +227,7 @@ pub fn primTrap(rt: *Runtime, signo_v: Value, kind_v: Value, handler: Value) Err
     try rt.setTrapHandler(signo, if (kind == .ruby) h.get() else Value.qnil);
     const old = install(signo, kind) catch {
         try rt.setTrapHandler(signo, Value.qnil);
-        // CRuby raises `Errno::EINVAL`; this stands in until the `Errno` namespace exists.
-        return rt.raisef(rt.eArgumentError, "Invalid argument - SIG{s}", .{name});
+        return errno.raisef(rt, .INVAL, null, "SIG{s}", .{name});
     };
     rt.signals.record(signo, kind, old);
     return prev.get();
@@ -259,8 +259,7 @@ pub fn primKill(rt: *Runtime, signo: Value, pid: Value) Error!Value {
     const p: std.c.pid_t = @intCast(pid.toInt());
     const rc = std.c.kill(p, @fromBackingInt(@intCast(@as(u32, @intCast(signo.toInt())))));
     if (rc != 0) {
-        // CRuby raises `Errno::ESRCH`/`EPERM`; the errno tag stands in until `Errno` exists.
-        return rt.raisef(rt.eArgumentError, "kill failed ({s})", .{@tagName(std.c.errno(rc))});
+        return errno.raise(rt, std.c.errno(rc), null, null);
     }
     if (p == std.c.getpid()) try rt.checkInterrupts();
     return Value.qnil;
@@ -310,7 +309,7 @@ test "trap rejects reserved, unknown and badly typed signals" {
     defer proc.deinit(mem);
 
     try testing.expectEqualStrings(
-        \\[[ArgumentError, "can't trap reserved signal: SIGSEGV"], [ArgumentError, "can't trap reserved signal: SIGPROF"], [ArgumentError, "unsupported signal 'SIGFOO'"], [ArgumentError, "invalid signal number (99)"], [ArgumentError, "tried to create Proc object without a block"], [ArgumentError, "bad signal type Float"], [ArgumentError, "Invalid argument - SIGKILL"], [ArgumentError, "wrong number of arguments (given 1, expected 2+)"]]
+        \\[[ArgumentError, "can't trap reserved signal: SIGSEGV"], [ArgumentError, "can't trap reserved signal: SIGPROF"], [ArgumentError, "unsupported signal 'SIGFOO'"], [ArgumentError, "invalid signal number (99)"], [ArgumentError, "tried to create Proc object without a block"], [ArgumentError, "bad signal type Float"], [Errno::EINVAL, "Invalid argument - SIGKILL"], [ArgumentError, "wrong number of arguments (given 1, expected 2+)"]]
     , try evalInspect(proc,
         \\def t
         \\  yield

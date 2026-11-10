@@ -66,6 +66,52 @@ class SystemExit
   end
 end
 
+class SystemCallError
+  # Given a number with an `Errno` class, builds that class instead.
+  # @frozen
+  #: (*untyped) -> SystemCallError
+  def self.new *args
+    if equal?(SystemCallError) && !args[1].nil?
+      klass = Primitive.rb_errno_class(Primitive.coerce_to(args[1], :int))
+      return klass.new(args[0], *args[2..]) if klass
+    end
+    super
+  end
+
+  # @frozen
+  #: (untyped) -> bool
+  def self.=== exc
+    return exc.is_a?(SystemCallError) if equal?(SystemCallError)
+    return false unless exc.respond_to?(:errno)
+    exc.errno == self::Errno
+  end
+
+  # @frozen
+  #: (?String?, *untyped) -> void
+  def initialize mesg = nil, *rest
+    if self.class.equal?(SystemCallError)
+      errno, func = rest
+      errno = Primitive.coerce_to(errno, :int) unless errno.nil?
+    else
+      func, = rest
+      errno = self.class::Errno
+    end
+    err = errno.nil? ? "unknown error" : Primitive.rb_strerror(errno)
+    unless mesg.nil?
+      mesg = Primitive.coerce_to(mesg, :str)
+      err = func.nil? ? "#{err} - #{mesg}" : "#{err} @ #{func} - #{mesg}"
+    end
+    super(err)
+    @errno = errno
+  end
+
+  # @frozen
+  #: () -> Integer?
+  def errno
+    @errno
+  end
+end
+
 class KeyError < IndexError
 end
 

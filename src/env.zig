@@ -1,4 +1,5 @@
 const std = @import("std");
+const errno = @import("errno.zig");
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const Error = runtime.Error;
@@ -24,9 +25,8 @@ fn envSet(rt: *Runtime, _: Value, key: Value, val: Value) Error!Value {
         return Value.qnil;
     }
     const v = try envString(rt, val, "value");
-    // CRuby raises `Errno::EINVAL`; this stands in until the `Errno` namespace exists.
     if (k.len == 0 or std.mem.indexOfScalar(u8, k, '=') != null)
-        return rt.raisef(rt.eArgumentError, "Invalid argument - setenv({s})", .{k});
+        return errno.raisef(rt, .INVAL, null, "setenv({s})", .{k});
     try rt.environ_map.put(k, v);
     return val;
 }
@@ -99,7 +99,7 @@ test "ENV#[]= sets, deletes with nil, and rejects names the environment cannot h
         \\ t { ENV[1] = "x" }, t { ENV["a"] = 1 }, t { ENV["a=b"] = "x" }, t { ENV[""] = "x" }, t { ENV["a\0b"] = "x" }, t { ENV["a"] = "x\0y" }].inspect
     );
     try testing.expectEqualStrings(
-        \\["1", "1", "1\n", nil, nil, [TypeError, "no implicit conversion of Integer into String"], [TypeError, "no implicit conversion of Integer into String"], [ArgumentError, "Invalid argument - setenv(a=b)"], [ArgumentError, "Invalid argument - setenv()"], [ArgumentError, "bad environment variable name: contains null byte"], [ArgumentError, "bad environment variable value: contains null byte"]]
+        \\["1", "1", "1\n", nil, nil, [TypeError, "no implicit conversion of Integer into String"], [TypeError, "no implicit conversion of Integer into String"], [Errno::EINVAL, "Invalid argument - setenv(a=b)"], [Errno::EINVAL, "Invalid argument - setenv()"], [ArgumentError, "bad environment variable name: contains null byte"], [ArgumentError, "bad environment variable value: contains null byte"]]
     , v.cast(RString).slice());
 }
 
