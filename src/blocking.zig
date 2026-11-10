@@ -237,14 +237,12 @@ const Process = @import("process.zig").Process;
 const RString = @import("string.zig").RString;
 const Scratch = @import("io.zig").Scratch;
 
-const Libc = struct {
-    extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
-};
+extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
 
 fn fifoIn(scratch: *Scratch, mem: std.mem.Allocator) ![]u8 {
     const path = try std.fmt.allocPrintSentinel(mem, "{s}/fifo", .{scratch.root}, 0);
     defer mem.free(path);
-    if (Libc.mkfifo(path, 0o600) != 0) return error.MkfifoFailed;
+    if (mkfifo(path, 0o600) != 0) return error.MkfifoFailed;
     return scratch.lit("fifo");
 }
 
