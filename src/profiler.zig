@@ -152,8 +152,10 @@ pub const Profiler = struct {
 
     /// A new thread, runnable but not yet run.
     pub fn threadStarted(self: *Profiler, serial: u32) void {
-        self.record(serial, .started, .runnable);
-        self.record(serial, .ready, .runnable);
+        // Clock needs to be the same
+        const now = monotonicNs();
+        self.recordAt(now, serial, .started, .runnable);
+        self.recordAt(now, serial, .ready, .runnable);
     }
 
     /// `ThreadState.setStatus` reports here. A thread that goes straight from running to
@@ -168,8 +170,12 @@ pub const Profiler = struct {
     }
 
     fn record(self: *Profiler, serial: u32, kind: ThreadEvent.Kind, status: ThreadState.Status) void {
+        self.recordAt(monotonicNs(), serial, kind, status);
+    }
+
+    fn recordAt(self: *Profiler, time_ns: u64, serial: u32, kind: ThreadEvent.Kind, status: ThreadState.Status) void {
         self.thread_events.append(self.mem, .{
-            .time_ns = monotonicNs(),
+            .time_ns = time_ns,
             .serial = serial,
             .kind = kind,
             .status = status,
