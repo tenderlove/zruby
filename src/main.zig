@@ -795,6 +795,7 @@ test {
     _ = @import("frontend/rbs.zig");
     _ = @import("sprintf.zig");
     _ = @import("io.zig");
+    _ = @import("time.zig");
     _ = @import("compar.zig");
     _ = @import("coroutine.zig");
     _ = @import("fiber.zig");

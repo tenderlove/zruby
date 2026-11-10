@@ -209,6 +209,7 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_block_lambda", method.primitiveBlockLambda, .initOne(.block)),
     Builtin.of("rb_gc_start", @import("heap.zig").primGcStart, .top),
     Builtin.of("rb_gc_total_time", @import("heap.zig").primGcTotalTime, .top),
+    Builtin.of("rb_time_fields", @import("time.zig").builtinTimeFields, .initOne(.array)),
     Builtin.of("rb_random_urandom", @import("random.zig").builtinRandomUrandom, .top),
     Builtin.of("rb_random_int", @import("random.zig").builtinRandomInt, .initOne(.fixnum)),
     Builtin.of("rb_random_float", @import("random.zig").builtinRandomFloat, .top),
