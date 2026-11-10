@@ -684,7 +684,7 @@ pub const Gc = struct {
             need += space.hp;
             space.forwarded.clear(space.hp);
         }
-        need = @max(need, self.space_words);
+        need = std.mem.alignForward(usize, @max(need, self.space_words), initial_space_words);
         self.to = blk: {
             if (self.spare) |space| {
                 self.spare = null;

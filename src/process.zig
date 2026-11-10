@@ -21,6 +21,7 @@ const Heap = @import("heap.zig").Heap;
 const handle = @import("handle.zig");
 const sampler = @import("sampler.zig");
 const Preemption = @import("scheduler.zig").Preemption;
+const build_options = @import("build_options");
 
 pub const Process = struct {
     vm: *VM,
@@ -28,11 +29,12 @@ pub const Process = struct {
 
     pub const Options = struct {
         preemption: Preemption = .default,
+        stress_boot: bool = true,
     };
 
     /// Tests get no preemption unless they ask, so thread interleaving stays
     /// cooperative and repeatable.
-    pub const test_options: Options = .{ .preemption = .none };
+    pub const test_options: Options = .{ .preemption = .none, .stress_boot = false };
 
     pub fn init(mem: std.mem.Allocator) !*Process {
         return initWithOptions(mem, test_options);
@@ -77,7 +79,11 @@ pub const Process = struct {
 
         const primitive = @import("primitive.zig");
         const data = if (primitive.test_builtins) builtins_data.test_data else builtins_data.release_data;
+        const quiet_boot = @hasField(Gc, "gc_stress") and !options.stress_boot;
+        const gc_stress = if (quiet_boot) gc.gc_stress else false;
+        if (quiet_boot) gc.gc_stress = false;
         try builtins.load(vm, data);
+        if (quiet_boot) gc.gc_stress = gc_stress;
         vm.rt.booting = false;
         return self;
     }
@@ -402,3 +408,11 @@ pub const Process = struct {
         return self.vm.rt.heap.allocation_count;
     }
 };
+
+test "booting under gc-stress holds every allocation" {
+    if (!build_options.gc_stress) return error.SkipZigTest;
+    const mem = testing.allocator;
+    const vm = try Process.initWithOptions(mem, .{ .preemption = .none, .stress_boot = true });
+    defer vm.deinit(mem);
+    try testing.expectEqual(Value.fromInt(3), try vm.evalString(mem, "1 + 2"));
+}
