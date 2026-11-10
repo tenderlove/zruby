@@ -155,6 +155,12 @@ class Integer
 
   # @frozen
   #: () -> Integer
+  def to_int
+    self
+  end
+
+  # @frozen
+  #: () -> Integer
   def floor
     self
   end

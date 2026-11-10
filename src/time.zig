@@ -95,3 +95,32 @@ test "a local Time's offset agrees with its UTC fields" {
     );
     try testing.expectEqualStrings("[true, true, true]", out.cast(RString).slice());
 }
+
+test "Time#year, Time#month, and Time#day return calendar fields" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\t = Time.at(1700000000).utc
+        \\[t.year, t.month, t.mon, t.day, t.mday].inspect
+    );
+    try testing.expectEqualStrings("[2023, 11, 11, 14, 14]", out.cast(RString).slice());
+}
+
+test "Time.utc and Time.gm construct UTC time from calendar components" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\t1 = Time.utc(2023, 11, 14, 22, 13, 20)
+        \\t2 = Time.gm(2023, "Nov", 14, 22, 13, 20)
+        \\t3 = Time.utc(2000, 1, 1, 0, 0, 1.5)
+        \\t4 = Time.utc(2000, 1, 1, 0, 0, 1, 500000)
+        \\t5 = Time.utc(2000)
+        \\t6 = Time.utc(20, 13, 22, 14, 11, 2023, 2, 318, false, "UTC")
+        \\[t1.to_i, t1.utc?, t1 == t2, t1 == t6, t3.to_i, t3.nsec, t4.nsec, t5.to_s].inspect
+    );
+    try testing.expectEqualStrings("[1700000000, true, true, true, 946684801, 500000000, 500000000, \"2000-01-01 00:00:00 UTC\"]", out.cast(RString).slice());
+}
