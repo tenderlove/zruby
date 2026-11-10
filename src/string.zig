@@ -644,6 +644,7 @@ pub const RString = struct {
         try rt.defineFrozenMethod(rt.cString, "to_sym", strToSym);
         try rt.defineFrozenMethod(rt.cString, "intern", strToSym);
         try rt.defineFrozenMethod(rt.cString, "inspect", strInspect);
+        try rt.defineFrozenMethod(rt.cString, "dump", strDump);
         try rt.defineFrozenMethod(rt.cString, "getbyte", strGetByte);
         try rt.defineFrozenMethod(rt.cString, "tr", strTr);
     }
@@ -868,6 +869,68 @@ pub const RString = struct {
         defer out.deinit(rt.mem);
         try inspectInto(rt.mem, &out, recv.cast(RString).slice(), recv.encodingIndex());
         return rt.newStringIn(out.items, .utf_8);
+    }
+
+    fn strDump(rt: *Runtime, recv: Value) Error!Value {
+        const idx = recv.encodingIndex();
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(rt.mem);
+        try dumpInto(rt.mem, &out, recv.cast(RString).slice(), idx);
+        if (encoding.get(idx).asciiCompatible()) return rt.newStringIn(out.items, idx);
+        try out.appendSlice(rt.mem, ".dup.force_encoding(\"");
+        try out.appendSlice(rt.mem, encoding.name(idx));
+        try out.appendSlice(rt.mem, "\")");
+        return rt.newStringIn(out.items, .ascii_8bit);
+    }
+
+    /// `rb_str_dump` walks bytes, not characters: everything outside printable
+    /// ASCII is `\xNN`, except a well-formed UTF-8 character, which is `\u`.
+    fn dumpInto(mem: std.mem.Allocator, out: *std.ArrayList(u8), bytes: []const u8, idx: encoding.Index) error{OutOfMemory}!void {
+        const onig = encoding.onig;
+        const enc = onig.encodingFor(idx).?;
+        var buf: [16]u8 = undefined;
+
+        try out.append(mem, '"');
+        var p: usize = 0;
+        while (p < bytes.len) {
+            const c = bytes[p];
+            p += 1;
+            const short: u8 = switch (c) {
+                '"', '\\' => c,
+                '\n' => 'n',
+                '\r' => 'r',
+                '\t' => 't',
+                0x0c => 'f',
+                0x0b => 'v',
+                0x08 => 'b',
+                0x07 => 'a',
+                0x1b => 'e',
+                '#' => if (p < bytes.len and (bytes[p] == '$' or bytes[p] == '@' or bytes[p] == '{')) '#' else 0,
+                else => 0,
+            };
+            if (short != 0) {
+                try out.appendSlice(mem, &.{ '\\', short });
+                continue;
+            }
+            if (std.ascii.isPrint(c)) {
+                try out.append(mem, c);
+                continue;
+            }
+            if (idx == .utf_8 and c > 0x7f) {
+                if (onig.preciseLen(enc, bytes[p - 1 ..]) == .char) {
+                    const n = onig.preciseLen(enc, bytes[p - 1 ..]).char;
+                    const cc = enc.mbc_to_code.?(bytes.ptr + p - 1, bytes.ptr + bytes.len, enc);
+                    p += n - 1;
+                    try out.appendSlice(mem, if (cc <= 0xffff)
+                        (std.fmt.bufPrint(&buf, "\\u{X:0>4}", .{cc}) catch unreachable)
+                    else
+                        (std.fmt.bufPrint(&buf, "\\u{{{X}}}", .{cc}) catch unreachable));
+                    continue;
+                }
+            }
+            try out.appendSlice(mem, (std.fmt.bufPrint(&buf, "\\x{X:0>2}", .{c}) catch unreachable));
+        }
+        try out.append(mem, '"');
     }
 
     fn strGetByte(rt: *Runtime, recv: Value, i: Value) Error!Value {
@@ -1417,6 +1480,22 @@ test "String#inspect escapes what CRuby's rb_str_inspect does, per encoding" {
     );
     try testing.expectEqualStrings(
         \\"say \"hi\"" "back\\slash" "\#{x}" "\#$x" "\#@x" "#x" "a#" "\n\r\t\f\v\b\a\e" "\u0000\u0001\u007F" "héllo 日本 😀" "\u0085" "\xFF" "ab\xE3\x81" "\xFF\x00a" "a\xFFb" "a\x{A4A2}" "a\""
+    , v.cast(RString).slice());
+}
+
+test "String#dump escapes every byte outside printable ASCII, UTF-8 characters as \\u" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\u16 = "a\x00b\x00".dup.force_encoding("UTF-16LE")
+        \\["say \"hi\"", "back\\slash", "\#{x}", "\#$x", "\#@x", "#x", "a#", "\n\r\t\f\v\b\a\e", "\0\x01\x7f",
+        \\ "héllo 日本 😀", "\u0085", "\xff", "ab\xe3\x81", "\xff\x00a".b, "caf\xe9".dup.force_encoding("ISO-8859-1"),
+        \\ u16, "".b].map { |s| s.dump }.join(" ") + " " + [u16.dump.encoding, "é".dump.encoding, "é".b.dump.encoding].inspect
+    );
+    try testing.expectEqualStrings(
+        \\"say \"hi\"" "back\\slash" "\#{x}" "\#$x" "\#@x" "#x" "a#" "\n\r\t\f\v\b\a\e" "\x00\x01\x7F" "h\u00E9llo \u65E5\u672C \u{1F600}" "\u0085" "\xFF" "ab\xE3\x81" "\xFF\x00a" "caf\xE9" "a\x00b\x00".dup.force_encoding("UTF-16LE") "" [#<Encoding:BINARY (ASCII-8BIT)>, #<Encoding:UTF-8>, #<Encoding:BINARY (ASCII-8BIT)>]
     , v.cast(RString).slice());
 }
 

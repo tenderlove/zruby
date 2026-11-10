@@ -20,6 +20,7 @@ class String
   #   def swapcase: () -> String
   #   def dup: () -> String
   #   def inspect: () -> String
+  #   def dump: () -> String
   #   def +@: () -> String
   #   def -@: () -> String
   #   def dedup: () -> String
