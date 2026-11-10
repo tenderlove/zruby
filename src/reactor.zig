@@ -14,6 +14,8 @@ pub const Reactor = struct {
     /// How many threads are parked on an fd. The scheduler reads this to tell "nothing
     /// to run *yet*" (poll and wait) from "nothing to run, ever" (deadlock).
     parked: usize = 0,
+    /// The threads parked on an fd through `register`
+    waiters: std.ArrayList(*ThreadState) = .empty,
 
     wake_r: i32 = -1,
     wake_w: std.atomic.Value(i32) = .init(-1),
@@ -22,23 +24,63 @@ pub const Reactor = struct {
     /// Returns false when `fd` is always ready, so there is nothing to park on.
     pub fn register(self: *Reactor, mem: std.mem.Allocator, fd: i32, wants: Wants, ts: *ThreadState) !bool {
         try self.backend.open(mem);
-        if (!try self.backend.arm(fd, wants, ts, mem)) return false;
+        try self.waiters.ensureUnusedCapacity(mem, 1);
+        if (self.waiterOn(fd, wants, null) == null) {
+            if (!try self.backend.arm(fd, wants, ts, mem)) return false;
+        }
 
         ts.waiting_fd = fd;
         ts.waiting_wants = wants;
         ts.interruptible = true;
+        self.waiters.appendAssumeCapacity(ts);
         self.parked += 1;
         return true;
     }
 
     /// Take back the registration `ts` parked on, so it can be woken early. Its event
     /// may still be armed, and would otherwise wake it again later and count it twice.
-    pub fn cancel(self: *Reactor, ts: *ThreadState) void {
+    pub fn cancel(self: *Reactor, mem: std.mem.Allocator, ts: *ThreadState) void {
         std.debug.assert(ts.interruptible);
-        self.backend.disarm(ts);
+        const fd = ts.waiting_fd;
+        const wants = ts.waiting_wants;
+        if (self.waiterOn(fd, wants, ts)) |other| {
+            const ok = self.backend.arm(fd, wants, other, mem) catch false;
+            if (!ok) self.backend.disarm(ts);
+            self.unparkFd(ts);
+            if (!ok) self.wakeKey(fd, wants);
+        } else {
+            self.backend.disarm(ts);
+            self.unparkFd(ts);
+        }
+    }
+
+    /// A thread other than `except` parked on `(fd, wants)`, if any.
+    fn waiterOn(self: *const Reactor, fd: i32, wants: Wants, except: ?*ThreadState) ?*ThreadState {
+        for (self.waiters.items) |w| {
+            if (w != except and w.waiting_fd == fd and w.waiting_wants == wants) return w;
+        }
+        return null;
+    }
+
+    /// `ts` is no longer parked on its fd, whichever way that came about.
+    fn unparkFd(self: *Reactor, ts: *ThreadState) void {
+        for (self.waiters.items, 0..) |w, i| {
+            if (w == ts) {
+                _ = self.waiters.swapRemove(i);
+                break;
+            }
+        }
         ts.waiting_fd = -1;
         ts.interruptible = false;
         self.parked -= 1;
+    }
+
+    /// Make every thread parked on `(fd, wants)` runnable.
+    fn wakeKey(self: *Reactor, fd: i32, wants: Wants) void {
+        while (self.waiterOn(fd, wants, null)) |w| {
+            w.setStatus(.runnable);
+            self.unparkFd(w);
+        }
     }
 
     /// Open the wakeup pipe and register its read end. Idempotent.
@@ -105,15 +147,22 @@ pub const Reactor = struct {
         if (wakeup) self.drainWakeup();
 
         for (ready[0..n]) |ts| {
-            ts.setStatus(.runnable);
-            ts.waiting_fd = -1;
-            ts.interruptible = false;
-            self.parked -= 1;
+            if (ts.interruptible) {
+                // The one-shot watch is gone, so everyone it stood for goes: each
+                // retries its syscall, and whoever loses the race parks again.
+                self.wakeKey(ts.waiting_fd, ts.waiting_wants);
+            } else if (ts.status == .io_wait) {
+                // A child-exit watch (`registerExit`), one thread each.
+                ts.setStatus(.runnable);
+                ts.waiting_fd = -1;
+                self.parked -= 1;
+            }
         }
         return n;
     }
 
     pub fn deinit(self: *Reactor, mem: std.mem.Allocator) void {
+        self.waiters.deinit(mem);
         if (self.wake_r >= 0) {
             _ = std.c.close(self.wake_r);
             _ = std.c.close(self.wake_w.swap(-1, .acq_rel));
@@ -132,6 +181,7 @@ pub const Reactor = struct {
         self.backend.deinit(mem);
         self.backend = .{};
         self.parked = 0;
+        self.waiters.clearRetainingCapacity();
         if (had_wakeup) {
             self.enableWakeup(mem) catch {};
         }

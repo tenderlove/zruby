@@ -673,6 +673,63 @@ test "sleep parks in the scheduler, so sleepers overlap and wake in deadline ord
     try testing.expectEqualStrings("[[:main, :fast, :slow], true, true, 0]", out.cast(RString).slice());
 }
 
+test "a deadline that passes between the scheduler's clock reads is not a deadlock" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Sleeps shorter than a trip through `schedLoop` land their deadline anywhere in
+    // it, including between `pickRunnable` and the deadlock test. Both the lone main
+    // thread (which used to panic) and a joined sleeper (a spurious `fatal`) are tried.
+    const out = try vm.evalString(mem,
+        \\2000.times { |i| sleep(0.0000001 * (i % 20)) }
+        \\500.times { |i| Thread.new { sleep(0.0000001 * (i % 20)) }.join }
+        \\"ok"
+    );
+    try testing.expectEqualStrings("ok", out.cast(RString).slice());
+}
+
+test "a thread in Kernel#sleep is never a deadlock: a signal can still wake it" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Nothing but the child's signal can wake main, and another thread sleeps for
+    // good too. CRuby waits here rather than raising `fatal`; so must we.
+    const out = try vm.evalString(mem,
+        \\pid = fork { sleep 0.05; Process.kill(:USR1, Process.ppid) }
+        \\trap(:USR1) { raise "woken by signal" }
+        \\begin
+        \\  Thread.new { sleep }
+        \\  sleep
+        \\rescue => e
+        \\  Process.wait pid
+        \\  e.message
+        \\end
+    );
+    try testing.expectEqualStrings("woken by signal", out.cast(RString).slice());
+}
+
+test "threads parked on the same fd are all woken, and killing one leaves the others parked" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // One OS watch per (fd, direction): a second `read` on the pipe must not replace
+    // the first thread's registration, and cancelling one must not drop the others'.
+    const out = try vm.evalString(mem,
+        \\r, w = IO.pipe
+        \\a = Thread.new { r.read }
+        \\b = Thread.new { r.read }
+        \\c = Thread.new { r.read }
+        \\sleep 0.05
+        \\b.kill; b.join
+        \\w.write "xy"; w.close
+        \\[a.value, c.value].inspect
+    );
+    try testing.expectEqualStrings("[\"xy\", \"\"]", out.cast(RString).slice());
+}
+
 test "Thread#join with a limit returns nil while the thread runs, the thread once it ends" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);

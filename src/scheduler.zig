@@ -225,7 +225,7 @@ pub const Scheduler = struct {
         switch (t.status) {
             .blocked, .sleeping => self.unpark(t),
             .io_wait => if (t.interruptible) {
-                self.reactor.cancel(t);
+                self.reactor.cancel(t.rt.mem, t);
                 t.setStatus(.runnable);
             } else if (t.blocking_job) |job| {
                 self.blocking.interrupt(job);
@@ -319,7 +319,7 @@ pub const Scheduler = struct {
         if (!main.rt.trapPending()) return;
         switch (main.status) {
             .io_wait => if (main.interruptible) {
-                self.reactor.cancel(main);
+                self.reactor.cancel(main.rt.mem, main);
                 main.setStatus(.runnable);
             } else if (main.blocking_job) |job| {
                 self.blocking.interrupt(job);
@@ -429,15 +429,20 @@ pub const Scheduler = struct {
         while (true) {
             self.blocking.wakeFinished();
             self.serviceInterrupt();
-            _ = self.wakeExpired();
+            // `nearest` and `next` always come from the same pass over the threads: a
+            // second `wakeExpired` here could wake a sleeper after `pickRunnable` had
+            // looked, and the deadlock test below would then fire with a thread runnable.
+            var nearest = self.wakeExpired();
             var next = self.pickRunnable();
             while (next == null) {
                 // Nothing to run right now. Threads parked on fds can be woken by the
                 // outside world, and sleepers by the clock, so wait in the reactor until
                 // one is ready or the nearest sleeper is due. With neither, nothing ever
-                // will be: every thread is waiting on another.
-                const nearest = self.wakeExpired();
-                if (self.reactor.parked == 0 and self.blocking.pending == 0 and nearest == null) {
+                // will be: every thread is waiting on another. Unless one is in
+                // `Kernel#sleep`: CRuby never counts a sleeper as deadlocked, since a
+                // signal may still come (`trap(:TERM) { exit }; sleep`), so
+                // `Thread.new { sleep }.join` waits forever there as well.
+                if (self.reactor.parked == 0 and self.blocking.pending == 0 and nearest == null and !self.anySleeping()) {
                     self.wakeForDeadlock();
                     next = self.main;
                     break;
@@ -449,7 +454,7 @@ pub const Scheduler = struct {
                     @panic("green threads: reactor poll failed");
                 self.blocking.wakeFinished();
                 self.serviceInterrupt();
-                _ = self.wakeExpired();
+                nearest = self.wakeExpired();
                 next = self.pickRunnable();
             }
             const t = next.?;
@@ -461,6 +466,12 @@ pub const Scheduler = struct {
             coroutine.transfer(&self.sched_context, &t.fiber.context);
             if (t.status == .finished) self.reap(t);
         }
+    }
+
+    fn anySleeping(self: *const Scheduler) bool {
+        var it = self.iterator();
+        while (it.next()) |t| if (t.status == .sleeping) return true;
+        return false;
     }
 
     fn pickRunnable(self: *Scheduler) ?*ThreadState {
