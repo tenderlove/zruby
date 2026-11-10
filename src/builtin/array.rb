@@ -458,6 +458,40 @@ class Array
   end
 
   # @frozen
+  #: () ?{ (untyped) -> untyped } -> Array
+  def uniq
+    out = []
+    seen = Set.new
+    i = 0
+    while i < length
+      item = self[i]
+      out << item if seen.add?(block_given? ? yield(item) : item)
+      i = i.saturating_succ
+    end
+    out
+  end
+
+  # @frozen
+  #: () ?{ (untyped) -> untyped } -> Array?
+  def uniq!
+    raise FrozenError, "can't modify frozen #{self.class}: #{inspect}" if frozen?
+    seen = Set.new
+    i = 0
+    w = 0
+    while i < length
+      item = self[i]
+      if seen.add?(block_given? ? yield(item) : item)
+        self[w] = item if w != i
+        w = w.saturating_succ
+      end
+      i = i.saturating_succ
+    end
+    return nil if w == length
+    Primitive.rb_ary_set_len self, w
+    self
+  end
+
+  # @frozen
   #: () ?{ (untyped) -> boolish } -> (Array? | Enumerator)
   def reject!
     return to_enum(:reject!) { size } unless block_given?

@@ -832,6 +832,27 @@ test "Array#compact drops only nils, into a new plain Array" {
     try testing.expectEqualStrings("[[1, 2], [], [], Array, [false], false]", v.cast(RString).slice());
 }
 
+test "Array#uniq keeps the first of each eql? element, and uniq! does it in place or returns nil" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\class A < Array; end
+        \\a = [1, 1.0, "a", "a", [1], [1], nil, nil, :x, 1]
+        \\b = [1, 2, 2]
+        \\sub = A.new
+        \\sub << 1
+        \\sub << 1
+        \\err = begin; [1, 2].freeze.uniq!; rescue FrozenError => e; e.message; end
+        \\[a.uniq, a.uniq!, a.uniq!, [].uniq!, [1, 2].uniq!, [3, 4, 5, 6].uniq! { |x| x % 2 }, [1, 2].uniq { 0 },
+        \\ b.uniq!.equal?(b), sub.uniq.class, sub.uniq!.class, err].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[[1, 1.0, "a", [1], nil, :x], [1, 1.0, "a", [1], nil, :x], nil, nil, nil, [3, 4], [1], true, Array, A, "can't modify frozen Array: [1, 2]"]
+    , v.cast(RString).slice());
+}
+
 test "Array#join concatenates with the separator, flattening nested arrays" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
