@@ -12,9 +12,6 @@ test_finalizer.rb:8f41affa703b08c7 test_finalizer.rb:10
 test_fork.rb:ea576faf2c2ec7cc test_fork.rb:33
 test_fork.rb:2f7c72e17e48c164 test_fork.rb:59
 test_insns.rb:30e2ab95f2f8eb85 test_insns.rb:473
-test_io.rb:4c23daca493b44bf test_io.rb:43
-test_io.rb:413affa24a2a8daa test_io.rb:59
-test_io.rb:ad4a575e790144c8 test_io.rb:76
 test_literal.rb:eb479b1a6a9348dd test_literal.rb:178
 test_load.rb:9f82f823388b4711 test_load.rb:1
 test_load.rb:2dab05fd92ae38df test_load.rb:17

@@ -105,6 +105,21 @@ class Thread
     kill
   end
 
+  # @frozen
+  #: () -> Thread
+  def wakeup
+    ::Kernel.raise ThreadError, "killed thread" unless Primitive.rb_thread_wakeup(self)
+    self
+  end
+
+  # @frozen
+  #: () -> Thread
+  def run
+    wakeup
+    Thread.pass
+    self
+  end
+
   # Raise in this thread, the way `Kernel#raise` would there. Nothing happens to a
   # thread that already ended. Inside Thread a bare `raise` is this method, so the
   # other methods here call `::Kernel.raise`.

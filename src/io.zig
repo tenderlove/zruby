@@ -131,8 +131,18 @@ pub fn builtinIoWrite(rt: *Runtime, recv: Value, str: Value) Error!Value {
     return Value.fromInt(@intCast(off));
 }
 
-pub fn builtinIoRead(rt: *Runtime, recv: Value) Error!Value {
+/// `read` with no length takes everything to EOF as text. With one it takes up to
+/// that many bytes as binary, and is nil at EOF.
+pub fn builtinIoRead(rt: *Runtime, recv: Value, len_arg: Value) Error!Value {
     _ = try castIO(rt, recv);
+    const want: ?usize = if (len_arg.isNil())
+        null
+    else if (len_arg.isFixnum()) blk: {
+        const n = len_arg.toInt();
+        if (n < 0) return rt.raisef(rt.eArgumentError, "negative length {d} given", .{n});
+        break :blk @intCast(n);
+    } else return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(len_arg)});
+    if (want == 0) return rt.newStringIn("", .ascii_8bit);
 
     const scope = rt.newScope();
     defer scope.release();
@@ -140,12 +150,13 @@ pub fn builtinIoRead(rt: *Runtime, recv: Value) Error!Value {
 
     // A plain allocation, not a Ruby object, so a collection during a park leaves it
     // exactly where it is — only the `*RIO` below has to be re-derived.
-    var cap: usize = 4096;
+    var cap: usize = want orelse 4096;
     var buf = try rt.mem.alloc(u8, cap);
     defer rt.mem.free(buf);
     var len: usize = 0;
     while (true) {
         if (len == cap) {
+            if (want != null) break;
             cap *= 2;
             buf = try rt.mem.realloc(buf, cap);
         }
@@ -163,7 +174,9 @@ pub fn builtinIoRead(rt: *Runtime, recv: Value) Error!Value {
             try rt.checkInterrupts();
         }
     }
-    return try rt.newString(buf[0..len]);
+    if (want == null) return try rt.newString(buf[0..len]);
+    if (len == 0) return Value.qnil;
+    return try rt.newStringIn(buf[0..len], .ascii_8bit);
 }
 
 pub fn builtinIoClose(rt: *Runtime, recv: Value) Error!Value {
@@ -636,7 +649,7 @@ pub fn builtinBackquote(rt: *Runtime, cmd: Value) Error!Value {
     wrapped = true;
     defer port.ptr().closeFd();
 
-    return builtinIoRead(rt, port.get());
+    return builtinIoRead(rt, port.get(), Value.qnil);
 }
 
 fn tuple(rt: *Runtime, items: []const Value) Error!Value {
@@ -1401,4 +1414,45 @@ test "IO#fileno returns the descriptor and dup gets a fresh one" {
 
     const closed = try vm.expectRaises(mem, vm.eIOError(), "r, w = IO.pipe; r.close; r.fileno");
     try testing.expectEqualStrings("closed stream", closed.getMessage().?.slice());
+}
+
+test "IO#read with a length returns up to that many binary bytes, and nil at EOF" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\r, w = IO.pipe
+        \\w.write "abc"
+        \\a = r.read(1)
+        \\b = r.read(1)
+        \\w.close
+        \\c = r.read(5)
+        \\[a, b, b.encoding, c, r.read(1), r.read, r.read(0)].inspect
+    );
+    try testing.expectEqualStrings("[\"a\", \"b\", #<Encoding:BINARY (ASCII-8BIT)>, \"c\", nil, \"\", \"\"]", out.cast(RString).slice());
+
+    const neg = try vm.expectRaises(mem, vm.eArgumentError(), "r, w = IO.pipe; r.read(-1)");
+    try testing.expectEqualStrings("negative length -1 given", neg.getMessage().?.slice());
+    const bad = try vm.expectRaises(mem, vm.eTypeError(), "r, w = IO.pipe; r.read('1')");
+    try testing.expectEqualStrings("no implicit conversion of String into Integer", bad.getMessage().?.slice());
+}
+
+test "IO#read with a length parks until the bytes arrive" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\r, w = IO.pipe
+        \\t = Thread.new { r.read(4) }
+        \\Thread.pass
+        \\status = t.status
+        \\w.write "ab"
+        \\sleep 0.01
+        \\still = t.alive?
+        \\w.write "cd"
+        \\[status, still, t.value].inspect
+    );
+    try testing.expectEqualStrings("[\"sleep\", true, \"abcd\"]", out.cast(RString).slice());
 }

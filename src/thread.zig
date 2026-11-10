@@ -191,6 +191,17 @@ pub const RThread = struct {
         return Value.qnil;
     }
 
+    /// `Thread#wakeup`'s Primitive: false once the thread has ended, which the Ruby
+    /// side turns into ThreadError.
+    pub fn wakeupPrimitive(rt: *Runtime, recv: Value) Error!Value {
+        const th = try castThread(rt, recv);
+        if (th.done) return Value.qfalse;
+        const ts = th.state orelse return Value.qtrue;
+        ts.woken = true;
+        rt.scheduler.wakeup(ts);
+        return Value.qtrue;
+    }
+
     pub fn alivePrimitive(rt: *Runtime, recv: Value) Error!Value {
         return Value.fromBool(!(try castThread(rt, recv)).done);
     }
@@ -282,9 +293,15 @@ pub const RThread = struct {
     pub fn sleepPrimitive(rt: *Runtime, ns: Value) Error!Value {
         // Past what a Fixnum holds is centuries; that's sleeping for good.
         const deadline: ?u64 = if (ns.isFixnum()) Scheduler.monotonicNs() +| @as(u64, @intCast(ns.toInt())) else null;
+        const me = rt.scheduler.current;
+        me.woken = false;
         while (true) {
             rt.scheduler.sleepUntil(deadline);
             try rt.checkInterrupts();
+            if (me.woken) {
+                me.woken = false;
+                return Value.qnil;
+            }
             const d = deadline orelse continue;
             if (Scheduler.monotonicNs() >= d) return Value.qnil;
         }
@@ -331,6 +348,7 @@ pub const ThreadState = struct {
     /// `checkInterrupts`. A kill wins over an exception.
     pending_kill: bool = false,
     pending_raise: Value = Value.absent,
+    woken: bool = false,
     waiting_wants: Wants = .read,
     interruptible: bool = false,
     blocking_job: ?*Job = null,
@@ -371,6 +389,10 @@ pub const ThreadState = struct {
 };
 
 pub const RProcess = struct {
+    pub fn setPidGlobal(rt: *Runtime) !void {
+        try rt.globalSet(try rt.intern("$$"), processPid(rt, Value.qnil));
+    }
+
     pub fn processPid(_: *Runtime, _: Value) Value {
         const pid: u32 = switch (builtin.os.tag) {
             .windows => std.os.windows.GetCurrentProcessId(),
@@ -403,6 +425,7 @@ pub const RProcess = struct {
         }
         if (pid == 0) {
             rt.afterForkChild();
+            try setPidGlobal(rt);
             return Value.fromInt(0);
         } else {
             rt.afterForkParent();
@@ -1426,4 +1449,64 @@ test "Process.wait2 returns [pid, status]" {
     try testing.expectEqual(Value.fromInt(42), try ary.get(1));
     try testing.expectEqual(Value.qfalse, try ary.get(2));
     try testing.expectEqual(Value.fromInt(42), try ary.get(3));
+}
+
+test "Thread#wakeup ends a sleep early, and run also yields to the woken thread" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\forever = Thread.new { sleep; :woke }
+        \\timed = Thread.new { sleep 5; :early }
+        \\Thread.pass
+        \\before = [forever.status, timed.status]
+        \\t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        \\forever.wakeup
+        \\same = timed.run.equal?(timed)
+        \\vals = [forever.value, timed.value]
+        \\took = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
+        \\dead = begin; forever.wakeup; rescue ThreadError => e; e.message; end
+        \\[before, same, vals, took < 1, dead, Thread.current.wakeup.equal?(Thread.current)].inspect
+    );
+    try testing.expectEqualStrings("[[\"sleep\", \"sleep\"], true, [:woke, :early], true, \"killed thread\", true]", out.cast(RString).slice());
+}
+
+test "a trap handler can wake the main thread out of sleep" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\main = Thread.current
+        \\trap(:USR1) { main.wakeup }
+        \\t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        \\Thread.new { sleep 0.05; Process.kill(:USR1, $$) }
+        \\sleep 5
+        \\took = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
+        \\trap(:USR1, "DEFAULT")
+        \\[took >= 0.05, took < 1].inspect
+    );
+    try testing.expectEqualStrings("[true, true]", out.cast(RString).slice());
+}
+
+test "$$ is the process id, and follows a fork into the child" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\r, w = IO.pipe
+        \\parent = $$
+        \\pid = fork do
+        \\  r.close
+        \\  w.write [$$ == Process.pid, $$ != parent].inspect
+        \\  w.close
+        \\end
+        \\w.close
+        \\msg = r.read
+        \\Process.wait pid
+        \\[parent == Process.pid, msg].inspect
+    );
+    try testing.expectEqualStrings("[true, \"[true, true]\"]", out.cast(RString).slice());
 }

@@ -1497,3 +1497,21 @@ test "grep keeps the elements the pattern matches with ===, mapped through the b
     );
     try testing.expectEqualStrings("[[\"ab\", \"ae\"], [\"AB\", \"AE\"], [1, 2.0], [2, 3]]", v.cast(RString).slice());
 }
+
+test "sort orders by <=> or the block, stays stable, and refuses an unordered pair" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\pairs = [[2, :a], [1, :b], [2, :c], [1, :d]]
+        \\bad = begin; [1, nil].sort; rescue ArgumentError => e; e.message; end
+        \\[[3, 1, 2].sort, [3, 1, 2].sort { |a, b| b <=> a }, %w[b a c].sort, [].sort,
+        \\ pairs.sort { |x, y| x[0] <=> y[0] }, (1..4).sort { |a, b| b <=> a },
+        \\ [3, 1, 2].sort_by { |x| -x }, bad].inspect
+    );
+    try testing.expectEqualStrings(
+        "[[1, 2, 3], [3, 2, 1], [\"a\", \"b\", \"c\"], [], [[1, :b], [1, :d], [2, :a], [2, :c]], [4, 3, 2, 1], [3, 2, 1], \"comparison of Integer with nil failed: comparator returned nil\"]",
+        out.cast(RString).slice(),
+    );
+}

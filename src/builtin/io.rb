@@ -21,9 +21,9 @@ class IO
   end
 
   # @frozen
-  #: () -> String?
-  def read
-    Primitive.rb_builtin_io_read(self)
+  #: (?Integer?) -> String?
+  def read length = nil
+    Primitive.rb_builtin_io_read(self, length)
   end
 
   # @frozen

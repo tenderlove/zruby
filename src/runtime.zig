@@ -467,6 +467,7 @@ pub const Runtime = struct {
             try self.globalSet(try self.intern(std_io[1]), io_obj);
         }
         try self.globalSet(try self.intern("$VERBOSE"), Value.qfalse);
+        try thread.RProcess.setPidGlobal(self);
         try self.undefAllocFunc(self.cNilClass);
         try self.undefAllocFunc(self.cTrueClass);
         try self.undefAllocFunc(self.cFalseClass);

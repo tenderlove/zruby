@@ -234,6 +234,11 @@ pub const Scheduler = struct {
         }
     }
 
+    /// `Thread#wakeup`: get `t` out of `sleep`
+    pub fn wakeup(self: *Scheduler, t: *ThreadState) void {
+        if (t.status == .sleeping) self.unpark(t);
+    }
+
     /// Make a `.blocked` or `.sleeping` thread runnable, whatever it was waiting for.
     fn unpark(self: *Scheduler, t: *ThreadState) void {
         std.debug.assert(t.status == .blocked or t.status == .sleeping);

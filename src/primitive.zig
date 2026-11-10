@@ -161,6 +161,7 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_thread_list", @import("thread.zig").RThread.listPrimitive, .initOne(.array)),
     Builtin.of("rb_thread_kill", @import("thread.zig").RThread.killPrimitive, .top),
     Builtin.of("rb_thread_raise", @import("thread.zig").RThread.raisePrimitive, .top),
+    Builtin.of("rb_thread_wakeup", @import("thread.zig").RThread.wakeupPrimitive, .initMany(&.{ .true_, .false_ })),
     Builtin.of("rb_thread_alive", @import("thread.zig").RThread.alivePrimitive, .initMany(&.{ .true_, .false_ })).leaf(),
     Builtin.of("rb_thread_pass", @import("thread.zig").RThread.passPrimitive, .top),
     Builtin.of("rb_thread_wait_key", @import("thread.zig").RThread.waitKeyPrimitive, .top),
