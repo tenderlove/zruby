@@ -23,15 +23,6 @@ class Time
     t
   end
 
-  # Until there is an Object#dup to call `initialize_copy`.
-  # @frozen
-  #: () -> Time
-  def dup
-    t = self.class.allocate
-    Primitive.send(t, :initialize_copy, self)
-    t
-  end
-
   # @frozen
   #: () -> Integer
   def to_i

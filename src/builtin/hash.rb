@@ -133,7 +133,19 @@ class Hash
     Primitive.rb_hash_dup(self).merge!(...)
   end
 
+  # @frozen
+  #: (Hash) -> self
+  def replace orig
+    return self if equal? orig
+    raise FrozenError, "can't modify frozen #{self.class}: #{inspect}" if frozen?
+    raise TypeError, "initialize_copy should take same class object" unless self.class.equal? orig.class
+    Primitive.rb_hash_initialize_copy self, orig
+    self
+  end
+
   private
+
+  alias initialize_copy replace
 
   # @frozen
   #: (untyped) -> Hash

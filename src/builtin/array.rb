@@ -571,6 +571,15 @@ class Array
 
   private
 
+  # @frozen
+  #: (Array) -> self
+  def initialize_copy orig
+    return self if equal? orig
+    raise FrozenError, "can't modify frozen #{self.class}: #{inspect}" if frozen?
+    raise TypeError, "initialize_copy should take same class object" unless self.class.equal? orig.class
+    replace orig
+  end
+
   # Appends `ary`'s elements to `out`, opening nested Arrays `depth` levels down,
   # or every level when it is negative.
   # @frozen

@@ -596,6 +596,24 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             return out.get();
         }
 
+        pub fn initializeCopy(rt: *Runtime, dest_arg: Value, orig_arg: Value) !Value {
+            const scope = rt.newScope();
+            defer scope.release();
+            const dest = scope.hold(Self, dest_arg);
+            const orig = scope.hold(Self, orig_arg);
+            const fresh = scope.holdRef(try StHash.init(rt, getPower2(orig.ptr().size()), meta));
+            const old = orig.ptr().table.cast(StHash);
+            const new = fresh.get().cast(StHash);
+            rebuildWith(new, old, old.entries_start, old.entries_bound);
+            new.num_entries = old.num_entries;
+            if (comptime dispatches) dest.ptr().by_identity = orig.ptr().by_identity;
+            rt.heap.writeRef(dest.get(), &dest.ptr().table, fresh.get());
+            if (comptime !is_set) {
+                rt.heap.writeRef(dest.get(), &dest.ptr().ifnone, orig.ptr().ifnone);
+            }
+            return dest.get();
+        }
+
         /// `Hash.allocate`: an empty hash belonging to the class it was handed.
         fn hashAlloc(rt: *Runtime, class: Value) Error!Value {
             return Self.init(rt, 0, class);
@@ -1301,6 +1319,14 @@ pub fn primHashDup(rt: *Runtime, h: Value) Error!Value {
     const out = scope.holdRef(try RHash.copy(rt, src.get(), src.get().realClassOf()));
     rt.heap.writeRef(out.get(), &out.get().cast(RHash).ifnone, src.get().cast(RHash).ifnone);
     return out.get();
+}
+
+pub fn primHashInitializeCopy(rt: *Runtime, dest_arg: Value, orig_arg: Value) Error!Value {
+    const d = try expectHash(rt, dest_arg);
+    const o = try expectHash(rt, orig_arg);
+    if (d == o) return dest_arg;
+    if (dest_arg.isFrozen()) return rt.raiseFrozen(dest_arg);
+    return RHash.initializeCopy(rt, d, o);
 }
 
 /// `Primitive.rb_forward_split_kw(rest, ci)`: the keywords a call to a `...` method

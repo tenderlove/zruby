@@ -53,6 +53,32 @@ end
 
 module Kernel
   # @frozen
+  #: () -> self
+  def dup
+    return self unless Primitive.rb_builtin_is_heap_object self
+    d = Primitive.rb_class_alloc self.class
+    Primitive.rb_obj_init_copy d, self
+    Primitive.send d, :initialize_dup, self
+    d
+  end
+
+  # @frozen
+  #: (untyped) -> self
+  def initialize_dup orig
+    initialize_copy orig
+    self
+  end
+
+  # @frozen
+  #: (untyped) -> self
+  def initialize_copy orig
+    return self if equal? orig
+    raise FrozenError, "can't modify frozen #{self.class}: #{inspect}" if frozen?
+    raise TypeError, "initialize_copy should take same class object" unless self.class.equal? orig.class
+    self
+  end
+
+  # @frozen
   #: (*untyped) -> self
   def extend *mods
     singleton_class.include *mods
@@ -168,7 +194,7 @@ module Kernel
   end
 
   module_function :catch, :throw, :caller_locations, :caller
-  private :at_exit, :lambda, :proc
+  private :at_exit, :lambda, :proc, :initialize_dup, :initialize_copy
 
   # @frozen
   #: (untyped, ?Integer) -> Integer

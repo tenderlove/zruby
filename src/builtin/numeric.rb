@@ -385,3 +385,11 @@ class Float
     self
   end
 end
+
+class Numeric
+  # @frozen
+  #: () -> self
+  def dup
+    self
+  end
+end

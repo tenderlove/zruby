@@ -791,6 +791,37 @@ pub const RObject = struct {
     }
 };
 
+pub fn builtinIsHeapObject(_: *Runtime, v: Value) Error!Value {
+    return Value.fromBool(v.isHeapObject());
+}
+
+pub fn objInitCopy(rt: *Runtime, dest_val: Value, orig_val: Value) Error!Value {
+    if (!orig_val.isHeapObject() or !dest_val.isHeapObject()) return dest_val;
+    const orig_shape = orig_val.header().shape();
+    if (orig_shape.layout == .none) return dest_val;
+    const count = rt.shapes.at(orig_shape.id).field_count;
+    if (count == 0) return dest_val;
+
+    const scope = rt.newScope();
+    defer scope.release();
+    const dest = scope.hold(ObjectHeader, dest_val);
+    const orig = scope.hold(ObjectHeader, orig_val);
+
+    try dest.ptr().prepareFields(rt);
+    try ensureFields(rt, dest, count - 1);
+
+    for (0..count) |i| {
+        const v = orig.ptr().fieldsBase()[i];
+        rt.heap.writeRef(dest.ptr().fieldsOwner(), &dest.ptr().fieldsBase()[i], v);
+    }
+
+    var word = dest.ptr().shape();
+    word.id = orig.ptr().shape().id;
+    dest.ptr().setShape(word);
+
+    return dest.get();
+}
+
 /// CRuby's `rb_obj_is_kind_of`: the shared body of `Object#is_a?` and
 /// `Module#===`, argument check included, so the two cannot drift apart.
 pub fn kindOf(rt: *Runtime, obj: Value, mod: Value) Error!Value {
@@ -1520,5 +1551,65 @@ test "object_id is thread-safe across concurrent threads" {
         \\[ids.size, h.size].inspect
     );
     try testing.expectEqualStrings("[200, 200]", v.cast(RString).slice());
+}
+
+test "Object#dup returns a copy with ivars and runs initialize_dup, leaving frozen behind" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\class Person
+        \\  attr_accessor :name, :age
+        \\  def initialize name, age
+        \\    @name = name
+        \\    @age = age
+        \\  end
+        \\end
+        \\class CustomCopy
+        \\  attr_accessor :x, :seen
+        \\  def initialize x
+        \\    @x = x
+        \\  end
+        \\  def initialize_copy orig
+        \\    super
+        \\    @seen = @x
+        \\    @x = 99
+        \\  end
+        \\end
+        \\p1 = Person.new("Ada", 36)
+        \\def p1.singleton_method; :nope; end
+        \\p1.freeze
+        \\p2 = p1.dup
+        \\c1 = CustomCopy.new(10)
+        \\c2 = c1.dup
+        \\s1 = Struct.new(:a, :b).new(1, 2)
+        \\s2 = s1.dup
+        \\h1 = { a: 1, b: 2 }
+        \\h2 = h1.dup
+        \\[p2.equal?(p1), p2.name, p2.age, p2.frozen?, p2.respond_to?(:singleton_method), p2.object_id != p1.object_id,
+        \\ c2.seen, c2.x,
+        \\ s2.equal?(s1), s2.a, s2.b,
+        \\ h2.equal?(h1), h2[:a], h2[:b],
+        \\ nil.dup == nil, true.dup == true, false.dup == false, 1.dup == 1, :foo.dup == :foo].inspect
+    );
+    try testing.expectEqualStrings("[false, \"Ada\", 36, false, false, true, 10, 99, false, 1, 2, false, 1, 2, true, true, true, true, true]", v.cast(RString).slice());
+}
+
+test "Object#dup uses internal allocator and does not call .allocate" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\klass = Class.new
+        \\def klass.allocate
+        \\  raise "allocate should not be called"
+        \\end
+        \\inst = klass.new
+        \\d = inst.dup
+        \\d.class.equal?(klass).inspect
+    );
+    try testing.expectEqualStrings("true", v.cast(RString).slice());
 }
 
