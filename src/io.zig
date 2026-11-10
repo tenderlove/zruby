@@ -186,6 +186,64 @@ pub fn builtinIoDup(rt: *Runtime, recv: Value) Error!Value {
     return try RIO.init(rt, rt.classOf(recv), new_fd, true);
 }
 
+const Access = struct {
+    read: bool,
+    write: bool,
+
+    fn of(rio: *const RIO) Access {
+        // The standard streams keep their nominal direction: a terminal's fd is O_RDWR.
+        if (!rio.autoclose and rio.fd <= 2) return .{ .read = rio.fd == 0, .write = rio.fd != 0 };
+        const flags = std.c.fcntl(rio.fd, std.c.F.GETFL, @as(c_int, 0));
+        if (flags < 0) return .{ .read = false, .write = false };
+        const o: std.c.O = @bitCast(@as(u32, @intCast(flags)));
+        return .{ .read = o.ACCMODE != .WRONLY, .write = o.ACCMODE != .RDONLY };
+    }
+
+    fn modeString(self: Access) []const u8 {
+        if (self.read and self.write) return "r+";
+        return if (self.write) "w" else "r";
+    }
+};
+
+fn stdioName(rio: *const RIO) ?[]const u8 {
+    if (rio.autoclose) return null;
+    return switch (rio.fd) {
+        0 => "<STDIN>",
+        1 => "<STDOUT>",
+        2 => "<STDERR>",
+        else => null,
+    };
+}
+
+/// Points `recv`'s fd at `other`'s open file. `adopt_class` is the `reopen(io)` form,
+/// which also takes `other`'s class; the path form opens `other` itself and keeps it.
+pub fn builtinIoReopen(rt: *Runtime, recv: Value, other: Value, adopt_class: Value) Error!Value {
+    const rio = try castIO(rt, recv);
+    const orig = try castIO(rt, other);
+    if (rio == orig) return recv;
+    if (orig.fd < 0 or (rio.fd < 0 and adopt_class.isTruthy())) return rt.raiseWith(rt.eIOError, "closed stream");
+    if (rio.fd < 0) {
+        rio.fd = std.c.dup(orig.fd);
+        if (rio.fd < 0) return rt.raiseWith(rt.eIOError, "dup failed");
+        return recv;
+    }
+    if (stdioName(rio)) |name| {
+        const want = Access.of(rio);
+        const have = Access.of(orig);
+        if ((want.read and !have.read) or (want.write and !have.write))
+            return rt.raisef(rt.eArgumentError, "{s} can't change access mode from \"{s}\" to \"{s}\"", .{ name, want.modeString(), have.modeString() });
+    }
+    if (rio.fd != orig.fd and std.c.dup2(orig.fd, rio.fd) < 0) return rt.raiseWith(rt.eIOError, "dup2 failed");
+    if (adopt_class.isTruthy()) rio.header.class = rt.realClassOf(other);
+    return recv;
+}
+
+/// The mode `reopen(path)` opens with when it isn't given one.
+pub fn builtinIoAccessMode(rt: *Runtime, recv: Value) Error!Value {
+    const rio = try castIO(rt, recv);
+    return try rt.newString(Access.of(rio).modeString());
+}
+
 pub fn builtinFileOpen(rt: *Runtime, path_arg: Value, mode_arg: Value) Error!Value {
     if (!mode_arg.isString()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(mode_arg)});
     const mode = mode_arg.cast(RString).slice();
@@ -1108,4 +1166,78 @@ test "printf writes the formatted string to $stdout, or to the IO it is given fi
         \\[printf(sink, "%d-%s", 1, :x), sink.got, printf, File.path("a/b")].inspect
     );
     try testing.expectEqualStrings("[nil, \"1-x\", nil, \"a/b\"]", v.cast(RString).slice());
+}
+
+test "IO#reopen points the stream at another IO's file and takes its class" {
+    const mem = testing.allocator;
+    var scratch = try Scratch.init(mem);
+    defer scratch.deinit();
+
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const path = try scratch.lit("f");
+    defer mem.free(path);
+    const src = try std.fmt.allocPrint(mem,
+        \\r, w = IO.pipe
+        \\f = File.open({0s}, "w")
+        \\f.sync = true
+        \\same = w.reopen(f).equal?(w)
+        \\w.write "via pipe"
+        \\info = [same, w.class, w.sync, w.reopen(w).equal?(w)]
+        \\w.close; f.close
+        \\g = File.open({0s})
+        \\g.close
+        \\closed = begin; r.reopen(g); rescue IOError => e; e.message; end
+        \\[info, File.read({0s}), closed].inspect
+    , .{path});
+    defer mem.free(src);
+
+    const out = try vm.evalString(mem, src);
+    try testing.expectEqualStrings("[[true, File, true, true], \"via pipe\", \"closed stream\"]", out.cast(RString).slice());
+}
+
+test "IO#reopen with a path opens it in the stream's own mode unless given one" {
+    const mem = testing.allocator;
+    var scratch = try Scratch.init(mem);
+    defer scratch.deinit();
+    try scratch.write("in", "hello");
+
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const in = try scratch.lit("in");
+    defer mem.free(in);
+    const out_path = try scratch.lit("out");
+    defer mem.free(out_path);
+    const src = try std.fmt.allocPrint(mem,
+        \\r, w = IO.pipe
+        \\w.reopen({1s})
+        \\w.write "written"
+        \\w.close
+        \\r.reopen({0s}, "r")
+        \\[r.read, r.class, File.read({1s})].inspect
+    , .{ in, out_path });
+    defer mem.free(src);
+
+    const out = try vm.evalString(mem, src);
+    try testing.expectEqualStrings("[\"hello\", IO, \"written\"]", out.cast(RString).slice());
+}
+
+test "a standard stream refuses to reopen onto an IO it can't use the same way" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\r, w = IO.pipe
+        \\[
+        \\  (begin; $stdin.reopen(w); rescue ArgumentError => e; e.message; end),
+        \\  (begin; $stderr.reopen(r); rescue ArgumentError => e; e.message; end),
+        \\  (begin; $stdout.reopen(42); rescue TypeError => e; e.message; end),
+        \\].inspect
+    );
+    try testing.expectEqualStrings(
+        \\["<STDIN> can't change access mode from \"r\" to \"w\"", "<STDERR> can't change access mode from \"w\" to \"r\"", "no implicit conversion of Integer into String"]
+    , v.cast(RString).slice());
 }

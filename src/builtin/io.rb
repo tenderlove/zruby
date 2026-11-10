@@ -45,6 +45,23 @@ class IO
   end
 
   # @frozen
+  #: (IO | String, ?String?) -> IO
+  def reopen other, mode = nil
+    if mode.nil? && IO === other
+      Primitive.rb_io_reopen(self, other, true)
+      @sync = other.sync
+      return self
+    end
+    file = File.open(other, mode || Primitive.rb_io_access_mode(self))
+    begin
+      Primitive.rb_io_reopen(self, file, false)
+    ensure
+      file.close
+    end
+    self
+  end
+
+  # @frozen
   #: (bool) -> bool
   def sync= val
     @sync = val

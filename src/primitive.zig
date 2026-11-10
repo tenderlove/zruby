@@ -71,6 +71,8 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_builtin_io_close", io.builtinIoClose, .top),
     Builtin.of("rb_builtin_io_closed", io.builtinIoClosed, .top),
     Builtin.of("rb_builtin_io_dup", io.builtinIoDup, .top),
+    Builtin.of("rb_io_reopen", io.builtinIoReopen, .top),
+    Builtin.of("rb_io_access_mode", io.builtinIoAccessMode, .initOne(.string)),
     Builtin.of("rb_io_isatty", io.builtinIoIsatty, .initMany(&.{ .true_, .false_ })),
     Builtin.of("rb_builtin_file_open", io.builtinFileOpen, .top),
     Builtin.of("rb_builtin_io_pipe", io.builtinIoPipe, .top),
