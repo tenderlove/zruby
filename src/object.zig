@@ -19,8 +19,10 @@ const io = @import("io.zig");
 const RIO = io.RIO;
 const RRegexp = @import("regexp.zig").RRegexp;
 const RMatchData = @import("regexp.zig").RMatchData;
-const RBignum = @import("bignum.zig").RBignum;
-const RFloat = @import("numeric.zig").RFloat;
+const bignum = @import("bignum.zig");
+const RBignum = bignum.RBignum;
+const numeric = @import("numeric.zig");
+const RFloat = numeric.RFloat;
 const RClass = class.RClass;
 const RArray = @import("array.zig").RArray;
 const RRange = @import("range.zig").RRange;
@@ -434,14 +436,14 @@ pub const ObjectHeader = extern struct {
             .block => try @as(*RBlock, @ptrCast(self)).prepareFields(rt),
             .method => try @as(*RMethod, @ptrCast(self)).prepareFields(rt),
             .array => @as(*RArray, @ptrCast(self)).prepareFields(),
-            .hash, .set, .io, .regexp, .match_data => self.prepareEmbeddedField(),
+            .hash, .set, .io, .regexp, .match_data, .exception, .struct_, .range => self.prepareEmbeddedField(),
             else => return rt.raisef(rt.eNotImplementedError, "instance variables on {s} are not supported yet", .{rt.nameOfClassOf(Value.fromHeapPtr(self))}),
         }
     }
 
     comptime {
         // `fieldSlots` finds an embedded ivar at the first word past the header.
-        for (.{ hash.RHash, hash.RSet, RIO, RRegexp, RMatchData, RException, RStruct }) |T| {
+        for (.{ hash.RHash, hash.RSet, RIO, RRegexp, RMatchData, RException, RStruct, RRange }) |T| {
             std.debug.assert(@offsetOf(T, "fields") == @sizeOf(ObjectHeader));
         }
     }
@@ -634,6 +636,67 @@ pub const RObject = struct {
         return hashToFixnum(h);
     }
 
+    fn nextObjectId(rt: *Runtime) Error!Value {
+        const OBJ_ID_INCREMENT: i128 = 16;
+        const n = rt.next_object_id.fetchAdd(1, .monotonic);
+        const raw_id: i128 = @as(i128, n) * OBJ_ID_INCREMENT;
+        return bignum.RBignum.fromI128(rt, raw_id);
+    }
+
+    pub fn objObjectId(rt: *Runtime, recv: Value) Error!Value {
+        if (!recv.isHeapObject()) {
+            const raw: i64 = @bitCast(recv.raw());
+            return bignum.RBignum.fromI128(rt, raw);
+        }
+
+        if (recv.header().bits.layout == .bignum) {
+            const big = recv.cast(RBignum);
+            if (big.object_id != Value.absent) return big.object_id;
+            const id_val = try nextObjectId(rt);
+            big.object_id = id_val;
+            return id_val;
+        }
+
+        if (recv.header().bits.layout == .float) {
+            const flt = recv.cast(RFloat);
+            if (flt.object_id != Value.absent) return flt.object_id;
+            const id_val = try nextObjectId(rt);
+            flt.object_id = id_val;
+            return id_val;
+        }
+
+        if (recv.header().shape().has_object_id) {
+            const shape_id = recv.header().shape().id;
+            const idx = rt.shapes.indexOf(shape_id, rt.id_object_id) orelse {
+                @panic("object has has_object_id flag but no id_object_id in shape tree");
+            };
+            return recv.header().fieldsBase()[idx];
+        }
+
+        const scope = rt.newScope();
+        defer scope.release();
+        const obj = scope.hold(ObjectHeader, recv);
+
+        try obj.ptr().prepareFields(rt);
+
+        const id_val = scope.holdRef(try nextObjectId(rt));
+
+        const cur_shape = obj.ptr().shape().id;
+        const next_shape = (try rt.shapes.transition(rt.mem, cur_shape, rt.id_object_id)) orelse
+            return error.NotImplemented;
+        const index = rt.shapes.at(next_shape).field_count - 1;
+
+        try ensureFields(rt, obj, index);
+        rt.heap.writeRef(obj.ptr().fieldsOwner(), &obj.ptr().fieldsBase()[index], id_val.get());
+
+        var word = obj.ptr().shape();
+        word.id = next_shape;
+        word.has_object_id = true;
+        obj.ptr().setShape(word);
+
+        return id_val.get();
+    }
+
     fn objFrozenP(_: *Runtime, recv: Value) Error!Value {
         return if (recv.isFrozen()) Value.qtrue else Value.qfalse;
     }
@@ -703,6 +766,7 @@ pub const RObject = struct {
         try rt.defineFrozenMethod(rt.mKernel, "protected_methods", objProtectedMethods);
         try rt.defineFrozenMethod(rt.mKernel, "private_methods", objPrivateMethods);
         try rt.defineFrozenMethod(rt.mKernel, "hash", objHash);
+        try rt.defineFrozenMethod(rt.mKernel, "object_id", objObjectId);
         try rt.defineFrozenMethod(rt.mKernel, "eql?", objEqual);
         try rt.defineFinalMethod(rt.mKernel, "is_a?", objIsA);
         try rt.defineFinalMethod(rt.mKernel, "kind_of?", objIsA);
@@ -719,6 +783,7 @@ pub const RObject = struct {
         try rt.exportMethod(rt.cBasicObject, rt.id_initialize, .private);
         try rt.defineFrozenMethod(rt.cBasicObject, "==", objEqual);
         try rt.defineFrozenMethod(rt.cBasicObject, "equal?", objEqual);
+        try rt.defineFrozenMethod(rt.cBasicObject, "__id__", objObjectId);
         try rt.defineEntry(rt.cBasicObject, try rt.intern("__send__"), .{ .frame_special = .{ .kind = .send, .arity = -1, .lock = .frozen } }, .public);
         try rt.defineFrozenMethod(rt.cBasicObject, "method_missing", runtime.methodMissingDefault);
         try rt.exportMethod(rt.cBasicObject, rt.id_method_missing, .private);
@@ -929,8 +994,14 @@ pub fn forEachReference(
             const f = v.cast(RIO);
             if (f.fields.isHeapObject()) visit(ctx, &f.fields);
         },
-        .bignum => {}, // digits, inline
-        .float => {}, // the double, inline
+        .bignum => {
+            const b = v.cast(RBignum);
+            if (b.object_id.isHeapObject()) visit(ctx, &b.object_id);
+        },
+        .float => {
+            const f = v.cast(RFloat);
+            if (f.object_id.isHeapObject()) visit(ctx, &f.object_id);
+        },
         // The pattern source; the compiled `regex_t` is malloc'd, not a cell.
         .regexp => {
             const re = v.cast(RRegexp);
@@ -998,6 +1069,7 @@ pub fn forEachReference(
         },
         .range => {
             const r = v.cast(RRange);
+            if (r.fields.isHeapObject()) visit(ctx, &r.fields);
             if (r.begin.isHeapObject()) visit(ctx, &r.begin);
             if (r.end.isHeapObject()) visit(ctx, &r.end);
         },
@@ -1374,3 +1446,79 @@ test "Hash, Set, IO, Regexp and MatchData hold ivars, past the one embedded slot
     );
     try testing.expectEqualStrings("[[[1, [2], nil], [1, [2], nil], [1, [2], nil], [1, [2], nil], [1, [2], nil]], :hi, {k: :v}]", v.cast(RString).slice());
 }
+
+test "object_id and __id__ return stable, unique IDs for heap objects and immediates" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\o1 = Object.new
+        \\o2 = Object.new
+        \\b1 = BasicObject.new
+        \\s = "hello"
+        \\f = Object.new.freeze
+        \\
+        \\# Stability
+        \\stable = (o1.object_id == o1.object_id) && (o1.__id__ == o1.object_id) && (b1.__id__ == b1.__id__)
+        \\
+        \\# Uniqueness
+        \\distinct = (o1.object_id != o2.object_id)
+        \\
+        \\# Frozen objects support object_id
+        \\frozen_ok = (f.object_id == f.object_id) && f.frozen?
+        \\
+        \\# Setting instance variables does not invalidate object_id
+        \\id_before = o1.object_id
+        \\o1.instance_variable_set(:@x, 99)
+        \\iv_ok = (o1.object_id == id_before) && (o1.instance_variable_get(:@x) == 99)
+        \\
+        \\# Immediates
+        \\imms = [
+        \\  1.object_id,
+        \\  0.object_id,
+        \\  (-1).object_id,
+        \\  true.object_id,
+        \\  false.object_id,
+        \\  nil.object_id,
+        \\  :foo.object_id == :foo.object_id,
+        \\]
+        \\
+        \\# Other built-in types
+        \\ary = []
+        \\str = "xyz"
+        \\h = {}
+        \\r = (1..2)
+        \\types_ok = (ary.object_id == ary.object_id) &&
+        \\           (str.object_id == str.object_id) &&
+        \\           (h.object_id == h.object_id) &&
+        \\           (r.object_id == r.object_id) &&
+        \\           (String.object_id == String.object_id) &&
+        \\           (Kernel.object_id == Kernel.object_id)
+        \\
+        \\[stable, distinct, frozen_ok, iv_ok, imms, types_ok].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[true, true, true, true, [3, 1, -1, 20, 4, 36, true], true]
+    , v.cast(RString).slice());
+}
+
+test "object_id is thread-safe across concurrent threads" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\threads = 4.times.map do
+        \\  Thread.new do
+        \\    50.times.map { Object.new.object_id }
+        \\  end
+        \\end
+        \\ids = threads.flat_map(&:value)
+        \\h = {}
+        \\ids.each { |id| h[id] = true }
+        \\[ids.size, h.size].inspect
+    );
+    try testing.expectEqualStrings("[200, 200]", v.cast(RString).slice());
+}
+

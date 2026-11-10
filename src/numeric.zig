@@ -608,6 +608,7 @@ pub const RNumeric = struct {
 /// magnitudes, Infinity and NaN. Frozen, like every Float.
 pub const RFloat = extern struct {
     header: object.ObjectHeader,
+    object_id: Value = Value.absent,
     value: f64,
 
     pub fn init(rt: *Runtime, d: f64) Error!Value {

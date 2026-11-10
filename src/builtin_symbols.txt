@@ -1006,3 +1006,5 @@ restore
 MAJOR_VERSION
 MINOR_VERSION
 Marshal
+__id__
+object_id

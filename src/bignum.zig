@@ -15,6 +15,7 @@ const digit_bits = @bitSizeOf(Digit);
 
 pub const RBignum = extern struct {
     header: ObjectHeader,
+    object_id: Value = Value.absent,
     capa: usize,
     len: usize,
 

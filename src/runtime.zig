@@ -273,6 +273,9 @@ pub const Runtime = struct {
     id_hash: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
     id_eql: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
     id_eq: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
+    id_object_id: SymbolId = @fromBackingInt(@intCast(std.math.maxInt(u32))),
+
+    next_object_id: std.atomic.Value(u64) = .init(1),
 
     vm: *VM,
 
@@ -394,6 +397,7 @@ pub const Runtime = struct {
         self.id_hash = try self.intern("hash");
         self.id_eql = try self.intern("eql?");
         self.id_eq = try self.intern("==");
+        self.id_object_id = try self.intern("object_id");
 
         // Before `RObject.initialize`, which defines methods on it. `Object` includes
         // it, so everything inherits from `Object` finds them.

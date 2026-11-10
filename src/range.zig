@@ -10,6 +10,7 @@ const RNumeric = @import("numeric.zig").RNumeric;
 
 pub const RRange = struct {
     header: ObjectHeader,
+    fields: Value = Value.qundef,
     begin: Value,
     end: Value,
     exclude_end: bool,
@@ -25,7 +26,14 @@ pub const RRange = struct {
 
         const words = try rt.heap.allocCell(@sizeOf(RRange));
         const r: *RRange = @ptrCast(words.ptr);
-        r.header = .{ .bits = .{ .layout = .range }, .class = cls.get() };
+        r.header = .{
+            .bits = .{
+                .layout = .range,
+                .shape = .{ .id = .root, .layout = .embedded, .capacity = 1 },
+            },
+            .class = cls.get(),
+        };
+        r.fields = Value.qundef;
         r.exclude_end = exclude_end;
         const rv = Value.fromHeapPtr(r);
         rt.heap.writeRef(rv, &r.begin, b.get());
