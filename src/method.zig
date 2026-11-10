@@ -9,6 +9,7 @@ const RClass = @import("class.zig").RClass;
 const RArray = @import("array.zig").RArray;
 const Arity = @import("frontend/function.zig").Arity;
 const Lock = @import("frontend/function.zig").Lock;
+const line_program = @import("line_program.zig");
 
 const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
@@ -256,6 +257,7 @@ pub const RMethod = struct {
         try rt.defineFrozenMethod(rt.cMethod, "owner", getOwner);
         try rt.defineFrozenMethod(rt.cMethod, "receiver", getReceiver);
         try rt.defineFrozenMethod(rt.cMethod, "parameters", getParameters);
+        try rt.defineFrozenMethod(rt.cMethod, "source_location", getSourceLocation);
         try rt.defineFrozenMethod(rt.cMethod, "==", methodEqual);
         try rt.defineFrozenMethod(rt.cMethod, "eql?", methodEqual);
         try rt.defineFrozenMethod(rt.mKernel, "method", objMethod);
@@ -266,6 +268,7 @@ pub const RMethod = struct {
         try rt.defineFrozenMethod(rt.cUnboundMethod, "name", getName);
         try rt.defineFrozenMethod(rt.cUnboundMethod, "owner", getOwner);
         try rt.defineFrozenMethod(rt.cUnboundMethod, "parameters", getParameters);
+        try rt.defineFrozenMethod(rt.cUnboundMethod, "source_location", getSourceLocation);
         try rt.defineFrozenMethod(rt.cUnboundMethod, "bind", unboundBind);
         try rt.defineFrozenMethod(rt.cUnboundMethod, "bind_call", unboundBindCall);
         try rt.defineFrozenMethod(rt.cUnboundMethod, "==", methodEqual);
@@ -299,6 +302,33 @@ pub const RMethod = struct {
 
     fn getReceiver(_: *Runtime, recv: Value) runtime.Error!Value {
         return recv.cast(RMethodObj).recv;
+    }
+
+    fn getSourceLocation(rt: *Runtime, recv: Value) runtime.Error!Value {
+        const m = recv.cast(RMethodObj);
+        const entry = m.entry.cast(RMethod);
+        const def = entry.body();
+
+        if (def.kind == .iseq or def.kind == .bmethod) {
+            const iseq = def.code.iseq.cast(RISeq);
+            if (iseq.origin_len == 0 or iseq.origin_path == @as(SymbolId, @fromBackingInt(0))) return Value.qnil;
+
+            var it: line_program.Iterator = .{ .program = iseq.originProgram() };
+            const row = it.next() orelse return Value.qnil;
+
+            const scope = rt.newScope();
+            defer scope.release();
+
+            const path_str = rt.symbols.nameOf(iseq.origin_path);
+            const path_val = scope.holdRef(try rt.newString(path_str));
+
+            const out = scope.hold(RArray, try RArray.init(rt, 2, rt.cArray));
+            out.ptr().pushPresized(rt.heap, path_val.get());
+            out.ptr().pushPresized(rt.heap, Value.fromInt(row.line));
+            return out.get();
+        }
+
+        return Value.qnil;
     }
 
     fn objMethod(rt: *Runtime, recv: Value, name: Value) runtime.Error!Value {
@@ -1041,4 +1071,29 @@ test "define_method follows the caller's private only when it targets the class 
         \\[A.public_method_defined?(:x), B.private_method_defined?(:y)].inspect
     );
     try testing.expectEqualStrings("[true, true]", v.cast(RString).slice());
+}
+
+test "UnboundMethod#source_location and Method#source_location return definition file and line" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\class LocTest
+        \\  def self.m; end
+        \\  def inst; end
+        \\  alias aka inst
+        \\  define_method(:dm) { }
+        \\end
+        \\eval("class LocTest; def eval_m; end; end", nil, "my_eval.rb", 42)
+        \\[
+        \\  LocTest.method(:m).source_location[1],
+        \\  LocTest.instance_method(:inst).source_location[1],
+        \\  LocTest.instance_method(:aka).source_location[1],
+        \\  LocTest.instance_method(:dm).source_location[1],
+        \\  LocTest.instance_method(:eval_m).source_location,
+        \\  Array.instance_method(:length).source_location,
+        \\].inspect
+    );
+    try testing.expectEqualStrings("[2, 3, 3, 5, [\"my_eval.rb\", 42], nil]", v.cast(RString).slice());
 }

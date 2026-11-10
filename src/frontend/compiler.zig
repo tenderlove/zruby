@@ -221,7 +221,7 @@ pub const Compiler = struct {
         if (parser.hasErrors())
             return rt.raiseWith(rt.eSyntaxError, try prism.errorsText(parser.parser, alloc));
 
-        const cc = try Compiler.init(alloc, parser, path);
+        const cc = try Compiler.initWithLine(alloc, parser, path, @intCast(@max(1, line)));
         defer cc.deinit(alloc);
         cc.sealed = !rt.allow_redef;
         cc.frozen_string_literal = rt.frozen_string_literal;
@@ -270,6 +270,10 @@ pub const Compiler = struct {
     }
 
     pub fn init(allocator: std.mem.Allocator, parser: *prism.Prism, path: []const u8) !*Compiler {
+        return initWithLine(allocator, parser, path, 1);
+    }
+
+    pub fn initWithLine(allocator: std.mem.Allocator, parser: *prism.Prism, path: []const u8, first_line: u32) !*Compiler {
         const cc = try allocator.create(Compiler);
         errdefer allocator.destroy(cc);
 
@@ -286,7 +290,7 @@ pub const Compiler = struct {
             .origins = origins,
             .file = undefined,
         };
-        cc.file = try origins.sources.addFile(allocator, path, prism.source(p));
+        cc.file = try origins.sources.addFileWithLine(allocator, path, prism.source(p), first_line);
         return cc;
     }
 
