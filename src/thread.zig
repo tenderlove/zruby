@@ -346,6 +346,11 @@ pub const ThreadState = struct {
         return &self.fiber.ec;
     }
 
+    pub fn setStatus(self: *ThreadState, status: Status) void {
+        if (self.rt.profiler) |p| p.threadStatusChange(self.serial, self.status, status);
+        self.status = status;
+    }
+
     pub fn deinit(self: *ThreadState, mem: std.mem.Allocator) void {
         const pool = &self.rt.scheduler.pool;
         if (self.dead_fiber) |d| pool.release(d);

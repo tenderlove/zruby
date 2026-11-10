@@ -52,6 +52,18 @@ const ThreadSamples = struct {
     }
 };
 
+/// A green thread's scheduling transition, in the terms of CRuby's
+/// `RUBY_INTERNAL_THREAD_EVENT_*` hooks, recorded as it happens. `status` is where a
+/// `suspended` thread went. A preempted thread goes straight to `ready`.
+pub const ThreadEvent = struct {
+    time_ns: u64,
+    serial: u32,
+    kind: Kind,
+    status: ThreadState.Status = .running,
+
+    pub const Kind = enum(u8) { started, ready, resumed, suspended, exited };
+};
+
 pub const Profiler = struct {
     mem: std.mem.Allocator,
     rt: *Runtime,
@@ -78,6 +90,8 @@ pub const Profiler = struct {
     gc_log: sampler.GcLog,
     /// Samples dropped because the interpreter did not answer the signal in time.
     dropped_samples: u64 = 0,
+    thread_events: std.ArrayList(ThreadEvent) = .empty,
+    dropped_events: u64 = 0,
 
     pub const Owner = enum { cli, ruby };
 
@@ -109,6 +123,7 @@ pub const Profiler = struct {
         self.threads.deinit(mem);
         self.gc_time_ns.deinit(mem);
         self.gc_log.deinit();
+        self.thread_events.deinit(mem);
         mem.destroy(self);
     }
 
@@ -121,9 +136,46 @@ pub const Profiler = struct {
         errdefer sampler.logGc(null);
         self.thread = try std.Thread.spawn(.{}, run, .{self});
         // Whatever pc a thread published last is stale until its loop starts again.
+        // Each thread's state at this moment opens its first interval.
         var threads = self.rt.scheduler.iterator();
-        while (threads.next()) |t| t.ec().pc = ExecutionContext.no_pc;
+        while (threads.next()) |t| {
+            t.ec().pc = ExecutionContext.no_pc;
+            switch (t.status) {
+                .running => self.record(t.serial, .resumed, .running),
+                .runnable => self.record(t.serial, .ready, .runnable),
+                .blocked, .sleeping, .io_wait => self.record(t.serial, .suspended, t.status),
+                .finished => {},
+            }
+        }
         self.rt.profiler = self;
+    }
+
+    /// A new thread, runnable but not yet run.
+    pub fn threadStarted(self: *Profiler, serial: u32) void {
+        self.record(serial, .started, .runnable);
+        self.record(serial, .ready, .runnable);
+    }
+
+    /// `ThreadState.setStatus` reports here. A thread that goes straight from running to
+    /// runnable was preempted or passed; its `ready` ends the running interval.
+    pub fn threadStatusChange(self: *Profiler, serial: u32, _: ThreadState.Status, to: ThreadState.Status) void {
+        switch (to) {
+            .runnable => self.record(serial, .ready, .runnable),
+            .running => self.record(serial, .resumed, .running),
+            .blocked, .sleeping, .io_wait => self.record(serial, .suspended, to),
+            .finished => self.record(serial, .exited, .finished),
+        }
+    }
+
+    fn record(self: *Profiler, serial: u32, kind: ThreadEvent.Kind, status: ThreadState.Status) void {
+        self.thread_events.append(self.mem, .{
+            .time_ns = monotonicNs(),
+            .serial = serial,
+            .kind = kind,
+            .status = status,
+        }) catch {
+            self.dropped_events += 1;
+        };
     }
 
     /// Stop sampling and wait for the sampler thread. The tables are then the caller's.
@@ -316,10 +368,12 @@ pub const Profiler = struct {
     }
 };
 
-const Category = enum(u8) { other, ruby, kernel, cfunc, idle, stalled, gc };
+const Category = enum(u8) { other, ruby, kernel, cfunc, idle, stalled, gc, ready, waiting };
 
-const category_colors = [_][]const u8{ "grey", "purple", "magenta", "yellow", "transparent", "transparent", "red" };
-const category_names = [_][]const u8{ "Other", "Ruby", "Kernel", "cfunc", "Idle", "Stalled", "GC" };
+// `ready` and `waiting` colour the thread-state markers; samples keep using
+// `stalled` and `idle`, which stay transparent so they don't paint the activity graph.
+const category_colors = [_][]const u8{ "grey", "purple", "magenta", "yellow", "transparent", "transparent", "red", "orange", "blue" };
+const category_names = [_][]const u8{ "Other", "Ruby", "Kernel", "cfunc", "Idle", "Stalled", "GC", "Ready", "Waiting" };
 
 /// What a green thread was doing when sampled, as the category its sample shows in.
 /// Null keeps the category of the stack's own leaf frame.
@@ -370,6 +424,8 @@ const Firefox = struct {
         stack: std.ArrayList(?u32) = .empty,
         time_ms: std.ArrayList(f64) = .empty,
         gc_pauses: std.ArrayList(sampler.GcLog.Pause) = .empty,
+        /// Its scheduling states, in time order, from `attachThreadEvents`.
+        states: std.ArrayList(Marker) = .empty,
     };
 
     fn deinit(f: *Firefox) void {
@@ -382,6 +438,7 @@ const Firefox = struct {
             t.stack.deinit(mem);
             t.time_ms.deinit(mem);
             t.gc_pauses.deinit(mem);
+            t.states.deinit(mem);
         }
         f.threads.deinit(mem);
     }
@@ -444,18 +501,66 @@ const Firefox = struct {
         // Before `attachGcSamples`, which interleaves GC samples into the times that
         // `runningAt` reads statuses alongside.
         for (p.gc_log.pauses.items) |pause| {
-            const owner = f.runningAt(p, nsToMs(pause.start_ns -| p.start_ns)) orelse try f.mainIndex();
+            const owner = f.runningAt(p, nsToMs(pause.start_ns -| p.start_ns)) orelse try f.threadIndex(0);
             try f.threads.items[owner].gc_pauses.append(mem, pause);
         }
         try f.attachGcSamples(p);
+        try f.attachThreadEvents(p);
+    }
+
+    /// Turn each thread's event stream into state intervals: a `ready`, `resumed` or
+    /// `suspended` event opens one that the next event closes, and the profile's end
+    /// closes whatever is still open. `started` and `exited` are instants.
+    fn attachThreadEvents(f: *Firefox, p: *Profiler) !void {
+        const mem = f.mem;
+        const stop = f.ms(p.stop_ns);
+        var open: std.AutoHashMapUnmanaged(u32, usize) = .empty;
+        defer open.deinit(mem);
+        for (p.thread_events.items) |ev| {
+            const at = f.ms(ev.time_ns);
+            const ti = try f.threadIndex(ev.serial);
+            const states = &f.threads.items[ti].states;
+            if (open.fetchRemove(ev.serial)) |kv| states.items[kv.value].end = at;
+            const name = try f.intern(stateName(ev));
+            switch (ev.kind) {
+                .started, .exited => try states.append(mem, .{ .name = name, .start = at, .end = null, .category = .other }),
+                .ready, .resumed, .suspended => {
+                    try states.append(mem, .{ .name = name, .start = at, .end = stop, .category = stateCategory(ev) });
+                    try open.put(mem, ev.serial, states.items.len - 1);
+                },
+            }
+        }
+    }
+
+    fn stateName(ev: ThreadEvent) []const u8 {
+        return switch (ev.kind) {
+            .started => "Started",
+            .exited => "Exited",
+            .ready => "Ready",
+            .resumed => "Running",
+            .suspended => switch (ev.status) {
+                .blocked => "Blocked",
+                .sleeping => "Sleeping",
+                .io_wait => "IO wait",
+                else => "Suspended",
+            },
+        };
+    }
+
+    fn stateCategory(ev: ThreadEvent) Category {
+        return switch (ev.kind) {
+            .ready => .ready,
+            .resumed => .ruby,
+            else => .waiting,
+        };
     }
 
     fn recolored(f: *Firefox, stack: u32, category: Category) !u32 {
-        const key = @as(u64, stack) * 8 + @backingInt(category);
+        const key = @as(u64, stack) * 16 + @backingInt(category);
         if (f.recolored_stacks.get(key)) |s| return s;
 
         const frame = f.stack_frame.items[stack];
-        const frame_key = @as(u64, frame) * 8 + @backingInt(category);
+        const frame_key = @as(u64, frame) * 16 + @backingInt(category);
         const new_frame = f.recolored_frames.get(frame_key) orelse nf: {
             try f.frame_func.append(f.mem, f.frame_func.items[frame]);
             try f.frame_line.append(f.mem, f.frame_line.items[frame]);
@@ -493,11 +598,12 @@ const Firefox = struct {
         return owner;
     }
 
-    fn mainIndex(f: *Firefox) !usize {
+    /// The output thread for `serial`, added if no sample ever caught it.
+    fn threadIndex(f: *Firefox, serial: u32) !usize {
         for (f.threads.items, 0..) |t, i| {
-            if (t.serial == 0) return i;
+            if (t.serial == serial) return i;
         }
-        try f.threads.append(f.mem, .{ .serial = 0 });
+        try f.threads.append(f.mem, .{ .serial = serial });
         return f.threads.items.len - 1;
     }
 
@@ -505,7 +611,7 @@ const Firefox = struct {
         if (p.gc_time_ns.items.len == 0) return;
         const mem = f.mem;
         const samples = p.threads.values();
-        const main = try f.mainIndex();
+        const main = try f.threadIndex(0);
 
         const cursors = try mem.alloc(?usize, f.threads.items.len);
         defer mem.free(cursors);
@@ -610,6 +716,12 @@ const Firefox = struct {
             .tooltipLabel = "{marker.name}",
             .data = .{.{ .label = "Description", .value = "Trace finds what is live; release reclaims the rest" }},
         });
+        try jw.write(.{
+            .name = "THREAD_STATE",
+            .display = .{ "marker-chart", "marker-table", "timeline-overview" },
+            .tooltipLabel = "{marker.name}",
+            .data = .{.{ .label = "Description", .value = "Ready is runnable but waiting for the OS thread; Blocked, Sleeping and IO wait are parked until woken" }},
+        });
         try jw.endArray();
         try jw.objectField("sampleUnits");
         try jw.write(.{ .time = "ms", .eventDelay = "ms", .threadCPUDelta = "µs" });
@@ -649,25 +761,34 @@ const Firefox = struct {
     const Marker = struct {
         name: u32,
         start: f64,
-        end: f64,
-        pause: ?sampler.GcLog.Pause,
+        /// Null for an instant.
+        end: ?f64,
+        category: Category,
+        /// Set on a GC pause marker; a phase or a thread state has none.
+        pause: ?sampler.GcLog.Pause = null,
+
+        fn before(_: void, a: Marker, b: Marker) bool {
+            return a.start < b.start;
+        }
     };
 
-    /// Each pause, then its trace and release phases when the collector reported
-    /// where one ends and the other begins.
+    /// The thread's states, then each GC pause with its trace and release phases when
+    /// the collector reported where one ends and the other begins, in time order.
     fn writeMarkers(f: *Firefox, jw: *std.json.Stringify, t: Thread) !void {
         var markers: std.ArrayList(Marker) = .empty;
         defer markers.deinit(f.mem);
+        try markers.appendSlice(f.mem, t.states.items);
         for (t.gc_pauses.items) |pause| {
             const start = f.ms(pause.start_ns);
             const end = f.ms(pause.end_ns);
-            try markers.append(f.mem, .{ .name = f.gc_marker_name, .start = start, .end = end, .pause = pause });
+            try markers.append(f.mem, .{ .name = f.gc_marker_name, .start = start, .end = end, .category = .gc, .pause = pause });
             if (pause.traced_ns) |traced_ns| {
                 const traced = f.ms(traced_ns);
-                try markers.append(f.mem, .{ .name = f.gc_trace_name, .start = start, .end = traced, .pause = null });
-                try markers.append(f.mem, .{ .name = f.gc_release_name, .start = traced, .end = end, .pause = null });
+                try markers.append(f.mem, .{ .name = f.gc_trace_name, .start = start, .end = traced, .category = .gc });
+                try markers.append(f.mem, .{ .name = f.gc_release_name, .start = traced, .end = end, .category = .gc });
             }
         }
+        std.mem.sort(Marker, markers.items, {}, Marker.before);
 
         try jw.beginObject();
         try jw.objectField("data");
@@ -676,8 +797,10 @@ const Firefox = struct {
             if (m.pause) |pause| {
                 const kind = if (pause.major) |major| (if (major) "major" else "minor") else "unknown";
                 try jw.write(.{ .type = "GC_PAUSE", .kind = kind, .reason = pause.reason.label() });
-            } else {
+            } else if (m.category == .gc) {
                 try jw.write(.{ .type = "GC_PHASE" });
+            } else {
+                try jw.write(.{ .type = "THREAD_STATE" });
             }
         }
         try jw.endArray();
@@ -694,9 +817,13 @@ const Firefox = struct {
         for (markers.items) |m| try jw.write(m.end);
         try jw.endArray();
         try jw.objectField("phase");
-        try repeat(jw, markers.items.len, marker_interval);
+        try jw.beginArray();
+        for (markers.items) |m| try jw.write(if (m.end == null) marker_instant else marker_interval);
+        try jw.endArray();
         try jw.objectField("category");
-        try repeat(jw, markers.items.len, @backingInt(Category.gc));
+        try jw.beginArray();
+        for (markers.items) |m| try jw.write(@backingInt(m.category));
+        try jw.endArray();
         try jw.objectField("length");
         try jw.write(markers.items.len);
         try jw.endObject();
@@ -838,7 +965,8 @@ fn tableRule(w: *std.Io.Writer, name_width: usize, bar_width: usize) !void {
 /// An empty JSON array. (An empty `[]const u8` would write `""`.)
 const empty: []const u32 = &.{};
 
-const marker_interval = 1;
+const marker_instant: u8 = 0;
+const marker_interval: u8 = 1;
 
 fn writeCategories(jw: *std.json.Stringify, cats: []const Category) !void {
     try jw.beginArray();
@@ -1069,4 +1197,63 @@ test "the Firefox profile marks every collection, with its kind, reason and phas
     }
     // The collector may add collections of its own, but not lose these.
     try testing.expectEqual(3, requested);
+}
+
+test "the Firefox profile marks each thread's scheduling states as they happened" {
+    const mem = testing.allocator;
+    const proc = try Process.init(mem);
+    defer proc.deinit(mem);
+
+    const json = try proc.evalString(mem,
+        \\ZRuby::Profiler.run(interval: 500) { Thread.new { sleep 0.01 }.join }
+    );
+
+    const Profile = struct {
+        meta: struct { markerSchema: []const struct { name: []const u8 } },
+        threads: []const struct {
+            isMainThread: bool,
+            stringArray: []const []const u8,
+            markers: struct {
+                data: []const struct { type: []const u8 },
+                name: []const u32,
+                startTime: []const f64,
+                endTime: []const ?f64,
+                phase: []const u8,
+            },
+        },
+    };
+    const parsed = try std.json.parseFromSlice(Profile, mem, json.cast(RString).slice(), .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    const p = parsed.value;
+    try testing.expectEqualStrings("THREAD_STATE", p.meta.markerSchema[2].name);
+    try testing.expectEqual(2, p.threads.len);
+
+    // Joined before it ran, slept, woke, finished. The main thread was running when
+    // the profile began, blocked on the join, and ran again once it ended.
+    const expected = [_]struct { main: bool, names: []const []const u8 }{
+        .{ .main = false, .names = &.{ "Started", "Ready", "Running", "Sleeping", "Ready", "Running", "Exited" } },
+        .{ .main = true, .names = &.{ "Running", "Blocked", "Ready", "Running" } },
+    };
+    for (expected) |want| {
+        for (p.threads) |t| {
+            if (t.isMainThread != want.main) continue;
+            const m = t.markers;
+            var names: std.ArrayList([]const u8) = .empty;
+            defer names.deinit(mem);
+            var last_end: ?f64 = null;
+            for (m.data, m.name, m.startTime, m.endTime, m.phase) |d, name, start, end, phase| {
+                if (!std.mem.eql(u8, d.type, "THREAD_STATE")) continue;
+                const s = t.stringArray[name];
+                try names.append(mem, s);
+                const instant = std.mem.eql(u8, s, "Started") or std.mem.eql(u8, s, "Exited");
+                try testing.expectEqual(instant, end == null);
+                try testing.expectEqual(if (instant) marker_instant else marker_interval, phase);
+                // One state ends exactly where the next begins.
+                if (last_end) |e| try testing.expectEqual(e, start);
+                last_end = end orelse start;
+            }
+            try testing.expectEqual(want.names.len, names.items.len);
+            for (want.names, names.items) |w, got| try testing.expectEqualStrings(w, got);
+        }
+    }
 }

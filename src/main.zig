@@ -30,6 +30,7 @@ const load = @import("load.zig");
 const symbol = @import("symbol.zig");
 const SymbolTable = symbol.SymbolTable;
 const Profiler = @import("profiler.zig").Profiler;
+const profile_server = @import("utils/profile_server.zig");
 const fmt = @import("fmt/fmt.zig");
 
 const SubCommands = enum {
@@ -441,6 +442,7 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
         \\
     ++ (if (profile)
         \\-o, --out <str>  Write a Firefox Profiler profile here instead of printing a table.
+        \\--open           Serve the profile to the Firefox Profiler and open it in your browser (Ctrl-C to stop).
         \\-i, --interval <usize> Microseconds between samples (default 1000).
         \\-n, --top <usize> Rows in the printed table (default 20).
         \\
@@ -635,16 +637,35 @@ fn runMain(io: std.Io, gpa: std.mem.Allocator, environ: std.process.Environ, ite
 
     if (profile) {
         profiler.stop();
-        if (res.args.out) |path| {
-            try writeProfile(io, profiler, path);
-        } else {
-            try printTop(io, profiler, res.args.top orelse 20);
-        }
+        if (res.args.out) |path| try writeProfile(io, profiler, path);
+        if (res.args.out == null and res.args.open == 0) try printTop(io, profiler, res.args.top orelse 20);
     }
 
     if (e.raised) e.print(&e.rt.?.symbols, failure.get());
     if (!handlers_ok and !e.reported) e.status = 1;
+    // Last, since it serves until Ctrl-C ends the process.
+    if (profile and res.args.open != 0) try openProfile(io, gpa, profiler);
     if (e.status != 0) std.process.exit(e.status);
+}
+
+fn warnProfileGaps(profiler: *Profiler) void {
+    if (profiler.failed) |err| {
+        std.log.warn("profiler stopped early: {s}", .{@errorName(err)});
+    }
+    if (profiler.dropped_samples != 0) {
+        std.log.warn("{d} samples dropped: the interpreter did not answer the signal in time", .{profiler.dropped_samples});
+    }
+    if (profiler.dropped_events != 0) {
+        std.log.warn("{d} thread events dropped: out of memory", .{profiler.dropped_events});
+    }
+}
+
+fn openProfile(io: std.Io, gpa: std.mem.Allocator, profiler: *Profiler) !void {
+    warnProfileGaps(profiler);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try profiler.writeJson(&out.writer);
+    try profile_server.serve(io, gpa, out.written());
 }
 
 /// The hot-methods table, on stderr so it stays out of the program's own output.
@@ -659,12 +680,7 @@ fn printTop(io: std.Io, profiler: *Profiler, rows: usize) !void {
 }
 
 fn writeProfile(io: std.Io, profiler: *Profiler, path: []const u8) !void {
-    if (profiler.failed) |err| {
-        std.log.warn("profiler stopped early: {s}", .{@errorName(err)});
-    }
-    if (profiler.dropped_samples != 0) {
-        std.log.warn("{d} samples dropped: the interpreter did not answer the signal in time", .{profiler.dropped_samples});
-    }
+    warnProfileGaps(profiler);
     const file = try std.Io.Dir.cwd().createFile(io, path, .{});
     defer file.close(io);
     var buf: [64 * 1024]u8 = undefined;
@@ -762,6 +778,7 @@ test {
     _ = @import("errno.zig");
     _ = @import("dir.zig");
     _ = @import("blocking.zig");
+    _ = @import("utils/profile_server.zig");
     _ = @import("utils/parcopy.zig");
     _ = @import("backends/regalloc.zig");
     _ = @import("backends/vm/lir.zig");

@@ -103,6 +103,7 @@ pub const Scheduler = struct {
         ts.serial = self.next_serial;
         self.next_serial += 1;
         self.link(ts);
+        if (rt.profiler) |p| p.threadStarted(ts.serial);
         return ts;
     }
 
@@ -159,7 +160,7 @@ pub const Scheduler = struct {
     /// freed by the time this returns; its outcome is on its `Thread`.
     pub fn waitFor(self: *Scheduler, target: *ThreadState, deadline: ?u64) void {
         const me = self.current;
-        me.status = .blocked;
+        me.setStatus(.blocked);
         me.waiting_on = target;
         if (deadline) |d| self.armDeadline(me, d);
         self.yieldToSched();
@@ -176,7 +177,7 @@ pub const Scheduler = struct {
     /// they were waiting for.
     pub fn parkOnKey(self: *Scheduler, key: u64) void {
         const me = self.current;
-        me.status = .blocked;
+        me.setStatus(.blocked);
         me.waiting_key = key;
         me.wait_seq = self.next_wait_seq;
         self.next_wait_seq += 1;
@@ -207,7 +208,7 @@ pub const Scheduler = struct {
     /// when null. A trap can wake the main thread early, so the caller checks the time.
     pub fn sleepUntil(self: *Scheduler, deadline: ?u64) void {
         const me = self.current;
-        me.status = .sleeping;
+        me.setStatus(.sleeping);
         self.armDeadline(me, deadline orelse forever);
         self.yieldToSched();
     }
@@ -225,7 +226,7 @@ pub const Scheduler = struct {
             .blocked, .sleeping => self.unpark(t),
             .io_wait => if (t.interruptible) {
                 self.reactor.cancel(t);
-                t.status = .runnable;
+                t.setStatus(.runnable);
             } else if (t.blocking_job) |job| {
                 self.blocking.interrupt(job);
             },
@@ -242,7 +243,7 @@ pub const Scheduler = struct {
         }
         t.waiting_on = null;
         t.waiting_key = 0;
-        t.status = .runnable;
+        t.setStatus(.runnable);
     }
 
     /// Wake the threads whose deadline is due. Returns the nearest deadline still to come.
@@ -264,7 +265,7 @@ pub const Scheduler = struct {
 
     /// Yield the current thread, letting another runnable thread run before we resume.
     pub fn pass(self: *Scheduler) void {
-        self.current.status = .runnable;
+        self.current.setStatus(.runnable);
         self.yieldToSched();
     }
 
@@ -277,7 +278,7 @@ pub const Scheduler = struct {
     pub fn parkOnFd(self: *Scheduler, fd: i32, wants: Wants) !void {
         const me = self.current;
         if (!try self.reactor.register(me.vm.rt.mem, fd, wants, me)) return;
-        me.status = .io_wait;
+        me.setStatus(.io_wait);
         self.yieldToSched();
     }
 
@@ -294,7 +295,7 @@ pub const Scheduler = struct {
         job.waiter = me;
         self.blocking.submit(job, &self.reactor) catch return job.run(job);
         me.blocking_job = job;
-        me.status = .io_wait;
+        me.setStatus(.io_wait);
         self.yieldToSched();
         me.blocking_job = null;
     }
@@ -314,7 +315,7 @@ pub const Scheduler = struct {
         switch (main.status) {
             .io_wait => if (main.interruptible) {
                 self.reactor.cancel(main);
-                main.status = .runnable;
+                main.setStatus(.runnable);
             } else if (main.blocking_job) |job| {
                 self.blocking.interrupt(job);
             },
@@ -339,7 +340,7 @@ pub const Scheduler = struct {
     pub fn parkOnExit(self: *Scheduler, pid: std.c.pid_t) !void {
         const me = self.current;
         if (!try self.reactor.registerExit(me.vm.rt.mem, pid, me)) return;
-        me.status = .io_wait;
+        me.setStatus(.io_wait);
         self.yieldToSched();
     }
 
@@ -367,7 +368,7 @@ pub const Scheduler = struct {
         // A thread that ends holding Mutexes lets them go, so their waiters can run.
         _ = rt.callRuby(ts.rthread, "release_mutexes", &.{}) catch {};
         ts.rthread.cast(RThread).done = true;
-        ts.status = .finished;
+        ts.setStatus(.finished);
         sched.wake(ts);
         // `schedLoop` frees this thread, stacks and all, once it is off them.
         coroutine.transfer(&ts.fiber.context, &sched.sched_context);
@@ -448,7 +449,7 @@ pub const Scheduler = struct {
             }
             const t = next.?;
             self.current = t;
-            t.status = .running;
+            t.setStatus(.running);
             t.vm.ec = t.ec();
             t.rt.current_thread = t.rthread;
             // Runs `t` until it yields back here (pass/join/finish).

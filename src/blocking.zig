@@ -163,7 +163,7 @@ pub const Blocking = struct {
         var job = self.done.swap(null, .acquire);
         while (job) |j| {
             job = j.next;
-            j.waiter.status = .runnable;
+            j.waiter.setStatus(.runnable);
             self.pending -= 1;
         }
     }

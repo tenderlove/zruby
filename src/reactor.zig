@@ -105,7 +105,7 @@ pub const Reactor = struct {
         if (wakeup) self.drainWakeup();
 
         for (ready[0..n]) |ts| {
-            ts.status = .runnable;
+            ts.setStatus(.runnable);
             ts.waiting_fd = -1;
             ts.interruptible = false;
             self.parked -= 1;
