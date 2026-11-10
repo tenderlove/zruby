@@ -10,11 +10,14 @@ class Hash
 
   alias length size
 
+  # @frozen
   #: () -> bool
   def empty?
     size.equal? 0
   end
 
+  # @frozen
+  #: (untyped key, ?untyped default) ?{ (untyped) -> untyped } -> untyped
   def fetch key, *default
     if default.length > 1
       raise ArgumentError, "wrong number of arguments (given #{default.length + 1}, expected 1..2)"
@@ -38,6 +41,7 @@ class Hash
   # two values, anything else gets one `[key, value]`, decided from an arity the
   # VM is already reading. Asking here instead would put a second copy of that
   # rule in Ruby, and a branch an inliner would have to fold back out.
+  # @frozen
   #: () ?{ (untyped, untyped) -> void } -> (Hash | Enumerator)
   def each
     return to_enum(:each) { size } unless block_given?
@@ -54,6 +58,7 @@ class Hash
     self
   end
 
+  # @frozen
   #: () ?{ (untyped, untyped) -> untyped } -> (Hash | Enumerator)
   def select
     return to_enum(:select) { size } unless block_given?
@@ -64,6 +69,7 @@ class Hash
   end
   alias filter select
 
+  # @frozen
   #: () ?{ (untyped, untyped) -> untyped } -> (Hash | Enumerator)
   def reject
     return to_enum(:reject) { size } unless block_given?
@@ -73,6 +79,7 @@ class Hash
     out
   end
 
+  # @frozen
   #: () -> String
   def inspect
     return "{}" if size.equal? 0
@@ -99,6 +106,7 @@ class Hash
 
   alias to_s inspect
 
+  # @frozen
   #: (*untyped) ?{ (untyped, untyped, untyped) -> untyped } -> Hash
   def merge! *others
     # CRuby checks the receiver before it looks at the arguments, so a frozen
@@ -119,6 +127,7 @@ class Hash
 
   alias update merge!
 
+  # @frozen
   #: (*untyped) ?{ (untyped, untyped, untyped) -> untyped } -> Hash
   def merge(...)
     Primitive.rb_hash_dup(self).merge!(...)
@@ -126,6 +135,7 @@ class Hash
 
   private
 
+  # @frozen
   #: (untyped) -> Hash
   def coerce_to_hash other
     return other if other.is_a?(Hash)

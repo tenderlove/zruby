@@ -284,16 +284,16 @@ pub const RArray = struct {
 
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineAllocFunc(rt.cArray, arrayAlloc);
-        try rt.defineMethod(rt.cArray, "length", arrayLength);
-        try rt.defineMethod(rt.cArray, "[]", arrayAref);
-        try rt.defineMethod(rt.cArray, "[]=", arraySet);
-        try rt.defineMethod(rt.cArray, "<<", arrayPush);
-        try rt.defineMethod(rt.cArray, "dup", arrayDup);
-        try rt.defineMethod(rt.cArray, "pop", arrayPop);
-        try rt.defineMethod(rt.cArray, "shift", arrayShift);
-        try rt.defineMethod(rt.cArray, "unshift", arrayUnshift);
-        try rt.defineMethod(rt.cArray, "delete", arrayDelete);
-        try rt.defineMethod(rt.cArray, "include?", arrayIncludes);
+        try rt.defineFrozenMethod(rt.cArray, "length", arrayLength);
+        try rt.defineFrozenMethod(rt.cArray, "[]", arrayAref);
+        try rt.defineFrozenMethod(rt.cArray, "[]=", arraySet);
+        try rt.defineFrozenMethod(rt.cArray, "<<", arrayPush);
+        try rt.defineFrozenMethod(rt.cArray, "dup", arrayDup);
+        try rt.defineFrozenMethod(rt.cArray, "pop", arrayPop);
+        try rt.defineFrozenMethod(rt.cArray, "shift", arrayShift);
+        try rt.defineFrozenMethod(rt.cArray, "unshift", arrayUnshift);
+        try rt.defineFrozenMethod(rt.cArray, "delete", arrayDelete);
+        try rt.defineFrozenMethod(rt.cArray, "include?", arrayIncludes);
     }
 
     pub fn init(rt: *Runtime, cap: usize, class: Value) !Value {

@@ -4287,41 +4287,40 @@ inline fn opOf(word: u64) Op {
 /// allocation. `consts` therefore stores a *description* of each entry — an immediate,
 /// or the borrowed bytes of a string literal — and publishing is where the strings
 /// become cells.
-/// A pooled call site: the packed fields plus, for a keyword site, the interned
-/// sorted keyword names. `kw_names` is allocated from the pools' allocator and freed
-/// with the pool; publish copies the names into a heap `RCallInfo`.
-const CallInfoEntry = struct {
-    info: CallInfo,
-    kw_names: []const SymbolId = &.{},
+/// A pooled call site: the call's name, argument count, and flags, plus the sorted
+/// keyword names for a keyword site.
+pub const CallInfoEntry = struct {
+    name: []const u8,
+    argc: u16,
+    flags: CallInfo.Flags,
+    kw_names: []const []const u8 = &.{},
 };
+
+fn kwNamesEql(a: []const []const u8, b: []const []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| {
+        if (!std.mem.eql(u8, x, y)) return false;
+    }
+    return true;
+}
 
 const Pools = struct {
     mem: std.mem.Allocator,
-    rt: *Runtime,
-    /// Whether a call naming a builtin binds to it at encode time. Off for builtins
-    /// themselves and during boot.
-    bind_simple: bool = false,
     pairs: std.ArrayList(Pair) = .empty,
     consts: std.ArrayList(lir.Immediate) = .empty,
-    symbols: std.ArrayList(SymbolId) = .empty,
+    symbols: std.ArrayList([]const u8) = .empty,
     call_infos: std.ArrayList(CallInfoEntry) = .empty,
 
     const Pair = struct { class: []const u8, name: []const u8, simple: ?u8, k: u16 };
 
-    fn init(mem: std.mem.Allocator, rt: *Runtime) Pools {
-        return .{
-            .mem = mem,
-            .rt = rt,
-        };
+    fn init(mem: std.mem.Allocator) Pools {
+        return .{ .mem = mem };
     }
 
     fn deinit(self: *Pools) void {
         self.pairs.deinit(self.mem);
         self.consts.deinit(self.mem);
         self.symbols.deinit(self.mem);
-        for (self.call_infos.items) |entry| {
-            if (entry.kw_names.len > 0) self.mem.free(entry.kw_names);
-        }
         self.call_infos.deinit(self.mem);
     }
 
@@ -4352,68 +4351,52 @@ const Pools = struct {
         return k;
     }
 
-    fn isSimpleCall(self: *Pools, x: anytype) bool {
+    fn isSimpleCall(x: anytype) bool {
         if (x.has_block or x.super or x.has_splat or x.has_forward or x.has_kwsplat or
             x.kw_names.len != 0 or x.argc > lir.max_args) return false;
-        if (x.final != null) return x.simple;
-        if (!self.bind_simple) return false;
-        const class_name = x.static orelse return false;
-        const rt = self.rt;
-        const class = rt.lookupConstant(class_name) orelse return false;
-        const id = rt.isInterned(x.name) orelse return false;
-        const found = rt.findInstanceMethod(class, id) orelse return false;
-        const method = rt.resolveZSuper(class, found) orelse return false;
-        return method.cast(RMethod).builtin and takesExactly(method, x.argc - 1);
+        return x.simple;
     }
 
-    /// Deduped by id, not by bytes: interning already collapsed the names, so two
-    /// spellings of the same method cannot reach this list as different entries.
     fn symbolIndex(self: *Pools, name: []const u8) !u16 {
-        const id = try self.intern(name);
         for (self.symbols.items, 0..) |s, i| {
-            if (s == id) return @intCast(i);
+            if (std.mem.eql(u8, s, name)) return @intCast(i);
         }
         if (self.symbols.items.len == std.math.maxInt(u16)) return error.TooManySymbols;
-        try self.symbols.append(self.mem, id);
+        try self.symbols.append(self.mem, name);
         return @intCast(self.symbols.items.len - 1);
     }
 
-    /// Intern the call's name, pack its static metadata into one `CallInfo`, and return
-    /// its index — deduped by content, since two call sites that agree on name, argc, and
-    /// flags can share one entry (and, later, one call cache).
+    /// Pack the call's static metadata into one `CallInfoEntry` and return its index —
+    /// deduped by content, since two call sites that agree on name, argc, and flags can
+    /// share one entry (and, later, one call cache).
     fn callInfoIndex(self: *Pools, call: @FieldType(lir.LirInsn, "call")) !u16 {
         const kw_names = call.kw_names;
-        // Intern the keyword names into `SymbolId`s once; they are already sorted by the
-        // compiler, so the boundary can compare them against the callee's list directly.
-        const kw_ids: []const SymbolId = if (kw_names.len == 0) &.{} else blk: {
-            const ids = try self.mem.alloc(SymbolId, kw_names.len);
-            for (kw_names, ids) |n, *slot| slot.* = try self.intern(n);
-            break :blk ids;
-        };
-        const info: CallInfo = .{
-            .name = try self.intern(call.name),
-            .argc = call.argc,
-            .flags = .{
-                .has_block = call.has_block,
-                .self_call = call.self_call,
-                .is_super = call.super,
-                .has_splat = call.has_splat,
-                .has_forward = call.has_forward,
-                .has_kwsplat = call.has_kwsplat,
-                .dispatch = call.dispatch,
-                .has_kw = kw_names.len > 0,
-            },
+        const flags: CallInfo.Flags = .{
+            .has_block = call.has_block,
+            .self_call = call.self_call,
+            .is_super = call.super,
+            .has_splat = call.has_splat,
+            .has_forward = call.has_forward,
+            .has_kwsplat = call.has_kwsplat,
+            .dispatch = call.dispatch,
+            .has_kw = kw_names.len > 0,
         };
         for (self.call_infos.items, 0..) |entry, i| {
-            if (@as(u56, @bitCast(entry.info)) == @as(u56, @bitCast(info)) and
-                std.mem.eql(SymbolId, entry.kw_names, kw_ids))
+            if (entry.argc == call.argc and
+                @as(u8, @bitCast(entry.flags)) == @as(u8, @bitCast(flags)) and
+                std.mem.eql(u8, entry.name, call.name) and
+                kwNamesEql(entry.kw_names, kw_names))
             {
-                if (kw_ids.len > 0) self.mem.free(kw_ids);
                 return @intCast(i);
             }
         }
         if (self.call_infos.items.len == std.math.maxInt(u16)) return error.TooManyCallInfos;
-        try self.call_infos.append(self.mem, .{ .info = info, .kw_names = kw_ids });
+        try self.call_infos.append(self.mem, .{
+            .name = call.name,
+            .argc = call.argc,
+            .flags = flags,
+            .kw_names = kw_names,
+        });
         return @intCast(self.call_infos.items.len - 1);
     }
 
@@ -4431,10 +4414,6 @@ const Pools = struct {
         if (t == lir.unresolved) return error.InvalidTarget;
         if (t > std.math.maxInt(u16)) return error.TargetOutOfRange;
         return @intCast(t);
-    }
-
-    fn intern(self: *Pools, string: []const u8) !SymbolId {
-        return self.rt.intern(string);
     }
 
     fn encodeInsn(p: *Pools, insn: lir.LirInsn) !u64 {
@@ -4669,8 +4648,8 @@ const Pools = struct {
             .call => |x| @bitCast(Call{
                 .op = if (x.static != null) .callstatic else if (x.final != null) .callfinal else .call,
                 .ci = try p.callInfoIndex(x),
-                .k = if (x.static orelse x.final) |class| try p.staticIndex(class, x.name, if (p.isSimpleCall(x)) x.argc else null) else 0,
-                .simple = p.isSimpleCall(x),
+                .k = if (x.static orelse x.final) |class| try p.staticIndex(class, x.name, if (Pools.isSimpleCall(x)) x.argc else null) else 0,
+                .simple = Pools.isSimpleCall(x),
                 .saved = x.saved,
             }),
             .ldrlayout => |x| @bitCast(ParamLayout{ .op = .ldrlayout, .dst = try p.reg(x.dst) }),
@@ -4868,6 +4847,12 @@ pub fn takesExactly(method: Value, given: usize) bool {
         !a.forwards and a.keywords() == 0 and !a.kw_rest;
 }
 
+fn canBeSimple(info: CallInfo) bool {
+    return !info.flags.has_block and !info.flags.is_super and !info.flags.has_splat and
+        !info.flags.has_forward and !info.flags.has_kwsplat and !info.flags.has_kw and
+        info.argc <= lir.max_args;
+}
+
 /// Bind each `callstatic` in `iseq` and the sequences nested in it to the method its
 /// class defines now. The words are the relocation table: a `callstatic`'s `k` names a
 /// pair of slots holding the class's path and the method's name, as Symbols, until this
@@ -4876,20 +4861,283 @@ pub fn takesExactly(method: Value, given: usize) bool {
 /// NoMethodError. Allocates nothing.
 pub fn link(rt: *Runtime, iseq: *RISeq) void {
     const consts = iseq.constSlice();
-    for (iseq.insns()) |word| {
-        if (opOf(word) != .callstatic) continue;
-        const x: Call = @bitCast(word);
+    const cis = iseq.callInfoSlice();
+    for (iseq.insns()) |*word| {
+        if (opOf(word.*) != .callstatic) continue;
+        var x: Call = @bitCast(word.*);
         const class_slot = &consts[x.k];
         const method_slot = &consts[x.k + 1];
-        if (!method_slot.isSymbol()) continue;
-        if (class_slot.isSymbol()) rt.heap.writeRef(iseq.consts, class_slot, rt.resolveConstant(rt.id2name(class_slot.toSymbolId())));
-        const class = class_slot.*;
-        const found = rt.findInstanceMethod(class, method_slot.toSymbolId()) orelse Value.qnil;
-        const method = if (found.isNil()) found else rt.resolveZSuper(class, found) orelse Value.qnil;
-        if (!iseq.trusted and (method.isNil() or !method.cast(RMethod).builtin)) continue;
-        rt.heap.writeRef(iseq.consts, method_slot, method);
+        if (method_slot.isSymbol()) {
+            if (class_slot.isSymbol()) rt.heap.writeRef(iseq.consts, class_slot, rt.resolveConstant(rt.id2name(class_slot.toSymbolId())));
+            const class = class_slot.*;
+            const found = rt.findInstanceMethod(class, method_slot.toSymbolId()) orelse Value.qnil;
+            const method = if (found.isNil()) found else rt.resolveZSuper(class, found) orelse Value.qnil;
+            if (!iseq.trusted and (method.isNil() or !method.cast(RMethod).builtin)) continue;
+            rt.heap.writeRef(iseq.consts, method_slot, method);
+        }
+        if (!iseq.trusted) {
+            const info = CallInfo.fromValue(cis[x.ci]);
+            if (canBeSimple(info) and takesExactly(method_slot.*, info.argc - 1)) {
+                x.simple = true;
+                word.* = @bitCast(x);
+            }
+        }
     }
     for (iseq.childSlice()) |child| link(rt, child.cast(RISeq));
+}
+
+/// A compiled instruction sequence before it is materialized on a `Runtime`:
+/// encoded 64-bit instruction words, catch and line tables, and un-interned
+/// symbol/constant/call-info pools.
+pub const EncodedISeq = struct {
+    name: []const u8,
+    words: []const u64,
+    consts: []const lir.Immediate = &.{},
+    children: []const EncodedISeq = &.{},
+    symbols: []const []const u8 = &.{},
+    catches: []const CatchEntry = &.{},
+    call_infos: []const CallInfoEntry = &.{},
+    kw_names: []const []const u8 = &.{},
+    locals: []const []const u8 = &.{},
+    locals_in_env: bool = false,
+    origins: Origins = .{},
+    meta: Meta = .{},
+};
+
+fn dupeStrings(alloc: std.mem.Allocator, list: []const []const u8) ![]const []const u8 {
+    if (list.len == 0) return &.{};
+    const out = try alloc.alloc([]const u8, list.len);
+    for (list, out) |s, *slot| slot.* = try alloc.dupe(u8, s);
+    return out;
+}
+
+fn dupeImmediate(alloc: std.mem.Allocator, imm: lir.Immediate) !lir.Immediate {
+    return switch (imm) {
+        .imm, .float, .encoding => imm,
+        .str => |x| .{ .str = .{ .bytes = try alloc.dupe(u8, x.bytes), .enc = x.enc } },
+        .big => |x| .{ .big = .{ .digits = try alloc.dupe(u64, x.digits), .negative = x.negative } },
+        .regexp => |x| .{ .regexp = .{ .bytes = try alloc.dupe(u8, x.bytes), .enc = x.enc, .options = x.options } },
+        .class => |s| .{ .class = try alloc.dupe(u8, s) },
+        .method => |s| .{ .method = try alloc.dupe(u8, s) },
+    };
+}
+
+/// Lower `func` and every function nested in it into a `Runtime`-free `EncodedISeq`.
+/// All slices in the returned tree are allocated from `alloc` (intended to be an arena)
+/// and outlive `func`.
+pub fn compileISeq(alloc: std.mem.Allocator, func: *Function, regs: usize) !EncodedISeq {
+    const children = if (func.children.len == 0)
+        &[_]EncodedISeq{}
+    else blk: {
+        const list = try alloc.alloc(EncodedISeq, func.children.len);
+        for (func.children, list) |child, *slot| {
+            slot.* = try compileISeq(alloc, child, regs);
+        }
+        break :blk list;
+    };
+
+    var scratch_arena: std.heap.ArenaAllocator = .init(alloc);
+    defer scratch_arena.deinit();
+    const scratch = scratch_arena.allocator();
+    const compiled = try lir.compileWithRegs(scratch, func, regs);
+
+    return encodeAssembly(alloc, .{
+        .name = func.getName(),
+        .insns = compiled.insns,
+        .catches = compiled.catches,
+        .origin_ids = compiled.origins,
+        .origin_table = func.origins,
+        .kw_names = func.kw_names,
+        .locals = func.locals,
+        .locals_in_env = func.locals_in_env,
+        .children = children,
+        .meta = .{
+            .arity = func.arity,
+            .trusted = func.trusted,
+            .sealed = func.sealed,
+            .lock = func.lock,
+            .self_types = func.self_types,
+            .locals_escape = func.locals_escape,
+            .is_method = func.is_method,
+        },
+    });
+}
+
+/// Encode an `Assembly` into a self-contained, `Runtime`-free `EncodedISeq` in `alloc`.
+pub fn encodeAssembly(alloc: std.mem.Allocator, spec: Assembly) !EncodedISeq {
+    const insns = spec.insns;
+
+    var origins: OriginBuilder = .{ .mem = alloc, .table = spec.origin_table };
+    for (spec.origin_ids, 0..) |origin, pc| {
+        try origins.record(@intCast(pc), origin);
+    }
+
+    var pools = Pools.init(alloc);
+    defer pools.deinit();
+
+    const words = try alloc.alloc(u64, insns.len);
+    for (insns, words) |insn, *slot| slot.* = try pools.encodeInsn(insn);
+
+    const consts = if (pools.consts.items.len == 0) &[_]lir.Immediate{} else blk: {
+        const out = try alloc.alloc(lir.Immediate, pools.consts.items.len);
+        for (pools.consts.items, out) |c, *slot| slot.* = try dupeImmediate(alloc, c);
+        break :blk out;
+    };
+
+    const call_infos = if (pools.call_infos.items.len == 0) &[_]CallInfoEntry{} else blk: {
+        const out = try alloc.alloc(CallInfoEntry, pools.call_infos.items.len);
+        for (pools.call_infos.items, out) |ci, *slot| slot.* = .{
+            .name = try alloc.dupe(u8, ci.name),
+            .argc = ci.argc,
+            .flags = ci.flags,
+            .kw_names = try dupeStrings(alloc, ci.kw_names),
+        };
+        break :blk out;
+    };
+
+    const reg = origins.regions();
+    const owned_origins: Origins = .{
+        .path = if (reg.path.len == 0) "" else try alloc.dupe(u8, reg.path),
+        .program = reg.program,
+        .node_program = reg.node_program,
+    };
+
+    return .{
+        .name = try alloc.dupe(u8, spec.name),
+        .words = words,
+        .consts = consts,
+        .children = spec.children,
+        .symbols = try dupeStrings(alloc, pools.symbols.items),
+        .catches = if (spec.catches.len == 0) &.{} else try alloc.dupe(CatchEntry, spec.catches),
+        .call_infos = call_infos,
+        .kw_names = try dupeStrings(alloc, spec.kw_names),
+        .locals = try dupeStrings(alloc, spec.locals),
+        .locals_in_env = spec.locals_in_env,
+        .origins = owned_origins,
+        .meta = spec.meta,
+    };
+}
+
+/// Materialize an `EncodedISeq` and its children into heap `RISeq` cells on `rt`.
+pub fn loadISeq(mem: std.mem.Allocator, rt: *Runtime, encoded: EncodedISeq) !Value {
+    return loadISeqWithRegs(mem, rt, encoded, lir.num_regs);
+}
+
+pub fn loadISeqWithRegs(mem: std.mem.Allocator, rt: *Runtime, encoded: EncodedISeq, regs: usize) !Value {
+    const iseq = try loadISeqOnce(mem, rt, encoded);
+    if (!build_options.lift_round_trip) return iseq;
+    return try roundTrip(mem, rt, iseq, regs);
+}
+
+fn loadISeqOnce(mem: std.mem.Allocator, rt: *Runtime, encoded: EncodedISeq) !Value {
+    const scope = rt.newScope();
+    defer scope.release();
+
+    const children_ref = scope.holdRef(if (encoded.children.len == 0)
+        Value.absent
+    else
+        try ArrayBuffer.init(rt, encoded.children.len));
+    for (encoded.children) |child| {
+        const child_iseq = try loadISeqOnce(mem, rt, child);
+        children_ref.get().cast(ArrayBuffer).push(rt.heap, child_iseq);
+    }
+
+    // A string literal becomes its `RString` only once there is a rooted buffer to put
+    // it in, so a fresh string is never left unrooted across the following allocation.
+    // Frozen, and one cell per distinct literal: `ldrimm` hands out the pool's own
+    // object, so nothing may mutate it.
+    const consts_ref = scope.holdRef(if (encoded.consts.len == 0)
+        Value.absent
+    else
+        try ArrayBuffer.init(rt, encoded.consts.len));
+    for (encoded.consts) |k| {
+        const val = switch (k) {
+            .imm => |v| v,
+            .str => |x| try rt.newFrozenStringIn(x.bytes, x.enc),
+            .big => |x| try RBignum.fromDigits(rt, x.digits, x.negative),
+            .float => |d| try RFloat.init(rt, d),
+            .encoding => |e| encoding.REncoding.of(rt, e),
+            // Compiled here, once: a literal is the same `Regexp` object on
+            // every evaluation, and a pattern Onigmo rejects raises now.
+            .regexp => |x| try RRegexp.init(rt, try rt.newFrozenStringIn(x.bytes, x.enc), x.options),
+            .class => |name| Value.fromSymbolId(try rt.intern(name)),
+            .method => |name| Value.fromSymbolId(try rt.intern(name)),
+        };
+        consts_ref.get().cast(ArrayBuffer).push(rt.heap, val);
+    }
+
+    // A plain site packs into an immediate; a keyword site's names don't fit one, so it
+    // gets a heap `RCallInfo` allocated here (into the rooted buffer) the way `consts`
+    // allocates its `RString`s. The buffer is preallocated to the exact length, so each
+    // `push` is a pure store — no allocation can move `RCallInfo` between build and push.
+    const call_infos_ref = scope.holdRef(if (encoded.call_infos.len == 0)
+        Value.absent
+    else
+        try ArrayBuffer.init(rt, encoded.call_infos.len));
+    for (encoded.call_infos) |entry| {
+        const info: CallInfo = .{
+            .name = try rt.intern(entry.name),
+            .argc = entry.argc,
+            .flags = entry.flags,
+        };
+        const val = if (entry.kw_names.len == 0)
+            info.toValue()
+        else blk: {
+            const kw_ids = try mem.alloc(SymbolId, entry.kw_names.len);
+            defer mem.free(kw_ids);
+            for (entry.kw_names, kw_ids) |n, *slot| slot.* = try rt.intern(n);
+            break :blk try RCallInfo.init(rt.heap, info, kw_ids);
+        };
+        call_infos_ref.get().cast(ArrayBuffer).push(rt.heap, val);
+    }
+
+    // The callee side of keywords: this method's own declared keyword names, sorted, as
+    // a pool of symbol `Value`s the boundary reads to match a caller's keywords.
+    const kw_names_ref = scope.holdRef(if (encoded.kw_names.len == 0)
+        Value.absent
+    else
+        try ArrayBuffer.init(rt, encoded.kw_names.len));
+    for (encoded.kw_names) |n| {
+        kw_names_ref.get().cast(ArrayBuffer).push(rt.heap, Value.fromSymbolId(try rt.intern(n)));
+    }
+
+    const sym_ids = try mem.alloc(SymbolId, encoded.symbols.len);
+    defer mem.free(sym_ids);
+    for (encoded.symbols, sym_ids) |name, *slot| slot.* = try rt.intern(name);
+
+    // Interned into the sequence's own inline table, not into the symbol pool: the
+    // pool is indexed by instruction operands, and nothing names a local — the table
+    // is there to be read back, by a lift or a debugger.
+    const local_ids = try mem.alloc(SymbolId, encoded.locals.len);
+    defer mem.free(local_ids);
+    for (encoded.locals, local_ids) |name, *slot| slot.* = try rt.intern(name);
+
+    const name_id = try rt.intern(encoded.name);
+
+    return RISeq.init(
+        rt,
+        name_id,
+        encoded.words,
+        consts_ref.get(),
+        children_ref.get(),
+        sym_ids,
+        encoded.catches,
+        call_infos_ref.get(),
+        kw_names_ref.get(),
+        encoded.origins,
+        .{
+            .arity = encoded.meta.arity,
+            .trusted = encoded.meta.trusted,
+            .sealed = encoded.meta.sealed,
+            .lock = encoded.meta.lock,
+            .self_types = encoded.meta.self_types,
+            .locals = local_ids,
+            .locals_in_env = encoded.locals_in_env,
+            .locals_escape = encoded.meta.locals_escape,
+            .is_method = encoded.meta.is_method,
+        },
+        rt.cISeq,
+    );
 }
 
 /// Lower `func` and every function nested in it, and encode the result as an
@@ -4925,50 +5173,11 @@ fn roundTrip(mem: std.mem.Allocator, rt: *Runtime, iseq: Value, regs: usize) !Va
 }
 
 fn encodeOnce(mem: std.mem.Allocator, rt: *Runtime, func: *Function, regs: usize) !Value {
-    const scope = rt.newScope();
-    defer scope.release();
-
-    // Children first, and held for the rest of this call. Each recursion allocates, so a
-    // finished child sitting in a Zig local would not survive its next sibling; pushing
-    // into a buffer of known capacity costs one handle per level of *nesting* instead of
-    // one per child, which is the reason `children` is its own cell rather than inline.
-    const children_ref = scope.holdRef(if (func.children.len == 0)
-        Value.absent
-    else
-        try ArrayBuffer.init(rt, func.children.len));
-    for (func.children) |child| {
-        const child_iseq = try encodeOnce(mem, rt, child, regs);
-        // `.get()` re-derives the buffer, which the recursion above may have moved.
-        children_ref.get().cast(ArrayBuffer).push(rt.heap, child_iseq);
-    }
-
-    // Everything the back end allocates for this function, from intervals to the
-    // word list, dies with it, so it all comes from one arena freed at once.
     var arena: std.heap.ArenaAllocator = .init(mem);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const compiled = try lir.compileWithRegs(scratch, func, regs);
-
-    return assemble(scratch, rt, .{
-        .name = func.getName(),
-        .insns = compiled.insns,
-        .catches = compiled.catches,
-        .origin_ids = compiled.origins,
-        .origin_table = func.origins,
-        .kw_names = func.kw_names,
-        .locals = func.locals,
-        .locals_in_env = func.locals_in_env,
-        .children = children_ref,
-        .meta = .{
-            .arity = func.arity,
-            .trusted = func.trusted,
-            .sealed = func.sealed,
-            .lock = func.lock,
-            .self_types = func.self_types,
-            .locals_escape = func.locals_escape,
-            .is_method = func.is_method,
-        },
-    });
+    const encoded = try compileISeq(scratch, func, regs);
+    return loadISeqOnce(scratch, rt, encoded);
 }
 
 /// Everything an `RISeq` needs that is not the instructions themselves.
@@ -4982,7 +5191,7 @@ pub const Assembly = struct {
     /// Locals in declaration order, which is env-slot order.
     locals: []const []const u8 = &.{},
     locals_in_env: bool = false,
-    children: ?handle.Ref = null,
+    children: []const EncodedISeq = &.{},
     meta: Meta = .{},
 };
 
@@ -4994,112 +5203,11 @@ pub const Assembly = struct {
 /// back out through `toLir`, which is what holds the decoder to reading every field
 /// the encoder wrote.
 pub fn assemble(mem: std.mem.Allocator, rt: *Runtime, spec: Assembly) !Value {
-    const scope = rt.newScope();
-    defer scope.release();
-
-    const insns = spec.insns;
-
-    var origins: OriginBuilder = .{ .mem = mem, .table = spec.origin_table };
-    defer origins.deinit();
-
-    for (spec.origin_ids, 0..) |origin, pc| {
-        try origins.record(@intCast(pc), origin);
-    }
-
-    var pools = Pools.init(mem, rt);
-    defer pools.deinit();
-    // Boot can still redefine a builtin; afterwards they stay put.
-    if (!spec.meta.trusted and !rt.booting) pools.bind_simple = true;
-
-    var words: std.ArrayList(u64) = .empty;
-    defer words.deinit(mem);
-    try words.ensureTotalCapacityPrecise(mem, insns.len);
-    // Interning is the only allocation in here and it comes from `rt.mem`, not the GC
-    // heap, so nothing in this loop needs rooting.
-    for (insns) |insn| words.appendAssumeCapacity(try pools.encodeInsn(insn));
-
-    // A string literal becomes its `RString` only once there is a rooted buffer to put
-    // it in, so a fresh string is never left unrooted across the following allocation.
-    // Frozen, and one cell per distinct literal: `ldrimm` hands out the pool's own
-    // object, so nothing may mutate it.
-    const consts_ref = scope.holdRef(if (pools.consts.items.len == 0)
-        Value.absent
-    else
-        try ArrayBuffer.init(rt, pools.consts.items.len));
-    for (pools.consts.items) |k| {
-        const val = switch (k) {
-            .imm => |v| v,
-            .str => |x| try rt.newFrozenStringIn(x.bytes, x.enc),
-            .big => |x| try RBignum.fromDigits(rt, x.digits, x.negative),
-            .float => |d| try RFloat.init(rt, d),
-            .encoding => |e| encoding.REncoding.of(rt, e),
-            // Compiled here, once: a literal is the same `Regexp` object on
-            // every evaluation, and a pattern Onigmo rejects raises now.
-            .regexp => |x| try RRegexp.init(rt, try rt.newFrozenStringIn(x.bytes, x.enc), x.options),
-            .class => |name| Value.fromSymbolId(try rt.intern(name)),
-            .method => |name| Value.fromSymbolId(try rt.intern(name)),
-        };
-        consts_ref.get().cast(ArrayBuffer).push(rt.heap, val);
-    }
-
-    // A plain site packs into an immediate; a keyword site's names don't fit one, so it
-    // gets a heap `RCallInfo` allocated here (into the rooted buffer) the way `consts`
-    // allocates its `RString`s. The buffer is preallocated to the exact length, so each
-    // `push` is a pure store — no allocation can move `RCallInfo` between build and push.
-    const call_infos_ref = scope.holdRef(if (pools.call_infos.items.len == 0)
-        Value.absent
-    else
-        try ArrayBuffer.init(rt, pools.call_infos.items.len));
-    for (pools.call_infos.items) |entry| {
-        const val = if (entry.kw_names.len == 0)
-            entry.info.toValue()
-        else
-            try RCallInfo.init(rt.heap, entry.info, entry.kw_names);
-        call_infos_ref.get().cast(ArrayBuffer).push(rt.heap, val);
-    }
-
-    // The callee side of keywords: this method's own declared keyword names, sorted, as
-    // a pool of symbol `Value`s the boundary reads to match a caller's keywords.
-    const kw_names_ref = scope.holdRef(if (spec.kw_names.len == 0)
-        Value.absent
-    else
-        try ArrayBuffer.init(rt, spec.kw_names.len));
-    for (spec.kw_names) |n| {
-        kw_names_ref.get().cast(ArrayBuffer).push(rt.heap, Value.fromSymbolId(try rt.intern(n)));
-    }
-
-    // Interned into the sequence's own inline table, not into the symbol pool: the
-    // pool is indexed by instruction operands, and nothing names a local — the table
-    // is there to be read back, by a lift or a debugger.
-    const local_ids = try mem.alloc(SymbolId, spec.locals.len);
-    defer mem.free(local_ids);
-    for (spec.locals, local_ids) |name, *slot| slot.* = try rt.intern(name);
-
-    const iseq = try RISeq.init(
-        rt,
-        try rt.intern(spec.name),
-        words.items,
-        consts_ref.get(),
-        if (spec.children) |c| c.get() else Value.absent,
-        pools.symbols.items,
-        spec.catches,
-        call_infos_ref.get(),
-        kw_names_ref.get(),
-        origins.regions(),
-        .{
-            .arity = spec.meta.arity,
-            .trusted = spec.meta.trusted,
-            .sealed = spec.meta.sealed,
-            .lock = spec.meta.lock,
-            .self_types = spec.meta.self_types,
-            .locals = local_ids,
-            .locals_in_env = spec.locals_in_env,
-            .locals_escape = spec.meta.locals_escape,
-            .is_method = spec.meta.is_method,
-        },
-        rt.cISeq,
-    );
-    return iseq;
+    var arena: std.heap.ArenaAllocator = .init(mem);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const encoded = try encodeAssembly(scratch, spec);
+    return loadISeqOnce(scratch, rt, encoded);
 }
 
 // Build the program for reconstructing file and line information froma pc
@@ -5643,9 +5751,7 @@ test "every opcode round-trips its own fields" {
         },
     };
 
-    const vm = try Process.init(mem);
-    defer vm.deinit(mem);
-    var pools = Pools.init(mem, vm.runtime());
+    var pools = Pools.init(mem);
     defer pools.deinit();
 
     for (cases) |c| {
@@ -5945,9 +6051,7 @@ test "every instruction survives a trip through the ISeq" {
 test "the widest layout occupies the bits it claims to" {
     const mem = testing.allocator;
 
-    const vm = try Process.init(mem);
-    defer vm.deinit(mem);
-    var pools = Pools.init(mem, vm.runtime());
+    var pools = Pools.init(mem);
     defer pools.deinit();
 
     // Against a literal word, which is the only thing that pins the *layout*. Every
@@ -5973,9 +6077,7 @@ test "the widest layout occupies the bits it claims to" {
 test "defmethod encodes a child index and a pooled name" {
     const mem = testing.allocator;
 
-    const vm = try Process.init(mem);
-    defer vm.deinit(mem);
-    var pools = Pools.init(mem, vm.runtime());
+    var pools = Pools.init(mem);
     defer pools.deinit();
 
     // A nonzero index (`lir` resolves the child before this point), so a layout that
@@ -5985,7 +6087,7 @@ test "defmethod encodes a child index and a pooled name" {
     });
     const def = (try decode(word)).defmethod;
     try testing.expectEqual(1, def.child);
-    try testing.expectEqualStrings("bar", vm.id2name(pools.symbols.items[def.sym]));
+    try testing.expectEqualStrings("bar", pools.symbols.items[def.sym]);
     // The operand sharing the word with `sym` and `child`: a layout that overlapped
     // them would still read the child index back correctly.
     try testing.expectEqual(5, def.cref);
@@ -5994,9 +6096,7 @@ test "defmethod encodes a child index and a pooled name" {
 test "defclass encodes a child index and a pooled name" {
     const mem = testing.allocator;
 
-    const vm = try Process.init(mem);
-    defer vm.deinit(mem);
-    var pools = Pools.init(mem, vm.runtime());
+    var pools = Pools.init(mem);
     defer pools.deinit();
 
     // A nonzero index (`lir` resolves the child before this point), so a layout that
@@ -6006,7 +6106,7 @@ test "defclass encodes a child index and a pooled name" {
     });
     const dc = (try decode(word)).defclass;
     try testing.expectEqual(1, dc.child);
-    try testing.expectEqualStrings("Bar", vm.id2name(pools.symbols.items[dc.sym]));
+    try testing.expectEqualStrings("Bar", pools.symbols.items[dc.sym]);
     // The three register operands sharing the word with `sym` and `child`.
     try testing.expectEqual(3, dc.cbase);
     try testing.expectEqual(5, dc.cref);
@@ -6016,9 +6116,7 @@ test "defclass encodes a child index and a pooled name" {
 test "defmodule encodes a child index and a pooled name" {
     const mem = testing.allocator;
 
-    const vm = try Process.init(mem);
-    defer vm.deinit(mem);
-    var pools = Pools.init(mem, vm.runtime());
+    var pools = Pools.init(mem);
     defer pools.deinit();
 
     // A nonzero index (`lir` resolves the child before this point), so a layout that
@@ -6028,7 +6126,7 @@ test "defmodule encodes a child index and a pooled name" {
     });
     const dm = (try decode(word)).defmodule;
     try testing.expectEqual(1, dm.child);
-    try testing.expectEqualStrings("Bar", vm.id2name(pools.symbols.items[dm.sym]));
+    try testing.expectEqualStrings("Bar", pools.symbols.items[dm.sym]);
     // `DefModule` has no `super`, so `sym` and `child` sit where `defclass` puts
     // `super` and `sym`. Decoding through the wrong struct reads these as garbage.
     try testing.expectEqual(3, dm.cbase);
@@ -6038,9 +6136,7 @@ test "defmodule encodes a child index and a pooled name" {
 test "makeblock encodes a child index, three registers, and an arity" {
     const mem = testing.allocator;
 
-    const vm = try Process.init(mem);
-    defer vm.deinit(mem);
-    var pools = Pools.init(mem, vm.runtime());
+    var pools = Pools.init(mem);
     defer pools.deinit();
 
     // A nonzero index (`lir` resolves the child before this point), so a layout that
@@ -6059,20 +6155,18 @@ test "makeblock encodes a child index, three registers, and an arity" {
 test "call round-trips its has_block bit" {
     const mem = testing.allocator;
 
-    const vm = try Process.init(mem);
-    defer vm.deinit(mem);
-    var pools = Pools.init(mem, vm.runtime());
+    var pools = Pools.init(mem);
     defer pools.deinit();
 
     const with = (try decode(try pools.encodeInsn(.{
         .call = .{ .name = "each", .argc = 1, .has_block = true },
     }))).call;
-    try testing.expect(pools.call_infos.items[with.ci].info.flags.has_block);
+    try testing.expect(pools.call_infos.items[with.ci].flags.has_block);
 
     const without = (try decode(try pools.encodeInsn(.{
         .call = .{ .name = "each", .argc = 1 },
     }))).call;
-    try testing.expect(!pools.call_infos.items[without.ci].info.flags.has_block);
+    try testing.expect(!pools.call_infos.items[without.ci].flags.has_block);
 
     // The flag is part of the call-info identity, so the two sites cannot share an entry.
     try testing.expect(with.ci != without.ci);
@@ -6081,20 +6175,18 @@ test "call round-trips its has_block bit" {
 test "call round-trips its is_super bit, and the flag keys the call-info pool" {
     const mem = testing.allocator;
 
-    const vm = try Process.init(mem);
-    defer vm.deinit(mem);
-    var pools = Pools.init(mem, vm.runtime());
+    var pools = Pools.init(mem);
     defer pools.deinit();
 
     const sup = (try decode(try pools.encodeInsn(.{
         .call = .{ .name = "foo", .argc = 1, .self_call = true, .super = true },
     }))).call;
-    try testing.expect(pools.call_infos.items[sup.ci].info.flags.is_super);
+    try testing.expect(pools.call_infos.items[sup.ci].flags.is_super);
 
     const plain = (try decode(try pools.encodeInsn(.{
         .call = .{ .name = "foo", .argc = 1, .self_call = true },
     }))).call;
-    try testing.expect(!pools.call_infos.items[plain.ci].info.flags.is_super);
+    try testing.expect(!pools.call_infos.items[plain.ci].flags.is_super);
 
     // Same name, same argc, same self_call: only the flag separates them, so the dedup
     // must not collapse a `super` site onto the ordinary call it shadows.
@@ -6103,9 +6195,11 @@ test "call round-trips its is_super bit, and the flag keys the call-info pool" {
     // And it survives the packed-immediate trip, which is how a call site's flags reach
     // the interpreter: `callInfoSlice()` holds `Value`s, not `CallInfo`s. `toLir`'s read
     // back out is covered end to end by the `--lir` dump once the compiler emits `super`.
-    const packed_back = CallInfo.fromValue(pools.call_infos.items[sup.ci].info.toValue());
+    const sup_entry = pools.call_infos.items[sup.ci];
+    const sup_info: CallInfo = .{ .name = @fromBackingInt(1), .argc = sup_entry.argc, .flags = sup_entry.flags };
+    const packed_back = CallInfo.fromValue(sup_info.toValue());
     try testing.expect(packed_back.flags.is_super);
-    try testing.expectEqual(pools.call_infos.items[sup.ci].info, packed_back);
+    try testing.expectEqual(sup_info, packed_back);
 }
 
 test "the pools dedup" {
@@ -6178,12 +6272,44 @@ test "the encoder rejects what it cannot narrow" {
         },
     };
 
-    const vm = try Process.init(mem);
-    defer vm.deinit(mem);
-    var pools = Pools.init(mem, vm.runtime());
+    var pools = Pools.init(mem);
     defer pools.deinit();
 
     for (cases) |c| try testing.expectError(c.want, pools.encodeInsn(c.insn));
+}
+
+test "compileISeq encodes a program without a Runtime and loadISeq runs it on independent processes" {
+    const mem = testing.allocator;
+
+    const cfg = try function_mod.compileSealedScope(mem, "(precompiled)",
+        \\ class Greeter
+        \\   def initialize(prefix)
+        \\     @prefix = prefix
+        \\   end
+        \\   def greet(name, suffix: "!")
+        \\     "#{@prefix}, #{name}#{suffix}"
+        \\   end
+        \\ end
+        \\ [Greeter.new("hi").greet("world", suffix: "?"), "abc".length].inspect
+    );
+    defer cfg.deinit();
+
+    var arena: std.heap.ArenaAllocator = .init(mem);
+    defer arena.deinit();
+    const encoded = try compileISeq(arena.allocator(), cfg, lir.num_regs);
+
+    for (0..2) |_| {
+        const vm = try Process.init(mem);
+        defer vm.deinit(mem);
+        const rt = vm.runtime();
+        const scope = rt.newScope();
+        defer scope.release();
+
+        const iseq = scope.holdRef(try loadISeq(mem, rt, encoded));
+        link(rt, iseq.get().cast(RISeq));
+        const got = try vm.eval(iseq.get());
+        try testing.expectEqualStrings("[\"hi, world?\", 3]", got.cast(RString).slice());
+    }
 }
 
 test "decode rejects a word that is not an instruction" {

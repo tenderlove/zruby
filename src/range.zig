@@ -65,10 +65,10 @@ pub const RRange = struct {
     }
 
     pub fn initialize(rt: *Runtime) !void {
-        try rt.defineMethod(rt.cRange, "begin", rangeBegin);
-        try rt.defineMethod(rt.cRange, "end", rangeEnd);
-        try rt.defineMethod(rt.cRange, "last", rangeEnd);
-        try rt.defineMethod(rt.cRange, "exclude_end?", rangeExcludeEnd);
+        try rt.defineFrozenMethod(rt.cRange, "begin", rangeBegin);
+        try rt.defineFrozenMethod(rt.cRange, "end", rangeEnd);
+        try rt.defineFrozenMethod(rt.cRange, "last", rangeEnd);
+        try rt.defineFrozenMethod(rt.cRange, "exclude_end?", rangeExcludeEnd);
     }
 };
 

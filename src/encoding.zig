@@ -267,24 +267,24 @@ pub const REncoding = struct {
         }
 
         const meta = scope.holdRef(try rt.singletonClassOf(rt.cEncoding));
-        try rt.defineMethod(meta.get(), "find", find);
-        try rt.defineMethod(meta.get(), "list", list);
-        try rt.defineMethod(meta.get(), "name_list", nameList);
-        try rt.defineMethod(meta.get(), "aliases", aliasHash);
-        try rt.defineMethod(meta.get(), "_load", find);
+        try rt.defineFrozenMethod(meta.get(), "find", find);
+        try rt.defineFrozenMethod(meta.get(), "list", list);
+        try rt.defineFrozenMethod(meta.get(), "name_list", nameList);
+        try rt.defineFrozenMethod(meta.get(), "aliases", aliasHash);
+        try rt.defineFrozenMethod(meta.get(), "_load", find);
 
-        try rt.defineMethod(rt.cEncoding, "name", encName);
-        try rt.defineMethod(rt.cEncoding, "to_s", encName);
-        try rt.defineMethod(rt.cEncoding, "names", encNames);
-        try rt.defineMethod(rt.cEncoding, "inspect", inspect);
-        try rt.defineMethod(rt.cEncoding, "dummy?", isDummy);
-        try rt.defineMethod(rt.cEncoding, "ascii_compatible?", isAsciiCompatible);
-        try rt.defineMethod(rt.cEncoding, "_dump", encDump);
+        try rt.defineFrozenMethod(rt.cEncoding, "name", encName);
+        try rt.defineFrozenMethod(rt.cEncoding, "to_s", encName);
+        try rt.defineFrozenMethod(rt.cEncoding, "names", encNames);
+        try rt.defineFrozenMethod(rt.cEncoding, "inspect", inspect);
+        try rt.defineFrozenMethod(rt.cEncoding, "dummy?", isDummy);
+        try rt.defineFrozenMethod(rt.cEncoding, "ascii_compatible?", isAsciiCompatible);
+        try rt.defineFrozenMethod(rt.cEncoding, "_dump", encDump);
 
-        try rt.defineMethod(rt.cString, "encoding", strEncoding);
-        try rt.defineMethod(rt.cString, "force_encoding", strForceEncoding);
-        try rt.defineMethod(rt.cString, "valid_encoding?", strValidEncoding);
-        try rt.defineMethod(rt.cString, "ascii_only?", strAsciiOnly);
+        try rt.defineFrozenMethod(rt.cString, "encoding", strEncoding);
+        try rt.defineFrozenMethod(rt.cString, "force_encoding", strForceEncoding);
+        try rt.defineFrozenMethod(rt.cString, "valid_encoding?", strValidEncoding);
+        try rt.defineFrozenMethod(rt.cString, "ascii_only?", strAsciiOnly);
     }
 };
 

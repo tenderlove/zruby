@@ -429,12 +429,12 @@ pub const Runtime = struct {
         self.frozen_core = try RObject.init(self, self.cFrozenCore);
         self.frozen_core.freeze();
         try self.undefAllocFunc(self.cFrozenCore);
-        try self.defineMethod(self.cFrozenCore, "raise", RException.kernelRaise);
-        try self.defineMethod(self.cFrozenCore, "ary_concat", RArray.fcoreAryConcat);
-        try self.defineMethod(self.cFrozenCore, "ary_push", RArray.fcoreAryPush);
-        try self.defineMethod(self.cFrozenCore, "ary_rest", RArray.fcoreAryRest);
-        try self.defineMethod(self.cFrozenCore, "ary_post", RArray.fcoreAryPost);
-        try self.defineMethod(self.cFrozenCore, "undefine_method", fcoreUndefineMethod);
+        try self.defineFrozenMethod(self.cFrozenCore, "raise", RException.kernelRaise);
+        try self.defineFrozenMethod(self.cFrozenCore, "ary_concat", RArray.fcoreAryConcat);
+        try self.defineFrozenMethod(self.cFrozenCore, "ary_push", RArray.fcoreAryPush);
+        try self.defineFrozenMethod(self.cFrozenCore, "ary_rest", RArray.fcoreAryRest);
+        try self.defineFrozenMethod(self.cFrozenCore, "ary_post", RArray.fcoreAryPost);
+        try self.defineFrozenMethod(self.cFrozenCore, "undefine_method", fcoreUndefineMethod);
 
         try self.undefAllocFunc(self.cInteger);
         try self.undefAllocFunc(self.cFloat);
@@ -506,11 +506,11 @@ pub const Runtime = struct {
         // Held because `defineMethod` allocates twice and can move it; `self.top_self`
         // is a root and would be updated, but the metaclass is only this local.
         const meta = scope.holdRef(try self.singletonClassOf(self.top_self));
-        try self.defineMethod(meta.get(), "to_s", mainToS);
+        try self.defineFrozenMethod(meta.get(), "to_s", mainToS);
         // CRuby aliases `inspect` to `to_s` here. With no alias mechanism yet, both
         // names on one function is the same thing observably.
-        try self.defineMethod(meta.get(), "inspect", mainToS);
-        try self.definePrivateMethod(meta.get(), "include", mainInclude);
+        try self.defineFrozenMethod(meta.get(), "inspect", mainToS);
+        try self.definePrivateFrozenMethod(meta.get(), "include", mainInclude);
     }
 
     fn initFileConstants(self: *Runtime) !void {
@@ -1076,15 +1076,16 @@ pub const Runtime = struct {
         return self.defineMethodRawWithVisi(class, name, w.func, w.arity, .public);
     }
 
+    pub fn defineFrozenMethod(self: *Runtime, class: Value, name: []const u8, comptime f: anytype) !void {
+        const w = comptime nativeWrap(f);
+        return self.defineMethodRawWithVisiAndLock(class, name, w.func, w.arity, .public, .frozen);
+    }
+
     /// `defineMethod`, locked like a `# @final` def: nothing may override it unless
     /// `ZRUBY_ALLOW_REDEF` is set, so the compiler can fold a call to it.
     pub fn defineFinalMethod(self: *Runtime, class: Value, name: []const u8, comptime f: anytype) !void {
         const w = comptime nativeWrap(f);
-        const scope = self.newScope();
-        defer scope.release();
-        const cls = scope.holdRef(class);
-        const id = try self.intern(name);
-        try self.defineEntry(cls.get(), id, .{ .native = .{ .func = @intFromPtr(w.func), .arity = w.arity, .lock = .final } }, .public);
+        return self.defineMethodRawWithVisiAndLock(class, name, w.func, w.arity, .public, .final);
     }
 
     pub fn definePrivateMethod(self: *Runtime, class: Value, name: []const u8, comptime f: anytype) !void {
@@ -1092,9 +1093,19 @@ pub const Runtime = struct {
         return self.defineMethodRawWithVisi(class, name, w.func, w.arity, .private);
     }
 
+    pub fn definePrivateFrozenMethod(self: *Runtime, class: Value, name: []const u8, comptime f: anytype) !void {
+        const w = comptime nativeWrap(f);
+        return self.defineMethodRawWithVisiAndLock(class, name, w.func, w.arity, .private, .frozen);
+    }
+
     pub fn defineSingletonMethod(self: *Runtime, class: Value, name: []const u8, comptime f: anytype) !void {
         const meta = try self.singletonClassOf(class);
         return try self.defineMethod(meta, name, f);
+    }
+
+    pub fn defineSingletonFrozenMethod(self: *Runtime, class: Value, name: []const u8, comptime f: anytype) !void {
+        const meta = try self.singletonClassOf(class);
+        return try self.defineFrozenMethod(meta, name, f);
     }
 
     fn defineMethodRaw(self: *Runtime, class: Value, name: []const u8, func: NativeFn, arity: i32) !void {
@@ -1102,19 +1113,28 @@ pub const Runtime = struct {
     }
 
     fn defineMethodRawWithVisi(self: *Runtime, class: Value, name: []const u8, func: NativeFn, arity: i32, visibility: RMethod.Visibility) !void {
+        return self.defineMethodRawWithVisiAndLock(class, name, func, arity, visibility, .none);
+    }
+
+    fn defineMethodRawWithVisiAndLock(self: *Runtime, class: Value, name: []const u8, func: NativeFn, arity: i32, visibility: RMethod.Visibility, lock: Lock) !void {
         const scope = self.newScope();
         defer scope.release();
         // Interning may allocate. Keep the receiver current before it does: callers
         // commonly obtain `class` from an allocation such as `singletonClassOf`.
         const cls = scope.holdRef(class);
         const id = try self.intern(name);
-        try self.defineEntry(cls.get(), id, .{ .native = .{ .func = @intFromPtr(func), .arity = arity } }, visibility);
+        try self.defineEntry(cls.get(), id, .{ .native = .{ .func = @intFromPtr(func), .arity = arity, .lock = lock } }, visibility);
     }
 
     /// Register a frame-special method (`RMethodDef.initFrameSpecial`) on `class`.
     pub fn defineFrameSpecialMethod(self: *Runtime, class: Value, name: []const u8, kind: RMethodDef.Kind, arity: i32) !void {
         const id = try self.intern(name);
         try self.defineEntry(class, id, .{ .frame_special = .{ .kind = kind, .arity = arity } }, .private);
+    }
+
+    pub fn defineFrameSpecialFrozenMethod(self: *Runtime, class: Value, name: []const u8, kind: RMethodDef.Kind, arity: i32) !void {
+        const id = try self.intern(name);
+        try self.defineEntry(class, id, .{ .frame_special = .{ .kind = kind, .arity = arity, .lock = .frozen } }, .private);
     }
 
     /// Which body `defineEntry` should build. A tagged union rather than four
@@ -1124,7 +1144,7 @@ pub const Runtime = struct {
         native: struct { func: usize, arity: i32, lock: Lock = .none },
         iseq: struct { iseq: Value, cref: Value },
         block: struct { iseq: Value, cref: Value, ep: Value, block: Value },
-        frame_special: struct { kind: RMethodDef.Kind, arity: i32 },
+        frame_special: struct { kind: RMethodDef.Kind, arity: i32, lock: Lock = .none },
         ivar_access: struct { kind: RMethodDef.Kind, ivar: SymbolId },
         struct_access: struct { kind: RMethodDef.Kind, index: u32 },
         zsuper,
@@ -1160,22 +1180,15 @@ pub const Runtime = struct {
         entry.get().cast(RMethod).lock = switch (spec) {
             .iseq => def.get().cast(RMethodDef).iseq().cast(RISeq).lock,
             .native => |n| n.lock,
+            .frame_special => |f| f.lock,
             else => .none,
         };
 
         try self.methodTableSet(cls.get(), id, entry.get());
     }
 
-    /// A builtin class.
-    fn sealedClass(self: *Runtime, class: Value) bool {
-        if (class == self.mWarning) return false;
-        const cls = class.cast(RClass);
-        if (cls.attached == self.mWarning) return false;
-        return cls.builtin;
-    }
-
     const RedefinitionError = struct {
-        kind: enum { builtin, frozen, final },
+        kind: enum { frozen, final },
         class: Value,
         method: Value,
         /// The module whose method would do the shadowing, when it isn't `class`'s own.
@@ -1190,8 +1203,6 @@ pub const Runtime = struct {
             .final
         else if (entry.lock == .frozen and entry.owner == class)
             .frozen
-        else if (entry.builtin and self.sealedClass(class))
-            .builtin
         else
             return null;
         return .{ .kind = kind, .class = class, .method = m };
@@ -1300,8 +1311,7 @@ pub const Runtime = struct {
         const through = if (r.via) |m| m.cast(RClass).class2name(&vbuf) else "";
         const sep = if (r.via != null) " through " else "";
         const msg = switch (r.kind) {
-            .builtin => std.fmt.bufPrint(&mbuf, "can't redefine builtin method {s}#{s}{s}{s} (set ZRUBY_ALLOW_REDEF=1 to allow)", .{ class, name, sep, through }),
-            .frozen => std.fmt.bufPrint(&mbuf, "can't redefine frozen method {s}#{s}", .{ owner, name }),
+            .frozen => std.fmt.bufPrint(&mbuf, "can't redefine frozen method {s}#{s}{s}{s}", .{ owner, name, sep, through }),
             .final => if (entry.owner == r.class)
                 std.fmt.bufPrint(&mbuf, "can't redefine final method {s}#{s}", .{ owner, name })
             else

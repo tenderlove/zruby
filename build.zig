@@ -399,6 +399,57 @@ fn rbsSignatures(b: *std.Build, prism_gen: std.Build.LazyPath, prism_src: []cons
     return out;
 }
 
+fn builtinsDataSource(
+    b: *std.Build,
+    host: std.Build.ResolvedTarget,
+    prism_gen: std.Build.LazyPath,
+    prism_src: []const u8,
+    prism_c: *std.Build.Module,
+    onigmo_c: *std.Build.Module,
+    rbs_c: *std.Build.Module,
+    build_options_mod: *std.Build.Module,
+    rbs_signatures_mod: *std.Build.Module,
+) std.Build.LazyPath {
+    const builtins_mod = b.createModule(.{
+        .root_source_file = b.path("src/builtins.zig"),
+        .target = host,
+        .optimize = .ReleaseSafe,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "prism_c", .module = prism_c },
+            .{ .name = "onigmo_c", .module = onigmo_c },
+            .{ .name = "rbs_c", .module = rbs_c },
+            .{ .name = "build_options", .module = build_options_mod },
+            .{ .name = "rbs_signatures", .module = rbs_signatures_mod },
+        },
+    });
+    addPrismGenerated(b, builtins_mod, prism_gen);
+    builtins_mod.addIncludePath(b.path("prism/include"));
+    addPrismSource(b, builtins_mod, prism_src);
+    addOnigmoSource(b, builtins_mod);
+    addRbsSource(b, builtins_mod);
+
+    const mod = b.createModule(.{
+        .root_source_file = b.path("tool/genbuiltins/main.zig"),
+        .target = host,
+        .optimize = .ReleaseSafe,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "builtins", .module = builtins_mod },
+        },
+    });
+
+    const gen = b.addExecutable(.{
+        .name = "genbuiltins",
+        .root_module = mod,
+        .use_llvm = true,
+    });
+    const run = b.addRunArtifact(gen);
+    const out_dir = run.addOutputDirectoryArg("builtins_data");
+    for (builtinRubySources(b)) |rel| run.addFileArg(b.path(rel));
+    return out_dir.path(b, "builtins_data.zig");
+}
+
 /// The C RBS parser: every `.c` under `rbs/src`. It has no dependency on Ruby.
 fn addRbsSource(b: *std.Build, mod: *std.Build.Module) void {
     mod.addIncludePath(b.path("rbs/include"));
@@ -540,16 +591,6 @@ pub fn build(b: *std.Build) void {
     // set a preferred release mode, allowing the user to decide how to optimize.
     const optimize = b.standardOptimizeOption(.{});
 
-    const mod = b.addModule("zigtest", .{
-        .root_source_file = b.path("src/main.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "build_options", .module = build_options_mod },
-            .{ .name = "rbs_signatures", .module = rbs_signatures_mod },
-        },
-    });
-
     const translate_prism = b.addTranslateC(.{
         .root_source_file = b.path("src/frontend/prism_c.h"),
         .target = target,
@@ -584,6 +625,31 @@ pub fn build(b: *std.Build) void {
     translate_rbs.defineCMacro("_FORTIFY_SOURCE", "0");
     const rbs_c = translate_rbs.addModule("rbs_c");
 
+    const host = b.graph.host;
+    const builtins_data_src = builtinsDataSource(
+        b,
+        host,
+        prism_gen,
+        prism_src,
+        prism_c,
+        onigmo_c,
+        rbs_c,
+        build_options_mod,
+        rbs_signatures_mod,
+    );
+    const builtins_data_mod = b.createModule(.{ .root_source_file = builtins_data_src });
+
+    const mod = b.addModule("zigtest", .{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "build_options", .module = build_options_mod },
+            .{ .name = "rbs_signatures", .module = rbs_signatures_mod },
+            .{ .name = "builtins_data", .module = builtins_data_mod },
+        },
+    });
+
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -596,6 +662,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "rbs_c", .module = rbs_c },
             .{ .name = "build_options", .module = build_options_mod },
             .{ .name = "rbs_signatures", .module = rbs_signatures_mod },
+            .{ .name = "builtins_data", .module = builtins_data_mod },
         },
     });
     addPrismGenerated(b, exe_mod, prism_gen);
@@ -689,6 +756,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "rbs_c", .module = rbs_c },
             .{ .name = "build_options", .module = build_options_mod },
             .{ .name = "rbs_signatures", .module = rbs_signatures_mod },
+            .{ .name = "builtins_data", .module = builtins_data_mod },
         },
     });
     addPrismGenerated(b, exe_test_mod, prism_gen);

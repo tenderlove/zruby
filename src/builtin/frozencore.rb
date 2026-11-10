@@ -1,4 +1,5 @@
 class RubyVM::FrozenCore
+  # @frozen
   #: (untyped) -> Array
   def coerce_to_ary obj
     if Primitive.rb_respond_to(obj, :to_ary)
@@ -18,6 +19,7 @@ class RubyVM::FrozenCore
   # Coerce a splat argument (`foo(*obj)`) to an Array, following the `to_a`
   # rules: an object with `to_a` must return an Array, otherwise the value is
   # wrapped in a one-element Array. `*nil` is empty without asking `nil.to_a`.
+  # @frozen
   #: (untyped) -> Array
   def coerce_to_a obj
     if nil.equal?(obj)
@@ -34,6 +36,7 @@ class RubyVM::FrozenCore
     end
   end
 
+  # @frozen
   #: (untyped) -> String
   def coerce_to_str obj
     unless Primitive.rb_respond_to(obj, :to_str)
@@ -47,6 +50,7 @@ class RubyVM::FrozenCore
     res
   end
 
+  # @frozen
   #: (untyped) -> Array
   def coerce_to_array obj
     unless Primitive.rb_respond_to(obj, :to_ary)
@@ -61,23 +65,27 @@ class RubyVM::FrozenCore
   end
 
   # A named capture's value for `/(?<name>...)/ =~ s`, nil when nothing matched.
+  # @frozen
   #: (MatchData?, Symbol) -> String?
   def named_capture md, name
     nil.equal?(md) ? nil : md[name]
   end
 
   # `**other` in a Hash literal. `**nil` adds nothing.
+  # @frozen
   #: (Hash, untyped) -> Hash
   def hash_merge_kwd hash, other
     nil.equal?(other) ? hash : hash.merge!(other)
   end
 
   # A last Array literal element made only of `**`s is left out when empty.
+  # @frozen
   #: (Array, Hash) -> Array
   def ary_push_kwsplat ary, hash
     hash.empty? ? ary : ary_push(ary, hash)
   end
 
+  # @frozen
   #: (untyped) -> fix
   def coerce_to_long obj
     if obj.is_a?(Float)
@@ -97,6 +105,7 @@ class RubyVM::FrozenCore
     res
   end
 
+  # @frozen
   #: (untyped) -> Proc
   def coerce_to_block obj
     unless Primitive.rb_respond_to(obj, :to_proc)
@@ -109,6 +118,7 @@ class RubyVM::FrozenCore
     res
   end
 
+  # @frozen
   #: (untyped, untyped) -> bool
   def case_splat_eqq ary, target
     ary = coerce_to_a(ary)
@@ -121,6 +131,7 @@ class RubyVM::FrozenCore
   end
 
   # `rescue *list`: each element has to be a class or module.
+  # @frozen
   #: (untyped, untyped) -> bool
   def rescue_splat_eqq ary, exc
     ary = coerce_to_a(ary)
@@ -134,6 +145,7 @@ class RubyVM::FrozenCore
     false
   end
 
+  # @frozen
   #: (untyped) -> bool
   def case_splat_test ary
     ary = coerce_to_a(ary)
@@ -145,16 +157,19 @@ class RubyVM::FrozenCore
     false
   end
 
+  # @frozen
   #: () { () -> untyped } -> untyped
   def eval_inline
     yield
   end
 
+  # @frozen
   #: (Binding) -> nil
   def binding_extend b
     Primitive.rb_binding_extend(b)
   end
 
+  # @frozen
   #: (String) -> bot
   def raise_syntax_error msg
     raise SyntaxError, msg

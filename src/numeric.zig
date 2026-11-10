@@ -21,47 +21,47 @@ pub const RNumeric = struct {
     /// Register the built-in `Integer` and `Float` methods. Called from
     /// `Runtime.bootstrap` once those classes exist.
     pub fn initialize(rt: *Runtime) !void {
-        try rt.defineMethod(rt.cInteger, "+", intPlus);
-        try rt.defineMethod(rt.cInteger, "-", intMinus);
-        try rt.defineMethod(rt.cInteger, "*", intMul);
-        try rt.defineMethod(rt.cInteger, "/", intDiv);
-        try rt.defineMethod(rt.cInteger, "%", intMod);
-        try rt.defineMethod(rt.cInteger, "==", intEq);
-        try rt.defineMethod(rt.cInteger, "hash", intHash);
-        try rt.defineMethod(rt.cInteger, "<", intLt);
-        try rt.defineMethod(rt.cInteger, ">", intGt);
-        try rt.defineMethod(rt.cInteger, "<<", intLShift);
-        try rt.defineMethod(rt.cInteger, "&", intAnd);
-        try rt.defineMethod(rt.cInteger, "|", intOr);
-        try rt.defineMethod(rt.cInteger, "^", intXor);
-        try rt.defineMethod(rt.cInteger, "**", intPow);
-        try rt.defineMethod(rt.cInteger, "to_f", intToF);
-        try rt.defineMethod(rt.cInteger, "bit_length", intBitLength);
+        try rt.defineFrozenMethod(rt.cInteger, "+", intPlus);
+        try rt.defineFrozenMethod(rt.cInteger, "-", intMinus);
+        try rt.defineFrozenMethod(rt.cInteger, "*", intMul);
+        try rt.defineFrozenMethod(rt.cInteger, "/", intDiv);
+        try rt.defineFrozenMethod(rt.cInteger, "%", intMod);
+        try rt.defineFrozenMethod(rt.cInteger, "==", intEq);
+        try rt.defineFrozenMethod(rt.cInteger, "hash", intHash);
+        try rt.defineFrozenMethod(rt.cInteger, "<", intLt);
+        try rt.defineFrozenMethod(rt.cInteger, ">", intGt);
+        try rt.defineFrozenMethod(rt.cInteger, "<<", intLShift);
+        try rt.defineFrozenMethod(rt.cInteger, "&", intAnd);
+        try rt.defineFrozenMethod(rt.cInteger, "|", intOr);
+        try rt.defineFrozenMethod(rt.cInteger, "^", intXor);
+        try rt.defineFrozenMethod(rt.cInteger, "**", intPow);
+        try rt.defineFrozenMethod(rt.cInteger, "to_f", intToF);
+        try rt.defineFrozenMethod(rt.cInteger, "bit_length", intBitLength);
 
-        try rt.defineMethod(rt.cFloat, "+", floatPlus);
-        try rt.defineMethod(rt.cFloat, "-", floatMinus);
-        try rt.defineMethod(rt.cFloat, "*", floatMul);
-        try rt.defineMethod(rt.cFloat, "/", floatDiv);
-        try rt.defineMethod(rt.cFloat, "==", floatEq);
-        try rt.defineMethod(rt.cFloat, "<", floatLt);
-        try rt.defineMethod(rt.cFloat, ">", floatGt);
-        try rt.defineMethod(rt.cFloat, "**", floatPow);
-        try rt.defineMethod(rt.cFloat, "to_s", floatToS);
-        try rt.defineMethod(rt.cFloat, "to_i", floatToI);
-        try rt.defineMethod(rt.cFloat, ">=", floatGe);
-        try rt.defineMethod(rt.cFloat, "<=", floatLe);
-        try rt.defineMethod(rt.cFloat, "%", floatModOp);
-        try rt.defineMethod(rt.cFloat, "modulo", floatModOp);
-        try rt.defineMethod(rt.cFloat, "-@", floatNeg);
-        try rt.defineMethod(rt.cFloat, "abs", floatAbs);
-        try rt.defineMethod(rt.cFloat, "magnitude", floatAbs);
-        try rt.defineMethod(rt.cFloat, "next_float", floatNext);
-        try rt.defineMethod(rt.cFloat, "prev_float", floatPrev);
-        try rt.defineMethod(rt.cFloat, "nan?", floatNanP);
-        try rt.defineMethod(rt.cFloat, "infinite?", floatInfiniteP);
-        try rt.defineMethod(rt.cFloat, "finite?", floatFiniteP);
-        try rt.defineMethod(rt.cFloat, "hash", floatHashM);
-        try rt.defineMethod(rt.cFloat, "eql?", floatEql);
+        try rt.defineFrozenMethod(rt.cFloat, "+", floatPlus);
+        try rt.defineFrozenMethod(rt.cFloat, "-", floatMinus);
+        try rt.defineFrozenMethod(rt.cFloat, "*", floatMul);
+        try rt.defineFrozenMethod(rt.cFloat, "/", floatDiv);
+        try rt.defineFrozenMethod(rt.cFloat, "==", floatEq);
+        try rt.defineFrozenMethod(rt.cFloat, "<", floatLt);
+        try rt.defineFrozenMethod(rt.cFloat, ">", floatGt);
+        try rt.defineFrozenMethod(rt.cFloat, "**", floatPow);
+        try rt.defineFrozenMethod(rt.cFloat, "to_s", floatToS);
+        try rt.defineFrozenMethod(rt.cFloat, "to_i", floatToI);
+        try rt.defineFrozenMethod(rt.cFloat, ">=", floatGe);
+        try rt.defineFrozenMethod(rt.cFloat, "<=", floatLe);
+        try rt.defineFrozenMethod(rt.cFloat, "%", floatModOp);
+        try rt.defineFrozenMethod(rt.cFloat, "modulo", floatModOp);
+        try rt.defineFrozenMethod(rt.cFloat, "-@", floatNeg);
+        try rt.defineFrozenMethod(rt.cFloat, "abs", floatAbs);
+        try rt.defineFrozenMethod(rt.cFloat, "magnitude", floatAbs);
+        try rt.defineFrozenMethod(rt.cFloat, "next_float", floatNext);
+        try rt.defineFrozenMethod(rt.cFloat, "prev_float", floatPrev);
+        try rt.defineFrozenMethod(rt.cFloat, "nan?", floatNanP);
+        try rt.defineFrozenMethod(rt.cFloat, "infinite?", floatInfiniteP);
+        try rt.defineFrozenMethod(rt.cFloat, "finite?", floatFiniteP);
+        try rt.defineFrozenMethod(rt.cFloat, "hash", floatHashM);
+        try rt.defineFrozenMethod(rt.cFloat, "eql?", floatEql);
     }
 
     // ---- Integer ----

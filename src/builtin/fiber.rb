@@ -1,5 +1,6 @@
 class Fiber
   # `storage: true`, the default, starts with a copy of the current fiber's storage.
+  # @frozen
   #: (?blocking: bool, ?storage: untyped) { (*untyped) -> untyped } -> void
   def initialize blocking: false, storage: true, &block
     ::Kernel.raise ArgumentError, "tried to create Proc object without a block" if block.nil?
@@ -12,6 +13,7 @@ class Fiber
     Primitive.rb_fiber_init(self, proc { |args| block.call(*args) })
   end
 
+  # @frozen
   #: (Symbol | String) -> untyped
   def self.[] key
     k = storage_key(key)
@@ -20,6 +22,7 @@ class Fiber
   end
 
   # Storing nil removes the key.
+  # @frozen
   #: (Symbol | String, untyped) -> untyped
   def self.[]= key, value
     k = storage_key(key)
@@ -38,12 +41,14 @@ class Fiber
   end
 
   # A copy, and only the current fiber's.
+  # @frozen
   #: () -> Hash?
   def storage
     check_storage_access
     @storage.nil? ? nil : {}.merge!(@storage)
   end
 
+  # @frozen
   #: (Hash?) -> Hash?
   def storage= value
     check_storage_access
@@ -51,6 +56,7 @@ class Fiber
     value
   end
 
+  # @frozen
   #: (*untyped) -> untyped
   def resume *args
     Primitive.rb_fiber_resume(self, args)
@@ -58,21 +64,25 @@ class Fiber
 
   # Switches to the fiber without making it return here: it carries on until it
   # transfers somewhere else, and when it ends, the thread's root fiber continues.
+  # @frozen
   #: (*untyped) -> untyped
   def transfer *args
     Primitive.rb_fiber_transfer(self, args)
   end
 
+  # @frozen
   #: (*untyped) -> untyped
   def self.yield *args
     Primitive.rb_fiber_yield(args.size <= 1 ? args[0] : args)
   end
 
+  # @frozen
   #: () -> Fiber
   def self.current
     Primitive.rb_fiber_current
   end
 
+  # @frozen
   #: (*untyped) -> untyped
   def raise *args
     Primitive.rb_fiber_raise(self, Primitive.send(Exception, :from_raise_args, args))
@@ -80,6 +90,7 @@ class Fiber
 
   # Unwinds the fiber, running its `ensure`s. A thread's running root fiber ends
   # the thread.
+  # @frozen
   #: () -> Fiber
   def kill
     if Primitive.rb_fiber_root(self) && equal?(Fiber.current)
@@ -90,32 +101,38 @@ class Fiber
     self
   end
 
+  # @frozen
   #: (?Integer, ?Integer?) -> Array
   def backtrace start = 0, length = nil
     bt = Primitive.rb_fiber_backtrace(self)
     bt[start, length.nil? ? bt.size : length] || []
   end
 
+  # @frozen
   #: () -> bool
   def alive?
     Primitive.rb_fiber_alive(self)
   end
 
+  # @frozen
   #: () -> bool
   def blocking?
     false
   end
 
+  # @frozen
   #: () -> String
   def to_s
     "#<Fiber:0x" + sprintf("%016x", Primitive.address_of(self)) + " (" + Primitive.rb_fiber_status(self).to_s + ")>"
   end
 
+  # @frozen
   #: () -> String
   def inspect
     to_s
   end
 
+  # @frozen
   #: (untyped) -> Hash?
   def self.checked_storage value
     return nil if value.nil?
@@ -127,6 +144,7 @@ class Fiber
     {}.merge!(value)
   end
 
+  # @frozen
   #: (untyped) -> Symbol
   def self.storage_key key
     return key if key.is_a?(Symbol)
@@ -138,21 +156,26 @@ class Fiber
 
   private
 
+  # @frozen
   #: (bool) -> Hash?
   def locals create
     create ? (@locals ||= {}) : @locals
   end
 
+  # @frozen
   #: () -> Hash?
   def storage_hash
     @storage
   end
 
+  # @frozen
   #: (Hash?) -> Hash?
   def storage_hash= value
     @storage = value
   end
 
+  # @frozen
+  #: () -> void
   def check_storage_access
     return if equal?(Fiber.current)
     ::Kernel.raise ArgumentError, "Fiber storage can only be accessed from the Fiber it belongs to"

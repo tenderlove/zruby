@@ -1,17 +1,20 @@
 class Time
   include Comparable
 
+  # @frozen
   #: (*untyped) -> void
   def initialize *args
     raise NotImplementedError, "Time.new with calendar fields" unless args.empty?
     @ns = Process.clock_gettime(Process::CLOCK_REALTIME, :nanosecond)
   end
 
+  # @frozen
   #: () -> Time
   def self.now
     new
   end
 
+  # @frozen
   #: (Time | Integer | Float) -> Time
   def self.at seconds
     t = allocate
@@ -20,21 +23,25 @@ class Time
     t
   end
 
+  # @frozen
   #: () -> Integer
   def to_i
     @ns / 1_000_000_000
   end
 
+  # @frozen
   #: () -> Float
   def to_f
     @ns / 1_000_000_000.0
   end
 
+  # @frozen
   #: () -> Integer
   def nsec
     @ns % 1_000_000_000
   end
 
+  # @frozen
   #: () -> Integer
   def usec
     nsec / 1000
@@ -63,11 +70,13 @@ class Time
     @ns <=> other.epoch_ns
   end
 
+  # @frozen
   #: (untyped) -> bool
   def eql? other
     other.is_a?(Time) && @ns == other.epoch_ns
   end
 
+  # @frozen
   #: () -> Integer
   def hash
     @ns.hash
@@ -75,16 +84,22 @@ class Time
 
   protected
 
+  # @frozen
+  #: () -> Integer
   def epoch_ns
     @ns
   end
 
   private
 
+  # @frozen
+  #: (Integer) -> Integer
   def epoch_ns= ns
     @ns = ns
   end
 
+  # @frozen
+  #: (Integer | Float) -> Integer
   def numeric_ns seconds
     return seconds * 1_000_000_000 if seconds.is_a?(Integer)
     return (seconds * 1_000_000_000).floor if seconds.is_a?(Float)

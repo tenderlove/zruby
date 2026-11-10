@@ -1,4 +1,5 @@
 class Range
+  # @frozen
   #: () ?{ (untyped) -> void } -> (Range | Enumerator)
   def each
     return to_enum(:each) { enum_size } unless block_given?
@@ -40,6 +41,7 @@ class Range
     self
   end
 
+  # @frozen
   #: (*untyped) -> untyped
   def first *args
     raise RangeError, "cannot get the first element of beginless range" if self.begin.nil?
@@ -47,12 +49,14 @@ class Range
     super
   end
 
+  # @frozen
   #: () -> Array
   def to_a
     raise RangeError, "cannot convert endless range to an array" if self.end.nil?
     super
   end
 
+  # @frozen
   #: (untyped) -> bool
   def cover? val
     raise NotImplementedError, "Range#cover? with a Range" if val.is_a?(Range)
@@ -70,11 +74,13 @@ class Range
     true
   end
 
+  # @frozen
   #: (untyped) -> bool
   def === val
     cover?(val)
   end
 
+  # @frozen
   #: (untyped) -> bool
   def include? val
     b = self.begin
@@ -85,11 +91,13 @@ class Range
     raise NotImplementedError, "Range#include? by iteration"
   end
 
+  # @frozen
   #: (untyped) -> bool
   def member? val
     include?(val)
   end
 
+  # @frozen
   #: () -> String
   def inspect
     excl = exclude_end?
@@ -107,6 +115,7 @@ class Range
     end
   end
 
+  # @frozen
   #: () -> String
   def to_s
     self.begin.to_s + (exclude_end? ? "..." : "..") + self.end.to_s

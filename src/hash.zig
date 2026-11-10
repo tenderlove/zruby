@@ -760,21 +760,21 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             // `RHash` only — the generic also backs classless tables like `SymbolIdHash`.
             comptime std.debug.assert(Self == RHash);
             try rt.defineAllocFunc(rt.cHash, hashAlloc);
-            try rt.defineMethod(rt.cHash, "initialize", hashInitialize);
-            try rt.defineMethod(rt.cHash, "default", hashDefault);
-            try rt.defineMethod(rt.cHash, "size", hashSize);
-            try rt.defineMethod(rt.cHash, "[]", aref);
-            try rt.defineMethod(rt.cHash, "[]=", hashAset);
-            try rt.defineMethod(rt.cHash, "delete", hashDelete);
-            try rt.defineMethod(rt.cHash, "include?", hashIncludes);
-            try rt.defineMethod(rt.cHash, "member?", hashIncludes);
-            try rt.defineMethod(rt.cHash, "key?", hashIncludes);
-            try rt.defineMethod(rt.cHash, "has_key?", hashIncludes);
-            try rt.defineMethod(rt.cHash, "keys", hashKeys);
-            try rt.defineMethod(rt.cHash, "clear", hashClear);
-            try rt.defineMethod(rt.cHash, "shift", hashShift);
-            try rt.defineMethod(rt.cHash, "compare_by_identity", hashCompareById);
-            try rt.defineMethod(rt.cHash, "compare_by_identity?", hashComparesById);
+            try rt.defineFrozenMethod(rt.cHash, "initialize", hashInitialize);
+            try rt.defineFrozenMethod(rt.cHash, "default", hashDefault);
+            try rt.defineFrozenMethod(rt.cHash, "size", hashSize);
+            try rt.defineFrozenMethod(rt.cHash, "[]", aref);
+            try rt.defineFrozenMethod(rt.cHash, "[]=", hashAset);
+            try rt.defineFrozenMethod(rt.cHash, "delete", hashDelete);
+            try rt.defineFrozenMethod(rt.cHash, "include?", hashIncludes);
+            try rt.defineFrozenMethod(rt.cHash, "member?", hashIncludes);
+            try rt.defineFrozenMethod(rt.cHash, "key?", hashIncludes);
+            try rt.defineFrozenMethod(rt.cHash, "has_key?", hashIncludes);
+            try rt.defineFrozenMethod(rt.cHash, "keys", hashKeys);
+            try rt.defineFrozenMethod(rt.cHash, "clear", hashClear);
+            try rt.defineFrozenMethod(rt.cHash, "shift", hashShift);
+            try rt.defineFrozenMethod(rt.cHash, "compare_by_identity", hashCompareById);
+            try rt.defineFrozenMethod(rt.cHash, "compare_by_identity?", hashComparesById);
         }
 
         /// `initialize`'s `Set` half. `Set#each`, `#to_s` and `#inspect` need a block or
@@ -782,22 +782,22 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
         fn initializeSet(rt: *Runtime) !void {
             comptime std.debug.assert(Self == RSet);
             try rt.defineAllocFunc(rt.cSet, hashAlloc);
-            try rt.defineMethod(rt.cSet, "initialize", setInitialize);
-            try rt.defineMethod(rt.cSet, "add", setAdd);
-            try rt.defineMethod(rt.cSet, "<<", setAdd);
-            try rt.defineMethod(rt.cSet, "add?", setAddP);
-            try rt.defineMethod(rt.cSet, "include?", hashIncludes);
-            try rt.defineMethod(rt.cSet, "member?", hashIncludes);
-            try rt.defineMethod(rt.cSet, "===", hashIncludes);
-            try rt.defineMethod(rt.cSet, "delete", setDelete);
-            try rt.defineMethod(rt.cSet, "delete?", setDeleteP);
-            try rt.defineMethod(rt.cSet, "size", hashSize);
-            try rt.defineMethod(rt.cSet, "length", hashSize);
-            try rt.defineMethod(rt.cSet, "empty?", setEmpty);
-            try rt.defineMethod(rt.cSet, "clear", setClear);
-            try rt.defineMethod(rt.cSet, "to_a", setToA);
-            try rt.defineMethod(rt.cSet, "compare_by_identity", hashCompareById);
-            try rt.defineMethod(rt.cSet, "compare_by_identity?", hashComparesById);
+            try rt.defineFrozenMethod(rt.cSet, "initialize", setInitialize);
+            try rt.defineFrozenMethod(rt.cSet, "add", setAdd);
+            try rt.defineFrozenMethod(rt.cSet, "<<", setAdd);
+            try rt.defineFrozenMethod(rt.cSet, "add?", setAddP);
+            try rt.defineFrozenMethod(rt.cSet, "include?", hashIncludes);
+            try rt.defineFrozenMethod(rt.cSet, "member?", hashIncludes);
+            try rt.defineFrozenMethod(rt.cSet, "===", hashIncludes);
+            try rt.defineFrozenMethod(rt.cSet, "delete", setDelete);
+            try rt.defineFrozenMethod(rt.cSet, "delete?", setDeleteP);
+            try rt.defineFrozenMethod(rt.cSet, "size", hashSize);
+            try rt.defineFrozenMethod(rt.cSet, "length", hashSize);
+            try rt.defineFrozenMethod(rt.cSet, "empty?", setEmpty);
+            try rt.defineFrozenMethod(rt.cSet, "clear", setClear);
+            try rt.defineFrozenMethod(rt.cSet, "to_a", setToA);
+            try rt.defineFrozenMethod(rt.cSet, "compare_by_identity", hashCompareById);
+            try rt.defineFrozenMethod(rt.cSet, "compare_by_identity?", hashComparesById);
         }
 
         /// `Set#initialize`: `Set.new` is empty, `Set.new(ary)` adds each element.

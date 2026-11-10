@@ -250,28 +250,28 @@ pub const RMethod = struct {
     pub fn initialize(rt: *Runtime) !void {
         rt.cMethod = try rt.defineClass("Method", rt.cObject);
         try rt.undefAllocFunc(rt.cMethod);
-        try rt.defineMethod(rt.cMethod, "call", doCall);
-        try rt.defineMethod(rt.cMethod, "arity", getArity);
-        try rt.defineMethod(rt.cMethod, "name", getName);
-        try rt.defineMethod(rt.cMethod, "owner", getOwner);
-        try rt.defineMethod(rt.cMethod, "receiver", getReceiver);
-        try rt.defineMethod(rt.cMethod, "parameters", getParameters);
-        try rt.defineMethod(rt.cMethod, "==", methodEqual);
-        try rt.defineMethod(rt.cMethod, "eql?", methodEqual);
-        try rt.defineMethod(rt.mKernel, "method", objMethod);
+        try rt.defineFrozenMethod(rt.cMethod, "call", doCall);
+        try rt.defineFrozenMethod(rt.cMethod, "arity", getArity);
+        try rt.defineFrozenMethod(rt.cMethod, "name", getName);
+        try rt.defineFrozenMethod(rt.cMethod, "owner", getOwner);
+        try rt.defineFrozenMethod(rt.cMethod, "receiver", getReceiver);
+        try rt.defineFrozenMethod(rt.cMethod, "parameters", getParameters);
+        try rt.defineFrozenMethod(rt.cMethod, "==", methodEqual);
+        try rt.defineFrozenMethod(rt.cMethod, "eql?", methodEqual);
+        try rt.defineFrozenMethod(rt.mKernel, "method", objMethod);
 
         rt.cUnboundMethod = try rt.defineClass("UnboundMethod", rt.cObject);
         try rt.undefAllocFunc(rt.cUnboundMethod);
-        try rt.defineMethod(rt.cUnboundMethod, "arity", getArity);
-        try rt.defineMethod(rt.cUnboundMethod, "name", getName);
-        try rt.defineMethod(rt.cUnboundMethod, "owner", getOwner);
-        try rt.defineMethod(rt.cUnboundMethod, "parameters", getParameters);
-        try rt.defineMethod(rt.cUnboundMethod, "bind", unboundBind);
-        try rt.defineMethod(rt.cUnboundMethod, "bind_call", unboundBindCall);
-        try rt.defineMethod(rt.cUnboundMethod, "==", methodEqual);
-        try rt.defineMethod(rt.cUnboundMethod, "eql?", methodEqual);
-        try rt.defineMethod(rt.cModule, "instance_method", modInstanceMethod);
-        try rt.defineMethod(rt.cModule, "public_instance_method", modPublicInstanceMethod);
+        try rt.defineFrozenMethod(rt.cUnboundMethod, "arity", getArity);
+        try rt.defineFrozenMethod(rt.cUnboundMethod, "name", getName);
+        try rt.defineFrozenMethod(rt.cUnboundMethod, "owner", getOwner);
+        try rt.defineFrozenMethod(rt.cUnboundMethod, "parameters", getParameters);
+        try rt.defineFrozenMethod(rt.cUnboundMethod, "bind", unboundBind);
+        try rt.defineFrozenMethod(rt.cUnboundMethod, "bind_call", unboundBindCall);
+        try rt.defineFrozenMethod(rt.cUnboundMethod, "==", methodEqual);
+        try rt.defineFrozenMethod(rt.cUnboundMethod, "eql?", methodEqual);
+        try rt.defineFrozenMethod(rt.cModule, "instance_method", modInstanceMethod);
+        try rt.defineFrozenMethod(rt.cModule, "public_instance_method", modPublicInstanceMethod);
     }
 
     /// Both are read out of the cell and held: the body can collect, and the bound
@@ -639,9 +639,9 @@ pub const RCRef = struct {
 
     pub fn initialize(rt: *Runtime) !void {
         try rt.undefAllocFunc(rt.cCRef);
-        try rt.defineMethod(rt.cCRef, "visibility", crefVisibility);
-        try rt.defineMethod(rt.cCRef, "outer", crefOuter);
-        try rt.defineMethod(rt.cCRef, "klass", crefKlass);
+        try rt.defineFrozenMethod(rt.cCRef, "visibility", crefVisibility);
+        try rt.defineFrozenMethod(rt.cCRef, "outer", crefOuter);
+        try rt.defineFrozenMethod(rt.cCRef, "klass", crefKlass);
     }
 };
 
@@ -790,8 +790,8 @@ pub const RBlock = struct {
 
     pub fn initialize(rt: *Runtime) !void {
         rt.cProc = try rt.defineClass("Proc", rt.cObject);
-        try rt.defineMethod(rt.cProc, "arity", procArity);
-        try rt.defineMethod(rt.cProc, "lambda?", procLambdaP);
+        try rt.defineFrozenMethod(rt.cProc, "arity", procArity);
+        try rt.defineFrozenMethod(rt.cProc, "lambda?", procLambdaP);
         try rt.undefAllocFunc(rt.cProc);
         // Frame-special, public, variadic (the receiver block's own arity governs;
         // see the `.block_call` arm of the `.call` opcode). Public because a call

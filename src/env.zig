@@ -51,10 +51,10 @@ pub fn initialize(rt: *Runtime) !void {
 
     const handle = scope.holdRef(env);
 
-    try rt.defineSingletonMethod(env, "[]", envGet);
-    try rt.defineSingletonMethod(handle.get(), "[]=", envSet);
+    try rt.defineSingletonFrozenMethod(env, "[]", envGet);
+    try rt.defineSingletonFrozenMethod(handle.get(), "[]=", envSet);
     for ([_][]const u8{ "key?", "has_key?", "include?", "member?" }) |name| {
-        try rt.defineSingletonMethod(handle.get(), name, envHasKey);
+        try rt.defineSingletonFrozenMethod(handle.get(), name, envHasKey);
     }
     _ = try rt.defineConst("ENV", handle.get());
 }

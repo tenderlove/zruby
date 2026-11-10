@@ -5,10 +5,14 @@ module ZRuby
   module JSON
     class ParserError < StandardError; end
 
+    # @frozen
+    #: (String) -> untyped
     def self.parse(source)
       Primitive.rb_zruby_json_parse(source, ParserError)
     end
 
+    # @frozen
+    #: (untyped) -> String
     def self.generate(value)
       Primitive.rb_zruby_json_generate(value)
     end

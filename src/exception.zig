@@ -74,12 +74,12 @@ pub const RException = struct {
 
     pub fn initialize(rt: *Runtime) !void {
         try rt.defineAllocFunc(rt.cException, exceptionAlloc);
-        try rt.defineMethod(rt.cException, "initialize", excInitialize);
-        try rt.defineMethod(rt.cException, "message", excMessage);
-        try rt.defineMethod(rt.cException, "to_s", excMessage);
-        try rt.defineMethod(rt.cException, "backtrace", excBacktrace);
-        try rt.defineMethod(rt.eLoadError, "path", loadErrorPath);
-        try rt.defineMethod(rt.mKernel, "raise", kernelRaise);
+        try rt.defineFrozenMethod(rt.cException, "initialize", excInitialize);
+        try rt.defineFrozenMethod(rt.cException, "message", excMessage);
+        try rt.defineFrozenMethod(rt.cException, "to_s", excMessage);
+        try rt.defineFrozenMethod(rt.cException, "backtrace", excBacktrace);
+        try rt.defineFrozenMethod(rt.eLoadError, "path", loadErrorPath);
+        try rt.defineFrozenMethod(rt.mKernel, "raise", kernelRaise);
     }
 
     fn exceptionAlloc(rt: *Runtime, class: Value) Error!Value {

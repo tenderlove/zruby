@@ -414,9 +414,9 @@ pub const RISeq = struct {
     pub fn initialize(rt: *Runtime) !void {
         rt.mRubyVM = try rt.defineModule("RubyVM");
         rt.cISeq = try rt.defineClassUnder(rt.mRubyVM, "InstructionSequence", rt.cObject);
-        try rt.defineMethod(rt.cISeq, "path", originPath);
-        try rt.defineMethod(rt.cISeq, "disasm", iseqDisasm);
-        try rt.defineSingletonMethod(rt.cISeq, "of", iseqOf);
+        try rt.defineFrozenMethod(rt.cISeq, "path", originPath);
+        try rt.defineFrozenMethod(rt.cISeq, "disasm", iseqDisasm);
+        try rt.defineSingletonFrozenMethod(rt.cISeq, "of", iseqOf);
     }
 };
 

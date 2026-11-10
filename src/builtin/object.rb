@@ -1,9 +1,11 @@
 class BasicObject
+  # @frozen
   #: (untyped) -> bool
   def != other
     !Primitive.send(self, :==, other)
   end
 
+  # @frozen
   #: (*untyped) { (*untyped) -> untyped } -> untyped
   def instance_exec *args, &blk
     # A BasicObject has no Kernel of its own.
@@ -11,6 +13,7 @@ class BasicObject
     Primitive.rb_instance_exec(self, blk, args)
   end
 
+  # @frozen
   #: (?String, ?String?, ?Integer?) ?{ (untyped) -> untyped } -> untyped
   def instance_eval *args, &blk
     if blk.nil?
@@ -25,6 +28,8 @@ class BasicObject
 end
 
 class Object
+  # @frozen
+  #: () -> bool
   def !
     if self
       false
@@ -33,22 +38,28 @@ class Object
     end
   end
 
+  # @frozen
+  #: (untyped) -> bool
   def === other
     equal?(other) || Primitive.send(self, :==, other)
   end
 
+  # @frozen
+  #: () -> String
   def inspect
     "#<" + self.class.name + ":0x" + sprintf("%016x", Primitive.address_of(self)) + ">"
   end
 end
 
 module Kernel
+  # @frozen
   #: (*untyped) -> self
   def extend *mods
     singleton_class.include *mods
     self
   end
 
+  # @frozen
   #: () { (*untyped) -> untyped } -> untyped
   def proc(&block)
     raise ArgumentError, "tried to create Proc object without a block" if block.nil?
@@ -57,17 +68,20 @@ module Kernel
 
   # No `&block` parameter: binding one would turn a literal block into a Proc
   # before the primitive could tell the two apart.
+  # @frozen
   #: () { (*untyped) -> untyped } -> untyped
   def lambda
     Primitive.rb_block_lambda
   end
 
+  # @frozen
   #: () { (untyped) -> void } -> untyped
   def tap
     yield self
     self
   end
 
+  # @frozen
   #: () { () -> untyped } -> untyped
   def loop
     while true
@@ -77,10 +91,13 @@ module Kernel
     e.result
   end
 
+  # @frozen
+  #: () -> String
   def to_s
     "#<" + self.class.name + ":0x" + sprintf("%016x", Primitive.address_of(self)) + ">"
   end
 
+  # @frozen
   #: (String, ?Binding?, ?String?, ?Integer?) -> untyped
   def eval src, binding = nil, file = nil, line = nil
     if binding.nil?
@@ -90,10 +107,14 @@ module Kernel
     end
   end
 
+  # @frozen
+  #: (Symbol | String) -> untyped
   def instance_variable_get name
     Primitive.rb_getiv self, name
   end
 
+  # @frozen
+  #: (Symbol | String, ?Method | UnboundMethod | Proc) ?{ (*untyped) -> untyped } -> Symbol
   def define_singleton_method name, method = nil, &blk
     body = method
     if body.nil?
@@ -105,12 +126,14 @@ module Kernel
     Primitive.rb_define_method singleton_class, name, body, nil
   end
 
+  # @frozen
   #: () { () -> void } -> Proc
   def at_exit(&blk)
     raise ArgumentError, "called without a block" if blk.nil?
     Primitive.rb_set_end_proc(blk)
   end
 
+  # @frozen
   #: (*untyped) { (untyped) -> untyped } -> untyped
   def catch *args
     raise LocalJumpError, "no block given" unless block_given?
@@ -124,17 +147,20 @@ module Kernel
     end
   end
 
+  # @frozen
   #: (*untyped) -> bot
   def throw *args
     raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 1..2)" if args.empty? || args.size > 2
     Primitive.rb_throw args[0], args[1]
   end
 
+  # @frozen
   #: (?(Integer | Range[Integer]), ?Integer?) -> Array[Thread::Backtrace::Location]?
   def caller_locations start = 1, length = nil
     Primitive.send(Thread::Backtrace, :locations, start, length)
   end
 
+  # @frozen
   #: (?(Integer | Range[Integer]), ?Integer?) -> Array[String]?
   def caller start = 1, length = nil
     locations = Primitive.send(Thread::Backtrace, :locations, start, length)
@@ -144,6 +170,7 @@ module Kernel
   module_function :catch, :throw, :caller_locations, :caller
   private :at_exit, :lambda, :proc
 
+  # @frozen
   #: (untyped, ?Integer) -> Integer
   def Integer(arg, base = 0)
     unless base.equal?(0) || Primitive.rb_builtin_is_string(arg)
@@ -173,6 +200,7 @@ module Kernel
     n
   end
 
+  # @frozen
   #: (untyped) -> Array
   def Array arg
     return arg if Primitive.rb_builtin_is_array(arg)

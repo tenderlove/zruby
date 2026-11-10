@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 module Enumerable
+  # @frozen
   #: () -> Array
   def to_a
     out = []
@@ -8,6 +9,7 @@ module Enumerable
     out
   end
 
+  # @frozen
   #: () ?{ (untyped, Integer) -> void } -> untyped
   def each_with_index
     return to_enum(:each_with_index) { enum_size } unless block_given?
@@ -20,6 +22,7 @@ module Enumerable
     self
   end
 
+  # @frozen
   #: (untyped) ?{ (untyped, untyped) -> void } -> untyped
   def each_with_object memo
     return to_enum(:each_with_object, memo) { enum_size } unless block_given?
@@ -27,6 +30,7 @@ module Enumerable
     memo
   end
 
+  # @frozen
   #: (untyped) ?{ (untyped) -> untyped } -> Array
   def grep pattern
     out = []
@@ -37,6 +41,7 @@ module Enumerable
     out
   end
 
+  # @frozen
   #: (*untyped) ?{ (untyped) -> boolish } -> fix
   def count *args
     n = 0
@@ -50,12 +55,14 @@ module Enumerable
     n
   end
 
+  # @frozen
   #: (untyped) -> bool
   def include? item
     each { |elem, argc| Primitive.pack_args; return true if elem == item }
     false
   end
 
+  # @frozen
   #: () ?{ (untyped) -> boolish } -> untyped
   def find
     return to_enum(:find) unless block_given?
@@ -63,6 +70,7 @@ module Enumerable
     nil
   end
 
+  # @frozen
   #: (*untyped) ?{ (untyped) -> boolish } -> untyped
   def find_index *args
     i = 0
@@ -82,6 +90,7 @@ module Enumerable
     nil
   end
 
+  # @frozen
   #: () ?{ (untyped) -> untyped } -> (Array | Enumerator)
   def map
     return to_enum(:map) { enum_size } unless block_given?
@@ -92,6 +101,7 @@ module Enumerable
 
   # One level of flattening, as in CRuby: an Array the block answers spreads,
   # anything else is pushed whole.
+  # @frozen
   #: () ?{ (untyped) -> untyped } -> (Array | Enumerator)
   def flat_map
     return to_enum(:flat_map) { enum_size } unless block_given?
@@ -108,6 +118,7 @@ module Enumerable
     out
   end
 
+  # @frozen
   #: () ?{ (untyped) -> boolish } -> (Array | Enumerator)
   def select
     return to_enum(:select) { enum_size } unless block_given?
@@ -116,6 +127,7 @@ module Enumerable
     out
   end
 
+  # @frozen
   #: () ?{ (untyped) -> boolish } -> (Array | Enumerator)
   def reject
     return to_enum(:reject) { enum_size } unless block_given?
@@ -124,6 +136,7 @@ module Enumerable
     out
   end
 
+  # @frozen
   #: () ?{ (untyped) -> untyped } -> (Array | Enumerator)
   def filter_map
     return to_enum(:filter_map) { enum_size } unless block_given?
@@ -136,6 +149,7 @@ module Enumerable
     out
   end
 
+  # @frozen
   #: () ?{ (untyped) -> boolish } -> bool
   def any?
     if block_given?
@@ -147,6 +161,7 @@ module Enumerable
     false
   end
 
+  # @frozen
   #: () ?{ (untyped) -> boolish } -> bool
   def all?
     if block_given?
@@ -157,6 +172,7 @@ module Enumerable
     true
   end
 
+  # @frozen
   #: () ?{ (untyped) -> boolish } -> bool
   def none?
     if block_given?
@@ -167,6 +183,7 @@ module Enumerable
     true
   end
 
+  # @frozen
   #: () ?{ (untyped) -> boolish } -> bool
   def one?
     n = 0
@@ -191,6 +208,7 @@ module Enumerable
   # `inject`, `inject(init)`, `inject(sym)` and `inject(init, sym)`. A lone
   # argument is the initial value when there is a block and the operator symbol
   # when there is not, which is how CRuby's `enum_inject` reads its arguments.
+  # @frozen
   #: (*untyped) ?{ (untyped, untyped) -> untyped } -> untyped
   def inject *args
     if args.length > 1
@@ -224,6 +242,7 @@ module Enumerable
     memo
   end
 
+  # @frozen
   #: (?untyped) ?{ (untyped) -> untyped } -> untyped
   def sum init = 0
     memo = init
@@ -235,6 +254,7 @@ module Enumerable
     memo
   end
 
+  # @frozen
   #: (?untyped) ?{ (untyped, untyped) -> untyped } -> untyped
   def max n = nil
     raise NotImplementedError, "Enumerable#max(n)" unless n.nil?
@@ -266,6 +286,7 @@ module Enumerable
     best
   end
 
+  # @frozen
   #: (?untyped) ?{ (untyped, untyped) -> untyped } -> untyped
   def min n = nil
     raise NotImplementedError, "Enumerable#min(n)" unless n.nil?
@@ -298,6 +319,7 @@ module Enumerable
   end
 
   # A bottom-up merge sort over the keys, carrying each element along by index.
+  # @frozen
   #: () ?{ (untyped) -> untyped } -> (Array | Enumerator)
   def sort_by
     return to_enum(:sort_by) { enum_size } unless block_given?
@@ -365,6 +387,7 @@ module Enumerable
     out
   end
 
+  # @frozen
   #: (*untyped) -> untyped
   def first *args
     if args.length.equal? 0
@@ -383,6 +406,7 @@ module Enumerable
     out
   end
 
+  # @frozen
   #: (Integer) -> Array
   def take n
     n = Primitive.coerce_to(n, :int)
@@ -390,6 +414,7 @@ module Enumerable
     first(n)
   end
 
+  # @frozen
   #: () ?{ (untyped) -> boolish } -> (Array | Enumerator)
   def partition
     return to_enum(:partition) { enum_size } unless block_given?
@@ -406,6 +431,7 @@ module Enumerable
     [yes, no]
   end
 
+  # @frozen
   #: () ?{ (untyped) -> untyped } -> (Hash | Enumerator)
   def group_by
     return to_enum(:group_by) { enum_size } unless block_given?
@@ -419,6 +445,7 @@ module Enumerable
     out
   end
 
+  # @frozen
   #: () -> Hash
   def tally
     out = {}
@@ -430,6 +457,7 @@ module Enumerable
     out
   end
 
+  # @frozen
   #: (Integer) ?{ (Array) -> void } -> untyped
   def each_slice n
     raise ArgumentError, "invalid slice size" if n <= 0
@@ -447,6 +475,7 @@ module Enumerable
     self
   end
 
+  # @frozen
   #: (Integer) ?{ (Array) -> void } -> untyped
   def each_cons n
     raise ArgumentError, "invalid size" if n <= 0
@@ -471,6 +500,8 @@ module Enumerable
   private
 
   # What a blockless call's Enumerator reports as its size.
+  # @frozen
+  #: () -> Integer?
   def enum_size
     respond_to?(:size) ? size : nil
   end

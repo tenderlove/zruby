@@ -11,7 +11,7 @@ const RBignum = bignum.RBignum;
 const RNumeric = @import("numeric.zig").RNumeric;
 
 pub fn initialize(rt: *Runtime) !void {
-    try rt.defineMethod(rt.cString, "unpack", strUnpack);
+    try rt.defineFrozenMethod(rt.cString, "unpack", strUnpack);
 }
 
 const native_endian = builtin.cpu.arch.endian();

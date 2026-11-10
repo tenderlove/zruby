@@ -32,12 +32,14 @@ class String
   #   def to_sym: () -> Symbol
   #   def intern: () -> Symbol
 
+  # @frozen
   #: () -> String
   def to_s
     self
   end
   alias to_str to_s
 
+  # @frozen
   #: (?String, ?encoding: untyped, ?capacity: Integer?) -> void
   def initialize str = unspecified = true, encoding: nil, capacity: nil
     Primitive.coerce_to(capacity, :long) unless capacity.nil?
@@ -45,6 +47,7 @@ class String
     force_encoding(encoding) unless encoding.nil?
   end
 
+  # @frozen
   #: () -> String
   def b
     out = +""
@@ -52,6 +55,8 @@ class String
     out.force_encoding(Encoding::BINARY)
   end
 
+  # @frozen
+  #: (Regexp | String, ?String?) ?{ (String) -> _ToS } -> String
   def sub pattern, replacement = nil
     if block_given?
       pat = pattern.is_a?(Regexp) ? pattern : Regexp.new(Regexp.escape(pattern.to_s))
@@ -64,6 +69,8 @@ class String
     end
   end
 
+  # @frozen
+  #: (Regexp | String, ?String?) ?{ (String) -> _ToS } -> String
   def gsub pattern, replacement = nil
     if block_given?
       pat = pattern.is_a?(Regexp) ? pattern : Regexp.new(Regexp.escape(pattern.to_s))
@@ -85,6 +92,7 @@ class String
     end
   end
 
+  # @frozen
   #: (Regexp | String, ?String) ?{ (String) -> untyped } -> String?
   def sub! pattern, replacement = nil, &blk
     raise FrozenError, "can't modify frozen String: #{inspect}" if frozen?
@@ -93,6 +101,7 @@ class String
     replace(blk.nil? ? sub(pat, replacement) : sub(pat, &blk))
   end
 
+  # @frozen
   #: (Regexp | String, ?String) ?{ (String) -> untyped } -> String?
   def gsub! pattern, replacement = nil, &blk
     raise FrozenError, "can't modify frozen String: #{inspect}" if frozen?
@@ -101,6 +110,7 @@ class String
     replace(blk.nil? ? gsub(pat, replacement) : gsub(pat, &blk))
   end
 
+  # @frozen
   #: (String) -> String
   def replace other
     raise FrozenError, "can't modify frozen String: #{inspect}" if frozen?
@@ -111,6 +121,7 @@ class String
     self << other
   end
 
+  # @frozen
   #: () ?{ (String) -> void } -> (String | Enumerator)
   def each_char
     return to_enum(:each_char) { length } unless block_given?
@@ -124,6 +135,7 @@ class String
     self
   end
 
+  # @frozen
   #: (?String?, ?chomp: boolish) -> Array
   def lines sep = $/, chomp: false
     out = []
@@ -134,6 +146,7 @@ class String
   # Each line ends after `sep`. nil yields the whole string, and "" splits it into
   # paragraphs: the blank lines after the first one are skipped, though a run that
   # starts the string stays in its first paragraph.
+  # @frozen
   #: (?String?, ?chomp: boolish) ?{ (String) -> void } -> (String | Enumerator)
   def each_line sep = $/, chomp: false
     return to_enum(:each_line, sep, chomp: chomp) unless block_given?
@@ -199,6 +212,7 @@ class String
     self
   end
 
+  # @frozen
   #: (String) -> untyped
   def unpack1 fmt
     unpack(fmt)[0]
@@ -218,6 +232,7 @@ class String
     out
   end
 
+  # @frozen
   #: (Integer, ?String) -> String
   def ljust width, padstr = " "
     width = Primitive.coerce_to(width, :long)
@@ -284,16 +299,19 @@ class String
     value
   end
 
+  # @frozen
   #: () -> bool
   def empty?
     bytesize == 0
   end
 
+  # @frozen
   #: (String) -> bool
   def include? other
     !Primitive.rb_str_index(self, Primitive.coerce_to(other, :str), 0).nil?
   end
 
+  # @frozen
   #: (*untyped) -> bool
   def start_with? *prefixes
     i = 0
@@ -309,6 +327,7 @@ class String
     false
   end
 
+  # @frozen
   #: (*untyped) -> bool
   def end_with? *suffixes
     i = 0
@@ -319,6 +338,7 @@ class String
     false
   end
 
+  # @frozen
   #: (?String?) -> String
   def chomp(rs = $/)
     str = dup
@@ -328,6 +348,7 @@ class String
 
   # The default separator strips one trailing "\n", "\r\n" or "\r"; "" strips
   # every trailing newline; anything else strips itself. nil if nothing went.
+  # @frozen
   #: (?String?) -> String?
   def chomp!(rs = $/)
     # Even when there is nothing to strip, as CRuby does.

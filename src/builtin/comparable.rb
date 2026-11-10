@@ -2,6 +2,7 @@
 
 module Comparable
   # FIXME: prevent infinite recursion
+  # @frozen
   #: (untyped) -> bool
   def ==(other)
     return true if equal?(other)
@@ -39,6 +40,7 @@ module Comparable
     c <= 0
   end
 
+  # @frozen
   #: (untyped, untyped) -> bool
   def between?(min, max)
     c = Primitive.rb_ensure_cmp(self <=> min, self, min)
@@ -52,6 +54,7 @@ module Comparable
   # `clamp(min, max)` or `clamp(range)`. Splatted rather than `max = nil` because an
   # explicit `clamp(x, nil)` is the two-argument form with no upper bound, which a
   # default could not tell apart from the one-argument form.
+  # @frozen
   #: (*untyped) -> untyped
   def clamp(*args)
     if args.length == 1

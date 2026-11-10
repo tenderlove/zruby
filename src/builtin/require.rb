@@ -5,16 +5,22 @@ module RubyVM
   module FeatureLoader
     LOADING = {}
 
+    # @frozen
+    #: (String) -> String?
     def self.find_feature_or_file(feature)
       Primitive.rb_find_feature(feature)
     end
 
+    # @frozen
+    #: (String) -> bool
     def self.loaded?(path)
       $LOADED_FEATURES.include?(path)
     end
 
     # true when this thread now holds `path`, otherwise the thread that does. Only
     # native calls between the read and the write, so no thread switch splits them.
+    # @frozen
+    #: (String) -> (bool | Thread)
     def self.claim path
       owner = LOADING[path]
       return owner if owner
@@ -22,17 +28,23 @@ module RubyVM
       true
     end
 
+    # @frozen
+    #: (String, Thread) -> bool
     def self.held_by? path, thread
       LOADING[path].equal?(thread)
     end
 
     # Appended only on success, and only after the body has run: a file that raises
     # never counted as loaded.
+    # @frozen
+    #: (String) -> void
     def self.finish(path)
       LOADING.delete(path)
       $LOADED_FEATURES << path
     end
 
+    # @frozen
+    #: (String) -> void
     def self.abandon(path)
       LOADING.delete(path)
     end
@@ -40,6 +52,8 @@ module RubyVM
     # Claims `path` for this thread, first waiting out another thread's load of it.
     # false when there's nothing left to load: it finished meanwhile, or this thread
     # is the one loading it.
+    # @frozen
+    #: (String) -> bool
     def self.acquire path
       owner = claim(path)
       while owner != true
@@ -60,6 +74,8 @@ module RubyVM
 
     # Requires the file behind a pending autoload. false when this thread is partway
     # through loading that file itself, so the constant is undefined only for it.
+    # @frozen
+    #: (String) -> bool
     def self.run_autoload feature
       require feature
       !held_by?(find_feature_or_file(feature), Thread.current)
@@ -68,6 +84,7 @@ module RubyVM
 end
 
 module Kernel
+  #: (String) -> bool
   def require feature
     path = RubyVM::FeatureLoader.find_feature_or_file(feature)
     if path.nil?
@@ -87,19 +104,24 @@ module Kernel
     true
   end
 
+  # @frozen
   #: (Symbol | String, String) -> nil
   def autoload name, path
     Primitive.rb_autoload(Primitive.rb_caller_cref, name, path)
   end
 
+  #: (String, ?bool) -> bool
   def load(path)
     Primitive.rb_load_file(path)
   end
 
+  #: (String) -> bool
   def require_relative feature
     require Primitive.rb_expand_relative(feature)
   end
 
+  # @frozen
+  #: () -> String?
   def __dir__
     File.dirname(Primitive.rb_caller_iseq.path)
   end

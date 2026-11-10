@@ -16,11 +16,13 @@ const RMethodDef = @import("method.zig").RMethodDef;
 const RMethodObj = @import("method.zig").RMethodObj;
 const RtError = @import("runtime.zig").Error;
 const encoding = @import("encoding.zig");
-const primitive = @import("primitive.zig");
+pub const primitive = @import("primitive.zig");
 const Function = function_mod.Function;
+const lir = @import("backends/vm/lir.zig");
+const EncodedISeq = vm_interp.EncodedISeq;
 
 /// One builtin feature: a name for failure reports and the embedded source.
-const Feature = struct {
+pub const Feature = struct {
     name: []const u8,
     file: []const u8,
     source: []const u8,
@@ -29,7 +31,7 @@ const Feature = struct {
 /// Load order is meaningful — a later file may reopen classes or call methods
 /// an earlier one defined — so this is an ordered list, not a directory scan.
 /// CRuby's `rb_call_builtin_inits` is the same hand-maintained list.
-const features = [_]Feature{
+pub const core_features = [_]Feature{
     .{ .name = "object", .file = "<internal:object>", .source = @embedFile("builtin/object.rb") },
     .{ .name = "class", .file = "<internal:class>", .source = @embedFile("builtin/class.rb") },
     .{ .name = "exception", .file = "<internal:exception>", .source = @embedFile("builtin/exception.rb") },
@@ -65,30 +67,32 @@ const features = [_]Feature{
     .{ .name = "marshal", .file = "<internal:marshal>", .source = @embedFile("builtin/marshal.rb") },
     .{ .name = "zruby/profiler", .file = "<internal:zruby>", .source = @embedFile("builtin/zruby/profiler.rb") },
     .{ .name = "zruby/json", .file = "<internal:zruby>", .source = @embedFile("builtin/zruby/json.rb") },
-} ++ test_features;
+};
 
 /// Loaded only where the primitives behind it exist. See `primitive.test_builtins`.
-const test_features = if (primitive.test_builtins) [_]Feature{
+pub const test_features = [_]Feature{
     .{ .name = "ruby_vm/shape", .file = "<internal:ruby_vm>", .source = @embedFile("builtin/ruby_vm/shape.rb") },
     .{ .name = "ruby_vm/test_support", .file = "<internal:ruby_vm>", .source = @embedFile("builtin/ruby_vm/test_support.rb") },
     .{ .name = "objspace", .file = "<internal:objspace>", .source = @embedFile("builtin/objspace.rb") },
-} else [_]Feature{};
+};
 
-pub fn load(vm: *VM) !void {
-    // Nothing allocated here outlives the load, so it all goes at once. The page
-    // allocator rather than the caller's: a checking one would find nothing to
-    // report under an arena, and only pay for stack traces.
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
+pub const all_features = core_features ++ test_features;
+
+pub const features = core_features ++ if (primitive.test_builtins) test_features else [_]Feature{};
+
+/// Compile builtin features into `Runtime`-free `EncodedISeq`s in `alloc`.
+pub fn compileFeatures(alloc: std.mem.Allocator, feat_list: []const Feature, prims: []const primitive.Builtin) ![]const EncodedISeq {
+    var scratch_arena = std.heap.ArenaAllocator.init(alloc);
+    defer scratch_arena.deinit();
+    const scratch = scratch_arena.allocator();
 
     var funcs: std.ArrayList(*Function) = .empty;
     var map: Function.ClassTable = .empty;
 
-    for (features) |feature| {
-        const func = try function_mod.compileBuiltinScope(alloc, feature.file, feature.source);
-        try func.gatherMethods(alloc, &map);
-        try funcs.append(alloc, func);
+    for (feat_list) |feature| {
+        const func = try function_mod.compileBuiltinScopeWithPrimitives(scratch, feature.file, feature.source, prims);
+        try func.gatherMethods(scratch, &map);
+        try funcs.append(scratch, func);
     }
 
     // Now that we've collected all functions, lets give them an
@@ -101,12 +105,25 @@ pub fn load(vm: *VM) !void {
         }
     }
 
+    const encoded = try alloc.alloc(EncodedISeq, funcs.items.len);
+    for (funcs.items, encoded) |func, *slot| {
+        slot.* = try vm_interp.compileISeq(alloc, func, lir.num_regs);
+    }
+    return encoded;
+}
+
+pub fn compile(alloc: std.mem.Allocator) ![]const EncodedISeq {
+    return compileFeatures(alloc, &features, &primitive.table);
+}
+
+pub fn loadEncoded(alloc: std.mem.Allocator, vm: *VM, encoded: []const EncodedISeq) !void {
     const scope = vm.rt.newScope();
     defer scope.release();
-    const iseqs = try alloc.alloc(Ref, funcs.items.len);
+    const iseqs = try alloc.alloc(Ref, encoded.len);
+    defer alloc.free(iseqs);
 
-    for (funcs.items, iseqs) |func, *iseq| {
-        iseq.* = scope.holdRef(try vm_interp.encode(alloc, vm.rt, func));
+    for (encoded, iseqs) |enc, *iseq| {
+        iseq.* = scope.holdRef(try vm_interp.loadISeq(alloc, vm.rt, enc));
         // The value of a builtin file's last expression means nothing.
         _ = try vm.eval(iseq.get());
     }
@@ -114,6 +131,20 @@ pub fn load(vm: *VM) !void {
     // Only now does every method a `callstatic` can name exist, and no program has run
     // yet to define its own.
     for (iseqs) |iseq| vm_interp.link(vm.rt, iseq.get().cast(RISeq));
+}
+
+pub const iseq_binary = @import("iseq_binary.zig");
+
+pub fn load(vm: *VM, precompiled_bytes: []const u8) !void {
+    // Nothing allocated here outlives the load, so it all goes at once. The page
+    // allocator rather than the caller's: a checking one would find nothing to
+    // report under an arena, and only pay for stack traces.
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const encoded = try iseq_binary.deserialize(alloc, precompiled_bytes);
+    try loadEncoded(alloc, vm, encoded);
 }
 
 const testing = std.testing;
@@ -238,13 +269,30 @@ test "a builtin method can't be redefined unless ZRUBY_ALLOW_REDEF is set" {
 
     for ([_][]const u8{
         "class Integer; def <(o) = true; end",
-        "class String; def frozen? = false; end",
+        "module Kernel; def frozen? = false; end",
+        "class String; def length = 0; end",
         "def puts(x) = nil",
         "class Array; alias_method :size, :first; end",
-        "module M; def frozen? = false; end; String.include(M)",
+        "module M; def is_a?(c) = true; end; String.include(M)",
     }) |src| {
         _ = try vm.expectRaises(mem, vm.eRuntimeError(), src);
     }
+}
+
+test "Kernel#require, require_relative, and load can be redefined without ZRUBY_ALLOW_REDEF" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\module Kernel
+        \\  alias_method :orig_require, :require
+        \\  def require(path) = :patched_require
+        \\  def require_relative(path) = :patched_rr
+        \\  def load(path) = :patched_load
+        \\end
+        \\[require("a"), require_relative("b"), load("c")] == [:patched_require, :patched_rr, :patched_load]
+    ));
 }
 
 test "a sealed builtin still takes new methods, and a user subclass still overrides" {
@@ -294,12 +342,12 @@ test "a method defined in an included module is checked against what it would sh
         \\String.include(Q)
         \\[
         \\  try_it { module M; def fin = 2; end },
-        \\  try_it { module Q; def frozen? = false; end },
+        \\  try_it { module Q; def is_a?(c) = true; end },
         \\  try_it { module Q; def shout = 1; end },
         \\].inspect
     );
     try testing.expectEqualStrings(
-        "[\"can't override final method A#fin in B through M\", \"can't redefine builtin method String#frozen? through Q (set ZRUBY_ALLOW_REDEF=1 to allow)\", :allowed]",
+        "[\"can't override final method A#fin in B through M\", \"can't override final method Kernel#is_a? in String through Q\", :allowed]",
         got.cast(RString).slice(),
     );
 }
