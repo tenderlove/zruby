@@ -16,6 +16,7 @@ const RString = @import("string.zig").RString;
 const RNumeric = @import("numeric.zig").RNumeric;
 const handle = @import("handle.zig");
 const Wants = @import("reactor.zig").Wants;
+const Job = @import("blocking.zig").Job;
 const Scheduler = @import("scheduler.zig").Scheduler;
 const FiberState = @import("fiber.zig").FiberState;
 
@@ -332,6 +333,7 @@ pub const ThreadState = struct {
     pending_raise: Value = Value.absent,
     waiting_wants: Wants = .read,
     interruptible: bool = false,
+    blocking_job: ?*Job = null,
     /// `blocked` is waiting on another thread (`join`); `io_wait` is parked on an fd in
     /// the reactor. They differ in who can wake it: a `blocked` thread needs another
     /// thread to finish, so a run queue with only `blocked` threads is a deadlock, while

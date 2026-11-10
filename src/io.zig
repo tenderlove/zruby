@@ -10,6 +10,7 @@ const Value = @import("value.zig").Value;
 const RString = @import("string.zig").RString;
 const RArray = @import("array.zig").RArray;
 const errno = @import("errno.zig");
+const Job = @import("blocking.zig").Job;
 
 pub const RIO = struct {
     header: ObjectHeader,
@@ -82,10 +83,11 @@ pub fn readOnce(fd: i32, buf: []u8) !?usize {
 /// Put `fd` in non-blocking mode, so the chokepoints above can park on it instead of
 /// blocking the one OS thread everything runs on.
 ///
-/// Applied to pipes (and later sockets) at creation. Deliberately *not* applied to
-/// regular files — `O_NONBLOCK` does nothing for them, they are always "ready" — nor to
-/// the inherited fds 0/1/2, where the flag is a property of the shared file description
-/// and would leak out to whatever else holds the other end, the terminal included.
+/// Applied to pipes (and later sockets) at creation, and to anything `File.open` opens
+/// that isn't a regular file. Deliberately *not* applied to regular files — `O_NONBLOCK`
+/// does nothing for them, they are always "ready" — nor to the inherited fds 0/1/2, where
+/// the flag is a property of the shared file description and would leak out to whatever
+/// else holds the other end, the terminal included.
 pub fn setNonblock(fd: i32) !void {
     const flags = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
     if (flags < 0) return error.FcntlFailed;
@@ -255,10 +257,19 @@ pub fn builtinFileOpen(rt: *Runtime, path_arg: Value, mode_arg: Value) Error!Val
 
     var attempt: u8 = 0;
     while (true) {
-        const fd = open(@ptrCast(&pathbuf), oflag, @as(c_uint, 0o644));
-        if (fd >= 0) return RIO.init(rt, rt.cFile, fd, true);
+        // A FIFO with no writer, or a slow filesystem, can block `open`.
+        var job: OpenJob = .{ .path = @ptrCast(&pathbuf), .oflag = oflag };
+        rt.scheduler.runBlocking(&job.job);
+        if (job.fd >= 0) {
+            setNonblockUnlessRegular(job.fd);
+            return RIO.init(rt, rt.cFile, job.fd, true);
+        }
 
-        const e = std.c.errno(fd);
+        const e = job.err;
+        if (e == .INTR) {
+            try rt.checkInterrupts();
+            continue;
+        }
         if ((e == .MFILE or e == .NFILE) and attempt < 3) {
             attempt += 1;
             rt.gcForFd();
@@ -266,6 +277,38 @@ pub fn builtinFileOpen(rt: *Runtime, path_arg: Value, mode_arg: Value) Error!Val
         }
         return errno.raise(rt, e, "rb_sysopen", path);
     }
+}
+
+const OpenJob = struct {
+    job: Job = .{ .run = run },
+    path: [*:0]const u8,
+    oflag: std.c.O,
+    fd: i32 = -1,
+    err: std.c.E = .SUCCESS,
+
+    fn run(j: *Job) void {
+        const self: *OpenJob = @fieldParentPtr("job", j);
+        while (true) {
+            if (j.isInterrupted()) {
+                self.err = .INTR;
+                return;
+            }
+            self.fd = open(self.path, self.oflag, 0o644);
+            if (self.fd >= 0) return;
+            self.err = std.c.errno(self.fd);
+            if (self.err != .INTR) return;
+        }
+    }
+};
+
+/// A FIFO, device, or socket opened by path reads and writes through the same chokepoints
+/// as a pipe, so it has to park on `EAGAIN` rather than block the OS thread. The open
+/// file description is fresh, so the flag reaches nobody else.
+fn setNonblockUnlessRegular(fd: i32) void {
+    var st: Stat = undefined;
+    if (statOf(.{ .fd = fd }, &st) != .SUCCESS) return;
+    if (st.mode & std.c.S.IFMT == std.c.S.IFREG) return;
+    setNonblock(fd) catch {};
 }
 
 /// A path argument copied into `buf` with the NUL a syscall needs. Answers the slice

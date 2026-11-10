@@ -1,0 +1,373 @@
+const std = @import("std");
+const ThreadState = @import("thread.zig").ThreadState;
+const Reactor = @import("reactor.zig").Reactor;
+
+pub const Job = struct {
+    run: *const fn (*Job) void,
+    waiter: *ThreadState = undefined,
+    next: ?*Job = null,
+    /// Set by `Blocking.interrupt` before the worker is signalled. `run` sees its
+    /// syscall fail with `EINTR`; it retries unless this is set, then gives up with
+    /// `EINTR` for the waiter to take its interrupt on.
+    interrupted: std.atomic.Value(bool) = .init(false),
+
+    pub fn isInterrupted(self: *const Job) bool {
+        return self.interrupted.load(.acquire);
+    }
+};
+
+/// Delivered to a worker to get its syscall back with `EINTR`. Reserved from `trap`.
+const unblock_signal: std.c.SIG = .VTALRM;
+var handler_installed = std.atomic.Value(bool).init(false);
+
+fn onUnblock(_: std.c.SIG) callconv(.c) void {}
+
+/// The handler does nothing; without `SA_RESTART`, its delivery is what matters.
+fn installHandler() void {
+    if (handler_installed.swap(true, .acq_rel)) return;
+    const act: std.posix.Sigaction = .{
+        .handler = .{ .handler = onUnblock },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(unblock_signal, &act, null);
+}
+
+/// The worker threads behind `Scheduler.runBlocking`. Started on demand and kept idle
+/// once started.
+pub const Blocking = struct {
+    const max_workers = 16;
+    /// How often a job that was interrupted but hasn't come back gets signalled again.
+    pub const kick_interval_ns: u64 = 10 * std.time.ns_per_ms;
+
+    const Worker = struct {
+        thread: std.Thread,
+        /// What it's running now. Under `mutex`.
+        job: ?*Job = null,
+    };
+
+    mutex: std.c.pthread_mutex_t = .{},
+    cond: std.c.pthread_cond_t = .{},
+    head: ?*Job = null,
+    tail: ?*Job = null,
+    idle: usize = 0,
+    stop: bool = false,
+    workers: [max_workers]Worker = undefined,
+    started: usize = 0,
+
+    /// Finished jobs, pushed by workers and taken by the scheduler.
+    done: std.atomic.Value(?*Job) = .init(null),
+    /// Submitted and not taken back yet. Scheduler thread only.
+    pending: usize = 0,
+
+    /// Queue `job` for a worker, which pokes `reactor` when it's done.
+    pub fn submit(self: *Blocking, job: *Job, reactor: *Reactor) !void {
+        _ = std.c.pthread_mutex_lock(&self.mutex);
+        defer _ = std.c.pthread_mutex_unlock(&self.mutex);
+
+        if (self.idle == 0 and self.started < max_workers) {
+            installHandler();
+            // The new thread starts with our mask; blocked until it sets its own, so a
+            // signal meant for the main thread can't land on it in between.
+            var old: std.c.sigset_t = undefined;
+            _ = std.c.pthread_sigmask(std.c.SIG.BLOCK, &workerMask(), &old);
+            defer _ = std.c.pthread_sigmask(std.c.SIG.SETMASK, &old, &old);
+
+            const t = std.Thread.spawn(.{}, work, .{ self, reactor, self.started }) catch |e| {
+                if (self.started == 0) return e;
+                return self.enqueue(job);
+            };
+            self.workers[self.started] = .{ .thread = t };
+            self.started += 1;
+        }
+        self.enqueue(job);
+    }
+
+    fn enqueue(self: *Blocking, job: *Job) void {
+        job.next = null;
+        if (self.tail) |t| t.next = job else self.head = job;
+        self.tail = job;
+        self.pending += 1;
+        _ = std.c.pthread_cond_signal(&self.cond);
+    }
+
+    /// Take `job` off the queue if a worker hasn't picked it up. Under `mutex`.
+    fn unlink(self: *Blocking, job: *Job) bool {
+        var prev: ?*Job = null;
+        var cur = self.head;
+        while (cur) |j| : ({
+            prev = j;
+            cur = j.next;
+        }) {
+            if (j != job) continue;
+            if (prev) |p| p.next = j.next else self.head = j.next;
+            if (self.tail == j) self.tail = prev;
+            return true;
+        }
+        return false;
+    }
+
+    /// Every signal but the unblocking one: those go to the main thread, where the trap
+    /// handlers expect to run.
+    fn workerMask() std.c.sigset_t {
+        var set = std.posix.sigfillset();
+        std.posix.sigdelset(&set, unblock_signal);
+        return set;
+    }
+
+    fn work(self: *Blocking, reactor: *Reactor, index: usize) void {
+        var old: std.c.sigset_t = undefined;
+        _ = std.c.pthread_sigmask(std.c.SIG.SETMASK, &workerMask(), &old);
+
+        _ = std.c.pthread_mutex_lock(&self.mutex);
+        const me = &self.workers[index];
+        while (true) {
+            while (self.head == null and !self.stop) {
+                self.idle += 1;
+                _ = std.c.pthread_cond_wait(&self.cond, &self.mutex);
+                self.idle -= 1;
+            }
+            if (self.stop) break;
+            const job = self.head.?;
+            self.head = job.next;
+            if (self.head == null) self.tail = null;
+            me.job = job;
+            _ = std.c.pthread_mutex_unlock(&self.mutex);
+
+            job.run(job);
+
+            // Off the record before it's published: once it's on `done`, the waiter can
+            // resume and drop it, and nobody should be signalling us over it.
+            _ = std.c.pthread_mutex_lock(&self.mutex);
+            me.job = null;
+            _ = std.c.pthread_mutex_unlock(&self.mutex);
+            self.pushDone(job);
+            reactor.poke();
+
+            _ = std.c.pthread_mutex_lock(&self.mutex);
+        }
+        _ = std.c.pthread_mutex_unlock(&self.mutex);
+    }
+
+    fn pushDone(self: *Blocking, job: *Job) void {
+        var top = self.done.load(.monotonic);
+        while (true) {
+            job.next = top;
+            top = self.done.cmpxchgWeak(top, job, .release, .monotonic) orelse break;
+        }
+    }
+
+    /// Make the threads whose jobs finished runnable again.
+    pub fn wakeFinished(self: *Blocking) void {
+        if (self.done.load(.monotonic) == null) return;
+        var job = self.done.swap(null, .acquire);
+        while (job) |j| {
+            job = j.next;
+            j.waiter.status = .runnable;
+            self.pending -= 1;
+        }
+    }
+
+    /// Get `job` to finish early with `EINTR`, so its waiter can take an interrupt. A job
+    /// still queued finishes at once; a running one has its worker signalled. The signal
+    /// can land before the syscall starts and be lost, which is what `kickInterrupted`
+    /// is for.
+    pub fn interrupt(self: *Blocking, job: *Job) void {
+        _ = std.c.pthread_mutex_lock(&self.mutex);
+        defer _ = std.c.pthread_mutex_unlock(&self.mutex);
+        job.interrupted.store(true, .release);
+        if (self.unlink(job)) return self.pushDone(job);
+        for (self.workers[0..self.started]) |*w| {
+            if (w.job == job) return self.kick(w);
+        }
+    }
+
+    /// Signal again every worker whose interrupted job hasn't come back. Returns whether
+    /// there was one, so the caller knows to come back soon.
+    pub fn kickInterrupted(self: *Blocking) bool {
+        if (self.pending == 0) return false;
+        _ = std.c.pthread_mutex_lock(&self.mutex);
+        defer _ = std.c.pthread_mutex_unlock(&self.mutex);
+        var any = false;
+        for (self.workers[0..self.started]) |*w| {
+            const j = w.job orelse continue;
+            if (!j.isInterrupted()) continue;
+            any = true;
+            self.kick(w);
+        }
+        return any;
+    }
+
+    fn kick(_: *Blocking, w: *Worker) void {
+        _ = std.c.pthread_kill(w.thread.getHandle(), unblock_signal);
+    }
+
+    /// Gets the running jobs back and waits for the workers, so no job outlives the
+    /// stack it lives on.
+    pub fn deinit(self: *Blocking) void {
+        _ = std.c.pthread_mutex_lock(&self.mutex);
+        self.stop = true;
+        _ = std.c.pthread_cond_broadcast(&self.cond);
+        while (true) {
+            var busy = false;
+            for (self.workers[0..self.started]) |*w| {
+                const j = w.job orelse continue;
+                busy = true;
+                j.interrupted.store(true, .release);
+                self.kick(w);
+            }
+            if (!busy) break;
+            _ = std.c.pthread_mutex_unlock(&self.mutex);
+            _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 1_000_000 }, null);
+            _ = std.c.pthread_mutex_lock(&self.mutex);
+        }
+        _ = std.c.pthread_mutex_unlock(&self.mutex);
+        for (self.workers[0..self.started]) |w| w.thread.join();
+        self.started = 0;
+    }
+
+    /// The workers didn't survive the fork, and one may have held the lock.
+    pub fn afterForkChild(self: *Blocking) void {
+        self.* = .{};
+    }
+};
+
+const testing = std.testing;
+const Process = @import("process.zig").Process;
+const RString = @import("string.zig").RString;
+const Scratch = @import("io.zig").Scratch;
+
+const Libc = struct {
+    extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+};
+
+fn fifoIn(scratch: *Scratch, mem: std.mem.Allocator) ![]u8 {
+    const path = try std.fmt.allocPrintSentinel(mem, "{s}/fifo", .{scratch.root}, 0);
+    defer mem.free(path);
+    if (Libc.mkfifo(path, 0o600) != 0) return error.MkfifoFailed;
+    return scratch.lit("fifo");
+}
+
+test "File.open on a FIFO parks its thread until the other end opens" {
+    const mem = testing.allocator;
+    var scratch = try Scratch.init(mem);
+    defer scratch.deinit();
+    const fifo = try fifoIn(&scratch, mem);
+    defer mem.free(fifo);
+
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Each open blocks until the other happens, so both have to be in flight at once.
+    const src = try std.fmt.allocPrint(mem,
+        \\t = Thread.new {{ File.open({0s}, "r") {{ |f| f.read }} }}
+        \\File.open({0s}, "w") {{ |f| f.write "hi" }}
+        \\t.value
+    , .{fifo});
+    defer mem.free(src);
+
+    const out = try vm.evalString(mem, src);
+    try testing.expectEqualStrings("hi", out.cast(RString).slice());
+}
+
+test "reading a FIFO before its writer writes parks instead of blocking" {
+    const mem = testing.allocator;
+    var scratch = try Scratch.init(mem);
+    defer scratch.deinit();
+    const fifo = try fifoIn(&scratch, mem);
+    defer mem.free(fifo);
+
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // Both opens finish together, and the reader gets to its `read` while the writer
+    // sleeps. A blocking fd would hang the whole process there.
+    const src = try std.fmt.allocPrint(mem,
+        \\r = Thread.new {{ File.open({0s}, "r") {{ |f| f.read }} }}
+        \\sleep 0.05
+        \\w = Thread.new {{ File.open({0s}, "w") {{ |f| sleep 0.05; f.write "late" }} }}
+        \\v = r.value
+        \\w.join
+        \\v
+    , .{fifo});
+    defer mem.free(src);
+
+    const out = try vm.evalString(mem, src);
+    try testing.expectEqualStrings("late", out.cast(RString).slice());
+}
+
+test "a thread parked on a blocking call is not a deadlock" {
+    const mem = testing.allocator;
+    var scratch = try Scratch.init(mem);
+    defer scratch.deinit();
+    const fifo = try fifoIn(&scratch, mem);
+    defer mem.free(fifo);
+
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // With the main thread joining and nothing parked on an fd, only the pending job
+    // says a worker will still wake somebody.
+    const src = try std.fmt.allocPrint(mem,
+        \\pid = fork {{ File.open({0s}, "w") {{ |f| f.write "from child" }} }}
+        \\t = Thread.new {{ File.open({0s}, "r") {{ |f| f.read }} }}
+        \\v = t.value
+        \\Process.waitpid pid
+        \\v
+    , .{fifo});
+    defer mem.free(src);
+
+    const out = try vm.evalString(mem, src);
+    try testing.expectEqualStrings("from child", out.cast(RString).slice());
+}
+
+test "Thread#kill and #raise reach a thread blocked in File.open" {
+    const mem = testing.allocator;
+    var scratch = try Scratch.init(mem);
+    defer scratch.deinit();
+    const fifo = try fifoIn(&scratch, mem);
+    defer mem.free(fifo);
+
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // A FIFO with no writer never opens, so the thread stays in `open` until it's
+    // interrupted; the sleep lets it get there first.
+    const src = try std.fmt.allocPrint(mem,
+        \\t = Thread.new {{ File.open({0s}, "r") {{ |f| f.read }} }}
+        \\sleep 0.05
+        \\t.kill
+        \\t.join
+        \\u = Thread.new {{ File.open({0s}, "r") {{ |f| f.read }} rescue $!.message }}
+        \\sleep 0.05
+        \\u.raise "boom"
+        \\[t.alive?, u.value].inspect
+    , .{fifo});
+    defer mem.free(src);
+
+    const out = try vm.evalString(mem, src);
+    try testing.expectEqualStrings("[false, \"boom\"]", out.cast(RString).slice());
+}
+
+test "teardown gets back a worker still blocked in open" {
+    const mem = testing.allocator;
+    var scratch = try Scratch.init(mem);
+    defer scratch.deinit();
+    const fifo = try fifoIn(&scratch, mem);
+    defer mem.free(fifo);
+
+    const vm = try Process.init(mem);
+    // The check is that this returns: it has to interrupt the worker's `open`, which
+    // would otherwise never finish.
+    defer vm.deinit(mem);
+
+    const src = try std.fmt.allocPrint(mem,
+        \\Thread.new {{ File.open({0s}, "r") {{ |f| f.read }} }}
+        \\sleep 0.05
+        \\"main done"
+    , .{fifo});
+    defer mem.free(src);
+
+    const out = try vm.evalString(mem, src);
+    try testing.expectEqualStrings("main done", out.cast(RString).slice());
+}

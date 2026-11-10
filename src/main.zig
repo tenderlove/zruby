@@ -761,6 +761,7 @@ test {
     _ = @import("stack_bounds.zig");
     _ = @import("errno.zig");
     _ = @import("dir.zig");
+    _ = @import("blocking.zig");
     _ = @import("utils/parcopy.zig");
     _ = @import("backends/regalloc.zig");
     _ = @import("backends/vm/lir.zig");

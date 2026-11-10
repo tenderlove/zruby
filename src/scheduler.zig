@@ -10,6 +10,9 @@ const Pool = @import("fiber.zig").Pool;
 const reactor_mod = @import("reactor.zig");
 const Reactor = reactor_mod.Reactor;
 pub const Wants = reactor_mod.Wants;
+const blocking_mod = @import("blocking.zig");
+const Blocking = blocking_mod.Blocking;
+pub const Job = blocking_mod.Job;
 const Value = @import("value.zig").Value;
 const runtime = @import("runtime.zig");
 const Error = runtime.Error;
@@ -61,6 +64,7 @@ pub const Scheduler = struct {
     sched_stack: ?coroutine.MappedStack = null,
 
     reactor: Reactor = .{},
+    blocking: Blocking = .{},
 
     next_serial: u32 = 0,
     next_wait_key: u64 = 1,
@@ -222,6 +226,8 @@ pub const Scheduler = struct {
             .io_wait => if (t.interruptible) {
                 self.reactor.cancel(t);
                 t.status = .runnable;
+            } else if (t.blocking_job) |job| {
+                self.blocking.interrupt(job);
             },
             .runnable, .running, .finished => {},
         }
@@ -275,10 +281,28 @@ pub const Scheduler = struct {
         self.yieldToSched();
     }
 
+    /// Run `job` on a worker OS thread and park until it's done, so a syscall that
+    /// blocks without an fd to wait on doesn't stop every other thread. With no other
+    /// thread to run meanwhile, it just runs here. An interrupt sent meanwhile gets the
+    /// syscall back with `EINTR`; the caller checks interrupts and retries.
+    ///
+    /// Like `parkOnFd`, this lets other threads run, so re-derive raw pointers after.
+    pub fn runBlocking(self: *Scheduler, job: *Job) void {
+        if (self.len < 2) return job.run(job);
+        const me = self.current;
+        self.reactor.enableWakeup(me.rt.mem) catch return job.run(job);
+        job.waiter = me;
+        self.blocking.submit(job, &self.reactor) catch return job.run(job);
+        me.blocking_job = job;
+        me.status = .io_wait;
+        self.yieldToSched();
+        me.blocking_job = null;
+    }
+
     pub fn yieldForInterrupt(self: *Scheduler) void {
         switch (self.main.status) {
             .runnable, .blocked, .sleeping => {},
-            .io_wait => if (!self.main.interruptible) return,
+            .io_wait => if (!self.main.interruptible and self.main.blocking_job == null) return,
             .running, .finished => return,
         }
         self.pass();
@@ -291,6 +315,8 @@ pub const Scheduler = struct {
             .io_wait => if (main.interruptible) {
                 self.reactor.cancel(main);
                 main.status = .runnable;
+            } else if (main.blocking_job) |job| {
+                self.blocking.interrupt(job);
             },
             .blocked, .sleeping => self.unpark(main),
             else => {},
@@ -395,6 +421,7 @@ pub const Scheduler = struct {
     fn schedLoop(_: *coroutine.Context, self_ctx: *coroutine.Context) callconv(.c) noreturn {
         const self: *Scheduler = @fieldParentPtr("sched_context", self_ctx);
         while (true) {
+            self.blocking.wakeFinished();
             self.serviceInterrupt();
             _ = self.wakeExpired();
             var next = self.pickRunnable();
@@ -404,14 +431,17 @@ pub const Scheduler = struct {
                 // one is ready or the nearest sleeper is due. With neither, nothing ever
                 // will be: every thread is waiting on another.
                 const nearest = self.wakeExpired();
-                if (self.reactor.parked == 0 and nearest == null) {
+                if (self.reactor.parked == 0 and self.blocking.pending == 0 and nearest == null) {
                     self.wakeForDeadlock();
                     next = self.main;
                     break;
                 }
-                const timeout: ?u64 = if (nearest) |d| d -| monotonicNs() else null;
+                var timeout: ?u64 = if (nearest) |d| d -| monotonicNs() else null;
+                // An interrupted job may have missed its signal; send it again soon.
+                if (self.blocking.kickInterrupted()) timeout = @min(timeout orelse Blocking.kick_interval_ns, Blocking.kick_interval_ns);
                 _ = self.reactor.poll(self.main.rt.mem, timeout) catch
                     @panic("green threads: reactor poll failed");
+                self.blocking.wakeFinished();
                 self.serviceInterrupt();
                 _ = self.wakeExpired();
                 next = self.pickRunnable();
@@ -438,6 +468,7 @@ pub const Scheduler = struct {
     }
 
     pub fn deinit(self: *Scheduler, mem: std.mem.Allocator) void {
+        self.blocking.deinit();
         if (self.timeslicer) |*ts| {
             ts.stop.store(true, .release);
             if (ts.thread) |t| t.join();
@@ -488,5 +519,6 @@ pub const Scheduler = struct {
         }
 
         self.reactor.afterForkChild(rt.mem);
+        self.blocking.afterForkChild();
     }
 };
