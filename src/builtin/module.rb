@@ -1,4 +1,5 @@
 class Module
+  # @frozen
   #: () ?{ (Module) -> untyped } -> Module
   def self.new &blk
     mod = Primitive.rb_module_new(self)
@@ -6,6 +7,7 @@ class Module
     mod
   end
 
+  # @frozen
   #: (?String, ?String?, ?Integer?) ?{ (untyped) -> untyped } -> untyped
   def module_eval *args, &blk
     if blk.nil?
@@ -20,6 +22,7 @@ class Module
 
   # Not an alias of `module_eval`: the string form reads the locals of the frame
   # that called it, so it can't go through another method.
+  # @frozen
   #: (?String, ?String?, ?Integer?) ?{ (untyped) -> untyped } -> untyped
   def class_eval *args, &blk
     if blk.nil?
@@ -32,18 +35,22 @@ class Module
     Primitive.rb_module_exec(self, blk, [self])
   end
 
+  # @frozen
   #: (*untyped) { (*untyped) -> untyped } -> untyped
   def module_exec *args, &blk
     raise LocalJumpError, "no block given" if blk.nil?
     Primitive.rb_module_exec(self, blk, args)
   end
 
+  # @frozen
   #: (*untyped) { (*untyped) -> untyped } -> untyped
   def class_exec *args, &blk
     raise LocalJumpError, "no block given" if blk.nil?
     Primitive.rb_module_exec(self, blk, args)
   end
 
+  # @frozen
+  #: (Symbol | String, ?Method | UnboundMethod | Proc) ?{ (*untyped) -> untyped } -> Symbol
   def define_method name, method = nil, &blk
     body = method
     if body.nil?
@@ -56,6 +63,7 @@ class Module
   end
 
   # `attr :x, true` is the old spelling of `attr_accessor :x`.
+  # @frozen
   #: (*untyped) -> Array
   def attr *names
     if names.size == 2 && (names[1] == true || names[1] == false)
@@ -65,6 +73,8 @@ class Module
   end
 
   # FIXME: doesn't actually warn yet
+  # @frozen
+  #: (*Symbol | String) -> self
   def deprecate_constant *names
     names.each do |name|
       unless const_defined?(name, false)
@@ -74,11 +84,13 @@ class Module
     self
   end
 
+  # @frozen
   #: (Symbol | String, String) -> nil
   def autoload name, path
     Primitive.rb_autoload(self, name, path)
   end
 
+  # @frozen
   #: (Symbol | String, ?boolish) -> String?
   def autoload? name, inherit = true
     Primitive.rb_autoload_path(self, name, inherit)

@@ -695,32 +695,32 @@ pub const RObject = struct {
     }
 
     pub fn initialize(rt: *Runtime) !void {
-        try rt.defineMethod(rt.mKernel, "class", objClass);
-        try rt.defineMethod(rt.mKernel, "singleton_class", objSingletonClass);
-        try rt.defineMethod(rt.mKernel, "methods", objMethods);
-        try rt.defineMethod(rt.mKernel, "singleton_methods", objSingletonMethods);
-        try rt.defineMethod(rt.mKernel, "public_methods", objPublicMethods);
-        try rt.defineMethod(rt.mKernel, "protected_methods", objProtectedMethods);
-        try rt.defineMethod(rt.mKernel, "private_methods", objPrivateMethods);
-        try rt.defineMethod(rt.mKernel, "hash", objHash);
-        try rt.defineMethod(rt.mKernel, "eql?", objEqual);
+        try rt.defineFrozenMethod(rt.mKernel, "class", objClass);
+        try rt.defineFrozenMethod(rt.mKernel, "singleton_class", objSingletonClass);
+        try rt.defineFrozenMethod(rt.mKernel, "methods", objMethods);
+        try rt.defineFrozenMethod(rt.mKernel, "singleton_methods", objSingletonMethods);
+        try rt.defineFrozenMethod(rt.mKernel, "public_methods", objPublicMethods);
+        try rt.defineFrozenMethod(rt.mKernel, "protected_methods", objProtectedMethods);
+        try rt.defineFrozenMethod(rt.mKernel, "private_methods", objPrivateMethods);
+        try rt.defineFrozenMethod(rt.mKernel, "hash", objHash);
+        try rt.defineFrozenMethod(rt.mKernel, "eql?", objEqual);
         try rt.defineFinalMethod(rt.mKernel, "is_a?", objIsA);
         try rt.defineFinalMethod(rt.mKernel, "kind_of?", objIsA);
-        try rt.defineMethod(rt.mKernel, "frozen?", objFrozenP);
-        try rt.defineMethod(rt.mKernel, "freeze", objFreeze);
-        try rt.defineMethod(rt.mKernel, "respond_to?", objRespondTo);
-        try rt.defineMethod(rt.mKernel, "instance_variable_set", objInstanceVariableSet);
-        try rt.defineMethod(rt.mKernel, "instance_variable_get", objInstanceVariableGet);
-        try rt.defineEntry(rt.mKernel, try rt.intern("send"), .{ .frame_special = .{ .kind = .send, .arity = -1 } }, .public);
-        try rt.defineEntry(rt.mKernel, try rt.intern("public_send"), .{ .frame_special = .{ .kind = .public_send, .arity = -1 } }, .public);
-        try rt.defineFrameSpecialMethod(rt.mKernel, "block_given?", .block_given, 0);
-        try rt.defineFrameSpecialMethod(rt.mKernel, "binding", .binding, 0);
-        try rt.defineMethod(rt.cBasicObject, "initialize", objInitialize);
+        try rt.defineFrozenMethod(rt.mKernel, "frozen?", objFrozenP);
+        try rt.defineFrozenMethod(rt.mKernel, "freeze", objFreeze);
+        try rt.defineFrozenMethod(rt.mKernel, "respond_to?", objRespondTo);
+        try rt.defineFrozenMethod(rt.mKernel, "instance_variable_set", objInstanceVariableSet);
+        try rt.defineFrozenMethod(rt.mKernel, "instance_variable_get", objInstanceVariableGet);
+        try rt.defineEntry(rt.mKernel, try rt.intern("send"), .{ .frame_special = .{ .kind = .send, .arity = -1, .lock = .frozen } }, .public);
+        try rt.defineEntry(rt.mKernel, try rt.intern("public_send"), .{ .frame_special = .{ .kind = .public_send, .arity = -1, .lock = .frozen } }, .public);
+        try rt.defineFrameSpecialFrozenMethod(rt.mKernel, "block_given?", .block_given, 0);
+        try rt.defineFrameSpecialFrozenMethod(rt.mKernel, "binding", .binding, 0);
+        try rt.defineFrozenMethod(rt.cBasicObject, "initialize", objInitialize);
         try rt.exportMethod(rt.cBasicObject, rt.id_initialize, .private);
-        try rt.defineMethod(rt.cBasicObject, "==", objEqual);
-        try rt.defineMethod(rt.cBasicObject, "equal?", objEqual);
-        try rt.defineEntry(rt.cBasicObject, try rt.intern("__send__"), .{ .frame_special = .{ .kind = .send, .arity = -1 } }, .public);
-        try rt.defineMethod(rt.cBasicObject, "method_missing", runtime.methodMissingDefault);
+        try rt.defineFrozenMethod(rt.cBasicObject, "==", objEqual);
+        try rt.defineFrozenMethod(rt.cBasicObject, "equal?", objEqual);
+        try rt.defineEntry(rt.cBasicObject, try rt.intern("__send__"), .{ .frame_special = .{ .kind = .send, .arity = -1, .lock = .frozen } }, .public);
+        try rt.defineFrozenMethod(rt.cBasicObject, "method_missing", runtime.methodMissingDefault);
         try rt.exportMethod(rt.cBasicObject, rt.id_method_missing, .private);
         try rt.defineAllocFunc(rt.cBasicObject, objectAlloc);
     }

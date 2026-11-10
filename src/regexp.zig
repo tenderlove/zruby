@@ -250,19 +250,19 @@ pub const RRegexp = struct {
         // No `Regexp.allocate`: an uncompiled Regexp has no valid state, which
         // is why CRuby undefines it too.
         try rt.undefAllocFunc(rt.cRegexp);
-        try rt.defineMethod(rt.cRegexp, "source", reSource);
-        try rt.defineMethod(rt.cRegexp, "to_s", reToS);
-        try rt.defineMethod(rt.cRegexp, "options", reOptions);
-        try rt.defineMethod(rt.cRegexp, "match?", reMatchP);
-        try rt.defineMethod(rt.cRegexp, "match", reMatch);
-        try rt.defineMethod(rt.cRegexp, "===", reCaseEq);
-        try rt.defineMethod(rt.cRegexp, "=~", reMatchOp);
-        try rt.defineMethod(rt.cRegexp, "~", reMatchLastLine);
+        try rt.defineFrozenMethod(rt.cRegexp, "source", reSource);
+        try rt.defineFrozenMethod(rt.cRegexp, "to_s", reToS);
+        try rt.defineFrozenMethod(rt.cRegexp, "options", reOptions);
+        try rt.defineFrozenMethod(rt.cRegexp, "match?", reMatchP);
+        try rt.defineFrozenMethod(rt.cRegexp, "match", reMatch);
+        try rt.defineFrozenMethod(rt.cRegexp, "===", reCaseEq);
+        try rt.defineFrozenMethod(rt.cRegexp, "=~", reMatchOp);
+        try rt.defineFrozenMethod(rt.cRegexp, "~", reMatchLastLine);
 
-        try rt.defineSingletonMethod(rt.cRegexp, "new", reNew);
-        try rt.defineSingletonMethod(rt.cRegexp, "compile", reNew);
-        try rt.defineSingletonMethod(rt.cRegexp, "quote", reQuote);
-        try rt.defineSingletonMethod(rt.cRegexp, "escape", reQuote);
+        try rt.defineSingletonFrozenMethod(rt.cRegexp, "new", reNew);
+        try rt.defineSingletonFrozenMethod(rt.cRegexp, "compile", reNew);
+        try rt.defineSingletonFrozenMethod(rt.cRegexp, "quote", reQuote);
+        try rt.defineSingletonFrozenMethod(rt.cRegexp, "escape", reQuote);
 
         try rt.constSet(rt.cRegexp, try rt.intern("IGNORECASE"), Value.fromInt(1));
         try rt.constSet(rt.cRegexp, try rt.intern("EXTENDED"), Value.fromInt(2));
@@ -343,18 +343,18 @@ pub const RMatchData = struct {
         rt.cMatchData = try rt.defineClass("MatchData", rt.cObject);
         // Same reason as `Regexp`: there is no valid empty `MatchData`.
         try rt.undefAllocFunc(rt.cMatchData);
-        try rt.defineMethod(rt.cMatchData, "[]", mdAref);
-        try rt.defineMethod(rt.cMatchData, "size", mdSize);
-        try rt.defineMethod(rt.cMatchData, "length", mdSize);
-        try rt.defineMethod(rt.cMatchData, "to_a", mdToA);
-        try rt.defineMethod(rt.cMatchData, "captures", mdCaptures);
-        try rt.defineMethod(rt.cMatchData, "to_s", mdToS);
-        try rt.defineMethod(rt.cMatchData, "pre_match", mdPreMatch);
-        try rt.defineMethod(rt.cMatchData, "post_match", mdPostMatch);
-        try rt.defineMethod(rt.cMatchData, "begin", mdBegin);
-        try rt.defineMethod(rt.cMatchData, "end", mdEnd);
-        try rt.defineMethod(rt.cMatchData, "string", mdString);
-        try rt.defineMethod(rt.cMatchData, "regexp", mdRegexp);
+        try rt.defineFrozenMethod(rt.cMatchData, "[]", mdAref);
+        try rt.defineFrozenMethod(rt.cMatchData, "size", mdSize);
+        try rt.defineFrozenMethod(rt.cMatchData, "length", mdSize);
+        try rt.defineFrozenMethod(rt.cMatchData, "to_a", mdToA);
+        try rt.defineFrozenMethod(rt.cMatchData, "captures", mdCaptures);
+        try rt.defineFrozenMethod(rt.cMatchData, "to_s", mdToS);
+        try rt.defineFrozenMethod(rt.cMatchData, "pre_match", mdPreMatch);
+        try rt.defineFrozenMethod(rt.cMatchData, "post_match", mdPostMatch);
+        try rt.defineFrozenMethod(rt.cMatchData, "begin", mdBegin);
+        try rt.defineFrozenMethod(rt.cMatchData, "end", mdEnd);
+        try rt.defineFrozenMethod(rt.cMatchData, "string", mdString);
+        try rt.defineFrozenMethod(rt.cMatchData, "regexp", mdRegexp);
     }
 };
 

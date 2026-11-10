@@ -80,8 +80,8 @@ pub const RThread = struct {
     }
 
     pub fn initialize(rt: *Runtime) !void {
-        try rt.defineSingletonMethod(rt.cThread, "current", threadCurrent);
-        try rt.defineSingletonMethod(rt.cThread, "main", threadMain);
+        try rt.defineSingletonFrozenMethod(rt.cThread, "current", threadCurrent);
+        try rt.defineSingletonFrozenMethod(rt.cThread, "main", threadMain);
         try rt.defineAllocFunc(rt.cThread, threadAlloc);
     }
 
@@ -518,9 +518,9 @@ pub const RProcess = struct {
 
         const mod = scope.holdRef(mProcess);
 
-        try rt.defineSingletonMethod(mod.get(), "pid", processPid);
-        try rt.defineSingletonMethod(mod.get(), "ppid", processPpid);
-        try rt.defineSingletonMethod(mod.get(), "clock_gettime", clockGettime);
+        try rt.defineSingletonFrozenMethod(mod.get(), "pid", processPid);
+        try rt.defineSingletonFrozenMethod(mod.get(), "ppid", processPpid);
+        try rt.defineSingletonFrozenMethod(mod.get(), "clock_gettime", clockGettime);
 
         try rt.constSet(mod.get(), try rt.intern("WNOHANG"), Value.fromInt(1));
         try rt.constSet(mod.get(), try rt.intern("WUNTRACED"), Value.fromInt(2));

@@ -269,13 +269,30 @@ test "a builtin method can't be redefined unless ZRUBY_ALLOW_REDEF is set" {
 
     for ([_][]const u8{
         "class Integer; def <(o) = true; end",
-        "class String; def frozen? = false; end",
+        "module Kernel; def frozen? = false; end",
+        "class String; def length = 0; end",
         "def puts(x) = nil",
         "class Array; alias_method :size, :first; end",
-        "module M; def frozen? = false; end; String.include(M)",
+        "module M; def is_a?(c) = true; end; String.include(M)",
     }) |src| {
         _ = try vm.expectRaises(mem, vm.eRuntimeError(), src);
     }
+}
+
+test "Kernel#require, require_relative, and load can be redefined without ZRUBY_ALLOW_REDEF" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\module Kernel
+        \\  alias_method :orig_require, :require
+        \\  def require(path) = :patched_require
+        \\  def require_relative(path) = :patched_rr
+        \\  def load(path) = :patched_load
+        \\end
+        \\[require("a"), require_relative("b"), load("c")] == [:patched_require, :patched_rr, :patched_load]
+    ));
 }
 
 test "a sealed builtin still takes new methods, and a user subclass still overrides" {
@@ -325,12 +342,12 @@ test "a method defined in an included module is checked against what it would sh
         \\String.include(Q)
         \\[
         \\  try_it { module M; def fin = 2; end },
-        \\  try_it { module Q; def frozen? = false; end },
+        \\  try_it { module Q; def is_a?(c) = true; end },
         \\  try_it { module Q; def shout = 1; end },
         \\].inspect
     );
     try testing.expectEqualStrings(
-        "[\"can't override final method A#fin in B through M\", \"can't redefine builtin method String#frozen? through Q (set ZRUBY_ALLOW_REDEF=1 to allow)\", :allowed]",
+        "[\"can't override final method A#fin in B through M\", \"can't override final method Kernel#is_a? in String through Q\", :allowed]",
         got.cast(RString).slice(),
     );
 }

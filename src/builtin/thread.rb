@@ -6,6 +6,7 @@ class Thread
   # current thread next yields (`join`/`pass`), and gets `args`. Defined as
   # `self.new` rather than `initialize` because the native `Class#new` does not
   # forward the block. See docs/green-threads-io.md.
+  # @frozen
   #: (*untyped) { (*untyped) -> untyped } -> Thread
   def self.new *args, &block
     raise ThreadError, "must be called with a block" if block.nil?
@@ -18,26 +19,31 @@ class Thread
     t
   end
 
+  # @frozen
   #: (*untyped) { (*untyped) -> untyped } -> Thread
   def self.start *args, &block
     Thread.new(*args, &block)
   end
 
+  # @frozen
   #: (*untyped) { (*untyped) -> untyped } -> Thread
   def self.fork *args, &block
     Thread.new(*args, &block)
   end
 
+  # @frozen
   #: () -> Array
   def self.list
     Primitive.rb_thread_list
   end
 
+  # @frozen
   #: (Thread) -> Thread
   def self.kill thread
     thread.kill
   end
 
+  # @frozen
   #: () -> untyped
   def self.exit
     Thread.current.kill
@@ -45,6 +51,7 @@ class Thread
 
   # Block until the thread finishes, then return the thread itself. Re-raises if the
   # thread died of an exception. Returns nil instead once `limit` seconds pass.
+  # @frozen
   #: (?Numeric?) -> Thread?
   def join limit = nil
     ::Kernel.raise ThreadError, "Target thread must not be current thread" if equal?(Thread.current)
@@ -54,23 +61,28 @@ class Thread
   end
 
   # Block until the thread finishes and return the value of its block.
+  # @frozen
   #: () -> untyped
   def value
     join
     Primitive.rb_thread_join(self, nil)
   end
 
+  # @frozen
   #: () -> bool
   def alive?
     Primitive.rb_thread_alive(self)
   end
 
+  # @frozen
+  #: () -> Array[String]?
   def backtrace
     Primitive.rb_thread_backtrace(self)
   end
 
   # End the thread, running its `ensure`s; it shows as finished normally. Killing
   # the main thread exits the program.
+  # @frozen
   #: () -> Thread
   def kill
     if equal?(Thread.main)
@@ -81,11 +93,13 @@ class Thread
     self
   end
 
+  # @frozen
   #: () -> Thread
   def exit
     kill
   end
 
+  # @frozen
   #: () -> Thread
   def terminate
     kill
@@ -94,23 +108,27 @@ class Thread
   # Raise in this thread, the way `Kernel#raise` would there. Nothing happens to a
   # thread that already ended. Inside Thread a bare `raise` is this method, so the
   # other methods here call `::Kernel.raise`.
+  # @frozen
   #: (*untyped) -> nil
   def raise *args
     Primitive.rb_thread_raise(self, Primitive.send(Exception, :from_raise_args, args))
   end
 
   # "run" or "sleep" while alive; false once finished, nil if an exception ended it.
+  # @frozen
   #: () -> (String | false | nil)
   def status
     st = Primitive.rb_thread_status(self)
     st.is_a?(Symbol) ? st.to_s : st
   end
 
+  # @frozen
   #: () -> bool
   def stop?
     !Primitive.rb_thread_status(self).equal?(:run)
   end
 
+  # @frozen
   #: () -> ThreadGroup
   def group
     @group || ThreadGroup::Default
@@ -135,6 +153,7 @@ class Thread
     value
   end
 
+  # @frozen
   #: (Symbol | String, *untyped) ?{ (Symbol) -> untyped } -> untyped
   def fetch key, *default
     ::Kernel.raise ArgumentError, "wrong number of arguments (given #{default.size + 1}, expected 1..2)" if default.size > 1
@@ -146,12 +165,14 @@ class Thread
     ::Kernel.raise KeyError, "key not found: #{k.inspect}"
   end
 
+  # @frozen
   #: (Symbol | String) -> bool
   def key? key
     locals = fiber_locals(false)
     !locals.nil? && locals.key?(local_key(key))
   end
 
+  # @frozen
   #: () -> Array
   def keys
     locals = fiber_locals(false)
@@ -159,6 +180,7 @@ class Thread
   end
 
   # These belong to the thread, shared by all its fibers.
+  # @frozen
   #: (Symbol | String) -> untyped
   def thread_variable_get key
     vars = @thread_variables
@@ -166,6 +188,7 @@ class Thread
   end
 
   # Storing nil removes the key.
+  # @frozen
   #: (Symbol | String, untyped) -> untyped
   def thread_variable_set key, value
     k = local_key(key)
@@ -177,12 +200,14 @@ class Thread
     value
   end
 
+  # @frozen
   #: (Symbol | String) -> bool
   def thread_variable? key
     vars = @thread_variables
     !vars.nil? && vars.key?(local_key(key))
   end
 
+  # @frozen
   #: () -> Array
   def thread_variables
     vars = @thread_variables
@@ -190,24 +215,29 @@ class Thread
   end
 
   # Give another runnable thread a chance to run.
+  # @frozen
+  #: () -> nil
   def self.pass
     Primitive.rb_thread_pass
   end
 
   private
 
+  # @frozen
   #: (ThreadGroup) -> void
   def adopt_group g
     @group = g
   end
 
   # The locals Hash of the fiber running on this thread, made when `create`.
+  # @frozen
   #: (bool) -> Hash?
   def fiber_locals create
     f = Primitive.rb_thread_fiber(self)
     f.nil? ? nil : Primitive.send(f, :locals, create)
   end
 
+  # @frozen
   #: (untyped) -> Symbol
   def local_key key
     return key if key.is_a?(Symbol)
@@ -216,6 +246,7 @@ class Thread
   end
 
   # nil waits for good, and so does an infinite or out-of-range limit.
+  # @frozen
   #: (Numeric?) -> Integer?
   def join_limit_ns limit
     case limit
@@ -232,16 +263,19 @@ class Thread
     end
   end
 
+  # @frozen
   #: (Thread::Mutex) -> void
   def mutex_locked m
     (@mutexes ||= []) << m
   end
 
+  # @frozen
   #: (Thread::Mutex) -> void
   def mutex_unlocked m
     @mutexes.delete(m)
   end
 
+  # @frozen
   #: () -> void
   def release_mutexes
     held = @mutexes
@@ -254,6 +288,7 @@ end
 class Thread
   class Backtrace
     class Location
+      # @frozen
       #: (String, Integer, String) -> void
       def initialize path, lineno, label
         @path = path
@@ -261,36 +296,43 @@ class Thread
         @label = label
       end
 
+      # @frozen
       #: () -> String
       def path
         @path
       end
 
+      # @frozen
       #: () -> String?
       def absolute_path
         @path.start_with?("<", "-") ? nil : File.expand_path(@path)
       end
 
+      # @frozen
       #: () -> Integer
       def lineno
         @lineno
       end
 
+      # @frozen
       #: () -> String
       def label
         @label
       end
 
+      # @frozen
       #: () -> String
       def base_label
         @label.sub(/\Ablock (?:\(\d+ levels\) )?in /, "")
       end
 
+      # @frozen
       #: () -> String
       def to_s
         "#{@path}:#{@lineno}:in '#{@label}'"
       end
 
+      # @frozen
       #: () -> String
       def inspect
         to_s.inspect
@@ -300,6 +342,7 @@ class Thread
     class << self
       private
 
+      # @frozen
       #: (Integer | Range[Integer], Integer?) -> Array[Location]?
       def locations start, length
         last = nil
@@ -342,6 +385,7 @@ class Thread
   # Owned by a fiber. `@thread` is the owner's thread, which releases it when it
   # ends, even if the fiber that locked it ended first.
   class Mutex
+    # @frozen
     #: () -> void
     def initialize
       @owner = nil
@@ -349,6 +393,7 @@ class Thread
       @key = Primitive.rb_thread_wait_key
     end
 
+    # @frozen
     #: () -> Thread::Mutex
     def lock
       me = Primitive.rb_fiber_current
@@ -369,6 +414,7 @@ class Thread
       self
     end
 
+    # @frozen
     #: () -> bool
     def try_lock
       return false unless @owner.nil?
@@ -378,6 +424,7 @@ class Thread
       true
     end
 
+    # @frozen
     #: () -> Thread::Mutex
     def unlock
       raise ThreadError, "Attempt to unlock a mutex which is not locked" if @owner.equal?(nil)
@@ -389,16 +436,19 @@ class Thread
       self
     end
 
+    # @frozen
     #: () -> bool
     def locked?
       !@owner.nil?
     end
 
+    # @frozen
     #: () -> bool
     def owned?
       @owner.equal?(Primitive.rb_fiber_current)
     end
 
+    # @frozen
     #: [T] () { () -> T } -> T
     def synchronize
       lock
@@ -411,6 +461,7 @@ class Thread
 
     private
 
+    # @frozen
     #: () -> void
     def release
       @owner = nil
@@ -423,12 +474,14 @@ end
 Mutex = Thread::Mutex
 
 class ThreadGroup
+  # @frozen
   #: () -> Array
   def list
     Thread.list.select { |t| t.group.equal?(self) }
   end
 
   # Moves `thread` here from whatever group it was in.
+  # @frozen
   #: (Thread) -> ThreadGroup
   def add thread
     Primitive.send(thread, :adopt_group, self)
@@ -441,6 +494,7 @@ end
 module Kernel
   # Parks this thread in the scheduler, so other threads run meanwhile. Returns the
   # whole seconds slept.
+  # @frozen
   #: (?Numeric?) -> Integer
   def sleep duration = nil
     unless duration.nil?

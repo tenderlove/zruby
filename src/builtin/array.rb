@@ -16,6 +16,7 @@ class Array
   # `Array.new(3) { |i| ... }` -> the block's answer per index. `Class#new`
   # allocates an empty Array and hands the arguments — and the block — here.
   #
+  # @frozen
   # @rbs self: Array
   #: (?Integer, ?untyped) ?{ (Integer) -> untyped } -> Array
   def initialize size = 0, default = nil
@@ -37,6 +38,7 @@ class Array
     self
   end
 
+  # @frozen
   # @rbs self: Array
   #: () ?{ (untyped) -> void } -> (Array | Enumerator)
   def each
@@ -49,6 +51,7 @@ class Array
     self
   end
 
+  # @frozen
   #: (?Integer) -> untyped
   def first n = unspecified = true
     return self[0] if unspecified
@@ -65,6 +68,7 @@ class Array
     out
   end
 
+  # @frozen
   #: (?Integer) -> untyped
   def last n = unspecified = true
     return self[-1] if unspecified
@@ -80,6 +84,7 @@ class Array
     out
   end
 
+  # @frozen
   #: (?Integer) -> Array
   def flatten depth = -1
     out = []
@@ -87,11 +92,13 @@ class Array
     out
   end
 
+  # @frozen
   #: (String, ?buffer: String?) -> String
   def pack fmt, buffer: nil
     Primitive.rb_ary_pack(self, Primitive.coerce_to(fmt, :str), buffer)
   end
 
+  # @frozen
   #: () -> Array
   def to_a
     # CRuby's `rb_ary_to_a` answers self for a plain Array; a subclass gets a new
@@ -103,16 +110,19 @@ class Array
     end
   end
 
+  # @frozen
   #: () -> bool
   def empty?
     length.equal? 0
   end
 
+  # @frozen
   #: () -> fix
   def size
     length
   end
 
+  # @frozen
   #: () ?{ (untyped) -> boolish } -> bool
   def any?
     i = 0
@@ -130,6 +140,7 @@ class Array
     false
   end
 
+  # @frozen
   #: () ?{ (untyped) -> untyped } -> (Array | Enumerator)
   def map
     return to_enum(:map) { size } unless block_given?
@@ -142,6 +153,7 @@ class Array
     out
   end
 
+  # @frozen
   #: () ?{ (untyped) -> untyped } -> (Array | Enumerator)
   def map!
     return to_enum(:map!) { size } unless block_given?
@@ -253,6 +265,7 @@ class Array
     out
   end
 
+  # @frozen
   #: (untyped) -> Array?
   def assoc key
     i = 0
@@ -266,6 +279,7 @@ class Array
     nil
   end
 
+  # @frozen
   #: (untyped) -> Array?
   def rassoc value
     i = 0
@@ -280,6 +294,7 @@ class Array
   end
 
   # Gathered first, so `a.concat(a, a)` appends `a` as it was before the call.
+  # @frozen
   #: (*Array) -> Array
   def concat *others
     items = []
@@ -301,6 +316,7 @@ class Array
     self
   end
 
+  # @frozen
   #: (untyped) -> bool
   def == other
     return true if equal?(other)
@@ -324,6 +340,7 @@ class Array
     end
   end
 
+  # @frozen
   #: (untyped) -> bool
   def eql? other
     return true if equal?(other)
@@ -342,6 +359,7 @@ class Array
     end
   end
 
+  # @frozen
   #: () -> fix
   def hash
     return 0 unless Primitive.rb_recursion_push(:hash, self, nil)
@@ -358,6 +376,7 @@ class Array
     end
   end
 
+  # @frozen
   #: (?untyped) ?{ (untyped) -> boolish } -> (Integer? | Enumerator)
   def index *args
     raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0..1)" if args.size > 1
@@ -381,11 +400,13 @@ class Array
 
   alias find_index index
 
+  # @frozen
   #: () -> Array
   def clear
     Primitive.rb_ary_set_len(self, 0)
   end
 
+  # @frozen
   #: () -> Array
   def compact
     out = []
@@ -398,6 +419,7 @@ class Array
     out
   end
 
+  # @frozen
   #: () -> Array?
   def compact!
     i = 0
@@ -415,6 +437,7 @@ class Array
     self
   end
 
+  # @frozen
   #: () ?{ (untyped) -> boolish } -> (Array? | Enumerator)
   def reject!
     return to_enum(:reject!) { size } unless block_given?
@@ -433,6 +456,7 @@ class Array
     self
   end
 
+  # @frozen
   #: () ?{ (untyped) -> boolish } -> (Array | Enumerator)
   def delete_if
     return to_enum(:delete_if) { size } unless block_given?
@@ -440,6 +464,7 @@ class Array
     self
   end
 
+  # @frozen
   #: (Array) -> Array
   def replace other
     other = Primitive.coerce_to(other, :array)
@@ -448,6 +473,7 @@ class Array
     self
   end
 
+  # @frozen
   #: (*untyped) -> Array
   def push *items
     i = 0
@@ -458,6 +484,7 @@ class Array
     self
   end
 
+  # @frozen
   #: (?untyped) -> String
   def join sep = nil
     sep = sep.nil? ? "" : Primitive.coerce_to(sep, :str)
@@ -495,6 +522,7 @@ class Array
     out
   end
 
+  # @frozen
   #: () -> String
   def inspect
     # Each open Array holds a guard entry, the same one `Hash#inspect` checks, so a
@@ -545,6 +573,7 @@ class Array
 
   # Appends `ary`'s elements to `out`, opening nested Arrays `depth` levels down,
   # or every level when it is negative.
+  # @frozen
   #: (Array, Array, Integer) -> void
   def flatten_into out, ary, depth
     return out.concat(ary) if depth == 0

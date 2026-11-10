@@ -1,25 +1,35 @@
 module RubyVM
   class Shape
+    # @frozen
+    #: (untyped) -> Shape
     def self.of(obj)
       w = Primitive.rb_shape_word_of(obj)
       new(w[0], w[1], w[2], w[3], w[4], w[5])
     end
 
+    # @frozen
+    #: (Integer) -> Shape
     def self.find_by_id(id)
       new(id, nil, nil, nil, nil, nil)
     end
 
+    # @frozen
+    #: () -> Shape
     def self.root_shape
       find_by_id(0)
     end
 
     # How many more shapes the tree can hold. The tree never shrinks, so a test that
     # cares about running out reads this before and after.
+    # @frozen
+    #: () -> Integer
     def self.shapes_available
       t = Primitive.rb_shape_tree_info
       t[1] - t[0]
     end
 
+    # @frozen
+    #: (Integer, Symbol?, Integer?, bool?, bool?, bool?) -> void
     def initialize(id, storage, capacity, frozen, complex, has_object_id)
       @id = id
       @storage = storage
@@ -34,22 +44,43 @@ module RubyVM
       @field_count = n[2]
     end
 
+    # @frozen
+    #: () -> Integer
     def id; @id; end
 
     # `:embedded`, `:spilled`, `:side_table` or `:none`
+    # @frozen
+    #: () -> Symbol?
     def storage; @storage; end
+
+    # @frozen
+    #: () -> Integer?
     def capacity; @capacity; end
 
+    # @frozen
+    #: () -> bool
     def shape_frozen?; @frozen; end
+
+    # @frozen
+    #: () -> bool
     def complex?; @complex; end
+
+    # @frozen
+    #: () -> bool
     def has_object_id?; @has_object_id; end
 
     # The ivar this shape adds to its parent; nil at the root.
+    # @frozen
+    #: () -> Symbol?
     def edge_name; @edge_name; end
 
     # How many ivars an object of this shape has. CRuby calls it `next_field_index`.
+    # @frozen
+    #: () -> Integer
     def field_count; @field_count; end
 
+    # @frozen
+    #: () -> Shape?
     def parent
       pid = @parent_id
       if pid.nil?
@@ -60,6 +91,8 @@ module RubyVM
     end
 
     # 0 at the root, so it counts transitions rather than nodes.
+    # @frozen
+    #: () -> Integer
     def depth
       d = 0
       s = self.parent

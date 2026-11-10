@@ -1,5 +1,7 @@
 class Rational
   class << self
+    # @frozen
+    #: (Integer, Integer) -> (Rational | Integer)
     def reduce num, den
       raise ZeroDivisionError, "divided by 0" if den == 0
       if den < 0
@@ -14,6 +16,8 @@ class Rational
       Primitive.rb_rational_raw(num, den)
     end
 
+    # @frozen
+    #: (untyped) -> (Rational | Integer)
     def convert x
       if x.is_a?(Integer) || x.is_a?(Rational)
         x
@@ -33,6 +37,8 @@ class Rational
       end
     end
 
+    # @frozen
+    #: (String) -> Rational?
     def parse str
       m = /\A\s*([-+])?(\d+(?:_\d+)*)(?:\.(\d+(?:_\d+)*))?(?:[eE]([-+]?\d+))?(?:\/(\d+(?:_\d+)*))?\s*\z/.match(str)
       raise ArgumentError, "invalid value for convert(): #{str.inspect}" if m.nil?
@@ -55,14 +61,19 @@ class Rational
     private :reduce, :convert, :parse
   end
 
+  # @frozen
+  #: () -> Integer
   def numerator
     @numerator
   end
 
+  # @frozen
+  #: () -> Integer
   def denominator
     @denominator
   end
 
+  #: (Numeric) -> Numeric
   def + other
     if other.is_a?(Rational)
       Primitive.send(Rational, :reduce, @numerator * other.denominator + other.numerator * @denominator, @denominator * other.denominator)
@@ -76,6 +87,7 @@ class Rational
     end
   end
 
+  #: (Numeric) -> Numeric
   def - other
     if other.is_a?(Rational)
       Primitive.send(Rational, :reduce, @numerator * other.denominator - other.numerator * @denominator, @denominator * other.denominator)
@@ -88,6 +100,7 @@ class Rational
     end
   end
 
+  #: (Numeric) -> Numeric
   def * other
     if other.is_a?(Rational)
       Primitive.send(Rational, :reduce, @numerator * other.numerator, @denominator * other.denominator)
@@ -100,6 +113,7 @@ class Rational
     end
   end
 
+  #: (Numeric) -> Numeric
   def / other
     if other.is_a?(Rational)
       raise ZeroDivisionError, "divided by 0" if other.numerator == 0
@@ -113,10 +127,13 @@ class Rational
     end
   end
 
+  # @frozen
+  #: (Numeric) -> Numeric
   def quo other
     self / other
   end
 
+  #: (Numeric) -> Numeric
   def ** other
     if other.is_a?(Rational) && other.denominator == 1
       other = other.numerator
@@ -137,6 +154,8 @@ class Rational
     end
   end
 
+  # @frozen
+  #: (untyped) -> bool
   def == other
     if other.is_a?(Rational)
       @numerator == other.numerator && @denominator == other.denominator
@@ -149,6 +168,7 @@ class Rational
     end
   end
 
+  #: (untyped) -> Integer?
   def <=> other
     if other.is_a?(Rational)
       (@numerator * other.denominator) <=> (other.numerator * @denominator)
@@ -162,6 +182,8 @@ class Rational
     end
   end
 
+  # @frozen
+  #: (untyped) -> [Numeric, Numeric]
   def coerce other
     if other.is_a?(Integer)
       [Primitive.rb_rational_raw(other, 1), self]
@@ -180,50 +202,73 @@ class Rational
     end
   end
 
+  # @frozen
+  #: () -> Integer
   def hash
     [@numerator, @denominator].hash
   end
 
+  # @frozen
+  #: (untyped) -> bool
   def eql? other
     other.is_a?(Rational) && self == other
   end
 
+  #: () -> Rational
   def -@
     Primitive.rb_rational_raw(-@numerator, @denominator)
   end
 
+  # @frozen
+  #: () -> Rational
   def abs
     @numerator < 0 ? -self : self
   end
 
+  # @frozen
+  #: () -> Rational
   def magnitude
     abs
   end
 
+  # @frozen
+  #: () -> bool
   def zero?
     @numerator == 0
   end
 
+  # @frozen
+  #: () -> bool
   def positive?
     @numerator > 0
   end
 
+  # @frozen
+  #: () -> bool
   def negative?
     @numerator < 0
   end
 
+  # @frozen
+  #: (?Integer) -> (Integer | Rational)
   def floor ndigits = 0
     round_to ndigits, :floor
   end
 
+  # @frozen
+  #: (?Integer) -> (Integer | Rational)
   def ceil ndigits = 0
     round_to ndigits, :ceil
   end
 
+  # @frozen
+  #: (?Integer) -> (Integer | Rational)
   def truncate ndigits = 0
     round_to ndigits, :truncate
   end
 
+  # @frozen
+  #: (?Integer, ?Hash[Symbol, untyped]?) -> (Integer | Rational)
   def round ndigits = 0, opts = nil
     if ndigits.is_a?(Hash)
       opts = ndigits
@@ -242,10 +287,14 @@ class Rational
     round_to ndigits, mode
   end
 
+  # @frozen
+  #: () -> Integer
   def to_i
     truncate
   end
 
+  # @frozen
+  #: () -> Float
   def to_f
     n = @numerator
     d = @denominator
@@ -261,61 +310,88 @@ class Rational
     n < 0 ? -f : f
   end
 
+  # @frozen
+  #: () -> Rational
   def to_r
     self
   end
 
+  # @frozen
+  #: (?Numeric?) -> Rational
   def rationalize eps = nil
     raise NotImplementedError, "Rational#rationalize with an argument" unless eps.nil?
     self
   end
 
+  # @frozen
+  #: (Numeric) -> Float
   def fdiv other
     to_f / other
   end
 
+  # @frozen
+  #: (Numeric) -> Integer
   def div other
     (self / other).floor
   end
 
+  # @frozen
+  #: (Numeric) -> Numeric
   def modulo other
     self - other * div(other)
   end
 
+  #: (Numeric) -> Numeric
   def % other
     modulo other
   end
 
+  # @frozen
+  #: (Numeric) -> [Integer, Numeric]
   def divmod other
     [div(other), modulo(other)]
   end
 
+  # @frozen
+  #: (Numeric) -> Numeric
   def remainder other
     self - other * (self / other).truncate
   end
 
+  # @frozen
+  #: () -> bool
   def integer?
     false
   end
 
+  # @frozen
+  #: () -> bool
   def finite?
     true
   end
 
+  # @frozen
+  #: () -> nil
   def infinite?
     nil
   end
 
+  # @frozen
+  #: () -> String
   def to_s
     "#{@numerator}/#{@denominator}"
   end
 
+  # @frozen
+  #: () -> String
   def inspect
     "(#{to_s})"
   end
 
   private
 
+  # @frozen
+  #: (untyped, Symbol) -> Numeric
   def coerce_bin other, op
     unless Primitive.rb_respond_to(other, :coerce)
       desc = other.nil? || other == true || other == false ? other.inspect : other.class
@@ -327,6 +403,8 @@ class Rational
 
   # An Integer when `ndigits` is not positive, a Rational of that many decimal
   # places when it is, as CRuby's `f_round_common`.
+  # @frozen
+  #: (Integer, Symbol) -> (Integer | Rational)
   def round_to ndigits, mode
     raise TypeError, "not an integer" unless ndigits.is_a?(Integer)
     return round_int(@numerator, @denominator, mode) if ndigits == 0
@@ -340,6 +418,8 @@ class Rational
   end
 
   # `n / d` rounded by `mode`, for a positive `d`.
+  # @frozen
+  #: (Integer, Integer, Symbol) -> Integer
   def round_int n, d, mode
     if mode == :floor
       n / d
@@ -358,11 +438,13 @@ class Rational
     end
   end
 
+  # @frozen
   #: () -> Array[Integer]
   def marshal_dump
     [@numerator, @denominator]
   end
 
+  # @frozen
   #: (Array[Integer]) -> Rational
   def marshal_load a
     raise FrozenError, "can't modify frozen Rational: #{self}" if frozen?
@@ -388,23 +470,33 @@ class Rational
 end
 
 class Integer
+  # @frozen
+  #: () -> Integer
   def numerator
     self
   end
 
+  # @frozen
+  #: () -> Integer
   def denominator
     1
   end
 
+  # @frozen
+  #: () -> Rational
   def to_r
     Primitive.rb_rational_raw(self, 1)
   end
 
+  # @frozen
+  #: (?Numeric?) -> Rational
   def rationalize eps = nil
     to_r
   end
 
   # Exact: an Integer divisor gives a Rational, where `/` would floor.
+  # @frozen
+  #: (Numeric) -> (Rational | Float)
   def quo other
     if other.is_a?(Integer)
       Primitive.send(Rational, :reduce, self, other)
@@ -415,6 +507,8 @@ class Integer
     end
   end
 
+  # @frozen
+  #: (Integer) -> Integer
   def gcd other
     raise TypeError, "not an integer" unless other.is_a?(Integer)
     a = abs
@@ -425,12 +519,16 @@ class Integer
     a
   end
 
+  # @frozen
+  #: (Integer) -> Integer
   def lcm other
     raise TypeError, "not an integer" unless other.is_a?(Integer)
     return 0 if self == 0 || other == 0
     (self / gcd(other) * other).abs
   end
 
+  # @frozen
+  #: (Integer) -> [Integer, Integer]
   def gcdlcm other
     [gcd(other), lcm(other)]
   end
@@ -439,6 +537,8 @@ end
 class Float
   # Exact: doubling a Float until it is whole loses nothing, so the result is
   # the binary fraction the Float holds.
+  # @frozen
+  #: () -> Rational
   def to_r
     f = self
     e = 0
@@ -449,20 +549,28 @@ class Float
     Primitive.send(Rational, :reduce, f.to_i, 1 << e)
   end
 
+  # @frozen
+  #: () -> Integer
   def numerator
     to_r.numerator
   end
 
+  # @frozen
+  #: () -> Integer
   def denominator
     to_r.denominator
   end
 
+  # @frozen
+  #: (Numeric) -> Float
   def quo other
     self / other
   end
 end
 
 module Kernel
+  # @frozen
+  #: (Numeric, ?Numeric?) -> Rational
   def Rational x, y = nil
     x = Primitive.send(Rational, :convert, x)
     return x if y.nil? && x.is_a?(Rational)

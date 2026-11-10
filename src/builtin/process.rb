@@ -2,45 +2,65 @@ module Process
   class Status
     attr_reader :pid
 
+    # @frozen
+    #: (Integer, Integer) -> void
     def initialize pid, status
       @pid = pid
       @status = status
     end
 
+    # @frozen
+    #: () -> Integer
     def to_i
       @status
     end
 
+    # @frozen
+    #: () -> String
     def to_s
       "#<Process::Status: pid #{@pid} exit #{@status >> 8}>"
     end
 
+    # @frozen
+    #: () -> String
     def inspect
       to_s
     end
 
+    # @frozen
+    #: () -> bool
     def exited?
       (@status & 0x7f) == 0
     end
 
+    # @frozen
+    #: () -> Integer?
     def exitstatus
       exited? ? ((@status >> 8) & 0xff) : nil
     end
 
+    # @frozen
+    #: () -> bool
     def signaled?
       s = @status & 0x7f
       s != 0 && s != 0x7f
     end
 
+    # @frozen
+    #: () -> Integer?
     def termsig
       signaled? ? (@status & 0x7f) : nil
     end
 
+    # @frozen
+    #: () -> bool?
     def success?
       exitstatus == 0
     end
   end
 
+  # @frozen
+  #: () ?{ () -> void } -> Integer?
   def self.fork &block
     pid = Primitive.rb_process_fork
     if pid == 0
@@ -61,6 +81,8 @@ module Process
     end
   end
 
+  # @frozen
+  #: (?Integer, ?Integer) -> Integer?
   def self.wait pid = -1, flags = 0
     pid = Primitive.coerce_to(pid, :long)
     flags = Primitive.coerce_to(flags, :long)
@@ -71,10 +93,14 @@ module Process
     pair[0]
   end
 
+  # @frozen
+  #: (?Integer, ?Integer) -> Integer?
   def self.waitpid pid = -1, flags = 0
     wait pid, flags
   end
 
+  # @frozen
+  #: (?Integer, ?Integer) -> [Integer, Process::Status]?
   def self.wait2 pid = -1, flags = 0
     pid = Primitive.coerce_to(pid, :long)
     flags = Primitive.coerce_to(flags, :long)
@@ -85,12 +111,16 @@ module Process
     [pair[0], status]
   end
 
+  # @frozen
+  #: (?Integer, ?Integer) -> [Integer, Process::Status]?
   def self.waitpid2 pid = -1, flags = 0
     wait2 pid, flags
   end
 end
 
 module Kernel
+  # @frozen
+  #: () ?{ () -> void } -> Integer?
   def fork &block
     Process.fork(&block)
   end

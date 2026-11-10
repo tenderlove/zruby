@@ -1,4 +1,6 @@
 class File < IO
+  # @frozen
+  #: (String, ?String) ?{ (IO) -> untyped } -> (IO | untyped)
   def self.open(path, mode = "r")
     f = Primitive.rb_builtin_file_open(path, mode)
     return f unless block_given?
@@ -9,6 +11,8 @@ class File < IO
     end
   end
 
+  # @frozen
+  #: (String) -> String
   def self.read(path)
     f = File.open(path)
     begin
@@ -18,25 +22,33 @@ class File < IO
     end
   end
 
+  # @frozen
   #: (String, untyped, ?mode: String) -> Integer
   def self.write path, data, mode: "w"
     File.open(path, mode) { |f| f.write(data.to_s) }
   end
 
+  # @frozen
+  #: (String) -> String
   def self.dirname path
     Primitive.rb_file_dirname path_of(path)
   end
 
+  # @frozen
+  #: (String, ?String?) -> String
   def self.basename path, suffix = nil
     path = path_of path
     suffix = path_of suffix unless suffix.nil?
     Primitive.rb_file_basename path, suffix
   end
 
+  # @frozen
+  #: (String) -> [String, String]
   def self.split path
     [dirname(path), basename(path)]
   end
 
+  # @frozen
   #: (*untyped) -> String
   def self.join(*names)
     join_list(names, [])
@@ -45,6 +57,8 @@ class File < IO
   class << self
     private
 
+    # @frozen
+    #: (Array[untyped], Array[untyped]) -> String
     def join_list(names, seen)
       raise ArgumentError, "recursive array" if seen.any? { |a| a.equal?(names) }
       seen << names
@@ -80,31 +94,40 @@ class File < IO
     end
 
     # `to_path`, then `to_str`, like CRuby's `rb_get_path`.
+    # @frozen
+    #: (untyped) -> String
     def path_of(obj)
       obj = obj.to_path if Primitive.rb_respond_to(obj, :to_path)
       Primitive.coerce_to(obj, :str)
     end
   end
 
+  # @frozen
   #: (untyped) -> String
   def self.path path
     path_of(path)
   end
 
+  # @frozen
+  #: (String, ?String?) -> String
   def self.expand_path(path, *rest)
     Primitive.rb_file_expand_path(path, rest[0])
   end
 
+  # @frozen
   #: (String, ?String) -> String
   def self.realpath(path, basedir = nil)
     Primitive.rb_file_realpath(path, basedir)
   end
 
+  # @frozen
   #: (String) -> File::Stat
   def self.stat path
     Stat.new path_of(path)
   end
 
+  # @frozen
+  #: (String | IO, String | IO) -> bool
   def self.identical? file1, file2
     return false unless exist?(file1) && exist?(file2)
     s1 = stat file1
@@ -112,12 +135,14 @@ class File < IO
     s1.dev == s2.dev && s1.ino == s2.ino
   end
 
+  # @frozen
   #: (untyped) -> bool
   def self.exist?(file)
     file = path_of(file) unless file.is_a?(IO)
     !Primitive.rb_file_stat_mode(file).nil?
   end
 
+  # @frozen
   #: (untyped) -> bool
   def self.file?(file)
     file = path_of(file) unless file.is_a?(IO)
@@ -126,6 +151,7 @@ class File < IO
     (mode & Stat::S_IFMT) == Stat::S_IFREG
   end
 
+  # @frozen
   #: (untyped) -> bool
   def self.executable?(file)
     file = path_of(file)
@@ -133,6 +159,7 @@ class File < IO
     Stat.new(file).executable?
   end
 
+  # @frozen
   #: (untyped) -> bool
   def self.directory?(file)
     file = path_of(file) unless file.is_a?(IO)
@@ -154,6 +181,7 @@ class File < IO
     S_IFSOCK = 0o140000
     S_IXUGO = 0o111
 
+    # @frozen
     #: (String) -> void
     def initialize(path)
       raw = Primitive.rb_file_stat(path)
@@ -203,6 +231,7 @@ class File < IO
     attr_reader :size, :blksize, :blocks
 
     # `rb_file_ftype`: the type bits of `mode`, named.
+    # @frozen
     #: () -> String
     def ftype
       case @mode & S_IFMT
@@ -218,6 +247,7 @@ class File < IO
     end
 
     # The `S_IS*` macros `file.c` tests, with no string in the way.
+    # @frozen
     #: () -> bool
     def file?; (@mode & S_IFMT) == S_IFREG; end
     #: () -> bool
@@ -233,6 +263,7 @@ class File < IO
     #: () -> bool
     def socket?; (@mode & S_IFMT) == S_IFSOCK; end
 
+    # @frozen
     #: () -> bool
     def setuid?; (@mode & 0o4000) > 0; end
     #: () -> bool
@@ -240,18 +271,22 @@ class File < IO
     #: () -> bool
     def sticky?; (@mode & 0o1000) > 0; end
 
+    # @frozen
     #: () -> bool
     def zero?; @size == 0; end
 
     # nil for an empty file, so `if stat.size?` skips one.
+    # @frozen
     #: () -> Integer?
     def size?; @size == 0 ? nil : @size; end
 
+    # @frozen
     #: () -> bool
     def owned?; @uid == Primitive.rb_process_ids[1]; end
     #: () -> bool
     def grpowned?; Primitive.rb_group_member(@gid); end
 
+    # @frozen
     #: () -> bool
     def readable?; permitted?(euid, true, 0o400, 0o40, 0o4); end
     #: () -> bool
@@ -266,6 +301,7 @@ class File < IO
     def executable_real?; permitted?(uid_real, any_x?, 0o100, 0o10, 0o1); end
 
     # The permission bits, but only when everyone can read — nil otherwise.
+    # @frozen
     #: () -> Integer?
     def world_readable?; (@mode & 0o4) == 0o4 ? @mode & 0o777 : nil; end
     #: () -> Integer?
@@ -288,17 +324,28 @@ class File < IO
     attr_reader :atime_sec, :atime_nsec, :mtime_sec, :mtime_nsec
     attr_reader :ctime_sec, :ctime_nsec, :birthtime_sec, :birthtime_nsec
 
+    # @frozen
+    #: () -> Time
     def atime; raise NotImplementedError, "File::Stat#atime needs Time"; end
+    #: () -> Time
     def mtime; raise NotImplementedError, "File::Stat#mtime needs Time"; end
+    #: () -> Time
     def ctime; raise NotImplementedError, "File::Stat#ctime needs Time"; end
+    #: () -> Time
     def birthtime; raise NotImplementedError, "File::Stat#birthtime needs Time"; end
 
+    # @frozen
+    #: () -> Integer
     def dev_major; raise NotImplementedError, "File::Stat#dev_major is not implemented"; end
+    #: () -> Integer
     def dev_minor; raise NotImplementedError, "File::Stat#dev_minor is not implemented"; end
+    #: () -> Integer
     def rdev_major; raise NotImplementedError, "File::Stat#rdev_major is not implemented"; end
+    #: () -> Integer
     def rdev_minor; raise NotImplementedError, "File::Stat#rdev_minor is not implemented"; end
 
     # CRuby's `rb_stat_inspect`, minus the timestamps it ends with.
+    # @frozen
     #: () -> String
     def inspect
       "#<#{self.class} " +
@@ -317,6 +364,7 @@ class File < IO
 
     private
 
+    # @frozen
     #: (Integer, bool, Integer, Integer, Integer) -> bool
     def permitted?(uid, root, user, group, other)
       return root if uid == 0
@@ -325,6 +373,7 @@ class File < IO
       (@mode & other) > 0
     end
 
+    # @frozen
     #: () -> bool
     def any_x?; (@mode & S_IXUGO) > 0; end
     #: () -> Integer
@@ -335,12 +384,14 @@ class File < IO
 end
 
 class Dir
+  # @frozen
   #: () -> String
   def self.pwd
     Primitive.rb_dir_getwd
   end
 
   # CRuby hangs `getwd` on the same C function under its POSIX name.
+  # @frozen
   #: () -> String
   def self.getwd
     Primitive.rb_dir_getwd

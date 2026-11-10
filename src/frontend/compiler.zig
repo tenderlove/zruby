@@ -2862,7 +2862,7 @@ pub const Compiler = struct {
         }
 
         // Every parameter has its value by now, a default's included.
-        if (c.PM_NODE_TYPE(ast_node) == c.PM_DEF_NODE and cc.builtin_table == null) {
+        if (c.PM_NODE_TYPE(ast_node) == c.PM_DEF_NODE) {
             try cc.declaredTypes(scope, @ptrCast(@alignCast(ast_node)));
             // Before the body, whose own calls on `self` are what most often reach it.
             if (scope.lock == .final) if (scope.self_class) |class| {
@@ -2917,20 +2917,22 @@ pub const Compiler = struct {
             .keywords = scope.kw_names,
         });
 
-        for (declared.params) |p| {
-            const v = scope.paramVar(p.name).?;
-            const val = try scope.readVariable(v, scope.currentBlock());
-            try scope.writeVariable(v, scope.currentBlock(), try cc.checkDeclared(scope, val, p.check));
+        if (cc.builtin_table == null) {
+            for (declared.params) |p| {
+                const v = scope.paramVar(p.name).?;
+                const val = try scope.readVariable(v, scope.currentBlock());
+                try scope.writeVariable(v, scope.currentBlock(), try cc.checkDeclared(scope, val, p.check));
+            }
+            for (declared.warnings) |w| {
+                const line = prism.lineAt(cc.parser, def.*.base.location.start);
+                try cc.warnings.append(cc.allocator, .{
+                    .path = cc.origins.sources.file(cc.file).path,
+                    .line = line,
+                    .message = try cc.allocator.dupe(u8, w),
+                });
+            }
+            scope.return_check = declared.ret;
         }
-        for (declared.warnings) |w| {
-            const line = prism.lineAt(cc.parser, def.*.base.location.start);
-            try cc.warnings.append(cc.allocator, .{
-                .path = cc.origins.sources.file(cc.file).path,
-                .line = line,
-                .message = try cc.allocator.dupe(u8, w),
-            });
-        }
-        scope.return_check = declared.ret;
         scope.lock = declared.lock;
     }
 

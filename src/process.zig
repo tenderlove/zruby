@@ -299,6 +299,10 @@ pub const Process = struct {
         return try self.vm.rt.defineMethod(class, name, f);
     }
 
+    pub fn defineFrozenMethod(self: *Process, class: Value, name: []const u8, comptime f: anytype) !void {
+        return try self.vm.rt.defineFrozenMethod(class, name, f);
+    }
+
     pub fn scope(self: *Process) Scope {
         return self.vm.rt.newScope();
     }

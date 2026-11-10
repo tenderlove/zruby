@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 class IO
+  # @frozen
+  #: () ?{ (IO, IO) -> untyped } -> (Array[IO] | untyped)
   def self.pipe
     ios = Primitive.rb_builtin_io_pipe
     return ios unless block_given?
@@ -12,46 +14,63 @@ class IO
     end
   end
 
+  # @frozen
+  #: (String) -> Integer
   def write str
     Primitive.rb_builtin_io_write(self, str)
   end
 
+  # @frozen
+  #: () -> String?
   def read
     Primitive.rb_builtin_io_read(self)
   end
 
+  # @frozen
+  #: () -> nil
   def close
     Primitive.rb_builtin_io_close(self)
   end
 
+  # @frozen
+  #: () -> bool
   def closed?
     Primitive.rb_builtin_io_closed(self)
   end
 
+  # @frozen
+  #: () -> IO
   def dup
     Primitive.rb_builtin_io_dup self
   end
 
+  # @frozen
+  #: (bool) -> bool
   def sync= val
     @sync = val
   end
 
+  # @frozen
+  #: () -> bool
   def sync
     @sync || false
   end
 
+  # @frozen
   #: () -> bool
   def tty?
     Primitive.rb_io_isatty(self)
   end
   alias isatty tty?
 
+  # @frozen
   #: (String, *untyped) -> nil
   def printf format, *args
     Primitive.send(self, :write, sprintf(format, *args))
     nil
   end
 
+  # @frozen
   #: () -> IO
   def flush
     raise IOError, "closed stream" if closed?
@@ -61,6 +80,8 @@ end
 
 class IO
   # `write` is what an IO subclass overrides to take this output, as in CRuby.
+  # @frozen
+  #: (*untyped) -> nil
   def puts *args
     if args.length == 0
       Primitive.send(self, :write, "\n")
@@ -76,6 +97,8 @@ class IO
     nil
   end
 
+  # @frozen
+  #: (*untyped) -> nil
   def print *args
     args.each do |arg|
       Primitive.send(self, :write, if Primitive.rb_builtin_is_string(arg) then arg else arg.to_s end)
@@ -85,14 +108,20 @@ class IO
 end
 
 class Object
+  # @frozen
+  #: (*untyped) -> nil
   def puts(...)
     $stdout.puts(...)
   end
 
+  # @frozen
+  #: (*untyped) -> nil
   def print(...)
     $stdout.print(...)
   end
 
+  # @frozen
+  #: (*untyped) -> untyped
   def p *args
     args.each do |arg|
       $stdout.write(arg.inspect)
@@ -135,6 +164,7 @@ module Kernel
 
   module_function :warn
 
+  # @frozen
   #: (*untyped) -> nil
   def printf *args
     return nil if args.empty?

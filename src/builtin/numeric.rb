@@ -44,6 +44,7 @@ class Integer
   #   def to_f: () -> Float
   #   def bit_length: () -> fix
 
+  # @frozen
   #: () -> Integer
   def abs
     if self < 0
@@ -53,21 +54,25 @@ class Integer
     end
   end
 
+  # @frozen
   #: () -> bool
   def negative?
     self < 0
   end
 
+  # @frozen
   #: () -> bool
   def positive?
     self > 0
   end
 
+  # @frozen
   #: () -> bool
   def zero?
     self.equal? 0
   end
 
+  # @frozen
   #: () ?{ (Integer) -> void } -> (Integer | Enumerator)
   def times
     return to_enum(:times) { self < 0 ? 0 : self } unless block_given?
@@ -79,11 +84,13 @@ class Integer
     self
   end
 
+  # @frozen
   #: () -> Integer
   def succ
     self + 1
   end
 
+  # @frozen
   #: () -> Integer
   def pred
     self - 1
@@ -130,6 +137,7 @@ class Integer
 
   # Bytes in the machine representation: a C long for a Fixnum, the magnitude's
   # bytes for a bignum.
+  # @frozen
   #: () -> fix
   def size
     if Primitive.rb_builtin_is_fixnum(self)
@@ -139,11 +147,13 @@ class Integer
     end
   end
 
+  # @frozen
   #: () -> Integer
   def to_i
     self
   end
 
+  # @frozen
   #: () -> Integer
   def floor
     self
@@ -169,23 +179,27 @@ class Integer
     end
   end
 
+  # @frozen
   #: (Integer) -> Integer
   #: (Float) -> Float
   def modulo other
     self % other
   end
 
+  # @frozen
   #: (Integer | Float) -> Integer
   def div other
     raise ZeroDivisionError, "divided by 0" if other == 0
     (self / other).floor
   end
 
+  # @frozen
   #: (Integer | Float) -> Array
   def divmod other
     [div(other), self % other]
   end
 
+  # @frozen
   #: (Integer) -> Integer
   def self.sqrt n
     unless n.is_a?(Integer)
@@ -207,6 +221,7 @@ class Integer
     end
   end
 
+  # @frozen
   #: (Integer, ?Integer) -> Integer
   def pow b, m = nil
     return self ** b if m.nil?
@@ -226,36 +241,43 @@ class Integer
   end
 
   # Unlike `==`, a Float is never `eql?` to an Integer.
+  # @frozen
   #: (untyped) -> bool
   def eql? other
     other.is_a?(Integer) && self == other
   end
 
+  # @frozen
   #: (?Integer) -> String
   def to_s base = 10
     Primitive.rb_int2str(self, base)
   end
 
+  # @frozen
   #: () -> String
   def inspect
     to_s
   end
 
+  # @frozen
   #: () -> Integer
   def magnitude
     abs
   end
 
+  # @frozen
   #: (Integer | Float) -> Float
   def fdiv other
     to_f / other
   end
 
+  # @frozen
   #: () -> bool
   def even?
     (self & 1).equal? 0
   end
 
+  # @frozen
   #: () -> bool
   def odd?
     (self & 1).equal? 1
@@ -263,6 +285,7 @@ class Integer
 end
 
 class Float
+  # @frozen
   #: () -> Integer
   def ceil
     i = to_i
@@ -270,6 +293,7 @@ class Float
     self > i ? i + 1 : i
   end
 
+  # @frozen
   #: () -> Integer
   def floor
     i = to_i
@@ -325,31 +349,37 @@ class Float
     end
   end
 
+  # @frozen
   #: () -> String
   def inspect
     to_s
   end
 
+  # @frozen
   #: () -> bool
   def negative?
     self < 0
   end
 
+  # @frozen
   #: () -> bool
   def positive?
     self > 0
   end
 
+  # @frozen
   #: () -> bool
   def zero?
     self == 0
   end
 
+  # @frozen
   #: (Integer | Float) -> Float
   def fdiv other
     self / other
   end
 
+  # @frozen
   #: () -> Float
   def to_f
     self

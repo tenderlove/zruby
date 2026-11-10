@@ -2,11 +2,13 @@ class Enumerator
   include Enumerable
 
   class Yielder
+    # @frozen
     #: () { (*untyped) -> untyped } -> void
     def initialize &block
       @block = block
     end
 
+    # @frozen
     #: (*untyped) -> untyped
     def yield *args
       @block.call(*args)
@@ -18,6 +20,7 @@ class Enumerator
       self
     end
 
+    # @frozen
     #: () -> Proc
     def to_proc
       y = self
@@ -28,24 +31,28 @@ class Enumerator
   class Generator
     include Enumerable
 
+    # @frozen
     #: () { (Yielder, *untyped) -> untyped } -> void
     def initialize &block
       ::Kernel.raise ArgumentError, "no block given" if block.nil?
       @block = block
     end
 
+    # @frozen
     #: (*untyped) { (*untyped) -> untyped } -> untyped
     def each *args, &block
       @block.call(Yielder.new(&block), *args)
     end
   end
 
+  # @frozen
   #: (?untyped) { (Yielder) -> untyped } -> void
   def initialize size = nil, &block
     ::Kernel.raise ArgumentError, "no block given" if block.nil?
     setup Generator.new(&block), :each, [], {}, size
   end
 
+  # @frozen
   #: (*untyped) ?{ (*untyped) -> untyped } -> untyped
   def each *args, &block
     return self if args.empty? && block.nil?
@@ -57,12 +64,14 @@ class Enumerator
     @receiver.__send__(@meth, *@args, **@kwargs, &block)
   end
 
+  # @frozen
   #: () -> Integer?
   def size
     s = @size
     s.respond_to?(:call) ? s.call(*@args) : s
   end
 
+  # @frozen
   #: (?Integer) ?{ (untyped, Integer) -> untyped } -> untyped
   def with_index offset = 0
     return to_enum(:with_index, offset) { size } unless block_given?
@@ -75,12 +84,14 @@ class Enumerator
     end
   end
 
+  # @frozen
   #: () ?{ (untyped, Integer) -> untyped } -> untyped
   def each_with_index &block
     return to_enum(:each_with_index) { size } if block.nil?
     with_index(0, &block)
   end
 
+  # @frozen
   #: (untyped) ?{ (untyped, untyped) -> untyped } -> untyped
   def with_object memo
     return to_enum(:with_object, memo) { size } unless block_given?
@@ -88,12 +99,14 @@ class Enumerator
     memo
   end
 
+  # @frozen
   #: (untyped) ?{ (untyped, untyped) -> untyped } -> untyped
   def each_with_object memo, &block
     return to_enum(:each_with_object, memo) { size } if block.nil?
     with_object(memo, &block)
   end
 
+  # @frozen
   #: () -> untyped
   def next
     vals = next_values
@@ -101,6 +114,7 @@ class Enumerator
   end
 
   # Runs `each` on a fiber of its own, one element per call.
+  # @frozen
   #: () -> Array
   def next_values
     if (vals = @lookahead)
@@ -122,17 +136,20 @@ class Enumerator
     ::Kernel.raise @stop
   end
 
+  # @frozen
   #: () -> untyped
   def peek
     vals = peek_values
     vals.size <= 1 ? vals[0] : vals
   end
 
+  # @frozen
   #: () -> Array
   def peek_values
     (@lookahead ||= next_values).dup
   end
 
+  # @frozen
   #: () -> self
   def rewind
     @receiver.rewind if @receiver.respond_to?(:rewind)
@@ -142,6 +159,7 @@ class Enumerator
     self
   end
 
+  # @frozen
   #: () -> String
   def inspect
     s = "#<Enumerator: " + @receiver.inspect + ":" + @meth.to_s
@@ -149,6 +167,7 @@ class Enumerator
     s + ">"
   end
 
+  # @frozen
   #: () -> String
   def to_s
     inspect
@@ -156,6 +175,8 @@ class Enumerator
 
   private
 
+  # @frozen
+  #: (untyped, Symbol, Array[untyped]?, Hash[Symbol, untyped]?, (Proc | Integer)?) -> self
   def setup receiver, meth, args, kwargs, size
     @receiver = receiver
     @meth = meth
@@ -169,18 +190,22 @@ end
 class StopIteration
   private
 
+  # @frozen
+  #: (untyped) -> untyped
   def result= value
     @result = value
   end
 end
 
 module Kernel
+  # @frozen
   #: (?Symbol, *untyped, **untyped) ?{ (*untyped) -> Integer? } -> Enumerator
   def to_enum meth = :each, *args, **kwargs, &size
     e = Primitive.rb_class_alloc(Enumerator)
     Primitive.send(e, :setup, self, meth, args, kwargs, size)
   end
 
+  # @frozen
   #: (?Symbol, *untyped, **untyped) ?{ (*untyped) -> Integer? } -> Enumerator
   def enum_for meth = :each, *args, **kwargs, &size
     e = Primitive.rb_class_alloc(Enumerator)

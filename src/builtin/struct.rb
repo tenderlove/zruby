@@ -4,6 +4,7 @@ class Struct
   include Enumerable
 
   class << self
+    # @frozen
     #: (*untyped, **untyped) ?{ (Class) -> untyped } -> untyped
     def new(...)
       if Primitive.send(Struct, :struct_root, self).nil?
@@ -20,6 +21,7 @@ class Struct
       new(...)
     end
 
+    # @frozen
     #: () -> Array[Symbol]
     def members
       root = Primitive.send(Struct, :struct_root, self)
@@ -27,12 +29,14 @@ class Struct
       [].concat(Primitive.rb_getiv(root, :__members__))
     end
 
+    # @frozen
     #: () -> bool?
     def keyword_init?
       root = Primitive.send(Struct, :struct_root, self)
       root.nil? ? nil : Primitive.rb_getiv(root, :__keyword_init__)
     end
 
+    # @frozen
     #: () -> String
     def inspect
       str = super
@@ -43,6 +47,7 @@ class Struct
     private
 
     # The nearest class in `klass`'s ancestry that `Struct.new` made, or nil.
+    # @frozen
     #: (Class) -> Class?
     def struct_root klass
       until klass.nil?
@@ -52,6 +57,7 @@ class Struct
       nil
     end
 
+    # @frozen
     #: (Class, *untyped, **untyped) ?{ (Class) -> untyped } -> Class
     def define parent, *args, **kw, &blk
       name = nil
@@ -97,6 +103,7 @@ class Struct
     end
   end
 
+  # @frozen
   #: (*untyped, **untyped) -> nil
   def initialize *args, **kw
     raise FrozenError, "can't modify frozen #{self.class}" if frozen?
@@ -145,11 +152,13 @@ class Struct
     nil
   end
 
+  # @frozen
   #: () -> Array[Symbol]
   def members
     self.class.members
   end
 
+  # @frozen
   #: () -> Array
   def to_a
     len = Primitive.rb_struct_size(self)
@@ -163,12 +172,14 @@ class Struct
   end
   alias deconstruct to_a
 
+  # @frozen
   #: () -> Integer
   def size
     Primitive.rb_struct_size(self)
   end
   alias length size
 
+  # @frozen
   #: () ?{ (untyped) -> void } -> untyped
   def each
     return to_enum(:each) { size } unless block_given?
@@ -180,6 +191,7 @@ class Struct
     self
   end
 
+  # @frozen
   #: () ?{ ([Symbol, untyped]) -> void } -> untyped
   def each_pair
     return to_enum(:each_pair) { size } unless block_given?
@@ -206,6 +218,7 @@ class Struct
     Primitive.rb_struct_aset(self, i, value)
   end
 
+  # @frozen
   #: (*untyped) -> Array
   def values_at *indexes
     len = Primitive.rb_struct_size(self)
@@ -232,6 +245,7 @@ class Struct
     out
   end
 
+  # @frozen
   #: (untyped, *untyped) -> untyped
   def dig key, *rest
     i = struct_pos(key)
@@ -241,6 +255,7 @@ class Struct
     value.dig(*rest)
   end
 
+  # @frozen
   #: () ?{ (Symbol, untyped) -> untyped } -> Hash
   def to_h
     members = struct_members
@@ -261,6 +276,7 @@ class Struct
     h
   end
 
+  # @frozen
   #: (Array[untyped]?) -> Hash
   def deconstruct_keys keys
     return to_h if keys.nil?
@@ -275,6 +291,7 @@ class Struct
     h
   end
 
+  # @frozen
   #: (untyped) -> bool
   def == other
     return true if equal?(other)
@@ -292,6 +309,7 @@ class Struct
     end
   end
 
+  # @frozen
   #: (untyped) -> bool
   def eql? other
     return true if equal?(other)
@@ -309,6 +327,7 @@ class Struct
     end
   end
 
+  # @frozen
   #: () -> fix
   def hash
     return 0 unless Primitive.rb_recursion_push(:hash, self, nil)
@@ -325,6 +344,7 @@ class Struct
     end
   end
 
+  # @frozen
   #: () -> String
   def inspect
     cname = self.class.to_s
@@ -350,11 +370,13 @@ class Struct
 
   private
 
+  # @frozen
   #: () -> Array[Symbol]
   def struct_members
     Primitive.rb_getiv(Primitive.send(Struct, :struct_root, self.class), :__members__)
   end
 
+  # @frozen
   #: (Struct) -> void
   def initialize_copy orig
     i = 0
@@ -365,6 +387,7 @@ class Struct
   end
 
   # `key`'s index into the values, or nil when it names no member.
+  # @frozen
   #: (untyped) -> Integer?
   def struct_pos key
     if key.is_a?(Symbol) || key.is_a?(String)
@@ -376,6 +399,7 @@ class Struct
     i < 0 || i >= len ? nil : i
   end
 
+  # @frozen
   #: (untyped) -> bot
   def invalid_struct_pos key
     unless key.is_a?(Integer)

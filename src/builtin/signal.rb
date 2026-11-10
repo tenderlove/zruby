@@ -1,4 +1,5 @@
 module Signal
+  # @frozen
   #: () -> Hash
   def self.list
     h = {}
@@ -6,11 +7,13 @@ module Signal
     h
   end
 
+  # @frozen
   #: (Integer) -> String?
   def self.signame signo
     Primitive.rb_signal_signame(Primitive.coerce_to(signo, :long))
   end
 
+  # @frozen
   #: (untyped, ?untyped) ?{ (Integer) -> void } -> untyped
   def self.trap sig, *args, &block
     raise ArgumentError, "wrong number of arguments (given #{args.size + 1}, expected 1..2)" if args.size > 1
@@ -44,6 +47,7 @@ module Signal
 end
 
 module Kernel
+  # @frozen
   #: (untyped, ?untyped) ?{ (Integer) -> void } -> untyped
   def trap(...)
     Signal.trap(...)
@@ -53,6 +57,7 @@ module Kernel
 end
 
 module Process
+  # @frozen
   #: (untyped, *Integer) -> Integer
   def self.kill sig, *pids
     raise ArgumentError, "wrong number of arguments (given 1, expected 2+)" if pids.empty?

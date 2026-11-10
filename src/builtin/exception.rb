@@ -4,6 +4,7 @@ class Exception
 
     # What `Thread#raise` and `Fiber#raise` deliver for `args`: `Kernel#raise`'s
     # rules, except that no arguments is a fresh RuntimeError.
+    # @frozen
     #: (Array) -> Exception
     def from_raise_args args
       exc = if args.empty?
@@ -22,6 +23,7 @@ class Exception
     end
   end
 
+  # @frozen
   #: () -> String
   def inspect
     name = self.class.to_s
@@ -33,6 +35,7 @@ class Exception
 end
 
 class SystemExit
+  # @frozen
   #: (*untyped) -> void
   def initialize *args
     status = 0
@@ -50,11 +53,13 @@ class SystemExit
     @status = status
   end
 
+  # @frozen
   #: () -> Integer
   def status
     @status
   end
 
+  # @frozen
   #: () -> bool
   def success?
     @status == 0
@@ -65,6 +70,7 @@ class KeyError < IndexError
 end
 
 class StopIteration < IndexError
+  # @frozen
   #: () -> untyped
   def result
     @result
@@ -72,6 +78,7 @@ class StopIteration < IndexError
 end
 
 class UncaughtThrowError < ArgumentError
+  # @frozen
   #: (*untyped) -> void
   def initialize *args
     raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 2+)" if args.size < 2
@@ -81,16 +88,19 @@ class UncaughtThrowError < ArgumentError
     super(sprintf(msg, @tag))
   end
 
+  # @frozen
   #: () -> untyped
   def tag
     @tag
   end
 
+  # @frozen
   #: () -> untyped
   def value
     @value
   end
 
+  # @frozen
   #: () -> String
   def to_s
     message
@@ -98,17 +108,20 @@ class UncaughtThrowError < ArgumentError
 end
 
 module Kernel
+  # @frozen
   #: (?untyped) -> bot
   def exit status = true
     raise SystemExit.new(exit_status(status), "exit")
   end
 
   # Leaves at once: no `ensure`, no `at_exit`.
+  # @frozen
   #: (?untyped) -> bot
   def exit! status = false
     Primitive.rb_exit_bang(exit_status(status))
   end
 
+  # @frozen
   #: (?String) -> bot
   def abort msg = nil
     if msg.nil?
@@ -119,6 +132,8 @@ module Kernel
     raise SystemExit.new(1, msg)
   end
 
+  # @frozen
+  #: (bool | Integer) -> Integer
   def exit_status status
     return 0 if status == true
     return 1 if status == false

@@ -1,24 +1,29 @@
 class NilClass
+  # @frozen
   #: () -> fix
   def to_i
     0
   end
 
+  # @frozen
   #: () -> Array
   def to_a
     []
   end
 
+  # @frozen
   #: () -> bool
   def nil?
     true
   end
 
+  # @frozen
   #: () -> String
   def to_s
     ""
   end
 
+  # @frozen
   #: () -> String
   def inspect
     "nil"
@@ -41,11 +46,13 @@ class NilClass
 end
 
 class TrueClass
+  # @frozen
   #: () -> String
   def to_s
     "true"
   end
 
+  # @frozen
   #: () -> String
   def inspect
     "true"
@@ -68,11 +75,13 @@ class TrueClass
 end
 
 class FalseClass
+  # @frozen
   #: () -> String
   def to_s
     "false"
   end
 
+  # @frozen
   #: () -> String
   def inspect
     "false"
@@ -95,6 +104,7 @@ class FalseClass
 end
 
 class Object
+  # @frozen
   #: () -> bool
   def nil?
     false
