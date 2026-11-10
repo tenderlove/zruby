@@ -153,7 +153,7 @@ pub const LirInsn = union(enum) {
     escape_block: struct { dst: Reg, cur: Reg },
     checkblock: BlockOp,
     ldrblockself: BlockOp,
-    invokeblock: struct { argc: u8, pair: bool, splat: bool = false, saved: u16 = 0 },
+    invokeblock: struct { argc: u8, pair: bool, splat: bool = false, kwsplat: bool = false, saved: u16 = 0 },
 
     /// Receiver in `arg(0)`, arguments in `arg(1)..`, block in `blk_transfer`, result in `ret`.
     call: struct { name: []const u8, argc: u8, has_block: bool = false, self_call: bool = true, super: bool = false, has_splat: bool = false, has_forward: bool = false, has_kwsplat: bool = false, dispatch: bool = false, kw_names: []const []const u8 = &.{}, saved: u16 = 0, static: ?[]const u8 = null, final: ?[]const u8 = null, simple: bool = false },
@@ -1451,6 +1451,7 @@ const LirAssembler = struct {
             .argc = @intCast(argc),
             .pair = ib.pair,
             .splat = ib.splat,
+            .kwsplat = ib.kwsplat,
             .saved = @intCast(saved),
         } });
 
@@ -2806,7 +2807,7 @@ fn printInsn(insn: LirInsn, w: *std.Io.Writer) !void {
             try w.print(", ", .{});
             try writeReg(x.src, w);
         },
-        .invokeblock => |x| try w.print("argc={d}{s}{s}", .{ x.argc, if (x.pair) ", pair" else "", if (x.splat) ", splat" else "" }),
+        .invokeblock => |x| try w.print("argc={d}{s}{s}{s}", .{ x.argc, if (x.pair) ", pair" else "", if (x.splat) ", splat" else "", if (x.kwsplat) ", kwsplat" else "" }),
         .call => |x| {
             try w.print("\"{s}\", argc={d}", .{ x.name, x.argc });
             if (x.has_block) try w.print(", block", .{});

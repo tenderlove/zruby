@@ -2012,6 +2012,7 @@ pub const Compiler = struct {
         var params: std.ArrayList(*Insn) = .empty;
         defer params.deinit(cc.allocator);
         var splat = false;
+        var kwsplat = false;
 
         if (node.*.arguments) |argnode| {
             const arg_size = argnode.*.arguments.size;
@@ -2023,11 +2024,21 @@ pub const Compiler = struct {
             if (splat) {
                 var flags: ir.CallFlags = .{};
                 params = try cc.compileArgumentsFrom(scope, argnode, &flags, 0, null);
-                if (flags.has_forward or flags.has_kwsplat or flags.kw_names.len > 0) {
-                    return cc.notImplemented(@ptrCast(node), "`yield` with a splat and keywords");
+                if (flags.has_forward) {
+                    return cc.notImplemented(@ptrCast(node), "`yield` with forwarding arguments");
                 }
+                kwsplat = flags.has_kwsplat;
             } else {
                 for (args) |arg| {
+                    if (c.PM_NODE_TYPE(arg) == c.PM_KEYWORD_HASH_NODE) {
+                        const kw_node: *const c.pm_keyword_hash_node_t = @ptrCast(@alignCast(arg));
+                        const elements = kw_node.*.elements.nodes[0..kw_node.*.elements.size];
+                        for (elements) |elem| {
+                            if (c.PM_NODE_TYPE(elem) == c.PM_ASSOC_SPLAT_NODE) {
+                                kwsplat = true;
+                            }
+                        }
+                    }
                     try params.append(cc.allocator, (try cc.compileNode(scope, arg)));
                 }
             }
@@ -2035,7 +2046,7 @@ pub const Compiler = struct {
 
         const blk = try scope.pushCheckBlock(try scope.pushLoadBlock());
         const blk_self = try scope.pushBlockSelf(blk);
-        return try scope.pushInvokeBlock(blk, blk_self, params.items, false, splat);
+        return try scope.pushInvokeBlock(blk, blk_self, params.items, false, splat, kwsplat);
     }
 
     fn compileClassNode(cc: *Compiler, scope: *Scope, node: *const c.pm_class_node_t) !*Insn {
@@ -3648,7 +3659,7 @@ pub const Compiler = struct {
 
         const blk = try scope.pushCheckBlock(try scope.pushLoadBlock());
         const blk_self = try scope.pushBlockSelf(blk);
-        return try scope.pushInvokeBlock(blk, blk_self, params.items, true, false);
+        return try scope.pushInvokeBlock(blk, blk_self, params.items, true, false, false);
     }
 
     /// `Primitive.pack_args` in a `|value, argc|` block: marks how the block binds,

@@ -2986,6 +2986,17 @@ pub const VM = struct {
                     given = lead + items.len;
                 }
 
+                if (x.kwsplat == 1 and given > 0) {
+                    const last_val = regs[lir.arg(@intCast(given))];
+                    if (!last_val.isHash()) {
+                        try self.intoHandler(self.rt.raiseWith(self.rt.eNotImplementedError, "`**` on a non-Hash is not supported yet"), cursor, entry_sp);
+                        continue :vm v.step(publish, pc);
+                    }
+                    if (last_val.cast(RHash).size() == 0) {
+                        given -= 1;
+                    }
+                }
+
                 // A lambda takes the pair packed, CRuby's `rb_block_pair_yield_optimizable`
                 // refusing it, so a two-parameter lambda raises rather than splitting it.
                 if (x.pair == 1 and (lambda or bar.packs or !bar.takesPairApart())) {
@@ -4005,7 +4016,7 @@ pub const DefSClass = packed struct(u64) { op: Op, recv: u8, cref: u8, child: u1
 pub const MakeBlock = packed struct(u64) { op: Op, dst: u8, self: u8, cref: u8, ep: u8, child: u16, _pad: u8 = 0 };
 pub const EscapeEnv = packed struct(u64) { op: Op, dst: u8, cur: u8, _pad: u40 = 0 };
 // `saved` is always the top 16 bits, where `leave` finds it: see `savedAt`.
-pub const InvokeBlock = packed struct(u64) { op: Op, argc: u8, pair: u1, splat: u1 = 0, _pad: u30 = 0, saved: u16 = 0 };
+pub const InvokeBlock = packed struct(u64) { op: Op, argc: u8, pair: u1, splat: u1 = 0, kwsplat: u1 = 0, _pad: u29 = 0, saved: u16 = 0 };
 /// `k` is only read by `callstatic`: the `consts` index of its class, with the
 /// bound method in the slot after it.
 pub const Call = packed struct(u64) {
@@ -4642,6 +4653,7 @@ const Pools = struct {
                 .op = .invokeblock,
                 .pair = @intFromBool(x.pair),
                 .splat = @intFromBool(x.splat),
+                .kwsplat = @intFromBool(x.kwsplat),
                 .argc = x.argc,
                 .saved = x.saved,
             }),
@@ -5374,7 +5386,7 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
         .escape_block => |x| .{ .escape_block = .{ .dst = x.dst, .cur = x.cur } },
         .checkblock => |x| .{ .checkblock = .{ .dst = x.dst, .src = x.src } },
         .ldrblockself => |x| .{ .ldrblockself = .{ .dst = x.dst, .src = x.src } },
-        .invokeblock => |x| .{ .invokeblock = .{ .argc = x.argc, .pair = x.pair == 1, .splat = x.splat == 1, .saved = x.saved } },
+        .invokeblock => |x| .{ .invokeblock = .{ .argc = x.argc, .pair = x.pair == 1, .splat = x.splat == 1, .kwsplat = x.kwsplat == 1, .saved = x.saved } },
         .call, .callstatic, .callfinal => |x| blk: {
             const site = try callInfoValueAt(iseq, x.ci);
             const info = CallInfo.fromValue(site);
@@ -7290,6 +7302,22 @@ test "yield spreads a splat over the block's parameters" {
     try testing.expectEqual(Value.fromInt(1), try evalSource(mem,
         \\ def f(x) = yield(*x)
         \\ f(nil) { |*a| a.length } * 10 + f(5) { |*a| a.length }
+    ));
+}
+
+test "yield spreads a splat and keywords together" {
+    const mem = testing.allocator;
+    try testing.expectEqual(Value.fromInt(3), try evalSource(mem,
+        \\ def f(*a, **kw) = yield(*a, **kw)
+        \\ f(1, 2) { |x, y| x + y }
+    ));
+    try testing.expectEqual(Value.fromInt(6), try evalSource(mem,
+        \\ def f(*a, **kw) = yield(*a, **kw)
+        \\ f(1, 2, a: 3) { |x, y, h| x + y + h[:a] }
+    ));
+    try testing.expectEqual(Value.fromInt(1), try evalSource(mem,
+        \\ def f(a, **kw) = yield(a, **kw)
+        \\ f(2) { |*args| args.length }
     ));
 }
 

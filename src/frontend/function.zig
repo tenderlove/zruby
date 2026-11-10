@@ -1306,7 +1306,7 @@ pub const Function = struct {
         if (made.data != .makeblock) return null;
         const block = made.data.makeblock.func;
         const a = block.arity;
-        if (ib.splat) return null;
+        if (ib.splat or ib.kwsplat) return null;
         if (a.packs) {
             // Packing several values allocates; one or none binds as itself.
             if (ib.params.len > 1 or ib.pair) return null;
