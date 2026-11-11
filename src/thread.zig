@@ -1602,3 +1602,76 @@ test "$$ is the process id, and follows a fork into the child" {
     );
     try testing.expectEqualStrings("[true, \"[true, true]\"]", out.cast(RString).slice());
 }
+
+test "Thread::Queue buffers items in FIFO order, parks consumers, and wakes them on push or close" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\q = Queue.new(1..2)
+        \\seed = [q.size, q.empty?, q.pop, q.deq, q.empty?]
+        \\c1 = Thread.new { q.pop }
+        \\c2 = Thread.new { q.shift }
+        \\Thread.pass until q.num_waiting == 2
+        \\waiting = q.num_waiting
+        \\q.push(:a) << :b
+        \\popped = [c1.value, c2.value]
+        \\c3 = Thread.new { q.pop }
+        \\Thread.pass until q.num_waiting == 1
+        \\q.enq(:last)
+        \\q.close
+        \\last = c3.value
+        \\closed_push = begin; q << :no; rescue ClosedQueueError => e; [e.is_a?(StopIteration), e.message]; end
+        \\non_block = begin; q.pop(true); rescue ThreadError => e; e.message; end
+        \\bad_arg = begin; q.pop(true, timeout: 1); rescue ArgumentError => e; e.message; end
+        \\uninit = begin; Queue.allocate.pop; rescue TypeError => e; e.message.include?("not initialized"); end
+        \\frozen = begin; q.freeze; rescue TypeError => e; e.message.start_with?("cannot freeze"); end
+        \\duped = begin; q.dup; rescue NoMethodError; :no_dup; end
+        \\[Queue.equal?(Thread::Queue), seed, waiting, popped, last, q.pop, q.closed?,
+        \\ closed_push, non_block, bad_arg, q.pop(timeout: 0), q.pop(timeout: 0.005),
+        \\ uninit, frozen, duped].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[true, [2, false, 1, 2, true], 2, [:a, :b], :last, nil, true, [true, "queue closed"], "queue empty", "can't set a timeout if non_block is enabled", nil, nil, true, true, :no_dup]
+    , out.cast(RString).slice());
+}
+
+test "Thread::SizedQueue bounds capacity, parks producers until pop, clear, max= or close" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\sq = SizedQueue.new(2)
+        \\sq << 1 << 2
+        \\full_err = begin; sq.push(3, true); rescue ThreadError => e; e.message; end
+        \\timed_out = sq.push(3, timeout: 0.005)
+        \\zero_out = sq.push(3, timeout: 0)
+        \\p1 = Thread.new { sq << 3; :p1 }
+        \\p2 = Thread.new { sq.enq(4); :p2 }
+        \\Thread.pass until sq.num_waiting == 2
+        \\got1 = sq.pop
+        \\r1 = p1.value
+        \\sq.max = 3
+        \\r2 = p2.value
+        \\items = [got1, sq.pop, sq.pop, sq.pop]
+        \\sq.max = 1
+        \\sq << :x
+        \\p3 = Thread.new { sq << :y }
+        \\Thread.pass until sq.num_waiting == 1
+        \\sq.clear
+        \\p3.join
+        \\after_clear = sq.pop
+        \\sq << :full
+        \\p4 = Thread.new { begin; sq << :closed; rescue ClosedQueueError => e; e.message; end }
+        \\Thread.pass until sq.num_waiting == 1
+        \\sq.close
+        \\bad_max = begin; SizedQueue.new(0); rescue ArgumentError => e; e.message; end
+        \\[SizedQueue.equal?(Thread::SizedQueue), full_err, timed_out, zero_out, r1, r2,
+        \\ items, after_clear, p4.value, sq.pop, sq.pop, bad_max].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[true, "queue full", nil, nil, :p1, :p2, [1, 2, 3, 4], :y, "queue closed", :full, nil, "queue size must be positive"]
+    , out.cast(RString).slice());
+}

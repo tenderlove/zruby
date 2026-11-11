@@ -1,6 +1,9 @@
 class ThreadError < StandardError
 end
 
+class ClosedQueueError < StopIteration
+end
+
 class Thread
   # The block becomes the thread body, running on its own green-thread stack when the
   # current thread next yields (`join`/`pass`), and gets `args`. Defined as
@@ -484,9 +487,243 @@ class Thread
       Primitive.rb_thread_wake(@key, 1)
     end
   end
+
+  class Queue
+    # @frozen
+    #: (?untyped) -> void
+    def initialize enumerable = nil
+      @items = if enumerable.nil?
+        []
+      elsif Primitive.rb_builtin_is_array(enumerable)
+        enumerable.dup
+      else
+        unless Primitive.rb_respond_to(enumerable, :to_a)
+          raise TypeError, "can't convert #{enumerable.class} into Array"
+        end
+        ary = enumerable.to_a
+        unless Primitive.rb_builtin_is_array(ary)
+          raise TypeError, "can't convert #{enumerable.class} into Array (#{enumerable.class}#to_a gives #{ary.class})"
+        end
+        ary.dup
+      end
+      @closed = false
+      @wait_key = Primitive.rb_thread_wait_key
+    end
+
+    undef_method :initialize_copy if private_method_defined?(:initialize_copy)
+
+    # @frozen
+    #: (untyped) -> Thread::Queue
+    def push object
+      check_initialized
+      raise ClosedQueueError, "queue closed" if @closed
+      @items << object
+      Primitive.rb_thread_wake(@wait_key, 1)
+      self
+    end
+    alias enq push
+    alias << push
+
+    # @frozen
+    #: (?boolish, ?timeout: Numeric?) -> untyped
+    def pop non_block = false, timeout: nil
+      raise ArgumentError, "can't set a timeout if non_block is enabled" if non_block && !timeout.nil?
+      check_initialized
+      if @items.empty?
+        raise ThreadError, "queue empty" if non_block
+        return nil if timeout == 0
+      end
+      deadline = timeout_deadline_ns(timeout)
+      while @items.empty?
+        return nil if @closed
+        break unless Primitive.rb_thread_park(@wait_key, deadline)
+      end
+      @items.shift
+    end
+    alias deq pop
+    alias shift pop
+
+    # @frozen
+    #: () -> Thread::Queue
+    def close
+      check_initialized
+      unless @closed
+        @closed = true
+        Primitive.rb_thread_wake(@wait_key, nil)
+      end
+      self
+    end
+
+    # @frozen
+    #: () -> bool
+    def closed?
+      check_initialized
+      @closed
+    end
+
+    # @frozen
+    #: () -> Integer
+    def length
+      check_initialized
+      @items.size
+    end
+    alias size length
+
+    # @frozen
+    #: () -> bool
+    def empty?
+      check_initialized
+      @items.empty?
+    end
+
+    # @frozen
+    #: () -> Thread::Queue
+    def clear
+      check_initialized
+      @items.clear
+      self
+    end
+
+    # @frozen
+    #: () -> Integer
+    def num_waiting
+      check_initialized
+      Primitive.rb_thread_wake(@wait_key, 0)
+    end
+
+    #: () -> bot
+    def marshal_dump
+      raise TypeError, "can't dump #{self.class}"
+    end
+
+    # @frozen
+    #: () -> bot
+    def freeze
+      raise TypeError, "cannot freeze #{self}"
+    end
+
+    private
+
+    # @frozen
+    #: () -> void
+    def check_initialized
+      raise TypeError, "#{inspect} not initialized" if @items.nil?
+    end
+
+    # @frozen
+    #: (untyped) -> Integer?
+    def timeout_deadline_ns timeout
+      case timeout
+      when nil
+        nil
+      when Integer
+        timeout <= 0 ? 0 : Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) + timeout * 1_000_000_000
+      when Numeric
+        f = timeout.to_f
+        return nil if f.infinite? == 1
+        f <= 0 || f.nan? ? 0 : Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond) + (f * 1_000_000_000).to_i
+      else
+        desc = timeout == true || timeout == false ? timeout.inspect : timeout.class
+        raise TypeError, "no implicit conversion of #{desc} into Float"
+      end
+    end
+  end
+
+  class SizedQueue < Queue
+    # @frozen
+    #: (Integer) -> void
+    def initialize max
+      n = Primitive.coerce_to(max, :long)
+      raise ArgumentError, "queue size must be positive" if n <= 0
+      super()
+      @max = n
+      @push_key = Primitive.rb_thread_wait_key
+    end
+
+    # @frozen
+    #: () -> Integer
+    def max
+      check_initialized
+      @max
+    end
+
+    # @frozen
+    #: (Integer) -> Integer
+    def max= max
+      check_initialized
+      n = Primitive.coerce_to(max, :long)
+      raise ArgumentError, "queue size must be positive" if n <= 0
+      diff = n - @max
+      @max = n
+      Primitive.rb_thread_wake(@push_key, diff) if diff > 0
+      max
+    end
+
+    # @frozen
+    #: (untyped, ?boolish, ?timeout: Numeric?) -> Thread::SizedQueue?
+    def push object, non_block = false, timeout: nil
+      raise ArgumentError, "can't set a timeout if non_block is enabled" if non_block && !timeout.nil?
+      check_initialized
+      if @items.size >= @max
+        raise ThreadError, "queue full" if non_block
+        return nil if timeout == 0
+      end
+      deadline = timeout_deadline_ns(timeout)
+      while @items.size >= @max
+        raise ClosedQueueError, "queue closed" if @closed
+        return nil unless Primitive.rb_thread_park(@push_key, deadline)
+      end
+      raise ClosedQueueError, "queue closed" if @closed
+      @items << object
+      Primitive.rb_thread_wake(@wait_key, 1)
+      self
+    end
+    alias enq push
+    alias << push
+
+    # @frozen
+    #: (?boolish, ?timeout: Numeric?) -> untyped
+    def pop non_block = false, timeout: nil
+      val = super(non_block, timeout: timeout)
+      Primitive.rb_thread_wake(@push_key, 1) if @items.size < @max
+      val
+    end
+    alias deq pop
+    alias shift pop
+
+    # @frozen
+    #: () -> Thread::SizedQueue
+    def close
+      check_initialized
+      unless @closed
+        @closed = true
+        Primitive.rb_thread_wake(@wait_key, nil)
+        Primitive.rb_thread_wake(@push_key, nil)
+      end
+      self
+    end
+
+    # @frozen
+    #: () -> Thread::SizedQueue
+    def clear
+      check_initialized
+      @items.clear
+      Primitive.rb_thread_wake(@push_key, nil)
+      self
+    end
+
+    # @frozen
+    #: () -> Integer
+    def num_waiting
+      check_initialized
+      Primitive.rb_thread_wake(@wait_key, 0) + Primitive.rb_thread_wake(@push_key, 0)
+    end
+  end
 end
 
 Mutex = Thread::Mutex
+Queue = Thread::Queue
+SizedQueue = Thread::SizedQueue
 
 class ThreadGroup
   # @frozen
