@@ -3225,30 +3225,44 @@ pub const VM = struct {
                 } else blk: {
                     // `return` from inside a block: walk out to the frame that created
                     // it, the same chain `.ldrep` follows, and leave from there.
-                    var env = base;
+                    // `env` is the live stack base of the frame running `running`, or
+                    // null once the walk has passed through a block whose frame is gone.
+                    var env: ?usize = base;
+                    var running = self.ec.stack[fp + frame_method];
                     var out_levels = x.depth;
                     while (out_levels > 0) : (out_levels -= 1) {
-                        const owner = env - frame_header_len;
                         // A `define_method` body is compiled as a block but runs in a
                         // method frame, so the lexical depth baked in here counts
                         // frames this invocation never pushed. The return stops on
                         // that frame — which is the method it returns from, the same
                         // frame CRuby's `TAG_RETURN` throw lands on.
-                        const running = self.ec.stack[owner + frame_method];
-                        if (running.isLayout(.method)) break :blk owner;
+                        if (running.isLayout(.method)) break;
                         // A block run as a lambda keeps its own `return`, whatever the
                         // compiler counted: CRuby's `VM_FRAME_FLAG_LAMBDA` stop.
-                        if (running.cast(RBlock).isLambda()) break :blk owner;
+                        if (running.cast(RBlock).isLambda()) break;
                         const ep = method_mod.codeEp(running);
-                        // A block turned into a value has its env on the heap; the
-                        // frame still running it points there too.
-                        env = if (ep.isFixnum()) @intCast(ep.toInt()) else self.liveEnvBase(ep, fp) orelse {
-                            // The method that made it has already returned.
-                            try self.intoHandler(self.rt.raiseWith(self.rt.eLocalJumpError, "unexpected return"), cursor, entry_sp);
-                            continue :vm v.step(publish, pc);
-                        };
+                        if (ep.isFixnum()) {
+                            env = @intCast(ep.toInt());
+                            running = self.ec.stack[env.? - frame_header_len + frame_method];
+                        } else if (self.liveEnvBase(ep, fp)) |b| {
+                            // A block turned into a value has its env on the heap; the
+                            // frame still running it points there too.
+                            env = b;
+                            running = self.ec.stack[b - frame_header_len + frame_method];
+                        } else {
+                            // That block has returned, but its env is a copy of its
+                            // whole frame, so the walk goes on from the code it ran:
+                            // `proc { proc { return } }.call.call` still leaves the
+                            // method.
+                            env = null;
+                            running = ep.cast(ArrayBuffer).slice()[frame_method];
+                        }
                     }
-                    break :blk env - frame_header_len;
+                    break :blk (env orelse {
+                        // The method that made it has already returned.
+                        try self.intoHandler(self.rt.raiseWith(self.rt.eLocalJumpError, "unexpected return"), cursor, entry_sp);
+                        continue :vm v.step(publish, pc);
+                    }) - frame_header_len;
                 };
 
                 if (!x.is_break and self.topLevelReturnBlocked(fp, target)) {
@@ -8796,6 +8810,36 @@ test "return inside a nested block still returns from the enclosing method" {
         \\ end
         \\ f
     ));
+}
+
+test "return inside a proc made by a proc that has already returned still leaves the method" {
+    const mem = testing.allocator;
+
+    // The outer proc's frame is gone by the time the inner one runs, so the walk out
+    // to the method goes through its heap env.
+    try testing.expectEqual(Value.fromInt(3), try evalSource(mem,
+        \\ def f
+        \\   x = 1
+        \\   pr = proc { x += 1; proc { x += 1; return x } }.call
+        \\   pr.call
+        \\   9
+        \\ end
+        \\ f
+    ));
+
+    // Only while the method itself is still running; a lambda in the chain is where
+    // the return stops, and a returned lambda has nowhere to go.
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+    const out = try vm.evalString(mem,
+        \\ def gone = proc { proc { return :never } }
+        \\ def lam
+        \\   l = lambda { proc { return :x } }.call
+        \\   l.call
+        \\ end
+        \\ [gone, :lam].map { |m| m == :lam ? lam : m.call.call rescue [$!.class, $!.message] }.inspect
+    );
+    try testing.expectEqualStrings("[[LocalJumpError, \"unexpected return\"], [LocalJumpError, \"unexpected return\"]]", out.cast(RString).slice());
 }
 
 test "a return from a block unwinds every frame between it and its method" {
