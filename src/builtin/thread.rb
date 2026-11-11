@@ -421,7 +421,7 @@ class Thread
           raise ThreadError, "deadlock; lock already owned by another fiber belonging to the same thread"
         end
         # Nothing switches threads between the check and the claim.
-        Primitive.rb_thread_park(@key) until @owner.equal?(nil)
+        Primitive.rb_thread_park(@key, nil) until @owner.equal?(nil)
       end
       @owner = me
       @thread = th
@@ -481,7 +481,7 @@ class Thread
     def release
       @owner = nil
       @thread = nil
-      Primitive.rb_thread_wake(@key)
+      Primitive.rb_thread_wake(@key, 1)
     end
   end
 end

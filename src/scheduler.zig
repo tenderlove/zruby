@@ -172,28 +172,41 @@ pub const Scheduler = struct {
         return k;
     }
 
-    /// Block the current thread until `wakeOne(key)` picks it, running other threads
-    /// meanwhile. A trap can also wake the main thread early, so callers re-check what
-    /// they were waiting for.
-    pub fn parkOnKey(self: *Scheduler, key: u64) void {
+    /// Block the current thread until `wakeKey(key, ...)` picks it or `deadline`
+    /// passes on the monotonic clock, running other threads meanwhile. A trap can also
+    /// wake the main thread early, so callers re-check what they were waiting for.
+    pub fn parkOnKey(self: *Scheduler, key: u64, deadline: ?u64) void {
         const me = self.current;
         me.setStatus(.blocked);
         me.waiting_key = key;
         me.wait_seq = self.next_wait_seq;
         self.next_wait_seq += 1;
+        if (deadline) |d| self.armDeadline(me, d);
         self.yieldToSched();
     }
 
-    /// Make the longest-parked thread waiting on `key` runnable. false when none was.
-    pub fn wakeOne(self: *Scheduler, key: u64) bool {
-        var pick: ?*ThreadState = null;
+    pub fn countWaiting(self: *const Scheduler, key: u64) usize {
+        var n: usize = 0;
         var it = self.iterator();
         while (it.next()) |t| {
-            if (t.status != .blocked or t.waiting_key != key) continue;
-            if (pick == null or t.wait_seq < pick.?.wait_seq) pick = t;
+            if (t.status == .blocked and t.waiting_key == key) n += 1;
         }
-        self.unpark(pick orelse return false);
-        return true;
+        return n;
+    }
+
+    /// Make up to `count` longest-parked threads waiting on `key` runnable.
+    pub fn wakeKey(self: *Scheduler, key: u64, count: usize) usize {
+        var woken: usize = 0;
+        while (woken < count) : (woken += 1) {
+            var pick: ?*ThreadState = null;
+            var it = self.iterator();
+            while (it.next()) |t| {
+                if (t.status != .blocked or t.waiting_key != key) continue;
+                if (pick == null or t.wait_seq < pick.?.wait_seq) pick = t;
+            }
+            self.unpark(pick orelse break);
+        }
+        return woken;
     }
 
     const forever = std.math.maxInt(u64);
@@ -530,6 +543,7 @@ pub const Scheduler = struct {
         self.timed = 0;
 
         current.waiting_on = null;
+        current.waiting_key = 0;
         current.waiting_fd = -1;
         current.interruptible = false;
 

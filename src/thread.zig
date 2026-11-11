@@ -273,19 +273,34 @@ pub const RThread = struct {
         return Value.fromInt(@intCast(rt.scheduler.newWaitKey()));
     }
 
-    /// `Primitive.rb_thread_park(key)`: block until a `rb_thread_wake(key)` picks this
-    /// thread. It can also return early (a trap on the main thread), so callers loop on
-    /// their own condition.
-    pub fn parkPrimitive(rt: *Runtime, key: Value) Error!Value {
-        rt.scheduler.parkOnKey(@intCast(key.toInt()));
+    /// `Primitive.rb_thread_park(key, deadline)`: block until a `rb_thread_wake(key, ...)`
+    /// picks this thread or monotonic `deadline` (Fixnum ns) passes. It can also return
+    /// early (a trap on the main thread), so callers loop on their own condition.
+    pub fn parkPrimitive(rt: *Runtime, key: Value, deadline: Value) Error!Value {
+        const k: u64 = @intCast(key.toInt());
+        const d: ?u64 = if (deadline.isFixnum()) @intCast(deadline.toInt()) else null;
+        if (d) |limit| if (Scheduler.monotonicNs() >= limit) return Value.qfalse;
+        rt.scheduler.parkOnKey(k, d);
+        errdefer _ = rt.scheduler.wakeKey(k, 1);
         try rt.checkInterrupts();
-        return Value.qnil;
+        return Value.fromBool(if (d) |limit| Scheduler.monotonicNs() < limit else true);
     }
 
-    /// `Primitive.rb_thread_wake(key)`: make the longest waiter on `key` runnable. Does
-    /// not switch to it.
-    pub fn wakePrimitive(rt: *Runtime, key: Value) Error!Value {
-        return Value.fromBool(rt.scheduler.wakeOne(@intCast(key.toInt())));
+    /// `Primitive.rb_thread_wake(key, count)`: wake up to `count` longest-waiting threads
+    /// on `key` (every waiter when `count` is nil), or return the number currently waiting
+    /// when `count` is 0. Does not switch to them.
+    pub fn wakePrimitive(rt: *Runtime, key: Value, count: Value) Error!Value {
+        const k: u64 = @intCast(key.toInt());
+        if (count.isFixnum() and count.toInt() == 0) {
+            return Value.fromInt(@intCast(rt.scheduler.countWaiting(k)));
+        }
+        const max: usize = if (count.isNil())
+            std.math.maxInt(usize)
+        else if (count.isFixnum() and count.toInt() > 0)
+            @intCast(count.toInt())
+        else
+            return Value.fromInt(0);
+        return Value.fromInt(@intCast(rt.scheduler.wakeKey(k, max)));
     }
 
     /// `Primitive.rb_thread_sleep(ns)`: park for `ns` nanoseconds, or for good when nil.
