@@ -172,7 +172,7 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_thread_wait_key", @import("thread.zig").RThread.waitKeyPrimitive, .initOne(.fixnum)),
     Builtin.of("rb_thread_park", @import("thread.zig").RThread.parkPrimitive, .initMany(&.{ .true_, .false_ })),
     Builtin.of("rb_thread_wake", @import("thread.zig").RThread.wakePrimitive, .initOne(.fixnum)),
-    Builtin.of("rb_thread_sleep", @import("thread.zig").RThread.sleepPrimitive, .top),
+    Builtin.of("rb_thread_sleep", @import("thread.zig").RThread.sleepPrimitive, .initMany(&.{ .true_, .false_ })),
     Builtin.of("rb_thread_backtrace", @import("thread.zig").RThread.backtracePrimitive, .top),
     Builtin.of("rb_caller_locations", @import("thread.zig").RThread.callerLocationsPrimitive, .initMany(&.{ .array, .nil })),
     Builtin.of("rb_fiber_init", @import("fiber.zig").RFiber.initPrimitive, .top),

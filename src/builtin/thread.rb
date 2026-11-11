@@ -469,6 +469,7 @@ class Thread
     # @frozen
     #: [T] () { () -> T } -> T
     def synchronize
+      raise ThreadError, "must be called with a block" unless block_given?
       lock
       begin
         yield
@@ -477,7 +478,39 @@ class Thread
       end
     end
 
+    # @frozen
+    #: (?Numeric?) -> Integer?
+    def sleep timeout = nil
+      unless timeout.nil?
+        raise TypeError, "can't convert #{timeout.class} into time interval" unless timeout.is_a?(Numeric)
+        raise ArgumentError, "time interval must not be negative" if timeout < 0
+      end
+      unlock
+      start = Process.clock_gettime(Process::CLOCK_REALTIME, :second)
+      ns = timeout.nil? ? nil : (timeout * 1_000_000_000).to_i
+      woken = false
+      begin
+        woken = Primitive.rb_thread_sleep(ns, true)
+      ensure
+        lock_uninterruptible
+      end
+      Primitive.rb_thread_park(nil, nil)
+      woken ? Process.clock_gettime(Process::CLOCK_REALTIME, :second) - start : nil
+    end
+
     private
+
+    # @frozen
+    #: () -> void
+    def lock_uninterruptible
+      me = Primitive.rb_fiber_current
+      th = Thread.current
+      Primitive.rb_thread_park(@key, false) until @owner.equal?(nil)
+      @owner = me
+      @thread = th
+      Primitive.send(th, :mutex_locked, self)
+      Primitive.rb_thread_park(nil, false)
+    end
 
     # @frozen
     #: () -> void
@@ -485,6 +518,54 @@ class Thread
       @owner = nil
       @thread = nil
       Primitive.rb_thread_wake(@key, 1)
+    end
+  end
+
+  class ConditionVariable
+    # @frozen
+    #: () -> void
+    def initialize
+      @waiters = []
+    end
+
+    undef_method :initialize_copy if private_method_defined?(:initialize_copy)
+
+    # @frozen
+    #: (untyped, ?Numeric?) -> untyped
+    def wait mutex, timeout = nil
+      (@waiters ||= []) << Thread.current
+      begin
+        mutex.sleep(timeout)
+      ensure
+        @waiters.delete(Thread.current)
+      end
+    end
+
+    # @frozen
+    #: () -> Thread::ConditionVariable
+    def signal
+      if (w = @waiters)
+        while (t = w.shift)
+          break if Primitive.rb_thread_wakeup(t)
+        end
+      end
+      self
+    end
+
+    # @frozen
+    #: () -> Thread::ConditionVariable
+    def broadcast
+      if (w = @waiters)
+        while (t = w.shift)
+          Primitive.rb_thread_wakeup(t)
+        end
+      end
+      self
+    end
+
+    #: () -> bot
+    def marshal_dump
+      raise TypeError, "can't dump #{self.class}"
     end
   end
 
@@ -722,6 +803,7 @@ class Thread
 end
 
 Mutex = Thread::Mutex
+ConditionVariable = Thread::ConditionVariable
 Queue = Thread::Queue
 SizedQueue = Thread::SizedQueue
 
@@ -754,7 +836,7 @@ module Kernel
       raise ArgumentError, "time interval must not be negative" if duration < 0
     end
     start = Process.clock_gettime(Process::CLOCK_REALTIME, :second)
-    Primitive.rb_thread_sleep(duration.nil? ? nil : (duration * 1_000_000_000).to_i)
+    Primitive.rb_thread_sleep(duration.nil? ? nil : (duration * 1_000_000_000).to_i, false)
     Process.clock_gettime(Process::CLOCK_REALTIME, :second) - start
   end
 end

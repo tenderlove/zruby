@@ -274,10 +274,22 @@ pub const RThread = struct {
     }
 
     /// `Primitive.rb_thread_park(key, deadline)`: block until a `rb_thread_wake(key, ...)`
-    /// picks this thread or monotonic `deadline` (Fixnum ns) passes. It can also return
-    /// early (a trap on the main thread), so callers loop on their own condition.
+    /// picks this thread or monotonic `deadline` (Fixnum ns) passes. `deadline = false`
+    /// defers thread interrupts while re-locking a Mutex in `ensure`; `key = nil` ends
+    /// that deferral (and checks interrupts when `deadline` is nil).
     pub fn parkPrimitive(rt: *Runtime, key: Value, deadline: Value) Error!Value {
+        const me = rt.scheduler.current;
+        if (key.isNil()) {
+            me.uninterruptible = false;
+            if (deadline.isNil()) try rt.checkInterrupts();
+            return Value.qtrue;
+        }
         const k: u64 = @intCast(key.toInt());
+        if (deadline == Value.qfalse) {
+            me.uninterruptible = true;
+            rt.scheduler.parkOnKey(k, null);
+            return Value.qtrue;
+        }
         const d: ?u64 = if (deadline.isFixnum()) @intCast(deadline.toInt()) else null;
         if (d) |limit| if (Scheduler.monotonicNs() >= limit) return Value.qfalse;
         rt.scheduler.parkOnKey(k, d);
@@ -303,22 +315,23 @@ pub const RThread = struct {
         return Value.fromInt(@intCast(rt.scheduler.wakeKey(k, max)));
     }
 
-    /// `Primitive.rb_thread_sleep(ns)`: park for `ns` nanoseconds, or for good when nil.
-    /// A trap on the main thread runs its handler, then the sleep carries on.
-    pub fn sleepPrimitive(rt: *Runtime, ns: Value) Error!Value {
+    /// `Primitive.rb_thread_sleep(ns, deadly)`: park for `ns` nanoseconds, or for good
+    /// when nil. `deadly` (`Mutex#sleep`) counts an untimed sleep toward deadlock; a
+    /// plain `Kernel#sleep` never deadlocks. Returns whether `wakeup` ended the sleep.
+    pub fn sleepPrimitive(rt: *Runtime, ns: Value, deadly: Value) Error!Value {
         // Past what a Fixnum holds is centuries; that's sleeping for good.
         const deadline: ?u64 = if (ns.isFixnum()) Scheduler.monotonicNs() +| @as(u64, @intCast(ns.toInt())) else null;
         const me = rt.scheduler.current;
         me.woken = false;
         while (true) {
-            rt.scheduler.sleepUntil(deadline);
+            rt.scheduler.sleepUntil(deadline, deadly.isTruthy());
             try rt.checkInterrupts();
             if (me.woken) {
                 me.woken = false;
-                return Value.qnil;
+                return Value.qtrue;
             }
             const d = deadline orelse continue;
-            if (Scheduler.monotonicNs() >= d) return Value.qnil;
+            if (Scheduler.monotonicNs() >= d) return Value.qfalse;
         }
     }
 
@@ -363,6 +376,7 @@ pub const ThreadState = struct {
     /// `checkInterrupts`. A kill wins over an exception.
     pending_kill: bool = false,
     pending_raise: Value = Value.absent,
+    uninterruptible: bool = false,
     woken: bool = false,
     waiting_wants: Wants = .read,
     interruptible: bool = false,
@@ -1673,5 +1687,54 @@ test "Thread::SizedQueue bounds capacity, parks producers until pop, clear, max=
     );
     try testing.expectEqualStrings(
         \\[true, "queue full", nil, nil, :p1, :p2, [1, 2, 3, 4], :y, "queue closed", :full, nil, "queue size must be positive"]
+    , out.cast(RString).slice());
+}
+
+test "Mutex#sleep and ConditionVariable release the lock while waiting and relock on wakeup or kill" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\m = Mutex.new
+        \\cv = ConditionVariable.new
+        \\order = []
+        \\threads = 3.times.map do |i|
+        \\  Thread.new(i) do |id|
+        \\    m.synchronize do
+        \\      order << [:wait, id]
+        \\      cv.wait(m)
+        \\      order << [:woke, id]
+        \\    end
+        \\  end
+        \\end
+        \\Thread.pass until threads.all?(&:stop?)
+        \\m.synchronize { cv.signal }
+        \\Thread.pass until order.count { |k, _| k == :woke } == 1
+        \\m.synchronize { cv.broadcast }
+        \\threads.each(&:join)
+        \\
+        \\th = Thread.new do
+        \\  m.synchronize do
+        \\    begin
+        \\      cv.wait(m)
+        \\    ensure
+        \\      order << [:ensure, m.owned?]
+        \\    end
+        \\  end
+        \\end
+        \\Thread.pass until th.stop?
+        \\m.synchronize do
+        \\  cv.signal
+        \\  sleep 0.005
+        \\  th.kill
+        \\end
+        \\th.join
+        \\
+        \\timed = m.synchronize { cv.wait(m, 0.005) }
+        \\[ConditionVariable.equal?(Thread::ConditionVariable), order, m.locked?, timed].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[true, [[:wait, 0], [:wait, 1], [:wait, 2], [:woke, 0], [:woke, 1], [:woke, 2], [:ensure, true]], false, nil]
     , out.cast(RString).slice());
 }

@@ -2023,6 +2023,7 @@ pub const Runtime = struct {
     pub fn checkThreadInterrupt(self: *Runtime) Error!void {
         if (!self.scheduler.initialized) return;
         const ts = self.scheduler.current;
+        if (ts.uninterruptible) return;
         if (ts.pending_kill) {
             ts.pending_kill = false;
             ts.pending_raise = Value.absent;

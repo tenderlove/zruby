@@ -218,11 +218,17 @@ pub const Scheduler = struct {
     }
 
     /// Park the current thread until `deadline` on the monotonic clock, or for good
-    /// when null. A trap can wake the main thread early, so the caller checks the time.
-    pub fn sleepUntil(self: *Scheduler, deadline: ?u64) void {
+    /// when null. `deadly` (`Mutex#sleep`) counts an untimed sleep toward deadlock; a
+    /// plain `Kernel#sleep` stays `.sleeping` so a signal can still wake it.
+    pub fn sleepUntil(self: *Scheduler, deadline: ?u64, deadly: bool) void {
         const me = self.current;
-        me.setStatus(.sleeping);
-        self.armDeadline(me, deadline orelse forever);
+        if (deadly) {
+            me.setStatus(.blocked);
+            if (deadline) |d| self.armDeadline(me, d);
+        } else {
+            me.setStatus(.sleeping);
+            self.armDeadline(me, deadline orelse forever);
+        }
         self.yieldToSched();
     }
 
@@ -249,7 +255,7 @@ pub const Scheduler = struct {
 
     /// `Thread#wakeup`: get `t` out of `sleep`
     pub fn wakeup(self: *Scheduler, t: *ThreadState) void {
-        if (t.status == .sleeping) self.unpark(t);
+        if (t.status == .sleeping or t.status == .blocked) self.unpark(t);
     }
 
     /// Make a `.blocked` or `.sleeping` thread runnable, whatever it was waiting for.
@@ -546,6 +552,7 @@ pub const Scheduler = struct {
         current.waiting_key = 0;
         current.waiting_fd = -1;
         current.interruptible = false;
+        current.uninterruptible = false;
 
         const rt = current.rt;
         rt.main_thread = current.rthread;

@@ -96,6 +96,7 @@ module Kernel
   def require feature
     path = RubyVM::FeatureLoader.find_feature_or_file(feature)
     if path.nil?
+      return false if feature == "thread" || feature == "thread.rb"
       raise Primitive.rb_new_load_error("cannot load such file -- #{feature}", feature)
     end
 
