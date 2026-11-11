@@ -40,6 +40,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: mmtk-zruby
+          cache-workspace-crates: "true"
+      - if: matrix.rust
+        run: cargo build --release --manifest-path mmtk-zruby/Cargo.toml
       - run: zig version
       - run: zig build test ${{ matrix.flags }}
       - if: matrix.btest
