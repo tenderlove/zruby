@@ -1415,6 +1415,26 @@ test "Process.fork with block exits 0 on completion and returns pid to parent" {
     try testing.expectEqualStrings("block ran", (try ary.get(3)).cast(RString).slice());
 }
 
+test "a thread that never blocks does not keep a waitpid from being woken by the child exit" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    // The spinner is always runnable, so the scheduler never runs out of threads to
+    // pick and never waits in the reactor; the child-exit event has to be collected
+    // on an ordinary scheduling round for the wait to finish.
+    const out = try vm.evalString(mem,
+        \\spinner = Thread.new { Thread.pass while true }
+        \\pid = Process.fork { exit 0 }
+        \\reaped = Process.waitpid(pid)
+        \\spinner.kill
+        \\[reaped == pid, $?.success?]
+    );
+    const ary = out.cast(RArray);
+    try testing.expectEqual(Value.qtrue, try ary.get(0));
+    try testing.expectEqual(Value.qtrue, try ary.get(1));
+}
+
 test "Kernel.fork delegates to Process.fork" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);

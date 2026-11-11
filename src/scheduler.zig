@@ -427,6 +427,12 @@ pub const Scheduler = struct {
     fn schedLoop(_: *coroutine.Context, self_ctx: *coroutine.Context) callconv(.c) noreturn {
         const self: *Scheduler = @fieldParentPtr("sched_context", self_ctx);
         while (true) {
+            // A thread that never blocks would otherwise keep the reactor from being
+            // polled, and whoever is parked on an fd or a child exit would never wake.
+            if (self.reactor.parked > 0) {
+                _ = self.reactor.poll(self.main.rt.mem, 0) catch
+                    @panic("green threads: reactor poll failed");
+            }
             self.blocking.wakeFinished();
             self.serviceInterrupt();
             // `nearest` and `next` always come from the same pass over the threads: a
