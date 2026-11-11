@@ -10,6 +10,13 @@ const Heap = @import("../heap.zig").Heap;
 const Value = @import("../value.zig").Value;
 const mmtk = @import("mmtk_ffi.zig");
 
+// The staticlib resolves its callbacks against this binary, so they have to be
+// emitted wherever `Gc` is, not only where something reaches `register`: the
+// builtins generator links the runtime without ever creating a collector.
+comptime {
+    _ = @import("gc_roots.zig");
+}
+
 pub const Gc = struct {
     /// Always false: MMTk collects *at allocation* (inside `mmtk.alloc`), so a
     /// request has nowhere to wait and nothing ever arms this. Present so a caller

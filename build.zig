@@ -409,6 +409,7 @@ fn builtinsDataSource(
     rbs_c: *std.Build.Module,
     build_options_mod: *std.Build.Module,
     rbs_signatures_mod: *std.Build.Module,
+    mmtk: bool,
 ) std.Build.LazyPath {
     const builtins_mod = b.createModule(.{
         .root_source_file = b.path("src/builtins.zig"),
@@ -423,6 +424,9 @@ fn builtinsDataSource(
             .{ .name = "rbs_signatures", .module = rbs_signatures_mod },
         },
     });
+    // The generator never collects, but it links the runtime, which names the
+    // binding's symbols.
+    if (mmtk) linkMmtk(b, host, builtins_mod);
     addPrismGenerated(b, builtins_mod, prism_gen);
     builtins_mod.addIncludePath(b.path("prism/include"));
     addPrismSource(b, builtins_mod, prism_src);
@@ -636,6 +640,7 @@ pub fn build(b: *std.Build) void {
         rbs_c,
         build_options_mod,
         rbs_signatures_mod,
+        gc_backend == .mmtk,
     );
     const builtins_data_mod = b.createModule(.{ .root_source_file = builtins_data_src });
 
@@ -851,20 +856,22 @@ pub fn build(b: *std.Build) void {
             .crashed => @panic("`cargo build` crashed"),
         }
 
-        // Link inputs resolved empirically from `rustc --print native-static-libs`
-        // (the toolchain spike). `-lSystem`/`-lc`/`-lm` come from `link_libc`.
-        for ([_]*std.Build.Module{ exe_mod, exe_test_mod }) |m| {
-            m.addObjectFile(b.path("mmtk-zruby/target/release/libmmtk_zruby.a"));
-            if (target.result.os.tag.isDarwin()) {
-                m.linkSystemLibrary("objc", .{});
-                m.linkSystemLibrary("iconv", .{});
-                m.linkFramework("IOKit", .{});
-                m.linkFramework("CoreFoundation", .{});
-            } else {
-                for ([_][]const u8{ "gcc_s", "util", "rt", "pthread", "m", "dl" }) |lib| {
-                    m.linkSystemLibrary(lib, .{});
-                }
-            }
+        for ([_]*std.Build.Module{ exe_mod, exe_test_mod }) |m| linkMmtk(b, target, m);
+    }
+}
+
+/// Link inputs resolved empirically from `rustc --print native-static-libs`
+/// (the toolchain spike). `-lSystem`/`-lc`/`-lm` come from `link_libc`.
+fn linkMmtk(b: *std.Build, target: std.Build.ResolvedTarget, m: *std.Build.Module) void {
+    m.addObjectFile(b.path("mmtk-zruby/target/release/libmmtk_zruby.a"));
+    if (target.result.os.tag.isDarwin()) {
+        m.linkSystemLibrary("objc", .{});
+        m.linkSystemLibrary("iconv", .{});
+        m.linkFramework("IOKit", .{});
+        m.linkFramework("CoreFoundation", .{});
+    } else {
+        for ([_][]const u8{ "gcc_s", "util", "rt", "pthread", "m", "dl" }) |lib| {
+            m.linkSystemLibrary(lib, .{});
         }
     }
 }

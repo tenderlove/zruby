@@ -21,6 +21,9 @@ jobs:
             flags: -Doptimize=Debug
           - name: gc-stress
             flags: -Doptimize=ReleaseSafe -Dgc-stress
+          - name: mmtk
+            flags: -Doptimize=ReleaseSafe -Dgc=mmtk
+            rust: true
     steps:
       - uses: actions/checkout@v4
         with:
@@ -31,6 +34,12 @@ jobs:
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: "3.4"
+      - if: matrix.rust
+        uses: dtolnay/rust-toolchain@stable
+      - if: matrix.rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: mmtk-zruby
       - run: zig version
       - run: zig build test ${{ matrix.flags }}
       - if: matrix.btest
