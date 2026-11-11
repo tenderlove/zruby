@@ -296,6 +296,22 @@ pub const RClass = struct {
         return id;
     }
 
+    pub fn primitiveModDup(rt: *Runtime, self: Value) Error!Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const s = scope.holdRef(self);
+
+        if (s.get().isClass()) {
+            const cls = scope.hold(RClass, try RClass.init(rt, Value.qnil, rt.cObject, rt.classOf(s.get())));
+            _ = try rt.singletonClassOf(cls.get());
+            return cls.get();
+        }
+        if (s.get().isModule()) {
+            return try RClass.initModule(rt, Value.qnil, rt.classOf(s.get()));
+        }
+        return rt.raiseWith(rt.eTypeError, "receiver must be class or module");
+    }
+
     pub fn classAllocate(rt: *Runtime, recv: Value) Error!Value {
         // Not every class has an allocator, and the ones that do not are answering
         // correctly rather than missing a step.
@@ -306,6 +322,47 @@ pub const RClass = struct {
         const alloc = rt.allocFuncFor(recv) orelse
             return rt.raisef(rt.eTypeError, "allocator undefined for {s}", .{recv.cast(RClass).class2name(&buf)});
         return alloc(rt, recv);
+    }
+
+    pub fn primitiveModInitCopy(rt: *Runtime, dest: Value, orig: Value) Error!Value {
+        if (!dest.isClass() and !dest.isModule()) return rt.raiseWith(rt.eTypeError, "receiver must be class or module");
+        if (!orig.isClass() and !orig.isModule()) return rt.raiseWith(rt.eTypeError, "origin must be class or module");
+
+        const scope = rt.newScope();
+        defer scope.release();
+        const d = scope.hold(RClass, dest);
+        const o = scope.hold(RClass, orig);
+
+        d.ptr().setSuper(rt.heap, o.ptr().super);
+
+        if (o.get().isClass()) {
+            d.ptr().alloc_func = o.ptr().alloc_func;
+            d.ptr().size_estimate = o.ptr().size_estimate;
+            const sup = d.ptr().super;
+            if (sup.isClass()) try rt.appendWeak(sup, "subclasses", d.get());
+        }
+
+        if (o.ptr().constants.isHeapObject()) {
+            const ct = try o.ptr().constants.cast(ConstTable).clone(rt);
+            rt.heap.writeRef(d.get(), &d.ptr().constants, ct);
+        }
+
+        if (o.ptr().method_table.isHeapObject()) {
+            const mt = try o.ptr().method_table.cast(IdTable).clone(rt);
+            rt.heap.writeRef(d.get(), &d.ptr().method_table, mt);
+        }
+
+        const orig_meta = rt.classOf(o.get());
+        if (orig_meta.isHeapObject() and orig_meta.cast(RClass).attached == o.get()) {
+            const om = scope.hold(RClass, orig_meta);
+            if (om.ptr().method_table.isHeapObject()) {
+                const dest_meta = scope.hold(RClass, try rt.singletonClassOf(d.get()));
+                const meta_mt = try om.ptr().method_table.cast(IdTable).clone(rt);
+                rt.heap.writeRef(dest_meta.get(), &dest_meta.ptr().method_table, meta_mt);
+            }
+        }
+
+        return d.get();
     }
 
     /// `Module#include`
@@ -1196,6 +1253,19 @@ const ConstTable = struct {
         const new = new_val.cast(ConstTable);
         // Bulk-copy into the fresh (youngest) cell: storing existing references into a
         // new object creates no old->young edge, so no per-entry write barrier.
+        @memcpy(new.base()[0..old.len], old.slice());
+        new.len = old.len;
+        return new_val;
+    }
+
+    fn clone(self: *ConstTable, rt: *Runtime) !Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const held = scope.hold(ConstTable, Value.fromHeapPtr(self));
+
+        const new_val = try ConstTable.init(rt, held.ptr().cap);
+        const old = held.ptr();
+        const new = new_val.cast(ConstTable);
         @memcpy(new.base()[0..old.len], old.slice());
         new.len = old.len;
         return new_val;
@@ -2250,4 +2320,46 @@ test "const_set binds a constant, names an anonymous class, and refuses a bad na
         \\[M::A, M::K.name, bad].inspect
     );
     try testing.expectEqualStrings("[1, \"M::K\", \"wrong constant name lower\"]", v.cast(RString).slice());
+}
+
+test "Class#dup and Module#dup copy superclass, constants, methods, and singleton methods" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const v = try vm.evalString(mem,
+        \\module M
+        \\  CONST = :m_const
+        \\  def m_method; :m; end
+        \\  def self.s_mod; :s_mod; end
+        \\end
+        \\m2 = M.dup
+        \\
+        \\class Base
+        \\  def base_method; :base; end
+        \\end
+        \\class C < Base
+        \\  C_CONST = :c_const
+        \\  def c_method; :c; end
+        \\  def self.s_class; :s_class; end
+        \\end
+        \\C.include m2
+        \\c2 = C.dup
+        \\
+        \\[
+        \\  m2.class == Module,
+        \\  m2.name.nil?,
+        \\  m2::CONST,
+        \\  m2.s_mod,
+        \\  c2.class == Class,
+        \\  c2.superclass == Base,
+        \\  c2.name.nil?,
+        \\  c2::C_CONST,
+        \\  c2.s_class,
+        \\  c2.new.c_method,
+        \\  c2.new.m_method,
+        \\  c2.new.base_method,
+        \\].inspect
+    );
+    try testing.expectEqualStrings("[true, true, :m_const, :s_mod, true, true, true, :c_const, :s_class, :c, :m, :base]", v.cast(RString).slice());
 }

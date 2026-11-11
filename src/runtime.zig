@@ -788,7 +788,7 @@ pub const Runtime = struct {
     }
 
     /// Add `item` to `owner`'s `WeakList` named `field`, making the list if need be.
-    fn appendWeak(self: *Runtime, owner_in: Value, comptime field: []const u8, item_in: Value) !void {
+    pub fn appendWeak(self: *Runtime, owner_in: Value, comptime field: []const u8, item_in: Value) !void {
         const scope = self.newScope();
         defer scope.release();
         const owner = scope.holdRef(owner_in);

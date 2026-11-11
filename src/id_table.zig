@@ -136,6 +136,24 @@ pub const IdTable = struct {
         return new_val;
     }
 
+    pub fn clone(self: *IdTable, rt: *Runtime) !Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const held = scope.hold(IdTable, Value.fromHeapPtr(self));
+
+        const new_val = try init(rt, held.ptr().capacity());
+        const old = held.ptr();
+        const new = new_val.cast(IdTable);
+        for (old.keys(), old.values()) |key, value| {
+            if (key == empty_key) continue;
+            const i = new.probe(key);
+            new.keys()[i] = key;
+            new.values()[i] = value;
+        }
+        new.len = old.len;
+        return new_val;
+    }
+
     pub fn forEachRef(self: *IdTable, ctx: anytype, comptime visit: fn (@TypeOf(ctx), *Value) void) void {
         for (self.keys(), self.values()) |key, *value| {
             if (key != empty_key and value.isHeapObject()) visit(ctx, value);

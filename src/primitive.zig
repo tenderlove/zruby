@@ -209,6 +209,8 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_proc_new", method.primitiveProcNew, .top),
     Builtin.of("rb_class_new", @import("class.zig").RClass.primitiveClassNew, .initOne(.class)),
     Builtin.of("rb_module_new", @import("class.zig").RClass.primitiveModuleNew, .initOne(.module)),
+    Builtin.of("rb_mod_dup", @import("class.zig").RClass.primitiveModDup, .top),
+    Builtin.of("rb_mod_init_copy", @import("class.zig").RClass.primitiveModInitCopy, .top),
     Builtin.of("rb_autoload", @import("class.zig").RClass.primitiveAutoload, .top),
     Builtin.of("rb_autoload_path", @import("class.zig").RClass.primitiveAutoloadPath, .top),
     Builtin.of("rb_block_lambda", method.primitiveBlockLambda, .initOne(.block)),

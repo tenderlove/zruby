@@ -95,4 +95,22 @@ class Module
   def autoload? name, inherit = true
     Primitive.rb_autoload_path(self, name, inherit)
   end
+
+  # @frozen
+  #: (untyped) -> self
+  def initialize_copy orig
+    return self if equal? orig
+    super
+    Primitive.rb_mod_init_copy self, orig
+    self
+  end
+
+  # @frozen
+  #: () -> self
+  def dup
+    d = Primitive.rb_mod_dup self
+    Primitive.rb_obj_init_copy d, self
+    Primitive.send d, :initialize_dup, self
+    d
+  end
 end
