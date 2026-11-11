@@ -6,11 +6,22 @@ const Value = @import("value.zig").Value;
 const RString = @import("string.zig").RString;
 const RArray = @import("array.zig").RArray;
 const errno = @import("errno.zig");
+const io = @import("io.zig");
 
 pub const FNM_NOESCAPE = 0x01;
 pub const FNM_PATHNAME = 0x02;
 pub const FNM_DOTMATCH = 0x04;
 pub const FNM_CASEFOLD = 0x08;
+
+pub fn builtinDirMkdir(rt: *Runtime, path_arg: Value, mode_arg: Value) Error!Value {
+    if (!mode_arg.isFixnum()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into Integer", .{rt.nameOfClassOf(mode_arg)});
+    var pathbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try io.cPath(rt, path_arg, &pathbuf);
+    const mode: std.c.mode_t = @truncate(@as(u64, @bitCast(mode_arg.toInt())));
+    const rc = std.c.mkdir(@ptrCast(&pathbuf), mode);
+    if (rc != 0) return errno.raise(rt, std.c.errno(rc), "mkdir", path);
+    return Value.fromInt(0);
+}
 
 pub fn builtinDirEntries(rt: *Runtime, path_arg: Value, quiet: Value) Error!Value {
     if (!path_arg.isString()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(path_arg)});
@@ -411,6 +422,24 @@ test "Dir[] takes several patterns, and Dir.glob an Array of them or a block" {
         \\[Dir["*.h", "sub/*.h", base: base], Dir.glob(["*.h", "sub/*.h"], base: base), r, seen, Dir.glob("{a", base: base),
         \\ (begin; Dir.glob("a\0b"); rescue ArgumentError => e; e.message; end)].inspect
     );
+}
+
+test "Dir.mkdir creates a directory and raises for one that exists" {
+    const mem = testing.allocator;
+    var scratch = try Scratch.init(mem);
+    defer scratch.deinit();
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const src = try std.fmt.allocPrint(mem,
+        \\base = "{s}"
+        \\made = Dir.mkdir(File.join(base, "fresh"))
+        \\again = begin; Dir.mkdir(File.join(base, "fresh")); rescue SystemCallError => e; e.class; end
+        \\[made, Dir.exist?(File.join(base, "fresh")), again].inspect
+    , .{scratch.root});
+    defer mem.free(src);
+    const out = try vm.evalString(mem, src);
+    try testing.expectEqualStrings("[0, true, Errno::EEXIST]", out.cast(RString).slice());
 }
 
 test "Dir.entries and Dir.children read a directory, raising for one that isn't there" {

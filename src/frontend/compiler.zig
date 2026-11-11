@@ -2191,7 +2191,7 @@ pub const Compiler = struct {
             c.PM_GLOBAL_VARIABLE_READ_NODE => blk: {
                 const read: *const c.pm_global_variable_read_node_t = @ptrCast(@alignCast(value));
                 const self_op = try scope.readVariable(.self, scope.currentBlock());
-                break :blk try scope.pushDefinedNode(self_op, self_op, cc.stringFromId(read.*.name), .gvar);
+                break :blk try scope.pushDefinedNode(self_op, self_op, canonicalGlobalName(cc.stringFromId(read.*.name)), .gvar);
             },
             c.PM_CALL_NODE => blk: {
                 const call: *const c.pm_call_node_t = @ptrCast(@alignCast(value));
@@ -2991,7 +2991,25 @@ pub const Compiler = struct {
         return try scope.pushGetBackref(.{ .kind = .group, .n = @intCast(n) });
     }
 
-    fn readGlobalVariable(scope: *Scope, name: []const u8) !*Insn {
+    const global_aliases = std.StaticStringMap([]const u8).initComptime(.{
+        .{ "$:", "$LOAD_PATH" },
+        .{ "$-I", "$LOAD_PATH" },
+        .{ "$\"", "$LOADED_FEATURES" },
+        .{ "$PROGRAM_NAME", "$0" },
+        .{ "$>", "$stdout" },
+        .{ "$-0", "$/" },
+        .{ "$-F", "$;" },
+        .{ "$-d", "$DEBUG" },
+        .{ "$-v", "$VERBOSE" },
+        .{ "$-w", "$VERBOSE" },
+    });
+
+    fn canonicalGlobalName(name: []const u8) []const u8 {
+        return global_aliases.get(name) orelse name;
+    }
+
+    fn readGlobalVariable(scope: *Scope, name_in: []const u8) !*Insn {
+        const name = canonicalGlobalName(name_in);
         // `$!` is the exception in flight, which a handler keeps in `errinfo`.
         if (std.mem.eql(u8, name, "$!")) {
             const index = comptime primitive.indexOf(&primitive.table, "rb_errinfo_visible").?;
@@ -3005,7 +3023,8 @@ pub const Compiler = struct {
         return try scope.pushGetGlobalVariable(name);
     }
 
-    fn writeGlobalVariable(scope: *Scope, name: []const u8, value: *Insn) !void {
+    fn writeGlobalVariable(scope: *Scope, name_in: []const u8, value: *Insn) !void {
+        const name = canonicalGlobalName(name_in);
         if (std.mem.eql(u8, name, "$~")) {
             const index = comptime primitive.indexOf(&primitive.table, "rb_backref_set").?;
             _ = try scope.pushInvokeBuiltin(index, "rb_backref_set", &.{value});

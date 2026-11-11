@@ -42,6 +42,12 @@ class Dir
   end
 
   # @frozen
+  #: (untyped, ?Integer) -> Integer
+  def self.mkdir path, mode = 0777
+    Primitive.rb_dir_mkdir(File.path(path), mode)
+  end
+
+  # @frozen
   #: (untyped) -> Array[String]
   def self.entries dirname
     Primitive.rb_dir_entries(File.path(dirname), false)

@@ -11,12 +11,8 @@ test_fiber.rb:03c8b04941070378 test_fiber.rb:49
 test_finalizer.rb:8f41affa703b08c7 test_finalizer.rb:10
 test_insns.rb:30e2ab95f2f8eb85 test_insns.rb:473
 test_literal.rb:eb479b1a6a9348dd test_literal.rb:178
-test_load.rb:9f82f823388b4711 test_load.rb:1
-test_load.rb:2dab05fd92ae38df test_load.rb:17
 test_massign.rb:4fa73d7598b846e5 test_massign.rb:8
 test_proc.rb:58562497bf09cf25 test_proc.rb:250
-test_proc.rb:5cabee02f715b95a test_proc.rb:355
-test_syntax.rb:ec0441b55ca58f3c test_syntax.rb:630
 test_thread.rb:7bb0a42d50dc0bfd test_thread.rb:518
 test_thread.rb:8b7cb572fc5557ce test_thread.rb:532
 test_thread.rb:2d6ec4d302fd4e56 test_thread.rb:548

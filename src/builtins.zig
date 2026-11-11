@@ -1013,6 +1013,35 @@ test "global variable operator, and/or, and multi-write targets" {
     ));
 }
 
+test "global variable aliases resolve to canonical names for read, write, and defined?" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    try testing.expectEqual(Value.qtrue, try vm.evalString(mem,
+        \\$VERBOSE = :v1
+        \\v_alias = [$-v == :v1, $-w == :v1]
+        \\$-v = :v2
+        \\v_write = $VERBOSE == :v2
+        \\
+        \\$DEBUG = :d1
+        \\d_alias = $-d == :d1
+        \\$-d = :d2
+        \\d_write = $DEBUG == :d2
+        \\
+        \\$0 = "prog1"
+        \\p_alias = $PROGRAM_NAME == "prog1"
+        \\$PROGRAM_NAME = "prog2"
+        \\p_write = $0 == "prog2"
+        \\
+        \\$> = $stdout
+        \\out_alias = $>.equal?($stdout)
+        \\
+        \\v_alias.all? && v_write && d_alias && d_write && p_alias && p_write && out_alias &&
+        \\  defined?($-v) == "global-variable" && defined?($PROGRAM_NAME) == "global-variable"
+    ));
+}
+
 test "top-level constant path definitions, writes, and target assignments" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);

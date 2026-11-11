@@ -340,7 +340,7 @@ fn setNonblockUnlessRegular(fd: i32) void {
 
 /// A path argument copied into `buf` with the NUL a syscall needs. Answers the slice
 /// for the message an error carries; the syscall takes `@ptrCast(buf)`.
-fn cPath(rt: *Runtime, v: Value, buf: *[std.fs.max_path_bytes]u8) Error![]const u8 {
+pub fn cPath(rt: *Runtime, v: Value, buf: *[std.fs.max_path_bytes]u8) Error![]const u8 {
     if (!v.isString()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(v)});
     const path = v.cast(RString).slice();
     if (path.len >= buf.len) return rt.raiseWith(rt.eArgumentError, "path too long");

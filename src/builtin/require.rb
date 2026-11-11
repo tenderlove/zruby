@@ -7,8 +7,16 @@ module RubyVM
 
     # @frozen
     #: (String) -> String?
-    def self.find_feature_or_file(feature)
-      Primitive.rb_find_feature(feature)
+    def self.find_feature_or_file feature
+      Primitive.rb_find_feature(feature, false)
+    end
+
+    # The file `load` runs for `path`: searched for on `$LOAD_PATH` as named, or
+    # nil, in which case `load` takes the path as it is.
+    # @frozen
+    #: (String) -> String?
+    def self.find_file path
+      Primitive.rb_find_feature(path, true)
     end
 
     # @frozen
@@ -111,8 +119,9 @@ module Kernel
   end
 
   #: (String, ?bool) -> bool
-  def load(path)
-    Primitive.rb_load_file(path)
+  def load path, wrap = false
+    path = File.path(path)
+    Primitive.rb_load_file(RubyVM::FeatureLoader.find_file(path) || path)
   end
 
   #: (String) -> bool

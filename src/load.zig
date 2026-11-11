@@ -175,12 +175,13 @@ pub fn builtinFileExpandPath(rt: *Runtime, path_arg: Value, dir_arg: Value) Erro
     return try rt.newString(abs);
 }
 
-/// `Primitive.rb_find_feature(feature)` — canonical absolute path, or nil.
+/// `Primitive.rb_find_feature(feature, exact)` — canonical absolute path, or nil.
+/// `exact` looks for the name as given, with no `.rb` tried: what `load` wants.
 ///
 /// A feature with a directory part resolves against the cwd; a bare one is looked up
 /// in `$LOAD_PATH`. A feature naming a `.rb` file is looked for under that name; any
 /// other gets `.rb` appended. A candidate the file system cannot load is skipped.
-pub fn builtinFindFeature(rt: *Runtime, feature_arg: Value) Error!Value {
+pub fn builtinFindFeature(rt: *Runtime, feature_arg: Value, exact_arg: Value) Error!Value {
     if (!feature_arg.isString()) {
         return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(feature_arg)});
     }
@@ -192,7 +193,7 @@ pub fn builtinFindFeature(rt: *Runtime, feature_arg: Value) Error!Value {
     @memcpy(featbuf[0..feature_in.len], feature_in);
     const feature = featbuf[0..feature_in.len];
 
-    const named_rb = namesRubyFile(feature);
+    const named_rb = exact_arg.isTruthy() or namesRubyFile(feature);
     if (isPathish(feature)) return resolve(rt, feature, named_rb);
 
     const scope = rt.newScope();
@@ -638,6 +639,70 @@ test "a directory earlier on the load path does not end the search" {
     , .{ fx.dir, fx2.dir });
     defer mem.free(src);
     try testing.expectEqual(try vm.evalString(mem, ":second"), try vm.evalString(mem, src));
+}
+
+test "load searches $LOAD_PATH for a relative name as given, and a directory there does not end the search" {
+    const mem = testing.allocator;
+
+    var fx = try Fixture.init(mem);
+    defer fx.deinit(mem);
+    try fx.mkdir("foo");
+
+    var fx2 = try Fixture.init(mem);
+    defer fx2.deinit(mem);
+    try fx2.write("foo", "$ok = :ok\n");
+    try fx2.write("foo.rb", "$ok = :wrong_file\n");
+
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const src = try std.fmt.allocPrint(mem,
+        \\$LOAD_PATH.replace(["{s}", "{s}"])
+        \\load "foo"
+        \\$ok
+    , .{ fx.dir, fx2.dir });
+    defer mem.free(src);
+    try testing.expectEqual(try vm.evalString(mem, ":ok"), try vm.evalString(mem, src));
+}
+
+test "$: and $-I are $LOAD_PATH, and $\" is $LOADED_FEATURES" {
+    const mem = testing.allocator;
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\$: << "x"
+        \\[$:.equal?($LOAD_PATH), $-I.equal?($LOAD_PATH), $".equal?($LOADED_FEATURES), $LOAD_PATH.last, defined?($:), defined?($")].inspect
+    );
+    try testing.expectEqualStrings(
+        \\[true, true, true, "x", "global-variable", "global-variable"]
+    , out.cast(RString).slice());
+}
+
+test "two threads requiring the same feature at once both see it loaded once" {
+    const mem = testing.allocator;
+
+    var fx = try Fixture.init(mem);
+    defer fx.deinit(mem);
+    try fx.write("shared.rb",
+        \\sleep 0.05
+        \\$loads += 1
+        \\module Shared; end
+    );
+
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const prefix = try std.fmt.allocPrint(mem, "$LOAD_PATH << \"{s}\"\n", .{fx.dir});
+    defer mem.free(prefix);
+    const src = try std.mem.concat(mem, u8, &.{ prefix,
+        \\$loads = 0
+        \\vs = (1..2).map { Thread.start { require "shared"; Shared } }.map(&:value)
+        \\[vs[0] == Shared, vs[1] == Shared, $loads].inspect
+    });
+    defer mem.free(src);
+    const out = try vm.evalString(mem, src);
+    try testing.expectEqualStrings("[true, true, 1]", out.cast(RString).slice());
 }
 
 test "an unreadable candidate is skipped too" {
