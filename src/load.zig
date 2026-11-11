@@ -28,8 +28,6 @@ pub fn builtinLoadFile(rt: *Runtime, path_arg: Value) Error!Value {
     const src = try readFile(rt, path_z, path);
     defer rt.mem.free(src);
 
-    const vm = rt.vm;
-
     const scope = rt.newScope();
     defer scope.release();
     // Held across `newFrameEntry`, which allocates.
@@ -38,10 +36,37 @@ pub fn builtinLoadFile(rt: *Runtime, path_arg: Value) Error!Value {
         error.RubyException => return error.RubyException,
         else => return rt.raisef(rt.eScriptError, "cannot compile {s} ({t})", .{ path, err }),
     });
-    const method = scope.holdRef(try rt.newFrameEntry(iseq.get(), rt.top_cref));
-
-    _ = try vm.callISeqMethod(method.get(), rt.top_self, &.{});
+    _ = try runTopLevel(rt, iseq.get());
     return .qtrue;
+}
+
+/// A compiled program run the way `load` runs a file: `main` as self, top-level cref.
+fn runTopLevel(rt: *Runtime, iseq: Value) Error!Value {
+    const method = try rt.newFrameEntry(iseq, rt.top_cref);
+    return rt.vm.callISeqMethod(method, rt.top_self, &.{});
+}
+
+/// `Primitive.rb_iseq_compile(src, path)`: `src` compiled as a top-level program.
+pub fn builtinIseqCompile(rt: *Runtime, src: Value, path: Value) Error!Value {
+    if (!src.isString()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(src)});
+    if (!path.isString()) return rt.raisef(rt.eTypeError, "no implicit conversion of {s} into String", .{rt.nameOfClassOf(path)});
+
+    // Copied out: compiling moves the heap.
+    const code = try rt.mem.dupe(u8, src.cast(RString).slice());
+    defer rt.mem.free(code);
+    const name = try rt.mem.dupe(u8, path.cast(RString).slice());
+    defer rt.mem.free(name);
+
+    return Compiler.compileStringNamed(rt.mem, rt, code, name) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.RubyException => return error.RubyException,
+        else => return rt.raisef(rt.eScriptError, "cannot compile {s} ({t})", .{ name, err }),
+    };
+}
+
+/// `Primitive.rb_iseq_eval(iseq)`
+pub fn builtinIseqEval(rt: *Runtime, iseq: Value) Error!Value {
+    return runTopLevel(rt, iseq);
 }
 
 // FIXME: I think we can implement this in Ruby eventually
@@ -389,6 +414,20 @@ test "load runs a file's body, and its definitions outlive the load" {
     defer mem.free(src);
 
     try testing.expectEqual(49, (try vm.evalString(mem, src)).toInt());
+}
+
+test "InstructionSequence.compile returns an ISeq that eval runs at the top level" {
+    const mem = testing.allocator;
+
+    const vm = try Process.init(mem);
+    defer vm.deinit(mem);
+
+    const out = try vm.evalString(mem,
+        \\X = 1
+        \\iseq = RubyVM::InstructionSequence.compile("def from_iseq = X + 1; [self.to_s, from_iseq]")
+        \\[iseq.class, iseq.eval, RubyVM::InstructionSequence.compile("").eval].inspect
+    );
+    try testing.expectEqualStrings("[RubyVM::InstructionSequence, [\"main\", 2], nil]", out.cast(RString).slice());
 }
 
 test "the loading frame's locals survive the re-entry" {

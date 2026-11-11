@@ -138,6 +138,8 @@ pub const base_table = [_]Builtin{
     Builtin.of("rb_class_alloc", @import("class.zig").RClass.classAllocate, .top).leaf(),
     Builtin.of("rb_new_load_error", @import("exception.zig").RException.newLoadErrorPrimitive, .top),
     Builtin.of("rb_load_file", load.builtinLoadFile, .top),
+    Builtin.of("rb_iseq_compile", load.builtinIseqCompile, .top),
+    Builtin.of("rb_iseq_eval", load.builtinIseqEval, .top),
     Builtin.of("rb_find_feature", load.builtinFindFeature, .top),
     Builtin.of("rb_expand_relative", load.builtinExpandRelative, .top),
     Builtin.of("rb_caller_iseq", getCallerISeq, .top),
