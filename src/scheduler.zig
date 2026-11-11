@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const coroutine = @import("coroutine.zig");
 const interp = @import("backends/vm/interpreter.zig");
 const VM = interp.VM;
@@ -301,11 +302,58 @@ pub const Scheduler = struct {
     /// threads that allocate, and a collection relocates objects. Hold Ruby values in a
     /// scope and re-derive raw pointers and slices after this returns.
     pub fn parkOnFd(self: *Scheduler, fd: i32, wants: Wants) !void {
+        if (FifoWait.applies(fd)) {
+            var job: FifoWait.SelectJob = .{ .fd = fd, .wants = wants };
+            return self.runBlocking(&job.job);
+        }
         const me = self.current;
         if (!try self.reactor.register(me.vm.rt.mem, fd, wants, me)) return;
         me.setStatus(.io_wait);
         self.yieldToSched();
     }
+
+    /// Darwin's kqueue never reports a FIFO's EOF to a watch armed before its last
+    /// writer closed, and `poll(2)` is as blind (CRuby selects on macOS for the same
+    /// reason), so a FIFO waits in `select` on a worker thread instead. `std` has no
+    /// `select` or `fd_set`; these are Darwin's.
+    const FifoWait = if (builtin.os.tag.isDarwin()) struct {
+        const setsize = 1024;
+        const fd_set = extern struct { bits: [setsize / 32]u32 = @splat(0) };
+        extern "c" fn select(nfds: c_int, r: ?*fd_set, w: ?*fd_set, e: ?*fd_set, timeout: ?*std.c.timeval) c_int;
+
+        fn applies(fd: i32) bool {
+            if (fd < 0 or fd >= setsize) return false;
+            var st: std.c.Stat = undefined;
+            if (std.c.fstat(fd, &st) != 0) return false;
+            return std.c.S.ISFIFO(st.mode);
+        }
+
+        const SelectJob = struct {
+            job: blocking_mod.Job = .{ .run = run },
+            fd: i32,
+            wants: Wants,
+
+            fn run(j: *blocking_mod.Job) void {
+                const self: *SelectJob = @fieldParentPtr("job", j);
+                var set: fd_set = .{};
+                set.bits[@intCast(@divTrunc(self.fd, 32))] |= @as(u32, 1) << @intCast(@mod(self.fd, 32));
+                // `EINTR` ends the wait: the caller checks interrupts and retries its
+                // syscall, which parks again if the fd still isn't ready.
+                _ = select(
+                    self.fd + 1,
+                    if (self.wants == .read) &set else null,
+                    if (self.wants == .write) &set else null,
+                    null,
+                    null,
+                );
+            }
+        };
+    } else struct {
+        fn applies(_: i32) bool {
+            return false;
+        }
+        const SelectJob = struct { job: blocking_mod.Job, fd: i32, wants: Wants };
+    };
 
     /// Run `job` on a worker OS thread and park until it's done, so a syscall that
     /// blocks without an fd to wait on doesn't stop every other thread. With no other
