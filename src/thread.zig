@@ -275,8 +275,9 @@ pub const RThread = struct {
 
     /// `Primitive.rb_thread_park(key, deadline)`: block until a `rb_thread_wake(key, ...)`
     /// picks this thread or monotonic `deadline` (Fixnum ns) passes. `deadline = false`
-    /// defers thread interrupts while re-locking a Mutex in `ensure`; `key = nil` ends
-    /// that deferral (and checks interrupts when `deadline` is nil).
+    /// defers kills, `Thread#raise` and traps while re-locking a Mutex in `ensure` (a
+    /// fatal still gets through); `key = nil` ends that deferral (and checks interrupts
+    /// when `deadline` is nil).
     pub fn parkPrimitive(rt: *Runtime, key: Value, deadline: Value) Error!Value {
         const me = rt.scheduler.current;
         if (key.isNil()) {

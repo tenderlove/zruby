@@ -2009,8 +2009,9 @@ pub const Runtime = struct {
             return self.raiseWith(self.eFatal, "No live threads left. Deadlock?");
         }
         if (self.interrupt.load(.acquire) & Interrupt.trap == 0) return;
-        // A signal during a handler waits for it to finish rather than nesting.
-        if (self.in_trap) return;
+        // A signal during a handler waits for it to finish rather than nesting, and one
+        // during a Mutex re-lock in `ensure` waits for the lock.
+        if (self.in_trap or self.scheduler.current.uninterruptible) return;
 
         // Cleared first, so a signal that lands mid-handler sets it again.
         _ = self.interrupt.fetchAnd(~Interrupt.trap, .acq_rel);

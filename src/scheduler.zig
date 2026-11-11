@@ -239,10 +239,11 @@ pub const Scheduler = struct {
     }
 
     /// Get `t` up from whatever it waits on, so it takes the interrupt it was sent when
-    /// it resumes. A thread reaping a child is left to finish that first.
+    /// it resumes. A thread reaping a child is left to finish that first, and one
+    /// re-locking a Mutex in `ensure` takes the interrupt once it holds the lock.
     pub fn interruptThread(self: *Scheduler, t: *ThreadState) void {
         switch (t.status) {
-            .blocked, .sleeping => self.unpark(t),
+            .blocked, .sleeping => if (!t.uninterruptible) self.unpark(t),
             .io_wait => if (t.interruptible) {
                 self.reactor.cancel(t.rt.mem, t);
                 t.setStatus(.runnable);
@@ -343,7 +344,7 @@ pub const Scheduler = struct {
             } else if (main.blocking_job) |job| {
                 self.blocking.interrupt(job);
             },
-            .blocked, .sleeping => self.unpark(main),
+            .blocked, .sleeping => if (!main.uninterruptible) self.unpark(main),
             else => {},
         }
     }

@@ -505,11 +505,15 @@ class Thread
     def lock_uninterruptible
       me = Primitive.rb_fiber_current
       th = Thread.current
-      Primitive.rb_thread_park(@key, false) until @owner.equal?(nil)
-      @owner = me
-      @thread = th
-      Primitive.send(th, :mutex_locked, self)
-      Primitive.rb_thread_park(nil, false)
+      begin
+        Primitive.rb_thread_park(@key, false) until @owner.equal?(nil)
+        @owner = me
+        @thread = th
+        Primitive.send(th, :mutex_locked, self)
+      ensure
+        # A fatal can still end the wait; the flag must not outlive it.
+        Primitive.rb_thread_park(nil, false)
+      end
     end
 
     # @frozen
